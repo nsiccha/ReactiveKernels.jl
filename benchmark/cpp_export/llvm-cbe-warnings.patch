@@ -1,5 +1,5 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index 683b6fa..b1e5446 100644
+index 683b6fa..6109b4a 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
 @@ -26,6 +26,7 @@
@@ -10,7 +10,7 @@ index 683b6fa..b1e5446 100644
  
  #include <algorithm>
  #include <cmath>
-@@ -224,6 +225,29 @@ bool CWriter::isInlinableInst(Instruction &I) const {
+@@ -224,6 +225,43 @@ bool CWriter::isInlinableInst(Instruction &I) const {
    return I.getParent() == cast<Instruction>(I.user_back())->getParent();
  }
  
@@ -20,7 +20,21 @@ index 683b6fa..b1e5446 100644
 +static bool isDeclaredByStringHeader(const Function &F) {
 +  return F.isDeclaration() && !F.isIntrinsic() &&
 +         (F.getName() == "memset" || F.getName() == "memcpy" ||
-+          F.getName() == "memmove");
++          F.getName() == "memmove" || F.getName() == "memcmp");
++}
++
++// isDeclaredByStdlibHeader - A C library function of <stdlib.h> that the
++// module declares: CBE includes the header for it instead of printing a
++// prototype from LLVM's signature, whose uint64_t size arguments differ from
++// size_t on targets such as Darwin, whose uint32_t exit code differs from int,
++// and whose plain declaration can clash with platform attributes such as
++// dllimport.
++static bool isDeclaredByStdlibHeader(const Function &F) {
++  return F.isDeclaration() && !F.isIntrinsic() &&
++         (F.getName() == "malloc" || F.getName() == "calloc" ||
++          F.getName() == "realloc" || F.getName() == "aligned_alloc" ||
++          F.getName() == "free" || F.getName() == "abort" ||
++          F.getName() == "exit" || F.getName() == "_Exit");
 +}
 +
 +// isUnusedCallResult - A call whose result nothing uses, such as memset's or
@@ -40,7 +54,7 @@ index 683b6fa..b1e5446 100644
  // isDirectAlloca - Define fixed sized allocas in the entry block as direct
  // variables which are accessed with the & operator.  This causes GCC to
  // generate significantly better code than to emit alloca calls directly.
-@@ -1415,12 +1439,10 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
+@@ -1415,12 +1453,10 @@ void CWriter::printConstant(Constant *CPV, enum OperandContext Context) {
      if (I != FPConstantMap.end()) {
        // Because of FP precision problems we must load from a stack allocated
        // value that holds the value in hex.
@@ -57,7 +71,7 @@ index 683b6fa..b1e5446 100644
      } else {
        double V;
        if (FPC->getType() == Type::getFloatTy(CPV->getContext()))
-@@ -2003,12 +2025,14 @@ void CWriter::writeOperandWithCast(Value *Operand, ICmpInst &Cmp) {
+@@ -2003,12 +2039,14 @@ void CWriter::writeOperandWithCast(Value *Operand, ICmpInst &Cmp) {
    Out << ")";
  }
  
@@ -74,7 +88,7 @@ index 683b6fa..b1e5446 100644
  }
  
  static void defineConstantFP80Ty(raw_ostream &Out) {
-@@ -2111,6 +2135,25 @@ static void defineUnalignedLoad(raw_ostream &Out) {
+@@ -2111,6 +2149,25 @@ static void defineUnalignedLoad(raw_ostream &Out) {
    Out << "#endif\n\n";
  }
  
@@ -100,7 +114,7 @@ index 683b6fa..b1e5446 100644
  static void defineAligns(raw_ostream &Out) {
    Out << "#ifdef _MSC_VER\n";
    Out << "#define __PREFIXALIGN__(X) __declspec(align(X))\n";
-@@ -2144,9 +2187,12 @@ static void defineNoReturn(raw_ostream &Out) {
+@@ -2144,9 +2201,12 @@ static void defineNoReturn(raw_ostream &Out) {
    Out << "#endif\n";
  }
  
@@ -114,7 +128,20 @@ index 683b6fa..b1e5446 100644
    Out << "#endif\n\n";
  }
  
-@@ -2432,6 +2478,8 @@ void CWriter::generateCompilerSpecificCode(raw_ostream &Out,
+@@ -2306,10 +2366,10 @@ static void defineThreadFence(raw_ostream &Out) {
+ }
+ 
+ static void defineTrap(raw_ostream &Out) {
+-  Out << "extern void abort(void);\n"
+-      << "#if defined(__GNUC__)\n"
++  Out << "#if defined(__GNUC__)\n"
+       << "extern void __builtin_trap(void);\n"
+       << "#else\n"
++      << "#include <stdlib.h>\n"
+       << "#define __builtin_trap() abort()\n"
+       << "#endif\n\n";
+ }
+@@ -2432,6 +2492,8 @@ void CWriter::generateCompilerSpecificCode(raw_ostream &Out,
      defineAttributeList(Out);
    if (headerIncUnalignedLoad())
      defineUnalignedLoad(Out);
@@ -123,7 +150,7 @@ index 683b6fa..b1e5446 100644
    if (headerIncAligns())
      defineAligns(Out);
    if (headerIncFunctionAlign())
-@@ -2526,6 +2574,19 @@ void CWriter::generateHeader(Module &M) {
+@@ -2526,6 +2588,19 @@ void CWriter::generateHeader(Module &M) {
      }
    }
  
@@ -143,28 +170,32 @@ index 683b6fa..b1e5446 100644
    // Include required standard headers
    OutHeaders << "/* Provide Declarations */\n";
    if (headerIncStdarg())
-@@ -2539,6 +2600,11 @@ void CWriter::generateHeader(Module &M) {
+@@ -2539,6 +2614,14 @@ void CWriter::generateHeader(Module &M) {
    OutHeaders << "#include <stdint.h>\n"; // Sized integer support
    if (headerIncMath())
      OutHeaders << "#include <math.h>\n";
 +  // The C library declares these: LLVM's own signatures, such as memset's
-+  // i32 value, differ from them in type, which Clang reports as an
++  // i32 value, exit's uint32_t status, or malloc's uint64_t size where size_t
++  // is unsigned long, differ from them in type, which Clang reports as an
 +  // incompatible redeclaration of a library function.
++  if (llvm::any_of(M, isDeclaredByStdlibHeader))
++    OutHeaders << "#include <stdlib.h>\n";
 +  if (llvm::any_of(M, isDeclaredByStringHeader))
 +    OutHeaders << "#include <string.h>\n";
    // Keep i1's byte representation: casts are masked to one bit afterwards.
    // A language bool would normalize before that mask (e.g. truncating 2 to i1).
    OutHeaders << "typedef unsigned char llvm_cbe_bool;\n";
-@@ -2720,7 +2786,7 @@ void CWriter::generateHeader(Module &M) {
+@@ -2720,7 +2803,8 @@ void CWriter::generateHeader(Module &M) {
            I->getName() == "ceil" || I->getName() == "ceilf")) ||
          I->getName() == "alloca" || I->getName() == "_alloca" ||
          I->getName() == "_chkstk" || I->getName() == "__chkstk" ||
 -        I->getName() == "___chkstk_ms")
-+        I->getName() == "___chkstk_ms" || isDeclaredByStringHeader(*I))
++        I->getName() == "___chkstk_ms" || isDeclaredByStdlibHeader(*I) ||
++        isDeclaredByStringHeader(*I))
        continue;
  
      if (I->hasDLLImportStorageClass())
-@@ -2742,6 +2808,13 @@ void CWriter::generateHeader(Module &M) {
+@@ -2742,6 +2826,13 @@ void CWriter::generateHeader(Module &M) {
  
      printFunctionProto(Out, &*I, GetValueName(&*I));
      printFunctionAttributes(Out, I->getAttributes());
@@ -178,7 +209,7 @@ index 683b6fa..b1e5446 100644
      if (I->hasWeakLinkage() || I->hasLinkOnceLinkage()) {
        headerUseAttributeWeak();
        Out << " __ATTRIBUTE_WEAK__";
-@@ -3684,14 +3757,14 @@ void CWriter::printFloatingPointConstants(const Constant *C) {
+@@ -3684,14 +3775,14 @@ void CWriter::printFloatingPointConstants(const Constant *C) {
      double Val = FPC->getValueAPF().convertToDouble();
      uint64_t i = FPC->getValueAPF().bitcastToAPInt().getZExtValue();
      headerUseConstantDoubleTy();
@@ -197,16 +228,16 @@ index 683b6fa..b1e5446 100644
    } else if (FPC->getType() == Type::getX86_FP80Ty(FPC->getContext())) {
      // api needed to prevent premature destruction
      const APInt api = FPC->getValueAPF().bitcastToAPInt();
-@@ -3763,6 +3836,8 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
+@@ -3763,6 +3854,8 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
    // We may have collected some intrinsic prototypes to emit.
    // Emit them now, before the function that uses them is emitted
    for (auto &F : prototypesToGen) {
-+    if (isDeclaredByStringHeader(*F))
++    if (isDeclaredByStdlibHeader(*F) || isDeclaredByStringHeader(*F))
 +      continue;
      Out << '\n';
      printFunctionProto(Out, F, GetValueName(F));
      Out << ";\n";
-@@ -3953,6 +4028,10 @@ void CWriter::printFunction(Function &F) {
+@@ -3953,6 +4046,10 @@ void CWriter::printFunction(Function &F) {
      }
    }
  
@@ -217,7 +248,7 @@ index 683b6fa..b1e5446 100644
    // If this is a struct return function, handle the result with magic.
    if (isStructReturn) {
      Type *StructTy = F.getParamStructRetType(0);
-@@ -3994,6 +4073,13 @@ void CWriter::printFunction(Function &F) {
+@@ -3994,6 +4091,13 @@ void CWriter::printFunction(Function &F) {
        if (!canDeclareLocalLate(*I)) {
          Out << "  ";
          printTypeName(Out, I->getType(), false) << ' ' << GetValueName(&*I);
@@ -231,7 +262,7 @@ index 683b6fa..b1e5446 100644
          Out << ";\n";
        }
  
-@@ -4001,6 +4087,19 @@ void CWriter::printFunction(Function &F) {
+@@ -4001,6 +4105,19 @@ void CWriter::printFunction(Function &F) {
          Out << "  ";
          printTypeName(Out, I->getType(), false)
              << ' ' << (GetValueName(&*I) + "__PHI_TEMPORARY");
@@ -251,7 +282,7 @@ index 683b6fa..b1e5446 100644
          Out << ";\n";
        }
        PrintedVar = true;
-@@ -4016,6 +4115,9 @@ void CWriter::printFunction(Function &F) {
+@@ -4016,6 +4133,9 @@ void CWriter::printFunction(Function &F) {
      }
    }
  
@@ -261,7 +292,7 @@ index 683b6fa..b1e5446 100644
    if (PrintedVar)
      Out << '\n';
  
-@@ -4259,6 +4361,20 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
+@@ -4259,6 +4379,20 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
    }
  }
  
@@ -282,7 +313,7 @@ index 683b6fa..b1e5446 100644
  void CWriter::printBranchToBlock(BasicBlock *CurBB, BasicBlock *Succ,
                                   unsigned Indent) {
    if (isGotoCodeNecessary(CurBB, Succ)) {
-@@ -4276,7 +4392,7 @@ void CWriter::visitBranchInst(BranchInst &I) {
+@@ -4276,7 +4410,7 @@ void CWriter::visitBranchInst(BranchInst &I) {
    if (I.isConditional()) {
      if (isGotoCodeNecessary(I.getParent(), I.getSuccessor(0))) {
        Out << "  if (";
@@ -291,7 +322,7 @@ index 683b6fa..b1e5446 100644
        Out << ") {\n";
  
        printPHICopiesForSuccessor(I.getParent(), I.getSuccessor(0), 2);
-@@ -4444,9 +4560,20 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+@@ -4444,9 +4578,20 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
      // if necessary.
      bool NeedsClosingParens = writeInstructionCast(I);
  
@@ -312,7 +343,7 @@ index 683b6fa..b1e5446 100644
      writeOperandWithCast(I.getOperand(0), I.getOpcode());
  
      switch (I.getOpcode()) {
-@@ -4493,6 +4620,7 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+@@ -4493,6 +4638,7 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
        errorWithMessage("invalid operator type");
      }
  
@@ -320,7 +351,7 @@ index 683b6fa..b1e5446 100644
      writeOperandWithCast(I.getOperand(1), I.getOpcode());
      if (NeedsClosingParens)
        Out << "))";
-@@ -5438,6 +5566,21 @@ bool CWriter::lowerIntrinsics(Function &F) {
+@@ -5438,6 +5584,21 @@ bool CWriter::lowerIntrinsics(Function &F) {
      }
    }
  
@@ -342,7 +373,7 @@ index 683b6fa..b1e5446 100644
    return LoweredAny;
  }
  
-@@ -5467,13 +5610,16 @@ void CWriter::visitCallInst(CallInst &I) {
+@@ -5467,13 +5628,16 @@ void CWriter::visitCallInst(CallInst &I) {
    // parameter instead of passing it to the call.
    const AttributeList &PAL = I.getAttributes();
    bool isStructRet = I.hasStructRetAttr();
@@ -362,7 +393,7 @@ index 683b6fa..b1e5446 100644
    }
  
    if (I.isTailCall())
-@@ -5564,6 +5710,8 @@ void CWriter::visitCallInst(CallInst &I) {
+@@ -5564,6 +5728,8 @@ void CWriter::visitCallInst(CallInst &I) {
      PrintedArg = true;
    }
    Out << ')';
@@ -371,7 +402,7 @@ index 683b6fa..b1e5446 100644
  }
  
  /// visitBuiltinCall - Handle the call to the specified builtin.  Returns true
-@@ -6088,25 +6236,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+@@ -6088,25 +6254,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
    Out << ')';
  }
  
@@ -428,7 +459,7 @@ index 683b6fa..b1e5446 100644
    if (IsUnaligned) {
      headerUseUnalignedLoad();
      Out << "__UNALIGNED_LOAD__(";
-@@ -6128,6 +6296,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
+@@ -6128,6 +6314,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
    if (IsUnaligned) {
      Out << ")";
    }
@@ -436,7 +467,7 @@ index 683b6fa..b1e5446 100644
  }
  
  void CWriter::visitLoadInst(LoadInst &I) {
-@@ -6140,9 +6309,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
+@@ -6140,9 +6327,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
  void CWriter::visitStoreInst(StoreInst &I) {
    CurInstr = &I;
  
@@ -451,7 +482,7 @@ index 683b6fa..b1e5446 100644
    Value *Operand = I.getOperand(0);
    unsigned BitMask = 0;
    if (IntegerType *ITy = dyn_cast<IntegerType>(Operand->getType()))
-@@ -6155,6 +6326,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
+@@ -6155,6 +6344,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
    writeOperand(Operand, BitMask ? ContextNormal : ContextCasted);
    if (BitMask)
      Out << ") & " << BitMask << ")";

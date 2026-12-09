@@ -469,6 +469,79 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
   done
 done
+# Cross-target warnings: Darwin (where uint64_t is unsigned long long while
+# size_t is unsigned long), 64-bit Windows MinGW (where <stdlib.h> marks
+# library functions dllimport and UCRT omits aligned_alloc), and Linux aarch64.
+# Minimal standard headers derive every typedef from Clang's target macros so
+# Clang's own library-builtin checks run against that target's real ABI types.
+mkdir -p "$output/target-headers"
+cat > "$output/target-headers/stddef.h" <<'EOF'
+typedef __SIZE_TYPE__ size_t;
+typedef __PTRDIFF_TYPE__ ptrdiff_t;
+#define NULL ((void *)0)
+EOF
+cat > "$output/target-headers/stdint.h" <<'EOF'
+typedef __INT8_TYPE__ int8_t;
+typedef __UINT8_TYPE__ uint8_t;
+typedef __INT16_TYPE__ int16_t;
+typedef __UINT16_TYPE__ uint16_t;
+typedef __INT32_TYPE__ int32_t;
+typedef __UINT32_TYPE__ uint32_t;
+typedef __INT64_TYPE__ int64_t;
+typedef __UINT64_TYPE__ uint64_t;
+typedef __INTPTR_TYPE__ intptr_t;
+typedef __UINTPTR_TYPE__ uintptr_t;
+#define __CBE_JOIN2(a, b) a##b
+#define __CBE_JOIN(a, b) __CBE_JOIN2(a, b)
+#define INT8_C(x) __CBE_JOIN(x, __INT8_C_SUFFIX__)
+#define UINT8_C(x) __CBE_JOIN(x, __UINT8_C_SUFFIX__)
+#define INT16_C(x) __CBE_JOIN(x, __INT16_C_SUFFIX__)
+#define UINT16_C(x) __CBE_JOIN(x, __UINT16_C_SUFFIX__)
+#define INT32_C(x) __CBE_JOIN(x, __INT32_C_SUFFIX__)
+#define UINT32_C(x) __CBE_JOIN(x, __UINT32_C_SUFFIX__)
+#define INT64_C(x) __CBE_JOIN(x, __INT64_C_SUFFIX__)
+#define UINT64_C(x) __CBE_JOIN(x, __UINT64_C_SUFFIX__)
+EOF
+cat > "$output/target-headers/stdlib.h" <<'EOF'
+#include <stddef.h>
+#ifdef _WIN32
+#define __CBE_CRTIMP __declspec(dllimport)
+#else
+#define __CBE_CRTIMP
+#endif
+#ifdef __APPLE__
+#define __CBE_WUR __attribute__((__warn_unused_result__))
+#else
+#define __CBE_WUR
+#endif
+__CBE_CRTIMP void *malloc(size_t) __CBE_WUR;
+__CBE_CRTIMP void *calloc(size_t, size_t) __CBE_WUR;
+__CBE_CRTIMP void *realloc(void *, size_t) __CBE_WUR;
+#ifndef _WIN32
+__CBE_CRTIMP void *aligned_alloc(size_t, size_t) __CBE_WUR;
+#endif
+__CBE_CRTIMP void free(void *);
+__CBE_CRTIMP void abort(void);
+__CBE_CRTIMP void exit(int);
+__CBE_CRTIMP void _Exit(int);
+EOF
+cat > "$output/target-headers/string.h" <<'EOF'
+#include <stddef.h>
+void *memcpy(void *restrict, const void *restrict, size_t);
+void *memmove(void *, const void *, size_t);
+void *memset(void *, int, size_t);
+int memcmp(const void *, const void *, size_t);
+EOF
+for target in arm64-apple-darwin x86_64-apple-darwin x86_64-w64-windows-gnu aarch64-linux-gnu; do
+  for standard in c17 c23; do
+    name="$(basename -- "$reference_clang")-$standard-warnings-$target"
+    "$reference_clang" "--target=$target" "-std=$standard" -O2 -Wall -pedantic -Werror \
+      -nostdinc -isystem "$output/target-headers" -c "$output/warnings.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns on $target" >&2; exit 1; }
+    printf '%s: PASS, no warning\n' "$name"
+  done
+done
 
 # Phis. A phi whose defined incoming values are all one value reads it at the
 # start of its block, and a phi shares one variable with its incoming

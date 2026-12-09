@@ -765,6 +765,54 @@ other nine, 2727015a...f8e5 as above):
   1,153,879 and 1,379,610 bytes). The patch applies before and after every
   subset of the nine patches after the compat patch and gives the same
   tree both ways (512 subsets).
+- C library declarations (snag vendored-c-mallo-d93639b9): Clang on macOS
+  arm64 warned by default on EpiNow2's vendored rk_kernel.c for malloc,
+  calloc and realloc (-Wincompatible-library-redeclaration): llvm-cbe
+  printed LLVM's i64 sizes as uint64_t (unsigned long long on Darwin),
+  while size_t on Darwin is unsigned long. Earlier exports warned the same
+  way for memset and memcpy before <string.h> was added; memcmp, exit and
+  _Exit also mismatched signedness on every target, and once <stdlib.h> is
+  included, a bare free or defineTrap's extern void abort(void) clashes
+  with Windows dllimport (-Winconsistent-dllimport). The patch now includes
+  <stdlib.h> for malloc, calloc, realloc, aligned_alloc, free, abort, exit
+  and _Exit, adds memcmp to <string.h>, omits their LLVM-derived
+  prototypes, and moves defineTrap's abort declaration to #include
+  <stdlib.h> under #else (omitting it under __GNUC__, where __builtin_trap
+  is used). memchr is not moved to <string.h> because C23's _Generic memchr
+  discards const when called on a const global array; str* and qsort are
+  not moved because llvm-cbe passes local/global array pointers as typed
+  pointers rather than char* or function pointers. cbe_warnings.ll's
+  allocated_copy exercises malloc, calloc, realloc, free, memmove, memcmp
+  (including against a const global), abort, exit, _Exit and llvm.trap, and
+  declares aligned_alloc (uncalled so warnings.c stays portable to Windows
+  UCRT). check_cbe_compat.sh now also compiles warnings.c with Clang 22 in
+  C17 and C23 under -Wall -pedantic -Werror against minimal target-macro
+  standard headers for arm64-apple-darwin, x86_64-apple-darwin,
+  x86_64-w64-windows-gnu (with dllimport on <stdlib.h> and no
+  aligned_alloc) and aarch64-linux-gnu. Negative control: the c4900cd5
+  twelve-patch exporter (03248cce...bcbc) fails on the new cbe_warnings.ll
+  with 7 errors on arm64-apple-darwin (memcmp, malloc, calloc, realloc,
+  aligned_alloc, exit, _Exit) and 3 on host Linux and Windows (memcmp,
+  exit, _Exit). With the change, check_cbe_compat.sh prints 119 PASS lines
+  for the twelve-patch exporter (c979d14c...7db9) and without
+  llvm-cbe-int-widths.patch (497d049a...0fd6), and 107 PASS lines without
+  llvm-cbe-phi-coalescing.patch (51720daf...f8d7) before failing only in
+  the phi section; warnings-reference.out has 37 lines and equals every
+  host build; check_cbe_int_widths.sh passes (1,817 functions, 0 sanitizer
+  reports). On EpiNow2's optimized.ll (9887c93e...198e) with the eleven
+  patches, the normalized C differs from c4900cd5 only by #include
+  <stdlib.h>, defineTrap, and removing the free, malloc, calloc and realloc
+  prototypes: 0 warnings on arm64-apple-darwin, x86_64-apple-darwin,
+  x86_64-w64-windows-gnu and aarch64-linux-gnu (Clang 21 and 22, -std=gnu17
+  -Wall -pedantic; old11 draws the 3 Darwin warnings), arm64-apple-darwin
+  and x86_64-w64-windows-gnu -g -O0 -Wall -pedantic -Werror objects build
+  cleanly, and host GCC 15.2 and Clang 21 (-std=gnu11 -fPIC -O2 -Wall
+  -pedantic -Werror, plus -O0 in gnu11 and gnu23) report 0 warnings and
+  disassemble byte-identically to c4900cd5 (text 1,153,879 and 1,379,610
+  bytes). The patch applies before and after every subset of the nine
+  patches after the compat patch and gives the same tree both ways (512
+  subsets), and llvm-cbe-phi-coalescing.patch applies cleanly on top. Not
+  run: Apple clang on macOS itself, MSVC cl.exe, and R CMD check.
 
 phis (llvm-cbe-phi-coalescing.patch; it calls functions of the freeze,
 aggregate-chain and warnings patches, so it applies after them and the compat
