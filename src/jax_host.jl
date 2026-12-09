@@ -2836,7 +2836,8 @@ its remaining ports followed by those values.
 """
 function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); have_types, keep = (),
                             cells = Dict{Int,Set{Int}}(), host_constants = Set{Int}(),
-                            layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}())
+                            layout = :default, cell_reasons = Dict{Tuple{Int,Int},JAXEmissionError}(),
+                            helper_names = Dict{Any,Any}())
     p1 = first(plans).second[1]
     g = p1.graph
     prefix = Recipe[]
@@ -2848,6 +2849,7 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     # once for every function that has them.
     rewrites = Dict{Int,Any}()
     lane_rewrites = Dict{Int,Any}()
+    ad_rewrites = Dict{Int,Any}()
     hosted = Dict{ValueId,Value}()
     for (fname, (p, w)) in plans
         bound = Value[v for v in p.have if v.name in data_ports]
@@ -2878,6 +2880,23 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             foreach(v -> push!(needed, canon_id(g, v.id)), r.inputs)
         end
         residual = [reverse!(kept); residual]
+        # A value-and-gradient call whose constant arguments read data:
+        # `prepare_data` computes the sub-kernel's recipes that read them
+        # alone, and the call differentiates the rest (`_jax_ad_split`,
+        # jax_value_and_gradient.jl). Without a host translation of those
+        # recipes the call stays whole.
+        for (k, r) in enumerate(residual)
+            r.op isa ADValueAndGradientKernel || continue
+            _jax_ad_prefix_id(r.id) in excluded && continue
+            rewrite = get!(() -> _jax_ad_split(g, r, dependent, helper_names), ad_rewrites, r.id)
+            rewrite === nothing && continue
+            pre = [pre; rewrite.prefix]
+            residual[k] = rewrite.call
+            for v in rewrite.prefix.outputs
+                push!(dependent, canon_id(g, v.id))
+                hosted[v.id] = v
+            end
+        end
         # Generated models can declare a port as Any and supply its concrete
         # type at the emission boundary. Follow bound producers as well: a
         # plate can capture an index table computed from another data port.
