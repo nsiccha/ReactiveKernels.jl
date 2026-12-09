@@ -2452,8 +2452,15 @@ end
 # `axes(x, 1)`.
 _jax_is_range_form(ctx::_JaxContext, iter) =
     iter isa Expr && iter.head === :call &&
-    (iter.args[1] === :(:) && length(iter.args) == 3 ||
+    (_jax_colon_call(ctx, iter) ||
      length(iter.args) >= 2 && _jax_resolve(ctx, iter.args[1]) in (eachindex, axes))
+# `a:b`, also as a generated body spells it, its callee qualified
+# (`Base.:(:)`): a kernel's loop embedded in another kernel's loop is
+# translated from that body (`_jax_source_call`).
+_jax_colon_call(ctx::_JaxContext, iter) =
+    iter isa Expr && iter.head === :call && length(iter.args) == 3 &&
+    (iter.args[1] === :(:) ||
+     iter.args[1] isa Union{GlobalRef,QuoteNode} && _jax_resolve(ctx, iter.args[1]) === Colon())
 
 # A generator over a vector's elements (`o.square for o in out`): `jax.vmap`
 # of the element over the vector, or over the columns of a vector of tuples;
@@ -3392,7 +3399,7 @@ _jax_padded_stop(lo::_PyVal, hi::_PyVal) = lo.static && !hi.static && !isempty(h
 
 # The translated ends `(first, last)` of a loop range.
 function _jax_range_ends(ctx::_JaxContext, iter)
-    if iter isa Expr && iter.head === :call && iter.args[1] === :(:) && length(iter.args) == 3
+    if _jax_colon_call(ctx, iter)
         lo, hi = _jax_expr(ctx, iter.args[2]), _jax_expr(ctx, iter.args[3])
     elseif iter isa Expr && iter.head === :call && _jax_resolve(ctx, iter.args[1]) === eachindex
         lo = _jax_literal(1)
@@ -8240,9 +8247,14 @@ eltype_or_self(@nospecialize(T)) = T isa Type && T <: AbstractArray ? eltype(T) 
 # A source operation called directly (an embedded kernel's operation spliced
 # into another recipe's source, or one step of a derivative rule): its
 # runtime-generated body, whose globals are qualified, over the arguments,
-# with the operation's module for the names the body leaves to it.
+# with the operation's module for the names the body leaves to it. The body
+# embeds execution copies of the objects its recipe source embeds, and the copy
+# of a prepared kernel (a prepared child in a lazy arm, or one of two outputs)
+# keeps no plan. A spliced operation retains that recipe source (`source`,
+# `_kernel_inline_endpoint_call`), so the body is translated with each copy
+# replaced by its object (`_embedded_originals`), as `cpp_source` lowers it.
 _jax_call_positional(ctx::_JaxContext, op::_KernelSourceOp, args::Vector{_PyVal}) =
-    _jax_source_call(ctx, op.f, args, _kernel_endpoint_source_module(op))
+    _jax_source_call(ctx, op.f, args, _kernel_endpoint_source_module(op), getfield(op, :source))
 # A source record called without its operation: a lowering's callables table
 # holds the record, not the `_KernelSourceOp` around it (`_lowering_tables`),
 # so a derivative rule's primal cut calls its records directly.
@@ -8260,8 +8272,10 @@ _jax_companion_module(::RuntimeGeneratedFunctions.RuntimeGeneratedFunction{A,C,M
                       f) where {A,C,M} = parentmodule(M)
 _jax_companion_module(_, f) = _kernel_endpoint_source_module(f)
 function _jax_source_call(ctx::_JaxContext,
-        f::Union{_KernelSource,_KernelSplit,_KernelReduction}, args::Vector{_PyVal}, mod)
+        f::Union{_KernelSource,_KernelSplit,_KernelReduction}, args::Vector{_PyVal}, mod,
+        source = _NO_KERNEL_SOURCE)
     params, body, captures = _jax_op_body(f)
+    source isa _NoKernelSource || (body = _embedded_originals(body, source))
     length(params) == length(args) ||
         _jax_error("an embedded operation takes ", length(params), " arguments, not ",
                    length(args), _jax_where(ctx))
@@ -8287,11 +8301,13 @@ end
 # body): its condition over the arguments at `CI`, and an arm over those at
 # `TI` or `EI`, as a conditional that keeps the arms lazy.
 function _jax_source_call(ctx::_JaxContext, b::_KernelBranch{CI,TI,EI},
-                          args::Vector{_PyVal}, mod) where {CI,TI,EI}
-    condition = _jax_source_call(ctx, b.condition, args[collect(Int, CI)], mod)
+                          args::Vector{_PyVal}, mod,
+                          source = _NO_KERNEL_SOURCE) where {CI,TI,EI}
+    # The branch's recipe source embeds the objects of both arms.
+    condition = _jax_source_call(ctx, b.condition, args[collect(Int, CI)], mod, source)
     v = _jax_conditional(ctx, condition,
-                         () -> _jax_source_call(ctx, b.then_arm, args[collect(Int, TI)], mod),
-                         () -> _jax_source_call(ctx, b.else_arm, args[collect(Int, EI)], mod))
+                         () -> _jax_source_call(ctx, b.then_arm, args[collect(Int, TI)], mod, source),
+                         () -> _jax_source_call(ctx, b.else_arm, args[collect(Int, EI)], mod, source))
     ctx.host === nothing ? v : _jax_bind!(ctx, :value, v)
 end
 _jax_numeric_literal(code::AbstractString) =
@@ -8305,7 +8321,8 @@ _jax_reads(body, name::Symbol) = body === name ? 1 :
 _jax_atom(v::_PyVal) =
     occursin(r"^-?(?:[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)$",
              v.code)
-_jax_source_call(ctx::_JaxContext, f, args::Vector{_PyVal}, mod) = _jax_call(ctx, f, args)
+_jax_source_call(ctx::_JaxContext, f, args::Vector{_PyVal}, mod, source = _NO_KERNEL_SOURCE) =
+    _jax_call(ctx, f, args)
 
 # The parameters, body and captures of a source function: its
 # runtime-generated body when it has one, else its source. The generated
@@ -8614,6 +8631,14 @@ end
 function _jax_call_positional(ctx::_JaxContext, k::PreparedKernel, args::Vector{_PyVal},
                               hint::Symbol = length(k.plan.want) == 1 ? only(k.plan.want).name : :kernel)
     p = k.plan
+    # An execution copy (`_execution_copy_object`) keeps the compiled body and
+    # discards the plan this translation reads. A body that embeds one is
+    # translated with its original (`_embedded_originals`) wherever its recipe
+    # source reaches the translation; say which kernel it is where none does.
+    p === _EXECUTION_PLAN && _jax_error("the embedded prepared kernel for `",
+        join((v.name for v in outputs(k)), ", "), "` (called with ", length(args),
+        " arguments) is an execution copy whose plan was discarded, and no recipe ",
+        "source that embeds the kernel itself reached its call", _jax_where(ctx))
     length(p.have) == length(args) ||
         _jax_error("a prepared kernel of ", length(p.have), " inputs called with ",
                    length(args), _jax_where(ctx))
