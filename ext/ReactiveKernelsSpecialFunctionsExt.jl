@@ -72,6 +72,29 @@ ReactiveKernels.@_record_source function ReactiveKernels._besselix_nonnegative(n
     return value
 end
 
+# Each arm computes only what it returns, as above. The series is exact at
+# x = 0 for every order; exp(-x) I_nu(x) does not underflow where the
+# recurrence runs (x > 30, nu < 25), so the logarithm of its value is exact.
+# An integer argument is converted once, so every arm computes in floating point.
+ReactiveKernels.@_record_source function ReactiveKernels.rk_logbesselix(nu, x)
+    y = float(x)
+    value = zero(y)
+    if isnan(nu) | isnan(y)
+        value = nu * y
+    elseif (nu < 0) | (y < 0) | (nu == Inf)
+        throw(DomainError(nu, "rk_logbesselix(nu, x) needs a finite order nu >= 0 and x >= 0"))
+    elseif y == Inf
+        value = -y
+    elseif (y == 0) | ((nu < 25) & (y <= 30))
+        value = ReactiveKernels._logbesselix_series(nu, y, SpecialFunctions.loggamma(nu + 1))
+    elseif nu >= 25
+        value = ReactiveKernels._logbesselix_debye(nu, y)
+    else
+        value = log(ReactiveKernels._besselix_shifted(nu, y))
+    end
+    return value
+end
+
 ReactiveKernels.@_record_source ReactiveKernels._logrising_gamma_value(a, m) =
     SpecialFunctions.loggamma(a + m) - SpecialFunctions.loggamma(a)
 
