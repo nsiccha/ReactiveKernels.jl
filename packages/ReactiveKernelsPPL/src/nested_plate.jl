@@ -23,8 +23,20 @@ function _expand_nested_plates(ast, data)
     observation_names = Dict{Symbol,Symbol}()
     taken = nothing
     statements = Any[]
+    observed = Dict{Symbol,Any}()
     for st in ast.args
         loop = _plate_loop(st)
+        if loop !== nothing && Meta.isexpr(loop.args[1], :(=), 2) &&
+                any(c -> _plate_loop(c) !== nothing ||
+                    _entry_observation(c, loop.args[1].args[1], data), loop.args[2].args)
+            outer = loop.args[1].args[1]
+            _claim_observed_entries!(observed, loop.args[2].args, outer, data)
+            if any(c -> _entry_observation(c, outer, data), loop.args[2].args)
+                isnothing(taken) && (taken = union(data, _expr_names(ast)))
+                loop = Expr(:for, loop.args[1], Expr(:block, (_entry_observation(c, outer, data) ?
+                    _entry_observation_plate(c, taken) : c for c in loop.args[2].args)...))
+            end
+        end
         if loop === nothing || !any(c -> _plate_loop(c) !== nothing, loop.args[2].args)
             push!(statements, st)
             continue
@@ -45,6 +57,107 @@ function _expand_nested_plates(ast, data)
     end
     return Expr(:block, statements...), nested, observation_names
 end
+
+# One entry of the loop index's observed array, `y[i][k] ~ D(…)` or
+# `y[i][k] .~ D.(…)` in a `@plate for i in …` cell (`y` bound data, `k` one
+# index), observes that entry, as the Julia loop body does. It is the same
+# statement as the one-iteration loop `for t in k:k; y[i][t] ~ D(…); end`
+# and lowers as that inner plate (`_expand_nested_cells!`): the response
+# keeps its name and each cell's other entries stay unread. Anything else
+# (a latent entry, a range of entries) is refused by `_desugar_cell_sample`.
+function _entry_observation(st, outer, data)
+    outer isa Symbol && st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) ||
+        return false
+    lhs = st.args[2]
+    Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref, 2) || return false
+    group = lhs.args[1]
+    return group.args[1] isa Symbol && group.args[2] === outer &&
+        _symbol_in(group.args[1], data) && _entry_index(lhs.args[2], group) !== nothing
+end
+
+function _entry_observation_plate(st, taken)
+    st = _entry_shared_law(st)
+    lhs = st.args[2]
+    group = lhs.args[1]
+    index = _entry_index(lhs.args[2], group)
+    entry = _cell_scan_fresh!(taken, Symbol(:_rkppl_entry_, group.args[1]))
+    return Expr(:macrocall, Symbol("@plate"), LineNumberNode(0, :rkppl_entry),
+        Expr(:for, Expr(:(=), entry, Expr(:call, :(:), index, index)),
+            Expr(:block, Expr(:call, st.args[1], Expr(:ref, group, entry), st.args[3]))))
+end
+
+# Each response is observed by one statement (single assignment, as at
+# model level): a cell's entry observation or inner plate selects a column
+# of its own, all reported as the response's `:pointwise` entry, so a second
+# statement on the same data would observe it twice. Names both statements.
+function _claim_observed_entries!(observed, cells, outer, data)
+    claim!(name, at) = if haskey(observed, name)
+        _sfail("single assignment: `$name` is observed by " *
+            "`$(string(observed[name]))` and again by `$(string(at))`; observe " *
+            "its entries in one statement, an inner loop `@plate for t in ks; " *
+            "$name[$outer][t] ~ D(…); end` whose law reads each entry's " *
+            "arguments by `t`")
+    else
+        observed[name] = at
+    end
+    response(lhs) = Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol &&
+        lhs.args[2] === outer && _symbol_in(lhs.args[1], data) ? lhs.args[1] : nothing
+    sample(c) = c isa Expr && (_is_sample(c) || _is_broadcast_sample(c))
+    for c in cells
+        inner = _plate_loop(c)
+        if inner !== nothing
+            for s in inner.args[2].args
+                sample(s) && Meta.isexpr(s.args[2], :ref, 2) || continue
+                name = response(s.args[2].args[1])
+                name === nothing || claim!(name, s)
+            end
+        elseif sample(c)
+            lhs = c.args[2]
+            name = response(Meta.isexpr(lhs, :ref, 2) && Meta.isexpr(lhs.args[1], :ref) ?
+                lhs.args[1] : lhs)
+            name === nothing || claim!(name, c)
+        end
+    end
+    return observed
+end
+
+# `y[e][j] .~ D(args…)` with an undotted constructor scores the values of
+# entry `j` under the one law `D(args…)`, shared by all of them (decision
+# `07s60xs`), so `args` must be numbers. The nested broadcast evaluates
+# each entry's law from that entry's arguments; with those checked numbers
+# (`_one_distribution_argument`, named after the authored statement) the
+# per-entry law is `D.(args…)`, the same law. Checking the selected column
+# instead would read every entry's arguments as one value.
+function _entry_shared_law(st)
+    _is_broadcast_sample(st) && !_external_rhs(st.args[3]) || return st
+    parts = _constructor_parts(st.args[3])
+    (parts === nothing || parts.dotted) && return st
+    checked = _check_cell_distributions(st)
+    return Expr(:call, :.~, checked.args[2], _dotted_spelling(checked.args[3]))
+end
+
+# One index of the cell's array `group`: a number or an expression naming
+# one (`k`, `k[i]`, `end - 1`), with `begin` and `end` indexing `group` as
+# Julia does. A colon, range, vector or tuple names several entries and
+# returns `nothing`; those are an inner plate over them.
+function _entry_index(k, group)
+    k isa Bool && return nothing
+    k isa Integer && return k
+    k === :(:) && return nothing
+    k isa Symbol && return _entry_bounds(k, group)
+    k isa Expr || return nothing
+    (k.head in (:vect, :tuple, :vcat, :hcat, :ncat, :comprehension, :generator, :...) ||
+        Meta.isexpr(k, :call) && k.args[1] in (:(:), :.., :UnitRange, :range)) &&
+        return nothing
+    return _entry_bounds(k, group)
+end
+
+# `begin`/`end` outside a nested `[]` index the cell's array.
+_entry_bounds(ex, group) =
+    ex === :end ? Expr(:call, GlobalRef(Base, :lastindex), group) :
+    ex === :begin ? Expr(:call, GlobalRef(Base, :firstindex), group) :
+    ex isa Expr && !Meta.isexpr(ex, :ref) ?
+        Expr(ex.head, (_entry_bounds(a, group) for a in ex.args)...) : ex
 
 function _expand_nested_cells!(cells, nested, observation_names, loop, outer, data, taken)
     index, domain = loop.args[1].args
@@ -70,6 +183,7 @@ function _expand_nested_cells!(cells, nested, observation_names, loop, outer, da
                 _sfail("nested plate output must designate both iterations, got $(repr(lhs))")
             end
         elseif _is_sample(st) || _is_broadcast_sample(st)
+            st = _entry_shared_law(st)
             lhs, law = st.args[2:3]
             (Meta.isexpr(lhs, :ref, 2) && lhs.args[2] === index &&
                 Meta.isexpr(lhs.args[1], :ref, 2) && lhs.args[1].args[2] === outer &&
