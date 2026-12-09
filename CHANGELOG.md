@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.611
+
+Emitted C++ no longer draws two Clang warnings under `-Wall -pedantic`, the
+flags CRAN checks an R package's `src/` with; GCC reported neither. An `if`
+or `while` statement on a parenthesized condition, such as an `==`
+comparison, is written `if (a == b)` rather than `if ((a == b))`, which
+Clang's `-Wparentheses-equality` reads as a mistyped assignment. A source with
+a Fourier transform reads the inline pocketfft header's `FORWARD` and
+`BACKWARD` constants, which Clang's `-Wunused-const-variable` reported as
+unused. The emitted code computes what it did before.
+
 ## 0.1.610
 
 A `@kernel` object, such as the distribution law `lognormal` or `normal`,

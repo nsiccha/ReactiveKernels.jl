@@ -55,12 +55,14 @@ namespace rk_cpp {
 // storage of its own. `fft_r2c` writes the n / 2 + 1 nonnegative frequencies
 // of the real x; pocketfft's packed result is computed in y's storage, one
 // number in, and the imaginary parts of the zero and, for even n, last
-// frequency are zero.
+// frequency are zero. The real transforms name pocketfft's FORWARD and
+// BACKWARD: a source that defines them and reads neither draws Clang's
+// -Wunused-const-variable (in -Wall), since the header is inline here.
 template<class T> RK_CPP_NOINLINE void fft_r2c(const T* x, int64_t n, std::complex<T>* y) {
   if (n < 1) return;
   T* packed = reinterpret_cast<T*>(y);
   for (int64_t j = 0; j < n; ++j) packed[j + 1] = x[j];
-  pocketfft::detail::pocketfft_r<T>(static_cast<size_t>(n)).exec(packed + 1, T(1), true);
+  pocketfft::detail::pocketfft_r<T>(static_cast<size_t>(n)).exec(packed + 1, T(1), pocketfft::detail::FORWARD);
   packed[0] = packed[1];
   packed[1] = T(0);
   if (n % 2 == 0) packed[n + 1] = T(0);
@@ -75,7 +77,7 @@ template<class T> RK_CPP_NOINLINE void fft_c2r(const std::complex<T>* y, int64_t
     x[2 * k - 1] = y[k].real();
     if (2 * k < n) x[2 * k] = y[k].imag();
   }
-  pocketfft::detail::pocketfft_r<T>(static_cast<size_t>(n)).exec(x, scale, false);
+  pocketfft::detail::pocketfft_r<T>(static_cast<size_t>(n)).exec(x, scale, pocketfft::detail::BACKWARD);
 }
 // The forward (e^{-2 pi i jk / n}) or backward transform of z, times `scale`.
 template<class T> RK_CPP_NOINLINE void fft_c2c(const std::complex<T>* z, int64_t n, std::complex<T>* out,

@@ -1263,7 +1263,7 @@ function _cpp_statement!(ctx, ex)
             arms = ex.args[2:end]
             length(arms) == 1 && _cpp_branch_unbound!(ctx, only(arms))
             slots = length(arms) == 2 ? _cpp_branch_open!(ctx, arms) : _CppBranchLocal[]
-            _cpp_line!(ctx, "if (" * condition * ") {")
+            _cpp_line!(ctx, "if (" * _cpp_statement_condition(condition) * ") {")
             paths = Dict{Symbol,Any}[]
             bottom = length(arms) == 2
             for (i, arm) in enumerate(arms)
@@ -1343,7 +1343,7 @@ function _cpp_statement!(ctx, ex)
                 release = _cpp_loop_release(mark, _cpp_loop_roots(ctx, ex))
                 pushfirst!(child.lines, release)
             end
-            _cpp_line!(ctx, "while (" * condition * ") {")
+            _cpp_line!(ctx, "while (" * _cpp_statement_condition(condition) * ") {")
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
             _cpp_line!(ctx, "}")
@@ -1682,6 +1682,46 @@ function _cpp_boolean(ctx, value)
     value = _cpp_bottom_as(ctx, value, Bool)
     value.T === Bool || _cpp_error(ctx, "non-Boolean control operand is not translated yet")
     value.code
+end
+
+# The condition of an `if` or `while` statement, which brings its own pair of
+# parentheses, without the pairs that enclose all of `code`: Clang's
+# -Wparentheses-equality (in -Wall) reads `if ((a == b))` as a mistyped
+# assignment. An operand whose parentheses this cannot match exactly (a
+# character literal or a comment, which RK does not emit) keeps them.
+function _cpp_statement_condition(code::AbstractString)
+    while _cpp_enclosed(code)
+        code = SubString(code, nextind(code, firstindex(code)), prevind(code, lastindex(code)))
+    end
+    String(code)
+end
+# Whether the parenthesis opening `code` closes at its last character. RK's
+# string literals hold no unescaped quote (`_cpp_string_literal`).
+function _cpp_enclosed(code::AbstractString)
+    startswith(code, '(') && endswith(code, ')') || return false
+    depth, quoted, escaped, previous = 0, false, false, ' '
+    for (i, c) in pairs(code)
+        if quoted
+            if escaped
+                escaped = false
+            elseif c == '\\'
+                escaped = true
+            elseif c == '"'
+                quoted = false
+            end
+        elseif c == '"'
+            quoted = true
+        elseif c == '\'' || (previous == '/' && (c == '/' || c == '*'))
+            return false
+        elseif c == '('
+            depth += 1
+        elseif c == ')'
+            depth -= 1
+            depth == 0 && return i == lastindex(code)
+        end
+        previous = c
+    end
+    false
 end
 
 function _cpp_index(ctx, value)
