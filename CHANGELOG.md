@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.611
+## 0.1.612
 
 `rk_logbesselix(nu, x)` is `log(besselix(nu, x)) = log(I_nu(x)) - x`, the
 logarithm of the exponentially scaled modified Bessel function of the first
@@ -45,6 +45,32 @@ SpecialFunctions is loaded.
 takes `ceil(25 - nu)`, where its trip count was a value, and its power series
 adds the terms after the first before adding 1. Its values still agree with
 SpecialFunctions to rounding.
+
+## 0.1.611
+
+`jax_source` translates anonymous functions (`i -> ...`, `(i,) -> ...`,
+`(i::T) -> ...`, multi-argument, zero-argument, `function (args...) ... end`,
+and desugared `do` blocks) passed to a `@kernel`, `@traceable`, source-provided
+or plain helper — as well as inline or local-variable lambda broadcasts and
+`map` — in both JAX device functions and host `prepare_data`.
+
+- Captures of outer data, parameters and module globals are lifted as explicit
+  helper parameters and remain runtime inputs; lambda parameters shadow outer
+  names of the same spelling (`(a,) -> w[a]`), and body-local assignments
+  (`t = ...`, `local a = ...`, conditionals) stay scoped to the lambda body.
+- Helper deduplication keys on the lambda's parameter names/types, line-number-
+  stripped body, defining module and capture representations, so two distinct
+  lambdas with the same argument types emit separate helpers while structurally
+  identical lambdas (including arrow vs `do`-block syntax) share one.
+- Loops, plates and scans inside callees stay runtime `jax.lax.fori_loop` /
+  `jax.vmap` / `jax.lax.scan` constructs rather than unrolling on data sizes.
+- Unsupported lambda constructs (destructuring parameters, default/keyword/
+  vararg parameters, `return` inside a lambda, rebinding or mutating outer
+  locals, argument type mismatch, or returning/storing a lambda in an array,
+  conditional, loop carry or function output) raise `JAXEmissionError` naming
+  the construct without leaking `<lambda>` into emitted Python.
+  (`test/test_jax_lambdas.jl`, `test/test_jax_host_constructs.jl`,
+  `packages/ReactiveKernelsPPL/test/test_lambda_arguments.jl`.)
 
 ## 0.1.610
 
