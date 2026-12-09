@@ -92,6 +92,12 @@ function _scan_parse_dist(call, what)
     # arguments have the same Julia value as the scalar constructor, but
     # must not turn an array argument into an implicitly vectorized prior.
     call = _cell_distribution_call(call, "@scan: $what"; one = true)
+    return _scan_parse_law(call, what)
+end
+
+# A scalar constructor call `Dist(args…)`, read as `_scan_parse_dist` reads
+# it once its arguments are numbers.
+function _scan_parse_law(call, what)
     p = _parse_prior(:_ppl_scan_draw, call, "@scan: $what", identity,
         _scan_bound, fam -> _scan_fail("$what: unknown distribution " *
             "`$(repr(fam))` (admitted: Normal, Cauchy, Exponential, Gamma, " *

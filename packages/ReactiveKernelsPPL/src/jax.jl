@@ -1191,6 +1191,28 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     hi
 end
 
+# A dotted seed or step of a cell's observed `@scan` (`_observed_scan_margins`).
+# An entry that is a number, under a law whose arguments are numbers, has one
+# density: the closure's body in line, the stated scalar density an undotted
+# statement translates to. An entry holding one value per margin has no JAX
+# translation yet.
+function ReactiveKernels._jax_lambda_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_observed_scan_margins), positional)
+    length(positional) >= 3 && Meta.isexpr(positional[1], :->) || return nothing
+    lambda, what = positional[1], positional[2]
+    params = lambda.args[1]
+    names = Symbol[p for p in (Meta.isexpr(params, :tuple) ? params.args : Any[params])]
+    values = ReactiveKernels._PyVal[ReactiveKernels._jax_expr(ctx, _observed_scan_margin_operand(a))
+        for a in positional[3:end]]
+    all(v -> v.T isa Type && v.T <: Real, values) || ReactiveKernels._jax_error(
+        "@scan: ", what isa QuoteNode ? what.value : what, " observes an entry holding ",
+        "one value per margin, which has no JAX translation yet", ReactiveKernels._jax_where(ctx))
+    return ReactiveKernels._jax_inline_lambda(ctx, names, lambda.args[2], values)
+end
+# A shared law's argument is `Ref(a)` for the broadcast: `a` itself here.
+_observed_scan_margin_operand(a) =
+    Meta.isexpr(a, :call, 2) && a.args[1] == GlobalRef(Base, :Ref) ? a.args[2] : a
+
 # A top-level observed `@scan` array (`_observed_scan_values`): the scan reads
 # it entry by entry, so its value passes through. With the scan's length, the
 # array holds one entry per scan index, or one entry (an absent array's

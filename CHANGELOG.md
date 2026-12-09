@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.588
+
+A nested plate cell whose value is a tuple or named tuple holding a number
+beside an array, such as a scan's carried value with a vector of densities,
+is now copied field by field with concrete types. Before, the copy went
+through `deepcopy`, and the prepared program dispatched at run time on every
+evaluation, with a type-stability warning naming `_replicated_snapshot` and
+`runtime_generic_augfwd` calls in native Enzyme's reverse pass.
+
+`jax_source` lets an integration translate a model call that takes an
+anonymous function itself (`ReactiveKernels._jax_lambda_call`), for example
+by translating the function's body in line on its translated arguments
+(`ReactiveKernels._jax_inline_lambda`). Without such a translation, an
+anonymous function in model code remains an emission error.
+
 ## 0.1.587
 
 A kernel that calls a callable object by its bare name, such as

@@ -4577,6 +4577,10 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
        positional[1] isa Expr && positional[1].head === :->
         return _jax_source_ntuple(ctx, positional...)
     end
+    if ctx.host === nothing && isempty(kwargs) && any(a -> Meta.isexpr(a, :->), positional)
+        v = _jax_lambda_call(ctx, f, positional)
+        v === nothing || return v
+    end
     values = _jax_positional_values(ctx, positional)
     isempty(kwargs) && _kernel_literal_power(head, positional) &&
         return _jax_call(ctx, Base.literal_pow,
@@ -4602,6 +4606,28 @@ _jax_literal_power_operands(ctx, f, x, n::Int) =
 # A compiler integration may decode its own closed, quoted constructor syntax
 # before ordinary expression translation. Model inputs remain runtime values.
 _jax_structural_call(ctx::_JaxContext, f, positional) = nothing
+
+# A callee that takes an anonymous function in model code may translate the
+# call itself, from its untranslated arguments; model code has no
+# translation of an anonymous function as a value (`_jax_expr(ctx, Val(:->), ex)`).
+_jax_lambda_call(ctx::_JaxContext, f, positional) = nothing
+
+# `body` translated with each of `params` bound to the value `values` holds
+# at its position, in a local frame of its own: an anonymous function called
+# in line on translated arguments.
+function _jax_inline_lambda(ctx::_JaxContext, params::Vector{Symbol}, body,
+        values::Vector{_PyVal})
+    saved = ctx.locals
+    try
+        ctx.locals = copy(saved)
+        for (p, v) in zip(params, values)
+            ctx.locals[p] = v
+        end
+        return _jax_expr(ctx, body)
+    finally
+        ctx.locals = saved
+    end
+end
 
 # A literal/type-level tuple arity is structural, unlike a data-derived
 # collection length. Record its fields in order, with runtime captures and

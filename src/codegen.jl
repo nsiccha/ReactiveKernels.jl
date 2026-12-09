@@ -8963,9 +8963,17 @@ end
 
 # A position's array-valued cells must outlive the scalar call's input and
 # scratch storage. Keep their representation, including views, while owning
-# everything they reference. Dense arrays use a concrete recursive copy; Julia
-# supplies the type-preserving copy for other containers.
-_replicated_snapshot(value) = deepcopy(value)
+# everything they reference. Dense arrays, tuples and named tuples use a
+# concrete recursive copy, and a bits value is its own snapshot; Julia
+# supplies the type-preserving copy for other containers. `deepcopy` is
+# called on an unspecialized argument, so a cell holding a number beside an
+# array (a scan's carried value with a vector of densities) would dispatch
+# at run time on every copy.
+_replicated_snapshot(value::T) where {T} = isbitstype(T) ? value : deepcopy(value)
+_replicated_snapshot(value::Tuple{Vararg{Any,N}}) where {N} =
+    ntuple(i -> _replicated_snapshot(getfield(value, i)), Val(N))
+_replicated_snapshot(value::NamedTuple{K}) where {K} =
+    NamedTuple{K}(_replicated_snapshot(Tuple(value)))
 function _replicated_snapshot(value::Array{T,N}) where {T,N}
     isbitstype(T) && return copy(value)
     result = similar(value)
