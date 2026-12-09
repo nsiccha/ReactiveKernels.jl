@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.607
+
+A non-allocating program types a lazy branch's value by Julia's inference of
+the whole branch, narrowed by what its arms compute, instead of joining its two
+arms. When the argument types decide the condition
+(`typeof(past) <: AbstractMatrix ? f(past) : g(past)`), the arm they rule out
+need not type for those arguments: its `Any` no longer widens the branch's
+value, so the values read from it stay concretely typed and a plate over them
+keeps a typed lane slot. Before, such a program warned that
+`ReactiveKernels._lane_acquire` is not type stable, and
+`type_stability = :error` refused it, although the kernel itself was type
+stable. BayesianRegressionModels' multi-patch renewal models hit this through
+the `renewal` operator, whose entry branches on the type of `past`
+(`test/test_branch_regions_nonallocating.jl`).
+
 ## 0.1.606
 
 `jax_source` with prepared data computes the data-only recipes of an

@@ -1849,11 +1849,26 @@ function _nonalloc_value_types(p::Plan, argument_types)
     for r in p.recipes
         arms = _region_arms(r.op)
         arms === nothing && continue
+        joined = Dict{ValueId,Any}()
         for arm in arms
             inputs = [get(types, canon_id(p.graph, v.id), Any) for v in arm.have]
             for (id, T) in _nonalloc_value_types(arm, inputs)
-                types[id] = haskey(types, id) ? typejoin(types[id], T) : T
+                joined[id] = haskey(joined, id) ? typejoin(joined[id], T) : T
             end
+        end
+        # A region's value is bounded from above both by the inference of its
+        # whole operation, the type the plan's later values were computed from
+        # above, and by the join of its arms' values, so by their intersection
+        # (`_nonalloc_tighter_type`). The join alone widened it: an arm the
+        # condition rules out for these input types (the `else` of
+        # `typeof(past) <: AbstractMatrix ? f(past) : g(past)` for a matrix)
+        # can be untypable, `Any`, and every value read from the region then
+        # lost its type, down to a `Ref{Any}` lane slot for a plate over it.
+        outputs = Set(canon_id(p.graph, v.id) for v in r.outputs)
+        for (id, T) in joined
+            types[id] = id in outputs && haskey(types, id) ?
+                _nonalloc_tighter_type(types[id], T) :
+                haskey(types, id) ? typejoin(types[id], T) : T
         end
     end
     types
