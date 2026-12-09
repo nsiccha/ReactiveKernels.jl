@@ -15,6 +15,7 @@ uint64_t unused_results(unsigned char *dst, const unsigned char *src, uint64_t n
 uint64_t undefined_incoming(uint64_t c, uint64_t x, double *out);
 uint64_t in_range(uint64_t x, uint64_t y, uint64_t n);
 uint64_t high_product(uint64_t x);
+uint64_t assumed(const uint64_t *index, const uint64_t *value, uint64_t n);
 
 static uint64_t calls;
 uint64_t counted(uint64_t n) { ++calls; return 10 * n + calls; }
@@ -88,5 +89,10 @@ int main(void) {
 
   check("high_product", 0, high_product(UINT64_MAX), UINT64_MAX - 1);
   check("high_product", 1, high_product(UINT64_C(1) << 32), 1);
+
+  static const uint64_t index[5] = {3, 1, 4, 1, 5};
+  static const uint64_t value[5] = {10, 20, 30, 40, 50};
+  check("assumed", 0, assumed(index, value, 5), 150);
+  check("assumed", 1, assumed(index, value, 1), 10);
   return failures != 0;
 }
