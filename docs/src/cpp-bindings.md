@@ -183,6 +183,14 @@ inst/rk/provenance.json` it compares a regeneration with that recorded
 provenance and writes nothing. Tool paths may move; the payload and tool
 digests must match.
 
+Neither file ships a host path (0.1.593). A path below the export
+directory, or the directory of the export's input, plugin, a tool or a
+tool's resolved binary, is written `${export}/…`, `${input_dir}/…`,
+`${enzyme_plugin_dir}/…`, `${clang_dir}/…` or `${clang_binary_dir}/…`.
+`--root NAME=PATH` names another root, such as an `export.py --isystem`
+directory: `--root BH=…` for Boost headers. Any other absolute path is
+refused, with the paths listed.
+
 `tool_inventory.py RK_ROOT OUTPUT` records a clean checkout's commit and file
 digests, for a generation step on a host without Git; `vendor.py
 --tool-inventory` checks the tools against it.

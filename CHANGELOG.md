@@ -16,6 +16,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.593
+
+- `benchmark/cpp_export/vendor.py` no longer ships host paths. The manifest it
+  vendors into `inst/<name>/` and the tool versions in `provenance.json`
+  carried the export's absolute paths: its input, plugin and tool binaries,
+  its include directories and its output, and clang's `InstalledDir`. Each
+  path below a named root is now written `${NAME}/rest`. The roots are:
+  - the export directory, `${export}`;
+  - the directories of the manifest's input and plugin, `${input_dir}` and
+    `${enzyme_plugin_dir}`;
+  - each tool's directory as the commands name it, such as `${clang_dir}`,
+    and its resolved binary's, such as `${clang_binary_dir}`;
+  - one for each new `--root NAME=PATH`.
+
+  Any other absolute path is refused, with the paths listed. `export.py`
+  records each tool's `program` beside its `path` for this purpose. The vendored manifest is JSON written by `vendor.py`,
+  not the export's bytes; the provenance still records that manifest's digest.
+  With `--verify-against`, relocated tools still pass, since their versions
+  are compared in this form.
+- **Breaking:** an export run with `export.py --isystem DIR` needs
+  `--root NAME=DIR` (or a parent of `DIR`) to vendor, for example
+  `--root BH=<BH's installed directory>` for Boost headers. A provenance
+  written by an earlier `vendor.py` records the raw tool versions, so verifying
+  a regeneration against it reports `export.versions`: vendor again.
+
 ## 0.1.592
 
 On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,

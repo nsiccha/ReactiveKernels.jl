@@ -370,29 +370,57 @@ end
     python = Sys.which("python3")
     if python !== nothing
         mktempdir() do dir
+            dir = realpath(dir)  # as vendor.py resolves EXPORT_DIR
             export_dir, package = joinpath(dir, "export"), joinpath(dir, "pkg")
             mkpath(export_dir); mkpath(package)
             write(joinpath(package, "DESCRIPTION"), "Package: rkvendortest\nVersion: 0.0.1\n")
             write(joinpath(export_dir, "kernel.c"), "/* RK_CPP_THIRD_PARTY_NOTICE x */\nint f(void) { return 0; }\n")
             write(joinpath(export_dir, "kernel.h"), "int f(void);\n")
             digest(path) = bytes2hex(open(sha256, path))
-            manifest(artifacts) = write(joinpath(export_dir, "manifest.json"), """{"input_sha256": "i",
-                "enzyme_plugin_sha256": "e", "versions": {}, "tool_binaries": {}, "artifacts": {$artifacts}}""")
+            # The host paths an `export.py` manifest records, below this directory.
+            manifest(artifacts) = write(joinpath(export_dir, "manifest.json"), """{"input": "$dir/model/m.cpp",
+                "input_sha256": "i", "enzyme_plugin": "$dir/plugin/LLVMEnzyme-21.so", "enzyme_plugin_sha256": "e",
+                "versions": {"clang": "clang version 21\\nInstalledDir: $dir/llvm/bin\\n"},
+                "tool_binaries": {"clang": {"program": "$dir/bin/clang++-21", "path": "$dir/llvm/bin/clang", "sha256": "c"}},
+                "commands": [["$dir/bin/clang++-21", "-isystem", "$dir/BH/include", "$dir/model/m.cpp",
+                    "-o", "$export_dir/kernel.c"], ["$dir/llvm/bin/opt", "-load-pass-plugin=$dir/plugin/LLVMEnzyme-21.so"]],
+                "artifacts": {$artifacts}}""")
             manifest("\"kernel.c\": \"$(digest(joinpath(export_dir, "kernel.c")))\", \"kernel.h\": \"0\"")
             vendor = `$python $(joinpath(EXPORT, "vendor.py")) $export_dir $package --package rkvendortest`
             log = joinpath(dir, "vendor.log")
             @test !success(pipeline(vendor; stdout = log, stderr = log))
             @test occursin("kernel.h differs from the export manifest", read(log, String))
             manifest(join(("\"$f\": \"$(digest(joinpath(export_dir, f)))\"" for f in ("kernel.c", "kernel.h")), ", "))
+            # A host path no root covers (an `export.py --isystem` directory) is
+            # not shipped: the refusal names it, and `--root` names its root.
+            @test !success(pipeline(vendor; stdout = log, stderr = log))
+            @test occursin("no root covers", read(log, String))
+            @test occursin("$dir/BH/include", read(log, String))
+            @test !success(pipeline(`$vendor --root 1BH=$dir/BH`; stdout = log, stderr = log))
+            @test occursin("--root takes a new NAME=ABSOLUTE_PATH", read(log, String))
+            vendor = `$vendor --root BH=$dir/BH`
             run_logged(vendor, log)
             @test read(joinpath(package, "src", "rk_kernel.c")) == read(joinpath(export_dir, "kernel.c"))
             @test read(joinpath(package, "inst", "rk", "NOTICE"), String) == "/* RK_CPP_THIRD_PARTY_NOTICE x */\n"
             @test isfile(joinpath(package, "inst", "rk", "licences", "ReactiveKernels-LICENSE.txt"))
+            shipped = read(joinpath(package, "inst", "rk", "manifest.json"), String)
+            provenance = read(joinpath(package, "inst", "rk", "provenance.json"), String)
+            @test !occursin(dir, shipped) && !occursin(dir, provenance)
+            # A tool's program (here a link) and its binary have roots of their own.
+            for written in ("\"\${clang_dir}/clang++-21\"", "\"\${clang_binary_dir}/clang\"", "\"\${BH}/include\"",
+                    "\"\${input_dir}/m.cpp\"", "\"\${export}/kernel.c\"",
+                    "\"-load-pass-plugin=\${enzyme_plugin_dir}/LLVMEnzyme-21.so\"",
+                    "\"\${clang_binary_dir}/opt\"", "InstalledDir: \${clang_binary_dir}\\n")
+                @test occursin(written, shipped)
+            end
+            @test occursin("InstalledDir: \${clang_binary_dir}\\n", provenance)
+            # The provenance keeps the digest of the export's own manifest.
+            @test occursin(digest(joinpath(export_dir, "manifest.json")), provenance)
             run_logged(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
             @test occursin("VENDOR_VERIFY_PASS", read(log, String))
-            # Producer tool paths may move; the tool bytes and vendored C may not.
+            # Producer tools may move; the tool bytes and vendored C may not.
             m = joinpath(export_dir, "manifest.json")
-            write(m, replace(read(m, String), "\"versions\": {}" => "\"tool_path\": \"/relocated/clang\", \"versions\": {}"))
+            write(m, replace(read(m, String), "$dir/llvm/bin" => "$dir/relocated/llvm-21/bin"))
             run_logged(`$vendor --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
             @test occursin("VENDOR_VERIFY_PASS", read(log, String))
             write(joinpath(export_dir, "kernel.h"), "int f(void); /* changed */\n")
@@ -419,7 +447,7 @@ end
                 inventory_cmd = `$python $(joinpath(scripts, "tool_inventory.py")) $root $inventory`
                 run_logged(inventory_cmd, log)
                 mv(joinpath(root, ".git"), joinpath(dir, "git-metadata"))
-                inventoried = `$python $(joinpath(scripts, "vendor.py")) $export_dir $package --package rkvendortest --tool-inventory $inventory`
+                inventoried = `$python $(joinpath(scripts, "vendor.py")) $export_dir $package --package rkvendortest --root BH=$dir/BH --tool-inventory $inventory`
                 run_logged(inventoried, log)
                 open(io -> write(io, "\n# changed tool\n"), joinpath(scripts, "export.py"), "a")
                 @test !success(pipeline(inventoried; stdout = log, stderr = log))
@@ -566,6 +594,8 @@ end
                 run_logged(`$python $(joinpath(EXPORT, "vendor.py")) $(joinpath(dir, "export")) $package --package rkbindgrad --source $(joinpath(dir, "rk_bindings.c")) --source $(joinpath(dir, "rk_registration.cpp"))`, log)
                 provenance = joinpath(package, "inst", "rk", "provenance.json")
                 @test occursin("\"src/rk_kernel.c\"", read(provenance, String))
+                # The export ran below `dir`; no path below it ships.
+                @test !occursin(realpath(dir), read(joinpath(package, "inst", "rk", "manifest.json"), String))
                 run_logged(`$python $(joinpath(EXPORT, "vendor.py")) $(joinpath(dir, "export")) $package --package rkbindgrad --source $(joinpath(dir, "rk_bindings.c")) --source $(joinpath(dir, "rk_registration.cpp")) --verify-against $provenance`, log)
                 @test occursin("VENDOR_VERIFY_PASS", read(log, String))
                 run_logged(`Rscript --vanilla -e "Rcpp::compileAttributes('$package')"`, log)
