@@ -16,6 +16,35 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.391
+
+Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A `@plate` cell observes one entry of its index's bound array outside a
+  `@scan`: `y[i][k] ~ D(…)`, or `y[i][k] .~ D.(…)` when the entry holds
+  one value per margin. It is the statement of the one-iteration loop
+  `@plate for t in k:k; y[i][t] ~ D(…); end`, and lowers as it, so each
+  cell's other entries stay unread, `:pointwise.y` holds one array per
+  cell with the entry's density (dotted, its margins' densities),
+  predictions draw that entry, and a binding without `y` is a prediction
+  design. `k` is one index: a number, data such as `k[i]`, a cell local,
+  or an expression with `begin` and `end`. Before, lowering failed with
+  ``cell refs index a bare column (`v[i]`)``.
+- In an entry statement and in an inner `@plate` loop alike, an undotted
+  constructor under `.~` is one law every margin of the entry shares
+  (`y[i][t] .~ Normal(mu, 1)`); its arguments must be numbers, and a
+  refusal names the authored statement and the dotted spelling. Before,
+  the inner loop refused it as `Normal(y_selected_argument[i], 1)`.
+- An entry statement lowering cannot take names itself and its remedy: a
+  latent entry (`z[i][1] ~ …`, not bound data) points to the whole
+  per-index declaration `z[i] .~ D.(…)`, and several entries in one
+  statement (`y[i][1:2] .~ …`) to an inner `@plate` loop. Two statements
+  observing entries of one response in cells (two entries, or two inner
+  loops) are refused at lowering as a single-assignment error naming both
+  statements; before, building failed with `pointwise observation names
+  must be unique`.
+
 ## 0.1.390
 
 - A cut of a built program takes its given values by name, and its data by

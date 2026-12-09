@@ -7290,6 +7290,8 @@ function _desugar_cell_sample(c, ivar, rkind, line, data, plate_defs, ctx,
                              "prior outside the plate, or state a density " *
                              "factor on a vector definition's entries " *
                              "outside the plate (`d .~ Normal.(0, s)`)")
+    Meta.isexpr(lhs, :ref) && Meta.isexpr(lhs.args[1], :ref) &&
+        _cell_entry_error(c, ivar, data)
     (lhs isa Expr && lhs.head === :ref && length(lhs.args) >= 2 &&
         lhs.args[1] isa Symbol && lhs.args[2] === ivar &&
         all(a -> a isa Integer && !(a isa Bool) && a >= 1, lhs.args[3:end])) ||
@@ -7426,10 +7428,25 @@ function _cell_lhs_error(lhs, ivar)
     length(lhs.args) == 2 || return _sfail(
         "one-dimensional cell refs only (`v[$ivar]`)")
     lhs.args[1] isa Symbol || return _sfail(
-        "cell refs index a bare column (`v[$ivar]`)")
+        "cell refs index a bare column (`v[$ivar]`) — got $(repr(lhs))")
     return _sfail("cell reads index the loop variable (`v[$ivar]`) or " *
                   "gather through an index column (`v[g[$ivar]]`) — got " *
                   "$(repr(lhs)) (cross-index reads need `@scan`)")
+end
+
+# A cell statement on entries of an indexed array, `v[i][k] ~ …`, that
+# `_entry_observation` did not lower: name it and the spellings that do.
+function _cell_entry_error(c, ivar, data)
+    lhs = c.args[2]
+    name = lhs.args[1].args[1]
+    why = name isa Symbol && !_symbol_in(name, data) ?
+        "`$name` is not bound data; a latent array per index is declared " *
+        "whole, `$name[$ivar] .~ D.(…)`, and read as `$name[$ivar][k]`" :
+        "a cell observes one entry of its index's bound array, " *
+        "`y[$ivar][k] ~ …` with `k` one index, or several through an " *
+        "inner loop, `@plate for t in ks; y[$ivar][t] ~ …; end`"
+    return _sfail("cell statement `$(string(c))` does not lower: $why " *
+                  "(rkppl-use §13)")
 end
 
 # `v[g[i]]`: a gather through the data index column `g` (Julia indexing —
