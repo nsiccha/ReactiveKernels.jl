@@ -163,9 +163,15 @@ and Clang compile without a warning under those flags, which computes the
 same values in machine code within 1% of the size:
 
 - The variable of a call result that nothing reads, memset's for example, is
-  declared possibly unused. memset, memcpy and memmove come from
-  `<string.h>` instead of a declaration with LLVM's types, which Clang calls
-  an incompatible redeclaration of a library function.
+  declared possibly unused. `memset`, `memcpy`, `memmove` and `memcmp` come
+  from `<string.h>`, and `malloc`, `calloc`, `realloc`, `aligned_alloc`,
+  `free`, `abort`, `exit` and `_Exit` come from `<stdlib.h>`, instead of
+  declarations with LLVM's types, which Clang calls an incompatible
+  redeclaration of a library function (including on Darwin, where `uint64_t`
+  is `unsigned long long` while `size_t` is `unsigned long`, and where a
+  bare `free` or `abort` would also clash with Windows `dllimport`).
+  `defineTrap` omits its bare `extern void abort(void);` under `__GNUC__`
+  and includes `<stdlib.h>` on other compilers.
 - An instruction that nothing uses and that has no effect is not written.
   llvm-cbe leaves such instructions when it erases an `llvm.assume`: the
   comparison assumed, and the values only that comparison read, such as an
@@ -226,8 +232,10 @@ thread-local and linkonce variables in two linked files and five threads, and
 against LLVM's own code, and the stack frame of a chain. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
-compiles without a warning under `-Wall -pedantic`, and that phis read their
-value or share a variable where they can and compute what LLVM computes,
+compiles without a warning under `-Wall -pedantic` on the host compilers and
+for Clang's `arm64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-w64-windows-gnu` and `aarch64-linux-gnu` targets, and that phis read
+their value or share a variable where they can and compute what LLVM computes,
 also where sharing would be wrong.
 Details, limits and
 tested compilers are recorded in `llvm-cbe-compat.txt`.

@@ -36,14 +36,32 @@
 ;   Upstream erases llvm.assume and prints a comparison only where it is
 ;   used, so it assigned the load and the umin each to a variable that
 ;   nothing reads (-Wunused-but-set-variable).
+; allocated_copy: C library allocation, memory and exit functions, plus
+;   llvm.trap. Upstream printed prototypes from LLVM's types: malloc, calloc,
+;   realloc and aligned_alloc took uint64_t, which differs from size_t on
+;   Darwin (unsigned long long vs unsigned long); memcmp, exit and _Exit
+;   differed in signedness on every target; and free or defineTrap's bare
+;   abort clashes with dllimport on Windows once <stdlib.h> is included.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
 @llvm.compiler.used = appending global [2 x ptr] [ptr @kept, ptr @kept_alias], section "llvm.metadata"
 @kept_alias = internal alias double (double), ptr @kept
+@expected_tag = private unnamed_addr constant [4 x i8] c"\04\05\06\07", align 1
 
 declare ptr @memset(ptr, i32, i64)
 declare ptr @memcpy(ptr, ptr, i64)
+declare ptr @memmove(ptr, ptr, i64)
+declare i32 @memcmp(ptr, ptr, i64)
+declare noalias ptr @malloc(i64) allocsize(0)
+declare noalias ptr @calloc(i64, i64) allocsize(0, 1)
+declare noalias ptr @realloc(ptr, i64) allocsize(1)
+declare noalias ptr @aligned_alloc(i64, i64) allocsize(1)
+declare void @free(ptr)
+declare void @abort()
+declare void @exit(i32)
+declare void @_Exit(i32)
+declare void @llvm.trap()
 declare i64 @counted(i64)
 declare i64 @bound(i64)
 declare i64 @llvm.umin.i64(i64, i64)
@@ -194,4 +212,62 @@ loop:
 
 exit:
   ret i64 %sum
+}
+
+; Copies n bytes of src into a malloc block, checks it differs from a zeroed
+; calloc block, grows the block to 2*n with realloc, copies the first half to
+; the second with memmove, compares both halves and the second half against
+; @expected_tag with memcmp, and frees both blocks. Non-zero mode arms call
+; abort, exit, _Exit and llvm.trap so their declarations and defineTrap are
+; checked alongside <stdlib.h>.
+define i64 @allocated_copy(ptr %src, i64 %n, i32 %mode) {
+entry:
+  switch i32 %mode, label %work [
+    i32 1, label %do_abort
+    i32 2, label %do_exit
+    i32 3, label %do_cexit
+    i32 4, label %do_trap
+  ]
+
+do_abort:
+  call void @abort()
+  unreachable
+
+do_exit:
+  call void @exit(i32 %mode)
+  unreachable
+
+do_cexit:
+  call void @_Exit(i32 %mode)
+  unreachable
+
+do_trap:
+  call void @llvm.trap()
+  unreachable
+
+work:
+  %a = call ptr @malloc(i64 %n)
+  %m1 = call ptr @memcpy(ptr %a, ptr %src, i64 %n)
+  %b = call ptr @calloc(i64 %n, i64 1)
+  %c0 = call i32 @memcmp(ptr %a, ptr %b, i64 %n)
+  %n2 = shl i64 %n, 1
+  %r = call ptr @realloc(ptr %a, i64 %n2)
+  %hi = getelementptr inbounds i8, ptr %r, i64 %n
+  %m2 = call ptr @memmove(ptr %hi, ptr %r, i64 %n)
+  %c1 = call i32 @memcmp(ptr %r, ptr %hi, i64 %n)
+  %c2 = call i32 @memcmp(ptr %hi, ptr @expected_tag, i64 4)
+  %byte = load i8, ptr %hi, align 1
+  call void @free(ptr %r)
+  call void @free(ptr %b)
+  %nz = icmp ne i32 %c0, 0
+  %eq1 = icmp eq i32 %c1, 0
+  %eq2 = icmp eq i32 %c2, 0
+  %p0 = select i1 %nz, i64 1000, i64 0
+  %p1 = select i1 %eq1, i64 100, i64 0
+  %p2 = select i1 %eq2, i64 10, i64 0
+  %bw = zext i8 %byte to i64
+  %s0 = add i64 %p0, %p1
+  %s1 = add i64 %s0, %p2
+  %s2 = add i64 %s1, %bw
+  ret i64 %s2
 }
