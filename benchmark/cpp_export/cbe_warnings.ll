@@ -30,6 +30,12 @@
 ; kept: an internal function that only llvm.compiler.used names, as the
 ;   digamma that RK keeps for Enzyme's derivative of lgamma. Upstream wrote
 ;   a static function nothing calls (-Wunused-function).
+; assumed: values that only an llvm.assume reads, through the comparison it
+;   assumes, as in Enzyme's reverse passes: an index loaded from a cache
+;   that is assumed not zero, and an llvm.umin assumed equal to a count.
+;   Upstream erases llvm.assume and prints a comparison only where it is
+;   used, so it assigned the load and the umin each to a variable that
+;   nothing reads (-Wunused-but-set-variable).
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -40,6 +46,8 @@ declare ptr @memset(ptr, i32, i64)
 declare ptr @memcpy(ptr, ptr, i64)
 declare i64 @counted(i64)
 declare i64 @bound(i64)
+declare i64 @llvm.umin.i64(i64, i64)
+declare void @llvm.assume(i1)
 
 define internal double @kept(double %x) {
   %y = fmul double %x, 2.0
@@ -157,4 +165,33 @@ define i64 @high_product(i64 %x) {
   %h = lshr i128 %m, 64
   %r = trunc i128 %h to i64
   ret i64 %r
+}
+
+; The sum of value[i] for i from n - 1 down to 0, for n >= 1, read backwards
+; as a reverse pass reads its tape: index[i] is not zero, and the loop's
+; first i, n - 1, is the smaller of n and n - 1.
+define i64 @assumed(ptr %index, ptr %value, i64 %n) {
+entry:
+  %last = add nsw i64 %n, -1
+  %umin = call i64 @llvm.umin.i64(i64 %n, i64 %last)
+  %first = icmp eq i64 %last, %umin
+  call void @llvm.assume(i1 %first)
+  br label %loop
+
+loop:
+  %i = phi i64 [ %last, %entry ], [ %next, %loop ]
+  %acc = phi i64 [ 0, %entry ], [ %sum, %loop ]
+  %pi = getelementptr inbounds i64, ptr %index, i64 %i
+  %k = load i64, ptr %pi, align 8
+  %nonzero = icmp ne i64 %k, 0
+  call void @llvm.assume(i1 %nonzero)
+  %pv = getelementptr inbounds i64, ptr %value, i64 %i
+  %x = load i64, ptr %pv, align 8
+  %sum = add i64 %acc, %x
+  %done = icmp eq i64 %i, 0
+  %next = add nsw i64 %i, -1
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret i64 %sum
 }

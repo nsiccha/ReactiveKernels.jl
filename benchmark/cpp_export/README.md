@@ -166,6 +166,10 @@ same values in machine code within 1% of the size:
   declared possibly unused. memset, memcpy and memmove come from
   `<string.h>` instead of a declaration with LLVM's types, which Clang calls
   an incompatible redeclaration of a library function.
+- An instruction that nothing uses and that has no effect is not written.
+  llvm-cbe leaves such instructions when it erases an `llvm.assume`: the
+  comparison assumed, and the values only that comparison read, such as an
+  index an Enzyme gradient loads from its cache and assumes is not zero.
 - A phi that takes `undef` or `poison` on one edge leaves its temporary unset
   on that path. The temporary is initialized with itself, the idiom GCC and
   Clang take for a value left indeterminate on purpose, and its address is

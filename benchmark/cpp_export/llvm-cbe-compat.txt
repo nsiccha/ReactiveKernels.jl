@@ -734,6 +734,37 @@ other nine, 2727015a...f8e5 as above):
   GCC and Clang here, and GCC 15.2 (gnu17, gnu23), Clang 21 (gnu17) and
   Clang 22 (gnu17, gnu23) compile it at -O2 -Wall -pedantic without a
   warning.
+- Assumptions (snag vendored-c-unuse-959f4960): EpiNow2's two-program
+  export with the static Enzyme plugin of dogfood 9423ee9f (rkppl
+  0131568fe, optimized.ll SHA-256 9887c93e...198e), through the exporter
+  with the eleven patches above (01dc62c8...ae0b), gave C on which GCC 15.2
+  and Clang 21 (-std=gnu11 -fPIC -Wall -pedantic, -O2 and -O0) warned six
+  times, each unused-but-set-variable, in four reverse passes. Each such
+  variable's only use in LLVM was a comparison whose only use was
+  llvm.assume: an index loaded from an Enzyme cache and assumed not zero
+  (four), and an llvm.umin assumed equal to a loop count (two). llvm-cbe's
+  intrinsic lowering erases llvm.assume, the comparison is printed only
+  where it is used, and so the load or call it read was assigned to a
+  variable that nothing reads. After lowering, the patch now erases every
+  instruction that has no use and no effect (isInstructionTriviallyDead),
+  then those only they used. A call with an effect, such as memset's,
+  stays, and its variable is declared possibly unused as before.
+  cbe_warnings.ll's assumed holds both forms; the eleven-patch exporter's C
+  for it draws the two warnings ('llvm_cbe_k', 'llvm_cbe_umin') from GCC
+  15.2 and Clang 21. With the change, check_cbe_compat.sh prints 111
+  PASS lines for the exporter with all twelve patches (SHA-256
+  03248cce...bcbc) and passes; without the phi patch (b1ce3db4...73b8) it
+  passes every earlier section (99 PASS lines) and fails the phi
+  section, as before; check_cbe_int_widths.sh passes. EpiNow2's C from the
+  eleven patches with this change differs from the reported C only by the
+  six declarations and six assignments and the numbers of later anonymous
+  temporaries: nothing else in that module was dead. GCC 15.2 and Clang 21
+  (-std=gnu11 -fPIC -Wall -Wextra -pedantic, -O2 and -O0) report only
+  -Wextra's 30 unused-parameter, as before, and the -O2 objects of both
+  compilers disassemble identically to those of the reported C (text
+  1,153,879 and 1,379,610 bytes). The patch applies before and after every
+  subset of the nine patches after the compat patch and gives the same
+  tree both ways (512 subsets).
 
 phis (llvm-cbe-phi-coalescing.patch; it calls functions of the freeze,
 aggregate-chain and warnings patches, so it applies after them and the compat
