@@ -104,6 +104,8 @@ import jax
 exec(open(sys.argv[2]).read())
 f = getattr(module, sys.argv[3])
 first, rest = ARGS[0], ARGS[1:]
+# `eager`: call the functions as they are, NumPy arguments and all, not jitted.
+jit = (lambda g: g) if sys.argv[6] == "eager" else jax.jit
 if sys.argv[5] in ("prepare", "arguments"):
     prepared = module.prepare_data(**raw_data(rest))
     prepared = _rk_forced_layout(module, prepared)
@@ -112,10 +114,10 @@ else:
     call = lambda u: f(u, *rest)
 if sys.argv[5] == "arguments":
     # The prepared data traced as arguments, not closed over.
-    value = jax.jit(f)(first, **prepared)
+    value = jit(f)(first, **prepared)
     derivative_function, derivative_kwargs = f, prepared
 else:
-    value = jax.jit(call)(first)
+    value = jit(call)(first)
     derivative_function, derivative_kwargs = call, {}
 
 def jl(x):
@@ -135,28 +137,29 @@ def jl(x):
 
 out = "(value = " + jl(value)
 if sys.argv[4] == "grad":
-    out += ", grad = " + jl(jax.jit(jax.grad(derivative_function))(first, **derivative_kwargs))
+    out += ", grad = " + jl(jit(jax.grad(derivative_function))(first, **derivative_kwargs))
 elif sys.argv[4] == "joint":
     # Value and gradient from one jax.value_and_grad, as a sampler takes them.
-    joint_value, joint_grad = jax.jit(jax.value_and_grad(derivative_function))(first, **derivative_kwargs)
+    joint_value, joint_grad = jit(jax.value_and_grad(derivative_function))(first, **derivative_kwargs)
     out += ", joint_value = " + jl(joint_value) + ", grad = " + jl(joint_grad)
 print(out + ",)")
 """
 
 """
-    rk_jax_evaluate(src, name, args; grad = false, prepare = false) -> (; value, grad)
+    rk_jax_evaluate(src, name, args; grad = false, prepare = false, jit = true) -> (; value, grad)
 
 Call function `name` of the emitted module `src` on `args`, jitted over its
 first argument with the others closed over, as a sampler calls it; with
 `grad = true` also return `jax.grad` with respect to the first argument, and
 with `grad = :joint` also `joint_value` and `grad` from one
-`jax.value_and_grad`, as a sampler evaluates both.
+`jax.value_and_grad`, as a sampler evaluates both. With `jit = false` the
+functions are called as they are, not jitted, on the NumPy arguments.
 With `prepare = true` the other arguments are the raw data, which the
 module's `prepare_data` turns into the function's inputs; `prepare =
 :arguments` also passes those to the jitted function as traced arguments.
 """
 function rk_jax_evaluate(src::JAXSource, name, args; grad::Union{Bool,Symbol} = false,
-                         prepare = false)
+                         prepare = false, jit::Bool = true)
     grad isa Symbol && grad !== :joint && throw(ArgumentError("grad is a Bool or :joint"))
     mode = grad === :joint ? "joint" : grad ? "grad" : "value"
     dir = mktempdir()
@@ -168,7 +171,7 @@ function rk_jax_evaluate(src::JAXSource, name, args; grad::Union{Bool,Symbol} = 
     driver = joinpath(dir, "driver.py")
     write(driver, _RK_JAX_DRIVER)
     errors = joinpath(dir, "stderr.txt")
-    cmd = `$RK_JAX_PYTHON $driver $module_path $args_path $(String(name)) $mode $(prepare === :arguments ? "arguments" : prepare === false ? "plain" : "prepare")`
+    cmd = `$RK_JAX_PYTHON $driver $module_path $args_path $(String(name)) $mode $(prepare === :arguments ? "arguments" : prepare === false ? "plain" : "prepare") $(jit ? "jit" : "eager")`
     output = try
         read(pipeline(cmd; stderr = errors), String)
     catch e

@@ -1682,35 +1682,39 @@ end
     end
 end
 
-# A law's term on a value computed outside it: native reads `a` for
-# `Normal(0, s)`'s `log(s)` of `s = exp(a)`. In JAX the cell's arm calls the
-# law's endpoint, which is translated from its compiled lowered code, and the
-# stable rewrites do not read lowered code yet, so where `exp(a)` overflows the
-# module gives -Inf (docs/src/jax.md, "Stable rewrites").
-@testset "jax_source(built, plan): stable rewrites in a law's term" begin
-    plan = (@rkppl(begin
+# The Normal law reads the log scale of a scale written through `exp`, so both
+# backends keep the density where constructing the scale would overflow. That
+# holds for the link written in the slot and for a scale the model names,
+# which is split into its argument and the link.
+@testset "jax_source(built, plan): an exponential scale in the Normal tail" begin
+    inline = @rkppl begin
+        a ~ Normal(0, 1)
+        y .~ Normal.(0, exp(a))
+    end
+    named = @rkppl begin
         a ~ Normal(0, 1)
         s = exp(a)
         y .~ Normal.(0, s)
-    end))() | (; y = [0.1, -0.3])
-    built = build_kernel(plan)
-    src = jax_source(built, plan)
-    query = prepare_query(built, plan, :sampler)
-    # Where `exp(a)` overflows, native reads `a` for `log(s)` and stays finite,
-    # also behind the law's Float64 port `1.0 * s` in its guarded plate cell
-    # (todo 0y7sma9).
-    @test query([800.0]) ≈ -0.5 * log(2π) - 0.5 * 800.0^2 + 2 * (-0.5 * log(2π) - 800.0) rtol = 1e-12
-    if rk_jax_available()
-        r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
-                            grad = true, prepare = true)
-        @test r.value ≈ query([1.0]) rtol = 1e-12
-        @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
-        r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
-                            grad = true, prepare = true)
-        # The module translates the law's endpoint from its compiled code,
-        # which the rewrites do not read yet (`docs/src/jax-runtime.md`,
-        # "Stable rewrites"), so it is -Inf there.
-        @test_broken isfinite(r.value)
+    end
+    # The sum of squared standardized observations rounds to zero.
+    expected = -1.5 * log(2pi) - 800.0^2 / 2 - 2 * 800.0
+    for model in (inline, named)
+        plan = model() | (; y = [0.1, -0.3])
+        @test only(plan.responses).scale isa ReactiveKernelsPPL.ScalePredictorRef
+        built = build_kernel(plan)
+        src = jax_source(built, plan)
+        query = prepare_query(built, plan, :sampler)
+        @test query([800.0]) ≈ expected rtol = 1e-12
+        if rk_jax_available()
+            r = rk_jax_evaluate(src, "log_density", ([1.0], jax_raw_data(plan, src)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ query([1.0]) rtol = 1e-12
+            @test r.grad ≈ rk_fd_gradient(query, [1.0]) rtol = 1e-6
+            r = rk_jax_evaluate(src, "log_density", ([800.0], jax_raw_data(plan, src)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ expected rtol = 1e-12
+            @test only(r.grad) ≈ -802.0 rtol = 1e-12
+        end
     end
 end
 
@@ -1759,6 +1763,42 @@ end
             end
         end
         @test allequal(texts)
+    end
+end
+
+# Todo 074ga1m: a parameter-dependent local that arguments of two observations
+# read keeps one column; a row where both are missing computes it at a present
+# row, so x[2] = -1.0 takes no square root, and JAX takes none either (its NaN
+# would reach the gradient through the guards). `prepare_data` computes the
+# substituted rows from the presence masks it builds.
+@testset "jax_source(built, plan): a shared local skips a row where all its observations are missing" begin
+    model = @rkppl begin
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(y1)
+            m = a * sqrt(x[i])
+            y1[i] ~ Normal(m, 1)
+            y2[i] ~ Normal(2m, 1)
+        end
+    end
+    x = [1.0, -1.0, 4.0, 0.25]
+    y1 = Union{Missing,Float64}[0.3, missing, 1.1, missing]
+    y2 = Union{Missing,Float64}[0.5, missing, missing, 0.2]
+    plan = model(; x) | (; y1, y2)
+    built = build_kernel(plan)
+    src = jax_source(built, plan)
+    @test occursin("UNTRANSLATED = {}", string(src))
+    inputs = first.(only(f for f in src.functions if f.name == "prepare_data").inputs)
+    @test sort(inputs) == ["x", "y1", "y2"]
+    if rk_jax_available()
+        query = prepare_query(built, plan, :sampler)
+        raw = Dict("x" => x, "y1" => y1, "y2" => y2)
+        for u in ([0.4], [-0.7])
+            r = rk_jax_evaluate(src, "log_density", (u, (raw[n] for n in inputs)...);
+                                grad = true, prepare = true)
+            @test r.value ≈ query(u) rtol = 1e-12
+            @test all(isfinite, r.grad)
+            @test r.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6
+        end
     end
 end
 

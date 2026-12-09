@@ -98,30 +98,40 @@ beta = [0.4, 2.1]
    reads_statistics=occursin("_ls_rss", string(code_expr(collapsed))))
 ```
 
-Values and derivatives agree with the per-row plate to rounding. They are
-more accurate where the response is far from zero, where the per-row sum
-itself loses digits. A runtime guard selects the per-row plate when the data
-do not fit: fewer rows than twice the parameters per block, a non-finite
-entry, a deficient dense design, or data of another shape. Retained rows
-also count toward the cost of the statistics. With unchanged input types,
-crossing this boundary keeps the same compiled program type. The plate's own
-loop also still runs where the factored sum is not used, for example at a
-scale of zero. Per-row and
-per-cell queries keep the per-row plate. One gathered term may stand beside
-values that every row shares, as in `alpha[g] .+ f .* beta` with a scalar
-`beta`, `alpha .+ f .* beta[g]`, or `alpha[g] .+ X * beta`. A zero gathered
-column in one group contributes no local parameter direction; its rows still
-enter the shared fit. A shared column that is an exact multiple of the local
-column in every group folds into the group terms, provided the remaining
-shared columns have an independent fit. The guard keeps the per-row plate
-when no shared columns remain or that fit is deficient. A location keeps the
-per-row plate when it gathers through two different indices, reads several
-gathered terms beside shared values, or
-reads a shared value as one position of a vector (`beta[1] .* x`). A
-gathered source may itself be computed, as a noncentred
-`alpha = m .+ s .* alpha_raw` is. `bound_statistics = false` on a
-preparation, or `bound_statistics = false` under `[ReactiveKernels]` in the
-project's `LocalPreferences.toml`, keeps the per-row plate everywhere.
+Values and derivatives agree with the per-row plate to rounding. Binding can
+improve accuracy when a large common offset in the response and the location
+would otherwise cost digits in each residual.
+
+A grouped location can combine group-specific intercepts and slopes with
+shared coefficients. For example, `alpha[g] .+ f .* beta[g] .+ u .* gamma`
+uses two local columns per group and one shared column. Binding projects the
+shared column and response off the local design within each group, then
+factors the remaining shared design. Shared coefficients may also come from
+a matrix product, fixed positions such as `beta[1]` and `beta[2]`, or
+elements of a tuple such as `(beta, -gamma)`. A gathered vector can itself
+be computed, as in `alpha = m .+ s .* alpha_raw`.
+
+Retained rows of a group with dependent columns count toward the cost of the
+statistics. With one gathered term beside shared values, as in
+`alpha[g] .+ X * beta`, a group whose gathered column is zero
+contributes no local direction and its rows still enter the shared fit, and a
+shared column that is an exact multiple of the gathered column in every group,
+such as a group-level covariate beside group intercepts, folds into the group
+terms. The shared columns that remain must have an independent fit after
+projection; with several gathered terms beside shared values, so must every
+observed group's local columns. Bindings that do not fit use the per-row
+evaluation: a deficient dense design or remaining shared design, crossed
+grouping indices, insufficient observations, nonfinite data, and scales that
+fail the evaluation guard. Binding can also choose rows when evaluating them
+costs less than reading the factors. With unchanged input types, crossing this
+boundary keeps the same compiled program type, and rebindings that select the
+same program can reuse its compiled callable across observation counts. The
+plate's own loop also still runs where the factored sum is not used, for
+example at a scale of zero.
+
+Per-row and per-cell queries use the original plate. To keep that evaluation
+for all bindings, pass `bound_statistics = false` to preparation or set it
+under `[ReactiveKernels]` in the project's `LocalPreferences.toml`.
 
 [Bound regression](bound-regression.md) applies this pattern to a design
 matrix and separates prediction from residual evaluation.

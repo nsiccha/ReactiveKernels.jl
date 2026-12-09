@@ -30,6 +30,11 @@ three `Float64`s, and an element that `T` cannot hold exactly, such as `2.5`
 in `Int64[…]`, is an `InexactError`, as for a checked conversion. `T[]` is an
 empty `Vector{T}`, while the untyped `[]` has no element type and raises
 `CppEmissionError`, as do the typed concatenations `T[a; b]` and `T[a b]`.
+A literal that is a value of its own in a built graph, the call
+`Base.vect(x, y)` or `getindex(T, x, y)` Julia lowers it to, translates the
+same way (0.1.585 and later). An `@rkppl` program holds one where it binds a
+literal to a name, `v = [a, b]`, or passes one to a kernel,
+`f([a, b], [K])`; `cpp_source` refused such a call before.
 
 `eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
 `zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a

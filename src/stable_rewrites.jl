@@ -81,7 +81,8 @@
 # fallbacks spell exactly the authored composition, so a type without a stable
 # method (a matrix, an interval, a custom number) runs the literal program.
 
-const _RwExp = Union{typeof(exp),typeof(_native_exp),typeof(_native_scalar_exp)}
+const _RwExp = Union{typeof(exp),typeof(_native_exp),typeof(_native_scalar_exp),
+    typeof(_plate_invariant_exp)}
 const _RwNonNegative = Union{_RwExp,typeof(abs),typeof(abs2),
                              typeof(LogExpFunctions.logistic)}
 
@@ -348,6 +349,47 @@ function _rk_log_abs_apply end
                                        p::NamedTuple, args::Real...) where {F} =
     p.ok ? _rk_log_abs_apply(f, p, x) : f(args..., (e(x) - c) / s)
 
+# --- the part of a call that every cell of a plate shares ------------------------
+#
+# A function whose work divides into a part that reads only some of its
+# arguments, and the rest, declares that part:
+#
+#     ReactiveKernels._rk_shared_part(::typeof(f)) =
+#         (part = g, positions = (i, …), arity = n)
+#
+# `g(args[positions]...)` is the work a call `f(args...)` of `n` arguments does
+# on those arguments alone, and `f` has a method that takes its result as one
+# more, last argument: `f(args..., g(args[positions]...))` is `f(args...)` as a
+# real function, with the same value wherever that is finite and the same
+# ordinary-reverse derivatives to rounding. `g` reads nothing else and returns
+# a finite value for every argument without raising, with a zero derivative
+# wherever `f` does not read it: it runs before the cells, also where no cell
+# uses its result.
+#
+# In a plate loop whose cells all pass the same operands at `positions` (names
+# the loop never assigns, or literals), the pass computes the part once before
+# the cells and each cell calls the longer method (`_rw_rule_shared_part`). A
+# call whose operands at `positions` differ by cell, one inside a lazy branch
+# of the cell and one outside any plate stay as written. So a function decides
+# nothing about where it is called: the same law costs one evaluation of its
+# shared part per call when its parameter is one value for every row, and one
+# per row when the rows differ.
+#
+# Where the call is one of its arguments times the part, the declaration can
+# say so, with the condition on the shared arguments under which it holds:
+#
+#         (part = g, positions = (i, …), arity = n,
+#          product = (condition = c, cell = k))
+#
+# states that `f(args...) == args[k] * g(args[positions]...)` wherever
+# `c(args[positions]...)` is true, to the last bit. A summed plate then reads
+# the call as that product and decides the condition once per call
+# (`_spf_product_term`, `summed_plate_factors.jl`): its factored cells
+# multiply, with no branch, and the part can leave the sum as any shared
+# factor does. A law's standardization by a log scale declares its reciprocal
+# scale this way (`DistributionKernelSources._scaled_residual`).
+_rk_shared_part(f) = nothing
+
 # Every helper the pass emits, by identity, for code that reads a rewritten
 # program: the generated plate reverse expands each call into the method its
 # operands select (`_pr_expand_stable_helper`, `src/plate_reverse.jl`).
@@ -358,7 +400,7 @@ const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p
     _rk_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_scale, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
-    _rk_at_exp_std)
+    _rk_at_exp_std, _rk_gamma_increment)
 
 # --- recognising calls --------------------------------------------------------
 
@@ -1012,6 +1054,25 @@ function _rw_rule_exp(outer::_RwView, ctx, env)
     _rw_emit(ctx, outer, :_rk_exp_log_of, _rw_ref(producer.f), p)
 end
 
+# Match the function by identity, including a distribution package's owned
+# loggamma derivative graph. A user function with the same name is unrelated.
+_rw_loggamma(f) = nothing
+
+function _rw_gamma_step(outer, high, low, fref, reverse, ctx, env)
+    base = only(low.args)
+    _rw_available(base, ctx, env) || return nothing
+    shift = _rw_view(only(high.args), ctx, env)
+    shift !== nothing && shift.f === (+) && length(shift.args) == 2 &&
+        high.broadcast == low.broadcast == shift.broadcast == outer.broadcast || return nothing
+    x, y = shift.args
+    same(z) = typeof(z) === typeof(base) && isequal(z, base)
+    count_first = !same(x)
+    count_first && !same(y) && return nothing
+    count = count_first ? x : y
+    _rw_available(count, ctx, env) || return nothing
+    _rw_emit(ctx, outer, :_rk_gamma_increment, fref, base, count, count_first, reverse)
+end
+
 # `a - b`: `exp(x) - 1`, `1 - logistic(x)`, `1 - exp(x)`, and the log-odds
 # `log(p) - log1p(-p)` of `p = logistic(x)`.
 function _rw_rule_minus(outer::_RwView, ctx, env)
@@ -1027,6 +1088,15 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     end
     la = _rw_view(a, ctx, env)
     lb = _rw_view(b, ctx, env)
+    if la !== nothing && lb !== nothing && la.f === lb.f &&
+            (fref = _rw_loggamma(la.f)) !== nothing &&
+            length(la.args) == length(lb.args) == 1 &&
+            _rw_fits(outer, la) && _rw_fits(outer, lb)
+        step = _rw_gamma_step(outer, la, lb, fref, false, ctx, env)
+        step === nothing || return step
+        step = _rw_gamma_step(outer, lb, la, fref, true, ctx, env)
+        step === nothing || return step
+    end
     la !== nothing && lb !== nothing && la.f === log && lb.f === log1p &&
         length(la.args) == 1 && length(lb.args) == 1 && _rw_fits(outer, la) &&
         _rw_fits(outer, lb) || return nothing
@@ -1320,7 +1390,7 @@ _rw_site_operand(a) = a isa Union{Number,Symbol,QuoteNode,GlobalRef} ||
 # nearest plate loop when every operand is readable there (a name the loop
 # never assigns, a literal, a constant), else `nothing`. One name serves every
 # use of the same call in that loop.
-function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
+function _rw_loop_part(ctx::_RwContext, env, helper, operands)
     isempty(ctx.loops) && return nothing
     loop = last(ctx.loops)
     loop.hoist || return nothing
@@ -1330,7 +1400,7 @@ function _rw_loop_part(ctx::_RwContext, env, helper::Symbol, operands)
         r === nothing && return nothing
         push!(resolved, r)
     end
-    call = Expr(:call, _rw_helper(helper), resolved...)
+    call = Expr(:call, helper isa Symbol ? _rw_helper(helper) : helper, resolved...)
     get!(loop.scales, call) do
         name = Symbol("#stable_scale#", ctx.reads[] += 1)
         push!(loop.prelude, Expr(:(=), name, call))
@@ -1455,6 +1525,22 @@ function _rw_rule_log_abs(outer::_RwView, ctx, env)
                      _rw_ref(hit[1].f), hit[2], (c, s), params)
 end
 
+# `f(args...)` with `f` a function that declares the part of its work its
+# shared arguments decide (`_rk_shared_part`): inside a plate loop whose cells
+# all pass the same operands there, the call given that part, computed once
+# before the cells. Native programs only: `jax_source` translates the call as
+# written, where an operation on a value every row shares already runs once.
+function _rw_rule_shared_part(ex::Expr, outer::_RwView, ctx, env)
+    ctx.parts && !outer.broadcast || return nothing
+    form = _rk_shared_part(outer.f)
+    length(outer.args) == form.arity && length(ex.args) == form.arity + 1 || return nothing
+    reference = _rw_callable_ref(form.part)
+    reference === nothing && return nothing
+    name = _rw_loop_part(ctx, env, reference, Any[outer.args[i] for i in form.positions])
+    name === nothing && return nothing
+    Expr(:call, ex.args..., name)
+end
+
 # The rewritten call `ex`, or `nothing` when no rule applies. A dotted call is
 # matched at its lazy `_native_broadcasted` node, a plain one at its call.
 function _rw_rules(ex::Expr, ctx::_RwContext, env)
@@ -1480,6 +1566,7 @@ function _rw_rules(ex::Expr, ctx::_RwContext, env)
     g === Base.literal_pow && return _rw_rule_literal_pow(outer, ctx, env)
     g === sqrt && return _rw_rule_sqrt(outer, ctx, env)
     _rk_log_abs_form(g) === nothing || return _rw_rule_log_abs(outer, ctx, env)
+    _rk_shared_part(g) === nothing || return _rw_rule_shared_part(ex, outer, ctx, env)
     nothing
 end
 
@@ -1490,7 +1577,14 @@ function _rw_table_rules(ex::Expr, ctx::_RwContext, env)
     slot === nothing && return nothing
     view = _rw_table_view(ctx, slot, Any[ex.args[2:end]...])
     view === nothing && return nothing
-    _rw_resolve_view_rule(view, ctx, env)
+    rewritten = _rw_resolve_view_rule(view, ctx, env)
+    rewritten === nothing || return rewritten
+    # An exact bare call keeps the function itself in the table: the same
+    # entry is called with its shared part.
+    recipe = ctx.recipes[slot]
+    recipe isa Recipe && recipe.op === view.f && _rk_shared_part(view.f) !== nothing ||
+        return nothing
+    _rw_rule_shared_part(ex, view, ctx, env)
 end
 function _rw_resolve_view_rule(outer::_RwView, ctx, env)
     g = outer.f

@@ -364,9 +364,10 @@ end
         @test prepared.call isa ReactiveKernels._ADKernelCall
         @test prepared.call.kernel isa ReactiveKernels._PackedOperandCall
         @test keys(only(prepared.external_values)) == (:shifted,)
-        @test prepared.call.kernel.call isa
+        @test prepared.call.kernel.call.value isa
               ReactiveKernels._ExternalizedBoundArrayCall
-        @test !any(value -> value isa AbstractArray, prepared.call.kernel.call.constants)
+        @test !any(value -> value isa AbstractArray,
+                   prepared.call.kernel.call.value.constants)
         q2 = [1.0, 2.0, -3.0]
         @test ad_gradient(prepared, q2) ≈ (dval .- 1.0) .- q2
 
@@ -387,9 +388,9 @@ end
             plated, PE_TEST_AD_BACKEND, qv;
             active = :q, want = :density, bound = (; data = dval))
         @test plated_prepared.call isa ReactiveKernels._ADKernelCall
-        @test plated_prepared.call.kernel.call isa
+        @test plated_prepared.call.kernel.call.value isa
               ReactiveKernels._ExternalizedBoundArrayCall
-        @test plated_prepared.call.kernel.call.f ===
+        @test plated_prepared.call.kernel.call.value.f ===
               plated_prepared.kernel.f.native
         @test ReactiveKernels._ad_hidden_operands(plated_prepared) == (dval,)
         @test ad_gradient(plated_prepared, q2) ≈ dval .- q2

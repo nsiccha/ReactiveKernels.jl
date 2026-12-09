@@ -119,10 +119,35 @@ end
 # Plated and embedding PreparedKernels carry their generated native body in an
 # `_ArrayFunction`. AD differentiates that exact native callable and its live
 # operations. No AD-specific kernel or AST is generated.
+#
+# The two tables are held behind one reference. An operation that carries
+# data (a law's derivative rule, a branch with its arm graphs) makes them a
+# by-value aggregate of a kilobyte or more, which the backend's compiled
+# derivative receives with every call: a gradient of one cell then costs tens
+# of nanoseconds more than its arithmetic. `call.constants` and
+# `call.callables` read through the reference.
+mutable struct _ADNativeTables{C,O}
+    const constants::C
+    const callables::O
+end
 struct _ADNativeKernelCall{I,F,C,O}
     native::F
-    constants::C
-    callables::O
+    tables::_ADNativeTables{C,O}
+    _ADNativeKernelCall{I,F,C,O}(native, constants, callables) where {I,F,C,O} =
+        new{I,F,C,O}(native, _ADNativeTables{C,O}(constants, callables))
+end
+@inline function Base.getproperty(call::_ADNativeKernelCall, name::Symbol)
+    name === :constants && return getfield(getfield(call, :tables), :constants)
+    name === :callables && return getfield(getfield(call, :tables), :callables)
+    getfield(call, name)
+end
+Base.propertynames(::_ADNativeKernelCall) = (:native, :constants, :callables)
+# As `_kernel_new_instance`: no constructor is compiled for the tables' types.
+Base.@nospecializeinfer function _ad_native_kernel_call(::Val{I}, @nospecialize(native),
+        @nospecialize(constants), @nospecialize(callables)) where {I}
+    C, O = typeof(constants), typeof(callables)
+    tables = _kernel_new_instance(_ADNativeTables{C,O}, (constants, callables))
+    _kernel_new_instance(_ADNativeKernelCall{I,typeof(native),C,O}, (native, tables))
 end
 
 # The differentiated call for a `NonAllocatingKernel`: the elided unbound step
@@ -230,8 +255,9 @@ _ad_restore_cotangent(point, cotangent) = cotangent
     # Pass the original operands directly to the existing generated model body,
     # as externalized bound arrays do, without a warm wrapper's image-build
     # dispatch (`_differentiated_body_call_expr`).
-    _differentiated_body_call_expr(F, :(call.native),
-                                   Any[:(call.constants), :(call.callables), positional...])
+    _differentiated_body_call_expr(F, :(getfield(call, :native)),
+        Any[:(getfield(getfield(call, :tables), :constants)),
+            :(getfield(getfield(call, :tables), :callables)), positional...])
 end
 
 function _ad_operation_slots!(used, node)
@@ -276,14 +302,21 @@ end
 # faster per gradient), but every program call cost native Reverse a fixed
 # amount: an RKPPL censored response over 10 rows, all censored, went 426 →
 # 544 ns per gradient (snag `sampler-type-dif-ea945700`).
-Base.@nospecializeinfer function _ad_inline_plate_programs(@nospecialize(kernel::PreparedKernel))
-    _has_plate_programs(kernel.ast) || return kernel
-    ast = _inline_plate_programs(kernel.ast)
+Base.@nospecializeinfer function _ad_inline_plate_programs(
+        @nospecialize(kernel::PreparedKernel); active = ())
+    ast = kernel.ast
+    # A gradient that writes an adjoint per coordinate of a batched traversal
+    # takes that traversal with its terminal branch decided, which saves the
+    # reverse work for the unselected arm. A gradient in shared inputs alone
+    # retains the traversal as written.
+    kernel.f isa _ArrayFunction && (ast = _batched_decide_shared_branch(ast, active))
+    _has_plate_programs(ast) && (ast = _inline_plate_programs(ast))
+    ast === kernel.ast && return kernel
     native = compile(ast)
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
     _executed_prepared_kernel(f, kernel.constants, kernel.callables, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,
-        _exact_signature(kernel), kernel.rebinding)
+        _exact_signature(kernel), kernel.rebinding, kernel.simplify)
 end
 
 # Building the adapter is preparation work. Inferring it for a program's
@@ -305,8 +338,7 @@ Base.@nospecializeinfer function _ad_kernel_call(
             kernel.f.native, constants, callables; materialize_view_copies = true,
             externalize_scalars = true)
         if isempty(values)
-            T = _ADNativeKernelCall{I,typeof(kernel.f.native),typeof(constants),typeof(callables)}
-            return _kernel_new_instance(T, (kernel.f.native, constants, callables)), ()
+            return _ad_native_kernel_call(Val(I), kernel.f.native, constants, callables), ()
         end
         packed, pack = _pack_hidden_operands(
             externalized, values, kernel.lowered_recipes, constants)
@@ -319,8 +351,7 @@ Base.@nospecializeinfer function _ad_kernel_call(
         # and its operands. Repacking the whole PreparedKernel also stores its
         # mutable graph/Expr metadata beside active arguments, which defeats
         # ordinary Enzyme activity analysis through a nested prepared callback.
-        T = _ADNativeKernelCall{I,typeof(kernel.f),typeof(kernel.constants),typeof(kernel.callables)}
-        return _kernel_new_instance(T, (kernel.f, kernel.constants, kernel.callables)), values
+        return _ad_native_kernel_call(Val(I), kernel.f, kernel.constants, kernel.callables), values
     end
     isempty(values) &&
         return _kernel_new_instance(_ADKernelCall{I,typeof(externalized)}, (externalized,)), values
@@ -346,8 +377,24 @@ end
 # packs per type were tried first: a ragged operand loaded from such a heap
 # vector inside the inlined body failed native Reverse with "Illegal cached
 # pointer"; read from the immutable named tuple it differentiates cleanly.)
+#
+# The packed call holds the externalized call behind one reference
+# (`_ADReference`), so the callable the backend receives is one pointer wide.
+# A reverse backend's call paid for every byte the callable held inline, which
+# is the operation table and the constants that stay in it. An endpoint called
+# in place inside a lazy arm is a prepared child of 208 bytes wherever it is
+# held, so a model whose density keeps a formula of its own for one arm
+# carried 1072 bytes where its one-arm twin carried 16, and its gradient took
+# 157 ns against 143 although the arm never ran; behind the reference both
+# take 140 to 143. The reference's field is constant: what the body reads
+# through it is as fixed as a field of the immutable call was. The operand
+# pack still crosses by value, each operand a value of the call as before.
+mutable struct _ADReference{T}
+    const value::T
+end
+
 struct _PackedOperandCall{K}
-    call::K
+    call::_ADReference{K}
 end
 
 Base.@nospecializeinfer function _pack_hidden_operands(
@@ -364,7 +411,8 @@ Base.@nospecializeinfer function _pack_named_hidden_operands(
     length(names) == length(values) || throw(ArgumentError(
         "internal: $(length(values)) hidden operand(s) but $(length(names)) " *
         "name(s) derived from the bound slots"))
-    packed = _kernel_new_instance(_PackedOperandCall{typeof(call)}, (call,))
+    packed = _kernel_new_instance(_PackedOperandCall{typeof(call)},
+        (_kernel_new_instance(_ADReference{typeof(call)}, (call,)),))
     operands = _kernel_new_instance(NamedTuple{names,typeof(values)}, values)
     packed, (operands,)
 end
@@ -447,7 +495,7 @@ end
     forwarded = Any[[:(getfield(args, $index)) for index in 1:N-1];
                     [:(getfield(getfield(args, $N), $field))
                      for field in 1:fieldcount(args[N])]]
-    :(Base.@inline getfield(call, :call)($(forwarded...)))
+    :(Base.@inline getfield(getfield(call, :call), :value)($(forwarded...)))
 end
 
 # The hidden operands in their original order, as the unpacked externalized
@@ -1537,20 +1585,72 @@ function _ad_constant_outputs(kernel::_ADKernel, active_selector, positions)
           if !(canon_id(graph, outputs(kernel)[position].id) in downstream))
 end
 
-# A HAVE value reachable from the active value is not constant model data: it
+# The values computable from `available` (canonical ids): a recipe of the
+# kernel's graph or of its selected plan computes its outputs once every one of
+# its inputs is available. One pass over the recipes and their readers.
+function _ad_computable(kernel::_ADKernel, available::Set{ValueId})
+    graph = kernel.plan.graph
+    available = copy(available)
+    recipes = collect(Recipe, Iterators.flatten((graph.recipes, kernel.plan.recipes)))
+    missing_inputs = zeros(Int, length(recipes))
+    readers = Dict{ValueId,Vector{Int}}()
+    ready = Int[]
+    for (position, recipe) in pairs(recipes)
+        needed = Set{ValueId}(canon_id(graph, input.id) for input in recipe.inputs)
+        for id in needed
+            id in available && continue
+            missing_inputs[position] += 1
+            push!(get!(Vector{Int}, readers, id), position)
+        end
+        missing_inputs[position] == 0 && push!(ready, position)
+    end
+    while !isempty(ready)
+        recipe = recipes[pop!(ready)]
+        for output in recipe.outputs
+            id = canon_id(graph, output.id)
+            id in available && continue
+            push!(available, id)
+            for position in get(readers, id, ())
+                (missing_inputs[position] -= 1) == 0 && push!(ready, position)
+            end
+        end
+    end
+    available
+end
+
+# A HAVE value that the active value determines is not constant model data: it
 # is an active-derived boundary cut. Marking it Constant would sever a real
 # derivative. The caller must instead derive it inside the selected kernel or
 # use DifferentiationInterface directly with an explicit Cache contract.
+#
+# Determined means computable, not reachable: the port can be computed from the
+# other HAVE ports with an active one among them, and not from the inactive
+# ones alone. A graph that holds two coordinates of one quantity links its
+# inputs through recipes that need the port itself: a Beta law's `b` is
+# `precision * (1 - mu)`, and both of those read `b`; a location-scale law's
+# observation is `location + scale * z`, and `z` reads the observation. Such a
+# port is reachable from the active one and is still an input of its own, so
+# holding it constant severs nothing.
 function _ad_validate_constant_boundary(kernel::_ADKernel, active_selector)
     graph = kernel.plan.graph
     active_indices = _ad_selector_indices(active_selector)
     active_inputs = map(index -> inputs(kernel)[index], active_indices)
+    # Reachability is the cheaper, wider test: only a port it names can be
+    # computable from an active one.
     downstream = _ad_active_downstream(kernel, active_selector)
+    ports = Dict{Int,ValueId}(index => canon_id(graph, input.id)
+                              for (index, input) in pairs(inputs(kernel)))
 
     derived = Symbol[]
     for (index, input) in pairs(inputs(kernel))
         index in active_indices && continue
-        canon_id(graph, input.id) in downstream && push!(derived, input.name)
+        ports[index] in downstream || continue
+        others = Set{ValueId}(id for (other, id) in ports if other != index)
+        inactive = Set{ValueId}(id for (other, id) in ports
+                                if other != index && !(other in active_indices))
+        ports[index] in _ad_computable(kernel, others) &&
+            !(ports[index] in _ad_computable(kernel, inactive)) &&
+            push!(derived, input.name)
     end
     active_names = join((":" * string(input.name) for input in active_inputs), ", ")
     isempty(derived) || throw(ArgumentError(

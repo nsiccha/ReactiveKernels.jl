@@ -39,8 +39,8 @@
 # number as the plate's sum and agrees with it to rounding; every cell the
 # grouped plate evaluates is a cell the plate evaluated, so no exception moves
 # (an index left out of the key is in bounds at every position); the pass runs
-# under `simplify` and needs at least two positions per group on average over
-# all lanes. The lanes, counts and compacted caches are bind-time data of the
+# under `simplify` when the saved cells pay for weighting the representatives
+# across all lanes. The lanes, counts and compacted caches are bind-time data of the
 # bound plate, recomputed when data is rebound; the rewrite follows from the
 # plate structure and which caches are keys, so bindings that decide alike
 # share one compiled template.
@@ -314,7 +314,7 @@ Base.@nospecializeinfer function _nested_group_kernel(@nospecialize(op::_Authore
                copy(ig.aliases), ig.version, nothing, copy(ig.checks))
     value = only(inner.want)
     count = value!(ig, :cell_multiplicity, Int)
-    weighted = value!(ig, Symbol(value.name, :_weighted), valtype(value))
+    weighted = value!(ig, Symbol(value.name, :_weighted), _cell_multiplicity_type(valtype(value)))
     id = minimum((r.id for r in inner.recipes); init = 0) - 1
     step = Recipe(id, (count, value), (weighted,), _cell_multiplicity_weighted,
                   0.0, nothing, false, Expr(:call, :*, count.name, value.name))
@@ -371,6 +371,27 @@ Base.@nospecializeinfer function _nested_group_rebuild(@nospecialize(old::_Autho
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
         Tuple(get(readable, r.id, r) for r in plan.recipes))
     _authored_plate_op(kernel, atomic, old.axis_checks)
+end
+
+# A directly bound nested domain needs no per-cell cache. The path walker
+# below indexes the outer inputs by a common one-based row number.
+function _nested_group_bound_domain(g, recipe, known)
+    any(r -> r.op isa _AuthoredPlateOp, recipe.op.kernel.plan.recipes) || return false
+    domain = _fold_domain(recipe)
+    isempty(domain) && return false
+    bound(v) = get(known, canon_id(g, v.id), nothing)
+    first_data = bound(first(domain))
+    first_data isa AbstractVector && !Base.has_offset_axes(first_data) || return false
+    all(domain) do v
+        data = bound(v)
+        data isa AbstractVector && axes(data) == axes(first_data)
+    end
+end
+
+function _nested_group_bound_only(g, recipe, known, rewrites)
+    _nested_group_bound_domain(g, recipe, known) || return nothing
+    grouped = _nested_cell_group_recipe(g, recipe, known, Value[], Any[], rewrites)
+    grouped === nothing ? nothing : (; grouped..., directly_grouped = true)
 end
 
 _nested_cell_group_recipe(g, recipe, known, cache_values, cache_data, rewrites) = nothing
@@ -485,8 +506,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     leaf(k, p) = _nested_group_descend(data[k], traced[k].atomic, keyed, p, depth + 1)
     leaves = [[leaf(k, p) for p in paths] for k in eachindex(traced)]
     for column in leaves, (p, values) in enumerate(column)
-        values isa AbstractVector && !Base.has_offset_axes(values) &&
-            _cell_group_element(eltype(values)) &&
+        _cell_group_column(values) &&
             length(values) == length(first(leaves)[p]) || return nothing
     end
     # The bound plate's lanes a leaf path covers.
@@ -529,15 +549,19 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     total_groups = 0
     for p in eachindex(paths)
         n = length(first(leaves)[p])
-        columns = Tuple(leaves[k][p] for k in keys)
-        groups[p] = n == 0 ? (Int[], Int[]) :
-            isempty(columns) ? ([1], [n]) : _cell_group_lanes(columns)
+        columns, contents = AbstractVector[], AbstractVector[]
+        for k in keys
+            data = leaves[k][p]
+            push!(_cell_content_key(data, cell, traced[k].index) ? contents : columns, data)
+        end
+        groups[p] = n == 0 ? (Int[], Int[]) : isempty(keys) ? ([1], [n]) :
+                    _cell_group_lanes(Tuple(columns), (), Tuple(contents))
         total_rows += n
         total_groups += length(first(groups[p]))
     end
     # No cells, or rows that barely repeat: the plate keeps its own loop.
     total_rows > 0 || return nothing
-    total_groups * _CELL_GROUP_MINIMUM_MULTIPLICITY <= total_rows || return nothing
+    _cell_weight_pays(total_rows, total_groups, cell) || return nothing
 
     # The rewrite follows from the plate structure and the key, never from the
     # data, so later bindings that group alike share it.

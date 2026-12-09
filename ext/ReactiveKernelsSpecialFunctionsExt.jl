@@ -51,6 +51,8 @@ ReactiveKernels.@_record_source function ReactiveKernels._gamma_inc_pair(a, z)
     return lower, upper
 end
 
+ReactiveKernels._rw_loggamma(::typeof(SpecialFunctions.loggamma)) = GlobalRef(SpecialFunctions, :loggamma)
+
 # Each arm computes only what it returns. Infinity and, for an order of at
 # least 25, zero are outside the expansion's domain; exp(-x) I_nu(x) is 0 at
 # both.

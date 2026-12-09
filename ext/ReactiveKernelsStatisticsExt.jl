@@ -18,7 +18,9 @@ module ReactiveKernelsStatisticsExt
 using Statistics: Statistics
 using ReactiveKernels: _JaxContext, _PyVal, _jax_error, _jax_where, _jax_is_array, _jax_known,
     _jax_is_colon, _jax_literal, _jax_broadcast, _jax_function_of, _jax_call_positional
-import ReactiveKernels: _jax_function_call, _jax_call
+import ReactiveKernels: _jax_function_call, _jax_call, _plate_counted_fold
+
+_plate_counted_fold(::typeof(Statistics.mean)) = true
 
 const _Reduction = Union{typeof(Statistics.mean),typeof(Statistics.var),typeof(Statistics.std)}
 

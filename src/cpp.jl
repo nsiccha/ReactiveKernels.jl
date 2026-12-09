@@ -1555,10 +1555,15 @@ end
 # promoted type of the elements or `T`, so a converted element is that type's
 # `T(x)` translation and the C++ element type is the recorded one. `T[]` is an
 # empty `Vector{T}`; an untyped `[]` has no element type.
-function _cpp_vector_literal(ctx, args, T)
+#
+# `evaluate` gives each element's value: the translation of its source
+# expression, or, for the call form `Base.vect(x, y)` and `getindex(T, x, y)`
+# that a graph node holds (a literal a program binds to a name, or passes to a
+# kernel), its operand as it already is.
+function _cpp_vector_literal(ctx, args, T, evaluate = x -> _cpp_expr(ctx, x))
     values = Any[]
     for x in args
-        value = _cpp_value(ctx, _cpp_expr(ctx, x))
+        value = _cpp_value(ctx, _cpp_literal(ctx, evaluate(x)))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         name = _cpp_name!(ctx, :literal_element)
         _cpp_line!(ctx, "auto $name = $(value.code);")
@@ -1806,6 +1811,13 @@ function _cpp_call(ctx, f, args)
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)
     elseif (f === all || f === any) && length(args) == 1
         return _cpp_all_any(ctx, f, only(args))
+    elseif f === Base.vect
+        # A vector literal a graph node holds, `[x, y]` as the call Julia
+        # lowers it to; the source form `[x, y]` is `_cpp_expr`'s `:vect`.
+        return _cpp_vector_literal(ctx, args, nothing, identity)
+    elseif f === getindex && !isempty(args) && args[1] isa Type
+        # A typed vector literal a graph node holds, `T[x, y]`.
+        return _cpp_vector_literal(ctx, args[2:end], args[1], identity)
     elseif f === getindex
         a = _cpp_value(ctx, args[1])
         index = args[2]

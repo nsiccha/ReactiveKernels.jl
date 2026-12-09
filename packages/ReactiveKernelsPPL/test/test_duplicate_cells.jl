@@ -79,3 +79,106 @@ end
     grouped, _ = _dup_samplers(nes, [0.2, -0.1])
     @test !_dup_grouped(grouped)
 end
+
+isdefined(@__MODULE__, :GuardedNormalizers) || include("fixtures/guarded_normalizers.jl")
+
+@testset "the count plate groups a live predictor by its bound source rows" begin
+    f = GuardedNormalizers.fixture(:NB2, 50)
+    data = Dict{Symbol,Any}(pairs(f.data))
+    plan = bind_data(lower_rkppl(f.ast, data; conditioned = (:y,)), data)
+    u = [0.3, -0.2, 0.7]
+    sampler = prepare_sampler(build_kernel(plan), plan, u;
+        backend = AutoEnzyme(; mode = Enzyme.Reverse), native_forward_batch = false)
+    multiplicities = [r.op.value for r in sampler.kernel.plan.recipes
+        if r.op isa ReactiveKernels._BoundConstant &&
+           endswith(String(only(r.outputs).name), "_multiplicity")]
+    @test fill(10, 5) in multiplicities
+    for position in (u, [-5.0, 1.0, -1.5])
+        value, gradient = sampler_value_and_gradient!(sampler, similar(position), position)
+        @test value ≈ f.oracle(position) rtol = 2e-12
+        @test gradient ≈ GuardedNormalizers.findiff(f.oracle, position) rtol = 2e-5 atol = 2e-7
+    end
+end
+
+@testset "requested pointwise densities retain their bound row order" begin
+    income = Float64.(mod.(17 .* (1:90), 5))
+    vote = mod.(7 .* (1:90), 3) .== 0
+    nes(x, y) = _DUP_NES(; income = x) | (; vote = y)
+    built = build_kernel(nes(income, vote))
+    u = [0.2, -0.1]
+    for rows in (eachindex(vote), vcat(2:2:90, 1:2:90), 90:-1:1)
+        x, y = income[rows], vote[rows]
+        p = nes(x, y)
+        query() = prepare_query(built, p, :pointwise)
+        ordered = query()(u).vote
+        flat = ReactiveKernels._with_simplify(query, false)(u).vote
+        eta = u[1] .+ u[2] .* x
+        @test ordered ≈ flat
+        @test ordered ≈ -log1p.(exp.(ifelse.(y, -eta, eta)))
+    end
+end
+
+const _DUP_BINOMIAL = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 2)
+    y .~ Binomial.(n, logistic.(a .+ b .* x))
+end
+
+@testset "Binomial-logit selects its sum or direct formula on rebinding" begin
+    x = Float64.(mod.(1:210, 5))
+    y = mod.(1:210, 7)
+    n = 7 .+ mod.(1:210, 3)
+    model(x, n, y) = _DUP_BINOMIAL(; x, n) | (; y)
+    built = build_kernel(model(x, n, y))
+    u = [0.2, -0.3]
+    previous = nothing
+    for (rows, successes, trials, grouped) in ((x, y, n, true),
+            (collect(range(-1., 1.; length = length(x))), y, n, false),
+            (reverse(x), reverse(y), reverse(n), true))
+        p = model(rows, trials, successes)
+        sampler() = prepare_sampler(built, p, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse), native_forward_batch = false)
+        selected = sampler()
+        @test _dup_grouped(selected) == grouped
+        direct = ReactiveKernels._with_simplify(sampler, false)
+        @test !_dup_grouped(direct)
+        _dup_agree(selected, direct, (u, -u))
+        if grouped
+            previous === nothing || @test previous.kernel.f === selected.kernel.f
+            previous = selected
+        end
+    end
+end
+
+# Capture histories, one array per individual, scored by a function of the
+# model's own module.
+_dup_history_score(history, p) = sum(h ? log(p) : log1p(-p) for h in history; init = 0.0)
+const _DUP_HISTORIES = @rkppl begin
+    p ~ Beta(2, 2)
+    @plate for i in eachindex(histories)
+        histories[i] ~ LogDensity(_dup_history_score, p)
+    end
+end
+_dup_nodes(x) = x isa Expr ? 1 + sum(_dup_nodes, x.args; init = 0) : 0
+
+@testset "equal capture histories in separate arrays are one weighted row" begin
+    sizes = Int[]
+    for n in (40, 400)
+        # Every individual has its own array; eight distinct histories.
+        histories = [Bool[isodd(i >> j) for j in 0:2] for i in 1:n]
+        saved = deepcopy(histories)
+        grouped, flat = _dup_samplers(_DUP_HISTORIES() | (; histories), [0.3])
+        @test _dup_grouped(grouped)
+        @test !_dup_grouped(flat)
+        _dup_agree(grouped, flat, ([0.3], [-1.2]))
+        @test histories == saved
+        push!(sizes, _dup_nodes(ReactiveKernels.code_expr(grouped.kernel)))
+    end
+    # The program does not grow with the number of individuals.
+    @test sizes[1] == sizes[2]
+    # Histories that all differ keep the plate's own loop.
+    histories = [Bool[isodd((i * 2654435761) >> j) for j in 0:11] for i in 1:40]
+    grouped, flat = _dup_samplers(_DUP_HISTORIES() | (; histories), [0.3])
+    @test !_dup_grouped(grouped)
+    _dup_agree(grouped, flat, ([0.3], [-1.2]))
+end

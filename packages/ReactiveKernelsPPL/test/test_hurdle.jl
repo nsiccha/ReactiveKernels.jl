@@ -416,3 +416,67 @@ _hur_sb_vec(names, pairs) = [Dict(pairs)[n] for n in names]
         @test isapprox(g, want; rtol = 1e-6)
     end
 end
+
+# A hurdle regression with a group effect, at `n` rows over `levels` values of
+# the covariate (times six groups: the sampler's cells).
+function _hur_group_build(n::Int, levels::Int)
+    groups = 6
+    data = Dict{Symbol,Any}(:x => Float64[mod1(7 * i, levels) for i in 1:n],
+        :g => [mod1(i, groups) for i in 1:n], :J => groups,
+        :y => [mod(i, 3) == 0 ? 0 : 1 + mod(i, 4) for i in 1:n])
+    names = Tuple(keys(data))
+    plan = lower_rkppl(quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 2)
+            p ~ Beta(2, 2)
+            sd ~ Exponential(1)
+            z[1:J] .~ Normal.(0, 1)
+            eta = a .+ b .* x .+ sd .* z[g]
+            y .~ HurdlePoisson.(exp.(eta), p)
+        end, names; conditioned = names)
+    bound = bind_data(plan, data)
+    built = build_kernel(bound)
+    u = [0.02 * k - 0.1 for k in 1:built.layout.total]
+    (; bound, built, u)
+end
+# `Float64` parameters in a container that the plates' run-time type guard does
+# not read (`ReactiveKernels._plate_guard_argument_type`).
+struct _HurOpaqueParameters <: AbstractVector{Float64}
+    values::Vector{Float64}
+end
+Base.size(x::_HurOpaqueParameters) = size(x.values)
+Base.IndexStyle(::Type{_HurOpaqueParameters}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(x::_HurOpaqueParameters, i::Int) = x.values[i]
+_hur_bytes(f, u) = @allocated f(u)
+_hur_allocations(f, u) = @allocations f(u)
+
+@testset "hurdle with a group effect keeps its numbers unboxed" begin
+    # The sampler's cells: the gathered effect `z[g]` is a view of the
+    # parameter block, which the guard reads, so the cells run in the loop
+    # without checks, and a density call allocates the same at any number of
+    # cells. (Before the guard read views, every call ran the checked loop, and
+    # that loop boxed about twenty numbers a cell.)
+    cells = map((5, 50)) do levels
+        m = _hur_group_build(600, levels)
+        q = prepare_sampler(m.built, m.bound, m.u; backend = _GEN_BACKEND)
+        kern = prepare_query(m.built, m.bound, :sampler)
+        @test Base.invokelatest(q, m.u) ≈ Base.invokelatest(kern, m.u) rtol = 1e-12
+        Base.invokelatest(_hur_bytes, q, m.u)
+        Base.invokelatest(_hur_bytes, q, m.u)
+    end
+    @test cells[1] == cells[2]
+    # The checked loop itself, reached with parameters the guard does not
+    # read: it calls the cell's lazy branch on concrete types, so the number
+    # of allocations does not grow with the rows.
+    @test ReactiveKernels._plate_guard_argument_type(
+        typeof(view(_HurOpaqueParameters([1.0, 2.0]), 1:2))) === Any
+    rows = map((120, 480)) do n
+        m = _hur_group_build(n, 5)
+        kern = prepare_query(m.built, m.bound, :sampler)
+        opaque = _HurOpaqueParameters(m.u)
+        @test Base.invokelatest(kern, opaque) ≈ Base.invokelatest(kern, m.u) rtol = 1e-12
+        Base.invokelatest(_hur_allocations, kern, opaque)
+        Base.invokelatest(_hur_allocations, kern, opaque)
+    end
+    @test rows[1] == rows[2]
+end

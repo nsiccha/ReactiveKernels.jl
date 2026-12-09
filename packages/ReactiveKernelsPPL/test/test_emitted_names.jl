@@ -434,11 +434,14 @@ end
                 nt -> sum(logpdf.(Normal.(base(nt) .* rise(base(nt)) .*
                     exp.(fall(base(nt))), nt.sa), y))),
             # A scale, a log-link location and a location two responses read.
+            # The law reads the scale in link space, so the density binds the
+            # definition's argument under a name made from the definition's
+            # (`log_sd`); `sd` is its inverse link (the testset below).
             (quote
                 r = ComposedFns.rise(base)
                 sd = exp.(0.1 .* base .* r)
                 y .~ Normal.(a, sd)
-            end, [_slot_statement("sd")],
+            end, [_slot_statement("log_sd")],
                 nt -> sum(logpdf.(Normal.(nt.a,
                     exp.(0.1 .* base(nt) .* rise(base(nt)))), y))),
             (quote
@@ -480,6 +483,46 @@ end
             (sq(up) - sq(dn)) / 2h
         end
         @test grad ≈ fd rtol = 1e-5 atol = 1e-7
+    end
+end
+
+# A definition a law consumes through its inverse link keeps its name. The
+# law reads the definition's argument in link space; the argument is a
+# definition of its own, named after the definition and the link, and the
+# definition is the inverse link over it. No statement carries a name the
+# lowering made up for a predictor's leaf, the argument is computed once, and
+# the observation record reads the definition by its name.
+@testset "a definition consumed through its inverse link keeps its name" begin
+    rise(v) = v .* 2.0 .+ 1.0
+    for (definition, scale) in (
+            (:(sd = exp.(0.1 .* a .* ComposedFns.rise(x))),
+                nt -> exp.(0.1 .* nt.a .* rise(x))),
+            (:(sd = exp(0.5 * a - b)), nt -> exp(0.5 * nt.a - nt.b)))
+        model = quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            $definition
+            y .~ Normal.(b, sd)
+        end
+        bound = _bound(model, (; x, y); mod = @__MODULE__)
+        built = build_kernel(bound)
+        source = string(Base.remove_linenums!(deepcopy(kernel_expr(bound, built.layout))))
+        @test occursin(r"\n\s*log_sd(::\w+)? = ", source)
+        @test occursin(r"\n\s*sd(::\w+)? = exp\.?\(log_sd\)", source)
+        @test occursin("scale = sd", source)
+        @test !occursin("_rkppl_leaf", source)
+        # The density's program binds the argument, not the definition.
+        code = string(code_expr(built.spec))
+        @test occursin(_slot_statement("log_sd"), code)
+        layout = built.layout
+        u = collect(range(-0.3, 0.4; length = layout.total))
+        nt = constrain(layout, u)
+        observed = Base.invokelatest(prepare_query(built, bound, :observations), u).y
+        @test all(observed.scale .≈ scale(nt))
+        sq = prepare_sampler(built, bound, u; backend = BACKEND)
+        value, _ = sampler_value_and_gradient!(sq, similar(u), u)
+        @test value ≈ logpdf(Normal(0, 1), nt.a) + logpdf(Normal(0, 1), nt.b) +
+            sum(logpdf.(Normal.(nt.b, scale(nt)), y)) + logjac(layout, u) rtol = 1e-12
     end
 end
 

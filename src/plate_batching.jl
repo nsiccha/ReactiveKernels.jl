@@ -93,7 +93,8 @@ _reads_batch_tile(program::_PlateProgram) = _reads_batch_tile(program.ast)
 # only "may": the lowering decides.
 function _may_batch_plates(p::Plan, exemplar_types)
     (exemplar_types === nothing || !_plate_batching_enabled()) && return false
-    q, _ = _lowering_cell_rewrites(p, exemplar_types; pushdowns = true, outline = true)
+    q, _ = _lowering_cell_rewrites(p, exemplar_types; folds = true, pushdowns = true,
+                                   outline = true)
     types = nothing
     for r in q.recipes
         _region_arms(r.op) === nothing || return true

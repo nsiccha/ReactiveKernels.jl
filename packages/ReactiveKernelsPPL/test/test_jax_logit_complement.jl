@@ -55,8 +55,19 @@ const _JLC_CASES = (
     end))(; x = _JLC_X) | (; prop = _JLC_PROP),
 )
 
-# The emitted statement of a second shape computed from the mean.
-const _JLC_LITERAL = r"\(1 - ppl_mu_\w+\) \* "
+# The emitted statement of a complement computed from the mean: a second shape
+# written `(1 - mu) * kappa`, or the complement bound beside the mean.
+const _JLC_LITERAL = r"\(1 - ppl_mu_\w+\) \* |ppl_complement_\w+ = 1 - "
+# Its stable form: the same statement computed from the predictor.
+const _JLC_STABLE = r"ppl_(b|complement)_\w+ = [^\n]*(one_minus_of|softplus)"
+const _JLC_MEAN = r"ppl_(mu|a|b|complement)_\w+ = "
+# The beta-binomial programs take their predictor in link space, whether the
+# mean is written in the slot, over a named predictor or as a value of its
+# own: the law derives both shapes from the log odds, so no module of theirs
+# holds a mean or a complement of one, with the stable rewrites or without.
+# The Beta written through its two shapes binds its mean with the complement,
+# which the module holds as written until the rewrite.
+const _JLC_LINK_SPACE = (:named_predictor, :inline_predictor, :value_mean, :gathered_effect)
 
 @testset "jax_source: a logit mean's complement reads the predictor ($name)" for
         name in keys(_JLC_CASES)
@@ -69,9 +80,14 @@ const _JLC_LITERAL = r"\(1 - ppl_mu_\w+\) \* "
     # The stable form is the helper's own elementwise code, with no wrapper
     # vectorizing a scalar function; `simplify = false` keeps the written form.
     @test !occursin(_JLC_LITERAL, string(src))
-    @test occursin(_JLC_LITERAL, string(literal))
-    @test occursin(r"ppl_b_\w+ = [^\n]*one_minus_of", string(src)) ||
-          occursin(r"ppl_b_\w+ = [^\n]*softplus", string(src))
+    written = occursin(_JLC_LITERAL, string(literal))
+    @test written == !(name in _JLC_LINK_SPACE)
+    if written
+        @test occursin(_JLC_STABLE, string(src))
+    else
+        @test !occursin(_JLC_MEAN, string(src))
+        @test !occursin(_JLC_MEAN, string(literal))
+    end
     @test !occursin("jnp.vectorize(", string(src))
     if !rk_jax_available()
         @info "RK_JAX_PYTHON is not set: JAX parity for $name skipped"
@@ -94,8 +110,16 @@ const _JLC_LITERAL = r"\(1 - ppl_mu_\w+\) \* "
             @test r.value ≈ lp rtol = 1e-11
             @test r.grad ≈ g rtol = 1e-8 atol = 1e-10
         end
-        # The written form is the reported failure: no density at +45.
-        @test rk_jax_evaluate(literal, "log_density", (at(45.0), data...);
-                              prepare = true).value == -Inf
+        # The written form is the reported failure: no density at +45. A
+        # program without one agrees with the native density there, also
+        # without the stable rewrites.
+        unrewritten = rk_jax_evaluate(literal, "log_density", (at(45.0), data...);
+                                      prepare = true).value
+        if written
+            @test unrewritten == -Inf
+        else
+            lp, _ = sampler_value_and_gradient!(sampler, g, at(45.0))
+            @test unrewritten ≈ lp rtol = 1e-11
+        end
     end
 end

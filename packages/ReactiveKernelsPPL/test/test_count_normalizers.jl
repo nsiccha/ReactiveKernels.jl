@@ -75,6 +75,38 @@ end
         u -> sum(logpdf.(Binomial.(5, logistic.(_cn_eta(u))), y5)) + _cn_normal_prior(u), u)
 end
 
+_cn_gradient_bytes(sampler, u) = (g = similar(u);
+    minimum(@allocated(sampler_value_and_gradient!(sampler, g, u)) for _ in 1:3))
+
+@testset "Binomial predictor links at both tails" begin
+    # Counts both at and between the support boundaries, with repeated and
+    # distinct covariates. Compare every parameter derivative at each tail.
+    for (link, probability, points) in ((:normcdf, x -> cdf(Normal(), x), (-4.5, 4.5)),
+            (:cexpexp, x -> -expm1(-exp(x)), (-8., 2.))),
+            x in (repeat([-0.4, 0.1, 0.5], 20), collect(range(-0.5, 0.5; length = 60)))
+        n = repeat([3, 5, 7], 20)
+        y = repeat([0, 2, 7], 20)
+        ast = quote
+            a ~ Normal(0, 1)
+            b ~ Normal(0, 1)
+            eta = a .+ b .* x
+            y .~ Binomial.(n, $link.(eta))
+        end
+        f = _distributional_model(ast, (; x, y, n))
+        oracle = u -> sum(logpdf.(Binomial.(n, probability.(u[1] .+ u[2] .* x)), y)) +
+            sum(logpdf.(Normal(), u))
+        for a in points
+            _distributional_check(f, oracle, [a, -0.25])
+        end
+        # The probability and its logit are each one pass over the predictor:
+        # a gradient call allocates no row-sized temporary.
+        u = [0.3, -0.25]
+        sampler = prepare_sampler(f.built, f.plan, u;
+            backend = AutoEnzyme(; mode = Enzyme.Reverse))
+        @test _cn_gradient_bytes(sampler, u) == 0
+    end
+end
+
 @testset "count observation plates fold their normalizer" begin
     u = [0.3, -0.2]
     eta = _cn_eta(u)

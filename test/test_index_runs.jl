@@ -12,6 +12,14 @@ const RK=ReactiveKernels
     total::Float64=sum(terms)
     return total
 end
+@kernel typed_keys(q::Vector{Float64}, idx, x::Vector{Float64}) = begin
+    a = ReactiveKernels._readonly_gather(q, idx)
+    cells = plate(a, x) do ai, xi
+        -0.5 * (xi - ai)^2
+    end
+    total::Float64 = sum(cells)
+    return total
+end
 @kernel multiple(q::Vector{Float64},idx::Vector{Int},other::Vector{Int},x::Vector{Float64})=begin
     a=ReactiveKernels._readonly_gather(q,idx)
     b=ReactiveKernels._readonly_gather(q,other)
@@ -64,10 +72,147 @@ function verify(k,q,ref)
     @test g≈ref[2] rtol=1e-11 atol=1e-11
     @test q==pristine
 end
+@testset "bound integer keys and stable row order" begin
+    q = [0.6, -0.2, 1.4, -0.1]
+    cache = PreparationCache()
+    sorted = repeat(Int32[1, 3, 4], inner = 8) # level 2 is empty
+    shuffled = repeat(Int32[3, 4, 1], 8)
+    for idx in (sorted, shuffled, fill(UInt8(2), 24), 1:4, Int16[])
+        x = sin.(eachindex(idx))
+        k = prepare!(cache, typed_keys; bound = (; idx, x))
+        verify(k, q, oracle(q, idx, x))
+        if idx === sorted
+            @test isempty(RK._bound_row_groups((idx,)).order)
+        elseif idx === shuffled
+            # Rows are not moved to make runs: the same keys out of order
+            # keep the flat loop over the authored rows.
+            @test !isempty(RK._bound_row_groups((idx,)).order)
+            @test !occursin("run_partial", string(k.ast))
+        end
+    end
+    # Reuse the same key and data objects after changing their row order.
+    # The old and new bindings each see the same complete observations.
+    idx, x = copy(sorted), cos.(eachindex(sorted))
+    perm = vec(permutedims(reshape(1:length(idx), 8, 3)))
+    before = prepare!(cache, typed_keys; bound = (; idx, x))
+    ref = oracle(q, idx, x)
+    verify(before, q, ref)
+    idx .= idx[perm]
+    x .= x[perm]
+    after = prepare!(cache, typed_keys; bound = (; idx, x))
+    @test occursin("run_partial", string(before.ast))
+    @test !occursin("run_partial", string(after.ast))
+    verify(after, q, ref)
+    # Weighted representatives share their gathered parameter's reverse
+    # accumulation over consecutive equal keys, also when a key returns
+    # later, and keep one read per representative where the keys interleave.
+    returning = [(g, z + shift) for (g, shift) in ((Int32(1), 0), (Int32(3), 0),
+                                                    (Int32(1), 9), (Int32(4), 0)) for z in 1:9]
+    for (base, runs) in (([(g, z) for g in Int32[1, 3, 4] for z in 1:9], true),
+                         (returning, true),
+                         ([(g, z) for z in 1:9 for g in Int32[1, 3, 4]], false))
+        rows = reduce(vcat, (fill(row, 2 + mod(i, 4)) for (i, row) in enumerate(base)))
+        idx, x = first.(rows), Float64.(last.(rows))
+        k = prepare!(cache, typed_keys; bound = (; idx, x))
+        @test occursin("_multiplicity", string(k.ast))
+        @test occursin("run_partial", string(k.ast)) == runs
+        verify(k, q, oracle(q, idx, x))
+    end
+    # Keys that already have runs keep the authored rows until the rows
+    # repeat twice on average: below that the runs alone are at least as fast.
+    @test !RK._cell_weight_over_runs_pays(84, 48)
+    @test RK._cell_weight_over_runs_pays(96, 48)
+    distinct = [(g, z) for g in Int32[1, 3, 4] for z in 1:16]
+    for (copies, weighted) in (((2, 2, 2, 1), false), ((2,), true))
+        rows = reduce(vcat, (fill(row, copies[1 + mod(i - 1, length(copies))])
+                             for (i, row) in enumerate(distinct)))
+        idx, x = first.(rows), Float64.(last.(rows))
+        k = prepare!(cache, typed_keys; bound = (; idx, x))
+        @test occursin("_multiplicity", string(k.ast)) == weighted
+        @test occursin("run_partial", string(k.ast))
+        verify(k, q, oracle(q, idx, x))
+    end
+
+    invalid = repeat(Int32[1, 5], 10)
+    k = prepare!(cache, typed_keys; bound = (idx = invalid, x = cos.(eachindex(invalid))))
+    @test_throws BoundsError k(q) # original gather checks the parameter axis
+    for idx in (-3:-1, fill(big(typemax(Int)) + 100, 12))
+        x = cos.(eachindex(idx))
+        k = prepare!(cache, typed_keys; bound = (; idx, x))
+        @test_throws BoundsError k(q)
+    end
+
+    # Two gathers through different maps. Weighted representatives that are
+    # consecutive in both keys share one run map, also when whole blocks of
+    # rows repeat later (representatives are first occurrences). Interleaved
+    # keys keep both reads per representative.
+    crossed(idx, other, x) = begin
+        d = x .- q[idx] .- q[other]
+        g = zero(q)
+        for i in eachindex(d)
+            g[idx[i]] += d[i]
+            g[other[i]] += d[i]
+        end
+        (-0.5 * sum(abs2, d), g)
+    end
+    base = [(i, o, Float64(z)) for i in 1:2 for o in 3:4 for z in 1:10]
+    interleaved = [(i, o, Float64(z)) for z in 1:10 for i in 1:2 for o in 3:4]
+    for (rows, runs) in ((repeat(base; inner = 3), 2), (repeat(base, 3), 2),
+                         (repeat(interleaved; inner = 3), 0))
+        idx, other, x = getindex.(rows, 1), getindex.(rows, 2), getindex.(rows, 3)
+        k = prepare(multiple; bound = (; idx, other, x))
+        @test occursin("_multiplicity", string(k.ast))
+        gathers = [r for r in k.lowered_recipes if r isa RK.Recipe && r.op === RK._readonly_gather_runs]
+        @test length(gathers) == runs
+        runs == 2 && @test first(gathers).inputs[3] == last(gathers).inputs[3]
+        verify(k, q, crossed(idx, other, x))
+    end
+    # Distinct rows keep the plate as authored, whatever their key order.
+    idx = repeat([1, 2, 3, 2], 40)
+    other = repeat([4, 2, 1, 3, 4], 32)
+    x = cos.(eachindex(idx))
+    k = prepare(multiple; bound = (; idx, other, x))
+    @test !occursin("_multiplicity", string(k.ast))
+    @test !occursin("run_partial", string(k.ast))
+    verify(k, q, crossed(idx, other, x))
+
+    # An integer used as data can be identity-sensitive. A gather through
+    # the same integers depends only on their numerical coordinates.
+    a, b = big(2), big(2)
+    data = [a, b, a, b]
+    @test RK._cell_group_lanes((data,)) == ([1, 2], [2, 2])
+    @test RK._cell_group_lanes((), (data,)) == ([1], [4])
+    mixed = Union{Int32,Int64}[Int32(1), Int64(1), Int32(1)]
+    @test RK._cell_group_lanes((mixed,)) == ([1, 2], [2, 1])
+
+end
+@testset "gather run setup at its scheduling boundaries" begin
+    cache = PreparationCache()
+    q = [0.6, -0.2, 1.4, -0.1]
+    # A bound row column lets the plate score its actual gathers. A live row
+    # column keeps authored order and only the contiguous metadata is usable.
+    for bound_rows in (true, false), delta in (-1, 1)
+        idx = repeat(collect(eachindex(q)); inner = 8)
+        delta < 0 ? pop!(idx) : push!(idx, last(idx))
+        x = sin.(eachindex(idx))
+        bound = bound_rows ? (; idx, x) : (; idx)
+        args = bound_rows ? (q,) : (q, x)
+        k = prepare!(cache, subject; bound)
+        @test occursin("run_partial", string(k.ast)) == (delta > 0)
+        value, gradient = oracle(q, idx, x)
+        @test k(args...) ≈ value
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...;
+                        active = :q, native_forward_batch = false)
+        g = zero(q)
+        v, _ = ad_value_and_gradient!(ad, g, args...)
+        @test v ≈ value
+        @test g ≈ gradient
+    end
+end
+
 @testset "index runs: binding, native semantics and Reverse" begin
     cache=PreparationCache();q=[.1,-.4,.3]
-    # Include both sides of the mean-run threshold of 8, unequal run lengths,
-    # and a group id that reappears after another group (not globally sorted).
+    # Few or many rows per key, unequal groups, and a key that reappears.
     shapes=(Int[],[1],repeat([1,2,3],inner=2),repeat([1,2,3],inner=7),
         repeat([1,2,3],inner=8),repeat([1,2,3],inner=16),
         [fill(2,16);1;3;fill(1,7)],

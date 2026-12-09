@@ -1091,3 +1091,197 @@ end
         end
     end
 end
+
+# A vector literal a program defines, `v = [a, b]` or `v = Float64[a, b]`, or
+# passes to a kernel, `cpp_vect_weighted([a, b], [K], [2])`, is a value of its
+# own in the built graph: the call `Base.vect(a, b)` or `getindex(Float64, a,
+# b)`. `cpp_source` translates it from ReactiveKernels 0.1.585, and from
+# ReactiveKernelsPPL 0.1.383 the helpers such programs reach: the row count of
+# the observations beside a location (`_observation_rows`), the location over
+# those rows (`_ppl_rows`), and the number check of an undotted constructor's
+# argument a kernel computes (`_one_distribution_argument`). It refused each
+# before (snag `cpp-graph-vect-l-3c921dcf`, from EpiNow2's model).
+@kernel cpp_vect_weighted(p::Vector{Float64}, k::Vector{Int64}, c::Vector{Int64}) = begin
+    s = p[1] * k[1] + p[2] * c[1]
+end
+@kernel cpp_vect_twice(v::Vector{Float64}) = begin
+    w = 2 .* v
+end
+const CPP_VECT_Y = [0.1, -0.4, 0.9]
+const CPP_VECT = (
+    (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        v = [a, b]
+        y .~ Normal.(sum(v), 1)
+    end) => u -> u[1] + u[2],
+    (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        v = Float64[a, b]
+        y .~ Normal.(sum(v), 1)
+    end) => u -> u[1] + u[2],
+    (@rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        y .~ Normal.(cpp_vect_weighted([a, b], [K], [2]), 1)
+    end) => u -> 3 * u[1] + 2 * u[2])
+# The location over `x`'s rows, a column of `y`'s length or a single row.
+const CPP_VECT_ROWS = @rkppl begin
+    a ~ Normal(0, 1)
+    b ~ Normal(0, 1)
+    v = Float64[a, b]
+    y .~ Normal.(v[1] .+ v[2] .* x, 1)
+end
+# `a`'s location reads a kernel's result, so it is checked to be a number.
+const CPP_VECT_ONE = @rkppl begin
+    b ~ Normal(0, 1)
+    w = cpp_vect_twice([b, b])
+    a ~ Normal(m - w[2], 1)
+    y .~ Normal.(a + b, 1)
+end
+const CPP_VECT_VECTOR = @rkppl begin
+    b ~ Normal(0, 1)
+    w = cpp_vect_twice([b, b])
+    a ~ Normal(m .- w, 1)
+    y .~ Normal.(a + b, 1)
+end
+cpp_vect_normal(x, m) = -log(sqrt(2pi)) - (x - m)^2 / 2
+# The C layout of the kernel-argument program's data entry (its header): the
+# literals `[K]` and `[2]` are data positions it computes.
+struct CppVectDataInputs
+    K::Int64
+    y::Ptr{Cdouble}
+    y_length::Int64
+end
+struct CppVectDataOutputs
+    k::Ptr{Int64}
+    k_capacity::Int64
+    k_length::Int64
+    c::Ptr{Int64}
+    c_capacity::Int64
+    c_length::Int64
+end
+
+@testset "cpp_source of a built @rkppl program: vector literals" begin
+    points = ([0.0, 0.0], [0.3, -0.7], [-2.0, 1.5])
+    y = CPP_VECT_Y
+    bounds = [model() | (; y) for (model, _) in CPP_VECT[1:2]]
+    push!(bounds, first(CPP_VECT[3])(; K = 3) | (; y))
+    rows_bound = CPP_VECT_ROWS(; x = [0.5, -1.0, 2.0]) | (; y)
+    one_bound = CPP_VECT_ONE(; m = 0.4) | (; y)
+    sources = [cpp_source(build_kernel(b), b; name = :vect_lp) for b in bounds]
+    rows_source = cpp_source(build_kernel(rows_bound), rows_bound; name = :vect_lp)
+    one_source = cpp_source(build_kernel(one_bound), one_bound; name = :vect_lp)
+    signature(inputs) = "int vect_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+        inputs * "const double* rk_y_data, int64_t rk_y_size, double* rk_result_data);"
+    @test occursin(signature(""), cpp_header(sources[1]))
+    @test occursin(signature(""), cpp_header(sources[2]))
+    @test occursin("int vect_lp(const double* rk_unconstrained_data, int64_t rk_unconstrained_size, " *
+        "int64_t rk_K, const double* rk_y_data, int64_t rk_y_size, " *
+        "const int64_t* rk__rkppl_data_y_location_1_data, int64_t rk__rkppl_data_y_location_1_size, " *
+        "const int64_t* rk__rkppl_data_y_location_2_data, int64_t rk__rkppl_data_y_location_2_size, " *
+        "double* rk_result_data);", cpp_header(sources[3]))
+    data_source = cpp_source(build_kernel(bounds[3]), bounds[3]; want = :data, name = :vect_data)
+    @test occursin("int vect_data(const vect_data_inputs* rk_inputs, vect_data_outputs* rk_outputs);",
+        cpp_header(data_source))
+    @test occursin(signature("const double* rk_x_data, int64_t rk_x_size, "), cpp_header(rows_source))
+    @test occursin(signature("double rk_m, "), cpp_header(one_source))
+    # One source serves every data set, a single row of `x` included.
+    single = CPP_VECT_ROWS(; x = [0.5]) | (; y)
+    @test cpp_source(build_kernel(single), single; name = :vect_lp) == rows_source
+    # The gradient entries of the same programs.
+    for b in [bounds; rows_bound; one_bound]
+        @test occursin("vect_lp_gradient", cpp_source(build_kernel(b), b; name = :vect_lp,
+            gradient = :unconstrained))
+    end
+    # An argument that is not a number is refused, as `jax_source` and
+    # native evaluation refuse it.
+    vector = CPP_VECT_VECTOR(; m = 0.4) | (; y)
+    @test_throws ContractValidationError cpp_source(build_kernel(vector), vector)
+
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted entries"
+    else
+        mktempdir() do dir
+            function vect_entry(source, file)
+                path, library = joinpath(dir, file * ".cpp"), joinpath(dir, file * "." * Libdl.dlext)
+                write(path, source)
+                run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $path -o $library`)
+                library
+            end
+            for (i, ((_, location), source)) in enumerate(zip(CPP_VECT, sources))
+                native = prepare_query(build_kernel(bounds[i]), bounds[i], :sampler)
+                handle = Libdl.dlopen(vect_entry(i == 3 ? join((source, data_source), "\n") : source, "vect$i"))
+                try
+                    lp, value = Libdl.dlsym(handle, :vect_lp), Ref(NaN)
+                    if i == 3
+                        # The data entry computes the positions `[K]` and `[2]`,
+                        # as binding holds them.
+                        k, c = fill(Int64(-1), 2), fill(Int64(-1), 2)
+                        inputs = Ref(CppVectDataInputs(3, pointer(y), length(y)))
+                        outputs = Ref(CppVectDataOutputs(pointer(k), 2, -1, pointer(c), 2, -1))
+                        @test GC.@preserve y k c ccall(Libdl.dlsym(handle, :vect_data), Cint,
+                            (Ref{CppVectDataInputs}, Ref{CppVectDataOutputs}), inputs, outputs) == 0
+                        k, c = k[1:outputs[].k_length], c[1:outputs[].c_length]
+                        held = ReactiveKernelsPPL.entry_data(bounds[3])
+                        @test k == held._rkppl_data_y_location_1 == [3]
+                        @test c == held._rkppl_data_y_location_2 == [2]
+                    end
+                    for u in points
+                        status = i == 3 ?
+                            ccall(lp, Cint, (Ptr{Cdouble}, Int64, Int64, Ptr{Cdouble}, Int64, Ptr{Int64},
+                                Int64, Ptr{Int64}, Int64, Ref{Cdouble}), u, length(u), 3, y, length(y),
+                                k, length(k), c, length(c), value) :
+                            ccall(lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                u, length(u), y, length(y), value)
+                        @test status == 0
+                        @test value[] ≈ native(u) rtol = 1e-13
+                        @test value[] ≈ cpp_vect_normal(u[1], 0) + cpp_vect_normal(u[2], 0) +
+                            sum(cpp_vect_normal.(y, location(u))) rtol = 1e-13
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+            handle = Libdl.dlopen(vect_entry(rows_source, "rows"))
+            try
+                lp, value = Libdl.dlsym(handle, :vect_lp), Ref(NaN)
+                call(u, x) = ccall(lp, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64,
+                    Ref{Cdouble}), u, length(u), x, length(x), y, length(y), value)
+                for x in ([0.5, -1.0, 2.0], [0.5])
+                    b = CPP_VECT_ROWS(; x) | (; y)
+                    native = prepare_query(build_kernel(b), b, :sampler)
+                    for u in points
+                        @test call(u, x) == 0
+                        @test value[] ≈ native(u) rtol = 1e-13
+                        @test value[] ≈ cpp_vect_normal(u[1], 0) + cpp_vect_normal(u[2], 0) +
+                            sum(cpp_vect_normal.(y, u[1] .+ u[2] .* x)) rtol = 1e-13
+                    end
+                end
+                # Two rows beside `y`'s three: the dimension error (status 1)
+                # that binding them raises in Julia.
+                @test_throws ContractValidationError CPP_VECT_ROWS(; x = [0.5, 1.0]) | (; y)
+                @test call(points[2], [0.5, 1.0]) == 1
+            finally
+                Libdl.dlclose(handle)
+            end
+            native = prepare_query(build_kernel(one_bound), one_bound, :sampler)
+            handle = Libdl.dlopen(vect_entry(one_source, "one"))
+            try
+                lp, value = Libdl.dlsym(handle, :vect_lp), Ref(NaN)
+                for u in points
+                    @test ccall(lp, Cint, (Ptr{Cdouble}, Int64, Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                        u, length(u), 0.4, y, length(y), value) == 0
+                    b, a = u
+                    @test value[] ≈ native(u) rtol = 1e-13
+                    @test value[] ≈ cpp_vect_normal(b, 0) + cpp_vect_normal(a, 0.4 - 2b) +
+                        sum(cpp_vect_normal.(y, a + b)) rtol = 1e-13
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end

@@ -57,6 +57,7 @@ struct _RebindPrepared
     ast::Expr
     lowered::_RebindTable
     signature::Type
+    simplify::Bool
 end
 
 # A scheduled batch keeps its prefix and one empty residual instance that
@@ -143,7 +144,7 @@ function _rebind_prefix(@nospecialize(prefix::PreparedKernel), constants::_Rebin
     callables = Any[prefix.callables...]
     _RebindPrepared(prefix.f, table, callables, prefix.inputs, prefix.outputs,
                     prefix.plan.have, prefix.plan.want, recipes, prefix.ast, lowered,
-                    _exact_signature(prefix))
+                    _exact_signature(prefix), prefix.simplify)
 end
 
 function _rebind_template(@nospecialize(product::_ScheduledBatchedKernel),
@@ -183,7 +184,7 @@ function _rebound(kept::_RebindPrepared, @nospecialize(kernel::PreparedKernel),
                               _executable_callables(kept.callables),
                               kept.inputs, kept.outputs, plan, kept.ast,
                               Tuple(_rebound_table(kept.lowered, constants.recipes)),
-                              kept.signature, nothing)
+                              kept.signature, nothing, kept.simplify)
 end
 
 function _rebound(kept::_RebindScheduled, @nospecialize(kernel::PreparedKernel),

@@ -474,3 +474,83 @@ function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_check_packed), ar
         "std::length_error(\"[layout] packed length differs from the layout total\")")
     ReactiveKernels._CppValue("", Nothing)
 end
+
+# The broadcast row count of bound values (`_observation_rows`), read when the
+# entry runs, so one source serves every binding: a number has one row, an
+# array the length of its first axis, and the rows of several values combine
+# as `Base.Broadcast.broadcast_shape` combines their first axes. One row
+# yields to the other count and equal counts agree; two different counts,
+# neither one, are the dimension error (status 1; `std::invalid_argument` in
+# the exception runtime), where native evaluation throws a `DimensionMismatch`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_observation_rows), args)
+    isempty(args) && ReactiveKernels._cpp_error(ctx, "`_observation_rows` of no values")
+    rows = map(args) do a
+        v = ReactiveKernels._cpp_value(ctx, ReactiveKernels._cpp_literal(ctx, a))
+        v.T <: Union{Bool,Integer,AbstractFloat} && return "int64_t(1)"
+        v.T <: AbstractVector && return "rk_cpp::length($(v.code))"
+        v.T <: AbstractMatrix && return ReactiveKernels._cpp_call(ctx, size,
+            Any[v, ReactiveKernels._cpp_literal(ctx, Int64(1))]).code
+        ReactiveKernels._cpp_error(ctx, "the rows of a ", v.T, " are not translated yet; ",
+            "of numbers, vectors and matrices they are")
+    end
+    length(rows) == 1 && return ReactiveKernels._CppValue(only(rows), Int64)
+    n = ReactiveKernels._cpp_name!(ctx, :observation_rows)
+    ReactiveKernels._cpp_line!(ctx, "int64_t $n = $(first(rows));")
+    for r in rows[2:end]
+        m = ReactiveKernels._cpp_name!(ctx, :observation_rows_operand)
+        ReactiveKernels._cpp_line!(ctx, "const int64_t $m = $r;")
+        ReactiveKernels._cpp_guard!(ctx, "$n != $m && $n != 1 && $m != 1", 1,
+            "std::invalid_argument(\"arrays could not be broadcast to a common size\")")
+        ReactiveKernels._cpp_line!(ctx, "$n = ($n == 1 ? $m : $n);")
+    end
+    ReactiveKernels._CppValue(n, Int64)
+end
+
+# An undotted constructor's argument, or the value an undotted univariate
+# factor scores, is a number (`_one_distribution_argument`): a number passes
+# unchanged. The emitter reads the value's type, so anything else is refused
+# here with the message lowering wrote for the statement, as `jax_source`
+# refuses it and native evaluation throws it.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_one_distribution_argument), args)
+    value = ReactiveKernels._cpp_value(ctx, ReactiveKernels._cpp_literal(ctx, first(args)))
+    value.T <: Number && return value
+    refusal = length(args) == 2 ? args[2] : nothing
+    refusal isa Symbol && throw(ContractValidationError(string(refusal, " (it is a `", value.T, "`)")))
+    throw(ContractValidationError(
+        "an undotted distribution constructor is one distribution for every " *
+        "element, and its arguments are numbers; this one is a `$(value.T)`. " *
+        "Broadcast the constructor (`D.(args...)`) to read it per element"))
+end
+
+# A location of unknown shape over its `n` observation rows (`_ppl_rows`), as
+# Julia's `ones(n) .* x` gives it: a fresh vector of `Float64`s. A number fills
+# the rows; a vector of `n` entries gives its entries, and one of one entry
+# fills the rows with it; a vector of another length is the dimension error
+# (status 1; `std::invalid_argument` in the exception runtime), where native
+# evaluation throws a `DimensionMismatch`.
+function ReactiveKernels._cpp_external_call(ctx, ::typeof(_ppl_rows), args)
+    length(args) == 2 || ReactiveKernels._cpp_error(ctx, "`_ppl_rows` takes two operands")
+    x, n = (ReactiveKernels._cpp_value(ctx, ReactiveKernels._cpp_literal(ctx, a)) for a in args)
+    n.T === Int64 || ReactiveKernels._cpp_error(ctx, "`_ppl_rows` of ", n.T, " rows is not translated")
+    numerical = Union{Bool,Integer,AbstractFloat}
+    if x.T <: numerical
+        value = x.T === Float64 ? x : ReactiveKernels._cpp_call(ctx, Float64, Any[x])
+        return ReactiveKernels._cpp_call(ctx, fill, Any[value, n])
+    end
+    x.T <: AbstractVector{<:numerical} || ReactiveKernels._cpp_error(ctx,
+        "the rows of a ", x.T, " location are not translated yet; of a number or a numerical vector they are")
+    name(s) = ReactiveKernels._cpp_name!(ctx, s)
+    line(s) = ReactiveKernels._cpp_line!(ctx, s)
+    v, m, k, r, i = name.((:rows_value, :rows, :rows_value_length, :rows_located, :rows_position))
+    line("auto&& $v = $(x.code);")
+    line("const int64_t $m = $(n.code);")
+    line("const int64_t $k = rk_cpp::length($v);")
+    ReactiveKernels._cpp_guard!(ctx, "$k != $m && $k != 1", 1,
+        "std::invalid_argument(\"arrays could not be broadcast to a common size\")")
+    line("auto $r = rk_cpp::filled<double>($m, 0.0);")
+    line("for (int64_t $i = 1; $i <= $m; ++$i) {")
+    ReactiveKernels._cpp_store!(ctx, r, i,
+        "static_cast<double>(rk_cpp::at($v, $k == 1 ? int64_t(1) : $i))")
+    line("}")
+    ReactiveKernels._CppValue(r, Vector{Float64}, true)
+end

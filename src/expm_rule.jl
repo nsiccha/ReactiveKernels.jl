@@ -27,6 +27,15 @@ using LinearAlgebra: exp
 # still applies Enzyme's own rule for it.
 @inline _native_scalar_exp(x) = @inline exp(x)
 @inline _native_exp(x::Union{Float32,Float64}) = _native_scalar_exp(x)
+# The exponential of a statement a plate runs once per call, above a row loop
+# that is not vector code (`_plate_invariant_exp_calls!`). Nothing vectorizes
+# there, and inlined it leaves the plate's function without a call before its
+# row loop. The compiler clears wide-register state before the first call on
+# a path; with none before the loop it does so in every row, before the cell's
+# own call. That is one `vzeroupper` per cell, and it made a Student-t
+# plate's density 6 to 10 % slower than with a call standing before the loop.
+@noinline _plate_invariant_exp(x::Float64) = exp(x)
+@inline _plate_invariant_exp(x) = _native_exp(x)
 
 # Both derivative branches are one augmented-matrix exponential plus
 # top-right-block extraction: the JVP is the Frechet derivative

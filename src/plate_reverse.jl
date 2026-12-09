@@ -333,7 +333,7 @@ function _pr_result_partials(f, y, args)
     # value is a real scalar to this generator (`_pr_operand_type`). An inlined
     # source keeps that spelling when its recipe's types do not prove a real
     # scalar (`_inline_source_form`), as for unannotated sources since RK 0.1.443.
-    (f === Base.exp || f === _native_scalar_exp ||
+    (f === Base.exp || f === _native_scalar_exp || f === _plate_invariant_exp ||
      f === _native_exp && length(args) == 1) && return Any[y]
     f === Base.expm1 && return Any[:($y + 1.0)]
     f === Base.sqrt && return Any[:(0.5 / $y)]
@@ -3791,15 +3791,23 @@ end
 
 # The names a body binds once to an entry of its constants table and never
 # writes: bound data and values derived from data alone, which are the same
-# at every call of one preparation.
+# at every call of one preparation. A plate whose cells alone are its program
+# keeps its setup in the body (`_extract_plate_programs`), so the program
+# reads each argument through the setup's `Base.broadcastable(x)`. Of such an
+# entry that object is the same at every call too, and counts as one.
 function _pr_constant_names(body)
     pairs = _pr_dataflow!(Pair{Symbol,Any}[], body)
     writes = Dict{Symbol,Int}()
     for (lhs, _) in pairs
         writes[lhs] = get(writes, lhs, 0) + 1
     end
-    Set{Symbol}(lhs for (lhs, rhs) in pairs if writes[lhs] == 1 &&
+    constants = Set{Symbol}(lhs for (lhs, rhs) in pairs if writes[lhs] == 1 &&
         Meta.isexpr(rhs, :ref, 2) && rhs.args[1] === _CONSTANTS_ARG && rhs.args[2] isa Integer)
+    for (lhs, rhs) in pairs
+        writes[lhs] == 1 && _index_run_call(rhs, GlobalRef(Base, :broadcastable), 1) &&
+            rhs.args[2] isa Symbol && rhs.args[2] in constants && push!(constants, lhs)
+    end
+    constants
 end
 
 # The value of a program argument that reads a table: `__callables__[k]`.
@@ -3941,10 +3949,37 @@ function _pr_type_guard(c)
     false
 end
 
+# The names a body finishes its plates' running totals into, by total:
+# `output = _plate_finish_total(marker, total, fold)` or
+# `output = _plate_total_value(total)`, with any fold.
+function _pr_finished_names(body)
+    finished = Dict{Symbol,Symbol}()
+    function collect(node)
+        node isa Expr && node.head !== :quote || return
+        if node.head === :(=) && node.args[1] isa Symbol && Meta.isexpr(node.args[2], :call)
+            rhs = node.args[2]
+            total = length(rhs.args) == 2 && _pr_is_ref(rhs.args[1], @__MODULE__, :_plate_total_value) ?
+                rhs.args[2] :
+                length(rhs.args) == 4 && _pr_is_ref(rhs.args[1], @__MODULE__, :_plate_finish_total) ?
+                rhs.args[3] : nothing
+            total isa Symbol && (finished[total] = node.args[1])
+        end
+        foreach(collect, node.args)
+    end
+    collect(body)
+    finished
+end
+
 function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = nothing)
     outer_active = _pr_body_activity(ast.args[2], Set{Symbol}(active_ports))
     lazy = _pr_lazy_cell_arrays(ast.args[2])
     report = Any[]
+    # A program that carries a plate's running total is reported under the
+    # name the body finishes that total into: a plate whose cells are several
+    # programs (the two copies under a type guard, the copies a shared branch
+    # selects) keeps its own name in the report, once per copy.
+    finished = _pr_finished_names(ast.args[2])
+    reported(lhs) = lhs isa Symbol ? get(finished, lhs, lhs) : lhs
     sites = _pr_marks()
     ordinal = Ref(0)
     # A tape slot belongs to one preparation and can keep what a rule measures
@@ -3959,9 +3994,9 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             end
             # The checked arm runs only for argument types its checks do not
             # prove, where a rule's `Float64` schedule never applies.
-            checked && (push!(report, (node.args[1], _PR_CHECKED_ARM)); return node)
+            checked && (push!(report, (reported(node.args[1]), _PR_CHECKED_ARM)); return node)
             rule, info = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
-            push!(report, (node.args[1], rule === nothing ? info : "rule"))
+            push!(report, (reported(node.args[1]), rule === nothing ? info : "rule"))
             rule === nothing && return node
             operands = node.args[2].args[2:end]
             sites !== nothing &&
@@ -4017,14 +4052,14 @@ end
 Base.@nospecializeinfer function _ad_inline_plate_programs(
         @nospecialize(kernel::PreparedKernel), I)
     _plate_reverse_enabled() && _pr_marks() !== nothing && _has_plate_programs(kernel.ast) ||
-        return _ad_inline_plate_programs(kernel)
+        return _ad_inline_plate_programs(kernel; active = I)
     ast, _ = _pr_inline_plate_programs(kernel.ast, kernel, _pr_active_ports(kernel, I))
     native = compile(ast)
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
     ops = _pr_probe_callables(kernel.callables, _pr_marks())
     _executed_prepared_kernel(f, kernel.constants, ops, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,
-        _exact_signature(kernel), kernel.rebinding)
+        _exact_signature(kernel), kernel.rebinding, kernel.simplify)
 end
 
 """

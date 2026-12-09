@@ -6,8 +6,9 @@ using Distributions: Bernoulli, BetaBinomial, Binomial, Cauchy, Dirichlet, Expon
 import Enzyme
 using LinearAlgebra: Cholesky, LowerTriangular, Symmetric, cholesky, norm
 using LogExpFunctions: log1pexp
-using ReactiveKernels: @kernel, KernelObjectSpec, KernelSpec, ad_gradient, code_expr,
+using ReactiveKernels: @kernel, KernelObjectSpec, KernelSpec, ad_gradient, canon_id, code_expr,
     explain, extract, plan, plate, prepare, prepare_ad
+import ReactiveKernels
 using ReactiveKernelsDistributionKernels: DistributionKernelSources
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     LOCATION_SCALE_SOURCE,
@@ -177,6 +178,7 @@ end
 
     @testset "transparent cuts and shared work" begin
         outputs_of(p) = [only(recipe.outputs).name for recipe in p.recipes]
+        density_inputs(p) = [v.name for v in p.producer[canon_id(p.graph, only(p.want).id)].inputs]
         scale_plan = plan(normal.logpdf;
             have = (:x, :location, :scale), want = :logpdf)
         logscale_plan = plan(normal.logpdf;
@@ -186,9 +188,46 @@ end
 
         @test :log_scale in outputs_of(scale_plan)
         @test !(:scale in outputs_of(scale_plan))
-        @test outputs_of(scale_plan) ==
-              [:log_scale, :standardized, Symbol("standard.logpdf"), :logpdf]
-        @test :scale in outputs_of(logscale_plan)
+        # `logpdf`'s typed local `z::Float64 = standardized(x)` is declared
+        # under its endpoint-scoped name and keeps its conversion from the
+        # call's result, as a caller's typed assignment of a call does.
+        @test outputs_of(scale_plan)[1:end-1] ==
+              [:log_scale, :standardized__z, :logpdf__z, Symbol("standard.logpdf")]
+        @test only(scale_plan.recipes[3].outputs).declaration.type === Float64
+        @test only(scale_plan.recipes[3].outputs).declaration.role === :local
+        @test :scale in density_inputs(scale_plan)
+        # A supplied log scale converts nothing: the density multiplies the
+        # residual by the reciprocal scale, which is the value of the helper
+        # kernel `_reciprocal_link`, taken under the test that the helper
+        # kernel `_representable_link` names (the first value: a plate whose
+        # cells share the log scale holds it before its cells and decides the
+        # density's selection on it once).
+        # The two helper calls take `log_scale`, an owner value without a
+        # declaration in `logpdf`'s own graph, so each keeps the private
+        # identity boundary of a guarded call; the plan proves the argument
+        # and runs no call check. A guarded call's result and its boundary
+        # are named under the caller's typed local (RK 0.1.580):
+        # `logpdf__representable.value` and `logpdf__representable.checked_call`,
+        # so no generated name remains. The typed locals `representable`,
+        # `reciprocal` and `linked` keep their conversions from the calls'
+        # results, as `z` does above.
+        generated(recipe) = ReactiveKernels._generated_value_name(only(recipe.outputs).name)
+        boundary(recipe) = endswith(String(only(recipe.outputs).name), ".checked_call")
+        @test [only(recipe.outputs).name for recipe in logscale_plan.recipes][1:end-1] ==
+              [Symbol("logpdf__representable.value"),
+               Symbol("logpdf__representable.checked_call"), :logpdf__representable,
+               Symbol("logpdf__reciprocal.value"),
+               Symbol("logpdf__reciprocal.checked_call"), :logpdf__reciprocal,
+               :logpdf__product, Symbol("standard.logpdf"), :logpdf__linked]
+        @test !any(generated, logscale_plan.recipes)
+        @test count(boundary, logscale_plan.recipes) == 2
+        @test all(recipe -> recipe.op === identity, filter(boundary, logscale_plan.recipes))
+        @test !any(check -> ReactiveKernels._call_check_types(check) !== nothing,
+                   logscale_plan.checks)
+        @test logscale_plan.recipes[1].op === DistributionKernelSources._representable_log_scale
+        @test :log_scale in density_inputs(logscale_plan)
+        @test !(:scale in density_inputs(logscale_plan))
+        @test !(:scale in outputs_of(logscale_plan))
         @test !(:log_scale in outputs_of(logscale_plan))
         @test !(:scale in outputs_of(both_plan))
         @test !(:log_scale in outputs_of(both_plan))
@@ -200,8 +239,12 @@ end
 
         joint = extract(normal;
             have = (:x, :location, :scale), want = (:logpdf, :cdf))
-        @test count(recipe -> only(recipe.outputs).name === :standardized,
-                    plan(joint).recipes) == 1
+        selected = plan(joint)
+        standardized = canon_id(selected.graph, joint.ports[:standardized].id)
+        producers = count(selected.recipes) do recipe
+            any(v -> canon_id(selected.graph, v.id) == standardized, recipe.outputs)
+        end
+        @test producers == 1
         @test all(isapprox.(prepare(joint)(x, location, scale),
             (logpdf(Normal(location, scale), x),
              cdf(Normal(location, scale), x))))
@@ -223,6 +266,21 @@ end
         quantile_plan = plan(normal.quantile)
         @test :x in outputs_of(quantile_plan)
         @test !(:standardized in outputs_of(quantile_plan))
+    end
+end
+
+@testset "joint scale and location derivatives at the center of a narrow law" begin
+    for (law, extra_ports, extra) in ((normal, (), ()), (logistic, (), ()),
+            (student_t, (:nu,), (3.0,)))
+        have = (:log_scale, :location, :x, extra_ports...)
+        density = prepare(extract(law; have, want = :logpdf))
+        for log_scale in (-800.0, -1500.0)
+            derivatives = only(Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+                Enzyme.Active(log_scale), Enzyme.Active(0.0), Enzyme.Const(0.0),
+                map(Enzyme.Const, extra)...))
+            @test derivatives[1] == -1.0
+            @test iszero(derivatives[2])
+        end
     end
 end
 
@@ -791,8 +849,12 @@ include("test_dirichlet_multinomial.jl")
 include("test_multinomial.jl")
 include("test_js_source.jl")
 include("test_law_docs.jl")
+include("test_shared_log_scale.jl")
+include("test_bound_with_both_coordinates.jl")
 
 include("test_beta_binomial_logrising.jl")
+include("test_gamma_increments.jl")
+include("test_straight_rule_graphs.jl")
 include("test_cpp_nb2.jl")
 include("test_cpp_cdfs.jl")
 include("test_beta_binomial_jax.jl")

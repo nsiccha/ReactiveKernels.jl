@@ -439,12 +439,15 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
            _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
            exemplars !== nothing && _plate_batching_enabled(),
            exemplars !== nothing && _readonly_slices_enabled())::_BoundKey
+    # Isolate both exemplar inference and bound row partitions per preparation.
     # The bound pre-pass reads the exemplars' types as the uncached
     # preparation's does (`_cell_group_numbers`); without exemplars it reads
     # none, not an enclosing preparation's.
     _with_partial_exemplars(exemplars) do
-        _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
-                              _data_cache, exemplars, nonallocating)
+        _with_row_groups() do
+            _prepare_bound_entry!(cache, g, have, want, passes, ports, data, key, on_error,
+                                  _data_cache, exemplars, nonallocating)
+        end
     end
 end
 
@@ -496,8 +499,9 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # Bindings with the same plate classes, finite loop schedules and plate
     # rewrites share a compiled residual. Extents, index patterns and cached
     # cell values stay runtime constants.
-    template_key = _ShapeKey((classes, _bound_index_run_classes(entry.index_run_slots, hoisted),
-                              signature))
+    run_classes = _bound_index_run_classes(entry.index_run_slots, entry.boundary.constants,
+                                          specialized, hoisted)
+    template_key = _ShapeKey((classes, run_classes, signature))
     # A caller selecting the non-allocating program (`_NonallocatingSelection`)
     # takes it where an earlier caller with its selector chose it for this key
     # (`_NonallocatingChoice`), and the ordinary template wherever one is built.
@@ -607,7 +611,7 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_rebound_table, (Vector{Any}, Vector{Int}, Vector{Recipe})),
                    (_executable_callables, (Vector{Any},)),
                    (_executed_prepared_kernel,
-                    (Any, Tuple, Tuple, Tuple, Tuple, Plan, Expr, Tuple, Type, Any)))
+                    (Any, Tuple, Tuple, Tuple, Tuple, Plan, Expr, Tuple, Type, Any, Bool)))
     precompile(f, types) || error("no $f method for $types")
 end
 for leaf in _SHAPE_KEY_LEAVES

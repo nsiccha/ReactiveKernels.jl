@@ -1844,6 +1844,23 @@ Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_Kernel
 Base.@nospecializeinfer _kernel_endpoint_source_module(@nospecialize(op::_KernelSplit)) =
     _kernel_endpoint_source_module(getfield(op, :call))
 
+# Whether a recipe is a bare exact call `y = f(a, b)` of a callable object (an
+# `ad_value_and_gradient_kernel`, a prepared kernel, a functor). Its operation
+# is the object `f` named where the body was written (`_kernel_operation_body`
+# keeps it raw), whose type's module need not bind `f`: the module that wrote
+# the body is not recorded, and resolving `f` in the type's module refused
+# `PB(q, w)` with `PB` an `ad_value_and_gradient_kernel` defined in `Main`
+# (snag ad-kernel-by-bar-10aff382). The arm calls the object itself, as it
+# calls a bare function operation.
+function _kernel_bare_object_call(r::Recipe, known)
+    source = r.source
+    source isa Expr && source.head === :call || return false
+    callee = source.args[1]
+    callee isa Symbol && !(callee in known) || return false
+    length(source.args) == length(r.inputs) + 1 &&
+        all(arg -> arg isa Symbol, @view source.args[2:end])
+end
+
 # Render a constructed-endpoint call as source for a branch-arm position.
 # `actuals` are the call-site binding sources in the endpoint HAVE order
 # (owner actuals, then explicit arguments). The used HAVE sources and each
@@ -1940,12 +1957,13 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
                                   "it contains a plate or scan")
         r.source === _NO_KERNEL_SOURCE && _kernel_inline_reject(
             endpoint_name, context, "one recipe has no source")
-        if r.op isa Union{_KernelSourceOp,Function}
+        if r.op isa Union{_KernelSourceOp,Function} || _kernel_bare_object_call(r, known)
             # Authored operations already retain their defining module and
             # body. Calling that operation inside the arm
             # preserves globals, port order and lazy evaluation, including
             # recipes spliced from a differently scoped child endpoint. A
-            # validated bare function operation also keeps its defining module.
+            # validated bare function operation also keeps its defining module,
+            # and a bare call of a callable object is that object.
             actual_inputs = Any[expr_of[canon_id(g, v.id)] for v in r.inputs]
             # A nested operation's companion has execution copies of its
             # embedded objects. Keep the recipe source on the provenance
@@ -2154,6 +2172,8 @@ end
 
 _kernel_inline_callee_name(callee::Symbol) = callee
 _kernel_inline_callee_name(callee::GlobalRef) = callee.name
+# A spliced kernel (`$child(x)`) has no name in the body.
+_kernel_inline_callee_name(callee::KernelSpec) = :kernel
 _kernel_inline_callee_name(callee) = Symbol(string(callee))
 
 # A composed graph called as a strict subexpression is lifted into its own
@@ -4618,6 +4638,10 @@ function _kernel_branch_unwrap(ex)
     length(statements) == 1 ? _kernel_branch_unwrap(only(statements)) : ex
 end
 
+# A tree of calls and qualified names has no local bindings or control flow.
+_kernel_call_tree(x) = !(x isa Expr) ||
+    (x.head in (:call, :.) && all(_kernel_call_tree, x.args))
+
 # One part of a branch recipe as a construction expression, plus the recipe
 # arguments it consumes: a leaf is a closure over its own free ports (in
 # recipe-argument order); a nested branch is a `_KernelBranch` consuming every
@@ -5140,6 +5164,12 @@ Base.@nospecializeinfer _kernel_resolve_graph_constructor(
 function _kernel_resolve_binding(mod::Module, callee)
     if callee isa Symbol
         isdefined(mod, callee) ? getglobal(mod, callee) : nothing
+    elseif callee isa KernelSpec
+        # A kernel spliced into a body (`$child(x)`) is that kernel, so its
+        # call lowers as a named child's does. As a runtime application it was
+        # prepared at its first call, inside a differentiated caller too, where
+        # native Enzyme refused it (snag ad-kernel-by-bar-10aff382).
+        callee
     elseif Meta.isexpr(callee, :call) && !isempty(callee.args)
         f = _kernel_resolve_binding(mod, first(callee.args))
         spec = Base.invokelatest(_kernel_resolve_graph_constructor,
@@ -5246,7 +5276,7 @@ function _kernel_lift_plate_expressions(statements, mod)
     result
 end
 
-# Lift a streamed fold of a plate, `sum(p)` or `logsumexp(p)` of a name `p`
+# Lift a recognized reduction of a plate, such as `sum(identity, p)` of a name `p`
 # that a `plate(...)` statement of the same body defines, out of a larger
 # straight-line expression (`scale^2 * sum(terms)`) into a statement of its
 # own, so that the plate sums its cells as it computes them instead of
@@ -5275,12 +5305,17 @@ function _kernel_lift_plate_folds(statements, mod)
         name !== nothing && plate_call(st.args[2]) && push!(plates, name)
     end
     isempty(plates) && return statements
-    # The fold function of `f(p)` for a plate `p`, or `nothing`.
+    # A nested fold becomes its own recipe. Keep the actual call as its
+    # key: a local callable can shadow one spelling of a module binding, and
+    # a seed or mapper can change the result.
     function fold_function(ex)
-        Meta.isexpr(ex, :call, 2) && ex.args[2] isa Symbol && _symbol_in(ex.args[2], plates) ||
-            return nothing
-        f = _kernel_resolve_binding(mod, ex.args[1])
-        f === sum || f === LogExpFunctions.logsumexp ? f : nothing
+        Meta.isexpr(ex, :call) && length(ex.args) >= 2 &&
+            _symbol_in(last(ex.args), plates) || return nothing
+        function resolve(arg)
+            _kernel_constant_callable(mod, arg) || return nothing
+            arg isa GlobalRef ? getglobal(arg.mod, arg.name) : _kernel_resolve_binding(mod, arg)
+        end
+        _plate_fold_call(ex, resolve) === nothing ? nothing : ex
     end
     # The folds of each plate, whole statements and sub-expressions alike.
     folds = Dict{Symbol,Set{Any}}()
@@ -5289,7 +5324,7 @@ function _kernel_lift_plate_folds(statements, mod)
     function collect!(ex)
         ex isa Expr || return
         f = fold_function(ex)
-        f === nothing || push!(get!(Set{Any}, folds, ex.args[2]::Symbol), f)
+        f === nothing || push!(get!(Set{Any}, folds, last(ex.args)::Symbol), f)
         _kernel_is_nonstraight_head(ex.head) && return
         foreach(collect!, ex.args)
     end
@@ -5298,7 +5333,7 @@ function _kernel_lift_plate_folds(statements, mod)
         collect!(st.args[2])
         f = fold_function(st.args[2])
         f === nothing && continue
-        plate_name = st.args[2].args[2]
+        plate_name = last(st.args[2].args)
         st.args[1] isa Symbol && st.args[1] !== _KERNEL_RETURN_PORT ?
             (whole[(f, plate_name)] = st.args[1]) : push!(blocked, plate_name)
     end
@@ -5310,8 +5345,8 @@ function _kernel_lift_plate_folds(statements, mod)
         function rewrite(ex, root = false)
             ex isa Expr || return ex
             f = fold_function(ex)
-            if f !== nothing && !root && liftable(ex.args[2])
-                key = (f, ex.args[2])
+            if f !== nothing && !root && liftable(last(ex.args))
+                key = (f, last(ex.args))
                 name = get(whole, key, nothing)
                 if name === nothing
                     name = whole[key] = _kernel_gensym(:plate_fold)
@@ -6277,6 +6312,11 @@ end
 # leaves as a flat boundary and returns each result in the shape
 # (`_ShapedKernel`), as an emitted module returns it (snag
 # `kernelspec-prepa-ca8878b6`).
+
+function _kernel_default_want_shape(spec::KernelSpec)
+    names = getfield(spec, :want_names)
+    length(names) == 1 ? only(names) : Tuple(names)
+end
 
 _kernel_want_leaves(w::Union{Symbol,Value}) = (w,)
 _kernel_want_leaves(w::Union{Tuple,NamedTuple}) =

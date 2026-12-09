@@ -1596,8 +1596,6 @@ function prepare_marginalized_latents(built, plan::StructuralPlan; kwargs...)
     return MarginalizedLatentQuery(names, prepare_query(built, plan, wants; kwargs...), groups,
         labels)
 end
-prepare_marginalized_latents(built, m::_PlanSource; kwargs...) =
-    prepare_marginalized_latents(built, _bound_plan(m); kwargs...)
 
 function (q::MarginalizedLatentQuery)(u::AbstractVector, discrete::Vararg{NamedTuple})
     values = Base.invokelatest(q.query, u, discrete...)

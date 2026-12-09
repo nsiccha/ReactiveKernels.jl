@@ -124,21 +124,22 @@ end
     end
 end
 
-# The record's scalar fields. An array field of a named-tuple input reaches the
-# module unconverted and fails under a traced index, in a kernel written with
-# `control.w[i]` as here; that JAX limitation is ReactiveKernels todo `06u353d`.
+# The record with the array field `w`, which the module reads by a traced
+# index: it converts a record's array fields on entry (todo `06u353d`).
 @testset "record_input: jax_source reads the record's fields" begin
     q, scale, weights, n = [0.3, -0.2, 0.5], 0.7, [1.0, 2.0, -0.5], 3
-    k = ReactiveKernels.record_input(ri_model, :control => (:scale, :n))
-    @test k.have_names == [:q, :control, :weights]
-    control = (; scale, n)
-    types = (; q = Vector{Float64}, control = typeof(control), weights = Vector{Float64})
-    source = jax_source(k; have = (:q, :control, :weights), want = :lp, types, name = :ri_lp)
+    control = (; scale, w = weights, n)
+    types = (; q = Vector{Float64}, control = typeof(control))
+    source = jax_source(RI; have = (:q, :control), want = :lp, types, name = :ri_lp)
     @test occursin("def ri_lp", string(source))
     if rk_jax_available()
-        # A named-tuple input crosses to the module as a tuple in field order.
-        @test rk_jax_evaluate(source, :ri_lp, (q, Tuple(control), weights)).value ≈
-              ri_value(q, scale, weights, n) rtol = 1e-12
+        # A named-tuple input crosses to the module as a tuple in field order,
+        # its array fields as NumPy arrays; called as it is and jitted.
+        for jit in (false, true)
+            r = rk_jax_evaluate(source, :ri_lp, (q, Tuple(control)); grad = true, jit)
+            @test r.value ≈ ri_value(q, scale, weights, n) rtol = 1e-12
+            @test r.grad ≈ ri_gradient(q, scale, weights, n) rtol = 1e-12
+        end
     else
         @test_skip "RK_JAX_PYTHON names no Python with jax"
     end

@@ -209,10 +209,13 @@ struct _MatMulStep end
 # destination method for LinearAlgebra's unpivoted factorization.
 struct _CholeskyStep end
 @inline (::_CholeskyStep)(A) = LinearAlgebra.cholesky(A)
+const _StridedSelfAdjoint = Union{
+    LinearAlgebra.Symmetric{<:Union{Float32,Float64},<:StridedMatrix},
+    LinearAlgebra.Hermitian{<:LinearAlgebra.BlasFloat,<:StridedMatrix}}
 _nonalloc_destination_op(f, types) = f
 function _nonalloc_destination_op(f::typeof(LinearAlgebra.cholesky), types)
     length(types) == 1 && only(types) isa Type &&
-        only(types) <: LinearAlgebra.Symmetric{<:Union{Float32,Float64},<:StridedMatrix} &&
+        only(types) <: _StridedSelfAdjoint &&
         return _CholeskyStep()
     f
 end
@@ -2665,7 +2668,13 @@ _nonalloc_plate_marker(name::Symbol) = startswith(String(name), "##plate_axis#")
 _nonalloc_wide_type(@nospecialize(B)) = B isa DataType && B <: Base.Broadcast.Broadcasted &&
     (fieldcount(B.parameters[4]) > 32 || any(_nonalloc_wide_type, fieldtypes(B.parameters[4])))
 # The reads of `names` in `node` that take their entries: every mention except
-# a shape or type query.
+# a shape or type query. A plate asks such queries of a lane it schedules by
+# (`_cell_array_lane_reads` names the same ones): whether the lane is an axis,
+# and whether its coordinate moved since the cell before, which is how a part
+# of the cell that one lane decides is computed once per change of that lane
+# (`a - 1` of a law given `a`). The plate's loop is a function called in
+# place, which takes such a lane under its own name; that binding is no read
+# either, and the body's mentions are counted where they stand.
 function _nonalloc_entry_reads(node, names::Set{Symbol})
     node isa Symbol && return Int(node in names)
     node isa Expr || return 0
@@ -2674,10 +2683,29 @@ function _nonalloc_entry_reads(node, names::Set{Symbol})
     # choice among the plate's arguments, reads no entry.
     Meta.isexpr(node, :(=), 2) && node.args[1] isa Symbol &&
         _nonalloc_plate_marker(node.args[1]) && return 0
-    if node.head === :call && length(node.args) == 2 && node.args[2] isa Symbol &&
-            node.args[2] in names && _cell_array_function(node.args[1]) in
-                (size, axes, length, ndims, eltype, firstindex, lastindex, typeof)
-        return 0
+    named(a) = a isa Symbol && a in names
+    if node.head === :call && length(node.args) >= 2
+        fn = _cell_array_function(node.args[1])
+        if length(node.args) == 2 && named(node.args[2]) &&
+                (fn in (size, axes, length, ndims, eltype, firstindex, lastindex, typeof) ||
+                 fn === _authored_plate_is_axis || fn === _plate_unconditional_root)
+            return 0
+        end
+        if length(node.args) >= 3 && named(last(node.args)) &&
+                (fn === _plate_dependency_changed || fn === _plate_total_seed ||
+                 fn === _plate_spans_axis)
+            return sum(a -> _nonalloc_entry_reads(a, names), node.args[2:end-1]; init = 0)
+        end
+        callee = node.args[1]
+        if Meta.isexpr(callee, :function, 2) && Meta.isexpr(callee.args[1], :tuple) &&
+                length(callee.args[1].args) == length(node.args) - 1
+            reads = _nonalloc_entry_reads(callee.args[2], names)
+            for (parameter, argument) in zip(callee.args[1].args, node.args[2:end])
+                parameter === argument && named(argument) && continue
+                reads += _nonalloc_entry_reads(argument, names)
+            end
+            return reads
+        end
     end
     sum(a -> _nonalloc_entry_reads(a, names), node.args; init = 0)
 end

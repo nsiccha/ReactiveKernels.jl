@@ -100,6 +100,11 @@ end
         stats = filter(s -> s isa ReactiveKernels._LSWeightedStatistics, k.constants)
         @test length(stats) == (n > 0)
         @test all(s -> s.fit.usable, stats)
+        if model === by_product && !isempty(stats)
+            # The product location and row scales both belong to the fallback.
+            @test !any(r -> r.op isa ReactiveKernels._AuthoredPlateOp &&
+                any(v -> v.name in (:x, :z, :w), r.inputs), k.plan.recipes)
+        end
         ref = -(a^2 + b^2)/2 - log(2pi) - sigma + logscale
         grad = [-a, -b, 1 - sigma]
         for i in eachindex(y)
@@ -134,6 +139,60 @@ end
     gradient = similar(point)
     sampler_value_and_gradient!(q, gradient, point)
     @test gradient ≈ [sum(r)/sigma^2 - a, sum(abs2, r)/sigma^2 - length(r) + 1 - sigma]
+end
+
+@testset "a declared intercept beside a bound matrix" begin
+    common = @rkppl begin
+        a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1); sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ X * beta, sigma)
+    end
+    scaled = @rkppl begin
+        a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1); sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ X * beta, sigma .* w)
+    end
+    for model in (common, scaled), (n, width, deficient) in
+            ((48, 1, false), (48, 5, false), (48, 5, true), (0, 5, false))
+        X = Float64[deficient ? 1.0 : cos(i*j/9) for i in 1:n, j in 1:width]
+        y = sin.(1:n)
+        w = [isodd(i) ? 0.5 : 2.0 for i in 1:n]
+        inputs = model === common ? (; X) : (; X, w)
+        fit = model(; inputs...) | (; y)
+        built = build_kernel(fit)
+        a, logsigma = 0.25, -0.15
+        beta = [0.1*j for j in 1:width]
+        u = [a; logsigma; beta]
+        kernel = prepare_query(built, fit, :sampler; exemplars = (u,))
+        # The lazy location binds its fit with a `usable` flag. The
+        # scale-guarded one binds a fit only where the binding runs it.
+        stats = [c for c in kernel.constants if
+            c isa Union{ReactiveKernels._LSStatistics,ReactiveKernels._LSWeightedStatistics}]
+        usable = any(c -> (c isa ReactiveKernels._LSWeightedStatistics ? c.fit : c).usable, stats)
+        @test length(stats) == (model === common || usable)
+        @test usable == (n > 0 && !deficient)
+        if usable
+            @test !any(r -> !(r.op isa ReactiveKernels._LSRegion) &&
+                any(v -> v.name === :X, r.inputs), kernel.plan.recipes)
+        end
+
+        sigma = exp(logsigma)
+        value = -(a^2 + sum(abs2, beta))/2 - (1 + width)*log(2pi)/2 + logsigma - sigma
+        gradient = [-a; 1 - sigma; -beta]
+        for i in eachindex(y)
+            sd = model === scaled ? sigma*w[i] : sigma
+            residual = y[i] - a - sum(X[i,j]*beta[j] for j in eachindex(beta))
+            value -= log(2pi)/2 + log(sd) + (residual/sd)^2/2
+            gradient[1] += residual/sd^2
+            gradient[2] += (residual/sd)^2 - 1
+            for j in eachindex(beta)
+                gradient[j+2] += X[i,j]*residual/sd^2
+            end
+        end
+        q = prepare_sampler(built, fit, u; backend)
+        actual = similar(u)
+        got, _ = sampler_value_and_gradient!(q, actual, u)
+        @test got ≈ value
+        @test actual ≈ gradient
+    end
 end
 
 @testset "a binding runs its statistics only where they cost less" begin
@@ -185,11 +244,13 @@ end
             # prepared program actually reads the fit when QR wins.
             @test occursin("ReactiveKernels._ls_rss(", string(code_expr(k))) == statistics
         end
-        # Rows that repeat are grouped in either program: in the plan without
-        # the rewrite, and in the authored arm beside the statistics.
+        # Rows that repeat are grouped in the plan without the rewrite, and in
+        # a program that keeps its rows. Where the statistics replace the rows
+        # at the binding, the rows run only where the fit is refused and stay
+        # as written: no row counts are bound for them.
         grouped(q) = [length(c) for c in q.constants if c isa Vector{Int}]
         @test grouped(literal) == (distinct < n ? [distinct] : Int[])
-        @test grouped(k) == grouped(literal)
+        @test grouped(k) == (statistics ? Int[] : grouped(literal))
         # Where the rows cost less, the program is the one without the rewrite.
         statistics || @test shape(k) == shape(literal)
         residual = y .- a .- b .* x

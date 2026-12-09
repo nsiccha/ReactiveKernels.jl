@@ -50,6 +50,26 @@ function _endpoint_density(ex, y::Symbol, kind::Symbol)
     return nothing
 end
 
+# A cell over a converted value (`_with_converted_arm`) states its law twice:
+# over the converted value in the arm its test selects, and over the
+# link-space input in the other. The test reads a generated converted value
+# (`_ppl_cv_…`), as a plate argument or as a statement of the cell, which
+# names such a branch. Both arms are one law, so a reader of the cell's law
+# takes the link-space arm: it holds wherever the cell does, and it is the
+# cell a predictor per row has.
+_converted_cell_arguments(params, lanes) = Set{Symbol}(p for (p, lane) in zip(params, lanes)
+    if p isa Symbol && _is_converted_name(_cell_argument_name(lane)))
+_link_space_arms(ex, converted::Set{Symbol}) = ex
+function _link_space_arms(ex::Expr, converted::Set{Symbol})
+    isempty(converted) && return ex
+    if Meta.isexpr(ex, :if, 3)
+        reads = _statement_value_reads!(Set{Symbol}(), ex.args[1])
+        any(name -> name in converted || _is_converted_name(name), reads) &&
+            return _link_space_arms(ex.args[3], converted)
+    end
+    return Expr(ex.head, Any[_link_space_arms(a, converted) for a in ex.args]...)
+end
+
 # An RK distribution object's construction, as a named tuple of its
 # arguments tagged with the object's name: `normal(loc, s)` gives
 # `(law = Val{:normal}(), _1 = loc, _2 = s)`, `poisson(; log_rate = eta)`
@@ -122,9 +142,10 @@ function _law_statement(r::LikelihoodSpec, stmts::Vector{Expr})
     locals, final = body[1:end-1], body[end]
     response = params[1]
     response isa Symbol || return nothing
+    final = _link_space_arms(final, _converted_cell_arguments(params, lanes))
     endpoint = _endpoint_density(final, response, r.evidence.kind)
     endpoint === nothing && return nothing
-    fields = _law_fields(endpoint)
+    fields = _predictive_fields(endpoint)
     fields === nothing && return nothing
     ev = r.evidence
     if ev.kind !== :none

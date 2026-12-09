@@ -5,13 +5,14 @@ include(joinpath(@__DIR__, "harness.jl"))
 import LogExpFunctions
 include(joinpath(@__DIR__, "factor_variants.jl"))
 
-# usage: julia probe_families.jl [families, e.g. ABCDR] [rows]
+# usage: julia probe_families.jl [families] [rows] [variant regex] [matrix columns]
 const N = length(ARGS) >= 2 ? parse(Int, ARGS[2]) : 2000
+const K = length(ARGS) >= 4 ? parse(Int, ARGS[4]) : 5
 rng = MersenneTwister(42)
 x = randn(rng, N)
 w = 0.5 .+ rand(rng, N)
 z = randn(rng, N)
-X = randn(rng, N, 5)
+X = randn(rng, N, K)
 xd = Float64.(rand(rng, 1:5, N))             # discrete covariate, 5 values
 g_sorted = repeat(1:50; inner = N ÷ 50)       # 50 groups, contiguous runs
 g_shuf = g_sorted[randperm(rng, N)]           # same groups, no runs
@@ -23,9 +24,18 @@ ybinc = Int.(rand(rng, N) .< 1 ./ (1 .+ exp.(-(0.2 .+ 0.5 .* x))))
 ycnt = [rand(rng, 0:6) for _ in 1:N]
 ntr = fill(8, N)
 
-fam = isempty(ARGS) ? "ABCDGR" : ARGS[1]
+fam = isempty(ARGS) ? "ABCDFGRS" : ARGS[1]
+if occursin('H', fam)
+    include(joinpath(@__DIR__, "structured_cholesky.jl"))
+    probe_structured_cholesky(PROBE_FILTER)
+end
 report_header()
 record(r) = report(r, N)
+if occursin('F', fam)
+    include(joinpath(@__DIR__, "plate_folds.jl"))
+    probe_folds(xd, w)
+    probe_model_folds(x, y, w)
+end
 
 # ---------------------------------------------------------------- A: Gaussian
 if occursin('A', fam)
@@ -44,7 +54,28 @@ if occursin('A', fam)
         a ~ Normal(0, 5); beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
         y .~ Normal.(a .+ X * beta, sigma)
     end
-    record(probe("A-gauss", "A2 a + X*beta (K=5)", A2, (; X), (; y)))
+    record(probe("A-gauss", "A2 a + X*beta (K=$K)", A2, (; X), (; y)))
+    A2x = @rkppl begin
+        beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
+        y .~ Normal.(X * beta, sigma)
+    end
+    record(probe("A-gauss", "A2x X*beta", A2x, (; X), (; y)))
+    if K > 0
+        X_intercept = copy(X)
+        X_intercept[:, 1] .= 1.0
+        record(probe("A-gauss", "A2c intercept column in X", A2x, (; X = X_intercept), (; y)))
+    end
+    A2n = @rkppl begin
+        beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
+        mu = X * beta
+        y .~ Normal.(mu, sigma)
+    end
+    record(probe("A-gauss", "A2n named X*beta", A2n, (; X), (; y)))
+    A2w = @rkppl begin
+        a ~ Normal(0, 5); beta[axes(X, 2)] .~ Normal.(0, 2); sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ X * beta, sigma .* w)
+    end
+    record(probe("A-gauss", "A2w a + X*beta, row scales", A2w, (; X, w), (; y)))
     A3 = @rkppl begin
         a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
         y .~ Normal.(a .+ b .* x, sigma .* w)
@@ -179,18 +210,106 @@ if occursin('B', fam)
     end
     record(probe("B-glm", "B2 Poisson(exp), discrete", B2, (; x = xd), (; y = ycnt)))
     record(probe("B-glm", "B2c Poisson(exp), continuous", B2, (; x), (; y = ycnt)))
+    # Two copies of every row: the fewest at which a cell is multiplied by its
+    # row count, so the weighted plate has the least to gain over the
+    # unweighted one. The discrete rows above repeat each row hundreds of times.
+    doubled(values) = repeat(values[1:N ÷ 2]; inner = 2)
+    record(probe("B-glm", "B0d BernoulliLogit, two copies per row", B0,
+        (; x = doubled(x)), (; y = doubled(ybinc))))
+    record(probe("B-glm", "B2d Poisson(exp), two copies per row", B2,
+        (; x = doubled(x)), (; y = doubled(ycnt))))
+    # A yes/no response on two small integer covariates, as trial-by-trial
+    # learning data have them: counts of earlier outcomes over 25 trials, so
+    # most rows occur a few times and some once. `B0ts` multiplies the
+    # covariates by 400: at the points the probes are timed at nearly every
+    # logit is then beyond 37, where a scalar softplus returns early and vector
+    # code cannot. Their own generator leaves the data of later families as it was.
+    B0t = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2); c ~ Normal(0, 2)
+        y .~ BernoulliLogit.(a .+ b .* hits .+ c .* misses)
+    end
+    trials = MersenneTwister(4242)
+    trial = [(i - 1) % 25 for i in 1:N]
+    hits = [rand(trials, 0:t) for t in trial]
+    misses = trial .- hits
+    yhit = Int.(rand(trials, N) .< 1 ./ (1 .+ exp.(-(1.0 .- 0.2 .* hits .+ 0.1 .* misses))))
+    record(probe("B-glm", "B0t BernoulliLogit, two integer covariates", B0t,
+        (; hits, misses), (; y = yhit)))
+    record(probe("B-glm", "B0ts BernoulliLogit, integer covariates, saturated", B0t,
+        (; hits = 400 .* hits, misses = 400 .* misses), (; y = yhit)))
     B3 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         y .~ Binomial.(n, logistic.(a .+ b .* x))
     end
     record(probe("B-glm", "B3 Binomial(n, logistic), discr.", B3, (; x = xd, n = ntr), (; y = ycnt)))
     record(probe("B-glm", "B3c Binomial(n, logistic), cont.", B3, (; x, n = ntr), (; y = ycnt)))
+    # A one-entry trials vector broadcasts the same count over the observations
+    # and selects the count plate through the ordinary model binding.
+    record(probe("B-glm", "B3v Binomial-logit plate, discrete", B3, (; x = xd, n = [8]), (; y = ycnt)))
+    record(probe("B-glm", "B3vc Binomial-logit plate, continuous", B3, (; x, n = [8]), (; y = ycnt)))
+    B1p = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Bernoulli.(normcdf.(a .+ b .* x))
+    end
+    B1h = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Bernoulli.(cexpexp.(a .+ b .* x))
+    end
+    B3p = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Binomial.(n, normcdf.(a .+ b .* x))
+    end
+    B3h = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ Binomial.(n, cexpexp.(a .+ b .* x))
+    end
+    record(probe("B-glm", "B1p Bernoulli, probit link", B1p, (; x), (; y = ybinc)))
+    record(probe("B-glm", "B1h Bernoulli, cloglog link", B1h, (; x), (; y = ybinc)))
+    record(probe("B-glm", "B3p Binomial, probit link", B3p, (; x, n = ntr), (; y = ycnt)))
+    record(probe("B-glm", "B3h Binomial, cloglog link", B3h, (; x, n = ntr), (; y = ycnt)))
     B4 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2); phi ~ Exponential(1.0)
         y .~ NegativeBinomial2.(exp.(a .+ b .* x), phi)
     end
     record(probe("B-glm", "B4 NegBinomial2, discrete", B4, (; x = xd), (; y = ycnt)))
     record(probe("B-glm", "B4c NegBinomial2, continuous", B4, (; x), (; y = ycnt)))
+    for (name, prior, response, trials) in (
+            ("NB1", :(p ~ Beta(2, 2)), :(NegativeBinomial.(exp.(eta), p)), false),
+            ("ZIP", :(p ~ Beta(2, 2)), :(ZeroInflatedPoisson.(exp.(eta), p)), false),
+            ("hurdle", :(p ~ Beta(2, 2)), :(HurdlePoisson.(exp.(eta), p)), false),
+            ("ZIB", :(p ~ Beta(2, 2)), :(ZeroInflatedBinomial.(n, logistic.(eta), p)), true),
+            ("beta-binomial", :(phi ~ Exponential(1.0)), :(BetaBinomial2.(n, logistic.(eta), phi)), true),
+            ("binomial probit", nothing, :(Binomial.(n, normcdf.(eta))), true),
+            ("binomial cloglog", nothing, :(Binomial.(n, cexpexp.(eta))), true))
+        body = Expr(:block, :(a ~ Normal(0, 1)), :(b ~ Normal(0, 2)))
+        prior === nothing || push!(body.args, prior)
+        push!(body.args, :(eta = a .+ b .* x), :(y .~ $response))
+        model = ReactiveKernelsPPL.RKPPLModel(body, @__MODULE__)
+        for (layout, covariate) in (("discrete", xd), ("continuous", x))
+            inputs = trials ? (; x = covariate, n = ntr) : (; x = covariate)
+            record(probe("B-glm", "B4 $name, $layout", model, inputs, (; y = ycnt)))
+        end
+    end
+    B4r = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 2)
+        y .~ NegativeBinomial.(exp.(a .+ b .* x), p)
+    end
+    record(probe("B-glm", "B4r NegBinomial shape, discrete", B4r, (; x = xd, p = 0.35), (; y = ycnt)))
+    record(probe("B-glm", "B4rc NegBinomial shape, continuous", B4r, (; x, p = 0.35), (; y = ycnt)))
+    record(probe("B-glm", "B4rt NegBinomial shape, larger counts", B4r, (; x, p = 0.35), (; y = 70 .+ ycnt)))
+    # Capture histories: one array per individual, scored by a function of
+    # this module. Equal histories in separate arrays are one row.
+    history_score(history, p) = sum(h ? log(p) : log1p(-p) for h in history; init = 0.0)
+    B11 = @rkppl begin
+        p ~ Beta(2, 2)
+        @plate for i in eachindex(histories)
+            histories[i] ~ LogDensity(history_score, p)
+        end
+    end
+    record(probe("B-glm", "B11 capture histories, 32 distinct", B11, (;),
+        (; histories = [Bool[isodd(i >> j) for j in 0:4] for i in 1:N])))
+    record(probe("B-glm", "B11c capture histories, all distinct", B11, (;),
+        (; histories = [Bool[isodd((i * 2654435761) >> j) for j in 0:19] for i in 1:N])))
     B5 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 2)
         @plate for i in eachindex(y)
@@ -306,6 +425,11 @@ if occursin('D', fam)
         y .~ Gamma.(alpha, exp.(a .+ b .* x) ./ alpha)
     end
     record(probe("D-shared", "D3 Gamma, shared shape", D3, (; x), (; y = ypos)))
+    D3s = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); alpha ~ Exponential(1.0)
+        y .~ Gamma.(alpha, exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D3s Gamma, shared shape and log scale", D3s, (; x), (; y = ypos)))
     D4 = @rkppl begin
         a ~ Normal(0, 1); b ~ Normal(0, 1); k ~ LogNormal(0.0, 0.3)
         y .~ Weibull.(k, exp.(a .+ b .* x))
@@ -336,6 +460,67 @@ if occursin('D', fam)
         y .~ StudentT.(nu, 0, 1)
     end
     record(probe("D-shared", "D8s StudentT, unit scale", D8s, (;), (; y)))
+    D8e = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ Exponential.(exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D8e Exponential, log scale", D8e, (; x), (; y = ypos)))
+    D9 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); lambda ~ Exponential(1.0)
+        y .~ InverseGaussian.(exp.(a .+ b .* x), lambda)
+    end
+    record(probe("D-shared", "D9 InverseGaussian, shared shape", D9, (; x), (; y = ypos)))
+    D10 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ NegativeBinomial.(exp.(a .+ b .* x), 0.4)
+    end
+    record(probe("D-shared", "D10 NegativeBinomial, log shape", D10, (; x), (; y = ycnt)))
+    D11 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); kappa ~ Exponential(1.0)
+        y .~ BetaLogit.(a .+ b .* x, kappa)
+    end
+    record(probe("D-shared", "D11 Beta, shared precision", D11, (; x), (; y = 1 ./ (1 .+ ypos))))
+    D12 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); phi ~ Exponential(1.0)
+        y .~ BetaBinomial2.(n, logistic.(a .+ b .* x), phi)
+    end
+    record(probe("D-shared", "D12 Beta-binomial, shared precision", D12, (; x, n = ntr), (; y = ycnt)))
+    D13 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); theta ~ Exponential(1.0)
+        y .~ Weibull.(exp.(a .+ b .* x), theta)
+    end
+    record(probe("D-shared", "D13 Weibull, log shape and shared scale", D13, (; x), (; y = ypos)))
+    D13n = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1); theta ~ Exponential(1.0)
+        eta = a .+ b .* x
+        k = exp.(eta)
+        y .~ Weibull.(k, theta)
+    end
+    record(probe("D-shared", "D13n Weibull, named log shape and shared scale", D13n, (; x), (; y = ypos)))
+    D14 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ Laplace.(0, exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D14 Laplace, inline log scale", D14, (; x), (; y)))
+    D14n = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        eta_s = a .+ b .* x
+        s = exp.(eta_s)
+        y .~ Laplace.(0, s)
+    end
+    record(probe("D-shared", "D14n Laplace, named log scale", D14n, (; x), (; y)))
+    D15 = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        y .~ Logistic.(0, exp.(a .+ b .* x))
+    end
+    record(probe("D-shared", "D15 Logistic, inline log scale", D15, (; x), (; y)))
+    D15n = @rkppl begin
+        a ~ Normal(0, 1); b ~ Normal(0, 1)
+        eta_s = a .+ b .* x
+        s = exp.(eta_s)
+        y .~ Logistic.(0, s)
+    end
+    record(probe("D-shared", "D15n Logistic, named log scale", D15n, (; x), (; y)))
 end
 
 
@@ -367,17 +552,194 @@ if occursin('G', fam)
         a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1)
         y .~ Poisson.(exp.(a .+ X * beta))
     end
-    record(probe("G-count", "G3 Poisson a + X*beta (K=5)", G3, (; X), (; y = ycnt)))
+    record(probe("G-count", "G3 Poisson a + X*beta (K=$K)", G3, (; X), (; y = ycnt)))
     G4 = @rkppl begin
         a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1)
         y .~ Binomial.(n, logistic.(a .+ X * beta))
     end
-    record(probe("G-count", "G4 Binomial a + X*beta (K=5)", G4, (; X, n = ntr), (; y = ycnt)))
+    record(probe("G-count", "G4 Binomial a + X*beta (K=$K)", G4, (; X, n = ntr), (; y = ycnt)))
     G5 = @rkppl begin
         a ~ Normal(0, 1); beta[axes(X, 2)] .~ Normal.(0, 1)
         y .~ BernoulliLogit.(a .+ X * beta)
     end
     record(probe("G-count", "G5 BernoulliLogit a + X*beta", G5, (; X), (; y = ybinc)))
+end
+
+# ------------------------------------- S: one scale for every row, through a link
+# The scale of every row is one value. S0 samples it; the others compute it from
+# an unconstrained value with `exp`, by name, inline, or from a difference. Each
+# has one exponential to evaluate per call, so no sibling should cost more per
+# row than S0's law does. S5 is the control whose scale differs by row.
+if occursin('S', fam)
+    S0 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
+        y .~ Normal.(a .+ b .* x, sigma)
+    end
+    record(probe("S-links", "S0 Normal, sampled sigma", S0, (; x), (; y)))
+    S1 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+        s = exp(ls)
+        y .~ Normal.(a .+ b .* x, s)
+    end
+    record(probe("S-links", "S1 Normal, named s = exp(ls)", S1, (; x), (; y)))
+    S2 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp(ls))
+    end
+    record(probe("S-links", "S2 Normal, inline exp(ls)", S2, (; x), (; y)))
+    S3 = @rkppl begin
+        a ~ Normal(0, 1); k ~ Ordered(Normal(0, 2), 3)
+        s = exp(k[3] - k[1])
+        mu = a .+ k[2] .* x
+        y .~ Normal.(mu, s)
+    end
+    record(probe("S-links", "S3 Normal, s = exp(k[3] - k[1])", S3, (; x), (; y)))
+    S4 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+        s = exp(ls)
+        y .~ StudentT.(4.0, a .+ b .* x, s)
+    end
+    record(probe("S-links", "S4 StudentT(4), s = exp(ls)", S4, (; x), (; y)))
+    S4c = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
+        y .~ StudentT.(4.0, a .+ b .* x, sigma)
+    end
+    record(probe("S-links", "S4c StudentT(4), sampled sigma", S4c, (; x), (; y)))
+    S5 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); c ~ Normal(0, 1); d ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp.(c .+ d .* z))
+    end
+    record(probe("S-links", "S5 Normal, row scale exp.(c+d*z)", S5, (; x, z), (; y)))
+    # The same scale under a name: a definition only the law reads.
+    S5n = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); c ~ Normal(0, 1); d ~ Normal(0, 1)
+        sd = exp.(c .+ d .* z)
+        y .~ Normal.(a .+ b .* x, sd)
+    end
+    record(probe("S-links", "S5n Normal, named row scale", S5n, (; x, z), (; y)))
+    S6 = @rkppl begin
+        a ~ Normal(0, 5); b ~ Normal(0, 2); ltau ~ Normal(0, 1)
+        y .~ Normal.(a .+ b .* x, exp(-0.5 * ltau))
+    end
+    record(probe("S-links", "S6 Normal, exp(-0.5 * ltau)", S6, (; x), (; y)))
+    for (label, law) in (("Laplace", :Laplace), ("Cauchy", :Cauchy), ("Logistic", :Logistic),
+                         ("LogNormal", :LogNormal))
+        response = law === :LogNormal ? ypos : y
+        linked = ReactiveKernelsPPL.RKPPLModel(quote
+            a ~ Normal(0, 5); b ~ Normal(0, 2); ls ~ Normal(0, 1)
+            s = exp(ls)
+            y .~ $law.(a .+ b .* x, s)
+        end, @__MODULE__)
+        record(probe("S-links", "S7 $label, s = exp(ls)", linked, (; x), (; y = response)))
+        sampled = ReactiveKernelsPPL.RKPPLModel(quote
+            a ~ Normal(0, 5); b ~ Normal(0, 2); sigma ~ Exponential(1.0)
+            y .~ $law.(a .+ b .* x, sigma)
+        end, @__MODULE__)
+        record(probe("S-links", "S7c $label, sampled sigma", sampled, (; x), (; y = response)))
+    end
+    # Other laws with one linked parameter for every row, beside the same law
+    # with that parameter sampled on its own scale.
+    for (label, linked_rhs, sampled_rhs, prior, response) in (
+            ("Exponential scale", :(Exponential.(exp(t))), :(Exponential.(theta)), :(Exponential(1.0)), ypos),
+            ("Gamma scale", :(Gamma.(2.0, exp(t))), :(Gamma.(2.0, theta)), :(Exponential(1.0)), ypos),
+            ("Weibull scale", :(Weibull.(1.5, exp(t))), :(Weibull.(1.5, theta)), :(Exponential(1.0)), ypos),
+            ("InverseGaussian mean", :(InverseGaussian.(exp(t), 2.0)), :(InverseGaussian.(theta, 2.0)),
+                :(Exponential(1.0)), ypos),
+            ("Poisson rate", :(Poisson.(exp(t))), :(Poisson.(theta)), :(Exponential(1.0)), ycnt),
+            ("NegativeBinomial2 mean", :(NegativeBinomial2.(exp(t), 3.0)), :(NegativeBinomial2.(theta, 3.0)),
+                :(Exponential(1.0)), ycnt))
+        linked = ReactiveKernelsPPL.RKPPLModel(quote
+            t ~ Normal(0, 1)
+            y .~ $linked_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S8 $label, exp(t)", linked, (;), (; y = response)))
+        sampled = ReactiveKernelsPPL.RKPPLModel(quote
+            theta ~ $prior
+            y .~ $sampled_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S8c $label, sampled", sampled, (;), (; y = response)))
+    end
+    # What "one value for every row" covers. S9a: an intercept-only predictor
+    # written as a named definition. S9b: a row vector whose entries
+    # are equal, which is not one value by its type and stays per row.
+    S9a = @rkppl begin
+        t ~ Normal(0, 1)
+        eta = t
+        y .~ Gamma.(2.0, exp.(eta))
+    end
+    record(probe("S-links", "S9a Gamma scale, exp.(eta), eta = t", S9a, (;), (; y = ypos)))
+    S9b = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ Gamma.(2.0, exp.(t .+ zrow))
+    end
+    record(probe("S-links", "S9b Gamma scale, exp.(t .+ zeros)", S9b, (; zrow = zeros(N)), (; y = ypos)))
+    # A linked parameter beside the primary one, one value for every row, and
+    # the same parameter sampled on its own scale.
+    for (label, linked_rhs, sampled_rhs, response) in (
+            ("Gamma shape", :(Gamma.(exp(t), 1.5)), :(Gamma.(theta, 1.5)), ypos),
+            ("Weibull shape", :(Weibull.(exp(t), 1.5)), :(Weibull.(theta, 1.5)), ypos),
+            ("NegativeBinomial2 phi", :(NegativeBinomial2.(2.0, exp(t))), :(NegativeBinomial2.(2.0, theta)), ycnt),
+            ("StudentT nu", :(StudentT.(exp(t), 0.3, 1.2)), :(StudentT.(theta, 0.3, 1.2)), y))
+        linked = ReactiveKernelsPPL.RKPPLModel(quote
+            t ~ Normal(0, 1)
+            y .~ $linked_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S10 $label, exp(t)", linked, (;), (; y = response)))
+        sampled = ReactiveKernelsPPL.RKPPLModel(quote
+            theta ~ Exponential(1.0)
+            y .~ $sampled_rhs
+        end, @__MODULE__)
+        record(probe("S-links", "S10c $label, sampled", sampled, (;), (; y = response)))
+    end
+    # The count laws had a link-space route before any other law did.
+    S11 = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ Bernoulli.(logistic(t))
+    end
+    record(probe("S-links", "S11 Bernoulli, logistic(t)", S11, (;), (; y = ybinc)))
+    S11c = @rkppl begin
+        p ~ Beta(1.0, 1.0)
+        y .~ Bernoulli.(p)
+    end
+    record(probe("S-links", "S11c Bernoulli, sampled p", S11c, (;), (; y = ybinc)))
+    # A parameter of the unit interval, one value for every row. Its converted
+    # value has lost the complement, which the law's density reads beside it.
+    yunit = 1 ./ (1 .+ exp.(-y))
+    S12a = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ BetaLogit.(t, 3.0)
+    end
+    record(probe("S-links", "S12 Beta mean, logit t", S12a, (;), (; y = yunit)))
+    S12b = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ BetaBinomial2.(ntr, logistic(t), 3.0)
+    end
+    record(probe("S-links", "S12 BetaBinomial2 mean, logistic(t)", S12b, (; ntr), (; y = ycnt)))
+    S12c = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ NegativeBinomial.(2.5, logistic(t))
+    end
+    record(probe("S-links", "S12 NegativeBinomial p, logistic(t)", S12c, (;), (; y = ycnt)))
+    S12d = @rkppl begin
+        t ~ Normal(0, 1)
+        y .~ BetaLogit.(0.3, exp(t))
+    end
+    record(probe("S-links", "S12 Beta precision, exp(t)", S12d, (;), (; y = yunit)))
+    # A shared mean beside a precision per row: what the logit alone decides
+    # is converted once and each row derives its shapes. And the reverse, a
+    # mean per row beside a shared precision, which stays in link space.
+    S12e = @rkppl begin
+        t ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        y .~ BetaLogit.(t, exp.(c .+ 0.1 .* z))
+    end
+    record(probe("S-links", "S12 Beta mean, precision per row", S12e, (; z), (; y = yunit)))
+    S12f = @rkppl begin
+        t ~ Normal(0, 1)
+        c ~ Normal(0, 1)
+        y .~ BetaLogit.(t .+ c .* z, 3.0)
+    end
+    record(probe("S-links", "S12 Beta mean per row", S12f, (; z), (; y = yunit)))
 end
 
 # ------------------------------------------------------ R: hand-written loops

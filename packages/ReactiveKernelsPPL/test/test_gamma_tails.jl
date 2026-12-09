@@ -1,6 +1,53 @@
 module GammaEvidenceTailTests
 using Test, ReactiveKernels, ReactiveKernelsPPL, Enzyme
 
+@testset "Gamma reads an inline or named log scale" begin
+    for named in (false, true)
+        source = quote
+            t ~ Normal(0, 100)
+        end
+        value = :(exp.(t .+ x))
+        if named
+            push!(source.args, :(sigma = $value))
+            value = :sigma
+        end
+        push!(source.args, :(y .~ Gamma.(2.0, $value)))
+        data = (; x = [-0.2, 0.3], y = [0.7, 1.2])
+        bound = bind_data(lower_rkppl(source, data; conditioned = (:y,)), data)
+        @test only(bound.responses).link === ReactiveKernelsPPL.LogLink
+        built = build_kernel(bound)
+        kernel = prepare_query(built, bound, :sampler)
+        for t in (0.1, 800.0)
+            eta = t .+ data.x
+            scaled = data.y .* exp.(-eta)
+            expected = sum(log.(data.y) .- 2 .* eta .- scaled) -
+                log(2pi) / 2 - log(100) - t^2 / 20000
+            Base.invokelatest() do
+                @test kernel([t]) ≈ expected
+                @test only(only(Enzyme.gradient(Enzyme.Reverse, kernel, [t]))) ≈
+                    sum(scaled .- 2) - t / 10000
+            end
+        end
+    end
+end
+
+@testset "another response can read the named Gamma scale" begin
+    source = quote
+        t ~ Normal(0, 1)
+        sigma = exp.(t .+ x)
+        y .~ Gamma.(2.0, sigma)
+        z .~ Normal.(sigma, 1.0)
+    end
+    data = (; x = [-0.3, 0.4], y = [0.7, 1.2], z = [-0.4, 1.5])
+    bound = bind_data(lower_rkppl(source, data; conditioned = (:y, :z)), data)
+    built = build_kernel(bound)
+    kernel = prepare_query(built, bound, :pointwise)
+    pointwise = Base.invokelatest(kernel, [0.2])
+    eta = 0.2 .+ data.x
+    @test pointwise.y ≈ log.(data.y) .- 2 .* eta .- data.y .* exp.(-eta)
+    @test pointwise.z ≈ -log(2pi) / 2 .- (data.z .- exp.(eta)).^2 ./ 2
+end
+
 @testset "Gamma interval evidence retains underflowed tail masses" begin
     expr = quote
         t ~ Normal(0.0,10.0)
