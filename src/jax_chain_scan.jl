@@ -579,6 +579,7 @@ end
 # a packed layout a subject scan can also visit their concatenation, keeping
 # the authored step and its lazy branches.
 function _jax_compact_plate(ctx, p, recipe, body, inputs, mapped)
+    any(_jax_translation_only, inputs) && return nothing
     if ctx.mod.layout !== :chains
         ctx.mod.layout === :padded && _jax_is_nested_sum(body) || return nothing
     end

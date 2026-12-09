@@ -240,6 +240,8 @@ end
 
 function _host_assign!(ctx::_JaxContext, lhs, v::_PyVal)
     lhs isa Symbol && return _host_bind!(ctx, lhs, v)
+    _jax_translation_only(v) &&
+        _jax_error("storing a callable or type in a collection has no host translation", _jax_where(ctx))
     lhs isa Expr && lhs.head === :ref && lhs.args[1] isa Symbol && haskey(ctx.locals, lhs.args[1]) &&
         return _host_write!(ctx, lhs, v)
     root = _host_ref_root(lhs)
@@ -498,6 +500,9 @@ function _host_return(ctx::_JaxContext, ex)
         _jax_error("a `return` inside a conditional or loop of a recipe's source has no ",
                    "host translation", _jax_where(ctx))
     ctx.host.in_function || return v
+    _jax_translation_only(v) &&
+        _jax_error("returning a callable or type as a runtime value has no host translation",
+                   _jax_where(ctx))
     v.T === Union{} || _jax_emit!(ctx, "return " * v.code)
     push!(ctx.host.returns, v)
     _PyVal("None", Union{}, true)
@@ -512,6 +517,9 @@ function _host_arm!(ctx::_JaxContext, build, result::AbstractString)
     n = length(ctx.scope.lines)
     T = try
         v = build()
+        !isempty(result) && _jax_translation_only(v) &&
+            _jax_error("returning a callable or type from a conditional has no host translation",
+                       _jax_where(ctx))
         isempty(result) || v.T === Union{} || _jax_emit!(ctx, result * " = " * v.code)
         v.T
     finally
@@ -612,6 +620,9 @@ function _host_short_circuit(ctx::_JaxContext, ex, is_or::Bool)
     a.code == (is_or ? "True" : "False") && return a
     a.code == (is_or ? "False" : "True") && return _jax_expr(ctx, ex.args[2])
     b, lines = _host_capture(() -> _jax_expr(ctx, ex.args[2]), ctx)
+    _jax_translation_only(b) &&
+        _jax_error("returning a callable or type from a conditional has no host translation",
+                   _jax_where(ctx))
     isempty(lines) && b.T !== Union{} &&
         return _PyVal(_py_infix(is_or ? "or" : "and", [a.code, b.code]), _host_join(Bool, b.T), true)
     name = _jax_fresh(ctx, :condition)
@@ -746,6 +757,9 @@ end
 # function may read only values available while tracing; converting a tracer
 # to a string would otherwise silently print the tracer instead of its value.
 function _jax_python_value(ctx::_JaxContext, v::_PyVal)
+    _jax_translation_only(v) &&
+        _jax_error("using a callable or type as a runtime value has no JAX translation",
+                   _jax_where(ctx))
     ctx.host !== nothing || v.static ||
         _jax_error("a Python iterable or string operation needs values known while JAX traces", _jax_where(ctx))
     v
@@ -1083,8 +1097,10 @@ function _host_do(ctx::_JaxContext, ex)
     call, lambda = ex.args
     call isa Expr && call.head === :call && lambda isa Expr && lambda.head === :-> ||
         _jax_error("the do-block `", ex, "` has no host translation", _jax_where(ctx))
-    _jax_resolve(ctx, call.args[1]) in (map, plate) ||
-        _jax_error("a do-block on `", call.args[1], "` has no host translation", _jax_where(ctx))
+    head = call.args[1]
+    f = head isa Symbol && _jax_has_local(ctx, head) ? _jax_local_callable(ctx, head) :
+        _jax_resolve(ctx, head)
+    f in (map, plate) || return _jax_expr(ctx, _jax_desugar_do(call, lambda))
     params = lambda.args[1]
     names = params isa Symbol ? Symbol[params] : Symbol[p for p in params.args]
     assigned, written = _host_targets(Any[lambda.args[2]])
@@ -1103,52 +1119,6 @@ function _host_do(ctx::_JaxContext, ex)
     _host_collected("[" * fname * "(" * join(targets, ", ") * ") for " *
                     (length(targets) == 1 ? only(targets) : join(targets, ", ")) * " in " *
                     iterable * "]", E)
-end
-
-# --- anonymous functions -------------------------------------------------------------
-
-# An anonymous function in host source (`d -> d >= 0.0`), called in line on
-# its arguments wherever host code calls it (`filter!`, a predicate). One
-# that reads locals of the frame that made it (`captures`) is called in that
-# frame only; one that reads none may also go to a helper.
-struct _HostLambda <: Function
-    params::Vector{Symbol}
-    body::Any
-    captures::Vector{Symbol}
-end
-function _jax_expr(ctx::_JaxContext, ::Val{:->}, ex)
-    ctx.host === nothing &&
-        _jax_error("the anonymous function `", ex, "` has no JAX translation (it has one in ",
-                   "host `prepare_data` code)", _jax_where(ctx))
-    params = ex.args[1]
-    list = params isa Expr && params.head === :tuple ? Any[params.args...] : Any[params]
-    names = Symbol[p isa Expr && p.head === :(::) ? p.args[1] : p for p in list]
-    all(p -> p isa Symbol, names) ||
-        _jax_error("the anonymous function `", ex, "` destructures its arguments, which has ",
-                   "no host translation", _jax_where(ctx))
-    body = ex.args[2]
-    _jax_mentions_head(body, :return) &&
-        _jax_error("the anonymous function `", ex, "` has a `return`, which has no host ",
-                   "translation", _jax_where(ctx))
-    captures = unique!(Symbol[s for s in _jax_symbols_read!(Symbol[], body)
-                              if haskey(ctx.locals, s) && !(s in names)])
-    _PyVal("<lambda>", _JaxCallable(_HostLambda(names, body, captures)), true)
-end
-_jax_mentions_head(ex, head::Symbol) =
-    ex isa Expr && (ex.head === head || any(a -> _jax_mentions_head(a, head), ex.args))
-function _jax_call_positional(ctx::_JaxContext, f::_HostLambda, args::Vector{_PyVal})
-    length(args) == length(f.params) ||
-        _jax_error("an anonymous function of ", length(f.params), " arguments called with ",
-                   length(args), _jax_where(ctx))
-    saved = copy(ctx.locals)
-    try
-        for (p, a) in zip(f.params, args)
-            ctx.locals[p] = _jax_translation_only(a) ? a : _jax_bind!(ctx, p, a)
-        end
-        return _jax_expr(ctx, f.body)
-    finally
-        empty!(ctx.locals); merge!(ctx.locals, saved)
-    end
 end
 
 # `filter(f, v)`: the entries of the vector `v` that `f` keeps, in order.
@@ -1217,6 +1187,9 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
             _jax_error("`union!` of a `", c.T, "` has no host translation", _jax_where(ctx))
         for a in positional[2:end]
             v = _jax_expr(ctx, a)
+            _jax_translation_only(v) &&
+                _jax_error("storing a callable or type in a collection has no host translation",
+                           _jax_where(ctx))
             code = c.T isa Type && c.T <: AbstractSet ?
                 (f === push! ? ".add(" * _host_set_key(ctx, v) * ")" :
                  ".update(" * _host_set_keys(ctx, v) * ")") :
@@ -1739,11 +1712,13 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     ranks == [1] || _jax_error("a plate over arrays of rank ", join(string.(ranks), ", "),
                                " has no host translation yet", _jax_where(ctx))
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
-    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types)
+    closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
+    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed)
     E = _jax_typeof(only(wants))
     targets = String[]
     args = String[]
     for (i, v) in enumerate(inputs)
+        closed[i] === nothing || continue
         if mapped[i]
             t = _jax_fresh(ctx, :element)
             push!(targets, t); push!(args, t)
@@ -1765,7 +1740,9 @@ function _host_scan(ctx::_JaxContext, recipe::Recipe, op::_AuthoredScanOp{K,A,I,
     shared = [i for i in 2:length(inputs) if i in A]
     order = [1; iterated; shared]
     types = Any[inputs[1].T; [eltype(inputs[i].T) for i in iterated]; [inputs[i].T for i in shared]]
-    step, wants, _ = _jax_plan_function!(ctx, :step, body, types)
+    closed = Any[nothing; fill(nothing, length(iterated));
+                 [_jax_closed_callable(inputs[i]) for i in shared]]
+    step, wants, _ = _jax_plan_function!(ctx, :step, body, types; closed)
     E = _jax_typeof(wants[2])
     carry = _jax_fresh(ctx, :carry)
     outputs = _jax_fresh(ctx, :outputs)
@@ -1775,9 +1752,11 @@ function _host_scan(ctx::_JaxContext, recipe::Recipe, op::_AuthoredScanOp{K,A,I,
     _jax_emit!(ctx, outputs * " = []")
     sequences = [inputs[i].code for i in iterated]
     iterable = length(sequences) == 1 ? only(sequences) : "zip(" * join(sequences, ", ") * ")"
+    shared_args = [inputs[i].code for (k, i) in enumerate(shared)
+                   if closed[1 + length(iterated) + k] === nothing]
     _jax_emit!(ctx, "for " * join(targets, ", ") * " in " * iterable * ":")
     _jax_emit!(ctx, "    " * carry * ", " * output * " = " * step * "(" *
-                    join([carry; targets; [inputs[i].code for i in shared]], ", ") * ")")
+                    join([carry; targets; shared_args], ", ") * ")")
     _jax_emit!(ctx, "    " * outputs * ".append(" * output * ")")
     I && _jax_emit!(ctx, outputs * ".insert(0, " * inputs[1].code * ")")
     if _jax_numeric_namedtuple(E)
@@ -1811,16 +1790,35 @@ function _host_function_input!(scope, params, passed, hint, v::_PyVal, T)
     _PyVal(name, T, true, "", "", 0, _jax_symbols(v))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxCallable)
-    T.f isa _HostLambda && !isempty(T.f.captures) &&
-        _jax_error("an anonymous function that reads the locals ", join(T.f.captures, ", "),
-                   " of the code that makes it, passed to a helper, has no host translation")
     T.f isa _HostLocalFunction && !isempty(T.f.captures) &&
         _jax_error("a local named function with captures, passed to another helper, ",
                    "has no host translation")
-    T.f isa _JaxClosure || return v
-    captures = [_host_function_input!(scope, params, passed, Symbol(hint, :_, i), a)
-                for (i, a) in enumerate(T.f.captures)]
-    _PyVal(v.code, _JaxCallable(_JaxClosure(T.f.F, captures)), true)
+    if T.f isa _JaxClosure
+        captures = [_host_function_input!(scope, params, passed, Symbol(hint, :_, i), a)
+                    for (i, a) in enumerate(T.f.captures)]
+        return _PyVal(v.code, _JaxCallable(_JaxClosure(T.f.F, captures)), true)
+    elseif T.f isa _JaxLambda
+        captures = [_host_function_input!(scope, params, passed, Symbol(hint, :_, n), a)
+                    for (n, a) in zip(T.f.capture_names, T.f.captures)]
+        return _PyVal(v.code, _JaxCallable(_JaxLambda(
+            T.f.params, T.f.param_types, T.f.body, T.f.source_module,
+            T.f.capture_names, captures, T.f.source_captures, T.f.write_error)), true)
+    end
+    v
+end
+function _host_input_key(a::_PyVal)
+    if a.T isa _JaxAggregate
+        return (:aggregate, a.T.T, Tuple(_host_input_key(f) for f in a.T.fields))
+    elseif a.T isa _JaxCallable && a.T.f isa _JaxClosure
+        return (:closure, a.T.f.F, Tuple(_host_input_key(c) for c in a.T.f.captures))
+    elseif a.T isa _JaxCallable && a.T.f isa _JaxLambda
+        f = a.T.f
+        return (:lambda, Tuple(f.params), Tuple(f.param_types), _jax_strip_lnns(f.body),
+                f.source_module, Tuple(f.capture_names),
+                Tuple(_host_input_key(c) for c in f.captures),
+                _jax_source_captures_key(f.source_captures))
+    end
+    (a.T, _jax_symbols(a))
 end
 function _host_function_input!(scope, params, passed, hint, v::_PyVal, T::_JaxAggregate)
     fields = [_host_function_input!(scope, params, passed, Symbol(hint, :_, i), a)
@@ -1843,7 +1841,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
                              kw = Pair{Symbol,_PyVal}[])
     types = Any[_jax_argument_type(a) for a in args]
     key = (:host_traceable, objectid(f), Tuple(names),
-           Tuple((a.T, _jax_symbols(a)) for a in inputs))
+           Tuple(_host_input_key(a) for a in inputs))
     frame() = begin
         scope = _JaxScope()
         params, passed = String[], _PyVal[]
@@ -1855,7 +1853,6 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", nameof_or(f), "_np"))
-        ctx.mod.helper_names[key] = name
         owned = Dict{String,Symbol}()
         scope, inner, v = nothing, nothing, nothing
         for pass in 1:4
@@ -1883,10 +1880,14 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
                 _HOST_COPY_RANK[k] >= _HOST_COPY_RANK[get(owned, p, :own)] && (owned[p] = k)
             end
         end
+        _jax_translation_only(v) &&
+            _jax_error("returning a callable or type from the host helper `", f,
+                       "` has no host translation", _jax_where(ctx))
         lines = String["def " * name * "(" * join(params, ", ") * "):"]
         append!(lines, scope.lines)
         v.T === Union{} || push!(lines, "    return " * v.code)
         push!(ctx.mod.helpers, _host_helper_text(ctx, join(lines, "\n")))
+        ctx.mod.helper_names[key] = name
         inferred = if isempty(kw)
             _jax_return_type(f, types)
         else
@@ -3188,22 +3189,27 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         ctx.locals = copy(known)
         first_line = length(scope.lines) + 1
         T = T0
-        local_name = try
+        local_val = try
             v = _jax_expr(ctx, ex)
-            T === nothing && (T = v.T)
-            local_name = _jax_fresh(ctx, name)
-            _jax_emit!(ctx, local_name * " = " * (_host_is_numeric_array(T) ?
-                "np.asarray(" * v.code * ", dtype=" * _host_dtype(eltype(T)) * ")" : v.code))
-            # Host text, as each recipe's (`_host_lines!`).
-            _host_lines!(ctx, first_line)
-            local_name
+            if _jax_translation_only(v)
+                _host_lines!(ctx, first_line)
+                v
+            else
+                T === nothing && (T = v.T)
+                local_name = _jax_fresh(ctx, name)
+                _jax_emit!(ctx, local_name * " = " * (_host_is_numeric_array(T) ?
+                    "np.asarray(" * v.code * ", dtype=" * _host_dtype(eltype(T)) * ")" : v.code))
+                # Host text, as each recipe's (`_host_lines!`).
+                _host_lines!(ctx, first_line)
+                _PyVal(local_name, T, true)
+            end
         catch e
             e isa JAXEmissionError || rethrow()
             throw(_HostUnsupportedDefinition(name, e))
         finally
             ctx.locals = Dict{Symbol,_PyVal}()
         end
-        known[name] = _PyVal(local_name, T, true)
+        known[name] = local_val
     end
     ctx.source_module = Main
     for v in p.have
@@ -3225,7 +3231,15 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     types = types === nothing ? Any[v.T for v in values] :
         Any[T === nothing ? v.T : T for (v, T) in zip(values, types)]
     entries = String[]
-    for (v, T, name) in zip(values, types, names)
+    for (constant, v, T, name) in zip(split.constants, values, types, names)
+        if _jax_translation_only(v)
+            err = JAXEmissionError("returning a callable or reference from `prepare_data` has no host translation")
+            producer = get(p.producer, canon_id(p.graph, constant.id), nothing)
+            producer === nothing && throw(err)
+            producer.op isa _JaxCellPrefix || throw(_HostUnsupported(producer.id, err))
+            throw(_HostUnsupportedCell(producer.op.plate,
+                                       _jax_cell_refused(mod, producer.op, err), err))
+        end
         if _jax_nested_rows(T)
             helper = _jax_helper!(ctx, "_rk_pad_nested", _JAX_PAD_NESTED)
             padded = _jax_fresh(ctx, Symbol(name, :_padded))
