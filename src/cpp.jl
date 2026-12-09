@@ -187,6 +187,8 @@ function _cpp_type(T)
     T === UInt64 && return "uint64_t"
     T === UInt32 && return "uint32_t"
     T === Bool && return "bool"
+    T === ComplexF64 && return "std::complex<double>"
+    T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
     T <: AbstractUnitRange && return "rk_cpp::range"
     (T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
@@ -211,6 +213,7 @@ function _cpp_literal(ctx, x)
         x isa Float32 && (code = "static_cast<float>(" * code * ")")
         return _CppValue(code, typeof(x))
     end
+    x isa Complex && return _cpp_complex_literal(ctx, x)
     x === nothing && return _CppValue("", Nothing)
     if x isa String
         literal = _cpp_string_literal(x)
@@ -2860,6 +2863,8 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_complex.jl")
+include("cpp_fft.jl")
 include("cpp_errors.jl")
 include("cpp_arrays.jl")
 include("cpp_abi.jl")

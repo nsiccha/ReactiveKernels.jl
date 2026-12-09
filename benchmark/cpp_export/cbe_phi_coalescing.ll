@@ -28,10 +28,22 @@
 ;   another block's branch, reads a loop value after its successor is computed;
 ;   and a value a phi's copy reads through an instruction printed inline (see
 ;   psq in loop_value).
+; vector_update: a vector loop phi updated in place by insertelement whose
+;   element expression reads the same phi; coalescing must omit the
+;   self-assignment copy (Clang -Wself-assign).
+; struct_update: a structure loop phi updated in place by a single insertvalue
+;   (not an aggregate chain), an empty-field insertvalue, and a zero-index
+;   getelementptr sharing its operand's variable.
+; insert_clobber: two-statement insertelement and insertvalue instructions
+;   whose element or field expression reads a loop phi while the aggregate or
+;   vector operand is a different value; coalescing would overwrite the
+;   variable before the second statement reads it, so both phis must keep
+;   their temporaries.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
 %pair = type { i64, double }
+%with_empty = type { i64, {} }
 
 declare ptr @malloc(i64)
 declare ptr @realloc(ptr, i64)
@@ -274,4 +286,83 @@ exit:
   %r = mul i64 %k1, 1000
   %res = add i64 %r, %x1
   ret i64 %res
+}
+
+define double @vector_update(i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %vu = phi <2 x double> [ <double 1.0, double 2.5>, %entry ], [ %vu1, %loop ]
+  %e0 = extractelement <2 x double> %vu, i64 0
+  %inc = fadd double %e0, 1.5
+  %vu1 = insertelement <2 x double> %vu, double %inc, i64 0
+  %i1 = add i64 %i, 1
+  %done = icmp uge i64 %i1, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %r0 = extractelement <2 x double> %vu1, i64 0
+  %r1 = extractelement <2 x double> %vu1, i64 1
+  %r = fadd double %r0, %r1
+  ret double %r
+}
+
+define double @struct_update(i64 %n, ptr %p) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %su = phi %pair [ { i64 3, double 0.5 }, %entry ], [ %su1, %loop ]
+  %eu = phi %with_empty [ { i64 7, {} zeroinitializer }, %entry ], [ %eu1, %loop ]
+  %pu = phi ptr [ %p, %entry ], [ %pu1, %loop ]
+  %f1 = extractvalue %pair %su, 1
+  %f1n = fadd double %f1, 2.0
+  %su1 = insertvalue %pair %su, double %f1n, 1
+  %eu1 = insertvalue %with_empty %eu, {} undef, 1
+  %pu1 = getelementptr i8, ptr %pu
+  %i1 = add i64 %i, 1
+  %done = icmp uge i64 %i1, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %a = extractvalue %pair %su1, 0
+  %b = extractvalue %pair %su1, 1
+  %c = extractvalue %with_empty %eu1, 0
+  %d = load double, ptr %pu1, align 8
+  %ac = add i64 %a, %c
+  %acf = sitofp i64 %ac to double
+  %ab = fadd double %acf, %b
+  %res = fadd double %ab, %d
+  ret double %res
+}
+
+define double @insert_clobber(i64 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i64 [ 0, %entry ], [ %i1, %loop ]
+  %cv = phi <2 x double> [ <double 3.0, double 4.0>, %entry ], [ %cv1, %loop ]
+  %cs = phi %pair [ { i64 7, double 1.0 }, %entry ], [ %cs1, %loop ]
+  %ve0 = extractelement <2 x double> %cv, i64 0
+  %ve0p = fadd double %ve0, 1.0
+  %cv1 = insertelement <2 x double> <double 100.0, double 200.0>, double %ve0p, i64 1
+  %se0 = extractvalue %pair %cs, 0
+  %se0p = add i64 %se0, 1
+  %cs1 = insertvalue %pair { i64 99, double 2.0 }, i64 %se0p, 0
+  %i1 = add i64 %i, 1
+  %done = icmp uge i64 %i1, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  %v0 = extractelement <2 x double> %cv1, i64 0
+  %v1 = extractelement <2 x double> %cv1, i64 1
+  %s0 = extractvalue %pair %cs1, 0
+  %s0f = sitofp i64 %s0 to double
+  %vv = fadd double %v0, %v1
+  %res = fadd double %vv, %s0f
+  ret double %res
 }

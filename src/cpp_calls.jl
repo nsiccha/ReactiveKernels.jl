@@ -481,6 +481,8 @@ end
 
 # The translation of one of these calls, or `nothing` for any other call.
 function _cpp_library_call(ctx, f, args)
+    complex = _cpp_complex_call(ctx, f, args)
+    complex === nothing || return complex
     linalg = _cpp_linalg_call(ctx, f, args)
     linalg === nothing || return linalg
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)

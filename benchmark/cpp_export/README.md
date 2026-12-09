@@ -163,9 +163,20 @@ and Clang compile without a warning under those flags, which computes the
 same values in machine code within 1% of the size:
 
 - The variable of a call result that nothing reads, memset's for example, is
-  declared possibly unused. memset, memcpy and memmove come from
-  `<string.h>` instead of a declaration with LLVM's types, which Clang calls
-  an incompatible redeclaration of a library function.
+  declared possibly unused. `memset`, `memcpy`, `memmove` and `memcmp` come
+  from `<string.h>`, and `malloc`, `calloc`, `realloc`, `aligned_alloc`,
+  `free`, `abort`, `exit` and `_Exit` come from `<stdlib.h>`, instead of
+  declarations with LLVM's types, which Clang calls an incompatible
+  redeclaration of a library function (including on Darwin, where `uint64_t`
+  is `unsigned long long` while `size_t` is `unsigned long`, and where a
+  bare `free` or `abort` would also clash with Windows `dllimport`).
+  `defineTrap` omits its bare `extern void abort(void);` under `__GNUC__`
+  and includes `<stdlib.h>` on other compilers.
+- An instruction that nothing live uses and that has no effect is not
+  written, including cyclic phi webs left without a live reader after
+  llvm-cbe erases an `llvm.assume`: the comparison assumed, the values only
+  that comparison read (such as an index an Enzyme gradient loads from its
+  cache and assumes is not zero), and any dead phi cycle carrying them.
 - A phi that takes `undef` or `poison` on one edge leaves its temporary unset
   on that path. The temporary is initialized with itself, the idiom GCC and
   Clang take for a value left indeterminate on purpose, and its address is
@@ -197,8 +208,13 @@ can:
   the start of its block.
 - A phi shares one variable with its incoming instructions when no two of
   them, nor of the values already sharing with any of them, are live at once
-  (Boissinot et al., CGO 2009). On an edge where the phi takes a constant or
-  an argument, the edge sets that variable.
+  (Boissinot et al., CGO 2009), keeping a two-statement `insertelement` or
+  `insertvalue` separate from any value read only in its element/field
+  update from a different base operand. When an `insertelement`,
+  `insertvalue`, or zero-index `getelementptr` shares its variable with its
+  base operand, the redundant whole-value self-assignment is omitted. On an
+  edge where the phi takes a constant or an argument, the edge sets that
+  variable.
 
 The export's C then takes 30.8 MB (gzip -9 1.98 MB instead of 3.73 MB). GCC
 compiles it in the same time with 15% less memory, to the same machine code
@@ -222,8 +238,10 @@ thread-local and linkonce variables in two linked files and five threads, and
 against LLVM's own code, and the stack frame of a chain. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
-compiles without a warning under `-Wall -pedantic`, and that phis read their
-value or share a variable where they can and compute what LLVM computes,
+compiles without a warning under `-Wall -pedantic` on the host compilers and
+for Clang's `arm64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-w64-windows-gnu` and `aarch64-linux-gnu` targets, and that phis read
+their value or share a variable where they can and compute what LLVM computes,
 also where sharing would be wrong.
 Details, limits and
 tested compilers are recorded in `llvm-cbe-compat.txt`.

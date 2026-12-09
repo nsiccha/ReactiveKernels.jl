@@ -1,0 +1,368 @@
+module CppFFTTests
+
+# AbstractFFTs' one-dimensional transforms and complex numbers in emitted C++
+# (src/cpp_fft.jl, src/cpp_complex.jl) and in JAX (src/jax_fft.jl). Each
+# emitted kernel is compiled in both runtimes and compared with the native
+# `prepare` of the same kernel, FFTA computing the transforms. Static Enzyme
+# runs when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin (with
+# clang++-21 and opt-21), a WebAssembly build when `RK_WASI_SYSROOT` names a
+# wasi-sysroot and clang-21, clang++-21, wasm-ld and Node are installed, and
+# the JAX parity checks when `RK_JAX_PYTHON` names a Python with jax.
+
+using ReactiveKernels, Test, Libdl, FFTA
+import AbstractFFTs
+using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
+
+isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+
+# EpiNow2's convolution with a symmetric kernel: O(n log n) through the
+# frequency domain, against the direct O(n^2) sum.
+@kernel fft_convolution(b::Vector{Float64}, k::Vector{Float64}) = begin
+    out = begin
+        n = length(b)
+        N = 4 * n
+        ext = zeros(N)
+        for i in 1:n
+            ext[i] = b[i]
+        end
+        ker = zeros(N)
+        for m in 0:(n - 1)
+            ker[m + 1] = k[m + 1]
+            if m > 0
+                ker[N - m + 1] = k[m + 1]
+            end
+        end
+        full = irfft(rfft(ext) .* rfft(ker), N)
+        o = zeros(n)
+        for i in 1:n
+            o[i] = full[i]
+        end
+        o
+    end
+end
+@kernel fft_direct(b::Vector{Float64}, k::Vector{Float64}) = begin
+    out = begin
+        n = length(b)
+        o = zeros(n)
+        for j in 1:n
+            for i in 1:n
+                o[j] += b[i] * k[abs(j - i) + 1]
+            end
+        end
+        o
+    end
+end
+@kernel fft_real(x::Vector{Float64}, w::Vector{Float64}) = begin
+    X = rfft(x)
+    re = real.(X)
+    im_part = imag.(X)
+    round_trip = irfft(X, length(x))
+    unscaled = brfft(X, length(x))
+    # `irfft(X, d)` with a `d` of the caller's: a mismatch is the native
+    # AssertionError (status 10).
+    other = irfft(X, length(w))
+    power = sum(abs2.(X))
+end
+@kernel fft_complex(x::Vector{Float64}, y::Vector{Float64}) = begin
+    z = Complex.(x, y)
+    Z = fft(z)
+    re = real.(Z)
+    im_part = imag.(Z)
+    back = real.(ifft(Z)) .+ imag.(bfft(Z))
+    from_real = imag.(fft(x)) .+ real.(ifft(y)) .+ real.(bfft(x))
+end
+@kernel fft_float32(x::Vector{Float32}) = begin
+    X = rfft(x)
+    re = real.(X) .+ irfft(X, length(x))[1]
+end
+# Complex arithmetic with Julia's formulas.
+@kernel complex_arithmetic(x::Vector{Float64}, y::Vector{Float64}) = begin
+    w = begin
+        z = Complex.(x, y)
+        u = z .* conj.(z) .+ 2.0 .* z .- z ./ 3.0 .+ 1 .- (-z)
+        v = u .* Complex(0.5, -0.25) .+ ComplexF64.(x) .+ complex.(y, x)
+        v .+ zero(ComplexF64) .* one(ComplexF64)
+    end
+    re = real.(w)
+    im_part = imag.(w)
+    magnitude = abs.(w) .+ abs2.(w)
+    total = real(sum(w)) + imag(sum(w))
+    same = sum(Float64.(w .== w)) + sum(Float64.(w .!= conj.(w)))
+end
+
+# Kernels the emitter refuses: a `dims` argument, a matrix, division by a
+# complex number, a complex elementary function, `im`, and an integer complex.
+@kernel fft_dims(x::Vector{Float64}) = begin y = real.(fft(x, 1)) end
+@kernel fft_matrix(A::Matrix{Float64}) = begin y = real.(vec(rfft(A))) end
+@kernel complex_division(x::Vector{Float64}) = begin y = real.(Complex.(x, x) ./ Complex.(x, 1.0)) end
+@kernel complex_exp(x::Vector{Float64}) = begin y = real.(exp.(Complex.(x, x))) end
+@kernel complex_unit(x::Vector{Float64}) = begin y = real.(x .* im) end
+@kernel complex_integer(x::Vector{Float64}) = begin y = real.(Complex.(1, 2) .* x) end
+# An entry takes and returns real numbers (docs/src/cpp-fourier.md): a complex
+# HAVE or WANT has no C ABI.
+@kernel complex_input(z::Vector{ComplexF64}) = begin y = real.(z) end
+@kernel complex_output(x::Vector{Float64}) = begin Y = rfft(x) end
+
+# Each compiled entry is one WANT of one kernel: (kernel, WANT, entry name).
+const ENTRIES = Tuple{Any,Symbol,Symbol}[]
+for (spec, name, wants) in (
+        (fft_convolution, :fft_convolution, (:out,)), (fft_direct, :fft_direct, (:out,)),
+        (fft_real, :fft_real, (:re, :im_part, :round_trip, :unscaled, :other, :power)),
+        (fft_complex, :fft_complex, (:re, :im_part, :back, :from_real)),
+        (complex_arithmetic, :complex_arithmetic, (:re, :im_part, :magnitude, :total, :same)))
+    for want in wants
+        push!(ENTRIES, (spec, want, Symbol(name, :_, want)))
+    end
+end
+entry_name(spec, want) = only(e[3] for e in ENTRIES if e[1] === spec && e[2] === want)
+
+const PREPARED = IdDict{Any,Any}()
+native(spec, want, args...) = get!(() -> prepare(spec; want), PREPARED, (spec, want))(args...)
+
+# The portable runtime's ABI for vector inputs and one numerical output:
+# `(data, length)` per input in HAVE order, then the output (a pointer to the
+# scalar, or data, capacity and a pointer to the length); the status returns.
+function call(handle, name, scalar::Bool, x, y; capacity = 4096)
+    fn = Libdl.dlsym(handle, name)
+    if scalar
+        out = Ref(NaN)
+        status = ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Float64}),
+                       x, length(x), y, length(y), out)
+        return status, status == 0 ? out[] : nothing
+    end
+    out, n = fill(-99.0, capacity), Ref(Int64(-1))
+    status = ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
+                   x, length(x), y, length(y), out, capacity, n)
+    return status, status == 0 ? out[1:n[]] : nothing
+end
+# The default runtime's pointer and length ABI; it throws on failure.
+function call_exceptions(handle, name, scalar::Bool, x, y; capacity = 4096)
+    fn = Libdl.dlsym(handle, name)
+    scalar && return ccall(fn, Float64, (Ptr{Float64}, Int64, Ptr{Float64}, Int64), x, length(x), y, length(y))
+    out = fill(-99.0, capacity)
+    n = ccall(fn, Int64, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Float64}, Int64),
+              x, length(x), y, length(y), out, capacity)
+    out[1:n]
+end
+
+signal(n) = [sin(0.7i) + 0.1i for i in 1:n]
+weights(n) = [1 / i for i in 1:n]
+# pocketfft and FFTA round differently.
+close(a, b) = length(a) == length(b) && isapprox(a, b; rtol = 1e-12, atol = 1e-12 * max(1, length(a)))
+
+const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
+
+@testset "C++ Fourier transforms and complex numbers" begin
+    @testset "emission" begin
+        source = cpp_source(fft_convolution; want = :out, runtime = :portable)
+        # pocketfft's header and its BSD notice are emitted with a transform only.
+        @test occursin("RK_CPP_THIRD_PARTY_NOTICE", source) && occursin("Max-Planck-Society", source)
+        @test occursin("POCKETFFT_NO_EXCEPTIONS", source) && occursin("pocketfft_r<T>", source)
+        @test !occursin("#include <pocketfft", source)
+        @test count("rk_cpp::fft_r2c(", source) == 2 && count("rk_cpp::fft_c2r(", source) == 1
+        default = cpp_source(fft_convolution; want = :out, runtime = :exceptions)
+        @test occursin("pocketfft_r<T>", default) && !occursin("#define POCKETFFT_NO_EXCEPTIONS", default)
+        for runtime in (:exceptions, :portable)
+            direct = cpp_source(fft_direct; want = :out, runtime)
+            @test !occursin("pocketfft", direct) && !occursin("<complex>", direct)
+            # Complex numbers alone bring `<complex>`, not the transforms.
+            complex = cpp_source(complex_arithmetic; want = :re, runtime)
+            @test occursin("#include <complex>", complex) && !occursin("pocketfft", complex)
+        end
+        for (spec, want) in ((fft_dims, :y), (fft_matrix, :y), (complex_division, :y), (complex_exp, :y),
+                             (complex_unit, :y), (complex_integer, :y))
+            @test_throws CppEmissionError cpp_source(spec; want, runtime = :portable)
+        end
+        for runtime in (:exceptions, :portable)
+            @test_throws CppEmissionError cpp_source(complex_input; want = :y, runtime)
+            @test_throws CppEmissionError cpp_source(complex_output; want = :Y, runtime)
+        end
+    end
+
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for numerical checks"
+        return
+    end
+    dir = mktempdir()
+    libraries = Dict{Symbol,Any}()
+    for runtime in (:portable, :exceptions)
+        file = joinpath(dir, "fft_$runtime.cpp")
+        library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
+        write(file, join((cpp_source(spec; want, name, runtime) for (spec, want, name) in ENTRIES), "\n"))
+        flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+        run(`$compiler -std=c++17 -O2 -fPIC -shared -Wall $flags $file -o $library`)
+        libraries[runtime] = Libdl.dlopen(library)
+    end
+    portable, default = libraries[:portable], libraries[:exceptions]
+    scalar(spec, want) = native(spec, want, signal(2), signal(2)) isa Number
+    # The portable entry and the default runtime's entry of one WANT agree
+    # with the native kernel.
+    function agree(spec, want, x, y)
+        expected = native(spec, want, x, y)
+        s, value = call(portable, entry_name(spec, want), expected isa Number, x, y)
+        @test s == 0 && close(value, expected)
+        @test close(call_exceptions(default, entry_name(spec, want), expected isa Number, x, y), expected)
+    end
+
+    @testset "convolution" begin
+        for n in SIZES
+            b, k = signal(n), weights(n)
+            agree(fft_convolution, :out, b, k)
+            # The transform computes the direct sum.
+            @test close(native(fft_convolution, :out, b, k), native(fft_direct, :out, b, k))
+        end
+    end
+
+    @testset "real transforms" begin
+        for n in SIZES
+            x = signal(n)
+            for want in (:re, :im_part, :round_trip, :unscaled, :power)
+                agree(fft_real, want, x, x)
+            end
+            # A length of `d` whose half matches: irfft pads or crops the signal.
+            d = iseven(n) ? n + 1 : n - 1
+            d >= 1 && agree(fft_real, :other, x, signal(d))
+        end
+    end
+
+    @testset "complex transforms and arithmetic" begin
+        for n in SIZES
+            x, y = signal(n), weights(n)
+            for want in (:re, :im_part, :back, :from_real)
+                agree(fft_complex, want, x, y)
+            end
+            for want in (:re, :im_part, :magnitude, :total, :same)
+                agree(complex_arithmetic, want, x, y)
+            end
+        end
+        # An empty vector of complex numbers is fine without a transform.
+        agree(complex_arithmetic, :re, Float64[], Float64[])
+    end
+
+    @testset "failures" begin
+        # An empty vector: DimensionMismatch, status 1.
+        @test_throws DimensionMismatch native(fft_real, :re, Float64[], Float64[])
+        @test first(call(portable, entry_name(fft_real, :re), false, Float64[], Float64[])) == 1
+        @test_throws DimensionMismatch native(fft_complex, :re, Float64[], Float64[])
+        @test first(call(portable, entry_name(fft_complex, :re), false, Float64[], Float64[])) == 1
+        # A length whose half does not match: AssertionError, status 10.
+        @test_throws AssertionError native(fft_real, :other, signal(8), signal(7))
+        @test first(call(portable, entry_name(fft_real, :other), false, signal(8), signal(7))) == 10
+        @test first(call(portable, entry_name(fft_real, :other), false, signal(8), Float64[])) == 10
+        # `d == 0` with one frequency passes the assertion; the length is then
+        # not positive: DimensionMismatch, status 1.
+        @test_throws DimensionMismatch native(fft_real, :other, [2.0], Float64[])
+        @test first(call(portable, entry_name(fft_real, :other), false, [2.0], Float64[])) == 1
+    end
+
+    @testset "Float32" begin
+        for n in (1, 4, 9)
+            x = Float32.(signal(n))
+            @test native(fft_float32, :re, x) isa Vector{Float32}
+        end
+        source = cpp_source(fft_float32; want = :re, name = :fft_float32, runtime = :portable)
+        @test occursin("rk_cpp::fft_r2c(", source) && occursin("std::complex<float>", source)
+        mktempdir() do fdir
+            file = joinpath(fdir, "f32.cpp")
+            write(file, source)
+            run(`$compiler -std=c++17 -O2 -fPIC -shared -fno-exceptions $file -o $(joinpath(fdir, "f32." * Libdl.dlext))`)
+        end
+    end
+
+    @testset "static Enzyme reverse" begin
+        plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+        if !isfile(plugin) || clang === nothing || opt === nothing
+            @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+        else
+            mktempdir() do gdir
+                unit, primal, reverse_bc = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".bc"))
+                write(unit, cpp_source(fft_real; want = :power, name = :fft_power, runtime = :portable,
+                                       gradient = :x))
+                run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
+                # The ordinary reverse through pocketfft stops in Enzyme's type
+                # analysis today (`Cannot deduce type of copy` and `of
+                # memset`): Enzyme snag static-enzyme-ca-67b0e3a0, reproduced
+                # in benchmark/cpp_fft_enzyme/. Mark it fixed when it builds.
+                @test_broken success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse_bc`;
+                                              stdout = devnull, stderr = devnull))
+            end
+        end
+    end
+
+    @testset "WebAssembly" begin
+        sysroot = get(ENV, "RK_WASI_SYSROOT", "")
+        node = Sys.which("node")
+        wclang, wclangxx = Sys.which("clang-21"), Sys.which("clang++-21")
+        wasmld = something(Sys.which("wasm-ld-21"), Sys.which("wasm-ld"), Some(nothing))
+        # compiler-rt's builtins for wasm32, which wasi-sdk ships beside its
+        # sysroot: pocketfft computes its twiddle angle in `long double`,
+        # 128-bit software floating point on wasm32.
+        builtins = get(ENV, "RK_WASM_BUILTINS",
+                       joinpath(dirname(sysroot), "libclang_rt", "wasm32-unknown-wasip1", "libclang_rt.builtins.a"))
+        if !isdir(sysroot) || !isfile(builtins) || node === nothing || wclang === nothing ||
+                wclangxx === nothing || wasmld === nothing
+            @test_skip "the WebAssembly build needs RK_WASI_SYSROOT (wasi-sdk), clang-21, clang++-21, wasm-ld and Node"
+        else
+            mktempdir() do wdir
+                entries = [cpp_entry(fft_convolution; want = :out, name = :fft_convolution)]
+                target = ["--target=wasm32-wasip1", "--sysroot=$sysroot"]
+                cxx = [target; "-nostdinc++"; "-isystem"; joinpath(sysroot, "include", "wasm32-wasip1", "noeh", "c++", "v1");
+                       "-fno-exceptions"; "-std=c++17"; "-O2"; "-msimd128"]
+                unit = joinpath(wdir, "unit.cpp")
+                write(unit, join(getfield.(entries, :source), "\n"))
+                run(`$wclangxx $cxx -c $unit -o $(joinpath(wdir, "kernel.o"))`)
+                bindings = cpp_wasm_bindings(entries)
+                write(joinpath(wdir, "shim.c"), bindings.c)
+                write(joinpath(wdir, "bindings.mjs"), bindings.js)
+                run(`$wclang $target -O2 -c $(joinpath(wdir, "shim.c")) -o $(joinpath(wdir, "shim.o"))`)
+                lib = joinpath(sysroot, "lib", "wasm32-wasip1")
+                module_path = joinpath(wdir, "module.wasm")
+                # pocketfft's plans call `operator new` (the C++ ABI library),
+                # and its fatal-error path takes a `std::runtime_error` (libc++).
+                run(`$wasmld --no-entry -o $module_path $(joinpath(wdir, "kernel.o")) $(joinpath(wdir, "shim.o"))
+                     $(joinpath(lib, "noeh", "libc++.a")) $(joinpath(lib, "noeh", "libc++abi.a"))
+                     $(joinpath(lib, "libc.a")) $builtins`)
+                b, k = signal(97), weights(97)
+                js(x::Vector) = "[" * join(repr.(x), ", ") * "]"
+                write(joinpath(wdir, "driver.mjs"), """
+                import { readFileSync } from 'node:fs';
+                import { bind } from './bindings.mjs';
+                const module = await WebAssembly.compile(readFileSync(process.argv[2]));
+                const imports = {};
+                for (const { module: m, name } of WebAssembly.Module.imports(module)) {
+                  imports[m] ??= {};
+                  imports[m][name] = () => { throw new Error(`import \${m}.\${name} called`); };
+                }
+                const rk = bind((await WebAssembly.instantiate(module, imports)).exports);
+                const out = rk.fft_convolution({ b: $(js(b)), k: $(js(k)) });
+                console.log(Array.from(out, v => v.toPrecision(17)).join(' '));
+                """)
+                line = only(readlines(`$node $(joinpath(wdir, "driver.mjs")) $module_path`))
+                @test close(parse.(Float64, split(line)), native(fft_convolution, :out, b, k))
+            end
+        end
+    end
+
+    @testset "JAX" begin
+        source = jax_source(fft_convolution; types = (b = Vector{Float64}, k = Vector{Float64}),
+                            functions = (value = :out,))
+        @test occursin("jnp.fft.rfft(", string(source)) && occursin("jnp.fft.irfft(", string(source))
+        complex = jax_source(fft_complex; types = (x = Vector{Float64}, y = Vector{Float64}),
+                             functions = (value = :back,))
+        @test occursin("norm=\"forward\"", string(complex))
+        if !rk_jax_available()
+            @test_skip "the JAX parity checks need RK_JAX_PYTHON"
+        else
+            for n in (1, 2, 5, 8, 17)
+                b, k = signal(n), weights(n)
+                @test close(rk_jax_evaluate(source, :value, (b, k)).value, native(fft_convolution, :out, b, k))
+                @test close(rk_jax_evaluate(complex, :value, (b, k)).value, native(fft_complex, :back, b, k))
+            end
+        end
+    end
+end
+
+end

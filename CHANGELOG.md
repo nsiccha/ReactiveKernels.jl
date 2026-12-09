@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.606
+## 0.1.610
 
 `jax_source` translates a kernel whose loop is embedded in another kernel's
 loop when the inner kernel calls a prepared child: a law's endpoint whose
@@ -35,6 +35,92 @@ translation"). Where no recipe source reaches a copy (a source record a
 derivative rule's primal cut calls without its operation), the refusal names
 the kernel by its outputs, instead of as a prepared kernel of 0 inputs
 (`test/test_jax_nested_source_ops.jl`).
+
+## 0.1.609
+
+`cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional
+transforms of a vector, with the new `ReactiveKernelsAbstractFFTsExt`:
+`rfft(x)`, `irfft(X, d)`, `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of
+Float64 or Float32 (complex for the inverses). C++ computes them in both
+runtimes with pocketfft (BSD-3-Clause), whose header-only C++ branch
+`src/pocketfft/` vendors unchanged at `2b80f5e8`. A source that transforms
+carries the header inline after its license notice, so it compiles with no
+include path; a source without a transform is unchanged. A WebAssembly module
+of one links wasi-sdk's `libc++.a`, `libc++abi.a` and compiler-rt builtins. Every length costs
+O(n log n), primes included, so a convolution written as
+`irfft(rfft(a) .* rfft(b), N)` no longer needs the O(n^2) direct sum in C++.
+JAX calls `jnp.fft`. The checks are native Julia's with FFTA: an empty
+vector, or `d < 1`, is status 1 (DimensionMismatch), and an `X` whose length
+is not `d >> 1 + 1` is status 10 (AssertionError).
+
+`ComplexF64` and `ComplexF32` values are `std::complex` in C++, as scalars and
+vector elements in both runtimes: `+`, `-`, `*`, division by a real number,
+`==`, `!=`, `real`, `imag`, `conj`, `abs2`, `abs`, `Complex(re, im)`,
+`complex`, conversions, `zero` and `one` follow Julia's formulas. Division by
+a complex number and complex elementary functions raise `CppEmissionError`.
+`jax_source` translates `real`, `imag`, `conj`, `abs2` and `Complex(re, im)`
+of complex arrays; `abs2` of a complex number was `jnp.square` before.
+
+A C++ gradient through a transform waits on static Enzyme, which stops in
+pocketfft today (`benchmark/cpp_fft_enzyme/`). Guide:
+`docs/src/cpp-fourier.md`; tests: `test/test_cpp_fft.jl`.
+
+## 0.1.608
+
+A native program reads rows of a table at an index in place when it multiplies
+them by a matrix and sums each row: `vec(sum(A .* table[k, :]; dims=2))`, also
+`sum(table[k, :] .* A; dims=2)`, `dropdims(…; dims=2)` or the product on a line
+of its own, when nothing else reads the gathered rows or their product.
+`prepare`, `prepare_nonallocating` and the kernels they call compute it as one
+loop over the rows with the same values, bit for bit, and a non-allocating
+program fills it into a buffer it reuses. Ordinary reverse mode differentiates
+that loop, adding each row's cotangent into the table row it read. Before, the
+program copied the gathered rows and their product on every call, and reverse
+mode kept both: BayesianRegressionModels' grouped HSGP term (`hsgp(t; by = g)`)
+is this shape. On 5,000 rows of 40 columns in 40 groups, Enzyme Reverse
+through a non-allocating kernel went from 3.3 ms and 3.2 MB per gradient to
+0.12 ms and 32 bytes, and its value from 0.27 ms and 1.6 MB to 0.07 ms and
+16 bytes (snag `native-gradient-d1cad062`,
+`test/test_nonallocating_gathered_row_sums.jl`).
+The position residual's loop (`prepare_batched`) is the same, now row by row.
+A value a plate cell reads at its own rows, other element or index types,
+offset axes, a one-row matrix and mismatched sizes keep the literal operations;
+source emitters (`jax_source`, `cpp_source`, `js_source`) are unchanged.
+
+## 0.1.607
+
+A non-allocating program types a lazy branch's value by Julia's inference of
+the whole branch, narrowed by what its arms compute, instead of joining its two
+arms. When the argument types decide the condition
+(`typeof(past) <: AbstractMatrix ? f(past) : g(past)`), the arm they rule out
+need not type for those arguments: its `Any` no longer widens the branch's
+value, so the values read from it stay concretely typed and a plate over them
+keeps a typed lane slot. Before, such a program warned that
+`ReactiveKernels._lane_acquire` is not type stable, and
+`type_stability = :error` refused it, although the kernel itself was type
+stable. BayesianRegressionModels' multi-patch renewal models hit this through
+the `renewal` operator, whose entry branches on the type of `past`
+(`test/test_branch_regions_nonallocating.jl`).
+
+## 0.1.606
+
+`jax_source` with prepared data computes the data-only recipes of an
+`ad_value_and_gradient_kernel` call's sub-kernel in `prepare_data`, as it
+computes the program's own. A call `g(x, d)` whose constant argument `d` is
+data runs the sub-kernel's recipes that read `d` alone (a range a data record
+sizes, `r = 1:prod(d.modes)`) once per dataset; `jax.value_and_grad`
+differentiates the rest of the sub-kernel, which reads their values as
+constants. Before, the call translated its whole sub-kernel inside
+`jax.value_and_grad`, where such a range raised `JAXEmissionError` ("a range
+whose length depends on data has no JAX translation"). A call in a plate's
+cell, a scan step, a branch arm or authored source is still translated whole.
+
+A loop over a range value (`for i in r` where `r = 1:n`, or a range
+`prepare_data` computed) runs over the range's elements, as a generator over
+it does: one `jax.lax.fori_loop` over its positions, to its stored length.
+Before, it raised `JAXEmissionError` ("the loop binding `i = r` iterates a
+`UnitRange{Int64}`"). (`test/test_jax_collection_loops.jl`,
+`test/test_value_and_gradient.jl`; snag `jax-source-data-fec7a3b9`.)
 
 ## 0.1.605
 
