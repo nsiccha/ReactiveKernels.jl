@@ -16,6 +16,26 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.392
+
+Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A function written in a definition's call binds its own names, as in
+  Julia: `s = apply_at(((i,) -> w[i]), w .* a, 3)` binds, and so does a
+  lambda's bare or typed parameter (`i -> …`, `(i::Int) -> …`), a local
+  its body assigns, a `let`, and a generator's iteration name in a call's
+  argument (`total([w[j] * a for j in 1:3])`). Only the names it reads from
+  outside are reads of the model, so a parameter spelled like a model name
+  (`(a,) -> w[a]`) reads no `a`, and a call reading only data through it
+  still runs once, in `bind_data`. Before, `bind_data` refused it with
+  `assignment references unknown name i` (or `j`).
+- A `do` block is the function passed first, as in Julia:
+  `s = apply_at(w .* a, 3) do i; w[i]; end` is
+  `s = apply_at(i -> w[i], w .* a, 3)`. Before, it was refused with
+  `unsupported expression head do`. `plate(...) do` keeps its retirement
+  message.
+
 ## 0.1.391
 
 Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels

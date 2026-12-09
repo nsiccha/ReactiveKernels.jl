@@ -4343,6 +4343,18 @@ function _collect_opaque_refs!(refs, ex, plan, label, bound::Bool)
     if ex.head === :kw && length(ex.args) == 2
         return _collect_opaque_refs!(refs, ex.args[2], plan, label, bound)
     end
+    # A function written in the argument (`(i,) -> w[i]`, a `do` block's), a
+    # `let` and a generator bind their own names: only what they read from
+    # outside is a read of the model.
+    if _is_scope_expr(ex)
+        reads = _scope_reads!(Set{Symbol}(), ex) do set, e
+            inner = Symbol[]
+            _collect_opaque_refs!(inner, e, plan, label, bound)
+            union!(set, inner)
+        end
+        append!(refs, sort!(collect(reads)))
+        return nothing
+    end
     if _constructed_endpoint_call(ex)
         for a in ex.args[1].args[1].args[2:end]
             _collect_opaque_refs!(refs, a, plan, label, bound)
@@ -8768,6 +8780,37 @@ function _generator_symbols!(walk, out::Set{Symbol}, ex::Expr)
     return out
 end
 
+# The names an expression that opens a scope reads from outside it, as Julia
+# scopes them and lowering leaves them unresolved (`_BINDING_VALUE_HEADS`): a
+# function (`(i,) -> w[i]`, a `do` block's, an anonymous `function`) reads its
+# body less its parameters and the locals its body assigns (`_lambda_locals`);
+# a `let` reads each binding's value outside the names bound after it, and its
+# body less every name it binds; a generator reads its ranges, and its body and
+# filters less its iteration names. `walk(set, ex)` adds the names of `ex` to
+# `set` and returns `set`.
+_is_scope_expr(ex) = Meta.isexpr(ex, (:->, :function, :let), 2) ||
+    Meta.isexpr(ex, :generator)
+function _scope_reads!(walk, out::Set{Symbol}, ex::Expr)
+    ex.head === :generator && return _generator_symbols!(walk, out, ex)
+    if ex.head === :let
+        locals = Set{Symbol}()
+        head = ex.args[1]
+        for b in (Meta.isexpr(head, :block) ? head.args : Any[head])
+            b isa LineNumberNode && continue
+            if Meta.isexpr(b, :(=), 2)
+                union!(out, setdiff!(walk(Set{Symbol}(), b.args[2]), locals))
+                b = b.args[1]
+            end
+            Meta.isexpr(b, :(::)) && (b = b.args[1])
+            _binder_symbols!(locals, b)
+        end
+        _lambda_assigned!(locals, ex.args[2])
+    else
+        locals = _lambda_locals(ex)
+    end
+    return union!(out, setdiff!(walk(Set{Symbol}(), ex.args[2]), locals))
+end
+
 # The iteration clauses of one generator argument (`s = r`, or those a
 # `:filter` wraps), and the iteration names a generator binds.
 _generator_clauses(it) = Meta.isexpr(it, :filter) && !isempty(it.args) ?
@@ -8803,8 +8846,8 @@ function _expr_value_symbols(ex, out::Set{Symbol} = Set{Symbol}())
                 i === :(:) && continue
                 union!(out, filter!(!_is_endpoint, _expr_value_symbols(i)))
             end
-        elseif ex.head === :generator
-            _generator_symbols!((o, e) -> _expr_value_symbols(e, o), out, ex)
+        elseif _is_scope_expr(ex)
+            _scope_reads!((o, e) -> _expr_value_symbols(e, o), out, ex)
         elseif ex.head === :kw && length(ex.args) == 2
             _expr_value_symbols(ex.args[2], out)
         elseif _is_lazy_value(ex)
