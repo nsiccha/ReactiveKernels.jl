@@ -262,9 +262,11 @@ _rp_extra_check(u) = length(u) == 1 || throw(ArgumentError("this build requires 
         edited(u)
     end
     @test prepare_sampler(builds[2],plans[2],u; backend=_RP_BACKEND)(u) == samplers[2](u)
+    # A plan keeps its model's owner while the plan lives (below: "a plan keeps
+    # its model's owner after the caller drops the model").
     plan_without_model, owner = _rp_transient_owner()
     GC.gc(true)
-    @test owner.value === nothing
+    @test owner.value isa PPL._ModelBuilds
     @test build_kernel(plan_without_model).layout.total == 3
     other = deepcopy(model)
     @test other.builds.entry === nothing
@@ -512,22 +514,31 @@ end
 # `from_wren` translation. Before, the owner was held weakly: the first
 # collection afterwards (an Enzyme preparation is enough) gave every later
 # build of the plan a fresh build. Once the plan is gone, the owner goes too.
-@testset "a plan keeps its model's owner after the caller drops the model" begin
-    PPL = ReactiveKernelsPPL
+# Each step runs in a function of its own, so no stack slot keeps a value alive.
+@noinline function _rp_dropped_model_plan()
+    model = deepcopy(_RP_MODEL)
     d = _rp_data(27)
-    plan, owner = let model = deepcopy(_RP_MODEL)
-        model(; P = 3, s0 = 2.0, X = d.X) | (; y = d.y), WeakRef(model.builds)
-    end
-    shared = PPL._sampler_build(build_kernel(plan), plan).spec
+    return model(; P = 3, s0 = 2.0, X = d.X) | (; y = d.y), WeakRef(model.builds)
+end
+@noinline _rp_shared_spec(plan) = ReactiveKernelsPPL._sampler_build(build_kernel(plan), plan).spec
+@noinline function _rp_owner_of_collected_plan()
+    plan, owner = _rp_dropped_model_plan()
+    _rp_shared_spec(plan) === owner.value.entry.spec || error("the build did not use its owner")
+    return owner
+end
+
+@testset "a plan keeps its model's owner after the caller drops the model" begin
+    plan, owner = _rp_dropped_model_plan()
+    shared = _rp_shared_spec(plan)
     @test shared === owner.value.entry.spec
-    GC.gc()
-    @test owner.value isa PPL._ModelBuilds
-    @test PPL._sampler_build(build_kernel(plan), plan).spec === shared
-    plan = shared = nothing
-    GC.gc()
-    PPL._structural_cache(_rp_plan(7))   # the next lookup drops collected lowerings
-    GC.gc()
-    @test owner.value === nothing
+    GC.gc(true)
+    @test owner.value isa ReactiveKernelsPPL._ModelBuilds
+    @test _rp_shared_spec(plan) === shared
+    released = _rp_owner_of_collected_plan()
+    GC.gc(true)
+    ReactiveKernelsPPL._structural_cache(_rp_plan(7))   # a lookup drops collected lowerings
+    GC.gc(true)
+    @test released.value === nothing
 end
 
 @testset "a cached build calling other functions prepares on another private build" begin
