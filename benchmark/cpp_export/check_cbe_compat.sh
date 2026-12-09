@@ -388,3 +388,57 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, output equals the LLVM reference\n' "$name"
   done
 done
+# 128-bit integers. LLVM's loop optimisations compute trip counts in i128. The
+# generated C must print what LLVM's own code for the module prints, also with
+# __LP64__ undefined, as for 64-bit Windows, where long has 32 bits (LLP64).
+# Clang must compile it for 64-bit Windows, with MinGW's and with MSVC's
+# conventions, and for 64-bit Arm, with 128-bit types of 16 bytes and 16-byte
+# alignment, and a compiler without 128-bit integers must refuse it with its
+# message instead of failing on helpers that do not exist.
+"$cbe" "$source_root/cbe_int128.ll" -o "$output/int128.c"
+"$reference_clang" -O2 -c "$source_root/cbe_int128.ll" \
+  -o "$output/int128-reference.o" > "$output/int128-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_int128_driver.c" \
+  "$output/int128-reference.o" -o "$output/int128-reference" \
+  >> "$output/int128-reference-build.log" 2>&1
+"$output/int128-reference" > "$output/int128-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    for model in lp64 llp64; do
+      name="$(basename -- "$cc")-$standard-int128-$model"
+      if [[ $model == llp64 ]]; then choice=(-U__LP64__); else choice=(); fi
+      "$cc" "-std=$standard" -O2 -Werror=attributes "${choice[@]}" "$output/int128.c" \
+        "$source_root/cbe_int128_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+        cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+      "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+      cmp "$output/int128-reference.out" "$output/$name.out" || {
+        echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+      printf '%s: PASS, output equals the LLVM reference\n' "$name"
+    done
+  done
+  name="$(basename -- "$cc")-int128-refused"
+  if "$cc" -std=c17 -U__SIZEOF_INT128__ -c "$output/int128.c" -o "$output/$name.o" \
+      > "$output/$name.log" 2>&1; then
+    echo "$name: compiled without 128-bit integers" >&2; exit 1
+  fi
+  grep -q 'This C uses 128-bit integers' "$output/$name.log" || {
+    cat "$output/$name.log" >&2; echo "$name: refused without the 128-bit message" >&2; exit 1; }
+  printf '%s: refused with the 128-bit message\n' "$name"
+done
+printf '#include "int128.c"\n_Static_assert(sizeof(uint128_t) == 16 && sizeof(int128_t) == 16 && _Alignof(uint128_t) == 16 && (int128_t)-1 < 0 && (uint128_t)-1 > 0, "native 128-bit integers");\n' \
+  > "$output/int128-layout.c"
+for target in x86_64-w64-windows-gnu x86_64-pc-windows-msvc aarch64-linux-gnu; do
+  name="$(basename -- "$reference_clang")-int128-$target"
+  "$reference_clang" "--target=$target" -std=c17 -O2 -ffreestanding -Werror -c \
+    "$output/int128-layout.c" -o "$output/$name.o" > "$output/$name.log" 2>&1 || {
+    cat "$output/$name.log" >&2; echo "$name: the generated C does not compile" >&2; exit 1; }
+  printf '%s: compiles with native 128-bit integers\n' "$name"
+done
+name="$(basename -- "$reference_clang")-int128-i686-linux-gnu-refused"
+if "$reference_clang" --target=i686-linux-gnu -std=c17 -ffreestanding -c "$output/int128.c" \
+    -o "$output/$name.o" > "$output/$name.log" 2>&1; then
+  echo "$name: compiled for a target without 128-bit integers" >&2; exit 1
+fi
+grep -q 'This C uses 128-bit integers' "$output/$name.log" || {
+  cat "$output/$name.log" >&2; echo "$name: refused without the 128-bit message" >&2; exit 1; }
+printf '%s: refused with the 128-bit message\n' "$name"

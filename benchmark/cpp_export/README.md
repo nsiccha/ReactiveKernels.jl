@@ -141,18 +141,35 @@ address, defines each thread-local variable once, and defines a linkonce
 variable weak, except one that is zero-initialized and not thread-local,
 which stays common.
 
+LLVM's loop optimisations compute trip counts in `i128`, so static Enzyme
+gradients use 128-bit integers. Upstream llvm-cbe uses C's native 128-bit
+types only under `__GNUC__` and `__LP64__`. On 64-bit Windows, where `long`
+has 32 bits (LLP64), `__LP64__` is undefined, so MinGW's GCC, which R uses
+there, took upstream's fallback, a struct of two words whose operations call
+functions defined nowhere and do not compile. That fallback would also lay an
+`i128` out with 8-byte alignment where LLVM gives it 16.
+`llvm-cbe-int128.patch` selects the native types wherever the compiler
+defines `__SIZEOF_INT128__` (GCC and Clang on every 64-bit target, Windows
+included). It spells them `__int128`, not `mode(TI)`, because the header
+defines `__attribute__` away under `_MSC_VER`, which Clang in MSVC mode also
+sets. Any other compiler stops at an `#error` that names the requirement.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
-`llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch` and
-`llvm-cbe-thread-locals.patch` in any order, and rebuild. The reduced
+`llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
+`llvm-cbe-thread-locals.patch` and `llvm-cbe-int128.patch` in any order, and
+rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
-intrinsics, structs passed through pointers, whole-vector selects, and
-thread-local and linkonce variables in two linked files and five threads
-against LLVM's own code, and the stack frame of a chain. Details, limits and
+intrinsics, structs passed through pointers, whole-vector selects,
+thread-local and linkonce variables in two linked files and five threads, and
+128-bit integers, also with `__LP64__` undefined,
+against LLVM's own code, and the stack frame of a chain. It compiles the
+128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
+Details, limits and
 tested compilers are recorded in `llvm-cbe-compat.txt`.
 
 Generated C must be compiled and numerically tested independently. CBE erases
