@@ -58,12 +58,36 @@ or, for a plain helper outside Julia and ReactiveKernels, from its lowered
 code. Its Julia docstring accompanies the body; a broadcast vectorizes the
 function itself. A leading underscore and ReactiveKernels' own helpers stay
 private (`_name`). Arrays, captured numerical values and padded lengths are
-normally explicit arguments. A helper that carries loop bounds or reads scan
-history stays nested in that scope, preserving the bounds and history access
-analysis. Nested plate cells and scan steps are named after the authored
-values they compute.
+normally explicit arguments; a helper carrying loop bounds or reading scan
+history stays nested to preserve bounds and history analysis. Nested plate
+cells and scan steps are named after the authored values they compute.
 
-A helper translates from recorded source when available: `@traceable` records it, and a trailing Vararg argument (`args...`, `args::Vararg{T,N}`) reads as the tuple of the trailing arguments, as the method receives them, and `sum`/`prod(f, t; init)` fold such tuples from `init` over their fixed length; `for` becomes `jax.lax.fori_loop`, `if` becomes `jax.lax.cond`, and `A[i] = v` becomes `A.at[i].set(v)`, converting `v` to `A`'s element type as `setindex!` does. Loops and generators iterate elements, `enumerate` and `zip`. A `jax.lax.cond` arm that is one expression is a `lambda`, and a branch between two values already bound or literal (`s == 0 && x == m ? 1.0 : s`) is `jnp.where`, whose value and derivative are the conditional's; an arm that computes anything stays lazy. A condition decided while tracing (a shape or literal test) is Python's own `if`, so a guard `n == k || throw(...)` reads `if not (n == k): raise ValueError(...)`. Plain lowered helpers support straight-line code and terminal forward branches, including size guards. They can create immutable closures and fold fixed argument lists with `Base.afoldl`. Broadcasting `Ref(x)` passes `x` whole to each call. Captures remain runtime inputs; host `prepare_data` uses the same translation.
+A helper translates from recorded source when available: `@traceable` records
+it; trailing Vararg arguments (`args...`, `args::Vararg{T,N}`) read as a
+tuple, folded by `sum`/`prod(f, t; init)` over their fixed length; `for`
+becomes `jax.lax.fori_loop`, `if` becomes `jax.lax.cond`, and `A[i] = v`
+becomes `A.at[i].set(v)`, converting `v` to `A`'s element type. Loops and
+generators iterate elements, `enumerate` and `zip`. A one-expression
+`jax.lax.cond` arm is a `lambda`; a branch between already-bound or literal
+values (`s == 0 && x == m ? 1.0 : s`) is `jnp.where`, while any arm that
+computes stays lazy. Trace-time conditions (shape or literal tests) become
+Python's `if`, so `n == k || throw(...)` reads `if not (n == k): raise
+ValueError(...)`. Plain lowered helpers support straight-line code, terminal
+forward branches, size guards, immutable closures and `Base.afoldl`.
+Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
+`prepare_data` uses the same translation.
+
+Anonymous functions (`i -> w[i]`, `(i,) -> w[i]`, `(i::Int) -> w[i]`,
+`function (i) ... end`, and `do` blocks) passed to a `@kernel`, `@traceable`,
+source-provided or plain helper — or broadcast or mapped directly — translate
+in both JAX functions and `prepare_data`. Captures of outer data, parameters
+and module globals stay runtime inputs (never spliced as literals), lambda
+parameters shadow outer names, body-local assignments stay local, and distinct
+lambdas emit distinct helpers while structurally identical bodies share one.
+Callee loops over data stay runtime loops, maps or scans. Destructuring,
+default, keyword or vararg lambda parameters, `return` inside a lambda,
+rebinding or mutating outer locals, and returning or storing a callable as a
+runtime value raise `JAXEmissionError`.
 
 `@traceable` methods also accept named keywords, including required and typed
 keywords. Calls such as `weighted(xs; scale)` bind by name. Omitted defaults
@@ -72,28 +96,13 @@ positional arguments and earlier keywords. Supplied keywords skip their
 defaults. Keyword values and data-derived sizes remain runtime arguments in
 both host preparation and JAX functions.
 
-A captured `NamedTuple` of data can be read whole, for example passed to a
-helper (`metadata = (; weights = w, indices = idx)` captured by a kernel that
-calls `weighted(x, metadata)`). It is the Python tuple of its fields, as a
-named-tuple HAVE crosses, and the helper's field reads (`metadata.weights[1]`)
-index it by position. Each array field is a typed module constant named after
-the record and the field (`METADATA_WEIGHTS = jnp.asarray(..., dtype=jnp.float64)`),
-with Julia's shape, element type and one-based reads. A record holding an array is itself a
-module constant (`METADATA = (METADATA_WEIGHTS, METADATA_INDICES)`), so a
-call passes that one name; a record of numbers stays a static literal and
-can size an allocation. A field that is a function or a type raises
-`JAXEmissionError`.
+A captured `NamedTuple` of data can be read whole (e.g. `metadata = (; weights = w, indices = idx)` passed to `weighted(x, metadata)`). It crosses as a Python tuple of its fields, indexed by position (`metadata.weights[1]`). Each array field becomes a typed module constant (`METADATA_WEIGHTS = jnp.asarray(..., dtype=jnp.float64)`) keeping Julia's shape, element type and one-based reads; a record holding arrays is itself a module constant (`METADATA = (METADATA_WEIGHTS, METADATA_INDICES)`), while a record of numbers stays a static literal that can size allocations. Function or type fields raise `JAXEmissionError`.
 
-Field names obtained from `keys(record)` or the `names` parameter of
-`record::NamedTuple{names}` remain structural through locals and helper calls.
-For example, `getproperty(record, first(keys(record)))` selects the first field
-in the record's declared order, in host preparation and JAX functions. The
-record's numerical fields and array lengths remain runtime values; this does
-not specialize a module to the data used when emitting it.
+Field names from `keys(record)` or `record::NamedTuple{names}` stay structural through locals and helper calls (e.g. `getproperty(record, first(keys(record)))` in host preparation and JAX functions); numerical fields and array lengths remain runtime values.
 
-A helper writing its argument in place (`rv[k] = x`, or via a helper it calls; host also `push!`, `sort!`) writes the caller's array, as in Julia, read or not. The host (RK 0.1.278) passes the caller's own local, copying an input or module constant, a list when grown; a slice or other expression raises `JAXEmissionError` (`x[r]` copies, `view(x, r)` does not; NumPy spells both alike). A device function (RK 0.1.303) also returns written arrays for the caller to rebind, through loops and branches too (0.1.304); a write it cannot rebind (a helper named only inside a loop, another statement's value) raises `JAXEmissionError`.
+A helper writing an argument in place (`rv[k] = x`, or via a callee; host also `push!`, `sort!`) writes the caller's array whether read or not. Host preparation (RK 0.1.278) passes the caller's own local (copying inputs or constants, using a list when grown); slices or non-local expressions raise `JAXEmissionError`. Device functions (RK 0.1.303) also return written arrays for caller rebinding, including through loops and branches (0.1.304); un-rebindable writes raise `JAXEmissionError`.
 
-A method that a package generates, such as one its macro writes into the caller's module, cannot carry `@traceable`. The generating package keeps the method's source as a `TraceableSource` (argument names, body, and the module whose globals the body reads) and hands it over through a provider. It registers the provider with `register_source_provider!`, once, from the `__init__` of the package extension that loads with ReactiveKernels. The emitter asks the provider for a call that has no other translation and no `@traceable` source, with the function and the `Tuple` type of the argument types. The provider answers `nothing` or the source of the method those arguments call natively.
+A package-generated method (such as a macro-generated method in the caller's module) cannot carry `@traceable`. Instead, keep its `TraceableSource` (argument names, body, globals module) and register a provider once via `register_source_provider!` in the ReactiveKernels extension's `__init__`. When no built-in or `@traceable` translation applies, the emitter calls the provider with `(f, Tuple{argtypes...})`, expecting `nothing` or the matching `TraceableSource`.
 
 The example below stands in for such a package. Its macro defines the method and keeps its source.
 
@@ -147,6 +156,6 @@ sample dataset into emitted source.
 
 A source `ntuple(j -> expression, Val(N))` records its authored field count, with runtime captures; a splatted tuple (`(a, rest(...)...)`, `f(t...)`) passes its fields, so recursion over a record's names unrolls over them. A homogeneous numerical tuple supports computed integer reads, such as in a loop, through a bounds-checked array view; the loop stays a runtime loop.
 
-A device helper can allocate `Vector{Vector{Float64}}(undef, k)`, fill its slots with fixed-width numerical rows, and use `isassigned(rows, i)` to skip earlier assignments. A size such as `isempty(ids) ? 0 : maximum(ids)` uses bounds computed from prepared integer data, including ragged cells. Allocation and iteration remain runtime array operations; emitted source does not grow with the data. Assignment state travels with the numerical storage through loops and branches. Missing references and invalid indices raise when read; `isassigned` returns false for either.
+A device helper can allocate `Vector{Vector{Float64}}(undef, k)`, fill slots with fixed-width numerical rows, and use `isassigned(rows, i)` to skip earlier assignments. Sizes such as `isempty(ids) ? 0 : maximum(ids)` use bounds from prepared integer data (including ragged cells); allocation and iteration stay runtime array operations. Assignment state travels with storage through loops and branches; missing references and invalid indices raise on read (`isassigned` returns false).
 
-This nested-buffer representation accepts fresh rows with an authored fixed shape, such as `[a, b, c]` or `zeros(3)`. Different row shapes require a ragged representation, and mutation through stored row aliases or a helper's buffer or row argument requires reference writeback; these cases raise `JAXEmissionError`. Buffers are consumed inside the program by indexing or plates; direct public buffer outputs are not supported yet.
+Fixed-width rows accept fresh authored shapes (`[a, b, c]`, `zeros(3)`). Variable row shapes need a ragged representation, and mutating stored row aliases or a helper's buffer/row argument raises `JAXEmissionError`. Buffers are consumed inside the program by indexing or plates, not as direct public outputs.
