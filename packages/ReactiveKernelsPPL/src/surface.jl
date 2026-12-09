@@ -2633,6 +2633,27 @@ function _absorbed_named_values(det, canonmap, skip, predictors)
 end
 
 
+# Julia's `f(args...) do i … end` is the call `f(i -> …, args...)`: the block
+# is the function passed first, after any `;` keywords. Every statement reads
+# it so before lowering (`_desugar_destructuring` runs this first), so a `do`
+# block passes exactly as the lambda written in its place. `plate(...) do` and
+# `scan(...) do` keep RKPPL's own readings (retired, or a cell `@scan`'s fold).
+function _desugar_do_calls(ex)
+    _contains_do_block(ex) && ex.head !== :quote || return ex
+    args = Any[_desugar_do_calls(a) for a in ex.args]
+    if ex.head === :do && length(args) == 2 && Meta.isexpr(args[1], :call) &&
+            !isempty(args[1].args) && Meta.isexpr(args[2], :->) &&
+            !_is_rkppl_do_head(args[1].args[1])
+        f, rest = args[1].args[1], args[1].args[2:end]
+        kw = !isempty(rest) && Meta.isexpr(rest[1], :parameters) ?
+            Any[popfirst!(rest)] : Any[]
+        return Expr(:call, f, kw..., args[2], rest...)
+    end
+    return Expr(ex.head, args...)
+end
+_is_rkppl_do_head(f) =
+    (f isa Symbol ? f : f isa GlobalRef ? f.name : nothing) in (:plate, :scan)
+
 # ── Destructuring and in-model data values ───────────────────────────
 # `(a, b) = rhs` (standard Julia destructuring): each name binds its
 # element, `a = _destructure_element(rhs, 1)`, `b = _destructure_element(rhs, 2)`,
@@ -2651,6 +2672,7 @@ _is_destructuring(st) =
 function _desugar_destructuring(stmts)
     out = Any[]
     for st in stmts
+        st = _desugar_do_calls(st)
         if _is_destructuring(st)
             lhs, rhs = st.args
             for (i, nm) in enumerate(lhs.args)
