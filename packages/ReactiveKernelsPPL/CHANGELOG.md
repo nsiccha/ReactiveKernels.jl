@@ -16,9 +16,9 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.393
+## 0.1.394
 
-Requires ReactiveKernels 0.1.610.
+Requires ReactiveKernels 0.1.612.
 
 A program that applies a function of a generated namespace to numbers, such
 as BRM's fitted `x_loc = constant(...)` emitted as
@@ -28,6 +28,26 @@ expanding `@kernel` and compiling the program's helpers again. The number is
 part of the program, so a build over another number stages its own. Before,
 such a call was not a slot of the staged construction, so every build of the
 program went through its full expansion.
+
+## 0.1.393
+
+A distribution constructor written as a value in a definition or a plate
+cell, such as `pmf = censored_pmf(LogNormal(mu, sigma); D = 15)` or `d =
+LogNormal(mu, sigma)`, is RK's own law at those parameters: the law the same
+constructor gives under `~` (`sampling_distribution_graph`), never a
+Distributions.jl struct. A function receives an RK `KernelObjectValue`
+(ReactiveKernels 0.1.610), reads the law through its endpoints (`d.cdf(x)`)
+and its parameters by name, and can have a method per law. `jax_source` and
+`cpp_source` translate the model. With Distributions loaded, `logpdf`, `cdf`,
+`ccdf`, `logcdf`, `logccdf` and `quantile` of such a law, written in place or
+through a name holding it, call the law's endpoint of that name, as `~` scores
+it. A definition holding a law as a sampling right side, `w ~ d`, scores its
+`logpdf` endpoint: `sampling_logdensity` has a method for a `KernelObjectValue`.
+A lambda or generator is left as written. **Breaking:** a function that
+received the Distributions struct receives RK's law instead: give it a method
+for the law (`KernelObjectValue{typeof(lognormal)}`) or read the law through
+its endpoints. Another Distributions function of a law, such as `mean` or
+`truncated`, has no method for it.
 
 ## 0.1.392
 

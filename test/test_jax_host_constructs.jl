@@ -153,6 +153,14 @@ end
 
 const JHC_X = [3.0, 0.0, 1.0, -0.0, 2.0, 3.0, NaN, 0.5]
 
+@traceable jhc_apply_all(f, x) = sum(Float64[f(v) for v in x])
+@traceable jhc_capture(x) = jhc_apply_all(v -> v * x[1], x)
+@kernel jhc_capture_kernel(theta::Float64, x::Vector{Float64}) = begin
+    s = jhc_capture(x)
+    total = theta * s
+    return total
+end
+
 # The module of `spec` emitted from `data`, and, where Python runs, its value
 # on each data in `datas` against native Julia's.
 function jhc_parity(spec, datas; have = (:theta, :x))
@@ -243,6 +251,9 @@ end
         jhc_parity(jhc_union_branch_kernel, [xs, ([1.0],)])
         jhc_parity(jhc_union_forms_kernel, [([3.0, 0.5, 1.0, 2.0],), ([1.0],), (Float64[],)])
     end
+    @testset "capturing anonymous function passed to host helper" begin
+        jhc_parity(jhc_capture_kernel, [xs, ([2.5, -1.0],)])
+    end
 end
 
 # What still has no host translation says so.
@@ -254,15 +265,14 @@ end
     s
 end
 @traceable jhc_write_slice(x) = sum(jhc_fill_head!(x[1:2], 1.0))
-@traceable jhc_apply_all(f, x) = sum(Float64[f(v) for v in x])
-@traceable jhc_capture(x) = jhc_apply_all(v -> v * x[1], x)
+@traceable jhc_bad_lambda(x) = jhc_apply_all(((a, b),) -> a + b, x)
 @traceable function jhc_shared_grow(x)
     w = zeros(length(x))
     v = w
     push!(v, 1.0)
     length(w) * 1.0
 end
-for f in (:jhc_iterate_set, :jhc_write_slice, :jhc_capture, :jhc_shared_grow)
+for f in (:jhc_iterate_set, :jhc_write_slice, :jhc_bad_lambda, :jhc_shared_grow)
     @eval @kernel $(Symbol(f, :_kernel))(theta::Float64, x::Vector{Float64}) = begin
         s = $f(x)
         total = theta * s
@@ -272,7 +282,7 @@ end
 @testset "jax_source host prepare_data: refusals name the construct" begin
     for (spec, message) in ((jhc_iterate_set_kernel, "iterating a `Set"),
                             (jhc_write_slice_kernel, "writes its argument"),
-                            (jhc_capture_kernel, "anonymous function that reads the locals"),
+                            (jhc_bad_lambda_kernel, "destructures its arguments"),
                             (jhc_shared_grow_kernel, "names too"))
         # The host's reason is part of the module's comment or of the error
         # the JAX functions then raise.

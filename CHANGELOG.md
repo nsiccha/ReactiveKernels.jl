@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.610
+## 0.1.612
 
 A staged build (ReactiveKernelsPPL's `KernelBuildCache`) replays a native
 call whose arguments include a number, such as `c = f(45.9)` or
@@ -24,6 +24,69 @@ call whose arguments include a number, such as `c = f(45.9)` or
 operation is still the callable itself. Before, the replay had only named
 arguments to read and failed with `Cannot convert an object of type Float64 to
 an object of type Symbol`.
+
+## 0.1.611
+
+`jax_source` translates anonymous functions (`i -> ...`, `(i,) -> ...`,
+`(i::T) -> ...`, multi-argument, zero-argument, `function (args...) ... end`,
+and desugared `do` blocks) passed to a `@kernel`, `@traceable`, source-provided
+or plain helper — as well as inline or local-variable lambda broadcasts and
+`map` — in both JAX device functions and host `prepare_data`.
+
+- Captures of outer data, parameters and module globals are lifted as explicit
+  helper parameters and remain runtime inputs; lambda parameters shadow outer
+  names of the same spelling (`(a,) -> w[a]`), and body-local assignments
+  (`t = ...`, `local a = ...`, conditionals) stay scoped to the lambda body.
+- Helper deduplication keys on the lambda's parameter names/types, line-number-
+  stripped body, defining module and capture representations, so two distinct
+  lambdas with the same argument types emit separate helpers while structurally
+  identical lambdas (including arrow vs `do`-block syntax) share one.
+- Loops, plates and scans inside callees stay runtime `jax.lax.fori_loop` /
+  `jax.vmap` / `jax.lax.scan` constructs rather than unrolling on data sizes.
+- Unsupported lambda constructs (destructuring parameters, default/keyword/
+  vararg parameters, `return` inside a lambda, rebinding or mutating outer
+  locals, argument type mismatch, or returning/storing a lambda in an array,
+  conditional, loop carry or function output) raise `JAXEmissionError` naming
+  the construct without leaking `<lambda>` into emitted Python.
+  (`test/test_jax_lambdas.jl`, `test/test_jax_host_constructs.jl`,
+  `packages/ReactiveKernelsPPL/test/test_lambda_arguments.jl`.)
+
+## 0.1.610
+
+A `@kernel` object, such as the distribution law `lognormal` or `normal`,
+called with values outside a kernel body is a value: `lognormal(1.0, 0.5)`, or
+`gamma(; shape = 2.5, scale = 1.5)` for a named binding, returns the object's
+`KernelObjectValue` of the parameters it was called with.
+A function takes it as any value. The value holds its parameters alone, so it
+is a plain record (`isbits` for numbers), and the object is its type:
+`d.location` reads a parameter, `d.object` is the object `@kernel` defined,
+and `KernelObjectValue{typeof(lognormal)}` selects a method. `d.cdf(x)` runs the
+endpoint at the value's parameters: the endpoint's planned recipes, compiled
+for the value's type as a `@traceable` method compiles `lognormal(a,
+b).cdf(x)`, so the call is concretely typed, looks up no kernel at run time and
+differentiates as ordinary code. Each `@kernel` object, method-bearing or a
+specialization (`@kernel normal = location_scale(standard_normal)`), defines
+that compiled call and its type's object where it is defined; a
+specialization's values bind its parameters, not its bound kernel ports. Two
+`@kernel` objects of one type that differ are refused where the second is
+defined. A value of an object bound without `@kernel` refuses a native
+endpoint call. A kernel recipe may construct a value and pass it to a
+`@traceable` method or a method whose source a provider supplies:
+`jax_source` and `cpp_source` translate the value as the
+record of its parameters, read its parameters as fields, and translate an
+endpoint call as a call of that endpoint's kernel. Before, such a call raised
+`ArgumentError: kernel object :lognormal has 0 unbound kernel port(s), but
+received 2`. Calling an object with kernels still binds its kernel-valued
+ports, and `object(; have, want)` is still its graph view; a call mixing
+kernels and values is refused. Julia compiles that call when the call is
+first made, where it forbids reading compiled code, so the kernels it prepares
+are checked at the `:values` level of `type_stability_level`; the `:rk` and
+`:all` levels cannot apply there.
+
+`cpp_source` gives a message a C++ type, so a conditional can select an
+exception's message (`throw(DomainError(x, c ? "a" : "b"))`): `rk_cpp::message`
+in the portable runtime and `std::string` with exceptions. Before, emission
+raised `CppEmissionError: no C++ representation of String yet`.
 
 ## 0.1.609
 
