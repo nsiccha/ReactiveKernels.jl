@@ -16,6 +16,70 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.614
+
+Emitted C++ no longer draws three warnings under `-Wall -pedantic`, the
+flags CRAN checks an R package's `src/` with. An `if` or `while` statement on
+a parenthesized condition, such as an `==` comparison, is written
+`if (a == b)` rather than `if ((a == b))`, which Clang's
+`-Wparentheses-equality` reads as a mistyped assignment. A source with a
+Fourier transform reads the inline pocketfft header's `FORWARD` and `BACKWARD`
+constants, which Clang's `-Wunused-const-variable` reported as unused. The
+element of a `for` loop, generator or comprehension that the Julia code never
+reads, as in `for _ in 1:n`, is declared `[[maybe_unused]]`; GCC and Clang
+both reported it under `-Wunused-variable`. The emitted code computes what it
+did before.
+
+## 0.1.613
+
+`rk_logbesselix(nu, x)` is `log(besselix(nu, x)) = log(I_nu(x)) - x`, the
+logarithm of the exponentially scaled modified Bessel function of the first
+kind, for an order `nu >= 0` and `x >= 0` (Stan's
+`log_modified_bessel_first_kind(nu, x) - x`). It is computed in log space, so
+it is finite, with a finite derivative in `x`, where `besselix(nu, x)`
+underflows to 0: from order 71 at `x = 1/400` and order 59 at `x = 1/58^2`.
+There `log(besselix(nu, x))` is `-Inf` and its derivative the NaN `0/0`, which
+a periodic Hilbert-space GP weight `log(besselix(j, 1/rho^2))` passes to the
+whole gradient at a long length scale (snag `hsgp-periodic-sq-692127c8`).
+It is RK's own recorded arithmetic, the three regimes of `besselix`'s C++
+translation in log space. Native Julia runs it and `jax_source` and
+`cpp_source` translate it, so the backends compute the same value, and each
+differentiates it in `x` by its own ordinary reverse pass; it has no derivative
+rule. At the points above, (127, 1/400), (128, 0.3), (500, 50), (2000, 2700)
+and (3, 1e-120), its value is within 3e-16 relative of a 512-bit series, and
+its Enzyme derivative within 3e-16 of `nu/x + I_(nu+1)(x)/I_nu(x) - 1`. The
+order has no derivative. At `x = 0` it is `0` for order 0 and `-Inf`
+otherwise, at `x = Inf` it is `-Inf`, a NaN operand gives NaN, and a negative
+or infinite order or a negative argument throws a `DomainError`, which
+`cpp_source` reports as a math domain error. The method is defined when
+SpecialFunctions is loaded.
+
+`besselix`'s C++ translation shares these helpers. Its downward recurrence
+(order below 25, argument above 30) now runs a loop of 25 steps, of which it
+takes `ceil(25 - nu)`, where its trip count was a value, and its power series
+adds the terms after the first before adding 1. Its values still agree with
+SpecialFunctions to rounding.
+
+## 0.1.612
+
+`jax_source` translates a kernel whose loop is embedded in another kernel's
+loop when the inner kernel calls a prepared child: a law's endpoint whose
+lazy arm calls a sibling endpoint, or a child of two outputs, or holding a
+plate, called under a lazy arm. The embedded operation is translated from its
+generated body, which holds execution copies of the objects it embeds, and the
+copy of a prepared kernel keeps no plan. Each copy is now replaced by the
+object the operation's retained recipe source embeds, as `cpp_source` has done
+since 0.1.468. Before, `jax_source` refused with `JAXEmissionError` ("a
+prepared kernel of 0 inputs called with 2"). This is PreWarmupHMC's first-step
+search over a chart's frame density, a resolved ReactiveKernelMethods method
+whose model density is called under a lazy arm. One level deeper, such a body
+spells a range with its callee qualified, `1:Base.length(x)`; that is now read
+as a range too, where it was refused ("the loop range ... has no JAX
+translation"). Where no recipe source reaches a copy (a source record a
+derivative rule's primal cut calls without its operation), the refusal names
+the kernel by its outputs, instead of as a prepared kernel of 0 inputs
+(`test/test_jax_nested_source_ops.jl`).
+
 ## 0.1.611
 
 `jax_source` translates anonymous functions (`i -> ...`, `(i,) -> ...`,

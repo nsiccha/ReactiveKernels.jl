@@ -195,7 +195,7 @@ end
 function _cpp_generator_sum(ctx, generator, initial)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
     child = _cpp_subcontext(ctx)
-    loops = Tuple{String,String,Vector{String}}[]
+    loops = Tuple{String,String,Vector{String},Symbol}[]
     for iterator in generator.args[2:end]
         iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
             _cpp_error(ctx, "filtered or destructured generator is not translated yet")
@@ -203,7 +203,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
         setup = splice!(child.lines, (start + 1):length(child.lines))
         index = _cpp_name!(child, iterator.args[1])
-        push!(loops, (index, sequence.code, setup))
+        push!(loops, (index, sequence.code, setup, iterator.args[1]))
         child.locals[iterator.args[1]] = _CppValue(index, eltype(sequence.T))
     end
     body = _cpp_subcontext(child)
@@ -213,10 +213,12 @@ function _cpp_generator_sum(ctx, generator, initial)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
     _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
     marks = Any[]
-    setups = [setup for (_, _, setup) in loops]
-    for (index, sequence, setup) in loops
+    setups = [setup for (_, _, setup, _) in loops]
+    # An inner iterator's sequence can read an outer element.
+    reads = (generator.args[1], (iterator.args[2] for iterator in generator.args[2:end])...)
+    for (index, sequence, setup, symbol) in loops
         append!(child.lines, setup)
-        _cpp_line!(child, "for (const auto $index : $sequence) {")
+        _cpp_line!(child, "for (" * _cpp_range_element("auto", index, symbol, reads...) * " : $sequence) {")
         push!(marks, _cpp_loop_mark!(child, body.lines, value.code, setups...))
     end
     append!(child.lines, body.lines)
@@ -302,7 +304,9 @@ function _cpp_comprehension(ctx, generator, T)
         iterator_type = S <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(S) : "auto&"
         _cpp_line!(child, "int64_t $position = 0;")
         push!(marks, _cpp_loop_mark!(child, body.lines, value.code))
-        _cpp_line!(child, "for (const $iterator_type $element : $(sequence.code)) {")
+        # Every sequence is evaluated before the first element is bound.
+        element_declaration = _cpp_range_element(iterator_type, element, iterators[k].args[1], generator.args[1])
+        _cpp_line!(child, "for ($element_declaration : $(sequence.code)) {")
         _cpp_line!(child, "++$position;")
     end
     append!(child.lines, body.lines)
