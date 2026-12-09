@@ -14,6 +14,9 @@
 #   recipe per field that is a bare port (`x = params.x`), so a packed value
 #   supplied as HAVE unpacks to its fields on demand.
 #
+# The two identities around a guarded call's boundary gain nothing (see
+# `_kernel_synthesize_recipe_edges!`).
+#
 # Synthesis is authoring-time only: graphs built by hand through `Graph()` /
 # `add!` keep exactly the recipes they are given. A reverse edge is added only
 # when no equivalent recipe (same canonical input, same canonical output,
@@ -38,6 +41,19 @@ end
 
 function _kernel_synthesize_recipe_edges!(graph::Graph, recipe::Recipe)
     recipe.effectful && return nothing
+    # A guarded call's two boundary identities (`_call_boundary_key`) keep the
+    # call's result apart from the caller's value so that its argument check
+    # stays live. Their reverses would make the child's result from the
+    # boundary and the boundary from the caller's value. No plan needs them:
+    # the check reads the call's arguments, so the call's value cannot produce
+    # them (such a plan was refused as cyclic), and otherwise each reverse only
+    # closes a cycle of cost 0 through the boundary. The planner's cost bound
+    # cannot cut a cycle that costs nothing before the selection is complete,
+    # and its first, greedy incumbent fails on one, so each such call on the
+    # way to one want multiplied the search about five times: 220 s for a
+    # gradient kernel over nine scalar priors, against 1 s without these edges
+    # and with the same plan (snag cpp-entry-emit-t-818b3d71).
+    _kernel_call_boundary(recipe) && return nothing
     _kernel_synthesize_pack_edges!(graph, recipe) && return nothing
     length(recipe.inputs) == 1 || return nothing
     length(recipe.outputs) == 1 || return nothing

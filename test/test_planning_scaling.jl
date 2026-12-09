@@ -232,3 +232,43 @@ end
     end
     @test allocated[2] < 8 * allocated[1]
 end
+
+using ReactiveKernelsDistributionKernels: DistributionKernelSources as ScalingLaws
+
+# One kernel summing the log densities of `n` scalar `normal` priors.
+function law_priors_kernel(n)
+    name = Symbol(:law_priors_, n)
+    lps = [Symbol(:lp, i) for i in 1:n]
+    calls = [:($(lps[i]) = ScalingLaws.normal($(Float64(i)), 2.0).logpdf(u[$i])) for i in 1:n]
+    Core.eval(@__MODULE__, :(@kernel $name(u::Vector{Float64}) = begin
+        $(calls...)
+        total = +($(lps...))
+        return total
+    end))
+    Base.invokelatest(getglobal, @__MODULE__, name)
+end
+
+@testset "one want over many guarded law calls" begin
+    # Each `normal(...).logpdf` call checks its arguments through private
+    # call boundaries and has more than one route to its density. The
+    # boundaries' synthesized reverse edges closed cycles of cost 0, the one
+    # want reads every prior through recipes no other recipe can replace, and
+    # each check scanned the whole selection: doubling the calls from 3 to 6
+    # allocated 92 times as much, and twelve calls took seconds
+    # (snag cpp-entry-emit-t-818b3d71). Each prior is now searched alone.
+    function measure(n; run = false)
+        spec = law_priors_kernel(n)
+        @test plan(spec; want = :total).cost == 8n + 1
+        if run
+            u = collect(0.5:0.5:(0.5n))
+            reference = sum(-0.5 * log(2π) - log(2.0) - 0.5 * ((u[i] - i) / 2.0)^2 for i in 1:n)
+            @test Base.invokelatest(prepare(spec), u) ≈ reference
+        end
+        @allocated plan(spec; want = :total)
+    end
+    small = measure(3; run = true)
+    linear = measure(6; run = true) < 3 * small
+    @test linear
+    # Only a linear search reaches these sizes in time.
+    linear && @test measure(48) < 8 * measure(12)
+end
