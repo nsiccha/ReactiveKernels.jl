@@ -14,6 +14,9 @@ int64_t counter(int64_t n);
 int64_t const_edge(int64_t n);
 int64_t inline_compare(int64_t n);
 double aggregate(int64_t n, const void *p, const double *q);
+double vector_update(int64_t n);
+double struct_update(int64_t n, const double *p);
+double insert_clobber(int64_t n);
 
 struct pair {
   int64_t first;
@@ -115,6 +118,36 @@ int main(void) {
       fprintf(stderr, "aggregate(%lld): got %.17g, expected %.17g\n",
               (long long)n, got, want);
       ++failures;
+    }
+  }
+  {
+    static const double d = 0.25;
+    for (n = 0; n <= 4; ++n) {
+      int64_t k = n < 1 ? 1 : n;
+      double got_v = vector_update(n);
+      double want_v = 3.5 + 1.5 * (double)k;
+      printf("vector_update(%lld) = %.17g\n", (long long)n, got_v);
+      if (got_v != want_v) {
+        fprintf(stderr, "vector_update(%lld): got %.17g, expected %.17g\n",
+                (long long)n, got_v, want_v);
+        ++failures;
+      }
+      double got_s = struct_update(n, &d);
+      double want_s = 10.75 + 2.0 * (double)k;
+      printf("struct_update(%lld) = %.17g\n", (long long)n, got_s);
+      if (got_s != want_s) {
+        fprintf(stderr, "struct_update(%lld): got %.17g, expected %.17g\n",
+                (long long)n, got_s, want_s);
+        ++failures;
+      }
+      double got_c = insert_clobber(n);
+      double want_c = (k == 1 ? 104.0 : 201.0) + (double)(7 + k);
+      printf("insert_clobber(%lld) = %.17g\n", (long long)n, got_c);
+      if (got_c != want_c) {
+        fprintf(stderr, "insert_clobber(%lld): got %.17g, expected %.17g\n",
+                (long long)n, got_c, want_c);
+        ++failures;
+      }
     }
   }
   return failures != 0;

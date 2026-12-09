@@ -1,8 +1,8 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index db117ca..e08d08b 100644
+index b85911f..3842317 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
-@@ -1715,7 +1715,16 @@ void CWriter::printConstantWithCast(Constant *CPV, unsigned Opcode) {
+@@ -1696,7 +1696,16 @@ void CWriter::printConstantWithCast(Constant *CPV, unsigned Opcode) {
      printConstant(CPV, ContextCasted);
  }
  
@@ -20,7 +20,7 @@ index db117ca..e08d08b 100644
  
    // An insertvalue that updates its chain's variable in place is named by it.
    if (const Instruction *I = dyn_cast<Instruction>(Operand)) {
-@@ -3917,6 +3926,346 @@ bool CWriter::updatesAggregateInPlace(const Instruction &I) const {
+@@ -3841,6 +3850,387 @@ bool CWriter::updatesAggregateInPlace(const Instruction &I) const {
    return AggregateStorage.count(&I);
  }
  
@@ -97,6 +97,39 @@ index db117ca..e08d08b 100644
 +         !AggregateStorageRoots.count(&I);
 +}
 +
++bool CWriter::sharesPHIVariable(const Value *A, const Value *B) const {
++  auto CA = PHIClass.find(A);
++  if (CA == PHIClass.end())
++    return false;
++  auto CB = PHIClass.find(B);
++  return CB != PHIClass.end() && CA->second == CB->second;
++}
++
++// updatesCoalescedInPlace - Whether an insertelement or insertvalue shares its
++// C variable with its vector or aggregate operand (coalescePHIs): the variable
++// already holds that operand, so the initial whole-value copy would be a
++// self-assignment and is omitted.
++bool CWriter::updatesCoalescedInPlace(const Instruction &I) const {
++  if (const auto *IEI = dyn_cast<InsertElementInst>(&I))
++    return sharesPHIVariable(IEI, IEI->getOperand(0));
++  if (const auto *IVI = dyn_cast<InsertValueInst>(&I))
++    return sharesPHIVariable(IVI, IVI->getAggregateOperand());
++  return false;
++}
++
++// isCoalescedNoOp - Whether an instruction emits nothing once its result and
++// operand share a C variable: a zero-index getelementptr, or an insertvalue
++// whose inserted field has an empty type.
++bool CWriter::isCoalescedNoOp(const Instruction &I) const {
++  if (const auto *GEP = dyn_cast<GetElementPtrInst>(&I))
++    return GEP->getNumIndices() == 0 &&
++           sharesPHIVariable(GEP, GEP->getPointerOperand());
++  if (const auto *IVI = dyn_cast<InsertValueInst>(&I))
++    return updatesCoalescedInPlace(*IVI) &&
++           isEmptyType(IVI->getInsertedValueOperand()->getType());
++  return false;
++}
++
 +// Out-of-SSA translation with coalescing (Boissinot et al., "Revisiting
 +// Out-of-SSA Translation for Correctness, Code Quality, and Efficiency", CGO
 +// 2009). A phi whose defined incoming values are all instructions shares one C
@@ -133,6 +166,10 @@ index db117ca..e08d08b 100644
 +    SparseBitVector<> In, Out;
 +    // The statements that read the value, other than phi copies.
 +    SmallVector<const Instruction *, 4> Readers;
++    // Two-statement insertelement / insertvalue instructions that write their
++    // destination from a different operand before reading this value in their
++    // element or field update: they cannot share their variable with it.
++    SmallVector<const Instruction *, 4> MutateReaders;
 +  };
 +  DenseMap<const Instruction *, LiveBlocks> Liveness;
 +  auto liveBlocks = [&](const Instruction *V) -> const LiveBlocks & {
@@ -161,6 +198,10 @@ index db117ca..e08d08b 100644
 +          Read.push_back(User);
 +        } else {
 +          L.Readers.push_back(User);
++          if ((isa<InsertElementInst>(User) || isa<InsertValueInst>(User)) &&
++              U.getOperandNo() != 0 && User->getOperand(0) != V &&
++              !is_contained(L.MutateReaders, User))
++            L.MutateReaders.push_back(User);
 +          liveIn(User->getParent());
 +        }
 +      }
@@ -186,7 +227,7 @@ index db117ca..e08d08b 100644
 +    for (const Instruction *Reader : L.Readers)
 +      if (Reader->getParent() == BB && B->comesBefore(Reader))
 +        return true;
-+    return false;
++    return is_contained(L.MutateReaders, B);
 +  };
 +  auto definedBefore = [&](const Instruction *A, const Instruction *B) {
 +    if (A->getParent() != B->getParent())
@@ -367,7 +408,7 @@ index db117ca..e08d08b 100644
  bool CWriter::canDeclareLocalLate(Instruction &I) {
    if (!DeclareLocalsLate) {
      return false;
-@@ -3994,8 +4343,9 @@ void CWriter::printFunction(Function &F) {
+@@ -3918,8 +4308,9 @@ void CWriter::printFunction(Function &F) {
      }
    }
  
@@ -379,7 +420,7 @@ index db117ca..e08d08b 100644
    SmallVector<std::string, 8> IndeterminateLocals;
  
    // If this is a struct return function, handle the result with magic.
-@@ -4013,6 +4363,8 @@ void CWriter::printFunction(Function &F) {
+@@ -3937,6 +4328,8 @@ void CWriter::printFunction(Function &F) {
    bool PrintedVar = false;
  
    assignAggregateStorage(F);
@@ -388,7 +429,7 @@ index db117ca..e08d08b 100644
  
    // print local variable information for the function
    for (inst_iterator I = inst_begin(&F), E = inst_end(&F); I != E; ++I) {
-@@ -4036,7 +4388,11 @@ void CWriter::printFunction(Function &F) {
+@@ -3960,7 +4353,11 @@ void CWriter::printFunction(Function &F) {
        PrintedVar = true;
      } else if (!isEmptyType(I->getType()) && !isInlinableInst(*I) &&
                 !updatesAggregateInPlace(*I)) {
@@ -401,7 +442,7 @@ index db117ca..e08d08b 100644
          Out << "  ";
          printTypeName(Out, I->getType(), false) << ' ' << GetValueName(&*I);
          // The result of a call that nothing reads is still assigned to its
-@@ -4046,13 +4402,22 @@ void CWriter::printFunction(Function &F) {
+@@ -3970,13 +4367,22 @@ void CWriter::printFunction(Function &F) {
            headerUseAttributeList();
            Out << " __ATTRIBUTELIST__((unused))";
          }
@@ -426,7 +467,7 @@ index db117ca..e08d08b 100644
          // An undefined incoming value (undef or poison) assigns nothing on
          // its edge (printPHICopiesForSuccessor), so the temporary is read
          // before it is set on that path. Initializing it with itself is the
-@@ -4062,7 +4427,7 @@ void CWriter::printFunction(Function &F) {
+@@ -3986,7 +4392,7 @@ void CWriter::printFunction(Function &F) {
          // taken below, makes reading it indeterminate, not undefined, in ISO
          // C (C11 6.3.2.1p2).
          if (phiHasUndefinedIncoming(cast<PHINode>(*I))) {
@@ -435,18 +476,34 @@ index db117ca..e08d08b 100644
            Out << " = " << Temporary;
            IndeterminateLocals.push_back(Temporary);
          }
-@@ -4159,6 +4524,10 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
+@@ -4083,6 +4489,13 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
            << "\n";
        LastAnnotatedSourceLine = Loc->getLine();
      }
-+    // A coalesced phi's variable already holds its value (coalescePHIs).
++    // A coalesced phi's variable already holds its value (coalescePHIs), as
++    // does an instruction that only repeats a value sharing its variable.
 +    if (PHINode *PN = dyn_cast<PHINode>(&*II))
 +      if (CoalescedPHIs.count(PN))
 +        continue;
++    if (isCoalescedNoOp(*II))
++      continue;
      if (FreezeInst *FI = dyn_cast<FreezeInst>(&*II)) {
        // freeze is a statement sequence that prints its own destination.
        visitFreezeInst(*FI);
-@@ -4316,15 +4685,32 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
+@@ -4094,9 +4507,9 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
+         if (canDeclareLocalLate(*II)) {
+           printTypeName(Out, II->getType(), false) << ' ';
+         }
+-        // An insertvalue updating its chain's variable in place prints that
+-        // variable itself (visitInsertValueInst).
+-        if (!updatesAggregateInPlace(*II))
++        // An insertvalue or insertelement updating its variable in place
++        // prints that variable itself.
++        if (!updatesAggregateInPlace(*II) && !updatesCoalescedInPlace(*II))
+           Out << GetValueName(&*II) << " = ";
+       }
+       writeInstComputationInline(*II);
+@@ -4226,15 +4639,32 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
                                           unsigned Indent) {
    for (BasicBlock::iterator I = Successor->begin(); isa<PHINode>(I); ++I) {
      PHINode *PN = cast<PHINode>(I);
@@ -480,7 +537,7 @@ index db117ca..e08d08b 100644
  }
  
  // writeBranchCondition - The condition of an if statement. An inlined
-@@ -4393,8 +4779,14 @@ void CWriter::visitBranchInst(BranchInst &I) {
+@@ -4303,8 +4733,14 @@ void CWriter::visitBranchInst(BranchInst &I) {
  void CWriter::visitPHINode(PHINode &I) {
    CurInstr = &I;
  
@@ -497,8 +554,47 @@ index db117ca..e08d08b 100644
  }
  
  void CWriter::visitUnaryOperator(UnaryOperator &I) {
+@@ -6022,15 +6458,21 @@ void CWriter::visitVAArgInst(VAArgInst &I) {
+ void CWriter::visitInsertElementInst(InsertElementInst &I) {
+   CurInstr = &I;
+ 
+-  // Start by copying the entire aggregate value into the result variable.
+-  writeOperand(I.getOperand(0));
+   Type *EltTy = I.getType()->getElementType();
+   cwriter_assert(I.getOperand(1)->getType() == EltTy);
+-  if (isEmptyType(EltTy))
+-    return;
++  if (updatesCoalescedInPlace(I)) {
++    // The coalesced variable already holds the vector operand: update it.
++    if (isEmptyType(EltTy))
++      return;
++  } else {
++    // Start by copying the entire aggregate value into the result variable.
++    writeOperand(I.getOperand(0));
++    if (isEmptyType(EltTy))
++      return;
+ 
+-  // Then do the insert to update the field.
+-  Out << ";\n  ";
++    // Then do the insert to update the field.
++    Out << ";\n  ";
++  }
+   Out << GetValueName(&I) << ".vector[";
+   writeOperand(I.getOperand(2));
+   Out << "] = ";
+@@ -6208,8 +6650,8 @@ void CWriter::visitInsertValueInst(InsertValueInst &IVI) {
+   CurInstr = &IVI;
+ 
+   Type *EltTy = IVI.getOperand(1)->getType();
+-  if (updatesAggregateInPlace(IVI)) {
+-    // The chain's variable already holds the aggregate operand: update it.
++  if (updatesAggregateInPlace(IVI) || updatesCoalescedInPlace(IVI)) {
++    // The variable already holds the aggregate operand: update it.
+     if (isEmptyType(EltTy))
+       return;
+   } else {
 diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
-index 52fb623..5c51fa1 100644
+index 31b319a..b71a1bf 100644
 --- a/lib/Target/CBackend/CBackend.h
 +++ b/lib/Target/CBackend/CBackend.h
 @@ -5,6 +5,7 @@
@@ -540,7 +636,7 @@ index 52fb623..5c51fa1 100644
    /// UnnamedStructIDs - This contains a unique ID for each struct that is
    /// either anonymous or has no name.
    IDMap<StructType *> UnnamedStructIDs;
-@@ -361,6 +379,10 @@ private:
+@@ -355,6 +373,13 @@ private:
    bool isGotoCodeNecessary(BasicBlock *From, BasicBlock *To);
    bool canDeclareLocalLate(Instruction &I);
    void assignAggregateStorage(Function &F);
@@ -548,10 +644,13 @@ index 52fb623..5c51fa1 100644
 +  void coalescePHIs(Function &F);
 +  bool canShareVariable(const Instruction &I);
 +  bool canReadAtBlockStart(Value *V, const BasicBlock &BB);
++  bool sharesPHIVariable(const Value *A, const Value *B) const;
++  bool updatesCoalescedInPlace(const Instruction &I) const;
++  bool isCoalescedNoOp(const Instruction &I) const;
    bool updatesAggregateInPlace(const Instruction &I) const;
    void printPHICopiesForSuccessor(BasicBlock *CurBlock, BasicBlock *Successor,
                                    unsigned Indent);
-@@ -370,7 +392,7 @@ private:
+@@ -364,7 +389,7 @@ private:
                            gep_type_iterator E,
                            std::optional<Type *> SourceType = std::nullopt);
  

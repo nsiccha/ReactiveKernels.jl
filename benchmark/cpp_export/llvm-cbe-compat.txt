@@ -813,6 +813,72 @@ other nine, 2727015a...f8e5 as above):
   patches after the compat patch and gives the same tree both ways (512
   subsets), and llvm-cbe-phi-coalescing.patch applies cleanly on top. Not
   run: Apple clang on macOS itself, MSVC cl.exe, and R CMD check.
+- Dead phi cycles and coalesced in-place updates (snag
+  llvm-cbe-phi-coa-f3a632dc): EpiNow2's two-program export with dogfood
+  9423ee9f (rkppl 0131568fe, optimized.ll SHA-256 bfde7474...41aa) through
+  the twelve-patch exporter at RK c4900cd5c (which carried both
+  9e7c7c715's extended warnings patch and the phi-coalescing patch; C
+  SHA-256 aa787d86...3c6f, 17,207,600 bytes) cleared all six warnings of
+  vendored-c-unuse-959f4960 but left two new classes under -std=gnu11 -fPIC
+  -Wall -pedantic (at -O2 and -O0):
+  1. Four -Wunused-but-set-variable warnings (GCC 15.2 and Clang 21), on
+     llvm_cbe__21_manual_lcssa4539_cache_start_2e_0 and
+     llvm_cbe__21_manual_lcssa4539_cache_buffer_2e_0 in both reverse passes.
+     Their cyclic multi-use phi webs fed only a GEP and load read by an
+     erased llvm.assume; acyclic RecursivelyDeleteTriviallyDeadInstructions
+     stopped at the cycle, and phi coalescing merged each web into one
+     variable set by its incoming loads and read nowhere.
+     llvm-cbe-warnings.patch now replaces that acyclic deletion in
+     lowerIntrinsics with mark-and-sweep over wouldInstructionBeTriviallyDead
+     (marking every side-effecting instruction and terminator, tracing
+     operands backward, then dropping references and erasing unmarked
+     instructions), erasing dead phi cycles and the loads feeding only them.
+  2. Two Clang -Wself-assign warnings (_40510 = _40510; and _52037 =
+     _52037;), each emitted by visitInsertElementInst when phi coalescing
+     mapped an insertelement and its vector operand to the same C variable.
+     llvm-cbe-phi-coalescing.patch now omits the initial whole-value copy
+     when insertelement or insertvalue shares its C variable with its base
+     operand, skips no-op coalesced zero-index getelementptr and empty-field
+     insertvalue statements, and adds two-statement insert interference in
+     coalescePHIs so a value read in the element/field/index operand of an
+     insertelement or insertvalue with a different base operand cannot share
+     the insert's variable (which previously overwrote the variable with the
+     base operand before the element/field update read it).
+  Controls on the baseline twelve-patch exporter (built from RK c4900cd5c,
+  reproducing reported kernel.c byte-for-byte after the 30-line notice,
+  body SHA-256 e2b6b712...34d5): cbe_warnings.ll's assumed_phi_cycle draws
+  2 -Wunused-but-set-variable warnings on GCC 15.2 and Clang 21;
+  cbe_phi_coalescing.ll's vector_update and struct_update draw 4
+  -Wself-assign warnings on Clang 21; and insert_clobber returns wrong
+  values (301 instead of 112/210/211/212).
+  With both updated patches on top of RK 661fc7394 (twelve-patch exporter
+  SHA-256 742b2c7b...d4cb; without int-widths 4a23488b...ce09; without
+  phi-coalescing 6878c670...6ec1):
+  - check_cbe_compat.sh passes with 119 PASS lines on both twelve-patch and
+    no-int-widths builds, verifying that assumed_phi_cycle emits neither
+    dead phi variable, that all cross-target Darwin/Windows/aarch64 checks
+    still pass, and that vector_update/struct_update/insert_clobber compile
+    warning-free and match LLVM's reference (also with
+    -cbe-declare-locals-late). Without llvm-cbe-phi-coalescing.patch it
+    passes every earlier section (107 PASS lines, assumed_phi_cycle and
+    cross-target warnings included) and fails only the phi section.
+  - check_cbe_int_widths.sh passes (1,817 functions equal LLVM's reference,
+    no sanitizer report).
+  - Patch commutation: llvm-cbe-warnings.patch applies before and after
+    every subset of the 9 other post-compat patches giving the same tree
+    (512 subsets); llvm-cbe-phi-coalescing.patch applies before and after
+    every subset of the 7 other post-(compat+freeze+aggregate+warnings)
+    patches giving the same tree (128 subsets).
+  - EpiNow2 optimized.ll (bfde7474...41aa): fixed kernel.c (17,198,842 B,
+    SHA-256 2ebb24cc...3f3b; body 17,197,342 B, ab2843e8...7a24) removes the
+    166 dead-phi-web and self-assignment lines (83 per reverse pass) plus
+    4967abd58's <stdlib.h> header change, with 0 warnings under -std=gnu11
+    -fPIC -Wall -pedantic at both -O2 and -O0 on GCC 15.2, Clang 21 and
+    Clang 22 (GCC prints only its pre-existing ABI note on llvm_fmul_f64x4;
+    on the pre-4967abd58 baseline, -Wall -Wextra -pedantic also reported
+    only the 30 pre-existing -Wunused-parameter warnings). The -O2 .text
+    sections are byte-for-byte identical to reported kernel.c for both
+    GCC 15.2 (1,124,983 B) and Clang 21 (1,388,282 B).
 
 phis (llvm-cbe-phi-coalescing.patch; it calls functions of the freeze,
 aggregate-chain and warnings patches, so it applies after them and the compat
