@@ -42,6 +42,16 @@ const STUDENT = quote
         y[i] .~ StudentT.(nu, loc, 1.0)
     end
 end
+# Student-t whose degrees of freedom are each subject's own number.
+const ROW_DF_STUDENT = quote
+    a ~ Normal(0, 1)
+    nu ~ Gamma(2, 5)
+    mu[1:N] .~ Normal.(0, 1)
+    @plate for i in eachindex(g)
+        loc = a .* x[i] .+ mu[i]
+        y[i] .~ StudentT.(nu * w[i], loc, 1.0)
+    end
+end
 # Normal with a scalar scale over the response's own indices.
 const SHARED_SCALE = quote
     a ~ Normal(0, 1)
@@ -149,8 +159,8 @@ end
 
 bound(ast, data) = bind_data(lower_rkppl(ast, data; conditioned = (:y,)), data)
 
-function check_against_native(ast, helper)
-    for data in DATASETS
+function check_against_native(ast, helper; datasets = DATASETS)
+    for data in datasets
         plan = bound(ast, data)
         built = build_kernel(plan)
         src = jax_source(built, plan; plate_layout = :padded)
@@ -173,10 +183,21 @@ end
 @testset "a scalar parameter and dtype checks keep the padded row sum" begin
     check_against_native(STUDENT, "_rk_padded_row_sums")
     check_against_native(SHARED_SCALE, "_rk_padded_row_sums")
-    # `nu` reaches each entry from its row's value.
+    # `nu` is one number every subject shares. The row sum takes it whole,
+    # not one copy per row, so Student t's normalizer of `nu` runs once per
+    # call rather than once per entry.
     src = jax_source(build_kernel(bound(STUDENT, ROWS)), bound(STUDENT, ROWS);
                      plate_layout = :padded)
-    @test occursin("\"row\"", src.text)
+    call = only(l for l in split(src.text, '\n') if occursin(" = _rk_padded_row_sums(", l))
+    @test occursin("\"shared\"", call)
+    @test !occursin("\"row\"", call)
+    @test occursin("_rk_scalar_demand(", src.text)
+    # A subject's own number reaches each of its entries from its row's value.
+    rows = [merge(data, (; w = 1.0 .+ 0.25 .* eachindex(data.g))) for data in DATASETS]
+    check_against_native(ROW_DF_STUDENT, "_rk_padded_row_sums"; datasets = rows)
+    row_plan = bound(ROW_DF_STUDENT, first(rows))
+    row_src = jax_source(build_kernel(row_plan), row_plan; plate_layout = :padded)
+    @test occursin("\"row\"", row_src.text)
 end
 
 @testset "a censored term over gathered data rows keeps its lanes" begin
