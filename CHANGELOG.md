@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.612
+
+`jax_source` translates a kernel whose loop is embedded in another kernel's
+loop when the inner kernel calls a prepared child: a law's endpoint whose
+lazy arm calls a sibling endpoint, or a child of two outputs, or holding a
+plate, called under a lazy arm. The embedded operation is translated from its
+generated body, which holds execution copies of the objects it embeds, and the
+copy of a prepared kernel keeps no plan. Each copy is now replaced by the
+object the operation's retained recipe source embeds, as `cpp_source` has done
+since 0.1.468. Before, `jax_source` refused with `JAXEmissionError` ("a
+prepared kernel of 0 inputs called with 2"). This is PreWarmupHMC's first-step
+search over a chart's frame density, a resolved ReactiveKernelMethods method
+whose model density is called under a lazy arm. One level deeper, such a body
+spells a range with its callee qualified, `1:Base.length(x)`; that is now read
+as a range too, where it was refused ("the loop range ... has no JAX
+translation"). Where no recipe source reaches a copy (a source record a
+derivative rule's primal cut calls without its operation), the refusal names
+the kernel by its outputs, instead of as a prepared kernel of 0 inputs
+(`test/test_jax_nested_source_ops.jl`).
+
 ## 0.1.611
 
 `jax_source` translates anonymous functions (`i -> ...`, `(i,) -> ...`,
