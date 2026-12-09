@@ -6541,7 +6541,7 @@ function _jax_stable_rewrite(ctx::_JaxContext, p::Plan, view, operands, inputs; 
     for (name, v) in zip(view.names, operands)
         # A parameter the source assigns again has no single definition.
         name in view.assigned && continue
-        d = _jax_stable_definition(ctx, p, v, length(definitions) + 1; lazy = true)
+        d = _jax_stable_definition(ctx, p, v, length(definitions) + 1)
         d === nothing && continue
         definitions[name] = d[1]
         append!(params, d[2])
@@ -6570,7 +6570,7 @@ end
 # it binds itself (a local callable) stays as written: no rule may read such a
 # name as the function the module binds it to. So does what the rules never
 # read (a closure, a quoted expression). The view itself keeps the source's
-# syntax, which other translations match (`_jax_grouped_rowdot`).
+# syntax.
 const _JAX_STABLE_OPAQUE = (_RW_OPAQUE..., _RW_CLOSURES..., :macrocall)
 function _jax_stable_lazy(view)
     lazy = _kernel_native_broadcasts(view.expr; opaque = _JAX_STABLE_OPAQUE)
@@ -6704,14 +6704,14 @@ end
 # their values; else `nothing`. A source operation's lazy branch or split is no
 # definition. An input of a nested plan (an arm's, a cell's unmapped argument)
 # is the enclosing plan's value it is linked to, whose operands the nested
-# Python function reads as a closure. `lazy`: its dotted calls as the rules
-# read them (`_jax_stable_lazy`), for the rewrite.
-function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int; lazy::Bool = false)
+# Python function reads as a closure. Its dotted calls are spelled as the
+# rules read them (`_jax_stable_lazy`).
+function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int)
     r = get(p.producer, canon_id(p.graph, v.id), nothing)
     if r === nothing
         link = _jax_link(ctx, p.graph, v)
         return link === nothing ? nothing :
-            _jax_stable_definition(ctx, link[1], link[2], k; lazy)
+            _jax_stable_definition(ctx, link[1], link[2], k)
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
     r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
@@ -6719,7 +6719,7 @@ function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int; laz
     # defined as that value is.
     r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
         length(r.inputs) == 1 && _recipe_source_names(r) == [r.source] &&
-        return _jax_stable_definition(ctx, p, only(r.inputs), k; lazy)
+        return _jax_stable_definition(ctx, p, only(r.inputs), k)
     view = _jax_stable_view(r)
     view === nothing && return nothing
     values = _PyVal[]
@@ -6729,8 +6729,7 @@ function _jax_stable_definition(ctx::_JaxContext, p::Plan, v::Value, k::Int; laz
         push!(values, val)
     end
     fresh = Symbol[Symbol("#stable_definition#", k, "#", i) for i in eachindex(view.names)]
-    expr = lazy ? _jax_stable_lazy(view) : view.expr
-    _rw_substitute(expr, Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
+    _rw_substitute(_jax_stable_lazy(view), Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
 end
 
 # `ex` with each called name (`f(x)`, `f.(x)`) that `bound` does not bind
@@ -10033,8 +10032,11 @@ function _jax_define!(ctx::_JaxContext, g::Graph, v::Value, val::_PyVal; bind::B
     val
 end
 
-# Emit every recipe of plan `p` into the current scope.
+# Emit every recipe of plan `p` into the current scope. Device code lowers a
+# gathered row sum as the one operation the plan rewrite makes of it
+# (`_gathered_sum_plan`); `prepare_data`'s host code keeps the statements.
 function _jax_plan!(ctx::_JaxContext, p::Plan)
+    ctx.host === nothing && (p = _gathered_sum_plan(p))
     pending = collect(p.checks)
     function run_checks!()
         for c in copy(pending)
@@ -10224,10 +10226,6 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourc
     end
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
-    # Row products with table rows gathered by a prepared index read each
-    # table row once per group of rows (`jax_grouped_rowdot.jl`).
-    grouped = _jax_grouped_rowdot(ctx, p, recipe, inputs)
-    grouped === nothing || return _jax_split_outputs(ctx, recipe, grouped)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)
     # A recipe's whole source is bound to its one output's name.
     target = length(recipe.outputs) == 1 ? (out = only(recipe.outputs);
@@ -12506,6 +12504,11 @@ function _jax_functions!(mod, bodies, functions, plans, types;
         checks = unique(InputCheck[c for (_, (q, _)) in group for c in q.checks])
         p = Plan(g, first_plan.have, all_wants, Recipe[recipes[r] for r in order],
                  producer, 0.0, Recipe[], checks)
+        # Its gathered row sums are one operation each, as `_jax_plan!`'s are;
+        # the entries keep their checks. A fused recipe keeps its reader's id,
+        # so the entries' selections still name it.
+        fused = _gathered_sum_plan(p)
+        fused === p || (p = Plan(g, p.have, p.want, fused.recipes, fused.producer, 0.0, Recipe[], checks))
         labels = [fname for (fname, _) in group]
         selections = Dict(fname => Set(r.id for r in q.recipes) for (fname, (q, _)) in group)
         demand = Dict(r.id => [fname for fname in labels if r.id in selections[fname]]

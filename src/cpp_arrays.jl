@@ -146,6 +146,74 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
 end
 
+# A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
+# `index`: `Flatten(sum(a .* table[index, :]; dims=2))`, the operands in their
+# authored order. The plan rewrite (`_lane_fuse_gathered_sums`) recognizes the
+# expression for every target; this is its C++ lowering, one runtime loop over
+# the result's rows whose inner loop reads row `index[i]` of `table` in place,
+# so nothing rows × columns is allocated. As the literal operations do, it
+# first checks every entry of `index` against the table's rows (the bounds
+# error, status 3, also when there are no columns), then broadcasts `a`
+# against the gathered rows: equal extents, or an extent of 1, which repeats
+# (a `DimensionMismatch`, status 1, otherwise). Each row adds its products in
+# column order from zero, as the native loop and Base's `sum(P; dims=2)` do,
+# so a result of two or more rows has the native values bit for bit; Base may
+# reassociate a one-row sum. Operands of `Float32` and `Float64`, the native
+# loop's, translate; integers, whose products wrap in Julia, do not yet.
+function _cpp_call(ctx, ::_GatheredRowSum{First,Flatten}, args) where {First,Flatten}
+    a, table, index = (_cpp_value(ctx, x) for x in args)
+    float(T) = T isa Type && T <: AbstractMatrix && eltype(T) in (Float32, Float64)
+    float(a.T) && float(table.T) || _cpp_error(ctx, "a row sum of ", a.T, " and rows of ", table.T,
+        " gathered at an index is not translated yet; Float32 and Float64 matrices are")
+    _cpp_is_gather_index(index) || _cpp_error(ctx, "a row sum of rows gathered at a ", index.T,
+        " is not translated yet; a vector of integer positions is")
+    E = promote_type(eltype(a.T), eltype(table.T))
+    type = _cpp_array_element(ctx, E)
+    push!(ctx.features, :matrix)
+    A, W, K = (_cpp_name!(ctx, name) for name in (:row_sum_operand, :row_sum_table, :row_sum_index))
+    _cpp_line!(ctx, "auto&& $A = $(a.code);")
+    _cpp_line!(ctx, "auto&& $W = $(table.code);")
+    _cpp_line!(ctx, "auto&& $K = $(index.code);")
+    child = _cpp_subcontext(ctx)
+    n, k, m, rows, kw = (_cpp_name!(ctx, name) for name in (:row_sum_rows, :row_sum_columns,
+        :row_sum_gathered, :row_sum_table_rows, :row_sum_table_columns))
+    _cpp_line!(child, "const int64_t $n = rk_cpp::size($A, int64_t(1));")
+    _cpp_line!(child, "const int64_t $k = rk_cpp::size($A, int64_t(2));")
+    _cpp_line!(child, "const int64_t $m = rk_cpp::length($K);")
+    _cpp_line!(child, "const int64_t $rows = rk_cpp::size($W, int64_t(1));")
+    _cpp_line!(child, "const int64_t $kw = rk_cpp::size($W, int64_t(2));")
+    # `table[index, :]` checks every entry before anything is read.
+    i, entry = _cpp_name!(ctx, :row_sum_position), _cpp_name!(ctx, :row_sum_entry)
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= $m; ++$i) {")
+    _cpp_line!(child, "  const int64_t $entry = static_cast<int64_t>(rk_cpp::at($K, $i));")
+    _cpp_guard!(child, "$entry < 1 || $entry > $rows", 3, "std::out_of_range(\"RK gathered row index\")")
+    _cpp_line!(child, "}")
+    _cpp_guard!(child, "($n != $m && $n != 1 && $m != 1) || ($k != $kw && $k != 1 && $kw != 1)", 1,
+                "std::invalid_argument(\"RK gathered row sum dimensions\")")
+    R, C = _cpp_name!(ctx, :row_sum_length), _cpp_name!(ctx, :row_sum_width)
+    _cpp_line!(child, "const int64_t $R = $n == 1 ? $m : $n;")
+    _cpp_line!(child, "const int64_t $C = $k == 1 ? $kw : $k;")
+    out = _cpp_name!(ctx, :row_sum)
+    matrix = Flatten === identity
+    _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix<$type>($R, int64_t(1), $type{})" :
+                                                         "filled<$type>($R, $type{})") * ";")
+    r, j, total, row = (_cpp_name!(ctx, name) for name in
+                        (:row_sum_row, :row_sum_column, :row_sum_total, :row_sum_table_row))
+    _cpp_line!(child, "for (int64_t $r = 1; $r <= $R; ++$r) {")
+    _cpp_line!(child, "  const int64_t $row = static_cast<int64_t>(rk_cpp::at($K, $m == 1 ? int64_t(1) : $r));")
+    _cpp_line!(child, "  $type $total = $type{};")
+    _cpp_line!(child, "  for (int64_t $j = 1; $j <= $C; ++$j) {")
+    x = "rk_cpp::at($A, $n == 1 ? int64_t(1) : $r, $k == 1 ? int64_t(1) : $j)"
+    w = "rk_cpp::at($W, $row, $kw == 1 ? int64_t(1) : $j)"
+    _cpp_line!(child, "    $total += " * (First ? "$w * $x" : "$x * $w") * ";")
+    _cpp_line!(child, "  }")
+    _cpp_store!(child, out, matrix ? "$r, int64_t(1)" : r, total)
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    S = matrix ? Matrix{E} : Vector{E}
+    _CppValue(_cpp_wrap(ctx, child.lines, S), S, true)
+end
+
 # `vcat(a, b, …)` of numerical scalars and vectors (unit ranges included), the
 # call form, `[a; b]`, and the native body's `_native_vcat`, as Julia's `vcat`
 # gives it: a fresh vector of the operands' summed length holding each

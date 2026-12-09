@@ -32,8 +32,8 @@ dotted operators. Matrix inputs need the portable runtime.
 
 ## Slices and comprehensions
 
-Slices, comprehensions, vector literals, views and static type queries are in
-[C++ arrays](cpp-arrays.md).
+Slices, comprehensions, vector literals, views, static type queries and the
+row sum of gathered table rows are in [C++ arrays](cpp-arrays.md).
 
 ## Input checks
 

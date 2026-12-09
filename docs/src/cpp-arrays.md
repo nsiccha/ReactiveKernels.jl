@@ -71,6 +71,27 @@ read-only: writing through one raises `CppEmissionError`. A position outside
 `v` is the bounds error (status 3, or `std::out_of_range`); an empty range
 reads nothing. Matrix views and Boolean masks raise `CppEmissionError`.
 
+## Rows read at an index
+
+A row-wise product of a matrix with rows of a table read at an index,
+`vec(sum(A .* table[k, :]; dims=2))`, `sum(table[k, :] .* A; dims=2)` or
+`dropdims(…; dims=2)`, the product on a line of its own or not, is one runtime
+loop over the rows (0.1.610 and later), the operation the plan rewrite makes of
+it for every target ([native programs](nonallocating.md#Rows-read-at-an-index)).
+Each row reads its table row in place and adds its products in column order
+from zero, as the native loop does, so nothing rows × columns is allocated and
+a result of two or more rows has the native values bit for bit. Every entry of
+`k` is checked against the table's rows first, also when there are no
+columns (the bounds error, status 3, or `std::out_of_range`); then `A`
+broadcasts against the gathered rows, an extent of 1 repeating, and other
+extents that differ are a `DimensionMismatch` (status 1, or
+`std::invalid_argument`). `A` and `table` are `Float32` or `Float64`
+matrices, so the portable runtime translates it, and `k` a vector of integer
+positions. Ordinary reverse through the loop (static Enzyme) adds each row's
+cotangent into the table row it read. Integer matrices, whose products wrap
+in Julia, raise `CppEmissionError`, as does gathering `table[k, :]` on its
+own, which a sum whose gathered rows another value reads needs.
+
 ## Plates over tuples
 
 A plate runs over its vectors and, as Julia's broadcast does, over a tuple of

@@ -429,7 +429,8 @@ end
 # parameters.
 function _cpp_plan_function_call(ctx, p, args)
     length(args) == length(p.have) || return nothing
-    reads = get!(() -> _cpp_plan_reads(p), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
+    # The reads of the plan `_cpp_plan_body!` lowers.
+    reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
     signature = Any[]
     for (v, a) in zip(p.have, args)
         a isa _CppValue && _cpp_parameter_type(ctx, a) !== nothing || return nothing
@@ -2473,7 +2474,11 @@ function _cpp_input_check(ctx, f, args)
     nothing
 end
 
+# Every plan lowers its gathered row sums as one operation each
+# (`_gathered_sum_plan`, lane_sources.jl), a loop that reads the table's rows
+# in place (`_cpp_call` of a `_GatheredRowSum`, cpp_arrays.jl).
 function _cpp_plan_body!(ctx, plan::Plan, values)
+    plan = _gathered_sum_plan(plan)
     pending = copy(plan.checks)
     function check_ready!()
         for check in copy(pending)

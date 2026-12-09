@@ -94,6 +94,54 @@ end
     end
 end
 
+# The plan rewrite (`_lane_fuse_gathered_sums`) is the one recognizer: what it
+# fuses is read in blocks, whichever spelling the source uses, also when the
+# gathered rows have another reader, which then reads them as gathered.
+# Rows with a declared type keep the literal gather on every target, since
+# their conversion can change what the sum reads.
+@kernel function jax_grouped_productline(z::Matrix{Float64}, s::Matrix{Float64}, PHI::Matrix{Float64},
+                                         g::Vector{Int}, w::Vector{Float64})
+    scaled = z .* s
+    rows = scaled[g, :]
+    product = PHI .* rows
+    value = dropdims(sum(product; dims=2); dims=2)
+    total = sum(w .* value)
+    return total
+end
+@kernel function jax_grouped_twice(z::Matrix{Float64}, s::Matrix{Float64}, PHI::Matrix{Float64},
+                                   g::Vector{Int}, w::Vector{Float64})
+    scaled = z .* s
+    rows = scaled[g, :]
+    value = vec(sum(PHI .* rows; dims=2))
+    total = sum(w .* value) + sum(rows)
+    return total
+end
+@kernel function jax_grouped_typed(z::Matrix{Float64}, s::Matrix{Float64}, PHI::Matrix{Float64},
+                                   g::Vector{Int}, w::Vector{Float64})
+    scaled = z .* s
+    rows::Matrix{Float64} = scaled[g, :]
+    value = vec(sum(PHI .* rows; dims=2))
+    total = sum(w .* value)
+    return total
+end
+
+@testset "Every spelling the plan rewrite fuses is read in blocks" begin
+    have = (:z, :s, :PHI, :g, :w)
+    c = first(grouped_rowdot_cases())
+    args = (c.z, c.s, c.PHI, c.g, c.w)
+    for (spec, blocked) in ((jax_grouped_productline, true), (jax_grouped_twice, true),
+                            (jax_grouped_typed, false))
+        src = jax_source(spec; have, want = :total, data = have[2:end])
+        @test occursin("_rk_grouped_rowdot(", src.text) == blocked
+        # The second reader still reads the gathered rows.
+        spec === jax_grouped_twice && @test occursin("scaled[g - 1, :]", src.text)
+        rk_jax_available() || continue
+        result = rk_jax_evaluate(src, :kernel, args; grad = true, prepare = :arguments)
+        native = prepare(spec; have, want = :total)
+        @test result.value ≈ native(args...) atol = 1e-12
+    end
+end
+
 @testset "An index that is not prepared data keeps the literal gather" begin
     have = (:z, :s, :PHI, :g, :w)
     src = jax_source(jax_grouped_rowdot; have, want = :total, data = (:s, :PHI, :w))

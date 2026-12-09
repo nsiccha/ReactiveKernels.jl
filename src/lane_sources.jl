@@ -684,11 +684,15 @@ _lane_source_eligible(r::Recipe) = _lane_source_expr(
     r, Any[gensym(:argument) for _ in r.inputs], :recycled; nested = Symbol[]) !== nothing
 
 # A single-use rows = W[index, :], multiplied elementwise by one other array
-# and summed over the second dimension, in a position residual and in the plan
-# of a native program (`_native_lowering_plan`). `Flatten` is what the source
-# applies to the n-by-1 sum: `identity`, `vec` or `dropdims(…; dims=2)`. Keep
-# the operand order for types with their own multiplication or broadcasting
-# methods.
+# and summed over the second dimension. One plan rewrite recognizes it
+# (`_lane_fuse_gathered_sums`), in a position residual and in the plan every
+# target lowers (`_gathered_sum_plan`): a native program reads `W` in place
+# (`_lane_gathered_sum`), `jax_source` reads each group's row once when the
+# index is prepared data (`_jax_recipe`, jax_grouped_rowdot.jl), and
+# `cpp_source` runs one loop over the rows (its `_cpp_call`,
+# cpp_arrays.jl). `Flatten` is what the source applies to the n-by-1 sum:
+# `identity`, `vec` or `dropdims(…; dims=2)`. Keep the operand order for
+# types with their own multiplication or broadcasting methods.
 struct _GatheredRowSum{GatherFirst,Flatten} end
 
 _drop_second_dim(result) = dropdims(result; dims=2)
@@ -821,7 +825,13 @@ end
 # (`_cell_pushdowns`, cell_windows.jl), which the fused recipe does not have,
 # so it would compute the whole sum instead, and a strict cell would refuse
 # it. A native program's plan (`_native_lowering_plan`) fuses with `cells`.
-function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false)
+#
+# With `shared`, gathered rows that something else also reads, a requested
+# value or an input check included, still let the sum read `W` row by row:
+# the gather stays for those readers. Rows with a declared type do not, since
+# their conversion may change what the sum reads. A source emitter's plan
+# (`_gathered_sum_plan`) fuses with `shared`.
+function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false, shared::Bool = false)
     recipes = p.recipes
     # Most plans gather no rows: they are returned before any recipe's source
     # is read.
@@ -843,7 +853,16 @@ function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false)
         length(readers[id]) == 1 || return nothing
         findfirst(r -> r === producer, recipes)
     end
+    # The index of the recipe that produces `v`, which stays for its other
+    # readers, if `shared` lets the sum read past it.
+    function kept(v)
+        shared && valtype(v) === Any || return nothing
+        producer = get(p.producer, cid(v), nothing)
+        producer === nothing ? nothing : findfirst(r -> r === producer, recipes)
+    end
     replacements = Dict{Int,Recipe}()
+    # The gathers that stay, by recipe index, and the values they produce.
+    stays = Dict{Int,ValueId}()
     dropped = Set{Int}()
     for (at, reader) in enumerate(recipes)
         reader.effectful && continue
@@ -861,10 +880,13 @@ function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false)
             push!(between, j)
             (recipes[j].inputs[sides.a], recipes[j].inputs[sides.b])
         end
-        # Of two gathered operands the later one is read row by row.
+        # Of two gathered operands one that can go is read row by row, else
+        # the later one.
         found = nothing
         for (rows, other, first) in ((operands[1], operands[2], true), (operands[2], operands[1], false))
             g = removable(rows)
+            goes = g !== nothing
+            goes || (g = kept(rows))
             g === nothing && continue
             gather = recipes[g]
             Meta.isexpr(gather.source, :ref, 3) || continue
@@ -875,24 +897,54 @@ function _lane_fuse_gathered_sums(p::Plan; cells::Bool = false)
             # The gather moves to the reader's place: nothing from there to
             # here may have an effect (a stateless plan holds no such recipe).
             g < at && !any(k -> recipes[k].effectful, g:at) || continue
-            (found === nothing || g > found.g) && (found = (; g, other, first, form, rowindex))
+            (found === nothing || (goes, g) > (found.goes, found.g)) &&
+                (found = (; g, goes, rows, other, first, form, rowindex))
         end
         found === nothing && continue
         gather = recipes[found.g]
         inputs = (found.other, gather.inputs[found.form.array], gather.inputs[found.rowindex])
         op = _GatheredRowSum{found.first,read.flatten}()
-        cost = gather.cost + reader.cost
+        cost = reader.cost
         for j in between
             cost += recipes[j].cost
         end
+        if found.goes
+            cost += gather.cost
+            push!(dropped, found.g)
+        else
+            stays[found.g] = cid(found.rows)
+        end
         replacements[at] = Recipe(reader.id, inputs, reader.outputs, op, cost, nothing, false)
-        push!(dropped, found.g)
         union!(dropped, between)
     end
     isempty(replacements) && return p
     fused = Recipe[get(replacements, i, r) for (i, r) in enumerate(recipes) if !(i in dropped)]
+    # A gather that stayed for readers the rewrite has since replaced (two
+    # sums of the same rows) goes too, unless it is requested or checked.
+    for (g, id) in stays
+        any(w -> cid(w) == id, p.want) && continue
+        any(c -> any(a -> a isa Value && cid(a) == id, c.args), p.checks) && continue
+        any(r -> any(v -> cid(v) == id, r.inputs), fused) && continue
+        filter!(r -> r !== recipes[g], fused)
+    end
     _partial_subplan(p, p.have, p.want, fused)
 end
+
+# The plan a target lowers its gathered row sums from: every plan of a native
+# program (`_native_lowering_plan`), and every plan `jax_source` translates
+# into device code (`_jax_plan!`) and `cpp_source` into C++
+# (`_cpp_plan_body!`). The plans that partition analyses read, and a
+# bound-statistics region's arms (`_LSRegion`), which `js_source` emits, keep
+# the authored statements.
+#
+# A source emitter's sum reads the table past gathered rows another reader
+# keeps (`shared`): `jax_source`'s grouped translation then still replaces
+# the sum's share of the gather's reverse scatter, as it did when it matched
+# the source itself (a source region that also returns the rows). A native
+# program fuses only rows the sum alone reads, which it then never copies
+# (`_native_lowering_plan`).
+_gathered_sum_plan(p::Plan; shared::Bool = true) =
+    _lane_fuse_gathered_sums(p; cells = true, shared)
 
 # The values a plate cell of `p` reads, and every value they are computed
 # from; empty for a plan without a cell.

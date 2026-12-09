@@ -2987,11 +2987,11 @@ _lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
 # The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
 # and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
 # are multiplied by another matrix and summed over the second dimension is one
-# loop that reads `W` in place (`_lane_fuse_gathered_sums`, lane_sources.jl),
-# except where a plate cell reads the sum at its rows. Plans that source
-# emitters translate keep the authored statements: a bound-statistics region's
-# arms (`_LSRegion`), which `js_source` emits, are `_lowering_plan`'s.
-_native_lowering_plan(p::Plan) = _lane_fuse_gathered_sums(_lowering_plan(p); cells = true)
+# loop that reads `W` in place (`_gathered_sum_plan`, lane_sources.jl), except
+# where a plate cell reads the sum at its rows. A bound-statistics region's
+# arms (`_LSRegion`), which `js_source` emits, are `_lowering_plan`'s and keep
+# the authored statements.
+_native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = false)
 
 # Shared recipes of a cell that contains another plate. The native lowering
 # emits them once inside the outer plate's nonempty guard; their frontier is
