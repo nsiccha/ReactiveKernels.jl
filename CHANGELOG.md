@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.603
+
+`cpp_source` decides a type test of types known while translating, as Julia's
+compiler and `jax_source` do: `typeof(x) <: T`, `T >: S`, `x isa T`, `S === T`
+of two types, and `!`, `&&` or `||` around such a test. A conditional whose
+condition is one translates only the arm Julia runs, so
+`typeof(x) <: Number ? 2.0 * x : sum(x)` emits for a scalar or a vector `x`;
+the taken arm's locals are defined after it. Before, the `<:` raised
+`CppEmissionError` ("source construct `<:` is not translated yet"). A local
+holding a test's result stays a runtime `Bool`.
+
+`cpp_source` translates `vcat(a, b, …)` and `[a; b]` of numerical scalars and
+vectors (unit ranges included), the call a kernel body's `vcat` makes
+(`_native_vcat`): a fresh vector of the summed length with each operand's
+elements in order, converted to the promoted element type as Julia's `vcat`
+converts them, a failing conversion being status 7. Before, the call raised
+`CppEmissionError` ("has no C++ translation or captured source yet"). `vcat`
+of matrices still raises it.
+
 ## 0.1.602
 
 Planning compiles nothing again for a recipe's number of ports. The 0.1.599

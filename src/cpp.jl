@@ -1242,7 +1242,15 @@ function _cpp_statement!(ctx, ex)
             _cpp_line!(ctx, "return " * value.code * ";")
             return
         elseif ex.head in (:if, :elseif)
-            condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+            condition = _cpp_expr(ctx, _cpp_condition_source(ex.args[1]))
+            taken = _cpp_static_condition(condition)
+            if taken !== nothing
+                # Julia runs only the arm a condition known while translating
+                # selects, in the enclosing scope (a conditional opens none).
+                arm = taken ? ex.args[2] : get(ex.args, 3, nothing)
+                return arm === nothing ? nothing : _cpp_statement!(ctx, arm)
+            end
+            condition = _cpp_boolean(ctx, condition)
             arms = ex.args[2:end]
             length(arms) == 1 && _cpp_branch_unbound!(ctx, only(arms))
             slots = length(arms) == 2 ? _cpp_branch_open!(ctx, arms) : _CppBranchLocal[]
@@ -1438,7 +1446,10 @@ function _cpp_expr(ctx, ex)
         return _cpp_lambda(ctx, ex)
     elseif ex.head in (:if, :elseif)
         length(ex.args) == 3 || _cpp_error(ctx, "an if used as a value must have an else arm")
-        condition = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+        condition = _cpp_expr(ctx, _cpp_condition_source(ex.args[1]))
+        taken = _cpp_static_condition(condition)
+        taken === nothing || return _cpp_static_arm(ctx, taken ? ex.args[2] : ex.args[3])
+        condition = _cpp_boolean(ctx, condition)
         slots = _cpp_branch_open!(ctx, (ex.args[2], ex.args[3]))
         completing = Dict{Symbol,Any}[]
         completed = isempty(slots) ? nothing : function (child)
@@ -1450,7 +1461,18 @@ function _cpp_expr(ctx, ex)
         _cpp_branch_close!(ctx, slots, completing)
         return _cpp_conditional(ctx, condition, left, right)
     elseif ex.head in (:&&, :||)
-        left = _cpp_boolean(ctx, _cpp_expr(ctx, ex.args[1]))
+        left = _cpp_expr(ctx, ex.args[1])
+        decided = _cpp_static_condition(left)
+        if decided !== nothing
+            # A left operand known while translating decides whether the right
+            # one runs, as in Julia; when it runs, it runs on every path.
+            decided === (ex.head === :||) && return left
+            right = _cpp_value(ctx, _cpp_expr(ctx, ex.args[2]))
+            _cpp_is_bottom(right) && return _cpp_bottom!(ctx, right)
+            _cpp_static_condition(right) === nothing || return right
+            return _CppValue(_cpp_boolean(ctx, right), Bool)
+        end
+        left = _cpp_boolean(ctx, left)
         # The right operand runs on one path only, so its locals stay unassigned on the other.
         _cpp_branch_unbound!(ctx, ex.args[2])
         right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
@@ -1508,6 +1530,12 @@ function _cpp_expr(ctx, ex)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
     elseif ex.head === :vect
         return _cpp_vector_literal(ctx, ex.args, nothing)
+    elseif ex.head === :vcat && !any(x -> Meta.isexpr(x, :row), ex.args)
+        # `[a; b]` is Julia's `vcat(a, b)`; a literal with rows is `hvcat`.
+        return _cpp_expr(ctx, Expr(:call, GlobalRef(Base, :vcat), ex.args...))
+    elseif ex.head in (:<:, :>:) && length(ex.args) == 2
+        a, b = (_cpp_type_operand(ctx, x) for x in ex.args)
+        return _cpp_static_bool(ex.head === :<: ? a <: b : b <: a)
     elseif ex.head === :(::)
         value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[1]))
         T = _cpp_expr(ctx, ex.args[2])
@@ -1587,6 +1615,44 @@ function _cpp_vector_of(ctx, values, T)
     return _CppValue(code, Vector{T}, true)
 end
 
+# A type test of types known while translating (`typeof(x) <: Number`,
+# `x isa AbstractVector`, `eltype(v) === Float64`) is a constant, as Julia's
+# compiler folds it for concrete argument types. Its value carries the
+# constant as its literal, so a conditional, `!`, `&&` or `||` written around
+# the test is decided while translating too: the arm Julia does not run is not
+# translated, as `jax_source` leaves it out. Only the test as written in the
+# condition is decided; a local holding its result is a runtime Bool.
+_cpp_static_bool(x::Bool) = _CppValue(x ? "true" : "false", Bool, false, x)
+_cpp_static_condition(value) =
+    value isa _CppValue && value.T === Bool && value.literal isa Bool ? value.literal : nothing
+function _cpp_type_operand(ctx, ex)
+    T = _cpp_expr(ctx, ex)
+    T isa Type || _cpp_error(ctx, "the type test of `", ex, "`, which is not a type known while translating, ",
+                             "is not translated yet; a test of `typeof(x)`, `eltype(x)` or a named type is")
+    T
+end
+# Julia writes an `elseif` condition as a block holding its line and the
+# condition; a block of one expression is that expression.
+function _cpp_condition_source(ex)
+    Meta.isexpr(ex, :block) || return ex
+    statements = filter(x -> !(x isa LineNumberNode), ex.args)
+    length(statements) == 1 ? only(statements) : ex
+end
+# The arm a conditional used as a value takes when its condition is known
+# while translating: the arm alone, and the locals it assigns are defined
+# after the conditional as when every completing arm assigns them.
+function _cpp_static_arm(ctx, arm)
+    slots = _cpp_branch_open!(ctx, (arm,))
+    completing = Dict{Symbol,Any}[]
+    completed = isempty(slots) ? nothing : function (child)
+        _cpp_branch_epilogue!(child, slots)
+        push!(completing, child.locals)
+    end
+    value = _cpp_lambda(ctx, arm; completed)
+    _cpp_branch_close!(ctx, slots, completing)
+    value
+end
+
 function _cpp_boolean(ctx, value)
     value = _cpp_value(ctx, value)
     value = _cpp_bottom_as(ctx, value, Bool)
@@ -1650,11 +1716,36 @@ function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
     first(values)
 end
 
+# The call forms of a type test (`isa(x, T)`, `<:(S, T)`) and a comparison of
+# two types (`eltype(x) === Float64`): a constant (`_cpp_static_bool`), or
+# `nothing` for a call that is not one.
+function _cpp_type_test(ctx, f, args)
+    if f === isa
+        length(args) == 2 || return nothing
+        value, T = args
+        T isa Type || _cpp_error(ctx, "`isa` with a type not known while translating is not translated yet")
+        S = value isa Union{Type,Function} ? Core.Typeof(value) : _cpp_value(ctx, value).T
+        S <: T && return _cpp_static_bool(true)
+        # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
+        typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
+        _cpp_error(ctx, "`isa` of a ", S, " and ", T, " depends on the runtime value; it is not translated yet")
+    elseif f === (<:) || f === (>:)
+        length(args) == 2 && all(a -> a isa Type, args) || _cpp_error(ctx,
+            "`", f, "` of operands that are not types known while translating is not translated yet")
+        return _cpp_static_bool(f(args...))
+    elseif (f === (===) || f === (!==) || f === (==) || f === (!=)) && length(args) == 2 &&
+           all(a -> a isa Type, args)
+        return _cpp_static_bool(f(args...))
+    end
+    nothing
+end
+
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
     f isa _TypeOperation && return _cpp_call(ctx, _type_operation_type(f), args)
     f === _native_mul && return _cpp_call(ctx, *, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
+    (f === _native_vcat || f === vcat) && return _cpp_vcat(ctx, args)
     f === Base.add_sum && return _cpp_call(ctx, +, args)
     f === Base.mul_prod && return _cpp_call(ctx, *, args)
     # The optional sum producer of a port that also has a direct formula
@@ -1681,6 +1772,8 @@ function _cpp_call(ctx, f, args)
         _cpp_authored_check(ctx, f, args)
         return _CppValue("", Nothing)
     end
+    tested = _cpp_type_test(ctx, f, args)
+    tested === nothing || return tested
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
@@ -1712,6 +1805,8 @@ function _cpp_call(ctx, f, args)
         end
         return _CppValue(code, T)
     elseif f === !
+        decided = _cpp_static_condition(only(args))
+        decided === nothing || return _cpp_static_bool(!decided)
         return _CppValue("(!" * _cpp_boolean(ctx, only(args)) * ")", Bool)
     elseif f === ifelse
         length(args) == 3 || _cpp_error(ctx, "ifelse requires three operands")
