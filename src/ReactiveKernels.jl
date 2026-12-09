@@ -166,7 +166,7 @@ export ScalarDerivativeRule, scalar_derivative_rule, derivative_cut
 export DerivativeRule, derivative_rule, forward_cut, reverse_cut, reverse_residuals
 export rk_expm, rk_symmetric_eigvals, rk_symmetric_eigvecs
 export rk_affine_logistic
-export rk_log1pexp, rk_expm1
+export rk_log1pexp, rk_expm1, rk_logbesselix
 export rk_cholesky_lower
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export random_fold, random_uniform, random_normal, random_bool, random_uniforms, random_normals
