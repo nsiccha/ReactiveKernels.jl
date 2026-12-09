@@ -16,15 +16,6 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.612
-
-A staged build (ReactiveKernelsPPL's `KernelBuildCache`) replays a native
-call whose arguments include a number, such as `c = f(45.9)` or
-`d = g(a, 2.0)`: the number reaches the callable through its own port, so the
-operation is still the callable itself. Before, the replay had only named
-arguments to read and failed with `Cannot convert an object of type Float64 to
-an object of type Symbol`.
-
 ## 0.1.611
 
 `jax_source` translates anonymous functions (`i -> ...`, `(i,) -> ...`,
@@ -87,7 +78,6 @@ are checked at the `:values` level of `type_stability_level`; the `:rk` and
 exception's message (`throw(DomainError(x, c ? "a" : "b"))`): `rk_cpp::message`
 in the portable runtime and `std::string` with exceptions. Before, emission
 raised `CppEmissionError: no C++ representation of String yet`.
-
 ## 0.1.609
 
 `cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional

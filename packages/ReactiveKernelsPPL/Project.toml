@@ -92,8 +92,7 @@ PrecompileTools = "1.2"
 # A nested plate cell holding a number beside an array copies with concrete
 # types, and JAX lets a callee translate its anonymous function (0.1.593).
 # A law constructed with values is a value a function takes (0.1.610).
-# A native call over numbers keeps its staged construction (0.1.612).
-ReactiveKernels = "0.1.612"
+ReactiveKernels = "0.1.610"
 ReactiveKernelsDistributionKernels = "0.1.27"
 SpecialFunctions = "2"
 StaticArrays = "1"

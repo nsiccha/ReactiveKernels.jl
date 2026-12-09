@@ -23,7 +23,9 @@ keep this handle in its workload image and use it again after loading. Each
 call assigns the current layout and returns an independently editable graph.
 Assembly can include the package's distribution and parameter-transform endpoints.
 Direct positional calls over distinct named ports splice the supplied child
-or bind the named Julia function on each build. A child kernel with computed
+or bind the named Julia function on each build. A Julia function's call may
+also pass numbers, such as `c = f(45.9)`: the number is part of the program,
+so a build over another number gets instructions of its own. A child kernel with computed
 arguments, including one inside a plate, is described by its ports alone, so
 each build splices the current child without expanding the program again.
 Each plate's cell is prepared once and reused by later builds while the
@@ -171,6 +173,12 @@ _build_native_operand(x::Symbol) = true
 _build_native_operand(x::Number) = _stage_literal(x)
 _build_native_operand(x) = false
 
+# The call a replay builds the native operation from: one name per port, so a
+# number reaches the callable through its own port and the operation stays the
+# bare callable.
+_build_native_ports(rhs) = Expr(:call, first(rhs.args),
+    (a isa Symbol ? a : Symbol("##operand#", i) for (i, a) in enumerate(rhs.args[2:end]))...)
+
 # Slot complete direct calls over named ports before checking the template.
 # More involved calls need their current operands during expansion.
 function _build_call(rhs, index; nested=false)
@@ -186,16 +194,18 @@ function _build_call(rhs, index; nested=false)
         ins, outs = Tuple(ReactiveKernels.valtype(v) for v in inputs(f)), Tuple(ReactiveKernels.valtype(v) for v in outputs(f))
         length(ins) == length(args) && all(_build_type, ins) && all(_build_type, outs) ||
             return nothing
+        call = rhs
     elseif !nested && all(_build_native_operand, args) &&
             allunique(Iterators.filter(x -> x isa Symbol, args)) &&
             f isa Function && isconst(ref.mod, ref.name) &&
             (Base.issingletontype(typeof(f)) ||
              ReactiveKernels._native_generated_function(f) isa ReactiveKernels.RuntimeGeneratedFunction)
         ins, outs = ntuple(_ -> Any, length(args)), (Any,)
+        call = _build_native_ports(rhs)
     else
         return nothing
     end
-    (; slot=ReactiveKernels._KernelBuildCall(index, ref.name, ins, outs), f)
+    (; slot=ReactiveKernels._KernelBuildCall(index, ref.name, ins, outs), f, call)
 end
 
 # A parameterized package type can itself hold a private type or a value.
@@ -213,7 +223,7 @@ function _build_call_template(x, calls; nested=true)
     x.head in (:quote, :inert) && return x
     call = _build_call(x, length(calls)+1; nested)
     if call !== nothing
-        push!(calls, (x, call.f))
+        push!(calls, (call.call, call.f))
         return Expr(:call, ReactiveKernels._build_call_expr(call.slot),
                     Any[_build_call_template(a, calls) for a in x.args[2:end]]...)
     end

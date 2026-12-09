@@ -18,8 +18,6 @@ are recorded in the git history only.
 
 ## 0.1.394
 
-Requires ReactiveKernels 0.1.612.
-
 A program that applies a function of a generated namespace to numbers, such
 as BRM's fitted `x_loc = constant(...)` emitted as
 `x_loc = brm_value_function(45.9)`, keeps its staged construction in a
