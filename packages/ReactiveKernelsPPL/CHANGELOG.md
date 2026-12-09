@@ -16,6 +16,17 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.388
+
+Requires ReactiveKernels 0.1.591.
+
+The portable C++ of a program with a simplex parameter (`w ~ Dirichlet(alpha)`)
+compiles against libc++, LLVM's C++ standard library (macOS's, and the one in
+wasi-sdk's wasm32 sysroot), so such a model exports to WebAssembly. Its
+transform calls `std::max`, which the portable runtime now declares through
+`<algorithm>`. Before, only builds against GCC's libstdc++ compiled it; libc++
+refused it with "no member named 'max' in namespace 'std'".
+
 ## 0.1.387
 
 A named tuple's field names and a typed array literal are Julia values on
