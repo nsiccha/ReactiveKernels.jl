@@ -137,8 +137,38 @@ static void allocation_checks(void) {
   assert(port_out.rk_result == 75.0);
 }
 
+static void input_overlap_checks(void) {
+  /* The body writes the output record through a __restrict pointer, so an
+     input array that overlaps the record is refused with status 1 and the
+     record is unchanged. An empty array at the same address overlaps
+     nothing, and one beside the record is an ordinary input. */
+  double x[] = {1.0}, bank[] = {5.0}, checkpoint[2], values[1];
+  agg_transition_outputs out;
+  memset(&out, 0, sizeof(out));
+  out.rk_result.item_1.item_2.data = checkpoint;
+  out.rk_result.item_1.item_2.capacity = 2;
+  out.rk_result.item_2.rk_values.data = values;
+  out.rk_result.item_2.rk_values.capacity = 1;
+  agg_transition_inputs in = {{3.0, {x, 1}}, {&out.rk_score, 1, 1}, 4, false, 1, 2.0};
+  agg_transition_outputs before = out;
+  assert(agg_transition(&in, &out) == 1); /* a matrix holds the record's score */
+  assert(memcmp(&out, &before, sizeof(out)) == 0);
+  in.rk_bank.cols = 0;
+  assert(agg_transition(&in, &out) == 0);
+  assert(out.rk_result.item_1.item_1 == 11.0 && out.rk_result.item_1.item_2.cols == 0);
+  assert(out.rk_score == 2.0);
+  in.rk_bank.data = bank; in.rk_bank.cols = 1;
+  in.rk_pair.item_2.data = &out.rk_score;
+  before = out;
+  assert(agg_transition(&in, &out) == 1); /* a vector holds the record's score */
+  assert(memcmp(&out, &before, sizeof(out)) == 0);
+  in.rk_pair.item_2.data = x;
+  assert(agg_transition(&in, &out) == 0);
+  assert(out.rk_result.item_2.rk_total == 1.0 && checkpoint[0] == 5.0);
+}
+
 int main(void) {
-  transition_checks(); alias_checks(); allocation_checks();
+  transition_checks(); alias_checks(); allocation_checks(); input_overlap_checks();
 #ifdef RK_AGGREGATE_AD
   const int64_t lengths[] = {0, 1, 7, 32};
   for (int i = 0; i < 4; ++i) for (int active = 0; active <= 1; ++active) {

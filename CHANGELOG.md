@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.595
+
+A portable C++ record entry's output record, and the value pointer of every
+gradient entry's Enzyme helper, are now declared `__restrict`: the two output
+pointers the differentiated code stores through. This states what Enzyme
+cannot prove from the code, that storing the result overwrites no constant
+input, so static Enzyme need not keep a copy of a constant matrix the program
+read before. Clang optimizes the forward code on it too. The statement holds
+for every caller. The gradient entry passes its helper a local of its own and
+copies the value out on success, so the caller's value pointer may point
+anywhere, as before. The record entry passes the caller's output record, so
+it now refuses an input array that overlaps that record with status 1,
+leaving the record unchanged; an output buffer that overlaps it was already
+refused. ABI, values and gradients are otherwise unchanged.
+
+With libEnzyme `8d0630fb`, an `ad_value_and_gradient_kernel` sub-kernel's
+derivative in `test/test_value_and_gradient.jl` now allocates nothing of
+Enzyme's own: four such derivatives called `malloc` 8 times before and none
+after. EpiNow2's exported gradient gives the same values and gradients bit for
+bit. Its copy of the GP basis remains until Enzyme's in-function rule also
+covers arrays from the caller's workspace.
+
 ## 0.1.594
 
 - `benchmark/cpp_export/vendor.py` no longer ships host paths. The manifest it

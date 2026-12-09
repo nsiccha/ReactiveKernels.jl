@@ -49,6 +49,35 @@ end
         total + sum(q)
     end
 end
+# A sub-kernel whose reverse pass needs every iterate of a recurrence: Enzyme
+# keeps them in memory of its own, which `-enzyme-pool-allocations` pools.
+@kernel vg_recurrence(q::Vector{Float64}, n::Int64) = begin
+    lp = begin
+        s = 0.5
+        for k in 1:n
+            for i in 1:length(q)
+                s = sin(s * q[i])
+            end
+        end
+        s
+    end
+end
+const VG_RECURRENCE = ad_value_and_gradient_kernel(vg_recurrence, AutoEnzyme(); active = :q, want = :lp)
+@kernel vg_recurrence_outer(q::Vector{Float64}, n::Int64) = begin
+    vg = VG_RECURRENCE(q, n)
+    total = vg[1] + sum(vg[2])
+end
+# Its value plus the sum of its gradient, by forward differentiation.
+function vg_recurrence_total(q, n)
+    s, ds = 0.5, zeros(length(q))
+    for _ in 1:n, i in eachindex(q)
+        c = cos(s * q[i])
+        ds = c .* q[i] .* ds
+        ds[i] += c * s
+        s = sin(s * q[i])
+    end
+    s + sum(ds)
+end
 # A scalar active port.
 @kernel vg_scalar(x::Float64, y::Float64) = begin
     f = x * x * y + sin(x)
@@ -224,6 +253,9 @@ function check_library(library)
         @test ccall(Libdl.dlsym(handle, :vgv), Cint,
             (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Ref{Float64}),
             [-3.5, 1.0, 1.0], 3, scale, weights, 3, n, value) == 4
+        total = Ref(NaN)
+        @test ccall(Libdl.dlsym(handle, :vgr), Cint, (Ptr{Float64}, Int64, Int64, Ref{Float64}), q, 3, 4, total) == 0
+        @test total[] ≈ vg_recurrence_total(q, 4) rtol = 1e-13
         final = Ref(NaN)
         @test ccall(Libdl.dlsym(handle, :vgs), Cint,
             (Ptr{Float64}, Int64, Float64, Ptr{Float64}, Int64, Int64, Int64, Float64, Ref{Float64}),
@@ -329,7 +361,8 @@ end
                gradient = cpp_source(vg_outer; want = :gradient, name = :vgg, runtime = :portable),
                steps = cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable),
                scalar = cpp_source(vg_scalar_outer; want = :d, name = :vgd, runtime = :portable),
-               armed = cpp_source(vg_arm; want = :armed, name = :vga, runtime = :portable))
+               armed = cpp_source(vg_arm; want = :armed, name = :vga, runtime = :portable),
+               recurrence = cpp_source(vg_recurrence_outer; want = :total, name = :vgr, runtime = :portable))
     owned_source = cpp_source(vg_owned_steps; want = :moved, name = :vgo, runtime = :portable)
     record_matrix_source = cpp_source(vg_record_matrix_twice; have = (:x, :data), want = :vals, name = :vgm,
         types = (; x = Vector{Float64}, data = typeof(record_matrix_data(RECORD_MATRIX))), runtime = :portable)
@@ -397,7 +430,9 @@ end
                 check_library(exported)
                 # --enzyme-option reaches the plugin: libEnzyme e1fb0f5d's pool
                 # of Enzyme's own memory, whose C calls glibc (cpp-gradient.md).
-                # `vgs` calls the gradient repeatedly, from the filled pool.
+                # `vgr`'s reverse pass keeps its recurrence's iterates there.
+                # The other sub-kernels give Enzyme nothing to allocate since
+                # their stored value is `__restrict` (0.1.595).
                 help = read(ignorestatus(`$opt -load-pass-plugin=$plugin --help-hidden`), String)
                 if !Sys.islinux() || !occursin("-enzyme-pool-allocations", help)
                     @test_skip "the pooled export needs Linux and libEnzyme e1fb0f5d or later"
