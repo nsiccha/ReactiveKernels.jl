@@ -185,13 +185,34 @@ same values in machine code within 1% of the size:
   digamma for Enzyme, is declared used, and a forced-inline helper that
   nothing calls is declared possibly unused.
 
+llvm-cbe prints LLVM's phis as C variables with a temporary each: every
+predecessor sets the temporary before its branch, and the phi's block copies
+it into the phi's variable. LLVM's `-O2` pipeline turns the cache pointers of
+an Enzyme tape into phis at every exit and loop of a gradient, so in EpiNow2's
+two-program export 450,956 such copies made 45 MB of its 60 MB of C.
+`llvm-cbe-phi-coalescing.patch` prints a phi without its temporary where it
+can:
+
+- A phi whose defined incoming values are all one value reads that value at
+  the start of its block.
+- A phi shares one variable with its incoming instructions when no two of
+  them, nor of the values already sharing with any of them, are live at once
+  (Boissinot et al., CGO 2009). On an edge where the phi takes a constant or
+  an argument, the edge sets that variable.
+
+The export's C then takes 30.8 MB (gzip -9 1.98 MB instead of 3.73 MB). GCC
+compiles it in the same time with 15% less memory, to the same machine code
+size, and it computes the same bits at every point checked.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
 `llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
 `llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch` and
-`llvm-cbe-warnings.patch` in any order, and rebuild. The reduced
+`llvm-cbe-warnings.patch` in any order, then `llvm-cbe-phi-coalescing.patch`,
+which needs the compat, freeze, aggregate-chain and warnings patches, and
+rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
@@ -201,7 +222,9 @@ thread-local and linkonce variables in two linked files and five threads, and
 against LLVM's own code, and the stack frame of a chain. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
-compiles without a warning under `-Wall -pedantic`.
+compiles without a warning under `-Wall -pedantic`, and that phis read their
+value or share a variable where they can and compute what LLVM computes,
+also where sharing would be wrong.
 Details, limits and
 tested compilers are recorded in `llvm-cbe-compat.txt`.
 

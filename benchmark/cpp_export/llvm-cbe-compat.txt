@@ -5,25 +5,28 @@ Apply llvm-cbe-compat.patch, then llvm-cbe-freeze.patch,
 llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
 llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
 llvm-cbe-lowered-prototypes.patch, llvm-cbe-thread-locals.patch,
-llvm-cbe-int128.patch and llvm-cbe-warnings.patch to a separate upstream
-checkout, rebuild its
+llvm-cbe-int128.patch and llvm-cbe-warnings.patch, then
+llvm-cbe-phi-coalescing.patch, to a separate upstream checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
 llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
 well; the patches after the compat patch apply in any order, each order gives
-the same source, and the script passes with and without it.
+the same source, and the script passes with and without it. The phi patch
+applies after the compat, freeze, aggregate-chain and warnings patches, before
+or after each of the others.
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
-cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll and
-cbe_warnings.ll; it never rewrites emitted C.
+cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll,
+cbe_warnings.ll and cbe_phi_coalescing.ll; it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
 intrinsics, the structs passed through pointers, the whole-vector selects,
 the thread-local and linkonce variables, the 128-bit integers (also with
-__LP64__ undefined) and the forms that drew warnings with LLVM's own code
-for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names another
-Clang), and compiles the C of the last with -Wall -pedantic -Werror. It
+__LP64__ undefined), the forms that drew warnings and the phis with LLVM's
+own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names
+another Clang), and compiles the C of the last two with -Wall -pedantic
+-Werror. It
 compiles the 128-bit integers with that Clang for x86_64-w64-windows-gnu,
 x86_64-pc-windows-msvc and aarch64-linux-gnu, and checks that a compiler
 without them refuses the C with its #error. It also checks that a freeze, a
@@ -731,6 +734,114 @@ other nine, 2727015a...f8e5 as above):
   GCC and Clang here, and GCC 15.2 (gnu17, gnu23), Clang 21 (gnu17) and
   Clang 22 (gnu17, gnu23) compile it at -O2 -Wall -pedantic without a
   warning.
+
+phis (llvm-cbe-phi-coalescing.patch; it calls functions of the freeze,
+aggregate-chain and warnings patches, so it applies after them and the compat
+patch, in any order with the other seven):
+- llvm-cbe leaves SSA form as LLVM's former C backend did: each phi has its
+  variable and a temporary, NAME__PHI_TEMPORARY. Every predecessor sets the
+  temporary before its branch ("/* for PHI node */"), and the phi's block
+  assigns it to the variable. LLVM's -O2 pipeline leaves the cache pointers
+  of an Enzyme tape in phis at every exit and loop of a gradient. EpiNow2's
+  two-program export (rkppl ac64db57b, enzyme.ll SHA-256 f0cd5283...) has
+  34,877 phis with 450,956 defined incoming edges, in functions of up to
+  3,474 blocks. Their copies were 45,110,735 of its 60,414,053 bytes of C,
+  and the temporaries' assignments 5,156,758 more.
+- A phi whose defined incoming values (not undef or poison) are all one
+  value reads that value at the start of its block: no temporary, no copy.
+  Between a predecessor's end and that point only the copies into
+  temporaries and the block's own phi assignments run, so the value is the
+  one on every edge. That does not hold for a phi of the same block, an
+  instruction printed inline, a variable declared late
+  (-cbe-declare-locals-late), an insertvalue chain's shared variable or
+  inline assembly, so such a phi keeps its temporary. Where the phi is
+  undefined on an edge, the variable it reads may be unset there; it is
+  self-initialized with its address taken, as the warnings patch declares
+  such a temporary.
+- Any other phi whose defined incoming values are all instructions shares
+  one variable with them when no two values of the class that results are
+  live at once (Boissinot, Darte, Rastello, de Dinechin and Guillon,
+  "Revisiting Out-of-SSA Translation for Correctness, Code Quality, and
+  Efficiency", CGO 2009). In strict SSA form two values are live at once
+  exactly when one is defined where the other is live, and the other's
+  definition then dominates it. Liveness is computed per value from its
+  uses, a phi's use counting at the end of its predecessor. An instruction
+  printed inline reads its operands where its user is printed, and llvm-cbe
+  inlines a comparison into every user, also in another block, so the
+  comparison's operands count as read there. Two phis of one block never
+  share, nor does a phi with a value a phi of its block reads at the start.
+  The class's variable is named and declared by its first member in the
+  function, and self-initialized where a phi of the class is undefined on
+  an edge. A phi that also takes a constant or an argument shares when no
+  member of its class is live into its block. Each such edge then assigns
+  the constant after its copies into the block's temporaries. Values printed
+  otherwise (allocas, freeze, inline assembly, bitcasts between integers and
+  floating-point numbers, insertvalue chains, late declarations, empty
+  types) share no variable. A phi whose check would compare more than 4,096
+  pairs keeps its temporary.
+- Not changed: a phi whose values interfere keeps its temporary and copies
+  (173,869 copies remain in the export), and the copies keep their comment.
+
+2026-12-09 phi evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8 and Clang
+22.1.2, the exporter built with all twelve patches (SHA-256
+c174b2b6...da89; with the eleven others 01dc62c8...ae0b as above):
+- check_cbe_compat.sh: cbe_phi_coalescing.ll has an exit with five
+  predecessors whose phis take malloc results with undef and poison edges,
+  a sum, an argument and a constant; a realloc loop, whose pointer then
+  shares one variable with realloc's results; two phis that swap; a loop
+  value read after its loop and one defined later in its block; a
+  structure, a vector and an insertvalue chain member; counters that start
+  at constants; a constant edge into a block after which the other edge's
+  value is used; and a comparison inlined into another block's branch after
+  its operand's successor is computed. Its C, with and without
+  -cbe-declare-locals-late, compiles under -Wall -pedantic -Werror in all
+  six builds and prints exactly what LLVM's own code prints (53 lines). The
+  phis that read their value or share a variable have no temporary, and the
+  three that cannot (z, psq and pa) keep theirs. Copies: 64 before, 15 after
+  (40 with late declarations, which exclude most values). With every other
+  check the script prints 111 PASS lines, also with the exporter built
+  without llvm-cbe-int-widths.patch (SHA-256 2c2cf38c...1a11), and
+  check_cbe_int_widths.sh passes (1817 functions equal LLVM's own code in
+  every build, no sanitizer report).
+- Controls: the exporter with the other eleven patches passes every earlier
+  section (99 PASS lines) and fails this one at its first check ("phi pc1:
+  printed with a temporary"). A build whose liveness did not count the
+  reads of inlined instructions printed C whose loop_value and
+  inline_compare returned wrong values in all six builds (inline_compare(0)
+  7022 instead of 8025): an expression printed into a phi's copy, or into
+  the next block's branch, read a phi's variable after the variable had
+  been set to the next iteration's value.
+- After the compat, freeze, aggregate-chain and warnings patches, the patch
+  applies before and after every subset of the seven others and gives the
+  same tree both ways (128 subsets). Without any one of those four it does
+  not apply.
+- EpiNow2's two-program export, optimized.ll from opt -passes='default<O2>'
+  (LLVM 21), GCC 15.2 at R's CFLAGS (-g -O2 ... -D_FORTIFY_SOURCE=3) with
+  -Wall -pedantic:
+
+                         eleven patches   with this patch
+    C bytes                  60,414,053        30,819,522
+    gzip -9                   3,731,919         1,976,794
+    xz -9                     1,347,664           865,012
+    phi copies                  450,956           173,869
+    GCC wall time               3:17.07           3:14.90
+    GCC maximum RSS         3,096,380 KB      2,637,368 KB
+    text of kernel.o          1,586,907         1,585,451
+    GCC warnings                      0                 0
+
+  Clang 21 (gnu17) and 22 (gnu17, gnu23) report no warning with -O2 -Wall
+  -pedantic either; a function reading a variable set on one path only, as
+  control, draws one. The first step alone (a phi reading its one value)
+  gave 45,376,496 bytes (gzip -9 2,816,738).
+- Values: shared objects built by R CMD SHLIB from each kernel.o with the
+  package's R bindings evaluated, at the 354 points of the 118 groups of
+  EpiNow2's developer_points.R, the log density, its gradient and the seven
+  trajectories, and at the 60 points of its 20 secondary-model stages the
+  log density, its gradient and the secondary trajectory: 19,776 numbers.
+  The eleven-patch C reproduces EpiNow2's accepted developer bits, and the
+  C with this patch, and with its first step alone, gives the same bits.
+- Not run: MSVC, other targets than x86_64 Linux, and the gradient's
+  timing; the machine code is within 0.1% of its size.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

@@ -1,0 +1,562 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index db117ca..e08d08b 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -1715,7 +1715,16 @@ void CWriter::printConstantWithCast(Constant *CPV, unsigned Opcode) {
+     printConstant(CPV, ContextCasted);
+ }
+ 
+-std::string CWriter::GetValueName(const Value *Operand) {
++std::string CWriter::GetValueName(const Value *Operand, bool OwnName) {
++
++  // A value that shares its variable with a phi is named by the value that
++  // declares it (coalescePHIs), unless the caller derives a name of the value
++  // itself from it, such as its phi temporary.
++  if (!OwnName) {
++    auto Class = PHIClass.find(Operand);
++    if (Class != PHIClass.end())
++      Operand = Class->second;
++  }
+ 
+   // An insertvalue that updates its chain's variable in place is named by it.
+   if (const Instruction *I = dyn_cast<Instruction>(Operand)) {
+@@ -3917,6 +3926,346 @@ bool CWriter::updatesAggregateInPlace(const Instruction &I) const {
+   return AggregateStorage.count(&I);
+ }
+ 
++// canReadAtBlockStart - Whether the C expression writeOperand prints for V,
++// evaluated at the start of BB, has the value it has at the end of any
++// predecessor of BB. Nothing runs between the two but the copies into phi
++// temporaries and the assignments of BB's own phis, so V qualifies unless it
++// is one of BB's phis or is printed as an expression of other values (an
++// inlined instruction). A variable declared late, within its block, is out of
++// scope there.
++bool CWriter::canReadAtBlockStart(Value *V, const BasicBlock &BB) {
++  if (isa<Constant>(V) || isa<Argument>(V))
++    return true;
++  Instruction *I = dyn_cast<Instruction>(V);
++  if (!I)
++    return false;
++  if (isDirectAlloca(I))
++    return true;
++  if (isa<PHINode>(I) && I->getParent() == &BB)
++    return false;
++  return !isInlinableInst(*I) && !canDeclareLocalLate(*I) &&
++         !updatesAggregateInPlace(*I) && !isInlineAsm(*I);
++}
++
++// LLVM's out-of-SSA form, as llvm-cbe prints it, gives each phi a temporary
++// that every predecessor sets before its branch. When the phi's defined
++// incoming values are all one value, every one of those copies sets the same
++// variable's current value, which the phi's block can read at its start
++// itself. An -O2 exit with hundreds of predecessors, such as the error
++// exits of a gradient whose forward pass returns a tape of a thousand cache
++// pointers, otherwise prints one copy per pointer and edge. On an edge where
++// the phi is undefined the block reads a variable that may be unset there, so
++// that variable is declared like a temporary left indeterminate.
++void CWriter::assignPHIReads(Function &F) {
++  PHIReads.clear();
++  IndeterminateValues.clear();
++  for (BasicBlock &BB : F)
++    for (PHINode &PN : BB.phis()) {
++      if (isEmptyType(PN.getType()))
++        continue;
++      Value *Read = nullptr;
++      bool Undefined = false;
++      bool Single = true;
++      for (Value *V : PN.incoming_values()) {
++        if (isa<UndefValue>(V)) {
++          Undefined = true;
++          continue;
++        }
++        if (Read && V != Read) {
++          Single = false;
++          break;
++        }
++        Read = V;
++      }
++      if (!Single || !Read || !canReadAtBlockStart(Read, BB))
++        continue;
++      PHIReads[&PN] = Read;
++      if (Undefined)
++        if (Instruction *I = dyn_cast<Instruction>(Read))
++          if (!isDirectAlloca(I))
++            IndeterminateValues.insert(I);
++    }
++}
++
++// canShareVariable - Whether I is an instruction of its own variable, declared
++// with the function's locals and set by the one statement that computes it,
++// which a coalesced phi may share (coalescePHIs).
++bool CWriter::canShareVariable(const Instruction &I) {
++  Instruction &Inst = const_cast<Instruction &>(I);
++  return !isEmptyType(I.getType()) && !isInlinableInst(Inst) &&
++         !isDirectAlloca(&Inst) && !isa<AllocaInst>(I) &&
++         !isa<FreezeInst>(I) && !isInlineAsm(Inst) && !isFPIntBitCast(Inst) &&
++         !canDeclareLocalLate(Inst) && !updatesAggregateInPlace(I) &&
++         !AggregateStorageRoots.count(&I);
++}
++
++// Out-of-SSA translation with coalescing (Boissinot et al., "Revisiting
++// Out-of-SSA Translation for Correctness, Code Quality, and Efficiency", CGO
++// 2009). A phi whose defined incoming values are all instructions shares one C
++// variable with them when no two of them, nor of the values already sharing
++// with any of them, are live at once: each then sets the variable where it is
++// computed, the variable holds the phi's value on every edge, and nothing is
++// printed for the phi. LLVM's -O2 pipeline turns the cache pointers of an
++// Enzyme tape into such phis at every exit and loop of a gradient, where
++// llvm-cbe otherwise prints one copy per phi and edge.
++//
++// A phi that also takes a constant or an argument on some edges sets the
++// variable to it on those edges, after their copies into temporaries: its
++// block then must not need any other value of the variable on entry.
++//
++// In strict SSA form two values are live at once exactly when one is defined
++// where the other is live, and that one's definition is then dominated by the
++// other's. A phi is defined at the start of its block and its incoming values
++// are used at the end of their predecessors. An instruction printed inline
++// (isInlinableInst) reads its operands where its own users are printed: in a
++// phi's copy, at the end of a predecessor, or, for a comparison, in another
++// block. A phi its block reads (assignPHIReads) reads its value at the start
++// of its block instead, where only the assignments of that block's phis run
++// after the predecessor's end: a value read there shares no variable with a
++// phi of that block.
++void CWriter::coalescePHIs(Function &F) {
++  PHIClass.clear();
++  CoalescedPHIs.clear();
++  DominatorTree DT(F);
++  DenseMap<const BasicBlock *, unsigned> BlockNumbers;
++  for (BasicBlock &BB : F)
++    BlockNumbers[&BB] = BlockNumbers.size();
++
++  struct LiveBlocks {
++    SparseBitVector<> In, Out;
++    // The statements that read the value, other than phi copies.
++    SmallVector<const Instruction *, 4> Readers;
++  };
++  DenseMap<const Instruction *, LiveBlocks> Liveness;
++  auto liveBlocks = [&](const Instruction *V) -> const LiveBlocks & {
++    auto Found = Liveness.find(V);
++    if (Found != Liveness.end())
++      return Found->second;
++    LiveBlocks &L = Liveness[V];
++    const BasicBlock *DefBB = V->getParent();
++    SmallVector<const BasicBlock *, 16> Work;
++    auto liveIn = [&](const BasicBlock *BB) {
++      if (BB != DefBB && L.In.test_and_set(BlockNumbers[BB]))
++        Work.push_back(BB);
++    };
++    // The values whose uses read V: V, and the inlined instructions that
++    // read it, transitively.
++    SmallVector<const Value *, 4> Read{V};
++    while (!Read.empty()) {
++      const Value *R = Read.pop_back_val();
++      for (const Use &U : R->uses()) {
++        Instruction *User = cast<Instruction>(U.getUser());
++        if (const PHINode *PN = dyn_cast<PHINode>(User)) {
++          const BasicBlock *Pred = PN->getIncomingBlock(U);
++          L.Out.set(BlockNumbers[Pred]);
++          liveIn(Pred);
++        } else if (isInlinableInst(*User) && !isDirectAlloca(User)) {
++          Read.push_back(User);
++        } else {
++          L.Readers.push_back(User);
++          liveIn(User->getParent());
++        }
++      }
++    }
++    while (!Work.empty()) {
++      const BasicBlock *BB = Work.pop_back_val();
++      for (const BasicBlock *Pred : predecessors(BB)) {
++        L.Out.set(BlockNumbers[Pred]);
++        liveIn(Pred);
++      }
++    }
++    return L;
++  };
++  // Whether A is live right after B is defined; A's definition dominates B's.
++  auto liveAfter = [&](const Instruction *A, const Instruction *B) {
++    const BasicBlock *BB = B->getParent();
++    if (isa<PHINode>(B))
++      return (isa<PHINode>(A) && A->getParent() == BB) ||
++             liveBlocks(A).In.test(BlockNumbers[BB]);
++    const LiveBlocks &L = liveBlocks(A);
++    if (L.Out.test(BlockNumbers[BB]))
++      return true;
++    for (const Instruction *Reader : L.Readers)
++      if (Reader->getParent() == BB && B->comesBefore(Reader))
++        return true;
++    return false;
++  };
++  auto definedBefore = [&](const Instruction *A, const Instruction *B) {
++    if (A->getParent() != B->getParent())
++      return DT.dominates(A->getParent(), B->getParent());
++    if (isa<PHINode>(A))
++      return true;
++    return !isa<PHINode>(B) && A->comesBefore(B);
++  };
++  DenseMap<const Instruction *, SmallVector<const BasicBlock *, 1>> ReadAtStart;
++  for (auto &[PN, Read] : PHIReads)
++    if (const Instruction *I = dyn_cast<Instruction>(Read))
++      ReadAtStart[I].push_back(PN->getParent());
++  auto readAtStartOf = [&](const Instruction *V, const Instruction *Phi) {
++    auto Reads = ReadAtStart.find(V);
++    return isa<PHINode>(Phi) && Reads != ReadAtStart.end() &&
++           is_contained(Reads->second, Phi->getParent());
++  };
++  auto interfere = [&](const Instruction *A, const Instruction *B) {
++    if (readAtStartOf(A, B) || readAtStartOf(B, A))
++      return true;
++    if (definedBefore(A, B))
++      return liveAfter(A, B);
++    if (definedBefore(B, A))
++      return liveAfter(B, A);
++    return false;
++  };
++
++  // Union-find over the values that share a variable, with each class's
++  // members at its root.
++  DenseMap<const Instruction *, const Instruction *> Parent;
++  DenseMap<const Instruction *, SmallVector<const Instruction *, 4>> Members;
++  std::function<const Instruction *(const Instruction *)> root =
++      [&](const Instruction *I) -> const Instruction * {
++    auto P = Parent.find(I);
++    if (P == Parent.end() || P->second == I)
++      return I;
++    const Instruction *R = root(P->second);
++    Parent[I] = R;
++    return R;
++  };
++  // The blocks on whose incoming edges each class's variable is set to a
++  // constant or an argument, by class root.
++  DenseMap<const Instruction *, SmallVector<const BasicBlock *, 2>> EdgeSets;
++  auto edgeSets = [&](const Instruction *Root) {
++    auto E = EdgeSets.find(Root);
++    return E == EdgeSets.end() ? ArrayRef<const BasicBlock *>()
++                               : ArrayRef<const BasicBlock *>(E->second);
++  };
++  auto members = [&](const Instruction *const &Root) {
++    auto M = Members.find(Root);
++    if (M != Members.end())
++      return ArrayRef<const Instruction *>(M->second);
++    return ArrayRef<const Instruction *>(Root);
++  };
++  // Pairs of values checked for one phi, at most: a phi beyond it keeps its
++  // temporary.
++  const size_t MaxPairs = 4096;
++
++  for (BasicBlock &BB : F) {
++    if (!DT.isReachableFromEntry(&BB))
++      continue;
++    for (PHINode &PN : BB.phis()) {
++      if (PHIReads.count(&PN) || !canShareVariable(PN))
++        continue;
++      SmallVector<const Instruction *, 8> Roots{root(&PN)};
++      bool Eligible = true;
++      bool Defined = false;
++      bool SetsOnEdges = false;
++      for (Value *V : PN.incoming_values()) {
++        if (isa<UndefValue>(V))
++          continue;
++        Defined = true;
++        if (isa<Constant>(V) || isa<Argument>(V)) {
++          SetsOnEdges = true;
++          continue;
++        }
++        const Instruction *I = dyn_cast<Instruction>(V);
++        if (!I || !canShareVariable(*I) ||
++            !DT.isReachableFromEntry(I->getParent())) {
++          Eligible = false;
++          break;
++        }
++        const Instruction *R = root(I);
++        if (!is_contained(Roots, R))
++          Roots.push_back(R);
++      }
++      if (!Eligible || !Defined)
++        continue;
++      size_t Pairs = 0;
++      bool Interferes = false;
++      // A member live on entry to a block whose incoming edges set the
++      // variable would be overwritten there. Interference implies this for
++      // members of different classes; it is checked for all of them.
++      auto setOver = [&](const Instruction *M, const BasicBlock *Set) {
++        return ++Pairs > MaxPairs ||
++               liveBlocks(M).In.test(BlockNumbers[Set]);
++      };
++      if (SetsOnEdges)
++        for (const Instruction *R : Roots)
++          for (const Instruction *M : members(R))
++            if (setOver(M, &BB)) {
++              Interferes = true;
++              break;
++            }
++      for (size_t i = 0; i < Roots.size() && !Interferes; ++i)
++        for (size_t j = 0; j < Roots.size() && !Interferes; ++j) {
++          if (i == j)
++            continue;
++          for (const BasicBlock *Set : edgeSets(Roots[i]))
++            for (const Instruction *M : members(Roots[j]))
++              if (setOver(M, Set)) {
++                Interferes = true;
++                break;
++              }
++          if (j <= i)
++            continue;
++          for (const Instruction *A : members(Roots[i])) {
++            for (const Instruction *B : members(Roots[j]))
++              if (++Pairs > MaxPairs || interfere(A, B)) {
++                Interferes = true;
++                break;
++              }
++            if (Interferes)
++              break;
++          }
++        }
++      if (Interferes)
++        continue;
++      const Instruction *Root = Roots.front();
++      SmallVector<const Instruction *, 4> Joined(members(Root));
++      SmallVector<const BasicBlock *, 2> Sets(edgeSets(Root));
++      for (const Instruction *R : ArrayRef(Roots).drop_front()) {
++        append_range(Joined, members(R));
++        append_range(Sets, edgeSets(R));
++        Members.erase(R);
++        EdgeSets.erase(R);
++        Parent[R] = Root;
++      }
++      if (SetsOnEdges && !is_contained(Sets, &BB))
++        Sets.push_back(&BB);
++      if (Joined.size() > 1)
++        Members[Root] = std::move(Joined);
++      if (!Sets.empty())
++        EdgeSets[Root] = std::move(Sets);
++      Parent[Root] = Root;
++      CoalescedPHIs.insert(&PN);
++    }
++  }
++
++  // Each class is declared and named by its member that comes first in the
++  // function, and is left indeterminate where a coalesced phi of it is
++  // undefined on an edge or a phi its block reads may read it unset.
++  DenseMap<const Instruction *, unsigned> Order;
++  for (Instruction &I : instructions(F))
++    Order[&I] = Order.size();
++  for (auto &[Root, Class] : Members) {
++    const Instruction *Name = *std::min_element(
++        Class.begin(), Class.end(),
++        [&](const Instruction *A, const Instruction *B) {
++          return Order[A] < Order[B];
++        });
++    for (const Instruction *I : Class)
++      PHIClass[I] = Name;
++  }
++  auto variableOf = [&](const Instruction *I) {
++    auto Class = PHIClass.find(I);
++    return Class == PHIClass.end() ? I : cast<Instruction>(Class->second);
++  };
++  SmallPtrSet<const Instruction *, 16> Indeterminate;
++  for (const Instruction *I : IndeterminateValues)
++    Indeterminate.insert(variableOf(I));
++  for (const PHINode *PN : CoalescedPHIs)
++    if (phiHasUndefinedIncoming(*PN))
++      Indeterminate.insert(variableOf(PN));
++  IndeterminateValues = std::move(Indeterminate);
++}
++
+ bool CWriter::canDeclareLocalLate(Instruction &I) {
+   if (!DeclareLocalsLate) {
+     return false;
+@@ -3994,8 +4343,9 @@ void CWriter::printFunction(Function &F) {
+     }
+   }
+ 
+-  // Temporaries whose value is undefined on some path, by name: their
+-  // address is taken after the declarations.
++  // Temporaries whose value is undefined on some path, and variables a phi
++  // reads on such a path, by name: their address is taken after the
++  // declarations.
+   SmallVector<std::string, 8> IndeterminateLocals;
+ 
+   // If this is a struct return function, handle the result with magic.
+@@ -4013,6 +4363,8 @@ void CWriter::printFunction(Function &F) {
+   bool PrintedVar = false;
+ 
+   assignAggregateStorage(F);
++  assignPHIReads(F);
++  coalescePHIs(F);
+ 
+   // print local variable information for the function
+   for (inst_iterator I = inst_begin(&F), E = inst_end(&F); I != E; ++I) {
+@@ -4036,7 +4388,11 @@ void CWriter::printFunction(Function &F) {
+       PrintedVar = true;
+     } else if (!isEmptyType(I->getType()) && !isInlinableInst(*I) &&
+                !updatesAggregateInPlace(*I)) {
+-      if (!canDeclareLocalLate(*I)) {
++      // A value that shares a phi's variable is declared by the member that
++      // names it (coalescePHIs).
++      auto Class = PHIClass.find(&*I);
++      bool Declares = Class == PHIClass.end() || Class->second == &*I;
++      if (Declares && !canDeclareLocalLate(*I)) {
+         Out << "  ";
+         printTypeName(Out, I->getType(), false) << ' ' << GetValueName(&*I);
+         // The result of a call that nothing reads is still assigned to its
+@@ -4046,13 +4402,22 @@ void CWriter::printFunction(Function &F) {
+           headerUseAttributeList();
+           Out << " __ATTRIBUTELIST__((unused))";
+         }
++        // A phi's block reads this variable on a path where it may be unset
++        // (assignPHIReads): initialized with itself, like such a temporary.
++        if (IndeterminateValues.count(&*I)) {
++          std::string Name = GetValueName(&*I);
++          Out << " = " << Name;
++          IndeterminateLocals.push_back(Name);
++        }
+         Out << ";\n";
+       }
+ 
+-      if (isa<PHINode>(*I)) { // Print out PHI node temporaries as well...
++      if (isa<PHINode>(*I) && !PHIReads.count(cast<PHINode>(&*I)) &&
++          !CoalescedPHIs.count(cast<PHINode>(&*I))) {
++        // Print out PHI node temporaries as well...
+         Out << "  ";
+         printTypeName(Out, I->getType(), false)
+-            << ' ' << (GetValueName(&*I) + "__PHI_TEMPORARY");
++            << ' ' << (GetValueName(&*I, true) + "__PHI_TEMPORARY");
+         // An undefined incoming value (undef or poison) assigns nothing on
+         // its edge (printPHICopiesForSuccessor), so the temporary is read
+         // before it is set on that path. Initializing it with itself is the
+@@ -4062,7 +4427,7 @@ void CWriter::printFunction(Function &F) {
+         // taken below, makes reading it indeterminate, not undefined, in ISO
+         // C (C11 6.3.2.1p2).
+         if (phiHasUndefinedIncoming(cast<PHINode>(*I))) {
+-          std::string Temporary = GetValueName(&*I) + "__PHI_TEMPORARY";
++          std::string Temporary = GetValueName(&*I, true) + "__PHI_TEMPORARY";
+           Out << " = " << Temporary;
+           IndeterminateLocals.push_back(Temporary);
+         }
+@@ -4159,6 +4524,10 @@ void CWriter::printBasicBlock(BasicBlock *BB) {
+           << "\n";
+       LastAnnotatedSourceLine = Loc->getLine();
+     }
++    // A coalesced phi's variable already holds its value (coalescePHIs).
++    if (PHINode *PN = dyn_cast<PHINode>(&*II))
++      if (CoalescedPHIs.count(PN))
++        continue;
+     if (FreezeInst *FI = dyn_cast<FreezeInst>(&*II)) {
+       // freeze is a statement sequence that prints its own destination.
+       visitFreezeInst(*FI);
+@@ -4316,15 +4685,32 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
+                                          unsigned Indent) {
+   for (BasicBlock::iterator I = Successor->begin(); isa<PHINode>(I); ++I) {
+     PHINode *PN = cast<PHINode>(I);
++    // Its block reads the value itself (assignPHIReads), or it shares its
++    // variable with its incoming values (coalescePHIs).
++    if (PHIReads.count(PN) || CoalescedPHIs.count(PN))
++      continue;
+     // Now we have to do the printing.
+     Value *IV = PN->getIncomingValueForBlock(CurBlock);
+     if (!isa<UndefValue>(IV) && !isEmptyType(IV->getType())) {
+       Out << std::string(Indent, ' ');
+-      Out << "  " << GetValueName(&*I) << "__PHI_TEMPORARY = ";
++      Out << "  " << GetValueName(&*I, true) << "__PHI_TEMPORARY = ";
+       writeOperand(IV, ContextCasted);
+       Out << ";   /* for PHI node */\n";
+     }
+   }
++  // A coalesced phi that takes a constant or an argument on this edge sets its
++  // variable directly, after the copies above have read the variables they
++  // need (coalescePHIs).
++  for (PHINode &PN : Successor->phis()) {
++    if (!CoalescedPHIs.count(&PN))
++      continue;
++    Value *IV = PN.getIncomingValueForBlock(CurBlock);
++    if ((isa<Constant>(IV) && !isa<UndefValue>(IV)) || isa<Argument>(IV)) {
++      Out << std::string(Indent, ' ') << "  " << GetValueName(&PN) << " = ";
++      writeOperand(IV, ContextCasted);
++      Out << ";\n";
++    }
++  }
+ }
+ 
+ // writeBranchCondition - The condition of an if statement. An inlined
+@@ -4393,8 +4779,14 @@ void CWriter::visitBranchInst(BranchInst &I) {
+ void CWriter::visitPHINode(PHINode &I) {
+   CurInstr = &I;
+ 
+-  writeOperand(&I);
+-  Out << "__PHI_TEMPORARY";
++  // A phi whose defined incoming values are all one value reads that value
++  // (assignPHIReads).
++  auto Read = PHIReads.find(&I);
++  if (Read != PHIReads.end()) {
++    writeOperand(Read->second, ContextCasted);
++    return;
++  }
++  Out << GetValueName(&I, true) << "__PHI_TEMPORARY";
+ }
+ 
+ void CWriter::visitUnaryOperator(UnaryOperator &I) {
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index 52fb623..5c51fa1 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -5,6 +5,7 @@
+ #include "llvm/ADT/SmallPtrSet.h"
+ #include "llvm/ADT/SmallSet.h"
+ #include "llvm/ADT/SmallString.h"
++#include "llvm/ADT/SparseBitVector.h"
+ #include "llvm/ADT/StringExtras.h"
+ #include "llvm/Analysis/LoopInfo.h"
+ #include "llvm/CodeGen/IntrinsicLowering.h"
+@@ -16,6 +17,7 @@
+ #include "llvm/IR/Constants.h"
+ #include "llvm/IR/DataLayout.h"
+ #include "llvm/IR/DerivedTypes.h"
++#include "llvm/IR/Dominators.h"
+ #include "llvm/IR/GetElementPtrTypeIterator.h"
+ #include "llvm/IR/InlineAsm.h"
+ #include "llvm/IR/InstVisitor.h"
+@@ -81,6 +83,22 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
+   /// AggregateStorageRoots - The first insertvalue of each such chain.
+   SmallPtrSet<const Instruction *, 16> AggregateStorageRoots;
+ 
++  /// PHIReads - A phi whose defined incoming values (those not undef or
++  /// poison) are all one value, mapped to that value: its block reads the
++  /// value at its start, so the phi has no temporary and no copy on any edge
++  /// (assignPHIReads).
++  DenseMap<const PHINode *, Value *> PHIReads;
++  /// IndeterminateValues - The variables such a phi reads on a path where
++  /// they are not set, and those of coalesced phis that are undefined on
++  /// some edge: declared like a temporary left indeterminate.
++  SmallPtrSet<const Instruction *, 16> IndeterminateValues;
++  /// PHIClass - Values that share one C variable with a phi, mapped to the
++  /// value that names and declares it (coalescePHIs).
++  DenseMap<const Value *, const Value *> PHIClass;
++  /// CoalescedPHIs - Phis whose defined incoming values all share the phi's
++  /// variable: nothing is printed for them.
++  SmallPtrSet<const PHINode *, 16> CoalescedPHIs;
++
+   /// UnnamedStructIDs - This contains a unique ID for each struct that is
+   /// either anonymous or has no name.
+   IDMap<StructType *> UnnamedStructIDs;
+@@ -361,6 +379,10 @@ private:
+   bool isGotoCodeNecessary(BasicBlock *From, BasicBlock *To);
+   bool canDeclareLocalLate(Instruction &I);
+   void assignAggregateStorage(Function &F);
++  void assignPHIReads(Function &F);
++  void coalescePHIs(Function &F);
++  bool canShareVariable(const Instruction &I);
++  bool canReadAtBlockStart(Value *V, const BasicBlock &BB);
+   bool updatesAggregateInPlace(const Instruction &I) const;
+   void printPHICopiesForSuccessor(BasicBlock *CurBlock, BasicBlock *Successor,
+                                   unsigned Indent);
+@@ -370,7 +392,7 @@ private:
+                           gep_type_iterator E,
+                           std::optional<Type *> SourceType = std::nullopt);
+ 
+-  std::string GetValueName(const Value *Operand);
++  std::string GetValueName(const Value *Operand, bool OwnName = false);
+ 
+   friend class CWriterTestHelper;
+ };

@@ -469,3 +469,47 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
   done
 done
+
+# Phis. A phi whose defined incoming values are all one value reads it at the
+# start of its block, and a phi shares one variable with its incoming
+# instructions when none of their values is needed while another is set, so
+# neither prints a copy on each edge. The C, with variables declared at the
+# start of each function and with -cbe-declare-locals-late, must compile
+# without a warning and print what LLVM's own code for the module prints,
+# also where sharing would be wrong. The phis that read their value or share
+# a variable must have no temporary, and the ones that cannot must keep one.
+"$cbe" "$source_root/cbe_phi_coalescing.ll" -o "$output/phi.c"
+"$cbe" -cbe-declare-locals-late "$source_root/cbe_phi_coalescing.ll" -o "$output/phi-late.c"
+for phi in pc1 pc2 pv2 pn pk st r q acc prev last ps pv k len; do
+  if grep -q "llvm_cbe_${phi}__PHI_TEMPORARY" "$output/phi.c"; then
+    echo "phi $phi: printed with a temporary" >&2; exit 1
+  fi
+done
+for phi in z psq pa; do
+  grep -q "llvm_cbe_${phi}__PHI_TEMPORARY" "$output/phi.c" || {
+    echo "phi $phi: printed without its temporary" >&2; exit 1; }
+done
+printf 'phi: no temporary for the phis read or sharing a variable\n'
+"$reference_clang" -O2 -c "$source_root/cbe_phi_coalescing.ll" \
+  -o "$output/phi-reference.o" > "$output/phi-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_phi_coalescing_driver.c" \
+  "$output/phi-reference.o" -o "$output/phi-reference" \
+  >> "$output/phi-reference-build.log" 2>&1
+"$output/phi-reference" > "$output/phi-reference.out"
+for form in phi phi-late; do
+  for cc in "${compilers[@]}"; do
+    for standard in c17 c23; do
+      name="$(basename -- "$cc")-$standard-$form"
+      "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/$form.c" \
+        -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+        cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+      "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_phi_coalescing_driver.c" \
+        -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+        cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+      "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+      cmp "$output/phi-reference.out" "$output/$name.out" || {
+        echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+      printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+    done
+  done
+done
