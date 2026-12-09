@@ -360,7 +360,7 @@ end
     y = [-0.4, 0.9]
     builds = map((0.2, -1.3)) do offset
         plan = model(; offset) | (; y)
-        @test ReactiveKernelsPPL._structural_cache(plan).model_builds.value === model.builds
+        @test ReactiveKernelsPPL._structural_cache(plan).model_builds === model.builds
         built = build_kernel(plan)
         q = prepare_sampler(built, plan, [0.3]; backend = _RP_BACKEND)
         v, g = LogDensityProblems.logdensity_and_gradient(q, [0.3])
@@ -505,6 +505,29 @@ end
     # Runtime inputs derive ports of the caller's own build, never the owner's.
     prepare_query(builds[3], plans[3], :sampler; inputs = (:X,))
     @test made(owner.graph) == 3
+end
+
+# A plan holds its model's owner through its lowering's structural cache, so it
+# keeps rebuilding from the owner after the caller drops the model, as with a
+# `from_wren` translation. Before, the owner was held weakly: the first
+# collection afterwards (an Enzyme preparation is enough) gave every later
+# build of the plan a fresh build. Once the plan is gone, the owner goes too.
+@testset "a plan keeps its model's owner after the caller drops the model" begin
+    PPL = ReactiveKernelsPPL
+    d = _rp_data(27)
+    plan, owner = let model = deepcopy(_RP_MODEL)
+        model(; P = 3, s0 = 2.0, X = d.X) | (; y = d.y), WeakRef(model.builds)
+    end
+    shared = PPL._sampler_build(build_kernel(plan), plan).spec
+    @test shared === owner.value.entry.spec
+    GC.gc()
+    @test owner.value isa PPL._ModelBuilds
+    @test PPL._sampler_build(build_kernel(plan), plan).spec === shared
+    plan = shared = nothing
+    GC.gc()
+    PPL._structural_cache(_rp_plan(7))   # the next lookup drops collected lowerings
+    GC.gc()
+    @test owner.value === nothing
 end
 
 @testset "a cached build calling other functions prepares on another private build" begin

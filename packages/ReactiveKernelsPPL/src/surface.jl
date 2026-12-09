@@ -1172,7 +1172,7 @@ function _lower_model_latest(m::RKPPLModel, supplied; conditioned = keys(m.condi
     for name in _conditioned_inputs(plan)
         values[_conditioned_input(name)] = pop!(values, name)
     end
-    _structural_cache(plan).model_builds = WeakRef(m.builds)
+    _structural_cache(plan).model_builds = m.builds
     return _with(plan; draw_source, documentation, marginalized_integers = integer_marginals), values
 end
 

@@ -106,7 +106,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
         replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
         return (; spec, layout, program = _program_identity(def))
     end
-    owner = _structural_cache(plan).model_builds.value
+    owner = _structural_cache(plan).model_builds
     # A package-image workload prepares its example in that image's evaluation
     # module. Keep the example graph out of the model's runtime lookup.
     spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
@@ -547,7 +547,7 @@ end
 # replayed from a `KernelBuildCache` shares the cache's private build instead.
 function _sampler_build(built, plan)
     _has_spec(built) || return built
-    shared = _owner_sampler_spec(_structural_cache(plan).model_builds.value, built.spec)
+    shared = _owner_sampler_spec(_structural_cache(plan).model_builds, built.spec)
     shared === nothing && (shared = _replayed_sampler_spec(built.spec))
     shared === nothing ? built : merge(built, (; spec = shared))
 end
@@ -561,7 +561,7 @@ _has_spec(built) = built isa NamedTuple && haskey(built, :spec) && built.spec is
 # derives ports of its own from it.
 function _query_build(built, plan, inputs)
     _has_spec(built) && inputs isa Tuple && isempty(inputs) || return built
-    shared = _owner_sampler_spec(_structural_cache(plan).model_builds.value, built.spec)
+    shared = _owner_sampler_spec(_structural_cache(plan).model_builds, built.spec)
     shared === nothing && (shared = _replayed_sampler_spec(built.spec))
     shared === nothing ? built : merge(built, (; spec = shared))
 end

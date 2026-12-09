@@ -30,7 +30,10 @@ reuses that preparation for its own data. A model whose program reaches a
 library function through its own module, such as `size` or, with `using
 LogExpFunctions`, `softmax`, is now eligible: before, any such name gave every
 binding a fresh build. The model's own functions, other captured values and
-names without a binding still do. Values are unchanged. A build whose graph
+names without a binding still do. A plan now keeps that build while the plan
+lives, also when the caller no longer holds the model, as with a plan from
+`from_wren`: before, the next garbage collection dropped it, and every later
+build of the plan started afresh. Values are unchanged. A build whose graph
 has been edited, and a query with runtime `inputs`, still prepare on the
 caller's own build.
 
