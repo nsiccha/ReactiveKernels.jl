@@ -22,6 +22,8 @@ const CUT_TOY = @rkppl begin
     lnrm = log(sum(cases) / length(cases))
     eta = lnrm .+ rho .* x .+ k .* sum(b)
     traj = exp.(eta) .* sigma
+    ehead = view(eta, 1:2)
+    lead = sum(ehead) * k
     y .~ Normal.(eta, sigma)
 end
 
@@ -104,6 +106,13 @@ end
     header_eta = cpp_header(built, bound; have = (:eta, :sigma), want = :traj, name = :cut_eta)
     @test occursin(r"double rk_lnrm, const double\* rk_eta_data, int64_t rk_eta_size, double rk_sigma, ", header_eta)
     @test !occursin("scale", header_eta)
+    # A given value the program computes as a view: the entry takes it dense.
+    at_head = prepare_query(built, bound, (:lead,); have = (:ehead,))
+    @test at_head(u, [0.5, 0.25]) ≈ 0.75 * prepare_query(built, bound, (:k,))(u) rtol = 1e-14
+    @test prepare(entry_kernel(built, bound; have = (:ehead,), want = :lead))(u, data, [0.5, 0.25]) ≈
+          at_head(u, [0.5, 0.25]) rtol = 1e-14
+    @test occursin(r"double rk_lnrm, const double\* rk_ehead_data, int64_t rk_ehead_size, ",
+                   cpp_header(built, bound; have = (:ehead,), want = :lead, name = :cut_head))
     # One source serves every binding of the program.
     other = cut_toy(; n = 7, K = 4)
     @test cpp_source(build_kernel(other), other; have = (:k, CUT_TAU), want = :traj,
@@ -123,7 +132,8 @@ end
         @test_skip "a C++17 compiler is needed to call the emitted entry"
     else
         source = join((cpp_source(built, bound; have = (:k, CUT_TAU), want = :traj, name = :cut_traj),
-                       cpp_source(built, bound; have = (:eta, :sigma), want = :traj, name = :cut_eta)), "\n")
+                       cpp_source(built, bound; have = (:eta, :sigma), want = :traj, name = :cut_eta),
+                       cpp_source(built, bound; have = (:ehead,), want = :lead, name = :cut_head)), "\n")
         mktempdir() do dir
             file, library = joinpath(dir, "cut.cpp"), joinpath(dir, "cut." * Libdl.dlext)
             write(file, source)

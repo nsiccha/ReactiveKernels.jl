@@ -25,11 +25,12 @@ are recorded in the git history only.
   by its path (`Symbol("delays.delay_params")`). The entry's inputs are
   `unconstrained`, the model's data, the data entry's values, then the given
   values under the names `have` gives them, a submodel's return included,
-  each typed as the program declares it or else as its value at the binding,
-  so a caller (and the R and WebAssembly bindings) never names a
-  binding-internal port such as `_rkppl_value_s`, which a cut of
-  `built.spec` takes. `entry_kernel` takes the given values as inputs of
-  their own after the data record.
+  each typed as the program declares it or else as its value at the binding
+  (an array dense, also where the program computes a view), so a caller
+  (and the R and WebAssembly bindings) never names a binding-internal port
+  such as `_rkppl_value_s`, which a cut of `built.spec` takes.
+  `entry_kernel` takes the given values as inputs of their own after the
+  data record.
 - `prepare_query(built, plan, want; have)` is the same cut natively: the
   query is called `q(u, given...)`, before any runtime `inputs`.
 - A cut that reads no coordinate of `unconstrained` leaves it unread, and its

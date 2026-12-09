@@ -56,8 +56,9 @@ The entry then computes `want` from them, the data and `unconstrained`, as
 the data by the model's names: the given values follow the data entry's
 values, in the order `have` names them, each under the name `have` gives it,
 and with the type the program declares for it or else the type of its value at
-the binding. `unconstrained` stays the first input; a cut that reads
-none of its coordinates leaves it unread, and its length is then not checked.
+the binding, an array dense. `unconstrained` stays the first input; a cut that
+reads none of its coordinates leaves it unread, and its length is then not
+checked.
 `have` may not name `unconstrained`, a datum or a value the data entry
 computes, and the data entry takes none.
 
@@ -359,15 +360,15 @@ function _cpp_entry_plan(built, plan, want, gradient, have)
     # `plan` keeps one input per value asked for, in order, under the value's
     # own name: a given value reached through an alias (`sigma`, a submodel's
     # return `sigma.scale`) arrives under its alias class's name. A given
-    # value's port takes its declared type when concrete, else the type of its
-    # value, which one native evaluation gives, as it gives `entry_data` the
-    # normalizer sums.
+    # value's port takes its declared type when concrete, else the type the
+    # caller passes its value as (`_entry_type`), which one native evaluation
+    # gives, as it gives `entry_data` the normalizer sums.
     length(p.have) == length(have) || throw(ContractValidationError("[cpp] `have` " *
         "names a value the entry already takes as another input; name each value once"))
     slots = [i for (i, nm) in enumerate(have) if nm in given]
     untyped = [i for i in slots if !isconcretetype(input_types[i])]
     for (i, value) in zip(untyped, _folded_values(built, plan, [have[i] for i in untyped]))
-        input_types[i] = typeof(value)
+        input_types[i] = _entry_type(value)
     end
     for i in slots
         labels[p.have[i].name] = have[i]
@@ -392,6 +393,13 @@ function _entry_boundary(built, plan, what)
 end
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T
+
+# The type an entry's caller passes a given value as: an array dense, as the
+# C ABI takes it (a value the program computes may be a view), a tuple
+# elementwise, anything else as it is.
+_entry_type(x) = typeof(x)
+_entry_type(::AbstractArray{T,N}) where {T,N} = Array{T,N}
+_entry_type(x::Tuple) = Tuple{map(_entry_type, x)...}
 
 # The likelihoods' data-only normalizer sums the program computes
 # (`_normalizer_names`), sorted: native preparation folds them to constants,

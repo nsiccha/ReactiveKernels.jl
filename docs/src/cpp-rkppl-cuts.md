@@ -12,7 +12,7 @@ computing them: a parameter, a definition, or a submodel's value by its path,
 such as `Symbol("delays.delay_params")`. The given values follow the data
 entry's values, in the order `have` names them, each under the name `have`
 gives it and with the type the program declares for it, or else the type of
-its value at the binding:
+its value at the binding, an array dense:
 
 ```@example cppcuts
 using ReactiveKernels, ReactiveKernelsPPL
