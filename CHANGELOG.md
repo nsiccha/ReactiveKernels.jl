@@ -151,7 +151,6 @@ anonymous function itself (`ReactiveKernels._jax_lambda_call`), for example
 by translating the function's body in line on its translated arguments
 (`ReactiveKernels._jax_inline_lambda`). Without such a translation, an
 anonymous function in model code remains an emission error.
-
 ## 0.1.592
 
 On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,
