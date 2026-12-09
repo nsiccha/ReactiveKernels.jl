@@ -8021,6 +8021,12 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal})
         fixed = Tuple(_jax_dataless(a) ? a.T.instance : nothing for a in args)
         return _jax_broadcast(ctx, _JaxStableForm(f, fixed), args[.!_jax_dataless.(args)])
     end
+    # A broadcast over numbers alone is the scalar call: Julia materializes
+    # `f.(a, b)` as `f(a, b)`, a number. The scalar call keeps a static
+    # operand static, so `nlags .- 1` of a static integer sizes an array
+    # while tracing, as `nlags - 1` does.
+    !isempty(args) && all(a -> a.T isa Type && a.T <: Number, args) &&
+        return _jax_call(ctx, f, args)
     args = _jax_row_operands(args)
     # A packed row computes each element only when a consumer visits it.
     if ctx.host === nothing && ctx.mod.layout === :chains &&

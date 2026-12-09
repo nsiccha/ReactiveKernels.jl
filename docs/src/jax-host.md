@@ -82,7 +82,7 @@ otherwise they use a scalar map.
 
 One emitted module serves changed row lengths and branch decisions.
 Changed group sizes can trigger JAX recompilation.
-A prepared integer or `Bool` read only in arithmetic is traced; any other use (a size, range, index, branch) makes it a `StaticInt`.
+A prepared integer or `Bool` read only in arithmetic is traced; any other use (a size, range, index, branch) makes it a `StaticInt`, through dotted arithmetic too (`n .- 1`, RK 0.1.604).
 
 ## Checks decided in prepare_data
 

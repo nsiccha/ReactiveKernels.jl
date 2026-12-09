@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.604
+
+`jax_source` translates a broadcast over numbers alone as the scalar call
+Julia computes: `f.(a, b)` of numbers materializes as `f(a, b)`. A static
+integer, such as a prepared integer that sizes an array, then stays static
+through elementwise arithmetic as it does through the undotted spelling, so
+`n .- 1`, `n .+ 1` or `(n .+ 1) .* 2` can size an array a loop fills. Before,
+the dotted spelling made the result a traced value, and the allocation it
+sized raised `JAXEmissionError` ("an array whose length depends on data").
+BayesianRegressionModels' formulas write their arithmetic elementwise, so a
+truncation point `D = delay_max + 1` reaches ReactiveKernels as
+`delay_max .+ 1` (`test/test_jax_static_broadcast.jl`).
+
 ## 0.1.603
 
 `cpp_source` decides a type test of types known while translating, as Julia's
