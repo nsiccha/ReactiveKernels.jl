@@ -376,17 +376,26 @@ end
 # negation of an array). Recognize the selected method's single broadcast,
 # using the actual dense operand type. A specialized whole-array overload
 # with different semantics keeps its original rows.
+#
+# Julia 1.10 writes the globals into the call
+# (`Base.broadcast_preserving_zero_d(Base.:-, _2)`); 1.12 and later load each
+# into a statement of its own (`%1 = Base.broadcast_preserving_zero_d`,
+# `%2 = Base.:-`, `(%1)(%2, _2)`). Such a load is resolved into its use, so
+# both lowerings must still consist of the one call and its return.
 function _cell_broadcast_wrapper(f, T)
     f isa Function && !(f isa Core.Builtin) && T <: Vector && hasmethod(f, Tuple{T}) || return false
     method = which(f, (T,))
     !isdefined(method, :generator) && isdefined(method, :source) && method.source !== nothing || return false
     code = Base.uncompressed_ast(method).code
-    length(code) == 2 || return false
-    call, ret = code
-    Meta.isexpr(call, :call, 3) && call.args[1] === GlobalRef(Base, :broadcast_preserving_zero_d) &&
-        call.args[2] isa GlobalRef && call.args[3] === Core.SlotNumber(2) &&
-        ret isa Core.ReturnNode && ret.val === Core.SSAValue(1) || return false
-    op = call.args[2]
+    resolve(x) = x isa Core.SSAValue && code[x.id] isa GlobalRef ? code[x.id] : x
+    body = filter(i -> !(code[i] isa GlobalRef), eachindex(code))
+    length(body) == 2 || return false
+    call, ret = code[body[1]], code[body[2]]
+    Meta.isexpr(call, :call, 3) || return false
+    callee, op, operand = map(resolve, call.args)
+    callee === GlobalRef(Base, :broadcast_preserving_zero_d) &&
+        op isa GlobalRef && operand === Core.SlotNumber(2) &&
+        ret isa Core.ReturnNode && ret.val === Core.SSAValue(body[1]) || return false
     isconst(op.mod, op.name) && _cell_lazy_broadcast(getglobal(op.mod, op.name), (T,)) !== Any
 end
 
