@@ -16,6 +16,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.605
+
+`cpp_source` translates calls with keyword arguments, `f(x; k = v)`: it binds
+the keyword formals of the method the positional argument types select, as
+Julia's keyword sorter does. A passed keyword is an argument of the translated
+body; an omitted one runs its default in the method's scope, left to right;
+a missing required keyword, an unknown keyword or a value of another declared
+type raises `CppEmissionError`. This covers `@traceable` keyword methods, as
+`jax_source` already did, including a call that omits an optional positional
+argument. Before, any keyword call raised `CppEmissionError` ("source construct
+`parameters` is not translated yet"). Splatted keyword arguments are not
+translated.
+
+`TraceableSource` takes the method's keyword formals as `keywords`, written as
+after the `;` (`k`, `k::T`, `k = default`), so a source provider can hand over
+a method with keyword formals: `jax_source` and `cpp_source` ask the providers
+for a keyword call with its positional argument types and bind the declared
+formals. A provided source without keyword formals still serves calls without
+keywords; for a keyword call `jax_source` keeps translating it from lowered
+code and `cpp_source` refuses it. Existing providers are unchanged.
+
 ## 0.1.604
 
 `jax_source` translates a broadcast over numbers alone as the scalar call

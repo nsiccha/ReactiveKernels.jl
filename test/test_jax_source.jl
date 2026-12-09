@@ -2874,6 +2874,46 @@ register_source_provider!(jax_test_provider)
     @test_throws "the argument name `x` twice" TraceableSource((:x, :x), :x, @__MODULE__)
 end
 
+# A generated method with keyword formals: its provider declares them, and a
+# keyword call binds them and runs the omitted defaults.
+const JAX_KEYWORD_BODY = quote
+    total = zero(x)
+    for j in 1:k
+        total += x * j / scale
+    end
+    total
+end
+@eval jax_test_keywords(x; k::Int, scale = 2.0) = $JAX_KEYWORD_BODY
+JAX_GENERATED_SOURCES[jax_test_keywords] = TraceableSource((:x,), JAX_KEYWORD_BODY, @__MODULE__;
+    keywords = (:(k::Int), :(scale = 2.0)))
+@kernel jax_keywords(x::Float64) = begin
+    y = jax_test_keywords(x; k = 3) + jax_test_keywords(x; k = 2, scale = 0.5)
+end
+
+@testset "jax_source: a provided method's keyword formals bind a keyword call" begin
+    try
+        # Without the provider's source, the keyword call has no translation.
+        JAX_PROVIDER_MODE[] = :off
+        @test_throws "keyword arguments to `jax_test_keywords` have no JAX translation" jax_source(
+            jax_keywords; want = :y)
+        JAX_PROVIDER_MODE[] = :on
+        src = jax_source(jax_keywords; want = :y)
+        @test occursin("jax.lax.fori_loop(", string(src))
+        if !rk_jax_available()
+            @test_skip false
+        else
+            native = prepare(jax_keywords; want = :y)
+            for x in (0.7, -1.3)
+                r = rk_jax_evaluate(src, "kernel", (x,); grad = true)
+                @test r.value ≈ native(x) ≈ jax_test_keywords(x; k = 3) + jax_test_keywords(x; k = 2, scale = 0.5)
+                @test r.grad ≈ only(rk_fd_gradient(u -> native(only(u)), [x])) rtol = 1e-6
+            end
+        end
+    finally
+        JAX_PROVIDER_MODE[] = :off
+    end
+end
+
 # Shape guards must translate their diagnostics without descending into
 # Julia's printing internals (snag jax-dimension-gu-a59f4726). Keep the guard
 # inside a helper, as generated source providers and ordinary callers do.

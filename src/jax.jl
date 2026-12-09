@@ -8724,12 +8724,14 @@ function _jax_traceable_body(ctx::_JaxContext, f, args::Vector{_PyVal}, kw = Pai
         called = try which(calltypes) catch; nothing end
         (called === nothing || called.sig != expected) && (source = nothing)
     end
-    if source === nothing
-        isempty(kw) || return nothing
-        source = _traceable_source(typeof(f), types...)
-    end
+    source === nothing && isempty(kw) && (source = _traceable_source(typeof(f), types...))
     # A method a package generates: its source from a registered provider.
+    # Julia selects the method of a keyword call by its positional argument
+    # types alone, so a keyword call asks the same question; only a source
+    # that declares keyword formals binds the call's keywords. Without them
+    # the call keeps its translation from lowered code.
     source === nothing && (source = _provided_source(f, types))
+    source === nothing || isempty(kw) || length(source) >= 7 || (source = nothing)
     source === nothing && return nothing
     names, body, mod = source
     length(source) >= 5 && (body = _jax_static_parameters(body, source[5]))
