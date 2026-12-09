@@ -1014,27 +1014,31 @@ function _plan_selection(g::Graph, have_ids::Set{ValueId}, want_ids::Vector{Valu
 end
 
 # Diagnose why `want` cannot be produced: report the values on the missing
-# frontier that have no available producer (gist §16).
+# frontier that have no available producer (gist §16). Reachability is over
+# value classes, as the planner's selection is: a recipe reads the value it was
+# built with, which can be an alias of a HAVE value (a spliced call's formal is
+# one of its actual), and that value is available too.
 function _impossible_message(g::Graph, have::Set{ValueId}, want::Vector{ValueId}, cand::Vector{Int})
     # A value is reachable if in `have` or produced by a candidate whose inputs
     # are (transitively) reachable.
-    reachable = copy(have)
+    reachable = Set{ValueId}(canon_id(g, id) for id in have)
     changed = true
     while changed
         changed = false
         for rid in cand
             r = g.recipes[rid]
-            if all(inp -> inp.id in reachable, r.inputs)
+            if all(inp -> canon_id(g, inp.id) in reachable, r.inputs)
                 for o in r.outputs
-                    if !(o.id in reachable)
-                        push!(reachable, o.id)
+                    cid = canon_id(g, o.id)
+                    if !(cid in reachable)
+                        push!(reachable, cid)
                         changed = true
                     end
                 end
             end
         end
     end
-    missing_wants = [w for w in want if !(w in reachable)]
+    missing_wants = [w for w in want if !(canon_id(g, w) in reachable)]
     io = IOBuffer()
     havestr = join(sort([string(g.values[i].name) for i in have]), ", ")
     println(io, "Cannot produce ",
@@ -1058,6 +1062,7 @@ function _impossible_message(g::Graph, have::Set{ValueId}, want::Vector{ValueId}
 end
 
 function _collect_blocked!(blocked, g, vid, reachable, have)
+    vid = canon_id(g, vid)
     (vid in reachable) && return
     (vid in blocked) && return
     push!(blocked, vid)

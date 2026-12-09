@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.597
+
+A `PlanningError`'s missing frontier names the inputs a cut really lacks. A
+spliced `@kernel` call's argument port (`weekly.day_of_week` for
+`weekly = day_of_week_effect(…, day_of_week)`) is an alias of the caller's
+argument, so it is available whenever that argument is in HAVE. The
+diagnostic tested the port's own identity against HAVE, not its value's, and
+listed every such port as `has no producer and is not in HAVE`, even with its
+data given and bound; recipes reading it were reported unavailable as well.
+The frontier is now computed over values as planning selects them, so its
+`has no producer` lines are the inputs to add, such as `unconstrained` behind
+a parameter a call's argument reads. Planning itself is unchanged.
+Test: `test/test_planning_frontier.jl`.
+
 ## 0.1.596
 
 `cpp_r_bindings` reads a named input list in one pass. Each binding now finds
