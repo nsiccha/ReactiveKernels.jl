@@ -97,6 +97,23 @@ Enzyme 0.13.221 raises `EnzymeNoDerivativeError` in the storage-overlap
 check when differentiating the same writer in reverse mode. A standalone
 reproducer is in `benchmark/enzyme_prepare_into_overlap.jl`.
 
+## Rows read at an index
+
+A row-wise product of a matrix with rows of a table read at an index,
+`vec(sum(A .* table[k, :]; dims=2))` or `sum(table[k, :] .* A; dims=2)`, the
+product on a line of its own or not, is one loop in the programs `prepare` and
+`prepare_nonallocating` compile when nothing else reads the gathered rows or
+their product (RK 0.1.608). Each row reads its table row in place and adds its
+products in column order, so the values equal the literal operations bit for
+bit, and a `prepare_nonallocating` program fills them into a buffer it reuses.
+Ordinary reverse mode differentiates that loop: it adds each row's cotangent
+into the table row it read and keeps neither the gathered rows nor their
+product. A `Float32` or
+`Float64` `Matrix`, or a contiguous view of one, with an index vector of
+machine integers takes the loop. Other types, offset axes, a one-row matrix and
+mismatched sizes keep the literal operations and their errors, and so does a
+value a plate cell reads at its own rows.
+
 ## Generated program
 
 The generated expression makes the buffer boundary inspectable.

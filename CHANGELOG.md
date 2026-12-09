@@ -16,6 +16,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.608
+
+A native program reads rows of a table at an index in place when it multiplies
+them by a matrix and sums each row: `vec(sum(A .* table[k, :]; dims=2))`, also
+`sum(table[k, :] .* A; dims=2)`, `dropdims(…; dims=2)` or the product on a line
+of its own, when nothing else reads the gathered rows or their product.
+`prepare`, `prepare_nonallocating` and the kernels they call compute it as one
+loop over the rows with the same values, bit for bit, and a non-allocating
+program fills it into a buffer it reuses. Ordinary reverse mode differentiates
+that loop, adding each row's cotangent into the table row it read. Before, the
+program copied the gathered rows and their product on every call, and reverse
+mode kept both: BayesianRegressionModels' grouped HSGP term (`hsgp(t; by = g)`)
+is this shape. On 5,000 rows of 40 columns in 40 groups, Enzyme Reverse
+through a non-allocating kernel went from 3.3 ms and 3.2 MB per gradient to
+0.12 ms and 32 bytes, and its value from 0.27 ms and 1.6 MB to 0.07 ms and
+16 bytes (snag `native-gradient-d1cad062`,
+`test/test_nonallocating_gathered_row_sums.jl`).
+The position residual's loop (`prepare_batched`) is the same, now row by row.
+A value a plate cell reads at its own rows, other element or index types,
+offset axes, a one-row matrix and mismatched sizes keep the literal operations;
+source emitters (`jax_source`, `cpp_source`, `js_source`) are unchanged.
+
 ## 0.1.607
 
 A non-allocating program types a lazy branch's value by Julia's inference of
