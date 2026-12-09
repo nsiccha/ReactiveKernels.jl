@@ -71,6 +71,12 @@ function _location_scale_graph(name, args, nonnegative)
     _graph_call(name, _float_argument(location), _checked_argument(scale, nonnegative))
 end
 
+# Distributions' functions of a law, applied in a definition to a constructor,
+# call the RK law's endpoint of the same name (`_law_value_arguments`).
+for f in (:logpdf, :cdf, :ccdf, :logcdf, :logccdf, :quantile)
+    @eval ReactiveKernelsPPL._law_function_endpoint(::typeof(Distributions.$f)) = $(QuoteNode(f))
+end
+
 ReactiveKernelsPPL.sampling_distribution_graph(::Type{Distributions.Normal}, args::Tuple) =
     _location_scale_graph(:normal, args, true)
 ReactiveKernelsPPL.sampling_distribution_graph(::Type{Distributions.LogNormal}, args::Tuple) =
