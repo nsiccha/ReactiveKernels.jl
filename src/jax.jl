@@ -173,6 +173,13 @@ struct _JaxAggregate
     T::Type
     fields::Vector{_PyVal}
 end
+# `value.endpoint` of a `KernelObjectValue`: the endpoint's kernel over the
+# value's parameters (`_kernel_object_value_endpoint`), called with the
+# endpoint's own arguments.
+struct _JaxKernelObjectEndpoint
+    spec::KernelSpec
+    parameters::Vector{_PyVal}
+end
 # Field names are structural values, even after a Python local or helper
 # renames their expression. This metadata never stores numerical values.
 struct _JaxSymbols
@@ -4562,6 +4569,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
         return _jax_broadcast(ctx, f, values)
     end
     f = head isa Symbol && _jax_has_local(ctx, head) ? _jax_local_callable(ctx, head) :
+        _jax_local_rooted(ctx, head) ? _jax_callable(_jax_expr(ctx, head)) :
         _jax_resolve(ctx, head)
     f isa ADValueAndGradientKernel && return _jax_value_and_gradient(ctx, f, positional, kwargs)
     if isempty(kwargs) && isempty(ctx.locals)
@@ -8720,6 +8728,64 @@ function _jax_call_positional(ctx::_JaxContext, spec::KernelSpec, args::Vector{_
     _jax_call_positional(ctx, k, args)
 end
 
+# A kernel object called with values (`lognormal(mu, s)`,
+# `gamma(; shape, scale)`): its `KernelObjectValue`, held while translating as
+# the record of its parameters behind the object itself, a structural first
+# field. It is translation-only (`_jax_translation_only`), so a function it is
+# passed to is translated in place; there a field read is the parameter, and
+# an endpoint the call of the endpoint's kernel (`_jax_kernel_object_property`).
+function _jax_call_positional(ctx::_JaxContext, f::Union{_KernelObjectSkeleton,KernelObjectSpec},
+                              args::Vector{_PyVal})
+    names = _kernel_object_parameter_names(f)
+    names isa Tuple{Vararg{Symbol}} && length(names) == length(args) ||
+        _jax_error("the kernel object `", f, "` called with ", length(args), " value(s); its ",
+                   "parameters are ", names === nothing ? "named only" : join(names, ", "),
+                   _jax_where(ctx))
+    _jax_kernel_object_value(ctx, f, names, args)
+end
+function _jax_call_keywords(ctx::_JaxContext, f::Union{_KernelObjectSkeleton,KernelObjectSpec},
+                            args::Vector{_PyVal}, kw)
+    isempty(kw) && return _jax_call_positional(ctx, f, args)
+    isempty(args) && !all(p -> first(p) in (:have, :want), kw) ||
+        _jax_error("the kernel object `", f, "` called with both positional and named ",
+                   "parameters, or as a graph view", _jax_where(ctx))
+    _jax_kernel_object_value(ctx, f, Tuple(first.(kw)), _PyVal[last(p) for p in kw])
+end
+function _jax_kernel_object_value(ctx::_JaxContext, f, names, args::Vector{_PyVal})
+    for a in args
+        _jax_translation_only(a) && _jax_error("the kernel object `", f, "` called with `",
+            a.code, "`: a kernel-valued port has no JAX translation", _jax_where(ctx))
+    end
+    P = NamedTuple{names,Tuple{(_jax_argument_type(a) for a in args)...}}
+    T = KernelObjectValue{typeof(f),P}
+    _PyVal("<" * string(_kernel_object_name(_kernel_object_skeleton(f))) * ">",
+           _JaxAggregate(T, _PyVal[_PyVal("<kernel object>", _JaxCallable(f)); args]),
+           all(a -> a.static, args))
+end
+function _jax_kernel_object_property(ctx::_JaxContext, x::_PyVal, name::Symbol)
+    object = _jax_callable(x.T.fields[1])
+    names = fieldnames(x.T.T.parameters[2])
+    parameters = x.T.fields[2:end]
+    k = findfirst(==(name), names)
+    k === nothing || return parameters[k]
+    name === :object && return x.T.fields[1]
+    name === :parameters && return _PyVal("<tuple>",
+        _JaxAggregate(x.T.T.parameters[2], parameters), all(p -> p.static, parameters))
+    spec = try
+        _kernel_object_value_endpoint(object, names, name)
+    catch err
+        err isa ArgumentError || rethrow()
+        _jax_error(err.msg, _jax_where(ctx))
+    end
+    _PyVal("<" * string(name) * ">", _JaxCallable(_JaxKernelObjectEndpoint(spec, parameters)))
+end
+_jax_call_positional(ctx::_JaxContext, e::_JaxKernelObjectEndpoint, args::Vector{_PyVal}) =
+    _jax_call_positional(ctx, e.spec, _PyVal[e.parameters; args])
+# A call head read from a local (`d.cdf(x)`): its value, called.
+_jax_local_rooted(ctx::_JaxContext, ex) = ex isa Symbol ? _jax_has_local(ctx, ex) :
+    ex isa Expr && ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
+        _jax_local_rooted(ctx, ex.args[1])
+
 # A `@traceable` helper, or a method whose source a registered provider
 # supplies: its authored body over the arguments, as the compiled
 # path reads it. Its locals are scoped to the call.
@@ -9845,6 +9911,8 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
 end
 
 function _jax_property(ctx, x::_PyVal, name)
+    x.T isa _JaxAggregate && x.T.T <: KernelObjectValue &&
+        return _jax_kernel_object_property(ctx, x, name)
     if x.T isa Type && x.T !== Union{} && x.T <: _JaxReducedQR
         name === :R && return _jax_qr_component(ctx, x, 2)
         name === :Q && return _jax_qr_component(ctx, x, 1)
@@ -10048,6 +10116,9 @@ function _jax_define!(ctx::_JaxContext, g::Graph, v::Value, val::_PyVal; bind::B
     # spelled a number, not a name.
     bind && ctx.host === nothing && val.static && !haskey(ctx.scope.hints, id) &&
         occursin('#', String(v.name)) && _jax_numeric_literal(val.code) && (bind = false)
+    # A value that exists only while translating (a law value, a callable)
+    # has no Python value to bind, as in `_jax_bind!`: its readers use it.
+    _jax_translation_only(val) && (bind = false)
     if bind
         name = _jax_fresh(ctx, get(ctx.scope.hints, id, v.name))
         _jax_emit!(ctx, name * " = " * val.code)
@@ -10214,6 +10285,12 @@ end
 _jax_call_positional(ctx::_JaxContext, op::_TypeOperation, inputs::Vector{_PyVal}) =
     _jax_call(ctx, _type_operation_type(op), inputs)
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_TypeOperation, inputs) =
+    _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
+
+# A kernel object called with values as a recipe of its own
+# (`d = lognormal(mu, s)`): its value, as in authored source.
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
+            op::Union{_KernelObjectSkeleton,KernelObjectSpec}, inputs) =
     _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
 
 # A port `record_input` reads from a record: the field read `record.Name`.

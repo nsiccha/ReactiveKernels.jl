@@ -1883,8 +1883,8 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         Set{Symbol}(nm for (nm, _, _, _) in plate_specs),
         Set{Symbol}(st for s in scans for st in s.states))
     _check_plate_prior_reads(plate_specs, model_names)
-    det = Pair{Symbol,Any}[nm => _resolve_module_calls(rhs, mod, model_names,
-        "definition `$nm = $(repr(rhs))`") for (nm, rhs) in det]
+    det = _law_value_definitions(Pair{Symbol,Any}[nm => _resolve_module_calls(rhs, mod,
+        model_names, "definition `$nm = $(repr(rhs))`") for (nm, rhs) in det])
     map!(s -> _scan_module_calls(s, mod, model_names), scans, scans)
     # Prior expression arguments hoist to synthetic definitions, resolved
     # exactly like a definition holding the same expression.
@@ -3879,6 +3879,95 @@ _call_head_value(h::GlobalRef) = getglobal(h.mod, h.name)
 _call_head_value(h::QuoteNode) = h.value
 _call_head_value(h::Expr) = _eval_type_application(h, _call_head_value)
 _call_head_value(h) = h
+
+# A distribution constructor written as a value (`d = LogNormal(mu, sigma)`, or
+# passed to a function: `censored_pmf(LogNormal(mu, sigma); D = 15)`) is RK's
+# own law at those parameters: the object a `~` of the same constructor lowers
+# to (`sampling_distribution_graph`), never a Distributions.jl struct. Called
+# with values in the recipe, it is a `KernelObjectValue` the function
+# receives, which `jax_source` and `cpp_source` translate. A plate cell's
+# locals and value are rewritten as definitions are.
+#
+# A function of a law that the law has as an endpoint (`logpdf(Normal(mu, s),
+# x)`, or `logpdf(d, x)` of a definition `d` holding a law;
+# `_law_function_endpoint`) calls that endpoint (`normal(mu, s).logpdf(x)`),
+# the form `~` lowers to. A name's law is constructed in place for the call
+# (`_constructed_endpoint_head`): `laws` maps each name holding a law to its
+# construction.
+function _law_value_definitions(det::Vector{Pair{Symbol,Any}})
+    # First the laws the definitions hold, then every read of them: a
+    # definition may read one defined after it.
+    laws = Dict{Symbol,Any}()
+    for (nm, rhs) in det
+        law = _law_value(rhs, laws)
+        _law_object_call(law) && (laws[nm] = law)
+    end
+    Pair{Symbol,Any}[nm => _law_value(rhs, laws) for (nm, rhs) in det]
+end
+# An expression as a value: a constructor call is the law.
+function _law_value(a, laws::Dict{Symbol,Any})
+    Meta.isexpr(a, :parameters) &&
+        return Expr(:parameters, Any[_law_value(p, laws) for p in a.args]...)
+    Meta.isexpr(a, :kw, 2) && return Expr(:kw, a.args[1], _law_value(a.args[2], laws))
+    a = _law_value_arguments(a, laws)
+    Meta.isexpr(a, :call) && !isempty(a.args) && _is_constructor_head(a.args[1]) || return a
+    binding = _call_head_value(a.args[1])
+    binding isa Type || return a
+    law = sampling_distribution_graph(binding, Tuple(a.args[2:end]))
+    law isa Expr ? law : a
+end
+# An expression's arguments as values, and a law's functions as its endpoints.
+# A lambda or generator is left as written: its locals may shadow a law's name.
+function _law_value_arguments(ex, laws::Dict{Symbol,Any})
+    ex isa Expr || return ex
+    ex.head in (:quote, :->, :generator) && return ex
+    _is_plate_column_call(ex) && return _law_value_plate_column(ex, laws)
+    if ex.head === :call && !isempty(ex.args)
+        head = ex.args[1]
+        args = Any[_law_value(a, laws) for a in ex.args[2:end]]
+        endpoint = _is_constructor_head(head) ? _law_function_endpoint(_call_head_value(head)) : nothing
+        law = isempty(args) ? nothing : _law_construction(args[1], laws)
+        endpoint isa Symbol && law !== nothing &&
+            endpoint in ReactiveKernels.kernel_endpoint_names(_call_head_value(law.args[1])) &&
+            return Expr(:call, Expr(:., law, QuoteNode(endpoint)), args[2:end]...)
+        return Expr(:call, head, args...)
+    end
+    Expr(ex.head, Any[_law_value_arguments(a, laws) for a in ex.args]...)
+end
+# A plate cell (`_plate_column_call`): its locals in order, then its value. A
+# local, and the cell's index, shadow a definition of the same name, so a law
+# reading one is not constructed in place where it is shadowed.
+function _law_value_plate_column(ex, laws::Dict{Symbol,Any})
+    spec = ex.args[2]
+    cell = copy(laws)
+    _law_value_shadow!(cell, spec.args[1].value)
+    body = Expr(:block, Any[_law_value_cell_local!(cell, st) for st in spec.args[2].value.args]...)
+    resolved = copy(spec.args)
+    resolved[2] = QuoteNode(body)
+    resolved[3] = QuoteNode(_law_value(spec.args[3].value, cell))
+    Expr(:call, ex.args[1], Expr(:tuple, resolved...), ex.args[3:end]...)
+end
+function _law_value_cell_local!(cell::Dict{Symbol,Any}, st)
+    Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || return st
+    value = _law_value(st.args[2], cell)
+    _law_value_shadow!(cell, st.args[1])
+    _law_object_call(value) && (cell[st.args[1]] = value)
+    Expr(:(=), st.args[1], value)
+end
+function _law_value_shadow!(laws::Dict{Symbol,Any}, name)
+    name isa Symbol || return laws
+    delete!(laws, name)
+    filter!(((_, law),) -> !(name in _value_symbols(law)), laws)
+end
+# The endpoint a function of a law calls (`logpdf` gives `:logpdf`), or
+# `nothing`; the Distributions extension names Distributions' functions.
+_law_function_endpoint(f) = nothing
+_law_object_call(a) = Meta.isexpr(a, :call) && !isempty(a.args) && a.args[1] isa GlobalRef &&
+    _call_head_value(a.args[1]) isa Union{KernelObjectSpec,ReactiveKernels._KernelObjectSkeleton}
+# The construction of the law an argument holds: the argument itself, or the
+# law of a name holding one.
+_law_construction(a::Symbol, laws::Dict{Symbol,Any}) = get(laws, a, nothing)
+_law_construction(a, laws::Dict{Symbol,Any}) = _law_object_call(a) ? a : nothing
 
 # A bare function name passed to a module function (`map(abs2, v)`) is the
 # function value, as in Julia; model names shadow it.

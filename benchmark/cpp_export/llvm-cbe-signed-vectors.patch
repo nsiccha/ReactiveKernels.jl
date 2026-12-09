@@ -1,0 +1,113 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 9f9666f..e6dc530 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -2999,12 +2999,32 @@ void CWriter::generateHeader(Module &M) {
+     Out << " r) {\n  ";
+     printTypeName(Out, RTy, isSigned);
+     Out << " c;\n";
++    // A relational comparison reads each element as the scalar comparison
++    // reads its operands (writeOperandWithCast): an integer as the signed C
++    // integer of its width under a signed predicate, a pointer as an integer.
++    // The vector struct holds the unsigned integer, or the pointer.
++    Type *ElemTy = (*it).second->getElementType();
++    Type *ElemCastTy = nullptr;
++    if (ICmpInst::isIntPredicate(Pred) && ICmpInst::isRelational(Pred)) {
++      if (ElemTy->isPointerTy())
++        ElemCastTy = TD->getIntPtrType(ElemTy);
++      else if (isSigned && !ElemTy->isIntegerTy(1))
++        ElemCastTy = ElemTy;
++    }
++    auto printElementCast = [&]() {
++      if (ElemCastTy) {
++        Out << "(";
++        printSimpleType(Out, ElemCastTy, isSigned);
++        Out << ")";
++      }
++    };
+     for (n = 0; n < l; n++) {
+       Out << "  c.vector[" << n << "] = ";
+       if (CmpInst::isFPPredicate((*it).first)) {
+         Out << "llvm_fcmp_" << getCmpPredicateName((*it).first) << "(l.vector["
+             << n << "], r.vector[" << n << "]);\n";
+       } else {
++        printElementCast();
+         Out << "l.vector[" << n << "]";
+         switch ((*it).first) {
+         case CmpInst::ICMP_EQ:
+@@ -3033,6 +3053,7 @@ void CWriter::generateHeader(Module &M) {
+           DBG_ERRS("Invalid icmp predicate!" << (*it).first);
+           errorWithMessage("invalid icmp predicate");
+         }
++        printElementCast();
+         Out << "r.vector[" << n << "];\n";
+       }
+     }
+@@ -3088,6 +3109,15 @@ void CWriter::generateHeader(Module &M) {
+       DstSigned = true;
+       break;
+     }
++    // The integer element of a cast between vectors that sext and sitofp
++    // read, and fptosi writes, as signed; none for an element of i1.
++    Type *SignedElemTy = nullptr;
++    if (isa<VectorType>(DstTy) && (SrcSigned || DstSigned)) {
++      SignedElemTy = cast<VectorType>(DstSigned && !SrcSigned ? DstTy : SrcTy)
++                         ->getElementType();
++      if (SignedElemTy->isIntegerTy(1))
++        SignedElemTy = nullptr;
++    }
+ 
+     Out << "static __forceinline ";
+     printTypeName(Out, DstTy, DstSigned);
+@@ -3108,6 +3138,23 @@ void CWriter::generateHeader(Module &M) {
+       printTypeName(Out, DstTy, DstSigned);
+       Out << " out;\n  } cast;\n";
+       Out << "  cast.in = in;\n  return cast.out;\n}\n";
++    } else if (SignedElemTy) {
++      // sext, sitofp and fptosi convert each element through the signed C
++      // integer of its width, as the scalar casts do (printCast); the vector
++      // struct holds the unsigned one. Converting a negative value to that
++      // directly would zero-extend, give a positive floating-point number,
++      // or, from floating point, be undefined.
++      Out << "  ";
++      printTypeName(Out, DstTy, DstSigned);
++      Out << " out;\n";
++      unsigned n, l = NumberOfElements(cast<VectorType>(DstTy));
++      cwriter_assert(cast<FixedVectorType>(SrcTy)->getNumElements() == l);
++      for (n = 0; n < l; n++) {
++        Out << "  out.vector[" << n << "] = (";
++        printSimpleType(Out, SignedElemTy, true);
++        Out << ")in.vector[" << n << "];\n";
++      }
++      Out << "  return out;\n}\n";
+     } else if (isa<VectorType>(DstTy)) {
+       Out << "  ";
+       printTypeName(Out, DstTy, DstSigned);
+@@ -3252,11 +3299,26 @@ void CWriter::generateHeader(Module &M) {
+     if (isa<VectorType>(OpTy)) {
+       Out << " r;\n";
+       unsigned n, l = NumberOfElements(cast<VectorType>(OpTy));
++      // sdiv, srem and ashr read each element as the signed C integer of its
++      // width, as the scalar helper's parameters do; the vector struct holds
++      // the unsigned one.
++      bool SignedElements =
++          isSigned && ElemTy->isIntegerTy() && !ElemTy->isIntegerTy(1);
+       for (n = 0; n < l; n++) {
+         Out << "  r.vector[" << n << "] = ";
+         if (mask)
+           Out << "(";
+-        if (opcode == BinaryNeg) {
++        if (SignedElements) {
++          Out << "(";
++          printSimpleType(Out, ElemTy, true);
++          Out << ")a.vector[" << n << "]";
++          Out << (opcode == Instruction::AShr   ? " >> "
++                  : opcode == Instruction::SDiv ? " / "
++                                                : " % ");
++          Out << "(";
++          printSimpleType(Out, ElemTy, true);
++          Out << ")b.vector[" << n << "]";
++        } else if (opcode == BinaryNeg) {
+           Out << "-a.vector[" << n << "]";
+         } else if (opcode == BinaryNot) {
+           Out << "~a.vector[" << n << "]";

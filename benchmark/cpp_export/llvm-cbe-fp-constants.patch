@@ -1,0 +1,69 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 9f9666f..831e678 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -1077,6 +1077,13 @@ bool CWriter::printConstantString(Constant *C, enum OperandContext Context) {
+ // only deal in IEEE FP).
+ 
+ // TODO copied from CppBackend, new code should use raw_ostream
++// A finite value is written as a C floating constant of its own type: with a
++// point or an exponent, and for a float with the suffix f. APFloat writes a
++// value without a fraction as an integer ("-0", "1"), which C reads as an
++// int: a negative zero became +0.0, and a variadic call passed an int. C
++// reads a decimal without the suffix as a double, and the shortest decimal
++// of a float, read as a double, is not the float's value: a comparison,
++// which the C does in double, told the two apart.
+ static inline std::string ftostr(const APFloat &V) {
+   if (&V.getSemantics() != &APFloat::IEEEdouble() &&
+       &V.getSemantics() != &APFloat::IEEEsingle()) {
+@@ -1084,19 +1091,26 @@ static inline std::string ftostr(const APFloat &V) {
+   }
+   SmallVector<char, 32> Buffer;
+   V.toString(Buffer);
+-  return std::string(Buffer.data(), Buffer.size());
++  std::string Str(Buffer.data(), Buffer.size());
++  if (V.isFinite()) {
++    if (Str.find_first_of(".eE") == std::string::npos)
++      Str += ".0";
++    if (&V.getSemantics() == &APFloat::IEEEsingle())
++      Str += 'f';
++  }
++  return Str;
+ }
+ 
+ static bool isFPCSafeToPrint(const ConstantFP *CFP) {
+-  bool ignored;
+   // Do long doubles in hex for now.
+   if (CFP->getType() != Type::getFloatTy(CFP->getContext()) &&
+       CFP->getType() != Type::getDoubleTy(CFP->getContext()))
+     return false;
++#if HAVE_PRINTF_A && ENABLE_CBE_PRINTF_A
++  bool ignored;
+   APFloat APF = APFloat(CFP->getValueAPF()); // copy
+   if (CFP->getType() == Type::getFloatTy(CFP->getContext()))
+     APF.convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven, &ignored);
+-#if HAVE_PRINTF_A && ENABLE_CBE_PRINTF_A
+   char Buffer[100];
+   snprintf(Buffer, sizeof(Buffer), "%a", APF.convertToDouble());
+   if (!strncmp(Buffer, "0x", 2) || !strncmp(Buffer, "-0x", 3) ||
+@@ -1104,6 +1118,7 @@ static bool isFPCSafeToPrint(const ConstantFP *CFP) {
+     return APF.bitwiseIsEqual(APFloat(atof(Buffer)));
+   return false;
+ #else
++  const APFloat &APF = CFP->getValueAPF();
+   std::string StrVal = ftostr(APF);
+ 
+   while (StrVal[0] == ' ')
+@@ -1114,8 +1129,10 @@ static bool isFPCSafeToPrint(const ConstantFP *CFP) {
+   if ((StrVal[0] >= '0' && StrVal[0] <= '9') ||
+       ((StrVal[0] == '-' || StrVal[0] == '+') &&
+        (StrVal[1] >= '0' && StrVal[1] <= '9')))
+-    // Reparse stringized version!
+-    return APF.bitwiseIsEqual(APFloat(atof(StrVal.c_str())));
++    // Reparse stringized version, as C reads it: a float constant as a float.
++    return APF.bitwiseIsEqual(
++        CFP->getType()->isFloatTy() ? APFloat(strtof(StrVal.c_str(), nullptr))
++                                    : APFloat(strtod(StrVal.c_str(), nullptr)));
+   return false;
+ #endif
+ }

@@ -1095,13 +1095,16 @@ end
 # caller adds to them leaves the others', and `extract` still answers a new
 # graph for every call. They share the recipes, values and operations, all
 # immutable, as builds replayed from one `KernelBuildCache` share theirs.
-# Nothing is kept while Julia writes a package image.
+# Nothing is kept while Julia writes a package image, nor from a generated
+# function's generator (`_kernel_object_value_body`), whose preparations skip
+# the code-level type-stability check that Julia forbids there: a kernel
+# prepared later must not reuse them unchecked.
 const _OBJECT_FULL_SPECS = IdDict{Any,Tuple{UInt,KernelSpec}}()
 const _OBJECT_FULL_SPECS_LOCK = ReentrantLock()
 const _OBJECT_FULL_SPECS_LIMIT = 256
 
 Base.@nospecializeinfer function _kernel_object_full_spec(@nospecialize(object))
-    ccall(:jl_generating_output, Cint, ()) == 0 ||
+    (ccall(:jl_generating_output, Cint, ()) == 0 && !ccall(:jl_is_in_pure_context, Bool, ())) ||
         return _kernel_object_built_full_spec(object)
     world = _task_world()
     kept = @lock _OBJECT_FULL_SPECS_LOCK get(_OBJECT_FULL_SPECS, object, nothing)
@@ -1214,12 +1217,241 @@ function _kernel_bind_object(object, args)
     KernelObjectSpec(skel, merge(existing, additions))
 end
 
-(skel::_KernelObjectSkeleton)(arg, rest...) = _kernel_bind_object(skel, (arg, rest...))
-(obj::KernelObjectSpec)(arg, rest...) = _kernel_bind_object(obj, (arg, rest...))
+(skel::_KernelObjectSkeleton)(arg, rest...) = _kernel_object_call(skel, (arg, rest...))
+(obj::KernelObjectSpec)(arg, rest...) = _kernel_object_call(obj, (arg, rest...))
 
-function (object::Union{_KernelObjectSkeleton,KernelObjectSpec})(;
-        have = _KERNEL_DEFAULT_BOUNDARY, want = _KERNEL_DEFAULT_BOUNDARY)
-    extract(object; have = have, want = want)
+# Kernels bind an object's kernel-valued ports; values bind its parameters
+# (`lognormal(1.0, 0.5)`), as the same call inside a kernel body reads.
+_kernel_is_kernel_argument(x) = x isa Union{KernelSpec,_KernelObjectSkeleton,KernelObjectSpec}
+function _kernel_object_call(object, args::Tuple)
+    any(_kernel_is_kernel_argument, args) || return _kernel_object_value(object, args)
+    all(_kernel_is_kernel_argument, args) || throw(ArgumentError(
+        "kernel object :$(_kernel_object_name(_kernel_object_skeleton(object))) called with " *
+        "both kernels and values; kernels bind its kernel-valued ports, values its parameters"))
+    _kernel_bind_object(object, args)
+end
+
+# `object(; have, want)` is the graph view `extract` returns; any other
+# keywords name parameters (`gamma(; shape = 2.0, scale = 3.0)`).
+(object::Union{_KernelObjectSkeleton,KernelObjectSpec})(; keywords...) =
+    _kernel_object_keyword_call(object, NamedTuple(keywords))
+_kernel_object_keyword_call(object, keywords::NamedTuple{N}) where {N} =
+    all(name -> name === :have || name === :want, N) ? extract(object; keywords...) :
+    KernelObjectValue(object, keywords)
+
+"""
+    KernelObjectValue{O,P}
+
+A method-bearing `@kernel` object of type `O`, such as the distribution law
+`lognormal`, with its parameters bound to values: the named tuple `P`. Calling
+the object with values outside a kernel body makes one, positionally in its
+authored parameter order or by name:
+
+```
+d = lognormal(1.0, 0.5)               # location, scale
+g = gamma(; shape = 2.0, scale = 3.0) # a named binding in place of `rate`
+```
+
+A function takes it as any value. `d.location` reads a parameter, `d.cdf(x)`
+runs the object's endpoint at these parameters (as `lognormal(location,
+scale).cdf(x)` does inline in a kernel body), and the type
+`KernelObjectValue{typeof(lognormal)}` selects a method. A kernel recipe may
+construct one and pass it to a `@traceable` function or one whose source a
+provider supplies; [`jax_source`](@ref) and [`cpp_source`](@ref) translate it
+as the record of its parameters, with its endpoints as kernel calls.
+
+The value holds its parameters alone: the object is its type, and `d.object`
+is the object `@kernel` defined for that type.
+"""
+struct KernelObjectValue{O,P<:NamedTuple}
+    parameters::P
+    KernelObjectValue{O}(parameters::P) where {O,P<:NamedTuple} = new{O,P}(parameters)
+end
+KernelObjectValue(object, parameters::NamedTuple) = KernelObjectValue{typeof(object)}(parameters)
+
+# The object of a value's type `O`: each `@kernel` object defines a method
+# where it is defined (`_kernel_object_value_definitions`), or `nothing`.
+_kernel_object_instance(::Type) = nothing
+function _kernel_object_of(::Type{O}) where {O}
+    object = _kernel_object_instance(O)
+    object === nothing && _kernel_object_unregistered(O)
+    object
+end
+@noinline _kernel_object_unregistered(O) = throw(ArgumentError(
+    "a value of the kernel object type $O, which was not defined by `@kernel`, has no " *
+    "object natively: define it with `@kernel` (`@kernel law = object(child)` for a " *
+    "specialization), or translate the value with `jax_source` or `cpp_source`"))
+# Two `@kernel` objects of one type would give one type two objects. A
+# method-bearing object's type is unique to its definition; two specializations
+# of one object binding equal children are one object.
+function _kernel_object_register(::Type{O}, object, name::Symbol) where {O}
+    existing = _kernel_object_instance(O)
+    existing === nothing || existing === object || throw(ArgumentError(
+        "@kernel object :$name has the type of the @kernel object " *
+        ":$(_kernel_object_name(_kernel_object_skeleton(existing))) but is a different " *
+        "object, so its values could not be told apart; bind children of different " *
+        "types, or reuse that object"))
+    nothing
+end
+
+# The authored positional parameter names, from the call signature's type.
+_kernel_signature_positional(::Type{<:_KernelCallSignature{P}}) where {P} = P
+_kernel_signature_positional(::Type) = nothing
+_kernel_snapshot_positional(::Type{<:_ChildSnapshot{S}}) where {S} = _kernel_signature_positional(S)
+_kernel_snapshot_positional(::Type) = nothing
+# A specialization's bound kernel ports (`normal = location_scale(standard_normal)`
+# binds `standard`) are not parameters of its values. Both name tuples are
+# known from the object's type, so the names fold while compiling.
+_kernel_object_parameter_names(object) = _kernel_unbound_parameters(
+    _kernel_snapshot_positional(typeof(getfield(
+        _kernel_pure_skeleton(_kernel_object_skeleton(object)), :spec_snapshot))),
+    keys(_kernel_object_bindings(object)))
+_kernel_unbound_parameters(::Nothing, bound) = nothing
+_kernel_unbound_parameters(names::Tuple, bound::Tuple) = _kernel_unbound_parameters(Val(names), Val(bound))
+@generated _kernel_unbound_parameters(::Val{N}, ::Val{B}) where {N,B} =
+    Tuple(n for n in N if !(n in B))
+
+function _kernel_object_value(object, args::Tuple)
+    names = _kernel_object_parameter_names(object)
+    names isa Tuple{Vararg{Symbol}} && length(names) == length(args) ||
+        _kernel_object_arity_error(object, names, length(args))
+    KernelObjectValue(object, NamedTuple{names}(args))
+end
+@noinline function _kernel_object_arity_error(object, names, count)
+    name = _kernel_object_name(_kernel_object_skeleton(object))
+    names isa Tuple ? throw(ArgumentError(
+        "kernel object :$name takes $(length(names)) parameter(s) " *
+        "$(join(names, ", ")), but received $count; name a different binding " *
+        "with keywords, as `:$name(; ...)`")) :
+    throw(ArgumentError("kernel object :$name has no positional parameters; " *
+                        "bind them by name, as `:$name(; ...)`"))
+end
+
+@inline function Base.getproperty(v::KernelObjectValue{O,P}, name::Symbol) where {O,P}
+    name === :object && return _kernel_object_of(O)
+    name === :parameters && return getfield(v, :parameters)
+    hasfield(P, name) && return getfield(getfield(v, :parameters), name)
+    _KernelObjectValueEndpoint{name}(v)
+end
+Base.propertynames(v::KernelObjectValue{O}, private::Bool = false) where {O} =
+    (fieldnames(typeof(getfield(v, :parameters)))...,
+     kernel_endpoint_names(_kernel_object_of(O))...)
+
+function Base.show(io::IO, v::KernelObjectValue{O}) where {O}
+    object = _kernel_object_instance(O)
+    print(io, object === nothing ? "KernelObjectValue{$O}" :
+              _kernel_object_name(_kernel_object_skeleton(object)), "(; ")
+    join(io, ("$k = $(repr(x))" for (k, x) in pairs(getfield(v, :parameters))), ", ")
+    print(io, ")")
+end
+
+# `v.cdf`: the endpoint `cdf` at `v`'s parameters, called with the endpoint's
+# own arguments.
+struct _KernelObjectValueEndpoint{E,V}
+    value::V
+end
+_KernelObjectValueEndpoint{E}(v::V) where {E,V} = _KernelObjectValueEndpoint{E,V}(v)
+@inline (endpoint::_KernelObjectValueEndpoint{E})(args...) where {E} =
+    _kernel_object_value_call(Val(E), getfield(endpoint, :value), args...)
+
+"""
+    _kernel_object_value_call(Val(endpoint), value::KernelObjectValue, args...)
+
+`value.endpoint(args...)`: the endpoint's planned recipes over the value's
+parameters and `args`, as source compiled for the value's type, the way a
+`@traceable` method runs `lognormal(a, b).cdf(x)`. Each `@kernel` object,
+method-bearing or a specialization `@kernel name = object(child)`, adds a
+generated method for its values where it is defined
+(`_kernel_object_value_definitions`), so the call is concretely typed and
+looks up no kernel at run time. An object bound without `@kernel` (`const law
+= location_scale(standard)`) has none, and its values refuse a native
+endpoint call.
+"""
+_kernel_object_value_call(::Val{E}, value::KernelObjectValue{O}, args...) where {E,O} =
+    _kernel_object_unregistered(O)
+
+# What a `@kernel` object `name` adds where it is defined
+# (`_kernel_stateful_expand`, `_kernel_macro`): the object of its type
+# (`_kernel_object_instance`), then the generated endpoint call of its values.
+_kernel_object_value_definitions(name::Symbol) = Expr(:block,
+    :($(_kernel_object_register)($(typeof)($name), $name, $(QuoteNode(name)))),
+    :($(@__MODULE__)._kernel_object_instance(::$(Type){$(typeof)($name)}) = $name),
+    Expr(:macrocall,
+        GlobalRef(Base, Symbol("@generated")), LineNumberNode(@__LINE__, Symbol(@__FILE__)),
+        :(function $(@__MODULE__)._kernel_object_value_call(::$(Val){E},
+                value::$(KernelObjectValue){$(typeof)($name),$(NamedTuple){N,T}},
+                args...) where {E,N,T<:Tuple}
+            $(_kernel_object_value_body)($name, N, E, $(length)(args))
+        end)))
+
+# The body of that generated method: the endpoint's planned recipes over the
+# value's parameters `names` and `count` arguments, or an expression raising
+# the error that keeps the call from running.
+function _kernel_object_value_body(object, names::Tuple{Vararg{Symbol}}, endpoint::Symbol,
+                                   count::Int)
+    owner = _kernel_object_name(_kernel_object_skeleton(object))
+    raise(message) = :(throw($(ArgumentError(message))))
+    # Julia forbids code reflection in a generator, so the kernels this
+    # extraction prepares are checked at the `:values` level of
+    # `type_stability_level`, the strongest it allows; the `:rk` and `:all`
+    # levels read compiled code. The value's own call is checked by its type.
+    spec = try
+        _with_type_stability_setting(Val(:type_stability_level), :values) do
+            _kernel_object_value_extract(object, names, endpoint)
+        end
+    catch err
+        err isa ArgumentError || rethrow()
+        return raise(err.msg)
+    end
+    explicit = length(spec.have_names) - length(names)
+    count == explicit || return raise(
+        "endpoint :$endpoint of :$owner takes $explicit argument(s), but received $count")
+    actuals = Any[Any[:($(getfield)($(getfield)(value, :parameters), $i)) for i in eachindex(names)];
+                  Any[:(args[$i]) for i in 1:count]]
+    body = try
+        _kernel_inline_endpoint_call(spec, endpoint, actuals, "of a :$owner value")
+    catch err
+        err isa ArgumentError || rethrow()
+        return raise(err.msg)
+    end
+    # Julia compiles no closure, generator or comprehension in a generated body.
+    _kernel_has_scope_expr(body) && return raise(
+        "endpoint :$endpoint of :$owner has a closure, generator or comprehension in " *
+        "its source, which a value's endpoint does not run natively yet; call " *
+        "`$owner(...).$endpoint(...)` in a kernel or a `@traceable` method")
+    body
+end
+_kernel_has_scope_expr(ex) = ex isa Expr && (ex.head in (:->, :generator, :comprehension,
+    :function, :do) || any(_kernel_has_scope_expr, ex.args))
+
+"""
+    _kernel_object_value_endpoint(object, names, endpoint) -> KernelSpec
+
+The kernel of `object`'s pure `endpoint` whose inputs are the parameters
+`names`, then the endpoint's own arguments: what `value.endpoint(args...)`
+computes for a [`KernelObjectValue`](@ref) binding `names`. The emitters
+translate that call as a call of this kernel; one kernel serves an emission's
+every call for the same object, names and endpoint.
+"""
+Base.@nospecializeinfer function _kernel_object_value_endpoint(@nospecialize(object),
+        names::Tuple{Vararg{Symbol}}, endpoint::Symbol)
+    key = (object, names, endpoint)
+    spec = @lock _KERNEL_OBJECT_VALUE_ENDPOINTS_LOCK get(_KERNEL_OBJECT_VALUE_ENDPOINTS, key, nothing)
+    spec === nothing || return spec::KernelSpec
+    spec = _kernel_object_value_extract(object, names, endpoint)
+    @lock _KERNEL_OBJECT_VALUE_ENDPOINTS_LOCK get!(_KERNEL_OBJECT_VALUE_ENDPOINTS, key, spec)
+end
+const _KERNEL_OBJECT_VALUE_ENDPOINTS = Dict{Any,KernelSpec}()
+const _KERNEL_OBJECT_VALUE_ENDPOINTS_LOCK = ReentrantLock()
+
+Base.@nospecializeinfer function _kernel_object_value_extract(@nospecialize(object),
+        names::Tuple{Vararg{Symbol}}, endpoint::Symbol)
+    owner = _kernel_object_name(_kernel_object_skeleton(object))
+    endpoint in kernel_endpoint_names(object) || throw(ArgumentError(
+        "`$endpoint` is neither a parameter ($(join(names, ", "))) of this :$owner value " *
+        "nor an endpoint of :$owner ($(join(kernel_endpoint_names(object), ", ")))"))
+    explicit = Tuple(Dict(_kernel_endpoint_templates(_kernel_object_skeleton(object)).method_args)[endpoint])
+    extract(object; have = (names..., explicit...), want = endpoint)
 end
 
 function Base.getproperty(skel::_KernelObjectSkeleton, name::Symbol)
@@ -1296,7 +1528,11 @@ function _kernel_stateful_expand(name, signature_inputs, call_signature, block,
                                  __module__)
     definition = _kernel_object_definition(
         name, signature_inputs, call_signature, block, __module__)
-    Expr(:const, Expr(:(=), esc(name), definition.skeleton))
+    # Its values' endpoints (`lognormal(1.0, 0.5).cdf(x)` outside a kernel)
+    # compile for the object's type: `_kernel_object_value_call`. A docstring
+    # written above the definition documents the binding (`@__doc__`).
+    Expr(:block, _documentable(Expr(:const, Expr(:(=), esc(name), definition.skeleton))),
+         esc(_kernel_object_value_definitions(name)), esc(name))
 end
 
 # --- Mode-2 free-method recognition (V7 implicit-field pivot) ----------------
