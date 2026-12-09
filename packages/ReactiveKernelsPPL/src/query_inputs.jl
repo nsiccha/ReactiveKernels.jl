@@ -30,30 +30,37 @@ struct _DerivedInputs
     vector_defs::Set{Symbol}
 end
 
-struct _InputQuery{K}
+# `S` counts the call's arguments before the runtime inputs: the integer
+# state, then the given values (`have`).
+struct _InputQuery{K,S}
     kernel::K
     discrete::Bool
+    given::Vector{Symbol}
     inputs::Vector{Symbol}
     # The binding's value of each input: its type and size are the program's.
     templates::Vector{Any}
     derived::_DerivedInputs
 end
+_InputQuery(kernel, discrete::Bool, given, inputs, templates, derived) =
+    _InputQuery{typeof(kernel),discrete + length(given)}(kernel, discrete, given,
+        inputs, templates, derived)
 
 function Base.show(io::IO, q::_InputQuery)
     print(io, "prepared query with runtime inputs (",
         join(string.(q.inputs), ", "), "): call it as q(u, ",
-        q.discrete ? "discrete, " : "",
+        q.discrete ? "discrete, " : "", (string(g, ", ") for g in q.given)...,
         join(string.(q.inputs), ", "), ")")
 end
 
-function (q::_InputQuery)(u, args::Vararg{Any,N}) where {N}
-    expected = length(q.inputs) + q.discrete
-    N == expected || throw(ArgumentError("[query] this query takes " *
+function (q::_InputQuery{K,S})(u, args::Vararg{Any,N}) where {K,S,N}
+    N == S + length(q.inputs) || throw(ArgumentError("[query] this query takes " *
         "the parameter vector" * (q.discrete ? ", named integer state" : "") *
+        (isempty(q.given) ? "" : ", the given value" * (length(q.given) == 1 ? "" : "s") *
+            " (" * _quoted_names(q.given) * ")") *
         " and $(length(q.inputs)) runtime input" *
         (length(q.inputs) == 1 ? "" : "s") * " (" * _quoted_names(q.inputs) *
         "), got $N"))
-    data = q.discrete ? Base.tail(args) : args
+    data = ntuple(i -> args[S + i], Val(N - S))
     for i in eachindex(q.inputs)
         _same_shape(q.templates[i], data[i]) || _input_mismatch(q.inputs[i],
             q.templates[i], data[i])
@@ -308,14 +315,15 @@ function _derived_inputs(built, plan::StructuralPlan, inputs)
     return derived
 end
 
-# Prepare `want` with the `inputs` of `plan` left as call arguments.
+# Prepare `want` with the `inputs` of `plan` left as call arguments, after the
+# integer state and the `given` values.
 function _prepare_wants_inputs(built, plan::StructuralPlan, want, inputs;
-        on_error = nothing, exemplars = nothing)
+        on_error = nothing, exemplars = nothing, given = ())
     derived = Base.invokelatest(_derived_inputs, built, plan, Any[x for x in inputs])
     inputs = Symbol[x for x in inputs]
     runtime = (derived.ports..., derived.passed...)
     state = _has_integer_parameters(plan) ? (:_ppl_discrete,) : ()
-    have = (:unconstrained, state..., runtime...,
+    have = (:unconstrained, state..., given..., runtime...,
         (n for n in _query_have(plan)[2:end] if !(n in runtime) && !(n in state))...)
     full = _query_bound(plan)
     names = Tuple(k for k in keys(full) if !(k in runtime))
@@ -328,6 +336,6 @@ function _prepare_wants_inputs(built, plan::StructuralPlan, want, inputs;
             want, bound, on_error, exemplars = examples)
     end
     return _InputQuery(kernel, _has_integer_parameters(plan) &&
-        !haskey(plan.frozen.values, :_ppl_discrete), inputs,
+        !haskey(plan.frozen.values, :_ppl_discrete), Symbol[given...], inputs,
         Any[plan.columns[p] for p in derived.ports], derived)
 end

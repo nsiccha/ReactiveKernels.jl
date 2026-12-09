@@ -10,7 +10,7 @@
 
 """
     cpp_source(built, plan; want = :sampler, name = :kernel, runtime = :portable,
-               gradient = ()) -> String
+               gradient = (), have = ()) -> String
 
 C++17 source of one entry of the `build_kernel` output `built`, through
 `ReactiveKernels.cpp_source`. `plan` is a binding of the same program, as for
@@ -48,6 +48,20 @@ computes them all in the graph from the data alone: call it once per data set
 and pass what it returns to the other entries, which then compute only what
 reads the parameters. A model with neither has no data entry.
 
+`have` cuts the program: it names values of the program the entry takes as
+given instead of computing them, such as a parameter, a definition or a
+submodel's value by its path (`have = (:R, Symbol("delays.delay_params"))`).
+The entry then computes `want` from them, the data and `unconstrained`, as
+`ReactiveKernels.cpp_source(built.spec; have, want)` would, but it still takes
+the data by the model's names: the given values follow the data entry's
+values, in the order `have` names them, each under the name `have` gives it,
+and with the type the program declares for it or else the type of its value at
+the binding, an array dense. `unconstrained` stays the first input; a cut that
+reads none of its coordinates leaves it unread, and its length is then not
+checked.
+`have` may not name `unconstrained`, a datum or a value the data entry
+computes, and the data entry takes none.
+
 `runtime = :portable` (the default) returns an integer status and writes its
 result through caller-owned pointers; `runtime = :exceptions` returns the
 value and throws. See `ReactiveKernels.cpp_source` for both C ABIs: one scalar
@@ -71,12 +85,12 @@ with missing entries, and a definition whose
 computation in the graph reads a function with no C++ translation.
 """
 ReactiveKernels.cpp_source(built::NamedTuple, plan::StructuralPlan; want = :sampler,
-                           name = :kernel, runtime = :portable, gradient = ()) =
+                           name = :kernel, runtime = :portable, gradient = (), have = ()) =
     # In the latest world, as `ReactiveKernels.cpp_source` translates: a
     # program built in the caller's own function call has methods its world
     # does not see.
     ReactiveKernels._translate_in_latest_world(String) do
-        _cpp_source_of(built, plan, want, name, runtime, gradient)
+        _cpp_source_of(built, plan, want, name, runtime, gradient, have)
     end
 
 """
@@ -88,15 +102,17 @@ ReactiveKernels.cpp_header(built::NamedTuple, plan::StructuralPlan; kwargs...) =
     ReactiveKernels.cpp_header(ReactiveKernels.cpp_source(built, plan; kwargs...))
 
 """
-    cpp_entry(built, plan; want = :sampler, name = :kernel, gradient = ()) -> CppEntry
+    cpp_entry(built, plan; want = :sampler, name = :kernel, gradient = (), have = ()) -> CppEntry
 
-The portable C++ entry `cpp_source(built, plan; want, name, gradient)` writes,
+The portable C++ entry `cpp_source(built, plan; want, name, gradient, have)` writes,
 translated once and returned as a `ReactiveKernels.CppEntry`: its `source` is
 that source, and `cpp_header(entry)`, `cpp_r_bindings`, `cpp_r_registration`
 and `cpp_wasm_bindings` write its header and its R and WebAssembly bindings
 from the argument layout the translation recorded, as for a kernel's entry.
-`want`, `name` and `gradient` are `cpp_source`'s, with its refusals; the
-runtime is the portable one.
+`want`, `name`, `gradient` and `have` are `cpp_source`'s, with its refusals;
+the runtime is the portable one. A cut's entry, `have = (…)`, takes the
+model's data names and the given values' own names, so its R and WebAssembly
+bindings take them too.
 
 `cpp_r_bindings(built, plan; kwargs...)` and
 `cpp_wasm_bindings(built, plan; kwargs...)` bind the one entry these keywords
@@ -104,9 +120,9 @@ select. To bind several entries of a program in one file, such as the data
 entry and the density, pass their entries together.
 """
 ReactiveKernels.cpp_entry(built::NamedTuple, plan::StructuralPlan; want = :sampler,
-                          name = :kernel, gradient = ()) =
+                          name = :kernel, gradient = (), have = ()) =
     ReactiveKernels._translate_in_latest_world(ReactiveKernels.CppEntry) do
-        entry, types, ports = _cpp_entry_plan(built, plan, want, gradient)
+        entry, types, ports = _cpp_entry_plan(built, plan, want, gradient, have)
         ReactiveKernels.cpp_entry(entry; types, name, gradient = ports)
     end
 
@@ -200,7 +216,7 @@ function _assigns_any(ex::Expr, names)
 end
 
 """
-    entry_kernel(built, plan; want = :sampler, record = :data) -> KernelSpec
+    entry_kernel(built, plan; want = :sampler, record = :data, have = ()) -> KernelSpec
 
 The entry `cpp_entry(built, plan; want)` translates, as a kernel. Its inputs
 are `unconstrained`, the packed unconstrained parameters in the order of
@@ -226,6 +242,12 @@ or call it from another kernel, whose `cpp_source` then translates it as
     ReactiveKernels.ad_value_and_gradient_kernel(k, AutoEnzyme();
         active = :unconstrained, want = workflow_wants(:sampler))
 
+`have` is `cpp_entry`'s cut: the given values are inputs of their own after
+the record, in the order `have` names them, and are not fields of it:
+
+    k = entry_kernel(built, bound; have = (:k,), want = :traj)
+    prepare(k)(u, data, k_value)
+
 It is built with `ReactiveKernels.record_input` and evaluates no source.
 `plan` is as for `cpp_entry`, and so are the refusals. `record` names the
 record's input; a program value of that name is refused, naming the keyword.
@@ -233,15 +255,18 @@ record's input; a program value of that name is refused, naming the keyword.
 entry_kernel(built::NamedTuple, m::_PlanSource; kwargs...) =
     entry_kernel(built, _bound_plan(m); kwargs...)
 function entry_kernel(built::NamedTuple, plan::StructuralPlan; want = :sampler,
-                      record::Symbol = :data)
+                      record::Symbol = :data, have = ())
     _, spec, inputs, derived = _entry_boundary(built, plan, "entry_kernel")
     haskey(getfield(spec, :ports), record) && throw(ContractValidationError(
         "[cpp] the program has a value `$record`, the name of the data record's input; " *
         "name the record another way with `record`"))
-    have, wants, _ = _entry_selection(plan, spec, inputs, derived, want)
-    # Each datum by the caller's name, each derived value by its own.
+    given = _entry_given(spec, inputs, derived, want, have)
+    have, wants, _ = _entry_selection(plan, spec, inputs, derived, want, given)
+    # Each datum by the caller's name, each derived value by its own; the
+    # given values stay inputs of their own.
     labels = Dict{Symbol,Symbol}(inputs)
-    fields = [get(labels, port, port) => port for port in have if port !== :unconstrained]
+    fields = [get(labels, port, port) => port for port in have
+              if port !== :unconstrained && !(port in given)]
     k = ReactiveKernels.extract(spec; have, want = Tuple(first.(wants)))
     ReactiveKernels.record_input(k, record => fields)
 end
@@ -309,28 +334,45 @@ _cpp_wants(w) = throw(ArgumentError("[cpp] `want` is a value's name, a preset, "
 _cpp_relabel(v::ReactiveKernels.Value{T}, labels) where {T} =
     ReactiveKernels.Value{T}(v.id, get(labels, v.name, v.name), v.declaration)
 
-function _cpp_source_of(built, plan, want, name, runtime, gradient)
-    entry, types, ports = _cpp_entry_plan(built, plan, want, gradient)
+function _cpp_source_of(built, plan, want, name, runtime, gradient, have)
+    entry, types, ports = _cpp_entry_plan(built, plan, want, gradient, have)
     ReactiveKernels.cpp_source(entry; types, name, runtime, gradient = ports)
 end
 
 # The one cut `cpp_source`, `cpp_entry` and `entry_kernel` take: RK's plan of
 # the entry, its inputs and outputs named by the caller's names, the types of
 # its inputs, and the gradient ports.
-function _cpp_entry_plan(built, plan, want, gradient)
+function _cpp_entry_plan(built, plan, want, gradient, have)
     built, spec, inputs, derived = _entry_boundary(built, plan, "cpp_source")
+    given = _entry_given(spec, inputs, derived, want, have)
     # RK's own reading of `gradient`: a name or a tuple of names, none twice.
     ports = ReactiveKernels._cpp_gradient_ports(gradient)
     _cpp_check_gradient(ports, want, inputs, derived)
     data = _query_bound(plan)
     types = merge((; unconstrained = Vector{Float64}),
                   NamedTuple{keys(data)}(map(typeof, Tuple(data))))
-    have, wants, p = _entry_selection(plan, spec, inputs, derived, want)
+    have, wants, p = _entry_selection(plan, spec, inputs, derived, want, given)
     # A normalizer sum has no binding value: its port declares its type.
     input_types = Any[haskey(types, v.name) ? types[v.name] : _declared_type(v) for v in p.have]
-    # The entry's C names are the caller's: the model's data names, and the
-    # selection's names for the output record.
+    # The entry's C names are the caller's: the model's data names, the
+    # selection's names for the output record, and the given values' names.
     labels = Dict{Symbol,Symbol}(inputs)
+    # `plan` keeps one input per value asked for, in order, under the value's
+    # own name: a given value reached through an alias (`sigma`, a submodel's
+    # return `sigma.scale`) arrives under its alias class's name. A given
+    # value's port takes its declared type when concrete, else the type the
+    # caller passes its value as (`_entry_type`), which one native evaluation
+    # gives, as it gives `entry_data` the normalizer sums.
+    length(p.have) == length(have) || throw(ContractValidationError("[cpp] `have` " *
+        "names a value the entry already takes as another input; name each value once"))
+    slots = [i for (i, nm) in enumerate(have) if nm in given]
+    untyped = [i for i in slots if !isconcretetype(input_types[i])]
+    for (i, value) in zip(untyped, _folded_values(built, plan, [have[i] for i in untyped]))
+        input_types[i] = _entry_type(value)
+    end
+    for i in slots
+        labels[p.have[i].name] = have[i]
+    end
     outputs = Dict{Symbol,Symbol}(wants)
     entry = ReactiveKernels.Plan(p.graph, [_cpp_relabel(v, labels) for v in p.have],
         [_cpp_relabel(v, outputs) for v in p.want], p.recipes, p.producer, p.cost,
@@ -352,6 +394,13 @@ end
 
 _declared_type(::ReactiveKernels.Value{T}) where {T} = T
 
+# The type an entry's caller passes a given value as: an array dense, as the
+# C ABI takes it (a value the program computes may be a view), a tuple
+# elementwise, anything else as it is.
+_entry_type(x) = typeof(x)
+_entry_type(::AbstractArray{T,N}) where {T,N} = Array{T,N}
+_entry_type(x::Tuple) = Tuple{map(_entry_type, x)...}
+
 # The likelihoods' data-only normalizer sums the program computes
 # (`_normalizer_names`), sorted: native preparation folds them to constants,
 # so the entries take them as inputs, after what binding computes, and the
@@ -363,9 +412,44 @@ function _entry_normalizers(spec, plan::StructuralPlan)
                  if haskey(ports, n)])
 end
 
+# The values a cut's caller gives (`have`), checked against the entries'
+# boundary: the data, under their ports' names and the caller's, and what the
+# data entry computes are inputs already, and the data entry takes nothing else.
+function _entry_given(spec, inputs, derived, want, have)
+    taken = Set{Symbol}(Iterators.flatten((first.(inputs), last.(inputs), derived)))
+    given = _given_values("[cpp]", spec, taken, have)
+    want === :data && !isempty(given) && throw(ContractValidationError("[cpp] the data " *
+        "entry (`want = :data`) computes from the data alone, so it takes no given " *
+        "values (`have`)"))
+    given
+end
+
+# The values a cut's caller gives instead of the program computing them
+# (`have`): values of the program by name, in the order named. `taken` names
+# what the boundary takes already (the packed point, the data under every name,
+# what binding computes from them); `what` prefixes a refusal.
+function _given_values(what, spec, taken, have)
+    given = have isa Symbol ? (have,) : Tuple(have)
+    ports = getfield(spec, :ports)
+    for nm in given
+        nm isa Symbol || throw(ArgumentError("$what `have` names values of the " *
+            "program by their names, Symbols; got $(repr(nm))"))
+        nm === :unconstrained && throw(ContractValidationError("$what `have` names " *
+            "`unconstrained`, which a query or an entry already takes first"))
+        nm in taken && throw(ContractValidationError("$what `have` names `$nm`, which " *
+            "comes from the data; give values the program computes, such as a " *
+            "parameter or a definition"))
+        haskey(ports, nm) || throw(ContractValidationError("$what `have` names `$nm`, " *
+            "which is not a value of the program"))
+    end
+    allunique(given) || throw(ContractValidationError("$what `have` names `" *
+        string(first(n for n in given if count(==(n), given) > 1)) * "` twice"))
+    given
+end
+
 # An entry's HAVE ports, its WANT (port => name in an output record) and RK's
 # plan of the cut, refused as every entry refuses it.
-function _entry_selection(plan, spec, inputs, derived, want)
+function _entry_selection(plan, spec, inputs, derived, want, given = ())
     data_inputs = Tuple(first(p) for p in inputs if first(p) !== :unconstrained)
     # The data entry's cut: every derived input from the data alone. A derived
     # input the graph cannot compute from the data (the presence mask of a
@@ -390,7 +474,7 @@ function _entry_selection(plan, spec, inputs, derived, want)
             "so it has no `want = :data` entry"))
         have, wants = data_inputs, [d => d for d in derived]
     else
-        have, wants = (first.(inputs)..., derived...), _cpp_wants(want)
+        have, wants = (first.(inputs)..., derived..., given...), _cpp_wants(want)
     end
     p = _absent_refusal(plan, spec, have, Tuple(first.(wants))) do
         ReactiveKernels.plan(spec; have, want = Tuple(first.(wants)))

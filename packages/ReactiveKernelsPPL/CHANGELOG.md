@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.390
+
+- A cut of a built program takes its given values by name, and its data by
+  the model's names. `have` on `cpp_source`, `cpp_header`, `cpp_entry` and
+  `entry_kernel` names values of the program the entry takes as given
+  instead of computing them: a parameter, a definition, or a submodel's value
+  by its path (`Symbol("delays.delay_params")`). The entry's inputs are
+  `unconstrained`, the model's data, the data entry's values, then the given
+  values under the names `have` gives them, a submodel's return included,
+  each typed as the program declares it or else as its value at the binding
+  (an array dense, also where the program computes a view), so a caller
+  (and the R and WebAssembly bindings) never names a binding-internal port
+  such as `_rkppl_value_s`, which a cut of `built.spec` takes.
+  `entry_kernel` takes the given values as inputs of their own after the
+  data record.
+- `prepare_query(built, plan, want; have)` is the same cut natively: the
+  query is called `q(u, given...)`, before any runtime `inputs`.
+- A cut that reads no coordinate of `unconstrained` leaves it unread, and its
+  length is then not checked. `have` refuses, naming it, `unconstrained`, a
+  datum (by its name or its port), a value binding computes from the data, a
+  name the program does not define, and a name given twice; the data entry
+  (`want = :data`) takes no given values. Calls without `have` are
+  unchanged (snag `cut-without-unco-546cd716`, decision `0x3xoxd`).
+
 ## 0.1.389
 
 Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels
