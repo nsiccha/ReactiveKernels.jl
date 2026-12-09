@@ -153,6 +153,11 @@ end
     # Ordinary static activity: the active port is duplicated, all else constant.
     @test occursin("enzyme_dup, rk_q_data, rk_q_gradient, enzyme_const, rk_q_size, enzyme_const, &rk_w_input", model)
     @test occursin("__enzyme_autodiff_rk_gradient(", model)
+    # The helper's value pointer is `__restrict`: the entry passes its own
+    # local and copies it out on success, so that is true of every caller.
+    @test occursin(r"static void rk_ge_gradient_call\([^)]*, double\* __restrict rk_result_data, int\* rk_gradient_status\) \{", model)
+    @test occursin("enzyme_dup, &rk_gradient_value, &rk_gradient_seed, ", model)
+    @test occursin("if (rk_gradient_status == 0) *rk_result_data = rk_gradient_value;", model)
     # Enzyme's derivative of `lgamma` calls `digamma`; the source keeps an
     # internal one, and no `digammaf` without a Float32 log-gamma.
     @test occursin("__attribute__((used)) static double digamma(double x) { return rk_cpp::digamma(x); }", model)
@@ -202,14 +207,24 @@ end
     # caller's record fields and the helper Enzyme differentiates its own
     # arguments, so the differentiated code builds no input record.
     @test occursin("static int rk_geb_body(rk_cpp_workspace* rk_workspace, const double* rk_q_data, int64_t rk_q_length, " *
-        "const double* rk_basis_data, int64_t rk_basis_rows, int64_t rk_basis_cols, double rk_s_value, geb_outputs* rk_outputs) {", basis)
+        "const double* rk_basis_data, int64_t rk_basis_rows, int64_t rk_basis_cols, double rk_s_value, geb_outputs* __restrict rk_outputs) {", basis)
     @test occursin("extern \"C\" int geb_ws(rk_cpp_workspace* rk_workspace, const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
         "  if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;\n" *
+        "  if (rk_cpp::abi_input_overlap(rk_outputs, rk_inputs->rk_q.data, rk_inputs->rk_q.length)) return 1;\n" *
+        "  if (rk_cpp::abi_input_overlap(rk_outputs, rk_inputs->rk_basis.data, rk_inputs->rk_basis.rows, " *
+        "rk_inputs->rk_basis.cols)) return 1;\n" *
         "  return rk_geb_body(rk_workspace, rk_inputs->rk_q.data, rk_inputs->rk_q.length, rk_inputs->rk_basis.data, " *
         "rk_inputs->rk_basis.rows, rk_inputs->rk_basis.cols, rk_inputs->rk_s, rk_outputs);\n}\n", basis)
     @test occursin("extern \"C\" int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
         "  return geb_ws(nullptr, rk_inputs, rk_outputs);\n}\n", basis)
     @test occursin(" = rk_geb_body(rk_workspace, rk_q_data, rk_q_length, rk_basis_data, rk_basis_rows, rk_basis_cols, *rk_s_value, &", basis)
+    # Both output pointers the differentiated code stores through, the body's
+    # output record and the helper's value, are `__restrict`. Every caller
+    # makes that true: the helper passes the body its own record, the entry
+    # passes the helper its own value, and the public value entry above
+    # refuses an input array that overlaps the caller's output record.
+    @test occursin("const double* rk_s_value, double* __restrict rk_result_data, int* rk_gradient_status) {", basis)
+    @test occursin("if (rk_gradient_status == 0) *rk_result_data = rk_gradient_value;", basis)
     @test !occursin("geb_inputs rk_", basis)
     # The primal is the value-only source's, unchanged.
     primal = cpp_source(ge_basis; want = :lp, name = :geb, runtime = :portable)

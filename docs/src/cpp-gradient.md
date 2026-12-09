@@ -61,6 +61,9 @@ with `Mismatched activity` where the entry rebuilt the record. The
 call uses Enzyme's entry name `__enzyme_autodiff_rk_gradient`, so a caller's own `__enzyme_autodiff` declaration in the same translation
 unit does not conflict with it.
 
+Since 0.1.588 the stored value and output record are `__restrict`, so Enzyme
+need not copy a constant input it read.
+
 A source with a gradient entry therefore compiles only with the Enzyme
 plugin: a plain compiler stops at the undefined Enzyme call. The maintained
 exporter (`benchmark/cpp_export/export.py`) runs that pass, and the C it
