@@ -86,10 +86,13 @@ end
         @test bare("a == b") == "a == b"
         # What RK does not emit keeps its parentheses.
         @test bare("(c == ')')") == "(c == ')')"
+        # The portable runtime's own `if ((a || b))` and
+        # `while ((x << c) < n)` draw no warning: no pair there encloses `==`.
+        doubled_equality(line) = occursin(r"^\s*(if|while) \(\(", line) && occursin(" == ", line)
         for runtime in (:exceptions, :portable), (spec, want) in CONDITIONED
             source = cpp_source(spec; want, runtime)
             @test occursin(r"(if|while) \([a-z_0-9]+ == ", source)
-            @test !occursin(r"(if|while) \(\(", source)
+            @test !any(doubled_equality, eachline(IOBuffer(source)))
         end
     end
 
