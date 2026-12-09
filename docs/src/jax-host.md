@@ -99,7 +99,16 @@ static verdicts:
   index; for selected rows `prepare_data` also returns their layout;
 - in a padded export, a subject scan's reads of table rows at a padded index
   (`table[j]`, possibly only where a padded tag equals a literal): each
-  requested index must lie within its subject's table rows.
+  requested index must lie within its subject's table rows;
+- in a padded plate's cells (also the cells of plate-body locals), the checks
+  whose operands are prepared data: the indices of a row a prepared row index
+  selects (`t[rows[i]]`), possibly gathered through a prepared index vector or
+  offset by a prepared number, must lie within the array they read; the rows
+  of array arithmetic (`x[i] + z[i]`) must have equal lengths; a data row's
+  `sqrt` operand must not be negative. When the array an index reads has a
+  length known while tracing (a parameter vector), `prepare_data` returns the
+  largest index and the cell compares it with that length while tracing.
 
 Data that fail keep the check, so invalid data still raise when the function
-runs, in program order. Datasets with different verdicts trace separately.
+runs, in program order. Datasets with different verdicts trace separately,
+as do datasets whose largest such index differs.
