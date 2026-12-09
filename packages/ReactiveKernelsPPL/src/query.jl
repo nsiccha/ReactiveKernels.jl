@@ -116,6 +116,21 @@ _query_have(plan::StructuralPlan) =
     Tuple(unique((:unconstrained, (_has_integer_parameters(plan) ? (:_ppl_discrete,) : ())...,
         _query_columns(plan)..., _frozen_graph_names(plan)...)))
 
+# What the sampler boundary `base` takes, by every name a caller knows it by:
+# its ports, and the datum each bound copy (`_rkppl_value_s`) or conditioned
+# value (`_rkppl_conditioned_y`) holds. A cut's given values (`have`) are none
+# of these.
+function _boundary_names(base)
+    names = Set{Symbol}(base)
+    for nm in base
+        str = String(nm)
+        for prefix in ("_rkppl_value_", "_rkppl_conditioned_")
+            startswith(str, prefix) && push!(names, Symbol(chopprefix(str, prefix)))
+        end
+    end
+    names
+end
+
 function _query_bound(plan::StructuralPlan)
     names = _query_columns(plan)
     return merge(NamedTuple{Tuple(names)}(Tuple(plan.columns[k] for k in names)),
@@ -238,7 +253,7 @@ end
 
 """
     prepare_query(built, plan, preset::Symbol; on_error = nothing, exemplars = nothing,
-                  inputs = ())
+                  inputs = (), have = ())
 
 Prepare the `build_kernel` output `built` for a named workflow `preset`
 over the sampler boundary (`:unconstrained` + data columns, data hoisted
@@ -288,16 +303,32 @@ other than floating-point numbers and dense `Array`s of them (integer and
 Boolean data index, count, size or select, and binding checks them value by
 value). Bind such values with `bind_data`. A value pinned in the model call
 (`model(; x, y)`) is data, not an observation, and may be an input.
+
+# Given values
+
+`have` cuts the program: it names values of the program each call gives
+instead of the program computing them, such as a parameter, a definition or a
+submodel's value by its path (`Symbol("delays.delay_params")`), as
+`ReactiveKernels.prepare(built.spec; have, want)` cuts a kernel. The data stay
+the binding's. `q = prepare_query(built, plan, (:traj,); have = (:k,))` is
+called `q(u, k)`: the given values follow `u` (and a model's integer state) in
+the order `have` names them, then come the runtime `inputs`. The query
+computes what it reads of the program from them, the data and `u`; a cut that
+reads none of `u` leaves it unread, and its length is then not checked.
+`exemplars` then gives one value per argument before the runtime inputs: `u`,
+the integer state and the given values. `have` may not name `unconstrained`, a
+datum or a value binding computes from the data. `cpp_source(built, plan;
+have, want)` emits the same cut.
 """
 function prepare_query(built, plan::StructuralPlan, preset::Symbol;
-        on_error = nothing, exemplars = nothing, inputs = ())
+        on_error = nothing, exemplars = nothing, inputs = (), have = ())
     return _prepare_wants(_query_build(built, inputs), plan, workflow_wants(preset);
-        on_error, exemplars, inputs)
+        on_error, exemplars, inputs, given = have)
 end
 
 """
     prepare_query(built, plan, values::Tuple{Vararg{Symbol}}; on_error = nothing,
-                  exemplars = nothing, inputs = ())
+                  exemplars = nothing, inputs = (), have = ())
 
 Prepare the authored `values` of the model by name, over the same sampler
 boundary as a preset: a definition (`h_out = h[T]`), a recurrence's carried
@@ -307,11 +338,12 @@ value itself, as one WANT of `ReactiveKernels.prepare` does. A workflow preset
 name is refused (query it with the `Symbol` method). The same tuple is a
 `prepare_query_ad` preset for pullbacks and pushforwards:
 `prepare_query_ad(prepare_ad_pullback, built, plan, (:h_out,), backend, 1.0, u0)`.
-`inputs` leaves data values as call arguments, `q(u, xx)`, exactly as for a
-preset (see "Runtime inputs" there).
+`inputs` leaves data values as call arguments, `q(u, xx)`, and `have` takes
+values of the program as given, `q(u, k)`, exactly as for a preset (see
+"Runtime inputs" and "Given values" there).
 """
 function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}};
-        on_error = nothing, exemplars = nothing, inputs = ())
+        on_error = nothing, exemplars = nothing, inputs = (), have = ())
     isempty(values) && throw(ContractValidationError(
         "[query] name at least one authored value"))
     for name in values
@@ -320,24 +352,27 @@ function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}
             "`prepare_query(built, plan, :$name)`"))
     end
     return _prepare_wants(_query_build(built, inputs), plan, values;
-        on_error, exemplars, inputs)
+        on_error, exemplars, inputs, given = have)
 end
 
 # Prepare the built graph over the sampler boundary for one WANT node or a
-# tuple of them (a tuple-WANT kernel returns a tuple in that order).
+# tuple of them (a tuple-WANT kernel returns a tuple in that order). `given`
+# are the values each call gives (`have`), after `u` and the integer state.
 function _prepare_wants(built, plan::StructuralPlan, want;
-        on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing)
+        on_error = nothing, exemplars = nothing, inputs = (), nonallocating = nothing,
+        given = ())
     isbound(plan) || throw(ContractValidationError(
         "[query] prepare_query requires a bound plan (bind_data first)"))
     _check_built_program(built, plan)
     _refuse_integer_conditional_values(plan, built.spec, want)
+    given = _given_values("[query]", built.spec, _boundary_names(_query_have(plan)), given)
     inputs isa Symbol && (inputs = (inputs,))
     isempty(inputs) || return _prepare_wants_inputs(built, plan, want, inputs;
-        on_error, exemplars)
+        on_error, exemplars, given)
     # World-age barrier: `built.spec` holds closures eval'd at build time
     # (newer than any already-compiled caller), so partial evaluation must
     # run at the latest world. Same barrier guards every call below.
-    have = _query_have(plan)
+    have = (_query_have(plan)..., given...)
     return _absent_refusal(plan, built.spec, have, want) do
         Base.invokelatest(_prepare_cached, plan, built.spec; have,
             want, bound = _query_bound(plan), on_error, exemplars,

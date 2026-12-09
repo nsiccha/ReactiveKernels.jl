@@ -91,6 +91,7 @@ const _PPL_TEST_FILES = (
     "test_density_factor_overlay_views.jl",
     "test_jax_source.jl",
     "test_cpp_source.jl",
+    "test_cut_given_values.jl",
     "test_law_branches.jl",
     "test_jax_plate_layout.jl",
     "test_jax_compact_observations.jl",

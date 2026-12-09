@@ -189,6 +189,35 @@ the bindings guide describes. ReactiveKernelsPPL's `test_cpp_source.jl`
 builds an R package from this model's value entries and checks them against
 native evaluation.
 
+## A cut of the program
+
+`have` cuts the program, as `ReactiveKernels.cpp_source(built.spec; have, want)`
+cuts any kernel, but the entry keeps taking the data by the model's names
+(ReactiveKernelsPPL 0.1.390 and later). It names values of the program the
+entry takes as given instead of computing them: a parameter, a definition, or
+a submodel's value by its path, such as `Symbol("delays.delay_params")`. The
+given values follow the data entry's values, in the order `have` names them,
+each under the name `have` gives it and with the type the program declares for
+it, or else the type of its value at the binding:
+
+```@example cppppl
+cut = cpp_source(built, bound; have = (:rho,), want = :traj, name = :trajectory_at)
+print(cpp_header(cut))
+```
+
+`unconstrained` stays the first input, as in every entry. A cut that reads
+none of its coordinates, such as `have = (:eta,)` here, leaves it unread, and
+its length is then not checked. `prepare_query(built, plan, want; have)` is the
+same cut natively, called with the given values after `u`:
+
+```@example cppppl
+trajectory_at = prepare_query(built, bound, (:traj,); have = (:rho,))
+trajectory_at([0.1, 0.2, -0.3, 0.4], 0.5)
+```
+
+`have` refuses `unconstrained`, a datum and a value the data entry computes,
+each by name, and the data entry takes no given values.
+
 ## The entries in Julia
 
 `entry_data(plan)` is a binding's data as the entries take them, one named
@@ -210,7 +239,9 @@ every data set of the program. Differentiate it with respect to
 from another kernel: that kernel's `cpp_source` translates the call, the data
 crossing as one record ([Aggregate C records](cpp-aggregate.md)).
 `want = :data` takes `entry_data(plan; derived = false)` and returns what
-the data entry computes. A program value named `data` is refused; pass another
+the data entry computes. With `have`, the cut above, the given values are
+inputs of their own after the record: `entry_kernel(built, bound; have =
+(:rho,), want = :traj)` is called with `u`, the record and `rho`. A program value named `data` is refused; pass another
 `record` name. The kernel is built with
 `ReactiveKernels.record_input(spec, name => fields)`, which takes any
 kernel's inputs as the fields of one record.
