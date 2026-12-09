@@ -342,6 +342,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_besselix.jl",
     "test_cpp_branch_arm_calls.jl",
     "test_cpp_type_tests_vcat.jl",
+    "test_kernel_object_values.jl",
     "test_cpp_ode.jl",
     "test_cpp_rule_adapters.jl",
     "test_cpp_scalar_rule_adapters.jl",

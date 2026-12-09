@@ -5,12 +5,14 @@ _cpp_is_portable(ctx) = get(ctx.locals, _CPP_MODE_KEY, :exceptions) === :portabl
 function _cpp_backend_type(ctx, T)
     _cpp_is_portable(ctx) || return _cpp_type(T)
     _cpp_exception_info(T) === nothing || return "int"
+    T === String && return "rk_cpp::message"
     replace(_cpp_type(T), "std::vector<" => "rk_cpp::array<")
 end
 # Portable storage follows the value's structure: a tuple keeps per-field
 # ownership, owned arrays are call storage and borrowed arrays are views.
 function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
+    T === String && return "rk_cpp::message"
     _cpp_is_record(T) && return "std::tuple<" * join(
         (_cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
     if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
@@ -73,6 +75,8 @@ namespace rk_cpp {
 // `ws` is the caller's workspace the blocks come from, or null for `malloc`
 // and `free`.
 using workspace = ::rk_cpp_workspace;
+// An exception message: a string literal, which a conditional can select.
+using message = const char*;
 struct owner { void* data; owner* next; };
 struct context { int error; owner* first; workspace* ws; };
 constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)

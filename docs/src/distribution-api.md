@@ -78,6 +78,41 @@ reference = logpdf(Gamma(2.5, 1 / 1.5), 1.2)
 (; by_rate, by_scale, outside, reference)
 ```
 
+## Laws as values
+
+A law called with values outside a kernel body, such as `lognormal(0.1, 0.4)`,
+`normal(0.0, 2.0)` or `gamma(; shape = 2.5, scale = 1.5)`, is a
+[`KernelObjectValue`](@ref) (RK 0.1.605): the record of the parameters it was
+called with, under the names of its call signature or named binding, whose
+type is the law's. A function takes it like any value.
+`d.location` reads a parameter; `d.cdf(x)` runs the endpoint at the value's
+parameters; and the type `KernelObjectValue{typeof(lognormal)}` selects a
+method, so one function can have a method per law. A kernel recipe can
+construct the value and pass it to a `@traceable` method. `cpp_source` and
+`jax_source` translate the value as the record of its parameters, and an
+endpoint call as a call of that endpoint's kernel. In `@rkppl`, a distribution
+constructor written as a value, such as `f(LogNormal(mu, sigma), 15)` or `d =
+LogNormal(mu, sigma)`, becomes this value.
+
+```@example distribution_reference
+using ReactiveKernels: KernelObjectValue
+using Distributions: cdf
+
+@traceable day_mass(d, k) = d.cdf(k + 0.5) - d.cdf(k - 0.5)
+@traceable log_median(d::KernelObjectValue{typeof(lognormal)}) = d.location
+@kernel delay_day(location::Float64, scale::Float64, k::Int) = begin
+    d = lognormal(location, scale)
+    mass = day_mass(d, k)
+    return mass
+end
+in_kernel = prepare(delay_day)(0.1, 0.4, 2)
+value = day_mass(lognormal(0.1, 0.4), 2)
+reference = cdf(LogNormal(0.1, 0.4), 2.5) - cdf(LogNormal(0.1, 0.4), 1.5)
+@assert in_kernel ≈ value ≈ reference
+@assert log_median(lognormal(0.1, 0.4)) == 0.1
+(; in_kernel, value, reference)
+```
+
 In the REPL, `?DistributionKernelSources.gamma` or
 `@doc DistributionKernelSources.gamma` shows the docstring.
 `Base.Docs.doc(gamma)` takes the value instead of the name, so it describes
