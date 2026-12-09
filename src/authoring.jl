@@ -4215,12 +4215,14 @@ end
     TraceableSource(argument_names, body, mod::Module)
 
 The Julia source of one method, as a package that generates the method hands
-it to `jax_source` through [`register_source_provider!`](@ref): the method's
-formal names in order, its body, and the module whose globals the body reads.
-`jax_source` translates a call of the method from this body as it translates
-an [`@traceable`](@ref) body: a `for` loop becomes `jax.lax.fori_loop`, an
-`if` becomes `jax.lax.cond`, `A[i] = v` becomes `A.at[i].set(v)`, and
-`prepare_data` runs the body as host Python with Python loops and branches.
+it to `jax_source` and `cpp_source` through [`register_source_provider!`](@ref):
+the method's formal names in order, its body, and the module whose globals the
+body reads. `jax_source` translates a call of the method from this body as it
+translates an [`@traceable`](@ref) body: a `for` loop becomes
+`jax.lax.fori_loop`, an `if` becomes `jax.lax.cond`, `A[i] = v` becomes
+`A.at[i].set(v)`, and `prepare_data` runs the body as host Python with Python
+loops and branches. `cpp_source` likewise translates it as it translates an
+`@traceable` body.
 
 The body is one expression whose value is the method's result. Body-level
 early returns become lazy conditional expressions; returns inside loops
@@ -4257,22 +4259,25 @@ const _SOURCE_PROVIDERS_LOCK = ReentrantLock()
     register_source_provider!(provider) -> provider
 
 Register `provider` to supply the Julia source of methods that `jax_source`
-has no other source for, so their loops and branches translate. For a method
-that a package generates, such as one a macro writes into its caller's module,
-the method's author cannot write [`@traceable`](@ref); the generating package
-supplies the source instead.
+and `cpp_source` have no other source for, so their loops and branches
+translate. For a method that a package generates, such as one a macro writes
+into its caller's module, the method's author cannot write
+[`@traceable`](@ref); the generating package supplies the source instead.
 
 When `jax_source` meets a call of a function `f` with no translation of its
 own and no `@traceable` method for the call, it calls
 `provider(f, argument_types)`, with `argument_types` the `Tuple` type of the
-call's argument types, in the JAX functions and in `prepare_data` alike. The
+call's argument types, in the JAX functions and in `prepare_data` alike.
+`cpp_source` asks the same way for a call with no C++ translation and no
+`@traceable` method. The
 provider returns `nothing` when it has no source for that call, or the
 [`TraceableSource`](@ref) of the method that arguments of those types call
 natively, so the translation computes what native execution computes.
 Providers are asked in the order they were registered, and the first source
-wins. A call that no provider answers is translated from its lowered code,
-which must be straight-line. An error the provider throws propagates out of
-`jax_source`.
+wins. A call that no provider answers is translated by `jax_source` from its
+lowered code, which must be straight-line; `cpp_source` refuses it with a
+`CppEmissionError`. An error the provider throws propagates out of
+`jax_source` and `cpp_source`.
 
 Register a provider once, from the `__init__` of the package extension that
 loads with ReactiveKernels; registering the same provider again changes

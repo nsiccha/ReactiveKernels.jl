@@ -114,6 +114,41 @@ end
     total = head + literal_smoothed(a, 0)
 end
 
+# A method a package generates (a macro writes it into its caller's module)
+# cannot carry `@traceable`: the package hands its source over through a
+# registered provider, which `cpp_source` asks as `jax_source` does (snag
+# `emitting-c-with-44ed197d`). Each method below is defined from the very
+# expression its provider returns, as such a macro would keep it.
+const PROVIDED_SOURCES = Dict{Any,TraceableSource}()
+const PROVIDER_MODE = Ref(:on)
+for (name, formals, body) in (
+        (:provided_tail, (:x, :s), quote
+            z = x / s
+            z > 0 ? log1p(z) : -z * z
+        end),
+        (:provided_clamped, (:x, :cap), quote
+            total = 0.0
+            for i in eachindex(x)
+                total += x[i] > cap ? cap : x[i]
+            end
+            total
+        end))
+    @eval $name($(formals...)) = $body
+    PROVIDED_SOURCES[getfield(@__MODULE__, name)] = TraceableSource(formals, body, @__MODULE__)
+end
+# A recorded `@traceable` source wins over a provider's.
+@traceable provided_and_traced(x) = 2.0 * x
+PROVIDED_SOURCES[provided_and_traced] = TraceableSource((:x,), :(3.0 * x), @__MODULE__)
+provided_source(f, argument_types) =
+    PROVIDER_MODE[] === :off ? nothing :
+    PROVIDER_MODE[] === :wrong_type ? (haskey(PROVIDED_SOURCES, f) ? (:x, :(x + 1), @__MODULE__) : nothing) :
+    get(PROVIDED_SOURCES, f, nothing)
+register_source_provider!(provided_source)
+
+@kernel provided_calls(x::Vector{Float64}, s::Float64, cap::Float64) = begin
+    total = provided_tail(x[1], s) + provided_clamped(x, cap) + provided_and_traced(s)
+end
+
 # The numbered names a body's lowering mints (`rk_d_3`) are unique per
 # emission; a function definition is found by its parameter list.
 definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::context& rk_context"m, src))
@@ -225,6 +260,57 @@ end
             end
         finally
             Libdl.dlclose(handle)
+        end
+    end
+end
+
+@testset "cpp_source translates a method whose source a registered provider supplies" begin
+    # Without the provider's answer, a plain method has no C++ translation.
+    try
+        PROVIDER_MODE[] = :off
+        @test_throws "has no C++ translation or captured source yet" cpp_source(
+            provided_calls; want = :total, name = :provided_calls)
+        # A provider returns `nothing` or a `TraceableSource`; anything else
+        # is an error, as in `jax_source`, not a silent fallback.
+        PROVIDER_MODE[] = :wrong_type
+        @test_throws "a provider returns `nothing` or a `TraceableSource`" cpp_source(
+            provided_calls; want = :total, name = :provided_calls)
+    finally
+        PROVIDER_MODE[] = :on
+    end
+    exceptions = cpp_source(provided_calls; want = :total, name = :provided_calls)
+    portable = cpp_source(provided_calls; want = :total, name = :provided_calls, runtime = :portable)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for provided-source checks"
+        return
+    end
+    native = prepare(provided_calls; want = :total)
+    mktempdir() do dir
+        libraries = map((("exceptions", exceptions, String[]),
+                         ("portable", portable, ["-fno-exceptions"]))) do (stem, src, flags)
+            file, library = joinpath(dir, stem * ".cpp"), joinpath(dir, stem * "." * Libdl.dlext)
+            write(file, src)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+            library
+        end
+        handles = Libdl.dlopen.(libraries)
+        try
+            thrown, status = Libdl.dlsym.(handles, :provided_calls)
+            output = Ref(-99.0)
+            # Both arms of `provided_tail`, loops of two lengths, and
+            # `provided_and_traced`'s recorded `2.0 * x`, not the provider's `3.0 * x`.
+            for x in ([0.5, 2.0, 4.0], [-1.0, 3.0]), s in (-2.0, 0.5), cap in (1.0, 3.5)
+                expected = native(x, s, cap)
+                @test expected ≈ provided_tail(x[1], s) + provided_clamped(x, cap) + 2.0 * s
+                @test ccall(thrown, Cdouble, (Ptr{Cdouble}, Int64, Cdouble, Cdouble),
+                            x, length(x), s, cap) ≈ expected
+                @test ccall(status, Cint, (Ptr{Cdouble}, Int64, Cdouble, Cdouble, Ref{Cdouble}),
+                            x, length(x), s, cap, output) == 0
+                @test output[] ≈ expected
+            end
+        finally
+            foreach(Libdl.dlclose, handles)
         end
     end
 end

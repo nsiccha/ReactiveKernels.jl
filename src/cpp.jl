@@ -1928,6 +1928,13 @@ function _cpp_call(ctx, f, args)
         selected_method = which(f, Tuple{argtypes...})
         length(source) < 4 || selected_method.sig == source[4] || _cpp_error(ctx,
             "the selected method of `$f` differs from its recorded source")
+    elseif all(T -> T isa Type, argtypes)
+        # A method a package generates: its source from a registered provider
+        # (`register_source_provider!`), asked as `jax_source` asks it. The
+        # provider answers for the method these argument types call natively.
+        source = _provided_source(f, argtypes)
+    end
+    if source !== nothing
         names, body, mod = source[1:3]
         length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
         push!(ctx.stack, string(f))
@@ -2543,7 +2550,9 @@ foreign-function boundary. This emitter contains no AD implementation: compile
 its numerical function with the target's ordinary Enzyme integration.
 
 This initial coverage includes captured numerical source, recorded `@traceable`
-helpers, loops, lazy branches, scalar math, tuples and fresh vector storage.
+helpers, methods whose source a provider registered with
+[`register_source_provider!`](@ref) supplies, loops, lazy branches, scalar
+math, tuples and fresh vector storage.
 Unsupported constructs raise `CppEmissionError` with their recipe context.
 Authored `throw` supports `ArgumentError`, `DimensionMismatch`, `DomainError`,
 `OverflowError`, `ErrorException`, and `AssertionError` with translated string
