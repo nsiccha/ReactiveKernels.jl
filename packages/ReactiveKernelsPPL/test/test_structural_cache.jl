@@ -635,11 +635,19 @@ end
     @test_throws ReactiveKernelsPPL.ContractValidationError build_kernel(unbound)
     # A build registers no cache: a plan no binding registered (here a copy)
     # keeps its analyses for the build only, so nothing of it outlives the build.
+    # A lookup also drops the caches of lowerings collected since the last one
+    # (`_structural_cache`), so the table may shrink meanwhile but never grows.
     registered() = lock(() -> sum(length, values(_SCACHE._STRUCTURAL_CACHES); init = 0),
         _SCACHE._STRUCTURAL_CACHES_LOCK)
+    registered(anchor) = lock(_SCACHE._STRUCTURAL_CACHES_LOCK) do
+        any(e -> e[1].value === anchor,
+            get(_SCACHE._STRUCTURAL_CACHES, objectid(anchor), ()))
+    end
+    @test registered(bound.assignments)   # positive control: a binding registers
     copied = deepcopy(bound)
     before = registered()
     @test same(build_kernel(copied).program, reference)
     @test same(build_kernel(copied; cache = builds).program, reference)
-    @test registered() == before
+    @test !registered(copied.assignments)
+    @test registered() <= before
 end
