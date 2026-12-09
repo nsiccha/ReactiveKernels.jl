@@ -480,9 +480,12 @@ function load_surface_files(model_path::AbstractString, data_path::AbstractStrin
     surface = read(model_path, String)
     mod = Module(:ReportData)
     Base.include(mod, data_path)
-    isdefined(mod, :DATA) || throw(ArgumentError(
+    # The include defines `DATA` in a world newer than this call's. From
+    # Julia 1.12 a global is visible only in worlds from its definition on,
+    # so this call's own world sees no `DATA`: read it in the latest world.
+    Base.invokelatest(isdefined, mod, :DATA) || throw(ArgumentError(
         "data file $data_path must define `DATA`"))
-    return (; surface, data = mod.DATA)
+    return (; surface, data = Base.invokelatest(getglobal, mod, :DATA))
 end
 
 function _parse_u(s::AbstractString)

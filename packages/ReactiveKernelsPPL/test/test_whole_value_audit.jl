@@ -94,7 +94,9 @@ function _wva_flat_literal_fixture(dotted, form, n=3; replay=false)
     # keeps both the literal syntax and its producer module context.
     box = Module(gensym(:FlatLiteralEvaluation))
     Core.eval(box, ast)
-    model = getfield(getfield(box, :FlatLiteralLocationAudit), :model)
+    # The module and its `model` are newer than this call's world; from Julia
+    # 1.12 reading them here warns and, in later versions, errors.
+    model = Base.invokelatest(() -> box.FlatLiteralLocationAudit.model)
     rows = form === :gather ? [mod1(2i, 3) for i in 1:n] : [1, 2, 3]
     data = form === :gather ?
         (; rows, y=collect(range(-0.7, 0.6; length=n))) :

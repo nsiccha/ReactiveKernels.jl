@@ -308,6 +308,9 @@ end
         # Bare begin/end surface also accepted.
         write(model, "begin\n    a ~ Normal(0, 1)\n    s ~ Exponential(1.0)\n    eta = a\n    y .~ Normal.(eta, s)\nend\n")
         write(data, "DATA = (; y = [1.0, 2.0])\n")
+        # The included `DATA` is read on every Julia, including 1.12+, where a
+        # global is invisible in worlds older than its definition.
+        @test load_surface_files(model, data).data == (; y = [1.0, 2.0])
         @test main(["--surface", model, "--data", data, "--out", out]) == 0
         @test occursin("n_obs = 2", read(out, String))
         # Errors fail closed, never half a report.
