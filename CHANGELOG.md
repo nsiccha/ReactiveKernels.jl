@@ -16,6 +16,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.609
+
+`cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional
+transforms of a vector, with the new `ReactiveKernelsAbstractFFTsExt`:
+`rfft(x)`, `irfft(X, d)`, `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of
+Float64 or Float32 (complex for the inverses). C++ computes them in both
+runtimes with pocketfft (BSD-3-Clause), whose header-only C++ branch
+`src/pocketfft/` vendors unchanged at `2b80f5e8`. A source that transforms
+carries the header inline after its license notice, so it compiles with no
+include path; a source without a transform is unchanged. A WebAssembly module
+of one links wasi-sdk's `libc++.a`, `libc++abi.a` and compiler-rt builtins. Every length costs
+O(n log n), primes included, so a convolution written as
+`irfft(rfft(a) .* rfft(b), N)` no longer needs the O(n^2) direct sum in C++.
+JAX calls `jnp.fft`. The checks are native Julia's with FFTA: an empty
+vector, or `d < 1`, is status 1 (DimensionMismatch), and an `X` whose length
+is not `d >> 1 + 1` is status 10 (AssertionError).
+
+`ComplexF64` and `ComplexF32` values are `std::complex` in C++, as scalars and
+vector elements in both runtimes: `+`, `-`, `*`, division by a real number,
+`==`, `!=`, `real`, `imag`, `conj`, `abs2`, `abs`, `Complex(re, im)`,
+`complex`, conversions, `zero` and `one` follow Julia's formulas. Division by
+a complex number and complex elementary functions raise `CppEmissionError`.
+`jax_source` translates `real`, `imag`, `conj`, `abs2` and `Complex(re, im)`
+of complex arrays; `abs2` of a complex number was `jnp.square` before.
+
+A C++ gradient through a transform waits on static Enzyme, which stops in
+pocketfft today (`benchmark/cpp_fft_enzyme/`). Guide:
+`docs/src/cpp-fourier.md`; tests: `test/test_cpp_fft.jl`.
+
 ## 0.1.608
 
 A native program reads rows of a table at an index in place when it multiplies

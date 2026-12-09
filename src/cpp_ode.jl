@@ -37,7 +37,9 @@ function _cpp_feature_runtime(ctx)
         _cpp_ode_notice() * (_cpp_is_portable(ctx) ? _cpp_portable_ode_runtime() : _cpp_ode_runtime()) : ""
     # Only the portable runtime translates the Eigen calls (`_cpp_linalg!`).
     linalg = :linalg in ctx.features ? _cpp_eigen_notice() * _cpp_linalg_runtime() : ""
-    matrix * ode * linalg
+    complex = (:complex in ctx.features || :fft in ctx.features) ? _cpp_complex_runtime() : ""
+    fft = :fft in ctx.features ? _cpp_fft_runtime(_cpp_is_portable(ctx)) : ""
+    matrix * ode * linalg * complex * fft
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++.
