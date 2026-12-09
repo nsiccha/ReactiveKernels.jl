@@ -52,7 +52,8 @@ ReactiveKernels 0.1.551; see [Records](#Records) below.
 `inputs` is one R list: named by HAVE port, in any order and with other
 elements ignored, or unnamed with exactly the entry's inputs in order. One
 list argument keeps any number of inputs within `.Call`'s limit of 65
-arguments.
+arguments. From 0.1.596, a named list costs about as much as an unnamed one:
+one binary-search pass matches its names.
 
 | Port type | Accepted R value |
 | --- | --- |

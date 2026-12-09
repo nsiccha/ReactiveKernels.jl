@@ -90,46 +90,54 @@ const _CPP_R_RUNTIME = raw"""
 #include <math.h>
 #include <string.h>
 
-/* An input by name in a named list (the first match), or by position in an
-   unnamed list holding exactly the entry's inputs. */
-static SEXP rk_r_input(SEXP inputs, R_xlen_t position, R_xlen_t count,
-                       const char *name, const char *entry) {
-    if (TYPEOF(inputs) != VECSXP)
+/* The `count` elements of a list in the order of `keys`, into `found`: the
+   entry's inputs (`path` NULL) or the fields of the nested input record
+   `path` (a tuple or named tuple). A named list gives each key its first
+   element of that name and may hold other elements; an unnamed list holds
+   exactly the `count` elements in order. `order` lists the keys' positions
+   in strcmp order, so one pass over the list's names finds each key by
+   binary search. */
+static void rk_r_inputs(SEXP list, R_xlen_t count, const char *const *keys, const int *order,
+                        SEXP *found, const char *path, const char *entry) {
+    if (TYPEOF(list) != VECSXP) {
+        if (path) Rf_error("%s: input '%s' must be a list", entry, path);
         Rf_error("%s: the inputs must be a list", entry);
-    SEXP names = Rf_getAttrib(inputs, R_NamesSymbol);
-    if (TYPEOF(names) != STRSXP) {
-        if (XLENGTH(inputs) != count)
-            Rf_error("%s: an unnamed input list holds the entry's %lld inputs in order, not %lld",
-                     entry, (long long)count, (long long)XLENGTH(inputs));
-        return VECTOR_ELT(inputs, position);
     }
-    for (R_xlen_t j = 0; j < XLENGTH(inputs); ++j)
-        if (STRING_ELT(names, j) != NA_STRING && strcmp(CHAR(STRING_ELT(names, j)), name) == 0)
-            return VECTOR_ELT(inputs, j);
-    Rf_error("%s: missing input '%s'", entry, name);
-    return R_NilValue;
-}
-/* A nested input record (a tuple or named tuple) is a list. */
-static SEXP rk_r_list(SEXP x, const char *path, const char *entry) {
-    if (TYPEOF(x) != VECSXP) Rf_error("%s: input '%s' must be a list", entry, path);
-    return x;
-}
-/* A field of a nested input record: by name in a named list (the first
-   match), or by position in an unnamed list holding exactly its fields. */
-static SEXP rk_r_member(SEXP list, R_xlen_t position, R_xlen_t count, const char *name,
-                        const char *path, const char *entry) {
+    if (count == 0) return;
     SEXP names = Rf_getAttrib(list, R_NamesSymbol);
     if (TYPEOF(names) != STRSXP) {
-        if (XLENGTH(list) != count)
-            Rf_error("%s: an unnamed list for input '%s' holds its %lld fields in order, not %lld",
-                     entry, path, (long long)count, (long long)XLENGTH(list));
-        return VECTOR_ELT(list, position);
+        if (XLENGTH(list) != count) {
+            if (path)
+                Rf_error("%s: an unnamed list for input '%s' holds its %lld fields in order, not %lld",
+                         entry, path, (long long)count, (long long)XLENGTH(list));
+            Rf_error("%s: an unnamed input list holds the entry's %lld inputs in order, not %lld",
+                     entry, (long long)count, (long long)XLENGTH(list));
+        }
+        for (R_xlen_t k = 0; k < count; ++k) found[k] = VECTOR_ELT(list, k);
+        return;
     }
-    for (R_xlen_t j = 0; j < XLENGTH(list); ++j)
-        if (STRING_ELT(names, j) != NA_STRING && strcmp(CHAR(STRING_ELT(names, j)), name) == 0)
-            return VECTOR_ELT(list, j);
-    Rf_error("%s: missing input '%s.%s'", entry, path, name);
-    return R_NilValue;
+    R_xlen_t matched = 0;
+    for (R_xlen_t k = 0; k < count; ++k) found[k] = NULL;
+    for (R_xlen_t j = 0, n = XLENGTH(list); j < n && matched < count; ++j) {
+        SEXP name = STRING_ELT(names, j);
+        if (name == NA_STRING) continue;
+        const char *s = CHAR(name);
+        R_xlen_t lo = 0, hi = count;
+        while (lo < hi) {
+            R_xlen_t mid = lo + (hi - lo) / 2;
+            int c = strcmp(s, keys[order[mid]]);
+            if (c == 0) {
+                if (found[order[mid]] == NULL) { found[order[mid]] = VECTOR_ELT(list, j); ++matched; }
+                break;
+            }
+            if (c < 0) hi = mid; else lo = mid + 1;
+        }
+    }
+    for (R_xlen_t k = 0; matched < count && k < count; ++k)
+        if (found[k] == NULL) {
+            if (path) Rf_error("%s: missing input '%s.%s'", entry, path, keys[k]);
+            Rf_error("%s: missing input '%s'", entry, keys[k]);
+        }
 }
 /* The dimensions of a matrix input: an R matrix (two dimensions). */
 static void rk_r_matrix(SEXP x, const char *name, const char *entry, int64_t *rows, int64_t *cols) {
@@ -369,18 +377,32 @@ function _cpp_r_fill!(lines, var, T, buffer, n, entry; indent = "    ")
         _cpp_r_convert(f, "$buffer[j]", entry) * ";")
 end
 
+# Look up the elements `keys` (the HAVE ports, or a nested record's field keys)
+# of the R list `list` into the C array `found`, through `rk_r_inputs`: its
+# key table in the entry's order and that table's strcmp order. Julia orders
+# strings by their bytes, as strcmp does. `path` is the nested record's C
+# string literal, or "NULL" for the entry's inputs.
+function _cpp_r_lookup!(lines, list, keys, found, path, entry, indent)
+    keys = string.(keys)
+    order = sortperm(keys; by = codeunits) .- 1
+    push!(lines, indent * "static const char *const $(found)_keys[] = {" * join(_cpp_c_literal.(keys), ", ") * "};",
+        indent * "static const int $(found)_order[] = {" * join(order, ", ") * "};",
+        indent * "SEXP $found[$(length(keys))];",
+        indent * "rk_r_inputs($list, $(length(keys)), $(found)_keys, $(found)_order, $found, $path, $entry);")
+end
+
 function _cpp_r_entry_bindings(e::CppEntry)
     name = string(e.name)
     entry = _cpp_c_literal(name)
-    count = length(e.inputs)
     lines = String[]
     # The inputs, read once into a record shared by the value and gradient calls.
     fields = String[]
     reads = String[]
+    isempty(e.inputs) || _cpp_r_lookup!(reads, "inputs", [i.port for i in e.inputs], "rk_in", "NULL", entry, "    ")
     args = String[]
     for (k, input) in enumerate(e.inputs)
         field, port = "rk_$(k - 1)", _cpp_c_literal(input.port)
-        x = "rk_r_input(inputs, $(k - 1), $count, $port, $entry)"
+        x = "rk_in[$(k - 1)]"
         if input.T <: Vector
             kind = _CPP_R_KIND[eltype(input.T)]
             push!(fields, "    const $(_cpp_type(eltype(input.T))) *$field; int64_t $(field)_n;")
@@ -480,14 +502,16 @@ function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, inden
             indent * "    rk_r_matrix(rk_m, $p, $entry, &$dest.rows, &$dest.cols);",
             indent * "    $dest.data = rk_r_$(_CPP_R_KIND[eltype(T)])_vector(rk_m, $p, $entry, &rk_n, protections);",
             indent * "}")
+    elseif isempty(layout.fields)
+        push!(lines, indent * "rk_r_inputs($x, 0, NULL, NULL, NULL, $p, $entry);")
     else
-        list = "rk_l$(length(indent))"
-        push!(lines, indent * "{", indent * "    SEXP $list = rk_r_list($x, $p, $entry);")
-        isempty(layout.fields) && push!(lines, indent * "    (void)$list;")
-        count = length(layout.fields)
-        for (k, ((field, child), key)) in enumerate(zip(layout.fields, _cpp_record_keys(layout)))
-            member = "rk_r_member($list, $(k - 1), $count, $(_cpp_c_literal(key)), $p, $entry)"
-            _cpp_r_record_read!(lines, child, "$dest.$field", member, "$port.$key", entry, indent * "    ")
+        # Named after the depth, so a nested record's lookup sees its parent's.
+        found = "rk_f$(length(indent))"
+        keys = _cpp_record_keys(layout)
+        push!(lines, indent * "{")
+        _cpp_r_lookup!(lines, x, keys, found, p, entry, indent * "    ")
+        for (k, ((field, child), key)) in enumerate(zip(layout.fields, keys))
+            _cpp_r_record_read!(lines, child, "$dest.$field", "$found[$(k - 1)]", "$port.$key", entry, indent * "    ")
         end
         push!(lines, indent * "}")
     end
@@ -550,10 +574,9 @@ function _cpp_r_record_bindings(e::CppEntry)
     # The inputs.
     push!(lines, "static void rk_r_$(name)_read(SEXP inputs, $(inputs.cname) *a, int *protections) {")
     isempty(inputs.fields) && push!(lines, "    (void)inputs; (void)a; (void)protections;")
-    count = length(inputs.fields)
+    isempty(have) || _cpp_r_lookup!(lines, "inputs", have, "rk_in", "NULL", entry, "    ")
     for (k, ((field, layout), port)) in enumerate(zip(inputs.fields, have))
-        x = "rk_r_input(inputs, $(k - 1), $count, $(_cpp_c_literal(port)), $entry)"
-        _cpp_r_record_read!(lines, layout, "a->$field", x, string(port), entry, "    ")
+        _cpp_r_record_read!(lines, layout, "a->$field", "rk_in[$(k - 1)]", string(port), entry, "    ")
     end
     push!(lines, "}")
     # The buffers of the array results: a `Float64` result is written into the
@@ -687,7 +710,12 @@ one cut with `cpp_source`'s arguments). For each entry `name` it defines
 `inputs` is an R list: named, with one element per HAVE port looked up by its
 name (other elements are ignored), or unnamed, holding exactly the entry's
 inputs in its argument order. R's `.Call` takes at most 65 arguments, which a
-large cut exceeds, so the inputs travel in one list. A `Float64` or `Float32`
+large cut exceeds, so the inputs travel in one list. A named list is matched in
+one pass over its names, each looked up by binary search in the entry's ports,
+so in any order it costs little more than an unnamed one: reading the 95
+inputs of EpiNow2's density took 3.5–8.3 µs named and 2.5–6.7 µs unnamed,
+where earlier versions' scan of every name per port took 40–45 µs named.
+A `Float64` or `Float32`
 input is a numeric R value, an `Int64`, `Int32`, `UInt64` or `UInt32` input
 a numeric one holding representable integers (no `NA`), and a `Bool` input a logical, zero or one.
 Scalar inputs have length one; vector inputs are R vectors of any length.

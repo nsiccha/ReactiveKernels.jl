@@ -64,6 +64,14 @@ end
 @kernel cb_uint32(x::Vector{UInt32}, offset::UInt32) = begin
     y = x .+ offset
 end
+# Inputs whose byte (strcmp) order differs from their argument order, through
+# case, shared prefixes, digits and underscores: the R binding finds a named
+# list's elements by binary search in that order. Each input is one decimal
+# digit of the result, so any mismatch changes it.
+@kernel cb_wide(zeta::Float64, Zeta::Float64, a::Float64, ab::Float64, aB::Float64, a_b::Float64,
+                a1::Float64, A::Float64, b::Float64, ba::Float64, x::Float64, X2::Float64) = begin
+    digits = ((((((((((zeta * 10 + Zeta) * 10 + a) * 10 + ab) * 10 + aB) * 10 + a_b) * 10 + a1) * 10 + A) * 10 + b) * 10 + ba) * 10 + x) * 10 + X2
+end
 @kernel cb_record(t::Tuple{Float64,Float64}) = begin
     y = t[1] * t[2]
 end
@@ -172,6 +180,15 @@ out("count_large_exact", call("rk_r_cb_count", list(v = c(2^53, 2))))
 fails("uint64_negative", call("rk_r_cb_uint64", list(x = -1, offset = 0)))
 fails("uint64_rounded", call("rk_r_cb_uint64", list(x = 2^53, offset = 1)))
 fails("uint32_range", call("rk_r_cb_uint32", list(x = 2^32, offset = 0)))
+out("density_duplicate", call("rk_r_cb_density", list(q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE, q = "ignored", w = "ignored")))
+na <- list(1, q = c(0.5, 1.5, 2.5), w = 2, n = 4L, on = TRUE); names(na)[1] <- NA
+out("density_na_name", call("rk_r_cb_density", na))
+wide <- list(zeta = 1, Zeta = 2, a = 3, ab = 4, aB = 5, a_b = 6, a1 = 7, A = 8, b = 9, ba = 1, x = 2, X2 = 3)
+out("wide", call("rk_r_cb_wide", wide))
+out("wide_reversed", call("rk_r_cb_wide", rev(wide)))
+out("wide_positional", call("rk_r_cb_wide", unname(wide)))
+out("wide_extras", call("rk_r_cb_wide", c(list(a0 = 0, B = 0, "a b" = 0, zz = 0, `_` = 0), rev(wide))))
+fails("wide_missing", call("rk_r_cb_wide", wide[names(wide) != "aB"]))
 q <- c(0.5, 1.5, 2.5); before <- serialize(q, NULL)
 call("rk_r_cb_density", list(q = q, w = 2, n = 4L, on = TRUE))
 cat("inputs_unchanged|", identical(serialize(q, NULL), before), "\n", sep = "")
@@ -317,6 +334,15 @@ end
     @test occursin(cpp_header(e), r)
     @test count("#ifndef RK_R_BINDINGS_RUNTIME_H", r) == 1
     @test cpp_r_bindings(cb_scan; want = :ys, name = :cb_scan) == cpp_r_bindings(values[2])
+    # The reader looks up every input in one pass over a named list: its key
+    # table in strcmp (byte) order, uppercase first and '1' < 'B' < '_' < 'b'.
+    wide = cpp_r_bindings(cpp_entry(cb_wide; want = :digits, name = :cb_wide))
+    @test occursin("    static const int rk_in_order[] = {7, 11, 1, 2, 6, 4, 5, 3, 8, 9, 10, 0};\n    SEXP rk_in[12];\n" *
+        "    rk_r_inputs(inputs, 12, rk_in_keys, rk_in_order, rk_in, NULL, \"cb_wide\");\n" *
+        "    a->rk_0 = rk_r_double(rk_in[0], \"zeta\", \"cb_wide\");", wide)
+    # A nested record's fields, the same way, inside its port's lookup.
+    @test occursin("        rk_r_inputs(rk_in[0], 2, rk_f4_keys, rk_f4_order, rk_f4, \"pair\", \"agg_transition\");",
+        cpp_r_bindings(records[1]))
     registration = cpp_r_registration(gradients; package = "rk.test")
     @test occursin("void R_init_rk_test(DllInfo *dll) {", registration)
     @test occursin("{\"rk_r_cb_single_gradient\", (DL_FUNC) &rk_r_cb_single_gradient, 1},", registration)
@@ -474,7 +500,7 @@ end
                 "Package: rkbindvalue\nVersion: 0.0.1\nTitle: Test\nDescription: Test.\nLicense: MIT\nAuthor: RK\nMaintainer: RK <rk@example.invalid>\n")
             write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindvalue, .registration = TRUE)\n")
             write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
-            bound = [values; records]
+            bound = [values; records; cpp_entry(cb_wide; want = :digits, name = :cb_wide)]
             # agg_matrix and cb_scan are renamed and called through counters: the
             # bindings call their `_ws` forms, with the entry's workspace.
             counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan)]
@@ -521,6 +547,11 @@ end
             @test number(t, "density") ≈ expected rtol = 1e-14
             @test t["density"][2] == "numeric"
             @test number(t, "density_named") == number(t, "density") == number(t, "density_positional")
+            # A named list's first element of each name is read; NA names are skipped.
+            @test number(t, "density_duplicate") == number(t, "density_na_name") == number(t, "density")
+            @test number(t, "wide") == native(cb_wide, :digits, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 1.0, 2.0, 3.0) == 123456789123
+            @test number(t, "wide_reversed") == number(t, "wide_positional") == number(t, "wide_extras") == number(t, "wide")
+            @test t["wide_missing"][1] == "cb_wide: missing input 'aB'"
             @test number(t, "density_integer_q") ≈ native(cb_density, :lp, [1.0, 2.0], 0.5, 3, false) rtol = 1e-14
             @test number(t, "density_off") ≈ native(cb_density, :lp, q, 2.0, 4, false) rtol = 1e-14
             @test t["density_domain"][1] == "RK entry 'cb_density' failed with status 4 (domain)"
