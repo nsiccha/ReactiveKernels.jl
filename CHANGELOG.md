@@ -98,7 +98,6 @@ are checked at the `:values` level of `type_stability_level`; the `:rk` and
 exception's message (`throw(DomainError(x, c ? "a" : "b"))`): `rk_cpp::message`
 in the portable runtime and `std::string` with exceptions. Before, emission
 raised `CppEmissionError: no C++ representation of String yet`.
-
 ## 0.1.609
 
 `cpp_source` and `jax_source` translate AbstractFFTs' one-dimensional
