@@ -136,6 +136,101 @@ end
     return v
 end
 
+# Children calling a callable object by its bare name: a functor whose type
+# another module defines, a prepared kernel and an ad_value_and_gradient_kernel.
+# None of those types' modules binds the name, so the inlined arm calls the
+# object itself (snag ad-kernel-by-bar-10aff382).
+module Functors
+struct Scale
+    a::Float64
+end
+(s::Scale)(x) = s.a * x
+end
+const SCALE = Functors.Scale(3.0)
+
+@kernel scaled_softplus(z) = begin
+    y = SCALE(z)
+    value = log1p(exp(y))
+    return value
+end
+
+@kernel functor_arm(s) = begin
+    v = s > 0.0 ? scaled_softplus(s) : 0.0
+    return v
+end
+
+@kernel functor_closure(xs, s) = begin
+    total = sum(x -> scaled_softplus(x * s), xs)
+    return total
+end
+
+const SOFTPLUS = prepare(stable_softplus)
+
+@kernel doubled_softplus(z) = begin
+    value = SOFTPLUS(z)
+    doubled = 2.0 * value
+    return doubled
+end
+
+@kernel prepared_arm(s) = begin
+    v = s > 0.0 ? doubled_softplus(s) : -1.0
+    return v
+end
+
+@kernel weighted_square(q::Vector{Float64}, w::Vector{Float64}) = begin
+    lp = sum(w .* q .* q)
+end
+
+const WEIGHTED_SQUARE = ad_value_and_gradient_kernel(weighted_square, AutoEnzyme();
+                                                     active = :q, want = :lp)
+
+@kernel weighted_square_gradient(q::Vector{Float64}, w::Vector{Float64}) = begin
+    vg = WEIGHTED_SQUARE(q, w)
+    g = vg[2]
+end
+
+@kernel gradient_arm(q::Vector{Float64}, w::Vector{Float64}, flag::Bool) = begin
+    out = flag ? weighted_square_gradient(q, w) : zeros(length(q))
+end
+
+# A kernel spliced into a body (`$child(x)`) lowers as the named child does: a
+# straight recipe splices its recipes, a lazy arm inlines them and a
+# `@traceable` method prepares a two-output child once, so nothing prepares
+# it inside a differentiated kernel (snag ad-kernel-by-bar-10aff382).
+@kernel two_cells(q) = begin
+    a = q[1] * 2.0
+    b = q[2] * q[2] + 1.0
+end
+
+ReactiveKernels.@traceable function seeded_cells(q, c1, c2)
+    c = two_cells(q)
+    c1 * c[1] + c2 * c[2]
+end
+
+@eval ReactiveKernels.@traceable function seeded_spliced_cells(q, c1, c2)
+    c = $two_cells(q)
+    c1 * c[1] + c2 * c[2]
+end
+
+@kernel seeded_named(q, c1, c2) = begin
+    s = seeded_cells(q, c1, c2)
+end
+
+@kernel seeded_spliced(q, c1, c2) = begin
+    s = seeded_spliced_cells(q, c1, c2)
+end
+
+@eval @kernel spliced_arm(s) = begin
+    v = s > 0.0 ? $stable_softplus(s) : 0.0
+    return v
+end
+
+@eval @kernel spliced_straight(q) = begin
+    (a, b) = $two_cells(q)
+    total = a + b
+    return total
+end
+
 softplus(z) = z > 0 ? z + log1p(exp(-z)) : log1p(exp(z))
 logistic(z) = inv(1 + exp(-z))
 
@@ -200,6 +295,61 @@ inlined(kernel) = (code = string(code_expr(kernel));
             @test xs == saved
         end
     end
+end
+
+@testset "children calling a callable object by its bare name inline under lazy arms" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    arm = prepare(functor_arm)
+    ad = prepare_ad(arm, backend, 0.7; active = :s)
+    for s in (0.7, -0.4)
+        @test arm(s) ≈ (s > 0 ? softplus(3s) : 0.0)
+        value, gradient = ad_value_and_gradient(ad, s)
+        @test value ≈ (s > 0 ? softplus(3s) : 0.0)
+        @test gradient ≈ (s > 0 ? 3 * logistic(3s) : 0.0)
+    end
+    xs = [-1.0, 0.5, 2.0]
+    closure = prepare(functor_closure)
+    ad = prepare_ad(closure, backend, xs, 0.7; active = :s)
+    value, gradient = ad_value_and_gradient(ad, xs, 0.7)
+    @test closure(xs, 0.7) ≈ sum(softplus.(3 .* xs .* 0.7))
+    @test value ≈ sum(softplus.(3 .* xs .* 0.7))
+    @test gradient ≈ sum(3 .* xs .* logistic.(3 .* xs .* 0.7))
+
+    prepared = prepare(prepared_arm)
+    @test prepared(0.7) ≈ 2 * softplus(0.7)
+    @test prepared(-0.4) == -1.0
+
+    q, w = [1.0, 2.0, 3.0], [0.5, 1.0, 2.0]
+    gradients = prepare(gradient_arm)
+    @test gradients(q, w, true) == WEIGHTED_SQUARE(q, w)[2]
+    @test gradients(q, w, true) ≈ 2 .* w .* q
+    @test gradients(q, w, false) == zeros(3)
+end
+
+@testset "a spliced kernel lowers as the named child does" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    q = [1.0, 2.0, 3.0]
+    named, spliced = prepare(seeded_named), prepare(seeded_spliced)
+    @test spliced(q, 3.0, 4.0) == named(q, 3.0, 4.0) == 26.0
+    for kernel in (named, spliced)
+        ad = prepare_ad(kernel, backend, q, 3.0, 4.0; active = :q)
+        value, gradient = ad_value_and_gradient(ad, q, 3.0, 4.0)
+        @test value == 26.0
+        @test gradient ≈ [6.0, 16.0, 0.0]
+    end
+    arm = prepare(spliced_arm)
+    ad = prepare_ad(arm, backend, 0.7; active = :s)
+    for s in (0.7, -0.4)
+        value, gradient = ad_value_and_gradient(ad, s)
+        @test value ≈ (s > 0 ? softplus(s) : 0.0)
+        @test gradient ≈ (s > 0 ? logistic(s) : 0.0)
+    end
+    straight = prepare(spliced_straight)
+    @test straight(q) == 7.0
+    # The straight call splices the child's recipes: no recipe applies it.
+    @test !any(r -> r.source isa Expr && r.source.head === :call &&
+                    r.source.args[1] isa ReactiveKernels.KernelSpec,
+               straight.lowered_recipes)
 end
 
 @testset "inlined lazy-arm children keep their arm's laziness" begin

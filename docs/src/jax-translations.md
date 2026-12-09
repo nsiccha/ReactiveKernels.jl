@@ -51,6 +51,13 @@ device code and host preparation. The grid can be in any order. For example,
 first NaN wins and positive zero sorts above negative zero. An evaluated
 `argmax` on an empty vector raises an error.
 
+## Integer shifts
+
+`x << n`, `x >> n`, `x >>> n` and their broadcasts follow Julia, as in
+`cpp_source` (RK 0.1.590): a count at or beyond the width gives 0 (`>>`: the
+sign), and a negative count shifts the other way. On operands known while
+tracing the result is a Python integer, so it can size an array.
+
 ## Statistics reductions
 
 With Statistics loaded (`ReactiveKernelsStatisticsExt`, RK 0.1.262), `mean(x)`, `mean(f, x)`, `var(x)` and `std(x)` translate, with the keywords `dims` (one integer known while JAX traces, or `:`), and for `var` and `std` also `corrected` (a literal `true` or `false`) and `mean`. Each is the core `sum`, `length` and `size` translation it composes, `sum(x) / length(x)` and `sum(abs2.(x .- m)) / (n - corrected)`, so a padded row or a `dims` reduction reads only its valid entries and `prepare_data` takes NumPy's spelling. Over `dims` the reduced axis keeps length one, as in Julia. An empty argument, or one entry with `corrected`, gives Julia's NaN. Before, Statistics' own methods, which branch, were refused as "the function `_mean` has loops or branches".

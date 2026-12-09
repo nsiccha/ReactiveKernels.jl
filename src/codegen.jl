@@ -10024,7 +10024,7 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef)
         _canonical_embedded(_canonical_locals(_canonical_globals(ast))))
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
     # information only, so the compiled code is unchanged.
-    ast = _source_markers(ast)
+    ast = _single_loop_iterations(_source_markers(ast))
     f = RuntimeGeneratedFunction(context, context, ast)
     image = _image_program(f)
     image === nothing || return image
@@ -10036,8 +10036,8 @@ function _compile(ast::Expr, context::Module, native_context::GlobalRef)
     # generator defined in an older dependency cannot read new global bindings.
     # Julia's macro hygiene resolves globals in `context` while preserving
     # lexical scopes, rather than guessing which symbols in the body are free names.
-    qualified = macroexpand(context, Expr(:macrocall,
-        native_context, LineNumberNode(0), ast))
+    qualified = _single_loop_iterations(macroexpand(context, Expr(:macrocall,
+        native_context, LineNumberNode(0), ast)))
     # Hygiene renames every local through the global `gensym` counter again.
     qualified = _canonical_locals(_native_parameter_names(ast, qualified))
     native = Base.invokelatest(RuntimeGeneratedFunction, cache_module, cache_module, qualified)
@@ -10055,6 +10055,35 @@ end
 
 macro _native_context(ast)
     ast
+end
+
+# From Julia 1.12 on, macro hygiene returns the iteration of every `for` loop
+# as a block, one iteration included: `for i in 1:n` comes back as
+# `for begin var"#1#i" = 1:n end`, where 1.10 and 1.11 return the assignment
+# itself. The two are one loop. Every program `_compile` compiles takes the
+# single assignment, so a compiled body reads alike on every Julia version for
+# its readers (`_program_expression`): the C++ and JAX emitters, which
+# translate a loop of one iteration only, and the analyses of compiled bodies.
+# A loop over several iterations (`for i in a, j in b`) keeps its block.
+# Unchanged subtrees are shared; nothing is written in place.
+_single_loop_iterations(x) = x
+function _single_loop_iterations(ex::Expr)
+    ex.head in (:quote, :inert) && return ex
+    args = ex.args
+    for (k, arg) in enumerate(ex.args)
+        new = _single_loop_iterations(arg)
+        new === arg && continue
+        args === ex.args && (args = copy(ex.args))
+        args[k] = new
+    end
+    if ex.head === :for && length(args) == 2 && Meta.isexpr(args[1], :block)
+        iterations = Any[a for a in args[1].args if !(a isa LineNumberNode)]
+        if length(iterations) == 1 && Meta.isexpr(only(iterations), :(=), 2)
+            args === ex.args && (args = copy(ex.args))
+            args[1] = only(iterations)
+        end
+    end
+    args === ex.args ? ex : Expr(ex.head, args...)
 end
 
 # Lowering mints its scratch locals with `gensym` (plate axes and indices, scan

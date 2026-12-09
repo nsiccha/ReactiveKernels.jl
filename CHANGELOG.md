@@ -16,6 +16,83 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.592
+
+On Julia 1.12 and later, `cpp_source` translates a kernel's `for` loop again,
+authored in the kernel or in a kernel it embeds. From 1.12 on, macro hygiene
+returns the iteration of every `for` loop as a block, a single iteration
+included (`for begin i = 1:n end`), where 1.10 and 1.11 return the assignment
+`i = 1:n`. The C++ emitter translates a loop of one iteration and refused every
+such loop with `unsupported loop iterator`. `compile` now gives each loop of one
+iteration in a compiled program its assignment, so the C++ and JAX emitters and
+the analyses that read a compiled body see the same loop on every Julia
+version. A loop over several iterations (`for i in a, j in b`) keeps its block.
+Test: `test/test_loop_iterations.jl`, which builds the block form by hand so it
+runs on every Julia version.
+
+## 0.1.591
+
+The portable runtime that `cpp_source(...; runtime = :portable)` and
+`cpp_entry` emit now includes `<algorithm>`, so emitted code calling
+`std::max` compiles against libc++, LLVM's C++ standard library (macOS's, and
+the one in wasi-sdk's wasm32 sysroot). ReactiveKernelsPPL's simplex transform
+(`w ~ Dirichlet(alpha)`) calls it. GCC's libstdc++ also declares `std::max`
+through `<cmath>`, so only builds against libstdc++ compiled such a source;
+against libc++ it failed with "no member named 'max' in namespace 'std'".
+
+## 0.1.590
+
+`jax_source` translates Julia's integer shifts `x << n`, `x >> n` and
+`x >>> n` of 8- to 64-bit signed and unsigned integers, scalar or broadcast
+(`x .<< n`), with Julia's semantics as `cpp_source` gives them: a count at or
+beyond the width of `x` shifts every bit out (`<<` and `>>>` give 0, `>>`
+the sign), a negative count shifts the other way, and `>>>` shifts in zeros
+whatever the sign. When both operands are known while tracing (a literal, a
+size), the result is a Python integer, so it can size an array, as
+`zeros((1 << depth) - 1)` of `depth = length(x)` does. Such a shift used to
+fail with `JAXEmissionError: the function unwrap_unionall has loops or
+branches`, from lowering Base's method.
+
+## 0.1.589
+
+`compose`, `merge` and nested kernel calls keep two builds of one `@kernel`
+definition apart when they captured other values. A kernel built inside a
+function, such as `lit(v) = @kernel begin value = v end`, is one definition
+however often the function runs; composing `lit(2)` and `lit(3)` into one
+caller used to share one computation between them, so both read 2, natively
+and in `jax_source`, with no error. Builds over equal numbers, and one built
+kernel read twice, still share one computation. A captured array or other
+mutable value is compared by identity: two equal arrays stay two values.
+
+## 0.1.588
+
+- `cpp_source` translates the optional grouped sum (`_grouped_sum`), the
+  second producer a port with a direct formula may have, as the sum of its
+  rows plus its offset. Without bound data the planner may choose it for an
+  entry: the fused Binomial form does once its C++ entry takes the binomial
+  coefficient as an input (ReactiveKernelsPPL 0.1.385). It was refused with a
+  `CppEmissionError` before.
+
+## 0.1.587
+
+A kernel that calls a callable object by its bare name, such as
+`vg = g(q, data)` with `const g = ad_value_and_gradient_kernel(...)`, a
+prepared kernel or a functor, now also works where another kernel calls it in
+a lazy arm, a loop or a closure, as ReactiveKernelMethods' methods call model
+kernels. The inlined arm calls the object itself. Before, it looked the name
+up in the module that defines the object's type, and the caller was refused
+with `endpoint :… cannot be evaluated in place under a branch arm, loop,
+generator or closure (… :g is neither an endpoint port nor a Base/Core
+global)`. The workaround was to splice the object, `$g(q, data)`.
+
+A kernel spliced into a body, `$child(x)`, now lowers as the named call
+`child(x)` does: a straight-line recipe splices the child's recipes, a lazy
+arm, loop or closure inlines them, and a `@traceable` method prepares a child
+with several outputs once, when it is defined. Before, the spliced call
+prepared the child at its first call, and native Enzyme reverse over a kernel
+reaching that call failed with `IllegalTypeAnalysisException` in
+`parse_toplevel(::Base.TOML.Parser)`.
+
 ## 0.1.586
 
 - A plate's checked loop calls a lazy branch whose arm holds a rebuilt branch
