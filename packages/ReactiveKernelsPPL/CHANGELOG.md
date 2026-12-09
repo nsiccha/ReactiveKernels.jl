@@ -64,7 +64,6 @@ Requires ReactiveKernels 0.1.593 and ReactiveKernelsDistributionKernels
 - `jax_source` translates a dotted observed-scan statement over number
   entries as before, and refuses entries holding margins with an emission
   error naming the statement.
-
 ## 0.1.388
 
 Requires ReactiveKernels 0.1.591.
