@@ -448,6 +448,11 @@ printf '%s: refused with the 128-bit message\n' "$name"
 # form upstream wrote warned-about C for must compile without a warning, and
 # print what LLVM's own code for the module prints.
 "$cbe" "$source_root/cbe_warnings.ll" -o "$output/warnings.c"
+for dead in cs0 cb0; do
+  if grep -q "llvm_cbe_${dead}\b" "$output/warnings.c"; then
+    echo "warnings: dead phi cycle variable llvm_cbe_${dead} was emitted" >&2; exit 1
+  fi
+done
 "$reference_clang" -O2 -c "$source_root/cbe_warnings.ll" \
   -o "$output/warnings-reference.o" > "$output/warnings-reference-build.log" 2>&1
 "$reference_clang" -std=c17 -O2 "$source_root/cbe_warnings_driver.c" \
@@ -553,14 +558,19 @@ done
 # a variable must have no temporary, and the ones that cannot must keep one.
 "$cbe" "$source_root/cbe_phi_coalescing.ll" -o "$output/phi.c"
 "$cbe" -cbe-declare-locals-late "$source_root/cbe_phi_coalescing.ll" -o "$output/phi-late.c"
-for phi in pc1 pc2 pv2 pn pk st r q acc prev last ps pv k len; do
+for phi in pc1 pc2 pv2 pn pk st r q acc prev last ps pv k len vu su eu pu; do
   if grep -q "llvm_cbe_${phi}__PHI_TEMPORARY" "$output/phi.c"; then
     echo "phi $phi: printed with a temporary" >&2; exit 1
   fi
 done
-for phi in z psq pa; do
+for phi in z psq pa cv cs; do
   grep -q "llvm_cbe_${phi}__PHI_TEMPORARY" "$output/phi.c" || {
     echo "phi $phi: printed without its temporary" >&2; exit 1; }
+done
+for var in vu su eu pu; do
+  if grep -q "llvm_cbe_${var} = llvm_cbe_${var};" "$output/phi.c"; then
+    echo "phi $var: printed a self-assignment" >&2; exit 1
+  fi
 done
 printf 'phi: no temporary for the phis read or sharing a variable\n'
 "$reference_clang" -O2 -c "$source_root/cbe_phi_coalescing.ll" \

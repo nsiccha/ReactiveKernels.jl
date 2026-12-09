@@ -172,10 +172,11 @@ same values in machine code within 1% of the size:
   bare `free` or `abort` would also clash with Windows `dllimport`).
   `defineTrap` omits its bare `extern void abort(void);` under `__GNUC__`
   and includes `<stdlib.h>` on other compilers.
-- An instruction that nothing uses and that has no effect is not written.
-  llvm-cbe leaves such instructions when it erases an `llvm.assume`: the
-  comparison assumed, and the values only that comparison read, such as an
-  index an Enzyme gradient loads from its cache and assumes is not zero.
+- An instruction that nothing live uses and that has no effect is not
+  written, including cyclic phi webs left without a live reader after
+  llvm-cbe erases an `llvm.assume`: the comparison assumed, the values only
+  that comparison read (such as an index an Enzyme gradient loads from its
+  cache and assumes is not zero), and any dead phi cycle carrying them.
 - A phi that takes `undef` or `poison` on one edge leaves its temporary unset
   on that path. The temporary is initialized with itself, the idiom GCC and
   Clang take for a value left indeterminate on purpose, and its address is
@@ -207,8 +208,13 @@ can:
   the start of its block.
 - A phi shares one variable with its incoming instructions when no two of
   them, nor of the values already sharing with any of them, are live at once
-  (Boissinot et al., CGO 2009). On an edge where the phi takes a constant or
-  an argument, the edge sets that variable.
+  (Boissinot et al., CGO 2009), keeping a two-statement `insertelement` or
+  `insertvalue` separate from any value read only in its element/field
+  update from a different base operand. When an `insertelement`,
+  `insertvalue`, or zero-index `getelementptr` shares its variable with its
+  base operand, the redundant whole-value self-assignment is omitted. On an
+  edge where the phi takes a constant or an argument, the edge sets that
+  variable.
 
 The export's C then takes 30.8 MB (gzip -9 1.98 MB instead of 3.73 MB). GCC
 compiles it in the same time with 15% less memory, to the same machine code

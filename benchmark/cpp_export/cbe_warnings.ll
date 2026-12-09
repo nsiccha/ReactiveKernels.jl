@@ -36,6 +36,10 @@
 ;   Upstream erases llvm.assume and prints a comparison only where it is
 ;   used, so it assigned the load and the umin each to a variable that
 ;   nothing reads (-Wunused-but-set-variable).
+; assumed_phi_cycle: cache index and buffer pointers carried through a
+;   multi-use cyclic web of phis whose only outside reader is an llvm.assume.
+;   Acyclic dead-instruction deletion stops at the cycle, and phi coalescing
+;   then merges each web into one variable that is set and never read.
 ; allocated_copy: C library allocation, memory and exit functions, plus
 ;   llvm.trap. Upstream printed prototypes from LLVM's types: malloc, calloc,
 ;   realloc and aligned_alloc took uint64_t, which differs from size_t on
@@ -270,4 +274,62 @@ work:
   %s1 = add i64 %s0, %p2
   %s2 = add i64 %s1, %bw
   ret i64 %s2
+}
+
+; The sum of value[i] for i from 0 to n - 1, for n >= 1, with a cyclic web of
+; cache-index and buffer phis whose only outside reader is llvm.assume.
+define i64 @assumed_phi_cycle(ptr %starts, ptr %bufs, ptr %value, i64 %n) {
+entry:
+  %s0 = load i64, ptr %starts, align 8
+  %b0 = load ptr, ptr %bufs, align 8
+  br label %header
+
+header:
+  %i = phi i64 [ 0, %entry ], [ %i1, %latch ]
+  %acc = phi i64 [ 0, %entry ], [ %sum, %latch ]
+  %cs0 = phi i64 [ %s0, %entry ], [ %cs3, %latch ]
+  %cb0 = phi ptr [ %b0, %entry ], [ %cb3, %latch ]
+  %p0 = getelementptr i64, ptr %cb0, i64 %cs0
+  %p1 = getelementptr i64, ptr %p0, i64 %i
+  %k = load i64, ptr %p1, align 8
+  %nz = icmp ne i64 %k, 0
+  call void @llvm.assume(i1 %nz)
+  %pv = getelementptr i64, ptr %value, i64 %i
+  %x = load i64, ptr %pv, align 8
+  %sum = add i64 %acc, %x
+  %alt = icmp eq i64 %i, 1
+  br i1 %alt, label %rebind, label %split
+
+rebind:
+  %sp = getelementptr i64, ptr %starts, i64 %i
+  %s1 = load i64, ptr %sp, align 8
+  %bp = getelementptr ptr, ptr %bufs, i64 %i
+  %b1 = load ptr, ptr %bp, align 8
+  %sel = icmp eq i64 %x, 0
+  br i1 %sel, label %left, label %right
+
+split:
+  %even = and i64 %i, 1
+  %is_even = icmp eq i64 %even, 0
+  br i1 %is_even, label %left, label %right
+
+left:
+  %cs1 = phi i64 [ %cs0, %split ], [ %s1, %rebind ]
+  %cb1 = phi ptr [ %cb0, %split ], [ %b1, %rebind ]
+  br label %latch
+
+right:
+  %cs2 = phi i64 [ %cs0, %split ], [ %s1, %rebind ]
+  %cb2 = phi ptr [ %cb0, %split ], [ %b1, %rebind ]
+  br label %latch
+
+latch:
+  %cs3 = phi i64 [ %cs1, %left ], [ %cs2, %right ]
+  %cb3 = phi ptr [ %cb1, %left ], [ %cb2, %right ]
+  %i1 = add i64 %i, 1
+  %done = icmp uge i64 %i1, %n
+  br i1 %done, label %exit, label %header
+
+exit:
+  ret i64 %sum
 }
