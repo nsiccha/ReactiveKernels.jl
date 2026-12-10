@@ -72,8 +72,13 @@ generators iterate elements, `enumerate` and `zip`. A one-expression
 values (`s == 0 && x == m ? 1.0 : s`) is `jnp.where`, while any arm that
 computes stays lazy. Trace-time conditions (shape or literal tests) become
 Python's `if`, so `n == k || throw(...)` reads `if not (n == k): raise
-ValueError(...)`. Plain lowered helpers support straight-line code, terminal
-forward branches, size guards, immutable closures and `Base.afoldl`.
+ValueError(...)`. A conditional opens no scope, so a local first assigned in
+its arms is defined after it (0.1.621 and later): every arm that completes
+assigns it, and the branch returns it with the outer locals its arms assign.
+Reading one that some path leaves unassigned, where Julia raises
+`UndefVarError`, raises `JAXEmissionError`. Plain lowered helpers support
+straight-line code, terminal forward branches, size guards, immutable closures
+and `Base.afoldl`.
 Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
 `prepare_data` uses the same translation.
 

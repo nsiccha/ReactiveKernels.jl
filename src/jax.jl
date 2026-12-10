@@ -657,9 +657,14 @@ mutable struct _JaxContext
     traced_branches::Int
     host::Any
     target::Any
+    # Locals a conditional assigns on only some of its paths, each with the
+    # scope the conditional is in (`_jax_branch_locals!`); a function body
+    # translated has its own.
+    unbound::Dict{Symbol,_JaxScope}
 end
 _JaxContext(mod, scope, recipe, source_module, locals, captures) =
-    _JaxContext(mod, scope, recipe, source_module, locals, captures, 0, nothing, nothing)
+    _JaxContext(mod, scope, recipe, source_module, locals, captures, 0, nothing, nothing,
+                Dict{Symbol,_JaxScope}())
 
 # A value known while the code runs its Python control flow: a static value
 # under JAX, any value on the host.
@@ -1016,6 +1021,11 @@ end
 function _jax_symbol(ctx::_JaxContext, s::Symbol)
     haskey(ctx.locals, s) && return ctx.host === nothing ? ctx.locals[s] :
         _host_read(ctx, ctx.locals[s])
+    # A local of the source is never a global, also where it is unassigned: in
+    # the scope of its conditional, not after a loop whose body it is local to.
+    unbound = get(ctx.unbound, s, nothing)
+    unbound === nothing || !_jax_scope_within(ctx.scope, unbound) ||
+        _jax_error("`", s, "` ", _JAX_SOME_PATHS, _jax_where(ctx))
     s === :nothing && return _PyVal("None", Nothing, true)
     s === :Inf && return _jax_literal(Inf)
     s === :NaN && return _jax_literal(NaN)
@@ -3352,6 +3362,120 @@ function _jax_carried_names!(ctx::_JaxContext, names::Set{Symbol}, ex)
     _jax_argument_writes!(names, ex, s -> haskey(ctx.locals, s),
                           head -> _jax_call_callee(ctx, head), Dict{Tuple{Any,Int},Bool}())
 end
+
+# Julia's conditional opens no scope: a local first assigned in its arms is
+# defined after it on every path that assigned it. The locals every arm that
+# completes assigns leave the branch with it, as the outer locals its arms
+# assign do (`_jax_if`); returned in name order. A branch decided while
+# emitting has the one arm Julia takes. A local some completing path leaves
+# unassigned, where Julia raises UndefVarError, is recorded in `ctx.unbound`
+# with the conditional's scope, so a read of it after the conditional refuses
+# (snag jax-source-local-b84f3811).
+const _JAX_SOME_PATHS = "is assigned on only some paths through a conditional and read after it, " *
+    "where Julia raises UndefVarError on the others; JAX emission does not translate that yet"
+function _jax_branch_locals!(ctx::_JaxContext, condition::_PyVal, then_arm, else_arm)
+    candidates = Set{Symbol}()
+    _jax_scope_assigned!(candidates, then_arm)
+    _jax_scope_assigned!(candidates, else_arm)
+    filter!(n -> !haskey(ctx.locals, n), candidates)
+    isempty(candidates) && return Symbol[]
+    arms = condition.code == "True" ? (then_arm,) :
+        condition.code == "False" ? (else_arm,) : (then_arm, else_arm)
+    definite = nothing
+    for arm in arms
+        names = _jax_definitely_assigned(ctx, arm)
+        names === nothing && continue
+        definite = definite === nothing ? names : intersect!(definite, names)
+    end
+    fresh = sort!([n for n in candidates if definite !== nothing && n in definite])
+    for n in candidates
+        n in fresh || (ctx.unbound[n] = ctx.scope)
+    end
+    fresh
+end
+# A fresh local where an arm completes: an element of the branch's value. A
+# padded length or an assignment bitmap is layout the arm builds, which an
+# element of the value does not carry.
+function _jax_fresh_local(ctx::_JaxContext, n::Symbol)
+    c = get(ctx.locals, n, nothing)
+    c === nothing && _jax_error("`", n, "` ", _JAX_SOME_PATHS, _jax_where(ctx))
+    c.T isa Type && c.T !== Union{} && !_jax_translation_only(c) ||
+        _jax_error("`", n, "` is first assigned in the arms of a conditional a value that ",
+                   "has no JAX translation after it (a callable or type)", _jax_where(ctx))
+    isempty(c.extent) && c.padded == 0 && _jax_carried_origin(c) === nothing ||
+        _jax_error("`", n, "` is first assigned in the arms of a conditional a `", c.T,
+                   "` with a padded length or assignment slots, which JAX emission ",
+                   "carries out of a conditional only for a local assigned before it",
+                   _jax_where(ctx))
+    c
+end
+# The names an assignment target binds: a name, each name of a tuple target,
+# not an array written by index (`A[i] = v` binds no local).
+function _jax_bound_target!(names::Set{Symbol}, target)
+    target isa Expr && target.head === :(::) && (target = target.args[1])
+    target isa Symbol && push!(names, target)
+    target isa Expr && target.head === :tuple &&
+        foreach(t -> _jax_bound_target!(names, t), _jax_target_parts(target))
+    names
+end
+# The names `ex` may assign in its own scope: not in a loop, `let`, `try`,
+# comprehension or function, each of which opens a scope of its own.
+function _jax_scope_assigned!(names::Set{Symbol}, ex)
+    ex isa Expr || return names
+    ex.head in (:quote, :inert, :->, :function, :for, :while, :let, :try,
+                :comprehension, :generator, :do) && return names
+    if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2 &&
+            !Meta.isexpr(ex.args[1], :call)
+        _jax_bound_target!(names, ex.args[1])
+    end
+    foreach(a -> _jax_scope_assigned!(names, a), ex.args)
+    names
+end
+# The names `ex` assigns on every path through it that completes, or `nothing`
+# where none completes (an arm ending in `throw`). A loop may run no step, and
+# the right side of `&&`/`||` may not run, so neither assigns definitely.
+function _jax_definitely_assigned(ctx::_JaxContext, ex)
+    ex isa Expr || return Set{Symbol}()
+    head = ex.head
+    if head === :block
+        names = Set{Symbol}()
+        for statement in ex.args
+            assigned = _jax_definitely_assigned(ctx, statement)
+            assigned === nothing && return nothing
+            union!(names, assigned)
+        end
+        return names
+    elseif head in (:if, :elseif)
+        names = _jax_definitely_assigned(ctx, ex.args[1])
+        names === nothing && return nothing
+        a = _jax_definitely_assigned(ctx, ex.args[2])
+        b = length(ex.args) >= 3 ? _jax_definitely_assigned(ctx, ex.args[3]) : Set{Symbol}()
+        arms = a === nothing ? b : b === nothing ? a : intersect!(a, b)
+        return arms === nothing ? nothing : union!(names, arms)
+    elseif head in (:&&, :||, :return)
+        return _jax_definitely_assigned(ctx, ex.args[1])
+    elseif head === :local
+        names = Set{Symbol}()
+        for a in ex.args
+            assigned = _jax_definitely_assigned(ctx, a)
+            assigned === nothing && return nothing
+            union!(names, assigned)
+        end
+        return names
+    elseif head === :macrocall
+        return _jax_definitely_assigned(ctx, ex.args[end])
+    elseif (head === :(=) || haskey(_JAX_UPDATING, head)) && length(ex.args) == 2
+        Meta.isexpr(ex.args[1], :call) && return Set{Symbol}()
+        names = _jax_definitely_assigned(ctx, ex.args[2])
+        return names === nothing ? nothing : _jax_bound_target!(names, ex.args[1])
+    elseif head === :call && !isempty(ex.args)
+        # `error(msg)` too, as the translation reads it: a call Julia infers
+        # never returns is the arm's `raise` (`_jax_traceable_or_lowered`).
+        f = _jax_call_callee(ctx, ex.args[1])
+        any(g -> f === g, (throw, rethrow, error)) && return nothing
+    end
+    Set{Symbol}()
+end
 # Adds to `names` each name `candidate` accepts that `ex` passes as a
 # positional argument to a call that may write that argument in place
 # (`_jax_may_write`); `callee` resolves a call's head, `nothing` when it is
@@ -3630,18 +3754,25 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
     foreach(a -> _jax_carried_names!(ctx, assigned, a), ex.args[2:end])
     _jax_slot_aliases!(ctx, assigned)
     carried = sort!([n for n in assigned if haskey(ctx.locals, n)])
-    isempty(carried) && return _jax_conditional(ctx, condition,
+    # So do the locals every completing arm assigns first (`_jax_branch_locals!`).
+    fresh = _jax_branch_locals!(ctx, condition, ex.args[2], otherwise)
+    isempty(carried) && isempty(fresh) && return _jax_conditional(ctx, condition,
         () -> translate(ex.args[2]), () -> translate(otherwise))
     before = Dict(n => ctx.locals[n] for n in carried)
+    # Each fresh local's value in the arms that complete, for its bound.
+    reached = Dict(n => _PyVal[] for n in fresh)
     outer = ctx.scope
     arm(body) = () -> begin
         # An arm translated in its own scope (`_jax_arm_function`) leaves the
         # carried locals through the branch, a helper's writeback included
         # (`_jax_writeback_reaches`).
-        ctx.scope === outer || union!(ctx.scope.carried, carried)
-        v = translate(body)
+        ctx.scope === outer || union!(ctx.scope.carried, carried, fresh)
+        # A statement's arm that throws need not assign a fresh local: its
+        # effect's value (`Union{}`) says it throws.
+        v = value || isempty(fresh) ? translate(body) : _jax_effect(ctx, body)
         # An arm that throws carries nothing out: the branch is the other arm.
         v.T === Union{} && return v
+        value || (v = _PyVal("None", Nothing))
         _jax_translation_only(v) &&
             _jax_error("returning a callable or type from a conditional has no JAX translation",
                        _jax_where(ctx))
@@ -3658,6 +3789,12 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
             push!(parts, _jax_carry_value(ctx, c).code)
             push!(types, _jax_is_scalar(c.T) && isconcretetype(c.T) ? c.T : before[n].T)
         end
+        for n in fresh
+            c = _jax_fresh_local(ctx, n)
+            push!(reached[n], c)
+            push!(parts, c.T === Nothing ? "None" : _jax_carry_value(ctx, c).code)
+            push!(types, c.T)
+        end
         _PyVal("(" * join(parts, ", ") * ")", Tuple{types...})
     end
     branch = _jax_conditional(ctx, condition, arm(ex.args[2]), arm(otherwise))
@@ -3669,6 +3806,15 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
             fieldtype(result.T, k + 1) : b.T
         ctx.locals[n] = _PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false, b.extent,
                                b.limit, b.padded, _jax_carried_origin(b))
+    end
+    # A fresh local has the branch's type for it; an integer keeps the larger
+    # of the arms' bounds, as the branch's own value does (`_jax_branch_bound`).
+    for (j, n) in enumerate(fresh)
+        k = length(carried) + j
+        T = _jax_is_tuple(result.T) && result.T <: Tuple ? fieldtype(result.T, k + 1) : Any
+        v = _PyVal(_py_atom(result.code) * "[" * string(k) * "]", T, false)
+        values = reached[n]
+        ctx.locals[n] = isempty(values) ? v : _jax_branch_bound(ctx, v, first(values), last(values))
     end
     _PyVal(_py_atom(result.code) * "[0]", result.T isa Type && result.T <: Tuple ? fieldtype(result.T, 1) : Any)
 end
@@ -5001,7 +5147,8 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
     for (p, a) in zip(f.params, bound_args)
         locals[p] = a
     end
-    saved = (ctx.locals, ctx.source_module, ctx.captures, ctx.host)
+    saved = (ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound)
+    ctx.unbound = Dict{Symbol,_JaxScope}()
     frame = ctx.host === nothing ?
         _JaxFrame(ctx.scope, f.params, false, f.body, locals) : nothing
     ctx.locals = locals
@@ -5015,7 +5162,7 @@ function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyV
         return ctx.host === nothing || _jax_translation_only(v) ? v : _host_read(ctx, v)
     finally
         frame === nothing || pop!(_jax_frames())
-        ctx.locals, ctx.source_module, ctx.captures, ctx.host = saved
+        ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound = saved
     end
 end
 
@@ -10585,7 +10732,8 @@ _jax_captures(f) = nothing
 # Translate `source` with `names[i]` bound to `inputs[i]`.
 function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, captures;
                           function_body::Bool = false)
-    saved = (ctx.locals, ctx.source_module, ctx.captures, ctx.host)
+    saved = (ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound)
+    ctx.unbound = Dict{Symbol,_JaxScope}()
     ctx.locals = Dict{Symbol,_PyVal}(zip(names, inputs))
     _jax_slots_inputs!(ctx, inputs)
     ctx.source_module = mod
@@ -10606,7 +10754,7 @@ function _jax_source_expr(ctx::_JaxContext, source, names, inputs, mod::Module, 
         return v
     finally
         frame === nothing || pop!(_jax_frames())
-        ctx.locals, ctx.source_module, ctx.captures, ctx.host = saved
+        ctx.locals, ctx.source_module, ctx.captures, ctx.host, ctx.unbound = saved
     end
 end
 
