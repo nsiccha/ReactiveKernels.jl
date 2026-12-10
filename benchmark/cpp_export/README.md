@@ -202,6 +202,12 @@ same values in machine code within 1% of the size:
 - An unaligned access, and an access to a local variable through another
   type, copies its bytes with `__builtin_memcpy`, instead of a packed struct
   or a pointer of the other type.
+- A call through an opaque pointer recovers its function-pointer type with
+  `memcpy` in an inline helper. This avoids ISO C's undefined object-to-function
+  pointer cast, including the callback that frees a workspace's derivative
+  pool. The supported targets give object and function pointers the same
+  representation; a compile-time size check prevents an out-of-bounds copy
+  on an ABI where their sizes differ. No cleanup call is removed.
 - A boolean `and` or `or` casts its operands to `int`, and a branch on a
   comparison does not double its parentheses.
 - A function that `llvm.used` or `llvm.compiler.used` keeps, as RK keeps
