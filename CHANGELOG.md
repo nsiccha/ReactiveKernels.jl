@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.640
+
+- `cpp_source` translates `LogExpFunctions.logistic`, `logit` and `logsubexp`
+  for `Float32` and `Float64`, including mixed floating-point operands for
+  `logsubexp`. Both C++ runtimes preserve the library's tail formulas,
+  nonfinite values and domain errors. Ordinary static Enzyme reverse
+  differentiates the emitted primal. Base `atanh` is translated with its
+  domain checks as required by LogExpFunctions 1.x's `logit`.
+
 ## 0.1.639
 
 - `ad_cost_profile` warns when its value or gradient pass ends with fewer

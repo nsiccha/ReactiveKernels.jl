@@ -455,6 +455,12 @@ template<class T> RK_CPP_ALWAYS_INLINE auto sqrt(context& ctx, T x) {
   if (x < 0) { ctx.error = 4; return R{}; }
   return std::sqrt(x);
 }
+template<class T> RK_CPP_ALWAYS_INLINE auto atanh(context& ctx, T x) {
+  using R = decltype(std::atanh(x));
+  if (ctx.error) return R{};
+  if (x < -1.0 || x > 1.0) { ctx.error = 4; return R{}; }
+  return std::atanh(x);
+}
 template<class T> RK_CPP_ALWAYS_INLINE auto sin(context& ctx, T x) {
   using R = decltype(std::sin(x));
   if (ctx.error) return R{};
@@ -560,7 +566,7 @@ end
 # Helpers requiring an error channel receive the context. This is a source
 # lowering pass over emitter-owned names, before the source leaves RK.
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-    "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
+    "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
     "size", "filled_matrix", "ode_rk45")
 function _cpp_portable_body(body)
     for name in _CPP_CONTEXT_HELPERS
