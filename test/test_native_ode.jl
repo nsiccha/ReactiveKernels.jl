@@ -294,6 +294,48 @@ end
         @test dynamic == 0
         @test all(Base.isdispatchtuple, invoked)
     end
+    @testset "a gradient asks Enzyme for the repair a non-bits constant needs" begin
+        # On Julia 1.10, registered Enzyme raises `EnzymeRuntimeActivityError`
+        # for a gradient whose RHS reads a constant that is not plain bits;
+        # dogfood repair `inference_recursion` differentiates it. Such a
+        # gradient asks for the repair before it computes anything; the primal
+        # never does.
+        ode = Base.get_extension(ReactiveKernels, :ReactiveKernelsSciMLODEExt)
+        constants(f, args...) = ode._heap_constants(typeof(ode._pack!(Float64[], (f, args))))
+        order = [2, 1]
+        @test constants(_ode_nested_rhs, 0.8, (rates = [0.3, 1.2], order = order))
+        @test constants(_ode_nested_rhs, 0.8, (rates = [0.3, 1.2], order = :swap))
+        rate = 0.5
+        @test constants((t, u) -> -rate .* u .* order[1])
+        @test constants((t, u, k) -> -k .* u .* order[1], 0.7)  # a closure over only the table
+        @test !constants(_ode_decay, 0.7)
+        @test !constants(_ode_nested_rhs, 0.8, (rates = [0.3, 1.2], order = 2))
+        arguments = (typeof(_ode_nested_rhs), Vector{Float64}, Float64, Vector{Float64},
+            Float64, Float64, Int, Float64, @NamedTuple{rates::Vector{Float64}, order::Vector{Int}})
+        invoked, dynamic = _ode_calls(ReactiveKernels._native_ode_tol,
+            (typeof(alg), arguments...), :_check_gradient_repairs)
+        @test isempty(invoked) && dynamic == 0
+        # Silent where the loaded Enzyme reports carrying the repair or Julia
+        # does not need it; one warning naming it where Enzyme cannot report its
+        # repairs. Enzyme's own compile-time warnings are not this check's.
+        enzyme = Base.get_extension(ReactiveKernels, :ReactiveKernelsEnzymeExt)
+        lock(() -> empty!(enzyme._UNREPORTED_REPAIRS_WARNED), enzyme._UNREPORTED_REPAIRS_LOCK)
+        gradient() = Enzyme.autodiff(Enzyme.Reverse, _ode_nested_loss, Enzyme.Active,
+            Enzyme.Const(solve), Enzyme.Duplicated([1.4, 0.5], zeros(2)),
+            Enzyme.Duplicated([0.3, 1.2], zeros(2)), Enzyme.Active(0.8))
+        asks(log) = occursin("inference_recursion", string(log.message))
+        if VERSION < v"1.11-" && !isdefined(Enzyme, :require_dogfood_repairs)
+            # The gradient itself then fails, as the changelog's 0.1.531 entry says.
+            logs, _ = Test.collect_test_logs(min_level = Base.CoreLogging.Warn) do
+                try gradient() catch err; err end
+            end
+            @test count(asks, logs) == 1
+            @test occursin("can need Enzyme dogfood ae93676 or later", string(only(filter(asks, logs)).message))
+        else
+            logs, _ = Test.collect_test_logs(gradient; min_level = Base.CoreLogging.Warn)
+            @test !any(asks, logs)
+        end
+    end
     @testset "prepares without a type-stability finding" begin
         # Left to its default, OrdinaryDiffEqCore first resolves DP5's step-size
         # controller against an untyped placeholder list, which the audit at the

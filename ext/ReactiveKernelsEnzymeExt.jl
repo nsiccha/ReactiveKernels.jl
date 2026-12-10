@@ -815,18 +815,14 @@ end
             mode = _plain_shadow_updates(Enzyme.Reverse), function_annotation = A)
 end
 
-# A small active vector can carry one forward tangent lane per coordinate.
-# Enzyme differentiates the *same* native RK callable, so every plate cell,
-# prior, transform, and bound-data read follows its ordinary primal path. This
-# changes the AD algorithm and therefore requires an explicit opt-in without
-# an explicit backend mode. It never overrides a requested reverse mode.
-# `ReactiveKernels._require_enzyme_repairs`. The repairs its callers name concern
-# Julia 1.10's LLVM (typed pointers); later Julia versions differentiate those
-# programs with registered Enzyme. Dogfood from `a68104d` reports the repairs it
-# carries (`Enzyme.require_dogfood_repairs` throws `Enzyme.DogfoodRepairMissing`
-# naming each missing one). Registered Enzyme and older dogfood cannot report
-# them, so they get one warning naming the floor, and the derivative is prepared
-# anyway: such a pin may carry the repair (`enzyme-use`, "Stating a dogfood floor").
+# `ReactiveKernels._require_enzyme_repairs` and `_require_loaded_enzyme_repairs`.
+# The repairs their callers name concern Julia 1.10 (its LLVM's typed pointers,
+# or its inference); later Julia versions differentiate those programs with
+# registered Enzyme. Dogfood from `a68104d` reports the repairs it carries
+# (`Enzyme.require_dogfood_repairs` throws `Enzyme.DogfoodRepairMissing` naming
+# each missing one). Registered Enzyme and older dogfood cannot report them, so
+# they get one warning naming the floor, and the derivative proceeds anyway:
+# such a pin may carry the repair (`enzyme-use`, "Stating a dogfood floor").
 # The warning is given once per process for each requester and set of repairs.
 _enzyme_backend(::ReactiveKernels.DifferentiationInterface.AutoEnzyme) = true
 _enzyme_backend(backend) = nameof(typeof(backend)) in (:SecondOrder, :MixedMode) &&
@@ -835,10 +831,15 @@ _enzyme_backend(backend) = nameof(typeof(backend)) in (:SecondOrder, :MixedMode)
 const _UNREPORTED_REPAIRS_WARNED = Set{Tuple{String,Tuple{Vararg{Symbol}}}}()
 const _UNREPORTED_REPAIRS_LOCK = ReentrantLock()
 
-function ReactiveKernels._require_enzyme_repairs(
+ReactiveKernels._require_enzyme_repairs(
         backend::ReactiveKernels.DifferentiationInterface.AbstractADType,
+        repairs::Tuple{Vararg{Symbol}}, requester::AbstractString, floor::AbstractString) =
+    _enzyme_backend(backend) ?
+        ReactiveKernels._require_loaded_enzyme_repairs(repairs, requester, floor) : nothing
+
+function ReactiveKernels._require_loaded_enzyme_repairs(
         repairs::Tuple{Vararg{Symbol}}, requester::AbstractString, floor::AbstractString)
-    VERSION < v"1.11-" && _enzyme_backend(backend) || return nothing
+    VERSION < v"1.11-" || return nothing
     if isdefined(Enzyme, :require_dogfood_repairs)
         Enzyme.require_dogfood_repairs(repairs...; requester)
         return nothing
@@ -858,6 +859,11 @@ function ReactiveKernels._require_enzyme_repairs(
     nothing
 end
 
+# A small active vector can carry one forward tangent lane per coordinate.
+# Enzyme differentiates the *same* native RK callable, so every plate cell,
+# prior, transform, and bound-data read follows its ordinary primal path. This
+# changes the AD algorithm and therefore requires an explicit opt-in without
+# an explicit backend mode. It never overrides a requested reverse mode.
 const _FORWARD_BATCH_MODE = Enzyme.set_abi(Enzyme.ForwardWithPrimal, Enzyme.InlineABI)
 const _AutomaticModeEnzyme = ReactiveKernels.DifferentiationInterface.AutoEnzyme{Nothing}
 
