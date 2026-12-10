@@ -1785,6 +1785,24 @@ function _cpp_alias_equal(ctx, a::_CppValue, b::_CppValue)
     _cpp_error(ctx, "alias consistency for ", a.T, " is not translated yet")
 end
 
+# A record whose fields are read: `std::get` returns a reference into the
+# record. A record no local holds (a call's result, a `std::make_tuple`, a
+# wrapped body) is a temporary that C++ destroys at the end of its statement,
+# so a field of it that a later line binds by reference (`auto&& rk_argument =
+# std::get<0>(kernel_two(rk_context, rk_n));`) would read a destroyed handle.
+# Such a record is held in a local first, as `t = two(n); t[1]` holds it
+# (snag `portable-c-eleme-62626b3e`). A local, a parameter and a field of one
+# already name storage that outlives the statement.
+_cpp_names_storage(code) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ||
+    ((m = match(r"^std::get<[0-9]+>\((.*)\)$", code)) !== nothing && _cpp_names_storage(m.captures[1]))
+function _cpp_held_record(ctx, value::_CppValue)
+    _cpp_names_storage(value.code) && return value
+    name = _cpp_name!(ctx, :record)
+    _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+    _cpp_pass_storage!(ctx, value.code, name, false)
+    _CppValue(name, value.T, value.owned, value.literal)
+end
+
 # The field `field` of a record, the named tuple a kernel body reads as
 # `record.field` and `record_input` reads for a port, or a factorization's
 # factor (`_cpp_factor_field`, cpp_linalg.jl): the element at its position.
@@ -1795,6 +1813,7 @@ function _cpp_field(ctx, value::_CppValue, field::Symbol)
         _cpp_factor_types(value.T) !== nothing ? _cpp_factor_field(ctx, value.T, field) :
         _cpp_error(ctx, "field access on ", value.T)
     i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
+    value = _cpp_held_record(ctx, value)
     _CppValue("std::get<$(i-1)>(" * value.code * ")", _cpp_record_type(value.T, i),
               _cpp_field_owned(value.owned, i))
 end
@@ -1859,6 +1878,7 @@ function _cpp_kernel_object_field(ctx, value::_CppValue, field::Symbol)
     O, P = value.T.parameters
     names = fieldnames(P)
     i = findfirst(==(field), names)
+    value = _cpp_held_record(ctx, value)
     i === nothing || return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(P, i),
                                       _cpp_field_owned(value.owned, i))
     object = get(ctx.helpers.cache, (:kernel_object, O), nothing)
@@ -2106,6 +2126,7 @@ function _cpp_call(ctx, f, args)
             lit isa Integer || _cpp_error(ctx, "tuple index must be structural")
             i = Int(lit)
             1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
+            a = _cpp_held_record(ctx, a)
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])

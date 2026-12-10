@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.619
+
+`cpp_source` reads a field of a tuple that no local holds, such as a called
+function's returned tuple read in place (`two(n)[1] * b`,
+`doubled(two(n)[2])`, `named(n).ramp`), from a local holding that tuple, as
+`t = two(n); t[1] * b` reads it. Before, an array field read this way was a
+C++ reference into the call's temporary result, which C++ destroys at the end
+of its statement: the portable entry compiled, then returned status 1 or 5
+where native Julia returns the values.
+
 ## 0.1.618
 
 `cpp_source` translates `axes`: `axes(x, d)` of a vector or matrix is the
