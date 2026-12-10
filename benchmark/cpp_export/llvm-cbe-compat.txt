@@ -6,9 +6,9 @@ llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
 llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
 llvm-cbe-lowered-prototypes.patch, llvm-cbe-thread-locals.patch,
 llvm-cbe-int128.patch, llvm-cbe-warnings.patch,
-llvm-cbe-signed-vectors.patch and llvm-cbe-fp-constants.patch, then
-llvm-cbe-phi-coalescing.patch, to a separate upstream checkout, rebuild its
-llvm-cbe executable, then run:
+llvm-cbe-signed-vectors.patch, llvm-cbe-fp-constants.patch and
+llvm-cbe-print-order.patch, then llvm-cbe-phi-coalescing.patch, to a separate
+upstream checkout, rebuild its llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
 llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
 well; the patches after the compat patch apply in any order, each order gives
@@ -19,18 +19,22 @@ The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
 cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll,
-cbe_warnings.ll, cbe_signed_vectors.ll, cbe_fp_constants.ll and
-cbe_phi_coalescing.ll; it never rewrites emitted C.
+cbe_warnings.ll, cbe_signed_vectors.ll, cbe_fp_constants.ll,
+cbe_phi_coalescing.ll and cbe_print_order.ll; it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
 intrinsics, the structs passed through pointers, the whole-vector selects,
 the thread-local and linkonce variables, the 128-bit integers (also with
 __LP64__ undefined), the forms that drew warnings, the signed vector
 operations (also built with an undefined-behaviour sanitizer), the
-floating-point constants and the phis with LLVM's
-own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names
-another Clang), and compiles the C of the last four with -Wall -pedantic
--Werror. It
+floating-point constants, the phis and the calls through a pointer with
+LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG
+names another Clang), and compiles the C of the warnings, signed vectors,
+floating-point constants and phis with -Wall -pedantic -Werror, and that of
+the calls through a pointer with -Wall -Werror. It checks that the
+declarations of cbe_print_order.ll come in the order its functions first use
+them, and that its C is the same in six more runs, three of them with the
+heap laid out differently. It
 compiles the 128-bit integers with that Clang for x86_64-w64-windows-gnu,
 x86_64-pc-windows-msvc and aarch64-linux-gnu, and checks that a compiler
 without them refuses the C with its #error. It also checks that a freeze, a
@@ -1148,6 +1152,108 @@ and standards and the same fourteen-patch exporter:
   and for the secondary program's log density, gradient and trajectory at
   the 60 points of its 20 stages; the old C's reproduce EpiNow2's accepted
   developer bits.
+
+declaration order (llvm-cbe-print-order.patch; it applies to upstream alone
+and before or after every other patch):
+- llvm-cbe writes the functions into a buffer first. Meanwhile it collects
+  what they use, and then prints it before them: a typedef l_fptr_N for each
+  call through a pointer (each call its own, numbered in the order of the
+  calls), the structs, arrays and vectors as forward declarations and as
+  definitions, and the helpers of vector selects, comparisons, casts,
+  operations and constructors.
+- Upstream iterated the typedefs from a DenseMap keyed by the call or
+  function, so in the hash order of their addresses, and the rest from
+  std::sets of llvm::Type pointers or pairs holding them, so in the order of
+  the types' addresses. The order of the text followed the exporter's heap,
+  not the module, and the same optimized.ll gave different C:
+  - The R gradient unit of test/test_cpp_bindings.jl (gradient_entries(),
+    optimized.ll SHA-256 5f0b93fa...652a, export.py with clang/opt 21.1.8)
+    has three typedefs of one type, void (void*). Twelve runs of the
+    fourteen-patch exporter (SHA-256 644899c1...8e58) gave six digests, the
+    six orders of the three lines; under setarch -R (no address
+    randomization) four runs gave one digest.
+  - EpiNow2's export (optimized.ll SHA-256 bfde7474...41aa) has no typedef
+    of this kind, but its struct declarations and definitions and its
+    constructor helpers moved. In 83 runs of the same exporter in six
+    compute jobs, most gave 3955459d...d45e, and four other digests
+    occurred: with and without address randomization, under a
+    GLIBC_TUNABLES malloc setting, with GLIBC_TUNABLES set but empty, and
+    with one more environment variable of 3000 bytes. No condition gave
+    the same digest in every job: without address randomization one job
+    gave 0addf008... and an earlier one 3955459d... in six runs.
+  - Where compared (the unit's orders, three of EpiNow2's five), the
+    lines sorted are the same: only the order changes.
+    vendor.py --verify-against compares the payload's digests, so a
+    regeneration could report differing files.
+- The patch numbers and iterates the typedefs in the order their calls are
+  first written (IDMap over a MapVector instead of a DenseMap), and keeps the
+  six type sets in the order their elements are first inserted
+  (InsertionOrderedSet, a std::set for membership and a std::list for the
+  order), which is the order in which the functions, in module order, and
+  then the globals first use them. Like a std::set, the list keeps its
+  iterators valid when an element is inserted, as forwardDeclareStructs does
+  while its loop runs, and the loop also visits that element; printing it
+  again does nothing, since what is printed is recorded. Five loops over
+  the helper sets spell their iterator type auto. Nothing else changes.
+- Not changed: an unnamed struct's number l_unnamed_N, and therefore its
+  name, already came from the order of first use. The numbers of the typedefs
+  did too: only their printing order followed the heap.
+- Not changed: a call through a pointer is written as a cast of void* to the
+  function-pointer typedef, which ISO C does not define and GCC 15.2 reports
+  under -pedantic (Clang 21 and 22 accept it), with and without this patch:
+  todo 2026-12-10T03-30-56-001-1mmabkn. The R gradient unit has three such
+  calls; EpiNow2's export has none.
+
+2026-12-10 declaration-order evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8
+and Clang 22.1.2, glibc 2.43:
+- check_cbe_compat.sh: cbe_print_order.ll makes eight calls through one
+  pointer, loads struct %b and then struct %a although %a is defined first,
+  and adds vectors of <4 x i32> and then of <2 x i64> although an unused
+  type makes <2 x i64> first. Its C must print l_fptr_1 to l_fptr_8 in that
+  order and every declaration, definition and helper of %b and <4 x i32>
+  before those of %a and <2 x i64>. It must be the same in three more runs
+  and with glibc.malloc.mmap_threshold=4096, glibc.malloc.tcache_count=0 and
+  glibc.malloc.top_pad=1048576, compile without a warning under -Wall in all
+  six builds, and print what LLVM's own code prints. With all fifteen
+  patches the script prints 139 PASS lines, also without int-widths.
+- Control: the fourteen-patch exporter (SHA-256 644899c1...8e58) passes
+  every earlier section (133 PASS lines) and fails this one. It printed the
+  typedefs in the orders 5 4 7 8 3 2 6 1 and 5 3 7 6 2 8 4 1 in two runs.
+  It prints %a's struct before %b's, and <2 x i64>'s vector and add helper
+  before <4 x i32>'s, in each of thirteen runs, three of them with the
+  malloc settings above.
+- With the patch (exporter SHA-256 cc7e9508...942e) each module gives one
+  digest under sixteen conditions: eight runs with address randomization,
+  one without it, five GLIBC_TUNABLES settings (empty included), a 3000-byte
+  environment variable, and output to a pipe instead of a file; for
+  EpiNow2's export in two compute jobs, 32 runs. The fourteen-patch exporter
+  gave five digests for the R gradient unit, and three and four for
+  EpiNow2's export in the two jobs, under the same sixteen. The unit also
+  gives one digest from input paths of 1 to 230 characters and from an
+  absolute or a relative output path.
+- The patched exporter's C holds the same lines as the fourteen-patch
+  exporter's for both modules, and the same bytes in total: 206,409 for the
+  unit, 17,219,352 (367,997 lines) for EpiNow2's export. Against a run of
+  the fourteen-patch exporter that printed the unit's typedefs in order, 66
+  of the unit's lines moved (vector structs and vector helpers), and 798 of
+  EpiNow2's (struct declarations and definitions and llvm_ctor helpers).
+- vendor.py --verify-against, as the R gradient unit's package uses it:
+  this branch's export.py (clang/opt 21.1.8, the Enzyme plugin behind the
+  reproduction, SHA-256 685919a4...6b82) exported the unit and vendor.py
+  vendored it once. Then the unit was regenerated six times in other
+  directories, with paths 132 to 217 characters long, and twice in the same
+  one, and each regeneration was verified against the vendored
+  provenance. Every regeneration's optimized.ll is 5f0b93fa...652a. With
+  the fourteen-patch exporter all eight report "regeneration differs in
+  files, export.artifacts": their kernel.c came in four orders, none the
+  vendored one. With the patch all eight print VENDOR_VERIFY_PASS.
+- The patch applies to upstream alone, and at every position of 93 valid
+  sets of the other fourteen patches (the full series, each single patch,
+  random subsets). In 19 series, the full series with and without
+  int-widths among them, applying it first and applying it last give the
+  same tree. The exporter it builds from upstream alone (SHA-256
+  6c2a4da6...e7df) compiles without a warning, as do the fifteen-patch
+  exporter and the one without int-widths (SHA-256 23b44296...a1ff).
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

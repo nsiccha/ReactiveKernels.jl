@@ -687,3 +687,58 @@ for form in phi phi-late; do
     done
   done
 done
+
+# Declaration order. llvm-cbe writes the functions first and prints what they
+# use before them: a typedef for each call through a pointer, the structs and
+# vectors, and a helper for each vector operation. Each must come in the order
+# in which the functions first use it, not in the hash or address order of
+# the exporter's calls and types, which follows its heap: the same module
+# must give the same C byte for byte with the heap laid out differently. The
+# C must compile without a warning under -Wall and print what LLVM's own code
+# prints. Not under -pedantic: the exporter writes a call through a pointer
+# as a cast of void* to a function pointer, which ISO C does not define and
+# GCC reports (todo 2026-12-10T03-30-56-001-1mmabkn).
+"$cbe" "$source_root/cbe_print_order.ll" -o "$output/print-order.c"
+fptrs=$(sed -n -E 's/^typedef .* l_fptr_([0-9]+)\(.*/\1/p' "$output/print-order.c" | tr '\n' ' ')
+[[ $fptrs == '1 2 3 4 5 6 7 8 ' ]] || {
+  echo "print order: function-pointer typedefs l_fptr_ in the order $fptrs" >&2; exit 1; }
+first_line() { grep -n -m 1 -E -- "$1" "$output/print-order.c" | cut -d: -f1; }
+for pair in 'struct declarations|^struct l_struct_b;$|^struct l_struct_a;$' \
+    'struct definitions|^struct l_struct_b \{$|^struct l_struct_a \{$' \
+    'vector declarations|^struct l_vector_4_uint32_t;$|^struct l_vector_2_uint64_t;$' \
+    'vector definitions|^struct l_vector_4_uint32_t \{$|^struct l_vector_2_uint64_t \{$' \
+    'vector helpers| llvm_add_u32x4\(| llvm_add_u64x2\('; do
+  IFS='|' read -r what used_first used_second <<< "$pair"
+  first=$(first_line "$used_first"); second=$(first_line "$used_second")
+  [[ -n $first && -n $second ]] && (( first < second )) || {
+    echo "print order: $what not in the order the functions first use them" >&2; exit 1; }
+done
+for layout in '' '' '' glibc.malloc.mmap_threshold=4096 glibc.malloc.tcache_count=0 \
+    glibc.malloc.top_pad=1048576; do
+  GLIBC_TUNABLES=$layout "$cbe" "$source_root/cbe_print_order.ll" -o "$output/print-order-again.c"
+  cmp -s "$output/print-order.c" "$output/print-order-again.c" || {
+    echo "print order: the C differs in another run (GLIBC_TUNABLES=$layout)" >&2; exit 1; }
+done
+printf 'print-order: declarations in the order of first use, the same C in every run\n'
+"$reference_clang" -O2 -c "$source_root/cbe_print_order.ll" \
+  -o "$output/print-order-reference.o" > "$output/print-order-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_print_order_driver.c" \
+  "$output/print-order-reference.o" -o "$output/print-order-reference" \
+  >> "$output/print-order-reference-build.log" 2>&1
+"$output/print-order-reference" > "$output/print-order-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-print-order"
+    "$cc" "-std=$standard" -O2 -Wall -Werror -c "$output/print-order.c" \
+      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall" >&2; exit 1; }
+    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_print_order_driver.c" \
+      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+      head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
+    cmp "$output/print-order-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done
