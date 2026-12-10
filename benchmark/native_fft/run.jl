@@ -26,10 +26,12 @@ for (n,M) in ((46,45),(200,200),(800,800),(3200,3200))
     args=(true,0,M,n,plan,c,tw)
     prepared=Any[]
     for mod in (FFTBaseline,FFTCandidate)
-        t=@elapsed p=prepare_ad(mod.bluestein_loss,backend,args...;active=:c,want=:loss,type_stability=:ignore)
+        t=@elapsed p=prepare_ad(mod.bluestein_loss,backend,args...;active=:c,want=:loss)
         g=ad_gradient(p,args...)
         @test g ≈ expected rtol=1e-8 atol=1e-8
-        println((n=n,M=M,variant=string(mod),prepare_seconds=t,error=maximum(abs.(g-expected)./(1 .+ abs.(expected))),unstable=length(ad_derivative_report(p,args...).unstable)))
+        report=ad_derivative_report(p,args...)
+        fallbacks=count(pair->last(pair).kind===:enzyme_runtime_fallback,report.unstable)
+        println((n=n,M=M,variant=string(mod),prepare_seconds=t,error=maximum(abs.(g-expected)./(1 .+ abs.(expected))),unstable=length(report.unstable),runtime_fallbacks=fallbacks))
         push!(prepared,p)
     end
     gradients=[zeros(M),zeros(M)]
