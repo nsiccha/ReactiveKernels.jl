@@ -2142,7 +2142,7 @@ function _cpp_call(ctx, f, args)
         # checks. Integer inputs retain their precision through the unary form.
         rounded = _cpp_call(ctx, f, Any[value])
         return _cpp_call(ctx, T, Any[rounded])
-    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, abs, floor, ceil, isfinite, isnan, isinf)
+    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
         name = f === abs ? "abs" : name
@@ -2151,7 +2151,7 @@ function _cpp_call(ctx, f, args)
         f in (floor, ceil) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
-        prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
+        prefix = f in (log, log1p, sqrt, sin, cos, tan, atanh) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
     elseif f === LogExpFunctions.log1mexp
         return _cpp_log1mexp(ctx, args)
@@ -3068,6 +3068,10 @@ template<class T> auto cos(T x) {
 template<class T> auto tan(T x) {
   if (std::isinf(x)) throw std::domain_error("RK tan domain");
   return std::tan(x);
+}
+template<class T> auto atanh(T x) {
+  if (x < -1.0 || x > 1.0) throw std::domain_error("RK atanh domain");
+  return std::atanh(x);
 }
 // Whether the integer x is a value of the integer type T, compared by value
 // whatever the signedness of either type.

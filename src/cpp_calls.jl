@@ -555,6 +555,52 @@ function _cpp_logaddexp(ctx, args)
     _cpp_call(ctx, _cpp_logaddexp_float, Any[a, b, thresholds...])
 end
 
+# Keep the library's floating-point formulas, including its rounded logistic
+# tails and logsubexp's absolute difference (the operands may be in either order).
+# These are primal sources; ordinary AD differentiates the emitted program.
+@_record_source function _cpp_logistic_float(x, lower, upper)
+    e = exp(x)
+    return x < lower ? zero(x) : x > upper ? one(x) : e / (one(x) + e)
+end
+
+@_record_source function _cpp_logit_float(x)
+    if 4 * x < 1
+        return -log(inv(x) - 1)
+    else
+        return 2 * atanh(2 * x - 1)
+    end
+end
+
+# LogExpFunctions 0.3 used this expression; besides rounding, the two releases
+# differ at negative zero. Preserve the dependency selected by the consumer.
+@_record_source _cpp_logit_legacy(x) = log(x / (one(x) - x))
+
+@_record_source function _cpp_logsubexp_float(x, y)
+    difference = x == y && (isfinite(x) || x < 0) ? zero(x - y) : abs(x - y)
+    return max(x, y) + LogExpFunctions.log1mexp(-difference)
+end
+
+function _cpp_logexp_scalar(ctx, f, args)
+    arity = f === LogExpFunctions.logsubexp ? 2 : 1
+    length(args) == arity || _cpp_error(ctx, "`", f, "` takes ", arity, " operands")
+    values = _cpp_value.(Ref(ctx), args)
+    all(v -> v.T in (Float32, Float64), values) || _cpp_error(ctx,
+        "`", f, "` is translated for Float32 or Float64 operands, got ", [v.T for v in values])
+    if f === LogExpFunctions.logistic
+        x = only(values)
+        # Type constants, not input-dependent values, from the loaded library.
+        bounds = LogExpFunctions._logistic_bounds(zero(x.T))
+        return _cpp_call(ctx, _cpp_logistic_float,
+            Any[x, (_cpp_literal(ctx, bound) for bound in bounds)...])
+    elseif f === LogExpFunctions.logit
+        implementation = Base.pkgversion(LogExpFunctions) < v"1.0" ? _cpp_logit_legacy : _cpp_logit_float
+        return _cpp_call(ctx, implementation, values)
+    end
+    T = promote_type((v.T for v in values)...)
+    promoted = Any[v.T === T ? v : _cpp_call(ctx, T, Any[v]) for v in values]
+    _cpp_call(ctx, _cpp_logsubexp_float, promoted)
+end
+
 # The translation of one of these calls, or `nothing` for any other call.
 function _cpp_library_call(ctx, f, args)
     base = _cpp_base_call(ctx, f, args)
@@ -582,6 +628,8 @@ function _cpp_library_call(ctx, f, args)
     f === _rk_logsumexp && return _cpp_logsumexp(ctx, args)
     f === LogExpFunctions.log1pexp && return _cpp_log1pexp(ctx, args)
     f === LogExpFunctions.logaddexp && return _cpp_logaddexp(ctx, args)
+    f in (LogExpFunctions.logistic, LogExpFunctions.logit, LogExpFunctions.logsubexp) &&
+        return _cpp_logexp_scalar(ctx, f, args)
     f === _tie_exact_logaddexp && length(args) == 2 && return _cpp_logaddexp(ctx, args)
     f in (LogExpFunctions.loglogistic, LogExpFunctions.log1mlogistic) &&
         return _cpp_log_logistic(ctx, f, args)
