@@ -40,7 +40,7 @@ for (n,M) in ((46,45),(200,200),(800,800),(3200,3200))
             p=prepared[i];g=gradients[i]
             f=()->ad_value_and_gradient!(p,g,args...)
             f()
-            println((n=n,M=M,pass=pass,variant=i==1 ? "ordinary" : "rule",seconds=blocktime(f),bytes=@allocated(f())))
+            println((n=n,M=M,pass=pass,variant=i==1 ? "ordinary" : "rule",seconds=blocktime(f),bytes=@allocated(f()),load1=Sys.loadavg()[1]))
         end
     end
 end

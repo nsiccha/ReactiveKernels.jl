@@ -19,6 +19,7 @@ which native lowering selects for the owned Fourier graphs. Both differentiate
 the same program, with the same data and FFT backend. Each gradient is checked
 against the dense analytical basis transpose times the output weights.
 Preparation time includes compilation and is reported separately from steady
-state. Timing uses nine blocks of 30 value-and-gradient evaluations and three
+state; in a warm session it is not a cold-start measurement. Timing uses nine
+blocks of 30 value-and-gradient evaluations and three
 alternating-order passes. These are unit-kernel measurements, not whole-model
 speedups; ordinary and rule-assisted results are labeled separately.

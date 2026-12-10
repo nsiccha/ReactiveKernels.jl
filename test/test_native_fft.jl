@@ -69,7 +69,8 @@ no_runtime_fallbacks(report) = all(pair -> last(pair).kind !== :enzyme_runtime_f
                 fft_gradient(f, input, w, length_arg)
             catch err
                 # Ordinary irfft currently fails in AbstractFFTs'
-                # plan normalization on dogfood libEnzyme 9dcddc17.
+                # plan normalization on dogfood libEnzyme 9dcddc17
+                # (Enzyme snag ordinary-irfft-f-64997d13).
                 # Keep the upstream failure visible; never alter Enzyme's
                 # settings or the transform to make the reference pass.
                 f === irfft && err isa Enzyme.Compiler.IllegalTypeAnalysisException || rethrow()
