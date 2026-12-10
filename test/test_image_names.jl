@@ -28,7 +28,7 @@ using ReactiveKernels, Test
             # Past the count a process reaches by loading these packages, and
             # each group past what the probe draws before it reaches the next.
             foreach(_ -> gensym(), 1:5000)
-            for i in 1:8
+            for i in 1:12
                 @eval @traceable \$(Symbol(:image_shift, i))(x) = x + \$i
             end
             foreach(_ -> gensym(), 1:20000)
@@ -65,12 +65,20 @@ using ReactiveKernels, Test
                 # the image's numbers, in the module the image defines.
                 @testset "@traceable" begin
                     image = sort!(collect(signatures(C)); by = number)
-                    @test length(image) == 8
+                    @test length(image) == 12
                     drawn = counter()
                     Core.eval(scratch, :($RK.@traceable shape_shift(x) = x + 0))
                     offset = number(only(signatures(scratch))) - drawn
-                    for (i, name) in enumerate(image[1:3])
+                    # A definition draws past the image's next numbers, so
+                    # each one takes the next number still ahead.
+                    hits = 0
+                    drawn = counter()
+                    for name in image
+                        hits == 3 && break
+                        number(name) - offset > drawn || continue
                         @test draw_until!(number(name) - offset)
+                        hits += 1
+                        i = hits
                         before = signatures(C)
                         f = Symbol(:runtime_shift, i)
                         Core.eval(C, :($RK.@traceable $f(x) = x + $(100i)))
@@ -79,7 +87,9 @@ using ReactiveKernels, Test
                         @test Base.invokelatest(getglobal(C, f), 1) == 1 + 100i
                         source = RK._traceable_source(typeof(getglobal(C, f)), Int)
                         @test source[4] == Tuple{typeof(getglobal(C, f)), Any}
+                        drawn = counter()
                     end
+                    @test hits == 3
                 end
                 # A run-time kernel whose token draws the image kernel's number.
                 @testset "@kernel" begin
@@ -105,7 +115,7 @@ using ReactiveKernels, Test
                 end
 
                 # The image's own records keep their signatures.
-                for i in 1:8
+                for i in 1:12
                     f = getglobal(C, Symbol(:image_shift, i))
                     @test RK._traceable_source(typeof(f), Int)[4] == Tuple{typeof(f), Any}
                     @test f(1) == 1 + i
