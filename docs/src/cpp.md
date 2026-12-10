@@ -137,19 +137,19 @@ Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
 raises an error. Scalar `float` preserves `Float32` and converts integers to
-`Float64`. Typed `floor(T, x)` and `ceil(T, x)` round then perform checked
-integer conversion.
+`Float64`, as special-function translations do. Typed `floor(T, x)` and
+`ceil(T, x)` round then perform checked integer conversion.
 Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
 evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
 
-With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
+With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a real
 operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
-`gamma_inc(a, z)` of two `Float64` operands has no library counterpart; it
+`gamma_inc(a, z)` of `Float64` or integer operands has no library counterpart; it
 emits ReactiveKernels' own lower series and upper continued fraction as
 runtime loops. Static Enzyme uses generated adapters for the owned tail rules,
 whose joint cuts carry the shape partial through the value loop. Its
-values agree with SpecialFunctions to rounding rather than bit for bit, and a
+values agree with SpecialFunctions to rounding, and a
 negative operand or the point (0, 0) is a math domain error.
 
 `besselix(nu, x)`, the scaled modified Bessel function `exp(-x) I_nu(x)`, of
