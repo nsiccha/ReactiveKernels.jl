@@ -87,19 +87,21 @@ An integer field of a prepared record, at any depth, is classified the same way 
 
 ## Checks decided in prepare_data
 
-GPU runtime checks copy predicates to the host, leaving the device idle,
-longer under load. `prepare_data` decides these data-only checks and returns
-static verdicts:
+GPU runtime checks copy predicates to the host. `prepare_data` returns static
+verdicts for:
 
-- the row lengths a ragged row sum reads, including a location's rows
-  selected by a prepared row index; passing data also skip its layout branch.
-  Rows an earlier plate computed count too when their lengths are the
-  broadcast of prepared rows, such as a prediction on each subject's own time
-  grid (`w .* t[s] .+ base[s]`), read whole or selected by a prepared row
-  index; for selected rows `prepare_data` also returns their layout;
-- in a padded export, a subject scan's reads of table rows at a padded index
-  (`table[j]`, possibly only where a padded tag equals a literal): each
-  requested index must lie within its subject's table rows.
+- ragged row lengths, including rows selected by prepared indices and rows
+  earlier plates compute by broadcasting prepared rows (`w .* t[s] .+ base[s]`).
+  Passing data skip the layout branch; selected rows also receive their layout;
+- padded subject scans' table-row reads (`table[j]`, including reads guarded
+  by a padded tag equal to a literal): requested indices must lie within each
+  subject's table rows;
+- padded plate cells, including plate-body locals: prepared-row index bounds
+  (also gathered or offset indices), equal row lengths for array arithmetic,
+  and nonnegative data-row `sqrt` operands. For arrays whose length is known
+  while tracing, preparation returns the largest index for comparison with
+  that length.
 
-Data that fail keep the check, so invalid data still raise when the function
-runs, in program order. Datasets with different verdicts trace separately.
+Unproven checks remain and raise in program order. Different verdicts or
+largest indices trigger separate traces.
+Floating-point arithmetic retains its checks: device fusion can change its sign.

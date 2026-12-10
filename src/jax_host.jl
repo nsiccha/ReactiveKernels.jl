@@ -2106,6 +2106,9 @@ def _rk_map_schedule(*operands, padded=False):
 """)
 
 const _JAX_PREPARED_BOUNDS = Dict{Symbol,Tuple{String,String}}(
+    # A plate cell's check on prepared data alone (`jax_cell_verdicts.jl`).
+    :cell_verdict => ("_rk_cell_verdict", _JAX_CELL_VERDICT),
+    :cell_index_bound => ("_rk_cell_index_bound", _JAX_CELL_INDEX_BOUND),
     :row_layout => ("_rk_prepare_row_layout", """
 def _rk_prepare_row_layout(*operands):
     counts = None
@@ -2372,6 +2375,12 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
         at = findfirst(entry -> all(k -> !(k in remaining), entry[3]), pending)
         at === nothing && error("circular prepared layout dependencies")
         name, kind, keys = popat!(pending, at)
+        if kind in (:cell_verdict, :cell_index_bound)
+            # The operands of the check read the prepared data as `P`.
+            push!(out, "    " * result * "[\"" * name * "\"] = " * first(_JAX_PREPARED_BOUNDS[kind]) *
+                       "(lambda P: " * only(keys) * ", " * result * ")")
+            continue
+        end
         args = [isempty(k) ? "None" : result * "[\"" * k * "\"]" for k in keys]
         # Guarded read schedules use the comparison's integer literal.
         kind in (:match_count, :requested_rows) && (args[end] = last(keys))

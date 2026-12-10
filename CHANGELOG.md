@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.636
+
+In a padded `jax_source` export, `prepare_data` decides the checks a plate's
+cells run on prepared data alone, including the cells of `@rkppl` plate-body
+locals: an index row a prepared row index selects, possibly gathered through
+a prepared index vector or offset by a prepared number, checked against the
+array it reads; the equal row lengths of array arithmetic; and a data row's
+nonnegative `sqrt` operand. Valid data trace none of these `_rk_check`s, so the
+compiled function carries no host callback for them.
+`prepare_data` returns each verdict (`_rk_cell_verdict…`, a `StaticInt` 0 or 1)
+or, for an index into an array whose length is known while tracing, the
+largest index (`_rk_cell_index_bound…`, -1 when an index is below one).
+Invalid data keep the check and still raise when the function runs, in
+program order. Datasets with different verdicts or largest indices trace
+separately.
+Floating-point arithmetic keeps its runtime checks, since device fusion can
+change the sign of a computed operand.
+
 ## 0.1.635
 
 Portable C++ dense `Float64`/`Float32` matrix-vector products and their

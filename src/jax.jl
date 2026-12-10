@@ -2011,8 +2011,11 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
                 "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
             mask = _jax_padded_mask(i)
             mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
+            mark = length(ctx.scope.lines)
             _jax_masked_check(ctx, _PyVal("jnp.all(" * valid * ")", Bool),
                               repr("BoundsError: index outside selected row"))
+            _jax_unless_cell_verdict!(ctx, mark, () ->
+                _jax_index_check_proof(ctx, i, only(parts) != i.code, n, isempty(x.extent)))
         end
     end
     array_index(v) = v !== nothing && _jax_is_array(v.T)
@@ -5971,6 +5974,7 @@ function _jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
     _jax_nonnegative(ctx, v) && _jax_record_nonnegative!(ctx, name)
     source = _jax_selected_source(ctx, v.code)
     source === nothing || _jax_record_selected_source!(ctx, name, source)
+    _jax_shadow_alias!(ctx, name, v)
     nothing
 end
 _jax_record_nonnegative!(ctx::_JaxContext, code::AbstractString) =
@@ -6021,9 +6025,12 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     proven = ctx.host === nothing && !x.static &&
         (_jax_nonnegative(ctx, x) || !_jax_is_array(x.T) && _jax_guarded_nonnegative(ctx, x.code))
     if !proven && (literal === nothing || literal < 0)
+        mark = length(ctx.scope.lines)
         _jax_call(ctx, _runtime_check, [_PyVal(literal === nothing ? api * ".all(" * valid * ")" : "False",
                                                Bool, x.static),
             _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
+        literal === nothing && !x.static &&
+            _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonnegative_proof(ctx, x))
     end
     code = "jnp.sqrt(" * x.code * ")"
     # A broadcast hands its whole operand (`sqrt.(g.scale)`): the result is
@@ -6199,8 +6206,10 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
         first_size = first(sizes)
         for next_size in sizes[2:end]
             first_size.code == next_size.code && continue
+            mark = length(ctx.scope.lines)
             _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [first_size, next_size]),
                 _PyVal(repr("array arithmetic: dimensions must match"), DimensionMismatch)])
+            _jax_unless_cell_verdict!(ctx, mark, () -> _jax_equal_sizes_proof(ctx, first_size, next_size))
         end
     end
     if rank == 0 || all(a -> _jax_adjoint_vector(a.T), args)
@@ -10998,7 +11007,8 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
                              closed = nothing,
                              active_cells::Bool = false, guarded_axes = nothing,
                              row_widths::Bool = false, event_inputs = nothing,
-                             record_axes = nothing, prefix = nothing, indexed_axes = nothing)
+                             record_axes = nothing, prefix = nothing, indexed_axes = nothing,
+                             shadows = nothing)
     name = _jax_fresh(ctx, hint)
     outer = ctx.scope
     inner = _JaxScope(outer)
@@ -11024,6 +11034,7 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
         levels = group_rows[i] ? _jax_length_pair(extent) : ()
         inner.values[canon_id(p.graph, v.id)] = _PyVal(param, types[i], statics[i], extent, "",
                                                        fields[i], origins[i], levels)
+        shadows === nothing || _jax_register_cell_shadows!(ctx, inner, param, extent, shadows[i])
         links[i] === nothing || (inner.links[canon_id(p.graph, v.id)] = links[i])
     end
     if prefix !== nothing
@@ -11289,7 +11300,9 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                                                                 record_axes = R == 1 && ctx.mod.layout === :padded ?
                                                                     _jax_record_axes(ctx, body, inputs, mapped) : nothing,
                                                                 indexed_axes = R == 1 && !guard_each_cell && ctx.mod.layout === :padded ? mapped : nothing,
-                                                                row_widths = R == 1 && _jax_plate_layout() === :groups)
+                                                                row_widths = R == 1 && _jax_plate_layout() === :groups,
+                                                                shadows = _jax_cell_shadows(ctx, inputs, mapped, ragged,
+                                                                                            cell_types, R))
     if guard_each_cell
         bindings = cell_scope.guarded_rows === nothing ? () : cell_scope.guarded_rows.bindings
         cell = _jax_slots_active_cell(ctx, cell, cell_params, bindings)
@@ -13205,7 +13218,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows) ||
+    bounds = filter(b -> b[2] ∉ (:broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
@@ -13553,6 +13566,8 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                 scope.flat_positions[extent] = _JaxFlatRows(flat * ".shape[0]", 0)
                 if keyed && mod.layout === :padded && T <: AbstractVector{<:AbstractVector{<:Number}}
                     mod.helper_names[(:ragged_port, scope, param)] = key
+                    _jax_shadow_input!(ctx, scope, param, key, 2)
+                    _jax_shadow_input!(ctx, scope, extent, extent_key, 1)
                 end
                 keyed && (scope.prepared_keys[extent] = extent_key)
             end
@@ -13562,6 +13577,7 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         prepared = keyword_from !== nothing && k > keyword_from &&
             T isa Type && T <: AbstractArray && _jax_integer_data(T)
         keyed && T isa Type && T <: AbstractVector{<:Real} && (scope.prepared_keys[param] = key)
+        keyed && T isa Type && T <: AbstractVector{<:Real} && _jax_shadow_input!(ctx, scope, param, key, 1)
         # Its origin names the array by its key in the prepared data, which
         # `prepare_data` reads to compute the bound.
         fields = record_lengths ? foldl((m, (j, F)) -> F <: AbstractVector ? m | 1 << (j - 1) : m,
