@@ -9,6 +9,8 @@ module JAXCellVerdictTests
 # data keep the check and raise when the function runs, in program order.
 
 using ReactiveKernels, ReactiveKernelsPPL, Test
+using DifferentiationInterface: AutoEnzyme, gradient
+import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 include("jax_ppl_data.jl")
 
@@ -115,7 +117,7 @@ else:
     raise AssertionError("accepted invalid data")
 """
 
-function check_cells(ast, data, mutation, message)
+function check_cells(ast, data, mutation = nothing, message = "")
     plan = bound(ast, data)
     built = build_kernel(plan)
     src = jax_source(built, plan; plate_layout = :padded)
@@ -130,7 +132,9 @@ function check_cells(ast, data, mutation, message)
     got = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(plan, src)...);
                           grad = :joint, prepare = :arguments)
     @test got.joint_value ≈ query(u) rtol = 1e-12
+    @test got.grad ≈ gradient(query, AutoEnzyme(; mode = Enzyme.Reverse), u) rtol = 1e-6 atol = 1e-7
     @test got.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6 atol = 1e-7
+    mutation === nothing && return src
     mktempdir() do dir
         write(joinpath(dir, "module.py"), src.text)
         write(joinpath(dir, "args.py"), _rk_jax_args(Any[u, jax_raw_data(plan, src)...], src))
@@ -139,6 +143,7 @@ function check_cells(ast, data, mutation, message)
         @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py")) $(joinpath(dir, "module.py")) $(joinpath(dir, "args.py")) $(joinpath(dir, "mutation.py")) $message`;
                                stderr = stderr))
     end
+    src
 end
 
 @testset "a parameter gathered at a data row: the largest index is prepared" begin
@@ -165,6 +170,18 @@ end
     check_cells(ADDED, ADDED_DATA,
                 "raw['x'] = [np.asarray([0.1, 0.2]), np.asarray([0.3, 0.4]), np.asarray([0.0, 0.5, -0.1])]\n",
                 "array arithmetic: dimensions must match")
+end
+
+@testset "prepared cell checks retain one source across empty and longer ragged data" begin
+    datasets = ((; k = Vector{Float64}[], y = Vector{Float64}[]),
+                (; k = [Float64[]], y = [Float64[]]),
+                ROOTED_DATA,
+                (; k = [fill(2.0, i % 4) for i in 1:19],
+                   y = [fill(0.1, i % 4) for i in 1:19]))
+    sources = [check_cells(ROOTED, data) for data in datasets]
+    if rk_jax_available()
+        @test all(s -> s.text == first(sources).text, sources)
+    end
 end
 
 end
