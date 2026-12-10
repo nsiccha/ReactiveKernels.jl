@@ -47,13 +47,17 @@ struct _CodeCall
     statement::String
     arguments::String
     location::Vector{_CodeFrame} # innermost first
+    index::Int # source statement in the caller's inferred body
 end
+
+_CodeCall(method, statement, arguments, location) =
+    _CodeCall(method, statement, arguments, location, 0)
 
 Base.:(==)(a::_CodeCall, b::_CodeCall) =
     a.method == b.method && a.statement == b.statement &&
-    a.arguments == b.arguments && a.location == b.location
+    a.arguments == b.arguments && a.location == b.location && a.index == b.index
 Base.hash(c::_CodeCall, h::UInt) =
-    hash((c.method, c.statement, c.arguments, c.location), hash(_CodeCall, h))
+    hash((c.method, c.statement, c.arguments, c.location, c.index), hash(_CodeCall, h))
 
 struct _CodeFinding
     kind::Symbol
@@ -258,10 +262,10 @@ end
 # `method`: the argument types it passes are written out only where they
 # differ from the signature `mi` is compiled for.
 function _code_call(ci::Core.CodeInfo, statement::Expr, mi::Core.MethodInstance,
-                    method::String, frames)
+                    method::String, frames, index)
     passed = Tuple{Any[_code_argument_type(ci, x) for x in statement.args[2:end]]...}
     arguments = passed == mi.specTypes ? "" : _code_signature_text(passed)
-    _CodeCall(method, _code_statement_text(statement), arguments, frames)
+    _CodeCall(method, _code_statement_text(statement), arguments, frames, index)
 end
 
 _code_frame_name(m::Core.MethodInstance) = _code_frame_name(m.def)
@@ -405,7 +409,7 @@ function _code_audit!(found, seen, @nospecialize(tt), where, recurse)
             # traversal found something to report. Each finding owns its path;
             # unwinding prepends callers in the same outermost-first order.
             if first_new <= length(found)
-                call = _code_call(ci, statement, mi, where, frames)
+                call = _code_call(ci, statement, mi, where, frames, i)
                 for j in first_new:length(found)
                     pushfirst!(found[j].calls, call)
                 end

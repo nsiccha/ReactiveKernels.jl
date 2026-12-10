@@ -285,13 +285,76 @@ function _uninferred_recipe_text(u::_UninferredValue)
         line[ncodeunits(prefix)+1:end] : line
 end
 
-function _uninferred_value_message(u::_UninferredValue)
-    # `join` prints each type as `string` would. Broadcasting `string` over the
-    # untyped vector would infer `string(::Any)`, which LibGit2's
-    # `string(::GitShortHash)` invalidates (`construction_iteration.jl`).
-    inputs = join(u.input_types, ", ")
-    "ReactiveKernels: $(_uninferred_value_label(u)) is not concretely typed. " *
-    "Its recipe `$(_uninferred_recipe_text(u))` infers `$(u.inferred)` from " *
+const _TYPE_STABILITY_WARNING_BYTES = 8192
+const _TYPE_STABILITY_WARNING_DETAIL =
+    "\nWarning details summarized. For the complete diagnostics, prepare with " *
+    "`type_stability = :error` and inspect the caught `TypeInstabilityError.messages`."
+
+# Warning formatting has its own budget; the audit and refusal keep all details.
+# In particular, do not build a megabyte-sized type string just to shorten it.
+_diagnostic_text(x, ::Nothing; limit = 512) =
+    x isa AbstractString ? String(x) : sprint(print, x)
+function _diagnostic_text(x, summarized::Base.RefValue{Bool}; limit = 512)
+    if x isa AbstractString
+        ncodeunits(x) <= limit && return String(x)
+        marker = " … [$(ncodeunits(x)) bytes summarized] … "
+        head = (limit - ncodeunits(marker)) ÷ 2
+        tail = limit - ncodeunits(marker) - head
+        summarized[] = true
+        return x[1:prevind(x, thisind(x, head + 1))] * marker *
+               x[nextind(x, ncodeunits(x) - tail):end]
+    end
+    io = IOBuffer(maxsize = limit + 1)
+    print(io, x)
+    bytes = take!(io)
+    length(bytes) <= limit && return String(bytes)
+    summarized[] = true
+    # A full buffer can end inside a UTF-8 character. Exclude that character
+    # together with the tail reserved for the explicit summary marker.
+    text = String(bytes)
+    marker = " … [details summarized]"
+    stop = thisind(text, limit - ncodeunits(marker) + 1)
+    text[1:prevind(text, stop)] * marker
+end
+
+function _diagnostic_join(f, items, label, summarized; limit = nothing, delim = "\n")
+    if summarized === nothing
+        return join((f(item) for item in items), delim)
+    end
+    if limit === nothing
+        lines, bytes = String[], 0
+        for item in items
+            line = f(item)
+            bytes += ncodeunits(line) + ncodeunits(delim)
+            bytes > _TYPE_STABILITY_WARNING_BYTES && break
+            push!(lines, line)
+        end
+        length(lines) == length(items) && return join(lines, delim)
+        limit = 4
+    end
+    length(items) <= limit && return join((f(item) for item in items), delim)
+    summarized[] = true
+    head = limit ÷ 2
+    join([map(f, items[1:head]);
+          "  … $(length(items) - limit) $label summarized …";
+          map(f, items[end-(limit-head)+1:end])], delim)
+end
+
+function _type_stability_warning(message, summarized)
+    !summarized[] && ncodeunits(message) <= _TYPE_STABILITY_WARNING_BYTES && return message
+    message = _diagnostic_text(message, summarized;
+        limit = _TYPE_STABILITY_WARNING_BYTES - ncodeunits(_TYPE_STABILITY_WARNING_DETAIL))
+    summarized[] ? message * _TYPE_STABILITY_WARNING_DETAIL : message
+end
+
+function _uninferred_value_message(u::_UninferredValue; summarized = nothing, detail_limit = 512)
+    # Print types without inferring `string(::Any)` over the untyped vector:
+    # LibGit2's `string(::GitShortHash)` invalidates that specialization
+    # (`construction_iteration.jl`).
+    text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
+    inputs = _diagnostic_join(text, u.input_types, "input types", summarized; delim = ", ")
+    "ReactiveKernels: $(text(_uninferred_value_label(u))) is not concretely typed. " *
+    "Its recipe `$(text(_uninferred_recipe_text(u)))` infers `$(text(u.inferred))` from " *
     "input types ($inputs). Recipes and plate cells that read it dispatch " *
     "at run time on every evaluation, and native reverse-mode AD may refuse " *
     "the prepared program. Make the called function's result inferable, or " *
@@ -303,9 +366,9 @@ end
 
 Thrown by a preparation checked with `type_stability = :error` when the
 prepared program is not type stable at the checked `type_stability_level`.
-`messages` holds one message per finding, as the warning of the default
-`type_stability = :warn` words it: a value whose type the program does not
-infer concretely, a method whose code holds non-concrete values or calls
+`messages` holds the complete diagnostics, including details summarized in
+the warnings of the default `type_stability = :warn`: a value whose type the
+program does not infer concretely, a method whose code holds non-concrete values or calls
 dispatched at run time, or, at `type_stability_level = :all` with native
 Enzyme, a derivative Enzyme compiles for the program whose code dispatches at
 run time, differentiates a call at run time, or boxes a value (see
@@ -572,16 +635,20 @@ end
 # The values of the program whose statements hold a call, as the source
 # scopes of its frames name them (`_source_scope`), innermost first: the value
 # whose statement makes the call, in the body of the value that encloses it.
-function _code_call_values(call::_CodeCall)
+function _code_call_values(call::_CodeCall; summarized = nothing, detail_limit = 512,
+                           item_limit = nothing)
+    detail(x) = _diagnostic_text(x, summarized; limit = detail_limit)
     values = String[]
     for frame in call.location
         label = _marker_label(frame)
         label === nothing || label == _SOURCE_MARKER_PROGRAM || push!(values, label)
     end
     isempty(values) && return String[]
-    text = "`$(first(values))`"
+    text = "`$(detail(first(values)))`"
     length(values) > 1 &&
-        (text *= " in the body of " * join(("`$v`" for v in values[2:end]), " within "))
+        (text *= " in the body of " * _diagnostic_join(
+            v -> "`$(detail(v))`", values[2:end],
+            "enclosing values", summarized; limit = item_limit, delim = " within "))
     ["      computing $text"]
 end
 
@@ -589,38 +656,79 @@ end
 # first: each call's statement, the program's value it computes, the argument
 # types it passes where the signature it calls is wider, and where it is
 # written.
-function _code_calls_text(calls)
+function _code_calls_text(calls; summarized = nothing, detail_limit = 512,
+                          item_limit = nothing)
     isempty(calls) && return ""
-    lines = map(calls) do call
-        join(["  - in $(lowercasefirst(_code_method_description(call.method))): " *
-              "`$(call.statement)`";
-              _code_call_values(call);
+    text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
+    lines = _diagnostic_join(calls, "calls", summarized; limit = item_limit) do call
+        join(["  - in $(text(lowercasefirst(_code_method_description(call.method)))): " *
+              "`$(text(call.statement))`";
+              _code_call_values(call; summarized, detail_limit, item_limit);
               isempty(call.arguments) ? String[] :
-                  ["      called with `$(call.arguments)`"];
-              ["      at $frame" for frame in call.location]], "\n")
+                  ["      called with `$(text(call.arguments))`"];
+              isempty(call.location) ? String[] :
+                  [_diagnostic_join(frame -> "      at $(text(frame))", call.location,
+                                    "source frames", summarized; limit = item_limit)]], "\n")
     end
     "\nThe prepared program reaches it through these calls, outermost first:\n" *
-    join(lines, "\n")
+    lines
 end
 
-function _code_finding_message(method::String, found)
+function _code_finding_message(method::String, found; summarized = nothing,
+                               detail_limit = 512, item_limit = nothing)
+    text(x) = _diagnostic_text(x, summarized; limit = detail_limit)
     sources = filter(_code_source, found)
     shown = isempty(sources) ? found : sources
-    lines = map(shown) do f
+    lines = _diagnostic_join(shown, "findings", summarized; limit = item_limit) do f
         what = f.kind === :dynamic ? "is a call dispatched at run time" :
-            "infers `$(f.type)`"
-        join(["  - %$(f.index) $what: `$(f.statement)`";
-              ["      at $frame" for frame in f.location]], "\n")
+            "infers `$(text(f.type))`"
+        join(["  - %$(f.index) $what: `$(text(f.statement))`";
+              isempty(f.location) ? String[] :
+                  [_diagnostic_join(frame -> "      at $(text(frame))", f.location,
+                                    "source frames", summarized; limit = item_limit)]], "\n")
     end
     following = length(found) - length(shown)
     follow = following == 1 ? "1 further value follows" :
         "$following further values follow"
-    "ReactiveKernels: $(_code_method_description(method)) is not type stable:\n" *
-    join(lines, "\n") * (following == 0 ? "" : "\n  and $follow from these.") *
-    _code_calls_text(first(found).calls) *
+    "ReactiveKernels: $(text(_code_method_description(method))) is not type stable:\n" *
+    lines * (following == 0 ? "" : "\n  and $follow from these.") *
+    _code_calls_text(first(found).calls; summarized, detail_limit, item_limit) *
     "\nEvery evaluation pays for the dynamic dispatch, and native reverse-mode AD " *
     "may refuse the prepared program. Make that code type stable; " *
     "`type_stability_level = :values` checks only the types of the program's values."
+end
+
+# Warning identity is source provenance, not specialization: fresh generated
+# function hashes and concrete argument types must not repeat the same warning.
+# Statement positions distinguish separate calls even on the same source line
+# (and bodies with missing debug locations). Full signatures remain in errors.
+_code_warning_id(method, found) =
+    (:code_finding, method,
+     map(c -> (c.method, c.index, c.location), first(found).calls),
+     map(f -> (f.kind, f.index, f.location), found))
+
+function _code_finding_warning(method, found)
+    summarized = Ref(false)
+    message = ""
+    # Keep the selected findings and calls, including their summary counts,
+    # by tightening the per-field budget before applying the final byte bound.
+    for (detail_limit, item_limit) in ((_TYPE_STABILITY_WARNING_BYTES, nothing),
+                                     (512, nothing), (256, 4), (128, 4), (64, 4))
+        message = _code_finding_message(method, found; summarized, detail_limit, item_limit)
+        ncodeunits(message) + (summarized[] ? ncodeunits(_TYPE_STABILITY_WARNING_DETAIL) : 0) <=
+            _TYPE_STABILITY_WARNING_BYTES && break
+    end
+    _type_stability_warning(message, summarized)
+end
+
+function _uninferred_value_warning(u)
+    summarized = Ref(false)
+    message = _uninferred_value_message(u; summarized, detail_limit = _TYPE_STABILITY_WARNING_BYTES)
+    if ncodeunits(message) + (summarized[] ? ncodeunits(_TYPE_STABILITY_WARNING_DETAIL) : 0) >
+       _TYPE_STABILITY_WARNING_BYTES
+        message = _uninferred_value_message(u; summarized)
+    end
+    _type_stability_warning(message, summarized)
 end
 
 _report_type_stability(values, code, mode::Symbol) =
@@ -628,14 +736,12 @@ _report_type_stability(values, code, mode::Symbol) =
 
 function _report_type_stability(values, code, ::Val{:warn})
     for u in values
-        @warn _uninferred_value_message(u) _group = :type_stability maxlog = 1 _id = (
-            :uninferred_value, u.path, u.value.name, _uninferred_recipe_text(u),
-            u.input_types)
+        @warn _uninferred_value_warning(u) _group = :type_stability maxlog = 1 _id = (
+            :uninferred_value, u.path, u.value.name, _uninferred_recipe_text(u))
     end
     for (method, found) in _code_findings_by_method(code)
-        id = (:code_finding, method, first(found).calls,
-              map(f -> (f.kind, f.statement, f.location), found))
-        @warn _code_finding_message(method, found) _group = :type_stability maxlog = 1 _id = id
+        id = _code_warning_id(method, found)
+        @warn _code_finding_warning(method, found) _group = :type_stability maxlog = 1 _id = id
     end
 end
 
