@@ -100,7 +100,8 @@
 # the plate's own. It recognises the `@simd` loop of a total-only plate
 # (`_index_run_simd_plate`) whose cell ends in its one running-total update,
 # and reads the cell's statements as terms `a + c * t` through `+`, `-`, `*`,
-# division by a shared value, integer powers and `abs`; any other call that
+# division by a shared value, integer powers, `abs`, `abs2`, and equal-factor
+# products (`(c * t) * (c * t)`); any other call that
 # reads the cell is opaque and stays as written. It replaces the loop with
 #
 #     fast = n > 0 && <shared conditions> && total isa Number
@@ -528,26 +529,117 @@ function _spf_callterm(e::Expr, env, ctx::_SPFCtx)
         return _spf_add(terms[1], _spf_neg(terms[2], _spf_call(:-, terms[2].orig)), orig, ctx)
     elseif f === Base.:* || f === _native_mul
         cells = findall(!_spf_isshared, terms)
-        length(cells) == 1 || return _spf_cell(orig)
-        k = only(cells)
-        shared = Any[t.orig for (j, t) in enumerate(terms) if j != k]
-        s = foldl(_spf_mul, shared)
-        return _spf_times(s, terms[k], orig)
+        if length(cells) == 1
+            k = only(cells)
+            shared = Any[t.orig for (j, t) in enumerate(terms) if j != k]
+            s = foldl(_spf_mul, shared; init = nothing)
+            return _spf_times(s, terms[k], orig)
+        elseif length(cells) == 2
+            sq = _spf_square_product(terms, cells, orig)
+            sq === nothing || return sq
+        end
+        return _spf_cell(orig)
     elseif f === Base.:/ && length(terms) == 2 && _spf_isshared(terms[2]) && !_spf_isshared(terms[1])
         return _spf_times(_spf_call(:inv, terms[2].orig), terms[1], orig)
-    # The existing power extraction can lose a small row when its unscaled
-    # power underflows. A finite partial sum cannot detect that loss.
+    # A shared factor passes through an integer power, `literal_pow`, `abs` and
+    # `abs2` of `c * t`; `_spf_plate` guards extracted squares and powers with
+    # `_plate_square_sum_usable` / `_plate_power_range_key` against subnormal
+    # range loss.
     elseif f === Base.:^ && length(terms) == 2 && args[2] isa Int && !_spf_isshared(terms[1]) &&
             terms[1].a === nothing
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c, args[2]),
                         Expr(:call, callee, x.t, args[2]), orig)
+    elseif f === Base.literal_pow && length(terms) == 3 &&
+            _rw_resolve(args[1], @__MODULE__) === Base.:^ && !_spf_isshared(terms[2]) &&
+            terms[2].a === nothing && _spf_val_int(args[3]) !== nothing
+        x = terms[2]
+        return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, args[1], x.c, args[3]),
+                        Expr(:call, callee, args[1], x.t, args[3]), orig)
     elseif f === Base.abs && length(terms) == 1 && terms[1].a === nothing
+        x = terms[1]
+        return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
+                        Expr(:call, callee, x.t), orig)
+    elseif f === Base.abs2 && length(terms) == 1 && terms[1].a === nothing
         x = terms[1]
         return _SPFTerm(nothing, x.c === nothing ? nothing : Expr(:call, callee, x.c),
                         Expr(:call, callee, x.t), orig)
     end
     _spf_cell(orig)
+end
+
+_spf_val_int(::Val{N}) where {N} = N isa Int ? N : nothing
+_spf_val_int(ex) = Meta.isexpr(ex, :call, 2) &&
+    _rw_resolve(ex.args[1], @__MODULE__) === Base.Val &&
+    ex.args[2] isa Int ? ex.args[2] : nothing
+
+# Peel signs and multiplicative factors out of a shared coefficient expression.
+function _spf_mul_factors!(factors::Vector{Any}, c)
+    c === nothing && return false
+    c === -1 && return true
+    if _spf_negated(c)
+        return !_spf_mul_factors!(factors, c.args[2])
+    elseif Meta.isexpr(c, :call) &&
+            _rw_resolve(c.args[1], @__MODULE__) in (Base.:*, _native_mul)
+        neg = false
+        for a in @view c.args[2:end]
+            neg = xor(neg, _spf_mul_factors!(factors, a))
+        end
+        return neg
+    end
+    push!(factors, c)
+    false
+end
+
+# Split two shared factor lists into `(common, rem_x, rem_y)` by structural equality.
+function _spf_common_factors(fx::Vector{Any}, fy::Vector{Any})
+    common = Any[]
+    rem_x = Any[]
+    used = falses(length(fy))
+    for a in fx
+        j = a isa Symbol ? findfirst(i -> !used[i] && fy[i] === a, eachindex(fy)) :
+            findfirst(i -> !used[i] && fy[i] == a, eachindex(fy))
+        if j === nothing
+            push!(rem_x, a)
+        else
+            used[j] = true
+            push!(common, a)
+        end
+    end
+    rem_y = Any[fy[i] for i in eachindex(fy) if !used[i]]
+    common, rem_x, rem_y
+end
+
+# Factor a product of two cell terms with the same per-cell base (`z * z`,
+# `-0.5 * z * z`, `(-0.5 * z) * z`, `(-z) * z`, etc.) as a square.
+function _spf_square_product(terms::Vector{_SPFTerm}, cells::Vector{Int}, orig)
+    x, y = terms[cells[1]], terms[cells[2]]
+    same_base = x.t isa Symbol ? x.t === y.t : x.t == y.t
+    x.a === nothing && y.a === nothing && same_base || return nothing
+    fx, fy = Any[], Any[]
+    neg = xor(_spf_mul_factors!(fx, x.c), _spf_mul_factors!(fy, y.c))
+    common, rem_x, rem_y = _spf_common_factors(fx, fy)
+    # Two independent non-shared factors (e.g. `(t / s1) * (t / s2)`) can cancel
+    # overflow/underflow when multiplied before the loop; require one side to be
+    # a shared multiple of the other, with at most one extra factor.
+    isempty(rem_x) || isempty(rem_y) || return nothing
+    rem = isempty(rem_x) ? rem_y : rem_x
+    length(rem) <= 1 || return nothing
+    shared = Any[t.orig for (j, t) in enumerate(terms) if j != cells[1] && j != cells[2]]
+    # Without a runtime shared factor inside the square, reordering a non-sign
+    # multiplier across the square (`(-0.5 * t) * t` -> `-0.5 * t^2`) can
+    # overflow without a runtime fallback guard.
+    c_common = foldl(_spf_mul, common; init = nothing)
+    if !_spf_reads_value(c_common) && (!isempty(rem) || !isempty(shared))
+        return nothing
+    end
+    c_sq = c_common === nothing ? nothing : _spf_call(:^, c_common, 2)
+    c_extra = foldl(_spf_mul, Any[shared; rem]; init = nothing)
+    if neg
+        c_extra = c_extra === nothing ? -1 : _spf_neg(c_extra)
+    end
+    c_out = c_extra === -1 ? (c_sq === nothing ? -1 : _spf_neg(c_sq)) : _spf_mul(c_extra, c_sq)
+    _SPFTerm(nothing, c_out, _spf_call(:^, x.t, 2), orig)
 end
 # `_spf_add` with an `orig` of `nothing` is an intermediate of an n-ary sum.
 _spf_add(x::_SPFTerm, y::_SPFTerm, ::Nothing, ctx) =
@@ -675,15 +767,48 @@ end
     isfinite(partial) && partial >= count * floatmin(partial)
 @inline _plate_square_sum_usable(partial, count, term, factor) = false
 
+# The base expression of a cell square (`t^2`, `literal_pow(^, t, Val(2))`,
+# `abs2(t)`, or `t * t`), or `nothing`.
+function _spf_square_base(ex)
+    ex isa Expr && ex.head === :call || return nothing
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    if f === Base.:^ && length(ex.args) == 3 && ex.args[3] === 2
+        return ex.args[2]
+    elseif f === Base.abs2 && length(ex.args) == 2
+        return ex.args[2]
+    elseif f === Base.literal_pow && length(ex.args) == 4 &&
+            _rw_resolve(ex.args[2], @__MODULE__) === Base.:^ && _spf_val_int(ex.args[4]) === 2
+        return ex.args[3]
+    elseif (f === Base.:* || f === _native_mul) && length(ex.args) == 3 && ex.args[2] == ex.args[3]
+        return ex.args[2]
+    end
+    nothing
+end
+
+# The base expression of a cell power `p >= 2` (`t^p`, `literal_pow(^, t, Val(p))`,
+# `abs2(t)`, or `t * t`), or `nothing`.
+function _spf_power_base(ex)
+    base = _spf_square_base(ex)
+    base === nothing || return base
+    ex isa Expr && ex.head === :call || return nothing
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    if f === Base.:^ && length(ex.args) == 3 && ex.args[3] isa Int && ex.args[3] >= 2
+        return ex.args[2]
+    elseif f === Base.literal_pow && length(ex.args) == 4 &&
+            _rw_resolve(ex.args[2], @__MODULE__) === Base.:^
+        n = _spf_val_int(ex.args[4])
+        n !== nothing && n >= 2 && return ex.args[3]
+    end
+    nothing
+end
+
 # A composed cell (for example a sum of powers) cannot use the single
 # square's error bound. Check each moved power instead. Integer min keeps
 # this check a vectorizable reduction.
 function _spf_power_checks!(checks, ex, factor)
     ex isa Expr && !(ex.head in (:quote, :inert)) || return checks
-    if Meta.isexpr(ex, :call, 3) && _rw_resolve(ex.args[1], @__MODULE__) === Base.:^ &&
-            ex.args[3] isa Int && ex.args[3] >= 2
-        push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_plate_power_range_key), ex, ex.args[2], factor))
-    end
+    base = _spf_power_base(ex)
+    base === nothing || push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_plate_power_range_key), ex, base, factor))
     foreach(a -> _spf_power_checks!(checks, a, factor), ex.args)
     checks
 end
@@ -715,8 +840,7 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
         isempty(atoms) && !_spf_reads_value(a) && return nothing
         t, c = _spf_scale(c, t), nothing
     end
-    square = Meta.isexpr(t, :call, 3) &&
-        _rw_resolve(t.args[1], @__MODULE__) === Base.:^ && t.args[3] === 2
+    square = _spf_square_base(t) !== nothing
     checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]
     # Whether a cell selected a shared value by its own condition
     # (`_spf_cell_selection`): each cell evaluates the condition, and the

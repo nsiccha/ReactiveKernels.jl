@@ -2018,6 +2018,10 @@ function _pr_summand_key(x, defs::Dict{Symbol,Any}, bound::Dict{Symbol,Any}, nor
         haskey(bound, x) && return key(bound[x])
         d = get(defs, x, nothing)
         d isa _PRAlias && return key(d.rhs)
+        if d isa _PRCall && d.f === Base.abs2 && length(d.args) == 1
+            k = key(d.args[1])
+            return _pr_product_key(k, k)
+        end
         if d isa _PRCall && length(d.args) == 2
             (d.f === Base.:* || d.f === _native_mul) &&
                 return _pr_product_key(key(d.args[1]), key(d.args[2]))

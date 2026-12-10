@@ -1846,8 +1846,9 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
         x
     end
     t = value(term.args[2])
-    _ls_is_call(t, Base.:^, 2) && t.args[3] == 2 || return nothing
-    d = value(t.args[2])
+    base = _ls_factored_square_base(t, value)
+    base === nothing && return nothing
+    d = value(base)
     # `a - b`, or the same difference as two signed reads with unit
     # coefficients, `1.0 * a + -1.0 * b` (RKPPL's `Float64` port adapters,
     # `_float64_port`): each product by 1.0 or -1.0 and each `a + (-b)` is
@@ -1862,6 +1863,17 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
     (a, sa), (b, sb) = signed
     a === nothing || b === nothing || a === b || sa == sb ? nothing :
         sa > 0 ? (a, b) : (b, a)
+end
+
+function _ls_factored_square_base(t, value)
+    _ls_is_call(t, Base.:^, 2) && t.args[3] == 2 && return t.args[2]
+    _ls_is_call(t, Base.abs2, 1) && return t.args[2]
+    _ls_is_call(t, Base.literal_pow, 3) &&
+        _rw_resolve(t.args[2], @__MODULE__) === Base.:^ &&
+        _spf_val_int(t.args[4]) === 2 && return t.args[3]
+    (_ls_is_call(t, Base.:*, 2) || _ls_is_call(t, _native_mul, 2)) &&
+        value(t.args[2]) == value(t.args[3]) && return t.args[2]
+    nothing
 end
 
 # `x` with the sign of a unit coefficient: `-x`, `c * x` or `x * c` with `c`
