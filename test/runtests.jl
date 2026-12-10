@@ -215,6 +215,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_prepared_scalar_types.jl",
     "test_jax_prepared_scalars.jl",
     "test_jax_record_scalars.jl",
+    "test_jax_mixed_records.jl",
     "test_jax_char.jl",
     "test_jax_cholesky.jl",
     "test_jax_symmetric_eigen.jl",

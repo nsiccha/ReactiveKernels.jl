@@ -1487,9 +1487,9 @@ function _jax_record_field(x::_PyVal, k::Integer)
     _PyVal(code, T, x.static, extent, "", field.padded, field.origin, parts)
 end
 # Field `k` (of type `T`, read by `code`) of a record of the prepared data
-# (`_JaxPreparedRecord`). An integer leaf is classified as a top-level
-# prepared integer is (`_jax_function!`); a record field keeps the origin, so
-# its leaves are classified at any depth.
+# (`_JaxPreparedRecord`). An integer scalar or dense integer array is
+# classified as a top-level prepared input is (`_jax_function!`); a record
+# field keeps the origin, so its leaves are classified at any depth.
 function _jax_prepared_field(o::_JaxPreparedRecord, k::Integer, @nospecialize(T), code, static, extent)
     path = o.path * "[" * string(k - 1) * "]"
     if T isa Type && T <: Integer
@@ -1498,6 +1498,11 @@ function _jax_prepared_field(o::_JaxPreparedRecord, k::Integer, @nospecialize(T)
         push!(o.traced, key)
         return _PyVal(code, T, false, extent, "", 0, _JaxPreparedScalar([key]))
     end
+    # Dense integer arrays retain the root key and field path, just as a
+    # top-level prepared array retains its key. A mixed record's other fields
+    # do not change this field's data provenance.
+    T isa Type && T <: AbstractArray{<:Integer} &&
+        return _PyVal(code, T, static, extent, "", 0, _JaxOrigin(o.key * path, nothing, "0"))
     _jax_is_tuple(T) && _jax_integer_leaves(T) || return _PyVal(code, T, static, extent)
     _PyVal(code, T, static, extent, "", 0, _JaxPreparedRecord(o.key, path, o.static, o.traced))
 end
@@ -1506,9 +1511,10 @@ end
 # (an `Int` in a module without 64-bit floats, `_jax_traceable_integer`).
 _jax_static_leaf(@nospecialize(T), key::AbstractString, static_scalars) =
     !_jax_traceable_integer(T) || key in static_scalars
-# Whether a record type has an integer leaf at any depth.
+# Whether a record has integer scalars or dense integer arrays at any depth.
 _jax_integer_leaves(@nospecialize(T)) = T isa Type &&
-    (T <: Integer || _jax_is_tuple(T) && any(_jax_integer_leaves, fieldtypes(T)))
+    (T <: Integer || T <: AbstractArray{<:Integer} ||
+     _jax_is_tuple(T) && any(_jax_integer_leaves, fieldtypes(T)))
 
 function _jax_numeric_record(v::_PyVal)
     T = v.T
@@ -3807,7 +3813,7 @@ end
 function _jax_prepared_bound!(ctx::_JaxContext, kind::Symbol, keys::String...)
     key = (:prepared_bound, kind, keys)
     haskey(ctx.mod.helper_names, key) && return ctx.mod.helper_names[key]
-    base = "_rk_" * string(kind) * "_" * join(keys, "_")
+    base = replace("_rk_" * string(kind) * "_" * join(keys, "_"), r"[^A-Za-z0-9_]" => "_")
     taken = Set{String}(v for (k, v) in ctx.mod.helper_names
                         if k isa Tuple && first(k) === :prepared_bound)
     name, n = base, 1
@@ -6923,7 +6929,32 @@ function _jax_rows_sum(ctx::_JaxContext, x::_PyVal)
     end
     _PyVal("jnp.sum(" * code * ", axis=0)", Array{eltype(E),ndims(E)})
 end
+# A total integer reduction of an entire prepared dense array can cross the
+# same host boundary as a prepared integer scalar. Keep arithmetic traced;
+# only a use needing a static integer (a range, size, etc.) requests its host
+# value through the existing scalar-demand pass. Selected rows and padded
+# arrays are not the whole prepared value and keep their usual translation.
+function _jax_prepared_integer_reduction(ctx::_JaxContext, f, x::_PyVal)
+    o = x.origin
+    ctx.host === nothing && o isa _JaxOrigin && o.position === nothing &&
+        isempty(o.path) && isempty(x.extent) && o.offset == "0" && o.scale == "1" &&
+        x.T isa Type && x.T <: AbstractArray{<:Integer} || return nothing
+    T = _jax_return_type(f, Any[x.T])
+    T isa Type && T <: Integer || return nothing
+    dtype = _host_dtype(T)
+    kind = f === sum ? :integer_sum : :integer_prod
+    key = _jax_prepared_bound!(ctx, kind, o.key, dtype)
+    if _jax_static_leaf(T, key, ctx.mod.static_scalars)
+        return _PyVal(key, T, true)
+    end
+    push!(ctx.mod.dynamic_scalars, key)
+    result = _jax_result(f, [x], (f === sum ? "jnp.sum(" : "jnp.prod(") * x.code * ")")
+    _jax_scalar_result(result, [key])
+end
+
 function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal})
+    prepared = length(args) == 1 ? _jax_prepared_integer_reduction(ctx, sum, args[1]) : nothing
+    prepared === nothing || return prepared
     length(args) == 1 && _jax_rank(args[1].T) == 1 && _jax_ragged(args[1].T) &&
         return _jax_rows_sum(ctx, args[1])
     # Fixed structural lag windows reduce a numeric tuple, of mixed element
@@ -7065,6 +7096,10 @@ for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp
         end
         length(args) == 1 || _jax_error("this `", $f, "` call", _jax_where(ctx))
         x = args[1]
+        if $f === prod
+            prepared = _jax_prepared_integer_reduction(ctx, prod, x)
+            prepared === nothing || return prepared
+        end
         if $f !== prod && _jax_integer_data(x.T) && x.origin isa _JaxCellData
             o = x.origin
             throw(_CellHostNeeded(o.plate, o.recipe, JAXEmissionError(
@@ -13225,7 +13260,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
             push!(pending, key)
         end
     end
-    bounds = filter(b -> b[2] ∉ (:broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound) ||
+    bounds = filter(b -> b[2] ∉ (:integer_sum, :integer_prod, :broadcast_total, :ragged_counts, :scan_index_bound, :scan_rows, :row_layout, :sign_groups, :row_groups, :match_count, :padded_map_rows, :subject_scan, :record_rows, :requested_rows, :cell_verdict, :cell_index_bound) ||
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")

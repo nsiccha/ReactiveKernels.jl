@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.647
+
+JAX export preserves prepared integer-array fields through records that also
+contain changing arguments, including helper and nested kernel calls.
+Data-only `sum` and `prod` results needed by ranges or sizes are computed by
+`prepare_data`; arithmetic-only uses remain traced. Changing controls remain
+ordinary differentiable inputs, and data-dependent iteration retains loops.
+
 ## 0.1.646
 
 - The warning RK prints when it prepares a native Enzyme reverse gradient in
