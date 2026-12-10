@@ -16,9 +16,9 @@ function _ls_polymul(a::_LSCellForm, b::_LSCellForm)
     # Do not cancel scale powers or chains of large and small coefficients
     # across floating-point operations. The only product of varying terms
     # needed here squares the standardized residual.
-    if a == b && (a == _ls_monomial(:standardized) ||
-            a == _LSCellForm(:standardized => -1.0))
-        return _ls_monomial(:square)
+    if length(a) == 1 && haskey(a, :standardized) && length(b) == 1 && haskey(b, :standardized) &&
+            (abs(a[:standardized]) == 1 || abs(b[:standardized]) == 1)
+        return _LSCellForm(:square => a[:standardized] * b[:standardized])
     end
     if !all(==(:constant), keys(a))
         a, b = b, a
@@ -27,7 +27,7 @@ function _ls_polymul(a::_LSCellForm, b::_LSCellForm)
     multiplier = _ls_number(a)
     if abs(multiplier) != 1 && any(!=(:constant), keys(b))
         !iszero(multiplier) && all(kv -> first(kv) === :constant ||
-            (first(kv) in (:logscale, :square) && abs(last(kv)) == 1), b) || _ls_unknown()
+            (first(kv) in (:logscale, :square, :standardized) && abs(last(kv)) == 1), b) || _ls_unknown()
     end
     _ls_prune!(_LSCellForm(k => multiplier * x for (k, x) in b))
 end
@@ -160,7 +160,15 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         neg = _ls_polymul(_ls_scalar(-1), last(args))
         return result(length(args) == 1 ? neg : _ls_polyadd(first(args), neg))
     end
-    f in ((*), _native_mul) && return result(reduce(_ls_polymul, args))
+    if f in ((*), _native_mul)
+        constants = _LSCellForm[a for a in args if all(==(:constant), keys(a))]
+        varying = _LSCellForm[a for a in args if !all(==(:constant), keys(a))]
+        product = isempty(varying) ? _ls_scalar(1.0) : reduce(_ls_polymul, varying)
+        for c in constants
+            product = _ls_polymul(c, product)
+        end
+        return result(product)
+    end
     if f === (/) && length(args) == 2 && length(args[2]) == 1
         p, x = only(args[2])
         if p === :scale && x == 1 && length(args[1]) == 1
@@ -170,6 +178,8 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         end
         p === :constant && isfinite(inv(x)) || _ls_unknown()
         return result(_ls_polymul(_ls_scalar(inv(x)), args[1]))
+    elseif f === abs2 && length(args) == 1
+        return result(_ls_polymul(args[1], args[1]))
     elseif f === (^) && length(args) == 2 && _ls_number(args[2]) == 2
         return result(_ls_polymul(args[1], args[1]))
     elseif f === log && length(args) == 1

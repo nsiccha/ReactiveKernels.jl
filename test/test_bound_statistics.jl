@@ -1268,4 +1268,146 @@ end
     @test kg(a0, 0.6, -0.1) == -Inf
 end
 
+@kernel ls_dense_abs2(X::Matrix{Float64}, y::Vector{Float64}, beta::Vector{Float64}, sigma::Float64) = begin
+    mu = X * beta
+    lp = plate(y, mu) do yi, mi
+        -0.5 * abs2((yi - mi) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_dense_prod(X::Matrix{Float64}, y::Vector{Float64}, beta::Vector{Float64}, sigma::Float64) = begin
+    mu = X * beta
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -0.5 * z * z - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_dense_inline_prod(X::Matrix{Float64}, y::Vector{Float64}, beta::Vector{Float64}, sigma::Float64) = begin
+    mu = X * beta
+    lp = plate(y, mu) do yi, mi
+        -0.5 * (((yi - mi) / sigma) * ((yi - mi) / sigma)) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_grouped_abs2(g::Vector{Int}, y::Vector{Float64}, alpha::Vector{Float64}, sigma::Float64) = begin
+    mu = alpha[g]
+    lp = plate(y, mu) do yi, mi
+        -0.5 * abs2((yi - mi) / sigma) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_grouped_prod(g::Vector{Int}, y::Vector{Float64}, alpha::Vector{Float64}, sigma::Float64) = begin
+    mu = alpha[g]
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -0.5 * z * z - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_weighted_abs2(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
+                         a::Float64, b::Float64, sigma::Float64) = begin
+    mu = muladd.(b, x, a)
+    scales = sigma .* w
+    lp = plate(y, mu, scales) do yi, mi, si
+        si > 0 ? -0.5 * abs2((yi - mi) / si) - log(si) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_weighted_prod(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
+                         a::Float64, b::Float64, sigma::Float64) = begin
+    mu = muladd.(b, x, a)
+    scales = sigma .* w
+    lp = plate(y, mu, scales) do yi, mi, si
+        z = (yi - mi) / si
+        si > 0 ? -0.5 * z * z - log(si) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_weighted_left_prod(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
+                              a::Float64, b::Float64, sigma::Float64) = begin
+    mu = muladd.(b, x, a)
+    scales = sigma .* w
+    lp = plate(y, mu, scales) do yi, mi, si
+        z = (yi - mi) / si
+        si > 0 ? (-0.5 * z) * z - log(si) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@testset "bound statistics accept abs2 and equal-factor squares" begin
+    rng = Xoshiro(20261210)
+    n = 300
+    X = [ones(n) randn(rng, n, 2)]
+    beta = [0.3, -0.5, 0.7]
+    y = X * beta .+ 0.6 .* randn(rng, n)
+    for spec in (ls_dense_abs2, ls_dense_prod, ls_dense_inline_prod)
+        k = prepare(spec; bound = (; X, y))
+        literal = prepare(spec; bound = (; X, y), simplify = false)
+        @test occursin("_ls_rss", string(code_expr(k)))
+        @test isempty(findings(k, (Vector{Float64}, Float64)))
+        for sigma in (0.7, 1e-160, 1e160)
+            @test k(beta, sigma) ≈ literal(beta, sigma) rtol = 1e-12
+            db, dbl = zero(beta), zero(beta)
+            ds = Enzyme.autodiff(Enzyme.Reverse, Const(k), Active,
+                Duplicated(copy(beta), db), Active(sigma))[1][2]
+            dsl = Enzyme.autodiff(Enzyme.Reverse, Const(literal), Active,
+                Duplicated(copy(beta), dbl), Active(sigma))[1][2]
+            if isfinite(literal(beta, sigma))
+                @test db ≈ dbl rtol = 1e-11
+                @test ds ≈ dsl rtol = 1e-11
+            end
+        end
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), beta, 0.7;
+            active = (:beta, :sigma), native_forward_batch = false)
+        @test isempty(ad_call_findings(ad, beta, 0.7))
+    end
+    g = rand(rng, 1:8, n)
+    alpha = randn(rng, 8)
+    yg = alpha[g] .+ 0.5 .* randn(rng, n)
+    for spec in (ls_grouped_abs2, ls_grouped_prod)
+        k = prepare(spec; bound = (; g, y = yg))
+        literal = prepare(spec; bound = (; g, y = yg), simplify = false)
+        @test occursin("_ls_rss", string(code_expr(k)))
+        @test k(alpha, 0.8) ≈ literal(alpha, 0.8) rtol = 1e-12
+        da, dal = zero(alpha), zero(alpha)
+        ds = Enzyme.autodiff(Enzyme.Reverse, Const(k), Active,
+            Duplicated(copy(alpha), da), Active(0.8))[1][2]
+        dsl = Enzyme.autodiff(Enzyme.Reverse, Const(literal), Active,
+            Duplicated(copy(alpha), dal), Active(0.8))[1][2]
+        @test da ≈ dal rtol = 1e-11
+        @test ds ≈ dsl rtol = 1e-11
+    end
+    x = randn(rng, n)
+    w = [isodd(i) ? 0.75 : 1.5 for i in 1:n]
+    yw = 0.2 .- 0.5 .* x .+ 0.8 .* w .* randn(rng, n)
+    for spec in (ls_weighted_abs2, ls_weighted_prod, ls_weighted_left_prod)
+        k = prepare(spec; bound = (; x, w, y = yw))
+        literal = prepare(spec; bound = (; x, w, y = yw), simplify = false)
+        fits = _weighted_fits(k)
+        @test length(fits) == 1 && only(fits).fit.usable
+        for sigma in (0.9, 1e-6, 500.0)
+            v, g1 = _value_gradient(k, 0.2, -0.5, sigma)
+            vl, g2 = _value_gradient(literal, 0.2, -0.5, sigma)
+            @test v ≈ vl rtol = 1e-12
+            @test collect(g1) ≈ collect(g2) rtol = 1e-12
+        end
+    end
+end
+
 end
