@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.626
+
+`cpp_source` translates AbstractFFTs' `rfft`, `irfft`, `brfft`, `fft`, `ifft`
+and `bfft` as calls of derivative rules that the AbstractFFTs extension
+authors once as graphs: each transform's tangent is the same transform and
+its cotangent the adjoint transform. A C++ gradient through a transform now
+runs the generated reverse instead of static Enzyme's reverse through
+pocketfft's code (snag `cpp-fft-enzyme-c-7218cfd4`). On EpiNow2's Bluestein
+Gaussian-process unit the gradient entry took 0.56 to 0.89 times as long and
+the exported C shrank from 12.8 MB to 1.58 MB (1.09 MB to 167 kB with
+`gzip -9`); values are unchanged (`benchmark/cpp_fft_enzyme/rules.md`).
+Native Julia and `jax_source` keep their backends' own derivatives.
+
+The C++ adapter of a `derivative_rule` takes a vector result of `Float64`,
+`Float32`, `ComplexF64` or `ComplexF32` and complex vector inputs, which it
+refused before. The result is computed by a registered stage function and
+copied by a registered emit function into storage the caller allocates
+(docs: manual derivative rules).
+
 ## 0.1.625
 
 `cpp_source` translates Base operations helpers write in plain Julia, as

@@ -76,11 +76,19 @@ reverse frees. The reverse accumulates into the active input shadows.
 A struct tape needs static libEnzyme `d446e665` (the native `dogfood` line) or
 later; earlier builds stop `opt` on it (Enzyme snag
 `static-c-custom-1a9b45fd`).
-Both C++ runtimes support a `Float64` or `Float32` scalar result, numerical
-scalar inputs and vectors of those floating-point types or `Int64`/`Int32`.
-All operations in the selected cuts must have a C++ translation. Vector
-results and rules without a reverse branch are refused. Forward AD uses
-ordinary differentiation of the primal; it has no generated registration yet.
+Both C++ runtimes support a `Float64` or `Float32` scalar result or a vector
+of `Float64`, `Float32`, `ComplexF64` or `ComplexF32`, numerical scalar inputs,
+and vectors of those element types or `Int64`/`Int32`. A complex cotangent is
+`∂L/∂re + i ∂L/∂im`, the layout of a complex shadow; the graph returns a real
+input's cotangent as a real vector. A vector result is computed by a
+registered stage function into a block, then copied by a registered emit
+function into storage the caller allocates, where Enzyme sees the allocation
+and makes the result's shadow (Enzyme drops a `free` of memory it did not see
+allocated). The emit's reverse moves the result's cotangent into the stage's
+tape, and the stage's reverse adds the cotangents to the inputs. All
+operations in the selected cuts must have a C++ translation. Rules without a
+reverse branch are refused. Forward AD uses ordinary differentiation of the
+primal; it has no generated registration yet.
 
 With an explicit LLVM `opt` pipeline, run `preserve-nvvm,enzyme,preserve-nvvm-end`
 to consume the registrations and keep the registered functions internal. Without Enzyme, the emitted function runs its primal.

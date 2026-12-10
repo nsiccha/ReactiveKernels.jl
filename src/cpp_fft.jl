@@ -44,10 +44,12 @@
 # Where `long double` is `double` (Apple Silicon, MSVC) that is the angle
 # pocketfft computes; elsewhere it can differ from pocketfft's in its last bit.
 #
-# A gradient through a transform is static Enzyme's ordinary reverse over
-# pocketfft, as for any primal; Enzyme stops on two of pocketfft's memory
-# operations today (`benchmark/cpp_fft_enzyme/`, Enzyme snag
-# static-enzyme-ca-67b0e3a0).
+# A gradient through a transform is its Fourier rule's (the AbstractFFTs
+# extension): `cpp_source` translates the transform as a call of the rule,
+# whose generated reverse runs the adjoint transform, so static Enzyme
+# differentiates none of pocketfft's code. The rules' graphs call the plain
+# transforms below. `_fourier_weight` weighs a half spectrum in the adjoints
+# of `rfft` and `brfft`.
 
 const _POCKETFFT_HEADER_PATH = joinpath(@__DIR__, "pocketfft", "pocketfft_hdronly.h")
 Base.include_dependency(_POCKETFFT_HEADER_PATH)

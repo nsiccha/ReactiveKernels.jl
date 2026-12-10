@@ -99,19 +99,30 @@ transforms' results as well.
 
 ## Gradients
 
-A gradient through a transform is the backend's ordinary reverse over the
-transform's code, as for any primal. In JAX that is `jnp.fft`'s own
-derivative. In C++, a [gradient entry](cpp-gradient.md) of a kernel that
-transforms is static Enzyme's reverse through pocketfft. It needs libEnzyme
-`49e1ca7a` (native `dogfood`) or later. Earlier libEnzyme, `9423ee9f`
-included, stops its pass in pocketfft with `Cannot deduce type of copy` and
-`Cannot deduce type of memset`, so the gradient entry does not build while the
-value entry does. The repair reads the pointer types that clang 20 and later
-record for type-based alias analysis, so a unit compiled with
-`-fno-strict-aliasing` or `-fno-pointer-tbaa` still stops at `Cannot deduce
-type of memset`. Enzyme prints `freeing without malloc` and `Mismatched
-activity` warnings for pocketfft; they do not change the gradient.
-`test/test_cpp_fft.jl` compares the gradient entries of an `rfft` power and of
-a value through every transform with central differences, for lengths from 1
-to 250. The reduced reproducers of that Enzyme repair are in
-`benchmark/cpp_fft_enzyme/`.
+Each transform is linear, so its derivative is another transform. RK authors
+the six as [derivative rules](manual-derivative-rules.md) in its AbstractFFTs
+extension: the tangent of a transform is the same transform of the
+direction, and the cotangent is the adjoint transform of the covector. `fft`
+and `bfft` are each other's adjoint and `ifft`'s is `fft` divided by the
+length. `rfft`'s adjoint is `brfft` with the frequencies other than the zero
+one (and, for an even length, the last) halved, and `brfft`'s and `irfft`'s
+is `rfft` with those frequencies doubled (divided by the length for `irfft`).
+A real input's cotangent is the real part. A complex cotangent is
+`∂L/∂re + i ∂L/∂im`.
+
+In C++, `cpp_source` translates each transform as a call of its rule, and a
+[gradient entry](cpp-gradient.md) of a kernel that transforms calls the
+rule's generated reverse: static Enzyme differentiates none of pocketfft's
+own code. On EpiNow2's Bluestein Gaussian-process unit (two complex
+transforms of length up to 8192 per evaluation), this made the gradient
+entry take 0.56 to 0.89 times as long as through pocketfft, 3.2 to 4.0 times
+the value's time, and the exported C 8.1 times smaller (1.58 MB, 167 kB with
+`gzip -9`, against 12.8 MB and 1.09 MB); the value's time is unchanged
+(`benchmark/cpp_fft_enzyme/rules.md`). Checked with libEnzyme `49e1ca7a`
+(native `dogfood`).
+`test/test_cpp_fft.jl` compares the gradient entries of a value through every
+transform with central differences, for lengths from 1 to 250, and checks
+that static Enzyme calls each rule's reverse and copies none of pocketfft.
+
+Native Julia and JAX keep their backends' own derivatives: Enzyme through
+FFTA natively, and `jnp.fft`'s in JAX.
