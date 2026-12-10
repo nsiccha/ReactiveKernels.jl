@@ -31,6 +31,12 @@ _cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) :
 _cpp_record_type(T, i) = _cpp_record_types(T)[i]
 _cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.code for v in values), ", ") * ")",
     Tuple{(v.T for v in values)...}, Tuple(v.owned for v in values))
+# `nothing` holds no bits, and the only readings of it that translate test its
+# type (`isa`, `===`, `==`, `isnothing`; `_cpp_type_test`), which translation
+# decides. A name bound to it, whether a parameter, a keyword's default or a
+# local, therefore keeps this empty value and no C++ storage, as a call's
+# argument does (`_cpp_argument!`).
+_cpp_is_nothing(v) = v isa _CppValue && v.T === Nothing
 
 # Namespace-scope definitions one emission shares across all its contexts: the
 # generated functions of derivative-rule adapters (`cpp_rules.jl`), emitted once
@@ -311,7 +317,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     locals === nothing || (child.locals[_CPP_LAST_READS_KEY] = _cpp_last_reads(body, arguments))
     for name in arguments
         operand = child.locals[name]
-        operand isa _CppValue || continue
+        operand isa _CppValue && !_cpp_is_nothing(operand) || continue
         binding = _cpp_name!(child, name)
         # A parameter the body rebinds needs storage of its own: assigning a
         # reference would rebind the caller's local, which Julia leaves alone.
@@ -371,8 +377,9 @@ end
 # parameter stays its own, as in Julia. The signature is each argument's type
 # and ownership, and whether the call passes storage only it holds to a
 # parameter the body reads last (`_cpp_pass_storage!`); a compile-time
-# argument is part of it by value. A call with an argument the portable
-# runtime has no parameter for keeps its inline lambda (`_cpp_parameter_type`).
+# argument is part of it by value, and so is a `nothing` (`_cpp_is_nothing`).
+# A call with an argument the portable runtime has no parameter for keeps its
+# inline lambda (`_cpp_parameter_type`).
 function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     length(locals) == length(arguments) && all(name -> haskey(locals, name), arguments) || return nothing
     native = _kernel_native_broadcasts(body)
@@ -381,8 +388,8 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     parameters = _CppValue[]
     for name in arguments
         operand = locals[name]
-        if !(operand isa _CppValue)
-            push!(signature, (name, :constant, operand))
+        if !(operand isa _CppValue) || _cpp_is_nothing(operand)
+            push!(signature, (name, :constant, _cpp_is_nothing(operand) ? nothing : operand))
             continue
         end
         _cpp_parameter_type(ctx, operand) === nothing && return nothing
@@ -404,7 +411,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     params = String["rk_cpp::context& rk_context"]
     for (argument, entry) in zip(arguments, signature)
         operand = locals[argument]
-        if !(operand isa _CppValue)
+        if !(operand isa _CppValue) || _cpp_is_nothing(operand)
             sub.locals[argument] = operand
             continue
         end
@@ -735,6 +742,7 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     if haskey(ctx.locals, name)
         old = _cpp_value(ctx, ctx.locals[name])
         old.T == value.T || _cpp_error(ctx, "local `$name` changes type from ", old.T, " to ", value.T)
+        _cpp_is_nothing(value) && return old
         ctx.locals[name] isa _CppValue || (_cpp_line!(ctx, old.code * " = " * value.code * ";"); return old)
         storage = _cpp_storage_owned(ctx, old)
         _cpp_line!(ctx, old.code * " = " * _cpp_stored(ctx, name, storage, value) * ";")
@@ -742,6 +750,12 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
         return _cpp_set_owned!(ctx, name, _cpp_common_owned(old.T, (storage, value.owned)))
     end
     pending = get(ctx.pending, name, nothing)
+    # A local holding `nothing` has no storage, in a conditional's arm too
+    # (`_cpp_branch_close!`).
+    if _cpp_is_nothing(value)
+        delete!(ctx.pending, name)
+        return ctx.locals[name] = value
+    end
     if pending !== nothing
         # The first assignment on this path of a local the arms of an
         # enclosing conditional assign first: its storage, declared before
@@ -1026,6 +1040,11 @@ function _cpp_branch_close!(ctx, slots, completing)
         if !all(v -> v.T == T, values)
             ctx.unbound[name] = "is assigned different types in the arms of a conditional (" *
                 join(unique(string(v.T) for v in values), ", ") * "); a C++ local keeps one type"
+            continue
+        end
+        if T === Nothing
+            delete!(ctx.pending, name)
+            ctx.locals[name] = first(values)
             continue
         end
         owned = _cpp_common_owned(T, [v.owned for v in values])
@@ -1564,6 +1583,7 @@ function _cpp_expr(ctx, ex)
             end
             value = _cpp_value(ctx, _cpp_expr(ctx, x))
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+            _cpp_is_nothing(value) && _cpp_error(ctx, "a tuple holding `nothing` is not translated yet: ", ex)
             name = _cpp_name!(ctx, :tuple_element)
             kind = value.T <: AbstractArray ? "auto&& " : "auto "
             _cpp_line!(ctx, kind * name * " = " * value.code * ";")
@@ -1591,6 +1611,7 @@ function _cpp_expr(ctx, ex)
         # storage conversion. Materialize once before updating that storage.
         value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[2]))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        _cpp_is_nothing(value) && (_cpp_assign!(ctx, ex.args[1], value); return value)
         name = _cpp_name!(ctx, :assigned_value)
         kind = value.T <: AbstractArray ? "auto&& " : "auto "
         _cpp_line!(ctx, kind * name * " = " * value.code * ";")
@@ -1904,6 +1925,18 @@ function _cpp_type_test(ctx, f, args)
     elseif (f === (===) || f === (!==) || f === (==) || f === (!=)) && length(args) == 2 &&
            all(a -> a isa Type, args)
         return _cpp_static_bool(f(args...))
+    elseif (f === (===) || f === (!==) || f === (==) || f === (!=)) && length(args) == 2 &&
+           any(_cpp_is_nothing, args)
+        # `x === nothing`: `nothing` is the one value of its type, and a C++
+        # value's type is its Julia type, so the types decide it. Julia's `==`
+        # of `nothing` and any other value is `===`.
+        S, T = (a isa _CppValue ? a.T : Core.Typeof(a) for a in args)
+        same = S === Nothing && T === Nothing
+        same || typeintersect(S, T) === Union{} || _cpp_error(ctx,
+            "`", f, "` of a ", S, " and a ", T, " depends on the runtime value; it is not translated yet")
+        return _cpp_static_bool(f === (===) || f === (==) ? same : !same)
+    elseif f === isnothing && length(args) == 1
+        return _cpp_type_test(ctx, isa, Any[only(args), Nothing])
     end
     nothing
 end
@@ -1945,6 +1978,10 @@ function _cpp_call(ctx, f, args)
     end
     tested = _cpp_type_test(ctx, f, args)
     tested === nothing || return tested
+    if any(_cpp_is_nothing, args)
+        called = _cpp_nothing_call(ctx, f, args)
+        called === nothing || return called
+    end
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
@@ -2197,6 +2234,27 @@ function _cpp_call(ctx, f, args)
 end
 
 _cpp_argtypes(args) = Any[a isa _CppValue ? a.T : Core.Typeof(a) for a in args]
+
+# A call that passes `nothing` (`_cpp_is_nothing`) binds it to a formal of a
+# translated body: a recorded helper's or a provided source's, or a kernel's,
+# plan's or branch's own. A type test of it is decided before this
+# (`_cpp_type_test`), and `identity`, `typeof` and `eltype` read nothing
+# but its type. Any other operation would read a value that C++ has no
+# local for, as Julia's numerical methods have none for `nothing`, so it
+# refuses here rather than emit an empty operand. A `nothing` result lets
+# `_cpp_call` continue on its ordinary path.
+function _cpp_nothing_call(ctx, f, args)
+    f in (identity, typeof, eltype) && return nothing
+    f isa Union{_KernelSource,_KernelSourceOp,_KernelSplit,_KernelReduction,_KernelBranch,
+                PreparedKernel,_KernelPreparedChild,KernelSpec} && return nothing
+    external = _cpp_external_call(ctx, f, args)
+    external === nothing || return external
+    result = _cpp_source_call(ctx, f, args, Pair{Symbol,Any}[])
+    result === nothing || return result
+    _cpp_error(ctx, "`", f, "` of `nothing` (argument types ", _cpp_argtypes(args), ") is not translated: ",
+               "C++ holds no value for `nothing`; it translates as a recorded helper's argument, and ",
+               "its type tests (`isa`, `===`, `!==`, `==`, `isnothing`) are decided while translating")
+end
 
 # A call argument, held in a local of its own. An argument whose storage only
 # it holds passes that storage to a callee that `takes` it.

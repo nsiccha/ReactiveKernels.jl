@@ -66,6 +66,15 @@ written in the condition is decided; a local holding its result is a runtime
 `Bool`, and an `isa` whose answer depends on the value raises
 `CppEmissionError`.
 
+`nothing` has no C++ value (0.1.619 and later). A recorded helper's
+argument, keyword default or local that holds `nothing` binds no C++ local,
+and its tests `x isa Nothing`, `x === nothing`, `x !== nothing`,
+`x == nothing` and `isnothing(x)` are constants for a `nothing` and for a
+value alike. A helper `f(x; domain = nothing)` therefore emits, for each
+call, only the arm that call selects. Arithmetic on
+`nothing`, a tuple holding it, or any other read of its value raises
+`CppEmissionError`.
+
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
 `all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
 `view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)

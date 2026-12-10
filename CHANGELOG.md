@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.619
+
+`cpp_source` translates a recorded helper whose argument, keyword default or
+local holds `nothing`, as `f(x; d = nothing)` or `g(x, nothing)`: the
+`nothing` binds no C++ local, and `d isa Nothing`, `d === nothing`,
+`d !== nothing`, `d == nothing` and `isnothing(d)` are decided while
+translating, so each call emits only the arm it selects. Before, emission
+succeeded and bound the formal as `auto rk_d = ;`, which the C++ compiler
+rejected (snag `cpp-source-binds-ca8492fc`). Arithmetic on `nothing`, a tuple
+holding it and any other read of its value now raise `CppEmissionError`
+instead of emitting an empty operand.
+
 ## 0.1.618
 
 `cpp_source` translates `axes`: `axes(x, d)` of a vector or matrix is the
