@@ -33,7 +33,11 @@ BSD-3-Clause), which ReactiveKernels vendors unchanged. A source that
 transforms carries the header inline, after its license notice, so it
 compiles with no include path and no extra flag, for the [R and WebAssembly
 bindings](cpp-bindings.md) as well; keep the notice when distributing the
-source. The maintainer C exporter keeps it too. A source without a transform
+source. The inline header changes one function, as its notice says:
+pocketfft's fatal-error handler executes a trap instruction instead of
+printing to `stderr` and calling `abort()`, so a compiled source refers to
+neither, as `R CMD check` requires of a package (ReactiveKernels 0.1.619 and
+later). The maintainer C exporter keeps it too. A source without a transform
 is unchanged. A WebAssembly module links three more libraries of wasi-sdk
 with the [exporter](cpp-bindings.md)'s `--link-input`: `libc++.a` and
 `libc++abi.a` of the sysroot's `lib/wasm32-wasip1/noeh`, for pocketfft's
@@ -59,8 +63,8 @@ The checks are native Julia's with FFTA, in its order:
 NumPy's `irfft` would crop or pad a mismatched `X`; the JAX module raises the
 same errors as Julia instead. pocketfft allocates its plan and working
 storage itself. In the portable runtime it has no exceptions, so a failed
-allocation there ends the process instead of returning status 5, as with
-[Eigen](cpp-linear-algebra.md).
+allocation there ends the process with that trap, without a message, instead
+of returning status 5, as with [Eigen](cpp-linear-algebra.md).
 
 ## Complex numbers
 
