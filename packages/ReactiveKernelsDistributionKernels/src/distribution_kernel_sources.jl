@@ -1442,19 +1442,19 @@ end
 # NaN-free at the mu = 0 / mu = Inf edges; the support guard and the
 # `observed == 0` tail are LAZY branches, so nothing is evaluated on an
 # invalid side (CONTRIBUTING.md).
-@kernel _nb2_logkernel(observed::Int, mu::Float64, phi::Float64) = begin
+@kernel _nb2_logkernel(observed::Real, mu::Float64, phi::Float64) = begin
     log_mu::Float64 = mu >= 0 ? log(mu) : NaN
     mu::Float64 = exp(log_mu)
     # Guard the rising factorial and the probability terms in the supplied
     # mean coordinate. Each arm returns the scalar log density.
-    value::Float64 = if observed >= 0 && phi > 0 && !isnan(log_mu)
+    value::Float64 = if _integer_observation(observed) && observed >= 0 && phi > 0 && !isnan(log_mu)
         t = log_mu - log(phi)
         linear = t > 0 ? -phi * t : (observed == 0 ? 0.0 : observed * t)
         logrising(phi, observed) + (linear - (phi + observed) * rk_log1pexp(ifelse(t > 0, -t, t)))
     else
         -Inf
     end
-    value::Float64 = if observed >= 0 && phi > 0 && mu >= 0
+    value::Float64 = if _integer_observation(observed) && observed >= 0 && phi > 0 && mu >= 0
         logrising(phi, observed) + (-phi * log1p(mu / phi) -
             (observed == 0 ? 0.0 : observed * log1p(phi / mu)))
     else
@@ -1463,8 +1463,9 @@ end
 end
 const _nb2_logkernel_log_mu = extract(_nb2_logkernel; have=(:observed, :log_mu, :phi), want=:value)
 
-@kernel _count_lognormalizer(observed::Int) = begin
-    value::Float64 = observed > 0 ? -loggamma(observed + 1.0) : 0.0
+@kernel _count_lognormalizer(observed::Real) = begin
+    value::Float64 = _integer_observation(observed) && observed > 0 ?
+        -loggamma(observed + 1.0) : 0.0
 end
 
 const NEGATIVE_BINOMIAL2_KERNEL_SOURCE = raw"""
@@ -1477,15 +1478,21 @@ using ReactiveKernels: @additive_endpoints
 @additive_endpoints logpdf (logkernel, lognormalizer) (observed,) @kernel negative_binomial2(mu::Float64, phi::Float64) = begin
     log_mu::Float64 = mu >= 0 ? log(mu) : NaN
     mu::Float64 = exp(log_mu)
-    logpdf(observed::Int)::Float64 = begin
+    logpdf(observed::Real)::Float64 = begin
         lp::Float64 = _nb2_logkernel_log_mu(observed, log_mu, phi)
         lp::Float64 = _nb2_logkernel(observed, mu, phi)
         lp + _count_lognormalizer(observed)
     end
-    cdf(observed::Int)::Float64 = observed < 0 ? 0.0 :
-        first(beta_inc(phi, observed + 1.0, phi / (phi + mu)))
-    ccdf(observed::Int)::Float64 = observed < 0 ? 1.0 :
-        last(beta_inc(phi, observed + 1.0, phi / (phi + mu)))
+    # Endpoints share their observation port. Real CDF boundaries include
+    # every whole count through floor(observed), unlike density support.
+    cdf(observed::Real)::Float64 = observed >= 0 ?
+        (observed == Inf ? 1.0 :
+         first(beta_inc(phi, floor(observed) + 1.0, phi / (phi + mu)))) :
+        (isnan(observed) ? NaN : 0.0)
+    ccdf(observed::Real)::Float64 = observed >= 0 ?
+        (observed == Inf ? 0.0 :
+         last(beta_inc(phi, floor(observed) + 1.0, phi / (phi + mu)))) :
+        (isnan(observed) ? NaN : 1.0)
 
 end
 """
@@ -2231,6 +2238,10 @@ Negative binomial law of a count with mean `mu` and variance
 `Distributions.NegativeBinomial(phi, phi / (mu + phi))`.
 
 Named bindings: `log_mu`, the logarithm of the mean.
+
+Observations may be real numbers. The density is finite only on nonnegative
+whole counts; fractional, negative and nonfinite observations have log density
+`-Inf`. CDF endpoints include counts through `floor(observed)`.
 
 Endpoints: `logpdf(observed)`, `logkernel(observed)`, `lognormalizer(observed)`,
 `cdf(observed)`, `ccdf(observed)`. The log density is the sum of the log

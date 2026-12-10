@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.28
+
+- `negative_binomial2` accepts real observations. Nonnegative whole counts
+  have the same log density as integer observations; fractional, negative and
+  nonfinite observations return `-Inf`. This applies to both `mu` and `log_mu`
+  and to the sum of the split `logkernel` and `lognormalizer` endpoints, without
+  converting counts to integers. Its `cdf` and `ccdf` accept real boundaries,
+  including counts through `floor(observed)` and handling infinite boundaries.
+
 ## 0.1.27
 
 Requires ReactiveKernels 0.1.586.
