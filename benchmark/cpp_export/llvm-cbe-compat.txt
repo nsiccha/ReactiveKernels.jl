@@ -7,28 +7,33 @@ llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
 llvm-cbe-lowered-prototypes.patch, llvm-cbe-thread-locals.patch,
 llvm-cbe-int128.patch, llvm-cbe-warnings.patch,
 llvm-cbe-signed-vectors.patch, llvm-cbe-fp-constants.patch and
-llvm-cbe-print-order.patch, then llvm-cbe-phi-coalescing.patch, to a separate
-upstream checkout, rebuild its llvm-cbe executable, then run:
+llvm-cbe-print-order.patch, then llvm-cbe-phi-coalescing.patch, then
+llvm-cbe-vector-gep.patch, to a separate upstream checkout, rebuild its
+llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
 llvm-cbe-int-widths.patch (see llvm-cbe-int-widths.txt) may be applied as
 well; the patches after the compat patch apply in any order, each order gives
 the same source, and the script passes with and without it. The phi patch
 applies after the compat, freeze, aggregate-chain and warnings patches, before
-or after each of the others.
+or after each of the others. The vector-GEP patch applies to upstream alone
+and at every position after the phi patch; before it, the phi patch no longer
+applies (both change the declarations next to printGEPExpression in
+CBackend.h).
 The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
 cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll,
 cbe_warnings.ll, cbe_signed_vectors.ll, cbe_fp_constants.ll,
-cbe_phi_coalescing.ll and cbe_print_order.ll; it never rewrites emitted C.
+cbe_phi_coalescing.ll, cbe_print_order.ll and cbe_vector_gep.ll; it never
+rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
 intrinsics, the structs passed through pointers, the whole-vector selects,
 the thread-local and linkonce variables, the 128-bit integers (also with
 __LP64__ undefined), the forms that drew warnings, the signed vector
 operations (also built with an undefined-behaviour sanitizer), the
-floating-point constants, the phis and the calls through a pointer with
-LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG
+floating-point constants, the phis, the calls through a pointer and the
+getelementptrs over vectors with LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG
 names another Clang), and compiles the C of the warnings, signed vectors,
 floating-point constants and phis with -Wall -pedantic -Werror, and that of
 the calls through a pointer with -Wall -Werror. It checks that the
@@ -38,9 +43,10 @@ heap laid out differently. It
 compiles the 128-bit integers with that Clang for x86_64-w64-windows-gnu,
 x86_64-pc-windows-msvc and aarch64-linux-gnu, and checks that a compiler
 without them refuses the C with its #error. It also checks that a freeze, a
-llvm.experimental.cttz.elts, a bitcast of a vector of i1 or a llvm.is.fpclass
-that the exporter cannot lower reports its function and instruction in release
-builds, with a nonzero exit rather than a signal.
+llvm.experimental.cttz.elts, a bitcast of a vector of i1, a llvm.is.fpclass
+or a getelementptr over a scalable vector that the exporter cannot lower
+reports its function and instruction in release builds, with a nonzero exit
+rather than a signal.
 
 Fixes and demonstrated failures:
 - LLVM allocsize parameter indices are zero based; GNU/Clang C alloc_size
@@ -1254,6 +1260,65 @@ and Clang 22.1.2, glibc 2.43:
   same tree. The exporter it builds from upstream alone (SHA-256
   6c2a4da6...e7df) compiles without a warning, as do the fifteen-patch
   exporter and the one without int-widths (SHA-256 23b44296...a1ff).
+
+getelementptr over vectors (llvm-cbe-vector-gep.patch; it applies to upstream
+alone and at every position after the phi patch):
+- A getelementptr whose pointer or any index is a vector gives a vector of
+  pointers. Lane i is the scalar getelementptr of lane i of every vector
+  operand; a scalar operand stands for every lane, and a struct index is the
+  same constant in every lane.
+- opt -passes=default<O2>, export.py's step after Enzyme, SLP-vectorizes
+  pocketfft's real radix passes into getelementptr i8, <2 x ptr> %v,
+  <2 x i64> <i64 8, i64 16>: two addresses at different offsets of two
+  pointers. Upstream exported only a scalar pointer with one vector index.
+  For a vector of pointers it wrote the whole vector struct cast to a
+  pointer, (uint8_t*)v, which GCC 15.2 and Clang 21 refuse ("cannot convert
+  to a pointer type"); a vector index into an array or a struct after a
+  first index stopped the exporter ("unknown primitive type"); a scalable
+  vector was exported without a diagnostic.
+- The patch prints every getelementptr of vector type as the vector's
+  constructor of one scalar address per lane: printGEPExpression takes the
+  lane, and writes a constant vector operand as the constant in that lane and
+  any other as v.vector[i], with the cast to the index's signed type a scalar
+  index has. A getelementptr of a scalable vector is refused with its
+  function and instruction. A getelementptr constant expression of vector
+  type stays refused, as upstream refuses every vector constant expression
+  ("Unsupported constant type").
+
+2026-12-10 vector-getelementptr evidence on x86_64 Linux, GCC 15.2, Clang
+21.1.8 and Clang 22.1.2:
+- check_cbe_compat.sh: cbe_vector_gep.ll forms the addresses of eleven
+  functions (pocketfft's form, loads through its lanes only, a scalar or a
+  vector run-time index for a vector of pointers, four indices for one
+  pointer, constant and run-time indices of i32 and i16 with negative
+  values, struct fields after a first index of zero and of one with a
+  constant vector field index, a vector index into an array, a constant
+  vector of two globals, and no index). Its driver prints each address as an
+  offset from its base and checks it; the C must print what LLVM's own code
+  prints in all six builds. cbe_unsupported_gep_scalable.ll must be
+  refused. With all sixteen patches the script prints 145 PASS lines
+  (exporter SHA-256 af0aedc5...6729), also without int-widths
+  (76060655...a5f7); every other line is the fifteen-patch gate's.
+- Control: the fifteen-patch exporter (SHA-256 cc7e9508...942e) passes
+  every earlier section (139 PASS lines) and stops on struct_fields with
+  "unknown primitive type". Without struct_fields and array_lanes its C
+  draws twelve "cannot convert to a pointer type" errors from GCC in seven
+  functions; for the scalable module it exits 0.
+- The exporter built from upstream with this patch alone (SHA-256
+  8fcbc6ac...6322) and the sixteen-patch one compile without a warning.
+  Applying it last, or after the phi patch and before the other ten, gives
+  the same tree.
+- pocketfft through export.py (clang/opt 21.1.8, the Enzyme plugin of
+  libEnzyme 49e1ca7a): the primal unit (fft_convolution, fft_real's power,
+  fft_loss), the Float32 unit and the gradient unit (fft_real's power and
+  fft_loss with gradient = :x) of snag cpp-fft-cbe-long-312f9ae7's
+  reproduction, whose source divides the twiddle angle in double. The
+  fifteen-patch exporter's primal C draws 16 errors from GCC and from
+  Clang 21; with the patch the C of all three units compiles with both
+  (-std=gnu17 -O2), with warnings only at the calls of the C++ runtime
+  functions they still declare (_Znwm, _ZdlPvm, _ZdlPv,
+  _ZNSt13runtime_errorC1EPKc, _ZSt20__throw_length_errorPKc; todo
+  2026-12-10T06-09-01-067-0aiokqj, gap 2).
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.

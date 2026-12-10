@@ -268,6 +268,16 @@ regeneration as differing. `llvm-cbe-print-order.patch` prints each in the
 order in which the functions first use it, so the C depends only on the
 module. It moves lines and changes nothing else.
 
+A `getelementptr` whose pointer or an index is a vector gives a vector of
+pointers, each lane the address of that lane of the operands. `opt
+-passes=default<O2>` makes such addresses where it forms two loads together,
+as in pocketfft's real radix passes, so every source that transforms has them.
+Upstream llvm-cbe exported only a scalar pointer with one vector index, and
+wrote a vector of pointers as a cast of the whole vector, which no C compiler
+accepts (`cannot convert to a pointer type`). `llvm-cbe-vector-gep.patch`
+writes each lane as the scalar address of that lane of every vector operand,
+struct fields and array indices included, and refuses a scalable vector.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
@@ -277,7 +287,8 @@ For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch`,
 `llvm-cbe-fp-constants.patch` and `llvm-cbe-print-order.patch` in any order,
 then `llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
-aggregate-chain and warnings patches, and rebuild. The reduced
+aggregate-chain and warnings patches, then `llvm-cbe-vector-gep.patch`, and
+rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
@@ -288,7 +299,8 @@ vectors of `i8` to `i64`, also under an undefined-behaviour sanitizer, and
 the floating-point constants, negative zero included, bit for bit,
 against LLVM's own code, and the stack frame of a chain. It checks that
 declarations come in the order the functions first use them, and that a
-module gives the same C in every run. It compiles the
+module gives the same C in every run, and that a `getelementptr` over vectors
+of pointers or with vector indices gives the addresses LLVM's own code gives. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
 compiles without a warning under `-Wall -pedantic` on the host compilers and

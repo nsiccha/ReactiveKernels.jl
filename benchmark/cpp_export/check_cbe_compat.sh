@@ -359,6 +359,43 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, output equals the LLVM reference\n' "$name"
   done
 done
+# getelementptr over vectors of pointers and vector indices. The generated C
+# must build and print what LLVM's own code for the module prints; a GEP over
+# a scalable vector must be diagnosed, not exported.
+"$cbe" "$source_root/cbe_vector_gep.ll" -o "$output/vector-gep.c"
+"$reference_clang" -O2 -c "$source_root/cbe_vector_gep.ll" \
+  -o "$output/vector-gep-reference.o" > "$output/vector-gep-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_vector_gep_driver.c" \
+  "$output/vector-gep-reference.o" -o "$output/vector-gep-reference" \
+  >> "$output/vector-gep-reference-build.log" 2>&1
+"$output/vector-gep-reference" > "$output/vector-gep-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-vector-gep"
+    "$cc" "-std=$standard" -O2 -Werror=attributes "$output/vector-gep.c" \
+      "$source_root/cbe_vector_gep_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/vector-gep-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+done
+python3 - "$cbe" "$source_root/cbe_unsupported_gep_scalable.ll" "$output" <<'PYCODE'
+from pathlib import Path
+import subprocess
+import sys
+cbe, module, output = sys.argv[1:]
+stem = Path(module).stem
+result = subprocess.run([cbe, module, "-o", str(Path(output) / (stem + ".c"))],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+(Path(output) / (stem + ".log")).write_bytes(result.stdout)
+assert result.returncode > 0, (module, result.returncode, result.stdout.decode())
+for detail in (b"a getelementptr of a scalable vector is not supported",
+               b"in function unsupported_gep_scalable"):
+    assert detail in result.stdout, (module, result.stdout.decode())
+print("%s: diagnosed export failure (exit %d)" % (stem, result.returncode))
+PYCODE
 # Thread-local variables and linkonce_odr variables. Each thread-local
 # variable must be defined once in the generated C, which GCC 15.2 in C23 mode
 # needs, and accesses through llvm.threadlocal.address must reach the calling
