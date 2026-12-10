@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.620
+
+A `cpp_source` or `cpp_entry` source that transforms (`rfft`, `irfft`, `fft`,
+…) no longer refers to `stderr`, `fprintf` or `abort`, which `R CMD check`'s
+`checking compiled code` refuses in a package. The inlined pocketfft header's
+fatal-error handler, which the portable runtime compiles
+(`POCKETFFT_NO_EXCEPTIONS`), executes a trap instruction (`__builtin_trap`)
+where pocketfft's own printed to `stderr` and called `abort()`. A failed
+allocation inside pocketfft still ends the process, now without a message;
+results are unchanged. Before, every such object referred to all three
+symbols, with or without `-fno-exceptions`, on Linux, macOS and Windows (snag
+`vendored-src-rk-19820afd`). The third-party notice says the header follows
+with this one change; `src/pocketfft/` still vendors it unchanged.
+
 ## 0.1.619
 
 `cpp_source` translates a recorded helper whose argument, keyword default or

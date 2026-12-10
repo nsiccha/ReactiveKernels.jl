@@ -172,6 +172,13 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         @test count("rk_cpp::fft_r2c(", source) == 2 && count("rk_cpp::fft_c2r(", source) == 1
         default = cpp_source(fft_convolution; want = :out, runtime = :exceptions)
         @test occursin("pocketfft_r<T>", default) && !occursin("#define POCKETFFT_NO_EXCEPTIONS", default)
+        # pocketfft's fatal-error handler traps where pocketfft's own prints to
+        # stderr and aborts, which R's `checking compiled code` refuses in a
+        # package (snag vendored-src-rk-19820afd); the notice says so.
+        for text in (source, default)
+            @test count("__builtin_trap();", text) == 1 && occursin("follows with one change", text)
+            @test !occursin("std::abort", text) && !occursin("stderr, \"pocketfft", text)
+        end
         for runtime in (:exceptions, :portable)
             direct = cpp_source(fft_direct; want = :out, runtime)
             @test !occursin("pocketfft", direct) && !occursin("<complex>", direct)
@@ -205,6 +212,23 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         libraries[runtime] = Libdl.dlopen(library)
     end
     portable, default = libraries[:portable], libraries[:exceptions]
+
+    # Neither library refers to a C symbol R's `checking compiled code`
+    # flags in a package: pocketfft's own fatal-error handler referred to
+    # `stderr`, `fprintf` and `abort` (snag vendored-src-rk-19820afd).
+    @testset "symbols R CMD check refuses" begin
+        nm = Sys.which("nm")
+        if nm === nothing
+            @test_skip "nm is needed to list the libraries' undefined symbols"
+        else
+            flagged = r"^_?(abort|exit|_exit|printf|__printf_chk|fprintf|__fprintf_chk|puts|putchar|sprintf|__sprintf_chk|vprintf|vsprintf|stderr|stdout|__stderrp|__stdoutp|rand|srand)$"
+            for runtime in (:portable, :exceptions)
+                library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
+                names = [first(split(last(split(line)), '@')) for line in readlines(`$nm -u $library`) if !isempty(strip(line))]
+                @test !isempty(names) && filter(name -> occursin(flagged, name), names) == String[]
+            end
+        end
+    end
     scalar(spec, want) = native(spec, want, signal(2), signal(2)) isa Number
     # The portable entry and the default runtime's entry of one WANT agree
     # with the native kernel.

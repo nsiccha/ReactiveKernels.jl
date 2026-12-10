@@ -2,7 +2,9 @@
 # runtimes, through pocketfft (https://github.com/mreineck/pocketfft, the
 # header-only C++ branch), which `src/pocketfft/` vendors unchanged. A source
 # that transforms carries the header inline, behind its license notice, so it
-# compiles with no include path; a source that does not is unchanged.
+# compiles with no include path; a source that does not is unchanged. The
+# inline header differs from the vendored one in one function, its fatal-error
+# handler (`_cpp_pocketfft_header`).
 #
 # The AbstractFFTs extension translates `rfft(x)`, `irfft(X, d)`,
 # `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of a vector of Float64 or
@@ -22,6 +24,17 @@
 # as Eigen's does (`cpp_linalg.jl`). The multi-dimensional `dims` arguments,
 # real-to-real transforms and plans (`plan_rfft`) are not translated.
 #
+# pocketfft's own handler prints the error to `stderr` and calls `abort()`. R's
+# `checking compiled code` refuses a package whose object refers to either,
+# and with `POCKETFFT_NO_EXCEPTIONS` every source that transforms did, on
+# Linux, macOS and Windows alike, whether or not it was compiled with
+# exceptions (snag vendored-src-rk-19820afd). The emitted handler executes a
+# trap instruction instead (`__builtin_trap`; `std::terminate` on a compiler
+# without it), which ends the process as `abort()` did, without a message and
+# without a reference to any library symbol. RK refuses the zero length
+# pocketfft would, and a length past its size search's limit cannot be held in
+# memory, so only a failed allocation reaches the handler.
+#
 # A gradient through a transform is static Enzyme's ordinary reverse over
 # pocketfft, as for any primal; Enzyme stops on two of pocketfft's memory
 # operations today (`benchmark/cpp_fft_enzyme/`, Enzyme snag
@@ -33,6 +46,35 @@ const _POCKETFFT_HEADER = read(_POCKETFFT_HEADER_PATH, String)
 # The upstream commit `src/pocketfft/pocketfft_hdronly.h` is.
 const _POCKETFFT_COMMIT = "2b80f5e8f323e5c5f5aa8f4f579265d9c364728d"
 
+# pocketfft's fatal-error handler under `POCKETFFT_NO_EXCEPTIONS`, as the
+# vendored header defines it, and the one emitted in its place (above).
+const _POCKETFFT_FATAL_ERROR = raw"""
+  [[noreturn]] inline void handle_fatal_error(const std::exception & e)
+    {
+    std::fprintf(stderr, "pocketfft: %s\n", e.what());
+    std::abort();
+    }
+"""
+const _CPP_POCKETFFT_FATAL_ERROR = raw"""
+  // ReactiveKernels: a trap, where pocketfft prints to stderr and calls abort().
+  [[noreturn]] inline void handle_fatal_error(const std::exception &)
+    {
+#if defined(__GNUC__) || defined(__clang__)
+    __builtin_trap();
+#else
+    std::terminate();
+#endif
+    }
+"""
+
+# The header as emitted: the vendored one with the handler replaced.
+function _cpp_pocketfft_header()
+    count(_POCKETFFT_FATAL_ERROR, _POCKETFFT_HEADER) == 1 ||
+        error("the vendored pocketfft header no longer defines handle_fatal_error as ",
+              "_POCKETFFT_FATAL_ERROR quotes it")
+    replace(_POCKETFFT_HEADER, _POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR)
+end
+
 # Retained by the maintainer C exporter as well as in emitted C++: the
 # header's own copyright and license text, read from its leading comment.
 function _cpp_fft_notice()
@@ -40,7 +82,10 @@ function _cpp_fft_notice()
     license === nothing && error("the vendored pocketfft header lost its leading license comment")
     "/* RK_CPP_THIRD_PARTY_NOTICE\nThe Fourier transforms of this source are pocketfft's " *
     "(https://github.com/mreineck/pocketfft,\nbranch cpp, commit $(_POCKETFFT_COMMIT)), " *
-    "whose header pocketfft_hdronly.h\nfollows unchanged.\n\n" * license.captures[1] * "*/\n"
+    "whose header pocketfft_hdronly.h\nfollows with one change: its handle_fatal_error, " *
+    "which pocketfft built without\nexceptions calls on a failure, executes a trap " *
+    "instruction instead of printing to\nstderr and calling abort().\n\n" *
+    license.captures[1] * "*/\n"
 end
 
 # The runtime with exceptions lets pocketfft throw; the portable one has none.
@@ -49,7 +94,7 @@ _cpp_fft_runtime(portable::Bool) = "#ifndef REACTIVEKERNELS_CPP_FFT_HPP\n#define
     "#ifndef POCKETFFT_NO_MULTITHREADING\n#define POCKETFFT_NO_MULTITHREADING\n#endif\n" *
     "#ifndef POCKETFFT_NO_VECTORS\n#define POCKETFFT_NO_VECTORS\n#endif\n" *
     (portable ? "#ifndef POCKETFFT_NO_EXCEPTIONS\n#define POCKETFFT_NO_EXCEPTIONS\n#endif\n" : "") *
-    _POCKETFFT_HEADER * "\n" * raw"""
+    _cpp_pocketfft_header() * "\n" * raw"""
 namespace rk_cpp {
 // Each transform takes a length n >= 1, which the caller checks, and writes
 // storage of its own. `fft_r2c` writes the n / 2 + 1 nonnegative frequencies
