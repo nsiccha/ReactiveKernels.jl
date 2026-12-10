@@ -16,7 +16,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.640
+## 0.1.646
 
 - Portable C++ inputs can contain nested numerical vectors, matrices and
   records, including ragged and empty arrays. Their C descriptors carry
@@ -30,6 +30,81 @@ are recorded in the git history only.
 - Generated R and JavaScript bindings pack recursive input descriptors. R
   uses lists for nested arrays; JavaScript uses arrays of elements and
   refreshes memory views after allocations that can grow Wasm memory.
+
+## 0.1.645
+
+- JAX source batches independent copies from a dense matrix row or column
+  into a fresh vector, including a temporary allocated inside an outer
+  loop and consumed after the copy. Bounds checks and empty-loop behavior
+  are preserved; unproven ownership keeps the sequential lowering.
+
+## 0.1.644
+
+Portable C++ plates, broadcasts and comprehensions can return nested arrays
+and records containing arrays. Each cell retains its result's storage,
+including interior views, and releases its other temporary arrays. Nested
+kernel calls can pack multiple outputs. `stack` combines equally sized
+vectors into matrix rows or columns, with runtime dimensions and extents.
+Shared plate inputs can be matrices. Vector indexing and scalar indexed
+writes accept trailing singleton axes, including `x[:, j]` when `j == 1`.
+Portable `vec` of a dense matrix shares its column-major storage and write
+permission, while `copy` remains independent.
+Portable numerical-vector `cumsum` preserves Julia's pairwise floating-point
+accumulation, integer widening and wrapping, and runtime `dims` behavior.
+
+Nested array elements preserve aliases and are read-only when extracted.
+Replacing an element containing arrays is refused until mutation escapes
+can retain their storage; array-valued scan outputs remain unsupported.
+
+**Breaking:** the exception runtime now refuses nested arrays because copying
+its `std::vector` elements loses Julia's aliases. Use the portable runtime
+for the supported nested results described above.
+
+## 0.1.643
+
+- JAX and both C++ runtimes translate `only(x)` of a numerical array through
+  shared checked Julia source. Empty and multiple-element inputs keep Base's
+  cardinality errors; an inactive call neither checks nor reads. Views and
+  padded JAX rows use their logical lengths. Ordinary reverse AD follows the
+  checked read; source is independent of data lengths.
+
+## 0.1.642
+
+Preparing a native Enzyme derivative that runs a reverse pass, in a process
+with more than one thread, asks Enzyme for dogfood repair
+`concurrent_gc_safepoints`. Threads in the interactive pool count. This covers
+`prepare_ad` gradients, pullbacks and second-order operators, and the samplers
+that prepare through it. Without the repair, such a gradient can use memory the
+garbage collector freed while another thread allocates. On Julia 1.10 the
+process crashes; on Julia 1.12 the gradient can be wrong with no error
+(`reactivekernels-use` §7ao). Registered Enzyme still carries the defect: the
+Enzyme-only reproducer of EnzymeAD/Enzyme.jl#4054 aborted with GC corruption
+on 0.13.221 with Julia 1.10.12 and two threads, in 4 and 8 seconds.
+
+Where Enzyme reports its dogfood repairs (dogfood from `a68104d`, which carries
+this one since `72d5d25`), the check is silent. Registered Enzyme cannot report
+its repairs: it gets one warning per process naming the repair, and the
+gradient proceeds as before. The warning says to take gradients in a one-thread
+process, or to move Enzyme to the dogfood tip. One-thread processes and
+forward-mode operators are not checked. Values and gradients are unchanged.
+
+## 0.1.641
+
+- Endpoint calls sharing a caller port now reconcile overlapping argument
+  types by their intersection. In particular, conditional Poisson/NB2
+  log densities accept the shared `Real`/`Int` observation contract,
+  including explicit integer inputs and plate cells. Disjoint endpoint
+  argument types still fail at authoring; selected-call checks and lazy
+  evaluation are preserved.
+
+## 0.1.640
+
+- `cpp_source` translates `LogExpFunctions.logistic`, `logit` and `logsubexp`
+  for `Float32` and `Float64`, including mixed floating-point operands for
+  `logsubexp`. Both C++ runtimes preserve the library's tail formulas,
+  nonfinite values and domain errors. Ordinary static Enzyme reverse
+  differentiates the emitted primal. Base `atanh` is translated with its
+  domain checks as required by LogExpFunctions 1.x's `logit`.
 
 ## 0.1.639
 

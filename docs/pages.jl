@@ -31,6 +31,7 @@ const SITE_PAGES = [
         "Random draws" => "random.md",
         "JAX source" => "jax.md",
         "JAX helpers and submodels" => "jax-helpers.md",
+        "JAX array operations and loops" => "jax-array-loops.md",
         "JAX host preparation" => "jax-host.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",

@@ -150,8 +150,7 @@ end
     for runtime in (:exceptions, :portable)
         names = (SCALAR..., :cs_scale, :cs_log_exp32, VECTOR..., :cs_log_sum32)
         sources = String[emit(name, runtime) for name in names]
-        # The literal compositions, as controls. (C++ has no `logistic`, so
-        # the literal `log1p(-logistic(u))` is not emitted at all.)
+        # Literal exponential compositions as overflow/underflow controls.
         for name in (:cs_log_exp, :cs_log_sum)
             push!(sources, emit(name, runtime; simplify = false, symbol = literal_name(name)))
         end

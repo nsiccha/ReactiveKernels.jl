@@ -851,9 +851,15 @@ function _cpp_assign!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
         array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+        # A newly allocated element could escape through this store from an
+        # inner loop or callee. Until those mutation roots are tracked, do
+        # not emit a store whose element would be freed at that scope's end.
+        _cpp_element_needs_alias(eltype(array.T)) && _cpp_error(ctx,
+            "replacing an array element that contains arrays needs storage-escape tracking; not translated yet")
         _cpp_wrapper_write!(ctx, array)
-        if array.T <: AbstractMatrix
+        if array.T <: AbstractMatrix || array.T <: AbstractVector && length(lhs.args) > 2
             array, indices = _cpp_matrix_indices(ctx, array, lhs.args[2:end])
+            indices = _cpp_scalar_indices(ctx, array, indices)
             value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
             _cpp_store!(ctx, array.code, join((_cpp_index(ctx, i) for i in indices), ", "), value.code)
             return value
@@ -1521,7 +1527,8 @@ function _cpp_expr(ctx, ex)
             push!(kw, key => value)
         end
         start = length(ctx.lines)
-        result = _cpp_dims_reduction(ctx, f, args, kw)
+        result = f === stack ? _cpp_stack(ctx, args, kw) :
+            f === cumsum ? _cpp_cumsum(ctx, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         if result !== nothing
             # `dims` is read while translating, so its local may stay unread.
             _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
@@ -1619,6 +1626,8 @@ function _cpp_expr(ctx, ex)
         array = _cpp_value(ctx, head)
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
+        array.T <: AbstractVector && length(ex.args) > 2 &&
+            return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         length(ex.args) == 2 || _cpp_error(ctx, "only vector indexing is translated yet")
         if array.T <: Union{Tuple,NamedTuple}
             child = _cpp_subcontext(ctx)
@@ -1754,9 +1763,9 @@ end
 # translation.
 function _cpp_vector_of(ctx, values, T)
     values = Any[x.T === T ? x : _cpp_value(ctx, _cpp_call(ctx, T, Any[x])) for x in values]
-    _cpp_array_element(ctx, T)
+    type = _cpp_array_element(ctx, T)
     elements = join((x.code for x in values), ", ")
-    code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$(_cpp_type(T))>(rk_context, {" * elements * "})" :
+    code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$type>(rk_context, {" * elements * "})" :
         "std::vector<" * _cpp_type(T) * ">{" * elements * "}"
     return _CppValue(code, Vector{T}, true)
 end
@@ -2049,6 +2058,9 @@ function _cpp_call(ctx, f, args)
     f isa _TypeOperation && return _cpp_call(ctx, _type_operation_type(f), args)
     f === _native_mul && return _cpp_call(ctx, *, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
+    f === _kernel_tuple_pack && return _cpp_tuple(_cpp_value.(Ref(ctx), args))
+    f === stack && return _cpp_stack(ctx, args, Pair{Symbol,Any}[])
+    f === cumsum && return _cpp_cumsum(ctx, args, Pair{Symbol,Any}[])
     (f === _native_vcat || f === vcat) && return _cpp_vcat(ctx, args)
     f === Base.add_sum && return _cpp_call(ctx, +, args)
     f === Base.mul_prod && return _cpp_call(ctx, *, args)
@@ -2142,7 +2154,7 @@ function _cpp_call(ctx, f, args)
         # checks. Integer inputs retain their precision through the unary form.
         rounded = _cpp_call(ctx, f, Any[value])
         return _cpp_call(ctx, T, Any[rounded])
-    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, abs, floor, ceil, isfinite, isnan, isinf)
+    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
         name = f === abs ? "abs" : name
@@ -2151,7 +2163,7 @@ function _cpp_call(ctx, f, args)
         f in (floor, ceil) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
-        prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
+        prefix = f in (log, log1p, sqrt, sin, cos, tan, atanh) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
     elseif f === LogExpFunctions.log1mexp
         return _cpp_log1mexp(ctx, args)
@@ -2221,6 +2233,7 @@ function _cpp_call(ctx, f, args)
     elseif f === sum || f === prod
         a = _cpp_value(ctx, only(args))
         T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
+        _cpp_has_array(T) && _cpp_error(ctx, f, " with an array-valued result is not translated yet")
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)
     elseif (f === all || f === any) && length(args) == 1
         return _cpp_all_any(ctx, f, only(args))
@@ -2247,6 +2260,7 @@ function _cpp_call(ctx, f, args)
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
+        a.T <: AbstractVector && length(args) > 2 && return _cpp_matrix_at(ctx, a, args[2:end])
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
         length(args) == 2 && _cpp_is_gather_index(index) && return _cpp_gather(ctx, a, index)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
@@ -3069,6 +3083,10 @@ template<class T> auto tan(T x) {
   if (std::isinf(x)) throw std::domain_error("RK tan domain");
   return std::tan(x);
 }
+template<class T> auto atanh(T x) {
+  if (x < -1.0 || x > 1.0) throw std::domain_error("RK atanh domain");
+  return std::atanh(x);
+}
 // Whether the integer x is a value of the integer type T, compared by value
 // whatever the signedness of either type.
 template<class T, class U> bool integer_fits(U x) {
@@ -3307,6 +3325,7 @@ include("cpp_complex.jl")
 include("cpp_fft.jl")
 include("cpp_errors.jl")
 include("cpp_arrays.jl")
+include("cpp_cumulative.jl")
 include("cpp_abi.jl")
 include("cpp_math.jl")
 include("cpp_ode.jl")

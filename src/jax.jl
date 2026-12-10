@@ -7505,6 +7505,11 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(firstindex), args::Vector
     _jax_literal(1)
 end
 _jax_function_call(ctx::_JaxContext, ::typeof(identity), args::Vector{_PyVal}) = only(args)
+function _jax_function_call(ctx::_JaxContext, ::typeof(only), args::Vector{_PyVal})
+    length(args) == 1 && _jax_is_array(only(args).T) ||
+        return _jax_traceable_or_lowered(ctx, only, args)
+    _jax_traceable_call(ctx, _only_indexed, args)
+end
 # `rem(x, y, mode)`: the remainder of the division rounded by `mode`.
 function _jax_function_call(ctx::_JaxContext, ::typeof(rem), args::Vector{_PyVal})
     length(args) == 2 && return _jax_result(rem, args, "jnp.fmod(" * _jax_args(args) * ")")
@@ -9547,11 +9552,13 @@ mutable struct _JaxFrame
     ambiguous::Set{Symbol}
     lets::Int
     private_arrays::Set{Symbol}
+    fresh_arrays::Dict{Symbol,Any}
     matrix_reshape_sources::Dict{Symbol,Symbol}
 end
 _JaxFrame(scope, names, function_body, source, locals) =
     _JaxFrame(scope, names, function_body, source, locals, Set{Symbol}(),
-              Dict{Symbol,_PyVal}(), Set{Symbol}(), 0, Set{Symbol}(), Dict{Symbol,Symbol}())
+              Dict{Symbol,_PyVal}(), Set{Symbol}(), 0, Set{Symbol}(),
+              Dict{Symbol,Any}(), Dict{Symbol,Symbol}())
 _jax_frame() = (frames = _jax_frames(); isempty(frames) ? nothing : last(frames))
 # A function body's argument rebound by name: Julia's writes until here
 # reached the caller's array, and later ones reach the new value.

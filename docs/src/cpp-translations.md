@@ -1,18 +1,20 @@
 # C++ translations
 
-This continues [C++ source](cpp.md) with Base, LinearAlgebra and
-LogExpFunctions calls and local bindings. Supported types retain Julia's
-semantics in both runtimes.
+These translations preserve Julia semantics in both runtimes
+([C++ source](cpp.md)).
 
 ## LogExpFunctions
 
-`LogExpFunctions.log1pexp` and `logaddexp` of floats emit the library's
-piecewise forms with its thresholds as lazy choices, so only the selected
-form runs and is differentiated. `logaddexp`
-follows the library's maintained `dogfood` branch: a finite tie keeps the
-difference of its operands, so differentiating the emitted code gives
-(1/2, 1/2) there. Registered LogExpFunctions releases through 1.0.6 compute the
-same values but give (1, 0) at a tie natively.
+Float `log1pexp`/`logaddexp` retain library thresholds and lazy evaluation and
+differentiation. `logaddexp` follows `dogfood`: finite ties retain the operand
+difference, giving derivatives (1/2, 1/2). Registered releases through 1.0.6
+give identical values but native tie derivatives (1, 0).
+
+`logistic`, `logit` and `logsubexp` support Float32/Float64 (0.1.640+),
+preserving library formulas, rounded tails and domains, with ordinary reverse.
+`logit` follows loaded 0.3/1.x formulas; Base `atanh` keeps domain checks.
+`logsubexp(x,y) = log(abs(exp(x)-exp(y)))` promotes mixed floats: either order
+works. Finite/negative-infinite ties give `-Inf`; positive-infinite ties give `NaN`.
 
 ## Stable rewrites
 
@@ -146,6 +148,8 @@ it, such as the new value of a rebound local or an alias of its previous
 one. Peak storage then follows the arrays one iteration keeps live, not the
 iteration count. Each iteration still allocates its new arrays, and a loop
 whose code allocates nothing gets no mark.
+
+[Nested results](cpp-arrays.md#nested-results-and-stacking) retain storage.
 
 The portable runtime also hands over storage that only one name holds at that
 name's last read (0.1.543 and later), where a copy would be the only other

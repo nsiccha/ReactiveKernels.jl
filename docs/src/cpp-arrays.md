@@ -14,6 +14,12 @@ unchanged. Every index is checked before anything is read: an integer index
 must lie in its axis even when the kept axis is empty, and an empty range may
 lie anywhere, so `v[5:4]` is empty and `v[0:1]` is a `BoundsError` (status 3).
 
+Trailing axes have extent one, as in Julia: `v[:, j]` copies the vector when
+`j == 1`, and `v[i, j]` reads its `i`th element. A later scalar index other
+than one is a bounds error, including when a kept axis is empty. `begin` and
+`end` refer to their own index's axis; a single linear index uses the whole
+array's length. Scalar indexed writes use the same trailing-axis checks.
+
 A comprehension `[f(x) for x in xs]`, or the typed `T[f(x) for x in xs]`,
 gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
@@ -110,3 +116,37 @@ A plate runs over its vectors and, as Julia's broadcast does, over a tuple of
 numbers of one type (0.1.573 and later): its cells read the tuple's elements in
 order, lengths broadcast as a vector's do, and the result is a fresh vector. A
 tuple of numbers of different types raises `CppEmissionError`.
+
+## Nested results and stacking
+
+In the portable runtime, plates, broadcasts and comprehensions can produce
+vectors and records containing vectors or matrices. Their storage retains
+each element's arrays, including a view into an array, while freeing that
+iteration's other temporary arrays. Every cell still runs in a runtime loop.
+A matrix passed with `Ref` is shared by the cells of a plate.
+
+`stack(rows)` and `stack(rows; dims=2)` place a vector of equally sized
+vectors into a matrix's columns; `stack(rows; dims=1)` places them in its
+rows. `dims` and all extents are runtime inputs. Empty inner vectors are
+valid. An empty outer collection, unequal inner lengths, or a dimension
+other than 1 or 2 returns status 1, corresponding to Julia's error.
+
+Portable `vec(A)` of a dense matrix reads the same storage in column order,
+including an empty matrix. It shares the matrix's write permission: writes
+to an owned matrix through either shape affect the other; borrowed inputs
+remain read-only. `copy(vec(A))` has independent storage.
+
+Portable numerical-vector `cumsum` uses Julia's pairwise floating-point
+accumulation and integer widening and wrapping. Empty inputs work.
+Runtime `dims=1` accumulates, larger dimensions copy converted elements,
+and dimensions below 1 return status 1.
+
+Nested array elements preserve aliases to their storage. Reading an element
+currently yields a read-only view: writing through it raises
+`CppEmissionError`, as writing through another borrowed view does. The
+replacement of an element containing arrays also raises `CppEmissionError`:
+retaining allocations that escape through arbitrary indexed writes is not
+implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
+would copy arrays and lose those aliases. Array-valued scan outputs,
+array-valued `sum`/`prod` results and arrays of rank greater than two remain
+unsupported.

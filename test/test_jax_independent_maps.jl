@@ -320,4 +320,150 @@ end
         @test_throws "negative copy offset" rk_jax_evaluate(checked, :kernel, (1., -1, [1.]))
     end
 end
+
+@traceable function consumed_row(a, x, row)
+    out = zeros(size(x, 2))
+    for i in 1:size(x, 2)
+        out[i] = x[row, i]
+    end
+    sum(abs2, out .* a)
+end
+
+@traceable function consumed_column(a, x, column)
+    out = zeros(size(x, 1))
+    for i in 1:size(x, 1)
+        out[i] = x[i, column]
+    end
+    sum(abs2, out .* a)
+end
+
+@traceable function first_row(a, x)
+    out = zeros(size(x, 2))
+    if size(x, 1) >= 1
+        for i in 1:size(x, 2)
+            out[i] = x[1, i]
+        end
+    end
+    sum(abs2, out .* a)
+end
+
+# The sampler builds each vector inside a chain loop and consumes it before
+# the next chain. Only that inner, independent copy should disappear.
+@traceable function consumed_rows(a, x)
+    total = 0.0
+    for row in 1:size(x, 1)
+        out = zeros(size(x, 2))
+        for i in 1:size(x, 2)
+            out[i] = x[row, i]
+        end
+        total += sum(abs2, out .* a)
+    end
+    total
+end
+
+@traceable function aliased_row(a, n)
+    out = fill(a, n)
+    source = reshape(out, 1, n)
+    for i in 1:n
+        out[i] = source[1, i]
+    end
+    sum(out)
+end
+
+@kernel function row_energy(a::Float64, x::Matrix{Float64}, row::Int)
+    total = consumed_row(a, x, row)
+    return total
+end
+@kernel function column_energy(a::Float64, x::Matrix{Float64}, row::Int)
+    total = consumed_column(a, x, row)
+    return total
+end
+@kernel function rows_energy(a::Float64, x::Matrix{Float64})
+    total = consumed_rows(a, x)
+    return total
+end
+@kernel function skipped_row(a::Float64, x::Matrix{Float64}, row::Int)
+    total = a > 0 ? consumed_row(a, x, row) : a
+    return total
+end
+@kernel function aliased_row_sum(a::Float64, x::Vector{Float64})
+    total = aliased_row(a, length(x))
+    return total
+end
+@kernel function first_row_energy(a::Float64, x::Matrix{Float64})
+    total = first_row(a, x)
+    return total
+end
+@kernel function ragged_matrix_energy(a::Float64, matrices::Vector{Matrix{Float64}})
+    values = plate(matrices) do x
+        first_row(a, x)
+    end
+    total = sum(values)
+    return total
+end
+
+@testset "Matrix rows and columns copied into fresh consumed vectors" begin
+    have = (:a, :x, :row)
+    row = jax_source(row_energy; have, want=:total)
+    column = jax_source(column_energy; have, want=:total)
+    rows = jax_source(rows_energy; have=(:a, :x), want=:total)
+    skipped = jax_source(skipped_row; have, want=:total)
+    alias = jax_source(aliased_row_sum; have=(:a, :x), want=:total)
+    guarded = jax_source(first_row_energy; have=(:a, :x), want=:total)
+    ragged = jax_source(ragged_matrix_energy; have=(:a, :matrices), want=:total, data=(:matrices,))
+    for src in (row, column)
+        @test occursin("BoundsError: copy source index", string(src))
+        @test !occursin("jax.lax.fori_loop(", string(src))
+    end
+    @test count("jax.lax.fori_loop(", string(rows)) == 1
+    @test occursin("jax.lax.fori_loop(", string(alias))
+    @test !occursin("BoundsError: copy source index", string(alias))
+    @test !occursin("jax.lax.fori_loop(", string(guarded))
+    @test !occursin("BoundsError: copy source index", string(ragged))
+    for shape in ((2, 3), (4, 2075))
+        x = reshape(sin.(1:prod(shape)), shape)
+        @test consumed_rows(0.7, x) ≈ 0.7^2 * sum(abs2, x)
+        @test string(jax_source(row_energy; have, want=:total, data=(x=x,))) ==
+              string(jax_source(row_energy; have, want=:total, data=(x=ones(1, 1),)))
+    end
+    if rk_jax_available()
+        for (src, native, x, index) in (
+            (row, consumed_row, [1.0 2.0 3.0; -2.0 4.0 1.0], 2),
+            (column, consumed_column, [1.0 2.0 3.0; -2.0 4.0 1.0], 3),
+            (row, consumed_row, zeros(0, 0), -7),
+            (column, consumed_column, zeros(0, 0), 9))
+            r = rk_jax_evaluate(src, :kernel, (0.7, x, index); grad=true)
+            @test r.value ≈ native(0.7, x, index)
+            @test r.grad ≈ 2 * native(1.0, x, index) * 0.7
+        end
+        r = rk_jax_evaluate(rows, :kernel, (0.7, [1.0 2.0; 3.0 4.0]); grad=true)
+        @test r.value ≈ 0.7^2 * 30
+        @test r.grad ≈ 2 * 0.7 * 30
+        for (src, native, x, index) in (
+            (row, consumed_row, ones(2, 3), 0),
+            (row, consumed_row, ones(2, 3), 3),
+            (row, consumed_row, zeros(0, 3), 1),
+            (column, consumed_column, zeros(2, 0), 1))
+            @test_throws BoundsError native(0.7, x, index)
+            @test_throws "BoundsError" rk_jax_evaluate(src, :kernel, (0.7, x, index))
+        end
+        r = rk_jax_evaluate(skipped, :kernel, (-0.7, zeros(0, 3), 99); grad=true)
+        @test r.value == -0.7
+        @test r.grad == 1.0
+        r = rk_jax_evaluate(alias, :kernel, (0.7, ones(3)); grad=true)
+        @test r.value ≈ 2.1
+        @test r.grad == 3
+        for x in (ones(2, 3), zeros(0, 3))
+            r = rk_jax_evaluate(guarded, :kernel, (0.7, x); grad=true)
+            @test r.value ≈ first_row(0.7, x)
+            @test r.grad ≈ 1.4 * first_row(1.0, x)
+        end
+        for matrices in ([ones(2, 3), fill(2.0, 1, 3)], Matrix{Float64}[])
+            r = rk_jax_evaluate(ragged, :kernel, (0.7, matrices); prepare=:arguments, grad=true)
+            expected = sum(x -> first_row(1.0, x), matrices; init=0.0)
+            @test r.value ≈ 0.7^2 * expected
+            @test r.grad ≈ 1.4 * expected
+        end
+    end
+end
 end
