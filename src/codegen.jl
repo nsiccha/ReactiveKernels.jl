@@ -2987,11 +2987,11 @@ _lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
 # The plan a native program is compiled from (`prepare`, `prepare_nonallocating`
 # and a kernel they embed): a single-use gather `rows = W[index, :]` whose rows
 # are multiplied by another matrix and summed over the second dimension is one
-# loop that reads `W` in place (`_lane_fuse_gathered_sums`, lane_sources.jl),
-# except where a plate cell reads the sum at its rows. Plans that source
-# emitters translate keep the authored statements: a bound-statistics region's
-# arms (`_LSRegion`), which `js_source` emits, are `_lowering_plan`'s.
-_native_lowering_plan(p::Plan) = _lane_fuse_gathered_sums(_lowering_plan(p); cells = true)
+# loop that reads `W` in place (`_gathered_sum_plan`, lane_sources.jl), except
+# where a plate cell reads the sum at its rows. A bound-statistics region's
+# arms (`_LSRegion`), which `js_source` emits, are `_lowering_plan`'s and keep
+# the authored statements.
+_native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = false)
 
 # Shared recipes of a cell that contains another plate. The native lowering
 # emits them once inside the outer plate's nonempty guard; their frontier is
@@ -4934,8 +4934,11 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
             pointwise_lhs, total_lhs; recycled, input_type_hints, contract_types,
             element_type, into, nonempty = true, total_fold, bound = held, total_seed,
             program, deferred = own, kwargs...)
-        # No program of this copy took its preparation: it runs ahead of the copy.
-        own === nothing || isempty(own) || prepend!(block.args, own)
+        # No program of this copy took its preparation: keep only what the copy reads.
+        if own !== nothing && !isempty(own)
+            needed = _needed_deferred(own, block)
+            isempty(needed) || prepend!(block.args, needed)
+        end
         block
     end
     selected = if branch.value === nothing
@@ -5589,10 +5592,31 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
         prepared_arguments, marker, output_axes, pointwise_lhs, total_lhs;
         recycled, input_type_hints, contract_types, element_type, into, total_fold, program,
         deferred, readonly_slices, batch, cell, one)
-    # No program took the prepared arguments: prepare them where they stood.
-    deferred === nothing || isempty(deferred) ||
-        splice!(body.args, deferred_at:deferred_at-1, deferred)
+    # No program took the prepared arguments: prepare only what the remaining body reads.
+    if deferred !== nothing && !isempty(deferred)
+        needed = _needed_deferred(deferred, Expr(:block, body.args[deferred_at:end]...))
+        isempty(needed) || splice!(body.args, deferred_at:deferred_at-1, needed)
+    end
     result
+end
+
+# The deferred `Base.Broadcast.preprocess` bindings that `node` actually
+# references. A plate arm that does not read a batched argument (such as a
+# constant `-Inf` shared-branch fallback) or a single-argument loop whose
+# direct-read copy reads the broadcastable argument itself omits the dead
+# preparation so `_extract_plate_programs` does not pass unread operands into
+# that arm's `_PlateProgram`.
+function _needed_deferred(deferred, node)
+    isempty(deferred) && return Any[]
+    used = _mentioned_symbols!(Set{Symbol}(), node)
+    needed = Any[]
+    for statement in deferred
+        if !(Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol) ||
+                statement.args[1] in used
+            push!(needed, statement)
+        end
+    end
+    needed
 end
 
 # The cells of an authored plate, once its arguments, axes and marker are
@@ -6351,7 +6375,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         if program
             prepend!(execution.args, carried)
             if deferred !== nothing
-                prepend!(execution.args, deferred)
+                needed = _needed_deferred(deferred, execution)
+                isempty(needed) || prepend!(execution.args, needed)
                 empty!(deferred)
             end
         end

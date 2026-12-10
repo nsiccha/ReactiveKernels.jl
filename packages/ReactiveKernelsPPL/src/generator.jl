@@ -108,7 +108,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
         replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
         return (; spec, layout, program = _program_identity(def))
     end
-    owner = _structural_cache(plan).model_builds.value
+    owner = _structural_cache(plan).model_builds
     # A package-image workload prepares its example in that image's evaluation
     # module. Keep the example graph out of the model's runtime lookup.
     spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
@@ -135,7 +135,28 @@ _build_literal(x::Union{DataType,UnionAll}) = _build_module(parentmodule(x))
 _build_literal(x::Union) = _build_type(x)
 
 _build_binding(globals, ref::GlobalRef) =
-    _build_binding(globals, ref, ref.mod, ref.name, _build_literal)
+    _build_binding(globals, ref, ref.mod, ref.name, _build_literal) ||
+    _build_library_function!(globals, ref)
+
+# A model's module reaches library functions through its imports: lowered in
+# `M`, `size(X, 2)` calls `M.size`, and with `using LogExpFunctions`,
+# `softmax(z)` calls `M.softmax`. Such a constant is the library's singleton
+# function, bound under its own name in its defining module, so its code is as
+# stable as a package name's. Each hit compares the recorded binding
+# (`_model_build_spec`): a module that rebinds the name gets a fresh build. The
+# author's own functions, captured values and unbound names still do too.
+function _build_library_function!(globals, ref::GlobalRef)
+    binding = ReactiveKernels._global_value(ref.mod, ref.name)
+    binding === nothing && return false
+    ReactiveKernels._global_isconst(ref.mod, ref.name) || return false
+    f = something(binding)
+    f isa Function && Base.issingletontype(typeof(f)) || return false
+    home = parentmodule(typeof(f))
+    _stage_module(home) && ReactiveKernels._global_value(home, nameof(f)) === binding ||
+        return false
+    globals[ref] = binding
+    return true
+end
 
 function _build_binding(globals, key, mod, name, literal, library_module=_build_module)
     haskey(globals, key) && return true
@@ -537,27 +558,29 @@ function _model_build_spec(owner::_ModelBuilds, def, layout)
     end
 end
 
-# Only the sampler's symbolic boundary can use the owner's preparation. Direct
-# graph queries keep the value identities of their public build. A graph edit
+# Only a symbolic boundary, the sampler's or a named query's (`_query_build`),
+# can use the owner's preparation. Direct graph queries keep the value
+# identities of their public build. A graph edit
 # (e.g. input_check!) must always prepare the caller's own graph. A build
 # replayed from a `KernelBuildCache` shares the cache's private build instead.
 function _sampler_build(built, plan)
     _has_spec(built) || return built
-    shared = _owner_sampler_spec(_structural_cache(plan).model_builds.value, built.spec)
+    shared = _owner_sampler_spec(_structural_cache(plan).model_builds, built.spec)
     shared === nothing && (shared = _replayed_sampler_spec(built.spec))
     shared === nothing ? built : merge(built, (; spec = shared))
 end
 _has_spec(built) = built isa NamedTuple && haskey(built, :spec) && built.spec isa KernelSpec
 
 # A query of a preset or of authored values reaches a build only through its
-# ports' names and returns values, as the sampler does. On an unedited build
-# replayed from a `KernelBuildCache` it prepares on the cache's private build
-# too, so each binding rebinds the preparation an earlier one made there. A
-# query with runtime `inputs` keeps the caller's build: it derives ports of its
-# own from it.
-function _query_build(built, inputs)
+# ports' names and returns values, as the sampler does. On an unedited build of
+# the model's owner, or one replayed from a `KernelBuildCache`, it prepares on
+# that private build too, so each binding rebinds the preparation an earlier
+# one made there. A query with runtime `inputs` keeps the caller's build: it
+# derives ports of its own from it.
+function _query_build(built, plan, inputs)
     _has_spec(built) && inputs isa Tuple && isempty(inputs) || return built
-    shared = _replayed_sampler_spec(built.spec)
+    shared = _owner_sampler_spec(_structural_cache(plan).model_builds, built.spec)
+    shared === nothing && (shared = _replayed_sampler_spec(built.spec))
     shared === nothing ? built : merge(built, (; spec = shared))
 end
 

@@ -29,8 +29,11 @@ struct _ModelBuildEntry
     public_graphs::WeakKeyDict{Graph,Tuple{Int,Dict{Symbol,Value}}}
 end
 
-# A captured model owns its most recent reusable build. Derived plans keep a
-# weak reference so the process-wide structural table cannot keep a model alive.
+# A captured model owns its most recent reusable build. The structural cache of
+# each lowering of the model holds the owner too (`lower_rkppl`), so a plan
+# rebuilds from it while the plan lives, also once the caller has dropped the
+# model (`from_wren`'s translation, `model(; x) | (; y)`). The owner holds no
+# model, and it outlives the model's last plan by one table lookup at most.
 mutable struct _ModelBuilds
     const lock::ReentrantLock
     entry::Union{Nothing,_ModelBuildEntry}
@@ -46,10 +49,11 @@ mutable struct _StructuralCache
     # (`_signature_id`): `(kind, hash, length) => [signature => id]`.
     signatures::Dict{Tuple{Symbol,UInt,Int},Vector{Pair{Any,Int}}}
     nsignatures::Int
-    model_builds::WeakRef
+    # The owner of the model this lowering was last made for (`lower_rkppl`).
+    model_builds::Union{Nothing,_ModelBuilds}
 end
 _StructuralCache() = _StructuralCache(ReentrantLock(), IdDict{Any,Any}(),
-    Dict{Tuple{Symbol,UInt,Int},Vector{Pair{Any,Int}}}(), 0, WeakRef(nothing))
+    Dict{Tuple{Symbol,UInt,Int},Vector{Pair{Any,Int}}}(), 0, nothing)
 
 # Entries per lowering. A lowering rebound to designs whose sized fields
 # differ (other level counts) adds entries per design; past this many the
@@ -58,15 +62,24 @@ const _STRUCTURAL_CACHE_LIMIT = 4096
 
 # An identity-keyed weak table: `objectid(table) => [(weak table, cache)]`.
 # (`WeakKeyDict` compares keys with `isequal`, which would share one cache
-# between equal tables of unrelated lowerings.)
+# between equal tables of unrelated lowerings.) As in `WeakKeyDict`, a table's
+# finalizer marks the table dirty, and the next lookup drops the caches of
+# every collected table, with the model builds they hold.
 const _STRUCTURAL_CACHES = Dict{UInt,Vector{Tuple{WeakRef,_StructuralCache}}}()
 const _STRUCTURAL_CACHES_LOCK = ReentrantLock()
-const _STRUCTURAL_CACHES_ADDED = Ref(0)
+const _STRUCTURAL_CACHES_DIRTY = Threads.Atomic{Bool}(false)
+_structural_anchor_collected(_) = (_STRUCTURAL_CACHES_DIRTY[] = true; nothing)
 
 function _structural_cache(plan::StructuralPlan)
     anchor = plan.assignments
     id = objectid(anchor)
     lock(_STRUCTURAL_CACHES_LOCK) do
+        if Threads.atomic_xchg!(_STRUCTURAL_CACHES_DIRTY, false)
+            filter!(_STRUCTURAL_CACHES) do (_, bucket)
+                filter!(e -> e[1].value !== nothing, bucket)
+                !isempty(bucket)
+            end
+        end
         for (ref, cache) in get(_STRUCTURAL_CACHES, id, ())
             ref.value === anchor && return cache
         end
@@ -78,13 +91,7 @@ function _structural_cache(plan::StructuralPlan)
         bucket = get!(Vector{Tuple{WeakRef,_StructuralCache}}, _STRUCTURAL_CACHES, id)
         cache = _StructuralCache()
         push!(bucket, (WeakRef(anchor), cache))
-        # Drop the caches of collected lowerings now and then.
-        if (_STRUCTURAL_CACHES_ADDED[] += 1) % 256 == 0
-            for (k, b) in _STRUCTURAL_CACHES
-                filter!(e -> e[1].value !== nothing, b)
-                isempty(b) && delete!(_STRUCTURAL_CACHES, k)
-            end
-        end
+        finalizer(_structural_anchor_collected, anchor)
         return cache
     end
 end

@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.394
+## 0.1.395
 
 A program that applies a function of a generated namespace to numbers, such
 as BRM's fitted `x_loc = constant(...)` emitted as
@@ -26,6 +26,27 @@ expanding `@kernel` and compiling the program's helpers again. The number is
 part of the program, so a build over another number stages its own. Before,
 such a call was not a slot of the staged construction, so every build of the
 program went through its full expansion.
+
+## 0.1.394
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+Rebuilding one model now shares its query preparation and accepts more models.
+Without a `KernelBuildCache`, the builds of one `@rkppl` model's bindings
+already shared its last eligible build and sampler preparation. Now
+[`prepare_query`](@ref) with a workflow preset or with authored value names
+prepares on that private build too, and the same query on a later binding
+reuses that preparation for its own data. A model whose program reaches a
+library function through its own module, such as `size` or, with `using
+LogExpFunctions`, `softmax`, is now eligible: before, any such name gave every
+binding a fresh build. The model's own functions, other captured values and
+names without a binding still do. A plan now keeps that build while the plan
+lives, also when the caller no longer holds the model, as with a plan from
+`from_wren`: before, the next garbage collection dropped it, and every later
+build of the plan started afresh. Values are unchanged. A build whose graph
+has been edited, and a query with runtime `inputs`, still prepare on the
+caller's own build.
 
 ## 0.1.393
 

@@ -1188,6 +1188,23 @@ function ls_once_operands(k)
     found
 end
 
+@kernel ls_once_grouped_guarded(g::Vector{Int}, x::Vector{Float64}, y::Vector{Float64},
+                                alpha::Vector{Float64}, b::Float64, sigma::Float64) = begin
+    prior = plate(alpha) do a
+        -0.5 * a * a
+    end
+    mu = alpha[g] .+ b .* x
+    lp = plate(y, mu) do yi, mi
+        if sigma > 0.0
+            normal(mi, sigma).logpdf(yi)
+        else
+            -Inf
+        end
+    end
+    total::Float64 = sum(prior) + sum(lp)
+    return total
+end
+
 @testset "a least-squares plate program receives its location once" begin
     n = 200
     X = hcat(ones(n), collect(1.0:n) ./ n)
@@ -1205,6 +1222,50 @@ end
         @test all(allunique, operands)
         @test k(args...) ≈ reference(args...) rtol = 1e-12
     end
+
+    # When a shared branch selects a constant fallback (`sigma <= 0 => -Inf`),
+    # that arm's plate program does not receive the least-squares location or y.
+    kg = prepare(ls_once_grouped_guarded; bound = (; g, x, y))
+    ast = code_expr(kg)
+    wraps = ls_once_wraps(ast)
+    ls_names = Set{Symbol}()
+    function find_ls_names(node)
+        node isa Expr || return
+        if Meta.isexpr(node, :call) && first(node.args) isa RK._PlateProgram &&
+                ls_once_reads_rss(first(node.args).ast)
+            for a in node.args[2:end]
+                a isa Symbol && occursin("least_squares_location", string(ls_once_root(wraps, a))) &&
+                    push!(ls_names, ls_once_root(wraps, a))
+            end
+        end
+        foreach(find_ls_names, node.args)
+    end
+    find_ls_names(ast)
+    @test !isempty(ls_names)
+    const_inf_arms = 0
+    non_rss_ls = 0
+    function check_non_rss(node)
+        node isa Expr || return
+        if Meta.isexpr(node, :call) && first(node.args) isa RK._PlateProgram &&
+                !ls_once_reads_rss(first(node.args).ast)
+            body_str = string(first(node.args).ast)
+            if occursin("Inf", body_str) && !occursin("logpdf", body_str) &&
+                    !occursin("standardized", body_str)
+                const_inf_arms += 1
+                for a in node.args[2:end]
+                    a isa Symbol && ls_once_root(wraps, a) in ls_names && (non_rss_ls += 1)
+                end
+            end
+        end
+        foreach(check_non_rss, node.args)
+    end
+    check_non_rss(ast)
+    @test const_inf_arms >= 1
+    @test non_rss_ls == 0
+    a0 = [0.1, 0.2, 0.3, 0.4, 0.5]
+    @test kg(a0, 0.6, 0.8) ≈ sum(v -> -0.5 * v * v, a0) +
+        sum(lpdf(a0[gi] + 0.6 * xi, 0.8, vi) for (gi, xi, vi) in zip(g, x, y)) rtol = 1e-12
+    @test kg(a0, 0.6, -0.1) == -Inf
 end
 
 end

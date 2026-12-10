@@ -41,6 +41,18 @@ The emitted solver carries its Boost copyright and license notice. The driver
 retains `RK_CPP_THIRD_PARTY_NOTICE` comments through preprocessing and copies
 them into `kernel.c`, so a source package keeps the notice with its code.
 
+The artifacts name no directory the driver is given, so the same input and
+tools give the same digests wherever the input, the output directory, an
+`--isystem` directory or the `--sysroot` is. Preprocessing runs in the input's
+directory and names the input by its file name; the later commands run in the
+output directory and name their files there. The include directories are
+reached through a clang overlay, `include-overlay.json`, as `rk-isystem-1`,
+`rk-isystem-2`, … and `rk-sysroot`, which is also the path a header's
+`__FILE__` gives. `manifest.json` records each command's working directory
+(`working_directories`) and each `--isystem` directory (`isystem`). The
+toolchain's own headers are part of its installation: `translation-unit.ii`
+names their paths.
+
 `--enzyme-option=OPTION` may be repeated too. Each one goes, in the order
 given, to the `opt` run that loads the Enzyme plugin, and `manifest.json`
 records the list as `enzyme_options`. Write it with `=`, because Enzyme's
