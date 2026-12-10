@@ -379,6 +379,22 @@ function _cpp_matrix_size(ctx, args)
     _CppValue("std::make_tuple(rk_cpp::size($(array.code), int64_t(1)), rk_cpp::size($(array.code), int64_t(2)))",
               Tuple{Int64,Int64})
 end
+# `axes(x, d)` is `Base.OneTo(size(x, d))`, the range `1:size(x, d)`: its
+# extent is `size`'s, read at run time, and a dimension below 1 is `size`'s
+# bounds error. `axes(x)` is the tuple of those ranges, one per dimension.
+function _cpp_axes(ctx, args)
+    length(args) in (1, 2) || _cpp_error(ctx, "axes takes an array and at most one dimension")
+    array = _cpp_value(ctx, first(args))
+    rank = array.T <: AbstractVector ? 1 : array.T <: AbstractMatrix ? 2 :
+        _cpp_error(ctx, "axes of a ", array.T, " is not translated yet")
+    if length(args) == 2
+        extent = _cpp_matrix_size(ctx, Any[array, args[2]])
+        return _CppValue("rk_cpp::range{1, " * extent.code * "}", UnitRange{Int64})
+    end
+    array = _cpp_matrix_operand!(ctx, array)
+    ranges = [_cpp_axes(ctx, Any[array, _cpp_literal(ctx, Int64(d))]).code for d in 1:rank]
+    _CppValue("std::make_tuple(" * join(ranges, ", ") * ")", NTuple{rank,UnitRange{Int64}})
+end
 
 
 _cpp_matrix_runtime() = raw"""
