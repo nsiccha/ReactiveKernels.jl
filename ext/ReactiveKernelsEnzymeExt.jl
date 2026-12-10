@@ -816,14 +816,17 @@ end
 end
 
 # `ReactiveKernels._require_enzyme_repairs` and `_require_loaded_enzyme_repairs`.
-# The repairs their callers name concern Julia 1.10 (its LLVM's typed pointers,
-# or its inference); later Julia versions differentiate those programs with
-# registered Enzyme. Dogfood from `a68104d` reports the repairs it carries
-# (`Enzyme.require_dogfood_repairs` throws `Enzyme.DogfoodRepairMissing` naming
-# each missing one). Registered Enzyme and older dogfood cannot report them, so
-# they get one warning naming the floor, and the derivative proceeds anyway:
-# such a pin may carry the repair (`enzyme-use`, "Stating a dogfood floor").
-# The warning is given once per process for each requester and set of repairs.
+# By default the repairs their callers name concern Julia 1.10 (its LLVM's typed
+# pointers, or its inference); later Julia versions differentiate those programs
+# with registered Enzyme. A caller whose repairs concern another condition says
+# whether it holds (`applies`), names it in the warning (`context`) and says what
+# fails without the repair (`advice`). Dogfood from `a68104d` reports the repairs
+# it carries (`Enzyme.require_dogfood_repairs` throws `Enzyme.DogfoodRepairMissing`
+# naming each missing one). Registered Enzyme and older dogfood cannot report
+# them, so they get one warning naming the floor, and the derivative proceeds
+# anyway: such a pin may carry the repair (`enzyme-use`, "Stating a dogfood
+# floor"). The warning is given once per process for each requester and set of
+# repairs.
 _enzyme_backend(::ReactiveKernels.DifferentiationInterface.AutoEnzyme) = true
 _enzyme_backend(backend) = nameof(typeof(backend)) in (:SecondOrder, :MixedMode) &&
     any(f -> _enzyme_backend(getfield(backend, f)), fieldnames(typeof(backend)))
@@ -833,13 +836,22 @@ const _UNREPORTED_REPAIRS_LOCK = ReentrantLock()
 
 ReactiveKernels._require_enzyme_repairs(
         backend::ReactiveKernels.DifferentiationInterface.AbstractADType,
-        repairs::Tuple{Vararg{Symbol}}, requester::AbstractString, floor::AbstractString) =
+        repairs::Tuple{Vararg{Symbol}}, requester::AbstractString, floor::AbstractString;
+        kwargs...) =
     _enzyme_backend(backend) ?
-        ReactiveKernels._require_loaded_enzyme_repairs(repairs, requester, floor) : nothing
+        ReactiveKernels._require_loaded_enzyme_repairs(repairs, requester, floor; kwargs...) :
+        nothing
+
+const _JULIA_1_10_ADVICE = string("If the first gradient fails (an ",
+    "EnzymeRuntimeActivityError, for example), move Enzyme to the dogfood tip; runtime ",
+    "activity is not the fix (enzyme-use, \"Stating a dogfood floor\").")
 
 function ReactiveKernels._require_loaded_enzyme_repairs(
-        repairs::Tuple{Vararg{Symbol}}, requester::AbstractString, floor::AbstractString)
-    VERSION < v"1.11-" || return nothing
+        repairs::Tuple{Vararg{Symbol}}, requester::AbstractString, floor::AbstractString;
+        applies::Bool = VERSION < v"1.11-",
+        context::AbstractString = "for native differentiation on Julia 1.10",
+        advice::AbstractString = _JULIA_1_10_ADVICE)
+    applies || return nothing
     if isdefined(Enzyme, :require_dogfood_repairs)
         Enzyme.require_dogfood_repairs(repairs...; requester)
         return nothing
@@ -851,12 +863,47 @@ function ReactiveKernels._require_loaded_enzyme_repairs(
         true
     end
     first && @warn string(uppercasefirst(requester), " can need Enzyme ", floor,
-        " or later for native differentiation on Julia 1.10 (dogfood repair ",
-        join(repairs, ", "), "). This Enzyme cannot report its dogfood repairs: it is a ",
-        "registered release or a dogfood commit before a68104d. If the first gradient ",
-        "fails (an EnzymeRuntimeActivityError, for example), move Enzyme to the dogfood ",
-        "tip; runtime activity is not the fix (enzyme-use, \"Stating a dogfood floor\").")
+        " or later ", context, " (dogfood repair ", join(repairs, ", "), "). This Enzyme ",
+        "cannot report its dogfood repairs: it is a registered release or a dogfood commit ",
+        "before a68104d. ", advice)
     nothing
+end
+
+# A native Enzyme reverse gradient that runs while another thread of the process
+# allocates can use memory the collector freed: Julia 1.10 processes crashed and
+# Julia 1.12 ones returned wrong gradients silently, while one-thread processes
+# were clean (`benchmark/repro_concurrent_native_reverse_gc.jl`, Enzyme snag
+# `julia-1-10-concu-152a4415`, `reactivekernels-use` §7ao). Enzyme's dogfood repair
+# `concurrent_gc_safepoints` (from `72d5d25`) fixes it. Preparing such a gradient in a
+# process with more than one thread, the interactive pool included, asks for that
+# repair. A forward-mode operator runs no reverse pass.
+_enzyme_reverse_part(backend) = false
+_enzyme_reverse_part(::ReactiveKernels.DifferentiationInterface.AutoEnzyme{M}) where {M} =
+    !(M <: Enzyme.EnzymeCore.ForwardMode)
+_enzyme_reverse_part(backend::ReactiveKernels.DifferentiationInterface.AbstractADType) =
+    nameof(typeof(backend)) in (:SecondOrder, :MixedMode) &&
+    any(f -> _enzyme_reverse_part(getfield(backend, f)), fieldnames(typeof(backend)))
+_enzyme_reverse_operator(::Val, backend) = _enzyme_reverse_part(backend)
+_enzyme_reverse_operator(::Val{:pushforward},
+        ::ReactiveKernels.DifferentiationInterface.AutoEnzyme{M}) where {M} =
+    M <: Union{Enzyme.EnzymeCore.ReverseMode,Enzyme.EnzymeCore.ReverseModeSplit}
+_enzyme_reverse_operator(::Val{:pushforward}, backend) = false
+
+_thread_count() = Threads.nthreads(:default) + Threads.nthreads(:interactive)
+
+function ReactiveKernels._require_threaded_reverse_repairs(op::Val,
+        backend::ReactiveKernels.DifferentiationInterface.AbstractADType;
+        threads::Int = _thread_count())
+    (_enzyme_reverse_operator(op, backend) && threads > 1) || return nothing
+    ReactiveKernels._require_loaded_enzyme_repairs((:concurrent_gc_safepoints,),
+        "native Enzyme reverse gradients in a process with more than one thread",
+        "dogfood 72d5d25";
+        applies = true,
+        context = "while another thread allocates",
+        advice = string("Without it, such a gradient can crash the process or return ",
+            "a wrong gradient with no error. Take gradients in a one-thread process (one ",
+            "process per parallel chain), or move Enzyme to the dogfood tip ",
+            "(reactivekernels-use §7ao)."))
 end
 
 # A small active vector can carry one forward tangent lane per coordinate.

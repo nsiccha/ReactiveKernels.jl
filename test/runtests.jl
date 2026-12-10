@@ -68,6 +68,7 @@ const _MATRIX_CORE_TESTS = (
     "test_inner_plate_split.jl",
     "test_ad.jl",
     "test_ad_exception.jl",
+    "test_threaded_reverse_repairs.jl",
     "test_manual_derivative_rule_example.jl",
     "test_derivative_rules.jl",
     "test_shared_softplus.jl",
