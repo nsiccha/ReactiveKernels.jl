@@ -4,6 +4,26 @@ Base operations that an `@traceable` helper writes in plain Julia, translated
 as Julia computes them (0.1.625 and later). This page continues
 [C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md).
 
+## Checked singleton extraction
+
+From 0.1.643, `only(x)` of a numerical array translates in JAX and both C++
+runtimes, including calls inside helpers and views. It requires exactly one
+logical element before reading it; empty and longer arrays retain Base's
+cardinality errors. JAX raises `ValueError` (a callback error under JIT for a
+traced condition); C++ raises `std::invalid_argument` or returns portable
+status 1. Inactive branches do not perform the check or read. Ragged JAX rows
+use their logical lengths, excluding padding. Ordinary backend AD differentiates
+the checked read.
+
+```@example singleton_source
+using ReactiveKernels
+@kernel scalar_coordinate(u::Vector{Float64}) = only(u)
+f = prepare(scalar_coordinate)
+python_source = jax_source(scalar_coordinate);
+cpp_code = cpp_source(scalar_coordinate; runtime=:portable);
+f([1.2]) # 1.2; f(Float64[]) and f([1.2, 2.3]) throw ArgumentError
+```
+
 ## C++
 
 `cpp_source` translates these in both runtimes:

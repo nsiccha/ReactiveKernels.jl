@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.643
+
+- JAX and both C++ runtimes translate `only(x)` of a numerical array through
+  shared checked Julia source. Empty and multiple-element inputs keep Base's
+  cardinality errors; an inactive call neither checks nor reads. Views and
+  padded JAX rows use their logical lengths. Ordinary reverse AD follows the
+  checked read; source is independent of data lengths.
+
 ## 0.1.642
 
 Preparing a native Enzyme derivative that runs a reverse pass, in a process

@@ -154,7 +154,11 @@ function _cpp_base_call(ctx, f, args)
     # inner function, then its outer one.
     f === (!) && length(args) == 1 && args[1] isa Function && return !args[1]
     f isa ComposedFunction && return _cpp_call(ctx, f.outer, Any[_cpp_call(ctx, f.inner, args)])
-    if f in (maximum, minimum) && length(args) in (1, 2)
+    if f === only && length(args) == 1
+        x = _cpp_value(ctx, only(args))
+        x.T <: AbstractArray || return nothing
+        return _cpp_call(ctx, _only_indexed, Any[x])
+    elseif f in (maximum, minimum) && length(args) in (1, 2)
         g, x = length(args) == 1 ? (identity, args[1]) : (args[1], args[2])
         _cpp_reduced_collection(ctx, f, x) || return nothing
         helper = f === minimum ? _cpp_minimum_of : g in (abs, abs2) ? _cpp_maximum_or_zero : _cpp_maximum_of
