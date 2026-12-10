@@ -15,12 +15,13 @@ status 1. Inactive branches do not perform the check or read. Ragged JAX rows
 use their logical lengths, excluding padding. Ordinary backend AD differentiates
 the checked read.
 
-```julia
+```@example singleton_source
+using ReactiveKernels
 @kernel scalar_coordinate(u::Vector{Float64}) = only(u)
 f = prepare(scalar_coordinate)
+python_source = jax_source(scalar_coordinate);
+cpp_code = cpp_source(scalar_coordinate; runtime=:portable);
 f([1.2]) # 1.2; f(Float64[]) and f([1.2, 2.3]) throw ArgumentError
-write("coordinate.py", jax_source(scalar_coordinate))
-write("coordinate.cpp", cpp_source(scalar_coordinate; runtime=:portable))
 ```
 
 ## C++
