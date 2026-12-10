@@ -42,6 +42,18 @@ const STUDENT = quote
         y[i] .~ StudentT.(nu, loc, 1.0)
     end
 end
+# Student-t with a shared `nu` and a scale that differs by entry, so the law's
+# support check, and the branch it guards, is per entry.
+const ENTRY_SCALE_STUDENT = quote
+    a ~ Normal(0, 1)
+    nu ~ Gamma(2, 5)
+    s ~ Gamma(2, 1)
+    mu[1:N] .~ Normal.(0, 1)
+    @plate for i in eachindex(g)
+        loc = a .* x[i] .+ mu[i]
+        y[i] .~ StudentT.(nu, loc, s .* exp.(0.25 .* x[i]))
+    end
+end
 # Student-t whose degrees of freedom are each subject's own number.
 const ROW_DF_STUDENT = quote
     a ~ Normal(0, 1)
@@ -191,7 +203,12 @@ end
     call = only(l for l in split(src.text, '\n') if occursin(" = _rk_padded_row_sums(", l))
     @test occursin("\"shared\"", call)
     @test !occursin("\"row\"", call)
-    @test occursin("_rk_scalar_demand(", src.text)
+    # Under a per-entry scale the normalizer sits in a per-entry branch; it
+    # reads `nu` itself, so it is computed once, outside that branch.
+    check_against_native(ENTRY_SCALE_STUDENT, "_rk_padded_row_sums")
+    entry_plan = bound(ENTRY_SCALE_STUDENT, ROWS)
+    entry_src = jax_source(build_kernel(entry_plan), entry_plan; plate_layout = :padded)
+    @test occursin("_rk_scalar_demand(", entry_src.text)
     # A subject's own number reaches each of its entries from its row's value.
     rows = [merge(data, (; w = 1.0 .+ 0.25 .* eachindex(data.g))) for data in DATASETS]
     check_against_native(ROW_DF_STUDENT, "_rk_padded_row_sums"; datasets = rows)
