@@ -67,7 +67,9 @@ for (f, transform) in ((FT._czt_fft, AbstractFFTs.fft), (FT._czt_ifft, AbstractF
     end
 end
 
-RK._cpp_factor_types(::Type{P}) where {P<:FT.CZTVectorPlan} = fieldtypes(P)
+RK._cpp_factor_types(::Type{P}) where {P<:FT.CZTVectorPlan} =
+    (fieldtypes(P)[1:5]..., Nothing, Nothing)
+RK._cpp_abi_field_names(::Type{P}) where {P<:FT.CZTVectorPlan} = fieldnames(P)
 RK._cpp_factor_field(ctx, ::Type{P}, field::Symbol) where {P<:FT.CZTVectorPlan} =
     findfirst(==(field), fieldnames(P))
 function RK._cpp_external_call(ctx, ::Type{FT.CZTVectorPlan}, args)

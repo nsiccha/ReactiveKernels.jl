@@ -11,7 +11,8 @@
 # `complex`, `ComplexF64(...)`, `cis`, real powers, `inv`, `zero` and `one` are translated. Division by
 # a complex number, complex elementary functions and comparisons raise
 # `CppEmissionError`, as do other complex element types (`Complex{Int}`,
-# `im`'s `Complex{Bool}`). A complex value crosses no entry ABI.
+# `im`'s `Complex{Bool}`). The portable record ABI represents supported complex
+# scalars and vectors by separate real and imaginary fields.
 
 const _CPP_COMPLEX_TYPES = (ComplexF64, ComplexF32)
 _cpp_is_complex(T) = T isa Type && T <: Complex

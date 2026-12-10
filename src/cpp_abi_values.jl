@@ -1,0 +1,86 @@
+# Numerical records cross C as ordinary scalar/array records. Complex values
+# use separate real and imaginary fields, avoiding a C/C++ complex layout or
+# aliasing assumption. Conversion retains runtime loops and owns its temporary
+# storage. The existing aggregate ABI validates and publishes every leaf as one
+# transaction. Backend preparation handles are represented only by extensions
+# that already define their numerical factor representation.
+_cpp_abi_field_names(T) = T <: NamedTuple ? fieldnames(T) : nothing
+_cpp_abi_parts_type(T) = NamedTuple{(:re, :im),Tuple{T,T}}
+function _cpp_abi_wire_type(T)
+    T === Nothing && return Tuple{}
+    T in _CPP_COMPLEX_TYPES && return _cpp_abi_parts_type(real(T))
+    T <: Vector && eltype(T) in _CPP_COMPLEX_TYPES &&
+        return _cpp_abi_parts_type(Vector{real(eltype(T))})
+    T <: UnitRange{<:Integer} && return NamedTuple{(:first, :last),Tuple{eltype(T),eltype(T)}}
+    if _cpp_is_record(T)
+        fields = Tuple{map(_cpp_abi_wire_type, _cpp_record_types(T))...}
+        names = _cpp_abi_field_names(T)
+        return names === nothing ? fields : NamedTuple{names,fields}
+    end
+    T
+end
+
+function _cpp_abi_part(ctx, value, i)
+    value = _cpp_held_record(ctx, value)
+    _CppValue("std::get<$(i-1)>($(value.code))", _cpp_record_type(value.T, i),
+              _cpp_field_owned(value.owned, i))
+end
+function _cpp_abi_named(names, values)
+    value = _cpp_tuple(values)
+    _CppValue(value.code, NamedTuple{names,value.T}, value.owned)
+end
+
+# A type that crosses as itself needs no conversion in either direction.
+function _cpp_abi_decode(ctx, T, value)
+    _cpp_abi_wire_type(T) === T && return value
+    T === Nothing && return _CppValue("nullptr", Nothing)
+    if T in _CPP_COMPLEX_TYPES || (T <: Vector && eltype(T) in _CPP_COMPLEX_TYPES)
+        parts = [_cpp_abi_part(ctx, value, i) for i in 1:2]
+        if T <: Vector
+            # These are two components of one array, not broadcast operands
+            # whose singleton lengths may expand.
+            _cpp_guard!(ctx, "rk_cpp::length($(parts[1].code)) != rk_cpp::length($(parts[2].code))", 1, "")
+            decoded = _cpp_materialize(ctx, _CppBroadcast(complex, Any[parts...]))
+            # An input remains borrowed even when boundary conversion needs
+            # a local copy. Conversion must not grant an authored write.
+            return _CppValue(decoded.code, T, false)
+        end
+        return _cpp_call(ctx, complex, parts)
+    elseif T <: UnitRange{<:Integer}
+        first, last = (_cpp_abi_part(ctx, value, i) for i in 1:2)
+        return _CppValue("rk_cpp::range{$(first.code), $(last.code)}", T)
+    elseif _cpp_is_record(T)
+        value = _cpp_held_record(ctx, value)
+        parts = [_cpp_abi_decode(ctx, F, _cpp_abi_part(ctx, value, i))
+                 for (i,F) in enumerate(_cpp_record_types(T))]
+        decoded = _cpp_tuple(parts)
+        return _CppValue(decoded.code, T, decoded.owned)
+    end
+    value
+end
+
+function _cpp_abi_encode(ctx, value)
+    T = value.T
+    _cpp_abi_wire_type(T) === T && return value
+    T === Nothing && return _cpp_tuple(_CppValue[])
+    if T in _CPP_COMPLEX_TYPES
+        return _cpp_abi_named((:re, :im), [_cpp_call(ctx, f, [value]) for f in (real, imag)])
+    elseif T <: Vector && eltype(T) in _CPP_COMPLEX_TYPES
+        name = _cpp_name!(ctx, :complex_result)
+        _cpp_line!(ctx, "auto $name = $(value.code);")
+        held = _CppValue(name, T, value.owned)
+        parts = [_cpp_materialize(ctx, _CppBroadcast(f, Any[held])) for f in (real, imag)]
+        return _cpp_abi_named((:re, :im), parts)
+    elseif T <: UnitRange{<:Integer}
+        name = _cpp_name!(ctx, :range_result)
+        _cpp_line!(ctx, "auto $name = $(value.code);")
+        return _cpp_abi_named((:first, :last),
+            [_CppValue("$name.$field", eltype(T)) for field in (:first, :last)])
+    elseif _cpp_is_record(T)
+        held = _cpp_held_record(ctx, value)
+        parts = [_cpp_abi_encode(ctx, _cpp_abi_part(ctx, held, i)) for i in eachindex(_cpp_record_types(T))]
+        names = _cpp_abi_field_names(T)
+        return names === nothing ? _cpp_tuple(parts) : _cpp_abi_named(names, parts)
+    end
+    value
+end

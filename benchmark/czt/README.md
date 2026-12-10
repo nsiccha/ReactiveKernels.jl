@@ -34,7 +34,14 @@ multicore speedup. `check_cpp_ad.jl` attempts the complete portable reverse.
 The candidate is not yet accepted: native ordinary reverse has the two
 blockers below, and the complete C++ reverse has the additional failure at
 the end of this file. Exporting a retained complex plan across the portable
-C record boundary remains unverified. Fresh regression checks after the RK
+C record boundary has an implementation candidate and remains unverified.
+`check_c_boundary.jl` emits preparation and application cuts, then compiles
+`czt_boundary_host.c` as C11 to check retained factors, independent direct sums,
+concurrent applications and atomic output publication. Complex vectors cross
+as separate real and imaginary arrays; FFT provider handles carry no numerical
+state across this boundary. Application converts the retained components into
+call-owned complex storage, an O(n+M) copy; it does not recompute the chirps or
+their prepared kernel spectrum. Fresh regression checks after the RK
 rebase and the two-thread check are queued. No landing or publication has
 been requested.
 
