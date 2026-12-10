@@ -759,6 +759,13 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     ctx.locals[name] = _CppValue(code, value.T, value.owned)
 end
 function _cpp_assign!(ctx, lhs, value)
+    # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
+    # type) is known while translating: later reads see the type, as they see
+    # `eltype`'s, and no C++ local holds it.
+    if lhs isa Symbol && value isa Type && !haskey(ctx.declarations, lhs)
+        ctx.locals[lhs] = value
+        return value
+    end
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -1403,6 +1410,10 @@ function _cpp_expr(ctx, ex)
         # An argument whose storage only it holds passes that storage to a
         # callee that binds it once and runs once (`_cpp_takes_storage`).
         takes = _cpp_takes_storage(f)
+        # Each argument's local, by its declaration's line, which a
+        # translation that reads only the argument's type leaves unread
+        # (`_cpp_mark_unread!`).
+        argument_lines = Tuple{Int,String}[]
         for x in ex.args[2:end]
             if x isa Expr && x.head === :parameters
                 foreach(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
@@ -1411,18 +1422,26 @@ function _cpp_expr(ctx, ex)
                 push!(keywords, _cpp_keyword_argument(ctx, x))
                 continue
             end
-            value = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes)
+            value = _cpp_bind_argument!(ctx, x, takes, argument_lines)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
-        isempty(keywords) && return _cpp_call(ctx, f, args)
+        if isempty(keywords)
+            start = length(ctx.lines)
+            result = _cpp_call(ctx, f, args)
+            _cpp_mark_unread!(ctx.lines, argument_lines,
+                              _cpp_call_texts(ctx.lines, argument_lines, start, result))
+            return result
+        end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
-            value = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes)
+            value = _cpp_bind_argument!(ctx, x, takes, argument_lines)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(kw, key => value)
         end
+        start = length(ctx.lines)
         result = _cpp_source_call(ctx, f, args, kw)
+        _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
         result === nothing || return result
         return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
                           " and keywords ", join(first.(kw), ", "),
@@ -2190,6 +2209,49 @@ function _cpp_argument!(ctx, value, takes)
     value
 end
 
+# A local that nothing after its declaration reads is declared
+# `[[maybe_unused]]`, because -Wall's -Wunused-variable reports it otherwise.
+# A call binds such a local for an argument whose translation reads only its
+# type (`zero(x)`, `oftype(x, y)`, a stable form's `_rw_float(a, b)`). A
+# stable rewrite leaves a producer unread when it reads the producer's
+# operand instead (`log(s)` of `s = exp(u)` reads `u`). `declared` holds each
+# local's declaration index in `lines` and its name. `texts` is all the code
+# that can read those locals, the declarations included, so a name read only
+# by its own declaration is unread. A name counts only as a whole `rk_`
+# identifier. A text that merely contains it, such as a string literal, can
+# only keep a warning; it can never drop a read.
+function _cpp_mark_unread!(lines, declared, texts)
+    isempty(declared) && return nothing
+    reads = Dict{String,Int}()
+    for text in texts, m in eachmatch(r"(?<![A-Za-z0-9_])rk_[A-Za-z0-9_]*", text)
+        reads[m.match] = get(reads, m.match, 0) + 1
+    end
+    for (index, name) in declared
+        get(reads, name, 0) == 1 && checkbounds(Bool, lines, index) || continue
+        for kind in ("auto ", "auto&& ")
+            prefix = kind * name * " = "
+            startswith(lines[index], prefix) || continue
+            lines[index] = kind * name * " [[maybe_unused]] = " * lines[index][ncodeunits(prefix)+1:end]
+            break
+        end
+    end
+    nothing
+end
+# A call argument's local (`_cpp_argument!`), its declaration's line noted
+# in `declared`.
+function _cpp_bind_argument!(ctx, x, takes, declared)
+    value = _cpp_expr(ctx, x)
+    index = length(ctx.lines) + 1
+    bound = _cpp_argument!(ctx, value, takes)
+    bound isa _CppValue && bound !== value && push!(declared, (index, bound.code))
+    bound
+end
+# The code a call emitted from line `start` on, its argument locals'
+# declarations and its result: what can read those locals.
+_cpp_call_texts(lines, declared, start, result) =
+    Iterators.flatten(((lines[i] for (i, _) in declared), @view(lines[start+1:end]),
+                       (result isa _CppValue ? result.code : "",)))
+
 # One keyword argument of a call as `name => expression`: `k = v`, or `k`
 # for `k = k`.
 function _cpp_keyword_argument(ctx, x)
@@ -2228,6 +2290,9 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     length(source) >= 9 && !isempty(source[9]) && return _cpp_default_forward(ctx, f, source, args, kw)
     locals = Dict{Symbol,Any}(zip(names, args))
     arguments = collect(Symbol, names)
+    # The `where` parameters the call binds, as `jax_source` reads them:
+    # `exp(k * float(x))` of a `::Val{k}` argument reads the literal `k`.
+    length(source) >= 5 && (body = _jax_static_parameters(body, source[5]))
     if length(source) >= 7
         body = _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
     elseif !isempty(kw)
@@ -2510,14 +2575,56 @@ end
 # rebuilt arm records embed execution copies whose plans were discarded
 # (`_execution_copy_object`), from which nothing can be emitted. The arms stay
 # lazy: the source is an `if`, `&&` or `||`, each arm its own lambda.
-function _cpp_branch_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+function _cpp_branch_recipe(ctx, scope, plan::Plan, recipe::Recipe, op::_KernelSourceOp, args)
     source = recipe.source
     names = _recipe_source_names(recipe)
     source isa Expr && source.head in (:if, :&&, :||) && length(names) == length(args) ||
         return _cpp_call(ctx, op.f, args)
+    captures = _jax_captures(op.f.call)
+    stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, captures)
+    stable === nothing || return stable
     _cpp_lambda(ctx, source; locals = Dict{Symbol,Any}(zip(names, args)),
-                mod = _kernel_endpoint_source_module(op), captures = _jax_captures(op.f.call),
-                arguments = names)
+                mod = _kernel_endpoint_source_module(op), captures, arguments = names)
+end
+
+# The values a plan body has lowered so far, which the stable rewrites read a
+# producer's operands through (`stable_recipes.jl`). A plan's values are locals
+# of the function its body is emitted in, or its parameters, so every one of
+# them is readable from every later recipe of that body. A nested plan (a
+# cell, an arm's plan, a called kernel) is a function of its own arguments
+# here, so no input of one is linked to its enclosing plan's value.
+struct _CppStableScope
+    values::Dict
+end
+_stable_find(scope::_CppStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
+_stable_link(::_CppStableScope, ::Graph, ::Value) = nothing
+
+# A recipe's computation through RK's stable algebraic rewrites
+# (`stable_rewrites.jl`, on unless `simplify = false`), as `jax_source`
+# translates it: the recipe's expression and its operands' definitions, read
+# through the adapter both source-reading backends share (`stable_recipes.jl`),
+# so `log(exp(u))`, and `log(v)` of `v = exp(u)`, are computed as native
+# computes them. The rewritten expression is lowered over the values it reads;
+# the helpers it calls (`_rk_log_of`, …) lower from their recorded sources.
+# Re-reading a producer's operand is safe: an operand's storage passes on only
+# through a `copy` (`_cpp_pass_storage!`), which no rule reads through.
+# `nothing` when no rule applies: the recipe lowers as written.
+function _cpp_stable_recipe(ctx, scope, plan::Plan, recipe::Recipe, args, captures)
+    _simplify() || return nothing
+    view = _stable_view(recipe)
+    view === nothing && return nothing
+    # A function's call over its inputs composes only with their definitions.
+    stable = _stable_rewrite(scope, plan, view, recipe.inputs, args;
+                             alone = !(recipe.op isa Function))
+    stable === nothing && return nothing
+    # The rewritten expression reads a producer's operand in place of the
+    # producer's value (`log(v)` reads `u`, not `v`), which is then no argument
+    # of it.
+    reads = _rw_reads!(Dict{Symbol,Int}(), stable.expr)
+    read = [get(reads, name, 0) > 0 for name in stable.names]
+    names = stable.names[read]
+    _cpp_lambda(ctx, stable.expr; locals = Dict{Symbol,Any}(zip(names, stable.values[read])),
+                mod = stable.mod, captures, arguments = names)
 end
 
 # A source record is lowered from its generated body, the code native runs.
@@ -2532,8 +2639,10 @@ function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURC
         "has no generated body, and no recipe source reached it")
     params, body, captures = _jax_op_body(f)
     source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
+    mod = _kernel_endpoint_source_module(f)
+    body = _stable_spliced_body(body, params, captures, mod)
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
-                mod = _kernel_endpoint_source_module(f), captures, arguments = params)
+                mod, captures, arguments = params)
 end
 
 # A composed call inside a source recipe, such as `normal(a, b).cdf(x)` in an
@@ -2544,7 +2653,9 @@ end
 # recipe source keeps the objects themselves, so the body is lowered with each
 # copy replaced by its object (`_embedded_originals`). The lowered code is
 # otherwise the generated body's, as before.
-function _cpp_source_recipe(ctx, recipe::Recipe, op::_KernelSourceOp, args)
+function _cpp_source_recipe(ctx, scope, plan::Plan, recipe::Recipe, op::_KernelSourceOp, args)
+    stable = _cpp_stable_recipe(ctx, scope, plan, recipe, args, _jax_captures(op.f))
+    stable === nothing || return stable
     # A split or reduction wraps the source record it decomposes; its recipe
     # source is the whole computation.
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
@@ -2632,6 +2743,10 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         get(reads, id, 0) == 1 || _cpp_end_expiry!(ctx, value)
     end
     check_ready!()
+    scope = _CppStableScope(values)
+    # Each recipe's local, by its declaration's line. A stable rewrite can
+    # leave a producer unread (`_cpp_mark_unread!`).
+    declared = Tuple{Int,String}[]
     for recipe in plan.recipes
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
@@ -2640,22 +2755,27 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
-            op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, recipe, op, args) :
-                _cpp_source_recipe(ctx, recipe, op, args)
+            op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, scope, plan, recipe, op, args) :
+                _cpp_source_recipe(ctx, scope, plan, recipe, op, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _AuthoredPlateOp
             _cpp_plate!(ctx, op, args)
         else
-            _cpp_call(ctx, op, args)
+            # A call whose operands' definitions compose with it (`log(v)` of
+            # `v = exp(a)`): the stable form native computes.
+            stable = op isa Function ? _cpp_stable_recipe(ctx, scope, plan, recipe, args, nothing) :
+                nothing
+            stable === nothing ? _cpp_call(ctx, op, args) : stable
         end
         value = _cpp_value(ctx, value)
         if _cpp_is_bottom(value)
             value = _cpp_bottom!(ctx, value)
             pop!(ctx.stack)
-            return fill(value, length(plan.want))
+            return _cpp_mark_unread_recipes!(ctx, declared, fill(value, length(plan.want)))
         end
         name = _cpp_name!(ctx, first(recipe.outputs).name)
+        push!(declared, (length(ctx.lines) + 1, name))
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
         _cpp_pass_storage!(ctx, value.code, name, length(recipe.outputs) == 1 &&
             get(reads, canon_id(plan.graph, only(recipe.outputs).id), 0) == 1)
@@ -2668,7 +2788,15 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         check_ready!()
     end
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
-    Any[values[canon_id(plan.graph, v.id)] for v in plan.want]
+    _cpp_mark_unread_recipes!(ctx, declared, Any[values[canon_id(plan.graph, v.id)] for v in plan.want])
+end
+# A plan body's recipe locals that neither a later line nor a WANT reads.
+function _cpp_mark_unread_recipes!(ctx, declared, outs)
+    isempty(declared) && return outs
+    texts = Iterators.flatten((@view(ctx.lines[first(first(declared)):end]),
+                               (v isa _CppValue ? v.code : "" for v in outs)))
+    _cpp_mark_unread!(ctx.lines, declared, texts)
+    outs
 end
 # How many times the plan's recipes and WANTs read each value.
 function _cpp_plan_reads(plan)

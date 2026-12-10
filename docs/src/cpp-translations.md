@@ -15,6 +15,12 @@ difference of its operands, so differentiating the emitted code gives
 (1/2, 1/2) there. Registered LogExpFunctions releases through 1.0.6 compute the
 same values but give (1, 0) at a tie natively.
 
+## Stable rewrites
+
+Unless `simplify = false` (0.1.617 and later), recipes take native
+preparation's stable form, also across statements but not plate cells, so
+values and gradients stay finite: `log(exp(u))` is `u`.
+
 ## Vectors and matrices
 
 `LinearAlgebra.dot` of two real vectors, a matrix times a vector, and
