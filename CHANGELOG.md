@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.634
+
+JAX entries with prepared data keep positional integer and Boolean inputs
+dynamic. Guards and branches on those inputs now trace under `jax.jit`,
+including entries emitted together, while selected failing guards retain
+their authored errors. Prepared shape values keep their existing handling;
+changing a positional input does not require making it static.
+
 ## 0.1.633
 
 On Julia 1.10, a native Enzyme gradient through `rk_ode_bdf_tol` or
