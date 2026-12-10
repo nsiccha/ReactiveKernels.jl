@@ -1369,8 +1369,12 @@ end
             dsl = Enzyme.autodiff(Enzyme.Reverse, Const(literal), Active,
                 Duplicated(copy(beta), dbl), Active(sigma))[1][2]
             if isfinite(literal(beta, sigma))
-                @test db ≈ dbl rtol = 1e-11
-                @test ds ≈ dsl rtol = 1e-11
+                # At sigma = 1e160 each row's derivative term is a Float64
+                # subnormal (~1e-320), so summing n rows in the literal loop
+                # accumulates O(n * nextfloat(0.0)) rounding error while
+                # remaining ~100x below norm(db) and negligible at normal scales.
+                @test db ≈ dbl rtol = 1e-11 atol = n * nextfloat(0.0)
+                @test ds ≈ dsl rtol = 1e-11 atol = n * nextfloat(0.0)
             end
         end
         ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), beta, 0.7;
