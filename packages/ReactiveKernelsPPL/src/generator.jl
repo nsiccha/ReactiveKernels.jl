@@ -2801,10 +2801,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         # A number every index shares reaches the cell through a per-index
         # column (`_shared_cell_argument`). The arguments read the number
         # itself: computed from it alone, an argument is shared.
-        for name in argument_pergroup
-            value = _shared_cell_argument(plan, name, pergroup)
-            value === nothing || (numbers[name] = value)
-        end
+        merge!(numbers, _shared_cell_numbers(plan, argument_pergroup, pergroup))
         setdiff!(argument_pergroup, keys(numbers))
         computed = Set{Symbol}(keys(numbers))
         for st in body[1:end-1]
@@ -2823,6 +2820,13 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     # The plate zips the per-index values; the cell reads every other input
     # whole by closing over it.
     lanes = Symbol[v for v in inputs if v in pergroup]
+    # A lane holding one number every index shares (`nu` in
+    # `y[i] .~ StudentT.(nu, m, s)`) is read as that number, as the cell
+    # reads any other shared value, not zipped as one copy per index
+    # (`groupplate_on`). What the number alone determines, such as Student t's
+    # normalizer of `nu`, then runs once per evaluation rather than once per
+    # index or entry. Its alias still types the cell's statements below.
+    cell_numbers = _shared_cell_numbers(plan, lanes, pergroup)
     # Select the outer cells at runtime before their inner broadcasts.
     # The dependency classification above distinguishes per-index operands
     # from shared whole arrays. A producer already computed on these rows
@@ -2833,6 +2837,7 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         idx = Symbol(:_ppl_range_indices_, selection.label)
         push!(selection_stmts, :($idx = $(_range_index_read(plan, selection))))
         for (i, value) in enumerate(lanes)
+            haskey(cell_numbers, value) && continue
             value !== response && _selected_cell_value(plan, selection, value) && continue
             selected = Symbol(:_ppl_range_group_, selection.label, :_, i)
             expr = value === response || value === mask ?
@@ -2863,10 +2868,18 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
     end
     nested = response in plan.nested_broadcasts &&
         _nested_array_entries(plan.columns[response])
+    # The cell reads each shared number (`cell_numbers`) in place of its
+    # lane's alias.
+    shared_aliases = Dict{Symbol,Any}(aliases[v] => value for (v, value) in cell_numbers)
     function groupplate_on(sub, statements, result...; total=false)
-        params = [aliases[v] for v in sub]
-        values = [get(selected_lanes, v, v) for v in sub]
-        cellbody = Any[deepcopy(statements)..., result...]
+        zipped = Symbol[v for v in sub if !haskey(cell_numbers, v)]
+        # Values reading only shared numbers keep the cell's other lanes, as
+        # they keep them when they read no lane (`readlanes`).
+        isempty(zipped) && (zipped = Symbol[v for v in lanes if !haskey(cell_numbers, v)])
+        params = [aliases[v] for v in zipped]
+        values = [get(selected_lanes, v, v) for v in zipped]
+        cellbody = Any[_hsubst(st, shared_aliases; shadow = true)
+            for st in Any[deepcopy(statements)..., result...]]
         nested || return plate_expr(values, params, cellbody...)
         outer = [Symbol(p, :_outer) for p in params]
         subject_values = plate_expr(outer, params, cellbody...)
@@ -2957,6 +2970,34 @@ end
 # (`a` in `Normal.(a, sigma)`) gives it too. Anything else, a shared array
 # included, keeps its per-index value: `nothing`.
 _shared_cell_argument(plan::StructuralPlan, value, pergroup::Set{Symbol}) = nothing
+
+# The index and the one value of a dotted cell's per-index column `name`,
+# `plate(collect(indices)) do (index,); value end`; `nothing` for any other
+# definition.
+function _selected_column_value(plan::StructuralPlan, name::Symbol)
+    exprs, _ = _definition_exprs(plan)
+    ex = get(exprs, name, nothing)
+    _selected_plate_indices(ex) === nothing && return nothing
+    length(ex.args[1].args) == 2 && Meta.isexpr(ex.args[2], :->, 2) || return nothing
+    lanes, body = ex.args[2].args
+    Meta.isexpr(lanes, :tuple, 1) && only(lanes.args) isa Symbol &&
+        Meta.isexpr(body, :block) || return nothing
+    statements = Any[a for a in body.args if !(a isa LineNumberNode)]
+    length(statements) == 1 || return nothing
+    return only(lanes.args), only(statements)
+end
+
+# Each of `names` that `_shared_cell_argument` resolves to the number every
+# index shares, mapped to that number.
+function _shared_cell_numbers(plan::StructuralPlan, names, pergroup::Set{Symbol})
+    numbers = Dict{Symbol,Any}()
+    for name in names
+        value = _shared_cell_argument(plan, name, pergroup)
+        value === nothing || (numbers[name] = value)
+    end
+    return numbers
+end
+
 function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
         pergroup::Set{Symbol})
     name = value
@@ -2967,18 +3008,9 @@ function _shared_cell_argument(plan::StructuralPlan, value::Symbol,
             length(only(terms).columns) == 1 || return nothing
         name = only(only(terms).columns)
     end
-    exprs, _ = _definition_exprs(plan)
-    ex = get(exprs, name, nothing)
-    _selected_plate_indices(ex) === nothing && return nothing
-    # `plate(collect(indices)) do (index,); body end`: one lane, the index.
-    length(ex.args[1].args) == 2 && Meta.isexpr(ex.args[2], :->, 2) || return nothing
-    lanes, body = ex.args[2].args
-    Meta.isexpr(lanes, :tuple, 1) && only(lanes.args) isa Symbol &&
-        Meta.isexpr(body, :block) || return nothing
-    index = only(lanes.args)
-    statements = Any[a for a in body.args if !(a isa LineNumberNode)]
-    length(statements) == 1 || return nothing
-    shared = only(statements)
+    column = _selected_column_value(plan, name)
+    column === nothing && return nothing
+    index, shared = column
     reads = _statement_value_reads!(Set{Symbol}(), shared)
     index in reads && return nothing
     isdisjoint(reads, pergroup) || return nothing
@@ -4655,19 +4687,27 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # Preserve a caller's literal types too; only the owned law boundary
     # below may promote a numerical argument.
     thread(value) = value isa Real ? value : _thread_ref!(inputs, value)
+    # A shape argument (`nu`, an extra port) the kernel reads as `Float64`
+    # (`_reads_float64`) needs no promotion there: the law's ports in
+    # `unported` take it as it is.
+    unported = Set{Symbol}()
+    function thread_shape(key::Symbol, value)
+        value isa Symbol && _reads_float64(plan, value) && push!(unported, key)
+        return thread(value)
+    end
     scale_port, scale = _scale_coordinate!(pre, r, plan, ref, :scale)
     sref = thread(scale)
     values = (; location = :location => lpv, scale = scale_port => sref)
     valid = scale_port === :scale ? :($sref > 0) : :($sref > -Inf)
     if r.nu !== nothing
         nu_port, nu = _scale_coordinate!(pre, r, plan, ref, :nu, r.nu, Symbol(r.label, :_nu))
-        nuv = thread(nu)
+        nuv = thread_shape(:nu, nu)
         values = (; values..., nu = nu_port => nuv)
         lower = nu_port === :nu ? 0.0 : -Inf
         valid = :($valid && $nuv > $lower)
     end
     for (port, name) in zip(_location_scale_extra_ports(law), r.extra_predictors)
-        values = merge(values, NamedTuple{(port,)}((port => thread(name),)))
+        values = merge(values, NamedTuple{(port,)}((port => thread_shape(port, name),)))
     end
     ctor = isdefined(PPLGeneratedModels, ref.name) &&
         getglobal(PPLGeneratedModels, ref.name) === getglobal(ref.mod, ref.name) ? ref.name : ref
@@ -4676,10 +4716,17 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # values (including integer state) and other readers keep their types.
     # Caller-authored location-scale kernels retain their declared contract.
     # A law bound in link space takes its port by keyword; the adaptation is
-    # the same for every port.
+    # the same for every port. A `Float64` shape argument is read as it is,
+    # as by scalar priors: a shared `nu` then reaches the kernel itself,
+    # which evaluates what `nu` alone determines once (RK
+    # `_jax_guarded_scalar`). The scale keeps its port: RK's stable rewrites
+    # divide by the unit product `1.0 * exp(x)` of a sampled scale with one
+    # reciprocal before the plate's cells, in the law's lazy arm too
+    # (`_rk_div_by_unit_scale`), and by a bare `exp(x)` there once per cell.
     owned = ref.mod === DistributionKernelSources
     port(value) = owned ? _float64_port(value) : value
-    bindings = map(p -> first(values[p]) => port(last(values[p])), law.ports)
+    bindings = map(p -> first(values[p]) =>
+        (p in unported ? last(values[p]) : port(last(values[p]))), law.ports)
     object = if first.(bindings) == law.ports
         Expr(:call, ctor, last.(bindings)...)
     else
@@ -6313,12 +6360,22 @@ _float64_slot_port(plan::StructuralPlan, value, ref) =
 # elements. A scalar data input also admits its owned absence marker, so it
 # must pass through the numeric boundary instead of redeclaring that input.
 # A caller-owned geometry (`:external`) constrains through caller code.
+# A dotted cell's per-index column whose every index holds one such name
+# (`nu` in `y[i] .~ StudentT.(nu, m, s)`, `_selected_column_value`) holds
+# its `Float64`: read as it is, the cell that shares the number reads the
+# sampled scalar itself (`_cell_broadcast_group`).
 _float64_inputs(plan::StructuralPlan, values) = Set{Symbol}(v for v in values
     if v isa Symbol && _reads_float64(plan, v))
-_reads_float64(plan::StructuralPlan, x::Symbol) =
+function _reads_float64(plan::StructuralPlan, x::Symbol)
     (x ∉ plan.conditioned &&
-        any(p -> p.name === x && p.family !== :external && !_integer_parameter(p), plan.parameters)) ||
-    _value_type(get(plan.columns, x, nothing)) <: AbstractArray{Float64}
+        any(p -> p.name === x && p.family !== :external && !_integer_parameter(p), plan.parameters)) &&
+        return true
+    _value_type(get(plan.columns, x, nothing)) <: AbstractArray{Float64} && return true
+    column = _selected_column_value(plan, x)
+    column === nothing && return false
+    index, value = column
+    return value isa Symbol && value !== index && _reads_float64(plan, value)
+end
 _gamma_rate(v) = :(1 / $v)
 _gamma_rate(v::Union{Bool,Base.BitInteger,Base.IEEEFloat}) = 1 / v
 
