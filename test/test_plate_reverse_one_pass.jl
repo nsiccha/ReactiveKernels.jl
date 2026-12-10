@@ -675,6 +675,16 @@ const crossed = @rkppl begin
     mu = a .+ x .+ sd .* z[group] .+ sd2 .* w[group2]
     y .~ Normal.(mu, sigma)
 end
+const two_slopes = @rkppl begin
+    a ~ Normal(0, 5)
+    b ~ Normal(0, 2)
+    c ~ Normal(0, 2)
+    sigma ~ Exponential(1)
+    tau ~ Exponential(1)
+    z[1:J] .~ Normal.(0, tau)
+    mu = a .+ b .* x .+ c .* w .+ z[group]
+    y .~ Normal.(mu, sigma)
+end
 end
 
 # The warm allocation of one gradient, measured behind a function barrier. At
@@ -901,5 +911,151 @@ gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
     dz = zero(z)
     derivatives, value = differentiate(partial, dz)
     @test value ≈ 0.6sum(z[index]) && dz ≈ expected_z && derivatives[4] ≈ sum(z[index])
+end
+
+@kernel function _pr_int_bool_quotient_kernel(a, b, c, sigma, z, x, w, y, group)
+    terms = plate(x, w, y, z[group]) do xi, wi, yi, gi
+        r = (yi - (a + b * xi + c * wi + gi)) / sigma
+        -0.5 * (r * r) - log(sigma)
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@testset "integer and Bool data columns in quotient-sweep certificates" begin
+    n = 400
+    z = [0.3cos(i) for i in 1:9]
+    sz = zeros(9)
+    g = [mod1(2i, 9) for i in 1:n]
+    x = [0.1 * sin(i) for i in 1:n]
+    k = [mod(i, 5) - 2 for i in 1:n]
+    k32 = Int32.(k)
+    ku8 = UInt8.(mod.(1:n, 5))
+    vb = Bool[isodd(i) for i in 1:n]
+    bv = isodd.(1:n)
+    M_int = hcat(k, k .+ 3)
+    bm = hcat(bv, .!bv)
+    cells = Base.OneTo(n)
+    targets = ((3, 1, 110),)
+
+    # Plain integer, Bool and BitArray operands (and contiguous column views
+    # or gathered integer/Bool vectors) certify with zero allocation.
+    mixed_reads = (view(z, g), x, k, k32, ku8, vb, bv, view(M_int, :, 2), view(bm, :, 2))
+    shadows = (view(sz, g),)
+    @test RK._pr_plain_storage(cells, mixed_reads, shadows)
+    @test ranges_fit(cells, mixed_reads, shadows, targets)
+    @test (@allocated ranges_fit(cells, mixed_reads, shadows, targets)) == 0
+    @test RK._pr_plain_storage(cells, (x, k, vb, bv), (zeros(n),))
+    # Gathered integer/Bool/BitVector operands (including lane-partition views).
+    h = [mod1(3i, 5) for i in 1:n]
+    lanes = collect(1:2:n)
+    half = Base.OneTo(length(lanes))
+    @test RK._pr_plain_storage(cells, (view(z, g), view([1, 2, 0, -4, 5], h), view(bv[1:5], h)), shadows)
+    @test ranges_fit(cells, (view(z, g), view([1, 2, 0, -4, 5], h), view(bv[1:5], h)), shadows, targets)
+    @test ranges_fit(half,
+        (RK._lane_view(view(z, g), lanes), RK._lane_view(view([1, 2, 0, -4, 5], h), lanes), k[lanes]),
+        (RK._pr_regather(sz, RK._lane_view(view(z, g), lanes)),), targets)
+
+    # Writable shadows stay floating-point; non-contiguous slices and Float32
+    # stay uncertified.
+    @test !RK._pr_plain_storage(cells, (x, k), (zeros(Int64, n),))
+    @test !RK._pr_plain_storage(cells, (x, vb), (falses(n),))
+    @test !RK._pr_plain_storage(cells, (x, k), (fill(false, n),))
+    @test !RK._pr_dense_reverse_cells(cells, (x, k), (zeros(Int64, n),))
+    @test !RK._pr_plain_storage(Base.OneTo(2), (view(M_int, 2, :),), (zeros(2),))
+    @test !RK._pr_plain_storage(Base.OneTo(length(1:2:n)), (view(k, 1:2:n),), (zeros(length(1:2:n)),))
+    @test RK._pr_exponents(Float32[1.0f0, 2.0f0]) == RK._PR_BAD_EXPONENTS
+    @test !ranges_fit(cells, (view(z, g), Float32.(x)), shadows, targets)
+
+    # Exact exponent measurement including zeros, Bool/BitVector, typemin(Int64),
+    # and out-of-range Int128 fallback.
+    @test RK._pr_exponents(zeros(Int64, 5)) == RK._PR_NO_EXPONENTS
+    @test RK._pr_exponents(fill(false, 5)) == RK._PR_NO_EXPONENTS
+    @test RK._pr_exponents(falses(5)) == RK._PR_NO_EXPONENTS
+    @test RK._pr_exponents(vb) == (UInt64(1023), UInt64(1023))
+    @test RK._pr_exponents(bv) == (UInt64(1023), UInt64(1023))
+    @test RK._pr_exponents(view(bm, :, 2)) == (UInt64(1023), UInt64(1023))
+    @test RK._pr_exponents([0, typemin(Int64)]) == RK._pr_exponents(Float64(typemin(Int64)))
+    @test RK._pr_within_range(RK._pr_exponents([0, typemin(Int64)]), targets)
+    @test !RK._pr_within_range(RK._pr_exponents(Int128[1, typemax(Int128)]), targets)
+
+    # Check-in-gather admits integer, Bool and BitVector operands at J >= 128
+    # and still rejects Float32.
+    z200 = [0.2cos(i) for i in 1:200]
+    sz200 = zeros(200)
+    g200 = [mod1(i, 200) for i in 1:n]
+    @test RK._pr_check_in_gather(cells, view(z200, g200), view(sz200, g200), (view(z200, g200), x, k, vb, bv))
+    @test !RK._pr_check_in_gather(cells, view(z200, g200), view(sz200, g200), (view(z200, g200), Float32.(x)))
+
+    # End-to-end RKPPL: two_slopes with Int64, Int32 and Vector{Bool} at both
+    # J = 8 (direct certificate) and J = 200 (_pr_check_in_gather), caching
+    # exact exponents in the rule's tape slot with zero warm allocation.
+    y = [0.2 * sin(i) + 0.1 * cos(3i) for i in 1:n]
+    records(r) = Set((low, high) for (low, high) in zip(r[1:2:end], r[2:2:end])
+                     if low != RK._PR_UNMEASURED)
+    for (J, grp) in ((8, [mod1(i, 8) for i in 1:n]), (200, g200))
+        for w in (k, k32, vb)
+            plan = ScheduleModels.two_slopes(; x, w, group = grp, J) | (; y)
+            slots = grouped_one_pass_slots(plan)
+            cached = [slot.exponents for slot in slots if !isempty(slot.exponents)]
+            @test length(cached) == 1
+            @test records(only(cached)) == Set([RK._pr_exponents(x), RK._pr_exponents(w), RK._pr_exponents(y)])
+        end
+    end
+
+    # Out-of-range Int128 column still takes the wide-exponent fallback cleanly
+    # with equal values and gradients.
+    w128 = Int128[isodd(i) ? typemax(Int128) : Int128(0) for i in 1:n]
+    slots128 = grouped_one_pass_slots(ScheduleModels.two_slopes(; x, w = w128, group = g, J = 9) | (; y))
+    cached128 = [slot.exponents for slot in slots128 if !isempty(slot.exponents)]
+    @test length(cached128) == 1
+    @test RK._pr_exponents(w128) in records(only(cached128))
+
+    # Direct @kernel: BitVector (bound) and Int64 (bound) at J = 200.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for bound_w in (bv, k)
+        bound = (; x, w = bound_w, y, group = g200)
+        ad_off = with_plate_reverse(false) do
+            krn = prepare_nonallocating(_pr_int_bool_quotient_kernel, 0.1, 0.2, 0.3, 1.2, z200; bound)
+            prepare_ad(krn, backend, 0.1, 0.2, 0.3, 1.2, z200; active = (:a, :b, :c, :sigma, :z))
+        end
+        krn_on, ad_on = with_plate_reverse(true) do
+            krn = prepare_nonallocating(_pr_int_bool_quotient_kernel, 0.1, 0.2, 0.3, 1.2, z200; bound)
+            krn, prepare_ad(krn, backend, 0.1, 0.2, 0.3, 1.2, z200; active = (:a, :b, :c, :sigma, :z))
+        end
+        @test plate_reverse_report(krn_on) == [:total => "rule"]
+        v_off, g_off = ad_value_and_gradient(ad_off, 0.1, 0.2, 0.3, 1.2, z200)
+        v_on, g_on = ad_value_and_gradient(ad_on, 0.1, 0.2, 0.3, 1.2, z200)
+        @test v_on ≈ v_off rtol = 1e-12
+        for (a, b) in zip(g_on, g_off)
+            @test a ≈ b rtol = 1e-10 atol = 1e-12
+        end
+        slots = [slot for caches in RK._ad_owned_storage(ad_on)
+                 if caches isa Tuple for slot in caches if slot isa RK._PlateTapeSlot]
+        @test length(slots) == 1
+        @test !only(slots).declined
+        @test length(only(slots).tape) == 205
+    end
+
+    # Runtime (non-bound) Vector{Int64} operand with J = 200 so _pr_checked_loop
+    # inspects each read with _pr_low_exponent / _pr_high_exponent(::Int64),
+    # both in the normal range and when extreme scale triggers the retry sweep.
+    bound_rt = (; x, y, group = g200)
+    ad_rt_off = with_plate_reverse(false) do
+        krn = prepare_nonallocating(_pr_int_bool_quotient_kernel, 0.1, 0.2, 0.3, 1.2, z200, k; bound = bound_rt)
+        prepare_ad(krn, backend, 0.1, 0.2, 0.3, 1.2, z200, k; active = (:a, :b, :c, :sigma, :z))
+    end
+    ad_rt_on = with_plate_reverse(true) do
+        krn = prepare_nonallocating(_pr_int_bool_quotient_kernel, 0.1, 0.2, 0.3, 1.2, z200, k; bound = bound_rt)
+        prepare_ad(krn, backend, 0.1, 0.2, 0.3, 1.2, z200, k; active = (:a, :b, :c, :sigma, :z))
+    end
+    for (sigma_val, w_rt) in ((1.2, k), (1e-120, k), (1.2, Int64[isodd(i) ? typemax(Int64) : 0 for i in 1:n]))
+        v_rt_off, g_rt_off = ad_value_and_gradient(ad_rt_off, 0.1, 0.2, 0.3, sigma_val, z200, w_rt)
+        v_rt_on, g_rt_on = ad_value_and_gradient(ad_rt_on, 0.1, 0.2, 0.3, sigma_val, z200, w_rt)
+        @test v_rt_on ≈ v_rt_off rtol = 1e-12
+        for (a, b) in zip(g_rt_on, g_rt_off)
+            @test a ≈ b rtol = 1e-10 atol = 1e-12
+        end
+    end
 end
 end
