@@ -194,7 +194,7 @@ end
 
 @testset "floating arithmetic retains its runtime domain check" begin
     # Separate multiply/subtract rounds to zero; fusion can make it negative.
-    # A host verdict must not turn a checked domain error into a silent NaN.
+    # A host verdict cannot prove the device predicate from that host result.
     ast = quote
         a ~ Normal(0, 1)
         @plate for i in eachindex(x)
@@ -206,15 +206,20 @@ end
     src = jax_source(build_kernel(plan), plan; plate_layout = :padded)
     if rk_jax_available()
         script = CHECK_SETUP * raw"""
-prepared = module.prepare_data(**raw_data(ARGS[1:]))
+raw = raw_data(ARGS[1:])
+prepared = module.prepare_data(**raw)
 assert callbacks(jax.make_jaxpr(vg)(u, **prepared)) > 0
+# Check execution on an unambiguously negative operand. The cancellation
+# case itself also exposes an independent JAX fusion/check inconsistency;
+# benchmark/jax_sqrt_fusion_check.py reproduces it without ReactiveKernels.
+raw["c"] = np.asarray([2.0])
+bad = module.prepare_data(**raw)
 try:
-    value, grad = jax.block_until_ready(jax.jit(vg)(u, **prepared))
+    jax.block_until_ready(jax.jit(vg)(u, **bad))
 except Exception as err:
     assert message in str(err), str(err)
 else:
-    # A backend that does not fuse this expression may return its finite value.
-    assert np.isfinite(value) and np.all(np.isfinite(grad)), (value, grad)
+    raise AssertionError("accepted a negative sqrt operand")
 """
         mktempdir() do dir
             write(joinpath(dir, "module.py"), src.text)
