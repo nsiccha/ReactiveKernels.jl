@@ -53,7 +53,8 @@ using ReactiveKernels.DifferentiationInterface: AutoEnzyme, AutoForwardDiff, Mix
         @test count(asks, logs) == 1  # once per process
         message = string(only(filter(asks, logs)).message)
         @test occursin("can need Enzyme dogfood 72d5d25 or later while another thread allocates", message)
-        @test occursin("one-thread process", message)
+        @test occursin("Move Enzyme to the dogfood tip, which carries the repair", message)
+        @test !occursin("one-thread process", message)
     end
 
     # Preparing a gradient asks according to this process's threads.

@@ -876,7 +876,11 @@ end
 # `julia-1-10-concu-152a4415`, `reactivekernels-use` §7ao). Enzyme's dogfood repair
 # `concurrent_gc_safepoints` (from `72d5d25`) fixes it. Preparing such a gradient in a
 # process with more than one thread, the interactive pool included, asks for that
-# repair. A forward-mode operator runs no reverse pass.
+# repair. Julia 1.12 and later start one interactive thread by default and run the
+# main task there, so a gradient in a spawned task can run beside an allocating main
+# task; §7ao measured failures with one gradient thread beside an allocating
+# interactive thread. The advice names the Enzyme repair: an Enzyme defect is fixed
+# in Enzyme, not routed around. A forward-mode operator runs no reverse pass.
 _enzyme_reverse_part(backend) = false
 _enzyme_reverse_part(::ReactiveKernels.DifferentiationInterface.AutoEnzyme{M}) where {M} =
     !(M <: Enzyme.EnzymeCore.ForwardMode)
@@ -901,9 +905,9 @@ function ReactiveKernels._require_threaded_reverse_repairs(op::Val,
         applies = true,
         context = "while another thread allocates",
         advice = string("Without it, such a gradient can crash the process or return ",
-            "a wrong gradient with no error. Take gradients in a one-thread process (one ",
-            "process per parallel chain), or move Enzyme to the dogfood tip ",
-            "(reactivekernels-use §7ao)."))
+            "a wrong gradient with no error. Interactive threads count, and Julia 1.12 and ",
+            "later start one by default. Move Enzyme to the dogfood tip, which carries the ",
+            "repair (reactivekernels-use §7ao)."))
 end
 
 # A small active vector can carry one forward tangent lane per coordinate.

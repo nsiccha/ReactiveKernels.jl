@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.646
+
+- The warning RK prints when it prepares a native Enzyme reverse gradient in
+  a process with more than one thread, on an Enzyme that cannot report its
+  repairs (0.1.642), now advises only moving Enzyme to the dogfood tip, which
+  carries repair `concurrent_gc_safepoints`. It no longer suggests one-thread
+  processes. It also says why a default Julia 1.12 or later process warns:
+  that process starts an interactive thread and runs the main task there,
+  and interactive threads count. When it warns is unchanged.
+
 ## 0.1.645
 
 - JAX source batches independent copies from a dense matrix row or column
