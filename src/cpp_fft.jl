@@ -3,8 +3,8 @@
 # header-only C++ branch), which `src/pocketfft/` vendors unchanged. A source
 # that transforms carries the header inline, behind its license notice, so it
 # compiles with no include path; a source that does not is unchanged. The
-# inline header differs from the vendored one in one function, its fatal-error
-# handler (`_cpp_pocketfft_header`).
+# inline header differs from the vendored one in two places, its fatal-error
+# handler and the arithmetic of its twiddle angle (`_cpp_pocketfft_header`).
 #
 # The AbstractFFTs extension translates `rfft(x)`, `irfft(X, d)`,
 # `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of a vector of Float64 or
@@ -34,6 +34,15 @@
 # without a reference to any library symbol. RK refuses the zero length
 # pocketfft would, and a length past its size search's limit cannot be held in
 # memory, so only a failed allocation reaches the handler.
+#
+# pocketfft's plan computes the angle step of its twiddle factors as
+# `Thigh(0.25L*pi/n)`: a division in `long double`, although `Thigh`, the
+# precision of the factors, is `double` for the Float64 and Float32 transforms.
+# On x86_64 `long double` is the x87 80-bit format, which the maintainer C
+# exporter refuses, since C has no type with that format on every platform
+# (snag cpp-fft-cbe-long-312f9ae7). The emitted header divides in `Thigh`.
+# Where `long double` is `double` (Apple Silicon, MSVC) that is the angle
+# pocketfft computes; elsewhere it can differ from pocketfft's in its last bit.
 #
 # A gradient through a transform is static Enzyme's ordinary reverse over
 # pocketfft, as for any primal; Enzyme stops on two of pocketfft's memory
@@ -66,13 +75,30 @@ const _CPP_POCKETFFT_FATAL_ERROR = raw"""
 #endif
     }
 """
+# The twiddle angle of `sincos_2pibyn`'s constructor, as the vendored header
+# computes it, and as emitted (above).
+const _POCKETFFT_TWIDDLE_ANGLE = raw"""
+      constexpr auto pi = 3.141592653589793238462643383279502884197L;
+      Thigh ang = Thigh(0.25L*pi/n);
+"""
+const _CPP_POCKETFFT_TWIDDLE_ANGLE = raw"""
+      // ReactiveKernels: the angle in Thigh, where pocketfft divides in long double.
+      constexpr Thigh pi = Thigh(3.141592653589793238462643383279502884197L);
+      Thigh ang = Thigh(0.25)*pi/Thigh(n);
+"""
+# Each change of the emitted header: the vendored text it replaces, named.
+const _CPP_POCKETFFT_CHANGES = (
+    "handle_fatal_error" => (_POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR),
+    "sincos_2pibyn's angle" => (_POCKETFFT_TWIDDLE_ANGLE => _CPP_POCKETFFT_TWIDDLE_ANGLE))
 
-# The header as emitted: the vendored one with the handler replaced.
+# The header as emitted: the vendored one with each change applied.
 function _cpp_pocketfft_header()
-    count(_POCKETFFT_FATAL_ERROR, _POCKETFFT_HEADER) == 1 ||
-        error("the vendored pocketfft header no longer defines handle_fatal_error as ",
-              "_POCKETFFT_FATAL_ERROR quotes it")
-    replace(_POCKETFFT_HEADER, _POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR)
+    for (name, (vendored, _)) in _CPP_POCKETFFT_CHANGES
+        count(vendored, _POCKETFFT_HEADER) == 1 ||
+            error("the vendored pocketfft header no longer has ", name,
+                  " as `_CPP_POCKETFFT_CHANGES` quotes it")
+    end
+    replace(_POCKETFFT_HEADER, map(last, _CPP_POCKETFFT_CHANGES)...)
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++: the
@@ -82,9 +108,11 @@ function _cpp_fft_notice()
     license === nothing && error("the vendored pocketfft header lost its leading license comment")
     "/* RK_CPP_THIRD_PARTY_NOTICE\nThe Fourier transforms of this source are pocketfft's " *
     "(https://github.com/mreineck/pocketfft,\nbranch cpp, commit $(_POCKETFFT_COMMIT)), " *
-    "whose header pocketfft_hdronly.h\nfollows with one change: its handle_fatal_error, " *
+    "whose header pocketfft_hdronly.h\nfollows with two changes. Its handle_fatal_error, " *
     "which pocketfft built without\nexceptions calls on a failure, executes a trap " *
-    "instruction instead of printing to\nstderr and calling abort().\n\n" *
+    "instruction instead of printing to\nstderr and calling abort(). Its sincos_2pibyn " *
+    "computes the angle of its twiddle\nfactors in their own precision (double for " *
+    "float and double transforms) instead\nof long double.\n\n" *
     license.captures[1] * "*/\n"
 end
 
