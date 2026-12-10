@@ -29,8 +29,10 @@ writes accept trailing singleton axes, including `x[:, j]` when `j == 1`.
 Nested array elements preserve aliases and are read-only when extracted.
 Replacing an element containing arrays is refused until mutation escapes
 can retain their storage; array-valued scan outputs remain unsupported.
-The exception runtime refuses nested arrays because copying its
-`std::vector` elements would lose Julia's aliases.
+
+**Breaking:** the exception runtime now refuses nested arrays because copying
+its `std::vector` elements loses Julia's aliases. Use the portable runtime
+for the supported nested results described above.
 
 ## 0.1.638
 
