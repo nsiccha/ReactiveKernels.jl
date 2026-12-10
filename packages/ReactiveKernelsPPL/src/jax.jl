@@ -915,6 +915,48 @@ ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::typeof(_ppl_preconstructed_logdensity), args::Vector{ReactiveKernels._PyVal}) =
     ReactiveKernels._jax_call(ctx, sampling_logdensity, reverse(args))
 
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_mvnormal_observation), args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error(
+        "`_ppl_mvnormal_observation` in host code", ReactiveKernels._jax_where(ctx))
+    length(args) == 2 && all(a -> ReactiveKernels._jax_is_array(a.T), args) ||
+        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_observation, args)
+    mu, S = args
+    k = ReactiveKernels._jax_call(ctx, length, [mu])
+    F = ReactiveKernels._jax_call(ctx, _covariance_cholesky, [S, k])
+    ReactiveKernels._PyVal("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_mvnormal_cholesky_observation), args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error(
+        "`_ppl_mvnormal_cholesky_observation` in host code", ReactiveKernels._jax_where(ctx))
+    length(args) == 2 && all(a -> ReactiveKernels._jax_is_array(a.T), args) ||
+        return ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_observation, args)
+    mu, F = args
+    k = ReactiveKernels._jax_call(ctx, length, [mu])
+    ReactiveKernels._jax_call(ctx, _cholesky_factor_logdet, [F, k])
+    ReactiveKernels._PyVal("None", _JaxLogDensity(_ppl_mvnormal_cholesky_logdensity, [mu, F]), true)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_broadcast_shape_and_width),
+                 typeof(_ppl_shared_shape_and_width),
+                 typeof(_ppl_broadcast_present_info),
+                 typeof(_ppl_prepare_mvnormal_broadcast_cov),
+                 typeof(_ppl_prepare_mvnormal_cholesky_broadcast_cov)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error(
+        "`", nameof(f), "` in host code", ReactiveKernels._jax_where(ctx))
+    ReactiveKernels._PyVal("None", Nothing, true)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_prepare_mvnormal_shared),
+                 typeof(_ppl_prepare_mvnormal_cholesky_shared)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error(
+        "`", nameof(f), "` in host code", ReactiveKernels._jax_where(ctx))
+    args[3]
+end
+
 # These helpers allocate in their inputs' dtype, so a float32 module
 # (`float_type = Float32`) stays float32 where 64-bit mode is on.
 #
@@ -943,6 +985,9 @@ def _rkppl_mvnormal_logpdf(x, mu, S, n, factor):
     return value, ok
 """
 function _jax_mvnormal(ctx::ReactiveKernels._JaxContext, args, factor::Bool, what)
+    if length(args) == 4 && args[4].T === Nothing
+        args = args[1:3]
+    end
     length(args) == 3 && all(a -> ReactiveKernels._jax_is_array(a.T), args) ||
         return nothing
     x, mu, S = args
@@ -970,6 +1015,76 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
     v = _jax_mvnormal(ctx, args, true, "MvNormalCholesky")
     v === nothing ?
         ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_logdensity, args) : v
+end
+
+const _JAX_MVNORMAL_BROADCAST_SUM = """
+def _rkppl_mvnormal_broadcast_sum(obs, mu, cov, present, lengths, factor):
+    obs = jnp.asarray(obs)
+    mu = jnp.asarray(mu)
+    cov = jnp.asarray(cov)
+    k = obs.shape[-1]
+    b_obs, b_mu, b_cov = obs.shape[:-1], mu.shape[:-1], cov.shape[:-2]
+    bs = [b_obs, b_mu, b_cov]
+    if present is not None:
+        present = jnp.asarray(present, dtype=bool)
+        bs.append(present.shape)
+    if lengths is not None:
+        lengths = jnp.asarray(lengths)
+        bs.append(lengths.shape)
+    R = max((len(b) for b in bs), default=0)
+    pad = lambda b: b + (1,) * (R - len(b))
+    bshape = jnp.broadcast_shapes(*(pad(b) for b in bs))
+    n = int(np.prod(bshape)) if bshape else 1
+    if n == 0:
+        return jnp.asarray(0.0, dtype=jnp.result_type(obs, mu, cov, 0.0)), jnp.asarray(True)
+    obs_b = jnp.broadcast_to(obs.reshape(pad(b_obs) + (k,)), bshape + (k,)).reshape((n, k))
+    mu_b = jnp.broadcast_to(mu.reshape(pad(b_mu) + (k,)), bshape + (k,)).reshape((n, k))
+    cov_b = jnp.broadcast_to(cov.reshape(pad(b_cov) + (k, k)), bshape + (k, k)).reshape((n, k, k))
+    if lengths is not None:
+        len_b = jnp.broadcast_to(lengths.reshape(pad(lengths.shape)), bshape).reshape((n,))
+        vals, oks = jax.vmap(lambda x, m, s, l: _rkppl_mvnormal_logpdf(x, m, s, l, factor))(obs_b, mu_b, cov_b, len_b)
+    else:
+        vals, oks = jax.vmap(lambda x, m, s: _rkppl_mvnormal_logpdf(x, m, s, None, factor))(obs_b, mu_b, cov_b)
+    if present is not None:
+        pres_b = jnp.broadcast_to(present.reshape(pad(present.shape)), bshape).reshape((n,))
+        vals = jnp.where(pres_b, vals, 0.0)
+        oks = jnp.where(pres_b, oks, True)
+    return jnp.sum(vals), jnp.all(oks)
+"""
+function _jax_mvnormal_broadcast_sum(ctx::ReactiveKernels._JaxContext, args, factor::Bool, what)
+    length(args) in (4, 5) || return nothing
+    obs, mu, cov = args[1], args[2], args[3]
+    pres = length(args) == 5 ? args[5] : nothing
+    all(a -> ReactiveKernels._jax_is_array(ReactiveKernels._jax_unref(a.T)),
+        pres === nothing ? (obs, mu, cov) : (obs, mu, cov, pres)) || return nothing
+    pres === nothing || isempty(pres.extent) || return nothing
+    ctx.host === nothing || ReactiveKernels._jax_error("`", what, "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_logpdf", _JAX_MVNORMAL)
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvnormal_broadcast_sum", _JAX_MVNORMAL_BROADCAST_SUM)
+    pres_code = pres === nothing ? "None" : pres.code
+    n_idx = something(findfirst(!isempty, (obs.extent, mu.extent, cov.extent)), 0)
+    len_code = n_idx == 0 ? "None" : (obs.extent, mu.extent, cov.extent)[n_idx]
+    pair = ReactiveKernels._jax_bind!(ctx, :mvnormal_sum, ReactiveKernels._PyVal(
+        "_rkppl_mvnormal_broadcast_sum(" * obs.code * ", " * mu.code * ", " * cov.code *
+        ", " * pres_code * ", " * len_code * ", " * (factor ? "True" : "False") * ")",
+        Tuple{Float64,Bool}))
+    ReactiveKernels._jax_call(ctx, ReactiveKernels._runtime_check,
+        [ReactiveKernels._PyVal(pair.code * "[1]", Bool),
+         ReactiveKernels._PyVal(repr(what * ": the " * (factor ? "factor" : "covariance") *
+                                     " is not positive definite"), DomainError)])
+    ReactiveKernels._PyVal(pair.code * "[0]", Float64)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_mvnormal_broadcast_sum), args::Vector{ReactiveKernels._PyVal})
+    v = _jax_mvnormal_broadcast_sum(ctx, args, false, "MvNormal")
+    v === nothing ? ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_broadcast_sum, args) : v
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        ::typeof(_ppl_mvnormal_cholesky_broadcast_sum), args::Vector{ReactiveKernels._PyVal})
+    v = _jax_mvnormal_broadcast_sum(ctx, args, true, "MvNormalCholesky")
+    v === nothing ?
+        ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_broadcast_sum, args) : v
 end
 
 ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,

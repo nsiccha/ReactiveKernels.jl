@@ -181,6 +181,108 @@ end
     end
 end
 
+struct _CountedSliceCov <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    reads::Base.RefValue{Int}
+end
+Base.size(A::_CountedSliceCov) = size(A.data)
+function Base.getindex(A::_CountedSliceCov, i::Int, j::Int)
+    A.reads[] += 1
+    return A.data[i, j]
+end
+
+@testset "latent varying-mean slices share covariance factorization with zero per-row gradient allocs" begin
+    S0 = [1.4 0.2; 0.2 0.8]
+    L0 = Matrix(cholesky(S0).L)
+    badS = [1.0 0.0; 0.0 -1.0]
+    G_small = 10
+    mus10 = [[0.1 * sin(g), -0.2 * cos(g)] for g in 1:G_small]
+
+    # Direct read count confirms one factorization for shared Ref(S) / [S]
+    # and per-row factorization for row-varying Ss.
+    C = _CountedSliceCov(S0, Ref(0))
+    B10 = [0.2 * sin(g + 2j) for g in 1:G_small, j in 1:2]
+    C.reads[] = 0
+    v_shared = ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+        ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10), C)
+    @test C.reads[] == 5
+    @test v_shared ≈ sum(logpdf(MvNormal(mus10[g], S0), B10[g, :]) for g in 1:G_small)
+    C.reads[] = 0
+    v_c1 = ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+        ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10),
+        ReactiveKernelsPPL._SliceElements([C]))
+    @test C.reads[] == 5 && v_c1 ≈ v_shared
+    C.reads[] = 0
+    v_vary = ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+        ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10),
+        ReactiveKernelsPPL._SliceElements(fill(C, G_small)))
+    @test C.reads[] == 5 * G_small && v_vary ≈ v_shared
+
+    # Non-PD covariance refused once (shared) and per-row (varying).
+    @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+        ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10), badS)
+    @test_throws ArgumentError ReactiveKernelsPPL._mvnormal_varying_slices_logpdf(
+        ReactiveKernelsPPL._SliceRows(), B10, ReactiveKernelsPPL._SliceElements(mus10),
+        ReactiveKernelsPPL._SliceElements([S0, badS, fill(S0, G_small - 2)...]))
+
+    # Full @rkppl latent model with sampled S = L * L' and mus::Vector{Vector{Float64}}:
+    # exact gradient + strictly zero bytes per row (allocs(G=400) == allocs(G=40)).
+    m_shared_cov = @rkppl begin
+        L_scales[1:2] .~ Exponential.(1)
+        L_L_corr ~ LKJCholesky(2, 2)
+        L = L_scales .* L_L_corr
+        S = L * L'
+        eachrow(B[1:G, 1:2]) .~ MvNormal.(mus, Ref(S))
+    end
+    m_shared_chol = @rkppl begin
+        L_scales[1:2] .~ Exponential.(1)
+        L_L_corr ~ LKJCholesky(2, 2)
+        L = L_scales .* L_L_corr
+        eachrow(B[1:G, 1:2]) .~ MvNormalCholesky.(mus, Ref(L))
+    end
+    m_shared_t = @rkppl begin
+        L_scales[1:2] .~ Exponential.(1)
+        L_L_corr ~ LKJCholesky(2, 2)
+        L = L_scales .* L_L_corr
+        S = L * L'
+        eachrow(B[1:G, 1:2]) .~ MvTDist.(Ref(nu), mus, Ref(S))
+    end
+    for (m, is_t) in ((m_shared_cov, false), (m_shared_chol, false), (m_shared_t, true))
+        allocs = Int[]
+        for G in (40, 400)
+            mus = [[0.2 * sin(g), -0.3 * cos(g)] for g in 1:G]
+            p = is_t ? m(; G, mus, nu=5.0) : m(; G, mus)
+            b = build_kernel(p)
+            u = [0.1 * sin(i) for i in 1:b.layout.total]
+            q = prepare_sampler(b, p, u; backend=REVERSE)
+            grad = zeros(length(u))
+            val, _ = sampler_value_and_gradient!(q, grad, u)
+            sampler_value_and_gradient!(q, grad, u)
+            push!(allocs, @allocated sampler_value_and_gradient!(q, grad, u))
+            if G == 40
+                primal = prepare_query(b, p, :sampler)
+                @test val ≈ primal(u)
+                # Spot-check gradient on covariance parameters (1:3) and slices (4:9).
+                h = cbrt(eps(Float64))
+                for idx in (1, 2, 3, 4, 5, 8, 9)
+                    up, um = copy(u), copy(u)
+                    up[idx] += h; um[idx] -= h
+                    @test grad[idx] ≈ (primal(up) - primal(um)) / (2h) rtol=2e-6 atol=2e-6
+                end
+                # Pointwise factor selection matches individual slice law.
+                nt = constrain(b.layout, u)
+                Lg = nt.L_scales .* nt.L_L_corr
+                Sg = Lg * Lg'
+                law = is_t ? MvTDist(5.0, mus[2], Sg) : MvNormal(mus[2], Sg)
+                catalogue = density_factors(b, bind_data(p))
+                selected = select_factors(catalogue; kind=:prior, site=:B, entries=2)
+                @test prepare_query(b, p, selected)(u) ≈ logpdf(law, nt.B[2, :])
+            end
+        end
+        @test allocs[2] == allocs[1]
+    end
+end
+
 @testset "row assembly retains width and empty shape" begin
     @test ReactiveKernels._stack_rows([[1, 2], [3, 4]], 2, 2) == [1 2; 3 4]
     @test size(ReactiveKernels._stack_rows(Vector{Float64}[], 3, 0)) == (0, 3)
