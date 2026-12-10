@@ -291,9 +291,13 @@ _det_embedded_ops(ast) = _det_embedded_ops!(Any[], ast)
     @test copied_data[2] === data[2]
 end
 
-# A child holding a plate, called under a lazy arm, is prepared when its caller
-# is defined and embedded in the caller's body whole (`_KernelPreparedChild`):
-# its plan and recipes carry the value ids of its build.
+# A child holding a plate, called under a lazy arm that the native lowering
+# keeps as one operation (here a branch inside arithmetic), is prepared when its
+# caller is defined and embedded in the caller's body whole
+# (`_KernelPreparedChild`): its plan and recipes carry the value ids of its
+# build. A top-level lazy branch over such a child lowers from its arms instead
+# (`_BranchRegion`, branch_regions.jl, RK 0.1.569): the taken arm's program is
+# emitted inline, and no child is embedded.
 _DET_ARM_CHILD_DEFINITIONS = (
     :(@kernel _det_arm_child(ys::Vector{Float64}, mu::Float64) = begin
         out::Vector{Float64} = plate(ys) do y
@@ -302,31 +306,39 @@ _DET_ARM_CHILD_DEFINITIONS = (
         return sum(out)
     end),
     :(@kernel _det_arm_parent(ys::Vector{Float64}, limit::Float64, mu::Float64) = begin
+        tail::Float64 = 2.0 * (limit < mu ? _det_arm_child(ys, mu) : 0.0)
+        return tail
+    end),
+    :(@kernel _det_region_parent(ys::Vector{Float64}, limit::Float64, mu::Float64) = begin
         tail::Float64 = limit < mu ? _det_arm_child(ys, mu) : 0.0
         return tail
     end))
 
-function _det_arm_build()
+function _det_arm_build(parent::Symbol = :_det_arm_parent)
     mod = Module(gensym(:DetBuild))
     Core.eval(mod, :(using ReactiveKernels))
     foreach(definition -> Core.eval(mod, definition), _DET_ARM_CHILD_DEFINITIONS)
-    Core.eval(mod, :_det_arm_parent)
+    Core.eval(mod, parent)
+end
+
+function _det_prepared_children(ast)
+    found = Any[]
+    walk(n) = (n isa QuoteNode && n.value isa ReactiveKernels._KernelPreparedChild && push!(found, n.value);
+               n isa Expr && foreach(walk, n.args))
+    walk(ast)
+    found
 end
 
 @testset "a prepared child under a lazy arm does not name its build" begin
     RK = ReactiveKernels
     k1, k2 = prepare(_det_arm_build()), prepare(_det_arm_build())
-    children(ast) = (found = Any[];
-        walk(n) = (n isa QuoteNode && n.value isa RK._KernelPreparedChild && push!(found, n.value);
-                   n isa Expr && foreach(walk, n.args));
-        walk(ast); found)
-    c1, c2 = children(code_expr(k1)), children(code_expr(k2))
+    c1, c2 = _det_prepared_children(code_expr(k1)), _det_prepared_children(code_expr(k2))
     @test length(c1) == 1 && length(c2) == 1
     @test only(c1).kernel.plan.have != only(c2).kernel.plan.have  # distinct builds' value ids
     @test typeof(k1) === typeof(k2)
     ys = [0.5, 1.0, -0.25]
     @test k1(ys, 0.2, 1.0) == k2(ys, 0.2, 1.0)
-    @test k1(ys, 0.2, 1.0) ≈ sum(-abs2(y - 1.0) / 2 for y in ys)
+    @test k1(ys, 0.2, 1.0) ≈ 2 * sum(-abs2(y - 1.0) / 2 for y in ys)
     @test k1(ys, 2.0, 1.0) == 0.0
     # The body's copy calls the same compiled child.
     copy = RK._embedded_execution_copy(only(c1))
@@ -334,6 +346,16 @@ end
     @test copy.kernel.f === only(c1).kernel.f
     @test copy(ys, 1.0) == only(c1)(ys, 1.0)
     @test isempty(copy.kernel.plan.recipes)
+end
+
+@testset "a top-level lazy branch over a plate child does not name its build" begin
+    k1, k2 = prepare(_det_arm_build(:_det_region_parent)), prepare(_det_arm_build(:_det_region_parent))
+    @test isempty(_det_prepared_children(code_expr(k1)))  # the arm's program is inline
+    @test typeof(k1) === typeof(k2)
+    ys = [0.5, 1.0, -0.25]
+    @test k1(ys, 0.2, 1.0) == k2(ys, 0.2, 1.0)
+    @test k1(ys, 0.2, 1.0) ≈ sum(-abs2(y - 1.0) / 2 for y in ys)
+    @test k1(ys, 2.0, 1.0) == 0.0
 end
 
 @testset "a generated name is a function of the definition and its position" begin
