@@ -9,7 +9,6 @@ ReactiveKernels
 ├── ReactiveKernelsDistributionKernels
 │   ├── ReactiveKernelsKernelExamples
 │   └── ReactiveKernelsPPLExamples
-├── ReactiveKernelsPPL
 ├── ReactiveKernelsBatchingExamples
 └── ReactiveKernelsCompatibilityExamples
 
@@ -19,13 +18,28 @@ docs → every package above
 `ReactiveKernelsDistributionKernels` owns the reusable mathematical
 `KernelSpec`s. The PPL *examples* package imports those specs and owns seven nested model
 modules; it does not copy their formulas or flatten their colliding exports.
-`ReactiveKernelsPPL` is the thin PPL compiler: it consumes a typed structural
-plan and generates fittable `@kernel` programs (layout, transforms,
-preprocessing, sampler queries).
+Despite its name it does not depend on ReactiveKernelsPPL: its models are
+hand-written `@kernel` graphs.
 The general kernel-example package owns the distribution gallery, bijectors,
 and runnable core walkthrough. Batching remains a separate
 package because its public boundary includes DifferentiationInterface cache
 semantics. Compatibility examples are isolated from current authoring examples.
+
+## ReactiveKernelsPPL
+
+ReactiveKernelsPPL, the thin PPL compiler that turns `@rkppl` models into
+fittable `@kernel` programs, lived in this directory until version 0.1.396. It
+now has its own repository,
+[nsiccha/ReactiveKernelsPPL.jl](https://github.com/nsiccha/ReactiveKernelsPPL.jl),
+with its full history, its tests and its documentation at
+<https://nsiccha.github.io/ReactiveKernelsPPL.jl/>. Changes to it land there.
+
+ReactiveKernels' own tests and benchmarks that use an `@rkppl` model as their
+example input load ReactiveKernelsPPL from that repository at the commit
+`[sources.ReactiveKernelsPPL]` in this directory's `Project.toml` pins. Move
+the pin forward like any dependency pin.
+
+## Setup
 
 Julia 1.10 is still supported, so its package manager ignores `[sources]` and
 does not provide the newer workspace mechanism. Materialize the local paths
@@ -38,34 +52,9 @@ julia --startup-file=no --project=docs docs/make.jl
 ```
 
 `packages/test.jl` tests every package by default. Package names restrict it to
-those packages, and `--exclude=<name>` skips one. `RKPPL_TEST_SHARD=k/N` runs
-the k-th of N groups of ReactiveKernelsPPL test files, balanced by the minutes
-each file took in hosted CI (`packages/ReactiveKernelsPPL/test/shard_minutes.toml`).
-Hosted `Run tests` runs that
-suite as parallel shards, because a single job cannot finish it within GitHub's
-360-minute job limit. A failing test or test file does not stop the suite: every
+those packages, and `--exclude=<name>` skips one.
+A failing test or test file does not stop the suite: every
 later file still runs, and the run then fails, listing each recorded failure.
-
-`RKPPL_TEST_FILES=a.jl,b.jl` runs only the named ReactiveKernelsPPL test files;
-earlier files still load, with their tests removed, for the helpers later files
-use.
-
-The `rkppl-current` CI job runs contract, layout, preprocessing, generator,
-query, and corpus tests on Julia-current (`1`), alongside the full Julia 1.10
-shards. Generator and query tests cover fresh-method world age and explicit
-Enzyme Reverse gradients against independent references. Reproduce this
-focused native leg with the current Julia executable:
-
-```sh
-julia --startup-file=no packages/setup_ppl_native.jl /tmp/rkppl-native
-RKPPL_TEST_FILES=test_contract.jl,test_layout.jl,test_preprocessing.jl,test_generator.jl,test_query.jl,test_corpus.jl \
-julia --startup-file=no --check-bounds=yes --project=/tmp/rkppl-native packages/ReactiveKernelsPPL/test/runtests.jl
-```
-
-The setup script copies PPL's dependency UUIDs, test extras and compatibility
-bounds into the given environment and develops this checkout's core,
-distribution-kernel, and PPL packages together. The current leg is focused
-acceptance coverage, not the complete suite.
 
 The checked-in `[sources]` entries become useful automatically on newer Julia
 versions; `setup.jl` remains the Julia-1.10-compatible source of local path
@@ -76,6 +65,8 @@ the OutputSignatures numerical metadata API from the root `Project.toml` through
 The exact source checkouts persist in `.rk-deps` beside the active environment.
 This prevents a nested-package setup from resolving an older metadata interface.
 `setup.jl` also pins
-unregistered test-only dependencies (MutatingFunctions) by URL and revision:
+unregistered test-only dependencies (MutatingFunctions, from
+`ReactiveKernelsPPLExamples/Project.toml`) by URL and revision, and develops
+ReactiveKernelsPPL from an exact checkout of its pinned commit the same way:
 `Pkg.test` builds its sandbox from the pruned parent manifest, so a test
 extra that is neither registered nor pinned there fails to resolve.

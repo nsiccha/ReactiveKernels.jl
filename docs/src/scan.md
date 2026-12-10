@@ -53,4 +53,4 @@ final_only = prepare(recurrence; want=:final)
 
 An empty sequence produces an empty collected output; consumers such as `last` still require nonempty data. `include_init=true` includes the initial carry in the returned trajectory. Use `@scan` for indexed recurrences with explicit seeds and reads of earlier entries; see its [reference](api.md).
 
-The [discrete-latent example](discrete-latents.md) uses a distribution kernel whose forward computation is sequential and whose latent-state probabilities depend on the complete observation sequence.
+The [discrete-latent example](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/discrete-latents) uses a distribution kernel whose forward computation is sequential and whose latent-state probabilities depend on the complete observation sequence.

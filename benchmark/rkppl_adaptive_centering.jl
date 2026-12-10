@@ -10,7 +10,7 @@ include(joinpath(pkgdir(ReactiveKernelsPPL), "test", "centering", "runtests.jl")
 const ACT = AdaptiveCenteringTests
 
 # Execute the displayed guide example without maintaining a second copy.
-guide = read(joinpath(pkgdir(ReactiveKernels), "docs", "src", "rkppl.md"), String)
+guide = read(joinpath(pkgdir(ReactiveKernelsPPL), "docs", "src", "rkppl.md"), String)
 section = split(guide, "## Adaptive partial centering"; limit = 2)[2]
 example = match(r"```@example adaptive_centering\n(.*?)\n```"s, section).captures[1]
 module CenteringGuide

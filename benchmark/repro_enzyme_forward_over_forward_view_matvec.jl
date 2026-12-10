@@ -11,8 +11,8 @@
 # ReactiveKernels' third-order directional derivatives (`prepare_ad_third`,
 # reverse over forward over forward) inherit this: an RKPPL program reads its
 # coefficients as views of the unconstrained vector, so a design-matrix
-# linear predictor meets this shape (`packages/ReactiveKernelsPPL/test/
-# test_query_derivatives.jl`). Enzyme snag `nested-forward-o-9434176c`.
+# linear predictor meets this shape (ReactiveKernelsPPL.jl's
+# `test/test_query_derivatives.jl`). Enzyme snag `nested-forward-o-9434176c`.
 #
 # Cause: libEnzyme's forward-mode BLAS rules scale a product's output tangent
 # by `beta` instead of overwriting it when `beta == 0`, and a forward-mode

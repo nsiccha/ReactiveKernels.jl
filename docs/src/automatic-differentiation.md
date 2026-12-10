@@ -97,4 +97,4 @@ Preparation checks that the prepared program is type stable. With native Enzyme,
 
 Derivative rules for an owned mathematical primitive belong to one [derivative graph](manual-derivative-rules.md). The native primal and the derivative use that graph's selected computations.
 
-The [Eight-schools example](eight-schools.md) explains the density and coordinate boundary that a sampler differentiates.
+The [Eight-schools example](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/eight-schools) explains the density and coordinate boundary that a sampler differentiates.

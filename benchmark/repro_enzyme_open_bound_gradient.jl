@@ -4,7 +4,7 @@
 # Reduced from an RKPPL truncated Normal whose scalar bound datum is infinite:
 # `truncated.(Normal.(a, s), lo, 2.0)` with `lo = -Inf`, or
 # `truncated.(Normal.(a, s), 0.0, hi)` with `hi = Inf`
-# (`packages/ReactiveKernelsPPL/test/test_evidence_edgecases.jl`). The loop
+# (ReactiveKernelsPPL.jl's `test/test_evidence_edgecases.jl`). The loop
 # guards the omitted endpoint, so no arm that runs reads it. LLVM still moves
 # the endpoint's standardization `(lo - m) / s` out of the loop, where it is
 # infinite, and ordinary Enzyme Reverse multiplies its zero adjoint by an

@@ -1,7 +1,7 @@
 using ReactiveKernels, ReactiveKernelsPPL
 import BayesianRegressionModels
 isdefined(@__MODULE__, :GPBindingModels) ||
-    include(joinpath(@__DIR__, "..", "..", "packages", "ReactiveKernelsPPL", "test", "gp_binding_fixtures.jl"))
+    include(joinpath(pkgdir(ReactiveKernelsPPL), "test", "gp_binding_fixtures.jl"))
 
 module GPBindingLibrary
 using ReactiveKernels, ReactiveKernelsPPL

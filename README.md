@@ -31,7 +31,8 @@ The documentation has four entry points:
 - [Examples](https://nsiccha.github.io/ReactiveKernels.jl/dev/bound-regression): evaluated graphs with visible results and diagnostics.
 - [Reference](https://nsiccha.github.io/ReactiveKernels.jl/dev/api): exported interfaces and their contracts.
 
-The nested [ReactiveKernelsPPL package](packages/ReactiveKernelsPPL) adds
+[ReactiveKernelsPPL](https://github.com/nsiccha/ReactiveKernelsPPL.jl)
+([documentation](https://nsiccha.github.io/ReactiveKernelsPPL.jl/)) adds
 probabilistic declarations, coordinate transformations and log-density queries.
 Core ReactiveKernels does not select an inference algorithm.
 
