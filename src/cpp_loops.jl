@@ -195,7 +195,7 @@ end
 function _cpp_generator_sum(ctx, generator, initial)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
     child = _cpp_subcontext(ctx)
-    loops = Tuple{String,String,Vector{String},Symbol}[]
+    loops = Tuple{String,String,Vector{String},Symbol,Any}[]
     for iterator in generator.args[2:end]
         iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
             _cpp_error(ctx, "filtered or destructured generator is not translated yet")
@@ -203,8 +203,19 @@ function _cpp_generator_sum(ctx, generator, initial)
         sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
         setup = splice!(child.lines, (start + 1):length(child.lines))
         index = _cpp_name!(child, iterator.args[1])
-        push!(loops, (index, sequence.code, setup, iterator.args[1]))
+        parent = _cpp_subcontext(child)
         child.locals[iterator.args[1]] = _CppValue(index, eltype(sequence.T))
+        code = sequence.code
+        if _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
+            code = _cpp_name!(child, :sequence)
+            line = "const auto $code = $(sequence.code);"
+            push!(setup, line)
+            _cpp_may_set_error(line) && push!(setup, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+            _cpp_bounds_loop!(child, parent, iterator.args[1], child.locals[iterator.args[1]],
+                              sequence.T, code, generator.args[1])
+        end
+        proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
+        push!(loops, (index, code, setup, iterator.args[1], proof))
     end
     body = _cpp_subcontext(child)
     value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
@@ -213,11 +224,14 @@ function _cpp_generator_sum(ctx, generator, initial)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
     _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
     marks = Any[]
-    setups = [setup for (_, _, setup, _) in loops]
+    heads = Int[]
+    setups = [setup for (_, _, setup, _, _) in loops]
     # An inner iterator's sequence can read an outer element.
     reads = (generator.args[1], (iterator.args[2] for iterator in generator.args[2:end])...)
-    for (index, sequence, setup, symbol) in loops
+    for (index, sequence, setup, symbol, proof) in loops
         append!(child.lines, setup)
+        proof === nothing || append!(child.lines, proof.lines)
+        push!(heads, length(child.lines))
         _cpp_line!(child, "for (" * _cpp_range_element("auto", index, symbol, reads...) * " : $sequence) {")
         push!(marks, _cpp_loop_mark!(child, body.lines, value.code, setups...))
     end
@@ -227,9 +241,10 @@ function _cpp_generator_sum(ctx, generator, initial)
         "$name += $(value.code);")
     # Each level's mark follows its index, so the next level's setup is freed
     # with the iteration that allocated it.
-    for mark in reverse(marks)
+    for (i, mark) in Iterators.reverse(enumerate(marks))
         mark === nothing || push!(child.lines, _cpp_loop_release(mark))
         _cpp_line!(child, "}")
+        i == length(loops) && _cpp_bounds_version!(child, heads[i], loops[i][5], generator.args[1])
     end
     _cpp_line!(child, "return $name;")
     _CppValue(_cpp_wrap(ctx, child.lines, T), T)

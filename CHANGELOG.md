@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.637
+
+Portable C++ loops and generator sums can prove vector indices in bounds
+over a runtime `Int64` unit range and omit repeated access comparisons.
+Only stable vector bindings and known integer index operations enter the
+proof. Overflow or an unproved range preserves the original checked path,
+including lazy accesses, early exits and first-error ordering. A fixed
+checked/unchecked specialization retains one emitted loop body independent
+of data lengths. The ordinary static Enzyme derivative follows that body.
+
 ## 0.1.635
 
 Portable C++ dense `Float64`/`Float32` matrix-vector products and their
