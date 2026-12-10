@@ -18,9 +18,8 @@ same values but give (1, 0) at a tie natively.
 ## Stable rewrites
 
 Unless `simplify = false` (0.1.617 and later), recipes take native
-preparation's stable form, reading their inputs' statements but not across a
-plate cell: `log(exp(u))` is `u`, `log(1 + exp(u))` is `log1pexp(u)`. Values
-and gradients stay finite.
+preparation's stable form, also across statements but not plate cells, so
+values and gradients stay finite: `log(exp(u))` is `u`.
 
 ## Vectors and matrices
 
