@@ -80,6 +80,8 @@ Natively the backend differentiates the kernel `prepare` runs. A call prepares n
 
 Read the sample counts beside the times. Julia samples all threads, so a short sampling window in a multithreaded process can yield few observations of the thread running the gradient. For example, `ad_cost_profile(ad, q, data, scale; seconds=0.2, min_samples=100, max_sample_seconds=2)` gives each pass an initial 0.2 seconds and extends a sparse pass up to two seconds. The result includes the actual counts if either pass falls short. The default uses one window per pass.
 
+A process that has compiled much code, such as a long test run or a session that built many models, collects far fewer samples per second than a fresh one. Each sample stops the measured thread while Julia's profiler unwinds its stack, and on Linux the unwinder looks up each frame it has not cached in a list of every object the process has compiled ([JuliaLang/julia#65482](https://github.com/JuliaLang/julia/issues/65482)). A 0.5-second window that collects over 500 samples in a fresh process collected 52, and then a single gradient sample, at the end of a long test run. A pass that ends with fewer samples than `min_samples`, or fewer than 20 when no `min_samples` is given, warns with its count. Pass `min_samples` and `max_sample_seconds` there, or profile in a fresh process.
+
 Warnings from the program's value and Julia-code audits are at most 8 KiB per
 message (RK 0.1.630). Long details are explicitly summarized. Rebuilding the
 same source call path with fresh generated function types does not repeat

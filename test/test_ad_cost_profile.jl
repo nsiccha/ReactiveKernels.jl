@@ -85,13 +85,18 @@ end
     profile(; kwargs...) = ad_cost_profile(f, f; allocations = false, kwargs...)
     # A one-nanosecond first window cannot supply eight samples at 100 µs
     # intervals. Reaching the target exercises additional windows for both passes.
-    p = profile(; seconds = 1e-9, min_samples = 8, max_sample_seconds = 2)
+    # A pass that reaches its target does not warn.
+    p = @test_logs min_level = Base.CoreLogging.Warn profile(;
+        seconds = 1e-9, min_samples = 8, max_sample_seconds = 2)
     @test p.primal_samples >= 8 && p.gradient_samples >= 8
     @test sum(part.primal_samples for part in p.parts) == p.primal_samples
     @test sum(part.gradient_samples for part in p.parts) == p.gradient_samples
     @test Profile.init() == before
-    # An exhausted cap returns the samples it has, even if the target is unreachable.
-    capped = profile(; seconds = 0.005, min_samples = typemax(Int), max_sample_seconds = 0.01)
+    # An exhausted cap returns the samples it has, even if the target is
+    # unreachable, and each pass that falls short says so with its count.
+    capped = @test_logs (:warn, r"the value pass collected \d+ running samples? of its thread") (
+        :warn, r"the gradient pass collected \d+ running samples? .*JuliaLang/julia#65482"s) profile(;
+        seconds = 0.005, min_samples = typemax(Int), max_sample_seconds = 0.01)
     @test capped.profiled && max(capped.primal_samples, capped.gradient_samples) < typemax(Int)
     @test !profile(; seconds = 0.01, threshold = Inf, min_samples = 8).profiled
     @test_throws ArgumentError profile(; min_samples = -1)
@@ -281,7 +286,10 @@ end
     k = prepare(spec; have = (:theta, :x, :y), want = :total)
     ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), theta, x, y; active = :theta)
     value, gradient = ad_value_and_gradient(ad, theta, x, y)
-    p = ad_cost_profile(ad, theta, x, y; seconds = 0.5)
+    # A process that has compiled much code collects fewer samples a second
+    # (JuliaLang/julia#65482), so the passes sample until they have enough.
+    p = ad_cost_profile(ad, theta, x, y; seconds = 0.5, min_samples = 101,
+                        max_sample_seconds = 20)
     @test p isa ADCostProfile
     @test p.profiled
     @test p.ratio ≈ p.gradient_seconds / p.primal_seconds

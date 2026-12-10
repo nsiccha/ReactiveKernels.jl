@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.639
+
+- `ad_cost_profile` warns when its value or gradient pass ends with fewer
+  running samples than `min_samples`, or fewer than 20 when no `min_samples`
+  is given. The warning gives the count and the seconds sampled. A process
+  that has compiled much code collects far fewer samples per second, because
+  Julia's profiler stops the sampled thread while libunwind looks up each
+  uncached frame in a list of every compiled object (JuliaLang/julia#65482). A
+  long test run collected 52, then 1 gradient sample in a 0.5-second window.
+  Such a profile was returned without comment, with parts that read as mostly
+  zero.
+
 ## 0.1.638
 
 Native `@kernel` and `@traceable` calls to AbstractFFTs' `fft`, `bfft`,
