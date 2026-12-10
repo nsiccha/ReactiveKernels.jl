@@ -14,6 +14,8 @@ module CppWorkspaceTests
 # or later), which the exported C checks also cover where `RK_CPP_CBE` names
 # llvm-cbe.
 using ReactiveKernels, Test, Libdl
+import Eigen_jll
+const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 # Arrays made by the call, one pair per loop iteration (freed by the loop's
 # `release_to`) and one per element inside it.
@@ -101,15 +103,7 @@ end
 
 # The same status, value and derivatives of a gradient call, bit for bit.
 same_bits(a, b) = a[1] == b[1] && a[2] === b[2] && reinterpret(UInt64, a[3]) == reinterpret(UInt64, b[3]) && a[4] === b[4]
-# What exported C may leave to the platform: the C allocator and memory
-# functions, and thread-local storage of a shared object. The C compiler adds
-# the linker's `_GLOBAL_OFFSET_TABLE_` and, where its stack protector is on by
-# default (Ubuntu's gcc), `__stack_chk_fail`. Where `_FORTIFY_SOURCE` is on by
-# default at -O2 (Ubuntu's gcc again), it calls a memory function's checked
-# form when it sees the destination's size, as for a copy into a block just
-# allocated. None of these comes from the source.
-const EXPORTED_C_SYMBOLS = Set(["malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "__tls_get_addr",
-    "_GLOBAL_OFFSET_TABLE_", "__stack_chk_fail", "__memcpy_chk", "__memmove_chk", "__memset_chk"])
+isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "exported_c_symbols.jl"))
 
 const SIZES = (7, 3, 0, 7, 50, 1)
 # `n` points from -1.5 to 2.0; one point is 0.75.
@@ -140,7 +134,7 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
         mktempdir() do dir
             file, library = joinpath(dir, "workspace.cpp"), joinpath(dir, "workspace." * Libdl.dlext)
             write(file, arrays * record * COUNTER)
-            run(`$compiler -std=c++17 -O2 -fPIC -shared -fno-exceptions $file $WRAP -o $library`)
+            run(`$compiler -std=c++17 -O2 -fPIC -shared -fno-exceptions -isystem $EIGEN_INCLUDE $file $WRAP -o $library`)
             # The library exports the entries and none of the workspace functions.
             exported = filter(l -> occursin(r" T ", l), readlines(`nm -D --defined-only $library`))
             @test sort!([split(l)[end] for l in exported]) ==
@@ -224,11 +218,11 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
         file = joinpath(dir, "gradients.cpp")
         write(file, gradients * record_gradient * COUNTER)
         ll = joinpath(dir, "p.ll")
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $ll`)
         libraries = Pair{String,String}[]
         # The caller's pool is the workspace's under RK_CPP_ENZYME_POOL.
         pool_ll = joinpath(dir, "pool.ll")
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -DRK_CPP_ENZYME_POOL -S -emit-llvm $file -o $pool_ll`)
+        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -DRK_CPP_ENZYME_POOL -S -emit-llvm $file -o $pool_ll`)
         function build(option, ll = ll)
             e, o = joinpath(dir, "e$option.ll"), joinpath(dir, "o$option.bc")
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin $(isempty(option) ? String[] : [option]) -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $e`;

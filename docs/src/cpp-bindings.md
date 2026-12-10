@@ -14,11 +14,12 @@ no header is parsed and no description of the inputs is kept by hand.
 
 ## Entries
 
-`cpp_entry` takes `cpp_source`'s arguments, translates the cut once with the
-portable runtime, and returns a `CppEntry`. Its `source` is the text
-`cpp_source(...; runtime = :portable)` returns, and `cpp_header(entry)` its C
-header. Pass entries, one or a vector, to the binding functions, so that each
-cut is translated once however many files are written from it.
+`cpp_entry` translates portable cuts and returns a `CppEntry`. Its
+`source` equals `cpp_source(...; runtime = :portable)`; `cpp_header(entry)`
+gives its header. Pass entries individually or as a vector to binding
+functions. From ReactiveKernels 0.1.631, concatenated sources share identical
+private helpers, including sub-kernel gradients and derivative-rule adapters,
+while retaining each public entry's ABI. Sources also compile independently.
 
 ```@example cppbindings
 using ReactiveKernels

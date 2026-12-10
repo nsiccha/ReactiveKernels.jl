@@ -28,8 +28,8 @@ DEALINGS IN THE SOFTWARE.
 
 function _cpp_digamma(ctx, args)
     length(args) == 1 || _cpp_error(ctx, "digamma takes one operand")
-    value = _cpp_value(ctx, only(args))
-    value.T === Float64 || _cpp_error(ctx, "digamma requires a Float64 operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T === Float64 || _cpp_error(ctx, "digamma requires a Float64 or integer operand")
     get!(ctx.helpers.cache, :digamma_runtime) do
         push!(ctx.helpers.definitions, _cpp_digamma_runtime())
         true

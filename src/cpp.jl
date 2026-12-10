@@ -102,10 +102,13 @@ mutable struct _CppContext
     # Locals the arms of an enclosing conditional assign first and this path
     # has not assigned yet, with that conditional's `_CppBranchLocal`.
     pending::Dict{Symbol,Any}
+    # Range proofs owned by enclosing runtime loops. Helpers start afresh;
+    # lexical subcontexts share a loop's collected, pure pre-loop checks.
+    bounds::Vector{Any}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
     String[], Set{String}(), Dict{String,Int}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
-    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}())
+    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}(), Any[])
 
 _cpp_error_text(ctx, parts...) = string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
@@ -300,12 +303,54 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.numbers, ctx.stack, Any[], declarations,
-                ctx.features, ctx.helpers, unbound, ctx.ownership, pending)
+                ctx.features, ctx.helpers, unbound, ctx.ownership, pending, copy(ctx.bounds))
+end
+
+# A namespace-scope helper has no locals or storage from its caller. Its name
+# allocator is local too: translating another entry, or a call before this
+# one, must not change its definition. Nested lambdas still share this scope.
+function _cpp_helper_context(ctx; mod = ctx.source_module, captures = ctx.captures)
+    sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(), mod, captures)
+    sub.taken = Set(["rk_context", "rk_rk_helper_gradient_call"])
+    union!(sub.taken, ("rk_helper" * suffix for suffix in
+        ("", "_gradient", "_tape", "_augment", "_reverse", "_emit", "_emit_augment", "_emit_reverse")))
+    union!(sub.taken, _cpp_rule_slot.(_CPP_RULE_SCALAR))
+    sub.numbers = Dict{String,Int}()
+    sub.ownership = _CppOwnership()
+    empty!(sub.bounds)
+    sub
+end
+
+# Only generated identifiers are renamed, never string/character literals or
+# comments. In particular, a program may print a string naming a helper.
+const _CPP_IDENTIFIER_TOKENS = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*[\s\S]*?\*/|\b[A-Za-z_][A-Za-z0-9_]*\b"
+_cpp_rename_identifiers(source, names) =
+    replace(source, _CPP_IDENTIFIER_TOKENS => token -> get(names, token, token))
+
+# One private definition unit: a function, or a primal together with its AD
+# adapter, tape type and registrations. Callees already have content-derived
+# names. Hashing the complete resolved C++ therefore includes the signature,
+# ownership operations, constants and AD activity, without using Julia object
+# identity or runtime inputs. Guards let independently emitted sources repeat
+# the unit in one translation unit, and keep each source usable by itself.
+function _cpp_shared_helper!(ctx, definition, symbols = ("rk_helper",))
+    definition = _cpp_resolve_branch_locals(ctx, definition)
+    digest = bytes2hex(SHA.sha256(definition))
+    name = "rk_shared_" * digest
+    names = Dict(s => replace(s, "rk_helper" => name) for s in symbols)
+    definition = _cpp_rename_identifiers(definition, names)
+    guard = "RK_CPP_HELPER_" * uppercase(digest)
+    push!(ctx.helpers.definitions, "#ifndef $guard\n#define $guard\n" * definition * "#endif\n")
+    name
 end
 # `completed(child)` runs where the body completes, before it returns its value
-# (`_cpp_body!`).
+# (`_cpp_body!`). A body that returns `nothing` runs for its effects: its call
+# is a statement here, and its value the `nothing` that holds no C++ storage
+# (`_cpp_is_nothing`), unless the body is `lazy`, an arm a conditional runs
+# only on its path, which keeps its call as the value's code.
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
-                     captures = ctx.captures, arguments = Symbol[], completed = nothing)
+                     captures = ctx.captures, arguments = Symbol[], completed = nothing,
+                     lazy = false)
     if locals !== nothing && completed === nothing && _cpp_is_portable(ctx)
         called = _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         called === nothing || return called
@@ -353,6 +398,9 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     if isempty(types) && (_cpp_is_bottom(value) || any(_cpp_is_bottom, child.returns))
         return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     end
+    # A body that returns `nothing` (a helper that only checks its arguments).
+    isempty(types) && _cpp_returns_nothing(value) &&
+        return _cpp_effects!(ctx, _CppValue(_cpp_wrap(ctx, child.lines, Nothing), Nothing); lazy)
     isempty(types) && _cpp_error(ctx, "source body returns no numerical value")
     T = first(types)
     all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
@@ -363,6 +411,16 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.fresh &&
         push!(ctx.ownership.fresh, code)
     _CppValue(code, T, owned)
+end
+
+_cpp_returns_nothing(value) = value isa _CppValue && value.T === Nothing
+# A `nothing` value whose code has effects (a call, a conditional of calls),
+# as a statement, then the `nothing` that holds no storage; or, when `lazy`,
+# the value itself, which its conditional runs on its path.
+function _cpp_effects!(ctx, value; lazy = false)
+    (lazy || isempty(value.code)) && return value
+    _cpp_line!(ctx, value.code * ";")
+    _CppValue("", Nothing)
 end
 
 # A called source body (a source record's generated body, a recipe source or a
@@ -405,9 +463,7 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     _cpp_called(ctx, called, parameters)
 end
 function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature)
-    name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, _cpp_function_hint(ctx)))
-    sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(), mod, captures)
-    sub.ownership = _CppOwnership()
+    sub = _cpp_helper_context(ctx; mod, captures)
     params = String["rk_cpp::context& rk_context"]
     for (argument, entry) in zip(arguments, signature)
         operand = locals[argument]
@@ -425,9 +481,11 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     types = Any[v.T for v in sub.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
+        _cpp_returns_nothing(value) && !_cpp_is_bottom(value) && !any(_cpp_is_bottom, sub.returns) &&
+            return _cpp_define_function!(sub, Nothing, true, params, sub.lines)
         _cpp_is_bottom(value) || any(_cpp_is_bottom, sub.returns) ||
             _cpp_error(ctx, "source body returns no numerical value")
-        return _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
+        return _cpp_define_function!(sub, Union{}, true, params, sub.lines)
     end
     T = first(types)
     all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
@@ -435,7 +493,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     owned = _cpp_common_owned(T, [v.owned for v in escaping if v isa _CppValue && v.T == T])
     # Returning an allocation that no local holds returns new storage on every call.
     fresh = isempty(sub.returns) && value isa _CppValue && value.code in sub.ownership.fresh
-    _cpp_define_function!(ctx, name, T, owned, params, sub.lines; fresh)
+    _cpp_define_function!(sub, T, owned, params, sub.lines; fresh)
 end
 # A prepared plan called as a value (a prepared kernel, a kernel, a scan's step
 # or a plate's cell) becomes a function the same way, its HAVE inputs the
@@ -453,10 +511,7 @@ function _cpp_plan_function_call(ctx, p, args)
     key = (:plan, _CppSame(p), Tuple(signature))
     called = get(ctx.helpers.cache, key, nothing)
     if called === nothing
-        hint = join((v.name for v in p.want), "_")
-        name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, isempty(hint) ? "kernel" : hint))
-        sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
-        sub.ownership = _CppOwnership()
+        sub = _cpp_helper_context(ctx)
         params = String["rk_cpp::context& rk_context"]
         values = Dict{ValueId,Any}()
         for (v, a, entry) in zip(p.have, args, signature)
@@ -467,11 +522,11 @@ function _cpp_plan_function_call(ctx, p, args)
         end
         outs = _cpp_plan_body!(sub, p, values)
         called = if any(_cpp_is_bottom, outs)
-            _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
+            _cpp_define_function!(sub, Union{}, true, params, sub.lines)
         else
             result = length(outs) == 1 ? only(outs) : _cpp_tuple(outs)
             _cpp_line!(sub, "return " * result.code * ";")
-            _cpp_define_function!(ctx, name, result.T, result.owned, params, sub.lines)
+            _cpp_define_function!(sub, result.T, result.owned, params, sub.lines)
         end
         ctx.helpers.cache[key] = called
     end
@@ -479,13 +534,13 @@ function _cpp_plan_function_call(ctx, p, args)
 end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
-function _cpp_define_function!(ctx, name, T, owned, params, lines; fresh = false)
+function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots(["if (rk_context.error) return $returned;"; lines]), "\n")
     body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
     helpers = ctx.helpers
-    push!(helpers.definitions, "static $type $name(" * join(params, ", ") * ") {\n" * body * "\n}\n")
+    name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
     (; name, T, owned, fresh)
@@ -515,6 +570,8 @@ function _cpp_called(ctx, called, parameters)
         _cpp_line!(child, called.T === Union{} ? code * ";" : "return " * code * ";")
         code = _cpp_wrap(ctx, child.lines, called.T; owned = called.owned)
     end
+    # A function returning `nothing` runs for its effects (`_cpp_lambda`).
+    called.T === Nothing && return _cpp_effects!(ctx, _CppValue(code, Nothing))
     called.fresh && push!(ctx.ownership.fresh, code)
     _CppValue(code, called.T, called.owned)
 end
@@ -534,14 +591,6 @@ _cpp_parameter_representable(T) =
     T in _CPP_SCALAR_TYPES || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T)))
-# The function's name: the output or callee the call lowers, from the stack
-# that names where an error arose.
-function _cpp_function_hint(ctx)
-    isempty(ctx.stack) && return "call"
-    head = first(split(first(split(ctx.stack[end], ", ")), "("))
-    names = collect(eachmatch(r"[A-Za-z_][A-Za-z0-9_]*", head))
-    isempty(names) ? "call" : last(names).match
-end
 # One number per distinct body, found by the body object first; bodies equal
 # in value and in the type of every literal (`_CppEqual`) share it.
 _cpp_body_id!(ctx, body) = get!(ctx.helpers.bodies, body) do
@@ -815,7 +864,8 @@ function _cpp_assign!(ctx, lhs, value)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_index(child, _cpp_expr(child, lhs.args[2]))
         append!(ctx.lines, child.lines)
-        _cpp_store!(ctx, array.code, index, value.code)
+        proof = _cpp_bounds_proof!(ctx, array, lhs.args[1], lhs.args[2])
+        _cpp_store!(ctx, array.code, index, value.code; proof)
         return value
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
@@ -1262,6 +1312,9 @@ function _cpp_statement!(ctx, ex)
             return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
         elseif ex.head === :block
             return _cpp_body!(ctx, ex)
+        elseif _cpp_is_broadcast_assignment(ex)
+            value = _cpp_broadcast_assign!(ctx, ex)
+            return _cpp_is_bottom(value) ? value : nothing
         elseif ex.head === :local
             for declaration in ex.args
                 _cpp_local_declaration!(ctx, declaration)
@@ -1311,6 +1364,8 @@ function _cpp_statement!(ctx, ex)
             _cpp_merge_owned!(ctx, paths)
             return bottom ? _CppValue("", Union{}) : nothing
         elseif ex.head === :for
+            nest = _nested_loop_iterations(ex)
+            nest === ex || return _cpp_statement!(ctx, nest)
             iterator = ex.args[1]
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
@@ -1338,19 +1393,26 @@ function _cpp_statement!(ctx, ex)
                 else
                     child.locals[iterator.args[1]] = iteration
                 end
+                _cpp_bounds_loop!(child, ctx, iterator.args[1], iteration, iterable.T, sequence, ex.args[2])
                 _cpp_body!(child, ex.args[2])
                 child
             end
+            proofs = _cpp_bounds_lines(child, ctx)
+            splice!(ctx.lines, (head + 1):head, proofs)
+            head += length(proofs)
             # The mark goes between the sequence and the loop.
             mark = _cpp_loop_mark!(ctx, child.lines)
             if mark !== nothing
                 insert!(ctx.lines, head + 1, pop!(ctx.lines))
+                head += 1
                 release = _cpp_loop_release(mark, _cpp_loop_roots(ctx, ex))
                 pushfirst!(child.lines, release)
             end
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
             _cpp_line!(ctx, "}")
+            proof = length(child.bounds) > length(ctx.bounds) ? last(child.bounds) : nothing
+            _cpp_bounds_version!(ctx, head, proof, ex.args[2])
             mark === nothing || push!(ctx.lines, release)
             return
         elseif ex.head === :while
@@ -1360,7 +1422,7 @@ function _cpp_statement!(ctx, ex)
             isempty(declarations.declarations) || _cpp_error(ctx,
                 "local declarations in a while condition are not translated yet")
             condition, child = _cpp_loop!(ctx, ex) do
-                local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
+                local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]; lazy = true))
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2])
                 _cpp_body!(child, ex.args[2])
@@ -1459,6 +1521,12 @@ function _cpp_expr(ctx, ex)
             push!(kw, key => value)
         end
         start = length(ctx.lines)
+        result = _cpp_dims_reduction(ctx, f, args, kw)
+        if result !== nothing
+            # `dims` is read while translating, so its local may stay unread.
+            _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
+            return result
+        end
         result = _cpp_source_call(ctx, f, args, kw)
         _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
         result === nothing || return result
@@ -1505,7 +1573,8 @@ function _cpp_expr(ctx, ex)
             mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, ex.args[2]; result = true)
             _cpp_settle_owned!(ctx, mark)
-            return _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
+            value = _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
+            return value.T === Nothing ? _cpp_effects!(ctx, value) : value
         end
         return _cpp_lambda(ctx, ex)
     elseif ex.head in (:if, :elseif)
@@ -1520,10 +1589,12 @@ function _cpp_expr(ctx, ex)
             _cpp_branch_epilogue!(child, slots)
             push!(completing, child.locals)
         end
-        left = _cpp_lambda(ctx, ex.args[2]; completed)
-        right = _cpp_lambda(ctx, ex.args[3]; completed)
+        left = _cpp_lambda(ctx, ex.args[2]; completed, lazy = true)
+        right = _cpp_lambda(ctx, ex.args[3]; completed, lazy = true)
         _cpp_branch_close!(ctx, slots, completing)
-        return _cpp_conditional(ctx, condition, left, right)
+        value = _cpp_conditional(ctx, condition, left, right)
+        # Arms that return `nothing` run for their effects (`_cpp_lambda`).
+        return value.T === Nothing ? _cpp_effects!(ctx, value) : value
     elseif ex.head in (:&&, :||)
         left = _cpp_expr(ctx, ex.args[1])
         decided = _cpp_static_condition(left)
@@ -1539,7 +1610,7 @@ function _cpp_expr(ctx, ex)
         left = _cpp_boolean(ctx, left)
         # The right operand runs on one path only, so its locals stay unassigned on the other.
         _cpp_branch_unbound!(ctx, ex.args[2])
-        right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
+        right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]; lazy = true))
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
         head = _cpp_expr(ctx, ex.args[1])
@@ -1564,7 +1635,10 @@ function _cpp_expr(ctx, ex)
         append!(ctx.lines, child.lines)
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
         _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index)
-        code = "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")"
+        proof = _cpp_bounds_proof!(ctx, array, ex.args[1], ex.args[2])
+        code = proof === nothing ?
+            "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")" :
+            "rk_cpp::bounded_get(rk_context, $(array.code), $(_cpp_index(ctx, index)), $proof)"
         eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(array.T))
     elseif ex.head === :tuple
@@ -1640,6 +1714,12 @@ function _cpp_expr(ctx, ex)
     elseif ex.head === :macrocall
         name = ex.args[1]
         name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
+    elseif ex.head === :curly
+        return _cpp_curly(ctx, ex)
+    elseif ex.head === :string
+        return _cpp_interpolation(ctx, ex)
+    elseif _cpp_is_broadcast_assignment(ex)
+        return _cpp_broadcast_assign!(ctx, ex)
     end
     _cpp_error(ctx, "source construct `", ex.head, "` is not translated yet: ", ex)
 end
@@ -1806,6 +1886,24 @@ function _cpp_alias_equal(ctx, a::_CppValue, b::_CppValue)
     _cpp_error(ctx, "alias consistency for ", a.T, " is not translated yet")
 end
 
+# A record whose fields are read: `std::get` returns a reference into the
+# record. A record no local holds (a call's result, a `std::make_tuple`, a
+# wrapped body) is a temporary that C++ destroys at the end of its statement,
+# so a field of it that a later line binds by reference (`auto&& rk_argument =
+# std::get<0>(kernel_two(rk_context, rk_n));`) would read a destroyed handle.
+# Such a record is held in a local first, as `t = two(n); t[1]` holds it
+# (snag `portable-c-eleme-62626b3e`). A local, a parameter and a field of one
+# already name storage that outlives the statement.
+_cpp_names_storage(code) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ||
+    ((m = match(r"^std::get<[0-9]+>\((.*)\)$", code)) !== nothing && _cpp_names_storage(m.captures[1]))
+function _cpp_held_record(ctx, value::_CppValue)
+    _cpp_names_storage(value.code) && return value
+    name = _cpp_name!(ctx, :record)
+    _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+    _cpp_pass_storage!(ctx, value.code, name, false)
+    _CppValue(name, value.T, value.owned, value.literal)
+end
+
 # The field `field` of a record, the named tuple a kernel body reads as
 # `record.field` and `record_input` reads for a port, or a factorization's
 # factor (`_cpp_factor_field`, cpp_linalg.jl): the element at its position.
@@ -1816,6 +1914,7 @@ function _cpp_field(ctx, value::_CppValue, field::Symbol)
         _cpp_factor_types(value.T) !== nothing ? _cpp_factor_field(ctx, value.T, field) :
         _cpp_error(ctx, "field access on ", value.T)
     i === nothing && _cpp_error(ctx, "no field `$field` in ", value.T)
+    value = _cpp_held_record(ctx, value)
     _CppValue("std::get<$(i-1)>(" * value.code * ")", _cpp_record_type(value.T, i),
               _cpp_field_owned(value.owned, i))
 end
@@ -1880,6 +1979,7 @@ function _cpp_kernel_object_field(ctx, value::_CppValue, field::Symbol)
     O, P = value.T.parameters
     names = fieldnames(P)
     i = findfirst(==(field), names)
+    value = _cpp_held_record(ctx, value)
     i === nothing || return _CppValue("std::get<$(i-1)>(" * value.code * ")", fieldtype(P, i),
                                       _cpp_field_owned(value.owned, i))
     object = get(ctx.helpers.cache, (:kernel_object, O), nothing)
@@ -2042,7 +2142,7 @@ function _cpp_call(ctx, f, args)
         # checks. Integer inputs retain their precision through the unary form.
         rounded = _cpp_call(ctx, f, Any[value])
         return _cpp_call(ctx, T, Any[rounded])
-    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, abs, floor, ceil, isfinite, isnan, isinf)
+    elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
         name = f === abs ? "abs" : name
@@ -2051,7 +2151,7 @@ function _cpp_call(ctx, f, args)
         f in (floor, ceil) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
-        prefix = f in (log, log1p, sqrt, sin, cos, tan) ? "rk_cpp::" : "std::"
+        prefix = f in (log, log1p, sqrt, sin, cos, tan, atanh) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
     elseif f === LogExpFunctions.log1mexp
         return _cpp_log1mexp(ctx, args)
@@ -2143,6 +2243,7 @@ function _cpp_call(ctx, f, args)
             lit isa Integer || _cpp_error(ctx, "tuple index must be structural")
             i = Int(lit)
             1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
+            a = _cpp_held_record(ctx, a)
             return _CppValue("std::get<$(i-1)>(" * a.code * ")", fieldtype(a.T, i), _cpp_field_owned(a.owned, i))
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
@@ -2467,8 +2568,8 @@ _cpp_external_call(ctx, f, args) = nothing
 # differentiates only the selected form, and `log`'s domain check still
 # reports a positive `x` as Julia's `log` does.
 function _cpp_log1mexp(ctx, args)
-    value = _cpp_value(ctx, only(args))
-    value.T <: AbstractFloat || _cpp_error(ctx, "log1mexp requires a floating point operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "log1mexp requires a floating point or integer operand")
     name = _cpp_name!(ctx, :log1mexp_operand)
     _cpp_line!(ctx, "auto $name = $(value.code);")
     threshold = _cpp_literal(ctx, value.T(-log(big(2)))).code
@@ -2556,9 +2657,19 @@ function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal},
     _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
 end
 
+# SpecialFunctions' and LogExpFunctions' scalar functions take any real
+# operand and compute in `float(x)`: `loggamma(3)` is `loggamma(3.0)`. Their
+# translations convert an integer or `Bool` operand as the `float` translation
+# does, and keep a floating-point one.
+function _cpp_float_operand(ctx, x)
+    value = _cpp_value(ctx, x)
+    value.T <: Integer && value.T in _CPP_SCALAR_TYPES || return value
+    _cpp_value(ctx, _cpp_call(ctx, float, Any[value]))
+end
+
 function _cpp_loggamma(ctx, args)
-    value = _cpp_value(ctx, only(args))
-    value.T <: AbstractFloat || _cpp_error(ctx, "loggamma requires a floating point operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "loggamma requires a floating point or integer operand")
     # A gradient entry supplies the `digamma` Enzyme's derivative of `lgamma` calls.
     push!(ctx.features, Symbol(:loggamma_, value.T))
     _CppValue("rk_cpp::loggamma($(value.code))", value.T)
@@ -2572,9 +2683,9 @@ end
 function _cpp_gamma_inc(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "gamma_inc with ", length(args),
         " arguments is not translated yet; the two-argument form is")
-    values = _cpp_value.(Ref(ctx), args)
+    values = [_cpp_float_operand(ctx, arg) for arg in args]
     all(value -> value.T === Float64, values) || _cpp_error(ctx,
-        "gamma_inc requires two Float64 operands, got ", Any[value.T for value in values])
+        "gamma_inc requires two Float64 or integer operands, got ", Any[value.T for value in values])
     names = String[]
     for value in values
         name = _cpp_name!(ctx, :gamma_inc_operand)
@@ -2615,8 +2726,8 @@ end
 # infinite operand has a value and NaN propagates, so neither runtime mode
 # needs a domain guard or an error channel for them.
 function _cpp_error_function(ctx, name, args)
-    value = _cpp_value(ctx, only(args))
-    value.T <: AbstractFloat || _cpp_error(ctx, name, " requires a floating point operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, name, " requires a floating point or integer operand")
     _CppValue("std::$name($(value.code))", value.T)
 end
 
@@ -2958,6 +3069,10 @@ template<class T> auto tan(T x) {
   if (std::isinf(x)) throw std::domain_error("RK tan domain");
   return std::tan(x);
 }
+template<class T> auto atanh(T x) {
+  if (x < -1.0 || x > 1.0) throw std::domain_error("RK atanh domain");
+  return std::atanh(x);
+}
 // Whether the integer x is a value of the integer type T, compared by value
 // whatever the signedness of either type.
 template<class T, class U> bool integer_fits(U x) {
@@ -3191,6 +3306,7 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_bounds.jl")
 include("cpp_complex.jl")
 include("cpp_fft.jl")
 include("cpp_errors.jl")
@@ -3200,7 +3316,9 @@ include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
+include("cpp_base_operations.jl")
 include("cpp_linalg.jl")
+include("cpp_matvec.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")
 include("cpp_entry.jl")

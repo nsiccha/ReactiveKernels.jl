@@ -169,7 +169,7 @@ end
     total::Float64 = sum(lp)
     return total
 end
-# The square of a scaled residual in three more spellings.
+# The square of a scaled residual in multiple spellings.
 @kernel squared_abs2(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
     lp = plate(y, mu) do yi, mi
         -0.5 * abs2((yi - mi) / sigma) - log(sigma)
@@ -181,6 +181,30 @@ end
     lp = plate(y, mu) do yi, mi
         z = (yi - mi) / sigma
         -0.5 * (z * z) - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_product_nary(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -0.5 * z * z - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_product_left(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        (-0.5 * z) * z - log(sigma)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel squared_neg_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -z * z / 2 - log(sigma)
     end
     total::Float64 = sum(lp)
     return total
@@ -203,6 +227,25 @@ end
     lp = plate(y) do yi
         z = yi / scale
         z * z
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# Two different scales on the same residual: must not combine into one factor
+# because extreme opposite scales can cancel overflow/underflow.
+@kernel squared_two_scales(y::Vector{Float64}, mu::Vector{Float64}, s1::Float64, s2::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        ((yi - mi) / s1) * ((yi - mi) / s2) - log(s1)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# Literal-weighted product without a runtime scale: `-0.5 * d * d` stays
+# finite at `1.5e154` and must not be reordered to `-0.5 * d^2`.
+@kernel unscaled_weighted_product(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        d = yi - mi
+        -0.5 * d * d - log(sigma)
     end
     total::Float64 = sum(lp)
     return total
@@ -426,10 +469,15 @@ end
     @test occursin(":condition", _code(prepare(statement_guard)))
 end
 
-@testset "squared quotients retain the scaled residual" begin
+@testset "the scale leaves a square however it is written" begin
     moved(k) = occursin("#factored_factor", _code(k))
+    power = prepare(authored_normal)
+    @test moved(power)
     for kernel in (quotient_abs2, quotient_product)
         k = prepare(kernel)
+        @test _factored(k)
+        @test moved(k)
+        @test occursin("_plate_square_sum_usable", _code(k))
         for (x, scale) in ((1e-170, 1e-150), (1e-160, 1e-150), (1e-150, 1e-150),
                            (1e160, 1e10), (2.0, 1.3))
             y = [x]
@@ -442,21 +490,31 @@ end
             @test ds ≈ -2 * z^2 / scale
         end
     end
-    for kernel in (squared_abs2, squared_product, squared_inline)
+    for kernel in (squared_abs2, squared_product, squared_product_nary,
+                   squared_product_left, squared_neg_product, squared_inline)
         k = prepare(kernel)
         literal = prepare(kernel; simplify = false)
         @test _factored(k)
+        @test moved(k)
+        @test occursin("_plate_square_sum_usable", _code(k))
         @test _loops(k.ast) == 2 * _loops(literal.ast)
         for sigma in (0.7, 2.0, 1e-3, 3e5)
             @test k(Y, MU, sigma) ≈ literal(Y, MU, sigma) rtol = 1e-14
+            if kernel !== squared_neg_product
+                @test k(Y, MU, sigma) == power(Y, MU, sigma)
+            end
             g, gl = _gradient(k, Y, MU, sigma), _gradient(literal, Y, MU, sigma)
             @test g[1] ≈ gl[1] rtol = 1e-13
             @test g[2] ≈ gl[2] rtol = 1e-13
+            if kernel !== squared_neg_product
+                @test g == _gradient(power, Y, MU, sigma)
+            end
         end
         # Extreme scales and data: the plate's own loop decides each of these.
         for (y, mu, sigma) in ((Y, MU, 0.0), (Y, MU, Inf), (Y, MU, 1e-160), (Y, MU, 1e160),
                                ([1.0, 1.0], [1.0, 1.0], 0.0), ([NaN, 1.0], [0.0, 0.0], 0.7),
-                               ([Inf, 1.0], [0.0, 0.0], 0.7), ([1e160, 1.0], [0.0, 0.0], 1e10))
+                               ([Inf, 1.0], [0.0, 0.0], 0.7), ([1e160, 1.0], [0.0, 0.0], 1e10),
+                               ([1e-170], [0.0], 1e-150))
             v, vl = k(y, mu, sigma), literal(y, mu, sigma)
             @test _agrees(v, vl; rtol = 1e-14)
             if isfinite(vl)
@@ -467,6 +525,15 @@ end
         end
         @test k(Float64[], Float64[], 0.7) == literal(Float64[], Float64[], 0.7) == 0.0
     end
+    # Two independent scales must not be combined across the product; a
+    # literal-weighted unscaled product keeps its evaluation order at 1.5e154.
+    k, literal = prepare(squared_two_scales), prepare(squared_two_scales; simplify = false)
+    @test !moved(k)
+    @test k([1e150], [0.0], 1e200, 1e-200) == literal([1e150], [0.0], 1e200, 1e-200) == Inf
+    k, literal = prepare(unscaled_weighted_product), prepare(unscaled_weighted_product; simplify = false)
+    @test !moved(k)
+    @test isfinite(k([1.5e154], [0.0], 1.0))
+    @test k([1.5e154], [0.0], 1.0) == literal([1.5e154], [0.0], 1.0)
     # A product of two different cell values is not a square, and a residual
     # with a live scalar location keeps its division: nothing moves.
     k, literal = prepare(cross_product), prepare(cross_product; simplify = false)
@@ -615,12 +682,14 @@ end
         @test isempty(ad_call_findings(ad, positive, 0.2, 0.0))
     end
     @test occursin("_unused_1", _code(prepare(eager_guard)))
-    for kernel in (squared_abs2, squared_product)
+    for kernel in (squared_abs2, squared_product, squared_product_nary,
+                   squared_product_left, squared_inline)
         k = prepare(kernel)
         @test isempty(findings(k, (Vector{Float64}, Vector{Float64}, Float64)))
         ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), Y, MU, 0.7;
             active = (:mu, :sigma), native_forward_batch = false)
         @test isempty(ad_call_findings(ad, Y, MU, 0.7))
+        @test isempty(ad_call_findings(ad, Y, MU, 0.0))
     end
 end
 

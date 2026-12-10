@@ -2018,6 +2018,10 @@ function _pr_summand_key(x, defs::Dict{Symbol,Any}, bound::Dict{Symbol,Any}, nor
         haskey(bound, x) && return key(bound[x])
         d = get(defs, x, nothing)
         d isa _PRAlias && return key(d.rhs)
+        if d isa _PRCall && d.f === Base.abs2 && length(d.args) == 1
+            k = key(d.args[1])
+            return _pr_product_key(k, k)
+        end
         if d isa _PRCall && length(d.args) == 2
             (d.f === Base.:* || d.f === _native_mul) &&
                 return _pr_product_key(key(d.args[1]), key(d.args[2]))
@@ -2148,15 +2152,29 @@ const _PRSpanGather = SubArray{Float64,1,<:_PRSpanParent,Tuple{Vector{Int}}}
 # A gather through one index vector, of plain storage or of another gather:
 # `_pr_plain_gather` follows the composition down to its storage.
 const _PRPlainGather = SubArray{Float64,1,<:AbstractVector{Float64},Tuple{Vector{Int}}}
+# Read-only operands may also gather plain numeric or BitArray storage.
+const _PRPlainOperandGather = SubArray{<:Any,1,<:AbstractVector,Tuple{Vector{Int}}}
 # DenseArray is extensible, and a StridedVector can have a user-defined
 # parent or index range whose getindex reads other storage.
 const _PRPlainIndex = Union{Int,UnitRange{Int},Base.Slice{Base.OneTo{Int}},Base.OneTo{Int}}
 const _PRPlainVector{T} = Union{Vector{T},SubArray{T,1,<:Array{T},<:Tuple{Vararg{_PRPlainIndex}}}}
+const _PRPlainNumeric = Union{Float32,Float64,Base.BitInteger,Bool}
+const _PRPlainBitVector = Union{BitVector,SubArray{Bool,1,<:BitArray,<:Tuple{Vararg{_PRPlainIndex}}}}
+# Writable shadows stay floating-point; read-only operands also admit plain
+# integer, Bool and BitArray storage (cells promote them to Float64, and
+# overlap checks inspect a BitArray's backing `chunks`).
 _pr_contiguous_vector(x) = x isa _PRPlainVector{<:Union{Float32,Float64}} && stride(x, 1) == 1
+_pr_contiguous_operand(x) = x isa _PRPlainVector{<:_PRPlainNumeric} && stride(x, 1) == 1
+_pr_contiguous_operand(x::_PRPlainBitVector) = true
+@inline _pr_storage_ref(x) = x
+@inline _pr_storage_ref(x::BitVector) = x.chunks
+@inline _pr_storage_ref(x::SubArray{Bool,1,<:BitArray}) = parent(x).chunks
+@inline _pr_storage_overlaps(a, b) =
+    _contiguous_storage_overlaps(_pr_storage_ref(a), _pr_storage_ref(b))
 @inline _pr_clear_storage(a, ::Tuple{}) = true
 @inline function _pr_clear_storage(a, others::Tuple)
     b = first(others)
-    (b === nothing || !_contiguous_storage_overlaps(a, b)) && _pr_clear_storage(a, Base.tail(others))
+    (b === nothing || !_pr_storage_overlaps(a, b)) && _pr_clear_storage(a, Base.tail(others))
 end
 @inline _pr_disjoint_shadows(values, ::Tuple{}) = true
 @inline function _pr_disjoint_shadows(values, shadows::Tuple)
@@ -2168,8 +2186,8 @@ _pr_span_possible(cells, value, shadow, operands) = false
 @inline _pr_span_operands(::Tuple{}, cells, value, storage) = true
 @inline function _pr_span_operands(operands::Tuple, cells, value, storage)
     x = first(operands)
-    (x === value || (_pr_contiguous_vector(x) &&
-        axes(x) == (cells,) && !_contiguous_storage_overlaps(storage, x))) &&
+    (x === value || (_pr_contiguous_operand(x) &&
+        axes(x) == (cells,) && !_pr_storage_overlaps(storage, x))) &&
         _pr_span_operands(Base.tail(operands), cells, value, storage)
 end
 _pr_separate_gather(cells, value, shadow, operands) = false
@@ -2288,10 +2306,23 @@ end
 # reverse can reorder scalar reductions when its writes are independent by
 # cell. Check actual storage: singleton broadcasts, indirect views, aliased
 # operands and overlapping shadows retain the original sweep order.
+# Unrolled over the tuples so mixed operand types never box a closure capture.
+@inline _pr_dense_operands(::Tuple{}, cells) = true
+@inline function _pr_dense_operands(operands::Tuple, cells)
+    x = first(operands)
+    _pr_contiguous_operand(x) && axes(x, 1) == cells &&
+        _pr_dense_operands(Base.tail(operands), cells)
+end
+@inline _pr_dense_shadows(::Tuple{}, cells) = true
+@inline function _pr_dense_shadows(shadows::Tuple, cells)
+    x = first(shadows)
+    (x === nothing || (_pr_contiguous_vector(x) && axes(x, 1) == cells)) &&
+        _pr_dense_shadows(Base.tail(shadows), cells)
+end
 @inline function _pr_dense_reverse_cells(cells, operands::Tuple, shadows::Tuple)
-    dense(x) = _pr_contiguous_vector(x) && axes(x, 1) == cells
-    cells isa Union{Base.OneTo{Int},UnitRange{Int}} && all(dense, operands) &&
-        all(x -> x === nothing || dense(x), shadows) &&
+    cells isa Union{Base.OneTo{Int},UnitRange{Int}} &&
+        _pr_dense_operands(operands, cells) &&
+        _pr_dense_shadows(shadows, cells) &&
         _pr_disjoint_shadows(operands, shadows)
 end
 
@@ -2308,6 +2339,8 @@ const _PR_BAD_EXPONENTS = (UInt64(0), UInt64(0x7ff))
 @inline _pr_low_exponent(x::Float64) = (bits = reinterpret(UInt64, abs(x));
     ifelse(iszero(bits), UInt64(0x7ff), bits >> 52))
 @inline _pr_high_exponent(x::Float64) = reinterpret(UInt64, abs(x)) >> 52
+@inline _pr_low_exponent(x::Union{Base.BitInteger,Bool}) = _pr_low_exponent(Float64(x))
+@inline _pr_high_exponent(x::Union{Base.BitInteger,Bool}) = _pr_high_exponent(Float64(x))
 @inline _pr_exponents(x::Float64) = (_pr_low_exponent(x), _pr_high_exponent(x))
 @inline _pr_exponents(x::Union{Base.BitInteger,Bool}) = _pr_exponents(Float64(x))
 _pr_exponents(x) = _PR_BAD_EXPONENTS
@@ -2315,7 +2348,7 @@ _pr_exponents(x) = _PR_BAD_EXPONENTS
 @inline _pr_bound_storage(x::Base.Broadcast.Extruded) = x.x
 # A gather is measured by its storage: every entry a cell can read is one of
 # them. A partition's composed gather reads the same storage.
-@inline _pr_exponents(x::_PRPlainGather) = _pr_exponents(parent(x))
+@inline _pr_exponents(x::_PRPlainOperandGather) = _pr_exponents(parent(x))
 function _pr_exponents(x::_PRPlainVector{Float64})
     low, high = _PR_NO_EXPONENTS
     @inbounds @simd for i in eachindex(x)
@@ -2324,6 +2357,17 @@ function _pr_exponents(x::_PRPlainVector{Float64})
     end
     (low, high)
 end
+function _pr_exponents(x::_PRPlainVector{<:Base.BitInteger})
+    low, high = _PR_NO_EXPONENTS
+    @inbounds @simd for i in eachindex(x)
+        v = Float64(x[i])
+        low = min(low, _pr_low_exponent(v))
+        high = max(high, _pr_high_exponent(v))
+    end
+    (low, high)
+end
+@inline _pr_exponents(x::Union{_PRPlainVector{Bool},_PRPlainBitVector}) =
+    any(x) ? (UInt64(1023), UInt64(1023)) : _PR_NO_EXPONENTS
 @inline _pr_all_exponents(range::_PRExponents, ::Tuple{}) = range
 @inline _pr_all_exponents(range::_PRExponents, xs::Tuple) =
     _pr_all_exponents(_pr_merge_exponents(range, _pr_exponents(first(xs))), Base.tail(xs))
@@ -2361,12 +2405,15 @@ end
 _pr_plain_gather(x) = false
 @inline _pr_plain_gather(x::_PRSpanParent) = true
 @inline _pr_plain_gather(x::_PRPlainGather) = _pr_plain_gather(parent(x))
+_pr_plain_operand_gather(x) = _pr_contiguous_operand(x)
+@inline _pr_plain_operand_gather(x::_PRPlainOperandGather) = _pr_plain_operand_gather(parent(x))
 @inline _pr_clear_of(storage, x::_PRSpanParent) = !_contiguous_storage_overlaps(storage, x)
-@inline _pr_clear_of(storage, x::_PRPlainGather) =
+@inline _pr_clear_of(storage, x::_PRPlainOperandGather) =
     !_contiguous_storage_overlaps(storage, only(parentindices(x))) && _pr_clear_of(storage, parent(x))
-@inline _pr_clear_of(storage, x) = _pr_contiguous_vector(x) && !_contiguous_storage_overlaps(storage, x)
-@inline _pr_cell_storage(x::_PRPlainGather, cells) = length(x) == length(cells) && _pr_plain_gather(x)
-@inline _pr_cell_storage(x, cells) = _pr_contiguous_vector(x) && axes(x) == (cells,)
+@inline _pr_clear_of(storage, x) = _pr_contiguous_operand(x) && !_pr_storage_overlaps(storage, x)
+@inline _pr_cell_storage(x::_PRPlainOperandGather, cells) =
+    length(x) == length(cells) && _pr_plain_operand_gather(x)
+@inline _pr_cell_storage(x, cells) = _pr_contiguous_operand(x) && axes(x) == (cells,)
 # Unrolled over the operand tuples: a closure over mixed operand types would
 # box its captures on every call.
 @inline _pr_cell_storages(::Tuple{}, cells) = true
@@ -2487,10 +2534,14 @@ end
 # Only a sole zeroed shadow, reached exactly once in the program, can be
 # restored for a retry. Plain floating storage and cell-index-only reads
 # make the tentative arithmetic free of observable effects.
+@inline _pr_check_in_gather_types(::Tuple{}) = true
+@inline _pr_check_in_gather_types(operands::Tuple) =
+    (eltype(first(operands)) <: Union{Float64,Base.BitInteger,Bool}) &&
+    _pr_check_in_gather_types(Base.tail(operands))
 @inline function _pr_check_in_gather(cells, value, shadow, operands)
     value isa _PRSpanGather && length(parent(value)) >= 128 &&
         _pr_span_possible(cells, value, shadow, operands) &&
-        all(x -> eltype(x) === Float64, operands)
+        _pr_check_in_gather_types(operands)
 end
 
 function _pr_checked_reads(stmts, st, linear, written)

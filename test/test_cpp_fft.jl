@@ -13,8 +13,10 @@ module CppFFTTests
 using ReactiveKernels, Test, Libdl, FFTA
 import AbstractFFTs
 using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
+include("cpp_test_helpers.jl")
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "exported_c_symbols.jl"))
 
 # EpiNow2's convolution with a symmetric kernel: O(n log n) through the
 # frequency domain, against the direct O(n^2) sum.
@@ -79,6 +81,11 @@ end
     c = irfft(rfft(x) .* rfft(k), length(x))
     Z = fft(Complex.(x, c))
     loss = sum(c .* k) + sum(abs2.(Z)) + sum(real.(ifft(Z)) .* k) + sum(imag.(bfft(Z)) .* k)
+end
+# The other transforms, `brfft` and those of a real signal, likewise quadratic.
+@kernel fft_loss_real(x::Vector{Float64}, k::Vector{Float64}) = begin
+    u = brfft(rfft(x) .* rfft(k), length(x))
+    loss = sum(u .* x) + sum(abs2.(fft(x))) + sum(real.(ifft(x)) .* k) + sum(imag.(bfft(x)) .* x)
 end
 @kernel fft_float32(x::Vector{Float32}) = begin
     X = rfft(x)
@@ -160,7 +167,7 @@ weights(n) = [1 / i for i in 1:n]
 # pocketfft and FFTA round differently.
 close(a, b) = length(a) == length(b) && isapprox(a, b; rtol = 1e-12, atol = 1e-12 * max(1, length(a)))
 
-const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
+const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
 
 @testset "C++ Fourier transforms and complex numbers" begin
     @testset "emission" begin
@@ -169,15 +176,27 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         @test occursin("RK_CPP_THIRD_PARTY_NOTICE", source) && occursin("Max-Planck-Society", source)
         @test occursin("POCKETFFT_NO_EXCEPTIONS", source) && occursin("pocketfft_r<T>", source)
         @test !occursin("#include <pocketfft", source)
-        @test count("rk_cpp::fft_r2c(", source) == 2 && count("rk_cpp::fft_c2r(", source) == 1
+        # Each transform is a call of its derivative rule's generated functions
+        # (the AbstractFFTs extension, src/cpp_rules.jl), registered with
+        # static Enzyme: two `rfft` calls and one `irfft`.
+        rules = cpp_registered_rules(source)
+        @test length(rules) == 2
+        # Each activity dispatcher also calls its primal for an inactive input.
+        @test sort([count(rule * "(rk_context", source) for rule in rules]) == [2, 3]
+        for rule in rules, part in ("", "_emit")
+            @test occursin("void* __enzyme_register_gradient_$(rule)$(part)[3]", source)
+        end
         default = cpp_source(fft_convolution; want = :out, runtime = :exceptions)
         @test occursin("pocketfft_r<T>", default) && !occursin("#define POCKETFFT_NO_EXCEPTIONS", default)
         # pocketfft's fatal-error handler traps where pocketfft's own prints to
         # stderr and aborts, which R's `checking compiled code` refuses in a
-        # package (snag vendored-src-rk-19820afd); the notice says so.
+        # package (snag vendored-src-rk-19820afd). Its twiddle angle is divided
+        # in double, where pocketfft divides in long double (snag
+        # cpp-fft-cbe-long-312f9ae7). The notice names both changes.
         for text in (source, default)
-            @test count("__builtin_trap();", text) == 1 && occursin("follows with one change", text)
+            @test count("__builtin_trap();", text) == 1 && occursin("follows with five changes", text)
             @test !occursin("std::abort", text) && !occursin("stderr, \"pocketfft", text)
+            @test count("Thigh ang = Thigh(0.25)*pi/Thigh(n);", text) == 1 && !occursin("0.25L", text)
         end
         for runtime in (:exceptions, :portable)
             direct = cpp_source(fft_direct; want = :out, runtime)
@@ -226,6 +245,42 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
                 names = [first(split(last(split(line)), '@')) for line in readlines(`$nm -u $library`) if !isempty(strip(line))]
                 @test !isempty(names) && filter(name -> occursin(flagged, name), names) == String[]
+                # Nor does the portable library refer to the C++ runtime, so C
+                # exported from it needs only the C library (todo 0aiokqj):
+                # pocketfft's plans allocated with `operator new`, kept their
+                # factors in a `std::vector` (libstdc++'s
+                # `std::__throw_length_error`, which libc++ does not export) and
+                # constructed a `std::runtime_error` on every failure path.
+                # glibc itself defines `__cxa_finalize`, `__cxa_atexit` and
+                # `__cxa_thread_atexit_impl`, which every shared library refers to.
+                cxx_runtime(name) = startswith(name, "_Z") || name == "__gxx_personality_v0" ||
+                    (startswith(name, "__cxa_") && name ∉ ("__cxa_finalize", "__cxa_atexit", "__cxa_thread_atexit_impl"))
+                # The library with exceptions does refer to it, so the check sees it.
+                if runtime === :portable
+                    @test filter(cxx_runtime, names) == String[]
+                else
+                    @test any(cxx_runtime, names)
+                end
+            end
+        end
+    end
+    # No `long double` arithmetic: on x86_64 it is x87's 80-bit format, which
+    # C compilers elsewhere read differently and the maintainer C exporter
+    # refuses. pocketfft divided its twiddle angle in it, for every transform
+    # of either precision (snag cpp-fft-cbe-long-312f9ae7).
+    @testset "no long double arithmetic" begin
+        clang = Sys.which("clang++")
+        if clang === nothing || Sys.ARCH !== :x86_64
+            @test_skip "the long double check needs clang++ on x86_64"
+        else
+            file32 = joinpath(dir, "fft_float32.cpp")
+            write(file32, cpp_source(fft_float32; want = :re, name = :fft_float32, runtime = :portable))
+            for (file, flags) in ((joinpath(dir, "fft_portable.cpp"), ["-fno-exceptions"]),
+                                  (joinpath(dir, "fft_exceptions.cpp"), String[]), (file32, ["-fno-exceptions"])),
+                    level in ("-O0", "-O2")
+                ir = joinpath(dir, "long_double.ll")
+                run(`$clang -std=c++17 $level -S -emit-llvm $flags $file -o $ir`)
+                @test !occursin("x86_fp80", read(ir, String))
             end
         end
     end
@@ -312,26 +367,35 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         if !isfile(plugin) || clang === nothing || opt === nothing
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
-            # The ordinary reverse through pocketfft builds with libEnzyme
-            # `49e1ca7a` (native dogfood) or later. Earlier ones stop in
-            # Enzyme's type analysis with `Cannot deduce type of copy` and `of
-            # memset` (Enzyme snag static-enzyme-ca-67b0e3a0; reproducers in
-            # benchmark/cpp_fft_enzyme/).
-            entries = ((fft_real, :power, :fft_power), (fft_loss, :loss, :fft_loss))
+            # Each transform's reverse is its Fourier rule's (the AbstractFFTs
+            # extension): static Enzyme calls the registered reverses and
+            # differentiates none of pocketfft's own code. Checked with
+            # libEnzyme `49e1ca7a` (native dogfood). Its ordinary reverse
+            # through pocketfft, before the rules, stopped earlier builds
+            # (Enzyme snag static-enzyme-ca-67b0e3a0; benchmark/cpp_fft_enzyme/).
+            entries = ((fft_real, :power, :fft_power), (fft_loss, :loss, :fft_loss),
+                       (fft_loss_real, :loss, :fft_loss_real))
             mktempdir() do gdir
-                unit, primal, reverse_bc, log = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".bc", ".log"))
+                unit, primal, reverse_ll, log = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".e.ll", ".log"))
                 library = joinpath(gdir, "gradient." * Libdl.dlext)
                 write(unit, join((cpp_source(spec; want, name, runtime = :portable, gradient = :x)
                                   for (spec, want, name) in entries), "\n"))
                 run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
                 # Enzyme prints warnings here (`freeing without malloc`,
                 # `Mismatched activity`); the log is shown only on failure.
-                built = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse_bc`;
+                built = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse_ll`;
                                          stdout = devnull, stderr = log))
                 built || print(read(log, String))
                 @test built
                 if built
-                    run(`$clang -O2 -fPIC -shared $reverse_bc -o $library`)
+                    ir = read(reverse_ll, String)
+                    rules = cpp_registered_rules(read(unit, String))
+                    @test !isempty(rules)
+                    for rule in rules
+                        @test occursin(Regex("call [^\\n]*$(rule)_reverse"), ir)
+                    end
+                    @test !occursin(r"define [^\n]*@(diffe|augmented|fakeaugmented)[^\n(]*pocketfft", ir)
+                    run(`$clang -O2 -fPIC -shared $reverse_ll -o $library`)
                     handle = Libdl.dlopen(library)
                     for (spec, want, name) in entries, n in SIZES
                         x, k = signal(n), weights(n)
@@ -351,17 +415,77 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         end
     end
 
+    # The maintainer C exporter (benchmark/cpp_export/export.py --cbe) lowers
+    # a source that transforms, value and gradient entries: before 0.1.622 it
+    # refused every one on x86_64 for pocketfft's long double twiddle angle
+    # (snag cpp-fft-cbe-long-312f9ae7).
+    @testset "maintainer C exporter" begin
+        plugin, cbe = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""), get(ENV, "RK_CPP_CBE", "")
+        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+        python, cc = Sys.which("python3"), Sys.which("cc")
+        if !isfile(plugin) || isempty(cbe) || clang === nothing || opt === nothing || python === nothing ||
+                cc === nothing
+            @test_skip "the exporter check needs RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, clang++-21, opt-21, python3 and cc"
+        else
+            mktempdir() do edir
+                unit, log, out = joinpath(edir, "unit.cpp"), joinpath(edir, "export.log"), joinpath(edir, "export")
+                # Both directions of fftblue must compile without warnings.
+                # Its former akf[0]*0 padding read drew -Wmaybe-uninitialized
+                # in GCC 15's C build (snag cpp-fft-gcc-unin-cc0be62c).
+                write(unit, cpp_source(fft_loss; want = :loss, name = :fft_loss, runtime = :portable, gradient = :x))
+                export_py = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export", "export.py")
+                exported = success(pipeline(`$python $export_py $unit $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe`;
+                                            stdout = log, stderr = log))
+                exported || print(read(log, String))
+                @test exported && isfile(joinpath(out, "kernel.c"))
+                exported && @test !occursin("x86_fp80", read(joinpath(out, "optimized.ll"), String))
+                # The C compiles: -O2 makes getelementptrs over vectors of
+                # pointers in pocketfft's radix passes, which llvm-cbe writes
+                # lane by lane with benchmark/cpp_export/llvm-cbe-vector-gep.patch.
+                object = joinpath(edir, "kernel.o")
+                compile_log = joinpath(edir, "compile.log")
+                compiled = exported && success(pipeline(`$cc -std=c11 -O2 -Wall -pedantic -Werror -fPIC -c $(joinpath(out, "kernel.c")) -o $object`;
+                                                        stdout = compile_log, stderr = compile_log))
+                exported && !compiled && print(read(compile_log, String))
+                exported && @test compiled
+                # It links against the C library and libm alone: the source
+                # refers to no symbol of the C++ runtime (todo 0aiokqj). gcc
+                # computes a twiddle factor's sine and cosine in one `sincos`.
+                if compiled
+                    undefined = Set(split(read(`nm -u --format=just-symbols $object`, String)))
+                    @test setdiff(undefined, EXPORTED_C_SYMBOLS, ("sin", "cos", "sincos")) == Set()
+                    library = joinpath(edir, "fft_c." * Libdl.dlext)
+                    run(`$cc -shared $object -lm -o $library`)
+                    handle = Libdl.dlopen(library)
+                    try
+                        # 257 selects Bluestein; small lengths retain the
+                        # ordinary radix path. Check values and derivatives
+                        # after the actual C translation and compilation.
+                        for n in (1, 2, 17, 257)
+                            x, k = signal(n), weights(n)
+                            value, gradient = Ref(NaN), fill(NaN, n)
+                            status = ccall(Libdl.dlsym(handle, :fft_loss_gradient), Cint,
+                                           (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                           x, n, k, n, value, gradient)
+                            f = x -> native(fft_loss, :loss, x, k)
+                            difference = [(f(x .+ (1:n .== j)) - f(x .- (1:n .== j))) / 2 for j in 1:n]
+                            @test status == 0 && value[] ≈ f(x) && isapprox(gradient, difference; rtol = 1e-9)
+                        end
+                    finally
+                        Libdl.dlclose(handle)
+                    end
+                end
+            end
+        end
+    end
+
     @testset "WebAssembly" begin
         sysroot = get(ENV, "RK_WASI_SYSROOT", "")
         node = Sys.which("node")
         wclang, wclangxx = Sys.which("clang-21"), Sys.which("clang++-21")
         wasmld = something(Sys.which("wasm-ld-21"), Sys.which("wasm-ld"), Some(nothing))
-        # compiler-rt's builtins for wasm32, which wasi-sdk ships beside its
-        # sysroot: pocketfft computes its twiddle angle in `long double`,
-        # 128-bit software floating point on wasm32.
-        builtins = get(ENV, "RK_WASM_BUILTINS",
-                       joinpath(dirname(sysroot), "libclang_rt", "wasm32-unknown-wasip1", "libclang_rt.builtins.a"))
-        if !isdir(sysroot) || !isfile(builtins) || node === nothing || wclang === nothing ||
+        if !isdir(sysroot) || node === nothing || wclang === nothing ||
                 wclangxx === nothing || wasmld === nothing
             @test_skip "the WebAssembly build needs RK_WASI_SYSROOT (wasi-sdk), clang-21, clang++-21, wasm-ld and Node"
         else
@@ -379,11 +503,14 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 run(`$wclang $target -O2 -c $(joinpath(wdir, "shim.c")) -o $(joinpath(wdir, "shim.o"))`)
                 lib = joinpath(sysroot, "lib", "wasm32-wasip1")
                 module_path = joinpath(wdir, "module.wasm")
-                # pocketfft's plans call `operator new` (the C++ ABI library),
-                # and its fatal-error path takes a `std::runtime_error` (libc++).
+                # wasi-libc alone. No libc++ or libc++abi: the emitted pocketfft
+                # allocates its plans with malloc, keeps their factors in place
+                # and constructs no `std::runtime_error` (todo 0aiokqj). No
+                # compiler-rt builtins: pocketfft divided its twiddle angle in
+                # `long double`, software floating point on wasm32, which the
+                # emitted header does in double (snag cpp-fft-cbe-long-312f9ae7).
                 run(`$wasmld --no-entry -o $module_path $(joinpath(wdir, "kernel.o")) $(joinpath(wdir, "shim.o"))
-                     $(joinpath(lib, "noeh", "libc++.a")) $(joinpath(lib, "noeh", "libc++abi.a"))
-                     $(joinpath(lib, "libc.a")) $builtins`)
+                     $(joinpath(lib, "libc.a"))`)
                 b, k = signal(97), weights(97)
                 js(x::Vector) = "[" * join(repr.(x), ", ") * "]"
                 write(joinpath(wdir, "driver.mjs"), """

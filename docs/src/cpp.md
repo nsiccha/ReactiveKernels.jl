@@ -1,17 +1,16 @@
 # C++ source
 
-`cpp_source` emits a complete C++17 translation unit, including runtime helpers.
-A C++ compiler builds the numerical function. The portable runtime also supports
-tuple and matrix inputs/results and multiple requested outputs.
+`cpp_source` emits a complete C++17 translation unit with runtime helpers.
+The portable runtime supports tuple/matrix inputs and results and multiple outputs.
 
-Each called body becomes one `static` function per argument signature. Other
-closures (for Enzyme) and small accessors carry GCC/Clang inlining hints. The
+Called bodies become `static` functions per argument signature. Enzyme closures
+and small accessors carry GCC/Clang inlining hints. The
 ABI, runtime loops, bounds checks and errors are preserved.
 
 ## Emit a recurrence
 
-This graph produces a trajectory and its sum. The scan length comes from the
-input vector on each call.
+This graph produces a trajectory and its sum; each call's input vector determines
+the scan length.
 
 ```@example cpp
 using ReactiveKernels
@@ -55,8 +54,8 @@ Local bindings follow Julia's scopes and conversions; see
 
 ## Call the compiled function
 
-This C++ host checks both queries and catches exceptions. It compiles the
-emitted strings unchanged, using a C++17 compiler named `c++`.
+This host checks both queries and catches exceptions, compiling the unchanged
+emissions with C++17 compiler `c++`.
 
 ```@example cpp
 host_source = raw"""
@@ -125,10 +124,9 @@ call can itself run inside another kernel's loop. Each
 loop keeps its runtime bounds, and a lazy endpoint branch runs only its
 selected arm.
 
-`LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, translates to the library's
-own lazy choice between `log1p(-exp(x))` below `x = log(1/2)` and
-`log(-expm1(x))` from there on, so it keeps its relative accuracy near
-`x = 0` and far below it. Differentiating the emitted code differentiates only
+`LogExpFunctions.log1mexp(x)`, `log(1 - exp(x))`, preserves the library's lazy
+choice: `log1p(-exp(x))` below `x = log(1/2)`, `log(-expm1(x))` otherwise.
+This retains relative accuracy near and far below zero. AD differentiates only
 the selected form.
 
 [C++ translations](cpp-translations.md) covers `logaddexp`, `dot`, integer calls, locals and generated methods.
@@ -137,19 +135,19 @@ Scalar `ifelse` evaluates its condition and both value operands in source order
 before selecting a result. Its value operands must have the same supported
 scalar numerical type. Unlike a lazy `if`, an invalid unused operand still
 raises an error. Scalar `float` preserves `Float32` and converts integers to
-`Float64`. Typed `floor(T, x)` and `ceil(T, x)` round then perform checked
-integer conversion.
+`Float64`, as special-function translations do. Typed `floor(T, x)` and
+`ceil(T, x)` round then perform checked integer conversion.
 Scalar `zero`, `one` and `floatmax` use the operand's type while retaining
 evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
 
-With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a floating-point
+With SpecialFunctions loaded, `loggamma`, `erf` and `erfc` of a real
 operand translate to the C++ standard library's `lgamma`, `erf` and `erfc`.
-`gamma_inc(a, z)` of two `Float64` operands has no library counterpart; it
+`gamma_inc(a, z)` of `Float64` or integer operands has no library counterpart; it
 emits ReactiveKernels' own lower series and upper continued fraction as
 runtime loops. Static Enzyme uses generated adapters for the owned tail rules,
 whose joint cuts carry the shape partial through the value loop. Its
-values agree with SpecialFunctions to rounding rather than bit for bit, and a
+values agree with SpecialFunctions to rounding, and a
 negative operand or the point (0, 0) is a math domain error.
 
 `besselix(nu, x)`, the scaled modified Bessel function `exp(-x) I_nu(x)`, of
@@ -202,8 +200,8 @@ and call-owned storage; the numerical function does not throw C++ exceptions.
 | Scalar `T` | `T* result` | Integer status |
 | Vector with elements `T` | `T* result, int64_t capacity, int64_t* length` | Integer status |
 
-A status of zero means success. On failure, output storage and the length
-output are unchanged. The vector length query uses null result and zero
+Status zero means success. Failures preserve output storage and length.
+The vector length query uses null result and zero
 capacity with a valid length pointer. As in the default mode, it evaluates
 the graph.
 
@@ -228,6 +226,11 @@ to 10; `error(message)` uses 10. Constructors take translated string messages;
 remain lazy; the first failure stops subsequent work. The default runtime
 throws standard C++ exceptions. Other exception constructors and formatted
 `error` arguments remain unsupported.
+
+From 0.1.637, portable `Int64` unit-range loops, including generator sums, can
+prove stable vector accesses in bounds once. Failed or overflowing proofs retain
+per-access checks, preserving lazy branches, early exits and first-error order.
+Loop lengths remain runtime inputs; emitted bodies stay fixed.
 
 Portable tuple/matrix inputs or results, and multiple WANTs, use generated
 [aggregate records](cpp-aggregate.md). `cpp_header(source)` supplies the C

@@ -3,8 +3,8 @@
 # header-only C++ branch), which `src/pocketfft/` vendors unchanged. A source
 # that transforms carries the header inline, behind its license notice, so it
 # compiles with no include path; a source that does not is unchanged. The
-# inline header differs from the vendored one in one function, its fatal-error
-# handler (`_cpp_pocketfft_header`).
+# inline header's portability changes are listed in `_CPP_POCKETFFT_CHANGES`
+# and in its emitted third-party notice (`_cpp_fft_notice`).
 #
 # The AbstractFFTs extension translates `rfft(x)`, `irfft(X, d)`,
 # `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of a vector of Float64 or
@@ -35,10 +35,21 @@
 # pocketfft would, and a length past its size search's limit cannot be held in
 # memory, so only a failed allocation reaches the handler.
 #
-# A gradient through a transform is static Enzyme's ordinary reverse over
-# pocketfft, as for any primal; Enzyme stops on two of pocketfft's memory
-# operations today (`benchmark/cpp_fft_enzyme/`, Enzyme snag
-# static-enzyme-ca-67b0e3a0).
+# pocketfft's plan computes the angle step of its twiddle factors as
+# `Thigh(0.25L*pi/n)`: a division in `long double`, although `Thigh`, the
+# precision of the factors, is `double` for the Float64 and Float32 transforms.
+# On x86_64 `long double` is the x87 80-bit format, which the maintainer C
+# exporter refuses, since C has no type with that format on every platform
+# (snag cpp-fft-cbe-long-312f9ae7). The emitted header divides in `Thigh`.
+# Where `long double` is `double` (Apple Silicon, MSVC) that is the angle
+# pocketfft computes; elsewhere it can differ from pocketfft's in its last bit.
+#
+# A gradient through a transform is its Fourier rule's (the AbstractFFTs
+# extension): `cpp_source` translates the transform as a call of the rule,
+# whose generated reverse runs the adjoint transform, so static Enzyme
+# differentiates none of pocketfft's code. The rules' graphs call the plain
+# transforms below. `_fourier_weight` weighs a half spectrum in the adjoints
+# of `rfft` and `brfft`.
 
 const _POCKETFFT_HEADER_PATH = joinpath(@__DIR__, "pocketfft", "pocketfft_hdronly.h")
 Base.include_dependency(_POCKETFFT_HEADER_PATH)
@@ -57,7 +68,7 @@ const _POCKETFFT_FATAL_ERROR = raw"""
 """
 const _CPP_POCKETFFT_FATAL_ERROR = raw"""
   // ReactiveKernels: a trap, where pocketfft prints to stderr and calls abort().
-  [[noreturn]] inline void handle_fatal_error(const std::exception &)
+  [[noreturn]] inline void handle_fatal_error()
     {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_trap();
@@ -66,13 +77,133 @@ const _CPP_POCKETFFT_FATAL_ERROR = raw"""
 #endif
     }
 """
+# The twiddle angle of `sincos_2pibyn`'s constructor, as the vendored header
+# computes it, and as emitted (above).
+const _POCKETFFT_TWIDDLE_ANGLE = raw"""
+      constexpr auto pi = 3.141592653589793238462643383279502884197L;
+      Thigh ang = Thigh(0.25L*pi/n);
+"""
+const _CPP_POCKETFFT_TWIDDLE_ANGLE = raw"""
+      // ReactiveKernels: the angle in Thigh, where pocketfft divides in long double.
+      constexpr Thigh pi = Thigh(3.141592653589793238462643383279502884197L);
+      Thigh ang = Thigh(0.25)*pi/Thigh(n);
+"""
+# Without exceptions pocketfft passes the exception it would throw to its
+# handler, so every failure path constructs one: `std::runtime_error`'s
+# constructor is a C++ runtime symbol (todo 0aiokqj). The emitted macro calls
+# the handler without evaluating its argument.
+const _POCKETFFT_THROW = raw"""
+#  define POCKETFFT_THROW(exception) POCKETFFT_NAMESPACE::detail::handle_fatal_error(exception)
+"""
+const _CPP_POCKETFFT_THROW = raw"""
+#  define POCKETFFT_THROW(exception) POCKETFFT_NAMESPACE::detail::handle_fatal_error()
+"""
+# pocketfft keeps a plan's factors in a `std::vector` and allocates its plans
+# with `new`; both refer to the C++ runtime (`operator new` and `delete`, and
+# libstdc++'s `std::__throw_length_error`, which libc++ does not export). The
+# emitted plans keep their factors in place, at most one per bit of a `size_t`
+# length, and, without exceptions, allocate themselves through malloc and free,
+# trapping as the handler does where malloc fails. With exceptions the plans
+# keep the global `operator new`, whose `std::bad_alloc` the entry reports.
+const _CPP_POCKETFFT_PLAN_STORAGE = raw"""
+// ReactiveKernels: a plan's factors in place, where pocketfft keeps them in a
+// std::vector, and its allocation through malloc without exceptions.
+template<typename T> struct rk_factor_list
+  {
+  T data[8*sizeof(size_t)];
+  size_t n = 0;
+  void push_back(const T &f)
+    {
+    if (n == 8*sizeof(size_t)) POCKETFFT_THROW(std::runtime_error("too many factors"));
+    data[n++] = f;
+    }
+  size_t size() const { return n; }
+  T &operator[](size_t i) { return data[i]; }
+  const T &operator[](size_t i) const { return data[i]; }
+  T &back() { return data[n-1]; }
+  };
+#ifdef POCKETFFT_NO_EXCEPTIONS
+#  define RK_POCKETFFT_PLAN_ALLOCATION \
+  public: \
+    static void *operator new(size_t size) \
+      { \
+      void *p = malloc(size); \
+      if (!p) POCKETFFT_THROW(std::bad_alloc()); \
+      return p; \
+      } \
+    static void operator delete(void *p) noexcept { free(p); }
+#else
+#  define RK_POCKETFFT_PLAN_ALLOCATION
+#endif
 
-# The header as emitted: the vendored one with the handler replaced.
+"""
+_pocketfft_plan_class(name, tw) = (
+    "template<typename T0> class $name
+  {
+  private:
+    struct fctdata
+      {
+" *
+    "      size_t fct;
+      $tw *tw, *tws;
+      };
+
+    size_t length;
+" *
+    "    arr<$tw> mem;
+    std::vector<fctdata> fact;
+")
+_cpp_pocketfft_plan_class(name, tw) = (
+    "template<typename T0> class $name
+  {
+  RK_POCKETFFT_PLAN_ALLOCATION
+  private:
+" *
+    "    struct fctdata
+      {
+      size_t fct;
+      $tw *tw, *tws;
+      };
+
+" *
+    "    size_t length;
+    arr<$tw> mem;
+    rk_factor_list<fctdata> fact;
+")
+const _POCKETFFT_FFTBLUE = "template<typename T0> class fftblue
+  {
+  private:
+"
+const _CPP_POCKETFFT_FFTBLUE = "template<typename T0> class fftblue
+  {
+  RK_POCKETFFT_PLAN_ALLOCATION
+  private:
+"
+# Bluestein pads its convolution with zero, independently of the signal.
+# Reading akf[0] to manufacture that zero leaves a potentially uninitialized
+# load in exported C when GCC cannot prove the plan's length is positive.
+# The emitted header disables SIMD vectors, so T is the scalar precision.
+const _POCKETFFT_BLUESTEIN_ZERO = "      auto zero = akf[0]*T0(0);"
+const _CPP_POCKETFFT_BLUESTEIN_ZERO = "      cmplx<T> zero(T(0), T(0));"
+# Each change of the emitted header: the vendored text it replaces, named.
+const _CPP_POCKETFFT_CHANGES = (
+    "handle_fatal_error" => (_POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR),
+    "POCKETFFT_THROW" => (_POCKETFFT_THROW => _CPP_POCKETFFT_THROW),
+    "sincos_2pibyn's angle" => (_POCKETFFT_TWIDDLE_ANGLE => _CPP_POCKETFFT_TWIDDLE_ANGLE),
+    "cfftp's storage" => (_pocketfft_plan_class("cfftp", "cmplx<T0>") =>
+                          _CPP_POCKETFFT_PLAN_STORAGE * _cpp_pocketfft_plan_class("cfftp", "cmplx<T0>")),
+    "rfftp's storage" => (_pocketfft_plan_class("rfftp", "T0") => _cpp_pocketfft_plan_class("rfftp", "T0")),
+    "fftblue's storage" => (_POCKETFFT_FFTBLUE => _CPP_POCKETFFT_FFTBLUE),
+    "fftblue's zero padding" => (_POCKETFFT_BLUESTEIN_ZERO => _CPP_POCKETFFT_BLUESTEIN_ZERO))
+
+# The header as emitted: the vendored one with each change applied.
 function _cpp_pocketfft_header()
-    count(_POCKETFFT_FATAL_ERROR, _POCKETFFT_HEADER) == 1 ||
-        error("the vendored pocketfft header no longer defines handle_fatal_error as ",
-              "_POCKETFFT_FATAL_ERROR quotes it")
-    replace(_POCKETFFT_HEADER, _POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR)
+    for (name, (vendored, _)) in _CPP_POCKETFFT_CHANGES
+        count(vendored, _POCKETFFT_HEADER) == 1 ||
+            error("the vendored pocketfft header no longer has ", name,
+                  " as `_CPP_POCKETFFT_CHANGES` quotes it")
+    end
+    replace(_POCKETFFT_HEADER, map(last, _CPP_POCKETFFT_CHANGES)...)
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++: the
@@ -82,9 +213,16 @@ function _cpp_fft_notice()
     license === nothing && error("the vendored pocketfft header lost its leading license comment")
     "/* RK_CPP_THIRD_PARTY_NOTICE\nThe Fourier transforms of this source are pocketfft's " *
     "(https://github.com/mreineck/pocketfft,\nbranch cpp, commit $(_POCKETFFT_COMMIT)), " *
-    "whose header pocketfft_hdronly.h\nfollows with one change: its handle_fatal_error, " *
+    "whose header pocketfft_hdronly.h\nfollows with five changes. Its handle_fatal_error, " *
     "which pocketfft built without\nexceptions calls on a failure, executes a trap " *
-    "instruction instead of printing to\nstderr and calling abort().\n\n" *
+    "instruction instead of printing to\nstderr and calling abort(). POCKETFFT_THROW " *
+    "calls it without constructing the\nexception it names. Its sincos_2pibyn " *
+    "computes the angle of its twiddle\nfactors in their own precision (double for " *
+    "float and double transforms) instead\nof long double. Its plans keep their " *
+    "factors in place instead of in a std::vector,\nand, built without exceptions, " *
+    "allocate themselves with malloc and free,\ntrapping where malloc fails. " *
+    "Its Bluestein transform constructs its zero\npadding directly instead " *
+    "of multiplying its first work element by zero.\n\n" *
     license.captures[1] * "*/\n"
 end
 
@@ -197,3 +335,41 @@ function _cpp_fft(ctx, kind::Symbol, args)
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
 end
+
+# The half spectrum `X` of a real signal of length `d`, its zero frequency and,
+# for an even `d`, its last one times `edge`, and every other frequency times
+# `interior`, in X's precision. The adjoints of `rfft` (interior halved) and of
+# `brfft` (interior doubled) weigh their half spectra so, in the Fourier rules
+# of the AbstractFFTs extension: those frequencies stand for two of the full
+# spectrum's, their conjugate pair, where the edge ones stand for one.
+function _fourier_weight(X::AbstractVector{T}, d::Integer, edge::Real, interior::Real) where {T<:Number}
+    R = real(T)
+    W = Vector{T}(undef, length(X))
+    for (j, x) in enumerate(X)
+        W[j] = x * (j == 1 || 2 * (j - 1) == d ? R(edge) : R(interior))
+    end
+    W
+end
+
+function _cpp_fourier_weight(ctx, args)
+    length(args) == 4 || _cpp_error(ctx, "_fourier_weight takes four operands")
+    X, d, edge, interior = (_cpp_operand(ctx, a) for a in args)
+    X.T <: AbstractVector && eltype(X.T) in (Float64, Float32, ComplexF64, ComplexF32) ||
+        _cpp_error(ctx, "_fourier_weight of a ", X.T, " is not translated")
+    E = eltype(X.T)
+    _cpp_is_complex(E) && _cpp_complex_type!(ctx, E)
+    e, r = _cpp_type(E), _cpp_type(real(E))
+    child = _cpp_subcontext(ctx)
+    input, n, out = _cpp_name!(ctx, :weight_input), _cpp_name!(ctx, :weight_length), _cpp_name!(ctx, :weight_output)
+    _cpp_line!(child, "const auto& $input = $(X.code);")
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($input);")
+    _cpp_line!(child, "const int64_t rk_d = static_cast<int64_t>($(d.code));")
+    _cpp_line!(child, "const $r rk_edge = static_cast<$r>($(edge.code)), rk_interior = static_cast<$r>($(interior.code));")
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$e>($n, $e{});")
+    data = _cpp_is_portable(ctx) ? "$out.data" : "$out.data()"
+    _cpp_line!(child, "for (int64_t rk_k = 0; rk_k < $n; ++rk_k) $data[rk_k] = rk_cpp::data_of($input)[rk_k] * " *
+                      "(rk_k == 0 || 2 * rk_k == rk_d ? rk_edge : rk_interior);")
+    _cpp_line!(child, "return $out;")
+    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+end
+_cpp_external_call(ctx, ::typeof(_fourier_weight), args) = _cpp_fourier_weight(ctx, args)

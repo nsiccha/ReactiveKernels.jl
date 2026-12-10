@@ -33,17 +33,44 @@ BSD-3-Clause), which ReactiveKernels vendors unchanged. A source that
 transforms carries the header inline, after its license notice, so it
 compiles with no include path and no extra flag, for the [R and WebAssembly
 bindings](cpp-bindings.md) as well; keep the notice when distributing the
-source. The inline header changes one function, as its notice says:
-pocketfft's fatal-error handler executes a trap instruction instead of
-printing to `stderr` and calling `abort()`, so a compiled source refers to
-neither, as `R CMD check` requires of a package (ReactiveKernels 0.1.620 and
-later). The maintainer C exporter keeps it too. A source without a transform
-is unchanged. A WebAssembly module links three more libraries of wasi-sdk
-with the [exporter](cpp-bindings.md)'s `--link-input`: `libc++.a` and
-`libc++abi.a` of the sysroot's `lib/wasm32-wasip1/noeh`, for pocketfft's
-allocations and its error path, and compiler-rt's
+source. The inline header makes five changes, as its notice says:
+
+- pocketfft's fatal-error handler executes a trap instruction instead of
+  printing to `stderr` and calling `abort()`, so a compiled source refers to
+  neither, as `R CMD check` requires of a package (ReactiveKernels 0.1.620 and
+  later);
+- from 0.1.629 its failure paths call that handler without constructing the
+  `std::runtime_error` they name;
+- from 0.1.622 pocketfft's plan divides the angle of its twiddle factors in
+  their own precision, `double` for Float64 and Float32 transforms, instead of
+  `long double`, which is the x87 80-bit format on x86_64 and which the
+  maintainer C exporter refuses. Where `long double` is `double` (Apple
+  Silicon, MSVC) that is the angle pocketfft computes; on x86_64 Linux it can
+  differ in its last bit;
+- from 0.1.629 a plan keeps its factors in place instead of in a
+  `std::vector`, and in the portable runtime allocates itself with `malloc`
+  and `free`;
+- Bluestein's convolution padding is constructed as complex zero directly,
+  without reading its first work element. This removes GCC's
+  `-Wmaybe-uninitialized` diagnostic in exported C when the compiler cannot
+  prove that the plan's length is positive.
+
+So from 0.1.629 a portable source that transforms refers to no symbol of the
+C++ runtime (libstdc++ or libc++), only to the C library and to libm's `sin`
+and `cos`. Before, it referred to `operator new` and `delete`, to
+`std::runtime_error`'s constructor and to libstdc++'s
+`std::__throw_length_error`, which libc++ does not export (todo `0aiokqj`).
+The maintainer C exporter keeps the notice too. The C it writes for a source
+that transforms compiles when its llvm-cbe carries
+`benchmark/cpp_export/llvm-cbe-vector-gep.patch`, which writes lane by lane
+the vectors of pointers that pocketfft's radix passes become at `-O2`, and
+links against the C library and libm alone. A source without a transform is
+unchanged. A WebAssembly module links wasi-libc alone. Before 0.1.629 it also
+linked `libc++.a` and `libc++abi.a` of the sysroot's `lib/wasm32-wasip1/noeh`
+with the [exporter](cpp-bindings.md)'s `--link-input`, for pocketfft's
+allocations and its error path, and before 0.1.622 compiler-rt's
 `libclang_rt/wasm32-unknown-wasip1/libclang_rt.builtins.a`, for the
-`long double` arithmetic of its setup.
+`long double` arithmetic of pocketfft's setup.
 
 In JAX the calls are `jnp.fft.rfft`, `irfft`, `fft` and `ifft`; the `b` forms
 pass `norm="forward"`. JAX shapes are static, so `d` must be a static integer
@@ -91,19 +118,39 @@ transforms' results as well.
 
 ## Gradients
 
-A gradient through a transform is the backend's ordinary reverse over the
-transform's code, as for any primal. In JAX that is `jnp.fft`'s own
-derivative. In C++, a [gradient entry](cpp-gradient.md) of a kernel that
-transforms is static Enzyme's reverse through pocketfft. It needs libEnzyme
-`49e1ca7a` (native `dogfood`) or later. Earlier libEnzyme, `9423ee9f`
-included, stops its pass in pocketfft with `Cannot deduce type of copy` and
-`Cannot deduce type of memset`, so the gradient entry does not build while the
-value entry does. The repair reads the pointer types that clang 20 and later
-record for type-based alias analysis, so a unit compiled with
-`-fno-strict-aliasing` or `-fno-pointer-tbaa` still stops at `Cannot deduce
-type of memset`. Enzyme prints `freeing without malloc` and `Mismatched
-activity` warnings for pocketfft; they do not change the gradient.
-`test/test_cpp_fft.jl` compares the gradient entries of an `rfft` power and of
-a value through every transform with central differences, for lengths from 1
-to 250. The reduced reproducers of that Enzyme repair are in
-`benchmark/cpp_fft_enzyme/`.
+Each transform is linear, so its derivative is another transform. RK authors
+the six as [derivative rules](manual-derivative-rules.md) in its AbstractFFTs
+extension: the tangent of a transform is the same transform of the
+direction, and the cotangent is the adjoint transform of the covector. `fft`
+and `bfft` are each other's adjoint and `ifft`'s is `fft` divided by the
+length. `rfft`'s adjoint is `brfft` with the frequencies other than the zero
+one (and, for an even length, the last) halved, and `brfft`'s and `irfft`'s
+is `rfft` with those frequencies doubled (divided by the length for `irfft`).
+A real input's cotangent is the real part. A complex cotangent is
+`∂L/∂re + i ∂L/∂im`.
+
+In C++, `cpp_source` translates each transform as a call of its rule, and a
+[gradient entry](cpp-gradient.md) of a kernel that transforms calls the
+rule's generated reverse: static Enzyme differentiates none of pocketfft's
+own code. On EpiNow2's Bluestein Gaussian-process unit (two complex
+transforms of length up to 8192 per evaluation), this made the gradient
+entry take 0.56 to 0.89 times as long as through pocketfft, 3.2 to 4.0 times
+the value's time, and the exported C 8.1 times smaller (1.58 MB, 167 kB with
+`gzip -9`, against 12.8 MB and 1.09 MB); the value's time is unchanged
+(`benchmark/cpp_fft_enzyme/rules.md`). Checked with libEnzyme `49e1ca7a`
+(native `dogfood`).
+`test/test_cpp_fft.jl` compares the gradient entries of a value through every
+transform with central differences, for lengths from 1 to 250, and checks
+that static Enzyme calls each rule's reverse and copies none of pocketfft.
+
+Native `@kernel` and `@traceable` calls resolving to these six AbstractFFTs
+functions select the same owned rules for dense `Vector{Float32}` and
+`Vector{Float64}` inputs, or their complex counterparts, with no explicit
+dimensions argument. `brfft` and `irfft` also take the real output length.
+The generic Enzyme adapter runs the graph's forward or reverse cut; it does
+not differentiate FFTA's FFT plan. Transform lengths stay runtime values,
+and the selected native FFT backend still computes the primal and adjoint.
+Other array types, element types, explicit dimensions and keyword calls keep ordinary
+AbstractFFTs dispatch, as do calls outside kernel/traceable lowering.
+JAX keeps `jnp.fft`'s derivatives. The native comparison with ordinary
+Enzyme through FFTA is reproducible with `benchmark/native_fft/run.jl`.

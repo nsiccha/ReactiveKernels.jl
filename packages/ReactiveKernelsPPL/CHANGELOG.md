@@ -16,7 +16,7 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
-## 0.1.396
+## 0.1.397
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
 0.1.27.
@@ -35,6 +35,30 @@ program again to check it: the build records that its own binding generated
 it. The check for a possible `NumericalFailure` reads each compiled body, and
 each function the build defined for the model, once per world instead of on
 every preparation; an answer that read a mutable value is read again.
+
+## 0.1.396
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A dotted `@plate` cell reads a number every index shares as that number
+  in its density, as it does in its `:observations` arguments since 0.1.366:
+  `nu` in `y[i] .~ StudentT.(nu, loc, s)` is no longer zipped into the cell
+  as one copy per index. What the number alone determines then runs once per
+  evaluation instead of once per index or entry: since 0.1.290 the Student-t
+  normalizer of `nu` (three `lgamma` and, in the gradient, two `digamma`
+  calls) ran on every observed entry. A location-scale law (Student t, …)
+  now reads a shape argument it knows is `Float64`, such as `nu`, as it is,
+  without the `1.0 *` that promotes other arguments to the distribution
+  kernel's `Float64` port, as scalar priors already did. The scale keeps
+  that port: ReactiveKernels' stable rewrites read it to divide by a sampled
+  scale with one reciprocal before the plate's cells.
+  `jax_source` then passes `nu` to `_rk_padded_row_sums` as a `"shared"`
+  operand again and evaluates the normalizer once per call (per chain under
+  `vmap`). A number read through a predictor that only offsets it (`a` in
+  `Normal.(a, sigma)`) is shared the same way. A shared array, and a number
+  each index owns (`nu * w[i]`), keep their per-index values. Densities,
+  gradients and every query's values are unchanged.
 
 ## 0.1.395
 

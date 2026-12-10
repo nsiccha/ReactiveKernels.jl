@@ -1,8 +1,9 @@
 # Static Enzyme through pocketfft
 
 The C++ Fourier transforms of `cpp_source` (`src/cpp_fft.jl`) are pocketfft's.
-A gradient through one is static Enzyme's ordinary reverse over that code.
-libEnzyme before `49e1ca7a` stopped its pass there, and these reproducers
+A gradient through one was static Enzyme's ordinary reverse over that code
+until the transforms' derivative rules replaced it (`rules.md` compares the
+two). libEnzyme before `49e1ca7a` stopped its pass there, and these reproducers
 are for the repair (Enzyme snag `static-enzyme-ca-67b0e3a0`), which landed on
 native `dogfood` as `49e1ca7a`:
 

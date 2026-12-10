@@ -27,6 +27,7 @@ import DifferentiationInterface
 import EnzymeCore
 import Preferences
 import Profile
+import SHA
 import DiffRules
 import SLEEFPirates
 import InteractiveUtils
@@ -108,6 +109,7 @@ include("vector_log.jl")
 include("vector_cells.jl")
 include("cholesky.jl")
 include("gaussian_projection.jl")
+include("matvec_rule.jl")
 include("native_ode.jl")
 include("random.jl")
 include("streaming.jl")
@@ -126,6 +128,7 @@ include("jax_buffers.jl")
 include("jax_regions.jl")
 include("jax_history.jl")
 include("jax_scan_rows.jl")
+include("jax_cell_verdicts.jl")
 include("jax_grouped_rowdot.jl")
 include("jax_host.jl")
 include("jax_host_collections.jl")

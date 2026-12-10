@@ -2,7 +2,7 @@
 
 julia_version = "1.10.12"
 manifest_format = "2.0"
-project_hash = "05b245da31744c76a4f7d63bbc760462d56f5938"
+project_hash = "f8a5df36a0fa93036abbf34a13ee28b71d1a3fc8"
 
 [[deps.ADTypes]]
 deps = ["PrecompileTools"]
@@ -1419,12 +1419,13 @@ uuid = "a3311ec8-5e00-46d5-b541-4f83e724a433"
 version = "0.1.28"
 
 [[deps.ReactiveKernels]]
-deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SLEEFPirates"]
+deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates"]
 path = ".."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.542"
+version = "0.1.631"
 
     [deps.ReactiveKernels.extensions]
+    ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
     ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
     ReactiveKernelsChainRulesCoreExt = "ChainRulesCore"
     ReactiveKernelsEnzymeExt = "Enzyme"
@@ -1436,6 +1437,7 @@ version = "0.1.542"
     ReactiveKernelsStatisticsExt = "Statistics"
 
     [deps.ReactiveKernels.weakdeps]
+    AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
     Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
     Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"
@@ -1452,13 +1454,13 @@ version = "0.1.542"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.23"
+version = "0.1.27"
 
 [[deps.ReactiveKernelsPPL]]
 deps = ["Compat", "DataAPI", "LinearAlgebra", "LogExpFunctions", "MutatingFunctions", "PrecompileTools", "ReactiveKernels", "ReactiveKernelsDistributionKernels", "Serialization", "SparseArrays", "SpecialFunctions", "Statistics"]
 path = "../packages/ReactiveKernelsPPL"
 uuid = "e266ea2a-6817-46cd-8bec-6238f0035f44"
-version = "0.1.346"
+version = "0.1.395"
 
     [deps.ReactiveKernelsPPL.extensions]
     ReactiveKernelsPPLCategoricalArraysExt = "CategoricalArrays"

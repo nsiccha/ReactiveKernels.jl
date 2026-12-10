@@ -7,6 +7,7 @@ module CppGradientEntryTests
 # names Boost's headers if the compiler does not find them (the internal
 # `digamma` uses Boost.Math).
 using ReactiveKernels, SpecialFunctions, Test, Libdl
+import Eigen_jll
 
 @kernel ge_model(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
     lp = begin
@@ -284,7 +285,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     @test occursin("rk_cpp::filled<double>(", index) && occursin("rk_cpp::filled<int64_t>(", index)
     # `ge_running`'s body is a function of its own, which `ge_guarded` calls.
     guarded = cpp_source(ge_guarded; want = :lp, name = :gg, runtime = :portable, gradient = :q)
-    @test occursin(r"^static rk_cpp::array<double> rk_gg_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
+    @test occursin(r"^static rk_cpp::array<double> rk_shared_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
     # An active matrix or tuple, several WANTs and a matrix WANT are refused.
     @test_throws CppEmissionError cpp_source(ge_basis; want = :lp, runtime = :portable, gradient = :basis)
     @test_throws CppEmissionError cpp_source(ge_pair; want = :lp, runtime = :portable, gradient = :pair)
@@ -300,6 +301,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     end
     boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
     flags = isempty(boost) ? String[] : ["-isystem", boost]
+    append!(flags, ["-isystem", joinpath(Eigen_jll.artifact_dir, "include", "eigen3")])
     # Compiles `source` as one translation unit, runs static Enzyme on it and
     # links the result into a library `name` in `dir`. The unit's IR before
     # and after Enzyme stays at `name.ll` and `name.e.ll`.

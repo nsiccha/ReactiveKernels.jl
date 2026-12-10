@@ -26,6 +26,16 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
 `--define NAME[=VALUE]` and `--isystem DIRECTORY` may be repeated. A unit that
 includes an emitted ODE solve needs the Boost headers:
 `--isystem /path/to/boost/include`.
+Dense floating-point matrix-vector products default to the loop backend for
+C export and Eigen for Wasm. Select explicitly with `--matvec loop`,
+`--matvec eigen` (and `--isystem /path/to/eigen3`), or `--matvec blas` for
+native CBLAS. The BLAS option needs CBLAS headers during preprocessing and an
+LP64 BLAS library when linking the resulting native code (for example `-lblas`).
+All three use RK's generated mathematical reverse adapter. The choice is
+recorded as `matvec_backend` in the manifest. Direct C++ compilation defaults
+to Eigen; define `RK_CPP_MATVEC_LOOP` or `RK_CPP_MATVEC_BLAS` to select another
+backend. The C-export default preserves that path while Eigen's C export
+has the limitations below.
 A unit with an emitted Cholesky factor, triangular solve, QR or symmetric
 eigendecomposition needs Eigen's headers: `--isystem /path/to/eigen3`. Only
 `--target wasm32-wasip1` exports it so far: llvm-cbe writes calls of an
@@ -202,6 +212,12 @@ same values in machine code within 1% of the size:
 - An unaligned access, and an access to a local variable through another
   type, copies its bytes with `__builtin_memcpy`, instead of a packed struct
   or a pointer of the other type.
+- A call through an opaque pointer recovers its function-pointer type with
+  `memcpy` in an inline helper. This avoids ISO C's undefined object-to-function
+  pointer cast, including the callback that frees a workspace's derivative
+  pool. The supported targets give object and function pointers the same
+  representation; a compile-time size check prevents an out-of-bounds copy
+  on an ABI where their sizes differ. No cleanup call is removed.
 - A boolean `and` or `or` casts its operands to `int`, and a branch on a
   comparison does not double its parentheses.
 - A function that `llvm.used` or `llvm.compiler.used` keeps, as RK keeps
@@ -268,6 +284,16 @@ regeneration as differing. `llvm-cbe-print-order.patch` prints each in the
 order in which the functions first use it, so the C depends only on the
 module. It moves lines and changes nothing else.
 
+A `getelementptr` whose pointer or an index is a vector gives a vector of
+pointers, each lane the address of that lane of the operands. `opt
+-passes=default<O2>` makes such addresses where it forms two loads together,
+as in pocketfft's real radix passes, so every source that transforms has them.
+Upstream llvm-cbe exported only a scalar pointer with one vector index, and
+wrote a vector of pointers as a cast of the whole vector, which no C compiler
+accepts (`cannot convert to a pointer type`). `llvm-cbe-vector-gep.patch`
+writes each lane as the scalar address of that lane of every vector operand,
+struct fields and array indices included, and refuses a scalable vector.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
@@ -277,7 +303,8 @@ For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch`,
 `llvm-cbe-fp-constants.patch` and `llvm-cbe-print-order.patch` in any order,
 then `llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
-aggregate-chain and warnings patches, and rebuild. The reduced
+aggregate-chain and warnings patches, then `llvm-cbe-vector-gep.patch`, and
+rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
@@ -288,7 +315,8 @@ vectors of `i8` to `i64`, also under an undefined-behaviour sanitizer, and
 the floating-point constants, negative zero included, bit for bit,
 against LLVM's own code, and the stack frame of a chain. It checks that
 declarations come in the order the functions first use them, and that a
-module gives the same C in every run. It compiles the
+module gives the same C in every run, and that a `getelementptr` over vectors
+of pointers or with vector indices gives the addresses LLVM's own code gives. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
 compiles without a warning under `-Wall -pedantic` on the host compilers and
@@ -335,7 +363,9 @@ suffix of its `trunc`, `fabs` and other helpers for these types unset; the
 build tested called `truncf` and `fabsf`. The driver therefore refuses IR that
 uses `x86_fp80`, `fp128` or `ppc_fp128`, naming the functions that do, and
 `check_export_long_double.py` checks that refusal. `cpp_source` emits no
-`long double` from RK 0.1.539.
+`long double` arithmetic from RK 0.1.539, except in a source that transforms
+(`rfft`, `fft`, …) from 0.1.609 until 0.1.622, from which the inline header
+divides pocketfft's twiddle angle in `double` rather than `long double`.
 
 `aggregate.jl` exercises the portable record interface through this exporter:
 

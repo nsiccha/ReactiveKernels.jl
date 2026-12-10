@@ -137,6 +137,9 @@ def main():
                              "--enzyme-option=-enzyme-pool-allocations")
     parser.add_argument("--cbe", help="llvm-cbe, which writes kernel.c; required without --target")
     parser.add_argument("--define", action="append", default=[])
+    parser.add_argument("--matvec", choices=["loop", "eigen", "blas"],
+                        help="matrix-vector backend: loop by default for C export, Eigen for Wasm; "
+                             "native BLAS requires CBLAS headers and linking a BLAS library")
     parser.add_argument("--isystem", action="append", default=[], type=Path,
                         help="system include directory of the translation unit, such as "
                              "the Boost headers an emitted ODE solve includes")
@@ -160,6 +163,8 @@ def main():
     target.add_argument("--link-flag", action="append", default=[], metavar="FLAG",
                         help="further linker argument, such as --link-flag=-zstack-size=8388608")
     args = parser.parse_args()
+    if args.target and args.matvec == "blas":
+        parser.error("--matvec blas requires a native CBLAS library")
     if args.target:
         if args.sysroot is None:
             parser.error("--target needs --sysroot")
@@ -229,6 +234,15 @@ def main():
     # RK's gradient entries hand Enzyme their workspace's pool where the plugin
     # takes the caller's (src/cpp_gradient.jl, `RK_CPP_ENZYME_POOL`).
     defines = list(args.define)
+    matvec_defines = {d.split("=", 1)[0] for d in defines} & {"RK_CPP_MATVEC_LOOP", "RK_CPP_MATVEC_BLAS"}
+    if len(matvec_defines) > 1 or (args.matvec is not None and matvec_defines):
+        parser.error("choose the matrix-vector backend once, with --matvec or --define")
+    matvec = args.matvec or ("blas" if "RK_CPP_MATVEC_BLAS" in matvec_defines else
+                            "loop" if "RK_CPP_MATVEC_LOOP" in matvec_defines or not args.target else "eigen")
+    if args.target and matvec == "blas":
+        parser.error("the BLAS matrix-vector backend requires a native CBLAS library")
+    if not matvec_defines and matvec != "eigen":
+        defines.append("RK_CPP_MATVEC_" + matvec.upper())
     if "-enzyme-pool-allocations=caller" in args.enzyme_option and "RK_CPP_ENZYME_POOL" not in defines:
         defines.append("RK_CPP_ENZYME_POOL")
     flags = ["-std=c++17", "-O2", "-fno-vectorize", "-fno-slp-vectorize",
@@ -348,6 +362,7 @@ def main():
         "input": str(source), "input_sha256": input_digest,
         "enzyme_plugin": str(enzyme), "enzyme_plugin_sha256": digest(enzyme),
         "enzyme_options": args.enzyme_option,
+        "matvec_backend": matvec,
         "isystem": [str(directory) for directory in isystem],
     }
     if args.target:

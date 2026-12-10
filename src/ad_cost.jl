@@ -311,7 +311,13 @@ the Julia heap bytes of a warm call the same way.
 
 The result lists parts by gradient time, each with its gradient ÷ value ratio.
 Estimates rest on the sample counts shown. A part with few samples is
-imprecise. With `min_samples > 0`, each pass starts with the usual `seconds`
+imprecise. A window collects far fewer samples in a process that has compiled
+much code (a long test run, a session that built many models): each sample
+stops the measured thread while Julia's profiler unwinds its stack, and on
+Linux that unwinding looks each frame up in a list of every object the
+process compiled (JuliaLang/julia#65482). A pass that ends with fewer than
+`min_samples`, or fewer than 20 samples when no `min_samples` is given, warns
+with its count. With `min_samples > 0`, each pass starts with the usual `seconds`
 window. A pass with too few running samples from its calling thread continues
 in windows until it reaches the target or its `max_sample_seconds` deadline.
 For example, `seconds=0.2, min_samples=100, max_sample_seconds=2` gives each
@@ -365,6 +371,8 @@ function ad_cost_profile(value, value_and_gradient; seconds::Real = 1.0,
     end
     primal_samples = _marker_samples(value, seconds, min_samples, max_sample_seconds)
     gradient_samples = _marker_samples(value_and_gradient, seconds, min_samples, max_sample_seconds)
+    _warn_few_samples("value", primal_samples, min_samples)
+    _warn_few_samples("gradient", gradient_samples, min_samples)
     primal_total, gradient_total = primal_samples.total, gradient_samples.total
     primal_allocated = allocations ? _marker_allocations(value) : Dict{String,Float64}()
     gradient_allocated = allocations ? _marker_allocations(value_and_gradient) :
@@ -542,6 +550,7 @@ function _running_profile_data(f::F, seconds, min_samples, max_sample_seconds) w
         elapsed() = (time_ns() - started) / 1e9
         window_start = 0.0
         deadline = seconds
+        now = 0.0
         while true
             Profile.clear()
             thread = Threads.threadid()
@@ -560,7 +569,7 @@ function _running_profile_data(f::F, seconds, min_samples, max_sample_seconds) w
             deadline = min(now + window * growth, max_sample_seconds)
         end
         # Resolve instruction pointers while this pass's profiler buffer is installed.
-        return kept, Profile.getdict(kept), total
+        return kept, Profile.getdict(kept), total, now
     finally
         Profile.clear()
         Profile.init(first(previous), last(previous))
@@ -568,7 +577,7 @@ function _running_profile_data(f::F, seconds, min_samples, max_sample_seconds) w
 end
 
 function _marker_samples(f::F, seconds, min_samples, max_sample_seconds) where {F}
-    data, frames, total = _running_profile_data(f, seconds, min_samples, max_sample_seconds)
+    data, frames, total, sampled = _running_profile_data(f, seconds, min_samples, max_sample_seconds)
     counts = Dict{String,Int}()
     memory = Dict{String,Int}()
     callees = Dict{Tuple{String,String},Int}()
@@ -584,7 +593,35 @@ function _marker_samples(f::F, seconds, min_samples, max_sample_seconds) where {
         callee === nothing ||
             (callees[(label, callee)] = get(callees, (label, callee), 0) + 1)
     end
-    (; counts, memory, callees, total)
+    (; counts, memory, callees, total, seconds = sampled)
+end
+
+# The running samples a pass needs before its split by statement means
+# something, when the caller set no `min_samples`: at 20, one sample is five
+# points of a part's share.
+const _AD_COST_SAMPLE_FLOOR = 20
+
+# Julia's profiler stops the thread it samples while it unwinds that thread's
+# stack. On Linux, libunwind looks up every frame it does not have cached in a
+# list with an entry per object Julia's JIT compiled, so the stop grows with
+# the code the process has compiled (JuliaLang/julia#65482): in a long test run
+# a 0.5 s window collected 52, then 1 gradient sample (snag
+# `rkppl-ad-cost-pr-4c848dd0`), where the same window in a fresh process
+# collects over 500. Such a pass's parts are mostly zero, so it says so instead
+# of passing for a profile.
+function _warn_few_samples(pass::AbstractString, samples, min_samples::Integer)
+    target = min_samples > 0 ? min_samples : _AD_COST_SAMPLE_FLOOR
+    samples.total >= target && return nothing
+    @warn string("ad_cost_profile: the ", pass, " pass collected ", samples.total,
+                 " running sample", samples.total == 1 ? "" : "s", " of its thread in ",
+                 round(samples.seconds; digits = 2), " s, fewer than ", target,
+                 ", too few to split its time by statement. Each sample stops the thread ",
+                 "while Julia's profiler unwinds its stack, which takes longer the more code ",
+                 "the process has compiled (JuliaLang/julia#65482). ",
+                 min_samples > 0 ? "Raise `max_sample_seconds` to sample longer" :
+                     "Pass `min_samples` and `max_sample_seconds` to keep sampling",
+                 ", or profile in a fresh process.")
+    nothing
 end
 
 # Julia heap bytes per warm call of `f`, by label, from three calls under

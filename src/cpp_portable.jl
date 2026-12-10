@@ -80,10 +80,13 @@ namespace rk_cpp {
 using workspace = ::rk_cpp_workspace;
 // An exception message: a string literal, which a conditional can select.
 using message = const char*;
-struct owner { void* data; owner* next; };
+struct owner { owner* next; size_t bytes; };
 struct context { int error; owner* first; workspace* ws; };
 constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
                                 / alignof(std::max_align_t) * alignof(std::max_align_t);
+inline const void* owner_data(const owner* block) {
+  return reinterpret_cast<const unsigned char*>(block) + owner_header;
+}
 // A workspace block starts with two words, its size class and, while it is
 // listed, the next block of its list, padded as the owner header is. Static
 // Enzyme reads these functions' bodies: one word read both as an integer and
@@ -146,6 +149,19 @@ inline void release(context& ctx) {
   }
   ctx.first = nullptr;
 }
+// Every portable numerical allocation belongs to this context. A rule must
+// snapshot such storage: later code can mutate it or release a loop temporary
+// before the reverse. Other numerical storage belongs to the entry's caller;
+// entries neither mutate it nor outlive it, so a rule may reread it. Check the
+// whole allocation, including a view starting inside it, not just its base.
+inline bool rule_borrowable(const context& ctx, const void* p) {
+  const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(p);
+  for (const owner* block = ctx.first; block; block = block->next) {
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(owner_data(block));
+    if (address >= base && address - base < block->bytes) return false;
+  }
+  return true;
+}
 // Whether a value holds the call storage that starts at `p`: an array or
 // matrix handle, or a view of one, by its data pointer (every handle points at
 // its storage's start), a tuple by any field; anything else holds none.
@@ -166,11 +182,20 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
   owner** link = &ctx.first;
   while (*link != mark) {
     owner* current = *link;
-    if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
+    if ((holds(roots, owner_data(current)) || ...)) { link = &current->next; continue; }
     *link = current->next;
     workspace_give(current, ctx.ws);
   }
 }
+// A generated rule publishes copies of its result and retained temporaries.
+// Its scratch allocations belong to that rule invocation, not to the caller's
+// differentiated allocation history. Release them on every return, including
+// a failed stage, once the result and tape have their own storage.
+struct rule_scope {
+  context& ctx;
+  owner* mark;
+  ~rule_scope() { release_to(ctx, mark); }
+};
 template<class T> struct array;
 template<class T> struct view {
   const T* data; int64_t n;
@@ -232,6 +257,62 @@ template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const array<T>& 
   if (i < 1 || i > a.n) { ctx.error = 3; return; }
   a.data[i-1] = value;
 }
+// Conservative index intervals. Overflow abandons a proof; it never changes
+// Julia's wrapping integer arithmetic in the actual loop or raises an error.
+struct index_interval { int64_t lo, hi; bool valid; };
+RK_CPP_ALWAYS_INLINE index_interval index_point(int64_t x) { return {x, x, true}; }
+RK_CPP_ALWAYS_INLINE bool index_add_exact(int64_t a, int64_t b, int64_t& out) {
+  if ((b > 0 && a > INT64_MAX - b) || (b < 0 && a < INT64_MIN - b)) return false;
+  out = a + b; return true;
+}
+RK_CPP_ALWAYS_INLINE bool index_sub_exact(int64_t a, int64_t b, int64_t& out) {
+  if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;
+  out = a - b; return true;
+}
+RK_CPP_ALWAYS_INLINE bool index_mul_exact(int64_t a, int64_t b, int64_t& out) {
+  if (a > 0 ? (b > 0 ? a > INT64_MAX / b : b < INT64_MIN / a) :
+      a < 0 ? (b > 0 ? a < INT64_MIN / b : b < 0 && a < INT64_MAX / b) : false) return false;
+  out = a * b; return true;
+}
+RK_CPP_ALWAYS_INLINE index_interval index_add(index_interval a, index_interval b) {
+  int64_t lo, hi;
+  if (!a.valid || !b.valid || !index_add_exact(a.lo, b.lo, lo) ||
+      !index_add_exact(a.hi, b.hi, hi)) return {0, 0, false};
+  return {lo, hi, true};
+}
+RK_CPP_ALWAYS_INLINE index_interval index_sub(index_interval a, index_interval b) {
+  int64_t lo, hi;
+  if (!a.valid || !b.valid || !index_sub_exact(a.lo, b.hi, lo) ||
+      !index_sub_exact(a.hi, b.lo, hi)) return {0, 0, false};
+  return {lo, hi, true};
+}
+RK_CPP_ALWAYS_INLINE index_interval index_mul(index_interval a, index_interval b) {
+  int64_t x, y, z, w;
+  if (!a.valid || !b.valid || !index_mul_exact(a.lo, b.lo, x) ||
+      !index_mul_exact(a.lo, b.hi, y) || !index_mul_exact(a.hi, b.lo, z) ||
+      !index_mul_exact(a.hi, b.hi, w)) return {0, 0, false};
+  return {std::min(std::min(x, y), std::min(z, w)),
+          std::max(std::max(x, y), std::max(z, w)), true};
+}
+RK_CPP_ALWAYS_INLINE index_interval index_min(index_interval a, index_interval b) {
+  return {std::min(a.lo, b.lo), std::min(a.hi, b.hi), a.valid && b.valid};
+}
+RK_CPP_ALWAYS_INLINE index_interval index_max(index_interval a, index_interval b) {
+  return {std::max(a.lo, b.lo), std::max(a.hi, b.hi), a.valid && b.valid};
+}
+RK_CPP_ALWAYS_INLINE bool index_fits(index_interval a, int64_t n) {
+  return a.valid && a.lo >= 1 && a.hi <= n;
+}
+template<class A> RK_CPP_ALWAYS_INLINE auto bounded_get(context& ctx, const A& a, int64_t i, bool proved)
+    -> typename std::remove_cv<typename std::remove_reference<decltype(a.data[0])>::type>::type {
+  if (!proved) return get(ctx, a, i);
+  if (ctx.error) return {};
+  return a.data[i-1];
+}
+template<class T> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx, const array<T>& a, int64_t i, T value, bool proved) {
+  if (!proved) { store(ctx, a, i, value); return; }
+  if (!ctx.error) a.data[i-1] = value;
+}
 template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   if (ctx.error) return {nullptr, 0};
   if (n < 0 || static_cast<uint64_t>(n) > SIZE_MAX / sizeof(T)) {
@@ -244,7 +325,7 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   if (!block) { ctx.error = 5; return {nullptr, 0}; }
   owner* slot = reinterpret_cast<owner*>(block);
   T* data = reinterpret_cast<T*>(block + owner_header);
-  slot->data = data; slot->next = ctx.first; ctx.first = slot;
+  slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
   for (int64_t i = 0; i < n; ++i) data[i] = value;
   return {data, n};
 }
@@ -374,6 +455,12 @@ template<class T> RK_CPP_ALWAYS_INLINE auto sqrt(context& ctx, T x) {
   if (x < 0) { ctx.error = 4; return R{}; }
   return std::sqrt(x);
 }
+template<class T> RK_CPP_ALWAYS_INLINE auto atanh(context& ctx, T x) {
+  using R = decltype(std::atanh(x));
+  if (ctx.error) return R{};
+  if (x < -1.0 || x > 1.0) { ctx.error = 4; return R{}; }
+  return std::atanh(x);
+}
 template<class T> RK_CPP_ALWAYS_INLINE auto sin(context& ctx, T x) {
   using R = decltype(std::sin(x));
   if (ctx.error) return R{};
@@ -469,16 +556,17 @@ _cpp_assigns(ex, name) = ex isa Expr &&
     ((ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(ex.args[1])) ||
      any(x -> _cpp_assigns(x, name), ex.args))
 
-function _cpp_store!(ctx, array, index, value)
+function _cpp_store!(ctx, array, index, value; proof = nothing)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
-        "rk_cpp::store(rk_context, $array, $index, $value);" :
+        (proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
+         "rk_cpp::bounded_store(rk_context, $array, $index, $value, $proof);") :
         "rk_cpp::at($array, $index) = $value;")
 end
 
 # Helpers requiring an error channel receive the context. This is a source
 # lowering pass over emitter-owned names, before the source leaves RK.
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-    "log", "log1p", "sqrt", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
+    "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
     "size", "filled_matrix", "ode_rk45")
 function _cpp_portable_body(body)
     for name in _CPP_CONTEXT_HELPERS

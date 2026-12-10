@@ -1,0 +1,69 @@
+# Base operations in helpers
+
+Base operations that an `@traceable` helper writes in plain Julia, translated
+as Julia computes them (0.1.625 and later). This page continues
+[C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md).
+
+## C++
+
+`cpp_source` translates these in both runtimes:
+
+- `maximum(f, x)`, `minimum(f, x)`, `maximum(x)` and `minimum(x)` of a
+  numerical vector, matrix or unit range combine `f` of each entry in order
+  with `max` or `min`, which propagate a NaN and order `-0.0` below `0.0`. An
+  empty collection raises Julia's message as an error (status 10; Julia throws
+  a `MethodError`), except that `maximum` of `abs` or `abs2` is zero there. `all(f, x)` and
+  `any(f, x)` call `f` entry by entry until one decides the value, as Julia's
+  short circuit does. `sum(f, x)` and `prod(f, x)` reduce `f.(x)`; over no
+  entries they raise the same error unless `f` is `identity`, `abs` or `abs2`. `f` is a
+  named function or `!` of one; an anonymous function is not translated yet.
+- `collect(x)` and `repeat(x, m)` of a vector or a unit range build fresh
+  vectors; a negative count is Julia's `ArgumentError`. `sum(A; dims = d)` and
+  `prod(A; dims = d)` of a matrix, with `d` written as `1` or `2`, give its
+  one-row or one-column matrix, each entry combined in index order from the
+  operation's identity.
+- `Vector{T}(undef, n)`, `Matrix{T}(undef, m, n)` and `Array{T,N}(undef, ...)`
+  of numbers allocate fresh storage; Julia leaves its entries undefined, and
+  here they are zeros. `A .= x` and `A .op= x` store into a local or fresh
+  vector or matrix and return it: each operand must have the destination's
+  extent or extent 1 (Julia's `DimensionMismatch`, status 1), a right-hand
+  side that reads `A` reads its old entries, and a vector stored into a
+  matrix is a column. An input is read-only, as for an indexed write, and a
+  broadcast into indexed entries (`A[1:2] .= 0`) raises `CppEmissionError`.
+- `for j in a, i in b` is the loop nest Julia runs; a `break` leaves every
+  level, as in Julia.
+- `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
+  `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`; `isequal` of
+  numbers (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true); `a === b`
+  and `a !== b` of numbers (equal bits) and of values of two types, which are
+  never `===` (`d === nothing` of a tuple `d`; a `nothing` argument's own
+  tests are in [C++ arrays](cpp-arrays.md)); and types written with parameters
+  (`Tuple{Real,Real}` in a type test, `Matrix{Float64}(undef, ...)`).
+- An interpolated message, `"need positive, got $x"`, evaluates its values in
+  order; the exception runtime prints each number as Julia's `print` does (a
+  float's shortest round-tripping digits, `1.0e-5`, `NaN`), and the portable
+  runtime reports the exception by its status alone. A helper that returns
+  `nothing` after its checks is called as a statement, also where its result
+  is bound or in a conditional's arm, and its result is that `nothing`.
+
+A global numerical constant a helper reads stays a refusal: numerical values
+remain runtime HAVE inputs.
+
+## JAX
+
+In `jax_source` device code, `maximum(f, x)`, `minimum(f, x)` and
+`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. `all(p, x)` and
+`any(p, x)` test every entry for a predicate that is total and pure over
+numbers, `iszero`, `isfinite`, `isnan`, `isinf`, `signbit` or `!` of one;
+another predicate is refused because Julia stops at the first entry that
+decides the value. `signbit` and `isequal` of numbers translate
+(`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true), as do `eps(x)` of
+a float, `copysign(x, y)` of a signed integer `x` (a float `x` keeps its
+lowered translation) and `for j in a, i in b`, Julia's loop nest. XLA flushes
+subnormal floats to zero, so `eps` and the bits of a subnormal value can
+differ from Julia's there. `A .= x` and `A .op= x` of a local array of static
+shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
+functionally, as `A[i] = v` does, with entries converted to its element type
+and a vector stored into a matrix as a column; `===` decides while tracing,
+on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
+`Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.

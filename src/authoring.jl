@@ -18,7 +18,8 @@
 # child's generated names are cloned into its caller unchanged, and `_varnames`
 # gives each value its own local whatever it is called. A construction binds
 # these names only inside its `let`, never in a module. What must distinguish
-# separately authored definitions stays process-unique: the source operation's
+# separately authored definitions stays unique, across processes and the
+# package images they generate too (`_image_gensym`): the source operation's
 # provenance token.
 mutable struct _KernelExpansionNames
     const fingerprint::String
@@ -1751,9 +1752,13 @@ function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal;
     T === Any && return
     if haskey(local_types, actual)
         previous, previously_checked = local_types[actual]
-        previous == T || throw(ArgumentError(
+        common = typeintersect(previous, T)
+        common === Union{} && throw(ArgumentError(
             "plate do-block argument :$actual is used with incompatible " *
             "endpoint types $previous and $T"))
+        # A caller value can satisfy distinct endpoint declarations, such as
+        # Real and Int. Keep their common constraint, independent of call order.
+        T = common
         checked &= previously_checked
     end
     local_types[actual] = (T, checked)
@@ -3609,8 +3614,10 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
             _native_callee_replacement(callee, mod)
         has_keywords = any(arg -> arg isa Expr && arg.head === :parameters, args)
         has_keywords && replacement !== :_native_softmax && (replacement = nothing)
-        replacement === nothing ||
-            return Expr(:call, GlobalRef(@__MODULE__, replacement), args[2:end]...)
+        if replacement !== nothing
+            target = replacement isa Symbol ? GlobalRef(@__MODULE__, replacement) : replacement
+            return Expr(:call, target, args[2:end]...)
+        end
     end
     Expr(ex.head, args...)
 end
@@ -4136,7 +4143,9 @@ function _traceable_source_method(callee, formals, wheres, body, mod;
         method_type = Expr(:where, method_type, layer...)
         keyword_type = Expr(:where, keyword_type, layer...)
     end
-    held = gensym(:traceable_signature)
+    # A constant of the defining module, which may be one a package image
+    # defines and this method is added to at run time.
+    held = _image_gensym(:traceable_signature)
     statics = Any[]
     for layer in wheres, parameter in layer
         parameter isa Expr && parameter.head in (:<:, :>:) && (parameter = parameter.args[1])
@@ -4638,8 +4647,9 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
     # with a definition-unique gensym token (RK 07:21) + its Form, so a prepared handle distinguishes it
     # from a manually-inserted raw (opaque) closure without IR inspection. Call forwards inline.
     # `gensym`, not `_kernel_gensym`: CSE merges recipes on this token, and two
-    # definitions of one source can capture different values.
-    deftoken = gensym(:rk_srcop)
+    # definitions of one source can capture different values. Drawn apart
+    # from every package image's tokens, which a run-time graph can meet.
+    deftoken = _image_gensym(:rk_srcop)
     # An effectful recipe is never evaluated at preparation, so it keeps no
     # split nodes; neither does the throw-stripped twin.
     split &= pure

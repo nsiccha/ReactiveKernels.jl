@@ -94,7 +94,8 @@ function _cpp_dot(ctx, args)
     _cpp_call(ctx, _cpp_linear_dot, Any[x, y, total])
 end
 
-# The portable runtime has the product as `rk_cpp::matrix_vector`: the same
+# Dense floating-point products use the owned mathematical rule. The portable
+# loop fallback is `rk_cpp::matrix_vector`: the same
 # sums in the same order, one shape check, then loops over the storage. The
 # recorded loop checks every element access and the error status; on EpiNow2's
 # density at t = 761 its 760 x 760 product took 88% of the time under g++ -O2
@@ -102,6 +103,7 @@ end
 # runtime, keep the recorded loop.
 function _cpp_matrix_vector(ctx, m, x)
     _cpp_structure(m) == 0 || return _cpp_linalg_product(ctx, m, x)
+    _cpp_matvec_supported(ctx, m, x) && return _cpp_derivative_rule_call(ctx, rk_matvec, Any[m, x])
     _cpp_real_array(ctx, "a matrix-vector product", m)
     _cpp_real_array(ctx, "a matrix-vector product", x)
     E = _cpp_product_eltype(m, x)
@@ -155,6 +157,7 @@ end
 function _cpp_array_arithmetic(ctx, f, args)
     if f === (*) && length(args) == 2
         a, b = args
+        _cpp_is_vector(a) && b isa _CppRowVector && return _cpp_outer_product(ctx, a, b.vector)
         _cpp_is_matrix(a) && _cpp_is_vector(b) && return _cpp_matrix_vector(ctx, a, b)
         (_cpp_is_matrix(a) || a isa _CppTransposedMatrix) &&
             (_cpp_is_vector(b) || _cpp_is_matrix(b) || b isa _CppTransposedMatrix) &&
@@ -552,8 +555,56 @@ function _cpp_logaddexp(ctx, args)
     _cpp_call(ctx, _cpp_logaddexp_float, Any[a, b, thresholds...])
 end
 
+# Keep the library's floating-point formulas, including its rounded logistic
+# tails and logsubexp's absolute difference (the operands may be in either order).
+# These are primal sources; ordinary AD differentiates the emitted program.
+@_record_source function _cpp_logistic_float(x, lower, upper)
+    e = exp(x)
+    return x < lower ? zero(x) : x > upper ? one(x) : e / (one(x) + e)
+end
+
+@_record_source function _cpp_logit_float(x)
+    if 4 * x < 1
+        return -log(inv(x) - 1)
+    else
+        return 2 * atanh(2 * x - 1)
+    end
+end
+
+# LogExpFunctions 0.3 used this expression; besides rounding, the two releases
+# differ at negative zero. Preserve the dependency selected by the consumer.
+@_record_source _cpp_logit_legacy(x) = log(x / (one(x) - x))
+
+@_record_source function _cpp_logsubexp_float(x, y)
+    difference = x == y && (isfinite(x) || x < 0) ? zero(x - y) : abs(x - y)
+    return max(x, y) + LogExpFunctions.log1mexp(-difference)
+end
+
+function _cpp_logexp_scalar(ctx, f, args)
+    arity = f === LogExpFunctions.logsubexp ? 2 : 1
+    length(args) == arity || _cpp_error(ctx, "`", f, "` takes ", arity, " operands")
+    values = _cpp_value.(Ref(ctx), args)
+    all(v -> v.T in (Float32, Float64), values) || _cpp_error(ctx,
+        "`", f, "` is translated for Float32 or Float64 operands, got ", [v.T for v in values])
+    if f === LogExpFunctions.logistic
+        x = only(values)
+        # Type constants, not input-dependent values, from the loaded library.
+        bounds = LogExpFunctions._logistic_bounds(zero(x.T))
+        return _cpp_call(ctx, _cpp_logistic_float,
+            Any[x, (_cpp_literal(ctx, bound) for bound in bounds)...])
+    elseif f === LogExpFunctions.logit
+        implementation = Base.pkgversion(LogExpFunctions) < v"1.0" ? _cpp_logit_legacy : _cpp_logit_float
+        return _cpp_call(ctx, implementation, values)
+    end
+    T = promote_type((v.T for v in values)...)
+    promoted = Any[v.T === T ? v : _cpp_call(ctx, T, Any[v]) for v in values]
+    _cpp_call(ctx, _cpp_logsubexp_float, promoted)
+end
+
 # The translation of one of these calls, or `nothing` for any other call.
 function _cpp_library_call(ctx, f, args)
+    base = _cpp_base_call(ctx, f, args)
+    base === nothing || return base
     complex = _cpp_complex_call(ctx, f, args)
     complex === nothing || return complex
     linalg = _cpp_linalg_call(ctx, f, args)
@@ -577,6 +628,8 @@ function _cpp_library_call(ctx, f, args)
     f === _rk_logsumexp && return _cpp_logsumexp(ctx, args)
     f === LogExpFunctions.log1pexp && return _cpp_log1pexp(ctx, args)
     f === LogExpFunctions.logaddexp && return _cpp_logaddexp(ctx, args)
+    f in (LogExpFunctions.logistic, LogExpFunctions.logit, LogExpFunctions.logsubexp) &&
+        return _cpp_logexp_scalar(ctx, f, args)
     f === _tie_exact_logaddexp && length(args) == 2 && return _cpp_logaddexp(ctx, args)
     f in (LogExpFunctions.loglogistic, LogExpFunctions.log1mlogistic) &&
         return _cpp_log_logistic(ctx, f, args)

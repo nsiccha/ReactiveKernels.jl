@@ -21,6 +21,13 @@ _cell_helper_type(x) = typeof(x)
 _cell_helper_expr(x::_CellHelperArg) = x.expr
 _cell_helper_expr(x) = QuoteNode(x)
 
+# The builtin a closure's construction calls for the type of a captured
+# variable: `Core.typeof` through Julia 1.11, `Core._typeof_captured_variable`
+# from 1.12. The latter is `Core.Typeof` except for a type with free type
+# variables, so the two agree on every value that is not a type.
+_cell_typeof_builtin(f) = f === Core.typeof ||
+    isdefined(Core, :_typeof_captured_variable) && f === Core._typeof_captured_variable
+
 function _cell_helper_code(F, types)
     signature = Tuple{F, types...}
     # `which` on abstract arguments can choose a fallback although a concrete
@@ -90,7 +97,12 @@ function _cell_helper_ir(F, arguments; closure = nothing, scalar = false,
                     Expr(:call, callee, _cell_helper_expr.(args)...)
                 return _CellHelperArg(ex, Any)
             end
-            f === Core.typeof && length(args) == 1 && return _cell_helper_type(only(args))
+            if _cell_typeof_builtin(f) && length(args) == 1
+                # A symbolic argument has its static type; a constant is typed
+                # by the builtin itself (a captured type is `Type{T}` from 1.12).
+                a = only(args)
+                return a isa Union{_CellHelperArg,_CellHelperClosure} ? _cell_helper_type(a) : f(a)
+            end
             if f === Base.Generator && length(args) == 2 &&
                     args[1] isa _CellHelperClosure && args[2] isa _CellHelperArg
                 return _CellHelperGenerator(args...)

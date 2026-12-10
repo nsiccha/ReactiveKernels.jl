@@ -458,6 +458,8 @@ template<class T> struct matrix {
   T* end() const { return rows * cols == 0 ? data : data + rows * cols; }
 };
 template<class T> matrix_view<T>::matrix_view(const matrix<T>& a) : data(a.data), rows(a.rows), cols(a.cols) {}
+template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const matrix_view<T>& a) { return a.data; }
+template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const matrix<T>& a) { return a.data; }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix_view<T>& a) { return a.rows * a.cols; }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix<T>& a) { return a.rows * a.cols; }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i) {

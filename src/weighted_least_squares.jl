@@ -16,9 +16,9 @@ function _ls_polymul(a::_LSCellForm, b::_LSCellForm)
     # Do not cancel scale powers or chains of large and small coefficients
     # across floating-point operations. The only product of varying terms
     # needed here squares the standardized residual.
-    if a == b && (a == _ls_monomial(:standardized) ||
-            a == _LSCellForm(:standardized => -1.0))
-        return _ls_monomial(:square)
+    if length(a) == 1 && haskey(a, :standardized) && length(b) == 1 && haskey(b, :standardized) &&
+            (abs(a[:standardized]) == 1 || abs(b[:standardized]) == 1)
+        return _LSCellForm(:square => a[:standardized] * b[:standardized])
     end
     if !all(==(:constant), keys(a))
         a, b = b, a
@@ -27,7 +27,7 @@ function _ls_polymul(a::_LSCellForm, b::_LSCellForm)
     multiplier = _ls_number(a)
     if abs(multiplier) != 1 && any(!=(:constant), keys(b))
         !iszero(multiplier) && all(kv -> first(kv) === :constant ||
-            (first(kv) in (:logscale, :square) && abs(last(kv)) == 1), b) || _ls_unknown()
+            (first(kv) in (:logscale, :square, :standardized) && abs(last(kv)) == 1), b) || _ls_unknown()
     end
     _ls_prune!(_LSCellForm(k => multiplier * x for (k, x) in b))
 end
@@ -160,7 +160,15 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         neg = _ls_polymul(_ls_scalar(-1), last(args))
         return result(length(args) == 1 ? neg : _ls_polyadd(first(args), neg))
     end
-    f in ((*), _native_mul) && return result(reduce(_ls_polymul, args))
+    if f in ((*), _native_mul)
+        constants = _LSCellForm[a for a in args if all(==(:constant), keys(a))]
+        varying = _LSCellForm[a for a in args if !all(==(:constant), keys(a))]
+        product = isempty(varying) ? _ls_scalar(1.0) : reduce(_ls_polymul, varying)
+        for c in constants
+            product = _ls_polymul(c, product)
+        end
+        return result(product)
+    end
     if f === (/) && length(args) == 2 && length(args[2]) == 1
         p, x = only(args[2])
         if p === :scale && x == 1 && length(args[1]) == 1
@@ -170,6 +178,8 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         end
         p === :constant && isfinite(inv(x)) || _ls_unknown()
         return result(_ls_polymul(_ls_scalar(inv(x)), args[1]))
+    elseif f === abs2 && length(args) == 1
+        return result(_ls_polymul(args[1], args[1]))
     elseif f === (^) && length(args) == 2 && _ls_number(args[2]) == 2
         return result(_ls_polymul(args[1], args[1]))
     elseif f === log && length(args) == 1
@@ -319,10 +329,7 @@ _ls_magnitude(x::AbstractVector{Float64}) = maximum(abs, x; init=0.0)
 @generated function _ls_scalar_slots(::Val{I}, xs::Tuple) where {I}
     foldr((i, tail) -> :(xs[$i] isa Float64 && $tail), I; init = true)
 end
-_ls_product_argument(x) = false
-_ls_product_argument(x::Float64) = _ls_product_range(x)
-_ls_product_argument(x::AbstractVector{Float64}) = all(_ls_product_range, x)
-@generated function _ls_product_arguments(::Val{P}, args::Tuple) where {P}
+@inline @generated function _ls_product_arguments(::Val{P}, args::Tuple) where {P}
     foldr((i, tail) -> :(_ls_product_argument(args[$i]) && $tail), P; init = true)
 end
 # `R`: the law assumed `Float64` cells (`_ls_scale_law`), so every live value
@@ -446,7 +453,12 @@ struct _LSPendingStatistics
     # What one authored row costs, as a multiple of a row of a vectorized
     # loop over bound columns (`_ls_row_factor`).
     factor::Int
+    # Live values whose rearranged products must be magnitude-checked at region
+    # entry (`_ls_product_argument`, bound_statistics.jl).
+    guarded::Vector{Value}
 end
+_LSPendingStatistics(guard, fast, output, factor) =
+    _LSPendingStatistics(guard, fast, output, factor, Value[])
 # A marker no binding closed computes nothing the program reads.
 (::_LSPendingStatistics)(stats, live) = false
 
@@ -477,7 +489,7 @@ end
 # the plate, or the recipes between hold what a region may not.
 function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewrite,
                               next_start::Int, id::Int)
-    (; S, response, location, position, data, live, drop) = rewrite
+    (; S, response, location, position, data, live, drop, products) = rewrite
     at = findfirst(==(r), p.recipes)
     stop = findfirst(==(total), p.recipes)
     earliest = minimum((i for (i, q) in enumerate(p.recipes) if q.id in drop); init = at)
@@ -504,8 +516,9 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
     inputs = collect(Value, r.inputs)
     inputs[position] = loc
     plate = Recipe(r.id, Tuple(inputs), r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
+    guarded = Value[livevalues[i] for i in products]
     pending = _LSPendingStatistics(nothing, Recipe[read, plate, total],
-        canon_id(g, only(total.outputs).id), 1)
+        canon_id(g, only(total.outputs).id), 1, guarded)
     b = Recipe(id-1, (stats, first(livevalues)), (flag,), pending, 0.0, nothing, false)
     (; first = first(selected), recipes = (a, b))
 end
@@ -793,5 +806,5 @@ function _ls_pending_region(g::Graph, p::Plan, pending::Vector{Recipe}, marker::
     literal = _lowering_plan(_partial_subplan(template, have, want, cold))
     quick = _lowering_plan(_partial_subplan(template, have, want, hot))
     _ls_make_region(last(cold).id, quick, literal, statistics,
-                    sum(r.cost for r in cold; init = 0.0), false)
+                    sum(r.cost for r in cold; init = 0.0), false; guarded = op.guarded)
 end

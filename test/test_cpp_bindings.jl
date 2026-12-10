@@ -11,6 +11,7 @@ module CppBindingsTests
 #   gradient entries also through RK_WASM_ENZYME_PLUGIN (else
 #   RK_CPP_ENZYME_PLUGIN). Results are compared with native Julia.
 using ReactiveKernels, Test, Libdl, SHA
+import Eigen_jll
 
 @kernel cb_density(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
     lp = begin
@@ -739,6 +740,7 @@ end
         mktempdir() do dir
             target = ["--target=wasm32-wasip1", "--sysroot=$sysroot"]
             cxx = [target; "-nostdinc++"; "-isystem"; joinpath(sysroot, "include", "wasm32-wasip1", "noeh", "c++", "v1");
+                   "-isystem"; joinpath(Eigen_jll.artifact_dir, "include", "eigen3");
                    "-fno-exceptions"; "-std=c++17"; "-O2"]
             # The value entries; the gradient entries replace two of them.
             entries = [with_gradient ? [gradients; values[[2, 3, 5, 6, 7, 8, 9, 10]]] : values; records]
@@ -760,7 +762,10 @@ end
             write(joinpath(dir, "bindings.mjs"), bindings.js)
             run_logged(`$wclang $target -O2 -c $(joinpath(dir, "shim.c")) -o $(joinpath(dir, "shim.o"))`, log)
             module_path = joinpath(dir, "module.wasm")
-            run_logged(`$wasmld --no-entry -o $module_path $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o")) $(joinpath(sysroot, "lib", "wasm32-wasip1", "libc.a"))`, log)
+            lib = joinpath(sysroot, "lib", "wasm32-wasip1")
+            # Eigen's allocation-failure path references `operator new`.
+            run_logged(`$wasmld --no-entry -o $module_path $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o"))
+                        $(joinpath(lib, "noeh", "libc++abi.a")) $(joinpath(lib, "libc.a"))`, log)
             driver = joinpath(dir, "driver.mjs")
             write(driver, raw"""
 import { readFileSync } from 'node:fs';

@@ -359,6 +359,43 @@ for cc in "${compilers[@]}"; do
     printf '%s: PASS, output equals the LLVM reference\n' "$name"
   done
 done
+# getelementptr over vectors of pointers and vector indices. The generated C
+# must build and print what LLVM's own code for the module prints; a GEP over
+# a scalable vector must be diagnosed, not exported.
+"$cbe" "$source_root/cbe_vector_gep.ll" -o "$output/vector-gep.c"
+"$reference_clang" -O2 -c "$source_root/cbe_vector_gep.ll" \
+  -o "$output/vector-gep-reference.o" > "$output/vector-gep-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_vector_gep_driver.c" \
+  "$output/vector-gep-reference.o" -o "$output/vector-gep-reference" \
+  >> "$output/vector-gep-reference-build.log" 2>&1
+"$output/vector-gep-reference" > "$output/vector-gep-reference.out"
+for cc in "${compilers[@]}"; do
+  for standard in c17 c23; do
+    name="$(basename -- "$cc")-$standard-vector-gep"
+    "$cc" "-std=$standard" -O2 -Werror=attributes "$output/vector-gep.c" \
+      "$source_root/cbe_vector_gep_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err"
+    cmp "$output/vector-gep-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    printf '%s: PASS, output equals the LLVM reference\n' "$name"
+  done
+done
+python3 - "$cbe" "$source_root/cbe_unsupported_gep_scalable.ll" "$output" <<'PYCODE'
+from pathlib import Path
+import subprocess
+import sys
+cbe, module, output = sys.argv[1:]
+stem = Path(module).stem
+result = subprocess.run([cbe, module, "-o", str(Path(output) / (stem + ".c"))],
+                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+(Path(output) / (stem + ".log")).write_bytes(result.stdout)
+assert result.returncode > 0, (module, result.returncode, result.stdout.decode())
+for detail in (b"a getelementptr of a scalable vector is not supported",
+               b"in function unsupported_gep_scalable"):
+    assert detail in result.stdout, (module, result.stdout.decode())
+print("%s: diagnosed export failure (exit %d)" % (stem, result.returncode))
+PYCODE
 # Thread-local variables and linkonce_odr variables. Each thread-local
 # variable must be defined once in the generated C, which GCC 15.2 in C23 mode
 # needs, and accesses through llvm.threadlocal.address must reach the calling
@@ -694,10 +731,8 @@ done
 # in which the functions first use it, not in the hash or address order of
 # the exporter's calls and types, which follows its heap: the same module
 # must give the same C byte for byte with the heap laid out differently. The
-# C must compile without a warning under -Wall and print what LLVM's own code
-# prints. Not under -pedantic: the exporter writes a call through a pointer
-# as a cast of void* to a function pointer, which ISO C does not define and
-# GCC reports (todo 2026-12-10T03-30-56-001-1mmabkn).
+# C must compile without a warning under -Wall -pedantic and print what
+# LLVM's own code prints, including all eight calls through a pointer.
 "$cbe" "$source_root/cbe_print_order.ll" -o "$output/print-order.c"
 fptrs=$(sed -n -E 's/^typedef .* l_fptr_([0-9]+)\(.*/\1/p' "$output/print-order.c" | tr '\n' ' ')
 [[ $fptrs == '1 2 3 4 5 6 7 8 ' ]] || {
@@ -729,9 +764,9 @@ printf 'print-order: declarations in the order of first use, the same C in every
 for cc in "${compilers[@]}"; do
   for standard in c17 c23; do
     name="$(basename -- "$cc")-$standard-print-order"
-    "$cc" "-std=$standard" -O2 -Wall -Werror -c "$output/print-order.c" \
+    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/print-order.c" \
       -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
-      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall" >&2; exit 1; }
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
     "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_print_order_driver.c" \
       -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
       cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
@@ -740,5 +775,44 @@ for cc in "${compilers[@]}"; do
     cmp "$output/print-order-reference.out" "$output/$name.out" || {
       echo "$name: output differs from the LLVM reference" >&2; exit 1; }
     printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+  done
+done
+
+# Indirect calls: opaque callback slots, changed while a loop runs, guarded
+# cleanup, scalar results, floating-point arguments and a variadic function.
+# The callee is copied at the call, including with late local declarations.
+"$cbe" "$source_root/cbe_indirect_calls.ll" -o "$output/indirect.c"
+"$cbe" -cbe-declare-locals-late "$source_root/cbe_indirect_calls.ll" -o "$output/indirect-late.c"
+"$reference_clang" -O2 -c "$source_root/cbe_indirect_calls.ll" \
+  -o "$output/indirect-reference.o" > "$output/indirect-reference-build.log" 2>&1
+"$reference_clang" -std=c17 -O2 "$source_root/cbe_indirect_calls_driver.c" \
+  "$output/indirect-reference.o" -o "$output/indirect-reference" \
+  >> "$output/indirect-reference-build.log" 2>&1
+"$output/indirect-reference" > "$output/indirect-reference.out"
+for form in indirect indirect-late; do
+  for cc in "${compilers[@]}"; do
+    for standard in c11 c17 c23; do
+      for optimization in O0 O2; do
+        name="$(basename -- "$cc")-$standard-$optimization-$form"
+        "$cc" "-std=$standard" "-$optimization" -Wall -pedantic -Werror \
+          "$output/$form.c" "$source_root/cbe_indirect_calls_driver.c" \
+          -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+          cat "$output/$name-build.log" >&2; echo "$name: the generated C warns" >&2; exit 1; }
+        "$output/$name" > "$output/$name.out"
+        cmp "$output/indirect-reference.out" "$output/$name.out" || {
+          echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+        printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+      done
+    done
+  done
+  for target in arm64-apple-darwin x86_64-apple-darwin x86_64-w64-windows-gnu aarch64-linux-gnu; do
+    for standard in c11 c17 c23; do
+      name="$standard-$form-$target"
+      "$reference_clang" "--target=$target" "-std=$standard" -O2 -Wall -pedantic -Werror \
+        -nostdinc -isystem "$output/target-headers" -c "$output/$form.c" \
+        -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+        cat "$output/$name-build.log" >&2; echo "$name: cross-target compilation failed" >&2; exit 1; }
+      printf '%s: PASS, no warning\n' "$name"
+    done
   done
 done

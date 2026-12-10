@@ -16,6 +16,330 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.642
+
+Preparing a native Enzyme derivative that runs a reverse pass, in a process
+with more than one thread, asks Enzyme for dogfood repair
+`concurrent_gc_safepoints`. Threads in the interactive pool count. This covers
+`prepare_ad` gradients, pullbacks and second-order operators, and the samplers
+that prepare through it. Without the repair, such a gradient can use memory the
+garbage collector freed while another thread allocates. On Julia 1.10 the
+process crashes; on Julia 1.12 the gradient can be wrong with no error
+(`reactivekernels-use` §7ao). Registered Enzyme still carries the defect: the
+Enzyme-only reproducer of EnzymeAD/Enzyme.jl#4054 aborted with GC corruption
+on 0.13.221 with Julia 1.10.12 and two threads, in 4 and 8 seconds.
+
+Where Enzyme reports its dogfood repairs (dogfood from `a68104d`, which carries
+this one since `72d5d25`), the check is silent. Registered Enzyme cannot report
+its repairs: it gets one warning per process naming the repair, and the
+gradient proceeds as before. The warning says to take gradients in a one-thread
+process, or to move Enzyme to the dogfood tip. One-thread processes and
+forward-mode operators are not checked. Values and gradients are unchanged.
+
+## 0.1.641
+
+- Endpoint calls sharing a caller port now reconcile overlapping argument
+  types by their intersection. In particular, conditional Poisson/NB2
+  log densities accept the shared `Real`/`Int` observation contract,
+  including explicit integer inputs and plate cells. Disjoint endpoint
+  argument types still fail at authoring; selected-call checks and lazy
+  evaluation are preserved.
+
+## 0.1.640
+
+- `cpp_source` translates `LogExpFunctions.logistic`, `logit` and `logsubexp`
+  for `Float32` and `Float64`, including mixed floating-point operands for
+  `logsubexp`. Both C++ runtimes preserve the library's tail formulas,
+  nonfinite values and domain errors. Ordinary static Enzyme reverse
+  differentiates the emitted primal. Base `atanh` is translated with its
+  domain checks as required by LogExpFunctions 1.x's `logit`.
+
+## 0.1.639
+
+- `ad_cost_profile` warns when its value or gradient pass ends with fewer
+  running samples than `min_samples`, or fewer than 20 when no `min_samples`
+  is given. The warning gives the count and the seconds sampled. A process
+  that has compiled much code collects far fewer samples per second, because
+  Julia's profiler stops the sampled thread while libunwind looks up each
+  uncached frame in a list of every compiled object (JuliaLang/julia#65482). A
+  long test run collected 52, then 1 gradient sample in a 0.5-second window.
+  Such a profile was returned without comment, with parts that read as mostly
+  zero.
+
+## 0.1.638
+
+Native `@kernel` and `@traceable` calls to AbstractFFTs' `fft`, `bfft`,
+`ifft`, `rfft`, `brfft` and `irfft` select RK's existing Fourier derivative
+graphs for dense Float32/Float64 vectors and their complex counterparts,
+without an explicit dimensions argument. Generated Enzyme adapters run those
+graphs' forward/reverse cuts; the native FFT backend computes the transforms.
+Lengths stay runtime values. Other signatures keep AbstractFFTs dispatch.
+No rules are attached to AbstractFFTs functions.
+
+## 0.1.637
+
+Portable C++ loops and generator sums can prove vector indices in bounds
+over a runtime `Int64` unit range and omit repeated access comparisons.
+Only stable vector bindings and known integer index operations enter the
+proof. Overflow or an unproved range preserves the original checked path,
+including lazy accesses, early exits and first-error ordering. A fixed
+checked/unchecked specialization retains one emitted loop body independent
+of data lengths. The ordinary static Enzyme derivative follows that body.
+
+## 0.1.636
+
+In a padded `jax_source` export, `prepare_data` decides the checks a plate's
+cells run on prepared data alone, including the cells of `@rkppl` plate-body
+locals: an index row a prepared row index selects, possibly gathered through
+a prepared index vector or offset by a prepared number, checked against the
+array it reads; the equal row lengths of array arithmetic; and a data row's
+nonnegative `sqrt` operand. Valid data trace none of these `_rk_check`s, so the
+compiled function carries no host callback for them.
+`prepare_data` returns each verdict (`_rk_cell_verdict…`, a `StaticInt` 0 or 1)
+or, for an index into an array whose length is known while tracing, the
+largest index (`_rk_cell_index_bound…`, -1 when an index is below one).
+Invalid data keep the check and still raise when the function runs, in
+program order. Datasets with different verdicts or largest indices trace
+separately.
+Floating-point arithmetic keeps its runtime checks, since device fusion can
+change the sign of a computed operand.
+
+## 0.1.635
+
+Portable C++ dense `Float64`/`Float32` matrix-vector products and their
+transposed forms use an owned mathematical derivative graph. Generated
+vector-result rule adapters select the active inputs' graph cuts and accept
+matrix inputs and residuals. Immutable caller arrays retain their pointer
+and dimensions for reverse; call-owned arrays, including offset views, are
+snapshotted. Each rule releases its own temporary storage after publishing
+its result and tape. Dimensions remain runtime inputs.
+
+**Breaking:** these products now default to Eigen and require its headers
+when compiling emitted C++. Define `RK_CPP_MATVEC_LOOP` to retain a build
+without Eigen headers, or `RK_CPP_MATVEC_BLAS` to use native LP64 CBLAS with
+an explicitly linked BLAS library. The maintainer exporter offers
+`--matvec loop|eigen|blas`; its defaults are loops for plain C and Eigen for
+WebAssembly. All three choices use the same generated mathematical reverse.
+Native Julia multiplication continues to use its ordinary linear algebra.
+
+## 0.1.634
+
+JAX entries with prepared data keep positional integer and Boolean inputs
+dynamic. Guards and branches on those inputs now trace under `jax.jit`,
+including entries emitted together, while selected failing guards retain
+their authored errors. Prepared shape values keep their existing handling;
+changing a positional input does not require making it static.
+
+## 0.1.633
+
+On Julia 1.10, a native Enzyme gradient through `rk_ode_bdf_tol` or
+`rk_ode_rk45_tol` whose RHS reads a constant that is not plain bits asks Enzyme
+for dogfood repair `inference_recursion` before it computes anything. Such a
+constant is, for example, an integer array in `args` (`(rates = rates, order =
+[2, 1])`) or captured by a closure, a `Symbol` in a named tuple, or a closure
+over only such values. Measured cold in a fresh process, registered Enzyme
+0.13.221 raises `EnzymeRuntimeActivityError` for each of these through either
+entry; an integer vector passed directly in `args` differentiated there, and
+is checked as well. Where Enzyme reports its dogfood repairs (dogfood from
+`a68104d`, which carries this one since `ae93676`), a missing repair throws
+`Enzyme.DogfoodRepairMissing` naming it. Registered Enzyme cannot report its
+repairs: it gets one warning per process naming the repair and the first
+dogfood commit that carries it, and the gradient proceeds as before. Primal
+calls, an RHS reading only plain-bits constants (an integer scalar, for
+example), and Julia 1.11 and later are not checked. Values and gradients are
+unchanged.
+
+The 0.1.531 entry said `rk_ode_rk45_tol` differentiates an RHS reading an
+integer array with either Enzyme. Measured cold, registered Enzyme 0.13.221
+raises the same `EnzymeRuntimeActivityError` through it; that entry now says so.
+
+## 0.1.632
+
+On Julia 1.12 and later, an ordinary helper comprehension such as
+`gather(z, indices) = [z[i] for i in indices]` is read as an element program
+again (snag `rkppl-three-test-a6c9f114`), so the footprint of a cell,
+partition or factor that calls it (`partition_footprint`,
+`partition_footprint_kernel`) holds only its own rows' positions of `z`, as
+on Julia 1.10. Julia 1.12 lowers a closure's captured-variable type as
+`Core._typeof_captured_variable` rather than `Core.typeof`, which the helper
+reader did not admit, so the call took the position-map path, which passes
+`z` to the helper whole: values and the positions read at run time were
+right, but the footprint was every position of `z`. Julia 1.10 is unchanged.
+
+## 0.1.631
+
+Independently emitted portable C++ entries now share identical private
+helpers when their source strings are concatenated. Each helper has a local
+name scope and a guarded, content-derived private name; a sub-kernel's
+value-gradient primal and static Enzyme adapter form one definition unit,
+as do a derivative rule's primal, reverse passes, tape and registrations.
+Repeated model gradients across sampler entries therefore ask Enzyme to
+differentiate one shared helper. Public entry names, headers and binding
+layouts are unchanged, and each source remains independently compilable.
+Registrations have internal linkage so separately compiled entries also link.
+Different signatures, bodies, callees or AD activity retain distinct helpers;
+runtime inputs and dimensions remain runtime values.
+
+## 0.1.630
+
+Type-stability warnings from the program's value and Julia-code audits fit
+within 8 KiB per message. Long signatures, inferred types, finding lists and
+call paths are explicitly summarized; the warning explains how to retrieve
+the complete diagnostics through `type_stability = :error` and the caught
+`TypeInstabilityError.messages`. Small diagnostics keep their full text.
+
+Repeated preparation with fresh generated function types no longer repeats
+the same Julia-code warning: its identity follows the failing source
+statements and the source call path, rather than concrete call signatures.
+Another source call path or finding still warns. Value warnings likewise
+deduplicate by recipe and value scope rather than input types. Audit coverage
+and defaults are unchanged, including dependency code at `:all`; strict
+preparation still refuses every time with complete details.
+
+## 0.1.629
+
+A portable source that transforms (`rfft`, `irfft`, `fft`, `ifft`, `bfft`,
+`brfft`) refers to no symbol of the C++ runtime. The pocketfft header it
+carries calls its trapping fatal-error handler without constructing the
+`std::runtime_error` a failure names, keeps a plan's factors in place instead
+of in a `std::vector`, and allocates its plans with `malloc` and `free`. Before,
+the source referred to `operator new` and `delete`, to `std::runtime_error`'s
+constructor and to libstdc++'s `std::__throw_length_error`, which libc++ does
+not export: a WebAssembly module had to link `libc++.a` and `libc++abi.a`, and
+C written by the maintainer C exporter had to link libstdc++. Both now link
+the C library (and libm) alone. The source's license notice lists the four
+changes to pocketfft's header.
+
+## 0.1.628
+
+A `@traceable` method evaluated at run time into a module that a package
+image defines is defined whatever `gensym` has counted to, and a `@kernel`
+built at run time no longer draws a source operation's definition token that
+a graph from a package image holds (snag `traceable-signat-1db73ef2`).
+`gensym` counts from the start again in every process, while an image keeps
+the names its own process drew. A `@traceable` that `Core.eval` or a source
+file evaluated again writes into a precompiled module could draw the name of
+the image's own signature constant and fail with `invalid redefinition of
+constant <Module>.##traceable_signature#<n>`. A run-time kernel could draw
+the token of an operation in an image's graph, and structural CSE then took
+the two different computations for one: `merge` of such a kernel and an
+image's kernel over the same input computed one value for both outputs.
+Both names now carry the key of the process's value namespace, which sets
+the images apart from each other and from run time as it does for `Value`
+identities.
+
+## 0.1.627
+
+`jax_source` keeps an integer field of a prepared record static where a use
+needs it while JAX traces, as it keeps a top-level prepared integer. A record
+of the prepared data (an input `data` names, or a record `prepare_data`
+computes from it) crosses to the functions with each integer field that sets
+a size, a range, a loop bound or a branch as a `StaticInt` inside it, at any
+depth, which `jax.jit` treats as static; a field read only in arithmetic stays
+traced, so one jitted function serves every value of it. A field keeps that
+classification wherever the record goes: into a `@traceable` helper, a nested
+kernel call, or a record built from it. Before, every field of a record was
+traced, and a size read from one inside a helper raised `JAXEmissionError`
+("an array whose length depends on data has no JAX translation"), as
+PreWarmupHMC's `carried` entry did, whose prior kernel reads the model's size
+from its data record inside a `@traceable` helper (todo `0huewln`,
+`test/test_jax_record_scalars.jl`). In a `float_type = Float32` module an
+`Int` field is a `StaticInt` whatever its uses, as a top-level `Int` is, since
+JAX without 64-bit mode would narrow it.
+
+## 0.1.626
+
+`cpp_source` translates AbstractFFTs' `rfft`, `irfft`, `brfft`, `fft`, `ifft`
+and `bfft` as calls of derivative rules that the AbstractFFTs extension
+authors once as graphs: each transform's tangent is the same transform and
+its cotangent the adjoint transform. A C++ gradient through a transform now
+runs the generated reverse instead of static Enzyme's reverse through
+pocketfft's code (snag `cpp-fft-enzyme-c-7218cfd4`). On EpiNow2's Bluestein
+Gaussian-process unit the gradient entry took 0.56 to 0.89 times as long and
+the exported C shrank from 12.8 MB to 1.58 MB (1.09 MB to 167 kB with
+`gzip -9`); values are unchanged (`benchmark/cpp_fft_enzyme/rules.md`).
+Native Julia and `jax_source` keep their backends' own derivatives.
+
+The C++ adapter of a `derivative_rule` takes a vector result of `Float64`,
+`Float32`, `ComplexF64` or `ComplexF32` and complex vector inputs, which it
+refused before. The result is computed by a registered stage function and
+copied by a registered emit function into storage the caller allocates
+(docs: manual derivative rules).
+
+## 0.1.625
+
+`cpp_source` translates Base operations helpers write in plain Julia, as
+Julia computes them (snag `cpp-source-jax-s-3b9a0201`, from Hilbert-space GP
+helpers): `maximum(f, x)`, `minimum(f, x)`, `all(f, x)`, `any(f, x)`,
+`sum(f, x)` and `prod(f, x)` for a named function `f` or `!` of one (over no
+entries, the error Julia throws, status 10 in the portable runtime, except
+where Julia defines a value: `maximum` of `abs` or `abs2`, `sum` and `prod`
+of `identity`, `abs` or `abs2`); `collect` and `repeat` of a vector or
+range; `sum(A; dims)` and `prod(A; dims)` of a matrix over a literal
+dimension; `Vector{T}(undef, n)` and `Matrix{T}(undef, m, n)`; `A .= x` and
+`A .op= x` into an array a helper owns; `for j in a, i in b`, whose `break`
+leaves the whole nest; `eps`, `floatmin`, `signbit`, `copysign`, `isequal`,
+`abs2` of a real number, and `===` and `!==` of numbers (equal bits) or of
+values of two types (`d === nothing` of a tuple `d`); types written
+`T{P...}` (`d isa Tuple{Real,Real}`); interpolated exception messages, which
+the exception runtime prints as Julia's `print` does (the portable runtime
+returns the status only); and helpers that return `nothing`, whose call is a
+statement wherever it is written (its value is the `nothing` 0.1.619 binds no
+storage for). Before, each
+raised `CppEmissionError` ("source construct `string` is not translated
+yet", "call to `maximum` ... has no C++ translation", "source body returns
+no numerical value"). `jax_source` translates `maximum`, `minimum` and
+`prod` of `f` over an array, `all` and `any` of `isfinite`, `isnan`,
+`isinf`, `signbit` and `!` of these, `signbit`, `isequal`, `eps`,
+`copysign` of an integer, `for j in a, i in b`, and `A .= x` and `A .op= x`
+into a local array of static shape or a fresh one
+(`Matrix{T}(undef, m, n) .= x`). A global numerical constant a helper reads
+stays a `cpp_source` refusal: numerical values remain runtime HAVE inputs.
+
+## 0.1.624
+
+`cpp_source` translates `loggamma`, `digamma`, `erf`, `erfc`, `gamma_inc` and
+`log1mexp` of an integer operand, as Julia computes them: SpecialFunctions and
+LogExpFunctions take any real operand and compute in `float(x)`, so
+`loggamma(3)` is `loggamma(3.0)`. Each integer or `Bool` operand converts as
+the `float` translation does (`static_cast<double>`). Before, an integer
+operand raised `CppEmissionError` ("loggamma requires a floating point
+operand"), also inside `rk_logbesselix(nu, x)` of an integer order, whose
+series calls `loggamma(nu + 1)`: a periodic Hilbert-space GP basis's integer
+harmonics `rk_logbesselix(h[j], 1 / rho^2)` translated only as `nu + 0.0`
+(snag `cpp-source-porta-bb2478fd`). `Float32` operands of `digamma` and
+`gamma_inc` stay refused, as before (`test/test_cpp_integer_operands.jl`,
+`test/test_logbesselix.jl`).
+
+## 0.1.623
+
+`cpp_source` reads a field of a tuple that no local holds, such as a called
+function's returned tuple read in place (`two(n)[1] * b`,
+`doubled(two(n)[2])`, `named(n).ramp`), from a local holding that tuple, as
+`t = two(n); t[1] * b` reads it. Before, an array field read this way was a
+C++ reference into the call's temporary result, which C++ destroys at the end
+of its statement: the portable entry compiled, then returned status 1 or 5
+where native Julia returns the values.
+
+## 0.1.622
+
+A `cpp_source` or `cpp_entry` source that transforms (`rfft`, `irfft`, `fft`,
+…) does no `long double` arithmetic. pocketfft divides the angle of its
+twiddle factors in `long double`, although it computes the factors in `double`
+for Float64 and Float32 transforms; on x86_64 that is the x87 80-bit format,
+so the maintainer C exporter (`benchmark/cpp_export/export.py --cbe`) refused
+every such source with `refusing to export optimized.ll: it uses long double
+types`, naming pocketfft's `sincos_2pibyn` (snag `cpp-fft-cbe-long-312f9ae7`).
+The inline header divides in `double`, and the exporter now writes the
+source's `kernel.c`; that C does not compile yet, for a defect of llvm-cbe's
+(todo `0aiokqj`). Where `long double` is `double` (Apple Silicon, MSVC) the
+angle is the one pocketfft computes; on x86_64 Linux it differs from before in
+its last bit for about a quarter of lengths, so a transform's result can
+change by rounding. A WebAssembly module of such a source no longer needs
+compiler-rt's builtins, which supplied the `long double` arithmetic there. The
+third-party notice names this second change; `src/pocketfft/` still vendors
+the header unchanged.
+
 ## 0.1.621
 
 `jax_source` translates a local first assigned in the arms of a conditional and
@@ -1930,10 +2254,12 @@ caller's error status, so the reverse never runs on that tape.
   data, such as `args` holding `(rates = rates, order = [2, 1])` or a closure
   capturing such a table, raises `EnzymeRuntimeActivityError` (static
   activity: a `Vector{Int}` reloaded from a constant slot meets active
-  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.525 differentiated the
-  `args` form. Enzyme's `dogfood` line differentiates both, measured at
-  `8d569e33` with its declared libEnzyme build; `rk_ode_rk45_tol`
-  differentiates both with either Enzyme.
+  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.530 and earlier
+  differentiated the `args` form. Enzyme's `dogfood` line differentiates both, measured at
+  `8d569e33` with its declared libEnzyme build. Measured cold in a fresh
+  process, `rk_ode_rk45_tol` raises the same error with registered Enzyme
+  0.13.221 (an earlier statement here that it differentiates both with
+  either Enzyme was wrong).
 
 ## 0.1.530
 

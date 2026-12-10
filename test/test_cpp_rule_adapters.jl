@@ -11,6 +11,7 @@ module CppRuleAdapterTests
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source, derivative_rule, CppEmissionError
+include("cpp_test_helpers.jl")
 
 # y = s * sum(w .* x .^ 2), with `w` data-only. Reverse: x̄ = 2 s ȳ w .* x, s̄ = ȳ sum(w .* x .^ 2).
 @kernel adapter_wss_graph(x::Vector{Float64}, w::Vector{Float64}, s::Float64, ybar::Float64) = begin
@@ -38,7 +39,9 @@ const adapter_wss = derivative_rule(adapter_wss_graph; primal = :y, covector = :
     lp = adapter_wss(q, w, s) + sum(q) * s
 end
 
-# A vector result and a forward-only rule are refused by name.
+# A vector result, real or complex (src/cpp_rules.jl, "Vector results").
+# lp = 2 sum(q .^ 2), gradient 4q; the complex lp = |2(q + q i / 2)|^2 summed
+# = 5 sum(q .^ 2), gradient 10q.
 @kernel adapter_double_graph(x::Vector{Float64}, ybar::Vector{Float64}) = begin
     y::Vector{Float64} = begin
         out = zeros(length(x))
@@ -58,8 +61,19 @@ end
 const adapter_double = derivative_rule(adapter_double_graph; primal = :y, covector = :ybar,
     cotangents = (x = :x_bar,), name = :adapter_double)
 @kernel adapter_vector_model(q::Vector{Float64}) = begin
-    lp = sum(adapter_double(q))
+    lp = sum(adapter_double(q) .* q)
 end
+@kernel adapter_cdouble_graph(z::Vector{ComplexF64}, ybar::Vector{ComplexF64}) = begin
+    y::Vector{ComplexF64} = 2.0 .* z
+    z_bar::Vector{ComplexF64} = 2.0 .* ybar
+end
+const adapter_cdouble = derivative_rule(adapter_cdouble_graph; primal = :y, covector = :ybar,
+    cotangents = (z = :z_bar,), name = :adapter_cdouble)
+@kernel adapter_complex_model(q::Vector{Float64}) = begin
+    lp = sum(abs2.(adapter_cdouble(Complex.(q, 0.5 .* q))))
+end
+
+# A forward-only rule is refused by name.
 
 @kernel adapter_forward_graph(x::Float64, x_dot::Float64) = begin
     y::Float64 = 3.0 * x
@@ -139,7 +153,7 @@ emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
     @test native ≈ S * sum(W .* Q .^ 2) + S * sum(Q)
     sources = (emit(:exceptions, :rule_exc), emit(:portable, :rule_por))
     for (source, name) in zip(sources, ("rule_exc", "rule_por"))
-        primal = "rk_$(name)_rule_adapter_wss"
+        primal = only(cpp_registered_rules(source))
         @test occursin("RK_CPP_NOINLINE static void $primal(", source)
         @test occursin("static void* $(primal)_augment(", source)
         @test occursin("static void $(primal)_reverse(", source)
@@ -155,18 +169,18 @@ emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
         cpp_source(adapter_plate_model; have = (:q, :a), want = :lp, name, runtime)
     end
     for (source, name) in zip(plate_sources, ("plate_exc", "plate_por"))
-        @test occursin("void* __enzyme_register_gradient_rk_$(name)_rule_adapter_plate[3]", source)
+        @test length(cpp_registered_rules(source)) == 1
     end
 
-    vector_error = try
-        cpp_source(adapter_vector_model; have = (:q,), want = :lp)
-        nothing
-    catch e
-        e
+    # A vector result: a stage and an emit, each registered.
+    for runtime in (:exceptions, :portable), (spec, rule) in ((adapter_vector_model, "adapter_double"),
+                                                             (adapter_complex_model, "adapter_cdouble"))
+        source = cpp_source(spec; have = (:q,), want = :lp, name = :vector_rule, runtime)
+        name = only(cpp_registered_rules(source))
+        @test occursin("void* __enzyme_register_gradient_$(name)[3]", source) &&
+              occursin("void* __enzyme_register_gradient_$(name)_emit[3]", source)
+        @test occursin("static void* $(name)_emit_augment(", source)
     end
-    @test vector_error isa CppEmissionError
-    @test occursin("adapter_double", sprint(showerror, vector_error)) &&
-          occursin("scalar result", sprint(showerror, vector_error))
     forward_error = try
         cpp_source(adapter_forward_model; have = (:q,), want = :lp)
         nothing
@@ -296,7 +310,7 @@ emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
             ok = success(step)
             @test ok
             if ok
-                @test occursin(r"call [^\n]*rk_rule_por_rule_adapter_wss_reverse",
+                @test occursin(Regex("call [^\n]*" * only(cpp_registered_rules(sources[2])) * "_reverse"),
                                read(joinpath(dir, "e.ll"), String))
                 run(`$opt -passes=default\<O2\> $(joinpath(dir, "e.ll")) -o $(joinpath(dir, "o.bc"))`)
                 run(`$clang $(joinpath(dir, "o.bc")) -o $(joinpath(dir, "a.out"))`)
@@ -317,7 +331,10 @@ end
         cpp_source(adapter_tape_model; have = (:q, :k), want = :lp, name, runtime)
     end
     for (source, name) in zip(sources, ("tape_exc", "tape_por"))
-        twice, root = "rk_$(name)_rule_adapter_twice", "rk_$(name)_rule_adapter_root"
+        rules = cpp_registered_rules(source)
+        @test length(rules) == 2
+        twice = only(filter(r -> occursin("static void $(r)_augment(", source), rules))
+        root = only(filter(r -> occursin("static double $(r)_augment(", source), rules))
         @test occursin("static void $(twice)_augment(", source)
         @test occursin(Regex("static void $(twice)_reverse\\([^)]*_shadow\\) \\{"), source)
         @test occursin("static double $(root)_augment(", source)
@@ -328,14 +345,14 @@ end
         cpp_source(adapter_struct_model; have = (:q, :a, :k), want = :lp, name, runtime)
     end
     for (source, name) in zip(structs, ("struct_exc", "struct_por"))
-        rule = "rk_$(name)_rule_adapter_scaled_log"
+        rule = only(cpp_registered_rules(source))
         @test occursin("struct $(rule)_tape { double r0; double r1; double r2; };", source)
         @test occursin("static $(rule)_tape $(rule)_augment(", source)
         @test occursin(Regex("static void $(rule)_reverse\\([^)]*, $(rule)_tape rk_rule_tape[_0-9]*\\) \\{"), source)
         @test !occursin("tape_buffer", source)
     end
     # A failed portable augmented forward returns a zero struct.
-    @test occursin("return rk_struct_por_rule_adapter_scaled_log_tape{};", structs[2])
+    @test occursin("return " * only(cpp_registered_rules(structs[2])) * "_tape{};", structs[2])
 
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
@@ -371,8 +388,8 @@ end
                  "double out = 0; int st = tape_por(q, k, &out); return st ? 1e300 : out;")
         for (source, call, ks, runtime) in zip(sources, calls, counts, ("exc", "por"))
             ir, rows = build(source * "\n" * replace(driver, "CALL" => call, "KS" => ks))
-            for rule in ("adapter_twice", "adapter_root")
-                @test occursin(Regex("call [^\\n]*rk_tape_$(runtime)_rule_$(rule)_reverse"), ir)
+            for rule in cpp_registered_rules(source)
+                @test occursin(Regex("call [^\\n]*$(rule)_reverse"), ir)
             end
             @test length(rows) == (runtime == "por" ? 2 : 1)
             @test rows[1] ≈ [6.0, 2 + 1 / 3]
@@ -394,10 +411,64 @@ end
                  "double out = 0; int st = struct_por(q, a, k, &out); return st ? 1e300 : out;")
         for (source, call, ks, runtime) in zip(structs, calls, counts, ("exc", "por"))
             ir, rows = build(source * "\n" * replace(driver, "CALL" => call, "KS" => ks))
-            @test occursin(Regex("call [^\\n]*rk_struct_$(runtime)_rule_adapter_scaled_log_reverse"), ir)
+            @test occursin(Regex("call [^\\n]*" * only(cpp_registered_rules(source)) * "_reverse"), ir)
             @test length(rows) == (runtime == "por" ? 2 : 1)
             @test rows[1] ≈ [0.7 * log(2.25), 0.7 / 2.25, log(2.25)]
             runtime == "por" && @test rows[2] == [1e300, 0.0, 0.0]
+        end
+        # Vector results: the portable gradient entry, and Enzyme's reverse of
+        # the exception runtime's entry. Each calls both registered reverses.
+        lengths = (1, 2, 5)
+        for (spec, rule, scale) in ((adapter_vector_model, "adapter_double", 4.0),
+                                    (adapter_complex_model, "adapter_cdouble", 10.0))
+            native = prepare(spec; want = :lp)
+            mktempdir() do dir
+                file, ll, ell = (joinpath(dir, "v" * ext) for ext in (".cpp", ".ll", ".e.ll"))
+                source = cpp_source(spec; want = :lp, name = :vector_grad, runtime = :portable, gradient = :q)
+                write(file, source)
+                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
+                             stderr = joinpath(dir, "enzyme.log")))
+                ir = read(ell, String)
+                registered = only(cpp_registered_rules(source))
+                @test occursin(Regex("call [^\\n]*$(registered)_reverse"), ir) &&
+                      occursin(Regex("call [^\\n]*$(registered)_emit_reverse"), ir)
+                library = joinpath(dir, "v." * Libdl.dlext)
+                run(`$clang -shared -fPIC $ell -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    fg = Libdl.dlsym(handle, :vector_grad_gradient)
+                    for n in lengths
+                        q = [0.3 + 0.35 * i for i in 1:n]
+                        value, dq = Ref(NaN), fill(NaN, n)
+                        @test ccall(fg, Cint, (Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                    q, n, value, dq) == 0
+                        @test value[] ≈ native(q) && dq ≈ scale .* q
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+            driver = """
+            #include <cstdio>
+            extern "C" { extern int enzyme_dup, enzyme_const; void __enzyme_autodiff(void*, ...); }
+            int main() {
+              for (int64_t n = 1; n <= 5; n += 2) {
+                double q[5], dq[5] = {0, 0, 0, 0, 0};
+                for (int64_t i = 0; i < n; ++i) q[i] = 0.3 + 0.35 * double(i + 1);
+                __enzyme_autodiff((void*)vector_exc, enzyme_dup, q, dq, enzyme_const, n);
+                std::printf("%.17g", vector_exc(q, n));
+                for (int64_t i = 0; i < n; ++i) std::printf(" %.17g", dq[i] / q[i]);
+                std::printf("\\n");
+              }
+            }
+            """
+            ir, rows = build(cpp_source(spec; want = :lp, name = :vector_exc) * "\n" * driver)
+            @test occursin(Regex("call [^\\n]*_rule_$(rule)_reverse"), ir)
+            @test length(rows) == 3
+            for (row, n) in zip(rows, (1, 3, 5))
+                @test row[1] ≈ native([0.3 + 0.35 * i for i in 1:n]) && row[2:end] ≈ fill(scale, n)
+            end
         end
     end
 end

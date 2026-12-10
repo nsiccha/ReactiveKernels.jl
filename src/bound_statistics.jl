@@ -793,7 +793,9 @@ _ls_product_coefficient(x::Tuple) = first(x) === :data ||
         push!(body, :($column = $(_ls_column_expr(c))), :($column === nothing && return $unusable))
         if m != 0
             push!(body, :(_ls_design_matrix(data[$m], n) || return $unusable),
-                  :($column = $column .* data[$m]))
+                  _ls_has_live_product(c) ?
+                      :($column = _ls_bound_product.($column, data[$m])) :
+                      :($column = $column .* data[$m]))
         end
     end
     result = if _ls_mixed(S)
@@ -905,13 +907,26 @@ _ls_scale(c::_LSCoefficient, d::_LSCoefficient) = c.tree == 1 ? d : d.tree == 1 
     _LSCoefficient((:*, c.tree, d.tree))
 # Combining successive multipliers of a live value changes their evaluation
 # order. Keep this distinction from a product authored wholly over bound data.
+# Pure sign flips (`-1.0`) preserve IEEE-754 magnitudes exactly.
 _ls_scale_live(c, d) = c.tree == 1 ? d : d.tree == 1 ? c :
+    c.tree == -1 || d.tree == -1 ? _ls_scale(c, d) :
+    _LSCoefficient((:live_product, c.tree, d.tree))
+_ls_scale_term(c, d, m) = m === nothing ? _ls_scale_live(c, d) :
+    d.tree == 1 ? c : d.tree == -1 ? _ls_scale(c, d) :
     _LSCoefficient((:live_product, c.tree, d.tree))
 _ls_has_live_product(tree) = false
 _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     any(_ls_has_live_product, Base.tail(tree))
-_ls_product_range(x::Float64) = iszero(x) ||
+@inline _ls_product_range(x::Float64) = iszero(x) ||
     sqrt(floatmin(Float64)) <= abs(x) <= sqrt(floatmax(Float64))
+@inline _ls_product_argument(x) = false
+@inline _ls_product_argument(x::Float64) = _ls_product_range(x)
+@inline function _ls_product_argument(x::AbstractVector{Float64})
+    for v in x
+        _ls_product_range(v) || return false
+    end
+    true
+end
 function _ls_bound_product(a, b)
     x, y = Float64(a), Float64(b)
     xy = x*y
@@ -920,7 +935,7 @@ function _ls_bound_product(a, b)
     _ls_product_range(x) && _ls_product_range(y) && _ls_product_range(xy) ? xy : NaN
 end
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
-    [(_ls_scale_live(c, d), l, m, i) for (c, l, m, i) in x.terms], [_ls_scale(c, d) for c in x.offsets])
+    [(_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms], [_ls_scale(c, d) for c in x.offsets])
 _ls_add(x::_LSLinearForm, y::_LSLinearForm) = _LSLinearForm(vcat(x.terms, y.terms), vcat(x.offsets, y.offsets))
 
 # An operand of a location's arithmetic: a data coefficient, a live value the
@@ -1175,7 +1190,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
         return product === nothing || addend === nothing ? nothing : _ls_add(product, addend)
     elseif f === Base.:/ && length(operands) == 2 && operands[2] isa _LSCoefficient
         a, b = operands
-        (dotted || b.tree isa Float64 && b.tree != 0) || return nothing
+        (dotted || (b.tree isa Float64 ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
         reciprocal = _LSCoefficient((:/, 1.0, b.tree))
         return _ls_product(reciprocal, a, p, true)
     elseif f === sqrt && length(operands) == 1 && only(operands) isa _LSCoefficient && dotted
@@ -1186,6 +1201,14 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
     nothing
 end
 
+_ls_scalar_coefficient(p::Plan, x::Float64) = true
+function _ls_scalar_coefficient(p::Plan, id::ValueId)
+    T = valtype(p.graph.values[id])
+    T !== Union{} && T <: Real
+end
+_ls_scalar_coefficient(p::Plan, x::Tuple) =
+    first(x) !== :data && all(a -> _ls_scalar_coefficient(p, a), Base.tail(x))
+
 function _ls_product(a, b, p, dotted)
     (a === nothing || b === nothing) && return nothing
     if !dotted && a isa _LSCoefficient && a.tree isa ValueId && b isa _LSLive &&
@@ -1195,9 +1218,11 @@ function _ls_product(a, b, p, dotted)
     a isa _LSCoefficient || b isa _LSCoefficient || return nothing
     c, other = a isa _LSCoefficient ? (a, b) : (b, a)
     if other isa _LSCoefficient
-        return dotted || c.tree isa Float64 || other.tree isa Float64 ? _ls_scale(c, other) : nothing
+        return dotted || _ls_scalar_coefficient(p, c.tree) || _ls_scalar_coefficient(p, other.tree) ?
+            _ls_scale(c, other) : nothing
     end
-    (dotted || c.tree isa Float64) || return nothing
+    (dotted || _ls_scalar_coefficient(p, c.tree) ||
+        (other isa _LSLive && (T = valtype(other.value); T !== Union{} && T <: Real))) || return nothing
     x = _ls_affine_of(other, p)
     x === nothing ? nothing : _ls_scale(x, c)
 end
@@ -1407,17 +1432,16 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     x = _ls_location(p, location, dataonly, false)
     x === nothing && return nothing
     _ls_consistent(x) || return nothing
-    # A rearranged product also needs the live-magnitude guard of the
-    # location-scale region. Try that rewrite before retaining the row loop.
-    any(t -> _ls_has_live_product(t[1].tree), x.terms) && return nothing
     data, live = _ls_inputs(x)
     S = _ls_structure(x, data, live)
+    slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
+    products = Tuple(unique!(Int[slot(t[2]) for t in x.terms if _ls_has_live_product(t[1].tree)]))
     # The location operation reads the live values and the data itself.
     kept = union(wanted, Set(live), Set(data))
     drop = _ls_exclusive(p, canon_id(g, location.id), r, kept, dataonly)
     # Whether every term is a live number times bound per-row data.
     columns = all(t -> t[3] === nothing && t[4] === nothing, x.terms)
-    (; S, response, location, position, data, live, drop, columns)
+    (; S, response, location, position, data, live, drop, columns, products)
 end
 
 function _ls_inputs(x)
@@ -1464,8 +1488,11 @@ struct _LSRegion{K}
     fast::Plan
     literal::Plan
     statistics::Vector{Value}
+    guarded::Vector{Value}
     kernel::K
 end
+_LSRegion(fast::Plan, literal::Plan, statistics::Vector{Value}, kernel::K) where {K} =
+    _LSRegion{K}(fast, literal, statistics, Value[], kernel)
 (r::_LSRegion)(args...) = r.kernel(args...)
 _embedded_kernel(r::_LSRegion) = r.kernel
 
@@ -1506,7 +1533,8 @@ function _ls_region_prepared(g::Graph, r::Recipe, known, rewrites, one_object::S
             Plan(g, q.have, q.want, q.recipes, q.producer, q.cost, q.candidates),
             vcat(q.have, cache_values), q.want, recipes)
         recipe = _ls_make_region(r.id, arm(region.fast, region.fast.recipes),
-            arm(region.literal, kept), region.statistics, r.cost, r.effectful)
+            arm(region.literal, kept), region.statistics, r.cost, r.effectful;
+            guarded = region.guarded)
         rewrites === nothing || (recipe = _plate_rewrite!(rewrites, key, recipe))
     end
     (; recipe, cache_values, cache_data, key)
@@ -1578,7 +1606,29 @@ function _ls_regions(p::Plan, residual::Vector{Recipe})
     checked = Set(canon_id(g, a.id) for c in p.checks for a in c.args if a isa Value)
     any(region -> any(r -> any(v -> canon_id(g, v.id) in checked, r.outputs),
                       residual[region]), merged) && return nothing
+    # Every live value whose rearranged product must be magnitude-checked at
+    # region entry must already be available in front of the region.
+    for region in merged
+        produced = Set(canon_id(g, v.id) for r in residual[region] for v in r.outputs)
+        any(r -> r.op isa _LSLocationCall &&
+            any(v -> canon_id(g, v.id) in produced, _ls_location_product_values(r)),
+            residual[region]) && return nothing
+    end
     merged
+end
+
+function _ls_product_slots(S)
+    slots = Int[]
+    for (c, l, _) in _ls_terms(S)
+        _ls_has_live_product(c) || continue
+        slot = l isa Tuple ? first(l) : l
+        slot in slots || push!(slots, slot)
+    end
+    Tuple(slots)
+end
+function _ls_location_product_values(r::Recipe)
+    S, ND = typeof(r.op).parameters[1], typeof(r.op).parameters[2]
+    Value[r.inputs[2 + ND + slot] for slot in _ls_product_slots(S)]
 end
 
 function _ls_class_residual(p::Plan, residual::Vector{Recipe})
@@ -1619,16 +1669,19 @@ function _ls_region_recipe(p::Plan, residual::Vector{Recipe}, region::UnitRange{
     literal_plan = _partial_subplan(p, have, want, literal)
     fast_plan, literal_plan = _lowering_plan(fast_plan), _lowering_plan(literal_plan)
     statistics = Value[first(r.inputs) for r in locations]
+    guarded = unique(v -> canon_id(g, v.id),
+        Value[v for r in locations for v in _ls_location_product_values(r)])
     _ls_make_region(id, fast_plan, literal_plan, statistics,
-        sum(r.cost for r in selected; init = 0.0), any(r -> r.effectful, selected))
+        sum(r.cost for r in selected; init = 0.0), any(r -> r.effectful, selected); guarded)
 end
 
-function _ls_make_region(id, fast_plan, literal_plan, statistics, cost, effectful)
+function _ls_make_region(id, fast_plan, literal_plan, statistics, cost, effectful;
+                         guarded::Vector{Value} = Value[])
     have, want = literal_plan.have, literal_plan.want
-    ast, constants, ops, recipes = _ls_region_program(fast_plan, literal_plan, statistics)
+    ast, constants, ops, recipes = _ls_region_program(fast_plan, literal_plan, statistics, guarded)
     kernel = _prepared_kernel(_ArrayFunction(compile(ast)), constants, _native_table(ast, ops),
         Tuple(have), Tuple(want), literal_plan, ast, recipes)
-    Recipe(id, Tuple(have), Tuple(want), _LSRegion(fast_plan, literal_plan, statistics, kernel),
+    Recipe(id, Tuple(have), Tuple(want), _LSRegion(fast_plan, literal_plan, statistics, guarded, kernel),
            cost, nothing, effectful)
 end
 
@@ -1639,7 +1692,8 @@ _ls_region_exemplar_types(g::Graph, region::_LSRegion, ::Nothing) = nothing
 _ls_region_exemplar_types(g::Graph, region::_LSRegion, types::AbstractDict) =
     Tuple(get(types, canon_id(g, v.id), valtype(v)) for v in region.literal.have)
 
-function _ls_region_program(fast::Plan, literal::Plan, statistics;
+function _ls_region_program(fast::Plan, literal::Plan, statistics,
+                            guarded::Vector{Value} = Value[];
                             recycle = Pair{ValueId,Symbol}[], value_ids = nothing, kwargs...)
     # The containing plan runs the checks. Remove them at target lowering,
     # after plate fusion or storage preparation may have rebuilt either plan.
@@ -1661,6 +1715,10 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics;
     checks = Any[valtype(v) === Bool ? names[canon_id(g, v.id)] :
         Expr(:call, GlobalRef(Core, :getfield), names[canon_id(g, v.id)], QuoteNode(:usable))
         for v in statistics]
+    for v in guarded
+        push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_product_argument),
+            names[canon_id(g, v.id)]))
+    end
     condition = foldl((a, c) -> Expr(:&&, a, c), checks)
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
@@ -1846,8 +1904,9 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
         x
     end
     t = value(term.args[2])
-    _ls_is_call(t, Base.:^, 2) && t.args[3] == 2 || return nothing
-    d = value(t.args[2])
+    base = _ls_factored_square_base(t, value)
+    base === nothing && return nothing
+    d = value(base)
     # `a - b`, or the same difference as two signed reads with unit
     # coefficients, `1.0 * a + -1.0 * b` (RKPPL's `Float64` port adapters,
     # `_float64_port`): each product by 1.0 or -1.0 and each `a + (-b)` is
@@ -1862,6 +1921,17 @@ function _ls_factored_pair(cellbody::Expr, index::Symbol, partial::Symbol, root)
     (a, sa), (b, sb) = signed
     a === nothing || b === nothing || a === b || sa == sb ? nothing :
         sa > 0 ? (a, b) : (b, a)
+end
+
+function _ls_factored_square_base(t, value)
+    _ls_is_call(t, Base.:^, 2) && t.args[3] == 2 && return t.args[2]
+    _ls_is_call(t, Base.abs2, 1) && return t.args[2]
+    _ls_is_call(t, Base.literal_pow, 3) &&
+        _rw_resolve(t.args[2], @__MODULE__) === Base.:^ &&
+        _spf_val_int(t.args[4]) === 2 && return t.args[3]
+    (_ls_is_call(t, Base.:*, 2) || _ls_is_call(t, _native_mul, 2)) &&
+        value(t.args[2]) == value(t.args[3]) && return t.args[2]
+    nothing
 end
 
 # `x` with the sign of a unit coefficient: `-x`, `c * x` or `x * c` with `c`

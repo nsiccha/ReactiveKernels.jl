@@ -1,19 +1,20 @@
 # C++ translations
 
-This guide continues [C++ source](cpp.md): calls of Base, LinearAlgebra and
-LogExpFunctions functions that have no single C++ library counterpart, and
-local bindings. Each is translated with Julia's semantics, in both runtimes
-where its types are supported (ReactiveKernels 0.1.523 and later).
+These translations preserve Julia semantics in both runtimes
+([C++ source](cpp.md)).
 
 ## LogExpFunctions
 
-`LogExpFunctions.log1pexp` and `logaddexp` of floats emit the library's
-piecewise forms with its thresholds as lazy choices, so only the selected
-form runs and is differentiated. `logaddexp`
-follows the library's maintained `dogfood` branch: a finite tie keeps the
-difference of its operands, so differentiating the emitted code gives
-(1/2, 1/2) there. Registered LogExpFunctions releases through 1.0.6 compute the
-same values but give (1, 0) at a tie natively.
+Float `log1pexp`/`logaddexp` retain library thresholds and lazy evaluation and
+differentiation. `logaddexp` follows `dogfood`: finite ties retain the operand
+difference, giving derivatives (1/2, 1/2). Registered releases through 1.0.6
+give identical values but native tie derivatives (1, 0).
+
+`logistic`, `logit` and `logsubexp` support Float32/Float64 (0.1.640+),
+preserving library formulas, rounded tails and domains, with ordinary reverse.
+`logit` follows loaded 0.3/1.x formulas; Base `atanh` keeps domain checks.
+`logsubexp(x,y) = log(abs(exp(x)-exp(y)))` promotes mixed floats: either order
+works. Finite/negative-infinite ties give `-Inf`; positive-infinite ties give `NaN`.
 
 ## Stable rewrites
 
@@ -23,11 +24,13 @@ values and gradients stay finite: `log(exp(u))` is `u`.
 
 ## Vectors and matrices
 
-`LinearAlgebra.dot` of two real vectors, a matrix times a vector, and
+`LinearAlgebra.dot` of two real vectors, and
 `transpose(p) * m` or `p' * m` of a real vector `p` (read through `vec`; times
 a vector it is a dot product) emit runtime loops. They accumulate in index
 order from zero, as LinearAlgebra's generic methods do; native Julia calls
-BLAS, so values agree to rounding. Base arithmetic with vector operands
+BLAS, so values agree to rounding. Dense `Float64`/`Float32` matrix-vector
+products call Eigen, with native CBLAS and loop build options described in
+[C++ linear algebra](cpp-linear-algebra.md). Base arithmetic with vector operands
 follows Julia too: negation, scaling by a number (`a * x`, `x * a`, `x / a`),
 and sums and differences of vectors. Mismatched lengths are a
 `DimensionMismatch`. Matrix products, transposed matrices, factorizations and
@@ -38,8 +41,9 @@ dotted operators. Matrix inputs need the portable runtime.
 
 ## Slices and comprehensions
 
-Slices, comprehensions, vector literals, views, static type queries and the
-row sum of gathered table rows are in [C++ arrays](cpp-arrays.md).
+Slices, comprehensions, vector literals, views, static type queries and
+gathered row sums are in [C++ arrays](cpp-arrays.md), other Base operations in
+[helpers](base-operations.md).
 
 ## Input checks
 

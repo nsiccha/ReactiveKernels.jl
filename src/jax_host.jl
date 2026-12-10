@@ -1981,6 +1981,32 @@ jax.tree_util.register_pytree_node(StaticInt, lambda s: ((), (int(s), s.declared
                                    lambda aux, _: StaticInt(*aux))
 """
 
+function _host_static_int!(mod)
+    haskey(mod.helper_names, (:helper, "StaticInt")) && return nothing
+    mod.helper_names[(:helper, "StaticInt")] = "StaticInt"
+    push!(mod.used, "StaticInt")
+    push!(mod.helpers, rstrip(_JAX_STATIC_INT))
+    nothing
+end
+# Whether a record of type `T` that `prepare_data` returns as `key` has an
+# integer leaf the functions read static (`_jax_prepared_field`), at any depth.
+_host_static_leaves(mod, key::AbstractString, @nospecialize(T)) =
+    T isa Type && T <: Integer ? _jax_static_leaf(T, key, mod.static_scalars) :
+    _jax_is_tuple(T) && any(k -> _host_static_leaves(mod, key * "[" * string(k - 1) * "]",
+                                                     fieldtype(T, k)), 1:fieldcount(T))
+# The record `code` of type `T`, returned as `key`, with each such leaf a
+# `StaticInt` and every other field as it is.
+function _host_static_record(mod, code::AbstractString, @nospecialize(T), key::AbstractString)
+    _host_static_leaves(mod, key, T) || return code
+    if T <: Integer
+        _host_static_int!(mod)
+        return "StaticInt(" * code * _jax_static_dtype_argument(T) * ")"
+    end
+    fields = [_host_static_record(mod, code * "[" * string(k - 1) * "]", fieldtype(T, k),
+                                  key * "[" * string(k - 1) * "]") for k in 1:fieldcount(T)]
+    "(" * join(fields, ", ") * (length(fields) == 1 ? ",)" : ")")
+end
+
 # A value as a declared-argument check reads it: a `StaticInt` of a `Bool` or
 # a sized integer is an array of its declared dtype, which `jnp.asarray` of an
 # `int` subclass cannot give (it reads the default integer and ignores
@@ -2080,6 +2106,9 @@ def _rk_map_schedule(*operands, padded=False):
 """)
 
 const _JAX_PREPARED_BOUNDS = Dict{Symbol,Tuple{String,String}}(
+    # A plate cell's check on prepared data alone (`jax_cell_verdicts.jl`).
+    :cell_verdict => ("_rk_cell_verdict", _JAX_CELL_VERDICT),
+    :cell_index_bound => ("_rk_cell_index_bound", _JAX_CELL_INDEX_BOUND),
     :row_layout => ("_rk_prepare_row_layout", """
 def _rk_prepare_row_layout(*operands):
     counts = None
@@ -2346,6 +2375,12 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
         at = findfirst(entry -> all(k -> !(k in remaining), entry[3]), pending)
         at === nothing && error("circular prepared layout dependencies")
         name, kind, keys = popat!(pending, at)
+        if kind in (:cell_verdict, :cell_index_bound)
+            # The operands of the check read the prepared data as `P`.
+            push!(out, "    " * result * "[\"" * name * "\"] = " * first(_JAX_PREPARED_BOUNDS[kind]) *
+                       "(lambda P: " * only(keys) * ", " * result * ")")
+            continue
+        end
         args = [isempty(k) ? "None" : result * "[\"" * k * "\"]" for k in keys]
         # Guarded read schedules use the comparison's integer literal.
         kind in (:match_count, :requested_rows) && (args[end] = last(keys))
@@ -3279,12 +3314,14 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         elseif T === Char
             push!(entries, "\"" * name * "\": np.uint32(" * v.code * ")")
         elseif T isa Type && T <: Integer
-            if !haskey(mod.helper_names, (:helper, "StaticInt"))
-                mod.helper_names[(:helper, "StaticInt")] = "StaticInt"
-                push!(mod.used, "StaticInt")
-                push!(mod.helpers, rstrip(_JAX_STATIC_INT))
-            end
+            _host_static_int!(mod)
             push!(entries, "\"" * name * "\": StaticInt(" * v.code * _jax_static_dtype_argument(T) * ")")
+        elseif _jax_is_tuple(T) && _host_static_leaves(mod, name, T)
+            # A record whose integer leaves a use needs while tracing returns
+            # them as `StaticInt`s (`_JaxPreparedRecord`).
+            record = _jax_fresh(ctx, Symbol(name, :_record))
+            _jax_emit!(ctx, record * " = " * v.code)
+            push!(entries, "\"" * name * "\": " * _host_static_record(mod, record, T, name))
         elseif _jax_record_lengths(T)
             # Vector fields of one length per record: padded columns and the
             # tuple of their lengths (`_jax_record_lengths`).

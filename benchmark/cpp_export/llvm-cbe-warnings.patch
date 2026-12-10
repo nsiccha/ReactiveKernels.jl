@@ -1,5 +1,5 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index 5defc90..1907222 100644
+index 5defc90..629b539 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
 @@ -25,6 +25,7 @@
@@ -180,7 +180,7 @@ index 5defc90..1907222 100644
 +  // incompatible redeclaration of a library function.
 +  if (llvm::any_of(M, isDeclaredByStdlibHeader))
 +    OutHeaders << "#include <stdlib.h>\n";
-+  if (llvm::any_of(M, isDeclaredByStringHeader))
++  if (llvm::any_of(M, isDeclaredByStringHeader) || headerIncFunctionPointerCopy())
 +    OutHeaders << "#include <string.h>\n";
    // Keep i1's byte representation: casts are masked to one bit afterwards.
    // A language bool would normalize before that mask (e.g. truncating 2 to i1).
@@ -228,7 +228,30 @@ index 5defc90..1907222 100644
    } else if (FPC->getType() == Type::getX86_FP80Ty(FPC->getContext())) {
      // api needed to prevent premature destruction
      const APInt api = FPC->getValueAPF().bitcastToAPInt();
-@@ -3627,6 +3718,8 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
+@@ -3622,11 +3713,31 @@ void CWriter::printModuleTypes(raw_ostream &Out) {
+   for (auto &I : UnnamedFunctionIDs) {
+     FunctionInfoVariant FIV = I.first;
+     printFunctionDeclaration(Out, FIV, getFunctionName(FIV));
++    if (const auto *CI = std::get_if<const CallInst *>(&FIV)) {
++      // LLVM's opaque pointers carry function addresses too. Recover the
++      // call's function-pointer type by copying its representation, not by
++      // an object-to-function pointer cast (which ISO C does not define).
++      // These targets use the same representation for both pointer kinds.
++      // Check the size so a different ABI cannot overread the source.
++      const auto Name = getFunctionName(FIV);
++      const bool FunctionSource =
++          isa<Function>((*CI)->getCalledOperand()->stripPointerCasts());
++      headerUseForceInline();
++      Out << "static __forceinline " << Name << "* " << Name << "_from_bits("
++          << (FunctionSource ? "void (*p)(void)" : "void *p") << ") {\n"
++          << "  " << Name << " *f;\n"
++          << "  _Static_assert(sizeof f == sizeof p, "
++             "\"function pointer representation size differs\");\n"
++          << "  memcpy(&f, &p, sizeof f);\n"
++          << "  return f;\n}\n";
++    }
+   }
+ 
    // We may have collected some intrinsic prototypes to emit.
    // Emit them now, before the function that uses them is emitted
    for (auto &F : prototypesToGen) {
@@ -237,7 +260,7 @@ index 5defc90..1907222 100644
      Out << '\n';
      printFunctionProto(Out, F, GetValueName(F));
      Out << ";\n";
-@@ -3773,6 +3866,10 @@ void CWriter::printFunction(Function &F) {
+@@ -3773,6 +3884,10 @@ void CWriter::printFunction(Function &F) {
      }
    }
  
@@ -248,7 +271,7 @@ index 5defc90..1907222 100644
    // If this is a struct return function, handle the result with magic.
    if (isStructReturn) {
      Type *StructTy = F.getParamStructRetType(0);
-@@ -3811,6 +3908,13 @@ void CWriter::printFunction(Function &F) {
+@@ -3811,6 +3926,13 @@ void CWriter::printFunction(Function &F) {
        if (!canDeclareLocalLate(*I)) {
          Out << "  ";
          printTypeName(Out, I->getType(), false) << ' ' << GetValueName(&*I);
@@ -262,7 +285,7 @@ index 5defc90..1907222 100644
          Out << ";\n";
        }
  
-@@ -3818,6 +3922,19 @@ void CWriter::printFunction(Function &F) {
+@@ -3818,6 +3940,19 @@ void CWriter::printFunction(Function &F) {
          Out << "  ";
          printTypeName(Out, I->getType(), false)
              << ' ' << (GetValueName(&*I) + "__PHI_TEMPORARY");
@@ -282,7 +305,7 @@ index 5defc90..1907222 100644
          Out << ";\n";
        }
        PrintedVar = true;
-@@ -3833,6 +3950,9 @@ void CWriter::printFunction(Function &F) {
+@@ -3833,6 +3968,9 @@ void CWriter::printFunction(Function &F) {
      }
    }
  
@@ -292,7 +315,7 @@ index 5defc90..1907222 100644
    if (PrintedVar)
      Out << '\n';
  
-@@ -4052,6 +4172,20 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
+@@ -4052,6 +4190,20 @@ void CWriter::printPHICopiesForSuccessor(BasicBlock *CurBlock,
    }
  }
  
@@ -313,7 +336,7 @@ index 5defc90..1907222 100644
  void CWriter::printBranchToBlock(BasicBlock *CurBB, BasicBlock *Succ,
                                   unsigned Indent) {
    if (isGotoCodeNecessary(CurBB, Succ)) {
-@@ -4069,7 +4203,7 @@ void CWriter::visitBranchInst(BranchInst &I) {
+@@ -4069,7 +4221,7 @@ void CWriter::visitBranchInst(BranchInst &I) {
    if (I.isConditional()) {
      if (isGotoCodeNecessary(I.getParent(), I.getSuccessor(0))) {
        Out << "  if (";
@@ -322,7 +345,7 @@ index 5defc90..1907222 100644
        Out << ") {\n";
  
        printPHICopiesForSuccessor(I.getParent(), I.getSuccessor(0), 2);
-@@ -4237,9 +4371,20 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+@@ -4237,9 +4389,20 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
      // if necessary.
      bool NeedsClosingParens = writeInstructionCast(I);
  
@@ -343,7 +366,7 @@ index 5defc90..1907222 100644
      writeOperandWithCast(I.getOperand(0), I.getOpcode());
  
      switch (I.getOpcode()) {
-@@ -4286,6 +4431,7 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+@@ -4286,6 +4449,7 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
        errorWithMessage("invalid operator type");
      }
  
@@ -351,7 +374,7 @@ index 5defc90..1907222 100644
      writeOperandWithCast(I.getOperand(1), I.getOpcode());
      if (NeedsClosingParens)
        Out << "))";
-@@ -4977,6 +5123,41 @@ bool CWriter::lowerIntrinsics(Function &F) {
+@@ -4977,6 +5141,41 @@ bool CWriter::lowerIntrinsics(Function &F) {
      }
    }
  
@@ -393,7 +416,7 @@ index 5defc90..1907222 100644
    return LoweredAny;
  }
  
-@@ -5006,13 +5187,16 @@ void CWriter::visitCallInst(CallInst &I) {
+@@ -5006,33 +5205,26 @@ void CWriter::visitCallInst(CallInst &I) {
    // parameter instead of passing it to the call.
    const AttributeList &PAL = I.getAttributes();
    bool isStructRet = I.hasStructRetAttr();
@@ -413,7 +436,46 @@ index 5defc90..1907222 100644
    }
  
    if (I.isTailCall())
-@@ -5100,6 +5284,8 @@ void CWriter::visitCallInst(CallInst &I) {
+     Out << " /*tail*/ ";
+ 
+-  // If we are calling anything other than a function, then we need to cast
+-  // since it will be an opaque pointer.
++  // Recover the call type of an opaque pointer by copying its bits.
+   bool NeedsCast = !isa<Function>(Callee);
+ 
+-  // GCC is a real PITA.  It does not permit codegening casts of functions to
+-  // function pointers if they are in a call (it generates a trap instruction
+-  // instead!).  We work around this by inserting a cast to void* in between
+-  // the function and the function pointer cast.  Unfortunately, we can't just
+-  // form the constant expression here, because the folder will immediately
+-  // nuke it.
+-  //
+-  // Note finally, that this is completely unsafe.  ANSI C does not guarantee
+-  // that void* and function pointers have the same size. :( To deal with this
+-  // in the common case, we handle casts where the number of arguments passed
+-  // match exactly.
++  // A cast of a known function uses a function-pointer source in the helper,
++  // avoiding the object-pointer conversion in writeOperand(Function).
+   if (ConstantExpr *CE = dyn_cast<ConstantExpr>(Callee))
+     if (CE->isCast())
+       if (Function *RF = dyn_cast<Function>(CE->getOperand(0))) {
+@@ -5041,9 +5233,12 @@ void CWriter::visitCallInst(CallInst &I) {
+       }
+ 
+   if (NeedsCast) {
+-    // Ok, just cast the pointer type.
+-    Out << "((" << getFunctionName(&I) << "*)(void*)";
+-    writeOperand(Callee, ContextCasted);
++    headerUseFunctionPointerCopy();
++    Out << getFunctionName(&I) << "_from_bits(";
++    if (isa<Function>(Callee))
++      Out << "(void (*)(void))" << GetValueName(Callee);
++    else
++      writeOperand(Callee, ContextCasted);
+     Out << ')';
+   } else {
+     cwriter_assert(isa<Function>(Callee));
+@@ -5100,6 +5295,8 @@ void CWriter::visitCallInst(CallInst &I) {
      PrintedArg = true;
    }
    Out << ')';
@@ -422,7 +484,7 @@ index 5defc90..1907222 100644
  }
  
  /// visitBuiltinCall - Handle the call to the specified builtin.  Returns true
-@@ -5599,25 +5785,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+@@ -5599,25 +5796,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
    Out << ')';
  }
  
@@ -479,7 +541,7 @@ index 5defc90..1907222 100644
    if (IsUnaligned) {
      headerUseUnalignedLoad();
      Out << "__UNALIGNED_LOAD__(";
-@@ -5639,6 +5845,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
+@@ -5639,6 +5856,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
    if (IsUnaligned) {
      Out << ")";
    }
@@ -487,7 +549,7 @@ index 5defc90..1907222 100644
  }
  
  void CWriter::visitLoadInst(LoadInst &I) {
-@@ -5651,9 +5858,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
+@@ -5651,9 +5869,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
  void CWriter::visitStoreInst(StoreInst &I) {
    CurInstr = &I;
  
@@ -502,7 +564,7 @@ index 5defc90..1907222 100644
    Value *Operand = I.getOperand(0);
    unsigned BitMask = 0;
    if (IntegerType *ITy = dyn_cast<IntegerType>(Operand->getType()))
-@@ -5666,6 +5875,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
+@@ -5666,6 +5886,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
    writeOperand(Operand, BitMask ? ContextNormal : ContextCasted);
    if (BitMask)
      Out << ") & " << BitMask << ")";
@@ -512,26 +574,28 @@ index 5defc90..1907222 100644
  
  void CWriter::visitFenceInst(FenceInst &I) {
 diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
-index 2468501..ae54682 100644
+index 2468501..902f00c 100644
 --- a/lib/Target/CBackend/CBackend.h
 +++ b/lib/Target/CBackend/CBackend.h
-@@ -113,6 +113,7 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
+@@ -113,6 +113,8 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
      bool Hidden : 1;
      bool AttributeList : 1;
      bool UnalignedLoad : 1;
 +    bool ByteAccess : 1;
++    bool FunctionPointerCopy : 1;
      bool Aligns : 1;
      bool FunctionAlign : 1;
      bool NanInf : 1;
-@@ -150,6 +151,7 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
+@@ -150,6 +152,8 @@ class CWriter : public FunctionPass, public InstVisitor<CWriter> {
    USED_HEADERS_FLAG(Hidden)
    USED_HEADERS_FLAG(AttributeList)
    USED_HEADERS_FLAG(UnalignedLoad)
 +  USED_HEADERS_FLAG(ByteAccess)
++  USED_HEADERS_FLAG(FunctionPointerCopy)
    USED_HEADERS_FLAG(Aligns)
    USED_HEADERS_FLAG(FunctionAlign)
    USED_HEADERS_FLAG(NanInf)
-@@ -245,8 +247,15 @@ private:
+@@ -245,8 +249,15 @@ private:
  
    void writeOperandWithCast(Value *Operand, ICmpInst &I);
    bool writeInstructionCast(Instruction &I);
