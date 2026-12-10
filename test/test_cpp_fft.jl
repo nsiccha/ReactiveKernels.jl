@@ -181,7 +181,8 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         # static Enzyme: two `rfft` calls and one `irfft`.
         rules = cpp_registered_rules(source)
         @test length(rules) == 2
-        @test sort([count(rule * "(rk_context", source) for rule in rules]) == [1, 2]
+        # Each activity dispatcher also calls its primal for an inactive input.
+        @test sort([count(rule * "(rk_context", source) for rule in rules]) == [2, 3]
         for rule in rules, part in ("", "_emit")
             @test occursin("void* __enzyme_register_gradient_$(rule)$(part)[3]", source)
         end
@@ -440,8 +441,10 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 # pointers in pocketfft's radix passes, which llvm-cbe writes
                 # lane by lane with benchmark/cpp_export/llvm-cbe-vector-gep.patch.
                 object = joinpath(edir, "kernel.o")
+                compile_log = joinpath(edir, "compile.log")
                 compiled = exported && success(pipeline(`$cc -std=gnu17 -O2 -fPIC -c $(joinpath(out, "kernel.c")) -o $object`;
-                                                        stdout = devnull, stderr = devnull))
+                                                        stdout = compile_log, stderr = compile_log))
+                exported && !compiled && print(read(compile_log, String))
                 exported && @test compiled
                 # It links against the C library and libm alone: the source
                 # refers to no symbol of the C++ runtime (todo 0aiokqj). gcc
