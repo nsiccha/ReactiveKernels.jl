@@ -16,6 +16,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.642
+
+Preparing a native Enzyme derivative that runs a reverse pass, in a process
+with more than one thread, asks Enzyme for dogfood repair
+`concurrent_gc_safepoints`. Threads in the interactive pool count. This covers
+`prepare_ad` gradients, pullbacks and second-order operators, and the samplers
+that prepare through it. Without the repair, such a gradient can use memory the
+garbage collector freed while another thread allocates. On Julia 1.10 the
+process crashes; on Julia 1.12 the gradient can be wrong with no error
+(`reactivekernels-use` §7ao). Registered Enzyme still carries the defect: the
+Enzyme-only reproducer of EnzymeAD/Enzyme.jl#4054 aborted with GC corruption
+on 0.13.221 with Julia 1.10.12 and two threads, in 4 and 8 seconds.
+
+Where Enzyme reports its dogfood repairs (dogfood from `a68104d`, which carries
+this one since `72d5d25`), the check is silent. Registered Enzyme cannot report
+its repairs: it gets one warning per process naming the repair, and the
+gradient proceeds as before. The warning says to take gradients in a one-thread
+process, or to move Enzyme to the dogfood tip. One-thread processes and
+forward-mode operators are not checked. Values and gradients are unchanged.
+
 ## 0.1.641
 
 - Endpoint calls sharing a caller port now reconcile overlapping argument

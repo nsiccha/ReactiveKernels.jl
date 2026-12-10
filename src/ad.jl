@@ -2683,6 +2683,7 @@ function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
     _ad_require_backend_packages(requested)
     _ad_require_retaining_backend(requested, retain)
     backend = _ad_prepared_backend(op, requested)
+    _require_threaded_reverse_repairs(op, backend)
     resolved = _ad_resolve(resolver, args, kwargs)
     # The exemplars type the program exactly as the derivative will see it.
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
@@ -2788,15 +2789,19 @@ end
 # a dogfood floor"). A caller whose program can need repairs names them here
 # before it prepares the derivative, with the feature that can need them
 # (`requester`) and the first dogfood commit that carries them (`floor`). The
-# optional Enzyme extension checks an Enzyme backend on the Julia versions those
-# repairs concern; without it nothing is checked.
+# optional Enzyme extension checks an Enzyme backend on Julia 1.10, or where the
+# keywords `applies`, `context` and `advice` say; without it nothing is checked.
 _require_enzyme_repairs(backend, repairs::Tuple{Vararg{Symbol}},
-    requester::AbstractString, floor::AbstractString) = nothing
+    requester::AbstractString, floor::AbstractString; kwargs...) = nothing
 # The same check for a derivative that native Enzyme is already computing, which
 # has no backend to inspect: the differentiated code calls it when
 # `EnzymeCore.within_autodiff()`, through a function Enzyme treats as inactive
 # (the native ODE adapter, `ReactiveKernelsSciMLODEExt`).
-_require_loaded_enzyme_repairs(repairs, requester, floor) = nothing
+_require_loaded_enzyme_repairs(repairs, requester, floor; kwargs...) = nothing
+# Every operator preparation asks this of its backend: a native Enzyme reverse pass
+# in a process with more than one thread needs Enzyme's concurrent-GC repair
+# (the Enzyme extension, `concurrent_gc_safepoints`).
+_require_threaded_reverse_repairs(op, backend; kwargs...) = nothing
 
 # Whether a program reads a lazy view (`_cell_lazy_view`) at a cell's rows through
 # `_cell_source_rows`: the view's own `_cell_lazy_rows` did not serve those rows,
