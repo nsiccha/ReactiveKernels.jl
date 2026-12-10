@@ -335,9 +335,9 @@ suffix of its `trunc`, `fabs` and other helpers for these types unset; the
 build tested called `truncf` and `fabsf`. The driver therefore refuses IR that
 uses `x86_fp80`, `fp128` or `ppc_fp128`, naming the functions that do, and
 `check_export_long_double.py` checks that refusal. `cpp_source` emits no
-`long double` arithmetic from RK 0.1.539, except, from 0.1.609 to 0.1.620, in
-a source that transforms (`rfft`, `fft`, …): pocketfft divided its twiddle
-angle in `long double`, which the inline header does in `double` from 0.1.621.
+`long double` arithmetic from RK 0.1.539, except in a source that transforms
+(`rfft`, `fft`, …) from 0.1.609 until 0.1.621, from which the inline header
+divides pocketfft's twiddle angle in `double` rather than `long double`.
 
 `aggregate.jl` exercises the portable record interface through this exporter:
 
