@@ -13,6 +13,8 @@ module CppTemporaryRecordsTests
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source
+import Eigen_jll
+const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 @traceable two(n) = (fill(1.0, n, 2), [Float64(j) for j in 1:n])
 @traceable named(n) = (ones = fill(1.0, n), ramp = [Float64(j) for j in 1:n])
@@ -77,7 +79,7 @@ end
         file = joinpath(dir, "temporary_records.cpp")
         library = joinpath(dir, "temporary_records." * Libdl.dlext)
         write(file, join(values(sources), "\n"))
-        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -Wall -Werror $file -o $library`)
+        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -Wall -Werror -isystem $EIGEN_INCLUDE $file -o $library`)
         handle = Libdl.dlopen(library)
         try
             out, len = fill(NaN, 64), Ref{Int64}(-1)
