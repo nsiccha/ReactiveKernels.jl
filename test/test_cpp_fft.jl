@@ -4,7 +4,8 @@ module CppFFTTests
 # (src/cpp_fft.jl, src/cpp_complex.jl) and in JAX (src/jax_fft.jl). Each
 # emitted kernel is compiled in both runtimes and compared with the native
 # `prepare` of the same kernel, FFTA computing the transforms. Static Enzyme
-# runs when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin (with
+# runs when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin of libEnzyme
+# `49e1ca7a` or later (with
 # clang++-21 and opt-21), a WebAssembly build when `RK_WASI_SYSROOT` names a
 # wasi-sysroot and clang-21, clang++-21, wasm-ld and Node are installed, and
 # the JAX parity checks when `RK_JAX_PYTHON` names a Python with jax.
@@ -71,6 +72,14 @@ end
     back = real.(ifft(Z)) .+ imag.(bfft(Z))
     from_real = imag.(fft(x)) .+ real.(ifft(y)) .+ real.(bfft(x))
 end
+# One scalar through every transform, for the C++ gradient entry: EpiNow2's
+# convolution, then the complex transforms of a vector it computed. The value
+# is quadratic in `x`, so a central difference is its derivative up to rounding.
+@kernel fft_loss(x::Vector{Float64}, k::Vector{Float64}) = begin
+    c = irfft(rfft(x) .* rfft(k), length(x))
+    Z = fft(Complex.(x, c))
+    loss = sum(c .* k) + sum(abs2.(Z)) + sum(real.(ifft(Z)) .* k) + sum(imag.(bfft(Z)) .* k)
+end
 @kernel fft_float32(x::Vector{Float32}) = begin
     X = rfft(x)
     re = real.(X) .+ irfft(X, length(x))[1]
@@ -109,6 +118,7 @@ for (spec, name, wants) in (
         (fft_convolution, :fft_convolution, (:out,)), (fft_direct, :fft_direct, (:out,)),
         (fft_real, :fft_real, (:re, :im_part, :round_trip, :unscaled, :other, :power)),
         (fft_complex, :fft_complex, (:re, :im_part, :back, :from_real)),
+        (fft_loss, :fft_loss, (:loss,)),
         (complex_arithmetic, :complex_arithmetic, (:re, :im_part, :magnitude, :total, :same)))
     for want in wants
         push!(ENTRIES, (spec, want, Symbol(name, :_, want)))
@@ -232,6 +242,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
             for want in (:re, :im_part, :back, :from_real)
                 agree(fft_complex, want, x, y)
             end
+            agree(fft_loss, :loss, x, y)
             for want in (:re, :im_part, :magnitude, :total, :same)
                 agree(complex_arithmetic, want, x, y)
             end
@@ -277,17 +288,41 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         if !isfile(plugin) || clang === nothing || opt === nothing
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
+            # The ordinary reverse through pocketfft builds with libEnzyme
+            # `49e1ca7a` (native dogfood) or later. Earlier ones stop in
+            # Enzyme's type analysis with `Cannot deduce type of copy` and `of
+            # memset` (Enzyme snag static-enzyme-ca-67b0e3a0; reproducers in
+            # benchmark/cpp_fft_enzyme/).
+            entries = ((fft_real, :power, :fft_power), (fft_loss, :loss, :fft_loss))
             mktempdir() do gdir
-                unit, primal, reverse_bc = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".bc"))
-                write(unit, cpp_source(fft_real; want = :power, name = :fft_power, runtime = :portable,
-                                       gradient = :x))
+                unit, primal, reverse_bc, log = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".bc", ".log"))
+                library = joinpath(gdir, "gradient." * Libdl.dlext)
+                write(unit, join((cpp_source(spec; want, name, runtime = :portable, gradient = :x)
+                                  for (spec, want, name) in entries), "\n"))
                 run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
-                # The ordinary reverse through pocketfft stops in Enzyme's type
-                # analysis today (`Cannot deduce type of copy` and `of
-                # memset`): Enzyme snag static-enzyme-ca-67b0e3a0, reproduced
-                # in benchmark/cpp_fft_enzyme/. Mark it fixed when it builds.
-                @test_broken success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse_bc`;
-                                              stdout = devnull, stderr = devnull))
+                # Enzyme prints warnings here (`freeing without malloc`,
+                # `Mismatched activity`); the log is shown only on failure.
+                built = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse_bc`;
+                                         stdout = devnull, stderr = log))
+                built || print(read(log, String))
+                @test built
+                if built
+                    run(`$clang -O2 -fPIC -shared $reverse_bc -o $library`)
+                    handle = Libdl.dlopen(library)
+                    for (spec, want, name) in entries, n in SIZES
+                        x, k = signal(n), weights(n)
+                        value, gradient = Ref(NaN), fill(NaN, n)
+                        status = ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
+                                       (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                       x, n, k, n, value, gradient)
+                        # Both values are quadratic in `x`: a unit central
+                        # difference of the native kernel is exact up to rounding.
+                        f = x -> native(spec, want, x, k)
+                        difference = [(f(x .+ (1:n .== j)) - f(x .- (1:n .== j))) / 2 for j in 1:n]
+                        @test status == 0 && value[] ≈ f(x) && isapprox(gradient, difference; rtol = 1e-9)
+                    end
+                    Libdl.dlclose(handle)
+                end
             end
         end
     end

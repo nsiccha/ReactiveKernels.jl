@@ -89,9 +89,17 @@ transforms' results as well.
 
 A gradient through a transform is the backend's ordinary reverse over the
 transform's code, as for any primal. In JAX that is `jnp.fft`'s own
-derivative. For C++, static Enzyme (libEnzyme up to `9423ee9f`) stops its pass
-in pocketfft with `Cannot deduce type of copy` and `Cannot deduce type of
-memset`. The repository keeps reduced reproducers for that repair in
-`benchmark/cpp_fft_enzyme/`. Until it lands, a [C++ gradient
-entry](cpp-gradient.md) of a kernel that transforms does not build, while the
-value entry does.
+derivative. In C++, a [gradient entry](cpp-gradient.md) of a kernel that
+transforms is static Enzyme's reverse through pocketfft. It needs libEnzyme
+`49e1ca7a` (native `dogfood`) or later. Earlier libEnzyme, `9423ee9f`
+included, stops its pass in pocketfft with `Cannot deduce type of copy` and
+`Cannot deduce type of memset`, so the gradient entry does not build while the
+value entry does. The repair reads the pointer types that clang 20 and later
+record for type-based alias analysis, so a unit compiled with
+`-fno-strict-aliasing` or `-fno-pointer-tbaa` still stops at `Cannot deduce
+type of memset`. Enzyme prints `freeing without malloc` and `Mismatched
+activity` warnings for pocketfft; they do not change the gradient.
+`test/test_cpp_fft.jl` compares the gradient entries of an `rfft` power and of
+a value through every transform with central differences, for lengths from 1
+to 250. The reduced reproducers of that Enzyme repair are in
+`benchmark/cpp_fft_enzyme/`.
