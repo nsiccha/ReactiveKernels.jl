@@ -1,5 +1,6 @@
 module CppScalarRuleAdapterTests
 using ReactiveKernels, Test
+include("cpp_test_helpers.jl")
 
 @kernel scalar_graph(x::Real, s::Real) = begin
     y::Real = s * x * x
@@ -71,20 +72,21 @@ end
         source32 = cpp_source(scalar_model32; want=:y, name=:scalar32, runtime)
         mixed = cpp_source(mixed_model; want=:y, name=:mixed, runtime)
         cube32 = cpp_source(cube_model32; want=:y, name=:cube32, runtime)
+        square, square32, mixed_rule_name, cube = only.(cpp_registered_rules.((source, source32, mixed, cube32)))
         @test occursin("__enzyme_register_gradient_", source)
-        @test occursin("_rule_scalar_square_augment", source)
-        @test occursin("_rule_scalar_square_reverse", source)
+        @test occursin(square * "_augment", source)
+        @test occursin(square * "_reverse", source)
         @test !occursin("__RK_CPP_ERROR_RETURN__", source)
         # The tape (src/cpp_rules.jl, "Lifetimes"): two partials are a struct
         # by value, in the inputs' precision; one partial, the integer input's
         # being dropped, is the value.
-        @test occursin("struct rk_scalar64_rule_scalar_square_tape { double r0; double r1; };", source)
-        @test occursin("static rk_scalar64_rule_scalar_square_tape rk_scalar64_rule_scalar_square_augment(", source)
-        @test occursin("struct rk_scalar32_rule_scalar_square_tape { float r0; float r1; };", source32)
+        @test occursin("struct $(square)_tape { double r0; double r1; };", source)
+        @test occursin("static $(square)_tape $(square)_augment(", source)
+        @test occursin("struct $(square32)_tape { float r0; float r1; };", source32)
         @test !occursin("tape_buffer", source) && !occursin("tape_buffer", source32)
-        @test occursin("static double rk_mixed_rule_mixed_integer_scale_augment(", mixed)
+        @test occursin("static double $(mixed_rule_name)_augment(", mixed)
         @test !occursin("tape_buffer", mixed)
-        @test occursin("static float rk_cube32_rule_scalar_cube_augment(", cube32)
+        @test occursin("static float $(cube)_augment(", cube32)
         @test source == cpp_source(scalar_model; want=:y, name=:scalar64, runtime)
         three = cpp_source(three_calls; want=:y, name=:three, runtime)
         @test count("double rk_rule_result_double{};", three) == 1
@@ -147,8 +149,8 @@ end
                 error("static Enzyme failed; retained at $retained\n" * read(joinpath(dir,"enzyme.log"),String))
             end
             ir=read(joinpath(dir,"e.ll"),String)
-            @test occursin(r"call [^\n]*scalar_square_augment",ir)
-            @test occursin(r"call [^\n]*scalar_square_reverse",ir)
+            @test occursin(Regex("call [^\n]*$(square)_augment"),ir)
+            @test occursin(Regex("call [^\n]*$(square)_reverse"),ir)
             run(`$opt -passes=default\<O2\> $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"o.bc"))`)
             run(`$clang $(joinpath(dir,"o.bc")) -o $(joinpath(dir,"a.out"))`)
             lines=readlines(`$(joinpath(dir,"a.out"))`)

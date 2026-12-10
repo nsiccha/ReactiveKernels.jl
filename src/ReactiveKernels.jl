@@ -27,6 +27,7 @@ import DifferentiationInterface
 import EnzymeCore
 import Preferences
 import Profile
+import SHA
 import DiffRules
 import SLEEFPirates
 import InteractiveUtils

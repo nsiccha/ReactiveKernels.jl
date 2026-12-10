@@ -284,7 +284,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     @test occursin("rk_cpp::filled<double>(", index) && occursin("rk_cpp::filled<int64_t>(", index)
     # `ge_running`'s body is a function of its own, which `ge_guarded` calls.
     guarded = cpp_source(ge_guarded; want = :lp, name = :gg, runtime = :portable, gradient = :q)
-    @test occursin(r"^static rk_cpp::array<double> rk_gg_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
+    @test occursin(r"^static rk_cpp::array<double> rk_shared_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
     # An active matrix or tuple, several WANTs and a matrix WANT are refused.
     @test_throws CppEmissionError cpp_source(ge_basis; want = :lp, runtime = :portable, gradient = :basis)
     @test_throws CppEmissionError cpp_source(ge_pair; want = :lp, runtime = :portable, gradient = :pair)

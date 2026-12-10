@@ -422,10 +422,11 @@ end
         for source in sources
             @test occursin("__enzyme_autodiff_rk_gradient(", source)
         end
-        # Helper names start with the entry's, so the sources share one
-        # translation unit below.
-        @test occursin("static int rk_vgv_lp_value_and_gradient(", sources.value)
-        @test occursin("static int rk_vgg_lp_value_and_gradient(", sources.gradient)
+        # Both callers share the same private primal/gradient definition.
+        value_helper = match(r"static int (rk_shared_[a-f0-9]+)\(", sources.value)
+        gradient_helper = match(r"static int (rk_shared_[a-f0-9]+)\(", sources.gradient)
+        @test value_helper !== nothing && gradient_helper !== nothing
+        @test value_helper.captures == gradient_helper.captures
         @test occursin(r"enzyme_dup, rk_q\w*_data, rk_q\w*_gradient, enzyme_const, rk_q\w*_size, enzyme_const, rk_control\w*_pointer, enzyme_const, rk_n\w*_pointer",
                        sources.value)
         # Enzyme's derivative of the sub-kernel's `lgamma` calls `digamma`.
@@ -433,7 +434,7 @@ end
         @test sources.steps == cpp_source(vg_steps; want = :final, name = :vgs, runtime = :portable)
         # The owned sub-kernel allocates its arrays itself: in its own body or
         # in the function of a body it calls (`_cpp_function_call`).
-        owned_function = match(r"static int rk_vgo_lp_value_and_gradient\(.*?\n}\n"s, owned_source)
+        owned_function = match(r"static int rk_shared_[a-f0-9]+\(.*?\n}\n"s, owned_source)
         @test owned_function !== nothing
         @test occursin("rk_cpp::filled<double>(", reached_functions(owned_source, owned_function.match))
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :exceptions)

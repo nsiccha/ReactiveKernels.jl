@@ -16,8 +16,8 @@
 # pointer to its borrowed representation (`_cpp_portable_type(T, false)`): a
 # scalar, a view, or a tuple of them, which the call site converts from the
 # caller's value without copying any array. The native backend is not
-# translated. Helper names start with the entry's name, so sources that share
-# a translation unit do not redefine one another's.
+# translated. The primal and its gradient adapter form one content-addressed
+# definition unit, shared when independently emitted entries are concatenated.
 function _cpp_value_and_gradient(ctx, g::ADValueAndGradientKernel, args)
     _cpp_is_portable(ctx) || _cpp_error(ctx, "ad_value_and_gradient_kernel needs `runtime = :portable`: ",
         "its derivative is static Enzyme's, and Enzyme through C++ exceptions is not established")
@@ -84,9 +84,8 @@ _cpp_gradient_argument(input::_CppPointerInput) =
 # The sub-kernel's function and its static Enzyme entry, among the helpers.
 # Returns its name and its value's type.
 function _cpp_value_and_gradient_function!(ctx, p, values, index, want)
-    name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, want, :_value_and_gradient))
-    sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
-    sub.ownership = _CppOwnership()
+    name = "rk_helper"
+    sub = _cpp_helper_context(ctx)
     # `sub` shares the caller's stack, which names where an error arose.
     push!(sub.stack, "ad_value_and_gradient_kernel(…; want = :$want)")
     params = String[]
@@ -136,7 +135,8 @@ function _cpp_value_and_gradient_function!(ctx, p, values, index, want)
         ") {\n" * join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n"
     _, _, entry = _cpp_gradient_entry(sub, name, inputs, (p.have[index].name,), result.T, value;
                                       linkage = "static ")
-    push!(ctx.helpers.definitions, definition * entry)
+    name = _cpp_shared_helper!(sub, definition * entry,
+        (name, name * "_gradient", "rk_" * name * "_gradient_call"))
     push!(ctx.features, :value_and_gradient)
     # Enzyme's derivative of the sub-kernel's `lgamma` calls `digamma`.
     _cpp_enzyme_digamma!(ctx)

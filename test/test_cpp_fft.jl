@@ -13,6 +13,7 @@ module CppFFTTests
 using ReactiveKernels, Test, Libdl, FFTA
 import AbstractFFTs
 using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
+include("cpp_test_helpers.jl")
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
 isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "exported_c_symbols.jl"))
@@ -178,10 +179,11 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         # Each transform is a call of its derivative rule's generated functions
         # (the AbstractFFTs extension, src/cpp_rules.jl), registered with
         # static Enzyme: two `rfft` calls and one `irfft`.
-        @test count("rk_kernel_rule_fourier_rfft(rk_context", source) == 2 &&
-              count("rk_kernel_rule_fourier_irfft(rk_context", source) == 1
-        for rule in ("fourier_rfft", "fourier_irfft"), part in ("", "_emit")
-            @test occursin("void* __enzyme_register_gradient_rk_kernel_rule_$(rule)$(part)[3]", source)
+        rules = cpp_registered_rules(source)
+        @test length(rules) == 2
+        @test sort([count(rule * "(rk_context", source) for rule in rules]) == [1, 2]
+        for rule in rules, part in ("", "_emit")
+            @test occursin("void* __enzyme_register_gradient_$(rule)$(part)[3]", source)
         end
         default = cpp_source(fft_convolution; want = :out, runtime = :exceptions)
         @test occursin("pocketfft_r<T>", default) && !occursin("#define POCKETFFT_NO_EXCEPTIONS", default)
@@ -386,9 +388,10 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 @test built
                 if built
                     ir = read(reverse_ll, String)
-                    for rule in ("rfft", "irfft", "brfft", "fft", "ifft", "bfft",
-                                 "fft_real", "ifft_real", "bfft_real")
-                        @test occursin(Regex("call [^\\n]*_rule_fourier_$(rule)_reverse"), ir)
+                    rules = cpp_registered_rules(read(unit, String))
+                    @test !isempty(rules)
+                    for rule in rules
+                        @test occursin(Regex("call [^\\n]*$(rule)_reverse"), ir)
                     end
                     @test !occursin(r"define [^\n]*@(diffe|augmented|fakeaugmented)[^\n(]*pocketfft", ir)
                     run(`$clang -O2 -fPIC -shared $reverse_ll -o $library`)

@@ -153,9 +153,10 @@ only the sub-kernel, also inside the caller's loops. The other arguments,
 including a record of model data, cross by pointer without a copy. A nonzero
 status of the sub-kernel becomes the caller's status.
 
-Both functions are `static`, and their names start with the entry's name,
-such as `rk_step_lp_value_and_gradient` for an entry `step` and a WANT `lp`.
-Several emitted sources can therefore share one translation unit. Such a
+From ReactiveKernels 0.1.631, identical private helpers have content-derived
+names and guarded definitions: concatenated entries share their `static`
+primal, gradient adapter and derivative-rule registrations. Public entry ABIs
+are unchanged; each source also compiles independently. Such a
 source compiles only with the Enzyme plugin, and `export.py` turns it into C
 that compiles without one. A source with its own `gradient` entry cannot call
 the callable: Enzyme would differentiate a nested Enzyme call. The active port
