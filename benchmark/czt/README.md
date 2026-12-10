@@ -1,5 +1,43 @@
 # FourierTools CZT integration probes
 
+This directory records an integration candidate, not a released consumer
+contract. It requires the repaired FourierTools 0.5.2 candidate; registered
+FourierTools 0.5.1 does not provide its read-only vector plan/source metadata.
+
+The selected public spelling for the uniform sum is:
+
+```julia
+using FourierTools
+p = plan_czt(c, (1.0,), (1,), (n,);
+             a=cis(-phase), w=cis(step), src_center=(1,), dst_center=(1,))
+y = p * c
+```
+
+For `k=1:length(c)` and `j=1:n`, this computes
+`sum(c[k] * cis((k-1) * (phase + (j-1)*step)))`. Put both preparation and
+application inside the kernel. Native `prepare(...; bound=...)` and JAX
+`prepare_data` can retain data-only preparation. When phase or step is active,
+keep it as a kernel input so that its chirp-factor computation remains in the
+differentiated program. Each application owns its workspace and result;
+retained numerical factors and FFT plans are read-only.
+
+`check_integration.jl` compares complete real and imaginary output vectors
+with an independent direct sum and exercises native frozen/rebound plans.
+It also emits the Python modules used by `check_jax.py`. That driver checks
+coefficient, phase and step derivatives, retained preparation and recursive
+trace sizes at two data lengths. `check_complex.jl` checks the compiler's
+complex primitives separately, including scalar ordinary static reverse.
+`check_threads.jl` requires at least two Julia threads and checks simultaneous
+reuse of both a FourierTools plan and an RK prepared call. It measures no
+multicore speedup. `check_cpp_ad.jl` attempts the complete portable reverse.
+
+The candidate is not yet accepted: native ordinary reverse has the two
+blockers below, and the complete C++ reverse has the additional failure at
+the end of this file. Exporting a retained complex plan across the portable
+C record boundary remains unverified. Fresh regression checks after the RK
+rebase and the two-thread check are queued. No landing or publication has
+been requested.
+
 `fftw_reverse.jl` isolates the native FFT provider used by FourierTools. It
 contains no ReactiveKernels code. Parseval's identity supplies independent
 references for the primal and gradient; differentiating a complex norm is the
@@ -32,3 +70,15 @@ Exponents `0` and `1` and all six primal values passed: 8 checks passed and
 4 failed. This affects the CZT's zero-step acceptance. The independent
 references and ordinary calls remain in the reproducer; no consumer rule is
 used to replace the result. Tracked upstream as `Enzyme/ordinary-complex-263e2395`.
+
+The complete portable C++ reverse also fails on native Enzyme
+`9dcddc174710568d70fc65d9d7668ac60137795b`, using its LLVM21 plugin
+SHA-256 `2cc17799c1dc493508d58e9a30fb3f2d2d3ffb8d4b6f12dfa4f52527ce962908`
+with clang/opt21. The command
+`opt-21 -load-pass-plugin=PLUGIN -passes=preserve-nvvm,enzyme -S czt_ad.ll`
+reports `Cannot deduce type of phi` for a `<2 x double>` value in
+`preprocess_czt_loss_ws`. The standalone generated source, exact LLVM input
+and diagnostic are retained in the report
+`Enzyme/static-reverse-o-88b998b4`. The same plugin accepts the smaller scalar
+complex-power derivative probe. No compiler flag, activity annotation or
+consumer adjoint suppresses the complete-transform failure.
