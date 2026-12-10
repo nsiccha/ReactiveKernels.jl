@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.630
+
+Type-stability warnings from the program's value and Julia-code audits fit
+within 8 KiB per message. Long signatures, inferred types, finding lists and
+call paths are explicitly summarized; the warning explains how to retrieve
+the complete diagnostics through `type_stability = :error` and the caught
+`TypeInstabilityError.messages`. Small diagnostics keep their full text.
+
+Repeated preparation with fresh generated function types no longer repeats
+the same Julia-code warning: its identity follows the failing source
+statements and the source call path, rather than concrete call signatures.
+Another source call path or finding still warns. Value warnings likewise
+deduplicate by recipe and value scope rather than input types. Audit coverage
+and defaults are unchanged, including dependency code at `:all`; strict
+preparation still refuses every time with complete details.
+
 ## 0.1.629
 
 A portable source that transforms (`rfft`, `irfft`, `fft`, `ifft`, `bfft`,
