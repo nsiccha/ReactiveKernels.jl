@@ -1,0 +1,171 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index 515864d..a8ce597 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -6647,11 +6647,43 @@ void CWriter::visitAllocaInst(AllocaInst &I) {
+ 
+ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+                                  gep_type_iterator I, gep_type_iterator E,
+-                                 std::optional<Type *> SourceType) {
++                                 std::optional<Type *> SourceType,
++                                 std::optional<unsigned> Lane) {
++  // Lane Lane of a GEP over vectors is the scalar GEP of that lane of every
++  // vector operand; a scalar operand stands for every lane. A constant vector
++  // gives the constant in that lane, any other vector its element at run time.
++  auto laneOf = [&](Value *V) -> Value * {
++    if (Lane && V->getType()->isVectorTy())
++      if (auto *C = dyn_cast<Constant>(V))
++        if (Constant *Element = C->getAggregateElement(*Lane))
++          return Element;
++    return V;
++  };
++  auto writePointer = [&](Value *P) {
++    if (Lane && P->getType()->isVectorTy()) {
++      Out << '(';
++      writeOperand(P, ContextCasted);
++      Out << ".vector[" << *Lane << "])";
++    } else {
++      writeOperand(P);
++    }
++  };
++  auto writeIndex = [&](Value *Index) {
++    Index = laneOf(Index);
++    if (Lane && Index->getType()->isVectorTy())
++      writeVectorOperandWithCast(Index, *Lane, Instruction::GetElementPtr);
++    else
++      writeOperandWithCast(Index, Instruction::GetElementPtr);
++  };
++  // A struct index is a constant, the same in every lane.
++  auto fieldOf = [&](Value *Index) {
++    return cast<ConstantInt>(laneOf(Index))->getZExtValue();
++  };
++  Ptr = laneOf(Ptr);
+ 
+   // If there are no indices, just print out the pointer.
+   if (I == E) {
+-    writeOperand(Ptr);
++    writePointer(Ptr);
+     return;
+   }
+ 
+@@ -6664,17 +6696,16 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+ 
+   // The first index of a GEP is special. It does pointer arithmetic without
+   // indexing into the element type.
+-  Value *FirstOp = I.getOperand();
+-  cwriter_assert(!FirstOp->getType()->isVectorTy());
++  Value *FirstOp = laneOf(I.getOperand());
+   Type *IntoT = I.getIndexedType();
+   ++I;
+   if (!isConstantNull(FirstOp)) {
+     Out << "(&((";
+     printTypeName(Out, IntoT);
+     Out << "*)";
+-    writeOperand(Ptr);
++    writePointer(Ptr);
+     Out << ")[";
+-    writeOperandWithCast(FirstOp, Instruction::GetElementPtr);
++    writeIndex(FirstOp);
+     Out << "])";
+   } else {
+     // When the first index is 0 (very common) we can simplify it.
+@@ -6695,9 +6726,8 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+       Out << "(((";
+       printTypeName(Out, I.getStructType());
+       Out << "*)";
+-      writeOperand(Ptr);
+-      Out << ")->field" << cast<ConstantInt>(I.getOperand())->getZExtValue()
+-          << ')';
++      writePointer(Ptr);
++      Out << ")->field" << fieldOf(I.getOperand()) << ')';
+       // Eat the struct index
+       ++I;
+       Out << ')';
+@@ -6716,7 +6746,7 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+         printTypeName(Out, IntoT);
+       }
+       Out << "*)";
+-      writeOperand(Ptr);
++      writePointer(Ptr);
+       Out << ")";
+     }
+   }
+@@ -6724,20 +6754,15 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+   for (; I != E; ++I) {
+     Value *Opnd = I.getOperand();
+ 
+-    cwriter_assert(
+-        Opnd->getType()
+-            ->isIntegerTy()); // TODO: indexing a Vector with a Vector is valid,
+-                              // but we don't support it here
+-
+     if (I.isStruct()) {
+-      Out << "->field" << cast<ConstantInt>(Opnd)->getZExtValue();
++      Out << "->field" << fieldOf(Opnd);
+     } else if (IntoT->isArrayTy() && IntoT->getArrayNumElements() > 0) {
+       Out << "->array[";
+-      writeOperandWithCast(Opnd, Instruction::GetElementPtr);
++      writeIndex(Opnd);
+       Out << ']';
+     } else {
+       Out << '[';
+-      writeOperandWithCast(Opnd, Instruction::GetElementPtr);
++      writeIndex(Opnd);
+       Out << ']';
+     }
+ 
+@@ -6871,32 +6896,23 @@ void CWriter::visitFenceInst(FenceInst &I) {
+ void CWriter::visitGetElementPtrInst(GetElementPtrInst &I) {
+   CurInstr = &I;
+ 
+-  // GetElementPtrInst has a special form that takes a vector as the only index
+-  // operand and then returns a vector of pointers into the pointer operand.
+-  auto FirstOp = gep_type_begin(I);
+-  if ((FirstOp != gep_type_end(I)) &&
+-      isa<VectorType>(FirstOp.getOperand()->getType())) {
+-    CtorDeclTypes.insert(I.getType());
++  // A GEP with a vector of pointers or a vector index gives a vector of
++  // pointers, each lane the scalar GEP of that lane of the operands.
++  if (auto *VT = dyn_cast<VectorType>(I.getType())) {
++    if (isa<ScalableVectorType>(VT))
++      errorWithMessage("a getelementptr of a scalable vector is not supported");
++    CtorDeclTypes.insert(VT);
+     Out << "llvm_ctor_";
+-    printTypeString(Out, I.getType(), false);
++    printTypeString(Out, VT, false);
+     Out << "(";
+-    for (unsigned Index = 0;
+-         Index < NumberOfElements(cast<VectorType>(I.getType())); ++Index) {
+-      if (Index > 0)
++    for (unsigned Lane = 0, N = NumberOfElements(VT); Lane != N; ++Lane) {
++      if (Lane > 0)
+         Out << ", ";
+-      Out << "&(((";
+-      printTypeName(Out, FirstOp.getIndexedType());
+-      Out << "*)";
+-      writeOperand(I.getPointerOperand());
+-      Out << ")[";
+-      writeVectorOperandWithCast(FirstOp.getOperand(), Index,
+-                                 Instruction::GetElementPtr);
+-      Out << "])";
++      printGEPExpression(I.getPointerOperand(), I.getNumOperands(),
++                         gep_type_begin(I), gep_type_end(I),
++                         std::optional(I.getSourceElementType()), Lane);
+     }
+     Out << ")";
+-
+-    // If using a vector, then only one op is allowed.
+-    cwriter_assert(++FirstOp == gep_type_end(I));
+   } else {
+     printGEPExpression(I.getPointerOperand(), I.getNumOperands(),
+                        gep_type_begin(I), gep_type_end(I),
+diff --git a/lib/Target/CBackend/CBackend.h b/lib/Target/CBackend/CBackend.h
+index 5f8f746..6ef6330 100644
+--- a/lib/Target/CBackend/CBackend.h
++++ b/lib/Target/CBackend/CBackend.h
+@@ -397,3 +397,4 @@ private:
+                           gep_type_iterator E,
+-                          std::optional<Type *> SourceType = std::nullopt);
++                          std::optional<Type *> SourceType = std::nullopt,
++                          std::optional<unsigned> Lane = std::nullopt);
+ 
