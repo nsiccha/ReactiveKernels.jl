@@ -8,8 +8,9 @@
 # its method instance and the worlds the lookup holds for; `nothing` where
 # that is not established.
 function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
-                                  refine_nothrow::Bool = false)
-    all(isconcretetype, signature.parameters) || return nothing
+                                  refine_nothrow::Bool = false,
+                                  allow_type::Bool = false)
+    all(allow_type ? Base.isdispatchelem : isconcretetype, signature.parameters) || return nothing
     interp = Core.Compiler.NativeInterpreter(world)
     found = Core.Compiler.findall(signature, Core.Compiler.method_table(interp))
     (found === nothing || found === missing) && return nothing
@@ -80,7 +81,10 @@ function _plate_effects_answer(world, source, names, findings, answer)
     # interpreter. Julia 1.10 and 1.11 pass a LineNumberNode here instead.
     source isa Method && hasfield(Core.CodeInfo, :isva) &&
         (code.isva = source.isva)
-    if any(isnothing, findings)
+    if isempty(findings)
+        code.min_world = one(UInt)
+        code.max_world = typemax(UInt)
+    elseif any(isnothing, findings)
         # Nothing to hang an edge on: the answer holds for this world only.
         code.min_world = world
         code.max_world = world

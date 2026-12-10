@@ -106,6 +106,14 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 @inline _vector_log1mlogistic(x::Float64) = -_vector_softplus(x)
 @inline _vector_log1mlogistic(x) = LogExpFunctions.log1mlogistic(x)
 
+_cell_known_total_return(::Type{<:Union{typeof(rk_log1pexp),typeof(_vector_rk_log1pexp)}},
+                         args::Vector{Any}) =
+    length(args) == 1 && _cell_real_type(args[1]) ? Float64 : nothing
+_cell_known_total_return(::Type{<:Union{typeof(_vector_log1pexp),typeof(_vector_loglogistic),
+                                        typeof(_vector_log1mlogistic)}},
+                         args::Vector{Any}) =
+    length(args) == 1 && _cell_real_type(args[1]) ? float(args[1]) : nothing
+
 # The loop whose compiled form `_vector_doubles` reads: a sum over the vector
 # softplus, as a summed plate's cell loop runs it.
 function _vector_softplus_probe(x::Vector{Float64})

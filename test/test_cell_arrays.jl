@@ -1429,4 +1429,282 @@ end
         @test ad_gradient(ad_r3, A, idx, yg, s) ≈ expected_grad
     end
 end
+
+# Compiler-effect broadcast composition (`_cell_broadcast_composable`): any
+# foldable, non-throwing function composes at its concrete operand element types
+# (including `literal_pow`, stable rewrite helpers, user functions, closures,
+# and dense integer/Bool/BitArray/range operands), while throwing, effectful,
+# inconsistent, or mutable-Ref operands keep eager materialization and world
+# invalidation tracks method redefinitions.
+cell_effect_total(u) = u > 0 ? u * u + 1.0 : -u
+cell_effect_throw(u) = u < 0 ? error("negative") : u
+const CELL_EFFECT_REF = Ref(1.0)
+cell_effect_global(u) = u + CELL_EFFECT_REF[]
+const CELL_EFFECT_COUNT = Ref(0)
+cell_effect_mutate(u) = (CELL_EFFECT_COUNT[] += 1; u)
+cell_effect_unstable(u) = u > 0 ? u : 0
+
+cell_world_inner(x::Real) = x * x + 1.0
+cell_world_outer(x) = cell_world_inner(x)
+const BEFORE_CELL_EFFECT_WORLD = Base.get_world_counter()
+cell_world_inner(x::Float64) = x < 0 ? error("world-changed") : x
+
+@kernel effect_pow2(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = (y .- a) .^ 2
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_divexp(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = (y .- a) ./ exp(phi)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_inv(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = inv.(y .- a)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_minmax(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = max.(min.(y .- a, 0.5), -0.5)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_tanh(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = tanh.(y .- a)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_user(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = cell_effect_total.(y .- a)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_expm1(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = exp.(y .- a) .- 1
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_invexp(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = 1 ./ exp.(y .- a)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_sqrtexp(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = sqrt.(exp.(y .- a))
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_intvec(y::Vector{Float64}, k::Vector{Int}, a::Float64, phi::Float64) = begin
+    q = (y .- a .* k) .^ 2
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_bitvec(y::Vector{Float64}, m::BitVector, a::Float64, phi::Float64) = begin
+    q = m .* (y .- a)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_boolvec(y::Vector{Float64}, m::Vector{Bool}, a::Float64, phi::Float64) = begin
+    q = m .* (y .- a)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_ifelse(y::Vector{Float64}, a::Float64, phi::Float64) = begin
+    q = ifelse.(y .> a, y .- a, 0.0)
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_float_conv(y::Vector{Float64}, k::Vector{Int}, a::Float64, phi::Float64) = begin
+    q = Float64.(k) .* a .+ y
+    lp = plate(y, q) do yi, qi; yi * phi - qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_throw_eager(x::Vector{Float64}, y::Vector{Float64}) = begin
+    q = cell_effect_throw.(x)
+    lp = plate(y, q) do yi, qi; yi * qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel effect_sqrt_eager(x::Vector{Float64}, y::Vector{Float64}) = begin
+    q = sqrt.(x)
+    lp = plate(y, q) do yi, qi; yi * qi; end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@testset "effect-proven total broadcasts and integer/Bool operands compose into cells" begin
+    RK = ReactiveKernels
+    x = [0.2, 0.8, 1.5, -0.4]
+    k_int = Int[1, 2, 0, 3]
+    k_i32 = Int32[1, 2, 0, 3]
+    m_bit = BitVector([true, false, true, false])
+    m_bool = Bool[true, false, true, false]
+    clos = let c = 2.5; u -> c * u + 1.0 end
+
+    # Composable broadcasts return concrete `_CellBroadcast` with concrete inference.
+    for bc in (
+        Base.broadcasted(Base.literal_pow, ^, Base.broadcasted(-, x, 0.3), Val(2)),
+        Base.broadcasted(Base.literal_pow, ^, x, Val(3)),
+        Base.broadcasted(Base.literal_pow, ^, x, Val(-1)),
+        Base.broadcasted(inv, x),
+        Base.broadcasted(min, x, 0.5),
+        Base.broadcasted(max, x, -0.5),
+        Base.broadcasted(tanh, x),
+        Base.broadcasted(cosh, x),
+        Base.broadcasted(atan, x),
+        Base.broadcasted(muladd, x, 2.0, 1.0),
+        Base.broadcasted(clamp, x, -0.5, 0.5),
+        Base.broadcasted(cell_effect_total, x),
+        Base.broadcasted(clos, x),
+        Base.broadcasted(expm1, x),
+        Base.broadcasted(RK.rk_log1pexp, x),
+        Base.broadcasted(RK._rk_div_by_of, Base.broadcasted(-, x, 0.3), RK._RwFn(RK._native_exp), 0.4),
+        Base.broadcasted(RK._rk_inv_of, RK._RwFn(exp), x),
+        Base.broadcasted(RK._rk_sqrt_of, RK._RwFn(exp), x),
+        Base.broadcasted(RK._rk_log_of, RK._RwFn(exp), x),
+        Base.broadcasted(RK._rk_minus_one_of, RK._RwFn(exp), x, 1),
+        Base.broadcasted(RK._rk_log1p_of, RK._RwFn(exp), x),
+        Base.broadcasted(RK._rk_log_of, RK._RwFn(RK.LogExpFunctions.logistic), x),
+        Base.broadcasted(RK._rk_log1p_neg_of, RK._RwFn(RK.LogExpFunctions.logistic), x),
+        Base.broadcasted(+, x, k_int),
+        Base.broadcasted(+, x, k_i32),
+        Base.broadcasted(*, m_bit, x),
+        Base.broadcasted(*, m_bool, x),
+        Base.broadcasted(+, x, view(reshape(vcat(k_int, k_int), 4, 2), :, 1)),
+        Base.broadcasted(*, view(m_bit, 1:4), x),
+        Base.broadcasted(+, x, 1:4),
+        Base.broadcasted(+, x, Base.OneTo(4)),
+        Base.broadcasted(Float64, k_int),
+        Base.broadcasted(ifelse, Base.broadcasted(>, x, 0.0), x, 0.0),
+    )
+        @test RK._cell_broadcast_composable(bc)
+        @test only(Base.return_types(RK._cell_broadcast_composable, Tuple{typeof(bc)})) === Bool
+        composed = RK._cell_array_broadcast(bc)
+        @test composed isa RK._CellBroadcast{Float64,1}
+        @test collect(composed) == Base.materialize(bc)
+    end
+
+    # Singleton refs in `literal_pow` are replaced by immutable `_CellSingletonRef`.
+    pow_bc = RK._cell_array_broadcast(Base.broadcasted(Base.literal_pow, ^, x, Val(2)))
+    @test pow_bc.broadcast.args[1] isa RK._CellSingletonRef{typeof(^)}
+    @test pow_bc.broadcast.args[3] isa RK._CellSingletonRef{Val{2}}
+
+    # Throwing, impure, global-reading, mutable-Ref, type-unstable, or abstract-array
+    # broadcasts keep eager materialization.
+    xp = [0.2, 0.8, 1.5, 2.0]
+    for bc in (
+        Base.broadcasted(log, xp),
+        Base.broadcasted(sqrt, xp),
+        Base.broadcasted(log1p, xp),
+        Base.broadcasted(sin, xp),
+        Base.broadcasted(^, xp, 0.5),
+        Base.broadcasted(Int, [1.0, 2.0]),
+        Base.broadcasted(+, x, Base.broadcasted(div, k_int, Int[1, 1, 1, 1])),
+        Base.broadcasted(RK._rk_log_of, RK._RwFn(sin), xp),
+        Base.broadcasted(RK._rk_log1p_neg_of, RK._RwFn(exp), [-0.5, -0.2]),
+        Base.broadcasted(cell_effect_throw, xp),
+        Base.broadcasted(cell_effect_global, x),
+        Base.broadcasted(cell_effect_mutate, x),
+        Base.broadcasted(cell_effect_unstable, x),
+        Base.broadcasted(+, x, Ref(2.0)),
+        Base.broadcasted(+, x, Union{Float64,Int}[1.0, 2, 3.0, 4]),
+    )
+        @test !RK._cell_broadcast_composable(bc)
+        mat = RK._cell_array_broadcast(bc)
+        @test !(mat isa RK._CellArray)
+        @test mat == Base.materialize(bc)
+    end
+
+    # `hcat` over BitArrays produces a BitMatrix, not Matrix{Bool}, so it must not
+    # claim Matrix{Bool} via _CellHcat; mixed float/BitVector hcat still composes.
+    @test RK._cell_array_hcat(m_bit, m_bit) isa BitMatrix
+    @test RK._cell_array_hcat(m_bit, x) isa RK._CellHcat{Float64}
+
+    # World-age invalidation: a proof from an older world must not leak past redefinition.
+    world_bc = Base.broadcasted(cell_world_outer, x)
+    @test Base.invoke_in_world(BEFORE_CELL_EFFECT_WORLD, RK._cell_broadcast_composable, world_bc)
+    @test !RK._cell_broadcast_composable(world_bc)
+
+    # End-to-end kernels: primal + Enzyme Reverse parity, type stability, and 0 B/row.
+    a, phi = 0.3, 0.4
+    _effect_call_bytes(f::F, args::Vararg{Any,N}) where {F,N} = (f(args...); @allocated f(args...))
+    function _check_kernel_3(spec, ref_fn)
+        k = prepare(spec; type_stability=:error)
+        @test occursin("_cell_array_broadcast", string(code_expr(k)))
+        bytes = Tuple{Int,Int}[]
+        for n in (8, 80)
+            y = [0.35 + 0.6 * sin(i) for i in 1:n]
+            @test k(y, a, phi) ≈ ref_fn(y, a, phi) rtol=1e-12
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), y, a, phi; active=(:a, :phi))
+            g = ad_gradient(ad, y, a, phi)
+            h = 1e-6
+            ga = (ref_fn(y, a + h, phi) - ref_fn(y, a - h, phi)) / (2h)
+            gphi = (ref_fn(y, a, phi + h) - ref_fn(y, a, phi - h)) / (2h)
+            @test isapprox(g[1], ga; rtol=1e-5, atol=1e-7)
+            @test isapprox(g[2], gphi; rtol=1e-5, atol=1e-7)
+            push!(bytes, (_effect_call_bytes(k, y, a, phi),
+                          _effect_call_bytes(ad_gradient, ad, y, a, phi)))
+        end
+        @test bytes[1] == bytes[2]
+        @test bytes[2][1] == 0
+    end
+
+    _check_kernel_3(effect_pow2, (y, a, phi) -> sum(y .* phi .- (y .- a) .^ 2))
+    _check_kernel_3(effect_divexp, (y, a, phi) -> sum(y .* phi .- (y .- a) ./ exp(phi)))
+    _check_kernel_3(effect_inv, (y, a, phi) -> sum(y .* phi .- inv.(y .- a)))
+    _check_kernel_3(effect_minmax, (y, a, phi) -> sum(y .* phi .- max.(min.(y .- a, 0.5), -0.5)))
+    _check_kernel_3(effect_tanh, (y, a, phi) -> sum(y .* phi .- tanh.(y .- a)))
+    _check_kernel_3(effect_user, (y, a, phi) -> sum(y .* phi .- cell_effect_total.(y .- a)))
+    _check_kernel_3(effect_expm1, (y, a, phi) -> sum(y .* phi .- (exp.(y .- a) .- 1)))
+    _check_kernel_3(effect_invexp, (y, a, phi) -> sum(y .* phi .- (1 ./ exp.(y .- a))))
+    _check_kernel_3(effect_sqrtexp, (y, a, phi) -> sum(y .* phi .- sqrt.(exp.(y .- a))))
+    _check_kernel_3(effect_ifelse, (y, a, phi) -> sum(y .* phi .- ifelse.(y .> a, y .- a, 0.0)))
+
+    for (spec, extra_fn, ref_fn) in (
+        (effect_intvec, n -> [mod(i, 4) for i in 1:n], (y, ex, a, phi) -> sum(y .* phi .- (y .- a .* ex) .^ 2)),
+        (effect_bitvec, n -> BitVector([isodd(i) for i in 1:n]), (y, ex, a, phi) -> sum(y .* phi .- ex .* (y .- a))),
+        (effect_boolvec, n -> Bool[isodd(i) for i in 1:n], (y, ex, a, phi) -> sum(y .* phi .- ex .* (y .- a))),
+        (effect_float_conv, n -> [mod(i, 4) for i in 1:n], (y, ex, a, phi) -> sum(y .* phi .- (Float64.(ex) .* a .+ y))),
+    )
+        k = prepare(spec; type_stability=:error)
+        @test occursin("_cell_array_broadcast", string(code_expr(k)))
+        bytes = Tuple{Int,Int}[]
+        for n in (8, 80)
+            y = [0.35 + 0.6 * sin(i) for i in 1:n]
+            ex = extra_fn(n)
+            @test k(y, ex, a, phi) ≈ ref_fn(y, ex, a, phi) rtol=1e-12
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), y, ex, a, phi; active=(:a, :phi))
+            g = ad_gradient(ad, y, ex, a, phi)
+            h = 1e-6
+            ga = (ref_fn(y, ex, a + h, phi) - ref_fn(y, ex, a - h, phi)) / (2h)
+            gphi = (ref_fn(y, ex, a, phi + h) - ref_fn(y, ex, a, phi - h)) / (2h)
+            @test isapprox(g[1], ga; rtol=1e-5, atol=1e-7)
+            @test isapprox(g[2], gphi; rtol=1e-5, atol=1e-7)
+            push!(bytes, (_effect_call_bytes(k, y, ex, a, phi),
+                          _effect_call_bytes(ad_gradient, ad, y, ex, a, phi)))
+        end
+        @test bytes[1] == bytes[2]
+        @test bytes[2][1] == 0
+    end
+
+    # Throwing broadcasts retain their original exception before plate shape errors.
+    k_throw = prepare(effect_throw_eager)
+    @test_throws ErrorException k_throw([-1.0], Float64[])
+    k_sqrt = prepare(effect_sqrt_eager)
+    @test_throws DomainError k_sqrt([-1.0], Float64[])
+end
 end
