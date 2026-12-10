@@ -17,20 +17,35 @@ function _cpp_portable_type(T, owned)
         (_cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
     if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
         kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
-        return "rk_cpp::$kind<$(_cpp_type(eltype(T)))>"
+        return "rk_cpp::$kind<$(_cpp_portable_type(eltype(T), false))>"
     end
     _cpp_type(T)
 end
 _cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
     _cpp_portable_type(T, owned) : _cpp_backend_type(ctx, T)
-# A complex element is two floating-point numbers that need no construction
-# or destruction, so call storage holds it as it holds a real one.
+# Elements have one representation regardless of which iteration produced
+# them. Nested array handles are read-only views of call storage; records
+# preserve this recursively. The runtime constructs elements in place.
+_cpp_element_needs_alias(T) = T <: AbstractUnitRange ? false :
+    T <: AbstractArray || _cpp_is_qr_q(T) ||
+    (_cpp_is_record(T) && any(_cpp_element_needs_alias, _cpp_record_types(T)))
 function _cpp_array_element(ctx, T)
     _cpp_is_complex(T) && return _cpp_type(_cpp_complex_type!(ctx, T))
-    _cpp_is_portable(ctx) && !(T <: Union{AbstractFloat,Integer,Bool}) &&
-        _cpp_error(ctx, "portable owned arrays currently require scalar numerical elements; ",
-                   T, " needs explicit object construction and destruction")
-    _cpp_type(T)
+    if !_cpp_is_portable(ctx)
+        # std::vector copies its elements: storing an array would sever the
+        # alias Julia keeps (e.g. ys = [y]; y[1] = 2; ys[1][1]).
+        _cpp_element_needs_alias(T) && _cpp_error(ctx, "nested arrays require reference-preserving portable storage")
+        return _cpp_type(T)
+    end
+    if _cpp_is_record(T)
+        foreach(S -> _cpp_array_element(ctx, S), _cpp_record_types(T))
+    elseif T <: Union{AbstractVector,AbstractMatrix}
+        T <: AbstractMatrix && push!(ctx.features, :matrix)
+        _cpp_array_element(ctx, eltype(T))
+    elseif !(T <: Union{AbstractFloat,Integer,Bool})
+        _cpp_error(ctx, "array element representation for ", T, " is not translated yet")
+    end
+    _cpp_portable_type(T, false)
 end
 
 function _cpp_wrap(ctx, lines, T; owned = true)
@@ -60,6 +75,7 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <tuple>
 #include <type_traits>
 #include <initializer_list>
+#include <new>
 // A caller's workspace (`rk_cpp_workspace` in the C ABI): the blocks the calls
 // given it have freed, kept for its next calls in one list per power-of-two
 // size class, so a repeated call takes its arrays from these lists instead of
@@ -162,19 +178,35 @@ inline bool rule_borrowable(const context& ctx, const void* p) {
   }
   return true;
 }
-// Whether a value holds the call storage that starts at `p`: an array or
-// matrix handle, or a view of one, by its data pointer (every handle points at
-// its storage's start), a tuple by any field; anything else holds none.
-template<class T> bool holds(const T& value, const void* p);
-template<class T> auto holds_storage(const T& a, const void* p, int)
+// Whether a value reaches the allocation at `p`: an array or matrix handle,
+// an interior view, a nested array's elements, or a record's fields.
+template<class T> struct array;
+template<class T> struct view;
+template<class T> struct matrix;
+template<class T> struct matrix_view;
+template<class T> struct has_storage : std::false_type {};
+template<class T> struct has_storage<array<T>> : std::true_type {};
+template<class T> struct has_storage<view<T>> : std::true_type {};
+template<class T> struct has_storage<matrix<T>> : std::true_type {};
+template<class T> struct has_storage<matrix_view<T>> : std::true_type {};
+template<class... T> struct has_storage<std::tuple<T...>>
+    : std::integral_constant<bool, (has_storage<T>::value || ...)> {};
+template<class T> bool holds(const T& value, const void* p, size_t bytes);
+template<class T> auto holds_storage(const T& a, const void* p, size_t bytes, int)
     -> decltype(static_cast<const void*>(a.data), bool()) {
-  return static_cast<const void*>(a.data) == p;
+  const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(a.data);
+  const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(p);
+  if (address >= base && address - base < bytes) return true;
+  using element = typename std::remove_cv<typename std::remove_reference<decltype(*a.data)>::type>::type;
+  if constexpr (has_storage<element>::value)
+    for (const auto& value : a) if (holds(value, p, bytes)) return true;
+  return false;
 }
-template<class... T> bool holds_storage(const std::tuple<T...>& t, const void* p, int) {
-  return std::apply([p](const auto&... x) { return (holds(x, p) || ...); }, t);
+template<class... T> bool holds_storage(const std::tuple<T...>& t, const void* p, size_t bytes, int) {
+  return std::apply([p, bytes](const auto&... x) { return (holds(x, p, bytes) || ...); }, t);
 }
-template<class T> bool holds_storage(const T&, const void*, long) { return false; }
-template<class T> bool holds(const T& value, const void* p) { return holds_storage(value, p, 0); }
+template<class T> bool holds_storage(const T&, const void*, size_t, long) { return false; }
+template<class T> bool holds(const T& value, const void* p, size_t bytes) { return holds_storage(value, p, bytes, 0); }
 // Frees what the call allocated after `mark` (the newest owners), except the
 // storage one of `roots` holds: a loop iteration's temporaries, while the
 // locals the loop carries keep their values. Owners stay in allocation order.
@@ -182,7 +214,7 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
   owner** link = &ctx.first;
   while (*link != mark) {
     owner* current = *link;
-    if ((holds(roots, owner_data(current)) || ...)) { link = &current->next; continue; }
+    if ((holds(roots, owner_data(current), current->bytes) || ...)) { link = &current->next; continue; }
     *link = current->next;
     workspace_give(current, ctx.ws);
   }
@@ -252,7 +284,7 @@ RK_CPP_ALWAYS_INLINE int64_t get(context& ctx, const range& a, int64_t i) {
   if (i < 1 || i > n) { ctx.error = 3; return 0; }
   return a.first + (i - 1);
 }
-template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const array<T>& a, int64_t i, T value) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const array<T>& a, int64_t i, U value) {
   if (ctx.error) return;
   if (i < 1 || i > a.n) { ctx.error = 3; return; }
   a.data[i-1] = value;
@@ -309,11 +341,13 @@ template<class A> RK_CPP_ALWAYS_INLINE auto bounded_get(context& ctx, const A& a
   if (ctx.error) return {};
   return a.data[i-1];
 }
-template<class T> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx, const array<T>& a, int64_t i, T value, bool proved) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx, const array<T>& a, int64_t i, U value, bool proved) {
   if (!proved) { store(ctx, a, i, value); return; }
   if (!ctx.error) a.data[i-1] = value;
 }
 template<class T> array<T> filled(context& ctx, int64_t n, T value) {
+  static_assert(std::is_trivially_destructible<T>::value, "call storage requires trivial destruction");
+  static_assert(alignof(T) <= alignof(std::max_align_t), "call storage element alignment");
   if (ctx.error) return {nullptr, 0};
   if (n < 0 || static_cast<uint64_t>(n) > SIZE_MAX / sizeof(T)) {
     ctx.error = 2; return {nullptr, 0};
@@ -326,7 +360,7 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   owner* slot = reinterpret_cast<owner*>(block);
   T* data = reinterpret_cast<T*>(block + owner_header);
   slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
-  for (int64_t i = 0; i < n; ++i) data[i] = value;
+  for (int64_t i = 0; i < n; ++i) ::new (static_cast<void*>(data + i)) T(value);
   return {data, n};
 }
 template<class T> array<T> array_values(context& ctx, std::initializer_list<T> values) {

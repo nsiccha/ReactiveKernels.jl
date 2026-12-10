@@ -143,8 +143,20 @@ function _cpp_vec(ctx, args)
     a isa _CppRowVector && return a.vector
     value = _cpp_value(ctx, a)
     _cpp_is_vector(value) && return value
+    if _cpp_is_portable(ctx) && value.T <: Matrix
+        push!(ctx.features, :matrix)
+        value = _cpp_matrix_operand!(ctx, value)
+        E = eltype(value.T)
+        type = _cpp_array_element(ctx, E)
+        # Dense matrices and vectors have the same column-major storage.
+        # Keep the parent's write permission, but never claim this alias is
+        # fresh storage that a later copy may take over.
+        kind = value.owned ? "array" : "view"
+        code = "rk_cpp::$kind<$type>{$(value.code).data, rk_cpp::length($(value.code))}"
+        return _CppValue(code, Vector{E}, value.owned)
+    end
     _cpp_error(ctx, "vec of a ", value.T,
-               " is not translated yet; a vector's or a transposed vector's is")
+               " is not translated yet; vectors, transposed vectors and portable dense matrices are")
 end
 
 # Base arithmetic with an array operand, with Julia's semantics: products of a

@@ -7,18 +7,27 @@ function _cpp_matrix_operand!(ctx, array)
     _CppValue(name, array.T, array.owned)
 end
 # `a[i, j]` and the linear `a[k]`, with `end` the extent of its own position.
+_cpp_array_extent(array, d) = d > ndims(array.T) ? "int64_t(1)" :
+    array.T <: AbstractVector ? "rk_cpp::length($(array.code))" :
+    "rk_cpp::size($(array.code), int64_t($d))"
 function _cpp_matrix_indices(ctx, array, indices)
-    length(indices) in (1, 2) || _cpp_error(ctx,
-        "a matrix is indexed by a row and a column, or by one linear index")
+    isempty(indices) && _cpp_error(ctx, "an array access needs an index")
     array = _cpp_matrix_operand!(ctx, array)
     values = Any[]
     for (d, index) in enumerate(indices)
         child = _cpp_subcontext(ctx)
+        child.locals[:begin] = _cpp_literal(ctx, Int64(1))
         child.locals[:end] = length(indices) == 1 ?
             _CppValue("rk_cpp::length($(array.code))", Int64) :
-            _CppValue("rk_cpp::size($(array.code), int64_t($d))", Int64)
-        push!(values, _cpp_expr(child, index))
+            _CppValue(_cpp_array_extent(array, d), Int64)
+        value = _cpp_expr(child, index)
         append!(ctx.lines, child.lines)
+        if value isa _CppValue
+            name = _cpp_name!(ctx, :array_index)
+            _cpp_line!(ctx, "auto $name = $(value.code);")
+            value = _CppValue(name, value.T, value.owned, value.literal)
+        end
+        push!(values, value)
     end
     array, values
 end
@@ -27,14 +36,21 @@ function _cpp_matrix_ref(ctx, array, indices)
     _cpp_matrix_at(ctx, array, values)
 end
 function _cpp_matrix_at(ctx, array, indices)
-    length(indices) in (1, 2) || _cpp_error(ctx,
-        "a matrix is indexed by a row and a column, or by one linear index")
+    isempty(indices) && _cpp_error(ctx, "an array access needs an index")
     any(_cpp_is_slice_index, indices) && return _cpp_slice(ctx, array, indices)
+    indices = _cpp_scalar_indices(ctx, array, indices)
+    _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
+              eltype(array.T))
+end
+function _cpp_scalar_indices(ctx, array, indices)
     all(index -> index isa _CppValue && index.T <: Integer && index.T !== Bool, indices) ||
         _cpp_error(ctx, "a matrix is indexed by integers, unit ranges or colons; ",
                    "indexing by ", Any[_cpp_operand_type(index) for index in indices], " is not translated yet")
-    _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
-              eltype(array.T))
+    rank = ndims(array.T)
+    for index in indices[rank+1:end]
+        _cpp_guard!(ctx, "($(index.code)) != 1", 3, "std::out_of_range(\"RK trailing index\")")
+    end
+    indices[1:min(rank, end)]
 end
 
 # A slice index: a colon or a unit range, which keeps its axis in the result.
@@ -53,14 +69,14 @@ function _cpp_slice(ctx, array, indices)
     E = eltype(array.T)
     E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a slice of a ", array.T, " is not translated yet; ",
         "slices of numerical vectors and matrices are")
-    _cpp_array_element(ctx, E)
+    type = _cpp_array_element(ctx, E)
     array = _cpp_matrix_operand!(ctx, array)
     linear = length(indices) == 1
     firsts, lasts, kept, checks = String[], String[], Int[], String[]
     for (d, index) in enumerate(indices)
         extent = _cpp_name!(ctx, :slice_extent)
-        _cpp_line!(ctx, "const int64_t $extent = " * (linear ? "rk_cpp::length($(array.code))" :
-                        "rk_cpp::size($(array.code), int64_t($d))") * ";")
+        size = linear ? "rk_cpp::length($(array.code))" : _cpp_array_extent(array, d)
+        _cpp_line!(ctx, "const int64_t $extent = $size;")
         if index === Colon()
             push!(firsts, "int64_t(1)"); push!(lasts, extent); push!(kept, d)
         elseif _cpp_is_slice_index(index)
@@ -76,6 +92,7 @@ function _cpp_slice(ctx, array, indices)
             push!(firsts, i); push!(lasts, i)
         end
     end
+    length(kept) <= 2 || _cpp_error(ctx, "array slices with rank greater than two are not translated yet")
     isempty(checks) || _cpp_guard!(ctx, join(checks, " || "), 3, "std::out_of_range(\"RK slice index\")")
     child = _cpp_subcontext(ctx)
     counts = String[]
@@ -87,7 +104,6 @@ function _cpp_slice(ctx, array, indices)
     out = _cpp_name!(ctx, :slice)
     matrix = length(kept) == 2
     (matrix || array.T <: AbstractMatrix) && push!(ctx.features, :matrix)
-    type = _cpp_type(E)
     _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
                "<$type>(" * join(counts, ", ") * ", $type{});")
     positions = String[]
@@ -98,7 +114,7 @@ function _cpp_slice(ctx, array, indices)
         pushfirst!(positions, position)
         source[d] = "$(firsts[d]) + ($position - 1)"
     end
-    read = "rk_cpp::at($(array.code), " * join(source, ", ") * ")"
+    read = "rk_cpp::at($(array.code), " * join(source[1:min(ndims(array.T), end)], ", ") * ")"
     E === Bool && (read = "static_cast<bool>($read)")
     _cpp_store!(child, out, join(positions, ", "), read)
     foreach(_ -> _cpp_line!(child, "}"), kept)
@@ -212,6 +228,42 @@ function _cpp_call(ctx, ::_GatheredRowSum{First,Flatten}, args) where {First,Fla
     _cpp_line!(child, "return $out;")
     S = matrix ? Matrix{E} : Vector{E}
     _CppValue(_cpp_wrap(ctx, child.lines, S), S, true)
+end
+
+# Stack a vector of equally sized vectors. The inserted dimension is runtime
+# data; both supported choices have a matrix result. An empty outer collection
+# has no element axes to stack, just as in Julia; empty inner vectors are valid.
+function _cpp_stack(ctx, args, kw)
+    length(args) == 1 && (isempty(kw) || length(kw) == 1 && first(only(kw)) === :dims) ||
+        _cpp_error(ctx, "stack expects one collection and an optional dims keyword")
+    a = _cpp_value(ctx, only(args))
+    a.T <: AbstractVector && eltype(a.T) <: AbstractVector ||
+        _cpp_error(ctx, "stack of ", a.T, " is not translated yet; expected a vector of vectors")
+    d = isempty(kw) || last(only(kw)) === Colon() ? _cpp_literal(ctx, Int64(2)) : last(only(kw))
+    d isa _CppValue && d.T <: Integer && d.T !== Bool ||
+        _cpp_error(ctx, "stack dims must be an integer or colon")
+    E = eltype(eltype(a.T))
+    type = _cpp_array_element(ctx, E)
+    push!(ctx.features, :matrix)
+    child = _cpp_subcontext(ctx)
+    input, dim, n, width, row, i, j, out = (_cpp_name!(ctx, s) for s in
+        (:stack_input, :stack_dim, :stack_count, :stack_width, :stack_row, :stack_index, :stack_element, :stack_output))
+    _cpp_line!(child, "const auto& $input = $(a.code);")
+    _cpp_line!(child, "const int64_t $dim = $(d.code);")
+    _cpp_guard!(child, "$dim != 1 && $dim != 2", 1, "std::invalid_argument(\"RK stack dimension\")")
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($input);")
+    _cpp_guard!(child, "$n == 0", 1, "std::invalid_argument(\"RK stack of empty collection\")")
+    _cpp_line!(child, "const int64_t $width = rk_cpp::length(rk_cpp::at($input, int64_t(1)));")
+    _cpp_line!(child, "auto $out = rk_cpp::filled_matrix<$type>($dim == 1 ? $n : $width, $dim == 1 ? $width : $n, $type{});")
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    _cpp_line!(child, "const auto& $row = rk_cpp::at($input, $i);")
+    _cpp_guard!(child, "rk_cpp::length($row) != $width", 1, "std::invalid_argument(\"RK stack element sizes differ\")")
+    _cpp_line!(child, "for (int64_t $j = 1; $j <= $width; ++$j) {")
+    _cpp_store!(child, out, "$dim == 1 ? $i : $j, $dim == 1 ? $j : $i", "rk_cpp::at($row, $j)")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    _CppValue(_cpp_wrap(ctx, child.lines, Matrix{E}), Matrix{E}, true)
 end
 
 # `vcat(a, b, …)` of numerical scalars and vectors (unit ranges included), the
@@ -343,6 +395,7 @@ function _cpp_view(ctx, args)
         "a view by a ", range.T, " index is not translated yet; a unit range `a:b` ",
         "or a vector of integer positions is")
     E = eltype(array.T)
+    type = _cpp_array_element(ctx, E)
     parent, r, n = _cpp_name!(ctx, :view_parent), _cpp_name!(ctx, :view_range), _cpp_name!(ctx, :view_length)
     _cpp_line!(ctx, "auto&& $parent = $(array.code);")
     _cpp_line!(ctx, "const rk_cpp::range $r = $(range.code);")
@@ -350,8 +403,8 @@ function _cpp_view(ctx, args)
     _cpp_guard!(ctx, "$n > 0 && ($r.first < 1 || $r.last > rk_cpp::length($parent))", 3,
                 "std::out_of_range(\"RK view index\")")
     start = "rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1)"
-    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$(_cpp_type(E))>{$start, $n}" :
-        "std::vector<$(_cpp_type(E))>($start, $start + $n)"
+    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
+        "std::vector<$type>($start, $start + $n)"
     _CppValue(code, Vector{E}, false)
 end
 
@@ -497,12 +550,12 @@ template<class T> matrix<T> copy(context& ctx, const matrix_view<T>& a) {
 template<class T> matrix<T> copy(context& ctx, const matrix<T>& a) {
   return copy(ctx, matrix_view<T>{a});
 }
-template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, T value) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, U value) {
   if (ctx.error) return;
   if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return; }
   a.data[i - 1] = value;
 }
-template<class T> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, int64_t j, T value) {
+template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, int64_t j, U value) {
   if (ctx.error) return;
   if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return; }
   a.data[(j - 1) * a.rows + i - 1] = value;

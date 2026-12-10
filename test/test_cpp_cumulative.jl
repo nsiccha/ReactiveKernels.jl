@@ -1,0 +1,119 @@
+module CppCumulativeTests
+
+using ReactiveKernels, Test, Libdl, Enzyme
+using ReactiveKernels: cpp_source
+
+const TYPES = (Float32, Float64, Int32, Int64, UInt32, UInt64, Bool)
+for T in TYPES
+    name = Symbol(:cumulative_, T)
+    @eval @kernel $name(q::Vector{$T}, d::Int64) = begin
+        result = cumsum(q; dims=d)
+    end
+    R = Base.promote_op(Base.add_sum, T, T)
+    @eval function call_prefix(fn, q::Vector{$T}, d)
+        out, count = Vector{$R}(undef, length(q)), Ref(Int64(-1))
+        status = ccall(fn, Cint,
+            (Ptr{$T}, Int64, Int64, Ptr{$R}, Int64, Ref{Int64}),
+            q, length(q), d, out, length(out), count)
+        status, out, count[]
+    end
+end
+
+@kernel cumulative_default(q::Vector{Float64}) = begin
+    result = cumsum(q)
+end
+@kernel cumulative_loss(q::Vector{Float64}, d::Int64) = begin
+    result = d == 0 ? 0.0 : begin
+        prefix = cumsum(q; dims=d)
+        sum(i * prefix[i] for i in 1:length(prefix); init=0.0)
+    end
+end
+
+@testset "C++ cumulative sums match Julia accumulation" begin
+    sources = [cpp_source(getfield(@__MODULE__, Symbol(:cumulative_, T));
+        want=:result, name=Symbol(:cumulative_, T), runtime=:portable) for T in TYPES]
+    push!(sources, cpp_source(cumulative_default; want=:result,
+        name=:cumulative_default, runtime=:portable))
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "compiled checks need a C++17 compiler"
+        return
+    end
+    mktempdir() do dir
+        file, library = joinpath(dir, "prefix.cpp"), joinpath(dir, "prefix." * Libdl.dlext)
+        write(file, join(sources, "\n"))
+        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -Wall -Werror $file -o $library`)
+        handle = Libdl.dlopen(library)
+        try
+            for T in TYPES
+                fn = Libdl.dlsym(handle, Symbol(:cumulative_, T))
+                # Cancellation distinguishes Julia's pairwise prefixes from
+                # a serial sum, including immediately around its split size.
+                pattern = T <: AbstractFloat ? T[1e16, -1e16, 1, -2, 0.5] :
+                    T === Bool ? Bool[true, false, true] : T[typemax(T), 1, 0, 3]
+                for n in (0, 1, 3, 127, 128, 129, 257, 513), d in (1, 2, 4)
+                    q = [pattern[mod1(i, length(pattern))] for i in 1:n]
+                    before = copy(q)
+                    status, out, count = call_prefix(fn, q, d)
+                    @test status == 0
+                    @test count == n
+                    @test isequal(out, cumsum(q; dims=d))
+                    @test q == before
+                end
+                @test first(call_prefix(fn, T[], 0)) == 1
+                @test first(call_prefix(fn, pattern, -1)) == 1
+            end
+            q = [1e16, -1e16, 1.0]
+            out, count = similar(q), Ref(Int64(-1))
+            @test ccall(Libdl.dlsym(handle, :cumulative_default), Cint,
+                (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
+                q, length(q), out, length(out), count) == 0
+            @test count[] == length(q)
+            @test isequal(out, cumsum(q))
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
+@testset "Ordinary native and static Enzyme through cumulative sums" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang, opt = Sys.which("clang++-21"), Sys.which("opt-21")
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+        return
+    end
+    source = cpp_source(cumulative_loss; want=:result, name=:cumulative_loss,
+        runtime=:portable, gradient=:q)
+    mktempdir() do dir
+        file, ll, ell, bc, library = (joinpath(dir, "prefix" * ext) for ext in
+            (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
+        write(file, source)
+        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
+        run(`$opt -passes=default\<O2\> $ell -o $bc`)
+        run(`$clang -shared -fPIC $bc -o $library`)
+        handle = Libdl.dlopen(library)
+        try
+            native = prepare(cumulative_loss; want=:result)
+            fn = Libdl.dlsym(handle, :cumulative_loss_gradient)
+            for n in (0, 1, 128, 129, 257, 513), d in (0, 1, 2)
+                q = sin.(Float64.(1:n)) ./ 10
+                before, native_dq = copy(q), zero(q)
+                Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active,
+                    Enzyme.Duplicated(q, native_dq), Enzyme.Const(d))
+                value, dq = Ref(NaN), fill(NaN, n)
+                @test ccall(fn, Cint,
+                    (Ptr{Float64}, Int64, Int64, Ref{Float64}, Ptr{Float64}),
+                    q, n, d, value, dq) == 0
+                @test value[] ≈ native(q, d) atol=1e-12
+                @test dq ≈ native_dq atol=1e-12
+                @test q == before
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
+end # module

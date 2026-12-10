@@ -62,17 +62,19 @@ function _cpp_materialize(ctx, broadcast::_CppBroadcast)
         return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
     end
     T = value.T
-    _cpp_array_element(ctx, T)
+    type = _cpp_array_element(ctx, T)
     _cpp_line!(child, "int64_t $n = 1;")
     for array in arrays
         _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, rk_cpp::length($(array.code)));")
     end
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
-    mark = _cpp_loop_mark!(child, cell.lines, value.code)
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    mark = _cpp_loop_mark!(child, cell.lines, value.code)
     append!(child.lines, cell.lines)
-    _cpp_store!(child, out, i, value.code)
-    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+    held = _cpp_name!(ctx, :broadcast_value)
+    _cpp_line!(child, "auto $held = $(value.code);")
+    _cpp_store!(child, out, i, held)
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -120,14 +122,15 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     step = _cpp_plan_call(child, op.kernel.plan, step_args)
     step.T <: Tuple && fieldcount(step.T) == 2 || _cpp_error(ctx, "scan step must return (carry, output)")
     C, T = fieldtypes(step.T)
-    _cpp_array_element(ctx, T)
+    type = _cpp_array_element(ctx, T)
+    _cpp_has_array(T) && _cpp_error(ctx, "array-valued scan outputs are not translated yet")
     C == args[1].T || _cpp_error(ctx, "a scan whose first step changes the carry type is not translated yet")
     if H
         HT = args[end].T <: AbstractVector ? eltype(args[end].T) : args[end].T
         T == HT || _cpp_error(ctx, "scan output differs from history storage element type")
     else
         I && T != args[1].T && _cpp_error(ctx, "included scan seed differs from output type")
-        _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>(rk_cpp::checked_size_add($n, $offset), $(_cpp_type(T)){});")
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$type>(rk_cpp::checked_size_add($n, $offset), $type{});")
         I && _cpp_store!(child, out, "1", args[1].code)
     end
     value = _cpp_name!(ctx, :step)
@@ -162,7 +165,7 @@ end
 
 function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
-    any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
+    any(j -> !(j in A) && args[j] isa _CppValue && args[j].T <: AbstractMatrix, eachindex(args)) && _cpp_error(ctx,
         "a matrix operand of a plate is not translated yet")
     # A tuple is an axis of the plate, as in Julia's broadcast: its cells
     # read its elements in order, and the output is a fresh vector.
@@ -181,12 +184,16 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
         for j in eachindex(args)]
     cell = _cpp_plan_call(child, op.kernel.plan, cell_args)
     T = cell.T
-    _cpp_array_element(ctx, T)
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$(_cpp_type(T))>($n, $(_cpp_type(T)){});")
-    mark = _cpp_loop_mark!(child, cell.code)
+    type = _cpp_array_element(ctx, T)
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
     _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
-    _cpp_store!(child, out, i, cell.code)
-    mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+    # Older outputs precede this iteration's mark. Keeping only this cell's
+    # roots avoids scanning all previous cells on every iteration.
+    mark = _cpp_loop_mark!(child, cell.code)
+    value = _cpp_name!(ctx, :plate_value)
+    _cpp_line!(child, "auto $value = $(cell.code);")
+    _cpp_store!(child, out, i, value)
+    mark === nothing || push!(child.lines, _cpp_loop_release(mark, [value]))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
@@ -297,8 +304,6 @@ function _cpp_comprehension(ctx, generator, T)
         value = _cpp_value(body, _cpp_call(body, T, Any[value]))
     end
     E = value.T
-    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a comprehension of ", E, " elements is not translated yet; ",
-        "one of numerical scalars is")
     type = _cpp_array_element(ctx, E)
     matrix = length(sequences) == 2 || first(sequences).T <: AbstractMatrix
     matrix && push!(ctx.features, :matrix)
@@ -310,24 +315,26 @@ function _cpp_comprehension(ctx, generator, T)
     _cpp_line!(child, "auto $out = rk_cpp::" * (matrix ? "filled_matrix" : "filled") *
                "<$type>(" * join(dims, ", ") * ", $type{});")
     positions = String[_cpp_name!(ctx, :comprehension_position) for _ in sequences]
-    # The outermost loop is the last iterator's; its mark frees each
-    # iteration's temporaries, the inner loop's mark those of its own.
+    # All sequences are held before the loops. A mark at the innermost cell
+    # frees its temporaries while keeping the result stored in the output.
     marks = Any[]
     for k in reverse(eachindex(sequences))
         sequence, element, position = sequences[k], elements[k], positions[k]
         S = eltype(sequence.T)
         iterator_type = S <: Union{AbstractFloat,Integer,Bool} ? _cpp_type(S) : "auto&"
         _cpp_line!(child, "int64_t $position = 0;")
-        push!(marks, _cpp_loop_mark!(child, body.lines, value.code))
         # Every sequence is evaluated before the first element is bound.
         element_declaration = _cpp_range_element(iterator_type, element, iterators[k].args[1], generator.args[1])
         _cpp_line!(child, "for ($element_declaration : $(sequence.code)) {")
         _cpp_line!(child, "++$position;")
+        push!(marks, k == 1 ? _cpp_loop_mark!(child, body.lines, value.code) : nothing)
     end
     append!(child.lines, body.lines)
-    _cpp_store!(child, out, length(sequences) == 2 ? join(positions, ", ") : only(positions), value.code)
+    held = _cpp_name!(ctx, :comprehension_value)
+    _cpp_line!(child, "auto $held = $(value.code);")
+    _cpp_store!(child, out, length(sequences) == 2 ? join(positions, ", ") : only(positions), held)
     for mark in reverse(marks)
-        mark === nothing || push!(child.lines, _cpp_loop_release(mark))
+        mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
         _cpp_line!(child, "}")
     end
     _cpp_line!(child, "return $out;")
