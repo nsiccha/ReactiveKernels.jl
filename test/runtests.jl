@@ -39,6 +39,7 @@ const _MATRIX_CORE_TESTS = (
     "test_lower_with_ops.jl",
     "test_declared_output_types.jl",
     "test_declared_type_semantics.jl",
+    "test_endpoint_port_types.jl",
     "test_declared_plate_clone_semantics.jl",
     "test_declared_plate_clone_ad.jl",
     "test_zero_axis_plate.jl",

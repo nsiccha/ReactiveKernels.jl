@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.641
+
+- Endpoint calls sharing a caller port now reconcile overlapping argument
+  types by their intersection. In particular, conditional Poisson/NB2
+  log densities accept the shared `Real`/`Int` observation contract,
+  including explicit integer inputs and plate cells. Disjoint endpoint
+  argument types still fail at authoring; selected-call checks and lazy
+  evaluation are preserved.
+
 ## 0.1.640
 
 - `cpp_source` translates `LogExpFunctions.logistic`, `logit` and `logsubexp`
