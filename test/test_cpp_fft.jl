@@ -416,11 +416,11 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 exported || print(read(log, String))
                 @test exported && isfile(joinpath(out, "kernel.c"))
                 exported && @test !occursin("x86_fp80", read(joinpath(out, "optimized.ll"), String))
-                # The C does not compile yet: llvm-cbe writes a getelementptr
-                # over a vector of pointers, which -O2 makes in pocketfft's
-                # radix passes, as a cast of the whole vector (todo 0aiokqj).
-                exported && @test_broken success(pipeline(`$cc -std=gnu17 -fsyntax-only $(joinpath(out, "kernel.c"))`;
-                                                          stdout = devnull, stderr = devnull))
+                # The C compiles: -O2 makes getelementptrs over vectors of
+                # pointers in pocketfft's radix passes, which llvm-cbe writes
+                # lane by lane with benchmark/cpp_export/llvm-cbe-vector-gep.patch.
+                exported && @test success(pipeline(`$cc -std=gnu17 -fsyntax-only $(joinpath(out, "kernel.c"))`;
+                                                   stdout = devnull, stderr = devnull))
             end
         end
     end
