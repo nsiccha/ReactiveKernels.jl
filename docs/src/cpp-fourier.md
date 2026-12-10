@@ -146,7 +146,7 @@ dimensions argument. `brfft` and `irfft` also take the real output length.
 The generic Enzyme adapter runs the graph's forward or reverse cut; it does
 not differentiate FFTA's FFT plan. Transform lengths stay runtime values,
 and the selected native FFT backend still computes the primal and adjoint.
-Other array types, element types and explicit dimensions keep ordinary
+Other array types, element types, explicit dimensions and keyword calls keep ordinary
 AbstractFFTs dispatch, as do calls outside kernel/traceable lowering.
 JAX keeps `jnp.fft`'s derivatives. The native comparison with ordinary
 Enzyme through FFTA is reproducible with `benchmark/native_fft/run.jl`.
