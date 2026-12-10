@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.645
+
+- JAX source batches independent copies from a dense matrix row or column
+  into a fresh vector, including a temporary allocated inside an outer
+  loop and consumed after the copy. Bounds checks and empty-loop behavior
+  are preserved; unproven ownership keeps the sequential lowering.
+
 ## 0.1.644
 
 Portable C++ plates, broadcasts and comprehensions can return nested arrays

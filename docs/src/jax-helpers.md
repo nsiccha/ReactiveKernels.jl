@@ -82,6 +82,8 @@ and `Base.afoldl`.
 Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
 `prepare_data` uses the same translation.
 
+Independent copies can use [array operations](jax-array-loops.md).
+
 Anonymous functions (`i -> w[i]`, `(i,) -> w[i]`, `(i::Int) -> w[i]`,
 `function (i) ... end`, and `do` blocks) passed to a `@kernel`, `@traceable`,
 source-provided or plain helper — or broadcast or mapped directly — translate

@@ -46,9 +46,8 @@ end
 
 function _jax_record_private_array!(ctx, name, constructor, f, values)
     frame = _jax_frame()
-    frame !== nothing && frame.function_body && ctx.scope === frame.scope &&
-        frame.lets == 0 && !(name in frame.names) && !haskey(ctx.locals, name) &&
-        _jax_private_array_uses(frame.source, name, constructor) || return
+    frame !== nothing && frame.function_body &&
+        frame.lets == 0 && !(name in frame.names) && !haskey(ctx.locals, name) || return
     types = _jax_argument_type.(values)
     all(t -> t isa Type && isconcretetype(t), types) || return
     if !_jax_dense_constructor(f, types)
@@ -71,7 +70,41 @@ function _jax_record_private_array!(ctx, name, constructor, f, values)
         _jax_dense_constructor(getglobal(callee.mod, callee.name),
                                [types[x.id - 1] for x in operands]) || return
     end
-    push!(frame.private_arrays, name)
+    frame.fresh_arrays[name] = constructor
+    ctx.scope === frame.scope && _jax_private_array_uses(frame.source, name, constructor) &&
+        push!(frame.private_arrays, name)
+end
+
+# A copy can also precede consumption of its output by another call. For a
+# loop preceded by its allocation, prove that the array
+# has not been used at all before the loop. Subsequent uses cannot introduce
+# a dependency between the copy's iterations. This also covers a temporary
+# freshly allocated in each iteration of an enclosing loop.
+function _jax_unescaped_array(ctx, name, body)
+    frame = _jax_frame()
+    frame !== nothing && frame.function_body &&
+        frame.lets == 0 && haskey(frame.fresh_arrays, name) || return false
+    constructor = frame.fresh_arrays[name]
+    function before_loop(ex, allocated=false)
+        ex isa Expr && ex.head in (:block, :for, :if, :elseif) || return nothing
+        for st in (ex.head === :block ? _jax_map_statements(ex) : ex.args)
+            if _jax_map_assignment(st) && st.args[1] === name && st.args[2] === constructor
+                allocated = true
+            elseif Meta.isexpr(st, :for, 2) && st.args[2] === body
+                return allocated && !_kernel_mentions(st.args[1], name)
+            else
+                # A guard runs at most once. An enclosing loop can publish
+                # the array after this copy in an earlier iteration, so a
+                # fresh allocation must occur inside that loop's body.
+                inherit = Meta.isexpr(st, :block) || Meta.isexpr(st, :if) || Meta.isexpr(st, :elseif)
+                found = before_loop(st, inherit && allocated)
+                found === nothing || return found
+                _kernel_mentions(st, name) && (allocated = false)
+            end
+        end
+        nothing
+    end
+    before_loop(frame.source) === true
 end
 
 function _jax_plain_copy_array(ctx, value)
@@ -361,10 +394,12 @@ function _jax_prefix_store(ctx, var, body, hi)
     dest = get(ctx.locals, name, nothing)
     _jax_plain_copy_array(ctx, dest) && ndims(dest.T) == length(indices) || return nothing
     frame = _jax_frame()
-    private = frame !== nothing && name in frame.private_arrays &&
+    private = frame !== nothing && (name in frame.private_arrays || _jax_unescaped_array(ctx, name, body)) &&
         hi.T === Int && isprimitivetype(eltype(dest.T))
     shape_width && !private && return nothing
     row = nothing
+    source_index = nothing
+    source_axis = 0
     offset = nothing
     diagonal = length(vars) == 1 && indices == [var, var] &&
         rhs isa Number && typeof(rhs) === eltype(dest.T)
@@ -375,15 +410,27 @@ function _jax_prefix_store(ctx, var, body, hi)
         selection = positions * ", " * positions
         value = _jax_literal(rhs).code
     else
-        Meta.isexpr(rhs, :ref) && rhs.args[2:end] == vars || return nothing
+        Meta.isexpr(rhs, :ref) || return nothing
+        source_indices = rhs.args[2:end]
         source = first(rhs.args)
         source isa Symbol && !(source in vars) || return nothing
         # Reads through this reshape must see writes to its parent in order.
         frame !== nothing && haskey(frame.matrix_reshape_sources, source) && return nothing
         src = get(ctx.locals, source, nothing)
-        _jax_plain_copy_array(ctx, src) && ndims(src.T) == length(vars) &&
+        _jax_plain_copy_array(ctx, src) && ndims(src.T) == length(source_indices) &&
             eltype(src.T) === eltype(dest.T) || return nothing
-        if indices == vars
+        if private && length(vars) == length(indices) == 1 && indices == vars &&
+           length(source_indices) == 2 && count(==(var), source_indices) == 1
+            source_axis = source_indices[1] === var ? 1 : 0
+            at = source_indices[source_axis + 1]
+            source_index = at isa Int ? _jax_literal(at) : get(ctx.locals, at, nothing)
+            source_index !== nothing && source_index.T === Int || return nothing
+            bounds = [hi.code * " <= " * dest.code * ".shape[0]",
+                      hi.code * " <= " * src.code * ".shape[" * string(1 - source_axis) * "]",
+                      src.code * ".shape[" * string(source_axis) * "] > 0"]
+        elseif source_indices != vars
+            return nothing
+        elseif indices == vars
             bounds = [stop * " <= " * v.code * ".shape[" * string(ax - 1) * "]"
                       for (ax, stop) in enumerate(stops) for v in (dest, src)]
         elseif private && length(vars) == length(indices) == 1 && source !== name
@@ -400,7 +447,14 @@ function _jax_prefix_store(ctx, var, body, hi)
                       hi.code * " <= " * src.code * ".shape[0]", dest.code * ".shape[0] > 0"]
         end
         selection = join((":" * stop for stop in stops), ", ")
-        value = src.code * "[" * selection * "]"
+        source_selection = if source_index === nothing
+            selection
+        elseif source_axis == 0
+            _jax_minus_one(source_index) * ", " * selection
+        else
+            selection * ", " * _jax_minus_one(source_index)
+        end
+        value = src.code * "[" * source_selection * "]"
     end
 
     # Python resolves shape tests at trace time. On an inactive Julia branch
@@ -418,6 +472,12 @@ function _jax_prefix_store(ctx, var, body, hi)
         ctx.scope.indent -= 1
     end
     _jax_emit!(ctx, "elif " * join(bounds, " and ") * ":")
+    if source_index !== nothing
+        ctx.scope.indent += 1
+        _jax_check_copy_index!(ctx, source_index, "1", src.code * ".shape[" * string(source_axis) * "]",
+                               "BoundsError: copy source index exceeds array dimensions")
+        ctx.scope.indent -= 1
+    end
     if offset !== nothing
         ctx.scope.indent += 1
         _jax_check_copy_index!(ctx, offset, "0", dest.code * ".shape[0] - " * hi.code,
