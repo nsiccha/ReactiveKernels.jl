@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- JavaScript export translates authored immutable constructors, fields and
+  methods, including custom read-only matrices and extensions of Base methods.
+  Records preserve shared array fields, constructor checks and lazy indexing;
+  their bound numeric fields remain runtime data.
+- Custom numeric and Boolean matrix outputs use the existing row-array format,
+  materialized through their Julia `size` and `getindex` methods at the exported
+  boundary. `OUTPUTS.storage_type` lets `js_run` decode these as dense matrices.
+- Inlined control flow uses distinct labels within each JavaScript function,
+  including when a property method is inlined inside an existing loop.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
