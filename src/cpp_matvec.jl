@@ -88,8 +88,11 @@ auto linalg_matvec(context& ctx, const A& a, const X& x) {
   return y;
 #endif
   if constexpr (Transposed) {
-    for (int64_t j = 0; j < cols; ++j)
-      for (int64_t i = 0; i < rows; ++i) y.data[j] += a.data[j * rows + i] * x.data[i];
+    for (int64_t j = 0; j < cols; ++j) {
+      T total{};
+      for (int64_t i = 0; i < rows; ++i) total += a.data[j * rows + i] * x.data[i];
+      y.data[j] = total;
+    }
   } else {
     for (int64_t j = 0; j < cols; ++j)
       for (int64_t i = 0; i < rows; ++i) y.data[i] += a.data[j * rows + i] * x.data[j];
