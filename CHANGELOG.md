@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.647
+
+- C++ source export supports scalar chained comparisons such as
+  `lower <= value <= upper` in both runtimes. Shared operands are evaluated
+  once, and later operands run only if the earlier comparisons succeed.
+  The emitted control flow supports ordinary reverse differentiation.
+
 ## 0.1.646
 
 - The warning RK prints when it prepares a native Enzyme reverse gradient in

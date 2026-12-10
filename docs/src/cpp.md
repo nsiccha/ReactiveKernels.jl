@@ -117,6 +117,7 @@ Source recorded by `@kernel` and `@traceable` supports scalar math, unit-range
 `for` and `while` loops, lazy branches, numerical tuples, fresh vectors, copies,
 reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
 with numerical history; empty sequences execute no cell or step.
+Comparison chains (`lo<=x<=hi`) evaluate shared operands once and short-circuit.
 
 Construct and call a law or other method-bearing kernel inside a lazy branch
 or loop: `acc += normal(mu, sigma).cdf(x[i])`. A kernel whose loop makes this

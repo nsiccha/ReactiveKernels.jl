@@ -1602,6 +1602,16 @@ function _cpp_expr(ctx, ex)
         value = _cpp_conditional(ctx, condition, left, right)
         # Arms that return `nothing` run for their effects (`_cpp_lambda`).
         return value.T === Nothing ? _cpp_effects!(ctx, value) : value
+    elseif ex.head === :comparison
+        # Julia evaluates the shared operand once before the first comparison.
+        # Keep each later operand inside the existing lazy && lowering, so a
+        # failed comparison skips its effects and checked operations as well.
+        right = _cpp_argument!(ctx, _cpp_expr(ctx, ex.args[3]), false)
+        _cpp_is_bottom(right) && return _cpp_bottom!(ctx, right)
+        condition = Expr(:call, ex.args[2], ex.args[1], right)
+        length(ex.args) == 3 && return _cpp_expr(ctx, condition)
+        rest = Expr(:comparison, right, ex.args[4:end]...)
+        return _cpp_expr(ctx, Expr(:&&, condition, rest))
     elseif ex.head in (:&&, :||)
         left = _cpp_expr(ctx, ex.args[1])
         decided = _cpp_static_condition(left)
