@@ -4685,15 +4685,15 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     yv, lpv = _dovar(1), _dovar(2)
     ref = law.binding
     # Preserve a caller's literal types too; only the owned law boundary
-    # below may promote a numerical argument. A value the kernel reads as
-    # `Float64` (`_reads_float64`) needs no promotion there.
-    float64 = Set{Any}()
-    function thread(value)
-        value isa Real && return value
-        # Its own name: the law's `ref` below is captured by this closure.
-        threaded = _thread_ref!(inputs, value)
-        value isa Symbol && _reads_float64(plan, value) && push!(float64, threaded)
-        return threaded
+    # below may promote a numerical argument.
+    thread(value) = value isa Real ? value : _thread_ref!(inputs, value)
+    # A shape argument (`nu`, an extra port) the kernel reads as `Float64`
+    # (`_reads_float64`) needs no promotion there: the law's ports in
+    # `unported` take it as it is.
+    unported = Set{Symbol}()
+    function thread_shape(key::Symbol, value)
+        value isa Symbol && _reads_float64(plan, value) && push!(unported, key)
+        return thread(value)
     end
     scale_port, scale = _scale_coordinate!(pre, r, plan, ref, :scale)
     sref = thread(scale)
@@ -4701,13 +4701,13 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     valid = scale_port === :scale ? :($sref > 0) : :($sref > -Inf)
     if r.nu !== nothing
         nu_port, nu = _scale_coordinate!(pre, r, plan, ref, :nu, r.nu, Symbol(r.label, :_nu))
-        nuv = thread(nu)
+        nuv = thread_shape(:nu, nu)
         values = (; values..., nu = nu_port => nuv)
         lower = nu_port === :nu ? 0.0 : -Inf
         valid = :($valid && $nuv > $lower)
     end
     for (port, name) in zip(_location_scale_extra_ports(law), r.extra_predictors)
-        values = merge(values, NamedTuple{(port,)}((port => thread(name),)))
+        values = merge(values, NamedTuple{(port,)}((port => thread_shape(port, name),)))
     end
     ctor = isdefined(PPLGeneratedModels, ref.name) &&
         getglobal(PPLGeneratedModels, ref.name) === getglobal(ref.mod, ref.name) ? ref.name : ref
@@ -4716,12 +4716,17 @@ function _location_scale_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
     # values (including integer state) and other readers keep their types.
     # Caller-authored location-scale kernels retain their declared contract.
     # A law bound in link space takes its port by keyword; the adaptation is
-    # the same for every port. A `Float64` argument is read as it is, as by
-    # scalar priors: a shared `nu` then reaches the kernel itself, which
-    # evaluates what `nu` alone determines once (RK `_jax_guarded_scalar`).
+    # the same for every port. A `Float64` shape argument is read as it is,
+    # as by scalar priors: a shared `nu` then reaches the kernel itself,
+    # which evaluates what `nu` alone determines once (RK
+    # `_jax_guarded_scalar`). The scale keeps its port: RK's stable rewrites
+    # divide by the unit product `1.0 * exp(x)` of a sampled scale with one
+    # reciprocal before the plate's cells, in the law's lazy arm too
+    # (`_rk_div_by_unit_scale`), and by a bare `exp(x)` there once per cell.
     owned = ref.mod === DistributionKernelSources
-    port(value) = owned && !(value in float64) ? _float64_port(value) : value
-    bindings = map(p -> first(values[p]) => port(last(values[p])), law.ports)
+    port(value) = owned ? _float64_port(value) : value
+    bindings = map(p -> first(values[p]) =>
+        (p in unported ? last(values[p]) : port(last(values[p]))), law.ports)
     object = if first.(bindings) == law.ports
         Expr(:call, ctor, last.(bindings)...)
     else
