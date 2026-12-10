@@ -23,6 +23,8 @@ are recorded in the git history only.
   The constructor converts elements into fresh storage using a runtime
   loop, including when source and destination types match. Numeric-to-Bool
   conversion accepts only zero and one and throws `InexactError` otherwise.
+- JavaScript `first`/`last` reads supported vectors, including nested vectors
+  and records, through the same checked indexing as `x[i]`.
 
 ## 0.1.648
 

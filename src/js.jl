@@ -2234,6 +2234,10 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt(_js_code(mod, args[1], _JS_ATOM) * ".length", Int64)
     elseif f === firstindex && length(args) == 1 && _js_isanyvector(args[1])
         return _js_static(1)
+    elseif f in (first, last) && length(args) == 1 && _js_isanyvector(args[1])
+        x = _js_simple!(ir, args[1], "x")
+        i = f === first ? _js_static(1) : _js_call!(ir, length, Any[x], Int64)
+        return _js_call!(ir, getindex, Any[x, i], T)
     elseif f === (:) && length(args) == 2 && all(_js_isint, args)
         return _js_fcall(ir, _js_use!(mod, :_rk_range), args, UnitRange{Int64})
     elseif f === (:) && length(args) == 3 && all(_js_isint, args)
@@ -3136,6 +3140,7 @@ matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
 (vectors, their supported views, and `Int64` ranges): a runtime loop
 converts every element into fresh storage, even for matching element types;
 conversion to `Bool` accepts only zero or one and otherwise throws `InexactError`;
+`first`/`last` of supported vectors, including nested vectors and records;
 ranges, comprehensions and `map` over vectors, including a vector of tuples or
 named tuples that a recipe builds (`[k(d) for d in dose]` with a prepared
 kernel `k` whose WANT is `(; a, b)`), read, indexed, iterated and projected

@@ -60,6 +60,19 @@ end
     y = [Vector{Float64}(row) for row in xs]
     return y
 end
+@kernel copy_endpoints(xs) = begin
+    y = (Vector{Float64}(first(xs)), Vector{Float64}(last(xs)))
+    return y
+end
+@kernel read_endpoint(xs, at_end) = begin
+    y = at_end ? last(xs) : first(xs)
+    return y
+end
+@kernel read_record_endpoint(xs, at_end) = begin
+    records = [(; row) for row in xs]
+    y = (at_end ? last(records) : first(records)).row
+    return y
+end
 copy_loss_reference(x) = sum(abs2, Vector{Float64}(x))
 @kernel copy_loss(x) = begin
     y = copy_loss_reference(x)
@@ -122,6 +135,13 @@ end
         [([NaN, 0.5], false), ([0.5], true), (Float64[], true), ([1.0], true)])
     check(copy_rows, (; xs = Vector{Vector{Int64}}),
         [(Vector{Int64}[],), ([Int64[], [1, 2], [-3]],)])
+    check(copy_endpoints, (; xs = Vector{Vector{Int64}}),
+        [(Vector{Int64}[],), ([Int64[]],), ([[1, 2], [3], [-4]],)])
+    endpoint_cases = [(rows, at_end) for rows in
+        (Vector{Int64}[], [Int64[]], [[1, 2], [3], [-4]]) for at_end in (false, true)]
+    for spec in (read_endpoint, read_record_endpoint)
+        check(spec, (; xs = Vector{Vector{Int64}}, at_end = Bool), endpoint_cases)
+    end
     check(copy_mask, (; x = Vector{Float64}), [(Float64[],), ([-2.0, 0.0, 3.0],)])
     check(copy_window, (; x = Vector{Int64}, lo = Int64, hi = Int64),
         [([1, 2, 3, 4], 2, 3), (Int64[], 1, 0), ([1], 0, 2)])
