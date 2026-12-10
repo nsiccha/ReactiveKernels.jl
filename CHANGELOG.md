@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.621
+
+A `cpp_source` or `cpp_entry` source that transforms (`rfft`, `irfft`, `fft`,
+…) does no `long double` arithmetic. pocketfft divides the angle of its
+twiddle factors in `long double`, although it computes the factors in `double`
+for Float64 and Float32 transforms; on x86_64 that is the x87 80-bit format,
+so the maintainer C exporter (`benchmark/cpp_export/export.py --cbe`) refused
+every such source with `refusing to export optimized.ll: it uses long double
+types`, naming pocketfft's `sincos_2pibyn` (snag `cpp-fft-cbe-long-312f9ae7`).
+The inline header divides in `double`, and the exporter now writes the
+source's `kernel.c`; that C does not compile yet, for a defect of llvm-cbe's
+(todo `0aiokqj`). Where `long double` is `double` (Apple Silicon, MSVC) the
+angle is the one pocketfft computes; on x86_64 Linux it differs from before in
+its last bit for about a quarter of lengths, so a transform's result can
+change by rounding. A WebAssembly module of such a source no longer needs
+compiler-rt's builtins, which supplied the `long double` arithmetic there. The
+third-party notice names this second change; `src/pocketfft/` still vendors
+the header unchanged.
+
 ## 0.1.620
 
 A `cpp_source` or `cpp_entry` source that transforms (`rfft`, `irfft`, `fft`,

@@ -174,10 +174,13 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         @test occursin("pocketfft_r<T>", default) && !occursin("#define POCKETFFT_NO_EXCEPTIONS", default)
         # pocketfft's fatal-error handler traps where pocketfft's own prints to
         # stderr and aborts, which R's `checking compiled code` refuses in a
-        # package (snag vendored-src-rk-19820afd); the notice says so.
+        # package (snag vendored-src-rk-19820afd). Its twiddle angle is divided
+        # in double, where pocketfft divides in long double (snag
+        # cpp-fft-cbe-long-312f9ae7). The notice names both changes.
         for text in (source, default)
-            @test count("__builtin_trap();", text) == 1 && occursin("follows with one change", text)
+            @test count("__builtin_trap();", text) == 1 && occursin("follows with two changes", text)
             @test !occursin("std::abort", text) && !occursin("stderr, \"pocketfft", text)
+            @test count("Thigh ang = Thigh(0.25)*pi/Thigh(n);", text) == 1 && !occursin("0.25L", text)
         end
         for runtime in (:exceptions, :portable)
             direct = cpp_source(fft_direct; want = :out, runtime)
@@ -226,6 +229,26 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
                 names = [first(split(last(split(line)), '@')) for line in readlines(`$nm -u $library`) if !isempty(strip(line))]
                 @test !isempty(names) && filter(name -> occursin(flagged, name), names) == String[]
+            end
+        end
+    end
+    # No `long double` arithmetic: on x86_64 it is x87's 80-bit format, which
+    # C compilers elsewhere read differently and the maintainer C exporter
+    # refuses. pocketfft divided its twiddle angle in it, for every transform
+    # of either precision (snag cpp-fft-cbe-long-312f9ae7).
+    @testset "no long double arithmetic" begin
+        clang = Sys.which("clang++")
+        if clang === nothing || Sys.ARCH !== :x86_64
+            @test_skip "the long double check needs clang++ on x86_64"
+        else
+            file32 = joinpath(dir, "fft_float32.cpp")
+            write(file32, cpp_source(fft_float32; want = :re, name = :fft_float32, runtime = :portable))
+            for (file, flags) in ((joinpath(dir, "fft_portable.cpp"), ["-fno-exceptions"]),
+                                  (joinpath(dir, "fft_exceptions.cpp"), String[]), (file32, ["-fno-exceptions"])),
+                    level in ("-O0", "-O2")
+                ir = joinpath(dir, "long_double.ll")
+                run(`$clang -std=c++17 $level -S -emit-llvm $flags $file -o $ir`)
+                @test !occursin("x86_fp80", read(ir, String))
             end
         end
     end
@@ -351,17 +374,43 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         end
     end
 
+    # The maintainer C exporter (benchmark/cpp_export/export.py --cbe) lowers
+    # a source that transforms, value and gradient entries: before 0.1.621 it
+    # refused every one on x86_64 for pocketfft's long double twiddle angle
+    # (snag cpp-fft-cbe-long-312f9ae7).
+    @testset "maintainer C exporter" begin
+        plugin, cbe = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""), get(ENV, "RK_CPP_CBE", "")
+        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+        python, cc = Sys.which("python3"), Sys.which("cc")
+        if !isfile(plugin) || isempty(cbe) || clang === nothing || opt === nothing || python === nothing ||
+                cc === nothing
+            @test_skip "the exporter check needs RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, clang++-21, opt-21, python3 and cc"
+        else
+            mktempdir() do edir
+                unit, log, out = joinpath(edir, "unit.cpp"), joinpath(edir, "export.log"), joinpath(edir, "export")
+                write(unit, cpp_source(fft_real; want = :power, name = :fft_power, runtime = :portable, gradient = :x))
+                export_py = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export", "export.py")
+                exported = success(pipeline(`$python $export_py $unit $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe`;
+                                            stdout = log, stderr = log))
+                exported || print(read(log, String))
+                @test exported && isfile(joinpath(out, "kernel.c"))
+                exported && @test !occursin("x86_fp80", read(joinpath(out, "optimized.ll"), String))
+                # The C does not compile yet: llvm-cbe writes a getelementptr
+                # over a vector of pointers, which -O2 makes in pocketfft's
+                # radix passes, as a cast of the whole vector (todo 0aiokqj).
+                exported && @test_broken success(pipeline(`$cc -std=gnu17 -fsyntax-only $(joinpath(out, "kernel.c"))`;
+                                                          stdout = devnull, stderr = devnull))
+            end
+        end
+    end
+
     @testset "WebAssembly" begin
         sysroot = get(ENV, "RK_WASI_SYSROOT", "")
         node = Sys.which("node")
         wclang, wclangxx = Sys.which("clang-21"), Sys.which("clang++-21")
         wasmld = something(Sys.which("wasm-ld-21"), Sys.which("wasm-ld"), Some(nothing))
-        # compiler-rt's builtins for wasm32, which wasi-sdk ships beside its
-        # sysroot: pocketfft computes its twiddle angle in `long double`,
-        # 128-bit software floating point on wasm32.
-        builtins = get(ENV, "RK_WASM_BUILTINS",
-                       joinpath(dirname(sysroot), "libclang_rt", "wasm32-unknown-wasip1", "libclang_rt.builtins.a"))
-        if !isdir(sysroot) || !isfile(builtins) || node === nothing || wclang === nothing ||
+        if !isdir(sysroot) || node === nothing || wclang === nothing ||
                 wclangxx === nothing || wasmld === nothing
             @test_skip "the WebAssembly build needs RK_WASI_SYSROOT (wasi-sdk), clang-21, clang++-21, wasm-ld and Node"
         else
@@ -381,9 +430,12 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 module_path = joinpath(wdir, "module.wasm")
                 # pocketfft's plans call `operator new` (the C++ ABI library),
                 # and its fatal-error path takes a `std::runtime_error` (libc++).
+                # No compiler-rt builtins: pocketfft divided its twiddle angle
+                # in `long double`, software floating point on wasm32, which
+                # the emitted header does in double (snag cpp-fft-cbe-long-312f9ae7).
                 run(`$wasmld --no-entry -o $module_path $(joinpath(wdir, "kernel.o")) $(joinpath(wdir, "shim.o"))
                      $(joinpath(lib, "noeh", "libc++.a")) $(joinpath(lib, "noeh", "libc++abi.a"))
-                     $(joinpath(lib, "libc.a")) $builtins`)
+                     $(joinpath(lib, "libc.a"))`)
                 b, k = signal(97), weights(97)
                 js(x::Vector) = "[" * join(repr.(x), ", ") * "]"
                 write(joinpath(wdir, "driver.mjs"), """

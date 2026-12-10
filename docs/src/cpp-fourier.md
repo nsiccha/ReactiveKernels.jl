@@ -33,17 +33,25 @@ BSD-3-Clause), which ReactiveKernels vendors unchanged. A source that
 transforms carries the header inline, after its license notice, so it
 compiles with no include path and no extra flag, for the [R and WebAssembly
 bindings](cpp-bindings.md) as well; keep the notice when distributing the
-source. The inline header changes one function, as its notice says:
+source. The inline header makes two changes, as its notice says.
 pocketfft's fatal-error handler executes a trap instruction instead of
 printing to `stderr` and calling `abort()`, so a compiled source refers to
 neither, as `R CMD check` requires of a package (ReactiveKernels 0.1.620 and
-later). The maintainer C exporter keeps it too. A source without a transform
-is unchanged. A WebAssembly module links three more libraries of wasi-sdk
+later). And from 0.1.621 pocketfft's plan divides the angle of its twiddle
+factors in their own precision, `double` for Float64 and Float32 transforms,
+instead of `long double`, which is the x87 80-bit format on x86_64 and which
+the maintainer C exporter refuses. Where `long double` is `double` (Apple
+Silicon, MSVC) that is the angle pocketfft computes; on x86_64 Linux it can
+differ in its last bit. The maintainer C exporter keeps the notice too. It
+writes the C of a source that transforms, but that C does not compile yet,
+since llvm-cbe miswrites a vector of pointers that pocketfft's radix passes
+become at `-O2` (todo `0aiokqj`). A source without a transform is unchanged.
+A WebAssembly module links two more libraries of wasi-sdk
 with the [exporter](cpp-bindings.md)'s `--link-input`: `libc++.a` and
 `libc++abi.a` of the sysroot's `lib/wasm32-wasip1/noeh`, for pocketfft's
-allocations and its error path, and compiler-rt's
+allocations and its error path. Before 0.1.621 it also needed compiler-rt's
 `libclang_rt/wasm32-unknown-wasip1/libclang_rt.builtins.a`, for the
-`long double` arithmetic of its setup.
+`long double` arithmetic of pocketfft's setup.
 
 In JAX the calls are `jnp.fft.rfft`, `irfft`, `fft` and `ifft`; the `b` forms
 pass `norm="forward"`. JAX shapes are static, so `d` must be a static integer
