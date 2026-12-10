@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.648
+
+- C++ broadcasts accept matrix operands alongside vectors and scalars. Each
+  runtime axis follows Julia's singleton expansion and empty-axis semantics;
+  incompatible axes fail before element evaluation. Fused operations retain
+  column order, lazy branches, input ownership and atomic output publication.
+
 ## 0.1.647
 
 JAX export preserves prepared integer-array fields through records that also

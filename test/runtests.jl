@@ -331,6 +331,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_loop_storage.jl",
     "test_cpp_result_storage.jl",
     "test_cpp_broadcast.jl",
+    "test_cpp_matrix_broadcast.jl",
     "test_cpp_bool_operators.jl",
     "test_cpp_authored_errors.jl",
     "test_cpp_aggregate.jl",
