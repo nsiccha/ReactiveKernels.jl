@@ -183,10 +183,19 @@ end
     refs
 end
 
+# A recipe's source holds `GlobalRef`s, and `summarysize` follows each into its
+# `Core.Binding`. From Julia 1.12 a binding also lists the code that uses it
+# (`backedges`), so the walk would go on into code compiled anywhere in the
+# process: hundreds of MB that grow with every compilation (snag
+# rkppl-three-test-a6c9f114). Global bindings are not the binding's storage, so
+# the walk stops there; Base's default exclusions stay.
+const BINDING_STORAGE_EXCLUDE = Union{DataType, Core.TypeName, Core.MethodInstance, Core.Binding}
+
 function collected_binding_size(bound)
     GC.gc(true)
     GC.gc(true)
-    (; graphs = length(bound.data_values.graphs), bytes = Base.summarysize(bound.data_values))
+    (; graphs = length(bound.data_values.graphs),
+        bytes = Base.summarysize(bound.data_values; exclude = BINDING_STORAGE_EXCLUDE))
 end
 
 @noinline function discarded_binding_cache(graph)

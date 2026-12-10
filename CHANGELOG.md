@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.632
+
+On Julia 1.12 and later, an ordinary helper comprehension such as
+`gather(z, indices) = [z[i] for i in indices]` is read as an element program
+again (snag `rkppl-three-test-a6c9f114`), so the footprint of a cell,
+partition or factor that calls it (`partition_footprint`,
+`partition_footprint_kernel`) holds only its own rows' positions of `z`, as
+on Julia 1.10. Julia 1.12 lowers a closure's captured-variable type as
+`Core._typeof_captured_variable` rather than `Core.typeof`, which the helper
+reader did not admit, so the call took the position-map path, which passes
+`z` to the helper whole: values and the positions read at run time were
+right, but the footprint was every position of `z`. Julia 1.10 is unchanged.
+
 ## 0.1.631
 
 Independently emitted portable C++ entries now share identical private
