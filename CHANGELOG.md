@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.651
+
+- JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
+  `Bool` elements, including numeric vector views and `Int64` ranges.
+  The constructor converts elements into fresh storage using a runtime
+  loop, including when source and destination types match. Numeric-to-Bool
+  conversion accepts only zero and one and throws `InexactError` otherwise.
+- JavaScript `first`/`last` reads supported vectors, including nested vectors
+  and records, through the same checked indexing as `x[i]`.
+
 ## 0.1.650
 
 - C++ broadcasts accept matrix operands alongside vectors and scalars. Each

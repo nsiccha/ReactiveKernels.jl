@@ -2234,6 +2234,10 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_rt(_js_code(mod, args[1], _JS_ATOM) * ".length", Int64)
     elseif f === firstindex && length(args) == 1 && _js_isanyvector(args[1])
         return _js_static(1)
+    elseif f in (first, last) && length(args) == 1 && _js_isanyvector(args[1])
+        x = _js_simple!(ir, args[1], "x")
+        i = f === first ? _js_static(1) : _js_call!(ir, length, Any[x], Int64)
+        return _js_call!(ir, getindex, Any[x, i], T)
     elseif f === (:) && length(args) == 2 && all(_js_isint, args)
         return _js_fcall(ir, _js_use!(mod, :_rk_range), args, UnitRange{Int64})
     elseif f === (:) && length(args) == 3 && all(_js_isint, args)
@@ -2564,6 +2568,16 @@ function _js_convert(ir, T, v)
     end
     T === Float64 && S <: _JsNumber && return _js_rt(v.code, Float64; prec = v.prec, ref = v.ref, pure = v.pure)
     T === Int64 && S === Float64 && return _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_int), Any[v], Int64)
+    if T === Bool && S <: _JsNumber
+        # Julia accepts exactly zero and one, rather than JavaScript truthiness.
+        _js_flush!(ir)
+        x = _js_simple!(ir, v, "x")
+        _js_use!(ir.fn.mod, :JuliaError)
+        shown = S === Float64 ? _js_use!(ir.fn.mod, :_rk_float_string) * "(" * x.code * ")" : x.code
+        _js_line!(ir.fn, "if (" * x.code * " !== 0 && " * x.code *
+                  " !== 1) throw new JuliaError(\"InexactError\", \"Bool(\" + " * shown * " + \")\");")
+        return _js_rt(x.code * " === 1", Bool; prec = _JS_EQ)
+    end
     _js_error(ir.fn.mod, "converting a `", S, "` to `", T, "` has no JavaScript translation")
 end
 
@@ -2585,6 +2599,8 @@ function _js_function_call(ir::_JsIR, f::Type, args, T)
         return _js_rt(_js_use!(ir.fn.mod, :_rk_range) * "(1, " * _js_runtime(ir.fn.mod, args[1]).code * ")", T)
     elseif f === Base.Generator && length(args) == 2 && (_js_isanyvector(args[2]) || _js_isrange(args[2]))
         return _JsStruct(f, Any[args...], T)
+    elseif f <: Vector && eltype(f) <: _JsMatrixElement && length(args) == 1
+        return _js_vector_copy(ir, f, args[1])
     elseif f <: Vector && _js_isvector_type(f) && length(args) == 2 && args[1] isa _JsVal &&
            args[1].static && args[1].value === undef && _js_isint(args[2])
         # `Vector{T}(undef, n)`: the values are unspecified, as in Julia.
@@ -3120,6 +3136,11 @@ ordinary kernel recipes, broadcasts (fused, with Julia's length rules),
 functions with Julia's domain errors, checked 1-based indexing (of a matrix:
 `m[i, j]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), vector literals and
 matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
+`Vector{T}(x)` with `T` and source elements in `Float64`/`Int64`/`Bool`
+(vectors, their supported views, and `Int64` ranges): a runtime loop
+converts every element into fresh storage, even for matching element types;
+conversion to `Bool` accepts only zero or one and otherwise throws `InexactError`;
+`first`/`last` of supported vectors, including nested vectors and records;
 ranges, comprehensions and `map` over vectors, including a vector of tuples or
 named tuples that a recipe builds (`[k(d) for d in dose]` with a prepared
 kernel `k` whose WANT is `(; a, b)`), read, indexed, iterated and projected
