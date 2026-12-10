@@ -74,6 +74,7 @@ const _MATRIX_CORE_TESTS = (
     "test_vector_log.jl",
     "test_native_softmax.jl",
     "test_native_softmax_ad.jl",
+    "test_native_fft.jl",
     "test_derivative_rule_multioutput.jl",
     "test_derivative_rule_joint_planning.jl",
     "test_derivative_rule_snapshots.jl",

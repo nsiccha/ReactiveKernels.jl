@@ -1,6 +1,6 @@
 # AbstractFFTs' one-dimensional transforms in `cpp_source` (`src/cpp_fft.jl`,
 # through the vendored pocketfft header) and `jax_source` (`src/jax_fft.jl`,
-# through `jnp.fft`), and their derivatives in `cpp_source`.
+# through `jnp.fft`), and their generated native and C++ derivatives.
 #
 # Derivatives. Each transform is linear, so its tangent is the same transform
 # of the direction and its cotangent another transform of the covector. Each
@@ -23,8 +23,10 @@
 #   the others twice; its adjoint is `rfft` of the covector with the other
 #   frequencies doubled. `irfft(X, d)` divides by d, and so does its adjoint.
 #
-# The native and JAX translations keep their backends' own derivatives
-# (Enzyme through FFTA natively, `jnp.fft`'s in JAX).
+# Native source lowering selects these owned callables for dense vectors of
+# Float32/Float64 or their complex counterparts. The generic Enzyme adapter
+# runs the same graph cuts as C++; no rule is attached to AbstractFFTs.
+# JAX keeps `jnp.fft`'s derivatives.
 module ReactiveKernelsAbstractFFTsExt
 
 using ReactiveKernels
@@ -143,6 +145,35 @@ function _cpp_fourier_call(ctx, kind::Symbol, args)
     rule = _fourier_rule(kind, args)
     rule === nothing && return ReactiveKernels._cpp_fft(ctx, kind, args)
     ReactiveKernels._cpp_derivative_rule_call(ctx, rule, args)
+end
+
+# Like the owned matrix exponential, select the primitive only at resolved
+# calls in kernel/traceable source. Other array types and explicit dimensions
+# retain AbstractFFTs dispatch. The plain calls inside the graphs above are
+# deliberately distinct, so their primal and adjoint never recurse.
+for (f, kind) in _KINDS
+    native = Symbol(:_native_, kind)
+    rule = Symbol(:fourier_, kind)
+    @eval begin
+        @inline $native(args::Vararg{Any,N}) where {N} = $f(args...)
+        ReactiveKernels._native_function_replacement(::typeof($f)) =
+            GlobalRef(@__MODULE__, $(QuoteNode(native)))
+        ReactiveKernels._cpp_external_call(ctx, ::typeof($native), args) =
+            _cpp_fourier_call(ctx, $(QuoteNode(kind)), args)
+        ReactiveKernels._jax_function_call(ctx::_JaxContext, ::typeof($native), args::Vector{_PyVal}) =
+            ReactiveKernels._jax_fft(ctx, $(QuoteNode(kind)), args)
+    end
+    if kind === :rfft
+        @eval @inline $native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $rule(x)
+    elseif kind in (:irfft, :brfft)
+        @eval @inline $native(x::Vector{Complex{T}}, d::Integer) where {T<:Union{Float32,Float64}} = $rule(x, d)
+    else
+        real_rule = Symbol(rule, :_real)
+        @eval begin
+            @inline $native(x::Vector{Complex{T}}) where {T<:Union{Float32,Float64}} = $rule(x)
+            @inline $native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $real_rule(x)
+        end
+    end
 end
 
 end
