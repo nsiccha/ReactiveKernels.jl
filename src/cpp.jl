@@ -2467,8 +2467,8 @@ _cpp_external_call(ctx, f, args) = nothing
 # differentiates only the selected form, and `log`'s domain check still
 # reports a positive `x` as Julia's `log` does.
 function _cpp_log1mexp(ctx, args)
-    value = _cpp_value(ctx, only(args))
-    value.T <: AbstractFloat || _cpp_error(ctx, "log1mexp requires a floating point operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "log1mexp requires a floating point or integer operand")
     name = _cpp_name!(ctx, :log1mexp_operand)
     _cpp_line!(ctx, "auto $name = $(value.code);")
     threshold = _cpp_literal(ctx, value.T(-log(big(2)))).code
@@ -2556,9 +2556,19 @@ function _cpp_rule_primal(ctx, rule::ScalarDerivativeRule{Name,N,Inputs,Primal},
     _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
 end
 
+# SpecialFunctions' and LogExpFunctions' scalar functions take any real
+# operand and compute in `float(x)`: `loggamma(3)` is `loggamma(3.0)`. Their
+# translations convert an integer or `Bool` operand as the `float` translation
+# does, and keep a floating-point one.
+function _cpp_float_operand(ctx, x)
+    value = _cpp_value(ctx, x)
+    value.T <: Integer && value.T in _CPP_SCALAR_TYPES || return value
+    _cpp_value(ctx, _cpp_call(ctx, float, Any[value]))
+end
+
 function _cpp_loggamma(ctx, args)
-    value = _cpp_value(ctx, only(args))
-    value.T <: AbstractFloat || _cpp_error(ctx, "loggamma requires a floating point operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, "loggamma requires a floating point or integer operand")
     # A gradient entry supplies the `digamma` Enzyme's derivative of `lgamma` calls.
     push!(ctx.features, Symbol(:loggamma_, value.T))
     _CppValue("rk_cpp::loggamma($(value.code))", value.T)
@@ -2572,9 +2582,9 @@ end
 function _cpp_gamma_inc(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "gamma_inc with ", length(args),
         " arguments is not translated yet; the two-argument form is")
-    values = _cpp_value.(Ref(ctx), args)
+    values = [_cpp_float_operand(ctx, arg) for arg in args]
     all(value -> value.T === Float64, values) || _cpp_error(ctx,
-        "gamma_inc requires two Float64 operands, got ", Any[value.T for value in values])
+        "gamma_inc requires two Float64 or integer operands, got ", Any[value.T for value in values])
     names = String[]
     for value in values
         name = _cpp_name!(ctx, :gamma_inc_operand)
@@ -2615,8 +2625,8 @@ end
 # infinite operand has a value and NaN propagates, so neither runtime mode
 # needs a domain guard or an error channel for them.
 function _cpp_error_function(ctx, name, args)
-    value = _cpp_value(ctx, only(args))
-    value.T <: AbstractFloat || _cpp_error(ctx, name, " requires a floating point operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T <: AbstractFloat || _cpp_error(ctx, name, " requires a floating point or integer operand")
     _CppValue("std::$name($(value.code))", value.T)
 end
 
