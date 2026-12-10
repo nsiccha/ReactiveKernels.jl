@@ -1,7 +1,8 @@
 # Full ordinary reverse acceptance, to run after the upstream FFTW and
 # complex-power repairs land. No activity annotations or consumer rules.
 module CZTNativeADChecks
-using FourierTools, Enzyme, Test
+using ReactiveKernels, FourierTools, Enzyme, Test
+include("check_integration.jl")
 
 function reference(x, xi, phase, step, n)
     c = complex.(x,xi)
@@ -28,16 +29,20 @@ function loss(x, xi, phase, step, n)
 end
 
 function check()
+    prepared = Dict(n => prepare(CZTIntegrationChecks.transform;want=:loss,bound=(;n))
+                    for n in (0,1,5,13))
     @testset "Ordinary native CZT first derivatives" begin
         for m in (0,1,7), n in (0,1,5,13), phase in (0.0,0.7,-9.6), step in (0.0,-0.43,7.3)
             x,xi = sin.(Float64.(1:m)),cos.(Float64.(1:m))
             saved = (copy(x),copy(xi))
             value, expected = reference(x,xi,phase,step,n)
             f = (x,xi,a,h) -> loss(x,xi,a,h,n)
-            @test f(x,xi,phase,step) ≈ value atol=1e-10 rtol=1e-10
-            actual = Enzyme.gradient(Enzyme.Reverse,f,x,xi,phase,step)
-            for (observed,wanted) in zip(actual,expected)
-                @test observed ≈ wanted atol=2e-8 rtol=2e-8
+            for evaluate in (f,prepared[n])
+                @test evaluate(x,xi,phase,step) ≈ value atol=1e-10 rtol=1e-10
+                actual = Enzyme.gradient(Enzyme.Reverse,evaluate,x,xi,phase,step)
+                for (observed,wanted) in zip(actual,expected)
+                    @test observed ≈ wanted atol=2e-8 rtol=2e-8
+                end
             end
             @test (x,xi) == saved
         end
@@ -49,11 +54,16 @@ function check()
                 a=cis(-0.7),w=cis(step),src_center=(1,),dst_center=(1,))
             factors = (copy(p.aw),copy(p.fft_fv),copy(p.wd))
             f = (x,xi) -> sum(abs2,p*complex.(x,xi))
+            apply = prepare(CZTIntegrationChecks.reusable;want=:y,
+                bound=(;template=zeros(ComplexF64,m),phase=0.7,step,n))
+            frozen = (x,xi) -> sum(abs2,apply(complex.(x,xi)))
             for scale in (1.0,2.0)
                 _,expected = reference(scale*x,scale*xi,0.7,step,n)
-                dx,dxi = Enzyme.gradient(Enzyme.Reverse,f,scale*x,scale*xi)
-                @test dx ≈ expected[1] atol=2e-8 rtol=2e-8
-                @test dxi ≈ expected[2] atol=2e-8 rtol=2e-8
+                for evaluate in (f,frozen)
+                    dx,dxi = Enzyme.gradient(Enzyme.Reverse,evaluate,scale*x,scale*xi)
+                    @test dx ≈ expected[1] atol=2e-8 rtol=2e-8
+                    @test dxi ≈ expected[2] atol=2e-8 rtol=2e-8
+                end
                 @test (p.aw,p.fft_fv,p.wd) == factors
             end
         end

@@ -34,16 +34,32 @@ multicore speedup. `check_cpp_ad.jl` attempts the complete portable reverse.
 The candidate is not yet accepted: native ordinary reverse has the two
 blockers below, and the complete C++ reverse has the additional failure at
 the end of this file. Exporting a retained complex plan across the portable
-C record boundary has an implementation candidate and remains unverified.
+C record boundary passed its acceptance on clean RK commit `3e2593332`.
 `check_c_boundary.jl` emits preparation and application cuts, then compiles
 `czt_boundary_host.c` as C11 to check retained factors, independent direct sums,
 concurrent applications and atomic output publication. Complex vectors cross
 as separate real and imaginary arrays; FFT provider handles carry no numerical
 state across this boundary. Application converts the retained components into
 call-owned complex storage, an O(n+M) copy; it does not recompute the chirps or
-their prepared kernel spectrum. Fresh regression checks after the RK
-rebase and the two-thread check are queued. No landing or publication has
-been requested.
+their prepared kernel spectrum. No landing or publication has been requested.
+
+Fresh candidate validation on 2026-12-10 passed native frozen reuse (6 checks),
+C++ full vectors (320), JAX values and first derivatives (1152), complex primitive
+values (384) and ordinary scalar C++ reverse (72). JAX retained preparation and
+rebinding pass; reachable primal/reverse trace counts remain 170/330 at both
+tested sizes. Two Julia threads pass simultaneous native FT/RK reuse. The
+C11 host passes 65 shape/phase/step cases, including empty and singleton cases,
+concurrent applications, unchanged factors/inputs and atomic error publication.
+Generic complex/range C ABI checks pass 57 assertions and aggregate ABI checks
+49. All affected regression files pass; the FFT reference file runs in its
+specified FFTA process, separately from FourierTools' FFTW provider. Five
+optional binding/export checks were skipped for unavailable toolchains. This
+does not establish the full native or C++ reverse cases described below.
+
+`check_native_ad.jl` provides the pending ordinary native derivative matrix
+for direct FourierTools calls, RK-prepared calls and retained plans. Its
+independent references differentiate the direct Fourier sum. The primal
+oracle checks pass; the reverse matrix must run after the upstream repairs.
 
 `fftw_reverse.jl` isolates the native FFT provider used by FourierTools. It
 contains no ReactiveKernels code. Parseval's identity supplies independent
