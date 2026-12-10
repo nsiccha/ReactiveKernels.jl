@@ -48,10 +48,13 @@ struct LogDensity{F,A,K}
     f::F
     args::A
     kwargs::K
-    LogDensity(f::F, args::A, kwargs::K, ::Val{:packed}) where {F,A,K} = new{F,A,K}(f, args, kwargs)
+    @inline LogDensity(f::F, args::A, kwargs::K, ::Val{:packed}) where {F,A,K} = new{F,A,K}(f, args, kwargs)
 end
-LogDensity(f, args...; kwargs...) = LogDensity(f, args, (;kwargs...), Val(:packed))
-sampling_logdensity(d::LogDensity, value) = d.f(value, d.args...; d.kwargs...)
+@inline LogDensity(f, args...; kwargs...) =
+    LogDensity(f, args, isempty(kwargs) ? NamedTuple() : (; kwargs...), Val(:packed))
+@inline sampling_logdensity(d::LogDensity{F,A,@NamedTuple{}}, value) where {F,A} =
+    d.f(value, d.args...)
+@inline sampling_logdensity(d::LogDensity, value) = d.f(value, d.args...; d.kwargs...)
 # RK's own law as a value (`d = Normal(mu, s); y ~ d`, `_law_value_definitions`):
 # the density of its `logpdf` endpoint.
 sampling_logdensity(d::KernelObjectValue, value) = d.logpdf(value)
@@ -724,7 +727,10 @@ function _external_density_statements(p; observation = p.name, present = nothing
     pre = Expr[]
     inputs = Any[observation]
     args = Any[]
-    for (i, arg) in enumerate(_external_arguments(p.args))
+    ext_args = _external_arguments(p.args)
+    cov_input_idx = 0
+    mu_input_idx = 0
+    for (i, arg) in enumerate(ext_args)
         # Function values and literal scalars are invariant; array/value
         # operands participate in Julia broadcasting through the RK plate.
         if arg isa Number || arg isa QuoteNode || arg isa GlobalRef
@@ -741,7 +747,112 @@ function _external_density_statements(p; observation = p.name, present = nothing
                 input = Expr(:call, GlobalRef(Base, :Ref), shared)
             end
             push!(inputs, input)
+            i == 2 && (mu_input_idx = length(inputs))
+            i == 3 && (cov_input_idx = length(inputs))
             push!(args, _dovar(length(inputs)))
+        end
+    end
+    # Hoist shared covariance factorization / Cholesky validation once before
+    # the observation plate for dotted `MvNormal.(...)` / `MvNormalCholesky.(...)`.
+    # Only pure-integer `(axes, width)` tuples from observations and means (and
+    # `(axes, has_any)` from presence masks) enter preparation, keeping active
+    # mean floats and bound `RowSlices` out of covariance preparation.
+    mv_bcast_sum = nothing
+    if p.args.constructor_broadcast && isempty(_external_keywords(p.args)) &&
+            length(ext_args) == 3 && cov_input_idx > 0 &&
+            (ext_args[1] == GlobalRef(@__MODULE__, :_ppl_mvnormal_logdensity) ||
+             ext_args[1] == GlobalRef(@__MODULE__, :_ppl_mvnormal_cholesky_logdensity))
+        is_chol = ext_args[1] == GlobalRef(@__MODULE__, :_ppl_mvnormal_cholesky_logdensity)
+        obs_arg = inputs[1]
+        if !(obs_arg isa Symbol)
+            obs_sym = Symbol(node, :_obs)
+            push!(pre, :($obs_sym = $obs_arg))
+            inputs[1] = obs_sym
+            obs_arg = obs_sym
+        end
+        shape_fn = GlobalRef(@__MODULE__, :_ppl_broadcast_shape_and_width)
+        shared_shape_fn = GlobalRef(@__MODULE__, :_ppl_shared_shape_and_width)
+        obs_shape_sym = Symbol(node, :_obs_shape)
+        mu_shape_sym = Symbol(node, :_mu_shape)
+        push!(pre, present === nothing ?
+            :($obs_shape_sym = $shape_fn($obs_arg)) :
+            :($obs_shape_sym = $shape_fn($obs_arg, $present)))
+        mu_for_sum = if mu_input_idx > 0
+            mi = inputs[mu_input_idx]
+            if mi isa Symbol
+                push!(pre, present === nothing ?
+                    :($mu_shape_sym = $shape_fn($mi)) :
+                    :($mu_shape_sym = $shape_fn($mi, $present)))
+                mi
+            elseif _is_shared_input(mi) || _is_mv_ref_expr(mi)
+                inner_mu = mi.args[2]
+                if !(inner_mu isa Symbol)
+                    mu_inner_sym = Symbol(node, :_mu)
+                    push!(pre, :($mu_inner_sym = $inner_mu))
+                    inner_mu = mu_inner_sym
+                end
+                ref_mu = Expr(:call, GlobalRef(Base, :Ref), inner_mu)
+                inputs[mu_input_idx] = ref_mu
+                push!(pre, :($mu_shape_sym = $shared_shape_fn($inner_mu)))
+                ref_mu
+            else
+                mu_sym = Symbol(node, :_mu)
+                push!(pre, :($mu_sym = $mi))
+                inputs[mu_input_idx] = mu_sym
+                push!(pre, present === nothing ?
+                    :($mu_shape_sym = $shape_fn($mu_sym)) :
+                    :($mu_shape_sym = $shape_fn($mu_sym, $present)))
+                mu_sym
+            end
+        else
+            push!(pre, present === nothing ?
+                :($mu_shape_sym = $shape_fn($(ext_args[2]))) :
+                :($mu_shape_sym = $shape_fn($(ext_args[2]), $present)))
+            ext_args[2]
+        end
+        pres_info_sym = nothing
+        if present !== nothing
+            pres_info_sym = Symbol(node, :_pres_info)
+            pres_fn = GlobalRef(@__MODULE__, :_ppl_broadcast_present_info)
+            push!(pre, :($pres_info_sym = $pres_fn($present)))
+        end
+        cov_in = inputs[cov_input_idx]
+        prep_sym = Symbol(node, :_cov)
+        if _is_shared_input(cov_in) || _is_mv_ref_expr(cov_in)
+            inner_cov = cov_in.args[2]
+            if !(inner_cov isa Symbol)
+                raw_sym = Symbol(node, :_cov_raw)
+                push!(pre, :($raw_sym = $inner_cov))
+                inner_cov = raw_sym
+            end
+            prep_fn = GlobalRef(@__MODULE__, is_chol ?
+                :_ppl_prepare_mvnormal_cholesky_shared : :_ppl_prepare_mvnormal_shared)
+            push!(pre, pres_info_sym === nothing ?
+                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $inner_cov)) :
+                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $inner_cov, $pres_info_sym)))
+            inputs[cov_input_idx] = Expr(:call, GlobalRef(Base, :Ref), prep_sym)
+        else
+            cov_arg = if cov_in isa Symbol
+                cov_in
+            else
+                raw_sym = Symbol(node, :_cov_raw)
+                push!(pre, :($raw_sym = $cov_in))
+                inputs[cov_input_idx] = raw_sym
+                raw_sym
+            end
+            prep_fn = GlobalRef(@__MODULE__, is_chol ?
+                :_ppl_prepare_mvnormal_cholesky_broadcast_cov :
+                :_ppl_prepare_mvnormal_broadcast_cov)
+            push!(pre, pres_info_sym === nothing ?
+                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $cov_arg)) :
+                :($prep_sym = $prep_fn($obs_shape_sym, $mu_shape_sym, $cov_arg, $pres_info_sym)))
+            push!(inputs, Expr(:call, GlobalRef(Base, :Ref), prep_sym))
+            push!(args, _dovar(length(inputs)))
+            sum_fn = GlobalRef(@__MODULE__, is_chol ?
+                :_ppl_mvnormal_cholesky_broadcast_sum : :_ppl_mvnormal_broadcast_sum)
+            mv_bcast_sum = present === nothing ?
+                :($node::Float64 = $sum_fn($obs_arg, $mu_for_sum, $cov_arg, $prep_sym)) :
+                :($node::Float64 = $sum_fn($obs_arg, $mu_for_sum, $cov_arg, $prep_sym, $present))
         end
     end
     keywords = _external_cell_keywords!(inputs, p.args)
@@ -768,5 +879,7 @@ function _external_density_statements(p; observation = p.name, present = nothing
         cell = Expr(:if, _dovar(length(inputs)),
             cell isa Expr ? cell : Expr(:block, cell...), 0.0)
     end
-    return vcat(pre, _plate_sum_stmts(pointwise, node, inputs, cell))
+    stmts = _plate_sum_stmts(pointwise, node, inputs, cell)
+    mv_bcast_sum === nothing || (stmts[end] = mv_bcast_sum)
+    return vcat(pre, stmts)
 end

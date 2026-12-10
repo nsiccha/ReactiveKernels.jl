@@ -249,6 +249,146 @@ end
         only(u) .+ x[1:2]
 end
 
+struct _CountedCovMatrix <: AbstractMatrix{Float64}
+    data::Matrix{Float64}
+    reads::Base.RefValue{Int}
+end
+Base.size(A::_CountedCovMatrix) = size(A.data)
+function Base.getindex(A::_CountedCovMatrix, i::Int, j::Int)
+    A.reads[] += 1
+    return A.data[i, j]
+end
+
+@testset "shared covariance factors once; row-varying factors per row" begin
+    S1 = [1.4 0.2; 0.2 0.8]
+    S2 = [2.1 -0.3; -0.3 1.2]
+    S3 = [0.9 0.1; 0.1 1.7]
+    L1, L2, L3 = Matrix(cholesky(S1).L), Matrix(cholesky(S2).L), Matrix(cholesky(S3).L)
+    badS = [1.0 0.0; 0.0 -1.0]
+    badL = [1.0 0.0; 0.0 -1.0]
+    n = 10
+    x = collect(range(-0.5, 0.5, length=n))
+    mu2 = fill(-0.2, n)
+    y1 = 0.4 .* x .+ 0.2
+    y2 = -0.3 .* x .- 0.1
+    Y = hcat(y1, y2)
+    M = hcat(0.3 .+ x, mu2)
+
+    # Exact count of matrix reads proves one factorization for shared Ref(S),
+    # count-1 [S], and 0-D fill(S), and per-row factorization for Ss.
+    C = _CountedCovMatrix(S1, Ref(0))
+    for (rhs, inputs, expected_reads) in (
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Ref(C))), (; x, mu2, C), 5),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=[C]), 5),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C)), 5),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; x, mu2, Cs=fill(C, n)), 5n))
+        model = Core.eval(@__MODULE__, :(@rkppl begin
+            a ~ Normal(0, 1)
+            mu1 = a .+ x
+            eachrow(hcat(y1, y2)) .~ $rhs
+        end))
+        plan = Base.invokelatest(|, Base.invokelatest(model; inputs...), (; y1, y2))
+        built = build_kernel(plan)
+        q = prepare_query(built, plan, :likelihood)
+        C.reads[] = 0
+        got = Base.invokelatest(q, [0.3])
+        @test C.reads[] == expected_reads
+        @test got ≈ sum(D.logpdf(D.MvNormal([0.3 + x[i], mu2[i]], S1), [y1[i], y2[i]])
+            for i in 1:n)
+    end
+
+    # Cholesky factor validation runs once for Ref(L) and count-1 [L], per row for Ls.
+    # For 2x2: _cholesky_factor_logdet reads 5 entries; _lower_triangular_inverse
+    # reads 4 entries (9 total once), while row-varying _lower_solve_vector_quad
+    # reads 3 entries per row (8n total).
+    CL = _CountedCovMatrix(L1, Ref(0))
+    for (rhs, inputs, expected_reads) in (
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(CL))), (; x, mu2, CL), 9),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=[CL]), 9),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), CLs)), (; x, mu2, CLs=fill(CL, n)), 8n))
+        model = Core.eval(@__MODULE__, :(@rkppl begin
+            a ~ Normal(0, 1)
+            mu1 = a .+ x
+            eachrow(hcat(y1, y2)) .~ $rhs
+        end))
+        plan = Base.invokelatest(|, Base.invokelatest(model; inputs...), (; y1, y2))
+        built = build_kernel(plan)
+        q = prepare_query(built, plan, :likelihood)
+        CL.reads[] = 0
+        got = Base.invokelatest(q, [0.3])
+        @test CL.reads[] == expected_reads
+        @test got ≈ sum(D.logpdf(D.MvNormal([0.3 + x[i], mu2[i]], S1), [y1[i], y2[i]])
+            for i in 1:n)
+    end
+
+    # Distinct row-varying covariances and Cholesky factors match per-row laws,
+    # and an invalid covariance in a later row is still refused.
+    Y3, M3 = Y[1:3, :], M[1:3, :]
+    Ss = [S1, S2, S3]
+    Ls = [L1, L2, L3]
+    val_s, _ = vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ss)
+    end, (; M=M3, Ss), (; Y=Y3))
+    @test val_s ≈ sum(D.logpdf(D.MvNormal(M3[i, :], Ss[i]), Y3[i, :]) for i in 1:3)
+    val_l, _ = vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ls)
+    end, (; M=M3, Ls), (; Y=Y3))
+    @test val_l ≈ sum(D.logpdf(D.MvNormal(M3[i, :], Ss[i]), Y3[i, :]) for i in 1:3)
+    @test_throws ArgumentError vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ss)
+    end, (; M=M3, Ss=[S1, badS, S3]), (; Y=Y3))
+    @test_throws ArgumentError vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ls)
+    end, (; M=M3, Ls=[L1, badL, L3]), (; Y=Y3))
+
+    # Non-PD shared covariance refused once with ArgumentError on non-empty rows,
+    # and skipped on empty rows.
+    badC = _CountedCovMatrix(badS, Ref(0))
+    @test_throws ArgumentError vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ref(badC))
+    end, (; M=M3, badC), (; Y=Y3))
+    @test badC.reads[] <= 5
+    @test_throws ArgumentError vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Cs)
+    end, (; M=M3, Cs=[badS]), (; Y=Y3))
+    badC.reads[] = 0
+    empty_val, _ = vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ref(badC))
+    end, (; M=zeros(0, 2), badC), (; Y=zeros(0, 2)))
+    @test empty_val == 0.0 && badC.reads[] == 0
+
+    # DimensionMismatch precedes non-PD ArgumentError.
+    @test_throws DimensionMismatch vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ref(badS))
+    end, (; M=zeros(3, 3), badS), (; Y=Y3))
+    @test_throws DimensionMismatch vector_broadcast_value(quote
+        eachrow(Y) .~ MvNormal.(eachrow(M), Ref(ones(1, 1)))
+    end, (; M=M3), (; Y=Y3))
+
+    # JAX source translates shared (Ref / count-1) and row-varying dotted
+    # MvNormal and MvNormalCholesky.
+    for (rhs, extra) in (
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Ref(S))), (; S=S1)),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; Cs=[S1])),
+            (:(MvNormal.(eachrow(hcat(mu1, mu2)), Cs)), (; Cs=Ss)),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))), (; L=L1)),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ls)), (; Ls=[L1])),
+            (:(MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ls)), (; Ls=Ls)))
+        model = Core.eval(@__MODULE__, :(@rkppl begin
+            a ~ Normal(0, 1)
+            mu1 = a .+ x
+            eachrow(hcat(y1, y2)) .~ $rhs
+        end))
+        plan = Base.invokelatest(|, Base.invokelatest(model; x=x[1:3], mu2=mu2[1:3], extra...),
+            (; y1=y1[1:3], y2=y2[1:3]))
+        built = build_kernel(plan)
+        src = jax_source(built, plan)
+        @test occursin("_rkppl_mvnormal_logpdf", src.text)
+        @test !any(k -> occursin("_shape", string(k)) || occursin("_cov", string(k)),
+            keys(src.prepared))
+    end
+end
+
 @testset "constructor broadcasting does not change the sampling operator" begin
     mu, s, y = [0.1, -0.2, 0.3], 0.8, [0.5, 0.2, -0.1]
     @test_throws ArgumentError vector_broadcast_value(quote
