@@ -9,7 +9,7 @@ module JAXCellVerdictTests
 # data keep the check and raise when the function runs, in program order.
 
 using ReactiveKernels, ReactiveKernelsPPL, Test
-using DifferentiationInterface: AutoEnzyme, gradient
+using DifferentiationInterface: AutoEnzyme
 import Enzyme
 include(joinpath(pkgdir(ReactiveKernels), "test", "jax_python.jl"))
 include("jax_ppl_data.jl")
@@ -132,7 +132,12 @@ function check_cells(ast, data, mutation = nothing, message = "")
     got = rk_jax_evaluate(src, "log_density", (u, jax_raw_data(plan, src)...);
                           grad = :joint, prepare = :arguments)
     @test got.joint_value ≈ query(u) rtol = 1e-12
-    @test got.grad ≈ gradient(query, AutoEnzyme(; mode = Enzyme.Reverse), u) rtol = 1e-6 atol = 1e-7
+    sampler = prepare_sampler(built, plan, u;
+                              backend = AutoEnzyme(; mode = Enzyme.Reverse))
+    native_grad = similar(u)
+    native_value, _ = sampler_value_and_gradient!(sampler, native_grad, u)
+    @test got.joint_value ≈ native_value rtol = 1e-12
+    @test got.grad ≈ native_grad rtol = 1e-6 atol = 1e-7
     @test got.grad ≈ rk_fd_gradient(query, u) rtol = 1e-6 atol = 1e-7
     mutation === nothing && return src
     mktempdir() do dir
