@@ -8,6 +8,7 @@ mkpath(CHECK)
 println("JULIA=", VERSION, " commit=", Base.GIT_VERSION_INFO.commit_short)
 for pkg in (ReactiveKernels, ReactiveKernelsPPL, BayesianRegressionModels, Enzyme)
     println(nameof(pkg), " version=", pkgversion(pkg), " source=", pathof(pkg))
+    println(nameof(pkg), " revision=", strip(read(`git -C $(pkgdir(pkg)) rev-parse HEAD`, String)))
 end
 println("NATIVE_ENZYME=", Enzyme.dogfood_libenzyme())
 @assert Enzyme.dogfood_libenzyme().matches
