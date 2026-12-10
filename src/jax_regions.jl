@@ -55,7 +55,7 @@ function _jax_region_boundary(p, members)
     for v in copy(have)
         r = get(p.producer, canon_id(g, v.id), nothing)
         r === nothing && continue
-        length(r.outputs) == 1 && _jax_stable_view(r) !== nothing || continue
+        length(r.outputs) == 1 && _stable_view(r) !== nothing || continue
         append!(have, (a for a in r.inputs if !(canon_id(g, a.id) in produced)))
     end
     unique!(v -> canon_id(g, v.id), have)
@@ -67,7 +67,7 @@ function _jax_region_boundary(p, members)
             parent = get(p.producer, canon_id(g, v.id), nothing)
             parent === nothing && continue
             parent.id in members && length(parent.outputs) == 1 &&
-                _jax_stable_view(parent) !== nothing || continue
+                _stable_view(parent) !== nothing || continue
             union!(wanted, (canon_id(g, a.id) for a in parent.inputs))
         end
     end
@@ -247,7 +247,7 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
             if haskey(input_demand, id)
                 key in input_demand[id] || push!(input_demand[id], key)
                 r = get(p.producer, id, nothing)
-                if r !== nothing && length(r.outputs) == 1 && _jax_stable_view(r) !== nothing
+                if r !== nothing && length(r.outputs) == 1 && _stable_view(r) !== nothing
                     for a in r.inputs
                         aid = canon_id(g, a.id)
                         haskey(input_demand, aid) && !(key in input_demand[aid]) &&

@@ -16,6 +16,35 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.617
+
+`cpp_source` computes numerically fragile compositions in the stable form
+native preparation and `jax_source` compute, unless `simplify = false`:
+`log(exp(u))` is emitted as `u`, `log(1 + exp(u))` as `log1pexp(u)`,
+`log(exp(a) + exp(b))` as the tie-exact `logaddexp`, `exp(u)^2` as `exp(2u)`
+and `log(sum(exp.(x)))` as a log-sum-exp loop. Before, it emitted the literal
+arithmetic: `log(exp(u))` was -Inf below u = -745 and its static Enzyme
+reverse NaN, where native Julia, JAX and JavaScript computed `u`.
+ReactiveKernelMethods compiles this C++ into its wasm modules (snag
+`cpp-source-skips-2a29579b`, `test/test_cpp_stable_rewrites.jl`). As in
+`jax_source`, a recipe's rewrite reads the statements that compute its inputs,
+and the arms of a lazy branch are rewritten; a recipe in a plate's cell reads
+only that cell's statements. `jax_source` and `cpp_source` now share the
+adapter that does this (`src/stable_recipes.jl`), and `jax_source`'s output is
+unchanged. C++ also translates `convert(T, x)` of scalars, LogExpFunctions'
+`loglogistic` and `log1mlogistic`, and the `where` parameters a recorded
+source's method binds (`::Val{k}`), which the stable forms call.
+`log1p(-logistic(u))` and `logit(logistic(u))` now emit; a `logistic(u)` the
+program keeps still has no C++ translation.
+
+Emitted C++ declares a local that nothing reads `[[maybe_unused]]`, so
+`-Wall` does not report it under `-Wunused-variable`. A rewrite leaves such a
+producer when it reads the producer's operand instead (`log(s)` of
+`s = exp(u)` reads `u`; `s` is still computed). A call leaves such an argument
+local when its translation reads only the argument's type, as `zero(x)` does
+in `log1pexp`. An explicit `log1pexp` or `logaddexp` call drew this warning
+before too.
+
 ## 0.1.616
 
 `benchmark/cpp_export/export.py` writes artifacts that name no directory it

@@ -2,7 +2,9 @@
 # no single C++ library counterpart, translated with Julia's semantics:
 # `dot` and products of real vectors and matrices, a lazily transposed vector,
 # Base arithmetic with vector operands, integer shifts, `div`, `isodd` and
-# `iseven`, `oftype`, and LogExpFunctions' `log1pexp` and `logaddexp`.
+# `iseven`, `oftype` and `convert`, LogExpFunctions' `log1pexp` and
+# `logaddexp`, and what the stable rewrites' helpers call (`_rw_float`,
+# `_rk_logsumexp`; `stable_rewrites.jl`).
 #
 # The loops and branchy formulas are recorded Julia source (`@_record_source`)
 # lowered like any recipe source, so both runtimes keep their bounds, shape
@@ -413,6 +415,61 @@ function _cpp_oftype(ctx, args)
     y.T === T ? y : _cpp_call(ctx, T, Any[y])
 end
 
+# `convert(T, y)` of a scalar to a scalar type: the typed conversion `oftype`
+# makes, including its checked integer conversion. A stable form converts its
+# value to the float type its literal composition gives (`_rw_float`).
+function _cpp_convert(ctx, args)
+    length(args) == 2 && args[1] isa Type || _cpp_error(ctx, "convert takes a type and a value")
+    T, y = args[1], _cpp_value(ctx, args[2])
+    T in _CPP_SCALAR_TYPES && y.T in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "convert is translated for scalar Float64, Float32, Int64, Int32, UInt64, UInt32 or Bool",
+                   " types, got ", Any[T, y.T])
+    y.T === T ? y : _cpp_call(ctx, T, Any[y])
+end
+
+# `_rw_float(xs...)` (`stable_rewrites.jl`): the float type of the operands'
+# promotion, the type a stable form's literal composition computes in. Like
+# `eltype`, it reads only the operands' types; its operands are already
+# evaluated, in order.
+function _cpp_rw_float(ctx, args)
+    types = _cpp_argtypes(args)
+    all(T -> T in _CPP_SCALAR_TYPES, types) || _cpp_error(ctx,
+        "the float type of a stable form is translated for scalar operands, got ", types)
+    float(promote_type(types...))
+end
+
+# `_rk_logsumexp(x)` (`stable_rewrites.jl`), the log-sum-exp a stable rewrite
+# computes `log(sum(exp.(x)))` as, over a vector: `lowest` (`-Inf`) for no
+# entries, the maximum when that is not finite (a NaN entry propagates, as
+# Julia's `maximum` does), else the maximum plus the logarithm of the sum of
+# each entry's exponential shifted by it. Its derivative is the softmax at a
+# tie too: the shift's two terms cancel exactly.
+@_record_source function _cpp_logsumexp_float(x, lowest)
+    m = lowest
+    n = length(x)
+    for i in 1:n
+        v = x[i]
+        m = isnan(m) ? m : (isnan(v) || v > m ? v : m)
+    end
+    result = m
+    if isfinite(m)
+        s = zero(m)
+        for i in 1:n
+            s += exp(x[i] - m)
+        end
+        result = m + log(s)
+    end
+    return result
+end
+
+function _cpp_logsumexp(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "_rk_logsumexp takes one operand")
+    x = _cpp_value(ctx, only(args))
+    x.T <: AbstractVector{<:Union{Float64,Float32}} || _cpp_error(ctx,
+        "the log-sum-exp of a stable form is translated for a Float64 or Float32 vector, got ", x.T)
+    _cpp_call(ctx, _cpp_logsumexp_float, Any[x, _cpp_literal(ctx, eltype(x.T)(-Inf))])
+end
+
 # LogExpFunctions' `log1pexp(x) = log(1 + exp(x))` of a float (Maechler 2012),
 # with the library's thresholds for its type (`_cpp_log1pexp_thresholds`).
 @_record_source _cpp_log1pexp_float(x, x1, x2, x3, x4) =
@@ -467,6 +524,22 @@ function _cpp_gather_call(ctx, f, args)
     _cpp_call(ctx, getindex, Any[array, index])
 end
 
+# LogExpFunctions' `loglogistic(x) = -log1pexp(-float(x))` and
+# `log1mlogistic(x) = -log1pexp(x)`, as the library defines them: the
+# logarithm of the logistic function and of its complement, which the stable
+# rewrites compute `log(logistic(x))`, `log(1 / (1 + exp(-x)))` and their
+# complements as.
+function _cpp_log_logistic(ctx, f, args)
+    length(args) == 1 || _cpp_error(ctx, "`", f, "` takes one operand")
+    x = _cpp_value(ctx, only(args))
+    f === LogExpFunctions.loglogistic && (x = _cpp_call(ctx, -, Any[_cpp_call(ctx, float, Any[x])]))
+    _cpp_call(ctx, -, Any[_cpp_log1pexp(ctx, Any[x])])
+end
+
+# Both `logaddexp`s: LogExpFunctions' and RK's tie-exact one
+# (`_tie_exact_logaddexp`, which the stable form of `log(exp(a) + exp(b))`
+# computes), whose values and derivatives `_cpp_logaddexp_float` gives, as
+# `jax_source` translates both to one `_rk_logaddexp`.
 function _cpp_logaddexp(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "logaddexp takes two operands")
     a, b = _cpp_value.(Ref(ctx), args)
@@ -499,7 +572,13 @@ function _cpp_library_call(ctx, f, args)
     f in (unsigned, signed) && return _cpp_signedness(ctx, f, args)
     f in (isodd, iseven) && return _cpp_parity(ctx, f, args)
     f === oftype && return _cpp_oftype(ctx, args)
+    f === convert && return _cpp_convert(ctx, args)
+    f === _rw_float && return _cpp_rw_float(ctx, args)
+    f === _rk_logsumexp && return _cpp_logsumexp(ctx, args)
     f === LogExpFunctions.log1pexp && return _cpp_log1pexp(ctx, args)
     f === LogExpFunctions.logaddexp && return _cpp_logaddexp(ctx, args)
+    f === _tie_exact_logaddexp && length(args) == 2 && return _cpp_logaddexp(ctx, args)
+    f in (LogExpFunctions.loglogistic, LogExpFunctions.log1mlogistic) &&
+        return _cpp_log_logistic(ctx, f, args)
     nothing
 end

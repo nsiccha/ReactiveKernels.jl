@@ -214,8 +214,15 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  if (rk_context.error) return double{};\n  auto rk_x", src)
     child = cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable)
     # The child kernel's plan and its recipe `lp`, each once, for two calls.
-    @test count("rk_cpp::log(", child) == 1
-    @test definitions(child) == 2
+    # `lp`'s `log(1.0 + mu * mu)` is its stable form `log1p(mu * mu)`, a
+    # helper defined once too; `simplify = false` keeps the literal `log`.
+    @test count("rk_cpp::log1p(", child) == 1 && count("rk_cpp::log(", child) == 0
+    @test definitions(child) == 3
+    literal = ReactiveKernels._with_simplify(false) do
+        cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable)
+    end
+    @test count("rk_cpp::log(", literal) == 1
+    @test definitions(literal) == 2
     # A statement that cannot reach the context (a copy, arithmetic, a
     # literal) is not followed by an error check.
     for s in (src, child)

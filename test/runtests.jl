@@ -329,6 +329,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_aggregate.jl",
     "test_cpp_ifelse.jl",
     "test_cpp_log1mexp.jl",
+    "test_cpp_stable_rewrites.jl",
     "test_cpp_grouped_sum.jl",
     "test_cpp_gathered_row_sums.jl",
     "test_cpp_library_calls.jl",

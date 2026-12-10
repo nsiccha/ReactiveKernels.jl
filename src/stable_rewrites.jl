@@ -51,8 +51,9 @@
 # drivers of `vectorize`, where a value hoisted out of the loop stays computed
 # once (`hoisted`, `_replicated_part_ast`); each recipe of a compiled reactive
 # state (`stateful.jl`), whose values are slots a rewrite never reads past;
-# and `jax_source`, which translates the same rule catalogue
-# (`_jax_stable_rewrite`). Opaque native functions are never visible to it.
+# and `jax_source` and `cpp_source`, which rewrite each recipe they translate
+# with the same rule catalogue, reading the definitions of its producers
+# (`stable_recipes.jl`). Opaque native functions are never visible to it.
 #
 # Kernels of a log-magnitude (snag `measured-the-rem-97a93f3f`). A positive
 # parameter's prior evaluates a law's standardized log kernel at `exp(u)`: a
