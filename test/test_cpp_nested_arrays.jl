@@ -94,8 +94,9 @@ end
     result = begin
         y = q .+ 1.0
         rows = [y]
+        independent = copy(y)
         y[1] = 100.0
-        rows[1][1]
+        rows[1][1] + independent[1]
     end
 end
 @kernel nested_view_rows(q::Vector{Float64}, n::Int64) = begin
@@ -198,7 +199,7 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
                     @test q == before
                     @test call_qn(:nested_write, q, 2) == 3
                     @test call_q(:nested_alias, q) == 0
-                    @test out[] == prepare(nested_alias; want=:result)(q) == 100.0
+                    @test out[] == prepare(nested_alias; want=:result)(q) == 100.0 + (q[1] + 1.0)
                     @test call_qnd(:nested_at, q, length(q), 1) == 0
                     @test out[] == q[end]
                     @test call_qnd(:nested_at, q, 1, 2) == 3
