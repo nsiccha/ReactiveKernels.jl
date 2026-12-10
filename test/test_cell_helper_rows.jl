@@ -35,6 +35,24 @@ end
     end
 end
 
+# Julia 1.12 lowers a closure's capture type as `Core._typeof_captured_variable`,
+# earlier versions as `Core.typeof`. The helper keeps its row form on both, so a
+# partition reads `z` and `w` only at its own rows (snag rkppl-three-test-a6c9f114).
+@testset "a helper's partition reads only its own rows" begin
+    z, w, scale = [0.2, 0.7, -0.3, 0.4], [0.6, -0.2, 0.1, 0.8], 0.9
+    indices, subject = [4, 2, 4, 1], [1, 2, 1, 2]
+    spec = plate_partition(helper_rows, :density; by=:subject, index=:label,
+                           locality=:error)
+    k = prepare(spec; have=(:z, :w, :indices, :subject, :scale, :label),
+        want=:partition_total, bound=(; indices, subject))
+    for label in 1:2
+        rows = sort(unique(indices[findall(==(label), subject)]))
+        footprint = partition_footprint(k, z, w, scale, label)
+        @test footprint.z == rows
+        @test footprint.w == rows
+    end
+end
+
 # Indexing and iteration need not agree for a custom vector. Recovering a
 # comprehension as an indexed gather without proving that order is incorrect.
 struct ReversedIteration <: AbstractVector{Int}

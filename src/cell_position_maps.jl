@@ -426,8 +426,7 @@ function _pm_call(st::_PMState, fr::_PMFrame, f::_PMValue, args::Vector{_PMValue
             return _PMValue(:typeval)
         end
     end
-    if n == 1 && (fv === Core.typeof ||
-            isdefined(Core, :_typeof_captured_variable) && fv === Core._typeof_captured_variable)
+    if n == 1 && _cell_typeof_builtin(fv)
         a = only(args)
         a.kind === :param && return _PMValue(:typeof, a.data)
         if a.kind === :typeread
