@@ -2322,6 +2322,14 @@ def _rk_scan_index_bound(index, index_lengths, live, table, table_lengths, tags,
         return StaticInt(0)
     return StaticInt(int(not np.any(requested & ~valid)))
 """),
+    :integer_sum => ("_rk_prepared_sum", """
+def _rk_prepared_sum(a, dtype):
+    return StaticInt(np.sum(np.asarray(a), dtype=dtype), dtype)
+"""),
+    :integer_prod => ("_rk_prepared_prod", """
+def _rk_prepared_prod(a, dtype):
+    return StaticInt(np.prod(np.asarray(a), dtype=dtype), dtype)
+"""),
     :min => ("_rk_bound_min", """
 def _rk_bound_min(a):
     \"\"\"The least entry of a prepared integer array, static (0 without entries).\"\"\"
@@ -2348,6 +2356,17 @@ def _rk_bound_span(first, last):
     d = last[block] - first[block]
     return StaticInt(int(d.max()) if d.size else -1)
 """))
+
+# Prepared field keys use the same fixed record paths as scalar demands
+# (`d[0][1]`). Dictionary keys themselves are identifiers; only these
+# structurally generated tuple indices are appended as Python source.
+function _jax_prepared_access(result::String, key::String)
+    at = findfirst('[', key)
+    at === nothing && return result * "[" * repr(key) * "]"
+    path = key[at:end]
+    occursin(r"^(?:\[[0-9]+\])+$", path) || return result * "[" * repr(key) * "]"
+    result * "[" * repr(key[1:prevind(key, at)]) * "]" * path
+end
 
 # `prepare_data`'s `lines` with the static bounds `bounds` (`(name, kind,
 # keys)`, `_jax_prepared_bounds`) added to the dict it returns, computed from
@@ -2381,7 +2400,8 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
                        "(lambda P: " * only(keys) * ", " * result * ")")
             continue
         end
-        args = [isempty(k) ? "None" : result * "[\"" * k * "\"]" for k in keys]
+        args = [isempty(k) ? "None" : _jax_prepared_access(result, k) for k in keys]
+        kind in (:integer_sum, :integer_prod) && (args[end] = last(keys))
         # Guarded read schedules use the comparison's integer literal.
         kind in (:match_count, :requested_rows) && (args[end] = last(keys))
         kind === :scan_index_bound && !isempty(last(keys)) && (args[end] = last(keys))
