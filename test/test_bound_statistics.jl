@@ -1410,4 +1410,267 @@ end
     end
 end
 
+@kernel ls_unit_div_after(x::Vector{Float64}, y::Vector{Float64}, b::Float64, sigma::Float64) = begin
+    mu = b .* x ./ 1000
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_mul_after(x::Vector{Float64}, y::Vector{Float64}, b::Float64, sigma::Float64) = begin
+    mu = b .* x .* 0.001
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_div_data_scalar(x::Vector{Float64}, s::Float64, y::Vector{Float64},
+                                b::Float64, sigma::Float64) = begin
+    mu = (b .* x) ./ s
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_div_data_scalar_nondot(x::Vector{Float64}, s::Float64, y::Vector{Float64},
+                                       b::Float64, sigma::Float64) = begin
+    mu = (b .* x) / s
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_div_data_vec(x::Vector{Float64}, sv::Vector{Float64}, y::Vector{Float64},
+                             b::Float64, sigma::Float64) = begin
+    mu = (b .* x) ./ sv
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_chained(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
+                        b::Float64, sigma::Float64) = begin
+    mu = (b .* x ./ 1000) .* w
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_sub_term(x::Vector{Float64}, y::Vector{Float64},
+                         a::Float64, b::Float64, sigma::Float64) = begin
+    mu = a .- b .* x
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_tuple_elem(x::Vector{Float64}, y::Vector{Float64},
+                           beta::Vector{Float64}, sigma::Float64) = begin
+    mu = beta[1] .+ beta[2] .* x ./ 1000
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_mixed(x::Vector{Float64}, g::Vector{Int}, y::Vector{Float64},
+                      b::Float64, z::Vector{Float64}, sigma::Float64) = begin
+    mu = b .* x ./ 1000 .+ z[g]
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_grouped(x::Vector{Float64}, g::Vector{Int}, y::Vector{Float64},
+                        z::Vector{Float64}, sigma::Float64) = begin
+    mu = z[g] .* x ./ 1000
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_matrix_scalar(X::Matrix{Float64}, s::Float64, y::Vector{Float64},
+                              beta::Vector{Float64}, sigma::Float64) = begin
+    mu = (X * beta) ./ s
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_intervening(x::Vector{Float64}, w::Vector{Float64}, g::Vector{Int},
+                            y::Vector{Float64}, b1::Float64, lb2::Float64,
+                            z::Vector{Float64}, sigma::Float64) = begin
+    t1 = b1 .* x ./ 1000
+    b2 = exp(lb2)
+    t2 = b2 .* w ./ 1000
+    mu = t1 .+ t2 .+ z[g]
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@kernel ls_unit_untyped(x::Vector{Float64}, y::Vector{Float64}, b::Real, sigma::Float64) = begin
+    mu = b .* x ./ 1000
+    lp = plate(y, mu) do yi, mi
+        normal(mi, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@inline function _unit_call_bytes(f::F, args::Vararg{Any,N}) where {F,N}
+    f(args...)
+    @allocated f(args...)
+end
+
+@testset "unweighted bound statistics guard rearranged data products" begin
+    rng = Xoshiro(202612101)
+    n = 300
+    x = 1000.0 .* randn(rng, n)
+    w = 0.5 .+ rand(rng, n)
+    sv = 500.0 .+ 500.0 .* rand(rng, n)
+    g = [mod1(i, 12) for i in 1:n]
+    X = [ones(n) randn(rng, n, 2)]
+    a, b, sigma = 0.3, 0.7, 0.8
+    z = 0.2 .* randn(rng, 12)
+    beta = [0.3, 0.7, -0.2]
+    y = a .+ b .* (x ./ 1000) .+ 0.5 .* randn(rng, n)
+
+    for (label, spec, bound, args, active) in (
+        ("b .* x ./ 1000", ls_unit_div_after, (; x, y), (b, sigma), (:b, :sigma)),
+        ("b .* x .* 0.001", ls_unit_mul_after, (; x, y), (b, sigma), (:b, :sigma)),
+        ("(b .* x) ./ s", ls_unit_div_data_scalar, (; x, s = 1000.0, y), (b, sigma), (:b, :sigma)),
+        ("(b .* x) / s", ls_unit_div_data_scalar_nondot, (; x, s = 1000.0, y), (b, sigma), (:b, :sigma)),
+        ("(b .* x) ./ sv", ls_unit_div_data_vec, (; x, sv, y), (b, sigma), (:b, :sigma)),
+        ("(b .* x ./ 1000) .* w", ls_unit_chained, (; x, w, y), (b, sigma), (:b, :sigma)),
+        ("a .- b .* x", ls_unit_sub_term, (; x, y), (a, b, sigma), (:a, :b, :sigma)),
+        ("beta[1] .+ beta[2] .* x ./ 1000", ls_unit_tuple_elem, (; x, y), ([a, b], sigma), (:beta, :sigma)),
+        ("b .* x ./ 1000 .+ z[g]", ls_unit_mixed, (; x, g, y), (b, z, sigma), (:b, :z, :sigma)),
+        ("z[g] .* x ./ 1000", ls_unit_grouped, (; x, g, y), (z, sigma), (:z, :sigma)),
+        ("(X * beta) ./ s", ls_unit_matrix_scalar, (; X, s = 1000.0, y), (beta, sigma), (:beta, :sigma)),
+    )
+        @testset "$label" begin
+            k = prepare(spec; bound)
+            literal = prepare(spec; bound, bound_statistics = false)
+            @test occursin("_ls_rss", string(code_expr(k)))
+            @test isempty(findings(k, typeof(args)))
+            @test _unit_call_bytes(k, args...) == 0
+            v, grad = _value_gradient(k, args...)
+            vl, gradl = _value_gradient(literal, args...)
+            @test v ≈ vl rtol = 1e-12
+            for (gi, gil) in zip(grad, gradl)
+                @test _agree(gi, gil; rtol = 1e-10)
+            end
+            ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), args...;
+                active, native_forward_batch = false)
+            @test isempty(ad_call_findings(ad, args...))
+            @test !isempty(RK.js_source(k))
+        end
+    end
+
+    # Pure sign flip keeps statistics without a magnitude guard, even at b = 1e-200.
+    let k = prepare(ls_unit_sub_term; bound = (; x, y)),
+        literal = prepare(ls_unit_sub_term; bound = (; x, y), bound_statistics = false)
+        region = only(r.op for r in k.plan.recipes if r.op isa RK._LSRegion)
+        @test isempty(region.guarded)
+        @test k(a, 1e-200, sigma) ≈ literal(a, 1e-200, sigma) rtol = 1e-12
+    end
+
+    # A guarded live value produced inside a region's range declines the region cleanly.
+    let k = prepare(ls_unit_intervening; bound = (; x, w, g, y)),
+        literal = prepare(ls_unit_intervening; bound = (; x, w, g, y), bound_statistics = false)
+        @test !occursin("_ls_rss", string(code_expr(k)))
+        @test k(0.7, -0.3, z, sigma) ≈ literal(0.7, -0.3, z, sigma) rtol = 1e-12
+    end
+
+    # Runtime overflow/underflow/special-value guards preserve the authored order.
+    let n_edge = 200
+        x_big = fill(1e100, n_edge) .+ collect(1.0:n_edge) .* 1e90
+        y_edge = ones(n_edge)
+        k = prepare(ls_unit_div_after; bound = (; x = x_big, y = y_edge))
+        lit = prepare(ls_unit_div_after; bound = (; x = x_big, y = y_edge), bound_statistics = false)
+        @test occursin("_ls_rss", string(code_expr(k)))
+        # (1e210 * 1e100) / 1000 overflows to Inf in authored order, whereas 1e210 * 1e97 stays finite.
+        @test isequal(k(1e210, 0.8), lit(1e210, 0.8))
+        @test k(1e210, 0.8) === -Inf
+        @test k(1e-100, 0.8) ≈ lit(1e-100, 0.8) rtol = 1e-12
+        for b_edge in (0.0, -0.0)
+            @test k(b_edge, 0.8) ≈ lit(b_edge, 0.8) rtol = 1e-12
+        end
+        for b_edge in (Inf, -Inf, NaN)
+            @test isequal(k(b_edge, 0.8), lit(b_edge, 0.8))
+        end
+
+        # Underflow in authored (b * x) / s while regrouped b * (x / s) would remain nonzero.
+        x_tiny = fill(1e-100, n_edge) .+ collect(1.0:n_edge) .* 1e-105
+        ks = prepare(ls_unit_div_data_scalar; bound = (; x = x_tiny, s = 1e-100, y = y_edge))
+        ls = prepare(ls_unit_div_data_scalar; bound = (; x = x_tiny, s = 1e-100, y = y_edge), bound_statistics = false)
+        @test occursin("_ls_rss", string(code_expr(ks)))
+        @test isequal(ks(1e-220, 0.8), ls(1e-220, 0.8))
+        @test ks(0.7, 0.8) ≈ ls(0.7, 0.8) rtol = 1e-12
+
+        # Bind-time out-of-range data product (s = 0.0, or x = 1e200 and s = 1e200) keeps rows.
+        for (xd, sd, bd) in ((x_big, 0.0, 0.7), (fill(1e200, n_edge), 1e200, 1e110))
+            kd = prepare(ls_unit_div_data_scalar; bound = (; x = xd, s = sd, y = y_edge))
+            ld = prepare(ls_unit_div_data_scalar; bound = (; x = xd, s = sd, y = y_edge), bound_statistics = false)
+            @test isequal(kd(bd, 0.8), ld(bd, 0.8))
+        end
+
+        # Matrix product followed by division: bind-time and runtime guards prevent silent cancellation.
+        X_big = hcat(fill(1e200, n_edge), collect(1.0:n_edge) .* 1e198)
+        km = prepare(ls_unit_matrix_scalar; bound = (; X = X_big, s = 1e200, y = y_edge))
+        lm = prepare(ls_unit_matrix_scalar; bound = (; X = X_big, s = 1e200, y = y_edge), bound_statistics = false)
+        @test isequal(km([1e110, 1e110], 0.8), lm([1e110, 1e110], 0.8))
+        @test km([1e110, 1e110], 0.8) === -Inf
+
+        X_mid = hcat(fill(1e100, n_edge), collect(1.0:n_edge) .* 1e98)
+        km2 = prepare(ls_unit_matrix_scalar; bound = (; X = X_mid, s = 1000.0, y = y_edge))
+        lm2 = prepare(ls_unit_matrix_scalar; bound = (; X = X_mid, s = 1000.0, y = y_edge), bound_statistics = false)
+        @test occursin("_ls_rss", string(code_expr(km2)))
+        @test isequal(km2([1e210, 1e210], 0.8), lm2([1e210, 1e210], 0.8))
+        @test km2([1e210, 1e210], 0.8) === -Inf
+        @test km2([1e-100, -1e-100], 0.8) ≈ lm2([1e-100, -1e-100], 0.8) rtol = 1e-12
+
+        # Grouped live vector with one out-of-range entry falls back to authored rows.
+        gg = [mod1(i, 4) for i in 1:n_edge]
+        kg = prepare(ls_unit_grouped; bound = (; x = x_big, g = gg, y = y_edge))
+        lg = prepare(ls_unit_grouped; bound = (; x = x_big, g = gg, y = y_edge), bound_statistics = false)
+        @test occursin("_ls_rss", string(code_expr(kg)))
+        z_over = [1e210, 1e-100, 1e-100, 1e-100]
+        @test isequal(kg(z_over, 0.8), lg(z_over, 0.8))
+        @test kg(z_over, 0.8) === -Inf
+
+        # Abstract Real live scalar: Float64 uses statistics, Int/Float32 fall back cleanly.
+        ku = prepare(ls_unit_untyped; bound = (; x, y))
+        lu = prepare(ls_unit_untyped; bound = (; x, y), bound_statistics = false)
+        @test occursin("_ls_rss", string(code_expr(ku)))
+        for bu in (0.7, 2, 0.7f0)
+            @test ku(bu, 0.8) ≈ lu(bu, 0.8) rtol = 1e-6
+        end
+    end
+end
+
 end

@@ -229,6 +229,6 @@ _region_arms(@nospecialize(op)) = nothing
 _region_arms(op::_LSRegion) = (op.fast, op.literal)
 _region_arms(op::_BranchRegion) = (op.then_plan, op.else_plan)
 _region_with_arms(op::_LSRegion, first::Plan, second::Plan) =
-    _LSRegion(first, second, op.statistics, op.kernel)
+    _LSRegion(first, second, op.statistics, op.guarded, op.kernel)
 _region_with_arms(op::_BranchRegion, first::Plan, second::Plan) =
     _BranchRegion(op.branch, op.op, first, second)
