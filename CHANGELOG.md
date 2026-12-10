@@ -16,6 +16,36 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.622
+
+`cpp_source` translates Base operations helpers write in plain Julia, as
+Julia computes them (snag `cpp-source-jax-s-3b9a0201`, from Hilbert-space GP
+helpers): `maximum(f, x)`, `minimum(f, x)`, `all(f, x)`, `any(f, x)`,
+`sum(f, x)` and `prod(f, x)` for a named function `f` or `!` of one (over no
+entries, the error Julia throws, status 10 in the portable runtime, except
+where Julia defines a value: `maximum` of `abs` or `abs2`, `sum` and `prod`
+of `identity`, `abs` or `abs2`); `collect` and `repeat` of a vector or
+range; `sum(A; dims)` and `prod(A; dims)` of a matrix over a literal
+dimension; `Vector{T}(undef, n)` and `Matrix{T}(undef, m, n)`; `A .= x` and
+`A .op= x` into an array a helper owns; `for j in a, i in b`, whose `break`
+leaves the whole nest; `eps`, `floatmin`, `signbit`, `copysign`, `isequal`,
+`abs2` of a real number, and `===` and `!==` of numbers (equal bits) or of
+values of two types (`d === nothing` of a tuple `d`); types written
+`T{P...}` (`d isa Tuple{Real,Real}`); interpolated exception messages, which
+the exception runtime prints as Julia's `print` does (the portable runtime
+returns the status only); and helpers that return `nothing`, whose call is a
+statement wherever it is written (its value is the `nothing` 0.1.619 binds no
+storage for). Before, each
+raised `CppEmissionError` ("source construct `string` is not translated
+yet", "call to `maximum` ... has no C++ translation", "source body returns
+no numerical value"). `jax_source` translates `maximum`, `minimum` and
+`prod` of `f` over an array, `all` and `any` of `isfinite`, `isnan`,
+`isinf`, `signbit` and `!` of these, `signbit`, `isequal`, `eps`,
+`copysign` of an integer, `for j in a, i in b`, and `A .= x` and `A .op= x`
+into a local array of static shape or a fresh one
+(`Matrix{T}(undef, m, n) .= x`). A global numerical constant a helper reads
+stays a `cpp_source` refusal: numerical values remain runtime HAVE inputs.
+
 ## 0.1.621
 
 `jax_source` translates a local first assigned in the arms of a conditional and
