@@ -42,6 +42,15 @@ as `array[i]` as dotted statements (`y .~ Normal.(mu, sigma)`), which is how
 an `@rkppl` program usually states it; other loops become `@plate` cells.
 `loops = :plate` writes every loop as a `@plate`.
 
+Translating again costs about what rebinding an `@rkppl` model costs. The
+translations of one `@wren` definition with the same `loops` and the same
+conditioned names build on the last build an earlier one made, as the
+bindings of one `@rkppl` model do without a `KernelBuildCache`: other data
+values and row counts reuse that build, and the sampler and the workflow
+queries share its preparation. A translation whose program or parameter count
+differs (other element types, missing entries, another parameter extent)
+builds afresh.
+
 A statement without an RKPPL counterpart throws a [`TranslationError`](@ref).
 Requires WrenCore and WrenDists to be loaded.
 """

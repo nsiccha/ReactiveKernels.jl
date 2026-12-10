@@ -82,4 +82,40 @@ end
     end
 end
 
+# Every preparation of a shared build holds the same compiled bodies and model
+# functions, so the check keeps each one's answer for the world it read it in.
+# A method added to what one calls moves the world, and it is read again. What
+# reads a mutable value (a constant container of functions) is read on every
+# check: its contents can change in the same world.
+@testset "the program check reads a compiled body again in a new world" begin
+    PPL = ReactiveKernelsPPL
+    caller = Core.eval(@__MODULE__, :(module SamplerWorldCaller
+        _world_caller_helper(x) = x + 1
+        const _world_table = Any[exp]
+    end))
+    RGFs = ReactiveKernels.RuntimeGeneratedFunctions
+    RGFs.init(caller)
+    name = gensym(:world_helper)
+    Core.eval(PPL.PPLGeneratedModels, :($name(x) = 2x))
+    helper = getglobal(PPL.PPLGeneratedModels, name)
+    body = RGFs.RuntimeGeneratedFunction(caller, caller,
+        :(x -> $(GlobalRef(PPL.PPLGeneratedModels, name))(x)))
+    @test PPL._numerical_failure_witness(body) === nothing
+    # Kept for this world: the body and the model function it calls.
+    @test haskey(PPL._BODY_ANSWERS, typeof(body))
+    @test haskey(PPL._METHOD_ANSWERS, typeof(helper))
+    @test PPL._numerical_failure_witness(body) === nothing
+    Core.eval(PPL.PPLGeneratedModels,
+        :($name(x::Int) = $(GlobalRef(caller, :_world_caller_helper))(x)))
+    @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(body)))
+    @test PPL._numerical_failure_possible(body)
+    @test PPL._numerical_failure_possible((helper,))
+    # A body that reads a constant container is not kept.
+    reader = RGFs.RuntimeGeneratedFunction(caller, caller, :(x -> _world_table[1](x)))
+    @test PPL._numerical_failure_witness(reader) === nothing
+    @test !haskey(PPL._BODY_ANSWERS, typeof(reader))
+    caller._world_table[1] = caller._world_caller_helper
+    @test occursin("_world_caller_helper", repr(PPL._numerical_failure_witness(reader)))
+end
+
 end

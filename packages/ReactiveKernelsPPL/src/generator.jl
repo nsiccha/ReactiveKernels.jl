@@ -102,11 +102,15 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
         "[generator] build_kernel requires a bound plan (bind_data first)"))
     layout = assign_layout(plan)
     def = _kernel_expr(plan, layout; validated = true)
+    program = _program_identity(def)
+    # This build generated `program` from `plan`, so the first query of the
+    # build need not generate it again to check it (`_check_built_program`).
+    _record_checked_program!(plan, program)
     if cache !== nothing
         spec, replay = _cached_build_spec(cache, def)
         _register_packed_check!(spec, layout)
         replay === nothing || _record_replayed_build!(cache, replay, spec, layout)
-        return (; spec, layout, program = _program_identity(def))
+        return (; spec, layout, program)
     end
     owner = _structural_cache(plan).model_builds
     # A package-image workload prepares its example in that image's evaluation
@@ -114,7 +118,7 @@ function _build_kernel_latest(plan::StructuralPlan, cache=nothing)
     spec = owner isa _ModelBuilds && ReactiveKernels._image_target_module() === nothing ?
         _model_build_spec(owner, def, layout) :
         _fresh_build_spec(def, layout)
-    return (; spec, layout, program = _program_identity(def))
+    return (; spec, layout, program)
 end
 
 _fresh_build_spec(def, layout) = _register_packed_check!(_eval_kernel_def(def), layout)

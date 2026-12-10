@@ -88,6 +88,12 @@ RKPPLModel(ast, mod, fixed, rewrites, conditioned) =
     RKPPLModel(ast, mod, fixed, rewrites, conditioned, last(_documentation_source(ast)))
 RKPPLModel(ast, mod) = RKPPLModel(ast, mod, Dict{Symbol,ColumnData}(), Expr[], Dict{Symbol,ColumnData}())
 RKPPLModel(ast, mod, fixed) = RKPPLModel(ast, mod, fixed, Expr[])
+# `RKPPLModel(ast, mod)` with the owner `builds` (`_shared_owner`).
+function _model_with_owner(ast, mod, builds::_ModelBuilds)
+    m = RKPPLModel(ast, mod)
+    return RKPPLModel(m.ast, m.mod, m.fixed, m.rewrites, m.conditioned, m.documentation,
+        m.marginalized, m.chains, m.marginal_values, builds)
+end
 RKPPLModel(ast, mod, fixed, rewrites) = RKPPLModel(ast, mod, fixed, rewrites, Dict{Symbol,ColumnData}())
 
 """Inputs bound to a captured program, awaiting explicit observations.
