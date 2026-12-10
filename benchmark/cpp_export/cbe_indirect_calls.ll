@@ -43,3 +43,14 @@ define i32 @callback_variadic(ptr %f) {
   %r = call i32 (i32, ...) %f(i32 3, i32 4, i32 7, i32 9)
   ret i32 %r
 }
+
+; A constant cast of a known function must keep a function-pointer source,
+; rather than writeOperand's generic void* representation of a global.
+define i64 @callback_known_target(i64 %x) {
+  %r = add i64 %x, 1
+  ret i64 %r
+}
+define i64 @callback_known_cast(i64 %x) {
+  %r = call addrspace(1) i64 addrspacecast (ptr @callback_known_target to ptr addrspace(1))(i64 %x)
+  ret i64 %r
+}

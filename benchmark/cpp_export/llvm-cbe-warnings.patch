@@ -1,5 +1,5 @@
 diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
-index 5defc90..4a987d0 100644
+index 5defc90..629b539 100644
 --- a/lib/Target/CBackend/CBackend.cpp
 +++ b/lib/Target/CBackend/CBackend.cpp
 @@ -25,6 +25,7 @@
@@ -416,7 +416,7 @@ index 5defc90..4a987d0 100644
    return LoweredAny;
  }
  
-@@ -5006,13 +5205,16 @@ void CWriter::visitCallInst(CallInst &I) {
+@@ -5006,33 +5205,26 @@ void CWriter::visitCallInst(CallInst &I) {
    // parameter instead of passing it to the call.
    const AttributeList &PAL = I.getAttributes();
    bool isStructRet = I.hasStructRetAttr();
@@ -436,20 +436,46 @@ index 5defc90..4a987d0 100644
    }
  
    if (I.isTailCall())
-@@ -5041,8 +5243,10 @@ void CWriter::visitCallInst(CallInst &I) {
+     Out << " /*tail*/ ";
+ 
+-  // If we are calling anything other than a function, then we need to cast
+-  // since it will be an opaque pointer.
++  // Recover the call type of an opaque pointer by copying its bits.
+   bool NeedsCast = !isa<Function>(Callee);
+ 
+-  // GCC is a real PITA.  It does not permit codegening casts of functions to
+-  // function pointers if they are in a call (it generates a trap instruction
+-  // instead!).  We work around this by inserting a cast to void* in between
+-  // the function and the function pointer cast.  Unfortunately, we can't just
+-  // form the constant expression here, because the folder will immediately
+-  // nuke it.
+-  //
+-  // Note finally, that this is completely unsafe.  ANSI C does not guarantee
+-  // that void* and function pointers have the same size. :( To deal with this
+-  // in the common case, we handle casts where the number of arguments passed
+-  // match exactly.
++  // A cast of a known function uses a function-pointer source in the helper,
++  // avoiding the object-pointer conversion in writeOperand(Function).
+   if (ConstantExpr *CE = dyn_cast<ConstantExpr>(Callee))
+     if (CE->isCast())
+       if (Function *RF = dyn_cast<Function>(CE->getOperand(0))) {
+@@ -5041,9 +5233,12 @@ void CWriter::visitCallInst(CallInst &I) {
        }
  
    if (NeedsCast) {
 -    // Ok, just cast the pointer type.
 -    Out << "((" << getFunctionName(&I) << "*)(void*)";
+-    writeOperand(Callee, ContextCasted);
 +    headerUseFunctionPointerCopy();
 +    Out << getFunctionName(&I) << "_from_bits(";
 +    if (isa<Function>(Callee))
-+      Out << "(void (*)(void))";
-     writeOperand(Callee, ContextCasted);
++      Out << "(void (*)(void))" << GetValueName(Callee);
++    else
++      writeOperand(Callee, ContextCasted);
      Out << ')';
    } else {
-@@ -5100,6 +5304,8 @@ void CWriter::visitCallInst(CallInst &I) {
+     cwriter_assert(isa<Function>(Callee));
+@@ -5100,6 +5295,8 @@ void CWriter::visitCallInst(CallInst &I) {
      PrintedArg = true;
    }
    Out << ')';
@@ -458,7 +484,7 @@ index 5defc90..4a987d0 100644
  }
  
  /// visitBuiltinCall - Handle the call to the specified builtin.  Returns true
-@@ -5599,25 +5805,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
+@@ -5599,25 +5796,45 @@ void CWriter::printGEPExpression(Value *Ptr, unsigned NumOperands,
    Out << ')';
  }
  
@@ -515,7 +541,7 @@ index 5defc90..4a987d0 100644
    if (IsUnaligned) {
      headerUseUnalignedLoad();
      Out << "__UNALIGNED_LOAD__(";
-@@ -5639,6 +5865,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
+@@ -5639,6 +5856,7 @@ void CWriter::writeMemoryAccess(Value *Operand, Type *OperandType,
    if (IsUnaligned) {
      Out << ")";
    }
@@ -523,7 +549,7 @@ index 5defc90..4a987d0 100644
  }
  
  void CWriter::visitLoadInst(LoadInst &I) {
-@@ -5651,9 +5878,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
+@@ -5651,9 +5869,11 @@ void CWriter::visitLoadInst(LoadInst &I) {
  void CWriter::visitStoreInst(StoreInst &I) {
    CurInstr = &I;
  
@@ -538,7 +564,7 @@ index 5defc90..4a987d0 100644
    Value *Operand = I.getOperand(0);
    unsigned BitMask = 0;
    if (IntegerType *ITy = dyn_cast<IntegerType>(Operand->getType()))
-@@ -5666,6 +5895,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
+@@ -5666,6 +5886,8 @@ void CWriter::visitStoreInst(StoreInst &I) {
    writeOperand(Operand, BitMask ? ContextNormal : ContextCasted);
    if (BitMask)
      Out << ") & " << BitMask << ")";

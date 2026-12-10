@@ -11,6 +11,7 @@ struct state { struct callbacks *table; unsigned calls, destroyed; };
 uint64_t callback_loop(void *, void *, uint64_t);
 double callback_float(double (*)(double, double), double);
 uint32_t callback_variadic(uint32_t (*)(uint32_t, ...));
+uint64_t callback_known_cast(uint64_t);
 
 static uint64_t later(void *p, uint64_t i) {
   struct state *s = p;
@@ -51,7 +52,9 @@ int main(void) {
   }
   double f = callback_float(scale, -4.0);
   uint32_t v = callback_variadic(sum);
-  if (f != -10.0 || v != 20) return 1;
-  printf("float %.17g variadic %u\n", f, (unsigned)v);
+  uint64_t k = callback_known_cast(42);
+  if (f != -10.0 || v != 20 || k != 43) return 1;
+  printf("float %.17g variadic %u known %llu\n", f, (unsigned)v,
+         (unsigned long long)k);
   return 0;
 }
