@@ -102,10 +102,13 @@ mutable struct _CppContext
     # Locals the arms of an enclosing conditional assign first and this path
     # has not assigned yet, with that conditional's `_CppBranchLocal`.
     pending::Dict{Symbol,Any}
+    # Range proofs owned by enclosing runtime loops. Helpers start afresh;
+    # lexical subcontexts share a loop's collected, pure pre-loop checks.
+    bounds::Vector{Any}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
     String[], Set{String}(), Dict{String,Int}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
-    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}())
+    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}(), Any[])
 
 _cpp_error_text(ctx, parts...) = string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
@@ -300,7 +303,7 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.numbers, ctx.stack, Any[], declarations,
-                ctx.features, ctx.helpers, unbound, ctx.ownership, pending)
+                ctx.features, ctx.helpers, unbound, ctx.ownership, pending, copy(ctx.bounds))
 end
 
 # A namespace-scope helper has no locals or storage from its caller. Its name
@@ -314,6 +317,7 @@ function _cpp_helper_context(ctx; mod = ctx.source_module, captures = ctx.captur
     union!(sub.taken, _cpp_rule_slot.(_CPP_RULE_SCALAR))
     sub.numbers = Dict{String,Int}()
     sub.ownership = _CppOwnership()
+    empty!(sub.bounds)
     sub
 end
 
@@ -860,7 +864,8 @@ function _cpp_assign!(ctx, lhs, value)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_index(child, _cpp_expr(child, lhs.args[2]))
         append!(ctx.lines, child.lines)
-        _cpp_store!(ctx, array.code, index, value.code)
+        proof = _cpp_bounds_proof!(ctx, array, lhs.args[1], lhs.args[2])
+        _cpp_store!(ctx, array.code, index, value.code; proof)
         return value
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
@@ -1388,19 +1393,26 @@ function _cpp_statement!(ctx, ex)
                 else
                     child.locals[iterator.args[1]] = iteration
                 end
+                _cpp_bounds_loop!(child, ctx, iterator.args[1], iteration, iterable.T, sequence, ex.args[2])
                 _cpp_body!(child, ex.args[2])
                 child
             end
+            proofs = _cpp_bounds_lines(child, ctx)
+            splice!(ctx.lines, (head + 1):head, proofs)
+            head += length(proofs)
             # The mark goes between the sequence and the loop.
             mark = _cpp_loop_mark!(ctx, child.lines)
             if mark !== nothing
                 insert!(ctx.lines, head + 1, pop!(ctx.lines))
+                head += 1
                 release = _cpp_loop_release(mark, _cpp_loop_roots(ctx, ex))
                 pushfirst!(child.lines, release)
             end
             append!(ctx.lines, "  " .* child.lines)
             append!(ctx.returns, child.returns)
             _cpp_line!(ctx, "}")
+            proof = length(child.bounds) > length(ctx.bounds) ? last(child.bounds) : nothing
+            _cpp_bounds_version!(ctx, head, proof, ex.args[2])
             mark === nothing || push!(ctx.lines, release)
             return
         elseif ex.head === :while
@@ -1623,7 +1635,10 @@ function _cpp_expr(ctx, ex)
         append!(ctx.lines, child.lines)
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
         _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index)
-        code = "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")"
+        proof = _cpp_bounds_proof!(ctx, array, ex.args[1], ex.args[2])
+        code = proof === nothing ?
+            "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")" :
+            "rk_cpp::bounded_get(rk_context, $(array.code), $(_cpp_index(ctx, index)), $proof)"
         eltype(array.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(array.T))
     elseif ex.head === :tuple
@@ -3287,6 +3302,7 @@ end
 
 include("cpp_loops.jl")
 include("cpp_portable.jl")
+include("cpp_bounds.jl")
 include("cpp_complex.jl")
 include("cpp_fft.jl")
 include("cpp_errors.jl")
