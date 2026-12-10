@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.633
+
+Portable C++ dense `Float64`/`Float32` matrix-vector products and their
+transposed forms use an owned mathematical derivative graph. Generated
+vector-result rule adapters select the active inputs' graph cuts and accept
+matrix inputs and residuals. Immutable caller arrays retain their pointer
+and dimensions for reverse; call-owned arrays, including offset views, are
+snapshotted. Each rule releases its own temporary storage after publishing
+its result and tape. Dimensions remain runtime inputs.
+
+**Breaking:** these products now default to Eigen and require its headers
+when compiling emitted C++. Define `RK_CPP_MATVEC_LOOP` to retain a build
+without Eigen headers, or `RK_CPP_MATVEC_BLAS` to use native LP64 CBLAS with
+an explicitly linked BLAS library. The maintainer exporter offers
+`--matvec loop|eigen|blas`; its defaults are loops for plain C and Eigen for
+WebAssembly. All three choices use the same generated mathematical reverse.
+Native Julia multiplication continues to use its ordinary linear algebra.
+
 ## 0.1.632
 
 On Julia 1.12 and later, an ordinary helper comprehension such as

@@ -19,8 +19,12 @@
 #
 # Lifetimes. Enzyme gives a custom rule no protection for memory its pointer
 # arguments reach, so the augmented forward returns, as Enzyme's tape, a copy of
-# every residual the reverse cut reads (the rule's `stage_residuals`: inputs,
-# the result or intermediates). Enzyme keeps a returned tape value in its own
+# every call-owned residual the reverse cut reads (the rule's `stage_residuals`:
+# inputs, the result or intermediates). Portable entry inputs are immutable
+# through the complete forward/reverse entry, so their residuals retain the
+# pointer and extents instead. The allocation registry distinguishes them
+# from call-owned arrays, including views starting inside those allocations.
+# Enzyme keeps a returned tape value in its own
 # caches until the reverse, so the tape costs no allocation of the rule's own
 # when it is a value: nothing when the reverse cut reads no residual, the
 # residual itself when it reads one Float64 or Float32 scalar, and a struct of
@@ -29,7 +33,7 @@
 # a struct tape from libEnzyme `d446e665` (native `dogfood` line) on; earlier
 # builds stop `opt` (Enzyme snag `static-c-custom-1a9b45fd`; reproducers in
 # benchmark/cpp_export/enzyme_custom_rules). Any other set of residuals, a
-# vector or an integer among them, is copied into one heap block, which the
+# vector or an integer among them, is retained in one heap block, which the
 # reverse reads and frees: a vector has no fixed size. In the portable runtime
 # the block comes from the call's workspace and goes back to it, as the
 # call's arrays do (`rk_cpp::workspace_take`, `workspace_give`). A failed portable
@@ -57,10 +61,12 @@
 # Coverage. The result is one Float64 or Float32 scalar, or a vector of
 # Float64, Float32, ComplexF64 or ComplexF32; inputs are Float64/Float32 or
 # Int64/Int32/Bool scalars, or vectors of Float64, Float32, Int64, Int32,
-# ComplexF64 or ComplexF32. A complex cotangent is Enzyme's ∂L/∂re + i ∂L/∂im,
+# ComplexF64 or ComplexF32, and matrices in the portable runtime.
+# A complex cotangent is Enzyme's ∂L/∂re + i ∂L/∂im,
 # the layout of a complex shadow. A rule without a reverse branch is refused.
-# The reverse runs the cut of every differentiable input (the C ABI carries no
-# activity), and forward mode is not registered: static Enzyme's forward mode
+# Vector-result adapters select the staged cut from shadow pointer identity;
+# scalar-result adapters still run the cut of every differentiable input.
+# Forward mode is not registered: static Enzyme's forward mode
 # differentiates the generated primal function as ordinary code.
 
 # The helper definitions the emitted code calls, in order. A source body's
@@ -100,8 +106,10 @@ function _cpp_rule_kind(T)
     T in _CPP_RULE_SCALAR && return :float
     T in _CPP_RULE_INTEGER && return :integer
     T <: Vector && eltype(T) in _CPP_RULE_ELEMENT && return :vector
+    T <: Matrix && eltype(T) in _CPP_RULE_ELEMENT && return :matrix
     nothing
 end
+_cpp_rule_array(T) = _cpp_rule_kind(T) in (:vector, :matrix)
 _cpp_rule_vector_result(T) = T isa Type && T <: Vector && eltype(T) in _CPP_RULE_RESULT_ELEMENT
 
 _cpp_operand(ctx, x) = _cpp_value(ctx, x isa _CppValue ? x : _cpp_literal(ctx, x))
@@ -179,7 +187,10 @@ function _cpp_derivative_rule_call(ctx, rule, args)
         _cpp_rule_kind(T) === nothing && _cpp_error(ctx, "derivative_rule `", Name,
             "` input `", input, "` has type ", T, "; C++ rule adapters take Float64, ",
             "Float32, Int64, Int32 or Bool scalars and vectors of Float64, Float32, ",
-            "Int64, Int32, ComplexF64 or ComplexF32")
+            "Int64, Int32, ComplexF64 or ComplexF32, and matrices in the portable runtime")
+        _cpp_rule_kind(T) === :matrix && !_cpp_is_portable(ctx) && _cpp_error(ctx,
+            "matrix rule inputs need the portable C++ runtime")
+        _cpp_rule_kind(T) === :matrix && push!(ctx.features, :matrix)
     end
     !_cpp_rule_has_reverse(rule) && _cpp_error(ctx, "derivative_rule `", Name, "` has no reverse ",
         "branch; cpp_source registers the rule's reverse pass with static Enzyme")
@@ -191,9 +202,11 @@ function _cpp_derivative_rule_call(ctx, rule, args)
     for (value, S) in zip(values, types)
         kind = _cpp_rule_kind(S)
         n = _cpp_name!(child, :rule_input)
-        if kind === :vector
+        if kind in (:vector, :matrix)
             _cpp_line!(child, "auto&& $n = $(value.code);")
-            push!(call, "rk_cpp::data_of($n)", "rk_cpp::length($n)")
+            push!(call, "rk_cpp::data_of($n)")
+            append!(call, kind === :matrix ? ["rk_cpp::size($n, int64_t(1))", "rk_cpp::size($n, int64_t(2))"] :
+                                            ["rk_cpp::length($n)"])
         else
             _cpp_line!(child, "$(_cpp_type(S)) $n = $(value.code);")
             push!(call, kind === :float ? "&$n" : n)
@@ -233,7 +246,7 @@ function _cpp_rule_functions!(ctx, rule, types)
     out = _cpp_name!(ctx, :rule_out)
     tape = _cpp_name!(ctx, :rule_tape)
     push!(ctx.taken, "rk_context_shadow", "rk_caller_context", "rk_caller_context_shadow")
-    element(S) = _cpp_type(_cpp_rule_kind(S) === :vector ? eltype(S) : S)
+    element(S) = _cpp_type(_cpp_rule_array(S) ? eltype(S) : S)
     # Parameters of the primal, and of the augmented forward and reverse, where
     # Enzyme passes every argument followed by its shadow.
     primal_params, dual_params = String[], String[]
@@ -246,9 +259,12 @@ function _cpp_rule_functions!(ctx, rule, types)
             push!(primal_params, "$t $x")
             push!(dual_params, "$t $x", "$t $(x)_shadow")
         else
-            push!(primal_params, "const $t* $(x)_data", "int64_t $(x)_size")
-            push!(dual_params, "const $t* $(x)_data", "const $t* $(x)_data_shadow",
-                  "int64_t $(x)_size", "int64_t $(x)_size_shadow")
+            push!(primal_params, "const $t* $(x)_data")
+            push!(dual_params, "const $t* $(x)_data", "const $t* $(x)_data_shadow")
+            for dim in (kind === :matrix ? (:rows, :cols) : (:size,))
+                push!(primal_params, "int64_t $(x)_$dim")
+                push!(dual_params, "int64_t $(x)_$dim", "int64_t $(x)_$(dim)_shadow")
+            end
         end
     end
     # The cut's signature names bound to the generated function's inputs.
@@ -264,10 +280,18 @@ function _cpp_rule_functions!(ctx, rule, types)
                 _CppValue(x, S)
             else
                 n = _cpp_name!(child, signature[i])
-                push!(child.lines, "rk_cpp::view<$input_type> $n{$(x)_data, $(x)_size};")
+                if kind === :matrix
+                    push!(child.lines, "rk_cpp::matrix_view<$input_type> $n{$(x)_data, $(x)_rows, $(x)_cols};")
+                else
+                    push!(child.lines, "rk_cpp::view<$input_type> $n{$(x)_data, $(x)_size};")
+                end
                 _CppValue(n, S)
             end
             child.locals[signature[i]] = value
+        end
+        if portable
+            scope = _cpp_name!(child, :rule_temporaries)
+            push!(child.lines, "rk_cpp::rule_scope $scope{rk_context, rk_context.first};")
         end
         child
     end
@@ -329,7 +353,7 @@ function _cpp_rule_functions!(ctx, rule, types)
         elseif tape_kind === :heap
             size = _cpp_name!(augment, :tape_bytes)
             push!(lines, "std::size_t $size = 0;")
-            append!(lines, _cpp_rule_heap_size_lines(size, residuals, element))
+            append!(lines, _cpp_rule_heap_size_lines(size, residuals, element; portable))
             buffer = _cpp_name!(augment, :tape_buffer)
             # The portable runtime takes the tape from the call's workspace.
             push!(lines, "unsigned char* $buffer = static_cast<unsigned char*>(" *
@@ -338,7 +362,7 @@ function _cpp_rule_functions!(ctx, rule, types)
                          "if ($buffer == nullptr) throw std::bad_alloc();")
             cursor = _cpp_name!(augment, :tape_cursor)
             push!(lines, "unsigned char* $cursor = $buffer;")
-            append!(lines, _cpp_rule_heap_write_lines(cursor, residuals, element))
+            append!(lines, _cpp_rule_heap_write_lines(cursor, residuals, element; portable))
             push!(lines, "return $buffer;")
         end
         append!(augment.lines, lines)
@@ -407,6 +431,10 @@ function _cpp_rule_helpers!(ctx, name, definitions)
     end
     symbols = [name * suffix for suffix in
         ("", "_tape", "_augment", "_reverse", "_emit", "_emit_augment", "_emit_reverse")]
+    for definition in definitions
+        append!(symbols, (m.match for m in eachmatch(Regex("\\b" * name * "_activity[0-9]+_(?:augment|reverse)\\b"), definition)))
+    end
+    unique!(symbols)
     append!(symbols, ["__enzyme_register_gradient_" * name,
                       "__enzyme_register_gradient_" * name * "_emit"])
     _cpp_shared_helper!(ctx, join(definitions, "\n"), symbols)
@@ -450,7 +478,7 @@ function _cpp_rule_residuals!(ctx, augment, names, Name)
         r = _cpp_operand(augment, augment.locals[name])
         _cpp_rule_kind(r.T) === nothing && _cpp_error(ctx, "derivative_rule `", Name,
             "` retains `", name, "` of type ", r.T, " for its reverse; C++ rule adapters ",
-            "retain numerical scalars and vectors")
+            "retain numerical scalars, vectors and matrices")
         n = _cpp_name!(augment, name)
         _cpp_line!(augment, "auto&& $n = $(r.code);")
         push!(residuals, _CppValue(n, r.T))
@@ -458,24 +486,35 @@ function _cpp_rule_residuals!(ctx, augment, names, Name)
     residuals
 end
 
-# Residuals in a heap block: 8 bytes per scalar; per vector its length, then
-# its elements padded to 8 bytes.
-function _cpp_rule_heap_size_lines(size, residuals, element)
+# Array residuals store two extents and a pointer in three 8-byte slots. A null
+# pointer denotes a snapshot following that header; otherwise it is immutable
+# caller storage, whose lifetime includes the entry's reverse pass. Exception
+# runtime arrays have no context ownership registry and are always copied.
+_cpp_rule_borrowable(r, portable) = portable ?
+    "rk_cpp::rule_borrowable(rk_context, rk_cpp::data_of($(r.code)))" : "false"
+function _cpp_rule_heap_size_lines(size, residuals, element; portable = false)
     map(residuals) do r
-        _cpp_rule_kind(r.T) === :vector ?
-            "$size += 8 + ((sizeof($(element(r.T))) * static_cast<std::size_t>(rk_cpp::length($(r.code))) + 7) / 8) * 8;" :
+        _cpp_rule_array(r.T) ?
+            "$size += 24 + ($(_cpp_rule_borrowable(r, portable)) ? 0 : " *
+                "((sizeof($(element(r.T))) * static_cast<std::size_t>(rk_cpp::length($(r.code))) + 7) / 8) * 8);" :
             "$size += 8;"
     end
 end
 
-function _cpp_rule_heap_write_lines(cursor, residuals, element)
+function _cpp_rule_heap_write_lines(cursor, residuals, element; portable = false)
     map(residuals) do r
         e = element(r.T)
-        if _cpp_rule_kind(r.T) === :vector
-            "{ const int64_t rk_n = rk_cpp::length($(r.code)); " *
-                "std::memcpy($cursor, &rk_n, sizeof rk_n); $cursor += 8; " *
+        if _cpp_rule_array(r.T)
+            matrix = _cpp_rule_kind(r.T) === :matrix
+            rows = matrix ? "rk_cpp::size($(r.code), int64_t(1))" : "rk_cpp::length($(r.code))"
+            cols = matrix ? "rk_cpp::size($(r.code), int64_t(2))" : "int64_t(1)"
+            "{ const int64_t rk_rows = $rows, rk_cols = $cols, rk_n = rk_rows * rk_cols; " *
+                "const $e* rk_p = $(_cpp_rule_borrowable(r, portable)) ? rk_cpp::data_of($(r.code)) : nullptr; " *
+                "std::memcpy($cursor, &rk_rows, 8); std::memcpy($cursor + 8, &rk_cols, 8); " *
+                "std::memset($cursor + 16, 0, 8); std::memcpy($cursor + 16, &rk_p, sizeof rk_p); $cursor += 24; " *
+                "if (rk_p == nullptr) { " *
                 "if (rk_n > 0) std::memcpy($cursor, rk_cpp::data_of($(r.code)), sizeof($e) * static_cast<std::size_t>(rk_n)); " *
-                "$cursor += ((sizeof($e) * static_cast<std::size_t>(rk_n) + 7) / 8) * 8; }"
+                "$cursor += ((sizeof($e) * static_cast<std::size_t>(rk_n) + 7) / 8) * 8; } }"
         else
             "{ const $e rk_v = $(r.code); std::memcpy($cursor, &rk_v, sizeof rk_v); $cursor += 8; }"
         end
@@ -485,11 +524,17 @@ end
 function _cpp_rule_heap_read!(lines, reverse, back, signature, residuals, cursor, element)
     for (name, r) in zip(signature, residuals)
         e, n = element(r.T), _cpp_name!(reverse, name)
-        if _cpp_rule_kind(r.T) === :vector
+        if _cpp_rule_array(r.T)
             length_name = _cpp_name!(reverse, Symbol(name, :_length))
-            push!(lines, "int64_t $length_name = 0; std::memcpy(&$length_name, $cursor, sizeof $length_name); $cursor += 8;")
-            push!(lines, "rk_cpp::view<$e> $n{reinterpret_cast<const $e*>($cursor), $length_name};")
-            push!(lines, "$cursor += ((sizeof($e) * static_cast<std::size_t>($length_name) + 7) / 8) * 8;")
+            rows, cols, pointer = (_cpp_name!(reverse, Symbol(name, s)) for s in (:_rows, :_cols, :_pointer))
+            push!(lines, "int64_t $rows = 0, $cols = 0; const $e* $pointer = nullptr;",
+                "std::memcpy(&$rows, $cursor, 8); std::memcpy(&$cols, $cursor + 8, 8);",
+                "std::memcpy(&$pointer, $cursor + 16, sizeof $pointer); $cursor += 24;",
+                "const int64_t $length_name = $rows * $cols;")
+            view = _cpp_rule_kind(r.T) === :matrix ? "matrix_view" : "view"
+            dims = view == "matrix_view" ? "$rows, $cols" : length_name
+            push!(lines, "rk_cpp::$view<$e> $n{$pointer == nullptr ? reinterpret_cast<const $e*>($cursor) : $pointer, $dims};")
+            push!(lines, "if ($pointer == nullptr) $cursor += ((sizeof($e) * static_cast<std::size_t>($length_name) + 7) / 8) * 8;")
         else
             push!(lines, "$e $n{}; std::memcpy(&$n, $cursor, sizeof $n); $cursor += 8;")
         end
@@ -512,7 +557,7 @@ function _cpp_rule_accumulate!(ctx, back, back_spec, a)
         kind, e = _cpp_rule_kind(S), element(S)
         if kind === :float
             _cpp_line!(back, "if ($(x)_shadow != $x) *const_cast<$e*>($(x)_shadow) += $(c.code);")
-        elseif kind === :vector
+        elseif kind in (:vector, :matrix)
             # A complex cotangent of a real input has no C++ conversion: the
             # graph takes its real part (`real.(...)`).
             _cpp_is_complex(eltype(c.T)) && !_cpp_is_complex(eltype(S)) && _cpp_error(ctx,
@@ -520,11 +565,15 @@ function _cpp_rule_accumulate!(ctx, back, back_spec, a)
                 "` is a ", c.T, "; the graph must return its real part")
             cn = _cpp_name!(back, Symbol(name, :_cotangent))
             _cpp_line!(back, "auto&& $cn = $(c.code);")
-            _cpp_guard!(back, "rk_cpp::length($cn) != $(x)_size", 1,
+            length_code = kind === :matrix ? "($(x)_rows * $(x)_cols)" : "$(x)_size"
+            shape_error = kind === :matrix ?
+                "rk_cpp::size($cn, int64_t(1)) != $(x)_rows || rk_cpp::size($cn, int64_t(2)) != $(x)_cols" :
+                "rk_cpp::length($cn) != $length_code"
+            _cpp_guard!(back, shape_error, 1,
                         "std::length_error(\"RK rule cotangent length\")")
             _cpp_line!(back, "if ($(x)_data_shadow != $(x)_data) { " *
                 "$e* rk_d = const_cast<$e*>($(x)_data_shadow); " *
-                "for (int64_t rk_i = 0; rk_i < $(x)_size; ++rk_i) " *
+                "for (int64_t rk_i = 0; rk_i < $length_code; ++rk_i) " *
                 "rk_d[rk_i] += rk_cpp::data_of($cn)[rk_i]; }")
         else
             _cpp_error(ctx, "derivative_rule `", Name, "` input `", Inputs[i], "` of ",
@@ -538,7 +587,7 @@ end
 # allocates the result there, and the emit copies the block into it.
 #
 #   result block: [length][gradient block or null][elements]
-#   gradient block: [length][padding][covector elements, padded to 8 bytes][residuals]
+#   gradient block: [length][activity mask][covector elements, padded to 8 bytes][residuals]
 #
 # The stage's augmented forward makes both blocks; the emit gives the result
 # block back, returns the gradient block as its tape, and its reverse adds the
@@ -590,6 +639,83 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
     push!(definitions, _cpp_rule_definition("RK_CPP_NOINLINE static void $(fname)_emit($(join(eparams, ", ")))",
                                             emit_lines(nothing), ""))
     D == 0 && return definitions
+    hparams = ["void** $handle", "void** $(handle)_shadow", "int64_t* $len", "int64_t* $(len)_shadow"]
+    aparams = [context === nothing ? String[] :
+               ["rk_cpp::context& rk_context", "rk_cpp::context& rk_context_shadow"]; dual_params; hparams]
+    rparams = [context === nothing ? String[] :
+               ["rk_cpp::context& rk_caller_context", "rk_cpp::context& rk_caller_context_shadow"];
+               dual_params; hparams; "void* $tape"]
+    arguments(parameters) = join(last.(split.(parameters)), ", ")
+    masks = Int[]
+    mask = D
+    while mask != 0
+        push!(masks, mask)
+        mask = (mask - 1) & D
+    end
+    reverse!(masks)
+    for mask in masks
+        cut = (; a..., D = mask, fname = "$(fname)_activity$mask")
+        append!(definitions, _cpp_rule_vector_cut!(ctx, rule, cut, bound, T,
+                                                   handle, len, stage_lines, covector_bytes))
+    end
+    # Enzyme's registered-rule ABI gives a constant pointer its primal pointer
+    # as shadow. This selects the graph's cuts; no activity annotation is added
+    # to the differentiated program.
+    choices = String[]
+    for (i, S) in enumerate(a.types)
+        bit = 1 << (i - 1)
+        D & bit == 0 && continue
+        x = a.inputs[i]
+        pointer = _cpp_rule_kind(S) === :float ? x : "$(x)_data"
+        push!(choices, "($(pointer)_shadow != $pointer ? $bit : 0)")
+    end
+    select = _cpp_subcontext(ctx)
+    _cpp_rule_data_only_guards!(select, a)
+    push!(select.lines, "const int64_t rk_activity = " * join(choices, " | ") * ";",
+          "switch (rk_activity) {")
+    for mask in masks
+        push!(select.lines, "case $mask: return $(fname)_activity$(mask)_augment($(arguments(aparams)));")
+    end
+    push!(select.lines, "default:", "  $fname($(arguments(params)));",
+          "  if ($(handle)_shadow != $handle) *$(handle)_shadow = *$handle;",
+          "  if ($(len)_shadow != $len) *$(len)_shadow = *$len;",
+          "  return nullptr;", "}")
+    push!(definitions, _cpp_rule_definition("static void* $(fname)_augment($(join(aparams, ", ")))",
+                                            select.lines, "nullptr"))
+    reverse_lines = String["if ($tape == nullptr) return;", "int64_t rk_activity = 0;",
+        "std::memcpy(&rk_activity, static_cast<const unsigned char*>($tape) + 8, sizeof rk_activity);",
+        "switch (rk_activity) {"]
+    for mask in masks
+        push!(reverse_lines, "case $mask: $(fname)_activity$(mask)_reverse($(arguments(rparams))); return;")
+    end
+    push!(reverse_lines, "}")
+    push!(definitions, _cpp_rule_definition("static void $(fname)_reverse($(join(rparams, ", ")))",
+                                            reverse_lines, ""))
+    push!(definitions, _cpp_rule_registration(fname; portable))
+    # The emit's augmented forward and reverse.
+    ehparams = [context === nothing ? String[] :
+                ["rk_cpp::context& rk_context", "rk_cpp::context& rk_context_shadow"];
+                "void** $handle"; "void** $(handle)_shadow"; "$e* $out"; "$e* $(out)_shadow";
+                "int64_t $len"; "int64_t $(len)_shadow"]
+    push!(definitions, _cpp_rule_definition("static void* $(fname)_emit_augment($(join(ehparams, ", ")))",
+                                            emit_lines(true), "nullptr"))
+    rlines = String["if ($(out)_shadow == nullptr || $(out)_shadow == $out) return;",
+        "$e* rk_c = $tape == nullptr ? nullptr : reinterpret_cast<$e*>(static_cast<unsigned char*>($tape) + 16);",
+        "for (int64_t rk_i = 0; rk_i < $len; ++rk_i) { " *
+            "if (rk_c != nullptr) rk_c[rk_i] += $(out)_shadow[rk_i]; $(out)_shadow[rk_i] = $e{}; }"]
+    ereverse = replace.(ehparams, "rk_context" => "rk_caller_context")
+    push!(definitions, _cpp_rule_definition("static void $(fname)_emit_reverse($(join([ereverse; "void* $tape"], ", ")))",
+                                            rlines, ""))
+    push!(definitions, _cpp_rule_registration("$(fname)_emit"; portable))
+    definitions
+end
+
+# One pair per structural activity cut. Each cut keeps only its own residuals;
+# dimensions and numerical data never select or replicate a generated body.
+function _cpp_rule_vector_cut!(ctx, rule, a, bound, T, handle, len, stage_lines, covector_bytes)
+    (; Name, portable, D, fname, out, tape, element, context, dual_params) = a
+    e = _cpp_type(eltype(T))
+    definitions = String[]
     stage_spec, back_spec, stage_ops, back_ops, names = _cpp_rule_stage(rule, D)
     # The stage's augmented forward: the staged cut, the gradient block with a
     # zero covector and the residuals, then the result block.
@@ -597,7 +723,6 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
     prepend!(augment.lines, ["*$handle = nullptr;", "*$len = 0;",
         "if ($(handle)_shadow != $handle) *$(handle)_shadow = nullptr;",
         "if ($(len)_shadow != $len) *$(len)_shadow = 0;"])
-    _cpp_rule_data_only_guards!(augment, a)
     _cpp_cut_steps!(augment, stage_spec[2], stage_ops)
     staged = _cpp_operand(augment, augment.locals[first(names)])
     staged.T == T || _cpp_error(ctx, "derivative_rule `", Name, "`: the staged primal ",
@@ -608,17 +733,18 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
     m, size, gradient = _cpp_name!(augment, :rule_count), _cpp_name!(augment, :tape_bytes), _cpp_name!(augment, :rule_gradient)
     lines = String["const int64_t $m = rk_cpp::length($value);",
                    "std::size_t $size = 16 + $(covector_bytes(m));"]
-    append!(lines, _cpp_rule_heap_size_lines(size, residuals, element))
+    append!(lines, _cpp_rule_heap_size_lines(size, residuals, element; portable))
     push!(lines, "unsigned char* $gradient = static_cast<unsigned char*>(" *
         _cpp_rule_take(portable, "rk_context.ws", size) * ");",
         portable ? "if ($gradient == nullptr) { rk_context.error = 5; return nullptr; }" :
                    "if ($gradient == nullptr) throw std::bad_alloc();",
         "std::memcpy($gradient, &$m, sizeof $m);",
+        "{ const int64_t rk_mask = $D; std::memcpy($gradient + 8, &rk_mask, sizeof rk_mask); }",
         "{ $e* rk_c = reinterpret_cast<$e*>($gradient + 16); for (int64_t rk_i = 0; rk_i < $m; ++rk_i) rk_c[rk_i] = $e{}; }")
     if !isempty(residuals)
         cursor = _cpp_name!(augment, :tape_cursor)
         push!(lines, "unsigned char* $cursor = $gradient + 16 + $(covector_bytes(m));")
-        append!(lines, _cpp_rule_heap_write_lines(cursor, residuals, element))
+        append!(lines, _cpp_rule_heap_write_lines(cursor, residuals, element; portable))
     end
     stage, _, _ = stage_lines(value, gradient)
     append!(lines, stage)
@@ -663,21 +789,5 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
                dual_params; hparams; "void* $tape"]
     push!(definitions, _cpp_rule_definition("static void $(fname)_reverse($(join(rparams, ", ")))",
                                             reverse.lines, ""))
-    push!(definitions, _cpp_rule_registration(fname; portable))
-    # The emit's augmented forward and reverse.
-    ehparams = [context === nothing ? String[] :
-                ["rk_cpp::context& rk_context", "rk_cpp::context& rk_context_shadow"];
-                "void** $handle"; "void** $(handle)_shadow"; "$e* $out"; "$e* $(out)_shadow";
-                "int64_t $len"; "int64_t $(len)_shadow"]
-    push!(definitions, _cpp_rule_definition("static void* $(fname)_emit_augment($(join(ehparams, ", ")))",
-                                            emit_lines(true), "nullptr"))
-    rlines = String["if ($(out)_shadow == nullptr || $(out)_shadow == $out) return;",
-        "$e* rk_c = $tape == nullptr ? nullptr : reinterpret_cast<$e*>(static_cast<unsigned char*>($tape) + 16);",
-        "for (int64_t rk_i = 0; rk_i < $len; ++rk_i) { " *
-            "if (rk_c != nullptr) rk_c[rk_i] += $(out)_shadow[rk_i]; $(out)_shadow[rk_i] = $e{}; }"]
-    ereverse = replace.(ehparams, "rk_context" => "rk_caller_context")
-    push!(definitions, _cpp_rule_definition("static void $(fname)_emit_reverse($(join([ereverse; "void* $tape"], ", ")))",
-                                            rlines, ""))
-    push!(definitions, _cpp_rule_registration("$(fname)_emit"; portable))
     definitions
 end

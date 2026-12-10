@@ -361,6 +361,8 @@ const _MATRIX_CORE_TESTS = (
     "test_kernel_object_values.jl",
     "test_cpp_ode.jl",
     "test_cpp_rule_adapters.jl",
+    "test_cpp_matvec.jl",
+    "test_jax_matvec.jl",
     "test_cpp_scalar_rule_adapters.jl",
     "test_cpp_digamma.jl",
     "test_random.jl",

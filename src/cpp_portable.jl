@@ -80,7 +80,7 @@ namespace rk_cpp {
 using workspace = ::rk_cpp_workspace;
 // An exception message: a string literal, which a conditional can select.
 using message = const char*;
-struct owner { void* data; owner* next; };
+struct owner { void* data; owner* next; size_t bytes; };
 struct context { int error; owner* first; workspace* ws; };
 constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
                                 / alignof(std::max_align_t) * alignof(std::max_align_t);
@@ -146,6 +146,19 @@ inline void release(context& ctx) {
   }
   ctx.first = nullptr;
 }
+// Every portable numerical allocation belongs to this context. A rule must
+// snapshot such storage: later code can mutate it or release a loop temporary
+// before the reverse. Other numerical storage belongs to the entry's caller;
+// entries neither mutate it nor outlive it, so a rule may reread it. Check the
+// whole allocation, including a view starting inside it, not just its base.
+inline bool rule_borrowable(const context& ctx, const void* p) {
+  const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(p);
+  for (const owner* block = ctx.first; block; block = block->next) {
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(block->data);
+    if (address >= base && address - base < block->bytes) return false;
+  }
+  return true;
+}
 // Whether a value holds the call storage that starts at `p`: an array or
 // matrix handle, or a view of one, by its data pointer (every handle points at
 // its storage's start), a tuple by any field; anything else holds none.
@@ -171,6 +184,15 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
     workspace_give(current, ctx.ws);
   }
 }
+// A generated rule publishes copies of its result and retained temporaries.
+// Its scratch allocations belong to that rule invocation, not to the caller's
+// differentiated allocation history. Release them on every return, including
+// a failed stage, once the result and tape have their own storage.
+struct rule_scope {
+  context& ctx;
+  owner* mark;
+  ~rule_scope() { release_to(ctx, mark); }
+};
 template<class T> struct array;
 template<class T> struct view {
   const T* data; int64_t n;
@@ -244,7 +266,7 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   if (!block) { ctx.error = 5; return {nullptr, 0}; }
   owner* slot = reinterpret_cast<owner*>(block);
   T* data = reinterpret_cast<T*>(block + owner_header);
-  slot->data = data; slot->next = ctx.first; ctx.first = slot;
+  slot->data = data; slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
   for (int64_t i = 0; i < n; ++i) data[i] = value;
   return {data, n};
 }

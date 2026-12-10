@@ -94,7 +94,8 @@ function _cpp_dot(ctx, args)
     _cpp_call(ctx, _cpp_linear_dot, Any[x, y, total])
 end
 
-# The portable runtime has the product as `rk_cpp::matrix_vector`: the same
+# Dense floating-point products use the owned mathematical rule. The portable
+# loop fallback is `rk_cpp::matrix_vector`: the same
 # sums in the same order, one shape check, then loops over the storage. The
 # recorded loop checks every element access and the error status; on EpiNow2's
 # density at t = 761 its 760 x 760 product took 88% of the time under g++ -O2
@@ -102,6 +103,7 @@ end
 # runtime, keep the recorded loop.
 function _cpp_matrix_vector(ctx, m, x)
     _cpp_structure(m) == 0 || return _cpp_linalg_product(ctx, m, x)
+    _cpp_matvec_supported(ctx, m, x) && return _cpp_derivative_rule_call(ctx, rk_matvec, Any[m, x])
     _cpp_real_array(ctx, "a matrix-vector product", m)
     _cpp_real_array(ctx, "a matrix-vector product", x)
     E = _cpp_product_eltype(m, x)
@@ -155,6 +157,7 @@ end
 function _cpp_array_arithmetic(ctx, f, args)
     if f === (*) && length(args) == 2
         a, b = args
+        _cpp_is_vector(a) && b isa _CppRowVector && return _cpp_outer_product(ctx, a, b.vector)
         _cpp_is_matrix(a) && _cpp_is_vector(b) && return _cpp_matrix_vector(ctx, a, b)
         (_cpp_is_matrix(a) || a isa _CppTransposedMatrix) &&
             (_cpp_is_vector(b) || _cpp_is_matrix(b) || b isa _CppTransposedMatrix) &&

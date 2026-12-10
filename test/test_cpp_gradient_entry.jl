@@ -7,6 +7,7 @@ module CppGradientEntryTests
 # names Boost's headers if the compiler does not find them (the internal
 # `digamma` uses Boost.Math).
 using ReactiveKernels, SpecialFunctions, Test, Libdl
+import Eigen_jll
 
 @kernel ge_model(q::Vector{Float64}, w::Float64, n::Int64, on::Bool) = begin
     lp = begin
@@ -300,6 +301,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     end
     boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
     flags = isempty(boost) ? String[] : ["-isystem", boost]
+    append!(flags, ["-isystem", joinpath(Eigen_jll.artifact_dir, "include", "eigen3")])
     # Compiles `source` as one translation unit, runs static Enzyme on it and
     # links the result into a library `name` in `dir`. The unit's IR before
     # and after Enzyme stays at `name.ll` and `name.e.ll`.

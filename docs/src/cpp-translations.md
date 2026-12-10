@@ -1,9 +1,8 @@
 # C++ translations
 
-This guide continues [C++ source](cpp.md): calls of Base, LinearAlgebra and
-LogExpFunctions functions that have no single C++ library counterpart, and
-local bindings. Each is translated with Julia's semantics, in both runtimes
-where its types are supported (ReactiveKernels 0.1.523 and later).
+This continues [C++ source](cpp.md) with Base, LinearAlgebra and
+LogExpFunctions calls and local bindings. Supported types retain Julia's
+semantics in both runtimes.
 
 ## LogExpFunctions
 
@@ -23,11 +22,13 @@ values and gradients stay finite: `log(exp(u))` is `u`.
 
 ## Vectors and matrices
 
-`LinearAlgebra.dot` of two real vectors, a matrix times a vector, and
+`LinearAlgebra.dot` of two real vectors, and
 `transpose(p) * m` or `p' * m` of a real vector `p` (read through `vec`; times
 a vector it is a dot product) emit runtime loops. They accumulate in index
 order from zero, as LinearAlgebra's generic methods do; native Julia calls
-BLAS, so values agree to rounding. Base arithmetic with vector operands
+BLAS, so values agree to rounding. Dense `Float64`/`Float32` matrix-vector
+products call Eigen, with native CBLAS and loop build options described in
+[C++ linear algebra](cpp-linear-algebra.md). Base arithmetic with vector operands
 follows Julia too: negation, scaling by a number (`a * x`, `x * a`, `x / a`),
 and sums and differences of vectors. Mismatched lengths are a
 `DimensionMismatch`. Matrix products, transposed matrices, factorizations and
