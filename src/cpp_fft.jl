@@ -44,10 +44,12 @@
 # Where `long double` is `double` (Apple Silicon, MSVC) that is the angle
 # pocketfft computes; elsewhere it can differ from pocketfft's in its last bit.
 #
-# A gradient through a transform is static Enzyme's ordinary reverse over
-# pocketfft, as for any primal; Enzyme stops on two of pocketfft's memory
-# operations today (`benchmark/cpp_fft_enzyme/`, Enzyme snag
-# static-enzyme-ca-67b0e3a0).
+# A gradient through a transform is its Fourier rule's (the AbstractFFTs
+# extension): `cpp_source` translates the transform as a call of the rule,
+# whose generated reverse runs the adjoint transform, so static Enzyme
+# differentiates none of pocketfft's code. The rules' graphs call the plain
+# transforms below. `_fourier_weight` weighs a half spectrum in the adjoints
+# of `rfft` and `brfft`.
 
 const _POCKETFFT_HEADER_PATH = joinpath(@__DIR__, "pocketfft", "pocketfft_hdronly.h")
 Base.include_dependency(_POCKETFFT_HEADER_PATH)
@@ -225,3 +227,41 @@ function _cpp_fft(ctx, kind::Symbol, args)
     _cpp_line!(child, "return $out;")
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
 end
+
+# The half spectrum `X` of a real signal of length `d`, its zero frequency and,
+# for an even `d`, its last one times `edge`, and every other frequency times
+# `interior`, in X's precision. The adjoints of `rfft` (interior halved) and of
+# `brfft` (interior doubled) weigh their half spectra so, in the Fourier rules
+# of the AbstractFFTs extension: those frequencies stand for two of the full
+# spectrum's, their conjugate pair, where the edge ones stand for one.
+function _fourier_weight(X::AbstractVector{T}, d::Integer, edge::Real, interior::Real) where {T<:Number}
+    R = real(T)
+    W = Vector{T}(undef, length(X))
+    for (j, x) in enumerate(X)
+        W[j] = x * (j == 1 || 2 * (j - 1) == d ? R(edge) : R(interior))
+    end
+    W
+end
+
+function _cpp_fourier_weight(ctx, args)
+    length(args) == 4 || _cpp_error(ctx, "_fourier_weight takes four operands")
+    X, d, edge, interior = (_cpp_operand(ctx, a) for a in args)
+    X.T <: AbstractVector && eltype(X.T) in (Float64, Float32, ComplexF64, ComplexF32) ||
+        _cpp_error(ctx, "_fourier_weight of a ", X.T, " is not translated")
+    E = eltype(X.T)
+    _cpp_is_complex(E) && _cpp_complex_type!(ctx, E)
+    e, r = _cpp_type(E), _cpp_type(real(E))
+    child = _cpp_subcontext(ctx)
+    input, n, out = _cpp_name!(ctx, :weight_input), _cpp_name!(ctx, :weight_length), _cpp_name!(ctx, :weight_output)
+    _cpp_line!(child, "const auto& $input = $(X.code);")
+    _cpp_line!(child, "const int64_t $n = rk_cpp::length($input);")
+    _cpp_line!(child, "const int64_t rk_d = static_cast<int64_t>($(d.code));")
+    _cpp_line!(child, "const $r rk_edge = static_cast<$r>($(edge.code)), rk_interior = static_cast<$r>($(interior.code));")
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$e>($n, $e{});")
+    data = _cpp_is_portable(ctx) ? "$out.data" : "$out.data()"
+    _cpp_line!(child, "for (int64_t rk_k = 0; rk_k < $n; ++rk_k) $data[rk_k] = rk_cpp::data_of($input)[rk_k] * " *
+                      "(rk_k == 0 || 2 * rk_k == rk_d ? rk_edge : rk_interior);")
+    _cpp_line!(child, "return $out;")
+    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+end
+_cpp_external_call(ctx, ::typeof(_fourier_weight), args) = _cpp_fourier_weight(ctx, args)

@@ -38,7 +38,9 @@ const adapter_wss = derivative_rule(adapter_wss_graph; primal = :y, covector = :
     lp = adapter_wss(q, w, s) + sum(q) * s
 end
 
-# A vector result and a forward-only rule are refused by name.
+# A vector result, real or complex (src/cpp_rules.jl, "Vector results").
+# lp = 2 sum(q .^ 2), gradient 4q; the complex lp = |2(q + q i / 2)|^2 summed
+# = 5 sum(q .^ 2), gradient 10q.
 @kernel adapter_double_graph(x::Vector{Float64}, ybar::Vector{Float64}) = begin
     y::Vector{Float64} = begin
         out = zeros(length(x))
@@ -58,8 +60,19 @@ end
 const adapter_double = derivative_rule(adapter_double_graph; primal = :y, covector = :ybar,
     cotangents = (x = :x_bar,), name = :adapter_double)
 @kernel adapter_vector_model(q::Vector{Float64}) = begin
-    lp = sum(adapter_double(q))
+    lp = sum(adapter_double(q) .* q)
 end
+@kernel adapter_cdouble_graph(z::Vector{ComplexF64}, ybar::Vector{ComplexF64}) = begin
+    y::Vector{ComplexF64} = 2.0 .* z
+    z_bar::Vector{ComplexF64} = 2.0 .* ybar
+end
+const adapter_cdouble = derivative_rule(adapter_cdouble_graph; primal = :y, covector = :ybar,
+    cotangents = (z = :z_bar,), name = :adapter_cdouble)
+@kernel adapter_complex_model(q::Vector{Float64}) = begin
+    lp = sum(abs2.(adapter_cdouble(Complex.(q, 0.5 .* q))))
+end
+
+# A forward-only rule is refused by name.
 
 @kernel adapter_forward_graph(x::Float64, x_dot::Float64) = begin
     y::Float64 = 3.0 * x
@@ -158,15 +171,15 @@ emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
         @test occursin("void* __enzyme_register_gradient_rk_$(name)_rule_adapter_plate[3]", source)
     end
 
-    vector_error = try
-        cpp_source(adapter_vector_model; have = (:q,), want = :lp)
-        nothing
-    catch e
-        e
+    # A vector result: a stage and an emit, each registered.
+    for runtime in (:exceptions, :portable), (spec, rule) in ((adapter_vector_model, "adapter_double"),
+                                                             (adapter_complex_model, "adapter_cdouble"))
+        source = cpp_source(spec; have = (:q,), want = :lp, name = :vector_rule, runtime)
+        name = "rk_vector_rule_rule_$(rule)"
+        @test occursin("void* __enzyme_register_gradient_$(name)[3]", source) &&
+              occursin("void* __enzyme_register_gradient_$(name)_emit[3]", source)
+        @test occursin("static void* $(name)_emit_augment(", source)
     end
-    @test vector_error isa CppEmissionError
-    @test occursin("adapter_double", sprint(showerror, vector_error)) &&
-          occursin("scalar result", sprint(showerror, vector_error))
     forward_error = try
         cpp_source(adapter_forward_model; have = (:q,), want = :lp)
         nothing
@@ -398,6 +411,58 @@ end
             @test length(rows) == (runtime == "por" ? 2 : 1)
             @test rows[1] ≈ [0.7 * log(2.25), 0.7 / 2.25, log(2.25)]
             runtime == "por" && @test rows[2] == [1e300, 0.0, 0.0]
+        end
+        # Vector results: the portable gradient entry, and Enzyme's reverse of
+        # the exception runtime's entry. Each calls both registered reverses.
+        lengths = (1, 2, 5)
+        for (spec, rule, scale) in ((adapter_vector_model, "adapter_double", 4.0),
+                                    (adapter_complex_model, "adapter_cdouble", 10.0))
+            native = prepare(spec; want = :lp)
+            mktempdir() do dir
+                file, ll, ell = (joinpath(dir, "v" * ext) for ext in (".cpp", ".ll", ".e.ll"))
+                write(file, cpp_source(spec; want = :lp, name = :vector_grad, runtime = :portable, gradient = :q))
+                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+                run(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
+                             stderr = joinpath(dir, "enzyme.log")))
+                ir = read(ell, String)
+                @test occursin(Regex("call [^\\n]*_rule_$(rule)_reverse"), ir) &&
+                      occursin(Regex("call [^\\n]*_rule_$(rule)_emit_reverse"), ir)
+                library = joinpath(dir, "v." * Libdl.dlext)
+                run(`$clang -shared -fPIC $ell -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    fg = Libdl.dlsym(handle, :vector_grad_gradient)
+                    for n in lengths
+                        q = [0.3 + 0.35 * i for i in 1:n]
+                        value, dq = Ref(NaN), fill(NaN, n)
+                        @test ccall(fg, Cint, (Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                    q, n, value, dq) == 0
+                        @test value[] ≈ native(q) && dq ≈ scale .* q
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+            driver = """
+            #include <cstdio>
+            extern "C" { extern int enzyme_dup, enzyme_const; void __enzyme_autodiff(void*, ...); }
+            int main() {
+              for (int64_t n = 1; n <= 5; n += 2) {
+                double q[5], dq[5] = {0, 0, 0, 0, 0};
+                for (int64_t i = 0; i < n; ++i) q[i] = 0.3 + 0.35 * double(i + 1);
+                __enzyme_autodiff((void*)vector_exc, enzyme_dup, q, dq, enzyme_const, n);
+                std::printf("%.17g", vector_exc(q, n));
+                for (int64_t i = 0; i < n; ++i) std::printf(" %.17g", dq[i] / q[i]);
+                std::printf("\\n");
+              }
+            }
+            """
+            ir, rows = build(cpp_source(spec; want = :lp, name = :vector_exc) * "\n" * driver)
+            @test occursin(Regex("call [^\\n]*_rule_$(rule)_reverse"), ir)
+            @test length(rows) == 3
+            for (row, n) in zip(rows, (1, 3, 5))
+                @test row[1] ≈ native([0.3 + 0.35 * i for i in 1:n]) && row[2:end] ≈ fill(scale, n)
+            end
         end
     end
 end

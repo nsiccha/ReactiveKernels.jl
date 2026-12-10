@@ -80,6 +80,11 @@ end
     Z = fft(Complex.(x, c))
     loss = sum(c .* k) + sum(abs2.(Z)) + sum(real.(ifft(Z)) .* k) + sum(imag.(bfft(Z)) .* k)
 end
+# The other transforms, `brfft` and those of a real signal, likewise quadratic.
+@kernel fft_loss_real(x::Vector{Float64}, k::Vector{Float64}) = begin
+    u = brfft(rfft(x) .* rfft(k), length(x))
+    loss = sum(u .* x) + sum(abs2.(fft(x))) + sum(real.(ifft(x)) .* k) + sum(imag.(bfft(x)) .* x)
+end
 @kernel fft_float32(x::Vector{Float32}) = begin
     X = rfft(x)
     re = real.(X) .+ irfft(X, length(x))[1]
@@ -169,7 +174,14 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         @test occursin("RK_CPP_THIRD_PARTY_NOTICE", source) && occursin("Max-Planck-Society", source)
         @test occursin("POCKETFFT_NO_EXCEPTIONS", source) && occursin("pocketfft_r<T>", source)
         @test !occursin("#include <pocketfft", source)
-        @test count("rk_cpp::fft_r2c(", source) == 2 && count("rk_cpp::fft_c2r(", source) == 1
+        # Each transform is a call of its derivative rule's generated functions
+        # (the AbstractFFTs extension, src/cpp_rules.jl), registered with
+        # static Enzyme: two `rfft` calls and one `irfft`.
+        @test count("rk_kernel_rule_fourier_rfft(rk_context", source) == 2 &&
+              count("rk_kernel_rule_fourier_irfft(rk_context", source) == 1
+        for rule in ("fourier_rfft", "fourier_irfft"), part in ("", "_emit")
+            @test occursin("void* __enzyme_register_gradient_rk_kernel_rule_$(rule)$(part)[3]", source)
+        end
         default = cpp_source(fft_convolution; want = :out, runtime = :exceptions)
         @test occursin("pocketfft_r<T>", default) && !occursin("#define POCKETFFT_NO_EXCEPTIONS", default)
         # pocketfft's fatal-error handler traps where pocketfft's own prints to
@@ -335,26 +347,34 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         if !isfile(plugin) || clang === nothing || opt === nothing
             @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         else
-            # The ordinary reverse through pocketfft builds with libEnzyme
-            # `49e1ca7a` (native dogfood) or later. Earlier ones stop in
-            # Enzyme's type analysis with `Cannot deduce type of copy` and `of
-            # memset` (Enzyme snag static-enzyme-ca-67b0e3a0; reproducers in
-            # benchmark/cpp_fft_enzyme/).
-            entries = ((fft_real, :power, :fft_power), (fft_loss, :loss, :fft_loss))
+            # Each transform's reverse is its Fourier rule's (the AbstractFFTs
+            # extension): static Enzyme calls the registered reverses and
+            # differentiates none of pocketfft's own code. Checked with
+            # libEnzyme `49e1ca7a` (native dogfood). Its ordinary reverse
+            # through pocketfft, before the rules, stopped earlier builds
+            # (Enzyme snag static-enzyme-ca-67b0e3a0; benchmark/cpp_fft_enzyme/).
+            entries = ((fft_real, :power, :fft_power), (fft_loss, :loss, :fft_loss),
+                       (fft_loss_real, :loss, :fft_loss_real))
             mktempdir() do gdir
-                unit, primal, reverse_bc, log = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".bc", ".log"))
+                unit, primal, reverse_ll, log = (joinpath(gdir, "gradient" * s) for s in (".cpp", ".ll", ".e.ll", ".log"))
                 library = joinpath(gdir, "gradient." * Libdl.dlext)
                 write(unit, join((cpp_source(spec; want, name, runtime = :portable, gradient = :x)
                                   for (spec, want, name) in entries), "\n"))
                 run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
                 # Enzyme prints warnings here (`freeing without malloc`,
                 # `Mismatched activity`); the log is shown only on failure.
-                built = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse_bc`;
+                built = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $primal -o $reverse_ll`;
                                          stdout = devnull, stderr = log))
                 built || print(read(log, String))
                 @test built
                 if built
-                    run(`$clang -O2 -fPIC -shared $reverse_bc -o $library`)
+                    ir = read(reverse_ll, String)
+                    for rule in ("rfft", "irfft", "brfft", "fft", "ifft", "bfft",
+                                 "fft_real", "ifft_real", "bfft_real")
+                        @test occursin(Regex("call [^\\n]*_rule_fourier_$(rule)_reverse"), ir)
+                    end
+                    @test !occursin(r"define [^\n]*@(diffe|augmented|fakeaugmented)[^\n(]*pocketfft", ir)
+                    run(`$clang -O2 -fPIC -shared $reverse_ll -o $library`)
                     handle = Libdl.dlopen(library)
                     for (spec, want, name) in entries, n in SIZES
                         x, k = signal(n), weights(n)
