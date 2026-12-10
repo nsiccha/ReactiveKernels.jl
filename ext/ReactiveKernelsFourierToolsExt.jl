@@ -1,0 +1,86 @@
+module ReactiveKernelsFourierToolsExt
+
+using ReactiveKernels
+import FourierTools
+import AbstractFFTs
+const RK = ReactiveKernels
+const FT = FourierTools
+
+# Default scalar `isapprox` as used by the dependency's unit-circle check.
+# Its symmetric tolerance is Julia's, rather than NumPy's asymmetric default.
+RK.@_record_source function _czt_isapprox(x, y, rtol)
+    x == y || (isfinite(x) && isfinite(y) &&
+        abs(x - y) <= rtol * max(abs(x), abs(y)))
+end
+function RK._cpp_external_call(ctx, ::typeof(isapprox), args)
+    length(args) == 2 && all(a -> a isa RK._CppValue && a.T <: AbstractFloat, args) || return nothing
+    R = promote_type((a.T for a in args)...)
+    RK._cpp_call(ctx, _czt_isapprox, [args; RK._cpp_literal(ctx, sqrt(eps(R)))])
+end
+function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(isapprox), args::Vector{RK._PyVal})
+    length(args) == 2 && all(a -> a.T isa Type && a.T <: AbstractFloat, args) ||
+        return RK._jax_traceable_or_lowered(ctx, isapprox, args)
+    R = promote_type((a.T for a in args)...)
+    RK._jax_call(ctx, _czt_isapprox, [args; RK._jax_literal(sqrt(eps(R)))])
+end
+
+# These are the expressions that defined FourierTools' native methods. Only
+# source metadata is registered here; no numerical method is redefined and
+# no transform mathematics or derivative is duplicated in this extension.
+function _register_czt_sources!()
+  for (name, definition) in FT._CZT_SOURCES
+    signature, body = definition.args
+    records = RK._traceable_source_method(GlobalRef(FT, name), signature.args[2:end], Any[],
+        RK._traceable_tail_body(body, signature), FT)
+    for i in 1:2:length(records)
+        # Hold the signature type in the metadata expression itself. A source
+        # registry added by an extension need not create global bindings in
+        # the dependency or depend on a generated constant's module scope.
+        signature_type = Core.eval(@__MODULE__, records[i].args[1].args[2])
+        record = records[i + 1]
+        record.args[2].args[4] = QuoteNode(signature_type)
+        Core.eval(@__MODULE__, record)
+    end
+  end
+end
+_register_czt_sources!()
+
+# Plan multiplication calls precisely the dependency's application body.
+function RK._traceable_source(::Type{typeof(*)}, ::Type{P}, ::Type{X}) where
+        {P<:FT.CZTVectorPlan,X<:AbstractVector}
+    ((:p, :x), :(FourierTools._czt_vector_apply(p, x)), @__MODULE__)
+end
+
+# Backend FFT planning is an implementation detail of the ordinary transform.
+# Its numerical operation is the same AbstractFFTs call already supported by
+# RK. Native Julia continues to use FourierTools' selected provider.
+RK._cpp_external_call(ctx, ::typeof(FT._czt_backend_plans), args) =
+    RK._cpp_tuple([RK._cpp_literal(ctx, nothing), RK._cpp_literal(ctx, nothing)])
+RK._jax_function_call(ctx::RK._JaxContext, ::typeof(FT._czt_backend_plans), args::Vector{RK._PyVal}) =
+    RK._jax_record_value([RK._jax_literal(nothing), RK._jax_literal(nothing)], Tuple{Nothing,Nothing})
+for (f, transform) in ((FT._czt_fft, AbstractFFTs.fft), (FT._czt_ifft, AbstractFFTs.ifft))
+    @eval begin
+        RK._cpp_external_call(ctx, ::typeof($f), args) =
+            RK._cpp_external_call(ctx, $transform, args[1:1])
+        RK._jax_function_call(ctx::RK._JaxContext, ::typeof($f), args::Vector{RK._PyVal}) =
+            RK._jax_function_call(ctx, $transform, args[1:1])
+    end
+end
+
+RK._cpp_factor_types(::Type{P}) where {P<:FT.CZTVectorPlan} = fieldtypes(P)
+RK._cpp_factor_field(ctx, ::Type{P}, field::Symbol) where {P<:FT.CZTVectorPlan} =
+    findfirst(==(field), fieldnames(P))
+function RK._cpp_external_call(ctx, ::Type{FT.CZTVectorPlan}, args)
+    T = Core.Compiler.return_type(FT.CZTVectorPlan, Tuple{(a.T for a in args)...})
+    value = RK._cpp_tuple(args)
+    RK._CppValue(value.code, T, value.owned)
+end
+
+RK._jax_record_fields(::Type{P}) where {P<:FT.CZTVectorPlan} = fieldnames(P)
+RK._jax_is_tuple(::Type{P}) where {P<:FT.CZTVectorPlan} = isconcretetype(P)
+function RK._jax_call_positional(ctx::RK._JaxContext, ::Type{FT.CZTVectorPlan}, args::Vector{RK._PyVal})
+    T = Core.Compiler.return_type(FT.CZTVectorPlan, Tuple{(a.T for a in args)...})
+    RK._jax_record_value(args, T)
+end
+
+end

@@ -14,7 +14,8 @@ function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
     T === String && return "rk_cpp::message"
     _cpp_is_record(T) && return "std::tuple<" * join(
-        (_cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
+        (_cpp_record_type(T, i) === Nothing ? "std::nullptr_t" :
+         _cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
     if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
         kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
         return "rk_cpp::$kind<$(_cpp_portable_type(eltype(T), false))>"

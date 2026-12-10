@@ -53,10 +53,36 @@ end
 # number) and `Complex(re, im)` / `complex(re, im)` of real numbers, built
 # with `jax.lax.complex` so that an infinite part stays where it is.
 _jax_complex_operand(a::_PyVal) = (E = _jax_eltype(a.T); E isa Type && E <: Complex)
+
+const _JAX_HOST_COMPLEX = raw"""
+def _rk_complex_np(re, im, dtype):
+    re, im = np.broadcast_arrays(re, im)
+    result = np.empty(re.shape, dtype=dtype)
+    result.real = re
+    result.imag = im
+    return result
+"""
+function _jax_complex_components(ctx, f, args, T, re, im)
+    if ctx.host !== nothing
+        name = _jax_helper!(ctx, "_rk_complex_np", _JAX_HOST_COMPLEX)
+        return _jax_result(f, args, name * "(" * re * ", " * im * ", " * _host_dtype(T) * ")")
+    end
+    _jax_result(f, args, "jax.lax.complex(" * re * ", " * im * ")")
+end
+
+function _jax_elementwise_call(ctx::_JaxContext, ::typeof(cis), args::Vector{_PyVal})
+    length(args) == 1 && _jax_eltype(only(args).T) <: Real || return nothing
+    x = only(args)
+    _jax_call(ctx, complex, [_jax_call(ctx, cos, [x]), _jax_call(ctx, sin, [x])])
+end
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(abs2), args::Vector{_PyVal})
     length(args) == 1 && _jax_complex_operand(only(args)) || return nothing
     z = only(args).code
     _jax_result(abs2, args, "(jnp.square(jnp.real(" * z * ")) + jnp.square(jnp.imag(" * z * ")))")
+end
+function _jax_elementwise_call(ctx::_JaxContext, ::typeof(inv), args::Vector{_PyVal})
+    length(args) == 1 && _jax_complex_operand(only(args)) || return nothing
+    _jax_result(inv, args, "jnp.reciprocal(" * only(args).code * ")")
 end
 for (f, py) in ((real, "jnp.real"), (imag, "jnp.imag"), (conj, "jnp.conj"))
     @eval function _jax_elementwise_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
@@ -72,10 +98,22 @@ for (f, py) in ((real, "jnp.real"), (imag, "jnp.imag"), (conj, "jnp.conj"))
 end
 for f in (Complex, complex)
     @eval function _jax_elementwise_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+        if length(args) == 1
+            x = only(args)
+            E = _jax_eltype(x.T)
+            E <: Complex && return x
+            E <: Real || return nothing
+            T = _jax_return_type($f, Any[E])
+            T in (ComplexF64, ComplexF32) || return nothing
+            dtype = _jax_dtype(real(T))
+            re = "jnp.asarray(" * x.code * ", " * dtype * ")"
+            return _jax_complex_components(ctx, $f, args, T, re, "jnp.zeros_like(" * re * ")")
+        end
         length(args) == 2 && all(a -> (E = _jax_eltype(a.T); E isa Type && E <: Real), args) || return nothing
         T = _jax_return_type($f, Any[_jax_eltype(a.T) for a in args])
         T in (ComplexF64, ComplexF32) || return nothing
         dtype = _jax_dtype(real(T))
-        _jax_result($f, args, "jax.lax.complex(" * join(("jnp.asarray(" * a.code * ", " * dtype * ")" for a in args), ", ") * ")")
+        re, im = ("jnp.asarray(" * a.code * ", " * dtype * ")" for a in args)
+        _jax_complex_components(ctx, $f, args, T, re, im)
     end
 end

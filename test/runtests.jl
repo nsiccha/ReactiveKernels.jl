@@ -366,6 +366,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_linear_algebra.jl",
     "test_factorization_failure.jl",
     "test_cpp_fft.jl",
+    "test_czt_compiler_records.jl",
     "test_cpp_warnings.jl",
     "test_cpp_slices_unsigned.jl",
     "test_cpp_nested_arrays.jl",
