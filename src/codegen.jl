@@ -8569,7 +8569,7 @@ function _lower_with_ops_collecting(p::Plan;
             contract_value_types === nothing && (contract_value_types =
                 _plate_contract_value_types(p; have_types = contract_have_types))
             ast, constants, callables, recipes = _ls_region_program(
-                r.op.fast, r.op.literal, r.op.statistics;
+                r.op.fast, r.op.literal, r.op.statistics, r.op.guarded;
                 exemplar_types = _ls_region_exemplar_types(g, r.op, inferred_exemplar_types),
                 contract_have_types = contract_value_types,
                 native_passes = false,

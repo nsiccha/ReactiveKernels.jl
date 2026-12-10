@@ -329,10 +329,7 @@ _ls_magnitude(x::AbstractVector{Float64}) = maximum(abs, x; init=0.0)
 @generated function _ls_scalar_slots(::Val{I}, xs::Tuple) where {I}
     foldr((i, tail) -> :(xs[$i] isa Float64 && $tail), I; init = true)
 end
-_ls_product_argument(x) = false
-_ls_product_argument(x::Float64) = _ls_product_range(x)
-_ls_product_argument(x::AbstractVector{Float64}) = all(_ls_product_range, x)
-@generated function _ls_product_arguments(::Val{P}, args::Tuple) where {P}
+@inline @generated function _ls_product_arguments(::Val{P}, args::Tuple) where {P}
     foldr((i, tail) -> :(_ls_product_argument(args[$i]) && $tail), P; init = true)
 end
 # `R`: the law assumed `Float64` cells (`_ls_scale_law`), so every live value
@@ -456,7 +453,12 @@ struct _LSPendingStatistics
     # What one authored row costs, as a multiple of a row of a vectorized
     # loop over bound columns (`_ls_row_factor`).
     factor::Int
+    # Live values whose rearranged products must be magnitude-checked at region
+    # entry (`_ls_product_argument`, bound_statistics.jl).
+    guarded::Vector{Value}
 end
+_LSPendingStatistics(guard, fast, output, factor) =
+    _LSPendingStatistics(guard, fast, output, factor, Value[])
 # A marker no binding closed computes nothing the program reads.
 (::_LSPendingStatistics)(stats, live) = false
 
@@ -487,7 +489,7 @@ end
 # the plate, or the recipes between hold what a region may not.
 function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewrite,
                               next_start::Int, id::Int)
-    (; S, response, location, position, data, live, drop) = rewrite
+    (; S, response, location, position, data, live, drop, products) = rewrite
     at = findfirst(==(r), p.recipes)
     stop = findfirst(==(total), p.recipes)
     earliest = minimum((i for (i, q) in enumerate(p.recipes) if q.id in drop); init = at)
@@ -514,8 +516,9 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
     inputs = collect(Value, r.inputs)
     inputs[position] = loc
     plate = Recipe(r.id, Tuple(inputs), r.outputs, r.op, r.cost, r.cse_key, r.effectful, r.source)
+    guarded = Value[livevalues[i] for i in products]
     pending = _LSPendingStatistics(nothing, Recipe[read, plate, total],
-        canon_id(g, only(total.outputs).id), 1)
+        canon_id(g, only(total.outputs).id), 1, guarded)
     b = Recipe(id-1, (stats, first(livevalues)), (flag,), pending, 0.0, nothing, false)
     (; first = first(selected), recipes = (a, b))
 end
@@ -803,5 +806,5 @@ function _ls_pending_region(g::Graph, p::Plan, pending::Vector{Recipe}, marker::
     literal = _lowering_plan(_partial_subplan(template, have, want, cold))
     quick = _lowering_plan(_partial_subplan(template, have, want, hot))
     _ls_make_region(last(cold).id, quick, literal, statistics,
-                    sum(r.cost for r in cold; init = 0.0), false)
+                    sum(r.cost for r in cold; init = 0.0), false; guarded = op.guarded)
 end
