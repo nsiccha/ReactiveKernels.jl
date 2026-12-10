@@ -167,7 +167,7 @@ weights(n) = [1 / i for i in 1:n]
 # pocketfft and FFTA round differently.
 close(a, b) = length(a) == length(b) && isapprox(a, b; rtol = 1e-12, atol = 1e-12 * max(1, length(a)))
 
-const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
+const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
 
 @testset "C++ Fourier transforms and complex numbers" begin
     @testset "emission" begin
@@ -194,7 +194,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         # in double, where pocketfft divides in long double (snag
         # cpp-fft-cbe-long-312f9ae7). The notice names both changes.
         for text in (source, default)
-            @test count("__builtin_trap();", text) == 1 && occursin("follows with four changes", text)
+            @test count("__builtin_trap();", text) == 1 && occursin("follows with five changes", text)
             @test !occursin("std::abort", text) && !occursin("stderr, \"pocketfft", text)
             @test count("Thigh ang = Thigh(0.25)*pi/Thigh(n);", text) == 1 && !occursin("0.25L", text)
         end
@@ -430,7 +430,10 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         else
             mktempdir() do edir
                 unit, log, out = joinpath(edir, "unit.cpp"), joinpath(edir, "export.log"), joinpath(edir, "export")
-                write(unit, cpp_source(fft_real; want = :power, name = :fft_power, runtime = :portable, gradient = :x))
+                # Both directions of fftblue must compile without warnings.
+                # Its former akf[0]*0 padding read drew -Wmaybe-uninitialized
+                # in GCC 15's C build (snag cpp-fft-gcc-unin-cc0be62c).
+                write(unit, cpp_source(fft_loss; want = :loss, name = :fft_loss, runtime = :portable, gradient = :x))
                 export_py = joinpath(pkgdir(ReactiveKernels), "benchmark", "cpp_export", "export.py")
                 exported = success(pipeline(`$python $export_py $unit $out --clang $clang --opt $opt --enzyme $plugin --cbe $cbe`;
                                             stdout = log, stderr = log))
@@ -442,7 +445,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 # lane by lane with benchmark/cpp_export/llvm-cbe-vector-gep.patch.
                 object = joinpath(edir, "kernel.o")
                 compile_log = joinpath(edir, "compile.log")
-                compiled = exported && success(pipeline(`$cc -std=gnu17 -O2 -fPIC -c $(joinpath(out, "kernel.c")) -o $object`;
+                compiled = exported && success(pipeline(`$cc -std=c11 -O2 -Wall -pedantic -Werror -fPIC -c $(joinpath(out, "kernel.c")) -o $object`;
                                                         stdout = compile_log, stderr = compile_log))
                 exported && !compiled && print(read(compile_log, String))
                 exported && @test compiled
@@ -452,6 +455,26 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 if compiled
                     undefined = Set(split(read(`nm -u --format=just-symbols $object`, String)))
                     @test setdiff(undefined, EXPORTED_C_SYMBOLS, ("sin", "cos", "sincos")) == Set()
+                    library = joinpath(edir, "fft_c." * Libdl.dlext)
+                    run(`$cc -shared $object -lm -o $library`)
+                    handle = Libdl.dlopen(library)
+                    try
+                        # 257 selects Bluestein; small lengths retain the
+                        # ordinary radix path. Check values and derivatives
+                        # after the actual C translation and compilation.
+                        for n in (1, 2, 17, 257)
+                            x, k = signal(n), weights(n)
+                            value, gradient = Ref(NaN), fill(NaN, n)
+                            status = ccall(Libdl.dlsym(handle, :fft_loss_gradient), Cint,
+                                           (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                           x, n, k, n, value, gradient)
+                            f = x -> native(fft_loss, :loss, x, k)
+                            difference = [(f(x .+ (1:n .== j)) - f(x .- (1:n .== j))) / 2 for j in 1:n]
+                            @test status == 0 && value[] ≈ f(x) && isapprox(gradient, difference; rtol = 1e-9)
+                        end
+                    finally
+                        Libdl.dlclose(handle)
+                    end
                 end
             end
         end

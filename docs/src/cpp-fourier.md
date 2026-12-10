@@ -33,7 +33,7 @@ BSD-3-Clause), which ReactiveKernels vendors unchanged. A source that
 transforms carries the header inline, after its license notice, so it
 compiles with no include path and no extra flag, for the [R and WebAssembly
 bindings](cpp-bindings.md) as well; keep the notice when distributing the
-source. The inline header makes four changes, as its notice says:
+source. The inline header makes five changes, as its notice says:
 
 - pocketfft's fatal-error handler executes a trap instruction instead of
   printing to `stderr` and calling `abort()`, so a compiled source refers to
@@ -49,7 +49,11 @@ source. The inline header makes four changes, as its notice says:
   differ in its last bit;
 - from 0.1.629 a plan keeps its factors in place instead of in a
   `std::vector`, and in the portable runtime allocates itself with `malloc`
-  and `free`.
+  and `free`;
+- Bluestein's convolution padding is constructed as complex zero directly,
+  without reading its first work element. This removes GCC's
+  `-Wmaybe-uninitialized` diagnostic in exported C when the compiler cannot
+  prove that the plan's length is positive.
 
 So from 0.1.629 a portable source that transforms refers to no symbol of the
 C++ runtime (libstdc++ or libc++), only to the C library and to libm's `sin`

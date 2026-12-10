@@ -3,8 +3,8 @@
 # header-only C++ branch), which `src/pocketfft/` vendors unchanged. A source
 # that transforms carries the header inline, behind its license notice, so it
 # compiles with no include path; a source that does not is unchanged. The
-# inline header differs from the vendored one in two places, its fatal-error
-# handler and the arithmetic of its twiddle angle (`_cpp_pocketfft_header`).
+# inline header's portability changes are listed in `_CPP_POCKETFFT_CHANGES`
+# and in its emitted third-party notice (`_cpp_fft_notice`).
 #
 # The AbstractFFTs extension translates `rfft(x)`, `irfft(X, d)`,
 # `brfft(X, d)`, `fft(z)`, `ifft(z)` and `bfft(z)` of a vector of Float64 or
@@ -179,6 +179,12 @@ const _CPP_POCKETFFT_FFTBLUE = "template<typename T0> class fftblue
   RK_POCKETFFT_PLAN_ALLOCATION
   private:
 "
+# Bluestein pads its convolution with zero, independently of the signal.
+# Reading akf[0] to manufacture that zero leaves a potentially uninitialized
+# load in exported C when GCC cannot prove the plan's length is positive.
+# The emitted header disables SIMD vectors, so T is the scalar precision.
+const _POCKETFFT_BLUESTEIN_ZERO = "      auto zero = akf[0]*T0(0);"
+const _CPP_POCKETFFT_BLUESTEIN_ZERO = "      cmplx<T> zero(T(0), T(0));"
 # Each change of the emitted header: the vendored text it replaces, named.
 const _CPP_POCKETFFT_CHANGES = (
     "handle_fatal_error" => (_POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR),
@@ -187,7 +193,8 @@ const _CPP_POCKETFFT_CHANGES = (
     "cfftp's storage" => (_pocketfft_plan_class("cfftp", "cmplx<T0>") =>
                           _CPP_POCKETFFT_PLAN_STORAGE * _cpp_pocketfft_plan_class("cfftp", "cmplx<T0>")),
     "rfftp's storage" => (_pocketfft_plan_class("rfftp", "T0") => _cpp_pocketfft_plan_class("rfftp", "T0")),
-    "fftblue's storage" => (_POCKETFFT_FFTBLUE => _CPP_POCKETFFT_FFTBLUE))
+    "fftblue's storage" => (_POCKETFFT_FFTBLUE => _CPP_POCKETFFT_FFTBLUE),
+    "fftblue's zero padding" => (_POCKETFFT_BLUESTEIN_ZERO => _CPP_POCKETFFT_BLUESTEIN_ZERO))
 
 # The header as emitted: the vendored one with each change applied.
 function _cpp_pocketfft_header()
@@ -206,14 +213,16 @@ function _cpp_fft_notice()
     license === nothing && error("the vendored pocketfft header lost its leading license comment")
     "/* RK_CPP_THIRD_PARTY_NOTICE\nThe Fourier transforms of this source are pocketfft's " *
     "(https://github.com/mreineck/pocketfft,\nbranch cpp, commit $(_POCKETFFT_COMMIT)), " *
-    "whose header pocketfft_hdronly.h\nfollows with four changes. Its handle_fatal_error, " *
+    "whose header pocketfft_hdronly.h\nfollows with five changes. Its handle_fatal_error, " *
     "which pocketfft built without\nexceptions calls on a failure, executes a trap " *
     "instruction instead of printing to\nstderr and calling abort(). POCKETFFT_THROW " *
     "calls it without constructing the\nexception it names. Its sincos_2pibyn " *
     "computes the angle of its twiddle\nfactors in their own precision (double for " *
     "float and double transforms) instead\nof long double. Its plans keep their " *
     "factors in place instead of in a std::vector,\nand, built without exceptions, " *
-    "allocate themselves with malloc and free,\ntrapping where malloc fails.\n\n" *
+    "allocate themselves with malloc and free,\ntrapping where malloc fails. " *
+    "Its Bluestein transform constructs its zero\npadding directly instead " *
+    "of multiplying its first work element by zero.\n\n" *
     license.captures[1] * "*/\n"
 end
 
