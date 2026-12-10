@@ -16,6 +16,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.648
+
+- Lazy object endpoint calls preserve compatible explicit caller declarations,
+  including an `Int64` input read by `Real` endpoints. The selected endpoint
+  retains its own runtime checks, and typed caller locals still convert.
+
 ## 0.1.647
 
 JAX export preserves prepared integer-array fields through records that also

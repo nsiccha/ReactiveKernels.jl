@@ -21,9 +21,10 @@ reference(value, code, mu, phi) = Distributions.logpdf(
     code == 1 ? Distributions.Poisson(mu) : Distributions.NegativeBinomial(phi, phi / (phi + mu)),
     value)
 
-@testset "compatible Real and Int endpoint arguments" begin
+@testset "count endpoints preserve explicit caller types" begin
     for spec in (count_choice, typed_count_choice, reversed_count_choice)
-        @test ReactiveKernels.valtype(spec[:value]) === Int64
+        @test ReactiveKernels.valtype(spec[:value]) ===
+            (spec === typed_count_choice ? Int64 : Real)
         kernel = prepare(spec)
         for value in (-1, 0, 1, 7, 100), code in (1, 2), (mu, phi) in ((0.4, 0.7), (4.0, 2.5))
             @test kernel(value, code, mu, phi) ≈ reference(value, code, mu, phi)
@@ -46,6 +47,48 @@ end
 end
 @kernel selected_reader(x, positive) =
     positive ? real_reader.read(x) : integer_reader.read(x)
+@kernel second_real_reader() = begin
+    read(x::Real)::Float64 = log(2x)
+end
+@kernel typed_real_choice(x::Int64, flag::Bool) =
+    flag ? real_reader.read(x) : second_real_reader.read(x)
+@kernel reversed_typed_real_choice(x::Int64, flag::Bool) =
+    flag ? second_real_reader.read(x) : real_reader.read(x)
+@kernel wide_real_choice(x::Union{Real,Missing}, flag::Bool) =
+    flag ? real_reader.read(x) : 0.0
+@kernel typed_local_choice(value, flag::Bool) = begin
+    x::Int64 = value
+    result = flag ? real_reader.read(x) : second_real_reader.read(x)
+    return result
+end
+
+@testset "lazy endpoint checks preserve caller declarations" begin
+    for (spec, factors) in ((typed_real_choice, (1, 2)),
+                            (reversed_typed_real_choice, (2, 1)))
+        @test ReactiveKernels.valtype(spec[:x]) === Int64
+        kernel = prepare(spec)
+        for (flag, factor) in zip((true, false), factors)
+            @test kernel(3, flag) ≈ log(3factor)
+            @test prepare(spec; bound = (; x = 3))(flag) ≈ log(3factor)
+            @test_throws MethodError kernel(3.0, flag)
+        end
+        @test_throws MethodError prepare(spec; bound = (; x = 3.0))
+    end
+    # A wider caller remains legal; only the selected endpoint checks Real.
+    @test ReactiveKernels.valtype(wide_real_choice[:x]) === Union{Real,Missing}
+    wide = prepare(wide_real_choice)
+    @test wide(3.0, true) ≈ log(3.0)
+    @test wide(missing, false) === 0.0
+    @test_throws MethodError wide(missing, true)
+    @test prepare(wide_real_choice; bound = (; x = missing, flag = false))() === 0.0
+    @test_throws MethodError prepare(wide_real_choice; bound = (; x = missing, flag = true))()
+    # An authored local still converts; endpoint inference does not replace it.
+    local_kernel = prepare(typed_local_choice)
+    @test ReactiveKernels.valtype(typed_local_choice[:x]) === Int64
+    @test local_kernel(3.0, true) ≈ log(3)
+    @test local_kernel(3.0, false) ≈ log(6)
+    @test_throws InexactError local_kernel(3.5, true)
+end
 
 # These overlapping unions have a common type even though neither is a subtype
 # of the other. The reconciliation must not depend on call order.
