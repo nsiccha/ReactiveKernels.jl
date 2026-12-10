@@ -1752,9 +1752,13 @@ function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal;
     T === Any && return
     if haskey(local_types, actual)
         previous, previously_checked = local_types[actual]
-        previous == T || throw(ArgumentError(
+        common = typeintersect(previous, T)
+        common === Union{} && throw(ArgumentError(
             "plate do-block argument :$actual is used with incompatible " *
             "endpoint types $previous and $T"))
+        # A caller value can satisfy distinct endpoint declarations, such as
+        # Real and Int. Keep their common constraint, independent of call order.
+        T = common
         checked &= previously_checked
     end
     local_types[actual] = (T, checked)
