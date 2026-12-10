@@ -83,6 +83,7 @@ otherwise they use a scalar map.
 One emitted module serves changed row lengths and branch decisions.
 Changed group sizes can trigger JAX recompilation.
 A prepared integer or `Bool` read only in arithmetic is traced; any other use (a size, range, index, branch) makes it a `StaticInt`, through dotted arithmetic too (`n .- 1`, RK 0.1.604).
+An integer field of a prepared record, at any depth, is classified the same way by its own uses, wherever the record goes (a `@traceable` helper, a nested kernel call, a record built from it): `prepare_data` returns the record with that field a `StaticInt`, which `jax.jit` treats as static inside the record (RK 0.1.627).
 
 ## Checks decided in prepare_data
 

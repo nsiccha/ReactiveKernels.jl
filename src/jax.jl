@@ -108,6 +108,21 @@ end
 struct _JaxPreparedScalar
     keys::Vector{String}
 end
+# A record of the prepared data: a keyed record input, or the record at
+# `path` (its Python indices, `[1][0]`) within one. An integer leaf read from
+# it (`_jax_record_field`) is a prepared integer scalar like a top-level one,
+# keyed by the record's key and the leaf's path (`d[0]`): traced in
+# arithmetic, and once a use needs it while tracing, in the module's
+# `static_scalars`, a `StaticInt` of the record `prepare_data` returns
+# (`_host_static_record`). `static` and `traced` are the module's
+# `static_scalars` and `dynamic_scalars`: a leaf read traced joins the latter,
+# for the error-path fallback (`_jax_static_scalars_needed`).
+struct _JaxPreparedRecord
+    key::String
+    path::String
+    static::Set{String}
+    traced::Set{String}
+end
 # An integer array, including a ragged array of integer arrays. Bounds are
 # computed over its prepared representation, not over a Julia exemplar.
 _jax_integer_data(@nospecialize(T)) = T isa Type &&
@@ -1463,6 +1478,7 @@ function _jax_record_field(x::_PyVal, k::Integer)
     T = fieldtype(x.T, k)
     code = _py_atom(x.code) * "[" * string(k - 1) * "]"
     extent = _jax_field_extent(x, k, T)
+    x.origin isa _JaxPreparedRecord && return _jax_prepared_field(x.origin, k, T, code, x.static, extent)
     x.origin isa _JaxRecordLayout || return _PyVal(code, T, x.static, extent)
     field = x.origin.fields[k]
     # Field extents in the original cell use that cell's local names. Project
@@ -1470,6 +1486,29 @@ function _jax_record_field(x::_PyVal, k::Integer)
     parts = _jax_group_rows(field) ? _jax_length_pair(extent) : ()
     _PyVal(code, T, x.static, extent, "", field.padded, field.origin, parts)
 end
+# Field `k` (of type `T`, read by `code`) of a record of the prepared data
+# (`_JaxPreparedRecord`). An integer leaf is classified as a top-level
+# prepared integer is (`_jax_function!`); a record field keeps the origin, so
+# its leaves are classified at any depth.
+function _jax_prepared_field(o::_JaxPreparedRecord, k::Integer, @nospecialize(T), code, static, extent)
+    path = o.path * "[" * string(k - 1) * "]"
+    if T isa Type && T <: Integer
+        key = o.key * path
+        _jax_static_leaf(T, key, o.static) && return _PyVal(code, T, true, extent)
+        push!(o.traced, key)
+        return _PyVal(code, T, false, extent, "", 0, _JaxPreparedScalar([key]))
+    end
+    _jax_is_tuple(T) && _jax_integer_leaves(T) || return _PyVal(code, T, static, extent)
+    _PyVal(code, T, static, extent, "", 0, _JaxPreparedRecord(o.key, path, o.static, o.traced))
+end
+# Whether the prepared integer `key` of type `T` is a `StaticInt`: a use
+# needed it while tracing (`static_scalars`), or JAX cannot trace its width
+# (an `Int` in a module without 64-bit floats, `_jax_traceable_integer`).
+_jax_static_leaf(@nospecialize(T), key::AbstractString, static_scalars) =
+    !_jax_traceable_integer(T) || key in static_scalars
+# Whether a record type has an integer leaf at any depth.
+_jax_integer_leaves(@nospecialize(T)) = T isa Type &&
+    (T <: Integer || _jax_is_tuple(T) && any(_jax_integer_leaves, fieldtypes(T)))
 
 function _jax_numeric_record(v::_PyVal)
     T = v.T
@@ -9870,7 +9909,8 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
 end
 
 _jax_contextual_value(v::_PyVal) =
-    (v.origin !== nothing && _jax_symbols(v) === nothing && !_jax_row_metadata(v)) ||
+    (v.origin !== nothing && _jax_symbols(v) === nothing && !_jax_row_metadata(v) &&
+     !(v.origin isa _JaxPreparedRecord)) ||
     _jax_contextual_type(v.T)
 _jax_contextual_type(T) = false
 _jax_contextual_type(T::_JaxAggregate) = any(_jax_contextual_value, T.fields)
@@ -9881,7 +9921,8 @@ _jax_contextual_type(T::_JaxCallable) =
 # boundary too. Return their numerical leaves explicitly, rather than losing
 # the proof or retaining a name local to the helper's body.
 _jax_plain_function_result(v::_PyVal) = isempty(v.extent) && isempty(v.limit) &&
-    (v.origin === nothing || _jax_symbols(v) !== nothing || _jax_row_metadata(v))
+    (v.origin === nothing || _jax_symbols(v) !== nothing || _jax_row_metadata(v) ||
+     v.origin isa _JaxPreparedRecord)
 function _jax_function_result(ctx, v)
     _jax_plain_function_result(v) && return v.code, v, nothing
     parts = String[]
@@ -13524,8 +13565,12 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         # `prepare_data` reads to compute the bound.
         fields = record_lengths ? foldl((m, (j, F)) -> F <: AbstractVector ? m | 1 << (j - 1) : m,
                                         enumerate(fieldtypes(eltype(T))); init = 0) : 0
-        scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields,
-            prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) : nothing)
+        # A prepared record's integer leaves are prepared integers too, each
+        # classified by its own uses (`_JaxPreparedRecord`).
+        origin = prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) :
+            !host && keyed && _jax_is_tuple(T) && _jax_integer_leaves(T) ?
+            _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) : nothing
+        scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields, origin)
         # Callers may pass NumPy arrays; JAX indexes only its own arrays by a
         # traced index.
         if _jax_is_array(T) && (eltype(T) <: Union{Number,Char} || _jax_ragged(T))

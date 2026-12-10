@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.627
+
+`jax_source` keeps an integer field of a prepared record static where a use
+needs it while JAX traces, as it keeps a top-level prepared integer. A record
+of the prepared data (an input `data` names, or a record `prepare_data`
+computes from it) crosses to the functions with each integer field that sets
+a size, a range, a loop bound or a branch as a `StaticInt` inside it, at any
+depth, which `jax.jit` treats as static; a field read only in arithmetic stays
+traced, so one jitted function serves every value of it. A field keeps that
+classification wherever the record goes: into a `@traceable` helper, a nested
+kernel call, or a record built from it. Before, every field of a record was
+traced, and a size read from one inside a helper raised `JAXEmissionError`
+("an array whose length depends on data has no JAX translation"), as
+PreWarmupHMC's `carried` entry did, whose prior kernel reads the model's size
+from its data record inside a `@traceable` helper (todo `0huewln`,
+`test/test_jax_record_scalars.jl`). In a `float_type = Float32` module an
+`Int` field is a `StaticInt` whatever its uses, as a top-level `Int` is, since
+JAX without 64-bit mode would narrow it.
+
 ## 0.1.626
 
 `cpp_source` translates AbstractFFTs' `rfft`, `irfft`, `brfft`, `fft`, `ifft`
