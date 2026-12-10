@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.619
+
+`jax_source` translates a local first assigned in the arms of a conditional and
+read after it, as Julia defines it: an `if` opens no scope. When every arm that
+completes assigns the local (an arm that throws need not), the branch returns
+it beside the outer locals its arms assign; a branch decided while emitting
+counts only the arm Julia takes. Before, the read raised `JAXEmissionError`
+("`a` is not defined in module `Main`") where `cpp_source` accepted the same
+helper (snag `jax-source-local-b84f3811`, from a Hilbert-space GP basis helper
+that binds its centre and half-width in two arms). Reading a local that some
+path leaves unassigned, where Julia raises `UndefVarError`, raises
+`JAXEmissionError` naming that reason, also where a global of the same name
+exists. Outside the local's scope, after a loop whose body it belongs to or in
+the caller of a helper it belongs to, that name is still the global. A local an
+arm assigns a padded row or assignment-slot vector is
+refused by name, since its layout is built inside the arm
+(`test/test_jax_branch_locals.jl`).
+
 ## 0.1.618
 
 `cpp_source` translates `axes`: `axes(x, d)` of a vector or matrix is the
