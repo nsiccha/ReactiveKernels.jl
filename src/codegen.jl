@@ -3652,7 +3652,7 @@ end
 # `Bool`, take the cells as written.
 Base.@nospecializeinfer function _plate_shared_branch(
         @nospecialize(inner_kernel), @nospecialize(atomic), @nospecialize(callargs),
-        @nospecialize(callvalues), readonly_slices)
+        @nospecialize(callvalues), readonly_slices; contract_types = nothing)
     inner = getfield(inner_kernel, :plan)::Plan
     for r in inner.recipes
         (r.effectful || length(r.outputs) != 1 ||
@@ -3663,6 +3663,7 @@ Base.@nospecializeinfer function _plate_shared_branch(
     root_positions = Dict(canon_id(g, v.id) => position
                           for (position, v) in enumerate(inner.have))
     dependencies = _plate_dependencies(inner, Set(keys(root_positions))).values
+    cell_types = _plate_lane_cell_types(inner, atomic, contract_types)
     # The values the decisions around this kernel read (`_PlateArmVariant`).
     decided = inner_kernel isa _PlateArmVariant ? getfield(inner_kernel, :decided) : Recipe[]
     for (index, r) in enumerate(inner.recipes)
@@ -3681,10 +3682,11 @@ Base.@nospecializeinfer function _plate_shared_branch(
             else_kernel = _plate_branch_arm_kernel(inner, index, :else, branch, names; shared)
             (then_kernel === nothing || else_kernel === nothing) && continue
         else
+            input_types = _plate_lane_branch_input_types(g, cell_types, r, names)
             then_kernel = _plate_arm_alone(inner, index, :then, branch, names, shared,
-                dependencies, root_positions, atomic, callvalues; decided)
+                dependencies, root_positions, atomic, callvalues; decided, input_types)
             else_kernel = _plate_arm_alone(inner, index, :else, branch, names, shared,
-                dependencies, root_positions, atomic, callvalues; decided)
+                dependencies, root_positions, atomic, callvalues; decided, input_types)
             then_kernel === nothing && else_kernel === nothing && continue
         end
         # Each arm's variant records what this decision reads beside what the
@@ -3769,7 +3771,7 @@ end
 Base.@nospecializeinfer function _plate_arm_alone(
         inner::Plan, index::Int, side::Symbol, @nospecialize(native), names, shared,
         dependencies, root_positions, @nospecialize(atomic), @nospecialize(callvalues);
-        decided = Recipe[])
+        decided = Recipe[], input_types = nothing)
     then = side === :then
     spec = getfield(native, then ? :then_spec : :else_spec)
     # Where the cell as written inlines the arm (`_plate_lane_arm_form`) it
@@ -3779,7 +3781,7 @@ Base.@nospecializeinfer function _plate_arm_alone(
     # spliced it runs the arm's work over shared values once, which only the
     # cells as written do.
     written = spec === nothing || !_plate_lane_branch_names_fit(names) ? nothing :
-        _plate_lane_arm_form(spec, Set(names), shared)
+        _plate_lane_arm_form(spec, Set(names), shared; input_types)
     written === nothing || written.embedded || return nothing
     order = written === nothing ? nothing :
         Int[something(findfirst(==(port.name), names)) for port in written.plan.have]
@@ -4117,9 +4119,25 @@ end
 # result maps a branch recipe's index to its arms: `(; then_arm, else_arm)`,
 # each `nothing` (the arm's closure), `(; offset, plan)` (an inlined graph) or
 # a nested branch's own pair.
+function _plate_lane_cell_types(inner::Plan, @nospecialize(atomic), contract_types)
+    contract_types === nothing && return nothing
+    guard_arguments = Any[_plate_contract_argument_type(T, i in atomic; elide_read = true)
+                          for (i, T) in enumerate(contract_types)]
+    length(guard_arguments) == length(inner.have) || return nothing
+    g = inner.graph
+    actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, guard_arguments))
+    _plate_contract_value_types(inner; have_types = actual)
+end
+
+function _plate_lane_branch_input_types(g::Graph, cell_types, r::Recipe, names)
+    cell_types === nothing && return nothing
+    Dict{Symbol,Any}(name => get(cell_types, canon_id(g, v.id), Any)
+                     for (name, v) in zip(names, r.inputs))
+end
+
 Base.@nospecializeinfer function _plate_lane_arm_slots!(
         runtime_ops, runtime_recipes, inner::Plan, @nospecialize(atomic),
-        @nospecialize(callvalues))
+        @nospecialize(callvalues); contract_types = nothing)
     arms = Dict{Int,Any}()
     for r in inner.recipes
         (r.effectful || length(r.outputs) != 1 ||
@@ -4130,6 +4148,7 @@ Base.@nospecializeinfer function _plate_lane_arm_slots!(
     root_positions = Dict(canon_id(g, v.id) => position
                           for (position, v) in enumerate(inner.have))
     dependencies = _plate_dependencies(inner, Set(keys(root_positions))).values
+    cell_types = _plate_lane_cell_types(inner, atomic, contract_types)
     for (index, r) in enumerate(inner.recipes)
         _plate_branch_operation(r.op) || continue
         # A shared condition is decided once per call instead.
@@ -4140,8 +4159,9 @@ Base.@nospecializeinfer function _plate_lane_arm_slots!(
         branch = _plate_branch_source_graphs(r, names, shared)
         _plate_branch_has_graph(branch) || continue
         _plate_lane_branch_names_fit(names) || continue
+        input_types = _plate_lane_branch_input_types(g, cell_types, r, names)
         slots = _plate_lane_branch_slots!(runtime_ops, runtime_recipes,
-                                         branch, Set(names), shared)
+                                         branch, Set(names), shared; input_types)
         arms[index] = (; branch, names, slots)
     end
     arms
@@ -4174,7 +4194,7 @@ _plate_lane_branch_names_fit(names) = allunique(names)
 # arguments once at its start in the order of the plan's inputs, or its
 # recipes spliced, each reading an argument where it takes it and the work
 # over shared values alone run at the first cell that takes the arm.
-function _plate_lane_arm_form(spec, names, shared)
+function _plate_lane_arm_form(spec, names, shared; input_types = nothing)
     armplan = _plate_arm_shared_plan(spec, shared)
     fits = all(port -> (name = port.name; name isa Symbol && name in names), armplan.have) &&
         !any(port -> canon_id(armplan.graph, port.id) ==
@@ -4184,23 +4204,28 @@ function _plate_lane_arm_form(spec, names, shared)
                  !(q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}) &&
                  _embedded_kernel(q.op) === nothing, armplan.recipes)
     fits || return nothing
-    # A residual arm can still contain a composition with a producer
-    # outside the cell, even when binding has already cached all its
-    # shared work. Keep its ordinary checked body visible to the stable
-    # rewrites. Embedding this body also retains local declarations;
-    # the first-use factoring does not emit those contracts.
-    embedded = _authored_cell_contract(armplan) || !_plate_arm_has_shared_work(armplan, shared)
+    # A residual arm without shared work keeps its ordinary checked body
+    # embedded for stable rewrites. When the arm has shared work and every
+    # check in `armplan` is already proven by the enclosing cell's contract
+    # types, splice the arm so shared recipes run once on first visit while
+    # retaining any typed `:local` declarations (`_native_plate_inline_arm`).
+    checks_proven = isempty(armplan.checks) ||
+        (input_types !== nothing &&
+         _plate_guards_proven(armplan, Any[get(input_types, port.name, Any)
+                                           for port in armplan.have]))
+    embedded = !checks_proven || !_plate_arm_has_shared_work(armplan, shared)
     (; plan = armplan, embedded)
 end
 
 Base.@nospecializeinfer function _plate_lane_branch_slots!(
-        runtime_ops, runtime_recipes, @nospecialize(branch), names, shared)
+        runtime_ops, runtime_recipes, @nospecialize(branch), names, shared;
+        input_types = nothing)
     side(@nospecialize(arm), @nospecialize(spec)) = if arm isa _KernelBranch
-        _plate_lane_branch_slots!(runtime_ops, runtime_recipes, arm, names, shared)
+        _plate_lane_branch_slots!(runtime_ops, runtime_recipes, arm, names, shared; input_types)
     elseif spec === nothing
         nothing
     else
-        form = _plate_lane_arm_form(spec, names, shared)
+        form = _plate_lane_arm_form(spec, names, shared; input_types)
         form === nothing && return nothing
         armplan = form.plan
         offset = length(runtime_ops)
@@ -4270,16 +4295,26 @@ function _native_plate_inline_arm(entry, by_name, declarations)
     ready = gensym(:arm_ready)
     once = Expr(:block)
     cell = Expr(:block)
+    cell_declared = Set{Symbol}()
     for (k, q) in enumerate(armplan.recipes)
-        output = canon_id(g, only(q.outputs).id)
-        local_name = gensym(Symbol(:arm_, only(q.outputs).name))
+        outval = only(q.outputs)
+        output = canon_id(g, outval.id)
+        local_name = gensym(Symbol(:arm_, outval.name))
         call = _slot_call_expr(q, entry.offset + k,
                                Any[values[canon_id(g, v.id)] for v in q.inputs])
         if all(v -> canon_id(g, v.id) in invariant, q.inputs)
             push!(invariant, output)
-            push!(declarations, Expr(:local, local_name))
+            decl = outval.declaration
+            if !(q.op isa _BoundConstant) && decl !== nothing &&
+                    decl.role === :local && decl.type !== Any
+                push!(declarations, Expr(:local, Expr(:(::), local_name, decl.type)))
+            else
+                push!(declarations, Expr(:local, local_name))
+            end
             push!(once.args, Expr(:(=), local_name, call))
         else
+            q.op isa _BoundConstant ||
+                _declare_typed_output!(cell, outval, local_name, cell_declared)
             push!(cell.args, Expr(:(=), local_name, call))
         end
         values[output] = local_name
@@ -4550,51 +4585,107 @@ catch
     false
 end
 
-# Check arguments computed in the cell that cannot throw: one recipe reading
-# only cell arguments, which Julia's effect analysis proves `nothrow` for each
-# combination of `_PLATE_MOVABLE_INPUT_TYPES` (RKPPL's `1.0 * v` port adapter
-# is one; `log(s)` is not). Moving such a computation cannot change which
-# exception a cell raises first, so `_plate_guards_ordered` lets it move, and
-# the runtime guard requires its inputs to have those types
-# (`_plate_movable_guard`; user decision on todo 0epewms).
+_plate_movable_return_type(f, Ts) = try
+    Core.Compiler.return_type(f, Tuple{Ts...})
+catch
+    Any
+end
+
+# Check arguments computed in the cell that cannot throw: a chain of scalar
+# recipes reading cell arguments (and bound constants), where Julia's effect
+# analysis proves every step (and any typed `:local` conversion) `nothrow` for
+# each combination of concrete input types reachable from
+# `_PLATE_MOVABLE_INPUT_TYPES` (for example RKPPL's `1.0 * v` port adapter and
+# standardized residuals `(x - location) / scale`; `log(s)` is not). Moving
+# such a computation cannot change which exception a cell raises first, so
+# `_plate_guards_ordered` lets it move, and the runtime guard requires its
+# `have` roots to have those types (`_plate_movable_guard`; user decision on
+# todo 0epewms).
 function _plate_movable_args(inner::Plan)
+    isempty(inner.checks) && return Dict{ValueId,Vector{ValueId}}()
     g = inner.graph
     have = Set(canon_id(g, v.id) for v in inner.have)
-    movable = Dict{ValueId,Recipe}()
+    any(check -> any(a -> a isa Value && !(canon_id(g, a.id) in have), check.args),
+        inner.checks) || return Dict{ValueId,Vector{ValueId}}()
+    have_order = Dict(canon_id(g, v.id) => i for (i, v) in enumerate(inner.have))
+    value_types = Dict{ValueId,Vector{DataType}}(
+        canon_id(g, v.id) => DataType[_PLATE_MOVABLE_INPUT_TYPES...] for v in inner.have)
+    value_roots = Dict{ValueId,Set{ValueId}}(
+        canon_id(g, v.id) => Set{ValueId}((canon_id(g, v.id),)) for v in inner.have)
+    for r in inner.recipes
+        length(r.outputs) == 1 && !r.effectful || continue
+        if r.op isa _BoundConstant
+            T = typeof(r.op.value)
+            if T isa DataType && isconcretetype(T)
+                cid = canon_id(g, only(r.outputs).id)
+                value_types[cid] = DataType[T]
+                value_roots[cid] = Set{ValueId}()
+            end
+            continue
+        end
+        r.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} && continue
+        _embedded_kernel(r.op) === nothing || continue
+        all(v -> haskey(value_types, canon_id(g, v.id)), r.inputs) || continue
+        input_sets = Vector{DataType}[value_types[canon_id(g, v.id)] for v in r.inputs]
+        prod(length, input_sets; init = 1) <= 16 || continue
+        types = Iterators.product(input_sets...)
+        all(Ts -> _plate_nothrow(r.op, Ts), types) || continue
+        out = only(r.outputs)
+        raw_types = DataType[]
+        ok = true
+        for Ts in types
+            T = _plate_movable_return_type(r.op, Ts)
+            if !(T isa DataType && isconcretetype(T))
+                ok = false
+                break
+            end
+            T in raw_types || push!(raw_types, T)
+        end
+        ok && !isempty(raw_types) || continue
+        if out.declaration !== nothing && out.declaration.role === :local &&
+                out.declaration.type !== Any
+            D = out.declaration.type
+            (D isa DataType && isconcretetype(D) &&
+             all(T -> _plate_nothrow(Base.convert, (Type{D}, T)), raw_types)) || continue
+            raw_types = DataType[D]
+        end
+        length(raw_types) <= length(_PLATE_MOVABLE_INPUT_TYPES) || continue
+        cid = canon_id(g, out.id)
+        value_types[cid] = raw_types
+        roots = Set{ValueId}()
+        for v in r.inputs
+            union!(roots, value_roots[canon_id(g, v.id)])
+        end
+        value_roots[cid] = roots
+    end
+    movable = Dict{ValueId,Vector{ValueId}}()
     for check in inner.checks, a in check.args
         a isa Value || continue
         cid = canon_id(g, a.id)
         cid in have && continue
-        r = get(inner.producer, cid, nothing)
-        r === nothing && continue
-        # A literal argument (`student_t(4.0, …)`'s `nu`) is a recipe without
-        # inputs, proven once and needing no guard term.
-        length(r.outputs) == 1 && !r.effectful && length(r.inputs) <= 3 || continue
-        all(v -> canon_id(g, v.id) in have, r.inputs) || continue
-        types = Iterators.product(ntuple(_ -> _PLATE_MOVABLE_INPUT_TYPES, length(r.inputs))...)
-        all(Ts -> _plate_nothrow(r.op, Ts), types) && (movable[cid] = r)
+        haskey(value_roots, cid) || continue
+        movable[cid] = sort!(collect(value_roots[cid]); by = id -> have_order[id])
     end
     movable
 end
 
-# The guard terms a movable argument needs: each of its inputs has one of
+# The guard terms a movable argument needs: each of its `have` roots has one of
 # `_PLATE_MOVABLE_INPUT_TYPES`. None when the plan is ordered without them.
-# The terms follow the checks' arguments in plan order, one per input: value
-# ids differ between two builds of one program, so an order read from a `Dict`
-# of them would give the same program two guards and two compiled types
+# The terms follow the checks' arguments and `inner.have` order, one per root:
+# value ids differ between two builds of one program, so an order read from a
+# `Dict` of them would give the same program two guards and two compiled types
 # (test_fresh_module.jl, "one program built twice compiles once").
 function _plate_movable_guard(inner::Plan, type_of)
-    _plate_guards_ordered(inner; movable = Dict{ValueId,Recipe}()) && return Any[]
+    _plate_guards_ordered(inner; movable = Dict{ValueId,Vector{ValueId}}()) && return Any[]
     g = inner.graph
     movable = _plate_movable_args(inner)
     terms = Any[]
     seen = Set{ValueId}()
     for check in inner.checks, a in check.args
         a isa Value || continue
-        r = get(movable, canon_id(g, a.id), nothing)
-        r === nothing && continue
-        for v in r.inputs
-            cid = canon_id(g, v.id)
+        roots = get(movable, canon_id(g, a.id), nothing)
+        roots === nothing && continue
+        for cid in roots
             cid in seen && continue
             push!(seen, cid)
             push!(terms, Expr(:call, GlobalRef(Core, :(<:)), type_of(cid),
@@ -5647,7 +5738,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
     end
     inner = getfield(inner_kernel, :plan)::Plan
     if unswitch
-        branch = _plate_shared_branch(inner_kernel, atomic, callargs, callvalues, readonly_slices)
+        branch = _plate_shared_branch(inner_kernel, atomic, callargs, callvalues,
+            readonly_slices; contract_types)
         branch === nothing || return _lower_plate_shared_branch_native!(
             body, runtime_ops, runtime_recipes, inner_kernel, branch, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
@@ -5776,7 +5868,7 @@ Base.@nospecializeinfer function _plate_cell_types!(
     append!(runtime_recipes, getfield(inner_kernel, :lowered_recipes))
     scan_offsets = _plate_scan_offsets!(runtime_ops, runtime_recipes, inner)
     lane_arms = _plate_lane_arm_slots!(runtime_ops, runtime_recipes, inner,
-                                       atomic, callvalues)
+                                       atomic, callvalues; contract_types)
     # Bind the concrete pointwise element type by propagating inferred types
     # through the plate body's scalar recipe DAG. Each individual `__callables__`
     # recipe op is an ordinary callable (a `_KernelSourceOp`, not the opaque
