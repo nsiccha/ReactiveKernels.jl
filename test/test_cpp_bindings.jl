@@ -496,6 +496,50 @@ end
         end
     end
 
+    # `export.py`'s artifacts name none of the directories it is given: an export
+    # elsewhere, with its input and --isystem directory elsewhere too, writes the
+    # same bytes, and verifies against the first one's vendored provenance.
+    let plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", ""), cbe = get(ENV, "RK_CPP_CBE", ""),
+        clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21")),
+        opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+        if isempty(plugin) || isempty(cbe) || python === nothing || clang === nothing || opt === nothing
+            @test_skip "the export relocation check needs RK_CPP_ENZYME_PLUGIN, RK_CPP_CBE, python3 and LLVM 21"
+        else
+            mktempdir() do dir
+                dir = realpath(dir)
+                # (input directory, --isystem directory, export directory). The
+                # first nests the export in the input's directory, as a package
+                # regeneration into a fresh directory does.
+                layouts = [(joinpath(dir, "a"), joinpath(dir, "a", "include"), joinpath(dir, "a", "export")),
+                    (joinpath(dir, "b", "model"), joinpath(dir, "headers", "include"), joinpath(dir, "out", "export"))]
+                log = joinpath(dir, "export.log")
+                for (input, headers, export_dir) in layouts
+                    mkpath(input); mkpath(headers)
+                    # A header's __FILE__ is the path clang found it at.
+                    write(joinpath(headers, "rk_probe.h"), "inline const char *rk_probe_where() { return __FILE__; }\n")
+                    write(joinpath(input, "unit.cpp"), "#include <rk_probe.h>\n" * gradients[1].source *
+                        "\nextern \"C\" const char *rk_probe(void) { return rk_probe_where(); }\n")
+                    run_logged(`$python $(joinpath(EXPORT, "export.py")) $(joinpath(input, "unit.cpp")) $export_dir --clang $clang --opt $opt --enzyme $plugin --cbe $cbe --isystem $headers`, log)
+                end
+                first_export, second_export = last.(layouts)
+                for artifact in ("translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", "kernel.c", "kernel.h")
+                    bytes = read(joinpath(first_export, artifact))
+                    @test bytes == read(joinpath(second_export, artifact))
+                    @test !occursin(dir, String(bytes))
+                end
+                @test occursin("\"rk-isystem-1/rk_probe.h\"", read(joinpath(first_export, "kernel.c"), String))
+                package = joinpath(dir, "pkg")
+                mkpath(package)
+                write(joinpath(package, "DESCRIPTION"), "Package: rkrelocated\nVersion: 0.0.1\n")
+                vendor((_, headers, export_dir)) =
+                    `$python $(joinpath(EXPORT, "vendor.py")) $export_dir $package --package rkrelocated --root INC=$headers`
+                run_logged(vendor(layouts[1]), log)
+                run_logged(`$(vendor(layouts[2])) --verify-against $(joinpath(package, "inst", "rk", "provenance.json"))`, log)
+                @test occursin("VENDOR_VERIFY_PASS", read(log, String))
+            end
+        end
+    end
+
     R = Sys.which("R")
     if R === nothing
         @test_skip "R bindings need R"

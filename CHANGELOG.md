@@ -16,6 +16,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.616
+
+`benchmark/cpp_export/export.py` writes artifacts that name no directory it
+is given, so `vendor.py --verify-against` passes for a regeneration in a fresh
+directory, or on another host with the same toolchain installation. Before, `translation-unit.ii` and the three
+`.ll` files named the input's and the output's absolute paths (line markers,
+`source_filename`, `ModuleID`), so their digests changed with the directory
+and the verification reported `export.artifacts`; a header's `__FILE__`, as
+in an `--isystem` directory, put its host path into `kernel.c` itself.
+Preprocessing now runs in the input's directory and names the input by its
+file name, and the later commands run in the output directory with its file
+names. `--isystem` directories and the wasm32 `--sysroot` are reached through
+a clang overlay, `include-overlay.json`, as `rk-isystem-1`, … and
+`rk-sysroot`. `manifest.json` records each command's working directory
+(`working_directories`) and the `--isystem` directories (`isystem`). An export
+whose headers use no `__FILE__` keeps the same `kernel.c`. A provenance
+recorded with an earlier `export.py` names that script's digest: vendor again
+before verifying against it.
+
 ## 0.1.615
 
 One recognizer for a row sum of gathered table rows,
