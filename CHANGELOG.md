@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- Deterministic `@scan` seeds follow their authored statement order, including
+  interleaved carried arrays. A seed may read any already-filled seed by literal
+  index, including another array's same or higher index. Reads before a seed's
+  fill, including self references and cycles, fail with a targeted error.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
