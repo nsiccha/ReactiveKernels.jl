@@ -157,6 +157,28 @@ function _js_literal_element(mod, a, E)
     _js_runtime(mod, a).code
 end
 
+# The one-argument Array constructor always owns fresh storage, even when
+# source and destination element types agree. Lengths stay runtime data.
+function _js_vector_copy(ir, T, source)
+    (_js_isflatvector(source) || _js_isrange(source) || _js_isstep(source) ||
+     _js_vector_view(source) || _js_gather_view(source) || _js_isslice(source)) || return nothing
+    S = eltype(_js_type(source))
+    S <: _JsMatrixElement || return nothing
+    _js_flush!(ir)
+    x = _js_simple!(ir, source, "x")
+    n = _js_simple!(ir, _js_call!(ir, length, Any[x], Int64), "n")
+    out, i = _js_local!(ir.fn, "out"), _js_local!(ir.fn, "i")
+    _js_line!(ir.fn, "const " * out * " = new Array(" * n.code * ");")
+    _js_line!(ir.fn, "for (let " * i * " = 1; " * i * " <= " * n.code * "; " * i * "++) {")
+    ir.fn.indent += 1
+    value = _js_call!(ir, getindex, Any[x, _js_rt(i, Int64; ref = true)], S)
+    converted = _js_convert(ir, eltype(T), value)
+    _js_line!(ir.fn, out * "[" * i * " - 1] = " * _js_runtime(ir.fn.mod, converted).code * ";")
+    ir.fn.indent -= 1
+    _js_line!(ir.fn, "}")
+    _js_rt(out, T; ref = true)
+end
+
 function _js_array_literal(ir, items, T)
     T isa Type && T <: Vector && _js_isvector_type(T) || return nothing
     mod = ir.fn.mod

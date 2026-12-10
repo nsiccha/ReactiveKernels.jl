@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.649
+
+- JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
+  `Bool` elements, including numeric vector views and `Int64` ranges.
+  The constructor converts elements into fresh storage using a runtime
+  loop, including when source and destination types match. Numeric-to-Bool
+  conversion accepts only zero and one and throws `InexactError` otherwise.
+
 ## 0.1.648
 
 - Lazy object endpoint calls preserve compatible explicit caller declarations,
