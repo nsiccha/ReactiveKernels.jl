@@ -1,0 +1,14 @@
+[deps]
+ADTypes = "47edcb42-4c32-4615-8424-f2b9edc5f35b"
+BayesianRegressionModels = "cdd3e328-398d-47a6-a87b-6047aaf4b4bc"
+Eigen_jll = "bc6bbf8a-a594-5541-9c57-10b0d0312c70"
+Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
+Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
+LogDensityProblems = "6fdf6af0-433a-55f7-b3ed-c6c6e0b8df7c"
+ReactiveKernels = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
+ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
+SHA = "ea8e919c-243c-51af-8825-aaa63cd721ce"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[compat]
+julia = "1.10"

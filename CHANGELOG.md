@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.639
+
+Portable C++ plates, broadcasts and comprehensions can return nested arrays
+and records containing arrays. Each cell retains its result's storage,
+including interior views, and releases its other temporary arrays. Nested
+kernel calls can pack multiple outputs. `stack` combines equally sized
+vectors into matrix rows or columns, with runtime dimensions and extents.
+Shared plate inputs can be matrices. Vector indexing and scalar indexed
+writes accept trailing singleton axes, including `x[:, j]` when `j == 1`.
+
+Nested array elements preserve aliases and are read-only when extracted.
+Replacing an element containing arrays is refused until mutation escapes
+can retain their storage; array-valued scan outputs remain unsupported.
+The exception runtime refuses nested arrays because copying its
+`std::vector` elements would lose Julia's aliases.
+
 ## 0.1.638
 
 Native `@kernel` and `@traceable` calls to AbstractFFTs' `fft`, `bfft`,

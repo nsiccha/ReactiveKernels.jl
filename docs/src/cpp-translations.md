@@ -147,6 +147,8 @@ one. Peak storage then follows the arrays one iteration keeps live, not the
 iteration count. Each iteration still allocates its new arrays, and a loop
 whose code allocates nothing gets no mark.
 
+Nested [cell results](cpp-arrays.md#nested-results-and-stacking) retain reachable storage.
+
 The portable runtime also hands over storage that only one name holds at that
 name's last read (0.1.543 and later), where a copy would be the only other
 holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`. It
