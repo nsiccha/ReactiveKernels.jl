@@ -256,15 +256,27 @@ finite constant as a floating constant of its own type (`-0.0`, `1.0`,
 `0.100000001f`). In EpiNow2's export it changes nothing but this text, and
 the results are the same bits.
 
+llvm-cbe writes the functions first and prints what they use before them: a
+typedef for each call through a pointer, the structs, arrays and vectors, and
+a helper for each vector operation. Upstream printed the typedefs in the hash
+order of the calls' addresses and the rest in the order of the types'
+addresses, so the order followed the exporter's heap, and the same
+`optimized.ll` gave a different `kernel.c` from run to run: under
+address-space randomization, with another malloc configuration, or with one
+more environment variable. `vendor.py --verify-against` then reported a
+regeneration as differing. `llvm-cbe-print-order.patch` prints each in the
+order in which the functions first use it, so the C depends only on the
+module. It moves lines and changes nothing else.
+
 For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-compat.patch` to that CBE revision, then `llvm-cbe-freeze.patch`,
 `llvm-cbe-bit-counts.patch`, `llvm-cbe-int-widths.patch`,
 `llvm-cbe-bool-vectors.patch`, `llvm-cbe-aggregate-chains.patch`,
 `llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
 `llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch`,
-`llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch` and
-`llvm-cbe-fp-constants.patch` in any order, then
-`llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
+`llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch`,
+`llvm-cbe-fp-constants.patch` and `llvm-cbe-print-order.patch` in any order,
+then `llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
 aggregate-chain and warnings patches, and rebuild. The reduced
 regression `check_cbe_compat.sh` checks allocation attributes, local inline
 linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
@@ -274,7 +286,9 @@ thread-local and linkonce variables in two linked files and five threads,
 128-bit integers, also with `__LP64__` undefined, the signed operations on
 vectors of `i8` to `i64`, also under an undefined-behaviour sanitizer, and
 the floating-point constants, negative zero included, bit for bit,
-against LLVM's own code, and the stack frame of a chain. It compiles the
+against LLVM's own code, and the stack frame of a chain. It checks that
+declarations come in the order the functions first use them, and that a
+module gives the same C in every run. It compiles the
 128-bit integers for 64-bit Windows too, with MinGW's and MSVC's conventions.
 It also checks that C holding each form `llvm-cbe-warnings.patch` changes
 compiles without a warning under `-Wall -pedantic` on the host compilers and
