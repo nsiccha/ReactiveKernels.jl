@@ -342,6 +342,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_warnings.jl",
     "test_cpp_slices_unsigned.jl",
     "test_cpp_nested_arrays.jl",
+    "test_cpp_cumulative.jl",
     "test_cpp_type_constants.jl",
     "test_cpp_axes.jl",
     "test_cpp_base_operations.jl",

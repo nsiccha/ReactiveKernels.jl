@@ -112,6 +112,24 @@ end
     rows = [q, q]
     result = sum(sum(rows))
 end
+@kernel nested_vec(q::Vector{Float64}, n::Int64) = begin
+    rows = plate(1:n, Ref(q)) do i, q
+        return q .* i
+    end
+    result = isempty(rows) ? 0.0 : begin
+        flat = vec(stack(rows; dims=1))
+        sum(i * flat[i] for i in 1:length(flat); init=0.0)
+    end
+end
+@kernel nested_vec_alias(q::Vector{Float64}) = begin
+    result = begin
+        a = stack([q, q])
+        flat = vec(a)
+        independent = copy(flat)
+        flat[1] = 100.0
+        a[1, 1] + independent[1]
+    end
+end
 @traceable nested_pair(x) = [x, x*x]
 @kernel nested_broadcast(q::Vector{Float64}) = begin
     rows = nested_pair.(q)
@@ -140,6 +158,8 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
     (:nested_comprehension, nested_comprehension, (:q, :n)),
     (:nested_views, nested_views, (:q, :n)),
     (:nested_view_rows, nested_view_rows, (:q, :n)),
+    (:nested_vec, nested_vec, (:q, :n)),
+    (:nested_vec_alias, nested_vec_alias, (:q,)),
     (:nested_alias, nested_alias, (:q,)),
     (:nested_broadcast, nested_broadcast, (:q,)))
 
@@ -187,7 +207,7 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
                     for (name, k) in ((:nested_inactive, nested_inactive),
                         (:nested_records, nested_records), (:nested_depth, nested_depth),
                         (:nested_comprehension, nested_comprehension), (:nested_views, nested_views),
-                        (:nested_view_rows, nested_view_rows))
+                        (:nested_view_rows, nested_view_rows), (:nested_vec, nested_vec))
                         @test call_qn(name, q, n) == 0
                         @test out[] ≈ prepare(k; want=:result)(q, n)
                     end
@@ -200,6 +220,8 @@ const ENTRIES = ((:nested_packed, nested_packed, (:q,)),
                     @test call_qn(:nested_write, q, 2) == 3
                     @test call_q(:nested_alias, q) == 0
                     @test out[] == prepare(nested_alias; want=:result)(q) == 100.0 + (q[1] + 1.0)
+                    @test call_q(:nested_vec_alias, q) == 0
+                    @test out[] == prepare(nested_vec_alias; want=:result)(q) == 100.0 + q[1]
                     @test call_qnd(:nested_at, q, length(q), 1) == 0
                     @test out[] == q[end]
                     @test call_qnd(:nested_at, q, 1, 2) == 3
@@ -231,7 +253,8 @@ end
         return
     end
     cases = ((:nested_inactive, nested_inactive), (:nested_records, nested_records),
-             (:nested_depth, nested_depth), (:nested_views, nested_views), (:nested_view_rows, nested_view_rows))
+             (:nested_depth, nested_depth), (:nested_views, nested_views),
+             (:nested_view_rows, nested_view_rows), (:nested_vec, nested_vec))
     sources = [cpp_source(k; want=:result, name, runtime=:portable, gradient=:q) for (name, k) in cases]
     mktempdir() do dir
         file, ll, ell, bc, library = (joinpath(dir, "nested" * ext) for ext in

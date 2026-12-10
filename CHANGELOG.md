@@ -25,6 +25,10 @@ kernel calls can pack multiple outputs. `stack` combines equally sized
 vectors into matrix rows or columns, with runtime dimensions and extents.
 Shared plate inputs can be matrices. Vector indexing and scalar indexed
 writes accept trailing singleton axes, including `x[:, j]` when `j == 1`.
+Portable `vec` of a dense matrix shares its column-major storage and write
+permission, while `copy` remains independent.
+Portable numerical-vector `cumsum` preserves Julia's pairwise floating-point
+accumulation, integer widening and wrapping, and runtime `dims` behavior.
 
 Nested array elements preserve aliases and are read-only when extracted.
 Replacing an element containing arrays is refused until mutation escapes
