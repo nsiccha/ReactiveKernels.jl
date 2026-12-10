@@ -88,7 +88,21 @@ auto linalg_matvec(context& ctx, const A& a, const X& x) {
   return y;
 #endif
   if constexpr (Transposed) {
-    for (int64_t j = 0; j < cols; ++j) {
+    // Independent output sums preserve each dot product's accumulation order.
+    int64_t j = 0;
+    for (; j + 3 < cols; j += 4) {
+      T t0{}, t1{}, t2{}, t3{};
+      for (int64_t i = 0; i < rows; ++i) {
+        const T xi = x.data[i];
+        t0 += a.data[j * rows + i] * xi;
+        t1 += a.data[(j + 1) * rows + i] * xi;
+        t2 += a.data[(j + 2) * rows + i] * xi;
+        t3 += a.data[(j + 3) * rows + i] * xi;
+      }
+      y.data[j] = t0; y.data[j + 1] = t1;
+      y.data[j + 2] = t2; y.data[j + 3] = t3;
+    }
+    for (; j < cols; ++j) {
       T total{};
       for (int64_t i = 0; i < rows; ++i) total += a.data[j * rows + i] * x.data[i];
       y.data[j] = total;
