@@ -16,6 +16,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.622
+
+`cpp_source` translates `loggamma`, `digamma`, `erf`, `erfc`, `gamma_inc` and
+`log1mexp` of an integer operand, as Julia computes them: SpecialFunctions and
+LogExpFunctions take any real operand and compute in `float(x)`, so
+`loggamma(3)` is `loggamma(3.0)`. Each integer or `Bool` operand converts as
+the `float` translation does (`static_cast<double>`). Before, an integer
+operand raised `CppEmissionError` ("loggamma requires a floating point
+operand"), also inside `rk_logbesselix(nu, x)` of an integer order, whose
+series calls `loggamma(nu + 1)`: a periodic Hilbert-space GP basis's integer
+harmonics `rk_logbesselix(h[j], 1 / rho^2)` translated only as `nu + 0.0`
+(snag `cpp-source-porta-bb2478fd`). `Float32` operands of `digamma` and
+`gamma_inc` stay refused, as before (`test/test_cpp_integer_operands.jl`,
+`test/test_logbesselix.jl`).
+
 ## 0.1.621
 
 `jax_source` translates a local first assigned in the arms of a conditional and

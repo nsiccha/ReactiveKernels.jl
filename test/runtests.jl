@@ -345,6 +345,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_stable_names.jl",
     "test_cpp_called_functions.jl",
     "test_cpp_error_functions.jl",
+    "test_cpp_integer_operands.jl",
     "test_gamma_incomplete_rules.jl",
     "test_cpp_gamma_inc.jl",
     "test_cpp_besselix.jl",

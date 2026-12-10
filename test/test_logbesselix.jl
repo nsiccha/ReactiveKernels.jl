@@ -58,6 +58,16 @@ end
     a = 1 / (rho * rho)
     lp = sum(rk_logbesselix.(h, a))
 end
+# Integer orders, as BRM's periodic basis passes its harmonics (snag
+# cpp-source-porta-bb2478fd): the series' `loggamma(nu + 1)` then has an
+# integer operand.
+@kernel lb_scalar_int(nu::Int, x::Float64) = begin
+    result = rk_logbesselix(nu, x)
+end
+@kernel lb_weights_int(rho::Float64, h::Vector{Int}) = begin
+    a = 1 / (rho * rho)
+    lp = sum(rk_logbesselix.(h, a))
+end
 
 @testset "rk_logbesselix: finite where besselix underflows" begin
     for (nu, x) in UNDERFLOW
@@ -159,6 +169,16 @@ function call_scalar(fn, nu, x, portable)
     out = Ref(-7.0)
     ccall(fn, Cint, (Cdouble, Cdouble, Ref{Cdouble}), nu, x, out), out[]
 end
+function call_scalar_int(fn, nu, x, portable)
+    portable || return Cint(0), ccall(fn, Cdouble, (Int64, Cdouble), nu, x)
+    out = Ref(-7.0)
+    ccall(fn, Cint, (Int64, Cdouble, Ref{Cdouble}), nu, x, out), out[]
+end
+function call_weights_int(fn, rho, h::Vector{Int64}, portable)
+    portable || return Cint(0), ccall(fn, Cdouble, (Cdouble, Ptr{Int64}, Int64), rho, h, length(h))
+    out = Ref(-7.0)
+    ccall(fn, Cint, (Cdouble, Ptr{Int64}, Int64, Ref{Cdouble}), rho, h, length(h), out), out[]
+end
 
 @testset "rk_logbesselix: cpp_source" begin
     compiler = Sys.which("c++")
@@ -202,6 +222,42 @@ end
                 end
             end
         end
+        # Integer orders: the same values as native Julia, which computes them
+        # as the Float64 orders.
+        native_weights = prepare(lb_weights_int; have = (:rho, :h), want = :lp)
+        for runtime in (:exceptions, :portable)
+            portable = runtime === :portable
+            source = cpp_source(lb_scalar_int; want = :result, name = :logbesselix_int, runtime) *
+                     cpp_source(lb_weights_int; want = :lp, name = :lbw_int, runtime)
+            mktempdir() do dir
+                file = joinpath(dir, "logbesselix_int.cpp"); library = joinpath(dir, "logbesselix_int." * Libdl.dlext)
+                write(file, source)
+                flags = portable ? ["-fno-exceptions"] : String[]
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    fn = Libdl.dlsym(handle, :logbesselix_int)
+                    for nu in (0, 1, 2, 3, 24, 25, 26, 71, 128, 500, 2000),
+                        x in (0.0, 1e-3, 1 / 400, 0.3, 2.0, 29.9, 30.1, 50.0, 800.0, 2700.0, Inf)
+                        status, value = call_scalar_int(fn, nu, x, portable)
+                        @test status == 0
+                        expected = rk_logbesselix(nu, x)
+                        @test expected === rk_logbesselix(Float64(nu), x)
+                        @test isapprox(value, expected; rtol = 1e-14) || value == expected
+                    end
+                    portable && @test call_scalar_int(fn, -2, 1.0, true) == (4, -7.0)
+                    fn = Libdl.dlsym(handle, :lbw_int)
+                    h = collect(0:127)
+                    for rho in (0.05, 0.9, 1.0, 20.0, 58.0)
+                        status, value = call_weights_int(fn, rho, h, portable)
+                        @test status == 0
+                        @test value ≈ native_weights(rho, h) rtol = 1e-13
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
     end
 
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
@@ -213,35 +269,41 @@ end
         # The gradient entry's `loggamma` rule brings in Boost.Math's digamma.
         boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
         flags = isempty(boost) ? String[] : ["-isystem", boost]
-        source = cpp_source(lb_weights; want = :lp, name = :lbw, runtime = :portable, gradient = :rho)
-        mktempdir() do dir
-            file, ll, ell = (joinpath(dir, "lbw" * ext) for ext in (".cpp", ".ll", ".e.ll"))
-            write(file, source)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
-            log = joinpath(dir, "lbw.enzyme.log")
-            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
-                                  stderr = log))
-            ok || error("static Enzyme failed:\n" * read(log, String))
-            bc = joinpath(dir, "lbw.bc")
-            run(`$opt -passes=default\<O2\> $ell -o $bc`)
-            library = joinpath(dir, "lbw." * Libdl.dlext)
-            run(`$clang -shared -fPIC $bc -o $library`)
-            handle = Libdl.dlopen(library)
-            try
-                fn = Libdl.dlsym(handle, :lbw_gradient)
-                native = prepare(lb_weights; have = (:rho, :h), want = :lp)
-                h = collect(0.0:127.0)
-                for rho in (0.05, 1.0, 20.0, 58.0)
-                    value, drho = Ref(NaN), Ref(NaN)
-                    @test ccall(fn, Cint, (Float64, Ptr{Float64}, Int64, Ref{Float64}, Ref{Float64}),
-                                rho, h, length(h), value, drho) == 0
-                    @test value[] ≈ native(rho, h) rtol = 1e-13
-                    @test isfinite(drho[])
-                    a = 1 / rho^2
-                    @test drho[] ≈ -2 / rho^3 * sum(last(oracle(j, a)) for j in h) rtol = 1e-10
+        # Float64 harmonics and integer ones, as BRM's periodic basis passes them.
+        for (kernel, h) in ((lb_weights, collect(0.0:127.0)), (lb_weights_int, collect(0:127)))
+            source = cpp_source(kernel; want = :lp, name = :lbw, runtime = :portable, gradient = :rho)
+            mktempdir() do dir
+                file, ll, ell = (joinpath(dir, "lbw" * ext) for ext in (".cpp", ".ll", ".e.ll"))
+                write(file, source)
+                run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions $flags -S -emit-llvm $file -o $ll`)
+                log = joinpath(dir, "lbw.enzyme.log")
+                ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`;
+                                      stderr = log))
+                ok || error("static Enzyme failed:\n" * read(log, String))
+                bc = joinpath(dir, "lbw.bc")
+                run(`$opt -passes=default\<O2\> $ell -o $bc`)
+                library = joinpath(dir, "lbw." * Libdl.dlext)
+                run(`$clang -shared -fPIC $bc -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    fn = Libdl.dlsym(handle, :lbw_gradient)
+                    native = prepare(kernel; have = (:rho, :h), want = :lp)
+                    for rho in (0.05, 1.0, 20.0, 58.0)
+                        value, drho = Ref(NaN), Ref(NaN)
+                        status = h isa Vector{Float64} ?
+                            ccall(fn, Cint, (Float64, Ptr{Float64}, Int64, Ref{Float64}, Ref{Float64}),
+                                  rho, h, length(h), value, drho) :
+                            ccall(fn, Cint, (Float64, Ptr{Int64}, Int64, Ref{Float64}, Ref{Float64}),
+                                  rho, h, length(h), value, drho)
+                        @test status == 0
+                        @test value[] ≈ native(rho, h) rtol = 1e-13
+                        @test isfinite(drho[])
+                        a = 1 / rho^2
+                        @test drho[] ≈ -2 / rho^3 * sum(last(oracle(j, a)) for j in h) rtol = 1e-10
+                    end
+                finally
+                    Libdl.dlclose(handle)
                 end
-            finally
-                Libdl.dlclose(handle)
             end
         end
     end
