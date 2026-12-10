@@ -13498,10 +13498,11 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         # in arithmetic is traced, as any other number of the data; one that a
         # use needs while tracing (a shape, a range, a branch) is a `StaticInt`
         # (`prepare_data`), an `int` under `jax.jit` too, so it is known while
-        # tracing (`_jax_static_scalar!`).
+        # tracing (`_jax_static_scalar!`). Positional inputs remain dynamic
+        # even when this entry also receives prepared data.
         scalar = !host && keyed && _jax_traceable_integer(T) && !(key in mod.static_scalars)
         scalar && push!(mod.dynamic_scalars, key)
-        static = host || names !== nothing && T isa Type && T <: Integer && !scalar
+        static = host || keyed && T isa Type && T <: Integer && !scalar
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
                 _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, static); boundary = true)
