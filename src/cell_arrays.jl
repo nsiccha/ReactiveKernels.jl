@@ -212,37 +212,133 @@ end
     _cell_recipe_shallow(a) ? a : _cell_array_store(a)
 
 # Delaying a user function or custom indexing could suppress an exception or
-# change observable effects at an unread element. Compose only total arithmetic
-# over ordinary floating storage. Every other runtime type keeps materialization.
-_cell_array_operand(x) = false
-_cell_array_operand(x::Union{Float32,Float64,Array{Float32},Array{Float64},_CellArray}) = true
+# change observable effects at an unread element. Compose only broadcasts whose
+# leaf reads are effect-free dense numeric/boolean storage (or immutable
+# singleton refs) and whose every call is proven foldable and non-throwing at
+# its concrete operand element types by Julia's effect analysis (with explicit
+# entries only for total built-in real helpers whose bodies inference cannot
+# prove nothrow, such as `log1pexp` and wide n-ary `+`/`*`). Every other
+# runtime type keeps materialization.
+const _CellReal = Union{Float32,Float64,Base.BitInteger,Bool}
 const _CellSubArrayIndex = Union{Int,Base.Slice{Base.OneTo{Int}},
     UnitRange{Int},Base.OneTo{Int},Vector{Int}}
-_cell_array_operand(::SubArray{<:Union{Float32,Float64},<:Any,<:Array,
-    <:Tuple{Vararg{_CellSubArrayIndex}}}) = true
-_cell_array_operand(x::Union{Base.BitInteger,Bool}) = true
-_cell_array_operand(x::Base.Broadcast.Broadcasted) =
-    _cell_total_function(x.f) && _cell_array_operands(x.args)
-# `all` over a tuple splats it, which Julia stops specializing past 32 operands.
-@inline @generated function _cell_array_operands(args::Tuple)
-    foldr((i, rest) -> :(_cell_array_operand(getfield(args, $i)) && $rest),
-          1:fieldcount(args); init=true)
+_cell_real_type(@nospecialize(T)) = T isa DataType && isconcretetype(T) && T <: _CellReal
+
+# Base broadcasts a singleton function or `Val` (as in `x .^ 2`'s
+# `Base.literal_pow`) as a mutable `RefValue`, which allocates if a composed
+# broadcast crosses a non-inlined boundary (a plate's inner loop function or a
+# non-allocating step). An immutable `Ref` of the same zero-size singleton
+# carries no heap storage.
+struct _CellSingletonRef{T} <: Ref{T}
+    value::T
 end
+Base.getindex(r::_CellSingletonRef) = r.value
+
+_cell_broadcast_ref_eltype(@nospecialize(T)) = nothing
+_cell_broadcast_ref_eltype(::Type{Base.RefValue{T}}) where {T} =
+    Base.issingletontype(T) ? T : nothing
+_cell_broadcast_ref_eltype(::Type{_CellSingletonRef{T}}) where {T} =
+    Base.issingletontype(T) ? T : nothing
+
+function _cell_operand_eltype(@nospecialize(T))
+    T isa DataType || return nothing
+    if _cell_real_type(T)
+        return T
+    elseif T <: Array
+        E = T.parameters[1]
+        return _cell_real_type(E) ? E : nothing
+    elseif T <: BitArray
+        return Bool
+    elseif T <: SubArray
+        length(T.parameters) == 5 || return nothing
+        E, _, P, I, _ = T.parameters
+        return _cell_real_type(E) && (P <: Array || P <: BitArray) &&
+            I <: Tuple{Vararg{_CellSubArrayIndex}} ? E : nothing
+    elseif T <: Union{UnitRange,Base.OneTo}
+        E = T.parameters[1]
+        return E isa DataType && isconcretetype(E) && E <: Base.BitInteger ? E : nothing
+    elseif T <: _CellArray
+        E = eltype(T)
+        return isconcretetype(E) ? E : nothing
+    end
+    _cell_broadcast_ref_eltype(T)
+end
+
+# Total built-in real calls whose bodies Julia's effect analyzer cannot prove
+# nothrow (`expm1`, `log1pexp`/`loglogistic`/`log1mlogistic`, and wide `+`/`*`
+# past Base's 32-argument `afoldl` specialization limit). Extended by
+# `stable_rewrites.jl` and `shared_softplus.jl` for their total helpers.
+_cell_known_total_return(@nospecialize(F), args::Vector{Any}) = nothing
+_cell_known_total_return(::Type{typeof(Base.expm1)}, args::Vector{Any}) =
+    length(args) == 1 && _cell_real_type(args[1]) ? float(args[1]) : nothing
+_cell_known_total_return(::Type{<:Union{typeof(LogExpFunctions.log1pexp),
+                                        typeof(LogExpFunctions.loglogistic),
+                                        typeof(LogExpFunctions.log1mlogistic)}},
+                         args::Vector{Any}) =
+    length(args) == 1 && _cell_real_type(args[1]) ? float(args[1]) : nothing
+_cell_known_total_return(::Type{typeof(+)}, args::Vector{Any}) =
+    length(args) >= 3 && all(_cell_real_type, args) ?
+        (T = promote_type(args...); T === Bool ? Int : T) : nothing
+_cell_known_total_return(::Type{typeof(*)}, args::Vector{Any}) =
+    length(args) >= 3 && all(_cell_real_type, args) ? promote_type(args...) : nothing
+
+function _cell_broadcast_tree_eltype(@nospecialize(T), world::UInt, findings::Vector{Any})
+    if T isa DataType && T <: Base.Broadcast.Broadcasted
+        length(T.parameters) == 4 || return nothing
+        Style, _, F, Args = T.parameters
+        Style isa DataType && Style <: Base.Broadcast.DefaultArrayStyle || return nothing
+        Args isa DataType && Args <: Tuple || return nothing
+        argtypes = Any[]
+        for A in Args.parameters
+            E = _cell_broadcast_tree_eltype(A, world, findings)
+            E === nothing && return nothing
+            push!(argtypes, E)
+        end
+        known = _cell_known_total_return(F, argtypes)
+        known !== nothing && return known
+        Base.isdispatchelem(F) && all(Base.isdispatchelem, argtypes) || return nothing
+        sig = Tuple{F, argtypes...}
+        found = _plate_condition_effects(sig, world; allow_type = true)
+        push!(findings, found)
+        found === nothing && return nothing
+        Core.Compiler.is_foldable(found.effects) && found.nothrow || return nothing
+        rt = found.return_type
+        Base.isdispatchelem(rt) || return nothing
+        return rt
+    end
+    _cell_operand_eltype(T)
+end
+
+function _cell_broadcast_composable_generator(world::UInt, source, self, bc)
+    @nospecialize
+    findings = Any[]
+    composable = bc isa DataType && bc <: Base.Broadcast.Broadcasted &&
+        _cell_broadcast_tree_eltype(bc, world, findings) !== nothing
+    _plate_effects_answer(world, source, (:bc,), findings, composable)
+end
+@_plate_effects_query _cell_broadcast_composable_generator function _cell_broadcast_composable(bc) end
+
+_cell_array_operand(x) = false
+_cell_array_operand(x::_CellReal) = true
+@inline _cell_array_operand(::Array{E}) where {E} = _cell_real_type(E)
+_cell_array_operand(::BitArray) = true
+_cell_array_operand(::_CellArray) = true
+@inline _cell_array_operand(::SubArray{E,<:Any,<:Union{Array,BitArray},
+    <:Tuple{Vararg{_CellSubArrayIndex}}}) where {E} = _cell_real_type(E)
+@inline _cell_array_operand(::Union{UnitRange{E},Base.OneTo{E}}) where {E} =
+    isconcretetype(E) && E <: Base.BitInteger
+_cell_array_operand(x::Base.Broadcast.Broadcasted) = _cell_broadcast_composable(x)
+
 # Operands whose reads have no effects, whatever function a dotted call among
-# them applies.
+# them applies (including singleton broadcast refs such as `^`, `Val(2)` and `_RwFn`).
 _cell_array_plain_operand(x) = _cell_array_operand(x)
+@inline _cell_array_plain_operand(::Base.RefValue{T}) where {T} = Base.issingletontype(T)
+_cell_array_plain_operand(::_CellSingletonRef) = true
 _cell_array_plain_operand(x::Base.Broadcast.Broadcasted) = _cell_array_plain_operands(x.args)
 @inline @generated function _cell_array_plain_operands(args::Tuple)
     foldr((i, rest) -> :(_cell_array_plain_operand(getfield(args, $i)) && $rest),
           1:fieldcount(args); init=true)
 end
-_cell_total_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
-    f === exp || f === abs || f === abs2 || f === identity ||
-    f === LogExpFunctions.logistic || f === LogExpFunctions.log1pexp ||
-    f === _vector_log1pexp || f === _vector_rk_log1pexp ||
-    # The stable form of `c - f(x)` (`stable_rewrites.jl`), whose inner
-    # function is an operand of its dotted call (`_RwFn`).
-    f === _rk_one_minus_of
 
 @inline function _cell_array_hcat(args...)
     if !isempty(args) && all(_cell_array_operand, args) &&
@@ -251,8 +347,10 @@ _cell_total_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
         all(a -> size(a, 1) == rows, args) ||
             throw(DimensionMismatch("hcat operands must have equal numbers of rows"))
         T = Base.promote_eltypeof(args...)
-        return _cell_array_bounded(
-            _CellHcat{T,typeof(args)}(args, rows, sum(a -> size(a, 2), args)))
+        if !(T === Bool && any(a -> a isa BitArray, args))
+            return _cell_array_bounded(
+                _CellHcat{T,typeof(args)}(args, rows, sum(a -> size(a, 2), args)))
+        end
     end
     _native_hcat(map(_cell_array_materialize, args)...)
 end
@@ -264,7 +362,7 @@ end
 # differentiate it.
 @inline function _cell_array_broadcast(bc::Base.Broadcast.Broadcasted)
     if bc.style isa Base.Broadcast.DefaultArrayStyle &&
-            _cell_array_operand(bc)
+            _cell_broadcast_composable(bc)
         ready = _cell_broadcast_instantiate(_cell_array_fused(bc))
         T = _cell_broadcast_eltype(ready)
         if (T === Float32 || T === Float64) && length(axes(ready)) == 1
@@ -297,6 +395,8 @@ const _CELL_FUSED_OPERAND_DEPTH = 2
 @generated _cell_broadcast_shallow(::_CellBroadcast{T,N,B}) where {T,N,B} =
     _cell_recipe_depth(B) <= _CELL_FUSED_OPERAND_DEPTH
 @inline _cell_array_fused(x) = x
+@inline _cell_array_fused(r::Base.RefValue{T}) where {T} =
+    Base.issingletontype(T) ? _CellSingletonRef{T}(r[]) : r
 @inline _cell_array_fused(a::_CellBroadcast) =
     _cell_broadcast_shallow(a) ? a.broadcast : a
 @inline _cell_array_stored_operand(a::_CellBroadcast) =

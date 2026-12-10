@@ -98,12 +98,11 @@ struct _RwFn{F} <: Ref{F}
     f::F
 end
 Base.getindex(x::_RwFn) = x.f
-# A dotted helper call composes as a lazy cell array (`_cell_array_broadcast`)
-# when the helper and its inner function are total: `1 .- logistic.(eta)`
-# rewritten to `_rk_one_minus_of.(1, logistic, eta)` then stays an entry a
-# plate cell computes, as the written difference was, instead of a stored
-# vector (snag named-gather-in-8053df1a).
-_cell_array_operand(x::_RwFn) = _cell_total_function(x.f)
+# A dotted helper call passes its inner callable through `_RwFn{F}` so its
+# scalar argument type is `F`; `_cell_broadcast_composable` checks the helper's
+# concrete effects (or the total built-in real methods below whose bodies call
+# `log1pexp`/`loglogistic`/`log1mlogistic`/`expm1`).
+_cell_broadcast_ref_eltype(::Type{_RwFn{F}}) where {F} = F
 _cell_array_plain_operand(::_RwFn) = true
 
 # `log(f(x))`.
@@ -292,6 +291,47 @@ end
 @_record_source @inline _rk_log1m_sigmoid(c1, c2, f::F, u) where {F} = log1p(-(c1 / (c2 + f(-u))))
 @_record_source @inline _rk_log1m_sigmoid(c1::Real, c2::Real, ::_RwExp, u::Real) =
     convert(_rw_float(c1, c2, u), LogExpFunctions.log1mlogistic(u))
+
+# Total built-in real methods of stable helpers whose bodies call `log1pexp`,
+# `loglogistic`, `log1mlogistic`, `expm1`, or `_tie_exact_logaddexp`, which
+# Julia's effect analyzer cannot prove nothrow.
+_cell_known_total_return(::Type{typeof(_rk_one_minus_of)}, args::Vector{Any}) =
+    length(args) == 3 && _cell_real_type(args[1]) && _cell_real_type(args[3]) &&
+        (args[2] === typeof(LogExpFunctions.logistic) || args[2] <: _RwExp) ?
+        float(promote_type(args[1], args[3])) : nothing
+_cell_known_total_return(::Type{typeof(_rk_minus_one_of)}, args::Vector{Any}) =
+    length(args) == 3 && args[1] <: _RwExp &&
+        _cell_real_type(args[2]) && _cell_real_type(args[3]) ?
+        float(promote_type(args[2], args[3])) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log_of)}, args::Vector{Any}) =
+    length(args) == 2 && args[1] === typeof(LogExpFunctions.logistic) &&
+        _cell_real_type(args[2]) ? float(args[2]) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log_unit_of)}, args::Vector{Any}) =
+    length(args) == 3 && _cell_real_type(args[1]) &&
+        args[2] === typeof(LogExpFunctions.logistic) && _cell_real_type(args[3]) ?
+        float(promote_type(args[1], args[3])) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log1p_of)}, args::Vector{Any}) =
+    length(args) == 2 && args[1] <: _RwExp && _cell_real_type(args[2]) ?
+        float(args[2]) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log_one_plus_of)}, args::Vector{Any}) =
+    length(args) == 3 && _cell_real_type(args[1]) && args[2] <: _RwExp &&
+        _cell_real_type(args[3]) ? float(promote_type(args[1], args[3])) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log1p_neg_of)}, args::Vector{Any}) =
+    length(args) == 2 && args[1] === typeof(LogExpFunctions.logistic) &&
+        _cell_real_type(args[2]) ? float(args[2]) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log_one_minus_of)}, args::Vector{Any}) =
+    length(args) == 3 && _cell_real_type(args[1]) &&
+        args[2] === typeof(LogExpFunctions.logistic) && _cell_real_type(args[3]) ?
+        float(promote_type(args[1], args[3])) : nothing
+_cell_known_total_return(::Type{typeof(_rk_log_add_of)}, args::Vector{Any}) =
+    length(args) == 4 && args[1] <: _RwExp && _cell_real_type(args[2]) &&
+        args[3] <: _RwExp && _cell_real_type(args[4]) ?
+        float(promote_type(args[2], args[4])) : nothing
+_cell_known_total_return(::Type{<:Union{typeof(_rk_log_sigmoid),typeof(_rk_log1m_sigmoid)}},
+                         args::Vector{Any}) =
+    length(args) == 4 && _cell_real_type(args[1]) && _cell_real_type(args[2]) &&
+        args[3] <: _RwExp && _cell_real_type(args[4]) ?
+        float(promote_type(args[1], args[2], args[4])) : nothing
 
 # --- kernels of a log-magnitude --------------------------------------------------
 #
