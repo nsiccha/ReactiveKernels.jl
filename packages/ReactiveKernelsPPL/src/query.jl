@@ -322,7 +322,7 @@ have, want)` emits the same cut.
 """
 function prepare_query(built, plan::StructuralPlan, preset::Symbol;
         on_error = nothing, exemplars = nothing, inputs = (), have = ())
-    return _prepare_wants(_query_build(built, inputs), plan, workflow_wants(preset);
+    return _prepare_wants(_query_build(built, plan, inputs), plan, workflow_wants(preset);
         on_error, exemplars, inputs, given = have)
 end
 
@@ -351,7 +351,7 @@ function prepare_query(built, plan::StructuralPlan, values::Tuple{Vararg{Symbol}
             "[query] $name is a workflow preset, not an authored value; query it as " *
             "`prepare_query(built, plan, :$name)`"))
     end
-    return _prepare_wants(_query_build(built, inputs), plan, values;
+    return _prepare_wants(_query_build(built, plan, inputs), plan, values;
         on_error, exemplars, inputs, given = have)
 end
 

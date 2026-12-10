@@ -262,9 +262,11 @@ _rp_extra_check(u) = length(u) == 1 || throw(ArgumentError("this build requires 
         edited(u)
     end
     @test prepare_sampler(builds[2],plans[2],u; backend=_RP_BACKEND)(u) == samplers[2](u)
+    # A plan keeps its model's owner while the plan lives (below: "a plan keeps
+    # its model's owner after the caller drops the model").
     plan_without_model, owner = _rp_transient_owner()
     GC.gc(true)
-    @test owner.value === nothing
+    @test owner.value isa PPL._ModelBuilds
     @test build_kernel(plan_without_model).layout.total == 3
     other = deepcopy(model)
     @test other.builds.entry === nothing
@@ -277,6 +279,44 @@ _rp_extra_check(u) = length(u) == 1 || throw(ArgumentError("this build requires 
     @test !PPL._build_source!(Dict{GlobalRef,Any}(), QuoteNode([true,false]))
     @test !PPL._build_source!(Dict{GlobalRef,Any}(), QuoteNode(let b=1; x -> b+x end))
     @test !PPL._build_source!(Dict{GlobalRef,Any}(), Expr(:call,GlobalRef(Module(gensym()),:f),1))
+end
+
+# A model lowered in its author's module calls library functions through that
+# module (`M.size`, and `M.softmax` with `using LogExpFunctions`). Those are the
+# libraries' own functions, so its bindings share the owner's build and sampler
+# as a package-only model's do. Before, any such name gave every binding a fresh
+# build: Wren's announcement models paid their whole preparation on each one.
+@testset "library functions reached through the model's module keep the owner's build" begin
+    PPL = ReactiveKernelsPPL
+    scope = Module(gensym(:LibraryNames))
+    Core.eval(scope, :(using Distributions, ReactiveKernels, ReactiveKernelsPPL, LogExpFunctions))
+    model = Core.eval(scope, :(@rkppl begin
+        a ~ Normal(0.0, 1.0)
+        n = size(x, 1)
+        p = softmax(a .* x)
+        y .~ Normal.(n .* p, 1.0)
+    end))
+    binding(n) = (x = sin.(1:n); model(; x) | (; y = cos.(1:n)))
+    plans = [binding(n) for n in (5, 9)]
+    builds = [build_kernel(p) for p in plans]
+    shared = PPL._sampler_build(builds[1], plans[1]).spec
+    @test shared === model.builds.entry.spec
+    @test PPL._sampler_build(builds[2], plans[2]).spec === shared
+    @test builds[1].spec !== builds[2].spec
+    for (b, p) in zip(builds, plans), a in (-0.4, 0.9)
+        own = prepare_sampler(_rp_fresh_build(p), p, [a]; backend = _RP_BACKEND)
+        sampler = prepare_sampler(b, p, [a]; backend = _RP_BACKEND)
+        value, gradient = LogDensityProblems.logdensity_and_gradient(sampler, [a])
+        expected, expected_gradient = LogDensityProblems.logdensity_and_gradient(own, [a])
+        @test value ≈ expected rtol = 1e-12
+        @test gradient ≈ expected_gradient rtol = 1e-12
+    end
+    # Only a constant naming a library's own singleton function qualifies: the
+    # author's functions and other values keep their evaluation and lifetime.
+    Core.eval(scope, :(own(v) = 2v; alias = sin))
+    accepts(name) = PPL._build_source!(Dict{GlobalRef,Any}(), GlobalRef(scope, name))
+    @test accepts(:size) && accepts(:softmax)
+    @test !accepts(:own) && !accepts(:alias) && !accepts(:unbound_name)
 end
 
 @testset "a rebound caller-owned kernel is evaluated in its defining module" begin
@@ -322,7 +362,7 @@ end
     y = [-0.4, 0.9]
     builds = map((0.2, -1.3)) do offset
         plan = model(; offset) | (; y)
-        @test ReactiveKernelsPPL._structural_cache(plan).model_builds.value === model.builds
+        @test ReactiveKernelsPPL._structural_cache(plan).model_builds === model.builds
         built = build_kernel(plan)
         q = prepare_sampler(built, plan, [0.3]; backend = _RP_BACKEND)
         v, g = LogDensityProblems.logdensity_and_gradient(q, [0.3])
@@ -435,6 +475,70 @@ end
     @test_throws "this build requires one coordinate" Base.invokelatest(edited, first(points))
     prepare_query(builds[3], plans[3], :sampler)
     @test made(builds[3].spec.graph) == 0
+end
+
+# Without a cache, the builds of one model's bindings share its owner's private
+# build (`_model_build_spec`), and their queries prepare there as their
+# samplers do: each binding rebinds the preparation the first one made.
+@testset "queries on builds of one model owner share its private build" begin
+    model = deepcopy(_RP_MODEL)
+    binding(n) = (d = _rp_data(n); model(; P=3, s0=2.0, X=d.X) | (; y=d.y))
+    plans = [binding(n) for n in (27, 41, 7)]
+    builds = [build_kernel(p) for p in plans]
+    owner = model.builds.entry.spec
+    made(graph) = length(ReactiveKernels._graph_preparations(graph).bound)
+    points = ([0.3, -0.2, 1.1], [-1.0, 0.4, 0.0])
+    for (k, want) in enumerate((:sampler, :pointwise, (:beta,)))
+        queries = [prepare_query(b, p, want) for (b, p) in zip(builds, plans)]
+        @test made(owner.graph) == k
+        @test all(b -> made(b.spec.graph) == 0, builds)
+        for (q, p) in zip(queries, plans)
+            own = prepare_query(_rp_fresh_build(p), p, want)
+            @test all(x -> isequal(Base.invokelatest(q, x), Base.invokelatest(own, x)), points)
+        end
+    end
+
+    ReactiveKernels.input_check!(builds[2].spec, :unconstrained, _rp_extra_check, :unconstrained)
+    edited = prepare_query(builds[2], plans[2], :sampler)
+    @test made(builds[2].spec.graph) == 1
+    @test_throws "this build requires one coordinate" Base.invokelatest(edited, first(points))
+    prepare_query(builds[3], plans[3], :sampler)
+    @test made(builds[3].spec.graph) == 0
+    # Runtime inputs derive ports of the caller's own build, never the owner's.
+    prepare_query(builds[3], plans[3], :sampler; inputs = (:X,))
+    @test made(owner.graph) == 3
+end
+
+# A plan holds its model's owner through its lowering's structural cache, so it
+# keeps rebuilding from the owner after the caller drops the model, as with a
+# `from_wren` translation. Before, the owner was held weakly: the first
+# collection afterwards (an Enzyme preparation is enough) gave every later
+# build of the plan a fresh build. Once the plan is gone, the owner goes too.
+# Each step runs in a function of its own, so no stack slot keeps a value alive.
+@noinline function _rp_dropped_model_plan()
+    model = deepcopy(_RP_MODEL)
+    d = _rp_data(27)
+    return model(; P = 3, s0 = 2.0, X = d.X) | (; y = d.y), WeakRef(model.builds)
+end
+@noinline _rp_shared_spec(plan) = ReactiveKernelsPPL._sampler_build(build_kernel(plan), plan).spec
+@noinline function _rp_owner_of_collected_plan()
+    plan, owner = _rp_dropped_model_plan()
+    _rp_shared_spec(plan) === owner.value.entry.spec || error("the build did not use its owner")
+    return owner
+end
+
+@testset "a plan keeps its model's owner after the caller drops the model" begin
+    plan, owner = _rp_dropped_model_plan()
+    shared = _rp_shared_spec(plan)
+    @test shared === owner.value.entry.spec
+    GC.gc(true)
+    @test owner.value isa ReactiveKernelsPPL._ModelBuilds
+    @test _rp_shared_spec(plan) === shared
+    released = _rp_owner_of_collected_plan()
+    GC.gc(true)
+    ReactiveKernelsPPL._structural_cache(_rp_plan(7))   # a lookup drops collected lowerings
+    GC.gc(true)
+    @test released.value === nothing
 end
 
 @testset "a cached build calling other functions prepares on another private build" begin
