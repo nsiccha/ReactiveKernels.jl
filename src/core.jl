@@ -76,6 +76,14 @@ function _next_value_id()
     ValueId(namespace, @atomic namespace.count += 1)
 end
 
+# A `gensym` that no package image already holds. `gensym` counts from the
+# start again in every process, while an image keeps the names its own process
+# drew, so a name drawn at run time could be one an image binds, or a token its
+# graphs carry (snag `traceable-signat-1db73ef2`). The key of this process's
+# value namespace tells the processes apart, as it does for value identities:
+# the image's own in a process that generates one, zero in one that loads them.
+_image_gensym(base::Symbol) = gensym(Symbol(base, '#', _VALUE_NAMESPACE[].key))
+
 function __init__()
     # A process that loads package images keeps a fixed key, so the order of
     # its own values relative to imported ones is the same in every session; a

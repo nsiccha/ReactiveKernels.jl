@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.628
+
+A `@traceable` method evaluated at run time into a module that a package
+image defines is defined whatever `gensym` has counted to, and a `@kernel`
+built at run time no longer draws a source operation's definition token that
+a graph from a package image holds (snag `traceable-signat-1db73ef2`).
+`gensym` counts from the start again in every process, while an image keeps
+the names its own process drew. A `@traceable` that `Core.eval` or a source
+file evaluated again writes into a precompiled module could draw the name of
+the image's own signature constant and fail with `invalid redefinition of
+constant <Module>.##traceable_signature#<n>`. A run-time kernel could draw
+the token of an operation in an image's graph, and structural CSE then took
+the two different computations for one: `merge` of such a kernel and an
+image's kernel over the same input computed one value for both outputs.
+Both names now carry the key of the process's value namespace, which sets
+the images apart from each other and from run time as it does for `Value`
+identities.
+
 ## 0.1.627
 
 `jax_source` keeps an integer field of a prepared record static where a use
