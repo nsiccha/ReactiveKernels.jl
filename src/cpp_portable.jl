@@ -17,7 +17,7 @@ function _cpp_portable_type(T, owned)
         (_cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
     if (T <: AbstractArray && !(T <: AbstractUnitRange)) || _cpp_is_qr_q(T)
         kind = T <: AbstractMatrix || _cpp_is_qr_q(T) ? (owned ? "matrix" : "matrix_view") : (owned ? "array" : "view")
-        return "rk_cpp::$kind<$(_cpp_type(eltype(T)))>"
+        return "rk_cpp::$kind<$(_cpp_portable_type(eltype(T), false))>"
     end
     _cpp_type(T)
 end
@@ -60,6 +60,7 @@ _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
 #include <tuple>
 #include <type_traits>
 #include <initializer_list>
+#include <new>
 // A caller's workspace (`rk_cpp_workspace` in the C ABI): the blocks the calls
 // given it have freed, kept for its next calls in one list per power-of-two
 // size class, so a repeated call takes its arrays from these lists instead of
@@ -314,6 +315,7 @@ template<class T> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx, const ar
   if (!ctx.error) a.data[i-1] = value;
 }
 template<class T> array<T> filled(context& ctx, int64_t n, T value) {
+  static_assert(std::is_trivially_destructible<T>::value, "call storage requires trivial destruction");
   if (ctx.error) return {nullptr, 0};
   if (n < 0 || static_cast<uint64_t>(n) > SIZE_MAX / sizeof(T)) {
     ctx.error = 2; return {nullptr, 0};
@@ -326,7 +328,7 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   owner* slot = reinterpret_cast<owner*>(block);
   T* data = reinterpret_cast<T*>(block + owner_header);
   slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
-  for (int64_t i = 0; i < n; ++i) data[i] = value;
+  for (int64_t i = 0; i < n; ++i) ::new (static_cast<void*>(data + i)) T(value);
   return {data, n};
 }
 template<class T> array<T> array_values(context& ctx, std::initializer_list<T> values) {

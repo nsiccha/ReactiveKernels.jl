@@ -255,10 +255,14 @@ static void *rk_r_buffer(int64_t n, size_t element) {
 /* A double vector is passed as R holds it; an integer one is converted. */
 static const double *rk_r_double_vector(SEXP x, const char *name, const char *entry,
                                         int64_t *n, int *protections) {
-    rk_r_numeric(x, name, entry);
+    (void)protections; rk_r_numeric(x, name, entry);
     *n = rk_r_length(x, sizeof(double), name, entry);
-    SEXP value = PROTECT(Rf_coerceVector(x, REALSXP)); ++*protections;
-    return *n ? REAL(value) : NULL;
+    /* Input objects remain rooted by the .Call arguments. Converted leaves
+       use call storage, so a ragged input needs no PROTECT slot per row. */
+    if (TYPEOF(x) == REALSXP) return *n ? REAL(x) : NULL;
+    double *out = (double *)rk_r_buffer(*n, sizeof(double));
+    for (R_xlen_t j = 0; j < *n; ++j) out[j] = rk_r_double_element(x, j);
+    return out;
 }
 static const float *rk_r_float_vector(SEXP x, const char *name, const char *entry,
                                        int64_t *n, int *protections) {
@@ -543,7 +547,24 @@ function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, inden
     if _cpp_abi_scalar(T)
         reader = T === Float32 ? "(float)rk_r_double" : "rk_r_$(_CPP_R_KIND[T])"
         push!(lines, indent * "$dest = $reader($x, $p, $entry);")
-    elseif T <: Vector
+    elseif _cpp_abi_nested(layout)
+        child = last(only(layout.fields))
+        depth = length(indent)
+        value, data, count, i = ("rk_nested_$(tag)_$depth" for tag in ("value", "data", "count", "index"))
+        push!(lines, indent * "{", indent * "    SEXP $value = $x;",
+            indent * "    if (TYPEOF($value) != VECSXP) Rf_error(\"%s: input '%s' must be a list of numerical elements\", $entry, $p);",
+            indent * "    int64_t $count = rk_r_length($value, sizeof($(child.cname)), $p, $entry);")
+        if T <: Matrix
+            push!(lines, indent * "    rk_r_matrix($value, $p, $entry, &$dest.rows, &$dest.cols);")
+        else
+            push!(lines, indent * "    $dest.length = $count;")
+        end
+        push!(lines, indent * "    $(child.cname) *$data = ($(child.cname) *)rk_r_buffer($count, sizeof($(child.cname)));",
+            indent * "    $dest.data = $data;",
+            indent * "    for (int64_t $i = 0; $i < $count; ++$i) {")
+        _cpp_r_record_read!(lines, child, "$data[$i]", "VECTOR_ELT($value, $i)", "$port[]", entry, indent * "        ")
+        push!(lines, indent * "    }", indent * "}")
+    elseif T <: AbstractVector
         push!(lines, indent * "$dest.data = rk_r_$(_CPP_R_KIND[eltype(T)])_vector($x, $p, $entry, &$dest.length, protections);")
     elseif T <: Matrix
         push!(lines, indent * "{", indent * "    SEXP rk_m = $x;", indent * "    int64_t rk_n = 0;",
@@ -780,7 +801,9 @@ several WANTs) takes the same list. Within it a tuple or named tuple is a
 list, named by field (`item_1`, `item_2`, ... for a tuple; other elements are
 ignored) or unnamed in field order, and a matrix is an R matrix. Its binding
 returns the WANT, or a list named by WANT for several WANTs; a named tuple is
-a named list, a tuple an unnamed list and a matrix an R matrix.
+a named list, a tuple an unnamed list and a matrix an R matrix. A nested
+input array is a list of its elements, recursively represented the same
+way; a matrix of such elements is a list with matrix dimensions.
 
 A vector or matrix result is written into a buffer of the size the same
 binding's last successful call returned, so a repeated call evaluates the
@@ -964,6 +987,10 @@ function _cpp_wasm_node!(members, layout::_CppABI, output, at, path, keys)
     elseif _cpp_record_array(layout)
         names = ["data"; output ? ["capacity"] : String[]; T <: Matrix ? ["rows", "cols"] : ["length"]]
         append!(members, ["$path.$n" => at + (j == 1 ? 0 : 8 * (j - 1)) for (j, n) in enumerate(names)])
+        if _cpp_abi_nested(layout)
+            element, stride = _cpp_wasm_node!(Pair{String,Int}[], last(only(layout.fields)), output, 0, "", nothing)
+            return "{ element: $element, stride: $stride, at: $at, dims: $(T <: Matrix ? 2 : 1) }", size
+        end
         return "{ kind: $(repr(_CPP_JS_KIND[eltype(T)])), at: $at, dims: $(T <: Matrix ? 2 : 1) }", size
     end
     fields = String[]
@@ -1122,6 +1149,21 @@ const ACCESS = {
 
 // Convert an input of record layout `node`, copying its arrays into fresh
 // buffers; its scalar fields are queued in `writes` as [kind, offset, value].
+function storeElements(ex, alloc, node, value, n, path, entry) {
+  if (!node.element) return store(ex, alloc, node.kind, value, n, path, entry);
+  if (!n) return 0;
+  const ptr = alloc(n * node.stride);
+  new Uint8Array(ex.memory.buffer, ptr, n * node.stride).fill(0);
+  for (let i = 0; i < n; ++i) {
+    const writes = [];
+    gather(ex, alloc, node.element, value[i], `${path}[${i + 1}]`, entry, writes);
+    // Recursive allocation can grow WebAssembly memory: reacquire the view.
+    const memory = new DataView(ex.memory.buffer);
+    for (const [kind, at, x] of writes) memory[ACCESS[kind][1]](ptr + i * node.stride + at, x, true);
+  }
+  return ptr;
+}
+
 function gather(ex, alloc, node, value, path, entry, writes) {
   if (node.fields) {
     node.fields.forEach(([key, child], k) =>
@@ -1134,7 +1176,7 @@ function gather(ex, alloc, node, value, path, entry, writes) {
   }
   if (node.dims === 1) {
     const n = extent(value, path, entry);
-    writes.push(['ptr', node.at, store(ex, alloc, node.kind, value, n, path, entry)], ['i64', node.at + 8, BigInt(n)]);
+    writes.push(['ptr', node.at, storeElements(ex, alloc, node, value, n, path, entry)], ['i64', node.at + 8, BigInt(n)]);
     return;
   }
   if (value === null || typeof value !== 'object')
@@ -1149,7 +1191,7 @@ function gather(ex, alloc, node, value, path, entry, writes) {
   const n = extent(value.data, `${path}.data`, entry);
   if (n !== dims[0] * dims[1])
     throw new RangeError(`${entry}: input '${path}' holds ${n} elements, not ${dims[0]} x ${dims[1]}`);
-  writes.push(['ptr', node.at, store(ex, alloc, node.kind, value.data, n, path, entry)],
+  writes.push(['ptr', node.at, storeElements(ex, alloc, node, value.data, n, path, entry)],
     ['i64', node.at + 8, BigInt(dims[0])], ['i64', node.at + 16, BigInt(dims[1])]);
 }
 
@@ -1407,7 +1449,9 @@ field order, and a matrix is `{ data, rows, cols }` with `data` an array or
 typed array in column-major order. Its function returns the WANT, or an object
 keyed by WANT for several WANTs; a named tuple is an object, a tuple an array
 and a matrix `{ data, rows, cols }` with `data` as a vector result. A result
-can be passed back as an input.
+can be passed back as an input. A nested input array is an array of elements
+represented recursively this way; a matrix's `data` contains its elements
+in column-major order.
 
 A vector or matrix result is written into a buffer of the size the same bound
 function's last successful call returned, so a repeated call evaluates the

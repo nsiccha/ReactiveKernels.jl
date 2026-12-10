@@ -1,0 +1,302 @@
+module CppNestedInputsTests
+using ReactiveKernels, Test, Libdl
+
+@kernel nested_score(q::Vector{Float64}, rows::Vector{Vector{Int64}}, enabled::Bool) = begin
+    score = begin
+        s = 0.0
+        if enabled
+            for i in 1:length(rows)
+                row = rows[i]
+                for j in 1:length(row)
+                    s += q[row[j]] ^ 2
+                end
+            end
+        end
+        s
+    end
+end
+@kernel nested_cube(blocks::Vector{Vector{Vector{Float64}}}) = begin
+    score = begin
+        s = 0.0
+        for i in 1:length(blocks)
+            block = blocks[i]
+            for j in 1:length(block)
+                row = block[j]
+                for k in 1:length(row)
+                    s += row[k]
+                end
+            end
+        end
+        s
+    end
+end
+@kernel nested_records(records::Vector{Tuple{Float64,Matrix{Float64}}}) = begin
+    score = begin
+        s = 0.0
+        for i in 1:length(records)
+            r = records[i]
+            a = r[2]
+            for j in 1:length(a)
+                s += r[1] * a[j]
+            end
+        end
+        s
+    end
+end
+@kernel nested_matrix(blocks::Matrix{Vector{Float64}}) = begin
+    score = begin
+        s = 0.0
+        for i in 1:length(blocks)
+            block = blocks[i]
+            for j in 1:length(block)
+                s += block[j]
+            end
+        end
+        s
+    end
+end
+@kernel range_score(q::Vector{Float64}, values, enabled::Bool) = begin
+    score = begin
+        s = 0.0
+        if enabled
+            for i in 1:length(values)
+                s += q[1] * values[i] * values[i]
+            end
+        end
+        s
+    end
+end
+
+# C descriptor storage, kept alive independently of Julia's pointer-rich arrays.
+struct VectorRecord{T}
+    data::Ptr{T}
+    length::Int64
+end
+struct MatrixRecord{T}
+    data::Ptr{T}
+    rows::Int64
+    cols::Int64
+end
+struct ScoreInputs
+    q::VectorRecord{Float64}
+    rows::VectorRecord{VectorRecord{Int64}}
+    enabled::Bool
+end
+record(a::Vector{T}) where {T} = VectorRecord(pointer(a), length(a))
+record(a::Matrix{T}) where {T} = MatrixRecord(pointer(a), size(a)...)
+
+function compile_source(dir, source, name; plugin = "")
+    file = joinpath(dir, name * ".cpp")
+    library = joinpath(dir, name * "." * Libdl.dlext)
+    write(file, source)
+    if isempty(plugin)
+        run(`$(Sys.which("c++")) -std=c++17 -O1 -fno-exceptions -fPIC -shared -Wall -Werror $file -o $library`)
+    else
+        clang = get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21")
+        opt = get(ENV, "RK_CPP_ENZYME_OPT", "opt-21")
+        ll, ell = joinpath(dir, name * ".ll"), joinpath(dir, name * ".e.ll")
+        run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $ll`)
+        run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
+        run(`$clang -O2 -fPIC -shared $ell -o $library`)
+    end
+    Libdl.dlopen(library)
+end
+
+@testset "Recursive numerical C++ input descriptors" begin
+    entry = cpp_entry(nested_score; have=(:q, :rows, :enabled), want=:score, name=:nested_score)
+    cube = cpp_entry(nested_cube; want=:score, name=:nested_cube)
+    records = cpp_entry(nested_records; want=:score, name=:nested_records)
+    matrix = cpp_entry(nested_matrix; want=:score, name=:nested_matrix)
+    @test occursin("nested_score_inputs_rk_rows_element* data", cpp_header(entry.source))
+    # Extents change neither the layout nor any emitted loop body.
+    for n in (0, 1, 23, 200)
+        rows = [collect(1:i) for i in 1:n]
+        @test cpp_source(nested_score; have=(:q, :rows, :enabled), want=:score,
+            name=:nested_score, runtime=:portable, types=(Vector{Float64}, typeof(rows), Bool)) == entry.source
+    end
+    @test occursin("VECTOR_ELT", cpp_r_bindings(entry))
+    @test occursin("stride: 16", cpp_wasm_bindings(entry).js)
+    if Sys.which("node") !== nothing
+        mktempdir() do dir
+            write(joinpath(dir, "nested.mjs"), cpp_wasm_bindings(entry).js)
+            cp(joinpath(@__DIR__, "fixtures", "cpp_nested_bindings.mjs"), joinpath(dir, "check.mjs"))
+            @test occursin("nested binding checks passed", read(`$(Sys.which("node")) $dir/check.mjs`, String))
+        end
+    end
+    if Sys.which("c++") === nothing
+        @test_skip "compiled nested-input checks need a C++17 compiler"
+    else
+        mktempdir() do dir
+            if Sys.which("R") !== nothing && Sys.which("Rscript") !== nothing
+                rsource = joinpath(dir, "nested_r.cpp")
+                rbindings = joinpath(dir, "nested_bindings.c")
+                write(rsource, entry.source * "\n" * cube.source)
+                write(rbindings, cpp_r_bindings([entry, cube]))
+                run(addenv(`$(Sys.which("R")) CMD SHLIB $rsource $rbindings`, "PKG_CXXFLAGS" => "-std=c++17"))
+                rcheck = joinpath(@__DIR__, "fixtures", "cpp_nested_bindings.R")
+                @test occursin("nested binding checks passed",
+                    read(`$(Sys.which("Rscript")) --vanilla $rcheck $(joinpath(dir, "nested_r." * Libdl.dlext))`, String))
+            end
+            handle = compile_source(dir, join((entry.source, cube.source, records.source, matrix.source), "\n"), "nested")
+            try
+                call = Libdl.dlsym(handle, :nested_score)
+                native = prepare(nested_score; have=(:q, :rows, :enabled), want=:score)
+                q = [0.2, -0.5, 1.1]
+                for rows in (Vector{Int64}[], [Int64[]], [[1], Int64[], [3, 1, 2]], [Int64[1, 3] for _ in 1:257]), enabled in (false, true)
+                    descriptors = record.(rows)
+                    input = Ref(ScoreInputs(record(q), record(descriptors), enabled))
+                    output = Ref(-999.0)
+                    saved = deepcopy(rows)
+                    GC.@preserve q rows descriptors begin
+                        @test ccall(call, Cint, (Ref{ScoreInputs}, Ref{Float64}), input, output) == 0
+                    end
+                    @test output[] ≈ native(q, rows, enabled)
+                    @test rows == saved
+                end
+                row = Int64[4]
+                descriptors = [record(row)]
+                GC.@preserve q row descriptors begin
+                    output = Ref(-999.0)
+                    @test ccall(call, Cint, (Ref{ScoreInputs}, Ref{Float64}),
+                        Ref(ScoreInputs(record(q), record(descriptors), false)), output) == 0
+                    @test output[] == 0
+                    @test ccall(call, Cint, (Ref{ScoreInputs}, Ref{Float64}),
+                        Ref(ScoreInputs(record(q), record(descriptors), true)), output) == 3
+                    @test output[] == 0
+                    for bad in (VectorRecord(Ptr{Int64}(0), Int64(1)), VectorRecord(pointer(row), Int64(-1)),
+                            VectorRecord(pointer(row), typemax(Int64)))
+                        descriptors[1] = bad
+                        @test ccall(call, Cint, (Ref{ScoreInputs}, Ref{Float64}),
+                            Ref(ScoreInputs(record(q), record(descriptors), true)), output) == 1
+                        @test output[] == 0
+                    end
+                end
+                # The output record must not alias an inner numerical buffer
+                # or a descriptor buffer; both are reachable input storage.
+                row = Int64[1, 2]
+                descriptors = [record(row)]
+                GC.@preserve q row descriptors begin
+                    input = Ref(ScoreInputs(record(q), record(descriptors), true))
+                    @test ccall(call, Cint, (Ref{ScoreInputs}, Ptr{Float64}), input, Ptr{Float64}(pointer(row))) == 1
+                    @test ccall(call, Cint, (Ref{ScoreInputs}, Ptr{Float64}), input, Ptr{Float64}(pointer(descriptors))) == 1
+                    @test row == [1, 2]
+                    @test descriptors == [record(row)]
+                end
+                a, b = [1.0, 3.0], Float64[]
+                rows = [record(a), record(b)]
+                blocks = [record(rows), record(rows)]
+                values = [(2.0, record(reshape(a, 1, 2))), (-1.0, record(reshape(a, 2, 1)))]
+                out = Ref(NaN)
+                GC.@preserve a b rows blocks values begin
+                    @test ccall(Libdl.dlsym(handle, :nested_cube), Cint,
+                        (Ref{VectorRecord{VectorRecord{VectorRecord{Float64}}}}, Ref{Float64}), Ref(record(blocks)), out) == 0
+                    @test out[] == 8.0
+                    @test ccall(Libdl.dlsym(handle, :nested_records), Cint,
+                        (Ref{VectorRecord{Tuple{Float64,MatrixRecord{Float64}}}}, Ref{Float64}), Ref(record(values)), out) == 0
+                    @test out[] == 4.0
+                    @test ccall(Libdl.dlsym(handle, :nested_matrix), Cint,
+                        (Ref{MatrixRecord{VectorRecord{Float64}}}, Ref{Float64}), Ref(record(reshape(rows, 1, 2))), out) == 0
+                    @test out[] == 4.0
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+
+            plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+            if isempty(plugin)
+                @test_skip "ordinary static reverse needs RK_CPP_ENZYME_PLUGIN"
+            else
+                gradient = cpp_entry(nested_score; have=(:q, :rows, :enabled), want=:score,
+                    name=:nested_score, gradient=:q)
+                handle = compile_source(dir, gradient.source, "nested_gradient"; plugin)
+                try
+                    call = Libdl.dlsym(handle, :nested_score_gradient)
+                    for q in (Float64[], [0.2, -0.5, 1.1]), enabled in (false, true)
+                        rows = isempty(q) ? [Int64[]] : [[1, 2], Int64[], [3, 1]]
+                        descriptors = record.(rows)
+                        input = Ref(ScoreInputs(record(q), record(descriptors), enabled))
+                        out, grad = Ref(NaN), fill(NaN, length(q))
+                        expected = zeros(length(q))
+                        for row in rows, i in row
+                            enabled && (expected[i] += 2q[i])
+                        end
+                        GC.@preserve q rows descriptors begin
+                            @test ccall(call, Cint, (Ref{ScoreInputs}, Ref{Float64}, Ptr{Float64}), input, out, grad) == 0
+                        end
+                        @test out[] ≈ (enabled ? sum((sum(q[i]^2 for i in row; init=0.0) for row in rows); init=0.0) : 0.0)
+                        @test grad ≈ expected
+                    end
+                    # Ordinary reverse must preserve the branch that skips
+                    # the invalid gather, including an empty active input.
+                    q, rows = Float64[], [Int64[100]]
+                    descriptors = record.(rows)
+                    input = Ref(ScoreInputs(record(q), record(descriptors), false))
+                    out, grad = Ref(NaN), Float64[]
+                    GC.@preserve q rows descriptors begin
+                        @test ccall(call, Cint, (Ref{ScoreInputs}, Ref{Float64}, Ptr{Float64}), input, out, grad) == 0
+                    end
+                    @test out[] == 0.0
+                    @test isempty(grad)
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
+
+@testset "Numerical range values at the C++ boundary" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    if Sys.which("c++") === nothing
+        @test_skip "compiled range-input checks need a C++17 compiler"
+    else
+        mktempdir() do dir
+            for (j, ranges) in enumerate(((0.2 .* (1:n) ./ max(n, 1) for n in (0, 1, 25, 257)),
+                    (range(-0.3, 0.7; length=n) for n in (0, 2, 25)),
+                    (1:2:2n for n in (0, 1, 25)),
+                    (LinRange(-0.3, 0.7, n) for n in (0, 2, 25))))
+                first_source = nothing
+                handle = nothing
+                try
+                    for values in ranges
+                        entry = cpp_entry(range_score; have=(:q, :values, :enabled), want=:score,
+                            name=:range_score, types=(Vector{Float64}, typeof(values), Bool),
+                            gradient=isempty(plugin) ? () : :q)
+                        if first_source === nothing
+                            first_source = entry.source
+                            handle = compile_source(dir, entry.source, "range_$j"; plugin)
+                            @test occursin("rk_r_", cpp_r_bindings(entry))
+                            @test occursin("dims: 1", cpp_wasm_bindings(entry).js)
+                        else
+                            @test entry.source == first_source
+                        end
+                        # Serialization writes logical array values; the
+                        # original range still supplies the native reference.
+                        storage = collect(values)
+                        for enabled in (false, true)
+                            q = enabled ? [1.7] : Float64[]
+                            input = Ref((record(q), record(storage), enabled))
+                            result = Ref(NaN)
+                            native = prepare(range_score; have=(:q, :values, :enabled), want=:score)(q, values, enabled)
+                            GC.@preserve q storage begin
+                                @test ccall(Libdl.dlsym(handle, :range_score), Cint,
+                                    (Ptr{Cvoid}, Ref{Float64}), input, result) == 0
+                                @test result[] ≈ native
+                                if !isempty(plugin)
+                                    grad = zeros(length(q))
+                                    @test ccall(Libdl.dlsym(handle, :range_score_gradient), Cint,
+                                        (Ptr{Cvoid}, Ref{Float64}, Ptr{Float64}), input, result, grad) == 0
+                                    @test result[] ≈ native
+                                    @test grad ≈ (enabled ? [sum(abs2, values)] : Float64[])
+                                end
+                            end
+                        end
+                    end
+                finally
+                    handle === nothing || Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
+end

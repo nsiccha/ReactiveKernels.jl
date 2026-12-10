@@ -1,6 +1,6 @@
 # Aggregate C records
 
-With `runtime=:portable`, a tuple or matrix input/result, or multiple WANTs,
+With `runtime=:portable`, a tuple or matrix input/result, a nested array input, or multiple WANTs,
 selects a record interface:
 `int name(const name_inputs* inputs, name_outputs* outputs)`.
 Existing scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
@@ -42,6 +42,27 @@ field's dimensions while still evaluating the graph. Other fields may supply
 buffers in the same call. The input/output record pointers themselves must be
 non-null, even when a record contains no numerical fields.
 
+Input arrays can themselves contain dense vectors, matrices, tuples or named
+tuples whose leaves are numerical. For example, a `Vector{Vector{Int64}}`
+is a pointer to a contiguous array of `{const int64_t* data; int64_t length;}`
+records, followed by its outer length. Each inner array keeps its own length,
+so ragged rows, empty rows and an empty outer array use the same source.
+Matrices of records use column-major descriptor storage. The call borrows
+the numerical buffers and constructs its internal handles for the duration
+of the call; callers keep every descriptor and numerical buffer alive until
+it returns. Negative extents, overflowing extents and null pointers for
+nonempty arrays return status 1 at every level.
+
+Numerical `StepRange`, `StepRangeLen` and `LinRange` inputs use the input-vector
+record too: pass their element values in a contiguous buffer. This is entry
+serialization; the Julia model and its bound range remain unchanged. The R and
+JavaScript bindings accept the same numerical sequences as for vector inputs.
+Lengths and values remain runtime inputs, including ranges nested in records.
+
+Nested array inputs are constant descriptor pointers for ordinary Enzyme reverse.
+Active Float32/Float64 scalars or vectors can accompany them; the primal
+reconstructs borrowed handles in runtime loops.
+
 The caller owns every persistent buffer. All destinations are validated before
 any output is published. A failed call leaves every scalar, dimension and buffer
 unchanged. Output buffers may reuse input storage: an array result that reads
@@ -51,7 +72,8 @@ storage without another copy (0.1.543 and later). Output buffers
 must not overlap each other or the output record; conflicting destinations
 cannot represent independent results and return status 1. This restriction does
 not prohibit input aliases. Invalid capacities return status 6. The output
-record itself must not overlap an input array: the call writes the record
+record itself must not overlap an input array, including nested numerical
+buffers and descriptor arrays: the call writes the record
 through a `__restrict` pointer, and an input that holds it returns status 1
 (0.1.595 and later).
 
@@ -87,8 +109,10 @@ end
 Portable matrix storage supports `copy`, one- and two-index reads/writes,
 `size`, and `zeros`, `ones`, or `fill` with runtime dimensions. Tuple fields
 preserve their own array ownership; borrowed input fields remain read-only,
-and `copy` creates writable call-owned storage. Nested arrays and arrays of
-tuples still require additional object-lifetime lowering.
+and `copy` creates writable call-owned storage. Copying an input array of
+handles is shallow: its inner numerical buffers remain borrowed. Output
+arrays still require numerical scalar elements; returning a whole nested
+array is not yet supported.
 
 Ordinary Enzyme reverse through the emitted record call, including its
 output-overlap checks, needs native Enzyme `2d4e6132` or later. Earlier builds
