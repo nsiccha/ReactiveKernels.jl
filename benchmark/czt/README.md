@@ -23,3 +23,12 @@ These are backend limitations, not failing CZT mathematics. They currently
 prevent claiming native ordinary-Enzyme acceptance for FourierTools' FFTW
 path. No runtime activity, activity annotations, custom rules, or alternative
 AD backend are enabled by this probe.
+
+`complex_power_reverse.jl` isolates a second prerequisite, without any FFT or
+RK call. For a real phase `h` and fixed real exponent `k`, the derivative of
+`imag(cis(h)^k)` at zero is `k`. On the same verified Julia/Enzyme build above,
+the ordinary gradient returned `1` for exponents `2`, `3`, `0.5`, and `4.5`.
+Exponents `0` and `1` and all six primal values passed: 8 checks passed and
+4 failed. This affects the CZT's zero-step acceptance. The independent
+references and ordinary calls remain in the reproducer; no consumer rule is
+used to replace the result. Tracked upstream as `Enzyme/ordinary-complex-263e2395`.
