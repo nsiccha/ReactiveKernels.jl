@@ -68,7 +68,7 @@ const _POCKETFFT_FATAL_ERROR = raw"""
 """
 const _CPP_POCKETFFT_FATAL_ERROR = raw"""
   // ReactiveKernels: a trap, where pocketfft prints to stderr and calls abort().
-  [[noreturn]] inline void handle_fatal_error(const std::exception &)
+  [[noreturn]] inline void handle_fatal_error()
     {
 #if defined(__GNUC__) || defined(__clang__)
     __builtin_trap();
@@ -88,10 +88,106 @@ const _CPP_POCKETFFT_TWIDDLE_ANGLE = raw"""
       constexpr Thigh pi = Thigh(3.141592653589793238462643383279502884197L);
       Thigh ang = Thigh(0.25)*pi/Thigh(n);
 """
+# Without exceptions pocketfft passes the exception it would throw to its
+# handler, so every failure path constructs one: `std::runtime_error`'s
+# constructor is a C++ runtime symbol (todo 0aiokqj). The emitted macro calls
+# the handler without evaluating its argument.
+const _POCKETFFT_THROW = raw"""
+#  define POCKETFFT_THROW(exception) POCKETFFT_NAMESPACE::detail::handle_fatal_error(exception)
+"""
+const _CPP_POCKETFFT_THROW = raw"""
+#  define POCKETFFT_THROW(exception) POCKETFFT_NAMESPACE::detail::handle_fatal_error()
+"""
+# pocketfft keeps a plan's factors in a `std::vector` and allocates its plans
+# with `new`; both refer to the C++ runtime (`operator new` and `delete`, and
+# libstdc++'s `std::__throw_length_error`, which libc++ does not export). The
+# emitted plans keep their factors in place, at most one per bit of a `size_t`
+# length, and, without exceptions, allocate themselves through malloc and free,
+# trapping as the handler does where malloc fails. With exceptions the plans
+# keep the global `operator new`, whose `std::bad_alloc` the entry reports.
+const _CPP_POCKETFFT_PLAN_STORAGE = raw"""
+// ReactiveKernels: a plan's factors in place, where pocketfft keeps them in a
+// std::vector, and its allocation through malloc without exceptions.
+template<typename T> struct rk_factor_list
+  {
+  T data[8*sizeof(size_t)];
+  size_t n = 0;
+  void push_back(const T &f)
+    {
+    if (n == 8*sizeof(size_t)) POCKETFFT_THROW(std::runtime_error("too many factors"));
+    data[n++] = f;
+    }
+  size_t size() const { return n; }
+  T &operator[](size_t i) { return data[i]; }
+  const T &operator[](size_t i) const { return data[i]; }
+  T &back() { return data[n-1]; }
+  };
+#ifdef POCKETFFT_NO_EXCEPTIONS
+#  define RK_POCKETFFT_PLAN_ALLOCATION \
+  public: \
+    static void *operator new(size_t size) \
+      { \
+      void *p = malloc(size); \
+      if (!p) POCKETFFT_THROW(std::bad_alloc()); \
+      return p; \
+      } \
+    static void operator delete(void *p) noexcept { free(p); }
+#else
+#  define RK_POCKETFFT_PLAN_ALLOCATION
+#endif
+
+"""
+_pocketfft_plan_class(name, tw) = (
+    "template<typename T0> class $name
+  {
+  private:
+    struct fctdata
+      {
+" *
+    "      size_t fct;
+      $tw *tw, *tws;
+      };
+
+    size_t length;
+" *
+    "    arr<$tw> mem;
+    std::vector<fctdata> fact;
+")
+_cpp_pocketfft_plan_class(name, tw) = (
+    "template<typename T0> class $name
+  {
+  RK_POCKETFFT_PLAN_ALLOCATION
+  private:
+" *
+    "    struct fctdata
+      {
+      size_t fct;
+      $tw *tw, *tws;
+      };
+
+" *
+    "    size_t length;
+    arr<$tw> mem;
+    rk_factor_list<fctdata> fact;
+")
+const _POCKETFFT_FFTBLUE = "template<typename T0> class fftblue
+  {
+  private:
+"
+const _CPP_POCKETFFT_FFTBLUE = "template<typename T0> class fftblue
+  {
+  RK_POCKETFFT_PLAN_ALLOCATION
+  private:
+"
 # Each change of the emitted header: the vendored text it replaces, named.
 const _CPP_POCKETFFT_CHANGES = (
     "handle_fatal_error" => (_POCKETFFT_FATAL_ERROR => _CPP_POCKETFFT_FATAL_ERROR),
-    "sincos_2pibyn's angle" => (_POCKETFFT_TWIDDLE_ANGLE => _CPP_POCKETFFT_TWIDDLE_ANGLE))
+    "POCKETFFT_THROW" => (_POCKETFFT_THROW => _CPP_POCKETFFT_THROW),
+    "sincos_2pibyn's angle" => (_POCKETFFT_TWIDDLE_ANGLE => _CPP_POCKETFFT_TWIDDLE_ANGLE),
+    "cfftp's storage" => (_pocketfft_plan_class("cfftp", "cmplx<T0>") =>
+                          _CPP_POCKETFFT_PLAN_STORAGE * _cpp_pocketfft_plan_class("cfftp", "cmplx<T0>")),
+    "rfftp's storage" => (_pocketfft_plan_class("rfftp", "T0") => _cpp_pocketfft_plan_class("rfftp", "T0")),
+    "fftblue's storage" => (_POCKETFFT_FFTBLUE => _CPP_POCKETFFT_FFTBLUE))
 
 # The header as emitted: the vendored one with each change applied.
 function _cpp_pocketfft_header()
@@ -110,11 +206,14 @@ function _cpp_fft_notice()
     license === nothing && error("the vendored pocketfft header lost its leading license comment")
     "/* RK_CPP_THIRD_PARTY_NOTICE\nThe Fourier transforms of this source are pocketfft's " *
     "(https://github.com/mreineck/pocketfft,\nbranch cpp, commit $(_POCKETFFT_COMMIT)), " *
-    "whose header pocketfft_hdronly.h\nfollows with two changes. Its handle_fatal_error, " *
+    "whose header pocketfft_hdronly.h\nfollows with four changes. Its handle_fatal_error, " *
     "which pocketfft built without\nexceptions calls on a failure, executes a trap " *
-    "instruction instead of printing to\nstderr and calling abort(). Its sincos_2pibyn " *
+    "instruction instead of printing to\nstderr and calling abort(). POCKETFFT_THROW " *
+    "calls it without constructing the\nexception it names. Its sincos_2pibyn " *
     "computes the angle of its twiddle\nfactors in their own precision (double for " *
-    "float and double transforms) instead\nof long double.\n\n" *
+    "float and double transforms) instead\nof long double. Its plans keep their " *
+    "factors in place instead of in a std::vector,\nand, built without exceptions, " *
+    "allocate themselves with malloc and free,\ntrapping where malloc fails.\n\n" *
     license.captures[1] * "*/\n"
 end
 

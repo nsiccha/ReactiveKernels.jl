@@ -15,6 +15,7 @@ import AbstractFFTs
 using AbstractFFTs: rfft, irfft, brfft, fft, ifft, bfft
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "exported_c_symbols.jl"))
 
 # EpiNow2's convolution with a symmetric kernel: O(n log n) through the
 # frequency domain, against the direct O(n^2) sum.
@@ -190,7 +191,7 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
         # in double, where pocketfft divides in long double (snag
         # cpp-fft-cbe-long-312f9ae7). The notice names both changes.
         for text in (source, default)
-            @test count("__builtin_trap();", text) == 1 && occursin("follows with two changes", text)
+            @test count("__builtin_trap();", text) == 1 && occursin("follows with four changes", text)
             @test !occursin("std::abort", text) && !occursin("stderr, \"pocketfft", text)
             @test count("Thigh ang = Thigh(0.25)*pi/Thigh(n);", text) == 1 && !occursin("0.25L", text)
         end
@@ -241,6 +242,22 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 library = joinpath(dir, "fft_$runtime." * Libdl.dlext)
                 names = [first(split(last(split(line)), '@')) for line in readlines(`$nm -u $library`) if !isempty(strip(line))]
                 @test !isempty(names) && filter(name -> occursin(flagged, name), names) == String[]
+                # Nor does the portable library refer to the C++ runtime, so C
+                # exported from it needs only the C library (todo 0aiokqj):
+                # pocketfft's plans allocated with `operator new`, kept their
+                # factors in a `std::vector` (libstdc++'s
+                # `std::__throw_length_error`, which libc++ does not export) and
+                # constructed a `std::runtime_error` on every failure path.
+                # glibc itself defines `__cxa_finalize`, `__cxa_atexit` and
+                # `__cxa_thread_atexit_impl`, which every shared library refers to.
+                cxx_runtime(name) = startswith(name, "_Z") || name == "__gxx_personality_v0" ||
+                    (startswith(name, "__cxa_") && name ∉ ("__cxa_finalize", "__cxa_atexit", "__cxa_thread_atexit_impl"))
+                # The library with exceptions does refer to it, so the check sees it.
+                if runtime === :portable
+                    @test filter(cxx_runtime, names) == String[]
+                else
+                    @test any(cxx_runtime, names)
+                end
             end
         end
     end
@@ -419,8 +436,17 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 # The C compiles: -O2 makes getelementptrs over vectors of
                 # pointers in pocketfft's radix passes, which llvm-cbe writes
                 # lane by lane with benchmark/cpp_export/llvm-cbe-vector-gep.patch.
-                exported && @test success(pipeline(`$cc -std=gnu17 -fsyntax-only $(joinpath(out, "kernel.c"))`;
-                                                   stdout = devnull, stderr = devnull))
+                object = joinpath(edir, "kernel.o")
+                compiled = exported && success(pipeline(`$cc -std=gnu17 -O2 -fPIC -c $(joinpath(out, "kernel.c")) -o $object`;
+                                                        stdout = devnull, stderr = devnull))
+                exported && @test compiled
+                # It links against the C library and libm alone: the source
+                # refers to no symbol of the C++ runtime (todo 0aiokqj). gcc
+                # computes a twiddle factor's sine and cosine in one `sincos`.
+                if compiled
+                    undefined = Set(split(read(`nm -u --format=just-symbols $object`, String)))
+                    @test setdiff(undefined, EXPORTED_C_SYMBOLS, ("sin", "cos", "sincos")) == Set()
+                end
             end
         end
     end
@@ -448,13 +474,13 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250)
                 run(`$wclang $target -O2 -c $(joinpath(wdir, "shim.c")) -o $(joinpath(wdir, "shim.o"))`)
                 lib = joinpath(sysroot, "lib", "wasm32-wasip1")
                 module_path = joinpath(wdir, "module.wasm")
-                # pocketfft's plans call `operator new` (the C++ ABI library),
-                # and its fatal-error path takes a `std::runtime_error` (libc++).
-                # No compiler-rt builtins: pocketfft divided its twiddle angle
-                # in `long double`, software floating point on wasm32, which
-                # the emitted header does in double (snag cpp-fft-cbe-long-312f9ae7).
+                # wasi-libc alone. No libc++ or libc++abi: the emitted pocketfft
+                # allocates its plans with malloc, keeps their factors in place
+                # and constructs no `std::runtime_error` (todo 0aiokqj). No
+                # compiler-rt builtins: pocketfft divided its twiddle angle in
+                # `long double`, software floating point on wasm32, which the
+                # emitted header does in double (snag cpp-fft-cbe-long-312f9ae7).
                 run(`$wasmld --no-entry -o $module_path $(joinpath(wdir, "kernel.o")) $(joinpath(wdir, "shim.o"))
-                     $(joinpath(lib, "noeh", "libc++.a")) $(joinpath(lib, "noeh", "libc++abi.a"))
                      $(joinpath(lib, "libc.a"))`)
                 b, k = signal(97), weights(97)
                 js(x::Vector) = "[" * join(repr.(x), ", ") * "]"
