@@ -74,7 +74,7 @@ bound(ast, data) = bind_data(lower_rkppl(ast, data; conditioned = (:y,)), data)
 # Traces the gradient on the valid data and on the data `mutation` (Python,
 # editing the raw `raw` dict) makes invalid: the valid data prove every
 # verdict and trace no check; the invalid data keep one and raise `message`.
-const CHECK = raw"""
+const CHECK_SETUP = raw"""
 import importlib.util, sys
 import numpy as np
 spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
@@ -97,6 +97,9 @@ def callbacks(x):
     return 0
 
 vg = jax.value_and_grad(module.log_density)
+"""
+
+const CHECK = CHECK_SETUP * raw"""
 verdicts = [k for k in module.PREPARED if k.startswith("_rk_cell_")]
 assert verdicts, list(module.PREPARED)
 good = module.prepare_data(**raw_data(ARGS[1:]))
@@ -186,6 +189,42 @@ end
     sources = [check_cells(ROOTED, data) for data in datasets]
     if rk_jax_available()
         @test all(s -> s.text == first(sources).text, sources)
+    end
+end
+
+@testset "floating arithmetic retains its runtime domain check" begin
+    # Separate multiply/subtract rounds to zero; fusion can make it negative.
+    # A host verdict must not turn a checked domain error into a silent NaN.
+    ast = quote
+        a ~ Normal(0, 1)
+        @plate for i in eachindex(x)
+            y[i] ~ Normal(a + sqrt(x[i] * z[i] - c[i]), 1)
+        end
+    end
+    data = (; x = [1.0 + 2.0^-27], z = [1.0 - 2.0^-27], c = [1.0], y = [0.0])
+    plan = bound(ast, data)
+    src = jax_source(build_kernel(plan), plan; plate_layout = :padded)
+    if rk_jax_available()
+        script = CHECK_SETUP * raw"""
+prepared = module.prepare_data(**raw_data(ARGS[1:]))
+assert callbacks(jax.make_jaxpr(vg)(u, **prepared)) > 0
+try:
+    value, grad = jax.block_until_ready(jax.jit(vg)(u, **prepared))
+except Exception as err:
+    assert message in str(err), str(err)
+else:
+    # A backend that does not fuse this expression may return its finite value.
+    assert np.isfinite(value) and np.all(np.isfinite(grad)), (value, grad)
+"""
+        mktempdir() do dir
+            write(joinpath(dir, "module.py"), src.text)
+            write(joinpath(dir, "args.py"), _rk_jax_args(Any[[0.1], jax_raw_data(plan, src)...], src))
+            write(joinpath(dir, "check.py"), script)
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py")) $(joinpath(dir, "module.py")) $(joinpath(dir, "args.py")) unused $("DomainError: sqrt of a negative real value")`;
+                                   stderr = stderr))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
     end
 end
 

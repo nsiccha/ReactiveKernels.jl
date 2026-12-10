@@ -104,3 +104,4 @@ verdicts for:
 
 Unproven checks remain and raise in program order. Different verdicts or
 largest indices trigger separate traces.
+Floating-point arithmetic retains its checks: device fusion can change its sign.

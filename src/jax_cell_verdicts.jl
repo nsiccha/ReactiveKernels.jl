@@ -31,6 +31,16 @@ struct _JaxShadow
 end
 
 const _JAX_HOST_SHADOW = """
+def _rk_host_integer_arithmetic(operation, a, b):
+    # Floating arithmetic is not an exact shadow: x*y-z can round to zero
+    # in NumPy but become negative after device fusion. Keep its check.
+    if np.asarray(a).dtype.kind not in "iu" or np.asarray(b).dtype.kind not in "iu":
+        raise TypeError("floating arithmetic has no exact host shadow")
+    value = operation(a, b)
+    if np.asarray(value).dtype.kind not in "iu":
+        raise TypeError("integer operands promoted to floating arithmetic")
+    return value
+
 def _rk_host_take(x, i, rows=False):
     # `x[i]` as JAX reads an array at traced indices: a negative index counts
     # from the end, and past either end reads the nearest entry. With `rows`,
@@ -221,7 +231,9 @@ end
 # Elementwise arithmetic of numbers and rows; tables are not operands.
 function _jax_shadow_infix(op, a::_JaxShadow, b::_JaxShadow)
     a.rank <= 1 && b.rank <= 1 || return nothing
-    _JaxShadow("(" * a.code * " " * op * " " * b.code * ")", a.cells || b.cells, max(a.rank, b.rank))
+    operation = op == "+" ? "np.add" : op == "-" ? "np.subtract" : "np.multiply"
+    _JaxShadow("_rk_host_integer_arithmetic(" * operation * ", " * a.code * ", " * b.code * ")",
+               a.cells || b.cells, max(a.rank, b.rank))
 end
 function _jax_shadow_postfix(ctx, tokens, at)
     a = _jax_shadow_atom(ctx, tokens, at)

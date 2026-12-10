@@ -31,6 +31,8 @@ largest index (`_rk_cell_index_bound…`, -1 when an index is below one).
 Invalid data keep the check and still raise when the function runs, in
 program order. Datasets with different verdicts or largest indices trace
 separately.
+Floating-point arithmetic keeps its runtime checks, since device fusion can
+change the sign of a computed operand.
 
 ## 0.1.631
 
