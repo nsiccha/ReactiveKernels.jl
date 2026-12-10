@@ -33,23 +33,38 @@ BSD-3-Clause), which ReactiveKernels vendors unchanged. A source that
 transforms carries the header inline, after its license notice, so it
 compiles with no include path and no extra flag, for the [R and WebAssembly
 bindings](cpp-bindings.md) as well; keep the notice when distributing the
-source. The inline header makes two changes, as its notice says.
-pocketfft's fatal-error handler executes a trap instruction instead of
-printing to `stderr` and calling `abort()`, so a compiled source refers to
-neither, as `R CMD check` requires of a package (ReactiveKernels 0.1.620 and
-later). And from 0.1.622 pocketfft's plan divides the angle of its twiddle
-factors in their own precision, `double` for Float64 and Float32 transforms,
-instead of `long double`, which is the x87 80-bit format on x86_64 and which
-the maintainer C exporter refuses. Where `long double` is `double` (Apple
-Silicon, MSVC) that is the angle pocketfft computes; on x86_64 Linux it can
-differ in its last bit. The maintainer C exporter keeps the notice too. It
-writes the C of a source that transforms, but that C does not compile yet,
-since llvm-cbe miswrites a vector of pointers that pocketfft's radix passes
-become at `-O2` (todo `0aiokqj`). A source without a transform is unchanged.
-A WebAssembly module links two more libraries of wasi-sdk
-with the [exporter](cpp-bindings.md)'s `--link-input`: `libc++.a` and
-`libc++abi.a` of the sysroot's `lib/wasm32-wasip1/noeh`, for pocketfft's
-allocations and its error path. Before 0.1.622 it also needed compiler-rt's
+source. The inline header makes four changes, as its notice says:
+
+- pocketfft's fatal-error handler executes a trap instruction instead of
+  printing to `stderr` and calling `abort()`, so a compiled source refers to
+  neither, as `R CMD check` requires of a package (ReactiveKernels 0.1.620 and
+  later);
+- from 0.1.629 its failure paths call that handler without constructing the
+  `std::runtime_error` they name;
+- from 0.1.622 pocketfft's plan divides the angle of its twiddle factors in
+  their own precision, `double` for Float64 and Float32 transforms, instead of
+  `long double`, which is the x87 80-bit format on x86_64 and which the
+  maintainer C exporter refuses. Where `long double` is `double` (Apple
+  Silicon, MSVC) that is the angle pocketfft computes; on x86_64 Linux it can
+  differ in its last bit;
+- from 0.1.629 a plan keeps its factors in place instead of in a
+  `std::vector`, and in the portable runtime allocates itself with `malloc`
+  and `free`.
+
+So from 0.1.629 a portable source that transforms refers to no symbol of the
+C++ runtime (libstdc++ or libc++), only to the C library and to libm's `sin`
+and `cos`. Before, it referred to `operator new` and `delete`, to
+`std::runtime_error`'s constructor and to libstdc++'s
+`std::__throw_length_error`, which libc++ does not export (todo `0aiokqj`).
+The maintainer C exporter keeps the notice too. The C it writes for a source
+that transforms compiles when its llvm-cbe carries
+`benchmark/cpp_export/llvm-cbe-vector-gep.patch`, which writes lane by lane
+the vectors of pointers that pocketfft's radix passes become at `-O2`, and
+links against the C library and libm alone. A source without a transform is
+unchanged. A WebAssembly module links wasi-libc alone. Before 0.1.629 it also
+linked `libc++.a` and `libc++abi.a` of the sysroot's `lib/wasm32-wasip1/noeh`
+with the [exporter](cpp-bindings.md)'s `--link-input`, for pocketfft's
+allocations and its error path, and before 0.1.622 compiler-rt's
 `libclang_rt/wasm32-unknown-wasip1/libclang_rt.builtins.a`, for the
 `long double` arithmetic of pocketfft's setup.
 

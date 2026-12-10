@@ -101,15 +101,7 @@ end
 
 # The same status, value and derivatives of a gradient call, bit for bit.
 same_bits(a, b) = a[1] == b[1] && a[2] === b[2] && reinterpret(UInt64, a[3]) == reinterpret(UInt64, b[3]) && a[4] === b[4]
-# What exported C may leave to the platform: the C allocator and memory
-# functions, and thread-local storage of a shared object. The C compiler adds
-# the linker's `_GLOBAL_OFFSET_TABLE_` and, where its stack protector is on by
-# default (Ubuntu's gcc), `__stack_chk_fail`. Where `_FORTIFY_SOURCE` is on by
-# default at -O2 (Ubuntu's gcc again), it calls a memory function's checked
-# form when it sees the destination's size, as for a copy into a block just
-# allocated. None of these comes from the source.
-const EXPORTED_C_SYMBOLS = Set(["malloc", "calloc", "realloc", "free", "memcpy", "memmove", "memset", "__tls_get_addr",
-    "_GLOBAL_OFFSET_TABLE_", "__stack_chk_fail", "__memcpy_chk", "__memmove_chk", "__memset_chk"])
+isdefined(@__MODULE__, :EXPORTED_C_SYMBOLS) || include(joinpath(@__DIR__, "exported_c_symbols.jl"))
 
 const SIZES = (7, 3, 0, 7, 50, 1)
 # `n` points from -1.5 to 2.0; one point is 0.75.

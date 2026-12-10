@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.629
+
+A portable source that transforms (`rfft`, `irfft`, `fft`, `ifft`, `bfft`,
+`brfft`) refers to no symbol of the C++ runtime. The pocketfft header it
+carries calls its trapping fatal-error handler without constructing the
+`std::runtime_error` a failure names, keeps a plan's factors in place instead
+of in a `std::vector`, and allocates its plans with `malloc` and `free`. Before,
+the source referred to `operator new` and `delete`, to `std::runtime_error`'s
+constructor and to libstdc++'s `std::__throw_length_error`, which libc++ does
+not export: a WebAssembly module had to link `libc++.a` and `libc++abi.a`, and
+C written by the maintainer C exporter had to link libstdc++. Both now link
+the C library (and libm) alone. The source's license notice lists the four
+changes to pocketfft's header.
+
 ## 0.1.628
 
 A `@traceable` method evaluated at run time into a module that a package
