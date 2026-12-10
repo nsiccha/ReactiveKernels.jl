@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.618
+
+`cpp_source` translates `axes`: `axes(x, d)` of a vector or matrix is the
+range `1:size(x, d)`, its extent read at run time and a dimension below 1
+`size`'s bounds error (status 3), and `axes(x)` is the tuple of those ranges.
+A plate, scan or loop over `axes(v, 1)`, as a Hilbert-space GP's spectral
+weights iterate their frequencies, emits C++ as `jax_source` already
+translated it. Before, the call raised `CppEmissionError: call to axes ... has
+no C++ translation or captured source yet`.
+
 ## 0.1.617
 
 `cpp_source` computes numerically fragile compositions in the stable form

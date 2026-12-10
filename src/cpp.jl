@@ -2042,6 +2042,8 @@ function _cpp_call(ctx, f, args)
     elseif f === eachindex
         length(args) == 1 || _cpp_error(ctx, "multiple eachindex arguments are not translated yet")
         return _CppValue("rk_cpp::range{1, rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")}", UnitRange{Int64})
+    elseif f === axes
+        return _cpp_axes(ctx, args)
     elseif f === Colon() || f === (:)
         length(args) == 2 || _cpp_error(ctx, "stepped ranges are not translated yet")
         return _CppValue("rk_cpp::range{" * join(_cpp_code.(Ref(ctx), args), ", ") * "}", UnitRange{Int64})
