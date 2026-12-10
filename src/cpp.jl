@@ -302,6 +302,43 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.numbers, ctx.stack, Any[], declarations,
                 ctx.features, ctx.helpers, unbound, ctx.ownership, pending)
 end
+
+# A namespace-scope helper has no locals or storage from its caller. Its name
+# allocator is local too: translating another entry, or a call before this
+# one, must not change its definition. Nested lambdas still share this scope.
+function _cpp_helper_context(ctx; mod = ctx.source_module, captures = ctx.captures)
+    sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(), mod, captures)
+    sub.taken = Set(["rk_context", "rk_rk_helper_gradient_call"])
+    union!(sub.taken, ("rk_helper" * suffix for suffix in
+        ("", "_gradient", "_tape", "_augment", "_reverse", "_emit", "_emit_augment", "_emit_reverse")))
+    union!(sub.taken, _cpp_rule_slot.(_CPP_RULE_SCALAR))
+    sub.numbers = Dict{String,Int}()
+    sub.ownership = _CppOwnership()
+    sub
+end
+
+# Only generated identifiers are renamed, never string/character literals or
+# comments. In particular, a program may print a string naming a helper.
+const _CPP_IDENTIFIER_TOKENS = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|//[^\n]*|/\*[\s\S]*?\*/|\b[A-Za-z_][A-Za-z0-9_]*\b"
+_cpp_rename_identifiers(source, names) =
+    replace(source, _CPP_IDENTIFIER_TOKENS => token -> get(names, token, token))
+
+# One private definition unit: a function, or a primal together with its AD
+# adapter, tape type and registrations. Callees already have content-derived
+# names. Hashing the complete resolved C++ therefore includes the signature,
+# ownership operations, constants and AD activity, without using Julia object
+# identity or runtime inputs. Guards let independently emitted sources repeat
+# the unit in one translation unit, and keep each source usable by itself.
+function _cpp_shared_helper!(ctx, definition, symbols = ("rk_helper",))
+    definition = _cpp_resolve_branch_locals(ctx, definition)
+    digest = bytes2hex(SHA.sha256(definition))
+    name = "rk_shared_" * digest
+    names = Dict(s => replace(s, "rk_helper" => name) for s in symbols)
+    definition = _cpp_rename_identifiers(definition, names)
+    guard = "RK_CPP_HELPER_" * uppercase(digest)
+    push!(ctx.helpers.definitions, "#ifndef $guard\n#define $guard\n" * definition * "#endif\n")
+    name
+end
 # `completed(child)` runs where the body completes, before it returns its value
 # (`_cpp_body!`). A body that returns `nothing` runs for its effects: its call
 # is a statement here, and its value the `nothing` that holds no C++ storage
@@ -422,9 +459,7 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     _cpp_called(ctx, called, parameters)
 end
 function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature)
-    name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, _cpp_function_hint(ctx)))
-    sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}(), mod, captures)
-    sub.ownership = _CppOwnership()
+    sub = _cpp_helper_context(ctx; mod, captures)
     params = String["rk_cpp::context& rk_context"]
     for (argument, entry) in zip(arguments, signature)
         operand = locals[argument]
@@ -443,10 +478,10 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
         _cpp_returns_nothing(value) && !_cpp_is_bottom(value) && !any(_cpp_is_bottom, sub.returns) &&
-            return _cpp_define_function!(ctx, name, Nothing, true, params, sub.lines)
+            return _cpp_define_function!(sub, Nothing, true, params, sub.lines)
         _cpp_is_bottom(value) || any(_cpp_is_bottom, sub.returns) ||
             _cpp_error(ctx, "source body returns no numerical value")
-        return _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
+        return _cpp_define_function!(sub, Union{}, true, params, sub.lines)
     end
     T = first(types)
     all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
@@ -454,7 +489,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     owned = _cpp_common_owned(T, [v.owned for v in escaping if v isa _CppValue && v.T == T])
     # Returning an allocation that no local holds returns new storage on every call.
     fresh = isempty(sub.returns) && value isa _CppValue && value.code in sub.ownership.fresh
-    _cpp_define_function!(ctx, name, T, owned, params, sub.lines; fresh)
+    _cpp_define_function!(sub, T, owned, params, sub.lines; fresh)
 end
 # A prepared plan called as a value (a prepared kernel, a kernel, a scan's step
 # or a plate's cell) becomes a function the same way, its HAVE inputs the
@@ -472,10 +507,7 @@ function _cpp_plan_function_call(ctx, p, args)
     key = (:plan, _CppSame(p), Tuple(signature))
     called = get(ctx.helpers.cache, key, nothing)
     if called === nothing
-        hint = join((v.name for v in p.want), "_")
-        name = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_, isempty(hint) ? "kernel" : hint))
-        sub = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
-        sub.ownership = _CppOwnership()
+        sub = _cpp_helper_context(ctx)
         params = String["rk_cpp::context& rk_context"]
         values = Dict{ValueId,Any}()
         for (v, a, entry) in zip(p.have, args, signature)
@@ -486,11 +518,11 @@ function _cpp_plan_function_call(ctx, p, args)
         end
         outs = _cpp_plan_body!(sub, p, values)
         called = if any(_cpp_is_bottom, outs)
-            _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
+            _cpp_define_function!(sub, Union{}, true, params, sub.lines)
         else
             result = length(outs) == 1 ? only(outs) : _cpp_tuple(outs)
             _cpp_line!(sub, "return " * result.code * ";")
-            _cpp_define_function!(ctx, name, result.T, result.owned, params, sub.lines)
+            _cpp_define_function!(sub, result.T, result.owned, params, sub.lines)
         end
         ctx.helpers.cache[key] = called
     end
@@ -498,13 +530,13 @@ function _cpp_plan_function_call(ctx, p, args)
 end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
-function _cpp_define_function!(ctx, name, T, owned, params, lines; fresh = false)
+function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots(["if (rk_context.error) return $returned;"; lines]), "\n")
     body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
     helpers = ctx.helpers
-    push!(helpers.definitions, "static $type $name(" * join(params, ", ") * ") {\n" * body * "\n}\n")
+    name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
     (; name, T, owned, fresh)
@@ -555,14 +587,6 @@ _cpp_parameter_representable(T) =
     T in _CPP_SCALAR_TYPES || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T)))
-# The function's name: the output or callee the call lowers, from the stack
-# that names where an error arose.
-function _cpp_function_hint(ctx)
-    isempty(ctx.stack) && return "call"
-    head = first(split(first(split(ctx.stack[end], ", ")), "("))
-    names = collect(eachmatch(r"[A-Za-z_][A-Za-z0-9_]*", head))
-    isempty(names) ? "call" : last(names).match
-end
 # One number per distinct body, found by the body object first; bodies equal
 # in value and in the type of every literal (`_CppEqual`) share it.
 _cpp_body_id!(ctx, body) = get!(ctx.helpers.bodies, body) do

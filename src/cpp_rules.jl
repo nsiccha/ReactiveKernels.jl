@@ -223,13 +223,12 @@ end
 # types (two primal functions, each registered, for a vector result). Returns
 # the primal function's name and the result type.
 function _cpp_rule_functions!(ctx, rule, types)
+    _cpp_is_portable(ctx) && (ctx = _cpp_helper_context(ctx))
     Name, Inputs, Primal = _cpp_rule_name(rule), rule_inputs(rule), _cpp_rule_primal_spec(rule)
     N = length(Inputs)
     portable = _cpp_is_portable(ctx)
     D = _cpp_rule_mask(rule, types)
-    # Prefixed by the exported function's name: several emitted sources may
-    # share one translation unit (their runtimes are include-guarded).
-    fname = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name))
+    fname = portable ? "rk_helper" : _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name))
     inputs = [_cpp_name!(ctx, Symbol(:rule_in, i)) for i in 1:N]
     out = _cpp_name!(ctx, :rule_out)
     tape = _cpp_name!(ctx, :rule_tape)
@@ -283,8 +282,8 @@ function _cpp_rule_functions!(ctx, rule, types)
     result = _cpp_operand(primal, primal.locals[Primal[3]])
     T = result.T
     if _cpp_rule_vector_result(T)
-        append!(ctx.helpers.definitions, _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result))
-        return (fname, T)
+        definitions = _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
+        return (_cpp_rule_helpers!(ctx, fname, definitions), T)
     end
     T in _CPP_RULE_SCALAR || _cpp_error(ctx, "derivative_rule `", Name, "` returns ", T,
         "; C++ rule adapters take a Float64 or Float32 scalar result or a vector of ",
@@ -314,7 +313,8 @@ function _cpp_rule_functions!(ctx, rule, types)
         elseif tape_kind === :value
             (_cpp_type(only(residuals).T), _cpp_type(only(residuals).T) * "(0)")
         elseif tape_kind === :struct
-            record = _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name, :_tape))
+            record = portable ? "rk_helper_tape" :
+                _cpp_name!(ctx, Symbol(ctx.helpers.prefix, :_rule_, Name, :_tape))
             fields = join(("$(_cpp_type(r.T)) r$(k - 1);" for (k, r) in enumerate(residuals)), " ")
             push!(definitions, "struct $record { $fields };\n")
             (record, record * "{}")
@@ -395,13 +395,25 @@ function _cpp_rule_functions!(ctx, rule, types)
                    tape_kind === :none ? String[] : ["$tape_type $tape"]]
         push!(definitions, _cpp_rule_definition("static void $(fname)_reverse($(join(rparams, ", ")))",
                                                 reverse.lines, ""))
-        push!(definitions, _cpp_rule_registration(fname))
+        push!(definitions, _cpp_rule_registration(fname; portable))
     end
-    append!(ctx.helpers.definitions, definitions)
-    (fname, T)
+    (_cpp_rule_helpers!(ctx, fname, definitions), T)
 end
 
-_cpp_rule_registration(f) = "void* __enzyme_register_gradient_$f[3] = " *
+function _cpp_rule_helpers!(ctx, name, definitions)
+    if !_cpp_is_portable(ctx)
+        append!(ctx.helpers.definitions, definitions)
+        return name
+    end
+    symbols = [name * suffix for suffix in
+        ("", "_tape", "_augment", "_reverse", "_emit", "_emit_augment", "_emit_reverse")]
+    append!(symbols, ["__enzyme_register_gradient_" * name,
+                      "__enzyme_register_gradient_" * name * "_emit"])
+    _cpp_shared_helper!(ctx, join(definitions, "\n"), symbols)
+end
+
+_cpp_rule_registration(f; portable = false) =
+    (portable ? "__attribute__((used)) static " : "") * "void* __enzyme_register_gradient_$f[3] = " *
     "{(void*)$f, (void*)$(f)_augment, (void*)$(f)_reverse};\n"
 
 function _cpp_rule_definition(signature_line, lines, error_return)
@@ -651,7 +663,7 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
                dual_params; hparams; "void* $tape"]
     push!(definitions, _cpp_rule_definition("static void $(fname)_reverse($(join(rparams, ", ")))",
                                             reverse.lines, ""))
-    push!(definitions, _cpp_rule_registration(fname))
+    push!(definitions, _cpp_rule_registration(fname; portable))
     # The emit's augmented forward and reverse.
     ehparams = [context === nothing ? String[] :
                 ["rk_cpp::context& rk_context", "rk_cpp::context& rk_context_shadow"];
@@ -666,6 +678,6 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
     ereverse = replace.(ehparams, "rk_context" => "rk_caller_context")
     push!(definitions, _cpp_rule_definition("static void $(fname)_emit_reverse($(join([ereverse; "void* $tape"], ", ")))",
                                             rlines, ""))
-    push!(definitions, _cpp_rule_registration("$(fname)_emit"))
+    push!(definitions, _cpp_rule_registration("$(fname)_emit"; portable))
     definitions
 end

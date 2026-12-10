@@ -346,6 +346,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_branch_locals.jl",
     "test_cpp_stable_names.jl",
     "test_cpp_called_functions.jl",
+    "test_cpp_shared_helpers.jl",
     "test_cpp_temporary_records.jl",
     "test_cpp_error_functions.jl",
     "test_cpp_integer_operands.jl",

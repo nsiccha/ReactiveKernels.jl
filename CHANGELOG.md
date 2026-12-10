@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.628
+
+Independently emitted portable C++ entries now share identical private
+helpers when their source strings are concatenated. Each helper has a local
+name scope and a guarded, content-derived private name; a sub-kernel's
+value-gradient primal and static Enzyme adapter form one definition unit,
+as do a derivative rule's primal, reverse passes, tape and registrations.
+Repeated model gradients across sampler entries therefore ask Enzyme to
+differentiate one shared helper. Public entry names, headers and binding
+layouts are unchanged, and each source remains independently compilable.
+Registrations have internal linkage so separately compiled entries also link.
+Different signatures, bodies, callees or AD activity retain distinct helpers;
+runtime inputs and dimensions remain runtime values.
+
 ## 0.1.627
 
 `jax_source` keeps an integer field of a prepared record static where a use

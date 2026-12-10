@@ -198,8 +198,8 @@ end
     y = provided_tail(s, s; z = s)
 end
 
-# The numbered names a body's lowering mints (`rk_d_3`) are unique per
-# emission; a function definition is found by its parameter list.
+# A function definition is found by its parameter list; private names follow
+# its definition, independently of the caller's entry name.
 definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::context& rk_context"m, src))
 
 @testset "cpp_source emits a called body once as a function" begin
@@ -209,8 +209,9 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     # (a function too) calls three times.
     @test count("rk_cpp::log(", src) == 1
     @test definitions(src) == 3
-    @test count(r"rk_\w*called_term\(rk_context, ", src) == 2
-    @test count(r"rk_\w*called_pair\(rk_context, ", src) == 3
+    functions = [m.captures[1] for m in eachmatch(r"^static double (rk_\w+)\(rk_cpp::context& rk_context"m, src)]
+    @test count(functions[1] * "(rk_context, ", src) == 2
+    @test count(functions[2] * "(rk_context, ", src) == 3
     @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  if (rk_context.error) return double{};\n  auto rk_x", src)
     child = cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable)
     # The child kernel's plan and its recipe `lp`, each once, for two calls.

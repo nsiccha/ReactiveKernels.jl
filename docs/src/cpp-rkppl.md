@@ -45,9 +45,9 @@ foreach(entry -> print(cpp_header(entry)), entries)
   output record ([Aggregate C records](cpp-aggregate.md));
 - `:data`, the data entry below.
 
-Several entries concatenate into one translation unit, as `source` above:
-each carries its own name, and the runtime they share is compiled once.
-`cpp_header` reads one entry's declarations, so take them per entry.
+Concatenated entries retain their public names and share one runtime. From
+ReactiveKernels 0.1.628 they also share identical private portable helpers,
+including model value-gradients. Take `cpp_header` declarations per entry.
 
 ## Inputs
 
