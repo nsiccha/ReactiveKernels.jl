@@ -337,4 +337,328 @@ end
         @test k(opaque, 1.5) == -Inf
     end
 end
+
+const _HOIST_CALLS = Ref(0)
+_counted_hoist_norm(nu::Float64) = (_HOIST_CALLS[] += 1; log(nu + 1.0))
+
+@kernel _inner_counted_density(nu::Float64, z::Float64) = begin
+    norm::Float64 = _counted_hoist_norm(nu)
+    return norm - 0.5 * (nu + 1.0) * log1p(z * z / nu)
+end
+@kernel _outer_counted_density(nu::Float64, loc::Float64, scale::Float64) = begin
+    logpdf(y::Float64)::Float64 = begin
+        log_scale::Float64 = log(scale)
+        z::Float64 = (y - (1.0 * loc)) / (1.0 * scale)
+        return _inner_counted_density(nu, z) - log_scale
+    end
+end
+@kernel _composed_shared_nu(y::Vector{Float64}, mu::Vector{Float64}, nu::Float64, scale::Float64) = begin
+    cells = plate(y, mu, nu, scale) do yi, mui, nui, si
+        (nui > 0) & (si > 0) ? _outer_counted_density(nui, mui, si).logpdf(yi) : -Inf
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel _composed_per_row_nu(y::Vector{Float64}, mu::Vector{Float64}, nus::Vector{Float64}, scale::Float64) = begin
+    cells = plate(y, mu, nus, scale) do yi, mui, nui, si
+        (nui > 0) & (si > 0) ? _outer_counted_density(nui, mui, si).logpdf(yi) : -Inf
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@kernel _inner_pure_density(nu::Float64, z::Float64) = begin
+    norm::Float64 = log(nu + 1.0)
+    return norm - 0.5 * (nu + 1.0) * log1p(z * z / nu)
+end
+@kernel _outer_pure_density(nu::Float64, loc::Float64, scale::Float64) = begin
+    logpdf(y::Float64)::Float64 = begin
+        log_scale::Float64 = log(scale)
+        z::Float64 = (y - (1.0 * loc)) / (1.0 * scale)
+        return _inner_pure_density(nu, z) - log_scale
+    end
+end
+@kernel _composed_direct_rows(y::Vector{Float64}, mu::Vector{Float64}, nu::Float64, scale::Float64) = begin
+    cells = plate(y, mu, nu, scale) do yi, mui, nui, si
+        _outer_pure_density(nui, mui, si).logpdf(yi)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel _composed_generic_rows(y, mu, nu, scale) = begin
+    cells = plate(y, mu, nu, scale) do yi, mui, nui, si
+        (nui > 0) & (si > 0) ? _outer_pure_density(nui, mui, si).logpdf(yi) : -Inf
+    end
+    total = sum(cells)
+    return total
+end
+
+@kernel _inner_throwing_body(s::Float64, z::Float64) = begin
+    root::Float64 = sqrt(s)
+    return root + z
+end
+@kernel _composed_throwing_arg(xs::Vector{Float64}, s::Float64) = begin
+    cells = plate(xs, s) do x, si
+        a = throwing_argument(x)
+        z::Float64 = (a - 0.5) / 2.0
+        _inner_throwing_body(si, z)
+    end
+    return cells
+end
+@kernel _inner_int_body(s::Float64, k::Int64) = begin
+    root::Float64 = sqrt(s)
+    return root + Float64(k)
+end
+@kernel _composed_unsafe_local(xs::Vector{Float64}, s::Float64) = begin
+    cells = plate(xs, s) do x, si
+        k::Int64 = x * 0.5
+        _inner_int_body(si, k)
+    end
+    return cells
+end
+
+function _composed_density_analytic(y, mu, nu, scale)
+    val = 0.0
+    dmu = similar(mu)
+    dnu = 0.0
+    ds = 0.0
+    for i in eachindex(y, mu)
+        z = (y[i] - mu[i]) / scale
+        denom = nu + z * z
+        val += log(nu + 1.0) - 0.5 * (nu + 1.0) * log1p(z * z / nu) - log(scale)
+        dmu[i] = (nu + 1.0) * z / (scale * denom)
+        dnu += 1.0 / (nu + 1.0) - 0.5 * log1p(z * z / nu) +
+               0.5 * (nu + 1.0) * z * z / (nu * denom)
+        ds += ((nu + 1.0) * z * z / denom - 1.0) / scale
+    end
+    (; val, dmu, dnu, ds)
+end
+
+@testset "composed nothrow check arguments hoist shared body work while preserving order" begin
+    direct_inner = cell(_composed_direct_rows)
+    @test RK._plate_guards_ordered(direct_inner)
+    @test RK._plate_guards_proven(direct_inner, [Float64, Float64, Float64, Float64])
+    @test !RK._plate_guards_proven(direct_inner, [Float64, Float64, Float64, Float32])
+    @test !occursin("_AuthoredCallCheck", string(code_expr(prepare(_composed_direct_rows))))
+
+    k_shared = prepare(_composed_shared_nu)
+    k_per_row = prepare(_composed_per_row_nu)
+    for n in (0, 5, 17)
+        y = [0.3 * i - 1.1 for i in 1:n]
+        mu = [0.1 * i - 0.4 for i in 1:n]
+        nu, scale = 4.2, 1.3
+        expected = _composed_density_analytic(y, mu, nu, scale).val
+        _HOIST_CALLS[] = 0
+        @test k_shared(y, mu, nu, scale) ≈ expected rtol = 1e-13
+        @test _HOIST_CALLS[] == (n > 0 ? 1 : 0)
+
+        _HOIST_CALLS[] = 0
+        @test k_shared(y, mu, -1.0, scale) == (n == 0 ? 0.0 : -Inf)
+        @test _HOIST_CALLS[] == 0
+        _HOIST_CALLS[] = 0
+        @test k_shared(y, mu, nu, -0.5) == (n == 0 ? 0.0 : -Inf)
+        @test _HOIST_CALLS[] == 0
+
+        nus = [3.0 + 0.25 * i for i in 1:n]
+        expected_row = sum(Float64[
+            let z = (y[i] - mu[i]) / scale
+                log(nus[i] + 1.0) - 0.5 * (nus[i] + 1.0) * log1p(z * z / nus[i]) - log(scale)
+            end for i in 1:n])
+        _HOIST_CALLS[] = 0
+        @test k_per_row(y, mu, nus, scale) ≈ expected_row rtol = 1e-13
+        @test _HOIST_CALLS[] == n
+    end
+
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    k_direct = prepare(_composed_direct_rows)
+    k_generic = prepare(_composed_generic_rows)
+    for n in (0, 6, 17)
+        y = [0.25 * i - 0.8 for i in 1:n]
+        mu = [-0.15 * i + 0.5 for i in 1:n]
+        nu, scale = 3.7, 1.4
+        ref = _composed_density_analytic(y, mu, nu, scale)
+        @test k_direct(y, mu, nu, scale) ≈ ref.val rtol = 1e-13
+        @test k_generic(y, mu, nu, scale) ≈ ref.val rtol = 1e-13
+        opaque = OpaqueProofVector(mu)
+        @test k_generic(y, opaque, nu, scale) ≈ ref.val rtol = 1e-13
+        for (k, mu_arg) in ((k_direct, mu), (k_generic, mu), (k_generic, opaque))
+            @test ad_gradient(prepare_ad(k, backend, y, mu_arg, nu, scale; active = :nu),
+                              y, mu_arg, nu, scale) ≈ ref.dnu atol = 1e-11 rtol = 1e-11
+            @test ad_gradient(prepare_ad(k, backend, y, mu_arg, nu, scale; active = :scale),
+                              y, mu_arg, nu, scale) ≈ ref.ds atol = 1e-11 rtol = 1e-11
+        end
+        @test ad_gradient(prepare_ad(k_direct, backend, y, mu, nu, scale; active = :mu),
+                          y, mu, nu, scale) ≈ ref.dmu atol = 1e-11 rtol = 1e-11
+        @test ad_gradient(prepare_ad(k_generic, backend, y, mu, nu, scale; active = :mu),
+                          y, mu, nu, scale) ≈ ref.dmu atol = 1e-11 rtol = 1e-11
+        if n > 0
+            @test_throws MethodError k_generic(Float32.(y), mu, nu, scale)
+            @test_throws MethodError k_generic(y, mu, Int(4), scale)
+        else
+            @test k_generic(Float32[], mu, nu, scale) == 0.0
+            @test k_generic(y, mu, Int(4), scale) == 0.0
+        end
+    end
+
+    # A multi-step argument chain that can throw or perform a throwing `:local`
+    # conversion stays non-movable, preserving the authored exception order.
+    @test !RK._plate_guards_ordered(cell(_composed_throwing_arg))
+    k_throw = prepare(_composed_throwing_arg)
+    @test occursin("argument first", error_text(() -> k_throw([-1.0], -1.0)))
+    @test_throws DomainError k_throw([1.0], -1.0)
+    @test isempty(k_throw(Float64[], -1.0))
+
+    @test !RK._plate_guards_ordered(cell(_composed_unsafe_local))
+    k_unsafe = prepare(_composed_unsafe_local)
+    @test_throws InexactError k_unsafe([0.5], -1.0)
+    @test_throws DomainError k_unsafe([2.0], -1.0)
+    @test isempty(k_unsafe(Float64[], -1.0))
+end
+
+const _LANE_CALLS = Ref(0)
+_counted_lane_norm(shape::Float64) = (_LANE_CALLS[] += 1; log(shape) + 0.5)
+
+@kernel _lane_counted_callee(eta::Float64, shape::Float64, y::Float64) = begin
+    c::Float64 = _counted_lane_norm(shape)
+    r::Float64 = c - eta
+    return shape * r - y * exp(r)
+end
+@kernel _lane_checked_typed(y::Vector{Float64}, eta::Vector{Float64}, shape::Float64) = begin
+    cells = plate(y, eta, shape) do yi, etai, s
+        (etai > -Inf) & (s > 0.0) ? _lane_counted_callee(etai, s, yi) : -Inf
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel _lane_checked_untyped(y, eta, shape) = begin
+    cells = plate(y, eta, shape) do yi, etai, s
+        (etai > -Inf) & (s > 0.0) ? _lane_counted_callee(etai, s, yi) : -Inf
+    end
+    total = sum(cells)
+    return total
+end
+@kernel _lane_checked_per_row(y::Vector{Float64}, eta::Vector{Float64}, shapes::Vector{Float64}) = begin
+    cells = plate(y, eta, shapes) do yi, etai, s
+        (etai > -Inf) & (s > 0.0) ? _lane_counted_callee(etai, s, yi) : -Inf
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel _lane_throwing_callee(eta::Float64, shape::Float64, y::Float64) = begin
+    c::Float64 = sqrt(shape)
+    return c * eta + y
+end
+@kernel _lane_checked_throwing(y::Vector{Float64}, eta::Vector{Float64}, shape::Float64) = begin
+    cells = plate(y, eta, shape) do yi, etai, s
+        etai > 0.0 ? _lane_throwing_callee(etai, s, yi) : -yi
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel _lane_pure_callee(eta::Float64, shape::Float64, y::Float64) = begin
+    c::Float64 = log(shape) + 0.5
+    r::Float64 = c - eta
+    return shape * r - y * exp(r)
+end
+@kernel _lane_pure_typed(y::Vector{Float64}, eta::Vector{Float64}, shape::Float64) = begin
+    cells = plate(y, eta, shape) do yi, etai, s
+        (etai > 0.0) & (s > 0.0) ? _lane_pure_callee(etai, s, yi) : -yi
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+function _lane_pure_analytic(y, eta, shape)
+    val = 0.0
+    deta = zeros(Float64, length(eta))
+    dshape = 0.0
+    for i in eachindex(y, eta)
+        if eta[i] > 0.0 && shape > 0.0
+            r = log(shape) + 0.5 - eta[i]
+            er = exp(r)
+            val += shape * r - y[i] * er
+            deta[i] = -shape + y[i] * er
+            dshape += r + 1.0 - y[i] * er / shape
+        else
+            val += -y[i]
+        end
+    end
+    (; val, deta, dshape)
+end
+
+@testset "lane branch arms with proven checks hoist shared work on first visit" begin
+    k_typed = prepare(_lane_checked_typed)
+    k_per_row = prepare(_lane_checked_per_row)
+    k_untyped = prepare(_lane_checked_untyped)
+    k_throwing = prepare(_lane_checked_throwing)
+
+    for n in (0, 5, 17)
+        y = [0.4 + 0.2 * i for i in 1:n]
+        eta = [0.1 * i - 0.3 for i in 1:n]
+        shape = 2.5
+        expected = sum(Float64[
+            let r = log(shape) + 0.5 - eta[i]
+                shape * r - y[i] * exp(r)
+            end for i in 1:n])
+        _LANE_CALLS[] = 0
+        @test k_typed(y, eta, shape) ≈ expected rtol = 1e-13
+        @test _LANE_CALLS[] == (n > 0 ? 1 : 0)
+
+        # Invalid shared parameter skips the arm entirely.
+        _LANE_CALLS[] = 0
+        @test k_typed(y, eta, -1.0) == (n == 0 ? 0.0 : -Inf)
+        @test _LANE_CALLS[] == 0
+
+        # All-invalid per-row predicate skips the arm; mixed takes it once.
+        _LANE_CALLS[] = 0
+        @test k_typed(y, fill(-Inf, n), shape) == (n == 0 ? 0.0 : -Inf)
+        @test _LANE_CALLS[] == 0
+        if n > 0
+            mixed_eta = [isodd(i) ? -Inf : eta[i] for i in 1:n]
+            _LANE_CALLS[] = 0
+            @test k_typed(y, mixed_eta, shape) == -Inf
+            @test _LANE_CALLS[] == (n >= 2 ? 1 : 0)
+        end
+
+        # Per-row shape keeps per-row evaluation.
+        shapes = [1.5 + 0.1 * i for i in 1:n]
+        expected_row = sum(Float64[
+            let r = log(shapes[i]) + 0.5 - eta[i]
+                shapes[i] * r - y[i] * exp(r)
+            end for i in 1:n])
+        _LANE_CALLS[] = 0
+        @test k_per_row(y, eta, shapes) ≈ expected_row rtol = 1e-13
+        @test _LANE_CALLS[] == n
+    end
+
+    # Untyped inputs keep the arm's check: a wrong type fails only when taken.
+    @test k_untyped([1.0, 2.0], [-Inf, -Inf], Int(2)) == -Inf
+    @test k_untyped(Float64[], Float64[], Int(2)) == 0.0
+    @test_throws MethodError k_untyped([1.0, 2.0], [0.1, 0.2], Int(2))
+
+    # A throwing shared expression inside a lane arm throws only when taken.
+    @test k_throwing([1.0, 2.0], [-0.5, -0.2], -1.0) == -3.0
+    @test k_throwing(Float64[], Float64[], -1.0) == 0.0
+    @test_throws DomainError k_throwing([1.0, 2.0], [-0.5, 0.2], -1.0)
+
+    # First-visit hoisting preserves exact primal and Enzyme Reverse gradients
+    # across all-taken, mixed, all-skipped, and empty domains.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    k_pure = prepare(_lane_pure_typed)
+    @test !occursin("_AuthoredCallCheck", string(code_expr(k_pure)))
+    for n in (0, 6, 17)
+        y = [0.5 + 0.15 * i for i in 1:n]
+        all_pos = [0.2 + 0.05 * i for i in 1:n]
+        mixed = [isodd(i) ? -0.3 : 0.2 + 0.05 * i for i in 1:n]
+        all_neg = [-0.2 - 0.05 * i for i in 1:n]
+        for (eta, shape) in ((all_pos, 2.3), (mixed, 2.3), (all_neg, 2.3), (all_pos, -1.0))
+            ref = _lane_pure_analytic(y, eta, shape)
+            @test k_pure(y, eta, shape) ≈ ref.val rtol = 1e-13
+            @test ad_gradient(prepare_ad(k_pure, backend, y, eta, shape; active = :shape),
+                              y, eta, shape) ≈ ref.dshape atol = 1e-11 rtol = 1e-11
+            @test ad_gradient(prepare_ad(k_pure, backend, y, eta, shape; active = :eta),
+                              y, eta, shape) ≈ ref.deta atol = 1e-11 rtol = 1e-11
+        end
+    end
+end
 end
