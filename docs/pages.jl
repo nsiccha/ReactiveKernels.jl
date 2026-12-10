@@ -33,6 +33,7 @@ const SITE_PAGES = [
         "JAX helpers and submodels" => "jax-helpers.md",
         "JAX host preparation" => "jax-host.md",
         "JAX translations" => "jax-translations.md",
+        "Base operations in helpers" => "base-operations.md",
         "JAX runtime and derivatives" => "jax-runtime.md",
         "JAX plate layouts" => "jax-plate-layouts.md",
         "JAX compiler options" => "jax-compiler-options.md",

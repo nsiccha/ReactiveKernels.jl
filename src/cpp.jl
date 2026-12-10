@@ -303,9 +303,13 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
                 ctx.features, ctx.helpers, unbound, ctx.ownership, pending)
 end
 # `completed(child)` runs where the body completes, before it returns its value
-# (`_cpp_body!`).
+# (`_cpp_body!`). A body that returns `nothing` runs for its effects: its call
+# is a statement here, and its value the `nothing` that holds no C++ storage
+# (`_cpp_is_nothing`), unless the body is `lazy`, an arm a conditional runs
+# only on its path, which keeps its call as the value's code.
 function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
-                     captures = ctx.captures, arguments = Symbol[], completed = nothing)
+                     captures = ctx.captures, arguments = Symbol[], completed = nothing,
+                     lazy = false)
     if locals !== nothing && completed === nothing && _cpp_is_portable(ctx)
         called = _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         called === nothing || return called
@@ -353,6 +357,9 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     if isempty(types) && (_cpp_is_bottom(value) || any(_cpp_is_bottom, child.returns))
         return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     end
+    # A body that returns `nothing` (a helper that only checks its arguments).
+    isempty(types) && _cpp_returns_nothing(value) &&
+        return _cpp_effects!(ctx, _CppValue(_cpp_wrap(ctx, child.lines, Nothing), Nothing); lazy)
     isempty(types) && _cpp_error(ctx, "source body returns no numerical value")
     T = first(types)
     all(==(T), types) || _cpp_error(ctx, "source body returns incompatible types ", types)
@@ -363,6 +370,16 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.fresh &&
         push!(ctx.ownership.fresh, code)
     _CppValue(code, T, owned)
+end
+
+_cpp_returns_nothing(value) = value isa _CppValue && value.T === Nothing
+# A `nothing` value whose code has effects (a call, a conditional of calls),
+# as a statement, then the `nothing` that holds no storage; or, when `lazy`,
+# the value itself, which its conditional runs on its path.
+function _cpp_effects!(ctx, value; lazy = false)
+    (lazy || isempty(value.code)) && return value
+    _cpp_line!(ctx, value.code * ";")
+    _CppValue("", Nothing)
 end
 
 # A called source body (a source record's generated body, a recipe source or a
@@ -425,6 +442,8 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     types = Any[v.T for v in sub.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
+        _cpp_returns_nothing(value) && !_cpp_is_bottom(value) && !any(_cpp_is_bottom, sub.returns) &&
+            return _cpp_define_function!(ctx, name, Nothing, true, params, sub.lines)
         _cpp_is_bottom(value) || any(_cpp_is_bottom, sub.returns) ||
             _cpp_error(ctx, "source body returns no numerical value")
         return _cpp_define_function!(ctx, name, Union{}, true, params, sub.lines)
@@ -515,6 +534,8 @@ function _cpp_called(ctx, called, parameters)
         _cpp_line!(child, called.T === Union{} ? code * ";" : "return " * code * ";")
         code = _cpp_wrap(ctx, child.lines, called.T; owned = called.owned)
     end
+    # A function returning `nothing` runs for its effects (`_cpp_lambda`).
+    called.T === Nothing && return _cpp_effects!(ctx, _CppValue(code, Nothing))
     called.fresh && push!(ctx.ownership.fresh, code)
     _CppValue(code, called.T, called.owned)
 end
@@ -1262,6 +1283,9 @@ function _cpp_statement!(ctx, ex)
             return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
         elseif ex.head === :block
             return _cpp_body!(ctx, ex)
+        elseif _cpp_is_broadcast_assignment(ex)
+            value = _cpp_broadcast_assign!(ctx, ex)
+            return _cpp_is_bottom(value) ? value : nothing
         elseif ex.head === :local
             for declaration in ex.args
                 _cpp_local_declaration!(ctx, declaration)
@@ -1311,6 +1335,8 @@ function _cpp_statement!(ctx, ex)
             _cpp_merge_owned!(ctx, paths)
             return bottom ? _CppValue("", Union{}) : nothing
         elseif ex.head === :for
+            nest = _nested_loop_iterations(ex)
+            nest === ex || return _cpp_statement!(ctx, nest)
             iterator = ex.args[1]
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
@@ -1360,7 +1386,7 @@ function _cpp_statement!(ctx, ex)
             isempty(declarations.declarations) || _cpp_error(ctx,
                 "local declarations in a while condition are not translated yet")
             condition, child = _cpp_loop!(ctx, ex) do
-                local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]))
+                local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]; lazy = true))
                 local child = _cpp_subcontext(ctx)
                 _cpp_shadow_locals!(child, ex.args[2])
                 _cpp_body!(child, ex.args[2])
@@ -1459,6 +1485,12 @@ function _cpp_expr(ctx, ex)
             push!(kw, key => value)
         end
         start = length(ctx.lines)
+        result = _cpp_dims_reduction(ctx, f, args, kw)
+        if result !== nothing
+            # `dims` is read while translating, so its local may stay unread.
+            _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
+            return result
+        end
         result = _cpp_source_call(ctx, f, args, kw)
         _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
         result === nothing || return result
@@ -1505,7 +1537,8 @@ function _cpp_expr(ctx, ex)
             mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, ex.args[2]; result = true)
             _cpp_settle_owned!(ctx, mark)
-            return _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
+            value = _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
+            return value.T === Nothing ? _cpp_effects!(ctx, value) : value
         end
         return _cpp_lambda(ctx, ex)
     elseif ex.head in (:if, :elseif)
@@ -1520,10 +1553,12 @@ function _cpp_expr(ctx, ex)
             _cpp_branch_epilogue!(child, slots)
             push!(completing, child.locals)
         end
-        left = _cpp_lambda(ctx, ex.args[2]; completed)
-        right = _cpp_lambda(ctx, ex.args[3]; completed)
+        left = _cpp_lambda(ctx, ex.args[2]; completed, lazy = true)
+        right = _cpp_lambda(ctx, ex.args[3]; completed, lazy = true)
         _cpp_branch_close!(ctx, slots, completing)
-        return _cpp_conditional(ctx, condition, left, right)
+        value = _cpp_conditional(ctx, condition, left, right)
+        # Arms that return `nothing` run for their effects (`_cpp_lambda`).
+        return value.T === Nothing ? _cpp_effects!(ctx, value) : value
     elseif ex.head in (:&&, :||)
         left = _cpp_expr(ctx, ex.args[1])
         decided = _cpp_static_condition(left)
@@ -1539,7 +1574,7 @@ function _cpp_expr(ctx, ex)
         left = _cpp_boolean(ctx, left)
         # The right operand runs on one path only, so its locals stay unassigned on the other.
         _cpp_branch_unbound!(ctx, ex.args[2])
-        right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]))
+        right = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[2]; lazy = true))
         return _CppValue("(" * left * " " * string(ex.head) * " " * right * ")", Bool)
     elseif ex.head === :ref
         head = _cpp_expr(ctx, ex.args[1])
@@ -1640,6 +1675,12 @@ function _cpp_expr(ctx, ex)
     elseif ex.head === :macrocall
         name = ex.args[1]
         name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
+    elseif ex.head === :curly
+        return _cpp_curly(ctx, ex)
+    elseif ex.head === :string
+        return _cpp_interpolation(ctx, ex)
+    elseif _cpp_is_broadcast_assignment(ex)
+        return _cpp_broadcast_assign!(ctx, ex)
     end
     _cpp_error(ctx, "source construct `", ex.head, "` is not translated yet: ", ex)
 end
@@ -3231,6 +3272,7 @@ include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
+include("cpp_base_operations.jl")
 include("cpp_linalg.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")

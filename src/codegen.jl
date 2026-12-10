@@ -10220,6 +10220,45 @@ function _single_loop_iterations(ex::Expr)
     args === ex.args ? ex : Expr(ex.head, args...)
 end
 
+# `for j in a, i in b; body; end`, a loop over several iterations, is Julia's
+# loop nest: `i` runs fastest, `b` is evaluated anew for each `j` (it may read
+# `j`), and `continue` goes to the next `i`. That is the nest of one-iteration
+# loops the emitters translate, except that `break` leaves the whole nest: a
+# `break` of the nest's own body (not of a loop, function or comprehension in
+# it) sets a flag, local to the nest, that each enclosing level tests after its
+# inner loop. The rewrite of one `for` expression, or `ex` itself when it is
+# not such a loop.
+const _NEST_BREAK = Symbol("rk#nest_break")
+function _nested_loop_iterations(ex)
+    Meta.isexpr(ex, :for, 2) && Meta.isexpr(ex.args[1], :block) || return ex
+    iterations = Any[a for a in ex.args[1].args if !(a isa LineNumberNode)]
+    length(iterations) >= 2 && all(a -> Meta.isexpr(a, :(=), 2), iterations) || return ex
+    body = _nest_breaks(ex.args[2])
+    breaks = body !== ex.args[2]
+    nest = Expr(:for, iterations[end], body)
+    for iteration in reverse(iterations[1:end-1])
+        # Each enclosing level leaves after an inner loop a `break` left.
+        nest = Expr(:for, iteration, breaks ? Expr(:block, nest, Expr(:if, _NEST_BREAK, Expr(:break))) : nest)
+    end
+    breaks ? Expr(:block, Expr(:local, Expr(:(=), _NEST_BREAK, false)), nest) : nest
+end
+# `body` with each `break` that leaves the loop it is written in replaced by
+# setting `_NEST_BREAK` first, or `body` itself when it has none.
+function _nest_breaks(ex)
+    ex isa Expr || return ex
+    ex.head === :break && return Expr(:block, Expr(:(=), _NEST_BREAK, true), Expr(:break))
+    ex.head in (:for, :while, :function, :(->), :quote, :inert, :generator, :comprehension,
+                :typed_comprehension) && return ex
+    args = ex.args
+    for (k, arg) in enumerate(ex.args)
+        new = _nest_breaks(arg)
+        new === arg && continue
+        args === ex.args && (args = copy(ex.args))
+        args[k] = new
+    end
+    args === ex.args ? ex : Expr(ex.head, args...)
+end
+
 # Lowering mints its scratch locals with `gensym` (plate axes and indices, scan
 # carries, the renamed locals of a spliced embedded kernel), and `gensym` draws
 # on a process-global counter: two lowerings of one unchanged plan differ in

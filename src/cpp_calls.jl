@@ -554,6 +554,8 @@ end
 
 # The translation of one of these calls, or `nothing` for any other call.
 function _cpp_library_call(ctx, f, args)
+    base = _cpp_base_call(ctx, f, args)
+    base === nothing || return base
     complex = _cpp_complex_call(ctx, f, args)
     complex === nothing || return complex
     linalg = _cpp_linalg_call(ctx, f, args)

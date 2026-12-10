@@ -1,0 +1,625 @@
+# Base operations a helper writes in plain Julia (snag `cpp-source-jax-s-3b9a0201`,
+# from BayesianRegressionModels' HSGP helpers). Each is translated as Julia
+# computes it: the reductions and constructions below as recorded Julia source
+# the emitter lowers like any helper, so their loops, checks and element order
+# are the ones written here; the scalar operations as the C++ standard
+# library's, with Julia's semantics where the two differ.
+
+# `maximum(f, x)` and `minimum(f, x)` (`maximum(x)`: `f` is `identity`) of a
+# vector, a matrix or a range: `f` of every entry in order, combined by `max`
+# or `min`, which propagate a NaN and order -0.0 below 0.0 as Julia's do. An
+# empty collection has no extremum: Julia's error, before any `f` (a
+# MethodError whose message is this one, here an error of status 10);
+# except that Julia's `maximum(abs, x)` and `maximum(abs2, x)` of no entries
+# is `f` of zero (`Base.mapreduce_empty`), which `_cpp_maximum_or_zero` keeps.
+const _CPP_EMPTY_REDUCTION =
+    "reducing over an empty collection is not allowed; consider supplying `init` to the reducer"
+@_record_source function _cpp_maximum_of(f, x)
+    n = length(x)
+    n > 0 || error(_CPP_EMPTY_REDUCTION)
+    m = f(x[1])
+    for i in 2:n
+        m = max(m, f(x[i]))
+    end
+    return m
+end
+@_record_source function _cpp_maximum_or_zero(f, x)
+    n = length(x)
+    m = f(zero(eltype(x)))
+    if n > 0
+        m = f(x[1])
+        for i in 2:n
+            m = max(m, f(x[i]))
+        end
+    end
+    return m
+end
+@_record_source function _cpp_minimum_of(f, x)
+    n = length(x)
+    n > 0 || error(_CPP_EMPTY_REDUCTION)
+    m = f(x[1])
+    for i in 2:n
+        m = min(m, f(x[i]))
+    end
+    return m
+end
+# `all(f, x)` and `any(f, x)`: `f` of each entry in order until one decides the
+# value, as Julia's short circuit; `true` and `false` for no entries. `f` must
+# return a Bool, as Julia requires.
+@_record_source function _cpp_all_of(f, x)
+    n = length(x)
+    i = 1
+    result = true
+    while result && i <= n
+        if !f(x[i])
+            result = false
+        end
+        i += 1
+    end
+    return result
+end
+@_record_source function _cpp_any_of(f, x)
+    n = length(x)
+    i = 1
+    result = false
+    while !result && i <= n
+        if f(x[i])
+            result = true
+        end
+        i += 1
+    end
+    return result
+end
+# `sum(f, x)` and `prod(f, x)` are the sum and product of `f.(x)`, which Julia
+# computes for every entry before it reduces. Over no entries Julia's value is
+# `f` of the operation's identity for `identity`, `abs` and `abs2`
+# (`Base.mapreduce_empty`), as `sum` and `prod` of no values give it, and an
+# error otherwise (the MethodError of an empty `maximum`).
+@_record_source _cpp_sum_of(f, x) = sum(f.(x))
+@_record_source _cpp_prod_of(f, x) = prod(f.(x))
+@_record_source function _cpp_sum_of_nonempty(f, x)
+    length(x) > 0 || error(_CPP_EMPTY_REDUCTION)
+    return sum(f.(x))
+end
+@_record_source function _cpp_prod_of_nonempty(f, x)
+    length(x) > 0 || error(_CPP_EMPTY_REDUCTION)
+    return prod(f.(x))
+end
+# `collect(x)` of a vector or a range: a fresh vector of its entries.
+@_record_source _cpp_collect(x) = [x[i] for i in 1:length(x)]
+# `repeat(x, m)` of a vector or a range: `m` copies of its entries, one after
+# another, in a fresh vector; a negative count is Julia's ArgumentError.
+@_record_source function _cpp_repeat(x, m)
+    m >= 0 || throw(ArgumentError("no outer repetition count may be negative; got ($m,)"))
+    n = length(x)
+    return [x[(k - 1) % n + 1] for k in 1:(n * m)]
+end
+# `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix: a matrix with one row
+# (`d == 1`) or one column (`d == 2`), each entry its column's or row's
+# entries combined in index order from the operation's identity, as Julia's
+# reduction over a dimension computes it. `R` is Julia's result element type.
+@_record_source function _cpp_sum_columns(A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = zeros(R, 1, cols)
+    for j in 1:cols
+        s = zero(R)
+        for i in 1:rows
+            s += A[i, j]
+        end
+        out[1, j] = s
+    end
+    return out
+end
+@_record_source function _cpp_sum_rows(A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = zeros(R, rows, 1)
+    for j in 1:cols
+        for i in 1:rows
+            out[i, 1] = out[i, 1] + A[i, j]
+        end
+    end
+    return out
+end
+@_record_source function _cpp_prod_columns(A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = ones(R, 1, cols)
+    for j in 1:cols
+        s = one(R)
+        for i in 1:rows
+            s *= A[i, j]
+        end
+        out[1, j] = s
+    end
+    return out
+end
+@_record_source function _cpp_prod_rows(A, R)
+    rows = size(A, 1)
+    cols = size(A, 2)
+    out = ones(R, rows, 1)
+    for j in 1:cols
+        for i in 1:rows
+            out[i, 1] = out[i, 1] * A[i, j]
+        end
+    end
+    return out
+end
+
+# The translation of one of these Base calls, or `nothing` for any other.
+function _cpp_base_call(ctx, f, args)
+    # `!p` of a function known while translating is Julia's `(!) ∘ p`, a
+    # function known too (`all(!isinf, x)`); a composed function calls its
+    # inner function, then its outer one.
+    f === (!) && length(args) == 1 && args[1] isa Function && return !args[1]
+    f isa ComposedFunction && return _cpp_call(ctx, f.outer, Any[_cpp_call(ctx, f.inner, args)])
+    if f in (maximum, minimum) && length(args) in (1, 2)
+        g, x = length(args) == 1 ? (identity, args[1]) : (args[1], args[2])
+        _cpp_reduced_collection(ctx, f, x) || return nothing
+        helper = f === minimum ? _cpp_minimum_of : g in (abs, abs2) ? _cpp_maximum_or_zero : _cpp_maximum_of
+        return _cpp_call(ctx, helper, Any[g, x])
+    elseif f in (all, any, sum, prod) && length(args) == 2
+        _cpp_reduced_collection(ctx, f, args[2]) || return nothing
+        args[1] isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+        total = args[1] in (identity, abs, abs2)
+        helper = f === all ? _cpp_all_of : f === any ? _cpp_any_of :
+                 f === sum ? (total ? _cpp_sum_of : _cpp_sum_of_nonempty) :
+                             (total ? _cpp_prod_of : _cpp_prod_of_nonempty)
+        return _cpp_call(ctx, helper, Any[args[1], args[2]])
+    elseif f === collect && length(args) == 1
+        x = _cpp_value(ctx, only(args))
+        x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
+            " is not translated yet; of a vector or a unit range it is")
+        return _cpp_call(ctx, _cpp_collect, Any[x])
+    elseif f === repeat && length(args) == 2
+        x, m = _cpp_value.(Ref(ctx), args)
+        x.T <: AbstractVector && m.T <: Integer || _cpp_error(ctx, "`repeat` of a ", x.T, " and a ", m.T,
+            " is not translated yet; `repeat(x, m)` of a vector or a unit range and an integer count is")
+        return _cpp_call(ctx, _cpp_repeat, Any[x, m])
+    elseif f === eps
+        return _cpp_eps(ctx, args)
+    elseif f === floatmin && length(args) == 1
+        # The least normal float of the operand's type, as `floatmax` is its greatest.
+        T = args[1] isa Type ? args[1] : _cpp_value(ctx, args[1]).T
+        T in (Float32, Float64) || _cpp_error(ctx, "floatmin of ", T, " is not translated yet")
+        return _cpp_literal(ctx, floatmin(T))
+    elseif f === signbit && length(args) == 1
+        x = _cpp_value(ctx, only(args))
+        x.T <: AbstractFloat && x.T in _CPP_SCALAR_TYPES && return _CppValue("std::signbit($(x.code))", Bool)
+        x.T <: Signed && x.T in _CPP_SCALAR_TYPES && return _CppValue("($(x.code) < 0)", Bool)
+        x.T <: Union{Unsigned,Bool} && x.T in _CPP_SCALAR_TYPES && return _cpp_static_value(ctx, x, false)
+        _cpp_error(ctx, "signbit of a ", x.T, " is not translated yet")
+    elseif f === abs2 && length(args) == 1 && args[1] isa _CppValue && args[1].T in _CPP_SCALAR_TYPES
+        # Julia's `abs2` of a real number is `x * x`, with `*`'s promotion and wrapping.
+        x = only(args)
+        if !_cpp_is_local_name(ctx, x.code) && x.literal === nothing
+            name = _cpp_name!(ctx, :abs2_operand)
+            _cpp_line!(ctx, "const auto $name = $(x.code);")
+            x = _CppValue(name, x.T)
+        end
+        return _cpp_call(ctx, *, Any[x, x])
+    elseif f === copysign && length(args) == 2
+        return _cpp_copysign(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === isequal && length(args) == 2
+        return _cpp_isequal(ctx, args...)
+    elseif (f === (===) || f === (!==)) && length(args) == 2
+        same = _cpp_egal(ctx, args...)
+        f === (===) && return same
+        decided = _cpp_static_condition(same)
+        return decided === nothing ? _CppValue("(!" * same.code * ")", Bool) : _cpp_static_bool(!decided)
+    elseif f isa Type && f <: Array && !isempty(args) && args[1] isa UndefInitializer
+        return _cpp_undef_array(ctx, f, args[2:end])
+    end
+    nothing
+end
+
+# Whether `x` is a collection these reductions translate: a numerical vector,
+# matrix or unit range. A tuple keeps its own translations.
+function _cpp_reduced_collection(ctx, f, x)
+    x isa _CppValue || return false
+    x.T <: Union{Tuple,NamedTuple} && return false
+    x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES && return true
+    _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
+               "matrix or unit range it is")
+end
+
+# A value known while translating whose operand is still evaluated, as Julia
+# evaluates it, for any effect or error it has.
+function _cpp_static_value(ctx, x, value::Bool)
+    isempty(x.code) || _cpp_is_local_name(ctx, x.code) || x.literal !== nothing ||
+        _cpp_line!(ctx, "static_cast<void>($(x.code));")
+    _cpp_static_bool(value)
+end
+
+# `eps(T)` and `eps()` (Float64's) are constants of the type; `eps(x)` of a
+# float is the spacing of floats at `x`, as Julia's: `eps(T)` scaled by `x`'s
+# binary exponent for a normal `x`, the least subnormal below `floatmin`, and
+# NaN for an infinite or NaN `x`.
+function _cpp_eps(ctx, args)
+    isempty(args) && return _cpp_literal(ctx, eps(Float64))
+    length(args) == 1 || _cpp_error(ctx, "eps takes a type or a float")
+    a = only(args)
+    if a isa Type
+        a in (Float32, Float64) || _cpp_error(ctx, "eps of ", a, " is not translated yet")
+        return _cpp_literal(ctx, eps(a))
+    end
+    x = _cpp_value(ctx, a)
+    x.T in (Float32, Float64) || _cpp_error(ctx, "eps of a ", x.T, " is not translated yet")
+    name = _cpp_name!(ctx, :eps_operand)
+    _cpp_line!(ctx, "const auto $name = $(x.code);")
+    T = _cpp_type(x.T)
+    small, spacing, least, nan = (_cpp_literal(ctx, v).code for v in
+        (floatmin(x.T), eps(x.T), nextfloat(zero(x.T)), x.T(NaN)))
+    code = "(std::isfinite($name) ? (std::fabs($name) >= $small ? " *
+           "static_cast<$T>(std::ldexp($spacing, std::ilogb($name))) : $least) : $nan)"
+    _CppValue(code, x.T)
+end
+
+# `copysign(x, y)`: `x` with the sign of `y`. A float `x` takes the sign bit of
+# `y` converted to its type, which a conversion keeps; a signed integer `x` is
+# negated, wrapping as Julia's, when its sign differs from `y`'s.
+function _cpp_copysign(ctx, x, y)
+    (x.T in _CPP_SCALAR_TYPES && y.T in _CPP_SCALAR_TYPES && x.T !== Bool && y.T !== Bool) ||
+        _cpp_error(ctx, "copysign of a ", x.T, " and a ", y.T, " is not translated yet")
+    if x.T <: AbstractFloat
+        y = y.T === x.T ? y : _cpp_call(ctx, x.T, Any[y])
+        return _CppValue("std::copysign($(x.code), $(y.code))", x.T)
+    end
+    x.T <: Signed || _cpp_error(ctx, "copysign of an unsigned ", x.T, " is not translated yet")
+    a, b = _cpp_name!(ctx, :copysign_value), _cpp_name!(ctx, :copysign_sign)
+    _cpp_line!(ctx, "const auto $a = $(x.code);")
+    _cpp_line!(ctx, "const auto $b = $(y.code);")
+    sx = _cpp_call(ctx, signbit, Any[_CppValue(a, x.T)])
+    sy = _cpp_call(ctx, signbit, Any[_CppValue(b, y.T)])
+    T = _cpp_type(x.T)
+    _CppValue("($(sx.code) != $(sy.code) ? rk_cpp::subtract<$T>(0, $a) : $a)", x.T)
+end
+
+# `isequal(a, b)` of numbers, as Julia's: with a float operand, both NaN, or
+# equal (`==`, which compares an integer and a float exactly) with one sign
+# bit, so `isequal(0.0, -0.0)` is false; of integers and Booleans, `==`.
+function _cpp_isequal(ctx, a, b)
+    a, b = _cpp_value(ctx, a), _cpp_value(ctx, b)
+    (a.T in _CPP_SCALAR_TYPES && b.T in _CPP_SCALAR_TYPES) ||
+        _cpp_error(ctx, "isequal of a ", a.T, " and a ", b.T, " is not translated yet; of numbers it is")
+    a.T <: AbstractFloat || b.T <: AbstractFloat || return _cpp_call(ctx, ==, Any[a, b])
+    x, y = _cpp_name!(ctx, :isequal_left), _cpp_name!(ctx, :isequal_right)
+    _cpp_line!(ctx, "const auto $x = $(a.code);")
+    _cpp_line!(ctx, "const auto $y = $(b.code);")
+    a, b = _CppValue(x, a.T), _CppValue(y, b.T)
+    nan(v) = v.T <: AbstractFloat ? "std::isnan($(v.code))" : "false"
+    equal = _cpp_value(ctx, _cpp_call(ctx, ==, Any[a, b]))
+    sa, sb = (_cpp_value(ctx, _cpp_call(ctx, signbit, Any[v])) for v in (a, b))
+    _CppValue("(($(nan(a)) && $(nan(b))) || ($(sa.code) == $(sb.code) && $(equal.code)))", Bool)
+end
+
+# `a === b`. Values of two types (Julia's concrete types) are never `===`, and
+# `nothing === nothing`: both known while translating, as a type test is. Two
+# numbers of one type are `===` when their bits are equal (a float's NaN
+# payloads and signed zeros included).
+function _cpp_egal(ctx, a, b)
+    S = a isa _CppValue ? a.T : Core.Typeof(a)
+    T = b isa _CppValue ? b.T : Core.Typeof(b)
+    a isa _CppValue && b isa _CppValue || return _cpp_static_bool(a === b)
+    isconcretetype(S) && isconcretetype(T) || _cpp_error(ctx, "`===` of a ", S, " and a ", T,
+        " is not translated yet")
+    if S !== T
+        _cpp_static_value(ctx, a, false)
+        return _cpp_static_value(ctx, b, false)
+    end
+    S === Nothing && return _cpp_static_bool(true)
+    S in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`===` of two ", S,
+        " values compares their identity, which is not translated yet; of numbers it is")
+    get!(ctx.helpers.cache, :egal_runtime) do
+        push!(ctx.helpers.definitions, _cpp_egal_runtime())
+        true
+    end
+    _CppValue("rk_cpp::egal($(a.code), $(b.code))", Bool)
+end
+_cpp_egal_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_EGAL_HPP
+#define REACTIVEKERNELS_CPP_EGAL_HPP
+#include <cstring>
+namespace rk_cpp {
+// Julia's `===` of two numbers of one type: equal bits.
+template<class T> bool egal(T a, T b) {
+  if constexpr (std::is_floating_point<T>::value) return std::memcmp(&a, &b, sizeof(T)) == 0;
+  else return a == b;
+}
+}
+#endif
+"""
+
+# `Array{T,N}(undef, dims...)` (`Vector{T}(undef, n)`, `Matrix{T}(undef, m, n)`)
+# of numbers: fresh storage of those extents. Julia leaves its entries
+# undefined, so any values are Julia's; these are zeros.
+function _cpp_undef_array(ctx, A, dims)
+    E = eltype(A)
+    E isa Type && E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", A, "(undef, ...)` is not translated yet; ",
+        "a vector or matrix of numbers is")
+    rank = length(dims) == 1 && dims[1] isa _CppValue && dims[1].T <: Tuple ? fieldcount(dims[1].T) : length(dims)
+    A isa DataType && ndims(A) != rank && _cpp_error(ctx, "`", A, "(undef, ...)` takes ", ndims(A),
+        " extents, got ", rank)
+    rank in (1, 2) || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
+    _cpp_call(ctx, zeros, Any[E, dims...])
+end
+
+# `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix, for a dimension `d`
+# written as an integer: the translation, or `nothing` for any other keyword
+# call.
+function _cpp_dims_reduction(ctx, f, args, kw)
+    f in (sum, prod) && length(args) == 1 && length(kw) == 1 && first(only(kw)) === :dims || return nothing
+    A = only(args)
+    # Any other operand keeps the keyword call's own translation or refusal.
+    A isa _CppValue && A.T <: AbstractMatrix && !_cpp_is_wrapper(A.T) && eltype(A.T) in _CPP_SCALAR_TYPES ||
+        return nothing
+    d = last(only(kw))
+    d isa _CppValue && d.literal isa Integer && d.literal in (1, 2) || _cpp_error(ctx, "`", f,
+        "(A; dims)` is translated for `dims` written as 1 or 2")
+    E = eltype(A.T)
+    R = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, E, E)
+    R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(A; dims)` of a ", A.T, " is not translated yet")
+    helper = f === sum ? (d.literal == 1 ? _cpp_sum_columns : _cpp_sum_rows) :
+                         (d.literal == 1 ? _cpp_prod_columns : _cpp_prod_rows)
+    _cpp_call(ctx, helper, Any[A, R])
+end
+
+# `T{P, ...}`, a type applied to parameters known while translating
+# (`Tuple{Real,Real}` in a type test, `Matrix{Float64}` constructing an array).
+function _cpp_curly(ctx, ex)
+    parts = Any[]
+    for x in ex.args
+        value = x isa Integer ? x : _cpp_expr(ctx, x)
+        value isa _CppValue && _cpp_error(ctx, "the type `", ex, "` has a parameter that is a runtime value; ",
+            "a type of types and integers known while translating is translated")
+        push!(parts, value)
+    end
+    try
+        Core.apply_type(parts...)
+    catch err
+        err isa Union{TypeError,ErrorException,MethodError} || rethrow()
+        _cpp_error(ctx, "the type `", ex, "` is not a type: ", sprint(showerror, err))
+    end
+end
+
+# The dotted assignments `A .= x` and `A .op= x`.
+_cpp_is_broadcast_assignment(ex) = ex isa Expr && length(ex.args) == 2 &&
+    startswith(String(ex.head), ".") && _kernel_assignment_head(ex.head)
+
+# `A .= x`, Julia's `broadcast!` into the array `A`, and `A .op= x`, which is
+# `A .= A .op x`. Its value is `A`. The destination is a local or a fresh array
+# the call owns (an input is read-only, as for an indexed write). Each operand
+# must have the destination's extent or extent 1, which is checked before any
+# entry is computed (status 1, Julia's DimensionMismatch). Julia computes a
+# right-hand side that reads arrays as if from copies of them, so a
+# right-hand side reading the destination itself reads its old entries: here
+# it is computed into fresh storage first, then stored. A right-hand side of
+# numbers alone is computed for each entry, as Julia's is.
+function _cpp_broadcast_assign!(ctx, ex)
+    head = String(ex.head)
+    lhs, rhs = ex.args
+    if head != ".="
+        Meta.isexpr(lhs, :ref) && _cpp_error(ctx, "`", ex, "` is not translated yet; ",
+            "`A ", head, " x` of a local array `A` is")
+        rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs)
+    end
+    Meta.isexpr(lhs, :ref) && _cpp_error(ctx, "`", ex, "`, a broadcast into indexed entries, ",
+        "is not translated yet; into a local or a fresh array it is")
+    destination = _cpp_value(ctx, _cpp_expr(ctx, lhs))
+    _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
+    destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
+        _cpp_error(ctx, "`.=` into a ", destination.T, " is not translated yet; into a vector or matrix it is")
+    destination.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+    _cpp_wrapper_write!(ctx, destination)
+    if !_cpp_is_local_name(ctx, destination.code)
+        name = _cpp_name!(ctx, :broadcast_destination)
+        _cpp_line!(ctx, "auto $name = $(destination.code);")
+        destination = _CppValue(name, destination.T, true)
+    end
+    source = _cpp_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
+    source isa _CppBroadcastScalar && _cpp_error(ctx, "`.=` of a `Ref` is not translated yet")
+    # Julia computes the operands of the dotted calls (`A[1]` in `A .= A[1] .* 2`)
+    # once, in order, before it stores any entry.
+    source isa _CppBroadcast && (source = _cpp_hoist_operands(ctx, source))
+    if !(source isa _CppBroadcast)
+        source = _cpp_value(ctx, source)
+        _cpp_is_bottom(source) && return _cpp_bottom!(ctx, source)
+        # A right-hand side that is not a dotted call is one value, computed once.
+        name = _cpp_name!(ctx, :broadcast_operand)
+        _cpp_line!(ctx, (source.T <: AbstractArray ? "auto&& " : "const auto ") * "$name = $(source.code);")
+        source = _CppValue(name, source.T, source.owned)
+    end
+    E = eltype(destination.T)
+    matrix = destination.T <: AbstractMatrix
+    matrix && push!(ctx.features, :matrix)
+    n, i = _cpp_name!(ctx, :destination_length), _cpp_name!(ctx, :destination_index)
+    _cpp_line!(ctx, "const int64_t $n = rk_cpp::length($(destination.code));")
+    arrays = _CppValue[]
+    source isa _CppBroadcast && _cpp_broadcast_arrays!(ctx, arrays, source)
+    source isa _CppValue && source.T <: AbstractArray && push!(arrays, source)
+    if isempty(arrays)
+        # Numbers alone: each entry computes a dotted right-hand side.
+        cell = _cpp_subcontext(ctx)
+        value = _cpp_value(cell, _cpp_broadcast_element(cell, source, i))
+        value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
+        # A matrix's entries in linear (column-major) order.
+        _cpp_store!(cell, destination.code, i, value.code)
+        _cpp_entry_loop!(ctx, i, n, cell, value)
+        return destination
+    end
+    if matrix
+        _cpp_broadcast_into_matrix!(ctx, destination, source, arrays)
+        return destination
+    end
+    for array in arrays
+        array.T <: AbstractVector || _cpp_error(ctx, "`.=` of a ", array.T, " into a vector is not translated yet")
+        _cpp_guard!(ctx, "rk_cpp::length($(array.code)) != $n && rk_cpp::length($(array.code)) != 1", 1,
+                    "std::invalid_argument(\"array could not be broadcast to match destination\")")
+    end
+    # A dotted right-hand side computes into fresh storage; an array value is
+    # read from a copy unless it is the destination, whose entry `i` is read
+    # before it is written.
+    values = source isa _CppBroadcast ? _cpp_value(ctx, _cpp_materialize(ctx, source)) :
+        source.code == destination.code ? source : _cpp_value(ctx, _cpp_call(ctx, copy, Any[source]))
+    computed = _cpp_name!(ctx, :broadcast_values)
+    _cpp_line!(ctx, "auto&& $computed = $(values.code);")
+    cell = _cpp_subcontext(ctx)
+    value = _cpp_broadcast_element(cell, _CppValue(computed, values.T, true), i)
+    value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
+    _cpp_store!(cell, destination.code, i, value.code)
+    _cpp_entry_loop!(ctx, i, n, cell, value)
+    destination
+end
+
+# `x` with each number operand of its dotted calls computed into a local.
+function _cpp_hoist_operands(ctx, x)
+    x isa _CppBroadcast && return _CppBroadcast(x.f, Any[_cpp_hoist_operands(ctx, a) for a in x.args])
+    x isa _CppValue && !(x.T <: AbstractArray) && !isempty(x.code) && x.literal === nothing &&
+        !_cpp_is_local_name(ctx, x.code) || return x
+    name = _cpp_name!(ctx, :broadcast_operand)
+    _cpp_line!(ctx, "const auto $name = $(x.code);")
+    _CppValue(name, x.T, x.owned, x.literal)
+end
+
+# The loop over entries `1:n` of a destination whose body `cell` computes and
+# stores one entry; storage an iteration allocates is released after it, as
+# `_cpp_materialize` releases it.
+function _cpp_entry_loop!(ctx, i, n, cell, value)
+    mark = _cpp_loop_mark!(ctx, cell.lines, value.code)
+    _cpp_line!(ctx, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    append!(ctx.lines, "  " .* cell.lines)
+    mark === nothing || push!(ctx.lines, "  " * _cpp_loop_release(mark))
+    _cpp_line!(ctx, "}")
+    nothing
+end
+
+# A matrix destination takes a matrix (whose extents are the destination's or
+# 1) or a vector (a column: its length is the rows' or 1) as its right-hand
+# side; a fused broadcast of arrays into a matrix is not translated.
+function _cpp_broadcast_into_matrix!(ctx, destination, source, arrays)
+    source isa _CppValue || _cpp_error(ctx, "a broadcast of arrays into a matrix is not translated yet; ",
+        "a number, a matrix or a vector is")
+    source.T <: Union{AbstractVector,AbstractMatrix} && eltype(source.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "`.=` of a ", source.T, " into a matrix is not translated yet")
+    source = _cpp_matrix_operand!(ctx, source)
+    copied = _cpp_name!(ctx, :broadcast_source)
+    _cpp_line!(ctx, "auto $copied = rk_cpp::copy($(source.code));")
+    rows, cols = _cpp_name!(ctx, :source_rows), _cpp_name!(ctx, :source_cols)
+    if source.T <: AbstractMatrix
+        _cpp_line!(ctx, "const int64_t $rows = rk_cpp::size($copied, int64_t(1));")
+        _cpp_line!(ctx, "const int64_t $cols = rk_cpp::size($copied, int64_t(2));")
+    else
+        _cpp_line!(ctx, "const int64_t $rows = rk_cpp::length($copied);")
+        _cpp_line!(ctx, "const int64_t $cols = 1;")
+    end
+    m, k = _cpp_name!(ctx, :destination_rows), _cpp_name!(ctx, :destination_cols)
+    _cpp_line!(ctx, "const int64_t $m = rk_cpp::size($(destination.code), int64_t(1));")
+    _cpp_line!(ctx, "const int64_t $k = rk_cpp::size($(destination.code), int64_t(2));")
+    _cpp_guard!(ctx, "($rows != $m && $rows != 1) || ($cols != $k && $cols != 1)", 1,
+                "std::invalid_argument(\"array could not be broadcast to match destination\")")
+    E = eltype(destination.T)
+    r, c = _cpp_name!(ctx, :destination_row), _cpp_name!(ctx, :destination_col)
+    _cpp_line!(ctx, "for (int64_t $c = 1; $c <= $k; ++$c) {")
+    _cpp_line!(ctx, "  for (int64_t $r = 1; $r <= $m; ++$r) {")
+    cell = _cpp_subcontext(ctx)
+    at = source.T <: AbstractMatrix ?
+        "rk_cpp::at($copied, $rows == 1 ? 1 : $r, $cols == 1 ? 1 : $c)" :
+        "rk_cpp::at($copied, $rows == 1 ? 1 : $r)"
+    value = _CppValue(eltype(source.T) === Bool ? "static_cast<bool>($at)" : at, eltype(source.T))
+    value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
+    _cpp_store!(cell, destination.code, "$r, $c", value.code)
+    append!(ctx.lines, "    " .* cell.lines)
+    _cpp_line!(ctx, "  }")
+    _cpp_line!(ctx, "}")
+    nothing
+end
+
+# `"text $x more"`, a string Julia interpolates (`string("text ", x, " more")`):
+# each interpolated value is computed in order, as Julia computes it. The
+# exception runtime builds the message, each number printed as Julia's `print`
+# prints it (a float's shortest digits that read back as it, "1.0e-5", "NaN");
+# the portable runtime reports an exception by its status alone, so its message
+# keeps the authored text.
+function _cpp_interpolation(ctx, ex)
+    pieces = String[]
+    template = IOBuffer()
+    for part in ex.args
+        if part isa String
+            print(template, part)
+            push!(pieces, _cpp_literal(ctx, part).code)
+            continue
+        end
+        value = _cpp_value(ctx, _cpp_expr(ctx, part))
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        value.T === String || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
+            " into a string is not translated yet; a number, a Boolean or a string is")
+        print(template, "\$(", part, ")")
+        if _cpp_is_portable(ctx)
+            _cpp_line!(ctx, "static_cast<void>($(value.code));")
+            continue
+        end
+        name = _cpp_name!(ctx, :interpolated)
+        _cpp_line!(ctx, "const auto $name = $(value.code);")
+        push!(pieces, "rk_cpp::print_string($name)")
+    end
+    _cpp_is_portable(ctx) && return _cpp_literal(ctx, String(take!(template)))
+    get!(ctx.helpers.cache, :print_string_runtime) do
+        push!(ctx.helpers.definitions, _cpp_print_string_runtime())
+        true
+    end
+    isempty(pieces) && return _cpp_literal(ctx, "")
+    # The first piece is a `std::string`, so `+` appends each later one.
+    _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
+end
+
+# Julia's `print` of a number: an integer in decimal, a Boolean as `true` or
+# `false`, and a float as `Base.Ryu.writeshortest` writes it for `print`: its
+# shortest decimal digits that read back as the same float, in fixed notation
+# when the decimal point falls after at most 6 and before at most 4 leading
+# zeros (`123456.0`, `0.0001`), else as `d.ddde±x` (`1.0e6`, `1.0e-5`), with
+# `NaN`, `Inf` and `-Inf` spelled out.
+_cpp_print_string_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_PRINT_STRING_HPP
+#define REACTIVEKERNELS_CPP_PRINT_STRING_HPP
+#include <charconv>
+namespace rk_cpp {
+template<class T> std::string print_float(T x) {
+  if (std::isnan(x)) return "NaN";
+  if (std::isinf(x)) return x > 0 ? "Inf" : "-Inf";
+  std::string text = std::signbit(x) ? "-" : "";
+  if (x == 0) return text + "0.0";
+  char buffer[64];
+  const auto written = std::to_chars(buffer, buffer + sizeof buffer, std::fabs(x), std::chars_format::scientific);
+  std::string digits;
+  const char* p = buffer;
+  for (; p != written.ptr && *p != 'e'; ++p) if (*p != '.') digits += *p;
+  int exponent = 0;
+  std::from_chars(p + 1 + (p[1] == '+'), written.ptr, exponent);
+  const int olength = static_cast<int>(digits.size()), pt = exponent + 1, nexp = pt - olength;
+  bool fixed = -4 < pt && pt <= 6;
+  if (fixed && pt >= olength) {
+    // Julia's `abs(mod(x + 0.05, 10^(pt - olength)) - 0.05) > 0.05`.
+    double scale = 1;
+    for (int k = 0; k < nexp; ++k) scale *= 10;
+    double r = std::fmod(static_cast<double>(x) + 0.05, scale);
+    if (r != 0 && (r < 0) != (scale < 0)) r += scale;
+    if (std::fabs(r - 0.05) > 0.05) fixed = false;
+  }
+  if (fixed) {
+    if (pt <= 0) return text + "0." + std::string(-pt, '0') + digits;
+    if (pt >= olength) return text + digits + std::string(nexp, '0') + ".0";
+    return text + digits.substr(0, pt) + "." + digits.substr(pt);
+  }
+  text += digits.substr(0, 1) + "." + (olength > 1 ? digits.substr(1) : std::string("0")) + "e";
+  return text + std::to_string(pt - 1);
+}
+inline std::string print_string(const std::string& x) { return x; }
+inline std::string print_string(bool x) { return x ? "true" : "false"; }
+inline std::string print_string(double x) { return print_float(x); }
+inline std::string print_string(float x) { return print_float(x); }
+template<class T, typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type = 0>
+std::string print_string(T x) { return std::to_string(x); }
+}
+#endif
+"""
