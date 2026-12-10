@@ -80,10 +80,13 @@ namespace rk_cpp {
 using workspace = ::rk_cpp_workspace;
 // An exception message: a string literal, which a conditional can select.
 using message = const char*;
-struct owner { void* data; owner* next; size_t bytes; };
+struct owner { owner* next; size_t bytes; };
 struct context { int error; owner* first; workspace* ws; };
 constexpr size_t owner_header = (sizeof(owner) + alignof(std::max_align_t) - 1)
                                 / alignof(std::max_align_t) * alignof(std::max_align_t);
+inline const void* owner_data(const owner* block) {
+  return reinterpret_cast<const unsigned char*>(block) + owner_header;
+}
 // A workspace block starts with two words, its size class and, while it is
 // listed, the next block of its list, padded as the owner header is. Static
 // Enzyme reads these functions' bodies: one word read both as an integer and
@@ -154,7 +157,7 @@ inline void release(context& ctx) {
 inline bool rule_borrowable(const context& ctx, const void* p) {
   const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(p);
   for (const owner* block = ctx.first; block; block = block->next) {
-    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(block->data);
+    const std::uintptr_t base = reinterpret_cast<std::uintptr_t>(owner_data(block));
     if (address >= base && address - base < block->bytes) return false;
   }
   return true;
@@ -179,7 +182,7 @@ template<class... R> void release_to(context& ctx, owner* mark, const R&... root
   owner** link = &ctx.first;
   while (*link != mark) {
     owner* current = *link;
-    if ((holds(roots, current->data) || ...)) { link = &current->next; continue; }
+    if ((holds(roots, owner_data(current)) || ...)) { link = &current->next; continue; }
     *link = current->next;
     workspace_give(current, ctx.ws);
   }
@@ -266,7 +269,7 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   if (!block) { ctx.error = 5; return {nullptr, 0}; }
   owner* slot = reinterpret_cast<owner*>(block);
   T* data = reinterpret_cast<T*>(block + owner_header);
-  slot->data = data; slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
+  slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
   for (int64_t i = 0; i < n; ++i) data[i] = value;
   return {data, n};
 }
