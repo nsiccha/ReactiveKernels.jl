@@ -762,7 +762,10 @@ end
             write(joinpath(dir, "bindings.mjs"), bindings.js)
             run_logged(`$wclang $target -O2 -c $(joinpath(dir, "shim.c")) -o $(joinpath(dir, "shim.o"))`, log)
             module_path = joinpath(dir, "module.wasm")
-            run_logged(`$wasmld --no-entry -o $module_path $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o")) $(joinpath(sysroot, "lib", "wasm32-wasip1", "libc.a"))`, log)
+            lib = joinpath(sysroot, "lib", "wasm32-wasip1")
+            # Eigen's allocation-failure path references `operator new`.
+            run_logged(`$wasmld --no-entry -o $module_path $(joinpath(dir, "kernel.o")) $(joinpath(dir, "shim.o"))
+                        $(joinpath(lib, "noeh", "libc++abi.a")) $(joinpath(lib, "libc.a"))`, log)
             driver = joinpath(dir, "driver.mjs")
             write(driver, raw"""
 import { readFileSync } from 'node:fs';
