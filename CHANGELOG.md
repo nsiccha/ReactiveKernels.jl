@@ -16,6 +16,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.633
+
+On Julia 1.10, a native Enzyme gradient through `rk_ode_bdf_tol` or
+`rk_ode_rk45_tol` whose RHS reads a constant that is not plain bits asks Enzyme
+for dogfood repair `inference_recursion` before it computes anything. Such a
+constant is, for example, an integer array in `args` (`(rates = rates, order =
+[2, 1])`) or captured by a closure, a `Symbol` in a named tuple, or a closure
+over only such values. Measured cold in a fresh process, registered Enzyme
+0.13.221 raises `EnzymeRuntimeActivityError` for each of these through either
+entry; an integer vector passed directly in `args` differentiated there, and
+is checked as well. Where Enzyme reports its dogfood repairs (dogfood from
+`a68104d`, which carries this one since `ae93676`), a missing repair throws
+`Enzyme.DogfoodRepairMissing` naming it. Registered Enzyme cannot report its
+repairs: it gets one warning per process naming the repair and the first
+dogfood commit that carries it, and the gradient proceeds as before. Primal
+calls, an RHS reading only plain-bits constants (an integer scalar, for
+example), and Julia 1.11 and later are not checked. Values and gradients are
+unchanged.
+
+The 0.1.531 entry said `rk_ode_rk45_tol` differentiates an RHS reading an
+integer array with either Enzyme. Measured cold, registered Enzyme 0.13.221
+raises the same `EnzymeRuntimeActivityError` through it; that entry now says so.
+
 ## 0.1.632
 
 On Julia 1.12 and later, an ordinary helper comprehension such as
@@ -2117,10 +2140,12 @@ caller's error status, so the reverse never runs on that tape.
   data, such as `args` holding `(rates = rates, order = [2, 1])` or a closure
   capturing such a table, raises `EnzymeRuntimeActivityError` (static
   activity: a `Vector{Int}` reloaded from a constant slot meets active
-  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.525 differentiated the
-  `args` form. Enzyme's `dogfood` line differentiates both, measured at
-  `8d569e33` with its declared libEnzyme build; `rk_ode_rk45_tol`
-  differentiates both with either Enzyme.
+  data; Enzyme snag `registered-enzym-dfd26381`). 0.1.530 and earlier
+  differentiated the `args` form. Enzyme's `dogfood` line differentiates both, measured at
+  `8d569e33` with its declared libEnzyme build. Measured cold in a fresh
+  process, `rk_ode_rk45_tol` raises the same error with registered Enzyme
+  0.13.221 (an earlier statement here that it differentiates both with
+  either Enzyme was wrong).
 
 ## 0.1.530
 

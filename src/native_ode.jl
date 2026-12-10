@@ -91,7 +91,12 @@ control. A gradient costs one dual solve per chunk of at most 12 packed
 floating values, data and captured values included, plus one per chunk of at
 most 12 states. No
 consumer AD rule or activity setting is required. Initial and output times
-participate in differentiation.
+participate in differentiation. On Julia 1.10, a gradient whose RHS reads a
+constant that is not plain bits, such as an integer array, a `Symbol`, or a
+closure over one, needs Enzyme's dogfood repair `inference_recursion`
+(registered Enzyme raises `EnzymeRuntimeActivityError` there): the gradient
+asks Enzyme for it first, and warns once if the loaded Enzyme cannot report
+its repairs.
 
 This is the generic numerical callable. Source/transpilation layers can bind
 an ODE call to it or restructure equivalent helpers and parameter layouts;

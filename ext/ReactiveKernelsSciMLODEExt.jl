@@ -1,7 +1,8 @@
 module ReactiveKernelsSciMLODEExt
 
 import ReactiveKernels: _native_ode_tol, _native_ode_steps_to_outputs,
-    _native_ode_controller, ODESolveFailure
+    _native_ode_controller, ODESolveFailure, _require_loaded_enzyme_repairs
+using ReactiveKernels: EnzymeCore
 using SciMLBase
 using SciMLSensitivity: ForwardDiffSensitivity
 
@@ -246,6 +247,39 @@ end
     "; pass its floating values as floating scalars, arrays, tuples or named tuples ",
     "in args, or capture those values themselves")))
 
+# Whether a layout holds a constant that is not plain bits, which the RHS reads
+# as it is: an integer array (`order = [2, 1]`), a `Symbol`, a closure over only
+# such values, or a value the adapter cannot rebuild. An array of layouts whose
+# element type is not concrete is counted as holding one.
+_heap_constants(::Type) = false
+_heap_constants(::Type{<:ConstantLayout{T}}) where {T} = !isbitstype(T)
+_heap_constants(::Type{<:OpaqueLayout{T}}) where {T} = !isbitstype(T)
+_heap_constants(::Type{T}) where {T<:Union{Tuple,NamedTuple}} =
+    any(_heap_constants, fieldtypes(T))
+_heap_constants(::Type{<:StructLayout{T,F}}) where {T,F} = _heap_constants(F)
+_heap_constants(::Type{<:BoxLayout{L}}) where {L} = _heap_constants(L)
+_heap_constants(::Type{<:ElementsLayout{A}}) where {A} =
+    isconcretetype(eltype(A)) ? _heap_constants(eltype(A)) : true
+
+# The RHS unpacks its layout with a recursive `map` over nested tuples. On Julia
+# 1.10, cold inference in Enzyme widens the unpacked values when the layout holds
+# a constant that is not plain bits, and a native Enzyme gradient through either
+# entry then raises `EnzymeRuntimeActivityError` (registered Enzyme 0.13.221,
+# FBDF and DP5, measured cold; Enzyme snag `registered-enzym-dfd26381`). Dogfood
+# repair `inference_recursion`, from `ae93676`, keeps them concrete (`enzyme-use`,
+# "Julia 1.10: runtime activity after a nested reduction"). Such a gradient asks
+# Enzyme for that repair before it computes anything: a dogfood without it is
+# refused, and an Enzyme that cannot report its repairs warns once, naming the
+# cause. The check receives only types, so no value of the solve enters it, and
+# Enzyme does not differentiate it.
+@noinline function _check_gradient_repairs(::Type{A}, ::Type{L}) where {A,L}
+    _heap_constants(L) && _require_loaded_enzyme_repairs((:inference_recursion,),
+        string("native ", nameof(A), " gradients whose RHS reads a constant that is not plain bits"),
+        "dogfood ae93676")
+    nothing
+end
+EnzymeCore.EnzymeRules.inactive(::typeof(_check_gradient_repairs), args...) = nothing
+
 struct NormalizedRHS{S}
     layout::S
 end
@@ -314,6 +348,9 @@ function _native_ode_tol(alg::SciMLBase.AbstractODEAlgorithm, f::F,
     _check(name, y0, t0, ts, rt, at, mx)
     p = Float64[t0, last(ts)]
     rhs = NormalizedRHS(_pack!(p, (f, args)))
+    # `within_autodiff` is the constant `false` outside a derivative, so the
+    # primal never checks.
+    EnzymeCore.within_autodiff() && _check_gradient_repairs(typeof(alg), typeof(rhs.layout))
     # Packing both time endpoints into p exposes the affine domain map to the
     # library's existing parameter sensitivity. Query-time arithmetic below
     # then exposes every observation time to ordinary Reverse as well.

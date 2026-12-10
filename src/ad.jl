@@ -2792,6 +2792,11 @@ end
 # repairs concern; without it nothing is checked.
 _require_enzyme_repairs(backend, repairs::Tuple{Vararg{Symbol}},
     requester::AbstractString, floor::AbstractString) = nothing
+# The same check for a derivative that native Enzyme is already computing, which
+# has no backend to inspect: the differentiated code calls it when
+# `EnzymeCore.within_autodiff()`, through a function Enzyme treats as inactive
+# (the native ODE adapter, `ReactiveKernelsSciMLODEExt`).
+_require_loaded_enzyme_repairs(repairs, requester, floor) = nothing
 
 # Whether a program reads a lazy view (`_cell_lazy_view`) at a cell's rows through
 # `_cell_source_rows`: the view's own `_cell_lazy_rows` did not serve those rows,
