@@ -26,6 +26,16 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
 `--define NAME[=VALUE]` and `--isystem DIRECTORY` may be repeated. A unit that
 includes an emitted ODE solve needs the Boost headers:
 `--isystem /path/to/boost/include`.
+Dense floating-point matrix-vector products default to the loop backend for
+C export and Eigen for Wasm. Select explicitly with `--matvec loop`,
+`--matvec eigen` (and `--isystem /path/to/eigen3`), or `--matvec blas` for
+native CBLAS. The BLAS option needs CBLAS headers during preprocessing and an
+LP64 BLAS library when linking the resulting native code (for example `-lblas`).
+All three use RK's generated mathematical reverse adapter. The choice is
+recorded as `matvec_backend` in the manifest. Direct C++ compilation defaults
+to Eigen; define `RK_CPP_MATVEC_LOOP` or `RK_CPP_MATVEC_BLAS` to select another
+backend. The C-export default preserves that path while Eigen's C export
+has the limitations below.
 A unit with an emitted Cholesky factor, triangular solve, QR or symmetric
 eigendecomposition needs Eigen's headers: `--isystem /path/to/eigen3`. Only
 `--target wasm32-wasip1` exports it so far: llvm-cbe writes calls of an

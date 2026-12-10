@@ -8,6 +8,8 @@ module CppLibraryCallsTests
 using ReactiveKernels, Test, Libdl, Enzyme
 using LinearAlgebra: dot
 import LogExpFunctions
+import Eigen_jll
+const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 @kernel lib_dot(x::Vector{Float64}, y::Vector{Float64}) = begin result = dot(x, y) end
 @kernel lib_row_dot(x::Vector{Float64}, y::Vector{Float64}) = begin result = transpose(x) * y end
@@ -170,7 +172,7 @@ end
                 source = joinpath(dir, "library_calls.cpp")
                 library = joinpath(dir, "library_calls." * Libdl.dlext)
                 write(source, join(sources, "\n") * (runtime === :portable ? "" : CHECKED_WRAPPERS))
-                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                flags = runtime === :portable ? ["-fno-exceptions", "-isystem", EIGEN_INCLUDE] : String[]
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $source -o $library`)
                 handle = Libdl.dlopen(library)
                 checked(name) = Libdl.dlsym(handle, runtime === :portable ? name : Symbol(:checked_, name))
@@ -287,15 +289,13 @@ end
                                 status, values = call_product(symbol(:lib_matrix_vector), m, q, rows)
                                 @test status == 0
                                 @test values ≈ native(lib_matrix_vector, m, q)
-                                # Each entry adds its terms column by column from zero, as
-                                # LinearAlgebra's generic method does (docs/src/cpp-translations.md),
-                                # also in `rk_cpp::matrix_vector`'s passes of four columns and two
-                                # rows; (4, 11) has a remainder column and (5, 5) a remainder row.
+                                # An independent scalar product; library reductions may round
+                                # differently. Rectangular sizes include remainder rows/columns.
                                 generic = zeros(rows)
                                 for j in 1:cols, i in 1:rows
                                     generic[i] += m[i, j] * q[j]
                                 end
-                                @test values == generic
+                                @test values ≈ generic
                             end
                             # The vector's length must match the matrix: DimensionMismatch, status 1.
                             m = ones(3, 2)
@@ -396,7 +396,7 @@ end
             file, primal, reverse, library = (joinpath(dir, name) for name in
                 ("driver.cpp", "primal.ll", "reverse.bc", "reverse." * Libdl.dlext))
             write(file, join(sources, "\n") * "\n" * driver)
-            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $file -o $primal`)
+            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $primal`)
             run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
             run(`$clang -O2 -shared -fPIC $reverse -o $library`)
             handle = Libdl.dlopen(library)

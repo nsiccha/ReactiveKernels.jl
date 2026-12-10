@@ -8,18 +8,37 @@ covers, with Julia's results and errors.
 
 ## Products
 
-`M * N`, `transpose(M) * v`, `transpose(M) * N`, `M * transpose(N)` and
-`Matrix(transpose(M))` of real matrices and vectors emit loops; `adjoint` and
-postfix `M'` are the same for real matrices. Matrices, and so these products,
-need the portable runtime (`runtime = :portable`). Each entry sums
-its products in index order from zero, as LinearAlgebra's generic methods do;
-native Julia calls BLAS, so values agree to rounding. A triangular operand's
+`M * v` and `transpose(M) * v` with a dense matrix and vector of the same
+`Float64` or `Float32` element type call Eigen. Both read column-major input
+storage directly and return fresh output storage. Native Julia keeps its
+BLAS product; reductions can round differently. Other element types and
+`M * N`, `transpose(M) * N`, `M * transpose(N)` and
+`Matrix(transpose(M))` emit runtime loops. `adjoint` and postfix `M'` are the
+same for real matrices. Matrices need the portable runtime
+(`runtime = :portable`). A triangular operand's
 zero half is skipped, as in Julia's triangular products, so an infinite or
 NaN entry of the other operand that only meets those zeros adds no NaN.
 Mismatched sizes are a `DimensionMismatch`. A transposed matrix is read in
 place as an operand of `*` and `\`; to keep one in a local, copy it with
 `Matrix(transpose(M))`. A product of two transposed matrices raises
 `CppEmissionError`.
+
+Matrix-vector products have three build choices. The source defaults to
+Eigen and needs `<Eigen/Core>` on the include path. Defining
+`RK_CPP_MATVEC_BLAS` selects native CBLAS `sgemv`/`dgemv`; compile with the
+CBLAS headers and link an LP64 BLAS library with `-lblas`. Define the macro
+when compiling the primal to LLVM; for a gradient entry, run the usual Enzyme
+step before linking the resulting object. The application
+controls the library's thread count. Eigen and the loop choice require no
+BLAS link. Defining `RK_CPP_MATVEC_LOOP` selects runtime loops without Eigen
+headers, including for the transposed product. Do not define both options.
+
+The [maintained exporter](cpp-bindings.md) selects the loop path for plain C
+and Eigen for WebAssembly. `--matvec loop`, `--matvec eigen` or
+`--matvec blas` makes the choice explicit; BLAS requires a native target.
+This keeps matrix-vector C export available while Eigen's C-export
+limitations below remain. These options affect dense matrix-vector products,
+including those in derivative branches; factorizations still require Eigen.
 
 ## Factorizations and solves through Eigen
 
@@ -66,7 +85,7 @@ matrix. A dense `A \ b`, `eigen` of a matrix not wrapped as `Symmetric` and
 
 ## Building with Eigen
 
-A source with one of these calls includes `<Eigen/Cholesky>`, `<Eigen/QR>`
+A source with a factorization or solve includes `<Eigen/Cholesky>`, `<Eigen/QR>`
 and `<Eigen/Eigenvalues>`, so compiling it needs Eigen's headers, for example
 `c++ -std=c++17 -fno-exceptions -isystem /path/to/eigen3 -c kernel.cpp`
 (tested with Eigen 5.0.1, the Eigen_jll artifact's `include/eigen3`). The
@@ -93,7 +112,17 @@ libc: `--link-input .../lib/wasm32-wasip1/noeh/libc++abi.a` with the
 
 ## Gradients
 
-Static Enzyme differentiates the products, the triangular solves and the
+Dense real `Float64`/`Float32` matrix-vector products use generated adapters
+from an RK-owned mathematical graph: for `y = A * x`, the reverse computes
+`x̄ = transpose(A) * ȳ` and, when `A` is active, `Ā = ȳ * transpose(x)`.
+The transposed product has the corresponding graph. The selected activity
+cut retains only the residuals its derivatives need. Immutable entry inputs
+can be read again during reverse; temporary arrays are snapshotted before
+later mutation or release. A constant basis matrix therefore needs no
+matrix cotangent or residual copy. Eigen, CBLAS and the loop path use the
+same generated mathematical derivative.
+
+Static Enzyme differentiates the other products, triangular solves and
 Cholesky factorization, matrices included: a [C++ gradient entry](cpp-gradient.md)
 of a kernel that calls them builds, and its gradient agrees with native
 Julia's to rounding. The Cholesky factorization needs libEnzyme `a3d684b9` or
