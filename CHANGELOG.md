@@ -16,6 +16,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.637
+
+Native `@kernel` and `@traceable` calls to AbstractFFTs' `fft`, `bfft`,
+`ifft`, `rfft`, `brfft` and `irfft` select RK's existing Fourier derivative
+graphs for dense Float32/Float64 vectors and their complex counterparts,
+without an explicit dimensions argument. Generated Enzyme adapters run those
+graphs' forward/reverse cuts; the native FFT backend computes the transforms.
+Lengths stay runtime values. Other signatures keep AbstractFFTs dispatch.
+No rules are attached to AbstractFFTs functions.
+
 ## 0.1.636
 
 In a padded `jax_source` export, `prepare_data` decides the checks a plate's

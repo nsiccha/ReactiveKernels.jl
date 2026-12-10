@@ -1,0 +1,136 @@
+module NativeFFTTests
+
+using ReactiveKernels, AbstractFFTs, FFTA, Enzyme, DifferentiationInterface, Test
+using AbstractFFTs: fft, bfft, ifft, rfft, irfft, brfft
+using LinearAlgebra: dot
+
+const ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsAbstractFFTsExt)
+const backend = AutoEnzyme(; mode = Enzyme.Reverse)
+transform(f, x, ::Nothing) = f(x)
+transform(f, x, n::Int) = f(x, n)
+loss(f, x, w, n) = real(dot(w, transform(f, x, n)))
+function fft_gradient(f, x, w, n)
+    dx = zero(x)
+    Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(loss), Enzyme.Active,
+        Enzyme.Const(f), Enzyme.Duplicated(x, dx), Enzyme.Const(w), Enzyme.Const(n))
+    dx
+end
+
+@testset "Fourier graph adapters agree with ordinary Enzyme" begin
+    @test Base.get_extension(ReactiveKernels, :ReactiveKernelsEnzymeExt) !== nothing
+    for T in (Float32, Float64), n in (1, 2, 7, 8, 17, 64, 97, 250)
+        x = T[sin(i) for i in 1:n]
+        z = complex.(x, T[cos(2i) for i in 1:n])
+        half = z[1:(n ÷ 2 + 1)]
+        for (f, rule, input, length_arg) in (
+                (fft, ext.fourier_fft, z, nothing),
+                (bfft, ext.fourier_bfft, z, nothing),
+                (ifft, ext.fourier_ifft, z, nothing),
+                (fft, ext.fourier_fft_real, x, nothing),
+                (bfft, ext.fourier_bfft_real, x, nothing),
+                (ifft, ext.fourier_ifft_real, x, nothing),
+                (rfft, ext.fourier_rfft, x, nothing),
+                (brfft, ext.fourier_brfft, half, n),
+                (irfft, ext.fourier_irfft, half, n))
+            original = copy(input)
+            y = transform(f, input, length_arg)
+            w = eltype(y)[eltype(y) <: Real ? T(cos(i)) :
+                Complex{T}(cos(i), sin(2i)) for i in eachindex(y)]
+            @test transform(rule, input, length_arg) ≈ y
+            @test fft_gradient(rule, input, w, length_arg) ≈ fft_gradient(f, input, w, length_arg) rtol=50eps(T) atol=50eps(T)
+            # First-order forward/reverse adjoint pairing, with nonzero real
+            # and imaginary covectors (including real-FFT edge frequencies).
+            direction = input ./ T(3)
+            args = length_arg === nothing ? (input,) : (input, length_arg)
+            _, tangent = forward_cut(rule, args..., direction)
+            cotangent = only(reverse_cut(rule, Val(1), args..., w))
+            @test real(dot(w, tangent)) ≈ real(dot(cotangent, direction)) rtol=100eps(T) atol=100eps(T)
+            @test input == original
+        end
+    end
+end
+
+@kernel complex_loss(x::Vector) = begin
+    z = complex.(x, reverse(x))
+    y = fft(z)
+    loss = sum(abs2, y)
+end
+@kernel real_loss(x::Vector) = begin
+    y = rfft(x)
+    z = irfft(y, length(x))
+    loss = sum(abs2, z)
+end
+const fft_alias = AbstractFFTs.fft
+@traceable traced_fft(x) = AbstractFFTs.bfft(AbstractFFTs.ifft(fft_alias(x)))
+@kernel traced_loss(x::Vector) = begin
+    y = traced_fft(complex.(x))
+    loss = sum(abs2, y)
+end
+@kernel lazy_loss(x::Vector, enabled::Bool) = begin
+    loss = if enabled
+        sum(abs2, fft(complex.(x)))
+    else
+        sum(x)
+    end
+end
+@kernel ragged_loss(x::Vector, lengths::Vector{Int}) = begin
+    loss = begin
+        total = zero(eltype(x))
+        for n in lengths
+            y = fft(complex.(x[1:n]))
+            total += sum(abs2, y)
+        end
+        total
+    end
+end
+
+@testset "native kernel source selects owned Fourier rules" begin
+    for T in (Float32, Float64)
+        x = T[sin(i) for i in 1:7]
+        for spec in (complex_loss, real_loss, traced_loss)
+            prepared = prepare_ad(spec, backend, x; active=:x, want=:loss)
+            for n in (1, 8, 17, 97)
+                a = T[cos(i) for i in 1:n]
+                factor = spec === complex_loss ? 4n : spec === traced_loss ? 2n : 2
+                @test ad_gradient(prepared, a) ≈ factor .* a rtol=100eps(T) atol=100eps(T)
+            end
+            # The derivative report inspects generated code, not just the
+            # numerical result: no run-time FFT-plan differentiation remains.
+            @test isempty(ad_derivative_report(prepared, x).unstable)
+        end
+    end
+    inactive = prepare_ad(lazy_loss, backend, Float64[], false; active=:x, want=:loss)
+    @test isempty(ad_gradient(inactive, Float64[], false))
+    @test ad_gradient(inactive, [1.0, 2.0], false) == [1.0, 1.0]
+    @test ad_gradient(inactive, [1.0, 2.0], true) ≈ [4.0, 8.0]
+    bound_inactive = prepare(lazy_loss; bound=(; enabled=false), want=:loss)
+    bound_ad = prepare_ad(bound_inactive, backend, Float64[]; active=:x)
+    @test isempty(ad_gradient(bound_ad, Float64[]))
+    @test ad_gradient(bound_ad, [1.0, 2.0]) == [1.0, 1.0]
+    for ns in (Int[], [1, 3, 7], [2, 5])
+        x = sin.(1:7)
+        prepared = prepare_ad(ragged_loss, backend, x, ns; active=:x, want=:loss)
+        expected = [sum((2n * x[i] for n in ns if i <= n); init=0.0) for i in eachindex(x)]
+        @test ad_gradient(prepared, x, ns) ≈ expected
+        @test isempty(ad_derivative_report(prepared, x, ns).unstable)
+    end
+end
+
+@testset "other AbstractFFTs signatures retain native dispatch" begin
+    x = sin.(1:8)
+    for (f, kind) in ext._KINDS
+        native = getfield(ext, Symbol(:_native_, kind))
+        if kind in (:irfft, :brfft)
+            z = rfft(x)
+            @test native(view(z, :), 8) == f(view(z, :), 8)
+            @test native(z, 8, 1) == f(z, 8, 1)
+        else
+            @test native(view(x, :)) == f(view(x, :))
+            @test native(reshape(x, 2, 4), 1) == f(reshape(x, 2, 4), 1)
+        end
+    end
+    # A same-named local binding must not be rewritten.
+    @test ReactiveKernels._kernel_native_calls(:(fft(x)), @__MODULE__, Set([:fft])) == :(fft(x))
+end
+
+end

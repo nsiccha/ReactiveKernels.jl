@@ -3610,8 +3610,10 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
             _native_callee_replacement(callee, mod)
         has_keywords = any(arg -> arg isa Expr && arg.head === :parameters, args)
         has_keywords && replacement !== :_native_softmax && (replacement = nothing)
-        replacement === nothing ||
-            return Expr(:call, GlobalRef(@__MODULE__, replacement), args[2:end]...)
+        if replacement !== nothing
+            target = replacement isa Symbol ? GlobalRef(@__MODULE__, replacement) : replacement
+            return Expr(:call, target, args[2:end]...)
+        end
     end
     Expr(ex.head, args...)
 end

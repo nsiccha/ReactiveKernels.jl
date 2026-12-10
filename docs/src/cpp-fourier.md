@@ -139,5 +139,14 @@ the value's time, and the exported C 8.1 times smaller (1.58 MB, 167 kB with
 transform with central differences, for lengths from 1 to 250, and checks
 that static Enzyme calls each rule's reverse and copies none of pocketfft.
 
-Native Julia and JAX keep their backends' own derivatives: Enzyme through
-FFTA natively, and `jnp.fft`'s in JAX.
+Native `@kernel` and `@traceable` calls resolving to these six AbstractFFTs
+functions select the same owned rules for dense `Vector{Float32}` and
+`Vector{Float64}` inputs, or their complex counterparts, with no explicit
+dimensions argument. `brfft` and `irfft` also take the real output length.
+The generic Enzyme adapter runs the graph's forward or reverse cut; it does
+not differentiate FFTA's FFT plan. Transform lengths stay runtime values,
+and the selected native FFT backend still computes the primal and adjoint.
+Other array types, element types and explicit dimensions keep ordinary
+AbstractFFTs dispatch, as do calls outside kernel/traceable lowering.
+JAX keeps `jnp.fft`'s derivatives. The native comparison with ordinary
+Enzyme through FFTA is reproducible with `benchmark/native_fft/run.jl`.
