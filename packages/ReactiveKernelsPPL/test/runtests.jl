@@ -405,6 +405,7 @@ const _PPL_TEST_FILES = (
     "test_inline_call_values.jl",
     "test_inline_scalar_reads.jl",
     "test_authored_names.jl",
+    "test_generated_name_hygiene.jl",
     "test_cell_query.jl",
     "test_cell_helpers.jl",
     "test_cell_position_maps.jl",
