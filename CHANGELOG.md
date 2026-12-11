@@ -21,7 +21,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.668
+## 0.1.669
 
 - In a plate branch that binding selects, a computation whose inputs are all
   written numbers is now prepared once in every spelling, as 0.1.586
@@ -34,6 +34,21 @@ are recorded in the git history only.
   Such a call is moved only when it is a scalar derivative rule or when Julia
   infers it foldable with a bits-type real result. A call that throws still
   throws when the arm runs, after the work written before it.
+
+## 0.1.668
+
+- `cpp_source` no longer emits a `false;` or `true;` statement for a
+  body-level early return written `c && return v` or `c || return v` that
+  more of the body follows. GCC and Clang report such a statement under
+  `-Wunused-value`, Clang even without `-Wall`. The short-circuit's own
+  value is discarded there, so the side where the return does not run now
+  continues as the missing arm of `if c; return v; end` does. This applies
+  to `@traceable` methods, `TraceableSource` bodies and RK's own recorded
+  helpers: a C++ export reaching the large-shape branch of the rising
+  factorial behind `loggamma(a + m) - loggamma(a)`, such as a Poisson or
+  negative binomial response, drew two such warnings. Where nothing
+  follows, the short-circuit's value is still the result. `jax_source` and
+  `js_source` output is unchanged.
 
 ## 0.1.667
 

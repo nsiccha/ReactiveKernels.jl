@@ -4204,8 +4204,13 @@ function _traceable_return_continuation(ex, tail, signature, owner)
     ex.head === :block && return _traceable_tail_body(Expr(:block, ex.args..., tail...), signature, owner)
     if ex.head in (:&&, :||)
         condition, arm = ex.args
-        ex = ex.head === :&& ? Expr(:if, condition, arm, false) :
-                              Expr(:if, condition, true, arm)
+        # Where `arm` does not run, `a && arm` is `false` and `a || arm` is
+        # `true`. That value is the result only when nothing follows; more of
+        # the body discards it, so that side then holds `nothing`, as the
+        # missing arm of `if a; arm; end` does, and is no statement of its own.
+        skipped = any(x -> !(x isa LineNumberNode), tail) ? nothing : ex.head === :||
+        ex = ex.head === :&& ? Expr(:if, condition, arm, skipped) :
+                              Expr(:if, condition, skipped, arm)
     end
     if ex.head in (:if, :elseif)
         condition = _traceable_no_return(ex.args[1], signature, owner)
