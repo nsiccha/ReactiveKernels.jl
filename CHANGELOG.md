@@ -18,19 +18,20 @@ are recorded in the git history only.
 
 ## 0.1.652
 
-Planning a model whose likelihood reads many priors takes time linear in the
-priors again. The planner selects every recipe that alone produces a needed
-value and searches the rest in independent parts (0.1.599). It counted a
-route the search never keeps as a second producer: a likelihood term that can
-also be read back from its own pointwise record. The term then counted as a
-choice, every prior it reads joined one search, and that search tried every
-combination of the priors' equal routes: a `@brm` declaration with twelve
-`Beta(2, 2)` priors visited more than 30 million search nodes, and one with
-six Beta and thirteen truncated priors did not prepare in 50 minutes. The
-split now counts producers as the search keeps them, without dominated ones
-and without one that needs the value it makes, so each prior is searched
+Planning a model whose likelihood reads many independent priors takes time
+linear in the priors again. The planner selects every recipe that alone
+produces a needed value and searches the rest in independent parts (0.1.599).
+It counted a route the search never keeps as a second producer: a likelihood
+term that can also be read back from its own pointwise record. The term then
+counted as a choice, every prior it reads joined one search, and that search
+tried every combination of the priors' equal routes: a `@brm` declaration
+with twelve `Beta(2, 2)` priors visited more than 30 million search nodes.
+The split now counts producers as the search keeps them, without dominated
+ones and without one that needs the value it makes, so each prior is searched
 alone (`test/test_planning_scaling.jl` "independent priors behind a term with
-a read-back route"). Every plan keeps its cost.
+a read-back route"). Every plan keeps its cost. Priors that share a sampled
+location or scale still share one search, which grows exponentially in their
+number.
 
 ## 0.1.651
 
