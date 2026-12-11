@@ -128,8 +128,9 @@ function _kernel_plate_loop_statements(statement::Expr, mod, line)
 end
 
 # A cell-local name for `base` at loop index `index` that the loop does not use.
-function _kernel_loop_fresh!(taken, base, index)
-    name = Symbol(base, :_, index)
+_kernel_loop_fresh!(taken, base, index) = _kernel_fresh_local!(taken, Symbol(base, :_, index))
+
+function _kernel_fresh_local!(taken, name::Symbol)
     while name in taken
         name = Symbol(name, :_)
     end

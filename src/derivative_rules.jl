@@ -41,6 +41,8 @@ struct ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts,PO,CO} <: Function
     cut_ops::CO
 end
 
+_kernel_math_rule(::ScalarDerivativeRule) = true
+
 function Base.show(io::IO, ::ScalarDerivativeRule{Name,N,Inputs}) where {Name,N,Inputs}
     print(io, "ScalarDerivativeRule(:", Name, "; inputs = ", Inputs, ")")
 end
