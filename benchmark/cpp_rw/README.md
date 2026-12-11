@@ -15,16 +15,19 @@ C descriptors and materializes range values at the foreign-call boundary;
 the bound Julia model retains its original inputs.
 
 Resolve the consumer environment with the canonical ecosystem resolver and
-clean, exact RK, BRM and Enzyme snapshots. The resumed acceptance uses BRM
-`064aa95a0f6288ae52c3b1f8c0f4f3069d63cf8e` and Enzyme.jl dogfood
-`3f3e70f47ba7aaa26b7ad78c28ae74422ac510a9`. Enzyme's declared native
-library is `67292cb8ffc9d720016e3a71ea35890855a74f12` (LLVM 15).
+clean, exact RK, RKPPL, BRM and Enzyme snapshots. The accepted run uses RK
+0.1.670, RKPPL `0845fb80355b7230fac06c05af9ee4d1b35dfa46`, BRM
+`adea4888cccec76912c57e0ebe89ab5ecf56c8cc` and Enzyme.jl dogfood
+`3f3e70f47ba7aaa26b7ad78c28ae74422ac510a9`, whose declared native library is
+`67292cb8ffc9d720016e3a71ea35890855a74f12` (LLVM 15). RKPPL and BRM name
+different SpecialFunctions revisions; the consumer pins the dogfood tip
+`51941d72276a8838a56c43b2cbe07df9faa1c6d4`, which contains both.
 
-Set `RK_CPP_ENZYME_PLUGIN` to a matching LLVM 21 static Enzyme plugin and use
-`clang++-21` and `opt-21` (or set `RK_CPP_ENZYME_CLANG` and
-`RK_CPP_ENZYME_OPT`). The initial acceptance plugin is published native Enzyme
-`49e1ca7aadc0ae1ec11e0b536b268ce069f7681b`, SHA-256
-`483ff6e5a236ba466897ab69b5fe4c0c36e1ce27e7388e24c06e76a25962d9e8`.
+Set `RK_CPP_ENZYME_PLUGIN` to an LLVM 21 static Enzyme plugin of libEnzyme
+`f9225657e64b02071fd140272d7f8631feee9e44` or later and use `clang++-21` and
+`opt-21` (or set `RK_CPP_ENZYME_CLANG` and `RK_CPP_ENZYME_OPT`). The accepted
+plugin has SHA-256
+`f7d81922f983180e42eac23f885d09133b48cedebca9d14ebe301107977c57c2`.
 Eigen headers come from `Eigen_jll`; set `RK_CPP_BOOST_INCLUDE` if Boost is
 outside the compiler's normal search path.
 
@@ -41,15 +44,13 @@ package paths and versions, the native Enzyme build, plugin hash, source
 sizes and observed value/gradient differences. No runtime activity or
 handwritten derivative rule is used. This does not test exported C or Wasm.
 
-## Static reverse blocker
+With the pins above all 284 checks pass. The largest value difference from
+native Enzyme reverse is `2.8e-14` (61 observations) and the largest gradient
+difference `8.9e-16`. The two declarations give the same values: the range
+response reaches C++ as the same contiguous vector, and the restricted prior
+on the positive scale lowers to the same density.
 
-The first full-model run emits valid C++ and LLVM, but static reverse refuses
-the store of a constant integer-row pointer into a call-owned handle array.
-Published LLVM 21 plugins `49e1ca7a` and
-`8c0a239e41bf6d54b7042c6f85a19bfe58911cae` both report `Mismatched activity`.
-The latter plugin has SHA-256
-`f4c62a24e4d10719f08a3fa8f7638a1867e5da425a66d78d1b78153812196e4b`.
-This does not establish a result for a newer plugin.
+## Static reverse reproducer
 
 `static_reverse.cpp` freezes the emitted dense-response unit from RK
 `a5173a7a6b969ae699275c909686d571da058e19`. It is a standalone backend
@@ -62,5 +63,7 @@ opt-21 -load-pass-plugin="$RK_CPP_ENZYME_PLUGIN" \
   -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S /tmp/rw.ll -o /tmp/rw.e.ll
 ```
 
-Keep the ordinary static request intact while the backend repair is pending;
-the complete value-and-gradient check above remains the acceptance gate.
+The unit stores a constant integer-row pointer into a call-owned handle
+array. Plugins of libEnzyme `49e1ca7a` and
+`8c0a239e41bf6d54b7042c6f85a19bfe58911cae` refuse that store with
+`Mismatched activity`; `f9225657` differentiates it.
