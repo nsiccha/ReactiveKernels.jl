@@ -65,6 +65,9 @@ end
 @kernel cb_uint32(x::Vector{UInt32}, offset::UInt32) = begin
     y = x .+ offset
 end
+@kernel cb_int32s(x::Vector{Int32}, offset::Int32) = begin
+    y = x .+ offset
+end
 # Inputs whose byte (strcmp) order differs from their argument order, through
 # case, shared prefixes, digits and underscores: the R binding finds a named
 # list's elements by binary search in that order. Each input is one decimal
@@ -926,6 +929,128 @@ if (gradient) {
                 @test only(bits("single_dc")) ≈ Float64(sum(abs2, x)) rtol = 1e-7
                 check_basis(t, (t, key) -> only(bits(key)), (t, key) -> bits(key))
             end
+        end
+    end
+end
+
+# The JavaScript bindings copy a typed array input whose every element the
+# port accepts in one step (`target.set`), and anything else element by
+# element with its checks. Both must write the same bytes and refuse the same
+# values: each typed array of every type, for a vector input of every kind and
+# a matrix's data, against the same values as a plain array. The entries run
+# against stand-in exports that record the bytes of their array inputs, so
+# this needs Node only (snag wasm-bindings-st-81ce0b47).
+@testset "wasm bindings copy typed arrays as their elements" begin
+    node = Sys.which("node")
+    if node === nothing
+        @test_skip "the JavaScript bindings need Node"
+    else
+        entries = [cpp_entry(cb_scan; want = :ys, name = :cb_scan), cpp_entry(cb_single; want = :y, name = :cb_single),
+                   cpp_entry(cb_count; want = :total, name = :cb_count), cpp_entry(cb_uint64; want = :y, name = :cb_uint64),
+                   cpp_entry(cb_uint32; want = :y, name = :cb_uint32), cpp_entry(cb_int32s; want = :y, name = :cb_int32s),
+                   cpp_entry(cb_mixed; want = :total, name = :cb_mixed),
+                   cpp_entry(cb_mask; want = (:above, :flipped), name = :cb_mask)]
+        js = cpp_wasm_bindings(entries).js
+        @test occursin("target.set(value)", js)
+        mktempdir() do dir
+            write(joinpath(dir, "bindings.mjs"), js)
+            driver = joinpath(dir, "driver.mjs")
+            write(driver, raw"""
+import { bind, entries } from './bindings.mjs';
+const SIZE = { f64: 8, f32: 4, i64: 8, i32: 4, u64: 8, u32: 4, bool: 1 };
+const memory = new WebAssembly.Memory({ initial: 1, maximum: 4096 });
+let top = 8;
+let seen = {};
+const bytes = (kind, ptr, n) => Array.from(new Uint8Array(memory.buffer, ptr, n * SIZE[kind]));
+const exports = {
+  memory,
+  rk_wasm_alloc: (size) => {
+    const ptr = top;
+    top += Math.ceil(size / 8) * 8 + 8;
+    if (top > memory.buffer.byteLength) memory.grow(Math.ceil((top - memory.buffer.byteLength) / 65536));
+    return ptr;
+  },
+  rk_wasm_free: () => {},
+};
+// Each entry records the bytes of its array inputs and returns empty or zero results.
+for (const [name, entry] of Object.entries(entries)) {
+  exports[name] = (...args) => {
+    seen = {};
+    if (entry.record) {
+      const m = new DataView(memory.buffer);
+      for (const [port, node] of entry.record.inputs.fields) {
+        if (node.dims !== 2) continue;
+        const n = Number(m.getBigInt64(args[0] + node.at + 8, true) * m.getBigInt64(args[0] + node.at + 16, true));
+        seen[port] = bytes(node.kind, m.getUint32(args[0] + node.at, true), n);
+      }
+      return 0;
+    }
+    let k = 0;
+    for (const [port, kind, vector] of entry.inputs) {
+      if (vector) seen[port] = bytes(kind, args[k], Number(args[k + 1]));
+      k += vector ? 2 : 1;
+    }
+    if (entry.vector) new BigInt64Array(memory.buffer, args[k + 2], 1)[0] = 0n;
+    return 0;
+  };
+}
+const rk = bind(exports);
+const types = ['Float64Array', 'Float32Array', 'Float16Array', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+  'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array', 'BigInt64Array', 'BigUint64Array']
+  .filter((t) => typeof globalThis[t] === 'function');
+const numbers = [0, -0, 1, -1, 0.5, -2.5, 1e-310, 3.4028235e38, 1e300, -1e300, Infinity, -Infinity, NaN, 127, 128, 255, 256,
+  32767, 32768, 65535, 65536, 2 ** 31 - 1, 2 ** 31, 2 ** 32 - 1, 2 ** 32, -(2 ** 31), -(2 ** 31) - 1, 2 ** 53 - 1, 16777217];
+const bigs = [0n, 1n, -1n, 2n ** 31n, 2n ** 32n, 2n ** 63n - 1n, -(2n ** 63n), 2n ** 63n, 2n ** 64n - 1n];
+const scalar = { f64: 1, f32: 1, i64: 1n, u64: 1n, i32: 1, u32: 1, bool: true };
+// The bytes each array input of the call was copied to, or the error.
+const run = (name, inputs) => {
+  try {
+    rk[name](inputs);
+    return seen;
+  } catch (e) {
+    return `${e.name}: ${e.message}`;
+  }
+};
+// Every array input of every entry: a vector port, or a matrix's data.
+const ports = [];
+for (const [name, entry] of Object.entries(entries)) {
+  const list = entry.record ? entry.record.inputs.fields.map(([port, node]) => [port, node.kind, node.dims ? 2 : 0])
+    : entry.inputs.map(([port, kind, vector]) => [port, kind, vector ? 1 : 0]);
+  const base = Object.fromEntries(list.map(([port, kind, dims]) =>
+    [port, dims === 2 ? { data: [], rows: 0, cols: 0 } : dims === 1 ? [] : scalar[kind]]));
+  for (const [port, kind, dims] of list) if (dims) ports.push([name, port, kind, dims, base]);
+}
+let compared = 0, refused = 0;
+const kinds = new Set();
+for (const [name, port, kind, dims, base] of ports) {
+  kinds.add(kind);
+  for (const type of types) {
+    const values = type.startsWith('Big') ? bigs : numbers;
+    for (const v of [...values.map((x) => [x]), values]) {
+      const typed = globalThis[type].from(v);
+      const input = (data) => ({ ...base, [port]: dims === 2 ? { data, rows: data.length, cols: 1 } : data });
+      const got = run(name, input(typed)), want = run(name, input(Array.from(typed)));
+      compared++;
+      if (typeof got === 'string') refused++;
+      else if (got[port]?.length !== v.length * SIZE[kind]) console.log(`uncopied|${name}.${port} ${type}`);
+      const [g, w] = [got, want].map((x) => JSON.stringify(x));
+      if (g !== w) console.log(`mismatch|${name}.${port} ${type} [${v.join(',')}]: ${g.slice(0, 80)} != ${w.slice(0, 80)}`);
+    }
+  }
+}
+console.log(`kinds|${[...kinds].sort().join(',')}`);
+console.log(`compared|${compared}`);
+console.log(`refused|${refused}`);
+""")
+            text = read(`$node $driver`, String)
+            lines = split(chomp(text), "\n")
+            t = Dict(first(split(l, "|"; limit = 2)) => last(split(l, "|"; limit = 2)) for l in lines)
+            @test filter(l -> startswith(l, "mismatch|") || startswith(l, "uncopied|"), lines) == String[]
+            # Every kind is a vector input, and bool and f64 also a matrix's data.
+            @test t["kinds"] == "bool,f32,f64,i32,i64,u32,u64"
+            @test parse(Int, t["compared"]) >= 10 * 11 * 30
+            # Some values are refused, by both paths alike.
+            @test parse(Int, t["refused"]) > 0
         end
     end
 end

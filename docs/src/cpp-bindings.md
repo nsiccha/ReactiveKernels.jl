@@ -9,8 +9,8 @@ write the code that calls a portable entry from R or from JavaScript
 - `cpp_wasm_bindings` writes a C export shim for a wasm32 module and an ES
   module that calls it.
 
-They write from the same argument layout that writes the entry's C header, so
-no header is parsed and no description of the inputs is kept by hand.
+They use the argument layout that writes the entry's C header, so no header
+is parsed and no input description is kept by hand.
 
 ## Entries
 
@@ -40,7 +40,7 @@ print(cpp_header(entry))
 `cpp_r_bindings` and `cpp_wasm_bindings` also accept a kernel with
 `cpp_source`'s arguments in place of the entries, as `cpp_header` does.
 For a model built with `@rkppl`, `cpp_entry(built, plan; want, name, gradient)`
-returns an entry ([C++ of a probabilistic program](cpp-rkppl.md)).
+returns an entry ([C++ of a probabilistic program](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/cpp-rkppl)).
 
 Entries that use [aggregate records](cpp-aggregate.md) (tuple, named tuple
 or matrix inputs or results, or several WANTs) are bound as well, from
@@ -109,10 +109,10 @@ module exports its memory as usual. Use `benchmark/cpp_export/export.py
 entries and link the shim’s object with `--link-input`. The exporter’s
 README describes the libraries and link flags.
 
-The exporter compiles the entries with WebAssembly’s fixed-width SIMD, which
-works on two doubles per instruction, unless it is given `--no-simd`. Such a
-module runs in Chrome and Edge 91 or later, Firefox 89, Safari 16.4 and
-Node 16.4; an older engine refuses it when it compiles the module. The shim’s
+Unless given `--no-simd`, the exporter compiles the entries with
+WebAssembly’s fixed-width SIMD (two doubles per instruction). Such a module
+runs in Chrome and Edge 91 or later, Firefox 89, Safari 16.4 and Node 16.4;
+an older engine refuses to compile it. The shim’s
 own object needs no SIMD flag to be linked with it.
 
 `js` is an ES module:
@@ -130,8 +130,9 @@ Inputs are an object keyed by HAVE port or an array in the entry's order.
 BigInts or safe integers, `Int32` and `UInt32` values integers, and `Bool`
 values booleans, zero or one.
 A vector input is an array or a typed array. Each call copies its inputs
-into the module's memory, calls the entry, copies the result out and frees
-what it allocated. A vector result is a typed array (`Float64Array`,
+into the module's memory, a typed array of the input's type in one step
+(0.1.662), calls the entry, copies the result out and frees what it
+allocated. A vector result is a typed array (`Float64Array`,
 `Float32Array`, `BigInt64Array`, `BigUint64Array`, `Int32Array`, `Uint32Array`) or an array of booleans. A
 nonzero status throws `RKEntryError`, whose `entry` and `status` name the
 call. The module also exports `entries`, the ports and types it binds.

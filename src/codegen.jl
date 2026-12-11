@@ -2785,7 +2785,14 @@ end
 # only the other values read (snag `sibling-only-pla-2b3df69e`). A zipped
 # operand stays, as it shapes the domain. Already-built cells may retain
 # unused formals after their own planning, so they need the same pruning.
-function _drop_unread_plate_operands!(g::Graph, recipes, want)
+#
+# The plan's input checks (`checks`) read values too. A check of a HAVE input
+# runs wherever the plan reads that input, so the values it names stay; the
+# check of a computed value (a call's result, a produced formal) runs where
+# that value is computed, so its arguments stay with the recipe computing it.
+# A check whose argument left the plan would leave the plan's checks with it
+# (`_plan_checks`): a bound size read only by `input_check!` (todo `0r7gp8k`).
+function _drop_unread_plate_operands!(g::Graph, recipes, want, checks = InputCheck[])
     changed = false
     for (index, r) in enumerate(recipes)
         r === nothing && continue
@@ -2796,11 +2803,24 @@ function _drop_unread_plate_operands!(g::Graph, recipes, want)
     end
     changed || return false
     read = Set(canon_id(g, v.id) for v in want)
+    produced = Set(canon_id(g, v.id) for r in recipes if r !== nothing for v in r.outputs)
+    checked = Dict{ValueId,Vector{InputCheck}}()
+    read_arguments!(c) = for a in c.args
+        a isa Value && push!(read, canon_id(g, a.id))
+    end
+    for c in checks
+        input = canon_id(g, c.input)
+        input in produced ? push!(get!(Vector{InputCheck}, checked, input), c) :
+            read_arguments!(c)
+    end
     for index in reverse(eachindex(recipes))
         r = recipes[index]
         r === nothing && continue
         if r.effectful || any(v -> canon_id(g, v.id) in read, r.outputs)
             foreach(v -> push!(read, canon_id(g, v.id)), r.inputs)
+            for v in r.outputs
+                foreach(read_arguments!, get(checked, canon_id(g, v.id), InputCheck[]))
+            end
         else
             recipes[index] = nothing
         end
@@ -2973,7 +2993,7 @@ function _fuse_authored_plate_chains(original::Plan; cells_only = false,
         end
         changed |= progressed
     end
-    changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want)
+    changed |= _drop_unread_plate_operands!(p.graph, recipes, p.want, p.checks)
     changed || return p
     selected = Recipe[_built_plate_recipe(r) for r in recipes if r !== nothing]
     producer = Dict(canon_id(p.graph, v.id) => r for r in selected for v in r.outputs)

@@ -6,12 +6,11 @@ const EXAMPLE_PACKAGES = (
     "ReactiveKernelsBatchingExamples",
     "ReactiveKernelsPPLExamples",
     "ReactiveKernelsCompatibilityExamples",
-    "ReactiveKernelsPPL",
 )
 
 # No arguments test every package. Package names restrict the run to those
-# packages and `--exclude=<name>` removes one; hosted `Run tests` tests
-# ReactiveKernelsPPL in its own sharded jobs.
+# packages and `--exclude=<name>` removes one. ReactiveKernelsPPL is tested in
+# its own repository, nsiccha/ReactiveKernelsPPL.jl.
 function selected_packages(args)
     excluded = [chopprefix(arg, "--exclude=") for arg in args if startswith(arg, "--exclude=")]
     named = [arg for arg in args if !startswith(arg, "--exclude=")]

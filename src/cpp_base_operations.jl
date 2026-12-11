@@ -43,6 +43,24 @@ end
     end
     return m
 end
+# `maximum(f, x; init)` and `minimum(f, x; init)`: Julia's `mapfoldl`, which
+# starts from `init` and combines `f` of every entry in order, so no entries
+# give `init`. `init` arrives converted to the promoted result type, as `max`
+# and `min` convert it with the first entry; so is each `f(x[i])`.
+@_record_source function _cpp_maximum_init(f, x, init)
+    m = init
+    for i in 1:length(x)
+        m = max(m, oftype(m, f(x[i])))
+    end
+    return m
+end
+@_record_source function _cpp_minimum_init(f, x, init)
+    m = init
+    for i in 1:length(x)
+        m = min(m, oftype(m, f(x[i])))
+    end
+    return m
+end
 # `all(f, x)` and `any(f, x)`: `f` of each entry in order until one decides the
 # value, as Julia's short circuit; `true` and `false` for no entries. `f` must
 # return a Bool, as Julia requires.
@@ -349,6 +367,26 @@ function _cpp_undef_array(ctx, A, dims)
     _cpp_call(ctx, zeros, Any[E, dims...])
 end
 
+# `maximum(x; init)`, `maximum(f, x; init)` and `minimum`'s: a fold from
+# `init` (`_cpp_maximum_init`) in the type `max` or `min` of `init` and `f` of
+# an entry promote to. `nothing` for any other keyword call.
+function _cpp_init_reduction(ctx, f, args, kw)
+    f in (maximum, minimum) && length(args) in (1, 2) && length(kw) == 1 && first(only(kw)) === :init ||
+        return nothing
+    g, x = length(args) == 1 ? (identity, args[1]) : (args[1], args[2])
+    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+    _cpp_reduced_collection(ctx, f, x) || return nothing
+    init = _cpp_value(ctx, last(only(kw)))
+    init.T <: Real || _cpp_error(ctx, "`", f, "(x; init)` with an `init` of type ", init.T,
+                                 " is not translated yet; a real number is")
+    R = Base.promote_op(f === maximum ? max : min, init.T,
+                        Core.Compiler.return_type(g, Tuple{eltype(x.T)}))
+    R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(f, x; init)` with result type ", R,
+                                         " is not translated yet")
+    init.T === R || (init = _cpp_value(ctx, _cpp_call(ctx, R, Any[init])))
+    _cpp_call(ctx, f === maximum ? _cpp_maximum_init : _cpp_minimum_init, Any[g, x, init])
+end
+
 # `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix, for a dimension `d`
 # written as an integer: the translation, or `nothing` for any other keyword
 # call.
@@ -403,13 +441,10 @@ _cpp_is_broadcast_assignment(ex) = ex isa Expr && length(ex.args) == 2 &&
 function _cpp_broadcast_assign!(ctx, ex)
     head = String(ex.head)
     lhs, rhs = ex.args
+    Meta.isexpr(lhs, :ref) && return _cpp_indexed_broadcast_assign!(ctx, ex)
     if head != ".="
-        Meta.isexpr(lhs, :ref) && _cpp_error(ctx, "`", ex, "` is not translated yet; ",
-            "`A ", head, " x` of a local array `A` is")
         rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs)
     end
-    Meta.isexpr(lhs, :ref) && _cpp_error(ctx, "`", ex, "`, a broadcast into indexed entries, ",
-        "is not translated yet; into a local or a fresh array it is")
     destination = _cpp_value(ctx, _cpp_expr(ctx, lhs))
     _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
     destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
@@ -439,13 +474,13 @@ function _cpp_broadcast_assign!(ctx, ex)
     matrix && push!(ctx.features, :matrix)
     n, i = _cpp_name!(ctx, :destination_length), _cpp_name!(ctx, :destination_index)
     _cpp_line!(ctx, "const int64_t $n = rk_cpp::length($(destination.code));")
-    arrays = _CppValue[]
+    arrays = Any[]
     source isa _CppBroadcast && _cpp_broadcast_arrays!(ctx, arrays, source)
     source isa _CppValue && source.T <: AbstractArray && push!(arrays, source)
     if isempty(arrays)
         # Numbers alone: each entry computes a dotted right-hand side.
         cell = _cpp_subcontext(ctx)
-        value = _cpp_value(cell, _cpp_broadcast_element(cell, source, i))
+        value = _cpp_value(cell, _cpp_broadcast_element(cell, source, [i]))
         value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
         # A matrix's entries in linear (column-major) order.
         _cpp_store!(cell, destination.code, i, value.code)
@@ -457,7 +492,8 @@ function _cpp_broadcast_assign!(ctx, ex)
         return destination
     end
     for array in arrays
-        array.T <: AbstractVector || _cpp_error(ctx, "`.=` of a ", array.T, " into a vector is not translated yet")
+        array isa _CppValue && array.T <: AbstractVector ||
+            _cpp_error(ctx, "`.=` of a ", _cpp_operand_type(array), " into a vector is not translated yet")
         _cpp_guard!(ctx, "rk_cpp::length($(array.code)) != $n && rk_cpp::length($(array.code)) != 1", 1,
                     "std::invalid_argument(\"array could not be broadcast to match destination\")")
     end
@@ -469,11 +505,31 @@ function _cpp_broadcast_assign!(ctx, ex)
     computed = _cpp_name!(ctx, :broadcast_values)
     _cpp_line!(ctx, "auto&& $computed = $(values.code);")
     cell = _cpp_subcontext(ctx)
-    value = _cpp_broadcast_element(cell, _CppValue(computed, values.T, true), i)
+    value = _cpp_broadcast_element(cell, _CppValue(computed, values.T, true), [i])
     value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
     _cpp_store!(cell, destination.code, i, value.code)
     _cpp_entry_loop!(ctx, i, n, cell, value)
     destination
+end
+
+# `a[I...] .= x` and `a[I...] .op= x` with a colon or unit range among the
+# indices of an owned vector or matrix (`_cpp_slice_broadcast!`).
+# `a[I...] .op= x` reads the slice's old entries; the indices are computed once.
+function _cpp_indexed_broadcast_assign!(ctx, ex)
+    head = String(ex.head)
+    lhs, rhs = ex.args
+    array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+    _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
+    array.T <: AbstractArray || _cpp_error(ctx, "`", ex, "` into a ", array.T, " is not translated yet")
+    array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
+    _cpp_element_needs_alias(eltype(array.T)) && _cpp_error(ctx,
+        "replacing an array element that contains arrays needs storage-escape tracking; not translated yet")
+    _cpp_wrapper_write!(ctx, array)
+    array, indices = _cpp_matrix_indices(ctx, array, lhs.args[2:end])
+    any(_cpp_is_slice_index, indices) || _cpp_error(ctx, "`", ex, "`, a broadcast into one indexed entry, ",
+        "is not translated yet; into a slice with a colon or unit range index, a local or a fresh array it is")
+    op = head == ".=" ? nothing : getfield(Base, Symbol(chop(head; head = 1, tail = 1)))
+    _cpp_slice_broadcast!(ctx, array, indices, rhs; op)
 end
 
 # `x` with each number operand of its dotted calls computed into a local.

@@ -3,7 +3,7 @@ module CppLoopStorageTests
 # The portable runtime frees each loop iteration's temporaries as the next
 # iteration begins, keeping what the loop carries: peak storage of one call
 # follows the values an iteration keeps live, not the number of iterations
-# (docs/src/cpp-translations.md, "Locals"). Each kernel below is run
+# (docs/src/cpp-workspace.md, "Storage within a call"). Each kernel below is run
 # at a few iterations and at many; the many-iteration call may allocate more
 # calls, never more live storage beyond its output.
 

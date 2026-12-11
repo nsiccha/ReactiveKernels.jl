@@ -70,30 +70,7 @@ function _cpp_slice(ctx, array, indices)
     E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a slice of a ", array.T, " is not translated yet; ",
         "slices of numerical vectors and matrices are")
     type = _cpp_array_element(ctx, E)
-    array = _cpp_matrix_operand!(ctx, array)
-    linear = length(indices) == 1
-    firsts, lasts, kept, checks = String[], String[], Int[], String[]
-    for (d, index) in enumerate(indices)
-        extent = _cpp_name!(ctx, :slice_extent)
-        size = linear ? "rk_cpp::length($(array.code))" : _cpp_array_extent(array, d)
-        _cpp_line!(ctx, "const int64_t $extent = $size;")
-        if index === Colon()
-            push!(firsts, "int64_t(1)"); push!(lasts, extent); push!(kept, d)
-        elseif _cpp_is_slice_index(index)
-            range = _cpp_name!(ctx, :slice_range)
-            _cpp_line!(ctx, "const rk_cpp::range $range = $(index.code);")
-            first, last = "$range.first", "$range.last"
-            push!(checks, "($last >= $first && ($first < 1 || $last > $extent))")
-            push!(firsts, first); push!(lasts, last); push!(kept, d)
-        else
-            i = _cpp_name!(ctx, :slice_index)
-            _cpp_line!(ctx, "const int64_t $i = $(_cpp_index(ctx, index));")
-            push!(checks, "($i < 1 || $i > $extent)")
-            push!(firsts, i); push!(lasts, i)
-        end
-    end
-    length(kept) <= 2 || _cpp_error(ctx, "array slices with rank greater than two are not translated yet")
-    isempty(checks) || _cpp_guard!(ctx, join(checks, " || "), 3, "std::out_of_range(\"RK slice index\")")
+    array, firsts, lasts, kept = _cpp_slice_axes!(ctx, array, indices)
     child = _cpp_subcontext(ctx)
     counts = String[]
     for d in kept
@@ -121,6 +98,206 @@ function _cpp_slice(ctx, array, indices)
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
     _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+end
+
+# The axes of `a[I...]` with a colon or unit range among its indices, shared by
+# slice reads and writes: each index checked against its extent before
+# anything is read or written (a bounds error, status 3), then the first and
+# last position along each index and the indices a colon or range keeps.
+function _cpp_slice_axes!(ctx, array, indices)
+    array = _cpp_matrix_operand!(ctx, array)
+    linear = length(indices) == 1
+    firsts, lasts, kept, checks = String[], String[], Int[], String[]
+    for (d, index) in enumerate(indices)
+        extent = _cpp_name!(ctx, :slice_extent)
+        size = linear ? "rk_cpp::length($(array.code))" : _cpp_array_extent(array, d)
+        _cpp_line!(ctx, "const int64_t $extent = $size;")
+        if index === Colon()
+            push!(firsts, "int64_t(1)"); push!(lasts, extent); push!(kept, d)
+        elseif _cpp_is_slice_index(index)
+            range = _cpp_name!(ctx, :slice_range)
+            _cpp_line!(ctx, "const rk_cpp::range $range = $(index.code);")
+            first, last = "$range.first", "$range.last"
+            push!(checks, "($last >= $first && ($first < 1 || $last > $extent))")
+            push!(firsts, first); push!(lasts, last); push!(kept, d)
+        else
+            i = _cpp_name!(ctx, :slice_index)
+            _cpp_line!(ctx, "const int64_t $i = $(_cpp_index(ctx, index));")
+            push!(checks, "($i < 1 || $i > $extent)")
+            push!(firsts, i); push!(lasts, i)
+        end
+    end
+    length(kept) <= 2 || _cpp_error(ctx, "array slices with rank greater than two are not translated yet")
+    isempty(checks) || _cpp_guard!(ctx, join(checks, " || "), 3, "std::out_of_range(\"RK slice index\")")
+    array, firsts, lasts, kept
+end
+
+# Writes into `a[I...]` with a colon or unit range among the indices, of an
+# owned numerical vector or matrix: `a[I...] = x` (Julia's `setindex!`) and
+# `a[I...] .= x` (`broadcast!` into `view(a, I...)`). Both check every index
+# first (status 3), store into the slice's positions in column-major order and
+# convert each entry to `a`'s element type as they store it (an InexactError,
+# status 7, after the entries before it are stored, as in Julia). Julia reads
+# a right-hand side that may share `a`'s storage as if from a copy, so one
+# that is not a fresh result is copied before anything is stored.
+function _cpp_slice_target!(ctx, array, indices)
+    E = eltype(array.T)
+    E in _CPP_SCALAR_TYPES && array.T <: Union{AbstractVector,AbstractMatrix} && !(array.T <: AbstractRange) ||
+        _cpp_error(ctx, "writing a slice of a ", array.T, " is not translated yet; ",
+                   "of a numerical vector or matrix it is")
+    length(indices) <= 2 || _cpp_error(ctx, "a slice write with more than two indices is not translated yet")
+    array, firsts, lasts, kept = _cpp_slice_axes!(ctx, array, indices)
+    # Each index's length: a kept axis's count, 1 for an integer index.
+    lengths = fill("int64_t(1)", length(indices))
+    counts = String[]
+    for d in kept
+        n = _cpp_name!(ctx, :slice_length)
+        _cpp_line!(ctx, "const int64_t $n = $(lasts[d]) < $(firsts[d]) ? int64_t(0) : $(lasts[d]) - $(firsts[d]) + 1;")
+        push!(counts, n)
+        lengths[d] = n
+    end
+    array.T <: AbstractMatrix && push!(ctx.features, :matrix)
+    (; array, firsts, kept, counts, lengths)
+end
+# The value of `a[I...] .= x`, Julia's view of `a`'s slice, which the
+# translation does not keep: only the statement is translated.
+struct _CppSliceWrite end
+_cpp_value(ctx, ::_CppSliceWrite) = _cpp_error(ctx,
+    "the value of `a[I...] .= x`, a view of `a`, is not translated yet; read `a` or its slice after the write")
+# The loops over a slice's positions; `body(cell, positions)` stores one entry,
+# where `positions` are the slice's own (1-based) positions along its kept axes.
+function _cpp_slice_loops!(ctx, target, body)
+    (; array, firsts, kept, counts) = target
+    cell = _cpp_subcontext(ctx)
+    positions = [_cpp_name!(ctx, :slice_position) for _ in kept]
+    destination = copy(firsts)
+    for (k, d) in enumerate(kept)
+        destination[d] = "$(firsts[d]) + ($(positions[k]) - 1)"
+    end
+    value = body(cell, positions, join(destination[1:min(ndims(array.T), end)], ", "))
+    mark = _cpp_loop_mark!(ctx, cell.lines, value.code)
+    for k in reverse(eachindex(kept))
+        _cpp_line!(ctx, "for (int64_t $(positions[k]) = 1; $(positions[k]) <= $(counts[k]); ++$(positions[k])) {")
+    end
+    append!(ctx.lines, "  " .* cell.lines)
+    mark === nothing || push!(ctx.lines, "  " * _cpp_loop_release(mark))
+    foreach(_ -> _cpp_line!(ctx, "}"), kept)
+    nothing
+end
+# Store `value` (an entry, a number) at `index` of the target, converted.
+function _cpp_slice_store_entry!(cell, target, index, value)
+    E = eltype(target.array.T)
+    value.T <: E || (value = _cpp_value(cell, _cpp_call(cell, E, Any[value])))
+    _cpp_store!(cell, target.array.code, index, value.code)
+    value
+end
+# A right-hand side array read from storage no write can change.
+function _cpp_slice_source!(ctx, value, fresh)
+    fresh || (value = _cpp_value(ctx, _cpp_call(ctx, copy, Any[value])))
+    name = _cpp_name!(ctx, :slice_source)
+    _cpp_line!(ctx, "auto&& $name = $(value.code);")
+    _CppValue(name, value.T, value.owned)
+end
+
+# `a[I...] = x`. A number is Julia's ArgumentError (status 1): `=` stores one
+# value in one place, and `.=` stores it in many. An array must have the
+# slice's entries along axes that match but for axes of extent 1
+# (`Base.setindex_shape_check`, a DimensionMismatch, status 1); its entries,
+# in linear order, fill the slice's positions in column-major order.
+function _cpp_slice_store!(ctx, array, indices, value; fresh::Bool)
+    target = _cpp_slice_target!(ctx, array, indices)
+    if !(value.T <: AbstractArray)
+        # The indices are checked first, as in Julia; the slice's extents go unread.
+        foreach(n -> _cpp_line!(ctx, "static_cast<void>($n);"), target.counts)
+        _cpp_guard!(ctx, "true", 1, "std::invalid_argument(\"indexed assignment with a single value to " *
+                    "possibly many locations is not supported; perhaps use broadcasting `.=` instead?\")")
+        return value
+    end
+    value.T <: Union{AbstractVector,AbstractMatrix} && eltype(value.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "storing a ", value.T, " into a slice is not translated yet; ",
+                   "a numerical vector or matrix is")
+    lengths = target.lengths
+    source = _cpp_slice_source!(ctx, value, fresh)
+    condition = if value.T <: AbstractVector || length(lengths) == 1
+        "rk_cpp::length($(source.code)) != " * join(lengths, " * ")
+    else
+        # A matrix into two indices: Julia's walk over both shapes, which
+        # matches their axes in order and skips an axis of extent 1.
+        r, c = "rk_cpp::size($(source.code), int64_t(1))", "rk_cpp::size($(source.code), int64_t(2))"
+        l1, l2 = lengths
+        "!($r == $l1 ? $c == $l2 : $r == 1 ? $c == $l1 * $l2 : $l1 == 1 ? $r * $c == $l2 : false)"
+    end
+    _cpp_guard!(ctx, condition, 1, "std::invalid_argument(\"RK slice assignment dimensions differ\")")
+    linear = _cpp_name!(ctx, :slice_entry)
+    _cpp_line!(ctx, "int64_t $linear = 0;")
+    _cpp_slice_loops!(ctx, target, function (cell, positions, index)
+        _cpp_line!(cell, "++$linear;")
+        _cpp_slice_store_entry!(cell, target, index, _cpp_broadcast_read(source, [linear]))
+    end)
+    value
+end
+
+# `a[I...] .= x`: `x` broadcast to the slice's shape. The slice's indices are
+# checked before `x`'s operands are computed, as Julia's `dotview` checks
+# them; every array operand's axes must then equal the slice's or be 1, and
+# axes beyond the slice's be 1 (a DimensionMismatch, status 1), before any
+# entry is computed. Numbers alone are computed for each entry. Otherwise the
+# right-hand side is computed into fresh storage, then stored, so it reads
+# the slice's old entries if it reads `a`, as Julia's unaliasing does.
+function _cpp_slice_broadcast!(ctx, array, indices, rhs; op = nothing)
+    target = _cpp_slice_target!(ctx, array, indices)
+    rank = length(target.kept)
+    source = _cpp_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
+    source isa _CppBroadcastScalar && _cpp_error(ctx, "`.=` of a `Ref` is not translated yet")
+    source isa _CppBroadcast && (source = _cpp_hoist_operands(ctx, source))
+    fresh = source isa _CppBroadcast
+    if !(source isa _CppBroadcast)
+        source = _cpp_value(ctx, source)
+        _cpp_is_bottom(source) && return _cpp_bottom!(ctx, source)
+        fresh = source.code in ctx.ownership.fresh
+    end
+    if op !== nothing
+        # `a[I...] .op= x` reads the slice's old entries: `a[I...] .= a[I...] .op x`.
+        # The copy is computed once, into a local the checks and the loop read.
+        old = _cpp_matrix_operand!(ctx, _cpp_slice(ctx, target.array,
+            Any[_cpp_slice_index_value(target, d) for d in eachindex(target.firsts)]))
+        source = _CppBroadcast(op, Any[old, source])
+        fresh = true
+    end
+    arrays = Any[]
+    source isa _CppBroadcast ? _cpp_broadcast_arrays!(ctx, arrays, source) :
+        source.T <: AbstractArray && push!(arrays, source)
+    if isempty(arrays)
+        _cpp_slice_loops!(ctx, target, function (cell, positions, index)
+            value = _cpp_value(cell, _cpp_broadcast_element(cell, source, positions))
+            _cpp_slice_store_entry!(cell, target, index, value)
+        end)
+        return _CppSliceWrite()
+    end
+    for array in arrays
+        r = _cpp_broadcast_rank(array)
+        checks = String[]
+        for d in 1:max(r, rank)
+            extent = _cpp_broadcast_extent(array, d)
+            push!(checks, d <= rank ? "($extent != 1 && $extent != $(target.counts[d]))" : "$extent != 1")
+        end
+        _cpp_guard!(ctx, join(checks, " || "), 1,
+                    "std::invalid_argument(\"array could not be broadcast to match destination\")")
+    end
+    computed = source isa _CppBroadcast ? _cpp_value(ctx, _cpp_materialize(ctx, source)) : source
+    computed = _cpp_slice_source!(ctx, computed, fresh)
+    _cpp_slice_loops!(ctx, target, function (cell, positions, index)
+        positions = vcat(positions, fill("int64_t(1)", max(0, ndims(computed.T) - rank)))
+        _cpp_slice_store_entry!(cell, target, index, _cpp_broadcast_element(cell, computed, positions))
+    end)
+    _CppSliceWrite()
+end
+# The index of the target along its `d`th index as a value: the kept range
+# or the integer position, for re-reading the slice the target writes.
+function _cpp_slice_index_value(target, d)
+    d in target.kept || return _CppValue(target.firsts[d], Int64)
+    k = findfirst(==(d), target.kept)
+    _CppValue("rk_cpp::range{$(target.firsts[d]), $(target.firsts[d]) + $(target.counts[k]) - 1}", UnitRange{Int64})
 end
 
 # A gather index: a vector of integer positions. A range is a slice

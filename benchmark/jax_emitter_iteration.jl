@@ -1,5 +1,6 @@
-# From the repository root, use a project that develops this checkout and its PPL package:
-# julia --project=packages/ReactiveKernelsPPL benchmark/jax_emitter_iteration.jl
+# From the repository root, use a project that develops this checkout and loads
+# ReactiveKernelsPPL, such as the one packages/setup.jl prepares:
+# julia --project=packages benchmark/jax_emitter_iteration.jl
 # In the Julia REPL, starting at the repository root:
 #   import Revise, ReactiveKernels, ReactiveKernelsPPL
 #   include("benchmark/jax_emitter_iteration.jl")
@@ -56,7 +57,7 @@ if abspath(PROGRAM_FILE) == @__FILE__
     elseif length(ARGS) == 2 && first(ARGS) == "--control"
         serialize(ARGS[2], emit(fixture()...))
     else
-        error("usage: julia --project=packages/ReactiveKernelsPPL benchmark/jax_emitter_iteration.jl")
+        error("usage: julia --project=packages benchmark/jax_emitter_iteration.jl")
     end
 end
 

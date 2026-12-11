@@ -48,9 +48,27 @@ struct _CppTransposedMatrix
     matrix::_CppValue
 end
 _cpp_value(ctx, ::_CppTransposedMatrix) = _cpp_error(ctx,
-    "a transposed matrix is translated as an operand of `*` or `\\`, of `transpose` or ",
-    "`adjoint`, or copied with `Matrix(transpose(M))`")
+    "a transposed matrix is translated as an operand of `*`, `\\` or a dotted call, of ",
+    "`transpose` or `adjoint`, or copied with `Matrix(transpose(M))`")
 _cpp_transposed_type(a::_CppTransposedMatrix) = Core.Compiler.return_type(transpose, Tuple{a.matrix.T})
+
+# A transposed vector or matrix as a broadcast operand (`A .* v'`,
+# `A .+ transpose(B)`): Julia's `1 × n` row and `n × m` matrix, read in place
+# from the stored array. Their extents join the broadcast's axis check as a
+# stored matrix's do; an axis of extent 1 repeats.
+_cpp_broadcast_arrays!(ctx, arrays, x::Union{_CppRowVector,_CppTransposedMatrix}) = push!(arrays, x)
+_cpp_broadcast_rank(::Union{_CppRowVector,_CppTransposedMatrix}) = 2
+_cpp_broadcast_extent(x::_CppRowVector, d) = d == 2 ? _cpp_array_extent(x.vector, 1) : "int64_t(1)"
+_cpp_broadcast_extent(x::_CppTransposedMatrix, d) =
+    d in (1, 2) ? _cpp_array_extent(x.matrix, 3 - d) : "int64_t(1)"
+function _cpp_broadcast_element(ctx, x::_CppRowVector, indices)
+    n = _cpp_array_extent(x.vector, 1)
+    _cpp_broadcast_read(x.vector, ["$n == 1 ? 1 : $(indices[2])"])
+end
+function _cpp_broadcast_element(ctx, x::_CppTransposedMatrix, indices)
+    rows, cols = _cpp_array_extent(x.matrix, 1), _cpp_array_extent(x.matrix, 2)
+    _cpp_broadcast_read(x.matrix, ["$rows == 1 ? 1 : $(indices[2])", "$cols == 1 ? 1 : $(indices[1])"])
+end
 
 # Which entries of a product operand may be nonzero: 0 all, 1 a lower and 2 an
 # upper triangle. A transposed triangle is the other one.

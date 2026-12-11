@@ -797,7 +797,29 @@ end
 
 @inline function MutatingFunctions.apply!!(
         cache::AbstractArray, ::ReactiveKernels._GatherStep, x, idx...)
-    _gather_slow!(cache, x, idx...)
+    _gather!(cache, x, idx...)
+end
+
+@inline _gather!(cache, x, idx...) = _gather_slow!(cache, x, idx...)
+
+# A gather by one integer index array of any rank, `x[I]`: the result has
+# `I`'s shape and reads `x` at each linear index in `I`, in memory order, as
+# `x[I]` does. The cache must already have `I`'s axes; another shape reseeds
+# through the twin. A Bool index is a logical mask and keeps the view. An
+# index outside `x` throws a `BoundsError` before the read; the integer
+# comparisons stay allocation-free under reverse-mode Enzyme, as for the lane
+# gathers below. The vector-into-vector gathers above keep their own methods.
+@inline function _gather!(cache::Array{T,N}, x::Array{T},
+        idx::AbstractArray{<:Integer,N}) where {T,N}
+    eltype(idx) === Bool && return _gather_slow!(cache, x, idx)
+    axes(cache) == axes(idx) || return x[idx]
+    n = length(x)
+    @inbounds for k in eachindex(idx)
+        j = idx[k]
+        (1 <= j <= n) || throw(BoundsError(x, j))
+        cache[k] = x[j]
+    end
+    cache
 end
 
 # Partitioned-plate lane gathers: `x[lanes]` elementwise into the cache, or a
@@ -851,7 +873,7 @@ end
 @inline function MutatingFunctions.apply!!(
         cache::Array{T}, op::ReactiveKernels._RowReduceStep, A::StridedArray) where {T}
     T === Base.promote_op(getfield(op, :f), eltype(A)) || return op(A)
-    axes(cache) == Base.reduced_indices(axes(A), getfield(op, :dims)) ||
+    axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) ||
         return op(A)
     Base.mightalias(cache, A) && return op(A)
     _rk_rowreduce_inplace!(getfield(op, :f), cache, A)
@@ -865,11 +887,27 @@ end
         cache::Array{Tuple{FT,FT}}, op::ReactiveKernels._LogSumExpPass,
         A::StridedArray{T}) where {FT,T<:Number}
     FT === float(T) || return op(A)
-    axes(cache) == Base.reduced_indices(axes(A), getfield(op, :dims)) ||
+    axes(cache) == _rk_reduced_axes(axes(A), getfield(op, :dims)) ||
         return op(A)
     ReactiveKernels._logsumexp_pass!(cache, A)
     cache
 end
+
+# The axes a reduction over a constant `dims` leaves, as Base's
+# `reduced_indices` gives them, computed axis by axis for the array's rank.
+# Base splats a slice of the axes tuple whose length depends on `dims`; with
+# `dims` a field of the step rather than a literal, that boxes on every call
+# (80 B for `sum(A; dims = 2)` of a matrix on Julia 1.10). An axis below one
+# keeps Base's error.
+@inline function _rk_reduced_axes(ax::NTuple{N,Any}, dims) where {N}
+    _rk_dims_valid(dims) || return Base.reduced_indices(ax, dims)
+    ntuple(i -> _rk_reduces(i, dims) ? Base.reduced_index(ax[i]) : ax[i], Val(N))
+end
+@inline _rk_reduced_axes(ax::Tuple, ::Colon) = map(Base.reduced_index, ax)
+@inline _rk_dims_valid(d::Integer) = d >= 1
+@inline _rk_dims_valid(d::Tuple) = all(x -> x >= 1, d)
+@inline _rk_reduces(i, d::Integer) = i == d
+@inline _rk_reduces(i, d::Tuple) = i in d
 
 @inline _rk_rowreduce_inplace!(::typeof(sum), r, A) = Base.sum!(r, A)
 @inline _rk_rowreduce_inplace!(::typeof(prod), r, A) = Base.prod!(r, A)
@@ -877,46 +915,55 @@ end
 @inline _rk_rowreduce_inplace!(::typeof(maximum), r, A) = Base.maximum!(r, A)
 
 # Running sum or product of a float matrix along a preparation-constant axis
-# (`cumsum(A; dims)`, `cumprod(A; dims)`), as Base's `accumulate!` computes it
-# into the allocating twin's fresh result: each line's first entry, then
-# `add_sum`/`mul_prod` of the previous result and the next entry, in order.
-# The loop is RK's own: Base reaches the `dims = 2` pass through a function
-# barrier it documents as not type stable, which native Enzyme reverse then
-# dispatches at run time on every gradient. Another shape, element type or
-# axis, or a cache that may share memory with `A`, reseeds through the twin.
+# (`cumsum(A; dims)`, `cumprod(A; dims)`) into the step's own buffer, through
+# the loop the step's twin runs into a fresh matrix (`ReactiveKernels.
+# _rk_accumulate!`), which computes what Base's `accumulate!` does. Another
+# shape, element type or axis, or a cache that may share memory with `A`,
+# reseeds through the twin.
 @inline function MutatingFunctions.apply!!(
         cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
         A::Matrix{T}) where {T<:Base.IEEEFloat,F,D}
     (D == 1 || D == 2) && size(cache) == size(A) && !Base.mightalias(cache, A) ||
         return op(A)
-    _rk_accumulate!(_rk_accumulate_op(getfield(op, :f)), cache, A, D)
+    ReactiveKernels._rk_accumulate!(
+        ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache, A, D)
 end
 
-@inline _rk_accumulate_op(::typeof(cumsum)) = Base.add_sum
-@inline _rk_accumulate_op(::typeof(cumprod)) = Base.mul_prod
-
-@inline function _rk_accumulate!(f, B::Matrix, A::Matrix, d::Int)
-    m, n = size(A)
-    if d == 1
-        for j in 1:n
-            m == 0 && break
-            @inbounds tmp = A[1, j]
-            @inbounds B[1, j] = tmp
-            for i in 2:m
-                @inbounds tmp = f(tmp, A[i, j])
-                @inbounds B[i, j] = tmp
-            end
-        end
-    elseif n > 0
-        for i in 1:m
-            @inbounds B[i, 1] = A[i, 1]
-        end
-        for j in 2:n, i in 1:m
-            @inbounds B[i, j] = f(B[i, j - 1], A[i, j])
-        end
-    end
-    B
+# The same scan over an operand it reads lazily: an index gather, or a
+# broadcast (`ReactiveKernels._decompose_scan_operand`), evaluated entry by
+# entry inside the scan's loop. The broadcast is prepared as Base's broadcast
+# loop prepares it (`Broadcast.preprocess`, which extrudes each operand to the
+# destination's axes) without the copy Base makes of an operand that may share
+# memory with the destination: an operand that may share memory with the
+# cache reseeds through the twin instead, as for a matrix operand above. Any
+# other shape or element type reseeds through the twin too.
+@inline function MutatingFunctions.apply!!(
+        cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
+        A::ReactiveKernels._IndexGather{T,2}) where {T<:Base.IEEEFloat,F,D}
+    (D == 1 || D == 2) && axes(cache) == axes(A) && !Base.mightalias(cache, A) ||
+        return op(A)
+    ReactiveKernels._rk_accumulate!(
+        ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache, A, D)
 end
+@inline function MutatingFunctions.apply!!(
+        cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
+        bc::Base.Broadcast.Broadcasted) where {T<:Base.IEEEFloat,F,D}
+    A = Base.Broadcast.instantiate(bc)
+    (D == 1 || D == 2) && axes(cache) == axes(A) &&
+        Base.Broadcast.combine_eltypes(A.f, A.args) === T &&
+        !_lazy_mightalias(cache, A.args) || return op(bc)
+    ReactiveKernels._rk_accumulate!(
+        ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache,
+        Base.Broadcast.preprocess(nothing, A), D)
+end
+
+# Whether an array a broadcast reads, at any depth, may share memory with `dest`.
+@inline _lazy_mightalias(dest, args::Tuple) =
+    !isempty(args) && (_lazy_mightalias(dest, first(args)) ||
+                       _lazy_mightalias(dest, Base.tail(args)))
+@inline _lazy_mightalias(dest, x::Base.Broadcast.Broadcasted) = _lazy_mightalias(dest, x.args)
+@inline _lazy_mightalias(dest, x::AbstractArray) = Base.mightalias(dest, x)
+@inline _lazy_mightalias(dest, x) = false
 
 # --- cache ownership ---------------------------------------------------------
 # A step keeps a cache slot only when a destination-passing method fills owned

@@ -22,3 +22,23 @@ carry. Replacing such a floating-point fold with an array reduction can
 change rounding, so choose the authored form that matches the algorithm.
 Inspect the emitted source and measure the actual workload: eliminating a
 copy loop alone does not establish a speedup for an entire sampler.
+
+## Comprehensions over several iterators
+
+A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is
+Julia's product of the iterators: an array with one axis per iterator, entry
+`[i, j]` the element at both, as Julia gives it (0.1.656 and later). An
+iterator is a range (`1:n`, `eachindex(x)`, `axes(A, d)`) or a vector,
+`enumerate` or `zip`. The emitted code maps the element once per axis,
+`jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, None))(r, s)`, so every
+entry is computed in one batched operation, not one loop step per row. Typed
+comprehensions (`T[f(i, j) for i in a, j in b]`) and reductions over the same
+generator (`sum`, `prod`, `maximum`, `minimum`, `any`, `all`, with a filter or
+`init`) take the same form. Julia evaluates every iterator before any element,
+so a later range cannot read an earlier target.
+
+A range that ends at data (a padded row's length, or entries of the prepared
+data) masks its own axis in a reduction. A comprehension over such a range
+raises `JAXEmissionError`: a padded array carries one length, not one per
+axis. Nested `for` clauses, `[f(i, j) for i in a for j in b]`, which give a
+flat vector, are not translated in device code.

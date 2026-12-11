@@ -3,6 +3,8 @@
 This guide continues [C++ translations](cpp-translations.md): the forms that
 make, read and describe vectors and matrices in `cpp_source`, each with
 Julia's semantics.
+Broadcasts and writes into slices are in
+[C++ broadcasts and slice writes](cpp-broadcasts.md).
 
 ## Slices and comprehensions
 

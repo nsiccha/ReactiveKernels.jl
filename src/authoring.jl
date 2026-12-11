@@ -1741,9 +1741,9 @@ end
 _kernel_note_endpoint_port_type!(::Nothing, actual::Symbol, formal; checked::Bool = false) =
     nothing
 # Records `(type, checked)`. `checked`: every call that reads `actual` here is
-# spliced, so the call checks its typed arguments (`_AuthoredCallCheck` in
-# `_kernel_add!`), as a composed kernel's call does. Such a formal then types
-# only a caller value the caller has not declared (`_kernel_endpoint_type`).
+# spliced or inlined with its input checks, as a composed kernel's call does.
+# Such a formal types only a caller value the caller has not declared
+# (`_kernel_endpoint_type`).
 function _kernel_note_endpoint_port_type!(local_types, actual::Symbol, formal;
                                           checked::Bool = false)
     T = valtype(formal)
@@ -2535,8 +2535,10 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
                 for (actual, formal) in zip(actuals, inputs(endpoint))
                     actual isa Symbol && !(actual in scoped) ||
                         continue
+                    # Inlining emits the planned input checks inside the arm,
+                    # so a caller's own declaration survives just as when spliced.
                     _kernel_note_endpoint_port_type!(
-                        local_types, actual, formal)
+                        local_types, actual, formal; checked = true)
                 end
                 inlined = _kernel_inline_endpoint_call(
                     endpoint, endpoint_name, actuals, context)
@@ -4202,8 +4204,13 @@ function _traceable_return_continuation(ex, tail, signature, owner)
     ex.head === :block && return _traceable_tail_body(Expr(:block, ex.args..., tail...), signature, owner)
     if ex.head in (:&&, :||)
         condition, arm = ex.args
-        ex = ex.head === :&& ? Expr(:if, condition, arm, false) :
-                              Expr(:if, condition, true, arm)
+        # Where `arm` does not run, `a && arm` is `false` and `a || arm` is
+        # `true`. That value is the result only when nothing follows; more of
+        # the body discards it, so that side then holds `nothing`, as the
+        # missing arm of `if a; arm; end` does, and is no statement of its own.
+        skipped = any(x -> !(x isa LineNumberNode), tail) ? nothing : ex.head === :||
+        ex = ex.head === :&& ? Expr(:if, condition, arm, skipped) :
+                              Expr(:if, condition, skipped, arm)
     end
     if ex.head in (:if, :elseif)
         condition = _traceable_no_return(ex.args[1], signature, owner)
@@ -5647,7 +5654,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             for (name, (T, checked)) in local_types
                 name in materialized_names && continue
                 # A declared port keeps its declaration (a HAVE port's is the
-                # kernel's boundary): a spliced endpoint call checks it
+                # kernel's boundary): a spliced or inlined endpoint checks it
                 # against the formal's type when it runs, as Julia's call
                 # would, rather than redeclaring the port. A declaration
                 # that no value of the argument's type satisfies is refused

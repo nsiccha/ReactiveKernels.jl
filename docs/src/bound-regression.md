@@ -119,7 +119,7 @@ reference_value = unbound_loss(new_x, new_y, coefficients)
 (; rebound_value, reference_value)
 ```
 
-The [bound-data guide](bound-data.md) describes the binding boundary, and the [graph guide](graphs.md) explains input and output selection. For a probabilistic graph with constrained parameters and a log density, continue to [Eight schools](eight-schools.md). Those coordinate transformations add another graph layer while preserving the same principle: supplied values and requested outputs determine the computation to prepare.
+The [bound-data guide](bound-data.md) describes the binding boundary, and the [graph guide](graphs.md) explains input and output selection. For a probabilistic graph with constrained parameters and a log density, continue to [Eight schools](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/eight-schools) in ReactiveKernelsPPL's documentation. Those coordinate transformations add another graph layer while preserving the same principle: supplied values and requested outputs determine the computation to prepare.
 
 ```@example regression
 Tutorials.receipt("bound-regression"; checks=(

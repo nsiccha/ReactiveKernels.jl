@@ -281,11 +281,19 @@ end
 
 # Output ranges must not conflict with each other or the output record itself.
 # Integer range comparisons avoid pointer arithmetic outside caller objects.
-# `abi_stage` readies an array result for publication. A borrowed handle
-# (`view`, `matrix_view`: `const T*` data) may read an input buffer that an
-# output reuses, so it is copied before any output is written. An owned handle
-# (`array`, `matrix`) is this call's own storage, which no caller buffer can
-# overlap, so it is published from where it is, without a second copy.
+# `abi_stage` readies an array result for publication and answers where its
+# elements are read from. An owned handle (`array`, `matrix`) is this call's
+# own storage, which no caller buffer can overlap, so it is published from
+# where it is. A borrowed handle (`view`, `matrix_view`: `const T*` data) reads
+# caller memory: an input buffer, or bound data. It is copied before any
+# output is written only when an output buffer overlaps it, so a caller may
+# reuse its input buffers for outputs (an input that overlaps the output
+# record itself is refused before the body runs). Otherwise it is published
+# straight from the memory it reads: no write touches that memory first. A
+# borrowed result of the destination's element type that starts at its own
+# destination already is its contents (the caller passed an input's buffer
+# for the output that returns that input), and no other output buffer
+# overlaps it, so it is neither copied nor written.
 _cpp_abi_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_ABI_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_ABI_RUNTIME_HPP
@@ -295,11 +303,18 @@ inline bool abi_span_valid(abi_span a) { return a.bytes <= UINTPTR_MAX - a.start
 inline bool abi_overlap(abi_span a, abi_span b) {
   return a.bytes && b.bytes && a.start < b.start + b.bytes && b.start < a.start + a.bytes;
 }
-template<class A> auto abi_stage(context& ctx, const A& a) {
-  if constexpr (std::is_const<typename std::remove_pointer<decltype(a.data)>::type>::value)
-    return copy(ctx, a);
-  else
-    return a;
+template<class E> struct abi_staged { const E* data; bool in_place; };
+template<class A, class D> auto abi_stage(context& ctx, const A& a, const D* destination,
+                                          const abi_span* spans, size_t n_spans) {
+  using E = typename std::remove_const<typename std::remove_pointer<decltype(a.data)>::type>::type;
+  if constexpr (std::is_const<typename std::remove_pointer<decltype(a.data)>::type>::value) {
+    if (std::is_same<E, D>::value && static_cast<const void*>(a.data) == static_cast<const void*>(destination))
+      return abi_staged<E>{a.data, true};
+    const abi_span read{reinterpret_cast<uintptr_t>(a.data), static_cast<size_t>(length(ctx, a)) * sizeof(E)};
+    for (size_t i = 0; i < n_spans; ++i)
+      if (abi_overlap(read, spans[i])) return abi_staged<E>{copy(ctx, a).data, false};
+  }
+  return abi_staged<E>{a.data, false};
 }
 // Whether an input array of `rows * cols` elements at `data` overlaps the
 // output record. Invalid extents answer false: the body refuses them before
@@ -366,15 +381,17 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     push!(lines, "if (!rk_context.error) for (size_t i = 0; i < sizeof(rk_spans) / sizeof(*rk_spans); ++i) {")
     push!(lines, "  if (!rk_cpp::abi_span_valid(rk_spans[i])) rk_context.error = 1;")
     push!(lines, "  for (size_t j = 0; j < i; ++j) if (rk_cpp::abi_overlap(rk_spans[i], rk_spans[j])) rk_context.error = 1;", "}")
-    # Snapshot every borrowed array result before publication, so a caller may
-    # reuse its input buffers for the next checkpoint; an owned result is
-    # published from the call's own storage (`rk_cpp::abi_stage`).
+    # Snapshot each borrowed array result an output buffer overlaps before
+    # publication, so a caller may reuse its input buffers for the next
+    # checkpoint; every other result is published from the memory it reads
+    # (`rk_cpp::abi_stage`), and one already at its destination is not written.
     for (dest, source, n, query, stage) in arrays
-        push!(lines, "auto $stage = (!$query && !rk_context.error) ? rk_cpp::abi_stage(rk_context, $source) : decltype(rk_cpp::abi_stage(rk_context, $source)){};")
+        staged = "rk_cpp::abi_stage(rk_context, $source, $dest.data, rk_spans, sizeof(rk_spans) / sizeof(*rk_spans))"
+        push!(lines, "auto $stage = (!$query && !rk_context.error) ? $staged : decltype($staged){};")
     end
     push!(lines, "if (!rk_context.error) {")
     for (dest, source, n, query, stage) in arrays
-        push!(lines, "  if (!$query) for (int64_t i = 0; i < $n; ++i) $dest.data[i] = $stage.data[i];")
+        push!(lines, "  if (!$query && !$stage.in_place) for (int64_t i = 0; i < $n; ++i) $dest.data[i] = $stage.data[i];")
     end
     push!(lines, "  *rk_outputs = rk_pending;", "}", "rk_cpp::release(rk_context);", "return rk_context.error;")
     # The body's output record is `__restrict`: during the body nothing else

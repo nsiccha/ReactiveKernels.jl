@@ -16,7 +16,7 @@ end
 _cpp_broadcast_arrays!(ctx, arrays, x) = nothing
 _cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcastScalar) = nothing
 function _cpp_broadcast_arrays!(ctx, arrays, x::_CppValue)
-    if x.T <: AbstractVector
+    if x.T <: Union{AbstractVector,AbstractMatrix}
         push!(arrays, x)
     elseif !(x.T <: Number)
         _cpp_error(ctx, "broadcast operand representation for ", x.T, " is not translated yet")
@@ -25,19 +25,27 @@ end
 function _cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcast)
     foreach(a -> _cpp_broadcast_arrays!(ctx, arrays, a), x.args)
 end
+# The rank and the runtime extent of axis `d` of an array operand. A lazily
+# transposed vector or matrix (`cpp_linalg.jl`) has its own.
+_cpp_broadcast_rank(x::_CppValue) = ndims(x.T)
+_cpp_broadcast_extent(x::_CppValue, d) = _cpp_array_extent(x, d)
 
-_cpp_broadcast_element(ctx, x, index) = x
-_cpp_broadcast_element(ctx, x::_CppBroadcastScalar, index) = x.value
-function _cpp_broadcast_element(ctx, x::_CppValue, index)
-    x.T <: AbstractVector || return x
-    value = "rk_cpp::at($(x.code), rk_cpp::length($(x.code)) == 1 ? 1 : $index)"
+_cpp_broadcast_element(ctx, x, indices) = x
+_cpp_broadcast_element(ctx, x::_CppBroadcastScalar, indices) = x.value
+function _cpp_broadcast_element(ctx, x::_CppValue, indices)
+    x.T <: Union{AbstractVector,AbstractMatrix} || return x
+    _cpp_broadcast_read(x, ["$(_cpp_array_extent(x, d)) == 1 ? 1 : $(indices[d])" for d in 1:ndims(x.T)])
+end
+# The entry of the stored array `x` at the given positions.
+function _cpp_broadcast_read(x::_CppValue, positions)
+    value = "rk_cpp::at($(x.code), " * join(positions, ", ") * ")"
     eltype(x.T) === Bool && (value = "static_cast<bool>($value)")
     _CppValue(value, eltype(x.T))
 end
-function _cpp_broadcast_element(ctx, x::_CppBroadcast, index)
+function _cpp_broadcast_element(ctx, x::_CppBroadcast, indices)
     args = Any[]
     for arg in x.args
-        value = _cpp_broadcast_element(ctx, arg, index)
+        value = _cpp_broadcast_element(ctx, arg, indices)
         if value isa _CppValue
             name = _cpp_name!(ctx, :broadcast_argument)
             kind = value.T <: AbstractArray ? "auto&& " : "auto "
@@ -51,33 +59,45 @@ end
 
 _cpp_materialize(ctx, value::_CppValue) = value
 function _cpp_materialize(ctx, broadcast::_CppBroadcast)
-    arrays = _CppValue[]
+    arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
     child = _cpp_subcontext(ctx)
-    n, i, out = (_cpp_name!(ctx, s) for s in (:broadcast_length, :broadcast_index, :broadcast_output))
+    rank = maximum((_cpp_broadcast_rank(a) for a in arrays); init=0)
+    lengths = [_cpp_name!(ctx, :broadcast_length) for _ in 1:rank]
+    indices = [_cpp_name!(ctx, :broadcast_index) for _ in 1:rank]
+    out = _cpp_name!(ctx, :broadcast_output)
     cell = _cpp_subcontext(ctx)
-    value = _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, i))
+    value = _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, indices))
     if isempty(arrays)
         _cpp_line!(cell, "return $(value.code);")
         return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
     end
     T = value.T
     type = _cpp_array_element(ctx, T)
-    _cpp_line!(child, "int64_t $n = 1;")
-    for array in arrays
-        _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, rk_cpp::length($(array.code)));")
+    for (d, n) in enumerate(lengths)
+        _cpp_line!(child, "int64_t $n = 1;")
+        for array in arrays
+            _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, $(_cpp_broadcast_extent(array, d)));")
+        end
     end
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
-    _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    rank == 2 && push!(ctx.features, :matrix)
+    allocation = rank == 2 ? "filled_matrix" : "filled"
+    _cpp_line!(child, "auto $out = rk_cpp::$allocation<$type>(" * join(lengths, ", ") * ", $type{});")
+    # Julia visits the first axis fastest. Rank fixes this nest; every extent
+    # stays a runtime value, including singleton and empty axes.
+    for (i, n) in Iterators.reverse(collect(zip(indices, lengths)))
+        _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    end
     mark = _cpp_loop_mark!(child, cell.lines, value.code)
     append!(child.lines, cell.lines)
     held = _cpp_name!(ctx, :broadcast_value)
     _cpp_line!(child, "auto $held = $(value.code);")
-    _cpp_store!(child, out, i, held)
+    _cpp_store!(child, out, join(indices, ", "), held)
     mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
-    _cpp_line!(child, "}")
+    foreach(_ -> _cpp_line!(child, "}"), indices)
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
+    R = Array{T,rank}
+    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
 end
 
 # Structured plan operations retain one runtime loop irrespective of input sizes.

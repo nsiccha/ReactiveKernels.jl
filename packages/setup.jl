@@ -9,15 +9,16 @@ const LOCAL_PACKAGE_PATHS = (
     joinpath(@__DIR__, "ReactiveKernelsBatchingExamples"),
     joinpath(@__DIR__, "ReactiveKernelsPPLExamples"),
     joinpath(@__DIR__, "ReactiveKernelsCompatibilityExamples"),
-    joinpath(@__DIR__, "ReactiveKernelsPPL"),
 )
 
-# The unregistered source pins, MutatingFunctions included (a dependency of
-# ReactiveKernelsPPL), come from `rk_source_dependencies`: Julia 1.10 ignores
-# [sources], and Pkg.test builds its sandbox from the pruned parent manifest,
-# so a package that is neither registered nor in this env fails with "expected
-# package ... to be registered".
+# The unregistered source pins, MutatingFunctions included, come from
+# `rk_source_dependencies`: Julia 1.10 ignores [sources], and Pkg.test builds
+# its sandbox from the pruned parent manifest, so a package that is neither
+# registered nor in this env fails with "expected package ... to be
+# registered". ReactiveKernelsPPL, which RK's tests of `@rkppl` models load,
+# comes from nsiccha/ReactiveKernelsPPL.jl at the commit this environment's
+# `[sources.ReactiveKernelsPPL]` pins (`rk_ppl_dependency`).
 Pkg.develop([PackageSpec[PackageSpec(path = path) for path in LOCAL_PACKAGE_PATHS];
-             rk_source_dependencies()])
+             rk_source_dependencies(); rk_ppl_dependency()])
 Pkg.instantiate()
 Pkg.precompile()

@@ -363,6 +363,18 @@ function _available_before(g, wanted::ValueId, recipe, have)
     false
 end
 
+# A recipe whose only output outside HAVE is v and that needs v before it can
+# run never makes v first, and after another producer of v it adds nothing.
+# This is the local case of `_prune_ungroundable_candidates!`: it needs no
+# reachability pass, only the recipe's inputs and their sole producers.
+function _needs_own_output(g, v::ValueId, recipe, have)
+    for output in recipe.outputs
+        cid = canon_id(g, output.id)
+        (cid == v || cid in have) || return false
+    end
+    _available_before(g, v, recipe, have)
+end
+
 # If P adds only v and a lower-ranked producer of v can run whenever P
 # can, replace P there in any executable selection. This preserves all
 # later obligations at no greater cost or recipe count. The strict
@@ -803,12 +815,25 @@ end
 # selections with the forced recipes are a best selection of the whole once
 # they run in some order from HAVE alone. Returns `nothing` when nothing
 # splits or a part fails, and the caller searches the whole query as before.
+#
+# A value's producers are counted as the search would keep them: without a
+# dominated producer (`_prune_dominated_candidates!`) and without one that
+# needs the value it makes (`_needs_own_output`). Some best selection uses
+# neither, and both proofs are linear in the graph. Counting such a spare
+# route made a value a choice that has none: a model's likelihood term, which
+# can also be read back from its own pointwise record, then stopped the walk,
+# and every prior the term reads joined one search that grew exponentially in
+# their routes (snag planner-search-e-ebb6f112).
 function _forced_split_selection(g::Graph, have_ids::Set{ValueId},
                                  want_ids::Vector{ValueId}, reachable::Vector{Int})
     producers = Dict{ValueId,Vector{Int}}()
-    for rid in reachable, o in g.recipes[rid].outputs
-        ids = get!(Vector{Int}, producers, canon_id(g, o.id))
-        rid in ids || push!(ids, rid)
+    for rid in _prune_dominated_candidates!(g, have_ids, copy(reachable))
+        r = g.recipes[rid]
+        for o in r.outputs
+            cid = canon_id(g, o.id)
+            ids = get!(Vector{Int}, producers, cid)
+            (rid in ids || _needs_own_output(g, cid, r, have_ids)) || push!(ids, rid)
+        end
     end
     forced = Int[]
     chosen = Set{Int}()

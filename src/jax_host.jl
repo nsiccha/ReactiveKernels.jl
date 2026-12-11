@@ -1942,6 +1942,47 @@ end
 
 # --- prepare_data ---------------------------------------------------------------------
 
+# The Python names `_jax_process_shared`'s blocks bind besides the ones they
+# share, which no other name of a module takes.
+const _JAX_PROCESS_SHARED_NAMES = ("_rk_shared", "_rk_sys", "_rk_types")
+
+# The helper `text`, which defines the pytree node types `names` that a value
+# of the prepared data, and so a function's result, can hold, run once per
+# Python process. JAX compares pytree structures by node type, so when each
+# module defined these classes itself, equal values that two modules
+# prepared were different structures: `jax.lax.cond`, `scan` and
+# `while_loop` refused to join them, and `jax.jit` cached them apart (snag
+# `static-prepared-476eb0b9`, where ReactiveKernelMethods joins kernels of
+# separately emitted modules in `jax.lax.cond`). The first module a process
+# runs with this `text` defines `names` and keeps them in `sys.modules` under
+# a key derived from `text`; every later module takes them from there, also
+# one another `jax_source` call emitted or one run inside a function, as
+# ReactiveKernelMethods runs each kernel's module. A different `text` (from a
+# release that changed it) has another key, so its values stay a type of
+# their own. The classes keep the first module's name, which pickle uses to
+# find them.
+function _jax_process_shared(name::AbstractString, text::AbstractString, names)
+    key = repr("_reactivekernels_" * name * "_" * bytes2hex(SHA.sha256(text))[1:16])
+    lines = String[
+        "import sys as _rk_sys",
+        "import types as _rk_types",
+        "",
+        "# Defined once per Python process, by the first module to run this block,",
+        "# so that the values every module builds are one JAX pytree type.",
+        "_rk_shared = _rk_sys.modules.get(" * key * ")",
+        "if _rk_shared is None:"]
+    for line in split(rstrip(text), '\n')
+        push!(lines, isempty(line) ? "" : "    " * line)
+    end
+    append!(lines, [
+        "",
+        "    _rk_shared = _rk_types.ModuleType(" * key * ")",
+        "    _rk_shared.__dict__.update(" * join((n * "=" * n for n in names), ", ") * ")",
+        "    _rk_shared = _rk_sys.modules.setdefault(" * key * ", _rk_shared)"])
+    append!(lines, [n * " = _rk_shared." * n for n in names])
+    join(lines, "\n") * "\n"
+end
+
 # The host-side helper that pads a ragged value (a list of arrays) for the
 # JAX functions.
 # A prepared integer scalar (a parameter block's end, a scan length, a level
@@ -1952,7 +1993,7 @@ end
 # retracing only for a new value. An `int` reads as the default integer, so a
 # `Bool` or a sized integer (`Int32`, `UInt8`) also records its declared
 # dtype, which a declared-argument check reads (`_rk_static_array`).
-const _JAX_STATIC_INT = """
+const _JAX_STATIC_INT = _jax_process_shared("StaticInt", """
 class StaticInt(int):
     \"\"\"An integer of the prepared data that sets a shape or decides a branch.
 
@@ -1979,7 +2020,7 @@ class StaticInt(int):
 
 jax.tree_util.register_pytree_node(StaticInt, lambda s: ((), (int(s), s.declared_dtype)),
                                    lambda aux, _: StaticInt(*aux))
-"""
+""", ("StaticInt",))
 
 function _host_static_int!(mod)
     haskey(mod.helper_names, (:helper, "StaticInt")) && return nothing
@@ -1988,16 +2029,129 @@ function _host_static_int!(mod)
     push!(mod.helpers, rstrip(_JAX_STATIC_INT))
     nothing
 end
+# A value of the prepared data that no JAX array can hold: a string, or an
+# array of strings, labels or other values that are not numbers (a NumPy
+# array of the `object` dtype). It is host metadata, which the functions can
+# read only while JAX traces, so `prepare_data` returns it as a static value
+# (`_JAX_STATIC_HOST`), at the top level and as a record's field at any depth.
+# As a leaf of the prepared data, `jax.jit` refused it before tracing, also
+# where the functions never read it (snag `unused-string-fi-a281874d`).
+# Ragged arrays and arrays of records cross in representations of their own.
+_host_only(@nospecialize(T)) = T isa Type &&
+    (T <: Union{AbstractString,Symbol,Missing,Nothing} && !(T <: Union{Missing,Nothing}) ||
+     T <: AbstractArray && !_jax_ragged(T) && eltype(T) isa Type &&
+     !(eltype(T) <: Union{Number,Char,Tuple,NamedTuple,AbstractArray}) &&
+     _host_dtype(eltype(T)) == "object")
+
+# A string, or an array of strings or other host values, of the prepared
+# data as `jax.jit` takes it: static, a pytree node without leaves, as a
+# `StaticInt` is, compared by its contents.
+const _JAX_STATIC_HOST_NAMES =
+    ("StaticArray", "StaticStr", "_RKStaticKey", "_rk_static_view", "_rk_static_key", "_rk_static")
+const _JAX_STATIC_HOST = _jax_process_shared("static_host", """
+class StaticArray(np.ndarray):
+    \"\"\"An array of the prepared data that no JAX array can hold (strings, labels).
+
+    It is a read-only NumPy array everywhere, and `jax.jit` treats it as
+    static (a pytree node without leaves), so the functions jit with the
+    prepared data as arguments, which they read only while JAX traces; an
+    array of other values traces them again.
+    \"\"\"
+
+    def __reduce__(self):
+        return _rk_static, (np.asarray(self),)
+
+    def __copy__(self):
+        return self if not self.flags.writeable else np.ndarray.__copy__(self)
+
+    def __deepcopy__(self, memo):
+        return self if not self.flags.writeable else np.ndarray.__deepcopy__(self, memo)
+
+
+class StaticStr(str):
+    \"\"\"A string of the prepared data, which `jax.jit` treats as static.\"\"\"
+
+
+class _RKStaticKey:
+    # A static array as `jax.jit` compares it: by its shape and entries,
+    # hashed once.
+    __slots__ = ("value", "items", "hash")
+
+    def __init__(self, value):
+        self.value = value
+        self.items = (value.shape, tuple(value.ravel(order="C").tolist()))
+        try:
+            self.hash = hash(self.items)
+        except TypeError as e:
+            raise TypeError("a prepared array of host values is static under jax.jit, "
+                            "so its entries must be hashable (strings, numbers, None): " + str(e)) from None
+
+    def __hash__(self):
+        return self.hash
+
+    def __eq__(self, other):
+        return self is other or (isinstance(other, _RKStaticKey) and self.hash == other.hash
+                                 and self.items == other.items)
+
+
+def _rk_static_view(key):
+    array = key.value.view(StaticArray)
+    array._rk_key = key
+    return array
+
+
+def _rk_static_key(array):
+    # Kept with a read-only array; a writable one (a result computed from
+    # it) is compared by its entries now.
+    key = array.__dict__.get("_rk_key")
+    if key is None:
+        value = np.array(array, dtype=object)
+        value.flags.writeable = False
+        key = _RKStaticKey(value)
+        if not array.flags.writeable:
+            array._rk_key = key
+    return key
+
+
+def _rk_static(value):
+    # A prepared value no JAX array can hold, static under `jax.jit`: a
+    # string as a `StaticStr`, an array as a read-only `StaticArray` copy of
+    # it, `None` (`missing`) as it is.
+    if value is None or isinstance(value, (StaticArray, StaticStr)):
+        return value
+    if isinstance(value, str):
+        return StaticStr(value)
+    value = np.array(value, dtype=object)
+    value.flags.writeable = False
+    return _rk_static_view(_RKStaticKey(value))
+
+
+jax.tree_util.register_pytree_node(StaticArray, lambda a: ((), _rk_static_key(a)),
+                                   lambda key, _: _rk_static_view(key))
+jax.tree_util.register_pytree_node(StaticStr, lambda s: ((), str(s)), lambda s, _: StaticStr(s))
+""", _JAX_STATIC_HOST_NAMES)
+
+# The prepared value `code` of type `T` (`_host_only`) as `prepare_data`
+# returns it, static.
+function _host_static_value(mod, code::AbstractString)
+    _jax_module_helper!(mod, "_rk_static", _JAX_STATIC_HOST)
+    union!(mod.used, _JAX_STATIC_HOST_NAMES)
+    "_rk_static(" * code * ")"
+end
+
 # Whether a record of type `T` that `prepare_data` returns as `key` has an
-# integer leaf the functions read static (`_jax_prepared_field`), at any depth.
+# integer leaf the functions read static (`_jax_prepared_field`) or a value
+# no JAX array can hold (`_host_only`), at any depth.
 _host_static_leaves(mod, key::AbstractString, @nospecialize(T)) =
     T isa Type && T <: Integer ? _jax_static_leaf(T, key, mod.static_scalars) :
+    _host_only(T) ||
     _jax_is_tuple(T) && any(k -> _host_static_leaves(mod, key * "[" * string(k - 1) * "]",
                                                      fieldtype(T, k)), 1:fieldcount(T))
 # The record `code` of type `T`, returned as `key`, with each such leaf a
-# `StaticInt` and every other field as it is.
+# `StaticInt` or a static host value and every other field as it is.
 function _host_static_record(mod, code::AbstractString, @nospecialize(T), key::AbstractString)
     _host_static_leaves(mod, key, T) || return code
+    _host_only(T) && return _host_static_value(mod, code)
     if T <: Integer
         _host_static_int!(mod)
         return "StaticInt(" * code * _jax_static_dtype_argument(T) * ")"
@@ -2322,6 +2476,14 @@ def _rk_scan_index_bound(index, index_lengths, live, table, table_lengths, tags,
         return StaticInt(0)
     return StaticInt(int(not np.any(requested & ~valid)))
 """),
+    :integer_sum => ("_rk_prepared_sum", """
+def _rk_prepared_sum(a, dtype):
+    return StaticInt(np.sum(np.asarray(a), dtype=dtype), dtype)
+"""),
+    :integer_prod => ("_rk_prepared_prod", """
+def _rk_prepared_prod(a, dtype):
+    return StaticInt(np.prod(np.asarray(a), dtype=dtype), dtype)
+"""),
     :min => ("_rk_bound_min", """
 def _rk_bound_min(a):
     \"\"\"The least entry of a prepared integer array, static (0 without entries).\"\"\"
@@ -2348,6 +2510,17 @@ def _rk_bound_span(first, last):
     d = last[block] - first[block]
     return StaticInt(int(d.max()) if d.size else -1)
 """))
+
+# Prepared field keys use the same fixed record paths as scalar demands
+# (`d[0][1]`). Dictionary keys themselves are identifiers; only these
+# structurally generated tuple indices are appended as Python source.
+function _jax_prepared_access(result::String, key::String)
+    at = findfirst('[', key)
+    at === nothing && return result * "[" * repr(key) * "]"
+    path = key[at:end]
+    occursin(r"^(?:\[[0-9]+\])+$", path) || return result * "[" * repr(key) * "]"
+    result * "[" * repr(key[1:prevind(key, at)]) * "]" * path
+end
 
 # `prepare_data`'s `lines` with the static bounds `bounds` (`(name, kind,
 # keys)`, `_jax_prepared_bounds`) added to the dict it returns, computed from
@@ -2381,7 +2554,8 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
                        "(lambda P: " * only(keys) * ", " * result * ")")
             continue
         end
-        args = [isempty(k) ? "None" : result * "[\"" * k * "\"]" for k in keys]
+        args = [isempty(k) ? "None" : _jax_prepared_access(result, k) for k in keys]
+        kind in (:integer_sum, :integer_prod) && (args[end] = last(keys))
         # Guarded read schedules use the comparison's integer literal.
         kind in (:match_count, :requested_rows) && (args[end] = last(keys))
         kind === :scan_index_bound && !isempty(last(keys)) && (args[end] = last(keys))
@@ -3316,9 +3490,13 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
         elseif T isa Type && T <: Integer
             _host_static_int!(mod)
             push!(entries, "\"" * name * "\": StaticInt(" * v.code * _jax_static_dtype_argument(T) * ")")
+        elseif _host_only(T)
+            # A string or an array of host values: static (`_host_only`).
+            push!(entries, "\"" * name * "\": " * _host_static_value(mod, v.code))
         elseif _jax_is_tuple(T) && _host_static_leaves(mod, name, T)
             # A record whose integer leaves a use needs while tracing returns
-            # them as `StaticInt`s (`_JaxPreparedRecord`).
+            # them as `StaticInt`s (`_JaxPreparedRecord`), and its strings
+            # and arrays of host values static (`_host_only`).
             record = _jax_fresh(ctx, Symbol(name, :_record))
             _jax_emit!(ctx, record * " = " * v.code)
             push!(entries, "\"" * name * "\": " * _host_static_record(mod, record, T, name))

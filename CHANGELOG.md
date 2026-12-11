@@ -2,6 +2,11 @@
 
 All notable changes to ReactiveKernels.jl are documented here, newest first.
 The nested packages under `packages/` keep their own versions and changelogs.
+ReactiveKernelsPPL, formerly `packages/ReactiveKernelsPPL`, lives in its own
+repository, [nsiccha/ReactiveKernelsPPL.jl](https://github.com/nsiccha/ReactiveKernelsPPL.jl),
+with its changelog and [documentation](https://nsiccha.github.io/ReactiveKernelsPPL.jl/).
+Its move changed no ReactiveKernels API (0.1.576 prepared for it), so it has
+no version heading here.
 
 Every landing that adds or changes public API (an export, a macro, a keyword,
 a method, or documented behaviour a dependant can rely on) bumps the patch
@@ -16,7 +21,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.646
+## 0.1.670
 
 - Portable C++ inputs can contain nested numerical vectors, matrices and
   records, including ragged and empty arrays. Their C descriptors carry
@@ -30,6 +35,284 @@ are recorded in the git history only.
 - Generated R and JavaScript bindings pack recursive input descriptors. R
   uses lists for nested arrays; JavaScript uses arrays of elements and
   refreshes memory views after allocations that can grow Wasm memory.
+
+## 0.1.669
+
+- `prepare_nonallocating`: a running sum or product along a literal axis
+  (`cumsum`/`cumprod(A; dims)`) of a float matrix computes a dotted or
+  gathered operand inside its own loop. `cumprod(1 .- h[W]; dims = 2)` is one
+  loop that reads `h` through the index matrix `W`, with no buffer for `h[W]`
+  or `1 .- h[W]`. A gather by one integer index array (`x[I]`, not a logical
+  mask) that a dotted call reads is read through `I` by that call's loop
+  instead of being copied first. Every index is still checked before anything
+  is read, with the `BoundsError` of `x[I]`. Values are unchanged. A gradient
+  adds the adjoints of gathered entries in another order, so it agrees with
+  the unfused one to rounding.
+
+## 0.1.668
+
+- `cpp_source` no longer emits a `false;` or `true;` statement for a
+  body-level early return written `c && return v` or `c || return v` that
+  more of the body follows. GCC and Clang report such a statement under
+  `-Wunused-value`, Clang even without `-Wall`. The short-circuit's own
+  value is discarded there, so the side where the return does not run now
+  continues as the missing arm of `if c; return v; end` does. This applies
+  to `@traceable` methods, `TraceableSource` bodies and RK's own recorded
+  helpers: a C++ export reaching the large-shape branch of the rising
+  factorial behind `loggamma(a + m) - loggamma(a)`, such as a Poisson or
+  negative binomial response, drew two such warnings. Where nothing
+  follows, the short-circuit's value is still the result. `jax_source` and
+  `js_source` output is unchanged.
+
+## 0.1.667
+
+- `jax_source`: the static prepared values `StaticInt`, `StaticStr` and
+  `StaticArray` are defined once per Python process. The first emitted module
+  to run their definitions keeps them in `sys.modules`, under a key derived
+  from those definitions, and every later module takes them from there, also
+  one run inside a function, as ReactiveKernelMethods runs each kernel's
+  module. Results of separately emitted modules that hold equal prepared
+  labels are then one pytree structure, so they meet in `jax.lax.cond`,
+  `scan` and `while_loop` and share `jax.jit` traces. Before, each module
+  defined the classes itself, and `cond` raised `TypeError: cond branch
+  outputs must have the same pytree structure` (`left.StaticArray` against
+  `right.StaticArray`). A module whose definitions differ, from a release that
+  changes them, keeps classes of its own. Pickled prepared data name the
+  module that defined the classes.
+
+## 0.1.666
+
+- Portable C++ hands a record's storage over field by field. A helper that
+  returns a fresh array in a tuple, `(X, count)`, gives `X` to a caller that
+  takes it by `copy(p[1])`, `p.rows`, destructuring, or a child kernel called
+  with the whole tuple that reads only that field, as a resolved method's
+  kernel calls its children. The PreWarmupHMC window update now keeps one
+  copy, of its borrowed input, instead of two. A local read whole after
+  element accesses, and an argument of a `@traceable` function that its
+  recorded source translates, hand their storage over too. A field read
+  twice or by two kernels, a record also read whole, and a read in a loop
+  keep their copies (docs/src/cpp-workspace.md, "Storage within a call").
+  That section moves there from docs/src/cpp-translations.md, which was at
+  the guide word limit.
+
+## 0.1.665
+
+- `cpp_source` translates `SpecialFunctions.erfcx` of a `Float64`, `Float32`
+  or integer operand, in both runtimes. Before, the call raised
+  `CppEmissionError` ("call to `erfcx` ... has no C++ translation or captured
+  source yet"), and so did every kernel that reaches it, among them the
+  `logcdf` and `logccdf` of the `normal` and `lognormal` distribution kernels.
+  The emitted source carries `Faddeeva_erfcx_re`, the Faddeeva Package
+  function SpecialFunctions calls, from the unchanged copy vendored under
+  `src/faddeeva/`, with its MIT license notice and three listed changes; its
+  values agree with SpecialFunctions to rounding. Static Enzyme
+  differentiates the emitted code, within about `1e-13` relative of
+  `2x erfcx(x) - 2/sqrt(pi)`, also at `x = 0`.
+
+## 0.1.664
+
+- JavaScript export translates authored immutable constructors, fields and
+  methods, including custom read-only matrices and extensions of Base methods.
+  Records preserve shared array fields, constructor checks and lazy indexing;
+  their bound numeric fields remain runtime data.
+- Custom numeric and Boolean matrix outputs use the existing row-array format,
+  materialized through their Julia `size` and `getindex` methods at the exported
+  boundary. `OUTPUTS.storage_type` lets `js_run` decode these as dense matrices.
+- Inlined control flow uses distinct labels within each JavaScript function,
+  including when a property method is inlined inside an existing loop.
+
+## 0.1.663
+
+- The portable C++ record ABI copies an array result that reads an input only
+  when an output buffer overlaps that input, so exchanging input buffers stays
+  safe. Any other such result is published straight from the input, and one
+  whose output buffer is the input it returns is left in place, unwritten.
+  A state transition that passes a large unchanged input through to its
+  output no longer allocates a snapshot of it on every call.
+
+## 0.1.662
+
+- The JavaScript bindings of `cpp_wasm_bindings` copy a typed array input
+  in one step (`TypedArray.prototype.set`) when it can only hold values the
+  input accepts: its own type (`Float64Array` for `Float64`, `BigInt64Array`
+  for `Int64`, and so on), any typed array of numbers for `Float64` and
+  `Float32`, or a narrower integer typed array for `Int32` and `UInt32`.
+  Arrays, `Bool` inputs and other typed arrays are still checked element by
+  element. Results and errors are unchanged; a large input, such as a record
+  passed back to the entry that returned it, is copied at memory speed
+  instead of one checked element at a time. Regenerate the bindings to use it.
+
+## 0.1.661
+
+- Deterministic `@scan` seeds follow their authored statement order, including
+  interleaved carried arrays. A seed may read any already-filled seed by literal
+  index, including another array's same or higher index. Reads before a seed's
+  fill, including self references and cycles, fail with a targeted error.
+
+## 0.1.660
+
+- `jax_source` with `data`: a string, or an array of strings or other values
+  that are not numbers (labels, level names), among the prepared data is
+  host metadata. `prepare_data` returns it, at the top level or as a record's
+  field at any depth, as a static `StaticStr` or read-only NumPy
+  `StaticArray`, part of the prepared data's pytree structure rather than a
+  leaf. The prepared data are then `jax.jit` arguments also when they hold
+  such values: before, an object array there made `jax.jit` raise
+  `Dtype object is not a valid JAX array type`, even where the functions
+  never read it. Numeric leaves stay traced; new metadata trace again.
+
+## 0.1.659
+
+- C++ source export translates one-operand `*`, `+`, `&`, `|` and `xor` as
+  Julia defines them: each returns its operand, and `+` of a `Bool` converts
+  it to `Int64`. They were emitted as C++ prefix operators, so `*(n)`, `|(b)`,
+  `xor(b)` and `(&)(n)` of an integer did not compile, `(&)(b)` of a `Bool`
+  variable compiled to `true`, and `+(b)` of a `Bool` had C++ type `int`.
+  The ordinary reverse derivative of `*(x)` is one. `+` and `*` of one
+  complex number return it. A one-operand comparison or `/` is refused with
+  an explanation instead of emitting invalid C++.
+
+## 0.1.658
+
+- JAX export keeps prepared-data provenance through kernel-body tuple
+  destructuring: `(modes, offset) = basis` binds each name as `basis[1]` and
+  `basis[2]` would, so a prepared integer array unpacked beside a changing
+  control still bounds a range such as `1:prod(modes)`. Padded and static
+  fields keep their extents and staticness the same way.
+
+## 0.1.657
+
+Planning a model whose likelihood reads many independent priors takes time
+linear in the priors again. The planner selects every recipe that alone
+produces a needed value and searches the rest in independent parts (0.1.599).
+It counted a route the search never keeps as a second producer: a likelihood
+term that can also be read back from its own pointwise record. The term then
+counted as a choice, every prior it reads joined one search, and that search
+tried every combination of the priors' equal routes: a `@brm` declaration
+with twelve `Beta(2, 2)` priors visited more than 30 million search nodes.
+The split now counts producers as the search keeps them, without dominated
+ones and without one that needs the value it makes, so each prior is searched
+alone (`test/test_planning_scaling.jl` "independent priors behind a term with
+a read-back route"). Every plan keeps its cost. Priors that share a sampled
+location or scale still share one search, which grows exponentially in their
+number.
+
+## 0.1.656
+
+- `jax_source` translates a comprehension over several iterators,
+  `[f(i, j) for i in a, j in b]`, as Julia's product of the iterators: an
+  array with one axis per iterator, one `jax.vmap` per axis. It used to read
+  the first iterator alone and fail with "`j` is not defined". Typed
+  comprehensions and reductions over such a generator (`sum`, `prod`,
+  `maximum`, `minimum`, `any`, `all`, with a filter or `init`) take the same
+  form; a range ending at data masks its own axis in a reduction. A
+  comprehension over several iterators whose range ends at data raises
+  `JAXEmissionError` naming the construct.
+
+## 0.1.655
+
+- Non-allocating preparation gives a gather by an integer index array of any
+  rank (`h[W]` for an index matrix `W`) a destination step that fills a
+  buffer with the index array's shape. Before, such a gather left its whole
+  statement, including a `cumsum`/`cumprod(…; dims)` around it, to one
+  allocating call.
+- `cumsum`/`cumprod` of a float matrix with a literal `dims` of 1 or 2 runs
+  RK's own loop wherever its step computes, including when it seeds or
+  reseeds its buffer. Native Enzyme reverse therefore no longer
+  differentiates Base's type-unstable accumulate pass at run time. Values are
+  Base's.
+- A `sum`/`prod`/`minimum`/`maximum(…; dims)` step checks its buffer's shape
+  without allocating. Base's `reduced_indices` boxed 80 B per call for
+  `dims = 2`.
+
+## 0.1.654
+
+- C++ broadcasts read a transposed vector or matrix operand in place:
+  `A .* v'`, `exp.(-2 .* (transpose(c) .+ lv))` and `A .+ transpose(B)`
+  follow Julia's singleton expansion and `DimensionMismatch` for the
+  transposed shape.
+- C++ source export writes slices of owned vectors and matrices with `=`,
+  `.=` and `.op=` (`P[:, t] = v`, `w[2:end] .= x`, `P[:, n] .*= 3`): indices
+  are checked first, shapes and entry conversions raise Julia's errors, and a
+  right-hand side sharing the destination's storage is read from a copy.
+- C++ `maximum` and `minimum` accept a real `init`, folding from it with
+  Julia's promoted result type; an empty collection gives `init`.
+- A new guide, C++ broadcasts and slice writes (`docs/src/cpp-broadcasts.md`),
+  holds the broadcasting section formerly in C++ arrays and the slice writes.
+- Fixes `w .= x` into a whole vector when `x` is an array or a dotted call
+  over one (`w .= v`, `w .= 2 .* v .+ 1`): 0.1.650 and 0.1.651 emitted C++
+  that did not compile (an undeclared index `r`).
+
+## 0.1.653
+
+- An `input_check!` argument that only the check reads now stays in a native
+  preparation. A plate whose cells stopped reading a bound operand (a range or
+  record whose values they read as cached invariants) dropped the work only
+  that operand needed, and with it a bound size the check named, so the
+  prepared kernel ran without the check and accepted an input of the wrong
+  length. Such a check now runs in the native kernel, as `input_check!`
+  documents, and a cached bound preparation rebinds that size with the other
+  constants.
+
+## 0.1.652
+
+- JavaScript export translates Julia's one-operand `*` of an `Int64` or
+  `Float64` and one-operand `&`, `|` and `xor` of an `Int64` as the operand
+  itself, as Julia defines them. They were refused before. `Bool` operands
+  already followed Julia's methods: `+(::Bool)` and `-(::Bool)` are `Int64`.
+- JAX export computes `+` and `-` of `Bool`s as Julia does, on `Int64`
+  values: `true + true` is `2`, `true - false` is `1`, `-true` is `-1` and
+  `+(true)` is `1`. Before, `+` of two bools was JAX's logical or, so
+  `true + true` silently gave `1`, and `-` of a bool was a Python error.
+  Scalars, `Vector{Bool}` arithmetic and broadcasts are covered.
+
+## 0.1.651
+
+- JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
+  `Bool` elements, including numeric vector views and `Int64` ranges.
+  The constructor converts elements into fresh storage using a runtime
+  loop, including when source and destination types match. Numeric-to-Bool
+  conversion accepts only zero and one and throws `InexactError` otherwise.
+- JavaScript `first`/`last` reads supported vectors, including nested vectors
+  and records, through the same checked indexing as `x[i]`.
+
+## 0.1.650
+
+- C++ broadcasts accept matrix operands alongside vectors and scalars. Each
+  runtime axis follows Julia's singleton expansion and empty-axis semantics;
+  incompatible axes fail before element evaluation. Fused operations retain
+  column order, lazy branches, input ownership and atomic output publication.
+
+## 0.1.649
+
+- C++ source export supports scalar chained comparisons such as
+  `lower <= value <= upper` in both runtimes. Shared operands are evaluated
+  once, and later operands run only if the earlier comparisons succeed.
+  The emitted control flow supports ordinary reverse differentiation.
+
+## 0.1.648
+
+- Lazy object endpoint calls preserve compatible explicit caller declarations,
+  including an `Int64` input read by `Real` endpoints. The selected endpoint
+  retains its own runtime checks, and typed caller locals still convert.
+
+## 0.1.647
+
+JAX export preserves prepared integer-array fields through records that also
+contain changing arguments, including helper and nested kernel calls.
+Data-only `sum` and `prod` results needed by ranges or sizes are computed by
+`prepare_data`; arithmetic-only uses remain traced. Changing controls remain
+ordinary differentiable inputs, and data-dependent iteration retains loops.
+
+## 0.1.646
+
+- The warning RK prints when it prepares a native Enzyme reverse gradient in
+  a process with more than one thread, on an Enzyme that cannot report its
+  repairs (0.1.642), now advises only moving Enzyme to the dogfood tip, which
+  carries repair `concurrent_gc_safepoints`. It no longer suggests one-thread
+  processes. It also says why a default Julia 1.12 or later process warns:
+  that process starts an interactive thread and runs the main task there,
+  and interactive threads count. When it warns is unchanged.
 
 ## 0.1.645
 

@@ -1,0 +1,111 @@
+# Authored immutable records retain their fields, including shared arrays.
+# Constructors and methods translate from Julia code; there is no matrix- or
+# model-specific substitute for the user's implementation.
+function _js_builtin_module(m::Module)
+    while true
+        m in _JS_TABLE_ONLY && return true
+        p = parentmodule(m)
+        p === m && return false
+        m = p
+    end
+end
+
+_js_record_type(T) = T isa DataType && isconcretetype(T) && isstructtype(T) &&
+    !ismutabletype(T) && !(T <: Function) && !_js_builtin_module(parentmodule(T))
+
+function _js_new_record(ir, T, fields)
+    length(fields) == fieldcount(T) ||
+        _js_error(ir.fn.mod, "partially initialized `", T, "` has no JavaScript translation")
+    items = ["[" * _js_string_literal(k) * "]: " * _js_runtime(ir.fn.mod, v).code
+             for (k, v) in zip(fieldnames(T), fields)]
+    # Evaluate field expressions exactly once at construction. Freezing the
+    # record preserves immutable fields without freezing its array contents.
+    _js_rt("Object.freeze({ " * join(items, ", ") * " })", T; pure = false)
+end
+
+function _js_record_call(ir, f, args, T)
+    f isa Core.Builtin && return nothing
+    # Keep the existing distribution translation/refusal ahead of generic
+    # records; those laws have their own supported numerical implementation.
+    _js_distributions_law(f, args) && return nothing
+    f === Base.oneto && return _js_call!(ir, Base.OneTo, args, T)
+    if f === Base.tail && length(args) == 1 && _js_type(args[1]) <: Tuple
+        x = only(args)
+        return _JsTuple(Any[_js_call!(ir, getfield, Any[x, _js_static(i)], fieldtype(_js_type(x), i))
+                            for i in 2:fieldcount(_js_type(x))], T)
+    end
+    if f === checkindex && length(args) == 3 && args[1] isa _JsVal && args[1].static &&
+       args[1].value === Bool && _js_isrange(args[2]) && _js_isint(args[3])
+        range = _js_range!(ir, args[2], "axis")
+        index = _js_simple!(ir, args[3], "index")
+        return _js_rt(index.code * " >= " * _js_range_start(range) * " && " *
+                      index.code * " <= " * _js_range_stop(range), Bool; prec = _JS_AND)
+    end
+    if f isa Type && _js_record_type(T)
+        _js_flush!(ir)
+        return first(_js_inline!(ir.fn, f, args, "record"))
+    end
+    custom = any(a -> _js_record_type(_js_type(a)), args)
+    if custom && _js_table_only(f)
+        types = Tuple{(_js_argtype(a) for a in args)...}
+        method = which(f, types)
+        if !_js_builtin_module(method.module)
+            # A user may extend a Base function or overload getproperty. The
+            # selected method, not the function's defining module, owns it.
+            f === getproperty || return _js_helper_call!(ir, f, args, T)
+            _js_flush!(ir)
+            return _js_narrow(first(_js_inline!(ir.fn, f, args, "property")), T)
+        end
+        if f in (getproperty, size, axes, length, checkbounds)
+            _js_flush!(ir)
+            return first(_js_inline!(ir.fn, f, args, "value"))
+        end
+        if f === Base.throw_boundserror && length(args) == 2 &&
+           _js_type(args[1]) <: AbstractArray && _js_type(args[2]) <: Tuple
+            dims = _js_call!(ir, size, Any[args[1]], NTuple{ndims(_js_type(args[1])),Int})
+            dims = _js_runtime(ir.fn.mod, dims).code
+            indices = _js_runtime(ir.fn.mod, args[2]).code
+            _js_use!(ir.fn.mod, :JuliaError)
+            return _js_rt("throw new JuliaError(\"BoundsError\", \"attempt to access \" + " *
+                dims * ".join(\"×\") + " * _js_string_literal(" " * string(_js_type(args[1])) * " at index [") *
+                " + " * indices * ".join(\", \") + \"]\")", Union{}; pure = false)
+        end
+    end
+    if f in (Base.checkbounds_indices, Base.checkindex,
+             Base.require_one_based_indexing, Base.has_offset_axes)
+        _js_flush!(ir)
+        return first(_js_inline!(ir.fn, f, args, "bounds"))
+    end
+    nothing
+end
+
+# Only exported matrix values are materialized. Within a plan, authored
+# methods keep the compact record and read its shared fields directly.
+function _js_collect_record_matrix(A::AbstractMatrix{T}) where T
+    result = Matrix{T}(undef, size(A, 1), size(A, 2))
+    for j in 1:size(A, 2), i in 1:size(A, 1)
+        result[i, j] = A[i, j]
+    end
+    result
+end
+
+_js_record_matrix(T) = _js_record_type(T) && T <: AbstractMatrix && eltype(T) <: _JsMatrixElement
+_js_storage_type(T) = _js_record_matrix(T) ? Matrix{eltype(T)} : T
+
+function _js_export_value!(fn, value)
+    T = _js_type(value)
+    _js_record_matrix(T) || return value
+    ir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
+    _js_helper_call!(ir, _js_collect_record_matrix, Any[value], _js_storage_type(T))
+end
+
+function _js_bound_record(mod, x, hint)
+    T = typeof(x)
+    _js_record_type(T) || return _js_static(x)
+    fields = [_js_bound(mod, getfield(x, k), string(hint, "_", k)) for k in fieldnames(T)]
+    items = ["[" * _js_string_literal(k) * "]: " * _js_runtime(mod, v).code
+             for (k, v) in zip(fieldnames(T), fields)]
+    name = _js_module_name!(mod, "_rk_bound_", hint)
+    push!(mod.defs, "const " * name * " = Object.freeze({ " * join(items, ", ") * " });")
+    _js_rt(name, T; ref = true)
+end

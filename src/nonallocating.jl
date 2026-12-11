@@ -262,6 +262,60 @@ struct _AccumulateStep{F,D}
 end
 _AccumulateStep(f::F, dims::Int) where {F} = _AccumulateStep{F,dims}(f)
 @inline (op::_AccumulateStep{F,D})(A) where {F,D} = op.f(A; dims = D)
+# A float matrix along either axis runs RK's own loop into a fresh matrix.
+# Base reaches the `dims = 2` pass through a function barrier it documents as
+# not type stable, which native Enzyme reverse dispatches at run time on every
+# gradient: through this call when a step seeds or reseeds its buffer, and
+# through the destination-passing method that fills it otherwise.
+@inline function (op::_AccumulateStep{F,D})(A::Matrix{T}) where
+        {F<:Union{typeof(cumsum),typeof(cumprod)},D,T<:Base.IEEEFloat}
+    D == 1 || D == 2 || return op.f(A; dims = D)
+    _rk_accumulate!(_rk_accumulate_op(op.f), similar(A), A, D)
+end
+# A running scan over an operand it reads lazily (`_decompose_scan_operand`):
+# a broadcast, or an index gather, of the values the authored call would
+# have materialized first. Called, it materializes them and scans the result.
+@inline (op::_AccumulateStep)(bc::Base.Broadcast.Broadcasted) =
+    op(Base.Broadcast.materialize(bc))
+
+_rk_accumulate_op(::typeof(cumsum)) = Base.add_sum
+_rk_accumulate_op(::typeof(cumprod)) = Base.mul_prod
+
+# Base's `accumulate!` along axis `d` of a matrix: each line's first entry,
+# then `f` of the previous result and the next entry, in order, so the values
+# are those of `cumsum(A; dims = d)`/`cumprod(A; dims = d)`. `A` has `B`'s
+# axes: a matrix, an index gather, or a broadcast that
+# `Broadcast.preprocess` prepared (`_rk_scan_at`). Each entry of a lazy
+# operand is computed where the loop reads it, so the scan and its operand
+# are one loop.
+@inline function _rk_accumulate!(f, B::Matrix, A, d::Int)
+    m, n = size(B)
+    if d == 1
+        for j in 1:n
+            m == 0 && break
+            tmp = _rk_scan_at(A, 1, j)
+            @inbounds B[1, j] = tmp
+            for i in 2:m
+                tmp = f(tmp, _rk_scan_at(A, i, j))
+                @inbounds B[i, j] = tmp
+            end
+        end
+    elseif n > 0
+        for i in 1:m
+            @inbounds B[i, 1] = _rk_scan_at(A, i, 1)
+        end
+        for j in 2:n, i in 1:m
+            @inbounds B[i, j] = f(B[i, j - 1], _rk_scan_at(A, i, j))
+        end
+    end
+    B
+end
+
+# Entry `(i, j)` of a scan's operand, inside its axes. A prepared broadcast
+# reads it as Base's broadcast loop does after its bounds check.
+@inline _rk_scan_at(A::AbstractMatrix, i::Int, j::Int) = @inbounds A[i, j]
+@inline _rk_scan_at(bc::Base.Broadcast.Broadcasted, i::Int, j::Int) =
+    @inbounds Base.Broadcast._broadcast_getindex(bc, CartesianIndex(i, j))
 
 """
 The reduction `logsumexp(A; dims)` starts with (LogExpFunctions'
@@ -291,6 +345,60 @@ end
 "Slice or gather (`x[idx...]`); in-place layers may copy into a destination."
 struct _GatherStep end
 @inline (::_GatherStep)(x, idx...) = x[idx...]
+
+"""
+    _IndexGather(x, I)
+
+The values of `x[I]` for one integer index array `I` of any rank, read where
+they are used instead of copied first: entry `k` is `x[I[k]]`, and the array
+has `I`'s axes. The decomposition builds one for an operand `x[I]` of a
+broadcast or of a running scan (`_decompose_index_gather`), so the loop that
+consumes it reads `x` through `I` itself and `x[I]` takes no buffer and no pass
+of its own. Built, it checks every index in `I` against `x`'s linear indices
+and throws the `BoundsError` `x[I]` would, before any entry is read. Each
+check is a spelled-out integer comparison: under reverse-mode Enzyme on Julia
+1.12, per-element `checkbounds` calls allocate (see the lane gathers in the
+MutatingFunctions extension). `x` and `I` are read, never written.
+"""
+struct _IndexGather{T,N,X<:AbstractArray{T},I<:AbstractArray{<:Integer,N}} <: AbstractArray{T,N}
+    x::X
+    idx::I
+    function _IndexGather(x::X, idx::I) where {T,N,X<:AbstractArray{T},
+                                               I<:AbstractArray{<:Integer,N}}
+        # A Bool array is a logical mask, which `x[I]` reads otherwise.
+        eltype(I) <: Bool && throw(ArgumentError("an index gather reads integer indices, not a logical mask"))
+        lo, hi = firstindex(x), lastindex(x)
+        for j in idx
+            (lo <= j <= hi) || throw(BoundsError(x, j))
+        end
+        new{T,N,X,I}(x, idx)
+    end
+end
+Base.size(g::_IndexGather) = size(g.idx)
+Base.axes(g::_IndexGather) = axes(g.idx)
+# Indexed as `I` is, so Base's loops over it (a broadcast's, a reduction's)
+# take the path they take over `x[I]` itself, an `Array` when `I` is one.
+Base.IndexStyle(::Type{<:_IndexGather{T,N,X,I}}) where {T,N,X,I} = IndexStyle(I)
+@inline _index_in_axis(ax, k::Int) = first(ax) <= k <= last(ax)
+Base.@propagate_inbounds function Base.getindex(g::_IndexGather, k::Int)
+    @boundscheck (firstindex(g.idx) <= k <= lastindex(g.idx)) || throw(BoundsError(g, k))
+    @inbounds g.x[g.idx[k]]
+end
+Base.@propagate_inbounds function Base.getindex(g::_IndexGather, k1::Int, k2::Int,
+                                                ks::Int...)
+    k = (k1, k2, ks...)
+    # Other than one index per axis (trailing singletons), through the linear
+    # index Base's `LinearIndices` gives them, with its bounds check.
+    length(k) == ndims(g.idx) || return g[LinearIndices(g.idx)[k...]]
+    @boundscheck all(map(_index_in_axis, axes(g.idx), k)) || throw(BoundsError(g, k))
+    @inbounds g.x[g.idx[k...]]
+end
+# What `x[I]` shares memory with is what `x` and `I` do; a broadcast or a
+# scan that writes over either reads a copy.
+Base.dataids(g::_IndexGather) = (Base.dataids(g.x)..., Base.dataids(g.idx)...)
+Base.unaliascopy(g::_IndexGather) = _IndexGather(Base.unaliascopy(g.x), Base.unaliascopy(g.idx))
+# A running scan of an index gather it reads lazily (`_AccumulateStep` above).
+@inline (op::_AccumulateStep)(g::_IndexGather) = op(copy(g))
 
 # The extra operands are live during the stores that follow the copy. They
 # let the destination driver protect a previous result passed back as a view.
@@ -630,6 +738,10 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
         return _decompose_call(ctx,
             node.head === Symbol("'") ? :adjoint : :transpose,
             Any[node.args[1]])
+    if node.head === :ref && length(node.args) == 2 && allow_lazy_broadcast
+        gather = _decompose_index_gather(ctx, node.args[1], node.args[2])
+        gather === nothing || return gather
+    end
     node.head === :ref && length(node.args) >= 2 &&
         return _decompose_getindex(ctx, node.args[1], node.args[2:end])
     node.head === :. && length(node.args) == 2 &&
@@ -819,6 +931,8 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         dimsval === nothing && return nothing
         axis = something(dimsval)
         axis isa Int || return nothing
+        fused = _decompose_scan_operand(ctx, f, axis, only(positional))
+        fused === nothing || return fused
         decomposed = _decompose_arguments(ctx, positional, false)
         decomposed === nothing && return nothing
         args, types = decomposed
@@ -1628,6 +1742,13 @@ function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
     _decompose(ctx, raw, true)
 end
 
+# An index a gather step reads: a scalar, range, colon or integer vector
+# (`_LaneIndex`), or an integer array of any rank, whose shape the result
+# takes (`haz[lagwin]` for an index matrix `lagwin`). Before, an index matrix
+# left the whole statement to one opaque allocating call, so a `cumsum` or
+# `cumprod(…; dims)` beside it never reached its own destination step.
+_gather_index_type(t) = t isa Type && (t <: _LaneIndex || t <: AbstractArray{<:Integer})
+
 function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     dx = _decompose(ctx, xraw, false)
     dx === nothing && return nothing
@@ -1644,7 +1765,7 @@ function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     isconcretetype(T) && isbitstype(T) &&
         return (Expr(:call, GlobalRef(Base, :getindex), dx[1], idxs...), T)
     dx[2] isa Type && dx[2] <: AbstractArray || return nothing
-    all(t -> t isa Type && t <: _LaneIndex, itypes) || return nothing
+    all(_gather_index_type, itypes) || return nothing
     if any(t -> t <: Integer, itypes)
         # A slice drops its scalar axes. An all-scalar read may return a
         # mutable element of the input, which cannot seed a destination.
@@ -1657,6 +1778,68 @@ function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     # every other shape takes the same view-plus-materialize computation the
     # in-place layer applies below, so behavior never regresses.
     (_emit_step!(ctx, _GatherStep(), T, dx[1], idxs...), T)
+end
+
+# An operand `x[I]` of an enclosing broadcast or running scan, for one integer
+# index array `I` (any rank; a range included, a Bool mask not): the values
+# read through `I` where they are used (`_IndexGather`), not copied into a
+# buffer of their own first. `x` and `I` are evaluated in the order `x[I]`
+# evaluates them, and every index is checked before any entry is read, as
+# `x[I]` checks them. `nothing`, with no step left behind, for any other read:
+# the caller decomposes it as a gather (`_decompose_getindex`).
+function _decompose_index_gather(ctx::_FusedDecomposition, xraw, iraw)
+    (_nonalloc_mentions(iraw, :end) || _nonalloc_mentions(iraw, :begin)) &&
+        return nothing
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    dx = _decompose(ctx, xraw, false)
+    di = dx === nothing ? nothing : _decompose(ctx, iraw, false)
+    if di !== nothing
+        X, I = dx[2], di[2]
+        if X isa DataType && isconcretetype(X) && X <: AbstractArray &&
+           I isa DataType && isconcretetype(I) && I <: AbstractArray{<:Integer} &&
+           !(eltype(I) <: Bool)
+            G = _static_type(_IndexGather, X, I)
+            G isa DataType && isconcretetype(G) && G <: _IndexGather &&
+                return (Expr(:call, GlobalRef(@__MODULE__, :_IndexGather),
+                             dx[1], di[1]), G)
+        end
+    end
+    resize!(ctx.stmts, marks[1])
+    resize!(ctx.ops, marks[2])
+    resize!(ctx.caches, marks[3])
+    nothing
+end
+
+# `cumsum`/`cumprod(A; dims = axis)` whose operand `A` is elementwise: a
+# dotted call, kept lazy as inside an enclosing broadcast, or an index gather
+# (`_IndexGather`). The scan computes each entry of `A` where its loop reads
+# it (`_rk_accumulate!`), so `A` takes no buffer and no pass of its own: one
+# loop carries the recurrence along `axis` and evaluates the operand.
+# Covered: a float matrix along either axis, the destination method's
+# shapes. `nothing`, with no step left behind, for any other operand: the
+# caller then materializes it as before.
+function _decompose_scan_operand(ctx::_FusedDecomposition, f, axis::Int, raw)
+    (axis == 1 || axis == 2) || return nothing
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    d = _decompose(ctx, raw, true)
+    if d !== nothing
+        expr, A = d
+        M = if A isa DataType && A <: Base.Broadcast.Broadcasted
+            _static_type(Base.Broadcast.materialize, A)
+        elseif A isa DataType && A <: _IndexGather
+            _static_type(copy, A)
+        else
+            nothing
+        end
+        if M isa DataType && isconcretetype(M) && M <: Matrix{<:Base.IEEEFloat} &&
+           _static_dims_type(f, axis, M) === M
+            return (_emit_step!(ctx, _AccumulateStep(f, axis), M, expr), M)
+        end
+    end
+    resize!(ctx.stmts, marks[1])
+    resize!(ctx.ops, marks[2])
+    resize!(ctx.caches, marks[3])
+    nothing
 end
 
 # Whether an index expression reads `endpoint` (`end` or `begin`) of the

@@ -33,6 +33,67 @@ const NA_AD_BACKEND = AutoEnzyme(mode = Enzyme.Reverse)
     end
 end
 
+# A gather by an index matrix and the running product beside it are
+# destination steps; the derivative calls neither Base's `cumprod` pass, which
+# native Enzyme differentiates at run time, nor anything else unstable.
+@testset "reverse through an index-matrix gather and a running product" begin
+    spec = @kernel index_matrix_scan_reverse(h::Vector{Float64}, W::Matrix{Int},
+            D::Matrix{Int}) = begin
+        U = cumprod(1 .- h[W]; dims = 2)
+        S = cumsum(U .* h[W]; dims = 1)
+        R = sum(S[D]; dims = 2)
+        score = sum(abs2, R)
+    end
+    reference(h, W, D) = sum(abs2,
+        sum(cumsum(cumprod(1 .- h[W]; dims = 2) .* h[W]; dims = 1)[D]; dims = 2))
+    n, m = 12, 5
+    W = [min(c + j - 1, n) for c in 1:n, j in 1:m]
+    D = [t - l >= 1 ? l * n + t - l : 1 for t in 1:n, l in 0:(m - 1)]
+    kernel = prepare_nonallocating(spec; have = (:h, :W, :D), want = :score)
+    h = [0.1 + 0.05 * sin(t) for t in 1:n]
+    reverse = prepare_ad(kernel, NA_AD_BACKEND, h, W, D; active = :h,
+                         type_stability = :error, type_stability_level = :all)
+    for h in (h, h .+ 0.01)
+        gradient = similar(h)
+        value, _ = ad_value_and_gradient!(reverse, gradient, h, W, D)
+        @test value ≈ reference(h, W, D)
+        @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, x -> reference(x, W, D), h)[1]
+    end
+end
+
+# A running scan that reads its broadcast operand in its own loop, with a
+# column and a row extruded along the matrix and an index gather inside:
+# Enzyme reverses the one loop, and the gradient is the ordinary program's.
+@testset "reverse through a running scan of a lazy operand" begin
+    spec = @kernel lazy_scan_reverse(p::Vector{Float64}, A::Matrix{Float64},
+            W::Matrix{Int}, r::Matrix{Float64}) = begin
+        s = p[1]
+        P = cumprod(1 .- s .* A .* p[W]; dims = 2)
+        Q = cumsum(exp.(P) .* p .+ r; dims = 1)
+        score = sum(abs2, Q)
+    end
+    reference(p, A, W, r) = sum(abs2,
+        cumsum(exp.(cumprod(1 .- p[1] .* A .* p[W]; dims = 2)) .* p .+ r; dims = 1))
+    m, n = 6, 4
+    A = [0.1 * sin(i + 2j) for i in 1:m, j in 1:n]
+    W = [mod1(i + j, m) for i in 1:m, j in 1:n]
+    r = [0.3 * j for _ in 1:1, j in 1:n]
+    kernel = prepare_nonallocating(spec; have = (:p, :A, :W, :r), want = :score)
+    reverse = prepare_ad(kernel, NA_AD_BACKEND, ones(m), A, W, r; active = :p,
+                         type_stability = :error, type_stability_level = :all)
+    # Behind a function barrier, so the preparation's type is known where it
+    # is called.
+    warm_bytes(prep, g, p) = (ad_value_and_gradient!(prep, g, p, A, W, r);
+                              @allocated ad_value_and_gradient!(prep, g, p, A, W, r))
+    for p in ([0.2 + 0.1 * cos(i) for i in 1:m], fill(0.3, m))
+        gradient = similar(p)
+        value, _ = ad_value_and_gradient!(reverse, gradient, p, A, W, r)
+        @test value == reference(p, A, W, r)
+        @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, x -> reference(x, A, W, r), p)[1]
+        @test warm_bytes(reverse, gradient, p) == 0
+    end
+end
+
 @testset "reverse owns its Cholesky factor storage" begin
     standard = @kernel stock_factor_entry(A) = begin
         L = cholesky(Symmetric(A)).L

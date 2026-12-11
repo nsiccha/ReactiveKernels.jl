@@ -39,7 +39,7 @@ of the record, and a vector port's derivative has that field's length. Every
 other field is constant, a matrix or a tuple included. A data matrix times a
 parameter vector is the typical case: a basis `Matrix` that the data entry of
 an `@rkppl` program computes is an input of its sampler entry. A null input
-record returns status 1, as the other null pointers do.
+record also returns status 1.
 
 ## How the derivative is computed
 
@@ -103,8 +103,8 @@ backend-only reproducer is `benchmark/repro_enzyme_frozen_owned_pair.ll`.
 
 A kernel that allocates arrays of different element types, such as `Float64`
 values beside `Int64` indices, needs libEnzyme `8d0630fb` or later when clang
-keeps the allocation's call out of line, as it does in a large kernel such as
-EpiNow2's `@rkppl` sampler. The portable runtime keeps each array of a call as
+keeps the allocation's call out of line, as in EpiNow2's `@rkppl` sampler.
+The portable runtime keeps each array of a call as
 one block, a header that links it to the call's other blocks through a
 `void*` field, then the elements (ReactiveKernels 0.1.565 and later). Earlier
 builds merge the element types of every block reached through that list and
@@ -115,16 +115,18 @@ the header and the elements were two allocations (Enzyme snag
 
 The portable runtime emits each called body as a function of its own
 (ReactiveKernels 0.1.578 and later), which clang may keep out of line. Their
-derivatives need libEnzyme `2011d7dd` or later, for three fixes. Before
+derivatives need libEnzyme `8c0a239e` or later, for four fixes. Before
 `7d840bbb` (Enzyme snag `reverse-cache-si-a9d3a3c2`), Enzyme sizes a nested
 loop's tape before the inner loop's guard, so an inner loop running fewer
 iterations than clang's unroll factor, none included, stops the derivative
 with a division by zero (SIGFPE). Before `9bd0b0ba`
 (`static-enzyme-se-cda84616`), a function taking a constant matrix and
-allocating an array crashes the derivative with a segmentation fault. Before
-`2011d7dd` (`static-enzyme-ty-b199f209`), a loop filling an allocated array
-and reading its previous element only past the first iteration stops with
-`Illegal updateAnalysis`. Each snag has a Julia-free reproducer.
+allocating an array crashes the derivative with a segmentation fault. A loop
+filling an allocated array and reading its previous element only past the
+first iteration stops with `Illegal updateAnalysis` before `2011d7dd`
+(`static-enzyme-ty-b199f209`), and `Erased value with a use` before
+`8c0a239e` (`static-c-dgemv-r-f67bf85d`). Each snag has a Julia-free
+reproducer.
 
 Enzyme's derivative of `lgamma` calls a `digamma` function (`digammaf` for
 `float`) that no C library provides. When the kernel translates `loggamma`,
