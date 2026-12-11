@@ -93,6 +93,38 @@ end
     @test length(_input_check_blocks.graph.checks) == 1
 end
 
+# A bound size that only the check reads. The bound range and record leave the
+# plate's operands (its cells read their cached invariants), and the work only
+# they needed leaves the plan; the size the check names stays (todo `0r7gp8k`).
+input_check_size(x, n) = (length(x) == n ||
+    throw(DimensionMismatch("length $(length(x)) ≠ $n")); nothing)
+@kernel _input_check_window(x, n, window, settings) = begin
+    selected = view(x, window)
+    y = plate(selected) do value
+        settings.gain * value + settings.offset
+    end
+    return y
+end
+RK.input_check!(_input_check_window, :x, input_check_size, :x, :n)
+
+@testset "a bound size only the check reads" begin
+    have = (:x, :n, :window, :settings)
+    cache = PreparationCache()
+    for n in (0, 3, 17)
+        bound = (; n, window = 1:n, settings = (; gain = 2.0, offset = 0.1))
+        fresh = prepare(_input_check_window; have, want = :y, bound)
+        @test occursin("input_check_size", string(code_expr(fresh)))
+        # A cached preparation rebinds the size with the other constants.
+        cached = prepare!(cache, _input_check_window; have, want = :y, bound)
+        for cut in (fresh, cached)
+            x = collect(1.0:n)
+            @test cut(x) == 2.0 .* x .+ 0.1
+            @test_throws DimensionMismatch cut(ones(n + 1))
+            n > 0 && @test_throws DimensionMismatch cut(ones(n - 1))
+        end
+    end
+end
+
 @kernel _input_check_names(x::Vector{Float64}) = begin
     y = 2 .* x
 end
