@@ -52,12 +52,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     log_sigma::Float64 = unconstrained[5]
 
     # Only σ carries a support transform: σ = exp(log_σ), log|dσ/dlog_σ| = log_σ.
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     parameters = (; beta1, beta2, beta3, beta4, sigma)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta1, beta2, beta3, beta4, sigma), log_sigma)
 
     # Transformed DATA: log-response, plus the mean and SAMPLE sd of height used to

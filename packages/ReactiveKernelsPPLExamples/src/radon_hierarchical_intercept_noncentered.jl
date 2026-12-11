@@ -93,14 +93,14 @@ using LogExpFunctions: logistic, log1pexp
 
     # sigma = exp(log_sigma); log|dsigma/dlog_sigma| = log_sigma. Bidirectional
     # edges so either sigma or log_sigma may be authoritative.
-    log_sigma_alpha::Float64 = log(sigma_alpha)
     sigma_alpha::Float64 = exp(log_sigma_alpha)
-    log_sigma_y::Float64 = log(sigma_y)
+    @recipe log_sigma_alpha::Float64 = log(sigma_alpha)
     sigma_y::Float64 = exp(log_sigma_y)
+    @recipe log_sigma_y::Float64 = log(sigma_y)
     log_jacobian::Float64 = log_sigma_alpha + log_sigma_y
 
     parameters = (; alpha_raw, beta, mu_alpha, sigma_alpha, sigma_y)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; alpha_raw, beta, mu_alpha, sigma_alpha, sigma_y),
          log_sigma_alpha + log_sigma_y)
 

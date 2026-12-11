@@ -25,8 +25,8 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
 
     # Positive support for the population effects scale. Either τ or log_τ may
     # be an authoritative HAVE value, as in the Eight Schools graph.
-    log_τ::Float64 = log(τ)
     τ::Float64 = exp(log_τ)
+    @recipe log_τ::Float64 = log(τ)
 
     # Stan's O(K) pivot-coordinate transform, inlined because it is new to this
     # example. It maps K - 1 free coordinates to K effects with zero sum.
@@ -52,7 +52,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
     # joint producer shares the constrained values when both they and the total
     # sampler-space Jacobian are requested.
     parameters = (; α_s2z, τ, effects_s2z)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; α_s2z, τ, effects_s2z),
          log_τ + sum_to_zero_log_jacobian)
 

@@ -29,7 +29,7 @@ end
 @kernel rk_log1pexp_graph(x::Real) = begin
     value::Float64 = _rk_log1pexp_value(x)
     q::Float64 = exp(-abs(x))
-    (value, partial::Float64) = (max(x, 0.0) + log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
+    @recipe (value, partial::Float64) = (max(x, 0.0) + log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
     return value, partial
 end
 
@@ -80,7 +80,7 @@ const rk_log1pexp = scalar_derivative_rule(rk_log1pexp_graph;
 @kernel _vector_softplus_graph(x::Float64) = begin
     value::Float64 = _vector_softplus_value(x)
     q::Float64 = exp(-abs(x))
-    (value, partial::Float64) = (max(x, 0.0) + log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
+    @recipe (value, partial::Float64) = (max(x, 0.0) + log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
     return value, partial
 end
 

@@ -18,7 +18,7 @@
 @_record_source @inline _vector_log_value(x::Float64) = SLEEFPirates.log(x)
 @kernel _vector_log_graph(x::Float64) = begin
     value::Float64 = _vector_log_value(x)
-    (value, partial::Float64) = (log(x), inv(x))
+    @recipe (value, partial::Float64) = (log(x), inv(x))
     return value, partial
 end
 const _vector_log = scalar_derivative_rule(_vector_log_graph;

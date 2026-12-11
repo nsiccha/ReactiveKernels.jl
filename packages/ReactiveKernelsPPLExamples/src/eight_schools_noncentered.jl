@@ -27,12 +27,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
 
     # tau = exp(log_tau); log|dtau/dlog_tau| = log_tau. Bidirectional edges so
     # either tau or log_tau may be the authoritative HAVE value.
-    log_tau::Float64 = log(tau)
     tau::Float64 = exp(log_tau)
+    @recipe log_tau::Float64 = log(tau)
     log_jacobian::Float64 = log_tau
 
     parameters = (; theta_trans, mu, tau)
-    (parameters, log_jacobian::Float64) = ((; theta_trans, mu, tau), log_tau)
+    @recipe (parameters, log_jacobian::Float64) = ((; theta_trans, mu, tau), log_tau)
 
     # Priors: theta_trans ~ Normal(0,1), mu ~ Normal(0,5), tau ~ HalfCauchy(0,5)
     # (the lower=0 constraint carries the half; Stan drops the log2 constant).

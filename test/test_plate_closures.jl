@@ -68,19 +68,20 @@ end
     return cells
 end
 
-# A recipe-computed local, read before its own statement.
+# A recipe-computed local read by the cells (defined above them: a statement
+# reads only names defined before it, decision 1c6l3c5).
 @kernel _closure_derived(x, d) = begin
+    shifted = x .+ 1.0
     cells = plate(eachindex(d), d) do s, dd
         shifted[s] * dd
     end
-    shifted = x .+ 1.0
     return cells
 end
 @kernel _closure_derived_ref(x, d) = begin
+    shifted = x .+ 1.0
     cells = plate(eachindex(d), d, Ref(shifted)) do s, dd, shifted
         shifted[s] * dd
     end
-    shifted = x .+ 1.0
     return cells
 end
 

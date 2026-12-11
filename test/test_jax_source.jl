@@ -2542,6 +2542,75 @@ end
     end
 end
 
+# A ragged row stored padded, broadcast beside an unpadded array (todo
+# 2026-11-12T20-59-16-594-0smnvvu; sweep todo 2026-12-11T14-19-29-604-1ei0upo,
+# decision 0qvzfus): the result takes Julia's broadcast length, a row of
+# length one is repeated, and lengths Julia cannot broadcast raise its
+# DimensionMismatch instead of returning a number.
+@kernel jax_ragged_row_minus_matrix(a::Float64, X::Vector{Vector{Float64}},
+                                    M::Matrix{Float64}) = begin
+    lp = plate(X, Ref(M)) do xr, Ms
+        x = vcat(a, xr)
+        sum((x .- Ms) .^ 2)
+    end
+    total = sum(lp)
+    return total
+end
+@kernel jax_ragged_row_times_vector(a::Float64, X::Vector{Vector{Float64}},
+                                    w::Vector{Float64}) = begin
+    lp = plate(X, Ref(w)) do xr, ws
+        sum(a .* xr .* ws)
+    end
+    total = sum(lp)
+    return total
+end
+
+@testset "jax_source: a ragged row beside an unpadded array takes Julia's broadcast length" begin
+    M = [0.1 0.2; 0.3 0.4; 0.5 0.6]
+    cases = (
+        # rows of the matrix's length (3) and of length one
+        (jax_ragged_row_minus_matrix, (:a, :X, :M), [[1.0, 2.0], Float64[]], M),
+        # rows of length three, one and zero beside a vector of length one
+        (jax_ragged_row_times_vector, (:a, :X, :w), [[1.0, 2.0, 3.0], [4.0], Float64[]], [0.5]),
+        # rows of length three and one beside a vector of length three
+        (jax_ragged_row_times_vector, (:a, :X, :w), [[1.0, 2.0, 3.0], [4.0]], [0.5, -1.0, 2.0]),
+    )
+    mismatched = (
+        # a row of length two beside three matrix rows
+        (jax_ragged_row_minus_matrix, (:a, :X, :M), [[1.0, 2.0], [3.0]], M),
+        # an empty row beside a vector of length three
+        (jax_ragged_row_times_vector, (:a, :X, :w), [[1.0, 2.0, 3.0], Float64[]], [0.5, -1.0, 2.0]),
+    )
+    for (spec, have, X, A) in (cases..., mismatched...)
+        text = string(jax_source(spec; have, want = :total))
+        @test occursin("_rk_fit_length(", text)
+        @test occursin("DimensionMismatch", text)
+    end
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for (spec, have, X, A) in cases
+            native = prepare(spec; have, want = :total)
+            src = jax_source(spec; have, want = :total)
+            r = rk_jax_evaluate(src, "kernel", (0.7, X, A); grad = true)
+            @test r.value ≈ native(0.7, X, A) rtol = 1e-12
+            @test r.grad ≈ only(rk_fd_gradient(u -> native(only(u), X, A), [0.7])) rtol = 1e-6
+        end
+        for (spec, have, X, A) in mismatched
+            native = prepare(spec; have, want = :total)
+            @test_throws DimensionMismatch native(0.7, X, A)
+            src = jax_source(spec; have, want = :total)
+            err = try
+                rk_jax_evaluate(src, "kernel", (0.7, X, A))
+                nothing
+            catch e
+                e
+            end
+            @test err !== nothing && occursin("DimensionMismatch", sprint(showerror, err))
+        end
+    end
+end
+
 # Modified Bessel functions of any order (snag jax-source-perio-96f952a3): a
 # periodic Hilbert-space GP basis weights harmonic `j` by
 # `besselix(j, 1 / rho^2)`, with the harmonics a data value.

@@ -18,12 +18,13 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: gamma, poiss
               exposure::Float64) = begin
     # Either the rate λ or log_rate may be the authoritative HAVE value; the
     # support transform is λ = exp(log_rate) with log|dλ/dlog_rate| = log_rate.
-    log_rate::Float64 = log(rate)
+    rate::Float64 = exp(log_rate)
+    @recipe log_rate::Float64 = log(rate)
     log_jacobian::Float64 = log_rate
 
     parameters = (; rate)
-    (parameters, log_jacobian::Float64) = ((; rate), log_rate)
-    rate::Float64 = parameters.rate
+    @recipe rate::Float64 = parameters.rate
+    @recipe (parameters, log_jacobian::Float64) = ((; rate), log_rate)
 
     # λ ~ Gamma(shape = 2, rate = 1), reusing the shared Gamma object.
     prior::Float64 = gamma(2.0, 1.0).logpdf(rate)

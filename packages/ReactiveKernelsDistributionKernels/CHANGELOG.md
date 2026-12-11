@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.1.30
+
+- Every alternative producer in the law kernels is declared with `@recipe`,
+  and each name is defined above the statements that read it: a scale law's
+  link `@recipe scale = _exp_link(log_scale)` now follows
+  `log_scale = log(scale)`, the statement that defines the name it reads.
+  Values and derivatives are unchanged. This is the form ReactiveKernels 0.2
+  requires; this release requires ReactiveKernels 0.1.672, the first to
+  accept `@recipe` without options.
+
 ## 0.1.29
 
 - `chi(nu)` rejects degrees of freedom outside `nu > 0`, as `chi_squared`

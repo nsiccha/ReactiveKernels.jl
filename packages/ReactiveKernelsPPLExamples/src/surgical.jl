@@ -38,7 +38,7 @@ using LogExpFunctions: logistic
     log_jacobian::Float64 = u_sigmasq
 
     parameters = (; mu, sigmasq, b)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; mu, sigmasq, b), u_sigmasq)
 
     # Transformed parameter: sigma = sqrt(sigmasq) (deterministic; no Jacobian).

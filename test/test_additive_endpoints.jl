@@ -11,20 +11,20 @@ end
 
 ReactiveKernels.@additive_endpoints score (kernel, offset) (x,) @kernel routes(a::Float64) = begin
     b::Float64 = exp(a)
-    a::Float64 = log(b)
+    @recipe a::Float64 = log(b)
     score(x::Float64)::Float64 = begin
         total::Float64 = sin(a) + log(x)
-        total::Float64 = sin(log(b)) + log(x)
+        @recipe total::Float64 = sin(log(b)) + log(x)
         return total
     end
 end
 
 ReactiveKernels.@additive_endpoints score (kernel, offset) (x,) @kernel different(a::Float64) = begin
     b::Float64 = exp(a)
-    a::Float64 = log(b)
+    @recipe a::Float64 = log(b)
     score(x::Float64)::Float64 = begin
         total::Float64 = a + log(x)
-        total::Float64 = log(b * x)
+        @recipe total::Float64 = log(b * x)
         return total
     end
 end

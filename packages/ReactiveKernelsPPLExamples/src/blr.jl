@@ -42,12 +42,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     n_coef::Int = length(unconstrained) - 1
     beta::AbstractVector{Float64} = view(unconstrained, 1:n_coef)
     log_sigma::Float64 = unconstrained[n_coef + 1]
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     parameters = (; beta, sigma)
-    (parameters, log_jacobian::Float64) = ((; beta, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; beta, sigma), log_sigma)
 
     # Priors: betaⱼ ~ Normal(0,10), sigma ~ HalfNormal(0,10) (the lower=0
     # constraint carries the half; Stan drops the log2 constant).

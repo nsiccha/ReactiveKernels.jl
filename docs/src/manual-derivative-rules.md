@@ -4,14 +4,14 @@ Use a derivative graph to define an owned primitive's value and derivatives toge
 
 ## Scalar partials
 
-This graph offers a value-only recipe and a joint value-and-partial recipe. A value query can use `sin`; a query that needs both results can use `sincos`.
+This graph offers a value-only recipe and a joint value-and-partial recipe. A value query can use `sin`; a query that needs both results can use `sincos`. The joint recipe is a second producer of `y`, so it is declared with `@recipe`: a plain second assignment would read as Julia's rebinding and is refused.
 
 ```@example rules
 using ReactiveKernels
 
 @kernel sine_graph(x::Float64) = begin
     y::Float64 = sin(x)
-    (y, dy::Float64) = sincos(x)
+    @recipe (y, dy::Float64) = sincos(x)
     return y, dy
 end
 

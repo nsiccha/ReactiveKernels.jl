@@ -34,15 +34,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # σ = exp(log_σ), log|dσ/dlog_σ| = log_σ. Either σ or log_σ may be the
     # authoritative HAVE value; supplying both cuts both edges. β is unconstrained
     # (identity, no Jacobian).
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     # Two producers for the same `parameters` port and inverse edges exposing its
     # components — the HAVE-authority pattern shared by the other examples. The
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; beta1, beta2, sigma)
-    (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), log_sigma)
 
     # Transformed parameter: the linear predictor μ = β₁ + β₂·height. Captured
     # scalars ride the plate as explicit shared arguments (a scalar plate argument

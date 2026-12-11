@@ -70,7 +70,10 @@ end
     @test occursin("@kernel location_scale", LOCATION_SCALE_SOURCE)
     @test occursin("@kernel normal = location_scale(standard_normal)",
         LOCATION_SCALE_SOURCE)
-    @test all(source -> !occursin("@recipe", source),
+    # No hand-set planning options (`@recipe (cost = ...)`): planning chooses
+    # among alternatives. Since ReactiveKernels 0.1.672 an alternative is
+    # declared with a bare `@recipe`, which ReactiveKernels 0.2 requires.
+    @test all(source -> !occursin(r"@recipe\s*\(", source),
         (LOCATION_SCALE_SOURCE, BERNOULLI_KERNEL_SOURCE,
          LOGNORMAL_KERNEL_SOURCE, EXPONENTIAL_KERNEL_SOURCE,
          GEOMETRIC_KERNEL_SOURCE, UNIFORM_KERNEL_SOURCE,
@@ -351,7 +354,7 @@ end
     @test hasproperty(dirichlet, :logpdf)
     @test occursin("@kernel inverse_gamma(", INVERSE_GAMMA_KERNEL_SOURCE)
     @test occursin("@kernel dirichlet(", DIRICHLET_KERNEL_SOURCE)
-    @test all(source -> !occursin("@recipe", source),
+    @test all(source -> !occursin(r"@recipe\s*\(", source),
         (INVERSE_GAMMA_KERNEL_SOURCE, DIRICHLET_KERNEL_SOURCE))
 
     @testset "Inverse-Gamma-Normal variance prior" begin

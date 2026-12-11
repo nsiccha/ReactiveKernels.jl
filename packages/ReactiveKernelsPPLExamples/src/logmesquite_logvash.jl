@@ -85,12 +85,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 
     # Only σ has a support transform: σ = exp(u), Jacobian log|dσ/du| = u.
     log_sigma::Float64 = u_sigma
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = u_sigma
 
     parameters = (; beta1, beta2, beta3, beta4, beta5, beta6, sigma)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta1, beta2, beta3, beta4, beta5, beta6, sigma), u_sigma)
 
     # Transformed parameter: μ = β₁ + β₂·log(d1·d2·ch) + β₃·log(d1·d2)

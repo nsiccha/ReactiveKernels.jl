@@ -23,7 +23,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: beta, binomi
     log_jacobian::Float64 = log(rate) + log1p(-rate)
 
     parameters = (; rate)
-    rate::Float64 = parameters.rate
+    @recipe rate::Float64 = parameters.rate
 
     # rate ~ Beta(2, 2), reusing the shared Beta object.
     prior::Float64 = beta(2.0, 2.0).logpdf(rate)

@@ -47,7 +47,7 @@ using LogExpFunctions: logistic, log1pexp, logaddexp
     log_jacobian::Float64 = log_theta + log1m_theta
 
     parameters = (; theta, mu1, mu2)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; theta, mu1, mu2), (-log1pexp(-u_theta)) + (-log1pexp(u_theta)))
 
     # Priors: mu[k] ~ Normal(0, 10); theta ~ uniform(0,1) is a flat constant

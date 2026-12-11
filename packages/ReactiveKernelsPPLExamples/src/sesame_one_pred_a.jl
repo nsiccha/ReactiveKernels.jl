@@ -36,12 +36,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # sigma = exp(log_sigma), log|dsigma/dlog_sigma| = log_sigma. beta is
     # unconstrained (identity). Bidirectional edges so either sigma or log_sigma
     # may be authoritative.
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     parameters = (; beta1, beta2, sigma)
-    (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), log_sigma)
 
     # Transformed parameter / fitted mean: mu = beta1 + beta2 * encouraged.
     mu = plate(encouraged, beta1, beta2) do e, b1, b2

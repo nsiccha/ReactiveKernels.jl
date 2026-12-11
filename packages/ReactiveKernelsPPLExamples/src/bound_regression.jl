@@ -47,8 +47,8 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     α::Float64 = unconstrained[1]
     β::AbstractVector{Float64} = view(unconstrained, 2:3)
     log_σ::Float64 = unconstrained[4]
-    log_σ::Float64 = log(σ)
     σ::Float64 = exp(log_σ)
+    @recipe log_σ::Float64 = log(σ)
     log_jacobian::Float64 = log_σ
 
     parameters = (; α, β, σ)

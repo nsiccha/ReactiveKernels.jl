@@ -39,12 +39,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 
     # Only σ carries a support transform (Stan `real<lower=0> sigma`):
     # σ = exp(log_σ), log|dσ/dlog_σ| = log_σ. β is unconstrained (identity).
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     parameters = (; beta1, beta2, beta3, beta4, sigma)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta1, beta2, beta3, beta4, sigma), log_sigma)
 
     # Transformed DATA (Stan's `transformed data` block): the log-response and

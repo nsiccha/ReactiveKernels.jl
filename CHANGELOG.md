@@ -21,6 +21,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.672
+
+- `@recipe assignment`, without options, declares an alternative producer of
+  a name that another statement or the signature also provides.
+  ReactiveKernels 0.2 will require this spelling for every alternative
+  producer, so code that uses it works with 0.1.672 and with 0.2. In 0.1.672
+  a plain second assignment still declares an alternative, as before.
+- `@additive_endpoints` splits an endpoint whose alternative producers are
+  declared with `@recipe`. Previously a `@recipe` statement in the endpoint
+  made the split fall back to the whole endpoint and a zero offset.
+- `jax_source`: a ragged row stored padded and broadcast beside an unpadded
+  array now takes Julia's broadcast length. A row of length one beside a
+  matrix or a vector previously gave a different value from native, because
+  padding entries entered the result. Lengths Julia cannot broadcast now raise
+  Julia's `DimensionMismatch` when the module runs; previously they returned a
+  number.
+
+ReactiveKernels' own derivative-rule graphs, ReactiveKernelsDistributionKernels
+0.1.30 and ReactiveKernelsPPLExamples declare every alternative producer with
+`@recipe` and define each name above the statements that read it, the form
+ReactiveKernels 0.2 will require. Both packages now require ReactiveKernels
+0.1.672.
+
 ## 0.1.671
 
 - `prepare_ad`, `prepare_ad_pullback`, `prepare_ad_pushforward`,

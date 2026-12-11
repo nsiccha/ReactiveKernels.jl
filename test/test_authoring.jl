@@ -964,6 +964,16 @@ end
         )) == 2
         @test prepare(forward_alternative)(2) == 3
 
+        # `@recipe` with no options declares the alternative alone, and an
+        # argument's alternative producer reads names defined above it.
+        @kernel linked(scale::Float64) = begin
+            log_scale::Float64 = log(scale)
+            @recipe scale::Float64 = exp(log_scale)
+            return log_scale
+        end
+        @test length(ReactiveKernels.producers_of(kernel_graph(linked), linked.scale.id)) == 1
+        @test prepare(linked)(2.0) == log(2.0)
+
         qualified = AuthoringForwardFixture.qualified_global()
         @test isempty(only(kernel_graph(qualified).recipes).inputs)
         @test prepare(qualified)(2) == 42

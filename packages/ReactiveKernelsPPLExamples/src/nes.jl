@@ -105,15 +105,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # variables log|dσ/dlog_σ| = log_σ is Stan's `lb_constrain`. Either log_σ or
     # σ may be the HAVE authority: the second producer of log_σ is `log(σ)`,
     # cutting both edges.
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     # Two producers for the same `parameters` port and inverse edges exposing its
     # components — the HAVE-authority pattern from the other examples. The
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; beta, sigma)
-    (parameters, log_jacobian::Float64) = ((; beta, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; beta, sigma), log_sigma)
 
     # Linear predictor eta = X * beta (named transformed-parameter node). The
     # design matrix already carries the intercept column and the age-band

@@ -44,12 +44,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
     alpha::Float64 = unconstrained[1]
     beta::AbstractVector{Float64} = view(unconstrained, 2:n_lag + 1)
     log_sigma::Float64 = unconstrained[n_lag + 2]
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     parameters = (; alpha, beta, sigma)
-    (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma), log_sigma)
 
     # Priors: alpha ~ Normal(0,10), betaₖ ~ Normal(0,10), sigma ~ HalfCauchy(0,2.5).
     alpha_prior::Float64 = normal(0.0, 10.0).logpdf(alpha)

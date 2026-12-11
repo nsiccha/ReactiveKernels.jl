@@ -53,15 +53,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # log|dσ/du| = u, so the unconstrained log density matches Stan. Either σ or
     # log_σ may be the authoritative HAVE value; supplying both cuts both edges.
     log_sigma::Float64 = u_sigma
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = u_sigma
 
     # Two producers for the same `parameters` port and inverse edges exposing its
     # components — the HAVE-authority pattern of the other examples. The
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; beta1, beta2, beta3, beta4, beta5, beta6, beta7, sigma)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta1, beta2, beta3, beta4, beta5, beta6, beta7, sigma), u_sigma)
 
     # Transformed parameter: the fitted mean weight, the linear predictor

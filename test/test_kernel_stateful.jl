@@ -42,7 +42,7 @@ end
 
 @kernel TwoWidthCoordinates(first_input::Float64, second_input::Float64) = begin
     width::Float64 = exp(first_input)
-    width::Float64 = exp(second_input)
+    @recipe width::Float64 = exp(second_input)
     scaled(x::Float64)::Float64 = x / width
 end
 

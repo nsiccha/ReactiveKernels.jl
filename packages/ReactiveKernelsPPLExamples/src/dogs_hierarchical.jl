@@ -91,7 +91,7 @@ using LogExpFunctions: logistic, log1pexp
     # components — the same HAVE-authority pattern as the other examples. The
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; a, b)
-    (parameters, log_jacobian::Float64) = ((; a, b), jac_a + jac_b)
+    @recipe (parameters, log_jacobian::Float64) = ((; a, b), jac_a + jac_b)
 
     # Implicit uniform prior over the declared box [0, 1]² has density 1, so the
     # varying prior term is exactly zero (no dropped constant).

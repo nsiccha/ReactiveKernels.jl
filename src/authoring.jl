@@ -1504,12 +1504,17 @@ function _kernel_hygienic_catches(ex, known::Set{Symbol})
     Expr(ex.head, (_kernel_hygienic_catches(arg, known) for arg in ex.args)...)
 end
 
+# `@recipe [options] assignment`. Without options it declares the assignment
+# as an alternative producer of a name that another statement or the
+# signature also provides. A plain second assignment still declares one in
+# 0.1; ReactiveKernels 0.2 refuses it, because in Julia it rebinds the name.
 function _kernel_recipe(ex)
-    if !(ex isa Expr && ex.head === :macrocall && length(ex.args) >= 4 &&
+    if !(ex isa Expr && ex.head === :macrocall && length(ex.args) >= 3 &&
          ex.args[1] === Symbol("@recipe"))
         return ex, Dict{Symbol,Any}()
     end
     args = Any[a for a in ex.args[3:end] if !_kernel_is_line(a)]
+    isempty(args) && throw(ArgumentError("@recipe must wrap a recipe assignment"))
     assignment = pop!(args)
     if length(args) == 1 && args[1] isa Expr && args[1].head === :tuple
         args = Any[args[1].args...]

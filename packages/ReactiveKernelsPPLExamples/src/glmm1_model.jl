@@ -48,7 +48,7 @@ using LogExpFunctions: logistic, log1pexp
     log_jacobian::Float64 = log(5.0) - log1pexp(-u_sd) - log1pexp(u_sd)
 
     parameters = (; alpha, mu_alpha, sd_alpha)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; alpha, mu_alpha, sd_alpha), log(5.0) - log1pexp(-u_sd) - log1pexp(u_sd))
 
     # Priors: alphaⱼ ~ Normal(mu_alpha, sd_alpha) (mu_alpha/sd_alpha ride the

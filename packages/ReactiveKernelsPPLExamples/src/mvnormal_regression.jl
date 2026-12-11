@@ -49,7 +49,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, mvno
     # than a Jacobian.
     β::Vector{Float64} = unconstrained
     parameters = (; β)
-    β::Vector{Float64} = parameters.β
+    @recipe β::Vector{Float64} = parameters.β
 
     # One shared linear predictor. Every likelihood parametrization reads the
     # same `mean` node, so the planner computes the matrix-vector product once.

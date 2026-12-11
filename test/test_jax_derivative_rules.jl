@@ -14,7 +14,7 @@ end
 @traceable square_joint(x) = (square_sum(x), 2 .* x)
 @kernel square_graph(x::Vector{Float64}, dx::Vector{Float64}, bar::Float64) = begin
     y = square_sum(x)
-    (y, partial) = square_joint(x)
+    @recipe (y, partial) = square_joint(x)
     tangent = sum(partial .* dx)
     cotangent = partial .* bar
     return y, tangent, cotangent

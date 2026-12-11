@@ -24,7 +24,7 @@ end
     # while log_scale is an alternate transparent cut.  If both are supplied,
     # HAVE authority prevents either recipe from running.
     log_scale::Float64 = log(scale)
-    scale::Float64 = exp(log_scale)
+    @recipe scale::Float64 = exp(log_scale)
 
     standardized(x::Float64)::Float64 = (x - location) / scale
     inv(standardized, z::Float64)::Float64 = location + scale * z

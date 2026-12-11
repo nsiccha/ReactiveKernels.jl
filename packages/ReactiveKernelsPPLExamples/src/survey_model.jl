@@ -62,9 +62,9 @@ using LogExpFunctions: logistic, log1pexp
     log1mtheta::Float64 = -log1pexp(u_theta)
 
     parameters = (; theta)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; theta), -log1pexp(-u_theta) - log1pexp(u_theta))
-    theta::Float64 = parameters.theta
+    @recipe theta::Float64 = parameters.theta
 
     # theta ~ uniform(0,1) — implicit, prior density is a dropped constant.
     log_prior::Float64 = 0.0

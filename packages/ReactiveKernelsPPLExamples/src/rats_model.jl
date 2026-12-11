@@ -67,7 +67,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 
     parameters =
         (; alpha, beta, mu_alpha, mu_beta, sigma_y, sigma_alpha, sigma_beta)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; alpha, beta, mu_alpha, mu_beta, sigma_y, sigma_alpha, sigma_beta),
          log_sigma_y + log_sigma_alpha + log_sigma_beta)
 

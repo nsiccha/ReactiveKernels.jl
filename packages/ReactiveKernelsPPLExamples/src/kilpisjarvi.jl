@@ -59,15 +59,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # log_σ may be the authoritative HAVE value; supplying both cuts both edges,
     # matching the distribution objects' HAVE-authority policy.
     log_sigma::Float64 = u_sigma
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = u_sigma
 
     # Two producers for the same `parameters` port and inverse edges exposing its
     # components — the same HAVE-authority pattern as the other examples. The
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; alpha, beta, sigma)
-    (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma), u_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma), u_sigma)
 
     # Priors: α ~ Normal(pmualpha, psalpha), β ~ Normal(pmubeta, psbeta) with the
     # data-supplied "adjustable-prior" hyperparameters, reusing the shared Normal

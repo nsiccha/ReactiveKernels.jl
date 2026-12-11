@@ -86,7 +86,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     log_jacobian::Float64 = log_tau + sum_log_lambda + log_caux
 
     parameters = (; beta0, z, tau, lambda, caux)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta0, z, tau, lambda, caux), log_tau + sum_log_lambda + log_caux)
 
     # Regularized-horseshoe transformed coefficients (Stan `transformed

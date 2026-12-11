@@ -72,7 +72,7 @@ array_contract(partial, seed) = seed .* partial
 function array_rule()
     @kernel spec(x::Vector{Float64}, seed::Vector{Float64}) = begin
         y::Vector{Float64} = array_value(x)
-        (y, partial) = array_joint(x)
+        @recipe (y, partial) = array_joint(x)
         dx::Vector{Float64} = array_contract(partial, seed)
         return y, dx
     end

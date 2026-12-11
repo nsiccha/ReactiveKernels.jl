@@ -74,7 +74,7 @@ using LogExpFunctions: logistic
     log_jacobian::Float64 = 0.0
 
     parameters = (; theta)
-    theta::Vector{Float64} = parameters.theta
+    @recipe theta::Vector{Float64} = parameters.theta
 
     # Prior: thetaᵢ ~ Normal(0, 36).
     theta_pointwise = plate(theta) do t

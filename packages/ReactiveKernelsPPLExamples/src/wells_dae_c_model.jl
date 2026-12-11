@@ -65,7 +65,7 @@ using LogExpFunctions: logistic
     beta4::Float64 = unconstrained[5]
 
     parameters = (; alpha, beta1, beta2, beta3, beta4)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; alpha, beta1, beta2, beta3, beta4), 0.0)
 
     # The Stan model block has NO `~` prior statement, so the priors are flat

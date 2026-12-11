@@ -27,8 +27,8 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # Only σ has a support transform. Either σ or log_σ may be the authoritative
     # HAVE value; supplying both cuts both edges, matching the distribution
     # objects' HAVE-authority policy.
-    log_σ::Float64 = log(σ)
     σ::Float64 = exp(log_σ)
+    @recipe log_σ::Float64 = log(σ)
     log_jacobian::Float64 = log_σ
 
     # Two producers for the same `parameters` port: a constrain-only producer and
@@ -36,7 +36,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # sharing the transform. The constrained NamedTuple is also an input
     # boundary; the inverse edges expose its components when it is supplied.
     parameters = (; α, β, σ)
-    (parameters, log_jacobian::Float64) = ((; α, β, σ), log_σ)
+    @recipe (parameters, log_jacobian::Float64) = ((; α, β, σ), log_σ)
 
     # Log prior: α, β ~ Normal(0, 10) and σ ~ HalfNormal(5). The half-normal
     # folds the reusable Normal endpoint with the log(2) truncation constant, so

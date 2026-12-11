@@ -33,8 +33,8 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
     # Bidirectional scale relation. An unconstrained query starts from log_τ;
     # an already-constrained query starts from τ. Supplying both cuts both
     # recipes, matching the distribution objects' HAVE-authority policy.
-    log_τ::Float64 = log(τ)
     τ::Float64 = exp(log_τ)
+    @recipe log_τ::Float64 = log(τ)
 
     # The Jacobian is also available alone. That single-output path lets scalar
     # packed-density queries use the public nonallocating preparation pass,
@@ -49,7 +49,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
     # first for a constrain-only query and the joint producer when both outputs
     # are requested together.
     parameters = (; μ, τ, θ)
-    (parameters, log_jacobian::Float64) = ((; μ, τ, θ), log_τ)
+    @recipe (parameters, log_jacobian::Float64) = ((; μ, τ, θ), log_τ)
 
     # The constrained parameter object is also an input boundary. When it is
     # supplied, these inverse edges expose its named components to the same

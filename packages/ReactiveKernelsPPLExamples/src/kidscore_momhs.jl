@@ -37,15 +37,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
     # unconstrained log density matches Stan exactly (the flat `beta` prior
     # contributes only a dropped constant). Either log_σ or σ may be the HAVE
     # authority: the second producer of `log_σ` is `log(σ)`, cutting both edges.
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     # Two producers for the same `parameters` port and inverse edges exposing its
     # components — the HAVE-authority pattern from the other examples. The
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; beta1, beta2, sigma)
-    (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), log_sigma)
 
     # Transformed parameter: the fitted mean μ = β₁ + β₂·mom_hs. Captured scalars
     # ride the plate as explicit shared arguments (a scalar plate argument
