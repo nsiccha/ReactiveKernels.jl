@@ -16,6 +16,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- The portable C++ record ABI copies an array result that reads an input only
+  when an output buffer overlaps that input, so exchanging input buffers stays
+  safe. Any other such result is published straight from the input, and one
+  whose output buffer is the input it returns is left in place, unwritten.
+  A state transition that passes a large unchanged input through to its
+  output no longer allocates a snapshot of it on every call.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
