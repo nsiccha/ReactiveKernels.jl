@@ -3,7 +3,7 @@ module CppGradientEntryTests
 # static Enzyme for the ordinary reverse derivative (src/cpp_gradient.jl).
 # Gradients are checked against their closed forms, an independent reference.
 # The compiled checks run only when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
-# Enzyme plugin, of libEnzyme `2011d7dd` or later; `RK_CPP_BOOST_INCLUDE`
+# Enzyme plugin, of libEnzyme `8c0a239e` or later; `RK_CPP_BOOST_INCLUDE`
 # names Boost's headers if the compiler does not find them (the internal
 # `digamma` uses Boost.Math).
 using ReactiveKernels, SpecialFunctions, Test, Libdl
@@ -109,7 +109,11 @@ end
 # their block's header. Static Enzyme's type analysis typed the guarded read
 # at the loop's first index, the header's `next` pointer, and stopped with
 # `Illegal updateAnalysis` before libEnzyme `2011d7dd` (Enzyme snag
-# `static-enzyme-ty-b199f209`).
+# `static-enzyme-ty-b199f209`). With the gradient entry ReactiveKernels emits
+# now, libEnzyme `2011d7dd` through `9dcddc17` stop on this unit instead with
+# `Erased value with a use` in the augmented forward pass of `gg_ws`, the
+# workspace entry; `8c0a239e` (Enzyme snag `static-c-dgemv-r-f67bf85d`)
+# differentiates it (todo `1p1itvk`).
 @kernel ge_running(x::AbstractVector{Float64}, cumulative::Bool) = begin
     running = begin
         out = zeros(length(x))
