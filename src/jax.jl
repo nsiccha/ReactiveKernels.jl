@@ -2160,8 +2160,11 @@ function _jax_array_bounds!(ctx, x, parts, values, access)
         i.T isa Type && _jax_eltype(i.T) <: Integer || continue
         padded = !iszero(_jax_padded_axes(x) & (1 << (dim - 1)))
         n = padded ? x.extent : _jax_dim_code(ctx, x, dim)
-        index = _py_atom(i.code)
         scalar = !_jax_is_array(i.T)
+        # On a nonempty axis both endpoints exist. The empty-axis check
+        # already guards this read and can move with it before a branch.
+        access !== nothing && scalar && i.static && i.code in ("1", n) && continue
+        index = _py_atom(i.code)
         # A mask gathers at its zero-based positions. An authored integer
         # or integer array uses one-based positions. Ignore padding slots.
         one = scalar || parts[dim] != i.code
