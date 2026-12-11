@@ -31,7 +31,8 @@ are recorded in the git history only.
   departure the caller opts into. A compiled function with any host
   callback, even one that never runs, takes JAX's Python dispatch path on
   every call instead of its C++ one, which costs a sampler's per-chain
-  gradient time on each call. Such a module defines
+  gradient time on each call. An ODE solve's diffrax checks are Equinox host
+  callbacks too, which `EQX_ON_ERROR=nan` turns into NaN. Such a module defines
   `explain(f, *args, **kwargs)`, which evaluates `f` with those checks
   raising, and needs the JAX `checkify` support a numerical failure needs.
   `:nan` with no `rejecting` function, or with a function named `explain`,

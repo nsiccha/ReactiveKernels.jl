@@ -215,7 +215,10 @@ end
                 raises(lambda *a: m.explain(m.density, *a), ('exceeded maxsteps', ') failed'), slow, bad, ts)
                 assert m.explain(m.density, slow, good, ts) is None
                 """
-            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+            # diffrax's own runtime errors are Equinox `error_if` host
+            # callbacks unless Equinox answers NaN there too.
+            @test success(pipeline(addenv(`$RK_JAX_PYTHON -c $program`, "EQX_ON_ERROR" => "nan");
+                                   stdout, stderr))
         end
     end
 end

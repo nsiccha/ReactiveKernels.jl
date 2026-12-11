@@ -28,5 +28,9 @@ failed at the point `q`. `f` can be a module function or a composition of
 them, such as `jax.vmap(log_density)`. A function compiled before the call
 keeps answering NaN.
 
-Other host callbacks, such as an ODE solve's warning about a Float32 relative
-tolerance, are unaffected.
+Other host callbacks are unaffected. An ODE solve's diffrax checks are
+Equinox runtime errors, which are host callbacks too. Setting the environment
+variable `EQX_ON_ERROR=nan` before Equinox is imported makes them answer NaN
+instead, for every Equinox program in that process. A Float32 module whose ODE
+requests a relative tolerance below Float32 precision also warns through a
+callback.
