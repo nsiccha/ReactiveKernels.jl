@@ -1219,7 +1219,7 @@ end
 const _JAX_RUNTIME_CHECKS_KEY = :reactivekernels_jax_runtime_checks
 _jax_runtime_checks() = get(task_local_storage(), _JAX_RUNTIME_CHECKS_KEY, :raise)::Symbol
 function _jax_with_runtime_checks(f, runtime_checks)
-    runtime_checks in (:raise, :nan) || throw(ArgumentError(
+    runtime_checks === :raise || runtime_checks === :nan || throw(ArgumentError(
         "jax_source: `runtime_checks` is `:raise` or `:nan`; got `$(repr(runtime_checks))`"))
     task_local_storage(f, _JAX_RUNTIME_CHECKS_KEY, runtime_checks)
 end
@@ -4643,9 +4643,9 @@ end
 const _JAX_CHECKIFY_BASE = """
 from jax.experimental import checkify
 
-# The messages of the module's numerical failures (`_rk_reject`), as checkify
-# records them.
-_RK_REJECTIONS = set()
+
+def _rk_is_rejection(exc):
+    return "_rk_rejection" in getattr(exc, "kwargs", {})
 
 
 def _rk_checkify_message(message):
@@ -4653,16 +4653,16 @@ def _rk_checkify_message(message):
     return message.replace("{", "{{").replace("}", "}}")
 
 
-# Set while checkify traces a module function's body (`_rk_traced`).
-_RK_TRACING = []
+# A concurrent trace must not reduce the caller's chains as plate cells.
+_RK_TRACING = _ContextVar("rk_tracing", default=False)
 
 
-def _rk_traced(f, *args, **kwargs):
-    _RK_TRACING.append(True)
+def _rk_traced(f, /, *args, **kwargs):
+    token = _RK_TRACING.set(True)
     try:
         return f(*args, **kwargs)
     finally:
-        _RK_TRACING.pop()
+        _RK_TRACING.reset(token)
 
 
 @jax.custom_batching.custom_vmap
@@ -4676,7 +4676,7 @@ def _rk_all_cells_batch(axis_size, in_batched, valid):
     # checkify reduces a mapped check; reducing first spares checkify's sort
     # of the lanes for each check. A map around the module function (the
     # caller's chains) keeps its lanes apart.
-    if not _RK_TRACING:
+    if not _RK_TRACING.get():
         return valid, True
     return _rk_all_cells(jnp.all(valid)), False
 """
@@ -4684,9 +4684,10 @@ const _JAX_REJECT = _JAX_CHECKIFY_BASE * "\n\n" * """
 def _rk_reject(valid, message):
     # A numerical method failed at a valid input (ReactiveKernels'
     # NumericalFailure): a density function answers -inf, another raises.
-    message = _rk_checkify_message(message)
-    _RK_REJECTIONS.add(message)
-    checkify.check(_rk_all_cells(jnp.asarray(valid)), message)
+    # An empty tuple tags the error's static metadata without adding a
+    # device operand. An authored check may have the very same message.
+    checkify.check(_rk_all_cells(jnp.all(jnp.asarray(valid))),
+                   _rk_checkify_message(message), _rk_rejection=())
 """
 # `_rk_check` in a module whose functions run through `checkify` (it has a
 # `_rk_reject`, or `runtime_checks = :nan`): every runtime check is then a
@@ -4721,11 +4722,11 @@ def _rk_raise_unless_rejected(error):
     if first is None:
         return
     for e in getattr(first, "error_mapping", {(): first}).values():
-        if getattr(e, "fmt_string", None) not in _RK_REJECTIONS:
+        if not _rk_is_rejection(e):
             raise e
 
 
-def _rk_rejecting(f, *args, **kwargs):
+def _rk_rejecting(f, /, *args, **kwargs):
     # f's value, or -inf where a numerical method failed first; another
     # failed check raises. checkify traces a closure, so static arguments (an
     # entry's name) stay Python values.
@@ -4734,7 +4735,7 @@ def _rk_rejecting(f, *args, **kwargs):
     return jnp.where(error.has_error(), -jnp.inf, value)
 
 
-def _rk_raising(f, *args, **kwargs):
+def _rk_raising(f, /, *args, **kwargs):
     # f's value; raises the first failed check, a numerical failure too.
     error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
     def throw(e):
@@ -4750,19 +4751,16 @@ def _rk_raising(f, *args, **kwargs):
 # body. `explain` raises the check such a NaN stands for.
 #
 # The first failure is the lowest failing code (as `Error.get_exception`
-# reads it), and checkify records each code's message in the error's static
+# reads it), and checkify records each code's exception in the error's static
 # metadata. No public checkify accessor reads either inside a traced function,
 # so `_rk_first_failure_rejects` reads the error's fields.
 const _JAX_IN_BAND = """
-_RK_EXPLAINING = []
-
-
 def _rk_first_failure_rejects(error):
     # Whether the first failed check is a numerical failure (_rk_reject).
     rejections = []
     for code, tree in error._metadata.items():
         e = jax.tree_util.tree_unflatten(tree, [None] * tree.num_leaves)
-        if getattr(e, "fmt_string", None) in _RK_REJECTIONS:
+        if _rk_is_rejection(e):
             rejections.append(code)
     if not rejections:
         return False
@@ -4773,18 +4771,23 @@ def _rk_first_failure_rejects(error):
     return jnp.isin(first, jnp.asarray(rejections, dtype=first.dtype))
 
 
-def _rk_in_band(f, *args, **kwargs):
+def _rk_in_band(f, /, *args, **kwargs):
     # f's value: NaN where a runtime check fails, -inf where a numerical method
     # failed first (runtime_checks = :nan). No host callback, except under
     # explain, which raises as _rk_raising does.
-    if _RK_EXPLAINING:
+    if _RK_EXPLAINING.get():
         return _rk_raising(f, *args, **kwargs)
     error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
     rejected = _rk_first_failure_rejects(error)
     return jnp.where(error.has_error(), jnp.where(rejected, -jnp.inf, jnp.nan), value)
+"""
+# Even a density with no device-side checks has the same diagnostic API.
+# It need not import checkify for that.
+const _JAX_EXPLAIN = """
+_RK_EXPLAINING = _ContextVar("rk_explaining", default=False)
 
 
-def explain(f, *args, **kwargs):
+def explain(f, /, *args, **kwargs):
     \"\"\"Raise the first runtime check that `f(*args, **kwargs)` fails.
 
     This module's density functions answer NaN where a runtime check fails,
@@ -4794,12 +4797,12 @@ def explain(f, *args, **kwargs):
     a module function or a composition of them (`jax.vmap(log_density)`);
     an already compiled function keeps answering NaN.
     \"\"\"
-    _RK_EXPLAINING.append(True)
+    token = _RK_EXPLAINING.set(True)
     try:
         jax.block_until_ready(f(*args, **kwargs))
         jax.effects_barrier()
     finally:
-        _RK_EXPLAINING.pop()
+        _RK_EXPLAINING.reset(token)
 """
 _jax_rejects(mod) = haskey(mod.helper_names, (:helper, "_rk_reject"))
 # Whether the module's functions run through `checkify` (`_JAX_CHECKIFIED`):
@@ -13173,6 +13176,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
                            function_docs, source_regions, rejecting, layout)
     append!(mod.regions, source_regions)
     union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES)
+    _jax_runtime_checks() === :nan && _jax_module_helper!(mod, "explain", _JAX_EXPLAIN)
     bodies = String[]
     functions = JAXFunction[]
     if prepare === nothing
@@ -13223,6 +13227,9 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
         haskey(mod.helper_names, (:helper, "PreparedData")) && (header = "import collections.abc\n" * header)
         any(b -> occursin("scipy.linalg.", b), [mod.helpers; bodies]) &&
             (header = "import scipy.linalg\n" * header)
+    end
+    if _jax_rejects(mod) || _jax_runtime_checks() === :nan
+        header = "from contextvars import ContextVar as _ContextVar\n" * header
     end
     push!(lines, header)
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
@@ -13663,12 +13670,7 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
     _jax_rejects(mod) || _jax_module_helper!(mod, "_rk_checkify_message", _JAX_CHECKIFY_BASE)
     _jax_module_helper!(mod, "_rk_rejecting", _JAX_CHECKIFIED)
     in_band = _jax_runtime_checks() === :nan
-    if in_band
-        _jax_module_helper!(mod, "_rk_in_band", _JAX_IN_BAND)
-        # A module constant named `explain` takes another name; a function is
-        # refused by `jax_source`.
-        push!(mod.used, "explain")
-    end
+    in_band && _jax_module_helper!(mod, "_rk_in_band", _JAX_IN_BAND)
     lines, target = e.lines, e.target
     body = String[]
     if isempty(target)

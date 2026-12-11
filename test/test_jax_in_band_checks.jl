@@ -23,10 +23,13 @@ end
     end
     total = in_band_loop_roots(a, xs) + sum(cells)
 end
+@kernel in_band_square(a::Float64) = begin
+    squared = a * a
+end
 
-in_band_source(; kwargs...) =
+in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
     jax_source(in_band_roots; have = (:a, :xs, :ys), functions = (density = :total, value = :total),
-               data = (; xs = [0.5, 1.5], ys = [3.0, 4.0]), kwargs...)
+               data = (; xs, ys), kwargs...)
 
 @testset "runtime_checks = :nan: a density function answers NaN without a host callback" begin
     native = prepare(in_band_roots; have = (:a, :xs, :ys), want = :total)
@@ -43,8 +46,13 @@ in_band_source(; kwargs...) =
     source = in_band_source(rejecting = (:density,), runtime_checks = :nan)
     text = source.text
     @test occursin("return _rk_in_band(", text) && occursin("return _rk_raising(", text)
-    @test occursin("def explain(f, *args, **kwargs):", text)
+    @test occursin("def explain(", text)
     @test occursin("if not hasattr(checkify.Error, \"has_error\"):", text)
+    @test text == in_band_source(rejecting = (:density,), runtime_checks = :nan,
+                                 xs = repeat(xs, 16), ys = repeat(ys, 32)).text
+    plain = jax_source(in_band_square; have = (:a,), functions = (density = :squared,),
+                       rejecting = (:density,), runtime_checks = :nan)
+    @test occursin("def explain(", plain.text) && !occursin("checkify", plain.text)
 
     @test_throws r"`runtime_checks` is `:raise` or `:nan`" in_band_source(
         rejecting = (:density,), runtime_checks = :quiet)
@@ -60,12 +68,19 @@ in_band_source(; kwargs...) =
         mktempdir() do dir
             path = joinpath(dir, "in_band.py")
             write(path, source)
+            write(joinpath(dir, "plain.py"), plain)
+            write(joinpath(dir, "raising.py"), raising)
             program = """
                 import importlib.util
+                from contextvars import Context
                 import jax, jax.numpy as jnp, numpy as np
-                spec = importlib.util.spec_from_file_location('in_band', $(_rk_py(path)))
-                m = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(m)
+                def load(name):
+                    spec = importlib.util.spec_from_file_location(name, $(_rk_py(dir)) + '/' + name + '.py')
+                    m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(m)
+                    return m
+                m, plain, raising = map(load, ('in_band', 'plain', 'raising'))
+                assert plain.explain(plain.density, 3.0) is None
 
                 def count(x, hit):
                     if hasattr(x, 'eqns'):
@@ -100,11 +115,21 @@ in_band_source(; kwargs...) =
                 v, g = map(np.asarray, jax.block_until_ready(chains(points)))
                 np.testing.assert_allclose(v[0], native, rtol=1e-12)
                 np.testing.assert_allclose(g[[0, 3]], [gradient(2.0), gradient(2.5)], rtol=1e-12)
+                reference = raising.prepare_data(xs=np.array([0.5, 1.5]), ys=np.array([3.0, 4.0]))
+                ref = jax.value_and_grad(lambda a: raising.density(a, **reference))
+                np.testing.assert_allclose((v[0], g[0]), ref(2.0), rtol=1e-12)
                 # Each failing chain alone answers NaN: the plate check
                 # (3.5, at finite arithmetic) and the loop check (1.2).
                 assert np.isfinite(v[[0, 3]]).all() and np.isnan(v[[1, 2]]).all(), v
                 np.testing.assert_allclose(jax.jit(density)(2.0), native, rtol=1e-12)
                 assert np.isnan(jax.jit(density)(1.2))
+                # The same emitted loop handles longer inputs with one scan.
+                for n in (2, 32):
+                    data = m.prepare_data(xs=np.full(n, 0.5), ys=np.full(2*n, 4.0))
+                    f = lambda a: m.density(a, **data)
+                    trace = jax.make_jaxpr(f)(2.0)
+                    assert count(trace, lambda name: name == 'scan') == 1
+                    np.testing.assert_allclose(f(2.0), n * (np.sqrt(1.5) + 4.0))
 
                 # The other functions still raise, as natively.
                 assert callbacks(jax.make_jaxpr(value)(2.0)) > 0
@@ -120,6 +145,12 @@ in_band_source(; kwargs...) =
                 # explain raises the check a NaN stands for, also through a
                 # composition, and is silent where every check passes.
                 assert m.explain(m.density, 2.0, **prepared) is None
+                # An independent evaluation during an explanation keeps its
+                # own failure policy, even if it is traced for the first time.
+                def independent():
+                    assert np.isnan(Context().run(density, 3.5))
+                    return density(2.0)
+                assert m.explain(independent) is None
                 for f, args, message in ((m.density, (1.2,), 'DomainError'),
                                          (m.density, (3.5,), 'the cell bound must exceed a'),
                                          (jax.vmap(density), (points,), 'the cell bound must exceed a')):
@@ -218,6 +249,14 @@ end
                 raises(lambda *a: m.explain(m.density, *a), 'the decay rate must be below 100', fast, bad, ts)
                 raises(lambda *a: m.explain(m.density, *a), ('exceeded maxsteps', ') failed'), slow, bad, ts)
                 assert m.explain(m.density, slow, good, ts) is None
+                # Failure kind is independent of the diagnostic's wording.
+                def same_message(x):
+                    m._rk_check(x > 0, 'same')
+                    m._rk_reject(x < 2, 'same')
+                    return x
+                result = jax.jit(jax.vmap(lambda x: m._rk_in_band(same_message, x)))(
+                    jnp.array([-1., 1., 3.]))
+                np.testing.assert_equal(np.asarray(result), [np.nan, 1., -np.inf])
                 """
             # diffrax's own runtime errors are Equinox `error_if` host
             # callbacks unless Equinox answers NaN there too.

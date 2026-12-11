@@ -25,6 +25,8 @@ end
     sources = [jax_source(checked_rows; have = (:a, :xs), want = :total,
                           data = (; xs)) for xs in datasets]
     @test all(s -> s.text == first(sources).text, sources)
+    in_band = jax_source(checked_rows; have = (:a, :xs), functions = (density = :total,),
+                         data = (; xs = last(datasets)), rejecting = (:density,), runtime_checks = :nan)
     native = prepare(checked_rows; have = (:a, :xs), want = :total)
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     a = 0.7
@@ -41,12 +43,17 @@ end
         mktempdir() do dir
             path = joinpath(dir, "checks.py")
             write(path, first(sources))
+            fast_path = joinpath(dir, "in_band.py")
+            write(fast_path, in_band)
             program = """
                 import importlib.util
                 import jax, jax.numpy as jnp, numpy as np
                 spec = importlib.util.spec_from_file_location('checks', $(_rk_py(path)))
                 m = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(m)
+                spec = importlib.util.spec_from_file_location('in_band', $(_rk_py(fast_path)))
+                fast = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(fast)
                 callbacks = []
                 original_callback = jax.debug.callback
                 def record_callback(callback, *args, **kwargs):
@@ -70,6 +77,13 @@ end
 
                 data = $(_rk_py(collect(datasets)))
                 for rows, value, gradient in zip(data, $(_rk_py(values)), $(_rk_py(gradients))):
+                    # Checkified cells reduce across both plate axes, skipping
+                    # padding and inactive branches, never across chains.
+                    p = fast.prepare_data(xs=[np.asarray(r, dtype=float) for r in rows])
+                    vg = jax.vmap(jax.value_and_grad(lambda a: fast.density(a, **p)))
+                    values, grads = jax.jit(vg)(jnp.array([$a, -$a]))
+                    np.testing.assert_allclose((values[0], grads[0]), (value, gradient), atol=1e-12)
+                    assert bool(np.isnan(values[1])) == any(x > 0 for row in rows for x in row)
                     prepared = m.prepare_data(xs=[np.asarray(r, dtype=float) for r in rows])
                     f = lambda a: m.kernel(a, **prepared)
                     # A diagnostic for this regression: the trace contains
