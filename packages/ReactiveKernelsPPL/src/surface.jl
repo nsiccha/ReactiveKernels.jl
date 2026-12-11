@@ -5656,6 +5656,7 @@ function _expand_plates(args, data::Set{Symbol};
             # value to compute and check in every cell. The program's value
             # names shadow them.
             arg = _base_number_literals(arg, mod, value_names)
+            arg = _hoist_cell_composed_reads(arg, taken, value_names, data)
             _check_cell_reads(arg, value_names, data, mod, pl)
             arg = _check_cell_plate(arg, _scalar_parameter_names(args), plate_data, pl)
             arg = _scope_sized_cell_latents(arg, taken, plate_data)
@@ -7569,6 +7570,103 @@ function _cell_gather_index(ex::Expr, ivar)
     idx isa Expr && idx.head === :ref && length(idx.args) == 2 &&
         idx.args[1] isa Symbol && idx.args[2] === ivar || return nothing
     return idx.args[1]
+end
+
+# A position the cell checks refuse (`_cell_bares!`, `_desugar_selected_plate`):
+# one that reads the loop variable other than as the position itself (`v[i]`)
+# or a gather through an index column (`v[g[i]]`).
+_cell_composed_position(idx, ivar) = idx !== ivar && _expr_has_sym(idx, ivar) &&
+    !(Meta.isexpr(idx, :ref, 2) && idx.args[1] isa Symbol && idx.args[2] === ivar)
+
+# The names an expression binds inside itself: assignment targets (a `@scan`'s
+# carried arrays and step locals), loop, generator and function arguments, and
+# draws. `begin` and `end` are kept with the read they index.
+function _cell_inner_binders!(out::Set{Symbol}, ex)
+    ex isa Expr || return out
+    if (ex.head === :(=) || ex.head === :->) && length(ex.args) == 2
+        _collect_lhs_binders!(out, ex.args[1])
+    elseif ex.head === :call && length(ex.args) == 3 && _symbol_in(ex.args[1], (:~, :.~))
+        _collect_lhs_binders!(out, ex.args[2])
+    end
+    foreach(a -> _cell_inner_binders!(out, a), ex.args)
+    return out
+end
+
+# A cell reads a value at a position it computes from per-index values:
+# `haz[win[c][2]]`, `haz[c + 1]`, or in a `@scan` step `haz[win[c][j - 1]]`
+# (data `win` holds one index vector per cell). The Julia loop reads the
+# per-index part (`win[c]`, `c + 1`) and then that entry. Each largest part of
+# such a position that reads the loop variable and no name its statement binds
+# (a scan's carried arrays, step locals and loop variable; generator and
+# function arguments) is bound once per cell before the statement, and the
+# position reads it there: `w = win[c]` then `haz[w[2]]`, the spelling cells
+# already lower, as the observed cell scan reads `mu[rows[g][t]]`
+# (`_observed_scan_plate_reads`). Positions the cell checks admit, and reads of
+# what the cell itself binds (its locals and outputs, a `@scan`'s trajectories,
+# its latents: `x[i - 1]` is a recurrence, `@scan`), are unchanged. A `levels`
+# plate declares per-level priors and is unchanged. Each bound name joins
+# `taken` and the program's value names (`names`), as an authored cell local
+# would.
+function _hoist_cell_composed_reads(st::Expr, taken::Set{Symbol}, names::Set{Symbol},
+        data::Set{Symbol})
+    length(st.args) == 3 || return st
+    loop = st.args[3]
+    (Meta.isexpr(loop, :for) && Meta.isexpr(loop.args[1], :(=), 2) &&
+        loop.args[1].args[1] isa Symbol && Meta.isexpr(loop.args[2], :block)) || return st
+    ivar, domain = loop.args[1].args
+    Meta.isexpr(domain, :call) && !isempty(domain.args) && domain.args[1] === :levels &&
+        return st
+    body = loop.args[2].args
+    locals = Set{Symbol}()
+    for c in body
+        c isa Expr || continue
+        if Meta.isexpr(c, :(=), 2)
+            _collect_lhs_binders!(locals, c.args[1])
+        elseif _is_cell_scan_block(c)
+            _cell_inner_binders!(locals, c)
+        elseif _is_sample(c) || _is_broadcast_sample(c)
+            latent = _collect_lhs_binders!(Set{Symbol}(), c.args[2])
+            union!(locals, setdiff!(latent, data))
+        end
+    end
+    hoisted = Dict{Any,Symbol}()
+    cells = Any[]
+    function rewrite(ex, bound)
+        hoist(part) = get!(hoisted, part) do
+            name = _cell_scan_fresh!(taken, :_rkppl_cell_read)
+            push!(names, name)
+            push!(cells, Expr(:(=), name, part))
+            name
+        end
+        part(e) = e === ivar ? hoist(e) : !(e isa Expr) ? e :
+            _expr_has_sym(e, ivar) && !any(n -> _expr_has_sym(e, n), bound) ? hoist(e) :
+            Expr(e.head, Any[part(a) for a in e.args]...)
+        walk(e) = !(e isa Expr) ? e :
+            e.head === :ref && !isempty(e.args) && e.args[1] isa Symbol &&
+                !(e.args[1] in locals) ?
+            Expr(:ref, e.args[1], Any[_cell_composed_position(i, ivar) ? part(i) : walk(i)
+                for i in e.args[2:end]]...) :
+            Expr(e.head, Any[walk(a) for a in e.args]...)
+        return walk(ex)
+    end
+    binders(ex) = union!(_cell_inner_binders!(Set{Symbol}(), ex), (:begin, :end))
+    for c in body
+        if _is_cell_scan_block(c) && c.args[end] isa Expr
+            block = rewrite(c.args[end], binders(c.args[end]))
+            block == c.args[end] || (c = Expr(c.head, c.args[1:end-1]..., block))
+        elseif Meta.isexpr(c, :(=), 2) || (c isa Expr && (_is_sample(c) || _is_broadcast_sample(c)))
+            k = length(c.args)
+            rhs = rewrite(c.args[k], binders(c.args[k]))
+            rhs == c.args[k] || (c = Expr(c.head, c.args[1:k-1]..., rhs))
+        end
+        push!(cells, c)
+        # A later statement reads a part again from the same binding, unless
+        # this statement rebinds a name the part reads.
+        rebound = _cell_inner_binders!(Set{Symbol}(), c)
+        filter!(kv -> !any(n -> _expr_has_sym(kv.first, n), rebound), hoisted)
+    end
+    length(cells) == length(body) && return st
+    return Expr(st.head, st.args[1:2]..., Expr(:for, loop.args[1], Expr(:block, cells...)))
 end
 
 # Value-position symbols of a cell expression, validating the loop-variable

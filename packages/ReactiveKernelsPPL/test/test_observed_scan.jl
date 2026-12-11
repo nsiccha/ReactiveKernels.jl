@@ -880,17 +880,25 @@ end
     for k in 2:4
         @test allocated[1600][k] <= 2 * allocated[1600][1] + 4096
     end
-    # refused: outside a `@scan`, `mu[rows[g][1]]` is a cross-index cell read;
-    # cells read `v[g]` or gather `v[i[g]]` (todo `1o63gp8`). The message names
-    # the remedy.
-    @test_throws "cross-index reads need `@scan`" lower_rkppl(quote
+    # Outside a `@scan` the composed read means the same, as in the Julia
+    # loop: each cell's first row, like the cell-local gather `m[1]`. It was
+    # refused with "cross-index reads need `@scan`" before snag
+    # `rkppl-determinis-09ba7a5f` (`test_cell_composed_reads.jl`).
+    y = [series(5, g) for g in 1:2]
+    data = (; y, xflat = [0.1sin(t) for t in 1:10], rows = [collect(1:5), collect(10:-1:6)])
+    first_rows = map((:(mu[rows[g][1]]), :(m[1]))) do read
+        f = build(quote
             sigma ~ Exponential(1)
             a ~ Normal(0, 1)
             mu = a .+ xflat
             @plate for g in eachindex(y)
-                y[g] ~ Normal(mu[rows[g][1]], sigma)
+                m = mu[rows[g]]
+                y[g] .~ Normal.($read, sigma)
             end
-        end, (:y, :xflat, :rows); conditioned = (:y, :xflat, :rows))
+        end, data; mod = @__MODULE__)
+        Base.invokelatest(prepare_query(f.built, f.bound, :sampler), [0.2, -0.3])
+    end
+    @test first_rows[1] ≈ first_rows[2] rtol = 1e-14
 end
 
 module ObservedScanTypeStability
