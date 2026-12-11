@@ -4,7 +4,8 @@
 #
 #   RK_JAX_PYTHON=kb-jax-python julia --project=<env> benchmark/julia_syntax_audit/core.jl [group] [limit]
 #
-# Classes per target: same, DIFFERENT (both give a value and they differ),
+# Classes per target: same, encoded (same value in the target's wire format),
+# DIFFERENT (both give a value and they differ),
 # ACCEPTS (Julia rejects, the target gives a value), refuse (both reject),
 # unsupported (Julia gives a value, the target refuses to emit or run it).
 using ReactiveKernels, LinearAlgebra, Statistics
@@ -50,6 +51,12 @@ const GROUPS = Dict{String,Function}(
             :vec, :reverse, :first, :last, :diff, :sort)),
         unary_dotted((:exp, :log, :sqrt, :abs, :logistic))),
     "special" => special,
+    "transpose" => () -> Any[:(v'), :(transpose(v)), :(adjoint(v)), :(v' * w),
+        :(v * v'), :(v * w'), :(v * transpose(w)), :(transpose(v) * w),
+        :(v' * M), :(v' * M * w), :(M * v), :(sum(v * v')), :(size(v')),
+        :(length(v')), :((v')[1, 2]), :(v' .+ w), :(v .+ w'), :(X'), :(X' * X),
+        :(X' * c2[1:2]), :(c2' * X'), :(vec(v')), :(permutedims(v)),
+        :(reshape(v, 1, 3)), :(v' * v), :(dot(v, w))],
 )
 
 _mentions(ex, name::Symbol) = ex === name ||
@@ -86,9 +93,26 @@ function julia_outcome(ex)
     end
 end
 
-function classify(jl, ok, value, message)
+# Keep the raw value and a separate count for a verified wire encoding.
+# Never squeeze matrix axes or discard entries to make two arrays agree.
+_encoded(target, x, y) = false
+_encoded(::Val{:js}, x::Tuple, y::AbstractVector) = _same(x, Tuple(y))
+_encoded(::Val{:js}, x::AbstractUnitRange, y::NamedTuple{(:start, :stop)}) =
+    y.start == first(x) && y.stop == last(x)
+_encoded(::Val{:jax}, x::NamedTuple, y::Dict) =
+    length(x) == length(y) && all(haskey(y, string(k)) && _same(v, y[string(k)]) for (k,v) in pairs(x))
+_encoded(::Val{:jax}, x::Char, y::Integer) = y == reinterpret(UInt32, x)
+_encoded(::Val{:jax}, x::Symbol, y::String) = y == string(x)
+_encoded(::Val{:jax}, x::AbstractVector{<:AbstractVector}, y::AbstractMatrix) =
+    length(x) == size(y, 1) && all(_same(x[i], y[i, :]) for i in eachindex(x))
+
+function classify(jl, ok, value, message; target = :native)
     jlok, jlvalue, _ = jl
-    ok && jlok && return _same(value, jlvalue) ? "same" : "DIFFERENT"
+    if ok && jlok
+        _same(value, jlvalue) && return "same"
+        _encoded(Val(target), jlvalue, value) && return "encoded"
+        return "DIFFERENT"
+    end
     ok && return "ACCEPTS"
     jlok && return "unsupported"
     return "refuse"
@@ -184,7 +208,9 @@ function run_group(group::String, limit::Int)
         row = Dict{Symbol,Any}(:expr => replace(string(ex), r"\s*\n\s*" => " "), :julia => _describe(jl...))
         spec = try
             formals = [:($n::$(typeof(INPUTS[n]))) for n in names]
-            Core.eval(Main, :(@kernel $(gensym(:audit))($(formals...)) = begin
+            # Expand in the module that imports the operators under test.
+            # A session may include this script from a module other than Main.
+            Core.eval(@__MODULE__, :(@kernel $(gensym(:audit))($(formals...)) = begin
                 out = $ex
                 return out
             end))
@@ -223,7 +249,7 @@ function run_group(group::String, limit::Int)
             src = Base.invokelatest(ReactiveKernels.js_source, spec; have = Tuple(names), want = :out, name = :f)
             outcome = only(ReactiveKernels.js_run(src, :f, [Tuple(map(_js_argument, values))]))
             if outcome.error === nothing
-                (classify(jl, true, outcome.value, ""), _describe(true, outcome.value, ""))
+                (classify(jl, true, outcome.value, ""; target = :js), _describe(true, outcome.value, ""))
             else
                 message = string("[node] ", outcome.error, ": ", first(outcome.message, 200))
                 (classify(jl, false, nothing, message), message)
@@ -266,7 +292,7 @@ function run_group(group::String, limit::Int)
                 message = string("[python value] ", value.text)
                 rows[i][:jax] = (classify(jl, false, nothing, message), message)
             elseif parts[2] == "ok"
-                rows[i][:jax] = (classify(jl, true, value, ""), _describe(true, value, ""))
+                rows[i][:jax] = (classify(jl, true, value, ""; target = :jax), _describe(true, value, ""))
             else
                 message = string("[python] ", parts[4])
                 rows[i][:jax] = (classify(jl, false, nothing, message), message)
