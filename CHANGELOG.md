@@ -67,9 +67,9 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   loop body: a name assigned twice, an assignment to the cell's own argument,
   and a read of a name that a later statement of the body defines are refused.
   Previously such a body kept one of the two assignments: a cell
-  `t = 2v; t = t + 1; t` returned `2v` where Julia returns `2v + 1`. Indexed
-  and field writes (`out[i] = ...`) are not assignments of a name and are
-  unaffected.
+  `t = 2v; t = t + 1; t` returned `2v` where Julia returns `2v + 1`. An
+  indexed write in an `@plate for` or `@scan` body (`out[i] = ...`) declares
+  elements of an output, not a name, and is unaffected.
 
 ReactiveKernelsDistributionKernels 0.1.31 and the example packages under
 `packages/` accept ReactiveKernels 0.2; their kernels already follow these
