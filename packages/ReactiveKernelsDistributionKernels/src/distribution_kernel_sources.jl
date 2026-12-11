@@ -1730,13 +1730,17 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
 
 @kernel inverse_gamma(shape::Float64, scale::Float64) = begin
     log_scale::Float64 = log(scale)
-    log_gamma_shape::Float64 = loggamma(shape)
+    # Guarded as gamma's normalizer is: loggamma of a negative shape throws
+    # or is finite, and the density below rejects such a shape before it.
+    log_gamma_shape::Float64 = shape > 0 ? loggamma(shape) : Inf
 
+    # Outside shape > 0 (NaN included) the density is -Inf with a zero
+    # slope, as gamma's is.
     logpdf(x::Float64)::Float64 =
-        x > 0 ?
+        shape > 0 ? (x > 0 ?
             (shape * log_scale - log_gamma_shape -
              (shape + 1) * log(x) - scale / x) :
-            -Inf
+            -Inf) : -Inf
     cdf(x::Float64)::Float64 = exp(logcdf(x))
     ccdf(x::Float64)::Float64 = exp(logccdf(x))
     logcdf(x::Float64)::Float64 =

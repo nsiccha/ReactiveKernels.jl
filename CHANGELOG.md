@@ -21,7 +21,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.671
+## 0.1.672
 
 - In a plate branch that binding selects, a child kernel's work that depends
   only on bound data is now prepared once per binding whatever the child's
@@ -32,6 +32,21 @@ are recorded in the git history only.
   arguments were all names was prepared. The arm still runs its own code
   unchanged, and a call in a lazy position (under `if`, `&&` or `||`) keeps
   its arguments there.
+
+## 0.1.671
+
+- `prepare_ad`, `prepare_ad_pullback`, `prepare_ad_pushforward`,
+  `prepare_ad_hvp` and `prepare_ad_third` take `progress = nothing`
+  (`prepare_ad_accumulator` passes it on to `prepare_ad`). Given a Treebars
+  node, the preparation shows its phases on it, each with its elapsed
+  time: "build the program to differentiate", "check its type stability",
+  and "prepare, compile and check the derivative". With native Enzyme, that last phase
+  holds the derivative's compile, which takes minutes for a large program.
+  A preparation that retries with plate-wise reverse sweeps shows the retry's
+  phases under a "retry with plate-wise reverse sweeps" node. The default
+  records nothing and changes no result. ReactiveKernels now depends on
+  Treebars (0.1.14 or later, the release whose snapshot file stays current
+  during a long native call).
 
 ## 0.1.670
 
