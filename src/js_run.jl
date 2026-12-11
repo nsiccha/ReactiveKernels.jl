@@ -24,7 +24,7 @@ The outcome of one call of a module's entry function by `js_run`.
 - `value`: the returned WANT in the shape `prepare(spec; have, want)` returns
   for the same `want` (a value for a name or a one-name tuple, a `Tuple` for a
   tuple, a `NamedTuple` for a named one, nested as given), each value
-  converted to the Julia type the module's `OUTPUTS` declares; `nothing` when
+  converted to the Julia type (or `storage_type`) `OUTPUTS` declares; `nothing` when
   the call threw.
 - `error`: `nothing`, or the name of the error the call threw: the Julia
   exception type for a `JuliaError` (`"DomainError"`, …), else the JavaScript
@@ -202,7 +202,7 @@ function _js_run_output_types(outputs)
     outputs isa Vector || return types
     for o in outputs
         o isa Dict && haskey(o, "type") || continue
-        T = _js_run_type(o["type"])
+        T = _js_run_type(get(o, "storage_type", o["type"]))
         T === nothing || (types[o["name"]] = T)
     end
     types

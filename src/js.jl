@@ -797,6 +797,7 @@ mutable struct _JsIR
     exit_label::String
     returned::Vector{Any}
     sparams::Core.SimpleVector     # the method's static parameters (`where T`)
+    labels::Dict{Int,String}       # unique within the enclosing JS function
 end
 
 # Julia 1.10's typed code reads a slot of narrowed type as a `TypedSlot`.
@@ -827,6 +828,8 @@ function _js_operand(ir::_JsIR, x)
         return _js_static(v)
     elseif x isa QuoteNode
         return _js_static(x.value)
+    elseif x isa Expr && x.head === :boundscheck
+        return _js_static(true)
     elseif x isa Expr && x.head === :static_parameter
         # `T` of a method `where T`: known for the argument types translated.
         k = x.args[1]
@@ -1000,6 +1003,7 @@ function _js_expr!(ir::_JsIR, i, ex, T)
         S isa _JsVal && S.static && S.value isa DataType ||
             _js_error(mod, "constructing a value of a runtime type")
         fields = Any[_js_operand(ir, a) for a in ex.args[2:end]]
+        _js_record_type(S.value) && return _js_new_record(ir, S.value, fields)
         S.value <: Function ||
             _js_error(mod, "constructing a `", S.value, "` has no JavaScript translation")
         all(a -> a isa _JsVal && a.static, fields) && return _js_static(ccall(:jl_new_structv, Any,
@@ -1255,13 +1259,17 @@ end
 
 function _js_edge!(ir::_JsIR, cfg::_JsCFG, from, to; conditional = false)
     if to <= from
-        _js_line!(ir.fn, "continue L" * string(to) * ";")
+        _js_line!(ir.fn, "continue " * _js_block_label!(ir, to) * ";")
     elseif to in cfg.labeled && (conditional || to != from + 1 ||
                                  any(e == from for e in values(cfg.loop_end)))
-        _js_line!(ir.fn, "break L" * string(to) * ";")
+        _js_line!(ir.fn, "break " * _js_block_label!(ir, to) * ";")
     elseif to != from + 1 && !_js_falls_to(cfg.reach, from, to)
         _js_error(ir.fn.mod, "internal: no label for a jump to block ", to)
     end
+end
+
+_js_block_label!(ir::_JsIR, block) = get!(ir.labels, block) do
+    _js_local!(ir.fn, "L" * string(block))
 end
 
 function _js_body!(ir::_JsIR)
@@ -1293,7 +1301,7 @@ function _js_body!(ir::_JsIR)
             k += 1
             show = reached && b > dead_until
             if show
-                label = "L" * string(s[4])
+                label = _js_block_label!(ir, s[4])
                 _js_line!(ir.fn, s[3] === :loop ? label * ": while (true) {" : label * ": {")
                 ir.fn.indent += 1
             else
@@ -1420,7 +1428,7 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
     end
     _JsIR(fn, ci, nargs, Vector{Any}(nothing, n), Vector{Any}(nothing, nslots),
           fill("", nslots), assigns, uses, use_block, cfg_blocks, length(blocks) > 1, Set{String}(), 0, 0, Int[],
-          nothing, "", Any[], sparams)
+          nothing, "", Any[], sparams, Dict{Int,String}())
 end
 
 # Declare the locals assigned more than once (or in a loop) at the top.
@@ -1539,6 +1547,8 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
         "an ad_value_and_gradient_kernel has no JavaScript translation: a JavaScript " *
         "module has no automatic differentiation; jax_source and " *
         "cpp_source(runtime = :portable) translate it"))
+    v = _js_record_call(ir, f, args, T)
+    v === nothing || return v
     v = _js_function_call(ir, f, args, T)
     v === nothing || return v
     if f === Core.kwcall && length(args) >= 2 && _js_type(args[1]) <: NamedTuple &&
@@ -2504,6 +2514,9 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
         elseif x isa _JsVal && x.T <: NamedTuple
             name = key isa Symbol ? key : fieldnames(x.T)[key]
             return _js_rt(_js_code(mod, x, _JS_ATOM) * "." * _js_identifier(name), T)
+        elseif x isa _JsVal && _js_record_type(x.T)
+            name = key isa Symbol ? key : fieldnames(x.T)[key]
+            return _js_rt(_js_code(mod, x, _JS_ATOM) * "[" * _js_string_literal(name) * "]", fieldtype(x.T, name))
         elseif x isa _JsVal && x.T <: Union{Nothing,Tuple}
             return _js_rt(_js_code(mod, x, _JS_ATOM) * "[" * string(key - 1) * "]", T)
         end
@@ -2700,7 +2713,8 @@ function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, sh
         values[canon_id(p.graph, v.id)] = _js_rt(name, T; ref = true)
     end
     wants = _js_plan_body!(fn, p, values)
-    out = Dict(v.name => _js_runtime(mod, w).code for (v, w) in zip(p.want, wants))
+    outputs = exported ? [_js_export_value!(fn, w) for w in wants] : wants
+    out = Dict(v.name => _js_runtime(mod, w).code for (v, w) in zip(p.want, outputs))
     _js_line!(fn, "return " * _js_shape(shape, out) * ";")
     code = (exported ? "export function " : "function ") * fname * "(" * join(params, ", ") * ") {\n" *
            join(fn.lines, "\n") * "\n}"
@@ -2784,8 +2798,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         elseif op isa _LSScaleGuard && _js_region_guard(p, only(recipe.outputs))
             _js_static(false), Bool
         elseif op isa _BoundConstant
-            # bound data: known while translating, emitted where read at run time
-            _js_bound(mod, op.value, hint), typeof(op.value)
+            # Native-only least-squares metadata is not read by the authored
+            # region emitted here. Keep it opaque; materialize runtime data.
+            value = _js_region_guard(p, only(recipe.outputs)) ?
+                _js_static(op.value) : _js_bound(mod, op.value, hint)
+            value, typeof(op.value)
         elseif op isa _KernelSourceOp
             stable = _simplify() ? _stable_recipe_op(recipe) : op
             _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
@@ -2845,7 +2862,8 @@ end
 _js_value_type(v) = v isa _JsVal ? (v.static ? typeof(v.value) : v.T) : _js_type(v)
 
 # Only a native choice between equivalent programs may be replaced with the
-# authored arm. A guard requested as a result or read as data stays observable.
+# authored arm. Its guard and statistics may stay opaque only when nothing
+# else reads them. A requested result or input-check argument stays observable.
 function _js_region_guard(p::Plan, guard)
     id = canon_id(p.graph, guard.id)
     same(v) = canon_id(p.graph, v.id) == id
@@ -2853,7 +2871,10 @@ function _js_region_guard(p::Plan, guard)
     any(c -> any(v -> v isa Value && same(v), c.args), p.checks) && return false
     all(p.recipes) do r
         all(zip(eachindex(r.inputs), r.inputs)) do (i, v)
-            !same(v) || (r.op isa _LSRegion && r.op.literal.have[i] in r.op.statistics)
+            !same(v) || (r.op isa _LSRegion &&
+                (r.op.literal.have[i] in r.op.statistics ||
+                 _js_region_guard(r.op.literal, r.op.literal.have[i]))) ||
+                (r.op isa _LSScaleGuard && _js_region_guard(p, only(r.outputs)))
         end
     end
 end
@@ -2916,9 +2937,8 @@ end
 _js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
     _js_isvector_type(typeof(x)) || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
     _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
-# Another bound value stays known while translating: a call reads its fields
-# or folds it, and a run-time use of it raises as for any other such value.
-_js_bound(mod::_JsModule, x, hint) = _js_static(x)
+# Authored immutable records keep bound field values in runtime storage too.
+_js_bound(mod::_JsModule, x, hint) = _js_bound_record(mod, x, hint)
 
 # A prepared kernel called as a function (a native model's prepared query
 # that a recipe calls, such as an RKPPL `prepare_query`): a module-level
@@ -3126,6 +3146,14 @@ It also exports `INPUTS` and `OUTPUTS` (names and Julia types), `RETURNS`
 exception type (`DomainError`, `BoundsError`, `DimensionMismatch`, …).
 `types` gives each HAVE value's type, by name, where its port has none.
 
+Authored immutable structs retain their fields and shared array storage.
+Their constructors and methods, including extensions of Base functions,
+translate from Julia. Bound fields remain runtime data. A custom numeric
+or Boolean matrix WANT is materialized through its `size` and `getindex`
+methods as row arrays; its `OUTPUTS` entry also declares `storage_type`,
+which lets `js_run` return a dense Julia matrix. Custom record HAVEs are
+not yet supported.
+
 Values are `Float64` and `Int64` numbers (an `Int64` exact while it stays
 below 2^53 in magnitude), `Bool`s, nested vectors of them (including empty
 and ragged groups), and matrices of scalar numbers or Booleans as
@@ -3220,7 +3248,9 @@ function _js_source(p::Plan, types, name, shape)
                                                    _js_string_literal(_js_typename(T)) * " }"
                                                    for (v, T) in zip(p.have, argtypes)), ", "), "];")
     println(io, "export const OUTPUTS = [", join(("{ name: " * _js_string_literal(v.name) * ", type: " *
-                                                    _js_string_literal(_js_typename(T)) * " }"
+                                                    _js_string_literal(_js_typename(T)) *
+                                                    (T === _js_storage_type(T) ? "" : ", storage_type: " *
+                                                     _js_string_literal(_js_typename(_js_storage_type(T)))) * " }"
                                                     for (v, T) in zip(p.want, out_types)), ", "), "];")
     println(io, "export const RETURNS = ", _js_returns(shape), ";")
     String(take!(io))
