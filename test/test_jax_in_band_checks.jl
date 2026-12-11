@@ -133,4 +133,91 @@ in_band_source(; kwargs...) =
     end
 end
 
+
+# A numerical failure and a runtime check in one module: an ODE solve per
+# plate cell with the cell's own step budget, after a check on its rate.
+in_band_decay(t, y, k) = -k .* y
+@traceable function in_band_checked_rate(k)
+    k < 100 || throw(ArgumentError("the decay rate must be below 100"))
+    k
+end
+@kernel in_band_solves(u::Vector{Float64}, limits::Vector{Int}, ts::Vector{Float64}) = begin
+    k = in_band_checked_rate(exp(u[1]))
+    values = plate(limits) do limit
+        sum(rk_ode_rk45_tol(in_band_decay, [1.0], 0.0, ts, 1e-10, 1e-10, limit, k))
+    end
+    total = sum(values) - u[1]^2
+end
+
+@testset "runtime_checks = :nan: -inf where a numerical failure comes first, NaN where a check does" begin
+    sources = map((:raise, :nan)) do runtime_checks
+        jax_source(in_band_solves; have = (:u, :limits, :ts), functions = (density = :total, value = :total),
+                   rejecting = (:density,), runtime_checks)
+    end
+    @test occursin("return _rk_rejecting(", sources[1].text) && !occursin("_rk_in_band", sources[1].text)
+    @test occursin("return _rk_in_band(", sources[2].text)
+    if !(rk_jax_available() && success(`$RK_JAX_PYTHON -c "import diffrax"`))
+        @test_skip "RK_JAX_PYTHON with diffrax not set"
+    else
+        mktempdir() do dir
+            paths = [joinpath(dir, name * ".py") for name in ("raising", "in_band")]
+            foreach(write, paths, sources)
+            program = """
+                import importlib.util
+                import jax, jax.numpy as jnp, numpy as np
+                def load(name, path):
+                    spec = importlib.util.spec_from_file_location(name, path)
+                    m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(m)
+                    return m
+                raising, m = load('raising', $(_rk_py(paths[1]))), load('in_band', $(_rk_py(paths[2])))
+
+                def callbacks(x):
+                    if hasattr(x, 'eqns'):
+                        return sum(('callback' in e.primitive.name) + callbacks(e.params)
+                                   for e in x.eqns)
+                    if hasattr(x, 'jaxpr'):
+                        return callbacks(x.jaxpr)
+                    if isinstance(x, dict):
+                        return sum(map(callbacks, x.values()))
+                    if isinstance(x, (list, tuple)):
+                        return sum(map(callbacks, x))
+                    return 0
+
+                good, bad = np.array([10000, 10000, 10000]), np.array([10000, 2, 10000])
+                ts, unordered = np.array([1.0, 2.0, 30.0]), np.array([1.0, 0.5, 2.0])
+                fast, slow = np.array([np.log(200.0)]), np.array([0.7])
+                def raises(f, message, *args):
+                    try:
+                        jax.block_until_ready(f(*args))
+                        jax.effects_barrier()
+                    except Exception as e:
+                        messages = (message,) if isinstance(message, str) else message
+                        assert any(x in str(e) for x in messages), str(e)
+                    else:
+                        raise AssertionError('no error: ' + repr(message))
+
+                density = jax.jit(m.density)
+                assert callbacks(jax.make_jaxpr(jax.value_and_grad(m.density))(slow, good, ts)) == 0
+                np.testing.assert_allclose(density(slow, good, ts), raising.density(slow, good, ts), rtol=1e-12)
+                # The solve failure answers -inf in both modes.
+                assert density(slow, bad, ts) == -np.inf == raising.density(slow, bad, ts)
+                # A failed check answers NaN, also before a failing solve,
+                # where the raising module raises.
+                for limits, times in ((good, ts), (bad, ts)):
+                    assert np.isnan(density(fast, limits, times))
+                    raises(raising.density, 'the decay rate must be below 100', fast, limits, times)
+                assert np.isnan(density(slow, good, unordered))
+                # The function `rejecting` does not name still raises.
+                raises(m.value, 'the decay rate must be below 100', fast, good, ts)
+                # explain raises what each answer stands for.
+                raises(lambda *a: m.explain(m.density, *a), 'the decay rate must be below 100', fast, bad, ts)
+                raises(lambda *a: m.explain(m.density, *a), ('exceeded maxsteps', ') failed'), slow, bad, ts)
+                assert m.explain(m.density, slow, good, ts) is None
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
+
 end
