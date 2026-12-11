@@ -71,3 +71,95 @@ inline double digamma(double x) {
 }
 #endif
 """
+
+# `SpecialFunctions.erfcx(x) = exp(x^2) erfc(x)`, the scaled complementary
+# error function, has no C or C++ standard library counterpart. Native Julia
+# computes it with the Faddeeva Package's `Faddeeva_erfcx_re` (through
+# openspecfun), and emitted C++ carries that function's own source:
+# `src/faddeeva/` vendors `Faddeeva.cc` unchanged, and a source that calls
+# `erfcx` carries its erfcx section inline, behind its license notice, so it
+# compiles with no include path or library. The algorithm is 100 Chebyshev
+# polynomials in y = 4/(4+x), a continued fraction above x = 50, and
+# 2 exp(x^2) - erfcx(-x) for a negative argument. Static Enzyme
+# differentiates that code as it is (CONTRIBUTING "Derivative authority").
+#
+# `_CPP_FADDEEVA_CHANGES` lists each change of the emitted section. Both
+# functions become `inline`, so sources in several translation units link.
+# A NaN returns from `erfcx_y100` before `(int) y100` converts it, which is
+# undefined behavior in C and C++; erfcx of NaN stays NaN. At y = 1, which
+# only |x| < 4 eps reaches, the vendored function returns the constant 1.0,
+# so a derivative of the source would be 0 at x = 0 instead of
+# -2/sqrt(pi). It returns 1 - 2x/sqrt(pi) there, with x recovered from y100:
+# exactly 1.0, as before, with the derivative of erfcx.
+const _FADDEEVA_SOURCE_PATH = joinpath(@__DIR__, "faddeeva", "Faddeeva.cc")
+Base.include_dependency(_FADDEEVA_SOURCE_PATH)
+const _FADDEEVA_SOURCE = read(_FADDEEVA_SOURCE_PATH, String)
+# The openspecfun commit whose `Faddeeva/Faddeeva.cc` `src/faddeeva/Faddeeva.cc` is.
+const _FADDEEVA_COMMIT = "e98d4f427a20af69cb6f592ff65634f00e97b638"
+# The first and last lines of the vendored erfcx section.
+const _FADDEEVA_ERFCX_FIRST = "/* Given y100=100*y, where y = 4/(4+x) for x >= 0, compute erfc(x)."
+const _FADDEEVA_ERFCX_LAST = "                                   : 2*exp(x*x) - erfcx_y100(400/(4-x)));\n}\n"
+# Each change of the emitted section: the vendored text it replaces, named.
+const _CPP_FADDEEVA_CHANGES = (
+    "erfcx_y100's linkage and NaN" =>
+        ("static double erfcx_y100(double y100)\n{\n  switch ((int) y100) {" =>
+         "inline double erfcx_y100(double y100)\n{\n" *
+         "  // ReactiveKernels: a NaN returns before (int) converts it.\n" *
+         "  if (y100 != y100) return y100;\n  switch ((int) y100) {"),
+    "erfcx_y100 at y = 1" =>
+        ("  return 1.0;\n" =>
+         "  // ReactiveKernels: 1 - 2x/sqrt(pi), which is 1.0 here, with its derivative in x.\n" *
+         "  return 1.0 - 1.1283791670955126 * (400 / y100 - 4);\n"),
+    "erfcx's linkage" =>
+        ("double FADDEEVA_RE(erfcx)(double x)" => "inline double erfcx(double x)"))
+
+# The erfcx section as emitted: the vendored one with each change applied.
+function _cpp_faddeeva_erfcx()
+    first = findfirst(_FADDEEVA_ERFCX_FIRST, _FADDEEVA_SOURCE)
+    final = findfirst(_FADDEEVA_ERFCX_LAST, _FADDEEVA_SOURCE)
+    (first === nothing || final === nothing || first.start > final.start) &&
+        error("the vendored Faddeeva.cc no longer has its erfcx section as `_FADDEEVA_ERFCX_FIRST` ",
+              "and `_FADDEEVA_ERFCX_LAST` quote it")
+    section = _FADDEEVA_SOURCE[first.start:final.stop]
+    for (name, (vendored, _)) in _CPP_FADDEEVA_CHANGES
+        count(vendored, section) == 1 ||
+            error("the vendored Faddeeva.cc no longer has ", name, " as `_CPP_FADDEEVA_CHANGES` quotes it")
+    end
+    replace(section, map(last, _CPP_FADDEEVA_CHANGES)...)
+end
+
+# Retained by the maintainer C exporter as well as in emitted C++: the
+# package's own copyright and license text, read from its leading comment.
+function _cpp_faddeeva_notice()
+    license = match(r"\A//[^\n]*\n\n/\* (Copyright .*?)\*/"s, _FADDEEVA_SOURCE)
+    license === nothing && error("the vendored Faddeeva.cc lost its leading license comment")
+    "/* RK_CPP_THIRD_PARTY_NOTICE\nThe scaled complementary error function erfcx of this source is the " *
+    "Faddeeva\nPackage's (http://ab-initio.mit.edu/Faddeeva, as distributed in openspecfun,\n" *
+    "https://github.com/JuliaMath/openspecfun, commit $(_FADDEEVA_COMMIT)):\n" *
+    "erfcx_y100 and erfcx of Faddeeva.cc, with three changes. Both are inline\n" *
+    "functions of namespace rk_cpp::faddeeva. erfcx_y100 returns a NaN operand\n" *
+    "before converting it to int, and at y100 = 100 it returns 1 - 2x/sqrt(pi)\n" *
+    "with x = 400/y100 - 4, which is 1.0 there, instead of the constant 1.0.\n\n" *
+    replace(license.captures[1], r"(?m)^ \* ?" => "", r"(?m)[ \t]+$" => "") * "*/\n"
+end
+
+_cpp_erfcx_runtime() = "#ifndef REACTIVEKERNELS_CPP_ERFCX_HPP\n#define REACTIVEKERNELS_CPP_ERFCX_HPP\n" *
+    _cpp_faddeeva_notice() * "#include <cmath>\nnamespace rk_cpp {\nnamespace faddeeva {\nusing std::exp;\n\n" *
+    _cpp_faddeeva_erfcx() * "\n}\n}\n#endif\n"
+
+# SpecialFunctions computes the erfcx of a Float32 in Float64 and rounds the
+# result, and that of an integer in `float(x)`; the translation does the same.
+# Every operand has a value (NaN propagates, and the value is +Inf below
+# about -26.6, where exp(x^2) overflows), so neither runtime needs a guard.
+function _cpp_erfcx(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "erfcx takes one operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T in (Float64, Float32) ||
+        _cpp_error(ctx, "erfcx requires a Float64, Float32 or integer operand, got ", value.T)
+    get!(ctx.helpers.cache, :erfcx_runtime) do
+        push!(ctx.helpers.definitions, _cpp_erfcx_runtime())
+        true
+    end
+    value.T === Float64 && return _CppValue("rk_cpp::faddeeva::erfcx($(value.code))", Float64)
+    _CppValue("static_cast<float>(rk_cpp::faddeeva::erfcx(static_cast<double>($(value.code))))", Float32)
+end
