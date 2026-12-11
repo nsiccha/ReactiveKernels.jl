@@ -9,10 +9,14 @@ module CppTemporaryRecordsTests
 # `hsgp_basis(x; k, domain)[1] * beta`). The emitter now holds such a record
 # in a local first, as `t = two(n); t[1] * b` always did.
 # The gradient check runs only when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
-# Enzyme plugin.
+# Enzyme plugin. A matrix-vector product (`t[1] * b`) emits the matvec
+# runtime, which includes Eigen's headers by default (`test_cpp_matvec.jl`).
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source
+import Eigen_jll
+
+const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 @traceable two(n) = (fill(1.0, n, 2), [Float64(j) for j in 1:n])
 @traceable named(n) = (ones = fill(1.0, n), ramp = [Float64(j) for j in 1:n])
@@ -77,7 +81,7 @@ end
         file = joinpath(dir, "temporary_records.cpp")
         library = joinpath(dir, "temporary_records." * Libdl.dlext)
         write(file, join(values(sources), "\n"))
-        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -Wall -Werror $file -o $library`)
+        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions -Wall -Werror -isystem $EIGEN_INCLUDE $file -o $library`)
         handle = Libdl.dlopen(library)
         try
             out, len = fill(NaN, 64), Ref{Int64}(-1)
@@ -126,7 +130,7 @@ end
     mktempdir() do dir
         file, ll, ell, bc = (joinpath(dir, "tr_active" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
         write(file, source)
-        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+        run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $ll`)
         run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
         run(`$opt -passes=default\<O2\> $ell -o $bc`)
         library = joinpath(dir, "tr_active." * Libdl.dlext)
