@@ -25,18 +25,15 @@ are recorded in the git history only.
 
 - `prepare_nonallocating`: running sums and products along `dims = 2`
   (`cumsum`/`cumprod(A; dims = 2)`), `hcat`s and dotted calls of float
-  matrices, each read only by the next, are computed by one loop over rows
+  matrices, each read only by the next, can share one loop over rows
   that fills only the last value's buffer. Of
   `U = cumprod(1 .- h[W]; dims = 2)`,
   `P = hcat(ones(n), cumprod(1 .- k .* U; dims = 2))` and
   `Wt = (a .* P) .* r`, only `Wt` takes a buffer, and each row's running
-  products are carried along the row. Values are unchanged, and so are the
-  errors: a gather's indices, an `hcat`'s rows and a broadcast's shapes are
-  checked before anything is read. A gradient agrees with the unfused one to
-  rounding. On a 295 × 28 table of this form, the native Enzyme gradient of
-  such a program took 41 µs instead of 63 µs. A chain keeps its buffers when
-  a statement that may write memory lies between its links, or when another
-  statement reads one of its values.
+  products are carried along the row. The loop checks gather indices,
+  `hcat` row counts and broadcast shapes. A possible write between steps,
+  a second reader or a scalar call that could throw can prevent fusion.
+  Shape and element type queries on a dotted intermediate keep its buffer.
 
 ## 0.1.674
 

@@ -37,7 +37,7 @@ A dotted expression over dense floating storage that later statements read entry
 
 A gather by an integer index array of any rank (`h[W]` for an index matrix `W`) fills a buffer shaped like the index array. Read by a dotted call, or by a `cumsum` or `cumprod` with a literal `dims`, it takes no buffer: the reader reads `h` through `W`, after checking every index as `h[W]` does. Such a `cumsum` or `cumprod` of a float matrix runs RK's own loop, because Base's pass along the second axis is not type stable and native Enzyme reverse would differentiate it at run time. A dotted or gathered operand, as in `cumprod(1 .- h[W]; dims = 2)`, is computed inside that loop.
 
-Running sums and products along `dims = 2`, `hcat`s and dotted calls of float matrices, each read only by the next, run as one loop over rows: of `U = cumprod(1 .- h[W]; dims = 2)`, `P = hcat(ones(n), cumprod(1 .- k .* U; dims = 2))` and `Wt = (a .* P) .* r`, only `Wt` has a buffer, unless a statement between them may write memory.
+Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
 An intermediate authored plate inside another plate's cell can reuse a dense
 buffer owned by the kernel. Consecutive cells with matching axes reuse that

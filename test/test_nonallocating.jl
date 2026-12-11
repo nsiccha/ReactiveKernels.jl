@@ -671,8 +671,9 @@ end
 
     @testset "a traced helper's tuple result, running sums and end indices fill buffers" begin
         # `z, lr = running_parts(U)` binds the fields of the helper's tuple
-        # result. The `hcat` and the running sum along rows fill one buffer,
-        # as one row sweep (`_nonalloc_sweeps!`); `lr[:, 1:(end - 1)]`
+        # result. Both `tail_terms` and `first_part` call `running_parts`.
+        # Inspect `out` alone for the single hcat/scan in `tail_terms`,
+        # since `first_part` discards its scan. The slices `lr[:, 1:(end - 1)]`
         # and `lr[:, begin]` each fill a buffer of their own. Before, the
         # destructuring left the helper's whole call fresh on every
         # evaluation.
@@ -681,7 +682,8 @@ end
         k = prepare_nonallocating(spec; have = (:U,), want = :total)
         ops = called_ops(k)
         @test !any(source_entry, ops)
-        @test count(op -> op isa ReactiveKernels._SweepStep, ops) == 1
+        tail = prepare_nonallocating(spec; have = (:U,), want = :out)
+        @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(tail)) == 1
         @test !any(op -> op isa ReactiveKernels._AccumulateStep, ops)
         @test !any(op -> op isa ReactiveKernels._ConcatenateStep{typeof(hcat)}, ops)
         for U in ([0.3 * sin(i + 2j) for i in 1:6, j in 1:4],
@@ -1240,7 +1242,7 @@ end
     end
 
     @testset "a chain of scans, hcat and a broadcast is one row sweep" begin
-        # The in-cell table of todo 1xb02sn: two running products, a leading
+        # The table combines two running products, a leading
         # column, and a broadcast against a column and a row. Only `Wt` has a
         # buffer; `U`, the second product and `P` are computed in its loop.
         spec = @kernel sweep_chain(h::Vector{Float64}, W::Matrix{Int},
@@ -1299,6 +1301,38 @@ end
             y = [0.9 - 0.02 * i * j for i in 1:ys[1], j in 1:ys[2]]
             M = [sin(i + 3j) for i in 1:m, j in 1:n]
             @test kernel(x, y, M) == ordinary(x, y, M) == reference(x, y, M)
+        end
+    end
+
+    @testset "queries on a dotted intermediate still see a matrix" begin
+        spec = @kernel sweep_metadata(x::Matrix{Float64}) = begin
+            U = cumsum(x; dims = 2)
+            B = U .* 2
+            P = hcat(ones(size(B, 1)), B)
+            score = sum(P) + one(eltype(B))
+        end
+        kernel = prepare_nonallocating(spec; have = (:x,), want = :score)
+        # The scan can still join the dotted call that fills B.
+        @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(kernel)) == 1
+        for x in (ones(3, 4), zeros(0, 3), ones(2, 0))
+            B = cumsum(x; dims = 2) .* 2
+            @test kernel(x) == sum(hcat(ones(size(B, 1)), B)) + one(eltype(B))
+            @test kernel_allocations(kernel, x) == 0
+        end
+    end
+
+    @testset "an empty broadcast cannot skip an earlier exception" begin
+        spec = @kernel sweep_empty(x::Matrix{Float64}, y::Matrix{Float64}) = begin
+            U = cumsum(log.(x); dims = 2)
+            Z = U .+ y
+            score = sum(Z)
+        end
+        ordinary = prepare(spec; have = (:x, :y), want = :score)
+        kernel = prepare_nonallocating(spec; have = (:x, :y), want = :score)
+        for (x, y) in ((ones(1, 4), zeros(0, 4)), (ones(3, 1), zeros(3, 0)))
+            @test kernel(x, y) == ordinary(x, y) == 0.0
+            @test_throws DomainError ordinary(-x, y)
+            @test_throws DomainError kernel(-x, y)
         end
     end
 
