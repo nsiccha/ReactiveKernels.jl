@@ -359,7 +359,9 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     child = _cpp_subcontext(ctx; locals, mod, captures)
     # A new source body (its own locals) reads its names once or more; a block
     # or an arm keeps the analysis of the body around it.
-    locals === nothing || (child.locals[_CPP_LAST_READS_KEY] = _cpp_last_reads(body, arguments))
+    locals === nothing ||
+        (child.locals[_CPP_LAST_READS_KEY] = _cpp_last_reads(body, arguments, _cpp_callee_fields(ctx, mod, captures)))
+    reads = _cpp_last_read_names(child)
     for name in arguments
         operand = child.locals[name]
         operand isa _CppValue && !_cpp_is_nothing(operand) || continue
@@ -370,7 +372,9 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         declaration = operand.T <: AbstractArray && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         child.locals[name] = _CppValue(binding, operand.T, operand.owned)
-        _cpp_pass_storage!(child, operand.code, binding, name in _cpp_last_read_names(child))
+        _cpp_pass_storage!(child, operand.code, binding, _cpp_reads_last(reads, name, operand.T),
+                           _cpp_field_indices(reads, name, operand.T))
+        haskey(reads.fields, name) || _cpp_end_field_expiry!(child, operand)
         # The exception runtime's own storage copies an owned vector, which Julia
         # shares with the caller: writing the copy refuses, as for a copied input.
         rebound && !_cpp_is_portable(ctx) && _cpp_set_owned!(child, name, _cpp_borrowed(operand.T))
@@ -441,7 +445,7 @@ end
 function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     length(locals) == length(arguments) && all(name -> haskey(locals, name), arguments) || return nothing
     native = _kernel_native_broadcasts(body)
-    reads = _cpp_last_reads(native, arguments)
+    reads = _cpp_last_reads(native, arguments, _cpp_callee_fields(ctx, mod, captures))
     signature = Any[]
     parameters = _CppValue[]
     for name in arguments
@@ -451,8 +455,15 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
             continue
         end
         _cpp_parameter_type(ctx, operand) === nothing && return nothing
-        push!(signature, (name, operand.T, operand.owned, name in reads && _cpp_holds_alone(ctx, operand)))
+        last = _cpp_reads_last(reads, name, operand.T) && _cpp_holds_alone(ctx, operand)
+        fields = _cpp_held_fields(ctx, operand, _cpp_field_indices(reads, name, operand.T))
+        push!(signature, (name, operand.T, operand.owned, last, fields))
         push!(parameters, operand)
+    end
+    # The function takes the fields it reads one by one; a whole read takes all.
+    for (name, entry) in zip(arguments, signature)
+        entry[2] === :constant && continue
+        _cpp_take_fields!(ctx, locals[name], haskey(reads.fields, name) ? entry[5] : nothing)
     end
     key = (:function, _cpp_body_id!(ctx, body), mod, _CppEqual(captures), _CppEqual(Tuple(signature)))
     called = get(ctx.helpers.cache, key, nothing)
@@ -475,6 +486,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
         push!(params, _cpp_parameter_type(ctx, operand) * " " * binding)
         sub.locals[argument] = _CppValue(binding, operand.T, operand.owned)
         entry[4] && push!(sub.ownership.expiring, binding)
+        foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[5])
     end
     sub.locals[_CPP_LAST_READS_KEY] = reads
     value = _cpp_body!(sub, body; result = true)
@@ -502,11 +514,17 @@ function _cpp_plan_function_call(ctx, p, args)
     length(args) == length(p.have) || return nothing
     # The reads of the plan `_cpp_plan_body!` lowers.
     reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
+    keys = _cpp_plan_field_keys(ctx, p)
     signature = Any[]
     for (v, a) in zip(p.have, args)
         a isa _CppValue && _cpp_parameter_type(ctx, a) !== nothing || return nothing
-        once = get(reads, canon_id(p.graph, v.id), 0) == 1
-        push!(signature, (a.T, a.owned, once && _cpp_holds_alone(ctx, a)))
+        id = canon_id(p.graph, v.id)
+        once = get(reads, id, 0) == 1
+        fields = _cpp_held_fields(ctx, a, _cpp_field_indices(a.T, get(keys, id, nothing)))
+        push!(signature, (a.T, a.owned, once && _cpp_holds_alone(ctx, a), fields))
+    end
+    for (v, a, entry) in zip(p.have, args, signature)
+        _cpp_take_fields!(ctx, a, get(keys, canon_id(p.graph, v.id), nothing) === nothing ? nothing : entry[4])
     end
     key = (:plan, _CppSame(p), Tuple(signature))
     called = get(ctx.helpers.cache, key, nothing)
@@ -518,6 +536,7 @@ function _cpp_plan_function_call(ctx, p, args)
             binding = _cpp_name!(sub, v.name)
             push!(params, _cpp_parameter_type(ctx, a) * " " * binding)
             entry[3] && push!(sub.ownership.expiring, binding)
+            foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[4])
             values[canon_id(p.graph, v.id)] = _CppValue(binding, a.T, a.owned)
         end
         outs = _cpp_plan_body!(sub, p, values)
@@ -630,77 +649,196 @@ _cpp_same_typed(a, b) = isequal(a, b)
 # read once (`last`), `to` takes the storage; a later `copy` of it is then the
 # storage itself (`_cpp_call`). Any read of an expiring local ends its
 # expiry, so a stale mark cannot outlive the read the analysis counted.
-function _cpp_pass_storage!(ctx, from, to, last)
+# A record's field `i` can expire on its own: its code `std::get<i-1>(name)`
+# (`_cpp_field_code`) is then marked, while the record is read field by field
+# (`_CppLastReads`). `fields` are the fields of `to` read once each: each
+# takes its storage where `from` holds the whole record alone or that field
+# of it expires. Other fields of `from` keep their marks for their own reads.
+function _cpp_pass_storage!(ctx, from, to, last, fields = ())
     _cpp_is_portable(ctx) || return nothing
     marks = ctx.ownership
     passed = from in marks.fresh || from in marks.expiring
     delete!(marks.expiring, from)
     passed && last && push!(marks.expiring, to)
+    for i in fields
+        field = _cpp_field_code(from, i)
+        (passed || field in marks.expiring) && push!(marks.expiring, _cpp_field_code(to, i))
+        delete!(marks.expiring, field)
+    end
     nothing
 end
 _cpp_end_expiry!(ctx, value) = (value isa _CppValue && delete!(ctx.ownership.expiring, value.code); nothing)
+_cpp_field_code(code, i) = "std::get<$(i-1)>($code)"
+# A read of a whole record by a reader that does not say which fields it reads
+# ends every field's expiry.
+function _cpp_end_field_expiry!(ctx, value)
+    value isa _CppValue && _cpp_is_record(value.T) || return nothing
+    for i in eachindex(_cpp_record_types(value.T))
+        delete!(ctx.ownership.expiring, _cpp_field_code(value.code, i))
+    end
+    nothing
+end
+# The fields at `indices` of `value` whose storage it hands over: all of them
+# where it holds the record alone, otherwise those whose own mark expires.
+_cpp_held_fields(ctx, value::_CppValue, indices) =
+    Tuple(i for i in indices if _cpp_holds_alone(ctx, value) ||
+                                _cpp_field_code(value.code, i) in ctx.ownership.expiring)
+# Consumes the marks of the fields of `value` a reader takes (`taken`, or
+# every field when the reader reads it whole, `taken === nothing`).
+function _cpp_take_fields!(ctx, value, taken)
+    taken === nothing && return _cpp_end_field_expiry!(ctx, value)
+    foreach(i -> delete!(ctx.ownership.expiring, _cpp_field_code(value.code, i)), taken)
+    nothing
+end
+
+# How a body reads each of its names, as far as storage only that name holds
+# may pass on at a read (`_cpp_last_reads`):
+# - `whole`: a parameter read once and outside any loop or function, or a
+#   local assigned once, as a statement, then read once in the same loop body
+#   or function as that assignment.
+# - `elements`: the same, except that element accesses `x[…]` (reads, or the
+#   targets of writes) come between the assignment and that read, outside any
+#   nested function, generator or comprehension. An element access of an
+#   array of numbers copies what it reads (an element, a slice `_cpp_slice` or
+#   a gather `_cpp_gather`), so no other name holds its storage then
+#   (`_cpp_reads_last`).
+# - `fields`: a parameter, or a local assigned once, read only field by field
+#   in its own loop body or function, each field once, its fields: `x[k]` with
+#   a literal `k`, `x.name`, or the argument of a call whose callee reads only
+#   known fields of it (`_cpp_callee_field_keys`).
+struct _CppLastReads
+    whole::Set{Symbol}
+    elements::Set{Symbol}
+    fields::Dict{Symbol,Vector{Any}}
+end
+_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}())
+const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
-_cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, Set{Symbol}())
+_cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
+# Whether the one read of `name`, a value of type `T`, is the last use of its storage.
+_cpp_reads_last(reads::_CppLastReads, name, T) = name in reads.whole ||
+    (name in reads.elements && _cpp_elements_copy(T))
+_cpp_elements_copy(T) = T isa Type && T <: AbstractArray && !(T <: AbstractRange) &&
+    eltype(T) in _CPP_SCALAR_TYPES
+# The positions of the fields of a `T` that `keys` name and that hold storage,
+# or none where a key names no field of it.
+function _cpp_field_indices(T, keys)
+    (keys === nothing || isempty(keys) || !(T isa Type && T <: Union{Tuple,NamedTuple})) && return ()
+    indices = Int[]
+    for key in keys
+        i = key isa Integer ? Int(key) : T <: NamedTuple ? findfirst(==(key), fieldnames(T)) : nothing
+        i isa Int && 1 <= i <= fieldcount(T) || return ()
+        F = fieldtype(T, i)
+        _cpp_has_array(F) && !(F <: AbstractUnitRange) && push!(indices, i)
+    end
+    Tuple(indices)
+end
+_cpp_field_indices(reads::_CppLastReads, name, T) = _cpp_field_indices(T, get(reads.fields, name, nothing))
 # Constructs whose body may run more than once for one value of a name read in it.
 const _CPP_REPEATED_HEADS = (:for, :while, :function, :(->), :do, :generator, :comprehension,
                              :typed_comprehension, :flatten)
-# The names whose one read in `body` is the last use of their value: a
-# parameter (`params`) read once and outside any loop or function, or a local
-# assigned once, as a statement, then read once in the same loop body or
-# function as that assignment. Every other occurrence of a name, a write to an
-# element or a declaration included, counts as a read, so a name that occurs
-# anywhere else in the body, in any scope, is not one. A declared-type check
-# (`_cpp_type_check`) reads no runtime value, and a keyword's or named tuple
-# field's name is no read of a local: neither is counted.
-function _cpp_last_reads(body, params)
-    seen = Dict{Symbol,Vector{Tuple{Bool,Any}}}()
-    note!(name, assigned, region) = push!(get!(Vector{Tuple{Bool,Any}}, seen, name), (assigned, region))
-    function statement(ex, region)
+# How `body` reads its names (`_CppLastReads`). Every occurrence of a name
+# but its assignments and the accesses above, a declaration included, counts
+# as a read. A declared-type check (`_cpp_type_check`) reads no runtime value,
+# and a keyword's or named tuple field's name is no read of a local: neither
+# is counted. `callee_fields(f, j)` names the fields of its `j`-th argument a
+# call of `f` reads, or `nothing`.
+function _cpp_last_reads(body, params, callee_fields = nothing)
+    # Each use of a name, in the body's order: its kind (`:assign`, `:read`,
+    # `:element` or `:call`), its loop body or function, whether a nested
+    # function, generator or comprehension holds it, and its key (a field, or
+    # the call's callee and argument position).
+    seen = Dict{Symbol,Vector{Tuple{Symbol,Any,Bool,Any}}}()
+    note!(name, kind, region, nested, key = nothing) =
+        push!(get!(Vector{Tuple{Symbol,Any,Bool,Any}}, seen, name), (kind, region, nested, key))
+    function statement(ex, region, nested)
         if ex isa Expr && ex.head === :(=)
             target = ex.args[1]
-            target isa Expr && target.head === :(::) && (visit(target.args[2], region); target = target.args[1])
+            target isa Expr && target.head === :(::) && (visit(target.args[2], region, nested); target = target.args[1])
             if target isa Symbol
-                visit(ex.args[2], region)
-                return note!(target, true, region)
+                visit(ex.args[2], region, nested)
+                return note!(target, :assign, region, nested)
+            end
+            # Destructuring `(a, b) = x` assigns each name a field of `x`.
+            if target isa Expr && target.head === :tuple && all(x -> x isa Symbol, target.args)
+                visit(ex.args[2], region, nested)
+                return foreach(x -> note!(x, :assign, region, nested), target.args)
             end
         end
-        visit(ex, region)
+        visit(ex, region, nested)
     end
-    function visit(ex, region)
-        ex isa Symbol && return note!(ex, false, region)
+    function visit(ex, region, nested)
+        ex isa Symbol && return note!(ex, :read, region, nested)
         ex isa Expr && !_cpp_type_check(ex) || return
-        region = ex.head in _CPP_REPEATED_HEADS ? ex : region
+        if ex.head in _CPP_REPEATED_HEADS
+            region = ex
+            nested |= !(ex.head in (:for, :while))
+        end
         if ex.head === :block
-            foreach(x -> statement(x, region), ex.args)
+            foreach(x -> statement(x, region, nested), ex.args)
         elseif ex.head === :let
             header = ex.args[1]
             header isa Expr && header.head === :block ?
-                foreach(x -> statement(x, region), header.args) : statement(header, region)
-            foreach(x -> visit(x, region), ex.args[2:end])
+                foreach(x -> statement(x, region, nested), header.args) : statement(header, region, nested)
+            foreach(x -> visit(x, region, nested), ex.args[2:end])
         elseif ex.head === :kw
             # A keyword's name is not a read of a local of that name.
-            foreach(x -> visit(x, region), ex.args[2:end])
+            foreach(x -> visit(x, region, nested), ex.args[2:end])
         elseif ex.head === :tuple
             # Nor is a named tuple's field name: `(positions = p,)` reads `p`.
             for x in ex.args
                 x isa Expr && x.head === :(=) && x.args[1] isa Symbol ?
-                    visit(x.args[2], region) : visit(x, region)
+                    visit(x.args[2], region, nested) : visit(x, region, nested)
+            end
+        elseif ex.head === :ref && length(ex.args) >= 2 && ex.args[1] isa Symbol
+            key = length(ex.args) == 2 && ex.args[2] isa Integer ? Int(ex.args[2]) : nothing
+            note!(ex.args[1], :element, region, nested, key)
+            foreach(x -> visit(x, region, nested), ex.args[2:end])
+        elseif ex.head === :. && length(ex.args) == 2 && ex.args[1] isa Symbol &&
+               ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
+            note!(ex.args[1], :element, region, nested, ex.args[2].value)
+        elseif callee_fields !== nothing && ex.head === :call && length(ex.args) >= 2 &&
+               !any(x -> x isa Expr && x.head in (:parameters, :kw, :...), ex.args[2:end])
+            visit(ex.args[1], region, nested)
+            for (j, x) in enumerate(ex.args[2:end])
+                x isa Symbol ? note!(x, :call, region, nested, (ex.args[1], j)) : visit(x, region, nested)
             end
         else
-            foreach(x -> visit(x, region), ex.args)
+            foreach(x -> visit(x, region, nested), ex.args)
         end
     end
-    statement(body, nothing)
-    names = Set{Symbol}()
+    statement(body, nothing, false)
+    # A callee is a name no parameter or assignment of the body rebinds.
+    shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
+    keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
+        shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
+    reads = _CppLastReads()
     for (name, uses) in seen
         if name in params
-            uses == [(false, nothing)] && push!(names, name)
-        elseif length(uses) == 2
-            (assigned, region), (read, at) = uses
-            assigned && !read && region === at && push!(names, name)
+            region = nothing
+            any(u -> u[1] === :assign, uses) && continue
+        else
+            length(uses) >= 2 && uses[1][1] === :assign && count(u -> u[1] === :assign, uses) == 1 || continue
+            region = uses[1][2]
+            uses = uses[2:end]
         end
+        last = uses[end]
+        if last[1] in (:read, :call) && last[2] === region
+            length(uses) == 1 ? push!(reads.whole, name) :
+                all(u -> u[1] === :element && !u[3], @view(uses[1:end-1])) && push!(reads.elements, name)
+        end
+        all(u -> u[1] in (:element, :call) && u[2] === region, uses) || continue
+        fields = Any[]
+        for use in uses
+            keys = keys_of(use)
+            keys === nothing && (fields = nothing; break)
+            append!(fields, keys)
+        end
+        fields !== nothing && allunique(fields) &&
+            (all(k -> k isa Integer, fields) || all(k -> k isa Symbol, fields)) &&
+            (reads.fields[name] = fields)
     end
-    names
+    reads
 end
 # A call of an authored type check, as a source holds it (`_input_check(check,
 # x)` or the check object itself), which the C++ backend proves from types.
@@ -813,13 +951,20 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
         code = _cpp_branch_code(level)
         _cpp_line!(ctx, _cpp_branch_token('a', level) * code * " = " * value.code * ";")
         delete!(ctx.pending, name)
-        _cpp_pass_storage!(ctx, value.code, code, name in _cpp_last_read_names(ctx))
+        _cpp_pass_new_local!(ctx, name, value, code)
         return ctx.locals[name] = _CppValue(code, value.T, value.owned)
     end
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
-    _cpp_pass_storage!(ctx, value.code, code, name in _cpp_last_read_names(ctx))
+    _cpp_pass_new_local!(ctx, name, value, code)
     ctx.locals[name] = _CppValue(code, value.T, value.owned)
+end
+# A new local takes the storage its value holds alone where the body reads it
+# last (`_CppLastReads`): whole, or field by field.
+function _cpp_pass_new_local!(ctx, name, value, code)
+    reads = _cpp_last_read_names(ctx)
+    _cpp_pass_storage!(ctx, value.code, code, _cpp_reads_last(reads, name, value.T),
+                       _cpp_field_indices(reads, name, value.T))
 end
 function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
@@ -889,6 +1034,10 @@ function _cpp_assign!(ctx, lhs, value)
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
         _cpp_is_record(value.T) && length(lhs.args) <= length(_cpp_record_types(value.T)) ||
             _cpp_error(ctx, "destructuring ", length(lhs.args), " values from a ", value.T, " is not translated")
+        # Each target reads its field once: a record held alone hands each
+        # field's storage to its target (`_cpp_bind!`).
+        _cpp_pass_storage!(ctx, value.code, name, false,
+                           _cpp_field_indices(value.T, collect(1:length(lhs.args))))
         for (i, target) in enumerate(lhs.args)
             _cpp_assign!(ctx, target, _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i), _cpp_field_owned(value.owned, i)))
         end
@@ -1506,13 +1655,21 @@ function _cpp_expr(ctx, ex)
         # after the positional ones and bound to the callee's keyword formals.
         keywords = Pair{Symbol,Any}[]
         # An argument whose storage only it holds passes that storage to a
-        # callee that binds it once and runs once (`_cpp_takes_storage`).
+        # callee that binds it once and runs once (`_cpp_takes_storage`). A
+        # function's recorded source does too (`_cpp_source_takes`), which the
+        # argument types decide: until they are known each argument passes its
+        # storage provisionally, which marks only its own new local.
         takes = _cpp_takes_storage(f)
+        provisional = !takes && _cpp_is_portable(ctx) && f isa Function
         # Each argument's local, by its declaration's line, which a
         # translation that reads only the argument's type leaves unread
         # (`_cpp_mark_unread!`).
         argument_lines = Tuple{Int,String}[]
-        for x in ex.args[2:end]
+        # A kernel reading only some fields of a record argument
+        # (`_cpp_callee_object_fields`) is passed those fields' storage.
+        keyed = _cpp_is_portable(ctx) &&
+            !any(x -> x isa Expr && x.head in (:parameters, :kw, :...), ex.args[2:end])
+        for (j, x) in enumerate(ex.args[2:end])
             if x isa Expr && x.head === :parameters
                 foreach(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
                 continue
@@ -1520,10 +1677,13 @@ function _cpp_expr(ctx, ex)
                 push!(keywords, _cpp_keyword_argument(ctx, x))
                 continue
             end
-            value = _cpp_bind_argument!(ctx, x, takes, argument_lines)
+            fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
+            value = _cpp_bind_argument!(ctx, x, takes || provisional, argument_lines, fields)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
+        provisional && !(isempty(keywords) && _cpp_source_takes(f, args)) &&
+            foreach(a -> _cpp_end_expiry!(ctx, a), args)
         if isempty(keywords)
             start = length(ctx.lines)
             result = _cpp_call(ctx, f, args)
@@ -1678,6 +1838,7 @@ function _cpp_expr(ctx, ex)
         elements = named ? ex.args[1].args : ex.args
         named |= !isempty(elements) && all(x -> x isa Expr && x.head in (:(=), :kw), elements)
         names = Symbol[]
+        alone = true
         for x in elements
             if named
                 x isa Symbol && (x = Expr(:kw, x, x))
@@ -1692,11 +1853,16 @@ function _cpp_expr(ctx, ex)
             name = _cpp_name!(ctx, :tuple_element)
             kind = value.T <: AbstractArray ? "auto&& " : "auto "
             _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+            # The literal holds alone the storage of every element that held
+            # its own alone: fresh, or a local read here for the last time.
+            alone &= !_cpp_has_array(value.T) || value.T <: AbstractUnitRange || _cpp_holds_alone(ctx, value)
+            _cpp_pass_storage!(ctx, value.code, name, false)
             push!(values, _CppValue(name, value.T, value.owned))
         end
         !_cpp_is_portable(ctx) && any(x -> x isa _CppValue && x.T <: AbstractArray, values) &&
             _cpp_error(ctx, "tuples containing arrays require reference-preserving storage, not translated yet")
         tuple = _cpp_tuple(values)
+        alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
     elseif ex.head === :vect
         return _cpp_vector_literal(ctx, ex.args, nothing)
@@ -2413,12 +2579,16 @@ end
 
 # A call argument, held in a local of its own. An argument whose storage only
 # it holds passes that storage to a callee that `takes` it.
-function _cpp_argument!(ctx, value, takes)
+# `fields`, where the callee reads only those fields of a record argument
+# (`_cpp_callee_object_fields`), pass on one by one; any other reader reads
+# the whole record.
+function _cpp_argument!(ctx, value, takes, fields = nothing)
     value isa _CppValue && value.T !== Nothing && !_cpp_is_bottom(value) || return value
     name = _cpp_name!(ctx, :argument)
     kind = value.T <: AbstractArray ? "auto&& " : "auto "
     _cpp_line!(ctx, kind * name * " = " * value.code * ";")
-    _cpp_pass_storage!(ctx, value.code, name, takes)
+    _cpp_pass_storage!(ctx, value.code, name, takes, takes ? _cpp_field_indices(value.T, fields) : ())
+    fields === nothing && _cpp_end_field_expiry!(ctx, value)
     value = _CppValue(name, value.T, value.owned, value.literal)
     ctx.locals[gensym(:cpp_argument)] = value
     value
@@ -2454,10 +2624,10 @@ function _cpp_mark_unread!(lines, declared, texts)
 end
 # A call argument's local (`_cpp_argument!`), its declaration's line noted
 # in `declared`.
-function _cpp_bind_argument!(ctx, x, takes, declared)
+function _cpp_bind_argument!(ctx, x, takes, declared, fields = nothing)
     value = _cpp_expr(ctx, x)
     index = length(ctx.lines) + 1
-    bound = _cpp_argument!(ctx, value, takes)
+    bound = _cpp_argument!(ctx, value, takes, fields)
     bound isa _CppValue && bound !== value && push!(declared, (index, bound.code))
     bound
 end
@@ -2687,6 +2857,19 @@ end
 # kernel or authored source, `copy` and `identity`. A loop over a body, an ODE
 # right-hand side or a lazy branch may read an argument again, and keeps it.
 _cpp_takes_storage(f) = f === copy || f === identity
+# A positional call of a function whose `@traceable` source these arguments
+# select lowers that source as one function or lambda that binds each argument
+# once and runs once (`_cpp_source_call`). A function with a C++ hook of its
+# own (`_cpp_external_call`), or a source that forwards defaults, does not.
+function _cpp_source_takes(f, args)
+    f isa Function || return false
+    which(_cpp_external_call, Tuple{Any,typeof(f),Any}).sig === Tuple{typeof(_cpp_external_call),Any,Any,Any} ||
+        return false
+    argtypes = _cpp_argtypes(args)
+    all(T -> T isa Type, argtypes) || return false
+    source = _traceable_source(typeof(f), argtypes...)
+    source !== nothing && (length(source) < 9 || isempty(source[9]))
+end
 _cpp_takes_storage(::Union{_KernelSource,PreparedKernel,_KernelPreparedChild,KernelSpec}) = true
 _cpp_takes_storage(op::_KernelSourceOp) = _cpp_takes_storage(op.f)
 _cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage(f.call)
@@ -3030,6 +3213,94 @@ function _cpp_plan_reads(plan)
     foreach(r -> foreach(read!, r.inputs), plan.recipes)
     foreach(read!, plan.want)
     reads
+end
+# For each HAVE input of `plan`, the fields its recipes read, each once and
+# only field by field, or `nothing` where it is read whole: by a WANT, an input
+# check, a recipe other than an authored source, or a source body that reads
+# it so (`_CppLastReads`).
+function _cpp_plan_field_keys(ctx, plan)
+    get!(ctx.helpers.cache, (:plan_field_keys, _CppSame(plan))) do
+        p = _gathered_sum_plan(plan)
+        keys = Dict{ValueId,Any}(canon_id(p.graph, v.id) => Any[] for v in p.have)
+        whole!(id) = (haskey(keys, id) && (keys[id] = nothing); nothing)
+        foreach(v -> whole!(canon_id(p.graph, v.id)), p.want)
+        for check in p.checks, a in check.args
+            a isa Value && whole!(canon_id(p.graph, a.id))
+        end
+        for r in p.recipes
+            ids = [canon_id(p.graph, v.id) for v in r.inputs]
+            for (j, id) in enumerate(ids)
+                haskey(keys, id) && keys[id] !== nothing || continue
+                read = count(==(id), ids) == 1 ? _cpp_recipe_field_keys(ctx, r, j) : nothing
+                read === nothing ? whole!(id) : append!(keys[id], read)
+            end
+        end
+        for (id, read) in keys
+            read === nothing || allunique(read) || (keys[id] = nothing)
+        end
+        keys
+    end
+end
+# The fields of its `j`-th input an authored source recipe's body reads, or
+# `nothing`. The body is the one `_cpp_source_recipe` lowers: the recipe
+# source, or the source record's generated body (`_cpp_source_op_field_keys`).
+# A stable form of the recipe (`_cpp_stable_recipe`) reads the same fields of
+# an input, which no recipe of the plan defines.
+function _cpp_recipe_field_keys(ctx, r, j)
+    op = r.op
+    op isa _KernelSourceOp || return nothing
+    f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    f isa _KernelSource || return nothing
+    getfield(f, :companion) === nothing && r.source isa Expr ||
+        return _cpp_source_op_field_keys(ctx, op, r.source, j)
+    names = _recipe_source_names(r)
+    length(names) == length(r.inputs) || return nothing
+    _cpp_body_field_keys(ctx, r.source, names, _kernel_endpoint_source_module(op), getfield(f, :captures), j)
+end
+# The fields of its `j`-th argument the generated body of a source operation
+# reads, as `_cpp_source_operation` lowers it with recipe source `source`.
+function _cpp_source_op_field_keys(ctx, op::_KernelSourceOp, source, j)
+    f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    f isa _KernelSource && getfield(f, :companion) !== nothing || return nothing
+    names, body, captures = _jax_op_body(f)
+    source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
+    mod = _kernel_endpoint_source_module(f)
+    _cpp_body_field_keys(ctx, _stable_spliced_body(body, names, captures, mod), names, mod, captures, j)
+end
+function _cpp_body_field_keys(ctx, body, names, mod, captures, j)
+    1 <= j <= length(names) || return nothing
+    reads = _cpp_last_reads(_kernel_native_broadcasts(body), names, _cpp_callee_fields(ctx, mod, captures))
+    get(reads.fields, names[j], nothing)
+end
+# The fields of its `j`-th argument a call of `f` reads, each once, or
+# `nothing`: a kernel or prepared kernel whose plan reads that input only so,
+# or a source operation (a kernel a body calls is spliced in as one) whose
+# body does.
+function _cpp_callee_object_fields(ctx, f, j)
+    f isa _KernelSourceOp && return _cpp_source_op_field_keys(ctx, f, f.source, j)
+    f isa _KernelPreparedChild && (f = f.kernel)
+    p = f isa KernelSpec ? get!(() -> plan(f), ctx.helpers.cache, (:kernel_plan, _CppSame(f))) :
+        f isa PreparedKernel && f.plan !== _EXECUTION_PLAN ? f.plan : nothing
+    p isa Plan && 1 <= j <= length(p.have) || return nothing
+    get(_cpp_plan_field_keys(ctx, p), canon_id(p.graph, p.have[j].id), nothing)
+end
+# The `callee_fields` of `_cpp_last_reads` for a body of `mod` with `captures`:
+# a callee is the global or capture its name finds, as `_cpp_lookup` finds it.
+# The exception runtime passes no storage, so it reads no callee.
+function _cpp_callee_fields(ctx, mod, captures)
+    _cpp_is_portable(ctx) || return nothing
+    function (f, j)
+        f isa QuoteNode && (f = f.value)
+        callee = if f isa GlobalRef
+            isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
+        elseif f isa Symbol
+            captures !== nothing && hasproperty(captures, f) ? getproperty(captures, f) :
+                isdefined(mod, f) ? getglobal(mod, f) : nothing
+        else
+            f
+        end
+        _cpp_callee_object_fields(ctx, callee, j)
+    end
 end
 function _cpp_plan_call(ctx, plan, args)
     if _cpp_is_portable(ctx)
