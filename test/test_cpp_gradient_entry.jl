@@ -249,11 +249,16 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     # arguments, so the differentiated code builds no input record.
     @test occursin("static int rk_geb_body(rk_cpp_workspace* rk_workspace, const double* rk_q_data, int64_t rk_q_length, " *
         "const double* rk_basis_data, int64_t rk_basis_rows, int64_t rk_basis_cols, double rk_s_value, geb_outputs* __restrict rk_outputs) {", basis)
+    # The overlap check walks the input record through one helper per record
+    # type, which reaches every array field (and, nested, every row).
+    @test occursin("template<class R> bool rk_abi_overlap_geb_inputs(const R* output, const geb_inputs& input) {\n" *
+        "  if (rk_abi_overlap_geb_inputs_rk_q(output, input.rk_q)) return true;\n" *
+        "  if (rk_abi_overlap_geb_inputs_rk_basis(output, input.rk_basis)) return true;\n" *
+        "  return false;\n}\n", basis)
+    @test occursin("  if (rk_cpp::abi_input_overlap(output, input.data, input.rows, input.cols)) return true;\n", basis)
     @test occursin("extern \"C\" int geb_ws(rk_cpp_workspace* rk_workspace, const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
         "  if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;\n" *
-        "  if (rk_cpp::abi_input_overlap(rk_outputs, rk_inputs->rk_q.data, rk_inputs->rk_q.length)) return 1;\n" *
-        "  if (rk_cpp::abi_input_overlap(rk_outputs, rk_inputs->rk_basis.data, rk_inputs->rk_basis.rows, " *
-        "rk_inputs->rk_basis.cols)) return 1;\n" *
+        "  if (rk_abi_overlap_geb_inputs(rk_outputs, *rk_inputs)) return 1;\n" *
         "  return rk_geb_body(rk_workspace, rk_inputs->rk_q.data, rk_inputs->rk_q.length, rk_inputs->rk_basis.data, " *
         "rk_inputs->rk_basis.rows, rk_inputs->rk_basis.cols, rk_inputs->rk_s, rk_outputs);\n}\n", basis)
     @test occursin("extern \"C\" int geb(const geb_inputs* rk_inputs, geb_outputs* rk_outputs) {\n" *
