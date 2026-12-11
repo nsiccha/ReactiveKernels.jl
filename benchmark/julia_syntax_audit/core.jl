@@ -119,7 +119,9 @@ def load(path, tag):
 def jl(x):
     if isinstance(x, dict):
         return "Dict(" + ", ".join(repr(k).replace("'", '"') + " => " + jl(v) for k, v in x.items()) + ")"
-    if isinstance(x, (tuple, list)):
+    if isinstance(x, tuple):
+        return "(" + "".join(jl(v) + ", " for v in x) + ")"
+    if isinstance(x, list):
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     x = np.asarray(x)
     if x.ndim > 0:
@@ -129,6 +131,9 @@ def jl(x):
         return "true" if v else "false"
     if isinstance(v, float):
         return "NaN" if math.isnan(v) else ("Inf" if v == math.inf else ("-Inf" if v == -math.inf else repr(v)))
+    if isinstance(v, str):
+        b, q = chr(92), chr(34)  # backslash and quote: a raw Julia string would halve a backslash before a quote
+        return q + v.replace(b, b + b).replace(q, b + q).replace("$", b + "$") + q
     return repr(v)
 exec(open(sys.argv[1]).read())
 for i, (path, args) in enumerate(CASES):
@@ -140,6 +145,19 @@ for i, (path, args) in enumerate(CASES):
     except BaseException as e:
         print("%d\terror\t\t%s: %s" % (i, type(e).__name__, " ".join(str(e).split())[:220]), flush=True)
 """
+
+# A value the JAX driver printed that does not read back as Julia stays its text,
+# so the row says what Python returned instead of the run stopping.
+struct _Unparsed
+    text::String
+end
+function _python_value(text::String)
+    try
+        _unnest(Base.eval(Module(), Meta.parse(text)))
+    catch
+        _Unparsed(text)
+    end
+end
 
 _js_argument(x::AbstractMatrix) = [collect(x[i, :]) for i in axes(x, 1)]
 _js_argument(x) = x
@@ -243,8 +261,11 @@ function run_group(group::String, limit::Int)
             i = jax_cases[parse(Int, parts[1]) + 1][1]
             push!(seen, i)
             jl = julia_outcome(forms[i])
-            if parts[2] == "ok"
-                value = _unnest(Base.eval(Module(), Meta.parse(String(parts[4]))))
+            value = parts[2] == "ok" ? _python_value(String(parts[4])) : nothing
+            if value isa _Unparsed
+                message = string("[python value] ", value.text)
+                rows[i][:jax] = (classify(jl, false, nothing, message), message)
+            elseif parts[2] == "ok"
                 rows[i][:jax] = (classify(jl, true, value, ""), _describe(true, value, ""))
             else
                 message = string("[python] ", parts[4])
