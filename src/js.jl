@@ -2018,7 +2018,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_infix(ir, "-", _JS_ADD, args[1], args[2], T)
     elseif f === (-) && nums && length(args) == 1
         return _js_rt("-" * _js_code(mod, args[1], _JS_UNARY + 1), T; prec = _JS_UNARY)
-    elseif f === (+) && nums && length(args) == 1
+    elseif f in (+, *) && nums && length(args) == 1
+        # Julia's `+(x::Number)` and `*(x::Number)` return their operand.
+        return args[1]
+    elseif f in (&, |, xor) && length(args) == 1 && _js_isint(args[1])
+        # So do `&(x::Integer)`, `|(x::Integer)` and `xor(x::Integer)`; a
+        # `Bool` operand takes Julia's same method through `_js_bool_call!`.
         return args[1]
     elseif f === (/) && nums && length(args) == 2
         return _js_infix(ir, "/", _JS_MUL, args[1], args[2], T)

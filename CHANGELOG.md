@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- JavaScript export translates Julia's one-operand `*` of an `Int64` or
+  `Float64` and one-operand `&`, `|` and `xor` of an `Int64` as the operand
+  itself, as Julia defines them. They were refused before. `Bool` operands
+  already followed Julia's methods: `+(::Bool)` and `-(::Bool)` are `Int64`.
+- JAX export computes `+` and `-` of `Bool`s as Julia does, on `Int64`
+  values: `true + true` is `2`, `true - false` is `1`, `-true` is `-1` and
+  `+(true)` is `1`. Before, `+` of two bools was JAX's logical or, so
+  `true + true` silently gave `1`, and `-` of a bool was a Python error.
+  Scalars, `Vector{Bool}` arithmetic and broadcasts are covered.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
