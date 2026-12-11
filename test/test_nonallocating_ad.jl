@@ -9,6 +9,8 @@ using LinearAlgebra
 import Enzyme
 using Test
 
+include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
+
 # Ordinary reverse mode, with no function annotation: bound and folded values
 # reach the differentiated program as hidden `Constant` operands, so the
 # callable holds no data a plain backend must prove readonly.
@@ -91,6 +93,45 @@ end
         @test value == reference(p, A, W, r)
         @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, x -> reference(x, A, W, r), p)[1]
         @test warm_bytes(reverse, gradient, p) == 0
+    end
+end
+
+@testset "reverse through a row sweep" begin
+    # Two running products, a leading column and a broadcast against a column
+    # and a row: one sweep step (`_nonalloc_sweeps!`). `x` has one row or
+    # several: one row is extruded across `M`'s rows, which the sweep's
+    # general loop reads.
+    spec = @kernel sweep_reverse(h::Vector{Float64}, W::Matrix{Int}, x::Matrix{Float64},
+            a::Vector{Float64}, M::Matrix{Float64}) = begin
+        k = h[1]
+        U = cumprod(1 .- h[W]; dims = 2)
+        P = hcat(ones(size(U, 1)), cumprod(1 .- k .* U; dims = 2))
+        Z = (a .* P) .* M .+ cumsum(x .* k; dims = 2)
+        score = sum(abs2, Z)
+    end
+    function reference(h, W, x, a, M)
+        U = cumprod(1 .- h[W]; dims = 2)
+        P = hcat(ones(size(U, 1)), cumprod(1 .- h[1] .* U; dims = 2))
+        sum(abs2, (a .* P) .* M .+ cumsum(x .* h[1]; dims = 2))
+    end
+    n, m = 6, 3
+    W = [min(c + j - 1, n) for c in 1:n, j in 1:m]
+    a = collect(range(1.0, 2.0; length = n))
+    M = [0.5 + 0.1 * sin(i + 2j) for i in 1:n, j in 1:(m + 1)]
+    kernel = prepare_nonallocating(spec; have = (:h, :W, :x, :a, :M), want = :score)
+    @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(kernel)) == 1
+    h = [0.1 + 0.05 * sin(t) for t in 1:n]
+    reverse = prepare_ad(kernel, NA_AD_BACKEND, h, W, ones(n, m + 1), a, M; active = :h,
+                         type_stability = :error, type_stability_level = :all)
+    warm_bytes(prep, g, h, x) = (ad_value_and_gradient!(prep, g, h, W, x, a, M);
+                                 @allocated ad_value_and_gradient!(prep, g, h, W, x, a, M))
+    for x in ([0.2 * i - 0.1 * j for i in 1:n, j in 1:(m + 1)],
+              [0.3 - 0.1 * j for _ in 1:1, j in 1:(m + 1)])
+        gradient = similar(h)
+        value, _ = ad_value_and_gradient!(reverse, gradient, h, W, x, a, M)
+        @test value == reference(h, W, x, a, M)
+        @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, p -> reference(p, W, x, a, M), h)[1]
+        @test warm_bytes(reverse, gradient, h, x) == 0
     end
 end
 
@@ -841,7 +882,6 @@ end
     total::Float64 = -0.5 * sum((y .- C) .^ 2)
 end
 @testset "native Reverse through vcat of operands of different array types" begin
-    include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
     u = [0.1, -0.2, 0.3, 0.4, -0.5, 0.6, 0.7, -0.8]
     for (spec, rows, rejectable) in ((naad_vcat_fresh_row, 2, true),
                                      (naad_vcat_view_row, 2, false),

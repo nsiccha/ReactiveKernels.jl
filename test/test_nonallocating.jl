@@ -1237,6 +1237,105 @@ end
             ReactiveKernels._IndexGather(x, I)) == cumprod(x[I]; dims = 2)
     end
 
+    @testset "a chain of scans, hcat and a broadcast is one row sweep" begin
+        # The in-cell table of todo 1xb02sn: two running products, a leading
+        # column, and a broadcast against a column and a row. Only `Wt` has a
+        # buffer; `U`, the second product and `P` are computed in its loop.
+        spec = @kernel sweep_chain(h::Vector{Float64}, W::Matrix{Int},
+                a::Vector{Float64}, r::Matrix{Float64}) = begin
+            k = h[1]
+            U = cumprod(1 .- h[W]; dims = 2)
+            P = hcat(ones(size(U, 1)), cumprod(1 .- k .* U; dims = 2))
+            Wt = (a .* P) .* r
+            score = sum(Wt)
+        end
+        function reference(h, W, a, r)
+            U = cumprod(1 .- h[W]; dims = 2)
+            P = hcat(ones(size(U, 1)), cumprod(1 .- h[1] .* U; dims = 2))
+            sum((a .* P) .* r)
+        end
+        data(n, m) = ([0.1 + 0.05 * sin(t) for t in 1:max(n, 2)],
+            [min(c + j - 1, n) for c in 1:n, j in 1:m],
+            [1.0 + 0.1 * c for c in 1:n],
+            [j / (m + 1) for _ in 1:1, j in 1:(m + 1)])
+        ordinary = prepare(spec; have = (:h, :W, :a, :r), want = :score)
+        kernel = prepare_nonallocating(spec; have = (:h, :W, :a, :r), want = :score)
+        ops = called_ops(kernel)
+        @test count(op -> op isa ReactiveKernels._SweepStep, ops) == 1
+        @test !any(op -> op isa Union{ReactiveKernels._AccumulateStep,
+                                      ReactiveKernels._ConcatenateStep}, ops)
+        # One row, no lag columns, no rows; then back to the first shape.
+        for (n, m) in ((7, 3), (12, 5), (1, 1), (1, 4), (5, 0), (0, 3), (7, 3))
+            args = data(n, m)
+            @test kernel(args...) == ordinary(args...) == reference(args...)
+        end
+        @test kernel_allocations(kernel, data(12, 5)...) == 0
+        h, W, a, r = data(7, 3)
+        W[2, 3] = 9
+        @test_throws BoundsError kernel(h, W, a, r)
+        @test_throws DimensionMismatch kernel(data(7, 3)[1:3]..., ones(1, 3))
+    end
+
+    @testset "a row sweep reads a scan extruded along either axis" begin
+        # `V` is read by the outer broadcast, `cumprod(y)` by a nested one:
+        # Base evaluates `exp.(...)` at the indices of the whole broadcast,
+        # and extrudes only its operand.
+        spec = @kernel sweep_extruded(x::Matrix{Float64}, y::Matrix{Float64},
+                M::Matrix{Float64}) = begin
+            V = cumsum(x .* 2; dims = 2)
+            Z = V .* M .+ exp.(cumprod(y; dims = 2))
+            score = sum(abs2, Z)
+        end
+        reference(x, y, M) =
+            sum(abs2, cumsum(x .* 2; dims = 2) .* M .+ exp.(cumprod(y; dims = 2)))
+        ordinary = prepare(spec; have = (:x, :y, :M), want = :score)
+        kernel = prepare_nonallocating(spec; have = (:x, :y, :M), want = :score)
+        @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(kernel)) == 1
+        for (xs, ys, (m, n)) in (((1, 3), (4, 1), (4, 3)), ((4, 3), (4, 3), (4, 3)),
+                                 ((4, 1), (1, 3), (4, 3)), ((1, 1), (1, 1), (1, 1)))
+            x = [0.3 + 0.1 * i - 0.05 * j for i in 1:xs[1], j in 1:xs[2]]
+            y = [0.9 - 0.02 * i * j for i in 1:ys[1], j in 1:ys[2]]
+            M = [sin(i + 3j) for i in 1:m, j in 1:n]
+            @test kernel(x, y, M) == ordinary(x, y, M) == reference(x, y, M)
+        end
+    end
+
+    @testset "a value read twice keeps its step" begin
+        spec = @kernel sweep_shared(x::Matrix{Float64}) = begin
+            U = cumsum(x; dims = 2)
+            V = cumprod(U .* 0.5; dims = 2)
+            score = sum(V) + sum(U)
+        end
+        kernel = prepare_nonallocating(spec; have = (:x,), want = :score)
+        ops = called_ops(kernel)
+        @test count(op -> op isa ReactiveKernels._AccumulateStep, ops) == 2
+        @test !any(op -> op isa ReactiveKernels._SweepStep, ops)
+        x = [0.5 + 0.1 * i * j for i in 1:4, j in 1:3]
+        U = cumsum(x; dims = 2)
+        @test kernel(x) == sum(cumprod(U .* 0.5; dims = 2)) + sum(U)
+    end
+
+    @testset "sweep values compute Base's scans and hcat" begin
+        A = [0.1 * sin(i + 2j) for i in 1:4, j in 1:3]
+        s = ReactiveKernels._SweepScan(Base.mul_prod, Base.Broadcast.broadcasted(-, 1, A))
+        expected = cumprod(1 .- A; dims = 2)
+        @test size(s) == (4, 3) && eltype(s) == Float64
+        @test copy(s) == expected && copy(s) isa Matrix{Float64} && s[3, 2] == expected[3, 2]
+        h = ReactiveKernels._SweepHcat(ones(4), s, A)
+        @test size(h) == (4, 7) && copy(h) == hcat(ones(4), expected, A)
+        @test_throws DimensionMismatch ReactiveKernels._SweepHcat(ones(3), s)
+        @test Base.mightalias(A, h) && !Base.mightalias(copy(A), h)
+        step = ReactiveKernels._SweepStep()
+        cache = zeros(4, 7)
+        @test MutatingFunctions.apply!!(cache, step, h) === cache && cache == copy(h)
+        # A sweep that reads its own destination is computed by its call.
+        cache = copy(A)
+        result = MutatingFunctions.apply!!(cache, step, ReactiveKernels._SweepScan(Base.add_sum, cache))
+        @test result == cumsum(A; dims = 2) && result !== cache && cache == A
+        # Another shape reseeds through the call.
+        @test MutatingFunctions.apply!!(zeros(2, 2), step, s) == expected
+    end
+
     @testset "a running sum's own call has Base's values and type" begin
         for f in (cumsum, cumprod), d in (1, 2, 3),
                 A in (randn(5, 4), randn(Float32, 3, 7), zeros(0, 3), zeros(2, 0), ones(1, 1))
