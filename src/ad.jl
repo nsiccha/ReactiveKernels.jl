@@ -2679,7 +2679,32 @@ function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
                               requested::DifferentiationInterface.AbstractADType,
                               seeds::Tuple, args::Tuple, kwargs::NamedTuple,
                               active; retain::Tuple = (), warm::Bool = false,
-                              allowed_sites = nothing) where {O}
+                              allowed_sites = nothing, progress = nothing) where {O}
+    result = _ad_operator_attempt(op, kernel, resolver, requested, seeds, args,
+                                  kwargs, active, retain, warm, allowed_sites, progress)
+    result isa PreparedADOperator && return result
+    # The retry's phases nest under one node of their own.
+    Treebars.@progress_scope progress begin
+        Treebars.@progress "retry with plate-wise reverse sweeps"
+        retry = __progress__
+        with_plate_reverse(!isempty(result)) do
+            _prepare_ad_operator(op, kernel, resolver, requested, seeds, args,
+                                 kwargs, active; retain, warm, allowed_sites = result,
+                                 progress = retry)
+        end
+    end
+end
+
+# One preparation attempt, in the phases a `progress` node shows (see
+# `prepare_ad`). Returns the prepared operator, or the call sites the
+# preparation must avoid on a retry.
+function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
+                              requested::DifferentiationInterface.AbstractADType,
+                              seeds::Tuple, args::Tuple, kwargs::NamedTuple,
+                              active, retain::Tuple, warm::Bool, allowed_sites,
+                              progress) where {O}
+    Treebars.@progress_scope progress begin
+    Treebars.@progress "build the program to differentiate"
     _ad_require_backend_packages(requested)
     _ad_require_retaining_backend(requested, retain)
     backend = _ad_prepared_backend(op, requested)
@@ -2695,6 +2720,7 @@ function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
     # Before the backend makes its shadows of the cache table.
     _ad_operator_retains_tapes(op, backend) || _pr_release_tapes!(contexts)
     # The backend differentiates `call`: its code is what the level audits.
+    Treebars.@progress "check its type stability"
     _report_type_stability(
         values,
         _level_code_findings(_type_stability_level(), call,
@@ -2702,7 +2728,8 @@ function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
         _type_stability())
     position = _ad_plan_position(kernel)
     prepared_resolver = position === nothing ? resolver : _ADPlanBoxing{position,typeof(resolver)}(resolver)
-    result = _pr_checking_sites(sites) do
+    Treebars.@progress "prepare, compile and check the derivative"
+    _pr_checking_sites(sites) do
         preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
         storage = _ad_prepared_storage(op, backend, point, contexts)
         # Built without compiling the constructor for this program's types.
@@ -2713,10 +2740,6 @@ function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
         evaluated = _ad_check_derivative(op, prepared, point, seeds, contexts, warm)
         _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluated, sites)
     end
-    result isa PreparedADOperator && return result
-    with_plate_reverse(!isempty(result)) do
-        _prepare_ad_operator(op, kernel, resolver, requested, seeds, args,
-                             kwargs, active; retain, warm, allowed_sites = result)
     end
 end
 
@@ -2770,9 +2793,9 @@ end
 _prepare_ad(kernel::_ADKernel, resolver,
             backend::DifferentiationInterface.AbstractADType,
             args::Tuple, kwargs::NamedTuple, active; retain::Tuple = (),
-            warm::Bool = false) =
+            warm::Bool = false, progress = nothing) =
     _prepare_ad_operator(Val(:gradient), kernel, resolver, backend, (),
-                         args, kwargs, active; retain, warm)
+                         args, kwargs, active; retain, warm, progress)
 
 # Native Enzyme can differentiate a small active vector in one forward sweep,
 # with one tangent lane per coordinate. The optional Enzyme extension supplies
@@ -2780,7 +2803,7 @@ _prepare_ad(kernel::_ADKernel, resolver,
 _native_forward_batch_eligible(backend, kernel, point) = false
 function _prepare_native_forward_batch_ad(kernel, resolver, backend,
         args::Tuple, kwargs::NamedTuple, active; retain::Tuple = (),
-        warm::Bool = false)
+        warm::Bool = false, progress = nothing)
     throw(ArgumentError("native forward batching requires AutoEnzyme() with no explicit mode and Enzyme loaded"))
 end
 
@@ -2860,9 +2883,10 @@ end
 
 _prepare_ad_pullback(kernel::_ADKernel, resolver,
                      backend::DifferentiationInterface.AbstractADType,
-                     seed, args::Tuple, kwargs::NamedTuple, active) =
+                     seed, args::Tuple, kwargs::NamedTuple, active;
+                     progress = nothing) =
     _prepare_ad_operator(Val(:pullback), kernel, resolver, backend, (seed,),
-                         args, kwargs, active)
+                         args, kwargs, active; progress)
 
 # Tangent operators validate the exemplar directions against the resolved
 # active point before DI sees them, so a direction count/shape mistake names
@@ -2870,18 +2894,19 @@ _prepare_ad_pullback(kernel::_ADKernel, resolver,
 function _prepare_ad_tangent_operator(op::Val, kernel::_ADKernel, resolver,
                                       backend::DifferentiationInterface.AbstractADType,
                                       tangents, args::Tuple, kwargs::NamedTuple,
-                                      active)
+                                      active; progress = nothing)
     _ad_check_tangents(tangents)
     resolved = _ad_resolve(resolver, args, kwargs)
     active_selector = _ad_active_selector(kernel, active)
     point, _ = _ad_arguments(Val(active_selector), resolved)
     _ad_check_tangents(point, tangents)
     _prepare_ad_operator(op, kernel, resolver, backend,
-                         _ad_tangents_point(point, tangents), args, kwargs, active)
+                         _ad_tangents_point(point, tangents), args, kwargs, active;
+                         progress)
 end
 
 """
-    prepare_ad(spec, backend, args...; active, want, bound=(;), retain=(), warm=false, native_forward_batch=false, type_stability=nothing, type_stability_level=nothing, kwargs...)
+    prepare_ad(spec, backend, args...; active, want, bound=(;), retain=(), warm=false, native_forward_batch=false, type_stability=nothing, type_stability_level=nothing, progress=nothing, kwargs...)
 
 Prepare a reusable DifferentiationInterface gradient of the explicit scalar
 `want` port in a [`KernelSpec`](@ref). `active` names one selected HAVE port or
@@ -2989,6 +3014,12 @@ If the program throws at the exemplar, preparation warns and returns the
 prepared gradient: whatever that evaluation did not reach compiles at its
 first call instead.
 
+`progress` takes a Treebars node, on which the preparation shows its phases
+with their elapsed times: "build the program to differentiate", "check its
+type stability", and "prepare, compile and check the derivative" (where
+native Enzyme compiles the derivative). The default `nothing` records nothing;
+the result is the same either way.
+
 With `AutoEnzyme()` (no explicit mode), `native_forward_batch = true` requests
 one ordinary Enzyme forward sweep with one tangent lane per coordinate. It applies
 to a single active `Vector{Float64}` of one to four entries and no retained
@@ -3005,21 +3036,22 @@ function prepare_ad(spec::KernelSpec,
                     native_forward_batch::Bool = false, type_stability = nothing,
                     type_stability_level = nothing,
                     ad_allocations = nothing, simplify = nothing,
-                    bound_statistics = nothing, kwargs...)
+                    bound_statistics = nothing, progress = nothing, kwargs...)
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level, ad_allocations) do
             kernel, resolver, keywords =
                 _ad_spec_boundary(spec, want, bound, kwargs; retain)
             native_forward_batch ?
                 _prepare_native_forward_batch_ad(kernel, resolver, backend, args,
-                    keywords, active; retain, warm) :
-                _prepare_ad(kernel, resolver, backend, args, keywords, active; retain, warm)
+                    keywords, active; retain, warm, progress) :
+                _prepare_ad(kernel, resolver, backend, args, keywords, active;
+                            retain, warm, progress)
         end
     end
 end
 
 """
-    prepare_ad(kernel, backend, args...; active, retain=(), warm=false, native_forward_batch=false)
+    prepare_ad(kernel, backend, args...; active, retain=(), warm=false, native_forward_batch=false, progress=nothing)
 
 Prepare a reusable gradient for a low-level [`PreparedKernel`](@ref) whose
 boundary is already fully selected. Such kernels accept only their positional
@@ -3040,18 +3072,20 @@ function prepare_ad(kernel::PreparedKernel,
                     backend::DifferentiationInterface.AbstractADType,
                     args...; active, retain::Tuple = (), warm::Bool = false,
                     native_forward_batch::Bool = false, type_stability = nothing,
-                    type_stability_level = nothing, ad_allocations = nothing, kwargs...)
+                    type_stability_level = nothing, ad_allocations = nothing,
+                    progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         keywords = _ad_reject_low_level_keywords(kernel, kwargs)
         native_forward_batch ?
             _prepare_native_forward_batch_ad(kernel, tuple, backend, args,
-                keywords, active; retain, warm) :
-            _prepare_ad(kernel, tuple, backend, args, keywords, active; retain, warm)
+                keywords, active; retain, warm, progress) :
+            _prepare_ad(kernel, tuple, backend, args, keywords, active;
+                        retain, warm, progress)
     end
 end
 
 """
-    prepare_ad(kernel, backend, args...; active, warm=false) -> PreparedADKernel
+    prepare_ad(kernel, backend, args...; active, warm=false, progress=nothing) -> PreparedADKernel
 
 Prepare a reusable gradient for a low-level [`NonAllocatingKernel`](@ref)
 whose boundary is already fully selected. Such kernels accept only their
@@ -3106,11 +3140,12 @@ function prepare_ad(kernel::NonAllocatingKernel,
                     backend::DifferentiationInterface.AbstractADType,
                     args...; active, retain::Tuple = (), warm::Bool = false,
                     type_stability = nothing, type_stability_level = nothing,
-                    ad_allocations = nothing,
+                    ad_allocations = nothing, progress = nothing,
         kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         keywords = _ad_reject_low_level_keywords(kernel, kwargs)
-        _prepare_ad(kernel, tuple, backend, args, keywords, active; retain, warm)
+        _prepare_ad(kernel, tuple, backend, args, keywords, active;
+                    retain, warm, progress)
     end
 end
 
@@ -3255,12 +3290,12 @@ function prepare_ad_pullback(
         spec::KernelSpec, backend::DifferentiationInterface.AbstractADType,
         seed, args...; active, want, type_stability = nothing,
         type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         kernel = _ad_spec_kernel(spec, want; scalar_output = false, audited = true)
         _prepare_ad_pullback(
             kernel, _ad_resolver(spec), backend, seed, args,
-            NamedTuple(kwargs), active)
+            NamedTuple(kwargs), active; progress)
     end
 end
 
@@ -3269,10 +3304,10 @@ function prepare_ad_pullback(
         backend::DifferentiationInterface.AbstractADType,
         seed, args...; active, type_stability = nothing,
         type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         keywords = _ad_reject_low_level_keywords(kernel, kwargs)
-        _prepare_ad_pullback(kernel, tuple, backend, seed, args, keywords, active)
+        _prepare_ad_pullback(kernel, tuple, backend, seed, args, keywords, active; progress)
     end
 end
 
@@ -3723,12 +3758,12 @@ function prepare_ad_pushforward(
         spec::KernelSpec, backend::DifferentiationInterface.AbstractADType,
         tangents, args...; active, want, bound = NamedTuple(),
         type_stability = nothing, type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         kernel, resolver, keywords = _ad_spec_boundary(
             spec, want, bound, kwargs; scalar_output = false)
         _prepare_ad_tangent_operator(Val(:pushforward), kernel, resolver, backend,
-                                     tangents, args, keywords, active)
+                                     tangents, args, keywords, active; progress)
     end
 end
 
@@ -3736,11 +3771,11 @@ function prepare_ad_pushforward(
         kernel::_ADKernel, backend::DifferentiationInterface.AbstractADType,
         tangents, args...; active, type_stability = nothing,
         type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         keywords = _ad_reject_low_level_keywords(kernel, kwargs)
         _prepare_ad_tangent_operator(Val(:pushforward), kernel, tuple, backend,
-                                     tangents, args, keywords, active)
+                                     tangents, args, keywords, active; progress)
     end
 end
 
@@ -3850,11 +3885,11 @@ function prepare_ad_hvp(
         spec::KernelSpec, backend::DifferentiationInterface.AbstractADType,
         tangents, args...; active, want, bound = NamedTuple(),
         type_stability = nothing, type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         kernel, resolver, keywords = _ad_spec_boundary(spec, want, bound, kwargs)
         _prepare_ad_tangent_operator(Val(:hvp), kernel, resolver, backend,
-                                     tangents, args, keywords, active)
+                                     tangents, args, keywords, active; progress)
     end
 end
 
@@ -3862,11 +3897,11 @@ function prepare_ad_hvp(
         kernel::_ADKernel, backend::DifferentiationInterface.AbstractADType,
         tangents, args...; active, type_stability = nothing,
         type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         keywords = _ad_reject_low_level_keywords(kernel, kwargs)
         _prepare_ad_tangent_operator(Val(:hvp), kernel, tuple, backend,
-                                     tangents, args, keywords, active)
+                                     tangents, args, keywords, active; progress)
     end
 end
 
@@ -3981,12 +4016,12 @@ function prepare_ad_third(
         spec::KernelSpec, backend::DifferentiationInterface.AbstractADType,
         tangents, args...; active, want, bound = NamedTuple(),
         type_stability = nothing, type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         _ad_check_third_backend(backend)
         kernel, resolver, keywords = _ad_spec_boundary(spec, want, bound, kwargs)
         _prepare_ad_tangent_operator(Val(:third), kernel, resolver, backend,
-                                     tangents, args, keywords, active)
+                                     tangents, args, keywords, active; progress)
     end
 end
 
@@ -3994,12 +4029,12 @@ function prepare_ad_third(
         kernel::_ADKernel, backend::DifferentiationInterface.AbstractADType,
         tangents, args...; active, type_stability = nothing,
         type_stability_level = nothing, ad_allocations = nothing,
-        kwargs...)
+        progress = nothing, kwargs...)
     _with_type_stability(type_stability, type_stability_level, ad_allocations) do
         _ad_check_third_backend(backend)
         keywords = _ad_reject_low_level_keywords(kernel, kwargs)
         _prepare_ad_tangent_operator(Val(:third), kernel, tuple, backend,
-                                     tangents, args, keywords, active)
+                                     tangents, args, keywords, active; progress)
     end
 end
 
