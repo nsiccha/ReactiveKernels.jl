@@ -671,7 +671,8 @@ end
 
     @testset "a traced helper's tuple result, running sums and end indices fill buffers" begin
         # `z, lr = running_parts(U)` binds the fields of the helper's tuple
-        # result; the `hcat`, the running sum along rows, `lr[:, 1:(end - 1)]`
+        # result. The `hcat` and the running sum along rows fill one buffer,
+        # as one row sweep (`_nonalloc_sweeps!`); `lr[:, 1:(end - 1)]`
         # and `lr[:, begin]` each fill a buffer of their own. Before, the
         # destructuring left the helper's whole call fresh on every
         # evaluation.
@@ -680,8 +681,9 @@ end
         k = prepare_nonallocating(spec; have = (:U,), want = :total)
         ops = called_ops(k)
         @test !any(source_entry, ops)
-        @test any(op -> op isa ReactiveKernels._AccumulateStep, ops)
-        @test any(op -> op isa ReactiveKernels._ConcatenateStep{typeof(hcat)}, ops)
+        @test count(op -> op isa ReactiveKernels._SweepStep, ops) == 1
+        @test !any(op -> op isa ReactiveKernels._AccumulateStep, ops)
+        @test !any(op -> op isa ReactiveKernels._ConcatenateStep{typeof(hcat)}, ops)
         for U in ([0.3 * sin(i + 2j) for i in 1:6, j in 1:4],
                   [0.2 * cos(i * j) for i in 1:3, j in 1:9])
             @test k(U) == ordinary(U)

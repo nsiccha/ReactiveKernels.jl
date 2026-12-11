@@ -129,7 +129,11 @@ end
               [0.3 - 0.1 * j for _ in 1:1, j in 1:(m + 1)])
         gradient = similar(h)
         value, _ = ad_value_and_gradient!(reverse, gradient, h, W, x, a, M)
-        @test value == reference(h, W, x, a, M)
+        # Not `==`: the derivative program's `sum(abs2, Z)` may vectorize
+        # differently from Base's native one and so round differently (one
+        # ulp, measured on another host). `test_nonallocating.jl` pins the
+        # sweep's own values bit for bit.
+        @test value ≈ reference(h, W, x, a, M)
         @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, p -> reference(p, W, x, a, M), h)[1]
         @test warm_bytes(reverse, gradient, h, x) == 0
     end
