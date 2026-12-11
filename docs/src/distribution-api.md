@@ -29,7 +29,7 @@ reference = logpdf(Normal(0.0, 2.0), 0.5)
 The endpoint is part of the enclosing graph, so preparation can select its
 inputs and outputs using the same boundary rules as an authored expression.
 The [graph guide](graphs.md) explains that selection. The
-[conditional-latent example](discrete-latents.md) uses a hidden Markov density
+[conditional-latent example](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/discrete-latents) uses a hidden Markov density
 and its corresponding latent query.
 
 A `@traceable` method calls an endpoint in the same way (RK 0.1.483). The call

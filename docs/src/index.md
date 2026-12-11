@@ -31,6 +31,6 @@ explicit ownership contracts.
 prediction and residual evaluation.
 
 For probabilistic programs, the nested package
-[ReactiveKernelsPPL](rkppl.md) adds parameter declarations, transformations and
+[ReactiveKernelsPPL](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/rkppl) adds parameter declarations, transformations and
 log-density queries. ReactiveKernels prepares computations; it does not choose
 an inference method for you.

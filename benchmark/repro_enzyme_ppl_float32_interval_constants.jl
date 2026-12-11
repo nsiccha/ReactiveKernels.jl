@@ -7,7 +7,7 @@
 # Recorded in kb-consumer-compat command 1796055597695093413. This reproducer
 # keeps the original Float32 scale and integer bounds, with no activity override.
 # Public sampler API acceptance lives separately in
-# packages/ReactiveKernelsPPL/test/test_location_scale_numeric_evidence.jl.
+# ReactiveKernelsPPL.jl's test/test_location_scale_numeric_evidence.jl.
 module ReproPPLFloat32IntervalConstants
 using ReactiveKernelsPPL, Enzyme
 

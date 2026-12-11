@@ -2,6 +2,11 @@
 
 All notable changes to ReactiveKernels.jl are documented here, newest first.
 The nested packages under `packages/` keep their own versions and changelogs.
+ReactiveKernelsPPL, formerly `packages/ReactiveKernelsPPL`, lives in its own
+repository, [nsiccha/ReactiveKernelsPPL.jl](https://github.com/nsiccha/ReactiveKernelsPPL.jl),
+with its changelog and [documentation](https://nsiccha.github.io/ReactiveKernelsPPL.jl/).
+Its move changed no ReactiveKernels API (0.1.576 prepared for it), so it has
+no version heading here.
 
 Every landing that adds or changes public API (an export, a macro, a keyword,
 a method, or documented behaviour a dependant can rely on) bumps the patch

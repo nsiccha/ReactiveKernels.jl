@@ -106,4 +106,4 @@ compares the module and bound inputs with a fresh process.
 - [JAX translations](jax-translations.md): package-defined translations.
 - [JAX runtime and derivatives](jax-runtime.md), [ODE solves](jax-ode.md): runtime checks, derivative rules, stable rewrites, ODE bridges.
 
-The [Eight-schools example](eight-schools.md) explains the model and coordinate boundary that a PPL export must preserve.
+The [Eight-schools example](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/eight-schools) explains the model and coordinate boundary that a PPL export must preserve.
