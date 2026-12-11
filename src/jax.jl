@@ -4651,6 +4651,34 @@ _RK_REJECTIONS = set()
 def _rk_checkify_message(message):
     # checkify formats a check's message with str.format: braces stay literal.
     return message.replace("{", "{{").replace("}", "}}")
+
+
+# Set while checkify traces a module function's body (`_rk_traced`).
+_RK_TRACING = []
+
+
+def _rk_traced(f, *args, **kwargs):
+    _RK_TRACING.append(True)
+    try:
+        return f(*args, **kwargs)
+    finally:
+        _RK_TRACING.pop()
+
+
+@jax.custom_batching.custom_vmap
+def _rk_all_cells(valid):
+    return valid
+
+
+@_rk_all_cells.def_vmap
+def _rk_all_cells_batch(axis_size, in_batched, valid):
+    # A map inside the traced body (a plate's cells) fails as one value, as
+    # checkify reduces a mapped check; reducing first spares checkify's sort
+    # of the lanes for each check. A map around the module function (the
+    # caller's chains) keeps its lanes apart.
+    if not _RK_TRACING:
+        return valid, True
+    return _rk_all_cells(jnp.all(valid)), False
 """
 const _JAX_REJECT = _JAX_CHECKIFY_BASE * "\n\n" * """
 def _rk_reject(valid, message):
@@ -4658,7 +4686,7 @@ def _rk_reject(valid, message):
     # NumericalFailure): a density function answers -inf, another raises.
     message = _rk_checkify_message(message)
     _RK_REJECTIONS.add(message)
-    checkify.check(valid, message)
+    checkify.check(_rk_all_cells(jnp.asarray(valid)), message)
 """
 # `_rk_check` in a module whose functions run through `checkify` (it has a
 # `_rk_reject`, or `runtime_checks = :nan`): every runtime check is then a
@@ -4666,12 +4694,12 @@ def _rk_reject(valid, message):
 # native program stops at its first throw. A check reading a failed solve's
 # state (a solve continuing from it) then neither raises nor hides the
 # failure. checkify takes one Boolean, so an array of them is reduced, as
-# `_JAX_CHECK` reduces it.
+# `_JAX_CHECK` reduces it, and so are a plate's cells (`_rk_all_cells`).
 const _JAX_CHECK_CHECKIFIED = """
 def _rk_check(valid: ArrayLike, message: str) -> None:
     # ReactiveKernels._runtime_check: fails when the program runs on values
     # that fail the check, unless a numerical failure came first.
-    checkify.check(jnp.all(jnp.asarray(valid)), _rk_checkify_message(message))
+    checkify.check(_rk_all_cells(jnp.all(jnp.asarray(valid))), _rk_checkify_message(message))
 """
 # The module functions of a module that has a `_rk_reject`, around the
 # function computing their value.
@@ -4701,14 +4729,14 @@ def _rk_rejecting(f, *args, **kwargs):
     # f's value, or -inf where a numerical method failed first; another
     # failed check raises. checkify traces a closure, so static arguments (an
     # entry's name) stay Python values.
-    error, value = checkify.checkify(lambda: f(*args, **kwargs))()
+    error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
     jax.debug.callback(_rk_raise_unless_rejected, error)
     return jnp.where(error.has_error(), -jnp.inf, value)
 
 
 def _rk_raising(f, *args, **kwargs):
     # f's value; raises the first failed check, a numerical failure too.
-    error, value = checkify.checkify(lambda: f(*args, **kwargs))()
+    error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
     def throw(e):
         e.throw()
     jax.debug.callback(throw, error)
@@ -4751,7 +4779,7 @@ def _rk_in_band(f, *args, **kwargs):
     # explain, which raises as _rk_raising does.
     if _RK_EXPLAINING:
         return _rk_raising(f, *args, **kwargs)
-    error, value = checkify.checkify(lambda: f(*args, **kwargs))()
+    error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
     rejected = _rk_first_failure_rejects(error)
     return jnp.where(error.has_error(), jnp.where(rejected, -jnp.inf, jnp.nan), value)
 

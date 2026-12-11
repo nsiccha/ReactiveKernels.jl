@@ -40,7 +40,11 @@ are recorded in the git history only.
   in a module with a numerical failure, whose runtime checks are `checkify`
   checks: such a check now reduces its condition with `jnp.all`, as an
   ordinary check does, because `checkify.check` alone accepts only a scalar
-  JAX Boolean.
+  JAX Boolean. In such a module, and in a `:nan` one, a check inside a plate
+  also reduces the plate's cells before `checkify` sees it. Values, gradients
+  and the first failure are unchanged. checkify itself would sort each mapped
+  check's cells, and under a caller's `jax.vmap` it sorts them for every
+  chain.
 
 ## 0.1.675
 

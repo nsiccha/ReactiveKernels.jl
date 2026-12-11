@@ -67,17 +67,18 @@ in_band_source(; kwargs...) =
                 m = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(m)
 
-                def callbacks(x):
+                def count(x, hit):
                     if hasattr(x, 'eqns'):
-                        return sum(('callback' in e.primitive.name) + callbacks(e.params)
+                        return sum(hit(e.primitive.name) + count(e.params, hit)
                                    for e in x.eqns)
                     if hasattr(x, 'jaxpr'):
-                        return callbacks(x.jaxpr)
+                        return count(x.jaxpr, hit)
                     if isinstance(x, dict):
-                        return sum(map(callbacks, x.values()))
+                        return sum(count(v, hit) for v in x.values())
                     if isinstance(x, (list, tuple)):
-                        return sum(map(callbacks, x))
+                        return sum(count(v, hit) for v in x)
                     return 0
+                callbacks = lambda x: count(x, lambda name: 'callback' in name)
 
                 prepared = m.prepare_data(xs=np.array([0.5, 1.5]), ys=np.array([3.0, 4.0]))
                 density = lambda a: m.density(a, **prepared)
@@ -93,6 +94,9 @@ in_band_source(; kwargs...) =
                 points = jnp.array([2.0, 3.5, 1.2, 2.5])
                 jaxpr = jax.make_jaxpr(jax.vmap(jax.value_and_grad(density)))(points)
                 assert callbacks(jaxpr) == 0 and not jaxpr.effects, jaxpr.effects
+                # The plate's check reduces its cells before checkify sees it,
+                # which would otherwise sort the cells of each mapped check.
+                assert count(jaxpr, lambda name: name == 'sort') == 0
                 v, g = map(np.asarray, jax.block_until_ready(chains(points)))
                 np.testing.assert_allclose(v[0], native, rtol=1e-12)
                 np.testing.assert_allclose(g[[0, 3]], [gradient(2.0), gradient(2.5)], rtol=1e-12)
