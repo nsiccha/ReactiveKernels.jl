@@ -272,3 +272,53 @@ end
     # Only a linear search reaches these sizes in time.
     linear && @test measure(48) < 8 * measure(12)
 end
+
+# `n` priors, each with two routes of equal cost to its log density, summed
+# with one likelihood term that reads every prior. The term has a second
+# route that reads it back from its own packed record, as a model's pointwise
+# likelihood term can be read back from the pointwise record.
+function read_back_priors_graph(n)
+    g = Graph()
+    xs = [value!(g, Symbol(:x, i), Float64) for i in 1:n]
+    ps = [value!(g, Symbol(:p, i), Float64) for i in 1:n]
+    lps = [value!(g, Symbol(:lp, i), Float64) for i in 1:n]
+    for i in 1:n
+        a = value!(g, Symbol(:a, i), Float64)
+        b = value!(g, Symbol(:b, i), Float64)
+        add!(g, xs[i] => ps[i], exp)
+        add!(g, ps[i] => a, log)
+        add!(g, ps[i] => b, sqrt)
+        add!(g, (ps[i], a) => lps[i], -)
+        add!(g, (ps[i], b) => lps[i], (p, b) -> p - 2 * log(b))
+    end
+    level = value!(g, :level, Float64)
+    term = value!(g, :term, Float64)
+    packed = value!(g, :packed, Tuple{Float64})
+    total = value!(g, :total, Float64)
+    add!(g, Tuple(ps) => level, +)
+    add!(g, level => term, abs2)
+    add!(g, term => packed, tuple)
+    add!(g, packed => term, only)
+    add!(g, (term, lps...) => total, +)
+    g, xs, total
+end
+
+@testset "independent priors behind a term with a read-back route" begin
+    # The read-back route cannot make the term first, so the term has one
+    # producer and every prior is searched alone. Counting that route as a
+    # choice joined all priors in one search, which tried every combination
+    # of their equal routes: about four times as many nodes per Beta prior in
+    # a BRM model (snag planner-search-e-ebb6f112).
+    function measure(n)
+        g, xs, total = read_back_priors_graph(n)
+        p = plan(g; have = xs, want = (total,))
+        @test p.cost == length(p.recipes) == 3n + 3
+        @test !any(r -> r.op === only, p.recipes)
+        @allocated plan(g; have = xs, want = (total,))
+    end
+    measure(2)
+    linear = measure(12) < 4 * measure(6)
+    @test linear
+    # Only a search split by prior reaches these sizes in time.
+    linear && @test measure(48) < 8 * measure(12)
+end
