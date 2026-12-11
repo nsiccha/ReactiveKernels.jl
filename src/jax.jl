@@ -10827,11 +10827,20 @@ end
 _jax_scope_chain(scope) = scope === nothing ? _JaxScope[] : [scope; _jax_scope_chain(scope.parent)]
 
 # A multi-output recipe returns a tuple; split it into one value per output.
+# A tuple or named tuple splits as its fields are read by index (native
+# destructuring reads `getfield(value, i)`), so each output keeps what that
+# read keeps: a prepared integer array's or scalar's data provenance, a padded
+# field's extent, a static field's staticness.
 function _jax_split_outputs(ctx::_JaxContext, recipe::Recipe, v::_PyVal)
     length(recipe.outputs) == 1 && return [v]
     bound = _jax_bind!(ctx, :outputs, v)
     v.T isa Type && v.T <: _JaxReducedQR &&
         return [_jax_qr_component(ctx, bound, i) for i in eachindex(recipe.outputs)]
+    n = length(recipe.outputs)
+    if _jax_is_tuple(v.T) && fieldcount(v.T) >= n ||
+       v.T isa _JaxAggregate && v.T.T <: Union{Tuple,NamedTuple} && length(v.T.fields) >= n
+        return [_jax_tuple_element(ctx, bound, _jax_literal(i)) for i in 1:n]
+    end
     [_PyVal(_py_atom(bound.code) * "[" * string(i - 1) * "]",
             v.T isa Type && v.T <: Tuple ? fieldtype(v.T, i) : Any)
      for i in eachindex(recipe.outputs)]

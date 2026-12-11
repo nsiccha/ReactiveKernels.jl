@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- JAX export keeps prepared-data provenance through kernel-body tuple
+  destructuring: `(modes, offset) = basis` binds each name as `basis[1]` and
+  `basis[2]` would, so a prepared integer array unpacked beside a changing
+  control still bounds a range such as `1:prod(modes)`. Padded and static
+  fields keep their extents and staticness the same way.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
