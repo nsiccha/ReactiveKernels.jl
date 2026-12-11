@@ -76,6 +76,62 @@ end
     end
 end
 
+@testset "shape parameters outside their domain reject as gamma's do" begin
+    # A sampled shape can leave the domain. chi and inverse_gamma evaluated
+    # loggamma of it unguarded: finite where Gamma(shape) > 0 (nu = -3,
+    # shape = -1.5), a DomainError where it is negative (nu = -1,
+    # shape = -0.5). Their densities now reject it, -Inf with a zero slope,
+    # as chi_squared's and gamma's do; their tails are those laws' at x^2
+    # and at 1/x, whatever those give there.
+    outcome(f, args...) = try
+        f(args...)
+    catch e
+        typeof(e)
+    end
+    shapes = (-3.0, -2.5, -1.5, -1.0, -0.5, -0.0, 0.0, NaN)
+    points = (-1.0, 0.0, 0.5, 1.0, 2.0, Inf)
+    density = prepare(S.chi.logpdf; have=(:nu,:x), want=:logpdf)
+    squared = prepare(S.chi_squared.logpdf; have=(:nu,:x), want=:logpdf)
+    inverse = prepare(S.inverse_gamma.logpdf; have=(:shape,:scale,:x), want=:logpdf)
+    direct = prepare(S.gamma.logpdf; have=(:shape,:rate,:x), want=:logpdf)
+    for shape in shapes, x in points
+        @test outcome(density, 2shape, x) === -Inf
+        @test outcome(squared, 2shape, x^2) === -Inf
+        @test outcome(inverse, shape, 0.7, x) === -Inf
+        @test outcome(direct, shape, 0.7, x) === -Inf
+        isnan(shape) && continue
+        @test Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+            Enzyme.Active(2shape), Enzyme.Active(x))[1] == (0.0, 0.0)
+        @test Enzyme.autodiff(Enzyme.Reverse, inverse, Enzyme.Active,
+            Enzyme.Active(shape), Enzyme.Active(0.7), Enzyme.Active(x))[1] ==
+            (0.0, 0.0, 0.0)
+    end
+    for endpoint in (:logcdf, :logccdf, :cdf, :ccdf)
+        f = prepare(getproperty(S.chi, endpoint); have=(:nu,:x), want=endpoint)
+        g = prepare(getproperty(S.chi_squared, endpoint); have=(:nu,:x), want=endpoint)
+        for shape in shapes, x in (-1.0, 0.0, 0.5, 1.0, 2.0)
+            @test isequal(outcome(f, 2shape, x), outcome(g, 2shape, abs(x) * x))
+        end
+    end
+    # 1/X ~ Gamma(shape, rate = scale): each log tail is gamma's other one,
+    # the same gamma tail call at scale / x.
+    for (endpoint, reflected) in ((:logcdf, :logccdf), (:logccdf, :logcdf))
+        h = prepare(getproperty(S.inverse_gamma, endpoint);
+            have=(:shape,:scale,:x), want=endpoint)
+        k = prepare(getproperty(S.gamma, reflected); have=(:shape,:rate,:x), want=reflected)
+        for shape in shapes, x in (0.5, 1.0, 2.0)
+            @test isequal(outcome(h, shape, 1.0, x), outcome(k, shape, 1.0, 1 / x))
+        end
+    end
+    q = prepare(S.chi.quantile; have=(:nu,:p), want=:quantile)
+    q_squared = prepare(S.chi_squared.quantile; have=(:nu,:p), want=:quantile)
+    for shape in shapes, p in (0.3, 0.9)
+        expected = outcome(q_squared, 2shape, p)
+        @test isequal(outcome(q, 2shape, p),
+            expected isa Float64 ? outcome(sqrt, expected) : expected)
+    end
+end
+
 @testset "log tails beyond probability range" begin
     for endpoint in (:logpdf,:logcdf,:logccdf)
         f = prepare(getproperty(S.standard_student_t,endpoint);have=(:nu,:z),want=endpoint)
