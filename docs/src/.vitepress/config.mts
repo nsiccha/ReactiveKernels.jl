@@ -19,7 +19,11 @@ const navTemp = {
   nav: 'REPLACE_ME_DOCUMENTER_VITEPRESS',
 }
 
-const nav = navTemp.nav
+// ReactiveKernelsPPL, split out of this repository, documents `@rkppl` models.
+const nav = [
+  ...navTemp.nav,
+  { text: 'ReactiveKernelsPPL', link: 'https://nsiccha.github.io/ReactiveKernelsPPL.jl/' },
+]
 
 // https://vitepress.dev/reference/site-config
 export default defineConfig({

@@ -1,5 +1,5 @@
 using Documenter, DocumenterVitepress, ReactiveKernels
-using ReactiveKernelsPPL, ReactiveKernelsDistributionKernels, AlgebraOfVega
+using ReactiveKernelsDistributionKernels, AlgebraOfVega
 
 include("pages.jl")
 include("lint.jl")
@@ -9,7 +9,7 @@ include("Tutorials.jl")
 makedocs(
     sitename = "ReactiveKernels.jl",
     repo = Documenter.Remotes.GitHub("nsiccha", "ReactiveKernels.jl"),
-    modules = [ReactiveKernels, ReactiveKernelsPPL, ReactiveKernelsDistributionKernels],
+    modules = [ReactiveKernels, ReactiveKernelsDistributionKernels],
     plugins = [Tutorials.BuildAssets()],
     format = DocumenterVitepress.MarkdownVitepress(
         repo = "github.com/nsiccha/ReactiveKernels.jl",

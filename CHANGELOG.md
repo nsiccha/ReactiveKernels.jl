@@ -2,6 +2,11 @@
 
 All notable changes to ReactiveKernels.jl are documented here, newest first.
 The nested packages under `packages/` keep their own versions and changelogs.
+ReactiveKernelsPPL, formerly `packages/ReactiveKernelsPPL`, lives in its own
+repository, [nsiccha/ReactiveKernelsPPL.jl](https://github.com/nsiccha/ReactiveKernelsPPL.jl),
+with its changelog and [documentation](https://nsiccha.github.io/ReactiveKernelsPPL.jl/).
+Its move changed no ReactiveKernels API (0.1.576 prepared for it), so it has
+no version heading here.
 
 Every landing that adds or changes public API (an export, a macro, a keyword,
 a method, or documented behaviour a dependant can rely on) bumps the patch
@@ -15,6 +20,72 @@ older ReactiveKernels commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package ReactiveKernels`, instead of
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
+
+## 0.1.667
+
+- `jax_source`: the static prepared values `StaticInt`, `StaticStr` and
+  `StaticArray` are defined once per Python process. The first emitted module
+  to run their definitions keeps them in `sys.modules`, under a key derived
+  from those definitions, and every later module takes them from there, also
+  one run inside a function, as ReactiveKernelMethods runs each kernel's
+  module. Results of separately emitted modules that hold equal prepared
+  labels are then one pytree structure, so they meet in `jax.lax.cond`,
+  `scan` and `while_loop` and share `jax.jit` traces. Before, each module
+  defined the classes itself, and `cond` raised `TypeError: cond branch
+  outputs must have the same pytree structure` (`left.StaticArray` against
+  `right.StaticArray`). A module whose definitions differ, from a release that
+  changes them, keeps classes of its own. Pickled prepared data name the
+  module that defined the classes.
+
+## 0.1.666
+
+- Portable C++ hands a record's storage over field by field. A helper that
+  returns a fresh array in a tuple, `(X, count)`, gives `X` to a caller that
+  takes it by `copy(p[1])`, `p.rows`, destructuring, or a child kernel called
+  with the whole tuple that reads only that field, as a resolved method's
+  kernel calls its children. The PreWarmupHMC window update now keeps one
+  copy, of its borrowed input, instead of two. A local read whole after
+  element accesses, and an argument of a `@traceable` function that its
+  recorded source translates, hand their storage over too. A field read
+  twice or by two kernels, a record also read whole, and a read in a loop
+  keep their copies (docs/src/cpp-workspace.md, "Storage within a call").
+  That section moves there from docs/src/cpp-translations.md, which was at
+  the guide word limit.
+
+## 0.1.665
+
+- `cpp_source` translates `SpecialFunctions.erfcx` of a `Float64`, `Float32`
+  or integer operand, in both runtimes. Before, the call raised
+  `CppEmissionError` ("call to `erfcx` ... has no C++ translation or captured
+  source yet"), and so did every kernel that reaches it, among them the
+  `logcdf` and `logccdf` of the `normal` and `lognormal` distribution kernels.
+  The emitted source carries `Faddeeva_erfcx_re`, the Faddeeva Package
+  function SpecialFunctions calls, from the unchanged copy vendored under
+  `src/faddeeva/`, with its MIT license notice and three listed changes; its
+  values agree with SpecialFunctions to rounding. Static Enzyme
+  differentiates the emitted code, within about `1e-13` relative of
+  `2x erfcx(x) - 2/sqrt(pi)`, also at `x = 0`.
+
+## 0.1.664
+
+- JavaScript export translates authored immutable constructors, fields and
+  methods, including custom read-only matrices and extensions of Base methods.
+  Records preserve shared array fields, constructor checks and lazy indexing;
+  their bound numeric fields remain runtime data.
+- Custom numeric and Boolean matrix outputs use the existing row-array format,
+  materialized through their Julia `size` and `getindex` methods at the exported
+  boundary. `OUTPUTS.storage_type` lets `js_run` decode these as dense matrices.
+- Inlined control flow uses distinct labels within each JavaScript function,
+  including when a property method is inlined inside an existing loop.
+
+## 0.1.663
+
+- The portable C++ record ABI copies an array result that reads an input only
+  when an output buffer overlaps that input, so exchanging input buffers stays
+  safe. Any other such result is published straight from the input, and one
+  whose output buffer is the input it returns is left in place, unwritten.
+  A state transition that passes a large unchanged input through to its
+  output no longer allocates a snapshot of it on every call.
 
 ## 0.1.662
 

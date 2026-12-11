@@ -71,8 +71,9 @@ RESOLVE_ACCEPTANCE=1 bash -c 'set -euo pipefail
 source "${CLAUDE_REPO:?}/lib-repos.sh"
 source "$CLAUDE_REPO/lib-resolve.sh"
 rk_tip=$(git -C "$2" rev-parse HEAD)
-julia --startup-file=no --project="$1" -e "$(resolve_script "$1" ReactiveKernels "$2" "ReactiveKernels=$2=$rk_tip" "ReactiveKernelsPPL=$2/packages/ReactiveKernelsPPL=$rk_tip" "${@:3}")"
+julia --startup-file=no --project="$1" -e "$(resolve_script "$1" ReactiveKernels "$2" "ReactiveKernels=$2=$rk_tip" "${@:3}")"
 ' _ "$PWD/benchmark/brm_hsgp" "$PWD" \
+  "ReactiveKernelsPPL=<snapshot path>=<full SHA>" \
   "BayesianRegressionModels=<snapshot path>=<full SHA>" \
   "MutatingFunctions=<snapshot path>=<full SHA>"
 ```

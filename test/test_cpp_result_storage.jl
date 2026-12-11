@@ -1,11 +1,11 @@
 module CppResultStorageTests
 
 # How many times one portable C++ call holds an array it returns. The record
-# ABI publishes an owned result from the call's own storage and copies only a
-# borrowed one, a view of an input that an output buffer may reuse
-# (docs/src/cpp-aggregate.md). Storage only one name holds passes on at that
+# ABI publishes an owned result from the call's own storage, and a borrowed
+# one, a view of an input, from that input; it copies a borrowed one only
+# where an output buffer overlaps it (docs/src/cpp-aggregate.md). Storage only one name holds passes on at that
 # name's last read, so a kernel copying a fresh workspace writes it in place
-# (docs/src/cpp-translations.md). Peaks are measured by wrapping the shared
+# (docs/src/cpp-workspace.md). Peaks are measured by wrapping the shared
 # library's own `malloc`, `calloc` and `free`.
 
 using ReactiveKernels, Test, Libdl
@@ -221,18 +221,32 @@ end
                 @test destination == 0.5 .* (1:n)
                 measured && @test 8n <= ccall(peak, Int64, ()) < 8n + 64
             end
-            # A borrowed result is still copied once before publication.
+            # A borrowed result that no output buffer overlaps is published
+            # straight from the input it reads, with no copy.
             for n in (1, 1000, 100_000)
                 v, destination = collect(1.0:n), fill(-1.0, n)
                 status, outputs = GC.@preserve v call(:result_passthrough, VectorInputs(pointer(v), n, 2.0), destination)
-                @test status == 0 && destination == v && outputs.item_2 == 2.0
-                measured && @test 8n <= ccall(peak, Int64, ()) < 8n + 64
+                @test status == 0 && destination == v && outputs.item_2 == 2.0 && v == 1.0:n
+                measured && @test ccall(peak, Int64, ()) < 64
             end
-            # An output may reuse the input buffer it returns: the copy keeps it.
+            # An output may reuse the input buffer it returns: that buffer
+            # already holds the result, so it is neither copied nor written.
             for n in (3, 1000)
                 v = collect(1.0:n)
-                status, _ = GC.@preserve v call(:result_passthrough, VectorInputs(pointer(v), n, 2.0), v)
-                @test status == 0 && v == 1.0:n
+                status, outputs = GC.@preserve v call(:result_passthrough, VectorInputs(pointer(v), n, 2.0), v)
+                @test status == 0 && v == 1.0:n && outputs.length == n
+                measured && @test ccall(peak, Int64, ()) < 64
+            end
+            # An output buffer that overlaps the input at another offset gets
+            # the input's values from a snapshot taken before it is written.
+            for n in (3, 1000)
+                v = collect(1.0:(n + 1))
+                outputs = PairOutputs(pointer(v) + sizeof(Float64), n, 0, 0.0)
+                status = GC.@preserve v ccall(Libdl.dlsym(handle, :result_passthrough), Cint,
+                    (Ref{VectorInputs}, Ref{PairOutputs}), Ref(VectorInputs(pointer(v), n, 2.0)), outputs)
+                @test status == 0 && outputs.length == n
+                @test v == [1.0; 1.0:n]
+                measured && @test 8n <= ccall(peak, Int64, ()) < 8n + 64
             end
             measured && ccall(peak, Int64, ())
             # A handed-over workspace gives the values native evaluation gives,

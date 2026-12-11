@@ -202,8 +202,8 @@ end
         end
     end
     # A package kept in a repository of its own is ReactiveKernels' without
-    # `packages/` holding it, as ReactiveKernels' tree has it once
-    # ReactiveKernelsPPL is split out; so are its extensions, which only its
+    # `packages/` holding it, as ReactiveKernels' tree has it since
+    # ReactiveKernelsPPL was split out; so are its extensions, which only its
     # own Project.toml lists.
     for id in elsewhere
         trimmed = mktempdir() do dir

@@ -12,9 +12,8 @@ function lint_docs(pages; root=@__DIR__)
     landing_example = match(r"(?ms)^\x60\x60\x60@example start\n(.*?)^\x60\x60\x60", landing).captures[1]
     readme_example == landing_example || error("README example must match the executed landing example")
     banned = r"\b(seamless|robust|powerful|leverage|delve|crucial|comprehensive|unlock|simply)\b|it's worth noting"i
-    # Exported docstrings are rendered into the three reference pages too.
+    # Exported docstrings are rendered into the two reference pages too.
     source_roots = (joinpath(root, "..", "src"),
-        joinpath(root, "..", "packages", "ReactiveKernelsPPL", "src"),
         joinpath(root, "..", "packages", "ReactiveKernelsDistributionKernels", "src"))
     for directory in source_roots, (path, _, files) in walkdir(directory), file in files
         endswith(file, ".jl") || continue

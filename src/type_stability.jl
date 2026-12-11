@@ -515,10 +515,9 @@ const _RK_PACKAGES_ELSEWHERE = (
 
 # The UUIDs of ReactiveKernels' packages: its repository's (its root and each
 # package of `packages/`) and `_RK_PACKAGES_ELSEWHERE`. A package is
-# ReactiveKernels' by this identity wherever it is installed: a developed
-# checkout has ReactiveKernelsPPL under ReactiveKernels' root, a consumer
-# that adds it by URL in a package tree of its own, and one model emits one
-# module text in both.
+# ReactiveKernels' by this identity wherever it is installed: ReactiveKernelsPPL
+# developed from a checkout of its own repository or added by URL, and one
+# model emits one module text in both.
 function _rk_repository_package_uuids(root::AbstractString = pkgdir(@__MODULE__))
     packages = joinpath(root, "packages")
     files = [joinpath(root, "Project.toml");

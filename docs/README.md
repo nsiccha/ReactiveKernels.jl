@@ -17,7 +17,6 @@ by other packages is linked from the relevant example.
 - `position-batching.md`: apply one scalar kernel to a collection of positions.
 - `scan.md`: express a sequential recurrence with a carried state.
 - `automatic-differentiation.md`: prepare gradients and pullbacks with explicit active inputs.
-- `rkppl.md`: declare a probabilistic model, bind observations and query its density.
 - `nonallocating.md`: reuse owned kernel buffers and understand returned-value lifetimes.
 - `visualization.md`: inspect a live plan and export its graph or generated expression.
 - `cpp.md`: emit C++17 source with a scalar or pointer-and-length interface.
@@ -27,14 +26,15 @@ by other packages is linked from the relevant example.
 ### Examples
 
 - `bound-regression.md`: separate data preparation, prediction and residual evaluation in one graph.
-- `eight-schools.md`: evaluate a hierarchical density and inspect its named components.
-- `discrete-latents.md`: compute conditional latent probabilities in a hidden Markov model.
 
 ### Reference
 
 - `api.md`: find exported core APIs grouped by task and type.
-- `ppl-api.md`: find exported PPL authoring, binding, coordinate and query APIs.
 - `distribution-api.md`: find distribution kernels and their public construction surface.
+
+Probabilistic models, their guides, examples and API reference moved with
+ReactiveKernelsPPL to [its own site](https://nsiccha.github.io/ReactiveKernelsPPL.jl/);
+the navigation bar links it.
 
 ## Build
 

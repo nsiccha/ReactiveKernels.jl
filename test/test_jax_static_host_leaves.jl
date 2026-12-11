@@ -132,4 +132,54 @@ end
         end
     end
 end
+
+# Two kernels, each emitted as a module of its own, return a record holding
+# the prepared data: string labels (a `StaticArray`) and an integer the
+# functions read as a range end (a `StaticInt` of the prepared data, an array
+# of the result). ReactiveKernelMethods emits
+# every kernel of a composed transition this way and joins the results of
+# `if` arms in `jax.lax.cond`. JAX compares pytree structures by node type,
+# and each module defined these classes itself, so equal records from two
+# modules were different structures, which `cond`, `scan` and `while_loop`
+# refuse to join (snag `static-prepared-476eb0b9`). The classes are now
+# defined once per Python process.
+@traceable head_frame(control, data) = (; control = control + sum(data.weights[1:data.count]), data)
+@kernel left_frame(control, data) = begin
+    fc = head_frame(control, data)
+end
+@kernel right_frame(control, data) = begin
+    fc = head_frame(control + 1.0, data)
+end
+const Counted = NamedTuple{(:weights, :labels, :count),Tuple{Vector{Float64},Vector{String},Int}}
+
+@testset "jax_source: static prepared values of two modules are one pytree type" begin
+    d = (weights = [3.0, 4.0, 0.5], labels = ["a", "b", "c"], count = 2)
+    mktempdir() do dir
+        expected = String[]
+        for (name, k) in (("left", left_frame), ("right", right_frame))
+            src = jax_source(k; have = (:control, :data), want = :fc,
+                             types = (; control = Float64, data = Counted), data = (:data,))
+            text = string(src)
+            # One shared definition of each class, kept under a key derived
+            # from its text, instead of a class per module.
+            @test count("class StaticArray(np.ndarray):", text) == 1
+            @test occursin("_rk_shared = _rk_sys.modules.get(\"_reactivekernels_static_host_", text)
+            @test occursin("_rk_shared = _rk_sys.modules.get(\"_reactivekernels_StaticInt_", text)
+            write(joinpath(dir, name * ".py"), text)
+            native = prepare(k; have = (:control, :data), want = :fc)
+            fc = native(1.5, d)
+            push!(expected, repr(name) * ": " * _rk_py(fc.control))
+        end
+        write(joinpath(dir, "shared_cases.py"),
+              "import numpy as np\nRAW = {'data': {'weights': " * _rk_py_input(d.weights) *
+              ", 'labels': " * _rk_py(d.labels) * ", 'count': " * _rk_py(d.count) * "}}\n" *
+              "EXPECTED = {" * join(expected, ", ") * "}\n")
+        if rk_jax_available()
+            driver = joinpath(@__DIR__, "jax_static_host_shared.py")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver $dir`; stdout, stderr))
+        else
+            @test_skip "RK_JAX_PYTHON names no Python with jax"
+        end
+    end
+end
 end
