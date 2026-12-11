@@ -238,7 +238,7 @@ end
 # and partials convert to Float64; input declarations must not reject counts.
 @kernel _rk_logrising_graph(a::Real, m::Real) = begin
     y::Float64 = _logrising_value(a, m)
-    (y, dy_da::Float64) = _logrising_joint(a, m)
+    @recipe (y, dy_da::Float64) = _logrising_joint(a, m)
     dy_dm::Float64 = _logrising_count_partial(a, m)
     return y, dy_da, dy_dm
 end

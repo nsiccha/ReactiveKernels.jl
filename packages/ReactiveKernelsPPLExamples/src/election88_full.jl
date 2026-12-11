@@ -128,7 +128,7 @@ using LogExpFunctions: logistic, log1pexp
 
     parameters = (; a, b, c, d, e, beta1, beta2, beta3, beta4, beta5,
                   sigma_a, sigma_b, sigma_c, sigma_d, sigma_e)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; a, b, c, d, e, beta1, beta2, beta3, beta4, beta5,
           sigma_a, sigma_b, sigma_c, sigma_d, sigma_e),
          jac_a + jac_b + jac_c + jac_d + jac_e)

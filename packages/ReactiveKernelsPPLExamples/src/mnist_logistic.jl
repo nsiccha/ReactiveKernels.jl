@@ -48,12 +48,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     # query starts from (W, b). Supplying both cuts both recipes.
     feature_count::Int = size(X, 2)
     nonreference::Int = num_classes - 1
-    W::Matrix{Float64} =
+    @recipe W::Matrix{Float64} =
         reshape(view(unconstrained, 1:(nonreference * feature_count)),
                 nonreference, feature_count)
-    b::Vector{Float64} =
+    @recipe b::Vector{Float64} =
         unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
-    unconstrained::Vector{Float64} = vcat(vec(W), b)
+    @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
 
     # Log prior: every coefficient in W and b is Normal(0, 1). Reuse the shared
     # `normal` distribution object over the flat coefficient vector; there is no
@@ -179,12 +179,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     # idiomatic MNIST model.
     feature_count::Int = size(X, 2)
     nonreference::Int = num_classes - 1
-    W::Matrix{Float64} =
+    @recipe W::Matrix{Float64} =
         reshape(view(unconstrained, 1:(nonreference * feature_count)),
                 nonreference, feature_count)
-    b::Vector{Float64} =
+    @recipe b::Vector{Float64} =
         unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
-    unconstrained::Vector{Float64} = vcat(vec(W), b)
+    @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
 
     # Log prior: identical to the idiomatic model — the shared `normal` object
     # over the flat coefficient vector.

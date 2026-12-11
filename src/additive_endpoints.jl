@@ -5,7 +5,17 @@
 _additive_stmts(x) = filter(s -> !(s isa LineNumberNode), _kernel_body_statements(x))
 _additive_method(x) = _kernel_stmt_method_form(x) === nothing ? nothing :
     _kernel_peel_signature(x.args[1]).args[1]
-_additive_lhs(s) = Meta.isexpr(s, :(=), 2) ? _kernel_arg_name(s.args[1]) : nothing
+# A statement's assignment, seen through an `@recipe` wrapper that declares it
+# an alternative producer of its name.
+_additive_assignment(s) = first(_kernel_recipe(s))
+_additive_lhs(s) = (a = _additive_assignment(s); Meta.isexpr(a, :(=), 2) ? _kernel_arg_name(a.args[1]) : nothing)
+_additive_rhs(s) = _additive_assignment(s).args[2]
+# `s` with its value replaced by `x`, keeping its `@recipe` wrapper.
+function _additive_reassign(s, x)
+    assignment = Expr(:(=), _additive_assignment(s).args[1], x)
+    s === _additive_assignment(s) && return assignment
+    Expr(:macrocall, s.args[1:end-1]..., assignment)
+end
 _additive_reads(x, names) = Set(_kernel_free_ports(x, names))
 
 function _additive_sum(f, args)
@@ -58,7 +68,7 @@ function _additive_dependencies(defs, results, names)
     while previous != length(needed)
         previous = length(needed)
         for d in defs
-            _additive_lhs(d) in needed && union!(needed, _additive_reads(d.args[2], names))
+            _additive_lhs(d) in needed && union!(needed, _additive_reads(_additive_rhs(d), names))
         end
     end
     filter(d -> _additive_lhs(d) in needed, defs)
@@ -113,7 +123,7 @@ function _kernel_additive_endpoints(def, method, fixedports, live_name, offset_n
     end
     groups = Dict{Symbol,Vector{Any}}()
     for s in defs
-        push!(get!(Vector{Any}, groups, _additive_lhs(s)), s.args[2])
+        push!(get!(Vector{Any}, groups, _additive_lhs(s)), _additive_rhs(s))
     end
     previous = -1
     while previous != length(fixed)
@@ -124,7 +134,7 @@ function _kernel_additive_endpoints(def, method, fixedports, live_name, offset_n
     end
     finals = filter(s -> _additive_lhs(s) === ending, defs)
     common = filter(s -> _additive_lhs(s) !== ending, defs)
-    exprs = isempty(finals) ? Any[ending] : [s.args[2] for s in finals]
+    exprs = isempty(finals) ? Any[ending] : [_additive_rhs(s) for s in finals]
     parts = [_additive_parts(x, names, fixed, mod, neutral) for x in exprs]
     offset = last(first(parts))
     offset !== nothing && all(p -> isequal(last(p), offset), parts) || return unsplit()
@@ -132,7 +142,7 @@ function _kernel_additive_endpoints(def, method, fixedports, live_name, offset_n
     if isempty(finals)
         live_tail = live
     else
-        live_tail = Any[Expr(:(=), s.args[1], x) for (s, x) in zip(finals, live)]
+        live_tail = Any[_additive_reassign(s, x) for (s, x) in zip(finals, live)]
         push!(live_tail, ending)
     end
     offset_body = Expr(:block, _additive_dependencies(common, (offset,), names)..., offset)

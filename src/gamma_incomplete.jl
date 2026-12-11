@@ -129,13 +129,13 @@ end
 # series for z < a + 1, the upper fraction for z >= a + 1.
 @kernel _gamma_log_lower_graph(a::Float64, z::Float64, log_gamma_a::Float64) = begin
     value::Float64 = _gamma_log_lower_series(a, z, log_gamma_a)
-    (value, value_a::Float64, value_z::Float64) = _gamma_log_lower_joint(a, z, log_gamma_a)
+    @recipe (value, value_a::Float64, value_z::Float64) = _gamma_log_lower_joint(a, z, log_gamma_a)
     value_n::Float64 = -1.0
     return value, value_a, value_z, value_n
 end
 @kernel _gamma_log_upper_graph(a::Float64, z::Float64, log_gamma_a::Float64) = begin
     value::Float64 = _gamma_log_upper_cf(a, z, log_gamma_a)
-    (value, value_a::Float64, value_z::Float64) = _gamma_log_upper_joint(a, z, log_gamma_a)
+    @recipe (value, value_a::Float64, value_z::Float64) = _gamma_log_upper_joint(a, z, log_gamma_a)
     value_n::Float64 = -1.0
     return value, value_a, value_z, value_n
 end

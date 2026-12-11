@@ -56,14 +56,14 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
 
     # Only σ has a support transform. Either σ or log_σ may be the authoritative
     # HAVE value; supplying both cuts both edges.
-    log_σ::Float64 = log(σ)
     σ::Float64 = exp(log_σ)
+    @recipe log_σ::Float64 = log(σ)
     log_jacobian::Float64 = log_σ
 
     # Two producers for `parameters`, and inverse edges so the constrained
     # NamedTuple is also an authoritative input boundary.
     parameters = (; μ, φ, θ, σ)
-    (parameters, log_jacobian::Float64) = ((; μ, φ, θ, σ), log_σ)
+    @recipe (parameters, log_jacobian::Float64) = ((; μ, φ, θ, σ), log_σ)
 
     # The latent one-step-ahead errors are the sequential heart of the model:
     #   ν₁ = μ + φ·μ (err₀ ≡ 0), errₜ = yₜ − νₜ,

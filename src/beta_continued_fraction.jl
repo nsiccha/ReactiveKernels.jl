@@ -115,7 +115,9 @@ end
 
 @kernel _beta_cf_graph(a::Float64, b::Float64, x::Float64) = begin
     h::Float64 = _beta_cf_value(a, b, x)
-    (h, ha::Float64, hb::Float64, hx::Float64) = _beta_cf_joint(a, b, x)
+    # The joint evaluation is a second producer of `h`: planning selects it
+    # when a partial is wanted too.
+    @recipe (h, ha::Float64, hb::Float64, hx::Float64) = _beta_cf_joint(a, b, x)
     return h, ha, hb, hx
 end
 

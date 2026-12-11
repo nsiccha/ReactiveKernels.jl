@@ -56,15 +56,15 @@ using LogExpFunctions: logistic, log1pexp
 
     # sigma_y = exp(log_sigma_y); log|dsigma_y/dlog_sigma_y| = log_sigma_y.
     # Bidirectional edges so either sigma_y or log_sigma_y may be authoritative.
-    log_sigma_y::Float64 = log(sigma_y)
     sigma_y::Float64 = exp(log_sigma_y)
+    @recipe log_sigma_y::Float64 = log(sigma_y)
     log_jacobian::Float64 = log_sigma_y
 
     # Two producers for the `parameters` port + inverse edges exposing its
     # components (same HAVE-authority pattern as the other examples): the
     # constrain-only producer omits the Jacobian; the joint producer emits it.
     parameters = (; alpha, beta, sigma_y)
-    (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma_y), log_sigma_y)
+    @recipe (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma_y), log_sigma_y)
 
     # Priors from the model block (all proper, so they show up in value AND
     # gradient parity): alpha ~ Normal(0, 10), beta ~ Normal(0, 10),

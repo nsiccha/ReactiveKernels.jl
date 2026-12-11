@@ -50,7 +50,7 @@ end
 # rate's logarithm. Entered at the logarithm it assigns its declared formal.
 @kernel twin_ports(rate::Float64) = begin
     log_rate::Float64 = log(rate)
-    rate::Float64 = exp(log_rate)
+    @recipe rate::Float64 = exp(log_rate)
     logpdf(y::Float64)::Float64 = y * log_rate - rate
 end
 @kernel twin_rows(xs::Vector{Float64}, shift::Float64) = begin
@@ -71,7 +71,7 @@ end
 # alone: that statement does not wait for the other argument.
 @kernel twin_and_root(rate::Float64, other::Float64) = begin
     log_rate::Float64 = log(rate)
-    rate::Float64 = exp(log_rate)
+    @recipe rate::Float64 = exp(log_rate)
     logpdf(y::Float64)::Float64 = y * log_rate - rate + sqrt(other)
 end
 @kernel twin_root_rows(xs::Vector{Float64}, shared::Float64) = begin
@@ -92,7 +92,7 @@ end
 branch_log_normalizer(observed) = sum(log, 1:Int(observed); init = 0.0)
 @kernel branch_count_law(rate::Float64) = begin
     log_rate::Float64 = log(rate)
-    rate::Float64 = exp(log_rate)
+    @recipe rate::Float64 = exp(log_rate)
     logpdf(observed::Real)::Float64 = begin
         lp::Float64 = observed >= 0 ?
             (observed == 0 ? -rate :

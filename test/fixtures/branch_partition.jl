@@ -198,7 +198,7 @@ end
 
 @kernel endpoint_location_scale(standard, location::Float64, scale::Float64) = begin
     log_scale::Float64 = log(scale)
-    scale::Float64 = exp(log_scale)
+    @recipe scale::Float64 = exp(log_scale)
     standardized(x::Float64)::Float64 = (x - location) / scale
     logpdf(x::Float64)::Float64 = begin
         z::Float64 = standardized(x)

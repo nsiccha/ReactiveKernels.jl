@@ -58,7 +58,7 @@ using LogExpFunctions: logistic, log1pexp, logaddexp
     log_jacobian::Float64 = u_mu2 + u_sigma1 + u_sigma2 + jac_theta
 
     parameters = (; mu1, mu2, sigma1, sigma2, theta)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; mu1, mu2, sigma1, sigma2, theta),
          u_mu2 + u_sigma1 + u_sigma2 + (-log1pexp(-u_theta)) + (-log1pexp(u_theta)))
 

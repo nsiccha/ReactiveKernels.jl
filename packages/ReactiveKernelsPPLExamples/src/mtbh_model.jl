@@ -83,7 +83,7 @@ using LogExpFunctions: logistic, log1pexp, logaddexp
     log_jacobian::Float64 = jac_omega + jac_mean_p + jac_sigma
 
     parameters = (; omega, mean_p, gamma, sigma, eps_raw)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; omega, mean_p, gamma, sigma, eps_raw),
          jac_omega + jac_mean_p + jac_sigma)
 

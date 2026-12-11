@@ -46,12 +46,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, cauc
     # carries a `<lower=0>` support transform σ = exp(log_σ), whose change of
     # variables log|dσ/dlog_σ| = log_σ is Stan's `lb_constrain`. Either log_σ or
     # σ may be the HAVE authority: the second producer of log_σ is log(σ).
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     parameters = (; beta1, beta2, beta3, sigma)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta1, beta2, beta3, sigma), log_sigma)
 
     # Transformed parameter: the fitted mean μ = β₁ + β₂·mom_hs + β₃·mom_iq.

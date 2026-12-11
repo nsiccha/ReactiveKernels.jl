@@ -59,15 +59,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, stud
     b::AbstractVector{Float64} = view(unconstrained, 1:n_coef)
     Intercept::Float64 = unconstrained[n_coef + 1]
     log_sigma::Float64 = unconstrained[n_coef + 2]
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = log_sigma
 
     # Two producers for the same `parameters` port and inverse edges exposing its
     # components — the constrain-only producer omits the Jacobian; the joint producer
     # emits it (the log|dsigma/du| = log_sigma change of variables).
     parameters = (; b, Intercept, sigma)
-    (parameters, log_jacobian::Float64) = ((; b, Intercept, sigma), log_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; b, Intercept, sigma), log_sigma)
 
     # Priors (all PROPER, propto=false constants included). The half-Student-t on
     # sigma adds the explicit brms normalization `- student_t_lccdf(0 | 3, 0, 10)`

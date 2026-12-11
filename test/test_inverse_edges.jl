@@ -39,7 +39,7 @@ end
 # detect the already-authored reverse edge and add nothing.
 @kernel manual_pair(scale::Float64) = begin
     log_scale::Float64 = log(scale)
-    scale::Float64 = exp(log_scale)
+    @recipe scale::Float64 = exp(log_scale)
 end
 
 # Self-inverse bare operator.

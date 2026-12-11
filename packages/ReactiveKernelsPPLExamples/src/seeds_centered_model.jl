@@ -54,7 +54,7 @@ using LogExpFunctions: logistic
     log_jacobian::Float64 = u_sigma
 
     parameters = (; alpha0, alpha1, alpha12, alpha2, c, sigma)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; alpha0, alpha1, alpha12, alpha2, c, sigma), u_sigma)
 
     # Priors: alpha0, alpha1, alpha2, alpha12 ~ Normal(0, 1); sigma ~ Cauchy(0, 1)

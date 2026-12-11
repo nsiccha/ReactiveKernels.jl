@@ -18,7 +18,7 @@ function make_graph(value_op = value, joint_op = joint, pullback_op = pullback)
     @kernel graph(a::Float64, b::Float64, adot::Float64, bdot::Float64,
             seed::Float64) = begin
         y::Float64 = value_op(a, b)
-        (y, da::Float64, db::Float64) = joint_op(a, b)
+        @recipe (y, da::Float64, db::Float64) = joint_op(a, b)
         ydot::Float64 = da * adot + db * bdot
         (abar::Float64, bbar::Float64) = pullback_op(da, db, seed)
         return y, ydot, abar, bbar
@@ -31,7 +31,7 @@ make_rule(graph) = derivative_rule(graph; primal = :y,
 function make_scalar_graph(value_op, joint_op)
     @kernel graph(a::Float64, b::Float64) = begin
         y::Float64 = value_op(a, b)
-        (y, da::Float64, db::Float64) = joint_op(a, b)
+        @recipe (y, da::Float64, db::Float64) = joint_op(a, b)
         return y, da, db
     end
     return graph

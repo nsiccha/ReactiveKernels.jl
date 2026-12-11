@@ -39,7 +39,7 @@ end
     cells = plate(x) do xi
         abs2(xi + q)
     end
-    total::Float64 = ReactiveKernels._grouped_sum(cells)
+    @recipe total::Float64 = ReactiveKernels._grouped_sum(cells)
     return total
 end
 

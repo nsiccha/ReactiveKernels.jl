@@ -307,12 +307,20 @@ end
 # `_rk_broadcast_length(...)` of their extents (sorted, so every combination
 # of the same rows reads alike and combines again by string equality), an
 # expression of their extents, valid wherever they are. Lengths Julia
-# refuses to broadcast (two lengths other than one differ) are unchecked,
-# as for a padded row broadcast against an unpadded array. Operands padding
+# refuses to broadcast (two lengths other than one differ) raise its
+# `DimensionMismatch` when the module runs. Operands padding
 # different axes by different extents (`x .* s'`) would need an extent per
 # axis: they are returned as
 # they are, so a broadcast of them records no padded axes and a reduction of
 # it raises.
+#
+# An unpadded array beside them (`x .- M` with `x` a ragged row and `M` a
+# matrix) has its own length along the padded axis, which Julia's broadcast
+# length includes: a row of one entry is read against every row of `M`. That
+# length joins the common extent, and each padded operand is read at it
+# (`_rk_fit_length`), its single valid entry repeated. Operands padded along
+# two axes by one extent keep that extent: an unpadded length along either
+# axis must then be one or the extent itself, which the module checks.
 const _JAX_BROADCAST_LENGTH = """
 def _rk_broadcast_length(*lengths):
     # Julia's broadcast length along an axis its operands pad: the length
@@ -321,6 +329,20 @@ def _rk_broadcast_length(*lengths):
     for m in lengths[1:]:
         n = jnp.where(n == 1, m, n)
     return n
+"""
+const _JAX_FIT_LENGTH = """
+def _rk_fit_length(x, n, axis, *sizes):
+    # A padded array beside unpadded arrays of `sizes` entries along its
+    # padded axis: Julia's broadcast repeats a single entry along a longer
+    # axis. The stored axis is read at that length, the last valid entry
+    # repeated. The module has checked that `n` is that length or one.
+    x = jnp.asarray(x)
+    size = max(sizes)
+    if size == 1:
+        return x
+    if x.shape[axis] == 0:
+        return jnp.zeros(x.shape[:axis] + (size,) + x.shape[axis + 1:], dtype=x.dtype)
+    return jnp.take(x, jnp.minimum(jnp.arange(size), jnp.maximum(n - 1, 0)), axis=axis)
 """
 const _JAX_BROADCAST_CELL_AXIS = """
 def _rk_broadcast_cell_axis(value: Any, shape: tuple) -> Any:
@@ -354,13 +376,67 @@ function _jax_broadcast_extent(ctx, extents)
     ctx.mod.helper_names[(:broadcast_length, extent)] = parts
     extent
 end
-function _jax_common_extent(ctx, args::Vector{_PyVal})
+# An unpadded numeric array among a broadcast's operands, whose stored shape
+# gives its length along each axis while tracing.
+_jax_unpadded_array(a::_PyVal) = isempty(a.extent) && a.T isa Type &&
+    a.T <: AbstractArray{<:Number} && !_jax_translation_only(a)
+# The length of the unpadded array `a` along Julia axis `k`, as an expression
+# of its stored shape; `nothing` where it has no such axis (its length there
+# is one). An adjoint vector is stored with its one axis, Julia's second.
+function _jax_unpadded_length(a::_PyVal, k::Int)
+    _jax_adjoint_vector(a.T) &&
+        return k == 2 ? "jnp.shape(" * a.code * ")[0]" : nothing
+    ndims(a.T) >= k ? "jnp.shape(" * a.code * ")[" * string(k - 1) * "]" : nothing
+end
+const _JAX_BROADCAST_MISMATCH = "DimensionMismatch: arrays could not be broadcast to a common size"
+function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false)
     ctx.host === nothing || return args
     padded = [a for a in args if !isempty(a.extent)]
-    length(unique(a.extent for a in padded)) > 1 || return args
+    isempty(padded) && return args
+    several = length(unique(a.extent for a in padded)) > 1
     masks = unique(_jax_padded_axes(a) for a in padded)
-    length(masks) == 1 && only(masks) != 0 || return args
-    extent = _jax_broadcast_extent(ctx, (a.extent for a in padded))
+    if !(length(masks) == 1 && only(masks) != 0)
+        return args
+    end
+    axes = only(masks)
+    # Unpadded arrays have their own lengths along the padded axes. A packed
+    # row (`:chains`) is read by its own translation.
+    beside = unpadded && ctx.mod.layout !== :chains &&
+        all(a -> a.T isa Type && a.T <: AbstractArray{<:Number}, padded) ?
+        findall(_jax_unpadded_array, args) : Int[]
+    if !isempty(beside) && count_ones(axes) > 1
+        # One extent pads two axes: an unpadded length along either must be
+        # one or that extent, since the padded operands are not read wider.
+        several && return args
+        extent = only(unique(a.extent for a in padded))
+        for i in beside, k in 1:2
+            axes & (1 << (k - 1)) == 0 && continue
+            n = _jax_unpadded_length(args[i], k)
+            n === nothing && continue
+            _jax_masked_check(ctx, _PyVal("((" * n * " == 1) | (" * n * " == " * extent * "))", Bool),
+                repr(_JAX_BROADCAST_MISMATCH * " (an array padded along two axes is read at its own length)"))
+        end
+        return args
+    end
+    sizes = String[]
+    if !isempty(beside)
+        k = trailing_zeros(axes) + 1
+        args = copy(args)
+        for i in beside
+            _jax_unpadded_length(args[i], k) === nothing && continue
+            args[i] = _jax_bind!(ctx, :operand, args[i])
+            push!(sizes, _jax_unpadded_length(args[i], k))
+        end
+        unique!(sizes)
+    end
+    several || !isempty(sizes) || return args
+    lengths = unique(vcat([a.extent for a in padded], sizes))
+    extent = _jax_broadcast_extent(ctx, lengths)
+    # Julia broadcasts lengths that are equal or one; any other pair is its
+    # `DimensionMismatch`.
+    _jax_masked_check(ctx, _PyVal(join(("((" * n * " == " * extent * ") | (" * n * " == 1))"
+                                       for n in lengths), " & "), Bool),
+        repr(_JAX_BROADCAST_MISMATCH))
     # Padded vectors may also be stored with different widths (a window of
     # one row beside another row of its length): each is widened to the
     # widest, as padding does, before JAX broadcasts their storage.
@@ -375,7 +451,16 @@ function _jax_common_extent(ctx, args::Vector{_PyVal})
             codes[first(row)] = widened * "[" * string(k - 1) * "]"
         end
     end
-    [isempty(a.extent) ? a : _PyVal(get(codes, a.code, a.code), a.T, a.static, extent, "",
+    # Beside an unpadded array each padded operand is read at the broadcast
+    # length along its padded axis.
+    fit = isempty(sizes) ? "" : _jax_helper!(ctx, "_rk_fit_length", _JAX_FIT_LENGTH)
+    function read(a)
+        code = get(codes, a.code, a.code)
+        isempty(sizes) && return code
+        axis = _jax_vector_like(a.T) ? 0 : trailing_zeros(axes)
+        fit * "(" * code * ", " * a.extent * ", " * string(axis) * ", " * join(sizes, ", ") * ")"
+    end
+    [isempty(a.extent) ? a : _PyVal(read(a), a.T, a.static, extent, "",
                                     a.padded, a.origin, a.field_extents)
      for a in args]
 end
@@ -8683,7 +8768,7 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal})
         result = _jax_chain_broadcast(ctx, f, args)
         result === nothing || return result
     end
-    meta = _jax_common_extent(ctx, args)
+    meta = _jax_common_extent(ctx, args; unpadded = true)
     condition = ctx.host === nothing ? _jax_nonempty_condition(meta) : ""
     isempty(condition) && return _jax_broadcast_body(ctx, f, args, meta)
     # A gathered row is already an operand. Capture it in the branch, so

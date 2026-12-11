@@ -67,7 +67,7 @@ using LogExpFunctions: logistic, log1pexp
     # components (the shared HAVE-authority pattern): the constrain-only producer
     # omits the Jacobian; the joint producer emits it.
     parameters = (; a, mu_a, sigma_a, sigma_y)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; a, mu_a, sigma_a, sigma_y), jac_sigma_a + jac_sigma_y)
 
     # Hyperprior: mu_a ~ Normal(0, 1) (proper, shows up in value AND gradient

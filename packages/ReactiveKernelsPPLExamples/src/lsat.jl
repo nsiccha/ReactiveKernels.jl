@@ -66,7 +66,7 @@ using LogExpFunctions: logistic
     log_jacobian::Float64 = u_beta
 
     parameters = (; alpha, theta, beta)
-    (parameters, log_jacobian::Float64) = ((; alpha, theta, beta), u_beta)
+    @recipe (parameters, log_jacobian::Float64) = ((; alpha, theta, beta), u_beta)
 
     # Priors: alpha_k ~ Normal(0, 100), theta_j ~ Normal(0, 1),
     # beta ~ Normal(0, 100) (half-normal via beta>0; Stan adds the plain

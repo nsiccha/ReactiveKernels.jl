@@ -439,12 +439,12 @@ end
 end
 
 @kernel location_scale(standard, location::Float64, scale::Float64) = begin
-    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
+    @recipe scale::Float64 = _exp_link(log_scale)
 
     standardized(x::Float64)::Float64 = begin
         z::Float64 = (x - location) / (scale == 0 && x == location ? 1.0 : scale)
-        z::Float64 = _log_scale_residual(x, location, log_scale)
+        @recipe z::Float64 = _log_scale_residual(x, location, log_scale)
         z
     end
     inv(standardized, z::Float64)::Float64 = location + scale * z
@@ -463,7 +463,7 @@ end
         reciprocal::Float64 = _reciprocal_link(log_scale, representable)
         product::Float64 = (x - location) * reciprocal
         linked::Float64 = standard.logpdf(product)
-        log_density::Float64 = representable ? linked - log_scale :
+        @recipe log_density::Float64 = representable ? linked - log_scale :
             standard.logpdf(_standardized_logscale(x - location, log_scale)) -
                 (log_scale == -Inf && x != location ? 0.0 : log_scale)
         log_density
@@ -498,12 +498,12 @@ end
 # `standard_student_t(nu).<endpoint>` (a df=1 special case is Cauchy). The
 # `scale`/`log_scale` dual HAVE route matches the `location_scale` families.
 @kernel student_t(nu::Float64, location::Float64, scale::Float64) = begin
-    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
+    @recipe scale::Float64 = _exp_link(log_scale)
 
     standardized(x::Float64)::Float64 = begin
         z::Float64 = (x - location) / scale
-        z::Float64 = _log_scale_residual(x, location, log_scale)
+        @recipe z::Float64 = _log_scale_residual(x, location, log_scale)
         z
     end
     inv(standardized, z::Float64)::Float64 = location + scale * z
@@ -515,7 +515,7 @@ end
         reciprocal::Float64 = _reciprocal_link(log_scale, representable)
         product::Float64 = (x - location) * reciprocal
         linked::Float64 = standard_student_t(nu).logpdf(product)
-        log_density::Float64 = representable ? linked - log_scale :
+        @recipe log_density::Float64 = representable ? linked - log_scale :
             standard_student_t(nu).logpdf(_standardized_logscale(x - location, log_scale)) - log_scale
         log_density
     end
@@ -797,7 +797,7 @@ end
 
 @kernel _log1mexp_negexp_graph(t::Float64) = begin
     value::Float64 = _log1mexp_negexp_value(t)
-    (value, partial::Float64) = _log1mexp_negexp_joint(t)
+    @recipe (value, partial::Float64) = _log1mexp_negexp_joint(t)
     return value, partial
 end
 const _log1mexp_negexp = scalar_derivative_rule(_log1mexp_negexp_graph;
@@ -811,16 +811,16 @@ import LogExpFunctions
 
 @kernel bernoulli(p::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
-    p::Float64 = LogExpFunctions.logistic(logit)
+    @recipe p::Float64 = LogExpFunctions.logistic(logit)
     cloglog::Float64 = log(-log1p(-p))
-    p::Float64 = LogExpFunctions.cexpexp(cloglog)
+    @recipe p::Float64 = LogExpFunctions.cexpexp(cloglog)
     logp::Float64 = -rk_log1pexp(-logit)
     log1mp::Float64 = -rk_log1pexp(logit)
 
     logpdf(observed::Bool)::Float64 = begin
         lp::Float64 = -rk_log1pexp(ifelse(observed, -logit, logit))
-        lp::Float64 = observed ? log(p) : log1p(-p)
-        lp::Float64 = observed ? _log1mexp_negexp(cloglog) : -exp(cloglog)
+        @recipe lp::Float64 = observed ? log(p) : log1p(-p)
+        @recipe lp::Float64 = observed ? _log1mexp_negexp(cloglog) : -exp(cloglog)
         lp
     end
     cdf(observed::Bool)::Float64 = ifelse(observed, 1.0, 1 - p)
@@ -833,8 +833,8 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _normal_logc
 using ReactiveKernels: @additive_endpoints
 
 @additive_endpoints logpdf (logkernel, lognormalizer) (x,) @kernel lognormal(location::Float64, scale::Float64) = begin
-    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
+    @recipe scale::Float64 = _exp_link(log_scale)
 
     standardized_log(x::Float64)::Float64 = begin
         x > 0 ? (log(x) - location) / scale : NaN
@@ -886,15 +886,15 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _exp_link, _
 using LogExpFunctions: log1mexp
 
 @kernel exponential(scale::Float64) = begin
-    scale::Float64 = _exp_link(log_scale)
     log_scale::Float64 = log(scale)
+    @recipe scale::Float64 = _exp_link(log_scale)
 
     logpdf(x::Float64)::Float64 = begin
         log_density::Float64 = x < 0 ? -Inf : -log_scale - x / scale
         # From a log scale alone (see `_reciprocal_link`).
         representable::Bool = _representable_link(log_scale)
         reciprocal::Float64 = _reciprocal_link(log_scale, representable)
-        log_density::Float64 = representable ?
+        @recipe log_density::Float64 = representable ?
             (x < 0 ? -Inf : -log_scale - x * reciprocal) :
             (x < 0 || x == Inf ? -Inf : -log_scale - _standardized_logscale(x, log_scale))
         log_density
@@ -917,7 +917,7 @@ using LogExpFunctions: log1pexp
 
 @kernel geometric(p::Float64) = begin
     logitp::Float64 = log(p) - log1p(-p)
-    p::Float64 = 1 / (1 + exp(-logitp))
+    @recipe p::Float64 = 1 / (1 + exp(-logitp))
     logp::Float64 = -log1pexp(-logitp)
     log1mp::Float64 = -log1pexp(logitp)
 
@@ -958,12 +958,12 @@ using LinearAlgebra: LowerTriangular, Symmetric, cholesky, diag, dot
         precision_chol::Matrix{Float64}) = begin
     cov_factorization = cholesky(Symmetric(covariance))
     half_logdet_cov::Float64 = sum(log, diag(cov_factorization.factors))
-    half_logdet_cov::Float64 = sum(log, diag(chol))
+    @recipe half_logdet_cov::Float64 = sum(log, diag(chol))
 
     precision_factorization = cholesky(Symmetric(precision))
-    half_logdet_cov::Float64 =
+    @recipe half_logdet_cov::Float64 =
         -sum(log, diag(precision_factorization.factors))
-    half_logdet_cov::Float64 = -sum(log, diag(precision_chol))
+    @recipe half_logdet_cov::Float64 = -sum(log, diag(precision_chol))
 
     logpdf(x::Vector{Float64})::Float64 = begin
         centered::Vector{Float64} = x .- μ
@@ -972,14 +972,14 @@ using LinearAlgebra: LowerTriangular, Symmetric, cholesky, diag, dot
         quadratic::Float64 = dot(centered, covariance_solved)
 
         whitened::Vector{Float64} = LowerTriangular(chol) \ centered
-        quadratic::Float64 = sum(abs2, whitened)
+        @recipe quadratic::Float64 = sum(abs2, whitened)
 
         precision_scaled::Vector{Float64} = precision * centered
-        quadratic::Float64 = dot(centered, precision_scaled)
+        @recipe quadratic::Float64 = dot(centered, precision_scaled)
 
         precision_factor_scaled::Vector{Float64} =
             transpose(LowerTriangular(precision_chol)) * centered
-        quadratic::Float64 = sum(abs2, precision_factor_scaled)
+        @recipe quadratic::Float64 = sum(abs2, precision_factor_scaled)
 
         -0.5 * length(x) * log(2π) - half_logdet_cov - 0.5 * quadratic
     end
@@ -1101,14 +1101,14 @@ using ReactiveKernels: @additive_endpoints
 
 @additive_endpoints logpdf (logkernel, lognormalizer) (observed,) @kernel poisson(rate::Float64) = begin
     log_rate::Float64 = log(rate)
-    rate::Float64 = exp(log_rate)
+    @recipe rate::Float64 = exp(log_rate)
 
     logpdf(observed::Real)::Float64 = begin
         lp::Float64 =
             _integer_observation(observed) && observed >= 0 ?
                 (observed == 0 ? -rate :
                     observed * log_rate - rate - loggamma(observed + 1.0)) : -Inf
-        lp::Float64 =
+        @recipe lp::Float64 =
             _integer_observation(observed) && observed >= 0 ?
                 (observed == 0 ? -rate :
                     observed * log(rate) - rate - loggamma(observed + 1.0)) : -Inf
@@ -1233,18 +1233,18 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
     # The log-rate view is also a captured density input. Guard its
     # undefined arithmetic before it reaches the rejecting logpdf arm.
     log_rate::Float64 = rate > 0 ? log(rate) : -Inf
-    rate::Float64 = _exp_link(log_rate)
+    @recipe rate::Float64 = _exp_link(log_rate)
     scale::Float64 = 1 / rate
-    rate::Float64 = 1 / scale
+    @recipe rate::Float64 = 1 / scale
     log_scale::Float64 = scale > 0 ? log(scale) : NaN
-    scale::Float64 = _exp_link(log_scale)
-    log_rate::Float64 = -log_scale
+    @recipe scale::Float64 = _exp_link(log_scale)
+    @recipe log_rate::Float64 = -log_scale
     mu::Float64 = shape / rate
     log_mu::Float64 = mu > 0 ? log(mu) : NaN
-    mu::Float64 = _exp_link(log_mu)
+    @recipe mu::Float64 = _exp_link(log_mu)
     log_shape::Float64 = shape > 0 ? log(shape) : -Inf
-    log_rate::Float64 = log_shape - log_mu
-    rate::Float64 = shape / mu
+    @recipe log_rate::Float64 = log_shape - log_mu
+    @recipe rate::Float64 = shape / mu
 
     logpdf(x::Float64)::Float64 = begin
         # This input-only term can bind once even when shape selects the
@@ -1252,7 +1252,7 @@ using SpecialFunctions: gamma_inc, gamma_inc_inv
         # unit-shape density must not differentiate an unused singular log.
         log_x::Float64 = x <= 0 ? -Inf : log(x)
         lp::Float64 = _gamma_linked_logpdf(x, shape, log_rate, log_shape_gamma, log_x)
-        lp::Float64 = _gamma_rate_logpdf(x, shape, rate, log_rate, log_shape_gamma, log_x)
+        @recipe lp::Float64 = _gamma_rate_logpdf(x, shape, rate, log_rate, log_shape_gamma, log_x)
         lp
     end
     # Off the support and at x = Inf the tails are constant; the lazy arms
@@ -1333,24 +1333,24 @@ import LogExpFunctions
     precision::Float64 = a + b
     mu::Float64 = a / precision
     logit_mu::Float64 = log(a) - log(b)
-    # A caller that holds the mean as a value holds its complement beside it
-    # (`mu_complement`, formed where the mean was) and binds both: the log
-    # odds are the difference of their logarithms. From the mean alone they
-    # are `logit(mu)`, infinite once the mean has rounded to one.
-    logit_mu::Float64 = log(mu) - log(mu_complement)
     # The log odds state the mean and its complement (`_logit_mean`). The
     # `logistic` recipe names the link (`kernel_input_port`); a derivation
     # takes the one before it. Only the log odds supply the complement:
     # `1 - mu` has rounded where the mean is near one, so no recipe states it
     # that way. With the mean and its complement each shape is one product.
-    mu::Float64 = _logit_mean(logit_mu)
-    mu::Float64 = LogExpFunctions.logistic(logit_mu)
+    @recipe mu::Float64 = _logit_mean(logit_mu)
+    @recipe mu::Float64 = LogExpFunctions.logistic(logit_mu)
     mu_complement::Float64 = _logit_mean_complement(logit_mu)
-    a::Float64 = precision * mu
-    b::Float64 = precision * mu_complement
-    b::Float64 = precision * (1 - mu)
-    a::Float64 = precision * _logit_mean(logit_mu)
-    b::Float64 = precision * _logit_mean_complement(logit_mu)
+    # A caller that holds the mean as a value holds its complement beside it
+    # (`mu_complement`, formed where the mean was) and binds both: the log
+    # odds are the difference of their logarithms. From the mean alone they
+    # are `logit(mu)`, infinite once the mean has rounded to one.
+    @recipe logit_mu::Float64 = log(mu) - log(mu_complement)
+    @recipe a::Float64 = precision * mu
+    @recipe b::Float64 = precision * mu_complement
+    @recipe b::Float64 = precision * (1 - mu)
+    @recipe a::Float64 = precision * _logit_mean(logit_mu)
+    @recipe b::Float64 = precision * _logit_mean_complement(logit_mu)
 
     logpdf(x::Float64)::Float64 = begin
         # With natural shapes these two coefficients can bind independently
@@ -1358,7 +1358,7 @@ import LogExpFunctions
         a_minus_one::Float64 = a - 1
         b_minus_one::Float64 = b - 1
         value::Float64 = _beta_linked_logpdf(x, logit_mu, precision)
-        value::Float64 = 0 < x && x < 1 ?
+        @recipe value::Float64 = 0 < x && x < 1 ?
             a_minus_one * log(x) + b_minus_one * log1p(-x) - logbeta(a, b) : -Inf
         value
     end
@@ -1386,9 +1386,9 @@ import LogExpFunctions
 
 @additive_endpoints logpdf (logkernel, lognormalizer) (observed, n) @kernel binomial(n::Int, p::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
-    p::Float64 = LogExpFunctions.logistic(logit)
+    @recipe p::Float64 = LogExpFunctions.logistic(logit)
     cloglog::Float64 = log(-log1p(-p))
-    p::Float64 = LogExpFunctions.cexpexp(cloglog)
+    @recipe p::Float64 = LogExpFunctions.cexpexp(cloglog)
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
@@ -1410,13 +1410,13 @@ import LogExpFunctions
                  ifelse(n == 0, 0.0,
                         float(n) * rk_log1pexp(ifelse(positive, -logit, logit)))) :
                 -Inf
-        lp::Float64 =
+        @recipe lp::Float64 =
             (observed >= 0) & (observed <= n) ?
                 (coefficient +
                  (observed == 0 ? 0.0 : observed * log(p)) +
                  (observed == n ? 0.0 : (n - observed) * log1p(-p))) :
                 -Inf
-        lp::Float64 = (observed >= 0) & (observed <= n) ?
+        @recipe lp::Float64 = (observed >= 0) & (observed <= n) ?
             coefficient + (observed == 0 ? 0.0 : observed * _log1mexp_negexp(cloglog)) -
             (observed == n ? 0.0 : (n - observed) * exp(cloglog)) : -Inf
         lp
@@ -1444,7 +1444,7 @@ end
 # invalid side (CONTRIBUTING.md).
 @kernel _nb2_logkernel(observed::Real, mu::Float64, phi::Float64) = begin
     log_mu::Float64 = mu >= 0 ? log(mu) : NaN
-    mu::Float64 = exp(log_mu)
+    @recipe mu::Float64 = exp(log_mu)
     # Guard the rising factorial and the probability terms in the supplied
     # mean coordinate. Each arm returns the scalar log density.
     value::Float64 = if _integer_observation(observed) && observed >= 0 && phi > 0 && !isnan(log_mu)
@@ -1454,7 +1454,7 @@ end
     else
         -Inf
     end
-    value::Float64 = if _integer_observation(observed) && observed >= 0 && phi > 0 && mu >= 0
+    @recipe value::Float64 = if _integer_observation(observed) && observed >= 0 && phi > 0 && mu >= 0
         logrising(phi, observed) + (-phi * log1p(mu / phi) -
             (observed == 0 ? 0.0 : observed * log1p(phi / mu)))
     else
@@ -1477,10 +1477,10 @@ using ReactiveKernels: @additive_endpoints
 
 @additive_endpoints logpdf (logkernel, lognormalizer) (observed,) @kernel negative_binomial2(mu::Float64, phi::Float64) = begin
     log_mu::Float64 = mu >= 0 ? log(mu) : NaN
-    mu::Float64 = exp(log_mu)
+    @recipe mu::Float64 = exp(log_mu)
     logpdf(observed::Real)::Float64 = begin
         lp::Float64 = _nb2_logkernel_log_mu(observed, log_mu, phi)
-        lp::Float64 = _nb2_logkernel(observed, mu, phi)
+        @recipe lp::Float64 = _nb2_logkernel(observed, mu, phi)
         lp + _count_lognormalizer(observed)
     end
     # Endpoints share their observation port. Real CDF boundaries include
@@ -1546,7 +1546,7 @@ using SpecialFunctions: beta_inc
 
 @kernel negative_binomial(r::Float64, p::Float64) = begin
     log_r::Float64 = r > 0 ? log(r) : -Inf
-    r::Float64 = exp(log_r)
+    @recipe r::Float64 = exp(log_r)
     logpdf(observed::Int)::Float64 = begin
         valid_p::Bool = (p > 0) & (p < 1)
         supported::Bool = (observed >= 0) & valid_p
@@ -1555,7 +1555,7 @@ using SpecialFunctions: beta_inc
             observed * log1p(-p) - loggamma(float(observed) + 1.0) : -Inf
         mass::Float64 = supported & (r > 0) ?
             logrising(r, observed) + r * log_p : -Inf
-        mass::Float64 = supported & isfinite(log_r) ?
+        @recipe mass::Float64 = supported & isfinite(log_r) ?
             _nb1_log_shape_mass(log_r, log_p, observed) : -Inf
         mass + offset
     end
@@ -1594,14 +1594,14 @@ using LogExpFunctions: log1mexp
 
 @kernel weibull(k::Float64, theta::Float64) = begin
     log_theta::Float64 = log(theta)
-    theta::Float64 = exp(log_theta)
+    @recipe theta::Float64 = exp(log_theta)
     inv_theta::Float64 = 1 / theta
     log_k::Float64 = k > 0 ? log(k) : -Inf
-    k::Float64 = exp(log_k)
+    @recipe k::Float64 = exp(log_k)
 
     logpdf(x::Float64)::Float64 = begin
         density_k::Float64 = k > 0 ? k : 0.0
-        density_k::Float64 = exp(min(log_k, _LOG_MAX_FLOAT))
+        @recipe density_k::Float64 = exp(min(log_k, _LOG_MAX_FLOAT))
         valid::Bool = (x >= 0) & (log_k > -Inf) & (log_theta > -Inf)
         log_x::Float64 = x > 0 && isfinite(x) ? log(x) : 0.0
         valid ?
@@ -1658,17 +1658,17 @@ import LogExpFunctions
     precision::Float64 = alpha + beta
     mu::Float64 = alpha / precision
     logit_mu::Float64 = log(alpha) - log(beta)
-    # The log odds from a mean bound with its complement, as in `beta`.
-    logit_mu::Float64 = log(mu) - log(mu_complement)
     # The mean and its complement from the log odds, as in `beta`.
-    mu::Float64 = _logit_mean(logit_mu)
-    mu::Float64 = LogExpFunctions.logistic(logit_mu)
+    @recipe mu::Float64 = _logit_mean(logit_mu)
+    @recipe mu::Float64 = LogExpFunctions.logistic(logit_mu)
     mu_complement::Float64 = _logit_mean_complement(logit_mu)
-    alpha::Float64 = precision * mu
-    beta::Float64 = precision * mu_complement
-    beta::Float64 = precision * (1 - mu)
-    alpha::Float64 = precision * _logit_mean(logit_mu)
-    beta::Float64 = precision * _logit_mean_complement(logit_mu)
+    # The log odds from a mean bound with its complement, as in `beta`.
+    @recipe logit_mu::Float64 = log(mu) - log(mu_complement)
+    @recipe alpha::Float64 = precision * mu
+    @recipe beta::Float64 = precision * mu_complement
+    @recipe beta::Float64 = precision * (1 - mu)
+    @recipe alpha::Float64 = precision * _logit_mean(logit_mu)
+    @recipe beta::Float64 = precision * _logit_mean_complement(logit_mu)
 
     logpdf(observed::Int)::Float64 = begin
         coefficient::Float64 = 0 <= observed <= n ?
@@ -1682,7 +1682,7 @@ import LogExpFunctions
         else
             -Inf
         end
-        probability::Float64 = if 0 <= observed <= n && precision > 0
+        @recipe probability::Float64 = if 0 <= observed <= n && precision > 0
             linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
             if min(linked_a, linked_b) < _MIN_NORMAL_SHAPE
                 if n == 0
@@ -1828,7 +1828,7 @@ using SpecialFunctions: gamma_inc
 
 @kernel zero_inflated_poisson(rate::Float64, zi::Float64) = begin
     log_rate::Float64 = log(rate)
-    rate::Float64 = exp(log_rate)
+    @recipe rate::Float64 = exp(log_rate)
 
     logpdf(observed::Int)::Float64 = begin
         valid::Bool = (observed >= 0) & (rate >= 0) & (zi >= 0) & (zi <= 1)
@@ -1844,7 +1844,7 @@ using SpecialFunctions: gamma_inc
                         logaddexp(log(zi), log1p(-zi) - rate))) :
                 log1p(-zi) + y * log_rate - rate - loggamma(y + 1.0)) :
             -Inf
-        lp::Float64 = valid ?
+        @recipe lp::Float64 = valid ?
             (observed == 0 ?
                 (rate <= 700 ? log1p(zi * expm1(rate)) - rate :
                     (zi >= 0.5 ? log(zi + (1 - zi) * exp(-rate)) :
@@ -1882,7 +1882,7 @@ import LogExpFunctions
 
 @kernel zero_inflated_binomial(n::Int, p::Float64, zi::Float64) = begin
     logit::Float64 = log(p) - log1p(-p)
-    p::Float64 = LogExpFunctions.logistic(logit)
+    @recipe p::Float64 = LogExpFunctions.logistic(logit)
     logp::Float64 = -log1pexp(-logit)
     log1mp::Float64 = -log1pexp(logit)
 
@@ -1915,7 +1915,7 @@ import LogExpFunctions
                             (l1pe = log1pexp(logit);
                              -observed * (l1pe - logit) - (n - observed) * l1pe))) :
                 -Inf
-        lp::Float64 =
+        @recipe lp::Float64 =
             ((observed >= 0) & (observed <= n) & (zi >= 0) & (zi <= 1) &
                 (p >= 0) & (p <= 1)) ?
                 (observed == 0 ?
@@ -1952,7 +1952,7 @@ import LogExpFunctions
                             (l1pe = log1pexp(logit);
                              -observed * (l1pe - logit) - (n - observed) * l1pe)))) :
                 -Inf
-        lp::Float64 =
+        @recipe lp::Float64 =
             ((observed >= 0) & (observed <= n) & (zi >= 0) & (zi <= 1) &
                 (p >= 0) & (p <= 1)) ?
                 (observed == 0 ?
@@ -1990,7 +1990,7 @@ import LogExpFunctions
 
 @kernel zero_inflated_binomial_logit_zi(n::Int, p::Float64, zi_logit::Float64) = begin
     logit::Float64 = ((p >= 0) & (p <= 1)) ? log(p) - log1p(-p) : NaN
-    p::Float64 = LogExpFunctions.logistic(logit)
+    @recipe p::Float64 = LogExpFunctions.logistic(logit)
     logzi::Float64 = -log1pexp(-zi_logit)
     log1mzi::Float64 = -log1pexp(zi_logit)
 

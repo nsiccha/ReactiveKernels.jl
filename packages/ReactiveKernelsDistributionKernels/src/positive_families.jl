@@ -166,7 +166,7 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
     # density below by cost. With the logarithm's own inverse at the cost of
     # an ordinary recipe the two densities cost the same from `log_mu`, and
     # which one a program took depended on how many recipes each route counts.
-    mu::Float64 = _exp_link(log_mu)
+    @recipe mu::Float64 = _exp_link(log_mu)
     log_normalizer::Float64 = 0.5 * (log(lambda) - log(2pi))
     logpdf(x::Float64)::Float64 = begin
         # Each coordinate has its density, as the Gamma law's have. A supplied
@@ -174,7 +174,7 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
         # expression in the observation, whose shared factor and logarithm
         # leave a plate's sum.
         lp::Float64 = _inverse_gaussian_linked_logpdf(x, log_mu, lambda, log_normalizer)
-        lp::Float64 = x > 0 ? (x == Inf ? -Inf :
+        @recipe lp::Float64 = x > 0 ? (x == Inf ? -Inf :
             log_normalizer - 1.5log(x) - 0.5lambda * ((x / mu - 1) / sqrt(x))^2) : -Inf
         lp
     end

@@ -69,12 +69,12 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
     # Only σ has a support transform: Stan's `real<lower=0> sigma` exp/log
     # constrain θ = exp(u), Jacobian log|dσ/du| = u.
     log_sigma::Float64 = u_sigma
-    log_sigma::Float64 = log(sigma)
     sigma::Float64 = exp(log_sigma)
+    @recipe log_sigma::Float64 = log(sigma)
     log_jacobian::Float64 = u_sigma
 
     parameters = (; beta1, beta2, sigma)
-    (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), u_sigma)
+    @recipe (parameters, log_jacobian::Float64) = ((; beta1, beta2, sigma), u_sigma)
 
     # Transformed parameter: the log-scale linear predictor over the canopy
     # volume, μ = β₁ + β₂·log(diam1·diam2·canopy_height). The log-volume predictor

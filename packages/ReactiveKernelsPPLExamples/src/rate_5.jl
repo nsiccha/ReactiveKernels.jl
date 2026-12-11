@@ -21,7 +21,7 @@ using LogExpFunctions: logistic, log1pexp
     theta::Float64 = logistic(u)
     log_jacobian::Float64 = -log1pexp(-u) - log1pexp(u)
     parameters = (; theta)
-    theta::Float64 = parameters.theta
+    @recipe theta::Float64 = parameters.theta
     prior::Float64 = beta(1.0, 1.0).logpdf(theta)
     likelihood::Float64 = binomial(n1, theta).logpdf(k1) + binomial(n2, theta).logpdf(k2)
     posterior::Float64 = prior + likelihood + log_jacobian

@@ -50,7 +50,7 @@ using LogExpFunctions: logistic
     log_jacobian::Float64 = u_tau
 
     parameters = (; alpha0, alpha1, alpha12, alpha2, tau, b)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; alpha0, alpha1, alpha12, alpha2, tau, b), u_tau)
 
     # Transformed parameter: sigma = 1 / sqrt(tau) (a deterministic function of a

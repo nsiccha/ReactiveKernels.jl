@@ -35,7 +35,7 @@ end
 # The child's typed result joins a value that already has a producer.
 @kernel alternative(a::Float64) = begin
     y = a + 1
-    y = shift(a)
+    @recipe y = shift(a)
     return y
 end
 end

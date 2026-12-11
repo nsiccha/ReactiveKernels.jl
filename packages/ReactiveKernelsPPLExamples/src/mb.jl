@@ -76,7 +76,7 @@ using LogExpFunctions: logistic, log1pexp, logaddexp
     log_jacobian::Float64 = jac_omega + jac_p + jac_c
 
     parameters = (; omega, p, c)
-    (parameters, log_jacobian::Float64) = ((; omega, p, c), jac_omega + jac_p + jac_c)
+    @recipe (parameters, log_jacobian::Float64) = ((; omega, p, c), jac_omega + jac_p + jac_c)
 
     # Flat (implicit uniform) prior over the bounded box → 0.
     log_prior::Float64 = 0.0

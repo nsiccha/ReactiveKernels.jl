@@ -54,7 +54,7 @@ using LogExpFunctions: logistic, log1pexp
     log_jacobian::Float64 = jac_sigma + jac_rho
 
     parameters = (; beta0, sigma, rho, theta, phi)
-    (parameters, log_jacobian::Float64) =
+    @recipe (parameters, log_jacobian::Float64) =
         ((; beta0, sigma, rho, theta, phi), u_sigma - log1pexp(-u_rho) - log1pexp(u_rho))
 
     # Transformed data: log_E = log(E) (bound → folds by partial evaluation).

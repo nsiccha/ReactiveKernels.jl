@@ -65,12 +65,12 @@ using LogExpFunctions: logistic, log1pexp
 
     # sigma_y = exp(log_sigma_y); log|dsigma_y/dlog_sigma_y| = log_sigma_y.
     # Bidirectional edges so either sigma_y or log_sigma_y may be authoritative.
-    log_sigma_y::Float64 = log(sigma_y)
     sigma_y::Float64 = exp(log_sigma_y)
+    @recipe log_sigma_y::Float64 = log(sigma_y)
     log_jacobian::Float64 = log_sigma_y
 
     parameters = (; alpha, beta, sigma_y)
-    (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma_y), log_sigma_y)
+    @recipe (parameters, log_jacobian::Float64) = ((; alpha, beta, sigma_y), log_sigma_y)
 
     # Fixed priors (all proper): beta ~ Normal(0, 10) and sigma_y ~ Normal(0, 1)
     # (half-normal = plain normal_lpdf; the lower=0 constraint carries the half,
