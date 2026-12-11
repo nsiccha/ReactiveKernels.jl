@@ -952,11 +952,11 @@ end
 function ReactiveKernels._prepare_native_forward_batch_ad(
         kernel::ReactiveKernels.PreparedKernel, resolver,
         backend::_AutomaticModeEnzyme, args::Tuple, kwargs::NamedTuple, active;
-        retain::Tuple = (), warm::Bool = false)
+        retain::Tuple = (), warm::Bool = false, progress = nothing)
     isempty(retain) || throw(ArgumentError(
         "native forward batching does not retain further WANT values"))
     reverse = ReactiveKernels._prepare_ad(kernel, resolver, backend,
-        args, kwargs, active; warm = false)
+        args, kwargs, active; warm = false, progress)
     point, contexts = ReactiveKernels._ad_prepared_arguments(
         reverse, args, kwargs)
     point isa Vector{Float64} || throw(ArgumentError(
@@ -982,9 +982,9 @@ function ReactiveKernels._prepare_native_forward_batch_ad(
         kernel::ReactiveKernels.PreparedKernel, resolver,
         backend::ReactiveKernels.DifferentiationInterface.AutoEnzyme{<:Enzyme.ReverseMode},
         args::Tuple, kwargs::NamedTuple, active;
-        retain::Tuple = (), warm::Bool = false)
+        retain::Tuple = (), warm::Bool = false, progress = nothing)
     ReactiveKernels._prepare_ad(kernel, resolver, backend, args, kwargs, active;
-        retain, warm)
+        retain, warm, progress)
 end
 
 function _forward_batch_value_gradient!(prepared::_NativeForwardBatchAD{K},

@@ -28,6 +28,7 @@ import EnzymeCore
 import Preferences
 import Profile
 import SHA
+import Treebars
 import DiffRules
 import SLEEFPirates
 import InteractiveUtils
