@@ -1008,3 +1008,75 @@ end
     @test square.graph.preparations !== old
     @test length(square.graph.preparations.cache.kernels) == 1
 end
+
+module BindingOrderFixture
+using ReactiveKernels
+@kernel score(x, offsets, y, weights) = begin
+    baseline = sum(offsets) - 3sum(weights)
+    result = x * baseline + y
+    return result
+end
+@kernel aliased(raw, scale, shift) = begin
+    left = copy(raw)
+    right = left
+    total = scale * sum(right) + shift
+    return total
+end
+end
+
+@testset "the bound port set is independent of pair order" begin
+    spec = BindingOrderFixture.score
+    for cache in (nothing, PreparationCache())
+        bind(data) = cache === nothing ? prepare(spec; bound = data) :
+                                         prepare!(cache, spec; bound = data)
+        k1 = bind((weights = [2.0], offsets = 1:4))
+        offsets = view([0, 3, 0, 5], 2:2:4)
+        k2 = bind((; offsets, weights = zeros(Int, 2, 0)))
+        @test Tuple(v.name for v in inputs(k2)) == (:x, :y)
+        @test k2(2, 5) == 21
+        @test k1(2, 5) == 13
+        @test k2.ast === k1.ast
+        kept = cache === nothing ? ReactiveKernels._graph_preparations(spec.graph) : cache
+        @test length(kept) == 1
+        @test offsets == [3, 5]
+    end
+
+    # Graph bindings can repeat a port. Keep the caller's pairs in place
+    # and check even duplicates that disappear from the cache key.
+    cache = PreparationCache()
+    have = (spec[:x], spec[:offsets], spec[:y], spec[:weights])
+    bindpairs(bound) = prepare!(cache, spec.graph; have, want = (spec[:result],), bound)
+    pairs = [spec[:weights] => [2], spec[:offsets] => [10], spec[:weights] => [2]]
+    saved = deepcopy(pairs)
+    @test bindpairs(pairs)(2, 5) == 13
+    @test pairs == saved
+    @test bindpairs(reverse(pairs[1:2]))(2, 5) == 13
+    @test length(cache) == 1
+    @test_throws ArgumentError bindpairs([pairs[1:2]; spec[:weights] => [3]])
+end
+
+@testset "direct calls distinguish repeated inputs from distinct aliases" begin
+    spec = BindingOrderFixture.aliased
+    repeated = extract(spec; have = (:left, :left, :scale, :shift))
+    aliases = extract(spec; have = (:left, :right, :scale, :shift))
+    x = [2, 3]
+    @test repeated(x, 2, 1) == 11
+    @test aliases(x, copy(x), 2, 1) == prepare(aliases)(x, x, 2, 1) == 11
+    @test_throws ArgumentError aliases(x, [3, 2], 2, 1)
+    @test repeated(x, 2, 1) == 11
+
+    cache = PreparationCache()
+    k1 = prepare!(cache, aliases; bound = (shift = 1, right = x))
+    k2 = prepare!(cache, aliases; bound = (right = [3], shift = 7))
+    @test k1(x, 2) == 11
+    @test k2([3], 2) == 13
+    @test_throws ArgumentError k2(x, 2)
+    @test length(cache) == 1
+    other = prepare!(cache, aliases; bound = (shift = 1, left = x))
+    @test first(inputs(other)).name === :right
+    @test length(cache) == 2
+    both = prepare!(cache, aliases; bound = (shift = 1, left = x, right = copy(x)))
+    @test both(2) == 11
+    @test_throws ArgumentError prepare!(cache, aliases; bound = (right = [3], shift = 7, left = x))
+    @test length(cache) == 3
+end

@@ -6643,7 +6643,7 @@ Base.@nospecializeinfer function _kernel_direct_kernel(@nospecialize(spec::Kerne
     cache = _graph_preparations(g)
     # The key `_prepare_unbound!` computes, read from the port table without
     # building the boundary's values: those were most of a hit's cost.
-    have_sig = _kernel_port_sig(spec, getfield(spec, :have_names))
+    have_sig = _kernel_port_sig(spec, getfield(spec, :have_names); have = true)
     want_sig = _kernel_port_sig(spec, getfield(spec, :want_names))
     kernel = if have_sig === nothing || want_sig === nothing
         nothing
@@ -6658,17 +6658,23 @@ Base.@nospecializeinfer function _kernel_direct_kernel(@nospecialize(spec::Kerne
     kernel
 end
 
-# `_sig` of the named ports, or `nothing` when one is missing (the full path
-# then raises the error naming it).
+# Read the canonical signature without constructing the boundary. When a
+# HAVE repeats a class through an alias, only the full lookup (_have_sig)
+# distinguishes repeated names from distinct positional slots.
 Base.@nospecializeinfer function _kernel_port_sig(@nospecialize(spec::KernelSpec),
-                                                  names::Vector{Symbol})
+                                                  names::Vector{Symbol}; have = false)
     g, ports = getfield(spec, :graph), getfield(spec, :ports)
     ids = ValueId[]
+    aliased = false
     for name in names
         port = get(ports, name, nothing)
         port === nothing && return nothing
-        push!(ids, canon_id(g, (port::Value).id))
+        id = (port::Value).id
+        cid = canon_id(g, id)
+        aliased |= id != cid
+        push!(ids, cid)
     end
+    have && aliased && !allunique(ids) && return nothing
     ids
 end
 
