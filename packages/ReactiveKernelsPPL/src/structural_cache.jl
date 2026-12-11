@@ -32,8 +32,9 @@ end
 # A captured model owns its most recent reusable build. The structural cache of
 # each lowering of the model holds the owner too (`lower_rkppl`), so a plan
 # rebuilds from it while the plan lives, also once the caller has dropped the
-# model (`from_wren`'s translation, `model(; x) | (; y)`). The owner holds no
-# model, and it outlives the model's last plan by one table lookup at most.
+# model (`model(; x) | (; y)`). The owner holds no model, and it outlives the
+# model's last plan by one table lookup at most, unless models made afresh
+# share it (`_shared_owner`): then it lives while their anchor does.
 mutable struct _ModelBuilds
     const lock::ReentrantLock
     entry::Union{Nothing,_ModelBuildEntry}
@@ -60,39 +61,76 @@ _StructuralCache() = _StructuralCache(ReentrantLock(), IdDict{Any,Any}(),
 # cache starts over, so it never grows without bound.
 const _STRUCTURAL_CACHE_LIMIT = 4096
 
-# An identity-keyed weak table: `objectid(table) => [(weak table, cache)]`.
-# (`WeakKeyDict` compares keys with `isequal`, which would share one cache
-# between equal tables of unrelated lowerings.) As in `WeakKeyDict`, a table's
-# finalizer marks the table dirty, and the next lookup drops the caches of
-# every collected table, with the model builds they hold.
-const _STRUCTURAL_CACHES = Dict{UInt,Vector{Tuple{WeakRef,_StructuralCache}}}()
-const _STRUCTURAL_CACHES_LOCK = ReentrantLock()
-const _STRUCTURAL_CACHES_DIRTY = Threads.Atomic{Bool}(false)
-_structural_anchor_collected(_) = (_STRUCTURAL_CACHES_DIRTY[] = true; nothing)
+# An identity-keyed weak table: `objectid(anchor) => [(weak anchor, value)]`.
+# (`WeakKeyDict` compares keys with `isequal`, which would share one value
+# between equal anchors of unrelated owners.) As in `WeakKeyDict`, an anchor's
+# finalizer marks the table dirty, and the next lookup drops the values of
+# every collected anchor. Call `_weak_lookup` and `_weak_insert!` under the
+# table's lock.
+struct _WeakIdentityTable{V}
+    entries::Dict{UInt,Vector{Tuple{WeakRef,V}}}
+    lock::ReentrantLock
+    dirty::Threads.Atomic{Bool}
+end
+_WeakIdentityTable{V}() where {V} = _WeakIdentityTable{V}(
+    Dict{UInt,Vector{Tuple{WeakRef,V}}}(), ReentrantLock(), Threads.Atomic{Bool}(false))
+
+function _weak_lookup(table::_WeakIdentityTable, anchor)
+    if Threads.atomic_xchg!(table.dirty, false)
+        filter!(table.entries) do (_, bucket)
+            filter!(e -> e[1].value !== nothing, bucket)
+            !isempty(bucket)
+        end
+    end
+    for (ref, value) in get(table.entries, objectid(anchor), ())
+        ref.value === anchor && return value
+    end
+    return nothing
+end
+
+function _weak_insert!(table::_WeakIdentityTable{V}, anchor, value::V) where {V}
+    push!(get!(Vector{Tuple{WeakRef,V}}, table.entries, objectid(anchor)),
+        (WeakRef(anchor), value))
+    finalizer(_WeakAnchorCollected(table.dirty), anchor)
+    return value
+end
+
+struct _WeakAnchorCollected
+    dirty::Threads.Atomic{Bool}
+end
+(c::_WeakAnchorCollected)(_) = (c.dirty[] = true; nothing)
+
+# Each lowering's structural cache, while its `assignments` table lives.
+const _STRUCTURAL_CACHES = _WeakIdentityTable{_StructuralCache}()
 
 function _structural_cache(plan::StructuralPlan)
     anchor = plan.assignments
-    id = objectid(anchor)
-    lock(_STRUCTURAL_CACHES_LOCK) do
-        if Threads.atomic_xchg!(_STRUCTURAL_CACHES_DIRTY, false)
-            filter!(_STRUCTURAL_CACHES) do (_, bucket)
-                filter!(e -> e[1].value !== nothing, bucket)
-                !isempty(bucket)
-            end
-        end
-        for (ref, cache) in get(_STRUCTURAL_CACHES, id, ())
-            ref.value === anchor && return cache
-        end
+    lock(_STRUCTURAL_CACHES.lock) do
+        cache = _weak_lookup(_STRUCTURAL_CACHES, anchor)
+        cache === nothing || return cache
         # A build of a plan no binding registered (a copy, a plan made directly)
         # keeps its analyses for that build only (`_with_build_structural_cache`).
         scratch = get(task_local_storage(), _BUILD_STRUCTURAL_CACHES, nothing)
         scratch === nothing ||
             return get!(_StructuralCache, scratch::IdDict{Any,_StructuralCache}, anchor)
-        bucket = get!(Vector{Tuple{WeakRef,_StructuralCache}}, _STRUCTURAL_CACHES, id)
-        cache = _StructuralCache()
-        push!(bucket, (WeakRef(anchor), cache))
-        finalizer(_structural_anchor_collected, anchor)
-        return cache
+        return _weak_insert!(_STRUCTURAL_CACHES, anchor, _StructuralCache())
+    end
+end
+
+# Models made afresh for one object of the caller's can share one owner, so a
+# model made again reuses the preparation an earlier one made, for as long as
+# that object lives. `from_wren` shares one owner among the translations of a
+# `@wren` definition (decision `1pt6ie5`), one per `key`. The owner's own check
+# (`_model_build_spec`) still builds afresh for a model that generates another
+# program.
+const _SHARED_OWNERS = _WeakIdentityTable{Dict{Any,_ModelBuilds}}()
+
+function _shared_owner(anchor, key)
+    lock(_SHARED_OWNERS.lock) do
+        owners = _weak_lookup(_SHARED_OWNERS, anchor)
+        owners === nothing &&
+            (owners = _weak_insert!(_SHARED_OWNERS, anchor, Dict{Any,_ModelBuilds}()))
+        get!(_ModelBuilds, owners, key)
     end
 end
 

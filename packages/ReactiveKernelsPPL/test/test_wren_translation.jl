@@ -297,6 +297,44 @@ end
     @test agrees(rkppl_logjoint(from_wren(model), (; x = 0.4)), wren_logjoint(model, (; x = 0.4)))
 end
 
+# Translating a model again builds on the preparation an earlier translation of
+# its `@wren` definition made, as an `@rkppl` model's bindings do: one owner
+# per loop spelling and set of conditioned names (`_shared_owner`, decision
+# `1pt6ie5`). Each translation still evaluates its own data.
+@testset "translations of one definition share their preparation" begin
+    # A translation that observes nothing is the binding (`RKPPLBoundModel`).
+    owner(x) = x isa ReactiveKernelsPPL.RKPPLBoundModel ? x.model.builds :
+        ReactiveKernelsPPL._structural_cache(x).model_builds
+    model = radon(4, COUNTY, FLOOR, LOG_RADON)
+    first_plan, again = from_wren(model), from_wren(model)
+    shared = owner(first_plan)
+    @test shared isa ReactiveKernelsPPL._ModelBuilds
+    @test owner(again) === shared
+    reference = wren_logjoint(model, RADON_POINT)
+    @test agrees(rkppl_logjoint(first_plan, RADON_POINT), reference)
+    entry = shared.entry
+    @test entry !== nothing
+    @test agrees(rkppl_logjoint(again, RADON_POINT), reference)
+    @test shared.entry === entry   # the second build replayed the first
+    # Other data of the same definition: the same owner, its own density.
+    other = radon(4, COUNTY, FLOOR, LOG_RADON .+ 0.5)
+    @test owner(from_wren(other)) === shared
+    @test agrees(rkppl_logjoint(from_wren(other), RADON_POINT),
+        wren_logjoint(other, RADON_POINT))
+    @test shared.entry === entry
+    # Another loop spelling and another set of observations: other owners.
+    @test owner(from_wren(model; loops = :plate)) !== shared
+    prior, observed = draws(3), draws(3) | (; y = [0.3, -0.2, 1.1])
+    @test owner(from_wren(prior)) !== owner(from_wren(observed))
+    @test owner(from_wren(draws(5))) === owner(from_wren(prior))
+    @test agrees(rkppl_logjoint(from_wren(observed), (; x = 0.4)),
+        wren_logjoint(observed, (; x = 0.4)))
+    five = (; x = 0.4, y = [0.3, -0.2, 1.1, 0.0, 2.0])
+    @test agrees(rkppl_logjoint(from_wren(draws(3)), (; x = 0.4, y = five.y[1:3])),
+        wren_logjoint(draws(3), (; x = 0.4, y = five.y[1:3])))
+    @test agrees(rkppl_logjoint(from_wren(draws(5)), five), wren_logjoint(draws(5), five))
+end
+
 # A loop with a cell local stays a loop.
 @wren function cell_local(x, y)
     a ~ WD.Normal(0.0, 1.0)

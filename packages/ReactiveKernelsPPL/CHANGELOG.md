@@ -16,6 +16,26 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.400
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+Translating a Wren model again reuses the preparation an earlier translation
+made. The translations of one `@wren` definition with the same `loops` and the
+same conditioned names share one owner, as the bindings of one `@rkppl` model
+do without a `KernelBuildCache`: a fresh [`from_wren`](@ref) of a model, or of
+another model of the definition with other data values or row counts, builds
+on the last build and shares its sampler and workflow-query preparation. A
+translation whose program or parameter count differs builds afresh. The owner
+lives as long as the definition.
+
+Preparing a query or sampler on a build no longer generates the build's
+program again to check it: the build records that its own binding generated
+it. The check for a possible `NumericalFailure` reads each compiled body, and
+each function the build defined for the model, once per world instead of on
+every preparation; an answer that read a mutable value is read again.
+
 ## 0.1.399
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels

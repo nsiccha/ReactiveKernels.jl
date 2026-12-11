@@ -579,7 +579,16 @@ function from_wren(model::WrenCore.Model; kwargs...)
     inputs = (; (k => v for (k, v) in pairs(t.values)
         if k in mentioned && !haskey(t.parameters, k) && k ∉ t.observed)...)
     observations = (; (k => t.values[k] for k in t.observed)...)
-    binding = RKPPLModel(block, t.mod)(; inputs...)
+    # The translations of one `@wren` definition share one owner per loop
+    # spelling and set of conditioned names, so a fresh translation reuses the
+    # preparation an earlier one made, also for other data (`_shared_owner`).
+    # Every model of the definition, conditioned or not, carries the
+    # definition's statement vector: an `@rkppl` model, too, keeps one owner
+    # for all its bindings. The owner builds afresh for a model that generates
+    # another program (`_model_build_spec`).
+    owner = ReactiveKernelsPPL._shared_owner(model.stmts,
+        (t.loops, Tuple(sort!(collect(keys(model.conditioned))))))
+    binding = ReactiveKernelsPPL._model_with_owner(block, t.mod, owner)(; inputs...)
     bound = isempty(observations) ? binding : binding | observations
     isempty(terms) && return bound
     # `@addloglikelihood` adds to Wren's likelihood. A term reading a
