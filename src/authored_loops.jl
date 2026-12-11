@@ -401,7 +401,9 @@ end
 
 Loop syntax for an authored scan inside a `@kernel` body. Every array the loop
 writes at `t` is carried: it is seeded at `1..m` before the loop (the same depth
-for every carried array), each step writes it once, and the step reads earlier
+for every carried array). Seed statements may interleave arrays and read any
+seed filled above them by literal index, including another array's same index.
+Each step writes every carried array once, and the step reads earlier
 values through literal lags `a[t - k]` (`1 ≤ k ≤ m`), the current value `a[t]`
 after its write, and any earlier entry whose index provably lies in
 `1:(t - 1)`: `a[s]` or `a[t - s]` under a generator `for s in 1:(t - 1)`, or a
@@ -442,6 +444,7 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
 
     # Seeds `a[k] = expr` at literal 1..m, the same depth for every array.
     seeds = Dict{Symbol,Dict{Int,Any}}()
+    seed_order = Tuple{Symbol,Int}[]
     carried = Symbol[]
     for st in items[1:(end - 1)]
         target = _kernel_scan_seed(st)
@@ -451,6 +454,7 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
         _symbol_haskey(seeds, name) || (seeds[name] = Dict{Int,Any}(); push!(carried, name))
         haskey(seeds[name::Symbol], k) && throw(ArgumentError("`@scan` seeds `$name[$k]` twice"))
         seeds[name::Symbol][k] = rhs
+        push!(seed_order, (name, k))
     end
     isempty(carried) && throw(ArgumentError(
         "`@scan` needs at least one seeded array `a[1] = …` before its loop"))
@@ -472,15 +476,18 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
         name
     end
 
-    # Seed values are named once; a seed may read earlier seeds of any array.
+    # Name every seed first to recognize forward reads, then emit the fills in
+    # authored order. Array/index order alone does not establish availability.
     seed_names = Dict{Tuple{Symbol,Int},Symbol}()
     for name in carried, k in 1:depth
         seed_names[(name, k)] = _kernel_gensym(Symbol(name, :_seed, k))
     end
     result = Any[]
-    for name in carried, k in 1:depth
-        rhs = _kernel_scan_seed_reads(seeds[name][k], seed_names, k)
+    filled = Set{Tuple{Symbol,Int}}()
+    for (name, k) in seed_order
+        rhs = _kernel_scan_seed_reads(seeds[name][k], seed_names, filled, (name, k))
         push!(result, Expr(:(=), seed_names[(name, k)], rhs))
+        push!(filled, (name, k))
     end
 
     statements = body isa Expr && body.head === :block ? body.args : Any[body]
@@ -571,19 +578,20 @@ function _kernel_scan_seed(st)
     (lhs.args[1], lhs.args[2], rhs)
 end
 
-# A seed reads earlier seeds by literal index.
-function _kernel_scan_seed_reads(ex, seed_names, k)
+# A seed reads already-filled seeds by literal index, across all carried arrays.
+function _kernel_scan_seed_reads(ex, seed_names, filled, target)
     ex isa Expr || return ex
     ex.head === :quote && return ex
     if ex.head === :ref && length(ex.args) == 2 && ex.args[1] isa Symbol && ex.args[2] isa Int
         key = (ex.args[1]::Symbol, ex.args[2]::Int)
         if haskey(seed_names, key)
-            key[2] < k || throw(ArgumentError(
-                "`@scan`'s seed $k reads `$(ex.args[1])[$(ex.args[2])]`, which is not an earlier seed"))
+            key in filled || throw(ArgumentError(
+                "`@scan`'s seed `$(target[1])[$(target[2])]` reads " *
+                "`$(key[1])[$(key[2])]` before that seed is filled"))
             return seed_names[key]
         end
     end
-    Expr(ex.head, (_kernel_scan_seed_reads(arg, seed_names, k) for arg in ex.args)...)
+    Expr(ex.head, (_kernel_scan_seed_reads(arg, seed_names, filled, target) for arg in ex.args)...)
 end
 
 function _kernel_scan_write(st, index)
