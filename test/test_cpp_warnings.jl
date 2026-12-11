@@ -14,7 +14,11 @@ module CppWarningTests
 #   -Wunused-const-variable, also when only `fft` is called;
 # - a loop, generator or comprehension element that the Julia code never
 #   reads, as in `for _ in 1:n`, is [[maybe_unused]]: -Wunused-variable
-#   reports it otherwise.
+#   reports it otherwise;
+# - a body-level `c && return v` or `c || return v` that more of the body
+#   follows continues as `if c; return v; end` does: the short-circuit's
+#   own value, `false` or `true`, is not left as a statement, which
+#   -Wunused-value reports (snag `cpp-source-short-3c8a3c38`).
 
 using ReactiveKernels, Test
 using ReactiveKernels: cpp_source
@@ -86,9 +90,41 @@ end
     y = [1.0 for j in 1:n]
 end
 
+# Body-level early returns that more of the body follows.
+@traceable function and_return(x)
+    x > 1.0 && return 2.0
+    return 3.0 * x
+end
+@traceable function if_return(x)
+    if x > 1.0
+        return 2.0
+    end
+    return 3.0 * x
+end
+@traceable function or_return(x)
+    x > 1.0 || return 2.0
+    return 3.0 * x
+end
+@traceable function nested_returns(x)
+    if x < 0.0
+        x < -1.0 && return x * x
+        x > -0.5 || return -x
+    end
+    return 3.0 * x
+end
+@kernel and_early(x::Float64) = begin y = and_return(x) end
+@kernel if_early(x::Float64) = begin y = if_return(x) end
+@kernel or_early(x::Float64) = begin y = or_return(x) end
+@kernel nested_early(x::Float64) = begin y = nested_returns(x) end
+# RK's own `_logrising_large` returns early twice this way.
+@kernel rising(a::Float64, m::Float64) = begin
+    y = first(ReactiveKernels._logrising_large(a, m, false))
+end
+
 const CONDITIONED = ((equal_branch, :y), (equal_while, :steps))
 const UNREAD = ((unread_loop, :y, 2), (unread_generator, :y, 2), (unread_comprehension, :y, 1))
 const TRANSFORMS = ((real_transforms, :y), (complex_transform, :y))
+const EARLY = ((and_early, :y), (or_early, :y), (nested_early, :y), (rising, :y))
 
 # Each distinct C++ compiler of the host among these names.
 function compilers()
@@ -132,6 +168,30 @@ end
         end
     end
 
+    @testset "a short-circuit early return leaves no unused value" begin
+        dead(line) = occursin(r"^\s*(true|false);$", line)
+        for runtime in (:exceptions, :portable), (spec, want) in EARLY
+            @test !any(dead, eachline(IOBuffer(cpp_source(spec; want, runtime))))
+        end
+        # The side where the return does not run continues from `nothing`,
+        # as the missing arm of an `if` does.
+        body(ex) = Base.remove_linenums!(TraceableSource((:x,), ex, @__MODULE__).body)
+        @test body(:(begin x > 1.0 && return 2.0; 3.0 * x end)) == Expr(:block,
+              Expr(:if, :(x > 1.0), Expr(:block, 2.0), Expr(:block, nothing, :(3.0 * x))))
+        @test body(:(begin x > 1.0 || return 2.0; 3.0 * x end)) == Expr(:block,
+              Expr(:if, :(x > 1.0), Expr(:block, nothing, :(3.0 * x)), Expr(:block, 2.0)))
+        # With nothing after it, the short-circuit's value is the result.
+        @test body(:(x > 1.0 && return 2.0)) ==
+              Expr(:if, :(x > 1.0), Expr(:block, 2.0), Expr(:block, false))
+        @test body(:(x > 1.0 || return 2.0)) ==
+              Expr(:if, :(x > 1.0), Expr(:block, true), Expr(:block, 2.0))
+        for x in (-2.0, -0.75, -0.25, 0.5, 1.5)
+            @test prepare(and_early)(x) == prepare(if_early)(x) == and_return(x)
+            @test prepare(or_early)(x) == or_return(x)
+            @test prepare(nested_early)(x) == nested_returns(x)
+        end
+    end
+
     @testset "the real transforms read FORWARD and BACKWARD" begin
         for runtime in (:exceptions, :portable)
             source = cpp_source(real_transforms; want = :y, runtime)
@@ -152,7 +212,8 @@ end
             # alone calls neither real transform.
             units = ("conditions" => CONDITIONED, "real_transforms" => TRANSFORMS[1:1],
                      "complex_transform" => TRANSFORMS[2:2],
-                     "unread_elements" => [(spec, want) for (spec, want, _) in UNREAD])
+                     "unread_elements" => [(spec, want) for (spec, want, _) in UNREAD],
+                     "early_returns" => EARLY)
             for (unit, entries) in units
                 file = joinpath(dir, "$(unit)_$runtime.cpp")
                 write(file, join((cpp_source(spec; want, name = Symbol(unit, :_, k), runtime)
