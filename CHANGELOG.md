@@ -21,7 +21,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.668
+## 0.1.669
 
 - `prepare_nonallocating`: a running sum or product along a literal axis
   (`cumsum`/`cumprod(A; dims)`) of a float matrix computes a dotted or
@@ -33,6 +33,21 @@ are recorded in the git history only.
   is read, with the `BoundsError` of `x[I]`. Values are unchanged. A gradient
   adds the adjoints of gathered entries in another order, so it agrees with
   the unfused one to rounding.
+
+## 0.1.668
+
+- `cpp_source` no longer emits a `false;` or `true;` statement for a
+  body-level early return written `c && return v` or `c || return v` that
+  more of the body follows. GCC and Clang report such a statement under
+  `-Wunused-value`, Clang even without `-Wall`. The short-circuit's own
+  value is discarded there, so the side where the return does not run now
+  continues as the missing arm of `if c; return v; end` does. This applies
+  to `@traceable` methods, `TraceableSource` bodies and RK's own recorded
+  helpers: a C++ export reaching the large-shape branch of the rising
+  factorial behind `loggamma(a + m) - loggamma(a)`, such as a Poisson or
+  negative binomial response, drew two such warnings. Where nothing
+  follows, the short-circuit's value is still the result. `jax_source` and
+  `js_source` output is unchanged.
 
 ## 0.1.667
 
