@@ -389,6 +389,7 @@ const _MATRIX_CORE_TESTS = (
     "test_js_tuples_matrices.jl",
     "test_js_bool_arithmetic.jl",
     "test_js_bool_products.jl",
+    "test_js_unary_operators.jl",
     "test_js_prepared.jl",
     "test_js_nested_vectors.jl",
     "test_js_vector_copy.jl",

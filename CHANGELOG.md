@@ -16,6 +16,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- JavaScript export translates Julia's one-operand `*` of an `Int64` or
+  `Float64` and one-operand `&`, `|` and `xor` of an `Int64` as the operand
+  itself, as Julia defines them. They were refused before. `Bool` operands
+  already followed Julia's methods: `+(::Bool)` and `-(::Bool)` are `Int64`.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
