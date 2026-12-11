@@ -1,4 +1,4 @@
-reactivekernels_version = "0.1.668"
+reactivekernels_version = "0.1.669"
 julia_version = "1.10.14"
 page = "bound-regression"
 source_sha256 = "e1f23c10b6d1921a434fb84317e374701cc2e1101ecb548a831ca9d3a90ae277"
