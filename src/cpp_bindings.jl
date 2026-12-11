@@ -1413,8 +1413,11 @@ calls the entry, copies the result out and frees what it allocated.
 `Float64` and `Float32` values are numbers, `Int64` and `UInt64` values
 BigInts (safe integer numbers are accepted), `Int32` and `UInt32` values
 integer numbers and `Bool` values booleans (zero and one are accepted). A vector input is an array or a
-typed array; a typed array that can only hold values the input accepts is copied in one step, anything
-else element by element. A vector result is a `Float64Array`, `Float32Array`,
+typed array. A typed array that can only hold values the input accepts is copied in one step: one of
+the input's own type (`Float64Array` for `Float64`, `BigInt64Array` for `Int64`, and so on), any typed
+array of numbers for `Float64` and `Float32`, or a narrower integer typed array for `Int32` and
+`UInt32`. Arrays, `Bool` inputs and other typed arrays are checked element by element, so a large
+input, such as a result passed back, is cheapest as a typed array. A vector result is a `Float64Array`, `Float32Array`,
 `BigInt64Array`, `BigUint64Array`, `Int32Array` or `Uint32Array`, or an array
 of booleans. A gradient call returns `{ value, gradient: { <port>: ... } }`. A nonzero status throws
 `RKEntryError`, whose `entry` and `status` name the call. The module also
