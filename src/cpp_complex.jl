@@ -96,6 +96,8 @@ function _cpp_complex_arithmetic(ctx, f, values)
         return _CppValue(code, Bool)
     end
     if length(operands) == 1
+        # Julia's one-operand `+` and `*` return the number unchanged.
+        f in (+, *) && return only(values)
         f === (-) || _cpp_error(ctx, "unary `", f, "` of a complex number is not translated yet")
         return _CppValue("rk_cpp::complex_negate(" * only(operands) * ")", T)
     end
