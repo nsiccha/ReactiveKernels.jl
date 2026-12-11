@@ -4,8 +4,9 @@ This guide continues [JAX source](jax.md): runtime checks on accelerators, chain
 
 ## Accelerator runtime checks
 
-Ordinary runtime checks reduce the active lanes' predicates on the numerical
-device. If a check fails, `jax.debug.callback` reports its error on the host.
+Ordinary runtime checks reduce the active lanes' predicates on the device. A
+failed check reports its error on the host through `jax.debug.callback`, or
+[in-band](jax-runtime-checks.md).
 A module using `checkify` checks accumulated numerical errors on the host
 at the function boundary. Set `JAX_PLATFORMS=cuda,cpu` for CUDA execution
 with host callbacks.
