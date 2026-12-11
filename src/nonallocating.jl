@@ -262,6 +262,45 @@ struct _AccumulateStep{F,D}
 end
 _AccumulateStep(f::F, dims::Int) where {F} = _AccumulateStep{F,dims}(f)
 @inline (op::_AccumulateStep{F,D})(A) where {F,D} = op.f(A; dims = D)
+# A float matrix along either axis runs RK's own loop into a fresh matrix.
+# Base reaches the `dims = 2` pass through a function barrier it documents as
+# not type stable, which native Enzyme reverse dispatches at run time on every
+# gradient: through this call when a step seeds or reseeds its buffer, and
+# through the destination-passing method that fills it otherwise.
+@inline function (op::_AccumulateStep{F,D})(A::Matrix{T}) where
+        {F<:Union{typeof(cumsum),typeof(cumprod)},D,T<:Base.IEEEFloat}
+    D == 1 || D == 2 || return op.f(A; dims = D)
+    _rk_accumulate!(_rk_accumulate_op(op.f), similar(A), A, D)
+end
+
+_rk_accumulate_op(::typeof(cumsum)) = Base.add_sum
+_rk_accumulate_op(::typeof(cumprod)) = Base.mul_prod
+
+# Base's `accumulate!` along axis `d` of a matrix: each line's first entry,
+# then `f` of the previous result and the next entry, in order, so the values
+# are those of `cumsum(A; dims = d)`/`cumprod(A; dims = d)`.
+@inline function _rk_accumulate!(f, B::Matrix, A::Matrix, d::Int)
+    m, n = size(A)
+    if d == 1
+        for j in 1:n
+            m == 0 && break
+            @inbounds tmp = A[1, j]
+            @inbounds B[1, j] = tmp
+            for i in 2:m
+                @inbounds tmp = f(tmp, A[i, j])
+                @inbounds B[i, j] = tmp
+            end
+        end
+    elseif n > 0
+        for i in 1:m
+            @inbounds B[i, 1] = A[i, 1]
+        end
+        for j in 2:n, i in 1:m
+            @inbounds B[i, j] = f(B[i, j - 1], A[i, j])
+        end
+    end
+    B
+end
 
 """
 The reduction `logsumexp(A; dims)` starts with (LogExpFunctions'
@@ -1628,6 +1667,13 @@ function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
     _decompose(ctx, raw, true)
 end
 
+# An index a gather step reads: a scalar, range, colon or integer vector
+# (`_LaneIndex`), or an integer array of any rank, whose shape the result
+# takes (`haz[lagwin]` for an index matrix `lagwin`). Before, an index matrix
+# left the whole statement to one opaque allocating call, so a `cumsum` or
+# `cumprod(…; dims)` beside it never reached its own destination step.
+_gather_index_type(t) = t isa Type && (t <: _LaneIndex || t <: AbstractArray{<:Integer})
+
 function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     dx = _decompose(ctx, xraw, false)
     dx === nothing && return nothing
@@ -1644,7 +1690,7 @@ function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     isconcretetype(T) && isbitstype(T) &&
         return (Expr(:call, GlobalRef(Base, :getindex), dx[1], idxs...), T)
     dx[2] isa Type && dx[2] <: AbstractArray || return nothing
-    all(t -> t isa Type && t <: _LaneIndex, itypes) || return nothing
+    all(_gather_index_type, itypes) || return nothing
     if any(t -> t <: Integer, itypes)
         # A slice drops its scalar axes. An all-scalar read may return a
         # mutable element of the input, which cannot seed a destination.

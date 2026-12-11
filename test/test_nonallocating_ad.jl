@@ -33,6 +33,34 @@ const NA_AD_BACKEND = AutoEnzyme(mode = Enzyme.Reverse)
     end
 end
 
+# A gather by an index matrix and the running product beside it are
+# destination steps; the derivative calls neither Base's `cumprod` pass, which
+# native Enzyme differentiates at run time, nor anything else unstable.
+@testset "reverse through an index-matrix gather and a running product" begin
+    spec = @kernel index_matrix_scan_reverse(h::Vector{Float64}, W::Matrix{Int},
+            D::Matrix{Int}) = begin
+        U = cumprod(1 .- h[W]; dims = 2)
+        S = cumsum(U .* h[W]; dims = 1)
+        R = sum(S[D]; dims = 2)
+        score = sum(abs2, R)
+    end
+    reference(h, W, D) = sum(abs2,
+        sum(cumsum(cumprod(1 .- h[W]; dims = 2) .* h[W]; dims = 1)[D]; dims = 2))
+    n, m = 12, 5
+    W = [min(c + j - 1, n) for c in 1:n, j in 1:m]
+    D = [t - l >= 1 ? l * n + t - l : 1 for t in 1:n, l in 0:(m - 1)]
+    kernel = prepare_nonallocating(spec; have = (:h, :W, :D), want = :score)
+    h = [0.1 + 0.05 * sin(t) for t in 1:n]
+    reverse = prepare_ad(kernel, NA_AD_BACKEND, h, W, D; active = :h,
+                         type_stability = :error, type_stability_level = :all)
+    for h in (h, h .+ 0.01)
+        gradient = similar(h)
+        value, _ = ad_value_and_gradient!(reverse, gradient, h, W, D)
+        @test value ≈ reference(h, W, D)
+        @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, x -> reference(x, W, D), h)[1]
+    end
+end
+
 @testset "reverse owns its Cholesky factor storage" begin
     standard = @kernel stock_factor_entry(A) = begin
         L = cholesky(Symmetric(A)).L

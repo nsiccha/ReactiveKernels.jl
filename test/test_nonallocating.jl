@@ -1092,6 +1092,86 @@ end
         @test kernel_allocations(k, randn(16, 3)) == 0
     end
 
+    @testset "a gather by an integer index matrix becomes a destination step" begin
+        # Before, an index matrix left the whole statement to one opaque
+        # allocating call, the running product beside it included.
+        spec = @kernel index_matrix_scan(h::Vector{Float64}, W::Matrix{Int},
+                D::Matrix{Int}) = begin
+            U = cumprod(1 .- h[W]; dims = 2)
+            R = sum(U[D]; dims = 2)
+            score = sum(abs2, R)
+        end
+        data(n, m) = ([0.1 + 0.05 * sin(t) for t in 1:n],
+            [min(c + j - 1, n) for c in 1:n, j in 1:m],
+            [t - l >= 1 ? l * n + t - l : 1 for t in 1:n, l in 0:(m - 1)])
+        reference(h, W, D) = sum(abs2, sum(cumprod(1 .- h[W]; dims = 2)[D]; dims = 2))
+        ordinary = prepare(spec; have = (:h, :W, :D), want = :score)
+        k = prepare_nonallocating(spec; have = (:h, :W, :D), want = :score)
+        ops = called_ops(k)
+        @test !any(source_entry, ops)
+        @test count(op -> op isa ReactiveKernels._GatherStep, ops) == 2
+        @test count(op -> op isa ReactiveKernels._AccumulateStep, ops) == 1
+        for (n, m) in ((7, 3), (12, 5), (7, 3), (1, 1))
+            h, W, D = data(n, m)
+            @test k(h, W, D) == ordinary(h, W, D) == reference(h, W, D)
+        end
+        @test kernel_allocations(k, data(12, 5)...) == 0
+        h, W, D = data(12, 5)
+        W[2, 3] = 13
+        @test_throws BoundsError k(h, W, D)
+    end
+
+    @testset "the gather step reads an index array of any rank in place" begin
+        op = ReactiveKernels._GatherStep()
+        x = collect(1.0:10.0)
+        I2 = [3 1; 10 2; 4 4]
+        cache = zeros(3, 2)
+        @test MutatingFunctions.apply!!(cache, op, x, I2) === cache
+        @test cache == x[I2]
+        # A matrix read at linear indices, by a three-dimensional index.
+        A = reshape(collect(1.0:12.0), 3, 4)
+        I3 = reshape([12, 1, 5, 7, 2, 2, 9, 11], 2, 2, 2)
+        c3 = zeros(2, 2, 2)
+        @test MutatingFunctions.apply!!(c3, op, A, I3) === c3 && c3 == A[I3]
+        # Another shape reseeds through the twin; a Bool mask keeps the view.
+        other = MutatingFunctions.apply!!(zeros(2, 3), op, x, I2)
+        @test other == x[I2] && size(other) == (3, 2)
+        mask = reshape([true, false, true, true], 2, 2)
+        B = reshape(collect(1.0:4.0), 2, 2)
+        @test MutatingFunctions.apply!!(zeros(3), op, B, mask) == B[mask]
+        @test_throws BoundsError MutatingFunctions.apply!!(zeros(3, 2), op, x, [3 1; 11 2; 4 4])
+        @test_throws BoundsError MutatingFunctions.apply!!(zeros(3, 2), op, x, [3 1; 0 2; 4 4])
+    end
+
+    @testset "a running sum's own call has Base's values and type" begin
+        for f in (cumsum, cumprod), d in (1, 2, 3),
+                A in (randn(5, 4), randn(Float32, 3, 7), zeros(0, 3), zeros(2, 0), ones(1, 1))
+            op = ReactiveKernels._AccumulateStep(f, d)
+            expected = f(A; dims = d)
+            result = @inferred op(A)
+            @test result == expected && typeof(result) === typeof(expected)
+            @test result !== A
+        end
+    end
+
+    @testset "a reduction's destination check allocates nothing on any axis" begin
+        # Base's `reduced_indices` with the step's `dims` boxes for the second
+        # axis of a matrix (80 B a call on Julia 1.10).
+        function reduce_bytes(cache, op, A)
+            MutatingFunctions.apply!!(cache, op, A)
+            @allocated MutatingFunctions.apply!!(cache, op, A)
+        end
+        for d in (1, 2, (1, 2))
+            op = ReactiveKernels._RowReduceStep(sum, d)
+            A = randn(6, 4)
+            cache = sum(A; dims = d)
+            @test reduce_bytes(cache, op, A) == 0
+            @test cache == sum(A; dims = d)
+        end
+        @test_throws ArgumentError MutatingFunctions.apply!!(zeros(1, 4),
+            ReactiveKernels._RowReduceStep(sum, 0), randn(6, 4))
+    end
+
     @testset "port-valued dims keep the fallback" begin
         dyn_spec = @kernel rowmax_dyn(m::Matrix{Float64}, d::Int) = begin
             r::Vector{Float64} = vec(maximum(m; dims = d))
