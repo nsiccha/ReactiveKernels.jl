@@ -4751,7 +4751,7 @@ function _kernel_branch_callable(part, deps::Vector{Symbol}, known::Set{Symbol},
         # read whole.
         if split && !leaf
             closure = _kernel_split_callable(part, ports, closure,
-                _kernel_split_native_body(mod, known), _kernel_split_ignored_body(mod, known))
+                _kernel_split_native_body(mod, known), _kernel_split_ignored_body(mod, known); mod)
         end
         return closure, ports
     end
@@ -4888,6 +4888,100 @@ function _kernel_split_children(ex)
     ()
 end
 
+# A closed call has no graph port to establish its invariance. A numerical
+# rule supplies that contract even when inference cannot see through a foreign
+# special function. Other calls need an inferred foldable scalar result.
+_kernel_math_rule(f) = false
+function _kernel_literal_scalar_call(ex, mod)
+    mod isa Module && Meta.isexpr(ex, :call) && length(ex.args) > 1 || return false
+    all(x -> x isa Real && isbits(x), @view(ex.args[2:end])) || return false
+    _kernel_split_worthwhile(ex) || return false
+    head = ex.args[1]
+    f = if head isa QuoteNode
+        head.value isa Function || return false
+        head.value
+    else
+        _kernel_constant_callable(mod, head) || return false
+        _kernel_resolve_binding(mod, head)
+    end
+    _kernel_math_rule(f) && return true
+    # Use the same cost test as arm preparation for a resolved literal call.
+    # Base functions such as log fold on a written scalar in the closure.
+    _shared_call_op(f) || return false
+    signature = Tuple{map(typeof, ex.args[2:end])...}
+    Core.Compiler.is_foldable(Base.infer_effects(f, signature)) || return false
+    T = Core.Compiler.return_type(f, signature)
+    T <: Real && isbitstype(T)
+end
+
+# An inlined endpoint calls its original recipe operations in a sequential
+# let. Recognize a closed scalar recipe by its executable source, preserving
+# the operation itself (including its argument order) for evaluation.
+function _kernel_literal_let_call(rhs, mod, scoped)
+    Meta.isexpr(rhs, :call) && length(rhs.args) > 1 || return false
+    all(x -> x isa Real && isbits(x), @view(rhs.args[2:end])) || return false
+    head = rhs.args[1]
+    if !(head isa QuoteNode && head.value isa _KernelSourceOp)
+        return isdisjoint(scoped, _kernel_collect_symbols!(Set{Symbol}(), head)) &&
+            _kernel_literal_scalar_call(rhs, mod)
+    end
+    op = head.value
+    rec = _source_record(op.f)
+    rec isa _KernelSource && _source_native(rec) === nothing &&
+        isempty(_source_captures(rec)) && rec.companion !== nothing || return false
+    ast = _program_expression(_native_generated_function(rec.companion))
+    Meta.isexpr(ast, :->, 2) || return false
+    body = _lane_strip_lines(ast.args[2])
+    if Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 0)
+        body = body.args[2]
+    end
+    Meta.isexpr(body, :return, 1) && (body = only(body.args))
+    Meta.isexpr(body, :call) || return false
+    params = _source_params(rec, length(rhs.args)-1)
+    params === nothing && return false
+    isdisjoint(params, _kernel_collect_symbols!(Set{Symbol}(), body.args[1])) || return false
+    actuals = Dict(zip(params, rhs.args[2:end]))
+    call = Expr(:call, body.args[1], (get(actuals, arg, arg) for arg in body.args[2:end])...)
+    _kernel_literal_scalar_call(call, _kernel_endpoint_source_module(op))
+end
+
+# The closed scalar right-hand sides of an inlined endpoint's `let`, in lexical
+# order, as split nodes appended to `found`; their indices, or `nothing` when a
+# head binding is not a plain assignment. An endpoint inlines either as head
+# bindings (`let x = f(2.0); ...`) or, as now, as body statements
+# (`local x::Float64; x = f(2.0)`) beside its argument checks. Every name a
+# statement binds or reads before a right-hand side is scoped for it.
+function _kernel_split_let_literals!(found, root, portset, mod)
+    kids = Int[]
+    scoped = copy(portset)
+    function binding!(name, rhs)
+        if _kernel_literal_let_call(rhs, mod, scoped)
+            push!(found, (rhs, Set{Symbol}(), Int[]))
+            push!(kids, length(found))
+        end
+        push!(scoped, name)
+    end
+    for stmt in root.args[1].args
+        stmt isa LineNumberNode && continue
+        Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return nothing
+        binding!(stmt.args[1], stmt.args[2])
+    end
+    body = root.args[2]
+    for stmt in (Meta.isexpr(body, :block) ? body.args : Any[body])
+        stmt isa LineNumberNode && continue
+        if Meta.isexpr(stmt, :(=), 2)
+            lhs = stmt.args[1]
+            Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+            if lhs isa Symbol
+                binding!(lhs, stmt.args[2])
+                continue
+            end
+        end
+        _kernel_collect_symbols!(scoped, stmt)
+    end
+    kids
+end
+
 _kernel_split_placeholder(index::Int) = Symbol("__rk_split_", index)
 
 # Replace expressions by identity with their cached names or residual calls.
@@ -4936,7 +5030,7 @@ replaced by `_kernel_split_placeholder(kid)`. `root` has the same `direct`,
 source. `factors=true` adds sum, index and eager-operand boundaries while keeping
 nested broadcasts fused. Ordinary partial evaluation uses the default.
 """
-function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false)
+function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false, mod = nothing)
     root = _kernel_branch_unwrap(ex)
     root isa Expr || return nothing
     _kernel_split_unique!(Base.IdSet{Any}(), root) || return nothing
@@ -4970,7 +5064,8 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false)
                     _cell_arithmetic_operand(e, child) ||
                     _cell_index_source(e) || _cell_index_source(child))
                 fused_child = factors && _cell_dotted(e) && _cell_dotted(child)
-                if !fused_child && !isempty(reads) && issubset(reads, enclosing) &&
+                literal = isempty(reads) && !factors && _kernel_literal_scalar_call(child, mod)
+                if !fused_child && (!isempty(reads) || literal) && issubset(reads, enclosing) &&
                    (reduction || (length(reads) < length(enclosing) &&
                                   _kernel_split_worthwhile(child)))
                     inner = walk(child, reads, in_sum)
@@ -4985,7 +5080,12 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false)
         end
         kids
     end
-    root_kids = walk(root, reference)
+    root_kids = if mod isa Module && Meta.isexpr(root, :let, 2) && Meta.isexpr(root.args[1], :block)
+        _kernel_split_let_literals!(found, root, portset, mod)
+    else
+        walk(root, reference)
+    end
+    root_kids === nothing && return nothing
     (failed[] || isempty(found)) && return nothing
     placeholders = Set{Symbol}(_kernel_split_placeholder(i) for i in eachindex(found))
     isempty(intersect(placeholders, _kernel_collect_symbols!(Set{Symbol}(), root))) ||
@@ -5020,10 +5120,20 @@ _kernel_split_shape(ports, split) = (
 # `ports` in its `_KernelSplit` construction, or return it unchanged when `ex`
 # has no split node. `body(e, params)` builds a part's function body (the
 # native rewrite of `e`) for closure parameters `params`.
-function _kernel_split_callable(ex, ports::Vector{Symbol}, closure, body, ignorebody = nothing)
+function _kernel_split_callable(ex, ports::Vector{Symbol}, closure, body,
+                                ignorebody = nothing; mod = nothing)
+    # The ordinary decomposition never depends on `mod`. Closed literal calls
+    # form a separate one, read only once an arm is selected.
     split = _kernel_split_nodes(ex, ports)
+    literals = nothing
+    if mod !== nothing
+        closed = _kernel_split_nodes(ex, ports; mod)
+        if closed !== nothing && any(n -> isempty(n.own), closed.nodes)
+            literals = _kernel_split_expression(closed, ports, closure, body, ignorebody, nothing)
+        end
+    end
     factors = _kernel_split_nodes(ex, ports; factors = true)
-    split === nothing && factors === nothing && return closure
+    split === nothing && factors === nothing && literals === nothing && return closure
     # Both decompositions retain their error-policy companions. Bound partial
     # evaluation's residual parts, like factor parts, must remain eligible for
     # native row analysis without confusing checked and ignore-mode bodies.
@@ -5034,10 +5144,10 @@ function _kernel_split_callable(ex, ports::Vector{Symbol}, closure, body, ignore
     split === nothing && (split = (; nodes = Any[],
         root = (; direct = collect(eachindex(ports)), kids = Int[],
                   body = _kernel_branch_unwrap(ex))))
-    _kernel_split_expression(split, ports, closure, body, ignorebody, extra)
+    _kernel_split_expression(split, ports, closure, body, ignorebody, extra, literals)
 end
 
-function _kernel_split_expression(split, ports, closure, body, ignorebody, factors)
+function _kernel_split_expression(split, ports, closure, body, ignorebody, factors, literals = nothing)
     function lambda(params, e, rewrite = body)
         Expr(:->, Expr(:tuple, params...), rewrite(e, params))
     end
@@ -5061,7 +5171,7 @@ function _kernel_split_expression(split, ports, closure, body, ignorebody, facto
     end
     Expr(:call, GlobalRef(@__MODULE__, :_KernelSplit),
          Expr(:call, GlobalRef(Base, :Val), QuoteNode(_kernel_split_shape(ports, split))),
-         closure, Expr(:tuple, wholes...), Expr(:tuple, splits...), root, ignored, factors)
+         closure, Expr(:tuple, wholes...), Expr(:tuple, splits...), root, ignored, factors, literals)
 end
 
 # The parts of a generator sum as a `_KernelReduction` construction

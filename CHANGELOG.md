@@ -21,20 +21,47 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.669
+## 0.1.671
 
 - `prepare_ad`, `prepare_ad_pullback`, `prepare_ad_pushforward`,
   `prepare_ad_hvp` and `prepare_ad_third` take `progress = nothing`
   (`prepare_ad_accumulator` passes it on to `prepare_ad`). Given a Treebars
-  node, the preparation shows its phases on it, each with its elapsed time: "build the
-  program to differentiate", "check its type stability", and "prepare,
-  compile and check the derivative". With native Enzyme, that last phase
+  node, the preparation shows its phases on it, each with its elapsed
+  time: "build the program to differentiate", "check its type stability",
+  and "prepare, compile and check the derivative". With native Enzyme, that last phase
   holds the derivative's compile, which takes minutes for a large program.
   A preparation that retries with plate-wise reverse sweeps shows the retry's
   phases under a "retry with plate-wise reverse sweeps" node. The default
   records nothing and changes no result. ReactiveKernels now depends on
   Treebars (0.1.14 or later, the release whose snapshot file stays current
   during a long native call).
+
+## 0.1.670
+
+- In a plate branch that binding selects, a computation whose inputs are all
+  written numbers is now prepared once in every spelling, as 0.1.586
+  describes. Two spellings were not covered:
+  - a derivative rule written beside the arm's other work
+    (`take ? a * yi + log_rule(2.0) : a * yi`) ran on every call;
+  - a number the arm passes to an endpoint that computes with it
+    (`take ? offset(yi, a, 2.0) : a * yi`) was used once per row of every
+    call.
+  Such a call is moved only when it is a scalar derivative rule or when Julia
+  infers it foldable with a bits-type real result. A call that throws still
+  throws when the arm runs, after the work written before it.
+
+## 0.1.669
+
+- `prepare_nonallocating`: a running sum or product along a literal axis
+  (`cumsum`/`cumprod(A; dims)`) of a float matrix computes a dotted or
+  gathered operand inside its own loop. `cumprod(1 .- h[W]; dims = 2)` is one
+  loop that reads `h` through the index matrix `W`, with no buffer for `h[W]`
+  or `1 .- h[W]`. A gather by one integer index array (`x[I]`, not a logical
+  mask) that a dotted call reads is read through `I` by that call's loop
+  instead of being copied first. Every index is still checked before anything
+  is read, with the `BoundsError` of `x[I]`. Values are unchanged. A gradient
+  adds the adjoints of gathered entries in another order, so it agrees with
+  the unfused one to rounding.
 
 ## 0.1.668
 

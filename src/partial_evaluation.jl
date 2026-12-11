@@ -664,11 +664,17 @@ node recipe's id to its key `(recipe id, arm path, node)`; nodes whose key is
 in `refused` are not split out. Returns `inner` itself when nothing changes.
 """
 function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{Int},
-                                    readable, refused; bound_guards::Bool = false)
+                                    readable, refused; bound_guards::Bool = false,
+                                    selected_arms::Bool = false)
+    speculative = Dict{Int,Any}()
+    if selected_arms && !any(inner.recipes) do r
+            r.op isa _KernelSourceOp && r.op.f isa _KernelSplit && r.op.f.literals !== nothing
+        end
+        return inner, speculative
+    end
     g = inner.graph
     dataonly = copy(bound)
     recipes = Recipe[]
-    speculative = Dict{Int,Any}()
     copied = nothing
     next_id = Ref(minimum((r.id for r in inner.recipes); init = 0) - 1)
     fresh() = (id = next_id[]; next_id[] -= 1; id)
@@ -679,8 +685,13 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             push!(recipes, r)
             continue
         end
-        rebuilt = r.id in excluded ? nothing :
+        rebuilt = if r.id in excluded
+            nothing
+        elseif selected_arms
+            _partial_selected_literals(r, reads, refused)
+        else
             _partial_speculate_recipe(r, reads, refused; bound_guards)
+        end
         if rebuilt === nothing
             push!(recipes, r)
             continue
@@ -700,10 +711,12 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
                           r.cost, nothing, false, node.source)
             push!(recipes, part)
             readable[part.id] = part
-            speculative[part.id] = node.key
+            node.key === nothing || (speculative[part.id] = node.key)
             push!(values, value)
         end
-        root = Recipe(r.id, (r.inputs..., values...), r.outputs, rebuilt.op, r.cost,
+        available = (r.inputs..., values...)
+        inputs = selected_arms ? map(i -> available[i], rebuilt.positions) : available
+        root = Recipe(r.id, inputs, r.outputs, rebuilt.op, r.cost,
                       nothing, false, rebuilt.source)
         push!(recipes, root)
         readable[r.id] = root
@@ -712,6 +725,87 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
     template = Plan(copied, inner.have, inner.want, inner.recipes, inner.producer,
                     inner.cost, inner.candidates)
     _partial_subplan(template, inner.have, inner.want, recipes), speculative
+end
+
+# An already selected arm may have a fixed operand inside another data-only
+# operand. Prepare the fixed scalar once, then prepare the enclosing operation
+# on its bound rows. If evaluating the scalar fails, retry this recipe with
+# its ordinary split so the original expression decides which exception wins.
+function _partial_selected_literals(r::Recipe, reads, refused)
+    r.op isa _KernelSourceOp || return nothing
+    native = r.op.f
+    native isa _KernelSplit && native.literals !== nothing || return nothing
+    key = (r.id, :literal_arm)
+    key in refused && return nothing
+    count = length(reads)
+    parts = _partial_split_leaf(native.literals, r.source, count,
+                                _kernel_endpoint_source_module(r.op))
+    parts === nothing && return nothing
+    split = parts.split
+    if Meta.isexpr(_kernel_branch_unwrap(r.source), :let, 2)
+        # The let split exposes only closed right-hand sides. The existing
+        # root callable executes all remaining bindings in their original
+        # lexical scope and order.
+        nodes = [(; inputs=(), native=parts.native.wholes[i], source=n.expr, key)
+                 for (i,n) in enumerate(split.nodes)]
+        root_positions = (split.root.direct..., (count+i for i in split.root.kids)...)
+        op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_speculative)),
+                             Val(kernel_sourceop_form(r.op)), parts.native.root,
+                             nothing, nothing, _kernel_endpoint_source_module(r.op))
+        return (; nodes, op, positions=root_positions, source=split.root.body)
+    end
+    names = _recipe_source_names(r)
+    length(names) == count || return nothing
+    # A global read in the original source is as vulnerable to capture as a
+    # formal argument when we introduce a local for a prepared value.
+    taken = _kernel_collect_symbols!(Set(names), r.source)
+    nodes = Any[]
+    mapping = IdDict{Any,Any}()
+
+    # Return the new input positions still needed by the enclosing source.
+    # Inside a maximal data-only operation, leave its row operations together
+    # in source order and extract only its closed operands.
+    function visit(i, enclosing_bound)
+        node = split.nodes[i]
+        closed = isempty(node.own)
+        bound = all(p -> reads[p], node.own)
+        nested = Int[]
+        for child in node.kids
+            positions = visit(child, enclosing_bound || bound)
+            positions === nothing && return nothing
+            append!(nested, positions)
+        end
+        (closed || (bound && !enclosing_bound)) || return nested
+        positions = (node.own..., nested...)
+        operation = parts.native.wholes[i]
+        if !isempty(nested)
+            operation = _partial_stable_leaf((; native=operation, source=node.expr),
+                mapping, names, positions, r.op; ordered=true)
+            operation === nothing && return nothing
+        end
+        source = _kernel_split_replace(node.expr, mapping)
+        push!(nodes, (; inputs=positions, native=operation, source, key=closed ? key : nothing))
+        slot = count + length(nodes)
+        name = _kernel_fresh_local!(taken, _kernel_split_placeholder(slot))
+        mapping[node.expr] = name
+        push!(names, name)
+        return (slot,)
+    end
+
+    root_inputs = collect(1:count)
+    for child in split.root.kids
+        extra = visit(child, false)
+        extra === nothing && return nothing
+        append!(root_inputs, extra)
+    end
+    root_positions = Tuple(root_inputs)
+    operation = _partial_stable_leaf((; native, source=r.source), mapping, names, root_positions,
+                                     r.op; ordered=true)
+    operation === nothing && return nothing
+    op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_speculative)),
+                         Val(kernel_sourceop_form(r.op)), operation, nothing, nothing,
+                         _kernel_endpoint_source_module(r.op))
+    (; nodes, op, positions=root_positions, source=_kernel_split_replace(r.source, mapping))
 end
 
 # Recipe `r` rebuilt around the speculative nodes of its branch arms, given
@@ -734,7 +828,7 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
     plans = Dict{Any,Any}()
     mapping = IdDict{Any,Any}()
     for leaf in leaves
-        parts = _partial_split_leaf(leaf.native, leaf.source, length(leaf.positions))
+        parts = _partial_split_leaf(leaf.native, leaf.source, length(leaf.positions), nothing)
         # A compound arm can have strict split nodes AND an inline endpoint.
         # Prefer its expanded graph when it exposes more than one recipe, so
         # splitting the surrounding arithmetic does not hide the endpoint.
@@ -796,8 +890,9 @@ end
 # callable. Once that callable is installed in the branch, the native
 # simplifier cannot see compositions inside it. Simplify the actual residual
 # with cached values as independent inputs, before installing the arm.
-function _partial_stable_leaf(leaf, mapping, names, positions, op)
-    _simplify() && _inline_sources_enabled() || return nothing
+function _partial_stable_leaf(leaf, mapping, names, positions, op; ordered=false)
+    simplify = _simplify() && _inline_sources_enabled()
+    ordered || simplify || return nothing
     record = _source_record(leaf.native)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return nothing
@@ -811,8 +906,8 @@ function _partial_stable_leaf(leaf, mapping, names, positions, op)
     qualified = _inline_qualify(native, mod, Dict(n => n for n in args))
     qualified === nothing && return nothing
     ast = Expr(:->, Expr(:tuple, args...), Expr(:block, Expr(:return, qualified)))
-    rewritten = _stable_rewrites(ast, ())
-    rewritten === ast ? nothing : compile(rewritten)
+    rewritten = simplify ? _stable_rewrites(ast, ()) : ast
+    !ordered && rewritten === ast ? nothing : compile(rewritten)
 end
 
 # A number written in the kernel's source: a recipe of no inputs whose source
@@ -962,12 +1057,12 @@ end
 
 # The split metadata of one arm and its decomposition from the arm's source,
 # or `nothing` (as `_partial_split_parts` for a whole recipe).
-function _partial_split_leaf(native, source, count)
+function _partial_split_leaf(native, source, count, mod)
     native isa _KernelSplit || return nothing
     shape = _kernel_split_spec(native)
     ports = collect(Symbol, first(shape))
     length(ports) == count || return nothing
-    split = _kernel_split_nodes(source, ports)
+    split = _kernel_split_nodes(source, ports; mod)
     split === nothing && return nothing
     _kernel_split_shape(ports, split) == shape || return nothing
     (; native, split)
@@ -1250,14 +1345,16 @@ Base.@nospecializeinfer function _partial_plate_analysis(
     refused = copy(key.refused)
     while true
     readable, excluded = copy(original_readable), copy(original_excluded)
-    inner = _partial_split_recipes(original, bound, excluded, readable)
+    inner, literal_nodes = _partial_speculate_recipes(original, bound, excluded, readable,
+        refused; selected_arms=true)
+    inner = _partial_split_recipes(inner, bound, excluded, readable)
     inner = _partial_shape_recipes(inner, bound, excluded, readable,
         _partial_shape_types(inner, recipe, op, bound_types))
     inner, nested_speculative = _partial_nested_shared_recipes(inner, bound,
         bound_types, excluded, readable, refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
                                                     refused)
-    merge!(speculative, nested_speculative)
+    merge!(speculative, nested_speculative, literal_nodes)
     have_ids = Set(canon_id(inner.graph, v.id) for v in inner.have)
     retry_speculation = false
     recomputed = Set{Int}()
@@ -1288,9 +1385,15 @@ Base.@nospecializeinfer function _partial_plate_analysis(
         for r in selected
             T = _partial_prefix_type(r.op,
                 Any[cell_types[canon_id(inner.graph, v.id)] for v in r.inputs])
-            isconcretetype(T) || return nothing
+            if !isconcretetype(T)
+                haskey(literal_nodes, r.id) || return nothing
+                push!(refused, literal_nodes[r.id])
+                retry_speculation = true
+                break
+            end
             cell_types[canon_id(inner.graph, only(r.outputs).id)] = T
         end
+        retry_speculation && break
         # A frontier value the cache cannot hold (a view or range, or a record
         # holding one, such as a static-vector scan seed) keeps its producer in
         # the residual cell, evaluated per cell as before; the values that
@@ -1821,6 +1924,7 @@ function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
     reads = Bool[haskey(bound, canon_id(inner.graph, v.id)) for v in r.inputs]
     leaves = _partial_branch_leaves!(Any[], getfield(r.op, :f), r.source, (), length(reads))
     leaves === nothing && return true
+    any(leaf -> leaf.native isa _KernelSplit && leaf.native.literals !== nothing, leaves) && return true
     # The speculative split below handles mixed arms only. An entirely
     # bound arm (even a direct return of its input) also needs the existing
     # preparation path, which can cache its plate and downstream reduction.

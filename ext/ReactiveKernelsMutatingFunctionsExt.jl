@@ -929,6 +929,42 @@ end
         ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache, A, D)
 end
 
+# The same scan over an operand it reads lazily: an index gather, or a
+# broadcast (`ReactiveKernels._decompose_scan_operand`), evaluated entry by
+# entry inside the scan's loop. The broadcast is prepared as Base's broadcast
+# loop prepares it (`Broadcast.preprocess`, which extrudes each operand to the
+# destination's axes) without the copy Base makes of an operand that may share
+# memory with the destination: an operand that may share memory with the
+# cache reseeds through the twin instead, as for a matrix operand above. Any
+# other shape or element type reseeds through the twin too.
+@inline function MutatingFunctions.apply!!(
+        cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
+        A::ReactiveKernels._IndexGather{T,2}) where {T<:Base.IEEEFloat,F,D}
+    (D == 1 || D == 2) && axes(cache) == axes(A) && !Base.mightalias(cache, A) ||
+        return op(A)
+    ReactiveKernels._rk_accumulate!(
+        ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache, A, D)
+end
+@inline function MutatingFunctions.apply!!(
+        cache::Matrix{T}, op::ReactiveKernels._AccumulateStep{F,D},
+        bc::Base.Broadcast.Broadcasted) where {T<:Base.IEEEFloat,F,D}
+    A = Base.Broadcast.instantiate(bc)
+    (D == 1 || D == 2) && axes(cache) == axes(A) &&
+        Base.Broadcast.combine_eltypes(A.f, A.args) === T &&
+        !_lazy_mightalias(cache, A.args) || return op(bc)
+    ReactiveKernels._rk_accumulate!(
+        ReactiveKernels._rk_accumulate_op(getfield(op, :f)), cache,
+        Base.Broadcast.preprocess(nothing, A), D)
+end
+
+# Whether an array a broadcast reads, at any depth, may share memory with `dest`.
+@inline _lazy_mightalias(dest, args::Tuple) =
+    !isempty(args) && (_lazy_mightalias(dest, first(args)) ||
+                       _lazy_mightalias(dest, Base.tail(args)))
+@inline _lazy_mightalias(dest, x::Base.Broadcast.Broadcasted) = _lazy_mightalias(dest, x.args)
+@inline _lazy_mightalias(dest, x::AbstractArray) = Base.mightalias(dest, x)
+@inline _lazy_mightalias(dest, x) = false
+
 # --- cache ownership ---------------------------------------------------------
 # A step keeps a cache slot only when a destination-passing method fills owned
 # storage (`ReactiveKernels._nonalloc_destination`). Besides the core's own
