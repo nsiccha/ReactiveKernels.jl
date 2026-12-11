@@ -21,6 +21,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.672
+
+- Portable C++ inputs can contain nested numerical vectors, matrices and
+  records, including ragged and empty arrays. Their C descriptors carry
+  runtime extents; reconstruction borrows numerical buffers and creates
+  call-owned handle arrays. Descriptor validation and output-record overlap
+  checks recurse through the layout. Nested inputs can be constant beside
+  active scalar/vector ports in ordinary static-Enzyme gradient entries;
+  where their handles share call storage with owned arrays, as in a model's
+  plates, static reverse needs libEnzyme `f9225657` or later. A row of a
+  nested input returned as an array result is published as a borrowed input.
+- Numerical `StepRange`, `StepRangeLen` and `LinRange` inputs use the same
+  contiguous element-value descriptor as vector inputs. Bound Julia models
+  keep their range-valued data; serialization supplies the C buffers.
+- Generated R and JavaScript bindings pack recursive input descriptors. R
+  uses lists for nested arrays; JavaScript uses arrays of elements and
+  refreshes memory views after allocations that can grow Wasm memory.
+
 ## 0.1.671
 
 - `prepare_ad`, `prepare_ad_pullback`, `prepare_ad_pushforward`,

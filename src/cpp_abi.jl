@@ -21,32 +21,37 @@ function _cpp_abi_fields(names)
     end
 end
 # `label` names the record field the type belongs to, for the refusal.
-function _cpp_abi_layout(ctx, T, cname, label = cname)
+function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
     if _cpp_abi_scalar(T)
         return _CppABI(T, _cpp_type(T), Pair{String,_CppABI}[])
     elseif T <: Union{Tuple,NamedTuple}
         names = T <: NamedTuple ? _cpp_abi_fields(fieldnames(T)) : ["item_$i" for i in 1:fieldcount(T)]
-        fields = [n => _cpp_abi_layout(ctx, fieldtype(T, i), cname * "_" * n, label * "." * n)
+        fields = [n => _cpp_abi_layout(ctx, fieldtype(T, i), cname * "_" * n, label * "." * n; input)
                   for (i, n) in enumerate(names)]
         return _CppABI(T, cname, fields)
-    elseif T <: Union{Vector,Matrix} && _cpp_abi_scalar(eltype(T))
+    elseif (T <: Union{Vector,Matrix} || (input && T <: Union{StepRange,StepRangeLen,LinRange})) &&
+            (_cpp_abi_scalar(eltype(T)) || input)
         T <: Matrix && push!(ctx.features, :matrix)
-        return _CppABI(T, cname, Pair{String,_CppABI}[])
+        fields = _cpp_abi_scalar(eltype(T)) ? Pair{String,_CppABI}[] :
+            ["element" => _cpp_abi_layout(ctx, eltype(T), cname * "_element", label * "[]"; input)]
+        return _CppABI(T, cname, fields)
     end
     _cpp_error(ctx, "unsupported aggregate ABI type ", T, " of `", label,
-        "`; use numerical scalars, dense vectors/matrices, or concrete numerical tuples")
+        "`; use numerical scalars, dense vectors/matrices, numerical stepped ranges, or concrete numerical tuples")
 end
-function _cpp_abi_record(ctx, names, types, cname)
-    fields = [n => _cpp_abi_layout(ctx, T, cname * "_" * n, String(name))
+function _cpp_abi_record(ctx, names, types, cname; input = false)
+    fields = [n => _cpp_abi_layout(ctx, T, cname * "_" * n, String(name); input)
               for (n, name, T) in zip(_cpp_abi_fields(names), names, types)]
     _CppABI(Tuple{types...}, cname, fields)
 end
+_cpp_abi_nested(layout) = layout.T <: AbstractArray && !isempty(layout.fields)
+_cpp_abi_element(layout) = _cpp_abi_nested(layout) ? last(only(layout.fields)).cname : _cpp_type(eltype(layout.T))
 function _cpp_abi_declarations!(lines, layout, output)
     _cpp_abi_scalar(layout.T) && return
     foreach(f -> _cpp_abi_declarations!(lines, last(f), output), layout.fields)
     push!(lines, "typedef struct $(layout.cname) {")
     if layout.T <: AbstractArray
-        element = _cpp_type(eltype(layout.T))
+        element = _cpp_abi_element(layout)
         push!(lines, "  " * (output ? "" : "const ") * "$element* data;")
         output && push!(lines, "  int64_t capacity;")
         append!(lines, layout.T <: Matrix ? ["  int64_t rows;", "  int64_t cols;"] : ["  int64_t length;"])
@@ -92,7 +97,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # A user port called `inputs` must not shadow the record pointer.
     union!(ctx.taken, ("rk_inputs", "rk_outputs", "rk_pending", "rk_result_value", "rk_spans",
                        "rk_workspace", _cpp_abi_body_name(name)))
-    inputs = _cpp_abi_record(ctx, getproperty.(p.have, :name), input_types, "$(name)_inputs")
+    inputs = _cpp_abi_record(ctx, getproperty.(p.have, :name), input_types, "$(name)_inputs"; input = true)
     values = Dict{ValueId,Any}()
     names = String[]
     leaves = _CppGradientArgument[] # the record body's parameters
@@ -165,7 +170,14 @@ _cpp_abi_body_name(name) = "rk_$(name)_body"
 # `nothing` inside one; `label` names the parameters.
 function _cpp_abi_input!(ctx, leaves, layout, path, label, port)
     T = layout.T
-    if _cpp_abi_scalar(T)
+    if _cpp_abi_nested(layout)
+        # A dynamically sized tree of descriptors is one constant input to
+        # ordinary reverse. Its numerical leaves stay borrowed; only the
+        # internal array of handles is reconstructed in this call's storage.
+        h = _cpp_name!(ctx, Symbol(label, :_record))
+        push!(leaves, _CppGradientArgument(port, label, T, layout.cname, ["&rk_inputs->$path"], [h]))
+        return _cpp_abi_read!(ctx, layout, "(*$h)")
+    elseif _cpp_abi_scalar(T)
         h = _cpp_name!(ctx, Symbol(label, :_value))
         push!(leaves, _CppGradientArgument(port, label, T, nothing, ["rk_inputs->$path"], [h]))
         return h
@@ -187,10 +199,42 @@ function _cpp_abi_input!(ctx, leaves, layout, path, label, port)
                                for (n, f) in layout.fields), ", ") * ")"
 end
 
+# Reconstruct recursive input descriptors without specializing on an extent.
+# Arrays contain read-only handles at every inner level. Their descriptors
+# live for the whole call, and numerical storage remains the caller's.
+function _cpp_abi_read!(ctx, layout, source)
+    T = layout.T
+    _cpp_abi_scalar(T) && return source
+    if !(T <: AbstractArray)
+        return "std::make_tuple(" * join((_cpp_abi_read!(ctx, f, "$source.$n")
+            for (n, f) in layout.fields), ", ") * ")"
+    end
+    dims = T <: Matrix ? ["$source.rows", "$source.cols"] : ["$source.length"]
+    invalid = join(("$d < 0" for d in dims), " || ")
+    T <: Matrix && (invalid *= " || ($(dims[1]) != 0 && $(dims[2]) > INT64_MAX / $(dims[1]))")
+    _cpp_guard!(ctx, invalid, 1, "")
+    count = "(" * join(dims, " * ") * ")"
+    _cpp_guard!(ctx, "static_cast<uint64_t>($count) > SIZE_MAX / sizeof(*$source.data) || ($count != 0 && $source.data == nullptr)", 1, "")
+    kind = T <: Matrix ? "matrix_view" : "view"
+    element = _cpp_portable_type(eltype(T), false)
+    data = "$source.data"
+    if _cpp_abi_nested(layout)
+        handles, i = _cpp_name!(ctx, :input_handles), _cpp_name!(ctx, :input_index)
+        _cpp_line!(ctx, "auto $handles = rk_cpp::filled<$element>($count, $element{});")
+        _cpp_line!(ctx, "for (int64_t $i = 0; $i < $count && !rk_context.error; ++$i) {")
+        value = _cpp_abi_read!(ctx, last(only(layout.fields)), "$source.data[$i]")
+        _cpp_line!(ctx, "  $handles.data[$i] = $value;")
+        _cpp_line!(ctx, "}")
+        data = "$handles.data"
+    end
+    "rk_cpp::$kind<$element>{$data, " * join(dims, ", ") * "}"
+end
+
 # The record body's parameters, `const T* data` and `int64_t` extents for an
 # array and a scalar by value, and the arguments a caller passes them by: `at`
 # maps each leaf to its C expressions.
-_cpp_abi_body_params(leaves) = reduce(vcat, (_cpp_abi_scalar(a.T) ? ["$(_cpp_type(a.T)) $(only(a.helper))"] :
+_cpp_abi_body_params(leaves) = reduce(vcat, (a.pointer !== nothing ? ["const $(a.pointer)* $(only(a.helper))"] :
+    _cpp_abi_scalar(a.T) ? ["$(_cpp_type(a.T)) $(only(a.helper))"] :
     ["const $(_cpp_type(eltype(a.T)))* $(a.helper[1])"; "int64_t " .* a.helper[2:end]] for a in leaves); init = String[])
 _cpp_abi_body_arguments(at, leaves) = reduce(vcat, (at(a) for a in leaves); init = String[])
 
@@ -202,6 +246,37 @@ function _cpp_abi_leaves!(leaves, layout, destination, source)
             _cpp_abi_leaves!(leaves, field, "$destination.$n", "std::get<$(i-1)>($source)")
         end
     end
+end
+
+# The output record is restrict-qualified. Check every reachable input array,
+# including descriptor storage, before entering the body that writes it.
+function _cpp_abi_overlap_helpers(layout)
+    _cpp_abi_scalar(layout.T) && return ""
+    lines = String[]
+    for (_, child) in layout.fields
+        push!(lines, _cpp_abi_overlap_helpers(child))
+    end
+    name = "rk_abi_overlap_" * layout.cname
+    push!(lines, "template<class R> bool $name(const R* output, const $(layout.cname)& input) {")
+    if layout.T <: AbstractArray
+        dims = layout.T <: Matrix ? ["input.rows", "input.cols"] : ["input.length"]
+        push!(lines, "  if (rk_cpp::abi_input_overlap(output, input.data, " * join(dims, ", ") * ")) return true;")
+        if _cpp_abi_nested(layout)
+            valid = join(("$d >= 0" for d in dims), " && ")
+            layout.T <: Matrix && (valid *= " && (input.rows == 0 || input.cols <= INT64_MAX / input.rows)")
+            n = "(" * join(dims, " * ") * ")"
+            child = last(only(layout.fields))
+            push!(lines, "  if ($valid && input.data != nullptr && static_cast<uint64_t>($n) <= SIZE_MAX / sizeof(*input.data))",
+                "    for (int64_t i = 0; i < $n; ++i) if (rk_abi_overlap_$(child.cname)(output, input.data[i])) return true;")
+        end
+    else
+        for (field, child) in layout.fields
+            _cpp_abi_scalar(child.T) && continue
+            push!(lines, "  if (rk_abi_overlap_$(child.cname)(output, input.$field)) return true;")
+        end
+    end
+    push!(lines, "  return false;", "}")
+    join(lines, "\n") * "\n"
 end
 
 # Output ranges must not conflict with each other or the output record itself.
@@ -329,14 +404,13 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     body = _cpp_abi_body_name(name)
     body_params = [_CPP_WORKSPACE; _cpp_abi_body_params(input_leaves); "$(outputs.cname)* __restrict rk_outputs"]
     call = "return $body(" * join(["rk_workspace"; _cpp_abi_body_arguments(a -> a.entry, input_leaves); "rk_outputs"], ", ") * ");"
-    overlaps = ["  if (rk_cpp::abi_input_overlap(rk_outputs, " * join(a.entry, ", ") * ")) return 1;\n"
-                for a in input_leaves if !_cpp_abi_scalar(a.T)]
+    overlaps = "  if (rk_abi_overlap_$(inputs.cname)(rk_outputs, *rk_inputs)) return 1;\n"
     "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_header_source(header) *
-        _cpp_portable_runtime() * _cpp_feature_runtime(ctx) * _cpp_abi_runtime() *
+        _cpp_portable_runtime() * _cpp_feature_runtime(ctx) * _cpp_abi_runtime() * _cpp_abi_overlap_helpers(inputs) *
         _cpp_portable_body(_cpp_helper_text(ctx, lines..., (gradient === nothing ? () : (last(gradient),))...)) *
         "\nstatic int $body(" * join(body_params, ", ") * ") {\n" *
         join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" * "extern \"C\" $prototype {\n" *
-        "  if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;\n" * join(overlaps) * "  $call\n}\n" *
+        "  if (rk_inputs == nullptr || rk_outputs == nullptr) return 1;\n" * overlaps * "  $call\n}\n" *
         _cpp_forward_definition(name, params) * _cpp_workspace_definitions(name) *
         (gradient === nothing ? "" : last(gradient))
 end
