@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.29
+
+- `chi(nu)` rejects degrees of freedom outside `nu > 0`, as `chi_squared`
+  and `gamma` do: its `logpdf` is `-Inf` with a zero slope for every
+  `nu <= 0` and for a NaN `nu`. Before, its normalizer evaluated
+  `loggamma(nu / 2)` unguarded, so every endpoint threw a `DomainError`
+  where Γ(nu/2) is negative (`nu = -1`), and elsewhere the density was
+  finite at `x > 0` (`nu = -3`), `+Inf` at `x = 0`, and NaN for a NaN `nu`.
+  The tails and `quantile` now equal `chi_squared`'s at `x^2` for every
+  `nu`, including the `DomainError` that `SpecialFunctions.gamma_inc`
+  raises for both laws at `nu < 0` and `x > 0`.
+- `inverse_gamma(shape, scale)` had the same unguarded `loggamma(shape)`:
+  its density was finite at `shape = -1.5` and threw at `shape = -0.5`. Its
+  `logpdf` is now `-Inf` with a zero slope for every `shape <= 0` and for a
+  NaN `shape`, as `gamma`'s is, and its log tails are `gamma`'s at `1 / x`.
+  A negative `scale` still throws from `log(scale)`.
+
 ## 0.1.28
 
 - `negative_binomial2` accepts real observations. Nonnegative whole counts
