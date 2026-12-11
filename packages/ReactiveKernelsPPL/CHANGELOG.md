@@ -16,6 +16,27 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.397
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- A `@plate` cell reads a value at a position it computes from per-index
+  values, as the Julia loop does. In a `@scan` step, `haz[win[c][j - 1]]`,
+  with data `win` holding one index vector per cell, reads entry `j - 1` of
+  `win[c]` and then that entry of `haz`. Any cell statement reads
+  `haz[win[c][2]]`, `haz[start[c] + 1]` and `haz[c + 1]` the same way, and a
+  step reads the loop variable beside its own (`haz[c + j]`) or a matrix row
+  (`haz[winm[c, j - 1]]`). The cell binds the per-index part once
+  (`w = win[c]`, `k = c + 1`) and reads the position there, so the program,
+  its density and its gradient are those of that spelling, which lowered
+  before. These reads were refused with "cell reads index the loop variable
+  (`v[i]`) or gather through an index column (`v[g[i]]`) … (cross-index
+  reads need `@scan`)", inside a `@scan` too, where that remedy did not
+  apply. Reads of what the cell binds itself (its locals and outputs, a
+  scan's trajectories, its latents) are unchanged: the plate's own output at
+  another index, `x[i - 1]`, is a recurrence, written with `@scan`.
+
 ## 0.1.396
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
