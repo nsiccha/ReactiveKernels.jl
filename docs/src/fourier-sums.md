@@ -14,9 +14,10 @@ FFT convolution uses O((M+n) log(M+n)) work and O(M+n) storage. Empty
 coefficients give a zero output; `n=0` gives an empty output.
 
 This integration requires the repaired FourierTools 0.5.2 candidate. Its
-publication and source pin are still pending. Native and portable C full
-reverse acceptance also remains pending; the JAX first derivatives have
-been checked against the direct sum.
+publication and source pin are still pending. Native ordinary reverse
+acceptance also remains pending. The JAX first derivatives and the complete
+portable C++ reverse, through an LLVM 21 Enzyme plugin from native
+`aab4671e` or later, have been checked against the direct sum.
 
 ## Put preparation in the graph
 

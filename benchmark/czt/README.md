@@ -29,11 +29,11 @@ trace sizes at two data lengths. `check_complex.jl` checks the compiler's
 complex primitives separately, including scalar ordinary static reverse.
 `check_threads.jl` requires at least two Julia threads and checks simultaneous
 reuse of both a FourierTools plan and an RK prepared call. It measures no
-multicore speedup. `check_cpp_ad.jl` attempts the complete portable reverse.
+multicore speedup. `check_cpp_ad.jl` checks the complete portable reverse.
 
 The candidate is not yet accepted: native ordinary reverse has the two
-blockers below, and the complete C++ reverse has the additional failure at
-the end of this file. Exporting a retained complex plan across the portable
+blockers below. The complete C++ reverse passes with the repaired static
+plugin described at the end of this file. Exporting a retained complex plan across the portable
 C record boundary passed its acceptance on clean RK commit `3e2593332`.
 `check_c_boundary.jl` emits preparation and application cuts, then compiles
 `czt_boundary_host.c` as C11 to check retained factors, independent direct sums,
@@ -54,7 +54,13 @@ Generic complex/range C ABI checks pass 57 assertions and aggregate ABI checks
 49. All affected regression files pass; the FFT reference file runs in its
 specified FFTA process, separately from FourierTools' FFTW provider. Five
 optional binding/export checks were skipped for unavailable toolchains. This
-does not establish the full native or C++ reverse cases described below.
+does not establish the full native reverse cases described below.
+
+After rebasing onto canonical `a484079a6`, the same groups passed again on
+clean RK `a0731d750` and FourierTools `88464d6` on 2026-12-11. The complex
+primitive reverse then used the repaired static plugin below. Eighteen affected
+regression files passed in one fresh session, plus the separate FFTA process
+(457 passed, 2 optional skips).
 
 `check_native_ad.jl` provides the pending ordinary native derivative matrix
 for direct FourierTools calls, RK-prepared calls and retained plans. Its
@@ -94,14 +100,20 @@ Exponents `0` and `1` and all six primal values passed: 8 checks passed and
 references and ordinary calls remain in the reproducer; no consumer rule is
 used to replace the result. Tracked upstream as `Enzyme/ordinary-complex-263e2395`.
 
-The complete portable C++ reverse also fails on native Enzyme
-`9dcddc174710568d70fc65d9d7668ac60137795b`, using its LLVM21 plugin
-SHA-256 `2cc17799c1dc493508d58e9a30fb3f2d2d3ffb8d4b6f12dfa4f52527ce962908`
-with clang/opt21. The command
-`opt-21 -load-pass-plugin=PLUGIN -passes=preserve-nvvm,enzyme -S czt_ad.ll`
-reports `Cannot deduce type of phi` for a `<2 x double>` value in
-`preprocess_czt_loss_ws`. The standalone generated source, exact LLVM input
-and diagnostic are retained in the report
-`Enzyme/static-reverse-o-88b998b4`. The same plugin accepts the smaller scalar
-complex-power derivative probe. No compiler flag, activity annotation or
-consumer adjoint suppresses the complete-transform failure.
+The complete portable C++ reverse passes with native Enzyme
+`aab4671e8fe8eb7fa4b25d3f7b1f7bfea904f796`, whose published LLVM 21.1.8
+plugin has SHA-256
+`84bc958afe0fa9ba3222b58e93805f303cfcf5d4d94fa0c3beb092d0bba0e8ba`.
+`check_cpp_ad.jl` ran unchanged with clang/opt 21.1.8 on 2026-12-11. All
+768 checks passed: status, value, real and imaginary coefficient gradients,
+phase and step derivatives. They cover 128 cases, including empty and
+singleton sizes and zero step. The run used no compiler flag, activity
+annotation or consumer adjoint.
+
+The earlier native build `9dcddc174710568d70fc65d9d7668ac60137795b` failed
+this check. Its LLVM 21 plugin, SHA-256
+`2cc17799c1dc493508d58e9a30fb3f2d2d3ffb8d4b6f12dfa4f52527ce962908`,
+reported `Cannot deduce type of phi` for a `<2 x double>` value in
+`preprocess_czt_loss_ws`. The report `Enzyme/static-reverse-o-88b998b4`
+retains that source, LLVM input and diagnostic. The repair preserves common
+type facts where a phi or select joins vector values.

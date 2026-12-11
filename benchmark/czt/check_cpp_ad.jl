@@ -1,5 +1,5 @@
-# Include check_integration.jl first. The plugin must be a matching LLVM21
-# build with the FFT record-copy repairs (libEnzyme49e1ca7a or later).
+# Include check_integration.jl first. The plugin must be an LLVM21 build of
+# native Enzyme aab4671e or later on its dogfood line, matching clang/opt 21.
 module CZTCppDerivativeChecks
 using ReactiveKernels, Test, Libdl
 using ..CZTIntegrationChecks: transform, direct_sum
