@@ -20,7 +20,8 @@ struct _CppRowVector
     vector::_CppValue
 end
 _cpp_value(ctx, ::_CppRowVector) = _cpp_error(ctx,
-    "a transposed vector is translated only as an operand of `*`, `vec`, `transpose` or `adjoint`")
+    "a transposed vector is translated only as an operand of `*`, `vec`, `transpose`, `adjoint` ",
+    "or a dotted call")
 
 const _CPP_REAL_ELEMENTS = (Float64, Float32, Int64, Int32)
 
@@ -131,8 +132,9 @@ function _cpp_transpose(ctx, f, args)
     a isa _CppTransposedMatrix && return a.matrix
     value = _cpp_value(ctx, a)
     value.T <: Real && return value
-    _cpp_is_vector(value) && eltype(value.T) <: Real && return _CppRowVector(value)
-    _cpp_is_matrix(value) && eltype(value.T) <: Real && return _CppTransposedMatrix(value)
+    # A broadcast reads the stored array at every entry, so it is named once.
+    _cpp_is_vector(value) && eltype(value.T) <: Real && return _CppRowVector(_cpp_matrix_operand!(ctx, value))
+    _cpp_is_matrix(value) && eltype(value.T) <: Real && return _CppTransposedMatrix(_cpp_matrix_operand!(ctx, value))
     _cpp_error(ctx, "`", f, "` of a ", value.T,
                " is not translated yet; a real number's, vector's or matrix's is")
 end

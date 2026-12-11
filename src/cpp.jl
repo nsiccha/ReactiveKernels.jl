@@ -857,18 +857,29 @@ function _cpp_assign!(ctx, lhs, value)
         _cpp_element_needs_alias(eltype(array.T)) && _cpp_error(ctx,
             "replacing an array element that contains arrays needs storage-escape tracking; not translated yet")
         _cpp_wrapper_write!(ctx, array)
+        # A right-hand side in storage nothing else holds needs no copy before
+        # a slice write (`_cpp_slice_store!`).
+        fresh = value.code in ctx.ownership.fresh
         if array.T <: AbstractMatrix || array.T <: AbstractVector && length(lhs.args) > 2
             array, indices = _cpp_matrix_indices(ctx, array, lhs.args[2:end])
+            any(_cpp_is_slice_index, indices) && return _cpp_slice_store!(ctx, array, indices, value; fresh)
             indices = _cpp_scalar_indices(ctx, array, indices)
             value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
             _cpp_store!(ctx, array.code, join((_cpp_index(ctx, i) for i in indices), ", "), value.code)
             return value
         end
         length(lhs.args) == 2 || _cpp_error(ctx, "only vector indexed writes are translated yet")
-        value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
         child = _cpp_subcontext(ctx)
+        child.locals[:begin] = _cpp_literal(ctx, Int64(1))
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
-        index = _cpp_index(child, _cpp_expr(child, lhs.args[2]))
+        position = _cpp_expr(child, lhs.args[2])
+        if _cpp_is_slice_index(position)
+            append!(ctx.lines, child.lines)
+            return _cpp_slice_store!(ctx, array, Any[position], value; fresh)
+        end
+        # The conversion is emitted before the index's code, as before slices.
+        value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
+        index = _cpp_index(child, position)
         append!(ctx.lines, child.lines)
         proof = _cpp_bounds_proof!(ctx, array, lhs.args[1], lhs.args[2])
         _cpp_store!(ctx, array.code, index, value.code; proof)
@@ -1528,7 +1539,8 @@ function _cpp_expr(ctx, ex)
         end
         start = length(ctx.lines)
         result = f === stack ? _cpp_stack(ctx, args, kw) :
-            f === cumsum ? _cpp_cumsum(ctx, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
+            f === cumsum ? _cpp_cumsum(ctx, args, kw) :
+            f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         if result !== nothing
             # `dims` is read while translating, so its local may stay unread.
             _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
