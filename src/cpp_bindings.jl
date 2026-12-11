@@ -1091,12 +1091,31 @@ function extent(value, port, entry) {
   return n;
 }
 
-// Copy `n` elements of a vector input into a fresh buffer (none if empty).
+// The type name of a typed array, read from the array's own internal slot (so
+// an array from another realm is one and a proxy or look-alike is not), or
+// undefined for any other value.
+const typedArrayName = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(Int8Array.prototype), Symbol.toStringTag).get;
+const NUMBER_ARRAYS = ['Float64Array', 'Float32Array', 'Float16Array', 'Int8Array', 'Uint8Array', 'Uint8ClampedArray',
+  'Int16Array', 'Uint16Array', 'Int32Array', 'Uint32Array'];
+// For each kind, the typed arrays every element of which `element` accepts
+// unchanged, and which `set` converts as assigning the elements one by one
+// would: `store` copies them in one step.
+const WHOLE = {
+  f64: new Set(NUMBER_ARRAYS), f32: new Set(NUMBER_ARRAYS),
+  i64: new Set(['BigInt64Array']), u64: new Set(['BigUint64Array']),
+  i32: new Set(['Int8Array', 'Uint8Array', 'Uint8ClampedArray', 'Int16Array', 'Uint16Array', 'Int32Array']),
+  u32: new Set(['Uint8Array', 'Uint8ClampedArray', 'Uint16Array', 'Uint32Array']),
+  bool: new Set(),
+};
+
+// Copy `n` elements of a vector input into a fresh buffer (none if empty): a
+// typed array of `WHOLE[kind]` in one step, anything else element by element.
 function store(ex, alloc, kind, value, n, port, entry) {
   if (!n) return 0;
   const ptr = alloc(n * SIZE[kind]);
   const target = view(ex, kind, ptr, n);
-  for (let j = 0; j < n; j++) target[j] = element(kind, value[j], port, entry);
+  if (WHOLE[kind].has(typedArrayName.call(value)) && value.length === n) target.set(value);
+  else for (let j = 0; j < n; j++) target[j] = element(kind, value[j], port, entry);
   return ptr;
 }
 
@@ -1394,7 +1413,11 @@ calls the entry, copies the result out and frees what it allocated.
 `Float64` and `Float32` values are numbers, `Int64` and `UInt64` values
 BigInts (safe integer numbers are accepted), `Int32` and `UInt32` values
 integer numbers and `Bool` values booleans (zero and one are accepted). A vector input is an array or a
-typed array; a vector result is a `Float64Array`, `Float32Array`,
+typed array. A typed array that can only hold values the input accepts is copied in one step: one of
+the input's own type (`Float64Array` for `Float64`, `BigInt64Array` for `Int64`, and so on), any typed
+array of numbers for `Float64` and `Float32`, or a narrower integer typed array for `Int32` and
+`UInt32`. Arrays, `Bool` inputs and other typed arrays are checked element by element, so a large
+input, such as a result passed back, is cheapest as a typed array. A vector result is a `Float64Array`, `Float32Array`,
 `BigInt64Array`, `BigUint64Array`, `Int32Array` or `Uint32Array`, or an array
 of booleans. A gradient call returns `{ value, gradient: { <port>: ... } }`. A nonzero status throws
 `RKEntryError`, whose `entry` and `status` name the call. The module also

@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.662
+
+- The JavaScript bindings of `cpp_wasm_bindings` copy a typed array input
+  in one step (`TypedArray.prototype.set`) when it can only hold values the
+  input accepts: its own type (`Float64Array` for `Float64`, `BigInt64Array`
+  for `Int64`, and so on), any typed array of numbers for `Float64` and
+  `Float32`, or a narrower integer typed array for `Int32` and `UInt32`.
+  Arrays, `Bool` inputs and other typed arrays are still checked element by
+  element. Results and errors are unchanged; a large input, such as a record
+  passed back to the entry that returned it, is copied at memory speed
+  instead of one checked element at a time. Regenerate the bindings to use it.
+
 ## 0.1.661
 
 - Deterministic `@scan` seeds follow their authored statement order, including
