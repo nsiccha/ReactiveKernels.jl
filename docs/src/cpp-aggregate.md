@@ -62,6 +62,9 @@ Lengths and values remain runtime inputs, including ranges nested in records.
 Nested array inputs are constant descriptor pointers for ordinary Enzyme reverse.
 Active Float32/Float64 scalars or vectors can accompany them; the primal
 reconstructs borrowed handles in runtime loops.
+Static reverse needs libEnzyme `f9225657` or later where those handles share
+the call's storage with arrays it allocates, as in a model's plates: earlier
+builds stop with `Mismatched activity` at the handle store (`benchmark/cpp_rw`).
 
 The caller owns every persistent buffer. All destinations are validated before
 any output is published. A failed call leaves every scalar, dimension and buffer
@@ -70,7 +73,8 @@ an input is copied before any output is written when an output buffer overlaps
 that input, so exchanging two input buffers is safe. A result that reads an
 input no output buffer overlaps is published straight from the input, and one
 whose output buffer is the input it returns is left in place, unwritten
-(0.1.663 and later). An array result the call allocated is published from that
+(0.1.663 and later). A row of a nested input counts as an input here
+(0.1.670 and later). An array result the call allocated is published from that
 storage without another copy (0.1.543 and later). Output buffers
 must not overlap each other or the output record; conflicting destinations
 cannot represent independent results and return status 1. This restriction does

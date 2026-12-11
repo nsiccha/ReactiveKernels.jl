@@ -28,7 +28,10 @@ are recorded in the git history only.
   runtime extents; reconstruction borrows numerical buffers and creates
   call-owned handle arrays. Descriptor validation and output-record overlap
   checks recurse through the layout. Nested inputs can be constant beside
-  active scalar/vector ports in ordinary static-Enzyme gradient entries.
+  active scalar/vector ports in ordinary static-Enzyme gradient entries;
+  where their handles share call storage with owned arrays, as in a model's
+  plates, static reverse needs libEnzyme `f9225657` or later. A row of a
+  nested input returned as an array result is published as a borrowed input.
 - Numerical `StepRange`, `StepRangeLen` and `LinRange` inputs use the same
   contiguous element-value descriptor as vector inputs. Bound Julia models
   keep their range-valued data; serialization supplies the C buffers.

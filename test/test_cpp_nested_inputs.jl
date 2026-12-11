@@ -299,4 +299,78 @@ end
         end
     end
 end
+
+# A row of a nested input returned as an array result is borrowed caller
+# storage. It is published from that row, written in place when the caller
+# passes the row itself as the destination, and snapshotted only where an
+# output buffer overlaps it (docs/src/cpp-aggregate.md).
+@kernel nested_row(rows::Vector{Vector{Float64}}, k::Int64, x::Float64) = begin
+    result = (rows[k], x)
+end
+struct RowInputs
+    rows::VectorRecord{VectorRecord{Float64}}
+    k::Int64
+    x::Float64
+end
+mutable struct RowOutputs
+    data::Ptr{Float64}
+    capacity::Int64
+    length::Int64
+    item_2::Float64
+end
+
+@testset "Rows of nested inputs as array results" begin
+    entry = cpp_entry(nested_row; want=:result, name=:nested_row)
+    @test occursin("rk_cpp::abi_stage(rk_context", entry.source)
+    if Sys.which("c++") === nothing
+        @test_skip "compiled nested-row results need a C++17 compiler"
+    else
+        mktempdir() do dir
+            handle = compile_source(dir, entry.source, "nested_row")
+            try
+                call = Libdl.dlsym(handle, :nested_row)
+                native = prepare(nested_row; want=:result)
+                call_row(rows, descriptors, k, outputs) = GC.@preserve rows descriptors ccall(call, Cint,
+                    (Ref{RowInputs}, Ref{RowOutputs}), Ref(RowInputs(record(descriptors), k, 2.5)), outputs)
+                rows = [[1.0, 2.0], [3.0, 4.0, 5.0], Float64[]]
+                descriptors = record.(rows)
+                saved = deepcopy(rows)
+                for k in 1:3
+                    destination = fill(-1.0, 3)
+                    outputs = RowOutputs(pointer(destination), 3, -1, NaN)
+                    GC.@preserve destination begin
+                        @test call_row(rows, descriptors, k, outputs) == 0
+                    end
+                    expected = native(rows, k, 2.5)
+                    @test outputs.length == length(expected[1]) && outputs.item_2 == expected[2]
+                    @test destination[1:outputs.length] == expected[1]
+                    @test all(==(-1.0), destination[(outputs.length + 1):end])
+                    @test rows == saved
+                end
+                # The row itself as the destination already holds the result.
+                outputs = RowOutputs(pointer(rows[2]), 3, -1, NaN)
+                @test call_row(rows, descriptors, 2, outputs) == 0
+                @test outputs.length == 3 && rows == saved
+                # A destination overlapping the row at another offset receives
+                # the row's values from a snapshot taken before any write.
+                storage = [3.0, 4.0, 5.0, 6.0]
+                shifted = [descriptors[1], VectorRecord(pointer(storage), Int64(3)), descriptors[3]]
+                outputs = RowOutputs(pointer(storage) + sizeof(Float64), 3, -1, NaN)
+                GC.@preserve storage begin
+                    @test call_row(rows, shifted, 2, outputs) == 0
+                end
+                @test outputs.length == 3 && storage == [3.0, 3.0, 4.0, 5.0]
+                # A bad row index publishes nothing.
+                destination = fill(-1.0, 3)
+                outputs = RowOutputs(pointer(destination), 3, -1, NaN)
+                GC.@preserve destination begin
+                    @test call_row(rows, descriptors, 4, outputs) == 3
+                end
+                @test outputs.length == -1 && isnan(outputs.item_2) && all(==(-1.0), destination)
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
 end
