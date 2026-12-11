@@ -76,8 +76,11 @@ struct _CppOwnership
     fresh::Set{String}
     expiring::Set{String}
     loops::Vector{Any}
+    # Marks a call's arguments hold for their callee's recorded source
+    # (`_cpp_hold_pending!`).
+    pending::Vector{Any}
 end
-_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[])
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[])
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -1656,9 +1659,9 @@ function _cpp_expr(ctx, ex)
         keywords = Pair{Symbol,Any}[]
         # An argument whose storage only it holds passes that storage to a
         # callee that binds it once and runs once (`_cpp_takes_storage`). A
-        # function's recorded source does too (`_cpp_source_takes`), which the
-        # argument types decide: until they are known each argument passes its
-        # storage provisionally, which marks only its own new local.
+        # function's recorded source does too, but only the call's translation
+        # finds whether it lowers that source: each argument passes its storage
+        # provisionally, held for that source alone (`_cpp_hold_pending!`).
         takes = _cpp_takes_storage(f)
         provisional = !takes && _cpp_is_portable(ctx) && f isa Function
         # Each argument's local, by its declaration's line, which a
@@ -1682,11 +1685,14 @@ function _cpp_expr(ctx, ex)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
-        provisional && !(isempty(keywords) && _cpp_source_takes(f, args)) &&
-            foreach(a -> _cpp_end_expiry!(ctx, a), args)
+        pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
         if isempty(keywords)
             start = length(ctx.lines)
-            result = _cpp_call(ctx, f, args)
+            result = try
+                _cpp_call(ctx, f, args)
+            finally
+                _cpp_end_pending!(ctx, pending)
+            end
             _cpp_mark_unread!(ctx.lines, argument_lines,
                               _cpp_call_texts(ctx.lines, argument_lines, start, result))
             return result
@@ -2684,6 +2690,7 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
         _cpp_error(ctx, "the source of `$f` declares no keywords; the call passes ",
                    join(first.(kw), ", "))
     end
+    isempty(kw) && _cpp_take_pending!(ctx, f, args)
     push!(ctx.stack, string(f))
     result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
     pop!(ctx.stack)
@@ -2857,22 +2864,42 @@ end
 # kernel or authored source, `copy` and `identity`. A loop over a body, an ODE
 # right-hand side or a lazy branch may read an argument again, and keeps it.
 _cpp_takes_storage(f) = f === copy || f === identity
-# A positional call of a function whose `@traceable` source these arguments
-# select lowers that source as one function or lambda that binds each argument
-# once and runs once (`_cpp_source_call`). A function with a C++ hook of its
-# own (`_cpp_external_call`), or a source that forwards defaults, does not.
-function _cpp_source_takes(f, args)
-    f isa Function || return false
-    which(_cpp_external_call, Tuple{Any,typeof(f),Any}).sig === Tuple{typeof(_cpp_external_call),Any,Any,Any} ||
-        return false
-    argtypes = _cpp_argtypes(args)
-    all(T -> T isa Type, argtypes) || return false
-    source = _traceable_source(typeof(f), argtypes...)
-    source !== nothing && (length(source) < 9 || isempty(source[9]))
-end
 _cpp_takes_storage(::Union{_KernelSource,PreparedKernel,_KernelPreparedChild,KernelSpec}) = true
 _cpp_takes_storage(op::_KernelSourceOp) = _cpp_takes_storage(op.f)
 _cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage(f.call)
+
+# The storage the arguments of a call of `f` pass provisionally (`_cpp_expr`).
+# Their marks leave the expiring set and wait for `_cpp_source_call` to lower
+# `f`'s recorded source for these very arguments (`_cpp_take_pending!`), the
+# one translation known to bind each argument once and run once. Any other
+# translation, and a call with keywords, reads them as storage others hold.
+function _cpp_hold_pending!(ctx, f, args, positional)
+    expiring = ctx.ownership.expiring
+    marks = String[a.code for a in args if a isa _CppValue && a.code in expiring]
+    foreach(c -> delete!(expiring, c), marks)
+    positional && !isempty(marks) || return nothing
+    pending = (f, _cpp_argument_codes(args), marks)
+    push!(ctx.ownership.pending, pending)
+    pending
+end
+_cpp_argument_codes(args) = String[a isa _CppValue ? a.code : "" for a in args]
+# Where `_cpp_source_call` lowers the recorded source of the call whose
+# arguments hold marks, those arguments expire for it.
+function _cpp_take_pending!(ctx, f, args)
+    pending = ctx.ownership.pending
+    isempty(pending) && return nothing
+    g, codes, marks = last(pending)
+    g === f && codes == _cpp_argument_codes(args) || return nothing
+    pop!(pending)
+    union!(ctx.ownership.expiring, marks)
+    nothing
+end
+function _cpp_end_pending!(ctx, pending)
+    pending === nothing && return nothing
+    filter!(p -> p !== pending, ctx.ownership.pending)
+    foreach(c -> delete!(ctx.ownership.expiring, c), pending[3])
+    nothing
+end
 
 # A recipe operation of a plan or a rule cut.
 function _cpp_op_call(ctx, op, args)
