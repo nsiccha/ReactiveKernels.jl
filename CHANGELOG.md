@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- `jax_source` translates a comprehension over several iterators,
+  `[f(i, j) for i in a, j in b]`, as Julia's product of the iterators: an
+  array with one axis per iterator, one `jax.vmap` per axis. It used to read
+  the first iterator alone and fail with "`j` is not defined". Typed
+  comprehensions and reductions over such a generator (`sum`, `prod`,
+  `maximum`, `minimum`, `any`, `all`, with a filter or `init`) take the same
+  form; a range ending at data masks its own axis in a reduction. A
+  comprehension over several iterators whose range ends at data raises
+  `JAXEmissionError` naming the construct.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and

@@ -314,6 +314,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_rule_host.jl",
     "test_jax_value_ports.jl",
     "test_jax_comprehension_names.jl",
+    "test_jax_product_comprehensions.jl",
     "test_jax_eachindex.jl",
     "test_jax_padded_broadcasts.jl",
     "test_jax_plate_broadcast.jl",
