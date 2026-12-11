@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- C++ source export translates one-operand `*`, `+`, `&`, `|` and `xor` as
+  Julia defines them: each returns its operand, and `+` of a `Bool` converts
+  it to `Int64`. They were emitted as C++ prefix operators, so `*(n)`, `|(b)`,
+  `xor(b)` and `(&)(n)` of an integer did not compile, `(&)(b)` of a `Bool`
+  variable compiled to `true`, and `+(b)` of a `Bool` had C++ type `int`.
+  The ordinary reverse derivative of `*(x)` is one. `+` and `*` of one
+  complex number return it. A one-operand comparison or `/` is refused with
+  an explanation instead of emitting invalid C++.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and

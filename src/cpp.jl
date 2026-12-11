@@ -2060,6 +2060,23 @@ function _cpp_type_test(ctx, f, args)
     nothing
 end
 
+# Julia's one-operand `*`, `+`, `&`, `|` and `xor` return their operand
+# (`*(x::Number)`, `+(x::Number)` and `&(x::Integer)` are `x`), except that
+# `+` of a Bool is an Int. C++ reads those spellings as a dereference, a
+# promotion to `int`, an address-of and no expression at all, so the value is
+# the operand itself, converted only where Julia converts it. `-` negates,
+# as the caller translates it. `/` has no one-operand method, and a
+# one-operand comparison is a function (`Base.Fix2`), not a value.
+function _cpp_one_operand(ctx, f, x::_CppValue)
+    f in (*, +, &, |, xor) || _cpp_error(ctx, "`", f, "` of one operand is not a value: ",
+        f === (/) ? "Julia has no such method" : "Julia returns a function (`Base.Fix2`)")
+    T = Base.promote_op(f, x.T)
+    T === x.T && return x
+    T in _CPP_SCALAR_TYPES && x.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
+        "`", f, "` of one ", x.T, " operand is not translated yet")
+    _CppValue("static_cast<" * _cpp_type(T) * ">(" * x.code * ")", T)
+end
+
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
     f isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
@@ -2108,6 +2125,7 @@ function _cpp_call(ctx, f, args)
     library === nothing || return library
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
+        length(values) == 1 && f !== (-) && return _cpp_one_operand(ctx, f, only(values))
         comparison = _cpp_mixed_comparison(ctx, f, values)
         comparison === nothing || return comparison
         op = f === xor ? "^" : string(nameof(f))
