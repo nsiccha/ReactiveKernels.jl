@@ -4713,6 +4713,7 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
     end
     E = T <: AbstractArray ? eltype(T) : T
     F = S isa Type && S <: AbstractArray ? eltype(S) : S
+    (E === BigInt || F === BigInt) && _jax_bigint_error(ctx)
     rank = T <: AbstractArray ? (try ndims(T) catch; nothing end) : 0
     compatible = T <: Number && S isa Type && S <: Real ||
         T <: Array && S isa Type && S <: AbstractArray &&
@@ -6700,7 +6701,7 @@ function _jax_integer_divisor!(ctx, f, x, y; broadcast = nothing)
     X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
     X isa Type && X <: Integer && Y isa Type && Y <: Integer || return
     b = y.static ? _jax_constant_real(y.code) : nothing
-    overflow = f === div && X === Y && X <: Signed && isconcretetype(X)
+    overflow = f === div && X === Y && X <: Signed && isbitstype(X)
     b !== nothing && b != 0 && !(overflow && b == -1) && return
     api = ctx.host !== nothing || x.static && y.static ? "np" : "jnp"
     u, v = _py_atom(x.code), _py_atom(y.code)
@@ -6973,6 +6974,14 @@ ragged metadata, with the executable `examples/jax_translations.jl` example.
 """
 _jax_function_call(ctx::_JaxContext, f, args::Vector{_PyVal}) =
     _jax_traceable_or_lowered(ctx, f, args)
+_jax_bigint_error(ctx) = _jax_error(
+    "JAX cannot represent arbitrary-precision BigInt values. Use a fixed-width ",
+    "integer if the values fit, or run the kernel natively", _jax_where(ctx))
+function _jax_function_call(ctx::_JaxContext, ::typeof(big), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T <: Integer &&
+        _jax_return_type(big, Any[only(args).T]) === BigInt && _jax_bigint_error(ctx)
+    _jax_traceable_or_lowered(ctx, big, args)
+end
 function _jax_traceable_or_lowered(ctx::_JaxContext, f, args::Vector{_PyVal})
     # Recorded/provider source preserves the authored diagnostic even when
     # Julia infers that the helper never returns.
@@ -7939,6 +7948,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(_plate_repeated_logsumexp
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_PyVal})
     x = only(args)
+    x.T isa Type && x.T <: Number && return _jax_literal(1)
     ctx.host === nothing || return _host_length(ctx, x)
     _jax_group_rows(x) && return _jax_integer_interval(
         _PyVal(x.field_extents[1], Int), "0", _py_atom(x.code) * ".shape[0]")
@@ -7971,6 +7981,7 @@ end
 # is data has no static shape entry.
 function _jax_function_call(ctx::_JaxContext, ::typeof(size), args::Vector{_PyVal})
     x = args[1]
+    length(args) == 1 && x.T isa Type && x.T <: Number && return _PyVal("()", Tuple{}, true)
     if _jax_outer_rows(x) || _jax_group_rows(x)
         n = _jax_function_call(ctx, length, [x])
         length(args) == 1 && return _PyVal("(" * n.code * ",)", Tuple{Int}, n.static)

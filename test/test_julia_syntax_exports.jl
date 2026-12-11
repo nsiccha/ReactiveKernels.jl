@@ -71,6 +71,25 @@ end
     constant = 1 / 0
     return ratio, constant
 end
+@kernel row_reads(x::Vector{Float64}, A::Matrix{Float64}) = begin
+    r = x'
+    dims = size(r)
+    n = length(r)
+    entry = r[1, 2]
+    flat = vec(r * A)
+    flipped = permutedims(x)
+    return dims, n, entry, flat, flipped
+end
+@kernel scalar_values(a::Float64) = begin
+    n = length(a)
+    dims = size(a)
+    text = "NaN"
+    label = :sym
+    absent = nothing
+    unknown = missing
+    wide = big(1)
+    return n, dims, text, label, absent, unknown, wide
+end
 
 @testset "exported adjoints, data-dependent lengths and Julia errors" begin
     have = (:x, :A)
@@ -92,6 +111,17 @@ end
         end
         empty_row = ReactiveKernels.js_source(rows; have = (:x,), want = :row)
         @test only(ReactiveKernels.js_run(empty_row, :kernel, [(Float64[],)])).value == Float64[]'
+        reads = ReactiveKernels.js_source(row_reads; have, want = (:dims, :n, :entry, :flat, :flipped))
+        for vectors in (:array, :float64array)
+            got = only(ReactiveKernels.js_run(reads, :kernel, [args]; vectors)).value
+            @test Tuple(got[1]) == size(x')
+            @test got[2:end] == (length(x'), x'[1, 2], vec(x' * A), permutedims(x))
+        end
+        scalars = ReactiveKernels.js_source(scalar_values; have = (:a,), want = (:n, :dims, :text, :label))
+        n, dims, text, label = only(ReactiveKernels.js_run(scalars, :kernel, [(1.5,)])).value
+        @test (n, Tuple(dims)) == (length(1.5), size(1.5))
+        @test text == "NaN"
+        @test label === :sym
     end
 
     @test_throws BoundsError read_at(x, 0)
@@ -132,12 +162,15 @@ end
     division = jax_source(integer_division; have = (:n, :k),
         functions = (quotient = :quotient, remainder = :remainder, modulus = :modulus))
     floating = jax_source(zero_divisor; have = (:x,), want = (:ratio, :constant))
+    scalars = jax_source(scalar_values; have = (:a,), want = (:n, :dims, :absent, :unknown))
+    @test last.(only(scalars.functions).outputs) == [Int, Tuple{}, Nothing, Missing]
+    @test_throws ReactiveKernels.JAXEmissionError jax_source(scalar_values; have = (:a,), want = :wide)
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON not set"
     else
         mktempdir() do dir
             for (name, src) in pairs((; row_source, slices, index, source, gather, branch,
-                                      power, dotted, logged, domains, division, floating))
+                                      power, dotted, logged, domains, division, floating, scalars))
                 write(joinpath(dir, string(name, ".py")), src)
             end
             # One interpreter covers eager and traced calls, including a
@@ -145,7 +178,7 @@ end
             program = """
             import jax, jax.numpy as jnp, numpy as np
             import row_source, slices, index, source, gather, branch, power, dotted, logged
-            import domains, division, floating
+            import domains, division, floating, scalars
 
             def fails(kind, f, *args):
                 try:
@@ -157,6 +190,8 @@ end
                 raise AssertionError("expected " + kind)
 
             x, A = $(_rk_py_input(x)), $(_rk_py_input(A))
+            for f in (scalars.kernel, jax.jit(scalars.kernel)):
+                assert f(1.5) == (1, (), None, None)
             for got, ref in zip(jax.jit(row_source.kernel)(x, A), $(_rk_py_input(expected)), strict=True):
                 np.testing.assert_array_equal(got, ref)
             assert row_source.kernel(x[:0], A[:0])[0].shape == (1, 0)

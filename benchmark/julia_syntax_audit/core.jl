@@ -114,6 +114,10 @@ function classify(jl, ok, value, message; target = :native, declared = nothing)
     if ok && jlok
         _same(value, jlvalue) && return "same"
         _encoded(Val(target), jlvalue, value) && return "encoded"
+        # JAX uses None for singleton values. The declared output type
+        # distinguishes Julia's missing from nothing.
+        target === :jax && jlvalue === missing && value === nothing &&
+            declared === Missing && return "encoded"
         # Stacked rows encode nested vectors only when the module still
         # declares nested vectors. A change to a matrix would lose an axis
         # of Julia's indexing semantics even if its entries matched.
@@ -153,6 +157,8 @@ def load(path, tag):
     spec.loader.exec_module(m)
     return m
 def jl(x):
+    if x is None:
+        return "nothing"
     if isinstance(x, dict):
         return "Dict(" + ", ".join(repr(k).replace("'", '"') + " => " + jl(v) for k, v in x.items()) + ")"
     if isinstance(x, tuple):

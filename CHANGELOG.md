@@ -74,6 +74,12 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   `v' * M` as one-row matrices, including a 1×0 row for an empty vector.
   Return `vec(v' * M)` to request a vector. `js_run` also decodes a returned
   matrix transpose as a matrix.
+- JavaScript supports `size(v')`, `length(v')`, `v'[1, j]`, `vec(v')` and
+  `permutedims(v)`. `js_run` decodes string and symbol outputs using the
+  declared type, including strings such as `"NaN"`.
+- For a number `a`, JAX and JavaScript give `length(a) == 1` and the empty
+  shape `size(a) == ()`. JAX reports that `big(1)` needs an arbitrary-precision
+  integer. Use a fixed-width integer if the values fit or run it natively.
 - **Breaking:** a bare JAX output such as `picked = x[mask]` or `x[lo:hi]`
   now has its Julia length in eager calls. Under `jax.jit`, a shorter
   data-dependent result raises an error. Use `want = (picked = :picked,)`

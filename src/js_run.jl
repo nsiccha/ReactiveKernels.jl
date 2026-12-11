@@ -208,7 +208,7 @@ function _js_run_output_types(outputs)
     types
 end
 const _JS_RUN_TYPES = Dict{String,Any}(string(T) => T for T in
-    (Float64, Int64, Bool, Vector{Float64}, Vector{Int64}, Vector{Bool},
+    (Float64, Int64, Bool, String, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool},
      Matrix{Float64}, Matrix{Int64}, Matrix{Bool}, BitVector, BitMatrix))
 function _js_run_type(name)
     T = get(_JS_RUN_TYPES, name, nothing)
@@ -249,6 +249,8 @@ _js_run_number(x::Real) = Float64(x)
 _js_run_number(x::String) = x == "NaN" ? NaN : x == "Infinity" ? Inf : x == "-Infinity" ? -Inf :
     x == "-0" ? -0.0 : throw(JSRunError("the module returned the string $(repr(x)) where a number was expected"))
 _js_run_value(::Type{Float64}, x) = _js_run_number(x)
+_js_run_value(::Type{String}, x::String) = x
+_js_run_value(::Type{Symbol}, x::String) = Symbol(x)
 _js_run_value(::Type{Int64}, x) = (v = _js_run_number(x); isinteger(v) ? Int64(v) :
     throw(JSRunError("the module returned $v where an Int64 was expected")))
 _js_run_value(::Type{Bool}, x) = x isa Bool ? x :

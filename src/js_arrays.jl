@@ -366,8 +366,17 @@ function _js_array_call(ir, f, args, T)
         return _js_matrix_literal(ir, f, args[1:1], args[2:end], T)
     end
     any(_js_isslice, args) && return _js_slice_call(ir, f, args, T)
-    isempty(args) || _js_ismatrix(args[1]) || return nothing
+    isempty(args) && return nothing
     m = args[1]
+    if _js_scalar(m) && length(args) == 1
+        f === length && return _js_static(1)
+        f === size && return _JsTuple(Any[], Tuple{})
+    end
+    if !_js_ismatrix(m)
+        f in (size, length, firstindex, lastindex, axes, getindex) || return nothing
+        _js_rowlike(m) || _js_matlike(m) || return nothing
+        _js_rowlike(m) && (m = _js_row_matrix(mod, m))
+    end
     if f === getindex && length(args) == 3
         i, j = args[2], args[3]
         _js_isint(i) && _js_isint(j) && return _js_fcall(ir, _js_use!(mod, :_rk_at2), Any[m, i, j], T)
