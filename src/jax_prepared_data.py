@@ -7,9 +7,9 @@ class PreparedData(collections.abc.Mapping):
 
     As a JAX pytree its leaves are one flat array per dtype, which hold every
     NumPy array and scalar, followed by any other value as its own leaf (a JAX
-    array keeps its device). A static value (a `StaticInt`, a string or an
-    array of strings) is part of its structure, not a leaf, so a new one
-    traces a jitted function again. A Python number that `PREPARED` declares a scalar
+    array keeps its device). A static value (an integer that sets a shape, a
+    string or an array of strings) is part of its structure, not a leaf, so a
+    new one traces a jitted function again. A Python number that `PREPARED` declares a scalar
     is held at that dtype too: reading it gives the Python number, rounded to
     the declared width, and inside a traced function it is a scalar of that
     dtype rather than a weakly typed one. A number the declared dtype cannot
