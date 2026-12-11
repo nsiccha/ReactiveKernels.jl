@@ -16,7 +16,7 @@ the bound Julia model retains its original inputs.
 
 Resolve the consumer environment with the canonical ecosystem resolver and
 clean, exact RK, RKPPL, BRM and Enzyme snapshots. The accepted run uses RK
-0.1.671, RKPPL `0845fb80355b7230fac06c05af9ee4d1b35dfa46`, BRM
+0.1.672, RKPPL `0845fb80355b7230fac06c05af9ee4d1b35dfa46`, BRM
 `adea4888cccec76912c57e0ebe89ab5ecf56c8cc` and Enzyme.jl dogfood
 `3f3e70f47ba7aaa26b7ad78c28ae74422ac510a9`, whose declared native library is
 `67292cb8ffc9d720016e3a71ea35890855a74f12` (LLVM 15). RKPPL and BRM name

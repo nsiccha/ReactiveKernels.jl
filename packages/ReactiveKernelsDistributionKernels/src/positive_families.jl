@@ -111,12 +111,16 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 """
 @kernel chi(nu::Float64) = begin
     shape::Float64 = nu / 2
-    log_gamma_shape::Float64 = loggamma(shape)
+    # Guarded as gamma's normalizer is: loggamma of a negative shape throws
+    # or is finite, and the density below rejects such a shape before it.
+    log_gamma_shape::Float64 = shape > 0 ? loggamma(shape) : Inf
     log_normalizer::Float64 = (1 - shape) * log(2.0) - log_gamma_shape
-    logpdf(x::Float64)::Float64 =
-        x < 0 ? -Inf : (x == Inf ? -Inf : (x == 0 ?
+    # Outside nu > 0 (NaN included) the density is -Inf with a zero slope, as
+    # chi_squared's and gamma's are.
+    logpdf(x::Float64)::Float64 = nu > 0 ?
+        (x < 0 ? -Inf : (x == Inf ? -Inf : (x == 0 ?
             (nu == 1 ? log_normalizer : (nu < 1 ? Inf : -Inf)) :
-            log_normalizer + (nu - 1) * log(x) - 0.5x^2))
+            log_normalizer + (nu - 1) * log(x) - 0.5x^2))) : -Inf
     # x = Inf returns the constant tail before 0.5x^2, whose slope in x is
     # infinite there.
     logcdf(x::Float64)::Float64 = x <= 0 ? -Inf : (x == Inf ? 0.0 :
