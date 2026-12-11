@@ -21,6 +21,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.667
+
+- `jax_source`: the static prepared values `StaticInt`, `StaticStr` and
+  `StaticArray` are defined once per Python process. The first emitted module
+  to run their definitions keeps them in `sys.modules`, under a key derived
+  from those definitions, and every later module takes them from there, also
+  one run inside a function, as ReactiveKernelMethods runs each kernel's
+  module. Results of separately emitted modules that hold equal prepared
+  labels are then one pytree structure, so they meet in `jax.lax.cond`,
+  `scan` and `while_loop` and share `jax.jit` traces. Before, each module
+  defined the classes itself, and `cond` raised `TypeError: cond branch
+  outputs must have the same pytree structure` (`left.StaticArray` against
+  `right.StaticArray`). A module whose definitions differ, from a release that
+  changes them, keeps classes of its own. Pickled prepared data name the
+  module that defined the classes.
+
 ## 0.1.666
 
 - Portable C++ hands a record's storage over field by field. A helper that

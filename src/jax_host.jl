@@ -1942,6 +1942,47 @@ end
 
 # --- prepare_data ---------------------------------------------------------------------
 
+# The Python names `_jax_process_shared`'s blocks bind besides the ones they
+# share, which no other name of a module takes.
+const _JAX_PROCESS_SHARED_NAMES = ("_rk_shared", "_rk_sys", "_rk_types")
+
+# The helper `text`, which defines the pytree node types `names` that a value
+# of the prepared data, and so a function's result, can hold, run once per
+# Python process. JAX compares pytree structures by node type, so when each
+# module defined these classes itself, equal values that two modules
+# prepared were different structures: `jax.lax.cond`, `scan` and
+# `while_loop` refused to join them, and `jax.jit` cached them apart (snag
+# `static-prepared-476eb0b9`, where ReactiveKernelMethods joins kernels of
+# separately emitted modules in `jax.lax.cond`). The first module a process
+# runs with this `text` defines `names` and keeps them in `sys.modules` under
+# a key derived from `text`; every later module takes them from there, also
+# one another `jax_source` call emitted or one run inside a function, as
+# ReactiveKernelMethods runs each kernel's module. A different `text` (from a
+# release that changed it) has another key, so its values stay a type of
+# their own. The classes keep the first module's name, which pickle uses to
+# find them.
+function _jax_process_shared(name::AbstractString, text::AbstractString, names)
+    key = repr("_reactivekernels_" * name * "_" * bytes2hex(SHA.sha256(text))[1:16])
+    lines = String[
+        "import sys as _rk_sys",
+        "import types as _rk_types",
+        "",
+        "# Defined once per Python process, by the first module to run this block,",
+        "# so that the values every module builds are one JAX pytree type.",
+        "_rk_shared = _rk_sys.modules.get(" * key * ")",
+        "if _rk_shared is None:"]
+    for line in split(rstrip(text), '\n')
+        push!(lines, isempty(line) ? "" : "    " * line)
+    end
+    append!(lines, [
+        "",
+        "    _rk_shared = _rk_types.ModuleType(" * key * ")",
+        "    _rk_shared.__dict__.update(" * join((n * "=" * n for n in names), ", ") * ")",
+        "    _rk_shared = _rk_sys.modules.setdefault(" * key * ", _rk_shared)"])
+    append!(lines, [n * " = _rk_shared." * n for n in names])
+    join(lines, "\n") * "\n"
+end
+
 # The host-side helper that pads a ragged value (a list of arrays) for the
 # JAX functions.
 # A prepared integer scalar (a parameter block's end, a scan length, a level
@@ -1952,7 +1993,7 @@ end
 # retracing only for a new value. An `int` reads as the default integer, so a
 # `Bool` or a sized integer (`Int32`, `UInt8`) also records its declared
 # dtype, which a declared-argument check reads (`_rk_static_array`).
-const _JAX_STATIC_INT = """
+const _JAX_STATIC_INT = _jax_process_shared("StaticInt", """
 class StaticInt(int):
     \"\"\"An integer of the prepared data that sets a shape or decides a branch.
 
@@ -1979,7 +2020,7 @@ class StaticInt(int):
 
 jax.tree_util.register_pytree_node(StaticInt, lambda s: ((), (int(s), s.declared_dtype)),
                                    lambda aux, _: StaticInt(*aux))
-"""
+""", ("StaticInt",))
 
 function _host_static_int!(mod)
     haskey(mod.helper_names, (:helper, "StaticInt")) && return nothing
@@ -2005,7 +2046,9 @@ _host_only(@nospecialize(T)) = T isa Type &&
 # A string, or an array of strings or other host values, of the prepared
 # data as `jax.jit` takes it: static, a pytree node without leaves, as a
 # `StaticInt` is, compared by its contents.
-const _JAX_STATIC_HOST = """
+const _JAX_STATIC_HOST_NAMES =
+    ("StaticArray", "StaticStr", "_RKStaticKey", "_rk_static_view", "_rk_static_key", "_rk_static")
+const _JAX_STATIC_HOST = _jax_process_shared("static_host", """
 class StaticArray(np.ndarray):
     \"\"\"An array of the prepared data that no JAX array can hold (strings, labels).
 
@@ -2086,15 +2129,13 @@ def _rk_static(value):
 jax.tree_util.register_pytree_node(StaticArray, lambda a: ((), _rk_static_key(a)),
                                    lambda key, _: _rk_static_view(key))
 jax.tree_util.register_pytree_node(StaticStr, lambda s: ((), str(s)), lambda s, _: StaticStr(s))
-"""
+""", _JAX_STATIC_HOST_NAMES)
 
 # The prepared value `code` of type `T` (`_host_only`) as `prepare_data`
 # returns it, static.
 function _host_static_value(mod, code::AbstractString)
     _jax_module_helper!(mod, "_rk_static", _JAX_STATIC_HOST)
-    for name in ("StaticArray", "StaticStr", "_RKStaticKey", "_rk_static_view", "_rk_static_key")
-        push!(mod.used, name)
-    end
+    union!(mod.used, _JAX_STATIC_HOST_NAMES)
     "_rk_static(" * code * ")"
 end
 

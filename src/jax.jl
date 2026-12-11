@@ -12950,7 +12950,7 @@ end
 function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::String, prepare;
                            function_docs, source_regions, rejecting, layout)
     append!(mod.regions, source_regions)
-    union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"))
+    union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES)
     bodies = String[]
     functions = JAXFunction[]
     if prepare === nothing
