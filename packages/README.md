@@ -28,8 +28,8 @@ semantics. Compatibility examples are isolated from current authoring examples.
 ## ReactiveKernelsPPL
 
 ReactiveKernelsPPL, the thin PPL compiler that turns `@rkppl` models into
-fittable `@kernel` programs, lived in this directory until version 0.1.396. It
-now has its own repository,
+fittable `@kernel` programs, used to live in this directory. It now has its
+own repository,
 [nsiccha/ReactiveKernelsPPL.jl](https://github.com/nsiccha/ReactiveKernelsPPL.jl),
 with its full history, its tests and its documentation at
 <https://nsiccha.github.io/ReactiveKernelsPPL.jl/>. Changes to it land there.
