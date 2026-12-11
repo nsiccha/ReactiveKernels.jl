@@ -156,7 +156,7 @@ C linkage cannot. Inactive checks remain inactive.
 
 `CppEmissionError` identifies unsupported source and its recipe. Both runtimes
 reject noncontiguous inputs, runtime callables, dynamic tuple indices,
-named-column history, stepped ranges and writes to borrowed inputs.
+named-column history, constructing stepped ranges and writes to borrowed inputs.
 The exception runtime additionally rejects matrix/tuple inputs and outputs,
 multiple WANTs, owned aliases, locals holding both owned and borrowed arrays,
 array-valued tuple fields or scan carries, and Boolean scan history.
