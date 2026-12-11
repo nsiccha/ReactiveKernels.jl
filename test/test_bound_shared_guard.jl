@@ -455,5 +455,19 @@ end
             @test iszero(calls[])
         end
     end
+    # Binding the arguments adds no per-row code: longer bound data must not
+    # replicate the arm's emitted body, and empty data stays valid.
+    for policy in (:taken, :all), model in (written_argument, computed_argument)
+        sizes = map((0, 7, 257)) do n
+            y = collect(range(0.25; step = 0.125, length = n))
+            flag = isodd.(eachindex(y))
+            calls[] = 0
+            q = prepare(model; want = :total, bound = (; y, flag), branch_arms = policy)
+            @test calls[] == count(flag)
+            n == 0 && @test q(0.5) == 0.0
+            nodes(code_expr(q))
+        end
+        @test sizes[2] == sizes[3]
+    end
 end
 end # module
