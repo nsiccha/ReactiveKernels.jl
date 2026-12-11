@@ -93,7 +93,7 @@ in_band_source(; kwargs...) =
                 points = jnp.array([2.0, 3.5, 1.2, 2.5])
                 jaxpr = jax.make_jaxpr(jax.vmap(jax.value_and_grad(density)))(points)
                 assert callbacks(jaxpr) == 0 and not jaxpr.effects, jaxpr.effects
-                v, g = jax.block_until_ready(chains(points))
+                v, g = map(np.asarray, jax.block_until_ready(chains(points)))
                 np.testing.assert_allclose(v[0], native, rtol=1e-12)
                 np.testing.assert_allclose(g[[0, 3]], [gradient(2.0), gradient(2.5)], rtol=1e-12)
                 # Each failing chain alone answers NaN: the plate check
