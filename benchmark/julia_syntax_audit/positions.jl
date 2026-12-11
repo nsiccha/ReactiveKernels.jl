@@ -5,12 +5,12 @@
 #   julia --project=<env> benchmark/julia_syntax_audit/positions.jl <position>[,<position>...] [limit]
 #
 # Julia's meaning of each statement, with `nl` the Normal log density:
-#   y .~ Normal.(e, s)       e a number, or an array of y's size: sum(nl.(y, e, s))
+#   y .~ Normal.(e, s)       e broadcasts to exactly y's axes: sum(nl.(y, e, s))
 #   q ~ Normal(e, 1)         e a number: nl(q, e, 1); anything else is a MethodError
-#   q[1:3] .~ Normal.(e, 1)  e a number or a 3-vector: sum(nl.(q, e, 1))
+#   q[1:3] .~ Normal.(e, 1)  e broadcasts to exactly q's axes: sum(nl.(q, e, 1))
 #   y[i] ~ Normal(sum(c), s) c the cell's value for index i, whatever Julia gives
-# A value of another shape has no entry-by-entry reading; the row is `shape`
-# when RKPPL refuses it and DIFFERENT when RKPPL scores something else.
+# An incompatible shape scores as `shape` on refusal, `wide` if RKPPL scores
+# the expanded broadcast, and DIFFERENT for any other accepted result.
 include(joinpath(@__DIR__, "harness.jl"))
 
 const Y = [0.1, 0.4, -0.3]
@@ -92,7 +92,20 @@ function position_model(ex, position::Symbol)
 end
 
 _real(x) = x isa Real
-_reals(x, n) = x isa AbstractArray{<:Real} && size(x) == (n,)
+
+# Decision 0ydpxx9 allows singleton expansion and rejects extra result axes.
+function _fits_location(lhs, x)
+    _real(x) && return true
+    x isa AbstractArray{<:Real} || return false
+    try
+        return Base.Broadcast.combine_axes(lhs, x) == axes(lhs)
+    catch err
+        err isa DimensionMismatch || rethrow()
+        return false
+    end
+end
+
+_same_score(x, y) = isapprox(x, y; rtol = 1e-9, atol = 1e-10, nans = true)
 
 # Julia's meaning: (:value, log density), (:refuse, why) or (:shape, why).
 function expected(ex, position::Symbol, env)
@@ -115,15 +128,14 @@ function expected(ex, position::Symbol, env)
     jl.ok || return (:refuse, jl.message)
     e = jl.value
     if position in (:observation, :named_observation)
-        (_real(e) || _reals(e, 3)) && return (:value, sum(nl.(Y, e, S)))
+        _fits_location(Y, e) && return (:value, sum(nl.(Y, e, S)))
     elseif position === :scalar_prior
         _real(e) && return (:value, standard + nl(env.q, e, 1))
         return (:refuse, "Normal($(_shape(e)), 1) has no method")
     elseif position === :array_prior
-        (_real(e) || _reals(e, 3)) && return (:value, standard + sum(nl.(env.q, e, 1)))
+        _fits_location(env.q, e) && return (:value, standard + sum(nl.(env.q, e, 1)))
     end
-    # Julia's own broadcast of the scoring over that value, where it has one:
-    # every entry of the left side is then scored under several laws.
+    # Keep Julia's score for identifying a broadcast that expands the left side.
     wide = try
         position === :array_prior ? standard + sum(nl.(env.q, e, 1)) : sum(nl.(Y, e, S))
     catch
@@ -166,7 +178,7 @@ function probe_position(ex, position::Symbol)
     accepted, value, message = rk
     class = if kind === :value
         !accepted ? "unsupported" :
-            isapprox(value, want; rtol = 1e-9, atol = 1e-10) ? "same" : "DIFFERENT"
+            _same_score(value, want) ? "same" : "DIFFERENT"
     elseif kind === :refuse
         accepted ? "ACCEPTS" : "refuse"
     elseif !accepted
@@ -174,7 +186,7 @@ function probe_position(ex, position::Symbol)
     else
         # `wide`: RKPPL scores Julia's broadcast, wider than the left side.
         wide = verdict[3]
-        wide isa Real && isapprox(value, wide; rtol = 1e-9, atol = 1e-10) ? "wide" : "DIFFERENT"
+        wide isa Real && _same_score(value, wide) ? "wide" : "DIFFERENT"
     end
     return (; class, expr = replace(string(ex), r"\s*\n\s*" => " "),
         julia = kind === :value ? string("log density ", round(want; sigdigits = 10)) : string(want),

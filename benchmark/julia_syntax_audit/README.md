@@ -16,10 +16,12 @@ A row's class is one of
 - `unsupported`: Julia has a value and the package refuses;
 - `ACCEPTS`: Julia rejects the form and the package returns a value;
 - `DIFFERENT`: both return a value and they differ;
-- `wide` (law arguments): the package scores Julia's broadcast of the laws
-  against the left side of `.~`, which has more entries than the left side;
-- `shape` (law arguments): the value's shape does not broadcast against the
-  left side, and the package refuses.
+- `wide` (law arguments) means the package scores a broadcast that expands
+  the left side of `.~` or changes its rank.
+- `shape` (law arguments) means the location cannot broadcast to exactly
+  the left side's axes and the package refuses. A singleton axis can expand
+  to the corresponding left axis. Matching NaN scores compare equal only
+  within the same shape check.
 
 ## RKPPL
 
