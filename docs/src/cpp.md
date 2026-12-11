@@ -262,7 +262,7 @@ storage. Their allocations are released when the call returns, also on
 error, or kept for the next call in a [workspace](cpp-workspace.md). A loop
 also frees, as each iteration begins, what it allocated that no local
 assigned in it still holds (0.1.536 and later), so peak storage does not grow
-with the iteration count ([details](cpp-translations.md)).
+with the iteration count ([details](cpp-workspace.md#Storage-within-a-call)).
 Scalar-element array scan carries work. Portable arrays also hold
 [numerical records and nested arrays](cpp-arrays.md#nested-results-and-stacking).
 Borrowed arrays remain read-only.

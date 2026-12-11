@@ -139,48 +139,8 @@ also after a conditional or loop on some path through which it may have been
 assigned the input. Each such assignment allocates its copy. The exception runtime has no local for an array that is
 owned on one path and borrowed on another, and refuses one.
 
-In the portable runtime an array lives until the call returns, except in a
-loop (0.1.536 and later): `while` and `for` loops, scans, plates, generator
-reductions and a broadcast's element loop mark the call's storage before
-they start. When each iteration begins, and after the loop, they free what
-was allocated since the mark unless a local assigned in the loop still holds
-it, such as the new value of a rebound local or an alias of its previous
-one. Peak storage then follows the arrays one iteration keeps live, not the
-iteration count. Each iteration still allocates its new arrays, and a loop
-whose code allocates nothing gets no mark.
-
-[Nested results](cpp-arrays.md#nested-results-and-stacking) retain storage.
-
-The portable runtime also hands over storage that only one name holds at that
-name's last read (0.1.543 and later), where a copy would be the only other
-holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`. It
-is held by a computed argument, by a local assigned once and read once in the
-same loop body or function, or by a plan value one recipe input reads. A
-kernel, authored source, `copy` or `identity` takes it, and so does a kernel
-parameter read once outside any loop or closure. A `copy` of storage taken
-this way is that storage: a kernel that copies a fresh workspace before
-writing it writes the caller's allocation, and returns the same values with
-one array fewer. Everything else keeps its copy, including a name read again
-or read in a loop or closure its value comes from outside of, a value the
-kernel also returns, and an argument of a loop body, an ODE right-hand side or
-a branch, which may read it again. A declared-type check reads no runtime
-value and does not count. The exception runtime copies as before.
-
-Element accesses of an array of numbers copy what they read, so a local
-read whole once after accessing its elements, such as `X = copy(W)` written
-row by row and then returned, still hands its storage over at that read
-(0.1.666 and later). A record hands its storage over field by field: a tuple
-literal holds its arrays' storage alone when each array is fresh or a local's
-last read, and a name holding such a record, read only field by field with
-each field read once, gives each field's storage to that field's reader. A
-field read is `p[1]`, `p.rows`, a destructuring `(X, c) = p`, or a call that
-passes `p` to a kernel reading only some of its fields, as a resolved
-method's kernel calls its children. So a helper returning a fresh window in
-a tuple, `(X, count)`, hands `X` to a caller's `copy(p[1])`. A field read
-twice or by two kernels, a record that is also read whole, and a read in a
-loop keep their copies. A call of a `@traceable` function takes storage like
-an authored source when its argument types select a source that is lowered
-as one call.
+How long the portable runtime keeps an array, and when one name's storage
+passes to another, is in [C++ workspaces](cpp-workspace.md#Storage-within-a-call).
 
 A called kernel that rebinds its array parameter rebinds only its own: the
 caller's local keeps its value. In the exception runtime the parameter then

@@ -1,7 +1,7 @@
 module CppFieldOwnershipTests
 
 # Storage that only one name holds passes on at that name's last read
-# (docs/src/cpp-translations.md), field by field for a record: a helper that
+# (docs/src/cpp-workspace.md), field by field for a record: a helper that
 # copies a borrowed window, writes rows into the copy and returns it in a
 # tuple hands the copy on, and a caller that takes the field through a copy,
 # directly or through a child kernel called with the whole tuple (as a

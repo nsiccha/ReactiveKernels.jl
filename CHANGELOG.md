@@ -24,10 +24,12 @@ are recorded in the git history only.
   with the whole tuple that reads only that field, as a resolved method's
   kernel calls its children. The PreWarmupHMC window update now keeps one
   copy, of its borrowed input, instead of two. A local read whole after
-  element accesses, and an argument of a `@traceable` function whose source
-  lowers as one call, hand their storage over too. A field read twice or by
-  two kernels, a record also read whole, and a read in a loop keep their
-  copies (docs/src/cpp-translations.md).
+  element accesses, and an argument of a `@traceable` function that its
+  recorded source translates, hand their storage over too. A field read
+  twice or by two kernels, a record also read whole, and a read in a loop
+  keep their copies (docs/src/cpp-workspace.md, "Storage within a call").
+  That section moves there from docs/src/cpp-translations.md, which was at
+  the guide word limit.
 
 ## 0.1.665
 

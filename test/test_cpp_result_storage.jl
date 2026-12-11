@@ -5,7 +5,7 @@ module CppResultStorageTests
 # one, a view of an input, from that input; it copies a borrowed one only
 # where an output buffer overlaps it (docs/src/cpp-aggregate.md). Storage only one name holds passes on at that
 # name's last read, so a kernel copying a fresh workspace writes it in place
-# (docs/src/cpp-translations.md). Peaks are measured by wrapping the shared
+# (docs/src/cpp-workspace.md). Peaks are measured by wrapping the shared
 # library's own `malloc`, `calloc` and `free`.
 
 using ReactiveKernels, Test, Libdl
