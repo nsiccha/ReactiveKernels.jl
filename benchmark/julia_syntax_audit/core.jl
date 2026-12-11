@@ -50,7 +50,13 @@ const GROUPS = Dict{String,Function}(
             :sum, :mean, :maximum, :length, :prod, :cumsum, :size, :norm, :transpose, :adjoint,
             :vec, :reverse, :first, :last, :diff, :sort)),
         unary_dotted((:exp, :log, :sqrt, :abs, :logistic))),
-    "special" => special,
+    # Keep the shared list, then probe failures with runtime operands as
+    # well. A Python literal can raise where a device operation returns NaN.
+    "special" => () -> vcat(special(), Any[
+        :(log(b)), :(log2(b)), :(log10(b)), :(log1p(-a)), :(asin(a)), :(acos(a)),
+        :(acosh(b)), :(atanh(a)), :(log.(w)), :(log1p.(w)), :(asin.(v)),
+        :(b ^ 0.5), :(w .^ 0.5), :(n ÷ (k-k)), :(n % (k-k)), :(mod(n,k-k)),
+        :(1:0), :(v[1:-1]), :(X[2:1, :]), :(v[n+1]), :(v[[0, n]]), :(v[1:4])]),
     "transpose" => () -> Any[:(v'), :(transpose(v)), :(adjoint(v)), :(v' * w),
         :(v * v'), :(v * w'), :(v * transpose(w)), :(transpose(v) * w),
         :(v' * M), :(v' * M * w), :(M * v), :(sum(v * v')), :(size(v')),
@@ -103,14 +109,20 @@ _encoded(::Val{:jax}, x::NamedTuple, y::Dict) =
     length(x) == length(y) && all(haskey(y, string(k)) && _same(v, y[string(k)]) for (k,v) in pairs(x))
 _encoded(::Val{:jax}, x::Char, y::Integer) = y == reinterpret(UInt32, x)
 _encoded(::Val{:jax}, x::Symbol, y::String) = y == string(x)
-_encoded(::Val{:jax}, x::AbstractVector{<:AbstractVector}, y::AbstractMatrix) =
-    length(x) == size(y, 1) && all(_same(x[i], y[i, :]) for i in eachindex(x))
-
-function classify(jl, ok, value, message; target = :native)
+function classify(jl, ok, value, message; target = :native, declared = nothing)
     jlok, jlvalue, _ = jl
     if ok && jlok
         _same(value, jlvalue) && return "same"
         _encoded(Val(target), jlvalue, value) && return "encoded"
+        # Stacked rows encode nested vectors only when the module still
+        # declares nested vectors. A change to a matrix would lose an axis
+        # of Julia's indexing semantics even if its entries matched.
+        if target === :jax && jlvalue isa AbstractVector{<:AbstractVector} &&
+           declared isa Type && declared <: AbstractVector{<:AbstractVector} &&
+           value isa AbstractMatrix && size(value, 1) == length(jlvalue) &&
+           all(_same(jlvalue[i], value[i, :]) for i in eachindex(jlvalue))
+            return "encoded"
+        end
         return "DIFFERENT"
     end
     ok && return "ACCEPTS"
@@ -148,6 +160,10 @@ def jl(x):
     if isinstance(x, list):
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     x = np.asarray(x)
+    if x.ndim > 1:
+        # A list of rows loses the trailing dimensions of a 0-by-n result.
+        entries = ", ".join(jl(v) for v in x.ravel(order="F"))
+        return "reshape([" + entries + "], " + repr(x.shape) + ")"
     if x.ndim > 0:
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     v = x.item()
@@ -237,6 +253,8 @@ function run_group(group::String, limit::Int)
         # JAX: emitted now, evaluated in one Python process below
         try
             src = Base.invokelatest(jax_source, spec; have = Tuple(names), want = :out)
+            entry = only(f for f in src.functions if f.name == "kernel")
+            row[:declared] = last(only(entry.outputs))
             path = joinpath(dir, "form_$i.py")
             write(path, src)
             push!(jax_cases, (i, path, "[" * join(map(_rk_py_input, values), ", ") * "]"))
@@ -292,7 +310,8 @@ function run_group(group::String, limit::Int)
                 message = string("[python value] ", value.text)
                 rows[i][:jax] = (classify(jl, false, nothing, message), message)
             elseif parts[2] == "ok"
-                rows[i][:jax] = (classify(jl, true, value, ""; target = :jax), _describe(true, value, ""))
+                rows[i][:jax] = (classify(jl, true, value, ""; target = :jax,
+                    declared = rows[i][:declared]), _describe(true, value, ""))
             else
                 message = string("[python] ", parts[4])
                 rows[i][:jax] = (classify(jl, false, nothing, message), message)
