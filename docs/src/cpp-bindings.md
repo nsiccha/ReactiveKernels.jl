@@ -136,6 +136,15 @@ what it allocated. A vector result is a typed array (`Float64Array`,
 nonzero status throws `RKEntryError`, whose `entry` and `status` name the
 call. The module also exports `entries`, the ports and types it binds.
 
+A typed array input that can only hold values its input accepts is copied
+in one step (ReactiveKernels 0.1.652 and later): one of the input's own
+type (`Float64Array` for `Float64`, `BigInt64Array` for `Int64`, and so
+on), any typed array of numbers for `Float64` and `Float32`, or a narrower
+integer typed array for `Int32` and `UInt32`. An array, any other typed
+array and every `Bool` input are checked element by element. A large
+input, such as a result passed back, is therefore cheapest as a typed
+array, which the numeric results already are.
+
 ## Records
 
 A record entry takes the same inputs, keyed by HAVE port. Within a port, a
