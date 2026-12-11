@@ -23,28 +23,18 @@ are recorded in the git history only.
 
 ## 0.1.676
 
-- `jax_source(spec; functions, rejecting, runtime_checks = :nan)` emits the
-  functions `rejecting` names with no host callback. Their runtime checks
-  (a `DomainError` argument check, a shape check) become `checkify` checks,
-  and a failed one answers NaN in that `jax.vmap` lane alone (`-inf` where a
-  numerical failure came first). Natively the check throws, so this is a
-  departure the caller opts into. A compiled function with any host
-  callback, even one that never runs, takes JAX's Python dispatch path on
-  every call instead of its C++ one, which costs a sampler's per-chain
-  gradient time on each call. An ODE solve's diffrax checks are Equinox host
-  callbacks too, which `EQX_ON_ERROR=nan` turns into NaN. Such a module defines
-  `explain(f, *args, **kwargs)`, which evaluates `f` with those checks
-  raising, and needs the JAX `checkify` support a numerical failure needs.
-  `:nan` with no `rejecting` function, or with a function named `explain`,
-  is refused. The default, `runtime_checks = :raise`, is unchanged, except
-  in a module with a numerical failure, whose runtime checks are `checkify`
-  checks: such a check now reduces its condition with `jnp.all`, as an
-  ordinary check does, because `checkify.check` alone accepts only a scalar
-  JAX Boolean. In such a module, and in a `:nan` one, a check inside a plate
-  also reduces the plate's cells before `checkify` sees it. Values, gradients
-  and the first failure are unchanged. checkify itself would sort each mapped
-  check's cells, and under a caller's `jax.vmap` it sorts them for every
-  chain.
+- `jax_source(...; rejecting = (:log_density,), runtime_checks = :nan)`
+  lets a density report failed runtime checks without calling the host.
+  Under `jax.vmap` only the failing chain returns NaN. A numerical failure
+  that comes first still gives `-inf`. Call `module.explain` on the same
+  inputs to raise the error. This mode requires a nonempty `rejecting`,
+  reserves the name `explain` and uses the same JAX checkify support as
+  modules with numerical failures when device checks are present.
+- The default remains `runtime_checks = :raise`. In either mode, checks
+  using checkify now reduce array predicates and plate cells to one
+  Boolean per evaluation. This accepts array predicates and avoids a
+  sort per check per chain. A numerical failure and an ordinary check
+  with identical messages now retain their distinct meanings.
 
 ## 0.1.675
 

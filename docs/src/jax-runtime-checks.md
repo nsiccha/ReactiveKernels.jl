@@ -1,36 +1,54 @@
 # JAX runtime checks without host callbacks
 
-This guide continues [JAX runtime and derivatives](jax-runtime.md). A runtime
-check that is not a numerical failure, such as a `DomainError` argument check
-or a shape check, raises through `jax.debug.callback` as the native program
-throws. A compiled function containing any host callback, even one that never
-runs, takes JAX's Python dispatch path on every call instead of its C++ one.
-That is a fixed cost per call, which matters most for small, frequent calls
-such as a sampler's per-chain gradient.
+A sampler may evaluate a small log density thousands of times. By default,
+a failed domain or shape check raises through `jax.debug.callback`. Even
+when all checks pass, the presence of that callback sends every compiled
+call through JAX's Python dispatch path.
 
-`jax_source(...; rejecting, runtime_checks = :nan)` removes the callbacks from
-the functions `rejecting` names. Their runtime checks become
-`jax.experimental.checkify` checks that `jax.vmap` keeps per lane. A failed
-check answers NaN in that lane alone, and `-inf` where a numerical failure
-came first, as the first failure in program order decides. Natively, the same
-check throws, so this mode departs from the native program, and only callers
-that choose it get it. The default, `runtime_checks = :raise`, emits the same
-module as before. The module's other functions still raise. Such a module
-needs the `checkify` support that `jax_source`'s docstring describes for
-numerical failures.
+## Choosing the failure policy
 
-For example,
-`jax.jit(jax.vmap(jax.value_and_grad(lambda q: model.log_density(q, **p))))`
-answers NaN for each chain that fails a check. The module also defines
-`explain(f, *args, **kwargs)`, which evaluates `f` with those checks raising:
-`model.explain(model.log_density, q, **p)` raises the error of the check that
-failed at the point `q`. `f` can be a module function or a composition of
-them, such as `jax.vmap(log_density)`. A function compiled before the call
-keeps answering NaN.
+Keep the default `runtime_checks = :raise` when you want ordinary runtime
+checks to raise as they do in Julia. If your sampler handles nonfinite
+densities, you can instead export the module with
+`jax_source(spec; have, functions = (log_density = :lp,), rejecting = (:log_density,), runtime_checks = :nan)`.
+The names in `rejecting` select the functions that report failures in their
+return value. Each must have a single output. Other functions still raise.
 
-Other host callbacks are unaffected. An ODE solve's diffrax checks are
-Equinox runtime errors, which are host callbacks too. Setting the environment
-variable `EQX_ON_ERROR=nan` before Equinox is imported makes them answer NaN
-instead, for every Equinox program in that process. A Float32 module whose ODE
-requests a relative tolerance below Float32 precision also warns through a
-callback.
+For each evaluation the first failed check in program order determines
+the result.
+
+- An ordinary runtime check, such as the domain check for a square root,
+  gives NaN.
+- A numerical failure, such as an ODE solve exceeding its step budget,
+  gives `-inf` in either mode.
+- The gradient at either failure is unspecified. Check the density before
+  using its gradient.
+
+A failed plate cell or loop step affects the whole evaluation. When
+`jax.vmap` batches evaluations across chains, only the failing chains get
+nonfinite results. Checks in `prepare_data` and exceptions raised while
+tracing still raise where they occur.
+
+## Finding the failed check
+
+Pass the original, uncompiled function and the failing point to
+`model.explain(model.log_density, q, **p)`. This evaluates the function
+again, raises the first failed check and returns `None` if all checks pass.
+A composition such as `jax.vmap(model.log_density)` also works. Passing a
+previously compiled function keeps its compiled failure policy.
+
+## Runtime requirements
+
+When device checks are present, this mode uses `jax.experimental.checkify`
+inside each function. It requires the JAX fork with `Error.has_error` and
+the differentiation fixes described in the `jax_source` docstring.
+A module with no device checks still defines `explain`.
+
+Other callbacks are independent of this setting. Diffrax uses Equinox
+callbacks for its own runtime errors. Setting `EQX_ON_ERROR=nan` before
+importing Equinox changes those errors to NaNs for **every** Equinox
+program in that process. An ODE tolerance below Float32 precision can
+also issue a warning through a callback.
+
+See [JAX runtime and derivatives](jax-runtime.md) for CUDA execution and
+how to inspect a compiled gradient.
