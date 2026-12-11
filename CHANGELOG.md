@@ -16,6 +16,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- `jax_source` with `data`: a string, or an array of strings or other values
+  that are not numbers (labels, level names), among the prepared data is
+  host metadata. `prepare_data` returns it, at the top level or as a record's
+  field at any depth, as a static `StaticStr` or read-only NumPy
+  `StaticArray`, part of the prepared data's pytree structure rather than a
+  leaf. The prepared data are then `jax.jit` arguments also when they hold
+  such values: before, an object array there made `jax.jit` raise
+  `Dtype object is not a valid JAX array type`, even where the functions
+  never read it. Numeric leaves stay traced; new metadata trace again.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and
