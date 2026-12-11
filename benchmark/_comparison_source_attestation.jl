@@ -15,16 +15,18 @@ export SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA
 
 const COMPARATOR_SOURCE_CURRENT_DELTA =
     "long-form native/bound/nonallocating matrix around byte-preserved Turing/manual baselines plus terminal definition-only guard"
+const _SCALE_RECIPE_DELTA =
+    "The forward scale transform precedes the inverse. The inverse and joint parameter producer use explicit @recipe declarations."
 const EIGHT_SCHOOLS_MODEL_SOURCE_CURRENT_DELTA =
-    "published centered hierarchy and every public boundary are preserved; additive scalar-index-free packed extraction and a single-output Jacobian recipe enable Reactant and nonallocating configurations; the hand-written parameters unpack is removed in favor of automatic tuple-unpack edges; the centered half-Cauchy uses Stan's lower-bound kernel (bare Cauchy, no proper-half normalization)"
+    "The centered hierarchy and public boundaries are preserved. A single-output Jacobian recipe enables nonallocating configurations. Automatic tuple-unpack edges replace the hand-written unpack. The centered half-Cauchy uses Stan's lower-bound kernel (bare Cauchy, no proper-half normalization). " * _SCALE_RECIPE_DELTA
 const MNIST_COMPARATOR_SOURCE_CURRENT_DELTA =
     "additive two-model native/bound/nonallocating matrix; published Turing/manual AD baselines unchanged; documentation markers plus terminal definition-only include guard"
 const MNIST_MODEL_SOURCE_CURRENT_DELTA =
-    "published idiomatic model source is byte-preserved; the additive optimized model uses the same natural each-column plate with the reference-coded categorical object"
+    "The optimized model uses the same each-column plate with the reference-coded categorical object. Both models declare the W, b and unconstrained producers with @recipe."
 const SUM_TO_ZERO_MODEL_SOURCE_CURRENT_DELTA =
-    "published model body is preserved; scalar-indexed packed extraction, the model_only evaluator/init path, and automatic tuple-unpack edges (hand-written parameters unpack removed) are the only current-source deltas"
+    "The model uses scalar-indexed packed extraction, the model_only evaluator/init path and automatic tuple-unpack edges. " * _SCALE_RECIPE_DELTA
 const EIGHT_SCHOOLS_RECORDED_TO_CURRENT_MODEL_SOURCE_DELTA =
-    "recorded model body is preserved; artifact-backed real data, scalar-indexed packed extraction, the model_only evaluator/init path, automatic tuple-unpack edges (hand-written parameters unpack removed), and Stan's lower-bound half-Cauchy kernel (bare Cauchy, no proper-half normalization) are the only recorded-to-current deltas"
+    "The model uses artifact-backed real data, scalar-indexed packed extraction, the model_only evaluator/init path, automatic tuple-unpack edges and Stan's lower-bound half-Cauchy kernel (bare Cauchy, no proper-half normalization). " * _SCALE_RECIPE_DELTA
 const _DOCS_BASELINE_MARKERS = (
     "# DOCS-BASELINE-BEGIN: turing",
     "# DOCS-BASELINE-END: turing",
@@ -147,10 +149,20 @@ function _single_raw_body(text, begin_marker)
     split(after_begin, end_marker; limit = 2)[1]
 end
 
+# Reconstruct only the specific pre-0.1.674 producer spellings. The rest of
+# each statement, including the joint producer's RHS, must still match.
+const _SCALE_PRODUCERS = (
+    ("    τ::Float64 = exp(log_τ)\n    @recipe log_τ::Float64 = log(τ)\n",
+     "    log_τ::Float64 = log(τ)\n    τ::Float64 = exp(log_τ)\n"),
+    ("    @recipe (parameters, log_jacobian::Float64) =",
+     "    (parameters, log_jacobian::Float64) ="),
+)
+
 function eight_schools_model_source_preserves_published_authority(current, published)
     current = _normalized_text(current)
     published = _normalized_text(published)
     replacements = (
+        _SCALE_PRODUCERS...,
         (
             _EIGHT_SCHOOLS_ARTIFACT_DATA,
             _EIGHT_SCHOOLS_PUBLISHED_DATA,
@@ -227,6 +239,7 @@ function eight_schools_model_source_matches_recorded_current(current, recorded)
     current = _normalized_text(current)
     recorded = _normalized_text(recorded)
     replacements = (
+        _SCALE_PRODUCERS...,
         (
             _EIGHT_SCHOOLS_ARTIFACT_DATA,
             _EIGHT_SCHOOLS_PUBLISHED_DATA,
@@ -294,8 +307,22 @@ function eight_schools_model_source_matches_recorded_current(current, recorded)
     transformed == recorded
 end
 
+# The two MNIST kernels have identical packed/structured coefficient edges.
+function _mnist_before_recipes(current)
+    block = """
+        @recipe W::Matrix{Float64} =
+            reshape(view(unconstrained, 1:(nonreference * feature_count)),
+                    nonreference, feature_count)
+        @recipe b::Vector{Float64} =
+            unconstrained[(nonreference * feature_count + 1):length(unconstrained)]
+        @recipe unconstrained::Vector{Float64} = vcat(vec(W), b)
+    """
+    _replace_exactly(_normalized_text(current), block, replace(block, "@recipe " => ""), 2)
+end
+
 function mnist_model_source_preserves_published_authority(current, published)
-    current = _normalized_text(current)
+    current = _mnist_before_recipes(current)
+    current === nothing && return false
     published = _normalized_text(published)
     current_source = _single_raw_body(
         current, "const MNIST_LOGISTIC_SOURCE = raw\"\"\"\n")
@@ -352,6 +379,7 @@ function sum_to_zero_model_source_preserves_published_authority(current, publish
     current = _normalized_text(current)
     published = _normalized_text(published)
     replacements = (
+        _SCALE_PRODUCERS...,
         (
             "    α_s2z::Float64 = unconstrained[1]\n" *
             "    log_τ::Float64 = unconstrained[2]\n",
@@ -429,7 +457,8 @@ function sum_to_zero_model_source_preserves_published_authority(current, publish
 end
 
 function mnist_model_source_matches_recorded_current(current, recorded)
-    current = _normalized_text(current)
+    current = _mnist_before_recipes(current)
+    current === nothing && return false
     recorded = _normalized_text(recorded)
     transformations = (
         ("function evaluate_mnist_logistic_source(; model_only::Bool = false)",
