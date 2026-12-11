@@ -1,4 +1,4 @@
-reactivekernels_version = "0.1.659"
+reactivekernels_version = "0.1.665"
 julia_version = "1.10.14"
 page = "discrete-latents"
 source_sha256 = "e1e85a11b3c70dbb855de612b06123a52883387a8368f05409407d978838a9f1"
