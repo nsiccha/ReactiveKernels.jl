@@ -16,6 +16,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.653
+
+- An `input_check!` argument that only the check reads now stays in a native
+  preparation. A plate whose cells stopped reading a bound operand (a range or
+  record whose values they read as cached invariants) dropped the work only
+  that operand needed, and with it a bound size the check named, so the
+  prepared kernel ran without the check and accepted an input of the wrong
+  length. Such a check now runs in the native kernel, as `input_check!`
+  documents, and a cached bound preparation rebinds that size with the other
+  constants.
+
 ## 0.1.652
 
 - JavaScript export translates Julia's one-operand `*` of an `Int64` or
