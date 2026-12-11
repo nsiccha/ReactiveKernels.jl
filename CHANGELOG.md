@@ -16,6 +16,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.658
+
+- JAX export keeps prepared-data provenance through kernel-body tuple
+  destructuring: `(modes, offset) = basis` binds each name as `basis[1]` and
+  `basis[2]` would, so a prepared integer array unpacked beside a changing
+  control still bounds a range such as `1:prod(modes)`. Padded and static
+  fields keep their extents and staticness the same way.
+
 ## 0.1.657
 
 Planning a model whose likelihood reads many independent priors takes time

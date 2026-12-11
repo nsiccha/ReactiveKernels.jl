@@ -54,6 +54,41 @@ end
     fc = frame(control, data)
     result = arithmetic_sum(x, fc)
 end
+# A tuple mixing a prepared array with control: destructuring it in a kernel
+# body keeps each field's provenance, exactly as indexing it does.
+@traceable pair(control, data) = (data.modes, control)
+@kernel indexed(x, control, data) = begin
+    basis = pair(control, data)
+    modes = basis[1]
+    offset = basis[2]
+    r = 1:prod(modes)
+    result = rsum(x, r) + offset
+end
+@kernel unpacked(x, control, data) = begin
+    basis = pair(control, data)
+    (modes, offset) = basis
+    r = 1:prod(modes)
+    result = rsum(x, r) + offset
+end
+@kernel unpacked_call(x, control, data) = begin
+    (modes, offset) = pair(control, data)
+    r = 1:prod(modes)
+    result = rsum(x, r) + offset
+end
+# A named tuple's fields, one of them the prepared record a nested kernel reads.
+@kernel unpacked_record(x, control, data) = begin
+    (c, d) = frame(control, data)
+    result = target(x, d) + c
+end
+# Destructuring inside traceable source.
+@traceable function unpacked_sum(x, fc)
+    (modes, offset) = (fc.data.modes, fc.control)
+    rsum(x, 1:prod(modes)) + offset
+end
+@kernel unpacked_source(x, control, data) = begin
+    fc = frame(control, data)
+    result = unpacked_sum(x, fc)
+end
 
 @testset "jax_source: prepared arrays through mixed records" begin
     mktempdir() do dir
@@ -65,7 +100,12 @@ end
                 ("mixed_direct", mixed_direct, true, false, :result),
                 ("nested_sum", nested_sum, true, true, :result),
                 ("guarded", guarded, true, false, :result),
-                ("arithmetic", arithmetic, true, false, :result))
+                ("arithmetic", arithmetic, true, false, :result),
+                ("indexed", indexed, true, false, :result),
+                ("unpacked", unpacked, true, false, :result),
+                ("unpacked_call", unpacked_call, true, false, :result),
+                ("unpacked_record", unpacked_record, true, false, :result),
+                ("unpacked_source", unpacked_source, true, false, :result))
             datum(modes) = summed ? (inner = (counts = modes,),) : (modes = modes,)
             have = dynamic ? (:x, :control, :data) : (:x, :data)
             types = dynamic ? (; x = Vector{Float64}, control = Float64, data = typeof(datum([2, 3]))) :

@@ -61,7 +61,7 @@ def regions(jaxpr):
 
 # Inspect primal and ordinary reverse traces: larger data still has a loop,
 # including its reachable bodies, rather than one copied body per element.
-for name in ("mixed", "mixed_direct", "nested_sum"):
+for name in ("mixed", "mixed_direct", "nested_sum", "unpacked", "unpacked_record"):
     module, call, _ = modules[name]
     inventories = []
     for modes in ([2, 3], [4, 8]):
