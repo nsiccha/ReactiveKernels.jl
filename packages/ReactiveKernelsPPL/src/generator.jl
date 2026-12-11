@@ -2725,6 +2725,14 @@ function _cell_broadcast_stmts(p::SampledParameter, plan::StructuralPlan,
         "observation $(p.name) holds one array per index, and its sampling-RHS statements")
 end
 
+# The base name of a lane's cell alias. A lane the lowering generated
+# (`##_rkppl_selected#…`) gives its name without its counter, so the alias
+# is an ordinary generated name with one counter, as RK's emitters read
+# them: the JAX emitter renamed a twice-counted alias where the cell
+# declares it but not where its body reads it.
+_cell_alias_base(lane::Symbol) =
+    Symbol(:_ppl_group_, replace(String(lane), r"#\d+" => "", "#" => ""))
+
 function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Symbol,
         pw::Symbol, stmts::Vector{Expr}, upstream::Vector{Expr},
         axisnodes::Vector{Symbol}, what::String; arguments = nothing,
@@ -2847,7 +2855,13 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
             selected_lanes[value] = selected
         end
     end
-    aliases = Dict{Symbol,Symbol}(v => Symbol(:_ppl_group_, v) for v in lanes)
+    # Each per-index value enters the cells under a hygienic alias, a name no
+    # authored name or fixed name of this lowering can equal. Spelled
+    # `_ppl_group_<name>`, a response named `total` was the cells' own
+    # `_ppl_group_total`, the reduction `cell_reductions` reports (snag
+    # rkppl-group-tota-c0087cbe).
+    aliases = Dict{Symbol,Symbol}(
+        v => ReactiveKernels._kernel_gensym(_cell_alias_base(v)) for v in lanes)
     group = Symbol(pw, :_group)
     aliases[pw] = group
     cell = Expr[_hsubst(st, aliases) for st in body]
@@ -2881,6 +2895,8 @@ function _cell_broadcast_group(plan::StructuralPlan, response::Symbol, node::Sym
         cellbody = Any[_hsubst(st, shared_aliases; shadow = true)
             for st in Any[deepcopy(statements)..., result...]]
         nested || return plate_expr(values, params, cellbody...)
+        # Hygienic as its alias is: no other alias or authored name is
+        # `<alias>_outer`.
         outer = [Symbol(p, :_outer) for p in params]
         subject_values = plate_expr(outer, params, cellbody...)
         subjects = Symbol(pw, :_subjects)

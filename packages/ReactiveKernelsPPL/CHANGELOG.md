@@ -16,6 +16,19 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.398
+
+An observed response named `total` in a dotted `@plate` cell builds, as any
+other name does: `total[i] .~ Normal.(accumulated[days[i]], 1.0)` was refused
+with "kernel port :_ppl_group_total has type Any; cannot redeclare it as
+Float64". The cell read each per-index value under the alias
+`_ppl_group_<name>`, and `_ppl_group_total` is also the local the cell sums
+an index's densities into. Each alias is now a hygienic name that neither an
+authored name nor one of the lowering's own names can equal. The reduction
+keeps its label: `cell_reductions(f)` still reports `(:_ppl_group_total,)`,
+also beside an authored `total`. Densities, gradients and every other
+program are unchanged.
+
 ## 0.1.397
 
 Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
