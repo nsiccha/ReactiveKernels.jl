@@ -21,6 +21,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.675
+
+`prepare_nonallocating` now fills the buffer for vector outer products
+`x * transpose(y)` and `x * adjoint(y)` with Julia's elementwise product.
+For dense vectors on Julia 1.10, the previous generic `mul!` called
+`_generic_matmatmul!` dynamically, causing a warning by default and a
+preparation error under `type_stability = :error`. The new path also
+preserves signed zeros and reuses Boolean result buffers.
+
 ## 0.1.674
 
 - `@recipe assignment`, without options, declares an alternative producer of

@@ -574,6 +574,15 @@ end
 @inline function MutatingFunctions.apply!!(
         cache::AbstractVecOrMat, op::ReactiveKernels._MatMulStep,
         A::AbstractVecOrMat, B::AbstractVecOrMat)
+    # LinearAlgebra defines a vector outer product as broadcast(*, A, B).
+    # There is no sum (even the result eltype can differ from matprod's).
+    # Generic mul! would dispatch at runtime on Julia 1.10.
+    if A isa AbstractVector && B isa _LA.AdjOrTransAbsVec &&
+       ReactiveKernels._native_mul_operand(A) && ReactiveKernels._native_mul_operand(B)
+        ReactiveKernels._replicated_aliases(cache, (A, B)) && return op(A, B)
+        return MutatingFunctions.apply!!(cache, ReactiveKernels._MaterializeStep(),
+            Base.Broadcast.broadcasted(*, A, B))
+    end
     T = Base.promote_op(_LA.matprod, eltype(A), eltype(B))
     if eltype(cache) === T && _matmul_destination_matches(cache, A, B)
         ReactiveKernels._native_mul_loops(A, B) &&
