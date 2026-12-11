@@ -565,7 +565,12 @@ struct LikelihoodSpec
     threshold_effects::Union{Nothing,Symbol}
     mixture_components::Vector{NamedTuple}
     logit_slices::Union{Nothing,Symbol}
+    joint_outcomes::Union{Nothing,Symbol}
+    factor_kind::Union{Nothing,Symbol}
 end
+# Preserve the all-fields constructors predating joint outcome/factor metadata.
+LikelihoodSpec(args::Vararg{Any,34}) = LikelihoodSpec(args..., nothing)
+LikelihoodSpec(args::Vararg{Any,33}) = LikelihoodSpec(args..., nothing, nothing)
 # Preserve the all-fields constructor predating categorical logit slices.
 LikelihoodSpec(args::Vararg{Any,32}) = LikelihoodSpec(args..., nothing)
 # Preserve the all-fields constructor predating graph-backed mixture components.
@@ -620,19 +625,35 @@ function LikelihoodSpec(family, link, response, predictor, scale, weights,
         interval::Union{Nothing,Tuple{Union{Real,Symbol},Union{Real,Symbol}}} = nothing,
         threshold_effects::Union{Nothing,Symbol} = nothing,
         mixture_components::Vector{NamedTuple} = NamedTuple[],
-        logit_slices::Union{Nothing,Symbol} = nothing)
+        logit_slices::Union{Nothing,Symbol} = nothing,
+        joint_outcomes::Union{Nothing,Symbol} = nothing,
+        factor_kind::Union{Nothing,Symbol} = nothing)
     return LikelihoodSpec(family, link, response, predictor, scale, weights,
         evidence, label, trials, range, n_levels, thresholds,
         extra_predictors, count_columns, ordinal_structure, discrimination,
         threshold_columns, threshold_coefs, extra_responses, factor_scales,
         factor_corr, mixture_family, mixture_locs,
         mixture_scales, mixture_weights, mixture_trials, nu, zi, mi_jobs, interval,
-        threshold_effects, mixture_components, logit_slices)
+        threshold_effects, mixture_components, logit_slices, joint_outcomes, factor_kind)
 end
 
 # A CategoricalLogit response over the slices of one logit matrix.
 _categorical_logit_slices(r::LikelihoodSpec) =
     r.family === CategoricalLogitFam && r.logit_slices !== nothing
+
+# A joint MvNormalCholesky response whose outcomes bind as one matrix
+# (`eachrow(Y)`), or whose means also bind/compute as one matrix (`eachrow(M)`).
+_joint_matrix_outcomes(r::LikelihoodSpec) =
+    r.family === MvNormalCholeskyFam &&
+    (r.joint_outcomes === :matrix || r.joint_outcomes === :matrix_means)
+_joint_matrix_means(r::LikelihoodSpec) =
+    r.family === MvNormalCholeskyFam && r.joint_outcomes === :matrix_means
+function _joint_structural_width(r::LikelihoodSpec)
+    r.family === MvNormalCholeskyFam || return nothing
+    r.joint_outcomes === :matrix_means && return nothing
+    r.joint_outcomes === :matrix && return 1 + length(r.extra_predictors)
+    return 1 + length(r.extra_responses)
+end
 
 _mixture_component_count(r::LikelihoodSpec) = isempty(r.mixture_components) ?
     length(r.mixture_locs) : length(r.mixture_components)
@@ -2622,7 +2643,12 @@ function _absent_observations!(plan::StructuralPlan, columns::AbstractDict)
     defined = _defined_names(plan)
     for r in plan.responses, nm in (r.response, r.count_columns..., r.extra_responses...)
         (haskey(columns, nm) || nm in derived || nm in defined) && continue
-        columns[nm] = _absent_like(nm, _valueless_response_eltype(r), (1,))
+        if nm === r.response && _joint_matrix_outcomes(r)
+            w = something(_joint_structural_width(r), 1)
+            columns[nm] = _absent_like(nm, Float64, (1, w))
+        else
+            columns[nm] = _absent_like(nm, _valueless_response_eltype(r), (1,))
+        end
     end
     # A caller-owned law's observation (`y .~ LogDensity.(f, …)`) is absent
     # the same way.
@@ -2778,7 +2804,9 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         for c in sort!(collect(_response_reads(axis_plan, _with(r; range = nothing),
                 operands; stop = plates)))
             ax = haskey(plate_axes, c) ? plate_axes[c] :
-                c in designs ? (axes(columns[c], 1),) : axes(columns[c])
+                (c in designs || (_joint_matrix_means(r) && c === r.predictor &&
+                    columns[c] isa AbstractMatrix)) ?
+                    (axes(columns[c], 1),) : axes(columns[c])
             shape = try
                 Base.Broadcast.broadcast_shape(shape, ax)
             catch e
@@ -2823,9 +2851,15 @@ function _size_absent_responses!(plan::StructuralPlan, columns::AbstractDict)
         for nm in names
             old = columns[nm]
             # A joint response's outcomes and a Multinomial's counts are
-            # columns of the observation rows.
-            columns[nm] = cells === nothing ? _absent_like(nm, eltype(old), dims) :
-                _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
+            # columns of the observation rows. A matrix joint outcome keeps
+            # two axes (observation rows × factor width).
+            if nm === r.response && _joint_matrix_outcomes(r)
+                w = _joint_absent_width(axis_plan, r)
+                columns[nm] = _absent_like(nm, eltype(old), (first(dims), w))
+            else
+                columns[nm] = cells === nothing ? _absent_like(nm, eltype(old), dims) :
+                    _absent_cells(nm, Array{eltype(old),_absent_cell_rank(cells)}, cells)
+            end
         end
     end
     # A caller-owned law broadcasts over its own arguments, so only a dotted
@@ -3059,7 +3093,8 @@ function _prepare_missing_responses!(plan::StructuralPlan, columns::AbstractDict
         Missing <: eltype(value) || continue
         present = .!ismissing.(value)
         if !all(present)
-            isempty(r.count_columns) && isempty(r.extra_responses) || _fail(r.label,
+            isempty(r.count_columns) && isempty(r.extra_responses) &&
+                r.family !== MvNormalCholeskyFam || _fail(r.label,
                 "missing components of a joint response require marginalization, which is not built yet")
             _read_only_by_selection(plan, name) || _fail(r.label,
                 "missing response $name is also read as a model value; automatic " *
@@ -3346,11 +3381,16 @@ function _observation_axes(plan::StructuralPlan)
         axes(plan.columns[c]) for c in perobs)
     domains = Dict{Symbol,Tuple}()
     for (r, rd) in zip(plan.responses, reads)
-        responseaxes = r.range isa Expr ? axes(_selected_response_column(plan, r)) : colaxes[r.response]
+        responseaxes = r.range isa Expr ? axes(_selected_response_column(plan, r)) :
+            (_joint_matrix_outcomes(r) && plan.columns[r.response] isa AbstractMatrix) ?
+                (axes(plan.columns[r.response], 1),) : colaxes[r.response]
         # `eachrow(E)` supplies one threshold-effect vector per response
         # cell. Its stage axis belongs to the ordinal law, not the broadcast
         # domain. Keep that role local to this reader of the ordinary matrix.
-        axesread(c) = c === r.threshold_effects ? (axes(plan.columns[c], 1),) : colaxes[c]
+        axesread(c) = (c === r.threshold_effects ||
+                (_joint_matrix_means(r) && c === r.predictor &&
+                 plan.columns[c] isa AbstractMatrix)) ?
+            (axes(plan.columns[c], 1),) : colaxes[c]
         operandaxes(c) = r.range isa Expr && r.response in plan.indexed_observations ?
             _indexed_operand_axes(plan, r, c, c in designs || c === r.threshold_effects) : axesread(c)
         valuesread = r.range isa Expr ? _response_reads(plan, _with(r; range=nothing), perobs) : rd
@@ -6683,10 +6723,36 @@ end
 # Scalar/data-column means route through offset-only predictors
 # emitter-side; row weights stay planned (no SB joint semantics to mirror).
 function _joint_factor_arrays(r::LikelihoodSpec, plan::StructuralPlan)
-    si = findfirst(p -> p.name === r.factor_scales, plan.array_parameters)
     ci = findfirst(p -> p.name === r.factor_corr, plan.array_parameters)
-    (si === nothing || ci === nothing) && return nothing
-    return (plan.array_parameters[si], plan.array_parameters[ci])
+    ci === nothing && return nothing
+    cp = plan.array_parameters[ci]
+    r.factor_kind === :unit && return (nothing, cp)
+    if r.factor_kind === :scalar_scale
+        si = findfirst(p -> p.name === r.factor_scales, plan.parameters)
+        si === nothing && return nothing
+        return (plan.parameters[si], cp)
+    end
+    si = findfirst(p -> p.name === r.factor_scales, plan.array_parameters)
+    si === nothing && return nothing
+    return (plan.array_parameters[si], cp)
+end
+
+function _joint_absent_width(plan::StructuralPlan, r::LikelihoodSpec)
+    w = _joint_structural_width(r)
+    w !== nothing && return w
+    ci = findfirst(p -> p.name === r.factor_corr, plan.array_parameters)
+    if ci !== nothing
+        cp = plan.array_parameters[ci]
+        if length(cp.dims) == 2
+            d = cp.dims[1]
+            d isa Int && return max(d, 1)
+            try
+                return max(_array_dim_size(plan, cp, d), 1)
+            catch
+            end
+        end
+    end
+    return 1
 end
 
 function _validate_joint_response(r::LikelihoodSpec, plan::StructuralPlan,
@@ -6694,40 +6760,98 @@ function _validate_joint_response(r::LikelihoodSpec, plan::StructuralPlan,
     r.link === IdentityLink || _fail(r.label,
         "a joint response uses IdentityLink (means enter the MvNormal " *
         "directly — no link applies), got $(r.link)")
-    outcomes = [r.response; r.extra_responses...]
-    length(unique(outcomes)) == length(outcomes) ||
-        _fail(r.label, "joint outcome columns repeat a column " *
-            "($(join(outcomes, ", ")))")
-    K = length(outcomes)
-    preds = [r.predictor; r.extra_predictors...]
-    length(preds) == K || _fail(r.label,
-        "joint response has $K outcomes but $(length(preds)) mean " *
-        "predictors (one identity-link predictor per outcome)")
-    length(unique(preds)) == length(preds) ||
-        _fail(r.label, "joint mean predictors repeat a predictor " *
-            "($(join(preds, ", "))) — one linear predictor per outcome")
-    for q in preds
-        i = findfirst(p -> p.name === q, plan.predictors)
-        i === nothing && _fail(r.label,
-            "joint mean predictor $q is not a plan predictor")
-        push!(used_predictors, q)
+    r.joint_outcomes in (nothing, :matrix, :matrix_means) || _fail(r.label,
+        "joint_outcomes must be nothing, :matrix or :matrix_means, got " *
+        "$(repr(r.joint_outcomes))")
+    r.factor_kind in (nothing, :col_scale, :scalar_scale, :unit) || _fail(r.label,
+        "factor_kind must be nothing, :col_scale, :scalar_scale or :unit, got " *
+        "$(repr(r.factor_kind))")
+    K = nothing
+    if r.joint_outcomes === nothing
+        outcomes = [r.response; r.extra_responses...]
+        length(unique(outcomes)) == length(outcomes) ||
+            _fail(r.label, "joint outcome columns repeat a column " *
+                "($(join(outcomes, ", ")))")
+        K = length(outcomes)
+        preds = [r.predictor; r.extra_predictors...]
+        length(preds) == K || _fail(r.label,
+            "joint response has $K outcomes but $(length(preds)) mean " *
+            "predictors (one identity-link predictor per outcome)")
+        length(unique(preds)) == length(preds) ||
+            _fail(r.label, "joint mean predictors repeat a predictor " *
+                "($(join(preds, ", "))) — one linear predictor per outcome")
+        for q in preds
+            i = findfirst(p -> p.name === q, plan.predictors)
+            i === nothing && _fail(r.label,
+                "joint mean predictor $q is not a plan predictor")
+            push!(used_predictors, q)
+        end
+    elseif r.joint_outcomes === :matrix
+        isempty(r.extra_responses) || _fail(r.label,
+            "a matrix-outcome joint response takes no extra_responses")
+        preds = [r.predictor; r.extra_predictors...]
+        K = length(preds)
+        length(unique(preds)) == length(preds) ||
+            _fail(r.label, "joint mean predictors repeat a predictor " *
+                "($(join(preds, ", "))) — one linear predictor per outcome")
+        for q in preds
+            i = findfirst(p -> p.name === q, plan.predictors)
+            i === nothing && _fail(r.label,
+                "joint mean predictor $q is not a plan predictor")
+            push!(used_predictors, q)
+        end
+    else
+        isempty(r.extra_responses) || _fail(r.label,
+            "a matrix-outcome joint response takes no extra_responses")
+        isempty(r.extra_predictors) || _fail(r.label,
+            "a matrix-mean joint response takes no extra_predictors")
+        _find_matrix(plan, r.predictor) !== nothing ||
+            _plan_value_name(plan, r.predictor) || _fail(r.label,
+                "joint mean matrix $(r.predictor) names no value — bind it " *
+                "as data or define it")
     end
-    r.factor_scales === nothing && _fail(r.label,
-        "a joint response requires its factor_scales vector parameter")
     r.factor_corr === nothing && _fail(r.label,
         "a joint response requires its factor_corr vector parameter")
+    if r.factor_kind === :unit
+        r.factor_scales === nothing || _fail(r.label,
+            "a unit-scale joint response takes no factor_scales")
+    else
+        r.factor_scales === nothing && _fail(r.label,
+            "a joint response requires its factor_scales vector parameter")
+    end
     ap = _joint_factor_arrays(r, plan)
     if ap !== nothing
         sp, cp = ap
-        sp.dims == Any[K] || _fail(r.label,
-            "joint scale vector $(sp.name) must have the $K outcome entries")
-        _hyper_scale_positive(sp) || _fail(r.label,
-            "joint scale vector $(sp.name) must have positive support")
-        cp.family === :lkj_cholesky && cp.dims == Any[K, K] ||
-            _fail(r.label, "joint correlation $(cp.name) must be a $K×$K LKJCholesky factor")
+        cp.family === :lkj_cholesky && length(cp.dims) == 2 && cp.dims[1] == cp.dims[2] ||
+            _fail(r.label, "joint correlation $(cp.name) must be a square LKJCholesky factor")
         _lkj_uplo(cp) === 'L' || _fail(r.label,
             "joint covariance uses a lower LKJCholesky factor")
+        if K !== nothing && cp.dims[1] isa Int && cp.dims[1] != K
+            _fail(r.label, "joint correlation $(cp.name) must be a $K×$K LKJCholesky factor")
+        end
+        if r.factor_kind === :scalar_scale
+            _hyper_scale_positive(sp) || _fail(r.label,
+                "joint scalar scale $(sp.name) must have positive support")
+        elseif sp !== nothing
+            length(sp.dims) == 1 || _fail(r.label,
+                "joint scale vector $(sp.name) must be one-dimensional")
+            if K !== nothing && sp.dims[1] isa Int && sp.dims[1] != K
+                _fail(r.label,
+                    "joint scale vector $(sp.name) must have the $K outcome entries")
+            end
+            if sp.dims[1] isa Int && cp.dims[1] isa Int && sp.dims[1] != cp.dims[1]
+                _fail(r.label,
+                    "joint scale vector $(sp.name) size $(sp.dims[1]) disagrees " *
+                    "with joint correlation $(cp.name) size $(cp.dims[1])")
+            end
+            _hyper_scale_positive(sp) || _fail(r.label,
+                "joint scale vector $(sp.name) must have positive support")
+        end
     else
+        r.factor_kind === nothing || _fail(r.label,
+            "factor_kind $(repr(r.factor_kind)) requires array-declared factor parameters")
+        K === nothing && _fail(r.label,
+            "a matrix-mean joint response requires array-declared factor parameters")
         si = findfirst(p -> p.name === r.factor_scales, plan.vector_parameters)
         si === nothing && _fail(r.label,
             "factor_scales $(r.factor_scales) is not a vector parameter")
@@ -7097,7 +7221,22 @@ function _validate_responses(plan::StructuralPlan)
             _fail(r.label, "only Ordinal takes threshold_effects")
         r.logit_slices === nothing || r.family === CategoricalLogitFam ||
             _fail(r.label, "only CategoricalLogit takes logit_slices")
+        r.joint_outcomes === nothing || r.family === MvNormalCholeskyFam ||
+            _fail(r.label, "only joint MvNormalCholesky takes joint_outcomes")
+        r.factor_kind === nothing || r.family === MvNormalCholeskyFam ||
+            _fail(r.label, "only joint MvNormalCholesky takes factor_kind")
         _validate_mi_structure(r, plan)
+        # A joint correlated-outcomes response over a matrix of means reads
+        # the mean matrix whole, by name (no PredictorSpec, width resolved at bind).
+        if _joint_matrix_means(r)
+            _validate_joint_response(r, plan, used_predictors)
+            _validate_scale(r, plan)
+            _validate_nu(r, plan)
+            _validate_zi(r, plan)
+            _validate_interval(r, plan)
+            _validate_evidence_structure(r, plan)
+            continue
+        end
         # A CategoricalLogit over the slices of one logit matrix reads the
         # matrix whole, by name: it has no
         # PredictorSpec, and its K is the slice length + 1 at run time.
@@ -7347,6 +7486,7 @@ function _validate_response_data(r::LikelihoodSpec, plan::StructuralPlan;
     end
     _validate_mi_data(r, plan)
     _validate_response_column(r, plan)
+    r.family === MvNormalCholeskyFam && _validate_joint_response_data(r, plan)
     _validate_scale_data(r, plan)
     _validate_auxiliary_data(r, plan, r.nu, :nu)
     _validate_auxiliary_data(r, plan, r.zi, :zi)
@@ -7825,6 +7965,27 @@ function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
     elseif r.family === MixtureFam
         return _validate_mixture_response_column(r, plan, col)
     elseif r.family === MvNormalCholeskyFam
+        if _joint_matrix_outcomes(r)
+            _is_derived(plan, r.response) && return _fail(r.label,
+                "joint outcome $(r.response) is derived — joint outcomes bind raw " *
+                "(derived outcomes need shape metadata — planned)")
+            haskey(plan.columns, r.response) ||
+                return _fail(r.label, "joint outcome matrix $(r.response) missing")
+            mat = plan.columns[r.response]
+            mat isa AbstractMatrix || return _fail(r.label,
+                "joint outcome $(r.response) must be a matrix, got $(summary(mat))")
+            eltype(mat) <: Real || return _fail(r.label,
+                "joint outcome $(r.response) must be numeric")
+            size(mat, 2) >= 1 || return _fail(r.label,
+                "joint outcome $(r.response) must have at least 1 column")
+            K_pred = _joint_structural_width(r)
+            if K_pred !== nothing && size(mat, 2) != K_pred
+                return _fail(r.label,
+                    "joint outcome matrix $(r.response) has $(size(mat, 2)) columns, " *
+                    "which disagrees with the $K_pred joint mean columns")
+            end
+            return nothing
+        end
         # The joint outcomes cross as K raw numeric columns (lead + tail),
         # row-aligned by the uniform-`n_obs` rule (SB packs complete aligned
         # rows emitter-side; missingness fails closed in `_validate_columns`).
@@ -7842,6 +8003,45 @@ function _validate_response_column(r::LikelihoodSpec, plan::StructuralPlan)
     else
         return _fail(r.label, "response family $(r.family) has no column rule")
     end
+end
+
+# Bind-time size check for a joint MvNormalCholesky response: data-sized factor
+# dimensions (`L_scales[1:K]`, `LKJCholesky(K, eta)`) and matrix outcome width
+# (`size(Y, 2)`) must all agree on one positive width K.
+function _validate_joint_response_data(r::LikelihoodSpec, plan::StructuralPlan)
+    ap = _joint_factor_arrays(r, plan)
+    ap === nothing && return nothing
+    sp, cp = ap
+    cdims = _array_dims(plan, cp)
+    length(cdims) == 2 && cdims[1] == cdims[2] && cdims[1] >= 1 || _fail(r.label,
+        "joint correlation $(cp.name) must resolve to a positive square K×K factor, " *
+        "got size $(tuple(cdims...))")
+    K_corr = cdims[1]
+    K_scale = nothing
+    if sp isa ArrayParameter
+        sdims = _array_dims(plan, sp)
+        length(sdims) == 1 && sdims[1] >= 1 || _fail(r.label,
+            "joint scale vector $(sp.name) must resolve to a positive length, " *
+            "got size $(tuple(sdims...))")
+        K_scale = sdims[1]
+        K_scale == K_corr || _fail(r.label,
+            "joint scale vector $(sp.name) has size $K_scale, which disagrees " *
+            "with joint correlation $(cp.name) size $K_corr")
+    end
+    K_obs = _joint_structural_width(r)
+    if K_obs === nothing && haskey(plan.columns, r.response) &&
+            _supplied(plan.columns[r.response]) && plan.columns[r.response] isa AbstractMatrix
+        K_obs = size(plan.columns[r.response], 2)
+    end
+    if K_obs !== nothing
+        K_corr == K_obs || _fail(r.label,
+            "joint correlation $(cp.name) has size $(K_corr)×$(K_corr), " *
+            "which disagrees with the $K_obs joint outcomes")
+        K_scale !== nothing && K_scale != K_obs && _fail(r.label,
+            "joint scale vector $(sp.name) has size $K_scale, " *
+            "which disagrees with the $K_obs joint outcomes")
+    end
+    return nothing
 end
 
 # Mixture response column: the single-family column rule of the shared

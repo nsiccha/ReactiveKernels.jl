@@ -113,6 +113,183 @@ function _lower_triangular_inverse(F::AbstractMatrix)
     return G
 end
 
+# Structural joint MvNormalCholesky runtime helpers for matrix-mean models
+# (`eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(L))` with data-sized K).
+# One program serves every K; `mutating.jl` registers `MutatingFunctions.apply!!`
+# for each `inv` helper so non-allocating samplers keep one K×K buffer (0 B).
+function _ppl_mvn_cholesky_inv_row!(G::Matrix{T}, scales::AbstractVector,
+        corr::AbstractMatrix) where {T}
+    k = length(scales)
+    fill!(G, zero(T))
+    @inbounds for j in 1:k
+        G[j, j] = inv(scales[j] * corr[j, j])
+        for i in (j + 1):k
+            s = zero(T)
+            for l in j:(i - 1)
+                s += corr[i, l] * G[l, j]
+            end
+            G[i, j] = -s / corr[i, i]
+        end
+    end
+    return G
+end
+function _ppl_mvn_cholesky_inv_row(scales::AbstractVector, corr::AbstractMatrix)
+    k = length(scales)
+    T = _mv_acc_type(eltype(scales), eltype(corr))
+    return _ppl_mvn_cholesky_inv_row!(zeros(T, k, k), scales, corr)
+end
+
+function _ppl_mvn_cholesky_inv_col!(G::Matrix{T}, scales::AbstractVector,
+        corr::AbstractMatrix) where {T}
+    k = length(scales)
+    fill!(G, zero(T))
+    @inbounds for j in 1:k
+        G[j, j] = inv(corr[j, j] * scales[j])
+        for i in (j + 1):k
+            s = zero(T)
+            for l in j:(i - 1)
+                s += (corr[i, l] * scales[l]) * G[l, j]
+            end
+            G[i, j] = -s / (corr[i, i] * scales[i])
+        end
+    end
+    return G
+end
+function _ppl_mvn_cholesky_inv_col(scales::AbstractVector, corr::AbstractMatrix)
+    k = length(scales)
+    T = _mv_acc_type(eltype(scales), eltype(corr))
+    return _ppl_mvn_cholesky_inv_col!(zeros(T, k, k), scales, corr)
+end
+
+function _ppl_mvn_cholesky_inv_scalar!(G::Matrix{T}, scale::Real,
+        corr::AbstractMatrix) where {T}
+    k = size(corr, 1)
+    fill!(G, zero(T))
+    @inbounds for j in 1:k
+        G[j, j] = inv(scale * corr[j, j])
+        for i in (j + 1):k
+            s = zero(T)
+            for l in j:(i - 1)
+                s += corr[i, l] * G[l, j]
+            end
+            G[i, j] = -s / corr[i, i]
+        end
+    end
+    return G
+end
+function _ppl_mvn_cholesky_inv_scalar(scale::Real, corr::AbstractMatrix)
+    k = size(corr, 1)
+    T = _mv_acc_type(typeof(scale), eltype(corr))
+    return _ppl_mvn_cholesky_inv_scalar!(zeros(T, k, k), scale, corr)
+end
+
+function _ppl_mvn_cholesky_inv_unit!(G::Matrix{T}, corr::AbstractMatrix) where {T}
+    k = size(corr, 1)
+    fill!(G, zero(T))
+    @inbounds for j in 1:k
+        G[j, j] = inv(corr[j, j])
+        for i in (j + 1):k
+            s = zero(T)
+            for l in j:(i - 1)
+                s += corr[i, l] * G[l, j]
+            end
+            G[i, j] = -s / corr[i, i]
+        end
+    end
+    return G
+end
+function _ppl_mvn_cholesky_inv_unit(corr::AbstractMatrix)
+    k = size(corr, 1)
+    T = _mv_acc_type(eltype(corr))
+    return _ppl_mvn_cholesky_inv_unit!(zeros(T, k, k), corr)
+end
+
+function _ppl_mvn_cholesky_logdet_vec(scales::AbstractVector, corr::AbstractMatrix)
+    T = _mv_acc_type(eltype(scales), eltype(corr))
+    s = zero(T)
+    @inbounds for i in eachindex(scales)
+        s += log(scales[i] * corr[i, i])
+    end
+    return s
+end
+
+function _ppl_mvn_cholesky_logdet_scalar(scale::Real, corr::AbstractMatrix)
+    k = size(corr, 1)
+    T = _mv_acc_type(typeof(scale), eltype(corr))
+    s = zero(T)
+    @inbounds for i in 1:k
+        s += log(scale * corr[i, i])
+    end
+    return s
+end
+
+function _ppl_mvn_cholesky_logdet_unit(corr::AbstractMatrix)
+    k = size(corr, 1)
+    T = _mv_acc_type(eltype(corr))
+    s = zero(T)
+    @inbounds for i in 1:k
+        s += log(corr[i, i])
+    end
+    return s
+end
+
+function _ppl_mvn_matrix_sum(Y::AbstractMatrix{<:Real}, M::AbstractMatrix{<:Real},
+        G::AbstractMatrix{<:Real}, logdet_val::Real)
+    n, K = size(Y)
+    nm, Km = size(M)
+    (Km == K && (nm == n || nm == 1)) || throw(DimensionMismatch(
+        "MvNormalCholesky observes $(n)×$(K) outcomes, but its mean matrix has size $(nm)×$(Km)"))
+    size(G) == (K, K) || throw(DimensionMismatch(
+        "MvNormalCholesky observes $(K)-wide outcomes, but its factor has size $(size(G))"))
+    T = _mv_acc_type(eltype(Y), eltype(M), promote_type(eltype(G), typeof(logdet_val)))
+    n == 0 && return zero(T)
+    single_row = nm == 1
+    quad = zero(T)
+    @inbounds for j in 1:K
+        for i in 1:n
+            mi = single_row ? 1 : i
+            z = zero(T)
+            for l in 1:j
+                z += G[j, l] * (Y[i, l] - M[mi, l])
+            end
+            quad += z * z
+        end
+    end
+    return n * (-0.5 * K * log(2 * pi) - logdet_val) - 0.5 * quad
+end
+_ppl_mvn_matrix_sum(Y, M, G, logdet_val) = throw(ArgumentError(
+    "MvNormalCholesky matrix observation requires numeric outcome and mean matrices"))
+
+function _ppl_mvn_matrix_pointwise(Y::AbstractMatrix{<:Real}, M::AbstractMatrix{<:Real},
+        G::AbstractMatrix{<:Real}, logdet_val::Real)
+    n, K = size(Y)
+    nm, Km = size(M)
+    (Km == K && (nm == n || nm == 1)) || throw(DimensionMismatch(
+        "MvNormalCholesky observes $(n)×$(K) outcomes, but its mean matrix has size $(nm)×$(Km)"))
+    size(G) == (K, K) || throw(DimensionMismatch(
+        "MvNormalCholesky observes $(K)-wide outcomes, but its factor has size $(size(G))"))
+    T = _mv_acc_type(eltype(Y), eltype(M), promote_type(eltype(G), typeof(logdet_val)))
+    out = Vector{T}(undef, n)
+    n == 0 && return out
+    single_row = nm == 1
+    base = -0.5 * K * log(2 * pi) - logdet_val
+    @inbounds for i in 1:n
+        mi = single_row ? 1 : i
+        sq = zero(T)
+        for j in 1:K
+            z = zero(T)
+            for l in 1:j
+                z += G[j, l] * (Y[i, l] - M[mi, l])
+            end
+            sq += z * z
+        end
+        out[i] = base - 0.5 * sq
+    end
+    return out
+end
+_ppl_mvn_matrix_pointwise(Y, M, G, logdet_val) = throw(ArgumentError(
+    "MvNormalCholesky matrix observation requires numeric outcome and mean matrices"))
+
 # `‖G (x - mu)‖₂²` for a lower-triangular `K × K` matrix `G = F⁻¹`, with no
 # heap allocations in either primal or Enzyme reverse execution.
 @inline function _lower_inv_vector_quad(x::AbstractVector, mu::AbstractVector,

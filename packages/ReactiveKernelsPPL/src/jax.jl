@@ -1087,6 +1087,63 @@ function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ReactiveKernels._jax_traceable_or_lowered(ctx, _ppl_mvnormal_cholesky_broadcast_sum, args) : v
 end
 
+const _JAX_MVN_CHOLESKY_INV = """
+def _rkppl_mvn_cholesky_inv(L):
+    L = jnp.asarray(L)
+    return jax.scipy.linalg.solve_triangular(L, jnp.eye(L.shape[0], dtype=L.dtype), lower=True)
+"""
+const _JAX_MVN_MATRIX_POINTWISE = """
+def _rkppl_mvn_matrix_pointwise(Y, M, G, logdet):
+    Y = jnp.asarray(Y)
+    M = jnp.asarray(M)
+    G = jnp.asarray(G)
+    Z = (Y - M) @ G.T
+    return (-0.5 * Y.shape[1] * jnp.log(2.0 * jnp.pi) - logdet) - 0.5 * jnp.sum(Z * Z, axis=1)
+"""
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_mvn_cholesky_inv_row),typeof(_ppl_mvn_cholesky_inv_col),
+                 typeof(_ppl_mvn_cholesky_inv_scalar),typeof(_ppl_mvn_cholesky_inv_unit)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvn_cholesky_inv", _JAX_MVN_CHOLESKY_INV)
+    L_code = if f === _ppl_mvn_cholesky_inv_unit
+        "jnp.asarray(" * args[1].code * ")"
+    elseif f === _ppl_mvn_cholesky_inv_scalar
+        "jnp.asarray(" * args[1].code * ") * jnp.asarray(" * args[2].code * ")"
+    elseif f === _ppl_mvn_cholesky_inv_col
+        "jnp.asarray(" * args[2].code * ") * jnp.asarray(" * args[1].code * ")[None, :]"
+    else
+        "jnp.asarray(" * args[1].code * ")[:, None] * jnp.asarray(" * args[2].code * ")"
+    end
+    return ReactiveKernels._PyVal("_rkppl_mvn_cholesky_inv(" * L_code * ")", Matrix{Float64})
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_mvn_cholesky_logdet_vec),typeof(_ppl_mvn_cholesky_logdet_scalar),
+                 typeof(_ppl_mvn_cholesky_logdet_unit)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    code = if f === _ppl_mvn_cholesky_logdet_unit
+        "jnp.sum(jnp.log(jnp.diag(jnp.asarray(" * args[1].code * "))))"
+    else
+        "jnp.sum(jnp.log(jnp.asarray(" * args[1].code * ") * jnp.diag(jnp.asarray(" * args[2].code * "))))"
+    end
+    return ReactiveKernels._PyVal(code, Float64)
+end
+function ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
+        f::Union{typeof(_ppl_mvn_matrix_pointwise),typeof(_ppl_mvn_matrix_sum)},
+        args::Vector{ReactiveKernels._PyVal})
+    ctx.host === nothing || ReactiveKernels._jax_error("`", nameof(f), "` in host code",
+                                                        ReactiveKernels._jax_where(ctx))
+    ReactiveKernels._jax_helper!(ctx, "_rkppl_mvn_matrix_pointwise", _JAX_MVN_MATRIX_POINTWISE)
+    pw = "_rkppl_mvn_matrix_pointwise(" * args[1].code * ", " * args[2].code * ", " *
+         args[3].code * ", " * args[4].code * ")"
+    return f === _ppl_mvn_matrix_sum ?
+        ReactiveKernels._PyVal("jnp.sum(" * pw * ")", Float64) :
+        ReactiveKernels._PyVal(pw, Vector{Float64})
+end
+
 ReactiveKernels._jax_function_call(ctx::ReactiveKernels._JaxContext,
         ::Union{typeof(_bound_value),typeof(_bound_array_value)},
         args::Vector{ReactiveKernels._PyVal}) = only(args)

@@ -130,6 +130,13 @@ end
         mu2 = b .* x
         eachrow(hcat(y1, y2)) .~ MvNormal.(eachrow(hcat(mu1, mu2)), Ref(S))
     end
+    data_chol_ref = @rkppl begin
+        a ~ Normal(0, 1)
+        b ~ Normal(0, 1)
+        mu1 = a .+ x
+        mu2 = b .* x
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+    end
     data_cov_count1 = @rkppl begin
         a ~ Normal(0, 1)
         b ~ Normal(0, 1)
@@ -147,6 +154,7 @@ end
     end
 
     S_fixed = [1.4 0.2; 0.2 0.8]
+    L_fixed = Matrix(cholesky(S_fixed).L)
     for (label, m, make_plan, check_nonalloc_true) in (
             ("shared_cov", correlated_cov,
                 (mod, n) -> let x = collect(range(-1.0, 1.0, length=n))
@@ -155,6 +163,10 @@ end
             ("shared_data_cov", data_cov_ref,
                 (mod, n) -> let x = collect(range(-1.0, 1.0, length=n))
                     mod(; x, S = S_fixed) | (; y1 = 0.4 .* x .+ 0.1, y2 = -0.2 .* x .+ 0.3)
+                end, true),
+            ("shared_data_chol", data_chol_ref,
+                (mod, n) -> let x = collect(range(-1.0, 1.0, length=n))
+                    mod(; x, L = L_fixed) | (; Y = hcat(0.4 .* x .+ 0.1, -0.2 .* x .+ 0.3))
                 end, true),
             ("shared_chol", correlated_chol,
                 (mod, n) -> let x = collect(range(-1.0, 1.0, length=n))

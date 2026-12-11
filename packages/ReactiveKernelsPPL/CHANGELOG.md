@@ -16,6 +16,30 @@ older ReactiveKernelsPPL commit is then refused when it resolves, with
 of failing or silently behaving differently at run time. Changes before 0.1.1
 are recorded in the git history only.
 
+## 0.1.399
+
+Requires ReactiveKernels 0.1.610 and ReactiveKernelsDistributionKernels
+0.1.27.
+
+- Structural correlated Gaussian outcomes (`MvNormalCholeskyFam`) now recognize
+  every proven lower-triangular Cholesky factor spelling (`Diagonal(sd) * C`,
+  `diagm(sd) * C`, `sd .* C`, `C .* sd`, `C * Diagonal(sd)`, `C .* sd'`,
+  `s * C` for a positive-support scalar `s`, bare `C`, `LowerTriangular(...)`,
+  and inline `Ref(...)` expressions), data-sized scales (`sd[1:K]` with `K`
+  bound as data alongside `LKJCholesky(K, η)`), and bound outcome matrices
+  (`eachrow(Y)`) paired with either `eachrow(hcat(mu1, ...))` or a matrix mean
+  (`eachrow(M)`).
+- Matrix-mean correlated outcomes (`eachrow(Y) .~ MvNormalCholesky.(eachrow(M),
+  Ref(L))`) emit one data-independent program shared across bindings with
+  different `K` (no unrolling by `K`, zero per-row allocations under
+  `prepare_nonallocating`, and matching `jax_source` emission). Factors that
+  are not proven lower-triangular Cholesky factors, shadowed `Diagonal`/`diagm`
+  bindings, and width mismatches keep the general density or fail closed at
+  lowering/`bind_data`.
+- `LikelihoodSpec` adds trailing optional `joint_outcomes` and `factor_kind`
+  fields (defaulting to `nothing`, preserving corpus goldens for existing
+  models).
+
 ## 0.1.398
 
 An observed response named `total` in a dotted `@plate` cell builds, as any
