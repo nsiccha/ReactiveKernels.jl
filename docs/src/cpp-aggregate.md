@@ -74,7 +74,7 @@ that input, so exchanging two input buffers is safe. A result that reads an
 input no output buffer overlaps is published straight from the input, and one
 whose output buffer is the input it returns is left in place, unwritten
 (0.1.663 and later). A row of a nested input counts as an input here
-(0.1.670 and later). An array result the call allocated is published from that
+(0.1.671 and later). An array result the call allocated is published from that
 storage without another copy (0.1.543 and later). Output buffers
 must not overlap each other or the output record; conflicting destinations
 cannot represent independent results and return status 1. This restriction does

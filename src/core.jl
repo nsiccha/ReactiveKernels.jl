@@ -1980,7 +1980,7 @@ followed by the root kids' values. Plate partial evaluation reads them
 (`_partial_split_recipes`): a node whose arguments are all bound data becomes
 its own recipe there, so preparation evaluates it once per lane.
 """
-struct _KernelSplit{S,F,W,P,R,I,Q}
+struct _KernelSplit{S,F,W,P,R,I,Q,L}
     call::F
     wholes::W
     splits::P
@@ -1989,6 +1989,8 @@ struct _KernelSplit{S,F,W,P,R,I,Q}
     # preserve its ignore-mode policy without changing ordinary split choices.
     ignored::I
     factors::Q
+    # Optional decomposition of a selected arm with closed numerical operands.
+    literals::L
 end
 # Built once per authored recipe, of a new concrete type each time: construct
 # it without compiling its constructor per type, as `_KernelSourceOp` does.
@@ -1997,10 +1999,11 @@ Base.@nospecializeinfer function _KernelSplit(@nospecialize(spec::Val), @nospeci
                                               @nospecialize(splits::Tuple),
                                               @nospecialize(root),
                                               @nospecialize(ignored = nothing),
-                                              @nospecialize(factors = nothing))
+                                              @nospecialize(factors = nothing),
+                                              @nospecialize(literals = nothing))
     T = _KernelSplit{_val_parameter(spec), typeof(call), typeof(wholes),
-                     typeof(splits), typeof(root), typeof(ignored), typeof(factors)}
-    _kernel_new_instance(T, (call, wholes, splits, root, ignored, factors))::_KernelSplit
+                     typeof(splits), typeof(root), typeof(ignored), typeof(factors), typeof(literals)}
+    _kernel_new_instance(T, (call, wholes, splits, root, ignored, factors, literals))::_KernelSplit
 end
 _kernel_split_spec(::_KernelSplit{S}) where {S} = S
 # Source readers of the whole expression (destination forms, nonallocating

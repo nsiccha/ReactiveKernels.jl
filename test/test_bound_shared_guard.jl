@@ -107,8 +107,159 @@ end
     total = sum(scores)
 end
 
+const literal_calls = Ref(0)
+counted_log(x) = (literal_calls[] += 1; log(x))
+@kernel log_graph(x::Float64) = begin
+    value::Float64 = counted_log(x)
+    slope::Float64 = inv(x)
+    return value, slope
+end
+const log_rule = scalar_derivative_rule(log_graph; primal=:value, partials=(x=:slope,))
+@kernel guarded_literal(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        !take ? a * yi : a * yi + log_rule(2.0)
+    end
+    total = sum(rows)
+end
+
+@kernel affine_offset(y::Float64, a::Float64, argument::Float64) = begin
+    offset = log_rule(argument)
+    result = a*y + offset
+    return result
+end
+@kernel guarded_forwarded(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? affine_offset(yi, a, 2.0) : a * yi
+    end
+    total = sum(rows)
+end
+
+@kernel adjacent_bound_work(y, x, flag, a::Float64) = begin
+    rows = plate(y, x, flag) do yi, xi, take
+        take ? a * yi + counted_exp(xi) + log_rule(2.0) : a * yi
+    end
+    total = sum(rows)
+end
+
+@kernel grouped_bound_work(y, x, flag, a::Float64) = begin
+    rows = plate(y, x, flag) do yi, xi, take
+        take ? a * yi + (counted_exp(xi) + log_rule(2.0)) : a * yi
+    end
+    total = sum(rows)
+end
+
+const __rk_split_4 = 14.0
+const __rk_split_4_ = 5.0
+@kernel authored_globals(y, x, flag, a::Float64) = begin
+    rows = plate(y, x, flag) do yi, xi, take
+        take ? a*yi + (__rk_split_4 * counted_exp(xi) + log_rule(2.0)) +
+               __rk_split_4 + __rk_split_4_ : a*yi
+    end
+    total = sum(rows)
+end
+
+nonnegative_row(x) = x < 0 ? throw(ArgumentError("negative row")) : x
+@kernel competing_errors(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? nonnegative_row(a * yi) + log_rule(-2.0) : a * yi
+    end
+    total = sum(rows)
+end
+
+@kernel competing_forwarded(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? affine_offset(nonnegative_row(a * yi), 1.0, -2.0) : a * yi
+    end
+    total = sum(rows)
+end
+
+@kernel competing_siblings(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? nonnegative_row(a * yi) + log_rule(2.0) + log_rule(-2.0) : a * yi
+    end
+    total = sum(rows)
+end
+
+@kernel competing_bound_errors(y, x, flag, a::Float64) = begin
+    rows = plate(y, x, flag) do yi, xi, take
+        take ? sqrt(a * yi) + nonnegative_row(xi) + log_rule(-2.0) : a * yi
+    end
+    total = sum(rows)
+end
+
 const backend = AutoEnzyme(; mode=Enzyme.Reverse)
 nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init=0) : 1
+
+
+@testset "a fixed call within a selected expression" begin
+    for policy in (:taken, :all), lanes in (false, true)
+        first_kernel = nothing
+        for model in (guarded_literal, guarded_forwarded),
+            (n, enabled) in ((8,true), (0,true), (8,false), (64,true))
+            y = collect(1.0:n)
+            flag = lanes ? [enabled && isodd(i) for i in eachindex(y)] : enabled
+            occupied = lanes ? count(flag) : (enabled ? n : 0)
+            literal_calls[] = 0
+            q = prepare(model; want=:total, bound=(; y, flag), branch_arms=policy)
+            @test literal_calls[] == Int(occupied > 0)
+            literal_calls[] = 0
+            value, gradient = ad_value_and_gradient(prepare_ad(q, backend, 0.5; active=:a), 0.5)
+            @test value ≈ 0.5 * sum(y) + occupied * log(2.0)
+            @test gradient ≈ sum(y)
+            @test q(-0.25) ≈ -0.25 * sum(y) + occupied * log(2.0)
+            @test iszero(literal_calls[])
+            n == 8 && enabled && (first_kernel = q)
+            n == 64 && (@test q.f === first_kernel.f)
+        end
+        y = [1.0]
+        flag = lanes ? [true] : true
+        for model in (competing_errors, competing_siblings, competing_forwarded)
+            q = prepare(model; want=:total, bound=(; y, flag), branch_arms=policy)
+            @test_throws ArgumentError q(-1.0)
+            @test_throws DomainError q(1.0)
+        end
+        # The parent already prepares this row-dependent operation. Its
+        # exception occurs at binding even if another operand would fail later.
+        x = [-1.0]
+        @test_throws ArgumentError prepare(competing_bound_errors; want=:total,
+            bound=(; y, x, flag), branch_arms=policy)
+    end
+end
+
+@testset "a literal beside a data-dependent bound operand" begin
+    y = collect(1.0:16.0)
+    x = y ./ 16
+    for model in (adjacent_bound_work, grouped_bound_work), policy in (:taken, :all),
+        flag in (true, false, isodd.(eachindex(y)))
+        selected = flag isa Bool ? fill(flag, length(y)) : flag
+        occupied = count(selected)
+        calls[] = literal_calls[] = 0
+        q = prepare(model; want=:total, bound=(; y, x, flag), branch_arms=policy)
+        @test calls[] == occupied
+        @test literal_calls[] == Int(occupied > 0)
+        calls[] = literal_calls[] = 0
+        for a in (-0.25, 0.5)
+            @test q(a) ≈ a * sum(y) + sum(exp, x[selected]; init=0.0) + occupied * log(2.0)
+        end
+        @test iszero(calls[]) && iszero(literal_calls[])
+    end
+end
+
+@testset "bound operands preserve globals with generated-looking names" begin
+    y = [1.0, 2.0, 3.0]
+    x = [0.125, 0.25, 0.5]
+    flag = [true, false, true]
+    calls[] = literal_calls[] = 0
+    q = prepare(authored_globals; want=:total, bound=(;y, x, flag))
+    @test calls[] == 2
+    @test literal_calls[] == 1
+    cached = sum(14.0 * exp(w) + log(2.0) + 19.0 for w in x[flag])
+    ad = prepare_ad(q, backend, 0.5; active=:a)
+    v, g = ad_value_and_gradient(ad, 0.5)
+    @test q(-0.25) ≈ -0.25 * sum(y) + cached
+    @test v ≈ 0.5 * sum(y) + cached
+    @test g ≈ sum(y)
+end
 
 @testset "a wholly bound arm retains its prepared reduction" begin
     for n in (0, 1, 7, 257), branch_arms in (:taken, :all)

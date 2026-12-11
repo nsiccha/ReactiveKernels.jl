@@ -36,7 +36,7 @@ path = "ReactiveKernelsKernelExamples"
 
 [sources.ReactiveKernelsPPL]
 url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
-rev = "f74e2c0910e9fe8975e97e04ca9168345bcbd81b"
+rev = "0845fb80355b7230fac06c05af9ee4d1b35dfa46"
 
 [sources.ReactiveKernelsPPLExamples]
 path = "ReactiveKernelsPPLExamples"

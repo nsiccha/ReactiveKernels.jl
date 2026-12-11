@@ -21,7 +21,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.1.670
+## 0.1.671
 
 - Portable C++ inputs can contain nested numerical vectors, matrices and
   records, including ragged and empty arrays. Their C descriptors carry
@@ -38,6 +38,20 @@ are recorded in the git history only.
 - Generated R and JavaScript bindings pack recursive input descriptors. R
   uses lists for nested arrays; JavaScript uses arrays of elements and
   refreshes memory views after allocations that can grow Wasm memory.
+
+## 0.1.670
+
+- In a plate branch that binding selects, a computation whose inputs are all
+  written numbers is now prepared once in every spelling, as 0.1.586
+  describes. Two spellings were not covered:
+  - a derivative rule written beside the arm's other work
+    (`take ? a * yi + log_rule(2.0) : a * yi`) ran on every call;
+  - a number the arm passes to an endpoint that computes with it
+    (`take ? offset(yi, a, 2.0) : a * yi`) was used once per row of every
+    call.
+  Such a call is moved only when it is a scalar derivative rule or when Julia
+  infers it foldable with a bits-type real result. A call that throws still
+  throws when the arm runs, after the work written before it.
 
 ## 0.1.669
 
