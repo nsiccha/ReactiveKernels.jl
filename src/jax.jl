@@ -12493,6 +12493,14 @@ fields, at any depth, to JAX arrays on entry, as it converts an array input,
 so the caller may pass NumPy arrays there that a loop reads by a traced
 index. Other fields keep the value passed, except floats in a `Float32`
 module (below).
+A string, or an array of strings or other values that are not numbers
+(labels, level names), among the prepared data (`data`) is host metadata:
+`prepare_data` returns it, at the top level or as a record's field at any
+depth, as a static value, a `StaticStr` or a read-only NumPy `StaticArray`.
+`jax.jit` takes it as part of the prepared data's structure, not as a leaf,
+so the prepared data are `jax.jit` arguments whether the functions read it
+or not. The functions read it only while JAX traces; new numeric values reuse
+a trace, and new metadata trace the functions again.
 
 `float_type` (`Float64`, the default, or `Float32`) is the dtype of every
 float value the program does not type `Float32` itself: Julia's default
