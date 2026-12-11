@@ -16,6 +16,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.655
+
+- Non-allocating preparation gives a gather by an integer index array of any
+  rank (`h[W]` for an index matrix `W`) a destination step that fills a
+  buffer with the index array's shape. Before, such a gather left its whole
+  statement, including a `cumsum`/`cumprod(…; dims)` around it, to one
+  allocating call.
+- `cumsum`/`cumprod` of a float matrix with a literal `dims` of 1 or 2 runs
+  RK's own loop wherever its step computes, including when it seeds or
+  reseeds its buffer. Native Enzyme reverse therefore no longer
+  differentiates Base's type-unstable accumulate pass at run time. Values are
+  Base's.
+- A `sum`/`prod`/`minimum`/`maximum(…; dims)` step checks its buffer's shape
+  without allocating. Base's `reduced_indices` boxed 80 B per call for
+  `dims = 2`.
+
 ## 0.1.654
 
 - C++ broadcasts read a transposed vector or matrix operand in place:

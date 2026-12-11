@@ -35,6 +35,8 @@ A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a 
 
 A dotted expression over dense floating storage that later statements read entry by entry stays lazy: its reader computes each entry where it reads it. When two or more statements read such a value, the non-allocating program computes it once per call into a buffer they share instead, so an entry that gathers or sums several operands is not recomputed by each reader.
 
+A gather by an integer index array of any rank (`h[W]` for an index matrix `W`) fills a buffer of its own, with the index array's shape, as a gather by a vector does. So does a `cumsum` or `cumprod` with a literal `dims` beside it, along either axis of a float matrix, through RK's own loop rather than Base's: Base's pass along the second axis is not type stable, and native Enzyme reverse differentiates that call at run time on every gradient.
+
 An intermediate authored plate inside another plate's cell can reuse a dense
 buffer owned by the kernel. Consecutive cells with matching axes reuse that
 storage; a different shape replaces it. If a cell's result retains the buffer,
