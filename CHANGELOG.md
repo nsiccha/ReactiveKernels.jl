@@ -21,6 +21,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.676
+
+- Positional calls to an `extract` view keep a separate argument for each
+  distinct alias in `have`, even after a call that repeated one name. The
+  cache could previously select a kernel with too few arguments.
+- Reordering the same `bound` fields in an otherwise identical cached
+  `prepare` or `prepare!` now reuses the prepared program. Each binding
+  keeps its own values and the remaining inputs keep their `have` order.
+
 ## 0.1.675
 
 `prepare_nonallocating` now fills the buffer for vector outer products

@@ -2658,7 +2658,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
         "partial evaluation received $(length(bound_values)) bound ports " *
         "but $(length(value_tuple)) bound values"))
     _check_authored_bound(p.graph, bound_values, value_tuple)
-    bound_values, value_tuple = _partial_unique_bound(p.graph, bound_values, value_tuple)
+    bound_values, value_tuple, _ = _partial_unique_bound(p.graph, bound_values, value_tuple)
     _check_alias_bound(p.graph, bound_values, value_tuple)
     p = _fuse_authored_plate_chains(_grouped_sum_candidates(p, bound_values); cells_only = true)
     split = _partial_split_bound(_normalize_plate_folds(p), bound_values)
@@ -3524,17 +3524,13 @@ Base.@nospecializeinfer function _partial_bound_pairs(@nospecialize(bound))
     ports, Tuple(data)
 end
 
-# HAVE is set-like (`plan`), including aliases introduced by structural CSE.
-# Its binding must use the same identities, while checking every supplied
-# value before a cached preparation can reuse the normalized boundary.
-# Equal values of different types are not interchangeable under dispatch.
+# Check agreement in caller order, even for distinct slots of one alias
+# class. A plan already has its own slots. Before planning, _have_sig gives
+# the identities of the requested slots, also used in the cache key.
 Base.@nospecializeinfer function _partial_unique_bound(g::Graph, ports::Vector{Value},
-                                                      @nospecialize(data::Tuple); have = nothing)
-    length(ports) < 2 && return ports, data
+                                                      @nospecialize(data::Tuple); slots = nothing)
+    length(ports) < 2 && return ports, data, slots
     positions = Dict{ValueId,Int}()
-    identities = have === nothing ? nothing : _have_alias_groups(g, have)
-    requested = identities === nothing ? Set{ValueId}() :
-        Set(v.id for group in Base.values(identities) for v in group)
     kept = Set{ValueId}()
     keep = Int[]
     for (i, port) in enumerate(ports)
@@ -3548,19 +3544,24 @@ Base.@nospecializeinfer function _partial_unique_bound(g::Graph, ports::Vector{V
                 throw(ArgumentError("bound port $(port.name) has conflicting values " *
                     "for the same canonical port"))
         end
-        group = identities === nothing ? nothing : get(identities, cid, nothing)
-        key = if group === nothing || length(group) == 1
-            cid
-        else
-            port.id in requested ? port.id : first(group).id
-        end
+        key = slots === nothing ? cid : slots[i]
         if !(key in kept)
             push!(kept, key)
             push!(keep, i)
         end
     end
-    length(keep) == length(ports) && return ports, data
-    Value[ports[i] for i in keep], Tuple(data[i] for i in keep)
+    # A cached prefix takes positional arguments. Use a stable slot order
+    # for both the key and its arguments, independent of pair iteration order.
+    if slots !== nothing && !issorted(slots)
+        sort!(keep; by = i -> slots[i])
+    elseif length(keep) == length(ports)
+        return ports, data, slots
+    end
+    ordered = Any[]
+    for i in keep
+        push!(ordered, getfield(data, i))
+    end
+    ports[keep], Tuple(ordered), slots === nothing ? nothing : slots[keep]
 end
 
 """
