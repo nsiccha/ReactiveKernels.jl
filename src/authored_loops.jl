@@ -46,6 +46,125 @@ _kernel_is_plate_loop(mod, ex) =
     ex isa Expr && ex.head === :macrocall && length(ex.args) >= 3 &&
     _kernel_loop_macro(mod, ex.args[1], _PLATE_MACRO, var"@plate")
 
+# A plate cell, a scan step and a loop body read as the Julia closure or loop
+# body they are written as: a plain assignment does not rebind a name the body
+# assigns above or one of its arguments, and a statement reads no name only a
+# later statement of the body defines (decision 1c6l3c5, sweep decision
+# `0qvzfus`). A cell's statements become recipes, so a second assignment would
+# otherwise be an alternative producer the planner does not select. Checked on
+# the body as written, before the loops are desugared.
+function _kernel_check_cell_bodies(ex, mod)
+    ex isa Expr || return nothing
+    if ex.head === :do && ex.args[1] isa Expr && ex.args[1].head === :call &&
+       _kernel_cell_callee(ex.args[1].args[1])
+        _kernel_check_cell_lambda(ex.args[2], ex.args[1].args[1])
+    elseif ex.head === :call && _kernel_cell_callee(ex.args[1]) && length(ex.args) >= 2 &&
+           ex.args[2] isa Expr && ex.args[2].head === :->
+        _kernel_check_cell_lambda(ex.args[2], ex.args[1])
+    elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
+        loop = ex.args[end]
+        _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
+                                      "an `@plate for` body")
+    elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
+        items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
+        if !isempty(items) && items[end] isa Expr && items[end].head === :for
+            loop = items[end]
+            _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
+                                          "an `@scan` loop body")
+        end
+    end
+    for a in ex.args
+        _kernel_check_cell_bodies(a, mod)
+    end
+    nothing
+end
+
+# A left side that binds names (`t`, `t::T`, `(a, b::T)`), not an indexed or
+# field write (`out[i] = …`, `out[i]::T = …`) or a method definition.
+_kernel_binds_names(lhs) = lhs isa Symbol ||
+    (lhs isa Expr && lhs.head === :(::) && length(lhs.args) == 2 && lhs.args[1] isa Symbol) ||
+    (lhs isa Expr && lhs.head === :tuple && all(_kernel_binds_names, lhs.args))
+
+_kernel_cell_callee(f) = f === :plate || f === :scan ||
+    (f isa Expr && f.head === :. && length(f.args) == 2 &&
+     f.args[2] isa QuoteNode && f.args[2].value in (:plate, :scan))
+
+function _kernel_loop_variables(spec)
+    spec isa Expr && spec.head === :(=) || return Set{Symbol}()
+    names = Set{Symbol}()
+    _kernel_collect_binders!(names, spec.args[1])
+    names
+end
+
+function _kernel_collect_binders!(names, ex)
+    if ex isa Symbol
+        push!(names, ex)
+    elseif ex isa Expr && ex.head === :(::)
+        _kernel_collect_binders!(names, ex.args[1])
+    elseif ex isa Expr && ex.head in (:tuple, :parameters)
+        foreach(a -> _kernel_collect_binders!(names, a), ex.args)
+    elseif ex isa Expr && ex.head === :kw
+        _kernel_collect_binders!(names, ex.args[1])
+    end
+    names
+end
+
+function _kernel_check_cell_lambda(lambda, callee)
+    lambda isa Expr && lambda.head === :-> || return nothing
+    params = Set{Symbol}()
+    _kernel_collect_binders!(params, lambda.args[1])
+    what = (callee === :scan || (callee isa Expr && callee.args[2].value === :scan)) ?
+        "a scan step" : "a plate cell"
+    _kernel_check_cell_statements(lambda.args[2], params, what)
+end
+
+function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String)
+    statements = body isa Expr && body.head === :block ?
+        Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
+    assignments = Any[]
+    for raw in statements
+        assignment, _ = _kernel_recipe(raw)
+        push!(assignments, assignment isa Expr && assignment.head === :(=) &&
+              _kernel_binds_names(assignment.args[1]) ? assignment : nothing)
+    end
+    local_names = Set{Symbol}()
+    for a in assignments
+        a === nothing || union!(local_names, _kernel_assignment_targets(a))
+    end
+    assigned = Set{Symbol}()
+    for (index, raw) in enumerate(statements)
+        a = assignments[index]
+        reads = _kernel_free_ports(a === nothing ? raw : a.args[2], local_names)
+        for name in reads
+            (name in assigned || name in params) && continue
+            later = findfirst(b -> b !== nothing && name in _kernel_assignment_targets(b),
+                              assignments[index+1:end])
+            later === nothing && continue
+            throw(ArgumentError(string(
+                "@kernel: in ", what, ", `", _kernel_shown_statement(a === nothing ? raw : a),
+                "` reads `", name, "`, which a later statement defines (`",
+                _kernel_shown_statement(assignments[index + later]),
+                "`). Statements are read in order, as in Julia: move the definition of `",
+                name, "` above this statement.")))
+        end
+        a === nothing && continue
+        names = _kernel_assignment_targets(a)
+        if a === raw
+            for name in names
+                (name in assigned || name in params) || continue
+                throw(ArgumentError(string(
+                    "@kernel: in ", what, ", `", name, "` is ",
+                    name in assigned ? "assigned twice" : "an argument of the body and is assigned",
+                    " (`", _kernel_shown_statement(a), "`). Its statements are recipes, not statements that run in order, ",
+                    "so this assignment would not replace the value as it does in Julia. ",
+                    "Give the new value its own name.")))
+            end
+        end
+        union!(assigned, names)
+    end
+    nothing
+end
+
 # Desugar every `@plate for` statement, including those nested in another
 # loop's cells or in a `plate(...) do` / `scan(...) do` body, before any cell
 # computes its captures.

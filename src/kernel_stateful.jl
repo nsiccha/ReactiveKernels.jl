@@ -515,6 +515,50 @@ function _kernel_endpoint_assignment_names(statements)
     names
 end
 
+_kernel_assignment_targets(assignment) = Symbol[first(_kernel_port_decl(item)) for item in
+    (assignment.args[1] isa Expr && assignment.args[1].head === :tuple ?
+     assignment.args[1].args : Any[assignment.args[1]])]
+
+# An endpoint body reads as a Julia method body, as a kernel body does
+# (`_kernel_expand`): a plain assignment does not rebind a name the body
+# assigns above or a formal, and a statement reads no name that only a later
+# statement of the body defines (decision 1c6l3c5). An alternative producer
+# is declared with `@recipe`.
+function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_names, mod)
+    _kernel_check_cell_bodies(m.body, mod)
+    statements, _ = _kernel_endpoint_body_parts(m.body, m.name)
+    formal_names = Set{Symbol}(first(f) for f in formals)
+    local_names = setdiff(Set{Symbol}(_kernel_endpoint_assignment_names(statements)),
+                          Set{Symbol}(owner_names))
+    assignments = Any[first(_kernel_recipe(raw)) for raw in statements]
+    assigned = Set{Symbol}()
+    for (index, raw) in enumerate(statements)
+        assignment = assignments[index]
+        names = _kernel_assignment_targets(assignment)
+        for name in _kernel_free_ports(assignment.args[2], local_names)
+            (name in assigned || name in formal_names) && continue
+            later = findfirst(a -> name in _kernel_assignment_targets(a),
+                              assignments[index+1:end])
+            _kernel_forward_read(assignment, name,
+                later === nothing ? nothing : assignments[index + later])
+        end
+        if assignment === raw
+            for name in names
+                (name in assigned || name in formal_names) || continue
+                throw(ArgumentError(string(
+                    "@kernel: in endpoint `", m.name, "`, `", name, "` is ",
+                    name in assigned ? "assigned twice" : "an argument and is assigned in the body",
+                    " (`", _kernel_shown_statement(assignment), "`). An endpoint body is a set of recipes, not statements ",
+                    "that run in order, so this assignment would not replace the value as it does ",
+                    "in Julia. Give the new value its own name, or declare an alternative producer ",
+                    "of `", name, "` with `@recipe`.")))
+            end
+        end
+        union!(assigned, names)
+    end
+    nothing
+end
+
 function _kernel_endpoint_rename(x, renames::Dict{Symbol,Symbol})
     x isa Symbol && return get(renames, x, x)
     x isa QuoteNode && return x
@@ -862,6 +906,9 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
     end
 
     endpoint_formals = Dict(m.name => _kernel_endpoint_formals(m) for m in endpoints)
+    for m in endpoints
+        _kernel_check_endpoint_statements(m, endpoint_formals[m.name], owner_names, mod)
+    end
     endpoint_returns = Dict(m.name => _kernel_endpoint_return_type(m.signature) for m in endpoints)
     inverse_targets = Dict{Symbol,Tuple{Symbol,Any}}()
     for m in endpoints
@@ -1505,7 +1552,8 @@ function _kernel_object_definition(name, signature_inputs, call_signature, block
     end
 
     recipe_block = Expr(:block, recipe_stmts...)
-    spec_expr = _kernel_expand(recipe_block, signature_inputs, call_signature, __module__)
+    spec_expr = _kernel_expand(recipe_block, signature_inputs, call_signature, __module__;
+                               authored_order = true)
     endpoint_templates = _kernel_endpoint_templates_expr(
         signature_inputs, recipe_stmts, methods, __module__)
     skeleton = Expr(:call, _StatefulKernelSkeleton, QuoteNode(name),

@@ -936,33 +936,150 @@ end
         @test prepare(AuthoringNameCollisionFixture.make_module_spec())(2) == 3
         @test prepare(AuthoringNameCollisionFixture.make_local_spec(1, 2))(2) == 4
 
-        forward_input = @kernel begin
-            y::Int = x + 1
-            x::Int
+        # A kernel body reads as Julia reads a function body: a statement
+        # reads only names defined above it (decision 1c6l3c5, "Require
+        # definition before use"), and a plain assignment never rebinds a
+        # name, since a second producer would be an alternative the planner
+        # may not select; that is declared with `@recipe` (sweep todo
+        # 2026-12-11T14-19-29-604-1ei0upo, decision 0qvzfus).
+        expansion_error(ex) = try
+            macroexpand(@__MODULE__, ex)
+            nothing
+        catch err
+            err isa LoadError ? err.error : err
+        end
+        refused(ex, words...) = (err = expansion_error(ex);
+            err isa ArgumentError && all(w -> occursin(w, err.msg), words))
+
+        @test refused(quote
+            @kernel begin
+                y::Int = x + 1
+                x::Int
+                return y
+            end
+        end, "`y::Int = x + 1` reads `x`, which a later statement defines", "move the definition")
+        @test refused(quote
+            @kernel begin
+                z::Int = y + 1
+                y::Int = x + 1
+                x::Int
+                return z
+            end
+        end, "reads `y`, which a later statement defines")
+        @test refused(quote
+            @kernel begin
+                @recipe (cost = 0) y = x + 1
+                x::Int
+                return y
+            end
+        end, "reads `x`")
+        @test refused(quote
+            @kernel f(x::Int) = begin
+                y::Int = x + 1
+                y::Int = y + 1
+                return y
+            end
+        end, "`y` is assigned twice", "@recipe")
+        @test refused(quote
+            @kernel f(x::Int) = begin
+                x::Int = 2
+                return x
+            end
+        end, "`x` is an argument and is assigned in the body", "@recipe")
+
+        # The same rules hold in a body inside a statement: a plate cell, a
+        # scan step, an `@plate for` body and an endpoint method, where the
+        # second assignment previously replaced nothing (a cell
+        # `t = 2vi; t = t + 1; t` returned `2vi`).
+        @test refused(quote
+            @kernel f(v::Vector{Float64}) = begin
+                y = plate(v) do vi
+                    t = 2vi
+                    t = t + 1
+                    t
+                end
+                return y
+            end
+        end, "in a plate cell, `t` is assigned twice")
+        @test refused(quote
+            @kernel f(v::Vector{Float64}) = begin
+                y = plate(v) do vi
+                    vi = 2vi
+                    vi
+                end
+                return y
+            end
+        end, "in a plate cell, `vi` is an argument of the body")
+        @test refused(quote
+            @kernel f(v::Vector{Float64}) = begin
+                y = plate(v) do vi
+                    s = t + 1
+                    t = 2vi
+                    s
+                end
+                return y
+            end
+        end, "in a plate cell", "reads `t`, which a later statement defines")
+        @test refused(quote
+            @kernel f(v::Vector{Float64}) = begin
+                y = scan(v; init = 0.0) do acc, vi
+                    t = acc + vi
+                    t = 2t
+                    (t, t)
+                end
+                return y
+            end
+        end, "in a scan step, `t` is assigned twice")
+        @test refused(quote
+            @kernel f(y::Vector{Float64}, s::Float64) = begin
+                @plate for i in eachindex(y)
+                    t = y[i]
+                    t = t / s
+                    z[i] = t
+                end
+                return z
+            end
+        end, "in an `@plate for` body, `t` is assigned twice")
+        @test refused(quote
+            @kernel f(x::Float64) = begin
+                g(y::Float64)::Float64 = begin
+                    t::Float64 = 2y
+                    t::Float64 = t + x
+                    return t
+                end
+            end
+        end, "in endpoint `g`, `t` is assigned twice")
+
+        cell_in_order = @kernel begin
+            v::Vector{Float64}
+            y = plate(v) do vi
+                t = 2vi
+                u = t + 1
+                u
+            end
             return y
         end
-        @test prepare(forward_input)(2) == 3
+        @test prepare(cell_in_order)([0.5, 1.5]) == [2.0, 4.0]
 
-        forward_intermediate = @kernel begin
-            z::Int = y + 1
-            y::Int = x + 1
+        in_order = @kernel begin
             x::Int
+            y::Int = x + 1
+            z::Int = y + 1
             return z
         end
-        @test Tuple(v.name for v in kernel_graph(forward_intermediate).recipes[1].inputs) ==
-              (:y,)
-        @test prepare(forward_intermediate)(2) == 4
+        @test Tuple(v.name for v in kernel_graph(in_order).recipes[2].inputs) == (:y,)
+        @test prepare(in_order)(2) == 4
 
-        forward_alternative = @kernel begin
+        declared_alternative = @kernel begin
+            x::Int
             @recipe (cost = 0) y = x + 1
             @recipe (cost = 2) y::Int = x + 2
-            x::Int
             return y
         end
         @test length(ReactiveKernels.producers_of(
-            kernel_graph(forward_alternative), forward_alternative.y.id,
+            kernel_graph(declared_alternative), declared_alternative.y.id,
         )) == 2
-        @test prepare(forward_alternative)(2) == 3
+        @test prepare(declared_alternative)(2) == 3
 
         # `@recipe` with no options declares the alternative alone, and an
         # argument's alternative producer reads names defined above it.

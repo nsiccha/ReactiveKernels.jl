@@ -212,6 +212,75 @@ const CASES = (
             end
             return y
         end))(1.5)),
+    # Bodies inside a statement: a branch arm, a plate cell, a scan step and
+    # an endpoint method, each with a name assigned twice.
+    ("a name assigned twice in a branch arm", () -> (x -> begin
+            y = if x > 0
+                t = 2x
+                t = t + 1
+                t
+            else
+                0.0
+            end
+            y
+        end)(1.0),
+        () -> kernel(:(arm_twice(x::Float64) = begin
+            y = if x > 0
+                t = 2x
+                t = t + 1
+                t
+            else
+                0.0
+            end
+            return y
+        end))(1.0)),
+    ("a name assigned twice in a plate cell", () -> map(v -> begin
+            t = 2v
+            t = t + 1
+            t
+        end, V),
+        () -> kernel(:(cell_twice(v::Vector{Float64}) = begin
+            y = plate(v) do vi
+                t = 2vi
+                t = t + 1
+                t
+            end
+            return y
+        end))(copy(V))),
+    ("a name assigned twice in a scan step", () -> (v -> begin
+            acc = 0.0
+            out = Float64[]
+            for vi in v
+                t = acc + vi
+                t = 2t
+                acc = t
+                push!(out, t)
+            end
+            out
+        end)(V),
+        () -> kernel(:(step_twice(v::Vector{Float64}) = begin
+            y = scan(v; init = 0.0) do acc, vi
+                t = acc + vi
+                t = 2t
+                (t, t)
+            end
+            return y
+        end))(copy(V))),
+    ("a name assigned twice in an endpoint body", () -> (x -> begin
+            t = 2x
+            t = t + 1
+            t
+        end)(1.0),
+        () -> begin
+            k = kernel(:(endpoint_twice(s::Float64) = begin
+                f(x::Float64)::Float64 = begin
+                    t = s * x
+                    t = t + 1
+                    t
+                end
+            end))
+            Base.invokelatest(prepare(k.f), 2.0, 1.0)
+        end),
 )
 
 function main()

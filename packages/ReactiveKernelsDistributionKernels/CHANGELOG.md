@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.32
+
+- Accepts ReactiveKernels 0.2 (compat `"0.1.674, 0.2"`). The law kernels use
+  explicit `@recipe` declarations for alternative producers.
+
 ## 0.1.31
 
 - `logpdf` returns `-Inf` with zero gradient for nonpositive or NaN values

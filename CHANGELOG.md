@@ -13,13 +13,67 @@ a method, or documented behaviour a dependant can rely on) bumps the patch
 digit in `Project.toml` and adds its entry under a new heading at the top of
 this file. An entry that breaks something a dependant relies on says
 **Breaking:** and what to change. The minor digit, the breaking one in
-[semantic versioning](https://semver.org/) before 1.0, has not moved yet.
+[semantic versioning](https://semver.org/) before 1.0, moved for the first
+time with 0.2.0.
 A package or app that calls that API states the version as its floor, for
 example `[compat] ReactiveKernels = "0.1.2"`. An environment that pins an
 older ReactiveKernels commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package ReactiveKernels`, instead of
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
+
+## 0.2.0
+
+**Breaking.** A `@kernel` body now reads as a Julia function body; forms that
+Julia would read differently are refused when the kernel is defined, and each
+refusal names the explicit spelling. This is the ReactiveKernels half of the
+Julia-syntax sweep (decisions `0qvzfus` and `1c6l3c5`). Every dependant must
+raise its compat bound to `"0.2"` (or `"0.1.674, 0.2"` once its kernels follow
+the rules below; 0.1.674 accepts every spelling 0.2 requires).
+
+- **Breaking:** a plain assignment to a name that an earlier statement
+  assigns, or to an argument, is refused. Previously the second assignment
+  silently became an alternative producer that planning might not select;
+  Julia reads it as a new value. Declare an alternative producer with
+  `@recipe`, which takes no options since 0.1.674:
+
+  ```julia
+  @kernel lognormal(location::Float64, scale::Float64) = begin
+      log_scale::Float64 = log(scale)
+      @recipe scale::Float64 = exp(log_scale)    # was: scale::Float64 = exp(log_scale)
+      ...
+  end
+  ```
+
+  The same holds for a second producer of a tuple output
+  (`@recipe (y, dy::Float64) = sincos(x)`) and for statements inside an
+  endpoint method body.
+- **Breaking:** a statement that reads a name only a later statement defines
+  is refused, as Julia's `UndefVarError` would be (decision `1c6l3c5`,
+  "Require definition before use"). A name in the signature, on an input line
+  above, or assigned above counts as defined. Move the definition up; for an
+  inverse pair, define the transform from what is already defined first and
+  declare its reverse with `@recipe`:
+
+  ```julia
+  σ::Float64 = exp(log_σ)          # log_σ is defined above
+  @recipe log_σ::Float64 = log(σ)  # was written above `σ = exp(log_σ)`
+  ```
+
+  Planning still selects recipes by what is supplied and wanted; the written
+  order only has to be one Julia would accept.
+- **Breaking:** the same two rules hold inside a plate cell (`plate(rows) do r
+  ... end`, or a `->` cell), a scan step, an `@plate for` body and an `@scan`
+  loop body: a name assigned twice, an assignment to the cell's own argument,
+  and a read of a name that a later statement of the body defines are refused.
+  Previously such a body kept one of the two assignments: a cell
+  `t = 2v; t = t + 1; t` returned `2v` where Julia returns `2v + 1`. Indexed
+  and field writes (`out[i] = ...`) are not assignments of a name and are
+  unaffected.
+
+ReactiveKernelsDistributionKernels 0.1.31 and the example packages under
+`packages/` accept ReactiveKernels 0.2; their kernels already follow these
+rules since 0.1.674.
 
 ## 0.1.704
 

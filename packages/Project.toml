@@ -10,7 +10,7 @@ ReactiveKernelsPPL = "e266ea2a-6817-46cd-8bec-6238f0035f44"
 ReactiveKernelsPPLExamples = "a4d4be3d-45c5-49cc-80d7-34e606a16bce"
 
 [compat]
-ReactiveKernels = "0.1"
+ReactiveKernels = "0.1, 0.2"
 ReactiveKernelsBatchingExamples = "0.1"
 ReactiveKernelsCompatibilityExamples = "0.1"
 ReactiveKernelsDistributionKernels = "0.1"
