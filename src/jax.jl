@@ -6237,6 +6237,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     any(c -> c === f, _JAX_COMPARISONS) && length(args) == 2 && all(_jax_int_literal, args) &&
         return _jax_literal(f(parse(Int, args[1].code), parse(Int, args[2].code)))
     args = _jax_float_operands(ctx, f, args)
+    args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
     if haskey(_JAX_INFIX, f)
         op = _JAX_INFIX[f]
@@ -6282,6 +6283,27 @@ function _jax_float_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
         (a.static || !integer(a)) && return a
         F = a.T <: AbstractArray ? Array{Float64,ndims(a.T)} : Float64
         _PyVal("jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(Float64) * ")", F, false,
+               a.extent, a.limit, a.padded, nothing)
+    end
+end
+
+# Julia's `+` and `-` of a `Bool` convert it to `Int` (`true + true == 2`,
+# `-true == -1`, `+(true) === 1`), while JAX's `+` of two bools is a logical
+# or and its `-` of a bool is refused. Where Julia's sum or difference is an
+# integer, each `Bool` operand is cast to that integer first. A `Bool` result
+# (`b * c`) or a float one (`b + 1.5`, which JAX promotes as Julia does)
+# keeps its operands.
+function _jax_bool_operands(f, args::Vector{_PyVal})
+    f === (+) || f === (-) || return args
+    boolean(a) = _jax_eltype(a.T) === Bool
+    any(boolean, args) || return args
+    E = _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
+    E isa Type && E <: Integer && !(E <: Bool) || return args
+    map(args) do a
+        boolean(a) || return a
+        a.static && a.code in ("True", "False") && return _jax_literal(E(a.code == "True"))
+        T = a.T <: AbstractArray ? Array{E,ndims(a.T)} : E
+        _PyVal("jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(E) * ")", T, false,
                a.extent, a.limit, a.padded, nothing)
     end
 end

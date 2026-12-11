@@ -319,6 +319,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_plate_broadcast.jl",
     "test_jax_row_matrices.jl",
     "test_jax_masks.jl",
+    "test_jax_bool_arithmetic.jl",
     "test_jax_padded_ranges.jl",
     "test_jax_guarded_rows.jl",
     "test_jax_checked_conversions.jl",
