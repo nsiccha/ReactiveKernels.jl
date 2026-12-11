@@ -49,6 +49,28 @@ end
     y = log.(x)
     return y
 end
+@kernel real_domains(x::Vector{Float64}) = begin
+    binary = log2.(x)
+    decimal = log10.(x)
+    shifted = log1p.(x)
+    arcsine = asin.(x)
+    arccosine = acos.(x)
+    hyperbolic = acosh.(x)
+    inverse = atanh.(x)
+    fractional = x .^ 0.5
+    return binary, decimal, shifted, arcsine, arccosine, hyperbolic, inverse, fractional
+end
+@kernel integer_division(n::Int, k::Int) = begin
+    quotient = n ÷ k
+    remainder = rem(n, k)
+    modulus = mod(n, k)
+    return quotient, remainder, modulus
+end
+@kernel zero_divisor(x::Float64) = begin
+    ratio = x / 0
+    constant = 1 / 0
+    return ratio, constant
+end
 
 @testset "exported adjoints, data-dependent lengths and Julia errors" begin
     have = (:x, :A)
@@ -81,6 +103,14 @@ end
     @test_throws DomainError powers(3, -2)
     @test_throws DomainError integer_powers([1, 3], 2)
     @test_throws DomainError logs([-1.0])
+    for (f, bad) in ((log2, -1.), (log10, -1.), (log1p, -2.), (asin, 1.5),
+                     (acos, -1.5), (acosh, 0.), (atanh, 1.5), (x -> x^0.5, -1.))
+        @test_throws DomainError f(bad)
+    end
+    for f in (div, rem, mod)
+        @test_throws DivideError f(3, 0)
+    end
+    @test_throws DivideError div(typemin(Int), -1)
     @test guarded([-2.0], 0) == -2
     @test guarded(Float64[], 0) == 0
     @test_throws DomainError guarded([-2.0], 1)
@@ -95,11 +125,19 @@ end
     power = jax_source(powers; have = (:n, :k), want = (:power, :literal))
     dotted = jax_source(integer_powers; have = (:n, :k), want = :y)
     logged = jax_source(logs; have = (:x,), want = :y)
+    domains = jax_source(real_domains; have = (:x,), functions = (
+        binary = :binary, decimal = :decimal, shifted = :shifted, arcsine = :arcsine,
+        arccosine = :arccosine, hyperbolic = :hyperbolic, inverse = :inverse,
+        fractional = :fractional))
+    division = jax_source(integer_division; have = (:n, :k),
+        functions = (quotient = :quotient, remainder = :remainder, modulus = :modulus))
+    floating = jax_source(zero_divisor; have = (:x,), want = (:ratio, :constant))
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON not set"
     else
         mktempdir() do dir
-            for (name, src) in pairs((; row_source, slices, index, source, gather, branch, power, dotted, logged))
+            for (name, src) in pairs((; row_source, slices, index, source, gather, branch,
+                                      power, dotted, logged, domains, division, floating))
                 write(joinpath(dir, string(name, ".py")), src)
             end
             # One interpreter covers eager and traced calls, including a
@@ -107,6 +145,7 @@ end
             program = """
             import jax, jax.numpy as jnp, numpy as np
             import row_source, slices, index, source, gather, branch, power, dotted, logged
+            import domains, division, floating
 
             def fails(kind, f, *args):
                 try:
@@ -161,6 +200,22 @@ end
                     assert call(n, k) == (n**k, n**-2)
             fails('DomainError', jax.jit(dotted.kernel), np.array([1, 3]), 2)
             np.testing.assert_array_equal(jax.jit(dotted.kernel)(np.array([1, -1]), 3), [1, -1])
+            for f, bad, expected in (
+                (domains.binary, -1., 0.), (domains.decimal, -1., 0.),
+                (domains.shifted, -2., $(log1p(1.0))), (domains.arcsine, 1.5, $(asin(1.0))),
+                (domains.arccosine, -1.5, 0.), (domains.hyperbolic, 0., 0.),
+                (domains.inverse, 1.5, np.inf), (domains.fractional, -1., 1.)):
+                call = jax.jit(f)
+                fails('DomainError', call, np.array([1., bad]))
+                np.testing.assert_allclose(call(np.array([1., np.nan])), [expected, np.nan])
+                assert call(np.empty(0)).shape == (0,)
+            for f, ref in zip((division.quotient, division.remainder, division.modulus),
+                              $(_rk_py_input((div(-7, 3), rem(-7, 3), mod(-7, 3)))), strict=True):
+                assert jax.jit(f)(-7, 3) == ref
+                fails('DivideError', jax.jit(f), 3, 0)
+            fails('DivideError', jax.jit(division.quotient), $(typemin(Int)), -1)
+            for value, expected in ((-1., -np.inf), (0., np.nan), (1., np.inf)):
+                np.testing.assert_array_equal(jax.jit(floating.kernel)(value), (expected, np.inf))
             """
             path = joinpath(dir, "run.py")
             write(path, program)

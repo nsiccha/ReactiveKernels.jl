@@ -79,10 +79,12 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   data-dependent result raises an error. Use `want = (picked = :picked,)`
   to return padded storage and `picked_lengths` together.
 - JAX checks one-based numeric array indices, mask lengths and slice bounds.
-  Empty ranges stay empty. It also checks the domain of real `log` and of
-  integer powers. With integer `n = 3`, `n ^ k` raises for `k = -2`, as in
-  Julia. Write `float(n) ^ k` for a floating result or `n ^ -2` for the
-  literal power.
+  Empty ranges stay empty.
+- JAX checks the real domains of `log`, `log2`, `log10`, `log1p`, `asin`,
+  `acos`, `acosh`, `atanh` and powers. With integer `n = 3`, `n ^ k` raises
+  for `k = -2`, as in Julia. Write `float(n) ^ k` for a floating result or
+  `n ^ -2` for the literal power. Integer `÷`, `rem` and `mod` check for zero
+  divisors. Floating division by literal zero keeps Julia's infinities and NaN.
 
 ReactiveKernelsDistributionKernels 0.1.31 and the example packages under
 `packages/` accept ReactiveKernels 0.2; their kernels already follow these

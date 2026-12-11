@@ -6437,11 +6437,17 @@ function _jax_nonnegative_result(ctx::_JaxContext, f, args::Vector{_PyVal})
     f === max && length(args) >= 2 && return any(a -> _jax_nonnegative(ctx, a), args)
     false
 end
-function _jax_nonnegative_argument(ctx::_JaxContext, f, x::_PyVal)
-    # Julia rejects negative real inputs; NaN and signed zero are valid.
+const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
+    typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
+function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
+    # Test for a violation so that NaN propagates as it does in Julia.
     # Padded broadcast storage contains no authored scalar invocations.
     api = x.static || ctx.host !== nothing ? "np" : "jnp"
-    valid = api * ".logical_not(" * _py_atom(x.code) * " < 0)"
+    bounded = f in (asin, acos, atanh)
+    lower = bounded || f === log1p ? -1 : f === acosh ? 1 : 0
+    a = _py_atom(x.code)
+    invalid = bounded ? "(($a < -1) | ($a > 1))" : "$a < $lower"
+    valid = "$api.logical_not($invalid)"
     mask = _jax_padded_mask(x)
     mask === nothing || (valid = api * ".where(" * replace(mask, "jnp." => api * ".") * ", " * valid * ", True)")
     # A constant operand (`sqrt(2.0)`, `sqrt(2 / π)`) is decided while
@@ -6450,14 +6456,15 @@ function _jax_nonnegative_argument(ctx::_JaxContext, f, x::_PyVal)
     literal = x.static && mask === nothing ? _jax_constant_real(x.code) : nothing
     # So is an operand a condition it runs under bounds (`sqrt(x)` where
     # `x > 0`, `sqrt(-x)` where `x < 0`): a check would never fail.
-    proven = ctx.host === nothing && !x.static &&
+    proven = lower <= 0 && !bounded && ctx.host === nothing && !x.static &&
         (_jax_nonnegative(ctx, x) || !_jax_is_array(x.T) && _jax_guarded_nonnegative(ctx, x.code))
-    if !proven && (literal === nothing || literal < 0)
+    if !proven && (literal === nothing || literal < lower || bounded && literal > 1)
         mark = length(ctx.scope.lines)
+        reason = bounded ? "outside [-1, 1]" : lower == 0 ? "of a negative real value" : "below $lower"
         _jax_call(ctx, _runtime_check, [_PyVal(literal === nothing ? api * ".all(" * valid * ")" : "False",
                                                Bool, x.static),
-            _PyVal(repr("DomainError: $f of a negative real value"), DomainError)])
-        literal === nothing && !x.static &&
+            _PyVal(repr("DomainError: $f $reason"), DomainError)])
+        lower == 0 && literal === nothing && !x.static &&
             _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonnegative_proof(ctx, x))
     end
     code = _JAX_ELEMENTWISE[f] * "(" * x.code * ")"
@@ -6466,11 +6473,11 @@ function _jax_nonnegative_argument(ctx::_JaxContext, f, x::_PyVal)
     _jax_is_array(x.T) || return _jax_result(f, [x], code)
     _jax_typed_result(Array{_jax_return_type(f, Any[eltype(x.T)]),ndims(x.T)}, [x], code)
 end
-function _jax_elementwise_call(ctx::_JaxContext, f::Union{typeof(sqrt),typeof(log)}, args::Vector{_PyVal})
+function _jax_elementwise_call(ctx::_JaxContext, f::_JaxRealDomainFunction, args::Vector{_PyVal})
     length(args) == 1 || return nothing
     x = only(args)
     x.T isa Type && x.T <: Real || return nothing
-    _jax_nonnegative_argument(ctx, f, x)
+    _jax_real_domain(ctx, f, x)
 end
 
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(copysign), args::Vector{_PyVal})
@@ -6650,27 +6657,60 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
     T = _jax_return_type(f, Any[a.T for a in args])
     _PyVal(v.code, T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
+# Check only the applications Julia would make. Under broadcast a scalar
+# argument can be paired with an empty or padded array.
+function _jax_binary_domain!(ctx, api, valid, message, error, broadcast)
+    if broadcast !== nothing
+        T, extent, axes = broadcast
+        mask = _jax_padded_mask(_PyVal(valid, T, false, extent, "", axes))
+        mask === nothing || (valid = "$api.where($mask, $valid, True)")
+    end
+    _jax_call(ctx, _runtime_check, [
+        _PyVal("$api.all($valid)", Bool, api == "np"), _PyVal(repr(message), error)])
+end
+
 # A *runtime* negative integer exponent on an integer base is a domain
 # error except for the units. A literal exponent goes through literal_pow
 # instead (2^-2 == 0.25). For the units only the parity matters.
 function _jax_power_code(ctx, x, p; broadcast = nothing)
     X, P = _jax_eltype(x.T), _jax_eltype(p.T)
+    api = ctx.host !== nothing || x.static && p.static ? "np" : "jnp"
+    base, exponent = _py_atom(x.code), _py_atom(p.code)
     if X isa Type && X <: Integer && P isa Type && P <: Signed && !_jax_nonnegative(ctx, p)
-        api = ctx.host !== nothing || x.static && p.static ? "np" : "jnp"
-        base, exponent = _py_atom(x.code), _py_atom(p.code)
         unit = X <: Signed ? "(($base == 1) | ($base == -1))" : "($base == 1)"
         valid = "(($exponent >= 0) | $unit)"
-        if broadcast !== nothing
-            T, extent, axes = broadcast
-            mask = _jax_padded_mask(_PyVal(valid, T, false, extent, "", axes))
-            mask === nothing || (valid = "$api.where($mask, $valid, True)")
-        end
-        _jax_call(ctx, _runtime_check, [
-            _PyVal("$api.all($valid)", Bool, api == "np"),
-            _PyVal(repr("DomainError: cannot raise an integer to a negative power"), DomainError)])
+        _jax_binary_domain!(ctx, api, valid, "DomainError: cannot raise an integer to a negative power",
+                            DomainError, broadcast)
         return "$api.power($base, $api.where($exponent < 0, $exponent % 2, $exponent))"
+    elseif X isa Type && X <: Real && P isa Type && P <: AbstractFloat && !_jax_nonnegative(ctx, x)
+        # Julia rejects a finite, nonintegral real exponent on a negative
+        # base. NaN propagates and infinite exponents have limiting values.
+        literal = p.static ? _jax_constant_real(p.code) : nothing
+        if literal === nothing || !isinteger(literal)
+            fractional = "($api.isfinite($exponent) & ($api.trunc($exponent) != $exponent))"
+            valid = "$api.logical_not(($base < 0) & $fractional)"
+            _jax_binary_domain!(ctx, api, valid, "DomainError: negative base with a fractional power",
+                                DomainError, broadcast)
+        end
     end
     _py_infix("**", [x.code, p.code])
+end
+
+function _jax_integer_divisor!(ctx, f, x, y; broadcast = nothing)
+    X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
+    X isa Type && X <: Integer && Y isa Type && Y <: Integer || return
+    b = y.static ? _jax_constant_real(y.code) : nothing
+    overflow = f === div && X === Y && X <: Signed && isconcretetype(X)
+    b !== nothing && b != 0 && !(overflow && b == -1) && return
+    api = ctx.host !== nothing || x.static && y.static ? "np" : "jnp"
+    u, v = _py_atom(x.code), _py_atom(y.code)
+    valid = "($v != 0)"
+    if overflow
+        valid = "($valid & (($u != $(typemin(X))) | ($v != -1)))"
+    elseif broadcast !== nothing && _jax_is_array(x.T)
+        valid = "$api.broadcast_arrays($u, $valid)[1]"
+    end
+    _jax_binary_domain!(ctx, api, valid, "DivideError: integer division error", DivideError, broadcast)
 end
 function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     if any(a -> _jax_eltype(a.T) === Char, args)
@@ -6691,6 +6731,12 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         length(args) >= 2 || return nothing
         f in ((+), (-)) && all(a -> _jax_is_array(a.T), args) &&
             return _jax_array_arithmetic(ctx, f, args)
+        # A literal zero divisor would make Python raise before JAX sees
+        # Julia's floating division. Keep Inf, -Inf and NaN in the result.
+        if f === (/) && length(args) == 2 && args[2].static &&
+           _jax_constant_real(args[2].code) == 0
+            return _jax_elementwise_result(f, args, "jnp.divide(" * _jax_args(args) * ")")
+        end
         return _jax_elementwise_result(f, args, _py_infix(op, [a.code for a in args]))
     end
     if f === (*) && any(a -> a.T isa Type && a.T <: AbstractString, args)
@@ -6703,6 +6749,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     if f === (^) && length(args) == 2 && !_jax_is_array(args[1].T)
         return _jax_result(f, args, _jax_power_code(ctx, args...))
     end
+    f in (rem, mod) && length(args) == 2 && _jax_integer_divisor!(ctx, f, args...)
     v = _jax_elementwise_call(ctx, f, args)
     v === nothing || return v
     name = _jax_elementwise_name(ctx, f, args)
@@ -7589,6 +7636,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(div), args::Vector{_PyVal
     length(args) == 2 && all(a -> a.T isa Type && a.T <: Integer, args) ||
         return _jax_traceable_or_lowered(ctx, div, args)
     a, b = args
+    _jax_integer_divisor!(ctx, div, a, b)
     if _jax_known(ctx, a) && _jax_known(ctx, b)
         code = "(abs(" * a.code * ") // abs(" * b.code * ") * (1 if (" * a.code * " >= 0) == (" *
                b.code * " >= 0) else -1))"
@@ -9128,8 +9176,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
                  for (a, ref) in zip(values, referenced)]
     E = _jax_return_type(f, eltypes)
     T = R == 0 ? E : Array{E,R}
-    if f in (sqrt, log) && length(meta) == 1 && only(eltypes) <: Real && !any(referenced)
-        v = _jax_nonnegative_argument(ctx, f, only(meta))
+    if f isa _JaxRealDomainFunction && length(meta) == 1 && only(eltypes) <: Real && !any(referenced)
+        v = _jax_real_domain(ctx, f, only(meta))
         return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
     end
@@ -9158,6 +9206,10 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         elseif f === (^)
             broadcast = (T, _jax_extent(meta), _jax_broadcast_padded(meta, R))
             _PyVal(_jax_power_code(ctx, padded...; broadcast), E)
+        elseif f in (rem, mod) && length(padded) == 2
+            broadcast = (T, _jax_extent(meta), _jax_broadcast_padded(meta, R))
+            _jax_integer_divisor!(ctx, f, padded...; broadcast)
+            _PyVal(_JAX_ELEMENTWISE[f] * "(" * _jax_args(padded) * ")", E)
         else
             _jax_scalar_or_elementwise(ctx, f, scalars)
         end
