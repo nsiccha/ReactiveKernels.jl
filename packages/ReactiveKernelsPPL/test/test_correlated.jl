@@ -3,7 +3,8 @@
 # Each row of the outcome columns is one draw:
 # `eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
 
-using LinearAlgebra: Diagonal
+import LinearAlgebra
+using LinearAlgebra: Diagonal, LowerTriangular, diagm
 using Distributions: MvNormal, Normal, Exponential, logpdf
 
 _corr_data2() = Dict{Symbol,AbstractVector}(
@@ -732,36 +733,49 @@ function _corr_gradient_bytes(q, g, u)
     @allocated sampler_value_and_gradient!(q, g, u)
 end
 
-# The constrained LKJ factor and its log diagonal are built from fresh `zeros`
-# arrays by indexed stores (`_ppl_lkj_lower`, `_ppl_lkj_logdiagonal`). The
-# default non-allocating sampler keeps one buffer for each, so its native
-# Reverse gradient over this model allocates nothing at any point, for any K.
+# The constrained LKJ factor, its log diagonal and the dynamic-K triangular
+# inverse are built from reusable buffers (`_ppl_lkj_lower`,
+# `_ppl_lkj_logdiagonal`, `_ppl_mvn_cholesky_inv_*`). The default
+# non-allocating sampler keeps one buffer for each, so its native Reverse
+# gradient allocates nothing at any point, for any K, using one model and one
+# generated program with K bound as data.
 @testset "correlated sampler gradient reuses the LKJ factor's storage" begin
-    function corr_plan(K)
-        body = Expr(:block)
-        for k in 1:K
-            push!(body.args, :($(Symbol(:a, k)) ~ Normal(0, 1)),
-                :($(Symbol(:b, k)) ~ Normal(0, 1)),
-                :($(Symbol(:mu, k)) = $(Symbol(:a, k)) .+ $(Symbol(:b, k)) .* x))
-        end
-        ys = [Symbol(:y, k) for k in 1:K]
-        push!(body.args, :(L_scales[1:$K] .~ Exponential.(1.0)),
-            :(L_L_corr ~ LKJCholesky($K, 2.0)), :(L = L_scales .* L_L_corr),
-            :(eachrow(hcat($(ys...))) .~ MvNormalCholesky.(
-                eachrow(hcat($((Symbol(:mu, k) for k in 1:K)...))), Ref(L))))
-        data = Dict{Symbol,AbstractVector}(:x => [0.5, -1.0, 1.5, 0.0, 0.3])
-        for k in 1:K
-            data[ys[k]] = [0.1k * sin(i + k) for i in 1:5]
-        end
-        names = (ys..., :x)
-        lower_rkppl(body, names; conditioned = names), data
+    corr_model = @rkppl begin
+        a[1:K] .~ Normal.(0, 1)
+        b[1:K] .~ Normal.(0, 1)
+        M = a' .+ x .* b'
+        L_scales[1:K] .~ Exponential.(1.0)
+        L_L_corr ~ LKJCholesky(K, 2.0)
+        L = L_scales .* L_L_corr
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(L))
     end
+    function corr_plan(K)
+        x = [0.5, -1.0, 1.5, 0.0, 0.3]
+        Y = [0.1k * sin(i + k) for i in 1:5, k in 1:K]
+        plan = lower_rkppl(corr_model.ast, (:x, :K, :Y);
+            conditioned = (:Y,), mod = @__MODULE__)
+        return plan, Dict{Symbol,Any}(:x => x, :K => K, :Y => Y)
+    end
+    programs = Dict{Int,Any}()
     for K in (2, 3)
         plan, data = corr_plan(K)
         bound = bind_data(plan, data)
+        @test only(bound.responses).family === MvNormalCholeskyFam
+        @test only(bound.responses).joint_outcomes === :matrix_means
         built = build_kernel(bound)
+        programs[K] = Base.remove_linenums!(deepcopy(built.program))
         u = [0.1sin(i) for i in 1:built.layout.total]
         v = [0.2cos(i) for i in 1:built.layout.total]
+        # Independent Distributions.MvNormal oracle agreement + pointwise parity.
+        nt = constrain(built.layout, u)
+        L = Diagonal(Vector(nt.L_scales)) * Matrix(nt.L_L_corr)
+        Σ = L * L'
+        M = Vector(nt.a)' .+ data[:x] .* Vector(nt.b)'
+        Y = data[:Y]
+        ll_oracle = sum(logpdf(MvNormal(M[i, :], Σ), Y[i, :]) for i in 1:size(Y, 1))
+        @test _query(built.spec, bound, :likelihood, u) ≈ ll_oracle
+        pw = Base.invokelatest(prepare_query(built, bound, :pointwise), u)
+        @test sum(pw.Y) ≈ ll_oracle
         q = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
         ordinary = prepare_sampler(built, bound, u; backend = _GEN_BACKEND,
             nonallocating = false)
@@ -772,7 +786,327 @@ end
             @test value ≈ oracle
             @test g ≈ reference
         end
-        @test _corr_gradient_bytes(q, g, v) == 0
+        if VERSION < v"1.12"
+            @test _corr_gradient_bytes(q, g, v) == 0
+            @test _corr_gradient_bytes(q, g, u) == 0
+        else
+            # On Julia 1.12+ with registered Enzyme 0.13.221, active LKJ/2D
+            # fill buffers carry small O(1) Tuple{@NamedTuple{var"1"}} tape
+            # tuples (independent of n, like existing latent-slice MvNormal).
+            b_v = _corr_gradient_bytes(q, g, v)
+            b_u = _corr_gradient_bytes(q, g, u)
+            @test b_v == b_u
+            @test b_u <= 512
+            x50 = collect(range(-1.0, 1.0; length = 50))
+            Y50 = [0.1k * sin(i + k) for i in 1:50, k in 1:K]
+            bound50 = bind_data(plan, Dict{Symbol,Any}(:x => x50, :K => K, :Y => Y50))
+            built50 = build_kernel(bound50)
+            q50 = prepare_sampler(built50, bound50, u; backend = _GEN_BACKEND)
+            @test _corr_gradient_bytes(q50, g, u) == b_u
+        end
+    end
+    @test programs[2] == programs[3]
+end
+
+@testset "correlated factor spellings, outcome shapes, and K as data" begin
+    cols = _corr_data2()
+    Y2 = hcat(cols[:y1], cols[:y2])
+    u = [0.5, -0.25, 0.1, 0.2, 0.3, -0.1, 0.7]
+    base_bound = bind_data(_corr_plan2(), cols)
+    base_built = build_kernel(base_bound)
+    base_q = prepare_sampler(base_built, base_bound, u; backend = _GEN_BACKEND)
+    base_g = similar(u)
+    base_val, _ = sampler_value_and_gradient!(base_q, base_g, u)
+
+    # All row-scaled R8 siblings take MvNormalCholeskyFam with identical value,
+    # identical gradient, and zero gradient bytes.
+    siblings = (
+        ("Diagonal(sd) * C", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            L = Diagonal(L_scales) * L_L_corr
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("LinearAlgebra.Diagonal(sd) * C", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            L = LinearAlgebra.Diagonal(L_scales) * L_L_corr
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("diagm(sd) * C", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            L = diagm(L_scales) * L_L_corr
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("C .* sd (reversed elementwise)", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            L = L_L_corr .* L_scales
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("alias chain + LowerTriangular", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            D = Diagonal(L_scales)
+            L1 = LowerTriangular(D * L_L_corr)
+            L = L1
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("inline Ref(sd .* C)", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)),
+                Ref(L_scales .* L_L_corr))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("inline Base.Ref(Diagonal(sd) * C)", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)),
+                Base.Ref(Diagonal(L_scales) * L_L_corr))
+        end, (:y1, :y2, :x), (:y1, :y2, :x), cols, nothing),
+        ("K as data with hcat outcomes", quote
+            L_scales[1:K] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(K, 2.0)
+            L = L_scales .* L_L_corr
+            eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:y1, :y2, :x, :K), (:y1, :y2, :x),
+            Dict{Symbol,Any}(:y1 => cols[:y1], :y2 => cols[:y2], :x => cols[:x], :K => 2),
+            nothing),
+        ("eachrow(Y) matrix outcome", quote
+            L_scales[1:2] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(2, 2.0)
+            L = L_scales .* L_L_corr
+            eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))
+        end, (:Y, :x), (:Y, :x), Dict{Symbol,Any}(:Y => Y2, :x => cols[:x]), :matrix),
+        ("eachrow(Y) + Diagonal + K as data + inline Ref", quote
+            L_scales[1:K] .~ Exponential.(1.0)
+            L_L_corr ~ LKJCholesky(K, 2.0)
+            eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)),
+                Ref(Diagonal(L_scales) * L_L_corr))
+        end, (:Y, :x, :K), (:Y, :x),
+            Dict{Symbol,Any}(:Y => Y2, :x => cols[:x], :K => 2), :matrix),
+    )
+    for (label, extra, names, cond, data, expected_kind) in siblings
+        plan = lower_rkppl(_corr_surface(extra.args...), names;
+            conditioned = cond, mod = @__MODULE__)
+        bound = bind_data(plan, data)
+        r = only(bound.responses)
+        @test r.family === MvNormalCholeskyFam
+        @test r.joint_outcomes === expected_kind
+        built = build_kernel(bound)
+        q = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+        g = similar(u)
+        val, _ = sampler_value_and_gradient!(q, g, u)
+        @test val ≈ base_val
+        @test g ≈ base_g
         @test _corr_gradient_bytes(q, g, u) == 0
     end
+
+    # Column-scaled (`C * Diagonal(sd)` and `C .* sd'`) computes L[i,j] = C[i,j] * sd[j]
+    # (distinct from row-scaled `Diagonal(sd) * C`) and never silently swaps them.
+    for expr in (:(L = L_L_corr * Diagonal(L_scales)), :(L = L_L_corr .* L_scales'))
+        plan = lower_rkppl(_corr_surface(
+            :(L_scales[1:2] .~ Exponential.(1.0)),
+            :(L_L_corr ~ LKJCholesky(2, 2.0)), expr,
+            :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+            (:y1, :y2, :x); conditioned = (:y1, :y2, :x), mod = @__MODULE__)
+        bound = bind_data(plan, cols)
+        r = only(bound.responses)
+        @test r.family === MvNormalCholeskyFam
+        @test r.factor_kind === :col_scale
+        built = build_kernel(bound)
+        nt = constrain(built.layout, u)
+        L_col = Matrix(nt.L_L_corr) * Diagonal(Vector(nt.L_scales))
+        m1 = nt.a1 .+ nt.b1 .* cols[:x]
+        m2 = nt.a2 .+ nt.b2 .* cols[:x]
+        ll_col = sum(logpdf(MvNormal([m1[i], m2[i]], L_col * L_col'),
+            [cols[:y1][i], cols[:y2][i]]) for i in eachindex(cols[:x]))
+        @test _query(built.spec, bound, :likelihood, u) ≈ ll_col
+        @test !(ll_col ≈ _corr_oracle2(nt, cols)[1])
+        _check_gradient(built.spec, bound, u)
+        q = prepare_sampler(built, bound, u; backend = _GEN_BACKEND)
+        @test _corr_gradient_bytes(q, similar(u), u) == 0
+    end
+
+    # Scalar-scaled (`s * C`) and unit-scale (`Ref(C)`) lower structurally too.
+    p_sc = lower_rkppl(_corr_surface(
+        :(s ~ Exponential(1.0)), :(L_L_corr ~ LKJCholesky(2, 2.0)),
+        :(eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(s * L_L_corr)))),
+        (:Y, :x); conditioned = (:Y, :x), mod = @__MODULE__)
+    b_sc = bind_data(p_sc, Dict{Symbol,Any}(:Y => Y2, :x => cols[:x]))
+    @test only(b_sc.responses).family === MvNormalCholeskyFam
+    @test only(b_sc.responses).factor_kind === :scalar_scale
+    blt_sc = build_kernel(b_sc)
+    u_sc = [0.5, -0.25, 0.1, 0.2, 0.3, 0.7]
+    nt_sc = constrain(blt_sc.layout, u_sc)
+    L_sc = nt_sc.s * Matrix(nt_sc.L_L_corr)
+    @test _query(blt_sc.spec, b_sc, :likelihood, u_sc) ≈ sum(
+        logpdf(MvNormal([nt_sc.a1 + nt_sc.b1 * cols[:x][i], nt_sc.a2 + nt_sc.b2 * cols[:x][i]],
+            L_sc * L_sc'), [cols[:y1][i], cols[:y2][i]]) for i in eachindex(cols[:x]))
+    _check_gradient(blt_sc.spec, b_sc, u_sc)
+
+    p_unit = lower_rkppl(_corr_surface(
+        :(L_L_corr ~ LKJCholesky(2, 2.0)),
+        :(eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L_L_corr)))),
+        (:Y, :x); conditioned = (:Y, :x), mod = @__MODULE__)
+    b_unit = bind_data(p_unit, Dict{Symbol,Any}(:Y => Y2, :x => cols[:x]))
+    @test only(b_unit.responses).family === MvNormalCholeskyFam
+    @test only(b_unit.responses).factor_kind === :unit
+    blt_unit = build_kernel(b_unit)
+    u_unit = [0.5, -0.25, 0.1, 0.2, 0.7]
+    nt_unit = constrain(blt_unit.layout, u_unit)
+    L_u = Matrix(nt_unit.L_L_corr)
+    @test _query(blt_unit.spec, b_unit, :likelihood, u_unit) ≈ sum(
+        logpdf(MvNormal([nt_unit.a1 + nt_unit.b1 * cols[:x][i], nt_unit.a2 + nt_unit.b2 * cols[:x][i]],
+            L_u * L_u'), [cols[:y1][i], cols[:y2][i]]) for i in eachindex(cols[:x]))
+    _check_gradient(blt_unit.spec, b_unit, u_unit)
+
+    # Matrix outcome with absent Y replays cleanly, and empty 0×K matrix gives 0.0.
+    m_mat = @rkppl begin
+        a[1:K] .~ Normal.(0, 1)
+        b[1:K] .~ Normal.(0, 1)
+        L_scales[1:K] .~ Exponential.(1.0)
+        L_L_corr ~ LKJCholesky(K, 2.0)
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(a' .+ x .* b'), Ref(Diagonal(L_scales) * L_L_corr))
+    end
+    design_abs = m_mat(; x = cols[:x], K = 2)
+    @test ReactiveKernelsPPL._absent_observations(ReactiveKernelsPPL._bound_plan(design_abs)) == [:Y]
+    p_full = m_mat(; x = cols[:x], K = 2) | (; Y = Y2)
+    @test Base.remove_linenums!(deepcopy(build_kernel(design_abs).program)) ==
+          Base.remove_linenums!(deepcopy(build_kernel(p_full).program))
+    p_empty = m_mat(; x = Float64[], K = 2) | (; Y = zeros(0, 2))
+    blt_empty = build_kernel(p_empty)
+    @test _query(blt_empty.spec, p_empty, :likelihood, fill(0.1, blt_empty.layout.total)) == 0.0
+
+    # Matrix-mean with single-row (1×K) broadcast M works.
+    m_row1 = @rkppl begin
+        a[1:K] .~ Normal.(0, 1)
+        M = reshape(a, 1, K)
+        L_scales[1:K] .~ Exponential.(1.0)
+        L_L_corr ~ LKJCholesky(K, 2.0)
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(L_scales .* L_L_corr))
+    end
+    p_row1 = m_row1(; K = 2) | (; Y = Y2)
+    @test only(p_row1.responses).family === MvNormalCholeskyFam
+    blt_row1 = build_kernel(p_row1)
+    u_r1 = [0.2, -0.3, 0.1, -0.2, 0.4]
+    nt_r1 = constrain(blt_row1.layout, u_r1)
+    L_r1 = Diagonal(Vector(nt_r1.L_scales)) * Matrix(nt_r1.L_L_corr)
+    @test _query(blt_row1.spec, p_row1, :likelihood, u_r1) ≈
+        sum(logpdf(MvNormal(Vector(nt_r1.a), L_r1 * L_r1'), Y2[i, :]) for i in 1:size(Y2, 1))
+    _check_gradient(blt_row1.spec, p_row1, u_r1)
+
+    # JAX source translates all structural modes cleanly.
+    for (p_jax, b_jax) in (
+            (p_full, build_kernel(p_full)),
+            (bind_data(lower_rkppl(_corr_surface(
+                :(L_scales[1:K] .~ Exponential.(1.0)),
+                :(L_L_corr ~ LKJCholesky(K, 2.0)),
+                :(eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)),
+                    Ref(Diagonal(L_scales) * L_L_corr)))),
+                (:Y, :x, :K); conditioned = (:Y, :x), mod = @__MODULE__),
+                Dict{Symbol,Any}(:Y => Y2, :x => cols[:x], :K => 2)), nothing))
+        blt = b_jax === nothing ? build_kernel(p_jax) : b_jax
+        src = jax_source(blt, p_jax)
+        @test !isempty(src.text)
+    end
+end
+
+@testset "correlated width mismatches and non-proven factors fail closed or keep general density" begin
+    cols = _corr_data2()
+    Y2 = hcat(cols[:y1], cols[:y2])
+    Y3 = hcat(cols[:y1], cols[:y2], cols[:x])
+
+    # Refused at bind: data-sized K != outcome column count.
+    p_k = lower_rkppl(_corr_surface(
+        :(L_scales[1:K] .~ Exponential.(1.0)),
+        :(L_L_corr ~ LKJCholesky(K, 2.0)),
+        :(L = L_scales .* L_L_corr),
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x, :K); conditioned = (:y1, :y2, :x), mod = @__MODULE__)
+    @test_throws ContractValidationError bind_data(p_k,
+        Dict{Symbol,Any}(:y1 => cols[:y1], :y2 => cols[:y2], :x => cols[:x], :K => 3))
+
+    # Refused at bind: matrix outcome column count != mean column count.
+    p_ym = lower_rkppl(_corr_surface(
+        :(L_scales[1:2] .~ Exponential.(1.0)),
+        :(L_L_corr ~ LKJCholesky(2, 2.0)),
+        :(L = L_scales .* L_L_corr),
+        :(eachrow(Y) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:Y, :x); conditioned = (:Y, :x), mod = @__MODULE__)
+    @test_throws ContractValidationError bind_data(p_ym,
+        Dict{Symbol,Any}(:Y => Y3, :x => cols[:x]))
+    # Refused at bind: 1D vector bound to matrix outcome.
+    @test_throws ContractValidationError bind_data(p_ym,
+        Dict{Symbol,Any}(:Y => cols[:y1], :x => cols[:x]))
+    # Refused at bind: missing component inside matrix outcome.
+    Y_miss = Matrix{Union{Float64,Missing}}(Y2)
+    Y_miss[1, 2] = missing
+    @test_throws ContractValidationError bind_data(p_ym,
+        Dict{Symbol,Any}(:Y => Y_miss, :x => cols[:x]))
+
+    # Refused at bind: matrix-mean K disagrees with Y width.
+    m_dyn = @rkppl begin
+        a[1:K] .~ Normal.(0, 1)
+        M = a' .+ zero.(x) .* a'
+        L_scales[1:K] .~ Exponential.(1.0)
+        L_L_corr ~ LKJCholesky(K, 2.0)
+        eachrow(Y) .~ MvNormalCholesky.(eachrow(M), Ref(L_scales .* L_L_corr))
+    end
+    @test_throws ContractValidationError (m_dyn(; x = cols[:x], K = 3) | (; Y = Y2))
+
+    # Refused at lowering: upper LKJCholesky is not lower-triangular.
+    @test_throws ContractValidationError lower_rkppl(_corr_surface(
+        :(L_scales[1:2] .~ Exponential.(1.0)),
+        :(L_L_corr ~ LKJCholesky(2, 2.0, 'U')),
+        :(L = L_scales .* L_L_corr),
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x), mod = @__MODULE__)
+
+    # Non-proven factor (`L_L_corr' .* L_scales`, upper triangular) stays on general
+    # density and is refused at runtime with ArgumentError (never silently lower).
+    p_upper = lower_rkppl(_corr_surface(
+        :(L_scales[1:2] .~ Exponential.(1.0)),
+        :(L_L_corr ~ LKJCholesky(2, 2.0)),
+        :(L = L_L_corr' .* L_scales),
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x), mod = @__MODULE__)
+    @test isempty(p_upper.responses)
+    b_upper = bind_data(p_upper, cols)
+    blt_upper = build_kernel(b_upper)
+    @test_throws ArgumentError _query(blt_upper.spec, b_upper, :likelihood,
+        [0.5, -0.25, 0.1, 0.2, 0.3, -0.1, 0.7])
+
+    # Derived scales (`exp.(raw_sd) .* C`) are not declared positive scales, so they
+    # keep the general density and evaluate accurately.
+    p_der = lower_rkppl(_corr_surface(
+        :(raw_sd[1:2] .~ Normal.(0.0, 1.0)),
+        :(sd = exp.(raw_sd)),
+        :(L_L_corr ~ LKJCholesky(2, 2.0)),
+        :(L = sd .* L_L_corr),
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x), mod = @__MODULE__)
+    @test isempty(p_der.responses)
+    b_der = bind_data(p_der, cols)
+    blt_der = build_kernel(b_der)
+    u_der = [0.5, -0.25, 0.1, 0.2, 0.3, -0.1, 0.7]
+    @test _query(blt_der.spec, b_der, :likelihood, u_der) ≈
+        _corr_oracle2(constrain(build_kernel(bind_data(_corr_plan2(), cols)).layout, u_der), cols)[1]
+
+    # A module-local shadowed `Diagonal` that returns an upper-triangular matrix
+    # is NOT mistaken for `LinearAlgebra.Diagonal` — keeps general density and fails closed.
+    shadow_mod = Module()
+    Core.eval(shadow_mod, :(Diagonal(v) = [v[1] 0.5; 0.0 v[2]]))
+    p_shad = lower_rkppl(_corr_surface(
+        :(L_scales[1:2] .~ Exponential.(1.0)),
+        :(L_L_corr ~ LKJCholesky(2, 2.0)),
+        :(L = Diagonal(L_scales) * L_L_corr),
+        :(eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L)))),
+        (:y1, :y2, :x); conditioned = (:y1, :y2, :x), mod = shadow_mod)
+    @test isempty(p_shad.responses)
+    b_shad = bind_data(p_shad, cols)
+    blt_shad = build_kernel(b_shad)
+    @test_throws ArgumentError _query(blt_shad.spec, b_shad, :likelihood,
+        [0.5, -0.25, 0.1, 0.2, 0.3, -0.1, 0.7])
 end

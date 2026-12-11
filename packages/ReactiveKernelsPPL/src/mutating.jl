@@ -39,3 +39,38 @@ end
         !Base.mightalias(Z, F) || return _lower_solve_rows(X, F)
     _lower_solve_rows!(Z, X, F)
 end
+
+@inline function MutatingFunctions.apply!!(G::Matrix{Float64},
+        ::typeof(_ppl_mvn_cholesky_inv_row), scales::AbstractVector{Float64},
+        corr::AbstractMatrix{Float64})
+    k = length(scales)
+    size(G) == (k, k) && !Base.mightalias(G, corr) ||
+        return _ppl_mvn_cholesky_inv_row(scales, corr)
+    _ppl_mvn_cholesky_inv_row!(G, scales, corr)
+end
+
+@inline function MutatingFunctions.apply!!(G::Matrix{Float64},
+        ::typeof(_ppl_mvn_cholesky_inv_col), scales::AbstractVector{Float64},
+        corr::AbstractMatrix{Float64})
+    k = length(scales)
+    size(G) == (k, k) && !Base.mightalias(G, corr) ||
+        return _ppl_mvn_cholesky_inv_col(scales, corr)
+    _ppl_mvn_cholesky_inv_col!(G, scales, corr)
+end
+
+@inline function MutatingFunctions.apply!!(G::Matrix{Float64},
+        ::typeof(_ppl_mvn_cholesky_inv_scalar), scale::Float64,
+        corr::AbstractMatrix{Float64})
+    k = size(corr, 1)
+    size(G) == (k, k) && !Base.mightalias(G, corr) ||
+        return _ppl_mvn_cholesky_inv_scalar(scale, corr)
+    _ppl_mvn_cholesky_inv_scalar!(G, scale, corr)
+end
+
+@inline function MutatingFunctions.apply!!(G::Matrix{Float64},
+        ::typeof(_ppl_mvn_cholesky_inv_unit), corr::AbstractMatrix{Float64})
+    k = size(corr, 1)
+    size(G) == (k, k) && !Base.mightalias(G, corr) ||
+        return _ppl_mvn_cholesky_inv_unit(corr)
+    _ppl_mvn_cholesky_inv_unit!(G, corr)
+end

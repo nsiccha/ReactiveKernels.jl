@@ -23,6 +23,7 @@ using ReactiveKernels: _history_generator_env, _history_interval,
 using ReactiveKernels: _symbol_in, _symbol_haskey, _symbol_get, _untyped, _symbol_dict
 using Compat: @compat
 import DataAPI
+import LinearAlgebra
 import SpecialFunctions
 using SpecialFunctions: erfc, loggamma
 import LogExpFunctions

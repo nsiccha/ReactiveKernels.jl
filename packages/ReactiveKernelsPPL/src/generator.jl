@@ -3226,7 +3226,8 @@ _indexed_row_operands(r, plan) = _row_operands(r, () -> _location_node(r, plan))
 # observation row; `location()` names its location's value.
 function _row_operands(r, location)
     rows = Set{Symbol}()
-    if !_categorical_logit_slices(r) && r.family ∉ (CategoricalFam, MultinomialFam)
+    if !_categorical_logit_slices(r) && !_joint_matrix_means(r) &&
+            r.family ∉ (CategoricalFam, MultinomialFam)
         push!(rows, location())
         union!(rows, r.extra_predictors)
     end
@@ -5732,10 +5733,38 @@ end
 # temps) and thread as shared scalar plate inputs.
 function _mvn_cholesky_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         node::Symbol, pw::Symbol)
-    outcomes = [r.response; r.extra_responses...]
-    preds = [r.predictor; r.extra_predictors...]
-    K = length(outcomes)
     ap = _joint_factor_arrays(r, plan)
+    if _joint_matrix_means(r)
+        ap === nothing && throw(ContractValidationError(
+            "[generator] joint response $(r.label) factor pieces unresolved " *
+            "(validate_plan links them)"))
+        sc, cr = ap
+        G_sym = Symbol(:_ppl_mvn_G_, r.label)
+        ld_sym = Symbol(:_ppl_mvn_logdet_, r.label)
+        inv_call, ld_call = if r.factor_kind === :unit
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_unit))($(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_unit))($(cr.name)))
+        elseif r.factor_kind === :scalar_scale
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_scalar))($(sc.name), $(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_scalar))($(sc.name), $(cr.name)))
+        elseif r.factor_kind === :col_scale
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_col))($(sc.name), $(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_vec))($(sc.name), $(cr.name)))
+        else
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_inv_row))($(sc.name), $(cr.name))),
+            :($(GlobalRef(@__MODULE__, :_ppl_mvn_cholesky_logdet_vec))($(sc.name), $(cr.name)))
+        end
+        return Expr[
+            :($G_sym::Matrix{Float64} = $inv_call),
+            :($ld_sym::Float64 = $ld_call),
+            :($pw::Vector{Float64} = $(GlobalRef(@__MODULE__, :_ppl_mvn_matrix_pointwise))(
+                $(r.response), $(r.predictor), $G_sym, $ld_sym)),
+            :($node::Float64 = $(GlobalRef(@__MODULE__, :_ppl_mvn_matrix_sum))(
+                $(r.response), $(r.predictor), $G_sym, $ld_sym)),
+        ]
+    end
+    preds = [r.predictor; r.extra_predictors...]
+    K = length(preds)
     if ap === nothing
         si = findfirst(p -> p.name === r.factor_scales, plan.vector_parameters)
         ci = findfirst(p -> p.name === r.factor_corr, plan.vector_parameters)
@@ -5750,11 +5779,31 @@ function _mvn_cholesky_plate_stmts(r::LikelihoodSpec, plan::StructuralPlan,
         sc, cr = ap
     end
     stmts = Expr[]
-    # L[i,j] = scales[i] * L_corr[i,j] (j ≤ i), one scalar per lower entry.
+    outcomes = if r.joint_outcomes === :matrix
+        cols = Symbol[]
+        for k in 1:K
+            cname = Symbol(:_ppl_mvn_col_, r.label, :_, k)
+            push!(stmts, :($cname = $(r.response)[:, $k]))
+            push!(cols, cname)
+        end
+        cols
+    else
+        [r.response; r.extra_responses...]
+    end
+    # L[i,j] (j ≤ i), one scalar per lower entry.
     for i in 1:K, j in 1:i
-        scale = ap === nothing ? _vector_elt_name(sc.name, i) : :($(sc.name)[$i])
         corr = ap === nothing ? _rl_name(cr.name, i, j) : :($(cr.name)[$i, $j])
-        push!(stmts, :($(_mvn_L_entry(r.label, i, j))::Float64 = $scale * $corr))
+        rhs = if r.factor_kind === :unit
+            corr
+        elseif r.factor_kind === :scalar_scale
+            :($(sc.name) * $corr)
+        elseif r.factor_kind === :col_scale
+            :($(sc.name)[$j] * $corr)
+        else
+            scale = ap === nothing ? _vector_elt_name(sc.name, i) : :($(sc.name)[$i])
+            :($scale * $corr)
+        end
+        push!(stmts, :($(_mvn_L_entry(r.label, i, j))::Float64 = $rhs))
     end
     inputs = Any[outcomes...; preds...]
     yvs = [_dovar(i) for i in 1:K]

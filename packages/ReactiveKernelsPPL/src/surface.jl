@@ -2349,7 +2349,7 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
         t.kind === ComposedTerm && union!(used_locs, t.options.subs)
     end
     for r in responses
-        push!(used_locs, r.predictor)
+        _joint_matrix_means(r) || push!(used_locs, r.predictor)
         union!(used_locs, r.extra_predictors)
         # A scale predictor's definition is absorbed like a location's —
         # never also a derived column. A predictor-fed nu or ZIP zi
@@ -2403,9 +2403,11 @@ function _plan_rkppl(ast, nested_broadcasts::Set{Symbol}, input_data::Set{Symbol
     for p in predictors, t in p.terms
         union!(needed, t.columns)
     end
-    # Categorical logit slices read their matrix whole, by name.
+    # Categorical logit slices and matrix-mean joint responses read their
+    # matrix whole, by name.
     for r in responses
-        _categorical_logit_slices(r) && !haskey(ctx.matrices, r.predictor) &&
+        (_categorical_logit_slices(r) || _joint_matrix_means(r)) &&
+            !haskey(ctx.matrices, r.predictor) &&
             push!(needed, r.predictor)
     end
     for observation in external_observations
@@ -4388,15 +4390,37 @@ function _observation_call_definitions(ast::Expr, data::Set{Symbol},
     for st in ast.args
         # A structural joint-row statement keeps its spelling for
         # `_partition_statements`; a module call in a mean column is named.
-        rows = _joint_rows_parts(st, data, joint_declarations)
+        rows = _joint_rows_parts(st, data, joint_declarations, mod)
         if rows !== nothing
             stem = first(sort(rows.outcomes))
-            means = map(rows.means) do mean
-                _bind_module_calls(_base_number_literals(mean, mod, names)) do call
-                    name!(call, stem, nothing)
+            if rows.outcomes_kind === :matrix_means
+                mm = rows.mean_matrix
+                if !(mm isa Symbol)
+                    mm = _bind_module_calls(_base_number_literals(mm, mod, names)) do call
+                        name!(call, stem, :means)
+                    end
+                    if !(mm isa Symbol)
+                        base = Symbol(stem, :_means)
+                        nm, k = base, 1
+                        while nm in taken || nm in _synthesized_response_names(stem)
+                            k += 1
+                            nm = Symbol(base, :_, k)
+                        end
+                        push!(taken, nm)
+                        push!(out, Expr(:(=), nm, mm))
+                        mm = nm
+                    end
                 end
+                push!(out, _joint_matrix_means_expr(only(rows.outcomes), mm, rows.factor_expr))
+            else
+                means = map(rows.means) do mean
+                    _bind_module_calls(_base_number_literals(mean, mod, names)) do call
+                        name!(call, stem, nothing)
+                    end
+                end
+                push!(out, _joint_rows_expr(rows.outcomes, means, rows.factor_expr;
+                    matrix = rows.outcomes_kind === :matrix))
             end
-            push!(out, _joint_rows_expr(rows.outcomes, means, rows.factor))
             continue
         end
         st isa Expr && (_is_sample(st) || _is_broadcast_sample(st)) &&
@@ -5012,9 +5036,10 @@ function _partition_statements(ast::Expr, data::Set{Symbol};
                     continue
                 end
             end
-            # Rows of outcome columns under a shared covariance factor are the
-            # joint correlated-outcomes response.
-            rows = _joint_rows_parts(st, data, joint_declarations)
+            # Rows of outcome columns or an outcome matrix under a proven
+            # lower-triangular Cholesky factor are the joint correlated-outcomes
+            # response.
+            rows = _joint_rows_parts(st, data, joint_declarations, mod)
             if rows !== nothing
                 j = _joint_rows_stmt(rows, st.args[3], line)
                 for o in j.outcomes
@@ -8262,12 +8287,31 @@ end
 struct _JointFactorDeclarations
     definitions::Dict{Symbol,Any}
     scales::Set{Symbol}
+    scalar_scales::Set{Symbol}
     correlations::Set{Symbol}
+    data::Set{Symbol}
+end
+
+# Positive-support scalar prior heads recognized for scalar-scaled Cholesky
+# factors (`s * C` / `s .* C`). Unconstrained scalars keep the general density.
+const _JOINT_POSITIVE_SCALAR_HEADS = (:Exponential, :HalfNormal, :HalfCauchy,
+    :HalfStudentT, :Gamma, :InverseGamma, :LogNormal, :Weibull, :Chi, :Chisq,
+    :InverseGaussian, :Rayleigh, :Beta)
+
+function _is_joint_positive_scalar_rhs(rhs)
+    Meta.isexpr(rhs, :call) && !isempty(rhs.args) || return false
+    h = rhs.args[1]
+    h isa Symbol && _symbol_in(h, _JOINT_POSITIVE_SCALAR_HEADS) && return true
+    if h === :truncated && length(rhs.args) >= 3
+        lo = rhs.args[3]
+        return lo isa Real && !(lo isa Bool) && lo >= 0
+    end
+    return false
 end
 
 function _joint_factor_declarations(statements, data::Set{Symbol})
     declared = _JointFactorDeclarations(Dict{Symbol,Any}(), Set{Symbol}(),
-        Set{Symbol}())
+        Set{Symbol}(), Set{Symbol}(), data)
     for st in statements
         st = _documented_statement(st)
         st isa Expr || continue
@@ -8275,11 +8319,14 @@ function _joint_factor_declarations(statements, data::Set{Symbol})
             declared.definitions[st.args[1]] = st.args[2]
         elseif _is_sample(st) || _is_broadcast_sample(st)
             lhs = st.args[2]
-            if lhs isa Symbol
-                lhs ∉ data && _is_sample(st) && _is_lkj_cholesky_call(st.args[3]) &&
+            if lhs isa Symbol && lhs ∉ data
+                if _is_sample(st) && _is_lkj_cholesky_call(st.args[3])
                     push!(declared.correlations, lhs)
+                elseif _is_sample(st) && _is_joint_positive_scalar_rhs(st.args[3])
+                    push!(declared.scalar_scales, lhs)
+                end
             elseif Meta.isexpr(lhs, :ref, 2) && lhs.args[1] isa Symbol &&
-                    !_symbol_in(lhs.args[1], data) && _literal_row_range(lhs.args[2])
+                    !_symbol_in(lhs.args[1], data) && _is_broadcast_sample(st)
                 push!(declared.scales, lhs.args[1])
             end
         end
@@ -8287,50 +8334,283 @@ function _joint_factor_declarations(statements, data::Set{Symbol})
     return declared
 end
 
+# Resolve a callable expression in `mod` against a known standard binding
+# (`LinearAlgebra.Diagonal`, `Base.Ref`, etc.), refusing shadowed local names.
+function _joint_resolves_to(fn, target, mod::Module,
+        declared::_JointFactorDeclarations)
+    if fn isa GlobalRef
+        return isdefined(fn.mod, fn.name) && getfield(fn.mod, fn.name) === target
+    elseif fn isa Symbol
+        (fn in declared.data || haskey(declared.definitions, fn)) && return false
+        return isdefined(mod, fn) && getfield(mod, fn) === target
+    elseif Meta.isexpr(fn, :., 2) && fn.args[2] isa QuoteNode
+        field = fn.args[2].value
+        field isa Symbol || return false
+        parent = _joint_resolve_module(fn.args[1], mod, declared)
+        parent isa Module || return false
+        return isdefined(parent, field) && getfield(parent, field) === target
+    end
+    return false
+end
+
+function _joint_resolve_module(ex, mod::Module, declared::_JointFactorDeclarations)
+    if ex isa Module
+        return ex
+    elseif ex isa GlobalRef
+        return isdefined(ex.mod, ex.name) ? getfield(ex.mod, ex.name) : nothing
+    elseif ex isa Symbol
+        (ex in declared.data || haskey(declared.definitions, ex)) && return nothing
+        return isdefined(mod, ex) ? getfield(mod, ex) : nothing
+    elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
+        field = ex.args[2].value
+        field isa Symbol || return nothing
+        parent = _joint_resolve_module(ex.args[1], mod, declared)
+        return parent isa Module && isdefined(parent, field) ?
+            getfield(parent, field) : nothing
+    end
+    return nothing
+end
+
+_is_joint_ref(a, mod::Module, declared::_JointFactorDeclarations) =
+    Meta.isexpr(a, :call, 2) &&
+    (a.args[1] === :Ref || _joint_resolves_to(a.args[1], Base.Ref, mod, declared))
+
+function _joint_unwrap_lower(ex, declared::_JointFactorDeclarations, mod::Module)
+    while Meta.isexpr(ex, :call, 2) &&
+            _joint_resolves_to(ex.args[1], LinearAlgebra.LowerTriangular, mod, declared)
+        ex = ex.args[2]
+    end
+    return ex
+end
+
+function _joint_resolve_corr(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol})
+    ex = _joint_unwrap_lower(ex, declared, mod)
+    ex isa Symbol || return nothing
+    ex in declared.correlations && return ex
+    if haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_corr(declared.definitions[ex], declared, mod, seen)
+        delete!(seen, ex)
+        return res
+    end
+    return nothing
+end
+
+function _joint_resolve_scale_vec(ex, declared::_JointFactorDeclarations,
+        seen::Set{Symbol})
+    ex isa Symbol || return nothing
+    ex in declared.scales && return ex
+    if haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_scale_vec(declared.definitions[ex], declared, seen)
+        delete!(seen, ex)
+        return res
+    end
+    return nothing
+end
+
+function _joint_resolve_diag_scale(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol})
+    if ex isa Symbol && haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_diag_scale(declared.definitions[ex], declared, mod, seen)
+        delete!(seen, ex)
+        return res
+    end
+    if Meta.isexpr(ex, :call, 2) &&
+            (_joint_resolves_to(ex.args[1], LinearAlgebra.Diagonal, mod, declared) ||
+             _joint_resolves_to(ex.args[1], LinearAlgebra.diagm, mod, declared))
+        return _joint_resolve_scale_vec(ex.args[2], declared, seen)
+    end
+    return nothing
+end
+
+function _joint_resolve_transposed_scale(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol})
+    if ex isa Symbol && haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_transposed_scale(declared.definitions[ex], declared, mod, seen)
+        delete!(seen, ex)
+        return res
+    end
+    if Meta.isexpr(ex, Symbol("'"), 1)
+        return _joint_resolve_scale_vec(ex.args[1], declared, seen)
+    end
+    if Meta.isexpr(ex, :call, 2) &&
+            (_joint_resolves_to(ex.args[1], Base.transpose, mod, declared) ||
+             _joint_resolves_to(ex.args[1], Base.adjoint, mod, declared))
+        return _joint_resolve_scale_vec(ex.args[2], declared, seen)
+    end
+    return nothing
+end
+
+function _joint_resolve_scalar_scale(ex, declared::_JointFactorDeclarations,
+        seen::Set{Symbol})
+    ex isa Symbol || return nothing
+    ex in declared.scalar_scales && return ex
+    if haskey(declared.definitions, ex) && ex ∉ seen
+        push!(seen, ex)
+        res = _joint_resolve_scalar_scale(declared.definitions[ex], declared, seen)
+        delete!(seen, ex)
+        return res
+    end
+    return nothing
+end
+
+# Prove whether `ex` constructs a K×K lower-triangular Cholesky factor from an
+# `LKJCholesky` declaration and optional positive scales (diagonal product,
+# elementwise product in either order, column scaling, scalar scaling, bare
+# correlation factor, or alias chains / `LowerTriangular` wrappers over any of
+# those). Returns `(scales, corr, kind)` or `nothing` when not proven.
+function _analyze_joint_cholesky_factor(ex, declared::_JointFactorDeclarations,
+        mod::Module, seen::Set{Symbol} = Set{Symbol}())
+    ex = _joint_unwrap_lower(ex, declared, mod)
+    if ex isa Symbol
+        ex in declared.correlations &&
+            return (scales = nothing, corr = ex, kind = :unit)
+        if haskey(declared.definitions, ex) && ex ∉ seen
+            push!(seen, ex)
+            res = _analyze_joint_cholesky_factor(declared.definitions[ex],
+                declared, mod, seen)
+            delete!(seen, ex)
+            return res
+        end
+        return nothing
+    end
+    ex isa Expr && ex.head === :call || return nothing
+    op, a, b = if length(ex.args) == 3 &&
+            (ex.args[1] === :* || ex.args[1] === :.*)
+        ex.args[1], ex.args[2], ex.args[3]
+    elseif length(ex.args) == 4 &&
+            _joint_resolves_to(ex.args[1], Base.broadcast, mod, declared) &&
+            (ex.args[2] === :* || _joint_resolves_to(ex.args[2], Base.:*, mod, declared))
+        :.*, ex.args[3], ex.args[4]
+    else
+        return nothing
+    end
+    if op === :*
+        sd = _joint_resolve_diag_scale(a, declared, mod, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        sd !== nothing && c !== nothing &&
+            return (scales = sd, corr = c, kind = nothing)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        sd = _joint_resolve_diag_scale(b, declared, mod, seen)
+        c !== nothing && sd !== nothing &&
+            return (scales = sd, corr = c, kind = :col_scale)
+        s = _joint_resolve_scalar_scale(a, declared, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        s !== nothing && c !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        s = _joint_resolve_scalar_scale(b, declared, seen)
+        c !== nothing && s !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        return nothing
+    else
+        sd = _joint_resolve_scale_vec(a, declared, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        sd !== nothing && c !== nothing &&
+            return (scales = sd, corr = c, kind = nothing)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        sd = _joint_resolve_scale_vec(b, declared, seen)
+        c !== nothing && sd !== nothing &&
+            return (scales = sd, corr = c, kind = nothing)
+        sd = _joint_resolve_transposed_scale(a, declared, mod, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        sd !== nothing && c !== nothing &&
+            return (scales = sd, corr = c, kind = :col_scale)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        sd = _joint_resolve_transposed_scale(b, declared, mod, seen)
+        c !== nothing && sd !== nothing &&
+            return (scales = sd, corr = c, kind = :col_scale)
+        s = _joint_resolve_scalar_scale(a, declared, seen)
+        c = _joint_resolve_corr(b, declared, mod, seen)
+        s !== nothing && c !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        c = _joint_resolve_corr(a, declared, mod, seen)
+        s = _joint_resolve_scalar_scale(b, declared, seen)
+        c !== nothing && s !== nothing &&
+            return (scales = s, corr = c, kind = :scalar_scale)
+        return nothing
+    end
+end
+
 # A statement under its docstring, when it has one.
 _documented_statement(st) = st isa Expr && st.head === :macrocall &&
     !isempty(st.args) && _is_doc_macro(st.args[1]) && st.args[end] isa Expr ?
     st.args[end] : st
 
-# The outcome columns, mean columns and factor of a structural joint-row
-# statement, or `nothing` for any other statement.
+# The outcome columns (or matrix), mean columns (or matrix) and proven Cholesky
+# factor of a structural joint-row statement, or `nothing` for any other
+# statement.
 function _joint_rows_parts(st, data::Set{Symbol},
-        declared::_JointFactorDeclarations)
+        declared::_JointFactorDeclarations, mod::Module = Main)
     st isa Expr && _is_broadcast_sample(st) || return nothing
     lhs, rhs = st.args[2], st.args[3]
-    _is_row_columns(lhs) || return nothing
-    outcomes = lhs.args[2].args[2:end]
-    all(o -> o isa Symbol && o in data, outcomes) || return nothing
+    outcomes, matrix_outcome = if _is_row_columns(lhs)
+        cols = lhs.args[2].args[2:end]
+        all(o -> o isa Symbol && o in data, cols) || return nothing
+        Vector{Symbol}(cols), false
+    elseif Meta.isexpr(lhs, :call, 2) && lhs.args[1] === :eachrow &&
+            lhs.args[2] isa Symbol && lhs.args[2] in data &&
+            !haskey(declared.definitions, lhs.args[2])
+        Symbol[lhs.args[2]], true
+    else
+        return nothing
+    end
     _is_dotted_call(rhs) && rhs.args[1] === :MvNormalCholesky || return nothing
     args = rhs.args[2].args
-    length(args) == 2 && _is_row_columns(args[1]) && _is_ref_call(args[2]) ||
-        return nothing
-    factor = args[2].args[2]
-    factor isa Symbol || return nothing
-    product = get(declared.definitions, factor, nothing)
-    Meta.isexpr(product, :call, 3) && product.args[1] === :.* &&
-        _symbol_in(product.args[2], declared.scales) &&
-        _symbol_in(product.args[3], declared.correlations) || return nothing
-    return (outcomes = Vector{Symbol}(outcomes),
-        means = Vector{Any}(args[1].args[2].args[2:end]), factor = factor)
+    length(args) == 2 && _is_joint_ref(args[2], mod, declared) || return nothing
+    factor_expr = args[2].args[2]
+    factor = _analyze_joint_cholesky_factor(factor_expr, declared, mod)
+    factor === nothing && return nothing
+    mean_arg = args[1]
+    if _is_row_columns(mean_arg)
+        return (outcomes = outcomes,
+            outcomes_kind = matrix_outcome ? :matrix : nothing,
+            means = Vector{Any}(mean_arg.args[2].args[2:end]),
+            mean_matrix = nothing,
+            factor_expr = factor_expr, factor = factor)
+    elseif matrix_outcome && Meta.isexpr(mean_arg, :call, 2) &&
+            mean_arg.args[1] === :eachrow && !_is_hcat_def(mean_arg.args[2])
+        return (outcomes = outcomes,
+            outcomes_kind = :matrix_means,
+            means = Any[],
+            mean_matrix = mean_arg.args[2],
+            factor_expr = factor_expr, factor = factor)
+    end
+    return nothing
 end
 
-_joint_rows_expr(outcomes, means, factor) = Expr(:call, :.~,
-    :(eachrow(hcat($(outcomes...)))),
+_joint_rows_expr(outcomes, means, factor; matrix::Bool = false) = Expr(:call, :.~,
+    matrix ? :(eachrow($(only(outcomes)))) : :(eachrow(hcat($(outcomes...)))),
     Expr(:., :MvNormalCholesky, Expr(:tuple, :(eachrow(hcat($(means...)))),
         :(Ref($factor)))))
 
+_joint_matrix_means_expr(outcome::Symbol, mean_matrix::Symbol, factor) =
+    Expr(:call, :.~, :(eachrow($outcome)),
+        Expr(:., :MvNormalCholesky, Expr(:tuple, :(eachrow($mean_matrix)),
+            :(Ref($factor)))))
+
 function _joint_rows_stmt(parts, rhs, line::Int)
-    outcomes, means = parts.outcomes, parts.means
-    tag = "eachrow(hcat($(join(outcomes, ", "))))"
-    length(unique(outcomes)) == length(outcomes) ||
-        _sfail("joint rows $tag repeat an outcome column")
-    length(means) == length(outcomes) ||
-        _sfail("joint rows $tag have $(length(outcomes)) outcome columns " *
-               "but $(length(means)) mean columns (one mean column per " *
-               "outcome: `eachrow(hcat(mu1, mu2))`)")
+    outcomes, means, kind = parts.outcomes, parts.means, parts.outcomes_kind
+    tag = kind === nothing ? "eachrow(hcat($(join(outcomes, ", "))))" :
+        "eachrow($(only(outcomes)))"
+    if kind === nothing
+        length(unique(outcomes)) == length(outcomes) ||
+            _sfail("joint rows $tag repeat an outcome column")
+        length(means) == length(outcomes) ||
+            _sfail("joint rows $tag have $(length(outcomes)) outcome columns " *
+                   "but $(length(means)) mean columns (one mean column per " *
+                   "outcome: `eachrow(hcat(mu1, mu2))`)")
+    elseif kind === :matrix
+        isempty(means) && _sfail("joint rows $tag must supply at least one mean column")
+    end
     _reject_target(rhs, Symbol(join(outcomes, "_")))
-    return JointSampleStmt(outcomes, means, parts.factor, line)
+    mm = kind === :matrix_means ? (parts.mean_matrix::Symbol) : nothing
+    return JointSampleStmt(outcomes, kind, means, mm,
+        parts.factor.scales, parts.factor.corr, parts.factor.kind, line)
 end
 
 # Rows of outcome columns under `MvNormalCholesky` that use `~`, or name an
@@ -8356,12 +8636,16 @@ end
 # value per row each, or one number each: a single mean row, which
 # broadcasts over the outcome rows. Julia refuses a number beside a column.
 function _check_joint_mean_columns(j, ctx)
+    j.outcomes_kind === :matrix_means && return nothing
     column(m) = _obs_axis(m, ctx.data, ctx.detmap, ctx.detshape,
         Set{Symbol}(), ctx.shape_env)
     i = findfirst(m -> _certain_number(m, ctx), j.means)
     k = findfirst(column, j.means)
+    tag = j.outcomes_kind === nothing ?
+        "eachrow(hcat($(join(j.outcomes, ", "))))" :
+        "eachrow($(only(j.outcomes)))"
     i === nothing || k === nothing || _sfail(
-        "joint rows eachrow(hcat($(join(j.outcomes, ", ")))): `hcat` joins " *
+        "joint rows $tag: `hcat` joins " *
         "columns of one length, but mean `$(j.means[i])` is one number " *
         "and mean `$(j.means[k])` has one value per row. Write the " *
         "number as a column, for example `fill($(j.means[i]), n)` with " *
@@ -8561,14 +8845,17 @@ SampleStmt(lhs::Symbol, rhs, broadcast::Bool, range, levels, matrix) =
 SampleStmt(lhs::Symbol, rhs, broadcast::Bool) =
     SampleStmt(lhs, rhs, broadcast, nothing, nothing, nothing)
 
-"""One joint response: K outcome columns, K mean expressions, and an
-explicitly defined factor value. It is written
-`eachrow(hcat(y1, y2)) .~ MvNormalCholesky.(eachrow(hcat(mu1, mu2)), Ref(L))`.
-The likelihood groups rows."""
+"""One joint response: K outcome columns (or a bound outcome matrix), K mean
+expressions (or a mean matrix), and a proven lower-triangular Cholesky factor
+(`eachrow(hcat(y1, y2))` or `eachrow(Y)` under `MvNormalCholesky`)."""
 struct JointSampleStmt
     outcomes::Vector{Symbol}
+    outcomes_kind::Union{Nothing,Symbol}
     means::Vector{Any}
-    factor::Symbol
+    mean_matrix::Union{Nothing,Symbol}
+    factor_scales::Union{Nothing,Symbol}
+    factor_corr::Symbol
+    factor_kind::Union{Nothing,Symbol}
     line::Int
 end
 
@@ -11091,24 +11378,44 @@ end
 # outcome); the factor value reads its declared scales and Cholesky factor.
 function _lower_joint_response(j::JointSampleStmt, ctx, predictors, pred_idx,
         coefuse)
-    tag = "eachrow(hcat($(join(j.outcomes, ", "))))"
-    rhs = get(ctx.detmap, j.factor, nothing)
-    rhs isa Expr && rhs.head === :call && length(rhs.args) == 3 &&
-        rhs.args[1] === :.* && all(a -> a isa Symbol &&
-            a in ctx.array_decls, rhs.args[2:end]) || _sfail(
-        "joint rows $tag factor $(j.factor) must name an explicit " *
-        "`$(j.factor) = sd .* C` over a declared scale vector " *
-        "and LKJCholesky factor")
-    scales, corr = rhs.args[2], rhs.args[3]
-    pnames = Symbol[_lower_location(o, m, IdentityLink, ctx, predictors,
-        pred_idx, coefuse; synth = Symbol(o, "_joint_", k), value = true)
-        for (k, (o, m)) in enumerate(zip(j.outcomes, j.means))]
+    tag = j.outcomes_kind === nothing ?
+        "eachrow(hcat($(join(j.outcomes, ", "))))" :
+        "eachrow($(only(j.outcomes)))"
+    corr = j.factor_corr
+    corr in ctx.array_decls || _sfail(
+        "joint rows $tag correlation factor $corr must name a declared LKJCholesky parameter")
+    scales = j.factor_scales
+    if j.factor_kind === :scalar_scale
+        scales !== nothing && scales in ctx.prior_names || _sfail(
+            "joint rows $tag scalar scale $scales must name a declared positive scalar parameter")
+    elseif j.factor_kind !== :unit
+        scales !== nothing && scales in ctx.array_decls || _sfail(
+            "joint rows $tag scale vector $scales must name a declared scale vector parameter")
+    end
     label = Symbol(join(j.outcomes, "_") * "_resp")
+    if j.outcomes_kind === :matrix_means
+        mm = j.mean_matrix::Symbol
+        mm in ctx.taken || _sfail(
+            "joint rows $tag mean matrix $mm references undeclared name $mm — " *
+            "bind it as data or define it")
+        haskey(ctx.matrices, mm) && push!(ctx.matrices_used, mm)
+        return LikelihoodSpec(MvNormalCholeskyFam, IdentityLink, only(j.outcomes),
+            mm, nothing, nothing, ResponseEvidence(:none, nothing, nothing),
+            label, nothing, nothing; factor_scales = scales,
+            factor_corr = corr, joint_outcomes = :matrix_means,
+            factor_kind = j.factor_kind)
+    end
+    outcome_for(k) = j.outcomes_kind === :matrix ? only(j.outcomes) : j.outcomes[k]
+    pnames = Symbol[_lower_location(outcome_for(k), m, IdentityLink, ctx, predictors,
+        pred_idx, coefuse; synth = Symbol(outcome_for(k), "_joint_", k), value = true)
+        for (k, m) in enumerate(j.means)]
     return LikelihoodSpec(MvNormalCholeskyFam, IdentityLink, j.outcomes[1],
         pnames[1], nothing, nothing, ResponseEvidence(:none, nothing, nothing),
-        label, nothing, nothing; extra_responses = j.outcomes[2:end],
+        label, nothing, nothing;
+        extra_responses = j.outcomes_kind === :matrix ? Symbol[] : j.outcomes[2:end],
         extra_predictors = pnames[2:end], factor_scales = scales,
-        factor_corr = corr)
+        factor_corr = corr, joint_outcomes = j.outcomes_kind,
+        factor_kind = j.factor_kind)
 end
 
 # `.~` takes a dotted distribution object (`Normal.(mu, sigma)`); convert
