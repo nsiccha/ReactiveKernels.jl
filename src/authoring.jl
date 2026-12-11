@@ -4940,6 +4940,43 @@ function _kernel_literal_let_call(rhs, mod, scoped)
     _kernel_literal_scalar_call(call, _kernel_endpoint_source_module(op))
 end
 
+# The closed scalar right-hand sides of an inlined endpoint's `let`, in lexical
+# order, as split nodes appended to `found`; their indices, or `nothing` when a
+# head binding is not a plain assignment. An endpoint inlines either as head
+# bindings (`let x = f(2.0); ...`) or, as now, as body statements
+# (`local x::Float64; x = f(2.0)`) beside its argument checks. Every name a
+# statement binds or reads before a right-hand side is scoped for it.
+function _kernel_split_let_literals!(found, root, portset, mod)
+    kids = Int[]
+    scoped = copy(portset)
+    function binding!(name, rhs)
+        if _kernel_literal_let_call(rhs, mod, scoped)
+            push!(found, (rhs, Set{Symbol}(), Int[]))
+            push!(kids, length(found))
+        end
+        push!(scoped, name)
+    end
+    for stmt in root.args[1].args
+        stmt isa LineNumberNode && continue
+        Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return nothing
+        binding!(stmt.args[1], stmt.args[2])
+    end
+    body = root.args[2]
+    for stmt in (Meta.isexpr(body, :block) ? body.args : Any[body])
+        stmt isa LineNumberNode && continue
+        if Meta.isexpr(stmt, :(=), 2)
+            lhs = stmt.args[1]
+            Meta.isexpr(lhs, :(::), 2) && (lhs = lhs.args[1])
+            if lhs isa Symbol
+                binding!(lhs, stmt.args[2])
+                continue
+            end
+        end
+        _kernel_collect_symbols!(scoped, stmt)
+    end
+    kids
+end
+
 _kernel_split_placeholder(index::Int) = Symbol("__rk_split_", index)
 
 # Replace expressions by identity with their cached names or residual calls.
@@ -5039,22 +5076,11 @@ function _kernel_split_nodes(ex, ports::Vector{Symbol}; factors::Bool = false, m
         kids
     end
     root_kids = if mod isa Module && Meta.isexpr(root, :let, 2) && Meta.isexpr(root.args[1], :block)
-        bindings_to_cache = Int[]
-        scoped = copy(portset)
-        for stmt in root.args[1].args
-            stmt isa LineNumberNode && continue
-            Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return nothing
-            binding, rhs = stmt.args
-            if _kernel_literal_let_call(rhs, mod, scoped)
-                push!(found, (rhs, Set{Symbol}(), Int[]))
-                push!(bindings_to_cache, length(found))
-            end
-            push!(scoped, binding)
-        end
-        bindings_to_cache
+        _kernel_split_let_literals!(found, root, portset, mod)
     else
         walk(root, reference)
     end
+    root_kids === nothing && return nothing
     (failed[] || isempty(found)) && return nothing
     placeholders = Set{Symbol}(_kernel_split_placeholder(i) for i in eachindex(found))
     isempty(intersect(placeholders, _kernel_collect_symbols!(Set{Symbol}(), root))) ||
@@ -5091,11 +5117,15 @@ _kernel_split_shape(ports, split) = (
 # native rewrite of `e`) for closure parameters `params`.
 function _kernel_split_callable(ex, ports::Vector{Symbol}, closure, body,
                                 ignorebody = nothing; mod = nothing)
-    split = _kernel_split_nodes(ex, ports; mod)
+    # The ordinary decomposition never depends on `mod`. Closed literal calls
+    # form a separate one, read only once an arm is selected.
+    split = _kernel_split_nodes(ex, ports)
     literals = nothing
-    if mod !== nothing && split !== nothing && any(n -> isempty(n.own), split.nodes)
-        literals = _kernel_split_expression(split, ports, closure, body, ignorebody, nothing)
-        split = _kernel_split_nodes(ex, ports)
+    if mod !== nothing
+        closed = _kernel_split_nodes(ex, ports; mod)
+        if closed !== nothing && any(n -> isempty(n.own), closed.nodes)
+            literals = _kernel_split_expression(closed, ports, closure, body, ignorebody, nothing)
+        end
     end
     factors = _kernel_split_nodes(ex, ports; factors = true)
     split === nothing && factors === nothing && literals === nothing && return closure
