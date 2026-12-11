@@ -70,6 +70,19 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   `t = 2v; t = t + 1; t` returned `2v` where Julia returns `2v + 1`. An
   indexed write in an `@plate for` or `@scan` body (`out[i] = ...`) declares
   elements of an output, not a name, and is unaffected.
+- **Breaking:** `jax_source` and `js_source` return `v'`, `transpose(v)` and
+  `v' * M` as one-row matrices, including a 1×0 row for an empty vector.
+  Return `vec(v' * M)` to request a vector. `js_run` also decodes a returned
+  matrix transpose as a matrix.
+- **Breaking:** a bare JAX output such as `picked = x[mask]` or `x[lo:hi]`
+  now has its Julia length in eager calls. Under `jax.jit`, a shorter
+  data-dependent result raises an error. Use `want = (picked = :picked,)`
+  to return padded storage and `picked_lengths` together.
+- JAX checks one-based numeric array indices, mask lengths and slice bounds.
+  Empty ranges stay empty. It also checks the domain of real `log` and of
+  integer powers. With integer `n = 3`, `n ^ k` raises for `k = -2`, as in
+  Julia. Write `float(n) ^ k` for a floating result or `n ^ -2` for the
+  literal power.
 
 ReactiveKernelsDistributionKernels 0.1.31 and the example packages under
 `packages/` accept ReactiveKernels 0.2; their kernels already follow these
