@@ -166,6 +166,22 @@ kernel also returns, and an argument of a loop body, an ODE right-hand side or
 a branch, which may read it again. A declared-type check reads no runtime
 value and does not count. The exception runtime copies as before.
 
+Element accesses of an array of numbers copy what they read, so a local
+read whole once after accessing its elements, such as `X = copy(W)` written
+row by row and then returned, still hands its storage over at that read
+(0.1.666 and later). A record hands its storage over field by field: a tuple
+literal holds its arrays' storage alone when each array is fresh or a local's
+last read, and a name holding such a record, read only field by field with
+each field read once, gives each field's storage to that field's reader. A
+field read is `p[1]`, `p.rows`, a destructuring `(X, c) = p`, or a call that
+passes `p` to a kernel reading only some of its fields, as a resolved
+method's kernel calls its children. So a helper returning a fresh window in
+a tuple, `(X, count)`, hands `X` to a caller's `copy(p[1])`. A field read
+twice or by two kernels, a record that is also read whole, and a read in a
+loop keep their copies. A call of a `@traceable` function takes storage like
+an authored source when its argument types select a source that is lowered
+as one call.
+
 A called kernel that rebinds its array parameter rebinds only its own: the
 caller's local keeps its value. In the exception runtime the parameter then
 copies an owned vector, which Julia shares with the caller, so writing it

@@ -16,6 +16,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.666
+
+- Portable C++ hands a record's storage over field by field. A helper that
+  returns a fresh array in a tuple, `(X, count)`, gives `X` to a caller that
+  takes it by `copy(p[1])`, `p.rows`, destructuring, or a child kernel called
+  with the whole tuple that reads only that field, as a resolved method's
+  kernel calls its children. The PreWarmupHMC window update now keeps one
+  copy, of its borrowed input, instead of two. A local read whole after
+  element accesses, and an argument of a `@traceable` function whose source
+  lowers as one call, hand their storage over too. A field read twice or by
+  two kernels, a record also read whole, and a read in a loop keep their
+  copies (docs/src/cpp-translations.md).
+
 ## 0.1.665
 
 - `cpp_source` translates `SpecialFunctions.erfcx` of a `Float64`, `Float32`
