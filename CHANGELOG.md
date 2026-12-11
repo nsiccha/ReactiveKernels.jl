@@ -16,6 +16,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.652
+
+- `cpp_source` translates `SpecialFunctions.erfcx` of a `Float64`, `Float32`
+  or integer operand, in both runtimes. Before, the call raised
+  `CppEmissionError` ("call to `erfcx` ... has no C++ translation or captured
+  source yet"), and so did every kernel that reaches it, among them the
+  `logcdf` and `logccdf` of the `normal` and `lognormal` distribution kernels.
+  The emitted source carries `Faddeeva_erfcx_re`, the Faddeeva Package
+  function SpecialFunctions calls, from the unchanged copy vendored under
+  `src/faddeeva/`, with its MIT license notice and three listed changes; its
+  values agree with SpecialFunctions to rounding. Static Enzyme
+  differentiates the emitted code, within about `1e-13` relative of
+  `2x erfcx(x) - 2/sqrt(pi)`, also at `x = 0`.
+
 ## 0.1.651
 
 - JavaScript export supports `Vector{T}(x)` for `Float64`, `Int64` and

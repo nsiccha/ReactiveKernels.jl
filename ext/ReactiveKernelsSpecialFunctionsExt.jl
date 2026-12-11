@@ -17,6 +17,8 @@ ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erf), args) =
     ReactiveKernels._cpp_error_function(ctx, "erf", args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erfc), args) =
     ReactiveKernels._cpp_error_function(ctx, "erfc", args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erfcx), args) =
+    ReactiveKernels._cpp_erfcx(ctx, args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.gamma_inc), args) =
     ReactiveKernels._cpp_gamma_inc(ctx, args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.besselix), args) =

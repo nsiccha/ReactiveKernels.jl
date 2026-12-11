@@ -2,6 +2,7 @@ module CppCdfTests
 
 using Test, Libdl, ReactiveKernels
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, lognormal, weibull, gamma
+import SpecialFunctions
 
 @kernel cdfs(x::Float64, a::Float64, b::Float64) = begin
     normal_cdf = normal(a, b).cdf(x)
@@ -19,6 +20,14 @@ end
 # with it the law's prepared `standardized` child, from running at x <= 0.
 @kernel guarded_cdf(x::Float64, a::Float64, b::Float64) = begin
     result = x <= 0 ? 0.0 : normal(a, b).cdf(log(x))
+end
+# The log CDFs compute the normal's lower tail as log(erfcx(w)) - w^2 - log(2),
+# so they reach `erfcx` in C++ (RK 0.1.652+).
+@kernel logcdfs(x::Float64, a::Float64, b::Float64) = begin
+    normal_logcdf = normal(a, b).logcdf(x)
+    normal_logccdf = normal(a, b).logccdf(x)
+    lognormal_logcdf = lognormal(a, b).logcdf(x)
+    lognormal_logccdf = lognormal(a, b).logccdf(x)
 end
 @kernel discretised(edges::Vector{Float64}, a::Float64, b::Float64) = begin
     masses = plate(edges) do edge
@@ -115,6 +124,110 @@ end
                 finally
                     Libdl.dlclose(handle)
                 end
+            end
+        end
+    end
+end
+
+
+const LOG_WANTS = (:normal_logcdf, :normal_logccdf, :lognormal_logcdf, :lognormal_logccdf)
+
+function log_scalar(fn, x, a, b, portable)
+    portable || return ccall(fn, Cdouble, (Cdouble, Cdouble, Cdouble), x, a, b)
+    out = Ref(-7.0)
+    @test ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}), x, a, b, out) == 0
+    out[]
+end
+
+# Far into both tails of the normal, where its log CDFs read erfcx, and over
+# the lognormal's support.
+log_points(want) = startswith(String(want), "normal") ?
+    (-400.0, -40.0, -5.0, -1.0, 0.0, 0.3, 1.0, 5.0, 40.0, 400.0) :
+    (1e-300, 1e-3, 0.1, 1.0, 2.5, 30.0, 1e10)
+
+@testset "Normal and lognormal log CDFs through C++" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for numerical ABI checks"
+    else
+        native = Dict(want => prepare(logcdfs; want) for want in LOG_WANTS)
+        for runtime in (:exceptions, :portable)
+            source = join(cpp_source(logcdfs; want, name = Symbol(:log_, want), runtime) for want in LOG_WANTS)
+            @test occursin("rk_cpp::faddeeva::erfcx(", source)
+            mktempdir() do dir
+                file = joinpath(dir, "logcdfs.cpp"); library = joinpath(dir, "logcdfs." * Libdl.dlext)
+                write(file, source)
+                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    for want in LOG_WANTS
+                        fn = Libdl.dlsym(handle, Symbol(:log_, want))
+                        portable = runtime === :portable
+                        for x in log_points(want), a in (0.3, -1.6), b in (0.2, 2.0)
+                            # The C library's erfc and SpecialFunctions' round
+                            # independently; erfcx is the same function's code.
+                            @test log_scalar(fn, x, a, b, portable) ≈ native[want](x, a, b) rtol = 1e-14 atol = 0
+                        end
+                        for x in (startswith(String(want), "normal") ? (-Inf, Inf) : (0.0, -1.0, Inf))
+                            @test isequal(log_scalar(fn, x, 0.3, 0.8, portable), native[want](x, 0.3, 0.8))
+                        end
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
+
+# The normal log CDFs' partials in the location, scale and observation, from
+# their rule's generated C++ adapter through static Enzyme, against the closed
+# forms at 256 bits: d/dx log Phi(z) = phi(z) / (b Phi(z)) with z = (x - a)/b.
+function normal_log_partials(want, x, a, b)
+    setprecision(BigFloat, 256) do
+        z = (big(x) - a) / b
+        tail = want === :normal_logcdf ? SpecialFunctions.erfc(-z / sqrt(big(2))) / 2 :
+            SpecialFunctions.erfc(z / sqrt(big(2))) / 2
+        dx = exp(-z^2 / 2) / (sqrt(2 * big(π)) * b * tail) * (want === :normal_logcdf ? 1 : -1)
+        Float64.((dx, -dx, -z * dx))
+    end
+end
+
+@testset "Normal log CDF partials through static Enzyme" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+    else
+        wants = (:normal_logcdf, :normal_logccdf)
+        mktempdir() do dir
+            source = joinpath(dir, "partials.cpp")
+            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
+            write(source, join(cpp_source(logcdfs; want, name = Symbol(:log_, want), gradient = (:x, :a, :b),
+                                          runtime = :portable) for want in wants))
+            run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
+            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
+            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for want in wants
+                    fn = Libdl.dlsym(handle, Symbol(:log_, want, :_gradient))
+                    native = prepare(logcdfs; want)
+                    @testset "$want at $x" for x in (-400.0, -40.0, -5.0, -1.0, 0.0, 1.0, 5.0, 40.0, 400.0)
+                        value, dx, da, db = Ref(1.0), Ref(1.0), Ref(1.0), Ref(1.0)
+                        @test ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}, Ref{Cdouble}, Ref{Cdouble},
+                                               Ref{Cdouble}), x, 0.3, 2.0, value, dx, da, db) == 0
+                        @test value[] ≈ native(x, 0.3, 2.0) rtol = 1e-14 atol = 0
+                        expected = normal_log_partials(want, x, 0.3, 2.0)
+                        @test dx[] ≈ expected[1] rtol = 1e-13 atol = 0
+                        @test da[] ≈ expected[2] rtol = 1e-13 atol = 0
+                        @test db[] ≈ expected[3] rtol = 1e-13 atol = 1e-300
+                    end
+                end
+            finally
+                Libdl.dlclose(handle)
             end
         end
     end

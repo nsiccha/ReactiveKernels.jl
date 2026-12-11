@@ -360,6 +360,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_shared_helpers.jl",
     "test_cpp_temporary_records.jl",
     "test_cpp_error_functions.jl",
+    "test_cpp_erfcx.jl",
     "test_cpp_integer_operands.jl",
     "test_gamma_incomplete_rules.jl",
     "test_cpp_gamma_inc.jl",

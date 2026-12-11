@@ -18,6 +18,7 @@ const SITE_PAGES = [
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",
         "C++ translations" => "cpp-translations.md",
+        "C++ special functions" => "cpp-special-functions.md",
         "C++ arrays" => "cpp-arrays.md",
         "C++ linear algebra" => "cpp-linear-algebra.md",
         "Fourier transforms" => "cpp-fourier.md",
