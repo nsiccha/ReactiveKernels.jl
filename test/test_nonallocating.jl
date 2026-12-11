@@ -1094,7 +1094,9 @@ end
 
     @testset "a gather by an integer index matrix becomes a destination step" begin
         # Before, an index matrix left the whole statement to one opaque
-        # allocating call, the running product beside it included.
+        # allocating call, the running product beside it included. The
+        # running product reads `1 .- h[W]` in its own loop, through `W`; the
+        # sum's operand `U[D]` is a gather step of its own.
         spec = @kernel index_matrix_scan(h::Vector{Float64}, W::Matrix{Int},
                 D::Matrix{Int}) = begin
             U = cumprod(1 .- h[W]; dims = 2)
@@ -1109,8 +1111,9 @@ end
         k = prepare_nonallocating(spec; have = (:h, :W, :D), want = :score)
         ops = called_ops(k)
         @test !any(source_entry, ops)
-        @test count(op -> op isa ReactiveKernels._GatherStep, ops) == 2
+        @test count(op -> op isa ReactiveKernels._GatherStep, ops) == 1
         @test count(op -> op isa ReactiveKernels._AccumulateStep, ops) == 1
+        @test !any(op -> op isa ReactiveKernels._MaterializeStep, ops)
         for (n, m) in ((7, 3), (12, 5), (7, 3), (1, 1))
             h, W, D = data(n, m)
             @test k(h, W, D) == ordinary(h, W, D) == reference(h, W, D)
@@ -1141,6 +1144,97 @@ end
         @test MutatingFunctions.apply!!(zeros(3), op, B, mask) == B[mask]
         @test_throws BoundsError MutatingFunctions.apply!!(zeros(3, 2), op, x, [3 1; 11 2; 4 4])
         @test_throws BoundsError MutatingFunctions.apply!!(zeros(3, 2), op, x, [3 1; 0 2; 4 4])
+    end
+
+    @testset "a running sum reads an elementwise operand in its own loop" begin
+        # The scan computes each entry of its broadcast operand where it reads
+        # it: no buffer and no pass for the operand. A column vector and a row
+        # extrude along the matrix as in Base's broadcast.
+        spec = @kernel scan_of_broadcast(A::Matrix{Float64}, c::Vector{Float64},
+                r::Matrix{Float64}, s::Float64) = begin
+            P = cumprod(1 .- s .* A; dims = 2)
+            Q = cumsum(exp.(A) .* c .+ r; dims = 1)
+            total = sum(P) + sum(Q)
+        end
+        ordinary = prepare(spec; have = (:A, :c, :r, :s), want = :total)
+        k = prepare_nonallocating(spec; have = (:A, :c, :r, :s), want = :total)
+        ops = called_ops(k)
+        @test count(op -> op isa ReactiveKernels._AccumulateStep, ops) == 2
+        @test !any(op -> op isa ReactiveKernels._MaterializeStep, ops)
+        data(m, n) = ([0.1 * sin(i + 3j) for i in 1:m, j in 1:n],
+                      [cos(i) for i in 1:m], [0.5 * j for _ in 1:1, j in 1:n], 0.7)
+        for (m, n) in ((5, 4), (1, 1), (3, 7), (0, 3), (2, 0), (5, 4))
+            args = data(m, n)
+            @test k(args...) === ordinary(args...)
+            A, c, r, s = args
+            @test k(args...) === sum(cumprod(1 .- s .* A; dims = 2)) +
+                                 sum(cumsum(exp.(A) .* c .+ r; dims = 1))
+        end
+        @test kernel_allocations(k, data(5, 4)...) == 0
+    end
+
+    @testset "a gathered operand of a broadcast is read through its index array" begin
+        # `x[I]` inside a broadcast is an index gather the broadcast's loop
+        # reads, not a copy made first; it still checks every index first.
+        spec = @kernel gathered_operand(x::Vector{Float64}, I::Vector{Int},
+                J::Matrix{Int}) = begin
+            u = exp.(x[I]) .+ 1
+            v = x[J] .* 2
+            total = sum(u) + sum(v)
+        end
+        ordinary = prepare(spec; have = (:x, :I, :J), want = :total)
+        k = prepare_nonallocating(spec; have = (:x, :I, :J), want = :total)
+        @test !any(op -> op isa ReactiveKernels._GatherStep, called_ops(k))
+        x = collect(0.1:0.1:1.0)
+        for (I, J) in (([3, 1, 10, 3], [2 4; 4 9; 1 1]), (Int[], zeros(Int, 0, 2)),
+                       ([7], fill(5, 1, 1)))
+            @test k(x, I, J) === ordinary(x, I, J)
+        end
+        @test kernel_allocations(k, x, [3, 1, 10, 3], [2 4; 4 9; 1 1]) == 0
+        @test_throws BoundsError k(x, [3, 11], [1 1])
+        @test_throws BoundsError k(x, [3, 1], [1 0])
+        # A logical mask is a gather step of its own, as before.
+        masked = @kernel masked_operand(x::Vector{Float64}, m::Vector{Bool}) = begin
+            total = sum(x[m] .+ 1)
+        end
+        km = prepare_nonallocating(masked; have = (:x, :m), want = :total)
+        m = Vector{Bool}(isodd.(1:10))
+        @test km(x, m) == sum(x[m] .+ 1)
+    end
+
+    @testset "an index gather reads x[I] in place and checks I first" begin
+        x = collect(1.0:10.0)
+        I = [3 1; 10 2; 4 4]
+        g = ReactiveKernels._IndexGather(x, I)
+        @test size(g) == size(I) && g == x[I] && copy(g) == x[I]
+        @test copy(g) isa Matrix{Float64}
+        # Indexed as the index array is: by linear index, by one index per
+        # axis, with trailing singletons, each read checked against `I`.
+        @test IndexStyle(g) == IndexLinear()
+        @test g[5] == x[I][5] && g[2, 1] == x[I][2, 1] && g[3, 2, 1] == x[I][3, 2]
+        @test_throws BoundsError g[4, 1]
+        @test_throws BoundsError g[7]
+        @test sum(g; dims = 1) == sum(x[I]; dims = 1)
+        @test ReactiveKernels._IndexGather(reshape(x, 2, 5), [10, 1]) == [10.0, 1.0]
+        @test_throws BoundsError ReactiveKernels._IndexGather(x, [1, 11])
+        @test_throws BoundsError ReactiveKernels._IndexGather(x, [0])
+        @test_throws ArgumentError ReactiveKernels._IndexGather(x, [true, false])
+        @test Base.mightalias(x, g) && Base.mightalias(I, g)
+        @test !Base.mightalias(copy(x), g)
+        # A scan whose broadcast operand reads the scan's own buffer is
+        # computed by its call, not over the buffer it reads.
+        op = ReactiveKernels._AccumulateStep(cumprod, 2)
+        cache = [0.1 * i + 0.01 * j for i in 1:3, j in 1:4]
+        before = copy(cache)
+        bc = Base.Broadcast.broadcasted(-, 1, cache)
+        result = MutatingFunctions.apply!!(cache, op, bc)
+        @test result == cumprod(1 .- before; dims = 2) && result !== cache
+        @test cache == before
+        fresh = zeros(3, 4)
+        @test MutatingFunctions.apply!!(fresh, op, bc) === fresh
+        @test fresh == cumprod(1 .- before; dims = 2)
+        @test MutatingFunctions.apply!!(zeros(3, 2), op,
+            ReactiveKernels._IndexGather(x, I)) == cumprod(x[I]; dims = 2)
     end
 
     @testset "a running sum's own call has Base's values and type" begin

@@ -21,6 +21,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.668
+
+- `prepare_nonallocating`: a running sum or product along a literal axis
+  (`cumsum`/`cumprod(A; dims)`) of a float matrix computes a dotted or
+  gathered operand inside its own loop. `cumprod(1 .- h[W]; dims = 2)` is one
+  loop that reads `h` through the index matrix `W`, with no buffer for `h[W]`
+  or `1 .- h[W]`. A gather by one integer index array (`x[I]`, not a logical
+  mask) that a dotted call reads is read through `I` by that call's loop
+  instead of being copied first. Every index is still checked before anything
+  is read, with the `BoundsError` of `x[I]`. Values are unchanged. A gradient
+  adds the adjoints of gathered entries in another order, so it agrees with
+  the unfused one to rounding.
+
 ## 0.1.667
 
 - `jax_source`: the static prepared values `StaticInt`, `StaticStr` and
