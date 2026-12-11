@@ -3056,7 +3056,9 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
                                 bind_arguments::Bool = false)
     arm = _kernel_branch_unwrap(side)
     arm isa Symbol && return nothing
-    bind_arguments && (arm = _kernel_arm_bound_arguments(arm, mod))
+    # A plate cell's arm keeps its spelling in the cell; only its graph sees
+    # each spliceable child call's computed or written arguments bound first.
+    arm = _kernel_arm_bound_arguments(arm, mod; any_child = !bind_arguments)
     _kernel_plate_arm_value(arm, mod) || return nothing
     ports = _kernel_free_ports(arm, names)
     statements = arm isa Expr && arm.head === :block ? deepcopy(arm.args) : Any[deepcopy(arm)]
@@ -3115,26 +3117,29 @@ end
 # argument its own recipe the same way (`_kernel_constructed_endpoint`). A call
 # in a lazy position of the arm (under `if`, `&&` or `||`) keeps its
 # arguments, so the arm evaluates nothing it would not evaluate when taken.
-function _kernel_arm_bound_arguments(arm, mod)
+# With `any_child`, a plate cell's arm graph binds the arguments of every
+# spliceable child call this way: a written number or computed argument then
+# splices like a name, so the graph exists whatever the arguments' spelling.
+function _kernel_arm_bound_arguments(arm, mod; any_child::Bool = false)
     statements = arm isa Expr && arm.head === :block ? arm.args : Any[arm]
     rewritten = Any[]
     for statement in statements
         bindings = Any[]
         value = statement isa Expr && statement.head === :(=) ?
             Expr(:(=), statement.args[1],
-                 _kernel_bind_child_arguments!(bindings, statement.args[2], mod)) :
-            _kernel_bind_child_arguments!(bindings, statement, mod)
+                 _kernel_bind_child_arguments!(bindings, statement.args[2], mod, any_child)) :
+            _kernel_bind_child_arguments!(bindings, statement, mod, any_child)
         append!(rewritten, bindings)
         push!(rewritten, value)
     end
     length(rewritten) == length(statements) ? arm : Expr(:block, rewritten...)
 end
 
-_kernel_bind_child_arguments!(bindings, ex, mod) = ex
-function _kernel_bind_child_arguments!(bindings, ex::Expr, mod)
+_kernel_bind_child_arguments!(bindings, ex, mod, any_child::Bool = false) = ex
+function _kernel_bind_child_arguments!(bindings, ex::Expr, mod, any_child::Bool = false)
     ex.head in (:if, :elseif, :&&, :||, :block, :let, :->, :function, :do,
                 :macrocall, :quote, :generator, :comprehension) && return ex
-    call = Expr(ex.head, Any[_kernel_bind_child_arguments!(bindings, arg, mod)
+    call = Expr(ex.head, Any[_kernel_bind_child_arguments!(bindings, arg, mod, any_child)
                              for arg in ex.args]...)
     child = _kernel_called_spec(call, mod, Set{Symbol}(), Dict{Symbol,Any}())
     child === nothing && return call
@@ -3144,7 +3149,7 @@ function _kernel_bind_child_arguments!(bindings, ex::Expr, mod)
         return call
     _kernel_inline_signature_supported(child.call_signature) &&
         length(arguments) == length(inputs(child)) && length(outputs(child)) == 1 &&
-        _kernel_child_holds_regions(child) || return call
+        (any_child || _kernel_child_holds_regions(child)) || return call
     for i in 2:length(call.args)
         call.args[i] isa Symbol && continue
         name = _kernel_gensym(:arm_argument)
