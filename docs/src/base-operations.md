@@ -32,7 +32,13 @@ f([1.2]) # 1.2; f(Float64[]) and f([1.2, 2.3]) throw ArgumentError
   numerical vector, matrix or unit range combine `f` of each entry in order
   with `max` or `min`, which propagate a NaN and order `-0.0` below `0.0`. An
   empty collection raises Julia's message as an error (status 10; Julia throws
-  a `MethodError`), except that `maximum` of `abs` or `abs2` is zero there. `all(f, x)` and
+  a `MethodError`), except that `maximum` of `abs` or `abs2` is zero there.
+  With a real `init` (0.1.654 and later), `maximum(x; init)`,
+  `maximum(f, x; init)` and the `minimum` forms fold `max` or `min` from
+  `init` over the entries, so an empty collection gives `init`. The result has
+  the promoted type of `init` and `f`'s entries: `maximum(v; init = 0)` of a
+  `Float64` vector is a `Float64`, also over no entries, where Julia returns
+  `init` itself, the `Int64` `0`, and a typed C++ result holds `0.0`. `all(f, x)` and
   `any(f, x)` call `f` entry by entry until one decides the value, as Julia's
   short circuit does. `sum(f, x)` and `prod(f, x)` reduce `f.(x)`; over no
   entries they raise the same error unless `f` is `identity`, `abs` or `abs2`. `f` is a

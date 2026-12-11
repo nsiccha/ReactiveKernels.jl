@@ -251,9 +251,10 @@ const PRINTED = (1.0, -0.0, 0.0, 0.1, 1 / 3, 1.0e-5, 1.0e-4, 0.001, 123456.0, 1.
 end
 
 # Translations that keep a stated refusal: a type parameter or a dimension
-# known only at run time, and a broadcast into indexed entries.
+# known only at run time, and a broadcast into one indexed entry (a slice
+# takes one: `test_cpp_slice_writes.jl`).
 @traceable g_runtime_dims(A, d) = sum(sum(A; dims = d))
-@traceable g_indexed_broadcast(v) = (w = copy(v); w[1:2] .= 0.0; sum(w))
+@traceable g_indexed_broadcast(v) = (w = copy(v); w[1] .= 0.0; sum(w))
 @kernel r_dims(n::Int64) = begin
     y = g_runtime_dims(ones(n, 2), n)
 end
@@ -263,7 +264,7 @@ end
 
 @testset "cpp_source: stated refusals" begin
     @test_throws r"dims.*written as 1 or 2" cpp_source(r_dims; want = :y)
-    @test_throws r"broadcast into indexed entries" cpp_source(r_indexed; want = :y)
+    @test_throws r"broadcast into one indexed entry" cpp_source(r_indexed; want = :y)
 end
 
 # JAX: the same helpers where JAX's static shapes allow them (`repeat`,

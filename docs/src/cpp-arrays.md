@@ -3,13 +3,8 @@
 This guide continues [C++ translations](cpp-translations.md): the forms that
 make, read and describe vectors and matrices in `cpp_source`, each with
 Julia's semantics.
-
-## Broadcasting
-
-Matrix broadcasting (0.1.650+) fuses scalar/vector/matrix operands in column
-order. Runtime axes follow Julia's singleton expansion and empty-axis semantics;
-mismatches fail before element evaluation (status 1). Results are fresh;
-`Ref` shares whole arrays.
+Broadcasts and writes into slices are in
+[C++ broadcasts and slice writes](cpp-broadcasts.md).
 
 ## Slices and comprehensions
 

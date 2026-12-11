@@ -25,12 +25,19 @@ end
 function _cpp_broadcast_arrays!(ctx, arrays, x::_CppBroadcast)
     foreach(a -> _cpp_broadcast_arrays!(ctx, arrays, a), x.args)
 end
+# The rank and the runtime extent of axis `d` of an array operand. A lazily
+# transposed vector or matrix (`cpp_linalg.jl`) has its own.
+_cpp_broadcast_rank(x::_CppValue) = ndims(x.T)
+_cpp_broadcast_extent(x::_CppValue, d) = _cpp_array_extent(x, d)
 
 _cpp_broadcast_element(ctx, x, indices) = x
 _cpp_broadcast_element(ctx, x::_CppBroadcastScalar, indices) = x.value
 function _cpp_broadcast_element(ctx, x::_CppValue, indices)
     x.T <: Union{AbstractVector,AbstractMatrix} || return x
-    positions = ["$(_cpp_array_extent(x, d)) == 1 ? 1 : $(indices[d])" for d in 1:ndims(x.T)]
+    _cpp_broadcast_read(x, ["$(_cpp_array_extent(x, d)) == 1 ? 1 : $(indices[d])" for d in 1:ndims(x.T)])
+end
+# The entry of the stored array `x` at the given positions.
+function _cpp_broadcast_read(x::_CppValue, positions)
     value = "rk_cpp::at($(x.code), " * join(positions, ", ") * ")"
     eltype(x.T) === Bool && (value = "static_cast<bool>($value)")
     _CppValue(value, eltype(x.T))
@@ -52,10 +59,10 @@ end
 
 _cpp_materialize(ctx, value::_CppValue) = value
 function _cpp_materialize(ctx, broadcast::_CppBroadcast)
-    arrays = _CppValue[]
+    arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
     child = _cpp_subcontext(ctx)
-    rank = maximum((ndims(a.T) for a in arrays); init=0)
+    rank = maximum((_cpp_broadcast_rank(a) for a in arrays); init=0)
     lengths = [_cpp_name!(ctx, :broadcast_length) for _ in 1:rank]
     indices = [_cpp_name!(ctx, :broadcast_index) for _ in 1:rank]
     out = _cpp_name!(ctx, :broadcast_output)
@@ -70,7 +77,7 @@ function _cpp_materialize(ctx, broadcast::_CppBroadcast)
     for (d, n) in enumerate(lengths)
         _cpp_line!(child, "int64_t $n = 1;")
         for array in arrays
-            _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, $(_cpp_array_extent(array, d)));")
+            _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, $(_cpp_broadcast_extent(array, d)));")
         end
     end
     rank == 2 && push!(ctx.features, :matrix)

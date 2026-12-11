@@ -16,6 +16,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.654
+
+- C++ broadcasts read a transposed vector or matrix operand in place:
+  `A .* v'`, `exp.(-2 .* (transpose(c) .+ lv))` and `A .+ transpose(B)`
+  follow Julia's singleton expansion and `DimensionMismatch` for the
+  transposed shape.
+- C++ source export writes slices of owned vectors and matrices with `=`,
+  `.=` and `.op=` (`P[:, t] = v`, `w[2:end] .= x`, `P[:, n] .*= 3`): indices
+  are checked first, shapes and entry conversions raise Julia's errors, and a
+  right-hand side sharing the destination's storage is read from a copy.
+- C++ `maximum` and `minimum` accept a real `init`, folding from it with
+  Julia's promoted result type; an empty collection gives `init`.
+- A new guide, C++ broadcasts and slice writes (`docs/src/cpp-broadcasts.md`),
+  holds the broadcasting section formerly in C++ arrays and the slice writes.
+- Fixes `w .= x` into a whole vector when `x` is an array or a dotted call
+  over one (`w .= v`, `w .= 2 .* v .+ 1`): 0.1.650 and 0.1.651 emitted C++
+  that did not compile (an undeclared index `r`).
+
 ## 0.1.653
 
 - An `input_check!` argument that only the check reads now stays in a native
