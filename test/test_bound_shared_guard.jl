@@ -403,4 +403,71 @@ end
         @test gradient ≈ (ref(a + h, b) - ref(a - h, b)) / (2h) atol=1.0e-7 rtol=1.0e-6
     end
 end
+
+# A child's data-only work in a selected arm is prepared whatever its other
+# arguments are spelled as: a bound name, a written number or a live
+# expression. The written and computed arguments stay where they are.
+@kernel exp_offset(y::Float64, a::Float64, shape::Float64) = begin
+    ey = counted_exp(y)
+    result = a * ey + log(shape)
+    return result
+end
+@kernel written_argument(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? exp_offset(yi, a, 2.0) : a * yi
+    end
+    total = sum(rows)
+end
+@kernel computed_argument(y, flag, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? exp_offset(yi, a, a * a + 1.0) : a * yi
+    end
+    total = sum(rows)
+end
+@kernel bound_argument(y, flag, s, a::Float64) = begin
+    rows = plate(y, flag) do yi, take
+        take ? exp_offset(yi, a, s) : a * yi
+    end
+    total = sum(rows)
+end
+
+@testset "a child's data-only work beside a written or computed argument" begin
+    y = collect(range(0.25, 2.0; length = 16))
+    for policy in (:taken, :all), flag in (true, false, isodd.(eachindex(y)))
+        selected = flag isa Bool ? fill(flag, length(y)) : flag
+        occupied = count(selected)
+        for (model, bound, shape) in ((written_argument, (; y, flag), a -> 2.0),
+                                      (computed_argument, (; y, flag), a -> a * a + 1.0),
+                                      (bound_argument, (; y, flag, s = 2.0), a -> 2.0))
+            reference(a) = sum(a * exp(w) + log(shape(a)) for w in y[selected]; init = 0.0) +
+                           sum(a * w for w in y[.!selected]; init = 0.0)
+            calls[] = 0
+            q = prepare(model; want = :total, bound, branch_arms = policy)
+            @test calls[] == occupied
+            calls[] = 0
+            for a in (-0.25, 0.5)
+                @test q(a) ≈ reference(a)
+            end
+            value, gradient = ad_value_and_gradient(prepare_ad(q, backend, 0.5; active = :a), 0.5)
+            h = 1.0e-6
+            @test value ≈ reference(0.5)
+            @test gradient ≈ (reference(0.5 + h) - reference(0.5 - h)) / (2h) rtol = 1.0e-6
+            @test iszero(calls[])
+        end
+    end
+    # Binding the arguments adds no per-row code: longer bound data must not
+    # replicate the arm's emitted body, and empty data stays valid.
+    for policy in (:taken, :all), model in (written_argument, computed_argument)
+        sizes = map((0, 7, 257)) do n
+            y = collect(range(0.25; step = 0.125, length = n))
+            flag = isodd.(eachindex(y))
+            calls[] = 0
+            q = prepare(model; want = :total, bound = (; y, flag), branch_arms = policy)
+            @test calls[] == count(flag)
+            n == 0 && @test q(0.5) == 0.0
+            nodes(code_expr(q))
+        end
+        @test sizes[2] == sizes[3]
+    end
+end
 end # module

@@ -21,6 +21,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.673
+
+- In a plate branch that binding selects, a child kernel's work that depends
+  only on bound data is now prepared once per binding whatever the child's
+  other arguments are spelled as, as 0.1.556 describes. A child given a
+  written number or a computed argument
+  (`take ? offset(yi, a, 2.0) : a * yi` or `offset(yi, a, a * a + 1.0)`)
+  computed that work in every selected row of every call; only a child whose
+  arguments were all names was prepared. The arm still runs its own code
+  unchanged, and a call in a lazy position (under `if`, `&&` or `||`) keeps
+  its arguments there.
+
 ## 0.1.672
 
 - Portable C++ inputs can contain nested numerical vectors, matrices and
