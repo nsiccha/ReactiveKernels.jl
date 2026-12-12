@@ -192,6 +192,23 @@ end
         ks = collect(keys(withnode))
         @test length(ks) == 3 && :m in ks && :kin in ks
         @test length(filter(p -> p !== :m && p !== :kin, ks)) == 1   # exactly one lifted node
+
+        # A lifted node can read an earlier local. Nested nodes must also
+        # precede their consumers when the body is checked in source order.
+        @kernel orderednodes(x) = begin
+            shifted = x - 1
+            scaled = 2 * @node(abs(shifted))
+            result = @node(abs(@node(scaled - 1))) + @node(shifted^2)
+            return result
+        end
+        defined = Set([:x])
+        for recipe in kernel_graph(orderednodes).recipes
+            @test all(v -> v.name in defined, recipe.inputs)
+            union!(defined, (v.name for v in recipe.outputs))
+        end
+        @test length(defined) == 8  # x, three authored assignments and four nodes
+        @test prepare(orderednodes)(-1) == 7
+
         # a @node-FREE recipe block is returned byte-identical (the SAME object)
         blk = :(begin
             y = f(x)
@@ -201,6 +218,10 @@ end
 
         # FIX (A): IDENTITY-AWARE — a foreign `@node` (name only) is NOT promoted as RK
         # semantics; it expands as its own macro, leaving NO hidden node.
+        foreign = :(begin
+            y = MarkerSpoof.@node(abs(x))
+        end)
+        @test RKS._kernel_lift_nodes(foreign, @__MODULE__) === foreign
         @kernel spoofednode(m) = begin
             kin = 0.5 * (MarkerSpoof.@node(abs(m)) + 2.0)
         end

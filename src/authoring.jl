@@ -5451,8 +5451,8 @@ _kernel_is_nonstraight_head(h) =
           :(->), :function, :do, :let, :quote)
 
 # Promote every GENUINE RK `@node(expr)` in a recipe block into a distinct hygienic
-# recipe node (a `gensym`ed name, collision-free with any authored port), prepended in
-# authored order, replacing each occurrence with its node name. Three soundness rules
+# recipe node immediately before its enclosing statement, replacing each occurrence
+# with its node name. Three soundness rules
 # (RK 2026-08-26): (a) IDENTITY-AWARE — a foreign `@node` (e.g. `Evil.@node`) sharing
 # only the name is NOT promoted, it is left to expand as its own macro; (b) COLLISION-
 # FREE — the generated name is a `gensym`, so it cannot alias an authored port; (c) a
@@ -5462,8 +5462,7 @@ _kernel_is_nonstraight_head(h) =
 function _kernel_lift_nodes(block, mod)
     (block isa Expr && block.head === :block) || return block
     _kernel_has_node_marker(block) || return block
-    lifted = Any[]
-    promoted = Ref(0)
+    result = Expr(:block)
     is_rk_node = head -> mod isa Module && _kernel_resolve_binding(mod, head) === var"@node"
     local rewrite
     rewrite = function (x, straight::Bool)
@@ -5477,8 +5476,7 @@ function _kernel_lift_nodes(block, mod)
                     "escape. Increment 1 rejects it rather than silently changing semantics."))
                 inner = rewrite(x.args[end], straight)      # nested @node promoted first
                 nm = _kernel_gensym(:node)
-                push!(lifted, Expr(:(=), nm, inner))
-                promoted[] += 1
+                push!(result.args, Expr(:(=), nm, inner))
                 return nm
             else
                 # a foreign `@node` by name only — leave it for its own macro to expand.
@@ -5488,9 +5486,12 @@ function _kernel_lift_nodes(block, mod)
         sub = _kernel_is_nonstraight_head(x.head) ? false : straight
         Expr(x.head, Any[rewrite(a, sub) for a in x.args]...)
     end
-    new_stmts = Any[rewrite(s, true) for s in block.args]
-    promoted[] == 0 && return block            # nothing genuine promoted ⇒ unchanged
-    Expr(:block, vcat(lifted, new_stmts)...)
+    for statement in block.args
+        # Emit dependencies after earlier definitions and before their consumer.
+        rewritten = rewrite(statement, true)
+        push!(result.args, rewritten)
+    end
+    length(result.args) == length(block.args) ? block : result
 end
 
 # Lift a plate used as a sub-expression into a named region in the same
