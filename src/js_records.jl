@@ -10,8 +10,10 @@ function _js_builtin_module(m::Module)
     end
 end
 
+# Exceptions have their own JuliaError representation, even when the
+# exception is an immutable struct with a user-defined constructor.
 _js_record_type(T) = T isa DataType && isconcretetype(T) && isstructtype(T) &&
-    !ismutabletype(T) && !(T <: Function) && !_js_builtin_module(parentmodule(T))
+    !ismutabletype(T) && !(T <: Union{Function,Exception}) && !_js_builtin_module(parentmodule(T))
 
 function _js_new_record(ir, T, fields)
     length(fields) == fieldcount(T) ||
