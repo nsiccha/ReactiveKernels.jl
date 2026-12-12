@@ -334,6 +334,7 @@ _cell_array_operand(x::Base.Broadcast.Broadcasted) = _cell_broadcast_composable(
 _cell_array_plain_operand(x) = _cell_array_operand(x)
 @inline _cell_array_plain_operand(::Base.RefValue{T}) where {T} = Base.issingletontype(T)
 _cell_array_plain_operand(::_CellSingletonRef) = true
+_cell_array_plain_operand(::_BroadcastConstant) = true
 _cell_array_plain_operand(x::Base.Broadcast.Broadcasted) = _cell_array_plain_operands(x.args)
 @inline @generated function _cell_array_plain_operands(args::Tuple)
     foldr((i, rest) -> :(_cell_array_plain_operand(getfield(args, $i)) && $rest),
@@ -415,6 +416,27 @@ const _CELL_FUSED_OPERAND_DEPTH = 2
     Base.Broadcast.instantiate(bc)
 @inline _cell_broadcast_eltype(bc) = _native_broadcast_wide(bc) ?
     _native_broadcast_eltype(bc) : Base.Broadcast.combine_eltypes(bc.f, bc.args)
+
+# A broadcast consumed immediately by sum never escapes the cell. Keep one
+# dense buffer across cells, including unequal lengths. Summing its contiguous
+# prefix keeps Base's vector reduction order (summing the lazy broadcast can
+# group floating-point additions differently). Only the filled prefix is read.
+@inline _plate_broadcast_sum(slot, f, x) = f(_native_broadcast_materialize(x))
+@inline function _plate_broadcast_sum(
+        slot::Base.RefValue{Union{Nothing,Vector{T}}}, ::typeof(sum),
+        bc::Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{1},Nothing}) where T
+    _cell_array_plain_operands(bc.args) && !_native_broadcast_wide(bc) &&
+        _cell_broadcast_eltype(bc) === T || return sum(_native_broadcast_materialize(bc))
+    ready = Base.Broadcast.instantiate(bc)
+    n = length(ready)
+    buffer = slot[]
+    if buffer === nothing || length(buffer) < n
+        buffer = _lane_keep!(slot, Vector{T}(undef, n))
+    end
+    dest = view(buffer, 1:n)
+    copyto!(dest, Base.Broadcast.preprocess(nothing, ready))
+    sum(dest)
+end
 
 # A gather whose readers only take its entries or its shape. A dense floating
 # array read with one index per dimension, each a position, a whole axis (`:`),
