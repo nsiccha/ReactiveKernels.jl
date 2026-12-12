@@ -3620,7 +3620,34 @@ end
     op(A, args...)
 end
 
-function _nonalloc_header_call!(prog, call, owners, types, definitions, constants)
+# Only a direct operand of these destination steps can lose its vec header.
+# Keep ordinary vectors at user dispatch boundaries, in lazy broadcasts that
+# can escape, and anywhere the vector itself could be observed or mutated.
+function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
+    if _sweep_broadcasted(reader)
+        j = _nonalloc_step_index(outer, length(prog.ops))
+        j !== nothing && prog.ops[j] isa _MaterializeStep || return false
+        _nonalloc_callee(reader.args[2], prog.ops) isa _NativeBroadcastArithmetic ||
+            return false
+        start = 3
+    else
+        j = _nonalloc_step_index(reader, length(prog.ops))
+        j === nothing && return false
+        op = prog.ops[j]
+        op isa _ConcatenateStep && (op.f === vcat || op.f === _native_vcat) || return false
+        start = 4
+    end
+    for i in start:length(reader.args)
+        reader.args[i] === call && continue
+        T = _nonalloc_static_type(reader.args[i], types, definitions, constants, prog.ops)
+        T isa DataType && T <: Union{_NativeBroadcastNumber,Vector{<:_NativeBroadcastNumber}} ||
+            return false
+    end
+    true
+end
+
+function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
+                                reader, outer)
     Meta.isexpr(call, :call) || return call
     f = _nonalloc_callee(first(call.args), prog.ops)
     (f === reshape || f === vec || f === dropdims) || return call
@@ -3644,6 +3671,10 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     slot isa Base.RefValue || return call
     A = _nonalloc_slot_value(eltype(slot))
     A isa DataType && A <: Array && isconcretetype(A) || return call
+    if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} &&
+            _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
+        return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
+    end
     shape_types = map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops), args)
     shape_type = Union{Int,Colon}
     all(T -> T isa DataType && isconcretetype(T) &&
@@ -3666,7 +3697,7 @@ end
 # long as the buffer it reads, which the rule has already checked. A branch
 # reaches such a loop through its arms.
 function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
-    function rewrite(x)
+    function rewrite(x, reader = nothing, outer = nothing)
         if Meta.isexpr(x, :if)
             # The loop rule's choice between a carried step's two buffers.
             arms = map(rewrite, x.args[2:end])
@@ -3676,12 +3707,13 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
         Meta.isexpr(x, :call) || return x
         replacement = x
         for i in 2:length(x.args)
-            child = rewrite(x.args[i])
+            child = rewrite(x.args[i], x, reader)
             child === x.args[i] && continue
             replacement === x && (replacement = Expr(:call, x.args...))
             replacement.args[i] = child
         end
-        _nonalloc_header_call!(prog, replacement, owners, types, definitions, constants)
+        _nonalloc_header_call!(prog, replacement, owners, types, definitions, constants,
+                               reader, outer)
     end
     for (i, st) in pairs(body.args)
         if Meta.isexpr(st, :if) && !_has_plate_block(st)
