@@ -23,6 +23,59 @@ end
 
 const HAVE = (:q, :s, :loc, :rows, :d)
 
+# A wide selection with two inactive scalars and arrays at the far end.
+# All ports share one seed tuple, including the two with zero derivative.
+macro wide_ports(name, scalars, vectors)
+    ports = map(1:(scalars + vectors)) do i
+        weight = Float64(i)
+        value = i in (2, 6) ? :(a + $weight) :
+                i <= scalars ? :($weight * x[1]) : :($weight .* x)
+        :($(Symbol(:y, i)) = $value)
+    end
+    esc(:(@kernel $name(x, a) = begin
+        $(ports...)
+    end))
+end
+@wide_ports wide_features 38 4
+
+@testset "one pullback over a wide mix of active and inactive ports" begin
+    want = ntuple(i -> Symbol(:y, i), 42)
+    x = [0.2, 0.3, 0.4]
+    seed = ntuple(i -> i <= 38 ? 1.0 : ones(length(x)), 42)
+    pb = prepare_ad_pullback(wide_features, REVERSE, seed, x, 1.0; active = :x, want)
+    @test ad_pullback(pb, seed, x, 1.0) ≈ [895, 162, 162]
+
+    # Reuse the preparation with distinct weights and new active and inactive inputs.
+    weighted = ntuple(i -> i <= 38 ? Float64(i) : [i, -i, i / 2], 42)
+    point = [1.0, -2.0, 3.0]
+    values, gradient = ad_value_and_pullback(pb, weighted, point, 7.0)
+    v = sum(abs2, 39:42)
+    @test gradient ≈ [sum(abs2, 1:42) - 2^2 - 6^2, -v, v / 2]
+    expected = ntuple(42) do i
+        i in (2, 6) && return 7.0 + i
+        i <= 38 ? i * point[1] : i .* point
+    end
+    @test values == expected
+
+    # The seed and the scalar objective must both infer in ordinary Julia,
+    # independently of backend specialization of long tuples.
+    masked = ntuple(i -> i in (2, 6) ? nothing : values[i], 42)
+    @test (@inferred ReactiveKernels._ad_seed_dot(weighted, masked)) == sum(gradient .* point)
+    safe = @inferred ReactiveKernels._ad_unshared((; weighted), (weighted[end],))
+    @test safe == (; weighted)
+    @test safe.weighted[end] !== weighted[end]
+    @test safe.weighted[end - 1] === weighted[end - 1]
+end
+
+@testset "a leading inactive port preserves the sum's type and order" begin
+    for n in (31, 32, 33)
+        seed = ntuple(_ -> 1f0, n)
+        masked = ntuple(i -> i == 1 ? nothing : Float32(i) / n, n)
+        expected = sum(map(ReactiveKernels._ad_seed_dot, seed, masked))
+        @test (@inferred ReactiveKernels._ad_seed_dot(seed, masked)) === expected
+    end
+end
+
 # Port values and the pullback of each seeded port, in `q` and in `s`.
 port_value(name, q, s, loc, rows, d) = (
     located = s .* q[rows], gathered = loc[rows], folded = 2 .* loc[rows],
