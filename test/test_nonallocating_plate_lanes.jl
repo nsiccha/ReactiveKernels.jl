@@ -252,7 +252,14 @@ end
         end
         @test k(Vector{T}[], Vector{T}[]) == zero(T)
         @test_throws DimensionMismatch k([T[1, 2]], [T[1, 2, 3]])
-        @test_throws DomainError k([T[1, -2]], [T[1, 2]])
+        # Match the exception the native broadcast raises for this element type.
+        negative = T[1, -2]
+        native_error = try
+            log.(negative)
+        catch err
+            err
+        end
+        @test_throws native_error k([negative], [T[1, 2]])
         @test k(small...) === ordinary(small...)
         large = prepare_nonallocating(ordinary, ragged...)
         structure = pl_body_size(code_expr(k))
