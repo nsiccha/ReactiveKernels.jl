@@ -348,9 +348,15 @@ end
 # plate's slot holds the cell kernel and its arrays, and keeps its driver.
 @inline cache_fill!(slot::Base.RefValue, op, args...) =
     MutatingFunctions.apply!!(slot[], op, args...)
-@inline cache_fill!(slot::Base.RefValue{<:_NestedPlateCache},
-                    op::ReactiveKernels._AuthoredPlateOp, args...) =
-    cache_apply!(slot, op, args...)
+
+# Julia leaves a splat of more than 32 operands as a dynamic _apply_iterate.
+# Only the plate's argument list is structural. Its cells still run in the
+# cache_apply! loop over the runtime axes.
+@inline @generated function cache_fill!(slot::Base.RefValue{<:_NestedPlateCache},
+        op::ReactiveKernels._AuthoredPlateOp, args::Vararg{Any,N}) where {N}
+    operands = [:(getfield(args, $i)) for i in 1:N]
+    :(cache_apply!(slot, op, $(operands...)))
+end
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
 # The differentiated program's copy of a nested plate's slot: its own cell

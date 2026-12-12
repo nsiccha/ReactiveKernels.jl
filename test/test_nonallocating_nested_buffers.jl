@@ -86,6 +86,20 @@ end
     end
     total = total_cells(cells)
 end
+
+# Many operands at the plate boundary, independent of the cell's slot count.
+macro wide_cells(n)
+    columns = [Symbol(:column, i) for i in 1:n]
+    offsets = [Symbol(:offset, i) for i in 1:n]
+    scale = foldl((x, y) -> :($x + $y), offsets; init=:weight)
+    esc(:(@kernel wide_cells(u, rows, $(columns...)) = begin
+        cells = plate(u, rows, $(columns...)) do weight, row, $(offsets...)
+            $scale .* row
+        end
+        total = total_cells(cells)
+    end))
+end
+@wide_cells 31
 end
 
 const NB_EXT = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt)
@@ -368,6 +382,29 @@ end
         end
         @test (u, rows) == originals
     end
+end
+
+@testset "strict gradient preparation of a plate with 33 operands and array results" begin
+    u = [1.0, 2.0, 3.0]
+    rows = [[1.0, 2.0], Float64[], [4.0]]
+    columns = NamedTuple{ntuple(i -> Symbol(:column, i), 31)}(
+        ntuple(i -> [i, i + 1.0, i + 2.0], 31))
+    bound = (; rows, columns...)
+    saved = deepcopy(bound)
+    k = prepare_nonallocating(NestedBufferFixture.wide_cells, u;
+        bound, want=:total, type_stability=:error)
+    cache = nb_nested(k.caches)
+    @test length(getfield(cache.kernel, :inputs)) == 33
+    ad = prepare_ad(k, NB_BACKEND, u; active=:u, type_stability=:error)
+    @test nb_nested(last(ad.external_values).data) !== cache
+    for point in (u, u .+ 0.5)
+        value, gradient = ad_value_and_gradient(ad, point)
+        expected = sum((point[i] + sum(column[i] for column in columns)) * sum(rows[i])
+                       for i in eachindex(rows))
+        @test value == k(point) == expected
+        @test gradient == sum.(rows)
+    end
+    @test bound == saved
 end
 
 @testset "tuple results of 32 or more entries keep their types" begin

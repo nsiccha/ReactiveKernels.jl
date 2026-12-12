@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.684
+
+- `prepare_ad` now passes strict type checks for non-allocating kernels
+  with plates that take more than 32 operands and return an array per cell.
+  The cache driver forwards those operands without runtime dispatch.
+
 ## 0.1.683
 
 - In a recipe, plate cell, scan step or `@traceable` method, a single-clause
