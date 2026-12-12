@@ -21,6 +21,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.685
+
+- C++ export now supports stable `sort(x)`, first-occurrence `unique(x)`
+  and one-based `searchsortedfirst(x, value)` for real numerical vectors
+  in kernels and called functions. These operations support runtime lengths,
+  including zero. Static Enzyme reverse through sorting can crash even
+  when the labels are constant with respect to the derivative.
+
 ## 0.1.684
 
 - `jax_source` keeps both dimensions of `reshape(block, (rows, cols))`

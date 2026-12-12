@@ -194,6 +194,9 @@ function _cpp_base_call(ctx, f, args)
         x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
             " is not translated yet; of a vector or a unit range it is")
         return _cpp_call(ctx, _cpp_collect, Any[x])
+    elseif (f in (sort, unique) && length(args) == 1) ||
+           (f === searchsortedfirst && length(args) == 2)
+        return _cpp_vector_order(ctx, f, args)
     elseif f === repeat && length(args) == 2
         x, m = _cpp_value.(Ref(ctx), args)
         x.T <: AbstractVector && m.T <: Integer || _cpp_error(ctx, "`repeat` of a ", x.T, " and a ", m.T,
@@ -235,6 +238,92 @@ function _cpp_base_call(ctx, f, args)
     end
     nothing
 end
+
+# Julia's isless puts NaNs last and negative zero before positive zero.
+# Keep the ordinary comparison translation for exact integer/float and
+# signed/unsigned comparisons. Both operands here are lambda parameters.
+function _cpp_order_less(ctx, A, B)
+    a, b = _CppValue("a", A), _CppValue("b", B)
+    less = _cpp_call(ctx, <, Any[a, b]).code
+    if A <: AbstractFloat || B <: AbstractFloat
+        less = "!std::isnan(a) && (std::isnan(b) || (std::signbit(a) && !std::signbit(b)) || $less)"
+    end
+    "[]($(_cpp_type(A)) a, $(_cpp_type(B)) b) { return $less; }"
+end
+
+function _cpp_vector_order(ctx, f, args)
+    x = first(args)
+    _cpp_is_vector(x) && !(x.T <: AbstractRange) && eltype(x.T) in _CPP_SCALAR_TYPES ||
+        return nothing
+    T = eltype(x.T)
+    get!(ctx.helpers.cache, :vector_order_runtime) do
+        push!(ctx.helpers.definitions, _cpp_vector_order_runtime())
+        true
+    end
+    if f === searchsortedfirst
+        key = _cpp_value(ctx, args[2])
+        key.T in _CPP_SCALAR_TYPES || return nothing
+        less = _cpp_order_less(ctx, T, key.T)
+        return _CppValue("rk_cpp::search_first($(x.code), $(key.code), $less)", Int64)
+    end
+    child = _cpp_subcontext(ctx)
+    input, indices, n, out = (_cpp_name!(ctx, s) for s in
+        (:order_input, :order_indices, :order_length, :order_output))
+    less = _cpp_order_less(ctx, T, T)
+    type = _cpp_type(T)
+    _cpp_line!(child, "const auto& $input = $(x.code);")
+    _cpp_line!(child, "auto $indices = rk_cpp::filled<int64_t>(rk_cpp::length($input), 0);")
+    _cpp_line!(child, "const int64_t $n = rk_cpp::order_indices<$(f === unique)>($input, $indices, $less);")
+    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "rk_cpp::gather_ordered($input, $indices, $out, $n);")
+    _cpp_line!(child, "return $out;")
+    code = _cpp_wrap(ctx, child.lines, Vector{T})
+    push!(ctx.ownership.fresh, code)
+    _CppValue(code, Vector{T}, true)
+end
+
+_cpp_vector_order_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_VECTOR_ORDER_HPP
+#define REACTIVEKERNELS_CPP_VECTOR_ORDER_HPP
+#include <numeric>
+namespace rk_cpp {
+template<class X, class Key, class Less>
+int64_t search_first(const X& x, Key key, Less less) {
+  if (x.begin() == x.end()) return 1;
+  auto it = std::lower_bound(x.begin(), x.end(), key, less);
+  return static_cast<int64_t>(it - x.begin()) + 1;
+}
+
+// Sort indices, breaking ties by original position. This is stable even for
+// distinct NaN payloads and keeps all temporary storage in the RK workspace.
+template<bool Distinct, class X, class Indices, class Less>
+int64_t order_indices(const X& x, Indices& indices, Less less) {
+  auto first = indices.begin(), last = indices.end();
+  if (first == last) return 0;
+  std::iota(first, last, int64_t(0));
+  auto value = x.begin();
+  std::sort(first, last, [=](int64_t i, int64_t j) {
+    return less(value[i], value[j]) || (i < j && !less(value[j], value[i]));
+  });
+  if constexpr (Distinct) {
+    // Equivalence under isless is isequal. Keep the first of each group
+    // and restore encounter order among the surviving positions.
+    last = std::unique(first, last, [=](int64_t i, int64_t j) {
+      return !less(value[i], value[j]) && !less(value[j], value[i]);
+    });
+    // Keep this instantiation in the translation unit. With the default
+    // comparator libc++ calls an external __sort unavailable in Wasm.
+    std::sort(first, last, [](int64_t i, int64_t j) { return i < j; });
+  }
+  return static_cast<int64_t>(last - first);
+}
+template<class X, class Indices, class Out>
+void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {
+  for (int64_t i = 0; i < n; ++i) out.begin()[i] = x.begin()[indices.begin()[i]];
+}
+}
+#endif
+"""
 
 # Whether `x` is a collection these reductions translate: a numerical vector,
 # matrix or unit range. A tuple keeps its own translations.

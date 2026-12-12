@@ -39,6 +39,22 @@ complex numbers in [Fourier transforms](cpp-fourier.md). Other arithmetic
 with an array operand raises `CppEmissionError`; write elementwise work with
 dotted operators. Matrix inputs need the portable runtime.
 
+For a real numerical vector `x`, `unique(x)` keeps the first occurrence of
+each value in encounter order. `sort(x)` is stable. Both return fresh
+vectors, use linear scratch space and take at most O(n log n) comparisons.
+They distinguish signed zeros and treat all NaNs as equal. Sorting places
+negative zero before positive zero and NaNs last.
+
+Given sorted `levels`, `searchsortedfirst(levels, value)` returns the
+one-based insertion point by binary search. For an exact lookup, test
+`k <= length(levels) && isequal(levels[k], value)` at that position.
+This also handles an empty vector and values above the last level.
+
+Static Enzyme reverse through `sort` or `unique` can crash when the
+underlying sort recurses, even if only a downstream scalar is active.
+`benchmark/repro_cpp_order_reverse.cpp` reproduces this failure with
+200 elements.
+
 ## Slices and comprehensions
 
 Slices, comprehensions, vector literals, views, static type queries and
