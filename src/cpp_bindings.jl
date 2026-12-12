@@ -2,7 +2,7 @@
 # written from the ABI layout each entry's translation recorded (`CppEntry`).
 # They bind the scalar/vector ABI (one numerical scalar or vector result, or a
 # gradient entry's value and derivatives) and the record ABI (tuple, named
-# tuple or matrix inputs and results, several WANTs).
+# tuple, matrix or nested array ports, several WANTs).
 #
 # An array result is written into a buffer the binding allocates, so its size
 # must be known before the call. Each bound function remembers the sizes of its
@@ -37,11 +37,14 @@ _cpp_record_keys(layout::_CppABI) = layout.T <: NamedTuple ? String.(collect(fie
     ["item_$i" for i in eachindex(layout.fields)]
 _cpp_record_array(layout::_CppABI) = layout.T <: AbstractArray
 _cpp_record_member(path, field) = isempty(path) ? field : "$path.$field"
-# Every array of a layout, depth first, with its C member path: the arrays
-# whose buffers a call sizes.
+# Every buffer a call sizes, in declaration order. Packed buffers count
+# elements, even when the slices are matrices.
 function _cpp_record_arrays!(list, layout::_CppABI, path = "")
     if _cpp_record_array(layout)
-        push!(list, (layout, path))
+        push!(list, (layout, path, false))
+        for (field, child) in _cpp_abi_pools(layout)
+            push!(list, (child, "$path.$field", true))
+        end
     elseif !_cpp_abi_scalar(layout.T)
         foreach(((n, f),) -> _cpp_record_arrays!(list, f, _cpp_record_member(path, n)), layout.fields)
     end
@@ -589,17 +592,33 @@ end
 # Build the R value of `source`, a field of the output record, and return the
 # C variable holding it (protected). The `j`-th array leaf is in `rk_keep[j]`
 # (a `Float64` R vector of its capacity) or in its record buffer.
-function _cpp_r_record_value!(lines, layout::_CppABI, source, leaf::Ref{Int}, entry)
+# Inside a descriptor the data is a slice of a shared buffer. It must be
+# copied even for Float64. Only top-level buffers use an rk_keep index.
+function _cpp_r_record_value!(lines, layout::_CppABI, source, leaf, entry)
     T = layout.T
     # Named after the lines so far: unique, as each value adds lines.
     v = "rk_v$(length(lines))"
     if _cpp_abi_scalar(T)
         push!(lines, "    SEXP $v = PROTECT($(_cpp_r_scalar(T, source, entry))); ++protections;")
     elseif _cpp_record_array(layout)
-        j = leaf[]
-        leaf[] += 1
+        j = leaf === nothing ? nothing : leaf[]
+        leaf === nothing || (leaf[] += 1 + length(_cpp_abi_pools(layout)))
         n = T <: Matrix ? "(R_xlen_t)($source.rows * $source.cols)" : "(R_xlen_t)$source.length"
-        if eltype(T) === Float64
+        if _cpp_abi_nested(layout)
+            i = "$(v)_i"
+            push!(lines, "    SEXP $v = PROTECT(Rf_allocVector(VECSXP, $n)); ++protections;",
+                "    for (R_xlen_t $i = 0; $i < $n; ++$i) {",
+                "        int $(v)_base = protections;")
+            start = length(lines) + 1
+            child = _cpp_r_record_value!(lines, last(only(layout.fields)), "$source.data[$i]", nothing, entry)
+            for k in start:length(lines)
+                lines[k] = "    " * lines[k]
+            end
+            # The list roots the child as soon as it is installed. Restore
+            # the protection stack on every iteration, including tuple names.
+            push!(lines, "        SET_VECTOR_ELT($v, $i, $child);",
+                "        UNPROTECT(protections - $(v)_base);", "        protections = $(v)_base;", "    }")
+        elseif eltype(T) === Float64 && j !== nothing
             # Written in place: kept unless the result is shorter than its buffer.
             push!(lines, "    SEXP $v = rk_keep[$j];",
                 "    if (XLENGTH($v) != $n) { $v = PROTECT(Rf_xlengthgets($v, $n)); ++protections; }")
@@ -657,11 +676,11 @@ function _cpp_r_record_bindings(e::CppEntry)
         "static void rk_r_$(name)_buffers($out *o, const int64_t *sizes, SEXP *keep, int *protections) {",
         "    memset(o, 0, sizeof *o);")
     k == 0 && push!(lines, "    (void)sizes; (void)keep; (void)protections;")
-    for (j, (layout, path)) in enumerate(arrays)
-        ct = _cpp_type(eltype(layout.T))
+    for (j, (layout, path, pooled)) in enumerate(arrays)
+        ct = _cpp_abi_element(layout)
         push!(lines, "    {", "        int64_t c = sizes[$(j - 1)] > 0 ? sizes[$(j - 1)] : 1;",
             "        R_xlen_t length = rk_r_result_length(c, sizeof($ct), $entry);")
-        if eltype(layout.T) === Float64
+        if !pooled && eltype(layout.T) === Float64
             push!(lines, "        keep[$(j - 1)] = PROTECT(Rf_allocVector(REALSXP, length)); ++*protections;",
                 "        o->$path.data = REAL(keep[$(j - 1)]);")
         else
@@ -671,8 +690,8 @@ function _cpp_r_record_bindings(e::CppEntry)
     end
     push!(lines, "}", "static void rk_r_$(name)_measure(const $out *o, int64_t *sizes) {")
     k == 0 && push!(lines, "    (void)o; (void)sizes;")
-    for (j, (layout, path)) in enumerate(arrays)
-        push!(lines, "    sizes[$(j - 1)] = " * (layout.T <: Matrix ? "o->$path.rows * o->$path.cols;" : "o->$path.length;"))
+    for (j, (layout, path, pooled)) in enumerate(arrays)
+        push!(lines, "    sizes[$(j - 1)] = " * (!pooled && layout.T <: Matrix ? "o->$path.rows * o->$path.cols;" : "o->$path.length;"))
     end
     push!(lines, "}")
     # The call: one evaluation while the remembered sizes fit; otherwise the
@@ -796,19 +815,20 @@ as doubles), an R integer for `Int32`, and a logical for `Bool`, as a scalar or 
 port. A nonzero status raises an R error naming the entry, its status and
 the status's meaning.
 
-A record-ABI entry (tuple, named tuple or matrix inputs or results, or
+A record-ABI entry (tuple, named tuple, matrix or nested array ports, or
 several WANTs) takes the same list. Within it a tuple or named tuple is a
 list, named by field (`item_1`, `item_2`, ... for a tuple; other elements are
 ignored) or unnamed in field order, and a matrix is an R matrix. Its binding
 returns the WANT, or a list named by WANT for several WANTs; a named tuple is
 a named list, a tuple an unnamed list and a matrix an R matrix. A nested
-input array is a list of its elements, recursively represented the same
-way; a matrix of such elements is a list with matrix dimensions.
+array uses a list of its elements on input and output, recursively.
+A matrix of such elements is a list with matrix dimensions.
 
 A vector or matrix result is written into a buffer of the size the same
 binding's last successful call returned, so a repeated call evaluates the
 entry once. The first call, and a call whose result outgrows that size,
-query the entry for the sizes first (an evaluation of its own). A `Float64`
+query the entry for the sizes first (an evaluation of its own). The sizes
+for a nested result count each buffer across all rows. A flat `Float64`
 result is written directly into the R vector the binding returns while its
 size is unchanged.
 
@@ -962,7 +982,10 @@ function _cpp_wasm_extent(layout::_CppABI, output::Bool)
     T = layout.T
     _cpp_abi_scalar(T) && return (sizeof(T), sizeof(T))
     # data (padded to 8), capacity for an output, then length or rows and cols
-    _cpp_record_array(layout) && return (8 * (1 + output + (T <: Matrix ? 2 : 1)), 8)
+    if _cpp_record_array(layout)
+        pools = output ? length(_cpp_abi_pools(layout)) : 0
+        return (8 * (1 + output + (T <: Matrix ? 2 : 1)) + 24 * pools, 8)
+    end
     isempty(layout.fields) && return (1, 1)  # uint8_t reserved
     at, align = 0, 1
     for (_, f) in layout.fields
@@ -988,8 +1011,22 @@ function _cpp_wasm_node!(members, layout::_CppABI, output, at, path, keys)
         names = ["data"; output ? ["capacity"] : String[]; T <: Matrix ? ["rows", "cols"] : ["length"]]
         append!(members, ["$path.$n" => at + (j == 1 ? 0 : 8 * (j - 1)) for (j, n) in enumerate(names)])
         if _cpp_abi_nested(layout)
-            element, stride = _cpp_wasm_node!(Pair{String,Int}[], last(only(layout.fields)), output, 0, "", nothing)
-            return "{ element: $element, stride: $stride, at: $at, dims: $(T <: Matrix ? 2 : 1) }", size
+            element, stride = _cpp_wasm_node!(Pair{String,Int}[], last(only(layout.fields)), false, 0, "", nothing)
+            pools = String[]
+            if output
+                offset = at + 8 * length(names)
+                for (field, child) in _cpp_abi_pools(layout)
+                    for (j, member) in enumerate(("data", "capacity", "length"))
+                        push!(members, "$path.$field.$member" => offset + 8 * (j - 1))
+                    end
+                    width = _cpp_abi_nested(child) ? first(_cpp_wasm_extent(last(only(child.fields)), false)) :
+                        sizeof(eltype(child.T))
+                    push!(pools, "{ at: $offset, stride: $width, dims: 1 }")
+                    offset += 24
+                end
+            end
+            extra = isempty(pools) ? "" : ", pools: [" * join(pools, ", ") * "]"
+            return "{ element: $element, stride: $stride, at: $at, dims: $(T <: Matrix ? 2 : 1)$extra }", size
         end
         return "{ kind: $(repr(_CPP_JS_KIND[eltype(T)])), at: $at, dims: $(T <: Matrix ? 2 : 1) }", size
     end
@@ -1217,18 +1254,18 @@ function gather(ex, alloc, node, value, path, entry, writes) {
 // The arrays of an output layout, depth first.
 function arrays(node, list = []) {
   if (node.fields) for (const [, child] of node.fields) arrays(child, list);
-  else if (node.dims) list.push(node);
+  else if (node.dims) list.push(node, ...(node.pools ?? []));
   return list;
 }
 
 // The value of output layout `node` in the record at `base`: a named tuple is
 // an object, a tuple an array and a matrix `{ data, rows, cols }`; arrays are copied out.
-function emit(ex, memory, node, base) {
+function emit(ex, memory, node, base, descriptor = false) {
   if (node.fields) {
-    if (node.tuple) return node.fields.map(([, child]) => emit(ex, memory, child, base));
+    if (node.tuple) return node.fields.map(([, child]) => emit(ex, memory, child, base, descriptor));
     const out = {};
     for (const [key, child] of node.fields)
-      Object.defineProperty(out, key, { value: emit(ex, memory, child, base), enumerable: true, writable: true, configurable: true });
+      Object.defineProperty(out, key, { value: emit(ex, memory, child, base, descriptor), enumerable: true, writable: true, configurable: true });
     return out;
   }
   const at = base + node.at;
@@ -1237,9 +1274,15 @@ function emit(ex, memory, node, base) {
     return node.kind === 'bool' ? x !== 0 : x;
   }
   const ptr = memory.getUint32(at, true);
-  if (node.dims === 1) return result(node.kind, view(ex, node.kind, ptr, Number(memory.getBigInt64(at + 16, true))));
-  const rows = Number(memory.getBigInt64(at + 16, true)), cols = Number(memory.getBigInt64(at + 24, true));
-  return { data: result(node.kind, view(ex, node.kind, ptr, rows * cols)), rows, cols };
+  // Only caller-supplied buffers carry a capacity. Elements point into
+  // those buffers through the same read-only descriptors as on input.
+  const shape = at + (descriptor ? 8 : 16);
+  const rows = Number(memory.getBigInt64(shape, true));
+  const cols = node.dims === 1 ? 1 : Number(memory.getBigInt64(shape + 8, true));
+  const data = node.element
+    ? Array.from({ length: rows * cols }, (_, i) => emit(ex, memory, node.element, ptr + i * node.stride, true))
+    : result(node.kind, view(ex, node.kind, ptr, rows * cols));
+  return node.dims === 1 ? data : { data, rows, cols };
 }
 
 // A record-ABI call. Its array results are written into buffers of the sizes
@@ -1268,7 +1311,7 @@ function record(ex, name, entry, inputs, state) {
     const input = fill(ex, alloc, name, entry, inputs);
     const output = alloc(outputSize);
     const prepare = (sizes) => {
-      const buffers = sizes ? state.arrays.map((node, j) => alloc(Math.max(1, sizes[j]) * SIZE[node.kind])) : [];
+      const buffers = sizes ? state.arrays.map((node, j) => alloc(Math.max(1, sizes[j]) * (node.stride ?? SIZE[node.kind]))) : [];
       new Uint8Array(ex.memory.buffer, output, outputSize).fill(0);
       const m = new DataView(ex.memory.buffer);
       buffers.forEach((ptr, j) => {
@@ -1465,15 +1508,15 @@ of booleans. A gradient call returns `{ value, gradient: { <port>: ... } }`. A n
 `RKEntryError`, whose `entry` and `status` name the call. The module also
 exports `entries`, the bound entries' ports and types.
 
-A record-ABI entry (tuple, named tuple or matrix inputs or results, or
+A record-ABI entry (tuple, named tuple, matrix or nested array ports, or
 several WANTs) takes the same `inputs`. Within it a tuple or named tuple is an
 object keyed by field (`item_1`, `item_2`, ... for a tuple) or an array in
 field order, and a matrix is `{ data, rows, cols }` with `data` an array or
 typed array in column-major order. Its function returns the WANT, or an object
 keyed by WANT for several WANTs; a named tuple is an object, a tuple an array
 and a matrix `{ data, rows, cols }` with `data` as a vector result. A result
-can be passed back as an input. A nested input array is an array of elements
-represented recursively this way; a matrix's `data` contains its elements
+can be passed back as an input. A nested array uses an array of elements
+represented recursively this way on input and output. A matrix's `data` contains its elements
 in column-major order.
 
 A vector or matrix result is written into a buffer of the size the same bound

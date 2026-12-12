@@ -1,7 +1,7 @@
 # C++ source
 
 `cpp_source` emits a complete C++17 translation unit with runtime helpers.
-The portable runtime supports tuple/matrix inputs and results and multiple outputs.
+The portable runtime supports tuples, matrices, nested arrays and multiple outputs.
 
 Called bodies become `static` functions per argument signature. Enzyme closures
 and small accessors carry GCC/Clang inlining hints. The
@@ -204,7 +204,7 @@ prove stable vector accesses in bounds once. Failed or overflowing proofs retain
 per-access checks, preserving lazy branches, early exits and first-error order.
 Loop lengths remain runtime inputs; emitted bodies stay fixed.
 
-Portable tuple/matrix inputs or results, and multiple WANTs, use generated
+Portable tuple, matrix and nested array inputs or results, and multiple WANTs, use generated
 [aggregate records](cpp-aggregate.md). `cpp_header(source)` supplies the C
 declarations for both interfaces.
 

@@ -3608,15 +3608,18 @@ capacity, inexact conversion, and integer overflow errors. Authored throws
 share that status channel; `ErrorException` and
 `AssertionError` use status 10. Generated numerical
 code uses explicit error propagation and call-owned storage without C++
-exceptions. Only scalar numerical buffer elements are currently supported.
+exceptions.
 
-Portable calls with tuple/matrix inputs or results, or multiple WANTs, use
+Portable calls with tuple, matrix or nested array ports, or multiple WANTs, use
 `int name(const name_inputs*, name_outputs*)`. Generated records mirror the
 structural fields; arrays carry runtime lengths/dimensions and output capacity.
 `cpp_header(source)` returns the corresponding C declarations. The caller owns
 output buffers; all fields remain unchanged on failure. Output arrays may alias
 inputs but must not overlap each other or the output record. A null array data
-pointer with zero capacity queries that field's dimensions.
+pointer with zero capacity queries that field's dimensions. For a nested
+array, query all its buffers together. The outer buffer holds descriptors.
+Each inner array field has a contiguous buffer (`values`, `values_2`, ...)
+whose returned length counts elements across all slices.
 All allocations are retained until the call ends. Compiler/AD/export support
 must be validated separately; this mode alone does not establish it.
 
