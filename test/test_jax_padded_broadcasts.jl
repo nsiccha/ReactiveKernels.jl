@@ -41,6 +41,15 @@ end
     total = sum(lp)
     return total
 end
+# Only the selected operation constrains a row's lengths.
+@kernel jax_two_row_guarded(add::Vector{Bool}, A::Vector{Vector{Float64}},
+                            B::Vector{Vector{Float64}}) = begin
+    lp = plate(add, A, B) do strict, ar, br
+        strict ? sum(ar + br) : sum(ar .+ br)
+    end
+    total = sum(lp)
+    return total
+end
 # Two rows padding different axes (`x .* s'`) would need an extent per axis.
 @kernel jax_two_row_outer(a::Float64, X::Vector{Vector{Float64}},
                           S::Vector{Vector{Float64}}) = begin
@@ -57,13 +66,23 @@ end
     src = jax_source(jax_two_row_mixture; have, want = :total)
     text = string(src)
     @test occursin("def _rk_broadcast_length(", text)
-    # No domain check for the square root of a sum of squares, which cannot
-    # fail: a check would be a host callback in every evaluation (todo
-    # 0yvz74f). `sum(x + s)` keeps its length check, because Julia raises
-    # `DimensionMismatch` for rows of different lengths (tested below).
+    # The square root takes a sum of squares. The dotted terms all require
+    # the same pair of feature lengths to broadcast. Only `x + s` requires
+    # equality, a stronger check even when one length is one.
+    broadcast_error = "DimensionMismatch: arrays could not be broadcast to a common size"
+    arithmetic_error = "array arithmetic: dimensions must match"
     @test !occursin("DomainError: sqrt", text)
-    @test count("_rk_check(", text) == 1 + count("array arithmetic: dimensions must match", text) == 2
+    @test count(broadcast_error, text) == 1
+    @test count(arithmetic_error, text) == 1
     singleton = jax_source(jax_two_row_singleton; have = (:a, :A, :B), want = :total)
+    # Once `p` has the common length, `p .- br` is compatible by construction.
+    @test count(broadcast_error, string(singleton)) == 1
+    guarded_have = (:add, :A, :B)
+    guarded = jax_source(jax_two_row_guarded; have = guarded_have, want = :total)
+    # The strict arm already checked equality. Its storage alignment needs
+    # no broadcast check, and the dotted arm needs its own.
+    @test count(arithmetic_error, string(guarded)) == 1
+    @test count(broadcast_error, string(guarded)) == 1
     # Operands that pad different axes keep the refusal: their result's
     # padded axes are not known, and reading its padding is a wrong value.
     @test_throws ReactiveKernels.JAXEmissionError jax_source(jax_two_row_outer;
@@ -71,29 +90,49 @@ end
     m = [0.3, -0.8, 1.05]
     k = [1.0, 0.5, 1.3]
     w = log.([0.2, 0.3, 0.5])
+    mixture_native = prepare(jax_two_row_mixture; have, want = :total)
+    singleton_native = prepare(jax_two_row_singleton; have = (:a, :A, :B), want = :total)
+    # The second row gives both inputs the same stored width. In the first
+    # row, lengths 1 and 2 after vcat broadcast but cannot be added by `+`.
+    errors = [[0.2], [0.4, 0.3]]
+    unequal = (m, [Float64[], [0.1, 0.2]], errors, [0.1, 0.5], k, w)
+    @test_throws DimensionMismatch mixture_native(unequal...)
+    # At lengths 3 and 2, the earlier dotted operation fails first.
+    mismatch = (m, [[0.5, 1.0], [0.1, 0.2]], errors, [0.1, 0.5], k, w)
+    @test_throws DimensionMismatch mixture_native(mismatch...)
+    # With dotted operations alone, lengths 2 and 3 cannot broadcast, even
+    # though both inputs again have the same stored width.
+    incompatible = ([[1.0, 2.0], [1.0, 2.0, 3.0]], [[0.5, 0.25, 0.75], [0.3]])
+    @test_throws DimensionMismatch singleton_native(0.7, incompatible...)
     if !rk_jax_available()
         @test_skip false
     else
-        native = prepare(jax_two_row_mixture; have, want = :total)
         # Rows of different lengths, one empty row, and one whole width.
         X = [[0.5, 1.0], Float64[], [0.1, 0.2]]
         S = [[0.2, 0.1], Float64[], [0.4, 0.3]]
         x1 = [0.1, -0.3, 0.5]
         r = rk_jax_evaluate(src, "kernel", (m, X, S, x1, k, w); grad = true)
-        @test r.value ≈ native(m, X, S, x1, k, w) rtol = 1e-12
-        @test r.grad ≈ rk_fd_gradient(u -> native(u, X, S, x1, k, w), m) rtol = 1e-6 atol = 1e-9
-        # Rows of different lengths: `x + s` raises in Julia and in the module.
-        @test_throws DimensionMismatch native(m, [[0.5, 1.0]], [[0.2]], [0.1], k, w)
-        @test_throws Exception rk_jax_evaluate(src, "kernel", (m, [[0.5, 1.0]], [[0.2]], [0.1], k, w))
+        @test r.value ≈ mixture_native(m, X, S, x1, k, w) rtol = 1e-12
+        @test r.grad ≈ rk_fd_gradient(u -> mixture_native(u, X, S, x1, k, w), m) rtol = 1e-6 atol = 1e-9
+        @test_throws arithmetic_error rk_jax_evaluate(src, "kernel", unequal)
+        @test_throws broadcast_error rk_jax_evaluate(src, "kernel", mismatch)
+        @test_throws broadcast_error rk_jax_evaluate(singleton, "kernel", (0.7, incompatible...))
+        # A singleton in the dotted arm must not trigger the other arm's
+        # equality check. Switching arms changes which error is observable.
+        pair = ([[1.0], [1.0, 2.0]], [[0.5, 0.25], [0.5, 0.25]])
+        args = ([false, true], pair...)
+        guarded_native = prepare(jax_two_row_guarded; have = guarded_have, want = :total)
+        @test rk_jax_evaluate(guarded, "kernel", args).value ≈ guarded_native(args...)
+        @test_throws arithmetic_error rk_jax_evaluate(guarded, "kernel", ([true, true], pair...))
+        @test_throws broadcast_error rk_jax_evaluate(guarded, "kernel", ([false, false], incompatible...))
         # A row of length one broadcast against a longer one, at the padded
         # width of one and inside a wider padded row.
-        native = prepare(jax_two_row_singleton; have = (:a, :A, :B), want = :total)
         for (A, B) in (([[2.0], [1.5]], [[1.0, 2.0, 3.0], [0.5, 0.25]]),
                        ([[2.0], [1.0, 2.0, 3.0]], [[1.0, 2.0, 3.0], [0.5, 0.25, 0.75]]),
                        ([[2.0], [1.5]], [Float64[], [0.5, 0.25]]))
             r = rk_jax_evaluate(singleton, "kernel", (0.7, A, B); grad = true)
-            @test r.value ≈ native(0.7, A, B) rtol = 1e-12
-            @test r.grad ≈ only(rk_fd_gradient(u -> native(only(u), A, B), [0.7])) rtol = 1e-6
+            @test r.value ≈ singleton_native(0.7, A, B) rtol = 1e-12
+            @test r.grad ≈ only(rk_fd_gradient(u -> singleton_native(only(u), A, B), [0.7])) rtol = 1e-6
         end
     end
 end

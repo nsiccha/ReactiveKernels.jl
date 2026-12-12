@@ -381,15 +381,17 @@ end
 _jax_unpadded_array(a::_PyVal) = isempty(a.extent) && a.T isa Type &&
     a.T <: AbstractArray{<:Number} && !_jax_translation_only(a)
 # The length of the unpadded array `a` along Julia axis `k`, as an expression
-# of its stored shape; `nothing` where it has no such axis (its length there
-# is one). An adjoint vector is stored with its one axis, Julia's second.
-function _jax_unpadded_length(a::_PyVal, k::Int)
+# of its stored shape; `nothing` for a known singleton axis. An adjoint
+# vector is stored with its one axis, Julia's second. Broadcasting adjoints
+# alone materializes the first axis, but it still has length one.
+function _jax_unpadded_length(ctx, a::_PyVal, k::Int)
     _jax_adjoint_vector(a.T) &&
         return k == 2 ? "jnp.shape(" * a.code * ")[0]" : nothing
+    k == 1 && _jax_has_fact(ctx, :single_row, a.code) && return nothing
     ndims(a.T) >= k ? "jnp.shape(" * a.code * ")[" * string(k - 1) * "]" : nothing
 end
 const _JAX_BROADCAST_MISMATCH = "DimensionMismatch: arrays could not be broadcast to a common size"
-function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false)
+function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, equal_sizes::Bool = false)
     ctx.host === nothing || return args
     padded = [a for a in args if !isempty(a.extent)]
     isempty(padded) && return args
@@ -407,11 +409,11 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false)
     if !isempty(beside) && count_ones(axes) > 1
         # One extent pads two axes: an unpadded length along either must be
         # one or that extent, since the padded operands are not read wider.
-        several && return args
+        (several || equal_sizes) && return args
         extent = only(unique(a.extent for a in padded))
         for i in beside, k in 1:2
             axes & (1 << (k - 1)) == 0 && continue
-            n = _jax_unpadded_length(args[i], k)
+            n = _jax_unpadded_length(ctx, args[i], k)
             n === nothing && continue
             _jax_masked_check(ctx, _PyVal("((" * n * " == 1) | (" * n * " == " * extent * "))", Bool),
                 repr(_JAX_BROADCAST_MISMATCH * " (an array padded along two axes is read at its own length)"))
@@ -423,20 +425,30 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false)
         k = trailing_zeros(axes) + 1
         args = copy(args)
         for i in beside
-            _jax_unpadded_length(args[i], k) === nothing && continue
+            _jax_unpadded_length(ctx, args[i], k) === nothing && continue
             args[i] = _jax_bind!(ctx, :operand, args[i])
-            push!(sizes, _jax_unpadded_length(args[i], k))
+            push!(sizes, _jax_unpadded_length(ctx, args[i], k))
         end
         unique!(sizes)
     end
     several || !isempty(sizes) || return args
-    lengths = unique(vcat([a.extent for a in padded], sizes))
-    extent = _jax_broadcast_extent(ctx, lengths)
-    # Julia broadcasts lengths that are equal or one; any other pair is its
-    # `DimensionMismatch`.
-    _jax_masked_check(ctx, _PyVal(join(("((" * n * " == " * extent * ") | (" * n * " == 1))"
-                                       for n in lengths), " & "), Bool),
-        repr(_JAX_BROADCAST_MISMATCH))
+    # Array arithmetic has checked equality already. It still needs the
+    # storage alignment below, since equal logical lengths can have different
+    # padded widths.
+    extent = first(padded).extent
+    if !equal_sizes
+        lengths = unique(vcat([a.extent for a in padded], sizes))
+        extent = _jax_broadcast_extent(ctx, lengths)
+        # The common extent names the sorted, distinct lengths that must
+        # broadcast together. Each operand has already checked its own
+        # lengths, so (x .* y) .- y needs only the first check of x and y
+        # in the same scope under the same guards.
+        message = repr(_JAX_BROADCAST_MISMATCH)
+        _jax_check_once!(ctx, extent, message) do
+            valid = join(("(($n == $extent) | ($n == 1))" for n in lengths), " & ")
+            _jax_masked_check(ctx, _PyVal(valid, Bool), message)
+        end
+    end
     # Padded vectors may also be stored with different widths (a window of
     # one row beside another row of its length): each is widened to the
     # widest, as padding does, before JAX broadcasts their storage.
@@ -479,16 +491,15 @@ _jax_row_matrices(args::Vector{_PyVal}) =
 # (`f.(x')`, `clamp.(x', lo', hi')`, `2 .* x'`): Julia's result is a matrix
 # of one row, and NumPy's over their stored axes would be a vector, so each
 # broadcasts as its row.
-_jax_row_operands(args::Vector{_PyVal}) =
+_jax_only_adjoint_vectors(args::Vector{_PyVal}) =
     any(a -> _jax_adjoint_vector(a.T), args) &&
-    !any(a -> _jax_rank(a.T) > 0 && !_jax_adjoint_vector(a.T), args) ?
-    _jax_row_matrices(args) : args
+    !any(a -> _jax_rank(a.T) > 0 && !_jax_adjoint_vector(a.T), args)
 # The padded axes an elementwise function of `x` keeps: `x`'s, unless `x` is
 # an adjoint vector, whose result (typed a matrix) is stored with one axis.
 _jax_padded_like(x::_PyVal) = _jax_adjoint_vector(x.T) ? 0 : _jax_padded_axes(x)
 # The padded axes of a broadcast of rank `R` over `args`. Its stored array
 # has all `R` axes: adjoint vectors alone broadcast as rows
-# (`_jax_row_operands`), and beside another array that array has them.
+# (`_jax_row_matrices`), and beside another array that array has them.
 _jax_broadcast_padded(args, R::Int) = R >= 2 ? _jax_padded_union(args) : 0
 # An elementwise result over arrays of one shape (`A + B`, `-A`, `c * A`)
 # keeps their padded axes.
@@ -660,7 +671,7 @@ mutable struct _JaxScope
     # Cell inputs that a guarded scalar expression may read before its branch.
     scalar_parameters::Union{Nothing,Set{Symbol}}
     conditional_arm::Bool
-    # The authored argument checks this scope has emitted, with the position
+    # The argument and broadcast checks this scope has emitted, with the position
     # and text of their lines (`_jax_check_once!`).
     checked::Dict{String,Tuple{Int,Vector{String}}}
 end
@@ -4518,15 +4529,16 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
     _PyVal("None", Nothing, true)
 end
 # Emit a check with `emit` unless the current scope already holds the same
-# check under the same data-dependent guards. An inlined call checks its
+# check under the same data-dependent guards. The condition key is the
+# predicate itself or the canonical broadcast extent. An inlined call checks its
 # arguments before each recipe of its body, and every plan that reads an
 # argument checks it: in one scope the first check holds for the rest. A
 # nested scope checks again, as a check inside a lazy arm does not run for
 # the code after it. The earlier check counts only while its lines are still
 # where it emitted them: a rolled back, captured or re-indented emission
 # (`_host_capture`, `_jax_unless_proven!`) is emitted again.
-function _jax_check_once!(emit, ctx::_JaxContext, valid::AbstractString, message::AbstractString)
-    key = join((last(g) for g in _JAX_GUARDS), " & ") * "\n" * valid * "\n" * message
+function _jax_check_once!(emit, ctx::_JaxContext, condition::AbstractString, message::AbstractString)
+    key = join((last(g) for g in _JAX_GUARDS), " & ") * "\n" * condition * "\n" * message
     scope = ctx.scope
     lines = scope.lines
     seen = get(scope.checked, key, nothing)
@@ -6137,26 +6149,29 @@ end
 # scope within the recording one is the same value.
 function _jax_note_nonnegative!(ctx::_JaxContext, f, args::Vector{_PyVal}, v)
     v isa _PyVal && ctx.host === nothing && !v.static && !_jax_translation_only(v) &&
-        _jax_nonnegative_result(ctx, f, args) && _jax_record_nonnegative!(ctx, v.code)
+        _jax_nonnegative_result(ctx, f, args) && _jax_record_fact!(ctx, :nonnegative, v.code)
     v
 end
-# `name`, just bound to `v`'s value, is nonnegative where `v` is, and reads
-# the rows of a source `v` selects (`_jax_selected_source`).
+# A fresh alias keeps the value's sign, row shape and selected source.
 function _jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
     ctx.host === nothing || return nothing
-    _jax_nonnegative(ctx, v) && _jax_record_nonnegative!(ctx, name)
+    _jax_nonnegative(ctx, v) && _jax_record_fact!(ctx, :nonnegative, name)
+    _jax_has_fact(ctx, :single_row, v.code) && _jax_record_fact!(ctx, :single_row, name)
     source = _jax_selected_source(ctx, v.code)
     source === nothing || _jax_record_selected_source!(ctx, name, source)
     _jax_shadow_alias!(ctx, name, v)
     nothing
 end
-_jax_record_nonnegative!(ctx::_JaxContext, code::AbstractString) =
-    push!(get!(() -> _JaxScope[], ctx.mod.helper_names, (:nonnegative, String(code))), ctx.scope)
+_jax_record_fact!(ctx::_JaxContext, fact::Symbol, code::AbstractString) =
+    push!(get!(() -> _JaxScope[], ctx.mod.helper_names, (fact, String(code))), ctx.scope)
+function _jax_has_fact(ctx::_JaxContext, fact::Symbol, code::AbstractString)
+    scopes = get(ctx.mod.helper_names, (fact, code), nothing)
+    scopes !== nothing && any(s -> _jax_scope_within(ctx.scope, s), scopes)
+end
 function _jax_nonnegative(ctx::_JaxContext, x::_PyVal)
     c = x.static ? _jax_constant_real(x.code) : nothing
     c === nothing || return !(c < 0)
-    scopes = get(ctx.mod.helper_names, (:nonnegative, x.code), nothing)
-    scopes !== nothing && any(s -> _jax_scope_within(ctx.scope, s), scopes)
+    _jax_has_fact(ctx, :nonnegative, x.code)
 end
 function _jax_nonnegative_result(ctx::_JaxContext, f, args::Vector{_PyVal})
     floating(a) = (E = _jax_eltype(a.T); E isa Type && E <: AbstractFloat)
@@ -6386,12 +6401,12 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
         end
     end
     if rank == 0 || all(a -> _jax_adjoint_vector(a.T), args)
-        args = _jax_common_extent(ctx, args)
+        args = _jax_common_extent(ctx, args; equal_sizes = true)
         return _jax_elementwise_result(f, args, _py_infix(_JAX_INFIX[f], [a.code for a in args]))
     end
     # Adjoint vectors are stored with their sole non-singleton axis. Give
     # broadcasting their logical matrix rank before aligning trailing axes.
-    v = _jax_broadcast(ctx, f, _jax_row_matrices(args))
+    v = _jax_broadcast(ctx, f, _jax_row_matrices(args); equal_sizes = true)
     T = _jax_return_type(f, Any[a.T for a in args])
     _PyVal(v.code, T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
@@ -8745,9 +8760,9 @@ end
 
 # A dotted call `f.(args...)`: Julia broadcasting aligns leading dimensions.
 # Add trailing singleton axes in the body, where NumPy broadcasts the operands.
-_jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}) =
-    _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args))
-function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal})
+_jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false) =
+    _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args; equal_sizes))
+function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).
     if f isa _JaxStableHelper || f === Base.literal_pow
@@ -8760,7 +8775,8 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal})
     # while tracing, as `nlags - 1` does.
     !isempty(args) && all(a -> a.T isa Type && a.T <: Number, args) &&
         return _jax_call(ctx, f, args)
-    args = _jax_row_operands(args)
+    single_row = _jax_only_adjoint_vectors(args)
+    single_row && (args = _jax_row_matrices(args))
     # A packed row computes each element only when a consumer visits it.
     if ctx.host === nothing && ctx.mod.layout === :chains &&
        any(a -> a.T isa Type && a.T <: AbstractVector && !isempty(a.extent), args) && all(a -> a.T isa Type &&
@@ -8768,9 +8784,13 @@ function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal})
         result = _jax_chain_broadcast(ctx, f, args)
         result === nothing || return result
     end
-    meta = _jax_common_extent(ctx, args; unpadded = true)
+    meta = _jax_common_extent(ctx, args; unpadded = true, equal_sizes)
     condition = ctx.host === nothing ? _jax_nonempty_condition(meta) : ""
-    isempty(condition) && return _jax_broadcast_body(ctx, f, args, meta)
+    if isempty(condition)
+        v = _jax_broadcast_body(ctx, f, args, meta)
+        single_row && ctx.host === nothing && _jax_record_fact!(ctx, :single_row, v.code)
+        return v
+    end
     # A gathered row is already an operand. Capture it in the branch, so
     # batching the condition does not broadcast the table it came from.
     meta = [_jax_is_array(a.T) ? _jax_bind!(ctx, :row_operand, a) : a for a in meta]
