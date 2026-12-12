@@ -94,6 +94,17 @@ using ReactiveKernels, Test
             kernel = prepare(affine; type_stability = :error,
                              type_stability_level = :all)
             @test (@inferred kernel(2.0)) == 5.0
+            # Only a matrix term asks the binder's generator whether the
+            # coefficient contains a product with a live value.
+            X = [1.0 0.1; 1.0 0.2; 1.0 0.3; 1.0 0.4]
+            y = [2.0, 3.0, 4.0, 5.0]
+            beta = [0.5, 2.0]
+            for (c, scale) in ((1.0, 1.0), ((:*, -1.0, (:live_product, 1.0, 2.0)), -2.0))
+                S = ((), 0, ((c, 1, 1),), ())
+                fit = ReactiveKernels._ls_bind(Val(S), y, (X,))
+                @test fit.usable
+                @test ReactiveKernels._ls_rss_dense(fit, (beta,)) ≈ sum(abs2, y - scale * (X * beta))
+            end
             println("SOURCE_LOADED_COMPANION_PASS")
             """
         @test success(pipeline(
