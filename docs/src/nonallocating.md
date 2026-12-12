@@ -33,11 +33,13 @@ The interface selects the same mathematical recipes as ordinary preparation. It 
 
 A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a kernel holding a scan or a plate runs that arm's own recipes inside the branch, including when the arm passes the kernel computed arguments (`child(log.(x))`). The taken arm's scan, plates and dotted calls take the same buffers they would take outside a branch, and the other arm is not evaluated. The branch's value has the type Julia infers for the whole branch, so when the argument types decide the condition (`typeof(x) <: AbstractMatrix ? f(x) : g(x)`), only the arm Julia runs needs to type for them. A gradient prepared from such a kernel allocates a fixed amount per call, independent of the input's length.
 
-A dotted expression over dense floating storage that later statements read entry by entry stays lazy: its reader computes each entry where it reads it. When two or more statements read such a value, the non-allocating program computes it once per call into a buffer they share instead, so an entry that gathers or sums several operands is not recomputed by each reader.
+When one statement reads a dotted expression over dense floating-point arrays entry by entry, it computes each entry as needed. Multiple statements share one buffer filled once per call.
 
-A gather by an integer index array of any rank (`h[W]` for an index matrix `W`) fills a buffer shaped like the index array. Read by a dotted call, or by a `cumsum` or `cumprod` with a literal `dims`, it takes no buffer: the reader reads `h` through `W`, after checking every index as `h[W]` does. Such a `cumsum` or `cumprod` of a float matrix runs RK's own loop, because Base's pass along the second axis is not type stable and native Enzyme reverse would differentiate it at run time. A dotted or gathered operand, as in `cumprod(1 .- h[W]; dims = 2)`, is computed inside that loop.
+A gather `h[W]` fills a buffer shaped like the integer index array `W`, of any rank. Dotted calls and `cumsum` or `cumprod` with literal `dims` check every index and read directly through `W`. For floating-point matrices, RK computes dotted and gathered operands inside the scan loop, as in `cumprod(1 .- h[W]; dims = 2)`. Base's pass along the second axis is type unstable and would require Enzyme to differentiate at runtime.
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
+
+With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation keeps scans separate and in column order. Prepared gradients can read concatenated columns directly.
 
 An intermediate authored plate inside another plate's cell can reuse a dense
 buffer owned by the kernel. Consecutive cells with matching axes reuse that

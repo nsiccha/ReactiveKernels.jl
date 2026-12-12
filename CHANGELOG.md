@@ -21,6 +21,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.687
+
+- Differentiating a `prepare_nonallocating` kernel preserves the original
+  order of gradient contributions from repeated gather indices and
+  broadcast singletons. A row loop could lose a contribution or turn a
+  finite gradient into infinity. Prepared gradients can read concatenated
+  columns and sum shifted columns without copying them first. Keeping
+  each scan separate can use more storage and take longer.
+
 ## 0.1.686
 
 - Indexed JAX density events now support gathers with a fill value. If any
