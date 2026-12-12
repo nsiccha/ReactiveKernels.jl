@@ -44,14 +44,16 @@ same way (0.1.585 and later). An `@rkppl` program holds one where it binds a
 literal to a name, `v = [a, b]`, or passes one to a kernel,
 `f([a, b], [K])`; `cpp_source` refused such a call before.
 
-`vcat(a, b, …)` and `[a; b]` of numerical scalars and vectors, unit ranges
-included (0.1.603 and later), give a fresh vector of the operands' summed
-length holding each operand's elements in order, converted to their promoted
-element type as Julia's `vcat` converts them: `vcat(1:n, x)` of a `Float64`
-vector holds `Float64`s, and a negative `Int64` beside a `UInt64` vector is an
-`InexactError` (status 7). This is also the call a kernel body's `vcat` makes
-(`_native_vcat`). `vcat` of matrices, Julia's row-wise concatenation, raises
-`CppEmissionError`.
+`vcat(a, b, …)` and `[a; b]` (0.1.603+) append numerical scalars and vectors,
+including unit ranges, into a fresh vector. Matrix `vcat` raises `CppEmissionError`.
+
+`hcat(a, b, …)` and `[a b]` (0.1.697+) join their columns into a fresh matrix.
+Each matrix contributes its runtime width, each vector or scalar one column.
+Row counts must match (status 1), even for zero columns.
+
+Both use Julia's promoted element type. For example, `vcat(1:n, x)` with a
+`Float64` vector produces `Float64`s. Converting a negative `Int64` to `UInt64`
+raises `InexactError` (status 7).
 
 `eltype(x)` and `typeof(x)` read only the static type of `x`, for example in
 `zeros(eltype(v), length(v))`. `zero(a)` of a numerical vector or matrix is a

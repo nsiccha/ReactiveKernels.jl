@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.697
+
+- `cpp_source` and `cpp_entry` translate `hcat(a, b, …)` and `[a b]` for
+  numerical scalars, vectors and matrices. The result keeps both dimensions
+  at run time, including on empty inputs. Unequal row counts give portable
+  status 1.
+
 ## 0.1.696
 
 - `js_source` preserves runtime exceptions when Julia infers that a recipe
