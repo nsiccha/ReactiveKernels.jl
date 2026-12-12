@@ -58,6 +58,7 @@ end
     # `prepare_data` takes the data by their own names; only `x` is a
     # parameter, the others are read from `**data` into respelled locals.
     @test Set(inputs(src, "prepare_data")) == Set(["class", "lambda", "id", "x"])
+    @test jax_data_inputs(src) == [key => Symbol(key) for key in inputs(src, "prepare_data")]
     @test occursin("def prepare_data(x: ArrayLike, **data: ArrayLike) -> PreparedData:", text)
     @test occursin("_rk_keyword_inputs(data, (", text)
     # The functions read `**prepared` by the same names.
@@ -84,11 +85,11 @@ end
     untranslated_line = match(r"^UNTRANSLATED = (.*)$"m, with_defs.text)[1]
     @test occursin("\"class\": {", data_line) && !occursin("\"class_\"", data_line)
     @test startswith(untranslated_line, "{\"class\": ")
+    @test jax_data_inputs(with_defs) == jax_data_inputs(src)
 
     if rk_jax_available()
         value, grad = expected(MU)
-        names = inputs(src, "prepare_data")
-        args = (MU, (RAW[Symbol(n)] for n in names)...)
+        args = (MU, (RAW[name] for (_, name) in jax_data_inputs(src))...)
         result = rk_jax_evaluate(src, :kernel, args; grad = true, prepare = true)
         @test result.value ≈ value
         @test result.grad ≈ grad
@@ -107,6 +108,69 @@ end
     else
         @test_skip "RK_JAX_PYTHON not set"
     end
+end
+
+@kernel packed_inputs(x::Float64, a::Float64, b::Float64, c::Float64, d::Float64) = begin
+    packed = a + 10*b + 100*c + 1000*d
+    result = x * packed
+end
+
+@testset "raw JAX inputs retain scoped and generated symbols" begin
+    scoped = Symbol("r.g")
+    left, right = gensym(:column), gensym(:column)
+    data = NamedTuple{(scoped, :r_g, left, right)}((1.0, 2.0, 3.0, 4.0))
+    keys = ["r_g", "r_g_2", "column", "column_2"]
+    reason = JAXEmissionError("provided by the caller")
+    for definitions in (nothing, [left => reason, right => reason])
+        sources = JAXSource[]
+        for (c, d) in ((left, right), (right, left))
+            names = (scoped, :r_g, c, d)
+            spec = ReactiveKernels.rename(packed_inputs, ((:a, :b, :c, :d) .=> names)...)
+            have = (:x, names...)
+            src = jax_source(spec; have, want = :result, data, definitions)
+            push!(sources, src)
+            @test first(src.functions).inputs == [key => Float64 for key in keys]
+            @test src.prepared == Dict(:packed => "packed")
+            mapping = jax_data_inputs(src)
+            @test mapping == (keys .=> collect(names))
+            # A wrapper can extend the module while retaining its function records.
+            extra = JAXFunction("extra", ["x" => Float64], ["y" => Float64])
+            wrapped = JAXSource(src.text, [src.functions; extra], src.prepared)
+            @test jax_data_inputs(wrapped) == mapping
+
+            if rk_jax_available()
+                raw = Dict(key => data[name] for (key, name) in mapping)
+                args = (2.0, (raw[key] for key in inputs(src, "prepare_data"))...)
+                result = rk_jax_evaluate(src, :kernel, args; prepare = true, grad = true)
+                native = prepare(spec; have, want = :result)
+                values = map(name -> data[name], names)
+                @test result.value == native(2.0, values...)
+                @test result.grad == native(1.0, values...)
+            else
+                @test_skip "RK_JAX_PYTHON not set"
+            end
+        end
+        # The same Python and type metadata can require different bindings.
+        @test sources[1].text == sources[2].text
+    end
+end
+
+@kernel scaled_input(x::Float64, scale::Float64) = begin
+    result = x * scale
+end
+
+@testset "raw JAX inputs follow host definitions" begin
+    src = jax_source(scaled_input; want = :result, data = (; scale = 6.0, factor = 3.0),
+                     definitions = [:scale => :(2 * factor)])
+    @test jax_data_inputs(src) == ["factor" => :factor]
+    @test src.prepared == Dict(:scale => "scale")
+    @test jax_data_inputs(JAXSource(src.text, src.functions)) == jax_data_inputs(src)
+
+    empty_prep = jax_source(scaled_input; want = :result, data = ())
+    @test isempty(inputs(empty_prep, "prepare_data"))
+    @test isempty(jax_data_inputs(empty_prep))
+    plain = jax_source(scaled_input; want = :result)
+    @test isempty(jax_data_inputs(plain))
 end
 
 end
