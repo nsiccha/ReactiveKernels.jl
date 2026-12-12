@@ -164,3 +164,176 @@ end
     end
     check(x, ix[:,1:0], w[:,1:1], shifted(3,[1]))
 end
+
+module NestedScans
+using Test, ReactiveKernels, MutatingFunctions, DifferentiationInterface
+import Enzyme
+const RK = ReactiveKernels
+const Ext = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt)
+const backend = AutoEnzyme(mode=Enzyme.Reverse)
+nested(slots) = only(c[] for c in slots if c isa Base.RefValue && c[] isa Ext._NestedPlateCache)
+strict(k, args) = prepare_ad(k, backend, args...; active=:x, type_stability=:error,
+                              type_stability_level=:all)
+function hascall(k, name)
+    calls = Set{GlobalRef}()
+    RK._index_run_visit(k.ast) do ex
+        ex.head === :call && first(ex.args) isa GlobalRef && push!(calls, first(ex.args))
+    end
+    GlobalRef(RK, name) in calls
+end
+function score_rows(rows)
+    total = 0.0
+    for row in rows, t in row
+        total += t
+    end
+    total
+end
+@kernel gather(x, indices, weights) = begin
+    rows = plate(indices, weights) do ix, w
+        u = cumsum(x[ix]; dims=2)
+        p = hcat(ones(size(u,1)), u)
+        p .* w
+    end
+    score = score_rows(rows)
+end
+@kernel shifted(x, indices, weights, tables) = begin
+    scale = x[1]
+    rows = plate(indices, weights, tables) do ix, w, ids
+        u = cumprod(1 .- x[ix]; dims=2)
+        p = hcat(ones(size(u,1)), cumprod(1 .- scale .* u; dims=2))
+        t = p .* w
+        vec(sum(vcat(vec(t), -0.5)[ids]; dims=2)) .+ 0.125
+    end
+    terms = plate(rows) do row
+        sum(abs2, row)
+    end
+    score = sum(terms)
+end
+
+# Compare the same prepared plate loop and buffer history, changing only
+# its cell body. Direct reverse always starts from fresh storage.
+ordered_slot(slot) = slot
+function ordered_slot(slot::Base.RefValue{<:Ext._NestedPlateCache{W}}) where {W}
+    c = slot[]
+    Ref(Ext._NestedPlateCache{W}(RK._ad_na_ordered(c.kernel), similar(c.result, 0)))
+end
+function reference(k, args)
+    slots = map(ordered_slot, deepcopy(k.caches))
+    strict(Ext._nested_plate_kernel(k, slots), args)
+end
+
+function check(k, r, ref, args)
+    original = deepcopy(args)
+    x = first(args)
+    expected = similar(x)
+    value, _ = ad_value_and_gradient!(ref, expected, args...)
+    g = similar(x)
+    v, _ = ad_value_and_gradient!(r, g, args...)
+    @test v == value
+    @test g == expected
+    @test k(args...) ≈ value
+    @test original == args
+    g
+end
+
+function table(m, n)
+    [i < j ? m*n+1 : (j-1)*m+i-j+1 for i in 1:m, j in 1:n]
+end
+
+@testset "plate scan with repeated inputs" begin
+    x = [0.25,-0.25,-0.25,-0.25]
+    ix = [2 1; 1 3; 4 1]
+    a = (x, [ix], [zeros(3,3)])
+    k = prepare_nonallocating(gather, a...; have=(:x, :indices, :weights), want=:score)
+    r = strict(k, a)
+    ref = reference(k, a)
+    owned = nested(last(r.external_values).data)
+    @test hascall(owned.kernel, :_fill_scan_columns!)
+    for (large, residual) in ((1e16, 1.0), (1e308, 1e308))
+        w = hcat(zeros(3,2), [-large,residual,large])
+        @test check(k, r, ref, (x,[ix],[w])) == [residual,-large,residual,large]
+    end
+    # The scan output expands along the rows of the following broadcast.
+    w = [0.0 0.0 -1e16; 0.0 0.0 1.0; 0.0 0.0 1e16]
+    check(k, r, ref, (x,[[1 2]],[w]))
+    check(k, r, ref, (x,[ix],[w]))
+end
+
+@testset "plate scan, shifted sums and runtime shape changes" begin
+    x = [0.2,0.3,0.4,0.5]
+    ix = [2 3; 3 2; 4 2]
+    w = reshape(sin.(1:9),3,3)
+    ids = table(3,3)
+    a = (x, [ix], [w], [ids])
+    have = (:x, :indices, :weights, :tables)
+    k = prepare_nonallocating(shifted, a...; have, want=:score)
+    r = strict(k, a)
+    ref = reference(k, a)
+    owned = nested(last(r.external_values).data)
+    @test hascall(owned.kernel, :_fill_scan_columns!)
+    @test hascall(owned.kernel, :_sum_shifted_columns!)
+    ordered = nested(last(ref.external_values).data)
+    @test !hascall(ordered.kernel, :_fill_scan_columns!)
+    @test !hascall(ordered.kernel, :_sum_shifted_columns!)
+    check(k, r, ref, a)
+    check(k, r, ref, a)
+    # Both the concatenation and gather are still available to the fallback.
+    # Their contents stay untouched on the guarded path.
+    buffers = only(owned.tables).caches
+    cat = findfirst(op -> op isa RK._ConcatenateStep, owned.kernel.callables)
+    take = findfirst(op -> op isa RK._GatherStep, owned.kernel.callables)
+    h, g = buffers[cat][], buffers[take][]
+    fill!(h, NaN)
+    fill!(g, NaN)
+    check(k, r, ref, (x .+ 0.25, [reverse(ix)], [w[1:1,:]], [ids]))
+    @test only(owned.tables).caches[cat][] === h
+    @test only(owned.tables).caches[take][] === g
+    @test all(isnan, h) && all(isnan, g)
+    changed = copy(ids)
+    changed[2,2] = 2
+    check(k, r, ref, (x,[ix],[w],[changed]))
+    @test all(isnan, h) && all(isfinite, g)
+    check(k, r, ref, (x,[ix],[w],[fill(2,3,3)]))
+    check(k, r, ref, a)
+    bad = copy(ids)
+    bad[2,2] = -1
+    f, caches, constants, ops, _, _ = RK._ad_na_program(k, 1, a)
+    driver = RK._ad_na_cache_driver(k.cache_apply)
+    f(constants, ops, caches, driver, a...)
+    @test_throws BoundsError f(constants, ops, caches, driver, x, [ix], [w], [bad])
+    b = (x, [ix, ix[:,1:1], ix, ix[1:0,:]], [w, w[:,1:2], -w, w[1:0,:]],
+         [ids, table(3,2), ids, table(0,3)])
+    check(k, r, ref, b)
+    check(k, r, ref, b)
+    @test owned.tables[1] === owned.tables[3]
+    @test owned.tables[1] !== owned.tables[2]
+    primal = nested(k.caches)
+    @test all(!(slot isa Base.RefValue) || slot !== primal.kernel.caches[i]
+              for (i,slot) in pairs(owned.kernel.caches))
+    @test all(owned.result[i] !== primal.result[i] for i in eachindex(b[2]))
+    snapshots = deepcopy(owned.result)
+    k(x .+ 0.5, Base.tail(b)...)
+    @test isequal(snapshots, owned.result)
+    check(k, r, ref, b)
+    check(k, r, ref, (x,[ix[:,1:0]],[w[:,1:1]],[table(3,1)]))
+    check(k, r, ref, (x,[ix[1:1,:]],[w[1:1,:]],[table(1,3)]))
+    check(k, r, ref, (x,Matrix{Int}[],Matrix{Float64}[],Matrix{Int}[]))
+    check(k, r, ref, a)
+
+    # Rebinding the same template must reuse the program but own its buffers.
+    function bound_cell(args)
+        input, indices, weights, tables = args
+        bound = (; indices, weights, tables)
+        # Select the array output so partial evaluation keeps the plate.
+        prepared = prepare(shifted; have, want=:rows, bound)
+        kernel = prepare_nonallocating(prepared, input)
+        _, slots, _, _, _, _ = RK._ad_na_program(kernel, 1, (input,))
+        nested(slots)
+    end
+    small, ragged = bound_cell(a), bound_cell(b)
+    @test hascall(ragged.kernel, :_fill_scan_columns!)
+    @test hascall(ragged.kernel, :_sum_shifted_columns!)
+    @test typeof(small.kernel.f) === typeof(ragged.kernel.f)
+    @test small.result !== ragged.result
+end
+end

@@ -367,13 +367,16 @@ end
 end
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
+ReactiveKernels._ad_na_swept_cell(slot::Base.RefValue{<:_NestedPlateCache}) =
+    slot[].kernel.f isa ReactiveKernels._SweptBody
+
 # The differentiated program's copy of a nested plate's slot: its own cell
 # arrays and an AD copy of the cell kernel (`ReactiveKernels._ad_na_owned_kernel`),
 # never the primal kernel's, which a primal call between gradients overwrites.
-function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}) where {W}
+function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}, inactive = ()) where {W}
     primal = cache.result
     result = similar(primal)
-    kernel = ReactiveKernels._ad_na_owned_kernel(cache.kernel)
+    kernel = ReactiveKernels._ad_na_owned_kernel(cache.kernel, inactive)
     # The ordered cell fills intermediate buffers the sweep never needed.
     # Let the first call group cells by those shapes as well.
     cache.kernel.f isa ReactiveKernels._SweptBody &&

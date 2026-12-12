@@ -745,6 +745,16 @@ end
 _ad_na_cache_array_type(slot) = nothing
 _ad_na_empty_array(::Type{A}) where {A<:Array} = A(undef, ntuple(_ -> 0, ndims(A)))
 
+# Cache decisions shared by bindings of the same differentiated program.
+# Cell ports are positional, including captured operands. Record which
+# cannot depend on the active inputs at the plate call, before rebinding.
+struct _ADNASlots
+    elided::Set{Int}
+    inactive::Dict{Int,BitSet}
+end
+_ADNASlots() = _ADNASlots(Set{Int}(), Dict{Int,BitSet}())
+_ad_na_swept_cell(slot) = false
+
 # Taint-walk one program node, rewriting cache steps whose arguments are all
 # free of the active input into plain operation calls. Steps free of every
 # HAVE input (bound-data-only) are folded instead: their seeded value is
@@ -758,15 +768,15 @@ _ad_na_empty_array(::Type{A}) where {A<:Array} = A(undef, ntuple(_ -> 0, ndims(A
 # proven HAVE-free steps fold, and zero-argument steps (already constant loads)
 # keep their plain call.
 function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
-                     constants::Tuple, ops::Tuple, caches::Tuple, elided::Set{Int},
+                     constants::Tuple, ops::Tuple, caches::Tuple, slots::_ADNASlots,
                      fold_values::Vector{Any})
     if Meta.isexpr(node, :call) && first(node.args) == GlobalRef(@__MODULE__, :_array_header!)
         # Differentiate Base's reshape of the active parent. A header left
         # over from a primal evaluation has no independent adjoint.
         step = _table_slot(node.args[2], _CACHES_ARG)
-        push!(elided, step)
+        push!(slots.elided, step)
         return _ad_na_walk(_plain_call(step, node.args[5:end]...), tainted,
-            have_free, constants, ops, caches, elided, fold_values)
+            have_free, constants, ops, caches, slots, fold_values)
     end
     step = _nonalloc_step_index(node, length(ops))
     if step !== nothing
@@ -774,11 +784,14 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
         rewritten = Any[]
         step_tainted = false
         step_free = true
-        for arg in callargs
+        inactive = ops[step] isa _AuthoredPlateOp && _ad_na_swept_cell(caches[step]) ?
+            BitSet() : nothing
+        for (i, arg) in pairs(callargs)
             new_arg, arg_tainted, arg_free =
-                _ad_na_walk(arg, tainted, have_free, constants, ops, caches, elided,
+                _ad_na_walk(arg, tainted, have_free, constants, ops, caches, slots,
                             fold_values)
             push!(rewritten, new_arg)
+            inactive !== nothing && !arg_tainted && push!(inactive, i)
             step_tainted = step_tainted || arg_tainted
             step_free = step_free && arg_free
         end
@@ -787,22 +800,26 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
             # An unseeded step without a concrete active array destination
             # keeps its ordinary call. In particular, never fold an untaken
             # bound-only step to a value it has not computed.
-            push!(elided, step)
+            push!(slots.elided, step)
             return Expr(:call, Expr(:ref, _CALLABLES_ARG, step), rewritten...),
                 step_tainted, !step_tainted && step_free
         end
         if !step_tainted && caches[step] isa Base.RefValue
             if step_free && !isempty(callargs)
                 # The step's seeded value, appended to the constants table.
-                push!(elided, step)
+                push!(slots.elided, step)
                 push!(fold_values,
                       _ADFoldedStep(step, _ad_na_seed_value(caches[step], step, ops[step])))
                 slot = length(constants) + length(fold_values)
                 return Expr(:ref, _CONSTANTS_ARG, slot), false, true
             end
-            push!(elided, step)
+            push!(slots.elided, step)
             return Expr(:call, Expr(:ref, _CALLABLES_ARG, step), rewritten...),
                 false, step_free
+        end
+        if inactive !== nothing
+            slots.inactive[step] = haskey(slots.inactive, step) ?
+                intersect(slots.inactive[step], inactive) : inactive
         end
         # An array-valued plate's slot holds its cell kernel and their arrays
         # (the MutatingFunctions extension's nested plate cache), not one
@@ -867,7 +884,7 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
             node.args[1] isa Symbol
         new_rhs, rhs_tainted, rhs_free =
             _ad_na_walk(node.args[2], tainted, have_free, constants, ops, caches,
-                        elided, fold_values)
+                        slots, fold_values)
         if rhs_tainted
             push!(tainted, node.args[1])
         else
@@ -882,16 +899,16 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
     end
     Meta.isexpr(node, :for, 2) &&
         return _ad_na_walk_loop(node, tainted, have_free, constants, ops, caches,
-                                elided, fold_values)
+                                slots, fold_values)
     (Meta.isexpr(node, :if) || Meta.isexpr(node, :elseif)) && length(node.args) >= 2 &&
         return _ad_na_walk_branch(node, tainted, have_free, constants, ops, caches,
-                                  elided, fold_values)
+                                  slots, fold_values)
     node_tainted = false
     node_free = true
     new_args = Any[]
     for arg in node.args
         new_arg, arg_tainted, arg_free =
-            _ad_na_walk(arg, tainted, have_free, constants, ops, caches, elided,
+            _ad_na_walk(arg, tainted, have_free, constants, ops, caches, slots,
                         fold_values)
         push!(new_args, new_arg)
         node_tainted = node_tainted || arg_tainted
@@ -914,10 +931,10 @@ end
 # leave it free: as for the branch's one operation over all its inputs.
 function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
                             constants::Tuple, ops::Tuple, caches::Tuple,
-                            elided::Set{Int}, fold_values::Vector{Any})
+                            slots::_ADNASlots, fold_values::Vector{Any})
     condition, condition_tainted, condition_free =
         _ad_na_walk(node.args[1], tainted, have_free, constants, ops, caches,
-                    elided, fold_values)
+                    slots, fold_values)
     assigned = Set{Symbol}()
     foreach(arm -> _ad_na_assigned!(assigned, arm), node.args[2:end])
     states = Tuple{Set{Symbol},Set{Symbol}}[]
@@ -927,7 +944,7 @@ function _ad_na_walk_branch(node::Expr, tainted::Set{Symbol}, have_free::Set{Sym
         arm_tainted, arm_free = copy(tainted), copy(have_free)
         new_arm, arm_value_tainted, arm_value_free =
             _ad_na_walk(arm, arm_tainted, arm_free, constants, ops, caches,
-                        elided, fold_values)
+                        slots, fold_values)
         push!(new_args, new_arm)
         push!(states, (arm_tainted, arm_free))
         node_tainted = node_tainted || arm_value_tainted
@@ -977,7 +994,7 @@ end
 # A loop variable is tainted or free as the collection it iterates is.
 function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbol},
                           constants::Tuple, ops::Tuple, caches::Tuple,
-                          elided::Set{Int}, fold_values::Vector{Any})
+                          slots::_ADNASlots, fold_values::Vector{Any})
     spec, body = node.args
     assigned = _assigned_names!(Set{Symbol}(), node, _REBINDING_HEADS)
     t_in, f_in = copy(tainted), copy(have_free)
@@ -986,7 +1003,7 @@ function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbo
         Meta.isexpr(x, :block) && return Expr(:block, map(walk_iteration, x.args)...)
         Meta.isexpr(x, :(=), 2) || return x
         collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
-            tainted, have_free, constants, ops, caches, elided, fold_values)
+            tainted, have_free, constants, ops, caches, slots, fold_values)
         for name in _lhs_names!(Set{Symbol}(), x.args[1])
             collection_tainted ? push!(t_in, name) : delete!(t_in, name)
             collection_free ? push!(f_in, name) : delete!(f_in, name)
@@ -996,7 +1013,7 @@ function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbo
     new_spec = walk_iteration(spec)
     while true
         t, f = copy(t_in), copy(f_in)
-        _ad_na_walk(body, t, f, constants, ops, caches, copy(elided), copy(fold_values))
+        _ad_na_walk(body, t, f, constants, ops, caches, _ADNASlots(), copy(fold_values))
         t_next = union(t_in, intersect(t, assigned))
         f_next = setdiff(f_in, setdiff(assigned, f))
         t_next == t_in && f_next == f_in && break
@@ -1004,7 +1021,7 @@ function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbo
     end
     loop_free = setdiff(f_in, assigned)
     new_body, _, _ = _ad_na_walk(body, copy(t_in), loop_free, constants, ops, caches,
-                                 elided, fold_values)
+                                 slots, fold_values)
     copy!(tainted, t_in)
     copy!(have_free, f_in)
     Expr(:for, new_spec, new_body), false, false
@@ -1059,16 +1076,28 @@ end
 # of its parent's shadow, so an adjoint written through it never reached the
 # active input and the gradient read zero (snag nonallocating-pr-c4018422).
 function _ad_na_owned_kernel(
-        kernel::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where {F,K,O,C,A,IN,OUT,S}
+        kernel::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}, inactive = ()) where {F,K,O,C,A,IN,OUT,S}
+    swept = kernel.f isa _SweptBody ? kernel.ast : nothing
     kernel = _ad_na_ordered(kernel)
     headers = _ad_na_header_slots!(Set{Int}(), getfield(kernel, :ast))
     primal = getfield(kernel, :caches)
     caches = ntuple(i -> i in headers ? nothing : _ad_na_owned_slot(primal[i]),
                     length(primal))
-    NonAllocatingKernel{S}(getfield(kernel, :f), getfield(kernel, :constants),
+    ast, f = kernel.ast, kernel.f
+    if swept !== nothing
+        # Unlike the outer program, cells learn their buffer sizes in the
+        # plate loop. Keep the write-back driver for the ordered fallback.
+        ports = _ad_na_ports(ast)
+        stmts = copy(ast.args[2].args)
+        _ad_ordered_columns!(stmts, swept.args[2].args, kernel.callables,
+                             Set{Symbol}(ports[i] for i in inactive), ports)
+        ast = Expr(:function, ast.args[1], Expr(:block, stmts...))
+        f = compile(_nonallocating_body(ast))
+    end
+    NonAllocatingKernel{S}(f, getfield(kernel, :constants),
         getfield(kernel, :callables), caches, getfield(kernel, :cache_apply),
         getfield(kernel, :inputs), getfield(kernel, :outputs), getfield(kernel, :plan),
-        getfield(kernel, :ast))
+        ast)
 end
 
 # The cache slots a program's reshape headers keep, including those inside
@@ -1175,9 +1204,16 @@ struct _ADScanBuffers{T}
     point::Matrix{T}
 end
 
-function _ad_na_caches(kernel, elided, expanded)
+Base.@nospecializeinfer function _ad_na_cell_cache(@nospecialize(slot), inactive)
+    Ref(_ad_na_owned_seed(slot[], inactive))
+end
+
+function _ad_na_caches(kernel, slots, expanded)
     ntuple(length(kernel.caches)) do i
-        i in elided && return nothing
+        i in slots.elided && return nothing
+        if haskey(slots.inactive, i)
+            return _ad_na_cell_cache(kernel.caches[i], slots.inactive[i])
+        end
         slot = _ad_na_concretize_cache(kernel.caches[i], i, kernel.callables[i])
         if i in expanded
             a = slot[]
@@ -1189,6 +1225,10 @@ function _ad_na_caches(kernel, elided, expanded)
 end
 
 include("ad_column_scans.jl")
+
+_ad_na_ports(ast) = map(ast.args[1].args[5:end]) do arg
+    arg isa Expr && arg.head === :(::) ? arg.args[1] : arg
+end
 
 # Build the differentiated program for a `NonAllocatingKernel`: seed the
 # primal caches with the preparation exemplars, elide the cache steps that
@@ -1232,9 +1272,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         ast.args[1].args[4] === _CACHE_APPLY_ARG || throw(ArgumentError(
             "AD preparation over a non-allocating kernel requires the " *
             "unbound step-program form; the kernel AST has an unexpected shape"))
-    have_syms = map(ast.args[1].args[5:end]) do arg
-        arg isa Expr && arg.head === :(::) ? arg.args[1] : arg
-    end
+    have_syms = _ad_na_ports(ast)
     length(have_syms) == length(inputs(kernel)) &&
         all(sym -> sym isa Symbol, have_syms) &&
         all(index -> 1 <= index <= length(have_syms),
@@ -1246,7 +1284,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     tainted = Set{Symbol}(
         have_syms[index] for index in _ad_selector_indices(active_selector))
     have_free = Set{Symbol}()
-    elided = Set{Int}()
+    cache_plan = _ADNASlots()
     fold_values = Any[]
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
     length(ops) == length(caches) || throw(ArgumentError(
@@ -1256,10 +1294,10 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     new_stmts = Any[]
     for stmt in ast.args[2].args
         new_stmt, _, _ = _ad_na_walk(stmt, tainted, have_free, constants, ops, caches,
-                                     elided, fold_values)
+                                     cache_plan, fold_values)
         push!(new_stmts, new_stmt)
     end
-    ad_caches = _ad_na_caches(kernel, elided, expanded)
+    ad_caches = _ad_na_caches(kernel, cache_plan, expanded)
     if swept !== nothing && !plate_reverse
         inactive = setdiff(Set(have_syms), have_syms[collect(_ad_selector_indices(active_selector))])
         _ad_ordered_columns!(new_stmts, swept.args[2].args, ops, inactive)
@@ -1292,7 +1330,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     program = programs === nothing ? nothing :
         _ad_na_program_store!(programs,
             (active_selector, _ad_na_seed_signature(caches)),
-            _ADNAProgram(f, new_stmts, elided, folded, _ExternalizedBodies()))
+            _ADNAProgram(f, new_stmts, cache_plan, folded, _ExternalizedBodies()))
     f, ad_caches, ad_constants, ops, new_stmts, program
 end
 
@@ -1308,7 +1346,7 @@ end
 struct _ADNAProgram
     f::Any
     stmts::Vector{Any}
-    elided::Set{Int}
+    cache_plan::_ADNASlots
     folded::Vector{Int}
     externalized::_ExternalizedBodies
 end
@@ -1360,7 +1398,7 @@ end
 # constants, its own copies of the seeded caches and its own folded values.
 function _ad_na_rebound(kernel::NonAllocatingKernel, program::_ADNAProgram, expanded)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
-    ad_caches = _ad_na_caches(kernel, program.elided, expanded)
+    ad_caches = _ad_na_caches(kernel, program.cache_plan, expanded)
     fold_values = Any[_ad_na_seed_value(caches[step], step, ops[step])
                       for step in program.folded]
     ad_constants = isempty(fold_values) ? constants : (constants..., fold_values...)
