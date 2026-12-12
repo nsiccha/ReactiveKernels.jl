@@ -1698,6 +1698,51 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.Broadcast.broadcast_
     _PyVal(name * "(" * _jax_args(args) * ")", T, true)
 end
 
+# `sum` of a vector of arrays on the host, such as a plate's cells: Julia's
+# `+` of its entries in order, which need one shape. NumPy would broadcast
+# a length-1 axis instead. A fresh total, so no entry is written.
+const _HOST_SUM_ARRAYS = """
+def _rk_sum_arrays(entries):
+    if len(entries) == 0:
+        raise ValueError("ArgumentError: reducing over an empty collection is not allowed")
+    total = np.array(entries[0], copy=True)
+    for entry in entries[1:]:
+        entry = np.asarray(entry)
+        if entry.shape != total.shape:
+            raise ValueError("DimensionMismatch: dimensions must match")
+        total = total + entry
+    return total
+"""
+function _host_sum_arrays(ctx::_JaxContext, x::_PyVal)
+    E = eltype(x.T)
+    E isa Type && E <: AbstractArray && eltype(E) <: _JaxBranchReal && eltype(E) !== Bool ||
+        _jax_error("`sum` of a `", x.T, "` has no host translation", _jax_where(ctx))
+    name = _jax_helper!(ctx, "_rk_sum_arrays", _HOST_SUM_ARRAYS)
+    _PyVal(name * "(" * x.code * ")", Array{eltype(E),ndims(E)}, true)
+end
+
+# Specialize only mixed tuple reads at the mapped position. Keep the
+# position itself dynamic for conditions and other uses in the cell.
+mutable struct _HostPlateIndex
+    field::Int
+    arity::Int
+end
+
+function _host_tuple_element(ctx, x, i, fields)
+    n = length(fields)
+    _host_check(ctx, _PyVal("(1 <= " * i.code * " <= " * string(n) * ")", Bool),
+                repr("BoundsError: tuple index out of bounds"))
+    if allequal(fields)
+        code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
+        return _PyVal(_py_atom(code) * "[" * _jax_minus_one(i) * "]", first(fields), x.static)
+    end
+    index = i.origin::_HostPlateIndex
+    index.arity = max(index.arity, n)
+    # A shorter tuple raises above if the read is reached. The expression
+    # after that check still needs a field type for translation.
+    _jax_tuple_element(ctx, x, _jax_literal(min(index.field, n)))
+end
+
 # --- plates and scans -------------------------------------------------------------------
 
 # A plate over vectors: the cell as a function, called on each element.
@@ -1713,7 +1758,12 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
                                " has no host translation yet", _jax_where(ctx))
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
-    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed)
+    at = findfirst(mapped)
+    origins = Any[nothing for _ in inputs]
+    if count(mapped) == 1 && cell_types[at] === Int
+        origins[at] = _HostPlateIndex(1, 0)
+    end
+    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
     E = _jax_typeof(only(wants))
     targets = String[]
     args = String[]
@@ -1725,6 +1775,25 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
         else
             push!(args, v.code)
         end
+    end
+    # Only tuple arities determine how many versions of the cell exist.
+    # An out-of-range position uses the first version with its actual input:
+    # Julia raises only if control flow reaches the offending tuple read.
+    if origins[at] !== nothing && origins[at].arity > 0
+        cells = String[cell]
+        while length(cells) < origins[at].arity
+            origins[at] = _HostPlateIndex(length(cells) + 1, origins[at].arity)
+            next_cell, results, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
+            F = _jax_typeof(only(results))
+            F == E ||
+                _jax_error("a plate over a tuple's positions whose cells give `", E, "` and `", F,
+                           "` has no host translation", _jax_where(ctx))
+            push!(cells, next_cell)
+        end
+        table = _jax_fresh(ctx, :position_cells)
+        _jax_emit!(ctx, table * " = (" * join(cells, ", ") * ",)")
+        j = only(targets)
+        cell = table * "[" * j * " - 1 if 1 <= " * j * " <= " * string(length(cells)) * " else 0]"
     end
     sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"

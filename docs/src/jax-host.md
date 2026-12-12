@@ -33,7 +33,13 @@ give the permutation its own data-only definition.
 
 `collect(zip(a, b))` is a vector of tuples whose fields keep their types: an integer label beside a float stays an integer. Tuples are dictionary keys, also in a generator (`Dict(key => i for (i, key) in enumerate(keys))`) and a broadcast lookup (`getindex.(Ref(lookup), keys)`); a `Set` takes a generator too. `all(predicate, values)` and `any(predicate, values)` call a `Bool` predicate in order and stop at the first element that decides the result. `==` and `!=` of two numerical arrays compare their shapes and values, integers exactly.
 
-Host preparation preserves data-only Julia (RK 0.1.278). Typed comprehensions convert each element as `convert` does, so `Int[findfirst(==(k), levels) for k in keys]` raises when a key is absent; nested generators keep Julia's clause order. `push!` and `append!` grow any local vector, which becomes a fresh Python list, so an input is never written. `sizehint!`, `view`, `@view` and `@views` read as Julia's. An index that is `findfirst`'s result raises `ArgumentError: invalid index: nothing of type Nothing` when it is `nothing`. `issorted` and a scalar `isless` follow the `isless` order of `sort`. A `Set` holds `isequal` keys and is never iterated (Julia's hash order). `(; a, b) = nt` binds fields by name; anonymous functions and `do` blocks (capturing outer values or shadowing outer names, with body locals) translate where host code, `@kernel`s or helpers call them (e.g. `filter!`, `@kernel` and `@traceable` helpers), lifting captures into helper parameters and refusing destructuring, `return`, default/keyword/vararg parameters, outer writes, or returning/storing a lambda.
+In `plate(js) do j; lookup(groups[j], levels[j]); end`, integer positions
+can select different tuple field types, such as integer and string vectors.
+Each field has a fixed cell with the same result type. The runtime `js`
+sets order and repetitions. Out-of-range reads raise a bounds error only when reached.
+`sum` adds array results of equal shape.
+
+Typed comprehensions convert each element as `convert` does, so `Int[findfirst(==(k), levels) for k in keys]` raises when a key is absent; nested generators keep Julia's clause order. `push!` and `append!` grow any local vector, which becomes a fresh Python list, so an input is never written. `sizehint!`, `view`, `@view` and `@views` read as Julia's. An index that is `findfirst`'s result raises `ArgumentError: invalid index: nothing of type Nothing` when it is `nothing`. `issorted` and a scalar `isless` follow the `isless` order of `sort`. A `Set` holds `isequal` keys and is never iterated (Julia's hash order). `(; a, b) = nt` binds fields by name; anonymous functions and `do` blocks (capturing outer values or shadowing outer names, with body locals) translate where host code, `@kernel`s or helpers call them (e.g. `filter!`, `@kernel` and `@traceable` helpers), lifting captures into helper parameters and refusing destructuring, `return`, default/keyword/vararg parameters, outer writes, or returning/storing a lambda.
 
 `repeat(A, counts...)` tiles `A` `counts[d]` times along axis `d` (as `repeat(A; outer = counts)`), and `repeat(A; inner, outer)` first repeats each entry `inner[d]` times; counts may be integers or tuples, and counts past `A`'s rank add trailing axes (`repeat(v, 1, k)` gives a `k`-column matrix). JAX functions need static counts; data-only counts run in `prepare_data` (e.g. `repeat([intercept_scale, slope_scale], 1, k)` serves every category count with one module). Negative counts or short `inner` lists raise `ArgumentError`; traced counts or padded values raise `JAXEmissionError`.
 
@@ -62,7 +68,11 @@ execution and requires its logical length to fill its storage under JIT.
 
 ## Local helpers
 
-A local named helper with plain positional arguments (`add!(i, value) = push!(out, i * value)`) reads the locals of the code that defines it and writes their collections. It reads their values at each call, so a local reassigned before the call is read as reassigned. A helper that rebinds a captured local, has typed arguments or several methods, or is passed to a recorded helper while it captures locals, raises `JAXEmissionError`. Helpers that write their arguments in place are described in [JAX helpers and submodels](jax-helpers.md).
+A local helper like `add!(i, value) = push!(out, i * value)` reads captures
+at each call and can mutate their collections. Rebinding captures, typed
+arguments, multiple methods and passing a capturing helper to a recorded
+helper raise `JAXEmissionError`. See [JAX helpers](jax-helpers.md) for
+in-place writes to arguments.
 
 ## Ragged row sums
 

@@ -44,12 +44,19 @@ function _jax_dense_constructor(f, types)
     which(f, Tuple{types...}).module === Base
 end
 
-function _jax_record_private_array!(ctx, name, constructor, f, values)
+function _jax_record_private_array!(ctx, name, constructor, f, values, padded)
     frame = _jax_frame()
     frame !== nothing && frame.function_body &&
         frame.lets == 0 && !(name in frame.names) && !haskey(ctx.locals, name) || return
     types = _jax_argument_type.(values)
     all(t -> t isa Type && isconcretetype(t), types) || return
+    # The array type called with undef also allocates fresh storage. Limit
+    # this proof to rows, leaving the full-lifetime copy proof unchanged.
+    if padded == 1 && f isa Type && f <: Array && length(types) in (2, 3) &&
+       first(types) === UndefInitializer && all(==(Int), types[2:end])
+        frame.fresh_arrays[name] = constructor
+        return
+    end
     if !_jax_dense_constructor(f, types)
         f isa Function && Base.issingletontype(typeof(f)) || return
         infos = try
@@ -501,5 +508,177 @@ function _jax_prefix_store(ctx, var, body, hi)
     _jax_emit!(ctx, result * " = " * dest.code)
     ctx.scope.indent -= 1
     ctx.locals[name] = _PyVal(result, dest.T)
+    _PyVal("None", Nothing, true)
+end
+
+# A padded step can run independently if it only writes its own row of
+# each fresh output and carries nothing else. Pass the allocated rows into
+# the step: a partially written row keeps its original entries, even if a
+# constructor argument has since changed. No scatter or repeated allocation.
+const _JAX_MAPPED_ROWS = """
+def _rk_mapped_rows(position, arrays, steps, reach):
+    if steps == 0:
+        return arrays
+    def run(step, rows):
+        return jax.lax.cond(step <= reach, lambda r: position(step, r), lambda r: r, rows)
+    return jax.vmap(run)(jnp.arange(steps), arrays)
+"""
+
+# Require a top-level loop over exactly the first axis allocated. Compare
+# emitted lengths (SSA names), including a local bound to length(x) before
+# eachindex(x). A rebinding invalidates that equivalence.
+function _jax_row_arrays(ctx::_JaxContext, var, body, hi)
+    var isa Symbol || return nothing
+    frame = _jax_frame()
+    frame !== nothing && frame.function_body && ctx.scope === frame.scope || return nothing
+    statements = _jax_map_statements(frame.source)
+    at = findfirst(st -> Meta.isexpr(st, :for, 2) && st.args[2] === body, statements)
+    at === nothing && return nothing
+    binding = statements[at].args[1]
+    Meta.isexpr(binding, :(=), 2) && binding.args[1] === var || return nothing
+    range = binding.args[2]
+    each = Meta.isexpr(range, :call, 2) && range.args[1] === :eachindex &&
+           _jax_call_callee(ctx, :eachindex) === eachindex && range.args[2] isa Symbol && haskey(ctx.locals, range.args[2]) &&
+           _jax_rank(ctx.locals[range.args[2]].T) == 1
+    each || (Meta.isexpr(range, :call, 3) && range.args[1] === :(:) &&
+             range.args[2] === 1) || return nothing
+    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    var in assigned && return nothing
+    arrays = sort!([n for n in assigned if haskey(ctx.locals, n)])
+    isempty(arrays) && return nothing
+    for n in arrays
+        v = ctx.locals[n]
+        v.T isa Type && v.T <: Union{Vector{Float64},Matrix{Float64}} &&
+            v.padded == 1 && _jax_unescaped_array(ctx, n, body) || return nothing
+        if v.extent != hi.code
+            each && _jax_bound_length(ctx, statements[1:at-1], v.extent, range.args[2]) ||
+                return nothing
+        end
+    end
+    ranks = Dict(n => ndims(ctx.locals[n].T) for n in arrays)
+    _jax_row_writes(body, var, ranks) ? arrays : nothing
+end
+
+function _jax_bound_length(ctx, before, extent, source)
+    _jax_call_callee(ctx, :length) === length || return false
+    for (k, st) in enumerate(before)
+        _jax_map_assignment(st) || continue
+        name, rhs = st.args
+        name isa Symbol && haskey(ctx.locals, name) && ctx.locals[name].code == extent || continue
+        rhs == Expr(:call, :length, source) || continue
+        changed = _jax_assigned_names!(Set{Symbol}(), Expr(:block, before[k+1:end]...))
+        return !(source in changed || name in changed)
+    end
+    false
+end
+
+# Whether `ex` writes the arrays only at row `var` (`A[var] = v`,
+# `A[var, c] = v`), mentions them nowhere else, never rebinds `var` and
+# leaves the loop only at its end.
+function _jax_row_writes(ex, var::Symbol, ranks::Dict{Symbol,Int})
+    ex isa Symbol && return !haskey(ranks, ex)
+    ex isa Expr || return true
+    ex.head in (:quote, :inert) && return true
+    ex.head in (:break, :continue, :return, :let, :function, :->, :global, :symbolicgoto, :symboliclabel) && return false
+    if ex.head === :macrocall
+        name = ex.args[1]
+        name isa GlobalRef && (name = name.name)
+        return name in _JAX_TRANSPARENT_MACROS && _jax_row_writes(ex.args[end], var, ranks)
+    end
+    if _jax_map_assignment(ex)
+        lhs, rhs = ex.args
+        if Meta.isexpr(lhs, :ref) && haskey(ranks, first(lhs.args))
+            indices = lhs.args[2:end]
+            length(indices) == ranks[first(lhs.args)] && indices[1] === var || return false
+            # The rewrite changes only the target. Neither a subscript
+            # nor the value may read or write any of these arrays.
+            return all(keys(ranks)) do n
+                !_kernel_mentions(rhs, n) && !any(i -> _kernel_mentions(i, n), indices[2:end])
+            end
+        end
+        lhs === var && return false
+    end
+    all(a -> _jax_row_writes(a, var, ranks), ex.args)
+end
+
+# `ex` with each array write `A[var, rest...] = v` writing its row buffer
+# `rows[A]` instead (`row[rest...] = v`, or `row = v` for a vector).
+function _jax_row_rewrite(ex, rows::Dict{Symbol,Symbol})
+    ex isa Expr || return ex
+    ex.head in (:quote, :inert) && return ex
+    if _jax_map_assignment(ex) && Meta.isexpr(ex.args[1], :ref) && haskey(rows, ex.args[1].args[1])
+        row = rows[ex.args[1].args[1]]
+        rest = ex.args[1].args[3:end]
+        return Expr(:(=), isempty(rest) ? row : Expr(:ref, row, rest...), ex.args[2])
+    end
+    Expr(ex.head, map(a -> _jax_row_rewrite(a, rows), ex.args)...)
+end
+
+function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
+                          steps::AbstractString)
+    ctx.host === nothing || return nothing
+    lo.code == "1" || return nothing
+    arrays = _jax_row_arrays(ctx, var, body, hi)
+    arrays === nothing && return nothing
+    rows = Dict(A => gensym(:row) for A in arrays)
+    initial = [ctx.locals[A] for A in arrays]
+    statements = _jax_map_statements(_jax_row_rewrite(body, rows))
+    outer = ctx.scope
+    emitted = length(outer.lines)
+    effects_mark = _jax_effects_mark()
+    saved = copy(ctx.locals)
+    unbound = copy(ctx.unbound)
+    reach = _jax_bind!(ctx, :reach, _PyVal(_py_infix("-", [hi.code, lo.code]), Int))
+    fname = _jax_fresh(ctx, :position)
+    step = _jax_fresh(ctx, :step)
+    inner = _JaxScope(outer)
+    inner.indent = outer.indent + 1
+    buffers = _jax_fresh(ctx, :rows)
+    push!(inner.used, step, buffers)
+    ctx.scope = inner
+    returned = try
+        for (k, A) in enumerate(arrays)
+            T = ndims(initial[k].T) == 1 ? Float64 : Vector{Float64}
+            ctx.locals[rows[A]] = _PyVal(buffers * "[" * string(k - 1) * "]", T)
+        end
+        kept = _jax_fresh(ctx, :kept)
+        _jax_emit!(ctx, kept * " = " * _py_infix("<=", [step, reach.code]))
+        index = _jax_fresh(ctx, _jax_loop_hint(var))
+        _jax_emit!(ctx, index * " = jnp.minimum(" * _py_infix("+", [lo.code, step]) * ", " *
+                        hi.code * ")")
+        _jax_with_guard(inner, kept) do
+            _jax_with_data_reach() do
+                _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+                _jax_statements(ctx, statements; value = false)
+            end
+        end
+        [ndims(v.T) == 1 ? _jax_stored(ctx, eltype(v.T), ctx.locals[rows[A]]).code :
+                           ctx.locals[rows[A]].code for (A, v) in zip(arrays, initial)]
+    catch e
+        # A body the row buffers do not translate keeps the sequential loop.
+        e isa JAXEmissionError || rethrow()
+        nothing
+    finally
+        ctx.scope = outer
+        empty!(ctx.locals); merge!(ctx.locals, saved)
+        ctx.unbound = unbound
+    end
+    if returned === nothing
+        resize!(outer.lines, emitted)
+        _jax_restore_effects!(effects_mark)
+        return nothing
+    end
+    push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * step * ", " * buffers * "):")
+    append!(outer.lines, inner.lines)
+    push!(outer.lines, "    "^inner.indent * "return (" * join(returned, ", ") *
+                       (length(returned) == 1 ? ",)" : ")"))
+    helper = _jax_helper!(ctx, "_rk_mapped_rows", _JAX_MAPPED_ROWS)
+    result = _jax_fresh(ctx, :mapped_rows)
+    _jax_emit!(ctx, result * " = " * helper * "(" * fname * ", (" *
+                    join((v.code for v in initial), ", ") * (length(initial) == 1 ? ",), " : "), ") *
+                    steps * ", " * reach.code * ")")
+    for (k, (A, v)) in enumerate(zip(arrays, initial))
+        ctx.locals[A] = _jax_loop_carried(ctx, result, k, v)
+    end
     _PyVal("None", Nothing, true)
 end

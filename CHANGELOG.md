@@ -21,6 +21,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.678
+
+- JAX `prepare_data` can use a plate's integer positions to select fields
+  of different types from a tuple, keeping the input order and duplicates.
+  It also supports adding equally shaped numerical arrays with `sum`.
+- JAX can batch independent writes to fresh rows over a padded range with
+  `jax.vmap`. A loop that reads earlier rows or carries a running total
+  keeps its sequential order.
+
 ## 0.1.677
 
 - `prepare_nonallocating`: running sums and products along `dims = 2`
