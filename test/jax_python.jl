@@ -55,7 +55,7 @@ _rk_py_input(x::AbstractArray{<:Number}) = "np.asarray(" * _rk_py(x) * ", dtype=
     # prints as `[]`; it keeps its shape.
     (isempty(x) && ndims(x) > 1 ? ".reshape(" * _rk_py(collect(size(x))) * ")" : "")
 # A raw ragged input (for `prepare_data`) is a list of arrays.
-_rk_py_input(x::AbstractVector{<:AbstractVector{<:Number}}) =
+_rk_py_input(x::AbstractVector{<:AbstractArray{<:Number}}) =
     "[" * join(map(_rk_py_input, x), ", ") * "]"
 # A named tuple (the value of a definition `prepare_data` takes as an input,
 # `UNTRANSLATED`) is a dict by field name.

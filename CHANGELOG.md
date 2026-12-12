@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.692
+
+- JAX `prepare_data` accepts lists of numerical matrices with different
+  row and column counts for packed matrix operations. It keeps both sizes
+  even for empty matrices. Positional `pad_ragged` and operations requiring
+  rectangular storage still use a common column count.
+
 ## 0.1.691
 
 - `jax_data_inputs(src)` pairs each raw `prepare_data` keyword with its

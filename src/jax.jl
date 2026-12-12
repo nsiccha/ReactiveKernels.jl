@@ -4552,6 +4552,10 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         _jax_error("checking authored argument type ", T, " from ", S,
                    " is unsupported by this target representation")
     end
+    # One physical vector per matrix, including in an authored helper.
+    if _jax_packed_matrix(x) || x.origin isa _JaxMatrixCells && x.origin.packed
+        R -= 1
+    end
     valid = a * ".ndim == " * string(R) * " and (" * dtype * ")"
     if ctx.host !== nothing && _jax_ragged(T)
         row = "np.asarray(_rk_item)"
@@ -13332,13 +13336,23 @@ struct _JaxStaticScalars <: Exception
 end
 function _jax_module_text(plans, types, constants, docstring::String, prepare;
                           function_docs = NamedTuple(), source_regions = _JaxSourceRegion[],
-                          rejecting = (), layout = :default, static_scalars = Set{String}())
+                          rejecting = (), layout = :default, static_scalars = Set{String}(),
+                          pack_matrices = true)
     mod = _JaxModule(layout)
+    pack_matrices || (mod.helper_names[:common_matrix_columns] = true)
     union!(mod.static_scalars, static_scalars)
     text = try
         _jax_module_text!(mod, plans, types, constants, docstring, prepare;
                           function_docs, source_regions, rejecting, layout)
     catch e
+        # Some consumers need a trace-static column count, e.g. to allocate
+        # a vector of that size. Choose storage by what the program can read,
+        # never by inspecting widths in an example dataset.
+        if pack_matrices && e isa JAXEmissionError &&
+           haskey(mod.helper_names, (:helper, "_rk_matrix_rows"))
+            return _jax_module_text(plans, types, constants, docstring, prepare;
+                function_docs, source_regions, rejecting, layout, static_scalars, pack_matrices=false)
+        end
         _jax_static_scalars_needed(mod, e)
         rethrow()
     end
@@ -14092,9 +14106,11 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         scalar = !host && keyed && _jax_traceable_integer(T) && !(key in mod.static_scalars)
         scalar && push!(mod.dynamic_scalars, key)
         static = host || keyed && T isa Type && T <: Integer && !scalar
+        cells = keyed ? get(mod.helper_names, (:matrix_cells, key), nothing) : nothing
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
-                _jax_authored_argument(ctx, declaration.type, _PyVal(param, T, static); boundary = true)
+                _jax_authored_argument(ctx, declaration.type,
+                    _PyVal(param, T, static, "", "", 0, cells); boundary = true)
             end
         end
         if host
@@ -14125,7 +14141,8 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             extent = names === nothing ? _jax_identifier(scope.used, Symbol(v.name, :_lengths)) :
                 keyed ? _jax_param_name(scope.used, extent_key; stable = false) :
                 (push!(scope.used, extent_key); extent_key)
-            length_type = _jax_nested_rows(T) ? Tuple{Vector{Int},Matrix{Int}} : Vector{Int}
+            length_type = _jax_nested_rows(T) ? Tuple{Vector{Int},Matrix{Int}} :
+                          cells !== nothing ? Matrix{Int} : Vector{Int}
             push!(params, extent); push!(inputs, (names === nothing ? extent : extent_key) => length_type)
             push!(input_locals, extent)
             if mod.layout === :chains && !_jax_nested_rows(T)
@@ -14160,7 +14177,8 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
                                         enumerate(fieldtypes(eltype(T))); init = 0) : 0
         # A prepared record's integer leaves are prepared integers too, each
         # classified by its own uses (`_JaxPreparedRecord`).
-        origin = prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) :
+        origin = cells !== nothing ? cells :
+            prepared ? _JaxOrigin(key, nothing, "0") : scalar ? _JaxPreparedScalar([key]) :
             !host && keyed && _jax_is_tuple(T) && _jax_integer_leaves(T) ?
             _JaxPreparedRecord(key, "", mod.static_scalars, mod.dynamic_scalars) : nothing
         scope.values[canon_id(p.graph, v.id)] = _PyVal(param, T, static, extent, "", fields, origin)

@@ -76,6 +76,8 @@ class PlateLayout:
 def _rk_length_groups(lengths, groups, sequential):
     # One plate's layout, or `None` for the plate as one batch.
     lengths = [np.asarray(n, dtype=np.int64) for n in lengths]
+    # A packed matrix occupies the product of its two logical lengths.
+    lengths = [n.prod(axis=1) if n.ndim == 2 else n for n in lengths]
     lengths = np.broadcast_arrays(*lengths) if lengths else []
     count = lengths[0].shape[0] if lengths else 0
     if count == 0 or (int(groups) <= 1 and not sequential):

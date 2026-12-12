@@ -31,16 +31,16 @@ Julia; `jax.grad` gives `(y, x, 1)`. Integer `fma` and `muladd` are
 For `qr(A)`, `rk_cholesky_lower(A)` and `L \ b`, see
 [factorizations and triangular solves](jax-translations.md#Factorizations-and-triangular-solves).
 `diagm(v)` builds a diagonal matrix. Loops and comprehensions preserve `axes(A,d)`.
-Matrix lists require common columns in `pad_ragged`. Use `pad_ragged([], rank=2)` for empty lists.
+`prepare_data` accepts lists of numerical matrices with independent row and
+column counts, including zeros. Each column-major block keeps both sizes for
+`size`, `length`, scalar indexing, `vec`, scalar/equal-shape broadcasts and
+whole reductions like `sum(exp.(M))`. Padding contributes neither values nor
+derivatives. Programs requiring rectangular storage and positional
+`pad_ragged` still need common widths. Use `pad_ragged([], rank=2)` for empty lists.
 
-For independently varying dimensions, pass column-major blocks and shape
-pairs to a plate. Each `M = reshape(block, (rows, cols))` checks the valid
-length. One `:` infers a dimension. Helpers and subsequent plates retain both
-sizes for `size`, `length`, scalar indexing, `vec`, scalar/equal-shape
-broadcasts and whole reductions like `sum(exp.(M))`. Direct matrix output
-and single-axis reductions remain unsupported for these blocks.
-For shapes `(2,2)` and `(1,3)`, `M[1,2]` reads the third and second
-block entries respectively. Padding contributes neither values nor derivatives.
+Alternatively, `M = reshape(block, (rows, cols))` checks the valid length.
+One `:` infers a dimension. Helpers and subsequent plates retain both sizes.
+Direct matrix output and single-axis reductions remain unsupported for packed blocks.
 
 For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
 `sum(M[r, :] * b)` counts each selected row, including repeats. In
