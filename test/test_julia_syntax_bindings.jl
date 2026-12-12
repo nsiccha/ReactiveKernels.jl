@@ -289,6 +289,29 @@ end
 
 @testset "owner inputs and captured ports may be read without rebinding" begin
     @test prepare(later_result)([0.5, 1.5]) == ([3.0, 9.0], 12.0)
+    # Loop sugar lowers to the same cell/step. An indexed write declares
+    # an output, but updating a captured scalar would require a carry.
+    @test refused(quote
+        @kernel f(v::Vector{Float64}, x::Float64) = begin
+            @plate for i in eachindex(v)
+                x = x + v[i]
+                y[i] = x
+            end
+            return y
+        end
+    end, "@plate for", "`x`", "own name")
+    @test refused(quote
+        @kernel f(v::Vector{Float64}, x::Float64) = begin
+            @scan begin
+                y[1] = v[1]
+                for i in 2:length(v)
+                    x = x + v[i]
+                    y[i] = y[i - 1] + x
+                end
+            end
+            return y
+        end
+    end, "@scan", "`x`", "own name")
     @test refused(quote
         @kernel f(v::Vector{Float64}) = begin
             rate = sum(v)

@@ -76,7 +76,8 @@ function _kernel_check_cell_bodies(ex, mod, outer)
         for statement in ex.args
             _kernel_is_line(statement) && continue
             _kernel_check_cell_bodies(statement, mod, visible)
-            if Meta.isexpr(statement, :macrocall) && first(statement.args) === Symbol("@recipe")
+            if Meta.isexpr(statement, :macrocall) && !isempty(statement.args) &&
+               first(statement.args) === Symbol("@recipe")
                 statement = first(_kernel_recipe(statement))
             end
             if Meta.isexpr(statement, :(=), 2)
@@ -96,13 +97,13 @@ function _kernel_check_cell_bodies(ex, mod, outer)
     elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
         loop = ex.args[end]
         _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                      "an `@plate for` body")
+                                      "an `@plate for` body", outer)
     elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
         items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
         if !isempty(items) && items[end] isa Expr && items[end].head === :for
             loop = items[end]
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
-                                          "an `@scan` loop body")
+                                          "an `@scan` loop body", outer)
         end
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
