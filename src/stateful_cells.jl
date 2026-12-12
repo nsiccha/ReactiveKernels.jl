@@ -5,15 +5,9 @@
 # reads `x` only at its own cell (an iterated argument, never `Ref`-shared)
 # then reruns just those cells, at once, through a native kernel of one cell
 # (the lowering `plate_cell` uses, prepared on the first such change), and a
-# `sum` over the plate is updated by
-# the cells' difference. Every other dependent of `x` is invalidated as usual,
-# and anything this cannot prove falls back to that, so a value read from the
-# state is the value a whole recomputation gives: bit for bit for the plate,
-# to within rounding for the sum.
-#
-# The sum's running total is compensated (Neumaier), and recomputed in full
-# once as many cells have changed as the plate has, so its error stays near
-# one rounding at an amortized O(1) per changed cell.
+# `sum` over the plate can reuse unchanged blocks of cells. Every other
+# dependent of `x` is invalidated as usual. Where locality cannot be proved
+# the whole value is recomputed on demand.
 
 # One plate whose cells read the HAVE slots `LOCAL` only at their own
 # position. `SLOT` is the plate's slot, `INPUTS` the slots of its arguments in
@@ -230,7 +224,7 @@ function _patch_cell!(state, plate::_CellPlate{C,INPUTS,LOCAL,SUMS,FREE},
     state.valid[C] || return nothing
     kernel = _cell_kernel(plate)
     if kernel === false
-        state.valid[C] = false
+        _invalidate_slot!(state, C)
         _invalidate_dependents!(state, C)
         return nothing
     end
@@ -241,18 +235,22 @@ function _patch_cell!(state, plate::_CellPlate{C,INPUTS,LOCAL,SUMS,FREE},
         slot[] = buffer
         cellstate.owned[C] = FREE ? buffer : nothing
     end
-    record = buffer isa AbstractArray{Float64} && _cell_sums_live(state, Val(SUMS))
     # A cell that throws leaves the plate to recompute whole on the next read,
     # where the error is raised, exactly as without an index.
     try
-        _run_cells!(state, kernel, Val(C), Val(INPUTS), positions, record)
+        _run_cells!(state, kernel, Val(C), Val(INPUTS), positions)
     catch err
-        state.valid[C] = false
+        _invalidate_slot!(state, C)
         _invalidate_dependents!(state, C)
         err isa InterruptException && rethrow()
         return nothing
     end
-    _update_cell_sums!(state, Val(SUMS), Val(C), positions, record)
+    if buffer isa Array{Float64} && _cell_sums_live(state, Val(SUMS))
+        total = _cell_sum!(cellstate.partials, C, buffer, positions)
+        _update_cell_sums!(state, Val(SUMS), total)
+    else
+        cellstate.partials[C] = nothing
+    end
     _invalidate_dependents!(state, C, keep)
     _finish_cell_sums!(state, SUMS)
     nothing
@@ -265,84 +263,79 @@ end
 _cell_sums_live(state, ::Val{SUMS}) where {SUMS} =
     any(d -> state.valid[d] && !state.frozen[d], SUMS)
 
-# Reruns the cells at `positions` in place; with `record`, the old and new
-# values in order. A function barrier on the kernel's type; its arguments are
-# all references or singletons, so the call allocates nothing.
-function _run_cells!(state, kernel, ::Val{C}, ::Val{INPUTS}, positions,
-                     record::Bool) where {C,INPUTS}
+# A function barrier on the kernel's type. Its arguments are all references
+# or singletons, so the call allocates nothing.
+function _run_cells!(state, kernel, ::Val{C}, ::Val{INPUTS}, positions) where {C,INPUTS}
     buffer = _tuple_slot(state.slots, Val(C))[]
     inputs = _cell_inputs(state.slots, Val(INPUTS))
-    olds, news = state.cellstate.olds, state.cellstate.news
-    _run_cells!(buffer, kernel, inputs, positions, olds, news, record)
-end
-
-function _run_cells!(buffer, kernel, inputs::Tuple, positions, olds, news, record::Bool)
     places = CartesianIndices(buffer)
-    if record
-        resize!(olds, length(positions))
-        resize!(news, length(positions))
-    end
-    for (n, position) in enumerate(positions)
-        value = kernel(position, inputs...)
-        place = places[position]
-        old = buffer[place]
-        buffer[place] = value
-        if record
-            olds[n] = old
-            news[n] = buffer[place]
-        end
+    for position in positions
+        buffer[places[position]] = kernel(position, inputs...)
     end
     nothing
 end
 
-@inline function _neumaier(total, compensation, x)
-    next = total + x
-    compensation += abs(total) >= abs(x) ? (total - next) + x : (x - next) + total
-    next, compensation
+# Subtracting a cell from a rounded total cannot recover smaller terms that
+# rounded away. Cache the subtrees of Julia's pairwise sum instead. Match the
+# split in Base.mapreduce_impl and call it on the original array at each leaf
+# so even the SIMD reduction within a block follows an ordinary sum.
+const _CELL_SUM_BLOCK = @static if isdefined(Base, :pairwise_blocksize) &&
+                                  isdefined(Base, :mapreduce_impl) && isdefined(Base, :add_sum)
+    Base.pairwise_blocksize(identity, Base.add_sum)
+else
+    typemax(Int)  # Use ordinary sum when the pairwise implementation is unavailable.
 end
 
-@generated function _update_cell_sums!(state, ::Val{SUMS}, plate::Val, positions,
-                                     record::Bool) where {SUMS}
-    Expr(:block, (:(_update_cell_sum!(state, Val($d), plate, positions, record)) for d in SUMS)...,
-         nothing)
+function _cell_sum!(partials, slot, buffer::Array{Float64}, positions)
+    n = length(buffer)
+    n <= _CELL_SUM_BLOCK && return sum(buffer)
+    tree = partials[slot]
+    blocks = cld(n, _CELL_SUM_BLOCK)
+    if tree === nothing
+        # The deepest level has room for the next power of two leaves. An
+        # uneven split can leave holes at that level, which are never read.
+        tree = Vector{Float64}(undef, 2 * nextpow(2, blocks) - 1)
+        partials[slot] = tree
+        return _refresh_cell_sum!(tree, buffer, 1, 1, n, 0)
+    end
+    # All cells have already been patched. Bound a large batch by the cost
+    # of one traversal, including when positions are repeated.
+    if length(positions) >= blocks
+        return _refresh_cell_sum!(tree, buffer, 1, 1, n, 0)
+    end
+    for position in positions
+        _refresh_cell_sum!(tree, buffer, 1, 1, n, position)
+    end
+    tree[1]
 end
 
-# A valid, unfrozen Float64 sum takes the cells' difference and is kept;
-# otherwise it is left to the invalidation from the plate and recomputes whole
-# on its next read: a sum of another type, a non-finite total, or the periodic
-# full recompute once its incremental updates reach the number of cells.
-function _update_cell_sum!(state, ::Val{D}, ::Val{C}, positions, record::Bool) where {D,C}
-    (record && state.valid[D] && !state.frozen[D]) || return nothing
+# Position zero visits both children to build the entire tree. A single
+# edit visits only its own child and reads the cached sum of its sibling.
+function _refresh_cell_sum!(tree, buffer, node, lo, hi, position)
+    if hi - lo < _CELL_SUM_BLOCK
+        return tree[node] = Base.mapreduce_impl(identity, Base.add_sum, buffer, lo, hi)
+    end
+    mid = lo + ((hi - lo) >> 1)
+    if position <= mid
+        _refresh_cell_sum!(tree, buffer, 2node, lo, mid, position)
+    end
+    if position == 0 || position > mid
+        _refresh_cell_sum!(tree, buffer, 2node + 1, mid + 1, hi, position)
+    end
+    tree[node] = tree[2node] + tree[2node + 1]
+end
+
+@generated function _update_cell_sums!(state, ::Val{SUMS}, total) where {SUMS}
+    Expr(:block, (:(_update_cell_sum!(state, Val($d), total)) for d in SUMS)..., nothing)
+end
+
+function _update_cell_sum!(state, ::Val{D}, total) where {D}
+    state.valid[D] && !state.frozen[D] || return nothing
     _take_override!(state, D) && return nothing
-    cellstate = state.cellstate
     slot = _tuple_slot(state.slots, Val(D))
-    value = slot[]
-    value isa Float64 || return nothing
-    if value !== cellstate.last[D]
-        # Computed in full since this instance last updated it.
-        cellstate.hi[D] = value
-        cellstate.comp[D] = 0.0
-        cellstate.updates[D] = 0
-    end
-    count = length(positions)
-    if cellstate.updates[D] + count > length(_tuple_slot(state.slots, Val(C))[])
-        cellstate.updates[D] = 0
-        return nothing
-    end
-    total, compensation = cellstate.hi[D], cellstate.comp[D]
-    olds, news = cellstate.olds, cellstate.news
-    for n in 1:count
-        total, compensation = _neumaier(total, compensation, -olds[n])
-        total, compensation = _neumaier(total, compensation, news[n])
-    end
-    result = total + compensation
-    isfinite(total) && isfinite(result) || (cellstate.updates[D] = 0; return nothing)
-    cellstate.hi[D] = total
-    cellstate.comp[D] = compensation
-    cellstate.last[D] = result
-    cellstate.updates[D] += count
-    slot[] = result
-    cellstate.keep[D] = true
+    slot[] isa Float64 || return nothing
+    slot[] = total
+    state.cellstate.keep[D] = true
     nothing
 end
 
@@ -359,8 +352,13 @@ end
 
 # `assign!` and `freeze!` with a value install a value that is not the
 # recipe's: a later change must recompute the slot, not patch that value.
-@inline _note_override!(state::CompiledReactiveState, slot::Int) =
-    (isempty(state.cellstate.override) || (state.cellstate.override[slot] = true); nothing)
+@inline function _note_override!(state::CompiledReactiveState, slot::Int)
+    cells = state.cellstate
+    isempty(cells.override) && return nothing
+    cells.override[slot] = true
+    cells.partials[slot] = nothing
+    nothing
+end
 
 @inline function _take_override!(state, slot::Int)
     override = state.cellstate.override
@@ -379,19 +377,17 @@ end
     nothing
 end
 
+# Copies acquire their own plate buffers and build their own partial sums
+# on the first indexed edit.
 function _copy_cellstate(cells::_CellState)
-    _CellState(falses(length(cells.keep)), falses(length(cells.marked)),
-               copy(cells.override), Vector{Any}(nothing, length(cells.owned)),
-               copy(cells.hi), copy(cells.comp), copy(cells.last), copy(cells.updates),
-               Int[], Float64[], Float64[])
+    destination = _CellState(length(cells.keep), !isempty(cells.keep))
+    copyto!(destination.override, cells.override)
+    destination
 end
 
 function _copyto_cellstate!(destination::_CellState, source::_CellState)
     copyto!(destination.override, source.override)
     fill!(destination.owned, nothing)
-    copyto!(destination.hi, source.hi)
-    copyto!(destination.comp, source.comp)
-    copyto!(destination.last, source.last)
-    copyto!(destination.updates, source.updates)
+    fill!(destination.partials, nothing)
     destination
 end

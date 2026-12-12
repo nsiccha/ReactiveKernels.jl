@@ -597,7 +597,7 @@ end
 
 # Element-level invalidation (decision `0opsm1w`): `touch!`/`mutate!` at an
 # index rerun only the cells of a plate that read the changed elements, and a
-# `sum` over the plate takes their difference. A cell counts its evaluations.
+# `sum` over the plate reuses those cells. A cell counts its evaluations.
 const _CELL_EVALUATIONS = Ref(0)
 _counted_cell(t) = (_CELL_EVALUATIONS[] += 1; t)
 # Reading the cell's own `yj` keeps the call in the cell loop: a call that
@@ -734,13 +734,9 @@ end
     theta[9] = 1.5
     @test get!(state, totalh) ≈ last(_cells_reference(theta, y, mu, tau)) rtol = 1e-14
 
-    # Many moves: the compensated total stays within rounding of a whole sum,
-    # and is summed whole again once as many cells changed as the plate has.
+    # Many moves preserve the reduction order of a fresh sum.
     fresh = program(copy(theta), y, mu, tau)
     get!(fresh, totalh)
-    updates = fresh.cellstate.updates
-    total_slot = ReactiveKernels._slot_index(totalh)
-    counts = Int[]
     for step in 1:(3J)
         j = mod1(7step, J)
         v = sin(step)
@@ -748,11 +744,8 @@ end
         mutate!(t -> (t[j] = v), fresh, th, j)
         theta[j] = v
         @test _CELL_EVALUATIONS[] == 1
-        @test get!(fresh, totalh) ≈ sum(whole(theta, y, mu, tau)) rtol = 1e-14
-        push!(counts, updates[total_slot])
+        @test get!(fresh, totalh) == sum(whole(theta, y, mu, tau))
     end
-    @test all(<=(J), counts)
-    @test count(==(0), counts) == 2
     @test get!(fresh, densh) == whole(theta, y, mu, tau)
 
     # A move with typed ports allocates nothing.
@@ -779,4 +772,102 @@ end
     value = get!(sstate, stotal)
     @test _CELL_EVALUATIONS[] == 1
     @test value ≈ swhole(theta, moved_y, mu, tau) rtol = 1e-14
+end
+
+@kernel _reactive_squares(x::Vector{Float64}) = begin
+    items::Vector{Float64} = plate(x) do xi
+        term::Float64 = xi * xi
+        term
+    end
+    total::Float64 = sum(items)
+    return total
+end
+
+@kernel _reactive_adjust(total::Float64) = begin
+    answer::Float64 = total + 7.0
+end
+
+@testset "indexed replacement recovers the small terms in a composed result" begin
+    g = compose(_reactive_squares, _reactive_adjust)
+    program = prepare_reactive(g; have = :x, want = (:items, :total, :answer))
+    fresh = prepare(g; have = :x, want = :answer)
+    for replacement in (0.0, 2.0)
+        x = [1e10, 1.0, 1.0]
+        state = program(x)
+        @test get!(state, g.answer) == fresh(x)
+        borrowed = get!(state, g.items)
+        mutate!(v -> (v[1] = replacement), state, g.x, 1)
+        @test get!(state, g.answer) == fresh(x) == replacement^2 + 9.0
+        @test get!(state, g.total) == replacement^2 + 2.0
+        @test get!(state, g.items) == abs2.(x)
+        @test borrowed == [1e20, 1.0, 1.0]
+    end
+end
+
+@kernel _reactive_terms(x::Vector{Float64}) = begin
+    terms::Vector{Float64} = plate(x) do xi
+        term::Float64 = _counted_cell(xi)
+        term
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@testset "indexed sums follow Julia's reduction order across blocks" begin
+    g = _reactive_terms
+    program = prepare_reactive(g; have = :x, want = (:terms, :total))
+    xh, th = statevalue(program, g.x), statevalue(program, g.total)
+    x = [1e20, 1.0, -1e20, 0.0]
+    state = program(x)
+    get!(state, th)
+    mutate!(v -> (v[4] = 1.0), state, xh, 4)
+    @test get!(state, th) == sum(x)
+
+    for n in (1024, 1025, 2049, 4096, 8193)
+        x = [sin(i) for i in 1:n]
+        x[1] = 1e20
+        state = program(x)
+        @test get!(state, th) == sum(x)
+        for (i, value) in ((1, 0.0), (n, -1e20), (1, 1e20), (n, 2.0), (1, 0.0),
+                           (cld(n, 2), Inf), (1, -Inf), (1, 3.0), (cld(n, 2), 0.0))
+            _CELL_EVALUATIONS[] = 0
+            mutate!(v -> (v[i] = value), state, xh, i)
+            @test isequal(get!(state, th), sum(x))
+            @test _CELL_EVALUATIONS[] == 1
+        end
+        x[1] = 4.0
+        x[n] = -6.0
+        touch!(state, xh, (n, 1, n))
+        @test get!(state, th) == sum(x)
+        @test _cells_move_allocations(state, xh, th, 1, 0.5) == 0
+    end
+
+    # A full refresh changes a different block but leaves the total at 1e20.
+    x = ones(4096)
+    state = program(x)
+    get!(state, th)
+    mutate!(v -> (v[1] = 1e20), state, xh, 1)
+    before = get!(state, th)
+    x[end] = 20.0
+    touch!(state, xh)
+    @test get!(state, th) == before == sum(x)
+    mutate!(v -> (v[1] = 0.0), state, xh, 1)
+    @test get!(state, th) == sum(x) == 4114.0
+
+    other = copy(state)
+    mutate!(v -> (v[end] = 100.0), other, xh, length(x))
+    mutate!(v -> (v[1] = 1.0), state, xh, 1)
+    @test get!(state, th) == sum(x)
+    copyto!(state, other)
+    mutate!(v -> (v[1] = 2.0), state, xh, 1)
+    @test get!(state, th) == sum(get!(state, xh)) == 4196.0
+    @test get!(other, th) == 4194.0
+
+    freeze!(state, th)
+    mutate!(v -> (v[end] = 1.0), state, xh, length(x))
+    @test get!(state, th) == 4196.0
+    unfreeze!(state, th)
+    @test get!(state, th) == 4097.0
+    mutate!(v -> (v[1] = 1.0), state, xh, 1)
+    @test get!(state, th) == 4096.0
 end

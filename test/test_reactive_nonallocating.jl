@@ -93,6 +93,30 @@ using Test
     end
 end
 
+@kernel _reactive_na_squares(x::Vector{Float64}) = begin
+    terms::Vector{Float64} = plate(x) do xi
+        term::Float64 = xi * xi
+        term
+    end
+    total::Float64 = sum(terms)
+    return total
+end
+
+@testset "nonallocating reactive state recovers small plate terms" begin
+    g = _reactive_na_squares
+    program = prepare_reactive_nonallocating(g)
+    x = ones(4096)
+    state = program(x)
+    @test get!(state, g.total) == length(x)
+    mutate!(v -> (v[1] = 1e10), state, g.x, 1)
+    @test get!(state, g.total) == sum(abs2.(x))
+    x[end] = 3.0
+    touch!(state, g.x)
+    @test get!(state, g.total) == sum(abs2.(x))
+    mutate!(v -> (v[1] = 0.0), state, g.x, 1)
+    @test get!(state, g.total) == sum(abs2.(x)) == 4103.0
+end
+
 # The stable rewrites (`stable_rewrites.jl`) reach the nonallocating reactive
 # state as they reach `prepare_reactive`: a recipe's own `log(exp(u))` is `u`
 # beyond exp's range. An array recipe reused in place runs its own operation.
