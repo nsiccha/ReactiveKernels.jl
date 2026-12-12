@@ -320,6 +320,23 @@ end
     check(k, r, ref, (x,Matrix{Int}[],Matrix{Float64}[],Matrix{Int}[]))
     check(k, r, ref, a)
 
+    # Neither the cell count nor the length of any result changes here.
+    # Only the middle cell changes its internal scan width.
+    same = (fill(0.5, 4), fill(ix, 3), fill(ones(3,3), 3), fill(ids, 3))
+    changed_width = (first(same), [ix, ix[:,1:1], ix],
+                     [ones(3,3), ones(3,2), ones(3,3)], [ids, table(3,2), ids])
+    check(k, r, ref, same)
+    @test owned.tables[1] === owned.tables[2]
+    check(k, r, ref, changed_width)
+    check(k, r, ref, changed_width)
+    for cell in (primal, owned)
+        @test cell.tables[1] === cell.tables[3]
+        @test cell.tables[1] !== cell.tables[2]
+    end
+    workspaces = owned.tables
+    check(k, r, ref, changed_width)
+    @test workspaces === owned.tables
+
     # Rebinding the same template must reuse the program but own its buffers.
     function bound_cell(args)
         input, indices, weights, tables = args

@@ -237,7 +237,8 @@ function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions
             call = Expr(:call, GlobalRef(@__MODULE__, :_fill_scan_columns!), args...)
             if cell !== nothing
                 separate = Expr(:call, GlobalRef(@__MODULE__, :_cell_fill_scan_columns!), args...)
-                call = Expr(:if, cell.single, separate, call)
+                push!(guards, :(!$(cell.mode).shared))
+                call = Expr(:if, :($(cell.mode).single), separate, call)
             end
             check = foldr((a, b) -> :($a && $b), guards; init = Expr(:block, prep..., call))
             stmts[k] = Expr(:(=), name, Expr(:if, check, dest, block))

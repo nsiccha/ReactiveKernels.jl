@@ -12083,12 +12083,14 @@ _differentiated_body_call_expr(::Type{<:_SweptBody{F,G}}, f, args) where {F,G} =
 
 # A separate reverse call combines contributions to a captured scalar
 # before adding them to the enclosing adjoint. Across several cells this
-# can change the sum. Pass the runtime plate cardinality test to the cell.
+# can change the sum. The plate passes its cell count and workspace
+# sharing tests to the cell at runtime.
 struct _ColumnCell{F}
     body::F
 end
-_native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args, single = true) where {F} =
-    _native_body_call_expr(F, :(getfield($f, :body)), Any[args..., single])
+_native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args,
+                       mode = :((single = true, shared = false))) where {F} =
+    _native_body_call_expr(F, :(getfield($f, :body)), Any[args..., mode])
 
 # Emit positional arguments explicitly: splatting the captured `args` tuple
 # into the RGF call allocates (one tuple box per call) even though the emitted
