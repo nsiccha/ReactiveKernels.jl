@@ -223,13 +223,13 @@ end
                     padded, lengths = cells_raw.pad_ragged(rows, rank=2)
                     np.testing.assert_allclose(jax.jit(cells_raw.kernel)(0.6, padded, lengths), 0.6 * expected)
                     np.testing.assert_allclose(jax.jit(jax.grad(cells_raw.kernel))(0.6, padded, lengths), expected)
-                for pack in (cells.prepare_data, lambda rows: cells_raw.pad_ragged(rows)):
-                    try:
-                        pack(rows=[np.ones((2, 2)), np.ones((3, 3))])
-                    except ValueError as e:
-                        assert 'trailing dimensions' in str(e)
-                    else:
-                        raise AssertionError('independently ragged matrix axes were silently packed')
+                rows = [np.ones((2, 2)), np.ones((3, 3))]
+                prepared = cells.prepare_data(rows=rows)
+                np.testing.assert_allclose(jax.jit(jax.value_and_grad(cells.kernel))(0.6, **prepared),
+                                           (0.6 * 13, 13))
+                # The positional helper pads just the leading axis.
+                with np.testing.assert_raises_regex(ValueError, 'trailing dimensions'):
+                    cells_raw.pad_ragged(rows)
                 xs = np.asarray($(_rk_py(xs)))
                 np.testing.assert_allclose(jax.jit(guarded.kernel)(0.6, xs), $guarded_value)
                 np.testing.assert_allclose(jax.jit(jax.grad(guarded.kernel))(0.6, xs), $guarded_gradient)

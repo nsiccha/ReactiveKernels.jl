@@ -2647,6 +2647,18 @@ function _jax_prepare_bounds_lines(mod::_JaxModule, lines::Vector{String}, bound
     out
 end
 
+# Reuse the vector storage of a reshaped block. Padding both dimensions
+# independently would turn a tall column and a wide row into two squares.
+const _JAX_MATRIX_ROWS = """
+def _rk_matrix_rows(matrices, dtype, store):
+    matrices = [np.asarray(m, dtype=dtype) for m in matrices]
+    if any(m.ndim != 2 for m in matrices):
+        raise ValueError("matrix cells must have rank two")
+    shapes = np.asarray([m.shape for m in matrices], dtype=np.int64).reshape(-1, 2)
+    values, _, *rest = store([m.ravel(order="F") for m in matrices], dtype)
+    return (values, shapes, *rest)
+"""
+
 const _JAX_PAD_ROWS = """
 def _rk_pad_rows(rows, dtype, rank=1):
     # A ragged value as the functions take it: the padded array (each row
@@ -3525,25 +3537,28 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
             _jax_emit!(ctx, padded * ", " * lengths * " = " * helper * "(" * v.code * ", " *
                             _host_dtype(_jax_nested_eltype(T)) * ")")
             push!(entries, repr(name) * ": " * padded, repr(name * "_lengths") * ": " * lengths)
-        elseif _jax_ragged(T) && mod.layout === :chains
-            _jax_module_helper!(mod, "_RKChainRows", _JAX_CHAIN_ROWS)
-            rows = _jax_fresh(ctx, Symbol(name, :_rows))
-            counts = _jax_fresh(ctx, Symbol(name, :_lengths))
-            _jax_emit!(ctx, rows * ", " * counts * " = _rk_pack_rows(" * v.code * ", " *
-                       _host_dtype(eltype(eltype(T))) * ", " * string(ndims(eltype(T))) * ")")
-            push!(entries, "\"" * name * "\": " * rows, "\"" * name * "_lengths\": " * counts)
         elseif _jax_ragged(T)
-            if !haskey(mod.helper_names, (:helper, "_rk_pad_rows"))
-                mod.helper_names[(:helper, "_rk_pad_rows")] = "_rk_pad_rows"
-                push!(mod.helpers, rstrip(_JAX_PAD_ROWS))
+            chains = mod.layout === :chains
+            store = if chains
+                _jax_module_helper!(mod, "_RKChainRows", _JAX_CHAIN_ROWS)
+                "_rk_pack_rows"
+            else
+                _jax_module_helper!(mod, "_rk_pad_rows", _JAX_PAD_ROWS)
             end
-            padded = _jax_fresh(ctx, Symbol(name, :_padded))
-            lengths = _jax_fresh(ctx, Symbol(name, :_lengths))
-            flat = _jax_fresh(ctx, Symbol(name, :_flat))
-            _jax_emit!(ctx, padded * ", " * lengths * ", " * flat * " = _rk_pad_rows(" * v.code *
-                            ", " * _host_dtype(eltype(eltype(T))) * ", " * string(ndims(eltype(T))) * ")")
-            push!(entries, "\"" * name * "\": " * padded, "\"" * name * "_lengths\": " * lengths,
-                  "\"" * name * "_flat\": " * flat)
+            dtype = _host_dtype(eltype(eltype(T)))
+            call = if T <: AbstractVector{<:AbstractMatrix{<:Number}} &&
+                      !haskey(mod.helper_names, :common_matrix_columns)
+                mod.helper_names[(:matrix_cells, name)] = _JaxMatrixCells(3, true)
+                helper = _jax_module_helper!(mod, "_rk_matrix_rows", _JAX_MATRIX_ROWS)
+                helper * "(" * v.code * ", " * dtype * ", " * store * ")"
+            else
+                store * "(" * v.code * ", " * dtype * ", " * string(ndims(eltype(T))) * ")"
+            end
+            suffixes = chains ? ("", "_lengths") : ("", "_lengths", "_flat")
+            label = chains ? "_rows" : "_padded"
+            outputs = [_jax_fresh(ctx, Symbol(name, isempty(s) ? label : s)) for s in suffixes]
+            _jax_emit!(ctx, join(outputs, ", ") * " = " * call)
+            append!(entries, (repr(name * s) * ": " * out for (s, out) in zip(suffixes, outputs)))
         elseif _host_is_numeric_array(T) || T isa Type && T <: AbstractArray{Char}
             push!(entries, "\"" * name * "\": np.asarray(" * v.code * ", dtype=" *
                            _host_dtype(eltype(T)) * ")")

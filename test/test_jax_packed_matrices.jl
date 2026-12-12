@@ -97,6 +97,46 @@ end
     return total
 end
 
+@kernel raw_total(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
+    scores = plate(matrices) do M
+        a * sum(M)
+    end
+    total = sum(scores)
+    return total
+end
+
+@kernel raw_score(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
+    scores = plate(matrices) do M
+        a * matrix_score(M)
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "jax_source: prepare raw matrix lists with independent axes" begin
+    matrices = [[1. 2.; 3. 4.], [5. 6. 7.]]
+    have = (:a, :matrices)
+    src = jax_source(raw_total; have, want=:total, data=(; matrices))
+    @test string(src) == string(jax_source(raw_total; have, want=:total,
+                                          data=(; matrices=Matrix{Float64}[])))
+    if rk_jax_available()
+        r = rk_jax_evaluate(src, :kernel, (0.5, matrices); grad=:joint, prepare=:arguments)
+        @test r.value == r.joint_value == 14
+        @test r.grad == 28
+        score = jax_source(raw_score; have, want=:total, data=(:matrices,))
+        native = prepare(raw_score; have, want=:total)
+        for ms in (matrices, [zeros(0, 3), matrices[2]], [zeros(0, 5), zeros(7, 0)],
+                   Matrix{Float64}[])
+            r = rk_jax_evaluate(score, :kernel, (0.5, ms); grad=:joint, prepare=:arguments)
+            @test r.value ≈ native(0.5, ms)
+            @test r.joint_value ≈ r.value
+            @test r.grad ≈ native(1.0, ms)
+        end
+    else
+        @test_skip false
+    end
+end
+
 @testset "jax_source: independent row and column counts in one plate" begin
     blocks = [[0.1, 0.2, 0.3, 0.4], [-0.3, 0.7, 0.5]]
     shapes = [(2, 2), (1, 3)]
@@ -153,12 +193,16 @@ end
         # A pair of opposite skinny matrices needs n entries each. Check
         # both physical storage and the size of the differentiated program.
         mktempdir() do dir
+            write(joinpath(dir, "raw.py"),
+                  jax_source(raw_total; have=(:a, :matrices), want=:total, data=(:matrices,),
+                             plate_layout=:groups))
             write(joinpath(dir, "packed.py"), src)
             write(joinpath(dir, "columns.py"), jax_source(second_column; have, want = :total, data))
             driver = joinpath(dir, "structure.py")
             write(driver, raw"""
 import jax
 import numpy as np
+import raw
 import packed
 import columns
 
@@ -167,9 +211,16 @@ for module in (packed, columns):
     value, derivative = jax.jit(jax.value_and_grad(module.kernel))(0.7, **empty)
     assert value == 0.0 and derivative == 0.0
 
+with np.testing.assert_raises(ValueError):
+    raw.prepare_data(matrices=[np.ones(3)])
+# Cut each group to its number of entries, preserving both logical axes.
+prepared = raw.prepare_data(matrices=[np.ones((2, 2)), np.full((1, 3), 2.)])
+grouped = raw.prepare_plate_layout(prepared, groups=2)
+np.testing.assert_allclose(jax.jit(jax.value_and_grad(raw.kernel))(0.5, **grouped), (5, 10))
+
 def inspect(jaxpr, width):
     jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
-    count = len(jaxpr.eqns)
+    equations = len(jaxpr.eqns)
     for eq in jaxpr.eqns:
         for out in eq.outvars:
             shape = getattr(out.aval, "shape", ())
@@ -177,8 +228,18 @@ def inspect(jaxpr, width):
         for value in eq.params.values():
             for child in value if isinstance(value, (tuple, list)) else (value,):
                 if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
-                    count += inspect(child, width)
-    return count
+                    equations += inspect(child, width)
+    return equations
+
+raw_counts = []
+for n, pairs in [(17, 1), (53, 8)]:
+    data = raw.prepare_data(matrices=[np.ones((1, n)), np.ones((n, 1))] * pairs)
+    assert data["matrices"].shape == (2 * pairs, n)
+    np.testing.assert_array_equal(data["matrices_lengths"], [(1, n), (n, 1)] * pairs)
+    trace = jax.make_jaxpr(jax.value_and_grad(raw.kernel))(0.7, **data)
+    raw_counts.append(inspect(trace, n))
+print("Raw matrix value and gradient equation counts", raw_counts)
+assert raw_counts[0] > 0 and max(raw_counts) <= 2 * min(raw_counts), raw_counts
 
 for module, k in [(packed, 1), (columns, 2)]:
     counts = []
