@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.684
+
+- Indexed JAX density events now support gathers with a fill value. If any
+  part of a requested slice lies outside the array, the entire slice takes
+  the fill value and contributes zero gradient to the array. Indexed reads
+  also support packed array layout constraints, padding and `argmax`.
+
 ## 0.1.683
 
 - In a recipe, plate cell, scan step or `@traceable` method, a single-clause
