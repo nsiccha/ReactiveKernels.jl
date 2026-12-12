@@ -111,6 +111,20 @@ function _jax_packed_elementwise(ctx, f, args; broadcast)
     _PyVal(result.code, Matrix{eltype(result.T)}, false, x.extent, "", 3, x.origin)
 end
 
+# A column is contiguous in the block. Its storage is bounded by the block
+# width, with the last selected entry repeated as for other padded vectors.
+# A traced, untaken arm may have no such column or even no storage.
+const _JAX_PACKED_COLUMN = """
+def _rk_packed_column(block, rows, column, valid):
+    if block.shape[0] == 0:
+        return block
+    # Do offset arithmetic in the array index type, even for narrow or unsigned inputs.
+    rows = jnp.asarray(rows, dtype=int)
+    offset = rows * (jnp.asarray(column, dtype=int) - 1)
+    row = jnp.minimum(jnp.arange(block.shape[0]), jnp.maximum(rows - 1, 0))
+    return block[jnp.where(valid, offset + row, 0)]
+"""
+
 function _jax_packed_index(ctx, x, indices; target = false)
     target && _jax_error("writing a packed matrix", _jax_where(ctx))
     block = _jax_bind!(ctx, :block, _jax_packed_vector(x))
@@ -132,15 +146,29 @@ function _jax_packed_index(ctx, x, indices; target = false)
         end
         return _jax_index(ctx, block, [i])
     end
-    length(indices) == 2 && !any(_jax_written_slice, indices) ||
-        _jax_error("slicing a packed matrix", _jax_where(ctx))
-    i, j = [_jax_bind!(ctx, :index, _jax_bound_expr(ctx, x, k, index))
-            for (k, index) in enumerate(indices)]
-    all(a -> a.T isa Type && a.T <: Integer && a.T !== Bool, (i, j)) ||
+    length(indices) == 2 || _jax_error("slicing a packed matrix", _jax_where(ctx))
+    i, j = map(1:2) do k
+        index = indices[k]
+        _jax_written_colon(index) && return _jax_value(ctx, Colon(), :index)
+        _jax_written_slice(index) && _jax_error("slicing a packed matrix", _jax_where(ctx))
+        _jax_bind!(ctx, :index, _jax_bound_expr(ctx, x, k, index))
+    end
+    integer(a) = a.T isa Type && a.T <: Integer && a.T !== Bool
+    integer(j) && (integer(i) || _jax_is_colon(i)) ||
         _jax_error("non-integer index into a packed matrix", _jax_where(ctx))
     rows, cols = _jax_length_pair(x.extent)
-    valid = "(1 <= " * i.code * ") & (" * i.code * " <= " * rows * ") & " *
-            "(1 <= " * j.code * ") & (" * j.code * " <= " * cols * ")"
-    at = _py_infix("+", [_jax_minus_one(i), _py_infix("*", [rows, _jax_minus_one(j)])])
-    entry(at, valid)
+    valid = "(1 <= " * j.code * ") & (" * j.code * " <= " * cols * ")"
+    if _jax_is_colon(i)
+        # Julia checks the column even when it contains zero rows.
+        ok = _jax_bind!(ctx, :valid_column, _PyVal(valid, Bool))
+        _jax_masked_check(ctx, ok, repr("BoundsError: column outside packed matrix"))
+        helper = _jax_helper!(ctx, "_rk_packed_column", _JAX_PACKED_COLUMN)
+        args = join((block.code, rows, j.code, ok.code), ", ")
+        # A reduction uses the column for both its mask and its values.
+        column = _PyVal(helper * "(" * args * ")", block.T, false, rows)
+        return _jax_bind!(ctx, :column, column)
+    end
+    valid = "(1 <= " * i.code * ") & (" * i.code * " <= " * rows * ") & " * valid
+    offset = _py_infix("*", [rows, _jax_minus_one(j)])
+    entry(_py_infix("+", [_jax_minus_one(i), offset]), valid)
 end

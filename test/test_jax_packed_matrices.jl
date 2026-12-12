@@ -45,6 +45,32 @@ end
     return total
 end
 
+@kernel second_column(a::Float64, blocks::Vector{Vector{Float64}},
+                      shapes::Vector{Tuple{Int,Int}}) = begin
+    scores = plate(blocks, shapes) do block, shape
+        M = reshape(a .* block, shape)
+        sum(M[:, 2])
+    end
+    total = sum(scores)
+    return total
+end
+
+# Read a runtime column after crossing a plate boundary. A zero skips the
+# read, including for a matrix with no columns.
+@kernel selected_columns(a::Float64, blocks::Vector{Vector{Float64}},
+                         shapes::Vector{Tuple{Int,Int}}, indices::Vector{Int},
+                         columns::Vector{Int}) = begin
+    matrices = plate(blocks, shapes) do block, shape
+        read_block(a .* block, shape)
+    end
+    scores = plate(indices, columns) do i, j
+        M = matrices[i]
+        j == 0 ? 0.0 : sum(abs2, view(M, :, j)) + length(M[:, end])
+    end
+    total = sum(scores)
+    return total
+end
+
 # Square cells have one logical length shared by two physical axes.
 # Passing them to a second plate must preserve that distinction too.
 @kernel square_cells(a::Float64, blocks::Vector{Vector{Float64}}) = begin
@@ -128,15 +154,18 @@ end
         # both physical storage and the size of the differentiated program.
         mktempdir() do dir
             write(joinpath(dir, "packed.py"), src)
+            write(joinpath(dir, "columns.py"), jax_source(second_column; have, want = :total, data))
             driver = joinpath(dir, "structure.py")
             write(driver, raw"""
 import jax
 import numpy as np
 import packed
+import columns
 
-empty = packed.prepare_data(blocks=[], shapes=[])
-value, derivative = jax.jit(jax.value_and_grad(packed.kernel))(0.7, **empty)
-assert value == 0.0 and derivative == 0.0
+for module in (packed, columns):
+    empty = module.prepare_data(blocks=[], shapes=[])
+    value, derivative = jax.jit(jax.value_and_grad(module.kernel))(0.7, **empty)
+    assert value == 0.0 and derivative == 0.0
 
 def inspect(jaxpr, width):
     jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
@@ -151,16 +180,58 @@ def inspect(jaxpr, width):
                     count += inspect(child, width)
     return count
 
-counts = []
-for n, pairs in [(17, 1), (53, 8)]:
-    data = packed.prepare_data(blocks=[np.ones(n)] * (2 * pairs),
-                               shapes=[(1, n), (n, 1)] * pairs)
-    trace = jax.make_jaxpr(jax.value_and_grad(packed.kernel))(0.7, **data)
-    counts.append(inspect(trace, n))
-print("Packed matrix value and gradient equation counts", counts)
-assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
+for module, k in [(packed, 1), (columns, 2)]:
+    counts = []
+    for n, pairs in [(17, 1), (53, 8)]:
+        data = module.prepare_data(blocks=[np.ones(k*n)] * (2 * pairs),
+                                   shapes=[(k, n), (n, k)] * pairs)
+        trace = jax.make_jaxpr(jax.value_and_grad(module.kernel))(0.7, **data)
+        counts.append(inspect(trace, n))
+    print(module.__name__, "value and gradient equation counts", counts)
+    assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
 """)
             @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
+    else
+        @test_skip false
+    end
+end
+
+@testset "jax_source: columns of packed matrices" begin
+    blocks = [[1., 3., 2., 4.], [5., 6., 7.]]
+    shapes = [(2, 2), (1, 3)]
+    data = (; blocks, shapes)
+    have = (:a, :blocks, :shapes)
+    src = jax_source(second_column; have, want = :total, data)
+    more = (; blocks = fill(ones(34), 16), shapes = repeat([(2, 17), (17, 2)], 8))
+    @test string(src) == string(jax_source(second_column; have, want = :total, data = more))
+    if rk_jax_available()
+        native = prepare(second_column; have, want = :total)
+        for (xs, ds) in ((blocks, shapes),
+                         ([blocks[1], [5., 6.], Float64[]], [(2, 2), (1, 2), (0, 2)]),
+                         ([Float64[]], [(0, 2)]))
+            result = rk_jax_evaluate(src, :kernel, (0.5, xs, ds); grad = :joint, prepare = :arguments)
+            @test result.value == result.joint_value == native(0.5, xs, ds)
+            @test result.grad == native(1.0, xs, ds)  # linear in a
+        end
+        # The column bound applies even when the slice would have no rows.
+        @test_throws "BoundsError: column outside packed matrix" begin
+            rk_jax_evaluate(src, :kernel, (0.5, [blocks[1], Float64[]], [(2, 2), (0, 1)]);
+                            prepare = :arguments)
+        end
+
+        inputs = (; blocks = [blocks; [Float64[]]], shapes = [shapes; (3, 0)],
+                    indices = [2, 1, 3], columns = [3, 1, 0])
+        ports = (have..., :indices, :columns)
+        selected = jax_source(selected_columns; have = ports, want = :total, data = inputs)
+        result = rk_jax_evaluate(selected, :kernel, (0.5, values(inputs)...);
+                                 grad = :joint, prepare = :arguments)
+        reference = prepare(selected_columns; have = ports, want = :total)
+        @test result.value == result.joint_value == reference(0.5, values(inputs)...)
+        @test result.grad == 1^2 + 3^2 + 7^2
+        @test_throws "BoundsError: column outside packed matrix" begin
+            rk_jax_evaluate(selected, :kernel, (0.5, blocks, shapes, [1], [-1]);
+                            prepare = :arguments)
         end
     else
         @test_skip false

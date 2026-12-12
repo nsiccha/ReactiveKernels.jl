@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.692
+
+- `jax_source` supports `M[:, j]` and `view(M, :, j)` on packed matrices
+  inside plates. Each read checks the column against that matrix's width
+  and returns a vector with its logical row count, including zero.
+
 ## 0.1.691
 
 - `jax_data_inputs(src)` pairs each raw `prepare_data` keyword with its
