@@ -776,6 +776,12 @@ _ls_product_coefficient(x::Real) = true
 _ls_product_coefficient(x::Tuple) = first(x) === :data ||
     (first(x) === :* && all(_ls_product_coefficient, Base.tail(x)))
 
+# The generator for _ls_bind calls this predicate while choosing how to
+# multiply a design matrix, so both methods must be defined before it.
+_ls_has_live_product(tree) = false
+_ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
+    any(_ls_has_live_product, Base.tail(tree))
+
 # Generated from `S`, so each data read is concretely typed.
 @generated function _ls_bind(::Val{S}, response, data::Tuple, scales = nothing) where {S}
     grouped, index, terms, offsets = S
@@ -914,9 +920,6 @@ _ls_scale_live(c, d) = c.tree == 1 ? d : d.tree == 1 ? c :
 _ls_scale_term(c, d, m) = m === nothing ? _ls_scale_live(c, d) :
     d.tree == 1 ? c : d.tree == -1 ? _ls_scale(c, d) :
     _LSCoefficient((:live_product, c.tree, d.tree))
-_ls_has_live_product(tree) = false
-_ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
-    any(_ls_has_live_product, Base.tail(tree))
 @inline _ls_product_range(x::Float64) = iszero(x) ||
     sqrt(floatmin(Float64)) <= abs(x) <= sqrt(floatmax(Float64))
 @inline _ls_product_argument(x) = false
