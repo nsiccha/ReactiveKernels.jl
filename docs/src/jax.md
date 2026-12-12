@@ -1,10 +1,8 @@
 # JAX source
 
-Use `jax_source` to emit a Python module for a supported graph boundary. Julia performs source generation; the resulting module uses JAX at runtime.
+Julia's `jax_source` emits a Python module that runs a supported graph boundary with JAX.
 
 ## Emitted function
-
-This example runs the Julia emitter and prints the resulting Python module.
 
 ```@example jax
 using ReactiveKernels
@@ -18,7 +16,7 @@ source = jax_source(quadratic; have=(:x, :scale), want=:value)
 print(source)
 ```
 
-Input annotations tell the emitter each port's rank. For untyped ports, supply the corresponding `types` keyword. The emitted input order follows the selected input boundary.
+Annotations or `types` supply port ranks. Input order follows the selected boundary.
 
 After the generated first line, `doc` adds a description verbatim, including backslashes and quotes. Pass a string or `@doc(NAME)` for the docstring attached to a `const NAME = …` binding. For probabilistic models, `jax_source(built, bound; doc)` places it before the generated `Data:` and `Model documentation:` lists.
 
@@ -32,12 +30,17 @@ Julia; `jax.grad` gives `(y, x, 1)`. Integer `fma` and `muladd` are
 
 For `qr(A)`, `rk_cholesky_lower(A)` and `L \ b`, see
 [factorizations and triangular solves](jax-translations.md#Factorizations-and-triangular-solves).
-`diagm(v)` also constructs a diagonal matrix, and source loops or
-comprehensions over `axes(A, d)` retain iteration along that dimension.
-Prepared matrix cells retain their rank and row lengths, including in empty
-plates. Matrix cells can vary along their first axis; trailing dimensions
-must agree because the representation carries one extent per cell.
-For raw empty matrix lists, call `pad_ragged([], rank=2)`.
+`diagm(v)` builds a diagonal matrix. Loops and comprehensions preserve `axes(A,d)`.
+Matrix lists require common columns in `pad_ragged`. Use `pad_ragged([], rank=2)` for empty lists.
+
+For independently varying dimensions, pass column-major blocks and shape
+pairs to a plate. Each `M = reshape(block, (rows, cols))` checks the valid
+length. One `:` infers a dimension. Helpers and subsequent plates retain both
+sizes for `size`, `length`, scalar indexing, `vec`, scalar/equal-shape
+broadcasts and whole reductions like `sum(exp.(M))`. Direct matrix output
+and single-axis reductions remain unsupported for these blocks.
+For shapes `(2,2)` and `(1,3)`, `M[1,2]` reads the third and second
+block entries respectively. Padding contributes neither values nor derivatives.
 
 For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
 `sum(M[r, :] * b)` counts each selected row, including repeats. In

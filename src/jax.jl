@@ -42,6 +42,8 @@ _jax_error(message...) = throw(JAXEmissionError(string(message...)))
 # vector has the scalar length as its `extent`. Padding repeats each row's last
 # valid entry, so every padded slot holds a valid value: computations over it
 # stay finite, and reductions mask by length.
+# A reshaped block keeps its flat storage. Its extent is the pair of logical
+# dimensions (`_JaxPackedMatrix`, jax_packed_matrices.jl).
 #
 # `limit` is a static upper bound of a data-dependent integer (a padded group
 # vector's length is at most its padded size): loops run to it and arrays of
@@ -133,6 +135,7 @@ _jax_integer_data(@nospecialize(T)) = T isa Type &&
 # read from different rows.
 function _jax_selected_origin(source::_PyVal, @nospecialize(T), position::String)
     o = source.origin
+    o isa _JaxMatrixCells && return o.packed ? _JaxPackedMatrix() : nothing
     o isa _JaxCellData && _jax_integer_data(T) && return o
     o isa _JaxOrigin && o.position === nothing && _jax_integer_data(T) || return nothing
     path = isempty(o.path) ? position : repr((o.path, position))
@@ -506,6 +509,15 @@ _jax_broadcast_padded(args, R::Int) = R >= 2 ? _jax_padded_union(args) : 0
 function _jax_elementwise_result(f, args::Vector{_PyVal}, code::AbstractString)
     v = _jax_result(f, args, code)
     _jax_is_array(v.T) && !_jax_vector_like(v.T) || return v
+    # A package's elementwise translation can operate on the flat buffer.
+    # Keep its shape so the next operation still sees the logical matrix.
+    packed = findfirst(_jax_packed_matrix, args)
+    if packed !== nothing
+        x = args[packed]
+        all(a -> !_jax_is_array(a.T) || _jax_packed_matrix(a) && a.extent == x.extent, args) ||
+            _jax_error("an elementwise result without a common packed shape")
+        return _PyVal(v.code, v.T, v.static, x.extent, v.limit, x.padded, x.origin)
+    end
     _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
 end
 # The valid-entry mask of a padded array over its padded axes `axes` (a
@@ -514,6 +526,7 @@ end
 # axis, so a caller binds it to a name first.
 function _jax_padded_mask(x::_PyVal, axes::Int = _jax_padded_axes(x))
     axes == 0 && return nothing
+    _jax_packed_matrix(x) && return _jax_mask(_jax_packed_vector(x))
     _jax_vector_like(x.T) && return _jax_mask(x)
     R = _jax_rank(x.T)
     parts = String[]
@@ -1787,6 +1800,7 @@ end
 # Index `x` with Julia indices `indices` (source expressions). An assignment
 # `target` reads the position only, so its gather carries no extent.
 function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
+    _jax_packed_matrix(x) && return _jax_packed_index(ctx, x, indices; target)
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
     if !target && length(indices) == 1 && (haskey(ctx.scope.scan_reads, x.code) ||
        (ctx.scope.scan_rows !== nothing && x.code in ctx.scope.scan_rows.tables &&
@@ -2091,7 +2105,8 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
             _PyVal(repr("BoundsError: row index exceeds the number of rows in the group"), BoundsError)])
     end
     if kept == 1 && length(values) == 1 && only(values) !== nothing && !isempty(only(values).extent)
-        return _jax_group_value(code, T, only(values).extent, extent)
+        layout = x.origin isa _JaxMatrixCells ? x.origin : nothing
+        return _jax_group_value(code, T, only(values).extent, extent, layout)
     end
     # Rows selected by a dense one-based index vector, `x[index - 1]`.
     if length(values) == 1 && kept == 1 && !target && selected === nothing &&
@@ -2110,7 +2125,8 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
                     string(length(ctx.scope.row_widths) - 1) * "]]"
         end
     end
-    _PyVal(code, T, false, extent, "", kept == 0 ? 1 : 0, origin)
+    kept > 0 && x.origin isa _JaxMatrixCells && (origin = x.origin)
+    _PyVal(code, T, false, extent, "", kept == 0 ? _jax_cell_axes(x) : 0, origin)
 end
 # The index vector determines how many rows of the gathered array are valid.
 # A single advanced index beside basic slices keeps its axis. Multiple array
@@ -2577,9 +2593,10 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
         if w
             lengths = _jax_fresh(ctx, Symbol(n, :_lengths))
             push!(params_code, lengths); push!(args_code, _jax_row_lengths(c))
-            padded = _jax_ragged(c.T) ? 1 : _jax_padded_fields(c)
+            padded = _jax_ragged(c.T) ? _jax_cell_axes(c) : _jax_padded_fields(c)
             levels = _jax_nested_rows(c.T) ? _jax_length_pair(lengths) : ()
-            origin = c.origin isa _JaxRecordLayout ? _JaxRecordLayout(c.origin.fields, "", 0) : nothing
+            origin = c.origin isa _JaxRecordLayout ? _JaxRecordLayout(c.origin.fields, "", 0) :
+                     c.origin isa _JaxMatrixCells ? _jax_selected_origin(c, eltype(c.T), element) : nothing
             push!(elements, _PyVal(element, eltype(c.T), false, lengths, "", padded, origin, levels))
         else
             push!(elements, _PyVal(element, eltype(c.T)))
@@ -2625,20 +2642,24 @@ function _jax_expr(ctx::_JaxContext, ::Val{:do}, ex)
     # values are ragged rows, or records whose fields keep their lengths.
     if !isempty(result.extent)
         row = _jax_is_array(E) && E <: AbstractVector && eltype(E) <: Number
-        row || _jax_tuple_valued(E) && _jax_is_tuple(E) ||
+        matrix = E <: AbstractMatrix{<:Number}
+        row || matrix || _jax_tuple_valued(E) && _jax_is_tuple(E) ||
             _jax_error("`map` whose elements are padded `", E, "` values", _jax_where(ctx))
-        row || isempty(axis) ||
+        row || matrix || isempty(axis) ||
             _jax_error("`map` over a padded collection whose elements have lengths of their own",
                        _jax_where(ctx))
         fn = _jax_element_callable!(ctx, inner, hint, params_code,
                                     "(" * result.code * ", " * result.extent * ")")
         active === nothing || (fn = _jax_slots_active_cell(ctx, _py_atom(fn), params_code))
-        values = _jax_fresh(ctx, row ? :rows : :records)
-        lengths = _jax_fresh(ctx, row ? :row_lengths : :record_lengths)
+        values = _jax_fresh(ctx, row ? :rows : matrix ? :matrices : :records)
+        lengths = _jax_fresh(ctx, row ? :row_lengths : matrix ? :matrix_sizes : :record_lengths)
         _jax_emit!(ctx, values * ", " * lengths * " = " * _jax_mapper(ctx) * "(" * fn * ")(" *
                         join(args_code, ", ") * ")")
-        row && return isempty(axis) ? _PyVal(values, T, false, lengths) :
-                                     _jax_group_value(values, T, axis, lengths)
+        if row || matrix
+            layout = matrix ? _jax_matrix_cells(result) : nothing
+            return isempty(axis) ? _PyVal(values, T, false, lengths, "", 0, layout) :
+                                   _jax_group_value(values, T, axis, lengths, layout)
+        end
         layout = result.origin isa _JaxRecordLayout ?
             _JaxRecordLayout([_jax_record_field(result, k) for k in 1:fieldcount(E)], "", 0) : nothing
         return _PyVal(values, T, false, lengths, "", _jax_padded_fields(result), layout)
@@ -5636,6 +5657,10 @@ _jax_static_scalars!(ctx::_JaxContext, args::Vector{_PyVal}) =
     any(a -> a.origin isa _JaxPreparedScalar, args) ?
         _PyVal[_jax_static_scalar!(ctx, a) for a in args] : args
 function _jax_call_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
+    if any(_jax_packed_matrix, args)
+        result = _jax_packed_call(ctx, f, args, kw)
+        result === nothing || return result
+    end
     if any(_jax_qr_object, args)
         if isempty(kw) && f === Matrix && length(args) == 1 && only(args).T <: _JaxImplicitQ
             q = only(args)
@@ -7600,6 +7625,7 @@ end
 
 function _jax_function_call(ctx::_JaxContext, ::typeof(vec), args::Vector{_PyVal})
     x = only(args)
+    _jax_packed_matrix(x) && return _jax_packed_vector(x)
     (_jax_rank(x.T) == 1 || _jax_ragged(x.T)) && return x
     _jax_is_array(x.T) || _jax_error("`vec` of a `", x.T, "`", _jax_where(ctx))
     E = eltype(x.T)
@@ -7702,8 +7728,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(reshape), args::Vector{_P
     # Records with a record layout keep their fields' lengths
     # (`_jax_reshape_records!`); only their own axis may not be padded.
     records = ctx.host === nothing && _jax_is_array(x.T) && _jax_is_tuple(eltype(x.T))
-    (records && x.origin isa _JaxRecordLayout ? isempty(x.origin.axis_extent) : isempty(x.extent)) ||
-        _jax_error("`reshape` of a padded (ragged) value", _jax_where(ctx))
+    padded = records && x.origin isa _JaxRecordLayout ? !isempty(x.origin.axis_extent) : !isempty(x.extent)
     packed = length(dims) == 1 && dims[1].T isa Type && dims[1].T <: Tuple
     types = packed ? (isconcretetype(dims[1].T) ? fieldtypes(dims[1].T) : nothing) :
         Tuple(_jax_is_colon(d) ? Colon : d.T for d in dims)
@@ -7714,6 +7739,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(reshape), args::Vector{_P
     count(T -> T === Colon, types) <= 1 ||
         _jax_error("`reshape` with more than one `Colon` dimension (Julia raises a ",
                    "`DimensionMismatch`)", _jax_where(ctx))
+    padded && return _jax_padded_reshape(ctx, x, dims, types)
     if records
         shape = packed ? dims[1].code : "(" * join((_jax_is_colon(d) ? "None" : d.code for d in dims), ", ") *
                                         (length(dims) == 1 ? ",)" : ")")
@@ -7764,6 +7790,12 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_Py
         return foldl((a, b) -> _jax_call(ctx, *, [a, b]), sizes)
     end
     _jax_columns(x.T) && return _jax_function_call(ctx, length, [_jax_column(x, 1)])
+    _jax_packed_matrix(x) && return _jax_function_call(ctx, length, [_jax_packed_vector(x)])
+    if x.T isa Type && x.T <: AbstractMatrix{<:Number} && !_jax_vector_like(x.T) &&
+       _jax_padded_axes(x) != 0
+        sizes = [_jax_padded_size(ctx, x, [_jax_literal(k)]) for k in 1:ndims(x.T)]
+        return foldl((a, b) -> _jax_call(ctx, *, [a, b]), sizes)
+    end
     isempty(x.extent) || _jax_ragged(x.T) ||
         return _jax_integer_interval(
             _PyVal(x.extent, Int, false, "", _py_atom(x.code) * ".shape[0]"),
@@ -7830,6 +7862,7 @@ function _jax_padded_size(ctx::_JaxContext, x::_PyVal, dims::Vector{_PyVal})
     R = _jax_rank(x.T)
     function entry(k)
         k > R && return _PyVal("1", Int, true)
+        _jax_packed_matrix(x) && return _PyVal(_py_atom(x.extent) * "[" * string(k - 1) * "]", Int)
         # An adjoint vector is stored as its one (second) axis.
         adjoint = _jax_adjoint_vector(x.T)
         adjoint && k == 1 && return _PyVal("1", Int, true)
@@ -8439,6 +8472,7 @@ end
 # Index with already translated index values (an integer, an integer array
 # or a `Bool` mask).
 function _jax_index_values(ctx::_JaxContext, x::_PyVal, indices::Vector{_PyVal})
+    _jax_packed_matrix(x) && return _jax_packed_index(ctx, x, indices)
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
     # On the host a ragged value is a list of arrays: `prepare_data` gathers
     # its rows as `x[i]` does (a selected data column, `pk_lloq[idx]`).
@@ -8907,6 +8941,7 @@ end
 _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false) =
     _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args; equal_sizes))
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
+    any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).
     if f isa _JaxStableHelper || f === Base.literal_pow
@@ -11719,7 +11754,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # A tuple-valued plate's entries keep which fields have a length: a field
     # without one is `None` in the cell's lengths, and has no extent there.
     cell_fields = Int[!ragged[i] ? 0 : _jax_tuple_valued(v.T) ? _jax_padded_fields(v) :
-                      mapped[i] && _jax_ragged(v.T) ? 1 : _jax_padded_axes(v)
+                      mapped[i] && _jax_ragged(v.T) ? _jax_cell_axes(v) : _jax_padded_axes(v)
                       for (i, v) in enumerate(inputs)]
     # `jax.vmap` hands an argument it does not map (`in_axes` `None`) to the
     # cell unchanged, also under `jax.jit`: a Python or NumPy value stays
@@ -12012,16 +12047,17 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         _jax_emit!(ctx, result * " = " * call)
         return [_PyVal(result, Array{E,R}, false, "", "", 0, layout)]
     end
-    # A cell returning a vector (or a square matrix, a law's covariance in a
-    # ragged cell) stacks along a new leading axis; a padded cell result
-    # carries its length (its size) per cell.
+    # Array cells stack along a new leading axis, with their lengths or
+    # packed shapes stacked alongside them.
     if E <: AbstractVector || E <: AbstractMatrix
         R == 1 || _jax_error("a plate of rank ", R, " whose cell returns an array", _jax_where(ctx))
         if eltype(E) <: Number
-            empty_value = "jnp.zeros((" * join(fill("0", ndims(E) + 1), ", ") *
+            rank = _jax_packed_matrix(want) ? 1 : ndims(E)
+            empty_value = "jnp.zeros((" * join(fill("0", rank + 1), ", ") *
                           "), dtype=" * _jax_dtype(eltype(E)) * ")"
+            lengths_shape = _jax_packed_matrix(want) ? "(0, 2)" : "(0,)"
             only(with_length) && (empty_value = "(" * empty_value *
-                ", jnp.zeros((0,), dtype=" * _jax_dtype(Int) * "))")
+                ", jnp.zeros(" * lengths_shape * ", dtype=" * _jax_dtype(Int) * "))")
             call = "(" * empty_value * " if " * empty * " else " * call * ")"
         end
         result = _jax_fresh(ctx, :plate_value)
@@ -12032,7 +12068,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
             # The cell's length in terms of the plate's arguments (an input's
             # lengths, or their gather by the plate index) keeps their link
             # to the input, whose flat positions a flattening reads.
-            lengths = result_extent(want.extent, lengths)
+            _jax_packed_matrix(want) || (lengths = result_extent(want.extent, lengths))
         else
             _jax_emit!(ctx, result * " = " * call)
             _jax_emit!(ctx, lengths * " = jnp.full((" * result * ".shape[0],), " * result *
@@ -12042,8 +12078,9 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
             # fills its rows.
             ctx.scope.flat_positions[lengths] = _JAX_FULL_ROWS
         end
-        isempty(outer_count) || return [_jax_group_value(result, Vector{E}, outer_count, lengths)]
-        return [_PyVal(result, Vector{E}, false, lengths)]
+        layout = only(with_length) && E <: AbstractMatrix ? _jax_matrix_cells(want) : nothing
+        isempty(outer_count) || return [_jax_group_value(result, Vector{E}, outer_count, lengths, layout)]
+        return [_PyVal(result, Vector{E}, false, lengths, "", 0, layout)]
     end
     E <: Number || _jax_error("a plate whose cell returns `", E, "` has no JAX translation yet",
                               _jax_where(ctx))
@@ -12103,6 +12140,10 @@ end
 function _jax_empty_record(v::_PyVal, shape::AbstractString; lengths::Bool = false)
     lengths && isempty(v.extent) && return "None"
     T = v.T
+    if _jax_packed_matrix(v)
+        inner = lengths ? " + (2,)" : " + (0,)"
+        return "jnp.zeros(" * shape * inner * ", dtype=" * _jax_dtype(lengths ? Int : eltype(T)) * ")"
+    end
     if _jax_is_tuple(T)
         return _jax_tuple_code([_PyVal(_jax_empty_record(_jax_record_field(v, k), shape; lengths), Any)
                                 for k in 1:fieldcount(T)])
@@ -14272,6 +14313,8 @@ end
 # A returned named tuple is a `dict` keyed by its field names.
 function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
     v.T === Union{} && return v # an unconditional diagnostic has no returned fields
+    arrays && (_jax_packed_matrix(v) || v.origin isa _JaxMatrixCells && v.origin.packed) &&
+        _jax_error("a packed matrix as a public JAX output", _jax_where(ctx))
     if ctx.host === nothing && _jax_eltype(v.T) === Char
         return _PyVal("jnp.asarray(" * v.code * ", dtype=jnp.uint32)", v.T, false,
                       v.extent, v.limit, v.padded, v.origin, v.field_extents)

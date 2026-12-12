@@ -1,0 +1,169 @@
+module JAXPackedMatrixTests
+using ReactiveKernels, Test
+include("jax_python.jl")
+const RK = ReactiveKernels
+
+# The same reshape is available to an extension that owns the block read.
+read_block(block, shape) = reshape(block, shape)
+function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(read_block),
+                               args::Vector{RK._PyVal})
+    RK._jax_function_call(ctx, reshape, args)
+end
+double_entries(M) = 2 .* M
+function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(double_entries),
+                               args::Vector{RK._PyVal})
+    RK._jax_elementwise_result(double_entries, args, "2 * (" * only(args).code * ")")
+end
+
+# One shape per block. Read it again in a separate plate, including an
+# order-sensitive entry: M[1,2] is at offset size(M,1), even for short rows.
+@traceable function matrix_score(M)
+    first_second = length(M) > 0 && size(M, 2) > 1 ? M[1, 2] : 0.0
+    last_entry = length(M) > 0 ? M[end] : 0.0
+    sum(exp.(M)) + first_second + last_entry + size(M, 1) + 10 * size(M, 2) + length(M)
+end
+@kernel packed_cells(a::Float64, blocks::Vector{Vector{Float64}},
+                     shapes::Vector{Tuple{Int,Int}}) = begin
+    matrices = plate(blocks, shapes) do block, shape
+        reshape(a .* block, shape)
+    end
+    scores = plate(matrices) do M
+        matrix_score(M)
+    end
+    total = sum(scores)
+    return total
+end
+
+@kernel packed_pair(a::Float64, blocks::Vector{Vector{Float64}},
+                    shapes::Vector{Tuple{Int,Int}}) = begin
+    scores = plate(blocks, shapes) do block, shape
+        M = reshape(a .* block, shape[1], shape[2])
+        A = read_block(block, shape)
+        sum(abs2, M .- A) + sum(vec(M))
+    end
+    total = sum(scores)
+    return total
+end
+
+# Square cells have one logical length shared by two physical axes.
+# Passing them to a second plate must preserve that distinction too.
+@kernel square_cells(a::Float64, blocks::Vector{Vector{Float64}}) = begin
+    matrices = plate(blocks) do block
+        (a .* block) .* block'
+    end
+    scores = plate(matrices) do M
+        sum(M) + size(M, 2) + length(M)
+    end
+    total = sum(scores)
+    return total
+end
+
+@kernel selected_cells(a::Float64, blocks::Vector{Vector{Float64}},
+                       shapes::Vector{Tuple{Int,Int}}, indices::Vector{Int}) = begin
+    matrices = plate(blocks, shapes) do block, shape
+        read_block(a .* block, shape)
+    end
+    scores = plate(indices) do i
+        M = double_entries(matrices[i])
+        sum(M) + size(M, 2)
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "jax_source: independent row and column counts in one plate" begin
+    blocks = [[0.1, 0.2, 0.3, 0.4], [-0.3, 0.7, 0.5]]
+    shapes = [(2, 2), (1, 3)]
+    data = (; blocks, shapes)
+    have = (:a, :blocks, :shapes)
+    src = jax_source(packed_cells; have, want = :total, data)
+    @test occursin("jax.vmap", string(src))
+    more = (; blocks = repeat(blocks, 8), shapes = repeat(shapes, 8))
+    @test string(src) == string(jax_source(packed_cells; have, want = :total, data = more))
+    if rk_jax_available()
+        a = 0.7
+        pair = jax_source(packed_pair; have, want = :total, data)
+        for (spec, module_src) in ((packed_cells, src), (packed_pair, pair))
+            native = prepare(spec; have, want = :total)
+            for (xs, ds) in ((blocks, shapes),
+                    ([blocks; [Float64[], Float64[]]], [(1, 4), (3, 1), (0, 5), (7, 0)]),
+                    ([Float64[]], [(0, 0)]))
+                result = rk_jax_evaluate(module_src, :kernel, (a, xs, ds);
+                                         grad = :joint, prepare = :arguments)
+                expected = native(a, xs, ds)
+                @test result.value ≈ expected
+                @test result.joint_value ≈ expected
+                derivative = sum(zip(xs, ds)) do (x, (m, n))
+                    spec === packed_cells ?
+                        sum(x .* exp.(a .* x)) + (m > 0 && n > 1 ? x[m + 1] : 0.0) +
+                            (isempty(x) ? 0.0 : last(x)) :
+                        2 * (a - 1) * sum(abs2, x) + sum(x)
+                end
+                @test result.grad ≈ derivative atol = 1e-12
+            end
+        end
+        # A product equal to the padded width is not enough for the short block.
+        bad = try
+            rk_jax_evaluate(src, :kernel, (a, blocks, [(2, 2), (2, 2)]); prepare = :arguments)
+        catch err
+            err
+        end
+        @test bad isa ErrorException
+        @test occursin("DimensionMismatch", sprint(showerror, bad))
+
+        square = jax_source(square_cells; have = (:a, :blocks), want = :total)
+        result = rk_jax_evaluate(square, :kernel, (a, blocks); grad = true)
+        @test result.value ≈ sum(a * sum(x)^2 + length(x) + length(x)^2 for x in blocks)
+        @test result.grad ≈ sum(sum(x)^2 for x in blocks)
+
+        indices = [2, 1, 1]
+        selected = jax_source(selected_cells; have = (have..., :indices), want = :total,
+                              data = (; blocks, shapes, indices))
+        result = rk_jax_evaluate(selected, :kernel, (a, blocks, shapes, indices);
+                                 grad = true, prepare = :arguments)
+        @test result.value ≈ sum(2 * a * sum(blocks[i]) + shapes[i][2] for i in indices)
+        @test result.grad ≈ 2 * sum(sum(blocks[i]) for i in indices)
+
+        # A pair of opposite skinny matrices needs n entries each. Check
+        # both physical storage and the size of the differentiated program.
+        mktempdir() do dir
+            write(joinpath(dir, "packed.py"), src)
+            driver = joinpath(dir, "structure.py")
+            write(driver, raw"""
+import jax
+import numpy as np
+import packed
+
+empty = packed.prepare_data(blocks=[], shapes=[])
+value, derivative = jax.jit(jax.value_and_grad(packed.kernel))(0.7, **empty)
+assert value == 0.0 and derivative == 0.0
+
+def inspect(jaxpr, width):
+    jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
+    count = len(jaxpr.eqns)
+    for eq in jaxpr.eqns:
+        for out in eq.outvars:
+            shape = getattr(out.aval, "shape", ())
+            assert shape.count(width) < 2 and width**2 not in shape, shape
+        for value in eq.params.values():
+            for child in value if isinstance(value, (tuple, list)) else (value,):
+                if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
+                    count += inspect(child, width)
+    return count
+
+counts = []
+for n, pairs in [(17, 1), (53, 8)]:
+    data = packed.prepare_data(blocks=[np.ones(n)] * (2 * pairs),
+                               shapes=[(1, n), (n, 1)] * pairs)
+    trace = jax.make_jaxpr(jax.value_and_grad(packed.kernel))(0.7, **data)
+    counts.append(inspect(trace, n))
+print("Packed matrix value and gradient equation counts", counts)
+assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
+    else
+        @test_skip false
+    end
+end
+end

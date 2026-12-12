@@ -205,6 +205,7 @@ const _MATRIX_CORE_TESTS = (
     "test_authored_loops.jl",
     "test_scan_seed_order.jl",
     "test_jax_source.jl",
+    "test_jax_packed_matrices.jl",
     "test_backend_arithmetic_parity.jl",
     "test_backend_declarations.jl",
     "test_backend_zero_axis_plate.jl",

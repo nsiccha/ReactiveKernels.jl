@@ -90,22 +90,22 @@ For a positional whole-function call, including an array-valued helper, define
 `_jax_function_call(ctx::_JaxContext, ::typeof(my_function), args::Vector{_PyVal})`.
 Qualify RK names with `ReactiveKernels`, as in the executable example below.
 
-These underscored names form the package extension interface. The context and vector annotations make the method more specific than RK's generic method. Selection precedes recorded/provider source and lowered-code translation, but follows applicable scalar/elementwise mappings. This hook registers positional calls, not keyword handling.
+The annotations specialize RK's generic method. This positional hook follows scalar/elementwise mappings and precedes recorded/provider source and lowered code. It leaves keywords untouched.
 
-Each `args[i]` describes an argument: `code` is its Python expression, `T` its Julia type. Parenthesize expressions when composing operators. Return a `_PyVal`, not a string or `nothing`; call `_jax_traceable_or_lowered(ctx, f, args)` for the generic hook's source fallback.
+Each argument has a Python expression `code` and Julia type `T`. Parenthesize operands. Return a `_PyVal` or call `_jax_traceable_or_lowered(ctx, f, args)` for source fallback.
 
-`_jax_result(f, args, expression)` infers the native result type from `f` and the argument types, preserving matrix rank for subsequent multiplication. The expression must implement that native result and shape. Shapes and numerical inputs remain runtime expressions, not sampled data. For elementwise whole-array calls preserving the arrays' axes, `_jax_elementwise_result(f, args, expression)` additionally carries padded-axis metadata.
+`_jax_result(f, args, expression)` infers the native result type and rank from the call. Implement that result and shape with runtime expressions. It carries an input extent without deriving new lengths or padding axes. For shape-preserving elementwise calls, `_jax_elementwise_result(f, args, expression)` also preserves padded axes and packed shapes.
 
 For changed shape or ragged structure, the full constructor is `_PyVal(code, T, static, extent, limit, padded)`. Short constructors default `static=false`, `extent=""`, `limit=""`, and `padded=0`.
 
 | Field | Meaning |
 | --- | --- |
 | `static::Bool` | Known as a Python value while JAX traces; it can decide Python control flow. A JAX array is not static merely because its inputs are constants. |
-| `extent::String` | Valid length of a padded row, or lengths of a ragged collection; empty for an unpadded value. |
+| `extent::String` | Valid row length, packed matrix shape pair or collection of lengths or shapes. Empty without padding. |
 | `limit::String` | Static upper-bound expression of a data-dependent integer, for loops and allocation; empty when absent. |
 | `padded::Int` | Bitmask of padded axes (bit `k-1` for axis `k`), implicit for a vector; for a tuple, of its fields with a length. |
 
-`_jax_result` carries an input extent to an array result without deriving new lengths or padding axes. Operations must account for padding and return their actual result metadata: copying input metadata cannot describe arbitrary reductions, reshapes or matrix functions. The matrix-exponential example takes an ordinary dense matrix, not a padded ragged row.
+Use `_jax_function_call(ctx, reshape, _PyVal[block, shape])` with a padded vector and integer pair, or pass separate dimensions. Blocks of lengths four and three can represent `(2,2)` and `(1,3)`. Use the emitter's `size`, `vec`, broadcast and reduction translations. Reading `code.shape` sees only flat column-major storage. The matrix-exponential example requires dense input.
 
 ### Host preparation and helpers
 
