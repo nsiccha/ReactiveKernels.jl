@@ -776,7 +776,19 @@ end
 # operand types, which native Enzyme reverse rejects
 # (`IllegalTypeAnalysisException` in `_typed_vcat`).
 const _NativeVectorView = Base.FastContiguousSubArray{<:Any,1,<:Vector}
-const _NativeVector = Union{Vector,_NativeVectorView}
+
+# A non-escaping vec of a dense matrix. The consumer sees one column and
+# reads the matrix directly, including when differentiating the copy.
+struct _LinearColumn{T} <: AbstractVector{T}
+    data::Matrix{T}
+end
+Base.size(x::_LinearColumn) = (length(x.data),)
+Base.IndexStyle(::Type{<:_LinearColumn}) = IndexLinear()
+Base.@propagate_inbounds Base.getindex(x::_LinearColumn, i::Int) = x.data[i]
+Base.dataids(x::_LinearColumn) = Base.dataids(x.data)
+Base.unaliascopy(x::_LinearColumn) = _LinearColumn(Base.unaliascopy(x.data))
+
+const _NativeVector = Union{Vector,_NativeVectorView,_LinearColumn}
 const _NativeMatrix = Union{Matrix,Base.ReshapedArray{<:Any,2,<:_NativeVectorView}}
 const _NativeCatOperand = Union{Number,_NativeVector,_NativeMatrix}
 const _NativeColumnOperand = Union{Number,_NativeVector}
@@ -845,6 +857,11 @@ end
 # (`test_native_concat_ad.jl`, "bound operands").  The typed element loop
 # differentiates there, empty operands included.
 @static if VERSION < v"1.11.0-"
+    @inline function _native_cat_block!(out::Array{T}, stride, row, column,
+                                        a::_LinearColumn{T}) where {T}
+        Base.unsafe_copyto!(out, column * stride + row + 1, a.data, 1, length(a))
+        out
+    end
     @inline function _native_cat_block!(out::Array{T}, stride, row, column,
                                         a::Array{T}) where {T}
         height = size(a, 1)
