@@ -187,6 +187,42 @@ end
     @test Base.invokelatest(prepare(hit), [1.0, 3.0]) == [2.0, 4.0]
 end
 
+captured_total(w) = @kernel begin
+    total = sum(w)
+end
+
+@testset "composition distinguishes the captures of copied operations" begin
+    RK = ReactiveKernels
+    w = [1.0]
+    part = RK.rename(captured_total(w), :total => :a)
+    original = compose(part, part)
+    copied = IdDict{Any,Nothing}(w => nothing)
+    kept = RK._build_program_kept(original, copied, IdDict{Any,Nothing}())
+    a, b = RK._build_memo_copy(kept), RK._build_memo_copy(kept)
+    recipe(spec) = only(spec.graph.recipes)
+    for spec in (original, kept.spec, a, b)
+        r = recipe(spec)
+        @test r.cse_key isa RK._KernelProvenanceKey
+        @test r.cse_key.captures === RK._kernel_provenance_captures(r.op)
+    end
+    @test recipe(a).cse_key !== recipe(b).cse_key
+    RK._kernel_provenance_captures(recipe(b).op).w[1] = 2.0
+    both = compose(a, RK.rename(b, :a => :b))
+    @test Base.invokelatest(prepare(both; have = Symbol[], want = (:a, :b))) == (1.0, 2.0)
+
+    # Composition uses the operation itself to distinguish plain callables.
+    graph = Graph()
+    total = value!(graph, :total, Float64)
+    RK.add!(graph, () => total, let data = w
+        () -> sum(data)
+    end)
+    raw = RK.KernelSpec(graph, Dict{Symbol,Value}(:total => total), [:total], Symbol[], [:total])
+    stored = RK._build_program_kept(compose(raw, raw), copied, IdDict{Any,Nothing}())
+    plain = recipe(RK._build_memo_copy(stored))
+    @test plain.cse_key[2] === plain.op
+    @test plain.cse_key[2] !== recipe(stored.spec).op
+end
+
 @testset "a staged declaration reads a changed type binding" begin
     RK = ReactiveKernels
     types = Module(gensym(:Types))

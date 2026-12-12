@@ -709,9 +709,17 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
     recipes = Vector{Recipe}(undef, length(g.recipes))
     nextop, nextsource = 1, 1
     for (i, r) in enumerate(g.recipes)
-        op, source = r.op, r.source
+        op, source, key = r.op, r.source, r.cse_key
         if nextop <= length(operations) && operations[nextop] == i
             op = _build_own(op, copies)
+            # Composition compares captures by identity. A key that still
+            # names the original captures would merge two independent copies.
+            if key isa _KernelProvenanceKey && op isa _KernelSourceOp
+                key = _KernelProvenanceKey(key.token, _kernel_provenance_captures(op))
+            elseif key isa Tuple && length(key) == 4 && key[1] === :kernel_plain_op &&
+                   key[2] === r.op
+                key = (:kernel_plain_op, op, key[3], key[4])
+            end
             nextop += 1
         end
         if nextsource <= length(sources) && sources[nextsource] == i
@@ -720,7 +728,7 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
         end
         ins = Tuple(Value[fresh[v.id] for v in r.inputs])
         outs = Tuple(Value[fresh[v.id] for v in r.outputs])
-        recipes[i] = Recipe(r.id, ins, outs, op, r.cost, r.cse_key, r.effectful, source)
+        recipes[i] = Recipe(r.id, ins, outs, op, r.cost, key, r.effectful, source)
     end
     producers = Dict{ValueId,Vector{Int}}()
     sizehint!(producers, length(g.producers))
