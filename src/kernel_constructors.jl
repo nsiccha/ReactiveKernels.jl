@@ -211,12 +211,15 @@ struct _BuildStep
     slots::Vector{Int}
 end
 
-# The prepared operation of one authored plate cell, kept from the last replay
-# that built it. `range` holds the cell's instructions, which touch no build
-# local outside it, and `result` the local that receives the operation. The
-# cell is a function of the constructor's own operands, its dynamic operands
-# `operands` (a child kernel or a recipe source) and the bindings `globals` it
-# reads, so `key` records those. Each build gets its own copy of `value`.
+# What a range of instructions built in the last replay that ran them: the
+# prepared operation of one authored plate cell, or the whole program
+# (`_BuildConstructor.whole`). `range` holds the instructions. A cell's touch
+# no build local outside it, and `result` is the local that receives its
+# operation. The result is a function of the constructor's own operands, its
+# dynamic operands `operands` (a child kernel or a recipe source) and the
+# bindings `globals` it reads, so `key` records those. Each build gets its own
+# copy of `value`. `used` says that a replay has copied the whole program kept
+# here (`_build_program_put!`).
 mutable struct _BuildMemo
     const range::UnitRange{Int}
     const result::Int
@@ -225,9 +228,10 @@ mutable struct _BuildMemo
     const lock::ReentrantLock
     key::Any
     value::Any
+    used::Bool
 end
 _BuildMemo(range, result, operands, globals) =
-    _BuildMemo(range, result, operands, globals, ReentrantLock(), nothing, nothing)
+    _BuildMemo(range, result, operands, globals, ReentrantLock(), nothing, nothing, false)
 
 struct _BuildConstructor
     steps::Vector{_BuildStep}
@@ -235,6 +239,9 @@ struct _BuildConstructor
     operands::Vector{Any}
     dynamic::Vector{Int}
     memos::Vector{_BuildMemo}
+    # The memo of the whole program; `nothing` when an instruction reads a
+    # binding that cannot be named.
+    whole::Union{Nothing,_BuildMemo}
 end
 
 function _build_callable(mod, form)
@@ -512,6 +519,16 @@ function _build_memos(steps, program, operands, dynamic, mod)
     memos
 end
 
+# The memo of the whole program: every instruction, every dynamic operand and
+# every binding an instruction reads. A replay that finds its key returns a
+# copy of the kept program and runs no instruction (`_replay_build`).
+function _build_program_memo(steps, program, operands, dynamic, mod)
+    globals = Tuple{Module,Symbol}[]
+    all(j -> _build_memo_globals!(globals, last(program.out[j]), operands, mod),
+        eachindex(steps)) || return nothing
+    _BuildMemo(1:length(steps), 0, copy(dynamic), unique!(globals))
+end
+
 # The bindings an instruction reads when it executes: `Core.getglobal` of a
 # module and name operand, and a reference into the evaluation module.
 function _build_memo_globals!(globals, @nospecialize(x), operands, mod)
@@ -531,9 +548,9 @@ function _build_memo_globals!(globals, @nospecialize(x), operands, mod)
     all(a -> _build_memo_globals!(globals, a, operands, mod), x.args)
 end
 
-# What a cell's operation depends on beyond the constructor. A child kernel
-# is compared by its revision, a recipe source by its expression, a binding by
-# its object (and a kernel's revision). `nothing`: the cell cannot be compared.
+# What a memo's result depends on beyond the constructor. A child kernel is
+# compared by its revision, a recipe source by its expression, a binding by
+# its object (and a kernel's revision). `nothing`: it cannot be compared.
 function _build_memo_key(memo::_BuildMemo, args)
     key = Any[]
     for i in memo.operands
@@ -557,6 +574,15 @@ _build_memo_same(a, b) = a === b
 _build_memo_same(a::Vector{Any}, b::Vector{Any}) =
     length(a) == length(b) && all(_build_memo_same(x, y) for (x, y) in zip(a, b))
 
+# A replay can install the source operand itself in an editable recipe.
+# Detach it only when saving the key. Bindings still compare by identity.
+function _build_own_sources!(key)
+    for i in eachindex(key)
+        x = key[i]
+        x isa Expr && (key[i] = _deepcopy_code(x, IdDict()))
+    end
+end
+
 function _build_memo_get(memo::_BuildMemo, key)
     stored, value = @lock memo.lock (memo.key, memo.value)
     stored !== nothing && _build_memo_same(stored, key) || return nothing
@@ -564,9 +590,9 @@ function _build_memo_get(memo::_BuildMemo, key)
 end
 
 function _build_memo_put!(memo::_BuildMemo, key, @nospecialize(value))
-    value isa _AuthoredPlateOp && getfield(value, :kernel) isa PreparedKernel ||
-        return nothing
-    kept = _build_memo_copy(value)
+    kept = _build_memo_kept(value)
+    kept === nothing && return nothing
+    _build_own_sources!(key)
     @lock memo.lock begin
         memo.key = key
         memo.value = kept
@@ -574,25 +600,259 @@ function _build_memo_put!(memo::_BuildMemo, key, @nospecialize(value))
     nothing
 end
 
-# A build's own instance of a kept cell operation. Like a freshly prepared
-# cell, it plans over a graph of its own, which a build may prepare or edit,
-# copied as `_plate_cell_plan` copies one. It shares the values, recipes,
+# What a memo keeps of a replay's result, which the replay's caller goes on to
+# use and may edit; `nothing` when the result cannot be kept.
+_build_memo_kept(@nospecialize(value)) = nothing
+_build_memo_kept(op::_AuthoredPlateOp) =
+    getfield(op, :kernel) isa PreparedKernel ? _build_memo_copy(op) : nothing
+
+# A graph with containers of its own over the same values and recipes, as
+# `_plate_cell_plan` copies one. A build may prepare or edit it.
+_build_memo_graph(g::Graph) = Graph(copy(g.values), copy(g.recipes),
+    Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
+    copy(g.aliases), g.version, nothing, copy(g.checks))
+
+# A build's own instance of a kept prepared kernel. Like a freshly prepared
+# one, it plans over a graph of its own. It shares the values, recipes,
 # operations and compiled program, as graphs that `merge`, `compose` and
 # `rename` derive share their recipes' operations: no build changes those.
-Base.@nospecializeinfer function _build_memo_copy(@nospecialize(op::_AuthoredPlateOp))
-    k = getfield(op, :kernel)::PreparedKernel
+Base.@nospecializeinfer function _build_memo_kernel(@nospecialize(k::PreparedKernel))
     p = getfield(k, :plan)
-    g = p.graph
-    graph = Graph(copy(g.values), copy(g.recipes),
-        Dict{ValueId,Vector{Int}}(id => copy(ids) for (id, ids) in g.producers),
-        copy(g.aliases), g.version, nothing, copy(g.checks))
-    plan = Plan(graph, copy(p.have), copy(p.want), copy(p.recipes), copy(p.producer),
-                p.cost, copy(p.candidates), copy(p.checks))
-    kernel = _executed_prepared_kernel(getfield(k, :f), getfield(k, :constants),
+    plan = Plan(_build_memo_graph(p.graph), copy(p.have), copy(p.want), copy(p.recipes),
+                copy(p.producer), p.cost, copy(p.candidates), copy(p.checks))
+    _executed_prepared_kernel(getfield(k, :f), getfield(k, :constants),
         getfield(k, :callables), getfield(k, :inputs), getfield(k, :outputs), plan,
         getfield(k, :ast), getfield(k, :lowered_recipes), _exact_signature(k),
         getfield(k, :rebinding), getfield(k, :simplify))
+end
+
+# A build's own instance of a kept cell operation.
+Base.@nospecializeinfer function _build_memo_copy(@nospecialize(op::_AuthoredPlateOp))
+    kernel = _build_memo_kernel(getfield(op, :kernel)::PreparedKernel)
     _kernel_new_instance(typeof(op), (kernel, getfield(op, :axis_checks)))::_AuthoredPlateOp
+end
+
+# ── A kept program ───────────────────────────────────────────────────
+#
+# A build that copies a kept program gets what a replay gives it. Two replays
+# share what belongs to the kernels the program calls, and every operation
+# that holds nothing of a build's own. Each replay makes the rest anew: its
+# values, graph and ports, the source of each recipe it assembles (lowering
+# keys a cache by the identity of a source, `_plate_branch_source_graphs`), a
+# prepared plate cell (`_build_memo_copy`), and an operation that it copied
+# from the constructor's operands, such as a lazy arm with the kernel of each
+# of its branches.
+
+# `spec` is a program as a replay built it, never handed out. `order` holds
+# its values' identities in allocation order. `operations` and `sources` are
+# the recipes whose operation, and whose source, each build gets anew.
+struct _KeptProgram
+    spec::KernelSpec
+    order::Vector{ValueId}
+    operations::Vector{Int}
+    sources::Vector{Int}
+end
+
+# Whether each build gets `x` anew: `x` holds a kernel, which plans over a
+# graph that a build may prepare or edit, or an object that the replay copied
+# from the constructor's operands (`copied`). `nothing` when `x` holds a
+# mutable object of another kind: whether replays share it is not known.
+Base.@nospecializeinfer function _build_anew(@nospecialize(x), copied::IdDict{Any,Nothing})
+    x isa Union{Symbol,String,Module,Type,Nothing,ValueNamespace} && return false
+    T = typeof(x)
+    isbitstype(T) && return false
+    (x isa PreparedKernel || x isa KernelSpec) && return true
+    if ismutabletype(T)
+        haskey(copied, x) && return true
+        # Code and plain data that every replay shares are never written.
+        (x isa Expr || (x isa Array && isbitstype(eltype(x)))) && return false
+        return nothing
+    end
+    isstructtype(T) || return false
+    anew = false
+    for i in 1:nfields(x)
+        isdefined(x, i) || return nothing
+        field = _build_anew(getfield(x, i), copied)
+        field === nothing && return nothing
+        anew |= field
+    end
+    anew
+end
+
+# A build's own instance of an operation of a kept program: a prepared plate
+# cell as the cell's memo gives one, and any other as a replay copies an
+# operand. `copies` is the build's table of copies, so that an object which
+# two of its operations or sources share is copied once.
+Base.@nospecializeinfer _build_own(@nospecialize(op), copies::IdDict) =
+    op isa _AuthoredPlateOp && getfield(op, :kernel) isa PreparedKernel ?
+        _build_memo_copy(op) : _deepcopy_code(op, copies)
+
+_build_fresh_value(v::Value{T}) where {T} = Value{T}(_next_value_id(), v.name, v.declaration)
+
+# An isomorphic copy of `spec` over fresh values, allocated in the order of
+# `order`, which is the order a replay allocates them in. The recipes in
+# `operations` get an operation of their own (`_build_own`) and those in
+# `sources` a copy of their source; both lists are sorted.
+Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelSpec),
+        order::Vector{ValueId}, operations::Vector{Int}, sources::Vector{Int})
+    g = getfield(spec, :graph)
+    fresh = Dict{ValueId,Value}()
+    values = Dict{ValueId,Value}()
+    sizehint!(fresh, length(order))
+    sizehint!(values, length(order))
+    for id in order
+        v = _build_fresh_value(g.values[id])
+        fresh[id] = v
+        values[v.id] = v
+    end
+    copies = IdDict()
+    recipes = Vector{Recipe}(undef, length(g.recipes))
+    nextop, nextsource = 1, 1
+    for (i, r) in enumerate(g.recipes)
+        op, source, key = r.op, r.source, r.cse_key
+        if nextop <= length(operations) && operations[nextop] == i
+            op = _build_own(op, copies)
+            # Composition compares captures by identity. A key that still
+            # names the original captures would merge two independent copies.
+            if key isa _KernelProvenanceKey && op isa _KernelSourceOp
+                key = _KernelProvenanceKey(key.token, _kernel_provenance_captures(op))
+            elseif key isa Tuple && length(key) == 4 && key[1] === :kernel_plain_op &&
+                   key[2] === r.op
+                key = (:kernel_plain_op, op, key[3], key[4])
+            end
+            nextop += 1
+        end
+        if nextsource <= length(sources) && sources[nextsource] == i
+            source = _deepcopy_code(source, copies)
+            nextsource += 1
+        end
+        ins = Tuple(Value[fresh[v.id] for v in r.inputs])
+        outs = Tuple(Value[fresh[v.id] for v in r.outputs])
+        recipes[i] = Recipe(r.id, ins, outs, op, r.cost, key, r.effectful, source)
+    end
+    producers = Dict{ValueId,Vector{Int}}()
+    sizehint!(producers, length(g.producers))
+    for (id, ids) in g.producers
+        producers[fresh[id].id] = copy(ids)
+    end
+    aliases = Dict{ValueId,ValueId}()
+    sizehint!(aliases, length(g.aliases))
+    for (a, b) in g.aliases
+        aliases[fresh[a].id] = fresh[b].id
+    end
+    graph = Graph(values, recipes, producers, aliases, g.version)
+    # Inlined calls also name body values in the check itself.
+    _kernel_clone_checks!(graph, fresh, g)
+    ports = Dict{Symbol,Value}()
+    sizehint!(ports, length(getfield(spec, :ports)))
+    for (name, v) in getfield(spec, :ports)
+        ports[name] = fresh[v.id]
+    end
+    KernelSpec(graph, ports, copy(getfield(spec, :port_order)),
+        copy(getfield(spec, :have_names)), copy(getfield(spec, :want_names)),
+        getfield(spec, :call_signature))
+end
+
+# The recipe sources and operations of the kernels that a program's key
+# names. A replay that splices such a kernel into its program shares them
+# with the kernel, and so with every other build.
+function _build_key_parts(memo::_BuildMemo, args)
+    theirs = IdDict{Any,Nothing}()
+    function add(@nospecialize(spec::KernelSpec))
+        for r in getfield(spec, :graph).recipes
+            isbits(r.source) || (theirs[r.source] = nothing)
+            isbits(r.op) || (theirs[r.op] = nothing)
+        end
+    end
+    for i in memo.operands
+        x = args[i]
+        x isa KernelSpec && add(x)
+    end
+    for (m, n) in memo.globals
+        binding = _global_value(m, n)
+        binding === nothing && continue
+        value = something(binding)
+        value isa KernelSpec && add(value)
+    end
+    theirs
+end
+
+# The program to keep of a replay's result, or `nothing` when one of its
+# operations holds a mutable object that replays may share or make anew.
+# `copied` holds the objects that the replay copied from the constructor's
+# operands, and `theirs` the parts of the kernels the program calls.
+Base.@nospecializeinfer function _build_program_kept(@nospecialize(spec::KernelSpec),
+        copied::IdDict{Any,Nothing}, theirs::IdDict{Any,Nothing})
+    g = getfield(spec, :graph)
+    operations, sources = Int[], Int[]
+    for (i, r) in enumerate(g.recipes)
+        op, source = r.op, r.source
+        if !haskey(theirs, op)
+            anew = _build_anew(op, copied)
+            anew === nothing && return nothing
+            anew && push!(operations, i)
+        end
+        source isa Union{Symbol,String,Module,Type,Nothing} || isbits(source) ||
+            haskey(theirs, source) || push!(sources, i)
+    end
+    kept = _build_program_copy(spec, sort!(collect(keys(g.values))), operations, sources)
+    _KeptProgram(kept, sort!(collect(keys(getfield(kept, :graph).values))), operations, sources)
+end
+
+# A build's own instance of a kept program.
+_build_memo_copy(program::_KeptProgram) =
+    _build_program_copy(program.spec, program.order, program.operations, program.sources)
+
+# A copy of the program kept under `key`, or `nothing`.
+function _build_program_get(memo::_BuildMemo, key)
+    program = @lock memo.lock begin
+        value = memo.value
+        value isa _KeptProgram && _build_memo_same(memo.key, key) || return nothing
+        memo.used = true
+        value
+    end
+    _build_memo_copy(program)
+end
+
+# Record the program a replay built under `key`. Keeping it costs a copy of
+# the program, which pays when a later replay has the same key. Builds that
+# each bring a child kernel of their own never have: they share the
+# instructions and nothing else. So a program is kept when none was recorded
+# before, when its key is the recorded one, or when the kept program was
+# copied since it was kept; otherwise only the key is recorded, and a replay
+# that repeats it keeps its program. `false` records a program that cannot be
+# kept (`_build_program_kept`). `copies` is the replay's table of the operands
+# it copied, and `args` holds its operands.
+function _build_program_put!(memo::_BuildMemo, key, @nospecialize(spec::KernelSpec),
+        copies::IdDict, args)
+    keep = @lock memo.lock begin
+        stored, value = memo.key, memo.value
+        if stored === nothing
+            true
+        elseif _build_memo_same(stored, key)
+            value === nothing
+        else
+            value isa _KeptProgram && memo.used
+        end
+    end
+    kept = nothing
+    if keep
+        copied = IdDict{Any,Nothing}()
+        for x in values(copies)
+            copied[x] = nothing
+        end
+        kept = something(_build_program_kept(spec, copied, _build_key_parts(memo, args)), false)
+    end
+    _build_own_sources!(key)
+    @lock memo.lock begin
+        same = memo.key !== nothing && _build_memo_same(memo.key, key)
+        # A concurrent replay of the same key may have recorded its program.
+        same && !keep && return nothing
+        memo.key = key
+        memo.value = kept
+        memo.used = false
+    end
+    nothing
 end
 
 function _stage_build(mod, definition, count)
@@ -611,7 +871,8 @@ function _stage_build(mod, definition, count)
     dynamic = findall(x -> x isa Union{_BuildRecipeOperand,_BuildRecipeSource}, operands)
     steps, local_count, program = _build_program(mod, form)
     memos = _build_memos(steps, program, operands, dynamic, mod)
-    _BuildConstructor(steps, local_count, operands, dynamic, memos)
+    whole = _build_program_memo(steps, program, operands, dynamic, mod)
+    _BuildConstructor(steps, local_count, operands, dynamic, memos, whole)
 end
 
 # Expansion of a nested child (e.g. a call inside a plate) reads the child's
@@ -637,11 +898,7 @@ function _current_build_operation(mod, rhs, @nospecialize(f))
 end
 
 function _replay_build(entry::_BuildConstructor, mod, calls)
-    # Recipe sources and embedded endpoint fragments can be edited through a
-    # returned graph. The owner keeps its own operands, including during a
-    # concurrent replay. Each returned spec owns its prepared graph.
-    memo = IdDict()
-    args = Any[_deepcopy_code(x, memo) for x in entry.operands]
+    args = Vector{Any}(undef, length(entry.operands))
     for i in entry.dynamic
         slot = entry.operands[i]
         if slot isa _BuildRecipeSource
@@ -651,7 +908,26 @@ function _replay_build(entry::_BuildConstructor, mod, calls)
             args[i] = _current_build_operation(mod, rhs, f)
         end
     end
-    _run_build_steps(entry.steps, entry.local_count, args, entry.memos)
+    # The program of the last replay with these dynamic operands and bindings
+    # is the program this replay would build: the caller gets a copy of it,
+    # with its own instance of everything a replay makes anew.
+    whole = entry.whole
+    key = whole === nothing ? nothing : _build_memo_key(whole, args)
+    if key !== nothing
+        kept = _build_program_get(whole, key)
+        kept === nothing || return kept
+    end
+    # Recipe sources and embedded endpoint fragments can be edited through a
+    # returned graph. The owner keeps its own operands, including during a
+    # concurrent replay. Each returned spec owns its prepared graph.
+    copies = IdDict()
+    dynamic = BitSet(entry.dynamic)
+    for (i, x) in enumerate(entry.operands)
+        i in dynamic || (args[i] = _deepcopy_code(x, copies))
+    end
+    spec = _run_build_steps(entry.steps, entry.local_count, args, entry.memos)
+    key === nothing || _build_program_put!(whole, key, spec, copies, args)
+    spec
 end
 
 function _run_build_steps(steps, local_count, args, memos=_BuildMemo[])
