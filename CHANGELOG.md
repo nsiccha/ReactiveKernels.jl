@@ -46,8 +46,18 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   ```
 
   The same holds for a second producer of a tuple output
-  (`@recipe (y, dy::Float64) = sincos(x)`) and for statements inside an
-  endpoint method body.
+  (`@recipe (y, dy::Float64) = sincos(x)`). An input written on its own
+  line (`x` or `x::Float64`) has the same protection as a signature argument.
+  Declare the input first. In a pure endpoint, give a new value its own
+  name if the original name belongs to an owner port.
+- **Breaking.** A final bare name computed by a plain assignment selects
+  that value as the result. In 0.1 it added a positional input, hiding the
+  computation. Write `return total` for the same result on both releases.
+  To supply `total` as an input with an alternative producer, declare it
+  above the producer and use `@recipe total = …`.
+- **Breaking.** `return (y,)` returns a one-element tuple and `return y, y`
+  keeps both entries. Use `return y` to get the value alone. Explicit
+  selections such as `prepare(k; want = :y)` still work.
 - **Breaking:** a statement that reads a name only a later statement defines
   is refused, as Julia's `UndefVarError` would be (decision `1c6l3c5`,
   "Require definition before use"). A name in the signature, on an input line
@@ -70,6 +80,12 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   `t = 2v; t = t + 1; t` returned `2v` where Julia returns `2v + 1`. An
   indexed write in an `@plate for` or `@scan` body (`out[i] = ...`) declares
   elements of an output, not a name, and is unaffected.
+  These checks follow the Julia binding, including imported aliases of
+  `plate` and `scan`. An unrelated function with the same name keeps its
+  own behavior. Use a fresh name inside a cell or step when computing from
+  an enclosing value. To carry an update between steps, use the carry
+  argument and return the new carry from `scan`. A plate branch that
+  builds recipes follows the same rules as the surrounding cell.
 - **Breaking:** `jax_source` and `js_source` return `v'`, `transpose(v)` and
   `v' * M` as one-row matrices, including a 1×0 row for an empty vector.
   Return `vec(v' * M)` to request a vector. `js_run` also decodes a returned
