@@ -15,6 +15,68 @@ counted_log(x) = (arm_calls[] += 1; log(x))
     total::Float64 = sum(pointwise)
 end
 
+# The comparison reads a bound column and a number written in the cell.
+# Keep the number in the selected arm too. Negative z is valid on the other arm.
+@kernel written_cutoff(x::Vector{Float64}, y::Vector{Int}) = begin
+    pointwise = plate(x, y) do z, i
+        limit = 2
+        cell::Float64 = i <= limit ? log(z) + limit : -z
+        cell
+    end
+    total::Float64 = sum(pointwise)
+end
+
+@kernel shared_cutoff(x::Vector{Float64}, y::Vector{Float64}, chosen::Bool) = begin
+    cs = plate(x, y, chosen) do a, b, yes
+        limit = 2.0
+        value::Float64 = yes ? a + b : limit
+        value
+    end
+    total::Float64 = sum(cs)
+end
+
+@kernel typed_cutoff(x::Vector{Float64}, y::Vector{Int}) = begin
+    cs = plate(x, y) do a, b
+        limit::Float64 = 2
+        value::Float64 = b <= limit && limit isa Float64 ? a : -a
+        value
+    end
+    total::Float64 = sum(cs)
+end
+
+const cutoff_calls = Ref(0)
+const cutoff_flip = Ref(false)
+function changing_cutoff(i, limit)
+    cutoff_calls[] += 1
+    xor(i <= limit, cutoff_flip[])
+end
+@kernel observed_cutoff(x::Vector{Float64}, y::Vector{Int}) = begin
+    cs = plate(x, y) do z, i
+        limit = 2
+        value::Float64 = changing_cutoff(i, limit) ? z : -z
+        value
+    end
+    return cs
+end
+
+@kernel throwing_cutoff(x::Vector{Float64}, y::Vector{Int}) = begin
+    cs = plate(x, y) do z, i
+        limit = 2
+        value::Float64 = sqrt(i) <= limit ? log(z) : -z
+        value
+    end
+    return cs
+end
+
+@kernel two_domains(x::Vector{Float64}, y::Vector{Int}) = begin
+    cs = plate(x, y) do z, i
+        limit = 2
+        value::Float64 = i <= limit ? log(z) : sqrt(z)
+        value
+    end
+    return cs
+end
+
 # The counted `log` in the arm reads only the shared number `s`; it is the same
 # on every lane that takes the arm.
 @kernel guarded_counted_shared(x::Vector{Float64}, y::Vector{Float64}, s::Float64) = begin
