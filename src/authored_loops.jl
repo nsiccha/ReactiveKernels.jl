@@ -46,6 +46,19 @@ _kernel_is_plate_loop(mod, ex) =
     ex isa Expr && ex.head === :macrocall && length(ex.args) >= 3 &&
     _kernel_loop_macro(mod, ex.args[1], _PLATE_MACRO, var"@plate")
 
+# Validation and lowering must recognize the same imported aliases, qualified
+# names and GlobalRefs. A different module can own its own `plate` or `scan`.
+function _kernel_call_binding(mod, call, locals = ())
+    Meta.isexpr(call, :call) && !isempty(call.args) || return nothing
+    callee = call.args[1]
+    root = callee
+    while Meta.isexpr(root, :., 2)
+        root = root.args[1]
+    end
+    root isa Symbol && root in locals && return nothing
+    mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing
+end
+
 # A plate cell, a scan step and a loop body read as the Julia closure or loop
 # body they are written as: a plain assignment does not rebind a name the body
 # assigns above or one of its arguments, and a statement reads no name only a
@@ -53,14 +66,16 @@ _kernel_is_plate_loop(mod, ex) =
 # `0qvzfus`). A cell's statements become recipes, so a second assignment would
 # otherwise be an alternative producer the planner does not select. Checked on
 # the body as written, before the loops are desugared.
-function _kernel_check_cell_bodies(ex, mod)
+function _kernel_check_cell_bodies(ex, mod, outer)
     ex isa Expr || return nothing
-    if ex.head === :do && ex.args[1] isa Expr && ex.args[1].head === :call &&
-       _kernel_cell_callee(ex.args[1].args[1])
-        _kernel_check_cell_lambda(ex.args[2], ex.args[1].args[1])
-    elseif ex.head === :call && _kernel_cell_callee(ex.args[1]) && length(ex.args) >= 2 &&
-           ex.args[2] isa Expr && ex.args[2].head === :->
-        _kernel_check_cell_lambda(ex.args[2], ex.args[1])
+    ex.head in (:quote, :inert) && return nothing
+    if Meta.isexpr(ex, :do, 2)
+        _kernel_check_cell_lambda(ex.args[2], ex.args[1], mod, outer)
+    elseif ex.head === :call && length(ex.args) >= 2
+        # A semicolon puts the keyword block before the first positional.
+        first_arg = Meta.isexpr(ex.args[2], :parameters) ? 3 : 2
+        length(ex.args) >= first_arg &&
+            _kernel_check_cell_lambda(ex.args[first_arg], ex, mod, outer)
     elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
         loop = ex.args[end]
         _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
@@ -72,9 +87,15 @@ function _kernel_check_cell_bodies(ex, mod)
             _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
                                           "an `@scan` loop body")
         end
+    elseif Meta.isexpr(ex, :->, 2)
+        # A nested cell can capture the enclosing lambda's arguments and
+        # its locals as well as ports from the enclosing kernel.
+        inner = union(outer, _kernel_plate_cell_locals(ex.args[2]))
+        _kernel_collect_binders!(inner, ex.args[1])
+        return _kernel_check_cell_bodies(ex.args[2], mod, inner)
     end
     for a in ex.args
-        _kernel_check_cell_bodies(a, mod)
+        _kernel_check_cell_bodies(a, mod, outer)
     end
     nothing
 end
@@ -84,10 +105,6 @@ end
 _kernel_binds_names(lhs) = lhs isa Symbol ||
     (lhs isa Expr && lhs.head === :(::) && length(lhs.args) == 2 && lhs.args[1] isa Symbol) ||
     (lhs isa Expr && lhs.head === :tuple && all(_kernel_binds_names, lhs.args))
-
-_kernel_cell_callee(f) = f === :plate || f === :scan ||
-    (f isa Expr && f.head === :. && length(f.args) == 2 &&
-     f.args[2] isa QuoteNode && f.args[2].value in (:plate, :scan))
 
 function _kernel_loop_variables(spec)
     spec isa Expr && spec.head === :(=) || return Set{Symbol}()
@@ -109,16 +126,17 @@ function _kernel_collect_binders!(names, ex)
     names
 end
 
-function _kernel_check_cell_lambda(lambda, callee)
-    lambda isa Expr && lambda.head === :-> || return nothing
+function _kernel_check_cell_lambda(lambda, call, mod, outer)
+    Meta.isexpr(lambda, :->, 2) || return nothing
+    callee = _kernel_call_binding(mod, call, outer)
+    (callee === plate || callee === scan) || return nothing
     params = Set{Symbol}()
     _kernel_collect_binders!(params, lambda.args[1])
-    what = (callee === :scan || (callee isa Expr && callee.args[2].value === :scan)) ?
-        "a scan step" : "a plate cell"
-    _kernel_check_cell_statements(lambda.args[2], params, what)
+    what = callee === scan ? "a scan step" : "a plate cell"
+    _kernel_check_cell_statements(lambda.args[2], params, what, outer)
 end
 
-function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String)
+function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, outer = ())
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
     assignments = Any[]
@@ -136,7 +154,7 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String)
         a = assignments[index]
         reads = _kernel_free_ports(a === nothing ? raw : a.args[2], local_names)
         for name in reads
-            (name in assigned || name in params) && continue
+            (name in assigned || name in params || name in outer) && continue
             later = findfirst(b -> b !== nothing && name in _kernel_assignment_targets(b),
                               assignments[index+1:end])
             later === nothing && continue
@@ -151,10 +169,12 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String)
         names = _kernel_assignment_targets(a)
         if a === raw
             for name in names
-                (name in assigned || name in params) || continue
+                (name in assigned || name in params || name in outer) || continue
                 throw(ArgumentError(string(
                     "@kernel: in ", what, ", `", name, "` is ",
-                    name in assigned ? "assigned twice" : "an argument of the body and is assigned",
+                    name in assigned ? "assigned twice" :
+                    name in params ? "an argument of the body and is assigned" :
+                    "captured from the enclosing scope and is assigned",
                     " (`", _kernel_shown_statement(a), "`). Its statements are recipes, not statements that run in order, ",
                     "so this assignment would not replace the value as it does in Julia. ",
                     "Give the new value its own name.")))
