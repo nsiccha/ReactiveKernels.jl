@@ -384,6 +384,10 @@ class _RKIndexedGraph:
         if name == 'platform_index':
             # The device selector is a scalar with no inputs.
             return eq.primitive.bind(**p)
+        if name == 'layout_constraint':
+            # PreparedData pins the full array's storage order. Selected
+            # coordinates are unchanged and can have a different rank.
+            return arg(0, index)
         if name == 'cond':
             # A broadcast arm can supply the requested coordinates with a
             # scalar or a smaller grid. The switch must join equal shapes.
@@ -422,6 +426,26 @@ class _RKIndexedGraph:
             return arg(0, _rk_child_index(orig, np.argsort(order)))
         if name == 'iota':
             return jnp.asarray(index[p['dimension']], dtype=p['dtype'])
+        if name == 'pad':
+            sizes = args[0].aval.shape
+            if 0 in sizes:
+                return jnp.broadcast_to(arg(1, ()), _rk_lane_shape(index))
+            coords, valid = [], True
+            for i, n, (low, high, interior) in zip(index, sizes, p['padding_config']):
+                if low == high == interior == 0:
+                    coords.append(i)
+                    continue
+                # Undo edge padding (negative for cropping) and the gaps
+                # between entries. Only source positions contribute gradients
+                # to the array. Other positions contribute to the pad value.
+                at = i - low
+                if interior:
+                    valid = valid & (at % (interior + 1) == 0)
+                    at = at // (interior + 1)
+                clipped = jnp.clip(at, 0, n - 1)
+                coords.append(clipped)
+                valid = valid & (at == clipped)
+            return jnp.where(valid, arg(0, tuple(coords)), arg(1, ()))
         if name == 'concatenate':
             axis = p['dimension']
             at = index[axis]
@@ -444,19 +468,32 @@ class _RKIndexedGraph:
             return result
         if name == 'gather':
             dims = p['dimension_numbers']
+            fill = p['mode'] == jax.lax.GatherScatterMode.FILL_OR_DROP
+            if not fill and p['mode'] not in (jax.lax.GatherScatterMode.CLIP,
+                                              jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS):
+                raise NotImplementedError("indexed JAX gather mode " + str(p['mode']))
             indices = tuple(i for j, i in enumerate(index) if j not in dims.offset_dims)
             starts = [0] * len(args[0].aval.shape)
+            valid = True
             for j, d in enumerate(dims.start_index_map):
                 start = arg(1, indices + (j,))
-                if p['mode'] not in (jax.lax.GatherScatterMode.CLIP,
-                                     jax.lax.GatherScatterMode.PROMISE_IN_BOUNDS):
-                    raise NotImplementedError("indexed JAX gather mode " + str(p['mode']))
+                if fill:
+                    # Use signed coordinates for shape bounds and offsets. An
+                    # unsigned start that wraps negative is out of range either way.
+                    start = start.astype(int)
                 starts[d] = jnp.clip(start, 0, args[0].aval.shape[d] - p['slice_sizes'][d])
+                if fill:
+                    # The whole window must fit, even for a request for its first entry.
+                    valid = valid & (start == starts[d])
             for d, e in zip(dims.operand_batching_dims, dims.start_indices_batching_dims):
                 starts[d] = indices[e]
             offsets = iter(_rk_child_index(index, dims.offset_dims))
-            return arg(0, tuple(s if d in dims.collapsed_slice_dims or d in dims.operand_batching_dims
-                                else s + next(offsets) for d, s in enumerate(starts)))
+            coords = tuple(s if d in dims.collapsed_slice_dims or d in dims.operand_batching_dims
+                           else s + next(offsets) for d, s in enumerate(starts))
+            value = arg(0, coords)
+            if fill:
+                return jnp.where(valid, value, jnp.asarray(p['fill_value'], dtype=value.dtype))
+            return value
         if name == 'dot_general':
             contractions, batches = p['dimension_numbers']
             lane_shape = _rk_lane_shape(index)
@@ -551,7 +588,8 @@ _RK_CUMULATIVE = {'cumsum', 'cumprod', 'cummax', 'cummin', 'cumlogsumexp'}
 _RK_WHOLE = {'scan', 'while', 'scatter', 'scatter-add', 'scatter-mul', 'scatter-min', 'scatter-max'}
 
 
-_RK_REDUCTIONS = {'reduce_sum', 'reduce_max', 'reduce_min', 'reduce_prod', 'reduce_or', 'reduce_and'}
+_RK_REDUCTIONS = {'reduce_sum', 'reduce_max', 'reduce_min', 'reduce_prod', 'reduce_or', 'reduce_and',
+                  'argmax'}
 
 
 _RK_POINTWISE = {
