@@ -405,3 +405,131 @@ print("Float32/Float64 allocation and conversion dtypes passed on device and hos
         end
     end
 end
+
+# Ordinary Julia helpers expose the store as Base.materialize! on an SSA
+# copy of the slot, and read the slot again in sum.
+function jax_promoted_sum(s, a)
+    w = Vector{float(promote_type(eltype(s), eltype(a)))}(undef, length(s))
+    w .= s .+ a
+    sum(w)
+end
+function jax_similar_sum(s, a)
+    w = similar(s, length(s))
+    w .= s .+ a
+    sum(w)
+end
+function jax_repeated_sum(s, a)
+    T = float(promote_type(eltype(s), eltype(a)))
+    w = zeros(T, length(s))
+    v = w
+    w .= s .+ a
+    if a > 0
+        v .*= 2
+    end
+    sum(w)
+end
+@kernel jax_local_buffers(s, a) = begin
+    control = sum(s .+ a)
+    promoted = jax_promoted_sum(s, a)
+    alike = jax_similar_sum(s, a)
+    repeated = jax_repeated_sum(s, a)
+end
+@kernel jax_promoted_rows(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    parts = plate(rows) do s
+        jax_promoted_sum(s, a)
+    end
+    total = sum(parts)
+end
+@kernel jax_bad_float(x::Float64) = begin
+    bad = x + one(float(String))
+end
+function jax_write_input(s, a)
+    s .= s .+ a
+    sum(s)
+end
+@kernel jax_unowned_buffer(s::Vector{Float64}, a::Float64) = jax_write_input(s, a)
+function jax_write_after_view(s, a)
+    w = zeros(length(s))
+    v = view(w, :)
+    w .= s .+ a
+    sum(v)
+end
+@kernel jax_borrowed_buffer(s::Vector{Float64}, a::Float64) = jax_write_after_view(s, a)
+
+@testset "JAX promoted temporaries in plain Julia helpers" begin
+    spec = jax_local_buffers
+    have = (:s, :a)
+    types = (s=Vector{Float64}, a=Float64)
+    functions = (control=:control, promoted=:promoted, alike=:alike, repeated=:repeated)
+    src = jax_source(spec; have, types, functions)
+    @test !occursin("<type", string(src))
+    mixed = jax_source(spec; have, types=(s=Vector{Float32}, a=Float64), want=:promoted)
+    single = jax_source(spec; have, types=(s=Vector{Float32}, a=Float32), want=:promoted)
+    integers = jax_source(spec; have, types=(s=Vector{Int}, a=Int), want=:promoted)
+    ragged = jax_source(jax_promoted_rows; have=(:a, :rows), want=:total)
+    for (s, a) in ((Float64[], 0.1), ([0.3, -0.5], 0.1), ([2., -1., 4.], -0.5))
+        saved = copy(s)
+        ref = sum(s .+ a)
+        @test spec(s, a) == (ref, ref, ref, (a > 0 ? 2 : 1) * ref)
+        @test s == saved
+    end
+    # Invalid Julia type calls carry the recipe, like other unsupported calls.
+    err = try
+        jax_source(jax_bad_float; have=(:x,), want=:bad)
+    catch e
+        e
+    end
+    @test err isa JAXEmissionError
+    @test occursin("float(String)", sprint(showerror, err))
+    @test occursin("in recipe `bad =", sprint(showerror, err))
+    # A caller's array is shared. Rebinding only the helper's argument would
+    # drop the observable write at the call boundary.
+    @test_throws JAXEmissionError jax_source(jax_unowned_buffer; have)
+    # A previously created view would otherwise read the old zeros.
+    @test_throws JAXEmissionError jax_source(jax_borrowed_buffer; have)
+
+    if rk_jax_available()
+        mktempdir() do dir
+            for (name, m) in (("buffers", src), ("mixed", mixed), ("single", single),
+                              ("integers", integers), ("ragged", ragged))
+                write(joinpath(dir, name * ".py"), m)
+            end
+            write(joinpath(dir, "check.py"), raw"""
+import jax
+import numpy as np
+import buffers, mixed, single, integers, ragged
+
+for f in (buffers.control, buffers.promoted, buffers.alike, buffers.repeated):
+    evaluate = jax.jit(jax.value_and_grad(f, argnums=(0, 1)))
+    for n, a in ((0, 0.25), (1, -0.75), (3, 0.5), (37, -1.25)):
+        s = np.arange(n, dtype=np.float64) - 0.5
+        saved = s.copy()
+        factor = 2 if f is buffers.repeated and a > 0 else 1
+        expected = factor * (s + a).sum()
+        assert f(s, a) == expected
+        result, (ds, da) = evaluate(s, a)
+        assert result == expected and da == factor * n
+        np.testing.assert_array_equal(ds, np.full(n, factor))
+        np.testing.assert_array_equal(s, saved)
+    # A longer input must not replicate the broadcast or its reverse body.
+    counts = [len(jax.make_jaxpr(jax.value_and_grad(f))(np.ones(n), 0.5).jaxpr.eqns)
+              for n in (3, 97)]
+    assert counts[1] < 2 * counts[0], counts
+
+for m, s, a, dtype in ((mixed, np.ones(3, np.float32), np.float64(2**-30), np.float64),
+                        (single, np.ones(3, np.float32), np.float32(0.25), np.float32),
+                        (integers, np.arange(3), 2, np.float64)):
+    result = jax.jit(m.kernel)(s, a)
+    assert result.dtype == dtype and result == (s + a).sum(), result
+rows = np.array([[0., 0., 0.], [2., 2., 2.], [1., 2., 3.]])
+lengths = np.array([0, 1, 3])
+total, da = jax.jit(jax.value_and_grad(ragged.kernel))(0.5, rows, lengths)
+assert total == 10 and da == 4, (total, da)
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`;
+                stdout=stdout, stderr=stderr))
+        end
+    else
+        @test_skip false
+    end
+end

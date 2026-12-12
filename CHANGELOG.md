@@ -21,6 +21,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.680
+
+- `jax_source` resolves `float(promote_type(eltype(s), eltype(a)))` as a
+  Julia type. Plain Julia helpers can fill a fresh numerical array with
+  `w .= s .+ a` and read it again, including arrays allocated with
+  `Vector{T}(undef, length(s))` or `similar(s, length(s))`. Invalid
+  `float` and `promote_type` calls report the expression and recipe in
+  a `JAXEmissionError`.
+
 ## 0.1.679
 
 - `jax_source(...; rejecting = (:log_density,), runtime_checks = :nan)`
