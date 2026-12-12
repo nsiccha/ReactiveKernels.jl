@@ -21,6 +21,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.686
+
+- Portable C++ entries can return complete nested numerical arrays alone or
+  alongside other results. One query sizes the caller's descriptor tables
+  and contiguous value buffers, including empty and ragged shapes.
+  The R and WebAssembly bindings return lists and arrays that another entry
+  can consume directly. Existing flat signatures are unchanged.
+
 ## 0.1.685
 
 - `prepare_ad` now passes strict type checks for non-allocating kernels

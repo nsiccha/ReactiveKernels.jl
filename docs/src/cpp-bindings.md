@@ -1,16 +1,14 @@
 # R and WebAssembly bindings
 
-This guide continues [C++ gradient entries](cpp-gradient.md). Three functions
-write the code that calls a portable entry from R or from JavaScript
-(ReactiveKernels 0.1.548 and later):
+Portable [C++ entries](cpp-gradient.md) have R and JavaScript bindings
+from ReactiveKernels 0.1.548.
 
-- `cpp_r_bindings` writes C functions for R's `.Call`;
-- `cpp_r_registration` registers them in an R package;
+- `cpp_r_bindings` writes C functions for R's `.Call`.
+- `cpp_r_registration` registers them in an R package.
 - `cpp_wasm_bindings` writes a C export shim for a wasm32 module and an ES
   module that calls it.
 
-They use the argument layout that writes the entry's C header, so no header
-is parsed and no input description is kept by hand.
+They share the C header generator's argument layout.
 
 ## Entries
 
@@ -42,9 +40,7 @@ print(cpp_header(entry))
 For a model built with `@rkppl`, `cpp_entry(built, plan; want, name, gradient)`
 returns an entry ([C++ of a probabilistic program](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/cpp-rkppl)).
 
-Entries that use [aggregate records](cpp-aggregate.md) (tuple, named tuple
-or matrix inputs or results, or several WANTs) are bound as well, from
-ReactiveKernels 0.1.551; see [Records](#Records) below.
+[Aggregate records](cpp-aggregate.md) have bindings from 0.1.551.
 
 ## R
 
@@ -139,9 +135,7 @@ call. The module also exports `entries`, the ports and types it binds.
 
 ## Records
 
-A record entry takes the same inputs, keyed by HAVE port. Within a port, a
-tuple, named tuple or matrix is written as follows; the scalars and vectors
-inside it follow the tables above.
+Within each HAVE port, records use these representations.
 
 | Julia type | R | JavaScript |
 | --- | --- | --- |
@@ -149,26 +143,26 @@ inside it follow the tables above.
 | named tuple | list named by field, or unnamed in order | object keyed by field, or array in order |
 | `Matrix` | R matrix | `{ data, rows, cols }`, `data` an array or typed array in column-major order |
 
-Named lists and objects may hold other elements, which are ignored. The
-binding returns the WANT, or with several WANTs a list (R) or object
-(JavaScript) named by WANT. A named tuple becomes a named list or an object,
-a tuple an unnamed list or an array, and a matrix an R matrix or
-`{ data, rows, cols }` whose `data` is a typed array, or an array of booleans
-for `Bool`. A result can be passed back as an input. A record entry's
-gradient binding (ReactiveKernels 0.1.564 and later) takes the same inputs
-and returns the value and the derivatives as for the scalar and vector ABI.
+Named inputs ignore extra fields. Multiple WANTs return a named list (R)
+or object (JavaScript). Tuple results use unnamed lists or arrays, named
+tuples use named lists or objects, and matrices follow the table with
+vector results for `data`. Record gradients (0.1.564+) follow the same
+conventions as scalar and vector gradients.
+
+Nested vectors use lists or arrays recursively. A matrix of records uses
+an R list with dimensions or a JavaScript matrix with array `data`.
+From 0.1.686, `Vector{Vector{Int64}}` results are lists of double vectors
+or arrays of `BigInt64Array`. Results survive later calls and can feed
+another entry directly.
 
 ## Result sizes
 
-An entry writes a vector or matrix result into a buffer its caller allocates,
-so the binding must size it before the call. Each bound function remembers
-the sizes its last successful call returned and allocates them (at least one
-element), so a call whose results are no larger evaluates the entry once. The
-first call, and a call whose result outgrows the remembered size, which the
-entry refuses with status 6 and no result, query the sizes first: the entry is
-evaluated once more. In R, a `Float64` result is written directly into the
-vector the binding returns while its size is unchanged. Each entry also keeps
-one [workspace](cpp-workspace.md#Bindings) for its arrays (0.1.579).
+Each binding queries sizes once, then remembers the last successful sizes
+and allocates at least one element per buffer. Calls that fit evaluate once.
+Growth triggers status 6, a new query and a retry. For [nested results](cpp-aggregate.md#Nested-results),
+changing row lengths from `[2,3]` to `[4,1]` still fits two descriptors
+and five values. R writes unchanged-size flat `Float64` results directly
+into the returned vector. Each entry keeps one [workspace](cpp-workspace.md#Bindings) (0.1.579).
 
 ## Vendoring into a package
 

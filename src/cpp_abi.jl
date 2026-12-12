@@ -29,8 +29,7 @@ function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
         fields = [n => _cpp_abi_layout(ctx, fieldtype(T, i), cname * "_" * n, label * "." * n; input)
                   for (i, n) in enumerate(names)]
         return _CppABI(T, cname, fields)
-    elseif (T <: Union{Vector,Matrix} || (input && T <: Union{StepRange,StepRangeLen,LinRange})) &&
-            (_cpp_abi_scalar(eltype(T)) || input)
+    elseif T <: Union{Vector,Matrix} || (input && T <: Union{StepRange,StepRangeLen,LinRange})
         T <: Matrix && push!(ctx.features, :matrix)
         fields = _cpp_abi_scalar(eltype(T)) ? Pair{String,_CppABI}[] :
             ["element" => _cpp_abi_layout(ctx, eltype(T), cname * "_element", label * "[]"; input)]
@@ -46,15 +45,36 @@ function _cpp_abi_record(ctx, names, types, cname; input = false)
 end
 _cpp_abi_nested(layout) = layout.T <: AbstractArray && !isempty(layout.fields)
 _cpp_abi_element(layout) = _cpp_abi_nested(layout) ? last(only(layout.fields)).cname : _cpp_type(eltype(layout.T))
+
+# A nested output's elements are read-only descriptors, as on input. Each
+# array field below the root draws consecutive slices from one extra buffer.
+# Its length is the total element count, even for an array of matrices.
+function _cpp_abi_pools(layout)
+    pools = Pair{String,_CppABI}[]
+    function visit(node)
+        if node.T <: AbstractArray
+            name = isempty(pools) ? "values" : "values_$(length(pools) + 1)"
+            push!(pools, name => node)
+        end
+        foreach(f -> visit(last(f)), node.fields)
+    end
+    _cpp_abi_nested(layout) && visit(last(only(layout.fields)))
+    pools
+end
 function _cpp_abi_declarations!(lines, layout, output)
     _cpp_abi_scalar(layout.T) && return
-    foreach(f -> _cpp_abi_declarations!(lines, last(f), output), layout.fields)
+    foreach(f -> _cpp_abi_declarations!(lines, last(f), output && !(layout.T <: AbstractArray)), layout.fields)
     push!(lines, "typedef struct $(layout.cname) {")
     if layout.T <: AbstractArray
         element = _cpp_abi_element(layout)
         push!(lines, "  " * (output ? "" : "const ") * "$element* data;")
         output && push!(lines, "  int64_t capacity;")
         append!(lines, layout.T <: Matrix ? ["  int64_t rows;", "  int64_t cols;"] : ["  int64_t length;"])
+        if output
+            for (name, node) in _cpp_abi_pools(layout)
+                push!(lines, "  struct { $(_cpp_abi_element(node))* data; int64_t capacity; int64_t length; } $name;")
+            end
+        end
     else
         append!(lines, ["  $(f.cname) $n;" for (n, f) in layout.fields])
         # C has no empty structs. This byte carries no Julia value.
@@ -330,6 +350,111 @@ template<class R, class T> bool abi_input_overlap(const R* record, const T* data
 #endif
 """
 
+_cpp_abi_pack_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_ABI_PACK_HPP
+#define REACTIVEKERNELS_CPP_ABI_PACK_HPP
+namespace rk_cpp {
+// A cursor per packed field, never per row. Only a source threatened by
+// another write needs a snapshot. Allocate the row index lazily as well.
+enum class abi_pass { measure, stage, publish };
+template<class T> struct abi_cursor {
+  int64_t offset = 0, index = 0, rows = 0;
+  const T** snapshots = nullptr;
+  void rewind() { offset = index = 0; }
+  T* slice(context& ctx, abi_pass pass, T* data, int64_t n) {
+    if (pass == abi_pass::measure) {
+      offset = checked_size_add(ctx, offset, n);
+      ++rows;
+      return nullptr;
+    }
+    T* start = n ? data + offset : nullptr;
+    offset += n;
+    return start;
+  }
+  template<class A> void transfer(context& ctx, abi_pass pass, const A& a, T* dest,
+                                  const abi_span* spans, size_t count) {
+    if (pass == abi_pass::measure) return;
+    const int64_t row = index++;
+    if (!dest || dest == a.data) return;
+    if (pass == abi_pass::stage) {
+      const auto staged = abi_stage(ctx, a, dest, spans, count);
+      if (!ctx.error && staged.data != a.data) {
+        if (!snapshots) snapshots = filled<const T*>(ctx, rows, nullptr).data;
+        if (!ctx.error) snapshots[row] = staged.data;
+      }
+    } else {
+      const T* src = snapshots && snapshots[row] ? snapshots[row] : a.data;
+      for (int64_t i = 0; i < length(ctx, a); ++i) dest[i] = src[i];
+    }
+  }
+};
+}
+#endif
+"""
+
+# Emit one traversal of the element type. Only the publication pass can
+# dereference a destination. Internal descriptor arrays are always call-owned
+# (including reconstructed inputs), so only numerical leaves need staging.
+function _cpp_abi_walk!(lines, node, source, dest, cursors, indent)
+    if _cpp_abi_scalar(node.T)
+        push!(lines, indent * "if (publish) $dest = $source;")
+    elseif node.T <: AbstractArray
+        cursor, pool = popfirst!(cursors)
+        data, n = "$(cursor)_data", "$(cursor)_n"
+        push!(lines, indent * "const int64_t $n = rk_cpp::length(rk_context, $source);",
+            indent * "auto* $data = $cursor.slice(rk_context, pass, $pool.data, $n);",
+            indent * "if (publish) {", indent * "  $dest.data = $data;")
+        if node.T <: Matrix
+            push!(lines, indent * "  $dest.rows = $source.rows;", indent * "  $dest.cols = $source.cols;")
+        else
+            push!(lines, indent * "  $dest.length = $n;")
+        end
+        push!(lines, indent * "}")
+        if _cpp_abi_nested(node)
+            _cpp_abi_walk_elements!(lines, node, source, data, n, cursors, indent)
+        else
+            push!(lines, indent * "$cursor.transfer(rk_context, pass, $source, $data, spans, count);")
+        end
+    elseif isempty(node.fields)
+        push!(lines, indent * "if (publish) $dest.reserved = 0;")
+    else
+        for (i, (name, child)) in enumerate(node.fields)
+            _cpp_abi_walk!(lines, child, "std::get<$(i-1)>($source)", "$dest.$name", cursors, indent)
+        end
+    end
+end
+function _cpp_abi_walk_elements!(lines, layout, source, data, n, cursors, indent)
+    i = "index_$(length(indent))"
+    push!(lines, indent * "for (int64_t $i = 0; $i < $n && !rk_context.error; ++$i) {")
+    _cpp_abi_walk!(lines, last(only(layout.fields)), "$source.data[$i]", "$data[$i]", cursors, indent * "  ")
+    push!(lines, indent * "}")
+end
+
+function _cpp_abi_walk_definition!(lines, layout, dest, source, n, id, pools)
+    walk = "rk_walk_$id"
+    cursors = [("rk_cursor_$(id)_$j", "$dest.$field") for (j, (field, _)) in enumerate(pools)]
+    for ((cursor, _), (_, child)) in zip(cursors, pools)
+        push!(lines, "rk_cpp::abi_cursor<$(_cpp_abi_element(child))> $cursor;")
+    end
+    push!(lines, "auto $walk = [&](rk_cpp::abi_pass pass, const rk_cpp::abi_span* spans, size_t count) {",
+        "  const bool publish = pass == rk_cpp::abi_pass::publish;", "  (void)spans; (void)count;")
+    for (cursor, _) in cursors
+        push!(lines, "  $cursor.rewind();")
+    end
+    _cpp_abi_walk_elements!(lines, layout, source, "$dest.data", n, copy(cursors), "  ")
+    push!(lines, "};", "$walk(rk_cpp::abi_pass::measure, nullptr, 0);")
+    for (cursor, pool) in cursors
+        push!(lines, "$pool.length = $cursor.offset;")
+    end
+    walk
+end
+
+function _cpp_abi_destination!(lines, spans, dest, n, query)
+    push!(lines, "if (!rk_context.error && !$query && ($dest.capacity < $n || ($n != 0 && $dest.data == nullptr))) rk_context.error = 6;")
+    push!(lines, "if (!rk_context.error && static_cast<uint64_t>($n) > SIZE_MAX / sizeof(*$dest.data)) rk_context.error = 8;")
+    push!(spans, "{reinterpret_cast<uintptr_t>($dest.data), $query ? 0 : static_cast<size_t>($n) * sizeof(*$dest.data)}")
+end
+
 # `input_leaves`: the record body's parameters (`_cpp_abi_input!`).
 # `gradient`: the prototype and definitions of the gradient entry, if any,
 # which the header declares and the source defines after the primal.
@@ -355,6 +480,7 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     # First preflight every destination. No public field changes on any error.
     spans = String["{reinterpret_cast<uintptr_t>(rk_outputs), sizeof(*rk_outputs)}"]
     arrays = Any[]
+    walks = Pair{String,String}[]
     for (i, (layout, dest, source)) in enumerate(leaves)
         T = layout.T
         if _cpp_abi_scalar(T)
@@ -366,11 +492,24 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
         public = replace(public, "->." => "->")
         push!(lines, "$dest.data = $public.data;", "$dest.capacity = $public.capacity;")
         push!(lines, "const int64_t $n = rk_cpp::length(rk_context, $source);")
-        push!(lines, "const bool $query = $dest.data == nullptr && $dest.capacity == 0;")
-        push!(lines, "if (!rk_context.error && !$query && ($dest.capacity < $n || ($n != 0 && $dest.data == nullptr))) rk_context.error = 6;")
-        push!(lines, "if (!rk_context.error && static_cast<uint64_t>($n) > SIZE_MAX / sizeof(*$dest.data)) rk_context.error = 8;")
-        push!(spans, "{reinterpret_cast<uintptr_t>($dest.data), $query ? 0 : static_cast<size_t>($n) * sizeof(*$dest.data)}")
-        push!(arrays, (dest, source, n, query, stage))
+        pools = _cpp_abi_pools(layout)
+        buffers = [dest]
+        for (field, _) in pools
+            push!(lines, "$dest.$field.data = $public.$field.data;", "$dest.$field.capacity = $public.$field.capacity;")
+            push!(buffers, "$dest.$field")
+        end
+        empty_buffers = join(("$b.data == nullptr && $b.capacity == 0" for b in buffers), " && ")
+        push!(lines, "const bool $query = $empty_buffers;")
+        _cpp_abi_destination!(lines, spans, dest, n, query)
+        if _cpp_abi_nested(layout)
+            walk = _cpp_abi_walk_definition!(lines, layout, dest, source, n, i, pools)
+            push!(walks, walk => query)
+            for (field, _) in pools
+                _cpp_abi_destination!(lines, spans, "$dest.$field", "$dest.$field.length", query)
+            end
+        else
+            push!(arrays, (dest, source, n, query, stage))
+        end
         if T <: Matrix
             push!(lines, "$dest.rows = $source.rows;", "$dest.cols = $source.cols;")
         else
@@ -389,7 +528,13 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
         staged = "rk_cpp::abi_stage(rk_context, $source, $dest.data, rk_spans, sizeof(rk_spans) / sizeof(*rk_spans))"
         push!(lines, "auto $stage = (!$query && !rk_context.error) ? $staged : decltype($staged){};")
     end
+    for (walk, query) in walks
+        push!(lines, "if (!$query && !rk_context.error) $walk(rk_cpp::abi_pass::stage, rk_spans, sizeof(rk_spans) / sizeof(*rk_spans));")
+    end
     push!(lines, "if (!rk_context.error) {")
+    for (walk, query) in walks
+        push!(lines, "  if (!$query) $walk(rk_cpp::abi_pass::publish, nullptr, 0);")
+    end
     for (dest, source, n, query, stage) in arrays
         push!(lines, "  if (!$query && !$stage.in_place) for (int64_t i = 0; i < $n; ++i) $dest.data[i] = $stage.data[i];")
     end
@@ -406,7 +551,8 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     call = "return $body(" * join(["rk_workspace"; _cpp_abi_body_arguments(a -> a.entry, input_leaves); "rk_outputs"], ", ") * ");"
     overlaps = "  if (rk_abi_overlap_$(inputs.cname)(rk_outputs, *rk_inputs)) return 1;\n"
     "// Generated by ReactiveKernels.cpp_source(runtime=:portable).\n" * _cpp_header_source(header) *
-        _cpp_portable_runtime() * _cpp_feature_runtime(ctx) * _cpp_abi_runtime() * _cpp_abi_overlap_helpers(inputs) *
+        _cpp_portable_runtime() * _cpp_feature_runtime(ctx) * _cpp_abi_runtime() *
+        (isempty(walks) ? "" : _cpp_abi_pack_runtime()) * _cpp_abi_overlap_helpers(inputs) *
         _cpp_portable_body(_cpp_helper_text(ctx, lines..., (gradient === nothing ? () : (last(gradient),))...)) *
         "\nstatic int $body(" * join(body_params, ", ") * ") {\n" *
         join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" * "extern \"C\" $prototype {\n" *

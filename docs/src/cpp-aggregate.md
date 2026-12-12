@@ -1,6 +1,6 @@
 # Aggregate C records
 
-With `runtime=:portable`, a tuple or matrix input/result, a nested array input, or multiple WANTs,
+With `runtime=:portable`, a tuple, matrix or nested array input or result, or multiple WANTs,
 selects a record interface:
 `int name(const name_inputs* inputs, name_outputs* outputs)`.
 Existing scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
@@ -113,13 +113,43 @@ end
 (; aggregate_record_checked=true)
 ```
 
+## Nested results
+
+From 0.1.686 a portable entry can return a whole nested array. For
+`rows::Vector{Vector{Int64}}`, zero-initialize the output record and call
+the entry once. On success, `rk_rows.length` counts rows and
+`rk_rows.values.length` counts integers across all rows. For example,
+`[Int[]]` needs one descriptor and zero integers. An empty outer array needs
+neither. Other fields can return values in the same query.
+
+For the next call set `rk_rows.data` to an array of the element type in
+`cpp_header` and `rk_rows.capacity` to the number of descriptors it holds.
+Set `rk_rows.values.data` and `rk_rows.values.capacity` to an integer buffer
+and its capacity in elements. Empty buffers may remain null with capacity
+zero. The entry treats the field as a query only when **all** its buffers
+are null with zero capacity. A partial allocation with insufficient space
+returns status 6.
+
+On success each descriptor holds a read-only pointer into the supplied
+values and its own length. A zero-length slice may have a null pointer.
+For another entry, copy those pointer and length fields into its input
+descriptors and keep the values alive. The generated C types have
+entry-specific names. Reusing the buffers overwrites the preceding result.
+
+This layout applies recursively to dense vectors and column-major matrices
+containing arrays, tuples or named tuples with numerical leaves. Each array
+field below the outer array gets a buffer in depth-first field order,
+`values`, `values_2`, and so on. Intermediate buffers hold descriptors.
+Each buffer length counts elements across all slices. Matrix descriptors
+retain their individual row and column counts even when the product is zero.
+
+## Storage and differentiation
+
 Portable matrix storage supports `copy`, one- and two-index reads/writes,
 `size`, and `zeros`, `ones`, or `fill` with runtime dimensions. Tuple fields
 preserve their own array ownership; borrowed input fields remain read-only,
 and `copy` creates writable call-owned storage. Copying an input array of
-handles is shallow: its inner numerical buffers remain borrowed. Output
-arrays still require numerical scalar elements; returning a whole nested
-array is not yet supported.
+handles is shallow. Its inner numerical buffers remain borrowed.
 
 Ordinary Enzyme reverse through the emitted record call, including its
 output-overlap checks, needs native Enzyme `2d4e6132` or later. Earlier builds

@@ -92,6 +92,7 @@ end
 end
 # Record-ABI entries: tuples, named tuples, matrices and several WANTs.
 include("fixtures/cpp_aggregate_kernels.jl")
+include("fixtures/cpp_nested_outputs.jl")
 @kernel cb_mask(a::Matrix{Float64}, b::Matrix{Bool}, t::Float64) = begin
     above = [x > t for x in a]
     flipped = [!x for x in b]
@@ -117,6 +118,7 @@ record_entries() = [
     cpp_entry(aggregate_named; want = :result, name = :agg_named),
     cpp_entry(aggregate_matrix; want = :result, name = :agg_matrix),
     cpp_entry(cb_mask; want = (:above, :flipped), name = :cb_mask),
+    nested_output_entries()...,
 ]
 gradient_entries() = [
     cpp_entry(cb_density; want = :lp, name = :cb_density, gradient = (:q, :w)),
@@ -199,10 +201,29 @@ cat("inputs_unchanged|", identical(serialize(q, NULL), before), "\n", sep = "")
 """
 
 # Record entries, after R_VALUE_CHECKS (which call cb_scan twice). The package
-# counts the evaluations of agg_matrix and cb_scan in RK_CALLS_<entry>.
+# counts evaluations in RK_CALLS_<entry>.
 const R_RECORD_CHECKS = raw"""
 calls <- function(f) as.integer(Sys.getenv(paste0("RK_CALLS_", f), "0"))
 flag <- function(key, x) cat(key, "|", isTRUE(x), "\n", sep = "")
+single <- call("rk_r_only_rows", list(n = 0))
+mixed <- call("rk_r_prep", list(n = 3))
+flag("prepared", identical(single, list(numeric())) &&
+  identical(mixed, list(result = 3, rows = list(c(1,2,3)))))
+out("consumed", call("rk_r_consume", list(rows = mixed$rows)))
+groups <- lapply(list(c(2,3), c(4,1), c(4,2), c(1,0,1), numeric(), 0, rep(1, 20000)),
+  function(w) list(call("rk_r_grouped", list(widths = w)), calls("grouped")))
+cat("group_calls|", paste(sapply(groups, `[[`, 2), collapse = ","), "\n", sep = "")
+for (i in seq_along(groups)) {
+  g <- groups[[i]][[1]]
+  stopifnot(length(g$rows) == g$count, all(vapply(g$rows, is.double, logical(1))))
+  out(paste0("group_total", i), call("rk_r_consume", list(rows = g$rows)))
+  if (i < 7) out(paste0("group_widths", i), lengths(g$rows))
+}
+records <- list(list(blocks = list(c(2,3), numeric()), matrix = matrix(c(1,2), 1, 2)),
+                list(blocks = list(5), matrix = matrix(numeric(), 0, 3)))
+packed <- call("rk_r_packed", list(x = records, y = c(4,5)))
+flag("packed", identical(packed, list(records, c(4,5))) &&
+  identical(call("rk_r_packed", packed), packed))
 bank <- matrix(c(0, 1, 2, 3, 4, 5), 3, 2)
 transition <- function(...) {
   inputs <- list(pair = list(3, c(1, 2, 3)), bank = bank, steps = 4L, active = TRUE, row = 1L, theta = 2)
@@ -283,6 +304,18 @@ numbers(table, key) = parse_values(table[key][1])
 # hex floats print alike; structure checks print TRUE or FALSE.
 function record_checks(t, host)
     @testset "$host record bindings" begin
+        @test t["prepared"][1] == "TRUE"
+        @test number(t, "consumed") == native(read_rows, :total, [Int64[1, 2, 3]])
+        @test t["packed"][1] == "TRUE"
+        # A redistribution needs one evaluation. Growth of either the
+        # packed data or the descriptor table forces a query and retry.
+        @test t["group_calls"][1] == "2,3,6,9,10,11,14"
+        cases = ([2,3], [4,1], [4,2], [1,0,1], Int[], [0], fill(1, 20000))
+        for (i, widths) in enumerate(cases)
+            _, rows = native(grouped_rows, (:count, :rows), widths)
+            @test number(t, "group_total$i") == native(read_rows, :total, rows)
+            i < 7 && @test numbers(t, "group_widths$i") == length.(rows)
+        end
         bank = [0.0 3.0; 1.0 4.0; 2.0 5.0]
         (state, (total, values)), score = native(aggregate_transition, (:result, :score), (3.0, [1.0, 2.0, 3.0]), bank, 4, true, 1, 2.0)
         @test number(t, "transition_state") == state[1]
@@ -577,14 +610,15 @@ end
             write(joinpath(package, "NAMESPACE"), "useDynLib(rkbindvalue, .registration = TRUE)\n")
             write(joinpath(package, "src", "Makevars"), "CXX_STD = CXX17\nPKG_CXXFLAGS = -fno-exceptions\n")
             bound = [values; records; cpp_entry(cb_wide; want = :digits, name = :cb_wide)]
-            # agg_matrix and cb_scan are renamed and called through counters: the
+            # Selected entries are renamed and called through counters: the
             # bindings call their `_ws` forms, with the entry's workspace.
-            counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan)]
-            write(joinpath(package, "src", "kernels.cpp"), "#define agg_matrix_ws agg_matrix_impl\n#define cb_scan_ws cb_scan_impl\n" *
+            counted = [bound[findfirst(e -> e.name === f, bound)] for f in (:agg_matrix, :cb_scan, :grouped)]
+            write(joinpath(package, "src", "kernels.cpp"), join("#define $(e.name)_ws $(e.name)_impl\n" for e in counted) *
                 join(getfield.(bound, :source), "\n"))
             write(joinpath(package, "src", "counting.c"), "#define _POSIX_C_SOURCE 200809L\n#include <stdio.h>\n#include <stdlib.h>\n" *
                 join(cpp_header.(counted)) * raw"""
                 int agg_matrix_impl(rk_cpp_workspace *, const agg_matrix_inputs *, agg_matrix_outputs *);
+                int grouped_impl(rk_cpp_workspace *, const grouped_inputs *, grouped_outputs *);
                 int cb_scan_impl(rk_cpp_workspace *, const double *, int64_t, double, double *, int64_t, int64_t *);
                 static void count(const char *name) {
                     char key[64], value[32];
@@ -596,6 +630,10 @@ end
                 int agg_matrix_ws(rk_cpp_workspace *w, const agg_matrix_inputs *a, agg_matrix_outputs *b) {
                     count("agg_matrix");
                     return agg_matrix_impl(w, a, b);
+                }
+                int grouped_ws(rk_cpp_workspace *w, const grouped_inputs *a, grouped_outputs *b) {
+                    count("grouped");
+                    return grouped_impl(w, a, b);
                 }
                 int cb_scan_ws(rk_cpp_workspace *w, const double *x, int64_t n, double a, double *y, int64_t c, int64_t *length) {
                     count("cb_scan");
@@ -850,10 +888,28 @@ out('mask_above', mask.above.data);
 out('mask_flipped', mask.flipped.data);
 flag('mask_shape', Object.keys(mask).join() === 'above,flipped' && mask.flipped.rows === 2 && mask.flipped.cols === 2);
 // Count the evaluations behind a fresh binding.
-const calls = { agg_matrix: 0, cb_scan: 0 };
+const calls = { agg_matrix: 0, cb_scan: 0, grouped: 0 };
 const counted = { ...instance.exports };
 for (const f of Object.keys(calls)) counted[f] = (...a) => { calls[f]++; return instance.exports[f](...a); };
 const rc = bind(counted);
+const empty = rc.only_rows({ n: 0 }), mixed = rc.prep({ n: 3 });
+flag('prepared', empty.length === 1 && empty[0] instanceof BigInt64Array && empty[0].length === 0 &&
+  mixed.result === 3n && mixed.rows.length === 1 && mixed.rows[0].join() === '1,2,3');
+out('consumed', rc.consume({ rows: mixed.rows }));
+const groups = [[2,3], [4,1], [4,2], [1,0,1], [], [0], Array(20000).fill(1)]
+  .map(widths => [rc.grouped({ widths }), calls.grouped]);
+console.log('group_calls|' + groups.map(([, k]) => k).join(','));
+groups.forEach(([g], i) => {
+  if (BigInt(g.rows.length) !== g.count || !g.rows.every(row => row instanceof BigInt64Array)) throw Error('row type');
+  out('group_total' + (i + 1), rc.consume({ rows: g.rows }));
+  if (i < 6) out('group_widths' + (i + 1), g.rows.map(r => r.length));
+});
+const records = [{ blocks: [[2,3], []], matrix: { data: [1,2], rows: 1, cols: 2 } },
+                 { blocks: [[5]], matrix: { data: [], rows: 0, cols: 3 } }];
+const packed = rc.packed(rc.packed({ x: records, y: [4,5] }));
+flag('packed', packed[0][0].blocks[0].join() === '2,3' && packed[0][0].blocks[1].length === 0 &&
+  packed[0][1].blocks[0][0] === 5n && packed[0][0].matrix.data.join() === '1,2' &&
+  packed[0][1].matrix.rows === 0 && packed[0][1].matrix.cols === 3 && packed[1].join() === '4,5');
 const m = [[2, 3], [2, 3], [1, 2], [3, 3], [0, 3], [0, 3]].map(([rows, cols]) => [rc.agg_matrix({ rows, cols, theta: 0.5 }), calls.agg_matrix]);
 console.log(`matrix_calls|${m.map(([, k]) => k).join(',')}`);
 out('matrix_small', m[2][0].data);

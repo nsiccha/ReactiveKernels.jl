@@ -345,6 +345,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_authored_errors.jl",
     "test_cpp_aggregate.jl",
     "test_cpp_nested_inputs.jl",
+    "test_cpp_nested_outputs.jl",
     "test_cpp_ifelse.jl",
     "test_cpp_comparisons.jl",
     "test_cpp_unary_operators.jl",
