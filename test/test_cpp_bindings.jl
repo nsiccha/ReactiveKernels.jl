@@ -902,7 +902,8 @@ console.log('group_calls|' + groups.map(([, k]) => k).join(','));
 groups.forEach(([g], i) => {
   if (BigInt(g.rows.length) !== g.count || !g.rows.every(row => row instanceof BigInt64Array)) throw Error('row type');
   out('group_total' + (i + 1), rc.consume({ rows: g.rows }));
-  if (i < 6) out('group_widths' + (i + 1), g.rows.map(r => r.length));
+  // The driver prints Numbers as float bits and BigInts as decimal integers.
+  if (i < 6) out('group_widths' + (i + 1), g.rows.map(r => BigInt(r.length)));
 });
 const records = [{ blocks: [[2,3], []], matrix: { data: [1,2], rows: 1, cols: 2 } },
                  { blocks: [[5]], matrix: { data: [], rows: 0, cols: 3 } }];
