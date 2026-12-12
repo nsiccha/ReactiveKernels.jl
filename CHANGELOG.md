@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.694
+
+- `js_source` again translates package-defined exceptions in input checks
+  to `JuliaError` with the Julia exception's name. Treating them as ordinary
+  records could prevent export even for valid inputs.
+
 ## 0.1.693
 
 - JAX `prepare_data` accepts lists of numerical matrices with different

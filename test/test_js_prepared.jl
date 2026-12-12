@@ -93,8 +93,15 @@ end
 end
 ReactiveKernels.input_check!(js_checked, :x, js_check_three, :x)
 
+# An immutable exception is still a JuliaError. Its inner constructor can
+# use Julia message formatting that the record translator doesn't support.
+struct WindowSizeError <: Exception
+    message::String
+    WindowSizeError(message::AbstractString) = new(String(message))
+end
+
 function js_check_size(x, n)
-    length(x) == n || throw(DimensionMismatch("packed size"))
+    length(x) == n || throw(WindowSizeError("expected $n entries, got $(length(x))"))
     nothing
 end
 @kernel js_bound_window(x, n, window, settings) = begin
@@ -278,7 +285,10 @@ end
                 bound = (; n, window, settings = (; gain, offset)))
             source = ReactiveKernels.js_source(native; types = (; x = V), name = :windowed)
             push!(sources, source)
-            NODE && check_against(native, source, :windowed, [(collect(1.0:n),), (ones(n + 1),)])
+            @test_throws WindowSizeError native(ones(n + 1))
+            cases = [(collect(1.0:n),), (ones(n + 1),)]
+            n > 0 && push!(cases, (ones(n - 1),))
+            NODE && check_against(native, source, :windowed, cases)
         end
         bodies = [replace(source, r"(?m)^const _rk_bound_.*\n\n" => "") for source in sources]
         # Fresh kernel closure arguments have fresh names, independent of data.
