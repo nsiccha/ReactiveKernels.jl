@@ -6225,10 +6225,9 @@ end
 #
 #     @kernel square(x) = x * x     # HAVE x, WANT square
 #
-# Keep block bodies byte-identical: their established contract is graph-shaped
-# (implicit derived sinks, or an explicit return selecting existing ports). The
-# synthetic result assignment is introduced only after the Mode-1/Mode-2
-# discriminators have rejected the stateful paths.
+# Leave block bodies to `_kernel_expand`, which knows whether a trailing
+# name already has a producer. Introduce the synthetic result assignment
+# only after the discriminators have rejected the stateful paths.
 function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::Bool)
     # Julia wraps the RHS of `f(x) = expr` in a two-item block containing a
     # LineNumberNode and `expr`. An explicit `begin ... end` has its own inner
@@ -6305,14 +6304,12 @@ prepared kernel: Julia specializes the generated function on the concrete
 operation and input types at the call site. An assignment creates one
 recipe; tuple assignment creates a multi-output recipe.
 
-The body reads as a Julia function body. A statement reads only names that the
-signature, an input line above it or an assignment above it defines; a read of
-a name that only a later statement defines is refused, as Julia's
-`UndefVarError` would be. A plain assignment never rebinds a name: assigning a
-name twice, or assigning an argument, is refused, because the second producer
-would be an alternative the planner may not select, not Julia's new value.
-Declare an alternative producer with `@recipe`, which may also carry planning
-options:
+A statement can read a port defined in the signature, on an input line above
+it or by an earlier assignment. A forward read is refused. A plain assignment
+cannot rebind an earlier assignment or an input, including a standalone
+`x` or `x::Float64` declaration. The planner could ignore that assignment
+when the input is supplied. Declare an alternative producer with `@recipe`,
+which may also carry planning options.
 
     @kernel lognormal_scale(scale::Float64) = begin
         log_scale::Float64 = log(scale)
@@ -6321,14 +6318,17 @@ options:
         return log_scale
     end
 
-Endpoint method bodies follow the same two rules. Planning still selects
-recipes by what is supplied and wanted, not by their order. When a caller
-global has the same name as a port, qualify the global with its module name.
+Endpoint methods, plate cells and scan steps follow the same two rules. Use
+a fresh name for a value computed from an owner port or a captured variable.
+Planning selects recipes by what is supplied and wanted. When a caller global
+has the same name as a port, qualify the global with its module name.
 
-Every signature argument and assignment is exposed by name. `return` is
-optional: without one, derived sink ports form the default `want` boundary;
-with one, the returned port names replace that default. Either way, every port
-remains selectable through `spec[:name]` or `want = :name`.
+Every signature argument and assignment is exposed by name. Use `return`
+to select the result. A final bare name computed by a plain assignment also
+selects that result. Otherwise derived sink ports form the default `want`
+boundary. `return (y,)` and `return y, y` preserve the tuple, including
+repeated elements. Every port remains selectable through `spec[:name]` or
+`want = :name`.
 
 A direct call to another stateless `KernelSpec` on a recipe RHS splices that
 kernel's recipes into this graph during construction. Pass existing typed ports
