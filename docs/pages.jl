@@ -28,6 +28,7 @@ const SITE_PAGES = [
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",
         "JAX runtime and derivatives" => "jax-runtime.md",
+        "JAX runtime checks without host callbacks" => "jax-runtime-checks.md",
         "JAX plate layouts" => "jax-plate-layouts.md",
         "JAX compiler options" => "jax-compiler-options.md",
         "JAX ODE solves" => "jax-ode.md",

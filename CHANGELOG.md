@@ -21,6 +21,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.679
+
+- `jax_source(...; rejecting = (:log_density,), runtime_checks = :nan)`
+  lets a density report failed runtime checks without calling the host.
+  Under `jax.vmap` only the failing chain returns NaN. A numerical failure
+  that comes first still gives `-inf`. Call `module.explain` on the same
+  inputs to raise the error. This mode requires a nonempty `rejecting`,
+  reserves the name `explain` and uses the same JAX checkify support as
+  modules with numerical failures when device checks are present.
+- The default remains `runtime_checks = :raise`. In either mode, checks
+  using checkify now reduce array predicates and plate cells to one
+  Boolean per evaluation. This accepts array predicates and avoids a
+  sort per check per chain. A numerical failure and an ordinary check
+  with identical messages now retain their distinct meanings.
+
 ## 0.1.678
 
 - JAX `prepare_data` can use a plate's integer positions to select fields

@@ -4,11 +4,9 @@ This guide continues [JAX source](jax.md): runtime checks on accelerators, chain
 
 ## Accelerator runtime checks
 
-Ordinary runtime checks reduce the active lanes' predicates on the numerical
-device. If a check fails, `jax.debug.callback` reports its error on the host.
-A module using `checkify` checks accumulated numerical errors on the host
-at the function boundary. Set `JAX_PLATFORMS=cuda,cpu` for CUDA execution
-with host callbacks.
+By default, ordinary runtime checks raise through `jax.debug.callback`.
+Densities can instead [report failures on the device](jax-runtime-checks.md).
+Set `JAX_PLATFORMS=cuda,cpu` for CUDA execution with host callbacks.
 
 This platform list requires successful CUDA initialization and makes CUDA the
 default. Select `gpu = jax.devices("gpu")[0]`, place inputs with
