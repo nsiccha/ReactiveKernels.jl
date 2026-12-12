@@ -29,6 +29,12 @@ are recorded in the git history only.
   The first accepted term seeds the result, including Julia's widening of
   small integers. Empty sums retain Julia's behavior, including the difference
   between `sum(i for i in 1:0)` and `sum(x[i] for i in 1:0)`.
+- C++ generator sums now skip rejected terms in a single-clause filter
+  and preserve a lone negative zero.
+
+**Breaking:** C++ used to return zero for an empty mapped generator without
+`init`. It now reports an empty reduction (portable status 10). Supply
+`init = 0.0` to request zero in this case.
 
 ## 0.1.677
 

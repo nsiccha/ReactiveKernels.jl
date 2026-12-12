@@ -598,7 +598,7 @@ end
     # `MethodError` on Julia 1.10, an `ArgumentError` from 1.11) unless the
     # generator is of its own variable, which sums to zero.
     for (rewritten, base, arguments) in (
-            (F._fold_bare, F._fold_bare_base, ((x, 3), (x, 1), (x, 0))),
+            (F._fold_bare, F._fold_bare_base, ((x, 3), (x, 1), ([-0.0], 1), (x, 0))),
             (F._fold_bare_filtered, F._fold_bare_filtered_base,
              ((x, 3), ([-1.0, -2.0], 2), (x, 0))),
             (F._fold_bare_identity, F._fold_bare_identity_base, ((4,), (0,))),
@@ -615,6 +615,9 @@ end
     @test F._fold_bare(x, 3) === -0.5
     @test first(outcome(F._fold_bare, x, 0)) <: Exception
     @test F._fold_bare_identity(0) === 0
+    indices = F.CountingIndices(0)
+    @test F._fold_no_matches(indices) === 0
+    @test indices.starts == 1
     # The nest infers its element type and allocates nothing.
     @test only(Base.return_types(F._fold_bare_nested,
         Tuple{Matrix{Float64},Float64,Float64})) == Float64
@@ -631,6 +634,12 @@ end
     @test !generator(native(:(sum(x[i] for i in 1:n))))
     @test !generator(native(:(sum(x[i] for i in 1:n if x[i] > 0))))
     @test !generator(native(:(sum(i for i in 1:n))))
+    # A nested sum should have one loop per level. Duplicating the term
+    # for the first element would double the inner body at every level.
+    loops(ex) = ex isa Expr ? (ex.head === :for) + sum(loops, ex.args; init = 0) : 0
+    nested = native(:(sum(sum(x[i, j] for i in 1:n) for j in 1:m if j > k)))
+    @test !generator(nested)
+    @test loops(nested) == 2
     @test generator(native(:(sum(i * j for i in 1:n, j in 1:m))))
     @test generator(native(:(sum((y = x[i]; y * y) for i in eachindex(x)))))
     @test generator(native(:(sum(2v for v in t))))

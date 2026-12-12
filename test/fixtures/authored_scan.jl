@@ -249,6 +249,16 @@ ReactiveKernels.@traceable _fold_bare_identity(n) = sum(i for i in 1:n)
 _fold_bare_identity_base(n) = sum(i for i in 1:n)
 ReactiveKernels.@traceable _fold_bare_identity_filtered(n, k) = sum(i for i in 1:n if i > k)
 _fold_bare_identity_filtered_base(n, k) = sum(i for i in 1:n if i > k)
+
+# Count starts to catch a second traversal when the filter rejects every index.
+mutable struct CountingIndices
+    starts::Int
+end
+Base.eachindex(x::CountingIndices) = x
+Base.eltype(::Type{CountingIndices}) = Int
+Base.iterate(x::CountingIndices) = (x.starts += 1; iterate(1:3))
+Base.iterate(::CountingIndices, state) = iterate(1:3, state)
+ReactiveKernels.@traceable _fold_no_matches(x) = sum(i for i in eachindex(x) if i > 3)
 # Small integers and Booleans widen, as `Base.add_sum` and `reduce_first` do.
 ReactiveKernels.@traceable _fold_bare_small(n) = sum(Int8(i) for i in 1:n)
 _fold_bare_small_base(n) = sum(Int8(i) for i in 1:n)

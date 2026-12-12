@@ -12,63 +12,13 @@
 #   `recurrence` and `captures` fail on 1.10.12, 1.12.7 and 1.13.1.
 # - Enzyme dogfood 2690dbd8 / Enzyme_jll 0.0.301: all three pass on 1.10.12,
 #   1.12.7 and 1.13.1.
-# - Enzyme 0.13.221 / Enzyme_jll 0.0.310 on Julia 1.12.7: `direct`,
-#   `recurrence` and `captures` fail; `direct_loop` and `operands_loop` pass
-#   (and `operands_loop` with its fold left a generator fails).
-# An `@rkppl` `@scan` step reading `sum(X[m, t, j] * alpha[j] for j in 1:P)` was
-# this shape. ReactiveKernels now runs such a fold as an explicit loop, with
-# `init` or without, which has no generator closure: `direct_loop` is that loop
-# for a fold without `init`, and `operands_loop` is it inside a step that takes
-# its operands as arguments, as an RK scan step does. A step CLOSURE over the
-# constant array beside an active one (`recurrence`, `captures`) is rejected
-# whichever way its fold is written, which the loop does not change.
+# An `@rkppl` `@scan` step reading `sum(X[m, t, j] * alpha[j] for j in 1:P)` used
+# to have this shape. RK now builds the single-clause sum as a loop without
+# evaluating a closure. This reproducer still tests Base's generator directly.
 module NativeGeneratorFoldRepro
 using Enzyme, Test
 
 direct(alpha, X, m, t) = sum(X[m, t, j] * alpha[j] for j in 1:size(X, 3))
-
-# `sum(term for variable in iterator)` as ReactiveKernels' fold rewrite spells
-# it (`_kernel_native_folds_walk`): the first element seeds the sum through
-# `reduce_first`, the rest are added in order, and over no element Base decides.
-struct EmptyTerm end
-(::EmptyTerm)(x) = error("the term of an empty sum is never called")
-@noinline function empty_sum(iterator)
-    Base.sum(Base.Generator(EmptyTerm(), iterator))
-    error("Base raises for an empty sum over this term")
-end
-macro fold(variable, iterator, term)
-    it, first, acc = gensym(:iterator), gensym(:first), gensym(:sum)
-    esc(quote
-        let $it = $iterator, $first = Base.iterate($it)
-            if $first === nothing
-                $(GlobalRef(@__MODULE__, :empty_sum))($it)
-            else
-                let $acc = (let $variable = Core.getfield($first, 1)
-                                Base.reduce_first(Base.add_sum, $term)
-                            end)
-                    for $variable in Base.Iterators.rest($it, Core.getfield($first, 2))
-                        $acc = Base.add_sum($acc, $term)
-                    end
-                    $acc
-                end
-            end
-        end
-    end)
-end
-direct_loop(alpha, X, m, t) = @fold j 1:size(X, 3) X[m, t, j] * alpha[j]
-
-# A recurrence whose step takes its operands as arguments, as an RK scan step
-# does, called from a non-inlined driver.
-@noinline function drive_operands(step::F, init, n, operands::Vararg{Any,N}) where {F,N}
-    carry = init
-    for t in 2:n
-        carry = step(carry, t, operands...)
-    end
-    carry
-end
-operands_loop_step(carry, t, alpha, X, mu, m) =
-    carry * mu[m] * exp(-(@fold j 1:size(X, 3) X[m, t, j] * alpha[j]))
-operands_loop(alpha, X, mu, m, n) = drive_operands(operands_loop_step, 1.0, n, alpha, X, mu, m)
 
 # A recurrence whose step closure is called from a non-inlined driver.
 @noinline function drive(step, init, n)
@@ -125,8 +75,6 @@ function run_reproducer()
     y = [0.5, 0.7, 0.9]
     # `direct` differentiates on Julia 1.10, where the fold is inlined.
     cases = ((direct, (alpha, X, 2, 5), (1,), VERSION >= v"1.11-"),
-             (direct_loop, (alpha, X, 2, 5), (1,), false),
-             (operands_loop, (alpha, X, mu, 2, 20), (1, 3), false),
              (recurrence, (alpha, X, mu, 2, 20), (1, 3), true),
              (captures, (alpha, X, mu, pop, kernel, y, 2, 20), (1, 3, 6), true))
     @testset "native generator fold constant-array capture" begin

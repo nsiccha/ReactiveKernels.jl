@@ -74,6 +74,18 @@ end
     total = integer_generator_sum(x)
 end
 
+@kernel unseeded_sum(x::Vector{Float64}) = begin
+    total = sum(x[i] for i in eachindex(x))
+end
+
+@kernel filtered_sum(x::Vector{Float64}, first::Int64) = begin
+    total = sum(sqrt(x[i]) for i in eachindex(x) if i >= first)
+end
+
+@kernel filtered_identity(n::Int64, first::Int64) = begin
+    total = sum(i for i in 1:n if i >= first)
+end
+
 @kernel broadcast_int_cmp(x::Vector{Float64}) = begin
     pos = x .> 0
     total = Float64(sum(pos)) + (1.0, 2.5, 4.0)[end] + (1.0, 2.5, 4.0)[begin]
@@ -91,6 +103,9 @@ end
         cpp_source(range_history; want = :indices, name = :portable_range, runtime = :portable),
         cpp_source(included_scan; want = :total, name = :portable_included_scan, runtime = :portable),
         cpp_source(generator_sum; want = :total, name = :portable_generator_sum, runtime = :portable),
+        cpp_source(unseeded_sum; want = :total, name = :portable_unseeded_sum, runtime = :portable),
+        cpp_source(filtered_sum; want = :total, name = :portable_filtered_sum, runtime = :portable),
+        cpp_source(filtered_identity; want = :total, name = :portable_filtered_identity, runtime = :portable),
     ]
     @test all(s -> !occursin("throw ", s) && !occursin("std::vector", s), sources)
     @test all(s -> !occursin("__RK_CPP_ERROR_RETURN__", s), sources)
@@ -116,6 +131,9 @@ end
                 rangeptr = Libdl.dlsym(handle, :portable_range)
                 includedptr = Libdl.dlsym(handle, :portable_included_scan)
                 generatorptr = Libdl.dlsym(handle, :portable_generator_sum)
+                unseededptr = Libdl.dlsym(handle, :portable_unseeded_sum)
+                filteredptr = Libdl.dlsym(handle, :portable_filtered_sum)
+                identityptr = Libdl.dlsym(handle, :portable_filtered_identity)
                 output = Ref(-99.0)
                 for n in (0, 1, 7), theta in (-1.0, 0.0, 2.0)
                     @test ccall(aliasptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, theta, output) == 0
@@ -164,6 +182,31 @@ end
                 @test ccall(generatorptr, Cint, (Ptr{Int64}, Int64, Ref{Int64}),
                     integers, length(integers), integer_result) == 0
                 @test integer_result[] == typemin(Int64)
+                @test ccall(generatorptr, Cint, (Ptr{Int64}, Int64, Ref{Int64}),
+                    Int64[], 0, integer_result) == 0
+                @test integer_result[] === Int64(0)
+                for (n, start) in ((0, 1), (3, 5), (5, 2))
+                    @test ccall(identityptr, Cint, (Int64, Int64, Ref{Int64}),
+                        n, start, integer_result) == 0
+                    @test integer_result[] === sum(i for i in 1:n if i >= start)
+                end
+                for x in ([-0.0], [1.5, 0.25], collect(1.0:32.0))
+                    @test ccall(unseededptr, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                        x, length(x), output) == 0
+                    @test output[] === sum(x[i] for i in eachindex(x))
+                end
+                # The invalid square root is never reached when its index is rejected.
+                x = [-1.0, -0.0, 4.0]
+                @test ccall(filteredptr, Cint, (Ptr{Cdouble}, Int64, Int64, Ref{Cdouble}),
+                    x, length(x), 2, output) == 0
+                @test output[] === 2.0
+                output[] = -99.0
+                @test ccall(unseededptr, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                    Float64[], 0, output) == 10
+                @test output[] == -99.0
+                @test ccall(filteredptr, Cint, (Ptr{Cdouble}, Int64, Int64, Ref{Cdouble}),
+                    x, length(x), 4, output) == 10
+                @test output[] == -99.0
                 for n in (0, 1, 7)
                     @test ccall(rangehistptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, 0.5, output) == 0
                     @test output[] == prepare(range_history; want = :total)(n, 0.5)
