@@ -400,6 +400,254 @@ Base.unaliascopy(g::_IndexGather) = _IndexGather(Base.unaliascopy(g.x), Base.una
 # A running scan of an index gather it reads lazily (`_AccumulateStep` above).
 @inline (op::_AccumulateStep)(g::_IndexGather) = op(copy(g))
 
+# --- row sweeps --------------------------------------------------------------
+
+"""
+    _SweepScan(op, A)
+    _SweepHcat(pieces...)
+
+Matrices that a row sweep (`_sweep!`) computes where it reads them instead of
+storing them. A row sweep computes each row, and each row's columns in
+order, and carries state from one column to the next.
+
+- `_SweepScan(op, A)` is `cumsum(A; dims = 2)` or `cumprod(A; dims = 2)`,
+  where `op` is `Base.add_sum` or `Base.mul_prod` (`_rk_accumulate_op`).
+- `_SweepHcat(pieces...)` is `hcat(pieces...)` of vectors and matrices.
+
+Their operands are broadcasts, arrays, index gathers and other sweep values.
+The row-sweep pass (`_nonalloc_sweeps!`) builds them for a chain of running
+scans along `dims = 2`, `hcat`s and matrix broadcasts in which each
+intermediate value is read only by the next link. The chain is then one loop
+nest that writes only its last value. Each entry is the authored
+computation's: the same calls on the same operands, in the same order along a
+row. An entry read at random is computed from the start of its row.
+"""
+abstract type _SweepValue{T} <: AbstractMatrix{T} end
+
+# The element type of an operand of a sweep value: Base's for a broadcast, as
+# its materialization computes it.
+_sweep_eltype(bc::Base.Broadcast.Broadcasted) = Base.Broadcast.combine_eltypes(bc.f, bc.args)
+_sweep_eltype(x::AbstractArray) = eltype(x)
+# The number of columns of an `hcat` piece: one for a vector.
+_sweep_width(x) = (ax = axes(x); length(ax) >= 2 ? length(ax[2]) : 1)
+
+struct _SweepScan{T,F,A} <: _SweepValue{T}
+    op::F
+    arg::A
+    function _SweepScan(op::F, arg::A) where {F,A}
+        length(axes(arg)) == 2 || throw(ArgumentError("a row sweep scans a matrix"))
+        new{_sweep_eltype(arg),F,A}(op, arg)
+    end
+end
+Base.axes(s::_SweepScan) = axes(s.arg)
+
+struct _SweepHcat{T,P<:Tuple} <: _SweepValue{T}
+    pieces::P
+    # Base's `hcat` checks the rows of its pieces before it copies any.
+    function _SweepHcat(pieces...)
+        rows = map(p -> length(first(axes(p))), pieces)
+        all(==(first(rows)), rows) || throw(DimensionMismatch(
+            "number of rows of each array must match (got $rows)"))
+        new{Base.promote_type(map(_sweep_eltype, pieces)...),typeof(pieces)}(pieces)
+    end
+end
+Base.axes(h::_SweepHcat) =
+    (first(axes(first(h.pieces))), Base.OneTo(_sweep_total_width(h.pieces)))
+_sweep_total_width(::Tuple{}) = 0
+_sweep_total_width(xs::Tuple) = _sweep_width(first(xs)) + _sweep_total_width(Base.tail(xs))
+
+Base.size(x::_SweepValue) = map(length, axes(x))
+# An entry read at random: its row computed up to its column.
+Base.@propagate_inbounds function Base.getindex(x::_SweepValue{T}, i::Int, j::Int) where {T}
+    @boundscheck checkbounds(x, i, j)
+    row = _sweep_rows!(Matrix{T}(undef, 1, j), x, i:i, j)
+    @inbounds row[1, j]
+end
+Base.copy(x::_SweepValue) = _sweep!(similar(x), x)
+# What a sweep value shares memory with is what its operands do.
+Base.dataids(x::_SweepValue) = _sweep_dataids(x)
+_sweep_dataids(x::_SweepScan) = _sweep_dataids(x.arg)
+_sweep_dataids(x::_SweepHcat) = _sweep_dataids_all(x.pieces)
+_sweep_dataids(bc::Base.Broadcast.Broadcasted) = _sweep_dataids_all(bc.args)
+_sweep_dataids(x::AbstractArray) = Base.dataids(x)
+_sweep_dataids(x) = ()
+_sweep_dataids_all(::Tuple{}) = ()
+_sweep_dataids_all(xs::Tuple) =
+    (_sweep_dataids(first(xs))..., _sweep_dataids_all(Base.tail(xs))...)
+Base.unaliascopy(x::_SweepScan) = _SweepScan(x.op, _sweep_unalias(x.arg))
+Base.unaliascopy(x::_SweepHcat) = _SweepHcat(map(_sweep_unalias, x.pieces)...)
+_sweep_unalias(bc::Base.Broadcast.Broadcasted) =
+    Base.Broadcast.Broadcasted(bc.f, map(_sweep_unalias, bc.args), bc.axes)
+_sweep_unalias(x::AbstractArray) = Base.unaliascopy(x)
+_sweep_unalias(x) = x
+
+# Fill `dest`, which has the axes of `x`, a sweep value or a broadcast over
+# sweep values, row by row and each row's columns in order.
+@inline _sweep!(dest::AbstractMatrix, x) = _sweep_rows!(dest, x, axes(dest, 1), size(dest, 2))
+
+# The loop nest of a row sweep over `x`, for rows `rows` and columns `1:n`
+# into the rows of `dest`, generated from `x`'s type (`_sweep_code!`). Before
+# the loop it loads every operand once, checks each broadcast as Base's
+# materialization checks it (`instantiate`), extrudes each array as Base's
+# broadcast does, and reads each scalar. In the loop, each scan keeps its
+# running value in a local, and the body computes the entry at `(i, j)` in
+# straight-line code. Built recursively at run time, the nested state of
+# such a chain exceeded the type complexity inference keeps, and lost its
+# types. Every read stays in bounds: the broadcasts are checked, an extruded
+# operand is read at index 1 along its extruded axes, and an `hcat` checked
+# its pieces' rows.
+#
+# A sweep value that a broadcast extrudes is read at index 1 along that axis.
+# When none is, which a check before the loop establishes, a second copy of
+# the loop reads each sweep value at the indices it is given, avoiding the
+# per-entry index selection in both the forward pass and its reverse.
+@generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
+                                 n::Int)
+    code = _SweepCode(Any[], Any[], 0)
+    body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
+    loop(mode) = quote
+        for i in rows
+            for j in 1:n
+                $(map(s -> _sweep_indices(s, mode), body)...)
+                @inbounds dest[i - i0 + 1, j] = $v
+            end
+        end
+    end
+    sweep = isempty(code.checks) ? loop(:general) :
+        Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))
+    quote
+        $(code.prelude...)
+        i0 = first(rows)
+        $sweep
+        dest
+    end
+end
+
+# The code `_sweep_rows!` generates: statements before its loop, the checks
+# that no sweep value is extruded, and a counter that names its locals.
+mutable struct _SweepCode
+    prelude::Vector{Any}
+    checks::Vector{Any}
+    count::Int
+end
+_sweep_local!(code::_SweepCode, name::Symbol) = Symbol(name, :_, code.count += 1)
+
+# Whether a broadcast, or a broadcast nested in it, has a sweep value operand.
+_sweep_reads_value(@nospecialize(X)) = any(fieldtypes(fieldtype(X, :args))) do A
+    A <: _SweepValue || A <: Base.Broadcast.Broadcasted && _sweep_reads_value(A)
+end
+
+# An index of an operand that a broadcast may extrude (`_sweep_code!`):
+# `index` where the operand keeps the axis, else 1; `index` itself in the
+# loop that runs when the check before it found no extruded sweep value.
+_sweep_indices(ex, mode::Symbol) = ex
+function _sweep_indices(ex::Expr, mode::Symbol)
+    if ex.head === :sweep_index
+        local_, keep, index = ex.args
+        return mode === :direct ? :($local_ = $index) : :($local_ = $keep ? $index : 1)
+    end
+    Expr(ex.head, map(a -> _sweep_indices(a, mode), ex.args)...)
+end
+
+# The statements that compute the entry at `row`, `col` of the value the local
+# `obj`, of type `X`, holds, and the local or value that holds the entry.
+# `context` is `:broadcast` for an operand of a broadcast, read as Base's
+# broadcast reads it, and `:own` for the sweep's value itself, a scan's
+# operand or an `hcat` piece, read at its own row and column. `axes` names the
+# axes over which a broadcast operand is read: those of the outermost
+# broadcast it belongs to, which evaluates a nested broadcast at its own
+# indices and extrudes only the nested broadcast's operands.
+function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
+                      context::Symbol, axes)
+    local!(name) = _sweep_local!(code, name)
+    load!(name, ex) = (s = local!(name); push!(code.prelude, :($s = $ex)); s)
+    if X <: Base.Broadcast.Broadcasted
+        context === :own && push!(code.prelude, :(Base.Broadcast.instantiate($obj)))
+        f = load!(:f, :(getfield($obj, :f)))
+        operands = fieldtypes(fieldtype(X, :args))
+        if context === :own
+            axes = _sweep_reads_value(X) ? load!(:axes, :(axes($obj))) : nothing
+        end
+        body, values = Any[], Any[]
+        for (k, A) in enumerate(operands)
+            a = load!(:arg, :(getfield(getfield($obj, :args), $k)))
+            stmts, value = _sweep_code!(code, A, a, row, col, :broadcast, axes)
+            append!(body, stmts)
+            push!(values, value)
+        end
+        v = local!(:v)
+        push!(body, :($v = $f($(values...))))
+        return body, v
+    elseif X <: _SweepValue && context === :broadcast
+        # Base's `Extruded`: index 1 along an axis of length 1. Where the
+        # broadcast itself has length 1 or 0 along that axis, the index is 1
+        # or never taken, so the operand is read at the index it is given.
+        keep_row = load!(:keep_row, :(size($obj, 1) != 1))
+        keep_col = load!(:keep_col, :(size($obj, 2) != 1))
+        push!(code.checks, :($keep_row || length($axes[1]) <= 1),
+              :($keep_col || length($axes[2]) <= 1))
+        r, c = local!(:row), local!(:col)
+        stmts, v = _sweep_code!(code, X, obj, r, c, :own, nothing)
+        return Any[Expr(:sweep_index, r, keep_row, row);
+                   Expr(:sweep_index, c, keep_col, col); stmts], v
+    elseif X <: _SweepScan
+        # Base's `accumulate!` along `dims = 2` (`_rk_accumulate!`): a row's
+        # first entry, then `op` of the previous result and the next entry,
+        # each stored as the result's element type. A scan read at the first
+        # column only, along which it is extruded, computes it afresh.
+        T = X.parameters[1]
+        op = load!(:op, :(getfield($obj, :op)))
+        arg = load!(:arg, :(getfield($obj, :arg)))
+        acc = load!(:acc, :(zero($T)))
+        body, a = _sweep_code!(code, fieldtype(X, :arg), arg, row, col, :own, nothing)
+        push!(body, :($acc = $col == 1 ? convert($T, $a) : convert($T, $op($acc, $a))))
+        return body, acc
+    elseif X <: _SweepHcat
+        T = X.parameters[1]
+        v = local!(:v)
+        branches = Any[]
+        offset = 0
+        for (k, P) in enumerate(fieldtypes(fieldtype(X, :pieces)))
+            piece = load!(:piece, :(getfield(getfield($obj, :pieces), $k)))
+            width = load!(:width, :(_sweep_width($piece)))
+            start = load!(:offset, offset)
+            c = local!(:col)
+            stmts, value = _sweep_code!(code, P, piece, row, c, :own, nothing)
+            push!(branches, (:($col <= $start + $width),
+                             Expr(:block, :($c = $col - $start), stmts...,
+                                  :($v = convert($T, $value)))))
+            offset = :($start + $width)
+        end
+        chain = last(branches)[2]
+        for (test, block) in reverse(branches[1:end-1])
+            chain = Expr(:if, test, block, chain)
+        end
+        return Any[chain], v
+    elseif X <: AbstractArray && context === :own
+        v = local!(:v)
+        return Any[:($v = @inbounds $obj[$row, $col])], v
+    elseif X <: Union{Ref,AbstractArray{<:Any,0}}
+        return Any[], load!(:scalar, :($obj[]))
+    elseif X <: AbstractArray
+        e = load!(:extruded, :(Base.Broadcast.extrude($obj)))
+        v = local!(:v)
+        return Any[:($v = @inbounds Base.Broadcast._broadcast_getindex(
+            $e, CartesianIndex($row, $col)))], v
+    elseif X <: Number
+        return Any[], obj
+    end
+    v = local!(:v)
+    Any[:($v = @inbounds Base.Broadcast._broadcast_getindex($obj, CartesianIndex($row, $col)))], v
+end
+
+"""
+The last value of a row-sweep chain (`_nonalloc_sweeps!`), filled into a
+destination by one row sweep (`_sweep!`). Its operand is a sweep value or a
+broadcast over sweep values. Called, it fills a fresh matrix.
+"""
+struct _SweepStep end
+(::_SweepStep)(x) = _sweep!(Matrix{_sweep_eltype(x)}(undef, map(length, axes(x))...), x)
+
 # The extra operands are live during the stores that follow the copy. They
 # let the destination driver protect a previous result passed back as a view.
 struct _CopyForUpdate end
@@ -467,7 +715,8 @@ _StepProgram(ops, caches, cache_apply) = _StepProgram(ops, caches, cache_apply, 
 _nonalloc_fresh_step(op) = false
 _nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,
                              _ConcatenateStep,_FillConstructorStep,
-                             _RowReduceStep,_AccumulateStep,_LogSumExpPass}) = true
+                             _RowReduceStep,_AccumulateStep,_LogSumExpPass,
+                             _SweepStep}) = true
 
 # Whether a step with operation `op`, inferred result type `T` and argument
 # types `argtypes` keeps a cache slot. The extension adds the method for its
@@ -2918,6 +3167,324 @@ function _nonalloc_mentions!(names::Set{Symbol}, node)
     names
 end
 
+# --- row-sweep chains --------------------------------------------------------
+
+# A link of a row-sweep chain (`_nonalloc_sweeps!`): a statement `name = step`
+# whose step fills a float matrix (`T`) with a running scan along `dims = 2`
+# (`:scan`), an `hcat` (`:hcat`) or a broadcast (`:broadcast`).
+struct _SweepLink
+    step::Int
+    kind::Symbol
+    T::DataType
+    args::Vector{Any}
+    name::Symbol
+end
+function _sweep_link(prog::_StepProgram, stmt)
+    Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || return nothing
+    j = _nonalloc_step_index(stmt.args[2], length(prog.ops))
+    j === nothing && return nothing
+    slot = prog.caches[j]
+    slot isa Base.RefValue || return nothing
+    T = _nonalloc_slot_value(eltype(slot))
+    T isa DataType && isconcretetype(T) && T <: Matrix{<:Base.IEEEFloat} || return nothing
+    op = prog.ops[j]
+    args = stmt.args[2].args[4:end]
+    kind = if op isa _AccumulateStep{<:Union{typeof(cumsum),typeof(cumprod)},2} &&
+              length(args) == 1
+        :scan
+    elseif op isa _ConcatenateStep && (op.f === hcat || op.f === _native_hcat) &&
+           !isempty(args)
+        :hcat
+    elseif op isa _MaterializeStep && length(args) == 1 && _sweep_broadcasted(only(args))
+        :broadcast
+    else
+        return nothing
+    end
+    _SweepLink(j, kind, T, args, stmt.args[1])
+end
+_sweep_broadcasted(ex) = Meta.isexpr(ex, :call) && !isempty(ex.args) &&
+    ex.args[1] == GlobalRef(Base.Broadcast, :broadcasted)
+
+# Count entry reads once for the whole program, including reads outside the
+# straight-line block being considered. Keep shape queries separate. Scans
+# and hcats remain AbstractMatrices, but a lazy Broadcasted has no size(b, d)
+# method on Julia 1.10 and its eltype is Any.
+function _sweep_uses!(reads, queries, aliases, node, definitions, ops)
+    if node isa Symbol
+        reads[node] = get(reads, node, 0) + 1
+        return
+    end
+    node isa Expr && !(node.head in (:quote, :inert)) || return
+    if Meta.isexpr(node, :(=), 2) && node.args[1] isa Symbol
+        lhs, rhs = node.args
+        if rhs isa Symbol && haskey(definitions, lhs)
+            push!(get!(Vector{Symbol}, aliases, rhs), lhs)
+        else
+            _sweep_uses!(reads, queries, aliases, rhs, definitions, ops)
+        end
+        return
+    end
+    start = 1
+    if node.head === :call && length(node.args) >= 2 && node.args[2] isa Symbol
+        f = _nonalloc_callee(node.args[1], ops)
+        if any(q -> f === q, (size, axes, length, ndims, eltype))
+            push!(queries, node.args[2])
+            start = 3
+        end
+    end
+    for i in start:length(node.args)
+        _sweep_uses!(reads, queries, aliases, node.args[i], definitions, ops)
+    end
+end
+
+# Only singly assigned names can be aliases. Starting at a step definition
+# (never itself an alias), their trees are disjoint.
+function _sweep_names(aliases, name::Symbol)
+    names = Symbol[name]
+    for n in names
+        haskey(aliases, n) && append!(names, aliases[n])
+    end
+    names
+end
+
+# Record a single-use input only at a position the loop reads in order.
+function _sweep_reader!(reader, producers, k, arg)
+    if arg isa Symbol
+        producer = get(producers, arg, 0)
+        producer != 0 && (reader[producer] = k)
+    elseif _sweep_broadcasted(arg)
+        for i in 3:length(arg.args)
+            _sweep_reader!(reader, producers, k, arg.args[i])
+        end
+    end
+end
+
+# Whether a statement may write memory: anything but the assignment of a
+# step's result (a step writes only its own buffer), of a plain name, or of
+# calls of functions that are neither named with `!` nor an effect of the
+# program. A row-sweep chain reads its operands at its last link, so none of
+# its statements may lie between its first and its last.
+_sweep_barrier(stmt, prog::_StepProgram, recipes) = !(stmt isa LineNumberNode) &&
+    (!(Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol) ||
+     _sweep_effects(stmt.args[2], prog, recipes))
+function _sweep_effects(ex, prog::_StepProgram, recipes)
+    ex isa Expr || return false
+    ex.head in (:quote, :inert) && return false
+    ex.head in (:call, :ref, :tuple, :., :parameters, :kw, :vect) || return true
+    if ex.head === :call
+        callee = ex.args[1]
+        if _nonalloc_step_index(ex, length(prog.ops)) !== nothing
+            return any(a -> _sweep_effects(a, prog, recipes), ex.args[4:end])
+        end
+        slot = _callable_slot(callee)
+        if slot !== nothing
+            slot <= length(recipes) && recipes[slot].effectful && return true
+        elseif callee isa GlobalRef
+            endswith(String(callee.name), "!") && return true
+        elseif !(callee isa Expr)
+            return true
+        end
+    end
+    any(a -> _sweep_effects(a, prog, recipes), ex.args)
+end
+
+# The value a link computes, as a sweep value or a broadcast over them.
+function _sweep_value_expr(link::_SweepLink, op)
+    link.kind === :broadcast && return only(link.args)
+    link.kind === :hcat && return Expr(:call, GlobalRef(@__MODULE__, :_SweepHcat), link.args...)
+    Expr(:call, GlobalRef(@__MODULE__, :_SweepScan),
+         GlobalRef(Base, nameof(_rk_accumulate_op(op.f))), only(link.args))
+end
+
+# A sweep can reorder scalar calls, repeat one along a singleton axis, or
+# skip one altogether when a later broadcast has an empty axis. For example,
+# cumsum(log.(x); dims=2) must still throw on a negative x of size (1, n)
+# before adding a (0, n) matrix. Check each scalar call on its element types.
+# Dense arrays and validated gathers have one-based axes. Restrict their
+# elements to primitive numbers so an entry read or hcat conversion cannot
+# run user code. Cache the result for subtrees shared by successive links.
+function _sweep_scalar_type(cache, @nospecialize(S))
+    S isa DataType && isconcretetype(S) || return nothing
+    get!(cache, S) do
+        T = if S <: Base.Broadcast.Broadcasted
+            F = fieldtype(S, :f)
+            Base.issingletontype(F) || return nothing
+            args = map(A -> _sweep_scalar_type(cache, A), fieldtypes(fieldtype(S, :args)))
+            any(isnothing, args) && return nothing
+            effects = try
+                Base.infer_effects(F.instance, args)
+            catch
+                return nothing
+            end
+            Core.Compiler.is_foldable(effects) && Core.Compiler.is_nothrow(effects) ||
+                return nothing
+            _static_type(F.instance, args...)
+        elseif S <: _SweepScan
+            _sweep_scalar_type(cache, fieldtype(S, :arg)) === nothing && return nothing
+            eltype(S)
+        elseif S <: _SweepHcat
+            all(A -> _sweep_scalar_type(cache, A) !== nothing,
+                fieldtypes(fieldtype(S, :pieces))) || return nothing
+            eltype(S)
+        elseif S <: _IndexGather
+            S.parameters[3] <: Array && S.parameters[4] <: Array &&
+                eltype(S.parameters[4]) <: Base.BitInteger || return nothing
+            eltype(S)
+        elseif S <: Union{Array,Base.RefValue,_BroadcastConstant}
+            eltype(S)
+        else
+            S
+        end
+        T isa DataType && isconcretetype(T) && T <: Union{Base.IEEEFloat,Base.BitInteger,Bool} ?
+            T : nothing
+    end
+end
+
+"""
+    _nonalloc_sweeps!(prog, types, recipes, constants, body)
+
+Fuse chains of steps that fill float matrices into row sweeps. A chain is made
+of running scans along `dims = 2`, `hcat`s and broadcasts, as in
+`U = cumprod(1 .- h[W]; dims = 2)`, `P = hcat(ones(n), cumprod(1 .- k .* U;
+dims = 2))` and `Wt = (a .* P) .* r`.
+
+A link becomes a sweep value (`_SweepScan`, `_SweepHcat`, or its lazy
+broadcast) with no buffer of its own when all of the following hold:
+
+- it is assigned once;
+- one later link of the same straight-line block reads its entries, at a
+  position that link's sweep reads in order;
+- nothing else reads it, except for shape or element type queries on
+  scans and `hcat`s, which remain matrices.
+
+A broadcast joins only a chain it already reads. Each other link that reads
+a sweep value becomes the chain's last link, a `_SweepStep` into its own
+buffer. One loop nest then computes the whole chain row by row, carrying each
+scan's running value along the row, and writes only that last value.
+
+The sweep reads its operands when the last link runs, so no statement that
+may write memory (`_sweep_barrier`) may lie between a chain's first and last
+links. Every value keeps its element type, and the last link's result keeps
+its type. A chain that does not keep them, or that reads an operand not
+indexed from 1, keeps its steps. Scalar calls must be safe to repeat or
+skip during broadcast expansion (`_sweep_scalar_type`).
+"""
+function _nonalloc_sweeps!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
+                           constants, body::Expr)
+    # A broadcast only extends a sweep. Most programs have no starting link.
+    any(op -> op isa _AccumulateStep || op isa _ConcatenateStep, prog.ops) || return body
+    definitions = _nonalloc_table_definitions(body)
+    step_types = Dict{Symbol,Any}()
+    for (name, rhs) in definitions
+        j = _nonalloc_step_index(rhs, length(prog.ops))
+        j !== nothing && prog.caches[j] isa Base.RefValue || continue
+        T = _nonalloc_slot_value(eltype(prog.caches[j]))
+        T isa Type && isconcretetype(T) && (step_types[name] = T)
+    end
+    uses = (reads = Dict{Symbol,Int}(), queries = Set{Symbol}(),
+            aliases = Dict{Symbol,Vector{Symbol}}())
+    _sweep_uses!(uses..., body, definitions, prog.ops)
+    typed = merge(step_types, types)
+    _nonalloc_sweep_block!(prog, types, typed, recipes, constants, body.args,
+                           uses, definitions)
+    body
+end
+
+function _nonalloc_sweep_block!(prog, types, typed, recipes, constants,
+                                statements, uses, definitions)
+    links = Dict{Int,_SweepLink}()
+    order = Int[]
+    for (k, st) in pairs(statements)
+        Meta.isexpr(st, :block) && _nonalloc_sweep_block!(prog, types, typed, recipes,
+            constants, st.args, uses, definitions)
+        link = _sweep_link(prog, st)
+        link === nothing && continue
+        links[k] = link
+        push!(order, k)
+    end
+    length(order) >= 2 && any(k -> links[k].kind !== :broadcast, order) || return
+    # Match each single-use definition to its reader in one forward walk.
+    # A barrier ends the current run of available producers.
+    names = Dict{Int,Vector{Symbol}}()
+    producers = Dict{Symbol,Int}()
+    reader = Dict{Int,Int}()
+    previous = 0
+    for k in order
+        if !isempty(producers) &&
+                any(i -> _sweep_barrier(statements[i], prog, recipes), previous+1:k)
+            producers = Dict{Symbol,Int}()
+        end
+        previous = k
+        link = links[k]
+        for arg in link.args
+            _sweep_reader!(reader, producers, k, arg)
+        end
+        haskey(definitions, link.name) || continue
+        ns = _sweep_names(uses.aliases, link.name)
+        sum(n -> get(uses.reads, n, 0), ns) == 1 || continue
+        link.kind === :broadcast && any(in(uses.queries), ns) && continue
+        names[k] = ns
+        for n in ns
+            producers[n] = k
+        end
+    end
+    isempty(reader) && return
+
+    # A candidate has just one consumer, so a failed chain can be left
+    # untouched independently of the others. Group by the last link.
+    reached = Set{Int}()
+    for k in order
+        haskey(reader, k) || continue
+        if links[k].kind === :broadcast && !(k in reached)
+            delete!(reader, k)
+        else
+            push!(reached, reader[k])
+        end
+    end
+    isempty(reader) && return
+    last = Dict{Int,Int}()
+    for k in Iterators.reverse(order)
+        haskey(reader, k) && (last[k] = get(last, reader[k], reader[k]))
+    end
+    # Infer in program order. A non-swept name keeps its original type.
+    scalars = IdDict{DataType,Any}()
+    exprs = Dict{Int,Any}()
+    rejected = Set{Int}()
+    for k in order
+        haskey(reader, k) || k in reached || continue
+        sink = get(last, k, k)
+        sink in rejected && continue
+        link = links[k]
+        ex = _sweep_value_expr(link, prog.ops[link.step])
+        S = _nonalloc_static_type(ex, typed, definitions, constants, prog.ops)
+        keeps = _sweep_scalar_type(scalars, S) !== nothing && if k != sink
+            M = S <: _SweepValue ? Matrix{eltype(S)} :
+                _static_type(Base.Broadcast.materialize, S)
+            M === link.T
+        else
+            _static_type(_SweepStep(), S) === link.T
+        end
+        if !keeps
+            push!(rejected, sink)
+            continue
+        end
+        exprs[k] = ex
+        k != sink && foreach(n -> typed[n] = S, names[k])
+    end
+    for k in order
+        haskey(exprs, k) && !(get(last, k, k) in rejected) || continue
+        link = links[k]
+        if haskey(reader, k)
+            statements[k] = Expr(:(=), link.name, exprs[k])
+            prog.caches[link.step] = nothing
+            foreach(n -> types[n] = typed[n], names[k])
+        else
+            prog.ops[link.step] = _SweepStep()
+            statements[k] = Expr(:(=), link.name, _step_call(link.step, exprs[k]))
+        end
+    end
+end
+
 # --- exemplar-typed preparation ---------------------------------------------
 # Cache slots and step selection are fixed at preparation from static types.
 # A HAVE port without a concrete declared type leaves everything computed from
@@ -2984,6 +3551,8 @@ function _nonalloc_static_type(x, types, definitions, constants, ops,
                                seen = Set{Symbol}())
     x isa Union{Number,Nothing,Colon} && return typeof(x)
     x isa QuoteNode && return _nonalloc_constant_type(x.value)
+    x isa GlobalRef && return isdefined(x.mod, x.name) && isconst(x.mod, x.name) ?
+        _nonalloc_constant_type(getglobal(x.mod, x.name)) : nothing
     Meta.isexpr(x, :tuple) && return _nonalloc_static_type(
         Expr(:call, GlobalRef(Core, :tuple), x.args...), types, definitions, constants, ops, seen)
     if x isa Symbol
@@ -3227,6 +3796,10 @@ function _nonallocating_program(p::Plan; have_types = nothing,
             j in read || (prog.caches[j] = nothing)
         end
     end
+    # A chain of running scans, `hcat`s and broadcasts of matrices whose
+    # intermediate values only the next link reads is one row sweep. After the
+    # stable rewrites, which can change a link's readers.
+    _nonalloc_sweeps!(prog, types, recipe_list, constants, body)
     # After the rewrites, which can add a reader (a stable complement reads
     # the operand of a buffered `mu = logistic.(eta)`): a lazy value read by
     # more than one statement fills a buffer once.

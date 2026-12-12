@@ -966,7 +966,19 @@ end
         Base.Broadcast.preprocess(nothing, A), D)
 end
 
+# The last value of a row-sweep chain (`ReactiveKernels._nonalloc_sweeps!`),
+# filled into the step's own buffer by one row sweep. Another shape or element
+# type, or an operand that may share memory with the cache, reseeds through
+# the twin.
+@inline function MutatingFunctions.apply!!(
+        cache::Matrix{T}, op::ReactiveKernels._SweepStep, x) where {T}
+    axes(cache) == axes(x) && ReactiveKernels._sweep_eltype(x) === T &&
+        !_lazy_mightalias(cache, x) || return op(x)
+    ReactiveKernels._sweep!(cache, x)
+end
+
 # Whether an array a broadcast reads, at any depth, may share memory with `dest`.
+# A sweep value shares what its operands share (`Base.dataids`).
 @inline _lazy_mightalias(dest, args::Tuple) =
     !isempty(args) && (_lazy_mightalias(dest, first(args)) ||
                        _lazy_mightalias(dest, Base.tail(args)))

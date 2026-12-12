@@ -21,6 +21,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.677
+
+- `prepare_nonallocating`: running sums and products along `dims = 2`
+  (`cumsum`/`cumprod(A; dims = 2)`), `hcat`s and dotted calls of float
+  matrices, each read only by the next, can share one loop over rows
+  that fills only the last value's buffer. Of
+  `U = cumprod(1 .- h[W]; dims = 2)`,
+  `P = hcat(ones(n), cumprod(1 .- k .* U; dims = 2))` and
+  `Wt = (a .* P) .* r`, only `Wt` takes a buffer, and each row's running
+  products are carried along the row. The loop checks gather indices,
+  `hcat` row counts and broadcast shapes. A possible write between steps,
+  a second reader or a scalar call that could throw can prevent fusion.
+  Shape and element type queries on a dotted intermediate keep its buffer.
+
 ## 0.1.676
 
 - Positional calls to an `extract` view keep a separate argument for each
