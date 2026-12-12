@@ -36,6 +36,11 @@ end
     y = active ? A[i, j] : shift
     return y
 end
+column_bounds(values, i, k) = checkbounds(Bool, ShiftedColumn(values, 0.0), i, 1, k)
+@kernel custom_bounds(values, i, k) = begin
+    valid = column_bounds(values, i, k)
+    return valid
+end
 column_loss(values) = sum(abs2, read_column(ShiftedColumn(values, 2.0)))
 @kernel custom_loss(values) = begin
     y = column_loss(values)
@@ -148,6 +153,16 @@ end
                 @test r.error === nothing
                 @test r.value == expected
             end
+        end
+        # The first axis follows the input length. Beyond the matrix rank
+        # Julia supplies a singleton axis, even when the axes tuple is empty.
+        bounds_source = ReactiveKernels.js_source(custom_bounds;
+            have = (:values, :i, :k), want = :valid,
+            types = (; values = Vector{Float64}, i = Int, k = Int), name = :bounds)
+        bounds_cases = [(zeros(n), i, k) for n in (0, 1, 4) for i in (0, 1, 4, 5) for k in (0, 1, 2)]
+        for (c, r) in zip(bounds_cases, ReactiveKernels.js_run(bounds_source, :bounds, bounds_cases))
+            @test r.error === nothing
+            @test r.value === column_bounds(c...)
         end
         record_cases = [(collect(1.0:n), scale) for n in (0, 1, 9, 41) for scale in (-1.0, 0.0, 2.0)]
         record_source = ReactiveKernels.js_source(custom_records; have = (:values, :scale), want = :result,
