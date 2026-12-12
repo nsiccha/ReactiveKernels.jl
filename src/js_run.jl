@@ -215,7 +215,11 @@ function _js_run_type(name)
     T === nothing || return T
     # Parse only the supported nested-vector grammar, never evaluate module text.
     startswith(name, "Vector{") && endswith(name, "}") || return nothing
-    E = _js_run_type(name[8:end-1])
+    # A nonreturning plate cell or scan step can still yield an empty buffer.
+    element = name[8:end-1]
+    element == "Any" && return Vector{Any}
+    element == "Union{}" && return Vector{Union{}}
+    E = _js_run_type(element)
     E === nothing || !_js_isvector_type(E) ? nothing : Vector{E}
 end
 
@@ -249,6 +253,9 @@ _js_run_value(::Type{Int64}, x) = (v = _js_run_number(x); isinteger(v) ? Int64(v
     throw(JSRunError("the module returned $v where an Int64 was expected")))
 _js_run_value(::Type{Bool}, x) = x isa Bool ? x :
     throw(JSRunError("the module returned $(repr(x)) where a Bool was expected"))
+# An empty plate with a nonreturning, unannotated cell has no elements
+# from which to narrow the native buffer. Preserve its declared type.
+_js_run_value(::Type{Vector{Any}}, x) = isempty(x) ? Any[] : _js_run_value(nothing, x)
 _js_run_value(::Type{Vector{T}}, x) where {T} = T[_js_run_value(T, e) for e in x]
 # A comparison broadcast (`x .> 0`) is a `BitArray` natively and Booleans in the module.
 _js_run_value(::Type{BitVector}, x) = BitVector(_js_run_value(Vector{Bool}, x))

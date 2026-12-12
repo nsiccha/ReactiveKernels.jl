@@ -2722,12 +2722,17 @@ function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, sh
         values[canon_id(p.graph, v.id)] = _js_rt(name, T; ref = true)
     end
     wants = _js_plan_body!(fn, p, values)
-    outputs = exported ? [_js_export_value!(fn, w) for w in wants] : wants
-    out = Dict(v.name => _js_runtime(mod, w).code for (v, w) in zip(p.want, outputs))
-    _js_line!(fn, "return " * _js_shape(shape, out) * ";")
+    out_types = if wants === nothing
+        fill(Union{}, length(p.want))
+    else
+        outputs = exported ? [_js_export_value!(fn, w) for w in wants] : wants
+        out = Dict(v.name => _js_runtime(mod, w).code for (v, w) in zip(p.want, outputs))
+        _js_line!(fn, "return " * _js_shape(shape, out) * ";")
+        Any[_js_value_type(w) for w in wants]
+    end
     code = (exported ? "export function " : "function ") * fname * "(" * join(params, ", ") * ") {\n" *
            join(fn.lines, "\n") * "\n}"
-    code, Any[_js_value_type(w) for w in wants]
+    code, out_types
 end
 
 # The WANT's shape as a JavaScript literal (`RETURNS`): a name, an array of
@@ -2757,8 +2762,14 @@ function _js_plate_fold!(ir, p, r, inputs)
     _js_call!(ir, /, Any[total, n], Float64), Float64
 end
 
-# The recipes of a plan, in order, in the current function; `values` holds its
-# HAVE values. Returns its WANT values.
+# A named call (or a throw) still needs to run. An inlined call that
+# returned a reference or a static value has already emitted its statements.
+function _js_effect!(fn::_JsFn, v)
+    v isa _JsVal && !v.static && !v.ref && _js_line!(fn, v.code * ";")
+end
+
+# The recipes of a plan, in order, in the current function. Returns its WANT
+# values, or `nothing` when control cannot reach the end of this plan.
 function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks)
     mod = fn.mod
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
@@ -2772,10 +2783,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                        for (i, a) in enumerate(c.args)]
             v = _js_call!(kir, c.f, args, Nothing)
             _js_flush!(kir)
-            # A check translated as a function (a package's named check, such
-            # as RKPPL's packed-length check) is a call to run here; an
-            # inlined one has already emitted its code.
-            v isa _JsVal && !v.static && !v.ref && _js_line!(fn, v.code * ";")
+            _js_effect!(fn, v)
             deleteat!(checks, findfirst(x -> x === c, checks))
         end
     end
@@ -2798,7 +2806,9 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             body = op.literal
             args = Dict{ValueId,Any}(canon_id(body.graph, v.id) => a for (v, a) in zip(body.have, inputs))
             outs = _js_plan_body!(fn, body, args; checks = ())
-            if length(outs) == 1
+            if outs === nothing
+                nothing, Union{}
+            elseif length(outs) == 1
                 only(outs), _js_value_type(only(outs))
             else
                 T = Tuple{map(_js_value_type, outs)...}
@@ -2822,10 +2832,18 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         else
             # A recipe whose operation is a function itself (`y = f(x)`).
             RT = Core.Compiler.return_type(op, Tuple{(_js_argtype(a) for a in inputs)...})
-            isconcretetype(RT) || _js_error(mod, "the result type of `", op, "` is not concrete (", RT, ")")
+            RT === Union{} || isconcretetype(RT) ||
+                _js_error(mod, "the result type of `", op, "` is not concrete (", RT, ")")
             v = _js_call!(kir, op, inputs, RT)
             _js_flush!(kir)
             v, RT
+        end
+        # Union{} has no value to convert, destructure or pass to later
+        # recipes. Keep the call here so earlier checks and exceptions win.
+        if RT === Union{}
+            _js_effect!(fn, result)
+            pop!(mod.stack)
+            return nothing
         end
         if length(recipe.outputs) == 1
             v = only(recipe.outputs)
@@ -2972,7 +2990,8 @@ function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
         end
         pop!(mod.stack)
         push!(mod.defs, code)
-        RT = length(out_types) == 1 ? only(out_types) : Tuple{out_types...}
+        RT = Union{} in out_types ? Union{} :
+             length(out_types) == 1 ? only(out_types) : Tuple{out_types...}
         mod.helpers[key] = (name, RT)
         # the kernel stays alive, so its id stays unique
         mod.helpers[(:prepared_kernel, objectid(k))] = ("", k)
@@ -3000,7 +3019,9 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
             cell[canon_id(body.graph, port.id)] =
                 a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a
         end
-        value = only(_js_plan_body!(fn, body, cell))
+        wants = _js_plan_body!(fn, body, cell)
+        wants === nothing && return nothing, Union{}
+        value = only(wants)
         return value, _js_value_type(value)
     end
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
@@ -3047,11 +3068,18 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
             _js_rt(name, eltype(_js_type(a)); ref = true)
         end
     end
-    w = only(_js_plan_body!(fn, body, cell))
-    _js_line!(fn, out * "[" * i * "] = " * _js_runtime(mod, w).code * ";")
+    # A nonreturning cell still leaves an empty plate on a zero-length axis.
+    wants = _js_plan_body!(fn, body, cell)
+    E = if wants === nothing
+        _checked_plate_element!(_UninferredValue[], op, map(_js_value_type, inputs), Symbol[])
+    else
+        w = only(wants)
+        _js_line!(fn, out * "[" * i * "] = " * _js_runtime(mod, w).code * ";")
+        _js_value_type(w)
+    end
     fn.indent -= 1
     _js_line!(fn, "}")
-    T = Vector{_js_value_type(w)}
+    T = Vector{E}
     _js_rt(out, T; ref = true), T
 end
 
@@ -3105,13 +3133,23 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
         a = a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a
         step[canon_id(body.graph, body.have[1+length(seqs)+k].id)] = a
     end
-    next, output = _js_plan_body!(fn, body, step)
-    o = _js_runtime(mod, output)
-    _js_line!(fn, out * "[" * i * (I ? " + 1" : "") * "] = " * o.code * ";")
-    _js_line!(fn, carry * " = " * _js_runtime(mod, next).code * ";")
+    wants = _js_plan_body!(fn, body, step)
+    T = if wants === nothing
+        # A step can fail computing its carry and have an independently
+        # typed output. Use the same type walk as the native value audit.
+        types = map(_js_value_type, inputs)
+        outputs = _uninferred_values!(_UninferredValue[], body,
+            _scan_step_argument_types(op, types), Symbol[], _owns_array_regions(body))
+        _scan_result_type(op, types, outputs[canon_id(body.graph, body.want[2].id)])
+    else
+        next, output = wants
+        o = _js_runtime(mod, output)
+        _js_line!(fn, out * "[" * i * (I ? " + 1" : "") * "] = " * o.code * ";")
+        _js_line!(fn, carry * " = " * _js_runtime(mod, next).code * ";")
+        Vector{_js_value_type(output)}
+    end
     fn.indent -= 1
     _js_line!(fn, "}")
-    T = Vector{_js_value_type(output)}
     _js_rt(out, T; ref = true), T
 end
 

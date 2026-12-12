@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.693
+
+- `js_source` preserves runtime exceptions when Julia infers that a recipe
+  never returns. This restores export of malformed matrix literals on
+  Julia 1.13 and keeps the error inside the loop when a cell or step throws.
+
 ## 0.1.692
 
 - `jax_source` supports `M[:, j]` and `view(M, :, j)` on packed matrices
