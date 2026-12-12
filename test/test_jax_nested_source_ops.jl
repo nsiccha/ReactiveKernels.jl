@@ -93,13 +93,29 @@ end
     end
 end
 
+# Inside a loop the emitter gets the child's operation as a value. The
+# generator is part of its retained source, even though its Julia companion
+# now contains a loop with a private accumulator.
+@kernel jn_sum(s::Float64, x::Vector{Float64}) = begin
+    result = sum(s * x[i] for i in eachindex(x))
+end
+@kernel jn_looped_sum(s::Float64, x::Vector{Float64}) = begin
+    result = begin
+        total = 0.0
+        for k in 1:length(x)
+            total += jn_sum(s * k, x)
+        end
+        total
+    end
+end
+
 const LAWS = (jn_looped_law, jn_guarded_looped_law, jn_nested_looped_law,
               jn_deeply_nested_law, jn_nested_guarded_law)
-const TWOS = (jn_looped_two, jn_nested_two)
+const TWO_INPUTS = (jn_looped_two, jn_nested_two, jn_looped_sum)
 fd(f, x; h = 1e-6) = (f(x + h) - f(x - h)) / 2h
 
 @testset "jax_source: a kernel's loop embedded in another kernel's loop" begin
-    for spec in (LAWS..., TWOS...)
+    for spec in (LAWS..., TWO_INPUTS...)
         src = string(jax_source(spec; want = :result))
         @test occursin("def kernel(", src)
     end
@@ -117,7 +133,7 @@ fd(f, x; h = 1e-6) = (f(x + h) - f(x - h)) / 2h
                 @test only(r.grad) ≈ fd(u -> native(u, b, ts), a) rtol = 1e-5 atol = 1e-6
             end
         end
-        for spec in TWOS
+        for spec in TWO_INPUTS
             native = prepare(spec; want = :result)
             src = jax_source(spec; want = :result)
             for s in (-0.5, 0.75), x in ([1.0, 2.0, 3.5], [0.25])
