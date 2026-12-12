@@ -1350,25 +1350,34 @@ function _jax_broadcast_assign!(ctx::_JaxContext, ex)
     haskey(ctx.locals, lhs) || _jax_error("`", ex, "` writes `", lhs, "`, which is not a local",
                                           _jax_where(ctx))
     target = ctx.locals[lhs]
+    v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
+    ctx.locals[lhs] = _jax_broadcast_store!(ctx, lhs, target, v, ex)
+end
+
+# Source assignments and lowered materialize! calls have the same store
+# semantics. The caller owns the binding that subsequent reads should see.
+function _jax_broadcast_store!(ctx, hint, target, v, ex)
     r = _jax_rank(target.T)
-    r >= 1 && isempty(target.extent) && !_jax_slots(target) && !_jax_ragged(target.T) &&
+    r >= 1 && !_jax_slots(target) && !_jax_ragged(target.T) &&
         !(target.origin isa _JaxRowView || target.origin isa _JaxRowShape &&
           (target.origin.stored || _jax_borrowed_buffer(ctx, target))) ||
-        _jax_error("`", ex, "` into a ", target.T, " of padded or aliased storage has no JAX ",
+        _jax_error("`", ex, "` into a ", target.T, " of nested or aliased storage has no JAX ",
                    "translation yet; into a local array of static shape it has", _jax_where(ctx))
-    v = _jax_expr(ctx, _kernel_native_broadcasts(rhs; in_dotted = true))
     _jax_translation_only(v) && _jax_error("`", ex, "` stores a callable or type", _jax_where(ctx))
-    isempty(v.extent) && !_jax_ragged(v.T) ||
-        _jax_error("`", ex, "` of padded values has no JAX translation yet", _jax_where(ctx))
+    # A row and its length-sized temporary have the same logical axis.
+    # Different logical lengths cannot be compared by their storage widths.
+    same_axes = target.extent == v.extent && _jax_padded_axes(target) == _jax_padded_axes(v)
+    !_jax_ragged(v.T) && (same_axes || _jax_is_scalar(v.T)) ||
+        _jax_error("`", ex, "` with incompatible padded axes", _jax_where(ctx))
     s = _jax_rank(v.T)
     s <= r || _jax_error("`", ex, "` stores an array of ", s, " dimensions into one of ", r,
                          _jax_where(ctx))
     stored = _jax_stored(ctx, _jax_eltype(target.T), v)
     code = s >= 1 && s < r ? _py_atom(stored.code) * "[" * join(fill(":", s), ", ") *
                              repeat(", None", r - s) * "]" : stored.code
-    name = _jax_fresh(ctx, lhs)
+    name = _jax_fresh(ctx, hint)
     _jax_emit!(ctx, name * " = " * _py_atom(target.code) * ".at[...].set(" * code * ")")
-    ctx.locals[lhs] = _PyVal(name, target.T, false, target.extent, target.limit, target.padded)
+    _PyVal(name, target.T, false, target.extent, target.limit, target.padded, _jax_carried_origin(target))
 end
 for head in (:.=, :.+=, :.-=, :.*=, :./=, :.^=)
     @eval _jax_expr(ctx::_JaxContext, ::Val{$(QuoteNode(head))}, ex) = _jax_broadcast_assign!(ctx, ex)
@@ -7872,8 +7881,12 @@ for (f, op) in (((===), " is "), ((!==), " is not "))
     end
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(float), args::Vector{_PyVal})
-    E = float(_jax_eltype(only(args).T))
-    _jax_result(float, args, "jnp.asarray(" * only(args).code * ", dtype=" * _jax_dtype(E) * ")")
+    length(args) == 1 || _jax_error("`float` expects one argument", _jax_where(ctx))
+    x = only(args)
+    T = _jax_type_of_value(x)
+    T === nothing || return _jax_type_value(_jax_type_call(ctx, float, T))
+    E = _jax_type_call(ctx, float, _jax_eltype(_jax_argument_type(x)))
+    _jax_result(float, args, "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")")
 end
 # `convert(T, x)`: `x` itself when it is a `T` already (`convert(::Type{T}, x::T)`
 # returns `x`), else, to a concrete float or integer type, the conversion `T(x)`.
@@ -8509,8 +8522,17 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(diff), args::Vector{_PyVa
 end
 
 # Type-level calls run now, on the values' Julia types.
+function _jax_type_call(ctx, f, args...)
+    try
+        f(args...)
+    catch e
+        e isa Union{MethodError,TypeError,ArgumentError} || rethrow()
+        _jax_error("cannot resolve `", f, "(", join(args, ", "), ")`", _jax_where(ctx),
+                   ": ", sprint(showerror, e))
+    end
+end
 _jax_type_value(T) = _PyVal("<type>", _JaxCallable(T), true)
-_jax_type_of(v::_PyVal) = v.T isa _JaxCallable ? v.T.f : v.T
+_jax_type_of(v::_PyVal) = v.T isa _JaxCallable ? v.T.f : something(_jax_type_of_value(v), v.T)
 _jax_call_positional(ctx::_JaxContext, ::typeof(eltype), args::Vector{_PyVal}) =
     _jax_type_value(eltype(_jax_type_of(only(args))))
 _jax_call_positional(ctx::_JaxContext, ::typeof(typeof), args::Vector{_PyVal}) =
@@ -8527,8 +8549,12 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyV
     _jax_error("`isa` cannot be decided from the Julia argument type `", S,
                "` and target type `", T, "`", _jax_where(ctx))
 end
-_jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal}) =
-    _jax_type_value(promote_type(map(_jax_type_of, args)...))
+function _jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal})
+    types = map(_jax_type_of_value, args)
+    all(T -> T isa Type, types) ||
+        _jax_error("`promote_type` requires type arguments", _jax_where(ctx))
+    _jax_type_value(_jax_type_call(ctx, promote_type, types...))
+end
 # `Base.nonmissingtype(eltype(labels))`, a column's element type without
 # `Missing`. Its own code splits the `Union` with `<:` on type values, which
 # has no translation, so it runs now.
@@ -8541,8 +8567,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(Base.nonmissingtype),
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(floatmax), args::Vector{_PyVal})
     # `floatmax(T)` of a type, or `floatmax(x)` of a value's type.
-    T = isempty(args) ? Float64 :
-        something(_jax_type_of_value(only(args)), _jax_type_of(only(args)))
+    T = isempty(args) ? Float64 : _jax_type_of(only(args))
     T in (Float32, Float64) || _jax_error("`floatmax` of ", T, _jax_where(ctx))
     return _jax_literal(floatmax(T === Float32 ? Float32 : _jax_float_type()))
 end
@@ -10378,12 +10403,16 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     # region follows them without unrolling a data-dependent loop.
     pending, visited = [1], Set{Int}()
     cyclic_or_exceptional = false
+    writes = false
     while !isempty(pending)
         i = pop!(pending)
         i in visited && continue
         1 <= i <= length(ci.code) || continue
         push!(visited, i)
         st = ci.code[i]
+        call = Meta.isexpr(st, :(=)) ? st.args[2] : st
+        writes |= Meta.isexpr(call, :call) && call.args[1] isa GlobalRef &&
+                  call.args[1].name === :materialize!
         if st isa Core.GotoNode || st isa Core.GotoIfNot
             dest = Int(st isa Core.GotoNode ? st.label : st.dest)
             cyclic_or_exceptional |= dest <= i
@@ -10399,7 +10428,6 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
                    "`ReactiveKernels._jax_function_call` method; for a method ",
                    "a package generates, the package supplies its source with ",
                    "`ReactiveKernels.register_source_provider!`")
-    mod = parentmodule(_jax_callable_type(f))
     ssa = Vector{Any}(undef, length(ci.code))
     # A call whose value is read once stays an expression at that read, as an
     # authored body composes it (`level + trend * t`, not three temporaries); a
@@ -10440,7 +10468,11 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     catch
         Core.svec()
     end
-    value(x) = x isa Core.SSAValue ? ssa[x.id] :
+    # A slot and the SSA copies Julia makes of it (including the destination
+    # of a dotted assignment) refer to one allocation. Keep that reference
+    # stable and look up its current functional value only at a read.
+    buffers = writes ? Dict{String,Tuple{_PyVal,Bool}}() : nothing
+    reference(x) = x isa Core.SSAValue ? ssa[x.id] :
         x isa Expr && x.head === :boundscheck ? _jax_literal(true) :
         x isa Expr && x.head === :static_parameter ?
             (x.args[1] <= length(sparams) && !(sparams[x.args[1]] isa TypeVar) ?
@@ -10459,6 +10491,17 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
         x isa QuoteNode ? _jax_global_value(ctx, x.value, :constant) :
         x isa Number ? _jax_literal(x) :
         _jax_global_value(ctx, x, :constant)
+    function value(x, escape = true)
+        v = reference(x)
+        buffers === nothing && return v
+        entry = get(buffers, v.code, nothing)
+        entry === nothing && return v
+        current, writable = entry
+        # A view, captured value or aggregate can outlive the next write.
+        # Without writeback through it only reads remain sound.
+        escape && writable && (buffers[v.code] = (current, false))
+        current
+    end
     function region(start)
         i = start
         while i <= length(ci.code)
@@ -10474,11 +10517,13 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
                 condition = value(st.cond)
                 saved_ssa, saved_slots = copy(ssa), copy(slots)
                 saved_splats, saved_fields = copy(splats), copy(fields)
+                saved_buffers = buffers === nothing ? nothing : copy(buffers)
                 arm(next) = () -> begin
                     copyto!(ssa, saved_ssa)
                     empty!(slots); merge!(slots, saved_slots)
                     empty!(splats); merge!(splats, saved_splats)
                     empty!(fields); merge!(fields, saved_fields)
+                    buffers === nothing || merge!(empty!(buffers), saved_buffers)
                     region(next)
                 end
                 return _jax_conditional(ctx, condition, arm(i + 1), arm(Int(st.dest)))
@@ -10486,13 +10531,13 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
                 id = (st.args[1]::Core.SlotNumber).id
                 hint = _jax_slot_hint(ci, id)
                 # An expression a single-read call left unbound is bound here.
-                v = _jax_bind!(ctx, hint, value_of_rhs(ctx, st.args[2], value, mod, splats,
-                                                       fields; hint))
+                v = _jax_bind!(ctx, hint, value_of_rhs(ctx, st.args[2], value, reference,
+                                                       buffers, splats, fields; hint))
                 slots[id] = v
                 delete!(splats, id)
                 ssa[i] = v
             elseif st isa Expr && st.head === :call
-                ssa[i] = value_of_rhs(ctx, st, value, mod, splats, fields;
+                ssa[i] = value_of_rhs(ctx, st, value, reference, buffers, splats, fields;
                                       hint = uses[i] == 1 ? nothing : :t)
                 _jax_lowered_fields!(fields, i, st, value)
             elseif st isa Expr && st.head in (:meta, :code_coverage_effect, :inbounds, :boundscheck)
@@ -10500,7 +10545,7 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
             elseif st === nothing || st isa LineNumberNode || st isa Core.NewvarNode
                 ssa[i] = nothing
             else
-                ssa[i] = value(st)
+                ssa[i] = reference(st)
             end
             i += 1
         end
@@ -10508,9 +10553,8 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     end
     region(1)
 end
-function value_of_rhs(ctx::_JaxContext, rhs, value, mod, splats = Dict{Int,Vector{_PyVal}}(),
-                      fields = Dict{Int,Vector{_PyVal}}(); hint = :t)
-    rhs isa Expr && rhs.head === :call || return value(rhs)
+function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, fields; hint = :t)
+    rhs isa Expr && rhs.head === :call || return reference(rhs)
     callee = rhs.args[1]
     g = callee isa GlobalRef ? getglobal(callee.mod, callee.name) :
         callee isa Core.SSAValue || callee isa Core.SlotNumber || callee isa Core.Argument ?
@@ -10521,7 +10565,28 @@ function value_of_rhs(ctx::_JaxContext, rhs, value, mod, splats = Dict{Int,Vecto
         return bind(_jax_lowered_splat(ctx, rhs.args[2:end], value, splats, fields))
     g === Core.kwcall &&
         return bind(_jax_lowered_kwcall(ctx, rhs.args[2:end], value, fields))
-    bind(_jax_call(ctx, g, _PyVal[value(a) for a in rhs.args[2:end]]))
+    buffers === nothing && return bind(_jax_call(ctx, g, _PyVal[value(a) for a in rhs.args[2:end]]))
+    if g === Base.materialize! && length(rhs.args) == 3
+        dest = reference(rhs.args[2])
+        entry = get(buffers, dest.code, nothing)
+        entry !== nothing && last(entry) ||
+            _jax_error("`materialize!` needs a fresh local array whose aliases have not escaped",
+                       _jax_where(ctx))
+        updated = _jax_broadcast_store!(ctx, dest.code, first(entry), value(rhs.args[3], false), rhs)
+        buffers[dest.code] = (updated, true)
+        return dest
+    end
+    # These reads compute values without retaining an alias to the buffer.
+    escape = !any(f -> f === g, (Base.broadcasted, length, size, eltype, typeof, sum, similar))
+    args = _PyVal[value(a, escape) for a in rhs.args[2:end]]
+    result = bind(_jax_call(ctx, g, args))
+    if ctx.host === nothing && result.T isa Type && result.T <: Array{<:Real} &&
+       (any(f -> f === g, (similar, zeros, ones, fill)) ||
+        g isa Type && g <: Array && !isempty(args) && args[1].T === UndefInitializer)
+        result = _jax_bind!(ctx, something(hint, :buffer), result)
+        buffers[result.code] = (result, true)
+    end
+    result
 end
 # The name a lowered assignment binds: its authored local's, when it has one.
 function _jax_slot_hint(ci, id)
@@ -10818,8 +10883,7 @@ for (f, position) in ((first, 1), (last, 0))
 end
 
 function _jax_call_positional(ctx::_JaxContext, ::typeof(Core.apply_type), args::Vector{_PyVal})
-    T = Core.apply_type(map(a -> _jax_static_parameter(ctx, a), args)...)
-    _PyVal("<type>", _JaxCallable(T))
+    _jax_type_value(_jax_type_call(ctx, Core.apply_type, map(a -> _jax_static_parameter(ctx, a), args)...))
 end
 # `x isa AbstractVector{<:Real}` lowers to `TypeVar(:T, Real)`, an
 # `apply_type` over it and a `UnionAll`: types built while emitting from
