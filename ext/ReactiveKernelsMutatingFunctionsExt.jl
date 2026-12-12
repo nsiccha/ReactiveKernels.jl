@@ -348,6 +348,14 @@ end
 # plate's slot holds the cell kernel and its arrays, and keeps its driver.
 @inline cache_fill!(slot::Base.RefValue, op, args...) =
     MutatingFunctions.apply!!(slot[], op, args...)
+@inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
+                             op::ReactiveKernels._AccumulateStep, x)
+    buffers = slot[]
+    m, n = map(length, axes(x))
+    dest = m == 1 ? (n == 1 ? buffers.point : buffers.row) :
+                    (n == 1 ? buffers.column : buffers.full)
+    MutatingFunctions.apply!!(dest, op, x)
+end
 
 # Julia leaves a splat of more than 32 operands as a dynamic _apply_iterate.
 # Only the plate's argument list is structural. Its cells still run in the
@@ -365,11 +373,15 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}) where {W}
     primal = cache.result
     result = similar(primal)
+    kernel = ReactiveKernels._ad_na_owned_kernel(cache.kernel)
+    # The ordered cell fills intermediate buffers the sweep never needed.
+    # Let the first call group cells by those shapes as well.
+    cache.kernel.f isa ReactiveKernels._SweptBody &&
+        return _NestedPlateCache{W}(kernel, result)
     for index in eachindex(primal)
         isassigned(primal, index) &&
             (result[index] = ReactiveKernels._replicated_snapshot(primal[index]))
     end
-    kernel = ReactiveKernels._ad_na_owned_kernel(cache.kernel)
     T = typeof(getfield(kernel, :tables))
     # Cells that share tables share the copy.
     copies = IdDict{Any,T}()

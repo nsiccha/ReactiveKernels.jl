@@ -1040,6 +1040,16 @@ _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
 _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
     LinearAlgebra.LowerTriangular(copy(parent(x)))
 
+# Only the primal uses the appended sweeps.
+# Seed and copy just the original steps for differentiation.
+_ad_na_ordered(k::NonAllocatingKernel) = k
+function _ad_na_ordered(k::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where
+        {F<:_SweptBody,K,O,C,A,IN,OUT,S}
+    n = k.f.steps
+    NonAllocatingKernel{S}(k.f.ordered, k.constants, k.callables[1:n],
+        k.caches[1:n], k.cache_apply, k.inputs, k.outputs, k.plan, k.f.ordered_ast)
+end
+
 # A plate whose cells return arrays keeps its cell kernel in its slot (the
 # MutatingFunctions extension's nested plate cache), and the differentiated
 # program runs that kernel's step program inside its own. The AD copy of such
@@ -1050,6 +1060,7 @@ _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
 # active input and the gradient read zero (snag nonallocating-pr-c4018422).
 function _ad_na_owned_kernel(
         kernel::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where {F,K,O,C,A,IN,OUT,S}
+    kernel = _ad_na_ordered(kernel)
     headers = _ad_na_header_slots!(Set{Int}(), getfield(kernel, :ast))
     primal = getfield(kernel, :caches)
     caches = ntuple(i -> i in headers ? nothing : _ad_na_owned_slot(primal[i]),
@@ -1153,6 +1164,32 @@ function _ad_na_slot_names(stmts, positions::Tuple)
     map(slot -> get(loaded, slot, Symbol(:op, slot)), positions)
 end
 
+# A sweep reads a singleton scan across a larger broadcast without any
+# intermediate allocation. The separate steps need a destination for each
+# singleton shape even if the exemplar supplied a full matrix. Retain the
+# normal shape fallback for changes to other dimensions.
+struct _ADScanBuffers{T}
+    full::Matrix{T}
+    row::Matrix{T}
+    column::Matrix{T}
+    point::Matrix{T}
+end
+
+function _ad_na_caches(kernel, elided, expanded)
+    ntuple(length(kernel.caches)) do i
+        i in elided && return nothing
+        slot = _ad_na_concretize_cache(kernel.caches[i], i, kernel.callables[i])
+        if i in expanded
+            a = slot[]
+            return Ref(_ADScanBuffers(a, similar(a, 1, size(a, 2)),
+                                      similar(a, size(a, 1), 1), similar(a, 1, 1)))
+        end
+        slot
+    end
+end
+
+include("ad_column_scans.jl")
+
 # Build the differentiated program for a `NonAllocatingKernel`: seed the
 # primal caches with the preparation exemplars, elide the cache steps that
 # cannot see the active input (storing caller-owned constant data into a
@@ -1163,6 +1200,9 @@ end
 # Returns the rewritten statements too, which name the hidden operands.
 function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
                         exemplars::Tuple)
+    expanded = kernel.f isa _SweptBody ? kernel.f.expanded : ()
+    swept = kernel.f isa _SweptBody ? kernel.ast : nothing
+    kernel = _ad_na_ordered(kernel)
     # Cache activity and ownership are analyzed with the whole program in
     # scope. Retain each plate's region so its generated reverse can be
     # installed after the cache rewrite, using the rewritten operands. Rules
@@ -1179,7 +1219,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         seeded = true
         program = _ad_na_program_entry(programs,
             (active_selector, _ad_na_seed_signature(getfield(kernel, :caches))))
-        program === nothing || return _ad_na_rebound(kernel, program)
+        program === nothing || return _ad_na_rebound(kernel, program, expanded)
     end
     ast = _inline_plate_programs(kernel.ast;
         expand = plate_reverse ? _ad_na_plate_region : _ad_na_inline_plate)
@@ -1219,9 +1259,10 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
                                      elided, fold_values)
         push!(new_stmts, new_stmt)
     end
-    ad_caches = ntuple(length(caches)) do index
-        index in elided ? nothing :
-            _ad_na_concretize_cache(caches[index], index, ops[index])
+    ad_caches = _ad_na_caches(kernel, elided, expanded)
+    if swept !== nothing && !plate_reverse
+        inactive = setdiff(Set(have_syms), have_syms[collect(_ad_selector_indices(active_selector))])
+        _ad_ordered_columns!(new_stmts, swept.args[2].args, ops, inactive)
     end
     folded = Int[x.step for x in fold_values]
     fold_values = Any[x.value for x in fold_values]
@@ -1317,12 +1358,9 @@ end
 
 # A later binding's differentiated program: the shared one over this kernel's
 # constants, its own copies of the seeded caches and its own folded values.
-function _ad_na_rebound(kernel::NonAllocatingKernel, program::_ADNAProgram)
+function _ad_na_rebound(kernel::NonAllocatingKernel, program::_ADNAProgram, expanded)
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
-    ad_caches = ntuple(length(caches)) do index
-        index in program.elided ? nothing :
-            _ad_na_concretize_cache(caches[index], index, ops[index])
-    end
+    ad_caches = _ad_na_caches(kernel, program.elided, expanded)
     fold_values = Any[_ad_na_seed_value(caches[step], step, ops[step])
                       for step in program.folded]
     ad_constants = isempty(fold_values) ? constants : (constants..., fold_values...)

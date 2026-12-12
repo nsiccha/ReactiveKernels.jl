@@ -368,11 +368,23 @@ struct _IndexGather{T,N,X<:AbstractArray{T},I<:AbstractArray{<:Integer,N}} <: Ab
         # A Bool array is a logical mask, which `x[I]` reads otherwise.
         eltype(I) <: Bool && throw(ArgumentError("an index gather reads integer indices, not a logical mask"))
         lo, hi = firstindex(x), lastindex(x)
-        for j in idx
-            (lo <= j <= hi) || throw(BoundsError(x, j))
+        # A dense table of machine integers can be checked in parallel.
+        # On failure report the first invalid index in the original order.
+        if !(idx isa Array{Int} && lo isa Int && hi isa Int && _indices_in_bounds(idx, lo, hi))
+            for j in idx
+                (lo <= j <= hi) || throw(BoundsError(x, j))
+            end
         end
         new{T,N,X,I}(x, idx)
     end
+end
+@inline function _indices_in_bounds(idx::Array{Int}, lo::Int, hi::Int)
+    ok = true
+    @inbounds for k in eachindex(idx)
+        j = idx[k]
+        ok &= (lo <= j) & (j <= hi)
+    end
+    ok
 end
 Base.size(g::_IndexGather) = size(g.idx)
 Base.axes(g::_IndexGather) = axes(g.idx)
@@ -485,50 +497,14 @@ _sweep_unalias(x) = x
 # sweep values, row by row and each row's columns in order.
 @inline _sweep!(dest::AbstractMatrix, x) = _sweep_rows!(dest, x, axes(dest, 1), size(dest, 2))
 
-# The loop nest of a row sweep over `x`, for rows `rows` and columns `1:n`
-# into the rows of `dest`, generated from `x`'s type (`_sweep_code!`). Before
-# the loop it loads every operand once, checks each broadcast as Base's
-# materialization checks it (`instantiate`), extrudes each array as Base's
-# broadcast does, and reads each scalar. In the loop, each scan keeps its
-# running value in a local, and the body computes the entry at `(i, j)` in
-# straight-line code. Built recursively at run time, the nested state of
-# such a chain exceeded the type complexity inference keeps, and lost its
-# types. Every read stays in bounds: the broadcasts are checked, an extruded
-# operand is read at index 1 along its extruded axes, and an `hcat` checked
-# its pieces' rows.
-#
-# A sweep value that a broadcast extrudes is read at index 1 along that axis.
-# When none is, which a check before the loop establishes, a second copy of
-# the loop reads each sweep value at the indices it is given, avoiding the
-# per-entry index selection in both the forward pass and its reverse.
-@generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
-                                 n::Int)
-    code = _SweepCode(Any[], Any[], 0)
-    body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
-    loop(mode) = quote
-        for i in rows
-            for j in 1:n
-                $(map(s -> _sweep_indices(s, mode), body)...)
-                @inbounds dest[i - i0 + 1, j] = $v
-            end
-        end
-    end
-    sweep = isempty(code.checks) ? loop(:general) :
-        Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))
-    quote
-        $(code.prelude...)
-        i0 = first(rows)
-        $sweep
-        dest
-    end
-end
-
 # The code `_sweep_rows!` generates: statements before its loop, the checks
 # that no sweep value is extruded, and a counter that names its locals.
+# For prepared reverse, collect a separate column loop for each scan.
 mutable struct _SweepCode
     prelude::Vector{Any}
     checks::Vector{Any}
     count::Int
+    columns::Union{Nothing,Vector{Any}}
 end
 _sweep_local!(code::_SweepCode, name::Symbol) = Symbol(name, :_, code.count += 1)
 
@@ -584,8 +560,13 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
         # or never taken, so the operand is read at the index it is given.
         keep_row = load!(:keep_row, :(size($obj, 1) != 1))
         keep_col = load!(:keep_col, :(size($obj, 2) != 1))
-        push!(code.checks, :($keep_row || length($axes[1]) <= 1),
-              :($keep_col || length($axes[2]) <= 1))
+        if code.columns === nothing
+            push!(code.checks, :($keep_row || length($axes[1]) <= 1),
+                  :($keep_col || length($axes[2]) <= 1))
+        else
+            # Even an empty broadcast can hide a nonempty active scan.
+            push!(code.checks, :(axes($obj) == $axes))
+        end
         r, c = local!(:row), local!(:col)
         stmts, v = _sweep_code!(code, X, obj, r, c, :own, nothing)
         return Any[Expr(:sweep_index, r, keep_row, row);
@@ -599,9 +580,26 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
         op = load!(:op, :(getfield($obj, :op)))
         arg = load!(:arg, :(getfield($obj, :arg)))
         acc = load!(:acc, :(zero($T)))
-        body, a = _sweep_code!(code, fieldtype(X, :arg), arg, row, col, :own, nothing)
-        push!(body, :($acc = $col == 1 ? convert($T, $a) : convert($T, $op($acc, $a))))
-        return body, acc
+        if code.columns === nothing
+            body, a = _sweep_code!(code, fieldtype(X, :arg), arg, row, col, :own, nothing)
+            push!(body, :($acc = $col == 1 ? convert($T, $a) : convert($T, $op($acc, $a))))
+            return body, acc
+        end
+        # A scan entry is read both by the next column and by the next
+        # operation. Finish the scan before the second reader starts, so
+        # reverse adds their contributions in the original order.
+        body, a = _sweep_code!(code, fieldtype(X, :arg), arg, :i, :j, :own, nothing)
+        index = length(code.columns) + 1
+        buf = load!(:buf, :(_column_storage(states[$index])))
+        push!(code.checks, :($buf isa Matrix{$T} && axes($buf) == axes($obj)))
+        push!(code.columns, quote
+            for j in axes($buf, 2), i in axes($buf, 1)
+                $(body...)
+                @inbounds $buf[i, j] = j == 1 ? convert($T, $a) :
+                    convert($T, $op($buf[i, j - 1], $a))
+            end
+        end)
+        return Any[:($acc = @inbounds $buf[$row, $col])], acc
     elseif X <: _SweepHcat
         T = X.parameters[1]
         v = local!(:v)
@@ -638,6 +636,46 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
     end
     v = local!(:v)
     Any[:($v = @inbounds Base.Broadcast._broadcast_getindex($obj, CartesianIndex($row, $col)))], v
+end
+
+# The generator must be defined after the methods it uses, including
+# when Julia loads the module directly from source.
+# The loop nest of a row sweep over `x`, for rows `rows` and columns `1:n`
+# into the rows of `dest`, generated from `x`'s type (`_sweep_code!`). Before
+# the loop it loads every operand once, checks each broadcast as Base's
+# materialization checks it (`instantiate`), extrudes each array as Base's
+# broadcast does, and reads each scalar. In the loop, each scan keeps its
+# running value in a local, and the body computes the entry at `(i, j)` in
+# straight-line code. Built recursively at run time, the nested state of
+# such a chain exceeded the type complexity inference keeps, and lost its
+# types. Every read stays in bounds: the broadcasts are checked, an extruded
+# operand is read at index 1 along its extruded axes, and an `hcat` checked
+# its pieces' rows.
+#
+# A sweep value that a broadcast extrudes is read at index 1 along that axis.
+# When none is, which a check before the loop establishes, a second copy of
+# the loop reads each sweep value at the indices it is given, avoiding the
+# per-entry index selection in both the forward pass and its reverse.
+@generated function _sweep_rows!(dest::AbstractMatrix, x, rows::AbstractUnitRange{Int},
+                                 n::Int)
+    code = _SweepCode(Any[], Any[], 0, nothing)
+    body, v = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
+    loop(mode) = quote
+        for i in rows
+            for j in 1:n
+                $(map(s -> _sweep_indices(s, mode), body)...)
+                @inbounds dest[i - i0 + 1, j] = $v
+            end
+        end
+    end
+    sweep = isempty(code.checks) ? loop(:general) :
+        Expr(:if, foldl((a, b) -> :($a && $b), code.checks), loop(:direct), loop(:general))
+    quote
+        $(code.prelude...)
+        i0 = first(rows)
+        $sweep
+        dest
+    end
 end
 
 """
@@ -3341,7 +3379,7 @@ function _sweep_scalar_type(cache, @nospecialize(S))
 end
 
 """
-    _nonalloc_sweeps!(prog, types, recipes, constants, body)
+    _nonalloc_sweeps!(prog, types, recipes, constants, body, expanded)
 
 Fuse chains of steps that fill float matrices into row sweeps. A chain is made
 of running scans along `dims = 2`, `hcat`s and broadcasts, as in
@@ -3368,9 +3406,15 @@ links. Every value keeps its element type, and the last link's result keeps
 its type. A chain that does not keep them, or that reads an operand not
 indexed from 1, keeps its steps. Scalar calls must be safe to repeat or
 skip during broadcast expansion (`_sweep_scalar_type`).
+
+Keep the original body for differentiation. A gather can repeat an index
+across rows, and a broadcast can expand a singleton or reuse a scalar. A
+row sweep then changes the order of additions to one input's derivative,
+even when every primal entry is identical. Neither indices nor singleton
+axes are fixed by preparation.
 """
 function _nonalloc_sweeps!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
-                           constants, body::Expr)
+                           constants, body::Expr, expanded)
     # A broadcast only extends a sweep. Most programs have no starting link.
     any(op -> op isa _AccumulateStep || op isa _ConcatenateStep, prog.ops) || return body
     definitions = _nonalloc_table_definitions(body)
@@ -3385,18 +3429,28 @@ function _nonalloc_sweeps!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
             aliases = Dict{Symbol,Vector{Symbol}}())
     _sweep_uses!(uses..., body, definitions, prog.ops)
     typed = merge(step_types, types)
-    _nonalloc_sweep_block!(prog, types, typed, recipes, constants, body.args,
-                           uses, definitions)
-    body
+    destinations = Dict{Int,Int}()
+    swept = copy(body)
+    _nonalloc_sweep_block!(prog, typed, recipes, constants, swept.args,
+                           uses, definitions, expanded, destinations)
+    isempty(destinations) && return body
+    # A cached reshape must read its owner's slot. The sweep has its own
+    # slot even in a nested cell whose driver allocates fresh tables.
+    _index_run_visit(swept) do ex
+        ex.head === :call && first(ex.args) == GlobalRef(@__MODULE__, :_array_header!) || return
+        i = _table_slot(ex.args[4], _CACHES_ARG)
+        haskey(destinations, i) && (ex.args[4] = Expr(:ref, _CACHES_ARG, destinations[i]))
+    end
+    swept
 end
 
-function _nonalloc_sweep_block!(prog, types, typed, recipes, constants,
-                                statements, uses, definitions)
+function _nonalloc_sweep_block!(prog, typed, recipes, constants,
+                                statements, uses, definitions, expanded, destinations)
     links = Dict{Int,_SweepLink}()
     order = Int[]
     for (k, st) in pairs(statements)
-        Meta.isexpr(st, :block) && _nonalloc_sweep_block!(prog, types, typed, recipes,
-            constants, st.args, uses, definitions)
+        Meta.isexpr(st, :block) && _nonalloc_sweep_block!(prog, typed, recipes,
+            constants, st.args, uses, definitions, expanded, destinations)
         link = _sweep_link(prog, st)
         link === nothing && continue
         links[k] = link
@@ -3475,12 +3529,13 @@ function _nonalloc_sweep_block!(prog, types, typed, recipes, constants,
         haskey(exprs, k) && !(get(last, k, k) in rejected) || continue
         link = links[k]
         if haskey(reader, k)
+            link.kind === :scan && any(_sweep_broadcasted, links[reader[k]].args) &&
+                push!(expanded, link.step)
             statements[k] = Expr(:(=), link.name, exprs[k])
-            prog.caches[link.step] = nothing
-            foreach(n -> types[n] = typed[n], names[k])
         else
-            prog.ops[link.step] = _SweepStep()
-            statements[k] = Expr(:(=), link.name, _step_call(link.step, exprs[k]))
+            j = _step!(prog, _SweepStep(), _nonalloc_slot(link.T))
+            destinations[link.step] = j
+            statements[k] = Expr(:(=), link.name, _step_call(j, exprs[k]))
         end
     end
 end
@@ -3749,7 +3804,7 @@ function _nonalloc_step_loop(prog, body)
 end
 
 """
-    _nonallocating_program(p::Plan; have_types, cache_apply, passes) -> (ast, constants, callables, caches, recipes)
+    _nonallocating_program(p::Plan; have_types, cache_apply, passes) -> (ast, constants, callables, caches, recipes, ordered)
 
 The non-allocating step program of `p`. It is the native program ordinary
 `prepare` compiles (`_lower_with_ops` over `_native_lowering_plan(p)`): plate
@@ -3828,10 +3883,6 @@ function _nonallocating_program(p::Plan; have_types = nothing,
             j in read || (prog.caches[j] = nothing)
         end
     end
-    # A chain of running scans, `hcat`s and broadcasts of matrices whose
-    # intermediate values only the next link reads is one row sweep. After the
-    # stable rewrites, which can change a link's readers.
-    _nonalloc_sweeps!(prog, types, recipe_list, constants, body)
     # After the rewrites, which can add a reader (a stable complement reads
     # the operand of a buffered `mu = logistic.(eta)`): a lazy value read by
     # more than one statement fills a buffer once.
@@ -3868,10 +3919,15 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         push!(lanes, Expr(:(=), lane, Expr(:ref, _CACHES_ARG, j)))
     end
     prepend!(body.args, lanes)
-    body = _nonalloc_broadcast_constants(body)
+    # Sweep last, so both bodies keep the same linear reads and the
+    # original steps occupy the same slots in both tables.
+    steps = length(prog.ops)
+    expanded = BitSet()
+    swept = _nonalloc_sweeps!(prog, types, recipe_list, constants, body, expanded)
     ports = ast.args[1].args[3:2 + length(lowered.have)]
-    (_extract_plate_programs(Expr(:function,
+    program(stmts) = _extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,
-             _CACHE_APPLY_ARG, ports...), body)),
-     constants, Tuple(prog.ops), Tuple(prog.caches), recipes)
+             _CACHE_APPLY_ARG, ports...), _nonalloc_broadcast_constants(stmts)))
+    (program(swept), constants, Tuple(prog.ops), Tuple(prog.caches), recipes,
+     swept === body ? nothing : (; ast = program(body), steps, expanded))
 end

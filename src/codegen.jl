@@ -12065,6 +12065,22 @@ NonAllocatingKernel{S}(f::F, constants::K, callables::O, caches::C, cache_apply:
         _NonallocTables{K,O,C,A}(constants, callables, caches, cache_apply),
         inputs, outputs, plan, ast)
 
+# A row sweep preserves each result but can reorder contributions to a
+# shared input in reverse. Direct differentiation enters the original body.
+# Prepared differentiation rewrites that body's step program (`ordered_ast`).
+struct _SweptBody{F,G}
+    primal::F
+    ordered::G
+    ordered_ast::Expr
+    steps::Int
+    expanded::BitSet
+end
+
+_native_body_call_expr(::Type{<:_SweptBody{F}}, f, args) where {F} =
+    _native_body_call_expr(F, :(getfield($f, :primal)), args)
+_differentiated_body_call_expr(::Type{<:_SweptBody{F,G}}, f, args) where {F,G} =
+    _differentiated_body_call_expr(G, :(getfield($f, :ordered)), args)
+
 # Emit positional arguments explicitly: splatting the captured `args` tuple
 # into the RGF call allocates (one tuple box per call) even though the emitted
 # program itself is allocation-free. The body is entered without the RGF vararg
@@ -12072,7 +12088,7 @@ NonAllocatingKernel{S}(f::F, constants::K, callables::O, caches::C, cache_apply:
 # (`_native_body_call_expr`). Keep the public call nongenerated so reflection
 # over it continues to accept abstract argument types.
 #
-# A differentiated call runs the same body over fresh slots
+# A differentiated call runs the original steps over fresh slots
 # (`_nonalloc_differentiated_tables`). The kernel's own slots hold the buffers
 # its steps fill, and a backend that receives the kernel as constant data
 # (`Enzyme.Const(k)`) treats memory reachable from it as holding no
@@ -12187,12 +12203,16 @@ function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
         throw(ArgumentError(
             "prepare_nonallocating requires single-output recipes; recipe $(r.id) has $(length(r.outputs)) outputs"))
     end
-    rewritten, constants, callables, caches, recipes = _nonallocating_program(p; have_types,
-                                                                     cache_apply, passes)
+    rewritten, constants, callables, caches, recipes, ordered =
+        _nonallocating_program(p; have_types, cache_apply, passes)
     lowered_recipes === nothing || (lowered_recipes[] = recipes)
     exact_signature &&
         (rewritten = _nonalloc_exact_signature(rewritten, have_types))
     f = compile(_nonallocating_body(rewritten))
+    if ordered !== nothing
+        ast = exact_signature ? _nonalloc_exact_signature(ordered.ast, have_types) : ordered.ast
+        f = _SweptBody(f, compile(_nonallocating_body(ast)), ast, ordered.steps, ordered.expanded)
+    end
     S = exact_signature ? Tuple{have_types...} : Nothing
     NonAllocatingKernel{S}(f, constants, callables, caches, cache_apply, Tuple(p.have),
                            Tuple(p.want), p, rewritten)

@@ -21,6 +21,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.690
+
+- Differentiating a `prepare_nonallocating` kernel preserves the original
+  order of gradient contributions from repeated gather indices and
+  broadcast singletons. A row loop could lose a contribution or turn a
+  finite gradient into infinity. Prepared gradients can read concatenated
+  columns and sum shifted columns without copying them first. Keeping
+  each scan separate can use more storage and take longer.
+
 ## 0.1.689
 
 - Portable C++ entries can return complete nested numerical arrays alone or
