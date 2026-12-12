@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.681
+
+- `prepare_ad_pullback` and `ad_pullback` now handle wide selections of
+  scalar and array outputs with inactive ports in one native Enzyme
+  reverse sweep. The seed and its inner product keep their concrete types
+  even when the selection has 32 or more ports.
+
 ## 0.1.680
 
 - `jax_source` resolves `float(promote_type(eltype(s), eltype(a)))` as a

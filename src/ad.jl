@@ -2207,7 +2207,22 @@ _ad_seed_dot(seed::Number, value::Number) = seed * value
 _ad_seed_dot(seed::AbstractArray, value::AbstractArray) = dot(seed, value)
 # A constant port's position (`_ADConstantOutputsCall`) adds nothing.
 _ad_seed_dot(seed, ::Nothing) = false
-_ad_seed_dot(seed::Tuple, value::Tuple) = sum(map(_ad_seed_dot, seed, value))
+# Julia 1.10 maps tuples of 32 or more fields through a Vector{Any}, so
+# sum(map(...)) loses the objective's type even with concrete port values.
+# Fold the structural fields in order with sum's first-term promotion.
+# Each array port still uses dot over its runtime extent.
+@generated function _ad_seed_dot(seed::Tuple, value::Tuple)
+    n = min(fieldcount(seed), fieldcount(value))
+    n == 0 && return :(sum(()))
+    body = Expr(:block)
+    for i in 1:n
+        term = :(_ad_seed_dot(getfield(seed, $i), getfield(value, $i)))
+        step = i == 1 ? :(Base.reduce_first(Base.add_sum, $term)) :
+                        :(Base.add_sum(total, $term))
+        push!(body.args, :(total = $step))
+    end
+    body
+end
 _ad_seed_dot(seed::NamedTuple{N}, value::NamedTuple{N}) where {N} =
     _ad_seed_dot(values(seed), values(value))
 _ad_seed_dot(seed, value) = throw(ArgumentError(
@@ -3534,7 +3549,14 @@ end
 
 # `x` itself when it shares no memory with `held`, else a copy of the same type.
 _ad_unshared(x, held) = _ad_shares_memory(x, held) ? _ad_snapshot(x) : x
-_ad_unshared(x::Union{Tuple,NamedTuple}, held) = map(v -> _ad_unshared(v, held), x)
+# Keep wide seeds concrete through the alias check as well. Literal field
+# indices also keep dissimilar inputs (e.g. a matrix and a vector) distinct.
+@generated function _ad_unshared(x::Tuple, held)
+    entries = [:(_ad_unshared(getfield(x, $i), held)) for i in 1:fieldcount(x)]
+    Expr(:tuple, entries...)
+end
+_ad_unshared(x::NamedTuple{N}, held) where {N} =
+    NamedTuple{N}(_ad_unshared(values(x), held))
 _ad_unshared(x::Number, held) = x
 _ad_snapshot(x::Array) = isbitstype(eltype(x)) ? copy(x) : deepcopy(x)
 _ad_snapshot(x) = deepcopy(x)
