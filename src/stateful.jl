@@ -88,31 +88,24 @@ struct ReactiveProgram{H,G,V,IN,OUT,C}
 end
 
 # The per-instance state of element-level invalidation (stateful_cells.jl).
-# Every vector is indexed by slot and empty when the program has no cell
-# plates. `keep` and `marked` are scratch of one `touch!`; `override` marks a
-# slot whose value `assign!` or `freeze!` installed; `owned` holds the plate
-# buffer this instance copied and so may overwrite in place; `hi`, `comp`,
-# `last` and `updates` hold an incrementally updated sum's compensated total,
-# the value last written to its slot, and the cells changed since its last
-# full sum.
+# All but the scratch list of positions are indexed by slot and empty when
+# the program has no cell plates. `keep` and `marked` last one touch.
+# `override` marks a value installed by `assign!` or `freeze!`. `owned` holds
+# the private plate buffer that may be overwritten in place. `partials` holds
+# a tree of block sums for a plate, built on demand and valid with the plate.
 struct _CellState
     keep::BitVector
     marked::BitVector
     override::BitVector
     owned::Vector{Any}
-    hi::Vector{Float64}
-    comp::Vector{Float64}
-    last::Vector{Float64}
-    updates::Vector{Int}
+    partials::Vector{Union{Nothing,Vector{Float64}}}
     positions::Vector{Int}
-    olds::Vector{Float64}
-    news::Vector{Float64}
 end
 
 function _CellState(count::Int, cells::Bool)
     n = cells ? count : 0
     _CellState(falses(n), falses(n), falses(n), Vector{Any}(nothing, n),
-               zeros(n), zeros(n), zeros(n), zeros(Int, n), Int[], Float64[], Float64[])
+               Vector{Union{Nothing,Vector{Float64}}}(nothing, n), Int[])
 end
 
 """
@@ -432,9 +425,10 @@ state-machine counterpart to the open-ended, dictionary-backed
 Invalidation is per value, and per element where the change names its
 elements: after `mutate!(f, state, x, index)` or `touch!(state, x, index)`, an
 authored plate that reads the HAVE array `x` only at its own cell reruns just
-the cells at `index`, at once, and a `sum` over it takes their difference (a
-compensated running total, summed whole again once as many cells have changed
-as the plate has). Everything else that reads `x` is invalidated as usual.
+the cells at `index` immediately. A `sum` of a dense `Float64` plate uses
+the updated cells. On large plates the first indexed update of a live sum
+builds a tree of block sums. Subsequent single edits refresh one block and
+its path to the total. Other readers of `x` are invalidated as usual.
 
 Unless `simplify = false` (or the project preference `[ReactiveKernels]
 simplify = false`), each recipe computes the numerically fragile compositions
@@ -672,6 +666,15 @@ Base.get!(state::CompiledReactiveState, value::Value) =
 _invalidate_dependents!(state::CompiledReactiveState, root::Int) =
     _invalidate_dependents!(state, root, nothing)
 
+# A whole refresh can change a block while leaving the rounded total equal.
+# Discard the plate's partial sums as soon as its cells become invalid.
+@inline function _invalidate_slot!(state::CompiledReactiveState, slot::Int)
+    state.valid[slot] = false
+    partials = state.cellstate.partials
+    isempty(partials) || (partials[slot] = nothing)
+    nothing
+end
+
 # `keep` (`touch!` at an index, stateful_cells.jl) names direct dependents of
 # `root` that the caller updates itself; only the edge from `root` is skipped,
 # so a kept value reached on another path is invalidated as usual.
@@ -685,7 +688,7 @@ function _invalidate_dependents!(state::CompiledReactiveState, root::Int,
         _kept(keep, child) && continue
         state.frozen[child] && continue
         state.valid[child] || continue
-        state.valid[child] = false
+        _invalidate_slot!(state, child)
         top += 1
         state.stack[top] = child
     end
@@ -695,7 +698,7 @@ function _invalidate_dependents!(state::CompiledReactiveState, root::Int,
         for child in state.program.dependents[current]
             state.frozen[child] && continue
             state.valid[child] || continue
-            state.valid[child] = false
+            _invalidate_slot!(state, child)
             top += 1
             state.stack[top] = child
         end
@@ -713,9 +716,9 @@ slots.
 With `index` (an integer or `CartesianIndex` of the array `source`, or a
 collection of them) only those elements changed. A plate that reads `source`
 only at its own cell (an iterated, not `Ref`-shared, argument with the plate's
-axes) then reruns just those cells, at once, and a `sum` over the plate is
-updated by their difference instead of recomputed; every other dependent is
-invalidated as usual. The index is a promise: an element changed but not named
+axes) then reruns just those cells at once. A dense `Float64` plate can
+reuse unchanged blocks of its `sum`. Every other dependent is invalidated
+as usual. The index is a promise: an element changed but not named
 leaves its cells stale. An index outside `source` throws `BoundsError` before
 anything is invalidated.
 """
@@ -884,7 +887,7 @@ function unfreeze!(state::CompiledReactiveState, handle::ReactiveValue{I}) where
         "cannot unfreeze the fixed ReactiveProgram HAVE boundary",
     ))
     state.frozen[I] = false
-    state.valid[I] = false
+    _invalidate_slot!(state, I)
     _invalidate_dependents!(state, I)
 end
 
