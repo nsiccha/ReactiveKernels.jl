@@ -603,6 +603,142 @@ end
     total = a * n
     return total
 end
+# A plate over a tuple's positions whose fields differ in type: integer and
+# string labels with their levels. Find each label among its sorted levels.
+@traceable function jax_tuple_level_positions(labels, source)
+    levels = sort(unique(source))
+    lookup = Dict{eltype(levels),Int}()
+    for k in 1:length(levels)
+        lookup[levels[k]] = k
+    end
+    positions = zeros(Int, length(labels))
+    for r in 1:length(labels)
+        positions[r] = get(lookup, labels[r], 0)
+    end
+    positions
+end
+@kernel jax_tuple_positions(a::Float64, g1::Vector{Int}, g2::Vector{String},
+                            l1::Vector{Int}, l2::Vector{String}) = begin
+    groups = (g1, g2)
+    levels = (l1, l2)
+    positions = plate(1:length(groups)) do j
+        jax_tuple_level_positions(groups[j], levels[j])
+    end
+    total = a * sum(positions[1]) + a * a * sum(positions[2])
+    return total
+end
+# The same plate over positions the data give.
+@kernel jax_tuple_positions_at(a::Float64, js::Vector{Int}, g1::Vector{Int},
+                               g2::Vector{String}, l1::Vector{Int}, l2::Vector{String}) = begin
+    groups = (g1, g2)
+    levels = (l1, l2)
+    positions = plate(js) do j
+        jax_tuple_level_positions(groups[j], levels[j])
+    end
+    total = a * sum(positions[1]) + a * a * sum(positions[end])
+    return total
+end
+# Group projection: each basis column less the coefficient rows of
+# every grouping at its labels' positions. A plate over a data length (the
+# columns) whose cell reads no tuple at its own index keeps one cell; the
+# coefficient matrices, of different row counts, share one type.
+@kernel jax_tuple_projection(a::Float64, X::Matrix{Float64}, g1::Vector{Int},
+                             g2::Vector{String}, l1::Vector{Int}, l2::Vector{String},
+                             C1::Matrix{Float64}, C2::Matrix{Float64}) = begin
+    projection = (; levels = (l1, l2), coefficients = (C1, C2))
+    groups = (g1, g2)
+    positions = plate(1:length(groups)) do j
+        jax_tuple_level_positions(groups[j], projection.levels[j])
+    end
+    columns = plate(1:size(X, 2)) do b
+        offsets = plate(1:length(groups)) do j
+            projection.coefficients[j][positions[j], b]
+        end
+        X[:, b] - sum(offsets)
+    end
+    total = a * sum(sum(columns))
+    return total
+end
+
+# Each step writes only its own row of several arrays, using scalar
+# helper calls with lazy branches and a runtime check.
+@traceable function jax_row_mode(v, t, p)
+    t >= 0 || throw(DomainError(t, "negative time"))
+    e = t == 0.0 ? 1.0 : exp(-v * t)
+    return (e, -t * e, p * e, e * e, -v * e)
+end
+@traceable function jax_row_partials(ts, p)
+    n = length(ts)
+    amounts = Vector{Float64}(undef, n)
+    jac = Matrix{Float64}(undef, n, 5)
+    dt = Vector{Float64}(undef, n)
+    for i in eachindex(ts)
+        a = jax_row_mode(p, ts[i], 2.0)
+        b = jax_row_mode(2p, ts[i], 3.0)
+        amounts[i] = a[1] + b[1]
+        for j in 1:3
+            jac[i, j] = j * (a[1] - b[1]) + a[2] * b[2]
+        end
+        jac[i, 4] = a[3] + b[3]
+        jac[i, 5] = a[4] + b[4]
+        dt[i] = a[5] + b[5]
+    end
+    return amounts, jac, dt
+end
+@kernel jax_row_steps(p::Float64, ts::Vector{Vector{Float64}}) = begin
+    per = plate(ts) do t
+        r = jax_row_partials(t, p)
+        sum(r[1]) + sum(r[2]) + sum(r[3])
+    end
+    total = sum(per)
+    return total
+end
+# Each row keeps the second column from the allocation, even though its
+# initializer was rebound before the loop.
+@traceable function jax_row_partial(ts, p)
+    n = length(ts)
+    a = p
+    rows = fill(a, n, 2)
+    a = 2p
+    for i in 1:n
+        rows[i, 1] = a * ts[i]
+    end
+    rows
+end
+@kernel jax_partial_rows(p::Float64, ts::Vector{Vector{Float64}}) = begin
+    per = plate(ts) do t
+        sum(jax_row_partial(t, p))
+    end
+    total = sum(per)
+    return total
+end
+
+# Steps that read another step's row, or carry a scalar, stay in order.
+@traceable function jax_row_previous(ts, p)
+    n = length(ts)
+    amounts = zeros(n)
+    for i in 1:n
+        amounts[i] = (i > 1 ? amounts[i - 1] : 0.0) + p * ts[i]
+    end
+    amounts
+end
+@traceable function jax_row_running(ts, p)
+    n = length(ts)
+    amounts = zeros(n)
+    s = 0.0
+    for i in 1:n
+        s = s + p * ts[i]
+        amounts[i] = s
+    end
+    amounts
+end
+@kernel jax_row_dependent(p::Float64, ts::Vector{Vector{Float64}}) = begin
+    per = plate(ts) do t
+        sum(jax_row_previous(t, p)) + sum(jax_row_running(t, p))
+    end
+    total = sum(per)
+    return total
+end
 
 # A plate cell's data-only recipes that only the host computes (snag
 # jax-source-cell-a3ec8540): each group's sorted distinct values and each
@@ -1967,6 +2103,131 @@ end
         r = rk_jax_evaluate(src, "kernel", (theta, x, extra, z); grad = true, prepare = true)
         @test r.value ≈ native(theta, x, extra, z) rtol = 1e-12
         @test r.grad ≈ rk_fd_gradient(t -> native(t, x, extra, z), theta) rtol = 1e-6
+    end
+end
+
+@testset "jax_source: a plate over a tuple's positions with mixed fields in prepare_data" begin
+    data = (; g1 = [2, 1, 2, 3], g2 = ["b", "a", "c", "a"], l1 = [3, 1, 2], l2 = ["c", "b", "a"])
+    names = (:a, :g1, :g2, :l1, :l2)
+    src = jax_source(jax_tuple_positions; have = names, want = :total, data)
+    host_part = split(split(string(src), "def prepare_data")[2], "\ndef kernel")[1]
+    @test !occursin("Computed by the functions", host_part)
+    # One cell per position, each with its own element types; the runtime
+    # position picks its cell.
+    @test occursin(r"position_cells\w* = \(cell\w*, cell\w*,\)", host_part)
+    @test occursin("_jax_tuple_level_positions_np(", host_part) &&
+          occursin("_jax_tuple_level_positions_np_2(", host_part)
+    at = jax_source(jax_tuple_positions_at; have = (:a, :js, names[2:end]...), want = :total,
+                    data = (; js = [2, 1, 2], data...))
+    @test occursin("raise ValueError(\"BoundsError: tuple index out of bounds\")", string(at))
+    if !rk_jax_available()
+        @test_skip false
+    else
+        native = prepare(jax_tuple_positions; have = names, want = :total)
+        r = rk_jax_evaluate(src, "kernel", (0.7, data...); grad = true, prepare = true)
+        @test r.value ≈ native(0.7, data...) rtol = 1e-12
+        @test r.grad ≈ only(rk_fd_gradient(a -> native(only(a), data...), [0.7])) rtol = 1e-6
+        native_at = prepare(jax_tuple_positions_at; have = (:a, :js, names[2:end]...), want = :total)
+        # Reuse the same module as the order, repetitions and count change.
+        for js in ([2, 1, 2], [1], [1, 2])
+            @test rk_jax_evaluate(at, "kernel", (0.7, js, data...); prepare = true).value ≈
+                  native_at(0.7, js, data...) rtol = 1e-12
+        end
+        for js in ([0], [3])
+            @test_throws BoundsError native_at(0.7, js, data...)
+            @test_throws "BoundsError" rk_jax_evaluate(at, "kernel", (0.7, js, data...); prepare = true)
+        end
+    end
+    # The projection: three basis columns, more than the tuple's two fields.
+    pdata = (; X = [1.0 2.0 0.5; 3.0 4.0 1.5; 5.0 6.0 2.5; 7.0 8.0 3.5], data.g1,
+             g2 = ["b", "a", "b", "a"], data.l1, l2 = ["b", "a"],
+             C1 = [0.1 0.2 0.0; 0.3 0.4 0.1; 0.5 0.6 0.2], C2 = [1.0 -1.0 0.5; 2.0 -2.0 0.25])
+    pnames = (:a, :X, :g1, :g2, :l1, :l2, :C1, :C2)
+    projected = jax_source(jax_tuple_projection; have = pnames, want = :total, data = pdata)
+    host_part = split(split(string(projected), "def prepare_data")[2], "\ndef kernel")[1]
+    @test !occursin("Computed by the functions", host_part)
+    @test count("position_cells", host_part) == 2   # the label plate's table and its read
+    @test occursin("_rk_sum_arrays_np(", host_part)
+    if rk_jax_available()
+        native = prepare(jax_tuple_projection; have = pnames, want = :total)
+        r = rk_jax_evaluate(projected, "kernel", (0.7, pdata...); grad = true, prepare = true)
+        @test r.value ≈ native(0.7, pdata...) rtol = 1e-12
+        @test r.grad ≈ only(rk_fd_gradient(a -> native(only(a), pdata...), [0.7])) rtol = 1e-6
+        # Julia adds arrays of matching shape. A singleton must not
+        # broadcast across the longer group.
+        mismatch = merge(pdata, (; g2 = ["b"]))
+        @test_throws DimensionMismatch native(0.7, mismatch...)
+        @test_throws "DimensionMismatch" rk_jax_evaluate(projected, "kernel", (0.7, mismatch...); prepare = true)
+    end
+end
+
+@testset "jax_source: a loop over a group's positions with independent steps is one vmap" begin
+    src = jax_source(jax_row_steps; have = (:p, :ts), want = :total)
+    text = string(src)
+    # One position function, mapped over the padded positions: the module
+    # text does not depend on the data's lengths.
+    @test occursin("_rk_mapped_rows(position", text)
+    @test count(r"def position\w*\(", text) == 1
+    @test !occursin("_rk_prefix_fori(", text)
+    partial = jax_source(jax_partial_rows; have = (:p, :ts), want = :total)
+    @test occursin("_rk_mapped_rows(position", string(partial))
+    @test !occursin("_rk_prefix_fori(", string(partial))
+    dependent = jax_source(jax_row_dependent; have = (:p, :ts), want = :total)
+    @test !occursin("_rk_mapped_rows(position", string(dependent))
+    @test count("_rk_prefix_fori(0", string(dependent)) == 2
+    if !rk_jax_available()
+        @test_skip false
+    else
+        native = prepare(jax_row_steps; have = (:p, :ts), want = :total)
+        # Ragged groups with an empty and a one-entry group, and all empty.
+        for ts in ([[0.5, 1.0, 2.0], [0.0], Float64[], [3.0, 0.25]], [Float64[], Float64[]]), p in (0.7, 1.3)
+            r = rk_jax_evaluate(src, "kernel", (p, ts); grad = true)
+            @test r.value ≈ native(p, ts) rtol = 1e-12
+            @test r.grad ≈ only(rk_fd_gradient(q -> native(only(q), ts), [p])) rtol = 1e-6 atol = 1e-9
+        end
+        # A failing check inside a step still raises.
+        @test_throws DomainError native(0.7, [[0.5, -1.0], [1.0]])
+        @test_throws "negative time" rk_jax_evaluate(src, "kernel", (0.7, [[0.5, -1.0], [1.0]]))
+        ts = [[0.5, 1.0, 2.0], [0.0], Float64[], [3.0, 0.25]]
+        for (spec, source) in ((jax_row_dependent, dependent), (jax_partial_rows, partial))
+            f = prepare(spec; have = (:p, :ts), want = :total)
+            r = rk_jax_evaluate(source, "kernel", (0.7, ts); grad = true)
+            @test r.value ≈ f(0.7, ts) rtol = 1e-12
+            @test r.grad ≈ f(1.0, ts) rtol = 1e-12  # both are linear in p
+        end
+        # Count occurrences of the row helper's exponential, including
+        # nested traces. Neither primal nor gradient should copy that work
+        # once per element when the group sizes change.
+        mktempdir() do dir
+            write(joinpath(dir, "rows.py"), text)
+            write(joinpath(dir, "check.py"), raw"""
+import collections
+import jax
+import numpy as np
+import rows
+def primitives(jaxpr):
+    jaxpr = getattr(jaxpr, 'jaxpr', jaxpr)
+    names = []
+    for eqn in jaxpr.eqns:
+        names.append(eqn.primitive.name)
+        for child in eqn.params.values():
+            for part in child if isinstance(child, (tuple, list)) else (child,):
+                if hasattr(part, 'jaxpr') or hasattr(part, 'eqns'):
+                    names += primitives(part)
+    return names
+inventories = []
+for lengths in ((3, 2, 4), (17, 5, 9), (41, 23, 2, 9, 30)):
+    ts, ts_lengths = rows.pad_ragged([np.linspace(0.1, 2.0, n) for n in lengths])
+    inventories.append([collections.Counter(primitives(jax.make_jaxpr(f)(0.7, ts, ts_lengths)))
+                        for f in (rows.kernel, jax.grad(rows.kernel))])
+for traces in zip(*inventories):
+    assert traces[0]['exp'] > 0, traces[0]
+    assert all(t['exp'] == traces[0]['exp'] for t in traces), traces
+print("ROW_TRACE_OK", [sum(t.values()) for t in inventories[0]])
+""")
+            output = read(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`; dir), String)
+            @test occursin("ROW_TRACE_OK", output)
+        end
     end
 end
 

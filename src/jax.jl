@@ -3244,8 +3244,12 @@ end
 function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; running = nothing)
     exact = ctx.mod.layout === :chains && _jax_padded_stop(lo, hi)
     if !exact
-        _jax_padded_stop(lo, hi) && return _jax_stepped_for(ctx, var, body, lo, hi,
-                                                            _jax_trip_bound(ctx, lo, hi); running)
+        if _jax_padded_stop(lo, hi)
+            steps = _jax_trip_bound(ctx, lo, hi)
+            mapped = running === nothing ? _jax_mapped_rows(ctx, var, body, lo, hi, steps) : nothing
+            mapped === nothing || return mapped
+            return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
+        end
         lo, hi, _, steps = _jax_loop_range(ctx, lo, hi; dynamic = true)
         isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
     end
@@ -5102,7 +5106,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
         if (f === reshape || f === vec) && !isempty(positional) && first(positional) isa Symbol
             _jax_record_matrix_reshape!(ctx, last(ctx.target), ex, first(positional))
         else
-            _jax_record_private_array!(ctx, last(ctx.target), ex, f, values)
+            _jax_record_private_array!(ctx, last(ctx.target), ex, f, values, result.padded)
         end
     end
     result
@@ -7144,8 +7148,10 @@ end
 function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal})
     prepared = length(args) == 1 ? _jax_prepared_integer_reduction(ctx, sum, args[1]) : nothing
     prepared === nothing || return prepared
-    length(args) == 1 && _jax_rank(args[1].T) == 1 && _jax_ragged(args[1].T) &&
+    if length(args) == 1 && _jax_rank(args[1].T) == 1 && _jax_ragged(args[1].T)
+        ctx.host !== nothing && isempty(args[1].extent) && return _host_sum_arrays(ctx, args[1])
         return _jax_rows_sum(ctx, args[1])
+    end
     # Fixed structural lag windows reduce a numeric tuple, of mixed element
     # types too. Tuples of arrays have different Julia sum semantics.
     stacked = length(args) == 1 ? _jax_tuple_array_code(args[1]) : nothing
@@ -10721,6 +10727,15 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
     if m === nothing
         T = _jax_fixed_tuple_type(x)
         fields = T === nothing ? () : fieldtypes(T)
+        if ctx.host !== nothing && !isempty(fields) && i.T isa Type && i.T <: Integer && i.T !== Bool
+            if allequal(fields)
+                code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
+                _host_check(ctx, _PyVal("(1 <= " * i.code * " <= " * string(length(fields)) * ")", Bool),
+                            repr("BoundsError: tuple index out of bounds"))
+                return _PyVal(_py_atom(code) * "[" * _jax_minus_one(i) * "]", first(fields), x.static)
+            end
+            i.origin isa _HostPlateIndex && throw(_HostTupleRead(i.origin, length(fields)))
+        end
         ctx.host === nothing && !isempty(fields) && first(fields) <: Number &&
             all(==(first(fields)), fields) && i.T isa Type && i.T <: Integer ||
             _jax_error("a computed tuple index needs homogeneous numerical fields and an integer index",

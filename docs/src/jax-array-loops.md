@@ -23,6 +23,22 @@ change rounding, so choose the authored form that matches the algorithm.
 Inspect the emitted source and measure the actual workload: eliminating a
 copy loop alone does not establish a speedup for an entire sampler.
 
+## Independent writes over a padded range
+
+Inside a plate over ragged vectors, a helper can allocate
+`out = zeros(length(x), 2)` and write `out[i, 1] = x[i]` and
+`out[i, 2] = scale * x[i]` in a loop over `eachindex(x)`.
+
+For a padded `1:n` or `eachindex(x)`, the emitter can use one `jax.vmap`
+over positions. Each iteration must write only its own row of fresh
+`Float64` vectors or matrices whose first dimension matches the loop.
+The helper can leave entries at their initial values. Empty rows take no
+steps, and padding repeats the last valid result when one exists.
+
+The emitter keeps the loop in order if it cannot prove independence.
+Reading an output inside the loop, sharing its storage before the loop,
+or carrying a running total prevents this transformation.
+
 ## Comprehensions over several iterators
 
 A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is

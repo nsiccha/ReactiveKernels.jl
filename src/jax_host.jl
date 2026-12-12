@@ -1698,6 +1698,37 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.Broadcast.broadcast_
     _PyVal(name * "(" * _jax_args(args) * ")", T, true)
 end
 
+# `sum` of a vector of arrays on the host, such as a plate's cells: Julia's
+# `+` of its entries in order, which need one shape. NumPy would broadcast
+# a length-1 axis instead. A fresh total, so no entry is written.
+const _HOST_SUM_ARRAYS = """
+def _rk_sum_arrays(entries):
+    if len(entries) == 0:
+        raise ValueError("ArgumentError: reducing over an empty collection is not allowed")
+    total = np.array(entries[0], copy=True)
+    for entry in entries[1:]:
+        entry = np.asarray(entry)
+        if entry.shape != total.shape:
+            raise ValueError("DimensionMismatch: dimensions must match")
+        total = total + entry
+    return total
+"""
+function _host_sum_arrays(ctx::_JaxContext, x::_PyVal)
+    E = eltype(x.T)
+    E isa Type && E <: AbstractArray && eltype(E) <: _JaxBranchReal && eltype(E) !== Bool ||
+        _jax_error("`sum` of a `", x.T, "` has no host translation", _jax_where(ctx))
+    name = _jax_helper!(ctx, "_rk_sum_arrays", _HOST_SUM_ARRAYS)
+    _PyVal(name * "(" * x.code * ")", Array{eltype(E),ndims(E)}, true)
+end
+
+# Track the actual mapped index, not every integer in the cell. An unrelated
+# tuple in a closure must not specialize an iteration over data.
+mutable struct _HostPlateIndex end
+struct _HostTupleRead <: Exception
+    index::_HostPlateIndex
+    arity::Int
+end
+
 # --- plates and scans -------------------------------------------------------------------
 
 # A plate over vectors: the cell as a function, called on each element.
@@ -1713,7 +1744,16 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
                                " has no host translation yet", _jax_where(ctx))
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
-    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed)
+    at = findfirst(mapped)
+    index = count(mapped) == 1 && cell_types[at] === Int ?
+        _HostPlateIndex() : nothing
+    origins = Any[i == at ? index : nothing for i in eachindex(inputs)]
+    cell, wants, _ = try
+        _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
+    catch e
+        e isa _HostTupleRead && e.index === index || rethrow()
+        return _host_positional_plate(ctx, body, inputs, mapped, cell_types, closed, e.arity)
+    end
     E = _jax_typeof(only(wants))
     targets = String[]
     args = String[]
@@ -1730,6 +1770,38 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"
     [_host_collected("[" * cell * "(" * join(args, ", ") * ") for " * join(targets, ", ") *
                      " in " * iterable * "]", E)]
+end
+
+# Only tuple fields are structural. Dispatch the runtime positions in order,
+# including duplicates, to cells with fixed field types. Closed arguments
+# (the index and any shared callables) take no Python parameter.
+function _host_positional_plate(ctx::_JaxContext, body, inputs, mapped, cell_types, closed, n::Int)
+    at = findfirst(mapped)
+    cells = String[]
+    E = nothing
+    for k in 1:n
+        bindings = copy(closed)
+        bindings[at] = _jax_literal(k)
+        cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed = bindings)
+        F = _jax_typeof(only(wants))
+        E === nothing || F == E ||
+            _jax_error("a plate over a tuple's positions whose cells give `", E, "` and `", F,
+                       "` has no host translation", _jax_where(ctx))
+        E = F
+        push!(cells, cell)
+    end
+    table = _jax_fresh(ctx, :position_cells)
+    values = _jax_fresh(ctx, :cell_values)
+    position = _jax_fresh(ctx, :position)
+    args = [v.code for (i, v) in enumerate(inputs) if !mapped[i] && closed[i] === nothing]
+    _jax_emit!(ctx, table * " = (" * join(cells, ", ") * ",)")
+    _jax_emit!(ctx, values * " = []")
+    _jax_emit!(ctx, "for " * position * " in " * inputs[at].code * ":")
+    _jax_emit!(ctx, "    if not (1 <= " * position * " <= " * string(n) * "):")
+    _jax_emit!(ctx, "        raise ValueError(" * repr("BoundsError: tuple index out of bounds") * ")")
+    _jax_emit!(ctx, "    " * values * ".append(" * table * "[" * position * " - 1](" *
+                    join(args, ", ") * "))")
+    [_host_collected(values, E)]
 end
 
 # A scan: the step called on each element of the sequences in turn.
