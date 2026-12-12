@@ -5183,11 +5183,16 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
     end
     # The destination form reads each argument where its source does, so
     # evaluate the cell's argument expressions once, as the call would. A lazy
-    # branch's form keeps the branch (`_lane_source_expr`); only a position
-    # residual, which is never differentiated, gives a cell recipe a slot.
+    # branch's form keeps the branch (`_lane_source_expr`). A non-allocating
+    # plate can also keep the scratch of a scalar reduction in a typed slot.
     names = Any[gensym(:plate_lane_argument) for _ in args]
-    destination = recycled === nothing ? nothing :
+    destination = if recycled === nothing
+        nothing
+    elseif get(task_local_storage(), _CELL_SLOTS, nothing) !== nothing
         _lane_source_expr(recipe, names, recycled)
+    else
+        _plate_sum_expr(recipe, names, recycled)
+    end
     if destination !== nothing
         _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
         push!(body.args, Expr(:(=), out, destination))
@@ -5990,6 +5995,37 @@ function _plate_invariant_exp_calls!(ex)
     ex
 end
 
+# A plate lane for the vector that a scalar sum consumes. Type it from the
+# cell's result and check the actual broadcast element type at the call site.
+Base.@nospecializeinfer function _plate_sum_lanes!(
+        slotted, inner::Plan, groups, @nospecialize(atomic), @nospecialize(callvalues))
+    lanes = get(task_local_storage(), _PLATE_LANES, nothing)
+    lanes === nothing && return
+    types = nothing
+    for (_, indices) in groups, i in indices
+        r = inner.recipes[i]
+        !r.effectful && r.op isa _KernelSourceOp && _cell_sum_source(r.source) &&
+            _cell_dotted(r.source.args[2]) || continue
+        if types === nothing
+            inputs = Any[_plate_cell_value_type(_plate_lane_type(lanes, v), j in atomic)
+                         for (j, v) in enumerate(callvalues)]
+            types = _nonalloc_value_types(inner, inputs)
+        end
+        T = get(types, canon_id(inner.graph, only(r.outputs).id), Any)
+        T in (Float32, Float64) || continue
+        slot = gensym(:plate_sum)
+        push!(slotted, i => slot)
+        push!(lanes.lanes, slot => Vector{T})
+    end
+end
+
+function _plate_sum_expr(recipe, names, slot)
+    source = _cell_array_source(recipe, names)
+    Meta.isexpr(source, :call, 2) && _cell_materialize(source.args[2]) || return nothing
+    Expr(:call, GlobalRef(@__MODULE__, :_plate_broadcast_sum),
+         slot, source.args[1], source.args[2].args[2])
+end
+
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         body, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
         @nospecialize(callargs), @nospecialize(callvalues), raw_arguments,
@@ -6071,6 +6107,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                                               :_cell_slot)))
         end
         append!(cell_slots, (last(pair) for pair in slotted))
+    elseif nested === nothing
+        _plate_sum_lanes!(slotted, inner, groups, atomic, callvalues)
     end
     slot_of(i) = (k = findfirst(pair -> first(pair) == i, slotted);
                   k === nothing ? nothing : last(slotted[k]))

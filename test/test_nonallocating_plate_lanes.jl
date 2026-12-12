@@ -76,6 +76,19 @@ end
     total = sum(terms)
 end
 
+@kernel lane_scores(rates, ys) = begin
+    terms = plate(rates, ys) do rate, y
+        sum(y .* log.(rate) .- rate)
+    end
+    total = sum(terms)
+end
+@kernel lane_squares(u, rows) = begin
+    terms = plate(rows) do row
+        sum((row .* u[1] .+ u[2]) .^ 2)
+    end
+    total = sum(terms)
+end
+
 end
 
 const PL = PlateLaneFixture
@@ -216,6 +229,62 @@ end
     small_size = pl_body_size(ReactiveKernels.code_expr(small))
     @test first(small_size) > 0
     @test small_size == pl_body_size(ReactiveKernels.code_expr(large))
+end
+
+@testset "a scalar plate sum reuses the filled prefix and keeps vector sum order" begin
+    ordinary = prepare(PL.lane_scores; have = (:rates, :ys), want = :total)
+    for T in (Float32, Float64)
+        small = ([T[2, 3]], [T[1, 2]])
+        k = prepare_nonallocating(ordinary, small...)
+        # Cancellation across Base's pairwise reduction boundary distinguishes
+        # the vector sum from a left fold over the broadcast.
+        n = 4097
+        y = zeros(T, n)
+        y[1], y[end] = T(1e19), -T(1e19)
+        long = ([fill(T(2), n)], [y])
+        ragged = ([fill(T(3), 295), T[], T[4]], [T[2], T[], T[1, 2, 3]])
+        for args in (small, long, ragged, reverse.(ragged), small)
+            saved = deepcopy(args)
+            expected = sum([sum(b .* log.(a) .- a) for (a, b) in zip(args...)])
+            @test k(args...) === ordinary(args...) === expected
+            @test pl_bytes(k, args...) == 0
+            @test args == saved
+        end
+        @test k(Vector{T}[], Vector{T}[]) == zero(T)
+        @test_throws DimensionMismatch k([T[1, 2]], [T[1, 2, 3]])
+        @test_throws DomainError k([T[1, -2]], [T[1, 2]])
+        @test k(small...) === ordinary(small...)
+        large = prepare_nonallocating(ordinary, ragged...)
+        structure = pl_body_size(code_expr(k))
+        @test first(structure) > 0
+        @test structure == pl_body_size(code_expr(large))
+    end
+end
+
+function pl_gradient_bytes(ad, g, u, rows)
+    ad_value_and_gradient!(ad, g, u, rows)
+    @allocated ad_value_and_gradient!(ad, g, u, rows)
+end
+
+@testset "strict reverse through scalar plate sums with unequal cell lengths" begin
+    ordinary = prepare(PL.lane_squares; have = (:u, :rows), want = :total)
+    u, rows = [0.7, -0.3], pl_rows([295, 0, 7, 1])
+    k = prepare_nonallocating(ordinary, u, rows)
+    ad = prepare_ad(k, PL_BACKEND, u, rows; active = :u, type_stability = :error,
+                    type_stability_level = :all)
+    plain = prepare_ad(ordinary, PL_BACKEND, u, rows; active = :u)
+    g, refg = similar(u), similar(u)
+    for (point, data) in ((u, rows), ([-0.4, 0.9], pl_rows([4, 19, 0])), (u, rows))
+        saved = deepcopy((point, data))
+        k(point .+ 0.05, data)
+        value, _ = ad_value_and_gradient!(ad, g, point, data)
+        refvalue, _ = ad_value_and_gradient!(plain, refg, point, data)
+        @test value ≈ refvalue ≈ sum(sum((x .* point[1] .+ point[2]) .^ 2) for x in data)
+        @test g ≈ refg
+        @test pl_bytes(k, point, data) == 0
+        @test pl_gradient_bytes(ad, g, point, data) == 0
+        @test (point, data) == saved
+    end
 end
 
 @testset "an embedded prepared kernel retains its source passes" begin
