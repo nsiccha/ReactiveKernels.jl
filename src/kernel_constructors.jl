@@ -574,6 +574,15 @@ _build_memo_same(a, b) = a === b
 _build_memo_same(a::Vector{Any}, b::Vector{Any}) =
     length(a) == length(b) && all(_build_memo_same(x, y) for (x, y) in zip(a, b))
 
+# A replay can install the source operand itself in an editable recipe.
+# Detach it only when saving the key. Bindings still compare by identity.
+function _build_own_sources!(key)
+    for i in eachindex(key)
+        x = key[i]
+        x isa Expr && (key[i] = _deepcopy_code(x, IdDict()))
+    end
+end
+
 function _build_memo_get(memo::_BuildMemo, key)
     stored, value = @lock memo.lock (memo.key, memo.value)
     stored !== nothing && _build_memo_same(stored, key) || return nothing
@@ -583,6 +592,7 @@ end
 function _build_memo_put!(memo::_BuildMemo, key, @nospecialize(value))
     kept = _build_memo_kept(value)
     kept === nothing && return nothing
+    _build_own_sources!(key)
     @lock memo.lock begin
         memo.key = key
         memo.value = kept
@@ -722,9 +732,9 @@ Base.@nospecializeinfer function _build_program_copy(@nospecialize(spec::KernelS
     for (a, b) in g.aliases
         aliases[fresh[a].id] = fresh[b].id
     end
-    checks = InputCheck[InputCheck(fresh[c.input].id, c.f,
-        map(a -> a isa Value ? fresh[a.id] : a, c.args)) for c in g.checks]
-    graph = Graph(values, recipes, producers, aliases, g.version, nothing, checks)
+    graph = Graph(values, recipes, producers, aliases, g.version)
+    # Inlined calls also name body values in the check itself.
+    _kernel_clone_checks!(graph, fresh, g)
     ports = Dict{Symbol,Value}()
     sizehint!(ports, length(getfield(spec, :ports)))
     for (name, v) in getfield(spec, :ports)
@@ -825,6 +835,7 @@ function _build_program_put!(memo::_BuildMemo, key, @nospecialize(spec::KernelSp
         end
         kept = something(_build_program_kept(spec, copied, _build_key_parts(memo, args)), false)
     end
+    _build_own_sources!(key)
     @lock memo.lock begin
         same = memo.key !== nothing && _build_memo_same(memo.key, key)
         # A concurrent replay of the same key may have recorded its program.

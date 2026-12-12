@@ -86,7 +86,10 @@ end
 
     constructor = RK._stage_build(@__MODULE__, definition(Float64), 0)
     first = RK._replay_build(constructor, @__MODULE__, [])
+    kept = constructor.whole.value
+    @test kept isa RK._KeptProgram && !constructor.whole.used
     second = RK._replay_build(constructor, @__MODULE__, [])
+    @test constructor.whole.used && constructor.whole.value === kept
     @test first.graph !== second.graph
     for (port, role) in ((:x, :input), (:y, :local))
         @test first.ports[port] !== second.ports[port]
@@ -97,6 +100,113 @@ end
     end
     @test Base.invokelatest(prepare(first), 1.25) === 2.5
     @test Base.invokelatest(prepare(second), -0.5) === -1.0
+end
+
+@kernel increment(x::Float64) = begin
+    z::Float64 = x + 1
+    return z
+end
+@kernel twice(x::Float64) = begin
+    z::Float64 = x * 2
+    return z
+end
+check_argument(x) = nothing
+
+@testset "a staged call copies its own values and checks and follows the current child" begin
+    RK = ReactiveKernels
+    slot = RK._build_call_expr(RK._KernelBuildCall(1, :child, (Float64,), (Float64,)))
+    # An untyped actual needs the inlined child's argument check. Its body
+    # determines which calls must run after the check.
+    definition = :(parent(x) = begin
+        z = $slot(x)
+        out = z + 1
+        return out
+    end)
+    c = RK._stage_build(@__MODULE__, definition, 1)
+    build(child, name=:child) = RK._replay_build(c, @__MODULE__, [(Expr(:call, name, :x), child)])
+    child = deepcopy(increment)
+    first = build(child)
+    kept = c.whole.value
+    second = build(child)
+    @test kept isa RK._KeptProgram && c.whole.used && c.whole.value === kept
+    @test isempty(intersect(keys(first.graph.values), keys(second.graph.values)))
+    for spec in (first, kept.spec, second)
+        g = spec.graph
+        calls = filter(c -> c.f isa RK._AuthoredCallCheck, g.checks)
+        @test !isempty(calls)
+        @test all(c -> haskey(g.values, c.input), calls)
+        @test all(v -> haskey(g.values, v.id), v for c in calls for v in c.f.body)
+        @test all(v -> !(v isa Value) || haskey(g.values, v.id), v for c in calls for v in c.args)
+    end
+    prepared = prepare(second)
+    @test Base.invokelatest(prepared, 3.0) == 5.0
+    @test_throws MethodError Base.invokelatest(prepared, 3)
+    extra = value!(second.graph, :extra, Float64)
+    RK.add!(second.graph, second.ports[:out] => extra, identity)
+    RK.input_check!(second, :x, check_argument, :x)
+    third = build(child)
+    @test length(third.graph.recipes) == length(first.graph.recipes) < length(second.graph.recipes)
+    @test length(third.graph.checks) == length(first.graph.checks) < length(second.graph.checks)
+    @test length(third.graph.values) == length(first.graph.values) < length(second.graph.values)
+    @test c.whole.value === kept
+
+    # The source of a call and its child revision are independent key parts.
+    build(child, :other)
+    @test c.whole.value !== kept && !c.whole.used
+    build(child, :other)
+    before_edit = c.whole.value
+    child.ports[:z] = child.ports[:x]
+    edited = build(child, :other)
+    @test c.whole.value !== before_edit && !c.whole.used
+    @test Base.invokelatest(prepare(edited), 3.0) == 4.0
+    @test Base.invokelatest(prepare(build(twice, :other)), 3.0) == 7.0
+    @test Base.invokelatest(prepare(first), 3.0) == 5.0
+end
+
+@testset "a local plate source edit leaves the replay key intact" begin
+    RK = ReactiveKernels
+    slot = RK._build_call_expr(RK._KernelBuildCall(1, :child, (Float64,), (Float64,)))
+    definition = :(parent(xs::Vector{Float64}) = begin
+        zs = plate(xs) do x
+            z::Float64 = $slot(x)
+            z
+        end
+        return zs
+    end)
+    c = RK._stage_build(@__MODULE__, definition, 1)
+    build() = RK._replay_build(c, @__MODULE__, [(:(child(x)), increment)])
+    source(spec) = only(r.source for r in spec.graph.recipes if r.op isa RK._AuthoredPlateOp)
+    initial = build()
+    kept = c.whole.value
+    original = deepcopy(source(initial))
+    empty!(source(initial).args)
+    hit = build()
+    @test c.whole.used && c.whole.value === kept
+    @test source(hit) == source(kept.spec) == original
+    @test source(hit) !== source(kept.spec)
+    @test Base.invokelatest(prepare(hit), [1.0, 3.0]) == [2.0, 4.0]
+end
+
+@testset "a staged declaration reads a changed type binding" begin
+    RK = ReactiveKernels
+    types = Module(gensym(:Types))
+    Core.eval(types, :(Scalar = Float64))
+    scalar = GlobalRef(types, :Scalar)
+    c = RK._stage_build(@__MODULE__, :(bound(x::$scalar) = begin
+        y::$scalar = x + x
+        return y
+    end), 0)
+    build() = RK._replay_build(c, @__MODULE__, [])
+    original = build()
+    kept = c.whole.value
+    @test build().ports[:x].declaration.type === Float64
+    @test c.whole.used && c.whole.value === kept
+    Core.eval(types, :(Scalar = Float32))
+    updated = build()
+    @test !c.whole.used && c.whole.value !== kept
+    @test original.ports[:y].declaration.type === Float64
+    @test updated.ports[:y].declaration.type === Float32
+    @test Base.invokelatest(prepare(updated), 1.5f0) === 3.0f0
 end
 
 end
