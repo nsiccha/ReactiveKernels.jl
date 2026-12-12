@@ -256,6 +256,13 @@ using .ComparisonSourceAttestation
     mnist_recorded = ComparisonSourceAttestation._git_blob_text(
         root, mnist_pin["current"]["git_blob"])
     mnist_current = read(joinpath(root, mnist_pin["path"]), String)
+    for edit in ("@recipe W::" => "W::", "vcat(vec(W), b)" => "vcat(b, vec(W))",
+                 "    feature_count::" => "    @recipe feature_count::")
+        changed = replace(mnist_current, edit; count = 1)
+        @test changed != mnist_current
+        @test !mnist_model_source_preserves_published_authority(changed, mnist_published)
+        @test !mnist_model_source_matches_recorded_current(changed, mnist_recorded)
+    end
     @test !mnist_model_source_preserves_published_authority(replace(
         mnist_current,
         "normal(0.0, 1.0).logpdf(coefficient)" =>
@@ -291,6 +298,8 @@ using .ComparisonSourceAttestation
     eight_published = ComparisonSourceAttestation._git_blob_text(
         root, eight_pin["git_blob"])
     eight_current = read(joinpath(root, eight_pin["path"]), String)
+    eight_recorded = ComparisonSourceAttestation._git_blob_text(
+        root, eight_pin["current"]["git_blob"])
     @test !eight_schools_model_source_preserves_published_authority(replace(
         eight_current,
         "eight_schools-eight_schools_centered" => "eight_schools-changed_model",
@@ -310,6 +319,17 @@ using .ComparisonSourceAttestation
     sum_published = ComparisonSourceAttestation._git_blob_text(
         root, sum_pin["git_blob"])
     sum_current = read(joinpath(root, sum_pin["path"]), String)
+    for edit in ("@recipe log_τ::" => "log_τ::",
+                 "exp(log_τ)" => "exp(-log_τ)",
+                 "@recipe (parameters, log_jacobian" => "(parameters, log_jacobian")
+        eight_changed = replace(eight_current, edit; count = 1)
+        sum_changed = replace(sum_current, edit; count = 1)
+        @test eight_changed != eight_current
+        @test sum_changed != sum_current
+        @test !eight_schools_model_source_preserves_published_authority(eight_changed, eight_published)
+        @test !eight_schools_model_source_matches_recorded_current(eight_changed, eight_recorded)
+        @test !sum_to_zero_model_source_preserves_published_authority(sum_changed, sum_published)
+    end
     @test sum_to_zero_model_source_preserves_published_authority(
         sum_current, sum_published)
     @test !sum_to_zero_model_source_preserves_published_authority(replace(
