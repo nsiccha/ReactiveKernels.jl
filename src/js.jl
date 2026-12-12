@@ -117,8 +117,8 @@ function _js_identifier(name)
     s in _JS_RESERVED && (s = s * "_")
     s
 end
-function _js_unique!(taken::Set{String}, name)
-    base = _js_identifier(name)
+function _js_unique!(taken::Set{String}, name, prefix = "")
+    base = prefix * _js_identifier(name)
     s, k = base, 1
     while s in taken
         k += 1
@@ -127,7 +127,16 @@ function _js_unique!(taken::Set{String}, name)
     push!(taken, s)
     s
 end
-_js_local!(fn::_JsFn, name) = _js_unique!(fn.taken, name)
+function _js_local!(fn::_JsFn, name)
+    # Inferring the same generated method twice can give one slot names
+    # like `z#123` and `z#456`. Use the binding's position in this function
+    # instead. The prefix keeps e.g. a generated `twice` from shadowing a
+    # call to the helper `twice` in its own initializer.
+    if occursin(r"#\d+", String(name))
+        return _js_unique!(fn.taken, _stable_generated_name(name), "_local_$(length(fn.taken) + 1)_")
+    end
+    _js_unique!(fn.taken, name)
+end
 
 # --- literals ----------------------------------------------------------------------
 
@@ -1709,7 +1718,7 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key)
         if _js_specialized(a)
             ir.slots[k+1] = a
         else
-            p = _js_unique!(fn.taken, ci.slotnames[k+1])
+            p = _js_local!(fn, ci.slotnames[k+1])
             push!(params, p)
             ir.slots[k+1] = _js_rt(p, argtypes[k]; ref = true)
         end
@@ -1721,7 +1730,7 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key)
             if _js_specialized(a)
                 push!(items, a)
             else
-                p = _js_unique!(fn.taken, string(ci.slotnames[nargs]) * "_" * string(k - nfixed))
+                p = _js_local!(fn, string(ci.slotnames[nargs]) * "_" * string(k - nfixed))
                 push!(params, p)
                 push!(items, _js_rt(p, argtypes[k]; ref = true))
             end
@@ -2879,18 +2888,8 @@ function _js_region_guard(p::Plan, guard)
     end
 end
 
-# A module-level name `prefix * hint`, unique in the module. Function locals
-# never start with `_`, so they cannot shadow it.
-function _js_module_name!(mod::_JsModule, prefix, hint)
-    base = prefix * _js_identifier(hint)
-    name, k = base, 1
-    while name in mod.taken
-        k += 1
-        name = base * "_" * string(k)
-    end
-    push!(mod.taken, name)
-    name
-end
+# Module prefixes (`_rk_...`) are distinct from generated locals (`_local_...`).
+_js_module_name!(mod::_JsModule, prefix, hint) = _js_unique!(mod.taken, hint, prefix)
 
 # An array known while translating as a module-level constant `prefix * hint`,
 # emitted once per array: a vector is an array, a matrix an array of row
@@ -3145,6 +3144,9 @@ It also exports `INPUTS` and `OUTPUTS` (names and Julia types), `RETURNS`
 `JuliaError`, the class of the errors it throws; `error.name` is the Julia
 exception type (`DomainError`, `BoundsError`, `DimensionMismatch`, …).
 `types` gives each HAVE value's type, by name, where its port has none.
+
+Generated locals are numbered within each JavaScript function, so Julia's
+process-wide gensym counter does not change their names on repeated exports.
 
 Authored immutable structs retain their fields and shared array storage.
 Their constructors and methods, including extensions of Base functions,

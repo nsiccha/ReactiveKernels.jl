@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.678
+
+- `js_source` now names generated locals in emission order. Repeated exports
+  of the same kernel, including a normal `logccdf` call, keep the same module
+  hash when Julia gives those locals fresh names.
+
 ## 0.1.677
 
 - `prepare_nonallocating`: running sums and products along `dims = 2`
