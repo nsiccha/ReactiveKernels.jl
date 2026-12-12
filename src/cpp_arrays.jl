@@ -443,58 +443,61 @@ function _cpp_stack(ctx, args, kw)
     _CppValue(_cpp_wrap(ctx, child.lines, Matrix{E}), Matrix{E}, true)
 end
 
-# `vcat(a, b, …)` of numerical scalars and vectors (unit ranges included), the
-# call form, `[a; b]`, and the native body's `_native_vcat`, as Julia's `vcat`
-# gives it: a fresh vector of the operands' summed length holding each
-# operand's elements in order, each converted to the promoted element type by
-# its `T(x)` translation (an integer beside a float becomes that float; a
-# negative signed integer beside an unsigned one is Julia's InexactError).
-# The summed length checks overflow (status 8). The copy is one runtime loop
-# per vector operand. Matrix operands (Julia's row-wise `vcat`) refuse.
-function _cpp_vcat(ctx, args)
-    isempty(args) && _cpp_error(ctx, "`vcat` of no operands has no element type; it is not translated")
-    values = _CppValue[]
+# A vector vcat and a column-major hcat both append each operand as one
+# contiguous block. Only the shape check and allocation differ. A matrix
+# vcat would need to interleave blocks by column instead.
+function _cpp_cat(ctx, op, args)
+    isempty(args) && _cpp_error(ctx, "`", op, "` of no operands has no element type; it is not translated")
+    horizontal = op === :hcat
+    child = _cpp_subcontext(ctx)
+    operands = _CppValue[]
     for a in args
         v = _cpp_value(ctx, a)
-        S = v.T <: AbstractVector ? eltype(v.T) : v.T
-        S in _CPP_SCALAR_TYPES && (v.T === S || v.T <: AbstractVector) || _cpp_error(ctx,
-            "`vcat` of a ", v.T, " is not translated yet; `vcat` of numerical scalars and vectors is")
-        push!(values, v)
+        array = v.T <: AbstractVector || (horizontal && v.T <: AbstractMatrix)
+        (array ? eltype(v.T) : v.T) in _CPP_SCALAR_TYPES ||
+            _cpp_error(ctx, "`", op, "` of a ", v.T, " is not translated yet")
+        name = _cpp_name!(ctx, Symbol(op, :_operand))
+        _cpp_line!(child, (array ? "const auto& " : "const auto ") * "$name = $(v.code);")
+        push!(operands, _CppValue(name, v.T))
     end
-    E = promote_type((v.T <: AbstractVector ? eltype(v.T) : v.T for v in values)...)
-    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`vcat` with the promoted element type ", E,
+    E = promote_type((eltype(v.T) for v in operands)...)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", op, "` with the promoted element type ", E,
                                          " is not translated yet")
     type = _cpp_array_element(ctx, E)
-    child = _cpp_subcontext(ctx)
-    operands, total = String[], nothing
-    for v in values
-        name = _cpp_name!(ctx, :vcat_operand)
-        _cpp_line!(child, (v.T <: AbstractVector ? "const auto& " : "const auto ") * "$name = $(v.code);")
-        push!(operands, name)
-        n = v.T <: AbstractVector ? "rk_cpp::length($name)" : "int64_t(1)"
-        total = total === nothing ? n : "rk_cpp::checked_size_add($total, $n)"
+    out, position = _cpp_name!(ctx, op), _cpp_name!(ctx, Symbol(op, :_position))
+    axis = horizontal ? 2 : 1
+    total = reduce((a, b) -> "rk_cpp::checked_size_add($a, $b)",
+                   (_cpp_array_extent(v, axis) for v in operands))
+    if horizontal
+        push!(ctx.features, :matrix)
+        rows = _cpp_name!(ctx, :hcat_rows)
+        _cpp_line!(child, "const int64_t $rows = $(_cpp_array_extent(first(operands), 1));")
+        for v in Iterators.drop(operands, 1)
+            _cpp_guard!(child, "$rows != $(_cpp_array_extent(v, 1))", 1,
+                        "std::invalid_argument(\"RK hcat row counts differ\")")
+        end
+        _cpp_line!(child, "auto $out = rk_cpp::filled_matrix<$type>($rows, $total, $type{});")
+    else
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($total, $type{});")
     end
-    out, position = _cpp_name!(ctx, :vcat), _cpp_name!(ctx, :vcat_position)
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($total, $type{});")
     _cpp_line!(child, "int64_t $position = 0;")
-    for (v, name) in zip(values, operands)
-        vector = v.T <: AbstractVector
-        element = if vector
-            k = _cpp_name!(ctx, :vcat_index)
-            _cpp_line!(child, "for (int64_t $k = 1; $k <= rk_cpp::length($name); ++$k) {")
-            read = "rk_cpp::at($name, $k)"
-            eltype(v.T) === Bool && (read = "static_cast<bool>($read)")
-            _CppValue(read, eltype(v.T))
+    for v in operands
+        array = v.T <: AbstractArray
+        element = if array
+            k = _cpp_name!(ctx, Symbol(op, :_index))
+            _cpp_line!(child, "for (int64_t $k = 1; $k <= rk_cpp::length($(v.code)); ++$k) {")
+            _cpp_broadcast_read(v, (k,))
         else
-            _CppValue(name, v.T)
+            v
         end
         element.T === E || (element = _cpp_value(child, _cpp_call(child, E, Any[element])))
         _cpp_line!(child, "++$position;")
         _cpp_store!(child, out, position, element.code)
-        vector && _cpp_line!(child, "}")
+        array && _cpp_line!(child, "}")
     end
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+    T = horizontal ? Matrix{E} : Vector{E}
+    _CppValue(_cpp_wrap(ctx, child.lines, T), T, true)
 end
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The

@@ -1872,9 +1872,9 @@ function _cpp_expr(ctx, ex)
         return named ? _CppValue(tuple.code, NamedTuple{Tuple(names),tuple.T}, tuple.owned) : tuple
     elseif ex.head === :vect
         return _cpp_vector_literal(ctx, ex.args, nothing)
-    elseif ex.head === :vcat && !any(x -> Meta.isexpr(x, :row), ex.args)
-        # `[a; b]` is Julia's `vcat(a, b)`; a literal with rows is `hvcat`.
-        return _cpp_expr(ctx, Expr(:call, GlobalRef(Base, :vcat), ex.args...))
+    elseif ex.head === :hcat || (ex.head === :vcat && !any(x -> Meta.isexpr(x, :row), ex.args))
+        # `[a b]` and `[a; b]` call hcat and vcat. A literal with rows calls hvcat.
+        return _cpp_expr(ctx, _array_literal_call(ex))
     elseif ex.head in (:<:, :>:) && length(ex.args) == 2
         a, b = (_cpp_type_operand(ctx, x) for x in ex.args)
         return _cpp_static_bool(ex.head === :<: ? a <: b : b <: a)
@@ -2272,7 +2272,8 @@ function _cpp_call(ctx, f, args)
     f === _kernel_tuple_pack && return _cpp_tuple(_cpp_value.(Ref(ctx), args))
     f === stack && return _cpp_stack(ctx, args, Pair{Symbol,Any}[])
     f === cumsum && return _cpp_cumsum(ctx, args, Pair{Symbol,Any}[])
-    (f === _native_vcat || f === vcat) && return _cpp_vcat(ctx, args)
+    (f === _native_vcat || f === vcat) && return _cpp_cat(ctx, :vcat, args)
+    (f === _native_hcat || f === hcat) && return _cpp_cat(ctx, :hcat, args)
     f === Base.add_sum && return _cpp_call(ctx, +, args)
     f === Base.mul_prod && return _cpp_call(ctx, *, args)
     # The optional sum producer of a port that also has a direct formula

@@ -59,6 +59,23 @@ end
     s = sum(at_day(history, x))
 end
 
+@kernel joined_columns(a::Matrix{Float64}, b::Matrix{Float64}) = begin
+    result = hcat(a, b)
+end
+@traceable columns(x, y) = [x y 1:length(x)]
+@kernel column_total(x::Vector{Float64}, y::Vector{Int64}, take::Bool) = begin
+    result = take ? sum(columns(x, y)) : 7.0
+end
+@kernel variable_widths(widths::Vector{Int64}, x::Float64) = begin
+    result = begin
+        total = 0.0
+        for n in widths
+            total += sum(hcat(fill(x, 1, n), n))
+        end
+        total
+    end
+end
+
 function compiled(f, sources, runtime)
     compiler = Sys.which("c++")
     mktempdir() do dir
@@ -100,6 +117,71 @@ function vector_call(handle, name, runtime, ::Type{T}, args, argtypes) where {T}
 end
 
 const VEC = (Ptr{Cdouble}, Int64)
+
+# Matrix records from cpp_header, including the dimensions of empty results.
+const MatrixInput = Tuple{Ptr{Cdouble},Int64,Int64}
+const MatrixOutput = Tuple{Ptr{Cdouble},Int64,Int64,Int64}
+function call_columns(f, a, b, out; widths = (size(a, 2), size(b, 2)))
+    GC.@preserve a b out begin
+        inputs = ((pointer(a), size(a, 1), widths[1]), (pointer(b), size(b, 1), widths[2]))
+        data = out === nothing ? Ptr{Cdouble}(C_NULL) : pointer(out)
+        result = Ref{MatrixOutput}((data, out === nothing ? 0 : length(out), -1, -2))
+        status = ccall(f, Cint, (Ref{Tuple{MatrixInput,MatrixInput}}, Ref{MatrixOutput}), inputs, result)
+        status, (result[][3], result[][4])
+    end
+end
+
+@testset "C++ horizontal concatenation at runtime dimensions" begin
+    entry = cpp_entry(joined_columns; want = :result, name = :joined_columns)
+    @test count(r"for \(int64_t rk_hcat_index", entry.source) == 2
+    @test count(r"auto rk_hcat = rk_cpp::filled_matrix", entry.source) == 1
+    if Sys.which("c++") === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted functions"
+    else
+        native = prepare(joined_columns; want = :result)
+        compiled([entry.source], :portable) do handle
+            f = Libdl.dlsym(handle, :joined_columns)
+            for (m, n, p) in ((0, 3, 5), (2, 0, 4), (3, 2, 0), (4, 0, 0), (1, 2, 3),
+                              (4, 2, 2), (37, 5, 11))
+                a = reshape(collect(1.0:m*n), m, n)
+                b = reshape(collect(-1.0:-1:-m*p), m, p)
+                expected = hcat(a, b)
+                @test expected == native(a, b)
+                @test call_columns(f, a, b, nothing) == (0, size(expected))
+                out = fill(NaN, size(expected))
+                @test call_columns(f, a, b, out) == (0, size(expected))
+                @test out == expected
+                @test hcat(a, b) == expected
+            end
+            out = fill(-99.0, 8)
+            @test call_columns(f, ones(2, 2), ones(1, 2), out) == (1, (-1, -2))
+            @test call_columns(f, ones(0, 2), ones(3, 0), out) == (1, (-1, -2))
+            @test call_columns(f, ones(2, 2), ones(2, 3), out) == (6, (-1, -2))
+            empty = zeros(0, 0)
+            @test call_columns(f, empty, empty, out; widths = (typemax(Int64), 1)) == (8, (-1, -2))
+            @test all(==(-99.0), out)
+        end
+        for runtime in (:exceptions, :portable)
+            sources = [cpp_source(column_total; want = :result, name = :column_total, runtime),
+                       cpp_source(variable_widths; want = :result, name = :variable_widths, runtime)]
+            compiled(sources, runtime) do handle
+                for (x, y, take) in (([0.5, 2.5], Int64[4, -7], true), (Float64[], Int64[], true),
+                                     ([0.5], Int64[1, 2], false))
+                    args = (x, length(x), y, length(y), take)
+                    types = (VEC..., Ptr{Int64}, Int64, Bool)
+                    @test scalar_call(handle, :column_total, runtime, args, types) ==
+                        (0, take ? sum([x y 1:length(x)]) : 7.0)
+                end
+                for widths in (Int64[], Int64[2, 0, 5], Int64[31, 9, 0, 1])
+                    args = (widths, length(widths), 2.5)
+                    types = (Ptr{Int64}, Int64, Cdouble)
+                    @test scalar_call(handle, :variable_widths, runtime, args, types) ==
+                        (0, 3.5 * sum(widths))
+                end
+            end
+        end
+    end
+end
 
 @testset "C++ branches decided by operand types, and vcat of scalars and vectors" begin
     xs = ([0.5, -1.25, 2.0], [4.0], Float64[])
