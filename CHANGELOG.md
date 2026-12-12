@@ -21,6 +21,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.682
+
+- `jax_source` keeps both dimensions of `reshape(block, (rows, cols))`
+  inside a plate of padded numerical vectors. Each block keeps Julia's
+  column-major order and can have its own shape. Size queries, scalar
+  indexing, `vec`, scalar and equal-shape broadcasts and whole-array
+  reductions use the valid entries. A single `:` infers the missing size.
+
 ## 0.1.681
 
 - `prepare_ad_pullback` and `ad_pullback` now handle wide selections of

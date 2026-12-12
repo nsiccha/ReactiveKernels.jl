@@ -1493,9 +1493,14 @@ end
     @test occursin("jnp.reshape(a * x, (-1, 2), order=\"F\")", reshaped)
     @test occursin("tuple(-1 if d is None else d for d in (2, None))", reshaped)
     @test !occursin(r"<[a-z]", reshaped)
-    # Not built yet: a reshape of a ragged value, whose padding has no shape
-    # (docs/src/jax.md, "Limits"). It raises rather than reshaping the padding.
-    @test_broken (jax_source(jax_ragged_reshape; have = (:a, :R), want = :total); true)
+    ragged = jax_source(jax_ragged_reshape; have = (:a, :R), want = :total)
+    @test occursin("jax.vmap", string(ragged))
+    if rk_jax_available()
+        rows = [[1.0, 2.0], Float64[], [-0.5]]
+        result = rk_jax_evaluate(ragged, :kernel, (0.3, rows); grad = true)
+        @test result.value ≈ prepare(jax_ragged_reshape; have = (:a, :R), want = :total)(0.3, rows)
+        @test result.grad ≈ sum(sum, rows)
+    end
     # A module whose functions compute nothing with NumPy does not import it.
     @test !occursin("import numpy", text)
     # Several functions over one boundary, with module constants.

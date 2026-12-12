@@ -111,8 +111,7 @@ end
     value = sum(totals)
     return value
 end
-# `reshape` of such a padded matrix of records is refused, as `reshape` of a
-# padded numerical array is.
+# Reshaping the padded axes of a matrix of records is still unsupported.
 @traceable function reshaped_cells_total(cells)
     values = map(reshape(cells, :)) do cell
         cell.v
