@@ -1054,15 +1054,19 @@ end
     for nu in (1.0, 3.0)
         @test isfinite(k(800.0, nu)) && literal(800.0, nu) == -Inf
         @test _close(_reverse(k, 800.0, nu)[1], _half_student_slope(800.0, nu, 1.0))
-        @test isnan(_reverse(literal, 800.0, nu)[1])
+        # The literal overflows. Reverse can skip the zero cotangent at
+        # exp(800) or multiply it by Inf. Neither recovers the tail slope.
+        literal_slope = _reverse(literal, 800.0, nu)[1]
+        @test iszero(literal_slope) || isnan(literal_slope)
         for u in (-800.0, -20.0, 0.3, 20.0, 400.0)
             @test k(u, nu) ≈ literal(u, nu) rtol = 1e-14
         end
     end
     @test k(0.3, Inf) ≈ literal(0.3, Inf) rtol = 1e-14
-    # A negative nu raises the kernel's own error.
-    @test_throws DomainError k(0.3, -1.0)
-    @test_throws DomainError prepare(stable_half_student)(mid, -1.0, 0.0, 1.0)
+    # The law's domain guard also applies after the log-magnitude rewrite.
+    @test k(0.3, -1.0) == -Inf
+    @test all(iszero, _reverse(k, 0.3, -1.0))
+    @test prepare(stable_half_student)(mid, -1.0, 0.0, 1.0) == -Inf
     # Per-cell parameters: the literal kernel, whose own work costs less there.
     k = prepare(stable_half_student_cell_nu)
     @test !occursin("_rk_at_exp", _code(k))

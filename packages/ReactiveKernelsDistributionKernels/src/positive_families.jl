@@ -33,11 +33,16 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 `quantile(p)`, and `standardized(x)`, which is `(x - location) / scale`.
 """
 @kernel gumbel(location::Float64, scale::Float64) = begin
-    log_scale::Float64 = log(scale)
+    log_scale::Float64 = scale > 0 ? log(scale) : -Inf
+    @recipe scale::Float64 = exp(log_scale)
     standardized(x::Float64)::Float64 = (x - location) / scale
     logpdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
-        isinf(x) ? -Inf : -log_scale - z - exp(-z)
+        if scale > 0 && !isinf(x)
+            z::Float64 = standardized(x)
+            -log_scale - z - exp(-z)
+        else
+            -Inf
+        end
     end
     # An infinite x is the same infinite z for every location and scale; the
     # lazy arms return it as a constant, without the arithmetic whose slope in
@@ -68,9 +73,10 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`,
 `quantile(p)`.
 """
 @kernel rayleigh(scale::Float64) = begin
-    log_scale::Float64 = log(scale)
+    log_scale::Float64 = scale > 0 ? log(scale) : -Inf
+    @recipe scale::Float64 = exp(log_scale)
     logpdf(x::Float64)::Float64 =
-        x > 0 ? (x == Inf ? -Inf : log(x) - 2log_scale - 0.5(x / scale)^2) : -Inf
+        scale > 0 && x > 0 && isfinite(x) ? log(x) - 2log_scale - 0.5(x / scale)^2 : -Inf
     # x = Inf returns the constant tail before (x / scale)^2, whose slopes
     # there are infinite.
     logccdf(x::Float64)::Float64 = x <= 0 ? 0.0 : (x == Inf ? -Inf : -0.5(x / scale)^2)
@@ -139,14 +145,14 @@ end
 # values, and its call would otherwise be checked on a value the cell computes
 # (the normalizer), which evaluates each cell whole.
 @kernel _inverse_gaussian_linked_logpdf(x, log_mu, lambda, log_normalizer) = begin
-    residual::Float64 = if x > 0 && isfinite(x)
+    residual::Float64 = if lambda > 0 && x > 0 && isfinite(x)
         t = log(x) - log_mu
         rk_expm1(t) / sqrt(x)
     else
         0.0
     end
-    value::Float64 = x > 0 ? (x == Inf ? -Inf :
-        log_normalizer - 1.5log(x) - 0.5lambda * residual^2) : -Inf
+    value::Float64 = lambda > 0 && x > 0 && isfinite(x) ?
+        log_normalizer - 1.5log(x) - 0.5lambda * residual^2 : -Inf
 end
 
 """
@@ -154,6 +160,8 @@ end
 
 Inverse Gaussian law of `x > 0` with mean `mu > 0` and shape `lambda > 0`:
 the same law as `Distributions.InverseGaussian(mu, lambda)`.
+An invalid mean or shape (nonpositive or NaN) gives `logpdf(x) = -Inf`
+with zero gradient.
 
 Named bindings: `log_mu`, the logarithm of the mean.
 
@@ -167,15 +175,15 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
     # an ordinary recipe the two densities cost the same from `log_mu`, and
     # which one a program took depended on how many recipes each route counts.
     @recipe mu::Float64 = _exp_link(log_mu)
-    log_normalizer::Float64 = 0.5 * (log(lambda) - log(2pi))
+    log_normalizer::Float64 = lambda > 0 ? 0.5 * (log(lambda) - log(2pi)) : -Inf
     logpdf(x::Float64)::Float64 = begin
         # Each coordinate has its density, as the Gamma law's have. A supplied
         # `log_mu` selects the first; a supplied `mu` selects the second, one
         # expression in the observation, whose shared factor and logarithm
         # leave a plate's sum.
         lp::Float64 = _inverse_gaussian_linked_logpdf(x, log_mu, lambda, log_normalizer)
-        @recipe lp::Float64 = x > 0 ? (x == Inf ? -Inf :
-            log_normalizer - 1.5log(x) - 0.5lambda * ((x / mu - 1) / sqrt(x))^2) : -Inf
+        @recipe lp::Float64 = mu > 0 && lambda > 0 && x > 0 && isfinite(x) ?
+            log_normalizer - 1.5log(x) - 0.5lambda * ((x / mu - 1) / sqrt(x))^2 : -Inf
         lp
     end
     logcdf(x::Float64)::Float64 = rk_inverse_gaussian_logtail(mu, lambda, x, false)
@@ -239,7 +247,8 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
 """
 @kernel beta_prime(alpha::Float64, beta::Float64) = begin
     log_scale::Float64 = 0.0
-    logpdf(x::Float64)::Float64 = _scaled_beta_prime(alpha, beta, log_scale).logpdf(x)
+    logpdf(x::Float64)::Float64 = alpha > 0 && beta > 0 ?
+        _scaled_beta_prime(alpha, beta, log_scale).logpdf(x) : -Inf
     logcdf(x::Float64)::Float64 = _scaled_beta_prime(alpha, beta, log_scale).logcdf(x)
     logccdf(x::Float64)::Float64 = _scaled_beta_prime(alpha, beta, log_scale).logccdf(x)
     cdf(x::Float64)::Float64 = exp(logcdf(x))
@@ -257,8 +266,11 @@ Endpoints: `logpdf(x)`, `cdf(x)`, `ccdf(x)`, `logcdf(x)`, `logccdf(x)`.
 @kernel f_dist(nu1::Float64, nu2::Float64) = begin
     alpha::Float64 = nu1 / 2
     beta::Float64 = nu2 / 2
+    # Keep both the logarithms and the beta normalizer inside the density
+    # guard. The tails still use their original, unchecked scale.
+    logpdf(x::Float64)::Float64 = nu1 > 0 && nu2 > 0 ?
+        _scaled_beta_prime(alpha, beta, log(nu2) - log(nu1)).logpdf(x) : -Inf
     log_scale::Float64 = log(nu2) - log(nu1)
-    logpdf(x::Float64)::Float64 = _scaled_beta_prime(alpha, beta, log_scale).logpdf(x)
     logcdf(x::Float64)::Float64 = _scaled_beta_prime(alpha, beta, log_scale).logcdf(x)
     logccdf(x::Float64)::Float64 = _scaled_beta_prime(alpha, beta, log_scale).logccdf(x)
     cdf(x::Float64)::Float64 = exp(logcdf(x))

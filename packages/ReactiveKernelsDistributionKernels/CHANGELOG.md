@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.1.31
+
+- `logpdf` returns `-Inf` with zero gradient for nonpositive or NaN values
+  of the following parameters.
+  - `gumbel`, `rayleigh` and `inverse_gamma` reject invalid scales.
+  - `inverse_gaussian` rejects invalid means and shapes. A negative mean
+    previously gave a finite log density at positive observations.
+  - `weibull` rejects invalid scales, including negative `theta` values
+    that previously raised `DomainError`.
+  - `student_t` rejects invalid scales and degrees of freedom.
+    `standard_student_t` also rejects invalid degrees of freedom.
+  - `beta_prime` and `f_dist` check both shapes and both degrees of
+    freedom, respectively.
+
+  Negative log parameters remain valid. Standalone probability tails and
+  quantiles are unchanged. A truncated density can still throw `DomainError`
+  or return `NaN` when its normalizing probability uses invalid parameters.
+
 ## 0.1.30
 
 - Every alternative producer in the law kernels is declared with `@recipe`,
