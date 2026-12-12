@@ -2186,7 +2186,8 @@ end
 
 # A literal colon or a written range `a:b`, which `_jax_index_part` slices
 # from the source expression (never a value it evaluates first).
-_jax_written_slice(index) = index === :(:) || index == :(Colon()) ||
+_jax_written_colon(index) = index === :(:) || index == :(Colon())
+_jax_written_slice(index) = _jax_written_colon(index) ||
     index isa Expr && index.head === :call && index.args[1] === :(:) && length(index.args) == 3
 
 # The padded axes of a slice of `x` (index parts `parts`, `keeps[d]` whether
@@ -2265,8 +2266,7 @@ end
 # index array keeps its own), and the index's value (`nothing` for a literal
 # colon or a written range).
 function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::Bool = false)
-    index === :(:) && return (":", 1, nothing)
-    index == :(Colon()) && return (":", 1, nothing)
+    _jax_written_colon(index) && return (":", 1, nothing)
     if index isa Expr && index.head === :call && index.args[1] === :(:) &&
        length(index.args) == 3
         lo = _jax_bound_expr(ctx, x, dim, index.args[2])

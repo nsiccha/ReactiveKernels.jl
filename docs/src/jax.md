@@ -33,14 +33,14 @@ For `qr(A)`, `rk_cholesky_lower(A)` and `L \ b`, see
 `diagm(v)` builds a diagonal matrix. Loops and comprehensions preserve `axes(A,d)`.
 Matrix lists require common columns in `pad_ragged`. Use `pad_ragged([], rank=2)` for empty lists.
 
-For independently varying dimensions, pass column-major blocks and shape
-pairs to a plate. Each `M = reshape(block, (rows, cols))` checks the valid
-length. One `:` infers a dimension. Helpers and subsequent plates retain both
-sizes for `size`, `length`, scalar indexing, `vec`, scalar/equal-shape
-broadcasts and whole reductions like `sum(exp.(M))`. Direct matrix output
-and single-axis reductions remain unsupported for these blocks.
-For shapes `(2,2)` and `(1,3)`, `M[1,2]` reads the third and second
-block entries respectively. Padding contributes neither values nor derivatives.
+For varying dimensions, pass column-major blocks and shape pairs to a plate.
+`M = reshape(block, (rows, cols))` checks the valid length. One `:` infers a
+dimension. Helpers and subsequent plates retain `size`, `length`, scalar
+indexing, `vec`, scalar/equal-shape broadcasts and whole reductions.
+`M[:, j]` and `view(M, :, j)` check `1 ≤ j ≤ cols` even for zero rows.
+For shapes `(2,2)` and `(1,3)`, `M[:, 2]` selects block entries 3–4 and 2,
+respectively. Padding contributes neither values nor derivatives.
+Direct matrix output and single-axis reductions remain unsupported.
 
 For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
 `sum(M[r, :] * b)` counts each selected row, including repeats. In
