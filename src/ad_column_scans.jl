@@ -66,6 +66,7 @@ function _column_mentions!(counts, node)
 end
 
 function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
+    sinks = Dict{Int,NamedTuple}()
     counts = _column_mentions!(Dict{Symbol,Int}(), Expr(:block, stmts...))
     if length(primal) == length(stmts)
         block = Expr(:block, stmts...)
@@ -76,7 +77,8 @@ function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
         for (k, st) in pairs(primal)
             Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[2], :call, 3) &&
                 first(st.args[2].args) == GlobalRef(@__MODULE__, :_SweepScan) || continue
-            _column_chain!(stmts, primal, k, ops, counts, inactive, definitions, cell)
+            sink = _column_chain!(stmts, primal, k, ops, counts, inactive, definitions, cell)
+            sink === nothing || (sinks[sink.index] = sink)
         end
     end
     for k in 3:length(stmts)
@@ -96,6 +98,24 @@ function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
             last(x.args) isa Symbol && pad isa Base.IEEEFloat &&
             (I isa Symbol || _constant_slot(I) !== nothing) || continue
         dest = Expr(:ref, reduce.args[2])
+        # A scan chain's only consumer here is the padded gather. Keep its
+        # materialized form for fallback, and otherwise add the weighted
+        # entries straight to the totals. Check both names of the result.
+        if haskey(sinks, k - 4)
+            w, alias = stmts[k-4:k-3]
+            if Meta.isexpr(alias, :(=), 2) && alias.args[2] === w.args[1] &&
+                    alias.args[1] === last(x.args) &&
+                    counts[w.args[1]] == counts[alias.args[1]] == 2
+                sink = sinks[k - 4]
+                push!(sink.call.args, dest, pad, I)
+                fallback = Expr(:block, Expr(:(=), w.args[1], sink.block), alias, a, b, reduce)
+                stmts[k] = Expr(:(=), c.args[1], Expr(:if, sink.check, dest, fallback))
+                for i in k-4:k-1
+                    stmts[i] = nothing
+                end
+                continue
+            end
+        end
         args = (dest, x, pad, I)
         guard = Expr(:call, GlobalRef(@__MODULE__, :_shifted_columns), args...)
         sum_op = cell === nothing ? :_sum_shifted_columns! : :_cell_sum_shifted_columns!
@@ -106,25 +126,79 @@ function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
     stmts
 end
 
-# Finish each scan in its own workspace. Read the pieces of a horizontal
-# concatenation directly in the consuming broadcast.
 _column_storage(b::_ADScanBuffers) = b.full
 _column_storage(b) = b
 
-@generated function _fill_scan_columns!(dest, states::Tuple, x)
+# In a broadcast with both row and column weights, index each directly.
+# Use the original steps if a vector or matrix has a different shape.
+function _column_weights!(checks, body)
+    weights = findall(s -> Meta.isexpr(s, :sweep_weight), body)
+    any(i -> body[i].args[3], weights) && any(i -> !body[i].args[3], weights) || return
+    for i in weights
+        value, x, vector, _ = body[i].args
+        if vector
+            push!(checks, :(length($x) == size(dest, 1)))
+            body[i] = :($value = @inbounds $x[i])
+        else
+            push!(checks, :(size($x) == (1, size(dest, 2))))
+            body[i] = :($value = @inbounds $x[j])
+        end
+    end
+end
+
+# Finish each scan in its own workspace and read hcat pieces directly.
+# A trailing output, padding value and index table request a shifted sum.
+@generated function _fill_scan_columns!(dest, states::Tuple, x, tail::Vararg{Any,N}) where {N}
     code = _SweepCode(Any[], Any[], 0, Any[])
     body, result = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
     length(code.columns) == length(states.parameters) || return :(false)
+    N == 3 && _column_weights!(code.checks, body)
     tests = foldl((a, b) -> :($a && $b), code.checks; init = :(axes(dest) == axes(x)))
+    entry = map(s -> _sweep_indices(s, :direct), body)
+    if N == 0
+        finish = quote
+            for j in axes(dest, 2), i in axes(dest, 1)
+                $(entry...)
+                @inbounds dest[i, j] = $result
+            end
+        end
+    else
+        N == 3 && dest <: Matrix || return :(false)
+        push!(code.prelude, :((out, pad, indices) = tail))
+        tests = :($tests && _shifted_columns(out, _LinearColumn(dest), pad, indices))
+        # The former matrix buffer has room for a shifted column even
+        # at the maximum offset. Accumulate all rows, including unselected
+        # entries, so their broadcasts and ordinary derivatives still run.
+        # Only the first column of totals is observable.
+        tests = :($tests && size(dest, 2) >= 2)
+        finish = quote
+            @inbounds for i in 1:(2 * rows)
+                dest[i] = zero(eltype(dest))
+            end
+            @inbounds for j in axes(dest, 2)
+                shift = _column_offset(indices, rows, j, length(dest) + 1)
+                for i in 1:shift
+                    dest[i] += pad
+                end
+                for i in 1:rows
+                    $(entry...)
+                    dest[i + shift] += convert(eltype(dest), $result)
+                end
+            end
+            @inbounds for i in 1:rows
+                out[i] = dest[i]
+            end
+        end
+    end
     quote
         Base.@_inline_meta
         $(code.prelude...)
         $tests || return false
+        # All scan buffers share this leading dimension. Read it once per
+        # call so the differentiated loops use a single invariant stride.
+        rows = size(dest, 1)
         $(map(s -> _sweep_indices(s, :direct), code.columns)...)
-        for j in axes(dest, 2), i in axes(dest, 1)
-            $(map(s -> _sweep_indices(s, :direct), body)...)
-            @inbounds dest[i, j] = $result
-        end
+        $finish
         true
     end
 end
@@ -245,7 +319,10 @@ function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions
             for p in start:k-1
                 stmts[p] = nothing
             end
-            return
+            # A plate selects its scan call and owns its output slots at
+            # runtime. Keep its separate guarded sum and write-back path.
+            cell === nothing || return
+            return (; index = k, call, check, block)
         end
         fresh = gensym(:column)
         push!(prep, Expr(:(=), fresh, expr))

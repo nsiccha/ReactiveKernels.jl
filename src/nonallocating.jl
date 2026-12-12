@@ -518,7 +518,9 @@ end
 # loop that runs when the check before it found no extruded sweep value.
 _sweep_indices(ex, mode::Symbol) = ex
 function _sweep_indices(ex::Expr, mode::Symbol)
-    if ex.head === :sweep_index
+    if ex.head in (:sweep_gather, :sweep_weight)
+        return last(ex.args)
+    elseif ex.head === :sweep_index
         local_, keep, index = ex.args
         return mode === :direct ? :($local_ = $index) : :($local_ = $keep ? $index : 1)
     end
@@ -591,15 +593,14 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
         body, a = _sweep_code!(code, fieldtype(X, :arg), arg, :i, :j, :own, nothing)
         index = length(code.columns) + 1
         buf = load!(:buf, :(_column_storage(states[$index])))
-        push!(code.checks, :($buf isa Matrix{$T} && axes($buf) == axes($obj)))
-        push!(code.columns, quote
-            for j in axes($buf, 2), i in axes($buf, 1)
-                $(body...)
-                @inbounds $buf[i, j] = j == 1 ? convert($T, $a) :
-                    convert($T, $op($buf[i, j - 1], $a))
-            end
-        end)
-        return Any[:($acc = @inbounds $buf[$row, $col])], acc
+        # A common leading dimension makes every column offset explicit,
+        # including reads of a scan inside a horizontal concatenation.
+        push!(code.checks, :($buf isa Matrix{$T} && axes($buf) == axes($obj) &&
+                             axes($buf, 1) == axes(dest, 1)))
+        store = :(@inbounds $buf[(j - 1) * rows + i] = j == 1 ?
+            convert($T, $a) : convert($T, $op($buf[(j - 2) * rows + i], $a)))
+        push!(code.columns, _scan_column_loop(code, buf, body, store))
+        return Any[:($acc = @inbounds $buf[($col - 1) * rows + $row])], acc
     elseif X <: _SweepHcat
         T = X.parameters[1]
         v = local!(:v)
@@ -629,13 +630,76 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
     elseif X <: AbstractArray
         e = load!(:extruded, :(Base.Broadcast.extrude($obj)))
         v = local!(:v)
-        return Any[:($v = @inbounds Base.Broadcast._broadcast_getindex(
-            $e, CartesianIndex($row, $col)))], v
+        read = :($v = @inbounds Base.Broadcast._broadcast_getindex(
+            $e, CartesianIndex($row, $col)))
+        if code.columns !== nothing && row === :i && col === :j
+            if X <: _IndexGather{<:Any,2,<:Vector,Matrix{Int}}
+                read = Expr(:sweep_gather, v, obj, read)
+            elseif X <: Union{Vector,Matrix}
+                read = Expr(:sweep_weight, v, obj, X <: Vector, read)
+            end
+        end
+        return Any[read], v
     elseif X <: Number
         return Any[], obj
     end
     v = local!(:v)
     Any[:($v = @inbounds Base.Broadcast._broadcast_getindex($obj, CartesianIndex($row, $col)))], v
+end
+
+# A dense index gather may start every column with a contiguous slice.
+# The same prefix length for all columns keeps the inner trip count fixed.
+# The remaining rows use the ordinary gather, including repeated indices.
+function _scan_column_loop(code, buf, body, store)
+    reads = findall(s -> Meta.isexpr(s, :sweep_gather), body)
+    length(reads) == 1 || return quote
+        for j in axes($buf, 2), i in 1:rows
+            $(body...)
+            $store
+        end
+    end
+    r = only(reads)
+    v, gather, _ = body[r].args
+    push!(code.checks, :(size($gather) == size($buf)))
+    body[r] = :($v = @inbounds $gather.x[$gather.idx[(j - 1) * rows + i]])
+    offset = _sweep_local!(code, :offset)
+    prefix = _sweep_local!(code, :prefix)
+    direct = copy(body)
+    direct[r] = :($v = @inbounds $gather.x[$offset + i])
+    quote
+        $prefix = _gather_prefix($gather, $buf)
+        for j in axes($buf, 2)
+            $offset = $prefix > 0 ? (@inbounds $gather.idx[1, j] - 1) : 0
+            for i in 1:$prefix
+                $(direct...)
+                $store
+            end
+            for i in ($prefix + 1):rows
+                $(body...)
+                $store
+            end
+        end
+    end
+end
+
+# _IndexGather already checked the bounds. Recheck the pattern on every
+# call because the index table can change between evaluations.
+@inline function _gather_prefix(g, buf)
+    m, n = size(buf)
+    size(g.idx) == (m, n) && m > 0 || return 0
+    prefix = m
+    @inbounds for j in 1:n
+        prefix = min(prefix, length(g.x) - g.idx[1, j] + 1)
+    end
+    @inbounds for j in 1:n
+        offset = g.idx[1, j] - 1
+        good = true
+        for i in 1:prefix
+            good &= g.idx[i, j] == offset + i
+        end
+        good || return 0
+    end
+    prefix
 end
 
 # The generator must be defined after the methods it uses, including

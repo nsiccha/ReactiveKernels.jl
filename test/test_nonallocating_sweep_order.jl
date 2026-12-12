@@ -151,18 +151,101 @@ end
     # invalid interior index even when the last index still looks regular.
     f, caches, constants, ops, stmts, _ =
         ReactiveKernels._ad_na_program(k, 1, (x, ix, w, ids))
-    calls = Set{GlobalRef}()
+    # The fused call also takes the reduction output, padding and indices.
+    fused = Expr[]
     ReactiveKernels._index_run_visit(Expr(:block, stmts...)) do ex
-        ex.head === :call && first(ex.args) isa GlobalRef && push!(calls, first(ex.args))
+        ex.head === :call && first(ex.args) == GlobalRef(ReactiveKernels, :_fill_scan_columns!) &&
+            push!(fused, ex)
     end
-    @test GlobalRef(ReactiveKernels, :_fill_scan_columns!) in calls
-    @test GlobalRef(ReactiveKernels, :_sum_shifted_columns!) in calls
+    @test length(only(fused).args) == 7
+    @test last(only(fused).args) === :ids
     driver = ReactiveKernels._ad_na_cache_driver(k.cache_apply)
     @test_throws BoundsError f(constants, ops, caches, driver, x, ix, w, bad)
     for m in (1, 0, 7)
         check(x, fill(2, m, 2), ones(m, 3), shifted(m, [0,1,2]))
     end
     check(x, ix[:,1:0], w[:,1:1], shifted(3,[1]))
+    # A mutable table with consecutive prefixes, arbitrary ends, and then
+    # an interior change. Both gather and shift must be checked each call.
+    win = [1 2; 2 3; 3 4]
+    check(x, win, w, ids)
+    win[2, 2] = 1
+    check(x, win, w, ids)
+    win[2, 2] = 5
+    @test_throws BoundsError f(constants, ops, caches, driver, x, win, w, ids)
+    win[2, 2] = 3
+    win[3, 2] = 2
+    check(x, win, w, ids)
+    ids[2, 2] = 9
+    check(x, win, w, ids)
+    ids[2, 2] = 4
+    check(x, win, w, ids)
+end
+
+@testset "checked contiguous columns retain runtime loops" begin
+    function inspect(m, n)
+        x = zeros(m)
+        ix = [min(i + j - 1, m) for i in 1:m, j in 1:n]
+        g = ReactiveKernels._IndexGather(x, ix)
+        buf = zeros(m, n)
+        @test ReactiveKernels._gather_prefix(g, buf) == m - n + 1
+        ix[2, 1] = 1
+        @test ReactiveKernels._gather_prefix(g, buf) == 0
+        ix[2, 1] = 2
+        u = ReactiveKernels._SweepScan(Base.mul_prod, Base.Broadcast.broadcasted(-, 1, g))
+        bc = Base.Broadcast.broadcasted(*, u, ones(m, n))
+        dest, out = zeros(m, n), zeros(m, 1)
+        ids = reshape(collect(1:m*n), m, n)
+        args = (dest, (buf,), bc, out, 0.0, ids)
+        fillcols = ReactiveKernels._fill_scan_columns!
+        @test fillcols(args...)
+        @test all(==(n), out)
+        ir = only(code_lowered(fillcols, typeof(args))).code
+        backs = [i for (i, stmt) in pairs(ir) if stmt isa Core.GotoNode && stmt.label < i]
+        @test !isempty(backs)
+        (typeof(args), length(ir), backs)
+    end
+    @test inspect(3, 2) == inspect(295, 27)
+end
+
+@testset "shifted sums preserve both axes of broadcast weights" begin
+    spec = @kernel weighted_scan(x::Vector{Float64}, ix::Matrix{Int}, a::Vector{Float64},
+                                  b::Matrix{Float64}, ids::Matrix{Int}) = begin
+        scale = x[1]
+        u = cumprod(1 .- x[ix]; dims = 2)
+        p = hcat(ones(size(u, 1)), cumprod(1 .- scale .* u; dims = 2))
+        t = (a .* p) .* b
+        z = vec(sum(vcat(vec(t), 0.0)[ids]; dims = 2)) .+ 0.125
+        score = sum(abs2, z)
+    end
+    x = [0.2, 0.3, 0.4, 0.5]
+    ix = [1 2; 2 3; 3 4; 4 4]
+    a = [1.0, -0.5, 0.2, 3.0]
+    b = [0.1 0.2 0.3]
+    ids = [1 13 13; 2 5 13; 3 6 9; 4 7 10]
+    k = prepare_nonallocating(spec; have=(:x,:ix,:a,:b,:ids), want=:score)
+    prep(kernel) = prepare_ad(kernel, AutoEnzyme(mode=Enzyme.Reverse), x, ix, a, b, ids;
+                              active=:x, type_stability=:error, type_stability_level=:all)
+    r = prep(k)
+    ref = prep(ReactiveKernels._ad_na_ordered(deepcopy(k)))
+    function check(a, b, ids)
+        g, g0 = similar(x), similar(x)
+        v, _ = ad_value_and_gradient!(r, g, x, ix, a, b, ids)
+        v0, _ = ad_value_and_gradient!(ref, g0, x, ix, a, b, ids)
+        @test isequal(v, v0)
+        @test isequal(g, g0)
+        @test (@allocated ad_value_and_gradient!(r, g, x, ix, a, b, ids)) == 0
+    end
+    check(a, b, ids)
+    check(a[1:1], b, ids)
+    check(a, repeat(b, 4, 1), ids)
+    check(a, b[:, 1:1], ids)
+    check(a, b, reverse(ids))
+    # No selected output reads the last column. Its broadcast still runs.
+    padded = copy(ids)
+    padded[:, end] .= 13
+    check(a, [0.1 0.2 Inf], padded)
+    check(a, b, ids)
 end
 
 module NestedScans
