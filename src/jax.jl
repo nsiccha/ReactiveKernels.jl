@@ -10727,14 +10727,9 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
     if m === nothing
         T = _jax_fixed_tuple_type(x)
         fields = T === nothing ? () : fieldtypes(T)
-        if ctx.host !== nothing && !isempty(fields) && i.T isa Type && i.T <: Integer && i.T !== Bool
-            if allequal(fields)
-                code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
-                _host_check(ctx, _PyVal("(1 <= " * i.code * " <= " * string(length(fields)) * ")", Bool),
-                            repr("BoundsError: tuple index out of bounds"))
-                return _PyVal(_py_atom(code) * "[" * _jax_minus_one(i) * "]", first(fields), x.static)
-            end
-            i.origin isa _HostPlateIndex && throw(_HostTupleRead(i.origin, length(fields)))
+        if ctx.host !== nothing && !isempty(fields) && i.T isa Type && i.T <: Integer &&
+           (allequal(fields) || i.origin isa _HostPlateIndex)
+            return _host_tuple_element(ctx, x, i, fields)
         end
         ctx.host === nothing && !isempty(fields) && first(fields) <: Number &&
             all(==(first(fields)), fields) && i.T isa Type && i.T <: Integer ||

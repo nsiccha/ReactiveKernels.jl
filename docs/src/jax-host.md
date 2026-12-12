@@ -36,7 +36,7 @@ give the permutation its own data-only definition.
 In `plate(js) do j; lookup(groups[j], levels[j]); end`, integer positions
 can select different tuple field types, such as integer and string vectors.
 Each field has a fixed cell with the same result type. The runtime `js`
-sets order and repetitions. Positions outside the tuple raise a bounds error.
+sets order and repetitions. Out-of-range reads raise a bounds error only when reached.
 `sum` adds array results of equal shape.
 
 Typed comprehensions convert each element as `convert` does, so `Int[findfirst(==(k), levels) for k in keys]` raises when a key is absent; nested generators keep Julia's clause order. `push!` and `append!` grow any local vector, which becomes a fresh Python list, so an input is never written. `sizehint!`, `view`, `@view` and `@views` read as Julia's. An index that is `findfirst`'s result raises `ArgumentError: invalid index: nothing of type Nothing` when it is `nothing`. `issorted` and a scalar `isless` follow the `isless` order of `sort`. A `Set` holds `isequal` keys and is never iterated (Julia's hash order). `(; a, b) = nt` binds fields by name; anonymous functions and `do` blocks (capturing outer values or shadowing outer names, with body locals) translate where host code, `@kernel`s or helpers call them (e.g. `filter!`, `@kernel` and `@traceable` helpers), lifting captures into helper parameters and refusing destructuring, `return`, default/keyword/vararg parameters, outer writes, or returning/storing a lambda.

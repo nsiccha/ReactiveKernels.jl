@@ -1721,12 +1721,26 @@ function _host_sum_arrays(ctx::_JaxContext, x::_PyVal)
     _PyVal(name * "(" * x.code * ")", Array{eltype(E),ndims(E)}, true)
 end
 
-# Track the actual mapped index, not every integer in the cell. An unrelated
-# tuple in a closure must not specialize an iteration over data.
-mutable struct _HostPlateIndex end
-struct _HostTupleRead <: Exception
-    index::_HostPlateIndex
+# Specialize only mixed tuple reads at the mapped position. Keep the
+# position itself dynamic for conditions and other uses in the cell.
+mutable struct _HostPlateIndex
+    field::Int
     arity::Int
+end
+
+function _host_tuple_element(ctx, x, i, fields)
+    n = length(fields)
+    _host_check(ctx, _PyVal("(1 <= " * i.code * " <= " * string(n) * ")", Bool),
+                repr("BoundsError: tuple index out of bounds"))
+    if allequal(fields)
+        code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
+        return _PyVal(_py_atom(code) * "[" * _jax_minus_one(i) * "]", first(fields), x.static)
+    end
+    index = i.origin::_HostPlateIndex
+    index.arity = max(index.arity, n)
+    # A shorter tuple raises above if the read is reached. The expression
+    # after that check still needs a field type for translation.
+    _jax_tuple_element(ctx, x, _jax_literal(min(index.field, n)))
 end
 
 # --- plates and scans -------------------------------------------------------------------
@@ -1745,15 +1759,11 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
     at = findfirst(mapped)
-    index = count(mapped) == 1 && cell_types[at] === Int ?
-        _HostPlateIndex() : nothing
-    origins = Any[i == at ? index : nothing for i in eachindex(inputs)]
-    cell, wants, _ = try
-        _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
-    catch e
-        e isa _HostTupleRead && e.index === index || rethrow()
-        return _host_positional_plate(ctx, body, inputs, mapped, cell_types, closed, e.arity)
+    origins = Any[nothing for _ in inputs]
+    if count(mapped) == 1 && cell_types[at] === Int
+        origins[at] = _HostPlateIndex(1, 0)
     end
+    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
     E = _jax_typeof(only(wants))
     targets = String[]
     args = String[]
@@ -1766,42 +1776,29 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
             push!(args, v.code)
         end
     end
+    # Only tuple arities determine how many versions of the cell exist.
+    # An out-of-range position uses the first version with its actual input:
+    # Julia raises only if control flow reaches the offending tuple read.
+    if origins[at] !== nothing && origins[at].arity > 0
+        cells = String[cell]
+        while length(cells) < origins[at].arity
+            origins[at] = _HostPlateIndex(length(cells) + 1, origins[at].arity)
+            next_cell, results, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
+            F = _jax_typeof(only(results))
+            F == E ||
+                _jax_error("a plate over a tuple's positions whose cells give `", E, "` and `", F,
+                           "` has no host translation", _jax_where(ctx))
+            push!(cells, next_cell)
+        end
+        table = _jax_fresh(ctx, :position_cells)
+        _jax_emit!(ctx, table * " = (" * join(cells, ", ") * ",)")
+        j = only(targets)
+        cell = table * "[" * j * " - 1 if 1 <= " * j * " <= " * string(length(cells)) * " else 0]"
+    end
     sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"
     [_host_collected("[" * cell * "(" * join(args, ", ") * ") for " * join(targets, ", ") *
                      " in " * iterable * "]", E)]
-end
-
-# Only tuple fields are structural. Dispatch the runtime positions in order,
-# including duplicates, to cells with fixed field types. Closed arguments
-# (the index and any shared callables) take no Python parameter.
-function _host_positional_plate(ctx::_JaxContext, body, inputs, mapped, cell_types, closed, n::Int)
-    at = findfirst(mapped)
-    cells = String[]
-    E = nothing
-    for k in 1:n
-        bindings = copy(closed)
-        bindings[at] = _jax_literal(k)
-        cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed = bindings)
-        F = _jax_typeof(only(wants))
-        E === nothing || F == E ||
-            _jax_error("a plate over a tuple's positions whose cells give `", E, "` and `", F,
-                       "` has no host translation", _jax_where(ctx))
-        E = F
-        push!(cells, cell)
-    end
-    table = _jax_fresh(ctx, :position_cells)
-    values = _jax_fresh(ctx, :cell_values)
-    position = _jax_fresh(ctx, :position)
-    args = [v.code for (i, v) in enumerate(inputs) if !mapped[i] && closed[i] === nothing]
-    _jax_emit!(ctx, table * " = (" * join(cells, ", ") * ",)")
-    _jax_emit!(ctx, values * " = []")
-    _jax_emit!(ctx, "for " * position * " in " * inputs[at].code * ":")
-    _jax_emit!(ctx, "    if not (1 <= " * position * " <= " * string(n) * "):")
-    _jax_emit!(ctx, "        raise ValueError(" * repr("BoundsError: tuple index out of bounds") * ")")
-    _jax_emit!(ctx, "    " * values * ".append(" * table * "[" * position * " - 1](" *
-                    join(args, ", ") * "))")
-    [_host_collected(values, E)]
 end
 
 # A scan: the step called on each element of the sequences in turn.

@@ -638,6 +638,20 @@ end
     total = a * sum(positions[1]) + a * a * sum(positions[end])
     return total
 end
+# Zero skips the lookup. A tuple bound check belongs inside the else arm.
+@kernel jax_guarded_tuple(a::Float64, js::Vector{Int}, g1::Vector{Int}, g2::Vector{String}) = begin
+    groups = (g1, g2)
+    sizes = plate(js) do j
+        if j == 0
+            0
+        else
+            length(groups[j])
+        end
+    end
+    total = a * sum(sizes)
+    return total
+end
+
 # Group projection: each basis column less the coefficient rows of
 # every grouping at its labels' positions. A plate over a data length (the
 # columns) whose cell reads no tuple at its own index keeps one cell; the
@@ -2137,6 +2151,16 @@ end
             @test_throws BoundsError native_at(0.7, js, data...)
             @test_throws "BoundsError" rk_jax_evaluate(at, "kernel", (0.7, js, data...); prepare = true)
         end
+        guarded_names = (:a, :js, :g1, :g2)
+        gd = (; js = [1, 2], g1 = [1, 2], g2 = ["a", "b", "c"])
+        guarded = jax_source(jax_guarded_tuple; have = guarded_names, want = :total, data = gd)
+        f = prepare(jax_guarded_tuple; have = guarded_names, want = :total)
+        for js in ([1, 2], [0, 1, 2], [0])
+            args = (0.7, js, gd.g1, gd.g2)
+            @test rk_jax_evaluate(guarded, "kernel", args; prepare = true).value ≈ f(args...)
+        end
+        @test_throws "BoundsError" rk_jax_evaluate(guarded, "kernel", (0.7, [3], gd.g1, gd.g2);
+                                                  prepare = true)
     end
     # The projection: three basis columns, more than the tuple's two fields.
     pdata = (; X = [1.0 2.0 0.5; 3.0 4.0 1.5; 5.0 6.0 2.5; 7.0 8.0 3.5], data.g1,
