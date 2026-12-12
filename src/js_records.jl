@@ -29,7 +29,21 @@ function _js_record_call(ir, f, args, T)
     # records; those laws have their own supported numerical implementation.
     _js_distributions_law(f, args) && return nothing
     f === Base.oneto && return _js_call!(ir, Base.OneTo, args, T)
-    if f === Base.tail && length(args) == 1 && _js_type(args[1]) <: Tuple
+    # Julia 1.13 maps unchecked_oneto over size(A). Unlike OneTo, it stores
+    # the runtime stop directly, without clamping it to zero.
+    if isdefined(Base, :unchecked_oneto) && f === Base.unchecked_oneto &&
+       length(args) == 1 && _js_isint(args[1])
+        return _js_rt("({ start: 1, stop: " * _js_runtime(ir.fn.mod, args[1]).code * " })", T)
+    end
+    # checkbounds_indices consumes the axes tuple with get and safe_tail.
+    # Only the tuple position is static. A missing axis defaults to OneTo(1).
+    if f === get && length(args) == 3 && _js_type(args[1]) <: Tuple &&
+       args[2] isa _JsVal && args[2].static && args[2].value isa Int
+        x, i, default = args
+        1 <= i.value <= _js_tuple_length(x) || return default
+        return _js_call!(ir, getindex, Any[x, i], T)
+    end
+    if f in (Base.tail, Base.safe_tail) && length(args) == 1 && _js_type(args[1]) <: Tuple
         x = only(args)
         return _JsTuple(Any[_js_call!(ir, getfield, Any[x, _js_static(i)], fieldtype(_js_type(x), i))
                             for i in 2:fieldcount(_js_type(x))], T)

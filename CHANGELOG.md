@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.692
+
+- On Julia 1.13, `js_source` can again export read-only custom matrices
+  whose indexing methods call `checkbounds`. The generated JavaScript
+  checks indices against the matrix dimensions at run time.
+
 ## 0.1.691
 
 - `jax_data_inputs(src)` pairs each raw `prepare_data` keyword with its
