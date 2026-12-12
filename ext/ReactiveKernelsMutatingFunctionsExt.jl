@@ -220,8 +220,11 @@ end
     # The cell kernel is prepared over exactly these operands.
     cell = gensym(:cell_kernel)
     F = fieldtype(fieldtype(C, :kernel), :f)
-    body = ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)),
-        Any[:(tables[$index]), cellargs...])
+    operands = Any[:(tables[$index]), cellargs...]
+    body = F <: ReactiveKernels._ColumnCell ?
+        ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)), operands,
+            :(length(tables) == 1)) :
+        ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)), operands)
     choose = quote
         shapes[$index] = _buffer_shapes(tables[$index].caches, zero(UInt))
         regroup = true

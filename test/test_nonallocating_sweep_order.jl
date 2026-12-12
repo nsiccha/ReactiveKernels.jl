@@ -248,7 +248,7 @@ end
     r = strict(k, a)
     ref = reference(k, a)
     owned = nested(last(r.external_values).data)
-    @test hascall(owned.kernel, :_fill_scan_columns!)
+    @test hascall(owned.kernel, :_cell_fill_scan_columns!)
     for (large, residual) in ((1e16, 1.0), (1e308, 1e308))
         w = hcat(zeros(3,2), [-large,residual,large])
         @test check(k, r, ref, (x,[ix],[w])) == [residual,-large,residual,large]
@@ -270,11 +270,11 @@ end
     r = strict(k, a)
     ref = reference(k, a)
     owned = nested(last(r.external_values).data)
-    @test hascall(owned.kernel, :_fill_scan_columns!)
-    @test hascall(owned.kernel, :_sum_shifted_columns!)
+    @test hascall(owned.kernel, :_cell_fill_scan_columns!)
+    @test hascall(owned.kernel, :_cell_sum_shifted_columns!)
     ordered = nested(last(ref.external_values).data)
-    @test !hascall(ordered.kernel, :_fill_scan_columns!)
-    @test !hascall(ordered.kernel, :_sum_shifted_columns!)
+    @test !hascall(ordered.kernel, :_cell_fill_scan_columns!)
+    @test !hascall(ordered.kernel, :_cell_sum_shifted_columns!)
     check(k, r, ref, a)
     check(k, r, ref, a)
     # Both the concatenation and gather are still available to the fallback.
@@ -331,8 +331,8 @@ end
         nested(slots)
     end
     small, ragged = bound_cell(a), bound_cell(b)
-    @test hascall(ragged.kernel, :_fill_scan_columns!)
-    @test hascall(ragged.kernel, :_sum_shifted_columns!)
+    @test hascall(ragged.kernel, :_cell_fill_scan_columns!)
+    @test hascall(ragged.kernel, :_cell_sum_shifted_columns!)
     @test typeof(small.kernel.f) === typeof(ragged.kernel.f)
     @test small.result !== ragged.result
 end
