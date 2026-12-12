@@ -1954,6 +1954,51 @@ function _single_partition(recipe, arm, fresh)
      key = nothing, plate_rewrites = nothing)
 end
 
+# A choice saved at binding cannot follow later definitions of a user
+# predicate. Check the actual callable bindings as well as Julia's effects.
+function _partition_native_test(ex, mod, names)
+    ex isa Symbol && return ex in names
+    ex isa Number && return _plate_guard_primitive(typeof(ex))
+    Meta.isexpr(ex, :call) || return false
+    callee = first(ex.args)
+    _kernel_constant_callable(mod, callee) || return false
+    f = _metadata_callable(callee, mod, names)
+    f isa Function && parentmodule(typeof(f)) in (Base, Core) || return false
+    all(arg -> _partition_native_test(arg, mod, names), ex.args[2:end])
+end
+
+# Numbers written in the cell stay in its graph, without bound input slots.
+# Read them here only for the predicate. They do not make arm work constant.
+function _partition_literal_inputs(inner, r, ports, bound)
+    args = Any[]
+    for id in ports
+        if haskey(bound, id)
+            push!(args, bound[id])
+        else
+            q = get(inner.producer, id, nothing)
+            q !== nothing && _partial_written_literal(q) || return nothing
+            # A declared assignment may convert its literal before use.
+            only(q.outputs).declaration === nothing || return nothing
+            push!(args, q.source)
+        end
+    end
+    # Prove native reads and a total, effect-free Bool before moving the
+    # predicate ahead of any live inputs or earlier statements in a cell.
+    all(x -> x isa Union{Vector,Number}, args) || return nothing
+    types = map(x -> _plate_guard_argument_type(typeof(x)), args)
+    all(_plate_guard_primitive, types) || return nothing
+    op = r.op
+    cond = op.f.condition
+    cond isa _KernelSource && isempty(_source_capture_names(cond)) || return nothing
+    parts = _kernel_branch_parts(r.source)
+    parts !== nothing && op.mod isa Module &&
+        _partition_native_test(first(parts), op.mod, _recipe_source_names(r)) || return nothing
+    proof = _plate_condition_effects(Tuple{typeof(cond),types...}, Base.get_world_counter())
+    proof !== nothing && proof.return_type === Bool && proof.nothrow &&
+        Core.Compiler.is_foldable(proof.effects) || return nothing
+    args
+end
+
 _partition_plate_recipe(g, recipe, known, op, pending, want, fresh, lane_lengths, rewrites) = nothing
 # Branch partitioning likewise consumes the operation metadata dynamically;
 # its residual operation still retains the precise generated kernel type.
@@ -2027,15 +2072,23 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     # The branch recipes whose condition reads bound data only, in cell order;
     # the first is partitioned.
     targets = Tuple{Recipe,Vector{ValueId}}[]
+    candidate = nothing
     for r in inner.recipes
         r.op isa _KernelSourceOp && getfield(r.op, :f) isa _KernelBranch || continue
         CI = (typeof(getfield(r.op, :f))::DataType).parameters[1]
         ports = [canon_id(inner.graph, r.inputs[i].id) for i in CI]
-        all(cid -> haskey(bound, cid), ports) || continue
-        push!(targets, (r, ports))
+        if all(cid -> haskey(bound, cid), ports)
+            push!(targets, (r, ports))
+        elseif !all_arms && n > 0 && candidate === nothing &&
+                any(cid -> get(bound, cid, nothing) isa AbstractArray, ports)
+            candidate = (r, ports)
+        end
     end
-    isempty(targets) && return nothing
-    branch_recipe, cond_ports = first(targets)
+    # Existing partitions take priority. In :all mode the program must
+    # stay independent of whether the current binding takes both arms.
+    literal = isempty(targets)
+    literal && candidate === nothing && return nothing
+    branch_recipe, cond_ports = literal ? candidate : first(targets)
     native = getfield(branch_recipe.op, :f)
     # Every arm becomes a plate, also one that no lane takes, and a domain of
     # no lanes splits into two such plates without evaluating its condition:
@@ -2046,7 +2099,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     #
     # With `branch_arms = :taken`, a domain of no lanes keeps a branch its lanes
     # would decide. Eligible shared conditions stay above the loop in either mode.
-    lane_condition = any(cid -> bound[cid] isa AbstractArray, cond_ports)
+    lane_condition = literal || any(cid -> bound[cid] isa AbstractArray, cond_ports)
     # A shared predicate needs no lane partition when its bound-only work
     # is already outside the arms. Keep that predicate as runtime data: the
     # shared-branch lowering chooses one loop before visiting any cells.
@@ -2066,7 +2119,17 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     all_arms && lane_condition &&
         count(t -> any(cid -> bound[cid] isa AbstractArray, last(t)), targets) > 1 &&
         return nothing
-    arms = if n == 0 && lane_condition
+    arms = if literal
+        args = _partition_literal_inputs(inner, branch_recipe, cond_ports, bound)
+        args === nothing && return nothing
+        pred = broadcast(native.condition, args...)
+        pred isa AbstractVector{Bool} && length(pred) == n || return nothing
+        # Splitting mixed lanes could change which live arm throws first.
+        # A uniform branch keeps the original lane order and needs no gather.
+        side = first(pred)
+        all(==(side), pred) || return nothing
+        [(side ? :then : :else, Base.OneTo(n))]
+    elseif n == 0 && lane_condition
         [(:then, Int[]), (:else, Int[])]
     else
         pred = try

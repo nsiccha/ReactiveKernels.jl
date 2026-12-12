@@ -21,6 +21,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.688
+
+- With the default `branch_arms = :taken`, `prepare` can now select a
+  single arm for a whole plate when a condition such as `y <= 2` reads a
+  bound vector and a number written in the cell. The test must be safe to
+  evaluate at binding, and every row must select the same arm. Each new
+  binding checks its own rows. A different outcome can require another
+  compiled program. Mixed and empty inputs keep their existing behavior,
+  as does `branch_arms = :all`.
+
 ## 0.1.687
 
 - C++ export now supports stable `sort(x)`, first-occurrence `unique(x)`

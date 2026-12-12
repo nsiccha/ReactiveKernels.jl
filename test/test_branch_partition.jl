@@ -258,6 +258,67 @@ end
         @test grad ≈ [yi > 0 ? log(s) : 1.0 for yi in y]
     end
 
+    @testset "a written cutoff in a bound lane condition" begin
+        cache = PreparationCache()
+        masks = ([1, 2], [2, 1, 0, 1], [4, 3], [4, 2, 1, 3], Int[])
+        kernels = [prepare!(cache, C.written_cutoff; have = (:x, :y), want = :total,
+                            bound = (; y = mask)) for mask in masks]
+        for (k, mask) in zip(kernels, masks)
+            data = [i <= 2 ? 2.0 : -3.0 for i in mask]
+            valid = [i <= 2 ? log(z) + 2 : -z for (z, i) in zip(data, mask)]
+            @test k(data) ≈ sum(valid; init = 0.0)
+            if !isempty(mask) && allequal(mask .<= 2)
+                @test !has_branch(plate_body(only(plates(k.plan))))
+            end
+        end
+        @test kernels[1].f === kernels[2].f
+        for (k, data, expected) in ((kernels[2], [1.0, 2.0, 4.0, 5.0], [1.0, 0.5, 0.25, 0.2]),
+                                   (kernels[4], [-3.0, 2.0, 4.0, -5.0], [-1.0, 0.5, 0.25, -1.0]))
+            ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), data; active = :x)
+            value, g = RK.ad_value_and_gradient!(ad, similar(data), data)
+            @test value ≈ k(data)
+            @test g ≈ expected
+        end
+        @test_throws DomainError kernels[2]([1.0, -2.0, 4.0, 5.0])
+        typed = prepare(C.typed_cutoff; bound = (; y = [1, 2]))
+        @test typed([1.0, 2.0]) == 3.0
+        shared = [prepare(C.shared_cutoff; bound = (; y = [1.0, 3.0, 5.0], chosen),
+                          branch_arms = :all) for chosen in (true, false)]
+        @test typeof(shared[1]) === typeof(shared[2])
+        @test [k([1.0, 2.0, 3.0]) for k in shared] == [15.0, 6.0]
+        all_arms = [prepare(C.written_cutoff; have = (:x, :y), want = :pointwise,
+                            bound = (; y = mask), branch_arms = :all) for mask in masks]
+        @test allequal(typeof.(all_arms))
+        for (k, mask) in zip(all_arms, masks)
+            data = [i <= 2 ? 2.0 : -3.0 for i in mask]
+            @test k(data) ≈ [i <= 2 ? log(z) + 2 : -z for (z, i) in zip(data, mask)]
+        end
+    end
+
+    @testset "bound lanes preserve observations and the first exception" begin
+        for mode in (:taken, :all)
+            C.cutoff_calls[] = 0
+            C.cutoff_flip[] = false
+            k = prepare(C.observed_cutoff; bound = (; y = [1, 2]), branch_arms = mode)
+            @test C.cutoff_calls[] == 0
+            @test k([1.0, 3.0]) == [1.0, 3.0]
+            C.cutoff_flip[] = true
+            @test k([1.0, 3.0]) == [-1.0, -3.0]
+            @test C.cutoff_calls[] == 4
+            # A later predicate or a later then-arm must not throw before
+            # the first row. The exceptional argument identifies that row.
+            for (spec, y) in ((C.throwing_cutoff, [1, -3]), (C.two_domains, [3, 1]))
+                checked = prepare(spec; bound = (; y), branch_arms = mode)
+                err = try
+                    checked([-1.0, -2.0])
+                catch e
+                    e
+                end
+                @test err isa DomainError && err.val == -1.0
+            end
+        end
+    end
+
     @testset "a bound-only cell condition partitions after caching" begin
         yv = [2.0, 0.5, 1.0, 3.0, 0.1]
         xv = [1.5, 2.5, 3.5, 0.5, 1.0]
