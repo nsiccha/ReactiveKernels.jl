@@ -103,6 +103,28 @@ end
     end
 end
 
+# Build and differentiate in the same world, with the data held constant.
+# Each group has its own length and an empty group takes the lazy fallback.
+function immediate_sums(groups, scale)
+    spec = ReactiveKernels._kernel_eval_definition(
+        ReactiveKernels._KernelConstructors(@__MODULE__),
+        :(group_sums(groups, scale::Float64) = begin
+            cells = plate(groups) do g
+                isempty(g) ? 0.0 : sum(scale * g[i] for i in eachindex(g))
+            end
+            return cells
+        end))
+    kernel = prepare(spec)
+    @test kernel(groups, scale) == scale .* sum.(groups)
+    @test only(only(Enzyme.autodiff(Enzyme.Reverse,
+        Enzyme.Const(t -> sum(kernel(groups, t))), Enzyme.Active,
+        Enzyme.Active(scale)))) == sum(sum.(groups))
+end
+
+@testset "generator sums in the builder's world" begin
+    immediate_sums([[2.0], Float64[], [-1.0, 3.0]], 0.5)
+end
+
 @testset "authored source preserves captures and lexical scopes" begin
     spec = Core.eval(@__MODULE__, quote
         let offset = 1.0

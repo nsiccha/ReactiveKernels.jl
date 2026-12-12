@@ -9167,8 +9167,7 @@ _jax_companion_module(_, f) = _kernel_endpoint_source_module(f)
 function _jax_source_call(ctx::_JaxContext,
         f::Union{_KernelSource,_KernelSplit,_KernelReduction}, args::Vector{_PyVal}, mod,
         source = _NO_KERNEL_SOURCE)
-    params, body, captures = _jax_op_body(f)
-    source isa _NoKernelSource || (body = _embedded_originals(body, source))
+    params, body, captures = _translation_op_body(f, source)
     length(params) == length(args) ||
         _jax_error("an embedded operation takes ", length(params), " arguments, not ",
                    length(args), _jax_where(ctx))
@@ -9190,6 +9189,9 @@ end
 function _jax_source_call(ctx::_JaxContext, b::_KernelBranch{CI,TI,EI},
                           args::Vector{_PyVal}, mod,
                           source = _NO_KERNEL_SOURCE) where {CI,TI,EI}
+    if _translate_whole_branch(b, source)
+        return _jax_source_call(ctx, b.call, args, mod, source)
+    end
     # The branch's recipe source embeds the objects of both arms.
     condition = _jax_source_call(ctx, b.condition, args[collect(Int, CI)], mod, source)
     v = _jax_conditional(ctx, condition,
@@ -9226,6 +9228,30 @@ function _jax_op_body(f::_KernelSource)
     params[2:end], body, captures
 end
 _jax_op_body(f::Union{_KernelSplit,_KernelReduction}) = _jax_op_body(f.call)
+
+# Both source emitters know how to lower a generator. Its native accumulator,
+# which can be unseeded until a filter accepts an element, is Julia-specific.
+# For such a call use the recipe's own expression, as before it had a companion.
+# A branch retains one source for the whole conditional. Match it with
+# the companion for that same expression so each arm stays lazy.
+_translate_whole_branch(b::_KernelBranch, source) =
+    _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
+
+function _translation_op_body(f, source)
+    params, body, captures = _jax_op_body(f)
+    source isa _NoKernelSource && return params, body, captures
+    if _has_generator(source) && _has_unseeded_sum(body)
+        spelled = Set{Symbol}()
+        _source_symbols!(spelled, source)
+        return [_spelled_parameter_name(p, spelled) for p in params], source, captures
+    end
+    params, _embedded_originals(body, source), captures
+end
+_has_unseeded_sum(ex) = ex isa Expr && ex.head !== :quote &&
+    (ex.head === :call && !isempty(ex.args) &&
+     ex.args[1] === GlobalRef(@__MODULE__, :_native_sum_value) ||
+     any(_has_unseeded_sum, ex.args))
+
 function _jax_unpack_captures(body, environment::Symbol, captures)
     inner = body
     while inner isa Expr && inner.head === :block &&

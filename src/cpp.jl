@@ -3072,8 +3072,7 @@ function _cpp_source_call(ctx, f::_KernelSource, args, source = _NO_KERNEL_SOURC
     getfield(f, :companion) === nothing && _cpp_error(ctx, "an embedded operation whose source ",
         "Julia owns (a comprehension, a generator, a local function or an exception scope) ",
         "has no generated body, and no recipe source reached it")
-    params, body, captures = _jax_op_body(f)
-    source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
+    params, body, captures = _translation_op_body(f, source)
     mod = _kernel_endpoint_source_module(f)
     body = _stable_spliced_body(body, params, captures, mod)
     _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(zip(params, args)),
@@ -3107,6 +3106,7 @@ end
 
 function _cpp_source_operation(ctx, op::_KernelSourceOp, args, source)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    f isa _KernelBranch && _translate_whole_branch(f, source) && (f = f.call)
     f isa _KernelSource || return _cpp_call(ctx, op.f, args)
     _cpp_source_call(ctx, f, args, source)
 end
@@ -3289,8 +3289,7 @@ end
 function _cpp_source_op_field_keys(ctx, op::_KernelSourceOp, source, j)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
     f isa _KernelSource && getfield(f, :companion) !== nothing || return nothing
-    names, body, captures = _jax_op_body(f)
-    source === _NO_KERNEL_SOURCE || (body = _embedded_originals(body, source))
+    names, body, captures = _translation_op_body(f, source)
     mod = _kernel_endpoint_source_module(f)
     _cpp_body_field_keys(ctx, _stable_spliced_body(body, names, captures, mod), names, mod, captures, j)
 end

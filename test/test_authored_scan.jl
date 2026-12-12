@@ -583,6 +583,119 @@ end
     @test generator(native(folds(GlobalRef(F, :_fold_steps))))
 end
 
+@testset "generator folds without init run natively as loops" begin
+    F = AuthoredScanFixtures
+    # What a call gives: its value and type, or the error it raises.
+    outcome(f, args...) = try
+        value = f(args...)
+        (value, typeof(value))
+    catch err
+        (typeof(err), sprint(showerror, err))
+    end
+    x = [1.5, -2.0, 0.25]
+    W = [sin(a + 2b) / (a + b) for a in 1:4, b in 1:4]
+    # Base's value and type, and Base's answer over no element: an error (a
+    # `MethodError` on Julia 1.10, an `ArgumentError` from 1.11) unless the
+    # generator is of its own variable, which sums to zero.
+    for (rewritten, base, arguments) in (
+            (F._fold_bare, F._fold_bare_base, ((x, 3), (x, 1), ([-0.0], 1), (x, 0))),
+            (F._fold_bare_filtered, F._fold_bare_filtered_base,
+             ((x, 3), ([-1.0, -2.0], 2), (x, 0))),
+            (F._fold_bare_identity, F._fold_bare_identity_base, ((4,), (0,))),
+            (F._fold_bare_identity_filtered, F._fold_bare_identity_filtered_base,
+             ((5, 2), (3, 9), (0, 0))),
+            (F._fold_bare_small, F._fold_bare_small_base, ((3,), (1,))),
+            (F._fold_bare_count, F._fold_bare_count_base, ((x,),)),
+            (F._fold_bare_nested, F._fold_bare_nested_base,
+             ((W, 0.3, 0.8), (zeros(0, 2), 0.3, 0.8), (zeros(2, 0), 0.3, 0.8))))
+        for args in arguments
+            @test outcome(rewritten, args...) === outcome(base, args...)
+        end
+    end
+    @test F._fold_bare(x, 3) === -0.5
+    @test first(outcome(F._fold_bare, x, 0)) <: Exception
+    @test F._fold_bare_identity(0) === 0
+    indices = F.CountingIndices(0)
+    @test F._fold_no_matches(indices) === 0
+    @test indices.starts == 1
+    # The nest infers its element type and allocates nothing.
+    @test only(Base.return_types(F._fold_bare_nested,
+        Tuple{Matrix{Float64},Float64,Float64})) == Float64
+    _authored_scan_allocated_function(F._fold_bare_nested, W, 0.3, 0.8)
+    @test _authored_scan_allocated_function(F._fold_bare_nested, W, 0.3, 0.8) == 0
+
+    # Kept as written: several `for` clauses, a term that assigns, a tuple,
+    # a range that is not Base's, another reducer.
+    @test F._fold_bare_product(2, 3) === 18
+    @test F._fold_bare_assigning([1.0, 2.0]) === 5.0
+    @test F._fold_bare_tuple((1, 2.5)) === 7.0
+    generator(ex) = ex isa Expr && (ex.head === :generator || any(generator, ex.args))
+    native(ex) = ReactiveKernels._kernel_native_body(ex, F, Set{Symbol}())
+    @test !generator(native(:(sum(x[i] for i in 1:n))))
+    @test !generator(native(:(sum(x[i] for i in 1:n if x[i] > 0))))
+    @test !generator(native(:(sum(i for i in 1:n))))
+    # A nested sum should have one loop per level. Duplicating the term
+    # for the first element would double the inner body at every level.
+    loops(ex) = ex isa Expr ? (ex.head === :for) + sum(loops, ex.args; init = 0) : 0
+    nested = native(:(sum(sum(x[i, j] for i in 1:n) for j in 1:m if j > k)))
+    @test !generator(nested)
+    @test loops(nested) == 2
+    @test generator(native(:(sum(i * j for i in 1:n, j in 1:m))))
+    @test generator(native(:(sum((y = x[i]; y * y) for i in eachindex(x)))))
+    @test generator(native(:(sum(2v for v in t))))
+    @test generator(native(:(sum(x[i] for i in $(GlobalRef(F, :_fold_steps))(1, n)))))
+    @test generator(native(:(maximum(x[i] for i in 1:n))))
+
+    # In a scan step and in a plate cell.
+    xs = collect(range(0.1, 1.4; length = 14))
+    w = [0.5, -0.25, 2.0]
+    expected = [x * sum(w[j] * sin(x * j) for j in eachindex(w)) for x in xs]
+    for spec in (F.authored_scan_bare_fold, F.authored_plate_bare_fold)
+        values = prepare(spec)
+        @test values(xs, w) == expected
+        _authored_scan_allocated(values, xs, w)
+        @test _authored_scan_allocated(values, xs, w) == _authored_scan_allocated(similar, xs)
+    end
+
+    # A recipe that holds such a fold is an ordinary source record, so a
+    # generated definition builds without defining a method: the world counter
+    # does not move.  With a generator left in the recipe (two `for` clauses)
+    # Julia has to lower a closure, and it does.
+    constructors = ReactiveKernels._KernelConstructors(F)
+    built(definition) = (counter = Base.get_world_counter();
+        spec = ReactiveKernels._kernel_eval_definition(constructors, definition);
+        (spec, Int(Base.get_world_counter() - counter)))
+    spec, defined = built(:(generated_fold(x::Vector{Float64}, n::Int) = begin
+        total = sum(x[i] * 2 for i in 1:n)
+        return total
+    end))
+    @test defined == 0
+    @test prepare(spec)(x, 3) === -0.5
+    spec, defined = built(:(generated_scan_fold(xs::Vector{Float64}, w::Vector{Float64}) = begin
+        ys::Vector{Float64} = scan(xs; init = 0.0) do carry, x
+            value = x * sum(w[j] * sin(x * j) for j in eachindex(w))
+            (carry + value, value)
+        end
+        return ys
+    end))
+    @test defined == 0
+    @test prepare(spec)(xs, w) == expected
+    spec, defined = built(:(generated_plate_fold(xs::Vector{Float64}, w::Vector{Float64}) = begin
+        ys::Vector{Float64} = plate(xs) do x
+            x * sum(w[j] * sin(x * j) for j in eachindex(w))
+        end
+        return ys
+    end))
+    @test defined == 0
+    @test prepare(spec)(xs, w) == expected
+    spec, defined = built(:(generated_product_fold(n::Int, m::Int) = begin
+        total = sum(i * j for i in 1:n, j in 1:m)
+        return total
+    end))
+    @test defined > 0
+    @test prepare(spec)(2, 3) === 18
+end
+
 @testset "history scan contract" begin
     escape = @kernel escape_history(xs::Vector{Float64}) = begin
         ys = scan(xs; init = 0.0, history = 0.0) do carry, x, earlier

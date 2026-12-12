@@ -223,9 +223,13 @@ function _cpp_generator_sum(ctx, generator, initial)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
     child = _cpp_subcontext(ctx)
     loops = Tuple{String,String,Vector{String},Symbol,Any}[]
+    condition = nothing
     for iterator in generator.args[2:end]
+        if Meta.isexpr(iterator, :filter, 2) && length(generator.args) == 2
+            condition, iterator = iterator.args
+        end
         iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
-            _cpp_error(ctx, "filtered or destructured generator is not translated yet")
+            _cpp_error(ctx, "a multi-clause filter or destructured generator is not translated yet")
         start = length(child.lines)
         sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
         setup = splice!(child.lines, (start + 1):length(child.lines))
@@ -244,34 +248,55 @@ function _cpp_generator_sum(ctx, generator, initial)
         proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
         push!(loops, (index, code, setup, iterator.args[1], proof))
     end
+    predicate = _cpp_subcontext(child)
+    test = condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition))
     body = _cpp_subcontext(child)
     value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
     T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
     name = _cpp_name!(ctx, :sum)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
     _cpp_line!(child, "$(_cpp_type(T)) $name = $init;")
+    # Without init the first accepted term is the seed, even when it is
+    # negative zero. Only a generator of its own variable has an empty sum.
+    seeded = initial === nothing ? _cpp_name!(ctx, :seeded) : nothing
+    seeded === nothing || _cpp_line!(child, "bool $seeded = false;")
     marks = Any[]
     heads = Int[]
     setups = [setup for (_, _, setup, _, _) in loops]
     # An inner iterator's sequence can read an outer element.
-    reads = (generator.args[1], (iterator.args[2] for iterator in generator.args[2:end])...)
+    reads = (generator.args[1], condition, (iterator.args[2] for iterator in generator.args[2:end])...)
     for (index, sequence, setup, symbol, proof) in loops
         append!(child.lines, setup)
         proof === nothing || append!(child.lines, proof.lines)
         push!(heads, length(child.lines))
         _cpp_line!(child, "for (" * _cpp_range_element("auto", index, symbol, reads...) * " : $sequence) {")
-        push!(marks, _cpp_loop_mark!(child, body.lines, value.code, setups...))
+        push!(marks, _cpp_loop_mark!(child, predicate.lines, something(test, ""), body.lines, value.code, setups...))
+    end
+    if test !== nothing
+        append!(child.lines, predicate.lines)
+        _cpp_line!(child, "if ($(_cpp_statement_condition(test))) {")
     end
     append!(child.lines, body.lines)
+    term = value.code
+    if seeded !== nothing
+        term = _cpp_name!(child, :term)
+        _cpp_line!(child, "const auto $term = $(value.code);")
+        _cpp_line!(child, "if (!$seeded) { $name = $term; $seeded = true; } else {")
+    end
     _cpp_line!(child, T <: Integer ?
-        "$name = rk_cpp::add<$(_cpp_type(T))>($name, $(value.code));" :
-        "$name += $(value.code);")
+        "$name = rk_cpp::add<$(_cpp_type(T))>($name, $term);" :
+        "$name += $term;")
+    seeded === nothing || _cpp_line!(child, "}")
+    test === nothing || _cpp_line!(child, "}")
     # Each level's mark follows its index, so the next level's setup is freed
     # with the iteration that allocated it.
     for (i, mark) in Iterators.reverse(enumerate(marks))
         mark === nothing || push!(child.lines, _cpp_loop_release(mark))
         _cpp_line!(child, "}")
         i == length(loops) && _cpp_bounds_version!(child, heads[i], loops[i][5], generator.args[1])
+    end
+    if seeded !== nothing && !(length(loops) == 1 && generator.args[1] === only(loops)[4])
+        _cpp_guard!(child, "!$seeded", 10, "std::runtime_error(\"$(_CPP_EMPTY_REDUCTION)\")")
     end
     _cpp_line!(child, "return $name;")
     _CppValue(_cpp_wrap(ctx, child.lines, T), T)

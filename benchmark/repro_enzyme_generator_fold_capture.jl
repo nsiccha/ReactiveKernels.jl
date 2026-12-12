@@ -12,9 +12,9 @@
 #   `recurrence` and `captures` fail on 1.10.12, 1.12.7 and 1.13.1.
 # - Enzyme dogfood 2690dbd8 / Enzyme_jll 0.0.301: all three pass on 1.10.12,
 #   1.12.7 and 1.13.1.
-# An `@rkppl` `@scan` step reading `sum(X[m, t, j] * alpha[j] for j in 1:P)` is
-# this shape. The same fold written with `init` runs natively as RK's explicit
-# loop, which has no generator closure.
+# An `@rkppl` `@scan` step reading `sum(X[m, t, j] * alpha[j] for j in 1:P)` used
+# to have this shape. RK now builds the single-clause sum as a loop without
+# evaluating a closure. This reproducer still tests Base's generator directly.
 module NativeGeneratorFoldRepro
 using Enzyme, Test
 
