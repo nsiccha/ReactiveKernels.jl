@@ -86,6 +86,20 @@ end
     total = sum(i for i in 1:n if i >= first)
 end
 
+@kernel guarded_sum(s::Float64, x::Vector{Float64}) = begin
+    result = s <= 0.0 ? 0.0 : sum(s * x[i] for i in eachindex(x))
+end
+
+@kernel sum_in_loop(s::Float64, x::Vector{Float64}) = begin
+    result = begin
+        total = 0.0
+        for k in 1:length(x)
+            total += guarded_sum(s * k, x)
+        end
+        total
+    end
+end
+
 @kernel broadcast_int_cmp(x::Vector{Float64}) = begin
     pos = x .> 0
     total = Float64(sum(pos)) + (1.0, 2.5, 4.0)[end] + (1.0, 2.5, 4.0)[begin]
@@ -106,6 +120,7 @@ end
         cpp_source(unseeded_sum; want = :total, name = :portable_unseeded_sum, runtime = :portable),
         cpp_source(filtered_sum; want = :total, name = :portable_filtered_sum, runtime = :portable),
         cpp_source(filtered_identity; want = :total, name = :portable_filtered_identity, runtime = :portable),
+        cpp_source(sum_in_loop; want = :result, name = :portable_sum_in_loop, runtime = :portable),
     ]
     @test all(s -> !occursin("throw ", s) && !occursin("std::vector", s), sources)
     @test all(s -> !occursin("__RK_CPP_ERROR_RETURN__", s), sources)
@@ -134,6 +149,7 @@ end
                 unseededptr = Libdl.dlsym(handle, :portable_unseeded_sum)
                 filteredptr = Libdl.dlsym(handle, :portable_filtered_sum)
                 identityptr = Libdl.dlsym(handle, :portable_filtered_identity)
+                nestedptr = Libdl.dlsym(handle, :portable_sum_in_loop)
                 output = Ref(-99.0)
                 for n in (0, 1, 7), theta in (-1.0, 0.0, 2.0)
                     @test ccall(aliasptr, Cint, (Int64, Cdouble, Ref{Cdouble}), n, theta, output) == 0
@@ -194,6 +210,11 @@ end
                     @test ccall(unseededptr, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}),
                         x, length(x), output) == 0
                     @test output[] === sum(x[i] for i in eachindex(x))
+                    for s in (-0.5, 0.75)
+                        @test ccall(nestedptr, Cint, (Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                            s, x, length(x), output) == 0
+                        @test output[] == max(0.0, s) * sum(eachindex(x)) * sum(x)
+                    end
                 end
                 # The invalid square root is never reached when its index is rejected.
                 x = [-1.0, -0.0, 4.0]

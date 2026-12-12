@@ -3106,6 +3106,7 @@ end
 
 function _cpp_source_operation(ctx, op::_KernelSourceOp, args, source)
     f = op.f isa Union{_KernelSplit,_KernelReduction} ? op.f.call : op.f
+    f isa _KernelBranch && _translate_whole_branch(f, source) && (f = f.call)
     f isa _KernelSource || return _cpp_call(ctx, op.f, args)
     _cpp_source_call(ctx, f, args, source)
 end

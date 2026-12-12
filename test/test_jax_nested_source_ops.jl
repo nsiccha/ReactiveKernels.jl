@@ -97,7 +97,7 @@ end
 # generator is part of its retained source, even though its Julia companion
 # now contains a loop with a private accumulator.
 @kernel jn_sum(s::Float64, x::Vector{Float64}) = begin
-    result = sum(s * x[i] for i in eachindex(x))
+    result = s <= 0.0 ? 0.0 : sum(s * x[i] for i in eachindex(x))
 end
 @kernel jn_looped_sum(s::Float64, x::Vector{Float64}) = begin
     result = begin
@@ -118,6 +118,9 @@ fd(f, x; h = 1e-6) = (f(x + h) - f(x - h)) / 2h
     for spec in (LAWS..., TWO_INPUTS...)
         src = string(jax_source(spec; want = :result))
         @test occursin("def kernel(", src)
+        if spec === jn_looped_sum
+            @test occursin("jnp.sum(", src)
+        end
     end
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON is needed for parity"

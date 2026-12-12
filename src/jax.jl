@@ -9025,6 +9025,9 @@ end
 function _jax_source_call(ctx::_JaxContext, b::_KernelBranch{CI,TI,EI},
                           args::Vector{_PyVal}, mod,
                           source = _NO_KERNEL_SOURCE) where {CI,TI,EI}
+    if _translate_whole_branch(b, source)
+        return _jax_source_call(ctx, b.call, args, mod, source)
+    end
     # The branch's recipe source embeds the objects of both arms.
     condition = _jax_source_call(ctx, b.condition, args[collect(Int, CI)], mod, source)
     v = _jax_conditional(ctx, condition,
@@ -9065,13 +9068,15 @@ _jax_op_body(f::Union{_KernelSplit,_KernelReduction}) = _jax_op_body(f.call)
 # Both source emitters know how to lower a generator. Its native accumulator,
 # which can be unseeded until a filter accepts an element, is Julia-specific.
 # For such a call use the recipe's own expression, as before it had a companion.
-# A branch supplies the whole conditional as source even to its individual
-# arms, so it is only a source of embedded objects there.
+# A branch retains one source for the whole conditional. Match it with
+# the companion for that same expression so each arm stays lazy.
+_translate_whole_branch(b::_KernelBranch, source) =
+    _has_generator(source) && b.call isa _KernelSource && b.call.companion !== nothing
+
 function _translation_op_body(f, source)
     params, body, captures = _jax_op_body(f)
     source isa _NoKernelSource && return params, body, captures
-    if _has_generator(source) && _kernel_branch_parts(source) === nothing &&
-       _has_unseeded_sum(body)
+    if _has_generator(source) && _has_unseeded_sum(body)
         spelled = Set{Symbol}()
         _source_symbols!(spelled, source)
         return [_spelled_parameter_name(p, spelled) for p in params], source, captures
