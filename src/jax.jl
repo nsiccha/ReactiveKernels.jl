@@ -12697,7 +12697,11 @@ struct JAXFunction
     name::String
     inputs::Vector{Pair{String,Any}}
     outputs::Vector{Pair{String,Any}}
+    # Only the emitted host preparation has raw data ports. Keep their symbols
+    # with the function when a caller extends the module with more functions.
+    data_symbols::Union{Nothing,Vector{Symbol}}
 end
+JAXFunction(name, inputs, outputs) = JAXFunction(name, inputs, outputs, nothing)
 
 """
     JAXSource
@@ -12706,8 +12710,8 @@ The Python module [`jax_source`](@ref) emits: `text` is the module source and
 `functions` the [`JAXFunction`](@ref)s it defines. `prepared` maps each value
 `prepare_data` returns, by its name in the program, to its key in that
 `dict` (a name that is no Python identifier, such as a submodel's
-`b_g.z`, has another key). `write(path, src)` saves the module and
-`print(src)` shows it.
+`b_g.z`, has another key). Use [`jax_data_inputs`](@ref) for the raw inputs
+to `prepare_data`. `write(path, src)` saves the module and `print(src)` shows it.
 """
 struct JAXSource
     text::String
@@ -12719,6 +12723,28 @@ Base.print(io::IO, src::JAXSource) = print(io, src.text)
 Base.show(io::IO, ::MIME"text/plain", src::JAXSource) = print(io, src.text)
 Base.write(io::IO, src::JAXSource) = write(io, src.text)
 Base.write(path::AbstractString, src::JAXSource) = write(path, src.text)
+
+"""
+    jax_data_inputs(src::JAXSource) -> Vector{Pair{String,Symbol}}
+
+Return each Python keyword of `prepare_data(**raw)` paired with its original
+Julia symbol, in the order of the preparation function's `inputs`. The vector
+is empty if [`jax_source`](@ref) emitted no preparation or it takes no inputs.
+
+For a Julia binding `data` indexed by symbol, build the Python arguments with
+`Dict(key => data[name] for (key, name) in jax_data_inputs(src))`. This keeps
+distinct inputs such as `Symbol("r.g")` and `:r_g` separate even when their
+Python spellings would collide. Definitions listed in `UNTRANSLATED` are raw
+inputs too. Values computed by the host appear in `src.prepared` when returned.
+"""
+function jax_data_inputs(src::JAXSource)
+    for f in src.functions
+        symbols = f.data_symbols
+        symbols === nothing && continue
+        return [first(f.inputs[i]) => symbols[i] for i in eachindex(f.inputs, symbols)]
+    end
+    Pair{String,Symbol}[]
+end
 
 # The host-side helper that turns a ragged input (one array per group) into
 # the padded array and lengths vector the functions take.
@@ -13725,12 +13751,6 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
         untranslated)
     push!(bodies, join(lines, "\n"))
     prepare_lines, prepare_body = lines, length(bodies)
-    # The inputs by the names `prepare_data` takes them (a name that is no
-    # Python identifier, such as a submodel's `v.mask`, is spelled `v_mask`).
-    push!(functions, JAXFunction("prepare_data",
-        [n => T for (n, T) in zip(param_names, raw_types)],
-        [n => T for (n, T) in zip(prepared_names, prepared_types)]))
-    prepare_function = length(functions)
     all_types = Any[[have_types[v.name] for v in split.remaining]; prepared_types]
     all_names = [remaining_names; prepared_names]
     for (_, (rp, _)) in split.residuals
@@ -13756,7 +13776,7 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
     # read (`_jax_trip_bound`): `prepare_data` computes and returns them too.
     # A plate can return several fields, only some of which a caller flattens.
     # Prepare a broadcast size only when an emitted function actually reads it.
-    used_inputs = Set(name for f in functions[prepare_function+1:end] for (name, _) in f.inputs)
+    used_inputs = Set(name for f in functions for (name, _) in f.inputs)
     all_bounds = _jax_prepared_bounds(mod)
     # A compact map's schedule can use row layouts that only the host reads.
     dependencies = Dict(name => keys for (name, _, keys) in all_bounds)
@@ -13772,13 +13792,16 @@ function _jax_prepared_functions!(mod::_JaxModule, bodies, functions, plans, typ
                          b[1] in used_inputs, all_bounds)
     if !isempty(bounds)
         bodies[prepare_body] = join(_jax_prepare_bounds_lines(mod, prepare_lines, bounds), "\n")
-        f = functions[prepare_function]
         types = Any[_jax_prepared_aux_type(kind) for (_, kind, _) in bounds]
-        functions[prepare_function] = JAXFunction(f.name, f.inputs,
-            [f.outputs; [b[1] => T for (b, T) in zip(bounds, types)]])
         append!(prepared_names, (name for (name, _, _) in bounds))
         prepared_types = Any[prepared_types; types]
     end
+    # Record the complete boundary once the functions have requested their
+    # bounds. The raw keys and symbols follow the same final parameter order.
+    pushfirst!(functions, JAXFunction("prepare_data",
+        [n => T for (n, T) in zip(param_names, raw_types)],
+        [n => T for (n, T) in zip(prepared_names, prepared_types)],
+        Symbol[v.name for v in params]))
     bodies[prepare_body] = _jax_packed_return(mod, bodies[prepare_body],
                                               _jax_prepared_scalars(prepared_names, prepared_types))
     meta = (INPUTS = Tuple(first(io) for io in functions[2].inputs),

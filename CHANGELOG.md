@@ -21,6 +21,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.691
+
+- `jax_data_inputs(src)` pairs each raw `prepare_data` keyword with its
+  original Julia symbol in input order. Callers can bind scoped and generated
+  names even when several inputs would have the same Python spelling.
+
 ## 0.1.690
 
 - Differentiating a `prepare_nonallocating` kernel preserves the original
