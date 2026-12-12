@@ -205,6 +205,49 @@ js_bad_layout(a) = hvcat((2, 1), a, a, a)
     return m
 end
 
+# Unlike the layout above, both branches infer Union{} even on Julia 1.10.
+function js_reject(x)
+    x < 0 && throw(ArgumentError("negative"))
+    error("nonnegative")
+end
+@kernel js_rejected_value(xs) = begin
+    x = first(xs)
+    y::Float64 = js_reject(x)
+    # Neither the conversion nor this unsupported call is reached.
+    z = fma(y, x, x)
+    return z
+end
+@kernel js_error_statement(n) = begin
+    y = error(n)
+    return y
+end
+@kernel js_rejected_cells(xs, ys) = begin
+    cells = plate(xs) do x
+        y::Float64 = js_reject(x)
+        y
+    end
+    steps = scan(ys; init = 0.0, include_init = true) do carry, x
+        y = js_reject(x)
+        (y, y)
+    end
+    return (cells, steps)
+end
+@kernel js_empty_results(xs) = begin
+    cells = plate(xs) do x
+        y = js_reject(x)
+        y
+    end
+    steps = scan(xs; init = 0) do carry, x
+        y = js_reject(x)
+        (y, y)
+    end
+    values = scan(xs; init = 0) do carry, x
+        y = js_reject(x)
+        (y, x)
+    end
+    return (cells, steps, values)
+end
+
 # Matrices written element by element, by column and by row.
 function js_fill_grid(n, m, x)
     out = Matrix{Float64}(undef, n, m)
@@ -326,6 +369,13 @@ const CASES = [
      [(0.3, 1.5, -2.0, 4, 2, -3, true, 0.5), (-1.0, 0.0, -0.0, -7, 0, 1, false, -0.25),
       (0.0, NaN, Inf, 0, 5, 5, true, 1.0), (2.0, 1.0, 2.0, 1, 1, 1, false, 1.5)]),  # sqrt(1 - v^2): DomainError
     (:js_matrix_bad_layout, js_matrix_bad_layout, (:a,), (:m,), (; a = Float64), [(1.0,)]),
+    (:js_rejected_value, js_rejected_value, (:xs,), (:z,), (; xs = V),
+     [(Float64[],), ([-1.0],), (ones(31),)]),
+    (:js_error_statement, js_error_statement, (:n,), (:y,), (; n = Int), [(3,)]),
+    (:js_rejected_cells, js_rejected_cells, (:xs, :ys), (:cells, :steps), (; xs = V, ys = V),
+     [(Float64[], Float64[]), ([-1.0], Float64[]), (Float64[], ones(31))]),
+    (:js_empty_results, js_empty_results, (:xs,), (:cells, :steps, :values), (; xs = Vector{Int}),
+     [(Int[],), ([-1],)]),
     (:js_matrix_writes, js_matrix_writes, (:n, :m, :x, :v, :A), (:grid, :columns, :ints, :flags, :d),
      (; n = Int, m = Int, x = Float64, v = V, A = M),
      [(2, 3, 0.5, [1.0, -2.0, 3.0], [1.0 2.0 3.0; 4.0 5.0 6.0]), (0, 2, 1.0, [4.0], zeros(0, 3)),
