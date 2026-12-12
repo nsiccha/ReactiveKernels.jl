@@ -3068,7 +3068,7 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
     # A plate can hoist this arm as a graph of independent recipes. Apply
     # the cell rules before graph construction loses assignment order.
     if !bind_arguments && Meta.isexpr(arm, :block)
-        _kernel_check_cell_statements(arm, names, "a plate cell branch", scope)
+        _kernel_check_cell_statements(arm, names, "a plate cell branch")
     end
     ports = _kernel_free_ports(arm, names)
     statements = arm isa Expr && arm.head === :block ? deepcopy(arm.args) : Any[deepcopy(arm)]
@@ -5676,7 +5676,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
     end
     authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
-    authored_order && _kernel_check_cell_bodies(block, mod, authored_names)
+    if authored_order
+        _kernel_check_cell_bodies(block, mod, Set{Symbol}(first(f) for f in signature_inputs))
+    end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
     # for bodies with no `@node` (or only foreign `@node`).

@@ -69,7 +69,24 @@ end
 function _kernel_check_cell_bodies(ex, mod, outer)
     ex isa Expr || return nothing
     ex.head in (:quote, :inert) && return nothing
-    if Meta.isexpr(ex, :do, 2)
+    if ex.head === :block
+        # A cell can overwrite an input or a value supplied above it. A
+        # same-named result introduced later supplies no value to this cell.
+        visible = copy(outer)
+        for statement in ex.args
+            _kernel_is_line(statement) && continue
+            _kernel_check_cell_bodies(statement, mod, visible)
+            if Meta.isexpr(statement, :macrocall) && first(statement.args) === Symbol("@recipe")
+                statement = first(_kernel_recipe(statement))
+            end
+            if Meta.isexpr(statement, :(=), 2)
+                _kernel_assignment_names!(visible, statement.args[1])
+            elseif statement isa Symbol || Meta.isexpr(statement, :(::), 2)
+                _kernel_assignment_names!(visible, statement)
+            end
+        end
+        return nothing
+    elseif Meta.isexpr(ex, :do, 2)
         _kernel_check_cell_lambda(ex.args[2], ex.args[1], mod, outer)
     elseif ex.head === :call && length(ex.args) >= 2
         # A semicolon puts the keyword block before the first positional.
@@ -90,7 +107,7 @@ function _kernel_check_cell_bodies(ex, mod, outer)
     elseif Meta.isexpr(ex, :->, 2)
         # A nested cell can capture the enclosing lambda's arguments and
         # its locals as well as ports from the enclosing kernel.
-        inner = union(outer, _kernel_plate_cell_locals(ex.args[2]))
+        inner = copy(outer)
         _kernel_collect_binders!(inner, ex.args[1])
         return _kernel_check_cell_bodies(ex.args[2], mod, inner)
     end

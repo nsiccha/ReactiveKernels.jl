@@ -517,9 +517,9 @@ _kernel_assignment_targets(assignment) = Symbol[first(_kernel_port_decl(item)) f
 function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_names, mod)
     statements, _ = _kernel_endpoint_body_parts(m.body, m.name)
     formal_names = Set{Symbol}(first(f) for f in formals)
-    local_names = Set{Symbol}(_kernel_endpoint_assignment_names(statements))
-    _kernel_check_cell_bodies(m.body, mod, union(formal_names, owner_names, local_names))
-    setdiff!(local_names, owner_names)
+    _kernel_check_cell_bodies(m.body, mod, union(formal_names, owner_names))
+    local_names = setdiff(Set{Symbol}(_kernel_endpoint_assignment_names(statements)),
+                          Set{Symbol}(owner_names))
     assignments = Any[first(_kernel_recipe(raw)) for raw in statements]
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)

@@ -276,7 +276,29 @@ end
     return cells, steps
 end
 
+# A later outer result supplies nothing to this cell. A closure inside the
+# cell must still see the local value (test_plate_closures, test_plate_entry_split).
+@kernel later_result(v::Vector{Float64}) = begin
+    cells = bycell(v) do vi
+        rate = 2vi
+        sum(map(x -> x * rate, (1.0, 2.0)))
+    end
+    rate = sum(cells)
+    return cells, rate
+end
+
 @testset "owner inputs and captured ports may be read without rebinding" begin
+    @test prepare(later_result)([0.5, 1.5]) == ([3.0, 9.0], 12.0)
+    @test refused(quote
+        @kernel f(v::Vector{Float64}) = begin
+            rate = sum(v)
+            cells = plate(v) do vi
+                rate = 2vi
+                rate
+            end
+            return cells, rate
+        end
+    end, "`rate`", "own name")
     @test refused(quote
         @kernel f(v::Vector{Float64}, x::Float64) = begin
             y = plate(v) do vi
