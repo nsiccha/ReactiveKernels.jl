@@ -693,16 +693,13 @@ end
     end
     @test wbc(0.0, 2.0, 1.2) == 0.0
     @test wbc(-1.0, 2.0, 1.2) == 0.0
-    # Impossible events are -Inf, never NaN (lazy support guard). A
-    # negative theta throws DomainError from the eager `log_theta`
-    # derivation instead (the Poisson `log_rate` precedent — in-plan
-    # theta = exp(lp) > 0 always).
+    # Impossible events and invalid parameters reject with -Inf.
     @test wb(0.0, 2.0, 1.2) == -Inf
     @test wb(-1.0, 2.0, 1.2) == -Inf
     @test wb(1.5, 0.0, 1.2) == -Inf
     @test wb(1.5, -1.0, 1.2) == -Inf
     @test wb(1.5, 2.0, 0.0) == -Inf
-    @test_throws DomainError wb(1.5, 2.0, -1.0)
+    @test wb(1.5, 2.0, -1.0) == -Inf
     for v in (wb(0.0, 2.0, 1.2), wb(-1.0, 2.0, 1.2), wb(1.5, 0.0, 1.2),
             wb(1.5, -1.0, 1.2), wb(1.5, 2.0, 0.0))
         @test !isnan(v)

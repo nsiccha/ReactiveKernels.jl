@@ -132,6 +132,60 @@ end
     end
 end
 
+function check_rejection(density, params, i)
+    # Nonintegers expose finite wrong answers that poles of loggamma hide.
+    for bad in (-Inf, -2.5, -1.5, -0.5, -0.0, 0.0, NaN), x in (-1.0, 0.0, 1.0, Inf, NaN)
+        args = (Base.setindex(params, bad, i)..., x)
+        @test density(args...) == -Inf
+        derivatives = Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+            Enzyme.Active.(args)...)[1]
+        @test all(iszero, derivatives)
+    end
+end
+
+@testset "invalid positive parameters reject with zero gradient" begin
+    for (object, constructor, haves, params) in cases
+        density = prepare(object.logpdf; have=(haves..., :x), want=:logpdf)
+        for i in eachindex(haves)
+            haves[i] === :location && continue
+            @testset "$constructor $(haves[i])" begin
+                check_rejection(density, params, i)
+            end
+        end
+    end
+    standard = prepare(S.standard_student_t.logpdf; have=(:nu, :z), want=:logpdf)
+    check_rejection(standard, (2.7,), 1)
+end
+
+@testset "a negative log parameter still represents a positive value" begin
+    for (object, constructor, haves, params) in cases
+        indices = findall(p -> p in (:scale, :mu, :theta, :k), haves)
+        @testset "$constructor log_$(haves[i])" for i in indices
+            linked = Base.setindex(haves, Symbol(:log_, haves[i]), i)
+            density = prepare(object.logpdf; have=(linked..., :x), want=:logpdf)
+            values = Base.setindex(params, -1.5, i)
+            args = (values..., 1.0)
+            oracle(a...) = D.logpdf(constructor(Base.setindex(a[1:end-1], exp(a[i]), i)...), a[end])
+            @test density(args...) ≈ oracle(args...)
+            derivatives = Enzyme.autodiff(Enzyme.Reverse, density, Enzyme.Active,
+                Enzyme.Active.(args)...)[1]
+            for j in eachindex(args)
+                @test derivatives[j] ≈ difference(oracle, args, j) rtol=3e-5 atol=2e-7
+            end
+            for j in eachindex(haves)
+                (j == i || haves[j] === :location) && continue
+                check_rejection(density, values, j)
+            end
+        end
+    end
+    # A finite log scale can exponentiate to zero. At shape 2 and x = 1
+    # the inverse gamma log density is 2log_scale - exp(log_scale).
+    inverse = prepare(S.inverse_gamma.logpdf; have=(:shape, :log_scale, :x), want=:logpdf)
+    @test inverse(2.0, -800.0, 1.0) == -1600.0
+    @test Enzyme.autodiff(Enzyme.Reverse, inverse, Enzyme.Active,
+        Enzyme.Active(2.0), Enzyme.Active(-800.0), Enzyme.Active(1.0))[1][2] == 2.0
+end
+
 @testset "log tails beyond probability range" begin
     for endpoint in (:logpdf,:logcdf,:logccdf)
         f = prepare(getproperty(S.standard_student_t,endpoint);have=(:nu,:z),want=endpoint)

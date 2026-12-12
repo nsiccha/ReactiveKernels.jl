@@ -401,17 +401,19 @@ end
 # Standardized Student-t with `nu` degrees of freedom (df=1 is standard Cauchy).
 # `cdf`/`quantile` use the regularized incomplete beta with x = nu/(nu+z^2):
 # for z<=0, F(z) = I_x(nu/2, 1/2)/2; symmetry gives the upper tail and the
-# inverse. Only positive df is a valid parameter, so there is no domain guard.
+# inverse. The density rejects invalid degrees of freedom before logbeta or
+# the logarithm in the kernel. The tails retain their own normalization.
 # The probability endpoints exponentiate owned log tails, retaining extreme
 # tail information and ordinary differentiation through the same graph.
 @kernel standard_student_t(nu::Float64) = begin
-    log_beta::Float64 = nu == Inf ? 0.0 : logbeta(nu / 2, 0.5)
-    log_normalizer::Float64 = nu == Inf ? -0.5log(2pi) : -0.5log(nu) - log_beta
+    log_normalizer::Float64 = nu > 0 ?
+        (nu == Inf ? -0.5log(2pi) : -0.5log(nu) - logbeta(nu / 2, 0.5)) : -Inf
     # The kernel as a factor that reads only `nu`, times `_student_log1p`: a
     # summed plate whose cells share `nu` takes the factor out of its sum.
-    logpdf(z::Float64)::Float64 =
-        log_normalizer +
-        ifelse(nu == Inf, -0.5, -(nu + 1) / 2) * _student_log1p(nu, z)
+    logpdf(z::Float64)::Float64 = nu > 0 ?
+        log_normalizer + ifelse(nu == Inf, -0.5, -(nu + 1) / 2) * _student_log1p(nu, z) :
+        -Inf
+    log_beta::Float64 = nu == Inf ? 0.0 : logbeta(nu / 2, 0.5)
     cdf(z::Float64)::Float64 = exp(logcdf(z))
     ccdf(z::Float64)::Float64 = exp(logccdf(z))
     logcdf(z::Float64)::Float64 = _student_log_tail(nu, z, log_beta, false)
@@ -498,7 +500,7 @@ end
 # `standard_student_t(nu).<endpoint>` (a df=1 special case is Cauchy). The
 # `scale`/`log_scale` dual HAVE route matches the `location_scale` families.
 @kernel student_t(nu::Float64, location::Float64, scale::Float64) = begin
-    log_scale::Float64 = log(scale)
+    log_scale::Float64 = scale > 0 ? log(scale) : -Inf
     @recipe scale::Float64 = _exp_link(log_scale)
 
     standardized(x::Float64)::Float64 = begin
@@ -509,14 +511,19 @@ end
     inv(standardized, z::Float64)::Float64 = location + scale * z
 
     logpdf(x::Float64)::Float64 = begin
-        z::Float64 = standardized(x)
-        log_density::Float64 = standard_student_t(nu).logpdf(z) - log_scale
+        # Guard the division and keep the shared scale adjustment separate.
+        # It must have zero slope when the standard density rejects nu.
+        base::Float64 = scale > 0 ? standard_student_t(nu).logpdf((x - location) / scale) : -Inf
+        adjustment::Float64 = (nu > 0) & (scale > 0) ? log_scale : 0.0
+        log_density::Float64 = base - adjustment
         representable::Bool = _representable_link(log_scale)
         reciprocal::Float64 = _reciprocal_link(log_scale, representable)
         product::Float64 = (x - location) * reciprocal
         linked::Float64 = standard_student_t(nu).logpdf(product)
-        @recipe log_density::Float64 = representable ? linked - log_scale :
-            standard_student_t(nu).logpdf(_standardized_logscale(x - location, log_scale)) - log_scale
+        @recipe log_density::Float64 = nu > 0 && log_scale > -Inf ?
+            (representable ? linked :
+                standard_student_t(nu).logpdf(_standardized_logscale(x - location, log_scale))) - log_scale :
+            -Inf
         log_density
     end
     # An infinite x is the same infinite z for every location and scale; the
@@ -1593,7 +1600,7 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: _LOG_MAX_FLO
 using LogExpFunctions: log1mexp
 
 @kernel weibull(k::Float64, theta::Float64) = begin
-    log_theta::Float64 = log(theta)
+    log_theta::Float64 = theta > 0 ? log(theta) : -Inf
     @recipe theta::Float64 = exp(log_theta)
     inv_theta::Float64 = 1 / theta
     log_k::Float64 = k > 0 ? log(k) : -Inf
@@ -1602,13 +1609,13 @@ using LogExpFunctions: log1mexp
     logpdf(x::Float64)::Float64 = begin
         density_k::Float64 = k > 0 ? k : 0.0
         @recipe density_k::Float64 = exp(min(log_k, _LOG_MAX_FLOAT))
-        valid::Bool = (x >= 0) & (log_k > -Inf) & (log_theta > -Inf)
+        valid::Bool = (log_k > -Inf) & (log_theta > -Inf)
         log_x::Float64 = x > 0 && isfinite(x) ? log(x) : 0.0
-        valid ?
+        valid && x >= 0 ?
             (x == Inf ? -Inf : (x == 0 ?
                 (log_k == 0 ? -log_theta : (log_k < 0 ? Inf : -Inf)) :
                 _weibull_positive_density(log_k, density_k, log_x, log_theta))) :
-            (isnan(x) ? NaN : -Inf)
+            (valid && isnan(x) ? NaN : -Inf)
     end
     # At x = Inf, (x / theta)^k has an infinite slope in k; the lazy arm keeps
     # it from meeting exp's zero slope (0 * Inf = NaN).
@@ -1729,18 +1736,17 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _g
 using SpecialFunctions: gamma_inc, gamma_inc_inv
 
 @kernel inverse_gamma(shape::Float64, scale::Float64) = begin
-    log_scale::Float64 = log(scale)
+    log_scale::Float64 = scale > 0 ? log(scale) : -Inf
+    @recipe scale::Float64 = exp(log_scale)
     # Guarded as gamma's normalizer is: loggamma of a negative shape throws
     # or is finite, and the density below rejects such a shape before it.
     log_gamma_shape::Float64 = shape > 0 ? loggamma(shape) : Inf
 
-    # Outside shape > 0 (NaN included) the density is -Inf with a zero
-    # slope, as gamma's is.
+    # A finite supplied log scale still denotes a positive scale when its
+    # exponential underflows.
     logpdf(x::Float64)::Float64 =
-        shape > 0 ? (x > 0 ?
-            (shape * log_scale - log_gamma_shape -
-             (shape + 1) * log(x) - scale / x) :
-            -Inf) : -Inf
+        shape > 0 && log_scale > -Inf && x > 0 ?
+            shape * log_scale - log_gamma_shape - (shape + 1) * log(x) - scale / x : -Inf
     cdf(x::Float64)::Float64 = exp(logcdf(x))
     ccdf(x::Float64)::Float64 = exp(logccdf(x))
     logcdf(x::Float64)::Float64 =
