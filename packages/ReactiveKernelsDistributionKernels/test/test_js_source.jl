@@ -104,6 +104,14 @@ end
 end
 
 @testset "js_source of the distribution laws" begin
+    @testset "repeated normal log-CCDF emission" begin
+        # Inferring the scalar rule again generates fresh Julia locals for
+        # the same tail calculation. They must not change the module bytes.
+        emit() = ReactiveKernels.js_source(NORMAL[:logccdf]; have = (:x, :m, :s),
+            want = :p, types = (; x = Float64, m = Float64, s = Float64), name = :law)
+        source = emit()
+        @test emit() == source
+    end
     if !NODE
         @test_skip "no node on the PATH"
     else

@@ -10,6 +10,23 @@ using Test
 const NODE = ReactiveKernels._js_default_node() !== nothing
 const V = Vector{Float64}
 
+# Two generated locals share their argument's name, and a third shares
+# the name of the helper it calls. All three are live in the result.
+twice(x) = 2.0 * x
+@generated function generated_locals(x)
+    a, b, c = gensym(:x), gensym(:x), gensym(:twice)
+    quote
+        $a = x + 1.0
+        $b = x - 1.0
+        $c = twice(x)
+        return $a * $b + $c
+    end
+end
+@kernel js_generated_locals(x::Float64) = begin
+    y = generated_locals(x)
+    return y
+end
+
 @kernel js_log_exp(x::Float64, shift::Float64) = begin
     y = log(exp(x + shift))
     return y
@@ -127,6 +144,13 @@ function check_against(native, source, entry, cases)
 end
 
 @testset "js_source of prepared kernels" begin
+    @testset "generated helper locals keep distinct bindings on repeated emission" begin
+        kernel = prepare(js_generated_locals)
+        source = ReactiveKernels.js_source(kernel; types = (Float64,))
+        @test ReactiveKernels.js_source(kernel; types = (Float64,)) == source
+        NODE && check_against(kernel, source, :kernel, [(-3.0,), (0.0,), (1.5,)])
+    end
+
     @testset "export uses the rewrite setting of each prepared kernel" begin
         for (k, simplify) in ((LITERAL, false), (STABLE, true))
             @test k(800.0, 1.0) == (simplify ? 801.0 : Inf)
