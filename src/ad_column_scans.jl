@@ -46,6 +46,14 @@ end
     dest
 end
 
+# Inside a plate the reverse pass also crosses the outer cell loop. Keep
+# the two column loops as separate calls there. Marking the whole call
+# expression noinline also prevents inlining its cache reads.
+@noinline _cell_sum_shifted_columns!(dest, x, pad, I) =
+    _sum_shifted_columns!(dest, x, pad, I)
+@noinline _cell_fill_scan_columns!(dest, states, x) =
+    _fill_scan_columns!(dest, states, x)
+
 # Count all references, including aliases and shape queries. The temporaries
 # removed on the guarded path must have no other users.
 function _column_mentions!(counts, node)
@@ -57,7 +65,7 @@ function _column_mentions!(counts, node)
     counts
 end
 
-function _ad_ordered_columns!(stmts, primal, ops, inactive)
+function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
     counts = _column_mentions!(Dict{Symbol,Int}(), Expr(:block, stmts...))
     if length(primal) == length(stmts)
         block = Expr(:block, stmts...)
@@ -68,7 +76,7 @@ function _ad_ordered_columns!(stmts, primal, ops, inactive)
         for (k, st) in pairs(primal)
             Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[2], :call, 3) &&
                 first(st.args[2].args) == GlobalRef(@__MODULE__, :_SweepScan) || continue
-            _column_chain!(stmts, primal, k, ops, counts, inactive, definitions)
+            _column_chain!(stmts, primal, k, ops, counts, inactive, definitions, cell)
         end
     end
     for k in 3:length(stmts)
@@ -90,7 +98,8 @@ function _ad_ordered_columns!(stmts, primal, ops, inactive)
         dest = Expr(:ref, reduce.args[2])
         args = (dest, x, pad, I)
         guard = Expr(:call, GlobalRef(@__MODULE__, :_shifted_columns), args...)
-        fast = Expr(:call, GlobalRef(@__MODULE__, :_sum_shifted_columns!), args...)
+        sum_op = cell === nothing ? :_sum_shifted_columns! : :_cell_sum_shifted_columns!
+        fast = Expr(:call, GlobalRef(@__MODULE__, sum_op), args...)
         stmts[k] = Expr(:(=), c.args[1], Expr(:if, guard, fast, Expr(:block, a, b, reduce)))
         stmts[k-2] = stmts[k-1] = nothing
     end
@@ -135,7 +144,7 @@ end
 # Each later scan must read the one before it. Other active sources in
 # later links can be independent scalar loads, never a second read of
 # shared array storage. More general programs keep the ordered steps.
-function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions)
+function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions, cell)
     states, prep, guards = Any[], Any[], Any[]
     names = Dict{Symbol,Symbol}()
     current = nothing
@@ -146,12 +155,18 @@ function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions
         name, rhs = a.args
         lazy = b.args[2]
         j = _nonalloc_step_index(rhs, length(ops))
-        sink = Meta.isexpr(rhs, :call, 3) &&
-            first(rhs.args) == GlobalRef(@__MODULE__, :_ad_na_materialize_loop!) &&
+        # Standalone AD rewrites materialization to its read-only loop.
+        # Nested cells keep the original destination step to seed and resize
+        # their tables when the column path cannot reuse them.
+        materialize = (Meta.isexpr(rhs, :call, 3) &&
+            first(rhs.args) == GlobalRef(@__MODULE__, :_ad_na_materialize_loop!)) ||
+            (cell !== nothing && j !== nothing && ops[j] isa _MaterializeStep &&
+             length(rhs.args) == 4)
+        sink = materialize &&
             something(_nonalloc_step_index(lazy, typemax(Int)), 0) > length(ops) &&
-            lazy.args[4] == rhs.args[3]
+            lazy.args[4] == last(rhs.args)
         if sink
-            lazy = rhs.args[3]
+            lazy = last(rhs.args)
             _sweep_broadcasted(lazy) || return
         elseif rhs isa Symbol && rhs === lazy && rhs === current
             names[name] = names[rhs]
@@ -189,11 +204,15 @@ function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions
                 n in inactive && continue
                 n === _CONSTANTS_ARG && continue
                 # A scalar loaded before the scans receives its own adjoint.
-                # In particular, two uses of a scalar input have no defining
-                # assignment and cannot share this path.
+                # A plate can hoist the load into the enclosing program, so
+                # only the single use remains in the cell.
                 load = get(definitions, n, nothing)
-                Meta.isexpr(load, :call) && _nonalloc_callee(first(load.args), ops) === getindex &&
-                    get(counts,n,0) == 2 && uses[n] == 1 || return
+                single_input = cell !== nothing && n in cell.ports &&
+                    get(counts, n, 0) == 1
+                single_load = Meta.isexpr(load, :call) &&
+                    _nonalloc_callee(first(load.args), ops) === getindex &&
+                    get(counts, n, 0) == 2 && uses[n] == 1
+                single_input || single_load || return
                 push!(guards, :($n isa Number))
             end
         end
@@ -203,8 +222,24 @@ function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions
             local_counts = _column_mentions!(Dict{Symbol,Int}(), block)
             all(n -> counts[n] == local_counts[n], keys(names)) || return
             dest = Expr(:ref, rhs.args[2])
-            call = Expr(:call, GlobalRef(@__MODULE__, :_fill_scan_columns!),
-                        dest, Expr(:tuple, states...), expr)
+            if cell !== nothing
+                # The cell's write-back slots may still be empty. Test each
+                # load before forming the tuple of concrete scan matrices.
+                function ready_buffer(load)
+                    buf = gensym(:buffer)
+                    push!(guards, :(($buf = $load) isa Matrix))
+                    buf
+                end
+                dest = ready_buffer(dest)
+                states = map(ready_buffer, states)
+            end
+            args = (dest, Expr(:tuple, states...), expr)
+            call = Expr(:call, GlobalRef(@__MODULE__, :_fill_scan_columns!), args...)
+            if cell !== nothing
+                separate = Expr(:call, GlobalRef(@__MODULE__, :_cell_fill_scan_columns!), args...)
+                push!(guards, :(!$(cell.mode).shared))
+                call = Expr(:if, :($(cell.mode).single), separate, call)
+            end
             check = foldr((a, b) -> :($a && $b), guards; init = Expr(:block, prep..., call))
             stmts[k] = Expr(:(=), name, Expr(:if, check, dest, block))
             for p in start:k-1
