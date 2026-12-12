@@ -167,16 +167,20 @@ end
         # A pair of opposite skinny matrices needs n entries each. Check
         # both physical storage and the size of the differentiated program.
         mktempdir() do dir
-            write(joinpath(dir, "packed.py"), src)
             write(joinpath(dir, "raw.py"),
                   jax_source(raw_total; have=(:a, :matrices), want=:total, data=(:matrices,),
                              plate_layout=:groups))
+            write(joinpath(dir, "packed.py"), src)
             driver = joinpath(dir, "structure.py")
             write(driver, raw"""
 import jax
 import numpy as np
-import packed
 import raw
+import packed
+
+empty = packed.prepare_data(blocks=[], shapes=[])
+value, derivative = jax.jit(jax.value_and_grad(packed.kernel))(0.7, **empty)
+assert value == 0.0 and derivative == 0.0
 
 with np.testing.assert_raises(ValueError):
     raw.prepare_data(matrices=[np.ones(3)])
@@ -185,13 +189,9 @@ prepared = raw.prepare_data(matrices=[np.ones((2, 2)), np.full((1, 3), 2.)])
 grouped = raw.prepare_plate_layout(prepared, groups=2)
 np.testing.assert_allclose(jax.jit(jax.value_and_grad(raw.kernel))(0.5, **grouped), (5, 10))
 
-empty = packed.prepare_data(blocks=[], shapes=[])
-value, derivative = jax.jit(jax.value_and_grad(packed.kernel))(0.7, **empty)
-assert value == 0.0 and derivative == 0.0
-
 def inspect(jaxpr, width):
     jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
-    count = len(jaxpr.eqns)
+    equations = len(jaxpr.eqns)
     for eq in jaxpr.eqns:
         for out in eq.outvars:
             shape = getattr(out.aval, "shape", ())
@@ -199,25 +199,27 @@ def inspect(jaxpr, width):
         for value in eq.params.values():
             for child in value if isinstance(value, (tuple, list)) else (value,):
                 if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
-                    count += inspect(child, width)
-    return count
+                    equations += inspect(child, width)
+    return equations
 
-counts = []
 raw_counts = []
 for n, pairs in [(17, 1), (53, 8)]:
-    data = packed.prepare_data(blocks=[np.ones(n)] * (2 * pairs),
-                               shapes=[(1, n), (n, 1)] * pairs)
-    trace = jax.make_jaxpr(jax.value_and_grad(packed.kernel))(0.7, **data)
-    counts.append(inspect(trace, n))
     data = raw.prepare_data(matrices=[np.ones((1, n)), np.ones((n, 1))] * pairs)
     assert data["matrices"].shape == (2 * pairs, n)
     np.testing.assert_array_equal(data["matrices_lengths"], [(1, n), (n, 1)] * pairs)
     trace = jax.make_jaxpr(jax.value_and_grad(raw.kernel))(0.7, **data)
     raw_counts.append(inspect(trace, n))
-print("Packed matrix value and gradient equation counts", counts)
-assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
 print("Raw matrix value and gradient equation counts", raw_counts)
 assert raw_counts[0] > 0 and max(raw_counts) <= 2 * min(raw_counts), raw_counts
+
+counts = []
+for n, pairs in [(17, 1), (53, 8)]:
+    data = packed.prepare_data(blocks=[np.ones(n)] * (2 * pairs),
+                               shapes=[(1, n), (n, 1)] * pairs)
+    trace = jax.make_jaxpr(jax.value_and_grad(packed.kernel))(0.7, **data)
+    counts.append(inspect(trace, n))
+print("Packed matrix value and gradient equation counts", counts)
+assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
 """)
             @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
         end
