@@ -167,6 +167,27 @@ end
 # statements read (`_nonalloc_store_shared_cells!`).
 @inline _cell_broadcast_recipe(a::_CellBroadcast) = a.broadcast
 
+# The entries of a composed vector at an integer vector or unit range of
+# positions (`calibrated[ids]` over a composed `calibrated`), read where they
+# are used: entry `k` reads the source recipe at `indices[k]`. The gather that
+# builds one (`_cell_array_gather`) checks every position first, as Julia's
+# indexing checks them. Selected into a fresh array instead
+# (`_cell_array_select`), such a gather cost one array per cell, and three per
+# cell of a reverse gradient (snag composed-selecti-909227f3).
+struct _CellGather{T,A,I} <: _CellArray{T,1}
+    source::A
+    indices::I
+end
+Base.size(a::_CellGather) = (length(a.indices),)
+Base.IndexStyle(::Type{<:_CellGather}) = IndexLinear()
+@inline function Base.getindex(a::_CellGather, k::Int)
+    @boundscheck checkbounds(a, k)
+    @inbounds a.source[a.indices[k]]
+end
+# Where the dense selection is needed after all (a failed authored check
+# reports it), it is the fresh array the indexing returned.
+@inline _cell_array_materialize(a::_CellGather) = _cell_array_store(a)
+
 # A recipe holds the recipes of the values it reads, so a chain of statements
 # that each read the one before (`m_k = m_{k-1} .+ b[k] .* x_k`) nests their
 # types as deeply as the chain is long, and an entry read recurses once per
@@ -184,6 +205,8 @@ function _cell_recipe_depth(@nospecialize(T))
     inner = if T <: _CellBroadcast
         T.parameters[3]
     elseif T <: _CellHcat
+        T.parameters[2]
+    elseif T <: _CellGather
         T.parameters[2]
     elseif T <: Base.Broadcast.Broadcasted
         T.parameters[4]
@@ -438,6 +461,39 @@ const _CELL_FUSED_OPERAND_DEPTH = 2
     sum(dest)
 end
 
+# A scalar sum, `sum(y)` or `sum(f, y)`, of a vector the cell computes
+# (`_plate_sum_lanes!`, which takes only a `y` planned as a dense `Vector`).
+# Where the cell-array pass composed `y` (a recipe, a gather of one, or a
+# gather borrowed from dense storage, which stands for the copy Julia's
+# indexing returns), its entries fill the slot's contiguous prefix and Julia's
+# `sum` reads that prefix: the dense vector reduction the authored `sum(f, y)`
+# runs, so the same grouping of floating-point additions, and `f` is called
+# as often and in the same order. A dense `y` the cell keeps is summed as
+# authored, as is any other call.
+const _PlateSummedVector{T} = Union{_CellArray{T,1},SubArray{T,1}}
+@inline _plate_vector_sum(slot, summation, args...) = summation(args...)
+@inline _plate_vector_sum(slot::Base.RefValue{Union{Nothing,Vector{T}}}, ::typeof(sum),
+                          y::_PlateSummedVector{T}) where {T} =
+    sum(_plate_vector_prefix!(slot, y))
+@inline _plate_vector_sum(slot::Base.RefValue{Union{Nothing,Vector{T}}}, ::typeof(sum), f,
+                          y::_PlateSummedVector{T}) where {T} =
+    sum(f, _plate_vector_prefix!(slot, y))
+# `y`'s entries in the slot's first `length(y)` entries. The slot grows to the
+# longest vector a call has summed and keeps that length; shorter vectors fill
+# and read only their prefix. `y`'s positions were checked where it was built.
+@inline function _plate_vector_prefix!(slot::Base.RefValue{Union{Nothing,Vector{T}}},
+                                       y::_PlateSummedVector{T}) where {T}
+    n = length(y)
+    buffer = slot[]
+    if buffer === nothing || length(buffer) < n
+        buffer = _lane_keep!(slot, Vector{T}(undef, n))
+    end
+    @inbounds for k in 1:n
+        buffer[k] = y[k]
+    end
+    view(buffer, 1:n)
+end
+
 # A gather whose readers only take its entries or its shape. A dense floating
 # array read with one index per dimension, each a position, a whole axis (`:`),
 # a unit range or an integer vector, is borrowed: the view an inline
@@ -462,6 +518,19 @@ const _CellGatherIndex = Union{Base.BitInteger,Colon,UnitRange{Int},Base.OneTo{I
     J = to_indices(x, I)
     checkbounds(x, J...)
     Base.SubArray(x, J)
+end
+# A composed vector gathered by an integer vector or unit range reads its
+# recipe at those positions (`_CellGather`) instead of selecting them into a
+# fresh array. Every position is checked first, and an invalid one raises the
+# `BoundsError` the selection raised. A vector of positions is checked as
+# `_IndexGather` checks its indices (`_indices_in_bounds`).
+@inline function _cell_array_gather(x::_CellArray{T,1},
+                                    I::Union{UnitRange{Int},Base.OneTo{Int},Vector{Int}}) where {T}
+    lo, hi = firstindex(x), lastindex(x)
+    inside = I isa Vector{Int} ? _indices_in_bounds(I, lo, hi) :
+        isempty(I) || lo <= first(I) && last(I) <= hi
+    inside || throw(BoundsError(x, (I,)))
+    _cell_array_bounded(_CellGather{T,typeof(x),typeof(I)}(x, I))
 end
 
 # A declaration still converts values as authored. A same-element, same-rank
@@ -602,6 +671,10 @@ function _cell_array_lane_reads(fn, x, names)
             fn === _cell_array_gather
         # A gather of a composed value is its indexing (`_cell_array_select`).
         return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
+    elseif fn === _plate_vector_sum
+        # A cell's scalar sum of a vector reads its entries into the plate's
+        # slot (`_plate_vector_prefix!`): `(slot, sum, [f,] y)`.
+        return length(x.args) >= 4 && named(last(x.args)) && free(x.args[2:end-1])
     elseif fn === _plate_condition_at_entry_movable
         # Whether a branch plate's first-cell reads of its prepared lanes can
         # throw (`plate_effects.jl`): inferred from the lanes' types, never
@@ -783,6 +856,9 @@ function _cell_array_elementwise_operands!(out, ex::Expr)
         for a in ex.args[3:end]
             a isa Symbol && push!(out, a)
         end
+    elseif fn === _plate_vector_sum
+        # The vector a cell's scalar sum reads entry by entry.
+        last(ex.args) isa Symbol && push!(out, last(ex.args))
     elseif fn === Base.broadcastable && length(ex.args) == 2 && ex.args[2] isa Symbol
         # A plate over one known vector uses the vector itself as its marker.
         # Its broadcast argument still nominates a gather for the same full

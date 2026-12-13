@@ -5193,8 +5193,16 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
     else
         _plate_sum_expr(recipe, names, recycled)
     end
+    if destination === nothing && recycled !== nothing &&
+            get(task_local_storage(), _CELL_SLOTS, nothing) === nothing
+        # A sum of a vector the cell computed reads that local by its own
+        # name: the cell-array pass composes a value by its readers.
+        names = Any[arg isa Symbol ? arg : name for (name, arg) in zip(names, args)]
+        destination = _plate_vector_sum_expr(recipe, names, recycled)
+    end
     if destination !== nothing
-        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
+        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)
+                                if name !== arg))
         push!(body.args, Expr(:(=), out, destination))
     elseif recipe.op isa _KernelSourceOp && getfield(recipe.op, :f) isa _KernelBranch
         # Splitting the callable into a condition and arms must still read
@@ -5995,8 +6003,11 @@ function _plate_invariant_exp_calls!(ex)
     ex
 end
 
-# A plate lane for the vector that a scalar sum consumes. Type it from the
-# cell's result and check the actual broadcast element type at the call site.
+# A plate lane for the vector that a scalar sum consumes: the dotted call of
+# `sum(a .* b)`, typed from the cell's result, whose actual broadcast element
+# type the call site checks; or a vector the cell computes and sums by name,
+# `sum(y)` or `sum(f, y)` (`_plate_summed_operand`), typed from that value
+# when it is planned as a dense `Float32` or `Float64` vector.
 Base.@nospecializeinfer function _plate_sum_lanes!(
         slotted, inner::Plan, groups, @nospecialize(atomic), @nospecialize(callvalues))
     lanes = get(task_local_storage(), _PLATE_LANES, nothing)
@@ -6004,19 +6015,54 @@ Base.@nospecializeinfer function _plate_sum_lanes!(
     types = nothing
     for (_, indices) in groups, i in indices
         r = inner.recipes[i]
-        !r.effectful && r.op isa _KernelSourceOp && _cell_sum_source(r.source) &&
-            _cell_dotted(r.source.args[2]) || continue
+        r.effectful && continue
+        dotted = r.op isa _KernelSourceOp && _cell_sum_source(r.source) &&
+            _cell_dotted(r.source.args[2])
+        operand = dotted ? nothing : _plate_summed_operand(inner, r)
+        dotted || operand !== nothing || continue
         if types === nothing
             inputs = Any[_plate_cell_value_type(_plate_lane_type(lanes, v), j in atomic)
                          for (j, v) in enumerate(callvalues)]
             types = _nonalloc_value_types(inner, inputs)
         end
-        T = get(types, canon_id(inner.graph, only(r.outputs).id), Any)
+        T = if dotted
+            get(types, canon_id(inner.graph, only(r.outputs).id), Any)
+        else
+            V = get(types, canon_id(inner.graph, operand.id), Any)
+            V === Vector{Float32} ? Float32 : V === Vector{Float64} ? Float64 : Any
+        end
         T in (Float32, Float64) || continue
         slot = gensym(:plate_sum)
         push!(slotted, i => slot)
         push!(lanes.lanes, slot => Vector{T})
     end
+end
+
+# The input value a cell recipe `sum(y)` or `sum(f, y)` reads whole, when
+# another recipe of the same cell computes it: `nothing` for any other
+# recipe, including one with keywords (`init`, `dims`) or one summing a plate
+# argument or an input of the cell. A cell `sum(y)` over one value is stored
+# as Base's `sum` itself; any other is an authored source operation.
+function _plate_summed_operand(inner::Plan, r::Recipe)
+    operand = if r.op === sum
+        length(r.inputs) == 1 || return nothing
+        only(r.inputs)
+    else
+        r.op isa _KernelSourceOp || return nothing
+        source = r.source
+        _plate_positional_sum(source) &&
+            _kernel_split_callee_name(source.args[1]) === :sum || return nothing
+        y = last(source.args)
+        closure = _lane_source_closure(r)
+        closure === nothing && return nothing
+        position = findfirst(==(y), closure[2])
+        position === nothing && return nothing
+        r.inputs[position]
+    end
+    id = canon_id(inner.graph, operand.id)
+    any(q -> q !== r && any(v -> canon_id(inner.graph, v.id) == id, q.outputs),
+        inner.recipes) || return nothing
+    operand
 end
 
 function _plate_sum_expr(recipe, names, slot)
@@ -6025,6 +6071,25 @@ function _plate_sum_expr(recipe, names, slot)
     Expr(:call, GlobalRef(@__MODULE__, :_plate_broadcast_sum),
          slot, source.args[1], source.args[2].args[2])
 end
+
+# `sum(y)` or `sum(f, y)` over a vector the cell computes
+# (`_plate_summed_operand`), `names` naming that local as the cell does. The
+# cell-array pass reads `y` as this call's operand (`_cell_array_lane_reads`),
+# so a `y` it composes is summed through the slot instead of being stored.
+function _plate_vector_sum_expr(recipe, names, slot)
+    callee = GlobalRef(@__MODULE__, :_plate_vector_sum)
+    if recipe.op === sum
+        length(names) == 1 && only(names) isa Symbol || return nothing
+        return Expr(:call, callee, slot, GlobalRef(Base, :sum), only(names))
+    end
+    source = _cell_array_source(recipe, names)
+    _plate_positional_sum(source) || return nothing
+    Expr(:call, callee, slot, source.args...)
+end
+# A call `g(y)` or `g(f, y)` of positional arguments, `y` a name.
+_plate_positional_sum(source) = Meta.isexpr(source, :call) &&
+    length(source.args) in (2, 3) && last(source.args) isa Symbol &&
+    !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), source.args)
 
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         body, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
