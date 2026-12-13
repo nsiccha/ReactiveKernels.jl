@@ -154,11 +154,13 @@ function _jax_packed_index(ctx, x, indices; target = false)
         _jax_bind!(ctx, :index, _jax_bound_expr(ctx, x, k, index))
     end
     integer(a) = a.T isa Type && a.T <: Integer && a.T !== Bool
-    integer(j) && (integer(i) || _jax_is_colon(i)) ||
+    # `M[rows, j]` for an integer vector `rows` reads column `j` at them.
+    gather = _jax_is_array(i.T) && ndims(i.T) == 1 && eltype(i.T) <: Integer && !_jax_logical(i.T)
+    integer(j) && (integer(i) || _jax_is_colon(i) || gather) ||
         _jax_error("non-integer index into a packed matrix", _jax_where(ctx))
     rows, cols = _jax_length_pair(x.extent)
     valid = "(1 <= " * j.code * ") & (" * j.code * " <= " * cols * ")"
-    if _jax_is_colon(i)
+    if _jax_is_colon(i) || gather
         # Julia checks the column even when it contains zero rows.
         ok = _jax_bind!(ctx, :valid_column, _PyVal(valid, Bool))
         _jax_masked_check(ctx, ok, repr("BoundsError: column outside packed matrix"))
@@ -166,7 +168,10 @@ function _jax_packed_index(ctx, x, indices; target = false)
         args = join((block.code, rows, j.code, ok.code), ", ")
         # A reduction uses the column for both its mask and its values.
         column = _PyVal(helper * "(" * args * ")", block.T, false, rows)
-        return _jax_bind!(ctx, :column, column)
+        column = _jax_bind!(ctx, :column, column)
+        # The column is a vector padded to the matrix's rows; its gather
+        # checks each authored row and is padded as `rows` is.
+        return gather ? _jax_index(ctx, column, [i]) : column
     end
     valid = "(1 <= " * i.code * ") & (" * i.code * " <= " * rows * ") & " * valid
     offset = _py_infix("*", [rows, _jax_minus_one(j)])

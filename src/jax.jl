@@ -1957,10 +1957,11 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
         return _jax_ragged_index(ctx, x, parts, T, values, kept; target)
     end
     if !isempty(x.extent) && kept > 0
-        # A gather from a padded group vector by an index vector: the indices
-        # are valid entries, and the result is padded as the index is.
-        gather = length(indices) == 1 ? values[1] : nothing
-        if !(gather !== nothing && _jax_is_array(gather.T) && eltype(gather.T) <: Integer)
+        # A gather from a padded group vector by an index vector, or from a
+        # matrix along its one padded axis (`B[idx, k]`, `B[idx, :]` of a
+        # matrix padded along its rows): the indices are valid entries, and
+        # the result is padded as the index is.
+        if _jax_padded_gather_axis(x, values; target) === nothing
             # A slice that keeps every padded axis whole (`sol[:, j]` of a
             # matrix padded along its rows) is padded along those axes.
             axes = _jax_whole_padded_slice(x, parts, keeps_dims)
@@ -2110,6 +2111,21 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
     kept > 0 && x.origin isa _JaxMatrixCells && (origin = x.origin)
     _PyVal(code, T, false, extent, "", kept == 0 ? _jax_cell_axes(x) : 0, origin)
 end
+# The position of the index array that gathers from padded `x`, by index
+# values `values`: a padded vector's one index, or the one integer index
+# array of a read along the only padded axis of a higher-rank array. The
+# other indices then read axes without padding. `nothing` for any other
+# index, and for a write into a higher-rank array.
+function _jax_padded_gather_axis(x::_PyVal, values; target::Bool = false)
+    integer(v) = v !== nothing && _jax_is_array(v.T) && eltype(v.T) <: Integer
+    length(values) == 1 && return integer(only(values)) ? 1 : nothing
+    target && return nothing
+    arrays = findall(v -> v !== nothing && _jax_is_array(v.T), values)
+    length(arrays) == 1 && integer(values[only(arrays)]) || return nothing
+    d = only(arrays)
+    _jax_padded_axes(x) == 1 << (d - 1) ? d : nothing
+end
+
 # The index vector determines how many rows of the gathered array are valid.
 # A single advanced index beside basic slices keeps its axis. Multiple array
 # indices would select pairs in JAX, whereas Julia selects their product.
@@ -2119,8 +2135,11 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     target && return _PyVal(code, T)
     selected = _jax_guarded_cell_row(ctx, x, values; target)
     selected === nothing || return _PyVal(first(selected), T)
-    if ctx.host === nothing && length(values) == 1 && x.T <: AbstractVector{<:Number}
-        i = only(values)
+    # A vector's one index, or the index array along a padded matrix's rows.
+    d = length(values) == 1 ? (x.T <: AbstractVector{<:Number} ? 1 : nothing) :
+        !isempty(x.extent) && eltype(x.T) <: Number ? _jax_padded_gather_axis(x, values) : nothing
+    if ctx.host === nothing && d !== nothing
+        i = values[d]
         if i !== nothing && i.T isa Type && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
            (!isempty(x.extent) || !isempty(i.extent))
             # A selected row's logical length can be smaller than its storage.
@@ -2128,7 +2147,7 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
             n = isempty(x.extent) ? source * ".shape[0]" : x.extent
             # A `Bool` mask gathers at its zero-based positions, which are the
             # gather's part itself; an authored index is one-based (`i - 1`).
-            valid = only(parts) == i.code ?
+            valid = parts[d] == i.code ?
                 "((" * i.code * " >= 0) & (" * i.code * " < " * n * "))" :
                 "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
             mask = _jax_padded_mask(i)
@@ -2137,18 +2156,32 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
             _jax_masked_check(ctx, _PyVal("jnp.all(" * valid * ")", Bool),
                               repr("BoundsError: index outside selected row"))
             _jax_unless_cell_verdict!(ctx, mark, () ->
-                _jax_index_check_proof(ctx, i, only(parts) != i.code, n, isempty(x.extent)))
+                _jax_index_check_proof(ctx, i, parts[d] != i.code, n, isempty(x.extent)))
+        end
+        # Julia checks the other indices too. They read axes without padding,
+        # where the gather would clamp a position past the end. A position
+        # known while tracing is checked then.
+        for (dim, v) in enumerate(values)
+            (dim == d || v === nothing || !(v.T isa Type && v.T <: Integer)) && continue
+            j = _py_atom(v.code)
+            valid = "((" * j * " >= 1) & (" * j * " <= " * _jax_dim_code(ctx, x, dim) * "))"
+            _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, v.static),
+                _PyVal(repr("BoundsError: index outside array axis " * string(dim)), BoundsError)])
         end
     end
     array_index(v) = v !== nothing && _jax_is_array(v.T)
     k = findfirst(v -> array_index(v) && !isempty(v.extent), values)
+    # A padded matrix stores no rows when every cell's matrix has none, and
+    # JAX cannot trace a gather from that axis, whether the index is padded.
+    matrix_read = length(parts) > 1 && !isempty(x.extent)
+    matrix_read && k === nothing && (k = findfirst(array_index, values))
     k === nothing && return _PyVal(code, T)
     extent = values[k].extent
     # An empty selected row can be indexed by a padded vector inside the
     # cell. Even an untaken cond arm must have a traceable result shape.
     vector_read = length(parts) == 1 && ctx.scope.guarded_rows !== nothing &&
                   x.T <: AbstractVector{<:Number}
-    kept == 1 && !vector_read && return _PyVal(code, T, false, extent)
+    kept == 1 && !vector_read && !matrix_read && return _PyVal(code, T, false, extent)
     k == 1 && count(array_index, values) == 1 ||
         _jax_error("a non-leading padded index or multiple array indices ",
                    "beside another kept dimension have no JAX translation", _jax_where(ctx))
@@ -2156,13 +2189,15 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     # empty. In that case there is no source row to read for a padding slot.
     empty_shape = vector_read ? "()" : source * "[:0, " * join(parts[2:end], ", ") * "].shape[1:]"
     width = _py_atom(values[k].code) * ".shape[0]"
+    entries = isempty(extent) ? width : extent
     empty_rows = function()
-        _jax_call(ctx, _runtime_check, [_PyVal(extent * " == 0", Bool),
+        _jax_call(ctx, _runtime_check, [_PyVal(entries * " == 0", Bool),
             _PyVal(repr("BoundsError: cannot gather rows from an empty axis"), BoundsError)])
         _PyVal("jnp.zeros((" * width * ",) + " * empty_shape * ", dtype=" * source * ".dtype)", T)
     end
     result = _jax_conditional(ctx, _PyVal(source * ".shape[0] == 0", Bool, true),
                               empty_rows, () -> _PyVal(code, T))
+    isempty(extent) && return _PyVal(result.code, T)
     _PyVal(result.code, T, false, extent, "", 1)
 end
 

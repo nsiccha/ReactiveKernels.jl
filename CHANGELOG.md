@@ -21,6 +21,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.699
+
+- `jax_source` translates `B[idx, k]` and `B[idx, :]` inside a plate cell,
+  where `B` is the cell's matrix and `idx` an integer vector such as the
+  cell's own row indices. This holds whether the matrices cross padded along
+  their rows or packed, with column counts that differ by cell. Each index
+  is checked against the cell's row count, as Julia's `BoundsError`; the
+  result has `idx`'s length, and cells whose matrices have no rows are
+  supported.
+
 ## 0.1.698
 
 - `jax_source` now exports positional assignments such as `(a, b) = row`

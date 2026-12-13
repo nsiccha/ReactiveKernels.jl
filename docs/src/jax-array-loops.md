@@ -39,6 +39,20 @@ The emitter keeps the loop in order if it cannot prove independence.
 Reading an output inside the loop, sharing its storage before the loop,
 or carrying a running total prevents this transformation.
 
+## Row gathers from a cell's matrix
+
+Inside a plate over matrices with differing row counts, a cell can read its
+matrix at an integer vector of row indices, often the cell's own:
+`B[idx, k]` is column `k` at those rows and `B[idx, :]` the rows themselves,
+as in Julia (0.1.699 and later). The result has the length of `idx`, padded
+as `idx` is, so a later reduction reads only its valid entries. Each index
+is checked against the cell's row count and raises Julia's `BoundsError`
+when it falls outside; a column outside the matrix raises it too. Cells
+whose matrices have no rows take part, also when every cell's matrix is
+empty. Data matrices keep their packed storage for `B[idx, k]`, so their
+column counts may differ by cell; `B[idx, :]` needs a common column count.
+Several index vectors in one read, such as `B[idx, cols]`, are refused.
+
 ## Comprehensions over several iterators
 
 A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is
