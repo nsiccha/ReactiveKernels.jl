@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.696
+
+- `jax_source` now exports positional assignments such as `(a, b) = row`
+  and `(a, b) = f(row)` inside plate cells and the kernels they call.
+  Both `prepare_data` and the generated JAX functions preserve the lengths
+  of variable-length vectors in tuple fields.
+
 ## 0.1.695
 
 - On Julia 1.13, `js_source` can again export read-only custom matrices

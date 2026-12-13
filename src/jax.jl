@@ -1477,26 +1477,8 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     end
     if lhs isa Expr && lhs.head === :tuple
         bound = _jax_bind!(ctx, :tuple, v)
-        if v.T isa Type && v.T <: _JaxReducedQR
-            for (k, target) in enumerate(lhs.args)
-                _jax_destructure!(ctx, target, _jax_qr_component(ctx, bound, k))
-            end
-            return
-        end
-        if _jax_is_array(v.T)
-            n = _jax_call(ctx, length, [bound])
-            _jax_call(ctx, _runtime_check,
-                [_PyVal("(" * n.code * " >= " * string(length(lhs.args)) * ")", Bool, n.static),
-                 _PyVal(repr("BoundsError: not enough elements to destructure"), BoundsError)])
-            for (i, target) in enumerate(lhs.args)
-                _jax_destructure!(ctx, target, _jax_index(ctx, bound, [_jax_literal(i)]))
-            end
-            return
-        end
-        for (i, target) in enumerate(lhs.args)
-            T = _jax_is_tuple(v.T) && i <= fieldcount(v.T) ? fieldtype(v.T, i) : Any
-            field = _jax_is_tuple(v.T) ? _jax_tuple_element(ctx, bound, _jax_literal(i)) :
-                _PyVal(_py_atom(bound.code) * "[" * string(i - 1) * "]", T, bound.static)
+        fields = _jax_destructure_elements(ctx, bound, eachindex(lhs.args))
+        for (target, field) in zip(lhs.args, fields)
             _jax_destructure!(ctx, target, field)
         end
         return
@@ -11287,24 +11269,30 @@ function _jax_plan_recipe_body!(ctx::_JaxContext, p::Plan, recipe::Recipe)
 end
 _jax_scope_chain(scope) = scope === nothing ? _JaxScope[] : [scope; _jax_scope_chain(scope.parent)]
 
-# A multi-output recipe returns a tuple; split it into one value per output.
-# A tuple or named tuple splits as its fields are read by index (native
-# destructuring reads `getfield(value, i)`), so each output keeps what that
-# read keeps: a prepared integer array's or scalar's data provenance, a padded
-# field's extent, a static field's staticness.
+# A source assignment and a multi-output recipe read a prefix. A plate cell
+# has already bound the whole result and reads one position per recipe.
+# In either case keep each field's provenance, staticness and logical length.
+function _jax_destructure_elements(ctx::_JaxContext, bound::_PyVal, indices)
+    T = bound.T
+    T isa Type && T <: _JaxReducedQR &&
+        return [_jax_qr_component(ctx, bound, i) for i in indices]
+    if _jax_is_tuple(T) || T isa _JaxAggregate && T.T <: Union{Tuple,NamedTuple}
+        return [_jax_tuple_element(ctx, bound, _jax_literal(i)) for i in indices]
+    end
+    if _jax_is_array(T) && !isempty(indices)
+        n = _jax_call(ctx, length, [bound])
+        _jax_call(ctx, _runtime_check,
+            [_PyVal("(" * n.code * " >= " * string(last(indices)) * ")", Bool, n.static),
+             _PyVal(repr("BoundsError: not enough elements to destructure"), BoundsError)])
+        return [_jax_index(ctx, bound, [_jax_literal(i)]) for i in indices]
+    end
+    [_PyVal(_py_atom(bound.code) * "[" * string(i - 1) * "]", Any, bound.static)
+     for i in indices]
+end
+
 function _jax_split_outputs(ctx::_JaxContext, recipe::Recipe, v::_PyVal)
     length(recipe.outputs) == 1 && return [v]
-    bound = _jax_bind!(ctx, :outputs, v)
-    v.T isa Type && v.T <: _JaxReducedQR &&
-        return [_jax_qr_component(ctx, bound, i) for i in eachindex(recipe.outputs)]
-    n = length(recipe.outputs)
-    if _jax_is_tuple(v.T) && fieldcount(v.T) >= n ||
-       v.T isa _JaxAggregate && v.T.T <: Union{Tuple,NamedTuple} && length(v.T.fields) >= n
-        return [_jax_tuple_element(ctx, bound, _jax_literal(i)) for i in 1:n]
-    end
-    [_PyVal(_py_atom(bound.code) * "[" * string(i - 1) * "]",
-            v.T isa Type && v.T <: Tuple ? fieldtype(v.T, i) : Any)
-     for i in eachindex(recipe.outputs)]
+    _jax_destructure_elements(ctx, _jax_bind!(ctx, :outputs, v), eachindex(recipe.outputs))
 end
 
 # An operation without a recipe-specific translation.
@@ -11355,6 +11343,11 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
 # A port `record_input` reads from a record: the field read `record.Name`.
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_RecordField{Name}, inputs) where {Name} =
     [_jax_property(ctx, only(inputs), Name)]
+
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_KernelDestructureElement{I}, inputs) where {I} =
+    _jax_destructure_elements(ctx, only(inputs), (I,))
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::typeof(_kernel_destructure_first), inputs) =
+    _jax_destructure_elements(ctx, only(inputs), (1,))
 
 # A bare function identity (`+`, `sum`, `log`): its call on the inputs.
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::Function, inputs)
@@ -12201,17 +12194,14 @@ end
 
 _jax_numeric_namedtuple(@nospecialize(T)) = T isa Type && T <: NamedTuple && isconcretetype(T) &&
     fieldcount(T) > 0 && all(F -> F <: Number, fieldtypes(T))
-# Named numbers and numeric vectors (a scan step's output `(lpd, w)` with
-# `w::Vector`), stacked field by field.
-_jax_stacked_namedtuple(@nospecialize(T)) = T isa Type && T <: NamedTuple &&
-    isconcretetype(T) && fieldcount(T) > 0 &&
+# Records of numbers and numeric vectors, stacked field by field.
+_jax_stacked_record(@nospecialize(T)) = _jax_is_tuple(T) && fieldcount(T) > 0 &&
     all(F -> F <: Number || F <: AbstractVector{<:Number} && isconcretetype(F), fieldtypes(T))
-# An array of numeric tuples, or a vector of named numbers (or numeric
-# vectors), is held as the tuple of its columns, as `jax.lax.scan` stacks a
-# step's outputs. Numeric columns keep the array's rank; a vector field's
-# column is the dense array of its rows, one per element.
+# An array of numeric tuples or a vector of records is held as the tuple
+# of its columns, as `jax.lax.scan` stacks a step's outputs. Numeric columns
+# keep the array's rank. A vector field stacks one row per element.
 _jax_columns(@nospecialize(T)) = T isa Type && T <: AbstractArray &&
-    (T <: AbstractVector && _jax_stacked_namedtuple(eltype(T)) || _jax_numeric_tuple(eltype(T)))
+    (T <: AbstractVector && _jax_stacked_record(eltype(T)) || _jax_numeric_tuple(eltype(T)))
 # A vector of records some of whose fields are vectors. Prepared by
 # `prepare_data`, each vector field's column is padded as a ragged value is
 # and the record carries the tuple of those fields' lengths (`None` for a
@@ -12526,7 +12516,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     # named tuples is the tuple of its columns, as `jax.lax.scan` returns it,
     # and a plate over it maps every column.
     E <: Number || (_jax_numeric_namedtuple(E) || _jax_numeric_tuple(E)) && !I ||
-        _jax_stacked_namedtuple(E) && !I && isempty(extent) ||
+        E <: NamedTuple && _jax_stacked_record(E) && !I && isempty(extent) ||
         _jax_error("a scan whose step outputs `", E, "` has no JAX translation yet",
                    _jax_where(ctx))
     # Padded outputs carry the extent; a vector of named numbers is the tuple
