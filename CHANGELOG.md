@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.698
+
+- `jax_source` now exports positional assignments such as `(a, b) = row`
+  and `(a, b) = f(row)` inside plate cells and the kernels they call.
+  Both `prepare_data` and the generated JAX functions preserve the lengths
+  of variable-length vectors in tuple fields.
+
 ## 0.1.697
 
 - `cpp_source` and `cpp_entry` translate `hcat(a, b, …)` and `[a b]` for

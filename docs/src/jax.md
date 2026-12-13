@@ -50,6 +50,9 @@ For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
 index beside a kept axis and two array indices including a ragged one
 remain unsupported.
 
+Plate cells and nested kernels support `(a, b) = row` and `(a, b) = f(row)`.
+`(a,) = row` reads the first element.
+
 Plate cells can return numerical tuples or named records, including nested
 records, numeric arrays and [ragged row groups](jax-host.md#Groups-of-ragged-rows). Later plates can read those fields directly,
 such as `r.prior + sum(r.pointwise.y)`. The emitted representation stacks each
@@ -88,9 +91,20 @@ including recipe chains with no dummy data input; pass the result via
 `f(x, **prepared)`. Device-translatable constants stay in the functions and
 numerical parameters stay runtime inputs.
 
-`prepare_data` takes the data by the names the model reads them, also a name Python reserves or the module's code uses (`class`, `lambda`, `id`). No parameter can have such a name, so `prepare_data` takes it through `**data`: call it by name, `prepare_data(**raw)`. The mapping it returns, the functions' `**prepared` and the metadata (`DATA`, `INPUTS`, `PREPARED`, `UNTRANSLATED`) use the same names. A name that is no Python identifier (a submodel's `r.g`) is spelled `r_g` there, and `UNTRANSLATED` keys it as the binding does.
+Call `prepare_data(**raw)` with model names. Reserved or occupied names
+(`class`, `lambda`, `id`) pass through `**data`. Invalid Python identifiers
+like `r.g` become `r_g`. The returned mapping, `**prepared` and metadata
+(`DATA`, `INPUTS`, `PREPARED`, `UNTRANSLATED`) share those names.
 
-Pass read-only `PreparedData` as one argument (`jax.jit(lambda u, d: f(u, **d))(u, prepared)`) for one runtime array per dtype. Edit a `dict(prepared)` copy. JAX converts arrays on entry for traced indexing. A prepared vector of numeric tuples of one element type, or of named numbers (a per-cell shape, `[(minimum(r), maximum(r)) for r in R]`), is the tuple of its columns, one array per field; the functions raise a `TypeError` for a list of its rows. Static prepared values (`StaticInt`, `StaticStr`, `StaticArray`) have one class per Python process, so results of separately emitted modules holding equal ones meet in `jax.lax.cond`, `scan` or `while_loop`.
+Pass read-only `PreparedData` as one argument (`jax.jit(lambda u, d: f(u, **d))(u, prepared)`) for one runtime array per dtype. Edit a `dict(prepared)` copy. JAX converts arrays on entry for traced indexing.
+
+For a vector of tuples containing numbers or numerical vectors, pass a
+list of row tuples to `prepare_data`. The prepared value is a tuple of
+columns, one per field, as for named records. Vector fields keep independent
+lengths per row. Passing the row list directly to the generated functions
+raises `TypeError`.
+
+Static prepared values (`StaticInt`, `StaticStr`, `StaticArray`) have one class per Python process, so results of separately emitted modules holding equal ones meet in `jax.lax.cond`, `scan` or `while_loop`.
 
 A dotted cell latent, `v[i] .~ D.(args…)` with a length per index that data decide, has its dimensions, packed offsets, block table and argument entries computed in `prepare_data` when its arguments read data, scalar parameters or a shared array; an argument that reads a sampled array at the index, or an array of rank 2 or more at each index, raises `JAXEmissionError` for now.
 
