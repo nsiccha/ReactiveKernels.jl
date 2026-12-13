@@ -21,6 +21,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.701
+
+- `jax_source` can prepare a data-only range such as `1:prod(dims)` in a
+  plate cell that also sums products with gathered rows. When the sum needs
+  both a per-cell row count and a data-derived column count, `prepare_data`
+  can build the data matrix too. The matrices can have different row counts
+  and must share a column count for this layout. Scaling a table's columns
+  by a transposed vector preserves the row count for a subsequent gather.
+  The parameter table and its gradient stay in JAX. Flattening the row sums
+  with `vec` also works when every group has zero rows.
+
 ## 0.1.700
 
 - A native plate used only for a total can now skip the temporary array
