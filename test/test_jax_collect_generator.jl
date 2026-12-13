@@ -49,6 +49,20 @@ end
     total = sum(abs2, y .- cells)
     return total
 end
+# The member count as bound data, as BRM's `n_members` is.
+@kernel function jcg_bound_members(bias::Float64, rows::Vector{Vector{Float64}},
+                                   n_members::Int, weights::Vector{Float64},
+                                   y::Vector{Float64})
+    values = plate(rows, Ref(bias)) do r, b
+        b .+ r
+    end
+    cells = plate(eachindex(y), Ref(values), Ref(weights), Ref(n_members)) do i, v, w, m
+        selected = jcg_gather(m, v, i)
+        sum(w .* selected)
+    end
+    total = sum(abs2, y .- cells)
+    return total
+end
 
 # Host preparation keeps its own translation of `collect` over a generator.
 @kernel jcg_host(x::Vector{Float64}, levels::Vector{Int}) = begin
@@ -107,6 +121,23 @@ end
                 @test r.value ≈ sum(abs2, y .- cells) rtol = 1e-14
                 @test r.grad ≈ -2 * sum([0.3, 0.8]) * sum(y .- cells) rtol = 1e-13
             end
+        end
+    end
+    have = (:bias, :rows, :n_members, :weights, :y)
+    native = prepare(jcg_bound_members; have, want = :total)
+    data = (; rows = [[0.5, 1.2, -0.3], [-0.3]], n_members = 2, weights = [0.3, 0.8],
+            y = [0.2, -0.1, 0.3])
+    src = jax_source(jcg_bound_members; have, want = :total, data)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for bias in (0.4, -1.1)
+            args = (bias, data.rows, data.n_members, data.weights, data.y)
+            r = rk_jax_evaluate(src, :kernel, args; prepare = :arguments, grad = true)
+            @test r.value ≈ native(args...) rtol = 1e-14
+            cells = [sum(data.weights .* [jcg_member_value(bias .+ row, i) for row in data.rows])
+                     for i in eachindex(data.y)]
+            @test r.grad ≈ -2 * sum(data.weights) * sum(data.y .- cells) rtol = 1e-13
         end
     end
 end
