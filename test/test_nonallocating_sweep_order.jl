@@ -180,6 +180,53 @@ end
     check(x, win, w, ids)
     ids[2, 2] = 4
     check(x, win, w, ids)
+    # Alternate odd and even widths on one prepared call and compare
+    # every gradient component with the original ordered operations.
+    for n in (1, 3, 6, 9, 2)
+        ii = [min(i + j - 1, length(x)) for i in 1:3, j in 1:n]
+        weights = [sin(i + 3j) for i in 1:3, j in 1:n+1]
+        shifts = shifted(3, [mod(j, 4) for j in 0:n])
+        check(x, ii, weights, shifts)
+        ii[2, 1] = ii[1, 1]
+        check(reverse(x), ii, weights, shifts)
+    end
+end
+
+@testset "the shifted-column check accepts exactly the documented tables" begin
+    # Each column holds s copies of the appended scalar's index, then rows
+    # 1:m-s of the same column of the source matrix, for some s in 0:m.
+    function regular(I, m, n)
+        pad = m * n + 1
+        all(j -> any(s -> all(i -> I[i, j] == (i <= s ? pad : (j - 1) * m + i - s), 1:m), 0:m), 1:n)
+    end
+    check = ReactiveKernels._shifted_columns
+    column = ReactiveKernels._LinearColumn
+    for (m, n) in ((2, 1), (3, 4), (5, 3), (8, 6))
+        x = zeros(m, n)
+        out = zeros(m, 1)
+        pad = m * n + 1
+        tables = Matrix{Int}[]
+        for t in 1:60
+            shifts = [Int(hash((t, m, j)) % (m + 1)) for j in 1:n]
+            I = [i <= s ? pad : (j - 1) * m + i - s for i in 1:m, (j, s) in enumerate(shifts)]
+            push!(tables, copy(I))
+            k = Int(hash((t, :entry)) % (m * n)) + 1
+            for v in (I[k] - 1, I[k] + 1, pad, 0, -1, typemin(Int), typemax(Int), pad + 1)
+                J = copy(I)
+                J[k] = v
+                push!(tables, J)
+            end
+        end
+        for I in tables
+            @test check(out, column(x), 0.0, I) == regular(I, m, n)
+        end
+        # Shapes the summed call cannot take.
+        I = first(tables)
+        @test !check(zeros(m + 1, 1), column(x), 0.0, I)
+        @test !check(out, column(zeros(m, n + 1)), 0.0, I)
+        @test !check(out, column(x), 0.0, I[:, 1:n-1])
+    end
+    @test !check(zeros(1, 1), column(zeros(1, 2)), 0.0, [1 2])
 end
 
 @testset "checked contiguous columns retain runtime loops" begin
@@ -206,6 +253,47 @@ end
         (typeof(args), length(ir), backs)
     end
     @test inspect(3, 2) == inspect(295, 27)
+end
+
+@testset "the first of two dependent scans uses two columns" begin
+    function inspect(m, n)
+        x = collect(range(0.03, 0.12; length=m))
+        ix = [min(i + j - 1, m) for i in 1:m, j in 1:n]
+        g = ReactiveKernels._IndexGather(x, ix)
+        bc = Base.Broadcast.broadcasted
+        u = ReactiveKernels._SweepScan(Base.mul_prod, bc(-, 1, g))
+        v = ReactiveKernels._SweepScan(Base.mul_prod, bc(-, 1, bc(*, 0.1, u)))
+        t = ReactiveKernels._SweepHcat(ones(m), v)
+        a = fill(2.0, m)
+        b = reshape([0.3j for j in 1:n+1], 1, n+1)
+        w = bc(*, bc(*, a, t), b)
+        first_scan, second_scan = fill(NaN, m, n), fill(NaN, m, n)
+        dest, out = fill(NaN, m, n+1), zeros(m, 1)
+        ids = [i < j ? length(dest)+1 : i + (j-1)*(m-1) for i in 1:m, j in 1:n+1]
+        args = (dest, (first_scan, second_scan), w, out, 0.0, ids)
+        fillcols = ReactiveKernels._fill_scan_columns!
+        @test fillcols(args...)
+        expected = cumprod(1 .- x[ix]; dims=2)
+        p = cumprod(1 .- 0.1 .* expected; dims=2)
+        # Odd and even columns alternate. Poison outside the active slots
+        # distinguishes reuse from writing all of the first scan.
+        @test first_scan[:, isodd(n) ? 1 : 2] == expected[:, end]
+        if n > 1
+            @test first_scan[:, isodd(n) ? 2 : 1] == expected[:, end-1]
+        end
+        @test all(isnan, view(first_scan, :, 3:n))
+        @test second_scan == p
+        weighted = (a .* hcat(ones(m), p)) .* b
+        @test out == sum(vcat(vec(weighted), 0.0)[ids]; dims=2)
+        ir = only(code_lowered(fillcols, typeof(args))).code
+        backs = [i for (i, stmt) in pairs(ir) if stmt isa Core.GotoNode && stmt.label < i]
+        @test !isempty(backs)
+        (typeof(args), length(ir), backs)
+    end
+    shape = inspect(3, 2)
+    for (m, n) in ((3, 1), (4, 7), (9, 8), (295, 27), (295, 42))
+        @test inspect(m, n) == shape
+    end
 end
 
 @testset "shifted sums preserve both axes of broadcast weights" begin

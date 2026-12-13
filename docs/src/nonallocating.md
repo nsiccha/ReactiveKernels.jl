@@ -39,7 +39,7 @@ A gather `h[W]` fills a buffer shaped like the integer index array `W`, of any r
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
-With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation keeps scans separate and in column order. Prepared gradients can read concatenated columns directly.
+With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. When one scan feeds another directly, the first can run one column ahead and reuse two columns of its buffer. This preserves the order in which the reverse pass adds gradient terms.
 
 An intermediate authored plate inside another plate's cell can reuse a dense
 buffer owned by the kernel. Consecutive cells with matching axes reuse that

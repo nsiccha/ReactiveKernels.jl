@@ -13,18 +13,21 @@ end
     # Base can reduce a single row linearly (including pairwise summation).
     m > 1 && size(x.data) == (m, n) && size(dest) == (m, 1) || return false
     sentinel = length(x) + 1
+    # An entry differs from its expected value exactly when their xor is
+    # nonzero. Unlike a Bool accumulator, this integer reduction vectorizes.
     @inbounds for j in 1:n
+        base = (j - 1) * m
         offset = _column_offset(I, m, j, sentinel)
         0 <= offset <= m || return false
-        good = true
-        for i in 1:offset
-            good &= I[i, j] == sentinel
+        diff = 0
+        for k in (base + 1):(base + offset)
+            diff |= I[k] ⊻ sentinel
         end
-        start = (j - 1) * m - offset
-        for i in (offset + 1):m
-            good &= I[i, j] == start + i
+        # The rest of the column reads x's column j from its first row.
+        for k in (base + offset + 1):(base + m)
+            diff |= I[k] ⊻ (k - offset)
         end
-        good || return false
+        diff == 0 || return false
     end
     true
 end
@@ -146,13 +149,62 @@ function _column_weights!(checks, body)
     end
 end
 
-# Finish each scan in its own workspace and read hcat pieces directly.
+# A scan value has two readers. Compute the next column before its
+# consumer reads the previous one so reverse visits the consumer first.
+# A direct single use lets the producer alternate between two columns.
+function _scan_schedule(code, shifted)
+    if shifted && length(code.columns) == 2
+        producer, consumer = code.columns
+        # A read inside an hcat branch can have a shifted column index.
+        # Only a top-level read is guaranteed to use the same (i, j).
+        site = findfirst(s -> Meta.isexpr(s, :scan_read), consumer.body)
+        if site !== nothing
+            u, v = producer.buf, consumer.buf
+            push!(code.checks, :(size($u) == size($v)))
+            name = first(consumer.body[site].args)
+            consumer.body[site] = :($name = @inbounds $u[read_column + i])
+            first_setup, first_step = _scan_column_loop(code, producer; rolling = true)
+            next_setup, next_step = _scan_column_loop(code, consumer)
+            return quote
+                $first_setup
+                $next_setup
+                n = size($u, 2)
+                for step in 1:(n + 1)
+                    if step <= n
+                        j = step
+                        current = isodd(j) ? 0 : rows
+                        previous = rows - current
+                        $first_step
+                    end
+                    j = step - 1
+                    if 1 <= j <= n
+                        read_column = isodd(j) ? 0 : rows
+                        $next_step
+                    end
+                end
+            end
+        end
+    end
+    loops = Expr(:block)
+    for scan in code.columns
+        setup, body = _scan_column_loop(code, scan)
+        push!(loops.args, setup, quote
+            for j in axes($(scan.buf), 2)
+                $body
+            end
+        end)
+    end
+    loops
+end
+
+# Use the prepared scan buffers and read hcat pieces directly.
 # A trailing output, padding value and index table request a shifted sum.
 @generated function _fill_scan_columns!(dest, states::Tuple, x, tail::Vararg{Any,N}) where {N}
     code = _SweepCode(Any[], Any[], 0, Any[])
     body, result = _sweep_code!(code, x, :x, :i, :j, :own, nothing)
     length(code.columns) == length(states.parameters) || return :(false)
     N == 3 && _column_weights!(code.checks, body)
+    columns = _scan_schedule(code, N == 3)
     tests = foldl((a, b) -> :($a && $b), code.checks; init = :(axes(dest) == axes(x)))
     entry = map(s -> _sweep_indices(s, :direct), body)
     if N == 0
@@ -197,7 +249,7 @@ end
         # All scan buffers share this leading dimension. Read it once per
         # call so the differentiated loops use a single invariant stride.
         rows = size(dest, 1)
-        $(map(s -> _sweep_indices(s, :direct), code.columns)...)
+        $(_sweep_indices(columns, :direct))
         $finish
         true
     end
