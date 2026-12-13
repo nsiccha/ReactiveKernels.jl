@@ -3131,9 +3131,14 @@ function _jax_expr(ctx::_JaxContext, ::Val{:comprehension}, ex)
     gen isa Expr && gen.head === :generator ||
         _jax_error("the comprehension `", ex, "` has no JAX translation", _jax_where(ctx))
     ctx.host === nothing || return _host_comprehension(ctx, gen)
+    _jax_device_comprehension(ctx, gen, _jax_element_hint(ctx, ex))
+end
+# The JAX value of the comprehension `[gen]`, its element function named
+# from `hint`. `collect(gen)` is the same vector.
+function _jax_device_comprehension(ctx::_JaxContext, gen::Expr, hint::Symbol)
     gen.args[2] isa Expr && gen.args[2].head === :filter &&
         _jax_error("a filtered comprehension has a data-dependent length", _jax_where(ctx))
-    values, masks, count = _jax_generator_values(ctx, gen, _jax_element_hint(ctx, ex))
+    values, masks, count = _jax_generator_values(ctx, gen, hint)
     isempty(masks) && return values
     # A padded array carries one length (`_PyVal`'s `extent`), so a matrix
     # whose axes end at data has no representation; a reduction masks them.
@@ -5312,6 +5317,12 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
     if length(positional) == 1 && positional[1] isa Expr && positional[1].head === :generator &&
        haskey(_JAX_GENERATOR_REDUCTIONS, f)
         return _jax_generator_reduce(ctx, f, positional[1], kwargs)
+    end
+    # `collect(f(x) for x in xs)` is Julia's comprehension `[f(x) for x in xs]`
+    # (the host's is in `_host_call`).
+    if ctx.host === nothing && f === collect && isempty(kwargs) && length(positional) == 1 &&
+       positional[1] isa Expr && positional[1].head === :generator
+        return _jax_device_comprehension(ctx, positional[1], _jax_element_hint(ctx, ex))
     end
     # Indexing spelled as a call reads its index expressions as indexing does.
     if _jax_is_indexing(f) && length(positional) >= 2 && isempty(kwargs)
