@@ -3,7 +3,9 @@
 // LLVM 21 with Enzyme aab4671e gets n=1,7,17 right, then segfaults at n=200
 // in the recursive reverse of std::__introsort_loop. The affected generated
 // cases are unique of active doubles and label lookup with inactive integers
-// and an active scalar. Keep the crashing checks outside the test process.
+// and an active scalar. Enzyme 97e92095 (Enzyme snag
+// differentiate-or-db797494) passes every size; test_cpp_ordering.jl checks
+// the generated cases.
 //
 // From a scratch directory with this file and ENZYME set to LLVMEnzyme-21.so:
 // clang++-21 -std=c++17 -O2 -fno-exceptions -fPIC -emit-llvm -S repro_cpp_order_reverse.cpp -o sort.ll
