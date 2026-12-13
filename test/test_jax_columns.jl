@@ -189,6 +189,105 @@ end
     end
 end
 
+# The inner plate shares one width across all rows of a group. The number
+# of rows can differ between groups, independently of that width.
+@kernel jax_nested_stack(a::Float64, xs::Vector{Vector{Float64}}, ys::Vector{Vector{Float64}}) = begin
+    scores = plate(xs, ys) do x, y
+        rows = plate(x) do xi
+            row = plate(1:length(y)) do j
+                a * xi + y[j]
+            end
+            row
+        end
+        matrix = stack(rows; dims = 1)
+        size(matrix, 1) + sum(matrix)
+    end
+    total = sum(scores)
+end
+
+# A group from a nested input carries a vector of row lengths, including
+# zeroes for absent rows. Only the active rows participate in the check.
+@kernel jax_nested_columns(a::Float64, groups::Vector{Vector{Vector{Float64}}}) = begin
+    scores = plate(groups) do rows
+        if isempty(rows)
+            0.0
+        else
+            matrix = stack(rows; dims = 2)
+            columns = reduce(hcat, rows)
+            a * sum(matrix) + size(columns, 2) + sum(columns)
+        end
+    end
+    total = sum(scores)
+end
+
+# The zero-row arm carries the column count. The stack carries the row
+# count, which must survive both the branch and the matrix product.
+@kernel jax_nested_design(a::Float64, groups::Vector{Vector{Vector{Float64}}},
+                          weights::Vector{Vector{Float64}}) = begin
+    scores = plate(groups, weights) do rows, w
+        matrix = isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)
+        values = matrix * (a .* w)
+        length(values) + sum(values)
+    end
+    total = sum(scores)
+end
+
+@testset "jax_source: stack rows inside a plate" begin
+    xs = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
+    ys = [[0.5], [-1.0]]
+    have = (:a, :xs, :ys)
+    native = prepare(jax_nested_stack; have, want = :total)
+    stacked = jax_source(jax_nested_stack; have, want = :total, data = (; xs, ys))
+    groups = [[[1.0, 2.0], [3.0, 4.0]], [[8.0, -3.0]], Vector{Float64}[]]
+    columns = jax_source(jax_nested_columns; have = (:a, :groups), want = :total, data = (; groups))
+    weights = [[3.0, -4.0], [1.0, 2.0], [4.0, 2.0]]
+    design = jax_source(jax_nested_design; have = (:a, :groups, :weights), want = :total,
+                        data = (; groups, weights))
+    @test occursin("jax.vmap(", stacked.text)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        a = 0.25
+        for (x, y) in ((xs, ys), (xs[1:1], [[-1.0, 0.5]]), ([xs[1], [4.0]], ys))
+            result = rk_jax_evaluate(stacked, :kernel, (a, x, y); prepare = :arguments, grad = true)
+            @test result.value ≈ native(a, x, y)
+            derivative = Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active,
+                                         Enzyme.Active(a), Enzyme.Const(x), Enzyme.Const(y))[1][1]
+            @test result.grad ≈ derivative
+        end
+        assembled = prepare(jax_nested_columns; have = (:a, :groups), want = :total)
+        result = rk_jax_evaluate(columns, :kernel, (a, groups); prepare = :arguments, grad = true)
+        @test result.value ≈ assembled(a, groups)
+        derivative = Enzyme.autodiff(Enzyme.Reverse, assembled, Enzyme.Active,
+                                     Enzyme.Active(a), Enzyme.Const(groups))[1][1]
+        @test result.grad ≈ derivative
+
+        model = prepare(jax_nested_design; have = (:a, :groups, :weights), want = :total)
+        for (g, w) in ((groups, weights), (groups[3:3], weights[3:3]),
+                       (groups, [weights[1], weights[2], [1.0]]))
+            result = rk_jax_evaluate(design, :kernel, (a, g, w); prepare = :arguments, grad = true)
+            @test result.value ≈ model(a, g, w)
+            @test result.grad ≈ sum((sum(row .* wi) for (group, wi) in zip(g, w) for row in group);
+                                    init = 0.0)
+        end
+
+        # Julia requires equal lengths within a stack. Here the short row
+        # belongs to the group, unlike the zero-length padding above.
+        uneven = [[[1.0, 2.0], [3.0]]]
+        @test_throws DimensionMismatch stack(only(uneven); dims = 2)
+        @test_throws "stack: the vectors differ in length" begin
+            rk_jax_evaluate(columns, :kernel, (a, uneven); prepare = true, jit = false)
+        end
+        @test_throws "empty collection" begin
+            rk_jax_evaluate(stacked, :kernel, (a, [Float64[], xs[2]], ys); prepare = true, jit = false)
+        end
+        @test_throws "matrix multiplication: incompatible dimensions" begin
+            rk_jax_evaluate(design, :kernel, (a, groups, [[1.0], weights[2], weights[3]]);
+                            prepare = true, jit = false)
+        end
+    end
+end
+
 @testset "jax_source: a cell indexes a prepared vector of tuples" begin
     R = [[0.5, 1.0], [2.0], [0.1, 0.2, 0.3]]
     src = jax_source(jax_columns_cell_pairs; have = (:a, :R), want = :total, data = (; R))

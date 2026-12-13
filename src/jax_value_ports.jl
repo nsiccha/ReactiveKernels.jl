@@ -72,13 +72,26 @@ function _jax_conditional_ports(ctx, condition, a, b, T)
             ctx.scope = outer
         end
     end
-    layout = _jax_common_port_layout(ctx, last(converted[1]), last(converted[2]))
-    _jax_port_has_layout(layout) || return nothing
+    layouts = last.(converted)
+    # A branch such as isempty(rows) ? zeros(0, n) : stack(rows; dims=1)
+    # carries n on the column axis in one arm and the row count in the other.
+    # Keep both sizes in the packed matrix layout. A single extent would
+    # lose one of them, including the width of a zero-row matrix.
+    mixed = !condition.static && a.value.T === b.value.T && T isa Type &&
+            T <: Matrix{<:Number} && layouts in ((1, 2), (2, 1))
+    layout = mixed ? nothing : _jax_common_port_layout(ctx, layouts...)
+    mixed || _jax_port_has_layout(layout) || return nothing
     arms = map(converted) do (arm, _)
         outer = ctx.scope
         ctx.scope = arm.scope
         try
-            code = _jax_port_pack_as(ctx, arm.value, layout)
+            code = if mixed
+                v = _jax_bind!(ctx, :arm_array, arm.value)
+                shape = [_jax_padded_size(ctx, v, [_jax_literal(k)]).code for k in 1:2]
+                "(" * v.code * ", jnp.asarray([" * join(shape, ", ") * "], dtype=jnp.int64))"
+            else
+                _jax_port_pack_as(ctx, arm.value, layout)
+            end
             union!(outer.used, arm.scope.used)
             _JaxArm(arm.hint, arm.scope, _PyVal(code, Any))
         finally
@@ -89,19 +102,22 @@ function _jax_conditional_ports(ctx, condition, a, b, T)
         _jax_static_branch!(ctx, condition, arms..., Any)
     else
         yes, no = map(arm -> _jax_emit_arm!(ctx, arm), arms)
-        op = layout == 1 && T isa Type && T <: AbstractVector{<:Number} ?
-             _jax_helper!(ctx, "_rk_vector_cond", _JAX_VECTOR_COND) : "jax.lax.cond"
+        op = mixed ? _jax_helper!(ctx, "_rk_matrix_cond", _JAX_MATRIX_COND) :
+             layout == 1 && T isa Type && T <: Union{AbstractVector{<:Number},Matrix{<:Number}} ?
+             _jax_helper!(ctx, "_rk_row_cond", _JAX_ROW_COND) : "jax.lax.cond"
         _PyVal(op * "(" * condition.code * ", " * yes.callable * ", " * no.callable * ")", Any)
     end
     result = _jax_bind!(ctx, :branch, value)
+    mixed && return _PyVal(result.code * "[0]", T, false, result.code * "[1]",
+                           result.code * "[2]", 3, _JaxPackedMatrix())
     _jax_port_unpack(ctx, result.code, T, layout)
 end
 
 # The branches can have different storage widths, for example an empty
 # vector and the compacted rows of a group. Shape evaluation determines a
 # common capacity without running either numerical branch.
-const _JAX_VECTOR_COND = """
-def _rk_vector_cond(predicate, yes, no):
+const _JAX_ROW_COND = """
+def _rk_row_cond(predicate, yes, no):
     yes_width = jax.eval_shape(yes)[0].shape[0]
     no_width = jax.eval_shape(no)[0].shape[0]
     if yes_width == no_width:
@@ -111,7 +127,29 @@ def _rk_vector_cond(predicate, yes, no):
     def at_width(arm):
         values, length = arm()
         mode = "edge" if values.shape[0] else "constant"
-        return jnp.pad(values, (0, width - values.shape[0]), mode=mode), length
+        padding = ((0, width - values.shape[0]),) + ((0, 0),) * (values.ndim - 1)
+        return jnp.pad(values, padding, mode=mode), length
 
     return jax.lax.cond(predicate, lambda: at_width(yes), lambda: at_width(no))
+"""
+
+# Opposite padded axes: packing in Julia order costs the larger arm's
+# storage, never the product of two independent maxima. The static row
+# bound is useful for a matrix-vector product even when there are no columns.
+const _JAX_MATRIX_COND = """
+def _rk_matrix_cond(predicate, yes, no):
+    a, b = jax.eval_shape(yes)[0], jax.eval_shape(no)[0]
+    capacity = max(a.size, b.size, 1)
+
+    def packed(arm):
+        matrix, shape = arm()
+        if not matrix.size:
+            return jnp.zeros((capacity,), dtype=matrix.dtype), shape
+        rows = jnp.maximum(shape[0], 1)
+        n = shape[0] * shape[1]
+        pos = jnp.minimum(jnp.arange(capacity), jnp.maximum(n - 1, 0))
+        return jnp.where(n > 0, matrix[pos % rows, pos // rows], 0), shape
+
+    block, shape = jax.lax.cond(predicate, lambda: packed(yes), lambda: packed(no))
+    return block, shape, max(a.shape[0], b.shape[0])
 """
