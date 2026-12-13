@@ -23,6 +23,13 @@
   quantiles are unchanged. A truncated density can still throw `DomainError`
   or return `NaN` when its normalizing probability uses invalid parameters.
 
+  At an observation of `±Inf` or `NaN`, the zero gradient also needs
+  Enzyme's select repairs `select_strong_zero`, `select_nonfinite_products`
+  and `strong_zero_rules`. These are on Enzyme's dogfood line. With
+  registered Enzyme 0.13.221, an invalid `nu` gives a `NaN` derivative in
+  `chi_squared`'s observation slot at a `NaN` observation, and in
+  `student_t`'s scale slot at an infinite or `NaN` observation.
+
 ## 0.1.30
 
 - Every alternative producer in the law kernels is declared with `@recipe`,
