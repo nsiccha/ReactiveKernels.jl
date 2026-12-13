@@ -94,6 +94,82 @@ end
     end
 end
 
+# The gathered sum changes the cell plan even though the range is a
+# separate recipe. Its length determines the columns of the weights, while
+# each index vector determines the number of rows of the product.
+@kernel function jax_grouped_range(z::Matrix{Float64}, groups::Vector{Vector{Int}},
+                                   shapes::Vector{Vector{Int}})
+    cells = plate(groups, shapes, Ref(z)) do g, dims, table
+        indices = 1:prod(dims)
+        weights = 2.0 .* transpose(indices)
+        rows = table[g, :]
+        products = vec(sum(weights .* rows; dims = 2))
+        sum(products)
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "A grouped row sum prepares its data-only range and matrix" begin
+    have = (:z, :groups, :shapes)
+    native = prepare(jax_grouped_range; have, want = :total)
+    small = (; groups = [[2, 1, 2], [1]], shapes = [[2, 3], [6]])
+    larger = (; groups = [[2, 1, 2, 1], Int[], [1, 2, 1], [1]],
+                shapes = [[2, 4], [8], [2, 2, 2], [4, 2]])
+    source(data) = jax_source(jax_grouped_range; have, want = :total, data)
+    src = source(small)
+    @test haskey(src.prepared, :weights)
+    @test src.text == source(larger).text
+    if rk_jax_available()
+        for data in (small, larger, (; groups = [Int[]], shapes = [[3]]))
+            k = prod(first(data.shapes))
+            z = reshape(sin.(1:2k), 2, k)
+            args = (z, data.groups, data.shapes)
+            result = rk_jax_evaluate(src, :kernel, args; prepare = :arguments, grad = :joint)
+            @test result.value ≈ native(args...)
+            @test result.joint_value ≈ result.value
+            # Each occurrence of row i contributes its weights to that row.
+            counts = [sum(count(==(i), g) for g in data.groups) for i in axes(z, 1)]
+            @test reduce(hcat, result.grad)' ≈ counts * (2.0 .* (1:k))'
+        end
+    end
+end
+
+# Column scaling in a preceding cell computation must leave the table's
+# row count available for the gather, even with a padded scale vector.
+@kernel function jax_scaled_gather(a::Float64, tables::Vector{Matrix{Float64}},
+                                   scales::Vector{Vector{Float64}}, groups::Vector{Vector{Int}})
+    cells = plate(tables, scales, groups, Ref(a)) do m, s, g, x
+        z = x .* m
+        scaled = z .* transpose(s)
+        rows = scaled[g, :]
+        sum(rows)
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "A grouped gather checks column scales and retains table row counts" begin
+    have = (:a, :tables, :scales, :groups)
+    data = (; tables = [[1.0 2.0 3.0; 4.0 5.0 6.0], [1.0 2.0 4.0]],
+              scales = [[2.0, 3.0, 4.0], [5.0]], groups = [[2, 1, 2], [1]])
+    single = (; tables = [reshape([2.0, 1.0], 2, 1)], scales = [[3.0, 5.0]], groups = [[2, 1]])
+    native = prepare(jax_scaled_gather; have, want = :total)
+    src = jax_source(jax_scaled_gather; have, want = :total, data)
+    @test src.text == jax_source(jax_scaled_gather; have, want = :total, data = single).text
+    if rk_jax_available()
+        for d in (data, single)
+            args = (0.25, d.tables, d.scales, d.groups)
+            result = rk_jax_evaluate(src, :kernel, args; prepare = :arguments, grad = true)
+            @test result.value ≈ native(args...)
+            @test result.grad ≈ native(1.0, d.tables, d.scales, d.groups)
+        end
+        bad = (0.25, data.tables, [[2.0, 3.0, 4.0], [2.0, 4.0]], data.groups)
+        @test_throws DimensionMismatch native(bad...)
+        @test_throws "DimensionMismatch" rk_jax_evaluate(src, :kernel, bad; prepare = :arguments)
+    end
+end
+
 # The plan rewrite (`_lane_fuse_gathered_sums`) is the one recognizer: what it
 # fuses is read in blocks, whichever spelling the source uses, also when the
 # gathered rows have another reader, which then reads them as gathered.

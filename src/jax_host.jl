@@ -3066,21 +3066,26 @@ function _jax_cell_data!(mod::_JaxModule, split, rp::Plan)
 end
 
 # The error `e` of a module function `rp` (the residual plan of `split`)
-# raised by a data-only recipe of a top-level plate's cell: a
+# raised by a data-only recipe of a top-level plate's cell, or by a
+# gathered row sum needing its data-only matrix prepared: a
 # `_CellHostNeeded` for it, or, when `prepare_data` has no host translation
 # of it either, the error naming both reasons. `nothing` for any other.
 function _jax_cell_failure(mod::_JaxModule, split, rp::Plan, e::JAXEmissionError)
     path = get(mod.failure_paths, e, nothing)
     (path === nothing || length(path) < 2) && return nothing
-    (outer, plate), (cell, recipe) = path[1], path[2]
+    (outer, plate), (emitted, recipe) = path[1], path[2]
     # Shared entries emit a union plan of the same graph. Its selected
     # recipe still identifies this residual plan's plate exactly.
     same_plan = outer === rp || (outer.graph === rp.graph &&
                                 any(r -> r.id == plate.id, rp.recipes))
     # A partitioned plate (`jax_lanes.jl`) emits its original cell per pattern.
     plate_op = plate.op isa _JaxLanePlate ? plate.op.plate : plate.op
-    same_plan && plate_op isa _AuthoredPlateOp && cell === plate_op.kernel.plan ||
-        return nothing
+    same_plan && plate_op isa _AuthoredPlateOp || return nothing
+    # Fusing a gathered row sum can give the emitted cell a new plan. It
+    # keeps the graph and recipe ids. Check the id and its data dependencies
+    # in the plan that _jax_cell_split will actually split.
+    cell = plate_op.kernel.plan
+    emitted.graph === cell.graph || return nothing
     plate.op isa _JaxLanePlate && (plate = plate.op.recipe)
     length(cell.have) == length(plate.inputs) || return nothing
     g = rp.graph
@@ -3089,7 +3094,17 @@ function _jax_cell_failure(mod::_JaxModule, split, rp::Plan, e::JAXEmissionError
     bound = Set{ValueId}(canon_id(cg, cell.have[i].id) for i in eachindex(plate.inputs)
                          if canon_id(g, plate.inputs[i].id) in prepared)
     pre, _, _ = _partial_split(cell, bound)
-    any(x -> x.id == recipe.id, pre) || return nothing
+    if !any(x -> x.id == recipe.id, pre)
+        # A gathered row sum can mix a parameter table with a data matrix
+        # padded along its columns. The product then needs both that width
+        # and the index vector's row count. Prepare the matrix at its actual
+        # shape so the gather and reduction can share the row axis.
+        recipe.op isa _GatheredRowSum || return nothing
+        matrix = get(cell.producer, canon_id(cg, first(recipe.inputs).id), nothing)
+        matrix in pre || return nothing
+        haskey(mod.cell_reasons, (plate.id, matrix.id)) && return nothing
+        return _CellHostNeeded(plate.id, matrix.id, e)
+    end
     reason = get(mod.cell_reasons, (plate.id, recipe.id), nothing)
     reason === nothing && return _CellHostNeeded(plate.id, recipe.id, e)
     JAXEmissionError(rstrip(e.message, '.') * ". The recipe reads data alone, and " *

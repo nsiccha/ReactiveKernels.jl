@@ -312,10 +312,9 @@ end
 # expression of their extents, valid wherever they are. Lengths Julia
 # refuses to broadcast (two lengths other than one differ) raise its
 # `DimensionMismatch` when the module runs. Operands padding
-# different axes by different extents (`x .* s'`) would need an extent per
-# axis: they are returned as
-# they are, so a broadcast of them records no padded axes and a reduction of
-# it raises.
+# different axes by different extents (`x .* s'`) need an extent per axis
+# unless one axis has a common width. Without that width a broadcast
+# records no padded axes and a reduction of it raises.
 #
 # An unpadded array beside them (`x .- M` with `x` a ragged row and `M` a
 # matrix) has its own length along the padded axis, which Julia's broadcast
@@ -398,6 +397,28 @@ function _jax_common_extent(ctx, args::Vector{_PyVal}; unpadded::Bool = false, e
     ctx.host === nothing || return args
     padded = [a for a in args if !isempty(a.extent)]
     isempty(padded) && return args
+    # In the common-column layout a table padded along its rows supplies
+    # the width for a transposed vector. Fit that vector to the columns,
+    # leaving only the table's row count for a subsequent gather. If the
+    # table has just one column, the vector itself must fill the width.
+    if unpadded && !equal_sizes && length(args) == length(padded) == 2 &&
+       haskey(ctx.mod.helper_names, :common_matrix_columns)
+        for (i, j) in ((1, 2), (2, 1))
+            table = args[j]
+            _jax_adjoint_vector(args[i].T) && table.T isa Type &&
+                table.T <: AbstractMatrix{<:Number} && _jax_padded_axes(table) == 1 || continue
+            row = _jax_bind!(ctx, :scale, args[i])
+            width = _jax_unpadded_length(ctx, table, 2)
+            n = row.extent
+            valid = "(($n == $(row.code).shape[0]) if $width == 1 else (($n == 1) | ($n == $width)))"
+            _jax_masked_check(ctx, _PyVal(valid, Bool), repr(_JAX_BROADCAST_MISMATCH *
+                " (the broadcast needs a common column count)"))
+            fit = _jax_helper!(ctx, "_rk_fit_length", _JAX_FIT_LENGTH)
+            aligned = copy(args)
+            aligned[i] = _PyVal("$fit($(row.code), $n, 0, $width)", row.T)
+            return aligned
+        end
+    end
     several = length(unique(a.extent for a in padded)) > 1
     masks = unique(_jax_padded_axes(a) for a in padded)
     if !(length(masks) == 1 && only(masks) != 0)
@@ -7673,8 +7694,10 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(vec), args::Vector{_PyVal
     entries = _jax_fresh(ctx, :entries)
     _jax_emit!(ctx, entries * " = jnp.ravel(" * x.code * ", order=\"F\")[jnp.argsort(" *
                     "jnp.logical_not(" * valid * "), stable=True)]")
-    _PyVal("jnp.where(jnp.arange(" * entries * ".shape[0]) < " * count * ", " * entries * ", " *
-           entries * "[" * count * " - 1])", Vector{E}, false, count)
+    # When every cell has zero rows there is no storage to pad. Even an
+    # empty jnp.where would trace the read of the last entry.
+    _PyVal("($entries if $entries.size == 0 else jnp.where(jnp.arange($entries.size) < " *
+           "$count, $entries, $entries[$count - 1]))", Vector{E}, false, count)
 end
 # An array of records (tuples or named tuples) is stored as the tuple of its
 # fields' arrays, the array's axes leading each (a plate's records over a
