@@ -1989,15 +1989,16 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
             axes = _jax_whole_padded_slice(x, parts, keeps_dims)
             axes === nothing &&
                 _jax_error("slicing a padded group vector has no JAX translation", _jax_where(ctx))
+            _jax_array_bounds!(ctx, x, parts, values, nothing)
             return _PyVal(_py_atom(x.code) * "[" * join(parts, ", ") * "]", T, false, x.extent,
                           "", axes)
         end
         return _jax_gather_result(ctx, x, parts, T, values, kept; target)
     end
-    v = _jax_gather_result(ctx, x, parts, T, values, kept; target)
     # A scalar index into an axis that may be empty, in code that may never
     # run (`_jax_empty_axis_access`).
     access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
+    v = _jax_gather_result(ctx, x, parts, T, values, kept; target, access)
     target && return _jax_empty_axis_target(v, access)
     kept == 0 || return _jax_empty_axis_read(ctx, x, parts, v, access)
     hoisted = _jax_entry_before_branch(ctx, x, parts, v, access)
@@ -2148,49 +2149,68 @@ function _jax_padded_gather_axis(x::_PyVal, values; target::Bool = false)
     _jax_padded_axes(x) == 1 << (d - 1) ? d : nothing
 end
 
+# Dense integer indices in JAX wrap at zero and clamp past the end. Julia
+# checks the original one-based position, including on an indexed write.
+# Trace-static indices can use the shape directly. An induction variable
+# whose entire range fits needs no device check for that trace.
+function _jax_array_bounds!(ctx, x, parts, values, access)
+    ctx.host === nothing && eltype(x.T) <: Number || return
+    for (dim, i) in enumerate(values)
+        i === nothing && continue
+        i.T isa Type && _jax_eltype(i.T) <: Integer || continue
+        padded = !iszero(_jax_padded_axes(x) & (1 << (dim - 1)))
+        n = padded ? x.extent : _jax_dim_code(ctx, x, dim)
+        scalar = !_jax_is_array(i.T)
+        # On a nonempty axis both endpoints exist. The empty-axis check
+        # already guards this read and can move with it before a branch.
+        access !== nothing && scalar && i.static && i.code in ("1", n) && continue
+        index = _py_atom(i.code)
+        # A mask gathers at its zero-based positions. An authored integer
+        # or integer array uses one-based positions. Ignore padding slots.
+        one = scalar || parts[dim] != i.code
+        valid = one ? "(($index >= 1) & ($index <= $n))" : "(($index >= 0) & ($index < $n))"
+        if !scalar
+            mask = _jax_padded_mask(i)
+            mask === nothing || (valid = "jnp.where($mask, $valid, True)")
+            valid = "jnp.all($valid)"
+        elseif access !== nothing
+            # The empty-axis stand-in reports the error at the original read.
+            valid = "($n == 0 or $valid)"
+        end
+        message = !scalar && (padded || !isempty(i.extent)) ?
+            repr("BoundsError: index outside selected row") : repr("BoundsError: index outside array axis $dim")
+        _jax_check_once!(ctx, valid, message) do
+            bounds = padded || !scalar ? nothing : _jax_static_integer_bounds(i)
+            if bounds !== nothing
+                lo, hi = bounds
+                lo == "1" && hi == n && return
+                within = "(($lo) >= 1 and ($hi) <= $n)"
+                access === nothing || (within = "($n == 0 or $within)")
+                check = _jax_masked_check_expr(ctx, _PyVal(valid, Bool), message)
+                _jax_emit!(ctx, "if not $within: $check")
+                _JAX_EFFECTS[] += 1
+                i.static && (_JAX_STATIC_EFFECTS[] += 1)
+            else
+                mark = length(ctx.scope.lines)
+                _jax_masked_check(ctx, _PyVal(valid, Bool), message)
+                _jax_unless_cell_verdict!(ctx, mark, () ->
+                    _jax_index_check_proof(ctx, i, one, n, !padded))
+            end
+        end
+    end
+end
+
 # The index vector determines how many rows of the gathered array are valid.
 # A single advanced index beside basic slices keeps its axis. Multiple array
 # indices would select pairs in JAX, whereas Julia selects their product.
-function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept::Int; target=false)
+function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept::Int;
+                            target=false, access=nothing)
     source = _py_atom(x.code)
     code = source * "[" * join(parts, ", ") * "]"
-    target && return _PyVal(code, T)
     selected = _jax_guarded_cell_row(ctx, x, values; target)
     selected === nothing || return _PyVal(first(selected), T)
-    # A vector's one index, or the index array along a padded matrix's rows.
-    d = length(values) == 1 ? (x.T <: AbstractVector{<:Number} ? 1 : nothing) :
-        !isempty(x.extent) && eltype(x.T) <: Number ? _jax_padded_gather_axis(x, values) : nothing
-    if ctx.host === nothing && d !== nothing
-        i = values[d]
-        if i !== nothing && i.T isa Type && i.T <: AbstractArray{<:Integer} && !_jax_logical(i.T) &&
-           (!isempty(x.extent) || !isempty(i.extent))
-            # A selected row's logical length can be smaller than its storage.
-            # Check only authored indices; padding and untaken cells read none.
-            n = isempty(x.extent) ? source * ".shape[0]" : x.extent
-            # A `Bool` mask gathers at its zero-based positions, which are the
-            # gather's part itself; an authored index is one-based (`i - 1`).
-            valid = parts[d] == i.code ?
-                "((" * i.code * " >= 0) & (" * i.code * " < " * n * "))" :
-                "((" * i.code * " >= 1) & (" * i.code * " <= " * n * "))"
-            mask = _jax_padded_mask(i)
-            mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
-            mark = length(ctx.scope.lines)
-            _jax_masked_check(ctx, _PyVal("jnp.all(" * valid * ")", Bool),
-                              repr("BoundsError: index outside selected row"))
-            _jax_unless_cell_verdict!(ctx, mark, () ->
-                _jax_index_check_proof(ctx, i, parts[d] != i.code, n, isempty(x.extent)))
-        end
-        # Julia checks the other indices too. They read axes without padding,
-        # where the gather would clamp a position past the end. A position
-        # known while tracing is checked then.
-        for (dim, v) in enumerate(values)
-            (dim == d || v === nothing || !(v.T isa Type && v.T <: Integer)) && continue
-            j = _py_atom(v.code)
-            valid = "((" * j * " >= 1) & (" * j * " <= " * _jax_dim_code(ctx, x, dim) * "))"
-            _jax_call(ctx, _runtime_check, [_PyVal(valid, Bool, v.static),
-                _PyVal(repr("BoundsError: index outside array axis " * string(dim)), BoundsError)])
-        end
-    end
+    _jax_array_bounds!(ctx, x, parts, values, access)
+    target && return _PyVal(code, T)
     array_index(v) = v !== nothing && _jax_is_array(v.T)
     k = findfirst(v -> array_index(v) && !isempty(v.extent), values)
     # A padded matrix stores no rows when every cell's matrix has none, and
@@ -2347,6 +2367,16 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
                     _PyVal("jnp.arange(" * lo.code * ", " * _jax_plus_one(hi) * ")",
                            UnitRange{Int}, true))
         end
+        if _jax_known(ctx, lo) && _jax_known(ctx, hi) && isempty(x.extent)
+            n = _jax_dim_code(ctx, x, dim)
+            a, b = _py_atom(lo.code), _py_atom(hi.code)
+            _jax_call(ctx, _runtime_check, [
+                _PyVal("(($b < $a) or (1 <= $a and $b <= $n))", Bool, true),
+                _PyVal(repr("BoundsError: range exceeds array bounds"), BoundsError)])
+            # A negative Python stop counts from the end. Julia's range is
+            # empty whenever its stop precedes its start.
+            return ("(" * _jax_minus_one(lo) * " if $a <= $b else 0):($b if $a <= $b else 0)", 1, nothing)
+        end
         return (_jax_minus_one(lo) * ":" * hi.code, 1, nothing)
     end
     i = _jax_bound_expr(ctx, x, dim, index)
@@ -2354,7 +2384,7 @@ function _jax_index_part(ctx::_JaxContext, x::_PyVal, dim::Int, index; target::B
     # `Bool <: Integer`, but a `Bool` index is no position: an array selects
     # with a mask of them, and refuses a single one, as Julia does.
     i.T === Bool && _jax_bool_index_error(ctx, index)
-    _jax_logical(i.T) && return _jax_mask_part(ctx, x, i; target)
+    _jax_logical(i.T) && return _jax_mask_part(ctx, x, i, dim; target)
     if _jax_is_scalar(i.T) && i.T <: Integer
         return (ctx.host === nothing ? _jax_minus_one(i) : _host_position(ctx, i), 0, i)
     end
@@ -2414,12 +2444,17 @@ _jax_bool_index_error(ctx::_JaxContext, index) =
 # count as the extent that reductions mask by. A write's padding is past the
 # end, where JAX drops the update, so an all-false mask writes nothing. A
 # padded mask counts only its valid entries.
-function _jax_mask_part(ctx::_JaxContext, x::_PyVal, i::_PyVal; target::Bool = false)
+function _jax_mask_part(ctx::_JaxContext, x::_PyVal, i::_PyVal, dim::Int; target::Bool = false)
     ndims(i.T) == 1 || _jax_error("a rank-", ndims(i.T), " `Bool` mask beside other indices",
                                   _jax_where(ctx))
     ctx.host === nothing || return ("np.asarray(" * i.code * ", dtype=bool)", 1, i)
     _jax_ragged(x.T) && _jax_error("a `Bool` mask of the groups of a ragged value has no ",
                                    "JAX translation", _jax_where(ctx))
+    count_x = iszero(_jax_padded_axes(x) & (1 << (dim - 1))) ? _jax_dim_code(ctx, x, dim) : x.extent
+    count_i = isempty(i.extent) ? _jax_dim_code(ctx, i, 1) : i.extent
+    count_x == count_i || _jax_call(ctx, _runtime_check, [
+        _PyVal("($count_x == $count_i)", Bool, isempty(i.extent) && isempty(x.extent)),
+        _PyVal(repr("BoundsError: mask length differs from array axis $dim"), BoundsError)])
     valid = isempty(i.extent) ? i.code : "jnp.logical_and(" * i.code * ", " * _jax_mask(i) * ")"
     mask = _jax_bind!(ctx, :mask, _PyVal(valid, Vector{Bool}))
     n = _py_atom(mask.code) * ".shape[0]"
@@ -4681,6 +4716,7 @@ function _jax_declared_conversion(ctx, T, x::_PyVal)
     end
     E = T <: AbstractArray ? eltype(T) : T
     F = S isa Type && S <: AbstractArray ? eltype(S) : S
+    (E === BigInt || F === BigInt) && _jax_bigint_error(ctx)
     rank = T <: AbstractArray ? (try ndims(T) catch; nothing end) : 0
     compatible = T <: Number && S isa Type && S <: Real ||
         T <: Array && S isa Type && S <: AbstractArray &&
@@ -6405,11 +6441,17 @@ function _jax_nonnegative_result(ctx::_JaxContext, f, args::Vector{_PyVal})
     f === max && length(args) >= 2 && return any(a -> _jax_nonnegative(ctx, a), args)
     false
 end
-function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
-    # Julia rejects negative real inputs; NaN and signed zero are valid.
+const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
+    typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
+function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
+    # Test for a violation so that NaN propagates as it does in Julia.
     # Padded broadcast storage contains no authored scalar invocations.
     api = x.static || ctx.host !== nothing ? "np" : "jnp"
-    valid = api * ".logical_not(" * _py_atom(x.code) * " < 0)"
+    bounded = f in (asin, acos, atanh)
+    lower = bounded || f === log1p ? -1 : f === acosh ? 1 : 0
+    a = _py_atom(x.code)
+    invalid = bounded ? "(($a < -1) | ($a > 1))" : "$a < $lower"
+    valid = "$api.logical_not($invalid)"
     mask = _jax_padded_mask(x)
     mask === nothing || (valid = api * ".where(" * replace(mask, "jnp." => api * ".") * ", " * valid * ", True)")
     # A constant operand (`sqrt(2.0)`, `sqrt(2 / π)`) is decided while
@@ -6418,27 +6460,28 @@ function _jax_real_sqrt(ctx::_JaxContext, x::_PyVal)
     literal = x.static && mask === nothing ? _jax_constant_real(x.code) : nothing
     # So is an operand a condition it runs under bounds (`sqrt(x)` where
     # `x > 0`, `sqrt(-x)` where `x < 0`): a check would never fail.
-    proven = ctx.host === nothing && !x.static &&
+    proven = lower <= 0 && !bounded && ctx.host === nothing && !x.static &&
         (_jax_nonnegative(ctx, x) || !_jax_is_array(x.T) && _jax_guarded_nonnegative(ctx, x.code))
-    if !proven && (literal === nothing || literal < 0)
+    if !proven && (literal === nothing || literal < lower || bounded && literal > 1)
         mark = length(ctx.scope.lines)
+        reason = bounded ? "outside [-1, 1]" : lower == 0 ? "of a negative real value" : "below $lower"
         _jax_call(ctx, _runtime_check, [_PyVal(literal === nothing ? api * ".all(" * valid * ")" : "False",
                                                Bool, x.static),
-            _PyVal(repr("DomainError: sqrt of a negative real value"), DomainError)])
-        literal === nothing && !x.static &&
+            _PyVal(repr("DomainError: $f $reason"), DomainError)])
+        lower == 0 && literal === nothing && !x.static &&
             _jax_unless_cell_verdict!(ctx, mark, () -> _jax_nonnegative_proof(ctx, x))
     end
-    code = "jnp.sqrt(" * x.code * ")"
-    # A broadcast hands its whole operand (`sqrt.(g.scale)`): the result is
-    # the array of its entries' square roots, not Julia's `sqrt` of an array.
-    _jax_is_array(x.T) || return _jax_result(sqrt, [x], code)
-    _jax_typed_result(Array{_jax_return_type(sqrt, Any[eltype(x.T)]),ndims(x.T)}, [x], code)
+    code = _JAX_ELEMENTWISE[f] * "(" * x.code * ")"
+    # A broadcast hands its whole operand. Julia's result type then comes
+    # from the scalar method, even for matrices with their own log and sqrt.
+    _jax_is_array(x.T) || return _jax_result(f, [x], code)
+    _jax_typed_result(Array{_jax_return_type(f, Any[eltype(x.T)]),ndims(x.T)}, [x], code)
 end
-function _jax_elementwise_call(ctx::_JaxContext, ::typeof(sqrt), args::Vector{_PyVal})
+function _jax_elementwise_call(ctx::_JaxContext, f::_JaxRealDomainFunction, args::Vector{_PyVal})
     length(args) == 1 || return nothing
     x = only(args)
     x.T isa Type && x.T <: Real || return nothing
-    _jax_real_sqrt(ctx, x)
+    _jax_real_domain(ctx, f, x)
 end
 
 function _jax_elementwise_call(ctx::_JaxContext, ::typeof(copysign), args::Vector{_PyVal})
@@ -6618,6 +6661,61 @@ function _jax_array_arithmetic(ctx::_JaxContext, f, args::Vector{_PyVal})
     T = _jax_return_type(f, Any[a.T for a in args])
     _PyVal(v.code, T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
+# Check only the applications Julia would make. Under broadcast a scalar
+# argument can be paired with an empty or padded array.
+function _jax_binary_domain!(ctx, api, valid, message, error, broadcast)
+    if broadcast !== nothing
+        T, extent, axes = broadcast
+        mask = _jax_padded_mask(_PyVal(valid, T, false, extent, "", axes))
+        mask === nothing || (valid = "$api.where($mask, $valid, True)")
+    end
+    _jax_call(ctx, _runtime_check, [
+        _PyVal("$api.all($valid)", Bool, api == "np"), _PyVal(repr(message), error)])
+end
+
+# A *runtime* negative integer exponent on an integer base is a domain
+# error except for the units. A literal exponent goes through literal_pow
+# instead (2^-2 == 0.25). For the units only the parity matters.
+function _jax_power_code(ctx, x, p; broadcast = nothing)
+    X, P = _jax_eltype(x.T), _jax_eltype(p.T)
+    api = ctx.host !== nothing || x.static && p.static ? "np" : "jnp"
+    base, exponent = _py_atom(x.code), _py_atom(p.code)
+    if X isa Type && X <: Integer && P isa Type && P <: Signed && !_jax_nonnegative(ctx, p)
+        unit = X <: Signed ? "(($base == 1) | ($base == -1))" : "($base == 1)"
+        valid = "(($exponent >= 0) | $unit)"
+        _jax_binary_domain!(ctx, api, valid, "DomainError: cannot raise an integer to a negative power",
+                            DomainError, broadcast)
+        return "$api.power($base, $api.where($exponent < 0, $exponent % 2, $exponent))"
+    elseif X isa Type && X <: Real && P isa Type && P <: AbstractFloat && !_jax_nonnegative(ctx, x)
+        # Julia rejects a finite, nonintegral real exponent on a negative
+        # base. NaN propagates and infinite exponents have limiting values.
+        literal = p.static ? _jax_constant_real(p.code) : nothing
+        if literal === nothing || !isinteger(literal)
+            fractional = "($api.isfinite($exponent) & ($api.trunc($exponent) != $exponent))"
+            valid = "$api.logical_not(($base < 0) & $fractional)"
+            _jax_binary_domain!(ctx, api, valid, "DomainError: negative base with a fractional power",
+                                DomainError, broadcast)
+        end
+    end
+    _py_infix("**", [x.code, p.code])
+end
+
+function _jax_integer_divisor!(ctx, f, x, y; broadcast = nothing)
+    X, Y = _jax_eltype(x.T), _jax_eltype(y.T)
+    X isa Type && X <: Integer && Y isa Type && Y <: Integer || return
+    b = y.static ? _jax_constant_real(y.code) : nothing
+    overflow = f === div && X === Y && X <: Signed && isbitstype(X)
+    b !== nothing && b != 0 && !(overflow && b == -1) && return
+    api = ctx.host !== nothing || x.static && y.static ? "np" : "jnp"
+    u, v = _py_atom(x.code), _py_atom(y.code)
+    valid = "($v != 0)"
+    if overflow
+        valid = "($valid & (($u != $(typemin(X))) | ($v != -1)))"
+    elseif broadcast !== nothing && _jax_is_array(x.T)
+        valid = "$api.broadcast_arrays($u, $valid)[1]"
+    end
+    _jax_binary_domain!(ctx, api, valid, "DivideError: integer division error", DivideError, broadcast)
+end
 function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     if any(a -> _jax_eltype(a.T) === Char, args)
         # A character's storage is not its numeric value. Mixed comparison
@@ -6637,6 +6735,12 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         length(args) >= 2 || return nothing
         f in ((+), (-)) && all(a -> _jax_is_array(a.T), args) &&
             return _jax_array_arithmetic(ctx, f, args)
+        # A literal zero divisor would make Python raise before JAX sees
+        # Julia's floating division. Keep Inf, -Inf and NaN in the result.
+        if f === (/) && length(args) == 2 && args[2].static &&
+           _jax_constant_real(args[2].code) == 0
+            return _jax_elementwise_result(f, args, "jnp.divide(" * _jax_args(args) * ")")
+        end
         return _jax_elementwise_result(f, args, _py_infix(op, [a.code for a in args]))
     end
     if f === (*) && any(a -> a.T isa Type && a.T <: AbstractString, args)
@@ -6647,8 +6751,9 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         return _jax_elementwise_result(f, args, _py_infix("*", [a.code for a in args]))
     end
     if f === (^) && length(args) == 2 && !_jax_is_array(args[1].T)
-        return _jax_result(f, args, _py_infix("**", [args[1].code, args[2].code]))
+        return _jax_result(f, args, _jax_power_code(ctx, args...))
     end
+    f in (rem, mod) && length(args) == 2 && _jax_integer_divisor!(ctx, f, args...)
     v = _jax_elementwise_call(ctx, f, args)
     v === nothing || return v
     name = _jax_elementwise_name(ctx, f, args)
@@ -6872,6 +6977,14 @@ ragged metadata, with the executable `examples/jax_translations.jl` example.
 """
 _jax_function_call(ctx::_JaxContext, f, args::Vector{_PyVal}) =
     _jax_traceable_or_lowered(ctx, f, args)
+_jax_bigint_error(ctx) = _jax_error(
+    "JAX cannot represent arbitrary-precision BigInt values. Use a fixed-width ",
+    "integer if the values fit, or run the kernel natively", _jax_where(ctx))
+function _jax_function_call(ctx::_JaxContext, ::typeof(big), args::Vector{_PyVal})
+    length(args) == 1 && only(args).T isa Type && only(args).T <: Integer &&
+        _jax_return_type(big, Any[only(args).T]) === BigInt && _jax_bigint_error(ctx)
+    _jax_traceable_or_lowered(ctx, big, args)
+end
 function _jax_traceable_or_lowered(ctx::_JaxContext, f, args::Vector{_PyVal})
     # Recorded/provider source preserves the authored diagnostic even when
     # Julia infers that the helper never returns.
@@ -7535,6 +7648,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(div), args::Vector{_PyVal
     length(args) == 2 && all(a -> a.T isa Type && a.T <: Integer, args) ||
         return _jax_traceable_or_lowered(ctx, div, args)
     a, b = args
+    _jax_integer_divisor!(ctx, div, a, b)
     if _jax_known(ctx, a) && _jax_known(ctx, b)
         code = "(abs(" * a.code * ") // abs(" * b.code * ") * (1 if (" * a.code * " >= 0) == (" *
                b.code * " >= 0) else -1))"
@@ -7837,6 +7951,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(_plate_repeated_logsumexp
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(length), args::Vector{_PyVal})
     x = only(args)
+    x.T isa Type && x.T <: Number && return _jax_literal(1)
     ctx.host === nothing || return _host_length(ctx, x)
     _jax_group_rows(x) && return _jax_integer_interval(
         _PyVal(x.field_extents[1], Int), "0", _py_atom(x.code) * ".shape[0]")
@@ -7869,6 +7984,7 @@ end
 # is data has no static shape entry.
 function _jax_function_call(ctx::_JaxContext, ::typeof(size), args::Vector{_PyVal})
     x = args[1]
+    length(args) == 1 && x.T isa Type && x.T <: Number && return _PyVal("()", Tuple{}, true)
     if _jax_outer_rows(x) || _jax_group_rows(x)
         n = _jax_function_call(ctx, length, [x])
         length(args) == 1 && return _PyVal("(" * n.code * ",)", Tuple{Int}, n.static)
@@ -8294,7 +8410,6 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(reduce), args::Vector{_
     if flat === nothing
         # Different cells in a vmap can produce different lengths. Gather in
         # native concatenation order and carry the valid count out of the cell.
-        ctx.mod.helper_names[:bounded_concatenation] = true
         return _jax_index_values(ctx, _PyVal("jnp.ravel(" * padded.code * ")", Vector{E}),
                                   [_PyVal("jnp.ravel(" * mask * ")", Vector{Bool})])
     end
@@ -8559,7 +8674,7 @@ function _jax_index_values(ctx::_JaxContext, x::_PyVal, indices::Vector{_PyVal})
         elseif i.T === Bool
             _jax_bool_index_error(ctx, i.code)
         elseif _jax_logical(i.T)
-            part, _, gathered[k] = _jax_mask_part(ctx, x, i)
+            part, _, gathered[k] = _jax_mask_part(ctx, x, i, k)
             push!(parts, part); kept += 1
         elseif i.T isa Type && i.T <: Integer
             push!(parts, _jax_minus_one(i))
@@ -9075,8 +9190,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
                  for (a, ref) in zip(values, referenced)]
     E = _jax_return_type(f, eltypes)
     T = R == 0 ? E : Array{E,R}
-    if f === sqrt && length(meta) == 1 && only(eltypes) <: Real && !any(referenced)
-        v = _jax_real_sqrt(ctx, only(meta))
+    if f isa _JaxRealDomainFunction && length(meta) == 1 && only(eltypes) <: Real && !any(referenced)
+        v = _jax_real_domain(ctx, f, only(meta))
         return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
     end
@@ -9100,9 +9215,18 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     if direct_char && (haskey(_JAX_INFIX, f) || f === (*) || f === (^) ||
        _jax_elementwise_name(ctx, f, scalars) !== nothing)
         any(a -> !a.static, padded) && (padded = map(a -> _jax_float_static(ctx, a), padded))
-        v = f === (*) ? _PyVal(_py_infix("*", [p.code for p in padded]), E) :
-            f === (^) ? _PyVal(_py_infix("**", [padded[1].code, padded[2].code]), E) :
+        v = if f === (*)
+            _PyVal(_py_infix("*", [p.code for p in padded]), E)
+        elseif f === (^)
+            broadcast = (T, _jax_extent(meta), _jax_broadcast_padded(meta, R))
+            _PyVal(_jax_power_code(ctx, padded...; broadcast), E)
+        elseif f in (rem, mod) && length(padded) == 2
+            broadcast = (T, _jax_extent(meta), _jax_broadcast_padded(meta, R))
+            _jax_integer_divisor!(ctx, f, padded...; broadcast)
+            _PyVal(_JAX_ELEMENTWISE[f] * "(" * _jax_args(padded) * ")", E)
+        else
             _jax_scalar_or_elementwise(ctx, f, scalars)
+        end
         v === nothing && _jax_error("broadcasting `", f, "`", _jax_where(ctx))
         return _PyVal(v.code, T, false, R == 0 ? "" : _jax_extent(meta), "",
                       _jax_broadcast_padded(meta, R))
@@ -14351,31 +14475,36 @@ end
 
 function _jax_result_code(ctx, w, wants, plan; public_arrays)
     w isa NamedTuple && return _jax_nested_dict(w, Iterators.Stateful(wants))
-    nested = any(v -> _jax_nested_rows(v.T) || _jax_group_rows(v), values(ctx.scope.values))
     if public_arrays
         wants = map(wants, plan.want) do v, output
-            v.T isa Type && v.T <: AbstractVector{<:Number} && !isempty(v.extent) || return v
+            # A bare WANT carries no lengths. This includes a dynamic
+            # window or logical selection even without any ragged inputs.
+            v.T isa Type && v.T <: AbstractArray{<:Number} && !isempty(v.extent) || return v
+            padded = _jax_padded_axes(v)
+            padded == 0 && _jax_error("a padded output without known axes; ",
+                "request a named result to retain its lengths", _jax_where(ctx))
+            axes = [string(i-1) for i in 1:ndims(v.T) if !iszero(padded & (1 << (i-1)))]
             key = (:nested_result, plan.graph, canon_id(plan.graph, output.id))
             selection = haskey(ctx.mod.helper_names, key) ? get(ctx.scope.selected_lengths, v.extent, ()) : ()
-            nested || !isempty(selection) || haskey(ctx.mod.helper_names, :bounded_concatenation) || return v
             check = _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
-            helper = _jax_helper!(ctx, "_rk_result_vector", """
-def _rk_result_vector(values, length, lengths=None, index=None, count=None):
+            helper = _jax_helper!(ctx, "_rk_result_array", """
+def _rk_result_array(values, length, axes, lengths=None, index=None, count=None):
     if isinstance(length, jax.core.Tracer):
-        valid = length == values.shape[0]
+        valid = jnp.all(jnp.asarray([length == values.shape[d] for d in axes]))
         if isinstance(index, jax.core.Tracer):
             # Ignore inactive row slots when checking all selectable lengths.
-            full = lengths == values.shape[0]
+            full = lengths == values.shape[axes[0]]
             if count is not None:
                 full = full | (jnp.arange(lengths.shape[0]) >= count)
             valid = jnp.all(full)
         $check(valid,
-               "The requested vector has a data-dependent output size under JIT. "
+               "The requested array has a data-dependent output size under JIT. "
                "Request a named result to return its storage and logical length.")
         return values
-    return values[:int(length)]
+    return values[tuple(slice(int(length)) if d in axes else slice(None) for d in range(values.ndim))]
 """)
-            _PyVal(helper * "(" * join((v.code, v.extent, selection...), ", ") * ")", v.T)
+            dims = "(" * join(axes, ", ") * ",)"
+            _PyVal(helper * "(" * join((v.code, v.extent, dims, selection...), ", ") * ")", v.T)
         end
     end
     w isa Symbol ? only(wants).code : _jax_tuple_code(wants)
@@ -14433,6 +14562,9 @@ function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
     v.T === Union{} && return v # an unconditional diagnostic has no returned fields
     arrays && (_jax_packed_matrix(v) || v.origin isa _JaxMatrixCells && v.origin.packed) &&
         _jax_error("a packed matrix as a public JAX output", _jax_where(ctx))
+    # Keep the one-axis representation inside the program, but export
+    # Julia's one-row matrix even when the row is empty.
+    arrays && _jax_adjoint_vector(v.T) && (v = _jax_row_matrix(v))
     if ctx.host === nothing && _jax_eltype(v.T) === Char
         return _PyVal("jnp.asarray(" * v.code * ", dtype=jnp.uint32)", v.T, false,
                       v.extent, v.limit, v.padded, v.origin, v.field_extents)

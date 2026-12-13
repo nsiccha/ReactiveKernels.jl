@@ -46,6 +46,163 @@ _kernel_is_plate_loop(mod, ex) =
     ex isa Expr && ex.head === :macrocall && length(ex.args) >= 3 &&
     _kernel_loop_macro(mod, ex.args[1], _PLATE_MACRO, var"@plate")
 
+# Validation and lowering must recognize the same imported aliases, qualified
+# names and GlobalRefs. A different module can own its own `plate` or `scan`.
+function _kernel_call_binding(mod, call, locals = ())
+    Meta.isexpr(call, :call) && !isempty(call.args) || return nothing
+    callee = call.args[1]
+    root = callee
+    while Meta.isexpr(root, :., 2)
+        root = root.args[1]
+    end
+    root isa Symbol && root in locals && return nothing
+    mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing
+end
+
+# A plate cell, a scan step and a loop body read as the Julia closure or loop
+# body they are written as: a plain assignment does not rebind a name the body
+# assigns above or one of its arguments, and a statement reads no name only a
+# later statement of the body defines (decision 1c6l3c5, sweep decision
+# `0qvzfus`). A cell's statements become recipes, so a second assignment would
+# otherwise be an alternative producer the planner does not select. Checked on
+# the body as written, before the loops are desugared.
+function _kernel_check_cell_bodies(ex, mod, outer)
+    ex isa Expr || return nothing
+    ex.head in (:quote, :inert) && return nothing
+    if ex.head === :block
+        # A cell can overwrite an input or a value supplied above it. A
+        # same-named result introduced later supplies no value to this cell.
+        visible = copy(outer)
+        for statement in ex.args
+            _kernel_is_line(statement) && continue
+            _kernel_check_cell_bodies(statement, mod, visible)
+            if Meta.isexpr(statement, :macrocall) && !isempty(statement.args) &&
+               first(statement.args) === Symbol("@recipe")
+                statement = first(_kernel_recipe(statement))
+            end
+            if Meta.isexpr(statement, :(=), 2)
+                _kernel_assignment_names!(visible, statement.args[1])
+            elseif statement isa Symbol || Meta.isexpr(statement, :(::), 2)
+                _kernel_assignment_names!(visible, statement)
+            end
+        end
+        return nothing
+    elseif Meta.isexpr(ex, :do, 2)
+        _kernel_check_cell_lambda(ex.args[2], ex.args[1], mod, outer)
+    elseif ex.head === :call && length(ex.args) >= 2
+        # A semicolon puts the keyword block before the first positional.
+        first_arg = Meta.isexpr(ex.args[2], :parameters) ? 3 : 2
+        length(ex.args) >= first_arg &&
+            _kernel_check_cell_lambda(ex.args[first_arg], ex, mod, outer)
+    elseif _kernel_is_plate_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :for
+        loop = ex.args[end]
+        _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
+                                      "an `@plate for` body", outer)
+    elseif _kernel_is_scan_loop(mod, ex) && ex.args[end] isa Expr && ex.args[end].head === :block
+        items = Any[s for s in ex.args[end].args if !(s isa LineNumberNode)]
+        if !isempty(items) && items[end] isa Expr && items[end].head === :for
+            loop = items[end]
+            _kernel_check_cell_statements(loop.args[2], _kernel_loop_variables(loop.args[1]),
+                                          "an `@scan` loop body", outer)
+        end
+    elseif Meta.isexpr(ex, :->, 2)
+        # A nested cell can capture the enclosing lambda's arguments and
+        # its locals as well as ports from the enclosing kernel.
+        inner = copy(outer)
+        _kernel_collect_binders!(inner, ex.args[1])
+        return _kernel_check_cell_bodies(ex.args[2], mod, inner)
+    end
+    for a in ex.args
+        _kernel_check_cell_bodies(a, mod, outer)
+    end
+    nothing
+end
+
+# A left side that binds names (`t`, `t::T`, `(a, b::T)`), not an indexed or
+# field write (`out[i] = …`, `out[i]::T = …`) or a method definition.
+_kernel_binds_names(lhs) = lhs isa Symbol ||
+    (lhs isa Expr && lhs.head === :(::) && length(lhs.args) == 2 && lhs.args[1] isa Symbol) ||
+    (lhs isa Expr && lhs.head === :tuple && all(_kernel_binds_names, lhs.args))
+
+function _kernel_loop_variables(spec)
+    spec isa Expr && spec.head === :(=) || return Set{Symbol}()
+    names = Set{Symbol}()
+    _kernel_collect_binders!(names, spec.args[1])
+    names
+end
+
+function _kernel_collect_binders!(names, ex)
+    if ex isa Symbol
+        push!(names, ex)
+    elseif ex isa Expr && ex.head === :(::)
+        _kernel_collect_binders!(names, ex.args[1])
+    elseif ex isa Expr && ex.head in (:tuple, :parameters)
+        foreach(a -> _kernel_collect_binders!(names, a), ex.args)
+    elseif ex isa Expr && ex.head === :kw
+        _kernel_collect_binders!(names, ex.args[1])
+    end
+    names
+end
+
+function _kernel_check_cell_lambda(lambda, call, mod, outer)
+    Meta.isexpr(lambda, :->, 2) || return nothing
+    callee = _kernel_call_binding(mod, call, outer)
+    (callee === plate || callee === scan) || return nothing
+    params = Set{Symbol}()
+    _kernel_collect_binders!(params, lambda.args[1])
+    what = callee === scan ? "a scan step" : "a plate cell"
+    _kernel_check_cell_statements(lambda.args[2], params, what, outer)
+end
+
+function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, outer = ())
+    statements = body isa Expr && body.head === :block ?
+        Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
+    assignments = Any[]
+    for raw in statements
+        assignment, _ = _kernel_recipe(raw)
+        push!(assignments, assignment isa Expr && assignment.head === :(=) &&
+              _kernel_binds_names(assignment.args[1]) ? assignment : nothing)
+    end
+    local_names = Set{Symbol}()
+    for a in assignments
+        a === nothing || union!(local_names, _kernel_assignment_targets(a))
+    end
+    assigned = Set{Symbol}()
+    for (index, raw) in enumerate(statements)
+        a = assignments[index]
+        reads = _kernel_free_ports(a === nothing ? raw : a.args[2], local_names)
+        for name in reads
+            (name in assigned || name in params || name in outer) && continue
+            later = findfirst(b -> b !== nothing && name in _kernel_assignment_targets(b),
+                              assignments[index+1:end])
+            later === nothing && continue
+            throw(ArgumentError(string(
+                "@kernel: in ", what, ", `", _kernel_shown_statement(a === nothing ? raw : a),
+                "` reads `", name, "`, which a later statement defines (`",
+                _kernel_shown_statement(assignments[index + later]),
+                "`). Statements are read in order, as in Julia: move the definition of `",
+                name, "` above this statement.")))
+        end
+        a === nothing && continue
+        names = _kernel_assignment_targets(a)
+        if a === raw
+            for name in names
+                (name in assigned || name in params || name in outer) || continue
+                throw(ArgumentError(string(
+                    "@kernel: in ", what, ", `", name, "` is ",
+                    name in assigned ? "assigned twice" :
+                    name in params ? "an argument of the body and is assigned" :
+                    "captured from the enclosing scope and is assigned",
+                    " (`", _kernel_shown_statement(a), "`). Its statements are recipes, not statements that run in order, ",
+                    "so this assignment would not replace the value as it does in Julia. ",
+                    "Give the new value its own name.")))
+            end
+        end
+        union!(assigned, names)
+    end
+    nothing
+end
+
 # Desugar every `@plate for` statement, including those nested in another
 # loop's cells or in a `plate(...) do` / `scan(...) do` body, before any cell
 # computes its captures.

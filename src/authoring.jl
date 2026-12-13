@@ -1506,8 +1506,8 @@ end
 
 # `@recipe [options] assignment`. Without options it declares the assignment
 # as an alternative producer of a name that another statement or the
-# signature also provides. A plain second assignment still declares one in
-# 0.1; ReactiveKernels 0.2 refuses it, because in Julia it rebinds the name.
+# signature also provides. A plain second assignment is refused instead
+# (`_kernel_expand`): in Julia it rebinds the name.
 function _kernel_recipe(ex)
     if !(ex isa Expr && ex.head === :macrocall && length(ex.args) >= 3 &&
          ex.args[1] === Symbol("@recipe"))
@@ -1576,8 +1576,9 @@ const _KERNEL_PLATE_VALUE_PORT = Symbol("__plate_value__")
 
 # `return expr` is graph authoring, not an eager Julia return.  Normalize the
 # expression to one ordinary recipe feeding a stable distinguished port, then
-# let the existing named-boundary machinery do the rest.  A named/tuple return
-# remains byte-for-byte compatible with the established grammar.
+# let the existing named-boundary machinery do the rest. The boundary stores
+# unique names and unwraps a single port. Keep a singleton tuple or repeated
+# name as a tuple-valued recipe so neither its shape nor multiplicity is lost.
 function _kernel_normalize_return_expressions(statements)
     normalized = Any[]
     for raw in statements
@@ -1585,7 +1586,8 @@ function _kernel_normalize_return_expressions(statements)
             returned = only(raw.args)
             named = returned isa Symbol ||
                     (returned isa Expr && returned.head === :tuple &&
-                     all(item -> item isa Symbol, returned.args))
+                     length(returned.args) != 1 && all(item -> item isa Symbol, returned.args) &&
+                     allunique(returned.args))
             if !named
                 push!(normalized, Expr(:(=), _KERNEL_RETURN_PORT, returned))
                 push!(normalized, Expr(:return, _KERNEL_RETURN_PORT))
@@ -2318,8 +2320,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     # cell and lift their recipes outside the region that supplies the inputs.
     if ex.head === :do && length(ex.args) == 2
         call = ex.args[1]
-        if call isa Expr && call.head === :call && !isempty(call.args) &&
-           _kernel_resolve_binding(mod, call.args[1]) in (plate, scan)
+        if _kernel_call_binding(mod, call, locals) in (plate, scan)
             return ex, nothing
         end
     end
@@ -2862,8 +2863,7 @@ function _kernel_authored_plate_expr(rhs, mod,
                                      scalar_ports = Set{Symbol}())
     rhs isa Expr && rhs.head === :do && length(rhs.args) == 2 || return nothing
     call, lambda = rhs.args
-    call isa Expr && call.head === :call && !isempty(call.args) || return nothing
-    _kernel_resolve_binding(mod, call.args[1]) === plate || return nothing
+    _kernel_call_binding(mod, call, caller_locals) === plate || return nothing
     lambda isa Expr && lambda.head === :(->) && length(lambda.args) == 2 ||
         throw(ArgumentError("plate do-block requires an ordinary argument list and body"))
     formals_expr, scalar_body = lambda.args
@@ -3065,6 +3065,11 @@ function _kernel_plate_arm_spec(side, names, shared, mod, scope; endpoint_cache,
     # each spliceable child call's computed or written arguments bound first.
     arm = _kernel_arm_bound_arguments(arm, mod; any_child = !bind_arguments)
     _kernel_plate_arm_value(arm, mod) || return nothing
+    # A plate can hoist this arm as a graph of independent recipes. Apply
+    # the cell rules before graph construction loses assignment order.
+    if !bind_arguments && Meta.isexpr(arm, :block)
+        _kernel_check_cell_statements(arm, names, "a plate cell branch")
+    end
     ports = _kernel_free_ports(arm, names)
     statements = arm isa Expr && arm.head === :block ? deepcopy(arm.args) : Any[deepcopy(arm)]
     body = Expr(:block, LineNumberNode(0, :plate_branch_arm), statements...)
@@ -3236,8 +3241,7 @@ function _kernel_authored_scan_expr(rhs, mod,
                                         IdDict{Any,Dict{Any,KernelSpec}}())
     rhs isa Expr && rhs.head === :do && length(rhs.args) == 2 || return nothing
     call, lambda = rhs.args
-    call isa Expr && call.head === :call && !isempty(call.args) || return nothing
-    _kernel_resolve_binding(mod, call.args[1]) === scan || return nothing
+    _kernel_call_binding(mod, call, caller_locals) === scan || return nothing
     lambda isa Expr && lambda.head === :(->) && length(lambda.args) == 2 ||
         throw(ArgumentError("scan do-block requires an ordinary argument list and body"))
     formals_expr, scalar_body = lambda.args
@@ -5497,7 +5501,7 @@ end
 # Lift a plate used as a sub-expression into a named region in the same
 # straight-line scope. Deferred and lazy scopes stay intact; a plate's own
 # body is processed recursively when its scalar graph is constructed.
-function _kernel_lift_plate_expressions(statements, mod)
+function _kernel_lift_plate_expressions(statements, mod, locals)
     result = Any[]
     for statement in statements
         lifted = Any[]
@@ -5505,8 +5509,7 @@ function _kernel_lift_plate_expressions(statements, mod)
         function rewrite(ex::Expr, root = false)
             if ex.head === :do && length(ex.args) == 2
                 call = ex.args[1]
-                if call isa Expr && call.head === :call &&
-                   _kernel_resolve_binding(mod, call.args[1]) === plate && !root
+                if !root && _kernel_call_binding(mod, call, locals) === plate
                     name = _kernel_gensym(:nested_plate)
                     push!(lifted, Expr(:(=), name, ex))
                     return name
@@ -5539,15 +5542,14 @@ end
 # untyped `name = sum(p)` included. A plate folded by more than one function,
 # or by a statement with a declared type or the returned value, keeps its
 # folds where they are. Branches, loops and other deferred scopes stay intact.
-function _kernel_lift_plate_folds(statements, mod)
+function _kernel_lift_plate_folds(statements, mod, locals)
     mod === nothing && return statements
     assignment(st) = st isa Expr && st.head === :(=)
     named(lhs) = lhs isa Symbol ? lhs :
         Meta.isexpr(lhs, :(::), 2) && lhs.args[1] isa Symbol ? lhs.args[1] : nothing
     function plate_call(ex)
         call = Meta.isexpr(ex, :do, 2) ? ex.args[1] : ex
-        Meta.isexpr(call, :call) && !isempty(call.args) &&
-            _kernel_resolve_binding(mod, call.args[1]) === plate
+        _kernel_call_binding(mod, call, locals) === plate
     end
     plates = Set{Symbol}()
     for st in statements
@@ -5616,14 +5618,66 @@ function _kernel_lift_plate_folds(statements, mod)
     result
 end
 
+# Error messages quote a statement as the user wrote it, type annotations
+# included, without line-number nodes.
+_kernel_shown_statement(ex) = ex isa Expr ? Base.remove_linenums!(deepcopy(ex)) : ex
+
+function _kernel_forward_read(statement, name::Symbol, definition)
+    line = string("`", _kernel_shown_statement(statement), "` reads `", name, "`, which ",
+        definition === nothing ? "no statement above it defines" :
+            string("a later statement defines (`", _kernel_shown_statement(definition), "`)"))
+    throw(ArgumentError(string("@kernel: ", line,
+        ". Statements are read in order, as in Julia: move the definition of `", name,
+        "` above this statement, or declare `", name, "` as an input above it.")))
+end
+
+function _kernel_check_definition_order(entries, signature_inputs, known::Set{Symbol},
+                                        sources::Dict{Int,Any} = Dict{Int,Any}())
+    defined = Set{Symbol}(name for (name, _) in signature_inputs)
+    # `sources` maps an entry's index to the statement as written.
+    shown(index) = haskey(sources, index) ? sources[index] :
+        (entry = entries[index];
+         entry[1] === :input ? entry[2] :
+         Expr(:(=), length(entry[2]) == 1 ? entry[2][1][1] :
+                    Expr(:tuple, (name for (name, _) in entry[2])...), entry[3]))
+    for (index, entry) in enumerate(entries)
+        if entry[1] === :input
+            push!(defined, entry[2])
+        elseif entry[1] === :recipe
+            _, outputs, rhs, _, plate_expr, _ = entry
+            reads = plate_expr === nothing ? _kernel_free_ports(rhs, known) :
+                    collect(plate_expr.arguments)::Vector{Symbol}
+            for name in reads
+                (name in defined || !(name in known)) && continue
+                later = findfirst(index+1:length(entries)) do j
+                    other = entries[j]
+                    other[1] === :input ? other[2] === name :
+                        other[1] === :recipe && any(o -> o[1] === name, other[2])
+                end
+                _kernel_forward_read(shown(index), name,
+                    later === nothing ? nothing : shown(index + later))
+            end
+            for (name, _) in outputs
+                push!(defined, name)
+            end
+        end
+    end
+    nothing
+end
+
 function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                         call_signature = nothing, mod::Union{Module,Nothing} = nothing;
                         nested_specs = Dict{Symbol,Any}(),
                         endpoint_cache = IdDict{Any,Dict{Any,KernelSpec}}(),
-                        branch_arm_specs = nothing, authored_declarations = nothing)
+                        branch_arm_specs = nothing, authored_declarations = nothing,
+                        authored_order::Bool = false)
     if authored_declarations === nothing
         original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
         authored_declarations = _kernel_enclosing_declarations(original_statements, signature_inputs)
+    end
+    authored_names = Set{Symbol}(name for (name, _) in authored_declarations)
+    if authored_order
+        _kernel_check_cell_bodies(block, mod, Set{Symbol}(first(f) for f in signature_inputs))
     end
     # Promote genuine RK `@node(expr)` markers into distinct schedulable recipe nodes
     # (identity-aware, collision-free, straight-line-only). A no-op — byte-identical —
@@ -5631,8 +5685,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(block, mod))
     raw_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     raw_statements = _kernel_desugar_loops(raw_statements, mod)
-    statements = _kernel_lift_plate_folds(_kernel_lift_plate_expressions(
-        _kernel_normalize_return_expressions(raw_statements), mod), mod)
+    normalized = _kernel_normalize_return_expressions(raw_statements)
+    lifted = _kernel_lift_plate_expressions(normalized, mod, authored_names)
+    statements = _kernel_lift_plate_folds(lifted, mod, authored_names)
     declarations = _kernel_enclosing_declarations(statements, signature_inputs)
     authored_types = Dict{Symbol,Any}(name => T for (name, T) in authored_declarations if T !== nothing)
     enclosing_ports = Set{Symbol}(name for (name, _) in declarations)
@@ -5676,23 +5731,49 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
         name
     end
 
+    # Signature arguments and standalone input lines both supply a port.
+    # Record them as they appear so definition order still follows the body.
+    inputs = Set{Symbol}()
+    function register_input!(name, type_expr)
+        register!(name, type_expr)
+        if !(name in inputs)
+            push!(inputs, name)
+            push!(have_names, name)
+        end
+        push!(entries, (:input, name))
+    end
+
     # Function-shaped definitions put the default HAVE boundary in the
     # signature, matching ordinary Julia and ReactiveObjects authoring. An
     # omitted annotation is metadata-only `Any`; Julia still specializes the
     # prepared straight-line function on the concrete runtime argument types.
     for (name, type_expr) in signature_inputs
-        register!(name, type_expr)
-        _kernel_push_unique!(have_names, name)
-        push!(entries, (:input, name))
+        register_input!(name, type_expr)
     end
 
+    # A plain assignment to a name an earlier statement assigns, or to an
+    # input, is Julia's rebinding. A kernel body is a set of recipes:
+    # the second assignment would be an alternative
+    # producer that planning never selects, a silently different value. It is
+    # refused; an alternative producer is declared with `@recipe`.
+    assigned = Set{Symbol}()
+    plain_outputs = Set{Symbol}()
+    last_statement = findlast(s -> !_kernel_is_line(s), statements)
+    entry_sources = Dict{Int,Any}()
+
     # Pass 1: collect the complete named-port namespace, all type annotations,
-    # and the boundary. Recipe dependency inference must not depend on statement
-    # order: forward inputs and forward intermediates are ordinary graph edges.
-    for raw in statements
+    # and the boundary. Dependency inference itself does not use statement
+    # order (planning selects recipes by what is supplied and wanted); an
+    # authored body is checked separately for definition before use.
+    for (index, raw) in enumerate(statements)
         _kernel_is_line(raw) && continue
         saw_return && throw(ArgumentError("@kernel statements cannot follow return"))
 
+        # A final bare value already computed by this body is its result,
+        # not another input that would suppress the computation.
+        if authored_order && index == last_statement && raw isa Symbol && raw in plain_outputs
+            raw = Expr(:return, raw)
+        end
         if raw isa Expr && raw.head === :return
             saw_return = true
             returned = _kernel_return_names(only(raw.args))
@@ -5711,8 +5792,20 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             destructured = lhs isa Expr && lhs.head === :tuple
             lhs_items = destructured ? lhs.args : Any[lhs]
             outputs = Tuple{Symbol,Any}[]
+            declared = assignment !== raw
             for item in lhs_items
                 name, type_expr = _kernel_port_decl(item)
+                if authored_order && !declared && (name in assigned || name in inputs)
+                    throw(ArgumentError(string(
+                        "@kernel: `", name, "` is ",
+                        name in assigned ? "assigned twice" : "an argument and is assigned in the body",
+                        " (`", _kernel_shown_statement(raw), "`). A kernel body is a set of recipes, not statements that run in order, ",
+                        "so this assignment would not replace the value as it does in Julia. ",
+                        "Give the new value its own name, or declare an alternative producer ",
+                        "of `", name, "` with `@recipe`.")))
+                end
+                push!(assigned, name)
+                authored_order && !declared && push!(plain_outputs, name)
                 register!(name, type_expr)
                 push!(outputs, (name, type_expr))
             end
@@ -5750,20 +5843,21 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                 push!(annotations[outputs[1][1]], inferred_port_types[rhs.args[2]])
             end
             push!(entries, (:recipe, outputs, rhs, metadata, plate_expr, destructured))
+            entry_sources[length(entries)] = assignment
             continue
         end
 
         isempty(metadata) || throw(ArgumentError("@recipe must wrap a recipe assignment"))
-        if raw isa Symbol
-            name = register!(raw, nothing)
-            _kernel_push_unique!(have_names, name)
-            push!(entries, (:input, name))
-            continue
-        elseif raw isa Expr && raw.head === :(::) && raw.args[1] isa Symbol
+        if raw isa Symbol || (Meta.isexpr(raw, :(::), 2) && raw.args[1] isa Symbol)
             name, type_expr = _kernel_port_decl(raw)
-            register!(name, type_expr)
-            _kernel_push_unique!(have_names, name)
-            push!(entries, (:input, name))
+            if authored_order && name in plain_outputs
+                throw(ArgumentError(
+                    "@kernel: input `$name` follows a plain assignment to `$name`. " *
+                    "Supplying it would hide the assigned value. Use `return $name` for " *
+                    "the result, or declare the alternative producer with `@recipe`."))
+            end
+            register_input!(name, type_expr)
+            entry_sources[length(entries)] = raw
             continue
         end
         throw(ArgumentError(
@@ -5774,6 +5868,15 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     for name in want_names
         name in known || throw(ArgumentError("@kernel returns undeclared port :$name"))
     end
+
+    # Definition before use: a statement reads only names that the signature,
+    # an input line above it or an assignment above it defines, as Julia reads
+    # a function body. Planning still selects recipes by what is supplied and
+    # wanted; the written order only has to be one Julia would accept. Checked
+    # on the statements as written (`authored_order`, set where a macro hands
+    # over the user's body), before endpoint expansion adds its own argument
+    # bindings; plate-cell, branch-arm and scan-step bodies are generated.
+    authored_order && _kernel_check_definition_order(entries, signature_inputs, known, entry_sources)
 
     # Lower constructed object endpoints in ordinary recipes as well as authored
     # plate bodies. Named constructor bindings select the exact owner HAVE cut;
@@ -6124,10 +6227,9 @@ end
 #
 #     @kernel square(x) = x * x     # HAVE x, WANT square
 #
-# Keep block bodies byte-identical: their established contract is graph-shaped
-# (implicit derived sinks, or an explicit return selecting existing ports). The
-# synthetic result assignment is introduced only after the Mode-1/Mode-2
-# discriminators have rejected the stateful paths.
+# Leave block bodies to `_kernel_expand`, which knows whether a trailing
+# name already has a producer. Introduce the synthetic result assignment
+# only after the discriminators have rejected the stateful paths.
 function _kernel_expression_result_body(name::Symbol, inputs, body, short_form::Bool)
     # Julia wraps the RHS of `f(x) = expr` in a two-item block containing a
     # LineNumberNode and `expr`. An explicit `begin ... end` has its own inner
@@ -6202,16 +6304,33 @@ typed local assignments convert their values, as in Julia. Inferred graph
 types remain metadata. Omitting annotations does not add dynamic dispatch to a
 prepared kernel: Julia specializes the generated function on the concrete
 operation and input types at the call site. An assignment creates one
-recipe; tuple assignment creates a multi-output recipe, and assigning an output
-again creates an alternative producer. Declarations and producers may be
-forward-referenced: the complete named-port namespace is collected before
-dependencies are inferred. When a caller global has the same name as a port,
-qualify the global with its module name.
+recipe; tuple assignment creates a multi-output recipe.
 
-Every signature argument and assignment is exposed by name. `return` is
-optional: without one, derived sink ports form the default `want` boundary;
-with one, the returned port names replace that default. Either way, every port
-remains selectable through `spec[:name]` or `want = :name`.
+A statement can read a port defined in the signature, on an input line above
+it or by an earlier assignment. A forward read is refused. A plain assignment
+cannot rebind an earlier assignment or an input, including a standalone
+`x` or `x::Float64` declaration. The planner could ignore that assignment
+when the input is supplied. Declare an alternative producer with `@recipe`,
+which may also carry planning options.
+
+    @kernel lognormal_scale(scale::Float64) = begin
+        log_scale::Float64 = log(scale)
+        @recipe scale::Float64 = exp(log_scale)    # used when only `log_scale` is supplied
+        @recipe (cost = 2) log_scale::Float64 = 2 * log(sqrt(scale))
+        return log_scale
+    end
+
+Endpoint methods, plate cells and scan steps follow the same two rules. Use
+a fresh name for a value computed from an owner port or a captured variable.
+Planning selects recipes by what is supplied and wanted. When a caller global
+has the same name as a port, qualify the global with its module name.
+
+Every signature argument and assignment is exposed by name. Use `return`
+to select the result. A final bare name computed by a plain assignment also
+selects that result. Otherwise derived sink ports form the default `want`
+boundary. `return (y,)` and `return y, y` preserve the tuple, including
+repeated elements. Every port remains selectable through `spec[:name]` or
+`want = :name`.
 
 A direct call to another stateless `KernelSpec` on a recipe RHS splices that
 kernel's recipes into this graph during construction. Pass existing typed ports
@@ -6276,7 +6395,8 @@ function _kernel_macro(ex, __module__)
         end
     end
     definition === nothing &&
-        return esc(_kernel_expand(ex, Tuple{Symbol,Any}[], nothing, __module__))
+        return esc(_kernel_expand(ex, Tuple{Symbol,Any}[], nothing, __module__;
+                                  authored_order = true))
     name, inputs, call_signature, positional_names, raw_signature, block = definition
     # Discriminator (V7): nested methods ⇒ object kernel; else a methodless body that
     # MUTATES a field of the FIRST positional subject, or a `!!` name, is a stateful
@@ -6296,7 +6416,7 @@ function _kernel_macro(ex, __module__)
     authored_declarations = _kernel_enclosing_declarations(original_statements, inputs)
     esc(Expr(:(=), name,
              _kernel_expand(stateless_body, inputs, call_signature, __module__;
-                            authored_declarations)))
+                            authored_declarations, authored_order = true)))
 end
 
 """

@@ -4,7 +4,8 @@
 #
 #   RK_JAX_PYTHON=kb-jax-python julia --project=<env> benchmark/julia_syntax_audit/core.jl [group] [limit]
 #
-# Classes per target: same, DIFFERENT (both give a value and they differ),
+# Classes per target: same, encoded (same value in the target's wire format),
+# DIFFERENT (both give a value and they differ),
 # ACCEPTS (Julia rejects, the target gives a value), refuse (both reject),
 # unsupported (Julia gives a value, the target refuses to emit or run it).
 using ReactiveKernels, LinearAlgebra, Statistics
@@ -49,7 +50,19 @@ const GROUPS = Dict{String,Function}(
             :sum, :mean, :maximum, :length, :prod, :cumsum, :size, :norm, :transpose, :adjoint,
             :vec, :reverse, :first, :last, :diff, :sort)),
         unary_dotted((:exp, :log, :sqrt, :abs, :logistic))),
-    "special" => special,
+    # Keep the shared list, then probe failures with runtime operands as
+    # well. A Python literal can raise where a device operation returns NaN.
+    "special" => () -> vcat(special(), Any[
+        :(log(b)), :(log2(b)), :(log10(b)), :(log1p(-a)), :(asin(a)), :(acos(a)),
+        :(acosh(b)), :(atanh(a)), :(log.(w)), :(log1p.(w)), :(asin.(v)),
+        :(b ^ 0.5), :(w .^ 0.5), :(n ÷ (k-k)), :(n % (k-k)), :(mod(n,k-k)),
+        :(1:0), :(v[1:-1]), :(X[2:1, :]), :(v[n+1]), :(v[[0, n]]), :(v[1:4])]),
+    "transpose" => () -> Any[:(v'), :(transpose(v)), :(adjoint(v)), :(v' * w),
+        :(v * v'), :(v * w'), :(v * transpose(w)), :(transpose(v) * w),
+        :(v' * M), :(v' * M * w), :(M * v), :(sum(v * v')), :(size(v')),
+        :(length(v')), :((v')[1, 2]), :(v' .+ w), :(v .+ w'), :(X'), :(X' * X),
+        :(X' * c2[1:2]), :(c2' * X'), :(vec(v')), :(permutedims(v)),
+        :(reshape(v, 1, 3)), :(v' * v), :(dot(v, w))],
 )
 
 _mentions(ex, name::Symbol) = ex === name ||
@@ -86,9 +99,36 @@ function julia_outcome(ex)
     end
 end
 
-function classify(jl, ok, value, message)
+# Keep the raw value and a separate count for a verified wire encoding.
+# Never squeeze matrix axes or discard entries to make two arrays agree.
+_encoded(target, x, y) = false
+_encoded(::Val{:js}, x::Tuple, y::AbstractVector) = _same(x, Tuple(y))
+_encoded(::Val{:js}, x::AbstractUnitRange, y::NamedTuple{(:start, :stop)}) =
+    y.start == first(x) && y.stop == last(x)
+_encoded(::Val{:jax}, x::NamedTuple, y::Dict) =
+    length(x) == length(y) && all(haskey(y, string(k)) && _same(v, y[string(k)]) for (k,v) in pairs(x))
+_encoded(::Val{:jax}, x::Char, y::Integer) = y == reinterpret(UInt32, x)
+_encoded(::Val{:jax}, x::Symbol, y::String) = y == string(x)
+function classify(jl, ok, value, message; target = :native, declared = nothing)
     jlok, jlvalue, _ = jl
-    ok && jlok && return _same(value, jlvalue) ? "same" : "DIFFERENT"
+    if ok && jlok
+        _same(value, jlvalue) && return "same"
+        _encoded(Val(target), jlvalue, value) && return "encoded"
+        # JAX uses None for singleton values. The declared output type
+        # distinguishes Julia's missing from nothing.
+        target === :jax && jlvalue === missing && value === nothing &&
+            declared === Missing && return "encoded"
+        # Stacked rows encode nested vectors only when the module still
+        # declares nested vectors. A change to a matrix would lose an axis
+        # of Julia's indexing semantics even if its entries matched.
+        if target === :jax && jlvalue isa AbstractVector{<:AbstractVector} &&
+           declared isa Type && declared <: AbstractVector{<:AbstractVector} &&
+           value isa AbstractMatrix && size(value, 1) == length(jlvalue) &&
+           all(_same(jlvalue[i], value[i, :]) for i in eachindex(jlvalue))
+            return "encoded"
+        end
+        return "DIFFERENT"
+    end
     ok && return "ACCEPTS"
     jlok && return "unsupported"
     return "refuse"
@@ -117,11 +157,19 @@ def load(path, tag):
     spec.loader.exec_module(m)
     return m
 def jl(x):
+    if x is None:
+        return "nothing"
     if isinstance(x, dict):
         return "Dict(" + ", ".join(repr(k).replace("'", '"') + " => " + jl(v) for k, v in x.items()) + ")"
-    if isinstance(x, (tuple, list)):
+    if isinstance(x, tuple):
+        return "(" + "".join(jl(v) + ", " for v in x) + ")"
+    if isinstance(x, list):
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     x = np.asarray(x)
+    if x.ndim > 1:
+        # A list of rows loses the trailing dimensions of a 0-by-n result.
+        entries = ", ".join(jl(v) for v in x.ravel(order="F"))
+        return "reshape([" + entries + "], " + repr(x.shape) + ")"
     if x.ndim > 0:
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     v = x.item()
@@ -129,6 +177,9 @@ def jl(x):
         return "true" if v else "false"
     if isinstance(v, float):
         return "NaN" if math.isnan(v) else ("Inf" if v == math.inf else ("-Inf" if v == -math.inf else repr(v)))
+    if isinstance(v, str):
+        b, q = chr(92), chr(34)  # backslash and quote: a raw Julia string would halve a backslash before a quote
+        return q + v.replace(b, b + b).replace(q, b + q).replace("$", b + "$") + q
     return repr(v)
 exec(open(sys.argv[1]).read())
 for i, (path, args) in enumerate(CASES):
@@ -140,6 +191,19 @@ for i, (path, args) in enumerate(CASES):
     except BaseException as e:
         print("%d\terror\t\t%s: %s" % (i, type(e).__name__, " ".join(str(e).split())[:220]), flush=True)
 """
+
+# A value the JAX driver printed that does not read back as Julia stays its text,
+# so the row says what Python returned instead of the run stopping.
+struct _Unparsed
+    text::String
+end
+function _python_value(text::String)
+    try
+        _unnest(Base.eval(Module(), Meta.parse(text)))
+    catch
+        _Unparsed(text)
+    end
+end
 
 _js_argument(x::AbstractMatrix) = [collect(x[i, :]) for i in axes(x, 1)]
 _js_argument(x) = x
@@ -166,7 +230,9 @@ function run_group(group::String, limit::Int)
         row = Dict{Symbol,Any}(:expr => replace(string(ex), r"\s*\n\s*" => " "), :julia => _describe(jl...))
         spec = try
             formals = [:($n::$(typeof(INPUTS[n]))) for n in names]
-            Core.eval(Main, :(@kernel $(gensym(:audit))($(formals...)) = begin
+            # Expand in the module that imports the operators under test.
+            # A session may include this script from a module other than Main.
+            Core.eval(@__MODULE__, :(@kernel $(gensym(:audit))($(formals...)) = begin
                 out = $ex
                 return out
             end))
@@ -193,6 +259,8 @@ function run_group(group::String, limit::Int)
         # JAX: emitted now, evaluated in one Python process below
         try
             src = Base.invokelatest(jax_source, spec; have = Tuple(names), want = :out)
+            entry = only(f for f in src.functions if f.name == "kernel")
+            row[:declared] = last(only(entry.outputs))
             path = joinpath(dir, "form_$i.py")
             write(path, src)
             push!(jax_cases, (i, path, "[" * join(map(_rk_py_input, values), ", ") * "]"))
@@ -205,7 +273,7 @@ function run_group(group::String, limit::Int)
             src = Base.invokelatest(ReactiveKernels.js_source, spec; have = Tuple(names), want = :out, name = :f)
             outcome = only(ReactiveKernels.js_run(src, :f, [Tuple(map(_js_argument, values))]))
             if outcome.error === nothing
-                (classify(jl, true, outcome.value, ""), _describe(true, outcome.value, ""))
+                (classify(jl, true, outcome.value, ""; target = :js), _describe(true, outcome.value, ""))
             else
                 message = string("[node] ", outcome.error, ": ", first(outcome.message, 200))
                 (classify(jl, false, nothing, message), message)
@@ -243,9 +311,13 @@ function run_group(group::String, limit::Int)
             i = jax_cases[parse(Int, parts[1]) + 1][1]
             push!(seen, i)
             jl = julia_outcome(forms[i])
-            if parts[2] == "ok"
-                value = _unnest(Base.eval(Module(), Meta.parse(String(parts[4]))))
-                rows[i][:jax] = (classify(jl, true, value, ""), _describe(true, value, ""))
+            value = parts[2] == "ok" ? _python_value(String(parts[4])) : nothing
+            if value isa _Unparsed
+                message = string("[python value] ", value.text)
+                rows[i][:jax] = (classify(jl, false, nothing, message), message)
+            elseif parts[2] == "ok"
+                rows[i][:jax] = (classify(jl, true, value, ""; target = :jax,
+                    declared = rows[i][:declared]), _describe(true, value, ""))
             else
                 message = string("[python] ", parts[4])
                 rows[i][:jax] = (classify(jl, false, nothing, message), message)

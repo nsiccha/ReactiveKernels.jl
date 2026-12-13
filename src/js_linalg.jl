@@ -188,6 +188,10 @@ _js_wrapper(T) = T isa DataType && (T <: Adjoint || T <: Transpose) && T.paramet
 _js_matlike(v) = _js_ismatrix(v) || ((P = _js_wrapper(_js_type(v))) !== nothing && P <: Matrix)
 # A row: a transposed vector, whose JavaScript is the vector.
 _js_rowlike(v) = (P = _js_wrapper(_js_type(v))) !== nothing && P <: Vector
+function _js_row_matrix(mod, value)
+    row = _js_runtime(mod, value)
+    _js_rt("[" * row.code * "]", Matrix{eltype(row.T)}; pure = row.pure)
+end
 _js_numeltype(v) = eltype(_js_type(v)) <: _JsNumber
 _js_scalar(v) = _js_type(v) <: Union{_JsNumber,Bool}
 
@@ -252,6 +256,8 @@ function _js_linalg_call(ir, f, args, T)
         # Julia's vec(::AbstractVector) returns the vector itself, including
         # nested vectors; it does not flatten its entries or copy them.
         return _js_runtime(mod, args[1])
+    elseif f === vec && n == 1 && _js_rowlike(args[1])
+        return fresh(:_rk_vec, Any[_js_row_matrix(mod, args[1])])
     elseif f === vec && n == 1 && _js_matlike(args[1])
         return fresh(:_rk_vec, args)
     elseif f === LinearAlgebra.diag && n == 1 && _js_matlike(args[1])
@@ -259,6 +265,8 @@ function _js_linalg_call(ir, f, args, T)
         return fresh(:_rk_diag, args)
     elseif f in (transpose, adjoint, permutedims) && n == 1 && _js_matlike(args[1])
         return fresh(:_rk_transpose, args)
+    elseif f === permutedims && n == 1 && _js_isflatvector(args[1])
+        return fresh(:_rk_mcopy, Any[_js_row_matrix(mod, args[1])])
     elseif f in (transpose, adjoint) && n == 1 && (_js_isflatvector(args[1]) || _js_rowlike(args[1]))
         # a row is the vector it transposes, and the transpose of a row is its vector
         r = _js_runtime(mod, args[1])

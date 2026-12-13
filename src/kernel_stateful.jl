@@ -308,25 +308,14 @@ end
 # whenever its threaded arguments and its cell body are.  A `let` only scopes
 # its bindings, which the recipe lowering resolves (`_kernel_free_ports_flow!`),
 # so it is straight-line whenever its bindings and body are.
-_kernel_endpoint_callee_name(callee::Symbol) = callee
-_kernel_endpoint_callee_name(callee::GlobalRef) = callee.name
-function _kernel_endpoint_callee_name(callee)
-    callee isa Expr && callee.head === :(.) && length(callee.args) == 2 || return nothing
-    leaf = callee.args[2]
-    leaf isa QuoteNode ? leaf.value : nothing
-end
-_kernel_endpoint_plate_call(call) =
-    call isa Expr && call.head === :call && !isempty(call.args) &&
-    _kernel_endpoint_callee_name(call.args[1]) === :plate
-
-function _kernel_endpoint_has_nonstraight(x)
+function _kernel_endpoint_has_nonstraight(x, mod::Module = @__MODULE__)
     x isa Expr || return false
-    if x.head === :do && length(x.args) == 2 && _kernel_endpoint_plate_call(x.args[1])
+    if Meta.isexpr(x, :do, 2) && _kernel_call_binding(mod, x.args[1]) === plate
         call, lambda = x.args
         lambda isa Expr && lambda.head === :(->) && length(lambda.args) == 2 ||
             return true
-        return any(_kernel_endpoint_has_nonstraight, call.args[2:end]) ||
-               _kernel_endpoint_has_nonstraight(lambda.args[2])
+        return any(a -> _kernel_endpoint_has_nonstraight(a, mod), call.args[2:end]) ||
+               _kernel_endpoint_has_nonstraight(lambda.args[2], mod)
     end
     x.head in (:for, :while, :try, :function, :->,
                :comprehension, :generator) && return true
@@ -335,11 +324,11 @@ function _kernel_endpoint_has_nonstraight(x)
         for (index, statement) in enumerate(statements)
             statement isa Expr && statement.head === :if &&
                 index != length(statements) && return true
-            _kernel_endpoint_has_nonstraight(statement) && return true
+            _kernel_endpoint_has_nonstraight(statement, mod) && return true
         end
         return false
     end
-    any(_kernel_endpoint_has_nonstraight, x.args)
+    any(a -> _kernel_endpoint_has_nonstraight(a, mod), x.args)
 end
 
 function _kernel_endpoint_has_mutation(x)
@@ -355,9 +344,9 @@ function _kernel_endpoint_has_mutation(x)
     any(_kernel_endpoint_has_mutation, x.args)
 end
 
-_kernel_endpoint_candidate(m::_KernelMethod) =
+_kernel_endpoint_candidate(m::_KernelMethod, mod::Module) =
     m.name !== :inv && !_kernel_endpoint_is_bang(m.name) &&
-    isempty(m.sibling_calls) && !_kernel_endpoint_has_nonstraight(m.body) &&
+    isempty(m.sibling_calls) && !_kernel_endpoint_has_nonstraight(m.body, mod) &&
     !_kernel_endpoint_has_mutation(m.body) && m.vararg === nothing &&
     m.kwargs_splat === nothing
 
@@ -416,7 +405,7 @@ function _kernel_endpoint_property_target(x, owner_names::Set{Symbol})
     (root, leaf)
 end
 
-function _kernel_endpoint_binding_names(methods, owner_names)
+function _kernel_endpoint_binding_names(endpoints, owner_names)
     owners = Set(owner_names)
     found = Symbol[]
     local walk
@@ -428,8 +417,8 @@ function _kernel_endpoint_binding_names(methods, owner_names)
         end
         foreach(walk, x.args)
     end
-    for m in methods
-        _kernel_endpoint_candidate(m) && walk(m.body)
+    for m in endpoints
+        walk(m.body)
     end
     found
 end
@@ -513,6 +502,53 @@ function _kernel_endpoint_assignment_names(statements)
         end
     end
     names
+end
+
+_kernel_assignment_targets(assignment) = Symbol[first(_kernel_port_decl(item)) for item in
+    (assignment.args[1] isa Expr && assignment.args[1].head === :tuple ?
+     assignment.args[1].args : Any[assignment.args[1]])]
+
+# An endpoint body reads as a Julia method body, as a kernel body does
+# (`_kernel_expand`): a plain assignment does not rebind a name the body
+# assigns above, a formal or an owner port supplied to the endpoint, and
+# a statement reads no name that only a later
+# statement of the body defines (decision 1c6l3c5). An alternative producer
+# is declared with `@recipe`.
+function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_names, mod)
+    statements, _ = _kernel_endpoint_body_parts(m.body, m.name)
+    formal_names = Set{Symbol}(first(f) for f in formals)
+    _kernel_check_cell_bodies(m.body, mod, union(formal_names, owner_names))
+    local_names = setdiff(Set{Symbol}(_kernel_endpoint_assignment_names(statements)),
+                          Set{Symbol}(owner_names))
+    assignments = Any[first(_kernel_recipe(raw)) for raw in statements]
+    assigned = Set{Symbol}()
+    for (index, raw) in enumerate(statements)
+        assignment = assignments[index]
+        names = _kernel_assignment_targets(assignment)
+        for name in _kernel_free_ports(assignment.args[2], local_names)
+            (name in assigned || name in formal_names) && continue
+            later = findfirst(a -> name in _kernel_assignment_targets(a),
+                              assignments[index+1:end])
+            _kernel_forward_read(assignment, name,
+                later === nothing ? nothing : assignments[index + later])
+        end
+        if assignment === raw
+            for name in names
+                (name in assigned || name in formal_names || name in owner_names) || continue
+                throw(ArgumentError(string(
+                    "@kernel: in endpoint `", m.name, "`, `", name, "` is ",
+                    name in assigned ? "assigned twice" :
+                    name in formal_names ? "an argument and is assigned in the body" :
+                    "an owner port and is assigned in the body",
+                    " (`", _kernel_shown_statement(assignment), "`). An endpoint body is a set of recipes, not statements ",
+                    "that run in order, so this assignment would not replace the value as it does ",
+                    "in Julia. Give the new value its own name, or declare an alternative producer ",
+                    "of `", name, "` with `@recipe`.")))
+            end
+        end
+        union!(assigned, names)
+    end
+    nothing
 end
 
 function _kernel_endpoint_rename(x, renames::Dict{Symbol,Symbol})
@@ -831,7 +867,7 @@ end
 
 function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
                                          methods::Vector{_KernelMethod}, mod::Module)
-    endpoints = _KernelMethod[m for m in methods if _kernel_endpoint_candidate(m)]
+    endpoints = _KernelMethod[m for m in methods if _kernel_endpoint_candidate(m, mod)]
     owner_names = _kernel_endpoint_owner_names(signature_inputs, recipe_stmts)
     seen_endpoints = Set{Symbol}()
     for endpoint in endpoints
@@ -862,6 +898,9 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
     end
 
     endpoint_formals = Dict(m.name => _kernel_endpoint_formals(m) for m in endpoints)
+    for m in endpoints
+        _kernel_check_endpoint_statements(m, endpoint_formals[m.name], residual_owner_names, mod)
+    end
     endpoint_returns = Dict(m.name => _kernel_endpoint_return_type(m.signature) for m in endpoints)
     inverse_targets = Dict{Symbol,Tuple{Symbol,Any}}()
     for m in endpoints
@@ -1505,7 +1544,8 @@ function _kernel_object_definition(name, signature_inputs, call_signature, block
     end
 
     recipe_block = Expr(:block, recipe_stmts...)
-    spec_expr = _kernel_expand(recipe_block, signature_inputs, call_signature, __module__)
+    spec_expr = _kernel_expand(recipe_block, signature_inputs, call_signature, __module__;
+                               authored_order = true)
     endpoint_templates = _kernel_endpoint_templates_expr(
         signature_inputs, recipe_stmts, methods, __module__)
     skeleton = Expr(:call, _StatefulKernelSkeleton, QuoteNode(name),

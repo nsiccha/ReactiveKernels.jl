@@ -106,10 +106,13 @@ function _js_collect_record_matrix(A::AbstractMatrix{T}) where T
 end
 
 _js_record_matrix(T) = _js_record_type(T) && T <: AbstractMatrix && eltype(T) <: _JsMatrixElement
-_js_storage_type(T) = _js_record_matrix(T) ? Matrix{eltype(T)} : T
+_js_storage_type(T) = _js_record_matrix(T) || _js_wrapper(T) !== nothing ? Matrix{eltype(T)} : T
 
 function _js_export_value!(fn, value)
     T = _js_type(value)
+    # A row still has two axes at the module boundary. Only its internal
+    # representation (for dot products and broadcasts) is a flat vector.
+    _js_rowlike(value) && return _js_row_matrix(fn.mod, value)
     _js_record_matrix(T) || return value
     ir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     _js_helper_call!(ir, _js_collect_record_matrix, Any[value], _js_storage_type(T))

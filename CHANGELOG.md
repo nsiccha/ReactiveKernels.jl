@@ -13,13 +13,105 @@ a method, or documented behaviour a dependant can rely on) bumps the patch
 digit in `Project.toml` and adds its entry under a new heading at the top of
 this file. An entry that breaks something a dependant relies on says
 **Breaking:** and what to change. The minor digit, the breaking one in
-[semantic versioning](https://semver.org/) before 1.0, has not moved yet.
+[semantic versioning](https://semver.org/) before 1.0, moved for the first
+time with 0.2.0.
 A package or app that calls that API states the version as its floor, for
 example `[compat] ReactiveKernels = "0.1.2"`. An environment that pins an
 older ReactiveKernels commit is then refused when it resolves, with
 `Unsatisfiable requirements detected for package ReactiveKernels`, instead of
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
+
+## 0.2.0
+
+**Breaking.** A `@kernel` body now reads as a Julia function body; forms that
+Julia would read differently are refused when the kernel is defined, and each
+refusal names the explicit spelling. This is the ReactiveKernels half of the
+Julia-syntax sweep (decisions `0qvzfus` and `1c6l3c5`). Every dependant must
+raise its compat bound to `"0.2"` (or `"0.1.674, 0.2"` once its kernels follow
+the rules below; 0.1.674 accepts every spelling 0.2 requires).
+
+- **Breaking:** a plain assignment to a name that an earlier statement
+  assigns, or to an argument, is refused. Previously the second assignment
+  silently became an alternative producer that planning might not select;
+  Julia reads it as a new value. Declare an alternative producer with
+  `@recipe`, which takes no options since 0.1.674:
+
+  ```julia
+  @kernel lognormal(location::Float64, scale::Float64) = begin
+      log_scale::Float64 = log(scale)
+      @recipe scale::Float64 = exp(log_scale)    # was: scale::Float64 = exp(log_scale)
+      ...
+  end
+  ```
+
+  The same holds for a second producer of a tuple output
+  (`@recipe (y, dy::Float64) = sincos(x)`). An input written on its own
+  line (`x` or `x::Float64`) has the same protection as a signature argument.
+  Declare the input first. In a pure endpoint, give a new value its own
+  name if the original name belongs to an owner port.
+- **Breaking.** A final bare name computed by a plain assignment selects
+  that value as the result. In 0.1 it added a positional input, hiding the
+  computation. Write `return total` for the same result on both releases.
+  To supply `total` as an input with an alternative producer, declare it
+  above the producer and use `@recipe total = …`.
+- **Breaking.** `return (y,)` returns a one-element tuple and `return y, y`
+  keeps both entries. Use `return y` to get the value alone. Explicit
+  selections such as `prepare(k; want = :y)` still work.
+- **Breaking:** a statement that reads a name only a later statement defines
+  is refused, as Julia's `UndefVarError` would be (decision `1c6l3c5`,
+  "Require definition before use"). A name in the signature, on an input line
+  above, or assigned above counts as defined. Move the definition up; for an
+  inverse pair, define the transform from what is already defined first and
+  declare its reverse with `@recipe`:
+
+  ```julia
+  σ::Float64 = exp(log_σ)          # log_σ is defined above
+  @recipe log_σ::Float64 = log(σ)  # was written above `σ = exp(log_σ)`
+  ```
+
+  Planning still selects recipes by what is supplied and wanted; the written
+  order only has to be one Julia would accept.
+- **Breaking:** the same two rules hold inside a plate cell (`plate(rows) do r
+  ... end`, or a `->` cell), a scan step, an `@plate for` body and an `@scan`
+  loop body: a name assigned twice, an assignment to the cell's own argument,
+  and a read of a name that a later statement of the body defines are refused.
+  Previously such a body kept one of the two assignments: a cell
+  `t = 2v; t = t + 1; t` returned `2v` where Julia returns `2v + 1`. An
+  indexed write in an `@plate for` or `@scan` body (`out[i] = ...`) declares
+  elements of an output, not a name, and is unaffected.
+  These checks follow the Julia binding, including imported aliases of
+  `plate` and `scan`. An unrelated function with the same name keeps its
+  own behavior. Use a fresh name inside a cell or step when computing from
+  an enclosing value. To carry an update between steps, use the carry
+  argument and return the new carry from `scan`. A plate branch that
+  builds recipes follows the same rules as the surrounding cell.
+- **Breaking:** `jax_source` and `js_source` return `v'`, `transpose(v)` and
+  `v' * M` as one-row matrices, including a 1×0 row for an empty vector.
+  Return `vec(v' * M)` to request a vector. `js_run` also decodes a returned
+  matrix transpose as a matrix.
+- JavaScript supports `size(v')`, `length(v')`, `v'[1, j]`, `vec(v')` and
+  `permutedims(v)`. `js_run` decodes string and symbol outputs using the
+  declared type, including strings such as `"NaN"`.
+- For a number `a`, JAX and JavaScript give `length(a) == 1` and the empty
+  shape `size(a) == ()`. JAX reports that `big(1)` needs an arbitrary-precision
+  integer. Use a fixed-width integer if the values fit or run it natively.
+- **Breaking:** a bare JAX output such as `picked = x[mask]` or `x[lo:hi]`
+  now has its Julia length in eager calls. Under `jax.jit`, a shorter
+  data-dependent result raises an error. Use `want = (picked = :picked,)`
+  to return padded storage and `picked_lengths` together.
+- JAX checks one-based numeric array indices, mask lengths and slice bounds.
+  Empty ranges stay empty.
+- JAX checks the real domains of `log`, `log2`, `log10`, `log1p`, `asin`,
+  `acos`, `acosh`, `atanh` and powers. With integer `n = 3`, `n ^ k` raises
+  for `k = -2`, as in Julia. Write `float(n) ^ k` for a floating result or
+  `n ^ -2` for the literal power. Integer `÷`, `rem` and `mod` check for zero
+  divisors. Floating division by literal zero keeps Julia's infinities and NaN.
+
+ReactiveKernelsDistributionKernels 0.1.32 and the example packages under
+`packages/` accept ReactiveKernels 0.2. The integration environment requires
+ReactiveKernelsPPL 0.1.417 or later in the 0.1 series for its ordered kernel
+definitions and explicit alternative producers.
 
 ## 0.1.704
 
