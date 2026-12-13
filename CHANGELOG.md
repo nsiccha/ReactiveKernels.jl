@@ -108,9 +108,10 @@ the rules below; 0.1.674 accepts every spelling 0.2 requires).
   `n ^ -2` for the literal power. Integer `÷`, `rem` and `mod` check for zero
   divisors. Floating division by literal zero keeps Julia's infinities and NaN.
 
-ReactiveKernelsDistributionKernels 0.1.31 and the example packages under
-`packages/` accept ReactiveKernels 0.2; their kernels already follow these
-rules since 0.1.674.
+ReactiveKernelsDistributionKernels 0.1.32 and the example packages under
+`packages/` accept ReactiveKernels 0.2. The integration environment requires
+ReactiveKernelsPPL 0.1.417 or later in the 0.1 series for its ordered kernel
+definitions and explicit alternative producers.
 
 ## 0.1.704
 
