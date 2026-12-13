@@ -518,7 +518,7 @@ end
 # loop that runs when the check before it found no extruded sweep value.
 _sweep_indices(ex, mode::Symbol) = ex
 function _sweep_indices(ex::Expr, mode::Symbol)
-    if ex.head in (:sweep_gather, :sweep_weight)
+    if ex.head in (:sweep_gather, :sweep_weight, :scan_read)
         return last(ex.args)
     elseif ex.head === :sweep_index
         local_, keep, index = ex.args
@@ -587,9 +587,8 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
             push!(body, :($acc = $col == 1 ? convert($T, $a) : convert($T, $op($acc, $a))))
             return body, acc
         end
-        # A scan entry is read both by the next column and by the next
-        # operation. Finish the scan before the second reader starts, so
-        # reverse adds their contributions in the original order.
+        # Retain the producer and its read site until the complete
+        # expression is available to schedule the columns.
         body, a = _sweep_code!(code, fieldtype(X, :arg), arg, :i, :j, :own, nothing)
         index = length(code.columns) + 1
         buf = load!(:buf, :(_column_storage(states[$index])))
@@ -597,10 +596,9 @@ function _sweep_code!(code::_SweepCode, @nospecialize(X), obj::Symbol, row, col,
         # including reads of a scan inside a horizontal concatenation.
         push!(code.checks, :($buf isa Matrix{$T} && axes($buf) == axes($obj) &&
                              axes($buf, 1) == axes(dest, 1)))
-        store = :(@inbounds $buf[(j - 1) * rows + i] = j == 1 ?
-            convert($T, $a) : convert($T, $op($buf[(j - 2) * rows + i], $a)))
-        push!(code.columns, _scan_column_loop(code, buf, body, store))
-        return Any[:($acc = @inbounds $buf[($col - 1) * rows + $row])], acc
+        push!(code.columns, (; buf, body, op, T, a))
+        read = :($acc = @inbounds $buf[($col - 1) * rows + $row])
+        return Any[Expr(:scan_read, acc, read)], acc
     elseif X <: _SweepHcat
         T = X.parameters[1]
         v = local!(:v)
@@ -650,12 +648,19 @@ end
 # A dense index gather may start every column with a contiguous slice.
 # The same prefix length for all columns keeps the inner trip count fixed.
 # The remaining rows use the ordinary gather, including repeated indices.
-function _scan_column_loop(code, buf, body, store)
+function _scan_column_loop(code, scan; rolling = false)
+    (; buf, body, op, T, a) = scan
+    cur = rolling ? :current : :((j - 1) * rows)
+    prev = rolling ? :previous : :((j - 2) * rows)
+    store = :(@inbounds $buf[$cur + i] = j == 1 ?
+        convert($T, $a) : convert($T, $op($buf[$prev + i], $a)))
     reads = findall(s -> Meta.isexpr(s, :sweep_gather), body)
-    length(reads) == 1 || return quote
-        for j in axes($buf, 2), i in 1:rows
-            $(body...)
-            $store
+    if length(reads) != 1
+        return nothing, quote
+            for i in 1:rows
+                $(body...)
+                $store
+            end
         end
     end
     r = only(reads)
@@ -666,18 +671,15 @@ function _scan_column_loop(code, buf, body, store)
     prefix = _sweep_local!(code, :prefix)
     direct = copy(body)
     direct[r] = :($v = @inbounds $gather.x[$offset + i])
-    quote
-        $prefix = _gather_prefix($gather, $buf)
-        for j in axes($buf, 2)
-            $offset = $prefix > 0 ? (@inbounds $gather.idx[1, j] - 1) : 0
-            for i in 1:$prefix
-                $(direct...)
-                $store
-            end
-            for i in ($prefix + 1):rows
-                $(body...)
-                $store
-            end
+    :($prefix = _gather_prefix($gather, $buf)), quote
+        $offset = $prefix > 0 ? (@inbounds $gather.idx[1, j] - 1) : 0
+        for i in 1:$prefix
+            $(direct...)
+            $store
+        end
+        for i in ($prefix + 1):rows
+            $(body...)
+            $store
         end
     end
 end
