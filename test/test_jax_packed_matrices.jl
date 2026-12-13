@@ -452,4 +452,155 @@ for small, large in counts.values():
                       (; columns = [ones(2), ones(2)])))
     end
 end
+
+# Products and transposes of a cell's matrices whose sizes differ by cell
+# (snag jax-source-rk-ja-6e00afd4): `z` from a block, `L` and `A` from lists of
+# data matrices. The sizes are entries of prepared integer vectors, which
+# bound the storage of the products.
+@kernel member_correlated(a::Float64, blocks::Vector{Vector{Float64}}, m::Vector{Int},
+                          n::Vector{Int}, taus::Vector{Vector{Float64}},
+                          L::Vector{Matrix{Float64}}) = begin
+    scores = plate(eachindex(m)) do i
+        z = reshape(a .* blocks[i], (m[i], n[i]))
+        b = z * transpose(taus[i] .* L[i])
+        sum(exp.(b)) + size(b, 1) + 10 * size(b, 2)
+    end
+    total = sum(scores)
+    return total
+end
+@kernel member_products(a::Float64, blocks::Vector{Vector{Float64}}, m::Vector{Int},
+                        n::Vector{Int}, taus::Vector{Vector{Float64}},
+                        L::Vector{Matrix{Float64}}, A::Vector{Matrix{Float64}},
+                        w::Vector{Vector{Float64}}) = begin
+    scores = plate(eachindex(m)) do i
+        z = reshape(a .* blocks[i], m[i], n[i])
+        c = A[i] * z
+        d = z' * z
+        e = (a .* w[i])' * z
+        g = transpose(L[i]) * (L[i] * taus[i])
+        sum(exp.(c)) + sum(abs2, d .- L[i]) + sum(vec(e) .* taus[i]) + sum(g) +
+            sum(abs2, z' .* taus[i]) + size(c, 1) + 10 * size(d, 2) + 100 * size(z', 1)
+    end
+    total = sum(scores)
+    return total
+end
+# Matrices of another plate, with sizes from a vector of tuples, have no
+# static bound but their entries. A vector times a one-row matrix is an
+# outer product.
+@kernel unbounded_products(a::Float64, blocks::Vector{Vector{Float64}},
+                           shapes::Vector{Tuple{Int,Int}}, L::Vector{Matrix{Float64}},
+                           w::Vector{Vector{Float64}}) = begin
+    matrices = plate(blocks, shapes) do block, shape
+        reshape(a .* block, shape)
+    end
+    scores = plate(matrices, L, w) do z, l, v
+        b = z * transpose(l)
+        d = z * z'
+        row = reshape(v, 1, :)
+        sum(exp.(b)) + sum(abs2, d) + sum((a .* v) * row) + size(b, 2) + 10 * size(d, 1)
+    end
+    total = sum(scores)
+    return total
+end
+# The left factor is padded along both of its axes.
+@kernel outer_products(a::Float64, blocks::Vector{Vector{Float64}}, m::Vector{Int},
+                       n::Vector{Int}, w::Vector{Vector{Float64}}) = begin
+    scores = plate(eachindex(m)) do i
+        z = reshape(a .* blocks[i], m[i], n[i])
+        sum((w[i] .* w[i]') * z .* z)
+    end
+    total = sum(scores)
+    return total
+end
+# Stacked vectors: the group's count and the vectors' length differ by cell.
+@kernel stacked_products(a::Float64, xs::Vector{Vector{Float64}}, ks::Vector{Int}) = begin
+    scores = plate(xs, ks) do x, k
+        rows = plate(1:length(x)) do i
+            row = plate(1:k) do b
+                a * x[i] + b
+            end
+            row
+        end
+        M = stack(rows; dims = 1)
+        sum(abs2, M * transpose(M)) + sum(abs2, M' * M) + sum(abs2, transpose(M) * x) +
+            size(transpose(M), 1)
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "jax_source: products of matrices whose sizes differ by cell" begin
+    entries(n, k) = [sin(1.3 * i + k) for i in 1:n]
+    cells(sizes) = (; blocks = [entries(m * n, i) for (i, (m, n)) in enumerate(sizes)],
+        shapes = sizes, m = first.(sizes), n = last.(sizes),
+        taus = [entries(n, 2i) for (i, (_, n)) in enumerate(sizes)],
+        L = [reshape(entries(n^2, 3i), n, n) for (i, (_, n)) in enumerate(sizes)],
+        A = [reshape(entries(m * (i + 1), 4i), i + 1, m) for (i, (m, _)) in enumerate(sizes)],
+        w = [entries(m, 5i) for (i, (m, _)) in enumerate(sizes)],
+        xs = [entries(m, 6i) for (i, (m, _)) in enumerate(sizes)], ks = last.(sizes))
+    ragged = [(3, 2), (2, 3), (1, 1)]
+    # Rectangles of both largest sizes are much larger than these blocks.
+    skinny = [(1, 9), (9, 1), (4, 4)]
+    bounded = (ragged, skinny, [ragged; [(0, 2), (3, 0), (0, 0)]], [(2, 0), (3, 0)], [(0, 2)])
+    both = (:padded, :chains)
+    for (spec, names, size_lists, plate_layouts) in (
+            (member_correlated, (:blocks, :m, :n, :taus, :L), bounded, both),
+            (member_products, (:blocks, :m, :n, :taus, :L, :A, :w), bounded, both),
+            (outer_products, (:blocks, :m, :n, :w), bounded, (:padded,)),
+            (unbounded_products, (:blocks, :shapes, :L, :w),
+             (ragged, skinny, [ragged; [(0, 2), (3, 0), (0, 0)]]), both),
+            (stacked_products, (:xs, :ks), (ragged, skinny), (:padded,)))
+        data(sizes) = cells(sizes)[names]
+        have = (:a, names...)
+        for plate_layout in plate_layouts
+            src = jax_source(spec; have, want = :total, data = data(ragged), plate_layout)
+            @test string(src) == string(jax_source(spec; have, want = :total,
+                                                   data = data(repeat(skinny, 3)), plate_layout))
+            rk_jax_available() || (@test_skip false; continue)
+            native = prepare(spec; have, want = :total)
+            for sizes in size_lists
+                args = values(data(sizes))
+                r = rk_jax_evaluate(src, :kernel, (0.7, args...); grad = :joint, prepare = :arguments)
+                @test r.value ≈ native(0.7, args...)
+                @test r.joint_value ≈ r.value
+                h = 1e-5
+                @test r.grad ≈ (native(0.7 + h, args...) - native(0.7 - h, args...)) / 2h rtol = 1e-7 atol = 1e-7
+            end
+        end
+    end
+    if rk_jax_available()
+        d = cells(ragged)[(:blocks, :m, :n, :taus, :L)]
+        src = jax_source(member_correlated; have = (:a, keys(d)...), want = :total, data = d)
+        wrong = merge(d, (; L = [d.L[1:2]; [ones(1, 2)]]))
+        @test_throws "matrix multiplication: incompatible dimensions" rk_jax_evaluate(
+            src, :kernel, (0.7, values(wrong)...); prepare = :arguments)
+    end
+end
+
+# A reduction along one axis still reads matrices of one column count. The
+# error names the argument and the operation.
+@kernel column_sums(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
+    scores = plate(matrices) do M
+        sum(abs2, sum(a .* M; dims = 1))
+    end
+    total = sum(scores)
+    return total
+end
+@testset "jax_source: an operation that needs a common column count names it" begin
+    common = [[1.0 2.0; 3.0 4.0], [5.0 6.0]]
+    have = (:a, :matrices)
+    src = jax_source(column_sums; have, want = :total, data = (; matrices = common))
+    if rk_jax_available()
+        native = prepare(column_sums; have, want = :total)
+        r = rk_jax_evaluate(src, :kernel, (0.5, common); grad = :joint, prepare = :arguments)
+        @test r.value ≈ native(0.5, common)
+        mixed = [common[1], [5.0 6.0 7.0]]
+        for message in ("`matrices`: the matrices have 2 to 3 columns",
+                        "a dimension reduction on a packed matrix")
+            @test_throws message rk_jax_evaluate(src, :kernel, (0.5, mixed); prepare = :arguments)
+        end
+    else
+        @test_skip false
+    end
+end
 end

@@ -2559,6 +2559,15 @@ def _rk_bound_min(a):
     a = np.asarray(a)
     return StaticInt(int(a.min()) if a.size else 0)
 """),
+    # The sizes of a list of matrices, one row per matrix.
+    :max_rows => ("_rk_max_rows", """
+def _rk_max_rows(sizes):
+    return StaticInt(int(sizes[:, 0].max(initial=0)))
+"""),
+    :max_columns => ("_rk_max_columns", """
+def _rk_max_columns(sizes):
+    return StaticInt(int(sizes[:, 1].max(initial=0)))
+"""),
     :max => ("_rk_bound_max", """
 def _rk_bound_max(a):
     \"\"\"The largest entry of a prepared integer array, static (0 without entries).\"\"\"
@@ -2657,6 +2666,16 @@ def _rk_matrix_rows(matrices, dtype, store):
     shapes = np.asarray([m.shape for m in matrices], dtype=np.int64).reshape(-1, 2)
     values, _, *rest = store([m.ravel(order="F") for m in matrices], dtype)
     return (values, shapes, *rest)
+"""
+
+# Emitted when an operation reads matrices padded to one column count.
+const _JAX_COMMON_COLUMNS = """
+def _rk_common_columns(matrices, name, reason):
+    widths = sorted({np.shape(m)[1] for m in matrices if np.ndim(m) == 2})
+    if len(widths) > 1:
+        raise ValueError(f"`{name}`: the matrices have {widths[0]} to {widths[-1]} columns, but this "
+                         f"module needs the same column count in each. Reason: {reason}")
+    return matrices
 """
 
 const _JAX_PAD_ROWS = """
@@ -3561,13 +3580,19 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
                 _jax_module_helper!(mod, "_rk_pad_rows", _JAX_PAD_ROWS)
             end
             dtype = _host_dtype(eltype(eltype(T)))
-            call = if T <: AbstractVector{<:AbstractMatrix{<:Number}} &&
-                      !haskey(mod.helper_names, :common_matrix_columns)
-                mod.helper_names[(:matrix_cells, name)] = _JaxMatrixCells(3, true)
+            matrices = T <: AbstractVector{<:AbstractMatrix{<:Number}}
+            reason = get(mod.helper_names, :common_matrix_columns, nothing)
+            call = if matrices && reason === nothing
+                mod.helper_names[(:matrix_cells, name)] = _JaxMatrixCells(3, true, name * "_lengths")
                 helper = _jax_module_helper!(mod, "_rk_matrix_rows", _JAX_MATRIX_ROWS)
                 helper * "(" * v.code * ", " * dtype * ", " * store * ")"
             else
-                store * "(" * v.code * ", " * dtype * ", " * string(ndims(eltype(T))) * ")"
+                rows = v.code
+                if matrices
+                    helper = _jax_module_helper!(mod, "_rk_common_columns", _JAX_COMMON_COLUMNS)
+                    rows = helper * "(" * join((rows, repr(name), replace(repr(reason), "\\\$" => "\$")), ", ") * ")"
+                end
+                store * "(" * rows * ", " * dtype * ", " * string(ndims(eltype(T))) * ")"
             end
             suffixes = chains ? ("", "_lengths") : ("", "_lengths", "_flat")
             label = chains ? "_rows" : "_padded"

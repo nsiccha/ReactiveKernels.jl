@@ -136,7 +136,7 @@ _jax_integer_data(@nospecialize(T)) = T isa Type &&
 # read from different rows.
 function _jax_selected_origin(source::_PyVal, @nospecialize(T), position::String)
     o = source.origin
-    o isa _JaxMatrixCells && return o.packed ? _JaxPackedMatrix() : nothing
+    o isa _JaxMatrixCells && return o.packed ? _jax_cell_matrix(o) : nothing
     o isa _JaxCellData && _jax_integer_data(T) && return o
     o isa _JaxOrigin && o.position === nothing && _jax_integer_data(T) || return nothing
     path = isempty(o.path) ? position : repr((o.path, position))
@@ -13777,9 +13777,9 @@ end
 function _jax_module_text(plans, types, constants, docstring::String, prepare;
                           function_docs = NamedTuple(), source_regions = _JaxSourceRegion[],
                           rejecting = (), layout = :default, static_scalars = Set{String}(),
-                          pack_matrices = true)
+                          common_columns = nothing)
     mod = _JaxModule(layout)
-    pack_matrices || (mod.helper_names[:common_matrix_columns] = true)
+    common_columns === nothing || (mod.helper_names[:common_matrix_columns] = common_columns)
     union!(mod.static_scalars, static_scalars)
     text = try
         _jax_module_text!(mod, plans, types, constants, docstring, prepare;
@@ -13788,10 +13788,11 @@ function _jax_module_text(plans, types, constants, docstring::String, prepare;
         # Some consumers need a trace-static column count, e.g. to allocate
         # a vector of that size. Choose storage by what the program can read,
         # never by inspecting widths in an example dataset.
-        if pack_matrices && e isa JAXEmissionError &&
+        if common_columns === nothing && e isa JAXEmissionError &&
            haskey(mod.helper_names, (:helper, "_rk_matrix_rows"))
             return _jax_module_text(plans, types, constants, docstring, prepare;
-                function_docs, source_regions, rejecting, layout, static_scalars, pack_matrices=false)
+                function_docs, source_regions, rejecting, layout, static_scalars,
+                common_columns = e.message)
         end
         _jax_static_scalars_needed(mod, e)
         rethrow()
