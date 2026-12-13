@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.5
+
+- `jax_source`: inside a plate cell, a matrix `z = reshape(block, (m, n))`
+  now broadcasts with arrays that do not share its packed layout, such as
+  `z .* transpose(s)`, `sqrt.(w) .* z` or a matrix of the same sizes, and
+  multiplies a vector or matrix on its right, such as
+  `z * transpose(tau .* L)`. These raised "mixing a packed matrix and an
+  unpacked array" or "`*` on a packed matrix" when the module was emitted
+  (snag `jax-packed-matri-36823ed7`). Row and column counts can both differ
+  between cells, including zero. Sizes that do not match raise Julia's
+  `DimensionMismatch` when the module runs. So does a one-row or one-column
+  `z` beside a longer array, which Julia would repeat.
+- A matrix stacked in a plate cell (0.2.2) multiplies a matrix on its right
+  without needing every cell's vectors to fill the stored width.
+
 ## 0.2.4
 
 - `ReactiveKernels.FactorizationFailure(message)`, a new

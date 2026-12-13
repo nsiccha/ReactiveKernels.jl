@@ -97,9 +97,22 @@ Since 0.1.701, when the two output axes have separate padding lengths,
 the product keeps both sizes alongside its entries in Julia's column-major
 order. A later plate can read `size(B, 2)`, sum the matrix or select
 `B[idx, k]` even when the number of columns varies too. This uses the
-[packed matrix](jax.md) representation for the result. The inputs to
-the multiplication still use rectangular storage, and the inner
+[packed matrix](jax.md) representation for the result. The inner
 dimensions must agree in each cell.
+
+## Broadcasts and products of a reshaped block
+
+A cell's block `z = reshape(block, (rows, cols))` has its own two sizes.
+Since 0.2.5 it broadcasts with vectors, rows and matrices: `sqrt.(w) .* z`
+scales each row and `z .* transpose(s)` each column. Work grows with the
+block's entries, not with the largest row count times the largest column
+count. Each size must be one or the block's, else the module raises
+`DimensionMismatch`. So does a one-row or one-column `z` beside a longer
+array, which Julia would repeat: the block has no room for that result.
+
+`z * B` multiplies by a vector or matrix `B`, such as `transpose(tau .* L)`,
+also when column counts differ between cells. `A * z`, the product of two
+blocks and `transpose(z)` are refused when the module is emitted.
 
 ## Joining columns inside a plate
 
