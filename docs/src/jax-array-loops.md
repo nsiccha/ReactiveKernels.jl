@@ -114,7 +114,13 @@ array, which Julia would repeat: the block has no room for that result.
 also when column counts differ between cells. `A * z`, the product of two
 blocks and `transpose(z)` are refused when the module is emitted.
 
-## Joining columns inside a plate
+## Joining arrays inside a plate
+
+Since 0.2.6, `vcat(x, y)` or `[x; t; y]` joins a cell's ragged rows, numbers
+and fixed vectors in any order. The result holds the valid entries in
+Julia's order, also in a later plate and in `reduce(vcat, cells)`. Matrices
+padded along their rows join likewise. Ragged rows of records before other
+values are refused.
 
 Since 0.2.1, `hcat` of a cell's columns keeps the cell's row count when
 those columns are padded along their rows: ragged vectors, products such as
@@ -123,9 +129,9 @@ themselves. For example, `hcat(W1 * beta, W2 * beta)` over cells with 3 and
 2 rows gives a 3 × 2 and a 2 × 2 matrix, so sums, `size(L, 1)` and a later
 plate over the results read only the valid rows. Columns with different row
 counts in one cell raise Julia's `DimensionMismatch` at run time. A row
-padded along its columns, such as `x'`, can be the last argument after
-unpadded values (`hcat(a, x')`). Placing it before another value, or beside
-columns padded along their rows, is refused when the module is emitted.
+padded along its columns, such as `x'`, can only be the last argument, after
+unpadded values (`hcat(a, x')`). Elsewhere it is refused when the module is
+emitted.
 
 ## Comprehensions over several iterators
 

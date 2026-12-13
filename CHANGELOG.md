@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.6
+
+- `jax_source`: inside a plate cell, `vcat` joins ragged rows, numbers and
+  fixed vectors in any order, such as `vcat(x, t .* y)` or `[x; t; y; 2.0]`.
+  Only the last argument could be a ragged row; any other order raised
+  "`vcat` with a padded (ragged) value before other values" when the module
+  was emitted (snag `jax-source-refus-7517b40c`). The result holds the valid
+  entries in Julia's order and its length is the sum of the parts', in the
+  cell, in a later plate over the joined vectors and in each plate layout.
+  Matrices padded along their rows join likewise. Ragged rows of records
+  before other values still raise `JAXEmissionError`.
+- `reduce(vcat, cells)` over such joined vectors counts every part. Before, a
+  cell `vcat(fixed, x)` with a vector `fixed` raised "the cells' lengths do
+  not add up to their input's total" when the module ran.
+
 ## 0.2.5
 
 - `jax_source`: inside a plate cell, a matrix `z = reshape(block, (m, n))`
