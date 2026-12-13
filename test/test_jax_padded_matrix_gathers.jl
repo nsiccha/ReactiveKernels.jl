@@ -77,6 +77,49 @@ end
 ragged_rows(K) = [reshape(collect(1.0:3K) ./ 4, 3, K), reshape(collect(-2.0:-1:-2K-1) ./ 3, 2, K)]
 const IDXS = [[1, 2, 3, 1], [2, 1, 2, 2, 1, 2]]
 
+# The rows of Z and the rows of the scaled factor become separate axes.
+# Even with a common factor size, the cell receives two runtime lengths.
+@kernel product_cells(Z::Vector{Matrix{Float64}}, scales::Vector{Vector{Float64}},
+                      factors::Vector{Matrix{Float64}}, indices::Vector{Vector{Int}}) = begin
+    products = plate(Z, scales, factors) do z, tau, L
+        z * transpose(tau .* L)
+    end
+    scores = plate(products, indices) do B, idx
+        selected = size(B, 2) == 0 ? 0.0 : sum(B[idx, end])
+        sum(abs2, B) + selected + size(B, 1) + 10 * size(B, 2) + length(B)
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "jax_source: a plate product keeps the left rows and right columns" begin
+    have = (:Z, :scales, :factors, :indices)
+    src = jax_source(product_cells; have, want = :total)
+    @test occursin("jax.vmap", string(src))
+    if rk_jax_available()
+        native = prepare(product_cells; have, want = :total)
+        for (K, rows, cols) in ((2, [3, 2], [2, 2]), (3, [1, 4], [3, 1]),
+                                (2, [0, 3, 1], [1, 0, 2]), (2, [0, 0], [1, 2]),
+                                (2, [2, 1], [0, 0]))
+            Z = [reshape(collect(1.0:n*K) ./ 7, n, K) for n in rows]
+            factors = [reshape(collect(1.0:m*K) ./ 5, m, K) for m in cols]
+            scales = [collect(1.0:m) ./ 3 for m in cols]
+            indices = [n == 0 ? Int[] : [n, 1, n] for n in rows]
+            P, lengths = pad_matrix_rows(Z, K)
+            args = (P, lengths, scales, pad_matrix_rows(factors, K)..., indices)
+            r = rk_jax_evaluate(src, :kernel, args; grad = :joint)
+            expected = native(Z, scales, factors, indices)
+            @test r.value ≈ expected
+            @test r.joint_value ≈ expected
+            grad = [r.grad[c][i][j] for c in axes(P, 1), i in axes(P, 2), j in axes(P, 3)]
+            ref = matrix_gradient((z, idx) -> native(z, scales, factors, idx), Z, indices, P)
+            @test grad ≈ ref atol = 1e-6
+        end
+    else
+        @test_skip false
+    end
+end
+
 @testset "jax_source: row gathers of matrices padded along their rows" begin
     have = (:Bs, :idxs)
     for spec in (parameter_column_gather, parameter_row_gather)

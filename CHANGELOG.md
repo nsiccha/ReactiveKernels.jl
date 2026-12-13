@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.701
+
+- `jax_source` now translates plate products such as
+  `Z * transpose(scales .* L)` when the output rows and columns have
+  separate padding lengths. Each matrix keeps its own dimensions for
+  reductions, column reads and row gathers in later cells.
+
 ## 0.1.700
 
 - A native plate used only for a total can now skip the temporary array

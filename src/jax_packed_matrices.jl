@@ -65,6 +65,30 @@ function _jax_padded_reshape(ctx, x, dims, types)
     _PyVal(block.code, Matrix{eltype(x.T)}, false, shape, "", 3, _JaxPackedMatrix())
 end
 
+# The valid rectangle of a product can have a different length on each
+# axis. Gather it in column-major order, repeating its last entry to fill
+# the buffer. This needs one index per stored entry, without sorting.
+const _JAX_PACK_MATRIX = """
+def _rk_pack_matrix(x, rows, cols):
+    shape = jnp.asarray((rows, cols), dtype=int)
+    if x.size == 0:
+        # As in pad_ragged, keep one slot for traced, inactive gathers.
+        return jnp.zeros(1, dtype=x.dtype), shape
+    n = shape[0] * shape[1]
+    stride = jnp.maximum(shape[0], 1)
+    pos = jnp.minimum(jnp.arange(x.size), jnp.maximum(n - 1, 0))
+    return jnp.where(n > 0, x[pos % stride, pos // stride], 0), shape
+"""
+
+function _jax_pack_matrix(ctx, x::_PyVal, rows, cols)
+    pack = _jax_helper!(ctx, "_rk_pack_matrix", _JAX_PACK_MATRIX)
+    block = _jax_fresh(ctx, :block)
+    shape = _jax_fresh(ctx, :block_shape)
+    _jax_emit!(ctx, block * ", " * shape * " = " * pack * "(" *
+                    join((x.code, rows, cols), ", ") * ")")
+    _PyVal(block, x.T, false, shape, "", 3, _JaxPackedMatrix())
+end
+
 # A full reduction visits precisely the vector's valid prefix. Route it
 # through the row lowering, including its non-empty guard for mapped calls.
 # Matrix-specific library operations cannot read the flat array directly.

@@ -53,6 +53,22 @@ empty. Data matrices keep their packed storage for `B[idx, k]`, so their
 column counts may differ by cell; `B[idx, :]` needs a common column count.
 Several index vectors in one read, such as `B[idx, cols]`, are refused.
 
+## Matrix products inside a plate
+
+In `B = Z * transpose(scales .* L)`, the rows of `Z` determine the row
+count of `B`. The rows of the scaled factor determine its column count.
+For example, with a 2 × 2 factor in each cell, a 3 × 2 design gives a
+3 × 2 result and a 2 × 2 design gives a 2 × 2 result. Padding in the
+second cell contributes nothing to sums or gradients.
+
+Since 0.1.701, when the two output axes have separate padding lengths,
+the product keeps both sizes alongside its entries in Julia's column-major
+order. A later plate can read `size(B, 2)`, sum the matrix or select
+`B[idx, k]` even when the number of columns varies too. This uses the
+[packed matrix](jax.md) representation for the result. The inputs to
+the multiplication still use rectangular storage, and the inner
+dimensions must agree in each cell.
+
 ## Comprehensions over several iterators
 
 A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is
