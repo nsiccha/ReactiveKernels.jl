@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.2
+
+- Inside a plate cell, `jax_source` now translates `stack(rows; dims)` and
+  `reduce(hcat, rows)` when the cell's vectors share a length that differs
+  from another cell's, as Julia allows. Previously every vector had to fill
+  the stored width, the longest vector of any cell, so a plate over records
+  with `k = 3` and `k = 4` basis functions raised `stack: the vectors differ
+  in length` when the module ran. The matrix keeps the cell's row and column
+  counts in the packed matrix layout, so its size, sums, entries, columns and
+  products with a vector read only the cell's entries. Operations without a
+  packed translation, such as `sum(M; dims)`, `M[:, idx]`, `transpose(M)` or
+  returning the matrix from the cell, read the stored layout as before and
+  still need every cell's vectors to fill the stored width. Vectors of
+  different lengths within one stack still raise `stack: the vectors differ
+  in length`.
+- `isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)` keeps both
+  sizes when the stacked arm is such a packed matrix, and a product of the
+  result with a vector returns one value per row of the selected arm.
+
 ## 0.2.1
 
 - `jax_source`: `hcat` of a cell's columns padded along their rows (ragged

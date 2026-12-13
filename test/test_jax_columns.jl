@@ -248,7 +248,10 @@ end
         @test_skip false
     else
         a = 0.25
-        for (x, y) in ((xs, ys), (xs[1:1], [[-1.0, 0.5]]), ([xs[1], [4.0]], ys))
+        # The last two give the groups rows of different lengths: each group
+        # stacks its own width, shorter than the longest row of the plate.
+        for (x, y) in ((xs, ys), (xs[1:1], [[-1.0, 0.5]]), ([xs[1], [4.0]], ys),
+                       (xs, [[0.5], [-1.0, 2.0]]), ([xs[1], [4.0]], [[0.5, 1.5, 2.5], [-1.0]]))
             result = rk_jax_evaluate(stacked, :kernel, (a, x, y); prepare = :arguments, grad = true)
             @test result.value ≈ native(a, x, y)
             derivative = Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active,
@@ -256,15 +259,20 @@ end
             @test result.grad ≈ derivative
         end
         assembled = prepare(jax_nested_columns; have = (:a, :groups), want = :total)
-        result = rk_jax_evaluate(columns, :kernel, (a, groups); prepare = :arguments, grad = true)
-        @test result.value ≈ assembled(a, groups)
-        derivative = Enzyme.autodiff(Enzyme.Reverse, assembled, Enzyme.Active,
-                                     Enzyme.Active(a), Enzyme.Const(groups))[1][1]
-        @test result.grad ≈ derivative
+        wide = [groups[1], [[8.0, -3.0, 1.0]], groups[3]]
+        for g in (groups, wide)
+            result = rk_jax_evaluate(columns, :kernel, (a, g); prepare = :arguments, grad = true)
+            @test result.value ≈ assembled(a, g)
+            derivative = Enzyme.autodiff(Enzyme.Reverse, assembled, Enzyme.Active,
+                                         Enzyme.Active(a), Enzyme.Const(g))[1][1]
+            @test result.grad ≈ derivative
+        end
 
         model = prepare(jax_nested_design; have = (:a, :groups, :weights), want = :total)
         for (g, w) in ((groups, weights), (groups[3:3], weights[3:3]),
-                       (groups, [weights[1], weights[2], [1.0]]))
+                       (groups, [weights[1], weights[2], [1.0]]),
+                       (wide, [weights[1], [1.0, 2.0, 5.0], weights[3]]),
+                       ([[[1.0, 2.0, 3.0, 4.0]], wide[2]], [[1.0, 0.0, -1.0, 2.0], [1.0, 2.0, 5.0]]))
             result = rk_jax_evaluate(design, :kernel, (a, g, w); prepare = :arguments, grad = true)
             @test result.value ≈ model(a, g, w)
             @test result.grad ≈ sum((sum(row .* wi) for (group, wi) in zip(g, w) for row in group);
@@ -278,12 +286,102 @@ end
         @test_throws "stack: the vectors differ in length" begin
             rk_jax_evaluate(columns, :kernel, (a, uneven); prepare = true, jit = false)
         end
+        # Also when another group is wider than both of its rows.
+        @test_throws "stack: the vectors differ in length" begin
+            rk_jax_evaluate(columns, :kernel, (a, [only(uneven), [[1.0, 2.0, 3.0]]]);
+                            prepare = true, jit = false)
+        end
         @test_throws "empty collection" begin
             rk_jax_evaluate(stacked, :kernel, (a, [Float64[], xs[2]], ys); prepare = true, jit = false)
         end
         @test_throws "matrix multiplication: incompatible dimensions" begin
             rk_jax_evaluate(design, :kernel, (a, groups, [[1.0], weights[2], weights[3]]);
                             prepare = true, jit = false)
+        end
+    end
+end
+
+# A sine basis per cell, with `k` functions at the cell's points. Each cell
+# stacks rows of its own length `k`, which differs between cells (snag
+# plate-stack-padd-e2535de5). The frequency rows have one entry in every cell.
+@kernel jax_cell_basis(s::Float64, times::Vector{Vector{Float64}}, ks::Vector{Int},
+                       zs::Vector{Vector{Float64}}) = begin
+    half = 2.5
+    totals = plate(times, ks, zs) do t, k, z
+        frequencies = plate(1:k) do b
+            row = plate(1:1) do j
+                (b * pi / (2 * half))^2
+            end
+            row
+        end
+        omega2 = stack(frequencies; dims = 1)
+        rows = plate(1:length(t)) do i
+            values = plate(1:k) do b
+                sin(sqrt(omega2[b, 1]) * (t[i] + half)) / sqrt(half)
+            end
+            values
+        end
+        basis = isempty(rows) ? zeros(0, k) : stack(rows; dims = 1)
+        fitted = basis * (s .* z)
+        sum(fitted .^ 2) + size(basis, 2)
+    end
+    total = sum(totals)
+end
+
+@testset "jax_source: stacks whose width differs between cells" begin
+    have = (:s, :times, :ks, :zs)
+    cells(n) = [(collect(range(-2.0 + 0.1 * r, 2.0; length = 3 + 2 * r)), 1 + (r + 2) % 5,
+                 [0.3 * sin(r + b) for b in 1:(1 + (r + 2) % 5)]) for r in 1:n]
+    data(cs) = (; times = first.(cs), ks = getindex.(cs, 2), zs = last.(cs))
+    small = data(cells(2))
+    src = jax_source(jax_cell_basis; have, want = :total, data = small)
+    # The module reads every size from the prepared data.
+    @test string(src) == string(jax_source(jax_cell_basis; have, want = :total, data = data(cells(9))))
+    if !rk_jax_available()
+        @test_skip false
+    else
+        native = prepare(jax_cell_basis; have, want = :total)
+        empty_cell = (; times = [Float64[], small.times[2]], ks = [3, small.ks[2]],
+                        zs = [[0.1, 0.2, 0.3], small.zs[2]])
+        for d in (small, data(cells(4)), empty_cell)
+            @test length(unique(d.ks)) > 1
+            args = (0.7, values(d)...)
+            result = rk_jax_evaluate(src, :kernel, args; prepare = :arguments, grad = true)
+            @test result.value ≈ native(args...)
+            derivative = Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active, Enzyme.Active(0.7),
+                                         map(Enzyme.Const, values(d))...)[1][1]
+            @test result.grad ≈ derivative
+        end
+        # More cells, points and basis functions trace the same program.
+        mktempdir() do dir
+            write(joinpath(dir, "basis.py"), src)
+            driver = joinpath(dir, "trace.py")
+            write(driver, raw"""
+import jax
+import numpy as np
+import basis
+
+def count(jaxpr):
+    jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
+    equations = len(jaxpr.eqns)
+    for eq in jaxpr.eqns:
+        for value in eq.params.values():
+            for child in value if isinstance(value, (tuple, list)) else (value,):
+                if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
+                    equations += count(child)
+    return equations
+
+counts = []
+for n, longest in [(2, 3), (11, 17)]:
+    ks = [1 + r % longest for r in range(n)]
+    times = [np.linspace(-2.0, 2.0, 3 + 2 * r) for r in range(n)]
+    zs = [np.linspace(-1.0, 1.0, k) for k in ks]
+    data = basis.prepare_data(times=times, ks=ks, zs=zs)
+    counts.append(count(jax.make_jaxpr(jax.value_and_grad(basis.kernel))(0.7, **data)))
+print("value and gradient equation counts", counts)
+assert counts[0] > 0 and counts[0] == counts[1], counts
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
         end
     end
 end
@@ -366,6 +464,68 @@ end
             end
         else
             @test_skip false
+        end
+    end
+end
+
+# A cell's stack is packed because another cell's vectors can be longer. An
+# operation without a packed lowering reads the matrix in its stored layout,
+# which needs every cell's vectors to fill the stored width, as before 0.2.2.
+# With equal widths each translates as it did then.
+@kernel jax_stacked_storage_ops(a::Float64, xs::Vector{Vector{Float64}}, ks::Vector{Int}) = begin
+    parts = plate(xs, ks) do x, k
+        rows = plate(1:length(x)) do i
+            row = plate(1:k) do b
+                a * x[i] + b
+            end
+            row
+        end
+        M = stack(rows; dims = 1)
+        scaled = 2.0 .* M
+        row_sums = sum(scaled; dims = 2)
+        repeated = M[:, [1, 1]]
+        back = transpose(M) * fill(1.0, length(x))
+        captured = plate(1:k) do b
+            sum(M[:, [b, b]])
+        end
+        sum(row_sums) + sum(repeated) + sum(back) + sum(captured) + sum(scaled * fill(1.0, k))
+    end
+    total = sum(parts)
+end
+@kernel jax_stacked_storage_boundaries(a::Float64, xs::Vector{Vector{Float64}}, ks::Vector{Int}) = begin
+    mats = plate(xs, ks) do x, k
+        rows = plate(1:length(x)) do i
+            row = plate(1:k) do b
+                a * x[i] + b
+            end
+            row
+        end
+        length(x) > 2 ? stack(rows; dims = 1) : 2.0 .* stack(rows; dims = 1)
+    end
+    first_cell = mats[1]
+    second_cell = mats[2]
+    column_sums = sum(second_cell; dims = 1)
+    total = sum(first_cell) + sum(column_sums)
+end
+
+@testset "jax_source: other operations read a stacked cell matrix's storage" begin
+    have = (:a, :xs, :ks)
+    xs = [[1.0, 2.0, 3.0], [4.0, 5.0]]
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for k in (jax_stacked_storage_ops, jax_stacked_storage_boundaries)
+            src = jax_source(k; have, want = :total, data = (; xs, ks = [2, 2]))
+            @test occursin("_rk_stacked_storage(", src.text)
+            native = prepare(k; have, want = :total)
+            result = rk_jax_evaluate(src, :kernel, (0.5, xs, [2, 2]); prepare = :arguments, grad = true)
+            @test result.value ≈ native(0.5, xs, [2, 2])
+            derivative = Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active, Enzyme.Active(0.5),
+                                         Enzyme.Const(xs), Enzyme.Const([2, 2]))[1][1]
+            @test result.grad ≈ derivative
+            @test_throws "needs each to fill the padded width" begin
+                rk_jax_evaluate(src, :kernel, (0.5, xs, [2, 3]); prepare = true, jit = false)
+            end
         end
     end
 end
