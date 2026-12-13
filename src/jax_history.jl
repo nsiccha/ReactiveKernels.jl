@@ -114,13 +114,13 @@ function _jax_history_read!(ctx, x, indices)
     index = only(indices)
     if index === :(:) || index == :(Colon()) ||
        index isa Expr && index.head === :call && index.args[1] === :(:)
-        return _jax_index(ctx, _PyVal(x.code, x.T), indices)
+        return _jax_index(ctx, _jax_with_origin(x, nothing), indices)
     end
     v = _jax_bound_expr(ctx, x, 1, index)
     h = v.origin
     layout = x.origin
     h isa _JaxHistoryIndex && h.scan == layout.token && h.divisor == h.multiplier ||
-        return _jax_index(ctx, _PyVal(x.code, x.T), [v])
+        return _jax_index(ctx, _jax_with_origin(x, nothing), [v])
     # Branches have independent local name sets. An access placeholder is
     # unique across those scopes, including nested history scans.
     token = _jax_private_identifier(ctx.mod.used, :history_read)
@@ -136,11 +136,13 @@ end
 # emitter quotes strings with backslash escapes; keep those tokens intact.
 const _JAX_HISTORY_TOKENS = r"\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*'|\#[^\n]*|\b[A-Za-z_][A-Za-z_0-9]*\b"
 
-function _jax_history_layout!(ctx, layout, inner, wants, steps, history, dtype)
+function _jax_history_layout!(ctx, layout, inner, wants, steps, history, seed_width, dtype)
     body = join([inner.lines; [v.code for v in wants]], "\n")
     compact = !isempty(layout.reads) &&
         !any(m -> m.match == layout.token, eachmatch(_JAX_HISTORY_TOKENS, body))
-    bounds = ["(" * layout.offset * ") + (" * h.divisor * ") - (" * h.lo * ")"
+    # The longest seed vector bounds every row's lag. Its width is static
+    # while tracing, unlike the offset at which this row starts writing.
+    bounds = ["(" * seed_width * ") + (" * h.divisor * ") - (" * h.lo * ")"
               for (_, _, h) in layout.reads]
     conditions = unique(String[c for (_, _, h) in layout.reads for c in h.conditions])
     # A shape expression must be available outside the step. Locals from a
@@ -153,7 +155,7 @@ function _jax_history_layout!(ctx, layout, inner, wants, steps, history, dtype)
     _jax_emit!(ctx, use_compact * " = " * (compact ?
         (isempty(conditions) ? "True" : join(conditions, " and ")) : "False"))
     _jax_emit!(ctx, width * " = max(1, " * join(isempty(bounds) ? ["1"] : bounds, ", ") *
-                   ") if " * use_compact * " else " * _py_infix("+", [layout.offset, steps]))
+                   ") if " * use_compact * " else " * _py_infix("+", [seed_width, steps]))
     replacements = Pair{String,String}[layout.token => layout.earlier]
     for (token, index, _) in layout.reads
         at = _py_infix("-", [index, "1"])
@@ -170,15 +172,18 @@ function _jax_history_layout!(ctx, layout, inner, wants, steps, history, dtype)
     inner.lines .= replace_accesses.(inner.lines)
     result_wants = [_PyVal(replace_accesses(v.code), v.T) for v in wants]
     buffer = _jax_fresh(ctx, :history)
+    seed = initial = nothing
     if history.T <: Number
         _jax_emit!(ctx, buffer * " = jnp.full((" * width * ",), " * history.code * ", dtype=" * dtype * ")")
     else
-        # Tail seeds, rotated into their absolute positions modulo width.
-        seed = "jnp.asarray(" * history.code * ", dtype=" * dtype * ")"
-        rolling = "jnp.roll(jnp.concatenate([jnp.zeros((max(" * width * " - " * layout.offset *
-            ", 0),), dtype=" * dtype * "), " * seed * "[-" * width * ":]]), " * layout.offset * " % " * width * ")"
-        original = "jnp.concatenate([" * seed * ", jnp.zeros((" * steps * ",), dtype=" * dtype * ")])"
-        _jax_emit!(ctx, buffer * " = " * rolling * " if " * use_compact * " else " * original)
+        # A padded seed slot may be an unwritten output, which reads as zero.
+        # Rotate the stored tail into absolute positions modulo the ring width.
+        seed = _jax_fresh(ctx, :history_seeds)
+        _jax_emit!(ctx, seed * " = jnp.asarray(" * _jax_masked(history, "0") * ", dtype=" * dtype * ")")
+        rolling = "jnp.roll(jnp.concatenate([jnp.zeros((max(" * width * " - " * seed_width *
+            ", 0),), dtype=" * dtype * "), " * seed * "[-" * width * ":]]), " * seed_width * " % " * width * ")"
+        initial = "jnp.concatenate([" * seed * ", jnp.zeros((" * steps * ",), dtype=" * dtype * ")])"
+        _jax_emit!(ctx, buffer * " = " * rolling * " if " * use_compact * " else " * initial)
     end
-    (; width, use_compact, buffer, wants = result_wants)
+    (; width, use_compact, buffer, seed, initial, wants = result_wants)
 end

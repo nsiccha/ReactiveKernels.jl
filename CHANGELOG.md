@@ -21,6 +21,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.701
+
+- `jax_source` now supports a plate of scans whose initial history and
+  input sequence vary in length independently. Each cell writes its first
+  output immediately after its own seeds. History reads and the returned
+  vector use the cell's combined length, including when either part is empty.
+
 ## 0.1.700
 
 - A native plate used only for a total can now skip the temporary array
