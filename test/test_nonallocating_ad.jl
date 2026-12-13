@@ -139,6 +139,96 @@ end
     end
 end
 
+# A plate cell that composes a broadcast (`u = 1 .- p`) and reads it through
+# an index gather into a running product. The cell-array lowering rewrites the
+# reading statement to its source; that statement still takes the gather and
+# scan steps it takes when `u` is an input (`input`) or when the cell writes
+# the broadcast into the gather (`written`), so it calls neither Base's
+# `cumprod` pass nor a fresh selection of `u` (snag running-product-fa225a5f).
+module NaadComposedScan
+using ReactiveKernels
+function score(cells, y)
+    total = 0.0
+    for i in eachindex(cells), k in eachindex(cells[i])
+        total += -0.5 * (y[i][k] - cells[i][k])^2
+    end
+    total
+end
+@kernel composed(q::Vector{Float64}, x::Vector{Float64}, grid::Vector{Matrix{Int}},
+                 w::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
+    p = 1 ./ (1 .+ exp.(-(q[1] .* x)))
+    cells = plate(grid, w) do g, wi
+        u = 1 .- p
+        features = cumprod(u[g]; dims = 2)
+        features * wi
+    end
+    total = score(cells, y)
+end
+@kernel input(q::Vector{Float64}, x::Vector{Float64}, grid::Vector{Matrix{Int}},
+              w::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
+    p = 1 ./ (1 .+ exp.(-(q[1] .* x)))
+    u = 1 .- p
+    cells = plate(grid, w) do g, wi
+        features = cumprod(u[g]; dims = 2)
+        features * wi
+    end
+    total = score(cells, y)
+end
+@kernel written(q::Vector{Float64}, x::Vector{Float64}, grid::Vector{Matrix{Int}},
+                w::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
+    p = 1 ./ (1 .+ exp.(-(q[1] .* x)))
+    cells = plate(grid, w) do g, wi
+        features = cumprod(1 .- p[g]; dims = 2)
+        features * wi
+    end
+    total = score(cells, y)
+end
+reference(q, x, grid, w, y) = score(
+    [cumprod((1 .- 1 ./ (1 .+ exp.(-(q[1] .* x))))[g]; dims = 2) * wi
+     for (g, wi) in zip(grid, w)], y)
+end
+
+@testset "reverse through a gather of a composed cell value into a running product" begin
+    C = NaadComposedScan
+    ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsMutatingFunctionsExt)
+    cell_kernel(k) = only(c[] for c in k.caches
+                          if c isa Base.RefValue && c[] isa ext._NestedPlateCache).kernel
+    warm_bytes(prep, g, q, args) = (ad_value_and_gradient!(prep, g, q, args...);
+                                    @allocated ad_value_and_gradient!(prep, g, q, args...))
+    for (n, d, groups) in ((12, 5, 1), (40, 7, 3))
+        x = [0.3 * sin(t) for t in 1:n]
+        grid = [[min(c + j - 1 + k, n) for c in 1:n, j in 1:d] for k in 0:(groups - 1)]
+        w = [[0.2 * cos(j + k) for j in 1:d] for k in 1:groups]
+        y = [[0.1 * t - k for t in 1:n] for k in 1:groups]
+        args = (x, grid, w, y)
+        kernels = map(s -> prepare_nonallocating(s), (C.composed, C.input, C.written))
+        for k in kernels
+            k([0.2], args...)
+        end
+        cell = cell_kernel(first(kernels))
+        @test any(op -> op isa ReactiveKernels._AccumulateStep, called_ops(cell))
+        @test !occursin("cumprod", string(code_expr(cell)))
+        reverses = map(k -> prepare_ad(k, NA_AD_BACKEND, [0.2], args...; active = :q,
+                                       type_stability = :error, type_stability_level = :all),
+                       kernels)
+        for q in ([-0.4], [0.2])
+            results = map(reverses) do r
+                gradient = zeros(1)
+                value, _ = ad_value_and_gradient!(r, gradient, q, args...)
+                (value, gradient)
+            end
+            @test results[1] == results[2] == results[3]
+            @test results[1][1] ≈ C.reference(q, args...)
+            @test results[1][2] ≈ Enzyme.gradient(Enzyme.Reverse,
+                                                  v -> C.reference(v, args...), q)[1]
+            @test warm_bytes(reverses[1], zeros(1), q, args) == 0
+        end
+    end
+    # Every index is checked before an entry is read, as `u[g]` checks it.
+    x, w, y = [0.1, 0.2, 0.3], [[1.0, 2.0]], [[0.0, 0.0, 0.0]]
+    @test_throws BoundsError prepare_nonallocating(C.composed)([0.2], x, [[1 2; 3 4; 4 1]], w, y)
+end
+
 @testset "reverse owns its Cholesky factor storage" begin
     standard = @kernel stock_factor_entry(A) = begin
         L = cholesky(Symmetric(A)).L
