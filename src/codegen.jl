@@ -8014,17 +8014,22 @@ end
 # a package image that prepared a program held no compiled lowering and every
 # process inferred and compiled it again at its first preparation. Behind the
 # barrier each lowering is inferred on its own, and an image keeps its code.
-function _lower_with_ops(p::Plan; cell_slots::Union{Nothing,Vector{Symbol}} = nothing,
+# The exemplar types cross it as one vector: a tuple's type holds its length,
+# so every number of HAVE values would compile the whole lowering again.
+function _lower_with_ops(p::Plan; exemplar_types = nothing,
+                         cell_slots::Union{Nothing,Vector{Symbol}} = nothing,
                          cell_tables::Union{Nothing,Vector{Symbol}} = nothing,
                          plate_lanes::Union{Nothing,_PlateLanes} = nothing,
                          indexed_lanes::Union{Nothing,Vector{Pair{Symbol,Symbol}}} = nothing,
                          kwargs...)
+    types = exemplar_types === nothing ? nothing : Any[T for T in exemplar_types]
     depth = get(task_local_storage(), _INDEXED_INVARIANT_DEPTH, 0)
     result = task_local_storage(_INDEXED_INVARIANT_DEPTH, depth + 1) do
         task_local_storage(_CELL_TABLES, cell_tables) do
             task_local_storage(_CELL_SLOTS, cell_slots) do
                 task_local_storage(_PLATE_LANES, plate_lanes) do
-                    Base.inferencebarrier(_lower_with_ops_collecting)(p; kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
+                    Base.inferencebarrier(_lower_with_ops_collecting)(p; exemplar_types = types,
+                        kwargs...)::Tuple{Expr,Tuple,Tuple,Tuple}
                 end
             end
         end
@@ -11089,7 +11094,9 @@ end
 # which allocates on every call and which native Reverse rejects when constant
 # arrays share it with active storage. This changes only the call boundary, not
 # the generated model body or its operands.
-function _native_body_call_expr(::Type{F}, f, args) where {F}
+# The generator of each kernel's call method builds its body here once, so these
+# methods do not specialize on the body's type either (as `_prepare`).
+Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args)
     if F <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction
         return :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
             $f, $(args...)))
@@ -11126,9 +11133,10 @@ end
 # captured `Ref` or array, plain Enzyme Reverse can no longer prove that
 # callable read-only. Enzyme compiles in the caller's world, so differentiating
 # while an image is being built requires the context method to be visible there.
-_differentiated_body_call_expr(::Type{F}, f, args) where {F} =
+Base.@nospecializeinfer _differentiated_body_call_expr(@nospecialize(F::Type), f, args) =
     _native_body_call_expr(F, f, args)
-_differentiated_body_call_expr(::Type{<:_PrecompileWarmFunction}, f, args) =
+Base.@nospecializeinfer _differentiated_body_call_expr(
+        @nospecialize(F::Type{<:_PrecompileWarmFunction}), f, args) =
     :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
         getfield($f, :f), $(args...)))
 
@@ -12168,6 +12176,20 @@ NonAllocatingKernel{S}(f::F, constants::K, callables::O, caches::C, cache_apply:
         _NonallocTables{K,O,C,A}(constants, callables, caches, cache_apply),
         inputs, outputs, plan, ast)
 
+# The same kernel without compiling a constructor for its types, as
+# `_executed_prepared_kernel` assembles an ordinary one.
+Base.@nospecializeinfer function _nonallocating_kernel(S::Type,
+        @nospecialize(f), @nospecialize(constants::Tuple), @nospecialize(callables::Tuple),
+        @nospecialize(caches::Tuple), @nospecialize(cache_apply),
+        @nospecialize(inputs::Tuple), @nospecialize(outputs::Tuple), plan::Plan, ast::Expr)
+    K, O, C, A = typeof(constants), typeof(callables), typeof(caches), typeof(cache_apply)
+    tables = _kernel_new_instance(_NonallocTables{K,O,C,A},
+                                  (constants, callables, caches, cache_apply))
+    T = NonAllocatingKernel{typeof(f),K,O,C,A,typeof(inputs),typeof(outputs),S}
+    _kernel_new_instance(T, (f, constants, callables, caches, cache_apply, tables,
+                             inputs, outputs, plan, ast))::NonAllocatingKernel
+end
+
 # A row sweep preserves each result but can reorder contributions to a
 # shared input in reverse. Direct differentiation enters the original body.
 # Prepared differentiation rewrites that body's step program (`ordered_ast`).
@@ -12179,10 +12201,10 @@ struct _SweptBody{F,G}
     expanded::BitSet
 end
 
-_native_body_call_expr(::Type{<:_SweptBody{F}}, f, args) where {F} =
-    _native_body_call_expr(F, :(getfield($f, :primal)), args)
-_differentiated_body_call_expr(::Type{<:_SweptBody{F,G}}, f, args) where {F,G} =
-    _differentiated_body_call_expr(G, :(getfield($f, :ordered)), args)
+Base.@nospecializeinfer _native_body_call_expr(@nospecialize(F::Type{<:_SweptBody}), f, args) =
+    _native_body_call_expr(fieldtype(F, :primal), :(getfield($f, :primal)), args)
+Base.@nospecializeinfer _differentiated_body_call_expr(@nospecialize(F::Type{<:_SweptBody}), f, args) =
+    _differentiated_body_call_expr(fieldtype(F, :ordered), :(getfield($f, :ordered)), args)
 
 # A separate reverse call combines contributions to a captured scalar
 # before adding them to the enclosing adjoint. Across several cells this
@@ -12328,8 +12350,8 @@ function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
         f = _SweptBody(f, compile(_nonallocating_body(ast)), ast, ordered.steps, ordered.expanded)
     end
     S = exact_signature ? Tuple{have_types...} : Nothing
-    NonAllocatingKernel{S}(f, constants, callables, caches, cache_apply, Tuple(p.have),
-                           Tuple(p.want), p, rewritten)
+    _nonallocating_kernel(S, f, constants, callables, caches, cache_apply, Tuple(p.have),
+                          Tuple(p.want), p, rewritten)
 end
 
 # The check `prepare` makes, of a non-allocating kernel: its plan's values and,
@@ -12340,9 +12362,9 @@ end
 # declared HAVE types do, as for `prepare`. The public entry points check the
 # kernel they return; a nested plate's cell kernel is checked as a callee of
 # the program that calls it.
-_check_nonallocating(kernel::NonAllocatingKernel, ::Nothing) =
+_check_nonallocating(@nospecialize(kernel::NonAllocatingKernel), ::Nothing) =
     _check_uninferred_values(kernel)
-_check_nonallocating(kernel::NonAllocatingKernel, have_types::Tuple) =
+_check_nonallocating(@nospecialize(kernel::NonAllocatingKernel), @nospecialize(have_types::Tuple)) =
     _check_uninferred_values(kernel, have_types)
 
 # The body a kernel compiles from its step program (`k.ast`): the same statements,
