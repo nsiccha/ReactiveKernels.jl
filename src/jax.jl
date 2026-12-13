@@ -6877,8 +6877,6 @@ function _jax_padded_matmul(ctx, args)
         _jax_error("matrix multiplication with unknown padded axes", _jax_where(ctx))
     row = !iszero(left_axes & 1)
     col = !iszero(right_axes & 2)
-    row && col && a.extent != b.extent &&
-        _jax_error("matrix multiplication with independently padded output axes", _jax_where(ctx))
     # Julia treats a left vector as a column and a right adjoint vector as a
     # row. JAX can use the one-dimensional storage of the other two cases.
     left = a.T <: AbstractVector ? _py_atom(a.code) * "[:, None]" : a.code
@@ -6894,6 +6892,9 @@ function _jax_padded_matmul(ctx, args)
         code = _py_infix("@", [left, right])
     end
     v = _jax_result(*, args, code)
+    # A single extent can describe both axes only when they share it.
+    # Otherwise carry the two output lengths through subsequent plates.
+    row && col && a.extent != b.extent && return _jax_pack_matrix(ctx, v, a.extent, b.extent)
     _PyVal(v.code, v.T, v.static, row ? a.extent : col ? b.extent : "", "", Int(row) | Int(col) << 1)
 end
 
