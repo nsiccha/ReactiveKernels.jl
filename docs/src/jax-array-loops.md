@@ -85,6 +85,19 @@ order. A later plate can read `size(B, 2)`, sum the matrix or select
 the multiplication still use rectangular storage, and the inner
 dimensions must agree in each cell.
 
+## Joining columns inside a plate
+
+Since 0.2.1, `hcat` of a cell's columns keeps the cell's row count when
+those columns are padded along their rows: ragged vectors, products such as
+`W1 * beta` with a matrix of differing row counts, or such matrices
+themselves. For example, `hcat(W1 * beta, W2 * beta)` over cells with 3 and
+2 rows gives a 3 × 2 and a 2 × 2 matrix, so sums, `size(L, 1)` and a later
+plate over the results read only the valid rows. Columns with different row
+counts in one cell raise Julia's `DimensionMismatch` at run time. A row
+padded along its columns, such as `x'`, can be the last argument after
+unpadded values (`hcat(a, x')`). Placing it before another value, or beside
+columns padded along their rows, is refused when the module is emitted.
+
 ## Comprehensions over several iterators
 
 A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is

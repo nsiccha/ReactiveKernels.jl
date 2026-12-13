@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.1
+
+- `jax_source`: `hcat` of a cell's columns padded along their rows (ragged
+  vectors, products such as `W * beta` with a matrix whose row count differs
+  by cell, or such matrices) keeps the cell's row count. The result counted
+  the padding rows: sums and `size(L, 1)` inside the cell were wrong, and a
+  plate returning the matrix reported the padded width as every cell's row
+  count (snag `plate-hcat-drops-c3addaf7`). Columns with different row
+  counts raise Julia's `DimensionMismatch` at run time. A row padded along
+  its columns (`x'`) may be the last argument after unpadded values
+  (`hcat(a, x')`); before another value, or beside columns padded along
+  their rows, it is refused when the module is emitted.
+
 ## 0.2.0
 
 **Breaking.** A `@kernel` body now reads as a Julia function body; forms that

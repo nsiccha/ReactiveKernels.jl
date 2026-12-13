@@ -89,6 +89,68 @@ end
     total = sum(terms)
 end
 
+# A cell sums a selection of a vector it computes: the selection, and the
+# vector it reads, are read by that sum alone.
+@kernel lane_selection(q::Vector{Float64}, x::Vector{Vector{Float64}},
+                       indices::Vector{Vector{Int}}) = begin
+    terms = plate(x, indices) do row, ids
+        calibrated = clamp.(q .* row, -1.0, 1.0)
+        readings = calibrated[ids]
+        sum(abs2, readings)
+    end
+    total = sum(terms)
+end
+@kernel lane_selection_total(q, x, indices) = begin
+    terms = plate(x, indices) do row, ids
+        scaled = q .* row
+        picked = scaled[ids]
+        sum(picked)
+    end
+    total = sum(terms)
+end
+# The computed vector summed whole, and a selection of a cell's own row.
+@kernel lane_named_squares(q, x) = begin
+    terms = plate(x) do row
+        calibrated = clamp.(q .* row, -1.0, 1.0)
+        sum(abs2, calibrated)
+    end
+    total = sum(terms)
+end
+@kernel lane_row_selection(x, indices) = begin
+    terms = plate(x, indices) do row, ids
+        readings = row[ids]
+        sum(abs2, readings)
+    end
+    total = sum(terms)
+end
+# A matrix row: the borrowed row is strided, its copy is not.
+@kernel lane_matrix_rows(M, rows) = begin
+    terms = plate(rows) do i
+        r = M[i, :]
+        sum(abs2, r)
+    end
+    total = sum(terms)
+end
+# A sum with keywords is called as authored.
+@kernel lane_selection_init(q, x, indices) = begin
+    terms = plate(x, indices) do row, ids
+        calibrated = clamp.(q .* row, -1.0, 1.0)
+        readings = calibrated[ids]
+        sum(abs2, readings; init = 0.0)
+    end
+    total = sum(terms)
+end
+# A selection another call also reads stays the dense copy it was.
+@kernel lane_selection_shared(q, x, indices) = begin
+    terms = plate(x, indices) do row, ids
+        calibrated = clamp.(q .* row, -1.0, 1.0)
+        readings = calibrated[ids]
+        s = sum(abs2, readings)
+        s + maximum(readings)
+    end
+    total = sum(terms)
+end
+
 end
 
 const PL = PlateLaneFixture
@@ -335,4 +397,147 @@ end
     value, _ = ad_value_and_gradient!(ad, g, inactive_u, inactive_rows)
     @test value == 0.0
     @test g == [0.0]
+end
+
+# Snag composed-selecti-909227f3: a cell's sum of a selection of a vector the
+# cell computes selected a fresh array in every cell (`_cell_array_select`),
+# three in every cell of a reverse gradient.
+pl_calibrated(q, row) = clamp.(q .* row, -1.0, 1.0)
+pl_selection(q, x, I) = sum([sum(abs2, pl_calibrated(q, r)[i]) for (r, i) in zip(x, I)])
+function pl_selection_gradient(q, x, I)
+    g = zero(q)
+    for (r, ids) in zip(x, I), j in ids
+        z = q[j] * r[j]
+        abs(z) < 1 && (g[j] += 2z * r[j])
+    end
+    g
+end
+# Some entries reach past the clamp; selections repeat positions, and their
+# lengths vary from cell to cell, empty ones included.
+function pl_selection_data(m, lengths)
+    q = [0.9 * sin(0.37j) + 0.1 for j in 1:m]
+    x = [[2 * sin(0.07i + 0.12j) for j in 1:m] for i in eachindex(lengths)]
+    indices = [[mod1(3k + i, m) for k in 1:n] for (i, n) in enumerate(lengths)]
+    q, x, indices
+end
+function pl_ad_bytes(ad, g, args::Vararg{Any,N}) where {N}
+    for _ in 1:2
+        ad_value_and_gradient!(ad, g, args...)
+    end
+    @allocated ad_value_and_gradient!(ad, g, args...)
+end
+
+@testset "a cell's sum of a selection of a computed vector fills a kernel-owned prefix" begin
+    ordinary = prepare(PL.lane_selection; have = (:q, :x, :indices), want = :total)
+    small = pl_selection_data(8, [5, 0, 12, 1])
+    k = prepare_nonallocating(ordinary, small...)
+    # Selections longer than Base's pairwise block, and a slot that shrinks
+    # back to a shorter prefix.
+    long = pl_selection_data(64, [1500, 3, 2100])
+    for args in (small, long, small)
+        saved = deepcopy(args)
+        @test k(args...) === ordinary(args...) === pl_selection(args...)
+        @test pl_bytes(k, args...) == 0
+        @test args == saved
+    end
+    many = pl_selection_data(64, [16 + mod1(i, 48) for i in 1:40])
+    @test k(many...) === ordinary(many...)
+    @test k(many...) ≈ pl_selection(many...)
+    @test pl_bytes(k, many...) == 0
+    q, x, _ = small
+    @test k(q, Vector{Float64}[], Vector{Int}[]) === 0.0
+    # Every position is checked before an entry is read, as Julia's indexing
+    # checks it, and a later call is unaffected.
+    for bad in ([[1, 9], Int[], [1], [2]], [[2], Int[], [0], [2]])
+        @test_throws BoundsError ordinary(q, x, bad)
+        @test_throws BoundsError k(q, x, bad)
+    end
+    @test k(small...) === pl_selection(small...)
+    # Unit ranges select through the same checks.
+    total = prepare(PL.lane_selection_total; have = (:q, :x, :indices), want = :total)
+    ranges = [1:3, 4:8, 1:0, 2:2]
+    by_range = prepare_nonallocating(total, q, x, ranges)
+    @test by_range(q, x, ranges) === total(q, x, ranges) ===
+        sum([sum((q .* r)[i]) for (r, i) in zip(x, ranges)])
+    @test pl_bytes(by_range, q, x, ranges) == 0
+    @test_throws BoundsError total(q, x, [1:3, 4:9, 1:0, 2:2])
+    @test_throws BoundsError by_range(q, x, [1:3, 4:9, 1:0, 2:2])
+    # The program is the same for every data size.
+    structure = pl_body_size(code_expr(k))
+    @test first(structure) > 0
+    @test structure == pl_body_size(code_expr(prepare_nonallocating(ordinary, many...)))
+end
+
+@testset "strict reverse through a cell's sum of a selection" begin
+    ordinary = prepare(PL.lane_selection; have = (:q, :x, :indices), want = :total)
+    data = pl_selection_data(16, [5, 0, 24, 1, 16])
+    k = prepare_nonallocating(ordinary, data...)
+    ad = prepare_ad(k, PL_BACKEND, data...; active = :q, type_stability = :error,
+                    type_stability_level = :all)
+    plain = prepare_ad(ordinary, PL_BACKEND, data...; active = :q)
+    g, refg = similar(first(data)), similar(first(data))
+    other = (0.5 .* first(data), pl_selection_data(16, [3, 40, 0])[2:3]...)
+    for args in (data, other, data)
+        saved = deepcopy(args)
+        value, _ = ad_value_and_gradient!(ad, g, args...)
+        refvalue, _ = ad_value_and_gradient!(plain, refg, args...)
+        # The value returned beside the gradient is the primal's.
+        @test value === k(args...) === pl_selection(args...)
+        @test refvalue ≈ value
+        # Repeated positions accumulate; clamped entries contribute nothing.
+        @test g ≈ refg
+        @test g ≈ pl_selection_gradient(args...)
+        @test pl_bytes(k, args...) == 0
+        @test pl_ad_bytes(ad, g, args...) == 0
+        @test args == saved
+    end
+end
+
+@testset "a summed selection keeps the vector sum order" begin
+    ordinary = prepare(PL.lane_selection_total; have = (:q, :x, :indices), want = :total)
+    k = prepare_nonallocating(ordinary, [1.0, 2.0], [[1.0, 2.0]], [[2, 1]])
+    # Magnitudes spread over many decades: summed in another order (a left
+    # fold, or the lazy selection's own loop), the result differs.
+    n = 4097
+    row = [(-1)^j * 10.0^mod(7j, 29) * (1 + sin(j)) for j in 1:n]
+    reference(q, x, I) = sum([sum((q .* r)[i]) for (r, i) in zip(x, I)])
+    for I in ([collect(1:n)], [reverse(collect(1:n))], [[1, 2, 2, n], Int[]])
+        x = fill(row, length(I))
+        args = (ones(n), x, I)
+        picked = row[first(I)]
+        length(picked) > 1024 && @test foldl(+, picked) != sum(picked)
+        @test k(args...) === ordinary(args...) === reference(args...)
+        @test pl_bytes(k, args...) == 0
+    end
+end
+
+@testset "sums of a computed vector, a row's selection and a matrix row" begin
+    q, x, I = pl_selection_data(24, [20, 3, 0, 24])
+    named = prepare_nonallocating(
+        prepare(PL.lane_named_squares; have = (:q, :x), want = :total), q, x)
+    @test named(q, x) === sum([sum(abs2, pl_calibrated(q, r)) for r in x])
+    @test pl_bytes(named, q, x) == 0
+    rows = prepare_nonallocating(
+        prepare(PL.lane_row_selection; have = (:x, :indices), want = :total), x, I)
+    @test rows(x, I) === sum([sum(abs2, r[i]) for (r, i) in zip(x, I)])
+    @test pl_bytes(rows, x, I) == 0
+    @test_throws BoundsError rows(x, [[25], Int[], Int[], Int[]])
+    M = [sin(0.3i + 0.11j) for i in 1:5, j in 1:40]
+    picked = [5, 1, 1, 3]
+    matrix = prepare_nonallocating(
+        prepare(PL.lane_matrix_rows; have = (:M, :rows), want = :total), M, picked)
+    @test matrix(M, picked) === sum([sum(abs2, M[i, :]) for i in picked])
+    @test pl_bytes(matrix, M, picked) == 0
+    # A selection another call reads too keeps its copy, and the sum reads it.
+    J = [[1, 2], [3], [4, 4], [5]]
+    shared = prepare_nonallocating(
+        prepare(PL.lane_selection_shared; have = (:q, :x, :indices), want = :total),
+        q, x, J)
+    @test shared(q, x, J) ===
+        sum([sum(abs2, pl_calibrated(q, r)[i]) + maximum(pl_calibrated(q, r)[i])
+             for (r, i) in zip(x, J)])
+    keywords = prepare_nonallocating(
+        prepare(PL.lane_selection_init; have = (:q, :x, :indices), want = :total), q, x, I)
+    @test keywords(q, x, I) ===
+        sum([sum(abs2, pl_calibrated(q, r)[i]; init = 0.0) for (r, i) in zip(x, I)])
 end
