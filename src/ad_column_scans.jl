@@ -13,18 +13,21 @@ end
     # Base can reduce a single row linearly (including pairwise summation).
     m > 1 && size(x.data) == (m, n) && size(dest) == (m, 1) || return false
     sentinel = length(x) + 1
+    # An entry differs from its expected value exactly when their xor is
+    # nonzero. Unlike a Bool accumulator, this integer reduction vectorizes.
     @inbounds for j in 1:n
+        base = (j - 1) * m
         offset = _column_offset(I, m, j, sentinel)
         0 <= offset <= m || return false
-        good = true
-        for i in 1:offset
-            good &= I[i, j] == sentinel
+        diff = 0
+        for k in (base + 1):(base + offset)
+            diff |= I[k] ⊻ sentinel
         end
-        start = (j - 1) * m - offset
-        for i in (offset + 1):m
-            good &= I[i, j] == start + i
+        # The rest of the column reads x's column j from its first row.
+        for k in (base + offset + 1):(base + m)
+            diff |= I[k] ⊻ (k - offset)
         end
-        good || return false
+        diff == 0 || return false
     end
     true
 end

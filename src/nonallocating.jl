@@ -378,13 +378,18 @@ struct _IndexGather{T,N,X<:AbstractArray{T},I<:AbstractArray{<:Integer,N}} <: Ab
         new{T,N,X,I}(x, idx)
     end
 end
+# An index lies in lo:hi exactly when its distance from lo, read as an
+# unsigned integer, is at most the span: the wrapping subtraction sends every
+# index below lo past the span. An integer maximum vectorizes inside the
+# differentiated program too, where a Bool accumulator ran element by element.
 @inline function _indices_in_bounds(idx::Array{Int}, lo::Int, hi::Int)
-    ok = true
+    hi < lo && return isempty(idx)
+    span = (hi - lo) % UInt
+    farthest = zero(UInt)
     @inbounds for k in eachindex(idx)
-        j = idx[k]
-        ok &= (lo <= j) & (j <= hi)
+        farthest = max(farthest, (idx[k] - lo) % UInt)
     end
-    ok
+    farthest <= span
 end
 Base.size(g::_IndexGather) = size(g.idx)
 Base.axes(g::_IndexGather) = axes(g.idx)

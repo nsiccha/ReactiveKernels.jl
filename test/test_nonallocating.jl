@@ -1223,6 +1223,26 @@ end
         @test_throws BoundsError ReactiveKernels._IndexGather(x, [1, 11])
         @test_throws BoundsError ReactiveKernels._IndexGather(x, [0])
         @test_throws ArgumentError ReactiveKernels._IndexGather(x, [true, false])
+        for bad in (typemin(Int), typemax(Int), -1, 11, typemin(Int) + 1)
+            @test_throws BoundsError ReactiveKernels._IndexGather(x, [1 bad; 2 3])
+        end
+        @test ReactiveKernels._IndexGather(Float64[], Int[]) == Float64[]
+        @test_throws BoundsError ReactiveKernels._IndexGather(Float64[], [1])
+        # The dense check against the plain range test, including empty
+        # ranges and the extreme integers on both sides of each bound.
+        inbounds = ReactiveKernels._indices_in_bounds
+        values = [typemin(Int), typemin(Int) + 1, -2, -1, 0, 1, 2, 3, 9, 10, 11,
+                  typemax(Int) - 1, typemax(Int)]
+        for lo in (-1, 0, 1, 2, 10), hi in (-2, 0, 1, 9, 10, 11), v in values
+            for idx in (Int[], [v], [1 v; v 1], fill(v, 5, 3))
+                @test inbounds(idx, lo, hi) == all(i -> lo <= i <= hi, idx)
+            end
+        end
+        for t in 1:200
+            r, c = t % 10, t % 6
+            idx = reshape([Int(hash((t, k)) % 17) - 3 for k in 1:(r * c)], r, c)
+            @test inbounds(idx, 1, 10) == all(i -> 1 <= i <= 10, idx)
+        end
         @test Base.mightalias(x, g) && Base.mightalias(I, g)
         @test !Base.mightalias(copy(x), g)
         # A scan whose broadcast operand reads the scan's own buffer is

@@ -192,6 +192,43 @@ end
     end
 end
 
+@testset "the shifted-column check accepts exactly the documented tables" begin
+    # Each column holds s copies of the appended scalar's index, then rows
+    # 1:m-s of the same column of the source matrix, for some s in 0:m.
+    function regular(I, m, n)
+        pad = m * n + 1
+        all(j -> any(s -> all(i -> I[i, j] == (i <= s ? pad : (j - 1) * m + i - s), 1:m), 0:m), 1:n)
+    end
+    check = ReactiveKernels._shifted_columns
+    column = ReactiveKernels._LinearColumn
+    for (m, n) in ((2, 1), (3, 4), (5, 3), (8, 6))
+        x = zeros(m, n)
+        out = zeros(m, 1)
+        pad = m * n + 1
+        tables = Matrix{Int}[]
+        for t in 1:60
+            shifts = [Int(hash((t, m, j)) % (m + 1)) for j in 1:n]
+            I = [i <= s ? pad : (j - 1) * m + i - s for i in 1:m, (j, s) in enumerate(shifts)]
+            push!(tables, copy(I))
+            k = Int(hash((t, :entry)) % (m * n)) + 1
+            for v in (I[k] - 1, I[k] + 1, pad, 0, -1, typemin(Int), typemax(Int), pad + 1)
+                J = copy(I)
+                J[k] = v
+                push!(tables, J)
+            end
+        end
+        for I in tables
+            @test check(out, column(x), 0.0, I) == regular(I, m, n)
+        end
+        # Shapes the summed call cannot take.
+        I = first(tables)
+        @test !check(zeros(m + 1, 1), column(x), 0.0, I)
+        @test !check(out, column(zeros(m, n + 1)), 0.0, I)
+        @test !check(out, column(x), 0.0, I[:, 1:n-1])
+    end
+    @test !check(zeros(1, 1), column(zeros(1, 2)), 0.0, [1 2])
+end
+
 @testset "checked contiguous columns retain runtime loops" begin
     function inspect(m, n)
         x = zeros(m)
