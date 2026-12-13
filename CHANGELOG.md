@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.4
+
+- `ReactiveKernels.FactorizationFailure(message)`, a new
+  `ReactiveKernels.NumericalFailure`: a matrix factorization that fails at the
+  point although its inputs are valid, such as a covariance computed from
+  parameters whose pivot is not positive in floating point. Pass it as the
+  failure of `ReactiveKernels._cholesky_lower(A, failure)` or of a runtime
+  check, where a caller now passes `ArgumentError`; native Julia throws it,
+  and `showerror` prints the message. A sampler target that answers `-Inf`
+  for a `NumericalFailure` (ReactiveKernelsPPL's) then rejects such a point
+  instead of ending the fit (snag `rk-factorization-fa3a6450`).
+- `jax_source`: a `NumericalFailure` passed to a runtime check (or thrown)
+  that the traced program decides is a numerical failure, as a failed ODE
+  solve is: the functions `rejecting` names answer `-inf`, and the others
+  raise with its message. A check that reads only data raises while the
+  module traces or binds it, as before.
+- `cpp_source`: `FactorizationFailure` is status 11 in the portable runtime
+  and `rk_cpp::factorization_failure` in the exception runtime, where it and
+  `rk_cpp::ode_solve_failure` (status 9) now derive from
+  `rk_cpp::numerical_failure`. The R and WebAssembly bindings name status 11
+  "factorization failure".
+- `js_source`: a `FactorizationFailure` throws a `JuliaError` named
+  `FactorizationFailure` with its message, as for `ODESolveFailure`.
+- `ReactiveKernels.NumericalFailure` moved from `src/native_ode.jl` to
+  `src/numerical_failure.jl`; it is unchanged.
+
 ## 0.2.3
 
 - `jax_source`: `collect(f(x) for x in xs)` in device code is the

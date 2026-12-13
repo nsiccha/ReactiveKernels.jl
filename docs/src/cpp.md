@@ -190,10 +190,17 @@ the graph.
 | 8 | Range or allocation-size overflow |
 | 9 | An [ODE solve](cpp-ode.md) failed |
 | 10 | Authored `ErrorException` or `AssertionError` |
+| 11 | A matrix factorization failed at a valid input (`ReactiveKernels.FactorizationFailure`) |
 
 Authored `throw` maps `ArgumentError`/`DimensionMismatch` to status 1,
-`DomainError` to 4, `OverflowError` to 8, and `ErrorException`/`AssertionError`
-to 10; `error(message)` uses 10. Constructors take translated string messages;
+`DomainError` to 4, `OverflowError` to 8, `ErrorException`/`AssertionError`
+to 10, and `ReactiveKernels.FactorizationFailure` to 11; `error(message)` uses 10.
+Statuses 9 and 11 are numerical failures (native Julia's
+`ReactiveKernels.NumericalFailure`): the inputs were valid, but the method
+could not produce a value at that point, so a log-density caller may answer
+`-Inf` there. In the default runtime they throw `rk_cpp::ode_solve_failure`
+and `rk_cpp::factorization_failure`, both derived from
+`rk_cpp::numerical_failure`. Constructors take translated string messages;
 `DomainError` also evaluates its value. Construction alone succeeds. Guards
 remain lazy; the first failure stops subsequent work. The default runtime
 throws standard C++ exceptions. Other exception constructors and formatted

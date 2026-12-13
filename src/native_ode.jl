@@ -1,20 +1,4 @@
 """
-    ReactiveKernels.NumericalFailure <: Exception
-
-Supertype of the exceptions a numerical method throws when it cannot produce
-a value at the point it was asked about although its inputs are valid: an ODE
-the solver cannot integrate there (`ReactiveKernels.ODESolveFailure`). Invalid inputs (an empty state, unordered
-output times, a negative tolerance) throw `ArgumentError`, `DomainError` or
-`DimensionMismatch` instead, and a bug in the caller's code throws whatever it
-throws.
-
-A log-density target may treat such a point as outside the model's support and
-answer `-Inf`, as Stan rejects a proposal whose ODE solve fails. ReactiveKernelsPPL's
-sampler targets do that for this type only; every other exception propagates.
-"""
-abstract type NumericalFailure <: Exception end
-
-"""
     ReactiveKernels.ODESolveFailure(method, retcode, t) <: NumericalFailure
 
 [`rk_ode_bdf_tol`](@ref) or [`rk_ode_rk45_tol`](@ref) could not integrate the

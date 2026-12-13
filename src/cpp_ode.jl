@@ -33,6 +33,9 @@
 function _cpp_feature_runtime(ctx)
     matrix = (:matrix in ctx.features || :ode in ctx.features) ?
         (_cpp_is_portable(ctx) ? _cpp_portable_matrix_runtime() : _cpp_matrix_runtime()) : ""
+    # The exception runtime's ODE solve failure is a numerical failure.
+    failure = !_cpp_is_portable(ctx) && (:numerical_failure in ctx.features || :ode in ctx.features) ?
+        _cpp_numerical_failure_runtime() : ""
     ode = :ode in ctx.features ?
         _cpp_ode_notice() * (_cpp_is_portable(ctx) ? _cpp_portable_ode_runtime() : _cpp_ode_runtime()) : ""
     # Only the portable runtime translates the Eigen calls (`_cpp_linalg!`).
@@ -41,7 +44,7 @@ function _cpp_feature_runtime(ctx)
     complex = (:complex in ctx.features || :fft in ctx.features) ? _cpp_complex_runtime() : ""
     fft = :fft in ctx.features ? _cpp_fft_runtime(_cpp_is_portable(ctx)) : ""
     cumulative = :cumulative in ctx.features ? _cpp_cumulative_runtime() : ""
-    matrix * ode * linalg * matvec * complex * fft * cumulative
+    matrix * failure * ode * linalg * matvec * complex * fft * cumulative
 end
 
 # Retained by the maintainer C exporter as well as in emitted C++.
@@ -105,8 +108,8 @@ namespace rk_cpp {
 // A solve the method cannot complete from valid inputs: the step budget
 // between two outputs ran out, no step size was accepted, or the solution is
 // not finite. Native Julia throws ReactiveKernels.ODESolveFailure there.
-struct ode_solve_failure : std::runtime_error {
-  using std::runtime_error::runtime_error;
+struct ode_solve_failure : numerical_failure {
+  using numerical_failure::numerical_failure;
 };
 // Boost.odeint's step-budget hook with a 64-bit limit: at most `limit` steps
 // between two observations, as its own max_step_checker counts them.
