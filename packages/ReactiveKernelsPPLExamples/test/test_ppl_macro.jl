@@ -62,6 +62,36 @@ using ReactiveKernelsDistributionKernels.DistributionKernelSources:
         @test post2 ≈ ref_prior + ref_ll
     end
 
+    @testset "joint transform and inverse recipes use the supplied coordinates" begin
+        @ppl constrained(y::Vector{Float64}) = begin
+            sigma ~ exponential(1.0)
+            rate ~ beta(2.0, 2.0)
+            y ~ normal(rate, sigma)
+        end
+        forward = prepare(constrained; have = :unconstrained,
+                          want = (:parameters, :log_jacobian))
+        inverse = prepare(constrained; have = :parameters,
+                          want = (:_ppl_log_sigma, :_ppl_logit_rate))
+        for (sigma, rate) in ((0.5, 0.25), (3.0, 0.8))
+            packed = [log(sigma), log(rate) - log1p(-rate)]
+            pars, jac = forward(packed)
+            @test pars.sigma ≈ sigma
+            @test pars.rate ≈ rate
+            @test jac ≈ log(sigma) + log(rate) + log1p(-rate)
+            @test collect(inverse((; sigma, rate))) ≈ packed
+        end
+        # A repeated user binding is still a plain assignment (0qvzfus).
+        if pkgversion(ReactiveKernels) >= v"0.2"
+            @test_throws "`offset` is assigned twice" macroexpand(@__MODULE__, :(
+                @ppl reassign(y::Vector{Float64}) = begin
+                    sigma ~ exponential(1.0)
+                    offset = sigma + 1
+                    offset = 2 * offset
+                    y ~ normal(offset, sigma)
+                end))
+        end
+    end
+
     @testset "two parameters with a per-cell linear predictor" begin
         @ppl lin(y::Vector{Float64}, x::Vector{Float64},
                  sigma::Vector{Float64}) = begin
