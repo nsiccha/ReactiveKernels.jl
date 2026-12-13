@@ -21,6 +21,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.704
+
+- Inside a plate, `jax_source` now checks the lengths of the vectors
+  passed to `stack` or `reduce(hcat, vectors)` separately from the number
+  of vectors in the group. Each vector must still fill the stored width.
+  The resulting matrix keeps the group's row or column count, so padding
+  does not contribute to its size or sum.
+- A cell can use `isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)`
+  and multiply the result by `w`. The two branches keep their own matrix
+  sizes, including the column count when the group has no rows.
+
 ## 0.1.703
 
 - `jax_source` can prepare a data-only range such as `1:prod(dims)` in a

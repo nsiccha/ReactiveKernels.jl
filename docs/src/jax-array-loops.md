@@ -23,6 +23,22 @@ change rounding, so choose the authored form that matches the algorithm.
 Inspect the emitted source and measure the actual workload: eliminating a
 copy loop alone does not establish a speedup for an entire sampler.
 
+## Stacking vectors inside a plate
+
+For a group of vectors, `stack(rows; dims = 1)` puts each vector in a
+row. `stack(rows; dims = 2)` and `reduce(hcat, rows)` put each vector in a
+column. Groups can contain different numbers of vectors. Every vector in
+the group must fill the stored width. The check skips padding beyond the
+group's last vector.
+
+Julia requires a nonempty collection for these operations. A cell can use
+`matrix = isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)`
+before computing `matrix * w`. The empty matrix has zero rows and
+`length(w)` columns. When the branches
+carry different padded axes, the emitted conditional packs the selected
+matrix in column-major order and keeps both dimensions. The product checks
+the column count against the length of `w` and returns one value per row.
+
 ## Independent writes over a padded range
 
 Inside a plate over ragged vectors, a helper can allocate

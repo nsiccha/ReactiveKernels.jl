@@ -47,7 +47,8 @@ _jax_error(message...) = throw(JAXEmissionError(string(message...)))
 #
 # `limit` is a static upper bound of a data-dependent integer (a padded group
 # vector's length is at most its padded size): loops run to it and arrays of
-# that length are allocated at it.
+# that length are allocated at it. A packed matrix from a conditional also
+# keeps the static bound on its row count for a matrix-vector product.
 #
 # `padded` records which Julia axes of an array of rank two or more its
 # `extent` pads, as a bitmask (bit `k - 1` for axis `k`): a padded vector
@@ -5886,20 +5887,36 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(stack), args::Vector{_PyV
     ctx.host === nothing ||
         return _PyVal("np.stack(" * x.code * ", axis=" * (dims == "1" ? "0" : "1") * ")",
                       Matrix{eltype(eltype(T))}, x.static)
-    x = _jax_uniform_rows(ctx, x, "stack: the vectors differ in length")
-    _PyVal(dims == "1" ? x.code : "jnp.transpose(" * x.code * ")", Matrix{eltype(eltype(T))})
+    rows = _jax_uniform_rows(ctx, x, "stack: the vectors differ in length",
+                             "stack: stacking an empty collection is not allowed")
+    _jax_stacked_vectors(rows, dims == "1")
 end
+
+# The group's count is the logical size of the new axis.
+function _jax_stacked_vectors(rows::_PyVal, as_rows::Bool)
+    count = _jax_entry_axis_extent(rows)
+    code = as_rows ? rows.code : "jnp.transpose(" * rows.code * ")"
+    axis = as_rows ? 1 : 2
+    _PyVal(code, Matrix{eltype(eltype(rows.T))}, false, count, "", isempty(count) ? 0 : axis)
+end
+
 # A vector of arrays of one size, stored one array per row along the leading
-# axis, as `stack` and `reduce(hcat, ·)` read it. A ragged one is checked when
-# JAX runs it: every row must fill the padded width, which is the longest
-# row's length. Rows of different lengths are Julia's `DimensionMismatch`;
-# rows of one length shorter than that width would leave padding in the
-# result, whose shape JAX fixes while tracing.
-function _jax_uniform_rows(ctx::_JaxContext, x::_PyVal, message::AbstractString)
-    isempty(x.extent) && return x
+# axis. Only active rows must fill the stored width. The row length can be
+# one scalar shared by an entire plate or a vector with one length per row.
+function _jax_uniform_rows(ctx::_JaxContext, x::_PyVal, message, empty_message)
     rows = _jax_bind!(ctx, :rows, x)
+    # Both stack and reduce(hcat, ...) require a nonempty collection.
+    # A group's backing array can have rows even when the group has none.
+    n = _jax_function_call(ctx, length, [rows])
+    _jax_call(ctx, _runtime_check, [_jax_call(ctx, >, [n, _jax_literal(0)]),
+        _PyVal(repr(empty_message), ArgumentError)])
+    _jax_entry_lengths(rows) || return rows
+    full = _py_atom(_jax_row_lengths(rows)) * " == " * rows.code * ".shape[1]"
+    if _jax_group_rows(rows)
+        full = "jnp.logical_or(jnp.arange(" * rows.code * ".shape[0]) >= " * n.code * ", " * full * ")"
+    end
     _jax_call(ctx, _runtime_check,
-              [_PyVal("jnp.all(" * _py_atom(rows.extent) * " == " * rows.code * ".shape[1])", Bool),
+              [_PyVal("jnp.all(" * full * ")", Bool),
                _PyVal(repr(message * " (each must fill the padded width, the longest length)"),
                       DimensionMismatch)])
     rows
@@ -5919,16 +5936,14 @@ function _jax_reduce_hcat(ctx::_JaxContext, x::_PyVal)
     E = eltype(C)
     ctx.host === nothing ||
         return _PyVal("np.column_stack([np.asarray(c) for c in " * x.code * "])", Matrix{E}, true)
-    v = _jax_bind!(ctx, :columns,
-                   _jax_uniform_rows(ctx, x, "reduce(hcat, columns): the columns differ in length"))
-    # No columns is Julia's error too (`reduce` over an empty collection); the
-    # count is a shape, so the check raises while JAX traces.
-    _jax_call(ctx, _runtime_check, [_PyVal(_py_atom(v.code) * ".shape[0] > 0", Bool, true),
-        _PyVal(repr("reduce(hcat, columns): reducing over an empty collection is not allowed"),
-               ArgumentError)])
-    C <: AbstractVector && return _PyVal("jnp.transpose(" * v.code * ")", Matrix{E})
+    v = _jax_uniform_rows(ctx, x, "reduce(hcat, columns): the columns differ in length",
+                          "reduce(hcat, columns): reducing over an empty collection is not allowed")
+    C <: AbstractVector && return _jax_stacked_vectors(v, false)
+    count = _jax_entry_axis_extent(v)
+    width = isempty(count) ? "" : _py_atom(count) * " * " * v.code * ".shape[2]"
     _PyVal("jnp.reshape(jnp.transpose(" * v.code * ", (1, 0, 2)), (" * v.code * ".shape[1], " *
-           v.code * ".shape[0] * " * v.code * ".shape[2]))", Matrix{E})
+           v.code * ".shape[0] * " * v.code * ".shape[2]))", Matrix{E}, false, width, "",
+           isempty(width) ? 0 : 2)
 end
 
 _jax_call_positional(ctx::_JaxContext, f, args::Vector{_PyVal}) =

@@ -93,6 +93,18 @@ end
 # through the row lowering, including its non-empty guard for mapped calls.
 # Matrix-specific library operations cannot read the flat array directly.
 function _jax_packed_call(ctx, f, args, kw)
+    if f === (*) && isempty(kw) && length(args) == 2 && _jax_packed_matrix(args[1]) &&
+       !isempty(args[1].limit) && args[2].T isa Type && args[2].T <: AbstractVector{<:Number}
+        a, b = args
+        n = _jax_function_call(ctx, length, [b])
+        cols = _jax_padded_size(ctx, a, [_jax_literal(2)])
+        _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [cols, n]),
+            _PyVal(repr("matrix multiplication: incompatible dimensions"), DimensionMismatch)])
+        helper = _jax_helper!(ctx, "_rk_packed_matvec", _JAX_PACKED_MATVEC)
+        code = helper * "(" * join((a.code, a.extent, a.limit, b.code), ", ") * ")"
+        result = _jax_result(f, args, code)
+        return _PyVal(code, result.T, false, _py_atom(a.extent) * "[0]")
+    end
     if f in (sum, prod, maximum, minimum, all, any, LogExpFunctions.logsumexp)
         any(p -> first(p) === :dims, kw) &&
             _jax_error("a dimension reduction on a packed matrix", _jax_where(ctx))
@@ -115,6 +127,20 @@ function _jax_packed_call(ctx, f, args, kw)
     end
     nothing
 end
+
+# Each packed entry contributes to one output row. Mask both operands
+# before multiplying, including in an inactive arm with shorter storage.
+const _JAX_PACKED_MATVEC = """
+def _rk_packed_matvec(block, shape, row_bound, vector):
+    if not vector.size or not block.size or not row_bound:
+        return jnp.zeros((row_bound,), dtype=jnp.result_type(block, vector))
+    rows = jnp.maximum(shape[0], 1)
+    i = jnp.arange(block.size)
+    valid = i < shape[0] * jnp.minimum(shape[1], vector.size)
+    col = jnp.where(valid, i // rows, 0)
+    terms = jnp.where(valid, block, 0) * jnp.where(valid, vector[col], 0)
+    return jax.ops.segment_sum(terms, i % rows, row_bound)
+"""
 
 # Whole-array elementwise operations on equally shaped blocks are vector
 # operations. Check both axes first: equal element counts are insufficient.
