@@ -31,15 +31,10 @@ column. Groups can contain different numbers of vectors. Every vector in
 the group must fill the stored width. The check skips padding beyond the
 group's last vector.
 
-Julia requires a nonempty collection for these operations. When an empty
-group contributes no observations, a cell can write
-
-```julia
-matrix = isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)
-values = matrix * w
-```
-
-The empty matrix has zero rows and `length(w)` columns. When the branches
+Julia requires a nonempty collection for these operations. A cell can use
+`matrix = isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)`
+before computing `matrix * w`. The empty matrix has zero rows and
+`length(w)` columns. When the branches
 carry different padded axes, the emitted conditional packs the selected
 matrix in column-major order and keeps both dimensions. The product checks
 the column count against the length of `w` and returns one value per row.
