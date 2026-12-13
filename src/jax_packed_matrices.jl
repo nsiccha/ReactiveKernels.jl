@@ -141,17 +141,13 @@ end
 # through the row lowering, including its non-empty guard for mapped calls.
 # Matrix-specific library operations cannot read the flat array directly.
 function _jax_packed_call(ctx, f, args, kw)
+    if f === (*) && isempty(kw) && length(args) > 2
+        return _jax_call(ctx, *, [_jax_call(ctx, *, args[1:2]); args[3:end]])
+    end
     if f === (*) && isempty(kw) && length(args) == 2 && _jax_packed_matrix(args[1]) &&
-       !isempty(args[1].limit) && args[2].T isa Type && args[2].T <: AbstractVector{<:Number}
-        a, b = args
-        n = _jax_function_call(ctx, length, [b])
-        cols = _jax_padded_size(ctx, a, [_jax_literal(2)])
-        _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [cols, n]),
-            _PyVal(repr("matrix multiplication: incompatible dimensions"), DimensionMismatch)])
-        helper = _jax_helper!(ctx, "_rk_packed_matvec", _JAX_PACKED_MATVEC)
-        code = helper * "(" * join((a.code, a.extent, a.limit, b.code), ", ") * ")"
-        result = _jax_result(f, args, code)
-        return _PyVal(code, result.T, false, _py_atom(a.extent) * "[0]")
+       args[2].T isa Type && args[2].T <: AbstractArray{<:Number} &&
+       (!_jax_packed_matrix(args[2]) || _jax_stacked_packed(args[2]))
+        return _jax_packed_matmul(ctx, args...)
     end
     if f in (sum, prod, maximum, minimum, all, any, LogExpFunctions.logsumexp)
         if any(p -> first(p) === :dims, kw)
@@ -181,33 +177,137 @@ function _jax_packed_call(ctx, f, args, kw)
     nothing
 end
 
-# Each packed entry contributes to one output row. Mask both operands
-# before multiplying, including in an inactive arm with shorter storage.
-const _JAX_PACKED_MATVEC = """
-def _rk_packed_matvec(block, shape, row_bound, vector):
-    if not vector.size or not block.size or not row_bound:
-        return jnp.zeros((row_bound,), dtype=jnp.result_type(block, vector))
+# `block * factor` for a vector or a matrix `factor`, one stored row per
+# product row. A factor whose row count is the same in every cell gives the
+# block that many columns, so at most `block.size // n` rows: the rectangle
+# of both sizes has no more entries than the block. A padded factor has no
+# such count, and its rectangle could take the product of two independent
+# maxima, so each packed entry is added to its output row instead. Both mask
+# the block and the factor before multiplying, including in an inactive arm
+# with shorter storage. `limit` is a static bound on the rows, if known.
+const _JAX_PACKED_MATMUL = """
+def _rk_packed_matmul(block, shape, factor, padded, limit=None):
+    factor = jnp.asarray(factor)
+    n = factor.shape[0]
+    bound = block.size if limit is None else limit
+    if n and not padded:
+        bound = min(bound, block.size // n)
+    if not factor.size or not block.size or not bound:
+        return jnp.zeros((bound,) + factor.shape[1:], dtype=jnp.result_type(block, factor))
+    if not padded:
+        i = jnp.arange(bound)[:, None]
+        j = jnp.arange(n)[None, :]
+        valid = (i < shape[0]) & (j < shape[1])
+        return jnp.where(valid, block[jnp.where(valid, i + shape[0] * j, 0)], 0) @ factor
     rows = jnp.maximum(shape[0], 1)
     i = jnp.arange(block.size)
-    valid = i < shape[0] * jnp.minimum(shape[1], vector.size)
+    valid = i < shape[0] * jnp.minimum(shape[1], n)
     col = jnp.where(valid, i // rows, 0)
-    terms = jnp.where(valid, block, 0) * jnp.where(valid, vector[col], 0)
-    return jax.ops.segment_sum(terms, i % rows, row_bound)
+    block = jnp.where(valid, block, 0)
+    if factor.ndim == 2:
+        valid, block = valid[:, None], block[:, None]
+    return jax.ops.segment_sum(block * jnp.where(valid, factor[col], 0), i % rows, bound)
 """
+
+function _jax_packed_matmul(ctx, a::_PyVal, b::_PyVal)
+    T = _jax_result(*, [a, b], "").T
+    b = _jax_packed_matrix(b) ? _jax_stacked_storage(ctx, b, "`*`") : _jax_row_array(ctx, b)
+    b = _jax_bind!(ctx, :factor, _jax_adjoint_vector(b.T) ? _jax_row_matrix(b) : b)
+    axes = _jax_padded_axes(b)
+    isempty(b.extent) || axes != 0 ||
+        _jax_error("matrix multiplication with unknown padded axes", _jax_where(ctx))
+    rows, cols = _jax_length_pair(a.extent)
+    padded = axes & 1 != 0
+    n = padded ? b.extent : "jnp.shape(" * b.code * ")[0]"
+    mismatch(valid, message) = _jax_call(ctx, _runtime_check,
+        [_PyVal(valid, Bool), _PyVal(repr("matrix multiplication: " * message), DimensionMismatch)])
+    mismatch("(" * cols * " == " * n * ")", "incompatible dimensions")
+    helper = _jax_helper!(ctx, "_rk_packed_matmul", _JAX_PACKED_MATMUL)
+    args = [_jax_row_array(ctx, _jax_packed_vector(a)).code, a.extent, b.code,
+            padded ? "True" : "False"]
+    isempty(a.limit) || push!(args, a.limit)
+    code = helper * "(" * join(args, ", ") * ")"
+    product = _jax_bind!(ctx, :product, _PyVal(code, T))
+    # The entries bound the rows of a matrix with columns. Without any, the
+    # product is zeros whose count only a recorded bound gives.
+    isempty(a.limit) && mismatch("(" * rows * " <= " * product.code * ".shape[0])",
+        "the row count of a matrix without columns has no static bound")
+    axes & 2 != 0 && return _jax_pack_matrix(ctx, product, rows, b.extent)
+    _PyVal(product.code, T, false, rows, "", T <: AbstractVector ? 0 : 1)
+end
+
+# A padded row of a `:chains` cell can be lazy (`_RKChainRow`): read it into
+# an array.
+function _jax_row_array(ctx, v::_PyVal)
+    ctx.mod.layout === :chains && _jax_vector_like(v.T) && !isempty(v.extent) || return v
+    _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+    _PyVal("_rk_vcat_tail(" * v.code * ")", v.T, v.static, v.extent, v.limit, v.padded,
+           v.origin, v.field_extents)
+end
+
+# An array of `rows` by `cols` read at each stored entry of a packed matrix,
+# in its column-major order: a broadcast repeats an axis of length one. As
+# in `_rk_pack_matrix`, slots past the last entry repeat it.
+const _JAX_PACKED_OPERAND = """
+def _rk_packed_operand(x, rows, cols, shape, width):
+    x = jnp.asarray(x)
+    if not x.size:
+        return jnp.zeros((width,), dtype=x.dtype)
+    n = shape[0] * shape[1]
+    stride = jnp.maximum(shape[0], 1)
+    pos = jnp.minimum(jnp.arange(width), jnp.maximum(n - 1, 0))
+    i = jnp.where(rows == 1, 0, pos % stride)
+    j = jnp.where(cols == 1, 0, pos // stride)
+    return jnp.where(n > 0, x[i, j], 0)
+"""
+
+# A vector (one column), an adjoint vector (one row) or a matrix broadcast
+# with the packed matrix `x`, as a vector over the entries of `x`. Each of
+# its sizes must be one or that of `x`: the block has no storage for the
+# larger result of a one-row or one-column `x`.
+function _jax_packed_operand(ctx, f, a::_PyVal, x::_PyVal)
+    _jax_rank(a.T) <= 2 && a.T <: AbstractArray{<:Number} && !_jax_translation_only(a) ||
+        _jax_error("mixing a packed matrix and a `", a.T, "` in `", f, "`", _jax_where(ctx))
+    axes = _jax_padded_axes(a)
+    isempty(a.extent) || axes != 0 || _jax_error("broadcasting a packed matrix with a padded `",
+        a.T, "` whose padded axes are not known", _jax_where(ctx))
+    vector, row = a.T <: AbstractVector, _jax_adjoint_vector(a.T)
+    a = _jax_bind!(ctx, :operand, _jax_row_array(ctx, a))
+    axis_length(k) = axes & (1 << (k - 1)) != 0 ? a.extent :
+        vector && k == 2 || row && k == 1 ? "1" :
+        "jnp.shape(" * a.code * ")[" * (row ? "0" : string(k - 1)) * "]"
+    sizes = (axis_length(1), axis_length(2))
+    valid = ["((" * n * " == 1) | (" * n * " == " * m * "))"
+             for (n, m) in zip(sizes, _jax_length_pair(x.extent)) if n != "1"]
+    _jax_masked_check(ctx, _PyVal(join(valid, " & "), Bool), repr(_JAX_BROADCAST_MISMATCH *
+        " (a packed matrix is read at its own sizes)"))
+    stored = vector ? "[:, None]" : row ? "[None, :]" : ""
+    helper = _jax_helper!(ctx, "_rk_packed_operand", _JAX_PACKED_OPERAND)
+    code = helper * "(" * join((a.code * stored, sizes..., x.extent, x.code * ".shape[0]"), ", ") * ")"
+    entries = _jax_packed_vector(x)
+    _jax_bind!(ctx, :entries, _PyVal(code, Vector{eltype(a.T)}, false, entries.extent))
+end
 
 # Whole-array elementwise operations on equally shaped blocks are vector
 # operations. Check both axes first: equal element counts are insufficient.
+# An unpacked array in a broadcast is read at the entries of the first block.
 function _jax_packed_elementwise(ctx, f, args; broadcast)
     if any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
         storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with an unpacked array")
         storage === nothing ||
             return broadcast ? _jax_broadcast(ctx, f, storage) : _jax_call(ctx, f, storage)
     end
-    x = first(filter(_jax_packed_matrix, args))
+    first_packed = findfirst(_jax_packed_matrix, args)
+    if any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
+        broadcast || _jax_error("mixing a packed matrix and an unpacked array in `", f, "`",
+                                _jax_where(ctx))
+        args = copy(args)
+        args[first_packed] = _jax_bind!(ctx, :block, args[first_packed])
+    end
+    x = args[first_packed]
     inputs = map(args) do a
         _jax_is_array(a.T) || return a
-        _jax_packed_matrix(a) || _jax_error("mixing a packed matrix and an unpacked array in `",
-                                            f, "`", _jax_where(ctx))
+        _jax_packed_matrix(a) || return _jax_packed_operand(ctx, f, a, x)
         if a.extent != x.extent
             equal = "jnp.all(" * a.extent * " == " * x.extent * ")"
             _jax_masked_check(ctx, _PyVal(equal, Bool),

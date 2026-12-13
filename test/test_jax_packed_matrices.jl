@@ -298,4 +298,158 @@ end
         @test_skip false
     end
 end
+
+# A cell's matrix beside arrays that are not packed (snag
+# jax-packed-matri-36823ed7): a column vector, a row, a row-padded matrix and
+# one-entry arrays. `scale` is unsymmetric in both axes, so reading an entry
+# at another position changes the sum.
+@kernel packed_broadcasts(a::Float64, blocks::Vector{Vector{Float64}},
+                          shapes::Vector{Tuple{Int,Int}}, rows::Vector{Vector{Float64}},
+                          columns::Vector{Vector{Float64}}) = begin
+    scaled = plate(blocks, shapes, rows, columns) do block, shape, w, s
+        M = reshape(a .* block, shape)
+        sqrt.(w) .* (M .* transpose(a .* s))
+    end
+    scores = plate(scaled, rows, columns) do M, w, s
+        sum(abs2, M .- a .* w) + sum(exp.(s' .+ M) ./ (1 .+ w)) + sum(M .* [a]) +
+            sum(M .+ [a]') + size(M, 1) + 10 * size(M, 2)
+    end
+    total = sum(scores)
+    return total
+end
+
+# Products with a dense factor, a triple product and a vector. Every cell has
+# the factor's row count as its column count.
+@kernel packed_products(a::Float64, blocks::Vector{Vector{Float64}},
+                        shapes::Vector{Tuple{Int,Int}}, tau::Vector{Float64},
+                        L::Matrix{Float64}, B::Matrix{Float64}) = begin
+    products = plate(blocks, shapes) do block, shape
+        M = reshape(a .* block, shape)
+        M * transpose((a .* tau) .* L)
+    end
+    scores = plate(blocks, shapes, products) do block, shape, P
+        M = reshape(a .* block, shape)
+        Q = M * B
+        sum(abs2, P .- M) + sum(exp.(Q)) + sum(M * L * B) + sum(abs2, M * tau) +
+            size(P, 1) + 10 * size(Q, 2)
+    end
+    total = sum(scores)
+    return total
+end
+
+# The factor is the cell's own, so its sizes vary with the matrix's columns.
+@kernel packed_cell_products(a::Float64, blocks::Vector{Vector{Float64}},
+                             shapes::Vector{Tuple{Int,Int}},
+                             columns::Vector{Vector{Float64}}) = begin
+    scores = plate(blocks, shapes, columns) do block, shape, s
+        M = reshape(a .* block, shape)
+        P = M * (s .* s')
+        sum(abs2, P .- M) + sum(P .* s') + sum(abs2, M * (a .* s)) + 10 * size(P, 2)
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "jax_source: a packed matrix beside unpacked arrays" begin
+    entries(n, k) = [sin(1.3 * i + k) for i in 1:n]
+    cells(shapes) = (; blocks = [entries(m * n, i) for (i, (m, n)) in enumerate(shapes)], shapes,
+                       rows = [abs.(entries(m, 2i)) .+ 0.1 for (i, (m, _)) in enumerate(shapes)],
+                       columns = [entries(n, 3i) for (i, (_, n)) in enumerate(shapes)])
+    ragged = [(2, 2), (1, 3), (4, 1)]
+    L = [1.0 0.0; 0.3 0.9]
+    B = [0.5 -0.2 0.1; 0.4 0.7 -0.6]
+    common(shapes) = (; cells(shapes)[(:blocks, :shapes)]..., tau = [0.8, 1.4], L, B)
+    cases = (
+        (packed_broadcasts, cells,
+         (ragged, [ragged; [(0, 2), (3, 0), (0, 0)]], [(0, 0)], [(0, 4)])),
+        (packed_products, common,
+         ([(3, 2), (2, 2)], [(0, 2), (1, 2), (4, 2)], [(0, 2)])),
+        (packed_cell_products, d -> cells(d)[(:blocks, :shapes, :columns)],
+         (ragged, [ragged; [(0, 2), (0, 0)]], [(0, 3)])))
+    for (spec, data, shape_lists) in cases
+        small = data(first(shape_lists))
+        have = (:a, keys(small)...)
+        src = jax_source(spec; have, want = :total, data = small)
+        # No size of the data appears in the module.
+        larger = data(repeat(first(shape_lists), 5))
+        @test string(src) == string(jax_source(spec; have, want = :total, data = larger))
+        rk_jax_available() || (@test_skip false; continue)
+        native = prepare(spec; have, want = :total)
+        for shapes in shape_lists
+            args = values(data(shapes))
+            result = rk_jax_evaluate(src, :kernel, (0.7, args...); grad = :joint, prepare = :arguments)
+            @test result.value ≈ native(0.7, args...)
+            @test result.joint_value ≈ result.value
+            h = 1e-5
+            @test result.grad ≈ (native(0.7 + h, args...) - native(0.7 - h, args...)) / 2h rtol = 1e-7 atol = 1e-7
+        end
+    end
+    if rk_jax_available()
+        # Longer data and more cells trace the same program. Cells of opposite
+        # skinny shapes broadcast without a rectangle of both largest sizes.
+        mktempdir() do dir
+            names = ("packed_broadcasts", "packed_products", "packed_cell_products")
+            for (name, (spec, data, shape_lists)) in zip(names, cases)
+                d = data(first(shape_lists))
+                write(joinpath(dir, name * ".py"),
+                      jax_source(spec; have = (:a, keys(d)...), want = :total, data = d))
+            end
+            driver = joinpath(dir, "trace.py")
+            write(driver, raw"""
+import jax
+import numpy as np
+import packed_broadcasts
+import packed_cell_products
+import packed_products
+
+def shapes(jaxpr):
+    jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
+    for eq in jaxpr.eqns:
+        yield [getattr(out.aval, "shape", ()) for out in eq.outvars]
+        for value in eq.params.values():
+            for child in value if isinstance(value, (tuple, list)) else (value,):
+                if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
+                    yield from shapes(child)
+
+def traced(module, sizes, **extra):
+    blocks = [np.linspace(0.1, 1.0, m * n) for m, n in sizes]
+    data = module.prepare_data(blocks=blocks, shapes=sizes, **extra)
+    return list(shapes(jax.make_jaxpr(jax.value_and_grad(module.kernel))(0.7, **data)))
+
+counts = {"broadcasts": [], "cells": [], "products": []}
+for n, pairs in [(17, 1), (53, 8)]:
+    sizes = [(1, n), (n, 1)] * pairs
+    rows = [np.ones(m) for m, _ in sizes]
+    columns = [np.ones(k) for _, k in sizes]
+    trace = traced(packed_broadcasts, sizes, rows=rows, columns=columns)
+    for shape in sum(trace, []):
+        assert shape.count(n) < 2 and n**2 not in shape, shape
+    counts["broadcasts"].append(len(trace))
+    counts["cells"].append(len(traced(packed_cell_products, sizes, columns=columns)))
+    sizes = [(n, 2), (1, 2)] * pairs
+    counts["products"].append(len(traced(packed_products, sizes, tau=np.ones(2), L=np.eye(2),
+                                         B=np.ones((2, 3)))))
+print("value and gradient equation counts", counts)
+for small, large in counts.values():
+    assert small > 0 and small == large, counts
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
+        function refused(spec, message, data)
+            src = jax_source(spec; have = (:a, keys(data)...), want = :total, data)
+            @test_throws message rk_jax_evaluate(src, :kernel, (0.7, values(data)...);
+                                                 prepare = :arguments)
+        end
+        # Two rows against three entries, and a one-row matrix against two:
+        # Julia repeats the row there, but the block has no room for it.
+        d = cells([(2, 2), (1, 3)])
+        refused(packed_broadcasts, "DimensionMismatch", merge(d, (; rows = [ones(3), ones(1)])))
+        refused(packed_broadcasts, "read at its own sizes", merge(d, (; rows = [ones(2), ones(2)])))
+        refused(packed_products, "matrix multiplication: incompatible dimensions",
+                common([(3, 2), (1, 3)]))
+        refused(packed_cell_products, "matrix multiplication: incompatible dimensions",
+                merge(cells([(3, 2), (1, 3)])[(:blocks, :shapes, :columns)],
+                      (; columns = [ones(2), ones(2)])))
+    end
+end
 end
