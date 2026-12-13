@@ -461,7 +461,8 @@ function _lower(name, dataargs, params, obs, passthrough)
     #    transform directions are authored (forward from the unconstrained
     #    coordinate, inverse from the constrained value) so HAVE authority routes
     #    a packed, a named-latent, or a `parameters` query without recomputation
-    #    or a `log(exp(x))` round trip.
+    #    or a `log(exp(x))` round trip. Only the generated alternatives get
+    #    `@recipe`. User assignments below retain the ordinary kernel checks.
     jac_terms = Any[]
     off = 0  # running packed offset BEFORE the current parameter
     for p in params
@@ -483,13 +484,13 @@ function _lower(name, dataargs, params, obs, passthrough)
             u = Symbol(:_ppl_log_, p.name)
             push!(stmts, :( $(u)::Float64 = $(coord) ))
             push!(stmts, :( $(p.name)::Float64 = exp($(u)) ))
-            push!(stmts, :( $(u)::Float64 = log($(p.name)) ))
+            push!(stmts, :( @recipe $(u)::Float64 = log($(p.name)) ))
             push!(jac_terms, u)
         elseif p.support === :unit
             u = Symbol(:_ppl_logit_, p.name)
             push!(stmts, :( $(u)::Float64 = $(coord) ))
             push!(stmts, :( $(p.name)::Float64 = 1 / (1 + exp(-$(u))) ))
-            push!(stmts, :( $(u)::Float64 = log($(p.name)) - log1p(-$(p.name)) ))
+            push!(stmts, :( @recipe $(u)::Float64 = log($(p.name)) - log1p(-$(p.name)) ))
             push!(jac_terms, :( log($(p.name)) + log1p(-$(p.name)) ))
         else
             error("@ppl: unhandled parameter support $(p.support)")
@@ -508,9 +509,8 @@ function _lower(name, dataargs, params, obs, passthrough)
                foldl((a, b) -> :( $a + $b ), jac_terms)
     push!(stmts, :( parameters = (; $(pnames...)) ))
     push!(stmts, :( log_jacobian::Float64 = $(jac_expr) ))
-    push!(stmts, Expr(:(=),
-        Expr(:tuple, :parameters, :( log_jacobian::Float64 )),
-        Expr(:tuple, :( (; $(pnames...)) ), jac_expr)))
+    push!(stmts, :( @recipe (parameters, log_jacobian::Float64) =
+        ((; $(pnames...)), $(jac_expr)) ))
     # Named-latent inverse edges reconstruct each CONTINUOUS parameter from the
     # `parameters` NamedTuple (so a named-latent HAVE boundary routes without the
     # unconstrained coordinate). Discrete latents are direct HAVE ports (signature
@@ -521,7 +521,7 @@ function _lower(name, dataargs, params, obs, passthrough)
     if !isempty(cont_params)
         inv_lhs = Expr(:tuple, (_pann(p) for p in cont_params)...)
         inv_rhs = Expr(:tuple, (:( parameters.$(p.name) ) for p in cont_params)...)
-        push!(stmts, Expr(:(=), inv_lhs, inv_rhs))
+        push!(stmts, :( @recipe $inv_lhs = $inv_rhs ))
     end
 
     # 4. Prior: sum of each parameter's log density on its constrained value.
