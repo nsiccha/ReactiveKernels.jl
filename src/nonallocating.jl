@@ -363,8 +363,11 @@ MutatingFunctions extension). `x` and `I` are read, never written.
 struct _IndexGather{T,N,X<:AbstractArray{T},I<:AbstractArray{<:Integer,N}} <: AbstractArray{T,N}
     x::X
     idx::I
-    function _IndexGather(x::X, idx::I) where {T,N,X<:AbstractArray{T},
-                                               I<:AbstractArray{<:Integer,N}}
+    # Inlined into the program that builds it. Left as a separate call, it made
+    # the reverse pass of a 295 × 28 gathered two-scan row sweep about a fifth
+    # slower, with the same checks and bit-identical results.
+    @inline function _IndexGather(x::X, idx::I) where {T,N,X<:AbstractArray{T},
+                                                       I<:AbstractArray{<:Integer,N}}
         # A Bool array is a logical mask, which `x[I]` reads otherwise.
         eltype(I) <: Bool && throw(ArgumentError("an index gather reads integer indices, not a logical mask"))
         lo, hi = firstindex(x), lastindex(x)
