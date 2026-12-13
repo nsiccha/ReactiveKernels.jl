@@ -791,8 +791,12 @@ mutable struct _StepProgram
     # The steps the loop rule placed in a loop's body (`_nonalloc_loop!`),
     # which refill their buffers on every iteration.
     loop_steps::Set{Int}
+    # The names of composed values (`_nonalloc_note_composed!`), whose readers
+    # the cell-array lowering rewrote to their recipes' sources.
+    composed::Set{Symbol}
 end
-_StepProgram(ops, caches, cache_apply) = _StepProgram(ops, caches, cache_apply, Set{Int}())
+_StepProgram(ops, caches, cache_apply) =
+    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}())
 
 # --- cache ownership --------------------------------------------------------
 # A cache slot holds its step's first result, and every later call offers that
@@ -2924,8 +2928,9 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
         end
         return Any[Expr(:if, stmt.args[1], arms...)]
     end
-    stmt isa Expr && stmt.head === :(=) && stmt.args[1] isa Symbol &&
-        stmt.args[2] isa Expr || return Any[stmt]
+    stmt isa Expr && stmt.head === :(=) && stmt.args[1] isa Symbol || return Any[stmt]
+    _nonalloc_note_composed!(prog, stmt.args[1], stmt.args[2])
+    stmt.args[2] isa Expr || return Any[stmt]
     # A plate's cell kernel may already have inlined the recipe in a let.
     # Its recorded slot and argument names identify the same source a recipe
     # call uses. Keep computed arguments in their original let, evaluated once.
@@ -2953,10 +2958,74 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
     _nonalloc_declared_broadcast(call) &&
         return _nonalloc_declared_broadcast!(prog, types, stmt.args[1], call)
     i = _callable_slot(call.args[1])
-    i !== nothing && 1 <= i <= length(recipes) &&
-        length(recipes[i].outputs) == 1 || return Any[stmt]
+    i === nothing && return _nonalloc_composed_reader!(prog, types, stmt)
+    1 <= i <= length(recipes) && length(recipes[i].outputs) == 1 || return Any[stmt]
     _nonalloc_step!(prog, recipes[i], i, types, stmt.args[1],
                     call.args[2:end], stmt)
+end
+
+# The producers of composed values (`_lower_cell_arrays_native`), and the
+# declaration that converts one (`_cell_array_as`).
+const _CELL_ARRAY_PRODUCERS = (:_cell_array_broadcast, :_cell_array_hcat,
+                               :_cell_array_fill, :_cell_array_gather, :_cell_array_as)
+
+# Records whether `lhs = rhs` names a composed value: a producer's result, or
+# a plain alias of a composed name. A composed value is assigned once (the
+# cell-array lowering keeps a name assigned more than once), so any other
+# assignment of `lhs` names a value of its own.
+function _nonalloc_note_composed!(prog::_StepProgram, lhs::Symbol, rhs)
+    composed = rhs isa Symbol ? rhs in prog.composed :
+        Meta.isexpr(rhs, :call) && !isempty(rhs.args) && rhs.args[1] isa GlobalRef &&
+        rhs.args[1].mod === (@__MODULE__) && rhs.args[1].name in _CELL_ARRAY_PRODUCERS
+    composed ? push!(prog.composed, lhs) : delete!(prog.composed, lhs)
+    nothing
+end
+
+# A statement that reads a composed value is the source of the recipe it
+# replaced: the cell-array lowering inlines it (`_lower_cell_arrays_native`),
+# since the recipe's closure may declare a dense argument type that the
+# composed value does not have. It takes the decomposition the step rule gives
+# that recipe's call (`_decompose_fused_recipe!`), over the program's own
+# names, so a running scan, a gather or a product in it fills a buffer of its
+# own and reads the composed value where its loop reads entries. In a plate
+# cell, `cumprod(u[g]; dims = 2)` over a composed `u = 1 .- p` is one scan
+# loop through an index gather of `u` (`_IndexGather`), as it is when `u` is
+# an input. Kept as written, it called Base's `cumprod` on a fresh selection
+# of `u` (`_cell_array_select`): two arrays per call, and Base's scan pass,
+# which native reverse Enzyme dispatches at run time (snag
+# running-product-fa225a5f). A statement whose decomposition fills no buffer
+# is kept as written, as is one that names a local of unknown type: the
+# decomposition binds each typed local to itself, as a composed broadcast's
+# does (`_nonalloc_cell_broadcast!`), and resolves any other name as a global.
+function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
+                                    stmt::Expr)
+    lhs, rhs = stmt.args
+    _cell_array_has(rhs, prog.composed) || return Any[stmt]
+    all(name -> haskey(types, name), _nonalloc_value_names!(Set{Symbol}(), rhs)) ||
+        return Any[stmt]
+    ctx = _FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(s => s for s in keys(types)),
+                              types, Any[], Any[], Any[], length(prog.ops), prog.cache_apply)
+    d = _decompose(ctx, rhs, false)
+    (d === nothing || isempty(ctx.ops)) && return Any[stmt]
+    append!(prog.ops, ctx.ops)
+    append!(prog.caches, ctx.caches)
+    types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), d[2])
+    push!(ctx.stmts, Expr(:(=), lhs, d[1]))
+    ctx.stmts
+end
+
+# The bare names an expression reads as values: not a keyword's name
+# (`dims` in `cumprod(x; dims = 2)`), nor indexing syntax (`end`, `begin`,
+# the `:` of `A[:, j]`), which name no local.
+function _nonalloc_value_names!(names::Set{Symbol}, node)
+    if node isa Symbol
+        node in (:end, :begin, :(:)) || push!(names, node)
+    elseif Meta.isexpr(node, :kw, 2)
+        _nonalloc_value_names!(names, node.args[2])
+    elseif node isa Expr && !(node.head in (:quote, :inert))
+        foreach(arg -> _nonalloc_value_names!(names, arg), node.args)
+    end
+    names
 end
 
 # A broadcast that plate cells only index is spelled `_cell_array_broadcast(bc)`
