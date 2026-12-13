@@ -248,6 +248,45 @@ end
     check(a, b, ids)
 end
 
+@testset "a vector beside a broadcast in a scanned hcat is type stable" begin
+    # `hcat(v, 1 .- scale .* u)` passes the hcat a vector and a lazy
+    # broadcast. The program calls `_SweepHcat`'s constructor for them without
+    # inlining it, so the constructor must be compiled for its pieces' types
+    # (snag `sweephcat-stabil-e4d231a2`).
+    spec = @kernel vector_hcat_scan(x::Vector{Float64}, ix::Matrix{Int}, v::Vector{Float64},
+                                    w::Matrix{Float64}) = begin
+        scale = x[1]
+        u = cumprod(x[ix]; dims = 2)
+        c = cumprod(hcat(v, 1 .- scale .* u); dims = 2)
+        score = sum(c .* w)
+    end
+    x = [0.11, 0.2, 0.3, 0.4]
+    ix = [1 2; 2 3; 3 4]
+    v = [2.0, 3.0, 5.0]
+    w = reshape(sin.(1:9), 3, 3)
+    strict = (; type_stability = :error, type_stability_level = :all)
+    k = prepare_nonallocating(spec; have = (:x, :ix, :v, :w), want = :score, strict...)
+    @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(k)) == 1
+    expected = sum(cumprod(hcat(v, 1 .- x[1] .* cumprod(x[ix]; dims = 2)); dims = 2) .* w)
+    primal_bytes(k, x, ix, v, w) = (k(x, ix, v, w); @allocated k(x, ix, v, w))
+    @test k(x, ix, v, w) ≈ expected
+    @test primal_bytes(k, x, ix, v, w) == 0
+    prep(kernel) = prepare_ad(kernel, AutoEnzyme(mode = Enzyme.Reverse), x, ix, v, w;
+                              active = :x, strict...)
+    r = prep(k)
+    ref = prep(ReactiveKernels._ad_na_ordered(deepcopy(k)))
+    function gradient(r, x, ix, v, w)
+        g = similar(x)
+        value, _ = ad_value_and_gradient!(r, g, x, ix, v, w)
+        value, g, @allocated ad_value_and_gradient!(r, g, x, ix, v, w)
+    end
+    fused = gradient(r, x, ix, v, w)
+    ordered = gradient(ref, x, ix, v, w)
+    @test fused[1] ≈ ordered[1] ≈ expected
+    @test fused[2] ≈ ordered[2]
+    @test fused[3] == 0
+end
+
 module NestedScans
 using Test, ReactiveKernels, MutatingFunctions, DifferentiationInterface
 import Enzyme

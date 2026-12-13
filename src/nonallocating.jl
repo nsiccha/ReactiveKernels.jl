@@ -456,7 +456,11 @@ Base.axes(s::_SweepScan) = axes(s.arg)
 struct _SweepHcat{T,P<:Tuple} <: _SweepValue{T}
     pieces::P
     # Base's `hcat` checks the rows of its pieces before it copies any.
-    function _SweepHcat(pieces...)
+    # `Vararg{Any,N}` compiles the constructor for its pieces' types. A bare
+    # `pieces...` compiles for `(::Vector{Float64}, ::Vararg{Any})` where a
+    # program calls it without inlining (a broadcast piece), and the row check
+    # and element type then dispatch at run time on every evaluation.
+    function _SweepHcat(pieces::Vararg{Any,N}) where {N}
         rows = map(p -> length(first(axes(p))), pieces)
         all(==(first(rows)), rows) || throw(DimensionMismatch(
             "number of rows of each array must match (got $rows)"))
