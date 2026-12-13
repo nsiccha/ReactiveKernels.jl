@@ -398,6 +398,21 @@ function score_rows(rows)
     end
     total
 end
+
+@testset "a separate cell scan call receives its scalars by value" begin
+    gathered = RK._SweepScan(*, [0.5 0.25; 0.75 1.0])
+    inner = Base.Broadcast.instantiate(Base.broadcasted(-, 1, Base.broadcasted(*, 0.5, gathered)))
+    lazy = RK._SweepHcat(ones(2), RK._SweepScan(*, inner))
+    @test RK._cell_scalars(lazy) === (0.5,)
+    y, rest = RK._cell_rebuild(lazy, (0.25,))
+    @test typeof(y) === typeof(lazy) && rest === ()
+    @test RK._cell_scalars(y) === (0.25,)
+    @test y.pieces[1] === lazy.pieces[1]
+    @test y.pieces[2].arg.args[2].args[2] === gathered
+    @test y.pieces[2].arg.axes === inner.axes
+    @test RK._cell_scalars((1, true, 2.0f0)) === ()
+    @test RK._cell_scalars_all((1, true, 2.0f0)) === (2.0f0,)
+end
 @kernel gather(x, indices, weights) = begin
     rows = plate(indices, weights) do ix, w
         u = cumsum(x[ix]; dims=2)
@@ -528,6 +543,15 @@ end
     check(k, r, ref, (x,[ix[:,1:0]],[w[:,1:1]],[table(3,1)]))
     check(k, r, ref, (x,[ix[1:1,:]],[w[1:1,:]],[table(1,3)]))
     check(k, r, ref, (x,Matrix{Int}[],Matrix{Float64}[],Matrix{Int}[]))
+    check(k, r, ref, a)
+
+    # A cancellation in the scale adjoint of a single cell, with terms -0.375,
+    # 3A and -3A. Ordinary reverse rounds their sum to zero. Adding 3A and -3A
+    # first gives -0.375, which a separate scan call that read `scale` from
+    # its lazy operand returned under --check-bounds=yes.
+    A = 2.0^54
+    heavy = [0.0 -4A 0.375; 4A -3A 0.0; 3A 0.0 0.0]
+    @test check(k, r, ref, (zeros(4), [ix], [heavy], [ids])) == zeros(4)
     check(k, r, ref, a)
 
     # Neither the cell count nor the length of any result changes here.

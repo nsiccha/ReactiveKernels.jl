@@ -54,8 +54,61 @@ end
 # expression noinline also prevents inlining its cache reads.
 @noinline _cell_sum_shifted_columns!(dest, x, pad, I) =
     _sum_shifted_columns!(dest, x, pad, I)
-@noinline _cell_fill_scan_columns!(dest, states, x) =
-    _fill_scan_columns!(dest, states, x)
+
+# A scalar that the separate scan call read from its lazy operand received
+# its adjoint grouped differently from ordinary reverse over the authored
+# loops. Under --check-bounds=yes a cancellation in a cell's scale adjoint
+# then rounded to -0.375 instead of 0. Pass each non-integer scalar by value
+# and rebuild the operand from these arguments in the callee. Its adjoint
+# then rounds as in ordinary reverse, under either bounds setting.
+@inline _cell_fill_scan_columns!(dest, states, x) =
+    _cell_fill_scan_split!(dest, states, x, _cell_scalars(x)...)
+@noinline _cell_fill_scan_split!(dest, states, x, scalars::Vararg{Any,N}) where {N} =
+    _fill_scan_columns!(dest, states, first(_cell_rebuild(x, scalars)))
+
+# The non-integer scalar leaves of a lazy scan operand, depth first.
+@inline _cell_scalars(x) = ()
+@inline _cell_scalars(x::Number) = (x,)
+@inline _cell_scalars(::Integer) = ()
+@inline _cell_scalars(x::Base.Broadcast.Broadcasted) = _cell_scalars_all(x.args)
+@inline _cell_scalars(x::_SweepScan) = _cell_scalars(x.arg)
+@inline _cell_scalars(x::_SweepHcat) = _cell_scalars_all(x.pieces)
+@inline _cell_scalars_all(::Tuple{}) = ()
+@inline _cell_scalars_all(t::Tuple) =
+    (_cell_scalars(first(t))..., _cell_scalars_all(Base.tail(t))...)
+
+# The same operand with its scalar leaves taken from `s` in the same order,
+# and the unused rest of `s`. Every other leaf is reused as it is.
+@inline _cell_rebuild(x, s) = (x, s)
+@inline _cell_rebuild(::Number, s) = (first(s), Base.tail(s))
+@inline _cell_rebuild(x::Integer, s) = (x, s)
+@inline function _cell_rebuild(x::Base.Broadcast.Broadcasted, s)
+    args, rest = _cell_rebuild_all(x.args, s)
+    _sweep_with(x, Val(:args), args), rest
+end
+@inline function _cell_rebuild(x::_SweepScan, s)
+    arg, rest = _cell_rebuild(x.arg, s)
+    _sweep_with(x, Val(:arg), arg), rest
+end
+@inline function _cell_rebuild(x::_SweepHcat, s)
+    pieces, rest = _cell_rebuild_all(x.pieces, s)
+    _sweep_with(x, Val(:pieces), pieces), rest
+end
+@inline _cell_rebuild_all(::Tuple{}, s) = ((), s)
+@inline function _cell_rebuild_all(t::Tuple, s)
+    a, s1 = _cell_rebuild(first(t), s)
+    b, s2 = _cell_rebuild_all(Base.tail(t), s1)
+    (a, b...), s2
+end
+
+# `x` with one field replaced by a value of the same type. The other fields
+# and the constructor's completed checks carry over unchanged.
+@generated function _sweep_with(x::X, ::Val{name}, value::V) where {X,name,V}
+    V === fieldtype(X, name) || return :(throw(ArgumentError(
+        $("field $name of $X cannot hold a $V"))))
+    Expr(:new, X, (n === name ? :value : :(getfield(x, $(QuoteNode(n))))
+                   for n in fieldnames(X))...)
+end
 
 # Count all references, including aliases and shape queries. The temporaries
 # removed on the guarded path must have no other users.
