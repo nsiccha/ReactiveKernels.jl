@@ -1,6 +1,6 @@
 module CppOrderingTests
 
-using ReactiveKernels, Test, Libdl
+using ReactiveKernels, Test, Libdl, Enzyme
 
 @kernel ordered(x, needle) = begin
     distinct = unique(x)
@@ -28,6 +28,31 @@ register_source_provider!() do f, types
     TraceableSource((:x, :queries), ENCODE, @__MODULE__)
 end
 @kernel encoded(x::Vector{Int64}, queries::Vector{Int64}) = codes = encode(x, queries)
+
+# Ordinary reverse through sorting active values, and through looking up
+# constant labels beside an active scalar and vector.
+@kernel level_loss(x::Vector{Float64}) = begin
+    lp = begin
+        levels = sort(unique(x))
+        total = 0.0
+        for i in eachindex(levels)
+            total += i * levels[i]
+        end
+        total
+    end
+end
+
+@kernel label_loss(labels::Vector{Int64}, y::Vector{Float64}, q::Float64) = begin
+    lp = begin
+        levels = sort(unique(labels))
+        total = 0.0
+        for i in eachindex(labels)
+            r = q * searchsortedfirst(levels, labels[i]) - y[i]
+            total += r * r
+        end
+        total
+    end
+end
 
 function vector_result(fn, x::Vector{T}, portable) where T
     out = similar(x)
@@ -145,6 +170,68 @@ end
                 for x in (Int64[], [3], [3, 3, 3], [9, 3, 9, -5, 4], collect(20001:-2:1))
                     check_codes(fn, x, Int64[], portable)
                     check_codes(fn, x, [9, -10, 4, 7, -5, 9, 3, 20002], portable)
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+# Static Enzyme needs libEnzyme 97e92095 or later. Earlier builds segfault in
+# the reverse of std::__introsort_loop once the sort recurses, here from 200
+# elements (Enzyme snag `differentiate-or-db797494`; backend-only reproducer
+# benchmark/repro_cpp_order_reverse.cpp).
+@testset "C++ numerical vector ordering: native and static ordinary reverse" begin
+    sizes = (0, 1, 7, 17, 200, 1003)
+    values = [Float64[((23i) % 1009) % m + 0.5 for i in 0:n-1] for n in sizes for m in (7, 1009)]
+    labelled = [(Int64[((37i) % 101) % 13 - 6 for i in 0:n-1], Float64[(i % 17) / 4 - 2 for i in 0:n-1], q)
+                for n in sizes for q in (-0.75, 1.25)]
+    level, label = prepare(level_loss), prepare(label_loss)
+    level_gradients = [only(Enzyme.gradient(Enzyme.Reverse, x -> level(x), x)) for x in values]
+    # A first occurrence carries its rank among the sorted distinct values.
+    for (x, dx) in zip(values, level_gradients)
+        levels = sort(unique(x))
+        @test dx == [findfirst(==(v), x) == j ? searchsortedfirst(levels, v) : 0 for (j, v) in pairs(x)]
+    end
+    label_gradients = [Enzyme.gradient(Enzyme.Reverse, (l, y, q) -> label(l, y, q), Enzyme.Const(l), y, q)[2:3]
+                       for (l, y, q) in labelled]
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        source = cpp_source(level_loss; name=:level_ad, runtime=:portable, gradient=:x) * "\n" *
+                 cpp_source(label_loss; name=:label_ad, runtime=:portable, gradient=(:y, :q))
+        mktempdir() do dir
+            file, ll, ell, bc, library = (joinpath(dir, "ordering" * ext)
+                for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
+            write(file, source)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $ll`)
+            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
+            run(`$opt -passes=default\<O2\> $ell -o $bc`)
+            run(`$clang -shared -fPIC $bc -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                entry = Libdl.dlsym(handle, :level_ad_gradient)
+                for (x, expected) in zip(values, level_gradients)
+                    before, out, dx = copy(x), Ref(NaN), fill(7.0, length(x))
+                    @test ccall(entry, Cint, (Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}),
+                                x, length(x), out, dx) == 0
+                    @test isequal(out[], level(x))
+                    @test dx == expected
+                    @test x == before
+                end
+                entry = Libdl.dlsym(handle, :label_ad_gradient)
+                for ((l, y, q), (dy_expected, dq_expected)) in zip(labelled, label_gradients)
+                    out, dy, dq = Ref(NaN), fill(7.0, length(y)), Ref(7.0)
+                    @test ccall(entry, Cint, (Ptr{Int64}, Int64, Ptr{Float64}, Int64, Float64,
+                                              Ref{Float64}, Ptr{Float64}, Ref{Float64}),
+                                l, length(l), y, length(y), q, out, dy, dq) == 0
+                    @test isequal(out[], label(l, y, q))
+                    @test dy == dy_expected
+                    @test dq[] == dq_expected
                 end
             finally
                 Libdl.dlclose(handle)

@@ -50,10 +50,11 @@ one-based insertion point by binary search. For an exact lookup, test
 `k <= length(levels) && isequal(levels[k], value)` at that position.
 This also handles an empty vector and values above the last level.
 
-Static Enzyme reverse through `sort` or `unique` can crash when the
-underlying sort recurses, even if only a downstream scalar is active.
-`benchmark/repro_cpp_order_reverse.cpp` reproduces this failure with
-200 elements.
+Static Enzyme reverse through `sort` or `unique` needs libEnzyme
+`97e92095` or later. Earlier builds crash once the underlying sort
+recurses, even if only a scalar used after constant labels is active
+(Enzyme snag `differentiate-or-db797494`).
+`benchmark/repro_cpp_order_reverse.cpp` reproduces it without Julia.
 
 ## Slices and comprehensions
 
