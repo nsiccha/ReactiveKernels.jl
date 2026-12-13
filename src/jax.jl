@@ -12610,9 +12610,6 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
     # `_jax_stepped_for`, are skipped the same way).
     padded_inputs = [i for i in iterated if !isempty(args[i].extent)]
     extent = isempty(padded_inputs) ? "" : args[first(padded_inputs)].extent
-    isempty(extent) || isempty(history.extent) ||
-        _jax_error("a history scan over a padded sequence whose `history` is padded too ",
-                   "has no JAX translation yet", _jax_where(ctx))
     HT = history.T
     E = HT isa Type && HT <: Number ? HT :
         HT isa Type && HT <: AbstractVector{<:Number} ? eltype(HT) :
@@ -12621,7 +12618,19 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
     dtype = _jax_dtype(E)
     width = _jax_scan_width(ctx, args, iterated)
     steps = width === nothing ? _py_atom(args[iterated[1]].code) * ".shape[0]" : width
-    offset = HT <: Number ? "0" : _py_atom(history.code) * ".shape[0]"
+    # Storage has a trace-static capacity. Julia writes directly after the
+    # live seeds, even when their length and the step count vary independently.
+    seed_width = HT <: Number ? "0" : _py_atom(history.code) * ".shape[0]"
+    offset = isempty(history.extent) ? seed_width : history.extent
+    # The step sees the same vector as the caller, including as-yet unwritten
+    # positions, but neither the seeds' nor the sequence's padding.
+    result_extent = if isempty(extent) && isempty(history.extent)
+        ""
+    elseif HT <: Number
+        extent
+    else
+        _py_infix("+", [offset, isempty(extent) ? steps : extent])
+    end
     step = _jax_fresh(ctx, _jax_body_hint(ctx, recipe, :step))
     state = _jax_fresh(ctx, :state)
     xs = _jax_fresh(ctx, :xs)
@@ -12650,7 +12659,7 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
         inner.values[canon_id(body.graph, have[1 + length(iterated) + k].id)] = args[i]
     end
     inner.values[canon_id(body.graph, have[end].id)] =
-        _jax_with_origin(_PyVal(history_token, Vector{E}), layout)
+        _jax_with_origin(_PyVal(history_token, Vector{E}, false, result_extent), layout)
     # The step's body: the step itself, or for a padded sequence the function
     # its lazy branch runs while the step is within the length.
     live = isempty(extent) ? "" : _jax_identifier(inner.used, :live)
@@ -12677,7 +12686,7 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
     end
     _jax_typeof(wants[2]) <: Number || _jax_error("a history scan whose step outputs `",
         _jax_typeof(wants[2]), "` has no JAX translation yet", _jax_where(ctx))
-    storage = _jax_history_layout!(ctx, layout, run, wants, steps, history, dtype)
+    storage = _jax_history_layout!(ctx, layout, run, wants, steps, history, seed_width, dtype)
     wants = storage.wants
     push!(outer.lines, "    "^outer.indent * "def " * step * "(" * state * ", " * xs * "):")
     append!(outer.lines, inner.lines)
@@ -12706,13 +12715,17 @@ function _jax_history_scan(ctx::_JaxContext, recipe::Recipe,
     _jax_emit!(ctx, "(_, " * full * "), " * outputs * " = jax.lax.scan(" * step * ", (" * init *
                     ", " * storage.buffer * "), (" * join(seqs, ", ") * ")) if " * steps *
                     " else ((" * init * ", " * storage.buffer * "), jnp.zeros((0,), dtype=" * dtype * "))")
-    compact_result = HT <: Number ? outputs :
-        "jnp.concatenate([jnp.asarray(" * history.code * ", dtype=" * dtype * "), " * outputs * "])"
+    compact_result = if HT <: Number
+        outputs
+    elseif isempty(history.extent)
+        "jnp.concatenate([" * storage.seed * ", " * outputs * "])"
+    else
+        # Stack once, at the same logical offset as the writes to the ring.
+        "jax.lax.dynamic_update_slice_in_dim(" * storage.initial * ", " * outputs *
+            ", " * offset * ", axis=0)"
+    end
     _jax_emit!(ctx, result * " = " * compact_result * " if " * storage.use_compact * " else " * full)
-    # The result is padded as its sequence is: its length is the sequence's,
-    # after the leading entries of a vector `history`.
-    [_PyVal(result, Vector{E}, false,
-            isempty(extent) ? "" : HT <: Number ? extent : _py_infix("+", [offset, extent]))]
+    [_PyVal(result, Vector{E}, false, result_extent)]
 end
 
 # --- module -------------------------------------------------------------------------

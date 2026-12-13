@@ -228,6 +228,85 @@ end
     total = sum(totals)
 end
 
+# The lag in earlier[j] is the number of live seeds. With none, the
+# current entry is still unwritten. Both inputs contribute to the gradient.
+@kernel ragged_ring(a::Float64, rows::Vector{Vector{Float64}}, seeds::Vector{Vector{Float64}}) = begin
+    totals = plate(rows, seeds, Ref(a)) do row, seed, a
+        leading = a .* seed
+        ys = scan(row, eachindex(row), Ref(a); init = 0, history = leading) do c, d, j, a, earlier
+            (c, a * earlier[j] + log(a * d))
+        end
+        sum(ys) + length(ys)
+    end
+    total = sum(totals)
+end
+
+@kernel ragged_path(a::Float64, rows::Vector{Vector{Float64}}, seeds::Vector{Vector{Float64}}) = begin
+    totals = plate(rows, seeds, Ref(a)) do row, seed, a
+        leading = a .* seed
+        m = length(leading)
+        ys = scan(row, eachindex(row), Ref(m); init = 0, history = leading) do c, d, j, m, earlier
+            k = m + j
+            previous = k > 1 ? earlier[k - 1] : 0.0
+            # The first entry may be arbitrarily far back. The current
+            # entry must read zero even when it overlaps stored seed padding.
+            (c, previous * d + earlier[1] + earlier[k] + length(earlier))
+        end
+        # A renewal model takes just the new entries after the seeds.
+        sum(ys[(m + 1):end]) + length(ys)
+    end
+    total = sum(totals)
+end
+
+@kernel ragged_prefix(a::Float64, x::Vector{Float64}, seeds::Vector{Vector{Float64}}) = begin
+    totals = plate(seeds, Ref(x), Ref(a)) do seed, x, a
+        ys = scan(x, eachindex(x), Ref(a); init = 0, history = seed) do c, d, j, a, earlier
+            (c, a * earlier[j] + d)
+        end
+        sum(ys) + length(ys)
+    end
+    total = sum(totals)
+end
+
+@testset "JAX seed and step lengths vary independently in each cell" begin
+    # Different longest rows, steps without seeds, seeds without steps, neither.
+    rows = [[0.4, 1.5, 0.2], [1.1], [1.5, 0.7], Float64[], Float64[]]
+    seeds = [[2.0], [1.0, -0.5, 0.25, 0.7], Float64[], [3.0, 0.2], Float64[]]
+    a = 0.4
+    empty = Vector{Float64}[]
+    ragged = ((rows, seeds), ([[0.6], Float64[]], [Float64[], Float64[]]),
+              ([Float64[], Float64[]], [[0.5], [1.0, 0.7]]), (empty, empty))
+    for (kernel, datasets) in ((ragged_ring, ragged), (ragged_path, ragged),
+                               (ragged_prefix, ((rows[1], seeds), (Float64[], seeds))))
+        have = (:a, kernel === ragged_prefix ? :x : :rows, :seeds)
+        data = NamedTuple{Base.tail(have)}
+        native = prepare(kernel; have, want = :total)
+        src = jax_source(kernel; have, want = :total)
+        prepared = jax_source(kernel; have, want = :total, data = data(first(datasets)))
+        @test occursin("compact_history = False", src.text) == (kernel === ragged_path)
+        @test count("jax.lax.scan(", src.text) == 1
+        @test occursin("jax.lax.cond(live", src.text) == (kernel !== ragged_prefix)
+        for (x, h) in datasets
+            @test prepared.text == jax_source(kernel; have, want = :total, data = data((x, h))).text
+            value = native(a, x, h)
+            gradient = ad_gradient(kernel, AutoEnzyme(; mode = Enzyme.Reverse), a, x, h;
+                                   active = :a, want = :total)
+            @test isfinite(value) && isfinite(gradient)
+            if rk_jax_available()
+                for (module_src, mode) in ((src, false), (prepared, :arguments))
+                    result = rk_jax_evaluate(module_src, :kernel, (a, x, h);
+                                             grad = :joint, prepare = mode)
+                    @test result.value ≈ value rtol = 1e-12 atol = 1e-12
+                    @test result.joint_value ≈ value rtol = 1e-12 atol = 1e-12
+                    @test result.grad ≈ gradient rtol = 1e-12 atol = 1e-12
+                end
+            else
+                @test_skip "RK_JAX_PYTHON not set"
+            end
+        end
+    end
+end
+
 @testset "JAX history scans over ragged plate rows skip the steps past each row" begin
     ragged = [[0.5, 1.5, 2.5], Float64[], [1.2], [0.7, 0.9, 1.1, 2.0, 0.3]]
     datasets = (ragged, [Float64[], Float64[]], [[0.8, 0.6]], Vector{Float64}[],
@@ -280,17 +359,18 @@ end
                                        active = :seeds, want = :total) rtol = 1e-12
         # Longer rows and more rows trace the same program: one scan, the same
         # number of equations, in the value and in its reverse derivative.
-        src = jax_source(ragged_feedback; have = (:a, :rows), want = :total,
-                         data = (; rows = ragged))
         mktempdir() do dir
-            path = joinpath(dir, "ragged_feedback.py")
-            write(path, src)
+            for (name, kernel) in (("feedback", ragged_feedback), ("ring", ragged_ring),
+                                   ("path", ragged_path))
+                data = kernel === ragged_feedback ? (; rows = ragged) : (; rows = ragged, seeds = ragged)
+                write(joinpath(dir, name * ".py"),
+                      jax_source(kernel; have = (:a, keys(data)...), want = :total, data))
+            end
             program = """
-                import importlib.util
+                import sys
                 import jax, numpy as np
-                spec = importlib.util.spec_from_file_location('ragged_feedback', $(_rk_py(path)))
-                m = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(m)
+                sys.path.insert(0, $(_rk_py(dir)))
+                import feedback, ring, path
                 def count(graph, name=None):
                     graph = getattr(graph, 'jaxpr', graph)
                     total = 0
@@ -302,21 +382,25 @@ end
                                 if hasattr(child, 'jaxpr') or hasattr(child, 'eqns'):
                                     total += count(child, name)
                     return total
-                shapes = []
+                shapes = {m: [] for m in (feedback, ring, path)}
                 # From 9 to 300 entries a row and from 5 to 40 rows. (A widest row
                 # of two entries traces four fewer reverse equations: JAX
                 # simplifies the one-entry sum over the earlier entries.)
                 for rows in ([[0.4] * 9, [1.0], [], [2.0], [0.3, 0.2]],
                              [list(np.linspace(0.3, 2.0, 70)), [1.0], [], [0.4] * 9, [2.0]],
                              [list(np.linspace(0.3, 2.0, 300))] + [[1.0, 2.0]] * 39):
-                    prepared = m.prepare_data(rows=[np.asarray(r, dtype=np.float64) for r in rows])
-                    f = lambda a: m.kernel(a, **prepared)
-                    primal = jax.make_jaxpr(f)($a).jaxpr
-                    reverse = jax.make_jaxpr(jax.grad(f))($a).jaxpr
-                    shapes.append((count(primal, 'scan'), count(primal),
-                                   count(reverse, 'scan'), count(reverse)))
-                print('ragged history trace (scans, equations; primal then reverse):', shapes)
-                assert shapes[0][0] == 1 and len(set(shapes)) == 1, shapes
+                    x = [np.asarray(r, dtype=np.float64) for r in rows]
+                    for m, sizes in shapes.items():
+                        data = {} if m is feedback else dict(seeds=[r[::2] for r in reversed(x)])
+                        prepared = m.prepare_data(rows=x, **data)
+                        f = lambda a: m.kernel(a, **prepared)
+                        primal = jax.make_jaxpr(f)($a).jaxpr
+                        reverse = jax.make_jaxpr(jax.grad(f))($a).jaxpr
+                        sizes.append((count(primal, 'scan'), count(primal),
+                                      count(reverse, 'scan'), count(reverse)))
+                for m, sizes in shapes.items():
+                    print(m.__name__, 'history trace (scans, equations; primal then reverse):', sizes)
+                    assert sizes[0][0] == 1 and len(set(sizes)) == 1, sizes
                 """
             @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
         end
