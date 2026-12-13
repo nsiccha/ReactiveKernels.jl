@@ -23,8 +23,34 @@ function _cpp_exception_info(T)
     T === OverflowError && return (8, "std::overflow_error")
     T === ErrorException && return (10, "std::runtime_error")
     T === AssertionError && return (10, "std::runtime_error")
+    # A numerical failure (`ReactiveKernels.NumericalFailure`) has a status of
+    # its own beside the ODE solve's 9, so that a caller can reject the point
+    # instead of failing (`_cpp_numerical_failure_runtime`).
+    T === FactorizationFailure && return (11, "rk_cpp::factorization_failure")
     nothing
 end
+
+# The exception runtime's numerical failures: `rk_cpp::numerical_failure`, as
+# Julia's `ReactiveKernels.NumericalFailure`, is the base of the ODE solve's
+# (`rk_cpp::ode_solve_failure`, `cpp_ode.jl`) and the factorization's, so a
+# caller that rejects such a point catches it once.
+_cpp_numerical_failure_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_NUMERICAL_FAILURE_HPP
+#define REACTIVEKERNELS_CPP_NUMERICAL_FAILURE_HPP
+namespace rk_cpp {
+// A numerical method could not produce a value at a valid input: native Julia
+// throws a ReactiveKernels.NumericalFailure there.
+struct numerical_failure : std::runtime_error {
+  using std::runtime_error::runtime_error;
+};
+// A matrix factorization failed at a valid input: native Julia throws
+// ReactiveKernels.FactorizationFailure there.
+struct factorization_failure : numerical_failure {
+  using numerical_failure::numerical_failure;
+};
+}
+#endif
+"""
 
 function _cpp_exception(ctx, T, args)
     info = _cpp_exception_info(T)
@@ -42,6 +68,7 @@ function _cpp_exception(ctx, T, args)
     message = _cpp_value(ctx, message)
     message.T === String || _cpp_error(ctx, T, " message must be a translated string")
     status, type = info
+    T <: NumericalFailure && !_cpp_is_portable(ctx) && push!(ctx.features, :numerical_failure)
     code = _cpp_is_portable(ctx) ? string(status) : "$type($(message.code))"
     _CppValue(code, T)
 end

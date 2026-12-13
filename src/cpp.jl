@@ -3597,9 +3597,15 @@ helpers, methods whose source a provider registered with
 math, tuples and fresh vector storage.
 Unsupported constructs raise `CppEmissionError` with their recipe context.
 Authored `throw` supports `ArgumentError`, `DimensionMismatch`, `DomainError`,
-`OverflowError`, `ErrorException`, and `AssertionError` with translated string
-messages; `error(message)` is equivalent to throwing `ErrorException(message)`.
+`OverflowError`, `ErrorException`, `AssertionError` and
+`ReactiveKernels.FactorizationFailure` with translated string messages;
+`error(message)` is equivalent to throwing `ErrorException(message)`.
 Construction does not fail the call. Lazy guards and first-error order are retained.
+A `ReactiveKernels.FactorizationFailure` is `rk_cpp::factorization_failure`
+and a failed ODE solve `rk_cpp::ode_solve_failure`; both derive from
+`rk_cpp::numerical_failure`, as native Julia's are
+`ReactiveKernels.NumericalFailure`s, so a caller that rejects such a point
+(a sampler answering `-Inf`) catches that type.
 
 With `runtime=:portable`, the C ABI instead returns an integer status and
 appends a caller-owned result pointer. Vector results additionally take a
@@ -3607,7 +3613,9 @@ capacity and a pointer to their returned length. Status zero means success;
 statuses 1–8 identify input shape, length, bounds, domain, allocation, output
 capacity, inexact conversion, and integer overflow errors. Authored throws
 share that status channel; `ErrorException` and
-`AssertionError` use status 10. Generated numerical
+`AssertionError` use status 10, and `ReactiveKernels.FactorizationFailure`
+(thrown, or as the failure of `ReactiveKernels._cholesky_lower`) uses
+status 11, a numerical failure as the ODE solve's status 9 is. Generated numerical
 code uses explicit error propagation and call-owned storage without C++
 exceptions.
 

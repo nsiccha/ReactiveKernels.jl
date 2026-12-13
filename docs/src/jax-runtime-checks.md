@@ -19,8 +19,11 @@ the result.
 
 - An ordinary runtime check, such as the domain check for a square root,
   gives NaN.
-- A numerical failure, such as an ODE solve exceeding its step budget,
-  gives `-inf` in either mode.
+- A numerical failure, such as an ODE solve exceeding its step budget or a
+  check or factorization whose failure is a
+  `ReactiveKernels.FactorizationFailure` (a covariance computed from
+  parameters that cannot be factored at that point), gives `-inf` in either
+  mode.
 - The gradient at either failure is unspecified. Check the density before
   using its gradient.
 

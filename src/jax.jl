@@ -4517,18 +4517,27 @@ _py_not(x::AbstractString) =
 # `throw` in a branch decided while tracing raises then. Under conditions that
 # depend on data it is `_runtime_check(false, e)` there: a check masked by
 # those conditions, which raises when the module runs on values that take the
-# throwing arm, as the native program throws on them.
+# throwing arm, as the native program throws on them. A numerical failure
+# (`_jax_numerical_failure`) there is a rejecting check.
 function _jax_call_positional(ctx::_JaxContext, ::typeof(throw), args::Vector{_PyVal})
-    message = _jax_exception_message(only(args))
+    e = only(args)
+    message = _jax_exception_message(e)
     if ctx.traced_branches == 0
         _jax_emit!(ctx, "raise ValueError(" * message * ")")
     else
-        _jax_masked_check(ctx, nothing, message)
+        _jax_masked_check(ctx, nothing, message; reject = _jax_numerical_failure(e))
     end
     _PyVal("None", Union{}, true)
 end
 _jax_exception_message(e::_PyVal) =
     e.T isa Type && e.T <: Exception && e.code != "None" ? e.code : repr(string(e.T))
+# Whether an exception value is a `ReactiveKernels.NumericalFailure` (a failed
+# ODE solve, a failed factorization): a check of it that the traced program
+# decides is a numerical failure (`_JAX_REJECT`), where the functions
+# `rejecting` names answer -inf instead of raising. A check decided while
+# tracing, or in host code, reads only data, so it fails at every point of
+# the parameters alike and raises, as before.
+_jax_numerical_failure(e::_PyVal) = e.T isa Type && e.T <: NumericalFailure
 # A domain check (`_runtime_check(valid, error)`) decided while tracing
 # raises then. An ordinary runtime check calls the host on failure. Under a
 # data-dependent condition the check holds where the condition does not:
@@ -4561,15 +4570,16 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
 function _jax_call_positional(ctx::_JaxContext, ::typeof(_runtime_check), args::Vector{_PyVal})
     valid, e = args
     message = _jax_exception_message(e)
+    reject = _jax_numerical_failure(e)
     ctx.host === nothing || return _host_check(ctx, valid, message)
     if valid.static
-        error_arm = () -> _jax_call(ctx, throw, [_PyVal(message, ErrorException)])
+        error_arm = () -> _jax_call(ctx, throw, [_PyVal(message, reject ? e.T : ErrorException)])
         effects = _JAX_EFFECTS[]
         _jax_conditional(ctx, valid, () -> _PyVal("None", Nothing), error_arm)
         _JAX_STATIC_EFFECTS[] += _JAX_EFFECTS[] - effects
         return _PyVal("None", Nothing, true)
     end
-    _jax_masked_check(ctx, valid, message)
+    _jax_masked_check(ctx, valid, message; reject)
     _PyVal("None", Nothing, true)
 end
 
@@ -13179,7 +13189,10 @@ translates it: the caller needs no `Base.invokelatest`.
 
 Where a numerical method cannot produce a value at a valid input (natively a
 `ReactiveKernels.NumericalFailure`: an ODE solve that exceeds its per-output
-budget or fails), a module function raises, as the native program throws,
+budget or fails, or a failed runtime check or factorization whose failure is a
+`ReactiveKernels.FactorizationFailure`, such as
+`_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
+function's arguments), a module function raises, as the native program throws,
 except that the functions `rejecting` names (function names of `functions`,
 each with one WANT value) answer `-inf`, as a log density outside the model's
 support does. The failure is a
@@ -13189,7 +13202,10 @@ whole evaluation, under `jax.jit`, `jax.grad` and `jax.vmap` too; a gradient
 there is unspecified. By default only a module with such a numerical failure
 uses `checkify`. It also records ordinary runtime checks, so the first failure
 in program order determines the result. For example, an invalid state passed
-from a failed solve to a second solve still gives `-inf` in a density.
+from a failed solve to a second solve still gives `-inf` in a density. A
+`FactorizationFailure` check that reads only data (a matrix computed from bound
+data or literals alone) is decided while the module traces or binds it, fails
+at every point of the parameters alike, and raises there in every function.
 
 By default (`runtime_checks = :raise`), ordinary runtime checks such as
 the domain check for `sqrt` raise through a host callback. Even a callback
