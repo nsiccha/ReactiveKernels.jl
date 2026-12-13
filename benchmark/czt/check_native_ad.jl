@@ -1,5 +1,6 @@
-# Full ordinary reverse acceptance, to run after the upstream FFTW and
-# complex-power repairs land. No activity annotations or consumer rules.
+# Ordinary native reverse of the CZT, against the direct sum. Needs Enzyme's
+# dogfood repairs `fftw_complex_transforms` and `complex_power_derivatives`.
+# No activity annotations or consumer rules.
 module CZTNativeADChecks
 using ReactiveKernels, FourierTools, Enzyme, Test
 include("check_integration.jl")

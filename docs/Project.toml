@@ -32,6 +32,10 @@ NodeJS = "2.0.2"
 [sources.ReactiveKernels]
 path = ".."
 
+[sources.FourierTools]
+url = "https://github.com/nsiccha/FourierTools.jl.git"
+rev = "88464d6c04a06cd2c5fb62e7622d07a19f58a27c"
+
 [sources.DocumenterVitepress]
 url = "https://github.com/nsiccha/DocumenterVitepress.jl.git"
 rev = "35f9df9da53662dfc20d7ee2f7dcc0d243e60073"

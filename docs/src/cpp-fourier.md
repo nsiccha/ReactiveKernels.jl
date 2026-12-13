@@ -6,7 +6,8 @@ numbers they produce (ReactiveKernels 0.1.609 and later). A kernel that
 convolves through the frequency domain, such as
 `AbstractFFTs.irfft(AbstractFFTs.rfft(x) .* AbstractFFTs.rfft(k), length(x))`,
 costs O(n log n) in Julia, C++ and JAX alike, where the direct sum it replaces
-costs O(n²).
+costs O(n²). For any other evenly spaced angles, with their own start, step and
+count, see [Uniform Fourier sums](fourier-sums.md).
 
 ## Transforms
 

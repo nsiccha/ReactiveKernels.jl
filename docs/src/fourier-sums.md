@@ -13,11 +13,19 @@ The increment may be negative or zero, and `n` need not equal `M`. The
 FFT convolution uses O((M+n) log(M+n)) work and O(M+n) storage. Empty
 coefficients give a zero output; `n=0` gives an empty output.
 
-This integration requires the repaired FourierTools 0.5.2 candidate. Its
-publication and source pin are still pending. Native ordinary reverse
-acceptance also remains pending. The JAX first derivatives and the complete
-portable C++ reverse, through an LLVM 21 Enzyme plugin from native
-`aab4671e` or later, have been checked against the direct sum.
+Use FourierTools 0.5.2 from the `dogfood` branch of
+[nsiccha/FourierTools.jl](https://github.com/nsiccha/FourierTools.jl). A plan
+of the registered 0.5.1 owns its result array: applying it again overwrites
+the previous result, and two tasks cannot share it.
+
+```julia
+using Pkg
+Pkg.add(url="https://github.com/nsiccha/FourierTools.jl", rev="dogfood")
+```
+
+Values and first derivatives with respect to the coefficients, phase and step
+agree with the direct sum in native Julia, JAX and portable C++, including
+empty and one-element inputs and a zero step.
 
 ## Put preparation in the graph
 
@@ -67,6 +75,29 @@ Binding it as data would remove its preparation from the differentiated call.
 No numerical bound is substituted into emitted source; array extents and
 the factor-construction loops remain runtime work.
 
+## Native gradients
+
+Native reverse differentiates through FFTW and through powers of unit-circle
+phasors. Both need repairs from Enzyme's
+[`dogfood` branch](https://github.com/nsiccha/Enzyme.jl/tree/dogfood), with
+EnzymeCore from the same checkout and FFTW loaded. Without the second repair,
+the phase and step derivatives are silently wrong where a phasor is exactly 1,
+such as at a zero step. Checking for both by name fails early instead:
+
+```julia
+using Enzyme, FFTW
+Enzyme.require_dogfood_repairs(:fftw_complex_transforms, :complex_power_derivatives;
+                               requester="native Fourier-sum gradients")
+
+active = prepare(uniform_fourier; want=:y, bound=(;template, n=13))
+energy(phase, step, c) = sum(abs2, active(phase, step, c))
+dphase, dstep, dc = Enzyme.gradient(Enzyme.Reverse, energy, 0.7, -0.43, c)
+```
+
+Preparing a program that plans an FFT on every call prints a type-stability
+warning naming `FFTW.destroy_deferred`, which FFTW runs when it creates a
+plan. The gradients above are unaffected.
+
 ## JAX preparation
 
 The same graph emits a JAX module. Marking the four preparation inputs as data
@@ -113,4 +144,5 @@ The caller also owns every output buffer. A failed capacity or overlap check
 publishes no partial result. [Aggregate C records](cpp-aggregate.md) describes
 buffer queries, capacities and the layout. The application cut contains no
 phase or step input; differentiating those variables requires a cut that
-includes preparation.
+includes preparation. The [static C++ reverse](cpp-gradient.md) of such
+a cut needs an LLVM 21 Enzyme plugin built from native `aab4671e` or later.

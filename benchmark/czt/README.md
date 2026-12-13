@@ -1,10 +1,12 @@
-# FourierTools CZT integration probes
+# FourierTools CZT integration checks
 
-This directory records an integration candidate, not a released consumer
-contract. It requires the repaired FourierTools 0.5.2 candidate; registered
-FourierTools 0.5.1 does not provide its read-only vector plan/source metadata.
+Acceptance checks and backend reproducers behind
+[Uniform Fourier sums](../../docs/src/fourier-sums.md). They need FourierTools
+0.5.2 from [nsiccha/FourierTools.jl](https://github.com/nsiccha/FourierTools.jl)
+(`dogfood`); registered 0.5.1 has neither the read-only vector plan nor its
+source metadata.
 
-The selected public spelling for the uniform sum is:
+The public spelling for the uniform sum is:
 
 ```julia
 using FourierTools
@@ -31,17 +33,13 @@ complex primitives separately, including scalar ordinary static reverse.
 reuse of both a FourierTools plan and an RK prepared call. It measures no
 multicore speedup. `check_cpp_ad.jl` checks the complete portable reverse.
 
-The candidate is not yet accepted: native ordinary reverse has the two
-blockers below. The complete C++ reverse passes with the repaired static
-plugin described at the end of this file. Exporting a retained complex plan across the portable
-C record boundary passed its acceptance on clean RK commit `3e2593332`.
 `check_c_boundary.jl` emits preparation and application cuts, then compiles
 `czt_boundary_host.c` as C11 to check retained factors, independent direct sums,
 concurrent applications and atomic output publication. Complex vectors cross
 as separate real and imaginary arrays; FFT provider handles carry no numerical
 state across this boundary. Application converts the retained components into
 call-owned complex storage, an O(n+M) copy; it does not recompute the chirps or
-their prepared kernel spectrum. No landing or publication has been requested.
+their prepared kernel spectrum.
 
 Fresh candidate validation on 2026-12-10 passed native frozen reuse (6 checks),
 C++ full vectors (320), JAX values and first derivatives (1152), complex primitive
@@ -53,8 +51,7 @@ concurrent applications, unchanged factors/inputs and atomic error publication.
 Generic complex/range C ABI checks pass 57 assertions and aggregate ABI checks
 49. All affected regression files pass; the FFT reference file runs in its
 specified FFTA process, separately from FourierTools' FFTW provider. Five
-optional binding/export checks were skipped for unavailable toolchains. This
-does not establish the full native reverse cases described below.
+optional binding/export checks were skipped for unavailable toolchains.
 
 After rebasing onto canonical `a484079a6`, the same groups passed again on
 clean RK `a0731d750` and FourierTools `88464d6` on 2026-12-11. The complex
@@ -62,10 +59,32 @@ primitive reverse then used the repaired static plugin below. Eighteen affected
 regression files passed in one fresh session, plus the separate FFTA process
 (457 passed, 2 optional skips).
 
-`check_native_ad.jl` provides the pending ordinary native derivative matrix
-for direct FourierTools calls, RK-prepared calls and retained plans. Its
-independent references differentiate the direct Fourier sum. The primal
-oracle checks pass; the reverse matrix must run after the upstream repairs.
+On 2026-12-13 the CZT groups passed again after rebasing onto RK 0.2.4
+(`5b79b5088`), the static C++ reverse below included, and the JAX and C++
+value checks again on RK 0.2.5 (`e8c13cfde`).
+
+## Native reverse
+
+`check_native_ad.jl` checks ordinary native derivatives of direct FourierTools
+calls, RK-prepared calls and retained plans. Its independent references
+differentiate the direct Fourier sum. No runtime activity, activity annotation,
+custom rule or alternative AD backend is used.
+
+Measured on gordito on 2026-12-13, Julia 1.10.12 (`54cdd93`), FFTW 1.10.0,
+Enzyme/EnzymeCore `dogfood` `f046f59a15cd1ed859da0462cfca59a658232421` and its
+declared libEnzyme build `9d03586dff1979f4da3a1f28f617763e4838e460` (LLVM 15),
+on RK `e8c13cfde` and FourierTools `88464d6`:
+
+| Check | Passed |
+| --- | --- |
+| First derivatives in the coefficients, phase and step, including empty and one-element sizes and zero step | 1188 of 1188 |
+| Reverse through a retained plan, with its factors unchanged | 120 of 120 |
+| `fftw_reverse.jl` | 10 of 10 |
+| `complex_power_reverse.jl` | 12 of 12 |
+
+It needs two Enzyme repairs, which
+`Enzyme.require_dogfood_repairs(:fftw_complex_transforms, :complex_power_derivatives)`
+checks by name. The two reproducers below contain no RK code and isolate them.
 
 `fftw_reverse.jl` isolates the native FFT provider used by FourierTools. It
 contains no ReactiveKernels code. Parseval's identity supplies independent
@@ -78,27 +97,22 @@ Run with FFTW, Enzyme, Test and matching EnzymeCore installed:
 julia --project=<environment> benchmark/czt/fftw_reverse.jl
 ```
 
-Measured on gordito on 2026-12-10, Julia 1.10.12 (`54cdd93`), FFTW 1.10.0,
-Enzyme/EnzymeCore dogfood `6ff5cd523e9f26f6db55324a64d2f79573a851a2`, and its
+Before the repairs, measured on gordito on 2026-12-10, Julia 1.10.12
+(`54cdd93`), FFTW 1.10.0, Enzyme/EnzymeCore dogfood `6ff5cd523e9f26f6db55324a64d2f79573a851a2`, and its
 matching libEnzyme build `9dcddc174710568d70fc65d9d7668ac60137795b` (LLVM 15):
 6 checks passed and 4 errored. Both real and complex norms and transform values
 passed. Ordinary reverse through `fft` failed with `EnzymeNoDerivativeError`
 for `fftw_plan_guru64_dft`. Applying an already-created plan failed for
 `fftw_alignment_of`. Neither failure aborted the Julia process.
 
-These are backend limitations, not failing CZT mathematics. They currently
-prevent claiming native ordinary-Enzyme acceptance for FourierTools' FFTW
-path. No runtime activity, activity annotations, custom rules, or alternative
-AD backend are enabled by this probe.
-
 `complex_power_reverse.jl` isolates a second prerequisite, without any FFT or
 RK call. For a real phase `h` and fixed real exponent `k`, the derivative of
 `imag(cis(h)^k)` at zero is `k`. On the same verified Julia/Enzyme build above,
 the ordinary gradient returned `1` for exponents `2`, `3`, `0.5`, and `4.5`.
 Exponents `0` and `1` and all six primal values passed: 8 checks passed and
-4 failed. This affects the CZT's zero-step acceptance. The independent
-references and ordinary calls remain in the reproducer; no consumer rule is
-used to replace the result. Tracked upstream as `Enzyme/ordinary-complex-263e2395`.
+4 failed. This affects the CZT at a zero step.
+
+## Static C++ reverse
 
 The complete portable C++ reverse passes with native Enzyme
 `aab4671e8fe8eb7fa4b25d3f7b1f7bfea904f796`, whose published LLVM 21.1.8

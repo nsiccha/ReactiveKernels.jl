@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.7
+
+- FourierTools' chirp-z transform inside a kernel: `czt` and
+  `plan_czt(...) * c` of a vector evaluate a Fourier sum on any uniform grid
+  of angles in O((M+n) log(M+n)) work, in native Julia, `jax_source` and
+  `cpp_source` (snag `general-chirp-z-17e23287`). Binding the grid retains the
+  plan's factors; a phase or step that stays an input is differentiated. Load
+  FourierTools 0.5.2 from
+  [nsiccha/FourierTools.jl](https://github.com/nsiccha/FourierTools.jl)
+  (branch `dogfood`): the registered 0.5.1 plan overwrites its own result.
+  Native Enzyme reverse also needs Enzyme's `dogfood` repairs
+  `fftw_complex_transforms` and `complex_power_derivatives`. New guide:
+  [Uniform Fourier sums](docs/src/fourier-sums.md).
+- `cpp_source(...; runtime=:portable)`: complex vectors and scalars, unit
+  ranges and records holding them cross the C boundary. A complex array is two
+  arrays, its real and its imaginary parts.
+- `cpp_source`, `jax_source`: `cis` of a real number, and real and integer
+  powers and `inv` of a complex one.
+
 ## 0.2.6
 
 - `jax_source`: inside a plate cell, `vcat` joins ragged rows, numbers and
