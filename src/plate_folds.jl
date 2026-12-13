@@ -59,7 +59,7 @@ function _plate_fold_binding(op::_KernelSourceOp, ex, names)
     ex isa GlobalRef ? getglobal(ex.mod, ex.name) : _kernel_resolve_binding(mod, ex)
 end
 
-function _plate_fold_description(r::Recipe)
+function _plate_fold_description(r::Recipe, array_input = Returns(false))
     r.effectful && return nothing
     length(r.inputs) == 1 && length(r.outputs) == 1 || return nothing
     op = _kernel_operation_identity(r)
@@ -75,36 +75,54 @@ function _plate_fold_description(r::Recipe)
     names = _recipe_source_names(r)
     last(ex.args) === only(names) || return nothing
     resolve(arg) = _plate_fold_binding(op, arg, names)
-    _plate_fold_call(ex, resolve)
+    _plate_fold_call(ex, resolve; resolved_recipe = true, array_input)
 end
 
-function _plate_fold_call(ex, resolve)
+function _plate_fold_call(ex, resolve; resolved_recipe = false, array_input = Returns(false))
     f = resolve(first(ex.args))
-    if (f === LogExpFunctions.logsumexp || _plate_counted_fold(f)) && length(ex.args) == 2
+    if f === LogExpFunctions.logsumexp && length(ex.args) == 2
         return _plate_fold_algebra(f)
     end
-    (f === sum || f === reduce || f === mapreduce) || return nothing
+    counted = _plate_counted_fold(f)
+    (counted || f === sum || f === reduce || f === mapreduce) || return nothing
     i = 2
     init = nothing
-    if Meta.isexpr(ex.args[i], :parameters, 1)
-        kw = only(ex.args[i].args)
-        Meta.isexpr(kw, :kw, 2) && first(kw.args) === :init || return nothing
-        seed = last(kw.args)
-        seed isa Union{Integer,Float16,Float32,Float64} || return nothing
-        init = Some(seed)
+    if Meta.isexpr(ex.args[i], :parameters)
+        dims = false
+        for kw in ex.args[i].args
+            Meta.isexpr(kw, :kw, 2) || return nothing
+            name, value = kw.args
+            if name === :init && !counted && init === nothing
+                value isa Union{Integer,Float16,Float32,Float64} || return nothing
+                init = Some(value)
+            elseif name === :dims && !dims
+                # Only the array methods take dims. A zero-axis plate can
+                # produce a scalar, where even dims=: must keep its error.
+                resolve(value) === (:) && array_input() || return nothing
+                dims = true
+            else
+                return nothing
+            end
+        end
         i += 1
     end
     last_op = length(ex.args) - 1
-    if f === mapreduce || (f === sum && i == last_op)
+    # The authoring pass can share a nested fold across occurrences before
+    # captures are known. A local mapper can shadow a module constant. Only
+    # admit the mapped mean once the recipe proves the mapper binding.
+    if counted && i == last_op && !resolved_recipe
+        return nothing
+    end
+    if f === mapreduce || ((f === sum || counted) && i == last_op)
         i <= last_op && resolve(ex.args[i]) === identity || return nothing
         i += 1
     end
-    if f !== sum
+    if f === reduce || f === mapreduce
         i == last_op && resolve(ex.args[i]) === (+) || return nothing
         i += 1
     end
     i == length(ex.args) || return nothing
-    _plate_fold_algebra(f === sum ? sum : (+), init)
+    _plate_fold_algebra(counted || f === sum ? f : (+), init)
 end
 
 # The cell result is a fact about the plate, independent of the number of
@@ -204,7 +222,11 @@ function _additive_plate_fold(p, r)
     input = only(r.inputs)
     plate = get(p.producer, canon_id(p.graph, input.id), nothing)
     plate !== nothing && plate.op isa _AuthoredPlateOp || return nothing
-    fold = _plate_fold_description(r)
+    function array_input()
+        types = map(v -> _fold_port_type(p, v), plate.inputs)
+        _plate_contract_output_type(plate.op, types) <: Array{<:Number}
+    end
+    fold = _plate_fold_description(r, array_input)
     fold === nothing && return nothing
     fold.combine === (+) || return nothing
     counted = _plate_counted_fold(fold.reducer)

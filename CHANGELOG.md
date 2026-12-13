@@ -21,6 +21,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.1.700
+
+- A native plate used only for a total can now skip the temporary array
+  when a reduction spells out `dims = :`. For example, `sum(cells; dims = :)`
+  uses the same loop as `sum(cells)` when the compiler can prove that
+  `cells` is a numeric array. Reducing a single axis still keeps that axis.
+- `mean(identity, cells)` can use the same loop as `mean(cells)` once
+  the compiler resolves the mapper to `Base.identity`. With Statistics
+  loaded, JavaScript export also accepts this spelling for a vector
+  plate of `Float64` cells. JavaScript still requires omitting `dims`.
+
 ## 0.1.699
 
 - `jax_source` translates `B[idx, k]` and `B[idx, :]` inside a plate cell,

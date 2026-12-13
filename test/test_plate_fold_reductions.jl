@@ -104,6 +104,92 @@ end
 agree(x, y) = isapprox(x, y; nans = true)
 streamed(k) = occursin("_plate_total_add", string(code_expr(k)))
 
+const same_map = identity
+@scalarfold mean_id(x::Vector{Float64}, a::Float64) mean(same_map, cells)
+@scalarfold nested_mean_id(x::Vector{Float64}, a::Float64) 2mean(Base.identity, cells)
+@scalarfold mean_abs(x::Vector{Float64}, a::Float64) mean(abs, cells)
+@scalarfold sum_all(x::Vector{Float64}, a::Float64) sum(cells; dims = :)
+@scalarfold sum_all_init(x::Vector{Float64}, a::Float64) sum(identity, cells; dims = :, init = 0.0)
+@scalarfold sum_offset_all(x::Vector{Float64}, a::Float64) sum(cells; init = 3.0, dims = :)
+@scalarfold reduce_all(x::Vector{Float64}, a::Float64) reduce(+, cells; dims = :)
+@scalarfold mapped_all(x::Vector{Float64}, a::Float64) mapreduce(identity, +, cells; dims = :)
+@scalarfold mean_all(x::Vector{Float64}, a::Float64) mean(cells; dims = :)
+@scalarfold mean_id_all(x::Vector{Float64}, a::Float64) mean(identity, cells; dims = :)
+@scalarfold mean_cols(x::Matrix{Float64}, a::Float64) mean(cells; dims = 1)
+@scalarfold matrix_mean_id(x::Matrix{Float64}, a::Float64) mean(identity, cells; dims = :)
+@scalarfold sum_maybe_scalar(x, a::Float64) sum(cells; dims = :)
+const captured_mean = let same_map = abs
+    @kernel begin
+        x::Vector{Float64}
+        cells = plate(x) do xi
+            2xi
+        end
+        result = mean(same_map, cells)
+        return result
+    end
+end
+
+const map_calls = Ref(0)
+function counted_map(x)
+    map_calls[] += 1
+    x + map_calls[]
+end
+const two_captured_means = let same_map = counted_map
+    @kernel begin
+        x::Vector{Float64}
+        cells = plate(x) do xi
+            2xi
+        end
+        result = mean(same_map, cells) + mean(same_map, cells)
+        return result
+    end
+end
+
+@testset "whole-array reductions and a mean with an identity mapper" begin
+    a = 0.75
+    for spec in (sum_all, sum_all_init, reduce_all, mapped_all, mean_all,
+                 mean_id, mean_id_all)
+        counted = spec in (mean_all, mean_id, mean_id_all)
+        k = prepare(spec; type_stability = :error)
+        @test streamed(k)
+        for x in (Float64[], [3.0], [1.0, -3.0, 4.0])
+            want, slope = reference(x, ones(length(x)), a; counted)
+            @test agree(k(x, a), want)
+            @test last(Enzyme.gradient(Enzyme.Reverse, k, Enzyme.Const(x), a)) ≈ slope
+        end
+        sizes = []
+        for n in (16, 160)
+            x = repeat([-3.0, 2.0], n)
+            bound = prepare(spec; bound = (; x), exemplars = (a,))
+            want, slope = reference(x, ones(length(x)), a; counted)
+            @test bound(a) ≈ want
+            @test only(Enzyme.gradient(Enzyme.Reverse, bound, a)) ≈ slope
+            push!(sizes, prepared_structure(code_expr(bound)))
+        end
+        @test sizes[1] == sizes[2]
+    end
+    m = [1.0 2.0; -3.0 7.0]
+    @test streamed(prepare(matrix_mean_id))
+    @test prepare(matrix_mean_id)(m, a) ≈ mean(a .* m)
+    @test prepare(mean_cols)(m, a) == mean(a .* m; dims = 1)
+    @test prepare(mean_abs)(vec(m), a) == mean(abs, a .* vec(m))
+    @test prepare(nested_mean_id)(vec(m), a) ≈ 2mean(a .* vec(m))
+    both = prepare(two_captured_means)
+    map_calls[] = 0
+    expected = mean(counted_map, 2 .* vec(m)) + mean(counted_map, 2 .* vec(m))
+    expected_calls = map_calls[]
+    map_calls[] = 0
+    @test both(vec(m)) == expected
+    @test map_calls[] == expected_calls
+    @test prepare(captured_mean)(vec(m)) == mean(abs, 2 .* vec(m))
+    @test prepare(sum_offset_all)(vec(m), a) == sum(a .* m) + 3.0
+    k = prepare(sum_maybe_scalar)
+    @test !streamed(k)
+    @test k(vec(m), a) == sum(a .* m)
+    # A broadcast without axes produces a scalar, on which Julia rejects dims.
+    @test_throws MethodError k(2.0, a)
+end
+
 @testset "resolved folds of a plate" begin
     for spec in (identity_sum, plus_reduce, mapped_plus, seeded, average, weighted, nested_expr)
         k = prepare(spec; type_stability = :error)
