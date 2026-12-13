@@ -133,3 +133,6 @@ data) masks its own axis in a reduction. A comprehension over such a range
 raises `JAXEmissionError`: a padded array carries one length, not one per
 axis. Nested `for` clauses, `[f(i, j) for i in a for j in b]`, which give a
 flat vector, are not translated in device code.
+
+`collect` of a generator, `collect(f(x) for x in xs)`, is the comprehension
+`[f(x) for x in xs]` and is translated as one (0.2.3 and later).

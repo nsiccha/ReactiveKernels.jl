@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.3
+
+- `jax_source`: `collect(f(x) for x in xs)` in device code is the
+  comprehension `[f(x) for x in xs]`, mapped with `jax.vmap` like it. It
+  was refused with "a Python iterable or string operation needs values
+  known while JAX traces" whenever the element depended on a traced value,
+  for example a helper kernel in a plate cell that gathers one value per
+  member of a vector of vectors (snag `jax-source-itera-5cb2ab69`). A
+  generator over a range that ends at data, or with a filter, gets the
+  comprehension's own error. Host preparation (`prepare_data`) is
+  unchanged.
+
 ## 0.2.2
 
 - Inside a plate cell, `jax_source` now translates `stack(rows; dims)` and
