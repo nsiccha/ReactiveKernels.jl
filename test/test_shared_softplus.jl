@@ -309,12 +309,14 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     @test last(only(plate_reverse_report(prepare(owned_sum), 2))) == "rule"
     @test last(only(plate_reverse_report(prepare(foreign_sum), 1))) == "rule"
 
-    # A table of a softplus over indexed invariant values holds the softplus
-    # itself, whichever softplus the cell's loop calls.
+    # Each vector wrapper must recover its own scalar function. For Float32
+    # inputs only rk_log1pexp returns Float64, so it cannot use a Float32 table.
     formula = ReactiveKernels._indexed_formula
-    for f in (GlobalRef(parentmodule(log1pexp), :log1pexp), GlobalRef(ReactiveKernels, :_vector_log1pexp),
-              GlobalRef(ReactiveKernels, :_vector_rk_log1pexp))
-        @test formula(Expr(:call, f, :x), :x) == (:log1pexp, :input)
+    for (source, wrapper) in ((ref(parentmodule(log1pexp), :log1pexp), :_vector_log1pexp),
+                              (ref(ReactiveKernels, :rk_log1pexp), :_vector_rk_log1pexp))
+        for f in (source, ref(ReactiveKernels, wrapper))
+            @test formula(Expr(:call, f, :x), :x) == (source.name, :input)
+        end
     end
 end
 
@@ -405,10 +407,10 @@ _twins(kernel) = sort!(unique!([String(m.match) for m in eachmatch(r"_vector_\w+
 @testset "a softplus cell is vector code beside every call the compiler vectorizes" begin
     wide = ReactiveKernels._vector_doubles() >= ReactiveKernels._VECTOR_SOFTPLUS_DOUBLES
     simd = ReactiveKernels._vector_doubles() >= 2
-    # What the compiler does with each term on this CPU and this Julia. A
-    # square is a product, a bare square root can throw, Base's logarithm is a
-    # call; the rest is the compiler's to say.
-    @test _vector_loop(square_sum) == simd
+    # A square is a vectorizable product. With forced bounds checks its
+    # LLVM can also contain a call to throw_boundserror, which rules it
+    # out of the call-free loops RK selects below.
+    @test _has_vector_doubles(square_sum) == simd
     @test !_vector_loop(bare_root_sum) && !_vector_loop(log_sum)
     for (kernel, loop) in ((beside_square, square_sum), (beside_cube, cube_sum), (beside_fourth, fourth_sum),
                            (beside_float_power, float_power_sum), (beside_root, root_sum),
@@ -491,7 +493,8 @@ end
                  (spelled_sigmoid_complement, "_vector_log1m_sigmoid"),
                  (spelled_beside_square, "_vector_log1p_of"))
     for (kernel, twin) in spellings
-        @test _twins(kernel) == (wide ? [twin] : String[])
+        eligible = kernel !== spelled_beside_square || _vector_loop(square_sum)
+        @test _twins(kernel) == (wide && eligible ? [twin] : String[])
         for n in (0, 1, 7, 513)
             x = [sin(i) * 30 for i in 1:n]; w = [1.5 * cos(i) for i in 1:n]
             # The reference is the softplus: several of these spellings lose
@@ -614,7 +617,7 @@ end
     text(k) = string(code_expr(k))
     @test count("_plate_invariant_exp", text(called)) == 1
     @test !occursin("_native_exp(", text(called)) && !occursin("_native_scalar_exp(", text(called))
-    vectors = ReactiveKernels._vector_doubles() >= 2
+    vectors = _vector_loop(square_sum)
     @test occursin("_plate_invariant_exp", text(inline)) == !vectors
     r = exp(-ls)
     @test called(ls, x) ≈ sum(xi -> log1p(abs2(xi * r)), x) rtol = 1e-14
