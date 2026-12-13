@@ -605,6 +605,13 @@ struct _JaxFlatRows
     total::String
     prefix::Int
 end
+# The length of a `vcat` by its parts: how many numbers it joins, the stored
+# lengths of its unpadded vectors, and the lengths of its padded rows.
+struct _JaxJoinedLength
+    numbers::Int
+    widths::Vector{String}
+    rows::Vector{String}
+end
 
 # A one-dimensional plate with a pure numeric cell. A scan over the same
 # operation axis can call this cell at a requested index, keeping small shared
@@ -679,9 +686,10 @@ mutable struct _JaxScope
     hints::Dict{ValueId,Symbol}
     named_hints::Dict{Symbol,Symbol}
     flat_positions::Dict{String,_JaxFlatRows}
-    # A scalar-prefixed vcat inside a plate cell, before the plate substitutes
-    # its arguments and can identify which prepared input owns the tail.
-    prefixed_extents::Dict{String,Tuple{Int,String}}
+    # The length of a `vcat` with padded rows inside a plate cell, by its
+    # parts, before the plate substitutes its arguments and can identify which
+    # prepared inputs own those rows.
+    joined_lengths::Dict{String,_JaxJoinedLength}
     # Device names of prepared integer vectors and row lengths, and the
     # selected row lengths, selector and logical number of selectable rows.
     prepared_keys::Dict{String,String}
@@ -715,7 +723,7 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               Dict{ValueId,_PyVal}(), parent, Dict{ValueId,Any}(), Dict{ValueId,Symbol}(),
               parent === nothing ? Dict{Symbol,Symbol}() : parent.named_hints,
               parent === nothing ? Dict{String,_JaxFlatRows}() : copy(parent.flat_positions),
-              parent === nothing ? Dict{String,Tuple{Int,String}}() : copy(parent.prefixed_extents),
+              parent === nothing ? Dict{String,_JaxJoinedLength}() : copy(parent.joined_lengths),
               parent === nothing ? Dict{String,String}() : parent.prepared_keys,
               parent === nothing ? Dict{String,String}() : copy(parent.chain_layouts),
               Dict{String,NTuple{3,String}}(),
@@ -8316,37 +8324,92 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sizehint!), args::Vector{
                                     _jax_where(ctx))
     args[1]
 end
-function _jax_record_prefix!(scope, extent, count, tail)
-    prefix, core = get(scope.prefixed_extents, tail, (0, tail))
-    scope.prefixed_extents[extent] = (count + prefix, core)
+# Record the parts of a joined length; a row that is itself a `vcat` counts by
+# its own.
+_jax_joined_length(scope, extent) =
+    get(scope.joined_lengths, extent, _JaxJoinedLength(0, String[], [extent]))
+function _jax_record_joined!(scope, extent, joined::_JaxJoinedLength)
+    rows = [_jax_joined_length(scope, row) for row in joined.rows]
+    scope.joined_lengths[extent] = _JaxJoinedLength(
+        joined.numbers + sum(r -> r.numbers, rows; init = 0),
+        reduce(vcat, (r.widths for r in rows); init = joined.widths),
+        reduce(vcat, (r.rows for r in rows); init = String[]))
 end
+# The static total of joined rows over all cells: `total(row)` gives each
+# padded row's `_JaxFlatRows`, and each of `widths`, the lengths of the
+# unpadded vectors, counts once per cell. `nothing` when a part is not known.
+function _jax_joined_total(total, joined::_JaxJoinedLength, widths, cells::AbstractString)
+    rows = map(total, joined.rows)
+    any(r -> r === nothing || r == _JAX_FULL_ROWS, rows) && return nothing
+    any(isnothing, widths) && return nothing
+    parts = String[r.total for r in rows]
+    append!(parts, (_py_infix("*", [w, cells]) for w in widths))
+    _JaxFlatRows(_py_infix("+", parts), joined.numbers + sum(r -> r.prefix, rows; init = 0))
+end
+# `vcat` of arrays of which one before the last is padded along its rows (two
+# ragged rows of a plate cell): joined as stored, the padding of each argument
+# would sit between valid entries. Every position of the result reads its entry
+# past the padding of the arguments before it, so the valid entries come first
+# in Julia's order, and the positions after them repeat the last one, as
+# padding does. The code has one step per argument, whatever the rows' lengths.
+const _JAX_VCAT_PADDED = """
+def _rk_vcat_padded(parts, lengths):
+    # Arrays joined along their first axis, each with the number of its valid
+    # entries there (`None`: all of them). The entries after the last valid
+    # one repeat it.
+    stored = jnp.concatenate(parts)
+    size = stored.shape[0]
+    if size == 0:
+        return stored
+    counts = [part.shape[0] if n is None else n for part, n in zip(parts, lengths)]
+    at = jnp.minimum(jnp.arange(size), jnp.maximum(sum(counts) - 1, 0))
+    read, end = at, 0
+    for part, n in zip(parts[:-1], counts):
+        end = end + n
+        read = read + jnp.where(at >= end, part.shape[0] - n, 0)
+    return stored[jnp.minimum(read, size - 1)]
+"""
 function _jax_function_call(ctx::_JaxContext, ::typeof(vcat), args::Vector{_PyVal})
     # An adjoint vector is a row of the result (`[x'; y']`).
     args = _jax_row_matrices(args)
-    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
     padded = findall(a -> !isempty(a.extent), args)
     # The rows of ragged collections are a ragged collection.
     _jax_vcat_of_rows(ctx, args) && return _jax_vcat_rows(ctx, args)
-    # A padded vector last (a scan's steps after its seeds): the result's
-    # length is the entries before it plus its own; padding elsewhere would
-    # sit between valid entries.
-    if !isempty(padded)
-        padded == [length(args)] && _jax_rank(args[end].T) == 1 ||
-            _jax_error("`vcat` with a padded (ragged) value before other values", _jax_where(ctx))
-        if ctx.host === nothing && ctx.mod.layout === :chains
-            _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
-            parts[end] = "_rk_vcat_tail(" * parts[end] * ")"
-        end
+    # A matrix may be padded along its rows, the axis `vcat` joins.
+    rank = isempty(padded) ? 1 : _jax_rank(args[first(padded)].T)
+    all(k -> _jax_padded_axes(args[k]) == 1 && !_jax_packed_matrix(args[k]), padded) &&
+        (rank == 1 || all(a -> _jax_rank(a.T) == rank, args)) ||
+        _jax_error("`vcat` of a value padded (ragged) along another axis than its rows, or of ",
+                   "a padded matrix beside a vector", _jax_where(ctx))
+    compact = any(<(length(args)), padded)
+    compact && any(a -> _jax_columns(a.T), args) &&
+        _jax_error("`vcat` of padded (ragged) rows of records", _jax_where(ctx))
+    if !isempty(padded) && ctx.host === nothing && ctx.mod.layout === :chains
+        _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+        args = [isempty(a.extent) ? a : _PyVal("_rk_vcat_tail(" * a.code * ")", a.T, a.static,
+                                               a.extent, a.limit, a.padded) for a in args]
     end
-    v = _jax_result(vcat, args, "jnp.concatenate([" * join(parts, ", ") * "])")
-    isempty(padded) && return v
-    before = String[_jax_is_array(a.T) ? _py_atom(a.code) * ".shape[0]" : "1" for a in args[1:end-1]]
-    tail = args[end].extent
-    extent = _py_infix("+", [before; tail])
-    if !isempty(before) && all(==("1"), before)
-        _jax_record_prefix!(ctx.scope, extent, length(before), tail)
+    if compact
+        # Each argument is read for its entries and its stored length.
+        args = [isempty(a.extent) ? a : _jax_bind!(ctx, :row, a) for a in args]
     end
-    _PyVal(v.code, v.T, v.static, extent)
+    parts = String[_jax_is_array(a.T) ? a.code : "jnp.atleast_1d(" * a.code * ")" for a in args]
+    joined = "jnp.concatenate([" * join(parts, ", ") * "])"
+    isempty(padded) && return _jax_result(vcat, args, joined)
+    counts = String[!isempty(a.extent) ? a.extent :
+                    _jax_is_array(a.T) ? _py_atom(a.code) * ".shape[0]" : "1" for a in args]
+    # A padded vector last (a scan's steps after its seeds) is already in place.
+    if compact
+        joined = _jax_helper!(ctx, "_rk_vcat_padded", _JAX_VCAT_PADDED) * "((" * join(parts, ", ") *
+            "), (" * join((isempty(a.extent) ? "None" : a.extent for a in args), ", ") * "))"
+    end
+    v = _jax_result(vcat, args, joined)
+    extent = _py_infix("+", counts)
+    length(args) > 1 && _jax_record_joined!(ctx.scope, extent, _JaxJoinedLength(
+        count(a -> !_jax_is_array(a.T), args),
+        [n for (n, a) in zip(counts, args) if isempty(a.extent) && _jax_is_array(a.T)],
+        counts[padded]))
+    _PyVal(v.code, v.T, v.static, extent, "", rank == 1 ? 0 : 1)
 end
 # `vcat` of vectors of vectors: the rows of each argument in turn, Julia's
 # `vcat` of collections (`vcat(vcat.(x), rows)`, single-entry rows beside
@@ -8494,11 +8557,12 @@ end
 function _jax_flat_positions(ctx::_JaxContext, extent::AbstractString)
     exact = get(ctx.scope.flat_positions, extent, nothing)
     exact === nothing || return exact
-    if haskey(ctx.scope.prefixed_extents, extent)
-        prefix, core = ctx.scope.prefixed_extents[extent]
-        rows = _jax_flat_positions(ctx, core)
-        return rows === nothing || rows == _JAX_FULL_ROWS ? nothing :
-               _JaxFlatRows(rows.total, rows.prefix + prefix)
+    if haskey(ctx.scope.joined_lengths, extent)
+        # The number of cells, for an unpadded vector in each, is known where
+        # the plate collects them.
+        joined = ctx.scope.joined_lengths[extent]
+        return isempty(joined.widths) ?
+            _jax_joined_total(row -> _jax_flat_positions(ctx, row), joined, (), "") : nothing
     end
     found = _JaxFlatRows[]
     for (key, flat) in ctx.scope.flat_positions
@@ -10505,12 +10569,13 @@ end
 # field of a retained tuple passed through, `getfield(pair, 2)`): the caller
 # reads its own expression for that length, which keeps the length's prepared
 # flat positions for a later `reduce(vcat, cells)`. `identity` pairs each
-# packed result length with its source length and any scalar prefix. A helper
-# within a cell can return a prefixed row before the enclosing plate is known.
+# packed result length with its source length, by parts for a joined one. A
+# helper within a cell can return a joined row before the enclosing plate is
+# known.
 function _jax_identity_extents(scope, v, result)
-    out = Pair{String,Tuple{Int,String}}[]
+    out = Pair{String,_JaxJoinedLength}[]
     for (e, p) in zip((v.extent, v.field_extents...), (result.extent, result.field_extents...))
-        isempty(e) || isempty(p) || push!(out, p => get(scope.prefixed_extents, e, (0, e)))
+        isempty(e) || isempty(p) || push!(out, p => _jax_joined_length(scope, e))
     end
     out
 end
@@ -10521,6 +10586,9 @@ function _jax_argument_extents!(out, inner::_PyVal, outer::_PyVal)
                       (outer.extent, outer.limit, outer.field_extents...))
         isempty(a) || isempty(b) || (out[a] = b)
     end
+    # An unpadded vector's length is its stored one.
+    isempty(inner.extent) && _jax_is_array(inner.T) && _jax_rank(inner.T) == 1 &&
+        (out[_py_atom(inner.code) * ".shape[0]"] = _py_atom(outer.code) * ".shape[0]")
     if inner.T isa _JaxAggregate && outer.T isa _JaxAggregate
         foreach((x, y) -> _jax_argument_extents!(out, x, y), inner.T.fields, outer.T.fields)
     elseif inner.T isa _JaxCallable && outer.T isa _JaxCallable &&
@@ -10543,18 +10611,20 @@ function _jax_caller_length(lengths, e)
 end
 function _jax_identity_return(ctx, v, identity, lengths, returned)
     sub = Dict{String,String}()
-    for (p, (prefix, e)) in identity
-        caller = _jax_caller_length(lengths, e)
-        if caller === nothing && haskey(ctx.mod.helper_names, (:broadcast_length, e))
-            parts = [_jax_caller_length(lengths, part) for part in ctx.mod.helper_names[(:broadcast_length, e)]]
-            all(!isnothing, parts) && (caller = _jax_broadcast_extent(ctx, parts))
-        end
-        caller === nothing && continue
+    function caller(e)
+        length = _jax_caller_length(lengths, e)
+        length === nothing && haskey(ctx.mod.helper_names, (:broadcast_length, e)) || return length
+        parts = [_jax_caller_length(lengths, part) for part in ctx.mod.helper_names[(:broadcast_length, e)]]
+        all(!isnothing, parts) ? _jax_broadcast_extent(ctx, parts) : nothing
+    end
+    for (p, joined) in identity
+        rows, widths = map(caller, joined.rows), map(caller, joined.widths)
+        any(isnothing, [rows; widths]) && continue
         extent = replace(p, "__rk_function_result__" => returned)
-        if prefix == 0
-            sub[extent] = caller
+        if joined.numbers == 0 && isempty(widths) && length(rows) == 1
+            sub[extent] = only(rows)
         else
-            _jax_record_prefix!(ctx.scope, extent, prefix, caller)
+            _jax_record_joined!(ctx.scope, extent, _JaxJoinedLength(joined.numbers, widths, rows))
         end
     end
     isempty(sub) && return v
@@ -12327,13 +12397,18 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
             ctx.scope.flat_positions[size_key] = _JaxFlatRows(row_layouts[extent] * "[3]", 0)
             return size_key
         end
-        prefix, tail = get(cell_scope.prefixed_extents, extent, (0, extent))
-        parts = get(ctx.mod.helper_names, (:broadcast_length, tail), nothing)
+        if haskey(cell_scope.joined_lengths, extent)
+            total = _jax_joined_cells_total!(ctx, cell_scope.joined_lengths[extent], lengths, outer,
+                                             cell_scope, cell_params, args, axes)
+            total === nothing || (ctx.scope.flat_positions[lengths] = total)
+            return lengths
+        end
+        parts = get(ctx.mod.helper_names, (:broadcast_length, extent), nothing)
         # The prepared rows whose broadcast gives these rows' lengths. A
         # padded row sum's coordinates (`_jax_padded_row_key`) and a ragged
         # row sum's proof (`_jax_ragged_counts_proof`) read them.
-        if ctx.mod.layout in (:padded, :groups) && prefix == 0
-            keys = _jax_row_length_keys(ctx, something(parts, [tail]), cell_scope, cell_params, args, axes;
+        if ctx.mod.layout in (:padded, :groups)
+            keys = _jax_row_length_keys(ctx, something(parts, [extent]), cell_scope, cell_params, args, axes;
                                         layouts = true)
             if keys !== nothing
                 key = parts === nothing ? something(outer(extent), lengths) : lengths
@@ -12342,15 +12417,8 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         end
         if parts !== nothing
             total = _jax_broadcast_total!(ctx, parts, cell_scope, cell_params, args, axes)
-            total === nothing || (ctx.scope.flat_positions[lengths] = _JaxFlatRows(total, prefix))
+            total === nothing || (ctx.scope.flat_positions[lengths] = _JaxFlatRows(total, 0))
             return lengths
-        elseif prefix != 0
-            core = outer(tail)
-            rows = core === nothing ? nothing : _jax_flat_positions(ctx, core)
-            if rows !== nothing && rows != _JAX_FULL_ROWS
-                ctx.scope.flat_positions[lengths] = _JaxFlatRows(rows.total, rows.prefix + prefix)
-                return lengths
-            end
         end
         outer_length = something(outer(extent), lengths)
         # The next plate can trim a computed row when its length came from
@@ -12458,6 +12526,30 @@ end
 function _jax_broadcast_total!(ctx, parts, cell_scope, params, args, axes; kind = :broadcast_total)
     keys = _jax_row_length_keys(ctx, parts, cell_scope, params, args, axes)
     keys === nothing ? nothing : _jax_prepared_bound!(ctx, kind, keys...)
+end
+# The static total of a plate's joined cells (`vcat` of padded rows), whose
+# lengths are `lengths`, from the plate's own operands: a row's from the
+# prepared input it is a row of, or as `prepare_data` counts the rows a prepared
+# index selects or a broadcast of rows gives. `outer` writes a cell's length as
+# the plate's.
+function _jax_joined_cells_total!(ctx, joined::_JaxJoinedLength, lengths, outer, cell_scope, params, args, axes)
+    function total(row)
+        parts = get(ctx.mod.helper_names, (:broadcast_length, row), nothing)
+        if parts !== nothing || haskey(cell_scope.selected_lengths, row)
+            bound = _jax_broadcast_total!(ctx, something(parts, [row]), cell_scope, params, args, axes)
+            bound === nothing || return _JaxFlatRows(bound, 0)
+        end
+        source = outer(row)
+        source === nothing ? nothing : _jax_flat_positions(ctx, source)
+    end
+    # A vector each cell receives whole has one length; one it receives as its
+    # row of equal rows has their width.
+    function width(n)
+        m = match(r"^([A-Za-z_]\w*)\.shape\[0\]$", n)
+        k = m === nothing ? nothing : findfirst(==(m[1]), params)
+        k === nothing || axes[k] != "0" ? outer(n) : _py_atom(args[k]) * ".shape[1]"
+    end
+    _jax_joined_total(total, joined, map(width, joined.widths), _py_atom(lengths) * ".shape[0]")
 end
 # The stored array whose leading axes are a mapped plate argument's: the
 # argument itself, or, for a vector of tuples (a Python tuple of stacked
