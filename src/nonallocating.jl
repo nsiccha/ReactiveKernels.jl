@@ -808,9 +808,11 @@ mutable struct _StepProgram
     # The names of composed values (`_nonalloc_note_composed!`), whose readers
     # the cell-array lowering rewrote to their recipes' sources.
     composed::Set{Symbol}
+    # How many loop bodies the step rule is inside (`_nonalloc_loop!`).
+    loop_depth::Int
 end
 _StepProgram(ops, caches, cache_apply) =
-    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}())
+    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}(), 0)
 
 # --- cache ownership --------------------------------------------------------
 # A cache slot holds its step's first result, and every later call offers that
@@ -837,6 +839,15 @@ _nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,
                              _ConcatenateStep,_FillConstructorStep,
                              _RowReduceStep,_AccumulateStep,_LogSumExpPass,
                              _SweepStep}) = true
+
+# The output array of a plate inside a loop's body, such as the next state a
+# scan's step builds with a plate (`_nonalloc_plate_output!`): the
+# `_plate_similar_output` call the plate lowering emits, with the element type
+# preparation inferred. The extension's method fills nothing: the plate writes
+# every cell of the buffer it is given.
+struct _PlateOutputStep{T} end
+@inline (::_PlateOutputStep{T})(marker, output_axes) where {T} =
+    _plate_similar_output(marker, T, output_axes)
 
 # Whether a step with operation `op`, inferred result type `T` and argument
 # types `argtypes` keeps a cache slot. The extension adds the method for its
@@ -2587,19 +2598,26 @@ function _nonalloc_statement!(prog::_StepProgram, recipes::Vector{Recipe},
                               types::Dict{Symbol,Any}, stmt, value_names::Set{Symbol})
     Meta.isexpr(stmt, :for, 2) &&
         return _nonalloc_loop!(prog, recipes, types, stmt, value_names)
-    _nonalloc_forget_locals!(types, value_names, stmt)
+    previous = _nonalloc_forget_locals!(types, value_names, stmt)
     out = _nonalloc_statement_steps!(prog, recipes, types, stmt, value_names)
     if length(out) == 1 && out[1] === stmt && Meta.isexpr(stmt, :(=), 2)
         lhs, rhs = stmt.args
+        # The value is computed before the assignment, from the names it
+        # assigns as they were: `x = f(x)` reads `x` of its previous type.
+        merge!(types, previous)
         if lhs isa Symbol
-            lhs in value_names ||
-                _nonalloc_type_kept!(types, lhs, _nonalloc_kept_type(prog, recipes, types, rhs))
+            T = lhs in value_names ? Any : _nonalloc_kept_type(prog, recipes, types, rhs)
+            foreach(name -> delete!(types, name), keys(previous))
+            _nonalloc_type_kept!(types, lhs, T)
         elseif Meta.isexpr(lhs, :tuple) && Meta.isexpr(rhs, :tuple, length(lhs.args))
             # Every right-hand value is evaluated before any name is assigned.
             kept = Any[_nonalloc_kept_type(prog, recipes, types, value) for value in rhs.args]
+            foreach(name -> delete!(types, name), keys(previous))
             for (name, T) in zip(lhs.args, kept)
                 name isa Symbol && !(name in value_names) && _nonalloc_type_kept!(types, name, T)
             end
+        else
+            foreach(name -> delete!(types, name), keys(previous))
         end
     end
     out
@@ -2618,7 +2636,7 @@ function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
         slot = _callable_slot(rhs.args[1])
         slot === nothing || (inlined = (slot, rhs.args[2:end]))
     end
-    inlined === nothing && return _nonalloc_expr_type(types, rhs)
+    inlined === nothing && return _nonalloc_expr_type(types, rhs, prog.ops)
     i, args = inlined
     1 <= i <= length(recipes) && length(args) == length(recipes[i].inputs) ||
         return Any
@@ -2626,11 +2644,13 @@ function _nonalloc_kept_type(prog::_StepProgram, recipes::Vector{Recipe},
 end
 
 # Drop the type of every local that `ex` assigns, other than the plan's values.
+# Returns the types dropped.
 function _nonalloc_forget_locals!(types::Dict{Symbol,Any}, value_names::Set{Symbol}, ex)
+    previous = Dict{Symbol,Any}()
     for name in _assigned_names!(Set{Symbol}(), ex, _REBINDING_HEADS)
-        name in value_names || delete!(types, name)
+        name in value_names || haskey(types, name) && (previous[name] = pop!(types, name))
     end
-    types
+    previous
 end
 
 # --- loops ------------------------------------------------------------------
@@ -2682,8 +2702,13 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     ops0, caches0 = copy(prog.ops), copy(prog.caches)
     undo() = (copy!(prog.ops, ops0); copy!(prog.caches, caches0); kept)
     statements = Any[]
-    for st in body.args
-        append!(statements, _nonalloc_statement!(prog, recipes, localtypes, st, value_names))
+    prog.loop_depth += 1
+    try
+        for st in body.args
+            append!(statements, _nonalloc_statement!(prog, recipes, localtypes, st, value_names))
+        end
+    finally
+        prog.loop_depth -= 1
     end
     # The body must leave every carried value the type it entered with.
     for name in carried
@@ -2712,7 +2737,7 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     # Where each step's value reaches.
     origins = Dict{Symbol,Set{Any}}(name => Set{Any}([:carried]) for name in carried)
     escaped = Set{Any}()
-    _nonalloc_loop_origins!(origins, escaped, localtypes, length(prog.ops), new_body)
+    _nonalloc_loop_origins!(origins, escaped, localtypes, prog.ops, new_body)
     carried_steps = Set{Int}()
     recurrent = false
     for name in carried
@@ -2802,6 +2827,13 @@ function _nonalloc_exposed!(exposed::Set{Symbol}, defined::Set{Symbol},
                 _nonalloc_exposed!(exposed, defined, assigned,
                                    Meta.isexpr(a, :(=), 2) ? a.args[2] : a)
             end
+        elseif ex.head === :local
+            # A local declared in the body is a new binding in every
+            # iteration, never the previous iteration's value.
+            for a in ex.args
+                a isa Symbol || Meta.isexpr(a, :(::), 2) ? _lhs_names!(defined, a) :
+                    _nonalloc_exposed!(exposed, defined, assigned, a)
+            end
         elseif ex.head === :if
             _nonalloc_exposed!(exposed, defined, assigned, ex.args[1])
             arms = Set{Symbol}[]
@@ -2824,18 +2856,28 @@ end
 # iteration with. A value of a step is its own buffer; any other value may
 # share the storage of everything its expression reads, unless its type is a
 # bits type. `escaped` collects what a store or an unknown statement may keep.
+# A plate's program (`_PlateProgram`) writes its cells into the output buffer
+# it is passed. It keeps nothing when no operand it is passed can hold a
+# reference (`_nonalloc_holds_no_references`), such as a vector of numbers:
+# a scan's step that builds its next state with a plate, reading the previous
+# state, keeps neither state.
 function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{Any},
-                                 types::Dict{Symbol,Any}, ops_length::Int, ex)
+                                 types::Dict{Symbol,Any}, ops::Vector{Any}, ex)
     ex isa Expr || return origins
+    ops_length = length(ops)
     if ex.head === :block
-        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops_length, st), ex.args)
+        foreach(st -> _nonalloc_loop_origins!(origins, escaped, types, ops, st), ex.args)
     elseif ex.head === :local && length(ex.args) == 1 && Meta.isexpr(ex.args[1], :(=), 2)
-        _nonalloc_loop_origins!(origins, escaped, types, ops_length, ex.args[1])
+        _nonalloc_loop_origins!(origins, escaped, types, ops, ex.args[1])
+    elseif ex.head === :local
+        # A declaration alone reads and keeps nothing.
     elseif ex.head === :(=) && length(ex.args) == 2
         lhs, rhs = ex.args
         # A store anywhere inside the value, as in a block, keeps what it
-        # stores, and so may a mutating call (`push!(v, x)`).
-        _nonalloc_has_store(rhs) && union!(escaped, _nonalloc_reached(origins, ops_length, rhs))
+        # stores, and so may a mutating call (`push!(v, x)`) or a plate's
+        # program that may store a reference.
+        (_nonalloc_has_store(rhs) || _nonalloc_program_retains(types, ops, rhs)) &&
+            union!(escaped, _nonalloc_reached(origins, ops_length, rhs))
         if lhs isa Symbol
             origins[lhs] = _nonalloc_bits_local(types, lhs) ? Set{Any}() :
                 _nonalloc_reached(origins, ops_length, rhs)
@@ -2858,7 +2900,7 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         arms = Dict{Symbol,Set{Any}}[]
         for arm in ex.args[2:end]
             inner = Dict(k => copy(v) for (k, v) in origins)
-            _nonalloc_loop_origins!(inner, escaped, types, ops_length, arm)
+            _nonalloc_loop_origins!(inner, escaped, types, ops, arm)
             push!(arms, inner)
         end
         length(arms) == 1 && push!(arms, origins)
@@ -2866,10 +2908,44 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
             origins[name] = union(get(arms[1], name, Set{Any}([:carried])),
                                   get(arms[2], name, Set{Any}([:carried])))
         end
+    elseif _nonalloc_program_call(ex)
+        _nonalloc_program_retains(types, ops, ex) &&
+            union!(escaped, _nonalloc_reached(origins, ops_length, ex))
     elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck))
         union!(escaped, _nonalloc_reached(origins, ops_length, ex))
     end
     origins
+end
+
+_nonalloc_program_call(ex) =
+    Meta.isexpr(ex, :call) && !isempty(ex.args) && ex.args[1] isa _PlateProgram
+
+# Whether `ex` calls a plate's program that may store a reference into one of
+# its operands: one whose type is not known to hold none. An entry of the
+# operation table, such as the plate's cell kernel, is an operation the
+# program calls and never writes into, as the rule assumes of any call that
+# is not a store (`_nonalloc_has_store`).
+function _nonalloc_program_retains(types::Dict{Symbol,Any}, ops::Vector{Any}, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    _nonalloc_program_call(ex) && return !all(ex.args[2:end]) do operand
+        _callable_slot(operand) !== nothing ||
+            _nonalloc_holds_no_references(_nonalloc_expr_type(types, operand, ops))
+    end
+    any(a -> _nonalloc_program_retains(types, ops, a), ex.args)
+end
+
+# Whether no write into a value of type `T` can make it hold a reference to
+# other storage: a bits value, an array or `Ref` of bits values, or an
+# immutable struct whose fields all qualify. Unknown and abstract types may.
+function _nonalloc_holds_no_references(@nospecialize(T), depth::Int = 0)
+    T isa DataType && isconcretetype(T) && depth <= 8 || return false
+    isbitstype(T) && return true
+    (T <: Array || T <: Base.RefValue) && return isbitstype(eltype(T))
+    @static if isdefined(Core, :GenericMemory)
+        T <: Core.GenericMemory && return isbitstype(eltype(T))
+    end
+    ismutabletype(T) && return false
+    all(F -> _nonalloc_holds_no_references(F, depth + 1), fieldtypes(T))
 end
 
 # The storage the value of `ex` may share: its own buffer for a step's call,
@@ -2971,11 +3047,35 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
         return _nonalloc_cell_broadcast!(prog, types, stmt.args[1], call.args[2])
     _nonalloc_declared_broadcast(call) &&
         return _nonalloc_declared_broadcast!(prog, types, stmt.args[1], call)
+    prog.loop_depth > 0 && _nonalloc_plate_output(call) &&
+        return _nonalloc_plate_output!(prog, types, stmt)
     i = _callable_slot(call.args[1])
     i === nothing && return _nonalloc_composed_reader!(prog, types, stmt)
     1 <= i <= length(recipes) && length(recipes[i].outputs) == 1 || return Any[stmt]
     _nonalloc_step!(prog, recipes[i], i, types, stmt.args[1],
                     call.args[2:end], stmt)
+end
+
+# A plate's output array inside a loop's body, `_plate_similar_output(marker,
+# T, axes)`, becomes a step (`_PlateOutputStep`) whose slot keeps the array
+# when the extension fills one of its type, so the loop rule can give it one
+# buffer, two that alternate, or a fresh array at every iteration, as it does
+# any other step. The element type must be known, as a value of `Type{T}`.
+# Outside a loop the plate's output stays as the plate lowering allocates it:
+# the plate lanes (`_PlateLanes`) cover those that a program can own.
+_nonalloc_plate_output(call::Expr) =
+    call.args[1] == GlobalRef(@__MODULE__, :_plate_similar_output) && length(call.args) == 4
+function _nonalloc_plate_output!(prog::_StepProgram, types::Dict{Symbol,Any}, stmt::Expr)
+    lhs, call = stmt.args
+    _, marker, element_type, output_axes = call.args
+    E = _nonalloc_expr_type(types, element_type, prog.ops)
+    E isa DataType && Base.isType(E) && E.parameters[1] isa Type || return Any[stmt]
+    op = _PlateOutputStep{E.parameters[1]}()
+    argtypes = Any[_nonalloc_expr_type(types, a, prog.ops) for a in (marker, output_axes)]
+    T = _static_type(op, argtypes...)
+    _nonalloc_destination(prog.cache_apply, op, T, argtypes) || return Any[stmt]
+    types[lhs] = T
+    Any[Expr(:(=), lhs, _step_call(_step!(prog, op, _nonalloc_slot(T)), marker, output_axes))]
 end
 
 # The producers of composed values (`_lower_cell_arrays_native`), and the
@@ -3117,23 +3217,41 @@ function _inbounds_read(ex::Expr)
 end
 
 # The static type of a program expression over names of known value types:
-# `Any` when a name, a callee or a call's result is unknown.
-function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex)
+# `Any` when a name, a callee or a call's result is unknown. Given the
+# program's operation table `ops`, a read of its entry (`__callables__[k]`)
+# has that entry's type: a plate passes its cell kernel's entry to
+# `_promote_op`, which types the plate's element type and its output.
+function _nonalloc_expr_type(types::Dict{Symbol,Any}, ex, ops = nothing)
     ex isa Symbol && return get(types, ex, Any)
     ex isa GlobalRef && return isdefined(ex.mod, ex.name) && isconst(ex.mod, ex.name) ?
         _nonalloc_constant_type(getglobal(ex.mod, ex.name)) : Any
     ex isa QuoteNode && return _nonalloc_constant_type(ex.value)
     ex isa Expr || return _nonalloc_constant_type(ex)
     read = _inbounds_read(ex)
-    read === nothing || return _nonalloc_expr_type(types, read)
-    ex.head === :ref && return _static_type(getindex,
-        (_nonalloc_expr_type(types, a) for a in ex.args)...)
+    read === nothing || return _nonalloc_expr_type(types, read, ops)
+    if ex.head === :ref
+        slot = _callable_slot(ex)
+        ops !== nothing && slot !== nothing && 1 <= slot <= length(ops) &&
+            return _nonalloc_table_type(ops[slot])
+        return _static_type(getindex,
+            (_nonalloc_expr_type(types, a, ops) for a in ex.args)...)
+    end
+    ex.head === :tuple && !any(a -> a isa Expr && a.head in (:(=), :..., :parameters), ex.args) &&
+        return _static_type(Core.tuple, (_nonalloc_expr_type(types, a, ops) for a in ex.args)...)
     ex.head === :call && ex.args[1] isa GlobalRef || return Any
     f = ex.args[1]
     isdefined(f.mod, f.name) && isconst(f.mod, f.name) || return Any
-    _static_type(getglobal(f.mod, f.name),
-                 (_nonalloc_expr_type(types, a) for a in ex.args[2:end])...)
+    # A `Val` of a literal, such as the positions a plate's marker skips
+    # (`_authored_plate_marker`), has its value in its type.
+    value = getglobal(f.mod, f.name)
+    value === Val && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
+        isbits(ex.args[2].value) && return Val{ex.args[2].value}
+    _static_type(value, (_nonalloc_expr_type(types, a, ops) for a in ex.args[2:end])...)
 end
+# The type of an operation table entry as the program reads it. A nested
+# plate's entry becomes its plate when the step rule gives it its slot.
+_nonalloc_table_type(op) = _nonalloc_constant_type(op)
+_nonalloc_table_type(::_NonallocNestedPlate) = Any
 
 # The step rule: fused captured sources decompose into destination-passing
 # steps where the grammar allows; isbits results and identity-preserving

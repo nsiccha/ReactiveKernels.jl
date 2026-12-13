@@ -167,6 +167,59 @@ const SHIFT = @kernel scan_shift(w::Vector{Float64}, xs::Vector{Float64},
 end
 end
 
+# A scan whose step builds its next state with a plate that reads the previous
+# one: a register of numbers in which one entry takes a new value and the
+# others are kept. `HISTORY` also reads the scan's `history =` buffer, and its
+# first step runs before the loop. `ROWS` collects each step's plate array,
+# and in `HELD` the plate's cells are arrays, one of them the carry itself.
+module ScanPlateStepsFixture
+using ReactiveKernels
+const REGISTER = @kernel scan_plate_register(x::Vector{Float64}, start::Vector{Float64}) = begin
+    width = length(start)
+    outs::Vector{Float64} = scan(eachindex(x); init = start) do regs, t
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] + x[t]
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, outs)
+end
+const HISTORY = @kernel scan_plate_history(x::Vector{Float64}, start::Vector{Float64},
+                                           seed::Vector{Float64}) = begin
+    width = length(start)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] + x[t] + 0.15 * earlier[t]
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
+end
+const ROWS = @kernel scan_plate_rows(x::Vector{Float64}, start::Vector{Float64}) = begin
+    rows = scan(eachindex(x); init = start) do regs, t
+        next_regs = plate(eachindex(regs)) do j
+            0.5 * regs[j] + x[t]
+        end
+        (next_regs, next_regs)
+    end
+    total::Float64 = sum(sum, rows)
+end
+const HELD = @kernel scan_plate_held(x::Vector{Float64}, start::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(eachindex(x); init = start) do regs, t
+        pair = plate(1:2) do j
+            j == 1 ? regs : 0.5 .* regs
+        end
+        next = 0.5 .* pair[1] .+ pair[2] .+ x[t]
+        (next, sum(next))
+    end
+    total::Float64 = sum(outs)
+end
+end
+
 # Dotted literal powers, which Julia lowers to `literal_pow(^, x, Val(k))`:
 # at the top level, through the stable rewrite of `exp(x)^k`, and in a scan's
 # steps (the carry contracts, so every length stays finite).
@@ -937,6 +990,46 @@ end
         k = prepare_nonallocating(F.SHIFT; have = (:w, :xs, :g0), want = :total)
         for n in (1, 2, 3, 9)
             @test k(w, xsof(n), [1.0, 2.0, 3.0]) == ordinary(w, xsof(n), [1.0, 2.0, 3.0])
+        end
+    end
+
+    @testset "a plate that builds a scan's next state refills two buffers" begin
+        F = ScanPlateStepsFixture
+        start = [0.3, -0.1, 0.7, 0.2]
+        xsof(n) = [sin(0.7t) for t in 1:n]
+        k = prepare_nonallocating(F.REGISTER; have = (:x, :start), want = :total)
+        ordinary = prepare(F.REGISTER; have = (:x, :start), want = :total)
+        for n in (0, 1, 2, 3, 40)
+            @test k(xsof(n), start) == ordinary(xsof(n), start)
+        end
+        short = kernel_allocations(k, xsof(8), start)
+        long = kernel_allocations(k, xsof(400), start)
+        println("NONALLOCATING_ALLOC_BYTES\tscan_plate_register\t", short, "\t", long)
+        @test short == long == 0
+        # The step that runs before the loop allocates its plate's array once
+        # per call. Every later step writes one of two buffers.
+        k = prepare_nonallocating(F.HISTORY; have = (:x, :start, :seed), want = :total)
+        ordinary = prepare(F.HISTORY; have = (:x, :start, :seed), want = :total)
+        for n in (0, 1, 2, 3, 40)
+            @test k(xsof(n), start, [0.1]) == ordinary(xsof(n), start, [0.1])
+        end
+        short = kernel_allocations(k, xsof(8), start, [0.1])
+        long = kernel_allocations(k, xsof(400), start, [0.1])
+        println("NONALLOCATING_ALLOC_BYTES\tscan_plate_history\t", short, "\t", long)
+        @test short == long
+        # A plate array the scan collects is its own at every step.
+        k = prepare_nonallocating(F.ROWS; have = (:x, :start), want = :rows)
+        ordinary = prepare(F.ROWS; have = (:x, :start), want = :rows)
+        for n in (1, 2, 5)
+            rows = k(xsof(n), start)
+            @test rows == ordinary(xsof(n), start)
+            @test allunique(map(objectid, rows))
+        end
+        # A plate whose cells can hold the carry allocates at every step.
+        k = prepare_nonallocating(F.HELD; have = (:x, :start), want = :total)
+        ordinary = prepare(F.HELD; have = (:x, :start), want = :total)
+        for n in (1, 2, 3, 9)
+            @test k(xsof(n), start) == ordinary(xsof(n), start)
         end
     end
 

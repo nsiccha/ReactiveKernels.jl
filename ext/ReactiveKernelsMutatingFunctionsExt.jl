@@ -542,6 +542,17 @@ end
     copyto!(cache, A)
 end
 
+# A plate's output array inside a loop (`ReactiveKernels._PlateOutputStep`):
+# `similar` gives no contents and the plate writes every cell, so a buffer of
+# the same size stands in for a fresh one. The loop rule offers a buffer only
+# when no value still in use lives in it.
+@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._PlateOutputStep{T}, marker,
+        output_axes::NTuple{N,Base.OneTo{Int}}) where {T,N}
+    size(cache) == map(length, output_axes) || return op(marker, output_axes)
+    cache
+end
+
 # The fresh `zeros`/`ones` array of a fill-and-store update
 # (`ReactiveKernels._FillForUpdate`): refilled in place when the dimensions
 # match and no operand the stores read aliases it.
