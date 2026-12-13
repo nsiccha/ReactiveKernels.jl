@@ -8633,15 +8633,87 @@ end
 # `hcat` of scalars, vectors (columns) and matrices; an adjoint vector is its
 # matrix of one row.
 function _jax_function_call(ctx::_JaxContext, ::typeof(hcat), args::Vector{_PyVal})
+    any(a -> !isempty(a.extent), args) && return _jax_padded_hcat(ctx, args)
     args = _jax_row_matrices(args)
-    columns = map(args) do a
-        r = _jax_rank(a.T)
-        r == 0 ? "jnp.reshape(" * a.code * ", (1, 1))" :
-        r == 1 ? _py_atom(a.code) * "[:, None]" :
-        r == 2 ? a.code : _jax_error("`hcat` of a rank-", r, " array", _jax_where(ctx))
+    _PyVal(_jax_hcat_code(ctx, args), Matrix{_jax_hcat_eltype(args)})
+end
+_jax_hcat_eltype(args) = promote_type((_jax_eltype(a.T) for a in args)...)
+# Each argument as the block of columns it adds, the blocks side by side.
+_jax_hcat_block(ctx::_JaxContext, a::_PyVal) = let r = _jax_rank(a.T)
+    r == 0 ? "jnp.reshape(" * a.code * ", (1, 1))" :
+    r == 1 ? _py_atom(a.code) * "[:, None]" :
+    r == 2 ? a.code : _jax_error("`hcat` of a rank-", r, " array", _jax_where(ctx))
+end
+_jax_hcat_code(ctx::_JaxContext, args, blocks = [_jax_hcat_block(ctx, a) for a in args]) =
+    "jnp.concatenate([" * join(blocks, ", ") * "], axis=1)"
+# Arguments padded along their rows (a plate cell's ragged rows, a product
+# with such a matrix) each have a row count. Julia's `hcat` requires every
+# argument to have the same number of rows and gives the result that many, so
+# the result keeps the first padded argument's count as its extent, and a
+# runtime check compares every other argument's rows with it (snag
+# plate-hcat-drops-c3addaf7). Every other block is cut, or padded by
+# repeating its last row, to that argument's stored rows, which hold every
+# valid row. Padding along the columns would sit between valid columns,
+# except in the last argument (`[a x']`, as `vcat` takes a padded vector
+# last), whose valid columns follow the others'.
+const _JAX_HCAT_ROWS = """
+def _rk_hcat_rows(x, rows):
+    # A block of columns stored with `rows` rows, keeping its valid rows: its
+    # stored rows cut, or padded by repeating its last row.
+    if x.shape[0] >= rows:
+        return x[:rows]
+    if x.shape[0] == 0:
+        return jnp.zeros((rows,) + x.shape[1:], dtype=x.dtype)
+    return jnp.concatenate([x, jnp.repeat(x[-1:], rows - x.shape[0], axis=0)])
+"""
+function _jax_padded_hcat(ctx::_JaxContext, args::Vector{_PyVal})
+    # A `plate_layout = :chains` module can hold a padded vector as a packed
+    # row; concatenation reads it into array storage, as `vcat` does.
+    if ctx.host === nothing && ctx.mod.layout === :chains &&
+       any(a -> !isempty(a.extent) && _jax_vector_like(a.T), args)
+        _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+        args = [isempty(a.extent) || !_jax_vector_like(a.T) ? a :
+                _PyVal("_rk_vcat_tail(" * a.code * ")", a.T, a.static, a.extent, a.limit, a.padded)
+                for a in args]
     end
-    E = promote_type((_jax_eltype(a.T) for a in args)...)
-    _PyVal("jnp.concatenate([" * join(columns, ", ") * "], axis=1)", Matrix{E})
+    args = _jax_row_matrices(args)
+    E = _jax_hcat_eltype(args)
+    axes = map(args) do a
+        isempty(a.extent) && return 0
+        _jax_packed_matrix(a) && _jax_error("`hcat` of a matrix whose two sizes both vary ",
+                                            "by cell (a packed padded matrix)", _jax_where(ctx))
+        m = _jax_padded_axes(a)
+        m == 0 && _jax_error("`hcat` of a padded (ragged) value whose padded axes are not ",
+                             "known", _jax_where(ctx))
+        m
+    end
+    rows = findall(m -> !iszero(m & 1), axes)
+    if any(m -> !iszero(m & 2), axes)
+        findall(m -> !iszero(m & 2), axes) == [length(args)] && axes[end] == 2 && isempty(rows) ||
+            _jax_error("`hcat` with a value padded along its columns before other values, ",
+                       "or beside values padded along their rows", _jax_where(ctx))
+        before = String[_jax_rank(a.T) == 2 ? _py_atom(a.code) * ".shape[1]" : "1"
+                        for a in args[1:end-1]]
+        return _PyVal(_jax_hcat_code(ctx, args), Matrix{E}, false,
+                      _py_infix("+", [before; args[end].extent]), "", 2)
+    end
+    p = first(rows)
+    count = _PyVal(args[p].extent, Int)
+    for (k, a) in enumerate(args)
+        k == p && continue
+        n = !iszero(axes[k] & 1) ? _PyVal(a.extent, Int) :
+            _jax_rank(a.T) == 0 ? _jax_literal(1) :
+            _PyVal(_py_atom(a.code) * ".shape[0]", Int, true)
+        n.code == count.code && continue
+        _jax_call(ctx, _runtime_check, [_jax_call(ctx, ==, [count, n]),
+            _PyVal(repr("hcat: the arguments differ in their number of rows"), DimensionMismatch)])
+    end
+    stored = _jax_bind!(ctx, :hcat_rows, _PyVal(_jax_hcat_block(ctx, args[p]), Matrix{E}))
+    helper = _jax_helper!(ctx, "_rk_hcat_rows", _JAX_HCAT_ROWS)
+    blocks = String[k == p ? stored.code :
+                    helper * "(" * _jax_hcat_block(ctx, a) * ", " * stored.code * ".shape[0])"
+                    for (k, a) in enumerate(args)]
+    _PyVal(_jax_hcat_code(ctx, args, blocks), Matrix{E}, false, args[p].extent, "", 1)
 end
 
 # Index with already translated index values (an integer, an integer array
