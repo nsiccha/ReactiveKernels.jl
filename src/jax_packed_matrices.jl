@@ -3,7 +3,12 @@
 # rectangle of the maximum sizes would take n² entries for (1,n), (n,1).
 # The layout has no local names: helpers pass the extent like any other
 # length, and vmap stacks it into a table with one pair per matrix.
-struct _JaxPackedMatrix end
+# `stacked` is the axis along which a plate cell stacked a group's vectors
+# (`_jax_stacked_vectors`), 0 for other packed matrices.
+struct _JaxPackedMatrix
+    stacked::Int
+end
+_JaxPackedMatrix() = _JaxPackedMatrix(0)
 _jax_packed_matrix(v::_PyVal) = v.origin isa _JaxPackedMatrix
 _jax_packed_vector(x::_PyVal) = _PyVal(x.code, Vector{eltype(x.T)}, false,
     "(" * _py_atom(x.extent) * "[0] * " * _py_atom(x.extent) * "[1])")
@@ -89,6 +94,49 @@ function _jax_pack_matrix(ctx, x::_PyVal, rows, cols)
     _PyVal(block, x.T, false, shape, "", 3, _JaxPackedMatrix())
 end
 
+# A matrix stacked in a plate cell is packed because its vectors can be
+# shorter than those of another cell, whose storage it shares. Its block
+# keeps that storage's entries, so the storage is `limit` (its static row
+# bound) rows by the block length divided by it. An operation without a
+# packed lowering reads that storage instead, as before 0.2.2: the group's
+# axis padded to its count and every vector filling the stored width.
+_jax_stacked_packed(v::_PyVal) = _jax_packed_matrix(v) && v.origin.stacked != 0 &&
+    !isempty(v.limit)
+
+const _JAX_STACKED_STORAGE = """
+def _rk_stacked_storage(block, shape, rows):
+    cols = block.shape[0] // max(rows, 1)
+    if not block.shape[0]:
+        return jnp.zeros((rows, cols), dtype=block.dtype)
+    i = jnp.arange(rows)[:, None]
+    j = jnp.arange(cols)[None, :]
+    valid = (i < shape[0]) & (j < shape[1])
+    return jnp.where(valid, block[jnp.where(valid, i + shape[0] * j, 0)], 0)
+"""
+
+function _jax_stacked_storage(ctx, x::_PyVal, what)
+    _jax_stacked_packed(x) || return x
+    helper = _jax_helper!(ctx, "_rk_stacked_storage", _JAX_STACKED_STORAGE)
+    matrix = _jax_bind!(ctx, :storage, _PyVal(helper * "(" * join((x.code, x.extent, x.limit), ", ") *
+                                              ")", x.T))
+    axis = x.origin.stacked
+    rows, cols = _jax_length_pair(x.extent)
+    count, width = axis == 1 ? (rows, cols) : (cols, rows)
+    stored = _py_atom(matrix.code) * ".shape[" * string(2 - axis) * "]"
+    full = "(" * count * " == 0) | (" * width * " == " * stored * ")"
+    _jax_masked_check(ctx, _PyVal(full, Bool),
+                      repr("stack: the vectors are shorter than those of another plate cell, and " *
+                           what * " needs each to fill the padded width, the longest length"))
+    _PyVal(matrix.code, x.T, false, count, "", axis)
+end
+
+# Every argument with a packed matrix read as its storage, or nothing when a
+# packed matrix has none.
+function _jax_stacked_storage_args(ctx, args, what)
+    all(a -> !_jax_packed_matrix(a) || _jax_stacked_packed(a), args) || return nothing
+    _PyVal[_jax_stacked_storage(ctx, a, what) for a in args]
+end
+
 # A full reduction visits precisely the vector's valid prefix. Route it
 # through the row lowering, including its non-empty guard for mapped calls.
 # Matrix-specific library operations cannot read the flat array directly.
@@ -106,8 +154,11 @@ function _jax_packed_call(ctx, f, args, kw)
         return _PyVal(code, result.T, false, _py_atom(a.extent) * "[0]")
     end
     if f in (sum, prod, maximum, minimum, all, any, LogExpFunctions.logsumexp)
-        any(p -> first(p) === :dims, kw) &&
+        if any(p -> first(p) === :dims, kw)
+            storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with `dims`")
+            storage === nothing || return _jax_call(ctx, f, storage, kw)
             _jax_error("a dimension reduction on a packed matrix", _jax_where(ctx))
+        end
         return _jax_call(ctx, f, [_jax_packed_matrix(a) ? _jax_packed_vector(a) : a
                                   for a in args], kw)
     end
@@ -123,6 +174,8 @@ function _jax_packed_call(ctx, f, args, kw)
        !(f in (size, length, vec, reshape, getindex, view, Base.maybeview, tuple,
                getfield, getproperty, identity, eltype, typeof, isa, typeassert,
                Base.broadcasted, Base.materialize))
+        storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "`")
+        storage === nothing || return _jax_call(ctx, f, storage, kw)
         _jax_error("`", f, "` on a packed matrix", _jax_where(ctx))
     end
     nothing
@@ -145,6 +198,11 @@ def _rk_packed_matvec(block, shape, row_bound, vector):
 # Whole-array elementwise operations on equally shaped blocks are vector
 # operations. Check both axes first: equal element counts are insufficient.
 function _jax_packed_elementwise(ctx, f, args; broadcast)
+    if any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
+        storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with an unpacked array")
+        storage === nothing ||
+            return broadcast ? _jax_broadcast(ctx, f, storage) : _jax_call(ctx, f, storage)
+    end
     x = first(filter(_jax_packed_matrix, args))
     inputs = map(args) do a
         _jax_is_array(a.T) || return a
@@ -158,7 +216,14 @@ function _jax_packed_elementwise(ctx, f, args; broadcast)
         _jax_packed_vector(a)
     end
     result = broadcast ? _jax_broadcast(ctx, f, inputs) : _jax_call(ctx, f, inputs)
-    _PyVal(result.code, Matrix{eltype(result.T)}, false, x.extent, "", 3, x.origin)
+    _jax_packed_result(result.code, Matrix{eltype(result.T)}, x, args)
+end
+# The result of an operation on equally shaped blocks has their shape, and
+# the row bound and storage of operands that share them.
+function _jax_packed_result(code, T, x, args)
+    packed = filter(_jax_packed_matrix, args)
+    same = all(a -> a.limit == x.limit && a.origin == x.origin, packed)
+    _PyVal(code, T, false, x.extent, same ? x.limit : "", 3, same ? x.origin : _JaxPackedMatrix())
 end
 
 # A column is contiguous in the block. Its storage is bounded by the block
@@ -177,6 +242,12 @@ def _rk_packed_column(block, rows, column, valid):
 
 function _jax_packed_index(ctx, x, indices; target = false)
     target && _jax_error("writing a packed matrix", _jax_where(ctx))
+    function storage_index(message)
+        _jax_stacked_packed(x) || _jax_error(message, _jax_where(ctx))
+        storage = _jax_stacked_storage(ctx, x, "indexing it this way")
+        indices isa Vector{_PyVal} ? _jax_index_values(ctx, storage, indices) :
+                                     _jax_index(ctx, storage, indices)
+    end
     block = _jax_bind!(ctx, :block, _jax_packed_vector(x))
     function entry(at, valid)
         _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside packed matrix"))
@@ -196,18 +267,19 @@ function _jax_packed_index(ctx, x, indices; target = false)
         end
         return _jax_index(ctx, block, [i])
     end
-    length(indices) == 2 || _jax_error("slicing a packed matrix", _jax_where(ctx))
+    length(indices) == 2 && !any(k -> !_jax_written_colon(indices[k]) &&
+                                        _jax_written_slice(indices[k]), 1:2) ||
+        return storage_index("slicing a packed matrix")
     i, j = map(1:2) do k
         index = indices[k]
         _jax_written_colon(index) && return _jax_value(ctx, Colon(), :index)
-        _jax_written_slice(index) && _jax_error("slicing a packed matrix", _jax_where(ctx))
         _jax_bind!(ctx, :index, _jax_bound_expr(ctx, x, k, index))
     end
     integer(a) = a.T isa Type && a.T <: Integer && a.T !== Bool
     # `M[rows, j]` for an integer vector `rows` reads column `j` at them.
     gather = _jax_is_array(i.T) && ndims(i.T) == 1 && eltype(i.T) <: Integer && !_jax_logical(i.T)
     integer(j) && (integer(i) || _jax_is_colon(i) || gather) ||
-        _jax_error("non-integer index into a packed matrix", _jax_where(ctx))
+        return storage_index("non-integer index into a packed matrix")
     rows, cols = _jax_length_pair(x.extent)
     valid = "(1 <= " * j.code * ") & (" * j.code * " <= " * cols * ")"
     if _jax_is_colon(i) || gather

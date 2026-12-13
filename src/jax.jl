@@ -538,7 +538,7 @@ function _jax_elementwise_result(f, args::Vector{_PyVal}, code::AbstractString)
         x = args[packed]
         all(a -> !_jax_is_array(a.T) || _jax_packed_matrix(a) && a.extent == x.extent, args) ||
             _jax_error("an elementwise result without a common packed shape")
-        return _PyVal(v.code, v.T, v.static, x.extent, v.limit, x.padded, x.origin)
+        return _jax_packed_result(v.code, v.T, x, args)
     end
     _PyVal(v.code, v.T, v.static, v.extent, v.limit, _jax_padded_union(args))
 end
@@ -1709,7 +1709,10 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(Base.vect), values::Vecto
         # with its values, rather than substitute batched inputs into it.
         sizes = _jax_fresh(ctx, :literal_lengths)
         _jax_emit!(ctx, sizes * " = (" * string(length(values)) * ", " * lengths * ")")
-        return _jax_group_value(v.code, v.T, _jax_length_pair(sizes)...)
+        count, row_lengths = _jax_length_pair(sizes)
+        # Unpadded vectors fill the rows they are stacked into.
+        all(a -> isempty(a.extent), values) && (ctx.scope.flat_positions[row_lengths] = _JAX_FULL_ROWS)
+        return _jax_group_value(v.code, v.T, count, row_lengths)
     end
     all(v -> _jax_is_scalar(v.T), values) ? _jax_row_shape(v, (length(values),)) : v
 end
@@ -5923,39 +5926,73 @@ function _jax_call_keywords(ctx::_JaxContext, ::typeof(stack), args::Vector{_PyV
     ctx.host === nothing ||
         return _PyVal("np.stack(" * x.code * ", axis=" * (dims == "1" ? "0" : "1") * ")",
                       Matrix{eltype(eltype(T))}, x.static)
-    rows = _jax_uniform_rows(ctx, x, "stack: the vectors differ in length",
-                             "stack: stacking an empty collection is not allowed")
-    _jax_stacked_vectors(rows, dims == "1")
+    rows, width = _jax_uniform_rows(ctx, x, "stack: the vectors differ in length",
+                                    "stack: stacking an empty collection is not allowed")
+    _jax_stacked_vectors(ctx, rows, dims == "1", width)
 end
 
-# The group's count is the logical size of the new axis.
-function _jax_stacked_vectors(rows::_PyVal, as_rows::Bool)
+# The group's count is the logical size of the new axis. A common vector
+# length `width` shorter than the stored rows is the other axis: the matrix
+# keeps both sizes in the packed layout (`_jax_pack_matrix`), whose storage
+# the stored rows already bound. Their count is the static bound on the
+# rows of a matrix-vector product.
+function _jax_stacked_vectors(ctx::_JaxContext, rows::_PyVal, as_rows::Bool, width = nothing)
     count = _jax_entry_axis_extent(rows)
     code = as_rows ? rows.code : "jnp.transpose(" * rows.code * ")"
+    E = eltype(eltype(rows.T))
+    if width !== nothing
+        n = isempty(count) ? _py_atom(rows.code) * ".shape[0]" : count
+        packed = _jax_pack_matrix(ctx, _PyVal(code, Matrix{E}), (as_rows ? (n, width) : (width, n))...)
+        bound = _py_atom(rows.code) * ".shape[" * (as_rows ? "0" : "1") * "]"
+        return _PyVal(packed.code, Matrix{E}, false, packed.extent, bound, 3,
+                      _JaxPackedMatrix(as_rows ? 1 : 2))
+    end
     axis = as_rows ? 1 : 2
-    _PyVal(code, Matrix{eltype(eltype(rows.T))}, false, count, "", isempty(count) ? 0 : axis)
+    _PyVal(code, Matrix{E}, false, count, "", isempty(count) ? 0 : axis)
 end
 
 # A vector of arrays of one size, stored one array per row along the leading
-# axis. Only active rows must fill the stored width. The row length can be
-# one scalar shared by an entire plate or a vector with one length per row.
-function _jax_uniform_rows(ctx::_JaxContext, x::_PyVal, message, empty_message)
+# axis. Only active rows count. The row length can be one scalar shared by an
+# entire plate or a vector with one length per row. Returns the rows and,
+# for vectors, their common length when it can be shorter than the stored
+# width: inside a plate cell, or for a group of a nested input, the stored
+# width is the longest vector of every cell or group, not of these rows.
+# Elsewhere, and for matrices, every row must fill the stored width.
+function _jax_uniform_rows(ctx::_JaxContext, x::_PyVal, message, empty_message;
+                           vectors::Bool = true)
     rows = _jax_bind!(ctx, :rows, x)
     # Both stack and reduce(hcat, ...) require a nonempty collection.
     # A group's backing array can have rows even when the group has none.
     n = _jax_function_call(ctx, length, [rows])
     _jax_call(ctx, _runtime_check, [_jax_call(ctx, >, [n, _jax_literal(0)]),
         _PyVal(repr(empty_message), ArgumentError)])
-    _jax_entry_lengths(rows) || return rows
-    full = _py_atom(_jax_row_lengths(rows)) * " == " * rows.code * ".shape[1]"
-    if _jax_group_rows(rows)
-        full = "jnp.logical_or(jnp.arange(" * rows.code * ".shape[0]) >= " * n.code * ", " * full * ")"
+    _jax_entry_lengths(rows) || return rows, nothing
+    lengths = _jax_row_lengths(rows)
+    # Rows that fill their storage in every cell already share its width.
+    _jax_flat_positions(ctx, lengths) == _JAX_FULL_ROWS && return rows, nothing
+    shared = _jax_group_rows(rows) || any(pr -> last(pr).op isa _AuthoredPlateOp, ctx.mod.path)
+    if !(vectors && shared)
+        full = _py_atom(lengths) * " == " * rows.code * ".shape[1]"
+        if _jax_group_rows(rows)
+            full = "jnp.logical_or(jnp.arange(" * rows.code * ".shape[0]) >= " * n.code * ", " * full * ")"
+        end
+        _jax_call(ctx, _runtime_check,
+                  [_PyVal("jnp.all(" * full * ")", Bool),
+                   _PyVal(repr(message * " (each must fill the padded width, the longest length)"),
+                          DimensionMismatch)])
+        return rows, nothing
     end
+    stored = _py_atom(rows.code) * ".shape[0]"
+    each = _jax_bind!(ctx, :row_lengths,
+                      _PyVal("jnp.broadcast_to(" * lengths * ", (" * stored * ",))", Vector{Int}))
+    active = _jax_bind!(ctx, :active_rows, _PyVal("jnp.arange(" * stored * ") < " * n.code, Vector{Bool}))
+    width = _jax_bind!(ctx, :width, _PyVal("jnp.max(jnp.where(" * active.code * ", " * each.code *
+                                           ", 0), initial=0)", Int))
     _jax_call(ctx, _runtime_check,
-              [_PyVal("jnp.all(" * full * ")", Bool),
-               _PyVal(repr(message * " (each must fill the padded width, the longest length)"),
-                      DimensionMismatch)])
-    rows
+              [_PyVal("jnp.all(jnp.logical_or(jnp.logical_not(" * active.code * "), " * each.code *
+                      " == " * width.code * "))", Bool),
+               _PyVal(repr(message), DimensionMismatch)])
+    rows, width.code
 end
 # `reduce(hcat, columns)`: the columns side by side, as Julia's
 # `reduce(hcat, ::AbstractVector{<:AbstractVecOrMat})` builds them; a vector of
@@ -5972,9 +6009,10 @@ function _jax_reduce_hcat(ctx::_JaxContext, x::_PyVal)
     E = eltype(C)
     ctx.host === nothing ||
         return _PyVal("np.column_stack([np.asarray(c) for c in " * x.code * "])", Matrix{E}, true)
-    v = _jax_uniform_rows(ctx, x, "reduce(hcat, columns): the columns differ in length",
-                          "reduce(hcat, columns): reducing over an empty collection is not allowed")
-    C <: AbstractVector && return _jax_stacked_vectors(v, false)
+    v, width = _jax_uniform_rows(ctx, x, "reduce(hcat, columns): the columns differ in length",
+                                 "reduce(hcat, columns): reducing over an empty collection is not allowed";
+                                 vectors = C <: AbstractVector)
+    C <: AbstractVector && return _jax_stacked_vectors(ctx, v, false, width)
     count = _jax_entry_axis_extent(v)
     width = isempty(count) ? "" : _py_atom(count) * " * " * v.code * ".shape[2]"
     _PyVal("jnp.reshape(jnp.transpose(" * v.code * ", (1, 0, 2)), (" * v.code * ".shape[1], " *
@@ -11779,6 +11817,7 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
                              origins = fill(nothing, length(p.have)),
                              fields = fill(0, length(p.have)),
                              group_rows = fill(false, length(p.have)),
+                             limits = fill(false, length(p.have)),
                              closed = nothing,
                              active_cells::Bool = false, guarded_axes = nothing,
                              row_widths::Bool = false, event_inputs = nothing,
@@ -11807,7 +11846,9 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
             end
         end
         levels = group_rows[i] ? _jax_length_pair(extent) : ()
-        inner.values[canon_id(p.graph, v.id)] = _PyVal(param, types[i], statics[i], extent, "",
+        limit = limits[i] ? _jax_identifier(inner.used, Symbol(hint, :_bound)) : ""
+        limits[i] && push!(names, limit)
+        inner.values[canon_id(p.graph, v.id)] = _PyVal(param, types[i], statics[i], extent, limit,
                                                        fields[i], origins[i], levels)
         shadows === nothing || _jax_register_cell_shadows!(ctx, inner, param, extent, shadows[i])
         links[i] === nothing || (inner.links[canon_id(p.graph, v.id)] = links[i])
@@ -11842,13 +11883,15 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
         active_cells && push!(inner.scalar_parameters, Symbol(active))
     end
     ctx.scope = inner
+    # A matrix stacked in the cell leaves it in its storage layout
+    # (`_jax_stacked_storage`), as every cell's matrix did before 0.2.2.
+    function cell_wants()
+        _jax_plan!(ctx, p)
+        [_jax_stacked_storage(ctx, _jax_lookup(ctx, p.graph, v), "returning it from the cell")
+         for v in p.want]
+    end
     wants = try
-        if active_cells
-            _jax_with_guard(() -> _jax_plan!(ctx, p), inner, active)
-        else
-            _jax_plan!(ctx, p)
-        end
-        [_jax_lookup(ctx, p.graph, v) for v in p.want]
+        active_cells ? _jax_with_guard(cell_wants, inner, active) : cell_wants()
     finally
         ctx.scope = outer
         ctx.recipe = recipe
@@ -12057,6 +12100,9 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     guard_each_cell = masked && (any(v -> v.origin isa _JaxDenseRows, inputs[padded]) ||
                                  any(v -> _jax_group_rows(v) || _jax_nested_rows(v.T), inputs))
     closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
+    # A shared stacked matrix keeps its static row bound, which `vmap` passes
+    # to the cell unchanged (`_jax_stacked_storage`).
+    cell_limits = Bool[!mapped[i] && _jax_stacked_packed(v) for (i, v) in enumerate(inputs)]
     effects_before = _JAX_EFFECTS[]
     cell, wants, with_length, cell_params, cell_scope = _jax_plan_function!(ctx, _jax_body_hint(ctx, recipe, :cell), body, cell_types;
                                                                 extents = cell_extents,
@@ -12068,6 +12114,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                                                                               _jax_group_rows(v)
                                                                               for (i, v) in enumerate(inputs)],
                                                                 closed,
+                                                                limits = cell_limits,
                                                                 active_cells = masked,
                                                                 guarded_axes = guard_each_cell && ctx.mod.layout !== :chains ? mapped : nothing,
                                                                 prefix = prefix_guards === nothing ? nothing :
@@ -12111,6 +12158,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                 end
             end
         end
+        cell_limits[i] && (push!(axes, "None"); push!(args, v.limit))
     end
     # The widths of the cell's row reads: none for the plate as one batch.
     rows = [_jax_layout_row(ctx, read, cell_params, args, axes) for read in cell_scope.row_widths]
@@ -14632,6 +14680,7 @@ end
 # A returned named tuple is a `dict` keyed by its field names.
 function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
     v.T === Union{} && return v # an unconditional diagnostic has no returned fields
+    arrays && (v = _jax_stacked_storage(ctx, v, "returning it as an output"))
     arrays && (_jax_packed_matrix(v) || v.origin isa _JaxMatrixCells && v.origin.packed) &&
         _jax_error("a packed matrix as a public JAX output", _jax_where(ctx))
     # Keep the one-axis representation inside the program, but export

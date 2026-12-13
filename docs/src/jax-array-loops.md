@@ -27,9 +27,25 @@ copy loop alone does not establish a speedup for an entire sampler.
 
 For a group of vectors, `stack(rows; dims = 1)` puts each vector in a
 row. `stack(rows; dims = 2)` and `reduce(hcat, rows)` put each vector in a
-column. Groups can contain different numbers of vectors. Every vector in
-the group must fill the stored width. The check skips padding beyond the
-group's last vector.
+column. Groups can contain different numbers of vectors. As in Julia, the
+vectors of one group must have one length, and vectors of different lengths
+raise the stack's `DimensionMismatch` message. The check skips padding
+beyond the group's last vector.
+
+Since 0.2.2 that length can differ between the cells of a plate, such as
+`k = 3` basis functions for one record and `k = 4` for the next. The
+storage of every cell is as wide as the longest vector, so the matrix
+keeps both of its sizes alongside its entries in column-major order, the
+[packed matrix](jax.md) representation. `size`, sums, entries, columns,
+broadcasts with a scalar or an equally shaped matrix, and a product with
+a vector read only the cell's own entries. Other operations, such as
+`sum(M; dims = 2)`, `M[:, idx]`, `transpose(M)`, a conditional between two
+such matrices or returning the matrix from the cell, read the stored
+layout. As before 0.2.2, every cell's vectors must then fill the stored
+width. Otherwise the module raises `stack: the vectors are shorter than
+those of another plate cell`. Vectors that fill their storage in every
+cell, such as rows of one fixed length, give an ordinary matrix. Outside a
+plate cell, every vector must fill the stored width.
 
 Julia requires a nonempty collection for these operations. A cell can use
 `matrix = isempty(rows) ? zeros(0, length(w)) : stack(rows; dims = 1)`
