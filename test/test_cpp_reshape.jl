@@ -145,6 +145,16 @@ end
     end
     vec(permutedims(reshape(w, 2, n)))
 end
+# `w` is read here for the last time, and `M` still holds its storage.
+@form SHARED alias_last_read begin
+    w = x .* 2.0
+    M = reshape(w, 2, n)
+    v = copy(w)
+    for i in 1:2n
+        v[i] = -1.0
+    end
+    vec(permutedims(M)) .+ v
+end
 # The array a conditional picks is an existing one, not a temporary.
 @form SHARED alias_conditional begin
     w = copy(x)
