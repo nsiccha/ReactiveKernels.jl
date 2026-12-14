@@ -218,6 +218,14 @@ same values in machine code within 1% of the size:
   pool. The supported targets give object and function pointers the same
   representation; a compile-time size check prevents an out-of-bounds copy
   on an ABI where their sizes differ. No cleanup call is removed.
+- The address of a function used as a value converts to `void*` through
+  `uintptr_t`: `((void*)(uintptr_t)&f)`. ISO C defines no conversion between
+  a function pointer and an object pointer, but one between either and an
+  integer. This covers a stored address, such as the pool's destructor that
+  an Enzyme gradient with its own pool
+  (`--enzyme-option=-enzyme-pool-allocations=caller`) keeps in its workspace,
+  and an argument, an entry of a constant table, an alias, a `select` and a
+  comparison.
 - A boolean `and` or `or` casts its operands to `int`, and a branch on a
   comparison does not double its parentheses.
 - A function that `llvm.used` or `llvm.compiler.used` keeps, as RK keeps

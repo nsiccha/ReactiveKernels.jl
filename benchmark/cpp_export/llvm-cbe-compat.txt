@@ -24,19 +24,20 @@ cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
 cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll,
 cbe_warnings.ll, cbe_signed_vectors.ll, cbe_fp_constants.ll,
-cbe_phi_coalescing.ll, cbe_print_order.ll and cbe_vector_gep.ll; it never
-rewrites emitted C.
+cbe_phi_coalescing.ll, cbe_print_order.ll, cbe_vector_gep.ll and
+cbe_indirect_calls.ll; it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
 intrinsics, the structs passed through pointers, the whole-vector selects,
 the thread-local and linkonce variables, the 128-bit integers (also with
 __LP64__ undefined), the forms that drew warnings, the signed vector
 operations (also built with an undefined-behaviour sanitizer), the
-floating-point constants, the phis, the calls through a pointer and the
-getelementptrs over vectors with LLVM's own code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG
-names another Clang), and compiles the C of the warnings, signed vectors,
-floating-point constants and phis with -Wall -pedantic -Werror, and that of
-the calls through a pointer with -Wall -Werror. It checks that the
+floating-point constants, the phis, the calls through a pointer, the function
+addresses used as values and the getelementptrs over vectors with LLVM's own
+code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names
+another Clang), and compiles the C of the warnings, signed vectors,
+floating-point constants, phis, calls through a pointer and function
+addresses used as values with -Wall -pedantic -Werror. It checks that the
 declarations of cbe_print_order.ll come in the order its functions first use
 them, and that its C is the same in six more runs, three of them with the
 heap laid out differently. It
@@ -1204,11 +1205,11 @@ and before or after every other patch):
 - Not changed: an unnamed struct's number l_unnamed_N, and therefore its
   name, already came from the order of first use. The numbers of the typedefs
   did too: only their printing order followed the heap.
-- Not changed: a call through a pointer is written as a cast of void* to the
-  function-pointer typedef, which ISO C does not define and GCC 15.2 reports
-  under -pedantic (Clang 21 and 22 accept it), with and without this patch:
-  todo 2026-12-10T03-30-56-001-1mmabkn. The R gradient unit has three such
-  calls; EpiNow2's export has none.
+- Not changed by this patch: a call through a pointer was written as a cast
+  of void* to the function-pointer typedef, which ISO C does not define and
+  GCC 15.2 reports under -pedantic (Clang 21 and 22 accept it).
+  llvm-cbe-warnings.patch now removes that cast and its opposite; see
+  "Function pointers" below.
 
 2026-12-10 declaration-order evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8
 and Clang 22.1.2, glibc 2.43:
@@ -1319,6 +1320,50 @@ alone and at every position after the phi patch):
   functions they still declare (_Znwm, _ZdlPvm, _ZdlPv,
   _ZNSt13runtime_errorC1EPKc, _ZSt20__throw_length_errorPKc; todo
   2026-12-10T06-09-01-067-0aiokqj, gap 2).
+
+Function pointers (llvm-cbe-warnings.patch):
+- ISO C converts neither an object pointer to a function pointer nor the
+  reverse (C11 6.3.2.3), but converts either to and from an integer, with an
+  implementation-defined result (paragraphs 5 and 6). LLVM's opaque pointers
+  hold both kinds, and llvm-cbe prints every pointer as void*. GCC reports
+  each such cast under -pedantic; Clang 21 and 22 do not.
+- A call through a pointer copies the pointer's bytes into a pointer of the
+  call's function type in an inline helper, l_fptr_N_from_bits (2026-12-10,
+  snag exported-epinow2-3a40bfd2).
+- The address of a function used as a value is ((void*)(uintptr_t)&f) instead
+  of ((void*)&f), and a function alias is initialized through uintptr_t too
+  (2026-12-14, snag pooled-gradient-ac08f1a9). A cast, unlike the helper, can
+  stand in the initializer of a global. Before, EpiNow2's export with
+  --enzyme-option=-enzyme-pool-allocations=caller drew one error per gradient
+  entry from GCC 15.2 -std=c11 -O2 -Wall -pedantic -Werror, where
+  cpp_gradient.jl stores __enzyme_pool_destroy in the workspace.
+
+2026-12-14 function-address evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8
+and Clang 22.1.2:
+- check_cbe_compat.sh: cbe_indirect_calls.ll now also stores a function's
+  address, passes it, keeps two in a constant table, calls through an alias,
+  selects between two, compares one, converts one to an integer and tests a
+  weak one that is absent. Its C compiles with -Wall -pedantic -Werror in
+  C11, C17 and C23 at -O0 and -O2, also with -cbe-declare-locals-late, and
+  prints what LLVM's own code prints; Clang 22 compiles it for
+  arm64-apple-darwin, x86_64-apple-darwin, x86_64-w64-windows-gnu and
+  aarch64-linux-gnu. With all sixteen patches the script prints 205 PASS
+  lines (exporter SHA-256 8f6ac98b...0155).
+- Control: the exporter without the change (SHA-256 fae67893...6c48) passes
+  every earlier section (145 PASS lines) and fails this one, where GCC
+  reports twelve such casts. Both exporters print the same C for every other
+  .ll module here.
+- EpiNow2's export with that pool (eight entries, two gradients): the C of
+  the two exporters differs in the two lines that store
+  __enzyme_pool_destroy. GCC's two errors are gone, and GCC compiles both to
+  the same machine code, relocations and data: 1,340,145 bytes of .text under
+  those flags, 1,284,577 under R CMD SHLIB's. Clang 21 reports nothing for
+  either and gives the same code too. Through the R binding the fixed
+  build, the one without the change and one without the pool return identical
+  values and gradients over three calls at one point of each of nine
+  configurations, one of which has no parameters and so no gradient.
+- The patch gives one tree in 44 orders of the sixteen patches that keep the
+  phi patch after the four it needs.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.
