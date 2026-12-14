@@ -138,7 +138,8 @@ javascript = ReactiveKernels.js_source(uniform_fourier;
 ```
 
 The same applies to a kernel prepared with bound data, `prepare(...; bound)`:
-its retained plan's factors become module constants.
+like other bound data, its retained plan is module storage that the module
+reads at run time.
 
 ## Retaining factors in C
 
