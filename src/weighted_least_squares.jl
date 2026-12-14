@@ -383,7 +383,6 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         m = only(setdiff(eachindex(ids), (s, y)))
         loc = _ls_location(p, plate.inputs[m], dataonly, true)
         loc === nothing && continue
-        _ls_consistent(loc) || continue
         scaled = _ls_scale_law(p, plate, y, m, s)
         scaled === nothing && continue
         law, runtime = scaled
