@@ -7621,10 +7621,12 @@ _inline_native_plate_program(node, call, declared) =
         _inline_plate_program(call, declared) : node
 
 # `ast` with each `_PlateProgram` compiled as `_compile` compiles `ast`.
-function _compile_plate_programs(ast, context::Module, native_context::GlobalRef)
-    ast isa _PlateProgram && return _PlateCall(_compile(ast.ast, context, native_context))
+function _compile_plate_programs(ast, context::Module, native_context::GlobalRef;
+                                 vector_tails::Bool = true)
+    ast isa _PlateProgram &&
+        return _PlateCall(_compile(ast.ast, context, native_context; vector_tails))
     ast isa Expr && ast.head !== :quote || return ast
-    Expr(ast.head, Any[_compile_plate_programs(arg, context, native_context)
+    Expr(ast.head, Any[_compile_plate_programs(arg, context, native_context; vector_tails)
                        for arg in ast.args]...)
 end
 
@@ -10136,6 +10138,13 @@ image holds.
 compile(ast::Expr) =
     _compile(ast, @__MODULE__, GlobalRef(@__MODULE__, Symbol("@_native_context")))
 
+# `compile` of a body a derivative is taken of or generated from, or of a
+# compiled body whose arguments alone changed: its loops run as they are
+# written, without a last vector step (vector_tails.jl).
+_compile_as_written(ast::Expr) =
+    _compile(ast, @__MODULE__, GlobalRef(@__MODULE__, Symbol("@_native_context"));
+             vector_tails = false)
+
 # RuntimeGeneratedFunctions names a module in a program's content id by its
 # path (`fullname`), so that the id a package image computed for a program is
 # the id of the same program once the image is loaded. Re-evaluating a module
@@ -10273,10 +10282,15 @@ end
 # `native_context` names a macro defined in `context` that returns its argument
 # unchanged, as `@_native_context` below does: its hygiene qualifies the globals.
 # A package whose lowered bodies name its own functions compiles them this way.
-function _compile(ast::Expr, context::Module, native_context::GlobalRef)
+# A summed vector-softplus plate gains its last vector step here
+# (`_vector_tails`), as `code_expr` shows it.
+function _compile(ast::Expr, context::Module, native_context::GlobalRef;
+                  vector_tails::Bool = true)
     _has_inline_plate_programs(ast) &&
         (ast = _inline_plate_programs(ast; expand = _inline_native_plate_program))
-    ast = _compile_plate_programs(_lift_comprehensions(ast), context, native_context)
+    vector_tails && (ast = _vector_tails(ast))
+    ast = _compile_plate_programs(_lift_comprehensions(ast), context, native_context;
+                                  vector_tails)
     ast = _distinguish_module_generations(
         _canonical_embedded(_canonical_locals(_canonical_globals(ast))))
     # Statement scopes for profiles (`_source_markers`, ad_cost.jl): debug
@@ -11364,7 +11378,7 @@ function _externalize_bound_array_body(
     valid || return nothing
     append!(ast.args[1].args, operands)
     ast.args[2] = body
-    compile(ast)
+    _compile_as_written(ast)
 end
 
 # The rewritten body of `f` for one shape of bound values, kept in `memo`: the
@@ -11694,7 +11708,7 @@ end
 
 inputs(k::GraphReplicatedKernel) = k.inputs
 outputs(k::GraphReplicatedKernel) = k.outputs
-code_expr(k::GraphReplicatedKernel) = k.ast
+code_expr(k::GraphReplicatedKernel) = _vector_tails(k.ast)
 plan(k::GraphReplicatedKernel) = k.plan
 
 function Base.show(io::IO, k::GraphReplicatedKernel{B}) where {B}
@@ -11912,7 +11926,7 @@ end
 inputs(kernel::BorrowedBatchedKernel) = inputs(kernel.target)
 outputs(kernel::BorrowedBatchedKernel) = outputs(kernel.target)
 plan(kernel::BorrowedBatchedKernel) = plan(kernel.target)
-code_expr(kernel::BorrowedBatchedKernel) = kernel.ast
+code_expr(kernel::BorrowedBatchedKernel) = _vector_tails(kernel.ast)
 
 @inline _replica_native_arg(arg, ::Type{T}, replica_index) where {T<:Number} =
     arg[replica_index]
@@ -12740,14 +12754,15 @@ outputs(p::Plan) = Tuple(p.want)
 
 The generated Julia `Expr` before RGF compilation. A `KernelSpec` or `Graph`
 is planned at its default boundary unless `have`/`want` are given. A `Plan`
-is lowered to its generated expression; a prepared kernel returns its stored
-expression. Useful for asserting that unused operations are literally absent.
+is lowered to its generated expression; a prepared kernel returns the
+expression its native code is compiled from. Useful for asserting that unused
+operations are literally absent.
 A scheduled reader returns the expressions for its shared prefix and chunk
 worker as `(; prefix, worker)`, with `nothing` for an absent prefix.
 """
 code_expr(p::Plan) = lower(p)
-code_expr(k::PreparedKernel) = k.ast
-code_expr(k::NonAllocatingKernel) = k.ast
+code_expr(k::PreparedKernel) = _vector_tails(k.ast)
+code_expr(k::NonAllocatingKernel) = _vector_tails(k.ast)
 
 # --- explanation -----------------------------------------------------------
 
