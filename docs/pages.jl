@@ -16,6 +16,7 @@ const SITE_PAGES = [
         "C++ broadcasts and slice writes" => "cpp-broadcasts.md",
         "C++ linear algebra" => "cpp-linear-algebra.md",
         "Fourier transforms" => "cpp-fourier.md",
+        "Uniform Fourier sums" => "fourier-sums.md",
         "C++ gradient entries" => "cpp-gradient.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",

@@ -209,9 +209,10 @@ const SIZES = (1, 2, 3, 5, 8, 17, 64, 97, 250, 257)
                              (complex_unit, :y), (complex_integer, :y))
             @test_throws CppEmissionError cpp_source(spec; want, runtime = :portable)
         end
-        for runtime in (:exceptions, :portable)
-            @test_throws CppEmissionError cpp_source(complex_input; want = :y, runtime)
-            @test_throws CppEmissionError cpp_source(complex_output; want = :Y, runtime)
+        for (spec,want) in ((complex_input,:y),(complex_output,:Y))
+            @test_throws CppEmissionError cpp_source(spec; want, runtime=:exceptions)
+            header = cpp_header(spec; want, runtime=:portable)
+            @test occursin("rk_re",header) && occursin("rk_im",header)
         end
     end
 

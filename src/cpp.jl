@@ -29,7 +29,7 @@ _cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || T <: KernelObjectValue ||
 _cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) :
     T <: KernelObjectValue ? fieldtypes(T.parameters[2]) : _cpp_factor_types(T)
 _cpp_record_type(T, i) = _cpp_record_types(T)[i]
-_cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.code for v in values), ", ") * ")",
+_cpp_tuple(values) = _CppValue("std::make_tuple(" * join((v.T === Nothing ? "nullptr" : v.code for v in values), ", ") * ")",
     Tuple{(v.T for v in values)...}, Tuple(v.owned for v in values))
 # `nothing` holds no bits, and the only readings of it that translate test its
 # type (`isa`, `===`, `==`, `isnothing`; `_cpp_type_test`), which translation
@@ -215,9 +215,8 @@ function _cpp_type(T)
     T <: AbstractUnitRange && return "rk_cpp::range"
     (T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
-    T <: Tuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
-    T <: NamedTuple && return "std::tuple<" * join(_cpp_type.(fieldtypes(T)), ", ") * ">"
-    _cpp_is_record(T) && return "std::tuple<" * join(_cpp_type.(_cpp_record_types(T)), ", ") * ">"
+    _cpp_is_record(T) && return "std::tuple<" * join(
+        (F === Nothing ? "std::nullptr_t" : _cpp_type(F) for F in _cpp_record_types(T)), ", ") * ">"
     throw(CppEmissionError("no C++ representation of `$T` yet"))
 end
 function _cpp_literal(ctx, x)
@@ -1923,7 +1922,10 @@ function _cpp_expr(ctx, ex)
             end
             value = _cpp_value(ctx, _cpp_expr(ctx, x))
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-            _cpp_is_nothing(value) && _cpp_error(ctx, "a tuple holding `nothing` is not translated yet: ", ex)
+            if _cpp_is_nothing(value)
+                push!(values, value)
+                continue
+            end
             name = _cpp_name!(ctx, :tuple_element)
             kind = value.T <: AbstractArray ? "auto&& " : "auto "
             _cpp_line!(ctx, kind * name * " = " * value.code * ";")
@@ -2539,7 +2541,26 @@ function _cpp_call(ctx, f, args)
                 matched = index isa _CppValue ? match(r"^int(?:32|64)_t\((-?[0-9]+)\)$", index.code) : nothing
                 matched === nothing || (lit = parse(Int, matched.captures[1]))
             end
-            lit isa Integer || _cpp_error(ctx, "tuple index must be structural")
+            if !(lit isa Integer)
+                fields = fieldtypes(a.T)
+                isempty(fields) && _cpp_error(ctx, "indexing an empty tuple has no result type")
+                T = first(fields)
+                all(==(T), fields) && T in _CPP_SCALAR_TYPES ||
+                    _cpp_error(ctx, "a runtime tuple index needs homogeneous scalar fields")
+                a = _cpp_held_record(ctx, a)
+                child = _cpp_subcontext(ctx)
+                k = _cpp_name!(ctx, :tuple_index)
+                _cpp_line!(child, "const int64_t $k = " * _cpp_index(ctx, index) * ";")
+                _cpp_guard!(child, "$k < 1 || $k > $(length(fields))", 3,
+                            "std::out_of_range(\"RK tuple index\")")
+                # Tuple arity is structural; its index and field values stay
+                # runtime inputs. No data-sized collection is expanded here.
+                for j in 1:(length(fields) - 1)
+                    _cpp_line!(child, "if ($k == $j) return std::get<$(j-1)>($(a.code));")
+                end
+                _cpp_line!(child, "return std::get<$(length(fields)-1)>($(a.code));")
+                return _CppValue(_cpp_wrap(ctx, child.lines, T), T)
+            end
             i = Int(lit)
             1 <= i <= fieldcount(a.T) || _cpp_error(ctx, "tuple index ", i, " is outside its structural fields")
             a = _cpp_held_record(ctx, a)
@@ -3767,6 +3788,7 @@ include("cpp_errors.jl")
 include("cpp_arrays.jl")
 include("cpp_cumulative.jl")
 include("cpp_abi.jl")
+include("cpp_abi_values.jl")
 include("cpp_math.jl")
 include("cpp_ode.jl")
 include("cpp_rules.jl")

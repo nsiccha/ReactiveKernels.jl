@@ -144,7 +144,7 @@ end
 
 # NumPy prepares integers at their Julia width, independently of JAX's x64 mode.
 _host_dtype(@nospecialize(E)) = E === Char ? "np.uint32" : E isa Type && E <: Bool ? "np.bool_" :
-    E isa Type && E <: Union{Integer,AbstractFloat} ? "np." * _jax_dtype_name(E) :
+    E isa Type && E <: Union{Integer,AbstractFloat,ComplexF32,ComplexF64} ? "np." * _jax_dtype_name(E) :
     "object"
 _host_is_numeric_array(@nospecialize(T)) = T isa Type && T <: AbstractArray && !_jax_ragged(T) &&
     eltype(T) isa Type && eltype(T) <: Number
@@ -1733,6 +1733,9 @@ function _host_tuple_element(ctx, x, i, fields)
     _host_check(ctx, _PyVal("(1 <= " * i.code * " <= " * string(n) * ")", Bool),
                 repr("BoundsError: tuple index out of bounds"))
     if allequal(fields)
+        # As on the device: one field is the only result the check admits,
+        # and its own value keeps the shape and provenance metadata.
+        n == 1 && return _jax_tuple_element(ctx, x, _jax_literal(1))
         code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
         return _PyVal(_py_atom(code) * "[" * _jax_minus_one(i) * "]", first(fields), x.static)
     end

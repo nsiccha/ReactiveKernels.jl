@@ -250,8 +250,8 @@ end
 # number (`*`, and `/` by a number), which Julia broadcasts; and sums and
 # differences of equal-length vectors, which Julia broadcasts after checking
 # their shapes (a length mismatch is a `DimensionMismatch`, status 1).
-# Anything else is refused: emitting it would apply a C++ operator the
-# runtime does not define.
+# Other overloads use their registered Julia source. Without that source,
+# they are refused instead of applying an undefined C++ operator.
 function _cpp_array_arithmetic(ctx, f, args)
     if f === (*) && length(args) == 2
         a, b = args
@@ -281,6 +281,8 @@ function _cpp_array_arithmetic(ctx, f, args)
         end
         return _cpp_materialize(ctx, _CppBroadcast(f, operands))
     end
+    source = _cpp_source_call(ctx, f, args, Pair{Symbol,Any}[])
+    source === nothing || return source
     _cpp_error(ctx, "`", f, "` with operands of types ", Any[_cpp_operand_type(a) for a in args],
         " is not translated yet. Products of a matrix, a transposed matrix or a transposed vector",
         " with a vector or matrix, vectors scaled by a number, and sums and differences of vectors are;",

@@ -6,7 +6,8 @@ numbers they produce (ReactiveKernels 0.1.609 and later). A kernel that
 convolves through the frequency domain, such as
 `AbstractFFTs.irfft(AbstractFFTs.rfft(x) .* AbstractFFTs.rfft(k), length(x))`,
 costs O(n log n) in Julia, C++ and JAX alike, where the direct sum it replaces
-costs O(n²).
+costs O(n²). For any other evenly spaced angles, with their own start, step and
+count, see [Uniform Fourier sums](fourier-sums.md).
 
 ## Transforms
 
@@ -104,15 +105,17 @@ Julia's formulas, elementwise with dots as for real numbers:
   Julia promotes it (`ComplexF32 * 2.0` is `ComplexF64`);
 - division by a real number, `==` and `!=`;
 - `real`, `imag`, `conj`, `abs2`, `abs` (Julia's `hypot`), `zero` and `one`;
-- `Complex(re, im)`, `complex(re, im)` and conversions such as `ComplexF64(x)`.
+- `Complex(re, im)`, `complex(re, im)` and conversions such as `ComplexF64(x)`;
+- `cis`, real and integer powers of a complex value, and `inv`.
 
 Products are Julia's formula written out, not C++'s operator, which calls a
 library routine to recover infinities that Julia's formula leaves NaN.
 Division by a complex number, complex elementary functions (`exp`, `sqrt`,
 …), ordering comparisons, `im` (a `Complex{Bool}`) and `Complex{Int}` raise
-`CppEmissionError`; write `Complex(0.0, 1.0)` for the imaginary unit. A
-complex value is internal to a kernel: an entry takes and returns real
-numbers, so return `real.(z)` and `imag.(z)` to read one out. `jax_source`
+`CppEmissionError`; write `Complex(0.0, 1.0)` for the imaginary unit.
+Portable entries represent complex scalars and vectors by separate real and
+imaginary fields in the [aggregate C interface](cpp-aggregate.md). Returning
+`real.(z)` and `imag.(z)` separately also remains supported. `jax_source`
 translates `real`, `imag`, `conj`, `abs2` and `Complex(re, im)` of the
 transforms' results as well.
 

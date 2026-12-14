@@ -1055,6 +1055,10 @@ function _jax_literal(x::AbstractFloat)
     isinf(x) && return _PyVal(x > 0 ? "jnp.inf" : "-jnp.inf", typeof(x), true)
     _PyVal(repr(Float64(x)), typeof(x), true)
 end
+function _jax_literal(x::Complex)
+    code = "complex(" * _jax_scalar_text(real(x)) * ", " * _jax_scalar_text(imag(x)) * ")"
+    _PyVal(code, typeof(x), true)
+end
 _jax_literal(x::Irrational{:π}) = _PyVal("jnp.pi", Float64, true)
 _jax_literal(x::Irrational{:ℯ}) = _PyVal("jnp.e", Float64, true)
 _jax_literal(x::Irrational) = _jax_literal(Float64(x))
@@ -1066,7 +1070,7 @@ _jax_literal(x::AbstractString) = _PyVal(repr(String(x)), String, true)
 _jax_literal(x::Char) = _PyVal("np.uint32(" * string(reinterpret(UInt32, x)) * ")", Char, true)
 _jax_literal(x::Symbol) = _PyVal(repr(String(x)), Symbol, true, "", "", 0, _JaxSymbols(x))
 
-function _jax_literal(x::AbstractArray{<:Real})
+function _jax_literal(x::AbstractArray{<:Union{Real,Complex}})
     T = eltype(x)
     body = _jax_nested_list(x)
     dtype = _jax_dtype(T)
@@ -1080,6 +1084,7 @@ function _jax_nested_list(x::AbstractArray)
 end
 _jax_scalar_text(v::Bool) = v ? "True" : "False"
 _jax_scalar_text(v::Integer) = string(v)
+_jax_scalar_text(v::Complex) = _jax_literal(v).code
 function _jax_scalar_text(v::AbstractFloat)
     isnan(v) && return "float('nan')"
     isinf(v) && return v > 0 ? "float('inf')" : "float('-inf')"
@@ -1245,6 +1250,8 @@ _jax_type_of_value(v::_PyVal) = v.T isa _JaxCallable ? (v.T.f isa Type ? v.T.f :
     v.T isa DataType && v.T <: Type && length(v.T.parameters) == 1 ?
         v.T.parameters[1] : nothing
 _jax_dtype(@nospecialize(E)) = E === Char ? "jnp.uint32" : E <: Bool ? "jnp.bool_" : E <: Integer ? _jax_int_dtype(E) :
+    E <: Complex ? (E in (ComplexF32,ComplexF64) ? "jnp." * _jax_dtype_name(E) :
+        _jax_error("no JAX dtype for `", E, "`")) :
     E <: AbstractFloat ? "jnp." * _jax_dtype_name(E) : "jnp." * _jax_float_name()
 
 # The module's float type, `jax_source`'s `float_type`: the dtype of every
@@ -1632,7 +1639,7 @@ function _jax_record_field(x::_PyVal, k::Integer)
     # Field extents in the original cell use that cell's local names. Project
     # the returned lengths tree instead when the record has crossed a scope.
     parts = _jax_group_rows(field) ? _jax_length_pair(extent) : ()
-    _PyVal(code, T, x.static, extent, "", field.padded, field.origin, parts)
+    _PyVal(code, T, x.static || field.static, extent, "", field.padded, field.origin, parts)
 end
 # Field `k` (of type `T`, read by `code`) of a record of the prepared data
 # (`_JaxPreparedRecord`). An integer scalar or dense integer array is
@@ -3822,7 +3829,11 @@ function _jax_fresh_local(ctx::_JaxContext, n::Symbol)
     c.T isa Type && c.T !== Union{} && !_jax_translation_only(c) ||
         _jax_error("`", n, "` is first assigned in the arms of a conditional a value that ",
                    "has no JAX translation after it (a callable or type)", _jax_where(ctx))
-    isempty(c.extent) && c.padded == 0 && _jax_carried_origin(c) === nothing ||
+    # A fresh numerical row's shape is only a hint for later nested-row
+    # storage. The array itself is a complete branch value. Stored rows and
+    # assignment bitmaps still need their alias/layout information carried.
+    fresh_row = c.origin isa _JaxRowShape && !c.origin.stored
+    isempty(c.extent) && c.padded == 0 && (_jax_carried_origin(c) === nothing || fresh_row) ||
         _jax_error("`", n, "` is first assigned in the arms of a conditional a `", c.T,
                    "` with a padded length or assignment slots, which JAX emission ",
                    "carries out of a conditional only for a local assigned before it",
@@ -4606,7 +4617,7 @@ function _jax_authored_dtype_test(code, T)
                         ", jnp.floating) or " * code * " == jnp.bool_"
     T === Integer && return "jnp.issubdtype(" * code * ", jnp.integer) or " * code * " == jnp.bool_"
     T === AbstractFloat && return "jnp.issubdtype(" * code * ", jnp.floating)"
-    T <: Union{Bool,Integer,AbstractFloat} && isconcretetype(T) || return nothing
+    T <: Union{Bool,Integer,AbstractFloat,ComplexF32,ComplexF64} && isconcretetype(T) || return nothing
     # A float32 module runs without JAX's 64-bit mode, which stores a 64-bit
     # array at 32 bits; imported after a float64 module it keeps 64. Either
     # representation satisfies a 64-bit declaration, named by its kind and
@@ -6819,7 +6830,8 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
         return _PyVal(_py_infix("+", [a.code for a in args]), String,
                       all(a -> a.static, args))
     end
-    if f === (*) && count(a -> _jax_is_array(a.T), args) <= 1
+    if f === (*) && count(a -> _jax_is_array(a.T), args) <= 1 &&
+       all(a -> a.T isa Type && (a.T <: Number || a.T <: AbstractArray{<:Number}), args)
         return _jax_elementwise_result(f, args, _py_infix("*", [a.code for a in args]))
     end
     if f === (^) && length(args) == 2 && !_jax_is_array(args[1].T)
@@ -7141,6 +7153,8 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
             return _jax_result(*, args, _py_infix("@", [_py_atom(a.code) * "[:, None]", b.code]))
         return _jax_result(*, args, _py_infix("@", [a.code, b.code]))
     end
+    all(a -> a.T isa Type && (a.T <: Number || a.T <: AbstractArray{<:Number}), args) ||
+        return _jax_traceable_or_lowered(ctx, *, args)
     _jax_elementwise_result(*, args, _py_infix("*", [a.code, b.code]))
 end
 const _JAX_ANY_ACTIVE = raw"""
@@ -9135,7 +9149,7 @@ function _jax_allocation_size(ctx::_JaxContext, n::_PyVal)
     n.origin isa _JaxOrigin && return (_jax_entry_bound(ctx, n.origin, true), n.code)
     n.origin isa _JaxCellData && throw(_CellHostNeeded(n.origin.plate, n.origin.recipe,
         JAXEmissionError("a data-only allocation size needs a bound from `prepare_data`" * _jax_where(ctx))))
-    _jax_error("an array whose length depends on data has no JAX translation",
+    _jax_error("an array whose length depends on data has no JAX translation (length expression: `", n.code, "`)",
                _jax_where(ctx))
 end
 
@@ -10649,6 +10663,9 @@ _jax_source_captures_key(c::NamedTuple) =
     NamedTuple{keys(c)}(Tuple(v isa Union{Number,Symbol,Type,Module,Function} ? v : objectid(v)
                               for v in values(c)))
 function _jax_input_key(ctx, a::_PyVal)
+    # Authored Boolean literals can select a helper's branch while emitting.
+    # Values read from data have identifiers, so remain runtime arguments.
+    a.T === Bool && a.static && a.code in ("True", "False") && return (:boolean_literal, a.code)
     if a.T isa _JaxAggregate
         return (:aggregate, a.T.T, Tuple(_jax_input_key(ctx, f) for f in a.T.fields))
     elseif a.T isa _JaxCallable && a.T.f isa _JaxClosure
@@ -10873,6 +10890,7 @@ end
 _jax_function_input!(ctx, scope, params, passed, hint, v::_PyVal) =
     _jax_function_input!(ctx, scope, params, passed, hint, v, v.T)
 function _jax_function_input!(ctx, scope, params, passed, hint, v::_PyVal, T)
+    T === Bool && v.static && v.code in ("True", "False") && return v
     if T isa Type && T <: Function && Base.issingletontype(T)
         return _PyVal(v.code, _JaxCallable(T.instance), true)
     end
@@ -11335,6 +11353,9 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
     _jax_property(ctx, x, name)
 end
 
+_jax_record_fields(T) = T isa Type && T !== Union{} &&
+    T <: Union{NamedTuple,LinearAlgebra.Eigen} ? fieldnames(T) : nothing
+
 function _jax_property(ctx, x::_PyVal, name)
     x.T isa _JaxAggregate && x.T.T <: KernelObjectValue &&
         return _jax_kernel_object_property(ctx, x, name)
@@ -11348,9 +11369,10 @@ function _jax_property(ctx, x::_PyVal, name)
         name === :Q && return _jax_qr_component(ctx, x, 1)
         _jax_error("QR property `", name, "`; use `F.R` or `Matrix(F.Q)`", _jax_where(ctx))
     end
-    x.T isa Type && x.T !== Union{} && x.T <: Union{NamedTuple,LinearAlgebra.Eigen} ||
+    fields = _jax_record_fields(x.T)
+    fields === nothing &&
         _jax_error("the field read `", name, "` on `", x.T, "`", _jax_where(ctx))
-    k = findfirst(==(name), fieldnames(x.T))
+    k = findfirst(==(name), fields)
     k === nothing && _jax_error("`", x.T, "` has no field `", name, "`", _jax_where(ctx))
     _jax_named_field(x, k)
 end
@@ -11386,6 +11408,10 @@ function _jax_tuple_element(ctx::_JaxContext, x::_PyVal, i::_PyVal)
                        _jax_where(ctx))
         code = x.T isa _JaxAggregate ? _jax_tuple_code(x.T.fields) : x.code
         _jax_tuple_index_check(ctx, i, length(fields))
+        # With one field the bounds check completely determines the result.
+        # Keep its shape/provenance metadata for allocations and loops.
+        length(fields) == 1 && return x.T isa _JaxAggregate ?
+            only(x.T.fields) : _jax_record_field(x, 1)
         return _PyVal("jnp.asarray(" * code * ", dtype=" * _jax_dtype(first(fields)) *
                       ")[" * _jax_minus_one(i) * "]", first(fields))
     end
@@ -14524,6 +14550,8 @@ _jax_dtype_name(T::Type{<:Integer}) = get(_JAX_INTEGER_DTYPES, T, "int64")
 _jax_traceable_integer(@nospecialize(T)) = T === Bool ||
     T isa Type && haskey(_JAX_INTEGER_DTYPES, T) && (sizeof(T) < 8 || _jax_float_type() === Float64)
 _jax_dtype_name(::Type{Float32}) = "float32"
+_jax_dtype_name(::Type{ComplexF32}) = "complex64"
+_jax_dtype_name(::Type{ComplexF64}) = _jax_float_name() == "float32" ? "complex64" : "complex128"
 # Every other float is the module's float type (`jax_source`'s `float_type`).
 _jax_dtype_name(::Type{<:AbstractFloat}) = _jax_float_name()
 # Non-numeric values (level labels) cross as Python objects.

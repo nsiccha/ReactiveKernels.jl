@@ -39,9 +39,9 @@ function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
         "`; use numerical scalars, dense vectors/matrices, numerical stepped ranges, or concrete numerical tuples")
 end
 function _cpp_abi_record(ctx, names, types, cname; input = false)
-    fields = [n => _cpp_abi_layout(ctx, T, cname * "_" * n, String(name); input)
+    fields = [n => _cpp_abi_layout(ctx, _cpp_abi_wire_type(T), cname * "_" * n, String(name); input)
               for (n, name, T) in zip(_cpp_abi_fields(names), names, types)]
-    _CppABI(Tuple{types...}, cname, fields)
+    _CppABI(Tuple{(layout.T for (_,layout) in fields)...}, cname, fields)
 end
 _cpp_abi_nested(layout) = layout.T <: AbstractArray && !isempty(layout.fields)
 _cpp_abi_element(layout) = _cpp_abi_nested(layout) ? last(only(layout.fields)).cname : _cpp_type(eltype(layout.T))
@@ -126,8 +126,9 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
         n = _cpp_name!(ctx, v.name)
         push!(names, n)
         expression = _cpp_abi_input!(ctx, leaves, layout, field, v.name, v.name)
-        _cpp_line!(ctx, "auto $n = $expression;")
-        values[canon_id(p.graph, v.id)] = _CppValue(n, T)
+        value = _cpp_abi_decode(ctx, T, _CppValue(expression, layout.T))
+        _cpp_line!(ctx, "auto $n = $(value.code);")
+        values[canon_id(p.graph, v.id)] = _CppValue(n, T, value.owned)
     end
     input_end = length(ctx.lines)
     outs = _cpp_plan_body!(ctx, p, values)
@@ -153,6 +154,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # one-output ABI above publishes it.
     outs = Any[out.T <: AbstractUnitRange{<:Integer} ? _cpp_range_vector(ctx, out) : out for out in outs]
     outs = Any[_cpp_abi_published(out) for out in outs]
+    outs = Any[_cpp_abi_encode(ctx, out) for out in outs]
     outputs = _cpp_abi_record(ctx, getproperty.(p.want, :name), [v.T for v in outs], "$(name)_outputs")
     have = Symbol[v.name for v in p.have]
     record = (inputs = inputs, outputs = outputs, have = have, want = Symbol[v.name for v in p.want])

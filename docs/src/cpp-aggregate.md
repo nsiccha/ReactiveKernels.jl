@@ -1,6 +1,6 @@
 # Aggregate C records
 
-With `runtime=:portable`, a tuple, matrix or nested array input or result, or multiple WANTs,
+With `runtime=:portable`, a tuple, matrix, nested array or complex input or result, or multiple WANTs,
 selects a record interface:
 `int name(const name_inputs* inputs, name_outputs* outputs)`.
 Existing scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
@@ -24,7 +24,20 @@ Record fields follow HAVE/WANT order. Their names use an `rk_` prefix;
 unsupported identifier characters become `_`, with numbered suffixes to resolve
 collisions. Tuple fields are `item_1`, `item_2`, and so on. Named tuples retain
 their names with the same `rk_` prefix. The emitted header is authoritative.
-Empty tuples have a reserved byte that carries no Julia value.
+Empty tuples and `nothing` have a reserved byte that carries no Julia value.
+
+`ComplexF32` and `ComplexF64` cross as a record with `rk_re` and `rk_im`
+scalar fields. A vector of either type has the same two fields, each a real
+vector record. Both component lengths must match; a mismatch returns status 1.
+The call converts these components into its own temporary complex storage,
+while retaining the input's read-only semantics. It makes no assumption about
+the C caller's complex layout. Gradient entries still take active real scalar
+or vector ports; author real and imaginary inputs separately when both are active.
+
+A unit range inside a record, or supplied as a HAVE, crosses as `rk_first`
+and `rk_last` endpoints. This permits a retained numerical preparation record
+to be passed to another cut without expanding its ranges into arrays. A
+top-level unit-range WANT keeps the vector result described below.
 
 | Array record | Fields, in order |
 | --- | --- |
