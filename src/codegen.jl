@@ -3801,7 +3801,7 @@ Base.@nospecializeinfer function _plate_arm_alone(
     # spliced it runs the arm's work over shared values once, which only the
     # cells as written do.
     written = spec === nothing || !_plate_lane_branch_names_fit(names) ? nothing :
-        _plate_lane_arm_form(spec, Set(names), shared; input_types)
+        _plate_lane_arm_form(spec, Set(names), shared; input_types, nested = false)
     written === nothing || written.embedded || return nothing
     order = written === nothing ? nothing :
         Int[something(findfirst(==(port.name), names)) for port in written.plan.have]
@@ -4138,7 +4138,9 @@ end
 # table slots after the cell's own, in recipe order, in both lowerings. The
 # result maps a branch recipe's index to its arms: `(; then_arm, else_arm)`,
 # each `nothing` (the arm's closure), `(; offset, plan)` (an inlined graph) or
-# a nested branch's own pair.
+# a nested branch's own pair. A branch recipe inside an inlined graph whose
+# arms hold such work is inlined the same way (`nested`), with its own first
+# use: its work runs at the first cell that takes the nested arm.
 function _plate_lane_cell_types(inner::Plan, @nospecialize(atomic), contract_types)
     contract_types === nothing && return nothing
     guard_arguments = Any[_plate_contract_argument_type(T, i in atomic; elide_read = true)
@@ -4181,25 +4183,61 @@ Base.@nospecializeinfer function _plate_lane_arm_slots!(
         _plate_lane_branch_names_fit(names) || continue
         input_types = _plate_lane_branch_input_types(g, cell_types, r, names)
         slots = _plate_lane_branch_slots!(runtime_ops, runtime_recipes,
-                                         branch, Set(names), shared; input_types)
+            _plate_lane_branch_forms(branch, Set(names), shared; input_types))
         arms[index] = (; branch, names, slots)
     end
     arms
+end
+
+# The values of an arm's graph that read only its `shared` inputs.
+function _plate_arm_invariants(armplan::Plan, shared::Set{Symbol})
+    g = armplan.graph
+    invariant = Set{ValueId}(canon_id(g, port.id) for port in armplan.have
+                         if _symbol_in(port.name, shared))
+    for q in armplan.recipes
+        all(v -> canon_id(g, v.id) in invariant, q.inputs) &&
+            push!(invariant, canon_id(g, only(q.outputs).id))
+    end
+    invariant
 end
 
 # Whether an arm's graph has a recipe worth running once: one with inputs, all
 # of them shared (constants are left to Julia).
 function _plate_arm_has_shared_work(armplan::Plan, shared::Set{Symbol})
     g = armplan.graph
-    invariant = Set{ValueId}(canon_id(g, port.id) for port in armplan.have
-                         if _symbol_in(port.name, shared))
-    found = false
-    for q in armplan.recipes
-        all(v -> canon_id(g, v.id) in invariant, q.inputs) || continue
-        push!(invariant, canon_id(g, only(q.outputs).id))
-        found |= !isempty(q.inputs)
+    invariant = _plate_arm_invariants(armplan, shared)
+    any(q -> !isempty(q.inputs) && all(v -> canon_id(g, v.id) in invariant, q.inputs),
+        armplan.recipes)
+end
+
+# The branch recipes of an arm's graph that a cell inlines too: those with work
+# over shared values alone in an arm of their own, at any depth. Each is
+# `(; index, branch, names, forms)`, with `index` its place among the graph's
+# recipes. A branch that reads shared values alone is itself such work of the
+# arm, and one without any keeps its call.
+function _plate_arm_nested_branches(armplan::Plan, shared::Set{Symbol}, input_types)
+    nested = NamedTuple[]
+    any(q -> _plate_branch_operation(q.op), armplan.recipes) || return nested
+    g = armplan.graph
+    invariant = _plate_arm_invariants(armplan, shared)
+    cell_types = input_types === nothing ? nothing :
+        _plate_contract_value_types(armplan; have_types = Dict{ValueId,Any}(
+            canon_id(g, port.id) => get(input_types, port.name, Any) for port in armplan.have))
+    for (index, q) in enumerate(armplan.recipes)
+        _plate_branch_operation(q.op) || continue
+        shares = Bool[canon_id(g, v.id) in invariant for v in q.inputs]
+        any(shares) && !all(shares) || continue
+        names = _recipe_source_names(q)
+        _plate_lane_branch_names_fit(names) || continue
+        nested_shared = Set{Symbol}(names[shares])
+        branch = _plate_branch_source_graphs(q, names, nested_shared)
+        _plate_branch_has_graph(branch) || continue
+        forms = _plate_lane_branch_forms(branch, Set(names), nested_shared;
+            input_types = _plate_lane_branch_input_types(g, cell_types, q, names))
+        _plate_lane_form_runs_once(forms) || continue
+        push!(nested, (; index, branch, names, forms))
     end
-    found
+    nested
 end
 
 # Whether the cell as written inlines the arms of a branch whose source names
@@ -4213,8 +4251,11 @@ _plate_lane_branch_names_fit(names) = allunique(names)
 # and whether its statements are embedded (`embedded`), reading the arm's
 # arguments once at its start in the order of the plan's inputs, or its
 # recipes spliced, each reading an argument where it takes it and the work
-# over shared values alone run at the first cell that takes the arm.
-function _plate_lane_arm_form(spec, names, shared; input_types = nothing)
+# over shared values alone run at the first cell that takes the arm. With
+# `nested`, a branch among the arm's recipes counts too
+# (`_plate_arm_nested_branches`, `branches`).
+function _plate_lane_arm_form(spec, names, shared; input_types = nothing,
+                              nested::Bool = true)
     armplan = _plate_arm_shared_plan(spec, shared)
     fits = all(port -> (name = port.name; name isa Symbol && name in names), armplan.have) &&
         !any(port -> canon_id(armplan.graph, port.id) ==
@@ -4232,21 +4273,42 @@ function _plate_lane_arm_form(spec, names, shared; input_types = nothing)
     checks_proven = isempty(armplan.checks) ||
         (input_types !== nothing &&
          _plate_guards_proven(armplan, Any[get(input_types, port.name, Any)
-                                           for port in armplan.have]))
-    embedded = !checks_proven || !_plate_arm_has_shared_work(armplan, shared)
-    (; plan = armplan, embedded)
+                                           for port in armplan.have];
+                              once = nested ? _plate_arm_invariants(armplan, shared) : nothing))
+    branches = nested && checks_proven ?
+        _plate_arm_nested_branches(armplan, shared, input_types) : NamedTuple[]
+    embedded = !checks_proven ||
+        isempty(branches) && !_plate_arm_has_shared_work(armplan, shared)
+    (; plan = armplan, embedded, branches)
 end
 
-Base.@nospecializeinfer function _plate_lane_branch_slots!(
-        runtime_ops, runtime_recipes, @nospecialize(branch), names, shared;
-        input_types = nothing)
+# How the cell lowers each arm of `branch`: `(; then_arm, else_arm)`, each
+# `nothing` or an arm's form (`_plate_lane_arm_form`), or the pair of an arm
+# that is itself a branch.
+Base.@nospecializeinfer function _plate_lane_branch_forms(
+        @nospecialize(branch), names, shared; input_types = nothing)
     side(@nospecialize(arm), @nospecialize(spec)) = if arm isa _KernelBranch
-        _plate_lane_branch_slots!(runtime_ops, runtime_recipes, arm, names, shared; input_types)
+        _plate_lane_branch_forms(arm, names, shared; input_types)
     elseif spec === nothing
         nothing
     else
-        form = _plate_lane_arm_form(spec, names, shared; input_types)
-        form === nothing && return nothing
+        _plate_lane_arm_form(spec, names, shared; input_types)
+    end
+    (; then_arm = side(getfield(branch, :then_arm), getfield(branch, :then_spec)),
+       else_arm = side(getfield(branch, :else_arm), getfield(branch, :else_spec)))
+end
+
+# Whether some arm among `form`s runs work at its first taking cell.
+_plate_lane_form_runs_once(::Nothing) = false
+_plate_lane_form_runs_once(form) = hasproperty(form, :plan) ? !form.embedded :
+    _plate_lane_form_runs_once(form.then_arm) || _plate_lane_form_runs_once(form.else_arm)
+
+function _plate_lane_branch_slots!(runtime_ops, runtime_recipes, forms)
+    side(form) = if form === nothing
+        nothing
+    elseif !hasproperty(form, :plan)
+        _plate_lane_branch_slots!(runtime_ops, runtime_recipes, form)
+    else
         armplan = form.plan
         offset = length(runtime_ops)
         if form.embedded
@@ -4260,10 +4322,12 @@ Base.@nospecializeinfer function _plate_lane_branch_slots!(
             push!(runtime_ops, q.op)
             push!(runtime_recipes, q)
         end
-        (; offset, plan = armplan)
+        nested = Dict{Int,Any}(b.index => (; b.branch, b.names,
+            slots = _plate_lane_branch_slots!(runtime_ops, runtime_recipes, b.forms))
+            for b in form.branches)
+        (; offset, plan = armplan, nested)
     end
-    (; then_arm = side(getfield(branch, :then_arm), getfield(branch, :then_spec)),
-       else_arm = side(getfield(branch, :else_arm), getfield(branch, :else_spec)))
+    (; then_arm = side(forms.then_arm), else_arm = side(forms.else_arm))
 end
 
 # The cell-loop expression of a lane branch with inlined arms (above). `args`
@@ -4316,12 +4380,21 @@ function _native_plate_inline_arm(entry, by_name, declarations)
     once = Expr(:block)
     cell = Expr(:block)
     cell_declared = Set{Symbol}()
+    nested_declarations = Any[]
     for (k, q) in enumerate(armplan.recipes)
         outval = only(q.outputs)
         output = canon_id(g, outval.id)
         local_name = gensym(Symbol(:arm_, outval.name))
-        call = _slot_call_expr(q, entry.offset + k,
-                               Any[values[canon_id(g, v.id)] for v in q.inputs])
+        args = Any[values[canon_id(g, v.id)] for v in q.inputs]
+        call = if haskey(entry.nested, k)
+            arm = entry.nested[k]
+            _native_plate_lane_branch_expr(arm.branch,
+                Expr(:ref, _CALLABLES_ARG, entry.offset + k), args, q.inputs,
+                arm.names, arm.slots, v -> canon_id(g, v.id) in invariant,
+                nested_declarations)
+        else
+            _slot_call_expr(q, entry.offset + k, args)
+        end
         if all(v -> canon_id(g, v.id) in invariant, q.inputs)
             push!(invariant, output)
             decl = outval.declaration
@@ -4344,6 +4417,10 @@ function _native_plate_inline_arm(entry, by_name, declarations)
         push!(once.args, Expr(:(=), ready, true))
         pushfirst!(cell.args, Expr(:if, Expr(:call, GlobalRef(Base, :!), ready), once))
     end
+    # A nested arm's shared work may read this arm's. The generated reverse
+    # sweeps first uses in the opposite order of their flags
+    # (`_pr_program_block`), so a nested flag follows this arm's.
+    append!(declarations, nested_declarations)
     push!(cell.args, values[canon_id(g, only(armplan.want).id)])
     cell
 end
@@ -4715,8 +4792,21 @@ function _plate_movable_guard(inner::Plan, type_of)
     terms
 end
 
-function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner))
+# Whether every computed argument of an authored check runs before the body
+# that check guards, as authored execution orders them (above
+# `_PLATE_MOVABLE_INPUT_TYPES`). A branch arm spliced into the cell
+# (`_native_plate_inline_arm`) has no dimensional scheduler: its recipes over
+# shared values alone, `once`, run first and the others after them, each in
+# plan order, so there an argument may also precede the body by its place.
+function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner),
+                               once = nothing)
     g = inner.graph
+    place = Dict{ValueId,Tuple{Bool,Int}}()
+    once === nothing || for (i, r) in enumerate(inner.recipes), v in r.outputs
+        cid = canon_id(g, v.id)
+        get!(place, cid, (!(cid in once), i))
+    end
+    runs_before(a, b) = haskey(place, a) && haskey(place, b) && place[a] < place[b]
     have = Set(canon_id(g, v.id) for v in inner.have)
     ancestors = Dict{ValueId,Set{ValueId}}()
     for r in inner.recipes
@@ -4742,7 +4832,8 @@ function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner)
         for (i, a) in enumerate(computed), b in computed[i+1:end]
             (haskey(movable, a) || haskey(movable, b) ||
              a in get(ancestors, b, Set{ValueId}()) ||
-             b in get(ancestors, a, Set{ValueId}())) || return false
+             b in get(ancestors, a, Set{ValueId}()) ||
+             runs_before(a, b)) || return false
         end
         for a in check.args
             a isa Value || continue
@@ -4758,7 +4849,8 @@ function _plate_guards_ordered(inner::Plan; movable = _plate_movable_args(inner)
             for r in inner.recipes
                 any(v -> canon_id(g, v.id) in body, r.outputs) || continue
                 all(v -> canon_id(g, v.id) in inert, r.outputs) && continue
-                all(v -> cid in get(ancestors, canon_id(g, v.id), Set{ValueId}()),
+                all(v -> cid in get(ancestors, canon_id(g, v.id), Set{ValueId}()) ||
+                         runs_before(cid, canon_id(g, v.id)),
                     r.outputs) || return false
             end
         end
@@ -4788,11 +4880,11 @@ Base.@nospecializeinfer function _plate_branch_checks(@nospecialize(arm))
         _plate_branch_checks(getfield(arm, :else_arm))
 end
 
-function _plate_guards_proven(inner::Plan, argument_types)
+function _plate_guards_proven(inner::Plan, argument_types; once = nothing)
     isempty(inner.checks) && return true
     argument_types === nothing && return false
     length(argument_types) == length(inner.have) || return false
-    _plate_guards_ordered(inner) || return false
+    _plate_guards_ordered(inner; once) || return false
     g = inner.graph
     actual = Dict(canon_id(g, v.id) => T for (v, T) in zip(inner.have, argument_types))
     types = _plate_contract_value_types(inner; have_types = actual)
