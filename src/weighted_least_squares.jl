@@ -124,9 +124,9 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         end
         return (nothing, Nothing)
     end
-    arguments = [sub(a) for a in ex.args[2:end]]
+    arguments = _runtime_collect(sub(a) for a in ex.args[2:end])
     isempty(arguments) && _ls_unknown()
-    args, argument_types = first.(arguments), last.(arguments)
+    args, argument_types = _runtime_broadcast(first, arguments), _runtime_broadcast(last, arguments)
     f === identity && length(arguments) == 1 && return only(arguments)
     result(form) = (form, _promote_op(f, argument_types...))
     if f isa _KernelSourceOp
@@ -138,9 +138,9 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         names === nothing && _ls_unknown()
         body = _pr_tail_value(prog.args[2])
         _inline_contains_return(body) && _ls_unknown()
-        return _ls_poly(body, Dict{Symbol,Any}(zip(names, args)),
+        return _ls_poly(body, _dict_from(Dict{Symbol,Any}, _zip(names, args)),
             _kernel_endpoint_source_module(f), depth + 1,
-            Dict{Symbol,Any}(zip(names, argument_types)), Dict{Symbol,Any}())
+            _dict_from(Dict{Symbol,Any}, _zip(names, argument_types)), Dict{Symbol,Any}())
     end
     if f === (-) && length(args) == 2
         args == [:observation, :location] && return result(_ls_monomial(:residual))
@@ -154,15 +154,15 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         a == _ls_scalar(1.0) && b isa Symbol && return result(b)
         b == _ls_scalar(1.0) && a isa Symbol && return result(a)
     end
-    all(a -> a isa _LSCellForm, args) || _ls_unknown()
+    _all_of(a -> a isa _LSCellForm, args) || _ls_unknown()
     f === (+) && return result(reduce(_ls_polyadd, args))
     if f === (-) && length(args) in (1, 2)
         neg = _ls_polymul(_ls_scalar(-1), last(args))
         return result(length(args) == 1 ? neg : _ls_polyadd(first(args), neg))
     end
     if f in ((*), _native_mul)
-        constants = _LSCellForm[a for a in args if all(==(:constant), keys(a))]
-        varying = _LSCellForm[a for a in args if !all(==(:constant), keys(a))]
+        constants = _LSCellForm[a for a in args if _all_of(==(:constant), keys(a))]
+        varying = _LSCellForm[a for a in args if !_all_of(==(:constant), keys(a))]
         product = isempty(varying) ? _ls_scalar(1.0) : reduce(_ls_polymul, varying)
         for c in constants
             product = _ls_polymul(c, product)
@@ -212,17 +212,17 @@ function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     inner = r.op.kernel
     ast = inner.ast
     length(r.inputs) == 3 && isempty(r.op.axis_checks) || return nothing
-    any(q -> q.effectful, inner.plan.recipes) && return nothing
+    _any_of(q -> q.effectful, inner.plan.recipes) && return nothing
     names = [_pr_param_name(a) for a in ast.args[1].args[3:end]]
-    all(a -> a isa Symbol, names) && length(names) == 3 || return nothing
+    _all_of(a -> a isa Symbol, names) && length(names) == 3 || return nothing
     evidence = _plate_contract_value_types(parent)
     atomic = typeof(r.op).parameters[2]
     cell_types = Any[_plate_contract_argument_type(get(evidence, canon_id(parent.graph, v.id), Any),
         i in atomic) for (i, v) in enumerate(r.inputs)]
     runtime = false
-    if !all(==(Float64), cell_types)
+    if !_all_of(==(Float64), cell_types)
         declared = _authored_declarations(parent.graph)
-        isempty(atomic) && all(eachindex(cell_types)) do i
+        isempty(atomic) && _all_of(eachindex(cell_types)) do i
             cell_types[i] === Float64 || cell_types[i] === Any &&
                 all(d -> !isconcretetype(d.type),
                     get(declared, canon_id(parent.graph, r.inputs[i].id), ()))
@@ -237,13 +237,13 @@ function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     _inline_contains_return(body) && return nothing
     poly = try
         first(_ls_poly(body, env, @__MODULE__, 0,
-            Dict{Symbol,Any}(zip(names, cell_types)), Dict{Symbol,Any}()))
+            _dict_from(Dict{Symbol,Any}, _zip(names, cell_types)), Dict{Symbol,Any}()))
     catch err
         err isa _LSUnsupported || rethrow()
         return nothing
     end
-    poly isa _LSCellForm && haskey(poly, :square) && all(isfinite, values(poly)) &&
-        all(p -> p in (:constant, :logscale, :square), keys(poly)) || return nothing
+    poly isa _LSCellForm && haskey(poly, :square) && _all_of(isfinite, values(poly)) &&
+        _all_of(p -> p in (:constant, :logscale, :square), keys(poly)) || return nothing
     law = (; constant = get(poly, :constant, 0.0), logscale = get(poly, :logscale, 0.0),
            square = poly[:square])
     (law, runtime)
@@ -779,8 +779,8 @@ function _ls_pending_region(g::Graph, p::Plan, pending::Vector{Recipe}, marker::
     statistics = Value[op.guard === nothing ? first(marker.inputs) : only(op.guard.outputs)]
     made = Set(canon_id(g, v.id) for r in op.fast for v in r.outputs)
     produced = Set(canon_id(g, v.id) for r in cold for v in r.outputs)
-    have = unique(v -> canon_id(g, v.id), Value[statistics;
-        (v for r in op.fast for v in r.inputs if !(canon_id(g, v.id) in made))...;
+    have = unique(v -> canon_id(g, v.id), Value[statistics...,
+        (v for r in op.fast for v in r.inputs if !(canon_id(g, v.id) in made))...,
         (v for r in cold for v in r.inputs if !(canon_id(g, v.id) in produced))...])
     outside = Set(canon_id(g, v.id) for r in pending for v in r.inputs)
     union!(outside, (canon_id(g, v.id) for v in p.want))

@@ -70,7 +70,7 @@ end
 # selected inlined call checks each argument separately, so its other
 # arguments keep their checks.
 function _rule_step_checks(check, arguments, omitted::Tuple)
-    any(a -> a in omitted, arguments) || return Any[(check, arguments)]
+    _any_of(a -> a in omitted, arguments) || return Any[(check, arguments)]
     check isa _AuthoredCallCheck || return Any[]
     Types, Names = typeof(check).parameters
     Any[(_AuthoredInputCheck{Types.parameters[i],Names[i]}(), (arguments[i],))
@@ -280,14 +280,14 @@ function _rule_region_cut(p::Plan, name::Symbol)
     region = _RuleRegion{name}(compile(ast), constants, _native_table(ast, callables), region_plan)
     names = _varnames(p)
     nm(v) = names[canon_id(g, v.id)]
-    signature = Tuple(nm(v) for v in p.have)
-    arguments = Tuple(nm(v) for v in have)
-    outputs = Tuple(nm(v) for v in p.want)
+    signature = _tuple(nm(v) for v in p.have)
+    arguments = _tuple(nm(v) for v in have)
+    outputs = _tuple(nm(v) for v in p.want)
     ret = length(outputs) == 1 ? only(outputs) : outputs
     cut_spec = (signature, ((ret, 1, arguments),), ret)
-    recipes = Tuple(
-        (length(r.outputs) == 1 ? nm(only(r.outputs)) : Tuple(map(nm, r.outputs)),
-         0, Tuple(unique(map(nm, r.inputs))))
+    recipes = _tuple(
+        (length(r.outputs) == 1 ? nm(only(r.outputs)) : _tuple(map(nm, r.outputs)),
+         0, _tuple(unique(map(nm, r.inputs))))
         for r in p.recipes)
     (cut_spec, (region,), (signature, recipes, ret))
 end
@@ -819,7 +819,7 @@ function derivative_rule(spec::KernelSpec; primal::Symbol,
             cut_spec, ops, structure = cut((inputs..., covector), want)
             used = _cut_referenced_names(cut_spec)
             # By position: the cut names its inputs in its own signature.
-            residuals = Tuple(name in used for name in cut_spec[1][1:N])
+            residuals = Tuple(name in used for name in _slice(cut_spec[1], 1:N))
             ((cut_spec[1], cut_spec[2], cut_spec[3], residuals), ops, structure)
         end
     else
@@ -928,7 +928,7 @@ function _reverse_frontier(cut_spec, covector::Symbol, inputs)
     note!(name) = name isa Symbol && !(name in dependent) && !(name in read) &&
         push!(read, name)
     for (output, _, arguments) in body
-        any(a -> a isa Symbol && a in dependent, arguments) || continue
+        _any_of(a -> a isa Symbol && a in dependent, arguments) || continue
         # Every result of a joint recipe depends on the recipe's arguments.
         # Record the names separately so none becomes a false residual that
         # preparation tries to compute before the covector is available.

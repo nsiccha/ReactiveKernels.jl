@@ -1278,7 +1278,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     if !isempty(rawargs) && rawargs[1] isa Expr &&
        rawargs[1].head === :parameters
         kwargs = rawargs[1].args
-        positional = rawargs[2:end]
+        positional = _runtime_call(getindex, rawargs, 2:length(rawargs))::Array
         if f === Base.sum && length(kwargs) == 1 &&
            Meta.isexpr(only(kwargs), :kw, 2) && only(kwargs).args[1] === :init
             args = Any[]
@@ -1509,8 +1509,8 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
         push!(ctx.stmts, Expr(:(=), tmp, Expr(:tuple, rest...)))
         tmp
     end)
-    inner = _FusedDecomposition(mod, Dict{Symbol,Any}(zip(names, bound)),
-                                Dict{Symbol,Any}(zip(names, formal_types)),
+    inner = _FusedDecomposition(mod, Dict{Symbol,Any}(_zip(names, bound)),
+                                Dict{Symbol,Any}(_zip(names, formal_types)),
                                 ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
                                 ctx.cache_apply)
     updated = _decompose_copy_update!(inner, statements, body, f, types, first(source),
@@ -1614,7 +1614,7 @@ function _traced_update_expr(ex, mod, bindings, target,
         resolved = _update_callee(mod, first(ex.args), bindings)
         resolved === nothing && return nothing
         f, ref = resolved
-        args = map(lower, ex.args[2:end])
+        args = _runtime_map(lower, ex.args[2:end])
         any(isnothing, args) && return nothing
         # logcosh is scalar math too: retaining its stable library call must
         # not prevent a traced update from reusing its owned destination.
@@ -1645,7 +1645,7 @@ function _traced_update_expr(ex, mod, bindings, target,
     elseif !(ex.head in (:block, :ref, :tuple, :if, :elseif, :&&, :||))
         return nothing
     end
-    args = map(lower, ex.args)
+    args = _runtime_map(lower, ex.args)
     any(isnothing, args) ? nothing : Expr(ex.head, args...)
 end
 
@@ -1962,7 +1962,7 @@ function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, sc
     # is its own positions.
     counts = [V <: Base.OneTo || V <: UnitRange{Int} && Meta.isexpr(s.args[2], :call, 3) &&
               s.args[2].args[1] === :(:) && s.args[2].args[2] === 1
-              for (s, (_, V)) in zip(specs, iterators)]
+              for (s, (_, V)) in _zip(specs, iterators)]
     bindings = copy(ctx.argmap)
     entry = gensym(:entry)
     for name in variables
@@ -1982,7 +1982,7 @@ function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, sc
                                entry, push!(assignable, entry), calls)
     body === nothing && return nothing
     positions = Symbol[own ? bindings[name] : gensym(:position)
-                       for (name, own) in zip(variables, counts)]
+                       for (name, own) in _zip(variables, counts)]
     function loops(ex)
         for (name, position, own, (iterator, _)) in zip(variables, positions, counts, iterators)
             domain = own ? iterator : Expr(:call, GlobalRef(Base, :OneTo),
@@ -2118,7 +2118,7 @@ function _bind_traced_fields!(ctx::_FusedDecomposition, names, value)
         # values, each evaluated once in order, with no tuple in between.
         values = [_traced_value!(ctx, (v, fieldtype(T, i)))
                   for (i, v) in enumerate(d[1].args)]
-        for (name, value) in zip(names, values)
+        for (name, value) in _zip(names, values)
             name === :_ && continue
             ctx.argmap[name], ctx.argtypes[name] = value
         end
@@ -2414,8 +2414,8 @@ function _decompose_end_indices(ctx::_FusedDecomposition, (x, Tx), idxraws)
     Tx isa Type || return nothing
     n = length(idxraws)
     endpoints = ((:end, :lastindex), (:begin, :firstindex))
-    outer = [haskey(ctx.argmap, e) ? (ctx.argmap[e], ctx.argtypes[e]) : nothing
-             for (e, _) in endpoints]
+    outer = _runtime_collect(haskey(ctx.argmap, e) ? (ctx.argmap[e], ctx.argtypes[e]) : nothing
+             for (e, _) in endpoints)
     args = Any[]
     types = Any[]
     try
@@ -2577,7 +2577,7 @@ _nested_plate_result_type(slot) = Any
 function _nonalloc_plan_result_types(kernel, argument_types)
     p = kernel.plan
     types = _nonalloc_value_types(p, argument_types)
-    Tuple(get(types, canon_id(p.graph, v.id), Any) for v in p.want)
+    _tuple(get(types, canon_id(p.graph, v.id), Any) for v in p.want)
 end
 # Static types of every value of `p`, keyed by canonical value id, from the
 # HAVE argument types.
@@ -2591,7 +2591,7 @@ function _nonalloc_value_types(p::Plan, argument_types)
         arms === nothing && continue
         joined = Dict{ValueId,Any}()
         for arm in arms
-            inputs = [get(types, canon_id(p.graph, v.id), Any) for v in arm.have]
+            inputs = _runtime_collect(get(types, canon_id(p.graph, v.id), Any) for v in arm.have)
             for (id, T) in _nonalloc_value_types(arm, inputs)
                 joined[id] = haskey(joined, id) ? typejoin(joined[id], T) : T
             end
@@ -2646,8 +2646,8 @@ function _nonalloc_plate_eltype(op::_AuthoredPlateOp{K,A}, argtypes,
         first(_declared_array_layout(declared))
     E === nothing || return E
     isconcretetype(T) && return T
-    elements = [(i in A || argtypes[i] <: Number) ? argtypes[i] : eltype(argtypes[i])
-        for i in eachindex(argtypes)]
+    elements = _runtime_collect((i in A || argtypes[i] <: Number) ? argtypes[i] : eltype(argtypes[i])
+        for i in eachindex(argtypes))
     only(_nonalloc_plan_result_types(op.kernel, elements))
 end
 function _nonalloc_plate_rank(op::_AuthoredPlateOp{K,A}, argtypes,
@@ -2682,7 +2682,7 @@ function _nonalloc_nested_plates(p::Plan, types::AbstractDict, bound)
     g = p.graph
     bound = union(bound, _readonly_bound_values(p))
     changed = false
-    recipes = map(p.recipes) do r
+    recipes = _runtime_map(p.recipes) do r
         arms = _region_arms(r.op)
         if arms !== nothing
             first, second = _nonalloc_nested_plates(arms[1], types, bound),
@@ -2943,7 +2943,7 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
         end
         j in alternating || return call
         k = _step!(prog, prog.ops[j], typeof(prog.caches[j])(nothing))
-        Expr(:if, parity, call, _step_call(k, map(a -> a isa Expr ? copy(a) : a, args)...))
+        Expr(:if, parity, call, _step_call(k, _runtime_map(a -> a isa Expr ? copy(a) : a, args)...))
     end
     # A local the loop assigns leaves it with the type of its last assignment,
     # or of its value before the loop, which it keeps when the loop runs no
@@ -3611,7 +3611,7 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
             eltype(T) in (Float32, Float64) && !_nonalloc_wide_type(T.parameters[3]) ||
             continue
         # The value's names: itself and every plain alias of it.
-        names = Set([name])
+        names = Set([name::Symbol])
         aliases = Set{Int}()
         grew = true
         while grew
@@ -4228,7 +4228,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
             _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
         return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
     end
-    shape_types = map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops), args)
+    shape_types = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops), args)
     shape_type = Union{Int,Colon}
     all(T -> T isa DataType && isconcretetype(T) &&
         (T <: shape_type || T <: Tuple{Vararg{shape_type}}), shape_types) || return call
@@ -4253,7 +4253,7 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
     function rewrite(x, reader = nothing, outer = nothing)
         if Meta.isexpr(x, :if)
             # The loop rule's choice between a carried step's two buffers.
-            arms = map(rewrite, x.args[2:end])
+            arms = _runtime_map(rewrite, x.args[2:end])
             all(splat(===), zip(arms, x.args[2:end])) && return x
             return Expr(:if, x.args[1], arms...)
         end

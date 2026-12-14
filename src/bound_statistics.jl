@@ -858,7 +858,7 @@ function _ls_recipe_source(r::Recipe)
     if r.op isa _KernelSourceOp
         return names, _ls_resolved_source(r.source, getfield(r.op, :mod), Set(names))
     elseif r.op isa Function && Meta.isexpr(r.source, :call) &&
-            all(a -> a isa Symbol, r.source.args[2:end]) && r.source.args[2:end] == names
+            _all_of(a -> a isa Symbol, r.source.args[2:end]) && r.source.args[2:end] == names
         return names, Expr(:call, r.op, names...)
     end
     nothing
@@ -963,11 +963,11 @@ function _ls_bound_product(a, b)
     _ls_product_range(x) && _ls_product_range(y) && _ls_product_range(xy) ? xy : NaN
 end
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
-    [(_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms], [_ls_scale(c, d) for c in x.offsets])
+    _runtime_collect((_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms), _runtime_collect(_ls_scale(c, d) for c in x.offsets))
 _ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
 function _ls_add(forms::Vector{Any})
     any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
-    x = _LSLinearForm(reduce(vcat, [x.terms for x in forms]), reduce(vcat, [x.offsets for x in forms]))
+    x = _LSLinearForm(reduce(vcat, _runtime_collect(x.terms for x in forms)), reduce(vcat, _runtime_collect(x.offsets for x in forms)))
     _ls_consistent(x) ? x : _LSInconsistentForm()
 end
 
@@ -1204,16 +1204,16 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, d
     dotted = elementwise || ex.head === :. || (ex.head === :call && ex.args[1] isa Union{Symbol,GlobalRef} &&
         startswith(String(ex.args[1] isa GlobalRef ? ex.args[1].name : ex.args[1]), "."))
     operands = Any[_ls_expr(p, a, env, dataonly, guarded, seen, depth, elementwise) for a in args]
-    any(o -> o === nothing, operands) && return nothing
+    _any_of(o -> o === nothing, operands) && return nothing
     if f === Base.:+
-        if all(o -> o isa _LSCoefficient, operands)
+        if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:+, (o.tree for o in operands)...))
         end
         forms = Any[_ls_affine_of(o, p) for o in operands]
-        any(isnothing, forms) && return nothing
+        _any_of(isnothing, forms) && return nothing
         return _ls_add(forms)
     elseif f === Base.:- && length(operands) in (1, 2)
-        if all(o -> o isa _LSCoefficient, operands)
+        if _all_of(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:-, (o.tree for o in operands)...))
         end
         x = _ls_affine_of(last(operands), p)
@@ -1280,9 +1280,9 @@ function _ls_structure(x::_LSLinearForm, data::Vector{ValueId}, live::Vector{Val
     index = isempty(local_terms) ? 0 : findfirst(==(x.terms[first(local_terms)][4]), data)
     slot(id::ValueId) = something(findfirst(==(id), live))
     slot((id, i)) = (slot(id), i)
-    terms = Tuple((coef(c), slot(l),
+    terms = _tuple((coef(c), slot(l),
                    m === nothing ? 0 : findfirst(==(m), data)) for (c, l, m, _) in x.terms)
-    (Tuple(local_terms), index, terms, Tuple(coef(c) for c in x.offsets))
+    (_tuple(local_terms), index, terms, _tuple(coef(c) for c in x.offsets))
 end
 
 # One bound index supplies the disjoint blocks of the gathered columns, and no
@@ -1291,7 +1291,7 @@ end
 function _ls_consistent(x::_LSLinearForm)
     local_terms = [t for t in x.terms if t[4] !== nothing]
     all(t -> t[3] === nothing, local_terms) || return false
-    length(unique(t[4] for t in local_terms)) <= 1 || return false
+    length(_runtime_call(unique, (t[4] for t in local_terms))::Vector) <= 1 || return false
     reads = [l for (_, l, _, _) in x.terms]
     allunique(reads) && isdisjoint((l for l in reads if l isa ValueId),
         (first(l) for l in reads if l isa Tuple))
@@ -1597,7 +1597,7 @@ function _ls_select_residual(g::Graph, residual::Vector{Recipe}, usable::Bool)
     for r in residual
         r.op isa _LSLocationCall || continue
         if usable
-            replaced[r.id] = Recipe(r.id, r.inputs[1:end-1], r.outputs, r.op, r.cost,
+            replaced[r.id] = Recipe(r.id, _slice(r.inputs, 1:length(r.inputs)-1), r.outputs, r.op, r.cost,
                                     r.cse_key, r.effectful, r.source)
             union!(drop, _ls_drop(r.op))
         else
@@ -1737,7 +1737,7 @@ end
 # without exemplars.
 _ls_region_exemplar_types(g::Graph, region::_LSRegion, ::Nothing) = nothing
 _ls_region_exemplar_types(g::Graph, region::_LSRegion, types::AbstractDict) =
-    Tuple(get(types, canon_id(g, v.id), valtype(v)) for v in region.literal.have)
+    _tuple(get(types, canon_id(g, v.id), valtype(v)) for v in region.literal.have)
 
 function _ls_region_program(fast::Plan, literal::Plan, statistics,
                             guarded::Vector{Value} = Value[];

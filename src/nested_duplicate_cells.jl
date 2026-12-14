@@ -135,7 +135,7 @@ _nested_rows_equal(x) = true
 function _nested_rows_equal(x::AbstractArray)
     size(x, 1) <= 1 && return true
     first_row = selectdim(x, 1, 1)
-    all(i -> isequal(selectdim(x, 1, i), first_row), 2:size(x, 1))
+    _all_of(i -> isequal(selectdim(x, 1, i), first_row), 2:size(x, 1))
 end
 
 # Whether expression `x` of a recipe's source over `names`, in the bound
@@ -330,7 +330,7 @@ Base.@nospecializeinfer function _nested_group_kernel(@nospecialize(op::_Authore
     kernel = _prepare(cell_plan, _lower_with_ops(cell_plan; inline_embedded = false)...)
     _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
-        Tuple(readable[r.id] for r in recipes))
+        _tuple(readable[r.id] for r in recipes))
 end
 
 # Cell plan `p` with recipe `r` replaced by `replacement` and `added` appended
@@ -364,19 +364,19 @@ Base.@nospecializeinfer function _nested_group_rebuild(@nospecialize(old::_Autho
                                                       atomic::Tuple)
     cell = _plate_cell_kernel(old)
     readable = _dict_from(Dict{Int,Any}, (r.id => source for (r, source) in
-                          zip(cell.plan.recipes, cell.lowered_recipes)))
+                          _zip(cell.plan.recipes, cell.lowered_recipes)))
     readable[replaced.id] = replaced
     kernel = _prepare(plan, _lower_with_ops(plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
-        Tuple(get(readable, r.id, r) for r in plan.recipes))
+        _tuple(get(readable, r.id, r) for r in plan.recipes))
     _authored_plate_op(kernel, atomic, old.axis_checks)
 end
 
 # A directly bound nested domain needs no per-cell cache. The path walker
 # below indexes the outer inputs by a common one-based row number.
 function _nested_group_bound_domain(g, recipe, known)
-    any(r -> r.op isa _AuthoredPlateOp, recipe.op.kernel.plan.recipes) || return false
+    _any_of(r -> r.op isa _AuthoredPlateOp, recipe.op.kernel.plan.recipes) || return false
     domain = _fold_domain(recipe)
     isempty(domain) && return false
     bound(v) = get(known, canon_id(g, v.id), nothing)
@@ -504,7 +504,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     # No inner cell in any lane: nothing to group.
     isempty(paths) && return nothing
     leaf(k, p) = _nested_group_descend(data[k], traced[k].atomic, keyed, p, depth + 1)
-    leaves = [[leaf(k, p) for p in paths] for k in eachindex(traced)]
+    leaves = _runtime_collect(_runtime_collect(leaf(k, p) for p in paths) for k in eachindex(traced))
     for column in leaves, (p, values) in enumerate(column)
         _cell_group_column(values) &&
             length(values) == length(first(leaves)[p]) || return nothing
@@ -527,7 +527,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         end
         sources === nothing && continue
         all(1:nlanes) do lane
-            all(s -> _nested_rows_constant(outer, s, argument, lane, ctx), sources)
+            _all_of(s -> _nested_rows_constant(outer, s, argument, lane, ctx), sources)
         end || continue
         all(eachindex(paths)) do p
             values = leaves[k][p]
@@ -535,7 +535,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
             all(lanes_of(paths[p])) do lane
                 all(sources) do s
                     rows = _nested_rows(outer, s, argument, lane, types)
-                    rows !== nothing && all(i -> 1 <= i <= rows, values)
+                    rows !== nothing && _all_of(i -> 1 <= i <= rows, values)
                 end
             end
         end || continue
@@ -555,7 +555,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
             push!(_cell_content_key(data, cell, traced[k].index) ? contents : columns, data)
         end
         groups[p] = n == 0 ? (Int[], Int[]) : isempty(keys) ? ([1], [n]) :
-                    _cell_group_lanes(Tuple(columns), (), Tuple(contents))
+                    _cell_group_lanes(_tuple(columns), (), _tuple(contents))
         total_rows += n
         total_groups += length(first(groups[p]))
     end
@@ -567,18 +567,18 @@ Base.@nospecializeinfer function _nested_cell_group_path(
     # data, so later bindings that group alike share it.
     leaf_types = Type[Vector{eltype(first(leaves[k]))} for k in eachindex(traced)]
     push!(leaf_types, Vector{Int})
-    key = (:nested_cell_groups, recipe.id, objectid(recipe.op), Tuple(path),
-           Tuple((t.index, t.position, Tuple(t.atomic)) for t in traced),
-           Tuple(dropped), Tuple(exempt), Tuple(keyed), Tuple(leaf_types))
+    key = (:nested_cell_groups, recipe.id, objectid(recipe.op), _tuple(path),
+           _tuple((t.index, t.position, _tuple(t.atomic)) for t in traced),
+           _tuple(dropped), _tuple(exempt), _tuple(keyed), _tuple(leaf_types))
     rewrite = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if rewrite === nothing
         # The grouped caches and the counts, one value per plan: `held[l]` as
         # `plans[l]` holds them (one lane of each keyed level above it), `top`
         # as the bound plate receives them.
-        names = Symbol[[plate.inputs[t.index].name for t in traced]..., :multiplicity]
-        held = [Value[Value(Symbol(pointwise.name, :_grouped_, name),
+        names = Symbol[_runtime_collect(plate.inputs[t.index].name for t in traced)..., :multiplicity]
+        held = _runtime_collect(Value[Value(Symbol(pointwise.name, :_grouped_, name),
                             _nested_group_type(T, count(keyed[l+1:end])))
-                      for (name, T) in zip(names, leaf_types)] for l in 1:depth]
+                      for (name, T) in zip(names, leaf_types)] for l in 1:depth)
         top = Value[value!(g, Symbol(:bound_plate_, pointwise.name, :_grouped_, name),
                            _nested_group_type(T, count(keyed)))
                     for (name, T) in zip(names, leaf_types)]
@@ -588,11 +588,11 @@ Base.@nospecializeinfer function _nested_cell_group_path(
         order = Int[kept..., (t.index for t in traced)...]
         kernel = _nested_group_kernel(qop, order)
         position = Dict(index => p for (p, index) in enumerate(order))
-        axis_checks = Tuple(Tuple(position[index] for index in group if haskey(position, index))
+        axis_checks = _tuple(_tuple(position[index] for index in group if haskey(position, index))
                             for group in qop.axis_checks)
-        axis_checks = Tuple(group for group in axis_checks if !isempty(group))
-        replacement_op = _authored_plate_op(kernel, Tuple(1:length(kept)), axis_checks)
-        replaced = Recipe(plate.id, (plate.inputs[kept]..., held[depth]...),
+        axis_checks = _tuple(group for group in axis_checks if !isempty(group))
+        replacement_op = _authored_plate_op(kernel, _tuple(1:length(kept)), axis_checks)
+        replaced = Recipe(plate.id, (_slice(plate.inputs, kept)..., held[depth]...),
                           plate.outputs, replacement_op, plate.cost, nothing, false,
                           plate.source)
         # Each enclosing plate receives the new values from the plan above it,
@@ -604,7 +604,7 @@ Base.@nospecializeinfer function _nested_cell_group_path(
             old_atomic = _nested_group_atomic(enclosing_recipe.op)
             n = length(enclosing_recipe.inputs)
             new_atomic = keyed[l] ? old_atomic :
-                Tuple(vcat(collect(old_atomic), collect(n+1:n+length(appended))))
+                _tuple(vcat(collect(old_atomic), collect(n+1:n+length(appended))))
             rebuilt = _nested_group_rebuild(enclosing_recipe.op, newplan, replaced,
                                             new_atomic)
             replaced = Recipe(enclosing_recipe.id, (enclosing_recipe.inputs..., appended...),

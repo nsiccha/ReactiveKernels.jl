@@ -99,7 +99,7 @@ function _may_batch_plates(p::Plan, exemplar_types)
     for r in q.recipes
         _region_arms(r.op) === nothing || return true
         plate, inputs = r.op isa _AuthoredPlateOp ? (r.op, r.inputs) :
-            r.op isa _AuthoredPlateCellOp ? (r.op.plate, r.inputs[2:end]) : (nothing, nothing)
+            r.op isa _AuthoredPlateCellOp ? (r.op.plate, _slice(r.inputs, 2:length(r.inputs))) : (nothing, nothing)
         plate isa _AuthoredPlateOp && _plate_batch_candidate(plate) || continue
         types === nothing && (types = _readonly_value_types(q, exemplar_types))
         _plate_batch_plan(q, plate, inputs, types) === nothing || return true
@@ -145,7 +145,7 @@ end
 # typing.
 _plate_batch_candidate(r::Recipe) = _plate_batch_candidate(r.op)
 _plate_batch_candidate(op::_AuthoredPlateOp) = _plate_batching_enabled() &&
-    any(_batch_has_product, getfield(op.kernel, :plan).recipes)
+    _any_of(_batch_has_product, getfield(op.kernel, :plan).recipes)
 _batch_has_product(q::Recipe) = q.op === Base.:* || _batch_source_has_product(q.source)
 _batch_source_has_product(ex) = ex isa Expr && ((ex.head === :call && length(ex.args) >= 3 &&
     _batch_star(ex.args[1])) || any(_batch_source_has_product, ex.args))
@@ -178,7 +178,7 @@ function _plate_batch_plan(p::Plan, op::_AuthoredPlateOp, values, types)
     atomic = (typeof(op)::DataType).parameters[2]
     outer = Any[get(types, canon_id(g, v.id), Any) for v in values]
     length(outer) == length(inner.have) || return nothing
-    all(T -> T isa Type && isconcretetype(T), outer) || return nothing
+    _all_of(T -> T isa Type && isconcretetype(T), outer) || return nothing
     arguments = Any[_plate_argument_type(T, position in atomic) for (position, T) in enumerate(outer)]
     cell_types = _uninferred_values!(_UninferredValue[], inner, arguments, Symbol[], false)
     kinds = Dict{ValueId,Tuple{Symbol,Any}}()
@@ -199,7 +199,7 @@ function _plate_batch_plan(p::Plan, op::_AuthoredPlateOp, values, types)
             return nothing
         end
     end
-    any(_batch_varies, inputs) || return nothing
+    _any_of(_batch_varies, inputs) || return nothing
     steps = _PlateBatchStep[]
     residual = Int[]
     by_cell = Set{ValueId}()
@@ -209,14 +209,14 @@ function _plate_batch_plan(p::Plan, op::_AuthoredPlateOp, values, types)
         q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp,_SharedCall} && return nothing
         output = canon_id(cg, only(q.outputs).id)
         ins = ValueId[canon_id(cg, v.id) for v in q.inputs]
-        all(cid -> haskey(kinds, cid) || cid in by_cell, ins) || return nothing
+        _all_of(cid -> haskey(kinds, cid) || cid in by_cell, ins) || return nothing
         T = get(cell_types, output, Any)
-        if !any(cid -> cid in by_cell || _batch_varies(first(kinds[cid])), ins)
+        if !_any_of(cid -> cid in by_cell || _batch_varies(first(kinds[cid])), ins)
             # A plate invariant: computed once, above the cells.
             kinds[output] = (_batch_shared_kind(T), T)
             continue
         end
-        step = q.effectful || any(in(by_cell), ins) ? nothing :
+        step = q.effectful || _any_of(in(by_cell), ins) ? nothing :
             _plate_batch_step(q, index, output, ins, kinds)
         if step !== nothing && T isa Type && isconcretetype(T) &&
            (step.kind === :scalar ? T <: Number : T <: AbstractVector{<:Number})
@@ -229,7 +229,7 @@ function _plate_batch_plan(p::Plan, op::_AuthoredPlateOp, values, types)
             push!(by_cell, output)
         end
     end
-    any(step -> step.products > 0, steps) || return nothing
+    _any_of(step -> step.products > 0, steps) || return nothing
     batched = Dict(step.output => step.kind for step in steps)
     reads = Dict{ValueId,Symbol}()
     for index in residual, v in inner.recipes[index].inputs
@@ -264,7 +264,7 @@ function _plate_batch_step(q::Recipe, index::Int, output::ValueId, ins, kinds)
         ref === nothing && return nothing
         params = Symbol[Symbol("#batch_argument#", j) for j in eachindex(ins)]
         source = Expr(:call, ref, params...)
-        mod = parentmodule(op)
+        mod = _parentmodule(op)
     else
         return nothing
     end
@@ -299,7 +299,7 @@ function _batch_expand_dot(ex, mod::Module)
     any(isnothing, args) ? nothing : Expr(expanded.head, args...)
 end
 function _batch_function_ref(f::Function)
-    m, name = parentmodule(f), nameof(f)
+    m, name = _parentmodule(f), _nameof(f)
     isdefined(m, name) && getglobal(m, name) === f ? GlobalRef(m, name) : nothing
 end
 
@@ -397,7 +397,7 @@ function _batch_module(c::_BatchContext, ex)
 end
 
 _batch_parts(c, args) = (parts = Any[_batch_expr(c, a) for a in args];
-                         any(isnothing, parts) ? nothing : parts)
+                         _any_of(isnothing, parts) ? nothing : parts)
 _batch_eltype(kind, T) = T === nothing ? nothing :
     kind === :vector || kind === :invvec ? eltype(T) : T
 _batch_vector_type(E) = E isa Type && isconcretetype(E) ? Vector{E} : nothing
@@ -405,7 +405,7 @@ _batch_vector_type(E) = E isa Type && isconcretetype(E) ? Vector{E} : nothing
 # A shared value computed inside a cell's statement, typed from its operands.
 function _batch_shared_call(f, ex, parts)
     types = Any[last(part) for part in parts]
-    all(T -> T isa Type, types) || return nothing
+    _all_of(T -> T isa Type, types) || return nothing
     R = Core.Compiler.return_type(f, Tuple{types...})
     R isa Type && isconcretetype(R) || return nothing
     (_batch_shared_kind(R), ex, R)
@@ -415,7 +415,7 @@ end
 function _batch_broadcast(c::_BatchContext, f, args, rebuild)
     parts = _batch_parts(c, args)
     parts === nothing && return nothing
-    any(part -> _batch_varies(first(part)), parts) || return nothing
+    _any_of(part -> _batch_varies(first(part)), parts) || return nothing
     batched = Any[]
     for (kind, ex, _) in parts
         # A shared matrix, or any other shared value, in a cell's broadcast has
@@ -423,7 +423,7 @@ function _batch_broadcast(c::_BatchContext, f, args, rebuild)
         _symbol_in(kind, (:invmat, :inv)) && return nothing
         push!(batched, kind === :invvec ? _batch_transpose(ex) : ex)
     end
-    vector = any(part -> _symbol_in(first(part), (:vector, :invvec)), parts)
+    vector = _any_of(part -> _symbol_in(first(part), (:vector, :invvec)), parts)
     E = _batch_result(f, Any[_batch_eltype(first(part), last(part)) for part in parts])
     (vector ? :vector : :scalar, rebuild(batched), vector ? _batch_vector_type(E) : E)
 end
@@ -432,7 +432,7 @@ _batch_dot(op::Symbol, a, b) = Expr(:call, op, a, b)
 _batch_transpose(ex) = Expr(:call, GlobalRef(Base, :transpose), ex)
 # The concrete type of `f` over element types `types`, or `nothing`.
 function _batch_result(f, types)
-    all(T -> T isa Type, types) || return nothing
+    _all_of(T -> T isa Type, types) || return nothing
     R = Core.Compiler.return_type(f, Tuple{types...})
     R isa Type && isconcretetype(R) ? R : nothing
 end
@@ -482,7 +482,7 @@ function _batch_call(c::_BatchContext, callee, f, args)
     end
     parts = _batch_parts(c, args)
     parts === nothing && return nothing
-    if !any(part -> _batch_varies(first(part)), parts)
+    if !_any_of(part -> _batch_varies(first(part)), parts)
         return _batch_shared_call(f, Expr(:call, callee, (part[2] for part in parts)...), parts)
     end
     f === Base.vec && length(parts) == 1 && first(parts[1]) === :vector && return parts[1]
@@ -512,7 +512,7 @@ function _batch_call(c::_BatchContext, callee, f, args)
     f === Base.:/ && length(parts) == 2 && return _batch_divide(parts...)
     # Any other function of the cell's numbers: one call per cell, a broadcast,
     # each shared value read whole.
-    any(part -> first(part) === :vector, parts) && return nothing
+    _any_of(part -> first(part) === :vector, parts) && return nothing
     R = _batch_result(f, Any[last(part) for part in parts])
     R !== nothing && R <: Number || return nothing
     batched = Any[_symbol_in(first(part), (:invvec, :invmat, :inv)) ?

@@ -72,7 +72,7 @@ function _vector_tail_repeats(statements, k::Int)
     bound = Set{Symbol}()
     all(st -> _vector_tail_reads_bound!(bound, st, assigned), statements)
 end
-_vector_tail_stores(statements::AbstractVector) = any(_vector_tail_stores, statements)
+_vector_tail_stores(statements::AbstractVector) = _any_of(_vector_tail_stores, statements)
 _vector_tail_stores(node) = false
 function _vector_tail_stores(node::Expr)
     node.head in (:quote, :inert) && return false
@@ -84,7 +84,7 @@ function _vector_tail_stores(node::Expr)
     node.head !== :(=) && endswith(string(node.head), '=') && return true
     if node.head === :call && !isempty(node.args)
         f = node.args[1]
-        name = f isa GlobalRef ? f.name : f isa Function ? nameof(f) : f
+        name = f isa GlobalRef ? f.name : f isa Function ? _nameof(f) : f
         name isa Symbol && name !== :! && endswith(string(name), '!') && return true
     end
     any(_vector_tail_stores, node.args)

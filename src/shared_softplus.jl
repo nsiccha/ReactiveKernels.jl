@@ -224,11 +224,11 @@ function _vector_safe_cell(ex, callable = Returns(nothing), safe_function = _vec
         value === nothing && (value = callable(ex.args[1]))
         value === nothing && return false
         safe_function(something(value)) || return _vector_compiles(ex, callable)
-        return all(arg -> _vector_safe_cell(arg, callable, safe_function), @view ex.args[2:end])
+        return _all_of(arg -> _vector_safe_cell(arg, callable, safe_function), @view ex.args[2:end])
     elseif head === :ref
         return length(ex.args) == 2 && ex.args[1] === _CONSTANTS_ARG
     elseif head in (:block, :(=), :local, :let, :tuple, :(::))
-        return all(arg -> _vector_safe_cell(arg, callable, safe_function), ex.args)
+        return _all_of(arg -> _vector_safe_cell(arg, callable, safe_function), ex.args)
     end
     false
 end

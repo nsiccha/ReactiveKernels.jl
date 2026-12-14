@@ -937,7 +937,7 @@ function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
             boundary[v.id] = old.values[cid]
         elseif !(cid in joined)
             push!(joined, cid)
-            args = map(ports) do port
+            args = _runtime_map(ports) do port
                 input = Value{valtype(port)}(_next_value_id(), port.name, port.declaration)
                 boundary[port.id] = input
                 input
@@ -952,7 +952,7 @@ function _plan_alias_boundary(p::Plan, requested::Vector{Value}, groups)
     replace(v::Value) = get(representatives, canon_id(old, v.id), v)
     for check in p.checks
         input = get(representatives, canon_id(old, check.input), nothing)
-        args = map(a -> a isa Value ? replace(a) : a, check.args)
+        args = _runtime_map(a -> a isa Value ? replace(a) : a, check.args)
         push!(g.checks, InputCheck(input === nothing ? check.input : input.id, check.f, args))
     end
     for r in p.recipes

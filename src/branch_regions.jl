@@ -59,7 +59,7 @@ function _branch_arm_has_region(@nospecialize(arm))
 end
 function _branch_spec_has_region(@nospecialize(spec))
     spec === nothing && return false
-    any(q -> q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
+    _any_of(q -> q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
              _embedded_kernel(q.op) !== nothing, _plate_arm_plan(spec).recipes)
 end
 function _branch_has_region(@nospecialize(branch::_KernelBranch))
@@ -194,7 +194,7 @@ function _branch_region_program(region::_BranchRegion, r::Recipe, g::Graph,
     statements(armplan, offset) = begin
         ids = value_ids === nothing ? nothing : Dict{Symbol,ValueId}()
         types = input_types === nothing ? nothing :
-            Tuple(get(input_types, canon_id(g, v.id), valtype(v)) for v in armplan.have)
+            _tuple(get(input_types, canon_id(g, v.id), valtype(v)) for v in armplan.have)
         ast, constants, ops, recipes = _lower_with_ops(armplan; recycle,
             value_ids = ids, exemplar_types = types, plate_lanes, kwargs...)
         args = Any[by_id[canon_id(g, v.id)] for v in armplan.have]

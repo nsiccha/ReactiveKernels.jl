@@ -288,7 +288,7 @@ function _ad_native_callables(kernel::PreparedKernel)
     # and the original positional ABI; remove only unused plate/scan metadata
     # from this internal native call. A transform that accesses the table
     # dynamically conservatively retains the whole table.
-    ntuple(length(ops)) do index
+    _ntuple(length(ops)) do index
         op = ops[index]
         op isa Union{_AuthoredScanOp,_AuthoredPlateOp} && !(index in used) ? nothing : op
     end
@@ -480,7 +480,7 @@ _bound_leaf_paths(value) =
 
 function _unique_symbols(names)
     seen = Set{Symbol}()
-    Tuple(map(names) do name
+    Tuple(_runtime_map(names) do name
         unique, suffix = name, 1
         while unique in seen
             suffix += 1
@@ -1000,7 +1000,7 @@ function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbo
     t_in, f_in = copy(tainted), copy(have_free)
     # The iterated collections are evaluated once, before the first iteration.
     function walk_iteration(x)
-        Meta.isexpr(x, :block) && return Expr(:block, map(walk_iteration, x.args)...)
+        Meta.isexpr(x, :block) && return Expr(:block, _runtime_map(walk_iteration, x.args)...)
         Meta.isexpr(x, :(=), 2) || return x
         collection, collection_tainted, collection_free = _ad_na_walk(x.args[2],
             tainted, have_free, constants, ops, caches, slots, fold_values)
@@ -1015,11 +1015,11 @@ function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbo
         t, f = copy(t_in), copy(f_in)
         _ad_na_walk(body, t, f, constants, ops, caches, _ADNASlots(), copy(fold_values))
         t_next = union(t_in, intersect(t, assigned))
-        f_next = setdiff(f_in, setdiff(assigned, f))
+        f_next = setdiff(f_in, _runtime_call(setdiff, assigned, f)::AbstractSet)
         t_next == t_in && f_next == f_in && break
         t_in, f_in = t_next, f_next
     end
-    loop_free = setdiff(f_in, assigned)
+    loop_free = _runtime_call(setdiff, f_in, assigned)::AbstractSet
     new_body, _, _ = _ad_na_walk(body, copy(t_in), loop_free, constants, ops, caches,
                                  slots, fold_values)
     copy!(tainted, t_in)
@@ -1211,7 +1211,7 @@ Base.@nospecializeinfer function _ad_na_cell_cache(@nospecialize(slot), inactive
 end
 
 function _ad_na_caches(kernel, slots, expanded)
-    ntuple(length(kernel.caches)) do i
+    _ntuple(length(kernel.caches)) do i
         i in slots.elided && return nothing
         if haskey(slots.inactive, i)
             return _ad_na_cell_cache(kernel.caches[i], slots.inactive[i])
@@ -1301,7 +1301,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     end
     ad_caches = _ad_na_caches(kernel, cache_plan, expanded)
     if swept !== nothing && !plate_reverse
-        inactive = setdiff(Set(have_syms), have_syms[collect(_ad_selector_indices(active_selector))])
+        inactive = _runtime_call(setdiff, Set(have_syms), have_syms[_runtime_collect(_ad_selector_indices(active_selector))])::Set
         _ad_ordered_columns!(new_stmts, swept.args[2].args, ops, inactive)
     end
     folded = Int[x.step for x in fold_values]
@@ -1324,7 +1324,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         end
         rewritten = first(_pr_inline_plate_programs(_extract_plate_programs(rewritten),
             (; constants = ad_constants, callables = ops),
-            have_syms[collect(_ad_selector_indices(active_selector))]; tape_slot))
+            have_syms[_runtime_collect(_ad_selector_indices(active_selector))]; tape_slot))
         ad_caches = (ad_caches..., slots...)
         ops = _pr_probe_callables(ops, sites)
     end

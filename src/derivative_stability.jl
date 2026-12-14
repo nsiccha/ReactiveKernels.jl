@@ -444,14 +444,14 @@ _report_derivative_findings(kind, pairs, program, ::Val{:ignore}, value) = nothi
 function _report_derivative_findings(kind, pairs, program, ::Val{:warn}, value)
     for (derivative, findings) in _findings_by_derivative(pairs)
         id = (:derivative_finding, kind, derivative.func, derivative.mode,
-              map(f -> (f.kind, f.callee, f.sweep, f.frames), findings))
+              _runtime_map(f -> (f.kind, f.callee, f.sweep, f.frames), findings))
         @warn _derivative_message(kind, derivative, findings, program) _group =
             :type_stability maxlog = 1 _id = id
     end
 end
 function _report_derivative_findings(kind, pairs, program, ::Val{:error}, value)
-    messages = [_derivative_message(kind, derivative, findings, program)
-                for (derivative, findings) in _findings_by_derivative(pairs)]
+    messages = _runtime_collect(_derivative_message(kind, derivative, findings, program)
+                for (derivative, findings) in _findings_by_derivative(pairs))
     isempty(messages) && return nothing
     if value isa _ADEvaluationFailure
         cause = sprint(showerror, value.exception; context = :limit => true)

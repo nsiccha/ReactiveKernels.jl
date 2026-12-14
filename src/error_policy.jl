@@ -29,7 +29,7 @@ function _kernel_base_or_core_callee(callee, mod)
         (isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing) :
         mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing
     binding isa Union{Function,Type} &&
-        Base.moduleroot(parentmodule(binding)) in (Base, Core)
+        Base.moduleroot(_parentmodule(binding)) in (Base, Core)
 end
 
 function _kernel_ignore_throw_source(ex, mod, names; statement = false)

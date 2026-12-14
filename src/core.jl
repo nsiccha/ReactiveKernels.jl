@@ -414,10 +414,10 @@ function _companion_call_body(@nospecialize(R), forwarded)
     environment = gensym(:captures)
     setup = Any[Expr(:(=), environment,
                      Expr(:call, GlobalRef(Core, :getfield), :f, QuoteNode(:captures)))]
-    append!(setup, (Expr(:(=), temporary, arg) for (temporary, arg) in zip(temporaries, forwarded)))
+    append!(setup, (Expr(:(=), temporary, arg) for (temporary, arg) in _zip(temporaries, forwarded)))
     push!(setup, Expr(:(=), argnames[1], environment))
     append!(setup, (Expr(:(=), name, temporary)
-                    for (name, temporary) in zip(argnames[2:end], temporaries)))
+                    for (name, temporary) in _zip(argnames[2:end], temporaries)))
     Expr(:block, Expr(:meta, :inline), setup..., body)
 end
 

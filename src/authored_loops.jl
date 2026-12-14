@@ -309,7 +309,7 @@ function _kernel_plate_loop_slice(statements, index, name, mod)
         changed = false
         for j in eachindex(statements)
             keep[j] && continue
-            isdisjoint(writes[j], needed) && continue
+            _runtime_call(isdisjoint, writes[j], needed)::Bool && continue
             keep[j] = true
             _kernel_loop_symbols!(needed, statements[j])
             changed = true
@@ -665,7 +665,7 @@ function _kernel_scan_loop_statements(statement::Expr, mod, line)
     end
 
     summaries = _kernel_scan_statement_summaries(statements, index)
-    reads = _history_statement_reads(carried, index, last.(summaries))
+    reads = _history_statement_reads(carried, index, _runtime_broadcast(last, summaries))
     _history_has_reads(reads) && return append!(result,
         _kernel_scan_history_folds(statements, summaries, reads, index, domain,
             carried, depth, seed_names, fresh, mod, line))

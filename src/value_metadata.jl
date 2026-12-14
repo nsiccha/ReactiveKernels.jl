@@ -144,7 +144,7 @@ end
 # return; it does nothing and is skipped.
 # No input value, branch condition or arm is evaluated by this analysis.
 Base.@nospecializeinfer function _type_constant_bool(@nospecialize(f), types)
-    all(isconcretetype, types) || return nothing
+    _all_of(isconcretetype, types) || return nothing
     inferred = Base.code_typed(f, Tuple{types...})
     length(inferred) == 1 || return nothing
     code = filter(statement -> statement !== nothing, first(only(inferred)).code)
@@ -189,9 +189,9 @@ end
 
 function _recipe_value_metadata(r::Recipe, args)
     OS = OutputSignatures
-    unknown() = fill(OS.ValueInfo(), length(r.outputs))
+    unknown() = fill(OutputSignatures.ValueInfo(), length(r.outputs))
     length(r.outputs) == 1 && !r.effectful || return unknown()
-    selected = _type_selected_branch(r, map(OS.type_bound, args))
+    selected = _type_selected_branch(r, _runtime_map(OS.type_bound, args))
     selected === nothing || return _recipe_value_metadata(selected.recipe,
         OS.ValueInfo[args[i] for i in selected.positions])
     if r.op isa _BoundConstant
@@ -204,7 +204,7 @@ function _recipe_value_metadata(r::Recipe, args)
         domain.status === :incompatible && return unknown()
         axes = OS.value_axes(domain.value)
         axes === nothing && return unknown()
-        types = map(OS.type_bound, args)
+        types = _runtime_map(OS.type_bound, args)
         T = _cell_plate_output_type(op, types)
         T <: AbstractArray || return [OS.ValueInfo(; axes)]
         E = eltype(T)

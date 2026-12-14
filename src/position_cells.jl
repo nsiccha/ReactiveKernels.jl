@@ -195,5 +195,5 @@ end
 function _position_cell_kernel(plan::Plan, readable)
     kernel = _prepare(plan, _lower_with_ops(plan; inline_embedded = false)...)
     _prepared_kernel(kernel.f, kernel.constants, kernel.callables, kernel.inputs,
-        kernel.outputs, kernel.plan, kernel.ast, Tuple(readable[q.id] for q in plan.recipes))
+        kernel.outputs, kernel.plan, kernel.ast, _tuple(readable[q.id] for q in plan.recipes))
 end

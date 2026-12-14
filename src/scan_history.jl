@@ -46,7 +46,7 @@ function _history_interval(ex, loopvar, env)
     (Meta.isexpr(ex, :call) && length(ex.args) >= 2) || return nothing
     f = ex.args[1]
     ivs = Any[_history_interval(x, loopvar, env) for x in ex.args[2:end]]
-    any(isnothing, ivs) && return nothing
+    _any_of(isnothing, ivs) && return nothing
     f === :+ && return foldl(_history_iv_add, ivs)
     f === :- && length(ivs) == 1 && return _history_iv_neg(only(ivs))
     f === :- && length(ivs) == 2 && return _history_iv_add(ivs[1], _history_iv_neg(ivs[2]))
@@ -199,7 +199,7 @@ function _history_statement_reads(states, loopvar, statements)
     for st in statements
         union!(locals, st.defines)
     end
-    return map(statements) do st
+    return _runtime_map(statements) do st
         loc, cur, lag, hist = Set{Symbol}(), Set{Symbol}(), Set{Symbol}(), Set{Symbol}()
         for r in st.reads
             _history_local_reads!(loc, r, locals)
@@ -213,7 +213,7 @@ function _history_statement_reads(states, loopvar, statements)
     end
 end
 
-_history_has_reads(reads) = any(r -> !isempty(r.history), reads)
+_history_has_reads(reads) = _any_of(r -> !isempty(r.history), reads)
 
 # Both front ends expose one recurrence result through named columns. The
 # projection is itself a transparent, retained plate, not a replay of the step.

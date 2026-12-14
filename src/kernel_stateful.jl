@@ -973,9 +973,9 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
     # merge copies these fresh endpoints into the extracted graph.
     push!(builder_body, Expr(:ref, KernelSpec, (endpoint_vars[m.name] for m in endpoints)...))
     builder = Expr(:->, Expr(:tuple, owner_var, bindings_var), Expr(:block, builder_body...))
-    arg_meta = Tuple(m.name => Tuple(first.(endpoint_formals[m.name])) for m in endpoints)
-    Expr(:call, _KernelEndpointTemplates, QuoteNode(Tuple(binding_names)),
-         QuoteNode(Tuple(m.name for m in endpoints)), QuoteNode(arg_meta), builder)
+    arg_meta = _tuple(m.name => _tuple(first.(endpoint_formals[m.name])) for m in endpoints)
+    Expr(:call, _KernelEndpointTemplates, QuoteNode(_tuple(binding_names)),
+         QuoteNode(_tuple(m.name for m in endpoints)), QuoteNode(arg_meta), builder)
 end
 
 # The callee of an in-place endpoint call (`_kernel_endpoint_in_place_call!`):

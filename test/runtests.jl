@@ -439,6 +439,7 @@ const _MATRIX_CORE_TESTS = (
     "test_precompiled_prepared.jl",
     "test_precompiled_source_companions.jl",
     "test_precompiled_construction.jl",
+    "test_preparation_invalidation.jl",
     "test_precompiled_guarded_plan.jl",
     "test_image_names.jl",
     "test_position_batching.jl",

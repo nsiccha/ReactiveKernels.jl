@@ -275,7 +275,7 @@ Base.@nospecializeinfer function _weighted_cell_kernel(@nospecialize(op::_Author
     kernel = _prepare(cell_plan, _lower_with_ops(cell_plan; inline_embedded = false)...)
     kernel = _prepared_kernel(kernel.f, kernel.constants, kernel.callables,
         kernel.inputs, kernel.outputs, kernel.plan, kernel.ast,
-        Tuple(readable[r.id] for r in recipes))
+        _tuple(readable[r.id] for r in recipes))
     _authored_plate_op(kernel, typeof(op).parameters[2], op.axis_checks)
 end
 
@@ -329,7 +329,7 @@ function _cell_gather_schedule(gathers, index_data, n)
         next_gain = gain
         for id in maps
             id in chosen && continue
-            keys = (map(i -> columns[i], chosen)..., columns[id])
+            keys = (_runtime_map(i -> columns[i], chosen)..., columns[id])
             starts = _consecutive_run_starts(keys, n)
             score = _index_run_gain(n, length(starts), length(positions) + length(by_map[id]))
             score > next_gain || continue
@@ -361,7 +361,7 @@ function _cell_lazy_broadcast(f, types)
     all(T -> isconcretetype(T) && T <: Union{_PartialPlateScalar,Vector,BC.Broadcasted}, types) ||
         return Any
     fn = BC.broadcasted
-    refs = map(_ -> Vector{Float64}, types)
+    refs = _runtime_map(_ -> Vector{Float64}, types)
     hasmethod(fn, Tuple{typeof(f), types...}) || return Any
     which(fn, (typeof(f), types...)) === which(fn, (typeof(identity), refs...)) || return Any
     T = Base.promote_op(fn, typeof(f), types...)
@@ -392,7 +392,7 @@ function _cell_broadcast_wrapper(f, T)
     length(body) == 2 || return false
     call, ret = code[body[1]], code[body[2]]
     Meta.isexpr(call, :call, 3) || return false
-    callee, op, operand = map(resolve, call.args)
+    callee, op, operand = _runtime_map(resolve, call.args)
     callee === GlobalRef(Base, :broadcast_preserving_zero_d) &&
         op isa GlobalRef && operand === Core.SlotNumber(2) &&
         ret isa Core.ReturnNode && ret.val === Core.SSAValue(body[1]) || return false
@@ -425,7 +425,7 @@ function _cell_group_broadcast_inputs(r, ctx)
         if _cell_broadcasted(ex)
             f = _cell_binding(ex.args[2], mod)
             f isa Function && !_native_callee_shadowed(ex.args[2], params) || return Any
-            return _cell_lazy_broadcast(f, map(infer, ex.args[3:end]))
+            return _cell_lazy_broadcast(f, _runtime_map(infer, ex.args[3:end]))
         end
         t = _cell_constant_number(ex, params, mod)
         t === nothing || return t
@@ -635,7 +635,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
             union!(read, (canon_id(inner.graph, v.id) for v in r.inputs))
     end
     reads(index) = canon_id(inner.graph, inner.have[index].id) in read
-    indices_key = Tuple(index_data(q) for (_, q) in gathers)
+    indices_key = _tuple(index_data(q) for (_, q) in gathers)
     keys, contents = AbstractVector[], AbstractVector[]
     for (i, data) in columns
         reads(i) || continue
@@ -643,7 +643,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
     end
     append!(keys, bound_data(v) for v in sources.leaves)
     lanes, counts = isempty(indices_key) && isempty(keys) && isempty(contents) ?
-        ([1], [n]) : _cell_group_lanes(Tuple(keys), indices_key, Tuple(contents))
+        ([1], [n]) : _cell_group_lanes(_tuple(keys), indices_key, _tuple(contents))
     weighted = _cell_weight_pays(n, length(lanes), inner, log_mass)
     # Weighting removes duplicate rows; gather runs can still share loads
     # and reverse accumulations among the representatives of different rows.
@@ -674,10 +674,10 @@ Base.@nospecializeinfer function _cell_group_recipe(
     # vectors and gathers, never from the data, so later bindings that group
     # this plate alike share it (and their compiled template).
     key = (:cell_groups, recipe.id, objectid(op), reducer, linear_axes !== nothing,
-           Tuple(first.(columns)), Tuple(first.(gathers)), selected,
-           Tuple(eltype(last(c)) for c in columns), Tuple(eltype(index_data(q)) for (_, q) in gathers),
-           Tuple((v.id, eltype(bound_data(v))) for v in sources.leaves),
-           Tuple((r.id, Tuple(used)) for (r, used) in sources.steps))
+           _tuple(first.(columns)), _tuple(first.(gathers)), selected,
+           _tuple(eltype(last(c)) for c in columns), _tuple(eltype(index_data(q)) for (_, q) in gathers),
+           _tuple((v.id, eltype(bound_data(v))) for v in sources.leaves),
+           _tuple((r.id, _tuple(used)) for (r, used) in sources.steps))
     rewrite = rewrites === nothing ? nothing : _plate_rewrite(rewrites, key)
     if rewrite === nothing
         replacement = log_mass ? op : _cell_group_kernel(op)
@@ -736,7 +736,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
         push!(stale, canon_id(g, source.id))
         canon_id(g, v.id) in emitted && return v
         push!(emitted, canon_id(g, v.id))
-        lane_data = eltype(data)[data[i] for i in lanes]
+        lane_data = _runtime_call(collect, eltype(data), (data[i] for i in lanes))::Vector
         add_constant!(v, lane_data)
         v
     end
@@ -765,7 +765,7 @@ Base.@nospecializeinfer function _cell_group_recipe(
         constant!(v, bound_data(v))
     end
     for (r, used) in sources.steps
-        args = Tuple(j in used ? compact[canon_id(g, v.id)] : v for (j, v) in enumerate(r.inputs))
+        args = _tuple(j in used ? compact[canon_id(g, v.id)] : v for (j, v) in enumerate(r.inputs))
         id = canon_id(g, only(r.outputs).id)
         push!(expansion, Recipe(fresh(), args, (compact[id],), r.op, r.cost, nothing, false, r.source))
         push!(stale, id)
@@ -791,10 +791,10 @@ Base.@nospecializeinfer function _cell_group_recipe(
                 total.cost, nothing, false, Expr(:call, :sum, output.name))
         end
     end
-    push!(expansion, Recipe(recipe.id, Tuple(arguments), (output,),
+    push!(expansion, Recipe(recipe.id, _tuple(arguments), (output,),
         replacement, recipe.cost, nothing, false, recipe.source))
     # The replaced gathers and bound vectors, and what only they read.
-    _cell_group_drop_unread!(g, recipes, vcat(expansion, pending), want, stale)
+    _cell_group_drop_unread!(g, recipes, _runtime_call(vcat, expansion, pending)::Vector, want, stale)
     (; expansion, key)
 end
 
