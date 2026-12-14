@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.35
+
+- `chinese_restaurant_process(alpha, n)`, exported from
+  `DistributionKernelSources` with its extracted
+  `chinese_restaurant_process_logdensity(observed, alpha, n)`: the law of a
+  random partition of `1:n` with concentration `alpha`, over a vector of
+  cluster labels numbered in order of first appearance. Labels numbered in any
+  other way have log density `-Inf`, another length than `n` throws
+  `DimensionMismatch`, and an invalid `alpha` or `n` throws `DomainError`. The
+  cost is linear in `n`.
+
 ## 0.1.34
 
 - `beta_binomial` with no trials skips the rising factorials on every input
