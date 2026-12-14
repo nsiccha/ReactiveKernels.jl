@@ -114,7 +114,7 @@ Exponents `0` and `1` and all six primal values passed: 8 checks passed and
 
 ## Static C++ reverse
 
-The complete portable C++ reverse passes with native Enzyme
+The single-transform check passes with native Enzyme
 `aab4671e8fe8eb7fa4b25d3f7b1f7bfea904f796`, whose published LLVM 21.1.8
 plugin has SHA-256
 `84bc958afe0fa9ba3222b58e93805f303cfcf5d4d94fa0c3beb092d0bba0e8ba`.
@@ -131,3 +131,30 @@ reported `Cannot deduce type of phi` for a `<2 x double>` value in
 `preprocess_czt_loss_ws`. The report `Enzyme/static-reverse-o-88b998b4`
 retains that source, LLVM input and diagnostic. The repair preserves common
 type facts where a phi or select joins vector values.
+
+### A plan returned by a helper
+
+When Clang leaves the plan builder as a separate function, the caller
+supplies storage for the returned tuple (`sret` in LLVM). On x86-64 Linux
+with libstdc++, Clang 21.1.8 zeroes the first 32 bytes of a successful result with one
+`memset`. The two empty plan handles and the complex pad value occupy
+those bytes. Error exits clear the whole 112-byte tuple.
+
+With the `aab4671e` plugin, static reverse stops at the 32-byte clear
+with `Cannot deduce type of memset`. Enzyme's type information for the
+record starts at byte 32. Inlining can hide this failure.
+
+`sret_memset.cpp` isolates the failure without Julia, a transform or an
+error path. It keeps the helper separate, reads only the final field
+and checks the derivative of `x * x` against `2 * x`. From the repository
+root, with `PLUGIN` set to the LLVM 21 Enzyme plugin, run
+
+```sh
+out=$(mktemp -d)
+clang++-21 -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm \
+    benchmark/czt/sret_memset.cpp -o "$out/record.ll" &&
+opt-21 -load-pass-plugin="$PLUGIN" -passes=preserve-nvvm,enzyme,preserve-nvvm-end \
+    -S "$out/record.ll" -o "$out/reverse.ll" &&
+clang++-21 -O2 "$out/reverse.ll" -o "$out/check" &&
+"$out/check"
+```
