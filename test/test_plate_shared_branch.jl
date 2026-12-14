@@ -1,6 +1,7 @@
 module PlateSharedBranchTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal, student_t,
+    beta_prime, f_dist
 
 # A plate cell whose lazy branch reads only shared values takes the same arm
 # at every cell. The native lowering decides it once per call and runs the
@@ -454,6 +455,187 @@ end
             @test value ≈ sum(xi -> xi > 0 ? xi * log(scale) : -xi, cells; init = 0.0)
             @test gradient ≈ sum(xi -> xi > 0 ? xi / scale : 0.0, cells; init = 0.0)
         end
+    end
+end
+
+# The branch on the row's own scale is a recipe of the cell's arm, as in a
+# constructed law called behind a support test. Its arm's work over `nu` runs
+# at the first cell that takes both arms, not in every cell.
+@kernel _nested_law(nu::Float64, scale::Float64) = begin
+    logpdf(x::Float64)::Float64 = scale > 0 ? x / scale * _counted_log(nu) : -1.0
+end
+@kernel _nested_arm_plate(x::Vector{Float64}, s::Vector{Float64}, nu::Float64) = begin
+    cells = plate(x, s, nu) do xi, si, v
+        xi > 0 ? _nested_law(v, 1.0 * si).logpdf(1.0 * xi) : -xi
+    end
+    total::Float64 = sum(cells)
+end
+# One level deeper, and the inner work reads the enclosing arm's own (`base`).
+@kernel _deep_law(nu::Float64, scale::Float64) = begin
+    logpdf(x::Float64)::Float64 = begin
+        base::Float64 = exp(nu)
+        scale > 0 ? (x < 3 ? x / scale * _counted_log(base + nu) + base : -base) : -1.0
+    end
+end
+@kernel _deep_arm_plate(x::Vector{Float64}, s::Vector{Float64}, nu::Float64) = begin
+    cells = plate(x, s, nu) do xi, si, v
+        xi > 0 ? _deep_law(v, 1.0 * si).logpdf(1.0 * xi) : -xi
+    end
+    total::Float64 = sum(cells)
+end
+@kernel _deep_math_law(nu::Float64, scale::Float64) = begin
+    logpdf(x::Float64)::Float64 = begin
+        base::Float64 = exp(nu)
+        scale > 0 ? (x < 3 ? x / scale * log(base + nu) + base : -base) : -1.0
+    end
+end
+@kernel _deep_math_plate(x::Vector{Float64}, s::Vector{Float64}, nu::Float64) = begin
+    cells = plate(x, s, nu) do xi, si, v
+        xi > 0 ? _deep_math_law(v, 1.0 * si).logpdf(1.0 * xi) : -xi
+    end
+    total::Float64 = sum(cells)
+end
+
+@testset "a branch inside a lane arm runs its shared work at the first taking cell" begin
+    x = [-2.0, 1.0, 2.5, 0.5, 4.0]
+    s = [1.0, -1.0, 2.0, 0.5, 1.5]
+    k = prepare(_nested_arm_plate)
+    nested(x, s, nu) = sum(((xi, si),) -> xi > 0 ? (si > 0 ? xi / si * log(nu) : -1.0) : -xi,
+                           zip(x, s); init = 0.0)
+    _ARM_CALLS[] = 0
+    @test k(x, s, 2.0) ≈ nested(x, s, 2.0)
+    @test _ARM_CALLS[] == 1
+    # No cell takes both arms: the work is not evaluated, so it cannot throw.
+    for (xs, scales) in ((x, -abs.(s)), (-abs.(x), s), (Float64[], Float64[]),
+                         ([1.0, -1.0], [-1.0, 1.0]))
+        _ARM_CALLS[] = 0
+        @test k(xs, scales, -1.0) == nested(xs, scales, 1.0)
+        @test _ARM_CALLS[] == 0
+    end
+    @test_throws DomainError k(x, s, -1.0)
+
+    deep = prepare(_deep_arm_plate)
+    cell(xi, si, nu) = xi > 0 ? (si > 0 ?
+        (xi < 3 ? xi / si * log(exp(nu) + nu) + exp(nu) : -exp(nu)) : -1.0) : -xi
+    for (scales, calls) in ((s, 1), (-abs.(s), 0), ([1.0, -1.0, -1.0, -1.0, 1.0], 0))
+        _ARM_CALLS[] = 0
+        @test deep(x, scales, 0.3) ≈ sum(cell.(x, scales, 0.3))
+        @test _ARM_CALLS[] == calls
+    end
+
+    # Ordinary and generated reverse agree with the analytic derivatives where
+    # some, all or no cells take each arm.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    slope(xi, si, nu) = xi > 0 && si > 0 ? (xi < 3 ?
+        xi / si * (exp(nu) + 1) / (exp(nu) + nu) + exp(nu) : -exp(nu)) : 0.0
+    scale_slope(xi, si, nu) = 0 < xi < 3 && si > 0 ? -xi / si^2 * log(exp(nu) + nu) : 0.0
+    function check(k)
+        pb = prepare_ad(k, backend, x, s, 0.3; active = (:s, :nu))
+        for (xs, scales) in ((x, s), (x, abs.(s)), (x, -abs.(s)), (-abs.(x), s),
+                             (fill(4.0, 5), abs.(s)))
+            value, (ds, dnu) = ad_value_and_gradient(pb, xs, scales, 0.3)
+            @test value ≈ sum(cell.(xs, scales, 0.3))
+            @test ds ≈ scale_slope.(xs, scales, 0.3)
+            @test dnu ≈ sum(slope.(xs, scales, 0.3)) atol = 1e-12
+        end
+    end
+    check(prepare(_deep_math_plate))
+    with_plate_reverse() do
+        k = prepare(_deep_math_plate)
+        report = plate_reverse_report(k, (2, 3))
+        @test !isempty(report) && all(r -> last(r) == "rule", report)
+        check(k)
+    end
+end
+
+# The law's second argument is computed in the arm and can throw. Where it
+# reads shared values alone it still runs before the law's shared work, once.
+# Where it reads the row, that work must not move ahead of it.
+@kernel _checked_law(nu::Float64, shift::Float64) = begin
+    normalizer::Float64 = _counted_log(nu)
+    logpdf(x::Float64)::Float64 = x * normalizer + shift
+end
+@kernel _shared_argument_plate(x::Vector{Float64}, s::Vector{Float64}, nu::Float64, w::Float64) = begin
+    cells = plate(x, s, nu, w) do xi, si, v, wi
+        xi > 0 ? (si > 0 ? _checked_law(v, log(wi)).logpdf(1.0 * xi) : -1.0) : -xi
+    end
+    total::Float64 = sum(cells)
+end
+@kernel _row_argument_plate(x::Vector{Float64}, s::Vector{Float64}, nu::Float64) = begin
+    cells = plate(x, s, nu) do xi, si, v
+        xi > 0 ? _checked_law(v, log(si)).logpdf(1.0 * xi) : -xi
+    end
+    total::Float64 = sum(cells)
+end
+
+@testset "a lane arm's computed arguments still run before the body they enter" begin
+    x, s = [-2.0, 1.0, 2.5, 0.5], [1.0, -1.0, 2.0, 0.5]
+    k = prepare(_shared_argument_plate)
+    _ARM_CALLS[] = 0
+    @test k(x, s, 2.0, 3.0) ≈ 2.0 - 1.0 + 3.0log(2.0) + 2log(3.0)
+    @test _ARM_CALLS[] == 1
+    _ARM_CALLS[] = 0
+    @test_throws DomainError k(x, s, 2.0, -3.0)
+    @test _ARM_CALLS[] == 0
+    @test k(x, -abs.(s), 2.0, -3.0) == 2.0 - 3.0
+
+    row = prepare(_row_argument_plate)
+    @test row(x, abs.(s), 2.0) ≈ 2.0 + 4.0log(2.0) + sum(log, abs.(s[2:4]))
+    _ARM_CALLS[] = 0
+    @test_throws DomainError row(x, s, 2.0)
+    @test _ARM_CALLS[] == 0
+end
+
+# RKPPL's form of a likelihood behind a support test. Each law tests its own
+# parameters again, so its normalizer is work of a nested arm.
+@kernel _student_rows(nu::Float64, s::Vector{Float64}, y::Vector{Float64}) = begin
+    terms = plate(y, s, Ref(nu)) do x, c, v
+        (c > 0) & (v > 0) ? student_t(v, 0.0, 1.0 * c).logpdf(1.0 * x) : -Inf
+    end
+    total = sum(terms)
+end
+@kernel _beta_prime_rows(a::Float64, b::Float64, y::Vector{Float64}) = begin
+    terms = plate(y, Ref(a), Ref(b)) do x, v, w
+        x > 0 ? beta_prime(v, w).logpdf(1.0 * x) : -Inf
+    end
+    total = sum(terms)
+end
+@kernel _f_rows(a::Float64, b::Float64, y::Vector{Float64}) = begin
+    terms = plate(y, Ref(a), Ref(b)) do x, v, w
+        x > 0 ? f_dist(v, w).logpdf(1.0 * x) : -Inf
+    end
+    total = sum(terms)
+end
+
+# The source names of the values a program computes at the first cell that
+# takes an arm (`_native_plate_inline_arm`), without their gensym spelling.
+function _first_use_names!(names, node)
+    node isa ReactiveKernels._PlateProgram && return _first_use_names!(names, node.ast)
+    node isa Expr || return names
+    if Meta.isexpr(node, :if, 2) && Meta.isexpr(node.args[2], :block)
+        flag = last(node.args[2].args)
+        if Meta.isexpr(flag, :(=), 2) && occursin("arm_ready", string(flag.args[1]))
+            for s in node.args[2].args[1:end-1]
+                Meta.isexpr(s, :(=), 2) && push!(names, string(s.args[1]))
+            end
+        end
+    end
+    foreach(arg -> _first_use_names!(names, arg), node.args)
+    names
+end
+
+@testset "a law's normalizer stays out of the rows it is shared by" begin
+    y, s = [0.4, 1.3, 2.1, 0.7], [0.5, 1.5, 0.8, 2.0]
+    for (spec, args, normalizer, density) in (
+            (_student_rows, (4.3, s, y), "log_normalizer",
+             (yi, si) -> student_t(4.3, 0.0, si).logpdf(yi)),
+            (_beta_prime_rows, (2.3, 1.9, y), "log_beta",
+             (yi, _) -> beta_prime(2.3, 1.9).logpdf(yi)),
+            (_f_rows, (4.3, 5.9, y), "log_beta",
+             (yi, _) -> f_dist(4.3, 5.9).logpdf(yi)))
+        k = prepare(spec)
+        @test any(contains(normalizer), _first_use_names!(String[], code_expr(k)))
+        @test k(args...) ≈ sum(density.(y, s))
     end
 end
 

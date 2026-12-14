@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.13
+
+- A plate runs the work of a nested lazy branch once per call where that work
+  reads the plate's shared arguments alone: at the first cell that takes the
+  nested arm, as it already did for the arms of the cell's own branches. Until
+  now it ran in every cell. `student_t`, `beta_prime` and `f_dist` test their
+  own parameters since ReactiveKernelsDistributionKernels 0.1.31, so behind a
+  support test in the cell (`s > 0 ? student_t(nu, 0.0, s).logpdf(y) : -Inf`,
+  the form RKPPL writes) their normalizers had moved into the rows. Values
+  are unchanged, an arm that no cell takes still evaluates nothing, and a
+  shared value that throws does so at the same cell as before.
+
 ## 0.2.12
 
 - A `jax_source` module with several `functions` emits when two requested
