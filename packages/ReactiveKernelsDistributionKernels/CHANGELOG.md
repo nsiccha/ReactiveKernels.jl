@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.33
+
+- `binomial` at a logit no longer tests every row for zero trials. The
+  product it guarded is already zero at every logit except `NaN`. A row
+  without trials and with a `NaN` logit now gives `NaN`; before, it gave 0.
+  All other values are unchanged. The probability and `cloglog` inputs are
+  unchanged.
+
 ## 0.1.32
 
 - Accepts ReactiveKernels 0.2 (compat `"0.1.674, 0.2"`). The law kernels use
