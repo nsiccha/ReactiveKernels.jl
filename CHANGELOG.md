@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.18
+
+- `prepare_nonallocating`, and gradients prepared from it, fill one reused
+  buffer for a comprehension of numbers, `[f(h[min(c + j - 1, n)]) for c in
+  1:n, j in 1:d]` or `Float64[f(v) for v in x]`, with ordinary loops. It was
+  an opaque call that allocated its array, and the array's derivative storage,
+  on every call. `cumsum` and `cumprod` with literal `dims` of a two-iterator
+  floating-point comprehension accumulate in the same loops; before, they also
+  kept Base's pass, which native Enzyme differentiates at run time (snag
+  `cumprod-of-a-com-a332cb08`). A 150 by 39 running product allocates 144 B
+  per gradient instead of 189,280 B, in the time of the same table gathered
+  through an index matrix. A comprehension in a scan's step reuses its buffers
+  as the step's other arrays do. Filtered comprehensions, those with a second
+  `for`, and entries that are arrays or of several types keep Julia's own call.
+- A `@traceable` helper whose `where` parameter has the name of a constant of
+  its module (`T[...]` beside `const T = Float32`) keeps its ordinary call in a
+  `prepare_nonallocating` program, which could read the constant instead.
+
 ## 0.2.17
 
 - `jax_source` exports a kernel that calls another prepared kernel as a

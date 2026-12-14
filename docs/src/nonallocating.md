@@ -29,13 +29,15 @@ Treat mutable results as borrowed. A later call can overwrite a kernel-owned arr
 
 For a dense intermediate held in a kernel-owned buffer, a rank-changing `reshape` can also reuse the array header on repeated calls. Changing the requested shape or replacing the underlying storage creates a new header. Reshaping a caller's input preserves Julia's usual aliasing with that input.
 
-The interface selects the same mathematical recipes as ordinary preparation. It routes supported operations through reusable buffers. Operations without an in-place form can still allocate, so the name alone does not establish an allocation count for an arbitrary graph. An authored `scan`'s step fills buffers of its own as the scan advances. After the first call, the arrays a step builds, such as a carry computed by a dotted call or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while it writes the next one. A step whose value outlives its iteration allocates afresh at every step instead: an array output that the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step that contains another loop, or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled on each call rather than allocated.
+The program runs the same recipes as ordinary preparation and routes supported operations through reusable buffers. Operations without an in-place form can still allocate. After the first call, the arrays an authored `scan`'s step builds, such as a carry computed by a dotted call, a comprehension or a column `logsumexp(x; dims = 1)`, allocate nothing at any step, and a `vec` of such an array reuses its header. The carry alternates between two buffers, because a step reads the previous carry while it writes the next one. A step whose value outlives its iteration allocates afresh at every step instead: an array output that the scan collects, or a carry that holds its previous value beside the new one, such as a named tuple whose fields shift. So does every array of a step that contains another loop, or a plate whose cells are arrays. Any other plate's array follows these rules; a first step run before the loop allocates it once per call. A scan's `history =` buffer, including one with named columns (`history = (alpha = 0.0, scaled = 0.0)`), is refilled on each call rather than allocated.
 
 A top-level lazy branch (`if`/`elseif`/`else` or `c ? a : b`) whose arm calls a kernel holding a scan or a plate runs that arm's own recipes inside the branch, including when the arm passes the kernel computed arguments (`child(log.(x))`). The taken arm's scan, plates and dotted calls take the same buffers they would take outside a branch, and the other arm is not evaluated. The branch's value has the type Julia infers for the whole branch, so when the argument types decide the condition (`typeof(x) <: AbstractMatrix ? f(x) : g(x)`), only the arm Julia runs needs to type for them. A gradient prepared from such a kernel allocates a fixed amount per call, independent of the input's length.
 
 When one statement reads a dotted expression over dense floating-point arrays entry by entry, it computes each entry as needed. Multiple statements share one buffer filled once per call.
 
-A gather `h[W]` fills a buffer shaped like the integer index array `W`, of any rank. Dotted calls and `cumsum` or `cumprod` with literal `dims` check every index and read directly through `W`. For floating-point matrices, RK computes dotted and gathered operands inside the scan loop, as in `cumprod(1 .- h[W]; dims = 2)`. Base's pass along the second axis is type unstable and would require Enzyme to differentiate at runtime.
+A gather `h[W]` fills a buffer shaped like the integer index array `W`, of any rank. Dotted calls and `cumsum` or `cumprod` with literal `dims` check every index and read directly through `W`. For floating-point matrices, RK computes dotted and gathered operands inside the scan loop, as in `cumprod(1 .- h[W]; dims = 2)`, not Base's type-unstable pass.
+
+A comprehension of numbers over ranges or dense vectors, such as `[x[i] * w[j] for i in 1:n, j in 1:d]`, fills one reused buffer. `cumsum` and `cumprod` of it accumulate in the same loops. A filter, a second `for`, or entries that are arrays or of several types keep Julia's allocating call.
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
@@ -133,14 +135,14 @@ those in blocks without it.
 
 ## Generated program
 
-The generated expression makes the buffer boundary inspectable.
+The generated expression shows the buffers.
 
 ```@example buffers
 using Main.Tutorials
 Tutorials.generated(run)
 ```
 
-This program reads values back from its buffers, so preparation checks its types on its own, as `prepare` checks the ordinary program: the same `type_stability` and `type_stability_level` keywords and preferences warn about a value or call it cannot infer, or refuse the preparation.
+Preparation checks this program's types on its own, as `prepare` checks the ordinary program: the same `type_stability` and `type_stability_level` keywords and preferences warn about a value or call it cannot infer, or refuse the preparation.
 
 Give each concurrent caller its own `prepare_nonallocating` object when
 consuming borrowed results directly. The prepared AD APIs differentiate those
