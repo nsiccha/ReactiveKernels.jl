@@ -43,7 +43,7 @@ function _cpp_feature_runtime(ctx)
     matvec = :matvec in ctx.features ? _cpp_matvec_runtime() : ""
     complex = (:complex in ctx.features || :fft in ctx.features) ? _cpp_complex_runtime() : ""
     fft = :fft in ctx.features ? _cpp_fft_runtime(_cpp_is_portable(ctx)) : ""
-    cumulative = :cumulative in ctx.features ? _cpp_cumulative_runtime() : ""
+    cumulative = :cumulative in ctx.features ? _cpp_cumulative_runtime(_cpp_is_portable(ctx)) : ""
     matrix * failure * ode * linalg * matvec * complex * fft * cumulative
 end
 
