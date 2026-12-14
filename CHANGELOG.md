@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.11
+
+- A `jax_source` module with several `functions` emits when two requested
+  `have` names denote one computed value, as two BayesianRegressionModels
+  `cdar` walks over one time column give (`cdar_mu_t_t` and
+  `cdar_shared_t_t`, both the rows' positions in the fitted steps). Since
+  0.1.500 kept each name as an argument of its own, every function had its
+  own copies of those arguments, so with bound data the module raised
+  "the value `cdar_mu_t_t` is read before it is computed"
+  (snag `jax-two-cdar-wal-c0007744`). The functions now share the arguments,
+  `prepare_data` computes each name once, and each function still checks that
+  the names agree. A module whose `have` names no such pair is emitted as
+  before.
+
 ## 0.2.10
 
 - `js_source` translates dotted calls that RK computes in a numerically stable
