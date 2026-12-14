@@ -38,7 +38,7 @@ and `pad_ragged` need common widths. Use `pad_ragged([], rank=2)` for empty list
 For varying dimensions, pass column-major blocks and shape pairs to a plate.
 `M = reshape(block, (rows, cols))` checks the valid length. One `:` infers a
 dimension. Helpers and subsequent plates retain `size`, `length`, scalar
-indexing, `vec`, broadcasts, [products](jax-array-loops.md#Broadcasts-and-products-of-a-reshaped-block)
+indexing, `vec`, broadcasts, [products](jax-matrices.md#Broadcasts-and-products-of-a-reshaped-block)
 and whole reductions.
 `M[:, j]` and `view(M, :, j)` check `1 ≤ j ≤ cols` even for zero rows.
 For shapes `(2,2)` and `(1,3)`, `M[:, 2]` selects block entries 3–4 and 2,

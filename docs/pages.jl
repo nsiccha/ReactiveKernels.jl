@@ -24,6 +24,7 @@ const SITE_PAGES = [
         "JAX source" => "jax.md",
         "JAX helpers" => "jax-helpers.md",
         "JAX array operations and loops" => "jax-array-loops.md",
+        "JAX matrices of varying size" => "jax-matrices.md",
         "JAX host preparation" => "jax-host.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",

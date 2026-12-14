@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.7
+
+- `jax_source`: inside a plate cell, a matrix whose row and column counts
+  both differ between cells can be transposed and can stand on either side
+  of a product: `z * transpose(tau .* L[i])`, `A[i] * z`, `z' * z` and
+  `v' * z`, with `z = reshape(block, (m, n))` and `L`, `A` lists of data
+  matrices. Before, a transpose of such a data matrix made the module require
+  one column count in every list of matrices, and `prepare_data` raised
+  "ragged cells need their declared rank and common trailing dimensions" for
+  any other list (snag `jax-source-rk-ja-6e00afd4`).
+- `jax_source`: when an operation still needs one column count, such as
+  `sum(M; dims = 1)`, `prepare_data` raises an error that names the argument,
+  its column counts and the operation.
+- `jax_source`: products with such a matrix on the left use the largest row
+  and column counts that `prepare_data` finds, where the sizes come from
+  prepared integers or a prepared list of matrices. `prepare_data` returns
+  these as additional entries.
+- A matrix stacked in a plate cell (0.2.2) can be transposed, or multiplied
+  by another such matrix, without needing every cell's vectors to fill the
+  stored width.
+
 ## 0.2.6
 
 - `jax_source`: inside a plate cell, `vcat` joins ragged rows, numbers and
