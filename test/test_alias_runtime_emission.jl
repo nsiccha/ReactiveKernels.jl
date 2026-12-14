@@ -135,3 +135,84 @@ end
         end
     end
 end
+
+# Two names of one computed value read by a module of several functions, as two
+# BRM walks over one time column give (`cdar_mu_t_t` and `cdar_shared_t_t`, both
+# `brm_walk_positions(t, levels)`, which the model's graph joins; snag
+# jax-two-cdar-wal-c0007744). Every function reads the names in the same input
+# slots, which `prepare_data` computes once for all of them.
+@kernel runtime_alias_functions(raw::Vector{Float64}, scale::Float64) = begin
+    left = copy(raw)
+    right = left
+    first_total = scale * sum(left)
+    second_total = scale * sum(right) + 1.0
+    return first_total, second_total
+end
+
+@testset "the functions of one JAX module share their alias input slots" begin
+    spec = runtime_alias_functions
+    g = getfield(spec, :graph)
+    @test ReactiveKernels.canon_id(g, spec[:left].id) == ReactiveKernels.canon_id(g, spec[:right].id)
+    have = (:left, :right, :scale)
+    functions = (first = :first_total, second = :second_total,
+                 both = (first = :first_total, second = :second_total))
+    x = [1.0, 2.0, 3.0]
+    bound = jax_source(spec; have, functions, data = (left = 2x, right = 2x))
+    unbound = jax_source(spec; have, functions,
+                         types = (Vector{Float64}, Vector{Float64}, Float64))
+    for src in (bound, unbound)
+        @test all(f -> occursin("def $f(", src.text), ("first", "second", "both"))
+        @test occursin("conflicting values", src.text)
+    end
+    @test occursin("def prepare_data(", bound.text)
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            paths = map(("bound" => bound, "unbound" => unbound)) do (name, src)
+                path = joinpath(dir, name * ".py")
+                write(path, src)
+                path
+            end
+            program = """
+            import importlib.util, jax, numpy as np
+            def load(name, path):
+                spec = importlib.util.spec_from_file_location(name, path)
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                return m
+            bound = load('bound', $(_rk_py(paths[1])))
+            unbound = load('unbound', $(_rk_py(paths[2])))
+            one = lambda r: r[0] if isinstance(r, (tuple, list)) else r
+            for n in (0, 1, 7):
+                left = 2 * np.arange(1., n + 1)
+                first, second = 2.0 * left.sum(), 2.0 * left.sum() + 1.0
+                prepared = bound.prepare_data(left=left, right=left.copy())
+                for m, args, kwargs in ((bound, (2.0,), prepared),
+                                        (unbound, (left, left.copy(), 2.0), {})):
+                    np.testing.assert_allclose(one(jax.jit(m.first)(*args, **kwargs)), first)
+                    np.testing.assert_allclose(one(jax.jit(m.second)(*args, **kwargs)), second)
+                    both = jax.jit(m.both)(*args, **kwargs)
+                    np.testing.assert_allclose(both['first'], first)
+                    np.testing.assert_allclose(both['second'], second)
+            calls = (lambda: bound.second(2.0, **bound.prepare_data(left=np.array([2.]), right=np.array([4.]))),
+                     lambda: unbound.second(np.array([2.]), np.array([4.]), 2.0))
+            for call in calls:
+                try:
+                    np.asarray(one(call()))
+                except Exception as e:
+                    assert 'conflicting values' in str(e), str(e)
+                else:
+                    raise AssertionError('alias conflict was accepted')
+            print('module alias slots: values of every function, bound and unbound, and conflicts')
+            """
+            errors = joinpath(dir, "stderr.txt")
+            try
+                run(pipeline(`$RK_JAX_PYTHON -c $program`; stderr = errors))
+            catch
+                error(join(last(readlines(errors), 20), "\n"))
+            end
+            @test true
+        end
+    end
+end

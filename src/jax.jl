@@ -13434,8 +13434,7 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
         "jax_source: `runtime_checks = :nan` changes the functions `rejecting` names, and it names none"))
     runtime_checks === :nan && haskey(functions, :explain) && throw(ArgumentError(
         "jax_source: a `runtime_checks = :nan` module defines `explain`, which is also one of `functions`"))
-    plans = [fname => (plan(spec; have, want = _jax_want_names(w)), w)
-             for (fname, w) in pairs(functions)]
+    plans = _jax_function_plans(spec, have, functions)
     _jax_with_float_type(float_type) do
         _jax_with_runtime_checks(runtime_checks) do
             _jax_with_plate_layout(plate_layout, data) do
@@ -13488,6 +13487,26 @@ _jax_want_names(w::Tuple) = w
 _jax_want_names(w::NamedTuple) = Tuple(n for v in values(w) for n in _jax_want_names(v))
 _jax_want_names(w) = throw(ArgumentError(
     "jax_source: a function's WANT is a value name, a tuple of names or a NamedTuple; got `$w`"))
+
+# The plans of a module's functions (`functions`, function name => WANT) over
+# one HAVE boundary, in one graph: the module's host preparation and its
+# functions read every plan through the first one's graph, recipe ids and
+# values (`_jax_prepare_split`, jax_host.jl). HAVE names that denote one value
+# give each plan a graph of its own, which joins the names' fresh input slots
+# (`_plan_alias_boundary`, planner.jl), so a later function read slots that no
+# preparation computed (snag jax-two-cdar-wal-c0007744). Such a module plans
+# the union of its WANTs once, and every function in that plan's graph over
+# the same slots; each function still checks that the names agree.
+function _jax_function_plans(spec::KernelSpec, have, functions)
+    plans = [fname => (plan(spec; have, want = _jax_want_names(w)), w)
+             for (fname, w) in pairs(functions)]
+    g = first(plans).second[1].graph
+    all(entry -> entry.second[1].graph === g, plans) && return plans
+    want = Tuple(unique(n for w in values(functions) for n in _jax_want_names(w)))
+    joint = plan(spec; have, want)
+    [fname => (plan(joint.graph; have = joint.have, want = p.want), w)
+     for (fname, (p, w)) in plans]
+end
 
 # With `data`, the module's data-only prefix is `prepare_data` (`jax_host.jl`);
 # a recipe without a host translation is left to the JAX functions.
