@@ -4106,7 +4106,7 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
         return _ad_inline_plate_programs(kernel; active = I)
     ast, _ = _pr_inline_plate_programs(kernel.ast, kernel, _pr_active_ports(kernel, I))
     native = _compile_as_written(ast)
-    f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
+    f = kernel.f isa _ArrayFunction ? _with_native(kernel.f, native) : native
     ops = _pr_probe_callables(kernel.callables, _pr_marks())
     _executed_prepared_kernel(f, kernel.constants, ops, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,

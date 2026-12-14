@@ -9991,7 +9991,40 @@ function _jax_call_positional(ctx::_JaxContext, k::PreparedKernel, args::Vector{
     # Internal calls carry logical lengths and record fields in addition to
     # their physical arrays. The public signature builder below accepts only
     # types and cannot represent these ports.
-    _jax_plan_call(ctx, k, p, args, hint)
+    # The kernel keeps its own rewrite setting, as a native caller keeps it
+    # (a literal child stays a call; a simplifying one is spliced rewritten).
+    batching = k.f isa _ArrayFunction ? k.f.batching : nothing
+    _with_simplify(k.simplify) do
+        batching === nothing && return _jax_plan_call(ctx, k, p, args, hint)
+        _jax_plan_call(ctx, k, _jax_batched_plan(ctx, k, batching), args, hint)
+    end
+end
+
+# A batched kernel (`plate(spec; batched, reduce)`) is called with its plan's
+# ports, the batched ones broadcast: the plan of that call is a plate over
+# its plan, the cell, mapping those ports and passing the others whole, and
+# the reduction of the cells' values. One per kernel and module.
+function _jax_batched_plan(ctx::_JaxContext, k::PreparedKernel, batching::_PlateBatching)
+    get!(ctx.mod.helper_names, (:batched_plan, objectid(k))) do
+        cell = k.plan
+        positions = _plate_batching_positions(batching)
+        reduce = _plate_batching_reduce(batching)
+        reduce === nothing || reduce === :+ || reduce === (+) ||
+            _jax_error("a batched kernel reducing its cells with `", reduce,
+                       "` has no JAX translation; `+` (the default) and `nothing` have one",
+                       _jax_where(ctx))
+        g = Graph()
+        have = Value[value!(g, v.name, i in positions ? Any : valtype(v))
+                     for (i, v) in enumerate(cell.have)]
+        want = only(cell.want)
+        atomic = Tuple(i for i in eachindex(have) if !(i in positions))
+        cells = value!(g, reduce === nothing ? want.name : Symbol(want.name, :_cells), Any)
+        add!(g, Tuple(have) => cells, _authored_plate_op(k, atomic))
+        reduce === nothing && return plan(g; have = Tuple(have), want = (cells,))
+        total = value!(g, want.name, valtype(want))
+        add!(g, cells => total, sum)
+        plan(g; have = Tuple(have), want = (total,))
+    end
 end
 
 function _host_plan_call(ctx, owner, p::Plan, args, hint)
@@ -10584,6 +10617,63 @@ function _jax_named_function_call(ctx, f, names, inputs, source_module, emit, in
     _jax_record_field(result, 1)
 end
 
+# A literal prepared child (`simplify = false`) stays a call of its own in a
+# native caller, and Enzyme accumulates its adjoint before adding it to its
+# caller's. Under JAX's ordinary reverse the child's function is `jax.jit`ed
+# for the same reason: JAX transposes a jitted call as a unit, so the
+# derivative contributions inside the child are summed before they meet its
+# caller's. Spliced, a caller's later read of a shared input is added between
+# two of the child's terms; where those cancel (`loggamma(x + n) -
+# loggamma(x)` at `x = 2^62`, where `x + n == x`) the caller's contribution
+# is absorbed and lost. Arguments known while tracing stay static, as the
+# child needs them (a size, a branch). Only a function whose parameters are
+# its plain numeric arguments is wrapped; any other keeps the spliced form.
+function _jax_literal_child_boundary!(lines, ctx, f, name, v, arguments, params, contextual)
+    f isa PreparedKernel && !f.simplify && !contextual && !v.static || return
+    length(arguments) == length(params) || return
+    all(zip(arguments, params)) do (a, param)
+        a.code == param && a.T isa Type &&
+            (a.static ? a.T <: Number : a.T <: Union{Number,AbstractArray{<:Number}})
+    end || return
+    static = findall(a -> a.static, arguments) .- 1
+    indices = "(" * join(static, ", ") * (isempty(static) ? ")" : ",)")
+    if any(a -> a.static && !(a.T <: Integer), arguments)
+        helper = _jax_helper!(ctx, "_rk_jit_static_scalars", _JAX_JIT_STATIC_SCALARS)
+        push!(lines, name * " = " * helper * "(" * name * ", " * indices * ")")
+    else
+        push!(lines, name * " = jax.jit(" * name * ", static_argnums=" * indices * ")")
+    end
+    nothing
+end
+
+# `jax.jit` keys a static argument by Python equality, which equates the two
+# signed zeros: a trace for `-0.0` would serve `0.0`. Each static scalar is
+# keyed by its type, dtype and bytes; the child still receives the scalar.
+const _JAX_JIT_STATIC_SCALARS = """
+def _rk_jit_static_scalars(function, positions):
+    class StaticScalar:
+        def __init__(self, value):
+            self.value = value
+            array = np.asarray(value)
+            self.key = (type(value), array.dtype, array.tobytes())
+
+        def __hash__(self):
+            return hash(self.key)
+
+        def __eq__(self, other):
+            return type(self) is type(other) and self.key == other.key
+
+    def inner(*args):
+        return function(*(arg.value if i in positions else arg for i, arg in enumerate(args)))
+
+    compiled = jax.jit(inner, static_argnums=positions)
+
+    def call(*args):
+        return compiled(*(StaticScalar(arg) if i in positions else arg for i, arg in enumerate(args)))
+
+    return call
+"""
+
 # A returned length that is one of the function's own length arguments (the
 # field of a retained tuple passed through, `getfield(pair, 2)`): the caller
 # reads its own expression for that length, which keeps the length's prepared
@@ -10760,6 +10850,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         returned, result, flat = _jax_function_result(inner, v)
         identity = _jax_identity_extents(scope, v, result)
         push!(lines, "    return " * returned)
+        _jax_literal_child_boundary!(lines, ctx, f, name, v, arguments, params, contextual)
         if contextual
             foreach(line -> _jax_emit!(ctx, line), lines)
         else
@@ -11728,6 +11819,11 @@ end
 # An operation without a recipe-specific translation.
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op, inputs) =
     _jax_error("the operation `", typeof(op), "` has no JAX translation", _jax_where(ctx))
+
+# A prepared kernel as a recipe's operation (`a = child(x, s)`, a batched
+# kernel's sum `y = batched(x, c)`): its call, as inside authored source.
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::PreparedKernel, inputs) =
+    _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
 
 const _JAX_ALIAS_EQUAL = """
 def _rk_alias_equal(a, b):

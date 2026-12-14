@@ -1,0 +1,241 @@
+module JAXPreparedChildrenTests
+# A kernel that calls another prepared kernel exports to JAX (todo 1bc7bkl):
+# the child as a recipe's whole right-hand side, inside an expression, and a
+# batched kernel (`plate(spec; batched)`) as a sum or a collection. Values and
+# ordinary reverse derivatives of the jitted module agree with native.
+using ReactiveKernels, Test, Enzyme
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+include(joinpath(@__DIR__, "jax_python.jl"))
+
+@kernel scaled(x::Float64, s::Float64) = begin
+    y::Float64 = log1p(exp(x)) * s
+end
+const literal = prepare(scaled; have = (:x, :s), want = :y, simplify = false)
+const simplified = prepare(scaled; have = (:x, :s), want = :y)
+
+@kernel direct(x::Float64, s::Float64) = begin
+    a::Float64 = literal(x, s)
+    b::Float64 = simplified(x, s)
+    y::Float64 = a + b
+end
+@kernel direct_reversed(x::Float64, s::Float64) = begin
+    b::Float64 = simplified(x, s)
+    a::Float64 = literal(x, s)
+    y::Float64 = b + a
+end
+@kernel nested(x::Float64, s::Float64) = begin
+    y::Float64 = literal(x, s) + simplified(x, s)
+end
+@kernel alone(x::Float64, s::Float64) = begin
+    y::Float64 = literal(x, s)
+end
+
+@kernel cell(x::Float64, c::Float64) = begin
+    y::Float64 = c > 0 ? c * log1p(x) : exp(c * log1p(x))
+end
+const batched = plate(cell; have = (:x, :c), want = :y, batched = :x)
+const collected = plate(cell; have = (:x, :c), want = :y, batched = :x, reduce = nothing)
+const product = plate(cell; have = (:x, :c), want = :y, batched = :x, reduce = :*)
+
+@kernel sole(x::Vector{Float64}, c::Float64) = begin
+    y::Float64 = batched(x, c)
+end
+@kernel sole_shared(c::Float64, x::Vector{Float64}) = begin
+    y::Float64 = batched(x, c)
+end
+@kernel batched_in_expression(x::Vector{Float64}, c::Float64) = begin
+    y::Float64 = batched(x, c) * c + 1.0
+end
+@kernel collect_then_sum(x::Vector{Float64}, c::Float64) = begin
+    v = collected(x, c)
+    y::Float64 = sum(abs2, v)
+end
+@kernel product_of(x::Vector{Float64}, c::Float64) = begin
+    y::Float64 = product(x, c)
+end
+
+native_gradient(k, x::Float64, rest...) =
+    Enzyme.autodiff(Enzyme.Reverse, (t, r...) -> k(t, r...), Enzyme.Active,
+                    Enzyme.Active(x), map(Enzyme.Const, rest)...)[1][1]
+function native_gradient(k, x::Vector{Float64}, rest...)
+    dx = zero(x)
+    Enzyme.autodiff(Enzyme.Reverse, (t, r...) -> k(t, r...), Enzyme.Active,
+                    Enzyme.Duplicated(x, dx), map(Enzyme.Const, rest)...)
+    dx
+end
+
+# The emitted module's jitted value and gradient in the first argument against
+# the native kernel's value and Enzyme gradient.
+function agrees(spec, have, args; want = :y, rtol = 1e-12)
+    k = prepare(spec; have, want)
+    src = jax_source(spec; have, want)
+    got = rk_jax_evaluate(src, :kernel, args; grad = :joint)
+    value, gradient = k(args...), native_gradient(k, args...)
+    jax_gradient = gradient isa AbstractVector ? collect(Float64, got.grad) : got.grad
+    isapprox(got.joint_value, value; rtol, nans = true) &&
+        isapprox(jax_gradient, gradient; rtol, nans = true)
+end
+
+@testset "A prepared child as a recipe, in an expression, in either order" begin
+    for spec in (direct, direct_reversed, nested, alone)
+        @test jax_source(spec; have = (:x, :s), want = :y) isa JAXSource
+    end
+    if rk_jax_available()
+        for spec in (direct, direct_reversed, nested, alone), (x, s) in ((0.3, 1.5), (-2.0, 0.25))
+            @test agrees(spec, (:x, :s), (x, s))
+        end
+    else
+        @test_skip "JAX Python unavailable"
+    end
+end
+
+# Each child keeps its own rewrite setting, as natively: at x = 800 the literal
+# child's `log1p(exp(x))` overflows and the simplified child's is `x`, whatever
+# the setting of the export around them.
+@testset "Each prepared child keeps its own simplification setting" begin
+    if rk_jax_available()
+        for outer in (true, false), want in (:a, :b)
+            ReactiveKernels._with_simplify(outer) do
+                @test agrees(direct, (:x, :s), (800.0, 1.5); want)
+            end
+        end
+        got = rk_jax_evaluate(jax_source(direct; have = (:x, :s), want = :a), :kernel, (800.0, 1.5))
+        @test got.value == Inf
+        got = rk_jax_evaluate(jax_source(direct; have = (:x, :s), want = :b), :kernel, (800.0, 1.5))
+        @test got.value == 1200.0
+    else
+        @test_skip "JAX Python unavailable"
+    end
+end
+
+@testset "A batched kernel as a sum, in an expression and collected" begin
+    # Only the sum and the collection have a translation; another reducer is
+    # refused rather than mistranslated.
+    @test_throws JAXEmissionError jax_source(product_of; have = (:x, :c), want = :y)
+    if rk_jax_available()
+        for c in (0.7, -0.4), x in (Float64[], [0.5], [0.2, 1.0, 3.0])
+            @test agrees(sole, (:x, :c), (x, c))
+            @test agrees(sole_shared, (:c, :x), (c, x))
+            @test agrees(batched_in_expression, (:x, :c), (x, c))
+            @test agrees(collect_then_sum, (:x, :c), (x, c))
+        end
+        # The cells stay one vmapped body: a longer input does not grow the
+        # traced program or its reverse.
+        mktempdir() do dir
+            for (name, spec) in (("sole", sole), ("collected", collect_then_sum))
+                write(joinpath(dir, name * ".py"), jax_source(spec; have = (:x, :c), want = :y))
+            end
+            write(joinpath(dir, "check.py"), """
+import sys
+sys.path.insert(0, $(repr(dir)))
+import numpy as np, jax
+jax.config.update("jax_enable_x64", True)
+import sole, collected
+
+def count(jaxpr):
+    n = 0
+    for e in jaxpr.eqns:
+        n += 1
+        for p in e.params.values():
+            for q in (p if isinstance(p, (tuple, list)) else (p,)):
+                inner = getattr(q, "jaxpr", None)
+                if inner is not None:
+                    n += count(inner if hasattr(inner, "eqns") else inner.jaxpr)
+    return n
+
+for m in (sole, collected):
+    counts = [(count(jax.make_jaxpr(m.kernel)(np.ones(n), 0.7).jaxpr),
+               count(jax.make_jaxpr(jax.grad(m.kernel, argnums=(0, 1)))(np.ones(n), 0.7).jaxpr))
+              for n in (8, 1024)]
+    assert counts[0] == counts[1], counts
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`;
+                stdout = stdout, stderr = stderr))
+        end
+    else
+        @test_skip "JAX Python unavailable"
+    end
+end
+
+# Two children read one input: a literal increment `loggamma(x + n) -
+# loggamma(x)`, whose two partials cancel exactly at x = 2^62 (x + n == x),
+# and the stable one, whose partial n/x is below their rounding. Natively the
+# literal child is a call of its own, so its partials meet before the other
+# child's; the JAX module keeps that order (`jax.jit` of the literal child),
+# in both orders and under both outer settings. Spliced, the caller's term
+# was added between the cancelling two and lost (the derivative was 0).
+@kernel increment(a::Float64, n::Int) = begin
+    value = loggamma(a + n) - loggamma(a)
+    return value
+end
+const STABLE = prepare(increment; have = (:a, :n), want = :value)
+const LITERAL = prepare(increment; have = (:a, :n), want = :value, simplify = false)
+@kernel stable_first(x::Float64, n::Int, k::Int) = begin
+    left = STABLE(x, n)
+    right = LITERAL(x, k)
+    total = left + right
+    return total
+end
+@kernel literal_first(x::Float64, n::Int, k::Int) = begin
+    left = LITERAL(x, n)
+    right = STABLE(x, k)
+    total = left + right
+    return total
+end
+
+@testset "Shared inputs of a literal and a stable child keep their derivatives" begin
+    if rk_jax_available()
+        for outer in (true, false), (spec, left, right) in
+                ((stable_first, STABLE, LITERAL), (literal_first, LITERAL, STABLE))
+            k = prepare(spec; have = (:x, :n, :k), want = :total, simplify = outer)
+            src = ReactiveKernels._with_simplify(outer) do
+                jax_source(spec; have = (:x, :n, :k), want = :total)
+            end
+            for (x, n, k_) in ((2.0^62, 71, 13), (2.0^62, 13, 71), (2.0^62, 0, 65),
+                               (256.0, 65, 8), (1.0, 3, 2))
+                got = rk_jax_evaluate(src, :kernel, (x, n, k_); grad = :joint)
+                separate = native_gradient(left, x, n) + native_gradient(right, x, k_)
+                own = native_gradient(k, x, n, k_)
+                # Derivatives in log(x), where they are of the order of the counts.
+                @test isapprox(own * x, separate * x; atol = 1e-9, rtol = 1e-12)
+                @test isapprox(got.grad * x, own * x; atol = 1e-9, rtol = 1e-12)
+                @test isapprox(got.joint_value, k(x, n, k_); rtol = 1e-14)
+            end
+        end
+    else
+        @test_skip "JAX Python unavailable"
+    end
+end
+
+# A literal child that receives a literal size and a signed zero, known while
+# tracing, keeps them static through its jitted call: `fill` gets its size,
+# and the two signed zeros, equal in Python, are not served by one trace.
+@kernel sized_values(a::Float64, n::Int, sign::Float64) = begin
+    values = fill(copysign(a, sign), n)
+    return values
+end
+const literal_sized_values = prepare(sized_values; have = (:a, :n, :sign), want = :values,
+                                     simplify = false)
+@kernel sized_child(a::Float64, x::Vector{Float64}) = begin
+    three = literal_sized_values(a, 3, 0.0)
+    negative_three = literal_sized_values(a, 3, -0.0)
+    same_length = literal_sized_values(a, length(x), 0.0)
+    total = sum(three) - sum(negative_three) + sum(abs2, same_length)
+    return total
+end
+
+@testset "A literal child keeps static sizes and the sign of a zero" begin
+    if rk_jax_available()
+        src = jax_source(sized_child; have = (:a, :x), want = :total)
+        for n in (0, 2, 127)
+            a = 1.5
+            got = rk_jax_evaluate(src, :kernel, (a, zeros(n)); grad = :joint)
+            @test got.joint_value ≈ 6 * a + n * a^2
+            @test got.grad ≈ 6 + 2 * n * a
+        end
+    else
+        @test_skip "JAX Python unavailable"
+    end
+end
+
+end

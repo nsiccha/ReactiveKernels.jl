@@ -118,3 +118,25 @@ A source `ntuple(j -> expression, Val(N))` records its authored field count, wit
 A device helper can allocate `Vector{Vector{Float64}}(undef, k)`, fill slots with fixed-width numerical rows, and use `isassigned(rows, i)` to skip earlier assignments. Sizes such as `isempty(ids) ? 0 : maximum(ids)` use bounds from prepared integer data (including ragged cells); allocation and iteration stay runtime array operations. Assignment state travels with storage through loops and branches; missing references and invalid indices raise on read (`isassigned` returns false).
 
 Fixed-width rows accept fresh authored shapes (`[a, b, c]`, `zeros(3)`). Variable row shapes need a ragged representation, and mutating stored row aliases or a helper's buffer/row argument raises `JAXEmissionError`. Buffers are consumed inside the program by indexing or plates, not as direct public outputs.
+
+## Prepared kernels a kernel calls
+
+A prepared kernel that a kernel calls, as a statement's whole right-hand side
+(`a = child(x, s)`) or inside an expression (`y = child(x, s) + other(x, s)`),
+becomes a named Python function translated from its plan. It keeps its own
+`simplify` setting, whatever the setting of the export around it, as a native
+caller keeps it: the literal child of `prepare(spec; simplify = false)` is not
+rewritten, and a simplifying child keeps its stable forms in a literal export.
+A literal child's function is `jax.jit`ed, so JAX's reverse sums the
+derivative contributions inside it before they meet the caller's, as Enzyme
+does for the call a native caller keeps. A caller's later read of a shared
+input then cannot fall between two of the child's terms that cancel, such as
+`loggamma(x + n) - loggamma(x)` at `x = 2^62`, where `x + n == x`. Arguments
+known while tracing (a literal size, a signed zero) stay static in that call.
+
+A batched kernel, `plate(spec; have, want, batched)`, is a `jax.vmap` of its
+scalar cell over the batched ports, the other ports passed whole, and the
+cells' values summed (`reduce = :+`, the default) or returned as an array
+(`reduce = nothing`). Another reducer raises `JAXEmissionError`. The cell keeps
+its lazy branches, and the program and its gradient have the same size for
+any number of cells.
