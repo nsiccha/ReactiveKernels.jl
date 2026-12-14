@@ -18,9 +18,8 @@ Use FourierTools 0.5.2 from the `dogfood` branch of
 of the registered 0.5.1 owns its result array: applying it again overwrites
 the previous result, and two tasks cannot share it.
 
-```julia
-using Pkg
-Pkg.add(url="https://github.com/nsiccha/FourierTools.jl", rev="dogfood")
+```sh
+julia --project -e 'using Pkg; Pkg.add(url="https://github.com/nsiccha/FourierTools.jl", rev="dogfood")'
 ```
 
 Values and first derivatives with respect to the coefficients, phase and step
@@ -82,21 +81,28 @@ phasors. Both need repairs from Enzyme's
 [`dogfood` branch](https://github.com/nsiccha/Enzyme.jl/tree/dogfood), with
 EnzymeCore from the same checkout and FFTW loaded. Without the second repair,
 the phase and step derivatives are silently wrong where a phasor is exactly 1,
-such as at a zero step. Checking for both by name fails early instead:
+such as at a zero step. Calling
+`Enzyme.require_dogfood_repairs(:fftw_complex_transforms, :complex_power_derivatives)`
+first fails early instead.
 
-```julia
-using Enzyme, FFTW
-Enzyme.require_dogfood_repairs(:fftw_complex_transforms, :complex_power_derivatives;
-                               requester="native Fourier-sum gradients")
+Leave the phase and step unbound to differentiate them:
 
-active = prepare(uniform_fourier; want=:y, bound=(;template, n=13))
+```@example fouriersums
+active = prepare(uniform_fourier; want=:y, bound=(;template, n=data.n))
 energy(phase, step, c) = sum(abs2, active(phase, step, c))
-dphase, dstep, dc = Enzyme.gradient(Enzyme.Reverse, energy, 0.7, -0.43, c)
+@assert energy(data.phase, data.step, c) ≈ sum(abs2, reference)
+(energy=energy(data.phase, data.step, c),)
 ```
+
+`Enzyme.gradient(Enzyme.Reverse, energy, data.phase, data.step, c)` then returns
+the derivative for each argument. This page is built with the registered Enzyme,
+which lacks both repairs, so it does not run that call.
+[`benchmark/czt/check_native_ad.jl`](https://github.com/nsiccha/ReactiveKernels.jl/blob/main/benchmark/czt/check_native_ad.jl)
+checks these derivatives against the direct sum.
 
 Preparing a program that plans an FFT on every call prints a type-stability
 warning naming `FFTW.destroy_deferred`, which FFTW runs when it creates a
-plan. The gradients above are unaffected.
+plan. The gradients are unaffected.
 
 ## JAX preparation
 
