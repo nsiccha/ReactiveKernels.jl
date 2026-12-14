@@ -132,7 +132,7 @@ function build_nonperiodic(cov, fixed, ngp, k, setting)
             gp_rt = gp_path .- sum(gp_path[centre_pos])/n_centre
             sigma ~ Exponential(1)
             mu ~ 1 + offset(gp_rt)
-            y ~ Normal(mu,sigma)
+            y .~ Normal.(mu,sigma)
         end
     end
     # Only the covariance family and fitted-vs-fixed model form vary in the
@@ -167,8 +167,9 @@ function run_integration()
         end
         println("DONE ",name," source_bytes=",sizeof(entry.source)); flush(stdout)
     end
-    # The reporter's three original declarations, including its periodic
-    # positive control, are retained unchanged by models.jl.
+    # models.jl retains the reporter's three original declarations, including
+    # the periodic positive control. Only the observation law is respelled, as
+    # BRM 0.3.0 requires: `y .~ Normal.(mu, sigma)`.
     for (name,rk) in sort!(collect(HSGP_BUILDS); by=first)
         entry = cpp_entry(rk.model,rk_bound_plan(rk);want=:sampler,name=:hsgp_repro,gradient=:unconstrained)
         values = merge(entry_data(rk_bound_plan(rk)),(;unconstrained=zeros(rk.model.layout.total)))

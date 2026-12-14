@@ -2,8 +2,10 @@
 
 `check.jl` retains the reported `rw(week)` model declarations: a dense response
 with a Normal scale prior, and a range-valued response with the explicit
-restricted Normal prior. It compares compiled values and unconstrained
-gradients with ordinary native Enzyme reverse.
+restricted Normal prior. The observation law is spelled as BRM 0.3.0
+requires, one law per entry (`y .~ Normal.(mu, sigma)`). It compares
+compiled values and unconstrained gradients with ordinary native Enzyme
+reverse.
 
 Each declaration runs with 25 observations across four weeks, 10 observations
 in one week, 61 observations across nine weeks, and one observation in one
@@ -15,13 +17,14 @@ C descriptors and materializes range values at the foreign-call boundary;
 the bound Julia model retains its original inputs.
 
 Resolve the consumer environment with the canonical ecosystem resolver and
-clean, exact RK, RKPPL, BRM and Enzyme snapshots. The accepted run uses RK
-0.1.672, RKPPL `0845fb80355b7230fac06c05af9ee4d1b35dfa46`, BRM
-`adea4888cccec76912c57e0ebe89ab5ecf56c8cc` and Enzyme.jl dogfood
-`3f3e70f47ba7aaa26b7ad78c28ae74422ac510a9`, whose declared native library is
-`67292cb8ffc9d720016e3a71ea35890855a74f12` (LLVM 15). RKPPL and BRM name
-different SpecialFunctions revisions; the consumer pins the dogfood tip
-`51941d72276a8838a56c43b2cbe07df9faa1c6d4`, which contains both.
+clean, exact RK, RKPPL, BRM and Enzyme snapshots. The accepted run uses BRM
+0.3.0 (`90eb261ed865e1aaf6a6177853ea8981d97fbdaf`) in BRM's own test
+environment (`julia --project=test test/setup_env.jl` in that checkout): RK
+0.1.704 (`fbc66da9a453bd4165f08b5c5890e937013fa340`), RKPPL 0.1.411
+(`3ab017e69e899b2ec08d5d3f9f1621325dfbe725`) and Enzyme.jl dogfood
+`0b1958ee91c595a01e94d7d53bb948f3726fc9ba`, whose declared native library is
+`53a4fcd81ca376541eefbefbdab3ee4e3a13fd47` (LLVM 15). BRM 0.3.0 does not admit
+RK 0.2, so this check runs on RK 0.1.704 until a BRM release does.
 
 Set `RK_CPP_ENZYME_PLUGIN` to an LLVM 21 static Enzyme plugin of libEnzyme
 `f9225657e64b02071fd140272d7f8631feee9e44` or later and use `clang++-21` and

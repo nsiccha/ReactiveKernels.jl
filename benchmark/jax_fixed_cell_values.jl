@@ -14,7 +14,7 @@ kept_vcat(d) = @brm d begin
     fall ~ 0 + x
     @plate for i in eachindex(level)
         mean_y[i] = vcat(level[i], level[i] - fall[i])
-        y[i] ~ Normal(mean_y[i], sigma)
+        y[i] .~ Normal.(mean_y[i], sigma)
     end
 end
 # The same model with the value a broadcast over a per-unit data vector.
@@ -24,7 +24,7 @@ kept_broadcast(d) = @brm d begin
     fall ~ 0 + x
     @plate for i in eachindex(level)
         mean_y[i] = level[i] .- fall[i] .* visit[i]
-        y[i] ~ Normal(mean_y[i], sigma)
+        y[i] .~ Normal.(mean_y[i], sigma)
     end
 end
 
@@ -47,7 +47,7 @@ kept_ragged_vcat(d) = @brm d begin
     fall ~ 0 + x
     @plate for i in eachindex(level)
         mean_y[i] = vcat(level[i], level[i] .- fall[i] .* visit[i])
-        y[i] ~ Normal(mean_y[i], sigma)
+        y[i] .~ Normal.(mean_y[i], sigma)
     end
 end
 
