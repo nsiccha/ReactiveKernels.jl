@@ -1,6 +1,7 @@
 # AbstractFFTs' one-dimensional transforms in `cpp_source` (`src/cpp_fft.jl`,
-# through the vendored pocketfft header) and `jax_source` (`src/jax_fft.jl`,
-# through `jnp.fft`), and their generated native and C++ derivatives.
+# through the vendored pocketfft header), `jax_source` (`src/jax_fft.jl`,
+# through `jnp.fft`) and `js_source` (`src/js_complex.jl`), and their
+# generated native and C++ derivatives.
 #
 # Derivatives. Each transform is linear, so its tangent is the same transform
 # of the direction and its cotangent another transform of the covector. Each
@@ -174,6 +175,14 @@ for (f, kind) in _KINDS
             @inline $native(x::Vector{T}) where {T<:Union{Float32,Float64}} = $real_rule(x)
         end
     end
+end
+
+# `js_source` translates each transform, under any of its three names, with
+# its own one-dimensional FFT (`src/js_complex.jl`); no derivative is taken
+# there.
+for (f, kind) in _KINDS, g in (f, Symbol(:_plain_, kind), Symbol(:_native_, kind))
+    @eval ReactiveKernels._js_function_call(ir::ReactiveKernels._JsIR, ::typeof($g), args, T) =
+        ReactiveKernels._js_fft(ir, $(QuoteNode(kind)), args, T)
 end
 
 end

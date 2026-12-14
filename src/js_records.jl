@@ -118,10 +118,15 @@ function _js_export_value!(fn, value)
     _js_helper_call!(ir, _js_collect_record_matrix, Any[value], _js_storage_type(T))
 end
 
+# A bound record's field, bound as runtime data. An extension whose record
+# holds a native handle that the module never reads (a FourierTools CZT
+# plan's FFTW plans) binds that field as `null` of the field's type.
+_js_bound_field(mod, x, k, hint) = _js_bound(mod, getfield(x, k), string(hint, "_", k))
+
 function _js_bound_record(mod, x, hint)
     T = typeof(x)
     _js_record_type(T) || return _js_static(x)
-    fields = [_js_bound(mod, getfield(x, k), string(hint, "_", k)) for k in fieldnames(T)]
+    fields = [_js_bound_field(mod, x, k, hint) for k in fieldnames(T)]
     items = ["[" * _js_string_literal(k) * "]: " * _js_runtime(mod, v).code
              for (k, v) in zip(fieldnames(T), fields)]
     name = _js_module_name!(mod, "_rk_bound_", hint)

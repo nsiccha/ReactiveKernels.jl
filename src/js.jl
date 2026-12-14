@@ -163,6 +163,8 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
         return _js_rt(code, typeof(x); prec = startswith(code, "-") ? _JS_UNARY : _JS_ATOM, ref = true)
     elseif x === nothing
         return _js_rt("null", Nothing; ref = true)
+    elseif x isa Complex && _js_iscomplex_type(typeof(x))
+        return _js_rt(_js_complex_literal(x), typeof(x); ref = false)
     elseif x isa Union{String,Symbol}
         return _js_rt(_js_string_literal(x), typeof(x); ref = true)
     elseif x isa Tuple
@@ -180,7 +182,7 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
                       ", " * _js_number(last(x)) * ")", typeof(x); ref = false)
     elseif x isa Exception
         return _js_rt(_js_exception(mod, x), typeof(x); pure = true)
-    elseif _js_isvector_type(typeof(x)) || (x isa Matrix && eltype(x) <: _JsMatrixElement)
+    elseif _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement)
         # An array known while translating (a `const` global the code reads):
         # a module-level array holding its value at emission, which the module
         # reads and writes as the kernel does the global.
@@ -590,7 +592,8 @@ function _rk_vector(name, x, element, integer = false, depth = 1) {
   for (let i = 0; i < x.length; i++) {
     if (depth > 1) {
       _rk_vector(name + "[" + (i + 1) + "]", x[i], element, integer, depth - 1);
-    } else if (typeof x[i] !== element || (element === "number" && integer && !Number.isInteger(x[i])))
+    } else if (element === "complex" ? !(x[i] !== null && typeof x[i] === "object" && typeof x[i].re === "number" && typeof x[i].im === "number") :
+               typeof x[i] !== element || (element === "number" && integer && !Number.isInteger(x[i])))
       throw new JuliaError("ArgumentError", "the input `" + name + "` must hold " + element + "s; entry " + (i + 1) + " is " + x[i]);
   }
 }""", [:JuliaError]),
@@ -698,7 +701,7 @@ _js_tuple_length(v::_JsVal) = v.static ? length(v.value) : fieldcount(v.T)
 # at run time: a number, a `Bool`, a vector or matrix of them, or a tuple of
 # such values (`domain = ((lo1, hi1), (lo2, hi2))`, a tuple of axis vectors).
 _js_runtime_type(T) = T isa DataType && isconcretetype(T) &&
-    (T <: Union{_JsNumber,Bool} || _js_isvector_type(T) || _js_ismatrix_type(T) ||
+    (T <: Union{_JsNumber,Bool} || _js_iscomplex_type(T) || _js_isvector_type(T) || _js_ismatrix_type(T) ||
      (T <: Tuple && !(T <: NamedTuple) && all(_js_runtime_type, fieldtypes(T))))
 _js_uniform_tuple(S, T = eltype(S)) = S <: Tuple && !(S <: NamedTuple) && isconcretetype(S) && fieldcount(S) > 0 &&
     _js_runtime_type(T) && all(==(T), fieldtypes(S))
@@ -1557,6 +1560,8 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
         "module has no automatic differentiation; jax_source and " *
         "cpp_source(runtime = :portable) translate it"))
     v = _js_record_call(ir, f, args, T)
+    v === nothing || return v
+    v = _js_complex_call(ir, f, args, T)
     v === nothing || return v
     v = _js_function_call(ir, f, args, T)
     v === nothing || return v
@@ -2600,6 +2605,8 @@ function _js_convert(ir, T, v)
     end
     T === Float64 && S <: _JsNumber && return _js_rt(v.code, Float64; prec = v.prec, ref = v.ref, pure = v.pure)
     T === Int64 && S === Float64 && return _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_int), Any[v], Int64)
+    _js_iscomplex_type(T) && (S <: Union{_JsNumber,Bool} || S <: Complex) &&
+        return _js_complex_construct(ir, T, Any[v], T)
     if T === Bool && S <: _JsNumber
         # Julia accepts exactly zero and one, rather than JavaScript truthiness.
         _js_flush!(ir)
@@ -2683,6 +2690,10 @@ function _js_input_check(mod::_JsModule, name, T)
         "_rk_number(" * _js_string_literal(name) * ", " * name * ", true);", :_rk_number
     elseif T === Bool
         "_rk_boolean(" * _js_string_literal(name) * ", " * name * ");", :_rk_boolean
+    elseif _js_iscomplex_type(T)
+        "_rk_complex(" * _js_string_literal(name) * ", " * name * ");", :_rk_complex
+    elseif T === Vector{ComplexF64}
+        "_rk_vector(" * _js_string_literal(name) * ", " * name * ", \"complex\");", :_rk_vector
     elseif _js_isvector_type(T)
         E, depth = eltype(T), 1
         while _js_isvector_type(E)
@@ -2692,7 +2703,7 @@ function _js_input_check(mod::_JsModule, name, T)
         "_rk_vector(" * _js_string_literal(name) * ", " * name * ", \"" * el * "\"" *
             (depth > 1 ? ", " * string(E === Int64) * ", " * string(depth) : E === Int64 ? ", true" : "") * ");", :_rk_vector
     else
-        throw(JSEmissionError("the input `$name` has type `$T`; JavaScript inputs are Float64, Int64, Bool or nested vectors of them"))
+        throw(JSEmissionError("the input `$name` has type `$T`; JavaScript inputs are Float64, Int64, Bool, ComplexF64, nested vectors of the first three or a Vector{ComplexF64}"))
     end
 end
 
@@ -2956,8 +2967,13 @@ function _js_bound(mod::_JsModule, x::Union{Tuple,NamedTuple}, hint)
     push!(mod.defs, "const " * name * " = Object.freeze(" * _js_runtime(mod, t).code * ");")
     _js_rt(name, typeof(x); ref = true)
 end
+function _js_bound(mod::_JsModule, x::ComplexF64, hint)
+    name = _js_module_name!(mod, "_rk_bound_", hint)
+    push!(mod.defs, "const " * name * " = Object.freeze(" * _js_complex_literal(x) * ");")
+    _js_rt(name, ComplexF64; ref = true)
+end
 _js_bound(mod::_JsModule, x::Union{Vector,BitVector,Matrix}, hint) =
-    _js_isvector_type(typeof(x)) || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
+    _js_isvector_type(typeof(x)) || x isa Vector{ComplexF64} || (x isa Matrix && eltype(x) <: _JsMatrixElement) ?
     _js_constant(mod, x, "_rk_bound_", hint; frozen = true) : _js_static(x)
 # Authored immutable records keep bound field values in runtime storage too.
 _js_bound(mod::_JsModule, x, hint) = _js_bound_record(mod, x, hint)
@@ -3242,6 +3258,20 @@ and `view(m, i, :)` read in place; and broadcasts over matrices, columns and
 rows with Julia's shape rules; `m[indices, j]` gathers a column's indexed rows.
 A range (`a:b`, `a:s:b`, `eachindex(x)`) is read at a position (`r[i]`,
 `r[begin]`, `r[end]`) with Julia's bounds check.
+A `ComplexF64` is the object `{ re, im }`, as a value, a vector element and an
+input or output (a `Vector{ComplexF64}` is an array of them); `cpp_source`'s
+operations translate (`src/js_complex.jl`): `+`, `-`, `*`, division by a real
+number, `==`, `!=`, integer and real powers, `inv`, `real`, `imag`, `conj`,
+`abs`, `abs2`, `cis`, `complex`/`Complex`/`ComplexF64`, `zero`/`one`, the
+constant `im`, vectors from `zeros`/`ones`/`fill`/`similar`/
+`Vector{ComplexF64}(undef, n)`, and their reads, writes and broadcasts.
+Division by a complex number and complex elementary functions (`exp`,
+`log`, `sqrt`, ...) raise `JSEmissionError`. With AbstractFFTs loaded,
+`fft`, `ifft` and `bfft` of a real or complex vector, `rfft` of a real one
+and `irfft`/`brfft(X, d)` translate to the module's own radix-2/Bluestein
+FFT, with the scaling and errors of `cpp_source`'s; with FourierTools also
+loaded, a vector `plan_czt`/`czt` and the plan's product `p * x` translate
+from FourierTools' Julia code.
 `reshape(vector, rows, cols)`, including a vector view, shares
 storage with the parent. Its dimensions must be nonnegative: Julia can
 construct a `ReshapedArray` view with negative axes, which JavaScript's

@@ -153,6 +153,7 @@ include("js_functions.jl")
 include("js_calls.jl")
 include("js_random.jl")
 include("js_records.jl")
+include("js_complex.jl")
 include("cpp.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError

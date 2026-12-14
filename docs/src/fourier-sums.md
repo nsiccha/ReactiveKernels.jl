@@ -24,7 +24,7 @@ julia --project -e 'using Pkg; Pkg.add(url="https://github.com/nsiccha/FourierTo
 
 Values and first derivatives with respect to the coefficients, phase and step
 agree with the direct sum in native Julia, JAX and portable C++, including
-empty and one-element inputs and a zero step.
+empty and one-element inputs and a zero step. Values agree in JavaScript too.
 
 ## Put preparation in the graph
 
@@ -120,6 +120,25 @@ python = jax_source(uniform_fourier; want=:y,
 If the angles are active, mark only the template and output count as data.
 JAX then differentiates their chirp factors as part of the call. See
 [JAX host preparation](jax-host.md) for the emitted module's calling convention.
+
+## JavaScript modules
+
+`js_source` translates the same graph to a JavaScript module (ReactiveKernels
+0.2.27 and later). FourierTools' own Julia code for the vector plan translates,
+with complex numbers as `{ re, im }` objects and the module's own FFT for the
+two transforms of the convolution; the FFTW plans that native Julia builds
+are `null` in the module, which never reads them.
+
+```@example fouriersums
+javascript = ReactiveKernels.js_source(uniform_fourier;
+    have=(:template, :phase, :step, :n, :c), want=:y, name=:uniform_fourier,
+    types=(; template=Vector{ComplexF64}, phase=Float64, step=Float64, n=Int,
+           c=Vector{ComplexF64}))
+(source_bytes=ncodeunits(javascript),)
+```
+
+The same applies to a kernel prepared with bound data, `prepare(...; bound)`:
+its retained plan's factors become module constants.
 
 ## Retaining factors in C
 

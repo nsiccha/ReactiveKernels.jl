@@ -29,6 +29,11 @@ It also emits the Python modules used by `check_jax.py`. That driver checks
 coefficient, phase and step derivatives, retained preparation and recursive
 trace sizes at two data lengths. `check_complex.jl` checks the compiler's
 complex primitives separately, including scalar ordinary static reverse.
+`check_js.jl` runs `js_source` modules of the same transforms in Node.js
+against the direct sum: `czt` of complex coefficients built from two real
+vectors, a plan applied to complex coefficients, a plan built in one branch of
+a helper, and a plan prepared from bound data, at sizes including empty and
+singleton coefficients and outputs and a zero step.
 `check_threads.jl` requires at least two Julia threads and checks simultaneous
 reuse of both a FourierTools plan and an RK prepared call. It measures no
 multicore speedup. `check_cpp_ad.jl` checks the complete portable reverse.
