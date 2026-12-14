@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.26
+
+- `jax_source` emits no domain check that the data branch it runs under
+  already proves cannot fail, also where the operand is a sum, product or
+  copy of the values that branch bounds. A law's `log(scale)` of
+  `scale = 1.0 * s` in the arm of `s > 0 ? ... : -Inf`, which is how
+  ReactiveKernelsPPL passes a law its `Float64` scale, kept its
+  `DomainError: log of a negative real value` check, so on valid data a
+  model's `jax.value_and_grad` traced one host callback per such law (snag
+  `jax-cell-verdict-90a4ab91`). The same holds for `sqrt` and for the
+  fractional-power check of `x ^ y`. Values, gradients and the error raised
+  where no branch bounds the operand are unchanged.
+
 ## 0.2.25
 
 - `cpp_data_split` no longer prepares the same array twice. An array that only
