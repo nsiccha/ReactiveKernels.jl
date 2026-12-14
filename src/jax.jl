@@ -5053,9 +5053,8 @@ function _jax_restore_effects!(mark)
 end
 # The checks emitted since `mark` whose outcome can differ between the rows
 # of a plate. A traced program holds a static one only where its condition
-# fails, and then every row that reaches it raises the same error, so a path
-# that reorders the visits of rows (`_jax_chain_table`,
-# `_jax_ragged_lane_sum`) can keep it.
+# fails, and then every row that reaches it raises the same error, so cells
+# that emit no other check run in any grouping (`_jax_ragged_lane_sum`).
 _jax_ordered_effects_since(mark) =
     (_JAX_EFFECTS[] - mark[1]) - (_JAX_STATIC_EFFECTS[] - mark[2])
 
@@ -5074,7 +5073,8 @@ _jax_scope_within(s::_JaxScope, ancestor::_JaxScope) =
     s === ancestor || (s.parent !== nothing && _jax_scope_within(s.parent, ancestor))
 # Conditions that hold on every lane where the code being emitted runs, beside
 # its data guards, with the scope whose code may read each: an independent
-# map's sign group holds the sign its branch tested (`_jax_signed_map`).
+# map's sign group holds the sign its branch tested (`_jax_signed_map`), a
+# partitioned plate's pattern its decided conditions (`_jax_with_lane_facts`).
 # Unlike a guard, a fact masks no check; it only proves one cannot fail.
 const _JAX_FACTS = Tuple{_JaxScope,String}[]
 
@@ -11792,6 +11792,11 @@ end
 # An operation synthesized from authored source: translate that source over
 # the recipe's inputs, named as the source names them.
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourceOp, inputs)
+    _jax_with_lane_facts(ctx, recipe, op, inputs) do
+        _jax_source_recipe(ctx, p, recipe, op, inputs)
+    end
+end
+function _jax_source_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelSourceOp, inputs)
     f = op.f
     f isa _KernelBranch && return _jax_split_outputs(ctx, recipe,
         _jax_branch(ctx, p, recipe, f, inputs))

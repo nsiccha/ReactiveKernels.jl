@@ -253,6 +253,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_lane_partition.jl",
     "test_jax_ragged_lanes.jl",
     "test_jax_row_scalar_lanes.jl",
+    "test_jax_checked_row_sums.jl",
     "test_jax_ragged_vcat.jl",
     "test_jax_flat_provenance.jl",
     "test_jax_nested_inputs.jl",

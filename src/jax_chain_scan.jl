@@ -341,15 +341,14 @@ function _jax_chain_table(ctx, recipe, args, mapped; sum_rows = false, domains =
     # vector of row lengths. The table cell indexes the latter to read a row.
     group_rows = [extents[i] && (mapped[i] ? _jax_nested_rows(x.T) : _jax_group_rows(x))
                   for (i, x) in enumerate(args)]
-    before = _jax_effects_mark()
     cell, wants, _, _, _ = _jax_plan_function!(ctx, _jax_body_hint(ctx, recipe, :cell),
                                                recipe.op.kernel.plan, types; extents, group_rows)
-    # One vmap can reorder effects from different rows. Retain the ordinary
-    # traversal if a cell has an observable effect or emits a runtime check
-    # whose outcome depends on its row (a static check raises the same error
-    # in every row).
-    padded && (recipe.effectful || _jax_ordered_effects_since(before) != 0 ||
-               any(r -> r.effectful, recipe.op.kernel.plan.recipes)) && return nothing
+    # One vmap can reorder authored effects from different rows. A runtime
+    # check keeps the compact form: a padded plate's ordinary traversal is a
+    # `jax.vmap` too, where `_rk_check` tests every cell at once, so both
+    # forms run the cell's checks in program order, each over all entries.
+    padded && (recipe.effectful || any(r -> r.effectful, recipe.op.kernel.plan.recipes)) &&
+        return nothing
     E = _jax_typeof(only(wants))
     E <: Number || _jax_number_fields(E) || return nothing
     layout = if padded

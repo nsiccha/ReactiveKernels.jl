@@ -79,6 +79,43 @@ function _jax_lane_pruned(r::Recipe)
     Recipe(r.id, r.inputs, r.outputs, r.op, r.cost, r.cse_key, r.effectful, source)
 end
 
+# Run `f`, the translation of recipe `r` over `inputs`, knowing the conditions
+# of its decided branches (`_JAX_FACTS`): every cell of the pattern gave each
+# its decided value, so `log(m)` in the arm of `m > 0` needs no domain check,
+# as before its branch was pruned. A condition that takes statements of its
+# own is left out: the cell does not compute it.
+function _jax_with_lane_facts(f, ctx::_JaxContext, r::Recipe, op, inputs)
+    ctx.host === nothing && !isempty(_JAX_LANE_DECISIONS) && _has_source(r) || return f()
+    decided = Pair{Any,Bool}[]
+    _jax_lane_decided!(decided, r.source)
+    isempty(decided) && return f()
+    scope, facts, effects = ctx.scope, length(_JAX_FACTS), _jax_effects_mark()
+    names, mod = _recipe_source_names(r), _jax_source_module(op)
+    try
+        for (node, value) in decided
+            ctx.scope = _JaxScope(scope)
+            condition = _jax_source_expr(ctx, node.args[1], names, inputs, mod,
+                                         _jax_source_captures(op))
+            isempty(ctx.scope.lines) && push!(_JAX_FACTS,
+                (scope, value ? condition.code : _jax_not(condition.code)))
+        end
+        ctx.scope = scope
+        _jax_restore_effects!(effects)
+        return f()
+    finally
+        ctx.scope = scope
+        resize!(_JAX_FACTS, facts)
+    end
+end
+# The branch nodes of `ex` that a partitioned plate decides, with each value.
+function _jax_lane_decided!(decided, ex)
+    ex isa Expr || return
+    for d in Iterators.reverse(_JAX_LANE_DECISIONS)
+        haskey(d, ex) && (push!(decided, ex => d[ex]); break)
+    end
+    ex.head in _JAX_LANE_OPAQUE || foreach(a -> _jax_lane_decided!(decided, a), ex.args)
+end
+
 # One data condition: branch node `node`'s condition, read through the
 # recipe's source names `names`, each the cell's HAVE port at `ports[i]`
 # (`0`: a name the condition does not read); `mod` and `captures` resolve its

@@ -15,7 +15,9 @@ The names in `rejecting` select the functions that report failures in their
 return value. Each must have a single output. Other functions still raise.
 
 For each evaluation the first failed check in program order determines
-the result.
+the result. A plate tests each check over all its cells at once. If cells
+fail different checks, the one reported may differ from the one Julia
+meets first.
 
 - An ordinary runtime check, such as the domain check for a square root,
   gives NaN.

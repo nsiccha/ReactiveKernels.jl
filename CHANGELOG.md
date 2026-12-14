@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.15
+
+- `jax_source(...; plate_layout = :padded)` again sums ragged rows over their
+  observed entries when a cell runs a domain check. The checks 0.2.0 added to
+  `log`, `log1p` and similar calls had replaced the compact
+  `_rk_padded_row_sums` and `_rk_ragged_lane_sum` by a nested map over a block
+  of all rows by the longest row, so nearly every observation law lost the
+  compact form (snag `jax-compact-padd-09a01522`). Values do not change. If
+  several cells of a sum whose branches the data decide fail different checks,
+  the one reported can be another than before.
+- A branch that the data decide proves its checks again: `log(m)` in the arm
+  of `m > 0` runs no check after a plate is split by that condition.
+
 ## 0.2.14
 
 - FourierTools' chirp-z transform inside a kernel: `czt` and
