@@ -1733,6 +1733,121 @@ end
     end
 end
 
+# A helper whose type parameter has the name of a module constant.
+module HiddenTypeFixture
+using ReactiveKernels
+const T = Float32
+@traceable hidden_levels(x::Vector{T}) where {T} = T[2v for v in x]
+end
+
+# What the comprehension rule takes, and that its values, types and errors are
+# the native comprehension's (`_decompose_comprehension`).
+@testset "comprehensions fill a reused buffer" begin
+    collected(k) = count(op -> op isa ReactiveKernels._CollectStep, k.callables)
+    warm(k, args...) = (k(args...); @allocated k(args...))
+    covered = (
+        (@kernel comp_vector(x::Vector{Float64}, n::Int) = begin y = [2x[i] for i in 1:n] end),
+        (@kernel comp_three(x::Vector{Float64}, n::Int) = begin
+            y = [x[i] + j * k for i in 1:n, j in 0:2, k in (n:-2:1)] end),
+        (@kernel comp_index(x::Vector{Float64}, n::Int) = begin
+            y = [min(i + j - 1, n) for i in eachindex(x), j in Base.OneTo(3)] end),
+        (@kernel comp_bool(x::Vector{Float64}, n::Int) = begin
+            y = [v > 0 && i < n for v in x, i in 1:n] end),
+        (@kernel comp_converted(x::Vector{Float64}, n::Int) = begin
+            y = Float32[v > 0 ? v : 0 for v in x] end),
+        (@kernel comp_constant(x::Vector{Float64}, n::Int) = begin y = [pi * x[1] for _ in 1:n] end),
+        (@kernel comp_scan(x::Vector{Float64}, n::Int) = begin
+            y = cumsum([x[min(i + j, n)] for i in 1:n, j in 1:4]; dims = 1) end),
+        (@kernel comp_nested(x::Vector{Float64}, n::Int) = begin
+            y = [2x[i] for i in 1:n] .+ [x[j] for j in n:-1:1] end),
+    )
+    for spec in covered
+        plain, x = prepare(spec; have = (:x, :n), want = :y), [0.5, -1.0, 2.0, 0.25, -3.0]
+        buffered = prepare_nonallocating(plain, x, 5)
+        @test collected(buffered) >= 1
+        for (point, n) in ((x, 5), (-x, 5), ([1.0, 2.0], 2), (x, 5))
+            result, reference = buffered(point, n), plain(point, n)
+            @test typeof(result) === typeof(reference)
+            @test result == reference
+        end
+        @test warm(buffered, x, 5) == 0
+    end
+    # No iteration gives an empty array of the entries' type.
+    empty = prepare(covered[1]; have = (:x, :n), want = :y)
+    buffered = prepare_nonallocating(empty, [1.0, 2.0], 2)
+    for n in (0, -3, 2)
+        @test buffered([1.0, 2.0], n) == empty([1.0, 2.0], n)
+        @test eltype(buffered([1.0, 2.0], n)) === Float64
+    end
+    # A read out of bounds fails as in the native comprehension.
+    @test_throws BoundsError empty([1.0, 2.0], 3)
+    @test_throws BoundsError buffered([1.0, 2.0], 3)
+    # Other comprehensions keep Julia's own: a filter, dependent iterators, and
+    # entries of several types.
+    others = (
+        (@kernel comp_filter(x::Vector{Float64}, n::Int) = begin y = [v for v in x if v > 0] end),
+        (@kernel comp_flat(x::Vector{Float64}, n::Int) = begin y = [x[j] for i in 1:n for j in 1:i] end),
+        (@kernel comp_mixed(x::Vector{Float64}, n::Int) = begin y = [v > 0 ? v : 0 for v in x] end),
+        (@kernel comp_arrays(x::Vector{Float64}, n::Int) = begin y = [x[1:i] for i in 1:n] end),
+    )
+    for spec in others
+        plain, x = prepare(spec; have = (:x, :n), want = :y), [0.5, -1.0, 2.0]
+        kept = prepare_nonallocating(plain, x, 3)
+        @test collected(kept) == 0
+        @test kept(x, 3) == plain(x, 3)
+        @test typeof(kept(x, 3)) === typeof(plain(x, 3))
+    end
+    # `T` is the helper's parameter there, not the module's `Float32`.
+    hidden = @kernel comp_hidden(x::Vector{Float64}) = begin y = HiddenTypeFixture.hidden_levels(x) end
+    plain, x = prepare(hidden; have = :x, want = :y), [0.1, 0.2]
+    @test prepare_nonallocating(plain, x)(x) == plain(x) == [0.2, 0.4]
+end
+
+# Scan steps that build arrays with comprehensions, whose loops write numbers
+# into their own array, so nothing they read outlives the iteration.
+module ScanComprehensionFixture
+using ReactiveKernels
+const CARRY = @kernel comprehension_carry(w::Vector{Float64}, xs::Vector{Float64},
+                                          g0::Vector{Float64}) = begin
+    outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+        scaled = carry .* x
+        next = [0.5 * scaled[i] + w[i] * carry[max(i - 1, 1)] for i in 1:length(carry)]
+        (next, sum(next))
+    end
+    total::Float64 = sum(outs)
+end
+const ROWS = @kernel comprehension_rows(w::Vector{Float64}, xs::Vector{Float64},
+                                        g0::Vector{Float64}) = begin
+    rows = scan(xs; init = g0) do carry, x
+        next = [0.5 * carry[i] + w[i] * x for i in 1:length(carry)]
+        (next, next)
+    end
+end
+end
+
+@testset "comprehensions in a scan's step refill its buffers" begin
+    F = ScanComprehensionFixture
+    w, g0 = [0.3, -0.2, 0.5], [1.0, 2.0, 3.0]
+    xsof(n) = [sin(0.7t) for t in 1:n]
+    # The carry alternates between two buffers, and `scaled` keeps one.
+    ordinary = prepare(F.CARRY; have = (:w, :xs, :g0), want = :total)
+    k = prepare_nonallocating(F.CARRY; have = (:w, :xs, :g0), want = :total)
+    for n in (0, 1, 2, 3, 40)
+        @test k(w, xsof(n), g0) == ordinary(w, xsof(n), g0)
+    end
+    @test g0 == [1.0, 2.0, 3.0]
+    @test kernel_allocations(k, w, xsof(8), g0) == 0
+    @test kernel_allocations(k, w, xsof(400), g0) == 0
+    # A value the scan keeps is a fresh array at every step.
+    ordinary = prepare(F.ROWS; have = (:w, :xs, :g0), want = :rows)
+    k = prepare_nonallocating(F.ROWS; have = (:w, :xs, :g0), want = :rows)
+    for n in (1, 2, 5)
+        rows = k(w, xsof(n), g0)
+        @test rows == ordinary(w, xsof(n), g0)
+        @test allunique(map(objectid, rows))
+    end
+end
+
 @testset "partial evaluation through non-allocating preparation" begin
     data_calls = Ref(0)
     g = Graph()

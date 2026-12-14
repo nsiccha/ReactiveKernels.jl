@@ -564,6 +564,15 @@ end
     fill!(cache, ReactiveKernels._fill_constructor_value(op))
 end
 
+# A comprehension's array (`ReactiveKernels._CollectStep`): the buffer as it
+# is, since the loops after the step write every entry.
+@inline function MutatingFunctions.apply!!(cache::Array{T,N},
+        op::ReactiveKernels._CollectStep{T,N}, args::Vararg{Any,M}) where {T,N,M}
+    size(cache) == ReactiveKernels._fill_update_dims(Val(N), args) &&
+        !ReactiveKernels._replicated_aliases(cache, args) || return op(args...)
+    cache
+end
+
 @inline function MutatingFunctions.apply!!(
         cache::AbstractArray, ::ReactiveKernels._MaterializeStep,
         bc::Base.Broadcast.Broadcasted)

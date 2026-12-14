@@ -794,6 +794,14 @@ _FillForUpdate(f::F, ::Val{N}) where {F,N} = _FillForUpdate{F,N}(f)
 _fill_constructor_value(::_FillForUpdate{typeof(zeros)}) = 0.0
 _fill_constructor_value(::_FillForUpdate{typeof(ones)}) = 1.0
 
+# The array of a comprehension (`_decompose_comprehension`), given its size and
+# then every array and number its loops read: as for `_CopyForUpdate`, those
+# let the destination driver refuse a buffer one of them aliases. The contents
+# are undefined, and the loops that follow the step write every entry.
+struct _CollectStep{T,N} end
+@inline (::_CollectStep{T,N})(args::Vararg{Any,M}) where {T,N,M} =
+    Array{T,N}(undef, _fill_update_dims(Val(N), args)...)
+
 # --- step program accumulator ----------------------------------------------
 
 mutable struct _StepProgram
@@ -838,7 +846,7 @@ _nonalloc_fresh_step(op) = false
 _nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,
                              _ConcatenateStep,_FillConstructorStep,
                              _RowReduceStep,_AccumulateStep,_LogSumExpPass,
-                             _SweepStep}) = true
+                             _SweepStep,_CollectStep}) = true
 
 # The output array of a plate inside a loop's body, such as the next state a
 # scan's step builds with a plate (`_nonalloc_plate_output!`): the
@@ -1132,6 +1140,8 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
     (node.head === :if || node.head === :elseif) && 2 <= length(node.args) <= 3 &&
         return _decompose_branch(ctx, node)
     node.head === :tuple && return _decompose_tuple(ctx, node)
+    (node.head === :comprehension || node.head === :typed_comprehension) &&
+        return _decompose_comprehension(ctx, node)
     nothing
 end
 
@@ -1314,6 +1324,8 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         axis = something(dimsval)
         axis isa Int || return nothing
         fused = _decompose_scan_operand(ctx, f, axis, only(positional))
+        fused === nothing || return fused
+        fused = _decompose_comprehension(ctx, only(positional); scan = (f, axis))
         fused === nothing || return fused
         decomposed = _decompose_arguments(ctx, positional, false)
         decomposed === nothing && return nothing
@@ -1498,7 +1510,13 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     updated = _decompose_copy_update!(inner, statements, body, f, types, first(source),
                                       length(source) >= 5 ? keys(source[5]) : ())
     updated === nothing || return updated
-    d = all(st -> _decompose_traced_statement!(inner, st), statements) ?
+    # A static parameter (`T[...]` in a helper `where {T}`) hides a module
+    # constant of its name, which the grammar would read in its place.
+    hidden = length(source) >= 5 && any(keys(source[5])) do name
+        isdefined(mod, name) &&
+            any(ex -> _kernel_mentions(ex, name), Any[statements..., body])
+    end
+    d = !hidden && all(st -> _decompose_traced_statement!(inner, st), statements) ?
         _decompose(inner, body, false) : nothing
     d === nothing || return d
     resize!(ctx.stmts, marks[1])
@@ -1670,12 +1688,19 @@ end
 _update_bits_type(T) = T isa Type && T !== Union{} && all(isbitstype, Base.uniontypes(T))
 
 # Whether every call outside `_TRACED_UPDATE_CALLS` that an update makes takes
-# only bits values. The types of the update's locals, loop indices and computed
-# sizes come from one flow-insensitive pass over its translated code: each
-# name takes the union of every value assigned to it, repeated until no type
-# changes. An update whose types do not settle is refused.
+# only bits values. An update whose types do not settle is refused.
 function _update_calls_typed(calls, code, env)
     isempty(calls) && return true
+    _update_types_settled!(env, code) &&
+        all(call -> all(a -> _update_bits_type(_update_expr_type(a, env)),
+                        call.args[2:end]), calls)
+end
+
+# Add the types of an update's locals, loop indices and computed sizes to
+# `env`, by one flow-insensitive pass over its translated code: each name takes
+# the union of every value assigned to it, repeated until no type changes.
+# Whether they settled.
+function _update_types_settled!(env, code)
     # Every name the code assigns starts untyped, so a read the pass meets
     # before the name's assignment does not widen it to `Any`.
     function seed(ex)
@@ -1737,8 +1762,7 @@ function _update_calls_typed(calls, code, env)
         foreach(ex -> visit(ex, changed), code)
         changed[] || (settled = true; break)
     end
-    settled && all(call -> all(a -> _update_bits_type(_update_expr_type(a, env)),
-                               call.args[2:end]), calls)
+    settled
 end
 
 # The step that gives an update its private array, from the statement that
@@ -1864,6 +1888,151 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     tmp = _emit_step!(ctx, op, T, operands...)
     push!(ctx.stmts, Expr(:(=), dest, tmp), stores)
     (dest, T)
+end
+
+# The iterators a comprehension's loops may read by position: ranges and dense
+# vectors, whose `i`-th element in iteration order is `v[i]` for `i` in
+# `1:length(v)`. A range or view with axes of its own is not one of them.
+function _comprehension_iterator(V)
+    V isa DataType && isconcretetype(V) &&
+        V <: Union{AbstractRange{<:Real},StridedVector{<:Number}} &&
+        isconcretetype(eltype(V)) && isbitstype(eltype(V)) &&
+        _static_type(axes, V) === Tuple{Base.OneTo{Int}}
+end
+
+# A comprehension `[value for i in I, j in J]` of numbers, or `T[...]`: one
+# step gives the array (`_CollectStep`), and one retained loop per iterator,
+# the first innermost as `collect` runs them, stores each entry. `value` is in
+# the update grammar (`_traced_update_expr`): indexing, scalar math and calls of
+# bits values, with scalar statements and branches of its own. The iterators are
+# evaluated once, before the array is made, without the loop variables in scope.
+#
+# The entry type is what `collect` finds: the one concrete type every entry
+# has, or `T`, to which the stores convert. The loops are over the run time
+# lengths, and an iterator that is `1:n` counts the positions itself.
+#
+# With `scan = (cumsum, d)` or `(cumprod, d)`, the result is that running scan
+# of the comprehension along its axis `d` (a float matrix, the shapes
+# `_AccumulateStep` covers). Entries are computed in column-major order, so the
+# previous result along either axis is stored before the entry that needs it:
+# the same loops accumulate as they go, with no buffer for the operand.
+#
+# `nothing`, with no step left behind, for any other node: a filter, nested
+# `for`s, a destructured loop variable, entries that are not numbers or have no
+# one type, or a value outside the grammar.
+function _decompose_comprehension(ctx::_FusedDecomposition, node; scan = nothing)
+    Meta.isexpr(node, (:comprehension, :typed_comprehension)) || return nothing
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    d = _decompose_comprehension_loops(ctx, node, scan)
+    d === nothing || return d
+    resize!(ctx.stmts, marks[1])
+    resize!(ctx.ops, marks[2])
+    resize!(ctx.caches, marks[3])
+    nothing
+end
+
+function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, scan)
+    generator = last(node.args)
+    Meta.isexpr(generator, :generator) && length(generator.args) >= 2 || return nothing
+    specs = generator.args[2:end]
+    all(s -> Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol, specs) || return nothing
+    variables = Symbol[s.args[1] for s in specs]
+    allunique(variables) || return nothing
+    lines = _nonalloc_straight_line(first(generator.args))
+    lines === nothing && return nothing
+    element = nothing
+    if node.head === :typed_comprehension
+        element = _update_callee(ctx.mod, first(node.args), ctx.argmap)
+        element !== nothing && first(element) isa DataType || return nothing
+    end
+    iterators = Any[]
+    for s in specs
+        d = _decompose(ctx, s.args[2], false)
+        d === nothing && return nothing
+        push!(iterators, _traced_value!(ctx, d))
+    end
+    all(((_, V),) -> _comprehension_iterator(V), iterators) || return nothing
+    # Each axis's position, and its loop variable read there. `1:n` written so
+    # is its own positions.
+    counts = [V <: Base.OneTo || V <: UnitRange{Int} && Meta.isexpr(s.args[2], :call, 3) &&
+              s.args[2].args[1] === :(:) && s.args[2].args[2] === 1
+              for (s, (_, V)) in zip(specs, iterators)]
+    bindings = copy(ctx.argmap)
+    entry = gensym(:entry)
+    for name in variables
+        bindings[name] = gensym(name)
+    end
+    statements, value = lines
+    locals = _traced_update_locals(statements, bindings, entry)
+    locals === nothing && return nothing
+    assignable = Set{Symbol}()
+    for name in locals
+        bindings[name] = gensym(name)
+        push!(assignable, bindings[name])
+    end
+    calls = Any[]
+    body = _traced_update_expr(Expr(:block, statements..., Expr(:(=), entry, value)),
+                               ctx.mod, merge(bindings, Dict{Symbol,Any}(entry => entry)),
+                               entry, push!(assignable, entry), calls)
+    body === nothing && return nothing
+    positions = Symbol[own ? bindings[name] : gensym(:position)
+                       for (name, own) in zip(variables, counts)]
+    function loops(ex)
+        for (name, position, own, (iterator, _)) in zip(variables, positions, counts, iterators)
+            domain = own ? iterator : Expr(:call, GlobalRef(Base, :OneTo),
+                                           Expr(:call, GlobalRef(Base, :length), iterator))
+            own || (ex = Expr(:block,
+                Expr(:(=), bindings[name], Expr(:ref, iterator, position)), ex))
+            ex = Expr(:for, Expr(:(=), position, domain), ex)
+        end
+        ex
+    end
+    # The operands the loops read, for the types below and the alias check.
+    env = Dict{Symbol,Any}()
+    for (iterator, V) in iterators
+        iterator isa Symbol && (env[iterator] = V)
+    end
+    read = _nonalloc_mentions!(Set{Symbol}(), body)
+    for (name, operand) in ctx.argmap
+        operand isa Symbol && operand in read && (env[operand] = get(ctx.argtypes, name, Any))
+    end
+    captured = sort!(collect(keys(env)); by = string)
+    all(captured) do name
+        t = env[name]
+        t isa Type && (t <: AbstractRange || t <: Number && isbitstype(t) ||
+                       t <: StridedArray{<:Number} && isbitstype(eltype(t)))
+    end || return nothing
+    argtypes = Any[env[name] for name in captured]
+    _update_types_settled!(env, Any[loops(body)]) &&
+        _update_calls_typed(calls, Any[loops(body)], env) || return nothing
+    E = env[entry]
+    _update_bits_type(E) || return nothing
+    T = element === nothing ? E : first(element)
+    T isa DataType && isconcretetype(T) && isbitstype(T) && T <: Number || return nothing
+    N = length(specs)
+    A = Array{T,N}
+    dest = gensym(:collected)
+    store = Any[body]
+    if scan !== nothing
+        f, axis = scan
+        (axis == 1 || axis == 2) && N == 2 && T <: Base.IEEEFloat && E === T &&
+            _static_dims_type(f, axis, A) === A || return nothing
+        previous = Any[positions...]
+        previous[axis] = Expr(:call, GlobalRef(Base, :-), positions[axis], 1)
+        push!(store, Expr(:if, Expr(:call, GlobalRef(Base, :>), positions[axis], 1),
+            Expr(:(=), entry, Expr(:call, f === cumsum ? GlobalRef(Base, :add_sum) :
+                                          GlobalRef(Base, :mul_prod),
+                                   Expr(:ref, dest, previous...), entry))))
+    end
+    push!(store, Expr(:(=), Expr(:ref, dest, positions...), entry))
+    op = _CollectStep{T,N}()
+    lengths = (Expr(:call, GlobalRef(Base, :length), iterator) for (iterator, _) in iterators)
+    operands = Any[lengths..., captured...]
+    _nonalloc_destination(ctx.cache_apply, op, A,
+                          (ntuple(_ -> Int, N)..., argtypes...)) || return nothing
+    tmp = _emit_step!(ctx, op, A, operands...)
+    push!(ctx.stmts, Expr(:(=), dest, tmp), loops(Expr(:block, store...)))
+    (dest, A)
 end
 
 # A body's statements before its final expression, past line numbers and
@@ -2912,6 +3081,9 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
             origins[name] = union(get(arms[1], name, Set{Any}([:carried])),
                                   get(arms[2], name, Set{Any}([:carried])))
         end
+    elseif ex.head === :for && _nonalloc_number_stores(origins, ops, ex)
+        # A comprehension's loops write numbers into its own array, which
+        # keeps no storage they read.
     elseif _nonalloc_program_call(ex)
         _nonalloc_program_retains(types, ops, ex) &&
             union!(escaped, _nonalloc_reached(origins, ops_length, ex))
@@ -2919,6 +3091,22 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         union!(escaped, _nonalloc_reached(origins, ops_length, ex))
     end
     origins
+end
+
+# Whether `ex`, a loop inside a loop's body, is one that a comprehension there
+# retained (`_decompose_comprehension`): its stores all go into the array of
+# numbers that the comprehension's step made. What such a loop calls keeps no
+# argument, and its locals are not read after the statement. A body authored
+# with a loop of its own does not take the loop rule
+# (`_nonalloc_loop_supported`).
+function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, ex)
+    ex isa Expr || return true
+    if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)
+        reached = get(origins, first(ex.args[1].args), ())
+        !isempty(reached) && all(j -> j isa Int && ops[j] isa _CollectStep, reached) ||
+            return false
+    end
+    all(arg -> _nonalloc_number_stores(origins, ops, arg), ex.args)
 end
 
 _nonalloc_program_call(ex) =

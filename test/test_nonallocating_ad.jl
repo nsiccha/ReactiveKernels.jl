@@ -486,6 +486,125 @@ naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
     @test NAAD_KEPT[1] == [1.0, 2.0] && NAAD_KEPT[end] == [5.0, 7.0]
 end
 
+# Comprehensions are owned storage in the non-allocating program and in its
+# reverse shadow: the array is one reused buffer that plain loops fill, and a
+# running scan over a comprehension accumulates in those loops (snag
+# `cumprod-of-a-com-a332cb08`: the same table written as a gather through an
+# index matrix reused its buffers, and written as a comprehension allocated the
+# table, its scan and both shadows on every gradient).
+naad_squash(x) = 1 / (1 + exp(-x))
+@traceable naad_lag_table(h, n, d) = [1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d]
+
+@testset "reverse through comprehensions" begin
+    product = @kernel naad_comprehension_product(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        u = cumprod([1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d]; dims = 2)
+        score = sum(abs2, u * w)
+    end
+    typed = @kernel naad_comprehension_typed(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        u = cumsum(Float64[1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d]; dims = 1)
+        score = sum(abs2, u * w)
+    end
+    bound = @kernel naad_comprehension_bound(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        q = [1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d]
+        u = cumprod(q; dims = 2)
+        score = sum(abs2, u * w) + q[1, 1]
+    end
+    helper = @kernel naad_comprehension_helper(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        q = naad_lag_table(h, n, d)
+        score = sum(abs2, q * w)
+    end
+    # Vector and range iterators, a branch and scalar statements in the value.
+    elements = @kernel naad_comprehension_elements(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        q = [begin
+                 s = v * w[k]
+                 s > 0 ? exp(-s) : s^2
+             end for v in x, k in d:-1:1]
+        score = sum(abs2, q)
+    end
+    for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1))
+        n, d = 9, 4
+        x, w = sin.(1:n), [0.3, 0.5, 0.2, 0.7]
+        plain = prepare(spec; have = (:x, :w, :n, :d), want = :score)
+        buffered = prepare_nonallocating(plain, x, w, n, d)
+        @test count(op -> op isa ReactiveKernels._CollectStep, buffered.callables) == steps
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, w, n, d; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, w, n, d; active = :x)
+        grad, reference = similar(x), similar(x)
+        for point in (x, cos.(1:n), x)
+            @test buffered(point, w, n, d) == plain(point, w, n, d)
+            value, _ = ad_value_and_gradient!(actual, grad, point, w, n, d)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, w, n, d)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        # A changed size makes a fresh array of that size.
+        y = cos.(1:13)
+        @test buffered(y, w, 13, d) == plain(y, w, 13, d)
+        @test buffered(x, w, n, d) == plain(x, w, n, d)
+        warm_value(k, x) = (k(x, w, n, d); @allocated k(x, w, n, d))
+        warm_bytes(prep, g, x) = (ad_value_and_gradient!(prep, g, x, w, n, d);
+                                  @allocated ad_value_and_gradient!(prep, g, x, w, n, d))
+        @test warm_value(buffered, x) == 0
+        @test warm_bytes(actual, grad, x) == 0
+    end
+end
+
+# Comprehensions in a scan's step and in a plate's cells: the same value and
+# gradient as ordinary preparation.
+@testset "reverse through comprehensions in scan steps and plate cells" begin
+    steps = @kernel naad_comprehension_steps(w::Vector{Float64}, xs::Vector{Float64},
+            g0::Vector{Float64}) = begin
+        outs::Vector{Float64} = scan(xs; init = g0) do carry, x
+            scaled = carry .* x
+            next = [0.5 * scaled[i] + w[i] * carry[max(i - 1, 1)] for i in 1:length(carry)]
+            (next, sum(next))
+        end
+        total::Float64 = sum(outs)
+    end
+    ordinary = prepare(steps; have = (:w, :xs, :g0), want = :total)
+    nonallocating = prepare_nonallocating(steps; have = (:w, :xs, :g0), want = :total)
+    for n in (1, 2, 17)
+        args = ([0.3, -0.2, 0.5], [sin(0.7t) for t in 1:n], [1.0, 2.0, 3.0])
+        reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = (:w, :g0))
+        reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = (:w, :g0))
+        value, gradient = ad_value_and_gradient(reference, args...)
+        # A second call reads the buffers the first one left behind.
+        for _ in 1:2
+            actual, g = ad_value_and_gradient(reverse, args...)
+            @test actual == value
+            @test all(map(isapprox, g, gradient))
+        end
+    end
+    cells = @kernel naad_comprehension_cells(x::Vector{Float64}, offsets::Vector{Int},
+            n::Int) = begin
+        total = sum(plate(offsets) do o
+            u = cumprod([1 - 0.1 * x[min(c + j + o, n)] for c in 1:3, j in 1:4]; dims = 2)
+            sum(abs2, u)
+        end)
+    end
+    x, offsets, n = sin.(1:9), [0, 2, 5], 9
+    ordinary = prepare(cells; have = (:x, :offsets, :n), want = :total)
+    nonallocating = prepare_nonallocating(cells; have = (:x, :offsets, :n), want = :total)
+    @test nonallocating(x, offsets, n) == ordinary(x, offsets, n)
+    reference = prepare_ad(ordinary, NA_AD_BACKEND, x, offsets, n; active = :x)
+    reverse = prepare_ad(nonallocating, NA_AD_BACKEND, x, offsets, n; active = :x)
+    value, gradient = ad_value_and_gradient(reference, x, offsets, n)
+    for _ in 1:2
+        actual, g = ad_value_and_gradient(reverse, x, offsets, n)
+        @test actual == value
+        @test g ≈ gradient
+    end
+end
+
 # Plate cells that call one helper filling a fresh `ones` vector and another
 # filling a fresh `zeros` matrix, both then overwritten by indexed stores. The
 # non-allocating program keeps each buffer in a `Ref{Union{Nothing,T}}` slot
