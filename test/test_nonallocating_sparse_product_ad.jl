@@ -81,13 +81,18 @@ end
     if repaired
         sparse_bytes = @allocated ad_value_and_gradient!(ad_na_sparse, g_sparse, theta)
         println("NONALLOCATING_AD_ALLOC\tsparse_product_sparse\t", sparse_bytes)
-        # (b) The sparse gradient allocates no more than the dense one. The
-        # rule no longer gets a zero shadow of the matrix per gradient, but it
-        # still copies the matrix in its forward pass (`copy(A)`, 21,824 B
-        # here): a later write into the program's caches sets the rule's
-        # `overwritten` flag for it. That copy is Enzyme todo
-        # `2026-12-11T05-22-27-558-1p2jsjs`.
-        @test_broken sparse_bytes <= dense_bytes
+        # (b) The sparse gradient allocates no more than the dense one. From
+        # `constant_rule_arguments` on the rule no longer gets a zero shadow
+        # of the matrix per gradient. Without repair
+        # `const_origin_rule_arguments` it still copies the matrix in its
+        # forward pass (`copy(A)`, 21,824 B here), because a later write into
+        # the program's caches sets the rule's `overwritten` flag for it; the
+        # repair keeps that flag clear for the `Const` matrix.
+        if Enzyme.has_dogfood_repair(:const_origin_rule_arguments)
+            @test sparse_bytes <= dense_bytes
+        else
+            @test_broken sparse_bytes <= dense_bytes
+        end
     else
         @test_skip false # needs Enzyme's repair :constant_rule_arguments
     end
