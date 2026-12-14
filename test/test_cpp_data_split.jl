@@ -200,8 +200,11 @@ end
     @test kept.types == (; types..., basis = Matrix{Float64})
     @test inputs_of(kept.varying) == [:b, :t, :m, :basis]
     @test agrees(kept, ds_basis_model)
-    # Unkept, the called kernel's copy of the basis is the one value prepared.
-    @test split(ds_basis_model).prepared == [Symbol("eta.basis")]
+    # Unkept, the call's argument check reads the basis as well (`ds_noise`
+    # declares a narrower type than the caller): the basis is prepared once.
+    unkept = split(ds_basis_model)
+    @test unkept.prepared == [:basis]
+    @test agrees(unkept, ds_basis_model)
     for keep in ((), :basis)
         both = split(ds_basis_both; keep)
         @test both.prepared == [:basis]

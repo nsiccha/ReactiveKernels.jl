@@ -31,8 +31,9 @@ are recorded in the git history only.
   `identity`, and `prepared` was `[:basis, Symbol("eta.basis")]`, with both
   entries carrying the same matrix (snag `cpp-data-split-k-b23471e7`). It is
   now `[:basis]`, and the varying kernel computes `eta.basis` from `basis`. The
-  same holds without `keep` when the varying kernel reads both the basis and
-  such an array, and for a check that returns a prepared array: the varying
+  same holds without `keep`, where the call's argument check reads the basis
+  too, when the varying kernel reads both the basis and such an array, and for
+  a check that returns a prepared array: the varying
   kernel reads a prepared value as it reads any input, borrowed. A split that
   prepared no such pair is unchanged.
 
