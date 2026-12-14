@@ -3,7 +3,7 @@
 This guide continues [C++ translations](cpp-translations.md): the forms that
 make, read and describe vectors and matrices in `cpp_source`, each with
 Julia's semantics.
-Broadcasts and writes into slices are in
+Broadcasts, `reshape`, `vec`, `permutedims` and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
 
 ## Slices and comprehensions
@@ -134,11 +134,6 @@ vectors into a matrix's columns; `stack(rows; dims=1)` places them in its
 rows. `dims` and all extents are runtime inputs. Empty inner vectors are
 valid. An empty outer collection, unequal inner lengths, or a dimension
 other than 1 or 2 returns status 1, corresponding to Julia's error.
-
-Portable `vec(A)` of a dense matrix reads the same storage in column order,
-including an empty matrix. It shares the matrix's write permission: writes
-to an owned matrix through either shape affect the other; borrowed inputs
-remain read-only. `copy(vec(A))` has independent storage.
 
 Portable numerical-vector `cumsum` uses Julia's pairwise floating-point
 accumulation and integer widening and wrapping. Empty inputs work.
