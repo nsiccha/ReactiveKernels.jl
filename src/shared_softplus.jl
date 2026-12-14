@@ -206,6 +206,33 @@ const _vector_softplus_nonpositive = scalar_derivative_rule(_vector_softplus_non
 @inline _vector_rk_log1pexp_nonpositive(x::Float64) = _vector_softplus_nonpositive(x)
 @inline _vector_rk_log1pexp_nonpositive(x) = rk_log1pexp_nonpositive(x)
 
+# The two vector softplus rules where a loop that runs their cut is itself
+# vector code: the generated plate reverse's SIMD sweep (`_pr_vector_rule`).
+# The cut computes the vector value and the authored partial from one inlined
+# exponential, the straight-line `log1p` and no branch: the value is the vector
+# rule's and the partial `rk_log1pexp`'s (`rk_log1pexp_nonpositive`'s), bit for
+# bit. Elsewhere a cut runs one cell at a time, where Base's `log1p` is faster.
+@kernel _vector_softplus_joint_graph(x::Float64) = begin
+    value::Float64 = _vector_softplus_value(x)
+    q::Float64 = _native_scalar_exp(-abs(x))
+    @recipe (value, partial::Float64) =
+        (max(x, 0.0) + _vector_log1p(q), ifelse(x >= 0, 1.0, q) / (1 + q))
+    return value, partial
+end
+const _vector_softplus_joint = scalar_derivative_rule(_vector_softplus_joint_graph;
+    primal=:value, partials=(x=:partial,), name=:_vector_softplus_joint)
+@kernel _vector_softplus_nonpositive_joint_graph(x::Float64) = begin
+    value::Float64 = _vector_softplus_nonpositive_value(x)
+    q::Float64 = _native_scalar_exp(x)
+    @recipe (value, partial::Float64) = (_vector_log1p(q), q / (1 + q))
+    return value, partial
+end
+const _vector_softplus_nonpositive_joint = scalar_derivative_rule(
+    _vector_softplus_nonpositive_joint_graph;
+    primal=:value, partials=(x=:partial,), name=:_vector_softplus_nonpositive_joint)
+_pr_vector_rule(::typeof(_vector_softplus)) = :_vector_softplus_joint
+_pr_vector_rule(::typeof(_vector_softplus_nonpositive)) = :_vector_softplus_nonpositive_joint
+
 _cell_known_total_return(::Type{<:Union{typeof(rk_log1pexp),typeof(_vector_rk_log1pexp),
                                         typeof(rk_log1pexp_nonpositive),
                                         typeof(_vector_rk_log1pexp_nonpositive)}},

@@ -1919,6 +1919,10 @@ end
 # fused loop reads `x[i]` instead: a check above the loop picks that copy of
 # the loop or the extruded one, so the reverse pass carries no per-read select.
 @inline _pr_spans(A::Base.Broadcast.Extruded, cells) = ndims(A.x) == ndims(cells) && all(A.keeps)
+# A plain array (one a cell reads with `_plate_read`) spans the plate when its
+# axes are the cells' own; its entry at the cell's index is then its read.
+@inline _pr_spans(A::AbstractArray, cells::AbstractUnitRange) = axes(A) == (cells,)
+@inline _pr_spans(A::AbstractArray, cells::CartesianIndices) = axes(A) == cells.indices
 @inline _pr_spans(::Union{Number,Base.RefValue}, cells) = true
 @inline _pr_spans(_, cells) = false
 @inline _pr_spans_all(cells, operands...) = all(A -> _pr_spans(A, cells), operands)
@@ -1928,8 +1932,46 @@ end
     length(A.keeps) == N || return Base.Broadcast._broadcast_getindex(A, i)
     @inbounds A.x[i]
 end
+Base.@propagate_inbounds _pr_direct_read(A::AbstractArray, i) = A[i]
 @inline _pr_direct_read(x::Number, i) = x
 @inline _pr_direct_read(r::Base.RefValue, i) = r[]
+
+# Whether any of the expressions calls this module's function `name`.
+function _pr_calls(exprs, name::Symbol)
+    found = false
+    for ex in exprs
+        _index_run_replace(ex) do node
+            Meta.isexpr(node, :call) && _pr_is_ref(node.args[1], @__MODULE__, name) &&
+                (found = true)
+            node
+        end
+    end
+    found
+end
+
+# The name of an owned rule's vector form: the same value and partials from a
+# graph the compiler can vectorize in a loop (`_vector_softplus_joint`), or
+# `nothing`. Methods are defined beside each rule.
+_pr_vector_rule(rule) = nothing
+
+# The cuts a vector loop runs: a cut of a rule with a vector form calls that
+# form, inlined at the call so that the cell around it can vectorize. Every
+# other cut is unchanged.
+function _pr_vector_cuts(cuts::Dict{Symbol,Tuple{Symbol,Expr}})
+    out = empty(cuts)
+    for (lhs, (cut, call)) in cuts
+        name = nothing
+        if Meta.isexpr(call, :call) && _pr_is_ref(call.args[1], @__MODULE__, :_derivative_cut_call)
+            ref = call.args[2]
+            ref isa GlobalRef && isdefined(ref.mod, ref.name) &&
+                (name = _pr_vector_rule(getglobal(ref.mod, ref.name)))
+        end
+        out[lhs] = name === nothing ? (cut, call) :
+            (cut, Expr(:macrocall, GlobalRef(Base, Symbol("@inline")), LineNumberNode(0),
+                       Expr(:call, call.args[1], GlobalRef(@__MODULE__, name), call.args[3:end]...)))
+    end
+    out
+end
 
 # The prepared operands the statements read, and the statements with each read
 # of them direct.
@@ -2797,12 +2839,30 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         elseif isempty(read_operands)
             loop = plain_loop
         else
+            # A cell that writes no cotangent of its own (its operands are
+            # data and its active values are shared) carries only the sweep's
+            # sums from one cell to the next: the shared adjoints and, on a
+            # logical tape, the plate's value. They may be reassociated, as
+            # the plate's own summed loop and the dense and span sweeps above
+            # reassociate theirs, so this copy is a SIMD loop, in which an
+            # owned rule with a vector form computes its cut inline
+            # (`_pr_vector_cuts`). Index runs and the bounded quotient sweep
+            # keep their own schedules.
+            direct = if !indexed && isempty(q.divisors) && !_pr_calls(reverse, :_pr_shadow_add!)
+                :(@inbounds @simd for $linear in $cells
+                      $(_pr_forward_exprs(direct_in, _pr_vector_cuts(cuts))...)
+                      $(value_in...)
+                      $(reverse...)
+                  end)
+            else
+                :(@inbounds for $linear in $cells
+                      $(_pr_forward_exprs(direct_in, cuts)...)
+                      $(value_in...)
+                      $(reverse...)
+                  end)
+            end
             loop = :(if $(GlobalRef(@__MODULE__, :_pr_spans_all))($cells, $(read_operands...))
-                         @inbounds for $linear in $cells
-                             $(_pr_forward_exprs(direct_in, cuts)...)
-                             $(value_in...)
-                             $(reverse...)
-                         end
+                         $direct
                      else
                          $plain_loop
                      end)

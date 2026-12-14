@@ -1,0 +1,210 @@
+module PlateReverseVectorSweepTests
+using ReactiveKernels, DifferentiationInterface, MutatingFunctions, Test
+using LogExpFunctions: log1pexp, logistic
+import Enzyme
+const RK = ReactiveKernels
+
+# Regressions whose cells read plain data vectors and two shared coefficients.
+# The generated reverse writes no cotangent of a cell, so its sweep over
+# operands spanning the plate is a SIMD loop.
+@kernel bernoulli_logit(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        t = a + b * xi
+        yi * t - rk_log1pexp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# The stable Binomial-logit row: `k t - n max(t, 0) - n softplus(-|t|)`.
+@kernel binomial_logit(k::Vector{Float64}, n::Vector{Float64}, x::Vector{Float64},
+                       a::Float64, b::Float64) = begin
+    cells = plate(k, n, x) do ki, ni, xi
+        t = a + b * xi
+        positive = t > 0
+        ki * t - ni * ifelse(positive, t, 0.0) -
+            ni * rk_log1pexp_nonpositive(ifelse(positive, -t, t))
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel poisson_log(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        t = a + b * xi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+# Each case: kernel, data for `m` rows at logit scale `s` by port name, the
+# value and the gradient of the coefficients `(a, b)`, computed here in plain
+# Julia.
+function bernoulli_case(m, s)
+    x = [s * sin(i) for i in 1:m]; y = [Float64(isodd(i)) for i in 1:m]
+    reference(a, b) = (t = a .+ b .* x;
+        (sum(y .* t .- log1pexp.(t); init = 0.0),
+         [sum(y .- logistic.(t); init = 0.0), sum((y .- logistic.(t)) .* x; init = 0.0)]))
+    bernoulli_logit, (; y, x), reference
+end
+function binomial_case(m, s)
+    x = [s * cos(i) for i in 1:m]; n = [Float64(1 + i % 7) for i in 1:m]
+    k = [Float64(i % 3) for i in 1:m] .* n ./ 2
+    reference(a, b) = (t = a .+ b .* x;
+        (sum(k .* t .- n .* log1pexp.(t); init = 0.0),
+         [sum(k .- n .* logistic.(t); init = 0.0), sum((k .- n .* logistic.(t)) .* x; init = 0.0)]))
+    binomial_logit, (; k, n, x), reference
+end
+function poisson_case(m, s)
+    x = [s * sin(2i) for i in 1:m]; y = [Float64(i % 5) for i in 1:m]
+    reference(a, b) = (t = a .+ b .* x;
+        (sum(y .* t .- exp.(t); init = 0.0),
+         [sum(y .- exp.(t); init = 0.0), sum((y .- exp.(t)) .* x; init = 0.0)]))
+    poisson_log, (; y, x), reference
+end
+
+# A sampler's preparation: the data bound, a non-allocating kernel of the
+# remaining ports, and its gradient operator, each with the generated reverse
+# `enabled` or not. Every plate call of the operator has a tape slot, the
+# storage of the generated reverse's one pass.
+function prepare_bound(kernel, bound, exemplars, active, enabled)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    with_plate_reverse(enabled) do
+        k = prepare_nonallocating(prepare(kernel; bound), exemplars...)
+        k, prepare_ad(k, backend, exemplars...; active)
+    end
+end
+# The tape slots an operator owns, read from its AD caches.
+function tape_slots(prepared)
+    slots = RK._PlateTapeSlot[]
+    for caches in RK._ad_owned_storage(prepared)
+        caches isa Tuple || continue
+        append!(slots, (c for c in caches if c isa RK._PlateTapeSlot))
+    end
+    slots
+end
+
+# The generated reverses of non-allocating kernel `k`'s plates for its ports
+# at positions `active`, as the preparation of its operator builds them.
+rules(x::Expr) = vcat(Meta.isexpr(x, :call) && first(x.args) isa RK._PlateSumRule ?
+                      Any[first(x.args)] : Any[], (rules(a) for a in x.args)...)
+rules(x) = Any[]
+reverse_source(k, active) = with_plate_reverse(true) do
+    ast, _ = RK._pr_collecting_marks(RK._PlateRuleMark[]) do
+        RK._pr_inline_plate_programs(k.ast, k, RK._pr_active_ports(k, active);
+                                     tape_slot = mark -> :nothing)
+    end
+    join((string(RK.RuntimeGeneratedFunctions.get_expression(r.reverse.program))
+          for r in rules(ast)), "\n")
+end
+
+@testset "a sweep over data and shared coefficients is vector code" begin
+    # A cell calls the vector softplus where the CPU's vectors are wide enough.
+    wide = RK._vector_doubles() >= RK._VECTOR_SOFTPLUS_DOUBLES
+    for (case, scales) in ((bernoulli_case, (1.0, 30.0, 3000.0)),
+                           (binomial_case, (1.0, 30.0, 3000.0)),
+                           (poisson_case, (0.5, 2.0)))
+        # The sweep has a SIMD copy of its direct-read loop, with the vector
+        # form of the cut where the cell calls the vector softplus.
+        kernel, data, _ = case(7, 1.0)
+        k, _ = prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), true)
+        source = reverse_source(k, (1, 2))
+        @test occursin("_pr_spans_all", source)
+        @test occursin("@simd", source)
+        @test occursin("_vector_softplus_joint", source) == (wide && case === bernoulli_case)
+        @test occursin("_vector_softplus_nonpositive_joint", source) ==
+              (wide && case === binomial_case)
+        for m in (0, 1, 3, 8, 9, 513), s in scales
+            _, data, reference = case(m, s)
+            before = deepcopy(data)
+            operators = map((false, true)) do enabled
+                last(prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), enabled))
+            end
+            # Only the generated reverse has tape slots: one, for the plate,
+            # which a preparation without cells never reaches.
+            @test isempty(tape_slots(operators[1]))
+            slots = tape_slots(operators[2])
+            @test length(slots) == (m > 0)
+            for (a, b) in ((0.3, -0.2), (-1.1, 0.7))
+                expected, expected_gradient = reference(a, b)
+                # Reassociated sums of `m` terms: compare at the terms' own scale.
+                scale = 1 + sum(abs, expected_gradient) + m * s
+                values = map(operators) do op
+                    gradient = (Ref(99.0), Ref(99.0))
+                    value, _ = ad_value_and_gradient!(op, gradient, a, b)
+                    ga, gb = gradient[1][], gradient[2][]
+                    @test value ≈ expected rtol = 1e-12 atol = 1e-12 * scale
+                    @test ga ≈ expected_gradient[1] rtol = 1e-12 atol = 1e-12 * scale
+                    @test gb ≈ expected_gradient[2] rtol = 1e-12 atol = 1e-12 * scale * (1 + s)
+                    (value, ga, gb)
+                end
+                # The call took the generated reverse's one pass, which keeps
+                # its tape in the slot.
+                @test all(slot -> !slot.declined && !isempty(slot.tape), slots)
+                # The generated reverse against the backend's ordinary derivative.
+                @test all(isfinite, values[2])
+                @test values[2][2] ≈ values[1][2] rtol = 1e-12 atol = 1e-12 * scale
+                @test values[2][3] ≈ values[1][3] rtol = 1e-12 atol = 1e-12 * scale * (1 + s)
+            end
+            @test data == before
+        end
+    end
+end
+
+@testset "the vector cut is the vector value and the authored partial" begin
+    joint, nonpositive = RK._vector_softplus_joint, RK._vector_softplus_nonpositive_joint
+    grid = (range(-800.0, 800.0; length = 20_001)..., -745.2, -37.0, -eps(), -0.0, 0.0, eps(),
+            33.9, 34.0, 709.0, 710.0, Inf, -Inf)
+    for x in grid
+        @test derivative_cut(joint, (true,), x) ===
+              (RK._vector_softplus(x), last(derivative_cut(rk_log1pexp, (true,), x)))
+        @test joint(x) === RK._vector_softplus(x)
+        if x <= 0
+            @test derivative_cut(nonpositive, (true,), x) ===
+                  (RK._vector_softplus_nonpositive(x),
+                   last(derivative_cut(rk_log1pexp_nonpositive, (true,), x)))
+        end
+    end
+    @test isnan(joint(NaN)) && all(isnan, derivative_cut(joint, (true,), NaN))
+end
+
+@testset "a sweep that writes a cell's cotangent keeps its order" begin
+    # The plain array `x` is active: each cell adds into its own entry of the
+    # shadow, so the generated direct-read loop stays an ordered loop. (On
+    # this path the plate itself runs inline: a one pass takes a plain per-cell
+    # operand only for some cells, `_pr_target_expr`. The source is the
+    # generator's choice for every call that takes it.)
+    kernel, (; y, x), _ = bernoulli_case(7, 1.0)
+    k, _ = prepare_bound(kernel, (; y), (x, 0.3, -0.2), (:x, :a), true)
+    source = reverse_source(k, (1, 2))
+    @test occursin("_pr_spans_all", source)
+    @test occursin("_pr_shadow_add!", source)
+    @test !occursin("@simd", source)
+    @test !occursin("_vector_softplus_joint", source)
+    for m in (0, 1, 9, 513)
+        _, (; y, x), _ = bernoulli_case(m, 3.0)
+        operators = map((false, true)) do enabled
+            last(prepare_bound(kernel, (; y), (x, 0.3, -0.2), (:x, :a), enabled))
+        end
+        t = 0.3 .+ -0.2 .* x
+        for op in operators
+            gradient = (fill(99.0, m), Ref(99.0))
+            value, _ = ad_value_and_gradient!(op, gradient, x, 0.3, -0.2)
+            @test value ≈ sum(y .* t .- log1pexp.(t); init = 0.0) rtol = 1e-12 atol = 1e-12
+            @test gradient[1] ≈ (y .- logistic.(t)) .* -0.2 rtol = 1e-12 atol = 1e-14
+            @test gradient[2][] ≈ sum(y .- logistic.(t); init = 0.0) rtol = 1e-12 atol = 1e-11
+        end
+    end
+end
+
+@testset "spans of plain arrays" begin
+    @test RK._pr_spans(zeros(3), Base.OneTo(3))
+    @test !RK._pr_spans(zeros(4), Base.OneTo(3))
+    @test !RK._pr_spans(zeros(3), 2:4)
+    @test RK._pr_spans(zeros(2, 3), CartesianIndices((2, 3)))
+    @test !RK._pr_spans(zeros(3, 2), CartesianIndices((2, 3)))
+    @test RK._pr_direct_read([1.0, 2.0, 3.0], 2) === 2.0
+    @test RK._pr_spans_all(Base.OneTo(3), zeros(3), 1.5, Ref(2.0))
+    @test !RK._pr_spans_all(Base.OneTo(3), zeros(3), (1.0, 2.0, 3.0))
+end
+
+end
