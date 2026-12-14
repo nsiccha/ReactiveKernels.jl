@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.7
+
+- `jax_source`: a scalar rule such as `logbeta` or `loggamma` whose operands
+  every cell of a plate shares is computed once per evaluation, so once per
+  chain under `vmap`, behind more guards than before. The guards and operands
+  may read an arm's copy of an input (`scale = 1.0 * s` inside a support test)
+  or a value the cell computes before the branch (`exp(log_s) > 0`). Before,
+  only a guard on the cell's own inputs was recognized, and behind any other
+  the rule and its derivative ran in every cell (snag
+  `jax-student-t-nu-d2c544ea`). A call repeated under narrower guards reads
+  the value already computed. A guard that only its arm may compute, such as
+  one behind a domain check, still keeps the rule in its arm.
+
 ## 0.2.6
 
 - `jax_source`: inside a plate cell, `vcat` joins ragged rows, numbers and

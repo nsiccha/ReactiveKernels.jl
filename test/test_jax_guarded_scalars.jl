@@ -34,6 +34,54 @@ end
     end
     total = sum(terms)
 end
+# `mapped` with its support test written as a law's own checks reach a cell: on
+# an arm's copy of an input (`x > 0`, as `1.0 * x > 0` inside the arm), and on
+# a value the cell computes.
+@kernel copied(a::Float64, b::Float64, xs::Vector{Float64}) = begin
+    terms = plate(xs, Ref(a), Ref(b)) do x, t, u
+        if u >= 0
+            c = 1.0 * x
+            shape = 1.0 * u
+            c > 0 ? offset(t, shape).score(c) : 0.0
+        else
+            0.0
+        end
+    end
+    total = sum(terms)
+end
+@kernel computed(a::Float64, b::Float64, xs::Vector{Float64}) = begin
+    terms = plate(xs, Ref(a), Ref(b)) do x, t, u
+        e = exp(x)
+        (e > 1) & (u >= 0) ? offset(t, u).score(x) : 0.0
+    end
+    total = sum(terms)
+end
+# An inner guard that reads what only its arm may compute (the square root's
+# domain check holds for `x > 0` alone) cannot be read before the branch. The
+# second call has that guard too, and reads the first one's value.
+@kernel checked_guard(b::Float64, xs::Vector{Float64}) = begin
+    terms = plate(xs, Ref(b)) do x, u
+        if x > 0
+            r = sqrt(x)
+            r > 1 ? root(1.0, u) * x : 0.0
+        else
+            0.0
+        end
+    end
+    total = sum(terms)
+end
+@kernel reused(b::Float64, xs::Vector{Float64}) = begin
+    terms = plate(xs, Ref(b)) do x, u
+        if x > 0
+            wide = root(1.0, u) * x
+            r = sqrt(x)
+            r > 1 ? wide + root(1.0, u) : wide
+        else
+            0.0
+        end
+    end
+    total = sum(terms)
+end
 # A cell's own operand: the call is not shared, and its square root's check
 # holds for the cells that take it.
 @kernel own_root(a::Float64, xs::Vector{Float64}) = begin
@@ -86,11 +134,39 @@ end
             @test got.value ≈ native(1.0, 2.0, rows)
             @test got.grad == sum(row -> count(>(0), row), rows; init=0)
         end
-        mktempdir() do dir
-            path = joinpath(dir, "mapped.py")
-            write(path, src)
-            driver = joinpath(@__DIR__, "jax_guarded_scalars.py")
-            @test success(pipeline(`$RK_JAX_PYTHON $driver $path`; stdout, stderr))
+        driver = joinpath(@__DIR__, "jax_guarded_scalars.py")
+        for program in (mapped, copied, computed)
+            mktempdir() do dir
+                path = joinpath(dir, "mapped.py")
+                write(path, jax_source(program; have=(:a,:b,:xs), want=:total))
+                @test success(pipeline(`$RK_JAX_PYTHON $driver $path`; stdout, stderr))
+            end
+        end
+    else
+        @test_skip false
+    end
+end
+
+# Which guards a shared call can be computed before: those on inputs, on an
+# arm's copy of an input and on values of the cell, not those on a value only
+# an arm computes.
+@testset "a shared scalar rule reads its guards in the cell's own terms" begin
+    calls(src) = length(collect(eachmatch(r"_guarded\(selected_cell", string(src))))
+    source(k; have=(:b,:xs)) = jax_source(k; have, want=:total)
+    @test calls(source(copied; have=(:a,:b,:xs))) == 1
+    @test calls(source(computed; have=(:a,:b,:xs))) == 1
+    @test calls(source(checked_guard)) == 0
+    @test calls(source(reused)) == 1
+    # The arm reads the value again instead of calling the rule.
+    @test length(collect(eachmatch(r"\bshared_value\b", string(source(reused))))) == 3
+    if rk_jax_available()
+        for k in (checked_guard, reused), b in (4.0, 0.0), xs in ([2.0, -3.0, 0.5], [-1.0, 0.25], [-1.0])
+            native = prepare(k; have=(:b,:xs), want=:total)
+            got = rk_jax_evaluate(source(k), "kernel", (b, xs); grad=true)
+            @test got.value ≈ native(b, xs)
+            weight = k === checked_guard ? sum(x -> x > 1 ? x : 0.0, xs) :
+                                           sum(x -> x > 1 ? x + 1 : max(x, 0.0), xs)
+            @test got.grad ≈ (iszero(weight) ? 0.0 : weight * 0.5 / sqrt(b))
         end
     else
         @test_skip false
