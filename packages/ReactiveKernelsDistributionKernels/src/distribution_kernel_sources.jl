@@ -1654,6 +1654,10 @@ end
 # factorials. Where one of them is below the smallest normal number the
 # density shifts both by one first and keeps two logbeta calls: one of their
 # arguments is then of order one, and the difference keeps its digits.
+# With no trials every rising factorial is empty and the density is 0 on its
+# valid parameters, whatever they are, so both routes skip the factorials and
+# the logit route also skips deriving the shapes. An infinite shape, sum or
+# precision, or a NaN mean logit, keeps the NaN the factorials gave.
 const BETA_BINOMIAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, logbeta, logrising,
     _beta_logit_shapes, _MIN_NORMAL_SHAPE, _logit_mean, _logit_mean_complement
@@ -1683,7 +1687,11 @@ import LogExpFunctions
             loggamma(n + 1.0) - loggamma(observed + 1.0) - loggamma(n - observed + 1.0) : 0.0
         probability::Float64 = if 0 <= observed <= n
             if (alpha > 0) & (beta > 0)
-                logrising(alpha, observed) + logrising(beta, n - observed) - logrising(alpha + beta, n)
+                if n == 0
+                    ifelse(isfinite(alpha + beta), 0.0, NaN)
+                else
+                    logrising(alpha, observed) + logrising(beta, n - observed) - logrising(alpha + beta, n)
+                end
             else
                 logbeta(observed + alpha, n - observed + beta) - logbeta(alpha, beta)
             end
@@ -1691,11 +1699,11 @@ import LogExpFunctions
             -Inf
         end
         @recipe probability::Float64 = if 0 <= observed <= n && precision > 0
-            linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
-            if min(linked_a, linked_b) < _MIN_NORMAL_SHAPE
-                if n == 0
-                    0.0
-                else
+            if n == 0
+                ifelse(isfinite(precision) & !isnan(logit_mu), 0.0, NaN)
+            else
+                linked_a, linked_b, odds = _beta_logit_shapes(logit_mu, precision)
+                if min(linked_a, linked_b) < _MIN_NORMAL_SHAPE
                     # Shift both shapes up by one in the prior and posterior
                     # beta functions. Their recurrence cancels one factor of
                     # precision. A count of zero cancels that shape's factor.
@@ -1710,10 +1718,10 @@ import LogExpFunctions
                         (0 < observed && observed < n ? log(precision) : 0.0) + successes + failures
                     logbeta(1 + linked_a + observed, 1 + linked_b + remaining) -
                         logbeta(1 + linked_a, 1 + linked_b) + correction
+                else
+                    logrising(linked_a, observed) + logrising(linked_b, n - observed) -
+                        logrising(precision, n)
                 end
-            else
-                logrising(linked_a, observed) + logrising(linked_b, n - observed) -
-                    logrising(precision, n)
             end
         else
             -Inf

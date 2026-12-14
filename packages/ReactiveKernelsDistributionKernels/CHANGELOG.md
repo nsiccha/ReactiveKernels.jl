@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.1.34
+
+- `beta_binomial` with no trials skips the rising factorials on every input
+  route, and the logit route also skips deriving the shapes. At valid
+  parameters the log density stays exactly 0 and its gradient exactly 0, and
+  a zero-trial term does less work. Invalid parameters keep their
+  values: an infinite shape, shape sum or precision, or a `NaN` mean logit,
+  gives `NaN`, and a nonpositive precision or a count off its support gives
+  `-Inf`. At those invalid parameters the gradient of a zero-trial term is
+  now 0 instead of `NaN`.
+
 ## 0.1.33
 
 - `binomial` at a logit no longer tests every row for zero trials. The

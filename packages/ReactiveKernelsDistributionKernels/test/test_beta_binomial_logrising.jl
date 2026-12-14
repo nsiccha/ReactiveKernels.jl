@@ -168,3 +168,68 @@ end
         @test nb1(y, r, p) ≈ expected rtol = 1e-14
     end
 end
+
+
+# Zero-trial cells beside counted ones, on the logit route.
+@kernel _beta_binomial_cells_with_zero_trials(
+        ys::Vector{Int}, ns::Vector{Int}, theta::Vector{Float64}) = begin
+    m::Int = length(ys)
+    eta = theta[1:m]
+    phi = exp.(theta[(m + 1):(2m)])
+    pointwise = plate(ys, ns, eta, phi) do yi, ni, ei, fi
+        beta_binomial(; n = ni, logit_mu = ei, precision = fi).logpdf(yi)
+    end
+    total::Float64 = sum(pointwise)
+    return total
+end
+
+@testset "beta-binomial with no trials" begin
+    # With no trials the law puts all its mass on 0: every rising factorial is
+    # empty, so at valid parameters the density is exactly 0 with a zero
+    # gradient, on the shape route and on the logit route, which the mean
+    # route reaches (snag betabinomial-zer-c475e0e6). Invalid parameters keep
+    # the results the factorials gave: NaN for an infinite shape, sum or
+    # precision or a NaN mean logit, -Inf for a nonpositive precision or a
+    # count off its support.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    by_shapes = prepare(beta_binomial.logpdf;
+        have = (:observed, :n, :alpha, :beta), want = :logpdf)
+    by_logit = prepare(beta_binomial.logpdf;
+        have = (:observed, :n, :logit_mu, :precision), want = :logpdf)
+    by_mean = prepare(beta_binomial.logpdf;
+        have = (:observed, :n, :mu, :precision), want = :logpdf)
+    for (a, b) in ((1e-320, 2.0), (0.3, 7.5), (2.0, 5.0), (1e15, 3.0), (1e300, 1e300))
+        @test by_shapes(0, 0, a, b) === 0.0
+        @test gradient(v -> by_shapes(0, 0, v[1], v[2]), backend, [a, b]) == [0.0, 0.0]
+        @test by_shapes(1, 0, a, b) == -Inf
+    end
+    @test isnan(by_shapes(0, 0, Inf, 2.0))
+    @test isnan(by_shapes(0, 0, 1e308, 1e308))
+    for eta in (-800.0, -2.0, 0.0, 3.0, 36.0, 800.0), phi in (1e-320, 0.5, 7.5, 1e300)
+        @test by_logit(0, 0, eta, phi) === 0.0
+        @test gradient(v -> by_logit(0, 0, v[1], v[2]), backend, [eta, phi]) == [0.0, 0.0]
+        @test by_logit(1, 0, eta, phi) == -Inf
+    end
+    @test by_logit(0, 0, Inf, 2.0) === 0.0
+    @test by_logit(0, 0, -Inf, 2.0) === 0.0
+    @test isnan(by_logit(0, 0, NaN, 2.0))
+    @test isnan(by_logit(0, 0, 1.0, Inf))
+    @test by_logit(0, 0, 1.0, 0.0) == -Inf
+    @test by_logit(0, 0, 1.0, -1.0) == -Inf
+    for mu in (1e-300, 0.2, 0.5, 0.9), phi in (0.5, 7.5, 1e12)
+        @test by_mean(0, 0, mu, phi) === 0.0
+        @test gradient(v -> by_mean(0, 0, v[1], v[2]), backend, [mu, phi]) == [0.0, 0.0]
+    end
+    # A plate with zero-trial cells: the total and its gradient are those of
+    # the other cells alone.
+    cells = prepare(_beta_binomial_cells_with_zero_trials; have = (:ys, :ns, :theta),
+        want = :total)
+    ys, ns = [0, 3, 0, 0, 5, 0], [0, 7, 0, 4, 9, 0]
+    theta = [0.4, -1.2, 2.0, 0.1, -0.3, 0.7, 1.5, 0.2, -0.4, 2.5, 0.9, -1.0]
+    kept = findall(>(0), ns)
+    total = cells(ys, ns, theta)
+    @test total ≈ sum(by_logit(ys[i], ns[i], theta[i], exp(theta[6 + i])) for i in kept) rtol = 1e-14
+    g = gradient(v -> cells(ys, ns, v), backend, theta)
+    @test all(iszero, g[setdiff(1:6, kept)]) && all(iszero, g[6 .+ setdiff(1:6, kept)])
+    @test all(!iszero, g[kept])
+end
