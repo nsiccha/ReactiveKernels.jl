@@ -15,7 +15,7 @@ ReactiveKernelsBatchingExamples = "0.1"
 ReactiveKernelsCompatibilityExamples = "0.1"
 ReactiveKernelsDistributionKernels = "0.1"
 ReactiveKernelsKernelExamples = "0.1"
-ReactiveKernelsPPL = "0.1.417"
+ReactiveKernelsPPL = "0.2.8"
 ReactiveKernelsPPLExamples = "0.1"
 julia = "1.10"
 
@@ -36,7 +36,7 @@ path = "ReactiveKernelsKernelExamples"
 
 [sources.ReactiveKernelsPPL]
 url = "https://github.com/nsiccha/ReactiveKernelsPPL.jl.git"
-rev = "ecf4a11377c281a46cd43a472c866708c7f2e093"
+rev = "0e3fa281bf7c74a3e9b11a482a9aaa594ff7b522"
 
 [sources.ReactiveKernelsPPLExamples]
 path = "ReactiveKernelsPPLExamples"
