@@ -35,6 +35,43 @@ const NA_AD_BACKEND = AutoEnzyme(mode = Enzyme.Reverse)
     end
 end
 
+# A vector's running sum or product is one destination step in both spellings,
+# so its derivative allocates no array. `cumprod` allocates nothing at all.
+# `cumsum` costs what Base's `cumsum!` costs under Enzyme, whichever spelling:
+# Enzyme kept one value per node of Base's pairwise recursion
+# (`benchmark/enzyme_recursive_prefix_tape.jl`, snag nonalloc-1d-cums-e804f1ed).
+@testset "reverse through a running sum or product of a vector" begin
+    gradient_bytes(prepared::P, gradient, v) where {P} =
+        @allocated ad_value_and_gradient!(prepared, gradient, v)
+    sums = @kernel(vector_cumsum(v::Vector{Float64}) = (s = sum(abs2, cumsum(v)))),
+        @kernel(vector_cumsum_dims(v::Vector{Float64}) = (s = sum(abs2, cumsum(v; dims = 1))))
+    products = @kernel(vector_cumprod(v::Vector{Float64}) = (s = sum(cumprod(v)))),
+        @kernel(vector_cumprod_dims(v::Vector{Float64}) = (s = sum(cumprod(v; dims = 1))))
+    function measured(spec, v)
+        kernel = prepare_nonallocating(spec; have = :v, want = :s)
+        prepared = prepare_ad(kernel, NA_AD_BACKEND, v; active = :v, warm = true,
+                              type_stability = :error)
+        gradient = similar(v)
+        for _ in 1:2
+            ad_value_and_gradient!(prepared, gradient, v)
+        end
+        (; value = kernel(v), gradient, bytes = gradient_bytes(prepared, gradient, v))
+    end
+    for n in (5, 300)
+        v = [1 + 0.1 * sin(i) for i in 1:n]
+        plain, keyword = map(spec -> measured(spec, v), sums)
+        @test plain.value === keyword.value === sum(abs2, cumsum(v))
+        @test plain.gradient == keyword.gradient
+        @test keyword.gradient ≈ 2 .* reverse(cumsum(reverse(cumsum(v))))
+        @test keyword.bytes == plain.bytes
+        plain, keyword = map(spec -> measured(spec, v), products)
+        @test plain.value === keyword.value === sum(cumprod(v))
+        @test plain.gradient == keyword.gradient
+        @test keyword.gradient ≈ reverse(cumsum(reverse(cumprod(v)))) ./ v
+        @test keyword.bytes == plain.bytes == 0
+    end
+end
+
 # A gather by an index matrix and the running product beside it are
 # destination steps; the derivative calls neither Base's `cumprod` pass, which
 # native Enzyme differentiates at run time, nor anything else unstable.

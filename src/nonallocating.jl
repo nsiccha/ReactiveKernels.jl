@@ -1333,6 +1333,12 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         length(types) == 1 && types[1] isa Type || return nothing
         T = _static_dims_type(f, axis, only(types))
         T isa DataType && isconcretetype(T) && T <: Array || return nothing
+        # Base defines `cumsum(v)` of a vector as `cumsum(v; dims = 1)`, so both
+        # run the one step that fills a vector through the registered `cumsum!`
+        # (pairwise for floats, unlike the matrix loop) or `cumprod!`.
+        axis == 1 && only(types) <: AbstractVector &&
+            _nonalloc_destination(ctx.cache_apply, f, T, types) &&
+            return (_emit_step!(ctx, f, T, args...), T)
         return (_emit_step!(ctx, _AccumulateStep(f, axis), T, args...), T)
     end
     if kwargs !== nothing && f === LogExpFunctions.logsumexp && length(positional) == 1 &&

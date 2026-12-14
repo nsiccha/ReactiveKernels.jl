@@ -1189,6 +1189,46 @@ end
         @test kernel_allocations(k, randn(16, 3)) == 0
     end
 
+    @testset "running sums of a vector reuse one vector, with or without dims = 1" begin
+        # Base defines `cumsum(v)` as `cumsum(v; dims = 1)`. Spelled with the
+        # keyword, a vector missed the destination method the other spelling
+        # fills and allocated its result on every call (snag
+        # nonalloc-1d-cums-e804f1ed). Base sums floats pairwise, so the values
+        # are compared exactly, past its 128-entry blocks.
+        one_argument = @kernel running_vector(v::Vector{Float64}) = begin
+            out::Float64 = sum(cumsum(exp.(v)) .* cumprod(v))
+        end
+        keyword = @kernel running_vector_dims(v::Vector{Float64}) = begin
+            out::Float64 = sum(cumsum(exp.(v); dims = 1) .* cumprod(v; dims = 1))
+        end
+        totals = @kernel running_vector_result(v::Vector{Float64}) = begin
+            out::Vector{Float64} = cumsum(v; dims = 1)
+        end
+        counts = @kernel running_counts(v::Vector{Int}) = begin
+            out::Int = sum(cumsum(v; dims = 1))
+        end
+        beyond = @kernel running_past_last_axis(v::Vector{Float64}) = begin
+            out::Float64 = sum(cumsum(v; dims = 2))
+        end
+        for spec in (one_argument, keyword)
+            k = prepare_nonallocating(spec; have = (:v,), want = :out)
+            ops = called_ops(k)
+            @test !any(source_entry, ops)
+            @test cumsum in ops && cumprod in ops
+            @test !any(op -> op isa ReactiveKernels._AccumulateStep, ops)
+            for n in (5, 300, 1, 0, 129)
+                v = [1 + 0.1 * sin(i) for i in 1:n]
+                @test k(v) === sum(cumsum(exp.(v)) .* cumprod(v))
+            end
+            @test kernel_allocations(k, [1 + 0.1 * sin(i) for i in 1:300]) == 0
+        end
+        k = prepare_nonallocating(totals; have = (:v,), want = :out)
+        v = [sin(i) for i in 1:1000]
+        @test k(v) == cumsum(v) && v == [sin(i) for i in 1:1000]
+        @test prepare_nonallocating(counts; have = (:v,), want = :out)([3, 1, 2]) == 13
+        @test prepare_nonallocating(beyond; have = (:v,), want = :out)(v) == sum(v)
+    end
+
     @testset "a gather by an integer index matrix becomes a destination step" begin
         # Before, an index matrix left the whole statement to one opaque
         # allocating call, the running product beside it included. The
