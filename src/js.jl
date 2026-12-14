@@ -1853,7 +1853,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     for l in leaves
         t = _js_type(l)
         (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_isanyvector(l) || _js_isrange(l) ||
-                          t <: Base.RefValue)) ||
+                          t <: Ref)) ||
             _js_error(mod, "a broadcast over a `", t, "` has no JavaScript translation (scalars, vectors and ranges are supported)")
     end
     arrays = filter(l -> l isa _JsVal && ((!l.static && _js_isanyvector(l)) || _js_isrange(l)), leaves)
@@ -1905,10 +1905,15 @@ function _js_element!(ir::_JsIR, v, elements, i)
         T = _js_type(v)
         ET = _js_isrange(v) ? Int64 : eltype(T)
         return _js_rt(elements[v], ET; pure = true)
-    elseif v isa _JsVal && v.T <: Base.RefValue && !v.static
-        _js_error(ir.fn.mod, "a runtime `Ref` in a broadcast has no JavaScript translation")
-    elseif v isa _JsVal && v.static && v.value isa Base.RefValue
+    elseif v isa _JsVal && v.static && v.value isa Ref
+        # Any `Ref` type: the function of a dotted stable form is in a `_RwFn`.
         return _js_static(v.value[])
+    elseif v isa _JsVal && v.T <: Base.RefValue
+        _js_error(ir.fn.mod, "a runtime `Ref` in a broadcast has no JavaScript translation")
+    elseif v isa _JsVal && v.T <: Ref
+        # An immutable `Ref` made while the module runs is a record, read by
+        # its own method: the parameter part of `_rk_at_exp.(f, e, x, part, …)`.
+        return _js_call!(ir, getindex, Any[v], _js_return_type(getindex, Any[v.T]))
     end
     v
 end
