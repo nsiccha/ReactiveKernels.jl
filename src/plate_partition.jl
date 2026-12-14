@@ -165,6 +165,21 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
     form(r) = get!(() -> get(d.forms, r.id, nothing) === nothing ? _cell_form(r) :
                    d.forms[r.id], forms, r.id)
     name(cid) = g.values[cid].name
+    # Whether a producer plate's read in a scan step or a lazy branch asks for
+    # `cid`, itself or through readers computed at rows. A value upstream of such
+    # a read is computed at rows where it can be; computing it whole instead is
+    # no violation (memoized).
+    optionals = Dict{ValueId,Bool}()
+    function optional(cid)
+        haskey(optionals, cid) && return optionals[cid]
+        optionals[cid] = cid in d.pushed &&
+            any(get(readers, cid, Tuple{Recipe,Vector{Int}}[])) do (r, slots)
+                r.op isa _AuthoredPlateCellOp && return false
+                f = form(r)
+                any(s -> _cell_conditional_read(r, f, s), slots) ||
+                    any(o -> optional(cidof(o)), r.outputs)
+            end
+    end
     # Whether the evaluation legitimately needs `cid` whole (memoized).
     legit = Dict{ValueId,Bool}()
     function whole_ok(cid)
@@ -189,9 +204,11 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
             # a reader computed whole needs every input whole, legitimately
             # when it is itself legitimately whole.
             if f !== nothing && any(o -> o in d.pushed, outputs)
-                # A sparse product's operand computed whole is needed whole.
-                return any(s -> !_cell_row_role(f.roles[s]) ||
-                               f.roles[s] === :sparse_operand && !(cid in d.pushed), slots)
+                # A sparse product's operand computed whole is needed whole, and
+                # so is a value computed whole for a read that may not run.
+                return optional(only(outputs)) ||
+                    any(s -> !_cell_row_role(f.roles[s]) || !(cid in d.pushed) &&
+                        (f.roles[s] === :sparse_operand || _cell_conditional_read(r, f, s)), slots)
             end
             # A number has no rows, so a reader computing one needs what it
             # reads whole (`s::Float64 = sum(B)` shares `B`), also when a
@@ -804,9 +821,15 @@ end
 # read `M[q, :]` or `M[q, 2]` instead, and the capture records no later indices:
 # report the positions and those whole rows, which covers either read. Without
 # the rows, `X[q, 2]` of a matrix port reported positions of its first column.
-function _footprint_record_capture!(d, cid::ValueId, expr)
-    _footprint_record!(cid, :gathered, expr)
-    get(d.types, cid, Any) <: AbstractVector || _footprint_record!(cid, :gathered_rows, expr)
+# `existing` names the array when the read may not run: the positions and rows
+# it lacks are then not read, and no error.
+function _footprint_record_capture!(d, cid::ValueId, expr; existing = nothing)
+    held(indices) = existing === nothing ? expr :
+        Expr(:call, _cell_ref(:_cell_existing_positions),
+            Expr(:call, GlobalRef(Base, indices), existing), expr)
+    _footprint_record!(cid, :gathered, held(:LinearIndices))
+    get(d.types, cid, Any) <: AbstractVector ||
+        _footprint_record!(cid, :gathered_rows, held(:axes1))
     nothing
 end
 
@@ -1287,6 +1310,9 @@ eligible producers, including copying packed-parameter slices.
 Retained branches use capture row windows when bound indices
 prove both arms' requests in range; unproven requests may conservatively
 contribute the whole capture. Arm arithmetic remains lazy.
+In a plate the cell or partition reads at rows, a capture read in a scan step or
+a retained branch contributes the positions its index names that exist, whether
+or not the step or arm runs.
 For a partition or cell of a packed parameter vector this is its structural read
 set, a conservative support for its gradient; numerical zeros and
 cancellations do not remove positions. This also works on a `plate_cell`

@@ -43,8 +43,9 @@
 #   batched argument, lowered natively over those one-row views at the reading
 #   cell. A shared argument its body reads only as `v[q]`, `q` the element of
 #   a batched integer argument (one or several), is a linear gather by those
-#   arguments, as in a cell (`_cell_capture_reader`); its other shared
-#   arguments are read whole.
+#   arguments, as in a cell (`_cell_capture_reader`), also where that read is
+#   in a scan's step or a lazy branch; its other shared arguments are read
+#   whole.
 #   Its full axes are its batched arguments' broadcast axes, as its loop
 #   combines them;
 # - a reduction over the axes other than the first, `sum(X; dims = 2)` (also
@@ -820,6 +821,11 @@ end
         checkbounds(Bool, source, q) ? source[q] : ()
     end
 end
+
+# Those of `positions` that `indices` (an array's linear indices, or its rows)
+# holds: what a read that may not run asks for.
+_cell_existing_positions(indices, positions) =
+    Int[q for q in _cell_partition_positions(positions) if checkbounds(Bool, indices, q)]
 
 # The index a row of a gather index holds, or the indices its rows hold.
 @inline _cell_gather_row(index, row::Integer) = Int(only(index))
@@ -1681,7 +1687,14 @@ end
 # elements, or through a shared index array at them (`v[w[q]]`, as a total
 # over a group of rows reads them), is gathered by them, and any other shared
 # argument is read whole.
-function _cell_plate_form(r::Recipe)
+#
+# A read in a scan's step or a lazy branch may never run. With `gathers(b, w)`,
+# which says whether batched argument `b` and index array `w` (0 for none) can
+# index a gather, a shared argument with such a read is gathered too: its window
+# requests the rows that exist (`_cell_capture_rows`), so a read that never runs
+# raises nothing, and one that runs at a missing row still throws at the read.
+# `literal.conditional` lists those arguments.
+function _cell_plate_form(r::Recipe; gathers = nothing)
     op = r.op::_AuthoredPlateOp
     atomic = typeof(op).parameters[2]
     inner = op.kernel.plan
@@ -1697,9 +1710,16 @@ function _cell_plate_form(r::Recipe)
     vias = Vector{Int}[Int[] for _ in 1:n]
     wants = Set(canon_id(ig, w.id) for w in inner.want)
     reads = Dict{Int,Vector{Tuple{Int,Int}}}()
+    conditional = Set{Int}()
     for k in atomic
         roots[k] in wants && continue
         found = _cell_capture_reader(inner, roots, atomic, roots[k])
+        if found === nothing && gathers !== nothing
+            found = _cell_capture_reader(inner, roots, atomic, roots[k];
+                branch_read = Returns(true))
+            found !== nothing && all(read -> gathers(read...), found) || continue
+            push!(conditional, k)
+        end
         found === nothing || (reads[k] = found)
     end
     # An index array is read whole; it is not also gathered.
@@ -1738,8 +1758,12 @@ function _cell_plate_form(r::Recipe)
         foreach(k -> roles[k] = :program_gather, keys(programs))
     end
     _CellForm(:pointwise, roles, gather_index, leaves, 0, indices, Any[], vias,
-        (; programs, dependencies))
+        (; programs, dependencies, conditional))
 end
+# Whether recipe `r` of form `f` is a plate that gathers its input `s` for a
+# read that may not run (`_cell_plate_form`).
+_cell_conditional_read(r::Recipe, f, s::Int) =
+    f !== nothing && r.op isa _AuthoredPlateOp && s in f.literal.conditional
 
 # The type of an authored plate's value from its input types: an array of its
 # cell's result type, typed from a walk of its body as the generated body
@@ -2488,6 +2512,15 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
         r = only(candidates)
         haskey(forms, r.id) && return forms[r.id]
         f = get!(() -> _cell_form(r; outlined = r.id in outlined), known, r)
+        # A plate's reads in scan steps and lazy branches are gathers only
+        # where `operands_fit` holds for them, so that they never keep the plate
+        # itself from its rows. A gather reads its index whole, so an index that
+        # can be computed at rows stays there and the argument is read whole.
+        f !== nothing && r.op isa _AuthoredPlateOp && :whole in f.roles &&
+            (f = _cell_plate_form(r; gathers = (b, via) ->
+                _cell_index_type(r.op, static_type(r.inputs[b])) &&
+                (via == 0 || _cell_positions_type(static_type(r.inputs[via]))) &&
+                form(cidof(r.inputs[b])) === nothing))
         f === nothing || (forms[r.id] = f)
         f
     end
@@ -4603,14 +4636,17 @@ function _cell_window!(e::_CellEmitter, cid::ValueId)
             push!(args, e.names[icid])
         elseif role in (:gather, :linear_gather)
             # The whole source, read by the gather at its index's rows.
+            conditional = _cell_conditional_read(r, f, j)
             for (k, via) in zip(f.indices[j], f.vias[j])
                 at = _cell_operand_row!(e, canon_id(d.graph, r.inputs[k].id), U)
-                via == 0 || (at = Expr(:call, _cell_ref(:_cell_via_rows),
+                via == 0 || (at = Expr(:call,
+                    _cell_ref(conditional ? :_cell_capture_via_rows : :_cell_via_rows),
                     e.names[canon_id(d.graph, r.inputs[via].id)], at))
                 if role === :gather
                     _footprint_record!(icid, :gathered_rows, at)
                 elseif r.op isa _AuthoredPlateOp
-                    _footprint_record_capture!(d, icid, at)
+                    _footprint_record_capture!(d, icid, at;
+                        existing = conditional ? e.names[icid] : nothing)
                 else
                     _footprint_record!(icid, :gathered, at)
                 end
