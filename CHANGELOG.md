@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.21
+
+- `cpp_source` translates LogExpFunctions' `logsumexp`, as `jax_source` does:
+  of a vector, matrix, range or tuple of real numbers, and along a matrix's
+  columns or rows (`dims = 1` or `dims = 2`). Before, every such call raised
+  `CppEmissionError: call to logsumexp ... has no C++ translation or captured
+  source yet` (snag `cpp-logsumexp-ve-4eed3801`). The emitted C++ of
+  `log(sum(exp.(x)))` takes the same loop, which now adds the maximum to the
+  `log1p` of the remaining terms: a value near zero keeps its digits
+  (`[0.0, -40.0]` gives 4.2e-18, where it gave 0), and other values can differ
+  from before in the last digits.
+
 ## 0.2.20
 
 - `cpp_data_split(spec; data, have, want, types, keep)` splits a kernel around

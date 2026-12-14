@@ -20,6 +20,66 @@ using ReactiveKernels: LogExpFunctions
     total
 end
 
+# `logsumexp` of an array, of a tuple and along a matrix's `dims`, called in a
+# graph, in a captured helper and on a plate's cells (snag
+# `cpp-logsumexp-ve-4eed3801`).
+const logsumexp = LogExpFunctions.logsumexp
+@traceable transform_logsumexp(x) = logsumexp(x)
+@kernel lse_vector(x::Vector{Float64}) = result = logsumexp(x)
+@kernel lse_helper(x::Vector{Float64}) = result = transform_logsumexp(x)
+@kernel lse_dotted(x::Vector{Float64}) = result = logsumexp(2.0 .* x)
+@kernel lse_range(x::Vector{Float64}) = result = logsumexp(1:length(x))
+@kernel lse_plate(x::Vector{Float64}) = begin
+    cells = plate(eachindex(x)) do i
+        x[i] / 2
+    end
+    result = logsumexp(cells)
+end
+@kernel lse_tuple(x::Vector{Float64}) = result = logsumexp((x[1], x[2], Float32(x[3])))
+@kernel lse_triple(x::Vector{Float64}) = result = logsumexp((x[1], x[2], x[3]))
+@kernel lse_float32(x::Vector{Float32}) = result = logsumexp(x)
+@kernel lse_integers(x::Vector{Int64}) = result = logsumexp(x)
+# A matrix's value, and one lane's along each dimension.
+@kernel lse_matrix(x::Vector{Float64}, rows::Int64, cols::Int64, lane::Int64) =
+    result = logsumexp(reshape(x, rows, cols)) + zero(lane)
+@kernel lse_columns(x::Vector{Float64}, rows::Int64, cols::Int64, lane::Int64) =
+    result = logsumexp(reshape(x, rows, cols); dims = 1)[1, lane]
+@kernel lse_rows(x::Vector{Float64}, rows::Int64, cols::Int64, lane::Int64) =
+    result = logsumexp(reshape(x, rows, cols); dims = 2)[lane, 1]
+
+const LOGSUMEXP_VECTOR = (
+    (:lse_vector, lse_vector, logsumexp), (:lse_helper, lse_helper, logsumexp),
+    (:lse_dotted, lse_dotted, x -> logsumexp(2.0 .* x)), (:lse_plate, lse_plate, x -> logsumexp(x ./ 2)),
+    (:lse_range, lse_range, x -> logsumexp(1:length(x))))
+const LOGSUMEXP_MATRIX = (
+    (:lse_matrix, lse_matrix, (A, lane) -> logsumexp(A)),
+    (:lse_columns, lse_columns, (A, lane) -> logsumexp(A; dims = 1)[1, lane]),
+    (:lse_rows, lse_rows, (A, lane) -> logsumexp(A; dims = 2)[lane, 1]))
+# No entries, one, ties, a value near zero (the rest's exponential sum is the
+# whole value), a large common offset, and non-finite entries.
+const LOGSUMEXP_POINTS = [Float64[], [2.5], [0.0, -40.0], [-40.0, 0.0], [0.0, -30.0, -35.0],
+    [-1.0e-9, -25.0], [3.0, 3.0, 3.0], [1000.0, 1000.0, 999.0], [-1000.0, -1000.5, -1002.0],
+    [-Inf, 2.0, -Inf], [-Inf, -Inf, -Inf], [Inf, 1.0, Inf], [NaN, 1.0, 2.0], [1.0, NaN, 2.0],
+    [Inf, NaN, 1.0], collect(range(-20.0; step = 0.5, length = 97))]
+
+logsumexp_call(::Val{:portable}, fn, x::Vector{Float64}) =
+    (out = Ref(NaN); (ccall(fn, Cint, (Ptr{Float64}, Int64, Ref{Float64}), x, length(x), out), out[]))
+logsumexp_call(::Val{:exceptions}, fn, x::Vector{Float64}) =
+    (0, ccall(fn, Float64, (Ptr{Float64}, Int64), x, length(x)))
+logsumexp_call(::Val{:portable}, fn, x::Vector{Float32}) =
+    (out = Ref(NaN32); (ccall(fn, Cint, (Ptr{Float32}, Int64, Ref{Float32}), x, length(x), out), out[]))
+logsumexp_call(::Val{:exceptions}, fn, x::Vector{Float32}) =
+    (0, ccall(fn, Float32, (Ptr{Float32}, Int64), x, length(x)))
+logsumexp_call(::Val{:portable}, fn, x::Vector{Int64}) =
+    (out = Ref(NaN); (ccall(fn, Cint, (Ptr{Int64}, Int64, Ref{Float64}), x, length(x), out), out[]))
+logsumexp_call(::Val{:exceptions}, fn, x::Vector{Int64}) =
+    (0, ccall(fn, Float64, (Ptr{Int64}, Int64), x, length(x)))
+logsumexp_call(::Val{:portable}, fn, x::Vector{Float64}, rows, cols, lane) = (out = Ref(NaN);
+    (ccall(fn, Cint, (Ptr{Float64}, Int64, Int64, Int64, Int64, Ref{Float64}),
+        x, length(x), rows, cols, lane, out), out[]))
+logsumexp_call(::Val{:exceptions}, fn, x::Vector{Float64}, rows, cols, lane) =
+    (0, ccall(fn, Float64, (Ptr{Float64}, Int64, Int64, Int64, Int64), x, length(x), rows, cols, lane))
+
 const OPERATIONS = ((:logistic, logistic_kernel, LogExpFunctions.logistic, 1),
                     (:logit, logit_kernel, LogExpFunctions.logit, 1),
                     (:logsubexp, logsubexp_kernel, LogExpFunctions.logsubexp, 2))
@@ -276,6 +336,136 @@ end
             end
         end
     end
+end
+
+@testset "C++ logsumexp values in $runtime" for runtime in (:exceptions, :portable)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for numerical ABI checks"
+        continue
+    end
+    cases = (LOGSUMEXP_VECTOR..., LOGSUMEXP_MATRIX..., (:lse_tuple, lse_tuple, nothing),
+        (:lse_float32, lse_float32, nothing), (:lse_integers, lse_integers, nothing))
+    mktempdir() do dir
+        source, library = joinpath(dir, "logsumexp.cpp"), joinpath(dir, "logsumexp." * Libdl.dlext)
+        write(source, join((cpp_source(spec; want = :result, name, runtime) for (name, spec, _) in cases), "\n"))
+        flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+        run(`$compiler -std=c++17 -O2 -Wall -pedantic -Werror -fPIC -shared $flags $source -o $library`)
+        handle = Libdl.dlopen(library)
+        try
+            check(name, expected, x, shape...) = begin
+                original = copy(x)
+                status, actual = logsumexp_call(Val(runtime), Libdl.dlsym(handle, name), x, shape...)
+                @test status == 0
+                @test typeof(actual) === typeof(expected)
+                agrees(actual, expected) || @info "C++ differs from native" name x shape actual expected
+                @test agrees(actual, expected)
+                @test isequal(x, original)
+            end
+            # The same compiled source handles every length, including none.
+            for (name, _, f) in LOGSUMEXP_VECTOR, x in LOGSUMEXP_POINTS
+                check(name, f(x), x)
+            end
+            for x in LOGSUMEXP_POINTS
+                check(:lse_float32, logsumexp(Float32.(x)), Float32.(x))
+                length(x) >= 3 && check(:lse_tuple, logsumexp((x[1], x[2], Float32(x[3]))), x)
+            end
+            for x in ([4, 2, -40], [7], Int64[])
+                check(:lse_integers, logsumexp(x), x)
+            end
+            for (rows, cols) in ((2, 3), (3, 2), (1, 4), (4, 1), (3, 0), (0, 3))
+                for x in (Float64.(1:(rows * cols)) ./ 3, [isodd(k) ? 0.0 : -40.0 - k for k in 1:(rows * cols)],
+                          [k == 1 ? -Inf : k == 2 ? NaN : 1.0 for k in 1:(rows * cols)])
+                    A = reshape(x, rows, cols)
+                    for (name, _, f) in LOGSUMEXP_MATRIX
+                        for lane in 1:(name === :lse_columns ? cols : name === :lse_rows ? rows : 1)
+                            check(name, f(A, lane), x, rows, cols, lane)
+                        end
+                    end
+                end
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
+@testset "C++ logsumexp ordinary reverse" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+        return
+    end
+    whole = ((:lse_vector, lse_vector), (:lse_triple, lse_triple), LOGSUMEXP_MATRIX[1])
+    # A loop that clang vectorizes along a matrix's columns or rows gets an
+    # overlap check on whose address sum libEnzyme's type analysis stops (Enzyme
+    # snag type-analysis-ad-981b5f73). `export.py` passes the scalar flags too.
+    scalar = `-fno-vectorize -fno-slp-vectorize`
+    @testset "$(isempty(flags) ? "-O2" : "scalar IR")" for (flags, cases) in
+            ((``, whole), (scalar, (whole..., LOGSUMEXP_MATRIX[2:end]...)))
+        matrix = filter(case -> length(case) == 3, cases)
+        mktempdir() do dir
+            source = joinpath(dir, "reverse.cpp")
+            primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
+            write(source, join((cpp_source(case[2]; want = :result, name = case[1], gradient = :x,
+                runtime = :portable) for case in cases), "\n"))
+            run(`$clang -std=c++17 -O2 $flags -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
+            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme $primal -o $reverse`)
+            run(`$clang -O2 -shared -fPIC $reverse -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                gradient(name, x) = begin
+                    value, dx = Ref(NaN), fill(NaN, length(x))
+                    @test ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
+                        (Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}), x, length(x), value, dx) == 0
+                    value[], dx
+                end
+                gradient(name, x, rows, cols, lane) = begin
+                    value, dx = Ref(NaN), fill(NaN, length(x))
+                    @test ccall(Libdl.dlsym(handle, Symbol(name, :_gradient)), Cint,
+                        (Ptr{Float64}, Int64, Int64, Int64, Int64, Ref{Float64}, Ptr{Float64}),
+                        x, length(x), rows, cols, lane, value, dx) == 0
+                    value[], dx
+                end
+                # The derivative is the softmax, shared equally at a tie, and 0 for
+                # impossible entries alone.
+                softmax(x) = all(==(-Inf), x) ? zero(x) :
+                    (e = exp.(big.(x) .- maximum(x)); Float64.(e ./ sum(e)))
+                for x in ([0.3, -1.2, 0.8], [0.0, -40.0, -41.0], [3.0, 3.0, 3.0], [1.0, -2.0, 1.0],
+                          [1000.0, 999.0, 1000.0], [-Inf, 2.0, 1.0], [-Inf, -Inf, -Inf])
+                    for name in (:lse_vector, :lse_triple)
+                        value, dx = gradient(name, x)
+                        @test agrees(value, logsumexp(x))
+                        @test dx ≈ softmax(x) rtol = 1e-14
+                    end
+                end
+                rows, cols = 2, 3
+                for x in ([0.3, -1.2, 0.8, 0.8, 2.0, -50.0], [-Inf, -Inf, 1.0, 1.0, 4.0, -Inf])
+                    A = reshape(x, rows, cols)
+                    for (name, _, f) in matrix
+                        for lane in 1:(name === :lse_columns ? cols : name === :lse_rows ? rows : 1)
+                            value, dx = gradient(name, x, rows, cols, lane)
+                            @test agrees(value, f(A, lane))
+                            expected = zeros(rows, cols)
+                            part = name === :lse_columns ? (:, lane) : name === :lse_rows ? (lane, :) : (:, :)
+                            expected[part...] = softmax(A[part...])
+                            @test dx ≈ vec(expected) rtol = 1e-14
+                        end
+                    end
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+@testset "C++ logsumexp refuses what it does not translate" begin
+    @kernel lse_runtime_dims(x::Vector{Float64}, d::Int64) =
+        result = sum(logsumexp(reshape(x, 1, length(x)); dims = d))
+    @test_throws r"logsumexp.*dims.*written as 1 or 2" cpp_source(lse_runtime_dims; want = :result, name = :refused)
 end
 
 end

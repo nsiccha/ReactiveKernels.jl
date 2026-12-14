@@ -16,6 +16,14 @@ preserving library formulas, rounded tails and domains, with ordinary reverse.
 `logsubexp(x,y) = log(abs(exp(x)-exp(y)))` promotes mixed floats: either order
 works. Finite/negative-infinite ties give `-Inf`; positive-infinite ties give `NaN`.
 
+`logsumexp(x)` (0.2.21+) takes a vector, matrix, range or tuple of real
+numbers, and `logsumexp(A; dims = 1)` or `dims = 2` a matrix's columns or
+rows. As in the library, the maximum's own term stays out of the sum, so a
+value near zero keeps its digits; a tie shares the softmax derivative.
+Compile a static gradient along `dims` with `-fno-vectorize`: at plain `-O2`,
+libEnzyme stops with ``Assertion `LegalOr' failed`` (Enzyme snag
+`type-analysis-ad-981b5f73`).
+
 ## Stable rewrites
 
 Unless `simplify = false` (0.1.617 and later), recipes take native

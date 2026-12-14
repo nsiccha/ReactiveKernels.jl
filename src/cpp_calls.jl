@@ -2,8 +2,8 @@
 # no single C++ library counterpart, translated with Julia's semantics:
 # `dot` and products of real vectors and matrices, a lazily transposed vector,
 # Base arithmetic with vector operands, integer shifts, `div`, `isodd` and
-# `iseven`, `oftype` and `convert`, LogExpFunctions' `log1pexp` and
-# `logaddexp`, and what the stable rewrites' helpers call (`_rw_float`,
+# `iseven`, `oftype` and `convert`, LogExpFunctions' `log1pexp`, `logaddexp`
+# and `logsumexp`, and what the stable rewrites' helpers call (`_rw_float`,
 # `_rk_logsumexp`; `stable_rewrites.jl`).
 #
 # The loops and branchy formulas are recorded Julia source (`@_record_source`)
@@ -541,36 +541,73 @@ function _cpp_rw_float(ctx, args)
     float(promote_type(types...))
 end
 
-# `_rk_logsumexp(x)` (`stable_rewrites.jl`), the log-sum-exp a stable rewrite
-# computes `log(sum(exp.(x)))` as, over a vector: `lowest` (`-Inf`) for no
-# entries, the maximum when that is not finite (a NaN entry propagates, as
-# Julia's `maximum` does), else the maximum plus the logarithm of the sum of
-# each entry's exponential shifted by it. Its derivative is the softmax at a
-# tie too: the shift's two terms cancel exactly.
+# LogExpFunctions' `logsumexp(x)` and `_rk_logsumexp(x)` (`stable_rewrites.jl`),
+# the log-sum-exp a stable rewrite computes `log(sum(exp.(x)))` as, over the
+# entries of an array in the float type of `lowest`: `lowest` (`-Inf`) for no
+# entries, the maximum when that is not finite (a NaN entry propagates, as the
+# library's does), else the first maximum plus `log1p` of the sum of every
+# other entry's exponential shifted by it. The maximum's own term, a one, stays
+# out of that sum, as the library and `jax_source` keep it, so a value near
+# zero keeps its digits: `logsumexp([0.0, -40.0])` is 4.2e-18, where the
+# logarithm of `1 + exp(-40.0)` is 0. The derivative is the softmax at a tie
+# too, and 0 when every entry is `-Inf`.
 @_record_source function _cpp_logsumexp_float(x, lowest)
     m = lowest
+    top = 0
     n = length(x)
     for i in 1:n
-        v = x[i]
-        m = isnan(m) ? m : (isnan(v) || v > m ? v : m)
+        v = oftype(lowest, x[i])
+        if !isnan(m) && (isnan(v) || v > m)
+            m = v
+            top = i
+        end
     end
     result = m
     if isfinite(m)
-        s = zero(m)
+        rest = zero(m)
         for i in 1:n
-            s += exp(x[i] - m)
+            if i != top
+                rest += exp(oftype(lowest, x[i]) - m)
+            end
         end
-        result = m + log(s)
+        result = m + log1p(rest)
     end
     return result
 end
+# `logsumexp(A; dims = d)` of a matrix: each column's (`d == 1`) or row's
+# (`d == 2`) log-sum-exp, in a matrix with one row or one column.
+@_record_source function _cpp_logsumexp_columns(A, lowest)
+    cols = size(A, 2)
+    out = fill(lowest, 1, cols)
+    for j in 1:cols
+        out[1, j] = _cpp_logsumexp_float(A[:, j], lowest)
+    end
+    return out
+end
+@_record_source function _cpp_logsumexp_rows(A, lowest)
+    rows = size(A, 1)
+    out = fill(lowest, rows, 1)
+    for i in 1:rows
+        out[i, 1] = _cpp_logsumexp_float(A[i, :], lowest)
+    end
+    return out
+end
 
-function _cpp_logsumexp(ctx, args)
-    length(args) == 1 || _cpp_error(ctx, "_rk_logsumexp takes one operand")
+# `f(x)` for either function of a vector, matrix or range of real numbers, or
+# of a tuple of them, which is the vector of its entries in their promoted
+# float type.
+function _cpp_logsumexp(ctx, f, args)
+    length(args) == 1 || _cpp_error(ctx, "`", f, "` takes one operand")
     x = _cpp_value(ctx, only(args))
-    x.T <: AbstractVector{<:Union{Float64,Float32}} || _cpp_error(ctx,
-        "the log-sum-exp of a stable form is translated for a Float64 or Float32 vector, got ", x.T)
-    _cpp_call(ctx, _cpp_logsumexp_float, Any[x, _cpp_literal(ctx, eltype(x.T)(-Inf))])
+    if x.T <: Tuple
+        types = fieldtypes(x.T)
+        !isempty(types) && all(T -> T in _CPP_SCALAR_TYPES, types) || _cpp_error(ctx,
+            "`", f, "` over a ", x.T, " is not translated yet; over a tuple of numbers it is")
+        entries = Any[_cpp_call(ctx, getindex, Any[x, _cpp_literal(ctx, i)]) for i in eachindex(types)]
+        x = _cpp_vector_of(ctx, entries, float(promote_type(types...)))
+    end
+    _cpp_reduced_collection(ctx, f, x) || return nothing
+    _cpp_call(ctx, _cpp_logsumexp_float, Any[x, _cpp_literal(ctx, float(eltype(x.T))(-Inf))])
 end
 
 # LogExpFunctions' `log1pexp(x) = log(1 + exp(x))` of a float (Maechler 2012),
@@ -727,7 +764,7 @@ function _cpp_library_call(ctx, f, args)
     f === oftype && return _cpp_oftype(ctx, args)
     f === convert && return _cpp_convert(ctx, args)
     f === _rw_float && return _cpp_rw_float(ctx, args)
-    f === _rk_logsumexp && return _cpp_logsumexp(ctx, args)
+    f in (LogExpFunctions.logsumexp, _rk_logsumexp) && return _cpp_logsumexp(ctx, f, args)
     f === LogExpFunctions.log1pexp && return _cpp_log1pexp(ctx, args)
     f === LogExpFunctions.logaddexp && return _cpp_logaddexp(ctx, args)
     f in (LogExpFunctions.logistic, LogExpFunctions.logit, LogExpFunctions.logsubexp) &&
