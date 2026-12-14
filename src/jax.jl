@@ -6474,15 +6474,32 @@ end
 # as `k^2` of a large `Int` does in Julia too. A name is bound once in a scope
 # and the scopes nested in it, and never reused there, so equal code in a
 # scope within the recording one is the same value.
+#
+# Such a result can also rest on traced scalars that a data guard bounds:
+# `1.0 * s` under `s > 0`, as a law reads its `Float64` scale (`scale = 1.0 *
+# s_2` in the arm of `jax.lax.cond(s_2 > 0, ...)`). A guard bounds only the
+# code it guards, so that result is not a fact of its scope: it records the
+# operands its sign rests on (`:nonnegative_if`), a name bound to it records
+# the value it names, and a check reading either tests them where it runs
+# (`_jax_nonnegative`): by the guards in force there, or by what they rest on.
 function _jax_note_nonnegative!(ctx::_JaxContext, f, args::Vector{_PyVal}, v)
     v isa _PyVal && ctx.host === nothing && !v.static && !_jax_translation_only(v) &&
-        _jax_nonnegative_result(ctx, f, args) && _jax_record_fact!(ctx, :nonnegative, v.code)
+        _jax_record_nonnegative!(ctx, v.code, _jax_nonnegative_result(ctx, f, args))
     v
+end
+# An operand a sign rests on: its code, and whether a guard can bound it.
+const _JaxSignNeed = Tuple{String,Bool}
+function _jax_record_nonnegative!(ctx::_JaxContext, code::AbstractString, needs)
+    needs === nothing && return nothing
+    isempty(needs) && return _jax_record_fact!(ctx, :nonnegative, code)
+    push!(get!(() -> Tuple{_JaxScope,Vector{_JaxSignNeed}}[], ctx.mod.helper_names,
+               (:nonnegative_if, String(code))), (ctx.scope, needs))
+    nothing
 end
 # A fresh alias keeps the value's sign, row shape and selected source.
 function _jax_bound_alias!(ctx::_JaxContext, name::AbstractString, v::_PyVal)
     ctx.host === nothing || return nothing
-    _jax_nonnegative(ctx, v) && _jax_record_fact!(ctx, :nonnegative, name)
+    _jax_record_nonnegative!(ctx, name, _jax_nonnegative_needs(ctx, v))
     _jax_has_fact(ctx, :single_row, v.code) && _jax_record_fact!(ctx, :single_row, name)
     source = _jax_selected_source(ctx, v.code)
     source === nothing || _jax_record_selected_source!(ctx, name, source)
@@ -6495,34 +6512,78 @@ function _jax_has_fact(ctx::_JaxContext, fact::Symbol, code::AbstractString)
     scopes = get(ctx.mod.helper_names, (fact, code), nothing)
     scopes !== nothing && any(s -> _jax_scope_within(ctx.scope, s), scopes)
 end
+# Whether `x` is not negative where the code being emitted runs: by value, or
+# because the data guards in force here bound it or what it rests on.
 function _jax_nonnegative(ctx::_JaxContext, x::_PyVal)
+    needs = _jax_nonnegative_needs(ctx, x)
+    needs !== nothing && all(need -> _jax_need_holds(ctx, need, Set{String}()), needs)
+end
+# A traced scalar, which a data guard can bound (`x > 0`).
+_jax_guardable(ctx::_JaxContext, x::_PyVal) =
+    ctx.host === nothing && !x.static && !_jax_is_array(x.T)
+# What `x` not being negative rests on: no operand when it is known by value,
+# `x` itself when a guard or what it was computed from may bound it, and
+# `nothing` when nothing can.
+function _jax_nonnegative_needs(ctx::_JaxContext, x::_PyVal)
     c = x.static ? _jax_constant_real(x.code) : nothing
-    c === nothing || return !(c < 0)
-    _jax_has_fact(ctx, :nonnegative, x.code)
+    c === nothing || return c < 0 ? nothing : _JaxSignNeed[]
+    _jax_has_fact(ctx, :nonnegative, x.code) && return _JaxSignNeed[]
+    guardable = _jax_guardable(ctx, x)
+    guardable || haskey(ctx.mod.helper_names, (:nonnegative_if, x.code)) ?
+        [(String(x.code), guardable)] : nothing
+end
+# A name is bound once in a scope and its nested ones, so an operand recorded
+# in a scope the code being emitted is within is the value it read; `seen`
+# stops a value that reads as its own operand.
+function _jax_need_holds(ctx::_JaxContext, (code, guardable)::_JaxSignNeed, seen::Set{String})
+    code in seen && return false
+    _jax_has_fact(ctx, :nonnegative, code) && return true
+    guardable && _jax_guarded_nonnegative(ctx, code) && return true
+    push!(seen, code)
+    held = any(get(ctx.mod.helper_names, (:nonnegative_if, code), ())) do (scope, needs)
+        _jax_scope_within(ctx.scope, scope) && all(n -> _jax_need_holds(ctx, n, seen), needs)
+    end
+    delete!(seen, code)
+    held
+end
+# The operands every one of `needs` rests on, or `nothing` if one is not known.
+function _jax_all_needs(needs)
+    operands = _JaxSignNeed[]
+    for n in needs
+        n === nothing && return nothing
+        union!(operands, n)
+    end
+    operands
 end
 function _jax_nonnegative_result(ctx::_JaxContext, f, args::Vector{_PyVal})
     floating(a) = (E = _jax_eltype(a.T); E isa Type && E <: AbstractFloat)
     even(n) = n isa Integer && !(n isa Bool) && n >= 0 && iseven(n)
     exponent(a) = a.T isa DataType && a.T <: Val ? only(a.T.parameters) : nothing
+    known(b::Bool) = b ? _JaxSignNeed[] : nothing
     if f isa _JaxStableForm
-        f.helper === Base.literal_pow && length(f.fixed) == 3 && f.fixed[3] isa Val || return false
-        return length(args) == 1 && even(only(typeof(f.fixed[3]).parameters)) && floating(only(args))
+        f.helper === Base.literal_pow && length(f.fixed) == 3 && f.fixed[3] isa Val || return nothing
+        return known(length(args) == 1 && even(only(typeof(f.fixed[3]).parameters)) && floating(only(args)))
     end
-    f === Base.literal_pow && length(args) == 3 && return even(exponent(args[3])) && floating(args[2])
-    f in (abs, abs2) && length(args) == 1 && return floating(only(args))
+    f === Base.literal_pow && length(args) == 3 && return known(even(exponent(args[3])) && floating(args[2]))
+    f in (abs, abs2) && length(args) == 1 && return known(floating(only(args)))
     if f in (exp, exp2, exp10, sqrt) && length(args) == 1
         E = _jax_eltype(only(args).T)
-        return E isa Type && E <: Real
+        return known(E isa Type && E <: Real)
     end
-    f === (*) && length(args) == 2 && args[1].code == args[2].code && floating(args[1]) && return true
+    f === (*) && length(args) == 2 && args[1].code == args[2].code && floating(args[1]) && return _JaxSignNeed[]
     # Integer terms are literals: a sum or product of results cannot overflow.
-    term(a) = _jax_nonnegative(ctx, a) && (floating(a) || a.static)
-    f in (+, *) && length(args) >= 2 && return all(term, args)
+    term(a) = floating(a) || a.static ? _jax_nonnegative_needs(ctx, a) : nothing
+    f in (+, *) && length(args) >= 2 && return _jax_all_needs(term(a) for a in args)
     # A zero may be `-0.0` (`sqrt(-0.0)`), and dividing by it gives `-Inf`.
     positive(a) = a.static && (c = _jax_constant_real(a.code); c !== nothing && c > 0)
-    f === (/) && length(args) == 2 && return term(args[1]) && positive(args[2])
-    f === max && length(args) >= 2 && return any(a -> _jax_nonnegative(ctx, a), args)
-    false
+    f === (/) && length(args) == 2 && return positive(args[2]) ? term(args[1]) : nothing
+    if f === max && length(args) >= 2
+        # One operand that is not negative suffices: a known one, else the first
+        # a guard may bound.
+        needs = filter(!isnothing, [_jax_nonnegative_needs(ctx, a) for a in args])
+        return isempty(needs) ? nothing : argmin(length, needs)
+    end
+    nothing
 end
 const _JaxRealDomainFunction = Union{typeof(sqrt),typeof(log),typeof(log2),typeof(log10),
     typeof(log1p),typeof(asin),typeof(acos),typeof(atanh),typeof(acosh)}
@@ -6542,9 +6603,9 @@ function _jax_real_domain(ctx::_JaxContext, f, x::_PyVal)
     # cannot mask one, and its callers under a data branch refuse its checks.
     literal = x.static && mask === nothing ? _jax_constant_real(x.code) : nothing
     # So is an operand a condition it runs under bounds (`sqrt(x)` where
-    # `x > 0`, `sqrt(-x)` where `x < 0`): a check would never fail.
-    proven = lower <= 0 && !bounded && ctx.host === nothing && !x.static &&
-        (_jax_nonnegative(ctx, x) || !_jax_is_array(x.T) && _jax_guarded_nonnegative(ctx, x.code))
+    # `x > 0`, `sqrt(-x)` where `x < 0`, `log(scale)` of `scale = 1.0 * s`
+    # where `s > 0`): a check would never fail.
+    proven = lower <= 0 && !bounded && ctx.host === nothing && !x.static && _jax_nonnegative(ctx, x)
     if !proven && (literal === nothing || literal < lower || bounded && literal > 1)
         mark = length(ctx.scope.lines)
         reason = bounded ? "outside [-1, 1]" : lower == 0 ? "of a negative real value" : "below $lower"
