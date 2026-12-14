@@ -42,6 +42,21 @@ end
     return total
 end
 
+# A chain of definitions that each read the one before twice: 2^n reads of `b`.
+for n in (8, 16)
+    m(i) = Symbol(:m, i)
+    @eval @kernel $(Symbol(:chain, n))(x::Vector{Float64}, y::Vector{Float64}, b::Float64,
+                                       sigma::Float64) = begin
+        m0 = b .* x
+        $((:($(m(i)) = $(m(i - 1)) .+ 0.5 .* $(m(i - 1))) for i in 1:n)...)
+        lp = plate(y, $(m(n))) do yi, mi
+            normal(mi, sigma).logpdf(yi)
+        end
+        total::Float64 = sum(lp)
+        return total
+    end
+end
+
 shape(k) = replace(string(code_expr(k)), r"#\d+" => "#")
 regions(k) = count(r -> r.op isa RK._LSRegion, k.plan.recipes)
 fits(k) = [v for v in k.constants if v isa Union{RK._LSStatistics,RK._LSMixedStatistics}]
@@ -93,6 +108,51 @@ end
             @test value ≈ expected rtol = 1e-12
             @test all(isapprox.(collect.(gradient), collect.(reference); rtol = 1e-10, atol = 1e-12))
         end
+    end
+end
+
+# The same chain of a cell's own data-only definitions, `c_n .* b`.
+for n in (3, 12)
+    c(i) = Symbol(:c, i)
+    @eval @kernel $(Symbol(:cell_chain, n))(x::Vector{Float64}, y::Vector{Float64}, b::Float64,
+                                            sigma::Float64) = begin
+        mu = plate(x, b) do c0, slope
+            $((:($(c(i)) = $(c(i - 1)) + 0.5 * $(c(i - 1))) for i in 1:n)...)
+            $(c(n)) * slope
+        end
+        lp = plate(y, mu) do yi, mi
+            normal(mi, sigma).logpdf(yi)
+        end
+        total::Float64 = sum(lp)
+        return total
+    end
+end
+
+@testset "a location that reads a live value twice keeps its plate" begin
+    (; x, y) = rows(40)
+    for (spec, n) in ((chain8, 8), (chain16, 16))
+        k = prepare(spec; bound = (; x, y))
+        literal = prepare(spec; bound = (; x, y), bound_statistics = false)
+        @test regions(k) == 0 && isempty(fits(k))
+        @test shape(k) == shape(literal)
+        @test k(0.01, 0.7) == literal(0.01, 0.7)
+        @test k(0.01, 0.7) ≈ sum(normal(0.01 * 1.5^n * x[i], 0.7).logpdf(y[i]) for i in eachindex(y))
+    end
+    # Reading the location costs about the same per definition, not twice as
+    # much for each (256 times as much for these eight more).
+    bytes(spec) = (prepare(spec; bound = (; x, y)); @allocated prepare(spec; bound = (; x, y)))
+    @test bytes(chain16) < 4 * bytes(chain8)
+end
+
+@testset "a coefficient past its size bound keeps the plate" begin
+    (; x, y) = rows(400)
+    for (spec, n, read) in ((cell_chain3, 3, 1), (cell_chain12, 12, 0))
+        k = prepare(spec; bound = (; x, y))
+        literal = prepare(spec; bound = (; x, y), bound_statistics = false)
+        @test regions(k) == read
+        read == 0 && @test shape(k) == shape(literal)
+        @test k(0.01, 0.7) ≈ literal(0.01, 0.7) rtol = 1e-12
+        @test k(0.01, 0.7) ≈ sum(normal(0.01 * 1.5^n * x[i], 0.7).logpdf(y[i]) for i in eachindex(y))
     end
 end
 

@@ -895,10 +895,29 @@ struct _LSCoefficient
     tree::Union{Float64,ValueId,Tuple}
 end
 _ls_one() = _LSCoefficient(1.0)
-_ls_data_ids(c::_LSCoefficient) = _ls_data_ids(c.tree)
-_ls_data_ids(id::ValueId) = (id,)
-_ls_data_ids(x::Float64) = ()
-_ls_data_ids(x::Tuple) = Iterators.flatten(_ls_data_ids(a) for a in Base.tail(x))
+# The data a coefficient reads, as written. A tree's type repeats the tree, so
+# its walks do not specialize on it.
+_ls_data_ids(c::_LSCoefficient) = _ls_data_ids!(ValueId[], c.tree)
+function _ls_data_ids!(ids::Vector{ValueId}, @nospecialize(x))
+    if x isa ValueId
+        push!(ids, x)
+    elseif x isa Tuple
+        for k in 2:nfields(x)
+            _ls_data_ids!(ids, getfield(x, k))
+        end
+    end
+    ids
+end
+# The most operands a coefficient may have. A plate cell's own definitions are
+# no graph values, so a coefficient writes one out at each read: a chain of n
+# data-only ones that each read the one before twice has 2^n operands, all of
+# them in the location's structure, a type parameter, and in its program. Past
+# this bound the plate keeps its rows.
+const _LS_MAX_OPERANDS = 256
+_ls_operand_count(@nospecialize(x)) = x isa Tuple ?
+    sum(k -> _ls_operand_count(getfield(x, k)), 2:nfields(x); init = 0) : 1
+_ls_bounded(c::_LSCoefficient) = _ls_operand_count(c.tree) <= _LS_MAX_OPERANDS
+_ls_bounded(x) = true
 
 # A location linear in live values: terms `(coefficient, live, matrix, index)`
 # (`matrix`/`index` `nothing` where absent) and data offsets.
@@ -909,6 +928,12 @@ struct _LSLinearForm
     terms::Vector{Tuple{_LSCoefficient,_LSLiveRead,Union{Nothing,ValueId},Union{Nothing,ValueId}}}
     offsets::Vector{_LSCoefficient}
 end
+# A location linear in live values whose terms no binding's blocks hold
+# (`_ls_consistent`): no later sum or multiple of it has usable terms either,
+# so it keeps none. A chain of definitions that each read the one before twice
+# (`a2 = a1 .+ 0.5 .* a1`) would otherwise carry 2^n terms to their refusal.
+struct _LSInconsistentForm end
+_ls_bounded(x::_LSLinearForm) = all(t -> _ls_bounded(first(t)), x.terms) && all(_ls_bounded, x.offsets)
 _ls_scale(c::_LSCoefficient, d::_LSCoefficient) = c.tree == 1 ? d : d.tree == 1 ? c :
     _LSCoefficient((:*, c.tree, d.tree))
 # Combining successive multipliers of a live value changes their evaluation
@@ -939,7 +964,12 @@ function _ls_bound_product(a, b)
 end
 _ls_scale(x::_LSLinearForm, d::_LSCoefficient) = _LSLinearForm(
     [(_ls_scale_term(c, d, m), l, m, i) for (c, l, m, i) in x.terms], [_ls_scale(c, d) for c in x.offsets])
-_ls_add(x::_LSLinearForm, y::_LSLinearForm) = _LSLinearForm(vcat(x.terms, y.terms), vcat(x.offsets, y.offsets))
+_ls_scale(x::_LSInconsistentForm, d::_LSCoefficient) = x
+function _ls_add(forms::Vector{Any})
+    any(x -> x isa _LSInconsistentForm, forms) && return _LSInconsistentForm()
+    x = _LSLinearForm(reduce(vcat, [x.terms for x in forms]), reduce(vcat, [x.offsets for x in forms]))
+    _ls_consistent(x) ? x : _LSInconsistentForm()
+end
 
 # An operand of a location's arithmetic: a data coefficient, a live value the
 # terms read whole (a number, or a vector a data matrix or index reads), or an
@@ -949,18 +979,26 @@ struct _LSLive
     value::Value
 end
 
-# The affine form of value `v` in plan `p`, or `nothing`. `dataonly` holds the
-# data-only values. A weighted region can also guard a projected scalar at runtime.
+# The operands one walk has read, by what decides one: the value's identity and
+# type, and the depth. A value read twice is walked once, where a chain of n
+# definitions that each read the one before twice would be walked 2^n times.
+const _LSOperands = Dict{Tuple{ValueId,Type,Int},Any}
+
+# The affine form of value `v` in plan `p` where a binding's blocks can hold
+# its terms (`_ls_consistent`), else `nothing`. `dataonly` holds the data-only
+# values. A weighted region can also guard a projected scalar at runtime.
 function _ls_location(p::Plan, v::Value, dataonly::Set{ValueId}, guarded::Bool)
-    x = _ls_operand(p, v, dataonly, guarded, 0)
-    x = _ls_affine_of(x, p)
-    x === nothing && return nothing
-    isempty(x.terms) ? nothing : x
+    x = _ls_affine_of(_ls_operand(p, v, dataonly, guarded, _LSOperands(), 0), p)
+    x isa _LSLinearForm && !isempty(x.terms) ? x : nothing
 end
 
 const _LS_MAX_DEPTH = 32
 
-function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
+_ls_operand(p::Plan, v::Value, dataonly, guarded, seen::_LSOperands, depth) =
+    get!(() -> _ls_read_operand(p, v, dataonly, guarded, seen, depth), seen,
+         (v.id, valtype(v), depth))
+
+function _ls_read_operand(p::Plan, v::Value, dataonly, guarded, seen, depth)
     g = p.graph
     id = canon_id(g, v.id)
     id in dataonly && return _LSCoefficient(id)
@@ -981,7 +1019,7 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
                          _LSCoefficient[])
     end
     length(r.outputs) == 1 && !r.effectful || return _LSLive(id, v)
-    r.op isa _AuthoredPlateOp && return _ls_plate_operand(p, r, id, v, dataonly, guarded, depth)
+    r.op isa _AuthoredPlateOp && return _ls_plate_operand(p, r, id, v, dataonly, guarded, seen, depth)
     source = _ls_recipe_source(r)
     source === nothing && return _LSLive(id, v)
     names, source = source
@@ -1003,7 +1041,7 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
             end
         end
     end
-    x = _ls_expr(p, source, env, dataonly, guarded, depth + 1, false)
+    x = _ls_expr(p, source, env, dataonly, guarded, seen, depth + 1, false)
     if x === nothing && declared === Any && Meta.isexpr(source, :ref, 2)
         owner, slot = source.args
         if slot isa Int && owner isa Symbol && haskey(env, owner)
@@ -1032,15 +1070,14 @@ function _ls_operand(p::Plan, v::Value, dataonly, guarded, depth)
             end
         end
     end
-    x === nothing && return _LSLive(id, v)
-    x
+    x === nothing || !_ls_bounded(x) ? _LSLive(id, v) : x
 end
 
 # An array-valued plate read as the elementwise expression its cell computes
 # (`plate(x, b) do x, v; x * v end` is `x .* b`): RKPPL builds a location from
 # such plates. Each cell recipe is read from its source, over the operands of
 # the plate's arguments.
-function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, guarded, depth)
+function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, guarded, seen, depth)
     inner = getfield(r.op.kernel, :plan)
     isempty(r.op.axis_checks) && isempty(inner.checks) && isempty(typeof(r.op).parameters[2]) ||
         return _LSLive(id, v)
@@ -1052,7 +1089,7 @@ function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, 
     for (k, h) in enumerate(inner.have)
         # An unused array still sets the axes of the authored broadcast.
         canon_id(ig, h.id) in read || valtype(r.inputs[k]) <: Number || return _LSLive(id, v)
-        x = _ls_operand(p, r.inputs[k], dataonly, guarded, depth + 1)
+        x = _ls_operand(p, r.inputs[k], dataonly, guarded, seen, depth + 1)
         x === nothing && return _LSLive(id, v)
         env[canon_id(ig, h.id)] = x
     end
@@ -1070,8 +1107,8 @@ function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, 
             haskey(env, canon_id(ig, input.id)) || return _LSLive(id, v)
             local_env[name] = env[canon_id(ig, input.id)]
         end
-        x = _ls_expr(p, source, local_env, dataonly, guarded, depth + 1, true)
-        x === nothing && return _LSLive(id, v)
+        x = _ls_expr(p, source, local_env, dataonly, guarded, seen, depth + 1, true)
+        (x === nothing || !_ls_bounded(x)) && return _LSLive(id, v)
         env[canon_id(ig, only(q.outputs).id)] = x
     end
     x = get(env, canon_id(ig, only(inner.want).id), nothing)
@@ -1079,7 +1116,7 @@ function _ls_plate_operand(p::Plan, r::Recipe, id::ValueId, v::Value, dataonly, 
     x
 end
 
-_ls_affine_of(x::_LSLinearForm, p) = x
+_ls_affine_of(x::Union{_LSLinearForm,_LSInconsistentForm}, p) = x
 _ls_affine_of(x::_LSCoefficient, p) = _LSLinearForm([], [x])
 # A live value read whole: a live number; anything else has no known reading.
 function _ls_affine_of(x::_LSLive, p)
@@ -1096,7 +1133,7 @@ _ls_affine_of(::Nothing, p) = nothing
 
 # A literal projection through tuple construction reads the corresponding
 # input. This preserves scalar information when the projection port has type Any.
-function _ls_tuple_entry(p, v, i, dataonly, guarded, depth)
+function _ls_tuple_entry(p, v, i, dataonly, guarded, seen, depth)
     r = get(p.producer, canon_id(p.graph, v.id), nothing)
     r === nothing && return nothing
     length(r.outputs) == 1 && !r.effectful || return nothing
@@ -1107,23 +1144,23 @@ function _ls_tuple_entry(p, v, i, dataonly, guarded, depth)
     names, rhs = source
     Meta.isexpr(rhs, :tuple) && all(x -> x isa Symbol && x in names, rhs.args) || return nothing
     1 <= i <= length(rhs.args) || return nothing
-    _ls_operand(p, r.inputs[findfirst(n -> n === rhs.args[i], names)], dataonly, guarded, depth + 1)
+    _ls_operand(p, r.inputs[findfirst(n -> n === rhs.args[i], names)], dataonly, guarded, seen, depth + 1)
 end
 
 # `elementwise`: the expression is a plate cell's, whose arithmetic is per
 # element of its batched arguments.
-function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, elementwise::Bool)
+function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, seen, depth, elementwise::Bool)
     if ex isa Symbol
         haskey(env, ex) || return nothing
         x = env[ex]
-        return x isa Value ? _ls_operand(p, x, dataonly, guarded, depth) : x
+        return x isa Value ? _ls_operand(p, x, dataonly, guarded, seen, depth) : x
     end
     ex isa Real && !(ex isa Bool) && return _LSCoefficient(Float64(ex))
     ex isa Expr || return nothing
     if ex.head === :block
         statements = Any[a for a in ex.args if !(a isa LineNumberNode)]
         length(statements) == 1 || return nothing
-        return _ls_expr(p, only(statements), env, dataonly, guarded, depth, elementwise)
+        return _ls_expr(p, only(statements), env, dataonly, guarded, seen, depth, elementwise)
     end
     # Dotted calls `a .+ b` and calls `+(a, b)` read alike here: the plate
     # reads the result row by row in either case.
@@ -1148,7 +1185,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
         src, index = ex.args
         if index isa Int && src isa Symbol && get(env, src, nothing) isa Value
             v = env[src]
-            projected = _ls_tuple_entry(p, v, index, dataonly, guarded, depth)
+            projected = _ls_tuple_entry(p, v, index, dataonly, guarded, seen, depth)
             projected === nothing || return projected
             id = canon_id(p.graph, v.id)
             T = valtype(v)
@@ -1166,7 +1203,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
     end
     dotted = elementwise || ex.head === :. || (ex.head === :call && ex.args[1] isa Union{Symbol,GlobalRef} &&
         startswith(String(ex.args[1] isa GlobalRef ? ex.args[1].name : ex.args[1]), "."))
-    operands = Any[_ls_expr(p, a, env, dataonly, guarded, depth, elementwise) for a in args]
+    operands = Any[_ls_expr(p, a, env, dataonly, guarded, seen, depth, elementwise) for a in args]
     any(o -> o === nothing, operands) && return nothing
     if f === Base.:+
         if all(o -> o isa _LSCoefficient, operands)
@@ -1174,7 +1211,7 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
         end
         forms = Any[_ls_affine_of(o, p) for o in operands]
         any(isnothing, forms) && return nothing
-        return foldl(_ls_add, forms)
+        return _ls_add(forms)
     elseif f === Base.:- && length(operands) in (1, 2)
         if all(o -> o isa _LSCoefficient, operands)
             return _LSCoefficient((:-, (o.tree for o in operands)...))
@@ -1184,13 +1221,13 @@ function _ls_expr(p::Plan, ex, env::Dict{Symbol,Any}, dataonly, guarded, depth, 
         negative = _ls_scale(x, _LSCoefficient(-1.0))
         length(operands) == 1 && return negative
         firstform = _ls_affine_of(first(operands), p)
-        return firstform === nothing ? nothing : _ls_add(firstform, negative)
+        return firstform === nothing ? nothing : _ls_add(Any[firstform, negative])
     elseif f === Base.:* && length(operands) >= 2
         return foldl((a,b) -> _ls_product(a, b, p, dotted), operands)
     elseif f === Base.muladd && length(operands) == 3 && dotted
         product = _ls_affine_of(_ls_product(operands[1], operands[2], p, true), p)
         addend = _ls_affine_of(operands[3], p)
-        return product === nothing || addend === nothing ? nothing : _ls_add(product, addend)
+        return product === nothing || addend === nothing ? nothing : _ls_add(Any[product, addend])
     elseif f === Base.:/ && length(operands) == 2 && operands[2] isa _LSCoefficient
         a, b = operands
         (dotted || (b.tree isa Float64 ? b.tree != 0 : _ls_scalar_coefficient(p, b.tree))) || return nothing
@@ -1248,7 +1285,9 @@ function _ls_structure(x::_LSLinearForm, data::Vector{ValueId}, live::Vector{Val
     (Tuple(local_terms), index, terms, Tuple(coef(c) for c in x.offsets))
 end
 
-# One bound index supplies the disjoint blocks of the gathered columns.
+# One bound index supplies the disjoint blocks of the gathered columns, and no
+# live value is read by two terms. `_ls_add` asks it of every sum: a form that
+# fails it fails it in every sum and multiple that holds it.
 function _ls_consistent(x::_LSLinearForm)
     local_terms = [t for t in x.terms if t[4] !== nothing]
     all(t -> t[3] === nothing, local_terms) || return false
@@ -1434,7 +1473,6 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
     position == 0 && return nothing
     x = _ls_location(p, location, dataonly, false)
     x === nothing && return nothing
-    _ls_consistent(x) || return nothing
     data, live = _ls_inputs(x)
     S = _ls_structure(x, data, live)
     slot(l) = something(findfirst(==(_ls_read_owner(l)), live))
@@ -1448,9 +1486,15 @@ function _ls_plate_rewrite(p::Plan, r::Recipe, total::Recipe, dataonly::Set{Valu
 end
 
 function _ls_inputs(x)
-    data = unique!(ValueId[id for (c, _, m, i) in x.terms for id in
-        (_ls_data_ids(c)..., (m === nothing ? () : (m,))..., (i === nothing ? () : (i,))...)])
-    append!(data, unique!(ValueId[id for c in x.offsets for id in _ls_data_ids(c) if !(id in data)]))
+    data = ValueId[]
+    for (c, _, m, i) in x.terms
+        _ls_data_ids!(data, c.tree)
+        m === nothing || push!(data, m)
+        i === nothing || push!(data, i)
+    end
+    for c in x.offsets
+        _ls_data_ids!(data, c.tree)
+    end
     unique!(data)
     live = unique!(ValueId[_ls_read_owner(l) for (_, l, _, _) in x.terms])
     data, live
