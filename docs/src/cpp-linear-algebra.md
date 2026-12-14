@@ -80,7 +80,11 @@ A triangular or symmetric value is fresh storage holding the matrix it
 represents: zeros in a triangle's other half, a symmetric matrix's mirrored
 entries. Julia's wrappers share their parent's memory, so writing an entry of
 one raises `CppEmissionError`. As a WANT it crosses the C ABI as that dense
-matrix. A dense `A \ b`, `eigen` of a matrix not wrapped as `Symmetric` and
+matrix, and a HAVE of such a type takes one (ReactiveKernels 0.2.20 and later),
+so a [data entry](cpp-data-split.md) can factor a matrix for another entry to
+solve with. The caller passes both halves, as a WANT returns them.
+
+A dense `A \ b`, `eigen` of a matrix not wrapped as `Symmetric` and
 `F.Q` used other than through `Matrix(F.Q)` raise `CppEmissionError`.
 
 ## Building with Eigen

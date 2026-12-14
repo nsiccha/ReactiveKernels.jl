@@ -18,6 +18,7 @@ const SITE_PAGES = [
         "Fourier transforms" => "cpp-fourier.md",
         "Uniform Fourier sums" => "fourier-sums.md",
         "C++ gradient entries" => "cpp-gradient.md",
+        "C++ data entries" => "cpp-data-split.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",
         "Aggregate C records" => "cpp-aggregate.md",
