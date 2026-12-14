@@ -386,7 +386,7 @@ function _js_materialize2!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     for l in leaves
         t = _js_type(l)
         (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_isvector(l) || _js_isrange(l) ||
-                          _js_matlike(l) || _js_rowlike(l) || t <: Base.RefValue)) ||
+                          _js_matlike(l) || _js_rowlike(l) || t <: Ref)) ||
             _js_error(mod, "a broadcast over a `", t, "` has no JavaScript translation ",
                       "(scalars, vectors, ranges and matrices are supported)")
     end

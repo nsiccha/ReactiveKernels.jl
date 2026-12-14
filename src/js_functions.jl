@@ -105,7 +105,7 @@ function _js_mapreduce!(ir::_JsIR, op, g, x, T)
     for l in leaves
         t = _js_type(l)
         (l isa _JsVal && (l.static || t <: Union{Number,Bool} || _js_isanyvector(l) || _js_isrange(l) ||
-                          t <: Base.RefValue)) ||
+                          t <: Ref)) ||
             _js_error(mod, "a broadcast over a `", t, "` has no JavaScript translation (scalars, vectors and ranges are supported)")
     end
     arrays = filter(l -> l isa _JsVal && ((!l.static && _js_isanyvector(l)) || _js_isrange(l)), leaves)
