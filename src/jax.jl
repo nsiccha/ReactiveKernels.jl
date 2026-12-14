@@ -12511,7 +12511,11 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
             _jax_packed_matrix(want) || (lengths = result_extent(want.extent, lengths))
         else
             _jax_emit!(ctx, result * " = " * call)
-            _jax_emit!(ctx, lengths * " = jnp.full((" * result * ".shape[0],), " * result *
+            # A cell vector of tuples (a scan's step outputs) is the tuple of
+            # its columns (`_jax_columns`), each stacked by the mapped call;
+            # its first column carries the cells' shape.
+            stored = _jax_columns(E) ? _py_atom(result) * "[0]" : result
+            _jax_emit!(ctx, lengths * " = jnp.full((" * stored * ".shape[0],), " * stored *
                             ".shape[1])")
             # An unpadded cell vector's length (a matrix's first size) is its
             # stored size, the same in every cell under `vmap`: each cell

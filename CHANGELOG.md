@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.16
+
+- `jax_source` translates a plate whose cell returns a scan that has the same
+  steps in every cell and a tuple per step, such as an `@rkppl` `@plate` cell
+  whose `@scan` draws its innovations over a shared range (`for d in 2:D`).
+  The module was emitted, but evaluating it raised `AttributeError: 'tuple'
+  object has no attribute 'shape'` at the plate's row lengths (snag
+  `jax-plate-cell-s-d6e3da93`). The plate holds the cells' steps column by
+  column, and its row lengths are now read from the first column.
+
 ## 0.2.15
 
 - `jax_source(...; plate_layout = :padded)` again sums ragged rows over their
