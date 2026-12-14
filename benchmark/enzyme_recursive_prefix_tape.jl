@@ -55,20 +55,22 @@ println("tape of unshifted!:                  ", tape(unshifted!, SIGNATURE...))
 println("tape of Base._accumulate_pairwise!:  ", tape(Base._accumulate_pairwise!,
     Const{typeof(Base.add_sum)}, SIGNATURE...))
 
-run_prefix!(c, v) = (prefix!(c, v, 0.0, 1, length(v)); nothing)
-run_unshifted!(c, v) = (unshifted!(c, v, 0.0, 1, length(v)); nothing)
-run_cumsum!(c, v) = (cumsum!(c, v); nothing)
+# Each loss reads the result, as a model does. With no read after the recursion,
+# one node fewer per recursion level allocates, so short vectors show 0 bytes.
+prefix_loss(c, v) = (prefix!(c, v, 0.0, 1, length(v)); sum(abs2, c))
+unshifted_loss(c, v) = (unshifted!(c, v, 0.0, 1, length(v)); sum(abs2, c))
+cumsum_loss(c, v) = (cumsum!(c, v); sum(abs2, c))
 reverse!(f::F, c, dc, v, dv) where {F} =
-    (autodiff(Reverse, Const(f), Const, Duplicated(c, dc), Duplicated(v, dv)); nothing)
+    (autodiff(Reverse, Const(f), Active, Duplicated(c, dc), Duplicated(v, dv)); nothing)
 bytes(f::F, c, dc, v, dv) where {F} = @allocated reverse!(f, c, dc, v, dv)
-for f in (run_prefix!, run_unshifted!, run_cumsum!)
+for f in (prefix_loss, unshifted_loss, cumsum_loss)
     measured = map((5, 50, 300, 1000, 10000)) do n
         v = [0.2 * sin(i) for i in 1:n]
-        c, dv, dc = zero(v), zero(v), ones(n)
+        c, dv, dc = zero(v), zero(v), zero(v)
         reverse!(f, c, dc, v, dv)
-        dc .= 1
+        dc .= 0
         dv .= 0
         n => bytes(f, c, dc, v, dv)
     end
-    println(f, " bytes per reverse call: ", measured)
+    println(f, " bytes per gradient: ", measured)
 end
