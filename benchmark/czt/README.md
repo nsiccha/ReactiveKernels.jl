@@ -144,10 +144,32 @@ With the `aab4671e` plugin, static reverse stops at the 32-byte clear
 with `Cannot deduce type of memset`. Enzyme's type information for the
 record starts at byte 32. Inlining can hide this failure.
 
+`check_shared` compiles two portable gradient entries together. Both
+call the same plan builder. Clang 21.1.8 keeps the two calls at `-O2`
+without any inlining attributes. Two plans alone need not trigger the
+failure. For example, opposite signs in the phase expressions produced
+different builders that Clang inlined on ReactiveKernels 0.2.23.
+
+Run the single-transform check and the shared-builder check from the
+repository root in a Julia environment with ReactiveKernels and FourierTools.
+Set `PLUGIN` to the path of the LLVM 21 Enzyme plugin.
+
+```julia
+include("benchmark/czt/check_integration.jl")
+include("benchmark/czt/check_cpp_ad.jl")
+dir = mktempdir(; cleanup=false)
+CZTCppDerivativeChecks.check(dir, ENV["PLUGIN"])
+CZTCppDerivativeChecks.check_shared(dir, ENV["PLUGIN"])
+```
+
+The shared check retains the generated C++, LLVM input and compiler
+log in `dir`. On successful compilation, it checks both entries against
+a direct sine sum and its derivative for 128 cases per entry.
+
 `sret_memset.cpp` isolates the failure without Julia, a transform or an
 error path. It keeps the helper separate, reads only the final field
-and checks the derivative of `x * x` against `2 * x`. From the repository
-root, with `PLUGIN` set to the LLVM 21 Enzyme plugin, run
+and checks the derivative of `x * x` against `2 * x`. Run it from the
+repository root with the same plugin.
 
 ```sh
 out=$(mktemp -d)
