@@ -877,8 +877,10 @@ end
 # --- static typing helpers --------------------------------------------------
 
 # Inference-derived upper bound for a call's result; `Any` when unknown.
-function _static_type(f, argtypes...)
-    all(t -> t isa Type, argtypes) || return Any
+Base.@nospecializeinfer function _static_type(@nospecialize(f), @nospecialize(argtypes...))
+    for T in argtypes
+        T isa Type || return Any
+    end
     T = _inferred_return_type(f, argtypes)
     T === Union{} ? Any : T
 end
@@ -2436,7 +2438,9 @@ function _nonalloc_value_types(p::Plan, argument_types)
     end
     types
 end
-_nonalloc_recipe_type(op, types, declared::Type = Any) = _static_type(op, types...)
+Base.@nospecializeinfer _nonalloc_recipe_type(@nospecialize(op), types,
+                                              @nospecialize(declared::Type = Any)) =
+    _static_type(op, types...)
 function _nonalloc_recipe_type(op::_AuthoredScanOp{K,A,I,H}, types,
                                declared::Type = Any) where {K,A,I,H}
     H && return _static_type(op, types...)
@@ -3811,19 +3815,24 @@ end
 # it `Any`-typed, where the native kernel is specialized on the runtime
 # argument types instead. Exemplar arguments supply those runtime types: they
 # type the program exactly as the arguments of later calls will be typed.
-function _nonalloc_exemplar_types(p::Plan, exemplars::Tuple, caller = :prepare_nonallocating)
-    isempty(exemplars) && return nothing
-    length(exemplars) == length(p.have) || throw(ArgumentError(
-        "$caller received $(length(exemplars)) exemplar " *
+Base.@nospecializeinfer function _nonalloc_exemplar_types(p::Plan, @nospecialize(exemplars::Tuple),
+                                                           caller = :prepare_nonallocating)
+    count = nfields(exemplars)
+    count == 0 && return nothing
+    count == length(p.have) || throw(ArgumentError(
+        "$caller received $count exemplar " *
         "arguments for $(length(p.have)) HAVE ports " *
         "($(join((v.name for v in p.have), ", "))); pass one value per " *
         "positional HAVE port, in that order"))
-    map(Tuple(p.have), exemplars) do port, value
-        typeof(value) <: valtype(port) || throw(ArgumentError(
+    types = Any[]
+    for (i, port) in enumerate(p.have)
+        T = typeof(getfield(exemplars, i))
+        T <: valtype(port) || throw(ArgumentError(
             "the exemplar for HAVE port `$(port.name)` has type " *
-            "$(typeof(value)), which is not a $(valtype(port))"))
-        typeof(value)
+            "$T, which is not a $(valtype(port))"))
+        push!(types, T)
     end
+    Tuple(types)
 end
 
 # An exemplar-typed program only accepts arguments of the exemplars' types:

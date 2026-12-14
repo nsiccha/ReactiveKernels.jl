@@ -3567,8 +3567,8 @@ end
 function _nonalloc_rebind(t::_NonallocTemplate, p::Plan, constants::Vector{Recipe})
     values = Any[c.op.value for c in constants[t.read]]
     table = Tuple(_rebound_table(t.constants, values))
-    NonAllocatingKernel{t.signature}(t.f, table, t.callables, deepcopy(t.caches),
-                                     t.cache_apply, t.inputs, t.outputs, p, t.ast)
+    _nonallocating_kernel(t.signature, t.f, table, t.callables, deepcopy(t.caches),
+                          t.cache_apply, t.inputs, t.outputs, p, t.ast)
 end
 
 # Normalize the public `bound` kwarg — one `Value => data` pair or an

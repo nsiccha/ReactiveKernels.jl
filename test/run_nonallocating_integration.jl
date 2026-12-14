@@ -8,6 +8,7 @@ const MUTATING_FUNCTIONS_REV = rk_source_pins()["MutatingFunctions"]["rev"]
 root = normpath(joinpath(@__DIR__, ".."))
 testfiles = [joinpath(@__DIR__, "test_nonallocating.jl"),
              joinpath(@__DIR__, "test_nonallocating_dense_arithmetic.jl"),
+             joinpath(@__DIR__, "test_nonallocating_fresh_kernels.jl"),
              joinpath(@__DIR__, "test_literal_broadcast_nonallocating.jl"),
              joinpath(@__DIR__, "test_literal_broadcast_nonallocating_ad.jl"),
              joinpath(@__DIR__, "test_declared_type_nonallocating.jl"),
