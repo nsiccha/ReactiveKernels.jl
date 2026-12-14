@@ -432,7 +432,9 @@ function _rk_cospi(x) {
   return Math.abs(r) === 0.5 ? 0 : Math.cos(Math.PI * r);
 }""", Symbol[])
 # `z^p` for a real `p`: Julia's `_cpow(z, p)` (base/complex.jl), its cases
-# and signs of zero included.
+# and signs of zero included. Its real powers are `_rk_pow`, Julia's `^` of
+# two floats (`1.0^NaN` is `1.0`, where `Math.pow` gives `NaN`), of a base
+# that is never negative here.
 _JS_RUNTIME[:_rk_cpow] = ("""
 function _rk_cpow(z, p) {
   const signbit = (x) => x < 0 || Object.is(x, -0);
@@ -453,15 +455,15 @@ function _rk_cpow(z, p) {
   }
   if (z.im === 0) {
     if (z.re === 0) return p > 0 ? z : { re: NaN, im: NaN };
-    if (z.re > 0) return { re: Math.pow(z.re, p), im: flipsign(z.im, p) };
-    const r = Math.pow(-z.re, p);
+    if (z.re > 0) return { re: _rk_pow(z.re, p), im: flipsign(z.im, p) };
+    const r = _rk_pow(-z.re, p);
     if (Number.isFinite(p)) return { re: r * _rk_cospi(p), im: r * flipsign(_rk_sinpi(p), z.im) };
     return r === 0 ? { re: 0, im: 0 } : { re: NaN, im: NaN };
   }
-  const r = Math.pow(Math.hypot(z.re, z.im), p), phase = p * Math.atan2(z.im, z.re);
+  const r = _rk_pow(Math.hypot(z.re, z.im), p), phase = p * Math.atan2(z.im, z.re);
   if (Number.isFinite(phase)) return { re: r * Math.cos(phase), im: r * Math.sin(phase) };
   return r === 0 ? { re: 0, im: 0 } : { re: NaN, im: NaN };
-}""", [:_rk_cpowi, :_rk_powsq, :_rk_sincospi])
+}""", [:_rk_cpowi, :_rk_powsq, :_rk_sincospi, :_rk_pow])
 _JS_RUNTIME[:_rk_complex] = ("""
 function _rk_complex(name, x) {
   if (!(x !== null && typeof x === "object" && typeof x.re === "number" && typeof x.im === "number"))

@@ -84,10 +84,13 @@ close(a::Bool, b::Bool) = a == b
         source = ReactiveKernels.js_source(complex_ops; have, want = SCALARS, name = :ops,
             types = (; z = ComplexF64, w = ComplexF64, x = Float64, n = Int, p = Float64, b = Bool))
         zs = (1.5 - 2.25im, -0.0 + 0.0im, 0.0 - 0.0im, 3.0 + 0.0im, -2.0 - 0.0im, -1.0 + 1e-300im,
-              1e300 + 1e300im, 1e-310 - 2e-310im, Inf + 1.0im, 1.0 - Inf * im, NaN + 0.0im, 0.6 + 0.8im)
+              1e300 + 1e300im, 1e-310 - 2e-310im, Inf + 1.0im, 1.0 - Inf * im, NaN + 0.0im, 0.6 + 0.8im,
+              1.0 + 0.0im)
         cases = [(z, w, x, n, p, b) for (k, z) in enumerate(zs)
                  for (w, x, n, p, b) in ((0.5 + 4.0im, 0.75, 3, 0.5, true), (z, -2.0, -2, -1.25, false),
-                                         (2.0 - 1.0im, Inf, 0, 0.0, iseven(k)), (1.0im, -0.0, 7, 2.0, true))]
+                                         (2.0 - 1.0im, Inf, 0, 0.0, iseven(k)), (1.0im, -0.0, 7, 2.0, true),
+                                         # Julia's `1.0^NaN` and `1.0^-Inf` are `1.0`
+                                         (-0.5 + 0.0im, NaN, 1, NaN, false), (Inf - 0.0im, 1.0, -3, -Inf, true))]
         results = ReactiveKernels.js_run(source, :ops, cases)
         for (c, r) in zip(cases, results)
             @test r.error === nothing
