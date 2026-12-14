@@ -69,6 +69,7 @@ spec = importlib.util.spec_from_file_location("rk_module", sys.argv[1])
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 import jax
+import numpy as np
 exec(open(sys.argv[2]).read())
 def callbacks(x):
     if hasattr(x, "eqns"):
