@@ -1058,7 +1058,7 @@ inputs(program::ReactiveProgram) = program.inputs
 outputs(program::ReactiveProgram) = program.outputs
 function code_expr(program::ReactiveProgram, handle::ReactiveValue{I}) where {I}
     _check_program_handle(program, handle)
-    _tuple_slot(program.getters, Val(I)).ast
+    _vector_tails(_tuple_slot(program.getters, Val(I)).ast)
 end
 code_expr(program::ReactiveProgram, value::Value) =
     code_expr(program, statevalue(program, value))

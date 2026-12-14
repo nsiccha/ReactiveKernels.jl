@@ -356,7 +356,7 @@ statically invoked callee whose method `recurse` accepts. A callee compiled
 for one signature is audited once, through the first call that reaches it.
 """
 _code_findings(@nospecialize(f), @nospecialize(argtypes); recurse = _rk_or_generated()) =
-    _code_audit!(_CodeFinding[], Set{Any}(), Base.signature_type(f, argtypes), "call",
+    _code_audit!(_CodeFinding[], Base.IdSet{Any}(), Base.signature_type(f, argtypes), "call",
                  recurse)
 
 function _code_audit!(found, seen, @nospecialize(tt), where, recurse)

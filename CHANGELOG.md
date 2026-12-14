@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.10
+## 0.2.11
 
 - A plate runs the work of a nested lazy branch once per call where that work
   reads the plate's shared arguments alone: at the first cell that takes the
@@ -33,6 +33,20 @@ are recorded in the git history only.
   the form RKPPL writes) their normalizers had moved into the rows. Values
   are unchanged, an arm that no cell takes still evaluates nothing, and a
   shared value that throws does so at the same cell as before.
+
+## 0.2.10
+
+- `js_source` translates dotted calls that RK computes in a numerically stable
+  form, such as `1 .- exp.(x)`, `1 .- logistic.(x)`, `log.(1 .+ exp.(x))`,
+  `y ./ exp.(x)` or `exp.(x) .^ 2`, over vectors, matrices and the rows of a
+  plate cell. These raised "the broadcast element type of `_rk_one_minus_of`
+  is not concrete (Union{})" when the module was emitted, although
+  `prepare(...; simplify = false)` and the scalar `1 - exp(x)` translated
+  (snag `js-source-rwfn-b-ca8d18ba`). The module computes the same stable form
+  as native Julia.
+- The same holds for a dotted call of a kernel of a log-magnitude, such as a
+  Student-t kernel at `exp.(x)`. The module computes the part that reads
+  parameters alone once, before the loop, as the native program does.
 
 ## 0.2.9
 

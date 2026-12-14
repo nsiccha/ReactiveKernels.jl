@@ -210,7 +210,7 @@ end
 # cells only its broadcast protocol knows keeps the static refusal.
 function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     inner = r.op.kernel
-    ast = code_expr(inner)
+    ast = inner.ast
     length(r.inputs) == 3 && isempty(r.op.axis_checks) || return nothing
     any(q -> q.effectful, inner.plan.recipes) && return nothing
     names = [_pr_param_name(a) for a in ast.args[1].args[3:end]]
@@ -383,7 +383,6 @@ function _ls_weighted_rewrite(p, plate, total, dataonly, wanted, next_start)
         m = only(setdiff(eachindex(ids), (s, y)))
         loc = _ls_location(p, plate.inputs[m], dataonly, true)
         loc === nothing && continue
-        _ls_consistent(loc) || continue
         scaled = _ls_scale_law(p, plate, y, m, s)
         scaled === nothing && continue
         law, runtime = scaled

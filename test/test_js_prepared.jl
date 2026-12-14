@@ -1,6 +1,7 @@
 module TestJSPrepared
 
 using ReactiveKernels
+using ReactiveKernels.LogExpFunctions: log1pexp, logistic, logit
 using Test
 
 # Prepared kernels in JavaScript modules: a kernel prepared with bound data is
@@ -38,6 +39,86 @@ const STABLE = prepare(plan(js_log_exp); simplify = true)
     stable = STABLE(x, 1.0)
     return (literal, stable)
 end
+
+# A dotted composition in its stable form: `1 .- exp.(x)` is
+# `_rk_one_minus_of.(1, exp, x)`, its function operand in an immutable `Ref`
+# (snag js-source-rwfn-b-ca8d18ba). One kernel per helper whose dotted call
+# takes a function.
+@kernel js_dot_one_minus(x::Vector{Float64}, s::Float64) = begin y = 1 .- exp.(-x ./ s) end
+@kernel js_dot_one_minus_logistic(x::Vector{Float64}) = begin y = 1 .- logistic.(x) end
+@kernel js_dot_log(x::Vector{Float64}) = begin y = log.(exp.(x)) end
+@kernel js_dot_log_unit(x::Vector{Float64}) = begin y = log.(1.0 .* exp.(x)) end
+@kernel js_dot_log1p(x::Vector{Float64}) = begin y = log1p.(exp.(x)) end
+@kernel js_dot_log1p_neg(x::Vector{Float64}) = begin y = log1p.(.-logistic.(x)) end
+@kernel js_dot_log_one_minus(x::Vector{Float64}) = begin y = log.(1 .- logistic.(x)) end
+@kernel js_dot_log_one_plus(x::Vector{Float64}) = begin y = log.(1 .+ exp.(x)) end
+@kernel js_dot_log_add(x::Vector{Float64}) = begin y = log.(exp.(x) .+ exp.(2.0 .* x)) end
+@kernel js_dot_logit(x::Vector{Float64}) = begin y = logit.(logistic.(x)) end
+@kernel js_dot_minus_one(x::Vector{Float64}) = begin y = exp.(x) .- 1 end
+@kernel js_dot_inv(x::Vector{Float64}) = begin y = inv.(exp.(x)) end
+@kernel js_dot_div(x::Vector{Float64}, s::Float64) = begin y = s ./ exp.(x) end
+@kernel js_dot_div_unit(x::Vector{Float64}, s::Float64) = begin y = s ./ (1.0 .* exp.(x)) end
+@kernel js_dot_pow(x::Vector{Float64}) = begin y = exp.(x) .^ 2 end
+@kernel js_dot_sqrt(x::Vector{Float64}) = begin y = sqrt.(exp.(x)) end
+# The other routes a broadcast takes: a matrix, a reduction, and plate cells
+# over numbers and over ragged rows.
+@kernel js_dot_matrix(m::Matrix{Float64}, s::Float64) = begin y = s .* (1 .- exp.(m)) end
+@kernel js_dot_reduction(x::Vector{Float64}) = begin y = sum(abs2, 1 .- exp.(x)) end
+@kernel js_dot_cell(a::Vector{Float64}, d::Vector{Float64}, t::Vector{Float64}, s::Float64) = begin
+    y = plate(a, d, t) do ai, di, ti
+        ai .- di .* (1 .- exp.(-ti ./ s))
+    end
+end
+@kernel js_dot_ragged_cell(a::Vector{Float64}, d::Vector{Float64}, t::Vector{Vector{Float64}}, s::Float64) = begin
+    y = plate(a, d, t) do ai, di, ti
+        ai .- di .* (1 .- exp.(-ti ./ s))
+    end
+end
+# A kernel of a log-magnitude (`_rk_log_abs_form`): its dotted call computes
+# the part that reads parameters alone once, a value in the same `Ref`.
+ReactiveKernels.@_record_source js_log1p_square(nu, z) = log1p(z^2 / nu)
+ReactiveKernels.@_record_source js_log1p_square_at(l, nu) = log1pexp(2l - log(nu))
+ReactiveKernels._rk_log_abs_form(::typeof(js_log1p_square)) = js_log1p_square_at
+ReactiveKernels._rk_log_abs_prepare(::typeof(js_log1p_square), ok::Bool, shift::Real, nu::Real) =
+    (ok = ok & (nu > 0), offset = 2shift - (nu > 0 ? log(nu) : zero(nu)))
+ReactiveKernels._rk_log_abs_apply(::typeof(js_log1p_square), p::NamedTuple, x::Real) =
+    log1pexp(2x + p.offset)
+@kernel js_dot_part(x::Vector{Float64}, nu::Float64) = begin y = js_log1p_square.(nu, exp.(x)) end
+@kernel js_dot_part_ratio(x::Vector{Float64}, nu::Float64, s::Float64) = begin
+    y = js_log1p_square.(nu, (exp.(x) .- 0.0) ./ s)
+end
+@kernel js_dot_part_matrix(m::Matrix{Float64}, nu::Float64) = begin y = js_log1p_square.(nu, exp.(m)) end
+@kernel js_dot_part_sum(x::Vector{Float64}, nu::Float64) = begin y = sum(js_log1p_square.(nu, exp.(x))) end
+# The literals lose every digit, or overflow, at the far values.
+const DOTTED_X = [-800.0, -40.0, -1.5, -1e-10, 0.0, 0.25, 36.0, 40.0, 300.0]
+const DOTTED_M = [0.1 -0.2 0.3; 1.0 2.0 -30.0]
+const DOTTED = [
+    (:js_dot_one_minus, "_rk_one_minus_of", [(DOTTED_X, 3.0), ([1.0, 2.0], 3.0), (Float64[], 3.0)]),
+    (:js_dot_one_minus_logistic, "_rk_one_minus_of", [(DOTTED_X,)]),
+    (:js_dot_log, "_rk_log_of", [(DOTTED_X,)]),
+    (:js_dot_log_unit, "_rk_log_unit_of", [(DOTTED_X,)]),
+    (:js_dot_log1p, "_rk_log1p_of", [(DOTTED_X,)]),
+    (:js_dot_log1p_neg, "_rk_log1p_neg_of", [(DOTTED_X,)]),
+    (:js_dot_log_one_minus, "_rk_log_one_minus_of", [(DOTTED_X,)]),
+    (:js_dot_log_one_plus, "_rk_log_one_plus_of", [(DOTTED_X,)]),
+    (:js_dot_log_add, "_rk_log_add_of", [(DOTTED_X,)]),
+    (:js_dot_logit, "_rk_logit_of", [(DOTTED_X,)]),
+    (:js_dot_minus_one, "_rk_minus_one_of", [(DOTTED_X,)]),
+    (:js_dot_inv, "_rk_inv_of", [(DOTTED_X,)]),
+    (:js_dot_div, "_rk_div_by_of", [(DOTTED_X, 2.5)]),
+    (:js_dot_div_unit, "_rk_div_by_unit_of", [(DOTTED_X, 2.5)]),
+    (:js_dot_pow, "_rk_pow_of", [(DOTTED_X,)]),
+    (:js_dot_sqrt, "_rk_sqrt_of", [(DOTTED_X,)]),
+    (:js_dot_matrix, "_rk_one_minus_of", [(DOTTED_M, 2.0), (zeros(0, 3), 2.0)]),
+    (:js_dot_reduction, "_rk_one_minus_of", [([-1.5, 0.0, 2.0],), (Float64[],)]),
+    (:js_dot_cell, "_rk_one_minus_of", [([1.0, 2.0], [0.5, -1.0], [0.0, 7.0], 3.0)]),
+    (:js_dot_ragged_cell, "_rk_one_minus_of",
+     [([1.0, 2.0, 3.0], [0.5, -1.0, 2.0], [[0.0, 7.0], Float64[], [1.0]], 3.0)]),
+    (:js_dot_part, "_rk_at_exp", [(DOTTED_X, 3.0), (Float64[], 3.0)]),
+    (:js_dot_part_ratio, "_rk_at_exp_std", [(DOTTED_X, 3.0, 2.0)]),
+    (:js_dot_part_matrix, "_rk_at_exp", [(DOTTED_M, 3.0)]),
+    (:js_dot_part_sum, "_rk_at_exp", [([-1.5, 0.0, 2.0], 3.0)]),
+]
 
 @kernel js_weighted_residual(x::Vector{Float64}, w::Vector{Float64}, y::Vector{Float64},
                              a::Float64, b::Float64, sigma::Float64) = begin
@@ -123,6 +204,7 @@ const CASES = [([1.0, 2.0, 3.0],), ([1.0],), ([1.0, 2.0],), (Float64[],), ([NaN,
 
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) || isapprox(a, b; rtol = 1e-12, atol = 1e-15)
 agree(a::AbstractVector, b::AbstractVector) = length(a) == length(b) && all(agree.(a, b))
+agree(a::AbstractMatrix, b::AbstractMatrix) = size(a) == size(b) && all(agree.(a, b))
 agree(a::Tuple, b::Tuple) = length(a) == length(b) && all(agree.(a, b))
 agree(a::NamedTuple, b::NamedTuple) = keys(a) == keys(b) && agree(Tuple(a), Tuple(b))
 agree(a, b) = false
@@ -177,6 +259,16 @@ end
         @test native(800.0) == (Inf, 801.0)
         source = ReactiveKernels.js_source(js_calls_both)
         NODE ? check_against(native, source, :kernel, [(800.0,), (2.0,)]) : @test_skip "no node on the PATH"
+    end
+
+    @testset "a dotted stable form: $name, simplify = $simplify" for (name, helper, cases) in DOTTED,
+                                                                     simplify in (true, false)
+        native = prepare(getfield(@__MODULE__, name); want = :y, simplify)
+        # The default program computes the stable form, and so does its module.
+        code = string(ReactiveKernels.code_expr(native))
+        @test occursin(Regex(helper * "\\b"), code) == simplify
+        source = ReactiveKernels.js_source(native)
+        NODE ? check_against(native, source, :kernel, cases) : @test_skip "no node on the PATH"
     end
 
     @testset "a prepared kernel's module holds its bound data" begin
