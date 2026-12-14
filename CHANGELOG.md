@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.19
+
+- A cell or partition whose plate reads another plate's values needs a vector
+  only at its own rows when that other plate reads it inside a `scan` step, as
+  in `plate(units) do i; sum(scan(...) do carry, t; ... phi[i] ... end) end`.
+  The same holds for a read in a branch that runs lazily. The vector was
+  computed whole before, so `partition_footprint` reported its inputs as
+  `:whole`, while `p = phi[i]` bound before the scan gave the rows alone (snag
+  `scan-cell-footpr-26e12289`: a BayesianRegressionModels NLME fit was refused
+  with "observation partition reads ... effect coordinates owned by another
+  subject"). Values are unchanged. A read that never runs, such as one in a
+  scan without steps, still raises nothing for an index without an entry, and
+  one that runs still throws `BoundsError`. A vector that cannot be computed at
+  rows is still computed whole there, and `locality = :error` accepts that.
+
 ## 0.2.18
 
 - `prepare_nonallocating`, and gradients prepared from it, fill one reused
