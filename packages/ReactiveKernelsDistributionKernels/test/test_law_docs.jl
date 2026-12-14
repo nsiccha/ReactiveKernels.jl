@@ -191,6 +191,15 @@ const CASES = Dict{Symbol,Any}(
     :multinomial => (params = (6, [0.2, 0.5, 0.3]),
         doc = "Distributions.Multinomial(n, p)", xs = [[2, 3, 1], [0, 6, 0]],
         ref = (n, p, y) -> D.logpdf(D.Multinomial(n, p), y)),
+    # Distributions.jl has no law of partitions; the reference is the formula
+    # the docstring states.
+    :chinese_restaurant_process => (params = (1.7, 5),
+        doc = "K * log(alpha) + loggamma(alpha) - loggamma(alpha + n) + sum(loggamma.(m))",
+        xs = [[1, 1, 2, 1, 3], [1, 2, 3, 4, 5], [1, 1, 1, 1, 1]],
+        ref = (alpha, n, z) -> let m = [count(==(k), z) for k in 1:maximum(z)]
+            length(m) * log(alpha) + SpecialFunctions.loggamma(alpha) -
+                SpecialFunctions.loggamma(alpha + n) + sum(SpecialFunctions.loggamma.(m))
+        end),
 )
 
 # The two truncated-moment objects have no density; their endpoints are the
