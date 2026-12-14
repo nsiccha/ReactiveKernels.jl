@@ -37,9 +37,9 @@ int name_gradient(const name_inputs* rk_inputs, double* rk_result_data, double* 
 Each named port is a top-level `Float64` or `Float32` scalar or vector field
 of the record, and a vector port's derivative has that field's length. Every
 other field is constant, a matrix or a tuple included. A data matrix times a
-parameter vector is the typical case: a basis `Matrix` that the data entry of
-an `@rkppl` program computes is an input of its sampler entry. A null input
-record also returns status 1.
+parameter vector is the typical case: a basis `Matrix` that a
+[data entry](cpp-data-split.md) computes is an input of the density's entry. A
+null input record also returns status 1.
 
 ## How the derivative is computed
 

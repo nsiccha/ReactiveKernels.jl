@@ -6,11 +6,15 @@
 # that already define their numerical factor representation.
 _cpp_abi_field_names(T) = T <: NamedTuple ? fieldnames(T) : nothing
 _cpp_abi_parts_type(T) = NamedTuple{(:re, :im),Tuple{T,T}}
+# A triangular or symmetric matrix crosses, in either direction, as the dense
+# matrix it represents, which is what its storage holds (cpp_linalg.jl).
+_cpp_abi_is_dense(T) = T isa DataType && T <: Union{LowerTriangular,UpperTriangular,Symmetric}
 function _cpp_abi_wire_type(T)
     T === Nothing && return Tuple{}
     T in _CPP_COMPLEX_TYPES && return _cpp_abi_parts_type(real(T))
     T <: Vector && eltype(T) in _CPP_COMPLEX_TYPES &&
         return _cpp_abi_parts_type(Vector{real(eltype(T))})
+    _cpp_abi_is_dense(T) && return Matrix{eltype(T)}
     T <: UnitRange{<:Integer} && return NamedTuple{(:first, :last),Tuple{eltype(T),eltype(T)}}
     if _cpp_is_record(T)
         fields = Tuple{map(_cpp_abi_wire_type, _cpp_record_types(T))...}
@@ -34,6 +38,7 @@ end
 function _cpp_abi_decode(ctx, T, value)
     _cpp_abi_wire_type(T) === T && return value
     T === Nothing && return _CppValue("nullptr", Nothing)
+    _cpp_abi_is_dense(T) && return _CppValue(value.code, T, value.owned)
     if T in _CPP_COMPLEX_TYPES || (T <: Vector && eltype(T) in _CPP_COMPLEX_TYPES)
         parts = [_cpp_abi_part(ctx, value, i) for i in 1:2]
         if T <: Vector
@@ -63,6 +68,7 @@ function _cpp_abi_encode(ctx, value)
     T = value.T
     _cpp_abi_wire_type(T) === T && return value
     T === Nothing && return _cpp_tuple(_CppValue[])
+    _cpp_abi_is_dense(T) && return _CppValue(value.code, Matrix{eltype(T)}, value.owned)
     if T in _CPP_COMPLEX_TYPES
         return _cpp_abi_named((:re, :im), [_cpp_call(ctx, f, [value]) for f in (real, imag)])
     elseif T <: Vector && eltype(T) in _CPP_COMPLEX_TYPES

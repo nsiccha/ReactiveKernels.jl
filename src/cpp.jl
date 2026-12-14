@@ -3799,6 +3799,7 @@ include("cpp_matvec.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")
 include("cpp_entry.jl")
+include("cpp_data_split.jl")
 include("cpp_bindings.jl")
 include("cpp_value_and_gradient.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =

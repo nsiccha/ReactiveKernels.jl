@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.19
+
+- `cpp_data_split(spec; data, have, want, types, keep)` splits a kernel around
+  its data inputs for C++ export, as `jax_source(...; data)` does for JAX. It
+  returns a `CppDataSplit`: the kernel `data`, which computes once per data
+  set the arrays and reductions that depend on the data alone, and the kernel
+  `varying`, which takes them as inputs. Values inside called kernels count,
+  such as the basis matrix of a smooth, which an exported entry recomputed at
+  every call before (snag `cpp-entry-data-v-c907db3a`). Both are ordinary
+  kernels for `cpp_entry`, the bindings, `extract` and `prepare`. `keep` names
+  further values to prepare.
+- A portable C++ entry takes a `LowerTriangular`, `UpperTriangular` or
+  `Symmetric` input, as the dense matrix it represents, which is how it
+  already returned one. A data entry can so factor a matrix once for an entry
+  that solves with the factor at every call.
+
 ## 0.2.18
 
 - `prepare_nonallocating`, and gradients prepared from it, fill one reused

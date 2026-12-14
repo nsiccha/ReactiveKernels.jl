@@ -281,11 +281,6 @@ function _cpp_factor_field(ctx, T, field::Symbol)
         "` is not translated; `F.Q` (read through `Matrix(F.Q)`) and `F.R` are")
 end
 
-# A triangular or symmetric WANT crosses the C ABI as the dense matrix it
-# represents, which is what its storage holds.
-_cpp_abi_published(out) = out.T isa DataType && out.T <: Union{LowerTriangular,UpperTriangular,Symmetric} ?
-    _CppValue(out.code, Matrix{eltype(out.T)}, out.owned) : out
-
 function _cpp_wrapper_write!(ctx, array)
     _cpp_is_wrapper(array.T) && _cpp_error(ctx, "writing an entry of a ", array.T,
         " is not translated: Julia writes its parent matrix, which the translation's copy does not share")
