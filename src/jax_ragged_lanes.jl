@@ -216,27 +216,36 @@ def _rk_ragged_group(cell, operands):
 # live row can broadcast from one entry or expand a singleton data row. In
 # the latter case use the prepared decision of that row at every expanded
 # coordinate, evaluating one scalar arm per valid entry in native row order.
+#
+# A cell takes whether it runs (`live`) last, which masks its runtime checks:
+# a map over the data batches the layout and branch choices below, and then
+# JAX evaluates the paths not taken too. Cells with runtime checks
+# (`checked`) are mapped with `jax.vmap`, where `_rk_check` tests a group at
+# once, as the plate's ordinary padded map does.
 const _JAX_RAGGED_LANE_SUM = """
-def _rk_ragged_lane_sum(cells, entries, groups, rows, cols, data_lengths, lengths, widths, dtype):
+def _rk_ragged_lane_sum(cells, entries, groups, rows, cols, data_lengths, lengths, widths, dtype, checked):
     nrow = lengths.shape[0]
     empty = jnp.zeros((nrow,), dtype=dtype)
     if not nrow or not all(widths) or not rows.size:
         return empty
 
     width = max(widths)
-    def at_position(cell):
-        return lambda pos: jnp.asarray(cell(*entries(pos)), dtype=dtype)
+    def at_position(cell, live):
+        return lambda pos: jnp.asarray(cell(*entries(pos), live), dtype=dtype)
     # A zero-occupancy pattern has no reachable cell, including under switch.
     active = [(cell, group) for cell, group in zip(cells, groups) if group.size]
-    def grouped():
+    def grouped(live):
         values = jnp.zeros((nrow, width), dtype=dtype)
         for cell, group in active:
             r, c = rows[group], cols[group]
-            part = _rk_ragged_group(cell, jax.vmap(entries)((r, c))).astype(dtype)
+            visit = lambda *operands, cell=cell: cell(*operands, live)
+            operands = jax.vmap(entries)((r, c))
+            part = (jax.vmap(visit)(*operands) if checked
+                    else _rk_ragged_group(visit, operands)).astype(dtype)
             values = values.at[r, c].set(part)
         return jnp.sum(values, axis=1)
 
-    def expanded():
+    def expanded(live):
         patterns = jnp.zeros((data_lengths.size, width), dtype=jnp.int32)
         for i, (_, group) in enumerate(active):
             patterns = patterns.at[rows[group], cols[group]].set(i)
@@ -244,17 +253,20 @@ def _rk_ragged_lane_sum(cells, entries, groups, rows, cols, data_lengths, length
             r, c = k // width, k % width
             source = 0 if data_lengths.size == 1 else r
             pattern = patterns[source, jnp.where(data_lengths[source] == 1, 0, c)]
-            return jax.lax.cond(c < lengths[r],
-                                lambda: jax.lax.switch(pattern, [at_position(cell) for cell, _ in active], (r, c)),
+            valid = c < lengths[r]
+            arms = [at_position(cell, live & valid & (pattern == i)) for i, (cell, _) in enumerate(active)]
+            return jax.lax.cond(valid, lambda: jax.lax.switch(pattern, arms, (r, c)),
                                 lambda: jnp.zeros((), dtype=dtype))
-        terms = jax.lax.map(position, jnp.arange(nrow * width))
+        positions = jnp.arange(nrow * width)
+        terms = jax.vmap(position)(positions) if checked else jax.lax.map(position, positions)
         return jnp.sum(terms.reshape(nrow, width), axis=1)
 
     if nrow != data_lengths.size:
-        return expanded()
+        return expanded(True)
     if lengths is data_lengths:
-        return grouped()
-    return jax.lax.cond(jnp.all(lengths == data_lengths), grouped, expanded)
+        return grouped(True)
+    same = jnp.all(lengths == data_lengths)
+    return jax.lax.cond(same, lambda: grouped(same), lambda: expanded(~same))
 """
 
 # The prepared proof (`:ragged_counts`, a `StaticInt`) that a ragged plate's
@@ -346,7 +358,7 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     for pattern in op.patterns
         decisions = IdDict{Any,Bool}(op.nodes[c] => b for (c, b) in pattern)
         cell, wants = _jax_with_lane_decisions(decisions) do
-            _jax_plan_function!(ctx, :lane_cell, inner.op.kernel.plan, types; links)
+            _jax_plan_function!(ctx, :lane_cell, inner.op.kernel.plan, types; links, active_cells = true)
         end
         v = only(wants)
         if !(v.T isa Type && v.T <: Union{Float32,Float64}) || !isempty(v.extent)
@@ -357,14 +369,8 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
         E = E === Union{} ? v.T : promote_type(E, v.T)
         push!(cells, cell)
     end
-    # Grouping reorders visits. An observable check inside an ordinary cell
-    # must keep its position relative to errors in other rows; a static check
-    # raises the same error in every row.
-    if _jax_ordered_effects_since(effects_mark) != 0
-        resize!(ctx.scope.lines, mark)
-        _jax_restore_effects!(effects_mark)
-        return whole()
-    end
+    # A static check, decided while JAX traces, needs no `jax.vmap`.
+    cell_checks = _jax_ordered_effects_since(effects_mark) != 0
     entries = _jax_fresh(ctx, :lane_inputs)
     _jax_emit!(ctx, "def $entries(position):")
     _jax_emit!(ctx, "    $row, $col = position")
@@ -420,5 +426,6 @@ function _jax_ragged_lane_sum(ctx, p, op, inputs)
     _jax_helper!(ctx, "_rk_ragged_group", _JAX_RAGGED_GROUP)
     run = _jax_helper!(ctx, "_rk_ragged_lane_sum", _JAX_RAGGED_LANE_SUM)
     [_PyVal("$run((" * join(cells, ", ") * ",), $entries, ($groups,), $rows, $cols, " *
-            "$bound, $counts, $widths, " * _jax_dtype(E) * ")", Vector{E})]
+            "$bound, $counts, $widths, " * _jax_dtype(E) * ", " * _jax_chain_bool(cell_checks) * ")",
+            Vector{E})]
 end
