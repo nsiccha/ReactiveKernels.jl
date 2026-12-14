@@ -12,6 +12,15 @@ uint64_t callback_loop(void *, void *, uint64_t);
 double callback_float(double (*)(double, double), double);
 uint32_t callback_variadic(uint32_t (*)(uint32_t, ...));
 uint64_t callback_known_cast(uint64_t);
+void callback_store(void *);
+uint64_t callback_argument(uint64_t);
+uint64_t callback_through_table(uint64_t, uint64_t);
+uint64_t callback_through_alias(uint64_t);
+void *callback_select(_Bool);
+_Bool callback_compare(void *);
+uint64_t callback_integer(void);
+_Bool callback_is_absent(void);
+uint64_t callback_other_target(uint64_t);
 
 static uint64_t later(void *p, uint64_t i) {
   struct state *s = p;
@@ -28,6 +37,9 @@ static void destroy(void *p) {
   struct state *s = p;
   ++s->destroyed;
 }
+/* callback_store stores this function's address; callback_absent stays
+   undefined, so its address is null. */
+void callback_destroy(void *p) { destroy(p); }
 static double scale(double x, double y) { return x * y; }
 static uint32_t sum(uint32_t n, ...) {
   va_list ap;
@@ -56,5 +68,27 @@ int main(void) {
   if (f != -10.0 || v != 20 || k != 43) return 1;
   printf("float %.17g variadic %u known %llu\n", f, (unsigned)v,
          (unsigned long long)k);
+
+  struct callbacks stored = { NULL, NULL };
+  struct state cleaned = { &stored, 0, 0 };
+  callback_store(&stored);
+  if (stored.destroy != callback_destroy) return 1;
+  stored.destroy(&cleaned);
+  uint64_t argument = callback_argument(42);
+  uint64_t table0 = callback_through_table(0, 42);
+  uint64_t table1 = callback_through_table(1, 42);
+  uint64_t alias = callback_through_alias(42);
+  int same = callback_compare(callback_select(1));
+  int other = callback_compare(callback_select(0));
+  int integer = callback_integer() == (uintptr_t)callback_other_target;
+  int absent = callback_is_absent();
+  if (cleaned.destroyed != 1 || argument != 41 || table0 != 43 ||
+      table1 != 41 || alias != 41 || !same || other || !integer || !absent)
+    return 1;
+  printf("address stored %u argument %llu table %llu %llu alias %llu "
+         "select %d %d integer %d absent %d\n", cleaned.destroyed,
+         (unsigned long long)argument, (unsigned long long)table0,
+         (unsigned long long)table1, (unsigned long long)alias, same, other,
+         integer, absent);
   return 0;
 }

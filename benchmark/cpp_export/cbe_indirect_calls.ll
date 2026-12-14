@@ -3,6 +3,10 @@
 ; cleanup pointer is guarded, and both void and non-void calls are exercised.
 ; Also cover variadic calls and floating-point arguments/results. Compare
 ; the emitted C with this module compiled directly by LLVM.
+; The other half of the file uses the address of a known function as a value:
+; stored (as a pooled gradient stores the pool's destructor in its workspace),
+; passed, kept in a constant table, aliased, selected, compared and converted
+; to an integer.
 target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
 target triple = "x86_64-unknown-linux-gnu"
 
@@ -53,4 +57,51 @@ define i64 @callback_known_target(i64 %x) {
 define i64 @callback_known_cast(i64 %x) {
   %r = call addrspace(1) i64 addrspacecast (ptr @callback_known_target to ptr addrspace(1))(i64 %x)
   ret i64 %r
+}
+
+@callback_table = constant [2 x ptr] [ptr @callback_known_target, ptr @callback_other_target]
+@callback_alias = alias i64 (i64), ptr @callback_other_target
+define i64 @callback_other_target(i64 %x) {
+  %r = sub i64 %x, 1
+  ret i64 %r
+}
+declare void @callback_destroy(ptr)
+declare extern_weak void @callback_absent(ptr)
+
+define void @callback_store(ptr %table) {
+  store ptr @callback_destroy, ptr %table
+  ret void
+}
+define internal i64 @callback_apply(ptr %f, i64 %x) noinline {
+  %r = call i64 %f(i64 %x)
+  ret i64 %r
+}
+define i64 @callback_argument(i64 %x) {
+  %r = call i64 @callback_apply(ptr @callback_other_target, i64 %x)
+  ret i64 %r
+}
+define i64 @callback_through_table(i64 %i, i64 %x) {
+  %slot = getelementptr [2 x ptr], ptr @callback_table, i64 0, i64 %i
+  %f = load ptr, ptr %slot
+  %r = call i64 %f(i64 %x)
+  ret i64 %r
+}
+define i64 @callback_through_alias(i64 %x) {
+  %r = call i64 @callback_alias(i64 %x)
+  ret i64 %r
+}
+define ptr @callback_select(i1 zeroext %c) {
+  %f = select i1 %c, ptr @callback_known_target, ptr @callback_other_target
+  ret ptr %f
+}
+define zeroext i1 @callback_compare(ptr %f) {
+  %c = icmp eq ptr %f, @callback_known_target
+  ret i1 %c
+}
+define i64 @callback_integer() {
+  ret i64 ptrtoint (ptr @callback_other_target to i64)
+}
+define zeroext i1 @callback_is_absent() {
+  %c = icmp eq ptr @callback_absent, null
+  ret i1 %c
 }
