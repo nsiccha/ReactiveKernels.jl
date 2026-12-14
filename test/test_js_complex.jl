@@ -12,7 +12,8 @@ using AbstractFFTs: fft, ifft, bfft, rfft, irfft, brfft
 const SCALARS = (:add, :sub, :mul, :radd, :addr, :rsub, :subr, :rmul, :mulr, :divr, :neg, :mul3, :add3,
                  :re, :imz, :norm2, :conjugate, :ipow, :bpow, :square, :cube, :built, :built2, :widened,
                  :imaginary, :imaginary2, :shifted, :rotated, :eq, :ne, :eqr, :ner, :zz, :oo, :imx,
-                 :modulus, :inverse, :rpow, :half, :unit, :reciprocal, :reciprocal2, :npow)
+                 :modulus, :inverse, :rpow, :half, :unit, :reciprocal, :reciprocal2, :npow,
+                 :lifted, :lowered, :turned)
 # Julia's `muladd` may fuse in `inv`, and `abs`, `cis` and a real power use
 # JavaScript's `Math`: these agree to rounding, the others exactly.
 const ROUNDED = (:modulus, :inverse, :rpow, :half, :unit, :reciprocal, :reciprocal2, :npow)
@@ -61,6 +62,11 @@ const ROUNDED = (:modulus, :inverse, :rpow, :half, :unit, :reciprocal, :reciproc
     reciprocal = z^-1
     reciprocal2 = z^-2
     npow = z^n
+    # Julia's `Complex` `+`, `-` and `*` keep `im`'s `Bool` parts: `im + z`
+    # keeps a `-0.0` real part and `im * z` the strong zero of `false * Inf`.
+    lifted = im + z
+    lowered = z - im
+    turned = im * z
 end
 
 same(a, b) = isequal(a, b)

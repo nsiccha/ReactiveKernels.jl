@@ -10,10 +10,12 @@
 # `conj`, `abs2`, `abs`, `float`, `Complex`/`complex`/`ComplexF64(...)`,
 # `cis`, integer and real powers, `inv`, `zero` and `one`. Arithmetic is
 # written from the components with Julia's formulas for the operand types
-# (base/complex.jl), each component operation translated as a real one:
-# `x * im` keeps the `Bool` strong zero of Julia's `Complex{Bool}` method,
-# and a `Complex{Bool}` or `Complex{Int64}` constant meeting a `ComplexF64`
-# is promoted first, as Julia promotes it. A product of two complex numbers,
+# (base/complex.jl), each component operation translated as a real one.
+# Julia's `+`, `-` and `*` read a constant's parts in their own type, so
+# `x * im` and `z * im` keep the `Bool` strong zero (`im * (Inf + 0im)` is
+# `0.0 + Inf*im`) and `im + z` keeps a `-0.0` real part; elsewhere a
+# `Complex{Bool}` or `Complex{Int64}` constant is converted to `ComplexF64`
+# first, which gives the same values. A product of two complex numbers,
 # an integer power (Julia's `power_by_squaring`) and `inv` (Julia's scaled
 # inversion) are Julia's operations in the same order, and a real power is
 # Julia's `_cpow`, its special cases and signs of zero included; its
@@ -254,7 +256,9 @@ end
 
 function _js_complex_binary(ir, f, a, b)
     if _js_complex_operand(a) && _js_complex_operand(b)
-        (zr, zi), (wr, wi) = _js_complex_parts(ir, _js_complex_promote(a)), _js_complex_parts(ir, _js_complex_promote(b))
+        # Julia's `Complex` methods do not promote: `Bool` parts keep `Bool`
+        # arithmetic (`false * Inf` is `0.0`, `false + -0.0` is `-0.0`).
+        (zr, zi), (wr, wi) = _js_complex_parts(ir, a), _js_complex_parts(ir, b)
         f === (*) && return _js_complex_value(ir, _js_part(ir, -, _js_part(ir, *, zr, wr), _js_part(ir, *, zi, wi)),
                                               _js_part(ir, +, _js_part(ir, *, zr, wi), _js_part(ir, *, zi, wr)))
         return _js_complex_value(ir, _js_part(ir, f, zr, wr), _js_part(ir, f, zi, wi))
