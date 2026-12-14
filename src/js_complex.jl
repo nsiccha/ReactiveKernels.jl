@@ -478,8 +478,8 @@ function _rk_complex(name, x) {
 #
 # `_rk_dft` transforms in place: radix 2 for a power-of-two length, else
 # Bluestein's algorithm over a power-of-two convolution, O(n log n) for every
-# length. Twiddle factors are evaluated directly; results agree with FFTW and
-# pocketfft to rounding.
+# length. Twiddle factors are evaluated directly; test/test_js_complex.jl
+# compares the results with a direct DFT.
 
 const _JS_FFT_KINDS = (:fft, :ifft, :bfft, :rfft, :irfft, :brfft)
 

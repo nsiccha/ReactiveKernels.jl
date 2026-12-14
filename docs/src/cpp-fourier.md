@@ -121,23 +121,15 @@ transforms' results as well.
 
 ## JavaScript modules
 
-From ReactiveKernels 0.2.27, `js_source` translates the six transforms of a
-vector and complex numbers too. A `ComplexF64` is the object `{ re, im }`,
-as a scalar, a vector element and an input or output; a `Vector{ComplexF64}`
-is an array of them, and `js_run` passes Julia's complex values in and out.
-The operations are the C++ list above, each with Julia's formula for its
-operand types: integer powers and `inv` follow Julia's algorithms step by
-step, and a real power is Julia's own `_cpow`, special cases and signs of zero
-included. The constant `im` is supported, with the strong zero of its
-`Complex{Bool}` arithmetic (`Inf * im` is `0.0 + Inf*im`). `ComplexF32`,
-division by a complex number, complex elementary functions and ordering
-comparisons raise `JSEmissionError`.
-
-The module computes the transforms itself: radix 2 for a power-of-two length
-and Bluestein's algorithm over a power-of-two convolution otherwise, both
-O(n log n), with twiddle factors from `Math.cos` and `Math.sin`. Results agree
-with FFTA, FFTW and pocketfft to rounding. The failures are those in the table
-above, as `JuliaError`s named `DimensionMismatch` and `AssertionError`.
+From ReactiveKernels 0.2.27, `js_source` translates the six transforms and
+complex numbers. A `ComplexF64` is the object `{ re, im }`, as a scalar, a
+vector element, an input or an output, and `js_run` passes Julia's complex
+values in and out. The operations are the C++ list above, each with Julia's
+formula: `inv`, integer powers and real powers follow Julia's algorithms,
+signs of zero included. `ComplexF32`, division by a complex number, complex
+elementary functions and ordering comparisons raise `JSEmissionError`. The
+module computes the transforms itself (radix 2, or Bluestein's algorithm for
+other lengths) and raises the failures of the table above as `JuliaError`s.
 
 ## Gradients
 
