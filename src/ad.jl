@@ -313,7 +313,7 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
     _has_plate_programs(ast) && (ast = _inline_plate_programs(ast))
     ast === kernel.ast && return kernel
     native = _compile_as_written(ast)
-    f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
+    f = kernel.f isa _ArrayFunction ? _with_native(kernel.f, native) : native
     _executed_prepared_kernel(f, kernel.constants, kernel.callables, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,
         _exact_signature(kernel), kernel.rebinding, kernel.simplify)

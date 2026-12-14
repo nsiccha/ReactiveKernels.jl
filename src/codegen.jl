@@ -11088,9 +11088,31 @@ end
 # call enters the generated body with positional operands
 # (`_native_array_body_call`), and AD differentiates `native` directly
 # (`_ad_kernel_call`).
-struct _ArrayFunction{N}
+struct _ArrayFunction{N,B}
     native::N
+    # How a call relates to the kernel's plan: `nothing` when the body
+    # computes the plan as written; a `_PlateBatching` when it is a batched
+    # kernel (`plate(spec; batched, reduce)`), whose plan is the scalar cell.
+    # Never read on the call path.
+    batching::B
 end
+_ArrayFunction(native) = _ArrayFunction(native, nothing)
+# The same calling convention around another body (a gradient's).
+_with_native(f::_ArrayFunction, native) = _ArrayFunction(native, f.batching)
+
+# A batched kernel's calling convention, for exporters that translate its
+# plan: the cell is computed at each coordinate of the plan's HAVE ports at
+# `Positions`, which broadcast; the other ports are passed whole. `Reduce`
+# folds the cell values from `zero`, as `lower_batched` does (`:+`, a sum), or
+# is `nothing`, which collects them. A reducer that cannot be a type
+# parameter is its type, which no exporter translates.
+struct _PlateBatching{Positions,Reduce} end
+_plate_batching(positions::Tuple{Vararg{Int}}, reduce) =
+    _PlateBatching{positions,_plate_batching_reduce(reduce)}()
+_plate_batching_reduce(reduce::Union{Symbol,Nothing}) = reduce
+_plate_batching_reduce(reduce) = isbits(reduce) ? reduce : typeof(reduce)
+_plate_batching_positions(::_PlateBatching{Positions}) where {Positions} = Positions
+_plate_batching_reduce(::_PlateBatching{Positions,Reduce}) where {Positions,Reduce} = Reduce
 
 @inline (f::_ArrayFunction)(constants, callables, args...) =
     _native_array_body_call(f.native, constants, callables, args)
@@ -12220,7 +12242,10 @@ function _prepare_batched(p::Plan; batched, reduce = :+, simplify = nothing)
         native = compile(native_ast)
         constants, callables = _lowering_tables(Any[r.op for r in p.recipes])
         callables = _native_table(native_ast, callables)
-        _prepared_kernel(_ArrayFunction(native), constants, callables, Tuple(p.have),
+        positions = _plan_have_positions(p, Tuple(batched isa Symbol ? (batched,) : batched),
+                                         "lower_batched")
+        batching = _plate_batching(Tuple(sort!(collect(positions))), reduce)
+        _prepared_kernel(_ArrayFunction(native, batching), constants, callables, Tuple(p.have),
                          Tuple(p.want), p, native_ast, recipes)
     end
 end

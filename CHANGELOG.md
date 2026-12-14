@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.17
+
+- `jax_source` exports a kernel that calls another prepared kernel as a
+  statement's whole right-hand side (`a = child(x, s)`), and a batched kernel
+  of `plate(spec; batched)` as the only recipe (`y = batched(x, c)`) or inside
+  an expression. Both raised `JAXEmissionError` ("the operation
+  `PreparedKernel` has no JAX translation"). A batched kernel is a `jax.vmap`
+  of its cell over the batched ports, summed, or collected with
+  `reduce = nothing`; another reducer is still refused.
+- A prepared child keeps its own `simplify` setting in the JAX module, as
+  natively, also when it is called inside an expression. Before, it took the
+  setting of the export around it.
+- A literal child (`simplify = false`) is a `jax.jit`ed function, so the
+  derivative contributions inside it are summed before its caller's. Where two
+  of its terms cancel at a shared input, such as `loggamma(x + n) -
+  loggamma(x)` at `x = 2^62`, the other child's derivative was lost when the
+  literal child was called first (todo `1bc7bkl`).
+
 ## 0.2.16
 
 - `jax_source` translates a plate whose cell returns a scan that has the same
