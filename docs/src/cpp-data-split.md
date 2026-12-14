@@ -73,7 +73,11 @@ Everything else stays in the varying kernel: a scalar of a few operations
 (`offset` above), a range, a value of literals alone, and an array that only
 borrows an input, such as a view or a check that returns its argument. If such
 a value reads prepared data, that data is prepared instead: for
-`size(basis, 2)` the basis is.
+`size(basis, 2)` the basis is. A prepared value is an input of the varying
+kernel too, so an array that only passes one on is computed from it rather
+than prepared a second time: a check that returns the basis, or the basis as a
+called kernel reads it where that kernel declares a type of its own
+(`Matrix{Float64}` for a caller's `AbstractMatrix{Float64}`).
 
 Values computed inside called kernels count too. A kernel's result has the name
 the caller gives it (`f` above), and any other value its path, such as
