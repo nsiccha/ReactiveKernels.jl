@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.24
+
+- A summed Gaussian plate whose location reads a bound design matrix through a
+  product (`X * beta`) takes least-squares statistics at binding only when the
+  design's entries are stored in an array: a `Matrix`, or a view, adjoint or
+  transpose of one. Any other design, such as a `SparseMatrixCSC` or a lazy
+  operator that computes its own product, keeps the authored product, and
+  binding reads none of its entries. Binding used to copy every design entry
+  by entry, so an operator whose entries cannot be read failed to prepare, and
+  one that computes them was densified (snag `bound-statistics-2b55a7be`).
+
 ## 0.2.23
 
 - `cumsum(v; dims = 1)` and `cumprod(v; dims = 1)` of a vector refill one

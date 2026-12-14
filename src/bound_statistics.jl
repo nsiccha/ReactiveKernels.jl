@@ -39,8 +39,11 @@
 # instead, merged where they are equal (`_ls_distinct_rows!`): a group whose
 # column is zero or constant, or that has a single row, is one row, weighted by
 # its row count, at the mean of its responses. The other blocks keep their
-# factors. This is an optimization guard, not a restriction on accepted input
-# data. An unusable binding stores `usable = false` and `rss₀ = NaN`, with a
+# factors. A design matrix whose entries are not stored in an array (a sparse
+# matrix, or an operator that computes its product, such as a lazy basis) keeps
+# the authored product: binding copies a design entry by entry, so it reads
+# none of such a design's entries (`_ls_design_matrix`). This is an
+# optimization guard, not a restriction on accepted input data. An unusable binding stores `usable = false` and `rss₀ = NaN`, with a
 # zero factor, so an evaluation returns NaN with finite intermediate values: a
 # caller that falls back to its own loop on a non-finite result differentiates
 # a zero adjoint through finite values only. Whether to use them is decided by
@@ -716,7 +719,8 @@ _ls_location_eltype(data, live) =
 The data-only operation `(response, data...) -> _LSStatistics` of a location
 of structure `S`: the statistics of `response - offsets` against the design
 the terms read. A binding whose data do not have the shapes the rows need
-(one entry per row of the response, a real matrix, an integer index) is
+(one entry per row of the response, a real matrix stored in an array, an
+integer index) is
 `usable = false`, and the plate keeps its own location (`_ls_class_residual`).
 """
 struct _LSStatisticsOp{S} end
@@ -763,7 +767,13 @@ end
     end)
 end
 
-_ls_design_matrix(X::AbstractMatrix{<:Real}, n) =
+# A design the binding may copy entry by entry: its entries are stored in an
+# `Array`, directly or through a view, reshape, adjoint or transpose
+# (`_native_mul_operand`, the operands RK's own product loop reads the same
+# way). Any other matrix is decided here without reading an entry, so a sparse
+# or lazy design is neither densified nor read where its type does not support
+# reading (snag `bound-statistics-2b55a7be`).
+_ls_design_matrix(X::AbstractMatrix{<:Real}, n) = _native_mul_operand(X) &&
     size(X, 1) == n && firstindex(X, 1) == 1 && firstindex(X, 2) == 1
 _ls_design_matrix(X, n) = false
 _ls_index_data(x::AbstractVector{<:Integer}, n) =

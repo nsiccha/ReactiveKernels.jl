@@ -1,5 +1,5 @@
 module GuardedBoundStatisticsTests
-using ReactiveKernels, LinearAlgebra, Test
+using ReactiveKernels, LinearAlgebra, SparseArrays, Test
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 import Enzyme
 const RK = ReactiveKernels
@@ -37,6 +37,43 @@ struct CountingMatrix <: AbstractMatrix{Float64}
 end
 Base.size(m::CountingMatrix) = size(m.data)
 Base.getindex(m::CountingMatrix, i::Int, j::Int) = (m.reads[] += 1; m.data[i, j])
+
+# A lazy design, `x * w' .+ c'` (`ones(n) * c'`), that computes its product from
+# its vectors and refuses entrywise reads, as a basis operator may. It has full
+# rank with two columns, so densified it would have usable statistics.
+struct LowRankOperator <: AbstractMatrix{Float64}
+    x::Vector{Float64}
+    w::Vector{Float64}
+    c::Vector{Float64}
+end
+Base.size(A::LowRankOperator) = (length(A.x), length(A.w))
+Base.getindex(::LowRankOperator, ::Int, ::Int) = error("entrywise read of a LowRankOperator")
+function LinearAlgebra.mul!(out::AbstractVector, A::LowRankOperator, v::AbstractVector)
+    sw = sc = zero(promote_type(Float64, eltype(v)))
+    for j in eachindex(A.w, A.c, v)
+        sw += A.w[j] * v[j]
+        sc += A.c[j] * v[j]
+    end
+    for i in eachindex(out, A.x)
+        out[i] = A.x[i] * sw + sc
+    end
+    out
+end
+function LinearAlgebra.mul!(out::AbstractVector, At::Adjoint{Float64,LowRankOperator},
+                            v::AbstractVector)
+    A = parent(At)
+    sx = s1 = zero(promote_type(Float64, eltype(v)))
+    for i in eachindex(A.x, v)
+        sx += A.x[i] * v[i]
+        s1 += v[i]
+    end
+    for j in eachindex(out, A.w, A.c)
+        out[j] = A.w[j] * sx + A.c[j] * s1
+    end
+    out
+end
+Base.:*(A::Union{LowRankOperator,Adjoint{Float64,LowRankOperator}}, v::AbstractVector) =
+    mul!(Vector{promote_type(Float64, eltype(v))}(undef, size(A, 1)), A, v)
 
 @testset "checked identity forwarding preserves collapsed statistics" begin
     p = plan(guarded_rows)
@@ -108,26 +145,80 @@ end
 
 # The runtime guard reads a bound location's rows as their type, so a call whose
 # rows pass the law's `location::Float64` takes the collapsed residual and
-# reads no row of the bound design. Rows of another type keep the checked loop.
+# reads no row of the bound design: its value does not change when the design's
+# entries are overwritten after binding, while the per-row preparation bound to
+# the same array reads them. Rows of another type keep the checked loop.
 @testset "a bound location's rows pass the runtime guard" begin
     n = 40
     data = [ones(n) collect(range(-1.0, 1.0; length = n))]
-    X = CountingMatrix(data, Ref(0))
+    X = copy(data)
     y = sin.(1:n)
     k = prepare(runtime_guarded_rows; bound = (; X, y))
+    literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
     @test occursin("_ls_rss", string(code_expr(k)))
     sigma = 0.8
     for beta in ([0.2, -0.1], [1, 2], Float32[0.2, -0.1])
         expected = native_rows(data, y, beta, sigma)
         @test k(beta, sigma) ≈ expected rtol = 1e-12
-        X.reads[] = 0
+        @test literal(beta, sigma) ≈ expected rtol = 1e-12
+        X .= NaN
         @test k(beta, sigma) ≈ expected rtol = 1e-12
-        @test X.reads[] == 0
+        @test isnan(literal(beta, sigma))
+        X .= data
     end
     call = only(op for op in RK._kernel_ops(k) if op isa RK._LSLocationCall)
     stats = only(c for c in k.constants if c isa RK._LSStatistics)
     @test RK._plate_guard_argument_type(typeof(call(stats, y, data, [0.2, -0.1]))) === Float64
     @test RK._plate_guard_argument_type(typeof(call(stats, y, data, big.([0.2, -0.1])))) === Any
     @test_throws MethodError k(big.([0.2, -0.1]), sigma)
+end
+
+# A design whose entries are not stored in an array keeps the authored product:
+# binding reads none of its entries and evaluation calls its own product, with
+# the statistics unusable (snag `bound-statistics-2b55a7be`).
+@testset "a design not stored in an array keeps its product" begin
+    n = 40
+    x = collect(range(-1.0, 1.0; length = n))
+    y = sin.(1:n)
+    beta, sigma = [0.3, -0.2], 0.8
+    counting = CountingMatrix([ones(n) x], Ref(0))
+    lazy = (LowRankOperator(x, [0.5, 0.9], [0.1, -0.3]),
+            LowRankOperator([0.2, -0.5], x, cos.(1:n))')
+    for X in (lazy..., counting, sparse([ones(n) x]))
+        k = prepare(runtime_guarded_rows; bound = (; X, y))
+        literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
+        @test !any(c -> c isa RK._LSStatistics && c.usable, k.constants)
+        X === counting && @test counting.reads[] == 0
+        expected = native_rows(X, y, beta, sigma)
+        @test k(beta, sigma) ≈ expected rtol = 1e-12
+        @test k(beta, sigma) ≈ literal(beta, sigma) rtol = 1e-14
+        X === counting && @test counting.reads[] > 0
+    end
+    for X in lazy
+        k = prepare(runtime_guarded_rows; bound = (; X, y))
+        literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
+        expected, actual = zeros(2), zeros(2)
+        expected_sigma = Enzyme.autodiff(Enzyme.Reverse, literal, Enzyme.Active,
+            Enzyme.Duplicated(beta, expected), Enzyme.Active(sigma))[1][2]
+        actual_sigma = Enzyme.autodiff(Enzyme.Reverse, k, Enzyme.Active,
+            Enzyme.Duplicated(beta, actual), Enzyme.Active(sigma))[1][2]
+        @test actual ≈ expected rtol = 1e-12
+        @test actual_sigma ≈ expected_sigma rtol = 1e-12
+    end
+end
+
+# Views, adjoints and transposes of an array are read as the array is.
+@testset "a design stored in an array keeps its statistics" begin
+    n = 40
+    stored = [ones(2n) collect(range(-1.0, 1.0; length = 2n))]
+    rows = collect(1:2:2n)
+    y = sin.(1:n)
+    beta, sigma = [0.3, -0.2], 0.8
+    for X in (view(stored, rows, :), permutedims(stored[rows, :])',
+              transpose(permutedims(stored[rows, :])))
+        k = prepare(runtime_guarded_rows; bound = (; X, y))
+        @test count(c -> c isa RK._LSStatistics && c.usable, k.constants) == 1
+        @test k(beta, sigma) ≈ native_rows(X, y, beta, sigma) rtol = 1e-12
+    end
 end
 end

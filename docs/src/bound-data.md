@@ -122,7 +122,11 @@ projection; with several gathered terms beside shared values, so must every
 observed group's local columns. Bindings that do not fit use the per-row
 evaluation: a deficient dense design or remaining shared design, crossed
 grouping indices, insufficient observations, nonfinite data, and scales that
-fail the evaluation guard. Binding can also choose rows when evaluating them
+fail the evaluation guard. So does a design matrix whose entries are not
+stored in an array, such as a sparse matrix or an operator that computes its
+own product: the plate keeps that product, and binding reads none of the
+design's entries. Views, adjoints and transposes of an array are read as the
+array is. Binding can also choose rows when evaluating them
 costs less than reading the factors. With unchanged input types, crossing this
 boundary keeps the same compiled program type, and rebindings that select the
 same program can reuse its compiled callable across observation counts. The
