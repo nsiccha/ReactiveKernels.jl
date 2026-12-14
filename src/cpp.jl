@@ -70,6 +70,9 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel", Dict{Int,String
 # holds and whose next read is its last (`_cpp_pass_storage!`). That read may
 # take the storage instead of copying it. `loops` holds the loops being
 # lowered, the outermost first (`_cpp_loop!`).
+# `temporaries`, of the exception runtime, names the call arguments that hold
+# an array their call just computed (`_cpp_argument!`): no source name reads
+# one, so the call may take over its storage.
 struct _CppOwnership
     storage::Dict{String,Any}
     changes::Vector{String}
@@ -79,8 +82,9 @@ struct _CppOwnership
     # Marks a call's arguments hold for their callee's recorded source
     # (`_cpp_hold_pending!`).
     pending::Vector{Any}
+    temporaries::Set{String}
 end
-_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[])
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -1690,6 +1694,11 @@ function _cpp_expr(ctx, ex)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             return _cpp_call(ctx, f, Any[value, _cpp_literal(ctx, ex.args[3])])
         end
+        # A shape written in the call, `reshape(x, (2, :))`, is the same
+        # dimensions given apart; no C++ tuple could hold its `:`.
+        if f === reshape && length(ex.args) == 3 && Meta.isexpr(ex.args[3], :tuple)
+            return _cpp_expr(ctx, Expr(:call, ex.args[1:2]..., ex.args[3].args...))
+        end
         generator = findfirst(x -> x isa Expr && x.head === :generator, ex.args)
         if f === sum && generator !== nothing
             initial = nothing
@@ -2648,6 +2657,11 @@ function _cpp_nothing_call(ctx, f, args)
                "its type tests (`isa`, `===`, `!==`, `==`, `isnothing`) are decided while translating")
 end
 
+# Whether the exception runtime's `code` computes an array, which it then
+# returns by value: a function body's closure, or a runtime function other than
+# an element access. A name, a field and a conditional refer to existing storage.
+_cpp_computes_array(code) = startswith(code, "([&]()") ||
+    startswith(code, "rk_cpp::") && !startswith(code, "rk_cpp::at(")
 # A call argument, held in a local of its own. An argument whose storage only
 # it holds passes that storage to a callee that `takes` it.
 # `fields`, where the callee reads only those fields of a record argument
@@ -2658,6 +2672,8 @@ function _cpp_argument!(ctx, value, takes, fields = nothing)
     name = _cpp_name!(ctx, :argument)
     kind = value.T <: AbstractArray ? "auto&& " : "auto "
     _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+    !_cpp_is_portable(ctx) && value.T <: AbstractArray && value.owned === true &&
+        _cpp_computes_array(value.code) && push!(ctx.ownership.temporaries, name)
     _cpp_pass_storage!(ctx, value.code, name, takes, takes ? _cpp_field_indices(value.T, fields) : ())
     fields === nothing && _cpp_end_field_expiry!(ctx, value)
     value = _CppValue(name, value.T, value.owned, value.literal)

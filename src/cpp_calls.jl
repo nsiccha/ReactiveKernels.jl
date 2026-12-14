@@ -145,20 +145,104 @@ function _cpp_vec(ctx, args)
     a isa _CppRowVector && return a.vector
     value = _cpp_value(ctx, a)
     _cpp_is_vector(value) && return value
-    if _cpp_is_portable(ctx) && value.T <: Matrix
-        push!(ctx.features, :matrix)
-        value = _cpp_matrix_operand!(ctx, value)
-        E = eltype(value.T)
-        type = _cpp_array_element(ctx, E)
-        # Dense matrices and vectors have the same column-major storage.
-        # Keep the parent's write permission, but never claim this alias is
-        # fresh storage that a later copy may take over.
-        kind = value.owned ? "array" : "view"
-        code = "rk_cpp::$kind<$type>{$(value.code).data, rk_cpp::length($(value.code))}"
-        return _CppValue(code, Vector{E}, value.owned)
+    value.T <: Matrix || _cpp_error(ctx, "vec of a ", value.T,
+        " is not translated yet; vectors, transposed vectors and dense matrices are")
+    value = _cpp_matrix_operand!(ctx, value)
+    _cpp_reshaped(ctx, vec, value, ["rk_cpp::length($(value.code))"])
+end
+
+# `reshape(x, dims...)` of a vector or matrix to one or two dimensions, given
+# apart or as one tuple (`reshape(x, size(M))`). Any sizes but the array's own
+# length are Julia's `DimensionMismatch` or `ArgumentError`, status 1. One `:`
+# is the length the other dimension leaves; of an empty array it is 0, as from
+# Julia 1.12 on (until 1.11 a `DivideError` when the other dimension is 0 too).
+function _cpp_reshape(ctx, args)
+    length(args) >= 2 || _cpp_error(ctx, "`reshape` takes an array and its dimensions")
+    a, dims = first(args), args[2:end]
+    a isa Union{_CppRowVector,_CppTransposedMatrix} && _cpp_error(ctx,
+        "`reshape` of a transposed array is not translated yet; `permutedims` copies one first")
+    value = _cpp_value(ctx, a)
+    # A range has no storage to share, and Julia writes none through its reshape.
+    value.T <: AbstractUnitRange && (value = _cpp_borrow(_cpp_call(ctx, collect, Any[value])))
+    value.T <: Union{Vector,Matrix} || _cpp_error(ctx, "`reshape` of a ", value.T,
+        " is not translated yet; a vector's, a dense matrix's or a unit range's is")
+    value = _cpp_matrix_operand!(ctx, value)
+    if length(dims) == 1 && only(dims) isa _CppValue && only(dims).T <: Tuple
+        shape = _cpp_matrix_operand!(ctx, only(dims))
+        dims = Any[_CppValue("std::get<$(i-1)>($(shape.code))", fieldtype(shape.T, i)) for i in 1:fieldcount(shape.T)]
     end
-    _cpp_error(ctx, "vec of a ", value.T,
-               " is not translated yet; vectors, transposed vectors and portable dense matrices are")
+    length(dims) in (1, 2) || _cpp_error(ctx, "`reshape` to ", length(dims),
+        " dimensions is not translated yet; one or two are")
+    colons = findall(==(Colon()), dims)
+    length(colons) <= 1 || _cpp_error(ctx, "`reshape` with more than one `:` dimension ",
+        "(Julia raises a `DimensionMismatch`)")
+    extents = map(dims) do d
+        d === Colon() && return ""
+        d isa _CppValue && d.T === Int64 || _cpp_error(ctx, "`reshape` takes `Int64` dimensions or `:`, got ",
+            d isa _CppValue ? d.T : d)
+        name = _cpp_name!(ctx, :reshape_extent)
+        _cpp_line!(ctx, "const int64_t $name = $(d.code);")
+        name
+    end
+    n = "rk_cpp::length($(value.code))"
+    for i in colons
+        known = length(dims) == 1 ? "int64_t(1)" : extents[3-i]
+        _cpp_guard!(ctx, "$n != 0 && ($known == 0 || $n % $known != 0)", 1,
+                    "std::invalid_argument(\"RK array length must be divisible by the other dimension\")")
+        extents[i] = _cpp_name!(ctx, :reshape_extent)
+        _cpp_line!(ctx, "const int64_t $(extents[i]) = $n == 0 ? 0 : $n / $known;")
+    end
+    _cpp_reshaped(ctx, reshape, value, extents)
+end
+
+# The named array `value` with `extents`, whose product the runtime checks.
+# Julia's result shares the array's storage. So does the portable runtime's
+# handle: a write through either name is seen through both, and only an owned
+# array's handle may be written. It is never fresh storage that a later copy
+# may take over. The exception runtime's arrays each hold their own storage.
+# The result takes over a temporary's, which nothing else names, and copies a
+# borrowed array's, which nothing writes; an array that this source may still
+# write would leave one of the two stale, so it refuses as other aliases do.
+function _cpp_reshaped(ctx, f, value, extents)
+    E = eltype(value.T)
+    matrix = length(extents) == 2
+    push!(ctx.features, :matrix)
+    owned, code = value.owned, value.code
+    if !_cpp_is_portable(ctx)
+        data = value.T <: Matrix ? ".data" : ""
+        if code in ctx.ownership.temporaries
+            code = "std::move($code$data)"
+        elseif owned
+            _cpp_error(ctx, "`", f, "` of an array that the source may still write shares its storage in ",
+                "Julia, which the exception runtime cannot; `runtime = :portable` translates it")
+        else
+            code = "rk_cpp::copy($code)$data"
+        end
+    end
+    code = "rk_cpp::$(matrix ? "reshaped_matrix" : "reshaped")<$(_cpp_array_element(ctx, E))>(" *
+        (_cpp_is_portable(ctx) ? "rk_context, " : "") * "$code, $(join(extents, ", ")))"
+    _CppValue(code, matrix ? Matrix{E} : Vector{E}, owned)
+end
+_cpp_borrow(value) = _CppValue(value.code, value.T, _cpp_borrowed(value.T))
+
+# `permutedims(A)`: a fresh matrix with `A[j, i]` at `(i, j)`; of a vector,
+# its one-row matrix.
+function _cpp_permutedims(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "`permutedims` by a permutation is not translated yet; ",
+        "`permutedims(A)` of a matrix or vector is")
+    a = only(args)
+    a isa _CppTransposedMatrix && return _cpp_call(ctx, copy, Any[a.matrix])
+    row = a isa _CppRowVector
+    value = row ? a.vector : _cpp_value(ctx, a)
+    if _cpp_is_vector(value)
+        fresh = _cpp_call(ctx, value.T <: AbstractUnitRange ? collect : copy, Any[value])
+        fresh = _cpp_argument!(ctx, fresh, false)
+        n = "rk_cpp::length($(fresh.code))"
+        return _cpp_reshaped(ctx, permutedims, fresh, row ? [n, "int64_t(1)"] : ["int64_t(1)", n])
+    end
+    value.T <: AbstractMatrix && eltype(value.T) <: Number || _cpp_error(ctx, "`permutedims` of a ", value.T,
+        " is not translated yet; a vector's or a matrix of numbers' is")
+    _cpp_call(ctx, _cpp_linear_transposed_copy, Any[value, _cpp_literal(ctx, zero(eltype(value.T)))])
 end
 
 # Base arithmetic with an array operand, with Julia's semantics: products of a
@@ -630,6 +714,8 @@ function _cpp_library_call(ctx, f, args)
     f === LinearAlgebra.dot && return _cpp_dot(ctx, args)
     f in (transpose, adjoint) && return _cpp_transpose(ctx, f, args)
     f === vec && return _cpp_vec(ctx, args)
+    f === reshape && return _cpp_reshape(ctx, args)
+    f === permutedims && return _cpp_permutedims(ctx, args)
     f in (_readonly_gather, _readonly_gather_runs, _gather_copy) && return _cpp_gather_call(ctx, f, args)
     f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
     f === div && return _cpp_integer_division(ctx, div, args)

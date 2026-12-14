@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.9
+
+- `cpp_source` translates `reshape(x, dims...)` to one or two dimensions, with
+  at most one `:`, and `permutedims(A)` of a matrix or vector, in both
+  runtimes. Both raised `CppEmissionError`. Sizes that do not match return
+  status 1 (`std::invalid_argument` in the exception runtime).
+- `vec(A)` of a matrix also translates in the exception runtime.
+- The portable runtime shares the array's storage with its `reshape`, as Julia
+  does. The exception runtime cannot, so there `reshape` and `vec` of a named
+  array that the kernel computed raise `CppEmissionError`.
+
 ## 0.2.8
 
 - `cpp_source` translates a function the source writes in place: `v -> a * v`,

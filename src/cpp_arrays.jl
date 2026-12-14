@@ -667,6 +667,19 @@ template<class T> matrix<T> filled_matrix(int64_t rows, int64_t cols, T value) {
   return {filled<T>(rows * cols, value), rows, cols};
 }
 template<class T> matrix<T> copy(const matrix<T>& a) { return a; }
+// Whether an array of `n` elements has these extents, decided before their
+// product can overflow.
+inline bool reshape_fits(int64_t n, int64_t rows, int64_t cols) {
+  return rows >= 0 && cols >= 0 && (rows == 0 || cols <= INT64_MAX / rows) && rows * cols == n;
+}
+template<class T> std::vector<T> reshaped(std::vector<T> data, int64_t n) {
+  if (!reshape_fits(length(data), n, 1)) throw std::invalid_argument("RK reshape dimensions");
+  return data;
+}
+template<class T> matrix<T> reshaped_matrix(std::vector<T> data, int64_t rows, int64_t cols) {
+  if (!reshape_fits(length(data), rows, cols)) throw std::invalid_argument("RK reshape dimensions");
+  return {std::move(data), rows, cols};
+}
 }
 #endif
 """
@@ -739,6 +752,22 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const m
   if (ctx.error) return;
   if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return; }
   a.data[(j - 1) * a.rows + i - 1] = value;
+}
+// Whether an array of `n` elements has these extents, decided before their
+// product can overflow.
+inline bool reshape_fits(int64_t n, int64_t rows, int64_t cols) {
+  return rows >= 0 && cols >= 0 && (rows == 0 || cols <= INT64_MAX / rows) && rows * cols == n;
+}
+// The array's own storage as a vector or a matrix, written through either name.
+template<class T, class A> auto reshaped(context& ctx, const A& a, int64_t n) {
+  using handle = typename std::conditional<std::is_same<decltype(a.data), T*>::value, array<T>, view<T>>::type;
+  if (!ctx.error && !reshape_fits(length(ctx, a), n, 1)) ctx.error = 1;
+  return ctx.error ? handle{nullptr, 0} : handle{a.data, n};
+}
+template<class T, class A> auto reshaped_matrix(context& ctx, const A& a, int64_t rows, int64_t cols) {
+  using handle = typename std::conditional<std::is_same<decltype(a.data), T*>::value, matrix<T>, matrix_view<T>>::type;
+  if (!ctx.error && !reshape_fits(length(ctx, a), rows, cols)) ctx.error = 1;
+  return ctx.error ? handle{nullptr, 0, 0} : handle{a.data, rows, cols};
 }
 // `m * x` as LinearAlgebra's generic matrix-vector product: entry i is
 // ((zero + m[i,1] x[1]) + m[i,2] x[2]) + ..., the columns in order. One shape

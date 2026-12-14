@@ -1,8 +1,9 @@
 # C++ broadcasts and slice writes
 
 This guide continues [C++ arrays](cpp-arrays.md): the dotted calls that
-`cpp_source` fuses over vectors and matrices, and the writes of a value or a
-broadcast into a slice of an owned array, each with Julia's semantics.
+`cpp_source` fuses over vectors and matrices, reshaped arrays and transposed
+copies, and the writes of a value or a broadcast into a slice of an owned
+array, each with Julia's semantics.
 
 ## Broadcasting
 
@@ -18,7 +19,34 @@ the singleton expansion of its transposed shape: `A .* v'` scales column `j`
 of `A` by `v[j]`, `exp.(-2 .* (transpose(c) .+ lv))` is the
 `length(lv) × length(c)` matrix, and `A .+ transpose(B)` needs `B` of
 `size(A)` transposed (or an axis of extent one). A mismatch is Julia's
-`DimensionMismatch` (status 1). `reshape(v, 1, n)` raises `CppEmissionError`.
+`DimensionMismatch` (status 1). From 0.2.9 `reshape(v, 1, n)` and
+`permutedims(v)` are one-row operands too
+([below](#Reshaping-and-transposed-copies)).
+
+## Reshaping and transposed copies
+
+`reshape(x, m, n)`, `reshape(x, n)`, `reshape(x, size(M))` and one `:`
+(`reshape(x, m, :)`) translate for a vector, a dense matrix or a unit range
+(0.2.9 and later), and `vec(A)` for a dense matrix. Extents are runtime
+`Int64` inputs and may be 0. Negative extents, and extents whose product is
+not `length(x)`, return status 1. A `:` beside an extent of 0 is 0 for an
+empty array, as in Julia 1.12; Julia through 1.11 throws a `DivideError`.
+
+Julia's `reshape` and `vec` share the storage of their argument:
+
+- The portable runtime shares it too. Writes to an owned array through either
+  shape affect the other, and an input's reshape is read-only. `copy(vec(A))`
+  has independent storage.
+- The exception runtime cannot share storage. It translates `reshape` and
+  `vec` of inputs and of temporaries such as `x .* 2`. For a named array that
+  the kernel itself computed it raises `CppEmissionError`.
+
+`permutedims(A)` of a matrix of numbers, and `permutedims(v)` of a vector (one
+row), are fresh copies in both runtimes. The kernel may write them.
+
+These raise `CppEmissionError`: three or more dimensions, `permutedims` with a
+permutation, and `reshape` of `transpose(A)` (use
+`reshape(permutedims(A), ...)`).
 
 ## Slice writes
 
