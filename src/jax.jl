@@ -714,6 +714,10 @@ mutable struct _JaxScope
     # Cell inputs that a guarded scalar expression may read before its branch.
     scalar_parameters::Union{Nothing,Set{Symbol}}
     conditional_arm::Bool
+    # The guarded scalar calls this cell computes before its branches: each
+    # call, the guards of the cells it is computed for, and the local holding
+    # it (`_jax_guarded_scalar`).
+    shared_scalars::Vector{@NamedTuple{call::String, guards::Vector{String}, name::String}}
     # The argument and broadcast checks this scope has emitted, with the position
     # and text of their lines (`_jax_check_once!`).
     checked::Dict{String,Tuple{Int,Vector{String}}}
@@ -731,6 +735,7 @@ _JaxScope(parent::Union{Nothing,_JaxScope} = nothing; same_step::Bool = false) =
               same_step ? parent.scan_reads : Dict{String,_JaxPlateCell}(),
               "", Tuple{String,String}[],
               same_step ? parent.scan_rows : nothing, nothing, nothing, nothing, nothing, false,
+              @NamedTuple{call::String, guards::Vector{String}, name::String}[],
               Dict{String,Tuple{Int,Vector{String}}}())
 # The `flat_positions` entry of the lengths of cells that each fill their stored
 # rows: a plate's cells returning vectors whose length the cell's own expression
