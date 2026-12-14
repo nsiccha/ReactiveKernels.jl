@@ -205,6 +205,17 @@ end
         @test actual ≈ expected rtol = 1e-12
         @test actual_sigma ≈ expected_sigma rtol = 1e-12
     end
+    # Binding decides such a design before copying the response or a column:
+    # nothing it allocates grows with the rows.
+    rows = 100_000
+    x = collect(range(-1.0, 1.0; length = rows))
+    y = sin.(1:rows)
+    S = ((), 0, ((1.0, 1, 1),), ())
+    for X in (LowRankOperator(x, [0.5, 0.9], [0.1, -0.3]),
+              LowRankOperator([0.2, -0.5], x, cos.(1:rows))')
+        @test !RK._ls_bind(Val(S), y, (X,)).usable
+        @test @allocated(RK._ls_bind(Val(S), y, (X,))) < 8 * rows
+    end
 end
 
 # Views, adjoints and transposes of an array are read as the array is.

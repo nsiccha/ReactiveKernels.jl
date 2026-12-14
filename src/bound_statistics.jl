@@ -808,12 +808,15 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     for ((c, _, m), column) in zip(terms, columns)
         push!(body, :($column = $(_ls_column_expr(c))), :($column === nothing && return $unusable))
         if m != 0
-            push!(body, :(_ls_design_matrix(data[$m], n) || return $unusable),
-                  _ls_has_live_product(c) ?
+            push!(body, _ls_has_live_product(c) ?
                       :($column = _ls_bound_product.($column, data[$m])) :
                       :($column = $column .* data[$m]))
         end
     end
+    # Every design is decided before the response or a column is copied, so a
+    # design the binding does not read costs nothing that grows with the rows.
+    designs = [:(_ls_design_matrix(data[$m], n) || return $unusable)
+               for m in unique(m for (_, _, m) in terms if m != 0)]
     result = if _ls_mixed(S)
         gathered = length(grouped) == 1 ? columns[only(grouped)] :
             Expr(:tuple, (columns[j] for j in grouped)...)
@@ -835,6 +838,7 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
         n = response isa AbstractVector ? length(response) : 0
         response isa AbstractVector{<:Real} && firstindex(response) == 1 ||
             return $unusable
+        $(designs...)
         b = Vector{Float64}(response)
         $(body...)
         $result

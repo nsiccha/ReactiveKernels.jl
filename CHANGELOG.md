@@ -29,9 +29,10 @@ are recorded in the git history only.
   design's entries are stored in an array: a `Matrix`, or a view, adjoint or
   transpose of one. Any other design, such as a `SparseMatrixCSC` or a lazy
   operator that computes its own product, keeps the authored product, and
-  binding reads none of its entries. Binding used to copy every design entry
-  by entry, so an operator whose entries cannot be read failed to prepare, and
-  one that computes them was densified (snag `bound-statistics-2b55a7be`).
+  binding decides that before it reads an entry or copies anything of the
+  rows' size. Binding used to copy every design entry by entry, so an
+  operator whose entries cannot be read failed to prepare, and one that
+  computes them was densified (snag `bound-statistics-2b55a7be`).
 
 ## 0.2.23
 
