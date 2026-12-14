@@ -19,7 +19,7 @@ function _defer_final_broadcast(ex)
 end
 
 function _into_program(k::PreparedKernel)
-    original = code_expr(k)
+    original = k.ast
     Meta.isexpr(original, :function, 2) || return k
     signature, body = original.args
     Meta.isexpr(body, :block) && length(body.args) >= 2 || return k
@@ -153,7 +153,7 @@ _into_direct_result(::Type{_IntoBroadcast{B}}) where {B} = _into_direct_operand_
 
 function _into_scratch(k, direct, types, cache_apply)
     all(T -> isconcretetype(T) && T <: _IntoNumeric, types) || return nothing
-    ast = code_expr(k)
+    ast = k.ast
     Meta.isexpr(ast, :function, 2) || return nothing
     signature, body = ast.args
     Meta.isexpr(signature, :tuple) && length(signature.args) == 2 + length(types) &&

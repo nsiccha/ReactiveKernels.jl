@@ -312,7 +312,7 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
     kernel.f isa _ArrayFunction && (ast = _batched_decide_shared_branch(ast, active))
     _has_plate_programs(ast) && (ast = _inline_plate_programs(ast))
     ast === kernel.ast && return kernel
-    native = compile(ast)
+    native = _compile_as_written(ast)
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
     _executed_prepared_kernel(f, kernel.constants, kernel.callables, kernel.inputs,
         kernel.outputs, kernel.plan, ast, kernel.lowered_recipes,
@@ -1094,7 +1094,7 @@ function _ad_na_owned_kernel(
                              Set{Symbol}(ports[i] for i in inactive), cell)
         signature = Expr(:tuple, ast.args[1].args..., cell.mode)
         ast = Expr(:function, signature, Expr(:block, stmts...))
-        f = _ColumnCell(compile(_nonallocating_body(ast)))
+        f = _ColumnCell(_compile_as_written(_nonallocating_body(ast)))
     end
     NonAllocatingKernel{S}(f, getfield(kernel, :constants),
         getfield(kernel, :callables), caches, getfield(kernel, :cache_apply),
@@ -1328,7 +1328,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         ad_caches = (ad_caches..., slots...)
         ops = _pr_probe_callables(ops, sites)
     end
-    f = compile(rewritten)
+    f = _compile_as_written(rewritten)
     program = programs === nothing ? nothing :
         _ad_na_program_store!(programs,
             (active_selector, _ad_na_seed_signature(caches)),

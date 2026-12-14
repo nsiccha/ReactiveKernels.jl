@@ -2452,6 +2452,33 @@ end
 @inline _plate_simd_cells(axes::Tuple{Any}) = only(axes)
 @inline _plate_simd_cells(axes::Tuple) = CartesianIndices(axes)
 
+# The leftover cells of a vector-softplus plate (vector_tails.jl). `width` is
+# the cells one vector step holds (`_vector_doubles`). A primal call runs the
+# loop over whole steps and the leftover cells as one more step of `width`
+# cells, when at least `_LAST_STEP_MIN` are left over. A differentiated call,
+# and a plate of several axes, runs every cell in the loop.
+const _LAST_STEP_MIN = 2
+@inline _plate_whole_steps_end(r::AbstractUnitRange{Int}, width::Int) =
+    first(r) + width * fld(length(r), width)
+@inline _plate_last_step(r::AbstractUnitRange{Int}, width::Int) =
+    !EnzymeCore.within_autodiff() && length(r) % width >= _LAST_STEP_MIN
+@inline _plate_last_step(r, width::Int) = false
+@inline _plate_whole_steps(r::AbstractUnitRange{Int}, width::Int) = _plate_last_step(r, width) ?
+    UnitRange{Int}(first(r), _plate_whole_steps_end(r, width) - 1) : UnitRange{Int}(r)
+@inline _plate_whole_steps(r, width::Int) = r
+# The cell lane `lane` (from 0) of the last step reads: past the last cell, the
+# last cell again, whose value `_plate_step_value` then drops.
+@inline _plate_step_cell(lane::Int, r::AbstractUnitRange{Int}, width::Int) =
+    min(_plate_whole_steps_end(r, width) + lane, last(r))
+@inline _plate_step_cell(lane::Int, r, width::Int) = first(r)
+# `-0.0` is the additive identity of every float, `-0.0` itself included. The
+# value has the cell's type: `-false` would be an `Int`.
+@inline _plate_step_nothing(cell) = -zero(cell)
+@inline _plate_step_nothing(::Bool) = false
+@inline _plate_step_value(cell, lane::Int, r::AbstractUnitRange{Int}, width::Int) =
+    ifelse(_plate_whole_steps_end(r, width) + lane <= last(r), cell, _plate_step_nothing(cell))
+@inline _plate_step_value(cell, lane::Int, r, width::Int) = cell
+
 # The cell positions whose gather index `first_index + position - 1` lies in
 # `source`'s range, as `lo:hi` within `1:n` (empty when none do).
 @inline function _plate_gather_window(source::AbstractVector, first_index::Int,

@@ -3923,8 +3923,8 @@ function _pr_compile_sum_rule(ast, active_params, values, bound::Vector{Symbol} 
     params = ast.args[1].args
     S = Tuple(findfirst(==(p), params) for p in scalar)
     B = Tuple(findfirst(==(p), params) for p in batched)
-    primal = _PlateCall(compile(ast))
-    rev = _PlateCall(compile(rexpr))
+    primal = _PlateCall(_compile_as_written(ast))
+    rev = _PlateCall(_compile_as_written(rexpr))
     checked = _pr_contains_source_guard(rexpr)
     rule = _PlateSumRule{S,B,typeof(primal),typeof(rev),joint,projections,checked}(primal, rev)
     rule, rexpr, projections
@@ -4105,7 +4105,7 @@ Base.@nospecializeinfer function _ad_inline_plate_programs(
     _plate_reverse_enabled() && _pr_marks() !== nothing && _has_plate_programs(kernel.ast) ||
         return _ad_inline_plate_programs(kernel; active = I)
     ast, _ = _pr_inline_plate_programs(kernel.ast, kernel, _pr_active_ports(kernel, I))
-    native = compile(ast)
+    native = _compile_as_written(ast)
     f = kernel.f isa _ArrayFunction ? _ArrayFunction(native) : native
     ops = _pr_probe_callables(kernel.callables, _pr_marks())
     _executed_prepared_kernel(f, kernel.constants, ops, kernel.inputs,

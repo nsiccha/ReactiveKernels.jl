@@ -210,7 +210,7 @@ end
 # cells only its broadcast protocol knows keeps the static refusal.
 function _ls_scale_law(parent::Plan, r::Recipe, y, m, s)
     inner = r.op.kernel
-    ast = code_expr(inner)
+    ast = inner.ast
     length(r.inputs) == 3 && isempty(r.op.axis_checks) || return nothing
     any(q -> q.effectful, inner.plan.recipes) && return nothing
     names = [_pr_param_name(a) for a in ast.args[1].args[3:end]]

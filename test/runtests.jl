@@ -73,6 +73,7 @@ const _MATRIX_CORE_TESTS = (
     "test_manual_derivative_rule_example.jl",
     "test_derivative_rules.jl",
     "test_shared_softplus.jl",
+    "test_vector_tails.jl",
     "test_shared_expm1.jl",
     "test_vector_log.jl",
     "test_native_softmax.jl",
