@@ -155,7 +155,8 @@ capacities. A C++ wrapper must catch them before Julia `ccall` or R `.Call`;
 C linkage cannot. Inactive checks remain inactive.
 
 `CppEmissionError` identifies unsupported source and its recipe. Both runtimes
-reject noncontiguous inputs, runtime callables, dynamic tuple indices,
+reject noncontiguous inputs, callables as inputs
+([a function the source writes](cpp-functions.md) is translated), dynamic tuple indices,
 named-column history, constructing stepped ranges and writes to borrowed inputs.
 The exception runtime additionally rejects matrix/tuple inputs and outputs,
 multiple WANTs, owned aliases, locals holding both owned and borrowed arrays,

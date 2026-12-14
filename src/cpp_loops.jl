@@ -191,7 +191,7 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     # read its elements in order, and the output is a fresh vector.
     args = Any[!(j in A) && a isa _CppValue && a.T <: Tuple ? _cpp_plate_tuple(ctx, a) : a
                for (j, a) in enumerate(args)]
-    iterated = Int[j for j in eachindex(args) if !(j in A) && args[j].T <: AbstractVector]
+    iterated = Int[j for j in eachindex(args) if !(j in A) && args[j] isa _CppValue && args[j].T <: AbstractVector]
     isempty(iterated) && return _cpp_plan_call(ctx, op.kernel.plan, args)
     child = _cpp_subcontext(ctx)
     n, i, out = (_cpp_name!(ctx, s) for s in (:plate_length, :plate_index, :plate_output))

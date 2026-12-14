@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.8
+
+- `cpp_source` translates a function the source writes in place: `v -> a * v`,
+  a call's `do` block or `function (v) … end`, passed to another kernel, an
+  `@traceable` helper or a Base reduction, or kept in a local. These raised
+  "source construct `->` is not translated yet" (snag
+  `cpp-source-lambd-226c7464`). The values its body reads from around it stay
+  runtime values, and gradient entries differentiate through them. A kernel
+  also takes a function by name, as in `apply_each(abs, x)`.
+- `cpp_source` translates `condition && return x`, and the same with `||`,
+  `break`, `continue` or an assignment, wherever it is a statement. Outside an
+  `@traceable` body this raised "non-Boolean control operand".
+
 ## 0.2.7
 
 - `jax_source`: inside a plate cell, a matrix whose row and column counts

@@ -385,8 +385,14 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && v.T <: AbstractArray)
     mark = length(ctx.ownership.changes)
     levels = length(_cpp_branch_locals(ctx))
-    value = _cpp_body!(child, body; result = true, completed)
+    value = _cpp_body!(child, body; result = true, completed, functions = !lazy)
     _cpp_settle_owned!(ctx, mark)
+    if _cpp_is_function(value)
+        # A function has no C++ value (`_CppClosure`): the body's statements
+        # run here, where the locals it captures stay in scope.
+        append!(ctx.lines, child.lines)
+        return value
+    end
     escaping = Any[child.returns...; value]
     if !_cpp_is_portable(ctx)
         alias = "returning an existing owned-array alias from a source helper is not translated yet"
@@ -443,6 +449,8 @@ end
 # and ownership, and whether the call passes storage only it holds to a
 # parameter the body reads last (`_cpp_pass_storage!`); a compile-time
 # argument is part of it by value, and so is a `nothing` (`_cpp_is_nothing`).
+# A function the source writes is part of it by its source, and what it
+# captures becomes further parameters (`_cpp_lift`).
 # A call with an argument the portable runtime has no parameter for keeps its
 # inline lambda (`_cpp_parameter_type`).
 function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
@@ -451,10 +459,11 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     reads = _cpp_last_reads(native, arguments, _cpp_callee_fields(ctx, mod, captures))
     signature = Any[]
     parameters = _CppValue[]
+    captured = Pair{Symbol,_CppValue}[]
     for name in arguments
         operand = locals[name]
         if !(operand isa _CppValue) || _cpp_is_nothing(operand)
-            push!(signature, (name, :constant, _cpp_is_nothing(operand) ? nothing : operand))
+            push!(signature, (name, :constant, _cpp_is_nothing(operand) ? nothing : _cpp_lift(operand, captured)))
             continue
         end
         _cpp_parameter_type(ctx, operand) === nothing && return nothing
@@ -463,6 +472,9 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         push!(signature, (name, operand.T, operand.owned, last, fields))
         push!(parameters, operand)
     end
+    all(c -> _cpp_parameter_type(ctx, last(c)) !== nothing, captured) || return nothing
+    append!(signature, ((:captured, v.T, v.owned) for (_, v) in captured))
+    append!(parameters, last.(captured))
     # The function takes the fields it reads one by one; a whole read takes all.
     for (name, entry) in zip(arguments, signature)
         entry[2] === :constant && continue
@@ -471,28 +483,33 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     key = (:function, _cpp_body_id!(ctx, body), mod, _CppEqual(captures), _CppEqual(Tuple(signature)))
     called = get(ctx.helpers.cache, key, nothing)
     if called === nothing
-        called = _cpp_function!(ctx, native, reads, mod, captures, arguments, locals, signature)
+        called = _cpp_function!(ctx, native, reads, mod, captures, arguments, locals, signature, captured)
         ctx.helpers.cache[key] = called
     end
+    # A body whose value is a function is translated in its caller.
+    called === :function && return nothing
     _cpp_called(ctx, called, parameters)
 end
-function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature)
+function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature, captured)
     sub = _cpp_helper_context(ctx; mod, captures)
     params = String["rk_cpp::context& rk_context"]
     for (argument, entry) in zip(arguments, signature)
         operand = locals[argument]
-        if !(operand isa _CppValue) || _cpp_is_nothing(operand)
-            sub.locals[argument] = operand
-            continue
-        end
+        entry[2] === :constant && continue
         binding = _cpp_name!(sub, argument)
         push!(params, _cpp_parameter_type(ctx, operand) * " " * binding)
         sub.locals[argument] = _CppValue(binding, operand.T, operand.owned)
         entry[4] && push!(sub.ownership.expiring, binding)
         foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[5])
     end
+    bound = _cpp_captured_parameters!(sub, params, captured)
+    for (argument, entry) in zip(arguments, signature)
+        entry[2] === :constant || continue
+        sub.locals[argument] = _cpp_is_nothing(locals[argument]) ? locals[argument] : _cpp_unlift(entry[3], bound)
+    end
     sub.locals[_CPP_LAST_READS_KEY] = reads
-    value = _cpp_body!(sub, body; result = true)
+    value = _cpp_body!(sub, body; result = true, functions = true)
+    _cpp_is_function(value) && return :function
     types = Any[v.T for v in sub.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
@@ -519,28 +536,41 @@ function _cpp_plan_function_call(ctx, p, args)
     reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
     keys = _cpp_plan_field_keys(ctx, p)
     signature = Any[]
+    captured = Pair{Symbol,_CppValue}[]
     for (v, a) in zip(p.have, args)
+        if _cpp_is_function(a)
+            push!(signature, (:constant, _cpp_lift(a, captured)))
+            continue
+        end
         a isa _CppValue && _cpp_parameter_type(ctx, a) !== nothing || return nothing
         id = canon_id(p.graph, v.id)
         once = get(reads, id, 0) == 1
         fields = _cpp_held_fields(ctx, a, _cpp_field_indices(a.T, get(keys, id, nothing)))
         push!(signature, (a.T, a.owned, once && _cpp_holds_alone(ctx, a), fields))
     end
+    all(c -> _cpp_parameter_type(ctx, last(c)) !== nothing, captured) || return nothing
+    append!(signature, ((:captured, v.T, v.owned) for (_, v) in captured))
     for (v, a, entry) in zip(p.have, args, signature)
+        a isa _CppValue || continue
         _cpp_take_fields!(ctx, a, get(keys, canon_id(p.graph, v.id), nothing) === nothing ? nothing : entry[4])
     end
-    key = (:plan, _CppSame(p), Tuple(signature))
+    key = (:plan, _CppSame(p), _CppEqual(Tuple(signature)))
     called = get(ctx.helpers.cache, key, nothing)
     if called === nothing
         sub = _cpp_helper_context(ctx)
         params = String["rk_cpp::context& rk_context"]
         values = Dict{ValueId,Any}()
         for (v, a, entry) in zip(p.have, args, signature)
+            a isa _CppValue || continue
             binding = _cpp_name!(sub, v.name)
             push!(params, _cpp_parameter_type(ctx, a) * " " * binding)
             entry[3] && push!(sub.ownership.expiring, binding)
             foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[4])
             values[canon_id(p.graph, v.id)] = _CppValue(binding, a.T, a.owned)
+        end
+        bound = _cpp_captured_parameters!(sub, params, captured)
+        for (v, a, entry) in zip(p.have, args, signature)
+            a isa _CppValue || (values[canon_id(p.graph, v.id)] = _cpp_unlift(entry[2], bound))
         end
         outs = _cpp_plan_body!(sub, p, values)
         called = if any(_cpp_is_bottom, outs)
@@ -552,7 +582,7 @@ function _cpp_plan_function_call(ctx, p, args)
         end
         ctx.helpers.cache[key] = called
     end
-    _cpp_called(ctx, called, _CppValue[args...])
+    _cpp_called(ctx, called, _CppValue[(a for a in args if a isa _CppValue)..., last.(captured)...])
 end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
@@ -977,6 +1007,7 @@ function _cpp_assign!(ctx, lhs, value)
         ctx.locals[lhs] = value
         return value
     end
+    lhs isa Symbol && value isa _CppClosure && return _cpp_bind_closure!(ctx, lhs, value)
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -1446,7 +1477,8 @@ function _cpp_loop_node!(root, parent, signature)
     node
 end
 # `completed(ctx)` runs where the body completes, before it returns its value.
-function _cpp_body!(ctx, body; result = false, completed = nothing)
+# With `functions`, a body whose value is a function on its one path returns it.
+function _cpp_body!(ctx, body; result = false, completed = nothing, functions = false)
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
         Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
@@ -1460,19 +1492,46 @@ function _cpp_body!(ctx, body; result = false, completed = nothing)
     end
     last = statements[end]
     if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
-        value = _cpp_value(ctx, _cpp_expr(ctx, last))
+        value = _cpp_expr(ctx, last)
+        if functions && _cpp_is_function(value) && isempty(ctx.returns)
+            completed === nothing || completed(ctx)
+            return value
+        end
+        value = _cpp_value(ctx, value)
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         completed === nothing || completed(ctx)
         value.T !== Nothing && _cpp_line!(ctx, "return " * value.code * ";")
         return value
     end
-    value = _cpp_statement!(ctx, last)
+    value = if result && Meta.isexpr(last, :return, 1)
+        returned = _cpp_expr(ctx, only(last.args))
+        functions && _cpp_is_function(returned) && isempty(ctx.returns) && return returned
+        _cpp_return!(ctx, returned)
+    else
+        _cpp_statement!(ctx, last)
+    end
     _cpp_is_bottom(value) && return value
     completed === nothing || completed(ctx)
     _CppValue("", Nothing)
 end
+function _cpp_return!(ctx, value)
+    value = _cpp_value(ctx, value)
+    push!(ctx.returns, value)
+    _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+    _cpp_line!(ctx, "return " * value.code * ";")
+    nothing
+end
+# Whether `ex` is a statement that only runs: it leaves the body or loop, or
+# assigns. `a && ex` then is `if a; ex; end`, not a Boolean.
+_cpp_only_runs(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :(+=), :(-=), :(*=), :(/=)) ||
+    ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]))
 function _cpp_statement!(ctx, ex)
     ex isa LineNumberNode && return
+    if ex isa Expr && ex.head in (:&&, :||) && _cpp_only_runs(ex)
+        condition, statement = ex.args
+        return _cpp_statement!(ctx, ex.head === :&& ? Expr(:if, condition, statement) :
+                                    Expr(:if, condition, nothing, statement))
+    end
     if ex isa Expr
         if ex.head === :(=)
             return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, ex.args[2]))
@@ -1494,11 +1553,7 @@ function _cpp_statement!(ctx, ex)
             end
             return
         elseif ex.head === :return
-            value = _cpp_value(ctx, _cpp_expr(ctx, only(ex.args)))
-            push!(ctx.returns, value)
-            _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-            _cpp_line!(ctx, "return " * value.code * ";")
-            return
+            return _cpp_return!(ctx, _cpp_expr(ctx, only(ex.args)))
         elseif ex.head in (:if, :elseif)
             condition = _cpp_expr(ctx, _cpp_condition_source(ex.args[1]))
             taken = _cpp_static_condition(condition)
@@ -1756,8 +1811,12 @@ function _cpp_expr(ctx, ex)
             end
             _cpp_shadow_locals!(child, ex.args[2]; keep = bound)
             mark = length(ctx.ownership.changes)
-            value = _cpp_body!(child, ex.args[2]; result = true)
+            value = _cpp_body!(child, ex.args[2]; result = true, functions = true)
             _cpp_settle_owned!(ctx, mark)
+            if _cpp_is_function(value)
+                append!(ctx.lines, child.lines)
+                return value
+            end
             value = _CppValue(_cpp_wrap(ctx, child.lines, value.T; owned = value.owned), value.T, value.owned)
             return value.T === Nothing ? _cpp_effects!(ctx, value) : value
         end
@@ -1917,6 +1976,11 @@ function _cpp_expr(ctx, ex)
     elseif ex.head === :macrocall
         name = ex.args[1]
         name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
+    elseif _cpp_function_literal(ex) !== nothing
+        return _cpp_closure(ctx, ex)
+    elseif Meta.isexpr(ex, :do, 2)
+        # `g(x) do v … end` is `g(v -> …, x)`.
+        return _cpp_expr(ctx, _jax_desugar_do(ex.args...))
     elseif ex.head === :curly
         return _cpp_curly(ctx, ex)
     elseif ex.head === :string
@@ -3123,12 +3187,13 @@ function _cpp_prepared_call(ctx, kernel::PreparedKernel, args)
 end
 
 function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
-    value = _cpp_value(ctx, only(args))
+    value = only(args)
+    S = _cpp_is_function(value) ? Core.Typeof(value) : _cpp_value(ctx, value).T
     # The numerical ABI and each emitted operation retain their concrete
     # Julia type. A successful declared-argument check is therefore proved
     # here, without converting its value or inspecting runtime data.
-    value.T <: T || _cpp_error(ctx, "authored argument `", Name, "` requires ", T,
-        ", but its C++ operand represents ", value.T,
+    S <: T || _cpp_error(ctx, "authored argument `", Name, "` requires ", T,
+        ", but its C++ operand represents ", S,
         "; a failing authored argument check is not translated yet")
     nothing
 end
@@ -3204,6 +3269,14 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
                 nothing
             stable === nothing ? _cpp_call(ctx, op, args) : stable
         end
+        if _cpp_is_function(value) && length(recipe.outputs) == 1
+            # A function is known while translating, so no C++ local holds it:
+            # the recipes that call it translate it there.
+            values[canon_id(plan.graph, only(recipe.outputs).id)] = value
+            pop!(ctx.stack)
+            check_ready!()
+            continue
+        end
         value = _cpp_value(ctx, value)
         if _cpp_is_bottom(value)
             value = _cpp_bottom!(ctx, value)
@@ -3224,7 +3297,8 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         check_ready!()
     end
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
-    _cpp_mark_unread_recipes!(ctx, declared, Any[values[canon_id(plan.graph, v.id)] for v in plan.want])
+    _cpp_mark_unread_recipes!(ctx, declared,
+                              Any[_cpp_value(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want])
 end
 # A plan body's recipe locals that neither a later line nor a WANT reads.
 function _cpp_mark_unread_recipes!(ctx, declared, outs)
@@ -3335,7 +3409,7 @@ function _cpp_plan_call(ctx, plan, args)
         called === nothing || return called
     end
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
-    values = Dict(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
+    values = Dict{ValueId,Any}(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
     outs = _cpp_plan_body!(child, plan, values)
     any(_cpp_is_bottom, outs) && return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     if !_cpp_is_portable(ctx)
@@ -3667,6 +3741,7 @@ function cpp_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
     cpp_source(p; types, name, runtime, gradient)
 end
 
+include("cpp_closures.jl")
 include("cpp_loops.jl")
 include("cpp_portable.jl")
 include("cpp_bounds.jl")
