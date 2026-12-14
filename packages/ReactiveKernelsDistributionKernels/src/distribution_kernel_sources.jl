@@ -1409,13 +1409,14 @@ import LogExpFunctions
                 loggamma(n - observed + 1.0) : 0.0
         # Read the supplied logit directly so HAVE planning preserves tails.
         # The coefficient is zero at a zero or full count and with no trials.
+        # The softplus is read at -|logit|, so it is finite and a row without
+        # trials needs no guard: `0 * softplus` is zero at any logit but NaN.
         lp::Float64 =
             (observed >= 0) & (observed <= n) ?
                 (positive = logit > 0;
                  weight = ifelse(positive, float(observed - n), float(observed));
                  coefficient + ifelse(weight == 0, 0.0, weight * logit) -
-                 ifelse(n == 0, 0.0,
-                        float(n) * rk_log1pexp(ifelse(positive, -logit, logit)))) :
+                 float(n) * rk_log1pexp(ifelse(positive, -logit, logit))) :
                 -Inf
         @recipe lp::Float64 =
             (observed >= 0) & (observed <= n) ?

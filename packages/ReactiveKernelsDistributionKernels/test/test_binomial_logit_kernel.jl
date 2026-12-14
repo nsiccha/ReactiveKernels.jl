@@ -35,8 +35,7 @@ _agree(a, b; rtol) = isequal(a, b) || isapprox(a, b; rtol)
     # Outside the support, and at a NaN logit.
     @test kernel(4, 3, 0.2) == -Inf
     @test kernel(-1, 3, 0.2) == -Inf
-    @test all(isnan, (kernel(0, 3, NaN), kernel(1, 3, NaN), kernel(3, 3, NaN)))
-    @test kernel(0, 0, NaN) == 0.0
+    @test all(isnan, (kernel(0, 3, NaN), kernel(1, 3, NaN), kernel(3, 3, NaN), kernel(0, 0, NaN)))
 
     # The score is `observed - n * p` on both sides of zero, where the kernel
     # selects its weight, and in both tails.
@@ -46,6 +45,12 @@ _agree(a, b; rtol) = isequal(a, b) || isapprox(a, b; rtol)
             logit in (-80.0, -3.0, -1e-9, -0.0, 0.0, 1e-9, 0.7, 36.0, 80.0)
         score = observed - n / (1 + exp(-logit))
         @test only(ad_gradient(kernel_ad, observed, n, logit)) ≈ score atol = 1e-12 rtol = 1e-12
+    end
+    # Without trials the law is constant in its logit, also in the limits.
+    for logit in (-Inf, -800.0, -1.0, 0.0, 0.3, 800.0, Inf)
+        value, score = ad_value_and_gradient(kernel_ad, 0, 0, logit)
+        @test value == 0.0
+        @test only(score) == 0.0
     end
 end
 end
