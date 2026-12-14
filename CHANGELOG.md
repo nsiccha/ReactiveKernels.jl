@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.23
+
+- `cumsum(v; dims = 1)` and `cumprod(v; dims = 1)` of a vector refill one
+  vector in a `prepare_nonallocating` program, as `cumsum(v)` and `cumprod(v)`
+  already did. Spelled with the keyword they allocated their result on every
+  call, and twice that per gradient (snag `nonalloc-1d-cums-e804f1ed`): 2,560 B
+  and 5,120 B for a `cumprod` of 300 entries, now 0 B for both. Values are
+  unchanged. A gradient through a floating-point `cumsum`, in either spelling,
+  still allocates 32 B for each node of Base's pairwise recursion: one node up
+  to 128 entries, 7 nodes at 300. Enzyme keeps a value there that its reverse
+  pass never reads; `benchmark/enzyme_recursive_prefix_tape.jl` shows it
+  without ReactiveKernels.
+
 ## 0.2.22
 
 - `cpp_source` translates LogExpFunctions' `logsumexp`, as `jax_source` does:
