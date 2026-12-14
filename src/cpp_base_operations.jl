@@ -476,11 +476,12 @@ function _cpp_init_reduction(ctx, f, args, kw)
     _cpp_call(ctx, f === maximum ? _cpp_maximum_init : _cpp_minimum_init, Any[g, x, init])
 end
 
-# `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix, for a dimension `d`
-# written as an integer: the translation, or `nothing` for any other keyword
-# call.
+# `sum(A; dims = d)`, `prod(A; dims = d)` and LogExpFunctions'
+# `logsumexp(A; dims = d)` of a matrix, for a dimension `d` written as an
+# integer: the translation, or `nothing` for any other keyword call.
 function _cpp_dims_reduction(ctx, f, args, kw)
-    f in (sum, prod) && length(args) == 1 && length(kw) == 1 && first(only(kw)) === :dims || return nothing
+    f in (sum, prod, LogExpFunctions.logsumexp) && length(args) == 1 && length(kw) == 1 &&
+        first(only(kw)) === :dims || return nothing
     A = only(args)
     # Any other operand keeps the keyword call's own translation or refusal.
     A isa _CppValue && A.T <: AbstractMatrix && !_cpp_is_wrapper(A.T) && eltype(A.T) in _CPP_SCALAR_TYPES ||
@@ -489,6 +490,9 @@ function _cpp_dims_reduction(ctx, f, args, kw)
     d isa _CppValue && d.literal isa Integer && d.literal in (1, 2) || _cpp_error(ctx, "`", f,
         "(A; dims)` is translated for `dims` written as 1 or 2")
     E = eltype(A.T)
+    f === LogExpFunctions.logsumexp && return _cpp_call(ctx,
+        d.literal == 1 ? _cpp_logsumexp_columns : _cpp_logsumexp_rows,
+        Any[A, _cpp_literal(ctx, float(E)(-Inf))])
     R = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, E, E)
     R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "(A; dims)` of a ", A.T, " is not translated yet")
     helper = f === sum ? (d.literal == 1 ? _cpp_sum_columns : _cpp_sum_rows) :
