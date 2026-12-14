@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.27
+
+- Loading packages that add `Base` methods no longer discards
+  ReactiveKernels' compiled construction and gradient-preparation code.
+  SparseArrays, DataStructures, CategoricalArrays, FillArrays and
+  BayesianRegressionModels define methods (`Base._any`/`_all`, `zip`,
+  `iterate`, `similar`, `broadcasted`, `nameof`, `parentmodule`) that
+  matched calls RK made on values inference could not type, so Julia
+  recompiled those callers on first use. With StaticArrays,
+  CategoricalArrays, DataStructures and FillArrays loaded, a two-parameter
+  `@rkppl` model's first build and native Enzyme gradient now take 81.6 s
+  of thread CPU instead of 134.9 s (Julia 1.10.12, registered Enzyme
+  0.13.222); without them, 47.0 s instead of 53.8 s. Kernels, values and
+  gradients are unchanged. `test/test_preparation_invalidation.jl` checks
+  that none of these method shapes invalidates RK code (snag
+  `rkbrmi-small-mod-28bf1629`).
+
 ## 0.2.26
 
 - `jax_source` emits no domain check that the data branch it runs under
