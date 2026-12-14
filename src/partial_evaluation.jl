@@ -3517,7 +3517,7 @@ function _prepare_nonallocating_shared(@nospecialize(vectorizations), p::Plan, c
         return _prepare_nonallocating(p, cache_apply; have_types, exact_signature, passes)
     key = (:nonallocating, have_types, exact_signature, Tuple(_pass_key(q) for q in passes),
            cache_apply, _simplify(), _bound_statistics(), _branch_arms(), _plan_mode(), _plate_reverse_enabled(),
-           _type_stability(), _type_stability_level())
+           _type_stability(), _type_stability_level(), _readonly_slices_enabled())
     constants = _bound_constants(p)
     template = @lock vectorizations.lock get(vectorizations.products, key, _UnbuiltTemplate())
     template isa _NonallocTemplate && length(constants) == template.count &&

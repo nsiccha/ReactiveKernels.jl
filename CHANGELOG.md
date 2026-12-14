@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.24
+
+- A `prepare_nonallocating` kernel no longer allocates a row in every cell of a
+  plate whose cells return arrays: in `field = plate(block) do b; row = A[b, :];
+  f(row); end`, where `f` only reads `row`, a row that has no reused buffer, such
+  as one of `transpose(A)`, is read in place, as in a `prepare` kernel (snag
+  `nonalloc-nested-5cc35c96`). A row of a dense array is still copied into the
+  one buffer the cells reuse, which allocates nothing and is faster when `f`
+  reads the row several times; a dense array the cell itself computes now has
+  that buffer too. Values do not change. `RK_READONLY_SLICES=0` restores the
+  previous programs here too.
+- `code_expr(kernel; cells = true)` returns `(; program, cells)`: the kernel's
+  own expression and the programs a `prepare_nonallocating` kernel runs for the
+  cells of such plates, which `code_expr(kernel)` only shows being called.
+
 ## 0.2.23
 
 - `cumsum(v; dims = 1)` and `cumprod(v; dims = 1)` of a vector refill one

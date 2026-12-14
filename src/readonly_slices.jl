@@ -19,7 +19,8 @@
 #   capture-free source (`_readonly_slice_form`), of bits elements;
 # - `A` is not a bound constant: `bound=` holds the caller's data, and a view
 #   of it would hold the caller's array across the differentiated call;
-# - the slice is not the cell's result;
+# - the slice is not the cell's result, and no declaration on it
+#   (`row::Vector{Float64} = A[i, :]`) would convert the view back to a copy;
 # - every reader is an authored or a bare call, which over the view and over the copy
 #   infers one concrete result type, which is proved to only read the view
 #   (`_reads_only`), and which cannot tell the view from the copy
@@ -30,6 +31,12 @@
 # `JULIA_DEBUG=ReactiveKernels` logs why a slice keeps its copy (`_readonly_keeps_copy`).
 # A position residual keeps its lane slots (`_lane_source_expr`), and a scan
 # step and a plate nested in a cell keep their own lowering.
+#
+# A non-allocating program prepares the cell of a plate whose cells return
+# arrays as a kernel of its own (`_nonalloc_nested_plates`). The slices marked
+# here are rewritten in the plan that kernel is prepared from
+# (`_readonly_cell_plan`). Its step rule then reads in place those whose copy it
+# has no reused buffer for (`_nonalloc_readonly_slice!`).
 # A slice nested in a call is one recipe with that call and not a slice recipe;
 # RKPPL's cells split it (`__rk_split`), and a `@kernel` plate's do not.
 #
@@ -495,22 +502,31 @@ _readonly_slice_candidate(r::Recipe) = _readonly_slices_enabled() &&
 _readonly_value_types(p::Plan, exemplar_types) = _uninferred_values!(_UninferredValue[], p,
     collect(Any, exemplar_types), Symbol[], _owns_array_regions(p))
 
+# The values of `p` that are bound data (`bound=`), and those of them a plate
+# recipe `r` passes to its cell, as the cell's values.
+_readonly_bound_values(p::Plan) = Set{ValueId}(canon_id(p.graph, only(q.outputs).id)
+    for q in p.recipes if q.op isa _BoundConstant)
+function _readonly_bound_ports(p::Plan, r::Recipe, bound)
+    inner = getfield(r.op.kernel, :plan)::Plan
+    Set{ValueId}(canon_id(inner.graph, port.id) for (position, port) in enumerate(inner.have)
+                 if canon_id(p.graph, r.inputs[position].id) in bound)
+end
+
 """
-    _readonly_cell_slices(p, r, types) -> Set{Int}
+    _readonly_cell_slices(p, r, types; bound) -> Set{Int}
 
 The ids of the recipes in the cell plan of plate recipe `r` of `p` whose slices
 the cell reads in place, given the types of `p`'s values
-(`_readonly_value_types`). The comment at the top of this file states the
-conditions.
+(`_readonly_value_types`). `bound` holds the values of `p` that are bound data,
+by default those its own constants produce. The comment at the top of this file
+states the conditions.
 """
-function _readonly_cell_slices(p::Plan, r::Recipe, types)
+function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_bound_values(p))
     marked = Set{Int}()
     inner = getfield(r.op.kernel, :plan)
     g, cell_graph = p.graph, inner.graph
     atomic = (typeof(r.op)::DataType).parameters[2]
-    bound = Set(canon_id(g, only(q.outputs).id) for q in p.recipes if q.op isa _BoundConstant)
-    bound_ports = Set(canon_id(cell_graph, port.id) for (position, port) in enumerate(inner.have)
-                      if canon_id(g, r.inputs[position].id) in bound)
+    bound_ports = _readonly_bound_ports(p, r, bound)
     cell_types = _uninferred_values!(_UninferredValue[], inner,
         Any[_plate_argument_type(get(types, canon_id(g, v.id), Any), position in atomic)
             for (position, v) in enumerate(r.inputs)], Symbol[], false)
@@ -538,6 +554,9 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types)
         copied isa Type && isconcretetype(copied) && isconcretetype(viewed) &&
             viewed !== copied || (_readonly_keeps_copy(q, "the copy's or the view's type is " *
                 "not concrete, or they are one type"; copied, viewed); continue)
+        declared = _readonly_declared_type(only(q.outputs))
+        viewed <: declared || (_readonly_keeps_copy(q, "its declared type would convert a " *
+            "view back to a copy"; declared, viewed); continue)
         readers = [reader for reader in inner.recipes
                    if any(v -> canon_id(cell_graph, v.id) == slice, reader.inputs)]
         isempty(readers) && continue
@@ -552,6 +571,52 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types)
         refusal === nothing && push!(marked, q.id)
     end
     marked
+end
+
+# The type a source-typed local converts its value to (`_declare_typed_output!`).
+function _readonly_declared_type(value::Value)
+    declaration = value.declaration
+    declaration !== nothing && declaration.role === :local ? declaration.type : Any
+end
+
+# A slice its cell may read in place, as a recipe of the plan a nested plate's
+# cell kernel is prepared from (`_readonly_cell_plan`). `slice` computes the view,
+# whose type the plan's type queries see; `authored` is the slice's own operation,
+# which copies. The step rule takes one of them (`_nonalloc_readonly_slice!`).
+struct _ReadOnlySliceOp{F,O}
+    slice::F
+    authored::O
+end
+@inline (op::_ReadOnlySliceOp)(args...) = op.slice(args...)
+
+function _readonly_slice_recipe(q::Recipe)
+    params = _readonly_slice_form(q).params
+    out = gensym(:plate_slice)
+    body = _readonly_slice_statements!(Expr(:block), q, params, out)
+    push!(body.args, out)
+    slice = compile(Expr(:function, Expr(:tuple, params...), body))
+    Recipe(q.id, q.inputs, q.outputs, _ReadOnlySliceOp(slice, q.op), q.cost,
+           q.cse_key, q.effectful, q.source)
+end
+_readonly_authored_recipe(r::Recipe) = Recipe(r.id, r.inputs, r.outputs,
+    getfield(r.op, :authored), r.cost, r.cse_key, r.effectful, r.source)
+
+"""
+    _readonly_cell_plan(p, r, types, bound) -> Plan
+
+The cell plan of plate recipe `r` of `p`, with every slice the cell only reads
+(`_readonly_cell_slices`) marked as one it may read in place (`_ReadOnlySliceOp`).
+The cell's own plan when there is none.
+"""
+function _readonly_cell_plan(p::Plan, r::Recipe, types, bound)
+    inner = getfield(r.op.kernel, :plan)::Plan
+    _readonly_slice_candidate(r) || return inner
+    marked = _readonly_cell_slices(p, r, types; bound)
+    isempty(marked) && return inner
+    recipes = Recipe[q.id in marked ? _readonly_slice_recipe(q) : q for q in inner.recipes]
+    producer = Dict(canon_id(inner.graph, v.id) => q for q in recipes for v in q.outputs)
+    Plan(inner.graph, inner.have, inner.want, recipes, producer, inner.cost,
+         inner.candidates, inner.checks)
 end
 
 # The preparation log's account of a slice that keeps its copy, for a reader who

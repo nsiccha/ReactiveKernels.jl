@@ -188,16 +188,21 @@ ReactiveKernels._nested_plate_result_type(
         ::Base.RefValue{<:_NestedPlateCache{W,K,R}}) where {W,K,R} =
     ndims(R) == 0 ? eltype(R) : R
 
+ReactiveKernels._slot_cell_kernel(slot::Base.RefValue{<:_NestedPlateCache}) =
+    getfield(slot[], :kernel)
+
+# `p` is the plan the cell runs, the plate's own cell plan with the slices the
+# cell only reads read in place (`ReactiveKernels._readonly_cell_plan`), and
+# `bound` its ports that hold bound data.
 function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateOp{K,A},
-        argtypes, ::Type{T}, N) where {K,A,T<:AbstractArray}
+        argtypes, ::Type{T}, N, p::ReactiveKernels.Plan, bound) where {K,A,T<:AbstractArray}
     isconcretetype(T) && N !== nothing || return nothing
     celltypes = Tuple((i in A || argtypes[i] <: Number) ? argtypes[i] :
         eltype(argtypes[i]) for i in eachindex(argtypes))
     all(isconcretetype, celltypes) || return nothing
-    p = op.kernel.plan
     all(r -> length(r.outputs) == 1, p.recipes) || return nothing
     cell = ReactiveKernels._prepare_nonallocating(p, cache_apply!;
-        have_types=celltypes)
+        have_types=celltypes, bound)
     # The plate keeps an owned copy of each cell's result (`cache_apply!`), so
     # its elements have the copy's type: a cell that reads a slice in place
     # returns a `SubArray`, which the plate stores as the `Vector` it copies to.

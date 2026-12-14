@@ -3258,7 +3258,7 @@ end
 
 inputs(k::_ReplicatedADKernel) = k.inputs
 outputs(k::_ReplicatedADKernel) = outputs(k.prepared.kernel)
-code_expr(k::_ReplicatedADKernel) = code_expr(k.prepared.kernel)
+code_expr(k::_ReplicatedADKernel; kwargs...) = code_expr(k.prepared.kernel; kwargs...)
 
 function Base.show(io::IO, k::_ReplicatedADKernel{B}) where {B}
     names = Tuple(k.inputs[i].name for i in B)
@@ -4429,7 +4429,7 @@ end
 
 inputs(prepared::PreparedADOperator) = inputs(prepared.kernel)
 outputs(prepared::PreparedADOperator) = outputs(prepared.kernel)
-code_expr(prepared::PreparedADOperator) = code_expr(prepared.kernel)
+code_expr(prepared::PreparedADOperator; kwargs...) = code_expr(prepared.kernel; kwargs...)
 
 function _show_ad_active(io::IO, boundary, index::Int)
     print(io, ":", boundary[index].name)

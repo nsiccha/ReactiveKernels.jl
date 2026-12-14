@@ -223,7 +223,7 @@ end
 
 inputs(callable::_KernelSignatureCallable) = inputs(callable.target)
 outputs(callable::_KernelSignatureCallable) = outputs(callable.target)
-code_expr(callable::_KernelSignatureCallable) = code_expr(callable.target)
+code_expr(callable::_KernelSignatureCallable; kwargs...) = code_expr(callable.target; kwargs...)
 
 function Base.show(io::IO, callable::_KernelSignatureCallable)
     print(io, "KernelSignatureCallable(")
@@ -6755,7 +6755,7 @@ end
 
 inputs(kernel::_ShapedKernel) = inputs(kernel.target)
 outputs(kernel::_ShapedKernel) = outputs(kernel.target)
-code_expr(kernel::_ShapedKernel) = code_expr(kernel.target)
+code_expr(kernel::_ShapedKernel; kwargs...) = code_expr(kernel.target; kwargs...)
 
 function Base.show(io::IO, kernel::_ShapedKernel{S}) where {S}
     print(io, "ShapedKernel(", S, ", ")
