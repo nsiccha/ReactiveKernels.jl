@@ -38,11 +38,13 @@ struct _CppDataValue
 end
 
 # The translation that classifies data-only values: its context, the value of
-# each data-only id seen so far, and the functions among the context's first
-# `scanned` helper definitions that run a loop.
+# each data-only id seen so far, the values each one was translated from, and
+# the functions among the context's first `scanned` helper definitions that run
+# a loop.
 mutable struct _CppDataScan
     ctx::_CppContext
     known::Dict{ValueId,_CppDataValue}
+    read::Dict{ValueId,Vector{_CppDataValue}}
     looping::Set{String}
     scanned::Int
 end
@@ -100,14 +102,16 @@ end
 # and record their values. The lines are read and dropped. A recipe with no C++
 # translation keeps the type native inference gives it and counts as a loop
 # that makes a new array: `cpp_entry` refuses it wherever it runs, and a native
-# kernel of the split computes it once.
+# kernel of the split computes it once. A recipe is translated again when a
+# value it read has changed since, such as one that has become an input of the
+# varying cut (`_cpp_bind_data!`): what it computes there may only borrow it.
 function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
     g, ctx, known = p.graph, s.ctx, s.known
     prefix, _, _ = _partial_split(p, bound)
     for r in prefix
         outputs = [canon_id(g, v.id) for v in r.outputs]
-        all(id -> haskey(known, id), outputs) && continue
         inputs = [known[canon_id(g, v.id)] for v in r.inputs]
+        all(id -> id in bound || haskey(known, id) && _cpp_same_values(s.read[id], inputs), outputs) && continue
         values = Dict{ValueId,Any}(canon_id(g, v.id) => x.value for (v, x) in zip(r.inputs, inputs))
         ctx.ownership = _CppOwnership()
         child, depth = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}()), length(ctx.stack)
@@ -125,15 +129,33 @@ function _cpp_classify_data!(s::_CppDataScan, p::Plan, bound::Set{ValueId})
         allocates = !translated || _cpp_may_allocate(child, child.lines)
         dependent = any(x -> x.dependent, inputs)
         for (i, (v, id)) in enumerate(zip(r.outputs, outputs))
-            haskey(known, id) && continue
+            id in bound && continue
             value = translated ? values[id] : _CppValue("", types[i], true)
             # Later recipes read it under a name, as an entry reads its inputs.
             value isa _CppValue &&
                 (value = _CppValue(_cpp_name!(ctx, v.name), value.T, value.owned, value.literal))
             known[id] = _CppDataValue(value, loops, allocates, dependent)
+            s.read[id] = inputs
         end
     end
     s
+end
+_cpp_same_values(a, b) = length(a) == length(b) && all(((x, y),) -> x === y, zip(a, b))
+
+# Make the data-only values `ids` inputs of the varying cut. Later recipes read
+# each as an entry reads its inputs, borrowed, so an array that only passes one
+# on (an `identity` at a called kernel's declared boundary, a check returning
+# its argument) is no new storage and is not prepared a second time.
+function _cpp_bind_data!(s::_CppDataScan, bound::Set{ValueId}, ids)
+    union!(bound, ids)
+    for id in ids
+        v = s.known[id]
+        x = v.value
+        x isa _CppValue && x.T isa Type || continue
+        s.known[id] = _CppDataValue(_CppValue(x.code, x.T, _cpp_borrowed(x.T), x.literal),
+                                    v.loops, v.allocates, v.dependent)
+    end
+    bound
 end
 
 # The output types of `r` over its inputs' types, as native inference gives
@@ -154,7 +176,9 @@ end
 # order `p` computes them. The walk starts at what that part reads. A value
 # that is not prepared is computed there, so what its recipe reads is needed
 # there in turn: `size(basis, 2)` is a scalar the varying entry computes, and
-# `basis` then an input of it.
+# `basis` then an input of it. A value computed from another one found here
+# waits for the next plan, which takes that one as an input and may then
+# compute this one from it: a check returning the basis is not a second basis.
 function _cpp_data_frontier(p::Plan, bound::Set{ValueId}, known)
     g = p.graph
     prefix, residual, owned = _partial_split(p, bound)
@@ -172,7 +196,15 @@ function _cpp_data_frontier(p::Plan, bound::Set{ValueId}, known)
         _cpp_prepares(known[id]) ? push!(found, id) :
             append!(pending, (canon_id(g, v.id) for v in prefix[first(producer[id])].inputs))
     end
-    sort!(found; by = id -> producer[id])
+    reached, later = Set{ValueId}(found), Set{ValueId}()
+    for r in prefix
+        any(v -> canon_id(g, v.id) in reached, r.inputs) || continue
+        for v in r.outputs
+            id = canon_id(g, v.id)
+            id in bound || (push!(reached, id); push!(later, id))
+        end
+    end
+    sort!(filter!(id -> !(id in later), found); by = id -> producer[id])
 end
 
 # The values `p` reads from its HAVE boundary.
@@ -247,8 +279,9 @@ input, the portable C ABI carries its type, and it is
 
 Values inside called kernels count, named by their path (`Symbol("f.PHI")`;
 the result itself is `f`). A scalar of a few operations, a range, a value of literals alone, and an array
-that only borrows an input (a view, or a check returning its argument) are
-computed by the varying kernel, from the data or from prepared values. A
+that only borrows an input or a prepared value (a view, or a check returning
+its argument) are computed by the varying kernel, from the data or from
+prepared values. A
 data-only part inside one statement that also reads a varying input, such as
 `sum(log.(w))` in `lp = q * sum(log.(w))`, is computed with that statement:
 name it to prepare it.
@@ -290,7 +323,7 @@ function _cpp_data_split(spec, data, have, want, types, keep)
     ctx.locals[_CPP_MODE_KEY] = :portable
     push!(ctx.taken, "rk_context")
     known = Dict{ValueId,_CppDataValue}()
-    scan = _CppDataScan(ctx, known, Set{String}(), 0)
+    scan = _CppDataScan(ctx, known, Dict{ValueId,Vector{_CppDataValue}}(), Set{String}(), 0)
     for v in inputs
         id = canon_id(g, v.id)
         T = get(types, v.name, get(types, g.values[id].name, valtype(g.values[id])))
@@ -313,7 +346,7 @@ function _cpp_data_split(spec, data, have, want, types, keep)
             push!(ids, canon_id(g, v.id))
         end
         unique!(ids)
-        union!(bound, ids)
+        _cpp_bind_data!(scan, bound, ids)
     end
     kept_count = length(ids)
     # A prepared value is an input of the next plan, which may select other
@@ -325,7 +358,7 @@ function _cpp_data_split(spec, data, have, want, types, keep)
         found = _cpp_data_frontier(p, bound, known)
         isempty(found) && break
         append!(ids, found)
-        union!(bound, found)
+        _cpp_bind_data!(scan, bound, found)
     end
     reads = _cpp_boundary_reads(p)
     ids = ValueId[id for (i, id) in enumerate(ids) if i <= kept_count || id in reads]

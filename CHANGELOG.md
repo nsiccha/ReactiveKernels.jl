@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.24
+
+- `cpp_data_split` no longer prepares the same array twice. An array that only
+  passes a prepared value on was prepared as a copy of its own: with
+  `keep = :basis`, a called kernel that declares `basis::Matrix{Float64}` where
+  the caller declares `AbstractMatrix{Float64}` reads the basis through an
+  `identity`, and `prepared` was `[:basis, Symbol("eta.basis")]`, with both
+  entries carrying the same matrix (snag `cpp-data-split-k-b23471e7`). It is
+  now `[:basis]`, and the varying kernel computes `eta.basis` from `basis`. The
+  same holds without `keep` when the varying kernel reads both the basis and
+  such an array, and for a check that returns a prepared array: the varying
+  kernel reads a prepared value as it reads any input, borrowed. A split that
+  prepared no such pair is unchanged.
+
 ## 0.2.23
 
 - `cumsum(v; dims = 1)` and `cumprod(v; dims = 1)` of a vector refill one

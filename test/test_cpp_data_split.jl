@@ -157,6 +157,65 @@ end
     @test all(natively(both, (ds_q(m), qx, y, m), (qx, y, m)) .≈ prepare(ds_model; want = (:lp, :total))(ds_q(m), qx, y, m))
 end
 
+# An array that only passes a prepared one on is computed from it, never
+# prepared a second time (snag `cpp-data-split-k-b23471e7`): a called kernel
+# whose declared type differs from the caller's reads the basis through an
+# `identity`, and a check returns the array it is given.
+@kernel ds_cos_basis(t::Vector{Float64}, m::Int64) = begin
+    table = begin
+        out = zeros(length(t), m)
+        for j in 1:m, i in 1:length(t)
+            out[i, j] = cos(t[i] * j)
+        end
+        out
+    end
+end
+@kernel ds_noise(basis::Matrix{Float64}, b::Vector{Float64}) = begin
+    noise = basis * b
+end
+@kernel ds_basis_model(b::Vector{Float64}, basis::AbstractMatrix{Float64}, t::Vector{Float64}, m::Int64) = begin
+    @recipe basis = ds_cos_basis(t, m)
+    eta = ds_noise(basis, b)
+    lp = sum(eta)
+end
+# The varying part reads the basis itself as well.
+@kernel ds_basis_both(b::Vector{Float64}, basis::AbstractMatrix{Float64}, t::Vector{Float64}, m::Int64) = begin
+    @recipe basis = ds_cos_basis(t, m)
+    eta = ds_noise(basis, b)
+    lp = sum(eta) + sum(basis * b)
+end
+@kernel ds_checked_twice(q::Float64, x::Vector{Float64}, n::Int64) = begin
+    doubled = x .* 2.0
+    checked = ds_check_length(doubled, n)
+    lp = sum(doubled .* q) + sum(checked .* q)
+end
+
+@testset "an array passing a prepared one on is not prepared again" begin
+    types = (; b = Vector{Float64}, t = Vector{Float64}, m = Int64)
+    t, m, b = collect(range(0.1, 1.0; length = 4)), 3, [0.5, -0.25, 1.0]
+    split(spec; kwargs...) = cpp_data_split(spec; data = (:t, :m), have = (:b, :t, :m), want = :lp, types, kwargs...)
+    agrees(s, spec) = natively(s, (b, t, m), (t, m)) ≈ prepare(spec; have = (:b, :t, :m), want = :lp)(b, t, m)
+    kept = split(ds_basis_model; keep = :basis)
+    @test kept.prepared == [:basis]
+    @test kept.types == (; types..., basis = Matrix{Float64})
+    @test inputs_of(kept.varying) == [:b, :t, :m, :basis]
+    @test agrees(kept, ds_basis_model)
+    # Unkept, the called kernel's copy of the basis is the one value prepared.
+    @test split(ds_basis_model).prepared == [Symbol("eta.basis")]
+    for keep in ((), :basis)
+        both = split(ds_basis_both; keep)
+        @test both.prepared == [:basis]
+        @test agrees(both, ds_basis_both)
+        for half in (:data, :varying)
+            @test cpp_source(getfield(both, half); types = both.types, name = :half, runtime = :portable) isa String
+        end
+    end
+    x = [1.0, 3.0, 0.5]
+    checked = cpp_data_split(ds_checked_twice; data = (:x, :n), want = :lp)
+    @test checked.prepared == [:doubled]
+    @test natively(checked, (0.3, x, 3), (x, 3)) ≈ prepare(ds_checked_twice; want = :lp)(0.3, x, 3)
+end
+
 # No C++ translation: the split itself still holds, for native kernels.
 @noinline ds_opaque(x) = reverse(x) .^ 2
 @kernel ds_native(q::Float64, x::Vector{Float64}) = begin
