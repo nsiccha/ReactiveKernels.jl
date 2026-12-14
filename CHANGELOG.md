@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.21
+
+- `cpp_source` translates `cumsum` of a numerical vector in its default
+  exception runtime too, with the accumulation the portable runtime has had
+  since 0.1.644: Julia's pairwise floating-point sums and integer widening. A
+  `dims` below 1 throws `std::invalid_argument`. It raised `CppEmissionError`
+  before (snag `cpp-cumsum-excep-e7d6a438`). Portable sources are unchanged.
+
 ## 0.2.20
 
 - `cpp_data_split(spec; data, have, want, types, keep)` splits a kernel around
