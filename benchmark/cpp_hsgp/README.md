@@ -14,19 +14,19 @@ Two unconstrained vectors are checked at each size, including repeated
 gradient calls and unchanged inputs. Emitted source and the test bridge
 must be identical across these inputs. `models.jl` also retains the three
 original reporter model blocks, including the periodic positive control.
+Their observation law is spelled as BRM 0.3.0 requires, one law per entry
+(`y .~ Normal.(mu, sigma)`).
 
 Resolve this consumer project with the ecosystem's canonical resolver and
-exact clean RK, RKPPL, BRM and Enzyme snapshots. The local acceptance setup
-uses BRM `1b9f7fa193e5b04ad49efddf01f99c7124489d0c` and Enzyme.jl
-`6ff5cd523e9f26f6db55324a64d2f79573a851a2`. Enzyme's declared native
-library is `9dcddc174710568d70fc65d9d7668ac60137795b` (LLVM 15).
+exact clean RK, RKPPL, BRM and Enzyme snapshots. The accepted run uses the
+environment and the LLVM 21 plugin named in
+[`../cpp_rw/README.md`](../cpp_rw/README.md): BRM 0.3.0 with RK 0.1.704,
+because BRM 0.3.0 does not admit RK 0.2.
 
 The C++ tools are `clang++-21` and `opt-21`. Set `RK_CPP_ENZYME_PLUGIN` to
 the LLVM 21 plugin and, when Boost is outside the compiler's include path,
 `RK_CPP_BOOST_INCLUDE` to its include directory. Eigen comes from
-`Eigen_jll`. The acceptance plugin is native Enzyme
-`49e1ca7aadc0ae1ec11e0b536b268ce069f7681b`, SHA-256
-`483ff6e5a236ba466897ab69b5fe4c0c36e1ce27e7388e24c06e76a25962d9e8`.
+`Eigen_jll`.
 
 Run with the resolved consumer environment:
 
