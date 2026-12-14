@@ -15,12 +15,13 @@ println("NATIVE_ENZYME=", Enzyme.dogfood_libenzyme())
 println("STATIC_PLUGIN_SHA256=", bytes2hex(sha256(read(PLUGIN))))
 
 # These retain the original dense-response and restricted-prior model blocks.
+# Only the observation law is respelled, as BRM 0.3.0 requires.
 function plain_model(d)
     @brm d begin
         sigma ~ Exponential(1)
         mu ~ 1 + rw(week)
         sd(mu, rw(week)) ~ Normal(0, 0.5)
-        y ~ Normal(mu, sigma)
+        y .~ Normal.(mu, sigma)
     end
 end
 function restricted_model(d)
@@ -28,7 +29,7 @@ function restricted_model(d)
         sigma ~ Exponential(1)
         mu ~ 1 + rw(week)
         sd(mu, rw(week)) ~ restricted(Normal(0, 0.5); lower=0.0)
-        y ~ Normal(mu, sigma)
+        y .~ Normal.(mu, sigma)
     end
 end
 

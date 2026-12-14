@@ -25,7 +25,7 @@ let nt = 25, ngp = 24, nc = 18
         gp_rt = gp_path .- sum(gp_path[centre_pos]) / n_centre
         sigma ~ Exponential(1)
         mu ~ 1 + offset(gp_rt)
-        y ~ Normal(mu, sigma)
+        y .~ Normal.(mu, sigma)
     end
     run_case("1a_cumulated_hsgp_matern32_c", m)
 end
@@ -43,7 +43,7 @@ let nt = 25, ngp = 24, nc = 18
         gp_rt = gp_path .- sum(gp_path[centre_pos]) / n_centre
         sigma ~ Exponential(1)
         mu ~ 1 + offset(gp_rt)
-        y ~ Normal(mu, sigma)
+        y .~ Normal.(mu, sigma)
     end
     run_case("1b_cumulated_hsgp_matern32_domain", m)
 end
@@ -54,7 +54,7 @@ let nt = 25
     m = @brm d begin
         sigma ~ Exponential(1)
         mu ~ 1 + hsgp(step; k = k_gp, cov = :periodic, period = per)
-        y ~ Normal(mu, sigma)
+        y .~ Normal.(mu, sigma)
     end
     run_case("1c_hsgp_periodic", m)
 end

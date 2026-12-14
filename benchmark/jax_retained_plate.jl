@@ -12,7 +12,7 @@ bare(d) = @brm d begin
     sigma ~ Exponential(1.0)
     @plate for i in eachindex(mu)
         mean_cell = mu[i] .* exp.(-t[i] ./ onset)
-        y[i] ~ Normal(mean_cell, sigma)
+        y[i] .~ Normal.(mean_cell, sigma)
     end
 end
 kept(d) = @brm d begin
@@ -21,7 +21,7 @@ kept(d) = @brm d begin
     sigma ~ Exponential(1.0)
     @plate for i in eachindex(mu)
         mean_cell[i] = mu[i] .* exp.(-t[i] ./ onset)
-        y[i] ~ Normal(mean_cell[i], sigma)
+        y[i] .~ Normal.(mean_cell[i], sigma)
     end
 end
 
