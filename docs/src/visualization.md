@@ -37,6 +37,60 @@ The callable's output checks that the selected boundary consumes the supplied in
 prepared(4.0)
 ```
 
+## Programs of plate cells
+
+`prepare` writes the cell of a plate into the kernel's own expression. When the
+cells return arrays, `prepare_nonallocating` compiles the cell as a kernel of
+its own with its own buffers, and `code_expr(kernel)` shows only the call.
+`code_expr(kernel; cells = true)` returns `(; program, cells)`, which adds the
+cells' programs. It accepts either kind of kernel (0.2.24 and later).
+
+The cell below passes a row of a transposed matrix to a function that only reads
+it. Both preparations give the function a view of the matrix, not a copy, which
+the cell's program shows.
+
+```@example inspection
+using MutatingFunctions
+
+function weighted(row, x)
+    out = zeros(length(x))
+    for i in eachindex(x), w in row
+        out[i] += w * w * x[i]
+    end
+    out
+end
+@kernel rows_in_place(A::Matrix{Float64}, block::Vector{Int},
+                      points::Vector{Vector{Float64}}) = begin
+    rows = transpose(A)
+    field = plate(block, points) do b, x
+        row = rows[b, :]
+        weighted(row, x)
+    end
+    total = sum(sum, field)
+end
+cell_inputs = ([1.0 2.0; 3.0 4.0], [1, 2, 1], [[0.5, 1.0], [2.0, 0.1], [0.3, 0.2]])
+by_row = prepare_nonallocating(rows_in_place, cell_inputs...)
+shown = code_expr(by_row; cells = true)
+@assert by_row(cell_inputs...) ≈ sum(sum(weighted(cell_inputs[1][:, b], x))
+                                    for (b, x) in zip(cell_inputs[2], cell_inputs[3]))
+@assert occursin("_readonly_slice", string(shown.cells))
+print(Base.remove_linenums!(deepcopy(only(shown.cells).program)))
+```
+
+Preparation proves this from the functions' compiled code. A row that is
+written, kept or returned, a row given to a function that can tell a view from a
+copy, a row read by a comprehension, a row with a declared type
+(`row::Vector{Float64} = A[b, :]`) and a row of bound data are still copied.
+
+In these cells a copy does not always allocate. `prepare_nonallocating` copies a
+row of a dense matrix into one buffer the cells reuse, and keeps that copy: it
+allocates nothing, and a function that reads the row several times runs faster
+on it. A row of `transpose(A)` has no such buffer, so it is read in place.
+
+Set `RK_READONLY_SLICES=0` in the environment while preparing to compare with
+the program that copies every row. For rows of a dense matrix that the plate
+reads from outside its cells it is the same program.
+
 `dot_source` and `save_visualization` support exported graph views; see the [reference](api.md) for formats and keyword arguments. A saved view describes the plan that produced it and does not update when a different plan is prepared.
 
 The [bound-regression example](bound-regression.md) places a generated dependency view beside its source, runtime outputs and numerical checks.

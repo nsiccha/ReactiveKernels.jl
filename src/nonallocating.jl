@@ -2572,7 +2572,7 @@ end
 # The recorded result type of an authored plate uses the inferred concrete
 # element type (`_authored_plate_result_eltype`) rather than the plan-level
 # `Any` of an unannotated body, as the ordinary native lowering does.
-_nested_plate_cache(op, argtypes, T, N) = nothing
+_nested_plate_cache(op, argtypes, T, N, cell::Plan, bound) = nothing
 _nested_plate_result_type(slot) = Any
 function _nonalloc_plan_result_types(kernel, argument_types)
     p = kernel.plan
@@ -2676,14 +2676,17 @@ struct _NonallocNestedPlate{P,S}
 end
 (op::_NonallocNestedPlate)(args...) = op.plate(args...)
 
-function _nonalloc_nested_plates(p::Plan, types::AbstractDict)
+# `bound` holds the values of `p` that are bound data: a cell reads no slice of
+# one in place (`readonly_slices.jl`), however deep its plate is nested.
+function _nonalloc_nested_plates(p::Plan, types::AbstractDict, bound)
     g = p.graph
+    bound = union(bound, _readonly_bound_values(p))
     changed = false
     recipes = map(p.recipes) do r
         arms = _region_arms(r.op)
         if arms !== nothing
-            first, second = _nonalloc_nested_plates(arms[1], types),
-                            _nonalloc_nested_plates(arms[2], types)
+            first, second = _nonalloc_nested_plates(arms[1], types, bound),
+                            _nonalloc_nested_plates(arms[2], types, bound)
             first === arms[1] && second === arms[2] && return r
             changed = true
             return Recipe(r.id, r.inputs, r.outputs,
@@ -2693,9 +2696,11 @@ function _nonalloc_nested_plates(p::Plan, types::AbstractDict)
         r.op isa _AuthoredPlateOp && length(r.outputs) == 1 || return r
         argtypes = Any[get(types, canon_id(g, v.id), Any) for v in r.inputs]
         declared = valtype(only(r.outputs))
-        slot = _nested_plate_cache(r.op, argtypes,
-            _nonalloc_plate_eltype(r.op, argtypes, declared),
-            _nonalloc_plate_rank(r.op, argtypes, declared))
+        T = _nonalloc_plate_eltype(r.op, argtypes, declared)
+        T isa Type && T <: AbstractArray || return r
+        slot = _nested_plate_cache(r.op, argtypes, T,
+            _nonalloc_plate_rank(r.op, argtypes, declared),
+            _readonly_cell_plan(p, r, types, bound), _readonly_bound_ports(p, r, bound))
         slot === nothing && return r
         changed = true
         Recipe(r.id, r.inputs, r.outputs, _NonallocNestedPlate(r.op, slot),
@@ -3458,6 +3463,8 @@ _nonalloc_table_type(::_NonallocNestedPlate) = Any
 # slot at its own table index; every other operation is called directly.
 function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
                          types::Dict{Symbol,Any}, lhs::Symbol, callargs, stmt)
+    r.op isa _ReadOnlySliceOp &&
+        return _nonalloc_readonly_slice!(prog, r, i, types, lhs, callargs, stmt)
     op = prog.ops[i]
     if op isa _NonallocNestedPlate
         prog.ops[i] = op.plate
@@ -3510,6 +3517,29 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
         end
     end
     Any[stmt]
+end
+
+# A slice the cell only reads (`_readonly_cell_plan`). A copy that this rule gives
+# a buffer is kept: the cells reuse the buffer, so the copy allocates nothing, and
+# a strided row that a cell reads several times is slower in place. Any other copy
+# would be allocated in every cell, so the cell reads the view instead, inline.
+# The rule is asked, rather than the array's type, so the choice is always the one
+# the program makes.
+function _nonalloc_readonly_slice!(prog::_StepProgram, r::Recipe, i::Int,
+                                   types::Dict{Symbol,Any}, lhs::Symbol, callargs, stmt)
+    authored = _readonly_authored_recipe(r)
+    argtypes = _nonalloc_argument_types(types, callargs)
+    count = length(prog.ops)
+    prog.ops[i] = _recipe_table_entry(authored)
+    types[lhs] = _static_type(authored.op, argtypes...)
+    copied = _nonalloc_step!(prog, authored, i, types, lhs, callargs, stmt)
+    (prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end])) &&
+        return copied
+    resize!(prog.ops, count)
+    resize!(prog.caches, count)
+    prog.ops[i] = r.op
+    types[lhs] = _static_type(r.op, argtypes...)
+    _readonly_slice_statements!(Expr(:block), authored, callargs, lhs).args
 end
 
 # A pure recipe whose operation is a `@traceable` helper, such as RKPPL's
@@ -4272,7 +4302,7 @@ function _nonalloc_step_loop(prog, body)
 end
 
 """
-    _nonallocating_program(p::Plan; have_types, cache_apply, passes) -> (ast, constants, callables, caches, recipes, ordered)
+    _nonallocating_program(p::Plan; have_types, cache_apply, passes, bound) -> (ast, constants, callables, caches, recipes, ordered)
 
 The non-allocating step program of `p`. It is the native program ordinary
 `prepare` compiles (`_lower_with_ops` over `_native_lowering_plan(p)`): plate
@@ -4291,14 +4321,18 @@ one loop. Its remaining allocation sites are routed to kernel-owned storage:
 The tables are the native lowering's, so every inlined `__constants__[i]` and
 `__callables__[i]` reference keeps its meaning; decomposition steps and lane
 slots are appended to the callables and caches, which share one index.
+
+`bound` holds the HAVE values that are bound data of an enclosing program, for
+the cell kernel of a nested plate.
 """
 function _nonallocating_program(p::Plan; have_types = nothing,
-                                cache_apply = nothing, passes = ())
+                                cache_apply = nothing, passes = (),
+                                bound = Set{ValueId}())
     lowered = _branch_regions(_native_lowering_plan(p))
     argument_types = have_types === nothing ?
         map(valtype, Tuple(lowered.have)) : have_types
     values = _nonalloc_value_types(lowered, argument_types)
-    lowered = _nonalloc_nested_plates(lowered, values)
+    lowered = _nonalloc_nested_plates(lowered, values, bound)
     recycle = _nonalloc_lanes(lowered, values)
     # Explicit typed locals retain Julia's assignment conversion, including
     # a copy when the authored contract requires one. Inferred matrix types

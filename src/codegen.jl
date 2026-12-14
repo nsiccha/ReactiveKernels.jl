@@ -11674,7 +11674,7 @@ end
 
 inputs(k::ReplicatedKernel) = k.inputs
 outputs(k::ReplicatedKernel) = k.outputs
-code_expr(k::ReplicatedKernel) = code_expr(k.target)
+code_expr(k::ReplicatedKernel; kwargs...) = code_expr(k.target; kwargs...)
 
 function Base.show(io::IO, k::ReplicatedKernel{B}) where {B}
     names = Tuple(k.inputs[i].name for i in B)
@@ -12464,14 +12464,15 @@ _nonallocating_plan_supported(p::Plan) = _nonallocating_unsupported_recipe(p) ==
 
 function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
                                 exact_signature::Bool=false, passes=(),
-                                lowered_recipes::Union{Nothing,Base.RefValue{Any}}=nothing)
+                                lowered_recipes::Union{Nothing,Base.RefValue{Any}}=nothing,
+                                bound=Set{ValueId}())
     r = _nonallocating_unsupported_recipe(p)
     if r !== nothing
         throw(ArgumentError(
             "prepare_nonallocating requires single-output recipes; recipe $(r.id) has $(length(r.outputs)) outputs"))
     end
     rewritten, constants, callables, caches, recipes, ordered =
-        _nonallocating_program(p; have_types, cache_apply, passes)
+        _nonallocating_program(p; have_types, cache_apply, passes, bound)
     lowered_recipes === nothing || (lowered_recipes[] = recipes)
     exact_signature &&
         (rewritten = _nonalloc_exact_signature(rewritten, have_types))
@@ -12889,6 +12890,7 @@ outputs(p::Plan) = Tuple(p.want)
 
 """
     code_expr(spec_or_plan_or_kernel) -> Expr
+    code_expr(kernel; cells = true) -> NamedTuple
     code_expr(scheduled_reader) -> NamedTuple
 
 The generated Julia `Expr` before RGF compilation. A `KernelSpec` or `Graph`
@@ -12898,10 +12900,28 @@ expression its native code is compiled from. Useful for asserting that unused
 operations are literally absent.
 A scheduled reader returns the expressions for its shared prefix and chunk
 worker as `(; prefix, worker)`, with `nothing` for an absent prefix.
+
+A [`prepare_nonallocating`](@ref) kernel runs the cell of a plate whose cells
+return arrays as a kernel of its own, with its own buffers, and its expression
+calls that kernel. `cells = true` returns `(; program, cells)`: the kernel's own
+expression and, per such plate in call order, the same pair for its cell. A
+[`prepare`](@ref) kernel holds every cell in its own expression, so its `cells`
+is empty.
 """
 code_expr(p::Plan) = lower(p)
-code_expr(k::PreparedKernel) = _vector_tails(k.ast)
-code_expr(k::NonAllocatingKernel) = _vector_tails(k.ast)
+code_expr(k::PreparedKernel; cells::Bool = false) = _code_expr(k, cells)
+code_expr(k::NonAllocatingKernel; cells::Bool = false) = _code_expr(k, cells)
+function _code_expr(k, cells::Bool)
+    program = _vector_tails(k.ast)
+    cells ? (; program, cells = Any[_code_expr(cell, true) for cell in _cell_kernels(k)]) :
+        program
+end
+# The kernels a non-allocating kernel's nested plates run for their cells, held
+# in its slots. The extension that defines those slots adds their method.
+_cell_kernels(::PreparedKernel) = ()
+_cell_kernels(k::NonAllocatingKernel) = Iterators.filter(!isnothing,
+    Iterators.map(_slot_cell_kernel, getfield(k, :caches)))
+_slot_cell_kernel(slot) = nothing
 
 # --- explanation -----------------------------------------------------------
 
