@@ -209,6 +209,15 @@ function _cpp_base_call(ctx, f, args)
         T = args[1] isa Type ? args[1] : _cpp_value(ctx, args[1]).T
         T in (Float32, Float64) || _cpp_error(ctx, "floatmin of ", T, " is not translated yet")
         return _cpp_literal(ctx, floatmin(T))
+    elseif f === sign && length(args) == 1
+        x = _cpp_value(ctx, only(args))
+        x.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "sign of a ", x.T, " is not translated yet")
+        x.T === Bool && return x
+        T = _cpp_type(x.T)
+        x.T <: Unsigned && return _CppValue("static_cast<$T>(($(x.code)) != 0)", x.T)
+        # Evaluate the operand once. As in Base, return the operand itself
+        # for either signed zero and for NaN.
+        return _CppValue("[]($T a) { return a < 0 ? $T(-1) : a > 0 ? $T(1) : a; }($(x.code))", x.T)
     elseif f === signbit && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractFloat && x.T in _CPP_SCALAR_TYPES && return _CppValue("std::signbit($(x.code))", Bool)

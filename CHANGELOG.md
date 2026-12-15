@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.29
+
+- Both `cpp_source` runtimes translate `sign(x)` for real scalars, preserving
+  the input type, signed zeros and NaNs. This includes the far tail of the
+  Normal log density supplied with a log scale in
+  ReactiveKernelsDistributionKernels 0.1.36.
+
 ## 0.2.28
 
 - Loading packages that add `Base` methods no longer discards

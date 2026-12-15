@@ -58,6 +58,8 @@ f([1.2]) # 1.2; f(Float64[]) and f([1.2, 2.3]) throw ArgumentError
   broadcast into indexed entries (`A[1:2] .= 0`) raises `CppEmissionError`.
 - `for j in a, i in b` is the loop nest Julia runs; a `break` leaves every
   level, as in Julia.
+- `sign(x)` of a real scalar returns the same type as `x` and preserves
+  `-0.0`, `0.0` and `NaN`.
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
   `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`; `isequal` of
   numbers (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true); `a === b`
