@@ -3,11 +3,9 @@ module TestJSComplex
 # Complex numbers and AbstractFFTs' transforms in `js_source` modules
 # (src/js_complex.jl), run in Node.js and compared with native Julia: the
 # kernel's `prepare` for arithmetic, and a direct O(n^2) discrete Fourier sum
-# for the transforms, so no FFT provider is loaded.
+# for the transforms, which need no native FFT provider.
 
 using ReactiveKernels, Test
-import AbstractFFTs
-using AbstractFFTs: fft, ifft, bfft, rfft, irfft, brfft
 
 const SCALARS = (:add, :sub, :mul, :radd, :addr, :rsub, :subr, :rmul, :mulr, :divr, :neg, :mul3, :add3,
                  :re, :imz, :norm2, :conjugate, :ipow, :bpow, :square, :cube, :built, :built2, :widened,
@@ -190,74 +188,15 @@ const VECTORS = (:parts, :products, :sums, :differences, :scaled, :halved, :nega
     end
 end
 
-# The six transforms against the direct sum, at power-of-two lengths (radix 2)
-# and others (Bluestein).
-dft(v, sign) = [sum(v[k + 1] * cis(sign * 2pi * j * k / length(v)) for k in 0:(length(v) - 1); init = 0.0im)
-                for j in 0:(length(v) - 1)]
-@kernel js_transforms(x::Vector{Float64}, z::Vector{ComplexF64}) = begin
-    forward = fft(z)
-    forward_real = fft(x)
-    inverse = ifft(z)
-    inverse_real = ifft(x)
-    backward = bfft(z)
-    half = rfft(x)
-    restored = irfft(rfft(x), length(x))
-    unscaled = brfft(rfft(x), length(x))
-end
-const TRANSFORMS = (:forward, :forward_real, :inverse, :inverse_real, :backward, :half, :restored, :unscaled)
-@kernel js_irfft(X::Vector{ComplexF64}, d::Int) = begin
-    y = irfft(X, d)
-end
-@kernel js_brfft(X::Vector{ComplexF64}, d::Int) = begin
-    y = brfft(X, d)
-end
+include("fixtures/js_fourier.jl")
 
-@testset "JavaScript Fourier transforms" begin
-    if ReactiveKernels._js_default_node() === nothing
-        @test_skip "no node on the PATH"
-    else
-        source = ReactiveKernels.js_source(js_transforms; have = (:x, :z), want = TRANSFORMS, name = :transforms,
-            types = (; x = Vector{Float64}, z = Vector{ComplexF64}))
-        ns = (1, 2, 3, 4, 5, 8, 12, 16, 17, 31, 64, 100)
-        cases = [(sin.(1.0:n) .+ 0.25, complex.(cos.(0.5 .* (1:n)), sin.(1.0:n) .- 0.5)) for n in ns]
-        for (c, r) in zip(cases, ReactiveKernels.js_run(source, :transforms, cases))
-            @test r.error === nothing
-            r.error === nothing || continue
-            x, z = c
-            n = length(x)
-            F, Fx = dft(z, -1), dft(complex.(x), -1)
-            expected = (F, Fx, dft(z, 1) ./ n, dft(complex.(x), 1) ./ n, dft(z, 1), Fx[1:(n ÷ 2 + 1)], x, n .* x)
-            for (k, name) in enumerate(TRANSFORMS)
-                scale = n * max(maximum(abs, x), maximum(abs, z))
-                ok = length(r.value[k]) == length(expected[k]) &&
-                    isapprox(r.value[k], expected[k]; rtol = 1e-12, atol = 1e-13 * scale)
-                ok || @info "transform differs" name n
-                @test ok
-            end
-            @test !r.inputs_mutated
-        end
-        # The errors cpp_source's transforms raise, in their order.
-        empty = only(ReactiveKernels.js_run(source, :transforms, [(Float64[], ComplexF64[])]))
-        @test empty.error == "DimensionMismatch"
-        for (kernel, name) in ((js_irfft, :irfft_check), (js_brfft, :brfft_check))
-            check = ReactiveKernels.js_source(kernel; have = (:X, :d), want = :y, name,
-                types = (; X = Vector{ComplexF64}, d = Int))
-            X = ComplexF64[4 + 5im, 1 + 2im, 3im, -1 + 0.5im]
-            outcomes = ReactiveKernels.js_run(check, name, [(X, 7), (X, 6), (ComplexF64[1], 0), (X[1:1], 1), (X, 5)])
-            @test outcomes[3].error == "DimensionMismatch"
-            @test outcomes[5].error == "AssertionError"
-            # Only the real part of the zero frequency, and of the last for an
-            # even length, is read.
-            inner = X[2:end-1]
-            hermitian = Dict(7 => [real(X[1]); X[2:end]; conj.(reverse(X[2:end]))],
-                             6 => [real(X[1]); inner; real(X[end]); conj.(reverse(inner))],
-                             1 => [real(X[1])])
-            for (k, d) in ((1, 7), (2, 6), (4, 1))
-                expected = real.(dft(hermitian[d], 1)) ./ (kernel === js_irfft ? d : 1)
-                @test outcomes[k].error === nothing
-                @test outcomes[k].error === nothing && outcomes[k].value ≈ expected
-            end
-        end
+# FFTA or FFTW loaded by a previous test makes Julia infer a native result
+# and can mask the missing return. Repeat just the Fourier cases in isolation.
+if any(m -> nameof(m) in (:FFTA, :FFTW, :FourierTools), Base.loaded_modules_array())
+    @testset "JavaScript Fourier transforms without a native provider" begin
+        file = joinpath(@__DIR__, "fixtures", "js_fourier.jl")
+        cmd = `$(Base.julia_cmd()) --startup-file=no --project=$(Base.active_project()) $file`
+        @test success(pipeline(cmd; stdout = stdout, stderr = stderr))
     end
 end
 

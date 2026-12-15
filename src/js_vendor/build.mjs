@@ -48,11 +48,29 @@ const dopri = {
     return Math.abs(d.run(1)([1])[0][0] - Math.exp(-1)) < 1e-5;
   },
 };
+// Both directions of the complex transform are unnormalized. The adapters
+// handle AbstractFFTs' half spectra and scaling (src/js_complex.jl).
+const fft = {
+  file: "fft.js",
+  package: "dsp-collection",
+  url: "https://github.com/chdh/dsp-collection-js",
+  entry: 'export { fft } from "dsp-collection/signal/Fft"; export { default as ComplexArray } from "dsp-collection/math/ComplexArray";',
+  global: "_rk_dsp",
+  license: "the MIT License, below",
+  licenseFiles: ["LICENSE.md"],
+  embedLicense: "LICENSE.md",
+  check: ({ ComplexArray, fft }) => {
+    const x = new ComplexArray([0, 1, 0]);
+    const y = fft(x);
+    return Math.abs(y.im[1] + Math.sqrt(3) / 2) < 1e-12 &&
+           Math.abs(fft(y, false).re[1] - 3) < 1e-12;
+  },
+};
 const BUNDLES = [
   stdlib("erf", APACHE, 0.5), stdlib("erfc", APACHE, 0.5), stdlib("erfcx", APACHE, 0.5),
   stdlib("gamma", APACHE, 0.5), stdlib("gammaln", APACHE, 0.5),
   stdlib("betainc", APACHE_BOOST, 0.3, 4, 0.5), stdlib("betaincinv", APACHE_BOOST, 0.05, 4, 0.5),
-  dopri,
+  dopri, fft,
 ];
 
 // stdlib-js detects typed arrays, byte order and property support through

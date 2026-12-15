@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.37
+
+- `js_source` returns the results of all six vector Fourier transforms
+  when only AbstractFFTs is loaded. Emitted modules bundle dsp-collection
+  1.0.1 for FFTs, including those used by FourierTools chirp-z transforms.
+  The public complex representation, scaling and error checks are unchanged.
+
 ## 0.2.36
 
 - Portable C++ gradient entries now pass the workspace to static Enzyme as

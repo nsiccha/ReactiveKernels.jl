@@ -493,10 +493,9 @@ function _rk_complex(name, x) {
 # input is a DimensionMismatch, and for `irfft`/`brfft` a length of `X` other
 # than `d >> 1 + 1` an AssertionError, then `d < 1` a DimensionMismatch.
 #
-# `_rk_dft` transforms in place: radix 2 for a power-of-two length, else
-# Bluestein's algorithm over a power-of-two convolution, O(n log n) for every
-# length. Twiddle factors are evaluated directly; test/test_js_complex.jl
-# compares the results with a direct DFT.
+# dsp-collection's complex FFT is unscaled in both directions. Its real
+# half-spectrum helpers have different conventions, so express AbstractFFTs'
+# packing and scaling here. See js_vendor/README.md and test/test_js_complex.jl.
 
 const _JS_FFT_KINDS = (:fft, :ifft, :bfft, :rfft, :irfft, :brfft)
 
@@ -525,91 +524,40 @@ function _js_fft(ir::_JsIR, kind::Symbol, args, T)
            ", " * string(kind === :ifft) * ", " * string(kind === :rfft) * ")", Vector{ComplexF64}; pure = false)
 end
 
-_JS_RUNTIME[:_rk_dft] = ("""
-function _rk_dft2(re, im, sign) {
-  const n = re.length;
-  for (let i = 1, j = 0; i < n; i++) {
-    let bit = n >> 1;
-    for (; j & bit; bit >>= 1) j ^= bit;
-    j ^= bit;
-    if (i < j) {
-      let t = re[i]; re[i] = re[j]; re[j] = t;
-      t = im[i]; im[i] = im[j]; im[j] = t;
-    }
-  }
-  for (let len = 2; len <= n; len *= 2) {
-    const half = len / 2;
-    for (let k = 0; k < half; k++) {
-      const a = sign * 2 * Math.PI * k / len, wr = Math.cos(a), wi = Math.sin(a);
-      for (let s = k; s < n; s += len) {
-        const q = s + half;
-        const tr = re[q] * wr - im[q] * wi, ti = re[q] * wi + im[q] * wr;
-        re[q] = re[s] - tr; im[q] = im[s] - ti;
-        re[s] += tr; im[s] += ti;
-      }
-    }
-  }
-}
-function _rk_dft(re, im, sign) {
-  const n = re.length;
-  if (n <= 1) return;
-  if ((n & (n - 1)) === 0) return _rk_dft2(re, im, sign);
-  let m = 1;
-  while (m < 2 * n - 1) m *= 2;
-  const cr = new Float64Array(n), ci = new Float64Array(n);
-  for (let k = 0; k < n; k++) {
-    const a = sign * Math.PI * ((k * k) % (2 * n)) / n;
-    cr[k] = Math.cos(a); ci[k] = Math.sin(a);
-  }
-  const ar = new Float64Array(m), ai = new Float64Array(m), br = new Float64Array(m), bi = new Float64Array(m);
-  for (let k = 0; k < n; k++) {
-    ar[k] = re[k] * cr[k] - im[k] * ci[k];
-    ai[k] = re[k] * ci[k] + im[k] * cr[k];
-  }
-  br[0] = cr[0]; bi[0] = -ci[0];
-  for (let k = 1; k < n; k++) { br[k] = br[m - k] = cr[k]; bi[k] = bi[m - k] = -ci[k]; }
-  _rk_dft2(ar, ai, -1);
-  _rk_dft2(br, bi, -1);
-  for (let k = 0; k < m; k++) {
-    const r = ar[k] * br[k] - ai[k] * bi[k];
-    ai[k] = ar[k] * bi[k] + ai[k] * br[k];
-    ar[k] = r;
-  }
-  _rk_dft2(ar, ai, 1);
-  for (let k = 0; k < n; k++) {
-    const r = ar[k] / m, i = ai[k] / m;
-    re[k] = r * cr[k] - i * ci[k];
-    im[k] = r * ci[k] + i * cr[k];
-  }
-}""", Symbol[])
+_JS_RUNTIME[:_rk_dsp] = _js_vendored(:fft)
 _JS_RUNTIME[:_rk_fft] = ("""
 function _rk_fft(x, real, sign, inverse, half) {
   const n = x.length;
   if (n === 0) throw new JuliaError("DimensionMismatch", "Array length must be strictly positive");
-  const re = new Float64Array(n), im = new Float64Array(n);
-  for (let k = 0; k < n; k++) {
-    if (real) re[k] = x[k];
-    else { re[k] = x[k].re; im[k] = x[k].im; }
+  const input = new _rk_dsp.ComplexArray(real ? x : n);
+  if (!real) {
+    for (let k = 0; k < n; k++) {
+      input.re[k] = x[k].re;
+      input.im[k] = x[k].im;
+    }
   }
-  _rk_dft(re, im, sign);
+  const { re, im } = _rk_dsp.fft(input, sign === -1);
   const count = half ? Math.floor(n / 2) + 1 : n, out = new Array(count);
   const scale = 1 / n;
   for (let k = 0; k < count; k++)
     out[k] = inverse ? { re: re[k] * scale, im: im[k] * scale } : { re: re[k], im: im[k] };
   return out;
-}""", [:JuliaError, :_rk_dft])
+}""", [:JuliaError, :_rk_dsp])
 _JS_RUNTIME[:_rk_brfft] = ("""
 function _rk_brfft(X, d, inverse) {
   if (X.length !== Math.floor(d / 2) + 1) throw new JuliaError("AssertionError", "sz[d1] == d >> 1 + 1");
   if (d < 1) throw new JuliaError("DimensionMismatch", "Array length must be strictly positive");
-  const re = new Float64Array(d), im = new Float64Array(d);
+  const input = new _rk_dsp.ComplexArray(d);
   for (let k = 0; k < X.length; k++) {
-    re[k] = X[k].re;
-    im[k] = k === 0 || 2 * k === d ? 0 : X[k].im;
-    if (k > 0 && 2 * k < d) { re[d - k] = X[k].re; im[d - k] = -X[k].im; }
+    input.re[k] = X[k].re;
+    if (k > 0 && 2 * k < d) {
+      input.im[k] = X[k].im;
+      input.re[d - k] = X[k].re;
+      input.im[d - k] = -X[k].im;
+    }
   }
-  _rk_dft(re, im, 1);
+  const { re } = _rk_dsp.fft(input, false);
   const out = new Array(d), scale = 1 / d;
   for (let k = 0; k < d; k++) out[k] = inverse ? re[k] * scale : re[k];
   return out;
-}""", [:JuliaError, :_rk_dft])
+}""", [:JuliaError, :_rk_dsp])

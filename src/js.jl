@@ -764,6 +764,15 @@ function _js_typed(mod::_JsModule, f, argtypes)
     ci isa Core.CodeInfo ||
         _js_error(mod, "`", f, "` has no Julia code to translate for argument types (",
                   join(argtypes, ", "), ")")
+    # A missing native FFT provider can make a Julia call look like a
+    # throw even inside a helper or just one arm of a branch. Re-infer the
+    # caller before reconstructing control flow. Genuine throws stay bottom.
+    if any(i -> ci.code[i] isa Expr && _js_noreturn(ci, i), eachindex(ci.code))
+        ext = Base.get_extension(@__MODULE__, :ReactiveKernelsAbstractFFTsExt)
+        if ext !== nothing
+            ci, rt = only(Base.code_typed_by_type(tt; optimize = false, interp = ext._JsFFTInference()))
+        end
+    end
     match = Base._which(tt)
     m = match.method
     for st in ci.code
@@ -777,7 +786,12 @@ function _js_typed(mod::_JsModule, f, argtypes)
 end
 
 function _js_return_type(f, argtypes)
-    f isa _JsStruct || return Core.Compiler.return_type(f, Tuple{argtypes...})
+    if !(f isa _JsStruct)
+        rt = Core.Compiler.return_type(f, Tuple{argtypes...})
+        rt === Union{} || return rt
+        ext = Base.get_extension(@__MODULE__, :ReactiveKernelsAbstractFFTsExt)
+        return ext === nothing ? rt : ext._js_fft_return_type(f, argtypes)
+    end
     results = Base.code_typed_by_type(Tuple{f.T,argtypes...}; optimize = false)
     length(results) == 1 ? last(only(results)) : Any
 end
@@ -2858,7 +2872,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             _js_scan!(fn, op, inputs, hint)
         else
             # A recipe whose operation is a function itself (`y = f(x)`).
-            RT = Core.Compiler.return_type(op, Tuple{(_js_argtype(a) for a in inputs)...})
+            RT = _js_return_type(op, map(_js_argtype, inputs))
             RT === Union{} || isconcretetype(RT) ||
                 _js_error(mod, "the result type of `", op, "` is not concrete (", RT, ")")
             v = _js_call!(kir, op, inputs, RT)
@@ -3279,9 +3293,9 @@ constant `im`, vectors from `zeros`/`ones`/`fill`/`similar`/
 Division by a complex number and complex elementary functions (`exp`,
 `log`, `sqrt`, ...) raise `JSEmissionError`. With AbstractFFTs loaded,
 `fft`, `ifft` and `bfft` of a real or complex vector, `rfft` of a real one
-and `irfft`/`brfft(X, d)` translate to the module's own radix-2/Bluestein
-FFT, with the scaling and errors of `cpp_source`'s; with FourierTools also
-loaded, a vector `plan_czt`/`czt` and the plan's product `p * x` translate
+and `irfft`/`brfft(X, d)` use the bundled dsp-collection FFT with the
+scaling and errors of `cpp_source`. With FourierTools also loaded, a vector
+`plan_czt`/`czt` and the plan's product `p * x` translate
 from FourierTools' Julia code.
 `reshape(vector, rows, cols)`, including a vector view, shares
 storage with the parent. Its dimensions must be nonnegative: Julia can

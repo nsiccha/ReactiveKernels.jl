@@ -1,4 +1,4 @@
-# Vendored JavaScript special functions
+# Vendored JavaScript libraries
 
 `ReactiveKernels.js_source` emits self-contained JavaScript modules. JavaScript
 has no error or gamma functions, and Julia's own methods for them cannot be
@@ -52,6 +52,29 @@ new version needs `test/test_js_ode.jl` to pass again:
 - `_control.atol` and `_control.rtol`, set after construction, because the
   constructor refuses a zero tolerance that `rk_ode_rk45_tol` accepts when the
   other one is positive.
+
+## Fourier transforms
+
+`fft.js` bundles the complex FFT and `ComplexArray` from
+[dsp-collection 1.0.1](https://github.com/chdh/dsp-collection-js)
+under the MIT license. The header includes the full notice. A module that
+uses a vector FFT or a FourierTools chirp-z transform includes the bundle
+once and works offline. Other modules omit it.
+
+[dsp-collection's FFT](https://unpkg.com/dsp-collection@1.0.1/dist/signal/Fft.js)
+uses separate real and imaginary Float64 arrays and supports both signs
+without normalization. It uses Cooley–Tukey for powers of two and Bluestein
+for other lengths, including primes. The npm package
+[fft.js 4.0.4](https://www.npmjs.com/package/fft.js) requires a power of
+two greater than one.
+
+The adapters in `src/js_complex.jl` use the full complex transform for
+all six operations. The library's `fftRealHalf` requires even lengths above
+one. Its `iFftRealHalf` also uses a different convention. For the first two
+bins of the transform of `[1, 2, 3]`, it returns `[4.5, 6, 7.5]` where
+`brfft` needs `[3, 6, 9]`. RK therefore selects the nonnegative frequencies
+or expands the Hermitian spectrum at the boundary, and divides by the
+length only for `ifft` and `irfft`.
 
 ## Regenerating
 
