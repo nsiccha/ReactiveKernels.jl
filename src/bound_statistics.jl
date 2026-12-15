@@ -801,8 +801,14 @@ const _LS_DIRECT_PRODUCT = ((), 0, ((1.0, 1, 1),), ())
 const _LS_PRODUCT_MAX_COLUMNS = 64
 const _LS_PRODUCT_WORKSPACE = 128 * 1024^2
 
-@inline _ls_product_eligible(X, v) = _native_mul_operand(X) ||
-    (v isa Vector{Float64} && length(v) == size(X, 2) && all(isfinite, v))
+# A zero scale changes the cell law itself. Its ordinary derivative must see
+# the entire original computation, including the shared terms before the
+# reduction. Preserve the wider coefficient types of array-backed products.
+@inline function _ls_product_eligible(X, v, shared...)
+    _native_mul_operand(X) && return !any(x -> x isa Float64 && iszero(x), shared)
+    v isa Vector{Float64} && length(v) == size(X, 2) && all(isfinite, v) &&
+        all(x -> x isa Float64 && isfinite(x) && !iszero(x), shared)
+end
 
 @inline function _ls_product_rows(x::_LSLocation{_LS_DIRECT_PRODUCT})
     X = only(x.data)
@@ -1847,18 +1853,11 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_product_argument),
             names[canon_id(g, v.id)]))
     end
-    # A product method promises equivalence only for Float64 vectors. Keep
-    # the original call (including its checks) when the vector is unavailable
-    # here or the product is already required by another consumer.
+    # Keep the original call when an input is unavailable at region entry
+    # or the product is already required by another consumer.
     for r in fast.recipes
         r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
-        X = names[canon_id(g, r.inputs[3].id)]
-        v = canon_id(g, r.inputs[4].id)
-        if !isempty(_ls_drop(r.op)) && any(a -> canon_id(g, a.id) == v, literal.have)
-            push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_product_eligible), X, names[v]))
-        else
-            push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_native_mul_operand), X))
-        end
+        push!(checks, _ls_product_guard(fast, r, names))
     end
     condition = foldl((a, c) -> Expr(:&&, a, c), checks)
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
@@ -1871,6 +1870,25 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
             Expr(:return, result)))
     ast, (fast_constants..., literal_constants...), (fast_ops..., literal_ops...),
         (fast_recipes..., literal_recipes...)
+end
+
+# Guard the coefficients and any shared inputs of the plate that consumes
+# this location. The response and design were checked at binding.
+function _ls_product_guard(fast, r, names)
+    id(v) = canon_id(fast.graph, v.id)
+    X = names[id(r.inputs[3])]
+    dense = Expr(:call, GlobalRef(@__MODULE__, :_native_mul_operand), X)
+    isempty(_ls_drop(r.op)) && return dense
+    loc, response = id(only(r.outputs)), id(r.inputs[2])
+    at = findfirst(q -> q.op isa _AuthoredPlateOp && any(v -> id(v) == loc, q.inputs),
+                   fast.recipes)
+    at === nothing && return dense
+    inputs = ValueId[id(r.inputs[4])]
+    for v in fast.recipes[at].inputs
+        id(v) in (loc, response) || push!(inputs, id(v))
+    end
+    all(i -> any(v -> id(v) == i, fast.have), inputs) || return dense
+    Expr(:call, GlobalRef(@__MODULE__, :_ls_product_eligible), X, (names[i] for i in inputs)...)
 end
 
 # --- lowering ----------------------------------------------------------------------

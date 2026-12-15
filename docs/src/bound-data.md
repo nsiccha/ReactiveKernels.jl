@@ -142,7 +142,9 @@ applies the operator to each coordinate vector, factors the resulting
 temporary matrix by pivoted QR and discards it. A successful evaluation
 reads the small fit. A failed scale check or a nonfinite factored total
 calls the original product once. The same applies if `beta` has the wrong
-length or a type other than `Vector{Float64}`.
+length, nonfinite coefficients or a type other than `Vector{Float64}`. The
+fast path requires shared inputs such as `sigma` to be finite, nonzero
+Float64 values available before the product.
 
 To opt in a lazy `AbstractMatrix{Float64}`, define
 `ReactiveKernels.bound_design_product!` for your type. Here the two columns

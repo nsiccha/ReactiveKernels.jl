@@ -244,7 +244,7 @@ end
     @test counting.reads[] > 0
 end
 
-@testset "lazy and sparse products under ordinary reverse" begin
+@testset "design products under ordinary reverse" begin
     n = 40
     x = collect(range(-1.0, 1.0; length = n))
     y = sin.(1:n)
@@ -254,13 +254,14 @@ end
     lazy = (LowRankOperator(x, [0.5, 0.9], [0.1, -0.3]),
             LowRankOperator([0.2, -0.5], x, cos.(1:n))')
     deficient = sparse([x x])
-    for X in (lazy..., A, B', transpose(B), deficient)
+    for X in (lazy..., A, B', transpose(B), deficient, Matrix(A))
         k = prepare(runtime_guarded_rows; bound = (; X, y))
         literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
         @test only(c for c in k.constants if c isa RK._LSStatistics).usable == (X !== deficient)
         @test isempty(RK._level_code_findings(:all, k, (Vector{Float64}, Float64)))
         @test k(beta, 0.8) ≈ native_rows(X, y, beta, 0.8) rtol = 1e-12
-        for (v, sigma) in ((beta, 0.8), (beta, 0.0), (Float32.(beta), 0.8))
+        for (v, sigma) in ((beta, 0.8), (beta, 0.0), (beta, 1e-160), (beta, Inf),
+                           ([1e200, -1e200], 0.8), (Float32.(beta), 0.8))
             actual = reverse_rows(k, v, sigma)
             expected = reverse_rows(literal, v, sigma)
             for (a, b) in zip(actual, expected)
