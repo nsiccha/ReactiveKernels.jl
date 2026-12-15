@@ -7,6 +7,15 @@ const calls = Ref(0)
 fallback(cells) = (calls[] += 1; length.(cells))
 effectful_condition(x) = (calls[] += 1; true)
 
+# When generation fails, Julia 1.10's code_typed returns Method => Any.
+@generated missing_body(x) = error("no condition body")
+
+@testset "type selection requires a proven literal return" begin
+    @test RK._type_constant_bool(missing_body, Any[Float64]) === nothing
+    @test RK._type_constant_bool(x -> true, Any[Float64]) === true
+    @test RK._type_constant_bool(x -> false, Any[Float64]) === false
+end
+
 @kernel collect_cells(cells) = if eltype(cells) <: Number
     cells
 elseif eltype(cells) <: AbstractVector
