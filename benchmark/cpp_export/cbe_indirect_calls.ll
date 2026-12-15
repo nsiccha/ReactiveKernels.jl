@@ -59,14 +59,21 @@ define i64 @callback_known_cast(i64 %x) {
   ret i64 %r
 }
 
-@callback_table = constant [2 x ptr] [ptr @callback_known_target, ptr @callback_other_target]
+@callback_table = constant [2 x ptr] [ptr @callback_known_target, ptr @callback_alias]
 @callback_alias = alias i64 (i64), ptr @callback_other_target
-define i64 @callback_other_target(i64 %x) {
+define i64 @callback_other_target(i64 %x) nounwind {
   %r = sub i64 %x, 1
+  ret i64 %r
+}
+; Only the external caller uses this alias. Its local target must survive.
+@callback_local_alias = alias i64 (i64), ptr @local_target
+define internal i64 @local_target(i64 %x) {
+  %r = add i64 %x, 7
   ret i64 %r
 }
 declare void @callback_destroy(ptr)
 declare extern_weak void @callback_absent(ptr)
+declare i32 @callback_tick()
 
 define void @callback_store(ptr %table) {
   store ptr @callback_destroy, ptr %table
@@ -77,6 +84,12 @@ define internal i64 @callback_apply(ptr %f, i64 %x) noinline {
   ret i64 %r
 }
 define i64 @callback_argument(i64 %x) {
+  ; Clang -O0 initializes an unread return slot in main. A later write
+  ; can be dead too, even when computing its value has an effect.
+  %slot = alloca i32
+  store i32 0, ptr %slot
+  %tick = call i32 @callback_tick()
+  store i32 %tick, ptr %slot
   %r = call i64 @callback_apply(ptr @callback_other_target, i64 %x)
   ret i64 %r
 }
