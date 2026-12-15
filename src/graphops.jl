@@ -286,18 +286,36 @@ end
 _GraphBindingOwner() =
     _initialize_graph_binding_owner!(_GraphBindingOwner(WeakRef[], 0, 0))
 
-# A deep copy of a graph starts with no binding entries, and a copied owner is
-# a new owner, as `_graph_binding_cache` treats a deserialized table. Entries
-# are keyed by their owners' identities, which a copy does not keep, and their
-# `WeakRef`s cannot be copied: `deepcopy` makes a `WeakRef` that the collector
-# neither registers nor clears. A per-worker copy sharing the binding (BRM's
-# `copy_laplace`) copied the binding's owner into an object only that reference
-# named, so it was freed while the copy still pointed at it, and copying the
-# copy segfaulted (snag `deep-copy-the-pr-be6c686e`).
+# Julia's `deepcopy` makes a `WeakRef` that the collector neither registers nor
+# clears (JuliaLang/julia#62597): once what it names is collected, the copy
+# points into freed memory. A per-worker copy that shared its binding (BRM's
+# `copy_laplace`) copied the binding's owner into an object only such a
+# reference reached, and a copy of the copy segfaulted (snag
+# `deep-copy-the-pr-be6c686e`). Make each copied reference with the
+# constructor, which registers it, naming the copy of its target.
+_deepcopy_weakref(ref::WeakRef, stackdict::IdDict) =
+    WeakRef(Base.deepcopy_internal(ref.value, stackdict))
+
+# The copied graph holds its copied binding values, as the original holds its
+# own: a binding copied with it may refer to them only weakly. The table keeps
+# the original's identity, so its first lookup retakes it as after
+# serialization.
 function Base.deepcopy_internal(x::_GraphBindingCaches, stackdict::IdDict)
     haskey(stackdict, x) && return stackdict[x]::_GraphBindingCaches
-    stackdict[x] = _GraphBindingCaches()
+    y = _GraphBindingCaches(empty(x.entries), x.cleanup_at, x.identity)
+    stackdict[x] = y
+    for (id, bucket) in x.entries
+        y.entries[id] = Tuple{WeakRef,Base.RefValue{Any}}[
+            (_deepcopy_weakref(ref, stackdict),
+             Base.deepcopy_internal(value, stackdict)::Base.RefValue{Any})
+            for (ref, value) in bucket]
+    end
+    y
 end
+
+# A copied owner is a new owner, with its own identity and finalizer. The
+# entries it would copy are values of the original's tables, which the copy
+# does not use.
 function Base.deepcopy_internal(x::_GraphBindingOwner, stackdict::IdDict)
     haskey(stackdict, x) && return stackdict[x]::_GraphBindingOwner
     stackdict[x] = _GraphBindingOwner()
@@ -338,9 +356,8 @@ function _graph_binding_cache(make, g::Graph, owner::_GraphBindingOwner)
     lock(_GRAPH_PREPARATIONS_LOCK) do
         owner.identity == objectid(owner) || _initialize_graph_binding_owner!(owner)
         table = _graph_preparations_entry(g).bindings
-        # Identity keys and finalizers do not survive serialization (a deep
-        # copy starts empty, above). Retake only these binding caches; the
-        # graph's program cache is intact.
+        # Identity keys and finalizers do not survive copying or serialization.
+        # Retake only these binding caches; the graph's program cache is intact.
         if table.identity != objectid(table)
             empty!(table.entries)
             table.cleanup_at = 16

@@ -24,14 +24,18 @@ are recorded in the git history only.
 
 ## 0.2.37
 
-- A deep copy of a prepared object starts its graph with empty binding
-  caches, and a copied binding owner is a new owner, as after
-  deserialization. Previously the copy duplicated the caches' table. Julia's
-  `deepcopy` makes a `WeakRef` that the collector neither registers nor
-  clears, so an entry whose owner the copy reached only through that
-  reference pointed into freed memory after the next collection. A deep copy
-  of that copy could then die with SIGSEGV in `jl_object_id__cold`.
-  Per-worker copies of models bound with ReactiveKernelsPPL data hit this.
+- A deep copy of a graph now copies the weak references in its binding
+  caches through `WeakRef`'s constructor, so the collector registers them,
+  and each names the copy of its target. Julia's `deepcopy` makes a
+  `WeakRef` that the collector neither registers nor clears
+  ([JuliaLang/julia#62597](https://github.com/JuliaLang/julia/issues/62597)).
+  A copy that shared its binding, such as a per-worker copy of a model bound
+  with ReactiveKernelsPPL data, copied the binding's owner into an object
+  only that reference reached. That object was freed while the copy still
+  pointed at it, and a deep copy of the copy could die with SIGSEGV in
+  `jl_object_id__cold`. A copied binding owner is now a new owner with no
+  entries. The copied graph still holds its copied binding values, and its
+  first lookup still takes the table afresh.
 
 ## 0.2.36
 
