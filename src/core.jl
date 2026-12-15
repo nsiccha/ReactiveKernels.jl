@@ -392,8 +392,12 @@ function _companion_cached_body(cache_tag, id)
     end
 end
 
-# Defined before the generated call below: a generator runs in the world of
-# its definition and sees no later method.
+# The generated _KernelSource call runs in its definition world. Define
+# _zip here so _companion_call_body can call it when loading from source.
+"""`zip(its...)` without a call to `zip`, whose method table other packages
+extend."""
+_zip(its...) = Base.Iterators.Zip(its)
+
 # The companion's body over the captures and the arguments, as
 # `RuntimeGeneratedFunctions.generated_callfunc` splices it, so the call is
 # this record method and not that generated function's: a source embedding
