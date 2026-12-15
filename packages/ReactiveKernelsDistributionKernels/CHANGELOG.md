@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.37
+
+- For any finite nonnegative integer count, Poisson `logpdf` and `logkernel`
+  return `-Inf` when the rate is positive infinity, whether supplied directly
+  or obtained from `log_rate`. A finite log rate still contributes its log
+  term when exponentiation underflows to zero.
+
 ## 0.1.36
 
 - With ReactiveKernels 0.2.29 or later, `cpp_source` emits `normal.logpdf`

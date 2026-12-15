@@ -1114,14 +1114,18 @@ using ReactiveKernels: @additive_endpoints
     @recipe rate::Float64 = exp(log_rate)
 
     logpdf(observed::Real)::Float64 = begin
+        # At an infinite rate the linear term dominates the log term.
+        # Keep the factorial outside this guard so it still splits off.
         lp::Float64 =
             _integer_observation(observed) && observed >= 0 ?
                 (observed == 0 ? -rate :
-                    observed * log_rate - rate - loggamma(observed + 1.0)) : -Inf
+                    (rate == Inf ? -rate : observed * log_rate - rate) -
+                    loggamma(observed + 1.0)) : -Inf
         @recipe lp::Float64 =
             _integer_observation(observed) && observed >= 0 ?
                 (observed == 0 ? -rate :
-                    observed * log(rate) - rate - loggamma(observed + 1.0)) : -Inf
+                    (rate == Inf ? -rate : observed * log(rate) - rate) -
+                    loggamma(observed + 1.0)) : -Inf
         lp
     end
     # All endpoints share one observation port. At a real-valued CDF boundary

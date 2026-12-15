@@ -550,6 +550,26 @@ end
     end
 end
 
+@testset "Poisson log mass at an infinite rate" begin
+    for (endpoint, want, offset) in ((poisson.logpdf, :logpdf, -log(6.0)),
+                                     (poisson.logkernel, :logkernel, 0.0))
+        by_rate = prepare(endpoint; have = (:observed, :rate), want)
+        by_log_rate = prepare(endpoint; have = (:observed, :log_rate), want)
+        for y in (0, 1, 3, 3.0)
+            @test by_rate(y, Inf) == -Inf
+            @test by_log_rate(y, Inf) == -Inf
+        end
+        @test by_log_rate(3, 800.0) == -Inf
+        @test by_log_rate(3, floatmax(Float64)) == -Inf
+        @test by_log_rate(3, -800.0) ≈ -2400.0 + offset
+        expected = 3 * log(2.0) - 2.0 + offset
+        @test by_rate(3, 2.0) ≈ expected
+        @test by_log_rate(3, log(2.0)) ≈ expected
+        @test isnan(by_rate(3, NaN))
+        @test isnan(by_log_rate(3, NaN))
+    end
+end
+
 @testset "count objects split logpdf into logkernel and data-only lognormalizer" begin
     # `logpdf == logkernel + lognormalizer` on every HAVE route (`logpdf` is
     # written out, so equal to rounding). The normalizer
