@@ -6914,7 +6914,7 @@ Base.@nospecializeinfer function _kernel_bound_pairs(@nospecialize(spec::KernelS
 end
 
 """
-    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> callable
+    prepare(spec::KernelSpec; have, want, passes=(), bound=(;), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> callable
 
 Prepare an authored kernel. With a non-empty `bound` NamedTuple
 (`bound = (; X, y)`), the [`partial_evaluation`](@ref) pre-pass runs first:
@@ -6936,6 +6936,8 @@ reuses the plan and compiled code of earlier bindings and runs only the
 data-only subgraph on the new values (see `prepare` on a `Graph`), so binding
 per request needs no caller-held cache; [`prepare!`](@ref) with a
 [`PreparationCache`](@ref) gives that reuse an explicit lifetime.
+To share data-only results across preparations of one binding, pass the
+same [`BindingCache`](@ref) as `binding_cache` to each `prepare`.
 
 The default `on_error = nothing` preserves authored assertions and throws.
 Opt in with `on_error = :ignore` to replace visible `throw(...)` sites in
@@ -6959,7 +6961,7 @@ its port's value: `want = (curve = :curve, count = :n)` returns
 """
 function prepare(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                  want = _KERNEL_DEFAULT_BOUNDARY, passes = (),
-                 bound = NamedTuple(), on_error = nothing,
+                 bound = NamedTuple(), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
                  type_stability_level = nothing, branch_arms = nothing,
                  simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
@@ -6975,7 +6977,7 @@ function prepare(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
                 have = _kernel_selected_values(spec, have, spec.have_names, :have),
                 want = _kernel_selected_values(spec, flat_want, spec.want_names, :want),
                 passes = passes, bound = _kernel_bound_pairs(spec, bound),
-                on_error = on_error, exemplars, _data_cache, _nonallocating = selection)
+                on_error = on_error, exemplars, binding_cache, _data_cache, _nonallocating = selection)
             prepared = prepare(plan(spec; have = have, want = flat_want); passes = passes,
                                on_error = on_error, exemplars, _nonallocating = selection)
             have === _KERNEL_DEFAULT_BOUNDARY || return prepared

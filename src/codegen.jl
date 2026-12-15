@@ -12528,8 +12528,8 @@ function _nonallocating_body(ast::Expr)
 end
 
 """
-    prepare(p::Plan; passes=(), bound=(), on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
-    prepare(g::Graph; have, want, passes=(), bound=(), on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+    prepare(p::Plan; passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
+    prepare(g::Graph; have, want, passes=(), bound=(), binding_cache=nothing, on_error=nothing, exemplars=nothing, type_stability=nothing, type_stability_level=nothing) -> PreparedKernel
 
 Ergonomic composition of `plan -> lower -> transform -> compile`. `passes` is a
 tuple of AST passes applied before compilation.
@@ -12552,6 +12552,9 @@ compilation. The graph holds these entries, so they live as long as the graph,
 a mutation of the graph starts afresh, and they keep no bound values. Passes
 that are not singletons (closures) are not retained: such a binding is
 prepared afresh. A `Plan` is always prepared afresh.
+
+Pass a [`BindingCache`](@ref) as `binding_cache` to share eligible data-only
+results across preparations that use the same fixed data.
 
 `exemplars = (x, ...)` opts into native type evidence from one value per
 remaining positional HAVE port. Native calls then require those exact input
@@ -12657,7 +12660,7 @@ which writes `[ReactiveKernels] type_stability = "error"` to its
 `LocalPreferences.toml`. A keyword applies to the preparations its call makes,
 nested ones included, and cached preparations are kept per setting.
 """
-function prepare(p::Plan; passes = (), bound = (), on_error = nothing,
+function prepare(p::Plan; passes = (), bound = (), binding_cache = nothing, on_error = nothing,
                  exemplars = nothing, type_stability = nothing,
                  type_stability_level = nothing, branch_arms = nothing,
                  simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
@@ -12665,8 +12668,9 @@ function prepare(p::Plan; passes = (), bound = (), on_error = nothing,
     _with_branch_arms(branch_arms) do
     _with_settings(simplify, bound_statistics) do
         _with_type_stability(type_stability, type_stability_level) do
+            data = _binding_preparation(binding_cache, _data_cache, on_error)
             kernel = _prepare_plan(p; passes = passes, bound = bound, on_error = on_error,
-                                   exemplars, _data_cache, _nonallocating)
+                                   exemplars, _data_cache = data, _nonallocating)
             kernel isa _NonallocatingSelected &&
                 return _prepare_selected_nonallocating(_nonallocating, kernel.plan,
                                                        exemplars, passes)
@@ -12789,7 +12793,7 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
         Tuple(p.want), p, native_ast, recipes; exact_signature)
 end
 
-function prepare(g::Graph; have = (), want = (), passes = (), bound = (),
+function prepare(g::Graph; have = (), want = (), passes = (), bound = (), binding_cache = nothing,
                  on_error = nothing, exemplars = nothing, type_stability = nothing,
                  type_stability_level = nothing, branch_arms = nothing,
                  simplify = nothing, bound_statistics = nothing, _data_cache = nothing,
@@ -12801,10 +12805,11 @@ function prepare(g::Graph; have = (), want = (), passes = (), bound = (),
         _with_type_stability(type_stability, type_stability_level) do
             _reuses_bound_preparation(binding, passes) &&
                 return _graph_bound_preparation(g, haves, wants, passes, binding, on_error;
-                    _data_cache, exemplars, _nonallocating)
+                    _data_cache = _binding_preparation(binding_cache, _data_cache, on_error),
+                    exemplars, _nonallocating)
             p = plan(g; have = haves, want = wants)
             prepare(p; passes = passes, bound = binding, on_error = on_error, exemplars,
-                _data_cache, _nonallocating)
+                binding_cache, _data_cache, _nonallocating)
         end
     end
     end

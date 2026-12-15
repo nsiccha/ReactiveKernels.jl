@@ -166,6 +166,88 @@ end
 # its own evaluation.
 @inline _shared_table(table, ::Type, ::Type, ::Type) = nothing
 
+"""
+    BindingCache()
+
+Share results of pure, data-only helpers and indexing across bound
+[`prepare`](@ref) calls. For example, create `cache = BindingCache()` and
+validate each row of a plate with
+`prepare(child; bound = (; row), binding_cache = cache)(stand_in)`.
+Then call `prepare(parent; bound = (; rows), binding_cache = cache)`.
+
+Only selected data-only operations with concrete results participate.
+Reuse requires matching operations, captures, settings and typed arguments.
+Dense arrays of primitive numbers can match by value. Other objects must be
+identical. A miss runs the operation normally. Keep stand-ins positional
+so they stay live. Calling a prepared kernel never consults this cache.
+
+The cache retains operands and results for its lifetime. Keep bound data,
+captures and shared values read-only and use a fresh cache for each binding.
+[`PreparationCache`](@ref) separately reuses programs across bindings.
+"""
+struct BindingCache
+    lock::ReentrantLock
+    tables::Dict{Any,Any}
+end
+BindingCache() = BindingCache(ReentrantLock(), Dict{Any,Any}())
+
+# A runtime input of a data-prefix program only. The graph's program cache
+# never owns this object. A splice copies the operation, including its
+# captures, even when it renames every input and output and adds a CSE key.
+struct _BindingContext
+    cache::BindingCache
+    settings::Tuple{Bool,Bool,Bool,Symbol,Bool,Bool,Bool,Bool}
+end
+
+struct _BindingCall{F}
+    f::F
+end
+
+# Compare dense arrays of plain numbers by value after the identity lookup.
+# Other objects can carry semantics that isequal ignores (e.g. the fields of
+# an AbstractArray wrapper). The concrete argument tuple type separates
+# Julia dispatch even when isequal(1, 1.0).
+_binding_operand(x) = _SameObject(x)
+_binding_operand(x::Array{T}) where {T} =
+    isconcretetype(T) && T <: _PartialPlateScalar ? x : _SameObject(x)
+
+@inline function (call::_BindingCall)(ctx::_BindingContext, args::Vararg{Any,N}) where {N}
+    f = call.f
+    R = _promote_op(f, map(typeof, args)...)
+    isconcretetype(R) || return f(args...)
+    objects = _shared_objects(args)
+    key = map(_binding_operand, args)
+    cache = ctx.cache
+    slot = (ctx.settings, _SameObject(f), typeof(args))
+    @lock cache.lock begin
+        table = get!(cache.tables, slot) do
+            _shared_table(nothing, typeof(objects), typeof(key), R)
+        end
+        typed = table::_SharedTable{typeof(objects),typeof(key),R}
+        _shared_result(f, typed, objects, key, args)::R
+    end
+end
+
+# Leave structural operations, field reads, arithmetic rewrites and nodes
+# lifted speculatively from behind live guards to their usual lowering.
+function _binding_candidate(r::Recipe, speculative)
+    (r.effectful || isempty(r.inputs) || length(r.outputs) != 1 ||
+        haskey(speculative, r.id)) && return false
+    r.op === getindex && return true
+    _shared_call_op(r.op) || return false
+    r.op isa _KernelSourceOp || return true
+    source = r.source
+    source isa Expr || return false
+    source.head === :ref && return true
+    source.head === :call || return false
+    # The native cell analysis requires capture-free source because it
+    # rewrites the expression. Here the original operation runs intact.
+    captures = _source_capture_names(getfield(r.op, :f))
+    isempty(captures) && return _shared_package_call(r)
+    callee = first(source.args)
+    callee in captures || _shared_call_op(_cell_binding(callee, r.op.mod))
+end
+
 # Borrowed arguments. In a position residual a cell's dotted call or slice fills
 # a lane slot (`_lower_authored_plate_loop_native!`, `_plate_nested_native!`):
 # one buffer, rewritten by every cell. A shared call that reads such a value
