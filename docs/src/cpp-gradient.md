@@ -64,27 +64,21 @@ unit does not conflict with it.
 Since 0.1.595 the stored value and output record are `__restrict`, so Enzyme
 need not copy a constant input it read.
 
-Building a gradient entry requires the Enzyme plugin to resolve the
-autodiff call. The maintained exporter (`benchmark/cpp_export/export.py`)
-runs that pass. The C it writes needs no plugin.
+The exporter (`benchmark/cpp_export/export.py`) runs the Enzyme plugin
+to resolve the autodiff call. The resulting C needs no plugin.
 
-Since ReactiveKernels 0.2.31, gradient entries pass the workspace as a
-constant (`enzyme_const`), even when the caller supplies a null workspace.
-The runtime registers its allocator and deallocator together. This requires
-static libEnzyme `f413cd6f` or later. The build required for called bodies
-(`8c0a239e`, below) includes this fix.
+Since ReactiveKernels 0.2.31, passing the workspace as `enzyme_const`
+requires static libEnzyme `f413cd6f` or later, even for a null workspace.
+The build for called bodies (`8c0a239e`, below) includes this fix.
 
-A program that calls the gradient entry many times, such as a sampler, can
-let Enzyme reuse its memory. `export.py
---enzyme-option=-enzyme-pool-allocations=caller` (ReactiveKernels 0.1.600,
-libEnzyme `58f5a678` or later) also defines `RK_CPP_ENZYME_POOL`, so each
-workspace holds an Enzyme pool: made at its first gradient call, passed as
-`enzyme_pool, pool` and destroyed by `name_workspace_free`. Enzyme takes its
-caches and shadows from the pool, which keeps freed blocks for the next call;
-a call without a workspace uses `malloc`. Gradients are unchanged, and the C
-needs only the C allocator, memory functions and thread-local storage, so it
-builds wherever the C does. A build running the plugin itself defines the
-macro beside the option.
+For repeated calls, use `export.py --enzyme-option=-enzyme-pool-allocations=caller`
+(ReactiveKernels 0.1.600, libEnzyme `58f5a678` or later). This defines
+`RK_CPP_ENZYME_POOL`. If you run the plugin yourself, define that macro
+alongside the option. Each workspace creates a pool on its first gradient
+call, passes it as `enzyme_pool, pool` and destroys it in `name_workspace_free`.
+Enzyme reuses freed blocks for caches and shadows. Without a workspace it
+uses `malloc`. Gradients are unchanged. The exported C needs only the C
+allocator, memory functions and thread-local storage.
 
 The bare `-enzyme-pool-allocations` (libEnzyme `e1fb0f5d` or later) keeps one
 pool per thread instead; its C calls glibc's `malloc_usable_size` and
