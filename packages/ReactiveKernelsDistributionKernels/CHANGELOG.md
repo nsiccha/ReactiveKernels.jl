@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.38
+
+- Hidden Markov state posteriors normalize the smoothed probabilities at
+  each step. This prevents row sums from drifting away from one on long
+  sequences. Filtered log probabilities and path sampling are unchanged.
+
 ## 0.1.37
 
 - For any finite nonnegative integer count, Poisson `logpdf` and `logkernel`
