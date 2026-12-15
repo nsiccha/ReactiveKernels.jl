@@ -128,8 +128,8 @@ values in and out. The operations are the C++ list above, each with Julia's
 formula: `inv`, integer powers and real powers follow Julia's algorithms,
 signs of zero included. `ComplexF32`, division by a complex number, complex
 elementary functions and ordering comparisons raise `JSEmissionError`. The
-module computes the transforms itself (radix 2, or Bluestein's algorithm for
-other lengths) and raises the failures of the table above as `JuliaError`s.
+module bundles [dsp-collection](https://github.com/chdh/dsp-collection-js)
+for offline transforms and raises the failures above as `JuliaError`s.
 
 ## Gradients
 

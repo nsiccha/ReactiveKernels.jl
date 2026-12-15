@@ -1,6 +1,6 @@
 {
   "private": true,
-  "description": "Pinned JavaScript (stdlib-js special functions, the @reside-ic/dopri ODE integrator) that ReactiveKernels.js_source copies into emitted JavaScript modules. Regenerate with build.mjs; see README.md.",
+  "description": "Pinned JavaScript (stdlib-js special functions, the @reside-ic/dopri ODE integrator, dsp-collection FFTs) that ReactiveKernels.js_source copies into emitted JavaScript modules. Regenerate with build.mjs; see README.md.",
   "type": "module",
   "dependencies": {
     "@reside-ic/dopri": "1.0.1",
@@ -11,6 +11,7 @@
     "@stdlib/math-base-special-erfcx": "0.3.1",
     "@stdlib/math-base-special-gamma": "0.3.1",
     "@stdlib/math-base-special-gammaln": "0.3.1",
+    "dsp-collection": "1.0.1",
     "esbuild": "0.28.2"
   }
 }
