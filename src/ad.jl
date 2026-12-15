@@ -1057,14 +1057,26 @@ _ad_na_owned_seed(x::LinearAlgebra.Cholesky) = copy(x)
 _ad_na_owned_seed(x::LinearAlgebra.LowerTriangular{T,Matrix{T}}) where {T} =
     LinearAlgebra.LowerTriangular(copy(parent(x)))
 
+# Taking table[1:n] asks Julia for an element type for the entire tuple.
+# Inferring that slice can overflow the stack on wide, heterogeneous step
+# tables. Copy the original entries as-is, including the cache references.
+Base.@nospecializeinfer function _ad_na_step_prefix(@nospecialize(table::Tuple), n::Int)
+    entries = Vector{Any}(undef, n)
+    for i in 1:n
+        entries[i] = table[i]
+    end
+    Tuple(entries)
+end
+
 # Only the primal uses the appended sweeps.
 # Seed and copy just the original steps for differentiation.
 _ad_na_ordered(k::NonAllocatingKernel) = k
 function _ad_na_ordered(k::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where
         {F<:_SweptBody,K,O,C,A,IN,OUT,S}
     n = k.f.steps
-    NonAllocatingKernel{S}(k.f.ordered, k.constants, k.callables[1:n],
-        k.caches[1:n], k.cache_apply, k.inputs, k.outputs, k.plan, k.f.ordered_ast)
+    _nonallocating_kernel(S, k.f.ordered, k.constants,
+        _ad_na_step_prefix(k.callables, n), _ad_na_step_prefix(k.caches, n),
+        k.cache_apply, k.inputs, k.outputs, k.plan, k.f.ordered_ast)
 end
 
 # A plate whose cells return arrays keeps its cell kernel in its slot (the
