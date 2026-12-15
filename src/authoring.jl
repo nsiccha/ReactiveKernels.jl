@@ -212,6 +212,13 @@ struct _KernelSignatureCallable{F,S}
     signature::S
 end
 
+# An ordinary function with the same argument layout as a kernel wrapper.
+# It has no graph boundary and reports Julia call errors.
+struct _CompiledHelper{F,S} <: Function
+    target::F
+    signature::S
+end
+
 Base.copy(callable::_KernelSignatureCallable{<:BorrowedBatchedKernel}) =
     _KernelSignatureCallable(copy(callable.target), callable.signature)
 Base.copy(callable::_KernelSignatureCallable{<:_ScheduledBatchedKernel}) =
@@ -232,9 +239,10 @@ function Base.show(io::IO, callable::_KernelSignatureCallable)
 end
 
 @generated function _kernel_signature_invoke(
-    callable::_KernelSignatureCallable{F,S}, args::A,
+    callable::Union{_KernelSignatureCallable{F,S},_CompiledHelper{F,S}}, args::A,
     kwargs::NamedTuple{N,KT},
 ) where {F,S,A,N,KT}
+    helper = callable <: _CompiledHelper
     positional_names, keyword_names, default_mask = S.parameters[1:3]
     positional_count = length(positional_names)
     supplied_count = length(A.parameters)
@@ -246,6 +254,7 @@ end
     end
     unknown = Tuple(name for name in N if !(name in keyword_names))
     if !isempty(unknown)
+        helper && return :(throw(MethodError(Core.kwcall, (kwargs, callable, args...))))
         accepted = join(string.(keyword_names), ", ")
         message = isempty(accepted) ?
                   "kernel does not accept keyword arguments; got $(unknown)" :
@@ -258,8 +267,13 @@ end
     # Dispatch on supplied positionals precedes default evaluation in Julia.
     for index in 1:supplied_count
         T = declared_types[index]
-        T === Any || push!(body.args,
-            :($(_AuthoredInputCheck{T,positional_names[index]}())(args[$index])))
+        T === Any && continue
+        if helper
+            push!(body.args, :(args[$index] isa $T || throw(MethodError(callable, args))))
+        else
+            push!(body.args,
+                :($(_AuthoredInputCheck{T,positional_names[index]}())(args[$index])))
+        end
     end
     resolved = Symbol[]
     defaults = :(getfield(getfield(callable, :signature), :defaults))
@@ -278,8 +292,12 @@ end
     for index in (supplied_count + 1):positional_count
         T = declared_types[index]
         value = resolved[index]
-        T === Any || push!(body.args,
-            :($(_AuthoredInputCheck{T,positional_names[index]}())($value)))
+        T === Any && continue
+        if helper
+            push!(body.args, :($value isa $T || throw(MethodError(callable, ($(resolved...),)))))
+        else
+            push!(body.args, :($(_AuthoredInputCheck{T,positional_names[index]}())($value)))
+        end
     end
     for (keyword_index, name) in enumerate(keyword_names)
         index = positional_count + keyword_index
@@ -299,6 +317,14 @@ end
         (T === Any || supplied_index === nothing) || push!(body.args,
             :($value isa $T || throw(TypeError(:keyword, $(string(name)), $T, $value))))
         push!(resolved, value)
+    end
+    if helper
+        for (k, name) in enumerate(keyword_names)
+            index = positional_count + k
+            T = declared_types[index]
+            T === Any || name in N || push!(body.args,
+                :($(resolved[index]) isa $T || throw(MethodError(callable, ($(resolved...),)))))
+        end
     end
     target = :(getfield(callable, :target))
     push!(body.args, :(return $target($(resolved...))))
@@ -4473,14 +4499,22 @@ Base.@nospecializeinfer function _kernel_source_function(@nospecialize(f), sourc
     # Julia owns shared lexical cells too: retain their exact read/write and
     # undefined-binding behavior rather than reconstructing Box operations.
     # Such a closure keeps the type every build of its source shares.
-    params = source.args[1]
-    params = params isa Expr && params.head === :tuple ? params.args : Any[params]
     if _kernel_source_native_scope(source.args[2]) ||
        any(value -> value isa Core.Box, values(captures))
         native = _kernel_shared_closure(f, source)
         T = _KernelSource{typeof(captures),Nothing,typeof(native)}
         return _kernel_new_instance(T, (captures, nothing, native))::_KernelSource
     end
+    _kernel_compiled_source(captures, source, mod)
+end
+
+# Graph construction can supply the free bindings directly, without first
+# creating a closure to hold them.
+Base.@nospecializeinfer function _kernel_compiled_source(
+        @nospecialize(captures::NamedTuple), source::Expr, mod::Module)
+    names = keys(captures)
+    params = source.args[1]
+    params = params isa Expr && params.head === :tuple ? params.args : Any[params]
     companion = compile(_kernel_hygienic_source(source, names, params, mod))
     T = _KernelSource{typeof(captures),typeof(companion),Nothing}
     _kernel_new_instance(T, (captures, companion, nothing))::_KernelSource
@@ -6165,11 +6199,7 @@ function _kernel_call_signature_expr(positional, keywords)
     ))
 end
 
-function _kernel_named_signature(signature)
-    signature isa Expr && signature.head === :call || return nothing
-    name = first(signature.args)
-    name isa Symbol || throw(ArgumentError(
-        "@kernel function name must be a symbol, got $(repr(name))"))
+function _kernel_signature_arguments(signature)
     positional_raw = Any[]
     keyword_raw = Any[]
     for argument in signature.args[2:end]
@@ -6198,6 +6228,15 @@ function _kernel_named_signature(signature)
             "@kernel signature repeats port :$(argument.name)"))
         push!(seen, argument.name)
     end
+    positional, keywords
+end
+
+function _kernel_named_signature(signature)
+    signature isa Expr && signature.head === :call || return nothing
+    name = first(signature.args)
+    name isa Symbol || throw(ArgumentError(
+        "@kernel function name must be a symbol, got $(repr(name))"))
+    positional, keywords = _kernel_signature_arguments(signature)
     inputs = Tuple{Symbol,Any}[
         (argument.name, argument.type_expr)
         for argument in (positional..., keywords...)

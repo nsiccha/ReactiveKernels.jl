@@ -1,0 +1,116 @@
+@inline function (f::_CompiledHelper)(args...; kwargs...)
+    _kernel_signature_invoke(f, args, NamedTuple(kwargs))
+end
+
+# Resolve annotations as names or type applications. A call in a signature
+# would execute provider code at build time.
+function _helper_type(ex, mod, bindings)
+    ex === nothing && return Any
+    ex isa Type && return ex
+    if Meta.isexpr(ex, :curly)
+        base = _helper_type(first(ex.args), mod, bindings)
+        return Core.apply_type(base, (_helper_type(a, mod, bindings) for a in ex.args[2:end])...)
+    end
+    T = _helper_binding(ex, mod, bindings)
+    T isa Type || throw(ArgumentError("compile_helper cannot resolve the type `$ex`"))
+    T
+end
+
+function _helper_binding(ex, mod, bindings)
+    if ex isa Symbol
+        haskey(bindings, ex) && return getfield(bindings, ex)
+        return isdefined(mod, ex) ? getglobal(mod, ex) : nothing
+    elseif ex isa GlobalRef
+        return _kernel_resolve_binding(mod, ex)
+    elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
+        parent = _helper_binding(ex.args[1], mod, bindings)
+        name = ex.args[2].value
+        parent isa Module && name isa Symbol && isdefined(parent, name) &&
+            return getglobal(parent, name)
+    end
+    nothing
+end
+
+# Each default and the body have their own lexical scope. In particular a
+# default can read an outer binding hidden in the body by a later argument.
+function _helper_record(params, body, mod, bindings)
+    mentioned = _kernel_mentioned_names!(Set{Symbol}(), body)
+    names = Tuple(n for n in keys(bindings) if n in mentioned && !(n in params))
+    captures = NamedTuple{names}(Tuple(getfield(bindings, n) for n in names))
+    arguments = Expr(:tuple, params...)
+    source = Expr(:->, arguments, body)
+    if _kernel_source_native_scope(body)
+        _constructor_can_lift(source) || throw(ArgumentError(
+            "compile_helper needs read-only nested functions with simple arguments; " *
+            "this scope requires native Julia closure lowering"))
+        locals = union!(Set{Symbol}(names), params)
+        source = Expr(:->, arguments, _constructor_lift(body, locals, mod))
+    end
+    _kernel_compiled_source(captures, source, mod)
+end
+
+"""
+    compile_helper(def::Expr; mod::Module, bindings::NamedTuple = (;)) -> Function
+
+Build a callable from one named Julia function definition supplied as a value.
+The caller can immediately invoke it or pass it as a callback. The name in
+`def` is never installed in `mod`. Free names read the supplied `bindings`
+and then globals of `mod`. Each build holds its own values.
+
+For example, `compile_helper(:(shift(x; offset) = leaf(x) .+ offset);
+mod = @__MODULE__, bindings = (; leaf = identity))` returns a function that
+accepts a required keyword `offset`.
+
+Use ordinary named arguments with optional type names and defaults. Keywords
+may be required. Read-only lambdas and generators can capture arguments and
+`let` bindings. Multiple methods, `where` parameters, varargs, macros and
+nested functions that reassign outer variables are unsupported. Supply
+trusted code only. Calls execute the Julia operations in the definition.
+
+Use [`@kernel`](@ref) for a graph with named inputs and outputs. A helper
+called in a kernel is translated within each exporter's supported subset.
+"""
+function compile_helper(def::Expr; mod::Module, bindings::NamedTuple = (;))
+    def.head in (:function, :(=)) && length(def.args) == 2 &&
+        Meta.isexpr(def.args[1], :call) && !isempty(def.args[1].args) &&
+        def.args[1].args[1] isa Symbol || throw(ArgumentError(
+            "compile_helper expects one definition `function name(args...) ... end` or `name(args...) = ...`"))
+    sig, body = def.args
+    positional, keywords = _kernel_signature_arguments(sig)
+    p = Tuple(a.name for a in positional)
+    k = Tuple(a.name for a in keywords)
+    arguments = (positional..., keywords...)
+    mask = Tuple(a.has_default for a in arguments)
+    types = Tuple{(_helper_type(a.type_expr, mod, bindings) for a in arguments)...}
+    names = (p..., k...)
+    defaults = map(eachindex(arguments)) do i
+        a = arguments[i]
+        a.has_default || return _KERNEL_REQUIRED_ARGUMENT
+        _helper_record(names[1:i-1], a.default_expr, mod, bindings)
+    end
+    signature = _kernel_call_signature(Val(p), Val(k), Val(mask), Tuple(defaults), types)
+    target = _helper_record(names, _traceable_tail_body(body, sig, "compile_helper"), mod, bindings)
+    _CompiledHelper(target, signature)
+end
+
+# The source readers bind positional and keyword defaults in the same order
+# as native calls. Pass them the actual source records: both emitters already
+# know how to read their qualified bodies and per-instance capture fields.
+function _provided_source(f::_CompiledHelper{F,S}, types) where {F,S}
+    p, k, mask, declared = S.parameters[1:4]
+    n = length(types)
+    n <= length(p) && all(mask[n+1:length(p)]) || return nothing
+    all(i -> types[i] <: declared.parameters[i], 1:n) || return nothing
+    names = (p..., k...)
+    function declaration(i)
+        T = declared.parameters[i]
+        formal = T === Any ? names[i] : Expr(:(::), names[i], QuoteNode(T))
+        mask[i] || return formal
+        default = Expr(:call, QuoteNode(f.signature.defaults[i]), names[1:i-1]...)
+        Expr(:kw, formal, default)
+    end
+    keywords = Tuple(declaration(length(p) + i) for i in eachindex(k))
+    defaults = Tuple(declaration(i) for i in n+1:length(p))
+    body = Expr(:call, QuoteNode(f.target), names...)
+    (p[1:n], body, @__MODULE__, nothing, NamedTuple(), false, keywords, nothing, defaults)
+end

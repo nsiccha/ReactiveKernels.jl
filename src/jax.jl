@@ -5357,6 +5357,13 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
     f = head isa Symbol && _jax_has_local(ctx, head) ? _jax_local_callable(ctx, head) :
         _jax_local_rooted(ctx, head) ? _jax_callable(_jax_expr(ctx, head)) :
         _jax_resolve(ctx, head)
+    if f === _KernelSource && isempty(kwargs)
+        lifted = _translation_lambda(positional)
+        lifted === nothing && _jax_error("unrecognized source record constructor", _jax_where(ctx))
+        lambda, captures, mod = lifted
+        inputs = _PyVal[_jax_expr(ctx, x) for x in Base.values(captures)]
+        return _jax_source_expr(ctx, lambda, keys(captures), inputs, mod, nothing)
+    end
     f isa ADValueAndGradientKernel && return _jax_value_and_gradient(ctx, f, positional, kwargs)
     if isempty(kwargs) && isempty(ctx.locals)
         structural = _jax_structural_call(ctx, f, positional)
@@ -5696,6 +5703,20 @@ function _jax_lambda_expr(ctx::_JaxContext, ex)
                                                write_error)), static)
 end
 _jax_expr(ctx::_JaxContext, ::Val{:->}, ex) = _jax_lambda_expr(ctx, ex)
+
+# _constructor_lambda emits a record at the point where Julia creates the
+# closure. Both emitters read its fields in the outer scope, then bind those
+# values under the companion's hygienic names in a fresh lambda scope.
+function _translation_lambda(args)
+    length(args) == 3 && args[2] isa QuoteNode && args[3] === nothing &&
+        Meta.isexpr(args[1], :call, 2) && args[1].args[1] isa Type{<:NamedTuple} &&
+        Meta.isexpr(args[1].args[2], :tuple) || return nothing
+    fields, expressions = args[1].args
+    record = _KernelSource(fields(Tuple(expressions.args)), args[2].value, nothing)
+    params, body, captures = _jax_op_body(record)
+    lambda = Expr(:->, Expr(:tuple, params...), body)
+    lambda, captures, _jax_record_module(record)
+end
 
 function _jax_call_positional(ctx::_JaxContext, f::_JaxLambda, args::Vector{_PyVal})
     f.write_error === nothing || throw(JAXEmissionError(f.write_error))
