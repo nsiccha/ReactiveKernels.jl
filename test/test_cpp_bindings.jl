@@ -79,6 +79,7 @@ end
 @kernel cb_record(t::Tuple{Float64,Float64}) = begin
     y = t[1] * t[2]
 end
+@kernel cb_labels(g::Vector{String}) = n = length(sort(unique(g)))
 # A record-ABI gradient entry: a data matrix times the active vector.
 @kernel cb_basis(q::Vector{Float64}, basis::Matrix{Float64}, s::Float64) = begin
     lp = begin
@@ -119,6 +120,7 @@ record_entries() = [
     cpp_entry(aggregate_matrix; want = :result, name = :agg_matrix),
     cpp_entry(cb_mask; want = (:above, :flipped), name = :cb_mask),
     nested_output_entries()...,
+    cpp_entry(cb_labels; want = :n, name = :cb_labels),
 ]
 gradient_entries() = [
     cpp_entry(cb_density; want = :lp, name = :cb_density, gradient = (:q, :w)),
@@ -205,6 +207,20 @@ cat("inputs_unchanged|", identical(serialize(q, NULL), before), "\n", sep = "")
 const R_RECORD_CHECKS = raw"""
 calls <- function(f) as.integer(Sys.getenv(paste0("RK_CALLS_", f), "0"))
 flag <- function(key, x) cat(key, "|", isTRUE(x), "\n", sep = "")
+labels <- function(g) call("rk_r_cb_labels", list(g = g))
+out("labels", labels(c("z", "", "\u00e9", "e\u0301", "\U0001f600", "z", "", "\u03b1")))
+out("labels_empty", labels(character()))
+out("labels_latin", labels(c("\u00e9", iconv("\u00e9", "UTF-8", "latin1"))))
+fails("labels_type", labels(list("z")))
+fails("labels_na", labels(c("z", NA_character_)))
+bad <- "\xff"
+Encoding(bad) <- "UTF-8"
+fails("labels_invalid", labels(bad))
+Encoding(bad) <- "bytes"
+fails("labels_bytes", labels(bad))
+outside <- rawToChar(as.raw(c(0xf4, 0x90, 0x80, 0x80)))
+Encoding(outside) <- "UTF-8"
+fails("labels_outside", labels(outside))
 single <- call("rk_r_only_rows", list(n = 0))
 mixed <- call("rk_r_prep", list(n = 3))
 flag("prepared", identical(single, list(numeric())) &&
@@ -304,6 +320,8 @@ numbers(table, key) = parse_values(table[key][1])
 # hex floats print alike; structure checks print TRUE or FALSE.
 function record_checks(t, host)
     @testset "$host record bindings" begin
+        @test number(t, "labels") == native(cb_labels, :n, ["z", "", "é", "e\u0301", "😀", "z", "", "α"])
+        @test number(t, "labels_empty") == 0
         @test t["prepared"][1] == "TRUE"
         @test number(t, "consumed") == native(read_rows, :total, [Int64[1, 2, 3]])
         @test t["packed"][1] == "TRUE"
@@ -651,6 +669,12 @@ end
             end
             t = results(text)
             record_checks(t, "R")
+            @test number(t, "labels_latin") == 1
+            @test occursin("character vector", t["labels_type"][1])
+            @test occursin("non-missing text", t["labels_na"][1])
+            @test occursin("non-missing text", t["labels_bytes"][1])
+            @test occursin("UTF-8", t["labels_invalid"][1])
+            @test occursin("UTF-8", t["labels_outside"][1])
             @test t["transition_count"][1] == "agg_transition: an unnamed list for input 'pair' holds its 2 fields in order, not 1"
             @test t["transition_not_list"][1] == "agg_transition: input 'pair' must be a list"
             @test t["transition_not_matrix"][1] == "agg_transition: input 'bank' must be a matrix"
@@ -850,6 +874,12 @@ out('int32', rk.cb_int32({ a: 2147483647, b: 1 }));
 out('sign', rk.cb_sign({ x: -1 }));
 out('prototype_name', rk.__proto__({ x: 1 }));
 out('count', rk.cb_count({ v: [1n, 2n, 3n] }));
+out('labels', rk.cb_labels({ g: ['z', '', 'é', 'e\u0301', '😀', 'z', '', 'α'] }));
+out('labels_empty', rk.cb_labels({ g: [] }));
+out('labels_nul', rk.cb_labels({ g: ['a', 'a\0', 'a\0b', 'a\0b'] }));
+fails('labels_type', () => rk.cb_labels({ g: ['z', 1] }));
+fails('labels_invalid', () => rk.cb_labels({ g: ['\ud800', '\ufffd'] }));
+out('labels_again', rk.cb_labels({ g: ['z', 'a', 'z'] }));
 out('uint64', rk.cb_uint64({ x: new BigUint64Array([2n ** 64n - 1n, 0n]), offset: 1n }));
 out('uint32', rk.cb_uint32({ x: new Uint32Array([2 ** 32 - 1, 0]), offset: 1 }));
 fails('uint64_negative', () => rk.cb_uint64({ x: [-1n], offset: 0n }));
@@ -967,6 +997,9 @@ if (gradient) {
                 t[key][1] = join(bits(key), ",")  # hex bit patterns, as R prints them
             end
             record_checks(t, "Node")
+            @test number(t, "labels_nul") == 3
+            @test t["labels_type"][2] == t["labels_invalid"][2] == "TypeError"
+            @test number(t, "labels_again") == 2
             @test t["transition_positional"] == t["transition_bank"]
             @test t["transition_count"][1] == "agg_transition: an array for input 'pair' holds its 2 fields in order, not 1"
             @test t["transition_not_object"][1] == "agg_transition: input 'pair' must be an object or an array"

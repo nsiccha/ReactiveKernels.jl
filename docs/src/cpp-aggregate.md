@@ -1,9 +1,9 @@
 # Aggregate C records
 
-With `runtime=:portable`, a tuple, matrix, nested array or complex input or result, or multiple WANTs,
-selects a record interface:
+With `runtime=:portable`, a tuple, matrix, nested array, complex value,
+`Vector{String}` input or multiple WANTs select a record interface:
 `int name(const name_inputs* inputs, name_outputs* outputs)`.
-Existing scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
+Numerical scalar/vector-only calls keep the signatures in [C++ source](cpp.md). Use
 `cpp_header(source)` for the matching C header, or
 `cpp_header(spec; kwargs...)` with the same options as `cpp_source`. With one
 scalar WANT, `gradient` adds an entry that takes the same input record
@@ -65,6 +65,32 @@ the numerical buffers and constructs its internal handles for the duration
 of the call; callers keep every descriptor and numerical buffer alive until
 it returns. Negative extents, overflowing extents and null pointers for
 nonempty arrays return status 1 at every level.
+
+For `Vector{String}`, the outer length counts labels. Each label has a
+`const uint8_t* data` and an `int64_t length` in bytes. The call borrows
+both the records and the bytes. Labels can share storage, contain zero
+bytes or use a null pointer when empty. String results are unsupported.
+Compare labels with other inputs or string literals. Portable interpolation
+retains only the error message template, so the emitter rejects its use
+as a search key or comparison operand.
+
+```@example cppaggregate
+@kernel group_count(g::Vector{String}) = n = length(sort(unique(g)))
+entry = cpp_entry(group_count; have=(:g,), want=:n, name=:gc_labels)
+print(cpp_header(entry))
+```
+
+This C call counts two groups in `["z", "a", "z"]`. Pointing
+`labels[2].data` at `bytes + 2` gives three on the next call.
+
+```c
+const uint8_t bytes[] = {'z', 'a', 'b'};
+gc_labels_inputs_rk_g_element labels[] = {{bytes, 1}, {bytes + 1, 1}, {bytes, 1}};
+gc_labels_inputs inputs = {{labels, 3}};
+gc_labels_outputs outputs;
+int status = gc_labels(&inputs, &outputs);
+/* On success, outputs.rk_n == 2. */
+```
 
 Numerical `StepRange`, `StepRangeLen` and `LinRange` inputs use the input-vector
 record too: pass their element values in a contiguous buffer. This is entry

@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.36
+
+- Portable C++ entries now accept `Vector{String}` inputs. Each label is a
+  borrowed byte pointer and byte count. One compiled kernel can count distinct
+  groups or look up sorted ranks for different labels on every call. R callers
+  pass a character vector and WebAssembly callers pass an array of JavaScript
+  strings. String results remain unsupported.
+
 ## 0.2.35
 
 - A `js_source` module raises Julia's `DomainError` for `sin`, `cos` and

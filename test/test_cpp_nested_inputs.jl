@@ -15,6 +15,33 @@ using ReactiveKernels, Test, Libdl
         s
     end
 end
+@kernel group_count(g::Vector{String}) = n = length(sort(unique(g)))
+
+# The result exposes the order of both arrays without exporting strings:
+# the first position of each distinct label in the full sorted array,
+# followed by the exact matches of queries in the sorted distinct levels.
+@kernel label_codes(g::Vector{String}, queries::Vector{String}) = codes = begin
+    seen = unique(g)
+    ordered = sort(g)
+    levels = sort(seen)
+    result = zeros(Int64, length(seen) + length(queries))
+    for i in eachindex(seen)
+        result[i] = searchsortedfirst(ordered, seen[i])
+    end
+    for i in eachindex(queries)
+        k = searchsortedfirst(levels, queries[i])
+        if k <= length(levels) && isequal(levels[k], queries[i])
+            result[length(seen) + i] = k
+        end
+    end
+    result
+end
+@kernel label_literal(g::Vector{String}) = hit = !isempty(g) && g[1] == "a\0b"
+@kernel label_template(g::Vector{String}, n::Int64) = hit = !isempty(g) && g[1] == "id-$n"
+@kernel label_message(g::Vector{String}) = n = begin
+    isempty(g) || error("unexpected $(g[1])")
+    length(g)
+end
 @kernel nested_cube(blocks::Vector{Vector{Vector{Float64}}}) = begin
     score = begin
         s = 0.0
@@ -100,6 +127,88 @@ function compile_source(dir, source, name; plugin = "")
         run(`$clang -O2 -fPIC -shared $ell -o $library`)
     end
     Libdl.dlopen(library)
+end
+
+const Labels = VectorRecord{VectorRecord{UInt8}}
+label_bytes(g) = [collect(codeunits(x)) for x in g]
+
+@testset "Portable string descriptors and ordering" begin
+    entry = cpp_entry(group_count; have=(:g,), want=:n, name=:group_count)
+    codes = cpp_entry(label_codes; want=:codes, name=:label_codes)
+    literal = cpp_entry(label_literal; want=:hit, name=:label_literal)
+    message = cpp_entry(label_message; want=:n, name=:label_message)
+    # The portable backend keeps only a template for an exception. Comparing
+    # its text to the input would look up the literal dollar sign and name.
+    @test prepare(label_template)(["id-1"], 1)
+    @test_throws CppEmissionError cpp_entry(label_template; want=:hit, name=:label_template)
+    @test occursin("const uint8_t* data;", cpp_header(entry))
+    @test occursin("for (int64_t rk_input_index", entry.source)
+    @test occursin("rk_cpp::order_indices<true>", entry.source)
+    @test occursin("rk_cpp::order_indices<false>", entry.source)
+    @test occursin("rk_cpp::search_first(", codes.source)
+    labels = ["z", "", "a\0b", "é", "a", "e\u0301", "α", "a\0", "é", "😀", "a", ""]
+    queries = ["", "a", "a\0", "a\0b", "b", "é", "e\u0301", "α", "😀", "\U0010ffff"]
+    cases = (["z", "a", "z"], ["z", "a", "b"], String[], [""], ["a\0b"], labels, repeat(labels, 100))
+    native = prepare(label_codes)
+    if Sys.which("c++") === nothing
+        @test_skip "compiled string checks need a C++17 compiler"
+    else
+        mktempdir() do dir
+            src = join((entry.source, codes.source, literal.source, message.source), "\n")
+            lib = compile_source(dir, src, "labels")
+            try
+                groups = Libdl.dlsym(lib, :group_count)
+                encode = Libdl.dlsym(lib, :label_codes)
+                hit = Libdl.dlsym(lib, :label_literal)
+                guard = Libdl.dlsym(lib, :label_message)
+                for g in cases
+                    # Equal strings at different addresses, including prefixes and embedded NULs.
+                    a, b = label_bytes(g), label_bytes(queries)
+                    rows, keys = record.(a), record.(b)
+                    out, matches = Ref(Int64(-1)), Ref(false)
+                    data = fill(Int64(-1), length(g) + length(queries))
+                    result = Ref((pointer(data), Int64(length(data)), Int64(-1)))
+                    GC.@preserve a b rows keys data begin
+                        @test ccall(guard, Cint, (Ref{Labels}, Ref{Int64}), record(rows), out) == (isempty(g) ? 0 : 10)
+                        @test out[] == (isempty(g) ? 0 : -1)
+                        @test ccall(groups, Cint, (Ref{Labels}, Ref{Int64}), record(rows), out) == 0
+                        @test ccall(hit, Cint, (Ref{Labels}, Ref{Bool}), record(rows), matches) == 0
+                        @test ccall(encode, Cint, (Ref{Tuple{Labels,Labels}}, Ref{Tuple{Ptr{Int64},Int64,Int64}}),
+                            (record(rows), record(keys)), result) == 0
+                    end
+                    @test out[] == length(unique(g))
+                    @test matches[] == (!isempty(g) && first(g) == "a\0b")
+                    @test data[1:result[][3]] == native(g, queries)
+                    @test (a, b) == (label_bytes(g), label_bytes(queries))
+                    @test (rows, keys) == (record.(a), record.(b))
+                end
+                bytes = collect(codeunits("abcdefgh"))
+                empty_label = VectorRecord(Ptr{UInt8}(0), Int64(0))
+                rows = [record(bytes), empty_label, record(bytes)]
+                GC.@preserve bytes rows begin
+                    out = Ref(Int64(-1))
+                    @test ccall(groups, Cint, (Ref{Labels}, Ref{Int64}), record(rows), out) == 0
+                    @test out[] == 2
+                    for address in (pointer(bytes), pointer(rows))
+                        @test ccall(groups, Cint, (Ref{Labels}, Ptr{Int64}), record(rows), Ptr{Int64}(address)) == 1
+                    end
+                    @test bytes == codeunits("abcdefgh")
+                    @test rows == [record(bytes), empty_label, record(bytes)]
+                    for bad in (VectorRecord(Ptr{UInt8}(0), Int64(1)), VectorRecord(pointer(bytes), Int64(-1)))
+                        rows[end] = bad
+                        @test ccall(groups, Cint, (Ref{Labels}, Ref{Int64}), record(rows), out) == 1
+                        @test out[] == 2
+                    end
+                    for bad in (Labels(C_NULL, 1), Labels(pointer(rows), -1), Labels(pointer(rows), typemax(Int64)))
+                        @test ccall(groups, Cint, (Ref{Labels}, Ref{Int64}), bad, out) == 1
+                        @test out[] == 2
+                    end
+                end
+            finally
+                Libdl.dlclose(lib)
+            end
+        end
+    end
 end
 
 @testset "Recursive numerical C++ input descriptors" begin
