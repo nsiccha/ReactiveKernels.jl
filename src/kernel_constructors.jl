@@ -17,6 +17,90 @@ function _constructor_input!(inputs, @nospecialize(value))
     Expr(:call, GlobalRef(Base, :getindex), _CONSTRUCTOR_ARGUMENT, length(inputs))
 end
 
+# In a generated recipe, an anonymous function that only reads its
+# surroundings can use the same source record as the enclosing recipe. Its
+# code is shared. Its environment is assembled where the lambda occurs, from
+# the argument values of that invocation (including an outer iteration).
+function _constructor_lambda(params, body, visible, mod)
+    locals = union!(copy(visible), params)
+    expr = Expr(:->, Expr(:tuple, params...), _constructor_lift(body, locals, mod))
+    names = Tuple(_kernel_free_ports(expr, visible))
+    code = compile(_kernel_hygienic_source(expr, names, params, mod))
+    fields = Expr(:call, NamedTuple{names}, Expr(:tuple, names...))
+    Expr(:call, GlobalRef(@__MODULE__, :_KernelSource), fields, QuoteNode(code), nothing)
+end
+
+# As in Julia, a comma group takes a product of the ranges before binding
+# the iteration names, whereas another `for` iterates a generator of
+# generators. Never collect either one unless the source requests it.
+function _constructor_generator(gen, visible, mod)
+    clauses, filters = _history_generator_clauses(gen)
+    vars = Symbol[v for (v, _) in clauses]
+    ranges = Any[_constructor_lift(range, visible, mod) for (_, range) in clauses]
+    one = length(vars) == 1
+    function mapper(body)
+        f = _constructor_lambda(vars, body, visible, mod)
+        one ? f : Expr(:call, GlobalRef(Base, :splat), f)
+    end
+    it = one ? only(ranges) : Expr(:call, GlobalRef(Base.Iterators, :product), ranges...)
+    if !isempty(filters)
+        it = Expr(:call, GlobalRef(Base.Iterators, :filter), mapper(only(filters)), it)
+    end
+    term = gen.args[1]
+    f = one && term === only(vars) ? GlobalRef(Base, :identity) : mapper(term)
+    Expr(:call, GlobalRef(Base, :Generator), f, it)
+end
+
+function _constructor_lift(ex, visible, mod)
+    ex isa Expr || return ex
+    head = ex.head
+    head in (:quote, :inert, :meta) && return ex
+    if head === :->
+        params = ex.args[1]
+        vars = Meta.isexpr(params, :tuple) ? params.args : Any[params]
+        return _constructor_lambda(vars, ex.args[2], visible, mod)
+    elseif head === :generator
+        return _constructor_generator(ex, visible, mod)
+    elseif head === :comprehension || head === :flatten
+        f = head === :flatten ? GlobalRef(Base.Iterators, :flatten) : GlobalRef(Base, :collect)
+        return Expr(:call, f, _constructor_lift(only(ex.args), visible, mod))
+    elseif head === :let
+        locals = copy(visible)
+        bindings = Expr(:block)
+        for binding in (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : (ex.args[1],))
+            name, value = binding.args
+            push!(bindings.args, Expr(:(=), name, _constructor_lift(value, locals, mod)))
+            push!(locals, name)
+        end
+        return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod))
+    end
+    Expr(head, Any[_constructor_lift(a, visible, mod) for a in ex.args]...)
+end
+
+# Restrict the lifting to read-only expressions with simple binders. Assignments,
+# escaping control flow and macros still need Julia's own lexical scopes.
+function _constructor_simple_binders(ex)
+    ex isa Expr || return true
+    ex.head in (:quote, :inert, :typed_comprehension, :do) && return false
+    if ex.head === :->
+        p = ex.args[1]
+        p isa Symbol || (Meta.isexpr(p, :tuple) && all(a -> a isa Symbol, p.args) &&
+                         allunique(p.args)) || return false
+    elseif ex.head === :generator
+        parts = _history_generator_clauses(ex)
+        parts === nothing && return false
+        clauses, filters = parts
+        isempty(clauses) && return false
+        isempty(filters) || (length(filters) == 1 && length(ex.args) == 2) || return false
+        all(c -> first(c) isa Symbol, clauses) && allunique(first.(clauses)) || return false
+        Meta.isexpr(first(ex.args), :(=)) && return false
+    end
+    all(_constructor_simple_binders, ex.args)
+end
+
+_constructor_can_lift(source) =
+    !_kernel_fold_term_escapes(source.args[2]) && _constructor_simple_binders(source)
+
 # _kernel_eval_construction evaluates recipe closures at top level, so they
 # have no lexical captures. An ordinary source record takes its implementation
 # from the source itself. Only a native Julia scope needs the closure value.

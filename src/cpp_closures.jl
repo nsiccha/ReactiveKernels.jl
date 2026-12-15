@@ -190,11 +190,11 @@ Base.hash(f::_CppClosure, h::UInt) = hash(_jax_strip_lnns(f.body), hash(f.params
 # A local that holds a function (`g = v -> a * v`) names it while translating.
 # It keeps one function: which one a conditional or a loop left in it is not
 # known then.
-function _cpp_bind_closure!(ctx, name, f::_CppClosure)
+function _cpp_bind_closure!(ctx, name, f::Function)
     haskey(ctx.locals, name) && _cpp_error(ctx, "local `", name, "` is assigned the function `", f,
         "` after another value; C++ emission translates a local that keeps one function")
     T = get(ctx.declarations, name, Any)
-    _CppClosure <: T || _cpp_error(ctx, "local `", name, "` is declared ", T, " and assigned the function `", f, "`")
+    f isa T || _cpp_error(ctx, "local `", name, "` is declared ", T, " and assigned the function `", f, "`")
     haskey(ctx.pending, name) && _cpp_error(ctx, "local `", name, "` is assigned the function `", f,
         "` in an arm of a conditional; C++ emission translates a local that keeps one function")
     ctx.locals[name] = f

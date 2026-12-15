@@ -65,6 +65,17 @@ using ReactiveKernels, Test
                 folds, scaled, prepare(scaled), dot, bound, checked
             end
             const FOLDS, SCALED, SCALED_PREPARED, DOT, BOUND_DOT, SCALAR = make_graphs()
+            function make_helper(bound)
+                def = :(function total(xs; scale = 1.0)
+                    let f = bound
+                        sum(x -> f(x) * scale, xs)
+                    end
+                end)
+                helper = compile_helper(def; mod = @__MODULE__, bindings = (; bound))
+                @assert helper([-2.0, 3.0]; scale = 2.0) == 10.0
+                helper
+            end
+            const TOTAL = make_helper(abs)
             end
             """)
         setup = """
@@ -152,6 +163,9 @@ using ReactiveKernels, Test
             warm(spec::RK.KernelSpec) = warm(spec.graph)
             @testset "loaded image" begin
             @test C.WAS_PRECOMPILED
+            @test (@inferred C.TOTAL([-2.0, 3.0])) == 5.0
+            @test (@inferred C.TOTAL([-2.0, 3.0]; scale = 3.0)) == 15.0
+            @test !isdefined(C, :total)
             @test C.SCALAR(2.0) == 5.0
             @test C.SCALAR(-2.0) == 2.0
             # The case under test: the image holds warm-wrapped companions.

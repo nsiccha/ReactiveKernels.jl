@@ -1015,7 +1015,7 @@ function _cpp_assign!(ctx, lhs, value)
         ctx.locals[lhs] = value
         return value
     end
-    lhs isa Symbol && value isa _CppClosure && return _cpp_bind_closure!(ctx, lhs, value)
+    lhs isa Symbol && value isa Function && return _cpp_bind_closure!(ctx, lhs, value)
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -1696,6 +1696,13 @@ function _cpp_expr(ctx, ex)
     ex isa Expr || return _cpp_literal(ctx, ex)
     if ex.head === :call
         f = _cpp_expr(ctx, ex.args[1])
+        if f === _KernelSource
+            lifted = _translation_lambda(ex.args[2:end])
+            lifted === nothing && _cpp_error(ctx, "unrecognized source record constructor")
+            lambda, captures, mod = lifted
+            locals = Dict{Symbol,Any}(n => _cpp_expr(ctx, x) for (n, x) in pairs(captures))
+            return _cpp_closure(_cpp_subcontext(ctx; mod, locals, captures = nothing), lambda)
+        end
         if f === get && length(ex.args) == 4 && ex.args[2] isa Symbol
             table = get(ctx.locals, ex.args[2], nothing)
             table isa _CppFirstPositions && return _cpp_get_position(ctx, table, ex.args[3], ex.args[4])

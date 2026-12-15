@@ -65,6 +65,43 @@ An exponent supplied at runtime, or a call through an alias such as
 `power.(x, -1)` with `power = ^`, keeps ordinary `^` dispatch. The ordinary
 operator `..` remains an ordinary call when the caller defines it.
 
+## Helpers supplied at runtime
+
+When a provider gives you a function definition as a Julia expression, pass
+it to [`compile_helper`](@ref). Supply the provider's module for global names
+and a named tuple for local values. The helper name is never installed in
+the provider's module. The builder can call the result immediately, including with
+required keywords.
+
+```@example graphs
+function build_pair(def, provider)
+    a = compile_helper(def; mod = provider, bindings = (; leaf = identity))
+    b = compile_helper(def; mod = provider, bindings = (; leaf = abs))
+    (a(-2.0; offset = 1.0), b(-2.0; offset = 1.0))
+end
+def = :(function shift(x; offset)
+    return leaf(x) .+ offset
+end)
+build_pair(def, @__MODULE__)
+```
+
+An ordinary helper can also serve as a callback. Each call here gives the
+nested function its own local `f`. The inputs can have different lengths.
+
+```@example graphs
+def = :(function center(x)
+    let f = bound
+        sum(v -> f(v), x)
+    end
+end)
+center_row = compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs))
+map(center_row, [[-2.0, 3.0], [-4.0]])
+```
+
+Use trusted definitions. Read-only lambdas and generators can capture
+arguments and `let` bindings. For a graph with selectable results, use
+`@kernel` and call the helper from a recipe.
+
 ## Boundary
 
 `have` selects supplied values; `want` selects results. A value computed in one

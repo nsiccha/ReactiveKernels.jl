@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.37
+
+- `compile_helper(def; mod, bindings)` builds a callable from a Julia
+  function definition supplied at runtime. The builder can call it immediately
+  with keywords or pass it as a callback. Each helper keeps its own bindings
+  and reads globals from `mod` without defining a method there.
+
 ## 0.2.36
 
 - Portable C++ gradient entries now pass the workspace to static Enzyme as
