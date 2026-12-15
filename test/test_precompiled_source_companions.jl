@@ -94,6 +94,20 @@ using ReactiveKernels, Test
             kernel = prepare(affine; type_stability = :error,
                              type_stability_level = :all)
             @test (@inferred kernel(2.0)) == 5.0
+            # A prepared call can succeed even when a helper is too new
+            # for the direct recipe call that the type audit infers.
+            @kernel bound_dot(data, q) = begin
+                doubled = 2 .* data
+                total = sum(doubled .* q)
+                return total
+            end
+            data = [1.0, 2.0, 3.0]
+            q = [1.0, 2.0, 3.0]
+            bound = prepare(bound_dot; bound = (; data))
+            op = last(bound.plan.recipes).op
+            @test bound(q) == 28.0
+            @test (@inferred op(2 .* data, q)) === 28.0
+            @test isempty(ReactiveKernels._uninferred_values(bound, (typeof(q),)))
             # Only a matrix term asks the binder's generator whether the
             # coefficient contains a product with a live value.
             X = [1.0 0.1; 1.0 0.2; 1.0 0.3; 1.0 0.4]

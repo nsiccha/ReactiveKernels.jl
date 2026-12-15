@@ -88,7 +88,8 @@ end
 # CategoricalArrays extends for its own element type. Each such method
 # invalidates the caller, so a process with these packages recompiles
 # lowering, `build_kernel` and gradient preparation from RK's image, about
-# 80 s for a first small model. The helpers below ask none of those methods.
+# 80 s for a first small model. The helpers below and `_zip` in core.jl ask
+# none of those methods.
 
 """`any(f, itr)` as a loop: true once `f(x)` is true for an element `x`."""
 function _any_of(f, itr)
@@ -114,10 +115,6 @@ function _sum_of(f, itr)
     end
     return total
 end
-
-"""`zip(its...)` without a call to `zip`, whose method table other packages
-extend."""
-_zip(its...) = Base.Iterators.Zip(its)
 
 """`Tuple(itr)`, collected into a `Vector{Any}` first so that no element type
 is widened."""
