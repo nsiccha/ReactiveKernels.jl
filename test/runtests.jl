@@ -103,6 +103,7 @@ const _MATRIX_CORE_TESTS = (
     "test_globalref_composition.jl",
     "test_module_replacement.jl",
     "test_graph_constructors.jl",
+    "test_kernel_construction.jl",
     "test_source_world_age.jl",
     "test_execution_sources.jl",
     "test_graph_binding_copies.jl",

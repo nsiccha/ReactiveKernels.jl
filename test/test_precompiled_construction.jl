@@ -38,15 +38,10 @@ end
     @test Core.eval(child, ex) == Core.eval(ScopeAuthor, ex) == (:shadowed, 2.0)
 end
 
-# Kernel construction evaluates recipe closures in the module a definition was
-# authored for. While a downstream package's image is generated, Julia refuses
-# evaluation into another package's module, so preparing an imported kernel
-# whose constructed-endpoint branch arms are evaluated in the endpoint's
-# package, or evaluating a generated definition authored for another package
-# (as ReactiveKernelsPPL's `build_kernel` does), failed with "Evaluation into
-# the closed module" (snag `rkppl-build-kern-4607ff90`). Construction now
-# evaluates in a child module of the package being built whose names resolve
-# as in the authoring module, and the image keeps the result.
+# Julia refuses evaluation into another package's module while generating a
+# package image (snag `rkppl-build-kern-4607ff90`). Assembly and branch
+# reconstruction must resolve globals in the original authoring module,
+# and the consumer's image must own the executable sources it creates.
 @testset "constructions for another package's module in a package image" begin
     root = dirname(dirname(pathof(ReactiveKernels)))
     mktempdir() do env
@@ -68,8 +63,8 @@ end
             # Visible only through this module: a construction evaluated
             # elsewhere must resolve it as this module does.
             scaled_log(scale) = log(scale)
-            # Preparing the plate evaluates the endpoint's branch-arm graph in
-            # this module (`_plate_branch_with_source_graphs`).
+            # Preparing the plate rebuilds the endpoint's branch-arm graph
+            # with this module's bindings (`_plate_branch_with_source_graphs`).
             @kernel endpoint_law(scale::Float64) = begin
                 logpdf(x::Float64)::Float64 =
                     x > 0 ? (twice = 2x; 0.5twice * scaled_log(scale)) : -x
@@ -105,6 +100,8 @@ end
                 end
                 total::Float64 = sum(cells)
             end)
+            const FILTERED = :(filtered(x::Vector{Float64}, s::Float64) =
+                sum([scaled_log(s) * v for v in x if v > 0]))
             # Recipes whose names lowering reads only from syntax (`'`, the
             # `-` of `-=`). Both summands' factors that read `x` but not
             # `scale` are split nodes, and a batched reader calls their
@@ -151,6 +148,7 @@ end
             module ArmConsumer
             using ReactiveKernels, ArmSource
             const WAS_PRECOMPILED = ccall(:jl_generating_output, Cint, ()) != 0
+            const BEFORE = ReactiveKernels._construction_evaluations()
             const PREPARED = prepare(ArmSource.endpoint_law_plate)
             const VALUE = PREPARED([-2.0, 1.0, -3.0, 0.5, 4.0], 2.0)
             const CAPTURED = prepare(ArmSource.captured_plate;
@@ -158,10 +156,13 @@ end
             const CAPTURED_VALUE = CAPTURED(1.0)
             const GENERATED = ReactiveKernels._kernel_eval_definition(ArmSource,
                 deepcopy(ArmSource.DEFINITION))
+            const FILTERED = prepare(ReactiveKernels._kernel_eval_definition(ArmSource,
+                deepcopy(ArmSource.FILTERED)))
             const SYNTAX = ReactiveKernels._kernel_eval_definition(ArmSource,
                 deepcopy(ArmSource.SYNTAX_DEFINITION))
             const SYNTAX_READER = vectorize(SYNTAX; batched = :scale, reuse = true)
             const SYNTAX_VALUE = copy(SYNTAX_READER([-2.0, 1.0, -3.0, 0.5, 4.0], [2.0, 3.0]))
+            const EVALUATIONS = ReactiveKernels._construction_evaluations() - BEFORE
             # The prediction value's name is known only at run time. Renaming
             # the closed dependency's port evaluates nothing.
             prediction_name() = Symbol(:m, :u)
@@ -217,6 +218,8 @@ end
             # at run time reuses them (`compile` returns a loaded image's
             # generated function). Both resolve their sources' names in the
             # authoring module.
+            @test ArmConsumer.EVALUATIONS == 0
+            @test ArmConsumer.FILTERED(x, 2.0) ≈ 5.5log(2.0)
             @test ArmConsumer in companion_roots(ArmConsumer.GENERATED)
             @test source_modules(ArmConsumer.GENERATED) == Set([ArmSource])
             runtime = RK._kernel_eval_definition(ArmSource, deepcopy(ArmSource.DEFINITION))

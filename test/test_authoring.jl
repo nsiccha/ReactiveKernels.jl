@@ -203,10 +203,9 @@ end
         ) == 11
     end
 
-    @testset "generator definitions evaluate without binding a name" begin
-        # Program generators (RKPPL `build_kernel`) evaluate a definition at
-        # top level; recipe closures are evaluated one by one, so the spec must
-        # match what `@kernel` builds, across several recipe groups.
+    @testset "generator definitions build without binding a name" begin
+        # Program generators (RKPPL `build_kernel`) assemble the same spec
+        # as `@kernel`, including definitions with several recipe groups.
         count = 3 * ReactiveKernels._KERNEL_EXPAND_CHUNK + 1
         statements = Any[Expr(:(=), Symbol(:gen_y_, index),
                               :(x + sum(gen_offsets) + $index)) for index in 1:count]
@@ -216,7 +215,9 @@ end
         end)
         generated = Module(gensym(:GeneratedDefinition))
         Core.eval(generated, :(using ReactiveKernels; const gen_offsets = (1, 2, 3)))
+        before = ReactiveKernels._construction_evaluations()
         spec = ReactiveKernels._kernel_eval_definition(generated, definition)
+        @test ReactiveKernels._construction_evaluations() == before
         @test spec isa KernelSpec
         @test !isdefined(generated, :gen_model)
         @test length(kernel_graph(spec).recipes) == count
