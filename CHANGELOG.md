@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.31
+
+- Portable C++ gradient entries now pass the workspace to static Enzyme as
+  a constant (`enzyme_const`). The runtime names `workspace_give` as the
+  deallocator of `workspace_take` in one `__enzyme_allocation_like`
+  registration. This requires libEnzyme `f413cd6f` or later. The build
+  already required for called bodies (`8c0a239e`) includes this fix.
+  On EpiNow2's 100-day model, values and gradients at all 16 points
+  matched the previous registration bit for bit with no pool, a per-thread
+  pool or a caller-owned pool. Repeated workspace calls made no allocations
+  with either pool.
+
 ## 0.2.30
 
 - Both C++ runtimes translate paired `enumerate` loops over numeric vectors

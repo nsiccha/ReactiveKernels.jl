@@ -206,10 +206,12 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     @test model == cpp_source(ge_model; want = :lp, name = :ge, runtime = :portable, gradient = :q)
     # Without `gradient` the source is the primal alone. Its runtime still
     # tells static Enzyme what the workspace functions are, for a caller who
-    # differentiates the primal itself (test_cpp_scalar_rule_adapters.jl).
+    # differentiates the primal itself (test_cpp_scalar_rule_adapters.jl):
+    # one registration, the allocator with its deallocator.
     primal = cpp_source(ge_model; want = :lp, name = :ge, runtime = :portable)
     @test !occursin("_gradient", primal) && !occursin("__enzyme_autodiff", primal)
-    @test count("enzyme", primal) == 2
+    @test count("enzyme", primal) == 1
+    @test occursin("__enzyme_allocation_like_rk_cpp_workspace_take", primal)
     @test !occursin("digamma", primal)
     # Derivatives follow the order `gradient` names the ports in.
     ordered = cpp_source(ge_model; want = :lp, name = :gw, runtime = :portable, gradient = (:w, :q))

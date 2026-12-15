@@ -64,11 +64,15 @@ unit does not conflict with it.
 Since 0.1.595 the stored value and output record are `__restrict`, so Enzyme
 need not copy a constant input it read.
 
-A source with a gradient entry therefore compiles only with the Enzyme
-plugin: a plain compiler stops at the undefined Enzyme call. The maintained
-exporter (`benchmark/cpp_export/export.py`) runs that pass, and the C it
-writes needs no plugin. Static libEnzyme `d446e665` or later is required, as
-for the derivative-rule adapters.
+Building a gradient entry requires the Enzyme plugin to resolve the
+autodiff call. The maintained exporter (`benchmark/cpp_export/export.py`)
+runs that pass. The C it writes needs no plugin.
+
+Since ReactiveKernels 0.2.31, gradient entries pass the workspace as a
+constant (`enzyme_const`), even when the caller supplies a null workspace.
+The runtime registers its allocator and deallocator together. This requires
+static libEnzyme `f413cd6f` or later. The build required for called bodies
+(`8c0a239e`, below) includes this fix.
 
 A program that calls the gradient entry many times, such as a sampler, can
 let Enzyme reuse its memory. `export.py
@@ -89,7 +93,7 @@ pool per thread instead; its C calls glibc's `malloc_usable_size` and
 The program's own arrays and Enzyme's shadows of them can come from a
 caller-owned workspace instead, through `name_gradient_ws` (ReactiveKernels
 0.1.579 and later). With it and the pool, a repeated gradient call allocates
-nothing; see [C++ workspaces](cpp-workspace.md).
+nothing. See [C++ workspaces](cpp-workspace.md).
 
 A kernel that allocates an array and then writes into it in a loop, such as
 `out = zeros(length(c))` filled from another array, needs libEnzyme `cb5597b1`

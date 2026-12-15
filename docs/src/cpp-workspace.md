@@ -78,13 +78,20 @@ end
 
 ## Gradients
 
-A gradient entry is also `name_gradient_ws(workspace, ...)`. It takes the
-primal's arrays, its derivative rules' tapes and Enzyme's shadows of the
-arrays from the workspace and gives them back there; `name_gradient(...)`
-passes it none. The runtime tells static Enzyme what the workspace's two
-functions are (`__enzyme_allocation_like` and `__enzyme_function_like`), so
-Enzyme allocates and frees each shadow where the primal does its array. The
-gradients are the same with and without a workspace, bit for bit.
+Use `name_gradient_ws(workspace, ...)` to reuse storage for the primal's
+arrays, derivative-rule tapes and Enzyme's shadows of the arrays.
+`name_gradient(...)` passes a null workspace. Both entries produce the same
+gradients bit for bit.
+
+Since ReactiveKernels 0.2.31, both entries pass the workspace to Enzyme
+as a constant (`enzyme_const`). The runtime registers `workspace_take` and
+its deallocator `workspace_give` together in `__enzyme_allocation_like`.
+Enzyme then returns shadow blocks to the same workspace and recognizes
+the program's own calls to `workspace_give` as frees.
+
+This requires libEnzyme `f413cd6f` or later. The build required for called
+bodies in [C++ gradient entries](cpp-gradient.md) (`8c0a239e`) includes
+that change.
 
 Run Enzyme as `-passes=preserve-nvvm,enzyme,preserve-nvvm-end`, as
 `benchmark/cpp_export/export.py` does. `preserve-nvvm` makes the registered

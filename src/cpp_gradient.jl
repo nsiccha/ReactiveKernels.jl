@@ -204,11 +204,15 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     # takes its caller's.
     prototype = linkage == "static " ? "static int $(name)_gradient(" * join([_CPP_WORKSPACE; gradient_params], ", ") * ")" :
         _cpp_ws_prototype("$(name)_gradient", gradient_params)
-    # The helper takes the workspace first. Enzyme gets it as its own shadow:
-    # the primal keeps it in the call's context beside the owners of active
-    # arrays, where Enzyme refuses a constant pointer, and it holds no
-    # differentiable value; Enzyme passes it to the workspace functions as the
-    # primal's argument (snag `custom-allocator-946dc904`).
+    # The helper takes the workspace first, as a constant: it holds no
+    # differentiable value, and Enzyme passes it to the workspace functions as
+    # the primal's argument. The primal keeps it in the call's context beside
+    # the owners of active arrays, which libEnzyme proves constant from
+    # `f413cd6f` on, counting a call of the registered deallocator as a free
+    # (Enzyme snag `custom-allocator-946dc904`). No derivative-rule adapter
+    # reads the workspace through its context's shadow, which Enzyme leaves
+    # without one (`cpp_rules.jl` reads `rk_context.ws` and
+    # `rk_caller_context.ws`).
     #
     # The helper's value pointer is `__restrict`, which is true of its one
     # caller: the entry passes a local of its own and copies it out on
@@ -230,7 +234,7 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     # `RK_CPP_ENZYME_POOL_ARGUMENTS` is empty unless the build asks for the
     # workspace's own Enzyme pool (`_cpp_enzyme_declarations`).
     push!(lines, "__enzyme_autodiff_rk_gradient((void*)$helper_name, RK_CPP_ENZYME_POOL_ARGUMENTS(rk_workspace) " *
-        join(["enzyme_dup, rk_workspace, rk_workspace"; activity; "enzyme_dup, &$value_copy, &$seed"; "enzyme_const, &$status"], ", ") * ");")
+        join(["enzyme_const, rk_workspace"; activity; "enzyme_dup, &$value_copy, &$seed"; "enzyme_const, &$status"], ", ") * ");")
     push!(lines, "if ($status == 0) *$value = $value_copy;")
     push!(lines, "if ($status != 0) {")
     append!(lines, "  " .* zero)
