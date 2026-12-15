@@ -43,6 +43,28 @@ function _helper_scope(body, constants)
     Expr(:let, Expr(:block, reads...), body)
 end
 
+# The source emitters resolve a module or type from the captured object.
+# Unpack just the leading bindings generated above, leaving the authored
+# body and any ordinary Val arguments untouched.
+function _helper_unpack_scope(body, captures)
+    Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block) || return body, captures
+    fields = Pair{Symbol,Any}[]
+    for binding in body.args[1].args
+        Meta.isexpr(binding, :(=), 2) || return body, captures
+        name, read = binding.args
+        name isa Symbol && Meta.isexpr(read, :call, 2) &&
+            read.args[1] === GlobalRef(@__MODULE__, :_helper_value) &&
+            read.args[2] === name && haskey(captures, name) || return body, captures
+        field = getfield(captures, name)
+        field isa Val || return body, captures
+        value = _helper_value(field)
+        value isa Union{Module,Type} || return body, captures
+        push!(fields, name => value)
+    end
+    isempty(fields) && return body, captures
+    body.args[2], merge(captures, (; fields...))
+end
+
 # Each default and the body have their own lexical scope. In particular a
 # default can read an outer binding hidden in the body by a later argument.
 function _helper_record(params, body, mod, bindings)

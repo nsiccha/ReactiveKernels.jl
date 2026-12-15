@@ -68,6 +68,9 @@ end
     shifted, absolute = programs()
     source = jax_source(shifted; have = (:offset, :xs), want = :total)
     callback = jax_source(absolute; have = :xs, want = :total)
+    average = compile_helper(:(avg(x) = T(scope.mean(x))); mod = @__MODULE__,
+                             bindings = (; scope = Statistics, T = Float64))
+    bound = jax_source(centered(average); have = :xs, want = :total)
     @test occursin("jnp.sum", string(source))
     @test occursin("jnp.sum", string(callback))
     @test !occursin("<function ", string(callback))
@@ -81,6 +84,9 @@ end
         result = rk_jax_evaluate(callback, :kernel, (xs,); grad = true)
         @test result.value == sum(abs, xs)
         @test result.grad ≈ sign.(xs)
+        result = rk_jax_evaluate(bound, :kernel, (xs,); grad = true)
+        @test result.value == Statistics.mean(xs)
+        @test result.grad ≈ fill(inv(length(xs)), length(xs))
     else
         @test_skip "RK_JAX_PYTHON is not configured"
     end
@@ -92,6 +98,10 @@ end
                         runtime = :portable, name = :shifted_total)
     callback = cpp_source(absolute; have = :xs, want = :total,
                           runtime = :portable, name = :absolute_total)
+    magnitude = compile_helper(:(magnitude(x) = T(scope.abs(sum(x)))); mod = @__MODULE__,
+                               bindings = (; scope = Base, T = Float64))
+    bound = cpp_source(centered(magnitude); have = :xs, want = :total,
+                       runtime = :portable, name = :magnitude)
     compiler = Sys.which("c++")
     if compiler === nothing
         @test_skip "C++17 compiler unavailable"
@@ -99,7 +109,7 @@ end
         mktempdir() do dir
             file = joinpath(dir, "shifted.cpp")
             lib = joinpath(dir, "shifted." * Libdl.dlext)
-            write(file, source, "\n", callback)
+            write(file, source, "\n", callback, "\n", bound)
             run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $lib`)
             Libdl.dlopen(lib) do handle
                 fn = Libdl.dlsym(handle, :shifted_total)
@@ -108,6 +118,9 @@ end
                     @test ccall(fn, Cint, (Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}),
                                 offset, xs, length(xs), output) == 0
                     @test output[] ≈ reference(offset, xs)
+                    @test ccall(Libdl.dlsym(handle, :magnitude), Cint,
+                                (Ptr{Cdouble}, Int64, Ref{Cdouble}), xs, length(xs), output) == 0
+                    @test output[] ≈ abs(sum(xs))
                     if !isempty(xs)
                         @test ccall(Libdl.dlsym(handle, :absolute_total), Cint,
                                     (Ptr{Cdouble}, Int64, Ref{Cdouble}), xs, length(xs), output) == 0
