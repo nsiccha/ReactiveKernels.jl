@@ -112,6 +112,24 @@ end
               RK] == Symbol[]
 end
 
+@testset "a copied C++ closure shares its module and owns its source" begin
+    mod = Module(gensym(:CopySource))
+    payload = Expr(:call, :identity, mod)
+    body = Expr(:call, :f, :x, QuoteNode(payload))
+    original = RK._CppClosure(Expr(:->, :x, body), [:x], Any[nothing], body,
+                              mod, NamedTuple(), [:f], Any[tuple])
+    copied = deepcopy(original)
+    @test copied.source_module === mod
+    @test copied.source == original.source && copied.source !== original.source
+    @test copied.body === copied.source.args[2] && copied.body !== body
+    quoted = copied.body.args[3].value
+    @test quoted !== payload && quoted.args[2] === mod
+    quoted.args[1] = :changed
+    copied.captures[1] = identity
+    @test payload.args[1] === :identity
+    @test only(original.captures) === tuple
+end
+
 @testset "constructor sources and reverse-run guards own copied expressions" begin
     mod = Module(gensym(:CopySource))
     shared = Expr(:call, :identity, mod)
