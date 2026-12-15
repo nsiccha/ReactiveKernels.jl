@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.27
+
+- `cpp_source` and `cpp_entry` translate `plate` over matrices. The result
+  keeps both runtime axes, including empty axes and single columns. Cells
+  run in Julia's column-major order, with singleton expansion as in dotted
+  calls. A matrix passed with `Ref` remains shared.
+
 ## 0.2.26
 
 - `jax_source` emits no domain check that the data branch it runs under

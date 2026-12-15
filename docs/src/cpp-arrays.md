@@ -114,12 +114,15 @@ cotangent into the table row it read. Integer matrices, whose products wrap
 in Julia, raise `CppEmissionError`, as does gathering `table[k, :]` on its
 own, which a sum whose gathered rows another value reads needs.
 
-## Plates over tuples
+## Plates over arrays and tuples
 
-A plate runs over its vectors and, as Julia's broadcast does, over a tuple of
-numbers of one type (0.1.573 and later): its cells read the tuple's elements in
-order, lengths broadcast as a vector's do, and the result is a fresh vector. A
-tuple of numbers of different types raises `CppEmissionError`.
+With a matrix operand (0.2.27+), `plate` produces a matrix in column-major
+order. Both axes [broadcast](cpp-broadcasts.md) at runtime. A vector varies
+along rows, singleton axes repeat and empty axes run no cells. `Ref(A)`
+passes the whole matrix to each cell.
+
+A tuple of numbers of one type acts like a vector (0.1.573+). Mixed numeric
+types in a tuple raise `CppEmissionError`.
 
 ## Nested results and stacking
 
@@ -127,7 +130,6 @@ In the portable runtime, plates, broadcasts and comprehensions can produce
 vectors and records containing vectors or matrices. Their storage retains
 each element's arrays, including a view into an array, while freeing that
 iteration's other temporary arrays. Every cell still runs in a runtime loop.
-A matrix passed with `Ref` is shared by the cells of a plate.
 
 `stack(rows)` and `stack(rows; dims=2)` place a vector of equally sized
 vectors into a matrix's columns; `stack(rows; dims=1)` places them in its
