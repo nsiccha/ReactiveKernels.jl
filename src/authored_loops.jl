@@ -55,7 +55,7 @@ function _kernel_call_binding(mod, call, locals = ())
     while Meta.isexpr(root, :., 2)
         root = root.args[1]
     end
-    root isa Symbol && root in locals && return nothing
+    _symbol_in(root, locals) && return nothing
     mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing
 end
 
@@ -157,7 +157,7 @@ end
 function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, outer = ())
     statements = body isa Expr && body.head === :block ?
         Any[s for s in body.args if !(s isa LineNumberNode)] : Any[body]
-    assignments = Any[]
+    assignments = Union{Nothing,Expr}[]
     for raw in statements
         assignment, _ = _kernel_recipe(raw)
         push!(assignments, assignment isa Expr && assignment.head === :(=) &&
@@ -171,7 +171,7 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
     for (index, raw) in enumerate(statements)
         a = assignments[index]
         reads = _kernel_free_ports(a === nothing ? raw : a.args[2], local_names)
-        for name in reads
+        for name in reads::Vector{Symbol}
             (name in assigned || name in params || name in outer) && continue
             later = findfirst(b -> b !== nothing && name in _kernel_assignment_targets(b),
                               assignments[index+1:end])
@@ -186,7 +186,7 @@ function _kernel_check_cell_statements(body, params::Set{Symbol}, what::String, 
         a === nothing && continue
         names = _kernel_assignment_targets(a)
         if a === raw
-            for name in names
+            for name in names::Vector{Symbol}
                 (name in assigned || name in params || name in outer) || continue
                 throw(ArgumentError(string(
                     "@kernel: in ", what, ", `", name, "` is ",
@@ -309,7 +309,8 @@ function _kernel_plate_loop_slice(statements, index, name, mod)
         changed = false
         for j in eachindex(statements)
             keep[j] && continue
-            _runtime_call(isdisjoint, writes[j], needed)::Bool && continue
+            # Statements with no named writes were kept from the start.
+            _runtime_call(isdisjoint, writes[j]::Set{Symbol}, needed)::Bool && continue
             keep[j] = true
             _kernel_loop_symbols!(needed, statements[j])
             changed = true

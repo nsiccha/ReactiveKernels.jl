@@ -736,7 +736,7 @@ function _partial_selected_literals(r::Recipe, reads, refused)
     native = r.op.f
     native isa _KernelSplit && native.literals !== nothing || return nothing
     key = (r.id, :literal_arm)
-    key in refused && return nothing
+    _untyped(key) in refused && return nothing
     count = length(reads)
     parts = _partial_split_leaf(native.literals, r.source, count,
                                 _kernel_endpoint_source_module(r.op))
@@ -2335,7 +2335,7 @@ end
 function _partition_value!(g::Graph, memo::_PartitionArms, @nospecialize(key),
                            name::Symbol, ::Type{T}) where {T}
     v = @lock memo.lock get!(() -> Value{T}(_next_value_id(), name, nothing),
-                            memo.values, key)
+                            memo.values, _untyped(key))
     haskey(g.values, v.id) || (_register!(g, v); g.version += 1)
     v
 end

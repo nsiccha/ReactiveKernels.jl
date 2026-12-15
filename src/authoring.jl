@@ -860,9 +860,9 @@ function _kernel_port_decl(ex; typed::Bool = false)
             "new kernel port :$ex needs an explicit type annotation, for example $ex::Float64"))
         return ex, nothing
     end
-    if ex isa Expr && ex.head === :(::) && length(ex.args) == 2 &&
-       ex.args[1] isa Symbol
-        return ex.args[1], ex.args[2]
+    if ex isa Expr && ex.head === :(::) && length(ex.args) == 2
+        name = ex.args[1]
+        name isa Symbol && return name, ex.args[2]
     end
     throw(ArgumentError(
         "kernel ports must be names or typed names such as x::Float64; got $(repr(ex))"))
@@ -5734,7 +5734,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # Signature arguments and standalone input lines both supply a port.
     # Record them as they appear so definition order still follows the body.
     inputs = Set{Symbol}()
-    function register_input!(name, type_expr)
+    function register_input!(name::Symbol, type_expr)
         register!(name, type_expr)
         if !(name in inputs)
             push!(inputs, name)

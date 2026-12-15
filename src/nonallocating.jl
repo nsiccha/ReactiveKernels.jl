@@ -3598,12 +3598,14 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
     statements = body.args
     assigned = Dict{Symbol,Int}()
     for stmt in statements
-        Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || continue
-        assigned[stmt.args[1]] = get(assigned, stmt.args[1], 0) + 1
+        name = _assignment_symbol(stmt)
+        name === nothing && continue
+        assigned[name] = get(assigned, name, 0) + 1
     end
     for (i, stmt) in enumerate(statements)
-        Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol || continue
-        name, rhs = stmt.args
+        name = _assignment_symbol(stmt)
+        name === nothing && continue
+        rhs = stmt.args[2]
         assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
             rhs.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) || continue
         T = get(types, name, Any)
@@ -3618,11 +3620,12 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
             grew = false
             for (k, other) in enumerate(statements)
                 (k in aliases || k == i) && continue
-                Meta.isexpr(other, :(=), 2) && other.args[1] isa Symbol &&
-                    other.args[2] isa Symbol && other.args[2] in names || continue
-                _nonalloc_plate_marker(other.args[1]) && continue
-                get(assigned, other.args[1], 0) == 1 || continue
-                push!(aliases, k); push!(names, other.args[1]); grew = true
+                alias = _assignment_symbol(other)
+                alias === nothing && continue
+                _symbol_in(other.args[2], names) || continue
+                _nonalloc_plate_marker(alias) && continue
+                get(assigned, alias, 0) == 1 || continue
+                push!(aliases, k); push!(names, alias); grew = true
             end
         end
         readers = 0
