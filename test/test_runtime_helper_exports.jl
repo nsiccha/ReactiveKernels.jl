@@ -1,6 +1,7 @@
 module RuntimeHelperExportTests
 using ReactiveKernels, Test, Libdl
-import Enzyme
+using DifferentiationInterface: AutoEnzyme
+import Enzyme, Statistics
 include("jax_python.jl")
 
 function totals(shift)
@@ -28,6 +29,26 @@ end
 
 reference(offset, xs) = sum(xs .+ offset)
 const CASES = [(1.0, [-2.0, 3.0]), (-2.0, Float64[]), (0.25, collect(-15.0:15.0))]
+
+@testset "strict preparation and reverse with bound modules and types" begin
+    strict = (; type_stability = :error, type_stability_level = :all)
+    xs = [1., 3., 5.]
+    for (def, bindings, reference) in (
+            (:(center(x) = scope.mean(x)), (; scope = Statistics), Statistics.mean),
+            (:(center(x) = T(first(x))), (; T = Float64), first))
+        helper = compile_helper(def; mod = @__MODULE__, bindings)
+        @test (@inferred helper(xs)) === reference(xs)
+        kernel = prepare(centered(helper); strict...)
+        backend = AutoEnzyme(; mode = Enzyme.Reverse)
+        ad = prepare_ad(kernel, backend, xs; active = :xs, strict...)
+        for x in (xs, collect(-7.:9.))
+            @test (@inferred kernel(x)) === reference(x)
+            value, gradient = ad_value_and_gradient(ad, x)
+            @test value == reference(x)
+            @test gradient ≈ only(Enzyme.gradient(Enzyme.Reverse, reference, x))
+        end
+    end
+end
 
 @testset "runtime helpers in prepared kernels" begin
     shifted, absolute = programs()

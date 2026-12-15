@@ -21,25 +21,31 @@ end
 # surroundings can use the same source record as the enclosing recipe. Its
 # code is shared. Its environment is assembled where the lambda occurs, from
 # the argument values of that invocation (including an outer iteration).
-function _constructor_lambda(params, body, visible, mod)
+function _constructor_lambda(params, body, visible, mod, constants)
     locals = union!(copy(visible), params)
-    expr = Expr(:->, Expr(:tuple, params...), _constructor_lift(body, locals, mod))
+    outer = filter(n -> !(n in params), constants)
+    lifted = _constructor_lift(body, locals, mod, outer)
+    expr = Expr(:->, Expr(:tuple, params...), lifted)
     names = Tuple(_kernel_free_ports(expr, visible))
+    # A returned callback needs the same module and type identities after
+    # it has escaped its parent's call. Only rewrap the names it captures.
+    expr.args[2] = _helper_scope(lifted, filter(in(outer), names))
     code = compile(_kernel_hygienic_source(expr, names, params, mod))
-    fields = Expr(:call, NamedTuple{names}, Expr(:tuple, names...))
+    values = Any[n in outer ? Expr(:call, GlobalRef(Base, :Val), n) : n for n in names]
+    fields = Expr(:call, NamedTuple{names}, Expr(:tuple, values...))
     Expr(:call, GlobalRef(@__MODULE__, :_KernelSource), fields, QuoteNode(code), nothing)
 end
 
 # As in Julia, a comma group takes a product of the ranges before binding
 # the iteration names, whereas another `for` iterates a generator of
 # generators. Never collect either one unless the source requests it.
-function _constructor_generator(gen, visible, mod)
+function _constructor_generator(gen, visible, mod, constants)
     clauses, filters = _history_generator_clauses(gen)
     vars = Symbol[v for (v, _) in clauses]
-    ranges = Any[_constructor_lift(range, visible, mod) for (_, range) in clauses]
+    ranges = Any[_constructor_lift(range, visible, mod, constants) for (_, range) in clauses]
     one = length(vars) == 1
     function mapper(body)
-        f = _constructor_lambda(vars, body, visible, mod)
+        f = _constructor_lambda(vars, body, visible, mod, constants)
         one ? f : Expr(:call, GlobalRef(Base, :splat), f)
     end
     it = one ? only(ranges) : Expr(:call, GlobalRef(Base.Iterators, :product), ranges...)
@@ -51,30 +57,31 @@ function _constructor_generator(gen, visible, mod)
     Expr(:call, GlobalRef(Base, :Generator), f, it)
 end
 
-function _constructor_lift(ex, visible, mod)
+function _constructor_lift(ex, visible, mod, constants = ())
     ex isa Expr || return ex
     head = ex.head
     head in (:quote, :inert, :meta) && return ex
     if head === :->
         params = ex.args[1]
         vars = Meta.isexpr(params, :tuple) ? params.args : Any[params]
-        return _constructor_lambda(vars, ex.args[2], visible, mod)
+        return _constructor_lambda(vars, ex.args[2], visible, mod, constants)
     elseif head === :generator
-        return _constructor_generator(ex, visible, mod)
+        return _constructor_generator(ex, visible, mod, constants)
     elseif head === :comprehension || head === :flatten
         f = head === :flatten ? GlobalRef(Base.Iterators, :flatten) : GlobalRef(Base, :collect)
-        return Expr(:call, f, _constructor_lift(only(ex.args), visible, mod))
+        return Expr(:call, f, _constructor_lift(only(ex.args), visible, mod, constants))
     elseif head === :let
         locals = copy(visible)
         bindings = Expr(:block)
         for binding in (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : (ex.args[1],))
             name, value = binding.args
-            push!(bindings.args, Expr(:(=), name, _constructor_lift(value, locals, mod)))
+            push!(bindings.args, Expr(:(=), name, _constructor_lift(value, locals, mod, constants)))
             push!(locals, name)
+            constants = filter(!=(name), constants)
         end
-        return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod))
+        return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod, constants))
     end
-    Expr(head, Any[_constructor_lift(a, visible, mod) for a in ex.args]...)
+    Expr(head, Any[_constructor_lift(a, visible, mod, constants) for a in ex.args]...)
 end
 
 # Restrict the lifting to read-only expressions with simple binders. Assignments,

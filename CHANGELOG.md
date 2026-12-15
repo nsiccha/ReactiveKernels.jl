@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.41
+
+- `compile_helper` preserves the identity of modules and types supplied in
+  `bindings`. Julia can infer calls such as `scope.mean(x)` and `T(first(x))`
+  during strict preparation and native reverse differentiation.
+
 ## 0.2.40
 
 - `js_source` returns the results of all six vector Fourier transforms
