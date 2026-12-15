@@ -121,7 +121,11 @@ function _column_mentions!(counts, node)
     counts
 end
 
-function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
+# This preparation pass reads the operations by index. Specializing it or
+# the chain search on their tuple recompiles both for every new model.
+Base.@nospecializeinfer function _ad_ordered_columns!(
+        stmts, primal, @nospecialize(ops), inactive, cell = nothing)
+    nops = length(ops)
     sinks = Dict{Int,NamedTuple}()
     counts = _column_mentions!(Dict{Symbol,Int}(), Expr(:block, stmts...))
     if length(primal) == length(stmts)
@@ -141,7 +145,7 @@ function _ad_ordered_columns!(stmts, primal, ops, inactive, cell = nothing)
         a, b, c = stmts[k-2:k]
         all(s -> Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol, (a,b,c)) || continue
         cat, gather, reduce = a.args[2], b.args[2], c.args[2]
-        j, l, r = map(x -> _nonalloc_step_index(x, length(ops)), (cat, gather, reduce))
+        j, l, r = map(x -> _nonalloc_step_index(x, nops), (cat, gather, reduce))
         any(isnothing, (j,l,r)) && continue
         ops[r] isa _RowReduceStep && ops[r].f === sum && ops[r].dims === 2 &&
             ops[l] isa _GatherStep && ops[j] isa _ConcatenateStep &&
@@ -323,7 +327,8 @@ end
 # Each later scan must read the one before it. Other active sources in
 # later links can be independent scalar loads, never a second read of
 # shared array storage. More general programs keep the ordered steps.
-function _column_chain!(stmts, primal, start, ops, counts, inactive, definitions, cell)
+Base.@nospecializeinfer function _column_chain!(
+        stmts, primal, start, @nospecialize(ops), counts, inactive, definitions, cell)
     states, prep, guards = Any[], Any[], Any[]
     names = Dict{Symbol,Symbol}()
     current = nothing

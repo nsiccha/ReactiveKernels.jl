@@ -72,8 +72,18 @@ include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
     end
     re = prepare_ad(ke, backend, m, copy(m); active = :x,
                     type_stability = :error, type_stability_level = :all)
+    # A new operation table must not recompile the column search. Both
+    # programs have a sweep, but one has a separate broadcast operand.
+    column_specializations() = map((ReactiveKernels._ad_ordered_columns!,
+                                    ReactiveKernels._column_chain!)) do f
+        sum(method -> count(!isnothing, Base.specializations(method)), methods(f))
+    end
+    @test typeof(ke.callables) !== typeof(kb.callables)
+    before = column_specializations()
+    @test all(>(0), before)
     rb = prepare_ad(kb, backend, m, copy(m), copy(m); active = :x,
                     type_stability = :error, type_stability_level = :all)
+    @test column_specializations() == before
     for (large, residual) in ((1e16, 1.0), (1e308, 1e308))
         # Column-wise reverse adds large and -large before residual.
         # Row-wise reverse loses the unit or overflows before cancellation.
