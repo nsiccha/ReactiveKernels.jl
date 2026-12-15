@@ -118,11 +118,18 @@ end
 _js_complex_op(ir, ::typeof(getfield), args, T) = _js_complex_field(ir, args, T)
 _js_complex_op(ir, ::typeof(getproperty), args, T) = _js_complex_field(ir, args, T)
 
+# `cis(x)` is Julia's `sincos(x)`, which raises a DomainError for an infinite `x`.
 function _js_complex_op(ir, ::typeof(cis), args, T)
     length(args) == 1 && _js_real_operand(only(args)) || return nothing
-    x = _js_once!(ir, _js_complex_float(ir, only(args)), "x")
-    _js_complex_value(ir, _js_part(ir, cos, x), _js_part(ir, sin, x))
+    x = _js_complex_float(ir, only(args))
+    _js_rt(_js_use!(ir.fn.mod, :_rk_cis) * "(" * _js_runtime(ir.fn.mod, x).code * ")", ComplexF64; pure = false)
 end
+_JS_RUNTIME[:_rk_cis] = ("""
+function _rk_cis(x) {
+  if (x === Infinity || x === -Infinity)
+    throw new JuliaError("DomainError", "sincos(x) is only defined for finite x.", x);
+  return { re: Math.cos(x), im: Math.sin(x) };
+}""", [:JuliaError])
 
 # `Complex(re, im)`, `complex(re, im)`, `ComplexF64(x)`, `complex(z)`.
 function _js_complex_construct(ir, f, args, T)
@@ -233,6 +240,10 @@ function _js_complex_op(ir, ::typeof(*), args, T)
     v = _js_complex_vector_arith(ir, *, args, T)
     v === nothing ? _js_complex_fold(ir, *, args, T) : v
 end
+# A kernel recipe's `*` is RK's `_native_mul` (`_native_mul(args...) = *(args...)`
+# for numbers, core.jl). Inlined as a helper, its operands would be runtime
+# parameters, and `im` would lose the constant `Bool` parts `x * im` reads.
+_js_complex_op(ir, ::typeof(_native_mul), args, T) = _js_complex_op(ir, *, args, T)
 function _js_complex_op(ir, ::typeof(-), args, T)
     v = _js_complex_vector_arith(ir, -, args, T)
     v === nothing || return v

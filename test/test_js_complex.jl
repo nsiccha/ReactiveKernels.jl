@@ -12,11 +12,12 @@ using AbstractFFTs: fft, ifft, bfft, rfft, irfft, brfft
 const SCALARS = (:add, :sub, :mul, :radd, :addr, :rsub, :subr, :rmul, :mulr, :divr, :neg, :mul3, :add3,
                  :re, :imz, :norm2, :conjugate, :ipow, :bpow, :square, :cube, :built, :built2, :widened,
                  :imaginary, :imaginary2, :shifted, :rotated, :eq, :ne, :eqr, :ner, :zz, :oo, :imx,
-                 :modulus, :inverse, :rpow, :half, :unit, :reciprocal, :reciprocal2, :npow,
+                 :modulus, :inverse, :rpow, :half, :reciprocal, :reciprocal2, :npow,
                  :lifted, :lowered, :turned)
 # Julia's `muladd` may fuse in `inv`, and `abs`, `cis` and a real power use
-# JavaScript's `Math`: these agree to rounding, the others exactly.
-const ROUNDED = (:modulus, :inverse, :rpow, :half, :unit, :reciprocal, :reciprocal2, :npow)
+# JavaScript's `Math`: these agree to rounding, the others exactly. `unit`
+# (`cis(x)`, which raises a DomainError for an infinite `x`) is checked alone.
+const ROUNDED = (:modulus, :inverse, :rpow, :half, :reciprocal, :reciprocal2, :npow)
 
 @kernel complex_ops(z::ComplexF64, w::ComplexF64, x::Float64, n::Int, p::Float64, b::Bool) = begin
     add = z + w
@@ -106,6 +107,20 @@ close(a::Bool, b::Bool) = a == b
         # A real input for a complex one is refused at the boundary.
         bad = ReactiveKernels.js_run(source, :ops, [(1.0, 1.0im, 0.0, 1, 1.0, true)])
         @test only(bad).error == "ArgumentError"
+
+        # `cis(x)` is Julia's `sincos(x)`: a DomainError for `x = ±Inf`.
+        cis_native = prepare(complex_ops; have, want = :unit)
+        cis_source = ReactiveKernels.js_source(complex_ops; have, want = :unit, name = :unit,
+            types = (; z = ComplexF64, w = ComplexF64, x = Float64, n = Int, p = Float64, b = Bool))
+        cis_cases = [(0.0im, 0.0im, x, 1, 1.0, true) for x in (0.75, -2.0, -0.0, 1e300, NaN, Inf, -Inf)]
+        for (c, r) in zip(cis_cases, ReactiveKernels.js_run(cis_source, :unit, cis_cases))
+            expected = try cis_native(c...) catch e; e end
+            if expected isa Exception
+                @test r.error == string(nameof(typeof(expected)))
+            else
+                @test r.error === nothing && close(r.value, expected)
+            end
+        end
     end
 end
 
