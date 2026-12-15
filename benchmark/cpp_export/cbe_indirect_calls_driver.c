@@ -16,6 +16,8 @@ void callback_store(void *);
 uint64_t callback_argument(uint64_t);
 uint64_t callback_through_table(uint64_t, uint64_t);
 uint64_t callback_through_alias(uint64_t);
+uint64_t callback_alias(uint64_t);
+uint64_t callback_local_alias(uint64_t);
 void *callback_select(_Bool);
 _Bool callback_compare(void *);
 uint64_t callback_integer(void);
@@ -40,6 +42,8 @@ static void destroy(void *p) {
 /* callback_store stores this function's address; callback_absent stays
    undefined, so its address is null. */
 void callback_destroy(void *p) { destroy(p); }
+static unsigned ticks;
+uint32_t callback_tick(void) { return ++ticks; }
 static double scale(double x, double y) { return x * y; }
 static uint32_t sum(uint32_t n, ...) {
   va_list ap;
@@ -75,6 +79,11 @@ int main(void) {
   if (stored.destroy != callback_destroy) return 1;
   stored.destroy(&cleaned);
   uint64_t argument = callback_argument(42);
+  /* The exporter can resolve an internal call to the target even when it
+     emits the alias as data. Check the address before calling either way. */
+  if (callback_integer() != (uintptr_t)callback_alias ||
+      callback_alias(42) != 41 || callback_local_alias(42) != 49)
+    return 1;
   uint64_t table0 = callback_through_table(0, 42);
   uint64_t table1 = callback_through_table(1, 42);
   uint64_t alias = callback_through_alias(42);
@@ -82,7 +91,7 @@ int main(void) {
   int other = callback_compare(callback_select(0));
   int integer = callback_integer() == (uintptr_t)callback_other_target;
   int absent = callback_is_absent();
-  if (cleaned.destroyed != 1 || argument != 41 || table0 != 43 ||
+  if (cleaned.destroyed != 1 || ticks != 1 || argument != 41 || table0 != 43 ||
       table1 != 41 || alias != 41 || !same || other || !integer || !absent)
     return 1;
   printf("address stored %u argument %llu table %llu %llu alias %llu "

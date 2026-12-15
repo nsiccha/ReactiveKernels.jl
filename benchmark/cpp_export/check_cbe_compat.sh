@@ -786,7 +786,8 @@ done
 # The callee is copied at the call, including with late local declarations.
 # The address of a function used as a value (stored, passed, in a constant
 # table, aliased, selected, compared, converted to an integer, or absent and
-# weak) converts through an integer, the only way ISO C defines.
+# weak) converts through an integer. A separate caller checks the exported
+# alias and the effect of a call whose result goes to an unread local.
 "$cbe" "$source_root/cbe_indirect_calls.ll" -o "$output/indirect.c"
 "$cbe" -cbe-declare-locals-late "$source_root/cbe_indirect_calls.ll" -o "$output/indirect-late.c"
 "$reference_clang" -O2 -c "$source_root/cbe_indirect_calls.ll" \

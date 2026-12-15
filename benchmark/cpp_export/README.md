@@ -199,6 +199,8 @@ same values in machine code within 1% of the size:
   llvm-cbe erases an `llvm.assume`: the comparison assumed, the values only
   that comparison read (such as an index an Enzyme gradient loads from its
   cache and assumes is not zero), and any dead phi cycle carrying them.
+  A local used only as the destination of ordinary stores disappears too.
+  Calls with effects still run even if they only supplied those stores.
 - A phi that takes `undef` or `poison` on one edge leaves its temporary unset
   on that path. The temporary is initialized with itself, the idiom GCC and
   Clang take for a value left indeterminate on purpose, and its address is
@@ -225,7 +227,9 @@ same values in machine code within 1% of the size:
   an Enzyme gradient with its own pool
   (`--enzyme-option=-enzyme-pool-allocations=caller`) keeps in its workspace,
   and an argument, an entry of a constant table, an alias, a `select` and a
-  comparison.
+  comparison. An externally visible function alias names the same code as
+  its target. The exporter uses the compiler's `alias` attribute or, on
+  Darwin, an assignment between the two Mach-O symbols.
 - A boolean `and` or `or` casts its operands to `int`, and a branch on a
   comparison does not double its parentheses.
 - A function that `llvm.used` or `llvm.compiler.used` keeps, as RK keeps

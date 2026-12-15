@@ -1327,8 +1327,7 @@ Function pointers (llvm-cbe-warnings.patch):
   call's function type in an inline helper, l_fptr_N_from_bits (2026-12-10,
   snag exported-epinow2-3a40bfd2).
 - The address of a function used as a value is ((void*)(uintptr_t)&f) instead
-  of ((void*)&f), and a function alias is initialized through uintptr_t too
-  (2026-12-14, snag pooled-gradient-ac08f1a9). A cast, unlike the helper, can
+  of ((void*)&f) (2026-12-14, snag pooled-gradient-ac08f1a9). A cast can
   stand in the initializer of a global. Before, EpiNow2's export with
   --enzyme-option=-enzyme-pool-allocations=caller drew one error per gradient
   entry from GCC 15.2 -std=c11 -O2 -Wall -pedantic -Werror, where
@@ -1360,6 +1359,23 @@ and Clang 22.1.2:
   configurations, one of which has no parameters and so no gradient.
 - The patch gives one tree in 44 orders of the sixteen patches that keep the
   phi patch after the four it needs.
+
+2026-12-15 external aliases and unoptimized callbacks:
+- The previous alias initializer stored a function address in a global
+  pointer. Calling the alias inside the module worked because llvm-cbe
+  substituted the target. An external caller saw an object symbol where
+  LLVM exported a function. The writer now declares a function alias before
+  emitting tables that reference it. Darwin uses an assembler assignment
+  and retains local targets used only by the alias.
+- cbe_indirect_calls_driver.c checks the address before calling the alias
+  from a separate translation unit. It also calls an alias of a local
+  function. Clang 22 cross-compiled both as text symbols at the targets'
+  addresses for arm64 and x86_64 Darwin, x86_64 MinGW and aarch64 Linux.
+  These object checks do not exercise a native linker on those systems.
+- Clang -O0 can initialize a return slot that is never read. The writer
+  drops stores only when every use of a direct local is the destination
+  of a nonvolatile, nonatomic store. The driver counts a call supplying a
+  discarded value. It must still run once, even with late declarations.
 
 Signed i1 operations (llvm-cbe-signed-i1.patch)
 - The byte holding an i1 has values 0 and 1. Signed i1 has values 0 and -1.
