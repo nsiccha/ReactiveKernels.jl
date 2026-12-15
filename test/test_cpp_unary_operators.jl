@@ -19,6 +19,13 @@ using ReactiveKernels, Test, Libdl, Enzyme
 @kernel bool_xor(b::Bool) = xor(b)
 @kernel bool_plus(b::Bool) = +(b)
 @kernel bool_minus(b::Bool) = -(b)
+@kernel sign_float64(x::Float64) = sign(x)
+@kernel sign_float32(x::Float32) = sign(x)
+@kernel sign_int64(x::Int64) = sign(x)
+@kernel sign_int32(x::Int32) = sign(x)
+@kernel sign_uint64(x::UInt64) = sign(x)
+@kernel sign_uint32(x::UInt32) = sign(x)
+@kernel sign_bool(x::Bool) = sign(x)
 # `+` of a Bool, an Int64, stored into an Int64 vector.
 @kernel bool_plus_store(b::Vector{Bool}) = begin
     r = begin
@@ -60,6 +67,13 @@ const SCALARS = (
     (:bool_xor, bool_xor, (Bool,), Bool, [(false,), (true,)]),
     (:bool_plus, bool_plus, (Bool,), Int64, [(false,), (true,)]),
     (:bool_minus, bool_minus, (Bool,), Int64, [(false,), (true,)]),
+    (:sign_float64, sign_float64, (Float64,), Float64, [(-Inf,), (-1.5,), (-0.0,), (0.0,), (1.5,), (Inf,), (NaN,)]),
+    (:sign_float32, sign_float32, (Float32,), Float32, [(-Inf32,), (-0.0f0,), (0.0f0,), (1.5f0,), (Inf32,), (NaN32,)]),
+    (:sign_int64, sign_int64, (Int64,), Int64, [(typemin(Int64),), (Int64(0),), (typemax(Int64),)]),
+    (:sign_int32, sign_int32, (Int32,), Int32, [(typemin(Int32),), (Int32(0),), (typemax(Int32),)]),
+    (:sign_uint64, sign_uint64, (UInt64,), UInt64, [(UInt64(0),), (typemax(UInt64),)]),
+    (:sign_uint32, sign_uint32, (UInt32,), UInt32, [(UInt32(0),), (typemax(UInt32),)]),
+    (:sign_bool, sign_bool, (Bool,), Bool, [(false,), (true,)]),
     (:complex_identities, complex_identities, (Float64, Float64), Float64, [(0.5, -2.0), (-1.0, 3.0)]),
 )
 # `ccall` types must be static: each case's types are spliced into its call.
@@ -166,7 +180,8 @@ end
         source = cpp_source(unary_density; want = :lp, name = :unary_density_ad,
                             runtime = :portable, gradient = :u) * "\n" *
                  cpp_source(floating_product; name = :floating_product_ad, runtime = :portable,
-                            gradient = :x)
+                            gradient = :x) * "\n" *
+                 cpp_source(sign_float64; name = :sign_ad, runtime = :portable, gradient = :x)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "unary" * ext)
                 for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
@@ -193,6 +208,14 @@ end
                     @test ccall(scalar, Cint, (Float64, Ref{Float64}, Ref{Float64}), x, value, dx) == 0
                     @test value[] === g(x)
                     @test dx[] === 1.0
+                end
+                sign_entry = Libdl.dlsym(handle, :sign_ad_gradient)
+                native_sign = prepare(sign_float64)
+                for x in (-1.5, -0.0, 0.0, 2.0)
+                    value, dx = Ref(91.0), Ref(91.0)
+                    @test ccall(sign_entry, Cint, (Float64, Ref{Float64}, Ref{Float64}), x, value, dx) == 0
+                    @test value[] === native_sign(x)
+                    @test dx[] == Enzyme.autodiff(Enzyme.Reverse, native_sign, Enzyme.Active, Enzyme.Active(x))[1][1]
                 end
             finally
                 Libdl.dlclose(handle)

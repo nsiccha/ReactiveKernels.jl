@@ -145,14 +145,26 @@ log_points(want) = startswith(String(want), "normal") ?
     (-400.0, -40.0, -5.0, -1.0, 0.0, 0.3, 1.0, 5.0, 40.0, 400.0) :
     (1e-300, 1e-3, 0.1, 1.0, 2.5, 30.0, 1e10)
 
-@testset "Normal and lognormal log CDFs through C++" begin
+const LOG_SCALE_INPUTS = (:x, :location, :log_scale)
+const EDGE = log(floatmax(Float64))
+const LOG_SCALE_POINTS = [
+    (0.8, -0.1, 0.3), (1e-310, 0.0, -720.0), (-1e-310, 0.0, -720.0),
+    (nextfloat(0.0), 0.0, -720.0), (-1.0, 0.0, 1500.0),
+    ((0.25, 0.25, t) for t in (-1500.0, -800.0, 800.0, 1500.0))...,
+    ((x, 0.0, t) for b in (prevfloat(EDGE), EDGE, nextfloat(EDGE))
+        for t in (-b, b) for x in (0.0, t < 0 ? 1e-310 : 1e307))...,
+]
+
+@testset "Normal log density and normal and lognormal log CDFs through C++" begin
     compiler = Sys.which("c++")
     if compiler === nothing
         @test_skip "a C++17 compiler is needed for numerical ABI checks"
     else
         native = Dict(want => prepare(logcdfs; want) for want in LOG_WANTS)
+        density = prepare(normal.logpdf; have = LOG_SCALE_INPUTS, want = :logpdf)
         for runtime in (:exceptions, :portable)
             source = join(cpp_source(logcdfs; want, name = Symbol(:log_, want), runtime) for want in LOG_WANTS)
+            source *= cpp_source(normal.logpdf; have = LOG_SCALE_INPUTS, want = :logpdf, name = :normal_lp, runtime)
             @test occursin("rk_cpp::faddeeva::erfcx(", source)
             mktempdir() do dir
                 file = joinpath(dir, "logcdfs.cpp"); library = joinpath(dir, "logcdfs." * Libdl.dlext)
@@ -161,6 +173,10 @@ log_points(want) = startswith(String(want), "normal") ?
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
                 handle = Libdl.dlopen(library)
                 try
+                    lp = Libdl.dlsym(handle, :normal_lp)
+                    for (x, a, t) in LOG_SCALE_POINTS
+                        @test log_scalar(lp, x, a, t, runtime === :portable) ≈ density(x, a, t) rtol = 1e-14 atol = 0
+                    end
                     for want in LOG_WANTS
                         fn = Libdl.dlsym(handle, Symbol(:log_, want))
                         portable = runtime === :portable
@@ -194,7 +210,25 @@ function normal_log_partials(want, x, a, b)
     end
 end
 
-@testset "Normal log CDF partials through static Enzyme" begin
+# The reciprocal can overflow Float64 even when the log density and its
+# log-scale partial are finite. Round each reference result independently.
+function normal_log_scale_partials(x, a, t)
+    setprecision(BigFloat, 256) do
+        reciprocal = exp(-big(t))
+        z = (big(x) - a) * reciprocal
+        dx = -z * reciprocal
+        Float64.((-log(2 * big(π)) / 2 - t - z^2 / 2, dx, -dx, z^2 - 1))
+    end
+end
+
+function log_gradient(fn, x, a, b)
+    value, dx, da, db = Ref(1.0), Ref(1.0), Ref(1.0), Ref(1.0)
+    @test ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}, Ref{Cdouble}, Ref{Cdouble},
+                           Ref{Cdouble}), x, a, b, value, dx, da, db) == 0
+    (value[], dx[], da[], db[])
+end
+
+@testset "Normal log density and log CDF partials through static Enzyme" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
@@ -205,25 +239,34 @@ end
         mktempdir() do dir
             source = joinpath(dir, "partials.cpp")
             primal, reverse, library = source * ".ll", source * ".bc", source * "." * Libdl.dlext
-            write(source, join(cpp_source(logcdfs; want, name = Symbol(:log_, want), gradient = (:x, :a, :b),
-                                          runtime = :portable) for want in wants))
+            cdfs = join(cpp_source(logcdfs; want, name = Symbol(:log_, want), gradient = (:x, :a, :b),
+                                   runtime = :portable) for want in wants)
+            density = cpp_source(normal.logpdf; have = LOG_SCALE_INPUTS, want = :logpdf, name = :normal_lp,
+                                 gradient = LOG_SCALE_INPUTS, runtime = :portable)
+            write(source, cdfs, density)
             run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $source -o $primal`)
             run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse`)
             run(`$clang -O2 -shared -fPIC $reverse -o $library`)
             handle = Libdl.dlopen(library)
             try
+                lp = Libdl.dlsym(handle, :normal_lp_gradient)
+                @testset "log density at ($x, $a, $t)" for (x, a, t) in LOG_SCALE_POINTS
+                    actual = log_gradient(lp, x, a, t)
+                    expected = normal_log_scale_partials(x, a, t)
+                    for i in eachindex(actual)
+                        @test actual[i] ≈ expected[i] rtol = 1e-13 atol = 0
+                    end
+                end
                 for want in wants
                     fn = Libdl.dlsym(handle, Symbol(:log_, want, :_gradient))
                     native = prepare(logcdfs; want)
                     @testset "$want at $x" for x in (-400.0, -40.0, -5.0, -1.0, 0.0, 1.0, 5.0, 40.0, 400.0)
-                        value, dx, da, db = Ref(1.0), Ref(1.0), Ref(1.0), Ref(1.0)
-                        @test ccall(fn, Cint, (Cdouble, Cdouble, Cdouble, Ref{Cdouble}, Ref{Cdouble}, Ref{Cdouble},
-                                               Ref{Cdouble}), x, 0.3, 2.0, value, dx, da, db) == 0
-                        @test value[] ≈ native(x, 0.3, 2.0) rtol = 1e-14 atol = 0
+                        value, dx, da, db = log_gradient(fn, x, 0.3, 2.0)
+                        @test value ≈ native(x, 0.3, 2.0) rtol = 1e-14 atol = 0
                         expected = normal_log_partials(want, x, 0.3, 2.0)
-                        @test dx[] ≈ expected[1] rtol = 1e-13 atol = 0
-                        @test da[] ≈ expected[2] rtol = 1e-13 atol = 0
-                        @test db[] ≈ expected[3] rtol = 1e-13 atol = 1e-300
+                        @test dx ≈ expected[1] rtol = 1e-13 atol = 0
+                        @test da ≈ expected[2] rtol = 1e-13 atol = 0
+                        @test db ≈ expected[3] rtol = 1e-13 atol = 1e-300
                     end
                 end
             finally

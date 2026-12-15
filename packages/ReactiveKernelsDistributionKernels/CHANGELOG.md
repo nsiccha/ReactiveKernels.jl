@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.36
+
+- With ReactiveKernels 0.2.27 or later, `cpp_source` emits `normal.logpdf`
+  from `have = (:x, :location, :log_scale)` in both runtimes, including
+  portable gradients. The shared scale guard derives its limit from
+  `floatmax(Float64)`. The reciprocal and the lazy tail formulas are unchanged.
+
 ## 0.1.35
 
 - `chinese_restaurant_process(alpha, n)`, exported from

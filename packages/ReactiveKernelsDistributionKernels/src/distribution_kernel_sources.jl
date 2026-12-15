@@ -222,20 +222,23 @@ end
 const _normal_central_logmass = scalar_derivative_rule(_normal_interval_graph;
     primal = :value, partials = (a = :left, b = :right), name = :normal_central_logmass)
 
-const _LOG_MAX_FLOAT = log(floatmax(Float64))
+# Record the type limit so source readers can derive it without reading a
+# numerical global. Keep the native name for callers outside the graph.
+ReactiveKernels.@_record_source @inline _log_max_float() = log(floatmax(Float64))
+const _LOG_MAX_FLOAT = _log_max_float()
 
 # When the square root of the rate is representable, two multiplications
 # avoid overflow from constructing the entire rate. At x == 0 this also
 # preserves a zero value and its rate derivative for even larger rates.
 ReactiveKernels.@_record_source @inline function _split_scale_product(x, log_rate)
-    root_rate = exp(min(log_rate / 2, _LOG_MAX_FLOAT))
+    root_rate = exp(min(log_rate / 2, _log_max_float()))
     return root_rate * (x * root_rate)
 end
 
 # A log scale whose reciprocal scale `exp(-log_scale)` is a finite, nonzero
 # float. There the standardized displacement is a product with it.
 ReactiveKernels.@_record_source @inline function _representable_log_scale(log_scale)
-    return abs(log_scale) <= _LOG_MAX_FLOAT
+    return abs(log_scale) <= _log_max_float()
 end
 
 # Only convert the reciprocal scale when it is representable. At an exact
@@ -243,7 +246,7 @@ end
 ReactiveKernels.@_record_source @inline function _standardized_logscale(delta, log_scale)
     if _representable_log_scale(log_scale)
         return delta * exp(-log_scale)
-    elseif abs(log_scale) <= 2 * _LOG_MAX_FLOAT || delta == 0
+    elseif abs(log_scale) <= 2 * _log_max_float() || delta == 0
         return _split_scale_product(delta, -log_scale)
     end
     return sign(delta) * exp(log(abs(delta)) - log_scale)
@@ -790,7 +793,7 @@ end
 # Bernoulli's arm).
 ReactiveKernels.@_record_source @inline function _log1mexp_negexp_joint(t)
     t < _LOG_HALF_EPS && return (t, 1.0)
-    t > _LOG_MAX_FLOAT && return (-0.0, 0.0)
+    t > _log_max_float() && return (-0.0, 0.0)
     x = exp(t)
     if x < log(2.0)
         p = -expm1(-x)
@@ -1186,7 +1189,7 @@ end
 # both terms of (shape - 1)/x - rate overflow, their difference can fit.
 ReactiveKernels.@_record_source @inline function _gamma_beyond_slope(x, shape, log_rate, product)
     log_rate < 0 && return (shape - 1) / x - exp(log_rate)
-    log_rate <= 2 * _LOG_MAX_FLOAT || return (shape - 1 - product) / x
+    log_rate <= 2 * _log_max_float() || return (shape - 1 - product) / x
     root_rate = exp(log_rate / 2)
     return ((shape - 1) / (x * root_rate) - root_rate) * root_rate
 end
@@ -1541,8 +1544,8 @@ ReactiveKernels.@_record_source @inline function _nb1_log_shape_mass(log_r, log_
         return rising + shape * log_p
     end
     log_penalty = log_r + log(-log_p)
-    return log_penalty > _LOG_MAX_FLOAT ? -Inf :
-        observed * log_r - exp(min(log_penalty, _LOG_MAX_FLOAT))
+    return log_penalty > _log_max_float() ? -Inf :
+        observed * log_r - exp(min(log_penalty, _log_max_float()))
 end
 
 const NEGATIVE_BINOMIAL_KERNEL_SOURCE = raw"""
@@ -1581,7 +1584,7 @@ end
 # Each branch returns its value: a name assigned in one branch and read after
 # the conditional has no translation in the JAX emitter.
 ReactiveKernels.@_record_source @inline function _weibull_log_power(log_k, k, delta)
-    if log_k <= _LOG_MAX_FLOAT
+    if log_k <= _log_max_float()
         return k * delta
     elseif delta == 0
         return 0.0
@@ -1597,7 +1600,7 @@ ReactiveKernels.@_record_source @inline function _weibull_positive_density(log_k
 end
 
 const WEIBULL_KERNEL_SOURCE = raw"""
-using ReactiveKernelsDistributionKernels.DistributionKernelSources: _LOG_MAX_FLOAT, _weibull_positive_density
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: _log_max_float, _weibull_positive_density
 using LogExpFunctions: log1mexp
 
 @kernel weibull(k::Float64, theta::Float64) = begin
@@ -1609,7 +1612,7 @@ using LogExpFunctions: log1mexp
 
     logpdf(x::Float64)::Float64 = begin
         density_k::Float64 = k > 0 ? k : 0.0
-        @recipe density_k::Float64 = exp(min(log_k, _LOG_MAX_FLOAT))
+        @recipe density_k::Float64 = exp(min(log_k, _log_max_float()))
         valid::Bool = (log_k > -Inf) & (log_theta > -Inf)
         log_x::Float64 = x > 0 && isfinite(x) ? log(x) : 0.0
         valid && x >= 0 ?
