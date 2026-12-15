@@ -10,7 +10,11 @@ module ValueAndGradientTests
 # the JAX checks only when `RK_JAX_PYTHON` names a Python with jax
 # (`jax_python.jl`).
 using ReactiveKernels, DifferentiationInterface, Enzyme, SpecialFunctions, Test, Libdl
+import Eigen_jll
 include("jax_python.jl")
+# A portable source with a matrix-vector product includes <Eigen/Core>
+# (`src/cpp_matvec.jl`), as the record-matrix sub-kernel's does.
+const EIGEN_INCLUDE = joinpath(Eigen_jll.artifact_dir, "include", "eigen3")
 
 # The sub-kernel: a record of constants beside the active vector.
 @kernel vg_model(q::Vector{Float64}, control::NamedTuple{(:scale, :weights),Tuple{Float64,Vector{Float64}}},
@@ -541,7 +545,7 @@ end
         mktempdir() do dir
             file = joinpath(dir, "vgm.cpp")
             write(file, record_matrix_source * RECORD_MATRIX_DRIVER)
-            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
+            run(`$clang -std=c++17 -O2 -fPIC -fno-exceptions -isystem $EIGEN_INCLUDE -S -emit-llvm $file -o $(joinpath(dir, "p.ll"))`)
             ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(joinpath(dir, "p.ll")) -o $(joinpath(dir, "e.ll"))`;
                 stderr = joinpath(dir, "enzyme.log")))
             ok || error("static Enzyme failed:\n" * read(joinpath(dir, "enzyme.log"), String))
