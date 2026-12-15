@@ -35,7 +35,9 @@ function _jax_optional_value(ctx, v, T)
     else
         "True", v
     end
-    payload = _jax_branch_value(ctx, payload, E)
+    # The value is an element of the pair: one known while tracing (the absent
+    # arm's zero) takes the branch's dtype as a tuple's element does.
+    payload = _jax_branch_value(ctx, payload, E; field = true)
     _PyVal("(" * present * ", " * payload.code * ")", T, v.static)
 end
 
