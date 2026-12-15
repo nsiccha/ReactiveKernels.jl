@@ -19,8 +19,10 @@ import MutatingFunctions
 # and never changes a value. Neither the number of cells nor a shape enters a
 # type or the emitted code.
 #
-# `W` says whether a cell's stored result can be written into. The loop fills a
-# writable one again and replaces any other, such as an `SVector` or a range.
+# `W` says how the loop stores a cell's result (`_nested_plate_store`): it
+# fills a stored array again (`:copy`), stores a copy (`:replace`, for an
+# `SVector` or a range, which cannot be written into), or stores the result
+# itself (`:keep`).
 mutable struct _NestedPlateCache{W,K,R,T,N}
     kernel::K
     result::R
@@ -37,6 +39,15 @@ _NestedPlateCache{W}(kernel, result) where {W} = _NestedPlateCache{W}(kernel, re
 # unchanged is one; for an `SVector` it returns an `MVector`, for a range a
 # `Vector`.
 _nested_plate_writable(::Type{R}) where {R} = Base.promote_op(similar, R) === R
+
+# A cell without reusable buffers can store a matching result directly, as
+# ordinary preparation does. Copying it into a destination can make Enzyme
+# save a shared matrix for each cell's reverse BLAS call. A cell with buffers
+# can return one the next cell refills, so the plate still needs its own copy.
+function _nested_plate_store(cell, ::Type{T}, ::Type{R}) where {T,R}
+    T === R && all(isnothing, getfield(cell, :caches)) && return :keep
+    _nested_plate_writable(R) ? :copy : :replace
+end
 
 # A cell can return an array containing the buffers of another plate. A
 # shallow copy retains those buffers, which the next cell is free to refill.
@@ -194,13 +205,12 @@ function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateO
     all(r -> length(r.outputs) == 1, p.recipes) || return nothing
     cell = ReactiveKernels._prepare_nonallocating(p, cache_apply!;
         have_types=celltypes, bound)
-    # The plate keeps an owned copy of each cell's result (`cache_apply!`), so
-    # its elements have the copy's type: a cell that reads a slice in place
-    # returns a `SubArray`, which the plate stores as the `Vector` it copies to.
+    # Keep the copy's representation even when the plate can retain the result.
+    # For example, a SubArray copied to a Vector still requires the copy.
     R = Base.promote_op(copy, T)
     isconcretetype(R) || return nothing
     result = Array{R,N}(undef, ntuple(_ -> 0, N)...)
-    Ref(_NestedPlateCache{_nested_plate_writable(R)}(cell, result))
+    Ref(_NestedPlateCache{_nested_plate_store(cell, T, R)}(cell, result))
 end
 
 @generated function cache_apply!(slot::Base.RefValue{C},
@@ -236,8 +246,9 @@ end
         regroup = true
     end
     # A result that cannot be written into is stored again on every call, so it
-    # does not tell whether the cell has chosen its tables.
-    store = W ? quote
+    # does not tell whether the cell has chosen its tables. A kept result's cell
+    # has no buffers to choose tables by.
+    store = W === :keep ? :(result[$index] = value) : W === :copy ? quote
         if isassigned(result, $index) && axes(result[$index]) == axes(value)
             _nested_plate_copyto!(result[$index], value)
         else

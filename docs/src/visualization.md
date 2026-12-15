@@ -82,14 +82,15 @@ written, kept or returned, a row given to a function that can tell a view from a
 copy, a row read by a comprehension, a row with a declared type
 (`row::Vector{Float64} = A[b, :]`) and a row of bound data are still copied.
 
-In these cells a copy does not always allocate. `prepare_nonallocating` copies a
-row of a dense matrix into one buffer the cells reuse, and keeps that copy: it
-allocates nothing, and a function that reads the row several times runs faster
-on it. A row of `transpose(A)` has no such buffer, so it is read in place.
+`prepare_nonallocating` also reads a row of a dense matrix in place.
+Copying each row into a buffer the cells reuse allocates nothing, but a
+reverse gradient may then have to save the other arrays a cell reads, such as a
+matrix all cells multiply by, once per cell. A row of a dense matrix read by a
+`@simd` loop is the exception: it keeps that buffer, because the loop runs
+faster over contiguous memory.
 
 Set `RK_READONLY_SLICES=0` in the environment while preparing to compare with
-the program that copies every row. For rows of a dense matrix that the plate
-reads from outside its cells it is the same program.
+the program that copies every row.
 
 `dot_source` and `save_visualization` support exported graph views; see the [reference](api.md) for formats and keyword arguments. A saved view describes the plan that produced it and does not update when a different plan is prepared.
 
