@@ -1920,7 +1920,10 @@ _partition_literal_work(op, source) = _shared_call_op(op) && _kernel_split_worth
 
 # Whether retaining this branch would hide work on fixed values from the
 # existing arm preparation. Analyze the split only; evaluate neither arm.
-function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
+# Without `arithmetic`, a part of a mixed arm that is cheap to evaluate
+# (`_kernel_split_worthwhile`) does not count.
+function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound;
+                                          arithmetic::Bool = true)
     reads = Bool[haskey(bound, canon_id(inner.graph, v.id)) for v in r.inputs]
     leaves = _partial_branch_leaves!(Any[], getfield(r.op, :f), r.source, (), length(reads))
     leaves === nothing && return true
@@ -1936,7 +1939,8 @@ function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
     # node that reads a bound input settles the question immediately.
     literals = falses(length(reads))
     for node in split.nodes
-        _any_of(i -> get(reads, i, false), node.inputs) && return true
+        _any_of(i -> get(reads, i, false), node.inputs) &&
+            (arithmetic || _kernel_split_worthwhile(node.source)) && return true
         literal = _all_of(i -> literals[i], node.inputs)
         literal && _partition_literal_work(node.native, node.source) && return true
         push!(literals, literal)
@@ -1997,6 +2001,36 @@ function _partition_literal_inputs(inner, r, ports, bound)
     proof !== nothing && proof.return_type === Bool && proof.nothrow &&
         Core.Compiler.is_foldable(proof.effects) || return nothing
     args
+end
+
+# The first branch of a cell whose condition reads numbers written in the cell
+# alone and that hides work on fixed values, with the arm it takes, or
+# `nothing`. Such a branch takes the same arm in every cell of every binding,
+# so the choice needs neither bound data nor the plate's domain.
+# `_partition_literal_inputs` proves that the test reads the numbers as Julia
+# does, cannot throw and has no effect. A written number is as fixed as bound
+# data here: a law's normalizer over written parameters is work to prepare.
+# Arithmetic is not: without more to gain the cell keeps its branch, which
+# Julia folds, and with it the conditions inside the arm, each of which would
+# otherwise become a loop of its own where it reads shared values.
+function _partition_written_branch(inner::Plan, bound)
+    for r in inner.recipes
+        r.op isa _KernelSourceOp && getfield(r.op, :f) isa _KernelBranch || continue
+        condition = getfield(r.op, :f).condition
+        CI = (typeof(getfield(r.op, :f))::DataType).parameters[1]
+        ports = ValueId[canon_id(inner.graph, r.inputs[i].id) for i in CI]
+        args = _partition_literal_inputs(inner, r, ports, Dict{ValueId,Any}())
+        args === nothing && continue
+        fixed = copy(bound)
+        for v in r.inputs
+            id = canon_id(inner.graph, v.id)
+            q = get(inner.producer, id, nothing)
+            q !== nothing && _partial_written_literal(q) && (fixed[id] = q.source)
+        end
+        _partition_branch_has_bound_work(r, inner, fixed; arithmetic = false) || continue
+        return r, condition(args...)::Bool ? :then : :else
+    end
+    nothing
 end
 
 _partition_plate_recipe(g, recipe, known, op, pending, want, fresh, lane_lengths, rewrites) = nothing
@@ -2067,13 +2101,16 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     # operand is shared/scalar. Keep broadcast expansion conservative when
     # an unbound lane array could determine a larger domain.
     n === nothing && singleton_axis && !unknown_axis && (n = 1)
-    n === nothing && return nothing
+    # A branch on written numbers goes first: its arm follows from the cell
+    # alone, for a domain the bound data do not fix too.
+    written = _partition_written_branch(inner, bound)
+    written === nothing && n === nothing && return nothing
 
     # The branch recipes whose condition reads bound data only, in cell order;
     # the first is partitioned.
     targets = Tuple{Recipe,Vector{ValueId}}[]
     candidate = nothing
-    for r in inner.recipes
+    for r in (written === nothing ? inner.recipes : ())
         r.op isa _KernelSourceOp && getfield(r.op, :f) isa _KernelBranch || continue
         CI = (typeof(getfield(r.op, :f))::DataType).parameters[1]
         ports = [canon_id(inner.graph, r.inputs[i].id) for i in CI]
@@ -2086,9 +2123,10 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     end
     # Existing partitions take priority. In :all mode the program must
     # stay independent of whether the current binding takes both arms.
-    literal = isempty(targets)
+    literal = written === nothing && isempty(targets)
     literal && candidate === nothing && return nothing
-    branch_recipe, cond_ports = literal ? candidate : first(targets)
+    branch_recipe, cond_ports = written !== nothing ? (first(written), ValueId[]) :
+        literal ? candidate : first(targets)
     native = getfield(branch_recipe.op, :f)
     # Every arm becomes a plate, also one that no lane takes, and a domain of
     # no lanes splits into two such plates without evaluating its condition:
@@ -2105,8 +2143,8 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     # shared-branch lowering chooses one loop before visiting any cells.
     # Preserve the existing arm preparation where it exposes a bound prefix;
     # otherwise retaining the branch would move that work into every call.
-    !lane_condition && !_partition_branch_has_bound_work(branch_recipe, inner, bound) &&
-        return nothing
+    written === nothing && !lane_condition &&
+        !_partition_branch_has_bound_work(branch_recipe, inner, bound) && return nothing
     n == 0 && lane_condition && !all_arms && return nothing
     # An arm plate keeps every other recipe of the cell, so a second branch
     # the lanes decide splits each arm plate again. With `branch_arms = :all`
@@ -2119,7 +2157,10 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     all_arms && lane_condition &&
         count(t -> any(cid -> bound[cid] isa AbstractArray, last(t)), targets) > 1 &&
         return nothing
-    arms = if literal
+    arms = if written !== nothing
+        # The single arm keeps the plate's arguments; it needs no lane indices.
+        [(last(written), Base.OneTo(0))]
+    elseif literal
         args = _partition_literal_inputs(inner, branch_recipe, cond_ports, bound)
         args === nothing && return nothing
         pred = broadcast(native.condition, args...)
