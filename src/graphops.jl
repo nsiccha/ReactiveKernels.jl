@@ -234,11 +234,11 @@ function _prepare_unbound!(cache::PreparationCache, g::Graph, @nospecialize(have
                            on_error = nothing)
     key = _unbound_key(g, graph_key, _have_sig(g, haves), _sig(g, wants), passes, on_error)
     @lock cache.lock begin
-        kernel = get(cache.kernels, key, nothing)
+        kernel = get(cache.kernels, _untyped(key), nothing)
         if kernel === nothing
             kernel = prepare(g; have = haves, want = wants, passes = passes,
                              on_error = on_error)
-            cache.kernels[key] = kernel
+            cache.kernels[_untyped(key)] = kernel
         end
         kernel
     end

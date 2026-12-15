@@ -1,0 +1,51 @@
+using Test
+
+# A package loaded after construction can compare its own status codes with
+# Symbols (e.g. NLopt). On Julia 1.10 this discarded compiled kernel builders
+# through untyped name lookups. Each definition needs a fresh process because
+# the first one can invalidate the callers that the next one would reach.
+# This checks the Julia 1.10 MethodInstance log. The separate Julia 1.13
+# investigation is tracked in ReactiveKernels todo 195exs2.
+if VERSION < v"1.11-"
+    @testset "Symbol comparisons preserve kernel construction" begin
+        fixture = raw"""
+            using ReactiveKernels
+            @kernel squares(x::Vector{Float64}) = begin
+                cells = plate(x) do xi
+                    square::Float64 = xi * xi
+                    square
+                end
+                return sum(cells)
+            end
+            cache = PreparationCache()
+            kernel = prepare!(cache, squares)
+            @assert prepare!(cache, squares) === kernel
+            @assert kernel([1.0, 2.0]) == 5.0
+
+            struct Status end
+            # A deliberately untyped comparison must appear in this very log.
+            control(xs) = (isequal(xs[1], :name), isequal(:name, xs[1]))
+            @assert control(Any[:name]) == (true, true)
+            records = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+            """
+        check = raw"""
+            ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+            invalidated = [mi.def for mi in records if mi isa Core.MethodInstance && mi.def isa Method]
+            @assert which(control, (Vector{Any},)) in invalidated
+            for m in unique(invalidated)
+                parentmodule(m) === ReactiveKernels && println(m)
+            end
+            """
+        @testset "$definition" for definition in (
+            "Base.:(==)(::Status, ::Symbol) = false",
+            "Base.:(==)(::Symbol, ::Status) = false",
+            "Base.isequal(::Status, ::Symbol) = false",
+            "Base.isequal(::Symbol, ::Status) = false",
+        )
+            script = fixture * definition * "\n" * check
+            out = read(`$(Base.julia_cmd()) --startup-file=no
+                       --project=$(Base.active_project()) -e $script`, String)
+            @test isempty(out)
+        end
+    end
+end

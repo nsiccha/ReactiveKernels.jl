@@ -93,6 +93,7 @@ const _MATRIX_CORE_TESTS = (
     "test_gaussian_projection.jl",
     "test_authoring.jl",
     "test_julia_syntax_bindings.jl",
+    "test_symbol_invalidation.jl",
     "test_additive_endpoints.jl",
     "test_literal_broadcast.jl",
     "test_literal_broadcast_ad.jl",

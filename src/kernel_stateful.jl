@@ -504,9 +504,11 @@ function _kernel_endpoint_assignment_names(statements)
     names
 end
 
-_kernel_assignment_targets(assignment) = Symbol[first(_kernel_port_decl(item)) for item in
-    (assignment.args[1] isa Expr && assignment.args[1].head === :tuple ?
-     assignment.args[1].args : Any[assignment.args[1]])]
+function _kernel_assignment_targets(assignment::Expr)
+    lhs = assignment.args[1]
+    items = lhs isa Expr && lhs.head === :tuple ? lhs.args : Any[lhs]
+    Symbol[first(_kernel_port_decl(item)) for item in items]
+end
 
 # An endpoint body reads as a Julia method body, as a kernel body does
 # (`_kernel_expand`): a plain assignment does not rebind a name the body
@@ -520,7 +522,7 @@ function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_name
     _kernel_check_cell_bodies(m.body, mod, union(formal_names, owner_names))
     local_names = setdiff(Set{Symbol}(_kernel_endpoint_assignment_names(statements)),
                           Set{Symbol}(owner_names))
-    assignments = Any[first(_kernel_recipe(raw)) for raw in statements]
+    assignments = Expr[first(_kernel_recipe(raw)) for raw in statements]
     assigned = Set{Symbol}()
     for (index, raw) in enumerate(statements)
         assignment = assignments[index]
@@ -533,7 +535,7 @@ function _kernel_check_endpoint_statements(m::_KernelMethod, formals, owner_name
                 later === nothing ? nothing : assignments[index + later])
         end
         if assignment === raw
-            for name in names
+            for name in names::Vector{Symbol}
                 (name in assigned || name in formal_names || name in owner_names) || continue
                 throw(ArgumentError(string(
                     "@kernel: in endpoint `", m.name, "`, `", name, "` is ",

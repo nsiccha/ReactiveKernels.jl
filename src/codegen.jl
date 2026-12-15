@@ -3804,7 +3804,7 @@ Base.@nospecializeinfer function _plate_arm_alone(
         _plate_lane_arm_form(spec, Set(names), shared; input_types, nested = false)
     written === nothing || written.embedded || return nothing
     order = written === nothing ? nothing :
-        Int[something(findfirst(==(port.name), names)) for port in written.plan.have]
+        Int[something(findfirst(name -> name === port.name, names)) for port in written.plan.have]
     placed(kernel; single::Bool = false) = _plate_arm_in_place(inner, index, side,
         kernel, dependencies, root_positions, atomic, callvalues; single, decided, order)
     spec === nothing &&
@@ -5816,6 +5816,13 @@ Base.@nospecializeinfer function _lower_authored_plate_native!(
     result
 end
 
+# Read the target once so that a later name lookup keeps its Symbol type.
+function _assignment_symbol(statement)
+    Meta.isexpr(statement, :(=), 2) || return nothing
+    lhs = statement.args[1]
+    lhs isa Symbol ? lhs : nothing
+end
+
 # The deferred `Base.Broadcast.preprocess` bindings that `node` actually
 # references. A plate arm that does not read a batched argument (such as a
 # constant `-Inf` shared-branch fallback) or a single-argument loop whose
@@ -5827,10 +5834,9 @@ function _needed_deferred(deferred, node)
     used = _mentioned_symbols!(Set{Symbol}(), node)
     needed = Any[]
     for statement in deferred
-        if !(Meta.isexpr(statement, :(=), 2) && statement.args[1] isa Symbol) ||
-                statement.args[1] in used
-            push!(needed, statement)
-        end
+        lhs = _assignment_symbol(statement)
+        lhs !== nothing && !(lhs in used) && continue
+        push!(needed, statement)
     end
     needed
 end
@@ -6147,7 +6153,7 @@ function _plate_summed_operand(inner::Plan, r::Recipe)
         y = last(source.args)
         closure = _lane_source_closure(r)
         closure === nothing && return nothing
-        position = findfirst(==(y), closure[2])
+        position = findfirst(name -> name === y, closure[2])
         position === nothing && return nothing
         r.inputs[position]
     end

@@ -5,6 +5,7 @@
 struct _LSUnsupported <: Exception end
 _ls_unknown() = throw(_LSUnsupported())
 const _LSCellForm = Dict{Symbol,Float64}
+_ls_isconstant(p::_LSCellForm) = _all_of(k -> k === :constant, keys(p))
 _ls_monomial(p) = _LSCellForm(p => 1.0)
 _ls_prune!(p) = filter!(kv -> !iszero(last(kv)), p)
 function _ls_polyadd(a::_LSCellForm, b::_LSCellForm)
@@ -20,19 +21,19 @@ function _ls_polymul(a::_LSCellForm, b::_LSCellForm)
             (abs(a[:standardized]) == 1 || abs(b[:standardized]) == 1)
         return _LSCellForm(:square => a[:standardized] * b[:standardized])
     end
-    if !all(==(:constant), keys(a))
+    if !_ls_isconstant(a)
         a, b = b, a
     end
-    all(==(:constant), keys(a)) || _ls_unknown()
+    _ls_isconstant(a) || _ls_unknown()
     multiplier = _ls_number(a)
-    if abs(multiplier) != 1 && any(!=(:constant), keys(b))
+    if abs(multiplier) != 1 && !_ls_isconstant(b)
         !iszero(multiplier) && all(kv -> first(kv) === :constant ||
             (first(kv) in (:logscale, :square, :standardized) && abs(last(kv)) == 1), b) || _ls_unknown()
     end
     _ls_prune!(_LSCellForm(k => multiplier * x for (k, x) in b))
 end
 _ls_scalar(x) = _LSCellForm(:constant => Float64(x))
-_ls_number(p::_LSCellForm) = all(==(:constant), keys(p)) ? get(p, :constant, 0.0) : _ls_unknown()
+_ls_number(p::_LSCellForm) = _ls_isconstant(p) ? get(p, :constant, 0.0) : _ls_unknown()
 
 # Local type declarations govern every assignment in their lexical scope,
 # including assignments textually before the declaration. A nested let owns
@@ -143,8 +144,9 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
             _dict_from(Dict{Symbol,Any}, _zip(names, argument_types)), Dict{Symbol,Any}())
     end
     if f === (-) && length(args) == 2
-        args == [:observation, :location] && return result(_ls_monomial(:residual))
-        args == [:location, :observation] && return result(_LSCellForm(:residual => -1.0))
+        a, b = args
+        a === :observation && b === :location && return result(_ls_monomial(:residual))
+        a === :location && b === :observation && return result(_LSCellForm(:residual => -1.0))
     end
     # RKPPL's `1.0 * v` port adapters: a unit coefficient keeps the observation
     # or the location, as `1.0 * v === v` for every `Float64`, the only cell
@@ -161,8 +163,8 @@ function _ls_poly(ex, env::Dict{Symbol,Any}, mod, depth, types::Dict{Symbol,Any}
         return result(length(args) == 1 ? neg : _ls_polyadd(first(args), neg))
     end
     if f in ((*), _native_mul)
-        constants = _LSCellForm[a for a in args if _all_of(==(:constant), keys(a))]
-        varying = _LSCellForm[a for a in args if !_all_of(==(:constant), keys(a))]
+        constants = _LSCellForm[a for a in args if _ls_isconstant(a)]
+        varying = _LSCellForm[a for a in args if !_ls_isconstant(a)]
         product = isempty(varying) ? _ls_scalar(1.0) : reduce(_ls_polymul, varying)
         for c in constants
             product = _ls_polymul(c, product)
