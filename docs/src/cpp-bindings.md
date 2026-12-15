@@ -125,7 +125,7 @@ Inputs are an object keyed by HAVE port or an array in the entry's order.
 `Float64` and `Float32` values are numbers, `Int64` and `UInt64` values
 BigInts or safe integers, `Int32` and `UInt32` values integers, and `Bool`
 values booleans, zero or one.
-A vector input is an array or a typed array. Each call copies its inputs
+A numerical vector input is an array or a typed array. Each call copies its inputs
 into the module's memory, a typed array of the input's type in one step
 (0.1.662), calls the entry, copies the result out and frees what it
 allocated. A vector result is a typed array (`Float64Array`,
@@ -142,6 +142,11 @@ Within each HAVE port, records use these representations.
 | tuple | list named `item_1`, `item_2`, ..., or unnamed in order | object keyed `item_1`, `item_2`, ..., or array in order |
 | named tuple | list named by field, or unnamed in order | object keyed by field, or array in order |
 | `Matrix` | R matrix | `{ data, rows, cols }`, `data` an array or typed array in column-major order |
+| `Vector{String}` | character vector | array of strings |
+
+Both bindings encode labels as UTF-8. R rejects `NA`, bytes-marked strings
+and encoding errors. R strings cannot contain embedded zeros. JavaScript
+preserves embedded zeros and rejects unpaired surrogates.
 
 Named inputs ignore extra fields. Multiple WANTs return a named list (R)
 or object (JavaScript). Tuple results use unnamed lists or arrays, named

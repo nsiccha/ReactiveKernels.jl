@@ -86,7 +86,7 @@ end
     end
 end
 
-@kernel label_loss(labels::Vector{Int64}, y::Vector{Float64}, q::Float64) = begin
+@kernel label_loss(labels, y::Vector{Float64}, q::Float64) = begin
     lp = begin
         levels = sort(unique(labels))
         total = 0.0
@@ -97,6 +97,17 @@ end
         total
     end
 end
+
+struct Span{T}
+    data::Ptr{T}
+    length::Int64
+end
+struct TextInputs
+    labels::Span{Span{UInt8}}
+    y::Span{Float64}
+    q::Float64
+end
+span(x) = Span(pointer(x), length(x))
 
 function vector_result(fn, x::Vector{T}, portable) where T
     out = similar(x)
@@ -288,6 +299,15 @@ end
     end
     label_gradients = [Enzyme.gradient(Enzyme.Reverse, (l, y, q) -> label(l, y, q), Enzyme.Const(l), y, q)[2:3]
                        for (l, y, q) in labelled]
+    spellings = ["z", "a", "", "a\0b", "é", "e\u0301", "α", "😀"]
+    text = [([spellings[mod1(v, length(spellings))] for v in l], y, q) for (l, y, q) in labelled]
+    text_gradients = [Enzyme.gradient(Enzyme.Reverse, (l, y, q) -> label(l, y, q), Enzyme.Const(l), y, q)[2:3]
+                      for (l, y, q) in text]
+    for ((l, y, q), (dy, dq)) in zip(text, text_gradients)
+        ranks = searchsortedfirst.(Ref(sort(unique(l))), l)
+        @test dy == 2 .* (y .- q .* ranks)
+        @test dq == -sum(dy .* ranks)
+    end
     gathered = prepare(gather_loss)
     groups = [Int64[], [3, 1, 3], [9, 9], collect(1003:-1:1), repeat([3, 5, 5, 8], 251)]
     parameters = [collect(1.0:length(unique(g))) ./ 4 for g in groups]
@@ -301,7 +321,10 @@ end
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(level_loss; name=:level_ad, runtime=:portable, gradient=:x) * "\n" *
-                 cpp_source(label_loss; name=:label_ad, runtime=:portable, gradient=(:y, :q)) * "\n" *
+                 cpp_source(label_loss; name=:label_ad, types=(labels=Vector{Int64},),
+                            runtime=:portable, gradient=(:y, :q)) * "\n" *
+                 cpp_source(label_loss; name=:text_ad, types=(labels=Vector{String},),
+                            runtime=:portable, gradient=(:y, :q)) * "\n" *
                  cpp_source(gather_loss; name=:gather_ad, runtime=:portable, gradient=:q)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "ordering" * ext)
@@ -331,6 +354,21 @@ end
                     @test isequal(out[], label(l, y, q))
                     @test dy == dy_expected
                     @test dq[] == dq_expected
+                end
+                entry = Libdl.dlsym(handle, :text_ad_gradient)
+                for ((l, y, q), (dy_expected, dq_expected)) in zip(text, text_gradients)
+                    bytes = [collect(codeunits(x)) for x in l]
+                    rows = span.(bytes)
+                    before = copy(y)
+                    out, dy, dq = Ref(NaN), fill(7.0, length(y)), Ref(7.0)
+                    GC.@preserve bytes rows y begin
+                        input = TextInputs(span(rows), span(y), q)
+                        @test ccall(entry, Cint, (Ref{TextInputs}, Ref{Float64}, Ptr{Float64}, Ref{Float64}),
+                                    input, out, dy, dq) == 0
+                    end
+                    @test out[] == label(l, before, q)
+                    @test (dy, dq[]) == (dy_expected, dq_expected)
+                    @test y == before && rows == span.(bytes) && bytes == codeunits.(l)
                 end
                 entry = Libdl.dlsym(handle, :gather_ad_gradient)
                 for (g, q, expected) in zip(groups, parameters, gather_gradients)

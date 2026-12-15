@@ -31,8 +31,13 @@ function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
         return _CppABI(T, cname, fields)
     elseif T <: Union{Vector,Matrix} || (input && T <: Union{StepRange,StepRangeLen,LinRange})
         T <: Matrix && push!(ctx.features, :matrix)
-        fields = _cpp_abi_scalar(eltype(T)) ? Pair{String,_CppABI}[] :
-            ["element" => _cpp_abi_layout(ctx, eltype(T), cname * "_element", label * "[]"; input)]
+        fields = Pair{String,_CppABI}[]
+        if input && T === Vector{String}
+            # A label is a byte span, never a NUL-terminated C string.
+            push!(fields, "element" => _CppABI(String, cname * "_element", Pair{String,_CppABI}[]))
+        elseif !_cpp_abi_scalar(eltype(T))
+            push!(fields, "element" => _cpp_abi_layout(ctx, eltype(T), cname * "_element", label * "[]"; input))
+        end
         return _CppABI(T, cname, fields)
     end
     _cpp_error(ctx, "unsupported aggregate ABI type ", T, " of `", label,
@@ -44,6 +49,7 @@ function _cpp_abi_record(ctx, names, types, cname; input = false)
     _CppABI(Tuple{(layout.T for (_,layout) in fields)...}, cname, fields)
 end
 _cpp_abi_nested(layout) = layout.T <: AbstractArray && !isempty(layout.fields)
+_cpp_abi_span(layout) = layout.T <: AbstractArray || layout.T === String
 _cpp_abi_element(layout) = _cpp_abi_nested(layout) ? last(only(layout.fields)).cname : _cpp_type(eltype(layout.T))
 
 # A nested output's elements are read-only descriptors, as on input. Each
@@ -65,8 +71,8 @@ function _cpp_abi_declarations!(lines, layout, output)
     _cpp_abi_scalar(layout.T) && return
     foreach(f -> _cpp_abi_declarations!(lines, last(f), output && !(layout.T <: AbstractArray)), layout.fields)
     push!(lines, "typedef struct $(layout.cname) {")
-    if layout.T <: AbstractArray
-        element = _cpp_abi_element(layout)
+    if _cpp_abi_span(layout)
+        element = layout.T === String ? "uint8_t" : _cpp_abi_element(layout)
         push!(lines, "  " * (output ? "" : "const ") * "$element* data;")
         output && push!(lines, "  int64_t capacity;")
         append!(lines, layout.T <: Matrix ? ["  int64_t rows;", "  int64_t cols;"] : ["  int64_t length;"])
@@ -226,7 +232,7 @@ end
 function _cpp_abi_read!(ctx, layout, source)
     T = layout.T
     _cpp_abi_scalar(T) && return source
-    if !(T <: AbstractArray)
+    if !_cpp_abi_span(layout)
         return "std::make_tuple(" * join((_cpp_abi_read!(ctx, f, "$source.$n")
             for (n, f) in layout.fields), ", ") * ")"
     end
@@ -236,6 +242,11 @@ function _cpp_abi_read!(ctx, layout, source)
     _cpp_guard!(ctx, invalid, 1, "")
     count = "(" * join(dims, " * ") * ")"
     _cpp_guard!(ctx, "static_cast<uint64_t>($count) > SIZE_MAX / sizeof(*$source.data) || ($count != 0 && $source.data == nullptr)", 1, "")
+    if T === String
+        # A null pointer is valid for an empty label. Keep it out of the
+        # pointer/count constructor, which expects a valid range.
+        return "($count == 0 ? std::string_view{} : std::string_view(reinterpret_cast<const char*>($source.data), static_cast<size_t>($count)))"
+    end
     kind = T <: Matrix ? "matrix_view" : "view"
     element = _cpp_portable_type(eltype(T), false)
     data = "$source.data"
@@ -279,7 +290,7 @@ function _cpp_abi_overlap_helpers(layout)
     end
     name = "rk_abi_overlap_" * layout.cname
     push!(lines, "template<class R> bool $name(const R* output, const $(layout.cname)& input) {")
-    if layout.T <: AbstractArray
+    if _cpp_abi_span(layout)
         dims = layout.T <: Matrix ? ["input.rows", "input.cols"] : ["input.length"]
         push!(lines, "  if (rk_cpp::abi_input_overlap(output, input.data, " * join(dims, ", ") * ")) return true;")
         if _cpp_abi_nested(layout)

@@ -47,16 +47,17 @@ complex numbers in [Fourier transforms](cpp-fourier.md). Other arithmetic
 with an array operand raises `CppEmissionError`; write elementwise work with
 dotted operators. Matrix inputs need the portable runtime.
 
-For a real numerical vector `x`, `unique(x)` keeps the first occurrence of
-each value in encounter order. `sort(x)` is stable. Both return fresh
-vectors, use linear scratch space and take at most O(n log n) comparisons.
-They distinguish signed zeros and treat all NaNs as equal. Sorting places
-negative zero before positive zero and NaNs last.
+For real vectors and [portable string labels](cpp-aggregate.md),
+`unique(x)` preserves first-seen order and `sort(x)` is stable.
+Both return fresh vectors using linear scratch space and O(n log n)
+comparisons. They distinguish signed zeros and treat NaNs as equal.
+Negative zero precedes positive zero and NaNs sort last. Strings compare
+by UTF-8 bytes without normalization. Shorter prefixes sort first.
 
 Given sorted `levels`, `searchsortedfirst(levels, value)` returns the
 one-based insertion point by binary search. For an exact lookup, test
-`k <= length(levels) && isequal(levels[k], value)` at that position.
-This also handles an empty vector and values above the last level.
+`k <= length(levels) && isequal(levels[k], value)`. This safely handles
+empty vectors and values above the last level.
 
 For unsorted numeric vectors, follow `d = Dict{eltype(x),Int}()` immediately
 with `for (i, v) in enumerate(x); get!(d, v, i); end`. The compiler sorts

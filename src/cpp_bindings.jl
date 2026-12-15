@@ -255,6 +255,36 @@ static int64_t rk_r_length(SEXP x, size_t element, const char *name, const char 
 static void *rk_r_buffer(int64_t n, size_t element) {
     return n ? R_alloc((size_t)n, (int)element) : NULL;
 }
+/* Convert the whole column with base R's strict default (sub = NA).
+   translateCharUTF8 alone can silently substitute invalid input. */
+static SEXP rk_r_utf8_vector(SEXP x, const char *name, const char *entry) {
+    if (TYPEOF(x) != STRSXP)
+        Rf_error("%s: input '%s' must be a character vector", entry, name);
+    for (R_xlen_t i = 0; i < XLENGTH(x); ++i) {
+        SEXP s = STRING_ELT(x, i);
+        if (s == NA_STRING || Rf_getCharCE(s) == CE_BYTES)
+            Rf_error("%s: input '%s' must contain non-missing text", entry, name);
+    }
+    SEXP from = PROTECT(Rf_mkString(""));
+    SEXP to = PROTECT(Rf_mkString("UTF-8"));
+    SEXP call = PROTECT(Rf_lang4(Rf_install("iconv"), x, from, to));
+    SEXP result = PROTECT(Rf_eval(call, R_BaseEnv));
+    /* Some iconv implementations accept code points above U+10FFFF. */
+    SEXP check = PROTECT(Rf_lang2(Rf_install("validUTF8"), result));
+    SEXP valid = PROTECT(Rf_eval(check, R_BaseEnv));
+    for (R_xlen_t i = 0; i < XLENGTH(result); ++i)
+        if (STRING_ELT(result, i) == NA_STRING || LOGICAL(valid)[i] != TRUE)
+            Rf_error("%s: input '%s' cannot be converted to UTF-8", entry, name);
+    UNPROTECT(6);
+    return result;
+}
+static const uint8_t *rk_r_utf8_bytes(SEXP s, int64_t *length) {
+    *length = LENGTH(s);
+    /* Keep bytes in call storage, without a protection per nested vector. */
+    void *bytes = rk_r_buffer(*length, 1);
+    if (*length) memcpy(bytes, CHAR(s), (size_t)*length);
+    return (const uint8_t *)bytes;
+}
 /* A double vector is passed as R holds it; an integer one is converted. */
 static const double *rk_r_double_vector(SEXP x, const char *name, const char *entry,
                                         int64_t *n, int *protections) {
@@ -554,9 +584,15 @@ function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, inden
         child = last(only(layout.fields))
         depth = length(indent)
         value, data, count, i = ("rk_nested_$(tag)_$depth" for tag in ("value", "data", "count", "index"))
-        push!(lines, indent * "{", indent * "    SEXP $value = $x;",
-            indent * "    if (TYPEOF($value) != VECSXP) Rf_error(\"%s: input '%s' must be a list of numerical elements\", $entry, $p);",
-            indent * "    int64_t $count = rk_r_length($value, sizeof($(child.cname)), $p, $entry);")
+        labels = child.T === String
+        push!(lines, indent * "{")
+        if labels
+            push!(lines, indent * "    SEXP $value = PROTECT(rk_r_utf8_vector($x, $p, $entry));")
+        else
+            push!(lines, indent * "    SEXP $value = $x;",
+                indent * "    if (TYPEOF($value) != VECSXP) Rf_error(\"%s: input '%s' must be a list of numerical elements\", $entry, $p);")
+        end
+        push!(lines, indent * "    int64_t $count = rk_r_length($value, sizeof($(child.cname)), $p, $entry);")
         if T <: Matrix
             push!(lines, indent * "    rk_r_matrix($value, $p, $entry, &$dest.rows, &$dest.cols);")
         else
@@ -565,8 +601,14 @@ function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, inden
         push!(lines, indent * "    $(child.cname) *$data = ($(child.cname) *)rk_r_buffer($count, sizeof($(child.cname)));",
             indent * "    $dest.data = $data;",
             indent * "    for (int64_t $i = 0; $i < $count; ++$i) {")
-        _cpp_r_record_read!(lines, child, "$data[$i]", "VECTOR_ELT($value, $i)", "$port[]", entry, indent * "        ")
-        push!(lines, indent * "    }", indent * "}")
+        if labels
+            push!(lines, indent * "        $data[$i].data = rk_r_utf8_bytes(STRING_ELT($value, $i), &$data[$i].length);")
+        else
+            _cpp_r_record_read!(lines, child, "$data[$i]", "VECTOR_ELT($value, $i)", "$port[]", entry, indent * "        ")
+        end
+        push!(lines, indent * "    }")
+        labels && push!(lines, indent * "    UNPROTECT(1);")
+        push!(lines, indent * "}")
     elseif T <: AbstractVector
         push!(lines, indent * "$dest.data = rk_r_$(_CPP_R_KIND[eltype(T)])_vector($x, $p, $entry, &$dest.length, protections);")
     elseif T <: Matrix
@@ -982,7 +1024,7 @@ function _cpp_wasm_extent(layout::_CppABI, output::Bool)
     T = layout.T
     _cpp_abi_scalar(T) && return (sizeof(T), sizeof(T))
     # data (padded to 8), capacity for an output, then length or rows and cols
-    if _cpp_record_array(layout)
+    if _cpp_abi_span(layout)
         pools = output ? length(_cpp_abi_pools(layout)) : 0
         return (8 * (1 + output + (T <: Matrix ? 2 : 1)) + 24 * pools, 8)
     end
@@ -1007,6 +1049,8 @@ function _cpp_wasm_node!(members, layout::_CppABI, output, at, path, keys)
     if _cpp_abi_scalar(T)
         push!(members, path => at)
         return "{ kind: $(repr(_CPP_JS_KIND[T])), at: $at }", size
+    elseif T === String
+        return "{ kind: \"string\", at: $at }", size
     elseif _cpp_record_array(layout)
         names = ["data"; output ? ["capacity"] : String[]; T <: Matrix ? ["rows", "cols"] : ["length"]]
         append!(members, ["$path.$n" => at + (j == 1 ? 0 : 8 * (j - 1)) for (j, n) in enumerate(names)])
@@ -1220,10 +1264,23 @@ function storeElements(ex, alloc, node, value, n, path, entry) {
   return ptr;
 }
 
+let labelEncoder;
 function gather(ex, alloc, node, value, path, entry, writes) {
   if (node.fields) {
     node.fields.forEach(([key, child], k) =>
       gather(ex, alloc, child, member(value, key, k, node.fields.length, path, entry), `${path}.${key}`, entry, writes));
+    return;
+  }
+  if (node.kind === 'string') {
+    // In Unicode mode a pair matches as one code point outside this range.
+    // TextEncoder would replace an unpaired surrogate with U+FFFD.
+    if (typeof value !== 'string' || /[\uD800-\uDFFF]/u.test(value))
+      throw new TypeError(`${entry}: input '${path}' must be a well-formed string`);
+    labelEncoder ??= new TextEncoder();
+    const bytes = labelEncoder.encode(value);
+    const ptr = bytes.length ? alloc(bytes.length) : 0;
+    if (ptr) new Uint8Array(ex.memory.buffer, ptr, bytes.length).set(bytes);
+    writes.push(['ptr', node.at, ptr], ['i64', node.at + 8, BigInt(bytes.length)]);
     return;
   }
   if (!node.dims) {
@@ -1231,6 +1288,8 @@ function gather(ex, alloc, node, value, path, entry, writes) {
     return;
   }
   if (node.dims === 1) {
+    if (node.element?.kind === 'string' && !Array.isArray(value))
+      throw new TypeError(`${entry}: input '${path}' must be an array of strings`);
     const n = extent(value, path, entry);
     writes.push(['ptr', node.at, storeElements(ex, alloc, node, value, n, path, entry)], ['i64', node.at + 8, BigInt(n)]);
     return;

@@ -6,6 +6,11 @@ struct CppEmissionError <: Exception
 end
 Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.message)
 
+# Portable exceptions use only a status. Their interpolated message keeps
+# the source template, whose bytes cannot stand in for the computed text.
+struct _CppMessageTemplate end
+_cpp_julia_type(T) = T === _CppMessageTemplate ? String : T
+
 struct _CppValue
     code::String
     T::Any
@@ -209,9 +214,8 @@ function _cpp_type(T)
     T === ComplexF64 && return "std::complex<double>"
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
-    # A message (`_cpp_literal`), such as one a conditional selects for an
-    # exception; the portable runtime holds its literal (`rk_cpp::message`).
-    T === String && return "std::string"
+    # The portable runtime borrows strings (labels and literals) as views.
+    _cpp_julia_type(T) === String && return "std::string"
     T <: AbstractUnitRange && return "rk_cpp::range"
     (T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
@@ -238,7 +242,7 @@ function _cpp_literal(ctx, x)
     x === nothing && return _CppValue("", Nothing)
     if x isa String
         literal = _cpp_string_literal(x)
-        code = _cpp_is_portable(ctx) ? literal : "std::string($literal, $(ncodeunits(x)))"
+        code = "$(_cpp_backend_type(ctx, String))($literal, $(ncodeunits(x)))"
         return _CppValue(code, String)
     end
     x isa AbstractIrrational && return _cpp_literal(ctx, Float64(x))
@@ -300,6 +304,9 @@ function _cpp_conditional(ctx, condition, left, right)
         left = _cpp_bottom_as(ctx, left, right.T; owned = right.owned)
     elseif _cpp_is_bottom(right) && !_cpp_is_bottom(left)
         right = _cpp_bottom_as(ctx, right, left.T; owned = left.owned)
+    end
+    if left.T !== right.T && _cpp_julia_type(left.T) === _cpp_julia_type(right.T) === String
+        return _CppValue("($condition ? $(left.code) : $(right.code))", _CppMessageTemplate)
     end
     left.T == right.T || _cpp_error(ctx, "conditional arms have different types: ", left.T, " and ", right.T)
     _CppValue("($condition ? $(left.code) : $(right.code))", left.T,
@@ -643,12 +650,12 @@ _cpp_holds_alone(ctx, v::_CppValue) = _cpp_has_array(v.T) && !(v.T <: AbstractUn
 # prefix, a view of a slice, an empty `nothing`) has none.
 function _cpp_parameter_type(ctx, v::_CppValue)
     isempty(v.code) && return nothing
-    v.T === String && return "const char*"
+    _cpp_julia_type(v.T) === String && return _cpp_backend_type(ctx, String)
     _cpp_parameter_representable(v.T) || return nothing
     _cpp_result_type(ctx, v.T, v.owned)
 end
 _cpp_parameter_representable(T) =
-    T in _CPP_SCALAR_TYPES || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
+    T in _CPP_SCALAR_TYPES || T === Vector{String} || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T)))
 # One number per distinct body, found by the body object first; bodies equal
@@ -2315,7 +2322,7 @@ function _cpp_type_test(ctx, f, args)
         length(args) == 2 || return nothing
         value, T = args
         T isa Type || _cpp_error(ctx, "`isa` with a type not known while translating is not translated yet")
-        S = value isa Union{Type,Function} ? Core.Typeof(value) : _cpp_value(ctx, value).T
+        S = value isa Union{Type,Function} ? Core.Typeof(value) : _cpp_julia_type(_cpp_value(ctx, value).T)
         S <: T && return _cpp_static_bool(true)
         # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
         typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
@@ -2401,6 +2408,11 @@ function _cpp_call(ctx, f, args)
     end
     tested = _cpp_type_test(ctx, f, args)
     tested === nothing || return tested
+    if f in (==, !=, ===, !==, isequal, <, <=, >, >=, searchsortedfirst) &&
+       any(x -> x isa _CppValue && x.T === _CppMessageTemplate, args)
+        _cpp_error(ctx, "portable string interpolation supplies an error message only. ",
+            "Pass the computed label as input or compare with a string literal.")
+    end
     if any(_cpp_is_nothing, args)
         called = _cpp_nothing_call(ctx, f, args)
         called === nothing || return called
@@ -2638,7 +2650,7 @@ function _cpp_call(ctx, f, args)
         # Both read only the operand's static representation; the operand
         # itself was already evaluated in order.
         a = only(args)
-        T = a isa Type ? a : _cpp_value(ctx, a).T
+        T = a isa Type ? a : _cpp_julia_type(_cpp_value(ctx, a).T)
         f === typeof && a isa Type && _cpp_error(ctx, "typeof of a type is not translated yet")
         return f === eltype ? eltype(T) : T
     elseif f isa _KernelSource

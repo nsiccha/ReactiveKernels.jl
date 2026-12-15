@@ -257,7 +257,7 @@ function _cpp_order_less(ctx, A, B)
     if A <: AbstractFloat || B <: AbstractFloat
         less = "!std::isnan(a) && (std::isnan(b) || (std::signbit(a) && !std::signbit(b)) || $less)"
     end
-    "[]($(_cpp_type(A)) a, $(_cpp_type(B)) b) { return $less; }"
+    "[]($(_cpp_backend_type(ctx, A)) a, $(_cpp_backend_type(ctx, B)) b) { return $less; }"
 end
 
 function _cpp_order_runtime!(ctx)
@@ -267,7 +267,8 @@ function _cpp_order_runtime!(ctx)
     end
 end
 
-_cpp_orderable(x) = _cpp_is_vector(x) && !(x.T <: AbstractRange) && eltype(x.T) in _CPP_SCALAR_TYPES
+_cpp_orderable(x) = _cpp_is_vector(x) && !(x.T <: AbstractRange) &&
+    (eltype(x.T) in _CPP_SCALAR_TYPES || eltype(x.T) === String)
 
 function _cpp_vector_order(ctx, f, args)
     x = first(args)
@@ -276,7 +277,7 @@ function _cpp_vector_order(ctx, f, args)
     _cpp_order_runtime!(ctx)
     if f === searchsortedfirst
         key = _cpp_value(ctx, args[2])
-        key.T in _CPP_SCALAR_TYPES || return nothing
+        (T === String ? key.T === String : key.T in _CPP_SCALAR_TYPES) || return nothing
         less = _cpp_order_less(ctx, T, key.T)
         return _CppValue("rk_cpp::search_first($(x.code), $(key.code), $less)", Int64)
     end
@@ -284,7 +285,7 @@ function _cpp_vector_order(ctx, f, args)
     input, indices, n, out = (_cpp_name!(ctx, s) for s in
         (:order_input, :order_indices, :order_length, :order_output))
     less = _cpp_order_less(ctx, T, T)
-    type = _cpp_type(T)
+    type = _cpp_array_element(ctx, T)
     _cpp_line!(child, "const auto& $input = $(x.code);")
     _cpp_line!(child, "auto $indices = rk_cpp::filled<int64_t>(rk_cpp::length($input), 0);")
     _cpp_line!(child, "const int64_t $n = rk_cpp::order_indices<$(f === unique)>($input, $indices, $less);")
@@ -509,6 +510,7 @@ end
 # bit, so `isequal(0.0, -0.0)` is false; of integers and Booleans, `==`.
 function _cpp_isequal(ctx, a, b)
     a, b = _cpp_value(ctx, a), _cpp_value(ctx, b)
+    a.T === b.T === String && return _cpp_call(ctx, ==, Any[a, b])
     (a.T in _CPP_SCALAR_TYPES && b.T in _CPP_SCALAR_TYPES) ||
         _cpp_error(ctx, "isequal of a ", a.T, " and a ", b.T, " is not translated yet; of numbers it is")
     a.T <: AbstractFloat || b.T <: AbstractFloat || return _cpp_call(ctx, ==, Any[a, b])
@@ -537,6 +539,7 @@ function _cpp_egal(ctx, a, b)
         return _cpp_static_value(ctx, b, false)
     end
     S === Nothing && return _cpp_static_bool(true)
+    S === String && return _cpp_call(ctx, ==, Any[a, b])
     S in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`===` of two ", S,
         " values compares their identity, which is not translated yet; of numbers it is")
     get!(ctx.helpers.cache, :egal_runtime) do
@@ -822,7 +825,7 @@ function _cpp_interpolation(ctx, ex)
         end
         value = _cpp_value(ctx, _cpp_expr(ctx, part))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-        value.T === String || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
+        _cpp_julia_type(value.T) === String || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
             " into a string is not translated yet; a number, a Boolean or a string is")
         print(template, "\$(", part, ")")
         if _cpp_is_portable(ctx)
@@ -833,7 +836,10 @@ function _cpp_interpolation(ctx, ex)
         _cpp_line!(ctx, "const auto $name = $(value.code);")
         push!(pieces, "rk_cpp::print_string($name)")
     end
-    _cpp_is_portable(ctx) && return _cpp_literal(ctx, String(take!(template)))
+    if _cpp_is_portable(ctx)
+        text = _cpp_literal(ctx, String(take!(template)))
+        return _CppValue(text.code, _CppMessageTemplate)
+    end
     get!(ctx.helpers.cache, :print_string_runtime) do
         push!(ctx.helpers.definitions, _cpp_print_string_runtime())
         true

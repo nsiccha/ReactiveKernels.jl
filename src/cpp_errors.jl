@@ -66,7 +66,7 @@ function _cpp_exception(ctx, T, args)
         message = only(args)
     end
     message = _cpp_value(ctx, message)
-    message.T === String || _cpp_error(ctx, T, " message must be a translated string")
+    _cpp_julia_type(message.T) === String || _cpp_error(ctx, T, " message must be a translated string")
     status, type = info
     T <: NumericalFailure && !_cpp_is_portable(ctx) && push!(ctx.features, :numerical_failure)
     code = _cpp_is_portable(ctx) ? string(status) : "$type($(message.code))"
