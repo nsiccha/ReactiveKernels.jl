@@ -585,63 +585,66 @@ for target in arm64-apple-darwin x86_64-apple-darwin x86_64-w64-windows-gnu aarc
   done
 done
 
-# Signed vector operations. sdiv, srem and ashr, the signed comparisons, and
-# sext, sitofp and fptosi between vectors must read or write their integer
-# elements as signed, as the scalar forms do, although the vector struct holds
-# the unsigned C integer of their width. The C must compile without a
-# warning and print what LLVM's own code for the module prints; the driver
-# also checks every result against the language reference. Built with an
-# undefined-behaviour sanitizer, it must print the same: upstream's fptosi
-# helper converted a negative floating-point value to an unsigned integer,
-# which C leaves undefined, and gave the right bits on x86-64 only by chance.
-"$cbe" "$source_root/cbe_signed_vectors.ll" -o "$output/signed-vectors.c"
-"$reference_clang" -O2 -c "$source_root/cbe_signed_vectors.ll" \
-  -o "$output/signed-vectors-reference.o" > "$output/signed-vectors-reference-build.log" 2>&1
-"$reference_clang" -std=c17 -O2 "$source_root/cbe_signed_vectors_driver.c" \
-  "$output/signed-vectors-reference.o" -o "$output/signed-vectors-reference" \
-  >> "$output/signed-vectors-reference-build.log" 2>&1
-"$output/signed-vectors-reference" > "$output/signed-vectors-reference.out"
-for cc in "${compilers[@]}"; do
-  for standard in c17 c23; do
-    name="$(basename -- "$cc")-$standard-signed-vectors"
-    "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$output/signed-vectors.c" \
-      -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
-      cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
-    "$cc" "-std=$standard" -O2 "$output/$name.o" "$source_root/cbe_signed_vectors_driver.c" \
-      -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
-      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
-    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
-      head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
-    cmp "$output/signed-vectors-reference.out" "$output/$name.out" || {
-      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
-    printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+# Both modules exercise signed operations on unsigned storage. Check the
+# generated C against LLVM and the drivers' independent expectations, then
+# catch invalid floating-to-unsigned casts even where the bits look right.
+check_signed_operations() {
+  local stem=$1 cc name standard sanitized
+  local module="$source_root/cbe_${stem//-/_}.ll"
+  local driver="$source_root/cbe_${stem//-/_}_driver.c"
+  local prefix="$output/$stem"
+  local -a sanitize
+  "$cbe" "$module" -o "$prefix.c"
+  "$reference_clang" -O2 -c "$module" \
+    -o "$prefix-reference.o" > "$prefix-reference-build.log" 2>&1
+  "$reference_clang" -std=c17 -O2 "$driver" \
+    "$prefix-reference.o" -o "$prefix-reference" \
+    >> "$prefix-reference-build.log" 2>&1
+  "$prefix-reference" > "$prefix-reference.out"
+  for cc in "${compilers[@]}"; do
+    for standard in c17 c23; do
+      name="$(basename -- "$cc")-$standard-$stem"
+      "$cc" "-std=$standard" -O2 -Wall -pedantic -Werror -c "$prefix.c" \
+        -o "$output/$name.o" > "$output/$name-build.log" 2>&1 || {
+        cat "$output/$name-build.log" >&2; echo "$name: the generated C warns under -Wall -pedantic" >&2; exit 1; }
+      "$cc" "-std=$standard" -O2 "$output/$name.o" "$driver" \
+        -o "$output/$name" >> "$output/$name-build.log" 2>&1 || {
+        cat "$output/$name-build.log" >&2; echo "$name: the generated C does not link" >&2; exit 1; }
+      "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+        head -n 20 "$output/$name.err" >&2; echo "$name: wrong results" >&2; exit 1; }
+      cmp "$prefix-reference.out" "$output/$name.out" || {
+        echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+      printf '%s: PASS, no warning, output equals the LLVM reference\n' "$name"
+    done
   done
-done
-sanitized=0
-for cc in "${compilers[@]}"; do
-  sanitize=(-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all)
-  name="$(basename -- "$cc")-c17-signed-vectors-sanitized"
-  # A compiler whose installation lacks the sanitizer's runtime library is
-  # skipped; at least one must have it.
-  printf 'int main(void) { return 0; }\n' > "$output/$name-probe.c"
-  if ! "$cc" "${sanitize[@]}" "$output/$name-probe.c" -o "$output/$name-probe" \
-      > "$output/$name-probe.log" 2>&1; then
-    printf '%s: skipped, this compiler cannot link a sanitized program\n' "$name"
-    continue
-  fi
-  "$cc" -std=c17 -O1 "${sanitize[@]}" "$output/signed-vectors.c" \
-    "$source_root/cbe_signed_vectors_driver.c" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
-    cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
-  "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
-    head -n 20 "$output/$name.err" >&2; echo "$name: undefined behaviour or wrong results" >&2; exit 1; }
-  cmp "$output/signed-vectors-reference.out" "$output/$name.out" || {
-    echo "$name: output differs from the LLVM reference" >&2; exit 1; }
-  sanitized=$((sanitized + 1))
-  printf '%s: PASS, no undefined behaviour, output equals the LLVM reference\n' "$name"
-done
-(( sanitized > 0 )) || {
-  echo 'no tested compiler links a program with -fsanitize=undefined; include one that does (GCC with libubsan)' >&2
-  exit 1; }
+  sanitized=0
+  for cc in "${compilers[@]}"; do
+    sanitize=(-fsanitize=undefined,float-cast-overflow -fno-sanitize-recover=all)
+    name="$(basename -- "$cc")-c17-$stem-sanitized"
+    # A compiler whose installation lacks the sanitizer's runtime library is
+    # skipped; at least one must have it.
+    printf 'int main(void) { return 0; }\n' > "$output/$name-probe.c"
+    if ! "$cc" "${sanitize[@]}" "$output/$name-probe.c" -o "$output/$name-probe" \
+        > "$output/$name-probe.log" 2>&1; then
+      printf '%s: skipped, this compiler cannot link a sanitized program\n' "$name"
+      continue
+    fi
+    "$cc" -std=c17 -O1 "${sanitize[@]}" "$prefix.c" \
+      "$driver" -o "$output/$name" > "$output/$name-build.log" 2>&1 || {
+      cat "$output/$name-build.log" >&2; echo "$name: the generated C does not build" >&2; exit 1; }
+    "$output/$name" > "$output/$name.out" 2> "$output/$name.err" || {
+      head -n 20 "$output/$name.err" >&2; echo "$name: undefined behaviour or wrong results" >&2; exit 1; }
+    cmp "$prefix-reference.out" "$output/$name.out" || {
+      echo "$name: output differs from the LLVM reference" >&2; exit 1; }
+    sanitized=$((sanitized + 1))
+    printf '%s: PASS, no undefined behaviour, output equals the LLVM reference\n' "$name"
+  done
+  (( sanitized > 0 )) || {
+    echo 'no tested compiler links a program with -fsanitize=undefined; include one that does (GCC with libubsan)' >&2
+    exit 1; }
+}
+check_signed_operations signed-vectors
+check_signed_operations signed-i1
 
 # Floating-point constants. The text of a float or double constant must be a
 # C floating constant of its type that C reads as exactly the constant: -0.0

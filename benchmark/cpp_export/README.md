@@ -265,8 +265,15 @@ positive number, and `fptosi` converted a negative value to an unsigned
 integer, which C leaves undefined. `llvm-cbe-signed-vectors.patch` reads each
 element of these as the signed C integer of its width, as the scalar forms
 do, and compares a vector of pointers as integers, as the scalar comparison
-does. Vectors of `i1` are left as the scalar `i1` is: those signed operations
-are a separate defect of both.
+does.
+
+An `i1` is stored as a byte containing 0 or 1. Its signed values are 0 and
+-1, so `true` precedes `false` in a signed comparison. For scalars and
+vectors, `llvm-cbe-signed-i1.patch` reverses the ordering predicate on the
+stored bits. For `sitofp` it negates the bit as an integer before converting
+it to floating point, preserving positive zero. For `fptosi` it converts to
+a signed integer before taking the low bit, so a value such as -1.0 never
+converts directly to an unsigned byte.
 
 Upstream llvm-cbe printed a `double` or `float` constant without a fraction as
 an integer. `-0.0` became `-0`, which C reads as the integer zero, so a
@@ -309,7 +316,8 @@ For Clang C compilation or C23, apply the accompanying
 `llvm-cbe-fpclass.patch`, `llvm-cbe-lowered-prototypes.patch`,
 `llvm-cbe-thread-locals.patch`, `llvm-cbe-int128.patch`,
 `llvm-cbe-warnings.patch`, `llvm-cbe-signed-vectors.patch`,
-`llvm-cbe-fp-constants.patch` and `llvm-cbe-print-order.patch` in any order,
+`llvm-cbe-signed-i1.patch`, `llvm-cbe-fp-constants.patch` and
+`llvm-cbe-print-order.patch` in any order,
 then `llvm-cbe-phi-coalescing.patch`, which needs the compat, freeze,
 aggregate-chain and warnings patches, then `llvm-cbe-vector-gep.patch`, and
 rebuild. The reduced
@@ -318,9 +326,10 @@ linkage, integer-to-boolean truncation, `freeze`, the bit counts, vectors of
 `i1`, `insertvalue` chains, floating-point class tests, calls after lowered
 intrinsics, structs passed through pointers, whole-vector selects,
 thread-local and linkonce variables in two linked files and five threads,
-128-bit integers, also with `__LP64__` undefined, the signed operations on
-vectors of `i8` to `i64`, also under an undefined-behaviour sanitizer, and
-the floating-point constants, negative zero included, bit for bit,
+128-bit integers, also with `__LP64__` undefined, signed operations on
+scalar and vector `i1` and vectors of `i8` to `i64`, also under an
+undefined-behaviour sanitizer, and the floating-point constants,
+negative zero included, bit for bit,
 against LLVM's own code, and the stack frame of a chain. It checks that
 declarations come in the order the functions first use them, and that a
 module gives the same C in every run, and that a `getelementptr` over vectors

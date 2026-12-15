@@ -1,0 +1,98 @@
+diff --git a/lib/Target/CBackend/CBackend.cpp b/lib/Target/CBackend/CBackend.cpp
+index c07ea16..dd0db48 100644
+--- a/lib/Target/CBackend/CBackend.cpp
++++ b/lib/Target/CBackend/CBackend.cpp
+@@ -1086,6 +1086,12 @@ void CWriter::printCast(unsigned opc, Type *SrcTy, Type *DstTy) {
+     break;
+   case Instruction::SExt:
+   case Instruction::FPToSI: // For these, make sure we get a signed dest
++    // The caller takes bit zero. Convert to int first because converting
++    // -1.0 directly to unsigned char is undefined.
++    if (DstTy->isIntegerTy(1)) {
++      Out << "(int)";
++      break;
++    }
+     Out << '(';
+     printSimpleType(Out, DstTy, true);
+     Out << ')';
+@@ -1104,6 +1110,12 @@ void CWriter::printCast(unsigned opc, Type *SrcTy, Type *DstTy) {
+     break;
+   case Instruction::SIToFP:
+   case Instruction::SExt:
++    // Negate in int before conversion so true is -1 and false is +0.0.
++    // The caller already handles sign extension out of i1.
++    if (opc == Instruction::SIToFP && SrcTy->isIntegerTy(1)) {
++      Out << "-(int)";
++      break;
++    }
+     Out << '(';
+     printSimpleType(Out, SrcTy, true);
+     Out << ')';
+@@ -2929,6 +2941,30 @@ void CWriter::generateHeader(Module &M) {
+     printTypeString(Out, SrcTy, false);
+     Out << "_";
+     printTypeString(Out, DstTy, false);
++    // Vectors and wide floating types go through helpers. Apply the same
++    // scalar conversion to each value, including the low bit for fptosi.
++    Type *From = SrcTy->getScalarType(), *To = DstTy->getScalarType();
++    if ((opcode == Instruction::SIToFP && From->isIntegerTy(1)) ||
++        (opcode == Instruction::FPToSI && To->isIntegerTy(1))) {
++      Out << "(";
++      printTypeName(Out, SrcTy, SrcSigned);
++      Out << " in) {\n  ";
++      if (auto *VT = dyn_cast<VectorType>(DstTy)) {
++        printTypeName(Out, DstTy);
++        Out << " out;\n  for (unsigned i = 0; i < " << NumberOfElements(VT)
++            << "; ++i)\n    out.vector[i] = ";
++      } else {
++        Out << "return ";
++      }
++      printCast(opcode, From, To);
++      Out << (DstTy->isVectorTy() ? "in.vector[i]" : "in");
++      if (To->isIntegerTy(1))
++        Out << " & 1u";
++      if (DstTy->isVectorTy())
++        Out << ";\n  return out";
++      Out << ";\n}\n";
++      continue;
++    }
+     Out << "(";
+     printTypeName(Out, SrcTy, SrcSigned);
+     Out << " in) {\n";
+@@ -4287,10 +4323,16 @@ void CWriter::visitBinaryOperator(BinaryOperator &I) {
+ void CWriter::visitICmpInst(ICmpInst &I) {
+   CurInstr = &I;
+
++  // Signed i1 orders true (-1) before false (0). Reverse the ordering
++  // predicate on the stored bits, both inline and in vector helpers.
++  auto Pred = I.getPredicate();
++  if (I.isSigned() && I.getOperand(0)->getType()->isIntOrIntVectorTy(1))
++    Pred = ICmpInst::getUnsignedPredicate(I.getSwappedPredicate());
++
+   if (I.getType()->isVectorTy() ||
+       I.getOperand(0)->getType()->getPrimitiveSizeInBits() > 64) {
+-    Out << "llvm_icmp_" << getCmpPredicateName(I.getPredicate()) << "_";
+-    printTypeString(Out, I.getOperand(0)->getType(), I.isSigned());
++    Out << "llvm_icmp_" << getCmpPredicateName(Pred) << "_";
++    printTypeString(Out, I.getOperand(0)->getType(), ICmpInst::isSigned(Pred));
+     Out << "(";
+     writeOperand(I.getOperand(0), ContextCasted);
+     Out << ", ";
+@@ -4298,7 +4340,7 @@ void CWriter::visitICmpInst(ICmpInst &I) {
+     Out << ")";
+     if (VectorType *VTy = dyn_cast<VectorType>(I.getOperand(0)->getType())) {
+       CmpDeclTypes.insert(
+-          std::pair<CmpInst::Predicate, VectorType *>(I.getPredicate(), VTy));
++          std::pair<CmpInst::Predicate, VectorType *>(Pred, VTy));
+       TypedefDeclTypes.insert(
+           I.getType()); // insert type not necessarily visible above
+     }
+@@ -4314,7 +4356,7 @@ void CWriter::visitICmpInst(ICmpInst &I) {
+   // below for operand 1
+   writeOperandWithCast(I.getOperand(0), I);
+
+-  switch (I.getPredicate()) {
++  switch (Pred) {
+   case ICmpInst::ICMP_EQ:
+     Out << " == ";
+     break;
