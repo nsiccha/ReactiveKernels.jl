@@ -123,6 +123,75 @@ end
     end
 end
 
+# A lazy branch returning several values, one a literal in one arm
+# (`-Inf`, a truncated law's guard in RKPPL): each element is an output of
+# the `jax.lax.cond`, and under JAX's 64-bit mode a Python literal is float64
+# where the other arm's element is float32 (snag translated-a-ker-df6482ad).
+@kernel jax_float_tuple_arm(a::Float64, b::Float64) = begin
+    out = a > 0.0 ? (a + b, b) : (-Inf, b)
+    total = exp(out[1]) + out[2]
+    return total
+end
+# An optional number crosses as (present, value): the absent arm's value is
+# the literal `0.0`.
+@traceable function jax_float_optional_scale(x, y)
+    v = x > 0.0 ? x * y : nothing
+    return something(v, y)
+end
+@kernel jax_float_optional_arm(x::Float64, y::Float64) = begin
+    total = jax_float_optional_scale(x, y)
+    return total
+end
+# A `Float32` program's tuple arm, in its default (64-bit) module.
+@kernel jax_float32_tuple_arm(a::Float32, b::Float32) = begin
+    out = a > 0 ? (a + b, b) : (-Inf32, b)
+    total = exp(out[1]) + out[2]
+    return total
+end
+
+@testset "jax_source: a literal element of a lazy branch's value is float32" begin
+    tuple64 = string(jax_source(jax_float_tuple_arm; have = (:a, :b), want = :total))
+    tuple32 = string(jax_source(jax_float_tuple_arm; have = (:a, :b), want = :total,
+                                float_type = Float32))
+    # The float64 module's arm is unchanged; the float32 one types its literal.
+    @test occursin("lambda: (-jnp.inf, b)", tuple64)
+    @test occursin("jnp.asarray(arm_value[0], dtype=jnp.float32)", tuple32)
+    @test occursin("lambda: (a + b, b)", tuple32)
+    optional32 = string(jax_source(jax_float_optional_arm; have = (:x, :y), want = :total,
+                                   float_type = Float32))
+    @test occursin("(False, jnp.asarray(0.0, dtype=jnp.float32))", optional32)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for (spec, have, xs) in ((jax_float_tuple_arm, (:a, :b), (1.5, -1.5)),
+                                 (jax_float_optional_arm, (:x, :y), (1.5, -1.5)))
+            native = prepare(spec; have, want = :total)
+            src32 = jax_source(spec; have, want = :total, float_type = Float32)
+            src64 = jax_source(spec; have, want = :total)
+            for x in xs
+                args = (x, 2.0)
+                expected = native(args...)
+                # With 64-bit mode on (the float64 module imported first).
+                r = rk_jax_float32(src32, src64, :kernel, args)
+                @test r.x64 && !r.f64
+                @test r.dtype == "float32" && r.grad_dtype == "float32"
+                @test r.reference ≈ expected rtol = 1e-12
+                @test abs(r.value - expected) <= 8 * eps(Float32) * max(1, abs(expected))
+                @test r.grad ≈ r.reference_grad rtol = 1e-5
+                alone = rk_jax_float32(src32, nothing, :kernel, args)
+                @test !alone.x64 && alone.value == r.value
+            end
+        end
+        literal = jax_source(jax_float32_tuple_arm; have = (:a, :b), want = :total)
+        native = prepare(jax_float32_tuple_arm; have = (:a, :b), want = :total)
+        for a in (1.5f0, -1.5f0)
+            r = rk_jax_float32(literal, nothing, :kernel, (a, 2.0f0))
+            @test r.x64 && !r.f64 && r.dtype == "float32"
+            @test r.value ≈ native(a, 2.0f0) rtol = 1e-6
+        end
+    end
+end
+
 # A parameter-dependent helper keeps the integer reductions on the device.
 @traceable function jax_weighted_extrema(a, row)
     isempty(row) && return zero(a)

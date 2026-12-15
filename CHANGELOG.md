@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.27
+
+- A lazy branch of a `jax_source` module whose value has several parts now
+  returns each part in the branch's float type where one arm's part is a
+  literal. `a > 0 ? (a + b, b) : (-Inf, b)`, and an optional number
+  (`x > 0 ? x * y : nothing`, whose absent arm holds `0.0`), returned that
+  literal as a Python float, which is float64 under JAX's 64-bit mode, while
+  the other arm's part was float32: a `float_type = Float32` module imported
+  beside a float64 one (as ReactiveKernelMethods bundles are), or a `Float32`
+  program's default module, raised `TypeError: cond branches must have equal
+  output types` (snag `translated-a-ker-df6482ad`, ReactiveKernelsPPL's guard
+  of a truncated law). The literal is now cast to the branch's dtype, as a
+  whole literal arm already was. Float64 modules are unchanged.
+
 ## 0.2.26
 
 - `jax_source` emits no domain check that the data branch it runs under

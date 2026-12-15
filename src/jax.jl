@@ -5269,16 +5269,22 @@ end
 # is not `T` becomes an array of `T`'s dtype, and so does an integer known
 # while tracing: it may be a prepared `StaticInt`, a pytree node without
 # leaves where the other arm returns an array. An array converts its element
-# type, and a tuple converts element by element.
-function _jax_branch_value(ctx::_JaxContext, v::_PyVal, @nospecialize(T))
+# type, and a tuple converts element by element, each element as known while
+# tracing or not by itself (`_jax_branch_field`). A tuple's element known
+# while tracing (`-Inf` of `c ? (x, y) : (-Inf, y)`, or a literal an `if`
+# assigns to a local) also takes the branch's dtype where its Python literal
+# has another (`_jax_static_arm_dtype`): each element is an output of its
+# own, which the whole arm's dtype (`_jax_typed_arm`) does not reach.
+function _jax_branch_value(ctx::_JaxContext, v::_PyVal, @nospecialize(T); field::Bool = false)
     v.T === Union{} && return v
     optional = _jax_optional_value(ctx, v, T)
     optional === nothing || return optional
-    _jax_branch_converts(_jax_typeof(v), v.static, T) || return v
+    _jax_branch_converts(v, T, field) || return v
     S = _jax_typeof(v)
     if S <: Tuple
         t = _jax_bind!(ctx, :arm_value, v)
-        parts = [_jax_branch_value(ctx, _jax_tuple_element(ctx, t, _jax_literal(k)), fieldtype(T, k))
+        parts = [_jax_branch_value(ctx, _jax_tuple_element(ctx, t, _jax_literal(k)), fieldtype(T, k);
+                                   field = true)
                  for k in 1:fieldcount(T)]
         value = _jax_call_positional(ctx, tuple, parts)
         return _PyVal(value.code, T, value.static, value.extent, value.limit,
@@ -5288,19 +5294,33 @@ function _jax_branch_value(ctx::_JaxContext, v::_PyVal, @nospecialize(T))
     _PyVal("jnp.asarray(" * v.code * ", dtype=" * _jax_dtype(E) * ")", T,
         false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
-function _jax_branch_converts(@nospecialize(S), static::Bool, @nospecialize(T))
+function _jax_branch_converts(v::_PyVal, @nospecialize(T), field::Bool)
+    S, static = _jax_typeof(v), v.static
     _jax_optional_payload(T) === nothing || return S !== T
     isconcretetype(T) && isconcretetype(S) || return false
     if T <: Tuple
         return S <: Tuple && fieldcount(S) == fieldcount(T) &&
-            any(_jax_branch_converts(fieldtype(S, k), false, fieldtype(T, k)) for k in 1:fieldcount(T))
-    elseif T <: _JaxBranchReal
+            any(_jax_branch_converts(_jax_branch_field(v, k), fieldtype(T, k), true) for k in 1:fieldcount(T))
+    end
+    field && static && _jax_static_arm_dtype(T) !== nothing && return true
+    if T <: _JaxBranchReal
         return S <: _JaxBranchReal && (S !== T || static && T <: Integer && !(T <: Bool))
     elseif T <: AbstractArray
         return S <: AbstractArray && ndims(S) == ndims(T) && eltype(S) <: _JaxBranchReal &&
             isconcretetype(eltype(T)) && eltype(T) <: _JaxBranchReal && eltype(S) !== eltype(T)
     end
     false
+end
+# Element `k` of a tuple `v` as the conversion decides it: its type, and
+# whether it is known while tracing, as `_jax_record_field` reads it (a static
+# tuple's elements are, and a tuple built from values keeps each one's). It
+# reads nothing else: a record of the prepared data classifies its leaves
+# only where the element is read.
+function _jax_branch_field(v::_PyVal, k::Integer)
+    T = fieldtype(_jax_typeof(v), k)
+    v.origin isa _JaxRecordLayout || return _PyVal("", T, v.static)
+    f = v.origin.fields[k]
+    _PyVal(f.code, T, v.static || f.static, f.extent, f.limit, f.padded, f.origin, f.field_extents)
 end
 # The numbers whose dtype `_jax_dtype` names.
 const _JaxBranchReal = Union{Integer,AbstractFloat}
