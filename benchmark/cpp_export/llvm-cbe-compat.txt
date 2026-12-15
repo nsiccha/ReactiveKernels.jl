@@ -6,8 +6,9 @@ llvm-cbe-bit-counts.patch, llvm-cbe-bool-vectors.patch,
 llvm-cbe-aggregate-chains.patch, llvm-cbe-fpclass.patch,
 llvm-cbe-lowered-prototypes.patch, llvm-cbe-thread-locals.patch,
 llvm-cbe-int128.patch, llvm-cbe-warnings.patch,
-llvm-cbe-signed-vectors.patch, llvm-cbe-fp-constants.patch and
-llvm-cbe-print-order.patch, then llvm-cbe-phi-coalescing.patch, then
+llvm-cbe-signed-vectors.patch, llvm-cbe-signed-i1.patch,
+llvm-cbe-fp-constants.patch and llvm-cbe-print-order.patch, then
+llvm-cbe-phi-coalescing.patch, then
 llvm-cbe-vector-gep.patch, to a separate upstream checkout, rebuild its
 llvm-cbe executable, then run:
   bash check_cbe_compat.sh /path/to/llvm-cbe NEW_OUTPUT_DIR gcc clang-21 clang-22
@@ -23,19 +24,19 @@ The script regenerates C from cbe_compat.ll, cbe_freeze.ll, cbe_bit_counts.ll,
 cbe_bool_vectors.ll, cbe_aggregate_chains.ll, cbe_fpclass.ll,
 cbe_lowered_prototypes.ll, cbe_struct_pointers.ll, cbe_vector_select.ll,
 cbe_thread_locals.ll, cbe_thread_locals_other.ll, cbe_int128.ll,
-cbe_warnings.ll, cbe_signed_vectors.ll, cbe_fp_constants.ll,
+cbe_warnings.ll, cbe_signed_vectors.ll, cbe_signed_i1.ll, cbe_fp_constants.ll,
 cbe_phi_coalescing.ll, cbe_print_order.ll, cbe_vector_gep.ll and
 cbe_indirect_calls.ll; it never rewrites emitted C.
 It compares the freeze results, the bit counts, the vectors of i1, the
 insertvalue chains, the floating-point class tests, the calls after lowered
 intrinsics, the structs passed through pointers, the whole-vector selects,
 the thread-local and linkonce variables, the 128-bit integers (also with
-__LP64__ undefined), the forms that drew warnings, the signed vector
-operations (also built with an undefined-behaviour sanitizer), the
+__LP64__ undefined), the forms that drew warnings, the signed vector and
+signed i1 operations (also built with an undefined-behaviour sanitizer), the
 floating-point constants, the phis, the calls through a pointer, the function
 addresses used as values and the getelementptrs over vectors with LLVM's own
 code for the same module, built by clang-22 (LLVM_REFERENCE_CLANG names
-another Clang), and compiles the C of the warnings, signed vectors,
+another Clang), and compiles the C of the warnings, signed vectors, signed i1,
 floating-point constants, phis, calls through a pointer and function
 addresses used as values with -Wall -pedantic -Werror. It checks that the
 declarations of cbe_print_order.ll come in the order its functions first use
@@ -1029,12 +1030,7 @@ and before or after every other patch):
   helpers, and a pointer element to the integer of intptr_t's width in a
   relational comparison, as the scalar forms do. The unsigned and equality
   helpers, and every other helper, are unchanged.
-- Not changed: vectors of i1 (and scalar i1). llvm_cbe_bool is unsigned, and
-  printSimpleType gives it for a signed i1 too, so icmp slt of true and
-  false, sitofp of true and fptosi to i1 are computed as unsigned in scalar
-  and vector code alike: LLVM gives slt(1, 0) = 1 and sitofp(1) = -1.0, the
-  C 0 and 1.0, and fptosi -1.0 to i1 is undefined in the C. That is a
-  separate defect, todo 2026-12-09T20-38-45-019-1byfpxo.
+- The signed-vector patch leaves i1 to llvm-cbe-signed-i1.patch below.
 
 2026-12-09 signed-vector evidence on x86_64 Linux, GCC 15.2, Clang 21.1.8
 and Clang 22.1.2, the exporter built with all fourteen patches (SHA-256
@@ -1364,6 +1360,42 @@ and Clang 22.1.2:
   configurations, one of which has no parameters and so no gradient.
 - The patch gives one tree in 44 orders of the sixteen patches that keep the
   phi patch after the four it needs.
+
+Signed i1 operations (llvm-cbe-signed-i1.patch)
+- The byte holding an i1 has values 0 and 1. Signed i1 has values 0 and -1.
+  visitICmpInst maps slt, sle, sgt and sge to ugt, uge, ult and ule on
+  the stored bits. It uses the same predicate for scalar expressions,
+  vector helper calls and helper declarations. Equality and unsigned
+  comparisons keep their predicates.
+- printCast emits -(int) before converting the bit to floating point.
+  Negating after conversion would give negative zero for false. In the
+  opposite direction, a defined fptosi to i1 truncates to -1 or 0. Convert
+  to int before masking with 1u. A conversion of -1.0 directly to unsigned
+  char is undefined. The vector and wide floating-point helpers use the
+  same scalar casts. The byte representation and the separate limits on
+  packed loads and stores of i1 vectors are unchanged.
+
+2026-12-15 signed i1 evidence on x86_64 Linux:
+- With the previous sixteen patches (8f6ac98b...0155), slt(true, false)
+  returned 0 and sitofp(true) returned +1.0. LLVM returned 1 and -1.0.
+  GCC flagged fptosi(-1.0) under -fsanitize=undefined,float-cast-overflow.
+  The vector conversion also returned 255 in place of 1 in the GCC build.
+- cbe_signed_i1.ll passes bytes across the function boundary and checks
+  all four operand pairs as scalars and as four lanes. The driver checks
+  all signed comparisons, ult and eq, conversion both ways with float and
+  double (including fractions and the sign of zero), ashr by zero and the
+  defined sdiv and srem case, 0 divided by -1. It compares each result
+  with its expected value and the script compares output with LLVM's.
+- With and without the integer-width patch the generated C is identical.
+  GCC 15.2, Clang 21.1.8 and Clang 22.1.2 compile it with -O2 -Wall
+  -pedantic -Werror under C17 and C23 and match all 48 output rows.
+  GCC and Clang 21 also match under -fsanitize=undefined,float-cast-overflow
+  without diagnostics. Clang 22 lacks the sanitizer runtime on this host.
+- Against the previous exporter the other 19 modules give identical C and
+  the six unsupported modules give the same diagnostics and exit codes.
+- The patch applies to upstream alone and at every insertion point in two
+  orders of the other patches, with and without llvm-cbe-int-widths.patch.
+  The 34 and 32 resulting trees respectively were identical within each set.
 
 All generated model C is exporter output without textual postprocessing.
 The isolated build did not replace the parent's existing cbe-build22.
