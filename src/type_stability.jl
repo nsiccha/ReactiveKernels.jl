@@ -262,9 +262,60 @@ Base.@nospecializeinfer function _uninferred_values(@nospecialize(kernel), argum
     p = getfield(kernel, :plan)::Plan
     found = _UninferredValue[]
     length(p.have) == length(argument_types) || return found
+    program, key = _clean_walk_key(kernel, argument_types)
+    program !== nothing && _walked_clean(program, key) && return found
     _uninferred_values!(found, p, collect(Any, argument_types), Symbol[],
                         _owns_array_regions(p))
+    program !== nothing && isempty(found) && _record_clean_walk!(program, key)
     found
+end
+
+# The kernels whose value walk found nothing, per program and argument types.
+# Every kernel of one bound template holds the template's `ast` object, and
+# the template key fixes their plan up to its constants (`_bound_rebind`,
+# `_nonalloc_rebind`). The walk reads a constant only by its type
+# (`_BoundConstant`), and the kernel's type holds that type. So a kernel of
+# the same type that holds the same `ast` object, given the same argument
+# types in the same world, walks clean too, and its walk is not repeated. It
+# ran twice in each warm `@rkppl` sampler preparation: once in the
+# non-allocating check and once in `prepare_ad` (todo `1p0mbg6`). A walk that
+# finds values is never kept: it runs again to report them. The keys of one
+# AST are held weakly, `objectid(ast) => [(weak AST, keys)]`, and swept now
+# and then as `_AD_NA_PROGRAMS`'s are; `__init__` forgets those an image kept.
+const _CLEAN_VALUE_WALKS = Dict{UInt,Vector{Tuple{WeakRef,Set{Any}}}}()
+const _CLEAN_VALUE_WALKS_LOCK = ReentrantLock()
+const _CLEAN_VALUE_WALKS_ADDED = Ref(0)
+
+Base.@nospecializeinfer function _clean_walk_key(@nospecialize(kernel), argument_types)
+    program = hasfield(typeof(kernel), :ast) ? getfield(kernel, :ast) : nothing
+    program isa Expr || return nothing, nothing
+    program, (typeof(kernel), Tuple(argument_types), Base.get_world_counter())
+end
+
+function _walked_clean(program::Expr, @nospecialize(key))
+    @lock _CLEAN_VALUE_WALKS_LOCK begin
+        for (ref, keys) in get(_CLEAN_VALUE_WALKS, objectid(program), ())
+            ref.value === program && return key in keys
+        end
+        false
+    end
+end
+
+function _record_clean_walk!(program::Expr, @nospecialize(key))
+    @lock _CLEAN_VALUE_WALKS_LOCK begin
+        bucket = get!(Vector{Tuple{WeakRef,Set{Any}}}, _CLEAN_VALUE_WALKS, objectid(program))
+        for (ref, keys) in bucket
+            ref.value === program && return (push!(keys, key); nothing)
+        end
+        push!(bucket, (WeakRef(program), Set{Any}((key,))))
+        if (_CLEAN_VALUE_WALKS_ADDED[] += 1) % 256 == 0
+            for (k, b) in _CLEAN_VALUE_WALKS
+                filter!(e -> e[1].value !== nothing, b)
+                isempty(b) && delete!(_CLEAN_VALUE_WALKS, k)
+            end
+        end
+    end
+    nothing
 end
 
 # The value as the author knows it: an anonymous cell result is the cell value

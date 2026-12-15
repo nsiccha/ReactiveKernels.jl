@@ -413,6 +413,68 @@ end
     @test hoisted.value === nothing
 end
 
+module PrefixProgramsFixture
+using ReactiveKernels
+square(data) = data .^ 2
+@kernel scaled(data, q) = begin
+    b = square(data)
+    doubled = 2 .* b
+    total = sum(doubled .* q)
+    return total
+end
+# A value whose type the value walk cannot infer concretely.
+pick(q) = q[1] > 0 ? 1 : 1.0
+@kernel mixed(data, q::Vector{Float64}) = begin
+    b = square(data)
+    t = pick(q)
+    total = sum(b .* q) * t
+    return total
+end
+end
+
+# A frontend that keeps a data store per binding (`_data_cache`, as RKPPL's
+# queries do) runs part of a bound entry's data prefix for each binding. The
+# entry keeps each part's program, as it keeps its whole prefix kernel, so a
+# later binding prepares none of them again. The kernels of one template share
+# their program, and a clean value walk of it is not repeated; a walk that
+# finds values runs again to report them (todo 1p0mbg6).
+@testset "a bound entry keeps its data-prefix programs and clean value walks" begin
+    F = PrefixProgramsFixture
+    q = [1.0, 2.0, 3.0]
+    bind(spec, data) = prepare(spec; bound = (; data),
+                               _data_cache = ReactiveKernels._DataValues(spec.graph))
+    k1 = bind(F.scaled, [1.0, 2.0, 3.0])
+    entry = only(values(ReactiveKernels._graph_preparations(F.scaled.graph).bound))
+    programs = entry.prefixes.kernels
+    @test length(programs) == 1
+    program = only(values(programs))
+    k2 = bind(F.scaled, [3.0, 2.0, 1.0])
+    @test only(values(programs)) === program
+    @test k1(q) == 2 * sum([1.0, 4.0, 9.0] .* q)
+    @test k2(q) == 2 * sum([9.0, 4.0, 1.0] .* q)
+    # Element types do not split the entry; the kept program serves them too.
+    k3 = bind(F.scaled, Float32[1, 1, 2])
+    @test only(values(programs)) === program
+    @test k3(q) ≈ 2 * sum([1.0, 1.0, 4.0] .* q)
+
+    @test k2.ast === k1.ast
+    types = (Vector{Float64},)
+    _, key = ReactiveKernels._clean_walk_key(k2, types)
+    @test isempty(ReactiveKernels._uninferred_values(k2, types))
+    @test ReactiveKernels._walked_clean(k2.ast, key)
+    @test isempty(ReactiveKernels._uninferred_values(k1, types))
+    # Another world is another key.
+    @test !ReactiveKernels._walked_clean(k2.ast, (key[1], key[2], key[3] + 1))
+
+    m = @test_logs (:warn,) match_mode=:any bind(F.mixed, [1.0, 2.0, 3.0])
+    _, mixed_key = ReactiveKernels._clean_walk_key(m, types)
+    for _ in 1:2
+        found = ReactiveKernels._uninferred_values(m, types)
+        @test length(found) == 1
+        @test !ReactiveKernels._walked_clean(m.ast, mixed_key)
+    end
+end
+
 # The testset above warms the rebinding path on another graph first. The first
 # rebinding in a FRESH process must compile nothing too: the path is in the
 # package image, not compiled by whichever rebinding comes first (snag

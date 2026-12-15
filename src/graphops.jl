@@ -481,7 +481,7 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
         # The per-binding mathematics runs outside the lock.
         hoisted = try
             _data_cache === nothing ? _bound_hoisted(entry, data) :
-                _data_prefix!(_data_cache, entry.plan, entry.boundary, data)
+                _data_prefix!(_data_cache, entry.plan, entry.boundary, data, entry.prefixes)
         catch err
             err isa InterruptException && rethrow()
             failed = _partial_speculative_failures(entry.plan, entry.boundary, data,
