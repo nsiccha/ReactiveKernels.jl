@@ -193,9 +193,9 @@ function _indexed_source(rhs, recipes)
     indices = typeof(branch).parameters[1:3]
     arguments = Any[nothing for _ in recipe.inputs]
     assigned = falses(length(arguments))
-    for (positions, call) in zip(indices, rhs.args)
+    for (positions, call) in _zip(indices, rhs.args)
         call isa Expr && call.head === :call && length(call.args) == length(positions)+1 || return rhs
-        for (position, argument) in zip(positions, call.args[2:end])
+        for (position, argument) in _zip(positions, call.args[2:end])
             assigned[position] && arguments[position] != argument && return rhs
             arguments[position] = argument
             assigned[position] = true
@@ -215,8 +215,8 @@ function _indexed_alias(x)
     elseif x.head === :if
         arms = Any[a for a in x.args[2:end] if !_cell_array_throws(a)]
         isempty(arms) && return nothing
-        aliases = map(_indexed_alias, arms)
-        first(aliases) !== nothing && all(==(first(aliases)), aliases) && return first(aliases)
+        aliases = _runtime_map(_indexed_alias, arms)
+        first(aliases) !== nothing && _all_of(==(first(aliases)), aliases) && return first(aliases)
     elseif x.head === :call && length(x.args) == 2 &&
             _cell_array_function(first(x.args)) === identity
         return _indexed_alias(x.args[2])
@@ -260,7 +260,7 @@ function _indexed_flags(name, definitions, recipes, seen=Set{Symbol}())
     alias === nothing || return _indexed_flags(alias, definitions, recipes, seen)
     if source isa Expr && source.head === :call &&
             _cell_array_function(first(source.args)) === _cell_array_hcat
-        return Tuple(_indexed_flags(a, definitions, recipes, copy(seen)) for a in source.args[2:end])
+        return _tuple(_indexed_flags(a, definitions, recipes, copy(seen)) for a in source.args[2:end])
     end
     false
 end
@@ -342,10 +342,10 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
     for (argument, gather) in definitions
         argument in inside || continue
         gather isa Expr && gather.head === :ref && length(gather.args) >= 2 || continue
-        any(i -> Meta.isexpr(i, :...), gather.args[2:end]) && continue
+        _any_of(i -> Meta.isexpr(i, :...), gather.args[2:end]) && continue
         root = _indexed_parent(gather.args[1], definitions, available)
         root === nothing && continue
-        any(i -> _indexed_coordinate_varies(i, binding.args[1], inner,
+        _any_of(i -> _indexed_coordinate_varies(i, binding.args[1], inner,
             definitions, inside), gather.args[2:end]) && continue
         push!(candidates, (argument, gather, root))
     end
@@ -427,7 +427,7 @@ function _indexed_loop(loop, available, definitions, statements, recipes, data_g
     isempty(replacements) && return nothing
     for (argument, (gather, keys)) in gathers
         original = statements[argument]
-        bindings = Any[Expr(:(=), key, index) for (key, index) in zip(keys, gather.args[2:end])]
+        bindings = Any[Expr(:(=), key, index) for (key, index) in _zip(keys, gather.args[2:end])]
         function still_read(ex)
             ex === original && return false
             ex isa Expr && ex.head === :local && all(a -> a isa Symbol, ex.args) && return false

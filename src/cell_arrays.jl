@@ -681,7 +681,7 @@ function _cell_array_lane_reads(fn, x, names)
         # computed from their values. A composed lane is queried as the
         # representation the cell loop then reads.
         length(x.args) >= 4 && Meta.isexpr(x.args[3], :tuple) || return false
-        return all(a -> !_cell_array_has(a, names) || named(a), x.args[3].args) &&
+        return _all_of(a -> !_cell_array_has(a, names) || named(a), x.args[3].args) &&
             free(x.args[2:2]) && free(x.args[4:end])
     end
     nothing
@@ -793,7 +793,7 @@ function _cell_array_broadcast_reads(x, names)
         _cell_array_function(x.args[1]) in (Base.Broadcast.broadcasted,
                                           _native_broadcasted) || return false
     !_cell_array_has(x.args[2], names) &&
-        all(a -> _cell_array_broadcast_reads(a, names), x.args[3:end])
+        _all_of(a -> _cell_array_broadcast_reads(a, names), x.args[3:end])
 end
 
 # A statement whose value is one gather with one or two indices (`x[I]`,
@@ -807,11 +807,11 @@ function _cell_array_statement_producer(x)
     producer === nothing || return producer
     x isa Expr && x.head === :ref && length(x.args) >= 2 || return nothing
     indices = x.args[2:end]
-    any(i -> Meta.isexpr(i, :...) || _cell_array_has(i, Set((:end, :begin))), indices) &&
+    _any_of(i -> Meta.isexpr(i, :...) || _cell_array_has(i, Set((:end, :begin))), indices) &&
         return nothing
     # Scalar literal positions alone read one entry, and the program's tables
     # are read whole.
-    all(i -> i isa Integer, indices) && return nothing
+    _all_of(i -> i isa Integer, indices) && return nothing
     _symbol_in(x.args[1], (:__constants__, :__callables__)) && return nothing
     Expr(:call, _cell_array_ref(:_cell_array_gather), x.args[1], indices...)
 end
@@ -820,9 +820,9 @@ function _cell_array_producer(x)
     fn = _cell_array_function(first(x.args))
     fn === fill && return Expr(:call, _cell_array_ref(:_cell_array_fill), x.args[2:end]...)
     fn === _native_hcat && return Expr(:call, _cell_array_ref(:_cell_array_hcat),
-        map(_cell_array_child, x.args[2:end])...)
+        _runtime_map(_cell_array_child, x.args[2:end])...)
     fn === _native_broadcast_materialize && return Expr(:call,
-        _cell_array_ref(:_cell_array_broadcast), map(_cell_array_child, x.args[2:end])...)
+        _cell_array_ref(:_cell_array_broadcast), _runtime_map(_cell_array_child, x.args[2:end])...)
     nothing
 end
 function _cell_array_child(x)
@@ -831,7 +831,7 @@ function _cell_array_child(x)
     if x isa Expr && x.head === :call &&
             _cell_array_function(first(x.args)) in (Base.Broadcast.broadcasted,
                                                   _native_broadcasted)
-        return Expr(:call, x.args[1], x.args[2], map(_cell_array_child, x.args[3:end])...)
+        return Expr(:call, x.args[1], x.args[2], _runtime_map(_cell_array_child, x.args[3:end])...)
     end
     x
 end
@@ -1030,7 +1030,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
                 _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
                 _cell_array_authored_check(ex.args[2]) &&
                 any(a -> _cell_array_has(a, changed), ex.args[3:end])
-            arguments = map(ex.args[3:end]) do a
+            arguments = _runtime_map(ex.args[3:end]) do a
                 _symbol_haskey(gathered, a) || return a
                 Expr(:call, _cell_array_ref(:_cell_array_gathered), a, gathered[a])
             end

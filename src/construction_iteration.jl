@@ -77,3 +77,101 @@ function _have_types(p::Plan, types)
     end
     return known
 end
+
+# The same holds for `any`, `all`, `zip`, `Tuple(itr)` and `ntuple` on values
+# inference cannot type (snag rkbrmi-small-mod-28bf1629). `any(f, x)` and
+# `all(f, x)` of an `AbstractArray` reach Base's `_any`/`_all(f, A, ::Colon)`,
+# which SparseArrays (loaded with Enzyme) extends; `zip(a, b)` of untyped
+# values reaches `zip(a...)`, which DataStructures (loaded with Distributions)
+# extends; and `Tuple(itr)`, `ntuple(f, n)` and `map`/`collect` over elements
+# of unknown type widen their result with `similar(dest, T)`, which
+# CategoricalArrays extends for its own element type. Each such method
+# invalidates the caller, so a process with these packages recompiles
+# lowering, `build_kernel` and gradient preparation from RK's image, about
+# 80 s for a first small model. The helpers below ask none of those methods.
+
+"""`any(f, itr)` as a loop: true once `f(x)` is true for an element `x`."""
+function _any_of(f, itr)
+    for x in itr
+        f(x) && return true
+    end
+    return false
+end
+
+"""`all(f, itr)` as a loop: false once `f(x)` is false for an element `x`."""
+function _all_of(f, itr)
+    for x in itr
+        f(x) || return false
+    end
+    return true
+end
+
+"""`sum(f, itr; init = 0)` as a loop."""
+function _sum_of(f, itr)
+    total = 0
+    for x in itr
+        total += f(x)
+    end
+    return total
+end
+
+"""`zip(its...)` without a call to `zip`, whose method table other packages
+extend."""
+_zip(its...) = Base.Iterators.Zip(its)
+
+"""`Tuple(itr)`, collected into a `Vector{Any}` first so that no element type
+is widened."""
+function _tuple(itr)
+    v = Any[]
+    for x in itr
+        push!(v, x)
+    end
+    return Tuple(v)
+end
+
+"""`ntuple(f, n)` for a count only known at run time."""
+_ntuple(f, n::Integer) = _tuple(f(i) for i in 1:n)
+
+"""`t[idx]` for a tuple `t` whose element types inference cannot know, `idx` a
+vector of indices or a mask. Base's `getindex(::Tuple, ::AbstractVector)`
+first collects into a vector of `eltype(t)`. Any other `x` is indexed as
+usual."""
+function _slice(t::Tuple, idx::AbstractVector{Bool})
+    length(idx) == length(t) || throw(BoundsError(t, idx))
+    return _tuple(t[i] for i in eachindex(idx) if idx[i])
+end
+_slice(t::Tuple, idx::AbstractVector) = _tuple(t[i] for i in idx)
+_slice(x, idx) = x[idx]
+
+# Where the collected or mapped elements' type matters to the caller, the call
+# itself is dispatched at run time instead: the caller then records no
+# dependency on Base's widening `collect`, so a package that extends `similar`
+# recompiles at most that one `map` or `collect`, not the construction code
+# around it. Both are compiled for the run-time argument types.
+
+"""`f(args...)`, dispatched at run time."""
+_runtime_call(f, args...) = Base.inferencebarrier(f)(args...)
+
+"""`map(f, xs...)`, dispatched at run time."""
+_runtime_map(f, xs...) = Base.inferencebarrier(map)(f, xs...)
+_runtime_map(f, xs::Union{Array,AbstractRange,Base.Iterators.Zip,Base.Iterators.Enumerate}) =
+    Base.inferencebarrier(map)(f, xs)::Array
+
+"""`collect(itr)`, dispatched at run time."""
+_runtime_collect(itr) = Base.inferencebarrier(collect)(itr)::Array
+
+"""`broadcast(f, xs)`, that is `f.(xs)`, dispatched at run time."""
+_runtime_broadcast(f, xs) = Base.inferencebarrier(broadcast)(f, xs)
+_runtime_broadcast(f, xs::Array) = Base.inferencebarrier(broadcast)(f, xs)::Array
+
+# A package may give its own callable type a name and a module:
+# BayesianRegressionModels defines `nameof` and `parentmodule` for its
+# components, which are `Function`s. A caller that asks `nameof(::Function)`
+# or `parentmodule(::Function)` of a function inference cannot type is then
+# invalidated, so these ask at run time, honouring such methods.
+
+"""`nameof(x)`, dispatched at run time."""
+_nameof(@nospecialize(x)) = Base.inferencebarrier(nameof)(x)::Symbol
+
+"""`parentmodule(x)`, dispatched at run time."""
+_parentmodule(@nospecialize(x)) = Base.inferencebarrier(parentmodule)(x)::Module

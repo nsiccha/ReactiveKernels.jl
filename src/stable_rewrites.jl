@@ -556,7 +556,7 @@ function _rw_pure_read(x, ctx::_RwContext, env)
     parts === nothing && return false
     call = parts[2]
     _rw_resolve(call.args[1], @__MODULE__) in (Base.Broadcast._broadcast_getindex, _plate_read) &&
-        all(a -> _rw_read_operand(a, ctx, env), call.args[2:end])
+        _all_of(a -> _rw_read_operand(a, ctx, env), call.args[2:end])
 end
 # An operand of such a read: a literal, a name the site can read, or the
 # broadcastable form of one (`_rw_read_view`'s read of a lazy array's
@@ -683,10 +683,10 @@ function _rw_arm_view(ctx::_RwContext, callee, args::Vector{Any}, env)
     end
     arm isa Expr && arm.head === :call || return nothing
     positions = (typeof(branch)::DataType).parameters[which.value === :then_arm ? 2 : 3]
-    positions isa Tuple && all(p -> p isa Int, positions) || return nothing
+    positions isa Tuple && _all_of(p -> p isa Int, positions) || return nothing
     names = _recipe_source_names(r)
     length(names) == length(r.inputs) && length(positions) == length(args) &&
-        all(p -> 1 <= p <= length(names), positions) || return nothing
+        _all_of(p -> 1 <= p <= length(names), positions) || return nothing
     subst = _dict_from(Dict{Symbol,Any}, (names[p] => args[i] for (i, p) in enumerate(positions)))
     _rw_view(_rw_substitute(_rw_qualify(arm, mod), subst), ctx, env)
 end
@@ -880,7 +880,7 @@ function _rw_movable_arithmetic(x, ctx, env)
     # A cell's read (`_rw_read_parts`) is no leaf: only a top-level operand is
     # given a fresh local (`_rw_fresh`).
     (f === (+) || f === (-) || f === (*)) &&
-        all(a -> a isa Number || (a isa Symbol && _rw_movable_operand(a, ctx, env)) ||
+        _all_of(a -> a isa Number || (a isa Symbol && _rw_movable_operand(a, ctx, env)) ||
                  _rw_movable_gather(a, ctx, env) || _rw_movable_arithmetic(a, ctx, env), args)
 end
 
@@ -891,7 +891,7 @@ function _rw_movable_gather(x, ctx, env)
     x isa Expr && x.head === :call && length(x.args) >= 3 || return false
     f = _rw_resolve(x.args[1], @__MODULE__)
     (f === _lane_gathered || f === _cell_array_gather) || return false
-    all(a -> a isa Integer || (a isa Symbol && _rw_movable_operand(a, ctx, env)), x.args[2:end])
+    _all_of(a -> a isa Integer || (a isa Symbol && _rw_movable_operand(a, ctx, env)), x.args[2:end])
 end
 
 # Whether `ex` reads any of `names`.
@@ -1419,7 +1419,7 @@ function _rw_callable_ref(f)
     r = _rw_ref(f)
     r === nothing || return r
     f isa Function || return nothing
-    m, name = parentmodule(f), nameof(f)
+    m, name = _parentmodule(f), _nameof(f)
     _rw_binding(m, name) === f ? GlobalRef(m, name) : nothing
 end
 
@@ -1935,7 +1935,7 @@ function _rw_restore_named!(body, ctx::_RwContext)
     for group in ctx.named
         own = Dict{Symbol,Int}()
         foreach(st -> _rw_reads!(own, st), group.statements)
-        all(name -> _symbol_get(reads, name, 0) == _symbol_get(own, name, 0), group.names) &&
+        _all_of(name -> _symbol_get(reads, name, 0) == _symbol_get(own, name, 0), group.names) &&
             (authored[first(group.statements)] = group)
     end
     isempty(authored) || _rw_restore_blocks!(body, authored)

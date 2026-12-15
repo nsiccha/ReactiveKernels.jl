@@ -165,8 +165,8 @@ function _footprint_capture_program(inner::Plan, root::Int)
     for r in inner.recipes
         slots = findall(v -> cid(v) in dependent, r.inputs)
         if isempty(slots)
-            outs = Tuple(value!(g, gensym(:data), valtype(v)) for v in r.outputs)
-            add!(g; inputs=Tuple(mapped[cid(v)] for v in r.inputs), outputs=outs,
+            outs = _tuple(value!(g, gensym(:data), valtype(v)) for v in r.outputs)
+            add!(g; inputs=_tuple(mapped[cid(v)] for v in r.inputs), outputs=outs,
                  op=r.op, cost=r.cost, effectful=r.effectful, source=r.source)
             for (v, w) in zip(r.outputs, outs)
                 mapped[cid(v)] = w
@@ -184,7 +184,7 @@ function _footprint_capture_program(inner::Plan, root::Int)
             end
             # No dependent value may also occur as an index (a[a[1]], etc.).
             if _footprint_indices_free(access)
-                args = Tuple(j == access.slot ? source : mapped[cid(v)]
+                args = _tuple(j == access.slot ? source : mapped[cid(v)]
                              for (j, v) in enumerate(r.inputs))
                 w = fresh()
                 f = compile(Expr(:->, Expr(:tuple, access.params...), access.native))
@@ -213,7 +213,7 @@ function _footprint_capture_program(inner::Plan, root::Int)
             for (slot, refs, ex) in gathers
                 w = fresh()
                 f = compile(Expr(:->, Expr(:tuple, (r_params(r)[j] for j in refs)...), ex))
-                add!(g; inputs=Tuple(j == slot ? views[cid(r.inputs[j])] : mapped[cid(r.inputs[j])]
+                add!(g; inputs=_tuple(j == slot ? views[cid(r.inputs[j])] : mapped[cid(r.inputs[j])]
                                      for j in refs), outputs=(w,), op=f)
                 push!(reads, w)
             end
@@ -234,7 +234,7 @@ function _footprint_capture_program(inner::Plan, root::Int)
         push!(reads, views[cid(v)])
     end
     result = fresh()
-    add!(g; inputs=Tuple(reads), outputs=(result,), op=_footprint_join)
+    add!(g; inputs=_tuple(reads), outputs=(result,), op=_footprint_join)
     p = plan(g; have, want=result)
     _prepare(p, _lower_with_ops(p; inline_embedded=false)...)
 end

@@ -141,7 +141,7 @@ function _fold_cell_type(type_of, plate)
     isconcretetype(declared) && return declared
     atomic = _plate_atomic(op)
     types = Any[_plate_cell_value_type(type_of(v), i in atomic) for (i, v) in pairs(plate.inputs)]
-    all(_concrete_value_type, types) || return Any
+    _all_of(_concrete_value_type, types) || return Any
     Base.promote_op(op.kernel, types...)
 end
 
@@ -177,17 +177,17 @@ function _weighted_plate_fold(p, r)
         plate !== nothing && plate.op isa _AuthoredPlateOp || continue
         # Keep effectful cells at their authored position and any pointwise
         # value needed by a plan input check available to that check.
-        any(q -> q.effectful, plate.op.kernel.plan.recipes) && continue
-        any(q -> q.effectful, @view p.recipes[findfirst(==(plate), p.recipes):findfirst(==(r), p.recipes)]) && continue
-        any(c -> any(v -> v isa Value && canon_id(p.graph, v.id) == id, c.args), p.checks) && continue
+        _any_of(q -> q.effectful, plate.op.kernel.plan.recipes) && continue
+        _any_of(q -> q.effectful, @view p.recipes[findfirst(==(plate), p.recipes):findfirst(==(r), p.recipes)]) && continue
+        _any_of(c -> _any_of(v -> v isa Value && canon_id(p.graph, v.id) == id, c.args), p.checks) && continue
         W = _fold_port_type(p, weight)
         W <: Array && eltype(W) in (Float32, Float64) || continue
         T = _fold_cell_type(p, plate)
         T in (Float32, Float64) || continue
         # Folding the weight into this cell changes its stored value. A
         # separately requested or read pointwise output keeps the original.
-        any(v -> canon_id(p.graph, v.id) == id, p.want) && continue
-        any(q -> q !== r && any(v -> canon_id(p.graph, v.id) == id, q.inputs),
+        _any_of(v -> canon_id(p.graph, v.id) == id, p.want) && continue
+        _any_of(q -> q !== r && _any_of(v -> canon_id(p.graph, v.id) == id, q.inputs),
             p.recipes) && continue
         # Dense, one-based axes match reshape's linear traversal. Array
         # subtypes may provide a different dot product or index order.
@@ -238,7 +238,7 @@ end
 # Express an additive fold as the sum the row passes consume. A final
 # division stays outside their count-times-cell and sum-of-partials algebra.
 function _normalize_plate_folds(p::Plan)
-    any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return p
+    _any_of(r -> r.op isa _AuthoredPlateOp, p.recipes) || return p
     # Native cell and bind-time passes read the selected inner plans, too.
     # Rebuild only a cell whose plan changed, leaving the authored plan
     # available to backend translators and other public queries.
@@ -336,7 +336,7 @@ function _share_plate_totals(p)
     replacements = Dict{Int,Vector{Recipe}}()
     fresh = minimum(r.id for r in p.recipes) - 1
     for group in sort!(collect(values(readers)); by = g -> first(first(g)))
-        folds = Tuple(unique(last.(group)))
+        folds = _tuple(unique(Any[last(x) for x in group]))
         input = only(p.recipes[first(first(group))].inputs)
         shared = value!(g, Symbol(input.name, :_totals), Any)
         op = length(folds) == 1 ? only(folds) : _PlateFolds{folds}()

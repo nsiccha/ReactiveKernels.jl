@@ -241,7 +241,7 @@ function _cell_locality(p::Plan, d::_CellPushdowns)
         cellname = only(cell.outputs).name
         # The cone: every value the cell's arguments depend on, in plan order.
         cone = Set{ValueId}()
-        stack = ValueId[cidof(v) for v in cell.inputs[2:end]]
+        stack = ValueId[cidof(v) for v in _slice(cell.inputs, 2:length(cell.inputs))]
         while !isempty(stack)
             cid = pop!(stack)
             cid in cone && continue
@@ -682,7 +682,7 @@ function plate_partition(spec::KernelSpec, plates; by,
     plan_port, plan_type = plan isa Pair ? (first(plan), last(plan)) : (plan, Any)
     plan_port === nothing || plan_port !== index || throw(ArgumentError(
         "plate_partition: the plan port must differ from the index port :$index"))
-    names = plates isa Symbol ? (plates,) : Tuple(Symbol.(collect(plates)))
+    names = plates isa Symbol ? (plates,) : Tuple(Symbol.(_runtime_collect(plates)))
     isempty(names) && throw(ArgumentError("plate_partition: name at least one plate"))
     keys_by_plate = _partition_by_map(by, names)
     rule = _partition_rule(partitioned)
@@ -963,7 +963,7 @@ function _footprint_constant(r::Recipe, f::_CellForm, s::Int, producers, cidof,
             via == 0 || return nothing
             push!(indices, bound(producer))
         end
-        all(index -> index isa AbstractArray, indices) &&
+        _all_of(index -> index isa AbstractArray, indices) &&
             return _footprint_bound_positions(indices...)
         return Expr(:call, GlobalRef(@__MODULE__, :_footprint_bound_positions), indices...)
     elseif role === :range_source && f.kind === :range_view
@@ -975,8 +975,8 @@ function _footprint_constant(r::Recipe, f::_CellForm, s::Int, producers, cidof,
             value = bound(producer)
             value isa Integer ? Int(value) : Expr(:call, GlobalRef(Base, :Int), value)
         end
-        any(isnothing, parts) && return nothing
-        all(part -> part isa Int, parts) && return _cell_range(parts)
+        _any_of(isnothing, parts) && return nothing
+        _all_of(part -> part isa Int, parts) && return _cell_range(parts)
         return Expr(:call, GlobalRef(@__MODULE__, :_cell_range), Expr(:tuple, parts...))
     end
     nothing
@@ -999,10 +999,10 @@ function _footprint_literal_read(r::Recipe)
     native, params, _ = analyzed
     native isa Expr && native.head === :ref && length(native.args) >= 2 || return nothing
     source = native.args[1]
-    source isa Symbol && all(i -> i isa Int, native.args[2:end]) || return nothing
+    source isa Symbol && _all_of(i -> i isa Int, native.args[2:end]) || return nothing
     j = findfirst(p -> p === source, params)
     j === nothing && return nothing
-    (j, Tuple(Int.(native.args[2:end])))
+    (j, _tuple(Int(a) for a in native.args[2:end]))
 end
 
 # The positions a literal index selects (`3`, `2:4`, `8:3:14`), or `nothing`.
@@ -1602,13 +1602,13 @@ end
 # program's statements, never of its data.
 const _PARTITION_SEPARATE_MIN = 128
 function _partition_separate_body(main::Vector; minimum::Int = _PARTITION_SEPARATE_MIN)
-    separated = map(_partition_separate_statement, main)
-    sum(_partition_wrapped_count, separated; init = 0) >= minimum ? separated : main
+    separated = _runtime_map(_partition_separate_statement, main)
+    _sum_of(_partition_wrapped_count, separated) >= minimum ? separated : main
 end
 function _partition_wrapped_count(@nospecialize(x))
     x isa Expr || return 0
     own = x.head === :call && x.args[1] == GlobalRef(@__MODULE__, :_partition_statement_call)
-    Int(own) + sum(_partition_wrapped_count, x.args; init = 0)
+    Int(own) + _sum_of(_partition_wrapped_count, x.args)
 end
 # `_PLAN_MODE` / `_plan_mode()` (graphops.jl): set while `partition_plan_kernel(spec; …)`
 # prepares; the lowering then emits the plan body instead of the partition's.
@@ -1868,7 +1868,7 @@ end
 function _plan_mutating_call(ex, ops)
     slot = _callable_slot(ex.args[1])
     f = slot === nothing ? ex.args[1] : ops[slot]
-    name = f isa Function ? nameof(f) : _plan_call_name(f)
+    name = f isa Function ? _nameof(f) : _plan_call_name(f)
     name isa Symbol && name !== :! && endswith(String(name), "!")
 end
 _plan_update_head(head) = endswith(String(head), "=") &&
@@ -1908,7 +1908,7 @@ function _plan_rename(ex, names)
     if ex.head === :let
         bindings = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
         scoped = copy(names)
-        renamed = map(bindings) do binding
+        renamed = _runtime_map(bindings) do binding
             binding isa LineNumberNode && return binding
             lhs, rhs = binding.args
             value = _plan_rename(rhs, scoped)
@@ -1921,7 +1921,7 @@ function _plan_rename(ex, names)
     elseif ex.head === :. && ex.args[2] isa Union{Symbol,QuoteNode}
         return Expr(:., _plan_rename(ex.args[1], names), ex.args[2])
     end
-    Expr(ex.head, map(arg -> _plan_rename(arg, names), ex.args)...)
+    Expr(ex.head, _runtime_map(arg -> _plan_rename(arg, names), ex.args)...)
 end
 
 # Keep branch-local plan values behind the same label-only guard. A 0/1-element
@@ -2140,7 +2140,7 @@ function _footprint_live_statements(body::Expr, ops;
            any(in(wanted), defines) || any(in(wanted), writes) ||
            (isempty(intersect(defines, outer)) && isempty(writes))
             if Meta.isexpr(st, :if)
-                arms = map(st.args[2:end]) do arm
+                arms = _runtime_map(st.args[2:end]) do arm
                     Meta.isexpr(arm, :block) || return arm
                     refs = _symbol_refs!(Set{Symbol}(), arm)
                     isempty(_written_plan_symbols(arm.args, refs, ops; reassign = false)) ||
@@ -2222,8 +2222,8 @@ function _partition_plan_lowering(p::Plan, body::Expr, argexprs, runtime_ops, nm
                       _assigned_names!(Set{Symbol}(), Expr(:block, main...)))
     checks = [r for r in p.recipes if r.op isa _PartitionLabel &&
               all(v -> nm(v) in planned, r.outputs)]
-    guards = [Expr(:call, GlobalRef(@__MODULE__, :_partition_plan_label), nm(r.inputs[1]),
-                   Expr(:tuple, (nm(v) for v in r.inputs[2:end])...)) for r in checks]
+    guards = _runtime_collect(Expr(:call, GlobalRef(@__MODULE__, :_partition_plan_label), nm(r.inputs[1]),
+                   Expr(:tuple, (nm(v) for v in _slice(r.inputs, 2:length(r.inputs)))...)) for r in checks)
     push!(fields, :partition_labels)
     plan_body = Expr(:block, plan..., Expr(:return, Expr(:call,
         Expr(:curly, GlobalRef(Core, :NamedTuple), Expr(:tuple, (QuoteNode(f) for f in fields)...)),
@@ -2261,8 +2261,8 @@ end
 # function's own returns are its own.
 _partition_plan_nothing(ex) = !(ex isa Expr) || ex.head in (:function, :->, :quote, :inert) ?
     ex : ex.head === :return ?
-    Expr(:block, map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
-    Expr(ex.head, map(_partition_plan_nothing, ex.args)...)
+    Expr(:block, _runtime_map(_partition_plan_nothing, ex.args)..., Expr(:return, nothing)) :
+    Expr(ex.head, _runtime_map(_partition_plan_nothing, ex.args)...)
 
 _partition_plan_label(label, tables::Tuple) =
     (tables, map(table -> get(table, label, _PARTITION_NO_ROWS), tables))

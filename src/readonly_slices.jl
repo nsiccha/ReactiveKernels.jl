@@ -239,7 +239,7 @@ function _reads_only_statement!(memo, code::Core.CodeInfo, i::Int, statement, de
             mi = _readonly_method_instance(args[1])
             uses = [k for k in 2:length(args) if is_derived(args[k])]
             isempty(uses) && return :clean
-            verdicts = [_reads_only!(memo, mi.specTypes, k - 1) for k in uses]
+            verdicts = _runtime_collect(_reads_only!(memo, mi.specTypes, k - 1) for k in uses)
             any(v -> v === :refuse, verdicts) && return :refuse
             return result(any(v -> v === :returns, verdicts))
         elseif statement.head === :call
@@ -293,10 +293,10 @@ function _reads_through_interface(@nospecialize(f), position::Int, nargs::Int,
     _readonly_interface(f) && return true
     f === nothing && return false
     f isa Function || return false
-    owner = parentmodule(f)
-    (owner === Base || owner === Core || parentmodule(owner) === Base) && return false
+    owner = _parentmodule(f)
+    (owner === Base || owner === Core || _parentmodule(owner) === Base) && return false
     F = typeof(f)
-    at(T) = Tuple{F, ntuple(k -> k == position ? T : Any, nargs)...}
+    at(T) = Tuple{F, _ntuple(k -> k == position ? T : Any, nargs)...}
     found = false
     for m in methods(f)
         admits_view = typeintersect(m.sig, at(viewed)) !== Union{}
@@ -373,7 +373,7 @@ function _source_reads_through_interface(ex, name::Symbol, mod,
     ex isa Expr || return true
     recur(a) = _source_reads_through_interface(a, name, mod, viewed, copied, seen)
     if ex.head === :ref
-        return all(recur, ex.args[1] === name ? @view(ex.args[2:end]) : ex.args)
+        return _all_of(recur, ex.args[1] === name ? @view(ex.args[2:end]) : ex.args)
     elseif ex.head === :call
         args = ex.args
         for k in 2:length(args)
@@ -381,9 +381,9 @@ function _source_reads_through_interface(ex, name::Symbol, mod,
             _reads_through_interface(_cell_binding(args[1], mod), k - 1, length(args) - 1,
                                      viewed, copied, seen) || return false
         end
-        return all(a -> a === name || recur(a), @view args[2:end])
+        return _all_of(a -> a === name || recur(a), @view args[2:end])
     elseif ex.head === :block
-        return all(recur, ex.args)
+        return _all_of(recur, ex.args)
     end
     # Any other form that holds the name is not a form this test can read.
     !_readonly_source_holds(ex, name)
@@ -495,7 +495,7 @@ _readonly_part_type(part::_ReadOnlyIndexExpr, input_types, form) =
 # Whether the cell of plate recipe `r` holds a recipe that is one slice, so that
 # typing the program can be skipped when none does.
 _readonly_slice_candidate(r::Recipe) = _readonly_slices_enabled() &&
-    any(q -> _readonly_slice_form(q) !== nothing, getfield(r.op.kernel, :plan).recipes)
+    _any_of(q -> _readonly_slice_form(q) !== nothing, getfield(r.op.kernel, :plan).recipes)
 
 # The value types of plan `p` over its exemplars' types, through plates, scans
 # and embedded kernels, as the generated body types them (`_uninferred_values!`).
@@ -640,7 +640,7 @@ function _readonly_reader(reader::Recipe, input_types, slice, cell_graph,
                           @nospecialize(viewed), @nospecialize(copied))
     refuse(why) = (; why, frames = ())
     length(reader.outputs) == 1 || return refuse("its reader has several outputs")
-    all(T -> T isa Type, input_types) || return refuse("its reader's input types are unknown")
+    _all_of(T -> T isa Type, input_types) || return refuse("its reader's input types are unknown")
     op = reader.op
     positions = [k for (k, v) in enumerate(reader.inputs) if canon_id(cell_graph, v.id) == slice]
     seen = Set{Any}()
@@ -650,12 +650,12 @@ function _readonly_reader(reader::Recipe, input_types, slice, cell_graph,
         closure === nothing && return refuse("its reader's source has captures")
         _, params, mod = closure
         source = _lane_strip_lines(reader.source)
-        all(k -> _source_reads_through_interface(source, params[k], mod, viewed, copied, seen),
+        _all_of(k -> _source_reads_through_interface(source, params[k], mod, viewed, copied, seen),
             positions) || return refuse("its reader could tell a view from a copy " *
                 "(it uses the slice other than through the array interface)")
         _lane_source_callable(getfield(op, :f))
     elseif op isa Function
-        all(k -> _reads_through_interface(op, k, length(input_types), viewed, copied, seen),
+        _all_of(k -> _reads_through_interface(op, k, length(input_types), viewed, copied, seen),
             positions) || return refuse("its reader could tell a view from a copy " *
                 "(it uses the slice other than through the array interface)")
         op
@@ -669,8 +669,8 @@ function _readonly_reader(reader::Recipe, input_types, slice, cell_graph,
             "and the copy")
     signature = Tuple{typeof(f), over(viewed).parameters...}
     memo = _ReadOnlyMemo()
-    verdicts = [_reads_only!(memo, signature, k + 1) for k in positions]
-    all(v -> v === :reads, verdicts) && return nothing
+    verdicts = _runtime_collect(_reads_only!(memo, signature, k + 1) for k in positions)
+    _all_of(v -> v === :reads, verdicts) && return nothing
     any(v -> v === :refuse, verdicts) || return refuse("its reader may return the slice, or a " *
         "value that holds it")
     (; why = "its reader is not proved to only read it (`_reads_only`)", frames = memo.refusals)
@@ -681,7 +681,7 @@ end
 function _readonly_slice_statements!(body, recipe::Recipe, args, out)
     form = _readonly_slice_form(recipe)
     names = Any[gensym(:plate_slice_argument) for _ in args]
-    _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
+    _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in _zip(names, args)))
     ctx = nothing
     parts = Any[]
     for part in form.parts
@@ -693,7 +693,7 @@ function _readonly_slice_statements!(body, recipe::Recipe, args, out)
             push!(parts, something(part))
         else
             ctx === nothing &&
-                (ctx = _LaneSourceContext(form.mod, Dict{Symbol,Any}(zip(form.params, names))))
+                (ctx = _LaneSourceContext(form.mod, Dict{Symbol,Any}(_zip(form.params, names))))
             idx_name = gensym(:plate_slice_index)
             push!(body.args, Expr(:(=), idx_name, _lane_source_node(ctx, part.expr, nothing)))
             push!(parts, idx_name)

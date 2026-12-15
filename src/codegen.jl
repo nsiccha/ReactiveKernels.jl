@@ -183,7 +183,7 @@ end
 # plate call.  On Julia 1.10, returning a multi-axis descriptor across either
 # helper boundary defeats scalar replacement and allocates on every reduction.
 @inline function _authored_plate_arguments(::Val{A}, args...) where {A}
-    ntuple(length(args)) do index
+    _ntuple(length(args)) do index
         _authored_plate_argument(Val(A), index, getfield(args, index))
     end
 end
@@ -443,7 +443,7 @@ end
 # recovers a homogeneous element type at runtime.
 function _authored_plate_result_eltype(op::_AuthoredPlateOp{K,A},
                                        argtypes) where {K,A}
-    element_types = ntuple(length(argtypes)) do position
+    element_types = _ntuple(length(argtypes)) do position
         argtype = argtypes[position]
         (position in A || argtype <: Number) ? argtype : eltype(argtype)
     end
@@ -826,7 +826,7 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
 
     statements = Any[]
     names = Dict{Symbol,Any}()
-    for (param, callarg) in zip(params, callargs)
+    for (param, callarg) in _zip(params, callargs)
         name = _signature_name(param)
         # A call evaluates each argument once, before entering its body.
         # Preserve that boundary when embedding: substituting an array
@@ -863,7 +863,7 @@ function _embedded_statements(ast::Expr, callargs, lhs, op_offset::Int;
         statement isa Expr && statement.head === :return, bodyargs)
     return_index === nothing && throw(ArgumentError(
         "embedded RK kernel has no terminal return"))
-    any(statement -> statement isa Expr && statement.head === :return,
+    _any_of(statement -> statement isa Expr && statement.head === :return,
         bodyargs[1:(return_index - 1)]) && throw(ArgumentError(
             "embedded RK kernel has an early return"))
     for statement in bodyargs[1:(return_index - 1)]
@@ -996,7 +996,7 @@ function _authored_scan_step_types(step, input_types, offset; type_offset = noth
     end
     types = _have_types(p, input_types)
     for (i, recipe) in enumerate(p.recipes)
-        all(v -> haskey(types, canon_id(p.graph, v.id)), recipe.inputs) ||
+        _all_of(v -> haskey(types, canon_id(p.graph, v.id)), recipe.inputs) ||
             return (nothing, nothing)
         T = _slot_type_expr(recipe, offset + i,
                             (types[canon_id(p.graph, v.id)] for v in recipe.inputs))
@@ -1028,7 +1028,7 @@ function _bind_native_type_exprs!(body, roots)
     function bind(ex::Expr)
         get!(nodes, ex) do
             ex.head in (:call, :curly) || return ex
-            query = Expr(ex.head, map(bind, ex.args)...)
+            query = Expr(ex.head, _runtime_map(bind, ex.args)...)
             get!(queries, query) do
                 name = gensym(:native_type)
                 push!(body.args, Expr(:(=), name, query))
@@ -1036,7 +1036,7 @@ function _bind_native_type_exprs!(body, roots)
             end
         end
     end
-    map(bind, roots)
+    _runtime_map(bind, roots)
 end
 
 # The inlined scalar step of a scan without `history`, shared by its native
@@ -1134,7 +1134,7 @@ function _authored_scan_invariant_locals(op::_AuthoredScanOp, ast::Expr)
     candidates = Set{Symbol}()
     for r in sp.recipes
         (r.effectful || isempty(r.inputs) || length(r.outputs) != 1) && continue
-        all(v -> cid(v) in invariant, r.inputs) || continue
+        _all_of(v -> cid(v) in invariant, r.inputs) || continue
         push!(invariant, cid(only(r.outputs)))
         push!(candidates, step_names[cid(only(r.outputs))])
     end
@@ -1186,7 +1186,7 @@ end
 # so a moved statement reads it there instead of from a per-step binding.
 function _scan_shared_arguments!(prefix, moved, args)
     isempty(moved) && return args
-    map(args) do arg
+    _runtime_map(args) do arg
         arg isa Expr || return arg
         name = gensym(:scan_shared)
         push!(prefix, :($name = $arg))
@@ -1836,7 +1836,7 @@ function _scan_terminal_scalar(ex, bindings, scan_names, sample, seed, mod)
     _kernel_resolve_binding(mod, name) === getglobal(Base, name) || return nothing
     args = Any[_scan_terminal_scalar(arg, bindings, scan_names, sample, seed, mod)
                for arg in operands]
-    any(isnothing, args) && return nothing
+    _any_of(isnothing, args) && return nothing
     Expr(:call, GlobalRef(Base, name), args...)
 end
 
@@ -1935,11 +1935,11 @@ function _authored_scan_slice_demand(p::Plan, scan_recipe::Recipe)
     op = scan_recipe.op
     op isa _AuthoredScanOp && !_scan_has_history(op) || return nothing
     step = op.kernel.plan
-    any(r -> r.effectful, step.recipes) && return nothing
+    _any_of(r -> r.effectful, step.recipes) && return nothing
     g = p.graph
     scan_id = canon_id(g, only(scan_recipe.outputs).id)
-    any(w -> canon_id(g, w.id) == scan_id, p.want) && return nothing
-    readers = [r for r in p.recipes if any(v -> canon_id(g, v.id) == scan_id, r.inputs)]
+    _any_of(w -> canon_id(g, w.id) == scan_id, p.want) && return nothing
+    readers = [r for r in p.recipes if _any_of(v -> canon_id(g, v.id) == scan_id, r.inputs)]
     length(readers) == 1 || return nothing
     reader = only(readers)
     !reader.effectful && length(reader.outputs) == 1 || return nothing
@@ -1991,17 +1991,17 @@ function _authored_scan_slice_demand(p::Plan, scan_recipe::Recipe)
               scalar, index_position)
     # The bounds must be expressible over the reader's arguments.
     placeholders = Any[gensym(:argument) for _ in reader.inputs]
-    any(isnothing, _scan_slice_bound_exprs(demand, placeholders, :length)) &&
+    _any_of(isnothing, _scan_slice_bound_exprs(demand, placeholders, :length)) &&
         return nothing
     scan_index = findfirst(r -> r === scan_recipe, p.recipes)
     reader_index = findfirst(r -> r === reader, p.recipes)
     scan_index !== nothing && reader_index !== nothing && scan_index < reader_index ||
         return nothing
-    any(r -> r.effectful, p.recipes[(scan_index + 1):(reader_index - 1)]) &&
+    _any_of(r -> r.effectful, p.recipes[(scan_index + 1):(reader_index - 1)]) &&
         return nothing
     carry = canon_id(step.graph, first(step.have).id)
     carry_free = canon_id(step.graph, step.want[2].id) != carry &&
-        !any(r -> any(v -> canon_id(step.graph, v.id) == carry, r.inputs), step.recipes)
+        !_any_of(r -> _any_of(v -> canon_id(step.graph, v.id) == carry, r.inputs), step.recipes)
     (; demand..., carry_free)
 end
 
@@ -2052,7 +2052,7 @@ function _authored_scan_strip_region(p::Plan, scan_recipe::Recipe)
         Set(i for i in eachindex(r.inputs) if !(i in typeof(r.op).parameters[2]))
     eligible(r) = r.op isa _AuthoredPlateOp && length(r.outputs) == 1 &&
         !(cid(only(r.outputs)) in outside) &&
-        !any(x -> x.op isa _AuthoredPlateOp || x.op isa _AuthoredScanOp,
+        !_any_of(x -> x.op isa _AuthoredPlateOp || x.op isa _AuthoredScanOp,
              r.op.kernel.plan.recipes)
     region = Dict{Int,Recipe}()
     frontier = Recipe[]
@@ -2118,8 +2118,8 @@ function _authored_scan_hoistable(op::_AuthoredScanOp)
     for (index, r) in enumerate(sp.recipes)
         length(r.outputs) == 1 && !r.effectful || continue
         inputs = [cid(v) for v in r.inputs]
-        all(c -> c in lanes || c in shared || haskey(candidate_of, c), inputs) || continue
-        any(c -> c in lanes || haskey(candidate_of, c), inputs) || continue
+        _all_of(c -> c in lanes || c in shared || haskey(candidate_of, c), inputs) || continue
+        _any_of(c -> c in lanes || haskey(candidate_of, c), inputs) || continue
         push!(candidates, index)
         candidate_of[cid(only(r.outputs))] = index
     end
@@ -2496,7 +2496,7 @@ function _source_call_returns_number(r::Recipe)
     Meta.isexpr(native, :call) && !isempty(native.args) || return false
     callee, arguments = native.args[1], native.args[2:end]
     _native_callee_shadowed(callee, params) && return false
-    any(a -> Meta.isexpr(a, (:..., :parameters, :kw)), arguments) && return false
+    _any_of(a -> Meta.isexpr(a, (:..., :parameters, :kw)), arguments) && return false
     f = _cell_binding(callee, mod)
     f isa Function || return false
     _proven_number(_promote_op(f, ntuple(_ -> Any, length(arguments))...))
@@ -2683,13 +2683,13 @@ function _plate_entries_read(g::Graph, recipes, cid, positions = eachindex(recip
     found = false
     for at in positions
         r = recipes[at]
-        any(v -> canon_id(g, v.id) == cid, r.inputs) || continue
+        _any_of(v -> canon_id(g, v.id) == cid, r.inputs) || continue
         found = true
         cell = r.op isa _AuthoredPlateCellLike
         cell && canon_id(g, first(r.inputs).id) == cid && return nothing
         op = cell ? r.op.plate : r.op
         op isa _AuthoredPlateLike || return nothing
-        inputs = cell ? r.inputs[2:end] : r.inputs
+        inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
         inner = _plate_body(op).plan
         ig = inner.graph
         results = Set(canon_id(ig, v.id) for v in inner.want)
@@ -2699,7 +2699,7 @@ function _plate_entries_read(g::Graph, recipes, cid, positions = eachindex(recip
             have = canon_id(ig, inner.have[position].id)
             have in results && return nothing
             for q in inner.recipes
-                any(v -> canon_id(ig, v.id) == have, q.inputs) || continue
+                _any_of(v -> canon_id(ig, v.id) == have, q.inputs) || continue
                 k = _constant_tuple_entry(q)
                 k === nothing && return nothing
                 push!(read, k)
@@ -2749,13 +2749,13 @@ function _plate_keeping_entries(producer::Recipe, read::Set{Int})
     at === nothing && return nothing
     tuple = inner.recipes[at]
     n = length(tuple.inputs)
-    !isempty(read) && issubset(read, 1:n) && length(read) < n || return nothing
+    !isempty(read) && _runtime_call(issubset, read, 1:n)::Bool && length(read) < n || return nothing
     stand_in = tuple.inputs[minimum(read)]
     inputs = Tuple(k in read ? tuple.inputs[k] : stand_in for k in 1:n)
     # A later fusion pass can see the same unread slots after they have
     # already been replaced. Preserve plan identity when no dependency changes;
     # cell composition uses it to detect that it has reached a fixed point.
-    all(k -> canon_id(ig, inputs[k].id) == canon_id(ig, tuple.inputs[k].id), 1:n) &&
+    _all_of(k -> canon_id(ig, inputs[k].id) == canon_id(ig, tuple.inputs[k].id), 1:n) &&
         return nothing
     recipes = Recipe[q for q in inner.recipes]
     recipes[at] = Recipe(tuple.id, inputs, tuple.outputs, tuple.op, tuple.cost,
@@ -2764,13 +2764,13 @@ function _plate_keeping_entries(producer::Recipe, read::Set{Int})
     keep = falses(length(recipes))
     for index in reverse(eachindex(recipes))
         q = recipes[index]
-        any(v -> canon_id(ig, v.id) in needed, q.outputs) || continue
+        _any_of(v -> canon_id(ig, v.id) in needed, q.outputs) || continue
         keep[index] = true
         for v in q.inputs
             push!(needed, canon_id(ig, v.id))
         end
     end
-    any(index -> !keep[index] && recipes[index].effectful, eachindex(recipes)) &&
+    _any_of(index -> !keep[index] && recipes[index].effectful, eachindex(recipes)) &&
         return nothing
     sliced = _partial_subplan(inner, inner.have, inner.want, recipes[keep])
     draft = _AuthoredPlateDraft{_plate_atomic(op)}(sliced,
@@ -2846,7 +2846,7 @@ function _plate_without_unread_operands(r::Recipe)
     unread = Set(position for position in atomic
                  if !(canon_id(ig, inner.have[position].id) in read))
     isempty(unread) && return nothing
-    inputs = cell ? r.inputs[2:end] : r.inputs
+    inputs = cell ? _slice(r.inputs, 2:length(r.inputs)) : r.inputs
     kept = [position for position in eachindex(inputs) if !(position in unread)]
     moved = Dict(old => new for (new, old) in enumerate(kept))
     checks = Tuple(Tuple(moved[position] for position in group if haskey(moved, position))
@@ -2855,9 +2855,9 @@ function _plate_without_unread_operands(r::Recipe)
                                       if haskey(moved, position))}(
         _partial_subplan(inner, inner.have[kept], inner.want, collect(inner.recipes)),
         body.lowered_recipes, checks)
-    cell || return Recipe(r.id, inputs[kept], r.outputs, draft, r.cost, nothing,
+    cell || return Recipe(r.id, _slice(inputs, kept), r.outputs, draft, r.cost, nothing,
                           r.effectful, r.source)
-    Recipe(r.id, (first(r.inputs), inputs[kept]...), r.outputs,
+    Recipe(r.id, (first(r.inputs), _slice(inputs, kept)...), r.outputs,
            _AuthoredPlateCellDraft(draft, r.op.locality, r.op.rows, r.op.partitioned,
                                    r.op.plan, r.op.plan_constant),
            r.cost, nothing, r.effectful, r.source)
@@ -3064,7 +3064,7 @@ function _compose_plate_into(g::Graph, producer::Recipe, consumer::Recipe, cid;
     # the cell index, which the producer never is.
     cell = consumer.op isa _AuthoredPlateCellLike
     cell && canon_id(g, first(consumer.inputs).id) == cid && return nothing
-    plate = cell ? Recipe(consumer.id, consumer.inputs[2:end], consumer.outputs,
+    plate = cell ? Recipe(consumer.id, _slice(consumer.inputs, 2:length(consumer.inputs)), consumer.outputs,
         consumer.op.plate, consumer.cost, nothing, false, consumer.source) : consumer
     plate.op isa _AuthoredPlateLike || return nothing
     atomic = _plate_atomic(plate.op)
@@ -3175,7 +3175,7 @@ end
 # dependency scheduler for higher-dimensional partial-axis broadcasts.
 function _authored_plate_unconditional_group(
         roots, positions, atomic, callvalues)
-    any(roots) do root
+    _any_of(roots) do root
         position = positions[root]
         position in atomic && return false
         type = valtype(callvalues[position])
@@ -3197,7 +3197,7 @@ end
 function _authored_plate_runtime_unconditional(callargs, roots, positions, atomic)
     tests = Any[Expr(:call, GlobalRef(@__MODULE__, :_plate_unconditional_root),
                      callargs[positions[root]])
-                for root in sort!(collect(roots); by = root -> positions[root])
+                for root in sort!(_runtime_collect(roots); by = root -> positions[root])
                 if !(positions[root] in atomic)]
     isempty(tests) && return false
     foldl((left, right) -> Expr(:||, left, right), tests)
@@ -4091,7 +4091,7 @@ end
 Base.@nospecializeinfer function _plate_type_selected_variant(inner::Plan, argument_types)
     types = _cell_value_types(inner; argument_types)
     g = inner.graph
-    selections = map(inner.recipes) do r
+    selections = _runtime_map(inner.recipes) do r
         _plate_branch_operation(r.op) || return nothing
         _type_selected_branch(r,
             Any[get(types, canon_id(g, v.id), Any) for v in r.inputs])
@@ -4257,11 +4257,11 @@ _plate_lane_branch_names_fit(names) = allunique(names)
 function _plate_lane_arm_form(spec, names, shared; input_types = nothing,
                               nested::Bool = true)
     armplan = _plate_arm_shared_plan(spec, shared)
-    fits = all(port -> (name = port.name; name isa Symbol && name in names), armplan.have) &&
-        !any(port -> canon_id(armplan.graph, port.id) ==
+    fits = _all_of(port -> (name = port.name; name isa Symbol && name in names), armplan.have) &&
+        !_any_of(port -> canon_id(armplan.graph, port.id) ==
                      canon_id(armplan.graph, only(armplan.want).id),
              armplan.have) &&
-        all(q -> !q.effectful && length(q.outputs) == 1 &&
+        _all_of(q -> !q.effectful && length(q.outputs) == 1 &&
                  !(q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}) &&
                  _embedded_kernel(q.op) === nothing, armplan.recipes)
     fits || return nothing
@@ -4340,7 +4340,7 @@ Base.@nospecializeinfer function _native_plate_lane_branch_expr(
         declarations)
     CI, TI, EI = (typeof(branch)::DataType).parameters
     by_name = _dict_from(Dict{Symbol,Any}, (name => (arg, shared(v))
-                         for (name, arg, v) in zip(names, args, inputs)))
+                         for (name, arg, v) in _zip(names, args, inputs)))
     condition = Expr(:call, :(getfield($reference, :condition)),
                      (args[i] for i in CI)...)
     arm_expr(@nospecialize(arm), field, indices, entry) = begin
@@ -4395,7 +4395,7 @@ function _native_plate_inline_arm(entry, by_name, declarations)
         else
             _slot_call_expr(q, entry.offset + k, args)
         end
-        if all(v -> canon_id(g, v.id) in invariant, q.inputs)
+        if _all_of(v -> canon_id(g, v.id) in invariant, q.inputs)
             push!(invariant, output)
             decl = outval.declaration
             if !(q.op isa _BoundConstant) && decl !== nothing &&
@@ -4630,18 +4630,18 @@ end
 # containers keep the unknown result unless their allocation protocol is
 # covered explicitly here.
 function _plate_contract_output_type(op::_AuthoredPlateOp, inputs)
-    all(_concrete_value_type, inputs) || return Any
+    _all_of(_concrete_value_type, inputs) || return Any
     atomic = typeof(op).parameters[2]
-    all(enumerate(inputs)) do (i, T)
+    _all_of(enumerate(inputs)) do (i, T)
         i in atomic || ((T <: Union{Number,Array,Base.RefValue,Tuple} ||
                          _plate_contract_range_element(T) !== Any) &&
             _promote_op(Base.broadcastable, T) === T)
     end || return Any
     celltypes = Any[_plate_contract_argument_type(T, i in atomic)
                     for (i, T) in enumerate(inputs)]
-    all(_concrete_value_type, celltypes) || return Any
+    _all_of(_concrete_value_type, celltypes) || return Any
     inner = op.kernel.plan
-    evidence = Dict(canon_id(inner.graph, v.id) => T for (v, T) in zip(inner.have, celltypes))
+    evidence = Dict(canon_id(inner.graph, v.id) => T for (v, T) in _zip(inner.have, celltypes))
     types = _plate_contract_value_types(inner; have_types = evidence)
     element = get(types, canon_id(inner.graph, only(inner.want).id), Any)
     _concrete_value_type(element) || return Any
@@ -5289,17 +5289,17 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
             get(task_local_storage(), _CELL_SLOTS, nothing) === nothing
         # A sum of a vector the cell computed reads that local by its own
         # name: the cell-array pass composes a value by its readers.
-        names = Any[arg isa Symbol ? arg : name for (name, arg) in zip(names, args)]
+        names = Any[arg isa Symbol ? arg : name for (name, arg) in _zip(names, args)]
         destination = _plate_vector_sum_expr(recipe, names, recycled)
     end
     if destination !== nothing
-        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)
+        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in _zip(names, args)
                                 if name !== arg))
         push!(body.args, Expr(:(=), out, destination))
     elseif recipe.op isa _KernelSourceOp && getfield(recipe.op, :f) isa _KernelBranch
         # Splitting the callable into a condition and arms must still read
         # its arguments once, in call order, before evaluating the condition.
-        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in zip(names, args)))
+        _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in _zip(names, args)))
         push!(body.args, Expr(:(=), out,
             _native_plate_branch_expr(getfield(recipe.op, :f), operation, names)))
     else
@@ -5520,7 +5520,7 @@ Base.@nospecializeinfer function _cell_inputs_proven(inner::Plan, @nospecialize(
     isempty(inner.checks) && return nothing
     g = inner.graph
     known = arguments !== nothing && length(arguments) == length(inner.have)
-    Tuple(map(enumerate(inner.have)) do (position, input)
+    Tuple(_runtime_map(enumerate(inner.have)) do (position, input)
         cid = canon_id(g, input.id)
         all(inner.checks) do check
             any(a -> a isa Value && canon_id(g, a.id) == cid, check.args) || return true
@@ -5579,8 +5579,8 @@ Base.@nospecializeinfer function _plate_nested_native!(
         # call borrows exactly the arguments that have one (`_lower_with_ops`).
         keyed = _shared_keyed_values(scalar; borrow = true, fixed = excluded)
         union!(excluded, keyed)
-        any(r -> r.op isa _AuthoredPlateOp &&
-                 any(v -> canon_id(scalar.graph, v.id) in keyed, r.outputs),
+        _any_of(r -> r.op isa _AuthoredPlateOp &&
+                 _any_of(v -> canon_id(scalar.graph, v.id) in keyed, r.outputs),
             scalar.recipes) && (cell_tables = nothing)
         for v in _lane_slot_values(scalar, excluded)
             push!(recycle, canon_id(scalar.graph, v.id) => gensym(Symbol(v.name, :_cell_slot)))
@@ -5649,7 +5649,7 @@ function _plate_identity_sum_type(op::_AuthoredPlateOp{K,A}, callvalues, declare
     declared in (Float16, Float32, Float64) || return nothing
     _owns_array_regions(op.kernel.plan) && return nothing
     types = Any[_plate_cell_value_type(valtype(v), i in A) for (i, v) in pairs(callvalues)]
-    all(_concrete_value_type, types) || return nothing
+    _all_of(_concrete_value_type, types) || return nothing
     Base.promote_op(op.kernel, types...) === declared ? declared : nothing
 end
 
@@ -5932,7 +5932,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         end
         unique!(guard_ids)
         guard = _plate_runtime_guard(inner,
-            Dict(id => T for (id, T) in zip(guard_ids,
+            _dict_from(Dict{ValueId,Any}, _zip(guard_ids,
                 _bind_native_type_exprs!(body, Any[guard_condition[id] for id in guard_ids]))))
         # An invariant an enclosing decision holds (`bound`) is computed once,
         # ahead of both copies: each reads it under its own name.
@@ -6832,7 +6832,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells!(
     if windows !== nothing
         d = windows.pushdowns
         partition = first(states).partition
-        waits(s, c) = any(((batched, via),) -> haskey(s.pushed_lanes, batched) ||
+        waits(s, c) = _any_of(((batched, via),) -> haskey(s.pushed_lanes, batched) ||
             (via != 0 && haskey(s.pushed_lanes, via)), c[3])
         # The row each capture is asked for at, when it is read at one
         # position, so a value computed once per row serves its own row.
@@ -6878,7 +6878,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells!(
                 end
             end
         end
-        any(s -> any(c -> waits(s, c), s.captures), states) && _cell_emit_windows!(later)
+        any(s -> _any_of(c -> waits(s, c), s.captures), states) && _cell_emit_windows!(later)
         for (id, s) in zip(ids, states)
             member(id) do
                 for c in s.captures
@@ -7093,8 +7093,8 @@ Base.@nospecializeinfer function _cell_lowering_setup!(body, @nospecialize(recip
     plate = op.plate
     atomic = typeof(plate).parameters[2]
     index_arg = first(callargs)
-    plate_args = callargs[2:end]
-    plate_values = recipe.inputs[2:end]
+    plate_args = _slice(callargs, 2:length(callargs))
+    plate_values = _slice(recipe.inputs, 2:length(recipe.inputs))
     partition = op.rows
     # A partition of one cell per label (`plate_partition(…; single = true)`)
     # runs at one `Int` row, and reads its captures at one position as a cell.
@@ -8008,7 +8008,7 @@ function _recipe_inferred_output_types(recipe::Recipe, inputs)
         _nested_plate_result_type(recipe.op.slot)
     elseif recipe.op isa _LoweredOnlyOp
         Any
-    elseif all(t -> t isa Type, inputs)
+    elseif _all_of(t -> t isa Type, inputs)
         _promote_op(recipe.op, inputs...)
     else
         Any
@@ -8216,7 +8216,7 @@ function _lowering_cell_rewrites(p::Plan, exemplar_types; folds::Bool, pushdowns
         cells === nothing || _cell_locality_check!(p, cells)
         return p, cells
     end
-    any(r -> r.op isa _AuthoredPlateCellOp, p.recipes) && return _cell_compose_shared(p), nothing
+    _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes) && return _cell_compose_shared(p), nothing
     p, nothing
 end
 
@@ -8438,7 +8438,7 @@ function _lower_with_ops_collecting(p::Plan;
             # cell's lowering (`type_hints`) infers them from its enclosing
             # plate's operand types (`cell_have_types`), so a branch condition reading a
             # number the cell received is decided once per nested call.
-            branch = any(q -> _plate_branch_operation(q.op),
+            branch = _any_of(q -> _plate_branch_operation(q.op),
                          r.op.kernel.plan.recipes)
             # The enclosing plate can prove the rank of a group's observations
             # and gathers, just as a top-level exemplar can. Use it to select
@@ -8497,8 +8497,8 @@ function _lower_with_ops_collecting(p::Plan;
                 total_recipe, total_fold = nothing, sum
             end
             pointwise_needed = pointwise_id in Set(canon_id(g, w.id) for w in p.want) ||
-                any(candidate -> candidate !== total_recipe &&
-                    any(input -> canon_id(g, input.id) == pointwise_id,
+                _any_of(candidate -> candidate !== total_recipe &&
+                    _any_of(input -> canon_id(g, input.id) == pointwise_id,
                         candidate.inputs), p.recipes)
             pointwise_lhs = pointwise_needed ? nm(pointwise) : nothing
             total_lhs = total_recipe === nothing ? nothing : nm(only(total_recipe.outputs))
@@ -8645,7 +8645,7 @@ function _lower_with_ops_collecting(p::Plan;
                         _plate_batch_candidate(m.op.plate) || continue
                     readonly_value_types === nothing && (readonly_value_types =
                         _readonly_value_types(p, exemplar_types))
-                    plan = _plate_batch_plan(p, m.op.plate, m.inputs[2:end], readonly_value_types)
+                    plan = _plate_batch_plan(p, m.op.plate, _slice(m.inputs, 2:length(m.inputs)), readonly_value_types)
                     plan === nothing && continue
                     batches === nothing && (batches = Dict{Int,Any}())
                     batches[m.id] = plan
@@ -8724,7 +8724,7 @@ function _lower_with_ops_collecting(p::Plan;
             projections = slice === nothing && terminal === nothing &&
                 consumer === nothing ?
                 _authored_scan_column_projections(p, r) : nothing
-            if projections !== nothing && any(c -> c.recipe.id in strip_members ||
+            if projections !== nothing && _any_of(c -> c.recipe.id in strip_members ||
                     (cells !== nothing && c.recipe.id in cells.recipes), projections)
                 projections = nothing
             end
@@ -9613,7 +9613,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
         end
         append!(callargs, recycled)
         append!(callargs, scratch_vars)
-        for (v, variable) in zip(p.want, want_vars)
+        for (v, variable) in _zip(p.want, want_vars)
             canon_id(g, v.id) in have_ids && continue
             _replicated_declares(p, v) &&
                 _declare_typed_output!(destination, v, variable, declared)
@@ -9731,7 +9731,7 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
         # A later scalar recipe can dispatch on the concrete column view
         # produced by a plate or scan (including the type of its parent).
         observed_column = output_index in column_wants && any(parts.residual.recipes) do r
-            any(input -> canon_id(g, input.id) == cid, r.inputs)
+            _any_of(input -> canon_id(g, input.id) == cid, r.inputs)
         end
         allocation = reuse ?
             Expr(:call, GlobalRef(@__MODULE__,
@@ -10893,7 +10893,7 @@ function _native_parameter_names(original, qualified)
         qualified.args[1] isa Expr && qualified.args[1].head === :tuple ||
         return qualified
     names = Dict{Symbol,Symbol}()
-    for (old, new) in zip(original.args[1].args, qualified.args[1].args)
+    for (old, new) in _zip(original.args[1].args, qualified.args[1].args)
         old = old isa Expr && old.head === :(::) ? old.args[1] : old
         new = new isa Expr && new.head === :(::) ? new.args[1] : new
         old isa Symbol && new isa Symbol && (names[new] = old)
@@ -11036,7 +11036,7 @@ Base.@nospecializeinfer function _record_image_closure!(target::Module, @nospeci
             Core.eval(target, :(const $_IMAGE_PROGRAMS = $(_ImagePrograms(Dict{Any,Any}()))))
         table = Base.invokelatest(getglobal, target, _IMAGE_PROGRAMS)::_ImagePrograms
         entries = get!(() -> Any[], table.functions, key)
-        any(e -> e === entry, entries) || push!(entries, entry)
+        _any_of(e -> e === entry, entries) || push!(entries, entry)
     end
     nothing
 end
@@ -12980,7 +12980,7 @@ Base.@nospecializeinfer function _const_call_ref(@nospecialize(op))
     T isa DataType && Base.issingletontype(T) || return nothing
     # `nameof` of the function value is its name (`:sin`); of its type, the
     # type's (`Symbol("#sin")`).
-    home, name = parentmodule(T), nameof(op)
+    home, name = parentmodule(T), _nameof(op)
     (isdefined(home, name) && isconst(home, name) && getglobal(home, name) === op) ||
         return nothing
     _canonical_global(GlobalRef(home, name))

@@ -158,8 +158,8 @@ function input_check!(spec::KernelSpec, input::Symbol, f, args...)
     target = named(input)
     target === nothing && throw(ArgumentError(
         "input_check!: `$input` is not a value of this kernel"))
-    f isa Function && isdefined(parentmodule(f), nameof(f)) &&
-        getglobal(parentmodule(f), nameof(f)) === f || throw(ArgumentError(
+    f isa Function && isdefined(_parentmodule(f), _nameof(f)) &&
+        getglobal(_parentmodule(f), _nameof(f)) === f || throw(ArgumentError(
             "input_check!: the check $(repr(f)) must be a function bound to a global name"))
     resolved = Any[]
     for a in args
@@ -567,12 +567,12 @@ end
 
 Base.@nospecializeinfer function _kernel_inline_call_inputs(ins, source,
                                                           @nospecialize(signature = nothing))
-    signature isa _KernelEndpointCallSignature && return Tuple(ins)
-    source isa Expr && source.head === :call || return Tuple(ins)
+    signature isa _KernelEndpointCallSignature && return _tuple(ins)
+    source isa Expr && source.head === :call || return _tuple(ins)
     available = Dict{Symbol,Any}(value.name => value for value in ins)
     args = source.args[2:end]
-    all(arg -> arg isa Symbol && haskey(available, arg), args) || return Tuple(ins)
-    Tuple(available[arg] for arg in args)
+    all(arg -> arg isa Symbol && haskey(available, arg), args) || return _tuple(ins)
+    _tuple(available[arg] for arg in args)
 end
 
 function _kernel_inline_alias!(graph::Graph, from::Value, to::Value, context)
@@ -1897,7 +1897,7 @@ function _kernel_bare_object_call(r::Recipe, known)
     callee = source.args[1]
     callee isa Symbol && !(callee in known) || return false
     length(source.args) == length(r.inputs) + 1 &&
-        all(arg -> arg isa Symbol, @view source.args[2:end])
+        _all_of(arg -> arg isa Symbol, @view source.args[2:end])
 end
 
 # Render a constructed-endpoint call as source for a branch-arm position.
@@ -2909,7 +2909,7 @@ function _kernel_authored_plate_expr(rhs, mod,
     # atomic operand, like an explicit `Ref(name)`, so only the plate's explicit
     # non-`Ref` arguments define the zipped axes. A captured scalar is shared, as
     # before; a captured array, tuple or struct is no longer broadcast per cell.
-    caller_names = Set{Symbol}(caller_locals)
+    caller_names = _runtime_call(Set{Symbol}, caller_locals)::Set{Symbol}
     caller_free = filter!(
         name -> name in caller_names && !(name in formals),
         _kernel_free_ports(scalar_body, Set(caller_names)),
@@ -3345,7 +3345,7 @@ function _kernel_authored_scan_expr(rhs, mod,
     # in a plate cell: it enters whole as one more shared (atomic) operand, after
     # the explicit `Ref(...)` operands and before the history fill, so the
     # iterated sequences stay the only per-step operands.
-    caller_names = Set{Symbol}(caller_locals)
+    caller_names = _runtime_call(Set{Symbol}, caller_locals)::Set{Symbol}
     captured = filter!(
         name -> name in caller_names && !(name in formals),
         _kernel_free_ports(scalar_body, Set(caller_names)),
@@ -3465,7 +3465,7 @@ function _kernel_source_op_function(fn::Function)
     # A resolved call (including an imported binding or alias) names the
     # same function as its bare spelling; a caller-owned function that merely
     # has the same name is not one of them.
-    parentmodule(fn) === Base && return _kernel_source_op_callee(nameof(fn))
+    _parentmodule(fn) === Base && return _kernel_source_op_callee(_nameof(fn))
     fn === dot
 end
 _kernel_source_op_callee(callee) = false
@@ -3658,7 +3658,7 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
 end
 
 _native_callee_shadowed(callee, shadowed) = false
-_native_callee_shadowed(callee::Symbol, shadowed) = any(s -> s === callee, shadowed)
+_native_callee_shadowed(callee::Symbol, shadowed) = _any_of(s -> s === callee, shadowed)
 _native_callee_shadowed(callee::Expr, shadowed) =
     callee.head === :. && !isempty(callee.args) &&
     _native_callee_shadowed(callee.args[1], shadowed)
@@ -4607,7 +4607,7 @@ Base.@nospecializeinfer function _kernel_shared_closure(@nospecialize(f), source
     wrapper = last(entry)
     wrapper === T.name.wrapper && return f
     S = isempty(T.parameters) ? wrapper : wrapper{T.parameters...}
-    (S isa DataType && fieldnames(S) == fieldnames(T) && fieldtypes(S) == fieldtypes(T)) ||
+    (S isa DataType && _runtime_call(==, fieldnames(S), fieldnames(T))::Bool && _runtime_call(==, fieldtypes(S), fieldtypes(T))::Bool) ||
         return f
     _kernel_new_instance(S, Tuple(Any[getfield(f, i) for i in 1:fieldcount(T)]))
 end
@@ -4885,7 +4885,7 @@ function _kernel_split_worthwhile(ex)
     ex.head in (:quote, :inert) && return false
     if _cell_index_source(ex)
         indices = ex.head === :ref ? ex.args[2:end] : ex.args[3:end]
-        any(index -> !(index isa Integer), indices) && return true
+        _any_of(index -> !(index isa Integer), indices) && return true
     end
     ex.head in (:generator, :comprehension, :typed_comprehension, :macrocall,
                 :for, :while, :do) && return true
@@ -4900,13 +4900,13 @@ function _kernel_split_worthwhile(ex)
             base = startswith(text, ".") && length(text) > 1 ? Symbol(text[2:end]) : name
             _symbol_in(base, _KERNEL_SPLIT_CHEAP) || return true
         end
-        return any(_kernel_split_worthwhile, ex.args[2:end])
+        return _any_of(_kernel_split_worthwhile, ex.args[2:end])
     elseif ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
         name = _kernel_split_callee_name(ex.args[1])
         (name === nothing || !(_symbol_in(name, _KERNEL_SPLIT_CHEAP))) && return true
-        return any(_kernel_split_worthwhile, ex.args[2].args)
+        return _any_of(_kernel_split_worthwhile, ex.args[2].args)
     end
-    any(_kernel_split_worthwhile, ex.args)
+    _any_of(_kernel_split_worthwhile, ex.args)
 end
 
 # A subexpression that can be evaluated on its own: a call (whose callee does
@@ -4950,7 +4950,7 @@ end
 _kernel_math_rule(f) = false
 function _kernel_literal_scalar_call(ex, mod)
     mod isa Module && Meta.isexpr(ex, :call) && length(ex.args) > 1 || return false
-    all(x -> x isa Real && isbits(x), @view(ex.args[2:end])) || return false
+    _all_of(x -> x isa Real && isbits(x), @view(ex.args[2:end])) || return false
     _kernel_split_worthwhile(ex) || return false
     head = ex.args[1]
     f = if head isa QuoteNode
@@ -4975,7 +4975,7 @@ end
 # the operation itself (including its argument order) for evaluation.
 function _kernel_literal_let_call(rhs, mod, scoped)
     Meta.isexpr(rhs, :call) && length(rhs.args) > 1 || return false
-    all(x -> x isa Real && isbits(x), @view(rhs.args[2:end])) || return false
+    _all_of(x -> x isa Real && isbits(x), @view(rhs.args[2:end])) || return false
     head = rhs.args[1]
     if !(head isa QuoteNode && head.value isa _KernelSourceOp)
         return isdisjoint(scoped, _kernel_collect_symbols!(Set{Symbol}(), head)) &&
@@ -5169,8 +5169,8 @@ end
 # `(ports, root, nodes)`: the shape `_KernelSplit` carries as its type
 # parameter and preparation checks a recomputed decomposition against.
 _kernel_split_shape(ports, split) = (
-    Tuple(ports), (Tuple(split.root.direct), Tuple(split.root.kids)),
-    Tuple((Tuple(n.own), Tuple(n.direct), Tuple(n.kids)) for n in split.nodes))
+    _tuple(ports), (_tuple(split.root.direct), _tuple(split.root.kids)),
+    _tuple((_tuple(n.own), _tuple(n.direct), _tuple(n.kids)) for n in split.nodes))
 
 # Wrap the closure expression `closure` of authored expression `ex` over
 # `ports` in its `_KernelSplit` construction, or return it unchanged when `ex`
@@ -5337,7 +5337,7 @@ function _kernel_reduction_gather(term, variable::Symbol, mod::Module)
         for position in 2:length(term.args)
             found = _kernel_reduction_gather(term.args[position], variable, mod)
             found === nothing && continue
-            return ((position, found[1]...), found[2:end]...)
+            return ((position, found[1]...), Base.tail(found)...)
         end
     end
     nothing
@@ -5373,7 +5373,7 @@ function _kernel_nested_endpoint_deps(rhs, deps::Vector{Symbol}, known::Set{Symb
     length(args) == length(explicit) || throw(ArgumentError(
         "endpoint application expects $(length(explicit)) explicit argument(s) " *
         "($(join(string.(explicit), ", "))), got $(length(args))"))
-    all(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
+    _all_of(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
         "endpoint application arguments must be named caller ports"))
     for name in implicit
         _symbol_in(name, known) || throw(ArgumentError(
@@ -5652,7 +5652,7 @@ function _kernel_check_definition_order(entries, signature_inputs, known::Set{Sy
                 later = findfirst(index+1:length(entries)) do j
                     other = entries[j]
                     other[1] === :input ? other[2] === name :
-                        other[1] === :recipe && any(o -> o[1] === name, other[2])
+                        other[1] === :recipe && _any_of(o -> o[1] === name, other[2])
                 end
                 _kernel_forward_read(shown(index), name,
                     later === nothing ? nothing : shown(index + later))
@@ -6045,7 +6045,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                collect(plate_expr.arguments)::Vector{Symbol}
         deps = plate_expr === nothing ? _kernel_nested_endpoint_deps(
             rhs, deps, known, mod, nested_specs) : deps
-        all(name -> _symbol_in(name, known), deps) || throw(ArgumentError(
+        _all_of(name -> _symbol_in(name, known), deps) || throw(ArgumentError(
             "authored plate arguments must be declared graph ports"))
         union!(consumed_names, deps)
         for (name, _) in outputs
@@ -6135,10 +6135,10 @@ function _kernel_signature_argument(argument)
 end
 
 function _kernel_call_signature_expr(positional, keywords)
-    positional_names = Tuple(argument.name for argument in positional)
-    keyword_names = Tuple(argument.name for argument in keywords)
+    positional_names = _tuple(argument.name for argument in positional)
+    keyword_names = _tuple(argument.name for argument in keywords)
     arguments = (positional..., keywords...)
-    default_mask = Tuple(argument.has_default for argument in arguments)
+    default_mask = _tuple(argument.has_default for argument in arguments)
     previous = Symbol[]
     providers = Any[]
     required_ref = GlobalRef(@__MODULE__, :_KERNEL_REQUIRED_ARGUMENT)
@@ -6179,8 +6179,8 @@ function _kernel_named_signature(signature)
             push!(positional_raw, argument)
         end
     end
-    positional = [_kernel_signature_argument(argument) for argument in positional_raw]
-    keywords = [_kernel_signature_argument(argument) for argument in keyword_raw]
+    positional = _runtime_collect(_kernel_signature_argument(argument) for argument in positional_raw)
+    keywords = _runtime_collect(_kernel_signature_argument(argument) for argument in keyword_raw)
 
     optional_seen = false
     for argument in positional

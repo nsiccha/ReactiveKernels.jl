@@ -66,7 +66,7 @@ function _bound_shape(tree::Tuple, args::Tuple)
     elseif kind === :hcat
         parts = map(part -> _bound_shape(part, args), tree[2])
         rows = isempty(parts) ? 0 : _bound_shape_rows(first(parts))
-        columns = sum(_bound_shape_columns, parts; init = 0)
+        columns = _sum_of(_bound_shape_columns, parts)
         return (rows, columns)
     end
     throw(ArgumentError("internal: unknown bound shape $(repr(kind))"))
@@ -115,7 +115,7 @@ function _bound_shape_source(r::Recipe)
         names[param] = input
         name = string(param)
         # A gensym parameter may be spelled with its `##` prefix.
-        occursin('#', name) && !startswith(name, "##") &&
+        _runtime_call(occursin, '#', name)::Bool && !startswith(name, "##") &&
             (names[Symbol("##", name)] = input)
     end
     (; source, names, mod = _kernel_endpoint_source_module(op))
@@ -194,7 +194,7 @@ function _bound_shape_type(ctx, v::Value, depth = 0)
     r = get(ctx.producers, cid, nothing)
     (r === nothing || length(r.outputs) != 1) && return D
     argtypes = Any[_bound_shape_type(ctx, w, depth + 1) for w in r.inputs]
-    T = any(U -> U === Any, argtypes) ? Any :
+    T = _any_of(U -> U === Any, argtypes) ? Any :
         try
             _partial_prefix_type(r.op, argtypes)
         catch err
@@ -235,16 +235,16 @@ function _bound_shape_expr_type(x, names::Dict{Symbol,Value}, mod, ctx, depth = 
     f = x.head === :ref ? getindex : _bound_shape_callee(first(x.args), mod)
     f isa Function || return Any
     args = x.head === :ref ? x.args : x.args[2:end]
-    x.head === :ref && any(a -> a isa Symbol && a in (:end, :begin) ||
+    x.head === :ref && _any_of(a -> a isa Symbol && a in (:end, :begin) ||
                            a isa Expr && _cell_array_has(a, Set((:end, :begin))), args) &&
         return Any
-    any(a -> a isa Expr && a.head in (:parameters, :kw, :...), args) && return Any
+    _any_of(a -> a isa Expr && a.head in (:parameters, :kw, :...), args) && return Any
     types = Any[_bound_shape_expr_type(a, names, mod, ctx, depth + 1) for a in args]
-    any(T -> T === Any, types) && return Any
+    _any_of(T -> T === Any, types) && return Any
     # An entry of an array at integer indices is of its element type, whatever
     # concrete array it is (inference gives up on an abstract array type).
     x.head === :ref && first(types) isa Type && first(types) <: AbstractArray &&
-        all(T -> T isa Type && T <: Integer, types[2:end]) &&
+        _all_of(T -> T isa Type && T <: Integer, types[2:end]) &&
         return eltype(first(types))
     try
         Base.promote_op(f, types...)

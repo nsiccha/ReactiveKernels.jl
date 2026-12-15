@@ -382,7 +382,7 @@ Base.@nospecializeinfer function _spf_branch_args!(
         field !== :condition && !(Meta.isexpr(x, :call) && x.args[1] == callee) && continue
         Meta.isexpr(x, :call) && length(x.args) == length(indices) + 1 &&
             x.args[1] == callee || return false
-        for (i, a) in zip(indices, @view x.args[2:end])
+        for (i, a) in _zip(indices, @view x.args[2:end])
             p = positions[i]
             if isassigned(args, p)
                 args[p] == a || return false
@@ -470,7 +470,7 @@ function _spf_product_term(f, terms::Vector{_SPFTerm}, ctx::_SPFCtx)
     product === nothing && return nothing
     length(terms) == form.arity || return nothing
     x = terms[product.cell]
-    !_spf_isshared(x) && all(i -> _spf_isshared(terms[i]), form.positions) || return nothing
+    !_spf_isshared(x) && _all_of(i -> _spf_isshared(terms[i]), form.positions) || return nothing
     part, condition = _rw_callable_ref(form.part), _rw_callable_ref(product.condition)
     (part === nothing || condition === nothing) && return nothing
     shared = Any[terms[i].orig for i in form.positions]
@@ -845,10 +845,10 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     # Whether a cell selected a shared value by its own condition
     # (`_spf_cell_selection`): each cell evaluates the condition, and the
     # factored total is kept only when none did.
-    loop = _spf_with_cell(ex, index, Any[factored.statements;
-        Any[:($selected = $(_spf_ref(:|))($selected, $h)) for h in held];
-        Expr(:(=), term, t);
-        Any[:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks];
+    loop = _spf_with_cell(ex, index, Any[factored.statements...,
+        (:($selected = $(_spf_ref(:|))($selected, $h)) for h in held)...,
+        Expr(:(=), term, t),
+        (:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks)...,
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
     condition = Expr(:call, _spf_ref(:>), count, 0)
     for (atom, value) in atoms

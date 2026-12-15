@@ -1016,7 +1016,7 @@ function _cell_row_method_form(r::Recipe, f, arguments)
     allunique(leaves) && all(enumerate(arguments)) do (k, a)
         k in method.rows || !(a isa _CellInputLiteral) || roles[a.input] === :whole
     end || return nothing
-    literal = Tuple(arguments[d] for d in method.dims)
+    literal = _tuple(arguments[d] for d in method.dims)
     all(part -> part isa Union{Int,_CellInputLiteral}, literal) || return nothing
     indices = Vector{Int}[Int[] for _ in 1:n]
     _CellForm(:rows, roles, zeros(Int, n), leaves, 0, indices, Any[],
@@ -1566,7 +1566,7 @@ function _cell_literal_dims(ex)
     ex isa Int && return ex >= 2 ? (ex,) : nothing
     Meta.isexpr(ex, :tuple) && !isempty(ex.args) &&
         all(d -> d isa Int && d >= 2, ex.args) || return nothing
-    Tuple(Int.(ex.args))
+    _tuple(Int(d) for d in ex.args)
 end
 
 # The operands of a form beyond its leaves whose axes shape its value: each a
@@ -1580,7 +1580,7 @@ function _cell_extra_parts(f::_CellForm)
             push!(extra, (; kind = :transposed, input = j, index = 0, tail = ()))
         elseif role === :gather && f.tails[j] !== nothing
             for (k, tail) in f.tails[j]
-                any(t -> t isa Colon, tail) || continue
+                _any_of(t -> t isa Colon, tail) || continue
                 push!(extra, (; kind = :gather, input = j, index = k, tail))
             end
         end
@@ -1629,7 +1629,7 @@ end
 function _cell_reduce_fits(r::Recipe, f::_CellForm, static_type)
     f.kind === :reduce && f.reduction.vec || return true
     rank = _cell_operand_rank(r, f, static_type)
-    rank === nothing || all(d -> d in f.reduction.dims, 2:rank)
+    rank === nothing || _all_of(d -> d in f.reduction.dims, 2:rank)
 end
 
 # A checked alias `f(value, others...)` (`_footprint_checked_alias`) whose
@@ -1772,7 +1772,7 @@ _cell_conditional_read(r::Recipe, f, s::Int) =
 # the plate's weights then keeps its vector shape through an inline broadcast.
 # An unknown buffer keeps only the known element type, or `Any` if neither is known.
 function _cell_plate_output_type(op::_AuthoredPlateOp, input_types)
-    all(T -> T isa Type, input_types) || return Any
+    _all_of(T -> T isa Type, input_types) || return Any
     element = _checked_plate_element!(_UninferredValue[], op, input_types, Symbol[])
     element isa Type && element !== Union{} || return Any
     atomic = Val(typeof(op).parameters[2])
@@ -1785,7 +1785,7 @@ function _cell_plate_output_type(op::_AuthoredPlateOp, input_types)
         batched = Tuple(input_types[i] for i in eachindex(input_types) if !(i in A))
         _plate_marker_type(batched) <: Union{Array,Tuple} || return Any
         ranks = map(T -> T <: Tuple ? 1 : _cell_static_ndims(T), batched)
-        any(isnothing, ranks) && return Any
+        _any_of(isnothing, ranks) && return Any
         return AbstractArray{<:Any,maximum(ranks)}
     end
     array = _plate_array_type(element, atomic, input_types...)
@@ -1880,7 +1880,7 @@ function _cell_value_types(p::Plan; argument_types = nothing,
         # inference through a partial-evaluation closure loses that fact.
         literal = length(r.outputs) == 1 ? _footprint_literal_read(r) : nothing
         fallback = nothing
-        map(eachindex(r.outputs)) do k
+        _runtime_map(eachindex(r.outputs)) do k
             declared = valtype(r.outputs[k])
             T = inferred[k]
             declared !== Any && !(T <: declared) && return declared
@@ -2009,7 +2009,7 @@ function _cell_capture_body(op::_AuthoredScanOp, n)
     last = n - _scan_has_history(op)
     iterated = count(i -> !(i in atomic), 2:last)
     shared = [i for i in 2:last if i in atomic]
-    pairs = [1 + iterated + j => i for (j, i) in enumerate(shared)]
+    pairs = _runtime_collect(1 + iterated + j => i for (j, i) in enumerate(shared))
     (op.kernel.plan, pairs, true)
 end
 
@@ -2321,7 +2321,7 @@ function _cell_bound_capture_check(p::Plan, producers, static_type, known, outli
                 qs = source[qs]
             end
             qs isa Integer && (qs = (qs,))
-            all(qs) do q
+            _all_of(qs) do q
                 checkbounds(Bool, linear, q, tail...)
             end
         end
@@ -2558,7 +2558,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
     function operands_fit(cid)
         r = only(producers[cid])
         f = forms[r.id]
-        all(zip(f.roles, r.inputs, f.gather_index)) do (role, input, paired)
+        _all_of(zip(f.roles, r.inputs, f.gather_index)) do (role, input, paired)
             role === :index ? _cell_index_type(r.op, static_type(input)) :
             role === :factor ? static_type(input) <: AbstractArray || array_form(input) :
             role === :factor_leaf ? (static_type(input) <: AbstractArray || array_form(input)) &&
@@ -2573,7 +2573,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
             role === :transposed ? static_type(input) <: Union{AbstractVector,Number} :
             role === :vec_source ? static_type(input) <: AbstractArray :
             true
-        end && all(f.kind in (:range_view, :reshape, :rows) ? f.literal : ()) do part
+        end && _all_of(f.kind in (:range_view, :reshape, :rows) ? f.literal : ()) do part
             part isa Int || static_type(r.inputs[part.input]) <: Integer
         end && _cell_reduce_fits(r, f, static_type)
     end
@@ -2647,7 +2647,7 @@ function _cell_pushdowns(p::Plan; outlined::Set{Int} = Set{Int}(),
         for cid in collect(pushed)
             failing = nothing
             for reader in get(readers, cid, Recipe[])
-                slots = findall(v -> cidof(v) == cid, collect(reader.inputs))
+                slots = _runtime_call(findall, v -> cidof(v) == cid, _runtime_collect(reader.inputs))::Vector{Int}
                 ok = if reader.op isa _AuthoredPlateCellOp
                     positions = get(captures, reader.id, Dict{Int,Vector{Tuple{Int,Int}}}())
                     lanes = get(batched, reader.id, Set{Int}())
@@ -2778,7 +2778,7 @@ function _cell_marked_nodes(r::Recipe, parts)
     marked = falses(length(nodes))
     below = falses(length(nodes))
     for (i, node) in enumerate(nodes)          # post-order: kids come first
-        below[i] = any(k -> named[k] || below[k], node.kids)
+        below[i] = _any_of(k -> named[k] || below[k], node.kids)
         marked[i] = named[i] && (whole[i] || !below[i])
     end
     # A node outlined whole holds its subexpressions: none is outlined apart.
@@ -2855,7 +2855,7 @@ function _cell_expand_selected(p::Plan, blocked, types)
                 r.inputs[i + 1]
             else
                 small = Graph()
-                roots = [value!(small, Symbol(:arg_, j), valtype(body.have[j])) for j in batched]
+                roots = _runtime_collect(value!(small, Symbol(:arg_, j), valtype(body.have[j])) for j in batched)
                 scalar = prepare(small; have = roots, want = roots[findfirst(==(i), batched)])
                 checks = Tuple(Tuple(findfirst(==(j), batched) for j in check)
                                for check in r.op.plate.axis_checks)
@@ -2904,7 +2904,7 @@ function _cell_scalar_index(native, params, mod, inputs, type_of)
     Meta.isexpr(native, :ref) && length(native.args) >= 2 && _symbol_in(native.args[1], params) ||
         return nothing
     tail = native.args[3:end]
-    all(j -> j isa Int, tail) || return nothing
+    _all_of(j -> j isa Int, tail) || return nothing
     a = inputs[findfirst(p -> p === native.args[1], params)]
     index = native.args[2]
     position = findfirst(p -> p === index, params)
@@ -2970,9 +2970,9 @@ function _cell_part_reads(r::Recipe, params, mod, read_of)
     isempty(reads) && return nothing
     spelled = _kernel_collect_symbols!(Set{Symbol}(params), body)
     # One argument per distinct read: `a[p]` read twice is one element.
-    distinct = unique(first.(reads))
+    distinct = _runtime_call(unique, _runtime_broadcast(first, reads))::Vector
     names = Symbol[Symbol("__rk_read_", k) for k in eachindex(distinct)]
-    any(n -> _symbol_in(n, spelled), names) && return nothing
+    _any_of(n -> _symbol_in(n, spelled), names) && return nothing
     mapping = IdDict{Any,Any}(ex => names[findfirst(isequal(ex), distinct)] for (ex, _) in reads)
     source = _kernel_split_replace(body, mapping)
     used = _kernel_collect_symbols!(Set{Symbol}(), source)
@@ -2982,7 +2982,7 @@ function _cell_part_reads(r::Recipe, params, mod, read_of)
     operation === nothing && return nothing
     (; reads = Pair{Any,Any}[ex => last(reads[findfirst(q -> isequal(first(q), ex), reads)])
                              for ex in distinct],
-       inputs = r.inputs[kept], op = operation, source)
+       inputs = _slice(r.inputs, kept), op = operation, source)
 end
 
 # Expose indexed scalar subexpressions along the strict split boundaries
@@ -3107,7 +3107,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
     # A partial WANT or bound label can retain fewer plates than the original
     # label check. Only use that check's nonempty guarantee when the retained
     # plates still cover every table it accepts.
-    tables = Set(cid(v) for r in p.recipes if r.op isa _PartitionLabel for v in r.inputs[2:end])
+    tables = Set(cid(v) for r in p.recipes if r.op isa _PartitionLabel
+                 for v in _slice(r.inputs, 2:length(r.inputs)))
     covered = Set{ValueId}()
     for r in p.recipes
         r.id in partitions || continue
@@ -3211,8 +3212,8 @@ function _cell_scalar_plates(p::Plan; argument_types = nothing,
                 push!(recipes, Recipe(r.id, (index, inputs[2]), outputs, plate, r.cost, nothing, false, nothing))
             else
                 axis = value!(inner, :_scalar_axis, Int)
-                roots = [value!(inner, Symbol(:input_, j), get(types, cid(v), valtype(v)))
-                    for (j, v) in enumerate(r.inputs)]
+                roots = _runtime_collect(value!(inner, Symbol(:input_, j), get(types, cid(v), valtype(v)))
+                    for (j, v) in enumerate(r.inputs))
                 result = value!(inner, :result, get(types, cid(only(r.outputs)), Any);
                                 declaration = only(r.outputs).declaration)
                 add!(inner, Tuple(roots) => result, r.op; source = r.source)
@@ -3259,7 +3260,7 @@ function _cell_shared_producers(p::Plan, pushed)
     g = p.graph
     boundary = Set(canon_id(g, v.id) for v in vcat(p.have, p.want))
     readers = Dict{ValueId,Vector{Recipe}}()
-    for r in p.recipes, cid in unique(canon_id(g, v.id) for v in r.inputs)
+    for r in p.recipes, cid in _runtime_call(unique, (canon_id(g, v.id) for v in r.inputs))::Vector
         push!(get!(readers, cid, Recipe[]), r)
     end
     shared = Set{ValueId}()
@@ -3329,7 +3330,7 @@ function _cell_split_tuple_plates(p::Plan)
             push!(recipes, _built_plate_recipe(something(_plate_without_unread_operands(recipe), recipe)))
             push!(values, value)
         end
-        for (reader, group) in zip(split.readers, split.group)
+        for (reader, group) in _zip(split.readers, split.group)
             finals[(reader.id, cid(output))] = values[split.parts.finals[group]]
         end
     end
@@ -3411,7 +3412,7 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
             cid(v) in frontier[u] || push!(frontier[u], cid(v))
         end
     end
-    parts = map(eachindex(sets)) do i
+    parts = _runtime_map(eachindex(sets)) do i
         scalar = Graph()
         have = Value[value!(scalar, v.name, valtype(v); declaration = v.declaration) for v in inner.have]
         mapped = Dict{ValueId,Value}(cid(v) => h for (v, h) in zip(inner.have, have))
@@ -3437,16 +3438,16 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
         end
         for index in Iterators.flatten((aliases, statements[i]))
             q = inner.recipes[index]
-            outputs = Tuple(get!(mapped, cid(v)) do
+            outputs = _tuple(get!(mapped, cid(v)) do
                 value!(scalar, v.name, valtype(v); declaration = v.declaration)
             end for v in q.outputs)
-            new = add!(scalar, Tuple(mapped[cid(v)] for v in q.inputs) => outputs, q.op;
+            new = add!(scalar, _tuple(mapped[cid(v)] for v in q.inputs) => outputs, q.op;
                        cost = q.cost, source = q.source)
             readable[new.id] = body.lowered_recipes[index]
         end
         result = if haskey(tuples, i)
             value = value!(scalar, only(tuple.outputs).name, valtype(only(tuple.outputs)))
-            new = add!(scalar, Tuple(mapped[cid(v)] for v in tuples[i]) => (value,), tuple.op;
+            new = add!(scalar, _tuple(mapped[cid(v)] for v in tuples[i]) => (value,), tuple.op;
                        cost = tuple.cost, source = tuple.source)
             readable[new.id] = body.lowered_recipes[at]
             value
@@ -3456,14 +3457,14 @@ function _plate_entry_parts(producer::Recipe, groups::Vector)
             names = Symbol[Symbol(:value_, k) for k in eachindex(frontier[i])]
             source = Expr(:tuple, names...)
             value = value!(scalar, :_plate_part_values, Any)
-            new = add!(scalar, Tuple(mapped[id] for id in frontier[i]) => (value,),
+            new = add!(scalar, _tuple(mapped[id] for id in frontier[i]) => (value,),
                        _partial_source_op(:plate_part, :_values, names, source, @__MODULE__); source)
             readable[new.id] = new
             value
         end
         planned = plan(scalar; have, want = (result,))
         (; draft = _AuthoredPlateDraft{_plate_atomic(op)}(planned,
-               Tuple(readable[r.id] for r in planned.recipes), op.axis_checks),
+               _tuple(readable[r.id] for r in planned.recipes), op.axis_checks),
            lanes, cost = sum(inner.recipes[index].cost for index in statements[i]; init = tuple.cost))
     end
     (; parts, finals)
@@ -3479,15 +3480,15 @@ rows and it has no row form; the outline stays while the recipe is pushed, and
 is dropped for good otherwise. `p` itself when nothing is outlined.
 """
 function _cell_outlined_pushdowns(p::Plan; argument_types = nothing)
-    any(r -> r.op isa _AuthoredPlateCellOp, p.recipes) || return p, nothing
-    if any(r -> r.op isa _KernelSourceOp && r.op.f isa _KernelBranch, p.recipes)
+    _any_of(r -> r.op isa _AuthoredPlateCellOp, p.recipes) || return p, nothing
+    if _any_of(r -> r.op isa _KernelSourceOp && r.op.f isa _KernelBranch, p.recipes)
         types = _cell_value_types(p; argument_types)
         recipes = map(p.recipes) do r
             selected = _type_selected_branch(r,
                 Any[get(types, canon_id(p.graph, v.id), Any) for v in r.inputs])
             selected === nothing ? r : selected.recipe
         end
-        if any(pair -> pair[1] !== pair[2], zip(recipes, p.recipes))
+        if _any_of(pair -> pair[1] !== pair[2], _zip(recipes, p.recipes))
             p = _partial_subplan(p, p.have, p.want, recipes)
         end
     end
@@ -3548,7 +3549,7 @@ end
 # placed under each member's guard by what they read (`_cell_guard_group`).
 function _cell_partition_sum_type(p, cells, r)
     inputs = Any[get(cells.types, canon_id(p.graph, v.id), valtype(v))
-                 for v in r.inputs[2:end]]
+                 for v in _slice(r.inputs, 2:length(r.inputs))]
     T = _checked_plate_element!(_UninferredValue[], r.op.plate, inputs, Symbol[])
     if T === Any
         # A pushed capture is read only by indexed element/row accesses, as
@@ -4007,7 +4008,7 @@ function _cell_compute_shape!(e::_CellEmitter, cid::ValueId)
     r = d.producer[cid]
     f = d.forms[r.id]
     if f.kind === :array_arithmetic
-        for (j, T) in zip(f.literal.positions, f.literal.types)
+        for (j, T) in _zip(f.literal.positions, f.literal.types)
             input = canon_id(d.graph, r.inputs[j].id)
             push!(e.body.args, Expr(:call, _cell_ref(:_cell_check_arithmetic_type),
                 _cell_original_type_expr(e, input), QuoteNode(T)))
@@ -4189,7 +4190,7 @@ function _cell_scalar_eligible(e::_CellEmitter, cid::ValueId, r::Recipe, f::_Cel
             type_of(only(f.indices[j])) <: AbstractVector{<:Integer} || return false
             role === :linear_gather && !(type_of(j) <: AbstractVector) && return false
             f.tails[j] === nothing ||
-                all(part -> !any(t -> t isa Colon, last(part)), f.tails[j]) || return false
+                all(part -> !_any_of(t -> t isa Colon, last(part)), f.tails[j]) || return false
         elseif !(role in (:whole, :scalar))
             return false
         end
@@ -4533,7 +4534,7 @@ function _cell_lane_range_rows(e, value::Value, rows::Symbol)
     source = canon_id(d.graph, r.inputs[only(f.leaves)].id)
     (source in d.pushed || !haskey(e.names, source)) && return nothing
     get(d.types, source, valtype(r.inputs[only(f.leaves)])) <: AbstractVector || return nothing
-    all(f.literal) do part
+    _all_of(f.literal) do part
         part isa Int && return true
         input = canon_id(d.graph, r.inputs[part.input].id)
         !(input in d.pushed) && haskey(e.names, input) &&
@@ -4794,7 +4795,7 @@ end
 function _cell_scalar_vcat!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_CellForm, U::Symbol)
     d = e.pushdowns
     starts, locals = e.reads[cid][1], e.reads[cid][2:end]
-    parts = map(zip(f.parts, locals)) do (part, local_rows)
+    parts = _runtime_map(zip(f.parts, locals)) do (part, local_rows)
         part isa _CellInputLiteral || return part
         input = canon_id(d.graph, r.inputs[part.input].id)
         input in d.pushed ? _cell_take!(e, input, local_rows) :
@@ -4830,7 +4831,7 @@ function _cell_vcat_window!(e::_CellEmitter, cid::ValueId, r::Recipe, f::_CellFo
     push!(e.body.args, Expr(:call, _cell_ref(:_cell_check_row), shape, U, e.sorted))
     cid in e.scalar && return _cell_scalar_vcat!(e, cid, r, f, U)
     starts, locals = e.reads[cid][1], e.reads[cid][2:end]
-    parts = map(zip(f.parts, locals)) do (part, local_rows)
+    parts = _runtime_map(zip(f.parts, locals)) do (part, local_rows)
         part isa _CellInputLiteral || return part
         input = canon_id(d.graph, r.inputs[part.input].id)
         input in d.pushed ? _cell_take!(e, input, local_rows) :

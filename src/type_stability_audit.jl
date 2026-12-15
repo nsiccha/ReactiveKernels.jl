@@ -153,14 +153,14 @@ end
 function _code_returning(ci::Core.CodeInfo)
     code, types = ci.code, ci.ssavaluetypes
     n = length(code)
-    next = [_code_successors(code, types, i) for i in 1:n]
+    next = _runtime_collect(_code_successors(code, types, i) for i in 1:n)
     live = [code[i] isa Core.ReturnNode && isdefined(code[i], :val) for i in 1:n]
     changed = true
     while changed
         changed = false
         for i in n:-1:1
             live[i] && continue
-            if any(s -> 1 <= s <= n && live[s], next[i])
+            if _any_of(s -> 1 <= s <= n && live[s], next[i])
                 live[i] = changed = true
             end
         end

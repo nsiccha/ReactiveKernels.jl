@@ -85,7 +85,7 @@ function _RebindConstants(@nospecialize(kernel::PreparedKernel))
 end
 
 _holds_constant(@nospecialize(table), constants::Vector{Any}) =
-    any(x -> any(c -> x === c, constants), table)
+    _any_of(x -> any(c -> x === c, constants), table)
 
 Base.@nospecializeinfer _vectorize(::Nothing, @nospecialize(kernel::PreparedKernel),
                                    @nospecialize(batched), reuse::Bool,

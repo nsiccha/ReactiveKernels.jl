@@ -97,14 +97,14 @@ end
 function _kernel_inverse_source(op, input_name::Symbol)
     op isa Function || return _NO_KERNEL_SOURCE
     name = try
-        nameof(op)
+        _nameof(op)
     catch
         return _NO_KERNEL_SOURCE
     end
     (name isa Symbol && !startswith(string(name), "#")) ||
         return _NO_KERNEL_SOURCE
     mod = try
-        parentmodule(op)
+        _parentmodule(op)
     catch
         return _NO_KERNEL_SOURCE
     end

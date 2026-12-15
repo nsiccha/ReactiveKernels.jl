@@ -50,7 +50,7 @@ end
 # The per-output types of a recipe whose operation returns `T`: a multi-output
 # operation returns a tuple.
 _recipe_output_types(recipe::Recipe, @nospecialize(T)) =
-    ntuple(length(recipe.outputs)) do index
+    _ntuple(length(recipe.outputs)) do index
         length(recipe.outputs) == 1 ? T :
             T isa DataType && T <: Tuple ? fieldtype(T, index) : Any
     end
@@ -335,9 +335,9 @@ function _diagnostic_join(f, items, label, summarized; limit = nothing, delim = 
     length(items) <= limit && return join((f(item) for item in items), delim)
     summarized[] = true
     head = limit ÷ 2
-    join([map(f, items[1:head]);
-          "  … $(length(items) - limit) $label summarized …";
-          map(f, items[end-(limit-head)+1:end])], delim)
+    join(Any[_runtime_map(f, items[1:head])...,
+             "  … $(length(items) - limit) $label summarized …",
+             _runtime_map(f, items[end-(limit-head)+1:end])...], delim)
 end
 
 function _type_stability_warning(message, summarized)
@@ -768,4 +768,4 @@ end
 # Prepared kernels whose HAVE ports have concrete declared types are checked
 # from those declarations.
 Base.@nospecializeinfer _check_uninferred_values(@nospecialize(kernel)) =
-    _check_uninferred_values(kernel, map(valtype, (getfield(kernel, :plan)::Plan).have))
+    _check_uninferred_values(kernel, _runtime_map(valtype, (getfield(kernel, :plan)::Plan).have))

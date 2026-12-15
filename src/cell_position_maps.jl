@@ -108,7 +108,7 @@ _pm_element(d) = _symbol_in(d[1], (:positions, :eachindex_many)) ? _PMValue(:pos
     _PMValue(:tuple, Any[_pm_element(x) for x in d[2]])
 _pm_equal_sources(d) = d[1] === :eachindex_many ||
     (d[1] === :enumerate && _pm_equal_sources(d[2])) ||
-    (d[1] === :zip && any(_pm_equal_sources, d[2]))
+    (d[1] === :zip && _any_of(_pm_equal_sources, d[2]))
 
 mutable struct _PMState
     types::Vector{Any}         # the analyzed helper's argument types
@@ -230,7 +230,7 @@ _pm_noop(st) = st === nothing || st isa LineNumberNode || st isa Core.NewvarNode
 const _PM_TYPE_FUNCTIONS = (Base.eltype, Base.promote_type, Base.typejoin, Base.float,
                             Core.apply_type, Base.promote_eltype, Base.nonmissingtype)
 
-_pm_mutating(f) = f isa Function && endswith(string(nameof(f)), "!") ||
+_pm_mutating(f) = f isa Function && endswith(string(_nameof(f)), "!") ||
     f === Core.setfield! || f === Base.setproperty! || f === Core.arrayset
 
 # One function's lowered code. `iteration` selects the rules inside one row's
@@ -552,7 +552,7 @@ function _pm_outer_call(st::_PMState, fr::_PMFrame, fv, args::Vector{_PMValue})
     # A wrapper: another helper over arguments, constants and types. One
     # that maps no positions is a value of the prologue.
     if fv isa Function && Base.issingletontype(typeof(fv)) &&
-            !(parentmodule(fv) in (Core, Base)) &&
+            !(_parentmodule(fv) in (Core, Base)) &&
             all(a -> a.kind in (:param, :const, :typeval), args) &&
             any(a -> a.kind === :param && !(a.data in st.whole), args)
         calls, checks, iterated = copy(st.calls), copy(st.checks), copy(st.iterated)
@@ -623,7 +623,7 @@ function _pm_iteration_call(st::_PMState, fr::_PMFrame, fv, args::Vector{_PMValu
     _pm_mutating(fv) && n >= 1 && args[1].kind !== :local && _pm_fail()
     # A helper handed a whole array: its own body must only index it.
     if fv isa Function && Base.issingletontype(typeof(fv)) &&
-            !(parentmodule(fv) in (Core, Base)) && any(a -> _pm_whole_array(st, a), args)
+            !(_parentmodule(fv) in (Core, Base)) && any(a -> _pm_whole_array(st, a), args)
         return _pm_row_function!(st, typeof(fv), args)
     end
     foreach(a -> _pm_operand!(st, a), args)
@@ -674,9 +674,9 @@ end
 
 # A helper a row calls with a whole array: its body runs under the row's rules.
 function _pm_row_function!(st::_PMState, F, args::Vector{_PMValue})
-    key = (F, Tuple(args))
+    key = (F, _tuple(args))
     key in st.stack && _pm_fail()
-    found = _pm_method(F, Tuple(_pm_static_type(st, a) for a in args))
+    found = _pm_method(F, _tuple(_pm_static_type(st, a) for a in args))
     found === nothing && _pm_fail()
     method, ci = found
     push!(st.calls, (F, args, method))
@@ -762,9 +762,9 @@ end
 
 # One helper method over abstract arguments.
 function _pm_function(st::_PMState, F, args::Vector{_PMValue})
-    key = (F, Tuple(args))
+    key = (F, _tuple(args))
     key in st.stack && _pm_fail()
-    types = Tuple(_pm_static_type(st, a) for a in args)
+    types = _tuple(_pm_static_type(st, a) for a in args)
     found = _pm_method(F, types)
     found === nothing && _pm_fail()
     method, ci = found
@@ -844,7 +844,7 @@ function _pm_loop(st::_PMState, fr::_PMFrame)
     s = code[step]
     Meta.isexpr(s, :(=), 2) && _pm_slot(s.args[1]) == I && _pm_iterate_call(s.args[2], 2) &&
         s.args[2].args[2] == iterator || _pm_fail()
-    check(step + 1) == (back, exit) || _pm_fail()
+    _runtime_call(==, check(step + 1), (back, exit))::Bool || _pm_fail()
     # The epilogue returns the result being built.
     acc = nothing
     for i in exit:length(code)
@@ -1010,7 +1010,7 @@ function _cell_position_proof(F, types::Vector{Any})
         positions = Int[j for j in eachindex(types) if !(j in st.whole) &&
                         (types[j] === Any || types[j] isa Type &&
                          (types[j] <: AbstractVector || _pm_is_matrix(types[j])))]
-        all(j -> j in positions, sources) || return nothing
+        _all_of(j -> j in positions, sources) || return nothing
         matrices = Int[j for j in positions if _pm_is_matrix(types[j])]
         # The window call must reach the same methods as the original.
         window(j) = !(j in positions) ? types[j] :
@@ -1035,7 +1035,7 @@ function _cell_position_form(r::Recipe, input_types; outlined = false)
     call === nothing && return nothing
     (; f, params, args) = call
     f isa Function && Base.issingletontype(typeof(f)) &&
-        !(parentmodule(f) in (Core, Base)) || return nothing
+        !(_parentmodule(f) in (Core, Base)) || return nothing
     proof = _cell_position_proof(typeof(f), Any[a.type for a in args])
     proof === nothing && return nothing
     inputs = Int[findfirst(==(a.expr), params) for a in args]

@@ -49,7 +49,7 @@ end
 # statements (including unused calls), without duplicating SSA computations.
 function _cell_helper_ir(F, arguments; closure = nothing, scalar = false,
                          stack = Set{Any}())
-    key = (F, Tuple(_cell_helper_type.(arguments)))
+    key = (F, _tuple(_cell_helper_type(a) for a in arguments))
     key in stack && return nothing
     ci = _cell_helper_code(F, last(key))
     ci === nothing && return nothing
@@ -93,8 +93,8 @@ function _cell_helper_ir(F, arguments; closure = nothing, scalar = false,
                 f isa Union{Function,Type} || return nothing
                 callee = f isa Type ? QuoteNode(f) :
                     something(_const_call_ref(f), QuoteNode(f))
-                ex = f === Base.getindex ? Expr(:ref, _cell_helper_expr.(args)...) :
-                    Expr(:call, callee, _cell_helper_expr.(args)...)
+                ex = f === Base.getindex ? Expr(:ref, (_cell_helper_expr(a) for a in args)...) :
+                    Expr(:call, callee, (_cell_helper_expr(a) for a in args)...)
                 return _CellHelperArg(ex, Any)
             end
             if _cell_typeof_builtin(f) && length(args) == 1
@@ -112,7 +112,7 @@ function _cell_helper_ir(F, arguments; closure = nothing, scalar = false,
                 return only(args)
             end
             f isa Function && Base.issingletontype(typeof(f)) &&
-                !(parentmodule(f) in (Core, Base)) || return nothing
+                !(_parentmodule(f) in (Core, Base)) || return nothing
             nested = _cell_helper_ir(typeof(f), args; stack)
             nested isa _CellHelperGenerator || return nothing
             maps += 1
@@ -164,7 +164,7 @@ function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = fa
         stable && !_kernel_constant_callable(mod, ex.args[1]) && return nothing
         f = _cell_binding(ex.args[1], mod)
         all(a -> a in params, ex.args[2:end]) || return nothing
-        positions = [findfirst(==(a), params) for a in ex.args[2:end]]
+        positions = _runtime_collect(findfirst(==(a), params) for a in ex.args[2:end])
     else
         f = r.op
         params = Symbol[v.name for v in r.inputs]
@@ -179,7 +179,7 @@ function _cell_helper_form(r::Recipe, input_types; outlined = false)
     call === nothing && return nothing
     (; f, params, args) = call
     f isa Function && Base.issingletontype(typeof(f)) &&
-        !(parentmodule(f) in (Core, Base)) || return nothing
+        !(_parentmodule(f) in (Core, Base)) || return nothing
     mapped = _cell_helper_ir(typeof(f), args)
     mapped isa _CellHelperGenerator || return nothing
     iterator = findfirst(==(mapped.iterator.expr), params)
@@ -264,8 +264,8 @@ end
 function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
     # Julia parses `a + b + c` as one call: Base's dense `+(A::Array, Bs::Array...)`.
     if f === Base.:+ && length(args) >= 2 || f === Base.:- && length(args) == 2
-        types = _cell_arithmetic_type.([a.type for a in args])
-        any(isnothing, types) && return nothing
+        types = _runtime_collect(_cell_arithmetic_type(a.type) for a in args)
+        _any_of(isnothing, types) && return nothing
         matches = Base._methods_by_ftype(Tuple{typeof(f), types...},
                                         -1, Base.get_world_counter())
         matches === nothing && return nothing
@@ -280,8 +280,8 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
     elementwise = _cell_elementwise_arithmetic(f, args)
     elementwise === nothing || return elementwise
     f isa Function && Base.issingletontype(typeof(f)) &&
-        !(parentmodule(f) in (Core, Base)) || return nothing
-    key = (typeof(f), Tuple(a.type for a in args))
+        !(_parentmodule(f) in (Core, Base)) || return nothing
+    key = (typeof(f), _tuple(a.type for a in args))
     key in stack && return nothing
     ci = _cell_helper_code(key...)
     ci === nothing && return nothing
@@ -300,7 +300,7 @@ function _cell_forwarded_arithmetic(f, args, stack = Set{Any}())
     callee isa Core.SSAValue && (callee = ci.code[callee.id])
     callee isa GlobalRef && isdefined(callee.mod, callee.name) &&
         isconst(callee.mod, callee.name) || return nothing
-    all(a -> a isa Core.SlotNumber && 2 <= a.id <= length(args) + 1,
+    _all_of(a -> a isa Core.SlotNumber && 2 <= a.id <= length(args) + 1,
         ex.args[2:end]) || return nothing
     push!(stack, key)
     try
@@ -321,8 +321,8 @@ end
 # exactly that Base method: a custom array or number with its own method has no
 # row form. `nothing` for any other call.
 function _cell_elementwise_arithmetic(f, args)
-    arrays = map(a -> _cell_arithmetic_type(a.type), args)
-    numbers = map(a -> a.type isa Type && _cell_arithmetic_number(a.type), args)
+    arrays = _runtime_map(a -> _cell_arithmetic_type(a.type), args)
+    numbers = _runtime_map(a -> a.type isa Type && _cell_arithmetic_number(a.type), args)
     kinds = Tuple(arrays[k] !== nothing ? AbstractArray : numbers[k] ? Number : nothing
                   for k in eachindex(args))
     any(isnothing, kinds) && return nothing

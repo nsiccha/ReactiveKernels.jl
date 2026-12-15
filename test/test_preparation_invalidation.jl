@@ -1,0 +1,108 @@
+using ReactiveKernels, Test
+
+# Preparing a plate kernel's native Enzyme gradient compiles construction code
+# that other packages must not invalidate by defining methods for their own
+# types. SparseArrays (loaded with Enzyme) extends `_any`/`_all`,
+# DataStructures (loaded with Distributions) extends `zip` and its dictionary
+# iteration, CategoricalArrays extends `similar` for its element type,
+# FillArrays extends `broadcasted`, and BayesianRegressionModels gives its
+# components (`Function`s) a `nameof` and a `parentmodule`. Each invalidated
+# lowering, `build_kernel` and gradient preparation from RK's image, so a
+# first small BRM model took minutes to its first gradient (snag
+# rkbrmi-small-mod-28bf1629). A fresh process prepares a gradient, then
+# defines each shape for a fresh type and counts the invalidated method
+# instances of ReactiveKernels' own methods.
+const _INVALIDATION_PROBE = raw"""
+using ReactiveKernels, DifferentiationInterface, Enzyme
+const RK = ReactiveKernels
+
+@kernel guard_objective(q::Vector{Float64}, data::Vector{Float64}) = begin
+    pointwise = plate(q, data) do qi, di
+        score::Float64 = qi * di - 0.5 * qi^2
+        return score
+    end
+    objective::Float64 = sum(pointwise)
+end
+q, data = [0.2, -0.4, 0.7], [1.5, -0.5, 0.25]
+prepared = prepare_ad(guard_objective, AutoEnzyme(; mode = Enzyme.Reverse), q, data;
+    want = :objective, active = :q, type_stability_level = :rk)
+ad_value_and_gradient!(prepared, zeros(3), q, data)
+
+# Positive control: an RK method instance whose call a new method does match.
+guard_predicate(x::Int) = x > 0
+RK._any_of(guard_predicate, Any[1, 2])
+
+rk_owned(mi) = mi isa Core.MethodInstance && mi.def isa Method && mi.def.module === RK
+function invalidated(definition)
+    log = ccall(:jl_debug_method_invalidation, Any, (Cint,), 1)
+    try
+        Core.eval(Main, definition)
+    finally
+        ccall(:jl_debug_method_invalidation, Any, (Cint,), 0)
+    end
+    length(unique(filter(rk_owned, log)))
+end
+
+shapes = Any[
+    "control" => quote
+        struct GuardControl end
+        guard_predicate(::GuardControl) = false
+    end,
+    "SparseArrays _any" => quote
+        struct GuardSparse <: AbstractMatrix{Float64} end
+        Base._any(f, ::GuardSparse, ::Colon) = false
+    end,
+    "SparseArrays _all" => :(Base._all(f, ::GuardSparse, ::Colon) = true),
+    "DataStructures zip" => quote
+        struct GuardIntSet end
+        Base.zip(s0::GuardIntSet, s::GuardIntSet...; kwargs...) = s0
+    end,
+    "DataStructures iterate" => quote
+        struct GuardDict{K,V} <: AbstractDict{K,V} end
+        Base.iterate(v::Union{Base.KeySet{<:Any,<:GuardDict},Base.ValueIterator{<:GuardDict}},
+                     state = 0) = nothing
+    end,
+    "CategoricalArrays similar(A, T, dims)" => quote
+        struct GuardLevel{T} end
+        Base.similar(A::Vector, ::Type{GuardLevel{T}},
+                     dims::NTuple{N,Int} = size(A)) where {T,N} =
+            Array{GuardLevel{T},N}(undef, dims)
+    end,
+    "CategoricalArrays similar(::Type, dims)" =>
+        :(Base.similar(::Type{A}, dims::Dims) where {U,A<:Array{GuardLevel{U}}} =
+            Array{GuardLevel{U}}(undef, dims)),
+    "FillArrays broadcasted" => quote
+        struct GuardFill{T,N} <: AbstractArray{T,N} end
+        Base.Broadcast.broadcasted(::Base.Broadcast.DefaultArrayStyle{N}, op,
+                                   r::GuardFill{T,N}) where {T,N} = r
+    end,
+    "BayesianRegressionModels nameof" => quote
+        struct GuardComponent <: Function end
+        Base.nameof(::GuardComponent) = :guard_component
+    end,
+    "BayesianRegressionModels parentmodule" =>
+        :(Base.parentmodule(::GuardComponent) = Main),
+]
+for (name, definition) in shapes
+    println("SHAPE\t", name, "\t", invalidated(definition))
+end
+"""
+
+@testset "other packages' methods invalidate no gradient preparation code" begin
+    julia = Base.julia_cmd()
+    command = `$julia --startup-file=no --project=$(Base.active_project()) -e $_INVALIDATION_PROBE`
+    output = read(pipeline(command; stderr = stderr), String)
+    counts = Dict{String,Int}()
+    for line in split(output, '\n')
+        startswith(line, "SHAPE\t") || continue
+        _, name, n = split(line, '\t')
+        counts[name] = parse(Int, n)
+    end
+    @test length(counts) == 10
+    # The count sees RK's own invalidated method instances at all.
+    @test get(counts, "control", 0) > 0
+    for (name, n) in counts
+        name == "control" && continue
+        @test (name, n) == (name, 0)
+    end
+end

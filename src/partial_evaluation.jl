@@ -120,7 +120,7 @@ function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple)
             known[canon_id(p.graph, v.id)] = x
         end
     end
-    Tuple(known[canon_id(p.graph, v.id)] for v in b.constants)
+    _tuple(known[canon_id(p.graph, v.id)] for v in b.constants)
 end
 @inline (c::_BoundConstant)() = c.value
 Base.show(io::IO, c::_BoundConstant) = print(io, "bound_constant(",
@@ -361,7 +361,7 @@ _partial_plate_live_domain(::Type{<:Number}, bound_axes) = true
 function _partial_plate_live_domain(::Type{<:AbstractArray{<:Any,N}},
                                     bound_axes) where {N}
     N isa Int && N <= length(bound_axes) &&
-        all(d -> length(bound_axes[d]) > 1, 1:N)
+        _all_of(d -> length(bound_axes[d]) > 1, 1:N)
 end
 
 # ---------------------------------------------------------------------------
@@ -471,7 +471,7 @@ Base.@nospecializeinfer function _partial_emit_split!(recipes::Vector{Recipe}, r
     end
     holds = copy(dataonly)
     for (i, node) in enumerate(nodes)          # post-order: kids come first
-        holds[i] |= any(k -> holds[k], node.kids)
+        holds[i] |= _any_of(k -> holds[k], node.kids)
     end
     # An authored destructuring has several outputs. Its parts have one value
     # each, and its root keeps every output: the statement still binds its names
@@ -554,7 +554,7 @@ function _partial_split_recipes(inner::Plan, bound::Set{ValueId}, excluded::Set{
             push!(recipes, r)
             continue
         end
-        nodedata = Bool[all(p -> reads[p], node.own) for node in parts.split.nodes]
+        nodedata = Bool[_all_of(p -> reads[p], node.own) for node in parts.split.nodes]
         if !any(nodedata)
             push!(recipes, r)
             continue
@@ -819,7 +819,7 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
     # The outer cell's bound branch belongs to the lane partition. Inside
     # an unpartitioned arm graph it can use the same protected speculation.
     CI = typeof(native).parameters[1]
-    !bound_guards && all(i -> reads[i], CI) && return nothing
+    !bound_guards && _all_of(i -> reads[i], CI) && return nothing
     leaves = _partial_branch_leaves!(Any[], native, r.source, (), count)
     leaves === nothing && return nothing
     names = _recipe_source_names(r)
@@ -840,9 +840,9 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
             parts === nothing && continue
         end
         split = parts.split
-        arm_reads(own) = all(p -> reads[leaf.positions[p]], own)
+        arm_reads(own) = _all_of(p -> reads[leaf.positions[p]], own)
         # The arm reads bound data only: no live value to split it from.
-        arm_reads(split.root.direct) && all(k -> arm_reads(split.nodes[k].own), split.root.kids) &&
+        arm_reads(split.root.direct) && _all_of(k -> arm_reads(split.nodes[k].own), split.root.kids) &&
             continue
         dataonly = Bool[arm_reads(node.own) for node in split.nodes]
         parent = zeros(Int, length(split.nodes))
@@ -855,7 +855,7 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         isempty(chosen) && continue
         holds = Bool[i in chosen for i in eachindex(split.nodes)]
         for (i, node) in enumerate(split.nodes)          # post-order
-            holds[i] |= any(k -> holds[k], node.kids)
+            holds[i] |= _any_of(k -> holds[k], node.kids)
         end
         slots = Int[]
         slot = Dict{Int,Int}()
@@ -929,12 +929,12 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     getfield(leaf, :spec) === nothing && return
     arm = _plate_arm_plan(getfield(leaf, :spec))
     length(arm.want) == 1 || return
-    any(q -> q.effectful || length(q.outputs) != 1 ||
+    _any_of(q -> q.effectful || length(q.outputs) != 1 ||
              q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp} ||
              _embedded_kernel(q.op) !== nothing, arm.recipes) && return
     original_names = _recipe_source_names(r)
     positions = Dict(name => i for (i, name) in enumerate(original_names))
-    all(v -> _symbol_haskey(positions, v.name), arm.have) || return
+    _all_of(v -> _symbol_haskey(positions, v.name), arm.have) || return
     g = arm.graph
     # Typed sets: an empty filtered generator over an arm the caller holds
     # untyped would otherwise build a `Set{Union{}}`, which the typed
@@ -943,13 +943,13 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
     isempty(bound) && return
     # As for expression arms, split mixed computations only. Returning a
     # cached array as the whole arm would publish shared bind-time storage.
-    all(v -> canon_id(g, v.id) in bound, arm.have) && return
+    _all_of(v -> canon_id(g, v.id) in bound, arm.have) && return
     prefix_key = (:arm_recipe, r.id, getfield(leaf, :path))
     node_key = (:arm_node, r.id, getfield(leaf, :path))
     excluded = Set{Int}(q.id for q in arm.recipes if _untyped((prefix_key..., q.id)) in refused)
     # A nested refusal key is the inner arm's own key, not a recipe id.
-    nested_refused = Set{Any}(key[4] for key in refused
-                              if length(key) == 4 && key[1:3] == node_key)
+    nested_refused = _runtime_call(Set{Any}, (key[4] for key in refused
+                              if length(key) == 4 && key[1:3] == node_key))::Set{Any}
     readable = Dict{Int,Any}()
     arm = _partial_split_recipes(arm, bound, excluded, readable)
     # Split-created ids are deterministic too and may have been refused.
@@ -978,7 +978,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
         push!(names, _kernel_split_placeholder(slot))
         key = haskey(speculative, q.id) ? (node_key..., speculative[q.id]) :
                                          (prefix_key..., q.id)
-        push!(nodes, (; inputs = [available[canon_id(arm.graph, v.id)] for v in q.inputs],
+        push!(nodes, (; inputs = _runtime_collect(available[canon_id(arm.graph, v.id)] for v in q.inputs),
                         native = q.op, source = q.source, key))
         available[canon_id(arm.graph, only(q.outputs).id)] = slot
     end
@@ -997,7 +997,7 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
                           Value[mapped(v) for v in arm.want], recipes)
     native = _partial_arm_function(cut)
     indices = Tuple(vcat([positions[v.name::Symbol] for v in arm.have],
-                         [available[canon_id(ag, v.id)] for v in frontier]))
+                         _runtime_collect(available[canon_id(ag, v.id)] for v in frontier)))
     plans[getfield(leaf, :path)] = (; native, positions = indices, spec = cut)
     mapping[getfield(leaf, :source)] = Expr(:call, QuoteNode(native), (names[i] for i in indices)...)
     nothing
@@ -1024,7 +1024,7 @@ function _partial_arm_function(p::Plan)
     bind(ex) = ex === _CONSTANTS_ARG ? QuoteNode(constants) :
         ex === _CALLABLES_ARG ? QuoteNode(callables) :
         ex isa Expr && !(ex.head in (:quote, :inert)) ?
-            Expr(ex.head, map(bind, ex.args)...) : ex
+            Expr(ex.head, _runtime_map(bind, ex.args)...) : ex
     ast.args[2] = bind(_partial_expand_rebuilt_branches(ast.args[2], callables))
     compile(ast)
 end
@@ -1274,8 +1274,8 @@ function _partial_nested_shared_recipe(g, r, dataonly, outer_types, refused)
     inner = _partial_shape_recipes(inner, bound, excluded, readable,
         _partial_shape_types(inner, r, op, types, outer_types, g))
     union!(excluded, (q.id for q in inner.recipes if _untyped((prefix_key..., q.id)) in refused))
-    nested_refused = Set(key[3] for key in refused
-        if length(key) == 3 && key[1:2] == node_key)
+    nested_refused = _runtime_call(Set, (key[3] for key in refused
+        if length(key) == 3 && key[1:2] == node_key))::Set
     inner, nested_speculative = _partial_nested_shared_recipes(inner, bound,
         types, excluded, readable, nested_refused)
     inner, speculative = _partial_speculate_recipes(inner, bound, excluded, readable,
@@ -1510,7 +1510,7 @@ end
 
 _partial_nested_finite(value) = true
 _partial_nested_finite(value::Number) = isfinite(value)
-_partial_nested_finite(value::AbstractArray) = all(_partial_nested_finite, value)
+_partial_nested_finite(value::AbstractArray) = _all_of(_partial_nested_finite, value)
 
 # A plate's cell kernel, and the length of its callables table from its
 # type. Each read of a field of an unspecialized plate operation boxes a copy
@@ -1581,7 +1581,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # A shared value without a placeholder keeps the original plate.
     bound_axes = _partial_bound_axes(bound_arguments)
     empty_domain = any(isempty, bound_axes)
-    fixed_domain = all(enumerate(recipe.inputs)) do (index, input)
+    fixed_domain = _all_of(enumerate(recipe.inputs)) do (index, input)
         index in atomic_inputs || haskey(known, canon_id(g, input.id)) ||
             _partial_plate_live_domain(valtype(input), bound_axes)
     end
@@ -1591,7 +1591,7 @@ Base.@nospecializeinfer function _partial_plate_recipe(
     # over the bound scalars alone is one value every cell shares. As for any
     # domain the bound axes do not fix, an exception computing it keeps the
     # original plate, which an empty live domain would leave unevaluated.
-    isempty(bound_axes) && all(eachindex(recipe.inputs)) do index
+    isempty(bound_axes) && _all_of(eachindex(recipe.inputs)) do index
         index in atomic_inputs || haskey(known, canon_id(g, recipe.inputs[index].id))
     end && return nothing
 
@@ -1924,11 +1924,11 @@ function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
     reads = Bool[haskey(bound, canon_id(inner.graph, v.id)) for v in r.inputs]
     leaves = _partial_branch_leaves!(Any[], getfield(r.op, :f), r.source, (), length(reads))
     leaves === nothing && return true
-    any(leaf -> leaf.native isa _KernelSplit && leaf.native.literals !== nothing, leaves) && return true
+    _any_of(leaf -> leaf.native isa _KernelSplit && leaf.native.literals !== nothing, leaves) && return true
     # The speculative split below handles mixed arms only. An entirely
     # bound arm (even a direct return of its input) also needs the existing
     # preparation path, which can cache its plate and downstream reduction.
-    any(leaf -> !isempty(leaf.positions) && all(i -> reads[i], leaf.positions), leaves) &&
+    _any_of(leaf -> !isempty(leaf.positions) && _all_of(i -> reads[i], leaf.positions), leaves) &&
         return true
     split = _partial_speculate_recipe(r, reads, Set{Any}(); bound_guards = true)
     split === nothing && return false
@@ -1936,8 +1936,8 @@ function _partition_branch_has_bound_work(r::Recipe, inner::Plan, bound)
     # node that reads a bound input settles the question immediately.
     literals = falses(length(reads))
     for node in split.nodes
-        any(i -> get(reads, i, false), node.inputs) && return true
-        literal = all(i -> literals[i], node.inputs)
+        _any_of(i -> get(reads, i, false), node.inputs) && return true
+        literal = _all_of(i -> literals[i], node.inputs)
         literal && _partition_literal_work(node.native, node.source) && return true
         push!(literals, literal)
     end
@@ -1985,7 +1985,7 @@ function _partition_literal_inputs(inner, r, ports, bound)
     # Prove native reads and a total, effect-free Bool before moving the
     # predicate ahead of any live inputs or earlier statements in a cell.
     all(x -> x isa Union{Vector,Number}, args) || return nothing
-    types = map(x -> _plate_guard_argument_type(typeof(x)), args)
+    types = _runtime_map(x -> _plate_guard_argument_type(typeof(x)), args)
     all(_plate_guard_primitive, types) || return nothing
     op = r.op
     cond = op.f.condition
@@ -2077,10 +2077,10 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         r.op isa _KernelSourceOp && getfield(r.op, :f) isa _KernelBranch || continue
         CI = (typeof(getfield(r.op, :f))::DataType).parameters[1]
         ports = [canon_id(inner.graph, r.inputs[i].id) for i in CI]
-        if all(cid -> haskey(bound, cid), ports)
+        if _all_of(cid -> haskey(bound, cid), ports)
             push!(targets, (r, ports))
         elseif !all_arms && n > 0 && candidate === nothing &&
-                any(cid -> get(bound, cid, nothing) isa AbstractArray, ports)
+                _any_of(cid -> get(bound, cid, nothing) isa AbstractArray, ports)
             candidate = (r, ports)
         end
     end
@@ -2099,7 +2099,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     #
     # With `branch_arms = :taken`, a domain of no lanes keeps a branch its lanes
     # would decide. Eligible shared conditions stay above the loop in either mode.
-    lane_condition = literal || any(cid -> bound[cid] isa AbstractArray, cond_ports)
+    lane_condition = literal || _any_of(cid -> bound[cid] isa AbstractArray, cond_ports)
     # A shared predicate needs no lane partition when its bound-only work
     # is already outside the arms. Keep that predicate as runtime data: the
     # shared-branch lowering chooses one loop before visiting any cells.
@@ -2127,7 +2127,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         # Splitting mixed lanes could change which live arm throws first.
         # A uniform branch keeps the original lane order and needs no gather.
         side = first(pred)
-        all(==(side), pred) || return nothing
+        _all_of(==(side), pred) || return nothing
         [(side ? :then : :else, Base.OneTo(n))]
     elseif n == 0 && lane_condition
         [(:then, Int[]), (:else, Int[])]
@@ -2179,10 +2179,10 @@ Base.@nospecializeinfer function _partition_plate_recipe(
     else
         pid = canon_id(g, pointwise.id)
         consumers = [r for r in pending
-                     if any(inp -> canon_id(g, inp.id) == pid, r.inputs)]
+                     if _any_of(inp -> canon_id(g, inp.id) == pid, r.inputs)]
         sole = _partition_sum_consumer(consumers)
         sole, sole !== nothing && length(consumers) == 1 &&
-            !any(w -> canon_id(g, w.id) == pid, want)
+            !_any_of(w -> canon_id(g, w.id) == pid, want)
     end
     # A single-arm partition embeds no gathered data, lane indices or length.
     # A multi-arm partition embeds them only as bound constants (each arm's
@@ -2408,7 +2408,7 @@ Base.@nospecializeinfer function _partition_arm_plates(
                 _kernel_branch_parts(branch_recipe.source) : nothing
             arm_source = branch_parts === nothing ? branch_recipe.source :
                 branch_parts[side === :then ? 2 : 3]
-            replaced = Recipe(branch_recipe.id, Tuple(arm_inputs),
+            replaced = Recipe(branch_recipe.id, _tuple(arm_inputs),
                 branch_recipe.outputs, arm_op, branch_recipe.cost, nothing,
                 branch_recipe.effectful, arm_source)
             arm_recipes = Recipe[r === branch_recipe ? replaced : r
@@ -2418,13 +2418,13 @@ Base.@nospecializeinfer function _partition_arm_plates(
                 _lower_with_ops(arm_plan; inline_embedded = false)...)
             _prepared_kernel(prepared.f, prepared.constants, prepared.callables,
                 prepared.inputs, prepared.outputs, prepared.plan, prepared.ast,
-                Tuple(readable[r.id] for r in arm_recipes))
+                _tuple(readable[r.id] for r in arm_recipes))
         else
             prepared = _prepare(spliced.plan,
                 _lower_with_ops(spliced.plan; inline_embedded = false)...)
             _prepared_kernel(prepared.f, prepared.constants, prepared.callables,
                 prepared.inputs, prepared.outputs, prepared.plan, prepared.ast,
-                Tuple(get(readable, r.id, source) for (r, source) in
+                _tuple(get(readable, r.id, source) for (r, source) in
                       zip(prepared.plan.recipes, prepared.lowered_recipes)))
         end
         _authored_plate_op(kernel, atomic_inputs, op.axis_checks)
@@ -2516,7 +2516,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
             if prepared !== nothing
                 changed = true
                 push!(signature, prepared.key)
-                for (value, data) in zip(prepared.cache_values, prepared.cache_data)
+                for (value, data) in _zip(prepared.cache_values, prepared.cache_data)
                     push!(recipes, Recipe(fresh(), (), (value,), _BoundConstant(data),
                                           0.0, nothing, false))
                     known[canon_id(copied, value.id)] = data
@@ -2566,7 +2566,7 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
                                    cache_data = nested.cache_data)
                 end
             end
-            for (value, data) in zip(specialized.cache_values, specialized.cache_data)
+            for (value, data) in _zip(specialized.cache_values, specialized.cache_data)
                 push!(recipes, Recipe(fresh(), (), (value,), _BoundConstant(data),
                                       0.0, nothing, false))
                 known[canon_id(copied, value.id)] = data
@@ -3394,11 +3394,11 @@ function _read_bound_constants(@nospecialize(kernel::PreparedKernel),
     table = getfield(kernel, :constants)
     read = Int[]
     for (j, c) in enumerate(constants)
-        if any(x -> x === c, recipes)
+        if _any_of(x -> x === c, recipes)
             push!(read, j)
         else
             value = c.op.value
-            any(x -> x === value, table) && return nothing
+            _any_of(x -> x === value, table) && return nothing
         end
     end
     read
@@ -3567,7 +3567,7 @@ end
 function _nonalloc_rebind(t::_NonallocTemplate, p::Plan, constants::Vector{Recipe})
     values = Any[c.op.value for c in constants[t.read]]
     table = Tuple(_rebound_table(t.constants, values))
-    _nonallocating_kernel(t.signature, t.f, table, t.callables, deepcopy(t.caches),
+    _nonallocating_kernel(t.signature, t.f, table, t.callables, _runtime_call(deepcopy, t.caches)::Tuple,
                           t.cache_apply, t.inputs, t.outputs, p, t.ast)
 end
 

@@ -152,7 +152,7 @@ function _vector_helper_twin(f, arguments)
     for (helper, twin, position, admits) in _VECTOR_HELPER_TWINS
         f === helper || continue
         length(arguments) == position + 1 || return nothing
-        all(_rw_one, @view arguments[1:position-1]) || return nothing
+        _all_of(_rw_one, @view arguments[1:position-1]) || return nothing
         return admits(_vector_log_callee(arguments[position])) ? twin : nothing
     end
     nothing

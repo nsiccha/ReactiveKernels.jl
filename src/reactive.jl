@@ -181,7 +181,7 @@ function _needed_have(g::Graph, p::Plan, have_set::Set{ValueId})
         cid = canon_id(g, w.id)
         (cid in have_set) && push!(needed, cid)
     end
-    [g.values[id] for id in sort!(collect(needed))]
+    _runtime_collect(g.values[id] for id in sort!(collect(needed)))
 end
 
 # The authoritative/reactive have leaves an output actually depends on, per the

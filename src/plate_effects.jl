@@ -10,7 +10,7 @@
 function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
                                   refine_nothrow::Bool = false,
                                   allow_type::Bool = false)
-    all(allow_type ? Base.isdispatchelem : isconcretetype, signature.parameters) || return nothing
+    _all_of(allow_type ? Base.isdispatchelem : isconcretetype, signature.parameters) || return nothing
     interp = Core.Compiler.NativeInterpreter(world)
     found = Core.Compiler.findall(signature, Core.Compiler.method_table(interp))
     (found === nothing || found === missing) && return nothing
@@ -45,7 +45,7 @@ function _plate_condition_effects(@nospecialize(signature::Type), world::UInt;
             ir = Core.Compiler.compact!(ir, true)
         end
         lattice = Core.Compiler.optimizer_lattice(interp)
-        nothrow = all(ir.stmts) do statement
+        nothrow = _all_of(ir.stmts) do statement
             last(Core.Compiler.stmt_effect_flags(
                 lattice, statement[:inst], statement[:type], ir))
         end
