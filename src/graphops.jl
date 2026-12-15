@@ -286,6 +286,41 @@ end
 _GraphBindingOwner() =
     _initialize_graph_binding_owner!(_GraphBindingOwner(WeakRef[], 0, 0))
 
+# Julia's `deepcopy` makes a `WeakRef` that the collector neither registers nor
+# clears (JuliaLang/julia#62597): once what it names is collected, the copy
+# points into freed memory. A per-worker copy that shared its binding (BRM's
+# `copy_laplace`) copied the binding's owner into an object only such a
+# reference reached, and a copy of the copy segfaulted (snag
+# `deep-copy-the-pr-be6c686e`). Make each copied reference with the
+# constructor, which registers it, naming the copy of its target.
+_deepcopy_weakref(ref::WeakRef, stackdict::IdDict) =
+    WeakRef(Base.deepcopy_internal(ref.value, stackdict))
+
+# The copied graph holds its copied binding values, as the original holds its
+# own: a binding copied with it may refer to them only weakly. The table keeps
+# the original's identity, so its first lookup retakes it as after
+# serialization.
+function Base.deepcopy_internal(x::_GraphBindingCaches, stackdict::IdDict)
+    haskey(stackdict, x) && return stackdict[x]::_GraphBindingCaches
+    y = _GraphBindingCaches(empty(x.entries), x.cleanup_at, x.identity)
+    stackdict[x] = y
+    for (id, bucket) in x.entries
+        y.entries[id] = Tuple{WeakRef,Base.RefValue{Any}}[
+            (_deepcopy_weakref(ref, stackdict),
+             Base.deepcopy_internal(value, stackdict)::Base.RefValue{Any})
+            for (ref, value) in bucket]
+    end
+    y
+end
+
+# A copied owner is a new owner, with its own identity and finalizer. The
+# entries it would copy are values of the original's tables, which the copy
+# does not use.
+function Base.deepcopy_internal(x::_GraphBindingOwner, stackdict::IdDict)
+    haskey(stackdict, x) && return stackdict[x]::_GraphBindingOwner
+    stackdict[x] = _GraphBindingOwner()
+end
+
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
 # so they live exactly as long as it does, and a mutation (a new version)
