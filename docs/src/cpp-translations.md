@@ -58,7 +58,14 @@ one-based insertion point by binary search. For an exact lookup, test
 `k <= length(levels) && isequal(levels[k], value)` at that position.
 This also handles an empty vector and values above the last level.
 
-Static Enzyme reverse through `sort` or `unique` needs libEnzyme
+For unsorted numeric vectors, follow `d = Dict{eltype(x),Int}()` immediately
+with `for (i, v) in enumerate(x); get!(d, v, i); end`. The compiler sorts
+indices of a snapshot once. Each `get(d, key, default)` takes logarithmic
+time and returns the first one-based position matching `isequal` or the
+`Int64` default. The dictionary must stay local and supports only these
+reads after construction.
+
+Static Enzyme reverse through sorting (including `unique` and this lookup) needs libEnzyme
 `97e92095` or later. Earlier builds crash once the underlying sort
 recurses, even if only a scalar used after constant labels is active
 (Enzyme snag `differentiate-or-db797494`).

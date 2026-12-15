@@ -29,6 +29,50 @@ register_source_provider!() do f, types
 end
 @kernel encoded(x::Vector{Int64}, queries::Vector{Int64}) = codes = encode(x, queries)
 
+@traceable function first_positions(keys, queries, missing)
+    positions = Dict{eltype(keys),Int}()
+    for (j, key) in enumerate(keys)
+        get!(positions, key, j)
+    end
+    result = zeros(Int, length(queries))
+    for (i, value) in enumerate(queries)
+        result[i] = get(positions, value, missing)
+    end
+    return result
+end
+@kernel lookup(keys, queries, missing::Int64) = codes = first_positions(keys, queries, missing)
+
+@kernel snapshot(x::Vector{Int64}, at::Int64) = retained = begin
+    keys = copy(x)
+    d = Dict{Int,Int}()
+    for (i, v) in enumerate(keys)
+        get!(d, v, i)
+    end
+    keys[1] = 0
+    at < 0 ? 0 : get(d, x[1], x[at])
+end
+
+@kernel shifted(x::Vector{Int64}) = code = begin
+    d = Dict{Int,Int}()
+    for (i, v) in enumerate(x)
+        get!(d, v, i + 1)
+    end
+    get(d, x[1], 0)
+end
+
+# Gather an active parameter once per observation. Duplicate labels must
+# contribute to the same entry in the ordinary reverse pass.
+@kernel gather_loss(labels::Vector{Int64}, q::Vector{Float64}) = begin
+    lp = begin
+        codes = first_positions(unique(labels), labels, 0)
+        total = 0.0
+        for i in eachindex(codes)
+            total += q[codes[i]] * i
+        end
+        total
+    end
+end
+
 # Ordinary reverse through sorting active values, and through looking up
 # constant labels beside an active scalar and vector.
 @kernel level_loss(x::Vector{Float64}) = begin
@@ -93,6 +137,24 @@ function check_codes(fn, x, queries, portable)
     @test out == encode(x, queries)
 end
 
+function check_positions(fn, keys::Vector{K}, queries::Vector{Q}, portable) where {K,Q}
+    before = copy(keys), copy(queries)
+    for missing in (-17, 0, 3)
+        out = zeros(Int64, length(queries))
+        if portable
+            n = Ref(Int64(-1))
+            @test ccall(fn, Cint, (Ptr{K}, Int64, Ptr{Q}, Int64, Int64, Ptr{Int64}, Int64, Ref{Int64}),
+                        keys, length(keys), queries, length(queries), missing, out, length(out), n) == 0
+            @test n[] == length(out)
+        else
+            @test ccall(fn, Int64, (Ptr{K}, Int64, Ptr{Q}, Int64, Int64, Ptr{Int64}, Int64),
+                        keys, length(keys), queries, length(queries), missing, out, length(out)) == length(out)
+        end
+        @test out == first_positions(before..., missing)
+        @test isequal((keys, queries), before)
+    end
+end
+
 @testset "C++ numerical vector ordering" begin
     nan1, nan2 = reinterpret(Float64, 0x7ff8000000000001), reinterpret(Float64, 0xfff8000000000002)
     vectors = (Int64[9, -4, 9, 2, -4, 100, typemin(Int64), typemax(Int64)],
@@ -106,6 +168,10 @@ end
                 (Float64[-0.0, 0.0, 2^53, 2.0^63], Int64[0, 2^53 + 1, typemax(Int64)]),
                 (vectors[6], Float32[-0.0, 0.0, 4, NaN]), (last(vectors), Bool[false, true]))
     compiler = Sys.which("c++")
+    lookups = (([3, 1, 3], [3, 1, 3, 7]), (vectors[5], [nan2, -0.0, 0.0, Inf, -Inf, 3.0]),
+               (vectors[6], Float32[0, -0.0, NaN]), (last(vectors), Bool[false, true]),
+               (vectors[3], Int32[5, 0, -3]), (vectors[4], UInt32[5, 0, 1]),
+               searches[2], searches[3], searches[4], searches[6])
     for runtime in (:portable, :exceptions)
         portable = runtime === :portable
         sources = String[]
@@ -120,6 +186,13 @@ end
         push!(sources, cpp_source(encoded; want=:codes, name=:encode, runtime))
         @test occursin("rk_cpp::search_first(", last(sources))
         @test occursin("std::lower_bound", last(sources))
+        encode_index = length(sources)
+        for (i, (keys, queries)) in enumerate(lookups)
+            types = (; keys=typeof(keys), queries=typeof(queries), missing=Int64)
+            push!(sources, cpp_source(lookup; want=:codes, types, name=Symbol(:lookup, i), runtime))
+            @test count("rk_cpp::order_indices<false>", last(sources)) == 1
+            @test count("rk_cpp::first_position(", last(sources)) == 1
+        end
         # With libc++'s default comparator std::sort can reference an external
         # __sort, unavailable to the WebAssembly bindings at link time.
         sysroot = get(ENV, "RK_WASI_SYSROOT", "")
@@ -128,15 +201,17 @@ end
         if portable && !isempty(sysroot) && clang !== nothing && ld !== nothing
             mktempdir() do dir
                 src, obj = joinpath(dir, "encode.cpp"), joinpath(dir, "encode.o")
-                write(src, last(sources))
+                write(src, sources[encode_index], "\n", sources[encode_index + 1])
                 headers = joinpath(sysroot, "include", "wasm32-wasip1", "noeh", "c++", "v1")
                 lib = joinpath(sysroot, "lib", "wasm32-wasip1")
                 run(`$clang --target=wasm32-wasip1 --sysroot=$sysroot -nostdinc++ -isystem $headers
                      -fno-exceptions -std=c++17 -O2 -c $src -o $obj`)
-                run(`$ld --no-entry --export=encode -o $(joinpath(dir, "encode.wasm")) $obj
+                run(`$ld --no-entry --export=encode --export=lookup1 -o $(joinpath(dir, "encode.wasm")) $obj
                      $(joinpath(lib, "noeh", "libc++abi.a")) $(joinpath(lib, "libc.a"))`)
             end
         end
+        push!(sources, cpp_source(snapshot; want=:retained, name=:snapshot, runtime))
+        @test_throws CppEmissionError cpp_source(shifted; want=:code, runtime)
         if compiler === nothing
             @test_skip "compiled checks need a C++17 compiler"
             continue
@@ -171,6 +246,23 @@ end
                     check_codes(fn, x, Int64[], portable)
                     check_codes(fn, x, [9, -10, 4, 7, -5, 9, 3, 20002], portable)
                 end
+                for (i, (keys, queries)) in enumerate(lookups)
+                    lookup_fn = Libdl.dlsym(handle, Symbol(:lookup, i))
+                    check_positions(lookup_fn, keys, queries, portable)
+                    check_positions(lookup_fn, empty(keys), queries, portable)
+                    check_positions(lookup_fn, keys, empty(queries), portable)
+                end
+                check_positions(Libdl.dlsym(handle, :lookup1), collect(20001:-1:1), collect(0:20002), portable)
+                fn = Libdl.dlsym(handle, :snapshot)
+                x = [9, 3, 9]
+                @test position(fn, x, 2, portable) == 1
+                @test position(fn, x, -1, portable) == 0
+                @test x == [9, 3, 9]
+                if portable
+                    # The default is evaluated even on a hit.
+                    @test ccall(fn, Cint, (Ptr{Int64}, Int64, Int64, Ref{Int64}),
+                                x, length(x), 0, Ref(0)) != 0
+                end
             finally
                 Libdl.dlclose(handle)
             end
@@ -196,6 +288,12 @@ end
     end
     label_gradients = [Enzyme.gradient(Enzyme.Reverse, (l, y, q) -> label(l, y, q), Enzyme.Const(l), y, q)[2:3]
                        for (l, y, q) in labelled]
+    gathered = prepare(gather_loss)
+    groups = [Int64[], [3, 1, 3], [9, 9], collect(1003:-1:1), repeat([3, 5, 5, 8], 251)]
+    parameters = [collect(1.0:length(unique(g))) ./ 4 for g in groups]
+    gather_gradients = [Enzyme.gradient(Enzyme.Reverse, (g, q) -> gathered(g, q), Enzyme.Const(g), q)[2]
+                        for (g, q) in zip(groups, parameters)]
+    @test gather_gradients[2] == [4.0, 2.0]
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
@@ -203,7 +301,8 @@ end
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(level_loss; name=:level_ad, runtime=:portable, gradient=:x) * "\n" *
-                 cpp_source(label_loss; name=:label_ad, runtime=:portable, gradient=(:y, :q))
+                 cpp_source(label_loss; name=:label_ad, runtime=:portable, gradient=(:y, :q)) * "\n" *
+                 cpp_source(gather_loss; name=:gather_ad, runtime=:portable, gradient=:q)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "ordering" * ext)
                 for ext in (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
@@ -232,6 +331,17 @@ end
                     @test isequal(out[], label(l, y, q))
                     @test dy == dy_expected
                     @test dq[] == dq_expected
+                end
+                entry = Libdl.dlsym(handle, :gather_ad_gradient)
+                for (g, q, expected) in zip(groups, parameters, gather_gradients)
+                    before = copy(g), copy(q)
+                    out, dq = Ref(NaN), fill(7.0, length(q))
+                    @test ccall(entry, Cint, (Ptr{Int64}, Int64, Ptr{Float64}, Int64,
+                                              Ref{Float64}, Ptr{Float64}),
+                                g, length(g), q, length(q), out, dq) == 0
+                    @test out[] == gathered(before...)
+                    @test dq == expected
+                    @test (g, q) == before
                 end
             finally
                 Libdl.dlclose(handle)
