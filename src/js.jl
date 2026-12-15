@@ -300,6 +300,15 @@ function _rk_acos(x) { return Math.abs(x) > 1 ? _rk_domain("acos", x, "it must b
 function _rk_acosh(x) { return x < 1 ? _rk_domain("acosh", x, "it must be at least 1") : Math.acosh(x); }""", [:_rk_domain]),
     :_rk_atanh => ("""
 function _rk_atanh(x) { return Math.abs(x) > 1 ? _rk_domain("atanh", x, "it must be in [-1, 1]") : Math.atanh(x); }""", [:_rk_domain]),
+    # Julia's sin, cos and tan raise a DomainError for an infinite argument,
+    # where Math.sin, Math.cos and Math.tan return NaN. A NaN argument gives
+    # NaN in both.
+    :_rk_sin => ("""
+function _rk_sin(x) { return Math.abs(x) === Infinity ? _rk_domain("sin", x, "it must be finite") : Math.sin(x); }""", [:_rk_domain]),
+    :_rk_cos => ("""
+function _rk_cos(x) { return Math.abs(x) === Infinity ? _rk_domain("cos", x, "it must be finite") : Math.cos(x); }""", [:_rk_domain]),
+    :_rk_tan => ("""
+function _rk_tan(x) { return Math.abs(x) === Infinity ? _rk_domain("tan", x, "it must be finite") : Math.tan(x); }""", [:_rk_domain]),
     :_rk_tanpi => ("""
 function _rk_tanpi(x) {
   if (Number.isNaN(x) || x === 0) return x;
@@ -1942,14 +1951,16 @@ _js_fcall(ir, name, args, T; pure = true) =
     _js_rt(name * "(" * join((_js_runtime(ir.fn.mod, a).code for a in args), ", ") * ")", T; pure)
 
 const _JS_MATH = Dict{Any,String}(
-    exp => "Math.exp", expm1 => "Math.expm1", sin => "Math.sin", cos => "Math.cos",
-    tan => "Math.tan", sinh => "Math.sinh", cosh => "Math.cosh", tanh => "Math.tanh",
-    asinh => "Math.asinh", cbrt => "Math.cbrt", abs => "Math.abs", sign => "Math.sign",
-    floor => "Math.floor", ceil => "Math.ceil", trunc => "Math.trunc")
+    exp => "Math.exp", expm1 => "Math.expm1", sinh => "Math.sinh", cosh => "Math.cosh",
+    tanh => "Math.tanh", asinh => "Math.asinh", cbrt => "Math.cbrt", abs => "Math.abs",
+    sign => "Math.sign", floor => "Math.floor", ceil => "Math.ceil", trunc => "Math.trunc")
+# One-argument functions that need a runtime helper: Julia raises a DomainError
+# where the `Math` function returns a value, or (`round`) rounds differently.
 const _JS_CHECKED = Dict{Any,Symbol}(
     log => :_rk_log, log2 => :_rk_log2, log10 => :_rk_log10, log1p => :_rk_log1p,
     sqrt => :_rk_sqrt, asin => :_rk_asin, acos => :_rk_acos, acosh => :_rk_acosh,
-    atanh => :_rk_atanh, tanpi => :_rk_tanpi, round => :_rk_round)
+    atanh => :_rk_atanh, sin => :_rk_sin, cos => :_rk_cos, tan => :_rk_tan,
+    tanpi => :_rk_tanpi, round => :_rk_round)
 const _JS_COMPARE = Dict{Any,String}(Base.:< => "<", Base.:<= => "<=", Base.:> => ">",
                                      Base.:>= => ">=", Base.:(==) => "===", Base.:!= => "!==")
 

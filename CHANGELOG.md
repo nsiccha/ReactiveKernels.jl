@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.27
+
+- A `js_source` module raises Julia's `DomainError` for `sin`, `cos` and
+  `tan` of an infinite number, as the native kernel does. It translated them
+  to `Math.sin`, `Math.cos` and `Math.tan`, which return `NaN` there, so the
+  module returned `NaN` where native Julia throws. They now go through
+  runtime helpers (`_rk_sin`, `_rk_cos`, `_rk_tan`) like `log` and `sqrt`.
+  `NaN` still gives `NaN`, and finite arguments give the same values as
+  before. A module that uses them changes its bytes once.
+
 ## 0.2.26
 
 - `jax_source` emits no domain check that the data branch it runs under
