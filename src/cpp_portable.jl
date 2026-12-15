@@ -524,12 +524,13 @@ template<class T> RK_CPP_ALWAYS_INLINE auto loggamma(context& ctx, T x) {
 // What the workspace functions are, for static Enzyme, which then takes a
 // derivative's shadow of a block from the same workspace and gives it back
 // there, and defers or repeats the program's own frees as it does `free`'s:
-// `workspace_take` allocates its argument 1 bytes and `workspace_give(p, ws)`
-// frees `p` (as `free` does, the pointer first) with the call's argument 0.
-// Enzyme needs both: without the first it finds no derivative of the frees.
+// `workspace_take` allocates its argument 1 bytes, and `workspace_give` is its
+// deallocator, whose arguments are the block (-1) and the allocating call's
+// argument 0 ("-1,0"). Enzyme then treats each call of `workspace_give` as a
+// free, in Reverse, Forward and a callee's augmented forward pass, and reads
+// neither body (libEnzyme `f413cd6f` or later; before it, this registration
+// alone finds no derivative of the frees).
 #if defined(__clang__)
-static void* __enzyme_function_like_rk_cpp_workspace_give[2] __attribute__((used)) =
-    {(void*)&rk_cpp::workspace_give, (void*)"free"};
 static void* __enzyme_allocation_like_rk_cpp_workspace_take[4] __attribute__((used)) =
     {(void*)&rk_cpp::workspace_take, (void*)1, (void*)"-1,0", (void*)&rk_cpp::workspace_give};
 #endif

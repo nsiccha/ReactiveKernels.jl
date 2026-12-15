@@ -198,9 +198,9 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
     gradients = cpp_source(ws_arrays; want = :lp, name = :wsg, runtime = :portable, gradient = (:q, :s))
     @test occursin("int wsg_gradient_ws(rk_cpp_workspace* rk_workspace, const double* rk_q_data, int64_t rk_q_size, " *
         "double rk_s, double* rk_result_data, double* rk_q_gradient, double* rk_s_gradient);", cpp_header(gradients))
-    # The helper Enzyme differentiates takes the workspace, as its own shadow.
+    # The helper Enzyme differentiates takes the workspace as a constant.
     @test occursin("__enzyme_autodiff_rk_gradient((void*)rk_wsg_gradient_call, RK_CPP_ENZYME_POOL_ARGUMENTS(rk_workspace) " *
-        "enzyme_dup, rk_workspace, rk_workspace, ", gradients)
+        "enzyme_const, rk_workspace, ", gradients)
     # Under RK_CPP_ENZYME_POOL the workspace keeps Enzyme's pool from its
     # first gradient call on.
     @test occursin("#define RK_CPP_ENZYME_POOL_ARGUMENTS(ws) enzyme_pool, rk_cpp_enzyme_pool(ws),", gradients)
@@ -208,8 +208,11 @@ points(n) = n == 1 ? [0.75] : collect(range(-1.5, 2.0; length = n))
     # A source without a gradient entry names no pool function of Enzyme's.
     @test !occursin("__enzyme_pool", cpp_source(ws_arrays; want = :lp, name = :wsv, runtime = :portable))
     # Static Enzyme learns what the workspace functions are from the runtime.
-    @test occursin("__enzyme_allocation_like_rk_cpp_workspace_take[4]", gradients)
-    @test occursin("{(void*)&rk_cpp::workspace_give, (void*)\"free\"}", gradients)
+    # `workspace_give(block, ws)` is registered as its deallocator, whose calls
+    # Enzyme treats as frees (libEnzyme `f413cd6f` or later), so it needs no
+    # registration of its own as `free`.
+    @test occursin("{(void*)&rk_cpp::workspace_take, (void*)1, (void*)\"-1,0\", (void*)&rk_cpp::workspace_give}", gradients)
+    @test !occursin("__enzyme_function_like", gradients)
     # A record entry's gradient takes the workspace as well.
     record_gradient = cpp_source(ws_record; want = :lp, name = :wsrg, runtime = :portable, gradient = (:q, :s))
     @test occursin("int wsrg_gradient_ws(rk_cpp_workspace* rk_workspace, const wsrg_inputs* rk_inputs, " *
