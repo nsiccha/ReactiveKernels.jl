@@ -16,11 +16,15 @@
 # 1.13 than 1.12. Julia 1.10 allocates nothing in every row. Gradients are
 # correct in every row.
 #
-# ReactiveKernels' non-allocating reverse plate loop (`_ad_na_plate_loop!`)
-# selects its result buffer as reuse-or-`similar`, and a non-allocating cache
-# step applies `broadcast!` into its slot, so under `--check-bounds=yes` both
-# gradients allocate in proportion to element count on Julia 1.12 and later
-# (`test_nonallocating_ad.jl`).
+# ReactiveKernels' non-allocating gradients used to have both shapes: the
+# reverse plate loop selected its result as reuse-or-`similar`, and each cache
+# step stored its result back into its slot. Since the differentiated program
+# fills a slot's buffer in place and never stores it back
+# (`_ad_na_cache_driver`), they stay size-invariant on Julia 1.12 under
+# registered Enzyme too (`test_nonallocating_ad.jl`; 0 B at n = 8 to 4096 on
+# Julia 1.12.7, Enzyme 0.13.223, 2026-12-14). The rows below still allocate
+# with registered Enzyme 0.13.223. The Enzyme dogfood line (aa5d0ed7) gives
+# zero in the reuse-or-`similar` row (Enzyme snag `julia-1-12-rever-30566488`).
 # Recorded on a Linux fleet host, Enzyme 0.13.216 (Enzyme_jll 0.0.303), 2026-10-13, with
 # `--check-bounds=yes`, as warm Julia 1.12.7 gradient bytes at
 # n = (8, 64, 512, 4096):
@@ -30,7 +34,8 @@
 #   broadcast!, no write:  (0, 0, 0, 0)
 # On Julia 1.13.1 the writeback broadcast row is (80, 544, 12608, 98624);
 # the reuse-or-similar row remains (80, 544, 8384, 65728). All four rows are
-# zero on Julia 1.10.12.
+# zero on Julia 1.10.12. Enzyme 0.13.223 on Julia 1.12.7 (2026-12-14) gives
+# the same four rows as 0.13.216.
 using Enzyme
 
 cell(xi, b, yi) = -0.5 * (xi * b - yi)^2
