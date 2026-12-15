@@ -245,7 +245,12 @@ function _cpp_literal(ctx, x)
     return x
 end
 function _cpp_lookup(ctx, x::Symbol)
-    haskey(ctx.locals, x) && return ctx.locals[x]
+    if haskey(ctx.locals, x)
+        value = ctx.locals[x]
+        value isa _CppFirstPositions && _cpp_error(ctx,
+            "only get(table, key, default) reads of a first-position dictionary are translated")
+        return value
+    end
     haskey(ctx.unbound, x) && _cpp_error(ctx, "local `$x` ", ctx.unbound[x])
     # A name an enclosing conditional's arms assign first is local there too.
     (haskey(ctx.declarations, x) || haskey(ctx.pending, x)) && _cpp_error(ctx, "local `$x` is read before assignment")
@@ -1485,15 +1490,21 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
         Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
-    if isempty(statements)
+    i = 1
+    while i < length(statements)
+        if _cpp_first_positions!(ctx, statements[i], statements[i + 1])
+            i += 2
+            continue
+        end
+        value = _cpp_statement!(ctx, statements[i])
+        _cpp_is_bottom(value) && return value
+        i += 1
+    end
+    if i > length(statements)
         completed === nothing || completed(ctx)
         return _CppValue("", Nothing)
     end
-    for statement in statements[1:end-1]
-        value = _cpp_statement!(ctx, statement)
-        _cpp_is_bottom(value) && return value
-    end
-    last = statements[end]
+    last = statements[i]
     if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
         value = _cpp_expr(ctx, last)
         if functions && _cpp_is_function(value) && isempty(ctx.returns)
@@ -1594,6 +1605,8 @@ function _cpp_statement!(ctx, ex)
             nest = _nested_loop_iterations(ex)
             nest === ex || return _cpp_statement!(ctx, nest)
             iterator = ex.args[1]
+            pair = _cpp_enumeration(ctx, iterator)
+            pair === nothing || return _cpp_enumerate!(ctx, pair, ex.args[2])
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
             iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
@@ -1683,6 +1696,10 @@ function _cpp_expr(ctx, ex)
     ex isa Expr || return _cpp_literal(ctx, ex)
     if ex.head === :call
         f = _cpp_expr(ctx, ex.args[1])
+        if f === get && length(ex.args) == 4 && ex.args[2] isa Symbol
+            table = get(ctx.locals, ex.args[2], nothing)
+            table isa _CppFirstPositions && return _cpp_get_position(ctx, table, ex.args[3], ex.args[4])
+        end
         f isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
             return _cpp_kernel_object_call(ctx, f, ex.args[2:end])
         if f === Val && length(ex.args) == 2 && ex.args[2] isa Integer

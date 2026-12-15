@@ -251,15 +251,20 @@ function _cpp_order_less(ctx, A, B)
     "[]($(_cpp_type(A)) a, $(_cpp_type(B)) b) { return $less; }"
 end
 
-function _cpp_vector_order(ctx, f, args)
-    x = first(args)
-    _cpp_is_vector(x) && !(x.T <: AbstractRange) && eltype(x.T) in _CPP_SCALAR_TYPES ||
-        return nothing
-    T = eltype(x.T)
+function _cpp_order_runtime!(ctx)
     get!(ctx.helpers.cache, :vector_order_runtime) do
         push!(ctx.helpers.definitions, _cpp_vector_order_runtime())
         true
     end
+end
+
+_cpp_orderable(x) = _cpp_is_vector(x) && !(x.T <: AbstractRange) && eltype(x.T) in _CPP_SCALAR_TYPES
+
+function _cpp_vector_order(ctx, f, args)
+    x = first(args)
+    _cpp_orderable(x) || return nothing
+    T = eltype(x.T)
+    _cpp_order_runtime!(ctx)
     if f === searchsortedfirst
         key = _cpp_value(ctx, args[2])
         key.T in _CPP_SCALAR_TYPES || return nothing
@@ -280,6 +285,98 @@ function _cpp_vector_order(ctx, f, args)
     code = _cpp_wrap(ctx, child.lines, Vector{T})
     push!(ctx.ownership.fresh, code)
     _CppValue(code, Vector{T}, true)
+end
+
+# A pair of fresh loop locals. Only a call to Base.enumerate has this
+# meaning; names in the recorded source can shadow Base bindings.
+function _cpp_enumeration(ctx, iterator, shadow = nothing)
+    Meta.isexpr(iterator, :(=), 2) || return nothing
+    target, iter = iterator.args
+    Meta.isexpr(target, :tuple, 2) && all(x -> x isa Symbol, target.args) || return nothing
+    shadow === nothing || !_kernel_mentions_any(iter, Set([shadow])) || return nothing
+    Meta.isexpr(iter, :call, 2) && !(iter.args[1] isa Expr) &&
+        _cpp_expr(ctx, iter.args[1]) === enumerate || return nothing
+    (target.args[1], target.args[2], iter.args[2])
+end
+
+function _cpp_enumerate!(ctx, pair, body)
+    index, element, source = pair
+    x = _cpp_value(ctx, _cpp_expr(ctx, source))
+    _cpp_is_bottom(x) && return _cpp_bottom!(ctx, x)
+    _cpp_is_vector(x) && eltype(x.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "enumerate of ", x.T, " is not translated yet")
+    # Evaluate the vector once. The existing loop lowering owns the scope,
+    # exits and iteration storage. The hidden induction variable advances
+    # even on continue and is independent of assignments to either local.
+    name = _cpp_name!(ctx, :enumerated)
+    kind = _cpp_is_portable(ctx) ? "const auto" : "const auto&"
+    _cpp_line!(ctx, "$kind $name = $(x.code);")
+    sequence = _CppValue(name, x.T)
+    slot = Symbol(:position, gensym())
+    loop = Expr(:for, Expr(:(=), slot, Expr(:call, eachindex, sequence)),
+        Expr(:block, Expr(:local, Expr(:(=), index, slot)),
+             Expr(:local, Expr(:(=), element, Expr(:ref, sequence, slot))), body))
+    _cpp_statement!(ctx, loop)
+end
+
+# A local Dict filled by get!(d, key, position) in encounter order and
+# subsequently only read by get. A stable permutation of a snapshot gives
+# exactly its first positions, including when the original keys later change.
+# Keep both vectors local to the build, never copying them per query.
+struct _CppFirstPositions
+    keys::String
+    indices::String
+    keytype::DataType
+end
+
+function _cpp_first_positions!(ctx, assignment, loop)
+    Meta.isexpr(loop, :for, 2) && Meta.isexpr(assignment, :(=), 2) || return false
+    table, init = assignment.args
+    table isa Symbol && !haskey(ctx.locals, table) && !haskey(ctx.pending, table) &&
+        Meta.isexpr(init, :call, 1) && Meta.isexpr(init.args[1], :curly, 3) || return false
+    iterator, body = loop.args
+    if Meta.isexpr(body, :block)
+        statements = filter(x -> !(x isa LineNumberNode), body.args)
+        length(statements) == 1 || return false
+        body = only(statements)
+    end
+    Meta.isexpr(body, :call, 4) && body.args[2] === table || return false
+    pair = _cpp_enumeration(ctx, iterator, table)
+    pair === nothing && return false
+    index, key, source = pair
+    allunique((table, index, key)) && body.args[3] === key && body.args[4] === index ||
+        return false
+    insert = body.args[1]
+    !(insert isa Expr) && !(insert in (table, key, index)) && _cpp_expr(ctx, insert) === get! ||
+        return false
+    T = _cpp_expr(ctx, init.args[1])
+    T isa DataType && T <: Dict && Base.valtype(T) === Int64 && keytype(T) in _CPP_SCALAR_TYPES &&
+        T <: get(ctx.declarations, table, Any) ||
+        _cpp_error(ctx, "expected a numeric first-position Dict with Int64 values, got ", T)
+    x = _cpp_value(ctx, _cpp_expr(ctx, source))
+    _cpp_orderable(x) && eltype(x.T) === keytype(T) ||
+        _cpp_error(ctx, "first-position lookup expects vector elements of type ", keytype(T))
+    _cpp_order_runtime!(ctx)
+    keys, indices = _cpp_name!(ctx, :keys), _cpp_name!(ctx, :positions)
+    less = _cpp_order_less(ctx, keytype(T), keytype(T))
+    _cpp_line!(ctx, "const auto $keys = rk_cpp::copy($(x.code));")
+    _cpp_line!(ctx, "auto $indices = rk_cpp::filled<int64_t>(rk_cpp::length($keys), 0);")
+    _cpp_line!(ctx, "rk_cpp::order_indices<false>($keys, $indices, $less);")
+    ctx.locals[table] = _CppFirstPositions(keys, indices, keytype(T))
+    true
+end
+
+function _cpp_get_position(ctx, table, key, default)
+    # Both operands are eager in Julia, even on a hit.
+    k = _cpp_argument!(ctx, _cpp_expr(ctx, key), false)
+    _cpp_is_bottom(k) && return k
+    d = _cpp_argument!(ctx, _cpp_expr(ctx, default), false)
+    _cpp_is_bottom(d) && return d
+    k isa _CppValue && k.T in _CPP_SCALAR_TYPES && d isa _CppValue && d.T === Int64 ||
+        _cpp_error(ctx, "first-position get expects a numeric key and an Int64 default")
+    less = _cpp_order_less(ctx, table.keytype, k.T)
+    reverse = _cpp_order_less(ctx, k.T, table.keytype)
+    _CppValue("rk_cpp::first_position($(table.keys), $(table.indices), $(k.code), $(d.code), $less, $reverse)", Int64)
 end
 
 _cpp_vector_order_runtime() = raw"""
@@ -316,6 +413,17 @@ int64_t order_indices(const X& x, Indices& indices, Less less) {
     std::sort(first, last, [](int64_t i, int64_t j) { return i < j; });
   }
   return static_cast<int64_t>(last - first);
+}
+template<class X, class Indices, class Key, class Less, class Reverse>
+int64_t first_position(const X& x, const Indices& indices, Key key, int64_t fallback,
+                       Less less, Reverse reverse) {
+  auto first = indices.begin(), last = indices.end();
+  if (first == last) return fallback;
+  auto values = x.begin();
+  auto it = std::lower_bound(first, last, key, [=](int64_t i, Key k) { return less(values[i], k); });
+  // lower_bound ruled out x[i] < key. Equivalence under Julia's isless
+  // also needs !(key < x[i]), and the positional tie break picks the first.
+  return it == last || reverse(key, values[*it]) ? fallback : *it + 1;
 }
 template<class X, class Indices, class Out>
 void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {

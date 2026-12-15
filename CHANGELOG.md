@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.27
+
+- Both C++ runtimes translate paired `enumerate` loops over numeric vectors
+  and a local dictionary built with `get!(positions, key, i)` to record first
+  positions. Subsequent `get` calls preserve Julia's key equality and the
+  caller's integer default, including for empty inputs.
+
 ## 0.2.26
 
 - `jax_source` emits no domain check that the data branch it runs under
