@@ -25,9 +25,9 @@ _cpp_value(ctx, ::_CppRowVector) = _cpp_error(ctx,
 
 const _CPP_REAL_ELEMENTS = (Float64, Float32, Int64, Int32)
 
-_cpp_is_array(a) = a isa Union{_CppRowVector,_CppTransposedMatrix} || (a isa _CppValue && a.T <: AbstractArray)
-_cpp_is_vector(a) = a isa _CppValue && a.T <: AbstractVector
-_cpp_is_matrix(a) = a isa _CppValue && a.T <: AbstractMatrix
+_cpp_is_array(a) = a isa Union{_CppRowVector,_CppTransposedMatrix} || (a isa _CppValue && _stored_array(a.T))
+_cpp_is_vector(a) = a isa _CppValue && a.T <: AbstractVector && _stored_array(a.T)
+_cpp_is_matrix(a) = a isa _CppValue && a.T <: AbstractMatrix && _stored_array(a.T)
 _cpp_is_number(a) = a isa _CppValue && a.T <: Number
 _cpp_operand_type(a) = a isa _CppRowVector ? Transpose{eltype(a.vector.T),a.vector.T} :
     a isa _CppTransposedMatrix ? _cpp_transposed_type(a) :

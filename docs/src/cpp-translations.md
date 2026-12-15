@@ -46,6 +46,7 @@ solves are in [C++ linear algebra](cpp-linear-algebra.md), Fourier transforms an
 complex numbers in [Fourier transforms](cpp-fourier.md). Other arithmetic
 with an array operand raises `CppEmissionError`; write elementwise work with
 dotted operators. Matrix inputs need the portable runtime.
+For custom matrix operators, see [immutable structs](exported-structs.md).
 
 For a real numerical vector `x`, `unique(x)` keeps the first occurrence of
 each value in encounter order. `sort(x)` is stable. Both return fresh

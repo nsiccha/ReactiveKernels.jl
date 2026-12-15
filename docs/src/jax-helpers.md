@@ -59,6 +59,8 @@ A captured `NamedTuple` of data can be read whole (e.g. `metadata = (; weights =
 
 Field names from `keys(record)` or `record::NamedTuple{names}` stay structural through locals and helper calls (e.g. `getproperty(record, first(keys(record)))` in host preparation and JAX functions); numerical fields and array lengths remain runtime values.
 
+For structs you define, see [immutable structs](exported-structs.md).
+
 A helper writing an argument in place (`rv[k] = x`, or via a callee; host also `push!`, `sort!`) writes the caller's array whether read or not. Host preparation (RK 0.1.278) passes the caller's own local (copying inputs or constants, using a list when grown); slices or non-local expressions raise `JAXEmissionError`. Device functions (RK 0.1.303) also return written arrays for caller rebinding, including through loops and branches (0.1.304); un-rebindable writes raise `JAXEmissionError`.
 
 A package-generated method (such as a macro-generated method in the caller's module) cannot carry `@traceable`. Instead, keep its `TraceableSource` (argument names, body, globals module) and register a provider once via `register_source_provider!` in the ReactiveKernels extension's `__init__`. When no built-in or `@traceable` translation applies, the emitter calls the provider with `(f, Tuple{argtypes...})`, expecting `nothing` or the matching `TraceableSource`.

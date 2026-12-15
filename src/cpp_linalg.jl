@@ -33,10 +33,12 @@ _cpp_is_triangular(T) = T isa DataType && T <: Union{LowerTriangular,UpperTriang
 _cpp_is_wrapper(T) = T isa DataType &&
     T <: Union{LowerTriangular,UpperTriangular,Symmetric,Transpose,Adjoint}
 
-# The C++ fields of a factorization held as a tuple, or `nothing`.
+# The C++ fields of a factorization or an immutable struct (`_record_struct`),
+# both held as a tuple, or `nothing`.
 function _cpp_factor_types(T)
     _cpp_is_qr(T) && return (LinearAlgebra.QRCompactWYQ{T.parameters...}, Matrix{eltype(T)})
     _cpp_is_eigen(T) && return fieldtypes(T)
+    _record_struct(T) && return fieldtypes(T)
     nothing
 end
 

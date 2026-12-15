@@ -28,7 +28,7 @@ _cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
 # them. Nested array handles are read-only views of call storage; records
 # preserve this recursively. The runtime constructs elements in place.
 _cpp_element_needs_alias(T) = T <: AbstractUnitRange ? false :
-    T <: AbstractArray || _cpp_is_qr_q(T) ||
+    _stored_array(T) || _cpp_is_qr_q(T) ||
     (_cpp_is_record(T) && any(_cpp_element_needs_alias, _cpp_record_types(T)))
 function _cpp_array_element(ctx, T)
     _cpp_is_complex(T) && return _cpp_type(_cpp_complex_type!(ctx, T))

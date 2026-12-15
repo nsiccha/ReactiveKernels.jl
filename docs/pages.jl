@@ -17,6 +17,7 @@ const SITE_PAGES = [
         "C++ linear algebra" => "cpp-linear-algebra.md",
         "Fourier transforms" => "cpp-fourier.md",
         "Uniform Fourier sums" => "fourier-sums.md",
+        "Immutable structs in JAX and C++" => "exported-structs.md",
         "C++ gradient entries" => "cpp-gradient.md",
         "C++ data entries" => "cpp-data-split.md",
         "R and WebAssembly bindings" => "cpp-bindings.md",

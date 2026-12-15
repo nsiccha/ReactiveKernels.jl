@@ -23,7 +23,8 @@ _cpp_common_owned(T, values) = _cpp_is_record(T) ?
     all(values)
 # A value held as a `std::tuple`: a tuple or named tuple, its own fields; a
 # kernel object's value, its parameters (`_cpp_kernel_object_value`); or a
-# factorization, its factors (`_cpp_factor_types`, cpp_linalg.jl).
+# factorization or an immutable struct, its factors or fields
+# (`_cpp_factor_types`, cpp_linalg.jl).
 _cpp_is_record(T) = T <: Union{Tuple,NamedTuple} || T <: KernelObjectValue ||
     _cpp_factor_types(T) !== nothing
 _cpp_record_types(T) = T <: Union{Tuple,NamedTuple} ? fieldtypes(T) :
@@ -213,8 +214,8 @@ function _cpp_type(T)
     # exception; the portable runtime holds its literal (`rk_cpp::message`).
     T === String && return "std::string"
     T <: AbstractUnitRange && return "rk_cpp::range"
-    (T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
-    T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
+    (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
+    _stored_array(T) && T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
     _cpp_is_record(T) && return "std::tuple<" * join(
         (F === Nothing ? "std::nullptr_t" : _cpp_type(F) for F in _cpp_record_types(T)), ", ") * ">"
     throw(CppEmissionError("no C++ representation of `$T` yet"))
@@ -380,7 +381,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         # A parameter the body rebinds needs storage of its own: assigning a
         # reference would rebind the caller's local, which Julia leaves alone.
         rebound = _cpp_rebinds(body, name)
-        declaration = operand.T <: AbstractArray && !rebound ? "auto&& " : "auto "
+        declaration = _stored_array(operand.T) && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         child.locals[name] = _CppValue(binding, operand.T, operand.owned)
         _cpp_pass_storage!(child, operand.code, binding, _cpp_reads_last(reads, name, operand.T),
@@ -390,7 +391,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         # shares with the caller: writing the copy refuses, as for a copied input.
         rebound && !_cpp_is_portable(ctx) && _cpp_set_owned!(child, name, _cpp_borrowed(operand.T))
     end
-    borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && v.T <: AbstractArray)
+    borrowed_names = Set(v.code for v in values(child.locals) if v isa _CppValue && _stored_array(v.T))
     mark = length(ctx.ownership.changes)
     levels = length(_cpp_branch_locals(ctx))
     value = _cpp_body!(child, body; result = true, completed, functions = !lazy)
@@ -405,7 +406,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     if !_cpp_is_portable(ctx)
         alias = "returning an existing owned-array alias from a source helper is not translated yet"
         for v in escaping
-            v isa _CppValue && v.T <: AbstractArray && v.owned || continue
+            v isa _CppValue && _stored_array(v.T) && v.owned || continue
             v.code in borrowed_names && _cpp_error(ctx, alias)
             # A local of an enclosing conditional's arms may live in storage
             # declared outside this body; that is known once the source is.
@@ -650,7 +651,8 @@ end
 _cpp_parameter_representable(T) =
     T in _CPP_SCALAR_TYPES || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
-    (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T)))
+    (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T))) ||
+    (_record_struct(T) && all(F -> F === Nothing || _cpp_parameter_representable(F), _cpp_record_types(T)))
 # One number per distinct body, found by the body object first; bodies equal
 # in value and in the type of every literal (`_CppEqual`) share it.
 _cpp_body_id!(ctx, body) = get!(ctx.helpers.bodies, body) do
@@ -1029,7 +1031,7 @@ function _cpp_assign!(ctx, lhs, value)
         T = ctx.declarations[lhs]
         value.T <: T || (value = _cpp_call(ctx, T, Any[value]))
     end
-    if !_cpp_is_portable(ctx) && lhs isa Symbol && value.T <: AbstractArray && value.owned &&
+    if !_cpp_is_portable(ctx) && lhs isa Symbol && _stored_array(value.T) && value.owned &&
            any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
                        last(pair).code == value.code, ctx.locals)
         _cpp_error(ctx, "owned-array alias assignment `$lhs` is not translated yet")
@@ -1037,6 +1039,8 @@ function _cpp_assign!(ctx, lhs, value)
     lhs isa Symbol && return _cpp_bind!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        _record_struct(array.T) && _cpp_error(ctx, "writing an entry of a `", array.T, "`, an immutable ",
+                                             "record of its fields, is not translated")
         array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
         # A newly allocated element could escape through this store from an
         # inner loop or callee. Until those mutation roots are tracked, do
@@ -1074,7 +1078,7 @@ function _cpp_assign!(ctx, lhs, value)
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
-        _cpp_is_record(value.T) && length(lhs.args) <= length(_cpp_record_types(value.T)) ||
+        _cpp_is_record(value.T) && !_record_struct(value.T) && length(lhs.args) <= length(_cpp_record_types(value.T)) ||
             _cpp_error(ctx, "destructuring ", length(lhs.args), " values from a ", value.T, " is not translated")
         # Each target reads its field once: a record held alone hands each
         # field's storage to its target (`_cpp_bind!`).
@@ -1897,6 +1901,7 @@ function _cpp_expr(ctx, ex)
         head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
         array = _cpp_value(ctx, head)
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
+        _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         array.T <: AbstractVector && length(ex.args) > 2 &&
             return _cpp_matrix_ref(ctx, array, ex.args[2:end])
@@ -1944,7 +1949,7 @@ function _cpp_expr(ctx, ex)
                 continue
             end
             name = _cpp_name!(ctx, :tuple_element)
-            kind = value.T <: AbstractArray ? "auto&& " : "auto "
+            kind = _stored_array(value.T) ? "auto&& " : "auto "
             _cpp_line!(ctx, kind * name * " = " * value.code * ";")
             # The literal holds alone the storage of every element that held
             # its own alone: fresh, or a local read here for the last time.
@@ -1952,7 +1957,7 @@ function _cpp_expr(ctx, ex)
             _cpp_pass_storage!(ctx, value.code, name, false)
             push!(values, _CppValue(name, value.T, value.owned))
         end
-        !_cpp_is_portable(ctx) && any(x -> x isa _CppValue && x.T <: AbstractArray, values) &&
+        !_cpp_is_portable(ctx) && any(x -> x isa _CppValue && _stored_array(x.T), values) &&
             _cpp_error(ctx, "tuples containing arrays require reference-preserving storage, not translated yet")
         tuple = _cpp_tuple(values)
         alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
@@ -1977,7 +1982,7 @@ function _cpp_expr(ctx, ex)
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         _cpp_is_nothing(value) && (_cpp_assign!(ctx, ex.args[1], value); return value)
         name = _cpp_name!(ctx, :assigned_value)
-        kind = value.T <: AbstractArray ? "auto&& " : "auto "
+        kind = _stored_array(value.T) ? "auto&& " : "auto "
         _cpp_line!(ctx, kind * name * " = " * value.code * ";")
         original = _CppValue(name, value.T, value.owned)
         _cpp_assign!(ctx, ex.args[1], original)
@@ -2003,7 +2008,7 @@ function _cpp_expr(ctx, ex)
         return _cpp_comprehension(ctx, ex.args[2], T)
     elseif ex.head === :macrocall
         name = ex.args[1]
-        name in (Symbol("@inbounds"), Symbol("@simd")) && return _cpp_expr(ctx, ex.args[end])
+        name in (Symbol("@inbounds"), Symbol("@simd"), Symbol("@boundscheck")) && return _cpp_expr(ctx, ex.args[end])
     elseif _cpp_function_literal(ex) !== nothing
         return _cpp_closure(ctx, ex)
     elseif Meta.isexpr(ex, :do, 2)
@@ -2205,6 +2210,7 @@ end
 function _cpp_field(ctx, value::_CppValue, field::Symbol)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     value.T <: KernelObjectValue && return _cpp_kernel_object_field(ctx, value, field)
+    _record_struct(value.T) && return _cpp_record_property(ctx, value, field)
     i = value.T <: NamedTuple ? findfirst(==(field), fieldnames(value.T)) :
         _cpp_factor_types(value.T) !== nothing ? _cpp_factor_field(ctx, value.T, field) :
         _cpp_error(ctx, "field access on ", value.T)
@@ -2355,6 +2361,10 @@ end
 
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    if any(_cpp_record_operand, args)
+        record = _cpp_record_call(ctx, f, args)
+        record === nothing || return record
+    end
     f isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
         return _cpp_kernel_object_value(ctx, f, _kernel_object_parameter_names(f), args)
     f isa _CppKernelObjectEndpoint && return _cpp_call(ctx, f.spec, Any[f.parameters; args])
@@ -2377,10 +2387,11 @@ function _cpp_call(ctx, f, args)
         return length(args) == 1 ? total : _cpp_call(ctx, +, Any[total, args[2]])
     end
     f in (_native_broadcasted, Base.Broadcast.broadcasted) &&
-        return _CppBroadcast(first(args), args[2:end])
+        return _CppBroadcast(first(args), Any[_cpp_stored_entries(ctx, a) for a in args[2:end]])
     f in (_native_broadcast_materialize, Base.materialize) &&
         return _cpp_materialize(ctx, only(args))
-    f === broadcast && return _cpp_materialize(ctx, _CppBroadcast(first(args), args[2:end]))
+    f === broadcast && return _cpp_materialize(ctx,
+        _CppBroadcast(first(args), Any[_cpp_stored_entries(ctx, a) for a in args[2:end]]))
     f === Base.literal_pow && return _cpp_literal_pow(ctx, args...)
     f === throw && return _cpp_throw!(ctx, args)
     f === error && return _cpp_throw!(ctx, Any[_cpp_exception(ctx, ErrorException, args)])
@@ -2668,6 +2679,10 @@ function _cpp_call(ctx, f, args)
     external === nothing || return external
     result = _cpp_source_call(ctx, f, args, Pair{Symbol,Any}[])
     result === nothing || return result
+    if f isa Type
+        constructed = _cpp_construct(ctx, f, args)
+        constructed === nothing || return constructed
+    end
     _cpp_error(ctx, "call to `$f` with types ", _cpp_argtypes(args),
                " has no C++ translation or captured source yet")
 end
@@ -2708,9 +2723,9 @@ _cpp_computes_array(code) = startswith(code, "([&]()") ||
 function _cpp_argument!(ctx, value, takes, fields = nothing)
     value isa _CppValue && value.T !== Nothing && !_cpp_is_bottom(value) || return value
     name = _cpp_name!(ctx, :argument)
-    kind = value.T <: AbstractArray ? "auto&& " : "auto "
+    kind = _stored_array(value.T) ? "auto&& " : "auto "
     _cpp_line!(ctx, kind * name * " = " * value.code * ";")
-    !_cpp_is_portable(ctx) && value.T <: AbstractArray && value.owned === true &&
+    !_cpp_is_portable(ctx) && _stored_array(value.T) && value.owned === true &&
         _cpp_computes_array(value.code) && push!(ctx.ownership.temporaries, name)
     _cpp_pass_storage!(ctx, value.code, name, takes, takes ? _cpp_field_indices(value.T, fields) : ())
     fields === nothing && _cpp_end_field_expiry!(ctx, value)
@@ -3467,9 +3482,9 @@ function _cpp_plan_call(ctx, plan, args)
     outs = _cpp_plan_body!(child, plan, values)
     any(_cpp_is_bottom, outs) && return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     if !_cpp_is_portable(ctx)
-        length(outs) > 1 && any(v -> v.T <: AbstractArray, outs) && _cpp_error(ctx,
+        length(outs) > 1 && any(v -> _stored_array(v.T), outs) && _cpp_error(ctx,
             "multiple array outputs require reference-preserving storage, not translated by the exception runtime")
-        length(outs) == 1 && only(outs).T <: AbstractArray && only(outs).owned &&
+        length(outs) == 1 && _stored_array(only(outs).T) && only(outs).owned &&
             any(v -> v isa _CppValue && v.code == only(outs).code, args) && _cpp_error(ctx,
                 "returning an existing owned-array alias from a prepared helper is not translated yet")
     end
@@ -3819,6 +3834,7 @@ include("cpp_entry.jl")
 include("cpp_data_split.jl")
 include("cpp_bindings.jl")
 include("cpp_value_and_gradient.jl")
+include("cpp_records.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
 # A portable translation records its entry (`CppEntry`); `entry = true` returns

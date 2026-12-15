@@ -67,22 +67,25 @@ for (f, transform) in ((FT._czt_fft, AbstractFFTs.fft), (FT._czt_ifft, AbstractF
     end
 end
 
+# The exported plan keeps the type native Julia gives it, backend plans
+# included, so a struct field, a method or a recorded source declared for that
+# type matches; its two backend fields hold nothing in either target. It is an
+# immutable struct like any other otherwise (`RK._record_struct`).
+function _czt_plan_type(types)
+    F, I = types[6], types[7]
+    if F === Nothing && I === Nothing
+        plans = Core.Compiler.return_type(FT._czt_backend_plans, Tuple{types[2],Nothing})
+        isconcretetype(plans) && plans <: Tuple{Any,Any} && ((F, I) = fieldtypes(plans))
+    end
+    Core.Compiler.return_type(FT.CZTVectorPlan, Tuple{types[1:5]...,F,I})
+end
 RK._cpp_factor_types(::Type{P}) where {P<:FT.CZTVectorPlan} =
     (fieldtypes(P)[1:5]..., Nothing, Nothing)
-RK._cpp_abi_field_names(::Type{P}) where {P<:FT.CZTVectorPlan} = fieldnames(P)
-RK._cpp_factor_field(ctx, ::Type{P}, field::Symbol) where {P<:FT.CZTVectorPlan} =
-    findfirst(==(field), fieldnames(P))
 function RK._cpp_external_call(ctx, ::Type{FT.CZTVectorPlan}, args)
-    T = Core.Compiler.return_type(FT.CZTVectorPlan, Tuple{(a.T for a in args)...})
     value = RK._cpp_tuple(args)
-    RK._CppValue(value.code, T, value.owned)
+    RK._CppValue(value.code, _czt_plan_type(Any[a.T for a in args]), value.owned)
 end
-
-RK._jax_record_fields(::Type{P}) where {P<:FT.CZTVectorPlan} = fieldnames(P)
-RK._jax_is_tuple(::Type{P}) where {P<:FT.CZTVectorPlan} = isconcretetype(P)
-function RK._jax_call_positional(ctx::RK._JaxContext, ::Type{FT.CZTVectorPlan}, args::Vector{RK._PyVal})
-    T = Core.Compiler.return_type(FT.CZTVectorPlan, Tuple{(a.T for a in args)...})
-    RK._jax_record_value(args, T)
-end
+RK._jax_call_positional(ctx::RK._JaxContext, ::Type{FT.CZTVectorPlan}, args::Vector{RK._PyVal}) =
+    RK._jax_record_value(args, _czt_plan_type(Any[a.T for a in args]))
 
 end

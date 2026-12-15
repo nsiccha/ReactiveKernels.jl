@@ -134,7 +134,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     outs = _cpp_plan_body!(ctx, p, values)
     any(_cpp_is_bottom, outs) && _cpp_error(ctx, "the C ABI output has no returning numerical type")
     legacy_output = length(outs) == 1 && (_cpp_abi_scalar(only(outs).T) ||
-        (only(outs).T <: AbstractVector && _cpp_abi_scalar(eltype(only(outs).T))))
+        (_stored_array(only(outs).T) && only(outs).T <: AbstractVector && _cpp_abi_scalar(eltype(only(outs).T))))
     if all(_cpp_abi_legacy, input_types) && legacy_output
         # Preserve the established scalar/vector ABI, using the same body.
         child = _cpp_subcontext(ctx)
