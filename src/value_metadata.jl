@@ -147,7 +147,9 @@ Base.@nospecializeinfer function _type_constant_bool(@nospecialize(f), types)
     _all_of(isconcretetype, types) || return nothing
     inferred = Base.code_typed(f, Tuple{types...})
     length(inferred) == 1 || return nothing
-    code = filter(statement -> statement !== nothing, first(only(inferred)).code)
+    ci = first(only(inferred))
+    ci isa Core.CodeInfo || return nothing
+    code = filter(statement -> statement !== nothing, ci.code)
     length(code) == 1 || return nothing
     node = only(code)
     node isa Core.ReturnNode && isdefined(node, :val) || return nothing
