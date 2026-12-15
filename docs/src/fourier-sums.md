@@ -150,5 +150,12 @@ The caller also owns every output buffer. A failed capacity or overlap check
 publishes no partial result. [Aggregate C records](cpp-aggregate.md) describes
 buffer queries, capacities and the layout. The application cut contains no
 phase or step input; differentiating those variables requires a cut that
-includes preparation. The [static C++ reverse](cpp-gradient.md) of such
-a cut needs an LLVM 21 Enzyme plugin built from native `aab4671e` or later.
+includes preparation.
+
+For [static C++ reverse](cpp-gradient.md), use an LLVM 21 Enzyme plugin
+with the [return-buffer repair](https://github.com/nsiccha/Enzyme/commit/5d642acc01e58036dec1b52d443ae9683f95b1af)
+from native `dogfood` commit `5d642acc`. This matters when Clang keeps
+`plan_czt` in a separate function, for example when two exported gradients
+share the same plan builder. The repair lets Enzyme differentiate the
+initialization of the returned plan. It applies to the C++ plugin and
+leaves the Julia requirements above unchanged.

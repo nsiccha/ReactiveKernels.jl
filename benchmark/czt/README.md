@@ -114,15 +114,26 @@ Exponents `0` and `1` and all six primal values passed: 8 checks passed and
 
 ## Static C++ reverse
 
-The complete portable C++ reverse passes with native Enzyme
+For both gradient checks, build the LLVM 21 plugin from
+[native Enzyme `5d642acc`](https://github.com/nsiccha/Enzyme/commit/5d642acc01e58036dec1b52d443ae9683f95b1af)
+on `dogfood` or a revision containing its repair. The x86-64 Linux plugin
+tested with Clang and LLVM 21.1.8 had SHA-256
+`a7a91c1785270ea8b9c36ab2e62dff3cd75373fd51df4b0dab477a30c72d96ee`.
+With ReactiveKernels 0.2.26, FourierTools 0.5.2 and Julia 1.10.12, it
+passed all 768 single-transform checks and all 1,024 shared-builder
+checks. The standalone C++ test passed all 13 derivatives.
+
+### Single transform
+
+The single-transform check also passes with native Enzyme
 `aab4671e8fe8eb7fa4b25d3f7b1f7bfea904f796`, whose published LLVM 21.1.8
 plugin has SHA-256
 `84bc958afe0fa9ba3222b58e93805f303cfcf5d4d94fa0c3beb092d0bba0e8ba`.
 `check_cpp_ad.jl` ran unchanged with clang/opt 21.1.8 on 2026-12-11. All
 768 checks passed: status, value, real and imaginary coefficient gradients,
 phase and step derivatives. They cover 128 cases, including empty and
-singleton sizes and zero step. The run used no compiler flag, activity
-annotation or consumer adjoint.
+singleton sizes and zero step. The run used ordinary static reverse
+without activity annotations or a consumer adjoint.
 
 The earlier native build `9dcddc174710568d70fc65d9d7668ac60137795b` failed
 this check. Its LLVM 21 plugin, SHA-256
@@ -131,3 +142,59 @@ reported `Cannot deduce type of phi` for a `<2 x double>` value in
 `preprocess_czt_loss_ws`. The report `Enzyme/static-reverse-o-88b998b4`
 retains that source, LLVM input and diagnostic. The repair preserves common
 type facts where a phi or select joins vector values.
+
+### A plan returned by a helper
+
+When Clang leaves the plan builder as a separate function, the caller
+supplies storage for the returned tuple (`sret` in LLVM). On x86-64 Linux
+with libstdc++, Clang 21.1.8 zeroes the first 32 bytes of a successful
+result with one `memset`. Two empty plan handles and the complex pad value occupy
+those bytes. Error exits clear the whole 112-byte tuple.
+
+With the `aab4671e` plugin, static reverse stops at the 32-byte clear
+with `Cannot deduce type of memset`. Enzyme's type information for the
+record starts at byte 32. Computing the address of a later field before
+the clear made Enzyme treat the result as already written. The repair
+checks whether an earlier write could overlap the cleared bytes.
+
+`check_shared` compiles two portable gradient entries together. Both
+call the same plan builder. Clang 21.1.8 keeps the two calls at `-O2`
+without any inlining attributes. On the same LLVM inputs, `aab4671e`
+compiled the single transform and failed on the shared builder. Inlining
+can hide the failure. For example, opposite signs in the phase expressions
+produced different builders that Clang inlined on ReactiveKernels 0.2.23.
+
+Run both checks from the repository root with `PLUGIN` set to the path
+of the LLVM 21 Enzyme plugin. The instantiated `docs` environment uses
+the local ReactiveKernels checkout and FourierTools 0.5.2.
+
+```sh
+julia --startup-file=no --project=docs -O0 --compiled-modules=no -e '
+include("benchmark/czt/check_integration.jl")
+include("benchmark/czt/check_cpp_ad.jl")
+dir = mktempdir(; cleanup=false)
+println(dir)
+CZTCppDerivativeChecks.check(dir, ENV["PLUGIN"])
+CZTCppDerivativeChecks.check_shared(dir, ENV["PLUGIN"])
+'
+```
+
+The printed directory retains the generated C++, LLVM input and compiler
+log. For each of 128 cases per entry, the shared check verifies the return
+status and unchanged input, then compares the loss and coefficient gradient
+with a direct sine sum and its derivative.
+
+`sret_memset.cpp` isolates the failure without Julia, a transform or an
+error path. It keeps the helper separate, reads only the final field
+and checks the derivative of `x * x` against `2 * x`. Run it from the
+repository root with the same plugin.
+
+```sh
+out=$(mktemp -d)
+clang++-21 -std=c++17 -O2 -fPIC -fno-exceptions -S -emit-llvm \
+    benchmark/czt/sret_memset.cpp -o "$out/record.ll" &&
+opt-21 -load-pass-plugin="$PLUGIN" -passes=preserve-nvvm,enzyme,preserve-nvvm-end \
+    -S "$out/record.ll" -o "$out/reverse.ll" &&
+clang++-21 -O2 "$out/reverse.ll" -o "$out/check" &&
+"$out/check"
+```
