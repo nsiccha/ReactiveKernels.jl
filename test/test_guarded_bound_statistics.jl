@@ -28,6 +28,8 @@ function native_rows(X, y, beta, sigma)
         eachindex(y); init = 0.0)
 end
 nodes(ex::Expr) = 1 + sum(nodes, ex.args; init = 0)
+nodes(ex::RK._PlateProgram) = nodes(ex.ast)
+nodes(ex::RK._PlateCall) = nodes(RK._program_expression(ex.program))
 nodes(ex) = 1
 
 # A design matrix that counts its element reads.
@@ -173,49 +175,150 @@ end
     @test_throws MethodError k(big.([0.2, -0.1]), sigma)
 end
 
-# A design whose entries are not stored in an array keeps the authored product:
-# binding reads none of its entries and evaluation calls its own product, with
-# the statistics unusable (snag `bound-statistics-2b55a7be`).
-@testset "a design not stored in an array keeps its product" begin
+# Generic Julia multiplication can read entries. Opt in both supported
+# orientations explicitly, leaving CountingMatrix on the ordinary path.
+RK.bound_design_product!(out, X::Union{LowRankOperator,Adjoint{Float64,LowRankOperator}}, v) =
+    mul!(out, X, v)
+
+# Instrument the two stages separately. The production method of the
+# underlying operator is also exercised without these counters under AD.
+struct RecordedDesign <: AbstractMatrix{Float64}
+    design::LowRankOperator
+    probes::Base.RefValue{Int}
+    products::Base.RefValue{Int}
+end
+RecordedDesign(X) = RecordedDesign(X, Ref(0), Ref(0))
+Base.size(A::RecordedDesign) = size(A.design)
+Base.getindex(::RecordedDesign, ::Int, ::Int) = error("operator entry read")
+function Base.:*(A::RecordedDesign, v::AbstractVector)
+    A.products[] += 1
+    A.design * v
+end
+function RK.bound_design_product!(out, A::RecordedDesign, v)
+    A.probes[] += 1
+    mul!(out, A.design, v)
+end
+
+function reverse_rows(k, beta, sigma)
+    db = zero(beta)
+    result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
+        Enzyme.Duplicated(beta, db), Enzyme.Active(sigma))
+    (result[2], db, result[1][2])
+end
+
+@testset "a bound product supplies columns and the selected fallback only" begin
     n = 40
     x = collect(range(-1.0, 1.0; length = n))
     y = sin.(1:n)
     beta, sigma = [0.3, -0.2], 0.8
+    X = RecordedDesign(LowRankOperator(x, [0.5, 0.9], [0.1, -0.3]))
+    k = prepare(runtime_guarded_rows; bound = (; X, y))
+    literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
+    @test only(c for c in k.constants if c isa RK._LSStatistics).usable
+    @test (X.probes[], X.products[]) == (2, 0)
+    @test k(beta, sigma) ≈ native_rows(X.design, y, beta, sigma) rtol = 1e-12
+    @test X.products[] == 0
+    # Failed factor guard, rejected nonfinite total, or incompatible live input.
+    for (v, s) in ((beta, 0.0), (beta, 1e-160), ([1e200, -1e200], sigma),
+                   (Float32.(beta), sigma), ([1, 2], sigma), ([Inf, 1.0], sigma))
+        expected = literal(v, s)
+        X.products[] = 0
+        @test isequal(k(v, s), expected)
+        @test X.products[] == 1
+    end
+    for f in (literal, k)
+        X.products[] = 0
+        @test_throws MethodError f(beta, 1)
+        @test X.products[] == 1
+        X.products[] = 0
+        @test_throws DimensionMismatch f([1.0], sigma)
+        @test X.products[] == 1
+    end
+    @test X.probes[] == 2
+
     counting = CountingMatrix([ones(n) x], Ref(0))
+    ordinary = prepare(runtime_guarded_rows; bound = (X = counting, y = y))
+    @test !any(c -> c isa RK._LSStatistics && c.usable, ordinary.constants)
+    @test counting.reads[] == 0
+    @test ordinary(beta, sigma) ≈ native_rows(counting.data, y, beta, sigma) rtol = 1e-12
+    @test counting.reads[] > 0
+end
+
+@testset "design products under ordinary reverse" begin
+    n = 40
+    x = collect(range(-1.0, 1.0; length = n))
+    y = sin.(1:n)
+    beta = [0.3, -0.2]
+    A = sparse([ones(n) x])
+    B = sparse(permutedims([ones(n) x]))
     lazy = (LowRankOperator(x, [0.5, 0.9], [0.1, -0.3]),
             LowRankOperator([0.2, -0.5], x, cos.(1:n))')
-    for X in (lazy..., counting, sparse([ones(n) x]))
+    deficient = sparse([x x])
+    for X in (lazy..., A, B', transpose(B), deficient, Matrix(A))
         k = prepare(runtime_guarded_rows; bound = (; X, y))
         literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
-        @test !any(c -> c isa RK._LSStatistics && c.usable, k.constants)
-        X === counting && @test counting.reads[] == 0
-        expected = native_rows(X, y, beta, sigma)
-        @test k(beta, sigma) ≈ expected rtol = 1e-12
-        @test k(beta, sigma) ≈ literal(beta, sigma) rtol = 1e-14
-        X === counting && @test counting.reads[] > 0
+        @test only(c for c in k.constants if c isa RK._LSStatistics).usable == (X !== deficient)
+        @test isempty(RK._level_code_findings(:all, k, (Vector{Float64}, Float64)))
+        @test k(beta, 0.8) ≈ native_rows(X, y, beta, 0.8) rtol = 1e-12
+        for (v, sigma) in ((beta, 0.8), (beta, 0.0), (beta, 1e-160), (beta, Inf),
+                           ([1e200, -1e200], 0.8), (Float32.(beta), 0.8))
+            actual = reverse_rows(k, v, sigma)
+            expected = reverse_rows(literal, v, sigma)
+            for (a, b) in zip(actual, expected)
+                @test isapprox(a, b; rtol = 1e-11, atol = 1e-12, nans = true)
+            end
+        end
     end
-    for X in lazy
-        k = prepare(runtime_guarded_rows; bound = (; X, y))
-        literal = prepare(runtime_guarded_rows; bound = (; X, y), bound_statistics = false)
-        expected, actual = zeros(2), zeros(2)
-        expected_sigma = Enzyme.autodiff(Enzyme.Reverse, literal, Enzyme.Active,
-            Enzyme.Duplicated(beta, expected), Enzyme.Active(sigma))[1][2]
-        actual_sigma = Enzyme.autodiff(Enzyme.Reverse, k, Enzyme.Active,
-            Enzyme.Duplicated(beta, actual), Enzyme.Active(sigma))[1][2]
-        @test actual ≈ expected rtol = 1e-12
-        @test actual_sigma ≈ expected_sigma rtol = 1e-12
+end
+
+@testset "probe budgets precede allocation and keep emission independent of sizes" begin
+    S = Val(RK._LS_DIRECT_PRODUCT)
+    sizes = Int[]
+    types = DataType[]
+    cache = PreparationCache()
+    for (n, k, eligible) in ((40, 2, true), (160, 4, true), (5, 2, false),
+                             (5000, 65, false), (130_000, 64, false), (0, 2, false))
+        # Only the two-column, 40-row case is both eligible and full rank.
+        intercept = zeros(k)
+        intercept[1] = 1.0
+        X = RecordedDesign(LowRankOperator(sin.(1:n), ones(k), intercept))
+        y = zeros(n)
+        usable = eligible && k == 2
+        @test RK._ls_bind(S, y, (X,)).usable == usable
+        @test X.probes[] == (eligible ? k : 0)
+        if n == 130_000
+            @test @allocated(RK._ls_bind(S, y, (X,))) < 8 * n
+            @test X.probes[] == 0
+        end
+        f = prepare!(cache, runtime_guarded_rows; bound = (; X, y))
+        push!(sizes, nodes(f.ast))
+        push!(types, typeof(f))
+        @test f(ones(k), 1.0) ≈ native_rows(X.design, y, ones(k), 1.0) rtol = 1e-12
+        @test X.products[] == (usable ? 0 : 1)
     end
-    # Binding decides such a design before copying the response or a column:
-    # nothing it allocates grows with the rows.
-    rows = 100_000
-    x = collect(range(-1.0, 1.0; length = rows))
-    y = sin.(1:rows)
-    S = ((), 0, ((1.0, 1, 1),), ())
-    for X in (LowRankOperator(x, [0.5, 0.9], [0.1, -0.3]),
-              LowRankOperator([0.2, -0.5], x, cos.(1:rows))')
-        @test !RK._ls_bind(Val(S), y, (X,)).usable
-        @test @allocated(RK._ls_bind(Val(S), y, (X,))) < 8 * rows
+    @test allequal(sizes)
+    @test allequal(types)
+end
+
+@testset "conditioning and accuracy of columns from products" begin
+    n = 256
+    z = repeat([1.0, -1.0], n ÷ 2)
+    beta = [2.0^30 + 0.125, -2.0^30 - 0.25]
+    for (δ, usable) in ((2.0^-8, true), (2.0^-10, false), (2.0^-30, false), (0.0, false))
+        A = [ones(n) ones(n) + δ * z]
+        y = A * beta + sin.(1:n)
+        fit = RK._ls_bind(Val(RK._LS_DIRECT_PRODUCT), y, (sparse(A),))
+        @test fit.usable == usable
+        if usable
+            exact = setprecision(256) do
+                sum(abs2, BigFloat.(y) - BigFloat.(A) * BigFloat.(beta))
+            end
+            @test RK._ls_rss_dense(fit, (beta,)) ≈ exact rtol = 1e-12
+        end
     end
+    A = [ones(n) z]
+    A[1, 2] = Inf
+    @test !RK._ls_bind(Val(RK._LS_DIRECT_PRODUCT), z, (sparse(A),)).usable
 end
 
 # Views, adjoints and transposes of an array are read as the array is.

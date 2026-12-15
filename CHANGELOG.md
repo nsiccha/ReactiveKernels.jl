@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.32
+
+- Bound Gaussian totals with mean `X * beta` can reuse least-squares
+  statistics for tall, narrow Float64 sparse matrices and lazy designs.
+  Custom operators opt in through `ReactiveKernels.bound_design_product!`.
+  Binding requests columns by multiplication within a workspace budget.
+  Calls that need individual rows still use the operator's own product.
+  Direct products, including dense ones, use the original computation at
+  zero scale so the ordinary reverse result agrees with statistics off.
+  See [Sparse matrices and lazy products](docs/src/bound-data.md#sparse-matrices-and-lazy-products).
+
 ## 0.2.31
 
 - `cpp_source` and `cpp_entry` translate `plate` over matrices. The result
