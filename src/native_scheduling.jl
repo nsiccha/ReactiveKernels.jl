@@ -363,7 +363,7 @@ function _scheduled_read(k::_ScheduledBatchedKernel{Reuse,S,B,BT,PS,N},
     length(args) == length(inputs(k)) || throw(MethodError(k, args))
     count = _replicated_validate_axes(args, Val(B), BT)
     if iszero(count)
-        empty_outputs = map(v -> _replicated_output(valtype(v), 0), outputs(k))
+        empty_outputs = map(v -> _replicated_empty_output(valtype(v)), outputs(k))
         return N == 1 ? only(empty_outputs) : empty_outputs
     end
     budget = _scheduled_worker_count(k.schedule)

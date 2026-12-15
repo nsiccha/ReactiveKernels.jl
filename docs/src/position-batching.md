@@ -61,6 +61,37 @@ staged = apply_amount(units, 0.5)
 
 The caller owns the stage values and refreshes them when the positions or schedule change. Keep the stacked positions as runtime inputs to the lifted graph; binding them to its scalar source would give the port the wrong layout.
 
+## Object outputs
+
+Native Julia readers keep a custom struct together as one value per position.
+For example, the following query returns a vector of readings beside a vector
+of numbers. A tuple or named tuple keeps its structure.
+
+```@example batching
+struct Reading{T}
+    value::T
+end
+
+@kernel measurements(x) = begin
+    entry = Reading(x)
+    twice = 2 * x
+    return entry, twice
+end
+
+readings = vectorize(prepare(measurements); batched=:x)
+entries, twice = readings([0.25, 0.75])
+@assert entries == [Reading(0.25), Reading(0.75)]
+@assert twice == [0.5, 1.5]
+(; entries, twice)
+```
+
+The first position determines the concrete element type. For an empty batch,
+declare the output type, for example `entry::Reading{Float64}`. Objects with
+mutable fields are deep-copied at each position so that their arrays survive
+input and scratch buffer reuse. The cost depends on all data reachable from
+the object, including the parent of a stored view. With `reuse=true` the outer
+vector is borrowed.
+
 ## Array-valued members
 
 An array whose elements are arrays keeps its outer axes and gains one trailing

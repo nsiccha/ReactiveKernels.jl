@@ -393,7 +393,7 @@ struct _BatchDestination{D}
     fallback::_BatchOutputSlot
 end
 
-function _batch_direct(dst::AbstractArray, value::Union{Number,AbstractArray}, count, chunk)
+function _batch_direct(dst::AbstractArray, value, count, chunk)
     dst isa StridedArray && dst isa _IntoDense &&
         (value isa Number || (value isa _IntoDense && eltype(value) <: Number)) || return false
     leading = value isa Number ? () : chunk ? Base.front(size(value)) : size(value)

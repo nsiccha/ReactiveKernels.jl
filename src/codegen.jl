@@ -9302,18 +9302,22 @@ end
         parentindices(value) == (ntuple(d -> Base.Slice(Base.OneTo(size(destination, d))), ndims(destination) - 1)..., index)
 end
 
-@inline function _replicated_output(::Type{T}, replica_count) where {T<:Number}
-    Vector{T}(undef, replica_count)
+# Only the declared output type is available for an empty batch.
+@inline function _replicated_empty_output(::Type{T}) where {T}
+    isconcretetype(T) || throw(ArgumentError(
+        "an empty position batch needs declared output types; cannot infer $T without a position"))
+    Vector{T}(undef, 0)
 end
-@inline function _replicated_output(
-        ::Type{A}, replica_count) where {T,N,A<:AbstractArray{T,N}}
-    Array{T,N + 1}(undef, ntuple(_ -> 0, N)..., replica_count)
+_replicated_empty_output(::Type{T}) where {T<:Number} = Vector{T}(undef, 0)
+@inline function _replicated_empty_output(::Type{A}) where {T,N,A<:AbstractArray{T,N}}
+    Array{T,N + 1}(undef, ntuple(_ -> 0, N + 1))
 end
-@inline function _replicated_output(
-        ::Type{A}, replica_count) where {A<:AbstractArray}
-    size = ntuple(_ -> 0, ndims(A))
-    similar(A, (size..., replica_count))
-end
+_replicated_empty_output(::Type{A}) where {A<:AbstractArray} =
+    similar(A, ntuple(_ -> 0, ndims(A) + 1))
+_replicated_empty_output(::Type{T}) where {T<:Tuple} =
+    map(_replicated_empty_output, fieldtypes(T))
+_replicated_empty_output(::Type{T}) where {T<:NamedTuple} =
+    NamedTuple{fieldnames(T)}(map(_replicated_empty_output, fieldtypes(T)))
 
 # A position's array-valued cells must outlive the scalar call's input and
 # scratch storage. Keep their representation, including views, while owning
@@ -9337,7 +9341,15 @@ function _replicated_snapshot(value::Array{T,N}) where {T,N}
     result
 end
 
+# A struct is one scalar result, even if its fields hold arrays. Take the
+# snapshot before the next position can refill an input lane or scratch slot.
 @inline function _replicated_store!(destination, replica_index, value)
+    destination isa Vector{typeof(value)} || throw(ArgumentError(
+        "position outputs must have the same element type at every position"))
+    destination[replica_index] = _replicated_snapshot(value)
+    destination
+end
+@inline function _replicated_store!(destination, replica_index, value::Union{Number,AbstractArray})
     size(selectdim(destination, ndims(destination), replica_index)) == size(value) ||
         throw(DimensionMismatch("position outputs must have the same shape at every position"))
     eltype(destination) === eltype(value) || throw(ArgumentError(
@@ -9370,7 +9382,7 @@ end
     foreach((out, item) -> _replicated_store!(out, index, item), destination, value)
     destination
 end
-@inline _replicated_output(value::Number, replica_count) =
+@inline _replicated_output(value, replica_count) =
     Vector{typeof(value)}(undef, replica_count)
 @inline function _replicated_output(value::AbstractArray, replica_count)
     (eltype(value) <: Number || eltype(value) <: AbstractArray ||
@@ -9382,14 +9394,6 @@ end
     map(item -> _replicated_output(item, count), value)
 @inline _replicated_output(value::Tuple, count) =
     map(item -> _replicated_output(item, count), value)
-_replicated_output(value, count) = throw(ArgumentError(
-    "position outputs must contain numbers, arrays, tuples or named tuples; got $(typeof(value))"))
-_replicated_output(::Type{T}, count) where {T} = throw(ArgumentError(
-    "an empty position batch needs declared output types; cannot infer $T without a position"))
-_replicated_output(::Type{T}, count) where {T<:Tuple} =
-    map(type -> _replicated_output(type, count), fieldtypes(T))
-_replicated_output(::Type{T}, count) where {T<:NamedTuple} =
-    NamedTuple{fieldnames(T)}(map(type -> _replicated_output(type, count), fieldtypes(T)))
 
 # A recipe-free batched HAVE already has the desired stacked layout when its
 # leaves are dense numeric arrays. Vectors of scalar records and custom arrays
@@ -9639,8 +9643,8 @@ function _lower_replicated_with_ops(p::Plan; batched, reuse = false)
     push!(body.args, :(replica_count = _replicated_validate_axes(
         $runtime_args, Val($(analysis.positions)),
         $(analysis.input_types))))
-    empty_outputs = Any[Expr(:call, GlobalRef(@__MODULE__, :_replicated_output),
-                            valtype(v), 0) for v in p.want]
+    empty_outputs = Any[Expr(:call, GlobalRef(@__MODULE__, :_replicated_empty_output),
+                            valtype(v)) for v in p.want]
     empty_result = length(empty_outputs) == 1 ? only(empty_outputs) :
                    Expr(:tuple, empty_outputs...)
     push!(body.args, :(if replica_count == 0
@@ -11739,12 +11743,6 @@ end
 _replica_batch_count(arg, ::Type{T}) where {T} = throw(ArgumentError(
     "position batches need arrays or tuple/named-tuple trees of arrays; got $(typeof(arg))"))
 
-_replica_output_type(::Type{Any}) = true
-_replica_output_type(::Type{T}) where {T<:Union{Number,AbstractArray}} = true
-_replica_output_type(::Type{T}) where {T<:Union{Tuple,NamedTuple}} =
-    !isconcretetype(T) || all(_replica_output_type, fieldtypes(T))
-_replica_output_type(::Type) = false
-
 # `graph` resolves a port named by an alias (`_have_alias_index`); `nothing`
 # where the target holds no plan.
 function _replica_batch_indices(boundary, batched, graph::Union{Graph,Nothing})
@@ -11786,9 +11784,6 @@ function _replica(target, batched)
         _replica_expected_rank(T)
     end
     output_types = Tuple{(valtype(value) for value in outputs(target))...}
-    all(_replica_output_type, output_types.parameters) ||
-        throw(ArgumentError(
-            "replica outputs must be numeric or tuple/named-tuple trees; got $(output_types.parameters)"))
     ReplicatedKernel{indices,input_types,output_types,typeof(target),
                      typeof(boundary),typeof(outputs(target))}(
         target, boundary, outputs(target))
@@ -11872,8 +11867,8 @@ replica_graph(@nospecialize(kernel::PreparedKernel); batched) = _replica_graph(k
 
 # Reuse only the final stacked buffers; the owning surface has no mutable
 # cache. Position intermediates use lane slots (`_lower_replicated_with_ops`).
-_replicated_reuse(cache, value, count) = _replicated_output(value, count)
-@inline function _replicated_reuse(cache::AbstractArray, value::Number, count)
+_replicated_reuse(cache, value::AbstractArray, count) = _replicated_output(value, count)
+@inline function _replicated_reuse(cache, value, count)
     cache isa Vector{typeof(value)} && length(cache) == count ?
         cache : _replicated_output(value, count)
 end
@@ -11893,8 +11888,8 @@ end
     K == L || return _replicated_output(value, count)
     map((out, item) -> _replicated_reuse(out, item, count), cache, value)
 end
-_replicated_destination_type(::Type) = Any
-_replicated_destination_type(::Type{T}) where {T<:Number} =
+_replicated_destination_type(::Type{<:AbstractArray}) = Any
+_replicated_destination_type(::Type{T}) where {T} =
     isconcretetype(T) ? Vector{T} : Any
 _replicated_destination_type(::Type{Array{T,N}}) where {T,N} = Array{T,N+1}
 _replicated_destination_type(::Type{<:SubArray{T,N,P}}) where {T,N,P<:Array} = Array{T,N+1}
@@ -11959,7 +11954,7 @@ end
 _replicated_alias(cache::AbstractArray, arg::NamedTuple) =
     _replicated_alias(cache, values(arg))
 _replicated_alias(cache::AbstractArray, arg::Tuple) = _replicated_alias_any(cache, arg)
-_replicated_alias(cache::AbstractArray, arg::Number) =
+_replicated_alias(cache::AbstractArray, arg) =
     !isbitstype(typeof(arg)) && _into_aliases(cache, arg)
 _replicated_alias(cache, arg) = false
 @generated function _replicated_alias_any(cache, items::Tuple)
@@ -12082,7 +12077,7 @@ end
 _replica_stack(values, ::Type{T}) where {T<:Number} = collect(values)
 _replica_stack(values, ::Type{T}) where {T<:AbstractArray} = stack(values)
 function _replica_stack(values, ::Type{T}) where {T}
-    isempty(values) && return _replicated_output(T, 0)
+    isempty(values) && return _replicated_empty_output(T)
     result = _replicated_output(first(values), length(values))
     for (index, value) in enumerate(values)
         _replicated_store!(result, index, value)
