@@ -49,6 +49,7 @@ end
     callback = jax_source(absolute; have = :xs, want = :total)
     @test occursin("jnp.sum", string(source))
     @test occursin("jnp.sum", string(callback))
+    @test !occursin("<function ", string(callback))
     if rk_jax_available()
         for (offset, xs) in CASES
             result = rk_jax_evaluate(source, :kernel, (offset, xs); grad = true)

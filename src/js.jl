@@ -2136,7 +2136,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
                       _js_code(mod, x, _JS_COND), T; prec = _JS_COND)
     elseif f === float && length(args) == 1 && (_js_isnumber(args[1]) || _js_isbool(args[1]))
         return _js_convert(ir, Float64, args[1])
-    elseif f in (identity, real) && length(args) == 1 && (_js_isnumber(args[1]) || _js_isbool(args[1]))
+    elseif f === identity && length(args) == 1
+        return only(args)
+    elseif f === real && length(args) == 1 && (_js_isnumber(args[1]) || _js_isbool(args[1]))
         return args[1]
     elseif f === isinteger && length(args) == 1 && _js_isnumber(args[1])
         _js_isint(args[1]) && return _js_static(true)

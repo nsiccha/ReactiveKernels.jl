@@ -1480,8 +1480,10 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     ctx.host === nothing || lhs isa Expr && lhs.head === :tuple ||
         return _host_assign!(ctx, lhs, v)
     if lhs isa Symbol
-        # A type or callable value exists only while translating.
-        _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
+        # A local such as `let f = abs` binds the function itself. Source
+        # can carry it in a singleton type instead of a lowered callable.
+        closed = _jax_closed_callable(v)
+        closed === nothing || (ctx.locals[lhs] = closed; return)
         _jax_rebinding!(ctx, lhs)
         name = _jax_fresh(ctx, lhs)
         _jax_emit!(ctx, name * " = " * v.code)
@@ -14140,9 +14142,8 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
     JAXSource(join(lines, "\n") * "\n", functions, prepared)
 end
 
-# A shared plate/scan input that carries no runtime Python representation
-# (a callable, closure, lambda, type, or aggregate): close over it in the
-# nested cell/step scope instead of passing its placeholder string as an arg.
+# A local or shared plate/scan input that carries no runtime Python
+# representation. Close over it instead of emitting its placeholder string.
 function _jax_closed_callable(v::_PyVal)
     _jax_translation_only(v) && return v
     if v.T isa Type && v.T <: Function && Base.issingletontype(v.T)
