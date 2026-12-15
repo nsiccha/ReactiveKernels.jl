@@ -24,6 +24,46 @@ using ReactiveKernels, Test, Libdl, Enzyme
     end
 end
 
+# Authored plates follow the same axes and visit cells in the same order as
+# dotted calls, including when a shared array has unrelated dimensions.
+@kernel plate_checked(A, B) = begin
+    result = plate(A, B) do a, b
+        log(a) + sqrt(b)
+    end
+end
+@kernel plate_shared(A, B) = begin
+    result = plate(A, Ref(B)) do a, table
+        a + table[1, 1]
+    end
+end
+@kernel plate_ordered(A, B, values) = begin
+    result = plate(A, B, Ref(values)) do i, b, v
+        v[i] + log(b)
+    end
+end
+@kernel plate_squared_sum(A, B) = begin
+    squares = plate(A, B) do a, b
+        (a + b)^2
+    end
+    result = sum(squares)
+end
+@kernel plate_loss(A, B, active::Bool) = result = active ? plate_squared_sum(A, B) : 7.0
+@kernel plate_squares(A) = begin
+    pieces = plate(A) do a
+        a * a
+    end
+    result = sum(pieces)
+end
+@kernel plate_ragged(lengths::Vector{Int64}, x::Float64) = begin
+    result = begin
+        total = 0.0
+        for n in lengths
+            total += plate_squares(fill(x, n, 2))
+        end
+        total
+    end
+end
+
 # C layouts from cpp_header: matrix results retain both runtime extents.
 struct MatrixInput{T}
     data::Ptr{T}
@@ -72,6 +112,8 @@ const CASES = (
     (:mask, matrix_mask, Matrix{Float64}, Matrix{Float64}),
     (:shared, matrix_shared, Matrix{Float64}, Matrix{Float64}),
     (:recorded, matrix_recorded, Matrix{Float64}, Matrix{Float64}),
+    (:plate, plate_checked, Matrix{Float64}, Matrix{Float64}),
+    (:plate_shared, plate_shared, Matrix{Float64}, Matrix{Float64}),
 )
 
 @testset "Matrix broadcast shapes and fused evaluation" begin
@@ -81,6 +123,9 @@ const CASES = (
     # Rank fixes the number of loops; data extents never replicate their bodies.
     @test count(r"for \(int64_t rk_broadcast_index", sources[8]) == 2
     @test count(r"auto rk_broadcast_output[^=]*= rk_cpp::filled_matrix", sources[8]) == 1
+    plate_source = sources[findfirst(c -> first(c) === :plate, CASES)]
+    @test count(r"for \(int64_t rk_plate_index", plate_source) == 2
+    @test count(r"auto rk_plate_output[^=]*= rk_cpp::filled_matrix", plate_source) == 1
     @test all(s -> !occursin("throw ", s), sources)
 
     compiler = Sys.which("c++")
@@ -104,7 +149,7 @@ const CASES = (
                     B = reshape(collect(2.0:(prod(sb) + 1)), sb)
                     for (name, spec) in ((:mm, matrix_sum), (:fused, matrix_fused),
                                          (:checked, matrix_checked), (:mask, matrix_mask),
-                                         (:recorded, matrix_recorded))
+                                         (:recorded, matrix_recorded), (:plate, plate_checked))
                         expected = prepare(spec; want=:result)(A, B)
                         out = zeros(eltype(expected), length(expected))
                         before_A, before_B = copy(A), copy(B)
@@ -146,15 +191,20 @@ const CASES = (
                 status, result = matrix_call(ptrs[:shared], A, B, out)
                 @test status == 0 && (result.rows, result.cols) == size(A)
                 @test reshape(out, size(A)) == A .+ sum(B)
+                status, result = matrix_call(ptrs[:plate_shared], A, B, out)
+                @test status == 0 && (result.rows, result.cols) == size(A)
+                @test reshape(out, size(A)) == A .+ B[1, 1]
                 # Julia checks axes before element calls, including empty axes.
                 for (sa, sb) in (((2, 3), (3, 2)), ((2, 3), (2, 4)),
                                  ((0, 3), (2, 3)), ((0, 3), (1, 4)))
                     A, B = fill(-1.0, sa), fill(-1.0, sb)
                     @test_throws DimensionMismatch A .+ B
                     out = fill(-99.0, 12)
-                    status, result = matrix_call(ptrs[:checked], A, B, out)
-                    @test status == 1
-                    @test all(==(-99.0), out) && (result.rows, result.cols) == (-7, -9)
+                    for name in (:checked, :plate)
+                        status, result = matrix_call(ptrs[name], A, B, out)
+                        @test status == 1
+                        @test all(==(-99.0), out) && (result.rows, result.cols) == (-7, -9)
+                    end
                 end
                 A, B = [1.0 -1.0; 2.0 3.0], ones(2, 2)
                 out = fill(-99.0, 4)
@@ -168,10 +218,13 @@ const CASES = (
     end
 end
 
-@testset "Matrix broadcast errors, ragged calls and ordinary reverse" begin
-    native = prepare(matrix_loss; want=:result)
+const FORMS = ((name="broadcast", loss=matrix_loss, ordered=matrix_ordered, ragged=matrix_ragged),
+               (name="plate", loss=plate_loss, ordered=plate_ordered, ragged=plate_ragged))
+
+@testset "Matrix $(form.name) errors, ragged calls and ordinary reverse" for form in FORMS
+    native = prepare(form.loss; want=:result)
     fixtures = [(reshape(collect(1.0:(m*n)), m, n), collect(1.0:k), active)
-                for (m, n, k) in ((0, 3, 1), (3, 0, 3), (3, 4, 3), (3, 4, 1), (1, 4, 3))
+                for (m, n, k) in ((0, 3, 1), (3, 0, 3), (3, 1, 3), (3, 4, 3), (3, 4, 1), (1, 4, 3))
                 for active in (false, true)]
     # The inactive arm must not even validate the unselected broadcast axes.
     push!(fixtures, (ones(2, 3), ones(4), false))
@@ -193,11 +246,11 @@ end
     if compiler === nothing
         @test_skip "a C++17 compiler is needed for compiled matrix broadcasts"
     else
-        source = cpp_source(matrix_loss; want=:result, name=:mb_loss, runtime=:portable,
+        source = cpp_source(form.loss; want=:result, name=:mb_loss, runtime=:portable,
                             types=(; A=Matrix{Float64}, B=Vector{Float64}, active=Bool))
-        source *= cpp_source(matrix_ordered; want=:result, name=:mb_ordered, runtime=:portable,
+        source *= cpp_source(form.ordered; want=:result, name=:mb_ordered, runtime=:portable,
                              types=(; A=Matrix{Int64}, B=Matrix{Float64}, values=Vector{Float64}))
-        source *= cpp_source(matrix_ragged; want=:result, name=:mb_ragged, runtime=:portable)
+        source *= cpp_source(form.ragged; want=:result, name=:mb_ragged, runtime=:portable)
         driver = raw"""
         extern "C" double mb_objective(double* A, int64_t m, int64_t n, double* B, int64_t k, bool active) {
           mb_loss_inputs in = {{A, m, n}, {B, k}, active};
@@ -227,7 +280,7 @@ end
                 # Element fusion and column order determine which error occurs first.
                 for (A, B) in (([1 1; 1 99], [1.0 -1.0; 1.0 1.0]),
                                ([1 99; 1 1], [1.0 1.0; -1.0 1.0]))
-                    @test_throws DomainError prepare(matrix_ordered; want=:result)(A, B, [1.0])
+                    @test_throws DomainError prepare(form.ordered; want=:result)(A, B, [1.0])
                     out = fill(-99.0, 4)
                     @test ccall(order, Cint, (Ptr{Int64}, Ptr{Float64}, Ptr{Float64}, Ptr{Float64}),
                                 A, B, [1.0], out) == 4
@@ -238,7 +291,7 @@ end
                     result = Ref(-99.0)
                     @test ccall(ragged, Cint, (Ptr{Int64}, Int64, Cdouble, Ref{Cdouble}),
                                 lengths, length(lengths), 2.0, result) == 0
-                    @test result[] == prepare(matrix_ragged; want=:result)(lengths, 2.0)
+                    @test result[] == prepare(form.ragged; want=:result)(lengths, 2.0)
                 end
             finally
                 Libdl.dlclose(handle)
@@ -282,8 +335,8 @@ end
     end
 end
 
-@testset "Matrix broadcast inside the exception runtime" begin
-    source = cpp_source(matrix_ragged; want=:result, name=:mb_ragged_exceptions,
+@testset "Matrix $(form.name) inside the exception runtime" for form in FORMS
+    source = cpp_source(form.ragged; want=:result, name=:mb_ragged_exceptions,
                         runtime=:exceptions)
     compiler = Sys.which("c++")
     if compiler === nothing
@@ -299,7 +352,7 @@ end
                 for lengths in (Int64[], [0, 1, 0, 7], [3, 0, 101])
                     @test ccall(ragged, Cdouble, (Ptr{Int64}, Int64, Cdouble),
                                 lengths, length(lengths), 2.0) ==
-                          prepare(matrix_ragged; want=:result)(lengths, 2.0)
+                          prepare(form.ragged; want=:result)(lengths, 2.0)
                 end
             finally
                 Libdl.dlclose(handle)

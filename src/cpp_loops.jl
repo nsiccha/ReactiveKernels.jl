@@ -61,13 +61,21 @@ _cpp_materialize(ctx, value::_CppValue) = value
 function _cpp_materialize(ctx, broadcast::_CppBroadcast)
     arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
+    _cpp_broadcast_loop(ctx, arrays, :broadcast) do cell, indices
+        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, indices))
+    end
+end
+
+# Dotted expressions and authored plates differ in the code for one cell,
+# but use the same axes, traversal order and lifetime for cell temporaries.
+function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix)
     child = _cpp_subcontext(ctx)
     rank = maximum((_cpp_broadcast_rank(a) for a in arrays); init=0)
-    lengths = [_cpp_name!(ctx, :broadcast_length) for _ in 1:rank]
-    indices = [_cpp_name!(ctx, :broadcast_index) for _ in 1:rank]
-    out = _cpp_name!(ctx, :broadcast_output)
+    lengths = [_cpp_name!(ctx, Symbol(prefix, :_length)) for _ in 1:rank]
+    indices = [_cpp_name!(ctx, Symbol(prefix, :_index)) for _ in 1:rank]
+    out = _cpp_name!(ctx, Symbol(prefix, :_output))
     cell = _cpp_subcontext(ctx)
-    value = _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, indices))
+    value = emit_cell(cell, indices)
     if isempty(arrays)
         _cpp_line!(cell, "return $(value.code);")
         return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
@@ -90,9 +98,11 @@ function _cpp_materialize(ctx, broadcast::_CppBroadcast)
     end
     mark = _cpp_loop_mark!(child, cell.lines, value.code)
     append!(child.lines, cell.lines)
-    held = _cpp_name!(ctx, :broadcast_value)
+    held = _cpp_name!(ctx, Symbol(prefix, :_value))
     _cpp_line!(child, "auto $held = $(value.code);")
     _cpp_store!(child, out, join(indices, ", "), held)
+    # Older outputs precede this iteration's mark. Keep only this cell's
+    # roots to avoid scanning all previous cells on every iteration.
     mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
     foreach(_ -> _cpp_line!(child, "}"), indices)
     _cpp_line!(child, "return $out;")
@@ -185,38 +195,17 @@ end
 
 function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
-    any(j -> !(j in A) && args[j] isa _CppValue && args[j].T <: AbstractMatrix, eachindex(args)) && _cpp_error(ctx,
-        "a matrix operand of a plate is not translated yet")
-    # A tuple is an axis of the plate, as in Julia's broadcast: its cells
-    # read its elements in order, and the output is a fresh vector.
+    # A tuple contributes a vector axis. Shared arguments (Ref) contribute
+    # no axes and the cell receives them whole.
     args = Any[!(j in A) && a isa _CppValue && a.T <: Tuple ? _cpp_plate_tuple(ctx, a) : a
                for (j, a) in enumerate(args)]
-    iterated = Int[j for j in eachindex(args) if !(j in A) && args[j] isa _CppValue && args[j].T <: AbstractVector]
-    isempty(iterated) && return _cpp_plan_call(ctx, op.kernel.plan, args)
-    child = _cpp_subcontext(ctx)
-    n, i, out = (_cpp_name!(ctx, s) for s in (:plate_length, :plate_index, :plate_output))
-    _cpp_line!(child, "int64_t $n = 1;")
-    for j in iterated
-        _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, rk_cpp::length($(args[j].code)));")
+    arrays = Any[a for (j, a) in enumerate(args) if !(j in A) && _cpp_is_array(a)]
+    isempty(arrays) && return _cpp_plan_call(ctx, op.kernel.plan, args)
+    _cpp_broadcast_loop(ctx, arrays, :plate) do cell, indices
+        cell_args = Any[j in A ? a : _cpp_broadcast_element(cell, a, indices)
+                        for (j, a) in enumerate(args)]
+        _cpp_plan_call(cell, op.kernel.plan, cell_args)
     end
-    cell_args = Any[j in iterated ? _CppValue(
-        "rk_cpp::at($(args[j].code), rk_cpp::length($(args[j].code)) == 1 ? 1 : $i)", eltype(args[j].T)) : args[j]
-        for j in eachindex(args)]
-    cell = _cpp_plan_call(child, op.kernel.plan, cell_args)
-    T = cell.T
-    type = _cpp_array_element(ctx, T)
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
-    _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
-    # Older outputs precede this iteration's mark. Keeping only this cell's
-    # roots avoids scanning all previous cells on every iteration.
-    mark = _cpp_loop_mark!(child, cell.code)
-    value = _cpp_name!(ctx, :plate_value)
-    _cpp_line!(child, "auto $value = $(cell.code);")
-    _cpp_store!(child, out, i, value)
-    mark === nothing || push!(child.lines, _cpp_loop_release(mark, [value]))
-    _cpp_line!(child, "}")
-    _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
 end
 
 function _cpp_generator_sum(ctx, generator, initial)
