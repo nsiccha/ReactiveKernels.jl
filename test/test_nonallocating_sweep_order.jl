@@ -30,6 +30,26 @@ include(joinpath(@__DIR__, "fixtures", "nonallocating_called_ops.jl"))
     ix = [2 1; 1 3; 4 1]
     k = prepare_nonallocating(gather; have = (:x, :ix, :w), want = :score)
     @test count(op -> op isa ReactiveKernels._SweepStep, called_ops(k)) == 1
+    @testset "recover the original steps from wide sweep tables" begin
+        # Julia 1.10 overflowed in inference of the tuple slices before
+        # starting the derivative. Widen the unused tail of this sweep so
+        # the same ordered program must still run over its original slots.
+        RK = ReactiveKernels
+        ops, caches = Any[k.callables...], Any[k.caches...]
+        for i in 1:2340
+            push!(ops, isodd(i) ? identity : nothing)
+            push!(caches, isodd(i) ? Ref(0.0) : nothing)
+        end
+        wide = RK._nonallocating_kernel(Nothing, k.f, k.constants, Tuple(ops),
+            Tuple(caches), k.cache_apply, k.inputs, k.outputs, k.plan, k.ast)
+        info = only(code_typed(RK._ad_na_ordered, Tuple{typeof(wide)}; optimize=false))
+        @test info.first isa Core.CodeInfo
+        ordered = RK._ad_na_ordered(wide)
+        n = k.f.steps
+        @test ordered.callables === k.callables[1:n]
+        @test ordered.caches === k.caches[1:n]
+        @test ordered(x, ix, ones(3, 3)) == k(x, ix, ones(3, 3))
+    end
     r = prepare_ad(k, backend, x, copy(ix), zeros(3, 3); active = :x,
                    type_stability = :error, type_stability_level = :all)
 
