@@ -122,11 +122,8 @@ projection; with several gathered terms beside shared values, so must every
 observed group's local columns. Bindings that do not fit use the per-row
 evaluation: a deficient dense design or remaining shared design, crossed
 grouping indices, insufficient observations, nonfinite data, and scales that
-fail the evaluation guard. So does a design matrix whose entries are not
-stored in an array, such as a sparse matrix or an operator that computes its
-own product: the plate keeps that product, and binding reads none of the
-design's entries. Views, adjoints and transposes of an array are read as the
-array is. Binding can also choose rows when evaluating them
+fail the evaluation guard. Views, adjoints and transposes of an array are
+read as the array is. Binding can also choose rows when evaluating them
 costs less than reading the factors. With unchanged input types, crossing this
 boundary keeps the same compiled program type, and rebindings that select the
 same program can reuse its compiled callable across observation counts. The
@@ -136,6 +133,52 @@ example at a scale of zero.
 Per-row and per-cell queries use the original plate. To keep that evaluation
 for all bindings, pass `bound_statistics = false` to preparation or set it
 under `[ReactiveKernels]` in the project's `LocalPreferences.toml`.
+
+### Sparse matrices and lazy products
+
+For `mu = X * beta` in the example above, a Float64 `SparseMatrixCSC`, its
+adjoint or its transpose can supply columns by multiplication. Binding
+applies the operator to each coordinate vector, factors the resulting
+temporary matrix by pivoted QR and discards it. A successful evaluation
+reads the small fit. A failed scale check or a nonfinite factored total
+calls the original product once. The same applies if `beta` has the wrong
+length or a type other than `Vector{Float64}`.
+
+To opt in a lazy `AbstractMatrix{Float64}`, define
+`ReactiveKernels.bound_design_product!` for your type. Here the two columns
+are an intercept and a predictor. Each orientation opts in separately.
+
+```@example binding
+struct Trend <: AbstractMatrix{Float64}
+    predictor::Vector{Float64}
+end
+Base.size(t::Trend) = (length(t.predictor), 2)
+function Base.:*(t::Trend, v::AbstractVector)
+    length(v) == 2 || throw(DimensionMismatch("expected two coefficients"))
+    v[1] .+ t.predictor .* v[2]
+end
+ReactiveKernels.bound_design_product!(out::Vector{Float64}, t::Trend,
+                                      v::Vector{Float64}) = copyto!(out, t * v)
+
+trend = prepare(regression_density; bound=(X=Trend(X[:, 2]), y=y))
+trend(beta, 0.3) ≈ per_row(beta, 0.3)
+```
+
+The method must fill `out` with the same pure linear product as `X * v`
+without indexing the design. The product must work on every coordinate
+vector and produce a one-based Float64 vector. If your operator provides
+`mul!(out, X, v)`, delegate to it to save a copy. RK reuses both buffers.
+Leave `v` unchanged and retain neither buffer. Without this method a lazy
+design keeps its original product and binding reads no entries.
+
+For `n` rows and `k` columns, binding costs `k` products and O(nk²) work.
+Repeated evaluations cost O(k²). The current heuristics require Float64
+responses, 1 to 64 columns, `n ≥ k(k+1)` and at most 128 MiB of estimated
+workspace for the columns, QR copy and work vectors. This estimate excludes
+operator workspace. The fit also requires a condition number below 1,000
+because applying a product and reconstructing its columns can round
+differently. For a cheap product or few evaluations, compare the cost of
+binding and evaluating together with `bound_statistics=false`.
 
 [Bound regression](bound-regression.md) applies this pattern to a design
 matrix and separates prediction from residual evaluation.

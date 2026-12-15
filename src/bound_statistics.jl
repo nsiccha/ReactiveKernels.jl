@@ -39,11 +39,11 @@
 # instead, merged where they are equal (`_ls_distinct_rows!`): a group whose
 # column is zero or constant, or that has a single row, is one row, weighted by
 # its row count, at the mean of its responses. The other blocks keep their
-# factors. A design matrix whose entries are not stored in an array (a sparse
-# matrix, or an operator that computes its product, such as a lazy basis) keeps
-# the authored product: binding copies a design entry by entry, so it reads
-# none of such a design's entries (`_ls_design_matrix`). This is an
-# optimization guard, not a restriction on accepted input data. An unusable binding stores `usable = false` and `rss₀ = NaN`, with a
+# factors. Only array-backed designs may be copied entry by entry. For a
+# single product, a sparse or explicitly supported lazy design can supply
+# temporary columns through its own products (`_ls_bind_product`). Other
+# designs keep the authored product. An unusable binding stores
+# `usable = false` and `rss₀ = NaN`, with a
 # zero factor, so an evaluation returns NaN with finite intermediate values: a
 # caller that falls back to its own loop on a non-finite result differentiates
 # a zero adjoint through finite values only. Whether to use them is decided by
@@ -171,7 +171,7 @@ function _ls_refined_solution(F, A, b, response, scales)
     return θh, θl
 end
 
-function _ls_independent_factor(R, rows)
+function _ls_independent_factor(R, rows, min_rcond = 0.0)
     # Even a finite design can have a column norm larger than floatmax().
     # LAPACK's singular-value calculation needs a finite triangular factor.
     all(isfinite, R) || return false
@@ -181,7 +181,7 @@ function _ls_independent_factor(R, rows)
     # The rank-deficient counterexample in statistics_alternatives.jl has exact
     # RSS zero but the unguarded statistic returns 15.6 and gradient [120,120].
     k = size(R, 2)
-    rank(R; rtol = max(rows, k) * eps(Float64)) == k
+    rank(R; rtol = max(min_rcond, max(rows, k) * eps(Float64))) == k
 end
 
 # One block: fill block `j` from the rows of `A` and `b`; return its rss₀ as a
@@ -194,14 +194,14 @@ end
 # evaluation reads no pivot.
 function _ls_block!(factor::Array{Float64,3}, perm::Matrix{Int}, hi::Matrix{Float64},
                     lo::Matrix{Float64}, j::Int, A::Matrix{Float64}, b::Vector{Float64}, scales;
-                    original_order::Bool = false)
+                    original_order::Bool = false, min_rcond = 0.0)
     n, k = size(A)
     design = scales === nothing ? A : A ./ scales
     response = scales === nothing ? b : b ./ scales
     all(isfinite, design) && all(isfinite, response) || return nothing
     F = qr(design, ColumnNorm())
     R = F.R
-    _ls_independent_factor(R, n) || return :deficient
+    _ls_independent_factor(R, n, min_rcond) || return :deficient
     if original_order
         unpivoted = zeros(k, k)
         @inbounds for c in 1:k, r in 1:c
@@ -248,8 +248,13 @@ function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Rea
     n, k = size(A)
     length(b) == n || throw(DimensionMismatch(
         "least-squares statistics: $(n) design rows, $(length(b)) responses"))
-    Af = Matrix{Float64}(A)
-    bf = Vector{Float64}(b)
+    _ls_dense_fit(Matrix{Float64}(A), Vector{Float64}(b), scales, 0.0)
+end
+
+# Accept an owned matrix so a design assembled from products does not need
+# another n × k copy before the QR.
+function _ls_dense_fit(Af::Matrix{Float64}, bf::Vector{Float64}, scales, min_rcond)
+    n, k = size(Af)
     usable = k >= 1 && n >= _LS_MINIMUM_ROWS_PER_PARAMETER * k &&
         _ls_finite(Af) && _ls_finite(bf)
     usable || return _ls_unusable(k, 1, Int[], n)
@@ -257,7 +262,7 @@ function _ls_statistics_dense(A::AbstractMatrix{<:Real}, b::AbstractVector{<:Rea
     perm = Matrix{Int}(undef, 1, k)
     hi = zeros(1, k)
     lo = zeros(1, k)
-    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales)
+    result = _ls_block!(factor, perm, hi, lo, 1, Af, bf, scales; min_rcond)
     result isa Tuple || return _ls_unusable(k, 1, Int[], n)
     sh, sl = result
     _LSStatistics(k, 1, factor, perm, hi, lo, Int[], sh + sl, n, true)
@@ -597,6 +602,9 @@ _ls_proportional(a, b) =
 
 # Row `i` of `X * v`, summed in column order as `_native_mul`'s own loop does.
 @inline function _ls_row_product(X::AbstractMatrix, v::AbstractVector, i)
+    # An isolated read must respect the same product as the plate. A whole
+    # fallback loop obtains its vector once in _ls_product_loop.
+    _native_mul_operand(X) || return (X * v)[i]
     total = zero(Base.promote_op(LinearAlgebra.matprod, eltype(X), eltype(v)))
     for j in axes(X, 2)
         total += X[i, j] * v[j]
@@ -719,8 +727,7 @@ _ls_location_eltype(data, live) =
 The data-only operation `(response, data...) -> _LSStatistics` of a location
 of structure `S`: the statistics of `response - offsets` against the design
 the terms read. A binding whose data do not have the shapes the rows need
-(one entry per row of the response, a real matrix stored in an array, an
-integer index) is
+(one entry per row of the response, a supported design, an integer index) is
 `usable = false`, and the plate keeps its own location (`_ls_class_residual`).
 """
 struct _LSStatisticsOp{S} end
@@ -770,12 +777,67 @@ end
 # A design the binding may copy entry by entry: its entries are stored in an
 # `Array`, directly or through a view, reshape, adjoint or transpose
 # (`_native_mul_operand`, the operands RK's own product loop reads the same
-# way). Any other matrix is decided here without reading an entry, so a sparse
-# or lazy design is neither densified nor read where its type does not support
-# reading (snag `bound-statistics-2b55a7be`).
+# way). Generic matrix multiplication may itself read entries, so only an
+# explicit product method below can admit another representation.
 _ls_design_matrix(X::AbstractMatrix{<:Real}, n) = _native_mul_operand(X) &&
     size(X, 1) == n && firstindex(X, 1) == 1 && firstindex(X, 2) == 1
 _ls_design_matrix(X, n) = false
+
+"""
+    ReactiveKernels.bound_design_product!(out, X, v)
+
+Opt a design into bound least-squares statistics for `X * beta`. Define this
+method for the concrete design type and `out`, `v` of type `Vector{Float64}`.
+Write the entire product `X * v` into `out` without reading individual entries
+of `X`. An operator with a suitable `mul!` can delegate to it.
+
+The product must be pure and linear, support every coordinate vector, and
+return a one-based Float64 vector for Float64 vector inputs. RK reuses both
+buffers. Do not retain them or modify `v`. Each orientation opts in separately.
+"""
+function bound_design_product! end
+
+const _LS_DIRECT_PRODUCT = ((), 0, ((1.0, 1, 1),), ())
+const _LS_PRODUCT_MAX_COLUMNS = 64
+const _LS_PRODUCT_WORKSPACE = 128 * 1024^2
+
+@inline _ls_product_eligible(X, v) = _native_mul_operand(X) ||
+    (v isa Vector{Float64} && length(v) == size(X, 2) && all(isfinite, v))
+
+@inline function _ls_product_rows(x::_LSLocation{_LS_DIRECT_PRODUCT})
+    X = only(x.data)
+    _native_mul_operand(X) ? x : X * only(x.live)
+end
+
+function _ls_bind_product(X, response, n)
+    X isa AbstractMatrix{Float64} && response isa AbstractVector{Float64} &&
+        size(X, 1) == n && firstindex(X, 1) == firstindex(X, 2) == 1 &&
+        hasmethod(bound_design_product!, Tuple{Vector{Float64}, typeof(X), Vector{Float64}}) ||
+        return _ls_unusable_fit(_LSStatistics, n)
+    k = size(X, 2)
+    # Bound probe count, require two rows per triangular entry, and budget
+    # the columns, QR copy and row-sized work vectors before the first probe.
+    1 <= k <= _LS_PRODUCT_MAX_COLUMNS && n >= k * (k + 1) &&
+        n <= _LS_PRODUCT_WORKSPACE ÷ (sizeof(Float64) * (2k + 8)) ||
+        return _ls_unusable_fit(_LSStatistics, n)
+    b = Vector{Float64}(response)
+    all(isfinite, b) || return _ls_unusable_fit(_LSStatistics, n)
+    A = Matrix{Float64}(undef, n, k)
+    column = Vector{Float64}(undef, n)
+    e = zeros(k)
+    for j in 1:k
+        e[j] = 1.0
+        bound_design_product!(column, X, e)
+        copyto!(view(A, :, j), column)
+        e[j] = 0.0
+    end
+    # Probing and applying an operator can round differently. Limit the
+    # amplification of those differences in the fitted coefficients.
+    fit = _ls_dense_fit(A, b, nothing, 1e-3)
+    isfinite(fit.rss0) && all(isfinite, fit.hi) && all(isfinite, fit.lo) ?
+        fit : _ls_unusable_fit(_LSStatistics, n)
+end
+
 _ls_index_data(x::AbstractVector{<:Integer}, n) =
     !(eltype(x) <: Bool) && length(x) == n && firstindex(x) == 1
 _ls_index_data(x, n) = false
@@ -817,6 +879,11 @@ _ls_has_live_product(tree::Tuple) = first(tree) === :live_product ||
     # design the binding does not read costs nothing that grows with the rows.
     designs = [:(_ls_design_matrix(data[$m], n) || return $unusable)
                for m in unique(m for (_, _, m) in terms if m != 0)]
+    if S == _LS_DIRECT_PRODUCT
+        pushfirst!(designs, :(if scales === nothing && !_native_mul_operand(data[1])
+            return _ls_bind_product(data[1], response, n)
+        end))
+    end
     result = if _ls_mixed(S)
         gathered = length(grouped) == 1 ? columns[only(grouped)] :
             Expr(:tuple, (columns[j] for j in grouped)...)
@@ -1780,6 +1847,19 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_product_argument),
             names[canon_id(g, v.id)]))
     end
+    # A product method promises equivalence only for Float64 vectors. Keep
+    # the original call (including its checks) when the vector is unavailable
+    # here or the product is already required by another consumer.
+    for r in fast.recipes
+        r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
+        X = names[canon_id(g, r.inputs[3].id)]
+        v = canon_id(g, r.inputs[4].id)
+        if !isempty(_ls_drop(r.op)) && any(a -> canon_id(g, a.id) == v, literal.have)
+            push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_product_eligible), X, names[v]))
+        else
+            push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_native_mul_operand), X))
+        end
+    end
     condition = foldl((a, c) -> Expr(:&&, a, c), checks)
     ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG,
         (Expr(:(::), a, valtype(v)) for (a, v) in zip(args, literal.have))..., lanes...),
@@ -1800,8 +1880,8 @@ end
 # becomes one call, `partial = _plate_total_add(partial, _ls_rss(loc))`: the
 # statistics answer the sum without visiting a row. The rest of the factored
 # block (its finiteness checks, `count * a + c * partial`) and the plate's own
-# loop, which runs where the factored total is not kept and reads `loc` row by
-# row, are unchanged.
+# loop still run where the factored total is not kept. A product-only design
+# supplies that loop with the authored vector.
 
 _ls_location_callee(f, ops) = (slot = _callable_slot(f);
     slot !== nothing && slot <= length(ops) && ops[slot] isa _LSLocationCall)
@@ -1895,15 +1975,47 @@ _ls_factored_blocks(f, body::Expr) = _index_run_visit(body) do ex
     found === nothing || f(found[1], found[2], found[3])
 end
 
+# Resolve a location only inside the selected row loop's branch. This covers
+# checked cells as well as a failed factor guard or a discarded total. Read
+# through the same raw plate argument as the collapsed residual, rebuilding
+# the broadcast projection only when that is how the loop reads its rows.
+function _ls_product_loop(ex, products, root, wraps)
+    isempty(products) && return ex
+    if ex.head === :for
+        binding = ex.args[1]
+        Meta.isexpr(binding, :(=), 2) &&
+            _index_run_call(binding.args[2], GlobalRef(@__MODULE__, :_plate_cells), 1) || return ex
+    else
+        _index_run_simd_plate(ex) === nothing && return ex
+    end
+    prefix = Any[]
+    rename = Dict{Symbol,Symbol}()
+    _index_run_visit(ex) do read
+        _index_run_read(read) || return
+        arg = read.args[2]
+        arg isa Symbol && root(arg) in products && !haskey(rename, arg) || return
+        source, raw = get(wraps, arg, (arg, true))
+        rows = Expr(:call, GlobalRef(@__MODULE__, :_ls_product_rows), raw ? arg : source)
+        value = raw ? rows : Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, rows)
+        rename[arg] = gensym(:product_rows)
+        push!(prefix, Expr(:(=), rename[arg], value))
+    end
+    isempty(prefix) ? ex : Expr(:block, prefix..., _substitute_symbols(ex, rename))
+end
+
 function _lower_bound_statistics_native(body::Expr, ops)
     any(op -> op isa _LSLocationCall, ops) || return body
     # Each location's response.
     responses = Dict{Symbol,Any}()
+    products = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
         lhs, rhs = ex.args
         rhs isa Expr && rhs.head === :call && _ls_location_callee(rhs.args[1], ops) &&
-            length(rhs.args) >= 3 && (responses[lhs] = rhs.args[3])
+            length(rhs.args) >= 3 || return
+        responses[lhs] = rhs.args[3]
+        ops[_callable_slot(rhs.args[1])] isa _LSLocationCall{_LS_DIRECT_PRODUCT} &&
+            push!(products, lhs)
     end
     isempty(responses) && return body
     roots = _ls_roots(body)
@@ -1911,7 +2023,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
     wraps = _ls_wraps(body)
     _index_run_replace(body) do ex
         found = _ls_factored_block(ex)
-        found === nothing && return ex
+        found === nothing && return _ls_product_loop(ex, products, root, wraps)
         partial, index, cellbody, block, at = found
         pair = _ls_factored_pair(cellbody, index, partial, root)
         pair === nothing && return ex
