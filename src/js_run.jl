@@ -54,12 +54,13 @@ import { pathToFileURL } from "node:url";
 const [, , modulePath, casesPath] = process.argv;
 const out = (x) => process.stdout.write(JSON.stringify(x) + "\n");
 // A matrix is an array of rows; one without rows carries its column count as
-// `cols`, which crosses JSON as `{ __cols: n }`.
+// `cols`, which crosses JSON as `{ __cols: n }`. A complex number is `{ re, im }`.
 const decode = (x) => typeof x === "string" ?
   (x === "NaN" ? NaN : x === "Infinity" ? Infinity : x === "-Infinity" ? -Infinity : x === "-0" ? -0 : x) :
   Array.isArray(x) ? x.map(decode) :
   x !== null && typeof x === "object" && Object.keys(x).length === 1 && Number.isInteger(x.__cols) ?
-    Object.assign([], { cols: x.__cols }) : x;
+    Object.assign([], { cols: x.__cols }) :
+  x !== null && typeof x === "object" ? Object.fromEntries(Object.entries(x).map(([k, v]) => [k, decode(v)])) : x;
 const encode = (x) => typeof x === "number" ?
   (Number.isNaN(x) ? "NaN" : x === Infinity ? "Infinity" : x === -Infinity ? "-Infinity" : Object.is(x, -0) ? "-0" : x) :
   Array.isArray(x) && x.length === 0 && Number.isInteger(x.cols) && x.cols > 0 ? { __cols: x.cols } :
@@ -112,6 +113,7 @@ function _js_run_json(x::Integer)
 end
 _js_run_json(x::AbstractFloat) = isnan(x) ? "\"NaN\"" : isinf(x) ? (x > 0 ? "\"Infinity\"" : "\"-Infinity\"") :
     iszero(x) && signbit(x) ? "\"-0\"" : repr(Float64(x))
+_js_run_json(x::Complex) = "{\"re\":" * _js_run_json(float(real(x))) * ",\"im\":" * _js_run_json(float(imag(x))) * "}"
 _js_run_json(x::AbstractVector) = "[" * join(map(_js_run_json, x), ",") * "]"
 # A matrix as an array of rows; one without rows as its column count.
 _js_run_json(x::AbstractMatrix) = size(x, 1) == 0 && size(x, 2) > 0 ? "{\"__cols\":" * string(size(x, 2)) * "}" :
@@ -119,7 +121,7 @@ _js_run_json(x::AbstractMatrix) = size(x, 1) == 0 && size(x, 2) > 0 ? "{\"__cols
 _js_run_json(x::Union{Tuple,AbstractString,Symbol}) = x isa Tuple ? _js_run_json(collect(Any, x)) :
     "\"" * escape_string(String(x)) * "\""
 _js_run_json(x) = throw(ArgumentError(
-    "js_run: an argument of type $(typeof(x)) has no JavaScript form; arguments are numbers, Booleans and vectors of them"))
+    "js_run: an argument of type $(typeof(x)) has no JavaScript form; arguments are numbers, Booleans, complex numbers and vectors of them"))
 
 """
     js_run(source, entry, cases; node, vectors = :array, timeout = 60) -> Vector{JSOutcome}
@@ -208,7 +210,7 @@ function _js_run_output_types(outputs)
     types
 end
 const _JS_RUN_TYPES = Dict{String,Any}(string(T) => T for T in
-    (Float64, Int64, Bool, String, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool},
+    (Float64, Int64, Bool, ComplexF64, String, Symbol, Vector{Float64}, Vector{Int64}, Vector{Bool}, Vector{ComplexF64},
      Matrix{Float64}, Matrix{Int64}, Matrix{Bool}, BitVector, BitMatrix))
 function _js_run_type(name)
     T = get(_JS_RUN_TYPES, name, nothing)
@@ -253,6 +255,7 @@ _js_run_value(::Type{String}, x::String) = x
 _js_run_value(::Type{Symbol}, x::String) = Symbol(x)
 _js_run_value(::Type{Int64}, x) = (v = _js_run_number(x); isinteger(v) ? Int64(v) :
     throw(JSRunError("the module returned $v where an Int64 was expected")))
+_js_run_value(::Type{ComplexF64}, x::Dict) = ComplexF64(_js_run_number(x["re"]), _js_run_number(x["im"]))
 _js_run_value(::Type{Bool}, x) = x isa Bool ? x :
     throw(JSRunError("the module returned $(repr(x)) where a Bool was expected"))
 # An empty plate with a nonreturning, unannotated cell has no elements

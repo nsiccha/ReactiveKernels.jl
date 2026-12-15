@@ -17,6 +17,11 @@ function RK._cpp_external_call(ctx, ::typeof(isapprox), args)
     R = promote_type((a.T for a in args)...)
     RK._cpp_call(ctx, _czt_isapprox, [args; RK._cpp_literal(ctx, sqrt(eps(R)))])
 end
+function RK._js_function_call(ir::RK._JsIR, ::typeof(isapprox), args, T)
+    length(args) == 2 && all(a -> RK._js_argtype(a) <: AbstractFloat, args) || return nothing
+    R = promote_type((RK._js_argtype(a) for a in args)...)
+    RK._js_call!(ir, _czt_isapprox, Any[args..., RK._js_static(sqrt(eps(R)))], Bool)
+end
 function RK._jax_function_call(ctx::RK._JaxContext, ::typeof(isapprox), args::Vector{RK._PyVal})
     length(args) == 2 && all(a -> a.T isa Type && a.T <: AbstractFloat, args) ||
         return RK._jax_traceable_or_lowered(ctx, isapprox, args)
@@ -58,12 +63,23 @@ RK._cpp_external_call(ctx, ::typeof(FT._czt_backend_plans), args) =
     RK._cpp_tuple([RK._cpp_literal(ctx, nothing), RK._cpp_literal(ctx, nothing)])
 RK._jax_function_call(ctx::RK._JaxContext, ::typeof(FT._czt_backend_plans), args::Vector{RK._PyVal}) =
     RK._jax_record_value([RK._jax_literal(nothing), RK._jax_literal(nothing)], Tuple{Nothing,Nothing})
-for (f, transform) in ((FT._czt_fft, AbstractFFTs.fft), (FT._czt_ifft, AbstractFFTs.ifft))
+# In `js_source` the plans are `null`, each of the type Julia infers for it,
+# so the plan record and its readers keep their inferred types.
+function RK._js_function_call(ir::RK._JsIR, ::typeof(FT._czt_backend_plans), args, T)
+    T <: Tuple{Any,Any} && isconcretetype(T) || return nothing
+    RK._JsTuple(Any[RK._js_rt("null", P; ref = true) for P in fieldtypes(T)], T)
+end
+RK._js_bound_field(mod, x::FT.CZTVectorPlan, k::Symbol, hint) =
+    k in (:fft_plan, :ifft_plan) ? RK._js_rt("null", fieldtype(typeof(x), k); ref = true) :
+    RK._js_bound(mod, getfield(x, k), string(hint, "_", k))
+for (f, transform, kind) in ((FT._czt_fft, AbstractFFTs.fft, :fft), (FT._czt_ifft, AbstractFFTs.ifft, :ifft))
     @eval begin
         RK._cpp_external_call(ctx, ::typeof($f), args) =
             RK._cpp_external_call(ctx, $transform, args[1:1])
         RK._jax_function_call(ctx::RK._JaxContext, ::typeof($f), args::Vector{RK._PyVal}) =
             RK._jax_function_call(ctx, $transform, args[1:1])
+        RK._js_function_call(ir::RK._JsIR, ::typeof($f), args, T) =
+            RK._js_fft(ir, $(QuoteNode(kind)), args[1:1], T)
     end
 end
 

@@ -119,6 +119,18 @@ imaginary fields in the [aggregate C interface](cpp-aggregate.md). Returning
 translates `real`, `imag`, `conj`, `abs2` and `Complex(re, im)` of the
 transforms' results as well.
 
+## JavaScript modules
+
+From ReactiveKernels 0.2.34, `js_source` translates the six transforms and
+complex numbers. A `ComplexF64` is the object `{ re, im }`, as a scalar, a
+vector element, an input or an output, and `js_run` passes Julia's complex
+values in and out. The operations are the C++ list above, each with Julia's
+formula: `inv`, integer powers and real powers follow Julia's algorithms,
+signs of zero included. `ComplexF32`, division by a complex number, complex
+elementary functions and ordering comparisons raise `JSEmissionError`. The
+module computes the transforms itself (radix 2, or Bluestein's algorithm for
+other lengths) and raises the failures of the table above as `JuliaError`s.
+
 ## Gradients
 
 Each transform is linear, so its derivative is another transform. RK authors

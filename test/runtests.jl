@@ -428,6 +428,7 @@ const _MATRIX_CORE_TESTS = (
     "test_js_vector_copy.jl",
     "test_js_custom_structs.jl",
     "test_js_reshape.jl",
+    "test_js_complex.jl",
     "test_shaped_want.jl",
     "test_rk_repository_module.jl",
     "test_scan_columns.jl",

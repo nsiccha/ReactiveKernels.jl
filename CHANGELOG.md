@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.34
+
+- `js_source` translates complex numbers and AbstractFFTs' transforms (snag
+  `js-source-comple-36c0fac9`). A `ComplexF64` is the object `{ re, im }` as
+  a value, a vector element, an input (checked like other inputs) and an
+  output; `js_run` passes Julia's complex values and `Vector{ComplexF64}`s in
+  and out. The operations are `cpp_source`'s set with Julia's formulas,
+  powers and `inv` included, plus `im`, complex vectors from
+  `zeros`/`ones`/`fill`/`similar`/`Vector{ComplexF64}(undef, n)`, their reads,
+  writes (a real value converted) and broadcasts, and bound complex data.
+  With AbstractFFTs loaded, `fft`, `ifft`, `bfft`, `rfft`, `irfft` and
+  `brfft` of a vector translate to the module's own radix-2/Bluestein FFT,
+  with `cpp_source`'s scaling and errors; with FourierTools 0.5.2 also
+  loaded, a vector `plan_czt`/`czt` and `p * x` translate from FourierTools'
+  code, a plan prepared from bound data included. These raised
+  `JSEmissionError` before (`zeros with argument types (Type{ComplexF64},
+  Int64) has no JavaScript translation`). Division by a complex number,
+  complex elementary functions and `ComplexF32` still raise it.
+
 ## 0.2.33
 
 - A lazy branch of a `jax_source` module whose value has several parts now
