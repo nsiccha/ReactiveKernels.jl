@@ -286,6 +286,23 @@ end
 _GraphBindingOwner() =
     _initialize_graph_binding_owner!(_GraphBindingOwner(WeakRef[], 0, 0))
 
+# A deep copy of a graph starts with no binding entries, and a copied owner is
+# a new owner, as `_graph_binding_cache` treats a deserialized table. Entries
+# are keyed by their owners' identities, which a copy does not keep, and their
+# `WeakRef`s cannot be copied: `deepcopy` makes a `WeakRef` that the collector
+# neither registers nor clears. A per-worker copy sharing the binding (BRM's
+# `copy_laplace`) copied the binding's owner into an object only that reference
+# named, so it was freed while the copy still pointed at it, and copying the
+# copy segfaulted (snag `deep-copy-the-pr-be6c686e`).
+function Base.deepcopy_internal(x::_GraphBindingCaches, stackdict::IdDict)
+    haskey(stackdict, x) && return stackdict[x]::_GraphBindingCaches
+    stackdict[x] = _GraphBindingCaches()
+end
+function Base.deepcopy_internal(x::_GraphBindingOwner, stackdict::IdDict)
+    haskey(stackdict, x) && return stackdict[x]::_GraphBindingOwner
+    stackdict[x] = _GraphBindingOwner()
+end
+
 # The bound preparations plain `prepare(g; bound)` reuses, and the unbound
 # kernel a positional `KernelSpec` call runs. The graph holds them,
 # so they live exactly as long as it does, and a mutation (a new version)
@@ -321,8 +338,9 @@ function _graph_binding_cache(make, g::Graph, owner::_GraphBindingOwner)
     lock(_GRAPH_PREPARATIONS_LOCK) do
         owner.identity == objectid(owner) || _initialize_graph_binding_owner!(owner)
         table = _graph_preparations_entry(g).bindings
-        # Identity keys and finalizers do not survive copying or serialization.
-        # Retake only these binding caches; the graph's program cache is intact.
+        # Identity keys and finalizers do not survive serialization (a deep
+        # copy starts empty, above). Retake only these binding caches; the
+        # graph's program cache is intact.
         if table.identity != objectid(table)
             empty!(table.entries)
             table.cleanup_at = 16

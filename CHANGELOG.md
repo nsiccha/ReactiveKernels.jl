@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.37
+
+- A deep copy of a prepared object starts its graph with empty binding
+  caches, and a copied binding owner is a new owner, as after
+  deserialization. Previously the copy duplicated the caches' table. Julia's
+  `deepcopy` makes a `WeakRef` that the collector neither registers nor
+  clears, so an entry whose owner the copy reached only through that
+  reference pointed into freed memory after the next collection. A deep copy
+  of that copy could then die with SIGSEGV in `jl_object_id__cold`.
+  Per-worker copies of models bound with ReactiveKernelsPPL data hit this.
+
 ## 0.2.36
 
 - Portable C++ gradient entries now pass the workspace to static Enzyme as
