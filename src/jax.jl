@@ -5344,8 +5344,8 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
         end
     end
     # A dotted operator, `a .+ b`.
-    if head isa Symbol && !_jax_has_local(ctx, head) && _is_broadcast_operator(head)
-        callee = Symbol(String(head)[2:end])
+    callee = _broadcast_operator_callee(head)
+    if callee !== nothing && !(head isa Symbol && _jax_has_local(ctx, head))
         f = _jax_resolve(ctx, callee)
         values = _jax_positional_values(ctx, positional)
         if _kernel_literal_power(callee, positional)

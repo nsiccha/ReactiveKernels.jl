@@ -97,10 +97,12 @@ end
     end
 end
 
-@testset "the same keyword call in JavaScript" begin
-    shifted, _ = programs()
+@testset "the same keyword call and callback in JavaScript" begin
+    shifted, absolute = programs()
     source = ReactiveKernels.js_source(shifted; have = (:offset, :xs), want = :total,
         types = (; offset = Float64, xs = Vector{Float64}), name = :shifted_total)
+    callback = ReactiveKernels.js_source(absolute; have = (:xs,), want = :total,
+        types = (; xs = Vector{Float64}), name = :absolute_total)
     if Sys.which("node") === nothing
         @test_skip "Node unavailable"
     else
@@ -109,6 +111,14 @@ end
         for (result, args) in zip(results, CASES)
             @test result.error === nothing
             @test result.value ≈ reference(args...)
+            @test !result.inputs_mutated
+        end
+        rows = [(xs,) for (_, xs) in CASES if !isempty(xs)]
+        totals = ReactiveKernels.js_run(callback, :absolute_total, rows)
+        @test length(totals) == length(rows)
+        for (result, (xs,)) in zip(totals, rows)
+            @test result.error === nothing
+            @test result.value ≈ sum(abs, xs)
             @test !result.inputs_mutated
         end
     end

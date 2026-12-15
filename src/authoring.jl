@@ -3469,6 +3469,16 @@ function _is_broadcast_operator(sym::Symbol)
         Base.isoperator(Symbol(s[2:end]))
 end
 
+# Hygiene qualifies the dotted spelling too. Resolve the underlying
+# operator in the same module, e.g. Main.:+ for GlobalRef(Main, Symbol(".+")).
+_broadcast_operator_callee(x) = nothing
+_broadcast_operator_callee(x::Symbol) =
+    _is_broadcast_operator(x) ? Symbol(String(x)[2:end]) : nothing
+function _broadcast_operator_callee(x::GlobalRef)
+    name = _broadcast_operator_callee(x.name)
+    name === nothing ? nothing : GlobalRef(x.mod, name)
+end
+
 # Julia's literal-power lowering is syntactic: a bare/resolved `^` and an
 # Int literal. Aliases, property-qualified calls, Bool and unsigned literals
 # stay ordinary calls, even when they resolve to the same function.
@@ -3727,9 +3737,9 @@ function _kernel_native_broadcasts(ex; in_dotted::Bool = false,
     # their entire fused RHS intact, including compound forms such as .+=.
     startswith(String(ex.head), ".") &&
         _kernel_assignment_head(ex.head) && return ex
-    if ex.head === :call && !isempty(ex.args) &&
-       ex.args[1] isa Symbol && _is_broadcast_operator(ex.args[1])
-        callee = Symbol(String(ex.args[1])[2:end])
+    callee = ex.head === :call && !isempty(ex.args) ?
+        _broadcast_operator_callee(ex.args[1]) : nothing
+    if callee !== nothing
         arguments = ex.args[2:end]
     elseif ex.head === :. && length(ex.args) == 2 &&
            ex.args[2] isa Expr && ex.args[2].head === :tuple

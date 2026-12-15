@@ -1689,12 +1689,13 @@ _js_specialized(a) = a isa _JsVal && a.static &&
 function _js_helper_call!(ir::_JsIR, f, args::Vector{Any}, T)
     mod = ir.fn.mod
     argtypes = Any[_js_argtype(a) for a in args]
-    if any(a -> _js_vector_view(a) || _js_gather_view(a) || _js_isslice(a), args)
-        # A view carries its parent and indices as translated values. Keep that
-        # representation through the call; an ordinary SubArray parameter would
-        # lose it. Inlining this call still retains the helper's runtime loops.
+    if any(a -> _js_vector_view(a) || _js_gather_view(a) || _js_isslice(a) ||
+                (a isa _JsStruct && a.T === pairs), args)
+        # A view carries its parent and indices, and keyword pairs carry the
+        # translated named tuple. Keep those values through the call, including
+        # a keyword sorter's call to the body with `kwargs...`.
         context = "`" * string(f) * "(" * join(("::" * string(S) for S in argtypes), ", ") * ")`"
-        context in mod.stack && _js_error(mod, "recursive helper with a view argument: ", context)
+        context in mod.stack && _js_error(mod, "recursive helper with a view or pairs argument: ", context)
         push!(mod.stack, context)
         _js_flush!(ir)
         value, _ = _js_inline!(ir.fn, f, args, "value")
@@ -2007,7 +2008,7 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         any(isnothing, items) && return nothing
         return _JsTuple(items, T)
     elseif f === pairs && length(args) == 1 && _js_type(args[1]) <: NamedTuple
-        # read only through what inference knows of it (`isempty` in a keyword sorter)
+        # The keyword sorter may check emptiness or pass these on as kwargs.
         return _JsStruct(pairs, Any[args[1]], T)
     elseif f === isempty && length(args) == 1 && args[1] isa _JsStruct && args[1].T === pairs
         return _js_static(fieldcount(_js_type(args[1].fields[1])) == 0)
@@ -2666,6 +2667,9 @@ function _js_function_call(ir::_JsIR, f::Type, args, T)
         # `Matrix{T}(undef, m, n)`: a row-array matrix whose values are unspecified, as in Julia.
         return _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_mfill),
                          Any[_js_static(f === Matrix{Bool} ? false : 0), args[2], args[3]], f; pure = false)
+    elseif f === NamedTuple && length(args) == 1 && args[1] isa _JsStruct && args[1].T === pairs
+        # NamedTuple(kwargs) recovers the original names and runtime values.
+        return only(args[1].fields)
     elseif f <: NamedTuple && length(args) <= 1 && T isa DataType && T <: NamedTuple && isconcretetype(T)
         # `(; a, b)` and the keywords of `f(x; a, b)`: `NamedTuple{names}(tuple)`.
         items = isempty(args) ? Any[] : _js_tuple_items(ir, args[1])
