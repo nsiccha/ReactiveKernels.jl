@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.27
+
+- A summed Gaussian plate whose location reads a bound design matrix through a
+  product (`X * beta`) takes least-squares statistics at binding only when the
+  design's entries are stored in an array: a `Matrix`, or a view, adjoint or
+  transpose of one. Any other design, such as a `SparseMatrixCSC` or a lazy
+  operator that computes its own product, keeps the authored product, and
+  binding decides that before it reads an entry or copies anything of the
+  rows' size. Binding used to copy every design entry by entry, so an
+  operator whose entries cannot be read failed to prepare, and one that
+  computes them was densified (snag `bound-statistics-2b55a7be`).
+
 ## 0.2.26
 
 - `jax_source` emits no domain check that the data branch it runs under
