@@ -63,10 +63,39 @@ function _data_value_keys(p::Plan, original::Graph)
     return key
 end
 
+# The programs of a bound entry's data prefix that `_data_prefix!` runs, one
+# per part of the prefix a binding still computes. A bound entry's plan and
+# boundary are fixed, so, like the entry's whole-prefix kernel
+# (`_bound_hoisted`), each serves every binding of the entry. Which values a
+# binding's data store already holds selects the part. Preparing the part
+# again for every binding took a third of a warm `@rkppl` sampler preparation
+# (todo `1p0mbg6`).
+struct _PrefixPrograms
+    lock::ReentrantLock
+    kernels::Dict{Any,Any}
+end
+_PrefixPrograms() = _PrefixPrograms(ReentrantLock(), Dict{Any,Any}())
+
+# The program of the part of `p`'s data prefix that computes `outputs` by
+# `recipes` from the known values `ids` (`have`), kept in `programs`, or prepared
+# afresh without it.
+function _prefix_program(programs, p::Plan, have::Vector{Value}, outputs::Vector{Value},
+                         recipes::Vector{Recipe}, ids::Vector{ValueId})
+    programs === nothing && return _prepare_plan(_partial_subplan(p, have, outputs, recipes))
+    key = (UInt(p.graph.version), copy(ids), Int[r.id for r in recipes],
+           ValueId[canon_id(p.graph, v.id) for v in outputs])
+    kernel = @lock programs.lock get(programs.kernels, key, nothing)
+    kernel === nothing || return kernel
+    kernel = _prepare_plan(_partial_subplan(p, have, outputs, recipes))
+    @lock programs.lock get!(programs.kernels, key, kernel)
+end
+
 # Run only missing producers of the demanded prefix frontier. Returning all
 # their owned outputs also retains intermediate results used by another query.
-# No unselected recipe or lazy arm is inspected or evaluated here.
-function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple)
+# No unselected recipe or lazy arm is inspected or evaluated here. `programs`
+# keeps the programs it prepares when `p` and `b` are a bound entry's
+# (`_PrefixPrograms`).
+function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple, programs = nothing)
     binding = Pair{Value,Any}[v => x for (v, x) in zip(b.bound, data)]
     same = length(binding) == length(cache.inputs) &&
         all(zip(binding, cache.inputs)) do (a, z)
@@ -112,9 +141,8 @@ function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple)
     if !isempty(outputs)
         ids = sort!(collect(keys(known)))
         have = Value[p.graph.values[id] for id in ids]
-        prefix = _partial_subplan(p, have, outputs, recipes)
         values = _partial_prefix_values(outputs,
-            _prepare_plan(prefix)((known[id] for id in ids)...))
+            _prefix_program(programs, p, have, outputs, recipes, ids)((known[id] for id in ids)...))
         for (v, x) in zip(outputs, values)
             cache.values[key(v)] = x
             known[canon_id(p.graph, v.id)] = x
@@ -3314,6 +3342,9 @@ struct _BoundEntry
     # program: a caller selecting with `select` (`_NonallocatingSelection`)
     # chose it before any ordinary template of the key was built.
     selected::Set{Any}
+    # The data-prefix programs of bindings whose frontend keeps a data store
+    # (`_data_prefix!`).
+    prefixes::_PrefixPrograms
 end
 
 # The entry of a bound port set whose speculative arm nodes in `refused` stay
@@ -3334,7 +3365,7 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
                 Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
                 Dict{_ShapeKey,_PlateRewrites}(), speculative,
-                Dict{_ShapeKey,_BoundVectorizations}(), Set{Any}())
+                Dict{_ShapeKey,_BoundVectorizations}(), Set{Any}(), _PrefixPrograms())
 end
 
 _bound_hoisted(entry::_BoundEntry, @nospecialize(data::Tuple)) =

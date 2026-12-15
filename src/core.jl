@@ -93,6 +93,9 @@ function __init__()
     # The module generations an image generated (`_module_generation`) name
     # that process's module objects.
     @lock _MODULE_GENERATIONS_LOCK empty!(_MODULE_GENERATIONS)
+    # The clean value walks an image recorded name its process's programs and worlds
+    # (`_CLEAN_VALUE_WALKS`).
+    @lock _CLEAN_VALUE_WALKS_LOCK empty!(_CLEAN_VALUE_WALKS)
     # Programs that package images compiled (`compile`): those already loaded,
     # which in a system image are all the image holds, and those loaded later.
     _register_loaded_image_programs()
