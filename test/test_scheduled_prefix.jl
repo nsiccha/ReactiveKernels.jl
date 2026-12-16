@@ -273,3 +273,67 @@ end
         end
     end
 end
+
+# A cell value computed at some cells and read at the next ones is declared
+# ahead of the plate's loop: a late shared invariant, computed at the first
+# cell because an earlier gather may throw (the shared sources an RKPPL
+# indexed plate reads, `_ppl_linear_x = vec(x)`), and a value of one grid
+# axis, recomputed only where that axis moves. A scheduled prefix runs the
+# loop in a function of its own, which declares them too (snag
+# plate-shared-cal-a6eada71). The late invariant is read by a gather and by
+# a shared call (a call of this module's function with an array argument).
+@kernel scheduled_prefix_carried_child(a, c) = begin
+    b = a * 2.0 + c
+end
+
+scheduled_prefix_carried_pick(x, i) = x[i]
+
+@kernel scheduled_prefix_carried_sources(position, op_dt, op_amount, rows) = begin
+    prefix = plate(rows) do i
+        amount = vec(op_amount)
+        dt = vec(op_dt)
+        scheduled_prefix_carried_child(dt[i], amount[i])
+    end
+    result = position .* prefix
+end
+
+@kernel scheduled_prefix_carried_shared(position, op_dt, op_amount, rows) = begin
+    prefix = plate(rows) do i
+        amount = vec(op_amount)
+        dt = vec(op_dt)
+        scheduled_prefix_carried_child(scheduled_prefix_carried_pick(dt, i), amount[i])
+    end
+    result = position .* prefix
+end
+
+@kernel scheduled_prefix_carried_axis(position, x, y) = begin
+    grid = plate(x, y) do a, b
+        c = sqrt(a)
+        c * b + 1
+    end
+    result = position .+ grid
+end
+
+@testset "scheduled prefix cells keep values carried from cell to cell" begin
+    positions = [1.0, 2.0, 3.0]
+    for workers in (1, 4)
+        schedule = NativeScheduling(; chunk_size = 1, workers)
+        op_dt, op_amount = [0.5, 1.5, 2.5], [10.0, 20.0, 30.0]
+        for spec in (scheduled_prefix_carried_sources, scheduled_prefix_carried_shared)
+            serial = vectorize(spec; batched = :position)
+            scheduled = vectorize(spec; batched = :position, schedule)
+            for rows in ([1, 3, 2, 2], [2], Int[], [3, 3, 1, 2, 1, 3, 2])
+                expected = [p * (2 * op_dt[i] + op_amount[i]) for i in rows, p in positions]
+                @test serial(positions, op_dt, op_amount, rows) == expected
+                @test scheduled(positions, op_dt, op_amount, rows) == expected
+            end
+        end
+        serial = vectorize(scheduled_prefix_carried_axis; batched = :position)
+        scheduled = vectorize(scheduled_prefix_carried_axis; batched = :position, schedule)
+        for (m, n) in ((1, 5), (3, 1), (3, 4), (1, 1), (0, 3))
+            x, y = reshape(collect(1.0:m), m, 1), reshape(collect(1.0:n), 1, n)
+            expected = serial(positions, x, y)
+            @test scheduled(positions, x, y) == expected
+        end
+    end
+end

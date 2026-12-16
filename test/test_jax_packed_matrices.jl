@@ -515,16 +515,129 @@ for small, large in counts.values():
             @test_throws message rk_jax_evaluate(src, :kernel, (0.7, values(data)...);
                                                  prepare = :arguments)
         end
-        # Two rows against three entries, and a one-row matrix against two:
-        # Julia repeats the row there, but the block has no room for it.
+        # Two rows against three entries, and a one-row matrix against a
+        # column of two: Julia gives a 2×3 matrix, more entries than either
+        # operand stores, and the result is stored like an operand.
         d = cells([(2, 2), (1, 3)])
         refused(packed_broadcasts, "DimensionMismatch", merge(d, (; rows = [ones(3), ones(1)])))
-        refused(packed_broadcasts, "read at its own sizes", merge(d, (; rows = [ones(2), ones(2)])))
+        refused(packed_broadcasts, "no operand has the result's shape",
+                merge(d, (; rows = [ones(2), ones(2)])))
         refused(packed_products, "matrix multiplication: incompatible dimensions",
                 common([(3, 2), (1, 3)]))
         refused(packed_cell_products, "matrix multiplication: incompatible dimensions",
                 merge(cells([(3, 2), (1, 3)])[(:blocks, :shapes, :columns)],
                       (; columns = [ones(2), ones(2)])))
+    end
+end
+
+# A one-row or one-column matrix broadcast against a larger array has that
+# array's shape (todo 0xrha3d): a cell's matrix against rows gathered from a
+# table, against a matrix of another block, against a column and against a
+# row. The result is stored like its widest operand.
+@kernel packed_widened(a::Float64, blocks::Vector{Vector{Float64}},
+                       shapes::Vector{Tuple{Int,Int}}, groups::Vector{Vector{Int}},
+                       others::Vector{Vector{Float64}}, other_shapes::Vector{Tuple{Int,Int}},
+                       Z::Matrix{Float64}) = begin
+    scores = plate(blocks, shapes, groups, others, other_shapes, Ref(Z)) do block, shape, g, other, other_shape, table
+        M = reshape(a .* block, shape)
+        P = M .* table[g, :]
+        Q = M .- a .* reshape(other, other_shape)
+        sum(abs2, P) + sum(exp.(vec(sum(P; dims = 2)))) + sum(abs2, Q) +
+            size(P, 1) + 10 * size(P, 2) + 100 * size(Q, 1) + 1000 * size(Q, 2)
+    end
+    total = sum(scores)
+    return total
+end
+
+@kernel packed_vector_widened(a::Float64, blocks::Vector{Vector{Float64}},
+                              shapes::Vector{Tuple{Int,Int}}, rows::Vector{Vector{Float64}},
+                              columns::Vector{Vector{Float64}}) = begin
+    scores = plate(blocks, shapes, rows, columns) do block, shape, w, s
+        M = reshape(a .* block, shape)
+        C = M .* w
+        R = M .+ transpose(a .* s)
+        sum(abs2, C) + sum(exp.(R)) + size(C, 1) + 10 * size(R, 2)
+    end
+    total = sum(scores)
+    return total
+end
+
+@testset "jax_source: a one-row or one-column packed matrix against a larger array" begin
+    entries(n, k) = [sin(1.3 * i + k) for i in 1:n]
+    Z = reshape(cos.(1:9) .+ 0.2, 3, 3)
+    # Matrix shape, gathered rows (three columns each), the other block's shape.
+    matrix_cells = [((1, 3), [2, 1, 2], (2, 3)), ((2, 1), [1, 3], (1, 1)),
+                    ((2, 3), [3, 3], (1, 3)), ((1, 1), [1, 2], (2, 2)),
+                    ((1, 3), Int[], (1, 1)), ((0, 3), Int[], (1, 3))]
+    widened(cells) = (; blocks = [entries(prod(s), i) for (i, (s, _, _)) in enumerate(cells)],
+                        shapes = first.(cells), groups = [g for (_, g, _) in cells],
+                        others = [entries(prod(o), 2i) for (i, (_, _, o)) in enumerate(cells)],
+                        other_shapes = last.(cells), Z)
+    # Matrix shape, the column's length and the row's.
+    vector_cells = [((1, 1), 3, 3), ((2, 1), 2, 1), ((1, 1), 0, 2), ((0, 1), 1, 1), ((1, 2), 1, 2)]
+    vectors(cells) = (; blocks = [entries(prod(s), i) for (i, (s, _, _)) in enumerate(cells)],
+                        shapes = first.(cells),
+                        rows = [abs.(entries(m, 2i)) for (i, (_, m, _)) in enumerate(cells)],
+                        columns = [entries(n, 3i) for (i, (_, _, n)) in enumerate(cells)])
+    for (spec, data, cells) in ((packed_widened, widened, matrix_cells),
+                                (packed_vector_widened, vectors, vector_cells))
+        small = data(cells[1:3])
+        have = (:a, keys(small)...)
+        src = jax_source(spec; have, want = :total, data = small)
+        # No size of the data appears in the module.
+        @test string(src) == string(jax_source(spec; have, want = :total,
+                                               data = data(repeat(cells, 3))))
+        rk_jax_available() || (@test_skip false; continue)
+        native = prepare(spec; have, want = :total)
+        for subset in (cells[1:3], cells, cells[end:end])
+            args = values(data(subset))
+            result = rk_jax_evaluate(src, :kernel, (0.7, args...); grad = :joint,
+                                     prepare = :arguments)
+            @test result.value ≈ native(0.7, args...)
+            @test result.joint_value ≈ result.value
+            h = 1e-5
+            @test result.grad ≈ (native(0.7 + h, args...) - native(0.7 - h, args...)) / 2h rtol = 1e-7 atol = 1e-7
+        end
+    end
+    if rk_jax_available()
+        # Longer gathers and blocks and more cells trace the same program,
+        # with storage that grows with the widest operand only.
+        mktempdir() do dir
+            d = widened(matrix_cells[1:3])
+            write(joinpath(dir, "packed_widened.py"),
+                  jax_source(packed_widened; have = (:a, keys(d)...), want = :total, data = d))
+            driver = joinpath(dir, "trace.py")
+            write(driver, raw"""
+import jax
+import numpy as np
+import packed_widened
+
+def shapes(jaxpr):
+    jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
+    for eq in jaxpr.eqns:
+        yield [getattr(out.aval, "shape", ()) for out in eq.outvars]
+        for value in eq.params.values():
+            for child in value if isinstance(value, (tuple, list)) else (value,):
+                if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
+                    yield from shapes(child)
+
+counts = []
+for n, cells in [(17, 1), (53, 8)]:
+    sizes = [((1, 3), n), ((2, 1), 2), ((n, 3), n)] * cells
+    data = packed_widened.prepare_data(
+        blocks=[np.linspace(0.1, 1.0, m * k) for (m, k), _ in sizes],
+        shapes=[s for s, _ in sizes], groups=[[1 + i % 3 for i in range(r)] for _, r in sizes],
+        others=[np.ones(1) for _ in sizes], other_shapes=[(1, 1) for _ in sizes],
+        Z=np.ones((3, 3)))
+    trace = list(shapes(jax.make_jaxpr(jax.value_and_grad(packed_widened.kernel))(0.7, **data)))
+    for shape in sum(trace, []):
+        assert shape.count(n) < 2 and n**2 not in shape, shape
+    counts.append(len(trace))
+print("widened value and gradient equation counts", counts)
+assert counts[0] > 0 and counts[0] == counts[1], counts
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
     end
 end
 

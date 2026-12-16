@@ -134,6 +134,19 @@ function _scheduled_prefix_loop!(runtime_ops, runtime_recipes, body, invariants,
     assigned = _local_symbols!(Set{Symbol}(), chunk)
     captures = sort!(collect(union(intersect(setdiff(used, assigned), bound),
                                     intersect(used, Set(values(shares))))); by=string)
+    # A value the cells carry from one cell to the next is declared `local` in
+    # `body`, ahead of the loop, and assigned only at the cells that compute
+    # it: a scheduled group's output where its roots changed, a late shared
+    # invariant at the first cell (`_lower_authored_plate_loop_native!`). The
+    # chunk is a function of its own, so each such name is declared again at
+    # its scope, as a plate program declares it (`_extract_plate_programs`).
+    # Otherwise the loop makes it a local of one iteration, and the next cell
+    # reads it unassigned (snag plate-shared-cal-a6eada71).
+    declared = setdiff!(_program_bound!(Set{Symbol}(), body),
+                        _program_bound!(Set{Symbol}(), body; declarations = false))
+    carried = sort!(Symbol[name for name in declared
+                           if name in assigned && !(name in bound)]; by=string)
+    isempty(carried) || pushfirst!(chunk.args, Expr(:local, carried...))
     # Pass the existing capture tuple intact. Splatting it into a generated
     # function leaves a run-time dispatch in its entry when the plate is wide.
     packed = gensym(:captures)

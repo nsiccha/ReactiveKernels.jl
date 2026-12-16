@@ -54,11 +54,16 @@ dimensions must agree in each cell.
 
 A cell's block `z = reshape(block, (rows, cols))` has its own two sizes.
 Since 0.2.5 it broadcasts with vectors, rows and matrices: `sqrt.(w) .* z`
-scales each row and `z .* transpose(s)` each column. Work grows with the
-block's entries, not with the largest row count times the largest column
-count. Each size must be one or the block's, else the module raises
-`DimensionMismatch`. So does a one-row or one-column `z` beside a longer
-array, which Julia would repeat: the block has no room for that result.
+scales each row and `z .* transpose(s)` each column. Since 0.2.56 a
+one-row or one-column `z` also broadcasts against a larger array, another
+such block included, and the result has that array's shape: in
+`z .* table[g, :]` a one-row `z` is repeated for each gathered row. The same
+holds for an entry of a list of data matrices. Work grows with the widest
+operand's storage, not with the largest row count times the largest column
+count. A size that is neither one nor the result's raises
+`DimensionMismatch`. A broadcast in which no operand has the result's shape,
+such as a one-row `z` against a column of another length, raises an error at
+run time: its result has more entries than any operand stores.
 
 `z * B` multiplies by a vector or matrix `B`, such as `transpose(tau .* L)`,
 also when column counts differ between cells. Since 0.2.7 `B` can be another

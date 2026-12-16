@@ -148,9 +148,12 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
                                  speculative)
         return _partial_prefix_values(b.constants, prefix(context, data...))
     end
-    binding = Pair{Value,Any}[v => x for (v, x) in zip(b.bound, data)]
+    # `_zip` (core.jl), not `zip`: `b` and `cache` are untyped here, and
+    # `zip` of an untyped value reaches `zip(a...)`, which DataStructures
+    # extends (construction_iteration.jl).
+    binding = Pair{Value,Any}[v => x for (v, x) in _zip(b.bound, data)]
     same = length(binding) == length(cache.inputs) &&
-        all(zip(binding, cache.inputs)) do (a, z)
+        all(_zip(binding, cache.inputs)) do (a, z)
             first(a) == first(z) && last(a) === last(z)
         end
     if !isempty(cache.inputs) && (!same || cache.version != UInt(cache.graph.version))
@@ -205,7 +208,7 @@ function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
         args = (known[id] for id in ids)
         values = _partial_prefix_values(outputs,
             context === nothing ? kernel(args...) : kernel(context, args...))
-        for (v, x) in zip(outputs, values)
+        for (v, x) in _zip(outputs, values)
             cache.values[key(v)] = x
             known[canon_id(p.graph, v.id)] = x
         end

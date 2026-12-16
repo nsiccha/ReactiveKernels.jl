@@ -115,18 +115,35 @@ function _constructor_simple_binders(ex)
     ex.head in (:quote, :inert, :typed_comprehension, :do) && return false
     if ex.head === :->
         p = ex.args[1]
-        p isa Symbol || (Meta.isexpr(p, :tuple) && all(a -> a isa Symbol, p.args) &&
-                         allunique(p.args)) || return false
+        p isa Symbol || (p isa Expr && p.head === :tuple &&
+                         _distinct_symbol_binders(identity, p.args)) || return false
     elseif ex.head === :generator
         parts = _history_generator_clauses(ex)
         parts === nothing && return false
         clauses, filters = parts
         isempty(clauses) && return false
         isempty(filters) || (length(filters) == 1 && length(ex.args) == 2) || return false
-        all(c -> first(c) isa Symbol, clauses) && allunique(first.(clauses)) || return false
+        _distinct_symbol_binders(first, clauses) || return false
         Meta.isexpr(first(ex.args), :(=)) && return false
     end
     all(_constructor_simple_binders, ex.args)
+end
+
+# Whether `binder(x)` is a Symbol for every `x` in `xs`, each a different one.
+# A loop into a `Vector{Symbol}`, not `allunique(first.(clauses))`: the
+# clauses are `Tuple{Any,Any}`, so broadcasting `first` widens its result with
+# `similar(Array{T}, dims)` for a `T` known only at run time, which
+# CategoricalArrays extends (construction_iteration.jl; snag
+# rk-constructor-s-72ec396e).
+function _distinct_symbol_binders(binder, xs::Vector)
+    names = Symbol[]
+    for x in xs
+        name = binder(x)
+        name isa Symbol || return false
+        _symbol_in(name, names) && return false
+        push!(names, name)
+    end
+    return true
 end
 
 _constructor_can_lift(source) =
@@ -342,12 +359,18 @@ function _kernel_resolve_graph_constructor(::typeof(_kernel_build_call), args, :
     call isa _KernelBuildCall || return nothing
     g = Graph()
     ports = Dict{Symbol,Value}()
+    # A loop into a `Vector{Symbol}`: `map` over the port types, a `Tuple` of
+    # unknown length, infers no element type, so it and the `vcat` below
+    # widen with `similar`, which CategoricalArrays extends
+    # (construction_iteration.jl).
     function boundary(prefix, types)
-        map(eachindex(types)) do i
+        names = Symbol[]
+        for i in eachindex(types)
             name = Symbol(prefix, i)
             ports[name] = value!(g, name, types[i])
-            name
+            push!(names, name)
         end
+        names
     end
     have, want = boundary(:in, call.inputs), boundary(:out, call.outputs)
     KernelSpec(g, ports, [have; want], have, want)

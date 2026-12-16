@@ -22,6 +22,77 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.60
+
+- Building a runtime definition (`_kernel_eval_definition`, through which
+  ReactiveKernelsPPL builds its models) whose recipes lift a read-only
+  generator, building a staged positional call's graph, running a bound
+  entry's data prefix, and deep-copying a prepared kernel no longer compile
+  calls that another package's `similar` or `zip` methods invalidate, such as
+  CategoricalArrays' `similar` for its element type and DataStructures' `zip`.
+  Before, loading such a package after a model was built discarded this
+  compiled construction code, and the next build compiled it again (snag
+  `rk-constructor-s-72ec396e`). `test/test_preparation_invalidation.jl` now
+  builds such a definition and copies a prepared kernel before it probes.
+
+## 0.2.59
+
+- A cell factor graph evaluates its bound data prefix (the values computed
+  from bound data alone) through the frontend's data store again, the store
+  RKPPL's `prepare_cell_factors` passes for a bound model without
+  `partitioned`. From 0.2.44 that call threw `MethodError: no method matching
+  _data_prefix!(::_DataValues, …)`: the prefix runner had gained two
+  arguments that this caller did not pass.
+
+## 0.2.58
+
+- An authored plate that decides a lazy branch once per call on a named
+  shared `Bool` (`positive::Bool = f(s)`, then `if positive`) keeps the first
+  cell's order where the cell computes that value behind a statement of its
+  own that may throw or has an effect, and the value's call or conversion may
+  too. Since 0.2.51 the plate as written computes such a value at its first
+  cell, after that statement, but the decision still called it above the
+  cells: `f` ran ahead of the first cell's statement, and a value that is no
+  `Bool` (`f(s) == 2`) raised its `InexactError` before it. Such a value is no
+  longer decided; the cells decide at each cell, in the order they are
+  written. An invariant of that kind ahead of a decided value now stays at
+  the first cell too, behind the statement it follows.
+
+## 0.2.57
+
+- A reader prepared with `NativeScheduling` again runs a data-only prefix
+  plate whose cells read a value computed at an earlier cell. Each scheduled
+  chunk of the prefix runs the cell loop in a function of its own, which did
+  not declare the values the loop carries from one cell to the next, so the
+  second cell of a chunk raised `UndefVarError` for such a value. Since the
+  unified plate-invariant hoisting (`a187908a`, during 0.2.49), a shared
+  value of the cell that may run only after a gather that can throw is
+  computed at the first cell, which made this the common case: every
+  ReactiveKernelsPPL indexed plate that reads two data columns
+  (`_ppl_linear_x = vec(x)`) failed with ``UndefVarError:
+  `plate__ppl_linear_x#k` not defined`` (snag `plate-shared-cal-a6eada71`,
+  Bruno's simulators and dense replays). A grid plate's value of one axis,
+  recomputed only where that axis moves, failed the same way on a grid one
+  cell long on that axis. The chunk now declares these values as a plate
+  program does; results equal the serial reader's.
+
+## 0.2.56
+
+- In a `jax_source` module, a packed matrix (a cell's reshaped block or an
+  entry of a list of data matrices) with one row or one column now
+  broadcasts against a larger array, and the result has that array's shape.
+  In `weights .* table[g, :]`, a 1×k `weights` that `prepare_data` computes
+  per cell is repeated for each gathered row, as in Julia. The same holds
+  for another packed matrix of other sizes, and for a vector or an adjoint
+  vector that is longer than the block's one column or row. Before, each
+  size of the other operand had to be one or the block's, and these
+  broadcasts raised `DimensionMismatch` at run time (since 0.2.5). A
+  data-only range beside gathered rows (0.1.701) therefore failed too. The
+  result's storage is as wide as its widest operand's. A broadcast in which
+  no operand has the result's shape, such as a one-row block against a
+  column of another length, still raises an error at run time: its result
+  has more entries than any operand stores.
+
 ## 0.2.55
 
 - A plate cell that takes the logarithm of a shared exponential,
