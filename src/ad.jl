@@ -2848,6 +2848,16 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     end
 end
 
+# Both derivative checking and explicit warming need inference before the
+# first call, even after a method change. `return_types` asks Julia for the
+# latest world's inference result, running inference on a miss. `code_typed`
+# would rebuild optimized IR even on a hit. Neither the result nor the IR
+# is needed here. Always evaluate the current binding via `invokelatest`.
+function _ad_infer_evaluation(f, types)
+    Base.return_types(f, types)
+    nothing
+end
+
 # `warm = true` compiles the prepared gradient for the exemplar's argument
 # types during preparation rather than at its first evaluation. Inferring the
 # call runs a derivative that the backend builds during type inference
@@ -2863,7 +2873,7 @@ end
 # as it is after the non-allocating seeding call (`_ad_na_seed!`).
 function _ad_warm!(prepared::PreparedADKernel, point::AbstractArray, contexts)
     gradient = similar(point)
-    Base.code_typed(_ad_prepared_value_and_gradient!, Tuple{
+    _ad_infer_evaluation(_ad_prepared_value_and_gradient!, Tuple{
         typeof(prepared),typeof(gradient),typeof(point),typeof(contexts)})
     _ad_warm_evaluation() do
         Base.invokelatest(_ad_prepared_value_and_gradient!,
@@ -2872,7 +2882,7 @@ function _ad_warm!(prepared::PreparedADKernel, point::AbstractArray, contexts)
 end
 
 function _ad_warm!(prepared::PreparedADKernel, point, contexts)
-    Base.code_typed(_ad_prepared_value_and_gradient,
+    _ad_infer_evaluation(_ad_prepared_value_and_gradient,
         Tuple{typeof(prepared),typeof(point),typeof(contexts)})
     _ad_warm_evaluation() do
         Base.invokelatest(_ad_prepared_value_and_gradient,
