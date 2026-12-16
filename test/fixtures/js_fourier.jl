@@ -25,6 +25,19 @@ end
     y = brfft(X, d)
 end
 
+@testset "JavaScript FFT inference stays private" begin
+    ext = Base.get_extension(ReactiveKernels, :ReactiveKernelsAbstractFFTsExt)
+    @test ext !== nothing
+    for (f, args, result) in ((rfft, (Vector{Float64},), Vector{ComplexF64}),
+                              (irfft, (Vector{ComplexF64}, Int), Vector{Float64}),
+                              (brfft, (Vector{ComplexF64}, Int), Vector{Float64}),
+                              ((f, (Vector{T},), Vector{ComplexF64})
+                               for f in (fft, ifft, bfft) for T in (Float64, ComplexF64))...)
+        @test ext._js_fft_return_type(f, args) === result
+        @test which(f, args).module !== ext
+    end
+end
+
 @testset "JavaScript Fourier transforms" begin
     before = Core.Compiler.return_type(fft, Tuple{Vector{ComplexF64}})
     source = ReactiveKernels.js_source(js_transforms; have = (:x, :z), want = TRANSFORMS, name = :transforms,

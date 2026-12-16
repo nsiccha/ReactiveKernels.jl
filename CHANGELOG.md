@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.49
+
+- The AbstractFFTs extension loads on Julia 1.14 again. The private
+  inference methods used by `js_source` now name each Fourier transform
+  with its module qualifier. Native FFT dispatch is unchanged.
+
 ## 0.2.48
 
 - Binding decides a plate branch whose condition reads written numbers alone,

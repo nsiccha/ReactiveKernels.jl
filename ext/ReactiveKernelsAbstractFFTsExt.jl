@@ -217,8 +217,10 @@ end
 
 # `js_source` translates each transform, under any of its three names, with
 # the bundled one-dimensional FFT (`src/js_complex.jl`); no derivative is taken
-# there.
-for (f, kind) in _KINDS, g in (f, Symbol(:_plain_, kind), Symbol(:_native_, kind))
+# there. Julia 1.14 rejects a function object in the overlay definition's
+# name position, so interpolate the qualified name for the public function.
+for (_, kind) in _KINDS,
+        g in (:(AbstractFFTs.$kind), Symbol(:_plain_, kind), Symbol(:_native_, kind))
     if kind in (:irfft, :brfft)
         @eval Base.Experimental.@overlay _JS_FFT_METHODS $g(x::Vector{ComplexF64}, d::Int) =
             Vector{Float64}(undef, d)
