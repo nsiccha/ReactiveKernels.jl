@@ -1298,7 +1298,10 @@ label or cell index by the same row analysis that computes the evaluation:
 a lazy branch contributes both arms, a bound-indexed read its constant
 positions, and a view the parent positions its readers read (constructing a
 view reads none; a typed local that converts a view into a copy reads every
-viewed position). A read nested in a larger expression, `tanh.(view(u, 2:3:8))`,
+viewed position). In a cell, a Julia call that provably leaves a view argument
+unused contributes no positions for it. Other arguments still contribute
+their eager reads, even when the call returns a constant.
+A read nested in a larger expression, `tanh.(view(u, 2:3:8))`,
 contributes its literal positions. A product over a bound sparse factor reads its
 operand at the columns its rows store. A scalar generator sum with `init`
 contributes its visible gathers, including through views, when its domains,

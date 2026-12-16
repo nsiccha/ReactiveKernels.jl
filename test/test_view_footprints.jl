@@ -13,6 +13,96 @@ Base.size(x::ReadVector) = size(x.data)
 Base.IndexStyle(::Type{<:ReadVector}) = IndexLinear()
 Base.getindex(x::ReadVector, i::Int) = (push!(x.reads, i); x.data[i])
 
+ignore_block(block) = 0.0
+@kernel ignored(u::AbstractVector{Float64}, ranges::Vector{UnitRange{Int}},
+                ks::Vector{Int}) = begin
+    terms = plate(ks) do k
+        block = view(u, ranges[k])
+        return ignore_block(block)
+    end
+    return terms
+end
+
+# The leading arguments of a keyword/vararg wrapper are packed into a tuple
+# before the call. Even when the endpoint ignores the block, computing the
+# last argument still reads u[1].
+@inline forward(fs::Tuple, block, shape, k::Int, args::Vararg{Any,N}; kwargs...) where {N} =
+    last(fs)(block, shape, args...; kwargs...)
+constant_endpoint(block, shape, args...) = 0.0
+eager_endpoint(block, shape, scale) = (block[1]; 0.0)
+copy_endpoint(block, shape, scale) = ignore_block(copy(block))
+branch_endpoint(block, shape, scale) = scale > 0 ? 0.0 : sum(block)
+dispatch_endpoint(block, shape, scale) = 0.0
+dispatch_endpoint(block::SubArray, shape, scale) = sum(block)
+@kernel forwarded(u::AbstractVector{Float64}, ranges::Vector{UnitRange{Int}},
+                  ks::Vector{Int}, fs::Tuple) = begin
+    terms = plate(ks) do k
+        shape = ranges[k]
+        block = view(u, shape)
+        scale = u[1]
+        return forward(fs, block, shape, k, scale)
+    end
+    return terms
+end
+
+@testset "an unused view contributes no cell reads" begin
+    ranges = [2:2, 3:4, 5:7, 8:7]
+    ks = collect(eachindex(ranges))
+    u = collect(1.0:7.0)
+    spec = plate_cell(ignored, :terms; index = :t, locality = :error)
+    have = (:u, :ranges, :ks, :t)
+    for bound in (NamedTuple(), (; ranges, ks))
+        q = prepare(spec; have, want = :terms_cell, bound)
+        fp = partition_footprint_kernel(q)
+        for k in ks
+            args = isempty(bound) ? (ranges, ks, k) : (k,)
+            tracked = ReadVector(u)
+            @test q(tracked, args...) == 0.0
+            @test isempty(tracked.reads)
+            @test Base.invokelatest(fp, u, args...).u == Int[]
+            @test partition_footprint(q, u, args...).t === :whole
+        end
+    end
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
+    sizes = map((1, 100)) do n
+        data = (; ranges = repeat(ranges, n), ks = repeat(ks, n))
+        q = prepare(spec; have, want = :terms_cell, bound = data)
+        fp = partition_footprint_kernel(q)
+        @test isempty(Base.invokelatest(fp, u, length(data.ks) - 1).u)
+        nodes(code_expr(fp))
+    end
+    @test sizes[1] == sizes[2]
+
+    spec = plate_cell(forwarded, :terms; index = :t, locality = :error)
+    for endpoint in (constant_endpoint, eager_endpoint, copy_endpoint, branch_endpoint,
+                     dispatch_endpoint)
+        q = prepare(spec; have = (:u, :ranges, :ks, :fs, :t), want = :terms_cell,
+                    bound = (; ranges, ks, fs = (identity, endpoint)))
+        tracked = ReadVector(u)
+        @test q(tracked, 3) == (endpoint === dispatch_endpoint ? sum(u[5:7]) : 0.0)
+        support = partition_footprint(q, u, 3).u
+        @test support == (endpoint === constant_endpoint ? [1] : [1, 5, 6, 7])
+        @test issubset(tracked.reads, support)
+        if endpoint === constant_endpoint
+            @test tracked.reads == [1]
+            ad = prepare_ad(q, AutoEnzyme(; mode = Enzyme.Reverse), u, 3; active = :u)
+            value, gradient = ad_value_and_gradient(ad, u, 3)
+            @test iszero(value)
+            @test all(iszero, gradient)
+        elseif endpoint === branch_endpoint
+            @test q(-u, 3) == -sum(u[5:7])
+            @test partition_footprint(q, -u, 3).u == support
+        end
+    end
+    # One footprint must cover both possible endpoint methods at run time.
+    q = prepare(spec; have = (:u, :ranges, :ks, :fs, :t), want = :terms_cell,
+                bound = (; ranges, ks))
+    fp = partition_footprint_kernel(q)
+    for endpoint in (constant_endpoint, dispatch_endpoint)
+        @test Base.invokelatest(fp, u, (identity, endpoint), 3).u == [1, 5, 6, 7]
+    end
+end
+
 # Each cell reads selected entries of its own block of a packed vector.
 @kernel selected(u::AbstractVector{Float64}, ranges::Vector{UnitRange{Int}},
                  ks::Vector{Int}, picks::Vector{Vector{Int}},

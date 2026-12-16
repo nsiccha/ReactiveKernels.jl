@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.50
+
+- Cell footprints now omit the positions of a view passed to a Julia function
+  that provably ignores it, including through a forwarding wrapper. Eager reads
+  of other arguments, copies and possible reads in branches still count.
+
 ## 0.2.49
 
 - The AbstractFFTs extension loads on Julia 1.14 again. The private

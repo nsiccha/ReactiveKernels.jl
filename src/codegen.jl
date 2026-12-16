@@ -7228,7 +7228,8 @@ Base.@nospecializeinfer function _cell_lowering_setup!(body, @nospecialize(recip
                         via == 0 ? nothing : slices[via]; rows = partition))
                 end
             else
-                program = _footprint_capture_program(plate.kernel.plan, position)
+                program = _footprint_capture_program(plate.kernel.plan, position,
+                                                     (plate, plate_values, windows))
                 if program === nothing
                     _footprint_record!(cid, :whole, nothing)
                 else
