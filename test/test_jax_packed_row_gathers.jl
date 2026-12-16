@@ -103,11 +103,15 @@ fd(native, a, d) = only(rk_fd_gradient(u -> native(only(u), values(d)...), [a]))
                                     data = map(x -> repeat(x, 3), larger)))
     if rk_jax_available()
         native = prepare(gathered_table; have, want = :total)
-        for d in (cells([3, 3]), cells([3, 4]), cells([2, 5]; empty = true))
-            r = evaluate(src, native, 0.7, d)
-            @test r.value ≈ native(0.7, values(d)...) rtol = 1e-12
-            @test r.joint_value ≈ r.value rtol = 1e-12
-            @test r.grad ≈ fd(native, 0.7, d) rtol = 1e-6
+        for plate_layout in (:padded, :chains)
+            layout_src = plate_layout === :padded ? src :
+                jax_source(gathered_table; have, want = :total, data = cells([3, 3]), plate_layout)
+            for d in (cells([3, 3]), cells([3, 4]), cells([2, 5]; empty = true))
+                r = evaluate(layout_src, native, 0.7, d)
+                @test r.value ≈ native(0.7, values(d)...) rtol = 1e-12
+                @test r.joint_value ≈ r.value rtol = 1e-12
+                @test r.grad ≈ fd(native, 0.7, d) rtol = 1e-6
+            end
         end
         # A group past a cell's table raises Julia's BoundsError.
         bad = merge(cells([3, 3]), (; gis = [[1, 2, 3, 4, 1, 2], repeat([2, 1], 4)]))
@@ -125,13 +129,21 @@ end
     @test occursin("_rk_packed_rows(", string(src))
     if rk_jax_available()
         native = prepare(table_rows; have, want = :total)
-        for d in (cells([3, 3]), cells([2, 4]))
-            d = data(d)
-            r = evaluate(src, native, 0.6, d)
-            @test r.value ≈ native(0.6, values(d)...) rtol = 1e-12
-            @test r.joint_value ≈ r.value rtol = 1e-12
-            @test r.grad ≈ fd(native, 0.6, d) rtol = 1e-6
+        for plate_layout in (:padded, :chains)
+            layout_src = plate_layout === :padded ? src :
+                jax_source(table_rows; have, want = :total, data = data(cells([3, 3])), plate_layout)
+            for d in (cells([3, 3]), cells([2, 4]))
+                d = data(d)
+                r = evaluate(layout_src, native, 0.6, d)
+                @test r.value ≈ native(0.6, values(d)...) rtol = 1e-12
+                @test r.joint_value ≈ r.value rtol = 1e-12
+                @test r.grad ≈ fd(native, 0.6, d) rtol = 1e-6
+            end
         end
+        # One row of a cell without rows raises Julia's BoundsError.
+        d = data(cells([2, 5]; empty = true))
+        @test_throws BoundsError native(0.6, values(d)...)
+        @test_throws "BoundsError: index outside packed matrix" evaluate(src, native, 0.6, d)
     else
         @test_skip false
     end
