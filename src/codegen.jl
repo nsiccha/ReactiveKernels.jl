@@ -3998,7 +3998,7 @@ Base.@nospecializeinfer function _plate_branch_with_source_graphs(
         # a local binding from a Box value would change what that name reads.
         record === nothing || _source_native(record) === nothing || return nothing
         captures = record === nothing ? NamedTuple() : _source_captures(record)
-        _kernel_eval_construction(mod, entry, captures)
+        _kernel_construct(mod, entry, captures)
     end
     _KernelBranch(Val(CI), Val(TI), Val(EI), branch.call, branch.condition,
         child(branch.then_arm, entries.then_arm),

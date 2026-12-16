@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.42
+
+- Generated kernel definitions and plate branch graphs rebuilt by `prepare`
+  now share graph assembly instructions. Each build supplies its own values
+  and captures. Read-only lambdas and generators with simple bindings,
+  including filters and nested comprehensions, can run in the world of the
+  function that built the kernel. A lazy generator stays lazy. Julia still
+  lowers scopes that require shared mutable bindings or exception handling.
+
 ## 0.2.41
 
 - Native Julia position batches now collect a custom struct `T` into a

@@ -3607,10 +3607,9 @@ end
 # dynamically and boxes (a 4 × 4 nested sum: 10 allocations per call), though
 # Julia 1.12 infers the same nest concretely.  The loop has no such
 # frame, so a fold the rewrite reaches never re-enters `mapfoldl`, and a nest
-# keeps at most one Base fold.  And a generator is a closure: a recipe whose
-# body holds one is source Julia has to lower itself
-# (`_kernel_source_native_scope`), which a kernel built at run time can only
-# get by evaluating it.  The loop is an ordinary source record.
+# keeps at most one Base fold. The loop needs no generator closure. Generated
+# kernels can also represent a remaining read-only generator as a source
+# record (`_constructor_generator`).
 #
 # The rewrite keeps to terms and conditions that are plain expressions.  One
 # that assigns, declares, returns, jumps, loops, or holds a macro call keeps
@@ -6472,32 +6471,22 @@ end
     _kernel_eval_definition(mod::Module, definition::Expr;
                             latest_world_native_sources=false) -> KernelSpec
 
-Evaluate the stateless `@kernel` definition `definition` (`name(args...) = body`)
-at top level in `mod` and return its `KernelSpec`, binding nothing. This is the
-entry point for program generators that emit kernel definitions as data, such
-as ReactiveKernelsPPL's `build_kernel`.
+Build a stateless `@kernel` definition (`name(args...) = body`) in the scope
+of `mod`, without binding its name. Program generators such as ReactiveKernelsPPL
+supply the same definition they expose for inspection.
 
-It builds the spec `@kernel` builds, but evaluates each recipe closure as its own
-top-level expression in `mod` instead of lowering all of them with the
-construction code. Julia's lowering is quadratic in the number of closures in
-one scope, which the macro bounds by grouping recipes into immediately invoked
-closures, and every such group is then compiled although it runs once. Here
-lowering stays linear and the construction code runs in the top-level
-interpreter, so construction compiles no per-model code. Because closures are
-evaluated in `mod`'s global scope, `definition` cannot capture local variables.
+The expansion's graph-building instructions run with fresh operands and
+locals. Each instruction is shared by call shape across models. A closed
+recipe compiles from its source without defining a closure in `mod`. Julia
+still lowers native scopes such as local functions and `try`, default
+argument closures, and syntax outside the construction vocabulary. During
+image generation any such evaluation uses a module owned by the image.
 
-`latest_world_native_sources` is accepted and ignored (RK 0.1.27): a source
-record (`_KernelSource`) is callable from any world, so no operation has a
-call mode to switch.
-
-While a package image is generated and `mod` belongs to another package, the
-closures are evaluated in a child module of the package being built, whose
-names resolve as in `mod` (see `_kernel_eval_module`), so a downstream
-precompile workload can build generated programs and keep them in its image.
+`latest_world_native_sources` is accepted for compatibility and ignored.
 """
 function _kernel_eval_definition(mod::Module, definition::Expr;
                                  latest_world_native_sources::Bool = false)
-    _kernel_eval_construction(mod, _kernel_definition_construction(mod, definition))
+    _kernel_construct(mod, _kernel_definition_construction(mod, definition))
 end
 
 function _kernel_definition_construction(mod::Module, definition::Expr)
@@ -6511,9 +6500,8 @@ function _kernel_definition_construction(mod::Module, definition::Expr)
     expanded.args[2]
 end
 
-# Evaluate one already-expanded graph construction without compiling its
-# once-only recipe-construction groups. Plate lowering uses this for an arm
-# graph recovered from a constructed endpoint's authored recipe source.
+# Fallback for syntax requiring Julia's own lexical scopes or lowering,
+# such as a local function in a type annotation.
 function _kernel_eval_construction(mod::Module, construction::Expr,
                                    @nospecialize(captures::NamedTuple = NamedTuple()))
     locals = Set{Symbol}()
@@ -6522,8 +6510,8 @@ function _kernel_eval_construction(mod::Module, construction::Expr,
     # Bare exact callees are construction values rather than recipe closures;
     # they read the same lexical environment as the separately built closures.
     bindings = Any[Expr(:(=), name, QuoteNode(value)) for (name, value) in pairs(captures)]
-    Core.eval(mod, Expr(:let, Expr(:block, bindings...),
-                        _kernel_toplevel_construction(construction, mod, locals, captures)))
+    body = _kernel_toplevel_construction(construction, mod, locals, captures)
+    _constructor_eval(mod, Expr(:let, Expr(:block, bindings...), body))
 end
 
 # While a package image is generated, Julia refuses evaluation into a module of
@@ -6549,7 +6537,7 @@ function _kernel_scope_module(parent::Module, mod::Module, construction::Expr)
     # The construction may read bindings `mod` gained just before it was built.
     aliases = Base.invokelatest(_kernel_scope_aliases, mod, names)
     push!(aliases, Expr(:const, Expr(:(=), _KERNEL_SCOPE_ORIGIN, mod)))
-    Core.eval(parent, Expr(:module, false, gensym(nameof(mod)), Expr(:block, aliases...)))
+    _constructor_eval(parent, Expr(:module, false, gensym(nameof(mod)), Expr(:block, aliases...)))
 end
 
 # The module a scope module stands in for, or `mod` itself. A generated body
@@ -6667,7 +6655,7 @@ function _kernel_toplevel_construction(@nospecialize(ex), mod::Module, locals::S
         bindings = Any[Expr(:(=), name, QuoteNode(getfield(captures, name)))
                        for name in names]
         closure = isempty(bindings) ? ex : Expr(:let, Expr(:block, bindings...), ex)
-        return Expr(:call, GlobalRef(Core, :eval), mod, QuoteNode(closure))
+        return Expr(:call, GlobalRef(@__MODULE__, :_constructor_eval), mod, QuoteNode(closure))
     end
     args = Vector{Any}(undef, length(ex.args))
     for (index, arg) in enumerate(ex.args)

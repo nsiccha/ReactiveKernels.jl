@@ -657,10 +657,8 @@ end
         @test _authored_scan_allocated(values, xs, w) == _authored_scan_allocated(similar, xs)
     end
 
-    # A recipe that holds such a fold is an ordinary source record, so a
-    # generated definition builds without defining a method: the world counter
-    # does not move.  With a generator left in the recipe (two `for` clauses)
-    # Julia has to lower a closure, and it does.
+    # Both the loop and the generator left in a two-dimensional product
+    # build without defining a method.
     constructors = ReactiveKernels._KernelConstructors(F)
     built(definition) = (counter = Base.get_world_counter();
         spec = ReactiveKernels._kernel_eval_definition(constructors, definition);
@@ -692,7 +690,7 @@ end
         total = sum(i * j for i in 1:n, j in 1:m)
         return total
     end))
-    @test defined > 0
+    @test defined == 0
     @test prepare(spec)(2, 3) === 18
 end
 

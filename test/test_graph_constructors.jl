@@ -33,6 +33,49 @@ end
     @test !occursin("graph_source", string(code_expr(f)))
     @test any(r -> occursin(".+", string(r.source)), plan(model).recipes)
 end
+
+@kernel doubled(x) = x .* 2
+function selected_graph(tag, ports)
+    ports == (:x,) || error("unexpected graph boundary")
+    tag == 2 ? doubled : piece
+end
+function ReactiveKernels._kernel_resolve_graph_constructor(
+        ::typeof(selected_graph), arguments, mod::Module)
+    length(arguments) == 2 || return nothing
+    tag, ports = arguments
+    tag isa Int && Meta.isexpr(ports, :tuple) && all(a -> a isa QuoteNode, ports.args) ||
+        return nothing
+    selected_graph(tag, Tuple(a.value for a in ports.args))
+end
+
+@testset "generated definitions splice the selected graph on each build" begin
+    RK = ReactiveKernels
+    cache = RK._KernelConstructors(@__MODULE__)
+    select = GlobalRef(@__MODULE__, :selected_graph)
+    before = RK._construction_evaluations()
+    world = Base.get_world_counter()
+    # Change a literal while keeping all authored names (the expansion
+    # fingerprint includes even a quoted symbol).
+    for (tag, expected) in ((1, 7.0), (2, 10.0), (1, 7.0))
+        def = :(generated(x::Vector{Float64}) = begin
+            y = ($select($tag, (:x,)))(x)
+            return sum(y)
+        end)
+        kernel = prepare(RK._kernel_eval_definition(cache, def))
+        @test kernel([2.0, 3.0]) == expected
+        @test !occursin("selected_graph", string(code_expr(kernel)))
+    end
+    @test length(cache.thunks) == 1
+    calls = ordinary_calls[]
+    def = :(deferred(x::Float64) = ordinary_source()(x))
+    kernel = prepare(RK._kernel_eval_definition(cache, def))
+    @test ordinary_calls[] == calls
+    @test kernel(2.0) == 2.0
+    @test ordinary_calls[] == calls + 1
+    @test RK._construction_evaluations() == before
+    @test Base.get_world_counter() == world
+end
+
 @noinline function child_revision_only()
     child = deepcopy(piece)
     kernel_revision(child), WeakRef(child.graph)

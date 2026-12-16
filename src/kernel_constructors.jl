@@ -1,13 +1,24 @@
+# One assembly instruction. `run(frame, operands, indices, slots)` reads build
+# local `j` as `frame[slots[j]]` and operand `j` as `operands[indices[j]]`.
+struct _BuildStep
+    run::Any
+    indices::Vector{Int}
+    slots::Vector{Int}
+end
+
 # A generator may repeatedly build the same program with fresh helper graphs.
-# Retain the lowered top-level instructions for a few programs in its own
-# evaluation module. Never retain the arguments, graph, or recipe closures.
+# Keep the instructions for a few assembly shapes, never their operands,
+# graphs or recipe closures. The generator's module fixes name resolution.
 struct _KernelConstructors
     mod::Module
-    thunks::Dict{Expr,Expr}
+    thunks::Dict{Expr,Tuple{Vector{_BuildStep},Int}}
     lock::ReentrantLock
 end
-_KernelConstructors(mod::Module) = _KernelConstructors(mod, Dict{Expr,Expr}(), ReentrantLock())
+_KernelConstructors(mod::Module) =
+    _KernelConstructors(mod, Dict{Expr,Tuple{Vector{_BuildStep},Int}}(), ReentrantLock())
 
+# Older ReactiveKernelsPPL constructor tests check that a build leaves the
+# caller's task-local inputs untouched. The steps now take operands directly.
 const _CONSTRUCTOR_INPUTS = gensym(:constructor_inputs)
 const _CONSTRUCTOR_ARGUMENT = gensym(:constructor_argument)
 _constructor_inputs() = task_local_storage(_CONSTRUCTOR_INPUTS)::Vector{Any}
@@ -15,6 +26,19 @@ _constructor_inputs() = task_local_storage(_CONSTRUCTOR_INPUTS)::Vector{Any}
 function _constructor_input!(inputs, @nospecialize(value))
     push!(inputs, value)
     Expr(:call, GlobalRef(Base, :getindex), _CONSTRUCTOR_ARGUMENT, length(inputs))
+end
+
+# An evaluation need not define a binding or advance Julia's world counter.
+# Count the escapes to Julia separately, including a native recipe in a replay.
+const _CONSTRUCTION_EVALUATIONS = Threads.Atomic{Int}(0)
+_construction_evaluations() = _CONSTRUCTION_EVALUATIONS[]
+function _constructor_eval(mod::Module, ex::Expr)
+    Threads.atomic_add!(_CONSTRUCTION_EVALUATIONS, 1)
+    Core.eval(mod, ex)
+end
+
+function _constructor_closure(mod::Module, source::Expr)
+    _constructor_eval(_kernel_eval_module(mod, source), source)
 end
 
 # In a generated recipe, an anonymous function that only reads its
@@ -101,12 +125,20 @@ end
 _constructor_can_lift(source) =
     !_kernel_fold_term_escapes(source.args[2]) && _constructor_simple_binders(source)
 
-# _kernel_eval_construction evaluates recipe closures at top level, so they
-# have no lexical captures. An ordinary source record takes its implementation
-# from the source itself. Only a native Julia scope needs the closure value.
-function _constructor_source(source::Expr, mod::Module)
-    f = _kernel_source_native_scope(source.args[2]) ? Core.eval(mod, source) : nothing
-    _kernel_source_function(f, source, mod)
+# RKPPL also uses the two-argument form to bind a data-only generator.
+# A recovered branch supplies the free fields of the original closure.
+Base.@nospecializeinfer function _constructor_source(
+        source::Expr, mod::Module, @nospecialize(captures::NamedTuple = NamedTuple()))
+    if _kernel_source_native_scope(source.args[2])
+        params, body = source.args
+        if !_constructor_can_lift(source)
+            return _kernel_source_function(_constructor_closure(mod, source), source, mod)
+        end
+        locals = Set{Symbol}(keys(captures))
+        union!(locals, Meta.isexpr(params, :tuple) ? params.args : (params,))
+        source = Expr(:->, params, _constructor_lift(body, locals, mod))
+    end
+    _kernel_compiled_source(captures, source, mod)
 end
 
 struct _UnsupportedConstructor <: Exception end
@@ -123,7 +155,22 @@ function _constructor_call(callee)
     startswith(name, "_kernel_") || startswith(name, "_Kernel")
 end
 
-function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=false, scope=nothing)
+# An opt-in graph constructor such as `source(:piece)(x)` is the one case
+# where _kernel_operation_body puts the original call head, itself a call,
+# directly in _kernel_add!'s operation slot. The expander has already
+# resolved it to a KernelSpec. Run the constructor with this build's operands
+# at the same point as the expansion. Its arguments still use the ordinary
+# construction vocabulary. A staged splice uses _bind_build_calls instead.
+function _constructor_graph_call(x)
+    x.head === :call && length(x.args) >= 9 &&
+        first(x.args) === GlobalRef(@__MODULE__, :_kernel_add!) || return false
+    op, source = x.args[5], x.args[9]
+    Meta.isexpr(op, :call) && source isa QuoteNode && Meta.isexpr(source.value, :call) &&
+        isequal(op, first(source.value.args))
+end
+
+function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=false,
+                           @nospecialize(captures::NamedTuple = NamedTuple()), graph_call=false)
     x isa LineNumberNode && return x
     x === _CONSTRUCTOR_ARGUMENT && throw(_UnsupportedConstructor())
     x isa Symbol && return x
@@ -137,7 +184,7 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=
     end
     x isa Expr || return _constructor_input!(inputs, x)
     _kernel_is_group_call(x) &&
-        return _constructor_form(x.args[1].args[2], inputs, locals, mod, stage_sources, scope)
+        return _constructor_form(x.args[1].args[2], inputs, locals, mod, stage_sources, captures)
     if Meta.isexpr(x, :call, 4) && x.args[1] === GlobalRef(@__MODULE__, :_kernel_source_function)
         f, source, quoted_scope = x.args[2], x.args[3], x.args[4]
         if Meta.isexpr(f, :->, 2) && source isa QuoteNode && isequal(f, source.value) &&
@@ -146,25 +193,34 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=
             if stage_sources
                 _kernel_source_native_scope(f.args[2]) && throw(_UnsupportedConstructor())
                 # Compile the closed leaf once. Each replay creates its own recipe.
-                return _constructor_input!(inputs, _kernel_source_function(nothing, f, mod))
+                return _constructor_input!(inputs, _kernel_compiled_source(NamedTuple(), f, mod))
             end
-            source_input = _constructor_input!(inputs, f)
-            eval_mod = scope === nothing ? mod : _constructor_input!(inputs, scope)
-            return Expr(:call, GlobalRef(@__MODULE__, :_constructor_source), source_input, eval_mod)
+            captured = if isempty(captures)
+                NamedTuple()
+            else
+                # A native closure needs actual lexical bindings, including
+                # shared boxes. Leave those to Julia before any step runs.
+                _kernel_source_native_scope(f.args[2]) && !_constructor_can_lift(f) &&
+                    throw(_UnsupportedConstructor())
+                names = _kernel_free_ports(f, Set{Symbol}(keys(captures)))
+                NamedTuple{Tuple(names)}(Tuple(getfield(captures, name) for name in names))
+            end
+            return Expr(:call, GlobalRef(@__MODULE__, :_constructor_source),
+                        _constructor_input!(inputs, f), _constructor_input!(inputs, mod),
+                        _constructor_input!(inputs, captured))
         end
     end
     if x.head === :->
         _kernel_mentions_any(x, locals) && throw(_UnsupportedConstructor())
-        stage_sources && throw(_UnsupportedConstructor())
-        eval_mod = scope === nothing ? mod : _constructor_input!(inputs, scope)
-        return Expr(:call, GlobalRef(Core, :eval), eval_mod, _constructor_input!(inputs, x))
+        (stage_sources || !isempty(captures)) && throw(_UnsupportedConstructor())
+        return Expr(:call, GlobalRef(@__MODULE__, :_constructor_closure),
+                    _constructor_input!(inputs, mod), _constructor_input!(inputs, x))
     elseif Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
-        return Expr(:., _constructor_form(x.args[1], inputs, locals, mod, stage_sources, scope), x.args[2])
+        return Expr(:., _constructor_form(x.args[1], inputs, locals, mod, stage_sources, captures), x.args[2])
     elseif x.head === :call
-        _constructor_call(first(x.args)) || throw(_UnsupportedConstructor())
+        graph_call || _constructor_call(first(x.args)) || throw(_UnsupportedConstructor())
     elseif x.head === :(=)
-        # A short-form function definition lowers a fresh closure type. Its
-        # definition cannot run twice from the same lowered thunk.
+        # A short-form function definition needs Julia's lexical scope.
         lhs = first(x.args)
         lhs isa Symbol || Meta.isexpr(lhs, :ref) || throw(_UnsupportedConstructor())
     end
@@ -173,39 +229,57 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=
     # lowering. Decide eligibility before executing any instructions.
     x.head in (:let, :block, :(=), :ref, :call, :curly, :vect, :tuple, :parameters,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
-    Expr(x.head, Any[_constructor_form(a, inputs, locals, mod, stage_sources, scope) for a in x.args]...)
+    splice = !stage_sources && _constructor_graph_call(x)
+    Expr(x.head, Any[_constructor_form(a, inputs, locals, mod, stage_sources, captures,
+                                        splice && i == 5) for (i, a) in enumerate(x.args)]...)
 end
 
 function _kernel_eval_definition(cache::_KernelConstructors, definition::Expr)
-    mod = cache.mod
-    construction = _kernel_definition_construction(mod, definition)
-    _image_target_module() === nothing || return _kernel_eval_construction(mod, construction)
-    locals = _kernel_construction_locals!(Set{Symbol}(), construction)
-    inputs = Any[]
-    body = try
-        _constructor_form(construction, inputs, locals, mod)
-    catch err
-        err isa _UnsupportedConstructor || rethrow()
-        return _kernel_eval_construction(mod, construction)
-    end
-    # RK names its graph-building locals by definition and position. Keep
-    # those names verbatim: a symbol can also name a keyword or a global.
-    binding = Expr(:(=), _CONSTRUCTOR_ARGUMENT, Expr(:call, GlobalRef(@__MODULE__, :_constructor_inputs)))
-    form = Expr(:let, binding, body)
-    thunk = lock(cache.lock) do
+    _kernel_construct(cache.mod, _kernel_definition_construction(cache.mod, definition);
+                      cache)
+end
+
+function _construction_steps(mod, form, cache)
+    # A downstream image owns its generated instructions. Do not retain
+    # these in another package's cache.
+    (cache === nothing || _image_target_module() !== nothing) && return _build_steps(mod, form)
+    lock(cache.lock) do
         existing = get(cache.thunks, form, nothing)
         existing === nothing || return existing
-        lowered = Meta.lower(mod, form)
-        Meta.isexpr(lowered, :thunk) || return nothing
-        # A backend can construct several related programs per fit. Keep a
-        # bounded working set even in a service that sees unrelated models.
+        steps = _build_steps(mod, form)
         length(cache.thunks) >= 8 && empty!(cache.thunks)
-        cache.thunks[form] = lowered
+        cache.thunks[form] = steps
     end
-    thunk === nothing && return _kernel_eval_construction(mod, construction)
-    # Julia's top-level interpreter takes a thunk with no arguments. Dynamic
-    # scope restores the caller's vector on nested builds and on exceptions.
-    task_local_storage(() -> Core.eval(mod, thunk), _CONSTRUCTOR_INPUTS, inputs)
+end
+
+function _construction_form(mod, construction, @nospecialize(captures::NamedTuple))
+    locals = _kernel_construction_locals!(Set{Symbol}(), construction)
+    operands = Any[]
+    form = _constructor_form(construction, operands, locals, mod, false, captures)
+    if !isempty(captures)
+        # Exact callees can also be bare construction values. Put their
+        # bindings in this build's frame, not in the shared instruction.
+        bindings = Any[Expr(:(=), name, _constructor_input!(operands, value))
+                       for (name, value) in pairs(captures)]
+        form = Expr(:let, Expr(:block), Expr(:block, bindings..., form))
+    end
+    form, operands
+end
+
+# Use the same assembly instructions as staged builds. Decide whether the
+# expansion fits before executing any instruction: a throwing constructor
+# may already have read or changed caller state and must never be retried.
+function _kernel_construct(mod::Module, construction::Expr,
+                           @nospecialize(captures::NamedTuple = NamedTuple()); cache=nothing)
+    local steps, local_count, operands
+    try
+        form, operands = _construction_form(mod, construction, captures)
+        steps, local_count = _construction_steps(mod, form, cache)
+    catch err
+        err isa _UnsupportedConstructor || rethrow()
+        return _kernel_eval_construction(mod, construction, captures)
+    end
+    _run_build_steps(steps, local_count, operands)
 end
 
 # The generator can stage a direct positional call by its port types alone.
@@ -285,14 +359,6 @@ function _bind_build_calls(x, seen)
     end
     _build_call_slot(x) === nothing || throw(_UnsupportedConstructor())
     Expr(x.head, Any[_bind_build_calls(a, seen) for a in x.args]...)
-end
-
-# One assembly instruction. `run(frame, operands, indices, slots)` reads build
-# local `j` as `frame[slots[j]]` and operand `j` as `operands[indices[j]]`.
-struct _BuildStep
-    run::Any
-    indices::Vector{Int}
-    slots::Vector{Int}
 end
 
 # What a range of instructions built in the last replay that ran them: the
@@ -383,7 +449,7 @@ _build_statements(x::Expr) =
 function _build_assigned!(names, @nospecialize(x))
     x isa Expr || return names
     Meta.isexpr(x, :(=), 2) && x.args[1] isa Symbol && push!(names, x.args[1])
-    for a in x.args
+    for a in _program_evaluated(x)
         _build_assigned!(names, a)
     end
     names
@@ -523,6 +589,13 @@ function _build_step_form(x, slot, indices, slots)
     # A keyword's name is not a read; `f(; a)` passes the value of `a` as `a`.
     Meta.isexpr(x, :kw, 2) && x.args[1] isa Symbol &&
         return Expr(:kw, x.args[1], _build_step_form(x.args[2], slot, indices, slots))
+    # A branch capture can share a name with a field of the split metadata.
+    # Only the field value reads the frame.
+    if x.head === :tuple && any(a -> Meta.isexpr(a, :(=), 2), x.args)
+        return Expr(:tuple, Any[Meta.isexpr(a, :(=), 2) ?
+            Expr(:(=), a.args[1], _build_step_form(a.args[2], slot, indices, slots)) :
+            _build_step_form(a, slot, indices, slots) for a in x.args]...)
+    end
     if x.head === :parameters
         return Expr(:parameters, Any[a isa Symbol && haskey(slot, a) ?
             Expr(:kw, a, _build_step_form(a, slot, indices, slots)) :
@@ -964,12 +1037,7 @@ end
 # assembling its result. All source records, modules, values and types from
 # this invocation travel in operands. Only the instruction form is reusable.
 function _current_build_form(mod, definition)
-    construction = _kernel_definition_construction(mod, definition)
-    locals = _kernel_construction_locals!(Set{Symbol}(), construction)
-    operands = Any[]
-    scope = _kernel_eval_module(mod, construction)
-    form = _constructor_form(construction, operands, locals, mod, false, scope)
-    form, operands
+    _construction_form(mod, _kernel_definition_construction(mod, definition), NamedTuple())
 end
 
 function _current_build_operation(mod, rhs, @nospecialize(f))
@@ -978,7 +1046,7 @@ function _current_build_operation(mod, rhs, @nospecialize(f))
     op = _kernel_operation(rhs, deps, Set(deps); mod)
     args = Any[]
     form = _constructor_form(op, args, Set{Symbol}(), mod, true)
-    Base.invokelatest(_build_callable(mod, form), args)
+    _build_callable(mod, form)(args)
 end
 
 function _replay_build(entry::_BuildConstructor, mod, calls)
@@ -1017,8 +1085,10 @@ end
 function _run_build_steps(steps, local_count, args, memos=_BuildMemo[])
     frame = Vector{Any}(undef, local_count)
     result = nothing
-    execute(j) = (step = steps[j];
-                  Base.invokelatest(step.run, frame, args, step.indices, step.slots))
+    function execute(j)
+        step = steps[j]
+        step.run(frame, args, step.indices, step.slots)
+    end
     # The instructions build this definition's graphs and nothing else holds
     # them yet: nested kernel calls find their keyed recipes by key.
     _with_assembly_tables() do
