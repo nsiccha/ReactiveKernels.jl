@@ -31,7 +31,14 @@
 # kernel call) with its own step sizes, 32 lanes per program; only those 32
 # wait for each other. Both implementations use the same Dopri5 tableau,
 # first step, sensitivity error norm, PID control, dense output, output budget
-# and failed-trial guard. The right-hand
+# and failed-trial guard. They differ in how a step's start is held: diffrax
+# holds one value of the module's float type, so no step is shorter than that
+# type's spacing at t, while each lane holds an unevaluated sum of two
+# (`_rk_time_add`) and a step length. A float32 solve whose error control
+# needs a step shorter than float32's spacing at t (2^-23 t: a kink in the
+# right-hand side or in a first variation's forcing, or a fast transient, late
+# in a long span) fails in diffrax as status 3; the lanes take it, as a
+# float64 solve does (snag float32-dopri5-l-54677538). The right-hand
 # side runs from its traced jaxpr one state element at a time
 # (`_rk_soa_eval`), as Triton's power-of-two blocks require. Gradients are
 # forward-mode sensitivities: the kernel carries the tangents of the perturbed
@@ -465,6 +472,20 @@ def _rk_lane_rms(xs):
     return jnp.sqrt(_functools.reduce(lambda a, b: a + b, [x * x for x in xs])) / float(np.sqrt(len(xs)))
 
 
+def _rk_time_add(hi, lo, d):
+    # (hi + lo) + d as an unevaluated sum of two floats, the high part and a
+    # low part of at most half its spacing (Knuth's two-sum, then the fast
+    # two-sum): a lane's step start, so a step shorter than the float type's
+    # spacing at t still advances the time. It has no product a fused
+    # multiply-add could absorb. The low part carries no derivative: the high
+    # part's is that of the exact sum.
+    s = hi + d
+    bb = s - hi
+    e = jax.lax.stop_gradient((hi - (s - bb)) + (d - bb) + lo)
+    h = s + e
+    return h, jax.lax.stop_gradient(e - (h - s))
+
+
 def _rk_lane_any(m):
     return jnp.max(m.astype(jnp.int32)) > 0
 
@@ -631,19 +652,20 @@ def _rk_lane_kernel(spec, rows):
                             out_axes=(None, 0, None))(tangents)
 
         def init(dv):
+            # A step starts at thi + tlo (`_rk_time_add`) and spans dt.
             t0, t1 = get(dv, T0), get(dv, T1)
-            return (t0, jnp.minimum(t0 + dt0, t1), [get(dv, s) for s in range(S)]), None
+            return (t0, jnp.zeros_like(t0), jnp.minimum(t0 + dt0, t1) - t0, [get(dv, s) for s in range(S)]), None
 
         dvp = {r: x[r] for r in pert}
         if K and pert:
-            (tprev, tnext, y), dstate, _ = jvp(init, (dvp,), ({r: seed[r] for r in pert},))
+            (thi, tlo, dt, y), dstate, _ = jvp(init, (dvp,), ({r: seed[r] for r in pert},))
         else:
-            (tprev, tnext, y), _ = init(dvp)
-            dstate = (zeros_k, zeros_k, [zeros_k] * S) if K else None
+            (thi, tlo, dt, y), _ = init(dvp)
+            dstate = (zeros_k, zeros_k, zeros_k, [zeros_k] * S) if K else None
         f0 = [jnp.zeros(lane, dtype) for _ in range(S)]
         df0 = [zeros_k] * S if K else None
-        state = (tprev, tnext, y, f0)
-        dstate = (dstate[0], dstate[1], dstate[2], df0) if K else None
+        state = (thi, tlo, dt, y, f0)
+        dstate = (dstate[0], dstate[1], dstate[2], dstate[3], df0) if K else None
         first = jnp.ones(lane, jnp.bool_)
         count = jnp.zeros(lane, jnp.int32)
         target = jnp.zeros(lane, jnp.int32)
@@ -654,17 +676,16 @@ def _rk_lane_kernel(spec, rows):
         control = ([basis(i) for i in range(S)], [jnp.zeros((directions, BL), dtype)] * S)
 
         def step(st, dv, flags, control):
-            tprev, tnext, y, f0 = st
+            thi, tlo, dt, y, f0 = st
             y = y + control[0]
             f0 = f0 + control[1]
             count, target, saved, any_first = flags
             t1 = get(dv, T1)
-            dt = tnext - tprev
-            f0 = jax.lax.cond(any_first, lambda: rhs(tprev, y, dv), lambda: f0)
+            f0 = jax.lax.cond(any_first, lambda: rhs(thi + tlo, y, dv), lambda: f0)
             k = [[v * dt for v in f0]]
             for a, c in zip(_RK_DOPRI5_A, _RK_DOPRI5_C):
                 yi = [v + _rk_lane_dot(a, stages) for v, stages in zip(y, zip(*k))]
-                fi = rhs(tprev + c * dt, yi, dv)
+                fi = rhs(thi + (tlo + c * dt), yi, dv)
                 k.append([v * dt for v in fi])
             y1, f1 = yi, fi
             err = [_rk_lane_dot(_RK_DOPRI5_E, stages) for stages in zip(*k)]
@@ -682,20 +703,25 @@ def _rk_lane_kernel(spec, rows):
             keep = scaled < 1
             factor = jax.lax.stop_gradient(jnp.clip(0.9 * (1 / scaled) ** (1 / 5), jnp.where(keep, 1.0, 0.2),
                                                     jnp.where(keep, 10.0, 0.9)))
-            dtn = (tnext - tprev) * factor
-            next_t0 = jnp.where(keep, tnext, tprev)
-            next_t1 = _rk_next_trial_time(keep, tprev, tnext, next_t0 + dtn)
+            dtn = dt * factor
+            # A rejected step's retry is strictly shorter.
+            dtn = jnp.where(~keep & (dtn >= dt), jnp.nextafter(dt, jnp.zeros_like(dt)), dtn)
+            ahi, alo = _rk_time_add(thi, tlo, dt)
+            shi, slo = jnp.where(keep, ahi, thi), jnp.where(keep, alo, tlo)
             # the per-output step budget, and unusable states or steps
             count = jnp.where(saved == target, count, 0)
             count = jnp.where(keep, count + 1, count)
-            unusable = ~jnp.isfinite(next_t1 - next_t0) | (next_t1 <= next_t0)
-            unstable = ~_rk_lane_all([jnp.isfinite(v) for v in y[:S]]) | ((next_t0 < t1) & unusable)
+            before = (shi < t1) | ((shi == t1) & (slo < 0))
+            unusable = ~jnp.isfinite(dtn) | (dtn <= 0)
+            unstable = ~_rk_lane_all([jnp.isfinite(v) for v in y[:S]]) | (before & unusable)
             code = jnp.where(unstable, _RK_FAILED, jnp.where(count > limit, _RK_BUDGET, _RK_OK))
             code = jnp.where(keep & ~finite, _RK_FAILED, code)
-            tprev_new = jnp.minimum(next_t0, t1)
-            tclip = jnp.where(keep, t1, tprev_new + 0.5 * (t1 - tprev_new))
-            tnext_new = jnp.where(next_t1 > floor, tclip, next_t1)
-            code = jnp.where(~keep & ((tnext_new >= tnext) | (tnext_new <= tprev)), _RK_FAILED, code)
+            # Stop at t1. A step that would end past `floor` ends at t1, or its
+            # retry halves the distance there.
+            shi, slo = jnp.where(before, shi, t1), jnp.where(before, slo, jnp.zeros_like(slo))
+            remaining = (t1 - shi) - slo
+            dt_new = jnp.where(dtn > (floor - shi) - slo, jnp.where(keep, remaining, 0.5 * remaining), dtn)
+            code = jnp.where(~keep & ((dt_new >= dt) | (dt_new <= 0)), _RK_FAILED, code)
             # dense output over the step just taken
             dense = []
             for s in range(S):
@@ -705,13 +731,13 @@ def _rk_lane_kernel(spec, rows):
                 dense.append(_rk_dopri_dense(y[s], stages[0], stages[-1], end, mid))
             ys = [jnp.where(keep, a, b) for a, b in zip(y1, y)]
             fs = [jnp.where(keep, a, b) for a, b in zip(f1, f0)]
-            new = (tprev_new, tnext_new, ys[:S], fs[:S])
-            return (new, (tprev, tnext, dense)), (keep, count, saved, code, (ys[S:], fs[S:]))
+            new = (shi, slo, dt_new, ys[:S], fs[:S])
+            return (new, (thi, tlo, dt, dense)), (keep, count, saved, code, (ys[S:], fs[S:]))
 
         def interp(span, t):
-            tprev, tnext, dense = span
-            same = tprev == tnext
-            theta = jnp.where(same, 0.0, t - tprev) / jnp.where(same, 1.0, tnext - tprev)
+            thi, tlo, dt, dense = span
+            same = dt == 0
+            theta = jnp.where(same, 0.0, (t - thi) - tlo) / jnp.where(same, 1.0, dt)
             out = []
             for cs in dense:
                 v = jnp.zeros_like(theta)
@@ -721,8 +747,8 @@ def _rk_lane_kernel(spec, rows):
             return out, None
 
         def live_of(c):
-            (tprev, tnext, y, f0), dst, control, first, count, target, saved, code, nsteps = c
-            return (tprev < x[T1]) & (code == _RK_OK)
+            (thi, tlo, dt, y, f0), dst, control, first, count, target, saved, code, nsteps = c
+            return ((thi < x[T1]) | ((thi == x[T1]) & (tlo < 0))) & (code == _RK_OK)
 
         def cond_fun(c):
             return _rk_lane_any(live_of(c))
@@ -743,13 +769,13 @@ def _rk_lane_kernel(spec, rows):
             control = jax.tree.map(sel, new_control, control)
             if K:
                 dst = jax.tree.map(lambda a, b: jnp.where(live[None, :], a, b), dnew, dst)
-            # save every requested output in (tprev, tnext] of an accepted step
+            # save every requested output in the span of an accepted step
             saving = live & keep
-            span_end = span[1]
 
             def pending(sv):
                 safe = jnp.minimum(sv, W - 1)
-                return saving & (sv < W) & (xd_ref[TS + safe, cols] <= span_end)
+                # the output time at or before the step's end (thi + tlo) + dt
+                return saving & (sv < W) & ((xd_ref[TS + safe, cols] - span[0]) - span[1] <= span[2])
 
             def save_cond(sv):
                 return _rk_lane_any(pending(sv))
