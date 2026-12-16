@@ -5,6 +5,12 @@
 # computes such a recipe once above its loop whenever it has cells, so the
 # decision reads the value there and moves, drops and repeats no call.
 #
+# Except behind a statement of the cell that may throw or has an effect: there
+# the plate as written computes an invariant that may too at its first cell,
+# after that cell's statements ahead of it (`_plate_late_invariants`). A value
+# computed there is not decided, and such an invariant ahead of a decided
+# value stays with the first cell.
+#
 # The cells of an arm run alone only where the arm does what the cell's own
 # call of it does, in the same place (`_plate_arm_alone`): its arguments read
 # once and in the cell's order, every statement run and in its order. An arm
@@ -19,7 +25,8 @@
 # both arms, for a plate without cells, and with any one statement throwing.
 # A value declared a `Bool` is converted where it is assigned (ReactiveKernels
 # 0.1.443), so the decision reads the converted value, and a number that is no
-# `Bool` raises there, above the cells. A summed plate takes the seed of its total ahead of the named
+# `Bool` raises there: above the cells, or at the first cell where the value
+# is computed there. A summed plate takes the seed of its total ahead of the named
 # value, and also when it has no cells, as the undecided plate does.
 module PlateSharedValueTests
 using ReactiveKernels, DifferentiationInterface, Test
@@ -414,7 +421,68 @@ end
 
 # A value declared a `Bool` that is another number when the plate runs: one
 # that converts (`1`), and one that does not (`2`). The twins compare the
-# value, so the plate does not decide their branch.
+# value, so the plate does not decide their branch. Assigned ahead of the
+# cell's own statement, the value is computed above the cells.
+@kernel mistyped_first(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        positive::Bool = integer(si)
+        ahead_value = ahead(xi)
+        value = if positive
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+@kernel mistyped_first_undecided(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        positive::Bool = integer(si)
+        ahead_value = ahead(xi)
+        value = if positive == true
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+@kernel unconvertible_first(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        positive::Bool = integer_two(si)
+        ahead_value = ahead(xi)
+        value = if positive
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+@kernel unconvertible_first_undecided(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        positive::Bool = integer_two(si)
+        ahead_value = ahead(xi)
+        value = if positive == true
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value
+    end
+    return cells
+end
+
+# The same values behind the cell's own statement, which has an effect. The
+# call and the conversion may raise, so the plate as written computes the
+# value at its first cell, after that statement.
 @kernel mistyped(xs::Vector{Float64}, scale::Float64) = begin
     cells = plate(xs, scale) do xi, si
         ahead_value = ahead(xi)
@@ -468,6 +536,41 @@ end
             -xi
         end
         value + ahead_value
+    end
+    return cells
+end
+
+# An invariant with an effect behind the cell's own statement, ahead of a
+# value that can neither raise nor have an effect. The plate as written
+# computes the invariant at its first cell, after that statement, and the
+# value above its loop.
+@kernel late_ahead(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        ahead_value = ahead(xi)
+        later = after(si)
+        positive::Bool = si > 0
+        value = if positive
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value + later
+    end
+    return cells
+end
+@kernel late_ahead_undecided(xs::Vector{Float64}, scale::Float64) = begin
+    cells = plate(xs, scale) do xi, si
+        ahead_value = ahead(xi)
+        later = after(si)
+        positive::Bool = si > 0
+        value = if positive == true
+            v = moved(xi, si)
+            v + si
+        else
+            -xi
+        end
+        value + ahead_value + later
     end
     return cells
 end
@@ -980,26 +1083,65 @@ end
     rows = [0.25, 0.5, 1.5]
     # `1` is `true` for every scale: the decision takes the arm the cells as
     # written take, after the same calls.
-    k = prepare(mistyped; have = (:xs, :scale), want = :cells)
-    written = prepare(mistyped_undecided; have = (:xs, :scale), want = :cells)
+    k = prepare(mistyped_first; have = (:xs, :scale), want = :cells)
+    written = prepare(mistyped_first_undecided; have = (:xs, :scale), want = :cells)
     @test loops(k) == 3
     for scale in (2.0, -2.0)
         run = observed(k, rows, scale)
         @test run.result isa Vector{Float64}
+        @test run.seen == [:integer; repeat([:ahead, :cell], 3)]
         @test agree(run, observed(written, rows, scale))
         @test agree(observed(k, Float64[], scale), observed(written, Float64[], scale))
         @test isempty(observed(k, Float64[], scale).seen)
     end
     # `2` is no `Bool`: the assignment raises above the cells, before any
     # cell's own statement, in the decided plate as in the one as written.
-    k = prepare(unconvertible; have = (:xs, :scale), want = :cells)
-    written = prepare(unconvertible_undecided; have = (:xs, :scale), want = :cells)
+    k = prepare(unconvertible_first; have = (:xs, :scale), want = :cells)
+    written = prepare(unconvertible_first_undecided; have = (:xs, :scale), want = :cells)
     for scale in (2.0, -2.0)
         run = observed(k, rows, scale)
         @test run.result isa InexactError
+        @test run.seen == [:integer]
         @test agree(run, observed(written, rows, scale))
         @test isempty(observed(k, Float64[], scale).seen)
     end
+end
+
+@testset "a value the cells compute at their first cell is not decided" begin
+    # Behind the cell's own statement, the plate as written computes the value
+    # at its first cell, after that statement. Deciding on it would call
+    # `integer` first, so the cells as written decide at each cell: the
+    # statements keep their order, and `2` raises after the first cell's own
+    # statement ahead of it.
+    rows = [0.25, 0.5, 1.5]
+    for (kernel, twin) in ((mistyped, mistyped_undecided),
+                           (unconvertible, unconvertible_undecided))
+        k = prepare(kernel; have = (:xs, :scale), want = :cells)
+        written = prepare(twin; have = (:xs, :scale), want = :cells)
+        @test loops(k) == loops(written) == 1
+        for xs in (rows, rows[1:1], Float64[]), scale in (2.0, -2.0),
+                throws in (:none, :ahead, :integer, :cell)
+            @test agree(observed(k, xs, scale; throws), observed(written, xs, scale; throws))
+        end
+    end
+    k = prepare(mistyped; have = (:xs, :scale), want = :cells)
+    @test observed(k, rows, 2.0).seen == [:ahead, :integer, :cell, :ahead, :cell, :ahead, :cell]
+    k = prepare(unconvertible; have = (:xs, :scale), want = :cells)
+    run = observed(k, rows, 2.0)
+    @test run.result isa InexactError
+    @test run.seen == [:ahead, :integer]
+    # An invariant with an effect ahead of a value that has none stays with
+    # the first cell, behind its statement; the value is still decided.
+    k = prepare(late_ahead; have = (:xs, :scale), want = :cells)
+    written = prepare(late_ahead_undecided; have = (:xs, :scale), want = :cells)
+    @test loops(written) == 1
+    @test loops(k) == 3
+    for xs in (rows, rows[1:1], Float64[]), scale in (2.0, -2.0),
+            throws in (:none, :ahead, :after, :cell)
+        @test agree(observed(k, xs, scale; throws), observed(written, xs, scale; throws))
+    end
+    @test observed(k, rows, 2.0).seen == [:ahead, :after, :cell, :ahead, :cell, :ahead, :cell]
+    @test observed(k, rows, -2.0).seen == [:ahead, :after, :ahead, :ahead]
 end
 
 @testset "only the read of a value the plate holds is decided" begin
