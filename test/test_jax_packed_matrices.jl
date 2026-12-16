@@ -599,6 +599,46 @@ end
             @test result.grad ≈ (native(0.7 + h, args...) - native(0.7 - h, args...)) / 2h rtol = 1e-7 atol = 1e-7
         end
     end
+    if rk_jax_available()
+        # Longer gathers and blocks and more cells trace the same program,
+        # with storage that grows with the widest operand only.
+        mktempdir() do dir
+            d = widened(matrix_cells[1:3])
+            write(joinpath(dir, "packed_widened.py"),
+                  jax_source(packed_widened; have = (:a, keys(d)...), want = :total, data = d))
+            driver = joinpath(dir, "trace.py")
+            write(driver, raw"""
+import jax
+import numpy as np
+import packed_widened
+
+def shapes(jaxpr):
+    jaxpr = getattr(jaxpr, "jaxpr", jaxpr)
+    for eq in jaxpr.eqns:
+        yield [getattr(out.aval, "shape", ()) for out in eq.outvars]
+        for value in eq.params.values():
+            for child in value if isinstance(value, (tuple, list)) else (value,):
+                if hasattr(child, "jaxpr") or hasattr(child, "eqns"):
+                    yield from shapes(child)
+
+counts = []
+for n, cells in [(17, 1), (53, 8)]:
+    sizes = [((1, 3), n), ((2, 1), 2), ((n, 3), n)] * cells
+    data = packed_widened.prepare_data(
+        blocks=[np.linspace(0.1, 1.0, m * k) for (m, k), _ in sizes],
+        shapes=[s for s, _ in sizes], groups=[[1 + i % 3 for i in range(r)] for _, r in sizes],
+        others=[np.ones(1) for _ in sizes], other_shapes=[(1, 1) for _ in sizes],
+        Z=np.ones((3, 3)))
+    trace = list(shapes(jax.make_jaxpr(jax.value_and_grad(packed_widened.kernel))(0.7, **data)))
+    for shape in sum(trace, []):
+        assert shape.count(n) < 2 and n**2 not in shape, shape
+    counts.append(len(trace))
+print("widened value and gradient equation counts", counts)
+assert counts[0] > 0 and counts[0] == counts[1], counts
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
+    end
 end
 
 # Products and transposes of a cell's matrices whose sizes differ by cell
