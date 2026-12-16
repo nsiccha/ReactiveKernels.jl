@@ -7,6 +7,20 @@ stores both sizes beside the entries, as described under
 [JAX array operations and loops](jax-array-loops.md) covers stacking and
 joining vectors.
 
+## Row and column sums
+
+For a cell with an `m` × `n` matrix `M`, `sum(M; dims = 2)` returns an
+`m` × 1 column of row sums. `vec(sum(M; dims = 2))` therefore has length
+`m`. Use `sum(M; dims = 1)` for a 1 × `n` row of column sums. Since 0.2.47
+both counts may differ between cells. Padding contributes neither values
+nor derivatives.
+
+Summing over an empty axis gives zeros. For example, a 3 × 0 matrix has
+three row sums and no column sums. The module needs storage for those
+three zeros even though the input has no entries. Lists of matrices and
+reshapes with sizes from prepared integer vectors provide that bound.
+Without a bound, the result must fit in the stored block.
+
 ## Row gathers from a cell's matrix
 
 Inside a plate over matrices with differing row counts, a cell can read its
@@ -64,6 +78,6 @@ multiplied as dense matrices, others entry by entry.
 ## Operations that need one column count
 
 Some operations have no translation for matrices of varying width, for
-example `sum(M; dims = 1)`. A module that contains one reads every list of
+example `prod(M; dims = 1)`. A module that contains one reads every list of
 matrices with a common column count. If the widths in a list differ,
 `prepare_data` raises an error that names the list and the operation.

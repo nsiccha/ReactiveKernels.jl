@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.47
+
+- `jax_source` translates `sum(M; dims = 1)` and `sum(M; dims = 2)` for
+  packed matrices whose row and column counts vary between plate cells.
+  `vec(sum(M; dims = 2))` gives one sum per row of the cell's own matrix.
+
 ## 0.2.46
 
 - `KernelSpec(definition; mod, bindings = (; child))` builds a stateless
