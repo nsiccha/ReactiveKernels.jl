@@ -629,4 +629,34 @@ end
     @test value == called(ls, x)
     @test only(gradient) ≈ sum(xi -> -2 * abs2(xi * r) / (1 + abs2(xi * r)), x) rtol = 1e-12
 end
+
+# A cell reads the logarithm of a shared exponential in one arm of a lazy
+# branch. The branch keeps the cells scalar, so the invariant `exp(t)` is
+# called as `_plate_invariant_exp` before the stable rewrites read the body.
+# `log(exp(t))` must still be `t`: the literal composition underflows to
+# `-Inf` below t ≈ -745 and its reverse is `0 * Inf` (todo 0oxwj1g).
+@kernel shared_log_scale(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        scale = exp(t)
+        yi > 0.0 ? log(scale) : yi
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "the logarithm of a plate invariant's exponential is computed stably" begin
+    k = prepare(shared_log_scale)
+    @test k([0.3], -800.0) == -800.0
+    @test k([0.3, -0.2, 0.5], -800.0) ≈ -1600.2 rtol = 1e-15
+    @test k([0.3, -0.2], 0.5) ≈ 0.3 rtol = 1e-15
+    @test k(Float64[], -800.0) == 0.0
+    # Without the rewrites the composition is the literal one.
+    @test prepare(shared_log_scale; simplify = false)([0.3], -800.0) == -Inf
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    y = [0.3, -0.2, 0.5]
+    ad = prepare_ad(k, backend, y, -800.0; active = :t)
+    value, gradient = ad_value_and_gradient(ad, y, -800.0)
+    @test value == k(y, -800.0)
+    @test only(gradient) == 2.0
+end
 end
