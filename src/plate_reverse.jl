@@ -197,8 +197,10 @@ function _pr_flatten!(stmts::Vector{Any}, ex, ctx::_PRCtx)
     elseif Meta.isexpr(ex, :call)
         f, fref = _pr_resolve_lenient(ex.args[1], ctx)
         # A cell value is a `Float64` here, for which a vector softplus call
-        # is the owned rule with its authored partial.
-        if f === _vector_rk_log1pexp || f === _vector_log1pexp
+        # is the owned rule with its authored partial. The other twins expand
+        # into their methods (`_pr_expand_stable_helper`), which call
+        # `_vector_softplus_call`: the same rule.
+        if f === _vector_rk_log1pexp || f === _vector_log1pexp || f === _vector_softplus_call
             f, fref = _vector_softplus, GlobalRef(@__MODULE__, :_vector_softplus)
         end
         expanded = _pr_expand_stable_helper(f, ex.args[2:end], ctx)
