@@ -47,6 +47,23 @@ end
 _DataValues(g::Graph) = _DataValues(g, UInt(g.version), Pair{Value,Any}[],
     Dict{Any,Any}(), Dict{ValueId,Any}())
 
+# A frontend can also supply its graph-local store. Keep that store's
+# supplied ports, demand walk and invalidation independent of cross-graph
+# sharing. Only the context travels into the prefix and plate evaluation.
+struct _BindingPreparation
+    data::Union{Nothing,_DataValues}
+    context::_BindingContext
+end
+_binding_preparation(::Nothing, data, on_error) = data
+function _binding_preparation(cache::BindingCache, data, on_error)
+    settings = (on_error === :ignore, _simplify(), _bound_statistics(), _branch_arms(),
+                _plan_mode(), _plate_reverse_enabled(), _plate_batching_enabled(),
+                _readonly_slices_enabled())
+    _BindingPreparation(data, _BindingContext(cache, settings))
+end
+_binding_context(::Union{Nothing,_DataValues}) = nothing
+_binding_context(binding::_BindingPreparation) = binding.context
+
 # Prefix splitting creates private values with selection-dependent ids. Key
 # those by their producer and inputs; original graph values keep their ids.
 function _data_value_keys(p::Plan, original::Graph)
@@ -76,17 +93,39 @@ struct _PrefixPrograms
 end
 _PrefixPrograms() = _PrefixPrograms(ReentrantLock(), Dict{Any,Any}())
 
+# Retain the prefix's operations and checks in their normal order. A cache
+# hit replaces just the call, never the input checks or the declared result
+# conversion. The extra HAVE port lives in a private graph, so even a cached
+# program receives a fresh binding at each invocation.
+function _prefix_plan(p, have, outputs, recipes, speculative)
+    speculative === nothing && return _partial_subplan(p, have, outputs, recipes)
+    g = p.graph
+    private = Graph(copy(g.values), g.recipes, g.producers, g.aliases, g.version,
+                    nothing, g.checks)
+    context = value!(private, :binding_cache, _BindingContext)
+    wrapped = map(recipes) do r
+        _binding_candidate(r, speculative) || return r
+        Recipe(r.id, (context, r.inputs...), r.outputs, _BindingCall(r.op),
+               r.cost, nothing, false)
+    end
+    _partial_subplan(private, Value[context; have], outputs, wrapped)
+end
+
 # The program of the part of `p`'s data prefix that computes `outputs` by
 # `recipes` from the known values `ids` (`have`), kept in `programs`, or prepared
 # afresh without it.
 function _prefix_program(programs, p::Plan, have::Vector{Value}, outputs::Vector{Value},
-                         recipes::Vector{Recipe}, ids::Vector{ValueId})
-    programs === nothing && return _prepare_plan(_partial_subplan(p, have, outputs, recipes))
-    key = (UInt(p.graph.version), copy(ids), Int[r.id for r in recipes],
-           ValueId[canon_id(p.graph, v.id) for v in outputs])
+                         recipes::Vector{Recipe}, ids, speculative)
+    build() = _prepare_plan(_prefix_plan(p, have, outputs, recipes, speculative))
+    programs === nothing && return build()
+    # A full prefix is fixed for this entry. A frontend's partial prefixes
+    # vary with the subset already computed, and with the extra context port.
+    key = ids === nothing ? :binding :
+        (speculative !== nothing, UInt(p.graph.version), copy(ids), Int[r.id for r in recipes],
+         ValueId[canon_id(p.graph, v.id) for v in outputs])
     kernel = @lock programs.lock get(programs.kernels, key, nothing)
     kernel === nothing || return kernel
-    kernel = _prepare_plan(_partial_subplan(p, have, outputs, recipes))
+    kernel = build()
     @lock programs.lock get!(programs.kernels, key, kernel)
 end
 
@@ -95,7 +134,17 @@ end
 # No unselected recipe or lazy arm is inspected or evaluated here. `programs`
 # keeps the programs it prepares when `p` and `b` are a bound entry's
 # (`_PrefixPrograms`).
-function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple, programs = nothing)
+function _data_prefix!(store, p::Plan, b, data::Tuple, programs, speculative)
+    context = _binding_context(store)
+    cache = store isa _BindingPreparation ? store.data : store
+    if cache === nothing
+        # With no graph-local store the ordinary prefix returns just the
+        # values crossing into the residual, without exposing intermediates.
+        isempty(b.constants) && return ()
+        prefix = _prefix_program(programs, p, b.bound, b.constants, b.prefix, nothing,
+                                 speculative)
+        return _partial_prefix_values(b.constants, prefix(context, data...))
+    end
     binding = Pair{Value,Any}[v => x for (v, x) in zip(b.bound, data)]
     same = length(binding) == length(cache.inputs) &&
         all(zip(binding, cache.inputs)) do (a, z)
@@ -107,7 +156,14 @@ function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple, programs = n
     cache.inputs = binding
     cache.version = UInt(cache.graph.version)
     merge!(cache.values, cache.supplied)
-    key = _data_value_keys(p, cache.graph)
+    graph_key = _data_value_keys(p, cache.graph)
+    # A graph-local hit must not bypass the binding's execution settings
+    # either (in particular a successful :ignore must not hide a throw).
+    # Supplied values are inputs, independent of how this query runs.
+    function key(v)
+        k = graph_key(v)
+        context === nothing || haskey(cache.supplied, k) ? k : (context.settings, k)
+    end
     known = Dict{ValueId,Any}(canon_id(p.graph, v.id) => x for (v, x) in binding)
     producer = Dict{ValueId,Recipe}()
     for r in b.prefix, v in r.outputs
@@ -141,8 +197,11 @@ function _data_prefix!(cache::_DataValues, p::Plan, b, data::Tuple, programs = n
     if !isempty(outputs)
         ids = sort!(collect(keys(known)))
         have = Value[p.graph.values[id] for id in ids]
+        kernel = _prefix_program(programs, p, have, outputs, recipes, ids,
+                                 context === nothing ? nothing : speculative)
+        args = (known[id] for id in ids)
         values = _partial_prefix_values(outputs,
-            _prefix_program(programs, p, have, outputs, recipes, ids)((known[id] for id in ids)...))
+            context === nothing ? kernel(args...) : kernel(context, args...))
         for (v, x) in zip(outputs, values)
             cache.values[key(v)] = x
             known[canon_id(p.graph, v.id)] = x
@@ -263,9 +322,9 @@ end
 # recipes. The relative execution order of `recipes` must already be a valid
 # topological order for the `have` boundary; both callers inherit it from
 # `p.recipes`, prepending only zero-input constant recipes.
-function _partial_subplan(p::Plan, have::Vector{Value}, want::Vector{Value},
+function _partial_subplan(p::Union{Plan,Graph}, have::Vector{Value}, want::Vector{Value},
                           recipes::Vector{Recipe})
-    g = p.graph
+    g = p isa Plan ? p.graph : p
     have_ids = Set(canon_id(g, v.id) for v in have)
     producer = Dict{ValueId,Recipe}()
     for r in recipes, o in r.outputs
@@ -1096,7 +1155,7 @@ function _partial_split_leaf(native, source, count, mod)
     (; native, split)
 end
 
-_partial_plate_recipe(g, recipe, known, op, rewrites, one_object) = nothing
+_partial_plate_recipe(g, recipe, known, op, rewrites, one_object, context = nothing) = nothing
 
 # The cell recipes that stay in the cell whatever is bound, or `nothing` when
 # the plate is left alone. Native scalar plate lowering expects one output per
@@ -1563,7 +1622,7 @@ end
 # on them recompiles the entire partial evaluator once per authored plate.
 Base.@nospecializeinfer function _partial_plate_recipe(
         g, recipe, known, @nospecialize(op::_AuthoredPlateOp), rewrites,
-        one_object::Set{ValueId})
+        one_object::Set{ValueId}, context = nothing)
     atomic_inputs = typeof(op).parameters[2]
     inner = _plate_cell_kernel(op).plan::Plan
     length(inner.have) == length(recipe.inputs) || return nothing
@@ -1652,7 +1711,10 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         for r in analysis.selected
             current = r.id
             args = Tuple(arguments[canon_id(inner.graph, v.id)] for v in r.inputs)
-            batch = Base.Broadcast.instantiate(Base.broadcasted(r.op, args...))
+            share = context !== nothing && _binding_candidate(r, analysis.speculative)
+            batch = Base.Broadcast.instantiate(share ?
+                Base.broadcasted(_BindingCall(r.op), Ref(context), args...) :
+                Base.broadcasted(r.op, args...))
             cid = canon_id(inner.graph, only(r.outputs).id)
             if isempty(axes(batch))
                 arguments[cid] = if empty_domain
@@ -1673,7 +1735,8 @@ Base.@nospecializeinfer function _partial_plate_recipe(
                 by_value = field_read ? nothing :
                     _partial_shared_by_value(r, args, inner.graph, shared_ids,
                                              r.id in analysis.package_calls)
-                arguments[cid] = if by_value === nothing
+                arguments[cid] = if share || by_value === nothing
+                    share && push!(shared_ids, cid)
                     _partial_cell_values!(result, batch)
                 else
                     push!(shared_ids, cid)
@@ -2486,14 +2549,12 @@ function _partition_sum_consumer(consumers)
     length(r.outputs) == 1 && _plain_sum_recipe(r) ? r : nothing
 end
 
-_partial_inner_plates(p::Plan, known, one_object::Set{ValueId}) =
-    first(_partial_inner_plates(p, known, nothing, one_object))
-
 # The specialized plan and its signature: `()` when the pass left `p` alone,
 # the keys of its plate rewrites when it only rewrote plates through
 # `rewrites` (every later binding with the same signature then has the same
 # plan up to its `_BoundConstant` values), and `nothing` otherwise.
-function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId})
+function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId},
+                               context = nothing)
     any(r -> r.op isa Union{_AuthoredPlateOp,_LSPendingStatistics,_LSRegion} ||
             _grouped_sum_choice(r), p.recipes) || return p, ()
     # A shallow structural copy preserves public Value identities and recipe
@@ -2576,7 +2637,8 @@ function _partial_inner_plates(p::Plan, known, rewrites, one_object::Set{ValueId
         # has each plate of a kept multi-arm partition.
         cell_rewrites = get(arm_rewrites, r.op, next_rewrites)
         next_rewrites = keyed ? rewrites : nothing
-        specialized = _partial_plate_recipe(copied, r, known, r.op, cell_rewrites, one_object)
+        specialized = _partial_plate_recipe(copied, r, known, r.op, cell_rewrites, one_object,
+                                             context)
         specialized === nothing && (specialized = _nested_group_bound_only(copied, r, known, cell_rewrites))
         if specialized !== nothing
             changed = true
@@ -2764,7 +2826,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
             boundary = _partial_boundary(q, bound_values)
             hoisted = try
                 _data_cache === nothing ? _partial_hoisted(q, boundary, value_tuple) :
-                    _data_prefix!(_data_cache, q, boundary, value_tuple)
+                    _data_prefix!(_data_cache, q, boundary, value_tuple, nothing, speculative)
             catch err
                 err isa InterruptException && rethrow()
                 failed = _partial_speculative_failures(q, boundary, value_tuple, speculative)
@@ -2772,7 +2834,7 @@ function partial_evaluation(p::Plan, bound, values; _data_cache = nothing)
                 union!(refused, failed)
                 continue
             end
-            return last(_partial_residual(q, boundary, hoisted))
+            return last(_partial_residual(q, boundary, hoisted, _binding_context(_data_cache)))
         end
     end
 end
@@ -3094,13 +3156,15 @@ end
 # That plan and its inner-plate specialization over the hoisted values. The
 # second is the plan `prepare` compiles; it is the first object exactly when
 # the inner-plate pass had nothing to do.
-function _partial_residual(p::Plan, b::_PartialBoundary, @nospecialize(hoisted))
+function _partial_residual(p::Plan, b::_PartialBoundary, @nospecialize(hoisted),
+                           context = nothing)
     residual = _partial_residual_plan(p, b, hoisted)
     # The data-only prefix is already separate. Compose remaining plate
     # producers before branch partitioning replaces their consumer edges with
     # lane selections; a later pass cannot see those edges again.
     residual = _fuse_authored_plate_chains(residual)
-    residual, _partial_inner_plates(residual, _partial_known_values(p, b, hoisted), b.one_object)
+    residual, first(_partial_inner_plates(residual, _partial_known_values(p, b, hoisted),
+                                          nothing, b.one_object, context))
 end
 
 # ---------------------------------------------------------------------------
@@ -3391,14 +3455,14 @@ end
 # One binding's residual plan, and the plan the inner-plate pass specialized
 # from it (the same object when the pass left it alone, or did not run).
 function _bound_residual(entry::_BoundEntry, cache,
-                         @nospecialize(hoisted), @nospecialize(classes::Tuple))
+                         @nospecialize(hoisted), @nospecialize(classes::Tuple), context = nothing)
     entry.plates || return nothing, nothing, ()
     b = entry.boundary
     residual = _partial_residual_plan(entry.plan, b, hoisted,
                                       _bound_fused_residual(entry, cache, classes))
     rewrites = lock(() -> get!(_PlateRewrites, entry.rewrites, _ShapeKey(classes)), cache.lock)
     specialized, signature = _partial_inner_plates(residual,
-        _partial_known_values(entry.plan, b, hoisted), rewrites, b.one_object)
+        _partial_known_values(entry.plan, b, hoisted), rewrites, b.one_object, context)
     residual, specialized, signature
 end
 

@@ -516,7 +516,8 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
         # The per-binding mathematics runs outside the lock.
         hoisted = try
             _data_cache === nothing ? _bound_hoisted(entry, data) :
-                _data_prefix!(_data_cache, entry.plan, entry.boundary, data, entry.prefixes)
+                _data_prefix!(_data_cache, entry.plan, entry.boundary, data, entry.prefixes,
+                              entry.speculative)
         catch err
             err isa InterruptException && rethrow()
             failed = _partial_speculative_failures(entry.plan, entry.boundary, data,
@@ -528,7 +529,8 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
         break
     end
     classes = _partial_plate_classes(entry.boundary, hoisted)
-    _, specialized, signature = _bound_residual(entry, cache, hoisted, classes)
+    _, specialized, signature = _bound_residual(entry, cache, hoisted, classes,
+                                                _binding_context(_data_cache))
     # Multi-arm partitions and whole-plate folds still prepare their own
     # residual. A single selected arm contributes its rewrite to the signature.
     signature === nothing &&

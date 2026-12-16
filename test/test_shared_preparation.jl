@@ -1142,3 +1142,180 @@ end
     @test_throws ArgumentError prepare!(cache, aliases; bound = (right = [3], shift = 7, left = x))
     @test length(cache) == 3
 end
+
+module BindingCacheTests
+using ReactiveKernels, Test
+import Enzyme
+
+# Count the two stages separately. The second is an authored indexing
+# expression whose input is internal to the child, never a parent port.
+const sorts = Ref(0)
+const gathers = Ref(0)
+ordered(a) = (sorts[] += 1; sort(a))
+struct Take
+    n::Int
+end
+function Base.getindex(a::Vector{Float64}, take::Take)
+    gathers[] += 1
+    a[1:take.n]
+end
+
+@kernel segment(a, take, x) = begin
+    sorted = ordered(a)
+    chosen = sorted[take]
+    total = sum(chosen)
+    result = total * x^2
+    return result
+end
+@kernel score(rows, selections, x::Float64) = begin
+    terms = plate(rows, selections) do row, selection
+        segment(row, selection, x)
+    end
+    total = sum(terms)
+    return total
+end
+
+function check(rows, selections, cache)
+    map(rows, selections) do a, take
+        prepare(segment; bound = (; a, take), binding_cache = cache)(1.0)
+    end
+end
+counts() = (sorts[], gathers[])
+reset() = (sorts[] = gathers[] = 0)
+derivative(f, x) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(f), Enzyme.Active,
+                                    Enzyme.Active(x))[1][1]
+
+@testset "one binding across a child and its enclosing plate" begin
+    rows = [[3., 1., 2.], [8.], Float64[]]
+    selections = Take.([2, 1, 0])
+    original = deepcopy(rows)
+    bound = (; rows, selections)
+    reset()
+    @test check(rows, selections, nothing) == [3., 8., 0.]
+    @test counts() == (3, 3)
+    plain = prepare(score; bound)
+    @test counts() == (6, 6)
+
+    reset()
+    cache = BindingCache()
+    @test check(rows, selections, cache) == [3., 8., 0.]
+    @test counts() == (3, 3)
+    cached = prepare(score; bound, binding_cache = cache)
+    @test counts() == (3, 3)
+    @test cached.f === plain.f
+    @test isempty(ReactiveKernels._uninferred_values(cached, (Float64,)))
+    store = ReactiveKernels._DataValues(score.graph)
+    @test prepare(score; bound, binding_cache = cache, _data_cache = store)(1.) == 11.
+    @test counts() == (3, 3)
+    for x in (-0.5, 0.0, 2.0)
+        @test cached(x) == plain(x) == 11x^2
+        @test derivative(cached, x) == derivative(plain, x) == 22x
+    end
+    @test prepare(score; bound, binding_cache = cache)(2.) == 44.
+    @test counts() == (3, 3)
+    @test rows == original
+
+    # A missing row, a new selection on a known row and a duplicate.
+    more = (; rows = [rows[1], [4., 1.], copy(rows[1])], selections = Take.([1, 2, 1]))
+    @test prepare(score; bound = more, binding_cache = cache)(1.) == 7.
+    @test counts() == (4, 5)
+    @test check(more.rows, more.selections, cache) == [1., 5., 1.]
+    @test counts() == (4, 5)
+    @test cached(2.) == 44.
+    p = plan(segment)
+    pair = (port(segment, :a) => rows[1], port(segment, :take) => selections[1])
+    @test prepare(p; bound = pair, binding_cache = cache)(2.) == 12.
+    @test counts() == (4, 5)
+
+    # Each new binding computes its own values. The evaluation loop and
+    # callable are independent of the number and length of the rows.
+    for n in (0, 1, 41, 3)
+        data = (; rows = [[Float64(i), -1.] for i in 1:n], selections = fill(Take(2), n))
+        reset()
+        k = prepare(score; bound = data, binding_cache = BindingCache())
+        @test counts() == (n, n)
+        expected = 4 * sum(i - 1 for i in 1:n; init = 0)
+        @test k(2.) == expected
+        @test counts() == (n, n)
+        @test k.ast === cached.ast
+        @test derivative(k, 2.) == expected
+    end
+    reset()
+    @test prepare(score; bound, binding_cache = BindingCache())(-1.) == 11.
+    @test counts() == (3, 3)
+    @test rows == original
+end
+
+@traceable function positive(a)
+    a > 0 || throw(ArgumentError("expected positive data"))
+    a * a
+end
+@kernel checked(a, x) = begin
+    y = positive(a)
+    result = y + x
+    return result
+end
+@kernel guarded(a, on, x) = begin
+    y = on ? a[1] : 0.0
+    result = y + x
+    return result
+end
+
+function shifted(offset)
+    @kernel shift(a, x) = begin
+        term = ordered(a .+ offset)
+        result = sum(term) + x
+        return result
+    end
+end
+
+@testset "binding identity, input checks and guarded failures" begin
+    cache = BindingCache()
+    reset()
+    first, second = shifted(1.), shifted(2.)
+    for (spec, offset) in ((first, 1.), (second, 2.), (first, 1.))
+        k = prepare(spec; bound = (; a = [1., 2.]), binding_cache = cache)
+        @test k(0.) == 3 + 2offset
+    end
+    @test counts() == (2, 0)
+    reset()
+    for a in ([1., 2.], [1, 2], [1., 2.])
+        k = prepare(segment; bound = (; a, take = [1]), binding_cache = cache)
+        @test k(1.) == 1
+    end
+    @test counts() == (2, 0)
+    # Even a frontend that also retains graph-local intermediates must
+    # run an ordinary check after an ignored failure on the same input.
+    for store in (nothing, ReactiveKernels._DataValues(checked.graph))
+        options = (; bound = (; a = -2.), binding_cache = cache, _data_cache = store)
+        @test prepare(checked; options..., on_error = :ignore)(3.) == 7.
+        @test_throws ArgumentError prepare(checked; options...)
+    end
+    bad = (; rows = [[1.]], selections = [Take(1)], x = 1)
+    @test_throws MethodError prepare(score; bound = bad, binding_cache = cache)
+    g = prepare(guarded; bound = (; a = Float64[]), binding_cache = cache)
+    @test g(false, 2.) == 2.
+    @test_throws BoundsError g(true, 2.)
+    @test g(false, 4.) == 4.
+    reset()
+    for _ in 1:2
+        @test_throws BoundsError prepare(segment; bound = (; a = [1.], take = Take(2)),
+                                         binding_cache = cache)
+    end
+    @test counts() == (1, 2)
+end
+
+# Neither the program kept by the graph nor a prepared child retains the
+# binding cache. The child retains just its own bound values.
+function released()
+    cache = BindingCache()
+    k = prepare(segment; bound = (; a = [1., 2.], take = Take(2)), binding_cache = cache)
+    WeakRef(cache.tables), k
+end
+@testset "cache lifetime" begin
+    ref, k = released()
+    GC.gc(true)
+    @test ref.value === nothing
+    @test k(1.) == 3.
+end
+end
