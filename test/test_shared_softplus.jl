@@ -137,7 +137,10 @@ end
 # Float64 values of `max(x, 0) + log1p(exp(-abs(x)))`. Its ordinary derivative
 # is the logistic at either signed zero, also in the logistic logarithm's
 # spelling `-softplus(-x)`. That earlier spelling's derivative at `-0.0` was
-# `-1/2`, so a linear predictor of zero got a gradient of the wrong sign.
+# `-1/2`, so a linear predictor of zero got a gradient of the wrong sign. The
+# recipe's selection splits at `x < 0`; its derivative at `-0.0` is right only
+# while the loaded Enzyme's derivative of `abs` splits there too, which the
+# signed-zero cases below check.
 @testset "ordinary differentiation of the vector softplus recipe" begin
     RKS = ReactiveKernels
     f = RKS._vector_softplus_value

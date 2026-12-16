@@ -65,22 +65,25 @@ const rk_log1pexp = scalar_derivative_rule(rk_log1pexp_graph;
 @_record_source @inline _vector_log1p(q::Float64) = SLEEFPirates.log1p(q)
 
 # `log(1 + exp(x))` is `x + log1p(exp(-x))` for `x >= 0` and
-# `log1p(exp(x))` below. One comparison selects both operands, so the
-# exponential of a number that is never positive cannot overflow, and both
+# `log1p(exp(x))` below, so it is `ifelse(x >= 0, x, 0) + log1p(exp(-abs(x)))`.
+# The exponential of `-abs(x)` is at most one, so it cannot overflow, and both
 # tails follow without a branch. For `x >= 34`, `exp(-x) < 2^-48 <= eps(x) / 2`,
 # so the sum rounds to `x`. For very negative `x` the first term is zero and
 # `log1p` of a number below `2^-53` is that number, `exp(x)`. These are the
 # Float64 values of `max(x, 0) + log1p(exp(-abs(x)))`. That spelling took
-# `max`'s and `abs`'s derivatives at zero from two different comparisons, and
-# at `-0.0` ordinary AD gave `-1/2`, not `1/2` (native Enzyme, registered and
-# dogfood). Here both operands follow the one selected side at either signed
-# zero, so the ordinary derivative is `logistic(x)` there too
-# (`_vector_softplus_call`). The exponential is Base's, inlined where it is
-# called (`_native_scalar_exp`).
-@_record_source @inline function _vector_softplus_value(x::Float64)
-    upper = x >= 0.0
-    ifelse(upper, x, 0.0) + _vector_log1p(_native_scalar_exp(ifelse(upper, -x, x)))
-end
+# `max`'s and `abs`'s derivatives at zero from two different comparisons:
+# `max(-0.0, 0.0)` returns its second argument by the sign bit, while `abs`'s
+# derivative is `1` there. At `-0.0` ordinary AD gave `-1/2`, not `1/2` (native
+# Enzyme, registered and dogfood). Here the selection splits at `x < 0` as
+# Enzyme's derivative of `abs` does, so the ordinary derivative is
+# `logistic(x)` at either signed zero too (`_vector_softplus_call`;
+# test/test_shared_softplus.jl checks it on the loaded Enzyme). Selecting the
+# exponential's operand by the same comparison does not lean on `abs`'s
+# derivative, but a loop over that spelling took about 8% longer for the value
+# and 15% for value and gradient (5,000 rows, dogfood Enzyme). The exponential
+# is Base's, inlined where it is called (`_native_scalar_exp`).
+@_record_source @inline _vector_softplus_value(x::Float64) =
+    ifelse(x >= 0.0, x, 0.0) + _vector_log1p(_native_scalar_exp(-abs(x)))
 
 # The value alone comes from the vector recipe. A derivative cut keeps Base's
 # `exp` and `log1p` and the partial `rk_log1pexp_graph` authors: the loops that
