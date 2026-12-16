@@ -549,6 +549,31 @@ end
         log.(initial))
 end
 
+@testset "smoothed probabilities normalize at each step" begin
+    smooth = prepare(normal_hmm_state_posterior)
+    initial = [0.5, 0.5]
+    # Swapping the states leaves the law unchanged. At 5000 steps the
+    # sequence likelihood underflows, but each marginal is still one half.
+    for n in (1, 500, 5000)
+        p = smooth(zeros(n), [-1.0, 1.0], 1.0, [0.9 0.1; 0.1 0.9], initial).probabilities
+        @test maximum(abs.(p .- 0.5)) <= 4eps()
+    end
+
+    # Each -1500 rounds away separately after -2^64, but their sum does
+    # not. Subtracting the final log evidence would underflow both states
+    # at the first step, so rescaling those probabilities cannot recover them.
+    emissions = repeat([-2.0^64, -1500.0, -1500.0], 1, 2)
+    tied = prepare(hmm_state_posterior)(emissions, fill(0.5, 2, 2), initial)
+    @test tied.probabilities == fill(0.5, 3, 2)
+
+    # Independent states with equal prior weights make each posterior
+    # depend only on its observation. The log odds of state 2 are 2y.
+    y = repeat([-1.0, 0.0, 0.5, 2.0], 125)
+    p = smooth(y, [-1.0, 1.0], 1.0, fill(0.5, 2, 2), initial).probabilities
+    @test maximum(abs.(sum(p; dims = 2) .- 1)) <= 4eps()
+    @test p[:, 2] ≈ 1 ./ (1 .+ exp.(-2 .* y)) rtol=1e-12
+end
+
 @testset "family state posteriors read the law's arguments" begin
     transition = [0.8 0.2; 0.3 0.7]
     initial = [0.4, 0.6]

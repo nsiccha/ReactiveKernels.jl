@@ -2686,18 +2686,17 @@ ReactiveKernels.@_record_source @inline function _hmm_largest(x, offset, K)
     end
     largest
 end
-ReactiveKernels.@_record_source @inline function _hmm_largest_emission(
-        log_emissions, t, K)
-    largest = log_emissions[t, 1]
+ReactiveKernels.@_record_source @inline function _hmm_row_maximum(log_weights, t, K)
+    largest = log_weights[t, 1]
     for k in 2:K
-        largest = max(largest, log_emissions[t, k])
+        largest = max(largest, log_weights[t, k])
     end
     largest
 end
 ReactiveKernels.@_record_source @inline _hmm_step_shift(alpha, log_initial,
         log_emissions, t, K) =
     (t == 1 ? _hmm_largest(log_initial, 0, K) : _hmm_largest(alpha, (t - 2) * K, K)) +
-    _hmm_largest_emission(log_emissions, t, K)
+    _hmm_row_maximum(log_emissions, t, K)
 ReactiveKernels.@_record_source @inline _hmm_scaled(log_weight, shift) =
     isfinite(shift) ? exp(log_weight - shift) : zero(shift)
 # Σ_i transition[i, j, step] times the scaled weight of state i, whose scaled
@@ -2843,21 +2842,28 @@ end
         (rest, t == T || !shared_outgoing ? rest :
             _hmm_at(checked_transition, i, 1, t) + rest)
     end
-    log_evidence = T == 0 ? 0.0 : _hmm_total(forward, (T - 1) * K, K)
-    step_totals = plate(1:T) do t
-        _hmm_total(forward, (t - 1) * K, K)
-    end
-    probability_cells = plate(1:(T * K)) do cell
+    # Each step's joint weights sum to the same evidence in exact arithmetic,
+    # but the two scans round differently at each split. Shift and normalize
+    # within each row. If every path is impossible, -Inf - (-Inf) gives NaN.
+    log_joint_cells = plate(1:(T * K)) do cell
         t = (cell - 1) % T + 1
         k = (cell - 1) ÷ T + 1
-        exp(forward[(t - 1) * K + k] + backward[(T - t) * K + k] - log_evidence)
+        forward[(t - 1) * K + k] + backward[(T - t) * K + k]
+    end
+    log_joint = reshape(log_joint_cells, T, K)
+    shifts = plate(1:T) do t
+        _hmm_row_maximum(log_joint, t, K)
+    end
+    weights = exp.(log_joint .- shifts)
+    probabilities = weights ./ sum(weights; dims = 2)
+    step_totals = plate(1:T) do t
+        _hmm_total(forward, (t - 1) * K, K)
     end
     filtered_cells = plate(1:(T * K)) do cell
         t = (cell - 1) % T + 1
         k = (cell - 1) ÷ T + 1
         forward[(t - 1) * K + k] - step_totals[t]
     end
-    probabilities = reshape(probability_cells, T, K)
     log_filtered = reshape(filtered_cells, T, K)
     return (; probabilities, log_filtered, log_transition = checked_transition)
 end
