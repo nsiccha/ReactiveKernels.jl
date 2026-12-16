@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.45
+
+- Summed Gaussian plates can use bound least-squares statistics for a
+  computed coefficient vector written inline, as in `X * (s .* z)`, just as
+  when the vector has a local name. This can change the last bits of totals
+  and gradients for the inline form. Ineligible designs keep their rows.
+
 ## 0.2.44
 
 - Pass the same `BindingCache()` as `binding_cache` to `prepare` for a child

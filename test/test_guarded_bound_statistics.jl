@@ -1,5 +1,5 @@
 module GuardedBoundStatisticsTests
-using ReactiveKernels, LinearAlgebra, SparseArrays, Test
+using ReactiveKernels, LinearAlgebra, Random, SparseArrays, Test
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: normal
 import Enzyme
 const RK = ReactiveKernels
@@ -204,6 +204,97 @@ function reverse_rows(k, beta, sigma)
     result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
         Enzyme.Duplicated(beta, db), Enzyme.Active(sigma))
     (result[2], db, result[1][2])
+end
+
+@kernel inline_coefficients(X, y::Vector{Float64}, s, z, sigma::Float64) = begin
+    mu = X * (s .* z)
+    points = plate(y, mu) do yi, m
+        normal(m, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(points)
+    return total
+end
+@kernel named_coefficients(X, y::Vector{Float64}, s, z, sigma::Float64) = begin
+    w = s .* z
+    mu = X * w
+    points = plate(y, mu) do yi, m
+        normal(m, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(points)
+    return total
+end
+@kernel nonlinear_coefficients(X::Matrix{Float64}, y::Vector{Float64}, s::Vector{Float64},
+                               z::Vector{Float64}, sigma::Float64) = begin
+    mu = 1.0 .+ X * exp.(s .+ z)
+    points = plate(y, mu) do yi, m
+        normal(m, sigma).logpdf(yi)
+    end
+    total::Float64 = sum(points)
+    return total
+end
+
+function reverse_coefficients(k, s, z, sigma)
+    ds, dz = zero(s), zero(z)
+    result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
+        Enzyme.Duplicated(s, ds), Enzyme.Duplicated(z, dz), Enzyme.Active(sigma))
+    (result[2], ds, dz, result[1][3])
+end
+
+@testset "a bound design reads a computed vector whole" begin
+    rng = Xoshiro(7)
+    cache = PreparationCache()
+    sizes = Int[]
+    for (n, k, deficient) in ((24, 4, false), (24, 4, true), (24, 4, false),
+                               (0, 4, false), (180, 6, false))
+        X, y = randn(rng, n, k), randn(rng, n)
+        deficient && (X[:, 2] .= X[:, 1])
+        bound = (; X, y)
+        inline = prepare!(cache, inline_coefficients; bound)
+        named = prepare(named_coefficients; bound)
+        rows = prepare(inline_coefficients; bound, bound_statistics = false)
+        usable = n > 0 && !deficient
+        for q in (inline, named)
+            @test only(c for c in q.constants if c isa RK._LSStatistics).usable == usable
+            @test occursin("_ls_rss", string(code_expr(q)))
+        end
+        @test isempty(RK._level_code_findings(:all, inline,
+            (Vector{Float64}, Vector{Float64}, Float64)))
+        push!(sizes, nodes(code_expr(inline)))
+        for _ in 1:5
+            s, z, sigma = exp.(randn(rng, k)), randn(rng, k), exp(randn(rng))
+            @test isequal(inline(s, z, sigma), named(s, z, sigma))
+            result = reverse_coefficients(inline, s, z, sigma)
+            @test isequal(result, reverse_coefficients(named, s, z, sigma))
+            @test first(result) ≈ native_rows(X, y, s .* z, sigma)
+            reference = reverse_coefficients(rows, s, z, sigma)
+            for (a, b) in zip(result, reference)
+                @test usable ? isapprox(a, b; rtol = 1e-10, atol = 1e-12) : isequal(a, b)
+            end
+        end
+        @test isequal(inline(ones(k), ones(k), 0.0), rows(ones(k), ones(k), 0.0))
+    end
+    @test allequal(sizes)
+
+    X, y = randn(rng, 24, 4), randn(rng, 24)
+    s, z = randn(rng, 4), randn(rng, 4)
+    q = prepare(nonlinear_coefficients; bound = (; X, y))
+    @test only(c for c in q.constants if c isa RK._LSStatistics).usable
+    @test q(s, z, 0.8) ≈ native_rows(X, y .- 1.0, exp.(s .+ z), 0.8)
+
+    # The same untyped inputs may produce a scalar or a matrix at runtime.
+    q = prepare!(cache, inline_coefficients; bound = (; X, y))
+    rows = prepare(inline_coefficients; bound = (; X, y), bound_statistics = false)
+    for (a, b) in ((0.8, 1.3), (ones(4, 2), ones(4, 2)))
+        @test isequal(q(a, b, 1.0), rows(a, b, 1.0))
+    end
+
+    X = CountingMatrix(randn(rng, 24, 4), Ref(0))
+    y = randn(rng, 24)
+    q = prepare!(cache, inline_coefficients; bound = (; X, y))
+    @test !any(c -> c isa RK._LSStatistics && c.usable, q.constants)
+    @test X.reads[] == 0
+    @test q(ones(4), ones(4), 1.0) ≈ native_rows(X.data, y, ones(4), 1.0)
+    @test X.reads[] > 0
 end
 
 @testset "a bound product supplies columns and the selected fallback only" begin
