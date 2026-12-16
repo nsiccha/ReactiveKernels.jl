@@ -534,6 +534,139 @@ naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
     @test NAAD_KEPT[1] == [1.0, 2.0] && NAAD_KEPT[end] == [5.0, 7.0]
 end
 
+# A helper may take its index data whole, as a named tuple or an immutable
+# struct of sizes and integer vectors, read its fields (`D.n`, `D.ro[g]`), and
+# put its loops and reads under `@inbounds`: the array stays owned storage, for
+# the primal and its shadow (snag `traceable-helper-670ed675`: a whole `D`
+# argument, even one the helper never read, and any `@inbounds` made a model's
+# Gaussian helpers allocate their results and shadows on every gradient).
+@traceable function naad_bundle_unused(D, x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        out[i] = 2 * x[i]
+    end
+    out
+end
+@traceable function naad_bundle_groups(D, x)
+    out = zeros(D.n)
+    for g in 1:length(D.K)
+        for k in 1:D.K[g]
+            i = D.ro[g] + k
+            out[i] = x[i] * g + length(D.rows)
+        end
+    end
+    out
+end
+@traceable function naad_bundle_inbounds(D, x)
+    out = zeros(length(D.rows))
+    @inbounds for i in eachindex(out)
+        # A value read under `@inbounds` keeps its type: `sin` takes only bits
+        # values in an update.
+        t = @inbounds x[D.rows[i]]
+        out[i] = sin(t) * D.scale.s
+    end
+    out
+end
+struct NaadIndexBundle
+    n::Int
+    ro::Vector{Int}
+    K::Vector{Int}
+    rows::Vector{Int}
+    scale::@NamedTuple{s::Float64}
+end
+@traceable function naad_bundle_shift(D, x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        out[i] = D.w[i] + x[i]
+    end
+    out
+end
+# A `getproperty` of its own may compute what a field read returns, so the
+# update does not read such a struct's fields.
+struct NaadDoubledBundle
+    w::Vector{Float64}
+end
+Base.getproperty(b::NaadDoubledBundle, name::Symbol) =
+    name === :w ? 2 .* getfield(b, :w) : getfield(b, name)
+mutable struct NaadMutableBundle
+    w::Vector{Float64}
+end
+
+@testset "reverse through fill-and-store helpers over index bundles and @inbounds" begin
+    unused = @kernel naad_bundle_unused_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_unused(D, x)
+        score = sum(abs2, y)
+    end
+    groups = @kernel naad_bundle_groups_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_groups(D, x)
+        score = sum(abs2, y)
+    end
+    inbounds = @kernel naad_bundle_inbounds_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_inbounds(D, x)
+        score = sum(abs2, y)
+    end
+    block = @kernel naad_bundle_block_kernel(x::Vector{Float64}, D) = begin
+        y = begin
+            out = zeros(D.n)
+            @inbounds for i in 1:D.n
+                out[i] = x[D.rows[i]] + D.scale.s
+            end
+            out
+        end
+        score = sum(abs2, y)
+    end
+    x = 2.0 .+ sin.(1:12)
+    named = (; n = 12, ro = [0, 4, 8], K = [4, 4, 4], rows = collect(12:-1:1),
+             scale = (; s = 0.5))
+    bundles = (named, NaadIndexBundle(named...))
+    warm_value(k, x, D) = (k(x, D); @allocated k(x, D))
+    warm_bytes(prep, g, x, D) = (ad_value_and_gradient!(prep, g, x, D);
+                                 @allocated ad_value_and_gradient!(prep, g, x, D))
+    for spec in (unused, groups, inbounds, block), D in bundles
+        plain = prepare(spec; have = (:x, :D), want = :score)
+        buffered = prepare_nonallocating(plain, x, D)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, D; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, D; active = :x)
+        grad, reference = similar(x), similar(x)
+        for point in (x, 1.0 .- cos.(1:12), x)
+            @test buffered(point, D) == plain(point, D)
+            value, _ = ad_value_and_gradient!(actual, grad, point, D)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, D)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        @test warm_value(buffered, x, D) == 0
+        @test warm_bytes(actual, grad, x, D) == 0
+    end
+    # The update keeps `@inbounds` where the helper has it, and only there.
+    let code = string(code_expr(prepare_nonallocating(
+            prepare(inbounds; have = (:x, :D), want = :score), x, named)))
+        @test occursin("\$(Expr(:inbounds, true))", code)
+    end
+    # A previous result passed back inside the bundle is never the buffer the
+    # next result is written to.
+    shift = @kernel naad_bundle_shift_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_shift(D, x)
+    end
+    k = prepare_nonallocating(shift, x, (; w = ones(12)))
+    @test any(op -> op isa ReactiveKernels._FillForUpdate, k.callables)
+    old = k(x, (; w = ones(12)))
+    saved = copy(old)
+    result = k(x, (; w = old))
+    @test result == saved .+ x
+    @test !Base.mightalias(result, old)
+    @test old == saved
+    # A struct whose `getproperty` computes its fields, and a mutable one, are
+    # read by the helper itself, which makes its array as written.
+    plain = prepare(shift; have = (:x, :D), want = :y)
+    for (D, w) in ((NaadDoubledBundle(ones(12)), 2.0), (NaadMutableBundle(ones(12)), 1.0))
+        k = prepare_nonallocating(plain, x, D)
+        @test !any(op -> op isa ReactiveKernels._FillForUpdate, k.callables)
+        @test k(x, D) == plain(x, D) == w .+ x
+    end
+end
+
 # Comprehensions are owned storage in the non-allocating program and in its
 # reverse shadow: the array is one reused buffer that plain loops fill, and a
 # running scan over a comprehension accumulates in those loops (snag

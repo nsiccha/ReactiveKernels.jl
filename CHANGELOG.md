@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.52
+
+- In `prepare_nonallocating`, a `@traceable` helper or `@kernel` `begin … end`
+  statement that fills `zeros`/`ones` by indexed stores keeps its owned buffer,
+  for the value and its reverse shadow, when an argument is an immutable named
+  tuple, tuple or struct of numbers and dense numeric arrays (index data passed
+  whole), whether or not the body reads it. The body may read its fields by
+  name (`zeros(D.n)`, `D.ro[g]`, `length(D.rows)`), and its loops and reads may
+  be under `@inbounds`, which the update keeps where the helper has it. Before,
+  any such argument or any `@inbounds` made the helper allocate its result on
+  every call. A struct with its own `getproperty`, and a mutable struct, still
+  run the helper as written.
+
 ## 0.2.51
 
 - `jax_source` and `cpp_source` translate immutable structs that a program or a
