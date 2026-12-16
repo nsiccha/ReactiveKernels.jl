@@ -1855,6 +1855,17 @@ end
             y = cumsum([x[min(i + j, n)] for i in 1:n, j in 1:4]; dims = 1) end),
         (@kernel comp_nested(x::Vector{Float64}, n::Int) = begin
             y = [2x[i] for i in 1:n] .+ [x[j] for j in n:-1:1] end),
+        # Julia's lowering, as generated sources write it (BRM's RKBRMI): the
+        # same comprehensions (snag `cumprod-of-a-com-a332cb08`, co-report
+        # `bfd4f2ed`).
+        (@kernel comp_collect(x::Vector{Float64}, n::Int) = begin y = collect(2x[i] for i in 1:n) end),
+        (@kernel comp_collect_typed(x::Vector{Float64}, n::Int) = begin
+            y = collect(Float32, (v > 0 ? v : 0 for v in x)) end),
+        (@kernel comp_collect_qualified(x::Vector{Float64}, n::Int) = begin
+            y = Base.collect(x[Base.min(i + j - 1, n)] for i in 1:n, j in 1:3) end),
+        (@kernel comp_collect_scan(x::Vector{Float64}, n::Int) = begin
+            y = cumprod(Base.collect(1 - 0.1 * x[Base.min(i + j - 1, n)] for i in 1:n, j in 1:3);
+                        dims = 2) end),
     )
     for spec in covered
         plain, x = prepare(spec; have = (:x, :n), want = :y), [0.5, -1.0, 2.0, 0.25, -3.0]
@@ -1884,6 +1895,8 @@ end
         (@kernel comp_flat(x::Vector{Float64}, n::Int) = begin y = [x[j] for i in 1:n for j in 1:i] end),
         (@kernel comp_mixed(x::Vector{Float64}, n::Int) = begin y = [v > 0 ? v : 0 for v in x] end),
         (@kernel comp_arrays(x::Vector{Float64}, n::Int) = begin y = [x[1:i] for i in 1:n] end),
+        (@kernel comp_collect_filter(x::Vector{Float64}, n::Int) = begin
+            y = collect(v for v in x if v > 0) end),
     )
     for spec in others
         plain, x = prepare(spec; have = (:x, :n), want = :y), [0.5, -1.0, 2.0]
