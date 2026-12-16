@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.60
+
+- Building a runtime definition (`_kernel_eval_definition`, through which
+  ReactiveKernelsPPL builds its models) whose recipes lift a read-only
+  generator, building a staged positional call's graph, running a bound
+  entry's data prefix, and deep-copying a prepared kernel no longer compile
+  calls that another package's `similar` or `zip` methods invalidate, such as
+  CategoricalArrays' `similar` for its element type and DataStructures' `zip`.
+  Before, loading such a package after a model was built discarded this
+  compiled construction code, and the next build compiled it again (snag
+  `rk-constructor-s-72ec396e`). `test/test_preparation_invalidation.jl` now
+  builds such a definition and copies a prepared kernel before it probes.
+
 ## 0.2.59
 
 - A cell factor graph evaluates its bound data prefix (the values computed
