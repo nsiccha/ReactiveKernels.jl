@@ -146,7 +146,7 @@ end
 _host_dtype(@nospecialize(E)) = E === Char ? "np.uint32" : E isa Type && E <: Bool ? "np.bool_" :
     E isa Type && E <: Union{Integer,AbstractFloat,ComplexF32,ComplexF64} ? "np." * _jax_dtype_name(E) :
     "object"
-_host_is_numeric_array(@nospecialize(T)) = T isa Type && T <: AbstractArray && !_jax_ragged(T) &&
+_host_is_numeric_array(@nospecialize(T)) = _stored_array(T) && !_jax_ragged(T) &&
     eltype(T) isa Type && eltype(T) <: Number
 
 # A module-level helper's NumPy twin, `<name>_np`.
@@ -1756,6 +1756,7 @@ _host_hoistable_type(T) = !(T isa Type && (T <: Function || T <: Type || T <: Ba
 function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}, inputs;
                      split = nothing) where {K,A}
     body = op.kernel.plan
+    inputs = [i in A ? v : _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]
     inputs = [!(i in A) && _jax_numeric_tuple(v.T) ?
               _PyVal("np.stack(" * v.code * ")", Vector{eltype(v.T)}, true) : v
               for (i, v) in enumerate(inputs)]
@@ -2166,7 +2167,7 @@ end
 # Ragged arrays and arrays of records cross in representations of their own.
 _host_only(@nospecialize(T)) = T isa Type &&
     (T <: Union{AbstractString,Symbol,Missing,Nothing} && !(T <: Union{Missing,Nothing}) ||
-     T <: AbstractArray && !_jax_ragged(T) && eltype(T) isa Type &&
+     _stored_array(T) && !_jax_ragged(T) && eltype(T) isa Type &&
      !(eltype(T) <: Union{Number,Char,Tuple,NamedTuple,AbstractArray}) &&
      _host_dtype(eltype(T)) == "object")
 
@@ -3024,11 +3025,12 @@ def _rk_plate_rows(*sources):
 # prepared representation still has the same rank and field structure.
 function _jax_unvisited_shared(ctx, @nospecialize(T))
     T <: Number && return "np.zeros((), dtype=" * _host_dtype(T) * ")"
-    if T <: AbstractArray
+    T === Nothing && return "None"
+    if _stored_array(T)
         shape = "(" * "0, "^ndims(T) * ")"
         return "np.empty(" * shape * ", dtype=" * _host_dtype(eltype(T)) * ")"
     end
-    if T <: Union{Tuple,NamedTuple} && isconcretetype(T)
+    if _jax_is_tuple(T)
         parts = [_jax_unvisited_shared(ctx, fieldtype(T, i)) for i in 1:fieldcount(T)]
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
     end
@@ -3462,7 +3464,7 @@ def _rk_keyword_inputs(data, names):
 # prep(labels)`) as the tuple of its fields, each read the same way. Returns
 # the expression; a named tuple's fields are read into a local first.
 function _host_input!(ctx::_JaxContext, code::AbstractString, @nospecialize(T))
-    if T === Char || T isa Type && T <: AbstractArray{Char}
+    if T === Char || _stored_array(T) && T <: AbstractArray{Char}
         helper = _jax_helper!(ctx, "_rk_char_input", raw"""
 def _rk_char_input(value):
     # Raw character data are single-character Python strings. UInt32 values
@@ -3489,7 +3491,7 @@ def _rk_char_input(value):
         return "[" * helper * "(" * row * ") for " * row * " in " * code * "]"
     end
     _jax_is_array(T) && return "np.asarray(" * code * ", dtype=" * _host_dtype(eltype(T)) * ")"
-    if T isa Type && T <: Tuple && isconcretetype(T)
+    if T isa Type && T <: Tuple && isconcretetype(T) || _record_struct(T)
         parts = [_host_input!(ctx, _py_atom(code) * "[" * string(k - 1) * "]", fieldtype(T, k))
                  for k in 1:fieldcount(T)]
         return "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")

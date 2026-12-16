@@ -19,7 +19,7 @@ function _jax_port_unpack(ctx, code, T, layout)
         values = [_jax_port_unpack(ctx, _py_atom(code) * "[" * string(k - 1) * "]",
                                   fieldtype(T, k), layout[k]) for k in eachindex(layout)]
         value = _jax_call_positional(ctx, tuple, values)
-        return T <: NamedTuple ? _PyVal(value.code, T, value.static, value.extent,
+        return !(T <: Tuple) ? _PyVal(value.code, T, value.static, value.extent,
             value.limit, value.padded, value.origin, value.field_extents) : value
     end
     layout === nothing && return _PyVal(code, T)

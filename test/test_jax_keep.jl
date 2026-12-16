@@ -52,7 +52,9 @@ end
 end
 
 function unavailable end
-struct OpaqueMetadata
+# Mutable, so no host translation reads its field: an immutable struct is the
+# record of its fields (RK 0.2.51), whose field read translates.
+mutable struct OpaqueMetadata
     n::Int
 end
 @kernel opaque_metadata(u::Float64, metadata::OpaqueMetadata) = begin

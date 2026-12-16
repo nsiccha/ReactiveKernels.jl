@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.51
+
+- `jax_source` and `cpp_source` translate immutable structs that a program or a
+  package defines, as `js_source` does: a value is the record of its fields, so
+  a kernel can construct one and apply it. An `AbstractMatrix` that stores a
+  transform instead of entries works as `PHI * b` through the author's own
+  `Base.:*`. `jax_source(...; data)` constructs it in `prepare_data`, and
+  portable `cpp_source` has separate construction and application cuts, the
+  second with `gradient`. Both raised an emission error before (snag
+  `cpp-jax-custom-r-4b4bb9e2`). C++ reads methods from recorded source, so
+  define them with `@traceable`; constructors need no annotation.
+- **Breaking** for `jax_source` only: an input whose type is a package's
+  immutable array struct, such as FillArrays' `Fill`, is now the tuple of its
+  fields. It was taken for a dense array, whatever its `getindex` returned. Pass
+  `collect(x)` to keep a dense input. Standard library wrappers and arrays with
+  a fixed size, such as `SVector`, are unchanged.
+
 ## 0.2.50
 
 - Cell footprints now omit the positions of a view passed to a Julia function

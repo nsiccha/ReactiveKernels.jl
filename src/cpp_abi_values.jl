@@ -4,7 +4,7 @@
 # storage. The existing aggregate ABI validates and publishes every leaf as one
 # transaction. Backend preparation handles are represented only by extensions
 # that already define their numerical factor representation.
-_cpp_abi_field_names(T) = T <: NamedTuple ? fieldnames(T) : nothing
+_cpp_abi_field_names(T) = T <: NamedTuple || _record_struct(T) ? fieldnames(T) : nothing
 _cpp_abi_parts_type(T) = NamedTuple{(:re, :im),Tuple{T,T}}
 # A triangular or symmetric matrix crosses, in either direction, as the dense
 # matrix it represents, which is what its storage holds (cpp_linalg.jl).

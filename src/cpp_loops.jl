@@ -182,7 +182,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
 end
 
-_cpp_has_array(T) = T <: AbstractArray || _cpp_is_qr_q(T) ||
+_cpp_has_array(T) = _stored_array(T) || _cpp_is_qr_q(T) ||
     (_cpp_is_record(T) && any(_cpp_has_array, _cpp_record_types(T)))
 
 # The elements of a tuple a plate runs over, as a vector. Its elements are
@@ -227,6 +227,7 @@ end
 
 function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
+    args = Any[j in A ? a : _cpp_stored_entries(ctx, a) for (j, a) in enumerate(args)]
     # A tuple contributes a vector axis. Shared arguments (Ref) contribute
     # no axes and the cell receives them whole.
     args = Any[!(j in A) && a isa _CppValue && a.T <: Tuple ? _cpp_plate_tuple(ctx, a) : a
@@ -258,7 +259,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
             _cpp_error(ctx, "a multi-clause filter or destructured generator is not translated yet")
         start = length(child.lines)
-        sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
+        sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         setup = splice!(child.lines, (start + 1):length(child.lines))
         index = _cpp_name!(child, iterator.args[1])
         parent = _cpp_subcontext(child)
@@ -351,7 +352,7 @@ function _cpp_comprehension(ctx, generator, T)
     for iterator in iterators
         iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
             _cpp_error(ctx, "a destructured comprehension iterator is not translated yet")
-        sequence = _cpp_value(child, _cpp_expr(child, iterator.args[2]))
+        sequence = _cpp_stored_entries(child, _cpp_value(child, _cpp_expr(child, iterator.args[2])))
         sequence.T <: AbstractArray || _cpp_error(ctx, "a comprehension over a ", sequence.T,
             " is not translated yet; one over a vector, a matrix or a unit range is")
         length(iterators) == 2 && sequence.T <: AbstractMatrix && _cpp_error(ctx,

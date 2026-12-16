@@ -129,7 +129,7 @@ end
 # An integer array, including a ragged array of integer arrays. Bounds are
 # computed over its prepared representation, not over a Julia exemplar.
 _jax_integer_data(@nospecialize(T)) = T isa Type &&
-    (T <: Integer || T <: AbstractArray && _jax_integer_data(eltype(T)))
+    (T <: Integer || _stored_array(T) && _jax_integer_data(eltype(T)))
 # Selecting a row keeps its original prepared array and records the row's
 # position. A later scalar selection completes that position. This lets two
 # ends in the same row/scan step share a span bound without confusing entries
@@ -240,8 +240,8 @@ _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractStr
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool, extent::AbstractString,
        limit::AbstractString) = _PyVal(String(code), T, static, String(extent), String(limit), 0)
 _jax_static(v::_PyVal) = _PyVal(v.code, v.T, true, v.extent, v.limit, v.padded, v.origin, v.field_extents)
-_jax_ragged(@nospecialize(T)) = T isa Type && T <: AbstractArray && eltype(T) isa Type &&
-    eltype(T) <: AbstractArray
+_jax_ragged(@nospecialize(T)) = _stored_array(T) && eltype(T) isa Type &&
+    _stored_array(eltype(T))
 _jax_nested_rows(@nospecialize(T)) = T isa Type &&
     T <: AbstractVector{<:AbstractVector{<:AbstractVector{<:Number}}}
 function _jax_nested_eltype(@nospecialize(T))
@@ -270,7 +270,7 @@ end
 _jax_mask(v::_PyVal) = "(jnp.arange(" * _py_atom(_jax_mapped_array(v)) * ".shape[0]) < " *
                        v.extent * ")"
 # A vector or an adjoint (transposed) vector: stored as one 1-D array.
-_jax_vector_like(@nospecialize(T)) = T isa Type && (T <: AbstractVector ||
+_jax_vector_like(@nospecialize(T)) = T isa Type && (T <: AbstractVector && _stored_array(T) ||
     T <: Union{LinearAlgebra.Adjoint{<:Any,<:AbstractVector},
                LinearAlgebra.Transpose{<:Any,<:AbstractVector}})
 # The Julia axes a padded value's `extent` pads, as a bitmask: those recorded
@@ -937,12 +937,13 @@ end
 
 # --- types and ranks ----------------------------------------------------------------
 
-_jax_rank(@nospecialize(T)) = T isa Type && T <: AbstractArray ? ndims(T) : 0
-_jax_is_array(@nospecialize(T)) = T isa Type && T <: AbstractArray
+# A record array (`_record_array`) is the tuple of its fields, not entries.
+_jax_rank(@nospecialize(T)) = _stored_array(T) ? ndims(T) : 0
+_jax_is_array(@nospecialize(T)) = _stored_array(T)
 # A logical index: an array of `Bool`s (`BitVector`, `Vector{Bool}`).
 _jax_logical(@nospecialize(T)) = _jax_is_array(T) && eltype(T) === Bool
 _jax_is_scalar(@nospecialize(T)) = T isa Type && T <: Number
-_jax_eltype(@nospecialize(T)) = T isa Type && T <: AbstractArray ? eltype(T) : T
+_jax_eltype(@nospecialize(T)) = _stored_array(T) ? eltype(T) : T
 
 function _jax_return_type(f, argtypes)
     f isa _JaxLambda && return Any
@@ -1330,7 +1331,7 @@ _jax_expr(ctx::_JaxContext, ::Val{:continue}, ex) = ctx.host === nothing ?
 # view, as Julia's is; a JAX array is never written in place).
 const _JAX_TRANSPARENT_MACROS = (Symbol("@inbounds"), Symbol("@fastmath"), Symbol("@inline"),
                                  Symbol("@noinline"), Symbol("@view"), Symbol("@views"),
-                                 Symbol("@simd"))
+                                 Symbol("@simd"), Symbol("@boundscheck"))
 function _jax_expr(ctx::_JaxContext, ::Val{:macrocall}, ex)
     name = ex.args[1]
     name isa GlobalRef && (name = name.name)
@@ -1658,7 +1659,7 @@ function _jax_prepared_field(o::_JaxPreparedRecord, k::Integer, @nospecialize(T)
     # Dense integer arrays retain the root key and field path, just as a
     # top-level prepared array retains its key. A mixed record's other fields
     # do not change this field's data provenance.
-    T isa Type && T <: AbstractArray{<:Integer} &&
+    _stored_array(T) && T <: AbstractArray{<:Integer} &&
         return _PyVal(code, T, static, extent, "", 0, _JaxOrigin(o.key * path, nothing, "0"))
     _jax_is_tuple(T) && _jax_integer_leaves(T) || return _PyVal(code, T, static, extent)
     _PyVal(code, T, static, extent, "", 0, _JaxPreparedRecord(o.key, path, o.static, o.traced))
@@ -1670,7 +1671,7 @@ _jax_static_leaf(@nospecialize(T), key::AbstractString, static_scalars) =
     !_jax_traceable_integer(T) || key in static_scalars
 # Whether a record has integer scalars or dense integer arrays at any depth.
 _jax_integer_leaves(@nospecialize(T)) = T isa Type &&
-    (T <: Integer || T <: AbstractArray{<:Integer} ||
+    (T <: Integer || _stored_array(T) && T <: AbstractArray{<:Integer} ||
      _jax_is_tuple(T) && any(_jax_integer_leaves, fieldtypes(T)))
 
 function _jax_numeric_record(v::_PyVal)
@@ -1829,6 +1830,7 @@ end
 # Index `x` with Julia indices `indices` (source expressions). An assignment
 # `target` reads the position only, so its gather carries no extent.
 function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
+    _jax_record_operand(x) && return _jax_record_index(ctx, x, indices, target)
     _jax_packed_matrix(x) && return _jax_packed_index(ctx, x, indices; target)
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
     if !target && length(indices) == 1 && (haskey(ctx.scope.scan_reads, x.code) ||
@@ -2874,7 +2876,7 @@ _jax_colon_call(ctx::_JaxContext, iter) =
 # of the element over the vector, or over the columns of a vector of tuples;
 # a padded vector masks its padding as a filter does.
 function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condition, hint)
-    xs = _jax_expr(ctx, iter)
+    xs = _jax_stored_entries(ctx, _jax_expr(ctx, iter))
     # Dense rows (`_jax_dense_rows`) map one array per element.
     rows = _jax_dense_rows(ctx, xs)
     rows === nothing || (xs = rows)
@@ -3545,11 +3547,12 @@ function _jax_loop_element(ctx::_JaxContext, binding, iter, position::Symbol,
     (f === Colon() || _jax_is_range_form(ctx, iter)) &&
         _jax_error("the loop range `", iter, "` in `", binding, "` has no JAX translation",
                    _jax_where(ctx))
-    collection = if iter isa Symbol && _jax_has_local(ctx, iter)
+    collection = if iter isa Symbol && _jax_has_local(ctx, iter) &&
+                    !(get(ctx.locals, iter, nothing) isa _PyVal && _jax_record_array(ctx.locals[iter]))
         iter
     else
         name = gensym(:collection)
-        ctx.locals[name] = _jax_bind!(ctx, :collection, _jax_expr(ctx, iter))
+        ctx.locals[name] = _jax_bind!(ctx, :collection, _jax_stored_entries(ctx, _jax_expr(ctx, iter)))
         push!(temporaries, name)
         name
     end
@@ -4645,6 +4648,9 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
         return _PyVal("None", Nothing, true)
     end
     T === Any && return _PyVal("None", Nothing, true)
+    # An immutable struct keeps its Julia type, so the declared type is
+    # checked here (`_record_struct`).
+    _record_struct(S) && S <: T && return _PyVal("None", Nothing, true)
     # Check numerical representations even when their metadata agrees: an
     # untyped outer port can acquire an inferred child's type without an
     # authored boundary contract of its own.
@@ -5308,7 +5314,7 @@ function _jax_branch_converts(v::_PyVal, @nospecialize(T), field::Bool)
     if T <: _JaxBranchReal
         return S <: _JaxBranchReal && (S !== T || static && T <: Integer && !(T <: Bool))
     elseif T <: AbstractArray
-        return S <: AbstractArray && ndims(S) == ndims(T) && eltype(S) <: _JaxBranchReal &&
+        return _stored_array(S) && ndims(S) == ndims(T) && eltype(S) <: _JaxBranchReal &&
             isconcretetype(eltype(T)) && eltype(T) <: _JaxBranchReal && eltype(S) !== eltype(T)
     end
     false
@@ -5827,6 +5833,10 @@ _jax_static_scalars!(ctx::_JaxContext, args::Vector{_PyVal}) =
     any(a -> a.origin isa _JaxPreparedScalar, args) ?
         _PyVal[_jax_static_scalar!(ctx, a) for a in args] : args
 function _jax_call_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
+    if any(_jax_record_operand, args)
+        result = _jax_record_call(ctx, f, args, kw)
+        result === nothing || return result
+    end
     if any(_jax_packed_matrix, args)
         result = _jax_packed_call(ctx, f, args, kw)
         result === nothing || return result
@@ -9210,6 +9220,14 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(isa), args::Vector{_PyV
     _jax_error("`isa` cannot be decided from the Julia argument type `", S,
                "` and target type `", T, "`", _jax_where(ctx))
 end
+# `fieldtype(T, i)` of a type known while emitting, which a constructor's
+# lowered `new` reads to convert each field.
+function _jax_call_positional(ctx::_JaxContext, ::typeof(fieldtype), args::Vector{_PyVal})
+    length(args) == 2 || _jax_error("`fieldtype` takes a type and a field", _jax_where(ctx))
+    T = _jax_type_of_value(args[1])
+    T isa DataType || _jax_error("`fieldtype` of a type not known while emitting", _jax_where(ctx))
+    _jax_type_value(fieldtype(T, _jax_static_parameter(ctx, args[2])))
+end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(promote_type), args::Vector{_PyVal})
     types = map(_jax_type_of_value, args)
     all(T -> T isa Type, types) ||
@@ -9326,6 +9344,8 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
     isempty(args) && T === NamedTuple &&
         return _jax_record_value(_PyVal[], typeof(NamedTuple()))
     isempty(args) && Base.issingletontype(T) && return _PyVal("None", T)
+    record = _jax_construct_record(ctx, T, args)
+    record === nothing || return record
     if (T === Ref || T === Base.RefValue) && length(args) == 1
         x = _jax_bind!(ctx, :referenced, only(args))
         R = Base.RefValue{_jax_argument_type(x)}
@@ -9434,6 +9454,7 @@ end
 _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false) =
     _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args; equal_sizes))
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
+    any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).
@@ -9671,7 +9692,7 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
 end
 nameof_or(f) = f isa Function && Base.issingletontype(typeof(f)) ? nameof(f) :
     f isa Union{ScalarDerivativeRule,DerivativeRule} ? typeof(f).parameters[1] : :function
-eltype_or_self(@nospecialize(T)) = T isa Type && T <: AbstractArray ? eltype(T) : T
+eltype_or_self(@nospecialize(T)) = _stored_array(T) ? eltype(T) : T
 
 
 # A source operation called directly (an embedded kernel's operation spliced
@@ -11164,11 +11185,14 @@ end
 const _JAX_LOWERING_STACK = Any[]
 
 function _jax_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
-    f isa Function || return nothing
+    f isa Function || f isa Type || return nothing
     # A function, type or module passed on as an argument (lowered code reads
     # globals as `_JaxCallable`s) dispatches on its own type.
     types = Any[_jax_argument_type(a) for a in args]
     all(T -> T isa Type, types) || return nothing
+    # A type's constructor is lowered only where it builds an immutable struct
+    # (`_record_struct`); every other type keeps its own translation.
+    f isa Type && !_record_struct(Core.Compiler.return_type(f, Tuple{types...})) && return nothing
     key = (f, Tuple(types))
     key in _JAX_LOWERING_STACK && _jax_error("the function `", f, "` calls itself with argument ",
         "types (", join(string.(types), ", "), ") in its lowered code, which has no JAX ",
@@ -11459,6 +11483,7 @@ end
 # are constructed, and no captured numerical value is specialized into source.
 function _jax_lowered_new(ctx::_JaxContext, T::_PyVal, captures::Vector{_PyVal})
     F = T.T isa _JaxCallable ? T.T.f : nothing
+    _record_struct(F) && return _jax_new_record(ctx, F, captures)
     F isa DataType && F <: Function && !ismutabletype(F) && fieldcount(F) == length(captures) ||
         _jax_error("constructing a `", F, "` in lowered code has no JAX translation",
                    _jax_where(ctx))
@@ -11550,11 +11575,12 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(getproperty), args::Vec
 end
 
 _jax_record_fields(T) = T isa Type && T !== Union{} &&
-    T <: Union{NamedTuple,LinearAlgebra.Eigen} ? fieldnames(T) : nothing
+    (T <: Union{NamedTuple,LinearAlgebra.Eigen} || _record_struct(T)) ? fieldnames(T) : nothing
 
 function _jax_property(ctx, x::_PyVal, name)
     x.T isa _JaxAggregate && x.T.T <: KernelObjectValue &&
         return _jax_kernel_object_property(ctx, x, name)
+    _jax_record_operand(x) && return _jax_struct_property(ctx, x, name)
     if x.T isa _JaxAggregate && x.T.T <: NamedTuple
         k = findfirst(==(name), fieldnames(x.T.T))
         k === nothing && _jax_error("`", x.T.T, "` has no field `", name, "`", _jax_where(ctx))
@@ -11646,7 +11672,10 @@ function _jax_tuple_index_check(ctx::_JaxContext, i::_PyVal, n::Integer)
     _JAX_EFFECTS[] += 1
     nothing
 end
-_jax_is_tuple(@nospecialize(T)) = T isa Type && T <: Union{Tuple,NamedTuple} && isconcretetype(T)
+# A value held as the tuple of its fields: a tuple, a named tuple or an
+# immutable struct (jax_records.jl).
+_jax_is_tuple(@nospecialize(T)) = T isa Type &&
+    (T <: Union{Tuple,NamedTuple} && isconcretetype(T) || _record_struct(T))
 # Indexing called with values (lowered code). A view is the gather: JAX
 # arrays are values, as the indexing spelling `view(x, i)` already reads.
 function _jax_call_positional(ctx::_JaxContext,
@@ -11899,6 +11928,8 @@ _jax_scope_chain(scope) = scope === nothing ? _JaxScope[] : [scope; _jax_scope_c
 # has already bound the whole result and reads one position per recipe.
 # In either case keep each field's provenance, staticness and logical length.
 function _jax_destructure_elements(ctx::_JaxContext, bound::_PyVal, indices)
+    _jax_record_operand(bound) && _jax_error("destructuring a `", _jax_argument_type(bound),
+        "` iterates it, which has no JAX translation; read its fields by name", _jax_where(ctx))
     T = bound.T
     T isa Type && T <: _JaxReducedQR &&
         return [_jax_qr_component(ctx, bound, i) for i in indices]
@@ -11943,7 +11974,7 @@ def _rk_alias_equal(a, b):
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                      op::_AliasInputs{Names}, inputs) where {Names}
     first_input = first(inputs)
-    numeric(T) = T isa Type && (T <: Real || T <: AbstractArray{<:Real})
+    numeric(T) = T isa Type && (T <: Real || _stored_array(T) && T <: AbstractArray{<:Real})
     all(x -> numeric(x.T), inputs) || _jax_error(
         "alias consistency for non-numeric inputs has no JAX translation", _jax_where(ctx))
     helper = _jax_helper!(ctx, "_rk_alias_equal", _JAX_ALIAS_EQUAL)
@@ -12328,6 +12359,7 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
 
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                      op::_AuthoredPlateOp{K,A}, inputs; compact = true, prefix_guards = nothing) where {K,A}
+    inputs = [i in A ? v : _jax_stored_entries(ctx, v) for (i, v) in enumerate(inputs)]
     # Julia's broadcast domain `()` invokes the cell once and returns its
     # value directly, even when that value is an array. No mapped axis exists.
     zero_axis(i, v) = i in A || begin
@@ -14771,9 +14803,9 @@ _jax_dtype_name(::Type{ComplexF64}) = _jax_float_name() == "float32" ? "complex6
 _jax_dtype_name(::Type{<:AbstractFloat}) = _jax_float_name()
 # Non-numeric values (level labels) cross as Python objects.
 _jax_dtype_name(@nospecialize(T)) = "object"
-_jax_meta_rank(@nospecialize(T)) = T isa Type && T <: AbstractArray ? ndims(T) : 0
+_jax_meta_rank(@nospecialize(T)) = _stored_array(T) ? ndims(T) : 0
 function _jax_input_metadata(@nospecialize(T))
-    meta = (dtype = _jax_dtype_name(T), ndim = _jax_meta_rank(T), ragged = _jax_ragged(T))
+    meta = (dtype = _record_array(T) ? "object" : _jax_dtype_name(T), ndim = _jax_meta_rank(T), ragged = _jax_ragged(T))
     _jax_nested_rows(T) ? merge(meta, (; ragged_depth = 2)) : meta
 end
 
@@ -14876,9 +14908,9 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         # A prepared integer array: ranges over its entries have static
         # bounds that `prepare_data` computes (`_jax_trip_bound`).
         prepared = keyword_from !== nothing && k > keyword_from &&
-            T isa Type && T <: AbstractArray && _jax_integer_data(T)
-        keyed && T isa Type && T <: AbstractVector{<:Real} && (scope.prepared_keys[param] = key)
-        keyed && T isa Type && T <: AbstractVector{<:Real} && _jax_shadow_input!(ctx, scope, param, key, 1)
+            _stored_array(T) && _jax_integer_data(T)
+        keyed && _stored_array(T) && T <: AbstractVector{<:Real} && (scope.prepared_keys[param] = key)
+        keyed && _stored_array(T) && T <: AbstractVector{<:Real} && _jax_shadow_input!(ctx, scope, param, key, 1)
         # Its origin names the array by its key in the prepared data, which
         # `prepare_data` reads to compute the bound.
         fields = record_lengths ? foldl((m, (j, F)) -> F <: AbstractVector ? m | 1 << (j - 1) : m,
@@ -14986,7 +15018,7 @@ function _jax_result_code(ctx, w, wants, plan; public_arrays)
         wants = map(wants, plan.want) do v, output
             # A bare WANT carries no lengths. This includes a dynamic
             # window or logical selection even without any ragged inputs.
-            v.T isa Type && v.T <: AbstractArray{<:Number} && !isempty(v.extent) || return v
+            _stored_array(v.T) && v.T <: AbstractArray{<:Number} && !isempty(v.extent) || return v
             padded = _jax_padded_axes(v)
             padded == 0 && _jax_error("a padded output without known axes; ",
                 "request a named result to retain its lengths", _jax_where(ctx))
@@ -15021,7 +15053,7 @@ end
 # and arrays are JAX's `ArrayLike` (NumPy arrays and Python numbers too), a
 # function's result is a `jax.Array`, or the `dict`/`tuple` it returns.
 _jax_annotation(@nospecialize(T)) = T isa Type &&
-    (T <: Number || T <: AbstractArray && (eltype(T) <: Number || _jax_ragged(T))) ?
+    (T <: Number || _stored_array(T) && (eltype(T) <: Number || _jax_ragged(T))) ?
     "ArrayLike" : "Any"
 _jax_annotation(::Type{Tuple{Vector{Int},Matrix{Int}}}) = "tuple[ArrayLike, ArrayLike]"
 function _jax_return_annotation(w, wants)
@@ -15029,6 +15061,7 @@ function _jax_return_annotation(w, wants)
     w isa Symbol || return "tuple"
     T = only(wants).T
     T isa Type && T <: NamedTuple ? "dict" : T isa Type && T <: Tuple ? "tuple" :
+        _record_struct(T) ? "tuple" :
         T isa Type && (T <: Number || T <: AbstractArray) ? "jax.Array" : "Any"
 end
 _jax_default_doc(w::Symbol) = "Compute `" * string(w) * "` from the inputs."
@@ -15087,7 +15120,7 @@ function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
     _jax_translation_only(v) && _jax_error("returning a callable or reference as a module output ",
                                           "has no JAX translation", _jax_where(ctx))
     if arrays && v.T isa Type &&
-            (v.T <: Number || v.T <: AbstractArray && eltype(v.T) <: Number)
+            (v.T <: Number || _stored_array(v.T) && eltype(v.T) <: Number)
         dtype = v.T <: Union{Bool,Integer,AbstractFloat} ? ", dtype=" * _jax_dtype(v.T) :
             _jax_input_dtype(v.T)
         return _PyVal("jnp.asarray(" * v.code * dtype * ")", v.T, false,

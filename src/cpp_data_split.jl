@@ -95,7 +95,7 @@ end
 # the varying entry reads it in place.
 function _cpp_prepares(v::_CppDataValue)
     v.dependent && v.value isa _CppValue && _cpp_crosses_abi(v.value.T) || return false
-    v.value.T <: AbstractArray ? v.allocates || v.value.owned === true : v.loops
+    _stored_array(v.value.T) ? v.allocates || v.value.owned === true : v.loops
 end
 
 # Translate the recipes of `p` that read `bound` values alone, one at a time,
