@@ -24,10 +24,12 @@ function _deepcopy_code(x::Expr, stackdict::IdDict)
 end
 
 # An immutable object whose fields are each copied as `_deepcopy_code` copies
-# them; every field of these types is defined.
+# them; every field of these types is defined. `_ntuple`, not Base's `ntuple`:
+# for a field count known only at run time Base collects the copies with
+# `similar`, which CategoricalArrays extends (construction_iteration.jl).
 Base.@nospecializeinfer _deepcopy_code_fields(@nospecialize(x), stackdict::IdDict) =
     _kernel_new_instance(typeof(x)::DataType,
-        ntuple(i -> _deepcopy_code(getfield(x, i), stackdict), nfields(x)))
+        _ntuple(i -> _deepcopy_code(getfield(x, i), stackdict), nfields(x)))
 
 # The types with authored source (`Recipe.source`) or a generated program
 # (an `Expr` field). `test/test_execution_sources.jl` checks that every type of

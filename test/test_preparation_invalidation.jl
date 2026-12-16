@@ -28,6 +28,23 @@ prepared = prepare_ad(guard_objective, AutoEnzyme(; mode = Enzyme.Reverse), q, d
     want = :objective, active = :q, type_stability_level = :rk)
 ad_value_and_gradient!(prepared, zeros(3), q, data)
 
+# A runtime definition lifts its recipes' read-only generators and lambdas
+# (`_constructor_source`), and a per-chain copy of a prepared kernel copies its
+# generated program (`_deepcopy_code_fields`). RKPPL does both for its models;
+# the gradient above reaches neither (snag rk-constructor-s-72ec396e).
+lifted = RK._kernel_eval_definition(Main, :(guard_lifted(x::Vector{Float64},
+        y::Vector{Float64}, c::Float64, n::Int) = begin
+    products::Float64 = sum(i * j for i in 1:n, j in 1:n)
+    scaled::Vector{Float64} = map((a, b) -> a * b + c, x, y)
+    total::Float64 = products + sum(scaled)
+    return total
+end))
+Base.invokelatest(prepare(lifted), [1.0, 2.0], [2.0, 3.0], 2.0, 2) == 21.0 ||
+    error("the lifted definition computes the wrong total")
+copied = deepcopy(prepare(guard_objective))
+copied(q, data) == prepare(guard_objective)(q, data) ||
+    error("the copied kernel computes the wrong objective")
+
 # Positive control: an RK method instance whose call a new method does match.
 guard_predicate(x::Int) = x > 0
 RK._any_of(guard_predicate, Any[1, 2])
