@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.57
+
+- An authored plate that decides a lazy branch once per call on a named
+  shared `Bool` (`positive::Bool = f(s)`, then `if positive`) keeps the first
+  cell's order where the cell computes that value behind a statement of its
+  own that may throw or has an effect, and the value's call or conversion may
+  too. Since 0.2.51 the plate as written computes such a value at its first
+  cell, after that statement, but the decision still called it above the
+  cells: `f` ran ahead of the first cell's statement, and a value that is no
+  `Bool` (`f(s) == 2`) raised its `InexactError` before it. Such a value is no
+  longer decided; the cells decide at each cell, in the order they are
+  written. An invariant of that kind ahead of a decided value now stays at
+  the first cell too, behind the statement it follows.
+
 ## 0.2.55
 
 - A plate cell that takes the logarithm of a shared exponential,
