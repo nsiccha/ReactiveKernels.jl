@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.59
+
+- A cell factor graph evaluates its bound data prefix (the values computed
+  from bound data alone) through the frontend's data store again, the store
+  RKPPL's `prepare_cell_factors` passes for a bound model without
+  `partitioned`. From 0.2.44 that call threw `MethodError: no method matching
+  _data_prefix!(::_DataValues, …)`: the prefix runner had gained two
+  arguments that this caller did not pass.
+
 ## 0.2.58
 
 - An authored plate that decides a lazy branch once per call on a named
