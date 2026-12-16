@@ -146,3 +146,42 @@ macro _plate_effects_query(generator, definition)
 end
 @_plate_effects_query _plate_condition_movable_generator function _plate_condition_movable(f, args...) end
 @_plate_effects_query _plate_condition_at_entry_generator function _plate_condition_at_entry_movable(f, reads, axes, args...) end
+
+# Whether a run of plate invariants above the loop past the cell's own work
+# (`_plate_hoist_guard_call`) needs its guard for the methods of `world`:
+# neither the work at the first cell (`prefix`) nor the run (`invariants`) is
+# proven pure and nonthrowing, and the run is free of effects, so the guard
+# may compute it once more. Without that, nothing the guard could do keeps the
+# first cell's order without repeating an effect, and the call stays empty.
+function _plate_hoist_guard_generator(world::UInt, source, self, invariants, prefix, args)
+    @nospecialize
+    computed = _plate_condition_effects(Tuple{invariants,args...}, world; allow_type = true)
+    work = _plate_condition_effects(Tuple{prefix,args...}, world;
+                                    allow_type = true, refine_nothrow = true)
+    proven(found) = found !== nothing && Core.Compiler.is_effect_free(found.effects) &&
+        Core.Compiler.is_nothrow(found.effects) && Core.Compiler.is_terminates(found.effects)
+    needed = !proven(work) && !proven(computed) && computed !== nothing &&
+        Core.Compiler.is_effect_free(computed.effects)
+    _plate_effects_answer(world, source, (:invariants, :prefix, :args), (computed, work), needed)
+end
+@_plate_effects_query _plate_hoist_guard_generator function _plate_hoist_needs_guard(invariants, prefix, args...) end
+
+# Keep the first cell's order ahead of a run of plate invariants above the loop
+# (`_plate_hoist_guard_call`). Empty while Julia proves the cell's work ahead
+# of the run, or the run, pure and nonthrowing (`_plate_hoist_needs_guard`).
+@inline function _plate_hoist_guard(invariants::I, prefix::P, args::Vararg{Any,N}) where {I,P,N}
+    _plate_hoist_needs_guard(invariants, prefix, args...) &&
+        _plate_hoist_guarded(invariants, prefix, args...)
+    nothing
+end
+# The run raises an error: the plate as written raises it at the first cell,
+# after that cell's work, which may raise its own error first.
+@noinline function _plate_hoist_guarded(invariants::I, prefix::P, args::Vararg{Any,N}) where {I,P,N}
+    try
+        invariants(args...)
+    catch
+        prefix(args...)
+        rethrow()
+    end
+    nothing
+end

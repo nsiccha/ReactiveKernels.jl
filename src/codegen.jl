@@ -3161,6 +3161,119 @@ function _authored_plate_recipe_groups(inner::Plan, dependencies,
     groups
 end
 
+# A run of plate invariants that `_split_plate_invariants` moves above the loop
+# past the cell's own work keeps the first cell's order only while that work,
+# or the run itself, is pure and nonthrowing. The split proves this when it
+# lowers the plate, for the methods defined then (todo 0d1nbk3). Ahead of the
+# run, `_plate_hoist_guard` asks Julia again, for the methods defined when it
+# compiles the plate. While either still holds, the call is empty. Otherwise,
+# where the run is free of effects, the call computes it once more; if that
+# throws, the call evaluates the cell's own work at the first cell, with its
+# effects and its errors, as the plate as written does there, and then raises
+# the run's error. The loop never starts, so the work runs only once.
+#
+# Work that keeps state of its own (a scan, its slice or a nested plate) cannot
+# be evaluated at the first cell on its own: no call guards a run behind it.
+_plate_guard_prefix_recipe(recipe::Recipe) =
+    !(recipe.op isa Union{_AuthoredPlateOp,_AuthoredScanOp,_AuthoredPlateCellOp})
+
+# Evaluate the cell's own work `recipe_indices` (in plan order) at the first
+# cell into `block`. Its values take fresh names, typed as declared, so a
+# declared conversion raises where the cell raises it; `locals` names the
+# values computed ahead of it.
+Base.@nospecializeinfer function _plate_first_cell_prefix!(
+        block::Expr, inner::Plan, recipe_indices, locals, op_offset::Int,
+        @nospecialize(callargs), @nospecialize(callvalues), prepared_arguments,
+        @nospecialize(atomic), output_axes)
+    g = inner.graph
+    names = Dict{ValueId,Symbol}(locals)
+    declared = Set{Symbol}()
+    cell = gensym(:plate_first_cell)
+    push!(block.args, Expr(:(=), cell,
+        Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell), output_axes)))
+    for i in recipe_indices
+        recipe = inner.recipes[i]
+        _plate_guard_prefix_recipe(recipe) || throw(ArgumentError(
+            "internal: cell work that cannot run at the first cell was evaluated there"))
+        output = only(recipe.outputs)
+        out = gensym(Symbol(:plate_first_, output.name))
+        args = Any[_authored_plate_scalar_ref(inner, names, callargs, callvalues,
+                       prepared_arguments, atomic, input, cell, true)
+                   for input in recipe.inputs]
+        recipe.op isa _BoundConstant || _declare_typed_output!(block, output, out, declared)
+        _lower_plate_recipe_native!(block, recipe, args, out,
+            Expr(:ref, _CALLABLES_ARG, op_offset + i), nothing;
+            slot_inlines = _inline_sources_enabled())
+        names[canon_id(g, output.id)] = out
+    end
+    block
+end
+
+# The names of `visible` that `node` reads, in order of first use.
+function _plate_program_reads!(found::Vector{Symbol}, node, visible::Set{Symbol})
+    if node isa Symbol
+        node in visible && !(node in found) && push!(found, node)
+    elseif node isa Expr && !(node.head in (:quote, :inert))
+        foreach(arg -> _plate_program_reads!(found, arg, visible), node.args)
+    end
+    found
+end
+
+# The guard ahead of the invariant run `run` (recipe indices in plan order)
+# that the plate computes above its loop past the cell's own work `prefix`:
+# a call of `_plate_hoist_guard` with a program that computes the run and one
+# that evaluates the work at the first cell, both over the names the body binds
+# ahead of the run (`locals` for the values). A copy that is a plate program
+# binds its prepared arguments itself (`deferred`), and so do these programs.
+# `nothing` where they would take too many values.
+Base.@nospecializeinfer function _plate_hoist_guard_call(
+        inner::Plan, run::Vector{Int}, prefix::Vector{Int}, locals, op_offset::Int,
+        @nospecialize(callargs), @nospecialize(callvalues), prepared_arguments,
+        @nospecialize(atomic), output_axes; deferred = nothing, raw_arguments = ())
+    g = inner.graph
+    computed = Expr(:block)
+    names = Dict{ValueId,Symbol}(locals)
+    declared = Set{Symbol}()
+    for i in run
+        recipe = inner.recipes[i]
+        output = only(recipe.outputs)
+        out = gensym(Symbol(:plate_guard_, output.name))
+        args = Any[_authored_plate_scalar_ref(inner, names, callargs, callvalues,
+                       prepared_arguments, atomic, input, nothing, false)
+                   for input in recipe.inputs]
+        recipe.op isa _BoundConstant || _declare_typed_output!(computed, output, out, declared)
+        _lower_plate_recipe_native!(computed, recipe, args, out,
+            Expr(:ref, _CALLABLES_ARG, op_offset + i), nothing;
+            slot_inlines = _inline_sources_enabled())
+        names[canon_id(g, output.id)] = out
+    end
+    work = _plate_first_cell_prefix!(Expr(:block), inner, prefix, locals, op_offset,
+        callargs, callvalues, prepared_arguments, atomic, output_axes)
+    visible = Set{Symbol}((_CALLABLES_ARG, _CONSTANTS_ARG))
+    output_axes isa Symbol && push!(visible, output_axes)
+    foreach(a -> a isa Symbol && push!(visible, a), prepared_arguments)
+    foreach(a -> a isa Symbol && push!(visible, a), callargs)
+    union!(visible, values(locals))
+    # The preparation reads the plate's arguments as the body binds them.
+    foreach(a -> a isa Symbol && push!(visible, a), raw_arguments)
+    for block in (computed, work)
+        preparation = deferred === nothing ? Any[] : _needed_deferred(deferred, block)
+        prepend!(block.args, preparation)
+        for statement in preparation
+            name = _assignment_symbol(statement)
+            name === nothing || delete!(visible, name)
+        end
+    end
+    # Every name a program binds is its own (`gensym`), so none hides one.
+    captures = _plate_program_reads!(_plate_program_reads!(Symbol[], computed, visible),
+                                     work, visible)
+    length(captures) <= _PLATE_CALL_MAX_ARGUMENTS || return nothing
+    program(block) = _PlateProgram(Expr(:function, Expr(:tuple, captures...),
+                                        Expr(:block, block.args..., nothing)))
+    Expr(:call, GlobalRef(@__MODULE__, :_plate_hoist_guard),
+         program(computed), program(work), captures...)
+end
+
 # CartesianIndices advances its first dimension at every coordinate. A recipe
 # with any one-dimensional array/tuple root can therefore be evaluated
 # unconditionally in the scalar loop: even when that root is singleton-expanded,
@@ -6390,6 +6503,15 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # known to be safe to recompute at every coordinate and need no guard in
     # either the primal or differentiated native kernel.
     invariants = Expr(:block)
+    # Ahead of each run of invariants above the loop past the cell's own work,
+    # a guard keeps the first cell's order for the methods Julia compiles the
+    # plate with (`_plate_hoist_guard_call`). A cell lowered here has its input
+    # checks proven, statically (`_plate_guards_proven`) or by the type guard
+    # of this copy, so they cannot fail at the first cell ahead of that work;
+    # an embedded cell (`nested`) is guarded only where it has none.
+    above = Set{Int}(i for (roots, indices) in groups
+                     if isempty(roots) && !is_late_group(roots, indices) for i in indices)
+    guarded = cells && (nested === nothing || isempty(inner.checks))
     for (roots, recipe_indices) in groups
         late = is_late_group(roots, recipe_indices)
         !late && _authored_plate_unconditional_group(
@@ -6406,6 +6528,24 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                     push!(body.args, Expr(:local, out))
                 end
                 continue
+            end
+            if guarded && !(recipe_index - 1 in above)
+                run, next = Int[], recipe_index
+                while next in above
+                    bound !== nothing && haskey(bound,
+                        canon_id(inner.graph, only(inner.recipes[next].outputs).id)) ||
+                        push!(run, next)
+                    next += 1
+                end
+                prefix = Int[i for i in 1:recipe_index-1 if !(i in above)]
+                if !isempty(run) && !isempty(prefix) && _all_of(prefix) do i
+                            !haskey(slices, i) && _plate_guard_prefix_recipe(inner.recipes[i])
+                        end
+                    guard = _plate_hoist_guard_call(inner, run, prefix, locals, op_offset,
+                        callargs, callvalues, prepared_arguments, atomic, output_axes;
+                        deferred, raw_arguments)
+                    guard === nothing || push!(invariants.args, guard)
+                end
             end
             # An enclosing decision computed this invariant (`bound`).
             bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&

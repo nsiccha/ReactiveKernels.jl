@@ -2452,6 +2452,11 @@ end
 end
 @noinline _plate_one_cell_error(axes) = throw(ArgumentError(
     "internal: a plate of one cell by construction has axes $(axes)"))
+# The first cell of a nonempty plate domain, the first that `_plate_cells` and
+# the `@simd` iteration (`_plate_simd_cells`) visit. A guard evaluates the
+# cell's own work there (`_plate_first_cell_prefix!`); the caller has
+# established that the domain has cells.
+@inline _plate_first_cell(axes::Tuple) = CartesianIndex(map(first, axes))
 # The `@simd` iteration space of a pure total-only plate (see
 # `_lower_authored_plate_cells_native!`): one axis is its own indexable range,
 # several are their `CartesianIndices`. The loop body rebuilds the cell index
