@@ -4672,7 +4672,8 @@ function _cell_window!(e::_CellEmitter, cid::ValueId)
                 Expr(:call, _cell_ref(:_cell_factor_rows), e.names[icid], reads[j]))
         else
             program = _footprint_recording() && role === :whole &&
-                r.op isa _AuthoredPlateOp ? _footprint_capture_program(r.op.kernel.plan, j) : nothing
+                r.op isa _AuthoredPlateOp ?
+                _footprint_capture_program(r.op.kernel.plan, j, (r.op, r.inputs, e)) : nothing
             if program === nothing
                 _footprint_record!(icid, :whole, nothing)
             else

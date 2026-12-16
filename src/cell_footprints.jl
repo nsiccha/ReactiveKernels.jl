@@ -140,10 +140,97 @@ function _footprint_loop(gather, clauses)
     Expr(:let, Expr(:(=), out, Expr(:call, QuoteNode(Vector{Int}))), Expr(:block, body, out))
 end
 
+# A Julia vararg wrapper packs its leading arguments into a tuple just
+# before splatting the rest. Follow that tuple only if the splat is its
+# sole use: returning or storing the tuple could expose the view too.
+function _footprint_splat(code, i)
+    i < length(code.code) || return nothing
+    prefix = Core.SSAValue(i)
+    stmt = code.code[i + 1]
+    call = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
+    Meta.isexpr(call, :call, 5) && call.args[4] === prefix &&
+        _pr_ir_callee(code, call.args[1]) === Core._apply_iterate &&
+        _pr_ir_callee(code, call.args[2]) === Base.iterate || return nothing
+    count(==(prefix), call.args) == 1 || return nothing
+    for (j, st) in pairs(code.code)
+        j == i + 1 && continue
+        rhs = Meta.isexpr(st, :(=)) ? st.args[2] : st
+        rhs === prefix && return nothing
+        Core.Compiler.any(ref -> Core.Compiler.getindex(ref) === prefix,
+                          Core.Compiler.userefs(rhs)) && return nothing
+    end
+    rest = Core.Compiler.widenconst(_pr_ir_value(code, call.args[5]))
+    rest isa DataType && rest <: Tuple && !Base.isvatuple(rest) || return nothing
+    (_pr_ir_callee(code, call.args[3]), fieldtypes(rest))
+end
+
+# Use the argument slot in unoptimized code, never the inferred result.
+# Even a function returning a constant can read its argument eagerly. One
+# direct forwarding use may lead to another uniquely dispatched method.
+Base.@nospecializeinfer function _footprint_unused(@nospecialize(f), types, position,
+                                                  seen = Set{Method}())
+    f isa Function && !(f isa Core.Builtin) || return false
+    any(T -> !(T isa Type) || T === Union{}, types) && return false
+    signature = Tuple{typeof(f), types...}
+    world = Base.get_world_counter()
+    matches = Base._methods_by_ftype(signature, 1, world)
+    matches !== nothing && length(matches) == 1 && only(matches).fully_covers || return false
+    method = only(matches).method
+    (method.module === Base || method.module === Core || method in seen ||
+        Base.hasgenerator(method) || !isdefined(method, :source) || method.source === nothing) &&
+        return false
+    push!(seen, method)
+    entries = Base.code_typed_by_type(signature; optimize = false, world)
+    length(entries) == 1 && last(only(entries)) !== Union{} || return false
+    code = first(only(entries))
+    code isa Core.CodeInfo || return false
+    nargs = Int(method.nargs)
+    slot = min(position + 1, nargs)
+    uses = Core.Compiler.scan_slot_def_use(nargs, code, code.code)[slot].uses
+    isempty(uses) && return true
+    length(uses) == 1 && !(method.isva && slot == nargs) || return false
+    i = only(uses)
+    stmt = code.code[i]
+    call = Meta.isexpr(stmt, :(=)) ? stmt.args[2] : stmt
+    Meta.isexpr(call, :call) || return false
+    at = findfirst(==(Core.SlotNumber(slot)), call.args)
+    at !== nothing && at > 1 || return false
+    target = _pr_ir_callee(code, first(call.args))
+    ts = Any[Core.Compiler.widenconst(_pr_ir_value(code, x)) for x in call.args[2:end]]
+    if target === Core.tuple
+        stmt === call || return false
+        splat = _footprint_splat(code, i)
+        splat === nothing && return false
+        target, rest = splat
+        append!(ts, rest)
+    end
+    _footprint_unused(target, ts, at - 1, seen)
+end
+
+function _footprint_unused_view(r, j, input_types)
+    call = _cell_helper_call(r, input_types; stable = true)
+    call === nothing && return false
+    positions = findall(a -> a.expr === call.params[j], call.args)
+    length(positions) == 1 || return false
+    _footprint_unused(call.f, Any[a.type for a in call.args], only(positions))
+end
+
+# Only use types guaranteed by the binding. In particular a row lowering's
+# rank estimates need not describe the actual argument's dispatch type.
+Base.@nospecializeinfer function _footprint_cell_types(@nospecialize(plate),
+                                                       @nospecialize(values), emitter)
+    g = emitter.pushdowns.graph
+    bound = Dict(canon_id(g, only(r.outputs).id) => typeof(r.op.value)
+                 for r in emitter.runtime_recipes if r.op isa _BoundConstant)
+    inputs = Any[get(bound, canon_id(g, v.id), Any) for v in values]
+    _plate_lane_cell_types(plate.kernel.plan, typeof(plate).parameters[2], inputs)
+end
+
 # A selected plate's footprint for one shared array. Independent recipes
 # supply the indices; dependent numerical computations are absent. Keeping
 # these as ordinary graph recipes retains data-size-independent loop code.
-function _footprint_capture_program(inner::Plan, root::Int)
+Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::Int,
+                                                           @nospecialize(context = nothing))
     old = inner.graph
     cid(v) = canon_id(old, v.id)
     g = Graph()
@@ -162,6 +249,7 @@ function _footprint_capture_program(inner::Plan, root::Int)
     views[cid(inner.have[root])] = indices
     reads = Value[]
     seen_access = false
+    types = nothing
     for r in inner.recipes
         slots = findall(v -> cid(v) in dependent, r.inputs)
         if isempty(slots)
@@ -224,6 +312,13 @@ function _footprint_capture_program(inner::Plan, root::Int)
             v = r.inputs[j]
             haskey(views, cid(v)) || continue
             cid(v) == cid(inner.have[root]) && return nothing
+            if context !== nothing && types === nothing
+                types = _footprint_cell_types(context...)
+            end
+            if types !== nothing
+                inputs = Any[get(types, cid(x), Any) for x in r.inputs]
+                _footprint_unused_view(r, j, inputs) && continue
+            end
             push!(reads, views[cid(v)])
         end
     end
