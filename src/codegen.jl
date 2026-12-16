@@ -3681,12 +3681,16 @@ Base.@nospecializeinfer function _plate_shared_branch(
     cell_types = _plate_lane_cell_types(inner, atomic, contract_types)
     # The values the decisions around this kernel read (`_PlateArmVariant`).
     decided = inner_kernel isa _PlateArmVariant ? getfield(inner_kernel, :decided) : Recipe[]
+    late = nothing
     for (index, r) in enumerate(inner.recipes)
         _plate_branch_operation(r.op) || continue
         condition_positions = _plate_branch_shared_condition(inner, r, atomic,
                                                              callvalues)
+        condition_positions === nothing && late === nothing &&
+            (late = _plate_late_invariants(inner, atomic, callvalues, contract_types))
         value = condition_positions === nothing ? _plate_branch_shared_value(
-            inner, r, dependencies, root_positions, atomic, callvalues, readonly_slices) : nothing
+            inner, r, dependencies, root_positions, atomic, callvalues, readonly_slices,
+            late) : nothing
         condition_positions === nothing && value === nothing && continue
         names, shared = _plate_branch_source_inputs(inner, r, atomic,
             callvalues, dependencies, root_positions)
@@ -3734,9 +3738,15 @@ _plate_shared_argument(position, atomic, callvalues) =
 # computed once as it is and has nothing to decide. The loop lowering owns
 # lane slots and read-only slice forms. In an ordinary plate a recipe with
 # a destination form, such as multiplication, still runs as a plain call.
+#
+# A value whose recipe is among `late`, the invariants the cells as written
+# compute at their first cell (`_plate_late_invariants`), is not there before
+# the cells: a statement of the first cell ahead of it runs, or raises, first.
+# Deciding on it would call its recipe ahead of that statement, so the cells
+# as written decide at each cell.
 Base.@nospecializeinfer function _plate_branch_shared_value(
         inner::Plan, r::Recipe, dependencies, root_positions,
-        @nospecialize(atomic), @nospecialize(callvalues), readonly_slices)
+        @nospecialize(atomic), @nospecialize(callvalues), readonly_slices, late)
     condition = (typeof(getfield(r.op, :f))::DataType).parameters[1]
     length(condition) == 1 || return nothing
     value = r.inputs[only(condition)]
@@ -3754,10 +3764,11 @@ Base.@nospecializeinfer function _plate_branch_shared_value(
     keep_destinations = get(task_local_storage(), _CELL_SLOTS, nothing) !== nothing ||
                         !isempty(readonly_slices)
     produced = false
-    for q in inner.recipes
+    for (index, q) in enumerate(inner.recipes)
         id = canon_id(g, only(q.outputs).id)
         invariant(id) || continue
         keep_destinations && _replicated_lane_producer(q) && return nothing
+        id == cid && index in late && return nothing
         produced |= id == cid
     end
     produced ? value : nothing
@@ -5091,9 +5102,11 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         program::Bool = false, deferred = nothing)
     held, invariants = bound, Expr(:block)
     if branch.value !== nothing
+        inner = getfield(inner_kernel, :plan)::Plan
         held, invariants = _plate_shared_invariants(
-            getfield(inner_kernel, :plan)::Plan, types.op_offset, bound,
-            branch.value, atomic, callargs, callvalues, prepared_arguments)
+            inner, types.op_offset, bound, branch.value, atomic, callargs, callvalues,
+            prepared_arguments, _plate_late_invariants(inner, atomic, callvalues,
+                                                       contract_types))
         # A summed plate seeds its total ahead of its invariants, and also
         # when it has no cells (`_lower_authored_plate_loop_native!`). The
         # value is read after the invariants ahead of it, so the seed is taken
@@ -5161,7 +5174,9 @@ Base.@nospecializeinfer function _lower_plate_shared_branch_arms!(
         # The value is read where the plate as written computes it: after the
         # invariants ahead of it, once, and only for a plate that has cells.
         # The invariants behind it stay with the cells, which compute them
-        # above their loop. The cells as written serve an arm whose statements
+        # above their loop, as do those ahead of it that the cells as written
+        # compute at their first cell (`_plate_late_invariants`).
+        # The cells as written serve an arm whose statements
         # would not stay in place, and a value that is not a `Bool` when the
         # plate runs: their first cell raises at the branch after its own
         # statements ahead of it.
@@ -5203,10 +5218,13 @@ end
 # enclosing decision already holds (`bound`) among them, and the statements of
 # the others. A cell lowered with these locals as its `bound` reads them and
 # computes none of them again; the invariants behind `value` it computes
-# itself, above its loop.
+# itself, above its loop. Those among `late`, which the loop lowering computes
+# at the first cell (`_plate_late_invariants`), are left to the cells too:
+# computed here they would run ahead of that cell's statements before them.
+# The value's own recipe is never among them (`_plate_branch_shared_value`).
 Base.@nospecializeinfer function _plate_shared_invariants(
         inner::Plan, op_offset::Int, bound, value::Value, @nospecialize(atomic),
-        @nospecialize(callargs), @nospecialize(callvalues), prepared_arguments)
+        @nospecialize(callargs), @nospecialize(callvalues), prepared_arguments, late)
     g = inner.graph
     root_positions = Dict(canon_id(g, v.id) => position
                           for (position, v) in enumerate(inner.have))
@@ -5221,7 +5239,7 @@ Base.@nospecializeinfer function _plate_shared_invariants(
     for (recipe_index, recipe) in enumerate(inner.recipes)
         output = only(recipe.outputs)
         cid = canon_id(g, output.id)
-        if !haskey(held, cid) &&
+        if !haskey(held, cid) && !(recipe_index in late) &&
                 all(root -> _plate_shared_argument(root_positions[root], atomic, callvalues),
                     get(dependencies, cid, Set{ValueId}()))
             args = Any[_authored_plate_scalar_ref(inner, held, callargs, callvalues,
@@ -6185,6 +6203,28 @@ _plate_positional_sum(source) = Meta.isexpr(source, :call) &&
     length(source.args) in (2, 3) && last(source.args) isa Symbol &&
     !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), source.args)
 
+# The recipes of a plate cell over shared values alone that the cells as
+# written compute at their first cell, in plan order, and not above their loop:
+# one that may throw or have an effect behind a statement of the cell that may
+# too (`_split_plate_invariants`' `late_shared`). Above the loop it would run
+# ahead of that statement of the first cell, or raise before it. Positions in
+# `inner.recipes`.
+Base.@nospecializeinfer function _plate_late_invariants(
+        inner::Plan, @nospecialize(atomic), @nospecialize(callvalues), contract_types)
+    all_types = Tuple(
+        _plate_contract_argument_type(
+            contract_types !== nothing && pos <= length(contract_types) &&
+                contract_types[pos] !== Any ?
+                contract_types[pos] : valtype(callvalues[pos]),
+            pos in atomic)
+        for pos in eachindex(callvalues))
+    shared_types = Tuple(
+        _plate_shared_argument(pos, atomic, callvalues) ? all_types[pos] : nothing
+        for pos in eachindex(callvalues))
+    split = _split_plate_invariants(inner, shared_types; all_types, require_concrete = false)
+    split === nothing ? Set{Int}() : split.late_shared
+end
+
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         body, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
         @nospecialize(callargs), @nospecialize(callvalues), raw_arguments,
@@ -6196,21 +6236,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         runtime_ops, runtime_recipes, program::Bool = false, deferred = nothing,
         readonly_slices = Set{Int}(), batch = nothing, cell = nothing, one::Bool = false,
         bound = nothing, total_seed = nothing, contract_types = nothing)
-    late_shared = Set{Int}()
-    if nested === nothing
-        all_types = Tuple(
-            _plate_contract_argument_type(
-                contract_types !== nothing && pos <= length(contract_types) &&
-                    contract_types[pos] !== Any ?
-                    contract_types[pos] : valtype(callvalues[pos]),
-                pos in atomic)
-            for pos in eachindex(callvalues))
-        shared_types = Tuple(
-            _plate_shared_argument(pos, atomic, callvalues) ? all_types[pos] : nothing
-            for pos in eachindex(callvalues))
-        split = _split_plate_invariants(inner, shared_types; all_types, require_concrete = false)
-        split === nothing || (late_shared = split.late_shared)
-    end
+    late_shared = nested === nothing ?
+        _plate_late_invariants(inner, atomic, callvalues, contract_types) : Set{Int}()
     groups = nested === nothing ? _authored_plate_recipe_groups(
         inner, dependencies, root_positions, atomic, callvalues; late_shared) :
         [(Set{ValueId}(), nested.invariants)]
