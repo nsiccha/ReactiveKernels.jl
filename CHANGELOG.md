@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.41
+
+- Native Julia position batches now collect a custom struct `T` into a
+  `Vector{T}`, alone or alongside other results. Each position owns a snapshot
+  of the object, including arrays held in its fields. Numeric, array, tuple
+  and named-tuple results keep their existing layouts.
+
 ## 0.2.40
 
 - `js_source` returns the results of all six vector Fourier transforms

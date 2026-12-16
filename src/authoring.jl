@@ -7072,8 +7072,10 @@ First-class position batching for a scalar `@kernel`. The named HAVE ports
 carry one shared trailing batch axis; all other HAVE ports are shared by every
 position. A scalar batched port becomes a vector, a rank-`r` array batched port
 becomes rank-`r + 1`, and every selected output is stacked on the same trailing
-axis. Tuple and named-tuple trees preserve their structure and stack each
-number or array leaf. An array-valued cell keeps its shape and is copied into
+axis. Tuple and named-tuple trees preserve their structure. Native Julia stacks
+a custom struct of type `T` as a `Vector{T}`, taking an independent snapshot
+at each position with `deepcopy` for objects that can hold references.
+An array-valued cell keeps its shape and is copied into
 the outer stack: member arrays can differ in shape between members and
 positions. The outer array shape and element type must agree across positions.
 Untyped ports infer their rank from the actual batch container;

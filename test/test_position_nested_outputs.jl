@@ -56,6 +56,89 @@ function loops(ex)
     (ex.head in (:for, :while) ? 1 : 0) + sum(loops, ex.args; init=0)
 end
 
+struct Reading{T}
+    value::T
+end
+
+@kernel readings(position) = begin
+    entry = Reading(position[1])
+    twice = 2 * position[1]
+    return entry, twice
+end
+
+@kernel reading_record(position::Vector{Float64}, offset::Vector{Float64}) = begin
+    shifted = position .+ offset
+    entry = Reading((position, shifted, offset))
+    result = (; entry, total=sum(shifted))
+    return result
+end
+
+@testset "object leaves keep their scalar type and the surrounding layout" begin
+    positions = [0.25 0.75]
+    expected = [Reading(0.25), Reading(0.75)]
+    single = vectorize(prepare(readings; want=:entry); batched=:position)
+    mixed = vectorize(prepare(readings); batched=:position)
+    @test (@inferred single(positions)) == expected
+    @test (@inferred mixed(positions)) == (expected, [0.5, 1.5])
+    @test_throws ArgumentError single(zeros(1, 0))
+
+    @kernel typed_reading(position::Float64) = begin
+        result::Reading{Float64} = Reading(position)
+    end
+    for reader in (vectorize(typed_reading; batched=:position),
+                   replica(typed_reading; batched=:position))
+        @test reader(vec(positions)) == expected
+        @test reader(Float64[]) isa Vector{Reading{Float64}}
+        @test isempty(reader(Float64[]))
+    end
+    @test_throws ArgumentError single(reshape(Real[0.25, 1], 1, 2))
+end
+
+@testset "a borrowed stack passed back inside an object stays read-only" begin
+    @kernel accumulated(position, history) = begin
+        entry = Reading(position + history.value[1].value)
+    end
+    reader = vectorize(accumulated; batched=:position, reuse=true)
+    first = reader([1.0, 2.0], Reading([Reading(0.0)]))
+    next = reader([3.0, 4.0], Reading(first))
+    @test first == [Reading(1.0), Reading(2.0)]
+    @test next == [Reading(4.0), Reading(5.0)]
+end
+
+@testset "objects own input lanes, intermediate buffers and shared data" begin
+    positions = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    offset = [10.0, 20.0]
+    for options in ((; reuse=false), (; reuse=true),
+                    (; reuse=true, schedule=NativeScheduling(workers=2, chunk_size=1)))
+        reader = vectorize(prepare(reading_record; bound=(; offset));
+                           batched=:position, options...)
+        out = reader(positions)
+        @test out.entry isa Vector{Reading{NTuple{3,Vector{Float64}}}}
+        @test out.total == [35.0, 37.0, 39.0]
+        for i in axes(positions, 2)
+            @test out.entry[i].value == (positions[:, i], positions[:, i] + offset, offset)
+        end
+        held = out.entry[2]
+        for field in out.entry[1].value
+            field[1] = -1
+        end
+        @test positions[1, 1] == 1.0
+        @test offset == [10.0, 20.0]
+        next = reader(positions .+ 1)
+        @test held.value == ([2.0, 5.0], [12.0, 25.0], offset)
+        @test next.entry[2].value == ([3.0, 6.0], [13.0, 26.0], offset)
+        @test (next.entry === out.entry) == options.reuse
+        dst = map(similar, next)
+        @test prepare_into(reader)(dst, positions) === dst
+        @test dst.entry[2].value == held.value
+    end
+    reader = vectorize(reading_record; batched=:position)
+    expression = deepcopy(code_expr(reader))
+    @test loops(expression) > 0
+    @test length(reader(repeat(positions, 1, 8), offset).entry) == 24
+    @test code_expr(reader) == expression
+end
+
 @testset "array-valued member columns keep their trailing position axis" begin
     probe = vectorize(member_noise_probe; batched=:position, want=:effects)([1., 2.])
     @test size(probe) == (2, 2)
