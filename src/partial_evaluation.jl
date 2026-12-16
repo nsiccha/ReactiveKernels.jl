@@ -120,7 +120,10 @@ function _prefix_program(programs, p::Plan, have::Vector{Value}, outputs::Vector
     programs === nothing && return build()
     # A full prefix is fixed for this entry. A frontend's partial prefixes
     # vary with the subset already computed, and with the extra context port.
-    key = ids === nothing ? :binding :
+    # The full prefix's key is `nothing`, not a Symbol: a Symbol key would
+    # compile `isequal(::Symbol, ::Any)` against the untyped keys, which a
+    # package's own Symbol comparison invalidates on Julia 1.10.
+    key = ids === nothing ? nothing :
         (speculative !== nothing, UInt(p.graph.version), copy(ids), Int[r.id for r in recipes],
          ValueId[canon_id(p.graph, v.id) for v in outputs])
     kernel = @lock programs.lock get(programs.kernels, key, nothing)
