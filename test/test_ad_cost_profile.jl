@@ -201,7 +201,7 @@ end
                            frame("", "/lib/x86_64-linux-gnu/libc.so.6"; c = true),
                            marker("inbounds_value")]) == ("inbounds_value", true, nothing)
     @test RK._sample_info([frame("__libc_free", "libc.so.6"; c = true), frame("f", "/x/f.jl")]) ==
-        ("(outside generated code)", true, nothing)
+        ("(outside generated code)", true, "f (f.jl)")
     # A named C-library function that does not manage memory, and arithmetic,
     # are not memory time.
     @test RK._sample_info([frame("clock_gettime", "/lib/libc.so.6"; c = true), marker("mu")]) ==
@@ -228,6 +228,58 @@ end
     @test RK._sample_info([frame("_native_mul", joinpath(RK._RK_SOURCE, "core.jl")),
                            frame("gemm!", "/opt/julia/share/julia/stdlib/v1.10/LinearAlgebra/src/blas.jl"),
                            marker("mu")]) == ("mu", false, nothing)
+end
+
+# Snag `ad-memory-outsid-4cc28d28`: `(outside generated code)` named nothing,
+# so a profile could not say whether its time was the driver's, and it also
+# took derivative code Enzyme left without a scope (on Linux, a buffered
+# helper's `log` read as `_log @ log.jl` directly inside `enzyme_call`).
+@testset "samples outside the program name where they ran" begin
+    RK = ReactiveKernels
+    frame(func, file; c = false) =
+        Base.StackTraces.StackFrame(Symbol(func), Symbol(file), 1, nothing, c, false, UInt64(0))
+    enzyme = "/pkg/Enzyme/src/compiler.jl"
+    # The frames around a derivative call, from Enzyme's thunk to the caller.
+    around = [frame("macro expansion", enzyme), frame("enzyme_call", enzyme),
+              frame("CombinedAdjointThunk", enzyme), frame("autodiff", "/pkg/Enzyme/src/Enzyme.jl"),
+              frame("value_and_gradient", "/pkg/DI/ext/reverse_onearg.jl"),
+              frame("ad_value_and_gradient", joinpath(RK._RK_SOURCE, "ad.jl")),
+              frame("caller", "/work/script.jl")]
+    # Derivative code without a scope is the program's, not the driver's.
+    @test RK._sample_info(vcat(frame("_log", "./special/log.jl"), around)) ==
+        ("(other statements)", false, nothing)
+    # A function it calls is named as a statement's callee is.
+    @test RK._sample_info(vcat(frame("exp", "./special/exp.jl"), frame("helper", "/pkg/M/src/m.jl"), around)) ==
+        ("(other statements)", false, "helper (m.jl)")
+    @test RK._sample_info(vcat(frame("_int_free", "/lib/libc.so.6"; c = true),
+                               frame("helper", "/pkg/M/src/m.jl"), around)) ==
+        ("(other statements)", true, "helper (m.jl)")
+    # The thunk's own work (native frames only inside its call) stays outside
+    # and names the thunk.
+    @test RK._sample_info(vcat(frame("ijl_gc_pool_alloc", "gc.c"; c = true), around)) ==
+        ("(outside generated code)", true, "enzyme_call (compiler.jl)")
+    @test RK._sample_info(around[2:end]) ==
+        ("(outside generated code)", false, "enzyme_call (compiler.jl)")
+    # Dispatch in the driver names the driver's function, a native frame only
+    # when the stack has no Julia frame.
+    @test RK._sample_info(vcat(frame("jl_lookup_generic_", "gf.c"; c = true),
+                               frame("ijl_apply_generic", "gf.c"; c = true), around[6:end])) ==
+        ("(outside generated code)", false, "ad_value_and_gradient (ad.jl)")
+    @test RK._sample_info([frame("_platform_bzero", "libsystem_platform.dylib"; c = true),
+                           frame("", "libsystem_malloc.dylib"; c = true)]) ==
+        ("(outside generated code)", true, "_platform_bzero (libsystem_platform.dylib)")
+    @test RK._sample_info(Base.StackTraces.StackFrame[]) == ("(outside generated code)", false, nothing)
+    # macOS fills zeros in `_platform_bzero`: memory time, as `memset` is.
+    @test RK._sample_info([frame("_platform_bzero", "libsystem_platform.dylib"; c = true),
+                           frame("macro expansion", "./rk:b")]) == ("b", true, nothing)
+    # A statement's scope still decides inside a derivative.
+    @test RK._sample_info(vcat(frame("_log", "./special/log.jl"),
+                               frame("macro expansion", "./rk:c"), around)) == ("c", false, nothing)
+    # The display names the part's function when it holds most of its time.
+    callee(name, g) = (; name, primal_seconds = 0.0, gradient_seconds = g)
+    outside = RK.ADCostPart("(outside generated code)", 0.0, 1.0, 0, 9, 0.0, 0.0, 0.0, 0.0,
+                            [callee("ad_value_and_gradient (ad.jl)", 0.8)])
+    @test RK._cost_callee(outside) == "ad_value_and_gradient (ad.jl) 80%"
 end
 
 # A model helper that allocates, outside RK, so its part names it.

@@ -22,6 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.61
+
+- `ad_cost_profile` names what its `(outside generated code)` part holds.
+  Each sample there records the innermost function it ran in, a Julia
+  function before a native one, in the part's `callees`, so the display's
+  `mostly in` column says whether the time is the RK or
+  DifferentiationInterface driver, Enzyme's thunk (`enzyme_call`), the caller,
+  or native code with no Julia frame above it. The part had no callees
+  before.
+- A gradient sample that ran inside the derivative Enzyme called but whose
+  debug location names no statement now counts as `(other statements)`, the
+  program's code outside its statements, instead of
+  `(outside generated code)`. On Linux such samples came from a buffered
+  helper's `log` calls, read as `_log @ log.jl` directly inside
+  `enzyme_call`. A sample whose frames inside that call are all native
+  (the thunk's own allocations) stays outside.
+- Samples in macOS's `_platform_bzero`, which fills `zeros` there, count as
+  memory management, as `memset` and `_platform_memset` already did.
+- The docstrings of `ad_cost_profile` and `ADCostPart` say what
+  `(outside generated code)` covers: a few microseconds of dispatch per call
+  on Linux, and every sample the profiler resolved to no frame of the program
+  or its derivative. A large or mostly-memory share there is time the
+  profiler could not place, not a cost of the driver.
+
 ## 0.2.60
 
 - Building a runtime definition (`_kernel_eval_definition`, through which

@@ -224,10 +224,15 @@ parentheses group the other samples: `(other statements)` (code of an RK
 program between its assigning statements: loop control, branch conditions,
 calls whose result is not assigned; code of a program RK compiled for a
 recipe, such as a derivative rule's, counts towards the statement that calls
-it instead), `(outside generated code)` (the AD
-driver, DifferentiationInterface, Enzyme's runtime and the caller) and
-`(garbage collection)` (every sample inside a collection, whichever statement
-allocated when it started).
+it instead; and samples of the program's derivative whose stack names no
+statement), `(outside generated code)` (code outside the program
+and its derivative: the AD driver of RK and DifferentiationInterface,
+Enzyme's thunk that calls the derivative, and the caller, usually a few
+microseconds of dispatch per call) and `(garbage collection)` (every sample
+inside a collection, whichever statement allocated when it started).
+`(outside generated code)` also holds every sample whose stack the profiler
+could not follow into the program, so a large or mostly-`memory` share there
+is time it could not place: its `callees` name where those samples were.
 
 - `primal_seconds`, `gradient_seconds`: the part's estimated time per call,
   its share of the samples times the measured time per call.
@@ -245,7 +250,11 @@ allocated when it started).
   package function), each as `(; name, primal_seconds, gradient_seconds)`,
   `name` being the function and its file, sorted by gradient time. The
   outermost such call counts, so a helper that calls further helpers is named
-  itself.
+  itself. For `(outside generated code)` it is the innermost function each
+  sample ran in, a Julia function where the stack has one (such as
+  `ad_value_and_gradient (ad.jl)`, `value_and_gradient
+  (reverse_onearg.jl)`, `enzyme_call (compiler.jl)` or the caller's own), else
+  the native one.
 """
 struct ADCostPart
     name::String
@@ -337,6 +346,19 @@ sample inside a garbage collection is counted as `(garbage collection)`
 instead of on the statement whose allocation happened to start it, which
 varies from run to run and host to host. The display's first lines give both
 shares for the whole value and gradient.
+
+`(outside generated code)` is the code around the program: the driver of RK
+and DifferentiationInterface, Enzyme's thunk and the caller. On Linux that is
+a few microseconds of dispatch per call, and the driver allocates a few
+hundred bytes whatever the program's size. Its `mostly in` column names the
+function its samples ran in. The part also holds every sample whose stack the
+profiler resolved to no frame of the program or its derivative, so a large
+part there, or a mostly-`memory` one, is time the profiler could not place
+rather than a measured cost of the driver. Profiles of one gradient on two
+hosts have differed by a factor of almost a hundred in this part, mostly in
+memory management, while the whole gradient took about as long on both:
+compare the statements' `memory` shares between such profiles before reading
+the part as the driver's cost.
 
 Statements in a function Julia does not inline and RK did not compile (a
 package function a recipe calls) count towards the RK statement that calls it,
@@ -432,16 +454,28 @@ _allocated_per_call(f::F) where {F} = (f(); @allocated f())
 
 # The label of a profile sample: `(garbage collection)` for a sample inside a
 # collection, else its innermost RK statement marker, else the innermost
-# program scope `(other statements)`, else `(outside generated code)`.
+# program scope `(other statements)`, else `(other statements)` for code of a
+# derivative whose location names no scope, else `(outside generated code)`.
 # `frames` run from the innermost frame outwards.
 _sample_label(frames) = first(_sample_info(collect(frames)))
 
 # A sample's label, whether it was spent managing memory, and the function it
-# was spent in when its statement called one that is neither Julia's nor RK's
-# (`nothing` otherwise). A program's own scope `(other statements)` takes a
-# sample only when no statement encloses it: a program RK compiles for a
-# recipe's expression (a rule's `q = exp(-abs(x))`) runs inside the statement
-# that calls the rule, so its time is that statement's.
+# was spent in (`nothing` when none is named). Inside a statement that is the
+# function the statement called when it is neither Julia's nor RK's. A
+# program's own scope `(other statements)` takes a sample only when no
+# statement encloses it: a program RK compiles for a recipe's expression (a
+# rule's `q = exp(-abs(x))`) runs inside the statement that calls the rule, so
+# its time is that statement's.
+#
+# A derivative's sample does not always resolve to a statement's scope: in a
+# gradient whose helpers RK buffers, Linux resolved the derivative's `log`
+# calls to `_log @ log.jl` directly inside Enzyme's `enzyme_call`, with no
+# frame of the program between them (snag `ad-memory-outsid-4cc28d28`). Such
+# a sample ran in the program's derivative, so it is the program's
+# `(other statements)`, not the driver's. A sample outside every program and
+# derivative names the innermost function it ran in (the RK or
+# DifferentiationInterface driver, Enzyme's thunk, the caller), which says
+# what the part is on every host.
 function _sample_info(frames::AbstractVector)
     any(_collection_frame, frames) && return ("(garbage collection)", false, nothing)
     memory = _memory_sample(frames)
@@ -456,7 +490,39 @@ function _sample_info(frames::AbstractVector)
         return (label, memory, _sample_callee(frames, index))
     end
     program == 0 || return (_SOURCE_MARKER_PROGRAM, memory, _sample_callee(frames, program))
-    ("(outside generated code)", memory, nothing)
+    call = _derivative_call(frames)
+    call == 0 || return (_SOURCE_MARKER_PROGRAM, memory, _sample_callee(frames, call))
+    ("(outside generated code)", memory, _outside_callee(frames))
+end
+
+# Enzyme calls a derivative it compiled from its generated function
+# `enzyme_call`, whose own code reads as `macro expansion` frames of the same
+# file. When a sample ran inside the derivative, the index of the innermost of
+# those frames, where the derivative's frames begin; else 0. A frame inside
+# them must be one Julia resolved to code: native frames alone are also what
+# the thunk's own allocations show.
+function _derivative_call(frames::AbstractVector)
+    call = findfirst(frame -> frame.func === :enzyme_call, frames)
+    call === nothing && return 0
+    file = frames[call].file
+    inner = call
+    while inner > 1 && frames[inner - 1].func === Symbol("macro expansion") &&
+            frames[inner - 1].file === file
+        inner -= 1
+    end
+    any(index -> !_native_frame(frames[index]), 1:(inner - 1)) ? inner : 0
+end
+
+# The innermost function a sample outside every program ran in: its first frame
+# with a name that is not a `macro expansion`, a Julia function before a native
+# one, as `name (file)`.
+function _outside_callee(frames::AbstractVector)
+    named = filter(frame -> !isempty(String(frame.func)) &&
+                            frame.func !== Symbol("macro expansion"), frames)
+    isempty(named) && return nothing
+    index = findfirst(frame -> !_native_frame(frame), named)
+    frame = named[index === nothing ? 1 : index]
+    string(frame.func, " (", basename(String(frame.file)), ")")
 end
 
 function _marker_label(frame)
@@ -477,8 +543,9 @@ end
 # A sample is memory management when the native code it ran (the frames
 # before the first Julia frame) allocates, frees, zero-fills or copies: Julia's
 # allocator, or the C library's (`malloc`, `free` and their internals,
-# `memset`, `memcpy`), whose internal functions often have no symbol name.
-const _MEMORY_FUNCTION = r"^(i?jl_(gc_(pool_|big_|small_|managed_)?(alloc|malloc|realloc)|alloc_|malloc|realloc|calloc|free|array_grow|array_del)|_new_array|_new_genericmemory|gc_(alloc|add_page|page_data)|set_page_metadata|_?_?(libc_)?(malloc|calloc|realloc|free|memalign|posix_memalign|aligned_alloc)|_int_|tcache|mem(set|cpy|move)|__mem(set|cpy|move)|_platform_mem|bzero|__bzero|szone_|tiny_|small_|medium_|nanov2_|_malloc_|_free)"
+# `memset`, `memcpy`; macOS's `_platform_memset` and `_platform_bzero`), whose
+# internal functions often have no symbol name.
+const _MEMORY_FUNCTION = r"^(i?jl_(gc_(pool_|big_|small_|managed_)?(alloc|malloc|realloc)|alloc_|malloc|realloc|calloc|free|array_grow|array_del)|_new_array|_new_genericmemory|gc_(alloc|add_page|page_data)|set_page_metadata|_?_?(libc_)?(malloc|calloc|realloc|free|memalign|posix_memalign|aligned_alloc)|_int_|tcache|mem(set|cpy|move)|__mem(set|cpy|move)|_platform_(mem|bzero)|bzero|__bzero|szone_|tiny_|small_|medium_|nanov2_|_malloc_|_free)"
 const _MEMORY_LIBRARY = r"(^|/)(libc\.so|libc-|libsystem_malloc|libsystem_platform)"
 function _memory_sample(frames)
     for frame in frames
