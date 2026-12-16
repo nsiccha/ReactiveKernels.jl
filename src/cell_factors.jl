@@ -100,7 +100,10 @@ function _cell_factor_graph(p::Plan, original_ports, original_order;
         else
             effective = _kernel_error_policy(data_plan, on_error)
             boundary = _partial_boundary(effective, data_have)
-            Base.invokelatest(_data_prefix!, _data_cache, effective, boundary, data)
+            # This one-off plan keeps no prefix programs. `_partial_split`
+            # lifts no speculative nodes, so none is excluded from sharing.
+            Base.invokelatest(_data_prefix!, _data_cache, effective, boundary, data,
+                              nothing, Dict{Int,Any}())
         end
         for (v, x) in zip(frontier, values)
             known[canon_id(p.graph, v.id)] = x
