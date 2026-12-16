@@ -783,7 +783,7 @@ _simd_known_math_adjoints() =
 const _VECTOR_SOFTPLUS_RECIPE = _simd_known_math_adjoints()
 if _VECTOR_SOFTPLUS_RECIPE
     @inline ReactiveKernels._vector_softplus_enzyme(x::Float64) =
-        ReactiveKernels._vector_softplus_value(x)
+        ReactiveKernels._vector_softplus_recipe(x)
 end
 
 # A process whose Enzyme answers otherwise than when this image was built: a

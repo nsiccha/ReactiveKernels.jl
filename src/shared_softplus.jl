@@ -64,26 +64,15 @@ const rk_log1pexp = scalar_derivative_rule(rk_log1pexp_graph;
 # `LogExpFunctions.log1pexp` run as written.
 @_record_source @inline _vector_log1p(q::Float64) = SLEEFPirates.log1p(q)
 
-# `log(1 + exp(x))` is `x + log1p(exp(-x))` for `x >= 0` and
-# `log1p(exp(x))` below, so it is `ifelse(x >= 0, x, 0) + log1p(exp(-abs(x)))`.
-# The exponential of `-abs(x)` is at most one, so it cannot overflow, and both
-# tails follow without a branch. For `x >= 34`, `exp(-x) < 2^-48 <= eps(x) / 2`,
-# so the sum rounds to `x`. For very negative `x` the first term is zero and
-# `log1p` of a number below `2^-53` is that number, `exp(x)`. These are the
-# Float64 values of `max(x, 0) + log1p(exp(-abs(x)))`. That spelling took
-# `max`'s and `abs`'s derivatives at zero from two different comparisons:
-# `max(-0.0, 0.0)` returns its second argument by the sign bit, while `abs`'s
-# derivative is `1` there. At `-0.0` ordinary AD gave `-1/2`, not `1/2` (native
-# Enzyme, registered and dogfood). Here the selection splits at `x < 0` as
-# Enzyme's derivative of `abs` does, so the ordinary derivative is
-# `logistic(x)` at either signed zero too (`_vector_softplus_call`;
-# test/test_shared_softplus.jl checks it on the loaded Enzyme). Selecting the
-# exponential's operand by the same comparison does not lean on `abs`'s
-# derivative, but a loop over that spelling took about 8% longer for the value
-# and 15% for value and gradient (5,000 rows, dogfood Enzyme). The exponential
-# is Base's, inlined where it is called (`_native_scalar_exp`).
+# `exp(-abs(x))` cannot overflow, and both tails follow from it without a
+# branch. For `x >= 34`, `exp(-x) < 2^-48 <= eps(x) / 2`, so the sum rounds to
+# `x`. For very negative `x` the first term is zero and `log1p` of a number
+# below `2^-53` is that number, `exp(x)`. `max(x, 0)` is one half of this
+# identity for `log(1 + exp(x))`, which is smooth at zero with derivative
+# `logistic(x)`. The exponential is Base's, inlined where it is called
+# (`_native_scalar_exp`).
 @_record_source @inline _vector_softplus_value(x::Float64) =
-    ifelse(x >= 0.0, x, 0.0) + _vector_log1p(_native_scalar_exp(-abs(x)))
+    max(x, 0.0) + _vector_log1p(_native_scalar_exp(-abs(x)))
 
 # The value alone comes from the vector recipe. A derivative cut keeps Base's
 # `exp` and `log1p` and the partial `rk_log1pexp_graph` authors: the loops that
@@ -123,7 +112,8 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 #
 # Where the loaded Enzyme carries dogfood repair `simd_known_math_adjoints`,
 # the Enzyme extension adds the `Float64` method that returns the vector
-# recipe. Enzyme then differentiates the recipe itself as vector code. On an
+# recipe (`_vector_softplus_recipe`). Enzyme then differentiates the recipe
+# itself as vector code. On an
 # RKPPL Bernoulli-logit plate this measured 0.8 to 1.0 times the gradient time,
 # with a first gradient about 45% shorter (decision `1f13o16` of
 # ReactiveKernels:flatppl-gap).
@@ -133,6 +123,30 @@ const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
 # carries it yet. That release then becomes the Enzyme compat floor. The
 # recipe becomes this function's only method, and the extension's switch goes.
 @inline _vector_softplus_enzyme(x::Real) = _vector_softplus(x)
+
+# The vector recipe native Enzyme differentiates (`_vector_softplus_enzyme`).
+# Its Float64 values are `_vector_softplus_value`'s, bit for bit
+# (test/test_shared_softplus.jl). One comparison selects both operands:
+# `x + log1p(exp(-x))` for `x >= 0` and `log1p(exp(x))` below. Each operand is
+# smooth, and both have derivative `1/2` at zero, so the ordinary derivative
+# is `logistic(x)` whichever one a signed zero selects, however the compiler
+# rewrites the code that computes `x`.
+#
+# `_vector_softplus_value` has kinks at zero, in `max` and `abs`, and Enzyme
+# takes their derivatives there by different comparisons. In a plate cell
+# `-softplus(ifelse(y, -e, e))`, LLVM folds `abs(ifelse(y, -e, e))` to
+# `abs(e)`, so `abs`'s derivative is taken on the other side of zero from the
+# selected value. At `e = -0.0` the cell's ordinary derivative was `3/2` for
+# `y = true` and `1/2` for `y = false`, not `1/2` and `-1/2` (native Enzyme,
+# dogfood and registered). Spelling `max(x, 0)` as `ifelse(x >= 0, x, 0)`
+# leaves `abs`, and the cell's derivative for `y = true` is then `3/2` at
+# either zero. As a primal this form takes about 8% longer in a vector loop
+# (5,000 rows, Julia 1.10, AVX-512), so primal calls and the rule keep
+# `_vector_softplus_value`.
+@inline function _vector_softplus_recipe(x::Float64)
+    upper = x >= 0.0
+    ifelse(upper, x, 0.0) + _vector_log1p(_native_scalar_exp(ifelse(upper, -x, x)))
+end
 
 # What a vector loop calls where its source calls `rk_log1pexp` or
 # `LogExpFunctions.log1pexp`: the vector softplus for a `Float64`, the source's
