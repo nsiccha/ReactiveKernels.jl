@@ -288,7 +288,7 @@ end
 # leaves the rest to compile at the first call, and the preparation is kept.
 function _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
     f, args = _ad_operator_evaluation(op, prepared, point, seeds, contexts)
-    Base.code_typed(f, Tuple{map(Core.Typeof, args)...})
+    _ad_infer_evaluation(f, Tuple{map(Core.Typeof, args)...})
     report = reporter() do
         try
             Base.invokelatest(f, args...)
