@@ -200,66 +200,45 @@ function _cpp_plate_tuple(ctx, a)
     _CppValue(elements, vector.T, true)
 end
 
-# A cell recipe can depend on an earlier shared recipe. Seed the usual
-# dependency walk with scalar ports only. A length-one vector is still a
-# runtime axis, and moving an array could change its storage lifetime.
-function _cpp_plate_split(p::Plan, shared_types)
-    all(c -> _authored_check(c.f), p.checks) || return nothing
-    cid(v) = canon_id(p.graph, v.id)
-    types = Dict{ValueId,Any}(cid(v) => T for (v, T) in zip(p.have, shared_types) if T !== nothing)
-    isempty(types) && return nothing
-    # A pure recipe may throw. Preserve first-cell error order by moving
-    # only proven nonthrowing calls past a row computation. A branch moves
-    # as a whole, with the original guard around each arm.
-    at_entry = true
-    prefix, residual, _ = _partial_split(p, Set(keys(types)), Set{Int}()) do r, shared
-        if !r.effectful && length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&
-                (!isempty(r.inputs) || _partial_written_literal(r)) && all(v -> cid(v) in shared, r.inputs)
-            inputs = Tuple(types[cid(v)] for v in r.inputs)
-            T = _plate_movable_return_type(r.op, inputs)
-            if T in _CPP_SCALAR_TYPES && (at_entry || _plate_nothrow(r.op, inputs))
-                types[cid(only(r.outputs))] = T
-                return true
-            end
+# Emit hoisted invariant scalar recipes produced by the shared plate-invariant
+# chokepoint (`plate_invariants.jl`). Uses the pre-computed `_HoistedPlateOp`
+# split when supplied, falling back to `_split_plate_invariants` for plates
+# reached dynamically inside closures or rule regions.
+function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) where {K,A}
+    p = op.kernel.plan
+    if split === nothing
+        arg_types = Tuple(a isa _CppValue ? a.T : Any for a in args)
+        all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
+        shared_types = Tuple(a isa _CppValue && a.T in _CPP_SCALAR_TYPES ? a.T : nothing for a in args)
+        split = get!(ctx.helpers.cache, (:plate_split, _CppSame(p), shared_types, all_types)) do
+            _split_plate_invariants(p, shared_types; all_types,
+                output_allowed = T -> T in _CPP_SCALAR_TYPES)
         end
-        at_entry = false
-        false
     end
-    isempty(prefix) && return nothing
-    # Stable rewrites of a row recipe can read a shared producer's operands
-    # instead of its result. Keep the original definitions and their values
-    # available to that helper. Authored checks are resolved from types once
-    # while translating the row, where all the inputs are in scope.
-    have = Value[v for (v, T) in zip(p.have, shared_types) if T !== nothing]
-    outputs = Value[only(r.outputs) for r in prefix]
-    # These are local bindings, not returns. A rewritten row can leave one
-    # unread, so let _cpp_plan_body! mark such locals as possibly unused.
-    shared = Plan(p.graph, have, Value[], prefix, p.producer, p.cost, p.candidates, InputCheck[])
-    row = Plan(p.graph, [p.have; outputs], p.want, residual, p.producer, p.cost, p.candidates, p.checks)
-    (; shared, row, outputs)
-end
-
-function _cpp_plate_inputs!(ctx, p, args)
-    types = Tuple(a isa _CppValue && a.T in _CPP_SCALAR_TYPES ? a.T : nothing for a in args)
-    split = get!(() -> _cpp_plate_split(p, types), ctx.helpers.cache, (:plate_split, _CppSame(p), types))
     split === nothing && return p, args
+    isempty(split.shared.recipes) && return split.row, args
+    shared_ids = Set(canon_id(p.graph, v.id) for v in split.shared.have)
     values = Dict{ValueId,Any}(canon_id(p.graph, v.id) => a
-        for (v, a, T) in zip(p.have, args, types) if T !== nothing)
+        for (v, a) in zip(p.have, args) if canon_id(p.graph, v.id) in shared_ids)
     _cpp_plan_body!(ctx, split.shared, values)
     shared = Any[values[canon_id(p.graph, v.id)] for v in split.outputs]
     split.row, Any[args; shared]
 end
 
-function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
+function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) where {K,A}
     isempty(op.axis_checks) || _cpp_error(ctx, "absorbed plate axis checks are not translated yet")
     # A tuple contributes a vector axis. Shared arguments (Ref) contribute
     # no axes and the cell receives them whole.
     args = Any[!(j in A) && a isa _CppValue && a.T <: Tuple ? _cpp_plate_tuple(ctx, a) : a
                for (j, a) in enumerate(args)]
     arrays = Any[a for (j, a) in enumerate(args) if !(j in A) && _cpp_is_array(a)]
-    isempty(arrays) && return _cpp_plan_call(ctx, op.kernel.plan, args)
+    if isempty(arrays)
+        split === nothing && return _cpp_plan_call(ctx, op.kernel.plan, args)
+        row, inputs = _cpp_plate_inputs!(ctx, op, args; split)
+        return _cpp_plan_call(ctx, row, inputs)
+    end
     setup = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
-    row, inputs = _cpp_plate_inputs!(setup, op.kernel.plan, args)
+    row, inputs = _cpp_plate_inputs!(setup, op, args; split)
     _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices
         cell_args = Any[j in A ? a : _cpp_broadcast_element(cell, a, indices)
                         for (j, a) in enumerate(inputs)]

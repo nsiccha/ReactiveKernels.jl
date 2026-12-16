@@ -3013,45 +3013,36 @@ _lowering_plan(p::Plan) = _fuse_authored_plate_chains(p)
 # the authored statements.
 _native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = false)
 
-# Shared recipes of a cell that contains another plate. The native lowering
-# emits them once inside the outer plate's nonempty guard; their frontier is
-# passed to the residual cell without crossing the plate's evaluation boundary.
-# `proven` (`_cell_inputs_proven`) leaves out of the shared work the inputs
-# whose checks could fail.
-function _nested_plate_invariants(inner::Plan, atomic, callvalues; proven = nothing)
+# Shared recipes of a cell that contains another plate. Delegates to the
+# shared plate-invariant chokepoint (`plate_invariants.jl`); the native
+# lowering emits them once inside the outer plate's nonempty guard and passes
+# their frontier to the residual cell. `proven` (`_cell_inputs_proven`) leaves
+# out of the shared work the inputs whose checks could fail.
+function _nested_plate_invariants(inner::Plan, atomic, callvalues;
+                                  proven = nothing, arguments = nothing)
     ig = inner.graph
-    loop(q) = q.op isa Union{_AuthoredPlateOp,_AuthoredScanOp,_AuthoredPlateCellOp}
     # The cells `_lower_authored_plate_loop_native!` lowers whole (`nested`);
     # every other cell keeps its codegen-time invariant grouping.
     any(q -> q.op isa _AuthoredPlateOp, inner.recipes) || return nothing
-    shared = Set{ValueId}()
-    for (position, input) in enumerate(inner.have)
-        proven === nothing || proven[position] || continue
-        (position in atomic || valtype(callvalues[position]) <: Number) &&
-            push!(shared, canon_id(ig, input.id))
-    end
-    results = Set(canon_id(ig, v.id) for v in inner.want)
-    moved = Int[]
-    for (index, q) in enumerate(inner.recipes)
-        (q.effectful || loop(q) || isempty(q.inputs)) && continue
-        all(v -> canon_id(ig, v.id) in shared, q.inputs) || continue
-        any(v -> canon_id(ig, v.id) in results, q.outputs) && continue
-        push!(moved, index)
-        foreach(v -> push!(shared, canon_id(ig, v.id)), q.outputs)
-    end
-    isempty(moved) && return nothing
+    all_types = arguments !== nothing && length(arguments) == length(inner.have) ?
+        Tuple(arguments) :
+        Tuple(_plate_contract_argument_type(valtype(v), pos in atomic)
+              for (pos, v) in enumerate(callvalues))
+    shared_types = Tuple(
+        (pos in atomic || valtype(callvalues[pos]) <: Number) ? all_types[pos] : nothing
+        for pos in eachindex(inner.have))
+    split = _split_plate_invariants(inner, shared_types; all_types, proven,
+                                    allow_result = false, require_concrete = false)
+    (split === nothing || isempty(split.moved)) && return nothing
+    moved = split.moved
+    residual = split.row.recipes
     produced = Set(canon_id(ig, v.id) for i in moved for v in inner.recipes[i].outputs)
     frontier = Value[]
-    for (index, q) in enumerate(inner.recipes)
-        index in moved && continue
-        for v in q.inputs
-            cid = canon_id(ig, v.id)
-            cid in produced && !any(f -> canon_id(ig, f.id) == cid, frontier) &&
-                push!(frontier, v)
-        end
+    for q in residual, v in q.inputs
+        cid = canon_id(ig, v.id)
+        cid in produced && !any(f -> canon_id(ig, f.id) == cid, frontier) &&
+            push!(frontier, v)
     end
-    residual = Recipe[q for (index, q) in enumerate(inner.recipes)
-                      if !(index in moved)]
     (; moved, frontier, residual)
 end
 
@@ -3147,7 +3138,8 @@ function _authored_plate_changed(callargs, roots, positions, atomic,
 end
 
 function _authored_plate_recipe_groups(inner::Plan, dependencies,
-                                       positions, atomic, callvalues)
+                                       positions, atomic, callvalues;
+                                       late_shared::Set{Int} = Set{Int}())
     groups = Tuple{Set{ValueId},Vector{Int}}[]
     for (recipe_index, recipe) in enumerate(inner.recipes)
         length(recipe.outputs) == 1 || throw(ArgumentError(
@@ -3157,7 +3149,10 @@ function _authored_plate_recipe_groups(inner::Plan, dependencies,
         dynamic = Set(root for root in roots
                       if !(positions[root] in atomic) &&
                          !(valtype(callvalues[positions[root]]) <: Number))
-        if !isempty(groups) && first(last(groups)) == dynamic
+        is_late = isempty(dynamic) && recipe_index in late_shared
+        prev_late = !isempty(groups) && isempty(first(last(groups))) &&
+            first(last(groups)[2]) in late_shared
+        if !isempty(groups) && first(last(groups)) == dynamic && prev_late == is_late
             push!(last(groups)[2], recipe_index)
         else
             push!(groups, (dynamic, [recipe_index]))
@@ -5500,7 +5495,7 @@ Base.@nospecializeinfer function _composed_cell_plan(inner::Plan, @nospecialize(
         end
     end
     proven = _cell_inputs_proven(inner, evidence)
-    hoisted = _nested_plate_invariants(inner, atomic, callvalues; proven)
+    hoisted = _nested_plate_invariants(inner, atomic, callvalues; proven, arguments = evidence)
     hoisted === nothing && return (nothing, _fuse_authored_plate_chains(inner; have_types))
     scalar = _partial_subplan(inner, vcat(inner.have, hoisted.frontier), inner.want,
                               hoisted.residual)
@@ -5964,14 +5959,15 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             dependencies, fastlocals, op_offset, scan_offsets, plate_type_exprs,
             nothing, lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
             program, deferred = fast_deferred,
-            readonly_slices, batch = nothing, cell, one, bound, total_seed)
+            readonly_slices, batch = nothing, cell, one, bound, total_seed, contract_types)
         _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs, recycled, into, cells,
             plate_eltype, index, previous, first_coordinate, root_positions,
             dependencies, locals, op_offset, scan_offsets, plate_type_exprs, nested,
             lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
-            deferred, readonly_slices, batch = nothing, cell, one, bound, total_seed)
+            deferred, readonly_slices, batch = nothing, cell, one, bound, total_seed,
+            contract_types)
         push!(body.args, Expr(:if, guard, fast, fallback))
         return body
     end
@@ -5983,7 +5979,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
         deferred, readonly_slices,
         batch = element_type === nothing && !one ? batch : nothing, cell, one,
-        bound, total_seed)
+        bound, total_seed, contract_types)
 end
 
 # Append a cell kernel's operations to the table and build the type expression
@@ -6199,10 +6195,26 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         lane_arms; nonempty::Bool = false, total_fold = sum,
         runtime_ops, runtime_recipes, program::Bool = false, deferred = nothing,
         readonly_slices = Set{Int}(), batch = nothing, cell = nothing, one::Bool = false,
-        bound = nothing, total_seed = nothing)
+        bound = nothing, total_seed = nothing, contract_types = nothing)
+    late_shared = Set{Int}()
+    if nested === nothing
+        all_types = Tuple(
+            _plate_contract_argument_type(
+                contract_types !== nothing && pos <= length(contract_types) ?
+                    contract_types[pos] : valtype(callvalues[pos]),
+                pos in atomic)
+            for pos in eachindex(callvalues))
+        shared_types = Tuple(
+            _plate_shared_argument(pos, atomic, callvalues) ? all_types[pos] : nothing
+            for pos in eachindex(callvalues))
+        split = _split_plate_invariants(inner, shared_types; all_types, require_concrete = false)
+        split === nothing || (late_shared = split.late_shared)
+    end
     groups = nested === nothing ? _authored_plate_recipe_groups(
-        inner, dependencies, root_positions, atomic, callvalues) :
+        inner, dependencies, root_positions, atomic, callvalues; late_shared) :
         [(Set{ValueId}(), nested.invariants)]
+    is_late_group(roots, indices) = isempty(roots) && !isempty(indices) &&
+        first(indices) in late_shared
     slices = _plate_scan_slice_pairs(inner, groups, lane_arms, roots ->
         !isempty(roots) && _authored_plate_unconditional_group(
             roots, root_positions, atomic, callvalues))
@@ -6234,7 +6246,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # The cell's result is stored by reference, so it keeps one only where a
     # per-cell table keeps its buffer for that cell.
     cell_slots = get(task_local_storage(), _CELL_SLOTS, nothing)
-    reduction = cells && nested === nothing && !_authored_cell_contract(inner) &&
+    reduction = cells && nested === nothing && isempty(late_shared) && !_authored_cell_contract(inner) &&
             (total_lhs === nothing || total_fold === sum) ? _plate_reduction_plan(
         inner, inner_kernel, dependencies, root_positions, atomic, callvalues,
         pointwise_lhs) : nothing
@@ -6331,13 +6343,17 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         _lower_authored_scan_slice_native!(block, scan_recipe.op, scan_args,
             slots.offset, demand, args, out, operation; slots.type_offset)
     end
-    has_scheduled_groups = any(groups) do (roots, _)
-        !isempty(roots) && !_authored_plate_unconditional_group(
-            roots, root_positions, atomic, callvalues)
+    has_scheduled_groups = any(groups) do (roots, indices)
+        is_late_group(roots, indices) ||
+            (!isempty(roots) && !_authored_plate_unconditional_group(
+                roots, root_positions, atomic, callvalues))
     end
 
     # Every cell recipe is emitted once. A group without dynamic roots is a
-    # plate invariant, computed above the loop only when it has cells.
+    # plate invariant, computed above the loop only when it has cells, except
+    # when `_split_plate_invariants` marks it `late_shared` (may throw after a
+    # potentially-throwing or effectful per-row prefix), in which case it stays
+    # in plan order inside the loop under `if first_coordinate`.
     # Recipes with the same
     # dynamic root set share one scheduling guard inside the loop
     # (`_authored_plate_schedule`), which preserves partial-dimension invariant
@@ -6347,7 +6363,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # either the primal or differentiated native kernel.
     invariants = Expr(:block)
     for (roots, recipe_indices) in groups
-        _authored_plate_unconditional_group(
+        late = is_late_group(roots, recipe_indices)
+        !late && _authored_plate_unconditional_group(
             roots, root_positions, atomic, callvalues) && continue
         for recipe_index in recipe_indices
             recipe = inner.recipes[recipe_index]
@@ -6355,7 +6372,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 "an authored plate currently requires single-output scalar recipes"))
             output = only(recipe.outputs)
             out = locals[canon_id(inner.graph, output.id)]
-            if !isempty(roots)
+            if !isempty(roots) || late
                 declaration = output.declaration
                 if declaration === nothing || declaration.role !== :local
                     push!(body.args, Expr(:local, out))
@@ -6430,11 +6447,14 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             valtype(callvalues[root_positions[root]]) <: Number
     end
     for (roots, recipe_indices) in groups
-        isempty(roots) && continue
+        late = is_late_group(roots, recipe_indices)
+        isempty(roots) && !late && continue
         assignments = Expr(:block)
         for recipe_index in recipe_indices
             recipe = inner.recipes[recipe_index]
             output = only(recipe.outputs)
+            late && bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
+                continue
             out = locals[canon_id(inner.graph, output.id)]
             args = Any[_authored_plate_scalar_ref(
                 inner, locals, callargs, callvalues, prepared_arguments, atomic,
@@ -6450,7 +6470,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 lower_recipe!(assignments, recipe_index, args, out, operation, true)
             end
         end
-        if _authored_plate_unconditional_group(
+        isempty(assignments.args) && continue
+        if late
+            push!(loopbody.args, Expr(:if, first_coordinate, assignments))
+        elseif _authored_plate_unconditional_group(
                 roots, root_positions, atomic, callvalues)
             append!(loopbody.args, assignments.args)
         else

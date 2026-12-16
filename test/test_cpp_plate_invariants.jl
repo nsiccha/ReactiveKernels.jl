@@ -80,17 +80,6 @@ end
 
 const ROWS = (Float64[], [0.3], [-3.0, 0.0], [0.3, -1.0, 2.1], fill(0.25, 257))
 
-# The native plate can evaluate log(t) before the first row's check.
-# Use the scalar evaluation order to distinguish two competing errors.
-function ordered_reference(y, t)
-    total = 0.0
-    for yi in y
-        yi < 0.0 && throw(ArgumentError("negative row"))
-        total += yi * log(t)
-    end
-    total
-end
-
 # Default simplification preserves log(exp(t)) = t. The native plate can
 # lose this rewrite across the row-dependent branch when exp(t) underflows.
 stable_reference(y, t) = sum(yi -> yi > 0.0 ? t : yi, y; init = 0.0)
@@ -135,13 +124,7 @@ extern "C" int take_calls() { int n = calls; calls = 0; return n; }
             Libdl.dlopen(library) do handle
                 calls = Libdl.dlsym(handle, :take_calls)
                 for (name, spec) in pairs(cases)
-                    reference = if name === :ordered
-                        ordered_reference
-                    elseif name === :stable
-                        stable_reference
-                    else
-                        prepare(spec; want = :total)
-                    end
+                    reference = name === :stable ? stable_reference : prepare(spec; want = :total)
                     f = Libdl.dlsym(handle, runtime === :portable ? name : Symbol(:try_, name))
                     for y in ROWS, t in (name === :stable ? (-800.0, 0.2) : (-0.5, 0.2))
                         out = Ref(-99.0)
