@@ -1269,6 +1269,10 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     if callee isa Symbol
         haskey(ctx.argmap, callee) && return nothing
     end
+    if f === Base.collect
+        d = _decompose_comprehension(ctx, Expr(:call, callee, rawargs...))
+        d === nothing || return d
+    end
     # Scalar sum with runtime `init` keeps the exact keyword call, while its
     # array operands can use the ordinary reusable steps. Dimensional
     # reductions use `_RowReduceStep` below. Other keyword shapes retain the
@@ -1531,13 +1535,17 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     nothing
 end
 
-function _update_callee(mod, callee, bindings)
-    root = callee
-    while Meta.isexpr(root, :., 2)
-        root = first(root.args)
+# The name a dotted path starts from: `D` of `D.scale.s`, `Base` of `Base.sin`.
+function _update_field_root(ex)
+    while Meta.isexpr(ex, :., 2)
+        ex = first(ex.args)
     end
-    haskey(bindings, root) ? nothing : _nonalloc_resolve_function(mod, callee)
+    ex
 end
+
+_update_callee(mod, callee, bindings) =
+    haskey(bindings, _update_field_root(callee)) ? nothing :
+        _nonalloc_resolve_function(mod, callee)
 
 # The functions an update may call: index arithmetic and scalar math, none of
 # which keeps or writes its arguments.
@@ -1575,11 +1583,41 @@ function _traced_update_locals(statements, bindings, target)
     all(scan, statements) ? names : nothing
 end
 
+# Whether an update may read an operand of type `T` with all the storage it
+# holds visible to the destination driver's alias check
+# (`_replicated_aliases`): a bits number holds none, a strided array of bits
+# numbers is checked whole, and an immutable bundle of such values (a named
+# tuple of sizes and index vectors, a tuple, a struct) is checked field by
+# field. The update reads a bundle's fields by name (`D.n`, `D.ro[g]`), which
+# for a struct is a plain field read only under the default `getproperty`.
+# `seen` holds the bundles being checked: an immutable struct may name itself
+# as a field type (left undefined by its constructor), which no finite check
+# could accept.
+_update_readable_type(T, seen = ()) = T isa Type &&
+    (T <: Number ? isbitstype(T) :
+     T <: StridedArray{<:Number} ? isbitstype(eltype(T)) : _update_bundle_type(T, seen))
+_update_bundle_type(T, seen) = T isa DataType && isconcretetype(T) && isstructtype(T) &&
+    !ismutabletype(T) && !(T in seen) &&
+    (T <: Union{Tuple,NamedTuple} || _update_plain_properties(T)) &&
+    all(F -> _update_readable_type(F, (seen..., T)), fieldtypes(T))
+_update_plain_properties(T) =
+    which(getproperty, Tuple{T,Symbol}) === which(getproperty, Tuple{Any,Symbol})
+
+# Whether a macro call's name is Base's `@inbounds`, as the helper's module
+# resolves it (`@inbounds`, `Base.@inbounds`).
+function _update_inbounds_macro(mod, name)
+    resolved = _nonalloc_resolve_function(mod, name)
+    resolved !== nothing && first(resolved) === Base.var"@inbounds"
+end
+
 # Translate only reads of the visible operands and writes to the private
 # copy or to the update's scalar locals (`assignable`, their translated
 # names). Preserve the loop's lexical binding, iteration order and bounds
-# checks. An integer power keeps the `literal_pow` Julia lowers `x^2` to.
-# A name that is none of these may read a `const` number (`pi`, `NaN`). A
+# checks: an `@inbounds` the helper writes stays where it is, in Base's own
+# expansion, so the update elides the checks the helper elides and no other.
+# An integer power keeps the `literal_pow` Julia lowers `x^2` to.
+# A name that is none of these may read a `const` number (`pi`, `NaN`), and a
+# field read (`D.n`) reads its object's field. A
 # call outside `_TRACED_UPDATE_CALLS` (a special function, a distribution's
 # CDF) is translated too and pushed to `calls`: the update keeps it only if
 # each of its arguments is a bits value (`_update_calls_typed`), which the
@@ -1633,6 +1671,21 @@ function _traced_update_expr(ex, mod, bindings, target,
         callee = f === (^) ? Expr(:call, GlobalRef(Core, :getglobal),
                                   ref.mod, QuoteNode(ref.name)) : ref
         return Expr(:call, callee, args...)
+    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
+           ex.args[2].value isa Symbol
+        # A field read (`D.n`), as the helper reads it; a broadcast (`f.(x)`)
+        # has a tuple here and stays outside the grammar.
+        object = lower(ex.args[1])
+        object === nothing && return nothing
+        return Expr(:., object, ex.args[2])
+    elseif ex.head === :macrocall && length(ex.args) == 3 &&
+           _update_inbounds_macro(mod, ex.args[1])
+        body = lower(ex.args[3])
+        body === nothing && return nothing
+        value = gensym(:inbounds)
+        return Expr(:block, Expr(:inbounds, true),
+                    Expr(:local, Expr(:(=), value, body)),
+                    Expr(:inbounds, :pop), value)
     elseif ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && length(ex.args) == 2
         lhs = first(ex.args)
         if Meta.isexpr(lhs, :ref)
@@ -1682,6 +1735,17 @@ function _update_expr_type(ex, env)
         parts = Any[_update_expr_type(a, env) for a in ex.args]
         any(==(Union{}), parts) && return Union{}
         return Tuple{parts...}
+    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        # A field read of a bundle (`_update_bundle_type`) or of a value.
+        T = _update_expr_type(ex.args[1], env)
+        T === Union{} && return Union{}
+        name = ex.args[2].value
+        return T isa DataType && isconcretetype(T) && name isa Symbol && hasfield(T, name) &&
+            (T <: NamedTuple || _update_plain_properties(T)) ? fieldtype(T, name) : Any
+    elseif ex.head === :block
+        # `@inbounds value`, in Base's expansion.
+        read = _inbounds_read(ex)
+        read === nothing || return _update_expr_type(read, env)
     end
     Any
 end
@@ -1736,6 +1800,9 @@ function _update_types_settled!(env, code)
                    R isa Type && R !== Any ? eltype(R) : Any, changed)
             visit(ex.args[2], changed)
         elseif ex.head === :(=) && ex.args[1] isa Symbol
+            # The value may itself hold code, such as the loop an `@inbounds`
+            # statement's expansion assigns to its value.
+            visit(ex.args[2], changed)
             widen!(ex.args[1], _update_expr_type(ex.args[2], env), changed)
         elseif ex.head === :(=) && Meta.isexpr(ex.args[1], :tuple)
             lhs, rhs = ex.args
@@ -1797,7 +1864,10 @@ function _update_initial_step(ctx, f, types, names, resolved, call_args, binding
     (init === zeros || init === ones) && !isempty(call_args) || return nothing
     dims = call_args
     element = first(dims)
-    if element isa GlobalRef || Meta.isexpr(element, :., 2) ||
+    # A leading element type is a global (`Float64`, `Base.Float64`); a field
+    # read of an argument (`zeros(D.n)`) is a dimension.
+    if element isa GlobalRef ||
+       Meta.isexpr(element, :., 2) && !haskey(bindings, _update_field_root(element)) ||
        element isa Symbol && !haskey(bindings, element)
         element = _update_callee(ctx.mod, element, bindings)
         element !== nothing && first(element) === Float64 || return nothing
@@ -1873,9 +1943,7 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     initial === nothing && return nothing
     op, T, operands, argtypes, sizes = initial
     # All storage the update can read is visible to the runtime alias check.
-    all(t -> (t <: Number && isbitstype(t)) ||
-             (t <: StridedArray{<:Number} && isbitstype(eltype(t))), values(ctx.argtypes)) ||
-        return nothing
+    all(_update_readable_type, values(ctx.argtypes)) || return nothing
     _nonalloc_destination(ctx.cache_apply, op, T, Tuple(argtypes)) || return nothing
     dest = gensym(:updated)
     bindings[result] = dest
@@ -1926,8 +1994,12 @@ end
 # `nothing`, with no step left behind, for any other node: a filter, nested
 # `for`s, a destructured loop variable, entries that are not numbers or have no
 # one type, or a value outside the grammar.
+#
+# `collect(generator)` and `collect(T, generator)` are the same comprehensions
+# (`_comprehension_syntax`).
 function _decompose_comprehension(ctx::_FusedDecomposition, node; scan = nothing)
-    Meta.isexpr(node, (:comprehension, :typed_comprehension)) || return nothing
+    node = _comprehension_syntax(ctx, node)
+    node === nothing && return nothing
     marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
     d = _decompose_comprehension_loops(ctx, node, scan)
     d === nothing || return d
@@ -1935,6 +2007,25 @@ function _decompose_comprehension(ctx::_FusedDecomposition, node; scan = nothing
     resize!(ctx.ops, marks[2])
     resize!(ctx.caches, marks[3])
     nothing
+end
+
+# A comprehension as written, `[value for …]` or `T[value for …]`, or as Julia
+# lowers it, `collect(generator)` or `collect(T, generator)`: the same array,
+# element type and errors. Generated sources write the call: BRM's RKBRMI emits
+# each model-scope comprehension as `Base.collect(generator)`, because RKPPL
+# takes no comprehension as a value (snag `cumprod-of-a-com-a332cb08`, co-report
+# `bfd4f2ed`). `nothing` for any other node, and for a `collect` that a binding
+# of the program shadows.
+function _comprehension_syntax(ctx::_FusedDecomposition, node)
+    Meta.isexpr(node, (:comprehension, :typed_comprehension)) && return node
+    Meta.isexpr(node, :call) && length(node.args) in (2, 3) || return nothing
+    generator = last(node.args)
+    Meta.isexpr(generator, :generator) || return nothing
+    length(node.args) == 3 && Meta.isexpr(node.args[2], :parameters) && return nothing
+    callee = _update_callee(ctx.mod, first(node.args), ctx.argmap)
+    callee !== nothing && first(callee) === Base.collect || return nothing
+    length(node.args) == 2 ? Expr(:comprehension, generator) :
+        Expr(:typed_comprehension, node.args[2], generator)
 end
 
 function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, scan)
@@ -2856,10 +2947,11 @@ end
 #   that shifts, a branch that keeps it) allocates instead;
 # - any other value lives within its iteration, and its step keeps one buffer.
 #
-# A loop that the rule does not cover stays whole, as it was: one with a loop,
-# a jump or a plate inside, one whose body changes a carried value's type
-# (its steps are then undone), and one with a step whose slot is not a plain
-# value slot.
+# A loop that the rule does not cover stays whole, as it was: one with a loop
+# of its own as a statement, a jump or a plate inside, one whose body changes a
+# carried value's type, one with a step inside a loop nested in a statement's
+# value (in both cases its steps are then undone), and one with a step whose
+# slot is not a plain value slot.
 function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
                          types::Dict{Symbol,Any}, stmt::Expr, value_names::Set{Symbol})
     entry = copy(types)
@@ -2900,6 +2992,9 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
         T isa Type && T <: entry[name] || return undo()
     end
     new_body = Expr(:block, statements...)
+    # A loop nested in a statement's value runs many times per iteration,
+    # which the analysis below does not model: it may hold no step.
+    _nonalloc_nested_loop_step(new_body, length(prog.ops)) && return undo()
     # One slot per call site: a step of a table entry that existed before the
     # loop (a recipe's own call) may share that entry with a site outside the
     # loop, such as the scan's peeled first step. The loop's site takes an
@@ -2961,15 +3056,100 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
 end
 
 # Whether the loop rule covers a body: straight-line statements and branches,
-# without a nested loop, a jump out of the iteration, a nested function or a
-# plate's marked block (whose cell loop keeps its own storage).
-function _nonalloc_loop_supported(ex)
+# without a loop as a statement of its own, a `while`, a jump, a nested
+# function or a plate's marked block (whose cell loop keeps its own storage).
+# A `for` inside a statement's value is covered, such as the loop that a
+# generator's `sum` in a scan's step lowers to
+# (`let acc = 0.0; for s in 1:n; acc = acc + w[s] * x[s]; end; acc end`):
+# the statement rule leaves it as it is, and the loop rule checks that no step
+# ended up inside it (`_nonalloc_nested_loop_step`). Each name such a loop
+# assigns must be bound inside the statement, by the loop itself, an enclosing
+# `let` or a `local` (`bound`), so that what it holds leaves the statement only
+# as the statement's value, which `_nonalloc_loop_origins!` follows; a loop
+# that assigns a local of the body, or stores into an array or object not bound
+# inside the statement, is not covered.
+# `statement` is whether `ex` sits where the statement rule walks: the body,
+# a branch's arms, and their blocks. `nested` is whether `ex` is inside such a
+# loop.
+function _nonalloc_loop_supported(ex, statement::Bool = true, nested::Bool = false,
+                                  bound::Set{Symbol} = Set{Symbol}())
     ex isa Expr || return true
-    ex.head in (:for, :while, :break, :continue, :return, :goto, :symbolicgoto,
+    ex.head in (:while, :break, :continue, :return, :goto, :symbolicgoto,
                 :symboliclabel, :try, :function, :->, :global, :const, :macrocall) &&
         return false
     _is_plate_block(ex) && return false
-    all(_nonalloc_loop_supported, ex.args)
+    if ex.head === :for
+        statement && return false
+        spec, body = ex.args
+        inner = copy(bound)
+        for s in (Meta.isexpr(spec, :block) ? spec.args : Any[spec])
+            Meta.isexpr(s, :(=), 2) || return false
+            _nonalloc_loop_supported(s.args[2], false, nested, bound) || return false
+            _lhs_names!(inner, s.args[1])
+        end
+        return _nonalloc_loop_supported(body, false, true, inner)
+    elseif ex.head === :let
+        inner = copy(bound)
+        bindings, body = ex.args
+        for b in (Meta.isexpr(bindings, :block) ? bindings.args : Any[bindings])
+            if Meta.isexpr(b, :(=), 2)
+                _nonalloc_loop_supported(b.args[2], false, nested, inner) || return false
+                _lhs_names!(inner, b.args[1])
+            elseif b isa Symbol
+                push!(inner, b)
+            else
+                b isa LineNumberNode || return false
+            end
+        end
+        return _nonalloc_loop_supported(body, false, nested, inner)
+    elseif nested && ex.head === :block
+        # A `local` declares its names for the rest of the block.
+        inner = copy(bound)
+        for a in ex.args
+            if Meta.isexpr(a, :local)
+                for d in a.args
+                    Meta.isexpr(d, :(=), 2) || (_lhs_names!(inner, d); continue)
+                    _nonalloc_loop_supported(d.args[2], false, true, inner) || return false
+                    _lhs_names!(inner, d.args[1])
+                end
+            else
+                _nonalloc_loop_supported(a, false, true, inner) || return false
+            end
+        end
+        return true
+    elseif nested && (ex.head === :local || endswith(String(ex.head), "="))
+        # An assignment, an updating one (`+=`, `.=`) or a store.
+        _nonalloc_writes_bound(ex.args[1], bound) || return false
+    end
+    inner = statement && ex.head in (:block, :if, :elseif)
+    all(a -> _nonalloc_loop_supported(a, inner, nested, bound), ex.args)
+end
+
+# Whether everything that an assignment's left side `lhs` writes is in `bound`:
+# each name it binds, and the array or object that each store goes into.
+function _nonalloc_writes_bound(lhs, bound::Set{Symbol})
+    while Meta.isexpr(lhs, :ref) || Meta.isexpr(lhs, :.)
+        lhs = lhs.args[1]
+    end
+    lhs isa Symbol && return lhs in bound
+    Meta.isexpr(lhs, :(::), 2) && return _nonalloc_writes_bound(lhs.args[1], bound)
+    (Meta.isexpr(lhs, :tuple) || Meta.isexpr(lhs, :parameters)) &&
+        return all(a -> _nonalloc_writes_bound(a, bound), lhs.args)
+    false
+end
+
+# Whether a step call sits inside a `for` nested in a statement's value in the
+# loop body `ex`: a loop that `_nonalloc_loop_supported` accepts there. A loop
+# the step rule made a statement of its own, such as a comprehension's
+# (`_decompose_comprehension`), is left to `_nonalloc_loop_origins!`.
+function _nonalloc_nested_loop_step(ex, ops_length::Int, statement::Bool = true,
+                                    nested::Bool = false)
+    ex isa Expr || return false
+    nested && _nonalloc_step_index(ex, ops_length) !== nothing && return true
+    inner_nested = nested || ex.head === :for && !statement
+    inner_statement = statement && ex.head in (:block, :if, :elseif, :for)
+    any(a -> _nonalloc_nested_loop_step(a, ops_length, inner_statement, inner_nested),
+        ex.args)
 end
 
 # A slot that holds one value of its step and nothing else, which a second
@@ -3108,8 +3288,9 @@ end
 # retained (`_decompose_comprehension`): its stores all go into the array of
 # numbers that the comprehension's step made. What such a loop calls keeps no
 # argument, and its locals are not read after the statement. A body authored
-# with a loop of its own does not take the loop rule
-# (`_nonalloc_loop_supported`).
+# with a loop of its own as a statement does not take the loop rule
+# (`_nonalloc_loop_supported`); a loop inside a statement's value, such as a
+# generator's `sum`, is part of that statement here.
 function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, ex)
     ex isa Expr || return true
     if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)

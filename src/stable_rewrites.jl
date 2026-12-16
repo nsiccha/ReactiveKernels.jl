@@ -505,12 +505,19 @@ function _rw_ref(f)
     f === exp && return GlobalRef(Base, :exp)
     f === _native_exp && return GlobalRef(@__MODULE__, :_native_exp)
     f === _native_scalar_exp && return GlobalRef(@__MODULE__, :_native_scalar_exp)
+    f === _plate_invariant_exp && return GlobalRef(@__MODULE__, :_plate_invariant_exp)
     _rw_logistic(f) && return GlobalRef(LogExpFunctions, :logistic)
     f === abs && return GlobalRef(Base, :abs)
     f === abs2 && return GlobalRef(Base, :abs2)
     nothing
 end
-_rw_is_exp(f) = f === exp || f === _native_exp || f === _native_scalar_exp
+# Every name a native program calls the exponential by, the same set as
+# `_RwExp`. The plate lowering renames a plate invariant's `exp` to
+# `_plate_invariant_exp` before this pass reads the body
+# (`_plate_invariant_exp_calls!`), so a cell's `log(scale)` of a shared
+# `scale = exp(t)` is found only through that name (todo 0oxwj1g).
+_rw_is_exp(f) = f === exp || f === _native_exp || f === _native_scalar_exp ||
+    f === _plate_invariant_exp
 _rw_helper(name::Symbol) = GlobalRef(@__MODULE__, name)
 
 # A literal one, as authored source spells it.

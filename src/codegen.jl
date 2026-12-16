@@ -6200,7 +6200,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     if nested === nothing
         all_types = Tuple(
             _plate_contract_argument_type(
-                contract_types !== nothing && pos <= length(contract_types) ?
+                contract_types !== nothing && pos <= length(contract_types) &&
+                    contract_types[pos] !== Any ?
                     contract_types[pos] : valtype(callvalues[pos]),
                 pos in atomic)
             for pos in eachindex(callvalues))
@@ -8456,7 +8457,10 @@ function _lower_with_ops_collecting(p::Plan;
         if inline_embedded && r.op isa _AuthoredPlateOp
             callvalues = r.inputs
             contract_types = nothing
-            if _plate_checks_authored(r.op.kernel.plan)
+            if _plate_checks_authored(r.op.kernel.plan) ||
+                    (length(r.op.kernel.plan.recipes) > 1 &&
+                     any(j -> _plate_shared_argument(j, _plate_atomic(r.op), r.inputs),
+                         eachindex(r.inputs)))
                 contract_value_types === nothing && (contract_value_types =
                     _plate_contract_value_types(p; have_types = contract_have_types))
                 contract_types = Any[get(contract_value_types, canon_id(g, v.id), Any)

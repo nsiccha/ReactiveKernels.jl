@@ -66,6 +66,16 @@ end
 
 # Throwing shared work after a throwing per-row computation must preserve
 # first-cell error order in every backend.
+@kernel norm_like_computed_mu(X::Matrix{Float64}, y::Vector{Float64},
+                              beta::Vector{Float64}, sigma::Float64) = begin
+    mu = X * beta
+    cells = plate(y, mu) do yi, mi
+        z = (yi - mi) / sigma
+        -0.5 * z * z - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
 @kernel ordered(y::Vector{Float64}, t::Float64) = begin
     cells = plate(y) do yi
         x = yi < 0.0 ? throw(ArgumentError("negative row")) : yi
@@ -317,6 +327,11 @@ end
     ast = string(k_norm.ast)
     @test occursin("_plate_simd_cells", ast)
     @test !occursin("first_coordinate", ast)
+    k_mu = prepare(norm_like_computed_mu; want = :total)
+    k_mu([1.0 2.0; 3.0 4.0], [1.0, 2.0], [0.5, -0.25], 1.5)
+    ast_mu = string(k_mu.ast)
+    @test occursin("_plate_simd_cells", ast_mu)
+    @test !occursin("first_coordinate", ast_mu)
     k_norm_c = prepare(norm_like_counted; want = :total)
     for y in ROWS, sigma in (-0.5, 1.5)
         if !isempty(y) && sigma < 0

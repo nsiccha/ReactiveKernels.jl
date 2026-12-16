@@ -60,10 +60,18 @@ function _plate_recipe_pure_nothrow(r::Recipe, input_types)
     r.effectful && return false
     r.op isa _BoundConstant && return true
     r.op isa _LoweredOnlyOp && return false
-    _plate_pure_nothrow(r.op, input_types) || return false
     out = only(r.outputs)
-    if out.declaration !== nothing && out.declaration.role === :local &&
-            out.declaration.type !== Any
+    typed_local = out.declaration !== nothing && out.declaration.role === :local &&
+        out.declaration.type !== Any
+    # `identity` and written numeric literals are pure and nonthrowing for any
+    # value type unless a typed local declaration inserts a conversion.
+    if !typed_local && ((r.op === identity && length(r.inputs) == 1) || _partial_written_literal(r))
+        return true
+    end
+    input_types !== nothing && all(T -> T isa Type && isconcretetype(T), input_types) ||
+        return false
+    _plate_pure_nothrow(r.op, input_types) || return false
+    if typed_local
         D = out.declaration.type
         T = _plate_movable_return_type(r.op, input_types)
         (isconcretetype(D) && isconcretetype(T) &&
@@ -141,7 +149,7 @@ function _split_plate_invariants(p::Plan, shared_types;
             T isa Type && isconcretetype(T) && (value_types[out_id] = T)
             type_ok = (!require_concrete || (T isa Type && isconcretetype(T))) && output_allowed(T)
             result_ok = allow_result || !(out_id in want_ids)
-            r_pure_nothrow = concrete_inputs && _plate_recipe_pure_nothrow(r, in_types)
+            r_pure_nothrow = _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing)
             if type_ok && result_ok && (!prefix_has_effect || r_pure_nothrow)
                 push!(moved, recipe_index)
                 push!(shared_only_ids, out_id)
@@ -165,7 +173,7 @@ function _split_plate_invariants(p::Plan, shared_types;
                 push!(late_shared, recipe_index)
                 push!(shared_only_ids, out_id)
             else
-                (concrete_inputs && _plate_recipe_pure_nothrow(r, in_types)) ||
+                _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing) ||
                     (prefix_has_effect = true)
             end
             return false
@@ -176,8 +184,8 @@ function _split_plate_invariants(p::Plan, shared_types;
                 push!(late_shared, recipe_index)
             end
             foreach(v -> push!(shared_only_ids, cid(v)), r.outputs)
-            row_pure_nothrow = length(r.outputs) == 1 && concrete_inputs &&
-                !(r.op isa _LoweredOnlyOp) && _plate_recipe_pure_nothrow(r, in_types)
+            row_pure_nothrow = length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&
+                _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing)
             row_pure_nothrow || (prefix_has_effect = true)
             if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
                 T = _plate_recipe_output_type(r, in_types)
@@ -186,8 +194,8 @@ function _split_plate_invariants(p::Plan, shared_types;
             return false
         else
             row_pure_nothrow = !r.effectful && !(r.op isa _LoweredOnlyOp) &&
-                length(r.outputs) == 1 && concrete_inputs &&
-                _plate_recipe_pure_nothrow(r, in_types)
+                length(r.outputs) == 1 &&
+                _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing)
             row_pure_nothrow || (prefix_has_effect = true)
             if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
                 T = _plate_recipe_output_type(r, in_types)
