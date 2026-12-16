@@ -22,6 +22,42 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.55
+
+- A plate cell that takes the logarithm of a shared exponential,
+  `scale = exp(t)` then `log(scale)`, now gets `t` from the stable rewrites
+  also where the plate calls its invariant exponentials as
+  `_plate_invariant_exp`: a summed plate whose cells run one at a time, for
+  example because the logarithm sits in one arm of a lazy branch. It was
+  computed literally there, so it was `-Inf` once `exp(t)` underflowed, below
+  `t` of about -745, and its gradient was `0 * Inf`.
+
+## 0.2.54
+
+- In a `prepare_nonallocating` program and its gradients, `collect` of a
+  generator, `collect(1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d)`, and
+  `collect(T, generator)` fill one reused buffer, as the comprehensions
+  `[…]` and `T[…]` they are have done since 0.2.18, and `cumsum`/`cumprod` of
+  one accumulate in its loops. Before, such a statement allocated its table
+  and its shadow on every gradient and ran Base's `cumprod`, which native
+  Enzyme differentiates at run time. This includes the models
+  BayesianRegressionModels 0.3.39's RKBRMI emits, which write every
+  comprehension this way (snag `cumprod-of-a-com-a332cb08`). Values, element
+  types and errors are those of Julia's `collect`.
+
+## 0.2.53
+
+- In `prepare_nonallocating`, a `@traceable` helper or `@kernel` `begin … end`
+  statement that fills `zeros`/`ones` by indexed stores keeps its owned buffer,
+  for the value and its reverse shadow, when an argument is an immutable named
+  tuple, tuple or struct of numbers and dense numeric arrays (index data passed
+  whole), whether or not the body reads it. The body may read its fields by
+  name (`zeros(D.n)`, `D.ro[g]`, `length(D.rows)`), and its loops and reads may
+  be under `@inbounds`, which the update keeps where the helper has it. Before,
+  any such argument or any `@inbounds` made the helper allocate its result on
+  every call. A struct with its own `getproperty`, and a mutable struct, still
+  run the helper as written.
+
 ## 0.2.52
 
 - A lazy branch of a `jax_source` module whose arm also assigns a local now

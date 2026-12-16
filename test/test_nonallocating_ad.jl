@@ -534,6 +534,139 @@ naad_keep(v) = (push!(NAAD_KEPT, v); 0.0)
     @test NAAD_KEPT[1] == [1.0, 2.0] && NAAD_KEPT[end] == [5.0, 7.0]
 end
 
+# A helper may take its index data whole, as a named tuple or an immutable
+# struct of sizes and integer vectors, read its fields (`D.n`, `D.ro[g]`), and
+# put its loops and reads under `@inbounds`: the array stays owned storage, for
+# the primal and its shadow (snag `traceable-helper-670ed675`: a whole `D`
+# argument, even one the helper never read, and any `@inbounds` made a model's
+# Gaussian helpers allocate their results and shadows on every gradient).
+@traceable function naad_bundle_unused(D, x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        out[i] = 2 * x[i]
+    end
+    out
+end
+@traceable function naad_bundle_groups(D, x)
+    out = zeros(D.n)
+    for g in 1:length(D.K)
+        for k in 1:D.K[g]
+            i = D.ro[g] + k
+            out[i] = x[i] * g + length(D.rows)
+        end
+    end
+    out
+end
+@traceable function naad_bundle_inbounds(D, x)
+    out = zeros(length(D.rows))
+    @inbounds for i in eachindex(out)
+        # A value read under `@inbounds` keeps its type: `sin` takes only bits
+        # values in an update.
+        t = @inbounds x[D.rows[i]]
+        out[i] = sin(t) * D.scale.s
+    end
+    out
+end
+struct NaadIndexBundle
+    n::Int
+    ro::Vector{Int}
+    K::Vector{Int}
+    rows::Vector{Int}
+    scale::@NamedTuple{s::Float64}
+end
+@traceable function naad_bundle_shift(D, x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        out[i] = D.w[i] + x[i]
+    end
+    out
+end
+# A `getproperty` of its own may compute what a field read returns, so the
+# update does not read such a struct's fields.
+struct NaadDoubledBundle
+    w::Vector{Float64}
+end
+Base.getproperty(b::NaadDoubledBundle, name::Symbol) =
+    name === :w ? 2 .* getfield(b, :w) : getfield(b, name)
+mutable struct NaadMutableBundle
+    w::Vector{Float64}
+end
+
+@testset "reverse through fill-and-store helpers over index bundles and @inbounds" begin
+    unused = @kernel naad_bundle_unused_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_unused(D, x)
+        score = sum(abs2, y)
+    end
+    groups = @kernel naad_bundle_groups_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_groups(D, x)
+        score = sum(abs2, y)
+    end
+    inbounds = @kernel naad_bundle_inbounds_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_inbounds(D, x)
+        score = sum(abs2, y)
+    end
+    block = @kernel naad_bundle_block_kernel(x::Vector{Float64}, D) = begin
+        y = begin
+            out = zeros(D.n)
+            @inbounds for i in 1:D.n
+                out[i] = x[D.rows[i]] + D.scale.s
+            end
+            out
+        end
+        score = sum(abs2, y)
+    end
+    x = 2.0 .+ sin.(1:12)
+    named = (; n = 12, ro = [0, 4, 8], K = [4, 4, 4], rows = collect(12:-1:1),
+             scale = (; s = 0.5))
+    bundles = (named, NaadIndexBundle(named...))
+    warm_value(k, x, D) = (k(x, D); @allocated k(x, D))
+    warm_bytes(prep, g, x, D) = (ad_value_and_gradient!(prep, g, x, D);
+                                 @allocated ad_value_and_gradient!(prep, g, x, D))
+    for spec in (unused, groups, inbounds, block), D in bundles
+        plain = prepare(spec; have = (:x, :D), want = :score)
+        buffered = prepare_nonallocating(plain, x, D)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, D; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, D; active = :x)
+        grad, reference = similar(x), similar(x)
+        for point in (x, 1.0 .- cos.(1:12), x)
+            @test buffered(point, D) == plain(point, D)
+            value, _ = ad_value_and_gradient!(actual, grad, point, D)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, D)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        @test warm_value(buffered, x, D) == 0
+        @test warm_bytes(actual, grad, x, D) == 0
+    end
+    # The update keeps `@inbounds` where the helper has it, and only there.
+    let code = string(code_expr(prepare_nonallocating(
+            prepare(inbounds; have = (:x, :D), want = :score), x, named)))
+        @test occursin("\$(Expr(:inbounds, true))", code)
+    end
+    # A previous result passed back inside the bundle is never the buffer the
+    # next result is written to.
+    shift = @kernel naad_bundle_shift_kernel(x::Vector{Float64}, D) = begin
+        y = naad_bundle_shift(D, x)
+    end
+    k = prepare_nonallocating(shift, x, (; w = ones(12)))
+    @test any(op -> op isa ReactiveKernels._FillForUpdate, k.callables)
+    old = k(x, (; w = ones(12)))
+    saved = copy(old)
+    result = k(x, (; w = old))
+    @test result == saved .+ x
+    @test !Base.mightalias(result, old)
+    @test old == saved
+    # A struct whose `getproperty` computes its fields, and a mutable one, are
+    # read by the helper itself, which makes its array as written.
+    plain = prepare(shift; have = (:x, :D), want = :y)
+    for (D, w) in ((NaadDoubledBundle(ones(12)), 2.0), (NaadMutableBundle(ones(12)), 1.0))
+        k = prepare_nonallocating(plain, x, D)
+        @test !any(op -> op isa ReactiveKernels._FillForUpdate, k.callables)
+        @test k(x, D) == plain(x, D) == w .+ x
+    end
+end
+
 # Comprehensions are owned storage in the non-allocating program and in its
 # reverse shadow: the array is one reused buffer that plain loops fill, and a
 # running scan over a comprehension accumulates in those loops (snag
@@ -578,7 +711,24 @@ naad_squash(x) = 1 / (1 + exp(-x))
              end for v in x, k in d:-1:1]
         score = sum(abs2, q)
     end
-    for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1))
+    # The same tables as `collect` of a generator, as BRM's RKBRMI writes a
+    # model's comprehension, with its module-qualified calls (co-report
+    # `bfd4f2ed`).
+    collected = @kernel naad_comprehension_collected(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        u = cumprod(Base.collect(1 - h[Base.min(c + j - 1, n)] for c in 1:n, j in 1:d); dims = 2)
+        score = sum(abs2, u * w)
+    end
+    collected_typed = @kernel naad_comprehension_collected_typed(x::Vector{Float64},
+            w::Vector{Float64}, n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        q = Base.collect(Float64, (1 - h[Base.min(c + j - 1, n)] for c in 1:n, j in 1:d))
+        u = cumsum(q; dims = 1)
+        score = sum(abs2, u * w) + q[1, 1]
+    end
+    for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1),
+                          (collected, 1), (collected_typed, 1))
         n, d = 9, 4
         x, w = sin.(1:n), [0.3, 0.5, 0.2, 0.7]
         plain = prepare(spec; have = (:x, :w, :n, :d), want = :score)
@@ -1897,7 +2047,8 @@ end
 
 # A scan whose step builds its next state with a plate that reads the previous
 # one, as in `ScanPlateStepsFixture` (test_nonallocating.jl); `HISTORY` runs
-# its first step before the loop.
+# its first step before the loop. `LAGGED` and `GROWING` also sum over earlier
+# outputs inside the step, as a renewal does.
 module NaadScanPlateSteps
 using ReactiveKernels
 const REGISTER = @kernel naad_scan_plate_register(x::Vector{Float64},
@@ -1926,6 +2077,35 @@ const HISTORY = @kernel naad_scan_plate_history(x::Vector{Float64}, start::Vecto
     end
     total::Float64 = sum(abs2, hist)
 end
+const LAGGED = @kernel naad_scan_plate_lagged(x::Vector{Float64}, start::Vector{Float64},
+                                              w::Vector{Float64}, seed::Vector{Float64}) = begin
+    width = length(start)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] +
+            x[t] * sum(w[s] * earlier[t + s - 1] for s in eachindex(w); init = 0.0)
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
+end
+const GROWING = @kernel naad_scan_plate_growing(x::Vector{Float64}, start::Vector{Float64},
+                                                w::Vector{Float64}, seed::Vector{Float64}) = begin
+    width = length(start)
+    L = length(seed)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] +
+            x[t] * sum(w[s] * earlier[L + t - s] for s in 1:min(length(w), L + t - 1); init = 0.0)
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
+end
 end
 
 naad_gradient_bytes(prep, g, x, start) =
@@ -1933,6 +2113,9 @@ naad_gradient_bytes(prep, g, x, start) =
 naad_gradient_bytes(prep, g, x, start, seed) =
     (ad_value_and_gradient!(prep, g, x, start, seed);
      @allocated ad_value_and_gradient!(prep, g, x, start, seed))
+naad_gradient_bytes(prep, g, x, start, w, seed) =
+    (ad_value_and_gradient!(prep, g, x, start, w, seed);
+     @allocated ad_value_and_gradient!(prep, g, x, start, w, seed))
 
 @testset "reverse through a scan whose step builds its state with a plate" begin
     start = [0.3, -0.1, 0.7, 0.2]
@@ -1956,6 +2139,34 @@ naad_gradient_bytes(prep, g, x, start, seed) =
         println("NONALLOCATING_AD_ALLOC_BYTES\tscan_plate_", label, "\t", bytes)
         # The register's storage does not grow with the scan's length.
         @test allequal(bytes)
+    end
+end
+
+@testset "reverse through a scan whose step sums over earlier steps and builds its state with a plate" begin
+    start = [0.3, -0.1, 0.7, 0.2]
+    w = [0.2, -0.1, 0.05]
+    seed = [0.1, -0.2, 0.3]
+    xsof(n) = [sin(0.7t) for t in 1:n]
+    for (label, spec) in (("lagged", NaadScanPlateSteps.LAGGED),
+                          ("growing", NaadScanPlateSteps.GROWING))
+        have = (:x, :start, :w, :seed)
+        ordinary = prepare(spec; have, want = :total)
+        nonallocating = prepare_nonallocating(spec; have, want = :total)
+        bytes = Int[]
+        for n in (1, 2, 17, 400)
+            args = (xsof(n), start, w, seed)
+            reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = :x)
+            reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = :x)
+            value, gradient = ad_value_and_gradient(reference, args...)
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+            n >= 17 && push!(bytes, naad_gradient_bytes(reverse, similar(args[1]), args...))
+        end
+        println("NONALLOCATING_AD_ALLOC_BYTES\tscan_plate_", label, "\t", bytes)
+        # No register and no shadow register per step: before, the gradient
+        # grew by 208 B per step. Enzyme's reverse pass may still record a few
+        # numbers per step for the loop inside it (17 B with Enzyme 0.13.224).
+        @test (bytes[2] - bytes[1]) / (400 - 17) < 2 * sizeof(start)
     end
 end
 
