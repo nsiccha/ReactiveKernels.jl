@@ -351,6 +351,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_tuple_fold.jl",
     "test_cpp_source.jl",
     "test_cpp_plate_invariants.jl",
+    "test_plate_invariant_hoisting.jl",
     "test_cpp_semantics.jl",
     "test_cpp_portable.jl",
     "test_loop_iterations.jl",

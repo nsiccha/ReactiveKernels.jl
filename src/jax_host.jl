@@ -1748,8 +1748,13 @@ end
 
 # --- plates and scans -------------------------------------------------------------------
 
+_host_hoistable_type(T) = !(T isa Type && (T <: Function || T <: Type || T <: Base.RefValue))
+
 # A plate over vectors: the cell as a function, called on each element.
-function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}, inputs) where {K,A}
+# Uses the shared plate-invariant chokepoint (`plate_invariants.jl`) to evaluate
+# invariant recipes once inside a nonempty guard before the comprehension.
+function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}, inputs;
+                     split = nothing) where {K,A}
     body = op.kernel.plan
     inputs = [!(i in A) && _jax_numeric_tuple(v.T) ?
               _PyVal("np.stack(" * v.code * ")", Vector{eltype(v.T)}, true) : v
@@ -1761,12 +1766,42 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
                                " has no host translation yet", _jax_where(ctx))
     cell_types = Any[mapped[i] ? eltype(v.T) : _jax_unref(v.T) for (i, v) in enumerate(inputs)]
     closed = Any[!mapped[i] ? _jax_closed_callable(v) : nothing for (i, v) in enumerate(inputs)]
+    if split === nothing
+        all_types = Tuple(T isa Type ? T : Any for T in cell_types)
+        shared_types = Tuple(!mapped[i] ? all_types[i] : nothing for i in eachindex(inputs))
+        split = _split_plate_invariants(body, shared_types; all_types,
+                                        output_allowed = _host_hoistable_type)
+    end
+    has_setup = split !== nothing && !isempty(split.shared.recipes)
+    row_plan = split === nothing ? body : split.row
     at = findfirst(mapped)
     origins = Any[nothing for _ in inputs]
     if count(mapped) == 1 && cell_types[at] === Int
         origins[at] = _HostPlateIndex(1, 0)
     end
-    cell, wants, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
+    setup_fn = ""
+    setup_args = String[]
+    setup_extents = Bool[]
+    row_types = cell_types
+    row_closed = closed
+    row_origins = origins
+    row_extents = fill(false, length(cell_types))
+    if has_setup
+        shared_pos = Int[findfirst(u -> u === v, body.have) for v in split.shared.have]
+        setup_plan = Plan(body.graph, split.shared.have, split.outputs, split.shared.recipes,
+                          body.producer, body.cost, body.candidates, InputCheck[])
+        setup_fn, setup_wants, setup_extents = _jax_plan_function!(ctx, :plate_setup, setup_plan,
+            Any[cell_types[i] for i in shared_pos];
+            closed = Any[closed[i] for i in shared_pos])
+        setup_args = String[inputs[i].code for i in shared_pos if closed[i] === nothing]
+        row_types = Any[cell_types; Any[_jax_typeof(w) for w in setup_wants]]
+        row_closed = Any[closed; fill(nothing, length(setup_wants))]
+        row_origins = Any[origins; fill(nothing, length(setup_wants))]
+        row_extents = Bool[fill(false, length(cell_types)); setup_extents]
+    end
+    cell, wants, _ = _jax_plan_function!(ctx, :cell, row_plan, row_types;
+                                         closed = row_closed, origins = row_origins,
+                                         extents = row_extents)
     E = _jax_typeof(only(wants))
     targets = String[]
     args = String[]
@@ -1785,8 +1820,10 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     if origins[at] !== nothing && origins[at].arity > 0
         cells = String[cell]
         while length(cells) < origins[at].arity
-            origins[at] = _HostPlateIndex(length(cells) + 1, origins[at].arity)
-            next_cell, results, _ = _jax_plan_function!(ctx, :cell, body, cell_types; closed, origins)
+            row_origins[at] = _HostPlateIndex(length(cells) + 1, origins[at].arity)
+            next_cell, results, _ = _jax_plan_function!(ctx, :cell, row_plan, row_types;
+                                                        closed = row_closed, origins = row_origins,
+                                                        extents = row_extents)
             F = _jax_typeof(only(results))
             F == E ||
                 _jax_error("a plate over a tuple's positions whose cells give `", E, "` and `", F,
@@ -1800,8 +1837,26 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     end
     sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"
-    [_host_collected("[" * cell * "(" * join(args, ", ") * ") for " * join(targets, ", ") *
-                     " in " * iterable * "]", E)]
+    if !has_setup
+        return [_host_collected("[" * cell * "(" * join(args, ", ") * ") for " * join(targets, ", ") *
+                                " in " * iterable * "]", E)]
+    end
+    out_var = _jax_fresh(ctx, :plate_out)
+    shared_vars = String[]
+    for (o, has_ext) in zip(split.outputs, setup_extents)
+        push!(shared_vars, _jax_fresh(ctx, o.name))
+        has_ext && push!(shared_vars, _jax_fresh(ctx, Symbol(o.name, :_n)))
+    end
+    append!(args, shared_vars)
+    nonempty = join(("len(" * s * ") > 0" for s in sources), " and ")
+    _jax_emit!(ctx, out_var * " = []")
+    _jax_emit!(ctx, "if " * nonempty * ":")
+    ctx.scope.indent += 1
+    _jax_emit!(ctx, join(shared_vars, ", ") * " = " * setup_fn * "(" * join(setup_args, ", ") * ")")
+    _jax_emit!(ctx, out_var * " = [" * cell * "(" * join(args, ", ") * ") for " *
+                    join(targets, ", ") * " in " * iterable * "]")
+    ctx.scope.indent -= 1
+    [_host_collected(out_var, E)]
 end
 
 # A scan: the step called on each element of the sequences in turn.
@@ -3542,6 +3597,8 @@ function _jax_prepare_function!(mod::_JaxModule, split, raw_types, names, types;
     for v in p.have
         scope.values[canon_id(p.graph, v.id)] = known[v.name]
     end
+    p = _hoist_plan_plates(p, Any[known[v.name].T for v in p.have];
+                           output_allowed = _host_hoistable_type)
     for recipe in p.recipes
         try
             _jax_plan_recipe!(ctx, p, recipe)

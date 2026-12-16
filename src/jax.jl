@@ -6058,7 +6058,7 @@ function _jax_uniform_rows(ctx::_JaxContext, x::_PyVal, message, empty_message;
     lengths = _jax_row_lengths(rows)
     # Rows that fill their storage in every cell already share its width.
     _jax_flat_positions(ctx, lengths) == _JAX_FULL_ROWS && return rows, nothing
-    shared = _jax_group_rows(rows) || any(pr -> last(pr).op isa _AuthoredPlateOp, ctx.mod.path)
+    shared = _jax_group_rows(rows) || any(pr -> _is_authored_plate_op(last(pr).op), ctx.mod.path)
     if !(vectors && shared)
         full = _py_atom(lengths) * " == " * rows.code * ".shape[1]"
         if _jax_group_rows(rows)
@@ -8643,7 +8643,7 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(reduce), args::Vector{_
     flat = isempty(row_lengths) ? _JAX_FULL_ROWS : _jax_flat_positions(ctx, row_lengths)
     grouped && (flat = nothing)
     flat == _JAX_FULL_ROWS && return _PyVal("jnp.reshape(" * padded.code * ", (-1,))", Vector{E})
-    in_cell = any(pr -> last(pr).op isa _AuthoredPlateOp, ctx.mod.path)
+    in_cell = any(pr -> _is_authored_plate_op(last(pr).op), ctx.mod.path)
     flat === nothing && !grouped && !in_cell && _jax_error("flattening a ragged value whose lengths are not those of a ",
         "prepared ragged input (`prepare_data`) has no JAX translation", _jax_where(ctx))
     if grouped
@@ -12006,7 +12006,7 @@ function _jax_source_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_Kern
     # when the resolved mapper, operator and seed have the same sum type.
     if length(inputs) == 1 && _jax_is_array(only(inputs).T)
         plate = get(p.producer, canon_id(p.graph, only(recipe.inputs).id), nothing)
-        if plate !== nothing && plate.op isa _AuthoredPlateOp
+        if plate !== nothing && _is_authored_plate_op(plate.op)
             fold = _plate_fold_description(recipe)
             fold !== nothing && _plate_fold_matches_sum(fold, eltype(only(inputs).T)) &&
                 return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
@@ -12205,7 +12205,7 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
     tables = event_inputs === nothing ? nothing : _jax_chain_step_tables!(inner, p, event_inputs)
     effects = _JAX_EFFECTS[]
     recipe = ctx.recipe
-    if recipe isa Recipe && recipe.op isa _AuthoredPlateOp
+    if recipe isa Recipe && _is_authored_plate_op(recipe.op)
         inner.scalar_parameters = Set(Symbol(v.code) for v in values(inner.values)
                                       if v.T isa Type && v.T <: Real)
         active_cells && push!(inner.scalar_parameters, Symbol(active))
@@ -12320,6 +12320,12 @@ const _JAX_CELL_POSITIONS = Ref(0)
 # (`Ref` operands, and scalars, which repeat) are not mapped. A ragged
 # argument is mapped row by row with its lengths; a padded group vector maps
 # its entries, and the plate's values are padded the same way.
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
+            op::_HoistedPlateOp, inputs; compact = true, prefix_guards = nothing) =
+    ctx.host === nothing ?
+        _jax_recipe(ctx, p, recipe, op.plate, inputs; compact, prefix_guards) :
+        _host_plate(ctx, recipe, op.plate, inputs; split = op.split)
+
 function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
                      op::_AuthoredPlateOp{K,A}, inputs; compact = true, prefix_guards = nothing) where {K,A}
     # Julia's broadcast domain `()` invokes the cell once and returns its

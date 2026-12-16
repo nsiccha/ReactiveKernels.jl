@@ -1,0 +1,285 @@
+# Single backend-independent plate-invariant hoisting chokepoint.
+#
+# Every plate backend — native scalar, native nested, C++, JavaScript, and
+# JAX host — shares `_split_plate_invariants` to determine which recipes of an
+# authored plate cell depend only on plate-invariant inputs and may execute
+# once after broadcast-axis validation when the plate is nonempty.
+#
+# Source backends run `_hoist_plan_plates` as a pre-backend `Plan` pass that
+# attaches the split via `_HoistedPlateOp`. `_HoistedPlateOp` is deliberately
+# not a subtype of `_AuthoredPlateOp`, so a backend lowering a hoisted plan
+# must handle its setup explicitly rather than silently recomputing invariants
+# inside the per-cell loop.
+
+struct _PlateInvariantSplit
+    shared::Plan
+    row::Plan
+    outputs::Vector{Value}
+    moved::Vector{Int}
+    late_shared::Set{Int}
+end
+
+struct _HoistedPlateOp{P<:_AuthoredPlateOp}
+    plate::P
+    split::_PlateInvariantSplit
+end
+
+_is_authored_plate_op(op) = op isa Union{_AuthoredPlateOp,_HoistedPlateOp}
+_unwrap_plate_op(op::_AuthoredPlateOp) = op
+_unwrap_plate_op(op::_HoistedPlateOp) = op.plate
+
+# Proven pure and nonthrowing for the given concrete argument types: safe to
+# reorder across earlier or later per-row computations without altering
+# observable effects or first-cell exception order.
+function _plate_pure_nothrow(f, Ts)
+    try
+        eff = Base.infer_effects(f, Ts)
+        Core.Compiler.is_nothrow(eff) && Core.Compiler.is_effect_free(eff) &&
+            Core.Compiler.is_consistent(eff) && Core.Compiler.is_terminates(eff)
+    catch
+        false
+    end
+end
+
+function _plate_recipe_output_type(r::Recipe, input_types)
+    if r.op isa _BoundConstant
+        T = typeof(r.op.value)
+        return T isa DataType && isconcretetype(T) ? T : Any
+    end
+    T = _plate_movable_return_type(r.op, input_types)
+    out = only(r.outputs)
+    if out.declaration !== nothing && out.declaration.role === :local &&
+            out.declaration.type !== Any
+        D = out.declaration.type
+        T = isconcretetype(D) ? D : _promote_op(_declared_body_value, Type{D}, T)
+    end
+    T
+end
+
+function _plate_recipe_pure_nothrow(r::Recipe, input_types)
+    r.effectful && return false
+    r.op isa _BoundConstant && return true
+    r.op isa _LoweredOnlyOp && return false
+    _plate_pure_nothrow(r.op, input_types) || return false
+    out = only(r.outputs)
+    if out.declaration !== nothing && out.declaration.role === :local &&
+            out.declaration.type !== Any
+        D = out.declaration.type
+        T = _plate_movable_return_type(r.op, input_types)
+        (isconcretetype(D) && isconcretetype(T) &&
+         _plate_pure_nothrow(Base.convert, (Type{D}, T))) || return false
+    end
+    true
+end
+
+# Split a plate cell's `Plan` into hoisted `shared` recipes and a residual `row`
+# plan.
+#
+# - `shared_types`: tuple aligned with `p.have`; non-`nothing` entries mark
+#   plate-invariant ports (carrying the port's cell type, or `Any` when untyped).
+# - `all_types`: optional tuple aligned with `p.have` giving the cell type of
+#   every port (including mapped element types), so preceding pure nonthrowing
+#   per-row recipes such as `z = (y - mu) / sigma` do not block hoisting a later
+#   shared recipe such as `log(sigma)`.
+# - `proven`: optional Bool tuple aligned with `p.have` (`_cell_inputs_proven`);
+#   unproven checked inputs are not seeded into `shared`. When omitted, non-
+#   authored checks (`input_check!`) disable hoisting altogether.
+# - `output_allowed`: predicate on inferred output type (e.g. `_CPP_SCALAR_TYPES`
+#   for C++ so array workspace lifetimes stay cell-scoped).
+# - `allow_result`: whether a recipe producing a `p.want` output may move.
+# - `require_concrete`: whether moved outputs must infer to concrete types.
+#
+# A recipe reading only shared inputs moves to `shared` iff either no earlier
+# per-row recipe can throw or produce observable effects (`!prefix_has_effect`),
+# or this recipe is itself proven pure and nonthrowing. A shared recipe blocked
+# only by `prefix_has_effect` (and its downstream shared-only dependents) is
+# recorded in `late_shared` and kept in `row` in plan order so first-cell error
+# and effect order is preserved.
+function _split_plate_invariants(p::Plan, shared_types;
+                                 all_types = nothing,
+                                 proven = nothing,
+                                 output_allowed = Returns(true),
+                                 allow_result::Bool = true,
+                                 require_concrete::Bool = true)
+    proven === nothing && !all(c -> _authored_check(c.f), p.checks) && return nothing
+    g = p.graph
+    cid(v) = canon_id(g, v.id)
+    shared_have_ids = Set{ValueId}()
+    value_types = Dict{ValueId,Any}()
+    have = Value[]
+    for (pos, (v, ST)) in enumerate(zip(p.have, shared_types))
+        id = cid(v)
+        if all_types !== nothing && pos <= length(all_types)
+            AT = all_types[pos]
+            AT !== nothing && AT isa Type && isconcretetype(AT) && (value_types[id] = AT)
+        end
+        if ST !== nothing && (proven === nothing || proven[pos])
+            push!(shared_have_ids, id)
+            push!(have, v)
+            ST isa Type && isconcretetype(ST) && (value_types[id] = ST)
+        end
+    end
+    isempty(shared_have_ids) && return nothing
+    want_ids = Set(cid(v) for v in p.want)
+    prefix_has_effect = false
+    moved = Int[]
+    late_shared = Set{Int}()
+    shared_only_ids = copy(shared_have_ids)
+    recipe_index = 0
+    prefix, residual, _ = _partial_split(p, shared_have_ids, Set{Int}()) do r, prefix_owned
+        recipe_index += 1
+        has_types = all(v -> haskey(value_types, cid(v)), r.inputs)
+        in_types = has_types ? Tuple(value_types[cid(v)] for v in r.inputs) : nothing
+        concrete_inputs = in_types !== nothing &&
+            all(T -> T isa Type && isconcretetype(T), in_types)
+        pure_single = !r.effectful && length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&
+            (!isempty(r.inputs) || _partial_written_literal(r))
+        if pure_single && all(v -> cid(v) in prefix_owned, r.inputs)
+            out = only(r.outputs)
+            out_id = cid(out)
+            T = concrete_inputs ? _plate_recipe_output_type(r, in_types) : valtype(out)
+            T isa Type && isconcretetype(T) && (value_types[out_id] = T)
+            type_ok = (!require_concrete || (T isa Type && isconcretetype(T))) && output_allowed(T)
+            result_ok = allow_result || !(out_id in want_ids)
+            r_pure_nothrow = concrete_inputs && _plate_recipe_pure_nothrow(r, in_types)
+            if type_ok && result_ok && (!prefix_has_effect || r_pure_nothrow)
+                push!(moved, recipe_index)
+                push!(shared_only_ids, out_id)
+                return true
+            elseif type_ok && result_ok
+                push!(late_shared, recipe_index)
+                push!(shared_only_ids, out_id)
+                return false
+            else
+                r_pure_nothrow || (prefix_has_effect = true)
+                return false
+            end
+        elseif pure_single && all(v -> cid(v) in shared_only_ids, r.inputs)
+            out = only(r.outputs)
+            out_id = cid(out)
+            T = concrete_inputs ? _plate_recipe_output_type(r, in_types) : valtype(out)
+            T isa Type && isconcretetype(T) && (value_types[out_id] = T)
+            type_ok = (!require_concrete || (T isa Type && isconcretetype(T))) && output_allowed(T)
+            result_ok = allow_result || !(out_id in want_ids)
+            if type_ok && result_ok
+                push!(late_shared, recipe_index)
+                push!(shared_only_ids, out_id)
+            else
+                (concrete_inputs && _plate_recipe_pure_nothrow(r, in_types)) ||
+                    (prefix_has_effect = true)
+            end
+            return false
+        elseif !r.effectful && !(r.op isa _BoundConstant) &&
+                !_partial_written_literal(r) &&
+                all(v -> cid(v) in shared_only_ids, r.inputs)
+            if prefix_has_effect
+                push!(late_shared, recipe_index)
+            end
+            foreach(v -> push!(shared_only_ids, cid(v)), r.outputs)
+            row_pure_nothrow = length(r.outputs) == 1 && concrete_inputs &&
+                !(r.op isa _LoweredOnlyOp) && _plate_recipe_pure_nothrow(r, in_types)
+            row_pure_nothrow || (prefix_has_effect = true)
+            if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
+                T = _plate_recipe_output_type(r, in_types)
+                T isa Type && isconcretetype(T) && (value_types[cid(only(r.outputs))] = T)
+            end
+            return false
+        else
+            row_pure_nothrow = !r.effectful && !(r.op isa _LoweredOnlyOp) &&
+                length(r.outputs) == 1 && concrete_inputs &&
+                _plate_recipe_pure_nothrow(r, in_types)
+            row_pure_nothrow || (prefix_has_effect = true)
+            if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
+                T = _plate_recipe_output_type(r, in_types)
+                T isa Type && isconcretetype(T) && (value_types[cid(only(r.outputs))] = T)
+            end
+            return false
+        end
+    end
+    isempty(moved) && isempty(late_shared) && return nothing
+    outputs = Value[only(r.outputs) for r in prefix]
+    # Preserve `p.producer` on both plans so stable rewrites in `row` (such as
+    # `log(exp(t))`) can inspect a shared producer's operands directly. Keep
+    # `shared.want` empty so backends mark locally-bound hoisted values as
+    # possibly unused when a rewrite bypasses them.
+    shared = Plan(g, have, Value[], prefix, p.producer, p.cost, p.candidates, InputCheck[])
+    row = Plan(g, [p.have; outputs], p.want, residual, p.producer, p.cost, p.candidates, p.checks)
+    _PlateInvariantSplit(shared, row, outputs, moved, late_shared)
+end
+
+_plate_default_shared_input(j::Int, atomic, T) =
+    j in atomic || (T isa Type && T <: Number)
+
+# Structural pre-backend `Plan` chokepoint: walk `p` with propagated value
+# types and rewrite every hoistable `_AuthoredPlateOp` (including nested plates
+# and plates inside `_LSRegion`s) into `_HoistedPlateOp(plate, split)`.
+# Returns `p` unchanged when no plate in `p` requires hoisting.
+function _hoist_plan_plates(p::Plan, input_types;
+                            output_allowed = Returns(true),
+                            shared_input = _plate_default_shared_input)
+    g = p.graph
+    have_types = Dict{ValueId,Any}()
+    for (v, T) in zip(p.have, input_types)
+        T !== nothing && (have_types[canon_id(g, v.id)] = T)
+    end
+    value_types = _plate_contract_value_types(p; have_types, checked = true)
+    changed = false
+    recipes = Vector{Recipe}(undef, length(p.recipes))
+    replaced = IdDict{Recipe,Recipe}()
+    for (idx, r) in enumerate(p.recipes)
+        op = r.op
+        new_op = op
+        if op isa _AuthoredPlateOp
+            atomic = _plate_atomic(op)
+            inner = op.kernel.plan
+            arg_types = Any[get(value_types, canon_id(g, v.id), valtype(v)) for v in r.inputs]
+            all_types = Tuple(_plate_contract_argument_type(T, j in atomic)
+                              for (j, T) in enumerate(arg_types))
+            shared_types = Tuple(shared_input(j, atomic, T) ? all_types[j] : nothing
+                                 for (j, T) in enumerate(arg_types))
+            split = _split_plate_invariants(inner, shared_types; all_types, output_allowed)
+            has_moved = split !== nothing && !isempty(split.moved)
+            row_plan = has_moved ? split.row : inner
+            # Propagate types into `row_plan` so nested plates hoist too.
+            row_have_types = if has_moved
+                inner_vt = _plate_contract_value_types(inner;
+                    have_types = Dict{ValueId,Any}(canon_id(inner.graph, v.id) => T
+                        for (v, T) in zip(inner.have, all_types) if T !== nothing),
+                    checked = true)
+                Any[all_types...; Any[get(inner_vt, canon_id(inner.graph, v.id), valtype(v))
+                                      for v in split.outputs]]
+            else
+                Any[all_types...]
+            end
+            hoisted_row = _hoist_plan_plates(row_plan, row_have_types; output_allowed, shared_input)
+            if has_moved || hoisted_row !== row_plan
+                final_split = has_moved ?
+                    _PlateInvariantSplit(split.shared, hoisted_row, split.outputs,
+                                         split.moved, split.late_shared) :
+                    _PlateInvariantSplit(Plan(inner.graph, Value[], Value[], Recipe[],
+                                              inner.producer, 0.0, Recipe[], InputCheck[]),
+                                         hoisted_row, Value[], Int[],
+                                         split === nothing ? Set{Int}() : split.late_shared)
+                new_op = _HoistedPlateOp(op, final_split)
+            end
+        elseif op isa _LSRegion
+            lit_types = Any[get(value_types, canon_id(g, v.id), valtype(v)) for v in r.inputs]
+            hoisted_lit = _hoist_plan_plates(op.literal, lit_types; output_allowed, shared_input)
+            if hoisted_lit !== op.literal
+                new_op = _LSRegion{typeof(op.kernel)}(op.fast, hoisted_lit, op.statistics,
+                                                      op.guarded, op.kernel)
+            end
+        end
+        if new_op !== op
+            changed = true
+            nr = Recipe(r.id, r.inputs, r.outputs, new_op, r.cost, r.cse_key, r.effectful, r.source)
+            recipes[idx] = nr
+            replaced[r] = nr
+        else
+            recipes[idx] = r
+        end
+    end
+    changed || return p
+    producer = Dict{ValueId,Recipe}(k => get(replaced, v, v) for (k, v) in p.producer)
+    Plan(g, p.have, p.want, recipes, producer, p.cost, p.candidates, p.checks)
+end

@@ -3044,6 +3044,7 @@ function _cpp_op_call(ctx, op, args)
     op isa _BoundConstant && _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
     op isa _KernelSourceOp && return _cpp_call(ctx, op.f, args)
     op isa _AuthoredScanOp && return _cpp_scan!(ctx, op, args)
+    op isa _HoistedPlateOp && return _cpp_plate!(ctx, op.plate, args; split = op.split)
     op isa _AuthoredPlateOp && return _cpp_plate!(ctx, op, args)
     _cpp_call(ctx, op, args)
 end
@@ -3333,6 +3334,8 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
                 _cpp_source_recipe(ctx, scope, plan, recipe, op, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
+        elseif op isa _HoistedPlateOp
+            _cpp_plate!(ctx, op.plate, args; split = op.split)
         elseif op isa _AuthoredPlateOp
             _cpp_plate!(ctx, op, args)
         else
@@ -3854,6 +3857,12 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     input_types = types === nothing ? Any[valtype(v) for v in p.have] :
         types isa NamedTuple ? Any[get(types, v.name, valtype(v)) for v in p.have] : Any[types...]
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
+    p = _hoist_plan_plates(p, input_types;
+        output_allowed = T -> T in _CPP_SCALAR_TYPES,
+        shared_input = (j, atomic, T) -> begin
+            U = j in atomic ? _plate_contract_argument_type(T, true) : T
+            U isa Type && U in _CPP_SCALAR_TYPES
+        end)
     if _cpp_is_portable(ctx)
         e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
         return entry ? e : e.source

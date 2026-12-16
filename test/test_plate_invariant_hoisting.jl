@@ -1,0 +1,714 @@
+module PlateInvariantHoistingTests
+
+using ReactiveKernels, Test, Libdl, Enzyme, DifferentiationInterface
+
+isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
+
+@kernel repeated(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        scale = exp(-t)
+        yi * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel varying(y::Vector{Float64}, t::Vector{Float64}) = begin
+    cells = plate(y, t) do yi, ti
+        scale = exp(-ti)
+        yi * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel chained(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, t) do yi, ti
+        x = yi + 1.0
+        shift = ti + 2.0
+        scale = exp(-shift)
+        x * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel guarded(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, Ref(t)) do yi, t
+        scale = t > 0.0 ? exp(-t) : log(-t)
+        yi * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+# Throwing shared work (`log(sigma)`) following a pure nonthrowing per-row
+# computation (`z = (yi - mu) / sigma`) must hoist across every backend while
+# keeping native SIMD vectorization intact.
+@kernel norm_like(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        z = (yi - mu) / sigma
+        -0.5 * z^2 - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel checked(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        scale = log(t)
+        yi * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel selected(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        yi > 0.0 ? yi * log(t) : 0.0
+    end
+    total::Float64 = sum(cells)
+end
+
+# Throwing shared work after a throwing per-row computation must preserve
+# first-cell error order in every backend.
+@kernel ordered(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        x = yi < 0.0 ? throw(ArgumentError("negative row")) : yi
+        scale = log(t)
+        x * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_outer(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        scale = exp(-t)
+        inner = plate(xs) do xi
+            xi * scale
+        end
+        sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_inner(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        inner = plate(xs) do xi
+            scale = exp(-t)
+            xi * scale
+        end
+        sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+
+const NATIVE_CALLS = Ref(0)
+counted_log(x) = (NATIVE_CALLS[] += 1; log(x))
+counted_exp(x) = (NATIVE_CALLS[] += 1; exp(x))
+
+@kernel norm_like_counted(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        z = (yi - mu) / sigma
+        -0.5 * z^2 - counted_log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel ordered_counted(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        x = yi < 0.0 ? throw(ArgumentError("negative row")) : yi
+        scale = counted_log(t)
+        x * scale
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_outer_counted(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        scale = counted_exp(-t)
+        inner = plate(xs) do xi
+            xi * scale
+        end
+        sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_inner_counted(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        inner = plate(xs) do xi
+            scale = counted_exp(-t)
+            xi * scale
+        end
+        sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+
+# Host `prepare_data` counterparts for `jax_source`: the plate reads data ports
+# alone, and `theta` scales its sum on the device.
+@kernel host_repeated(theta::Float64, y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        scale = exp(-t)
+        yi * scale
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_varying(theta::Float64, y::Vector{Float64}, t::Vector{Float64}) = begin
+    cells = plate(y, t) do yi, ti
+        scale = exp(-ti)
+        yi * scale
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_chained(theta::Float64, y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, t) do yi, ti
+        x = yi + 1.0
+        shift = ti + 2.0
+        scale = exp(-shift)
+        x * scale
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_guarded(theta::Float64, y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, Ref(t)) do yi, t
+        scale = t > 0.0 ? exp(-t) : log(-t)
+        yi * scale
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_norm_like(theta::Float64, y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        z = (yi - mu) / sigma
+        -0.5 * z^2 - log(sigma)
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_checked(theta::Float64, y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        scale = log(t)
+        yi * scale
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_selected(theta::Float64, y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        yi > 0.0 ? yi * log(t) : 0.0
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_ordered(theta::Float64, y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        x = yi < 0.0 ? throw(ArgumentError("negative row")) : yi
+        scale = log(t)
+        x * scale
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_nested_outer(theta::Float64, groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        scale = exp(-t)
+        inner = plate(xs) do xi
+            xi * scale
+        end
+        sum(inner)
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+@kernel host_nested_inner(theta::Float64, groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        inner = plate(xs) do xi
+            scale = exp(-t)
+            xi * scale
+        end
+        sum(inner)
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+const ROWS = (Float64[], [0.3], [-3.0, 0.0], [1.0, -3.0], [0.3, 1.5, 2.1], fill(0.25, 257))
+const GROUPS = (
+    Vector{Float64}[],
+    [Float64[]],
+    [Float64[], Float64[]],
+    [[0.5]],
+    [Float64[], [1.0, -0.5], Float64[], [2.0, 3.0]],
+)
+
+function ordered_reference(y, t)
+    total = 0.0
+    for yi in y
+        yi < 0.0 && throw(ArgumentError("negative row"))
+        total += yi * log(t)
+    end
+    total
+end
+
+function norm_like_reference(y, mu, sigma)
+    total = 0.0
+    for yi in y
+        z = (yi - mu) / sigma
+        total += -0.5 * z^2 - log(sigma)
+    end
+    total
+end
+
+@testset "Structural pre-backend plate-invariant chokepoint" begin
+    @test !(ReactiveKernels._HoistedPlateOp <: ReactiveKernels._AuthoredPlateOp)
+    for (spec, tys) in (
+        (repeated, (Vector{Float64}, Float64)),
+        (chained, (Vector{Float64}, Float64)),
+        (guarded, (Vector{Float64}, Float64)),
+        (norm_like, (Vector{Float64}, Float64, Float64)),
+        (checked, (Vector{Float64}, Float64)),
+        (nested_outer, (Vector{Vector{Float64}}, Float64)),
+    )
+        hp = ReactiveKernels._hoist_plan_plates(prepare(spec; want = :total).plan, tys)
+        op = only(r.op for r in hp.recipes if ReactiveKernels._is_authored_plate_op(r.op))
+        @test op isa ReactiveKernels._HoistedPlateOp
+        @test !isempty(op.split.moved)
+        @test isempty(op.split.late_shared)
+    end
+    let hp = ReactiveKernels._hoist_plan_plates(
+            prepare(nested_inner; want = :total).plan, (Vector{Vector{Float64}}, Float64))
+        outer = only(r.op for r in hp.recipes if ReactiveKernels._is_authored_plate_op(r.op))
+        @test outer isa ReactiveKernels._HoistedPlateOp
+        @test isempty(outer.split.moved)
+        inner = only(r.op for r in outer.split.row.recipes
+                     if ReactiveKernels._is_authored_plate_op(r.op))
+        @test inner isa ReactiveKernels._HoistedPlateOp
+        @test !isempty(inner.split.moved)
+    end
+    for (spec, tys) in (
+        (varying, (Vector{Float64}, Vector{Float64})),
+        (selected, (Vector{Float64}, Float64)),
+    )
+        hp = ReactiveKernels._hoist_plan_plates(prepare(spec; want = :total).plan, tys)
+        op = only(r.op for r in hp.recipes if ReactiveKernels._is_authored_plate_op(r.op))
+        @test op isa ReactiveKernels._AuthoredPlateOp
+    end
+    let op = only(r.op for r in prepare(ordered; want = :total).plan.recipes
+                  if r.op isa ReactiveKernels._AuthoredPlateOp)
+        sp = ReactiveKernels._split_plate_invariants(
+            op.kernel.plan, (nothing, Float64); all_types = (Float64, Float64))
+        @test sp !== nothing
+        @test isempty(sp.moved)
+        @test !isempty(sp.late_shared)
+    end
+end
+
+@testset "Native hoisting preserves SIMD on pure prefixes and first-cell error order on throwing prefixes" begin
+    k_norm = prepare(norm_like; want = :total)
+    k_norm([1.0], 0.0, 1.5)
+    ast = string(k_norm.ast)
+    @test occursin("_plate_simd_cells", ast)
+    @test !occursin("first_coordinate", ast)
+    k_norm_c = prepare(norm_like_counted; want = :total)
+    for y in ROWS, sigma in (-0.5, 1.5)
+        if !isempty(y) && sigma < 0
+            @test_throws DomainError k_norm(y, 0.25, sigma)
+        else
+            @test k_norm(y, 0.25, sigma) ≈ norm_like_reference(y, 0.25, sigma)
+        end
+        if sigma > 0
+            NATIVE_CALLS[] = 0
+            @test k_norm_c(y, 0.25, sigma) ≈ norm_like_reference(y, 0.25, sigma)
+            @test NATIVE_CALLS[] == Int(!isempty(y))
+        end
+    end
+    ad_norm = prepare_ad(k_norm, AutoEnzyme(; mode = Enzyme.Reverse),
+                         [0.3, 1.5, 2.1], 0.25, 1.5; active = (:mu, :sigma))
+    val, (dmu, dsigma) = ad_value_and_gradient(ad_norm, [0.3, 1.5, 2.1], 0.25, 1.5)
+    zs = ([0.3, 1.5, 2.1] .- 0.25) ./ 1.5
+    @test val ≈ norm_like_reference([0.3, 1.5, 2.1], 0.25, 1.5)
+    @test dmu ≈ sum(zs) / 1.5
+    @test dsigma ≈ sum(abs2, zs) / 1.5 - 3 / 1.5
+
+    k_ord = prepare(ordered; want = :total)
+    k_ord_c = prepare(ordered_counted; want = :total)
+    for y in ROWS, t in (-0.5, 0.2)
+        expected = try
+            (:ok, ordered_reference(y, t))
+        catch e
+            (:err, typeof(e))
+        end
+        actual = try
+            (:ok, k_ord(y, t))
+        catch e
+            (:err, typeof(e))
+        end
+        @test first(actual) == first(expected)
+        if first(expected) === :ok
+            @test last(actual) ≈ last(expected)
+        else
+            @test last(actual) === last(expected)
+        end
+        if first(expected) === :ok
+            NATIVE_CALLS[] = 0
+            @test k_ord_c(y, t) ≈ last(expected)
+            @test NATIVE_CALLS[] == Int(!isempty(y))
+        end
+    end
+    ad_ord = prepare_ad(k_ord, AutoEnzyme(; mode = Enzyme.Reverse),
+                        [0.3, 1.5, 2.1], 0.2; active = (:y, :t))
+    for y in (Float64[], [0.3, 1.5, 2.1])
+        v, (dy, dt) = ad_value_and_gradient(ad_ord, y, 0.2)
+        @test v ≈ sum(y) * log(0.2)
+        @test dy ≈ fill(log(0.2), length(y))
+        @test dt ≈ sum(y) / 0.2
+    end
+
+    k_no = prepare(nested_outer_counted; want = :total)
+    k_ni = prepare(nested_inner_counted; want = :total)
+    for g in GROUPS
+        expected = sum(xs -> sum(xs; init = 0.0) * exp(-0.2), g; init = 0.0)
+        NATIVE_CALLS[] = 0
+        @test k_no(g, 0.2) ≈ expected
+        @test NATIVE_CALLS[] == Int(!isempty(g))
+        NATIVE_CALLS[] = 0
+        @test k_ni(g, 0.2) ≈ expected
+        @test NATIVE_CALLS[] == count(!isempty, g)
+    end
+end
+
+const CPP_LOG_COUNTER = raw"""
+#include <cmath>
+static int log_calls;
+static double counted_log(double x) { ++log_calls; return std::log(x); }
+extern "C" int take_log_calls() { int n = log_calls; log_calls = 0; return n; }
+"""
+
+@testset "C++ hoists throwing shared work past pure per-row prefixes" begin
+    compiler = Sys.which("c++")
+    for runtime in (:exceptions, :portable)
+        src = cpp_source(norm_like; name = :norm_like, want = :total, runtime)
+        loop_pos = findfirst("for (int64_t rk_plate_index", src)
+        @test loop_pos !== nothing
+        log_pos = findfirst("rk_cpp::log(", src)
+        @test log_pos !== nothing && first(log_pos) < first(loop_pos)
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed for C++ norm_like checks"
+            continue
+        end
+        mktempdir() do dir
+            source = CPP_LOG_COUNTER * replace(src, "std::log(" => "counted_log(")
+            if runtime === :exceptions
+                source *= """
+                extern "C" int try_norm_like(const double* y, int64_t n, double mu, double sigma, double* out) {
+                  try { *out = norm_like(y, n, mu, sigma); return 0; }
+                  catch (const std::domain_error&) { return 4; }
+                }
+                """
+            end
+            file, library = joinpath(dir, "norm.cpp"), joinpath(dir, "norm." * Libdl.dlext)
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O2 -Wall -Werror -fPIC -shared $flags $file -o $library`)
+            Libdl.dlopen(library) do handle
+                calls = Libdl.dlsym(handle, :take_log_calls)
+                f = Libdl.dlsym(handle, runtime === :portable ? :norm_like : :try_norm_like)
+                for y in ROWS, sigma in (-0.5, 1.5)
+                    out = Ref(-99.0)
+                    status = ccall(f, Cint, (Ptr{Cdouble}, Int64, Cdouble, Cdouble, Ref{Cdouble}),
+                                   y, length(y), 0.25, sigma, out)
+                    if !isempty(y) && sigma < 0
+                        @test status == 4
+                    else
+                        @test status == 0
+                        @test out[] ≈ norm_like_reference(y, 0.25, sigma)
+                    end
+                    @test ccall(calls, Cint, ()) == Int(!isempty(y) && sigma > 0)
+                end
+            end
+        end
+    end
+end
+
+@testset "JavaScript plate hoisting matches native values, errors, and call counts" begin
+    js_cases = (
+        (:repeated, repeated, (; y = Vector{Float64}, t = Float64)),
+        (:varying, varying, (; y = Vector{Float64}, t = Vector{Float64})),
+        (:chained, chained, (; y = Vector{Float64}, t = Float64)),
+        (:guarded, guarded, (; y = Vector{Float64}, t = Float64)),
+        (:norm_like, norm_like, (; y = Vector{Float64}, mu = Float64, sigma = Float64)),
+        (:checked, checked, (; y = Vector{Float64}, t = Float64)),
+        (:selected, selected, (; y = Vector{Float64}, t = Float64)),
+        (:ordered, ordered, (; y = Vector{Float64}, t = Float64)),
+        (:nested_outer, nested_outer, (; groups = Vector{Vector{Float64}}, t = Float64)),
+        (:nested_inner, nested_inner, (; groups = Vector{Vector{Float64}}, t = Float64)),
+    )
+    emitted = Dict{Symbol,String}()
+    for (name, spec, tys) in js_cases
+        src = ReactiveKernels.js_source(spec; want = :total, types = tys, name)
+        emitted[name] = src
+        @test occursin("for (let ", src)
+        if name in (:repeated, :chained, :guarded, :norm_like, :checked, :nested_outer, :nested_inner)
+            @test occursin("if (n", src)
+        end
+    end
+    node = ReactiveKernels._js_default_node()
+    if node === nothing
+        @test_skip "node is needed to execute JavaScript hoisting checks"
+    else
+        mktempdir() do dir
+            for (name, src) in emitted
+                instrumented = """
+                let _exp_calls = 0, _log_calls = 0;
+                function _rk_counted_exp(x) { _exp_calls += 1; return Math.exp(x); }
+                function _rk_counted_log(x) { _log_calls += 1; return Math.log(x); }
+                export function _take_counts() {
+                  const r = { exp: _exp_calls, log: _log_calls };
+                  _exp_calls = 0; _log_calls = 0;
+                  return r;
+                }
+                """ * replace(replace(src, "Math.exp(" => "_rk_counted_exp("),
+                               "Math.log(" => "_rk_counted_log(")
+                write(joinpath(dir, string(name) * ".mjs"), instrumented)
+            end
+            driver = joinpath(dir, "driver.mjs")
+            write(driver, raw"""
+            import fs from "node:fs";
+            const req = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+            const mods = {};
+            for (const name of new Set(req.map(r => r.name))) {
+              mods[name] = await import("./" + name + ".mjs");
+            }
+            const out = [];
+            for (const r of req) {
+              const m = mods[r.name];
+              m._take_counts();
+              let ok = true, value = null, error = null;
+              try {
+                value = m[r.name](...r.args);
+              } catch (e) {
+                ok = false;
+                error = e && e.name ? e.name : String(e);
+              }
+              const counts = m._take_counts();
+              out.push({ ok, value, error, exp: counts.exp, log: counts.log });
+            }
+            process.stdout.write(JSON.stringify(out));
+            """)
+            # Build JSON request payloads manually (only numbers, strings, nested arrays).
+            jval(x::AbstractFloat) = repr(Float64(x))
+            jval(x::AbstractString) = repr(String(x))
+            jval(x::AbstractVector) = "[" * join(map(jval, x), ",") * "]"
+            requests = String[]
+            expectations = Any[]
+            for (name, spec, _) in js_cases
+                native = prepare(spec; want = :total)
+                if name in (:repeated, :chained, :guarded, :checked, :selected, :ordered)
+                    for y in ROWS, t in (-0.5, 0.2)
+                        push!(requests, "{\"name\":\"" * string(name) * "\",\"args\":[" * jval(y) * "," * jval(t) * "]}")
+                        exp_res = try (:ok, native(y, t)) catch e; (:err, string(nameof(typeof(e)))) end
+                        exp_c = name in (:repeated, :chained) ? Int(!isempty(y)) :
+                                name === :guarded ? Int(t > 0 && !isempty(y)) : 0
+                        log_c = name === :guarded ? Int(t <= 0 && !isempty(y)) :
+                                name === :checked ? Int(!isempty(y) && t >= 0) :
+                                name === :selected ? count(>(0.0), y) * Int(t >= 0) :
+                                name === :ordered ? nothing : 0
+                        push!(expectations, (name, exp_res, exp_c, log_c))
+                    end
+                elseif name === :norm_like
+                    for y in ROWS, sigma in (-0.5, 1.5)
+                        push!(requests, "{\"name\":\"norm_like\",\"args\":[" * jval(y) * ",0.25," * jval(sigma) * "]}")
+                        exp_res = try (:ok, native(y, 0.25, sigma)) catch e; (:err, string(nameof(typeof(e)))) end
+                        push!(expectations, (name, exp_res, 0, Int(!isempty(y) && sigma >= 0)))
+                    end
+                elseif name === :varying
+                    for y in ROWS
+                        tv = collect(0.01 .* eachindex(y))
+                        push!(requests, "{\"name\":\"varying\",\"args\":[" * jval(y) * "," * jval(tv) * "]}")
+                        push!(expectations, (name, (:ok, native(y, tv)), length(y), 0))
+                    end
+                else
+                    for g in GROUPS
+                        push!(requests, "{\"name\":\"" * string(name) * "\",\"args\":[" * jval(g) * ",0.2]}")
+                        exp_c = name === :nested_outer ? Int(!isempty(g)) : count(!isempty, g)
+                        push!(expectations, (name, (:ok, native(g, 0.2)), exp_c, 0))
+                    end
+                end
+            end
+            req_path = joinpath(dir, "req.json")
+            write(req_path, "[" * join(requests, ",") * "]")
+            raw_out = read(`$node $driver $req_path`, String)
+            # Parse flat JSON array of objects via simple regex over each `{...}` entry.
+            entries = [m.match for m in eachmatch(r"\{[^{}]+\}", raw_out)]
+            @test length(entries) == length(expectations)
+            for (entry, (name, exp_res, exp_c, log_c)) in zip(entries, expectations)
+                ok = occursin("\"ok\":true", entry)
+                ec = parse(Int, match(r"\"exp\":(\d+)", entry).captures[1])
+                lc = parse(Int, match(r"\"log\":(\d+)", entry).captures[1])
+                if first(exp_res) === :ok
+                    @test ok
+                    val = parse(Float64, match(r"\"value\":([^,}]+)", entry).captures[1])
+                    @test val ≈ last(exp_res)
+                else
+                    @test !ok
+                    err = match(r"\"error\":\"([^\"]+)\"", entry).captures[1]
+                    @test err == last(exp_res)
+                end
+                @test ec == exp_c
+                log_c === nothing || @test lc == log_c
+            end
+        end
+    end
+end
+
+@testset "JAX host prepare_data plate hoisting matches native values, errors, and call counts" begin
+    host_cases = (
+        (:host_repeated, host_repeated, (:y, :t), true),
+        (:host_varying, host_varying, (:y, :t), false),
+        (:host_chained, host_chained, (:y, :t), true),
+        (:host_guarded, host_guarded, (:y, :t), true),
+        (:host_norm_like, host_norm_like, (:y, :mu, :sigma), true),
+        (:host_checked, host_checked, (:y, :t), true),
+        (:host_selected, host_selected, (:y, :t), false),
+        (:host_ordered, host_ordered, (:y, :t), false),
+        (:host_nested_outer, host_nested_outer, (:groups, :t), true),
+        (:host_nested_inner, host_nested_inner, (:groups, :t), true),
+    )
+    emitted = Dict{Symbol,String}()
+    for (name, spec, data, expects_setup) in host_cases
+        text = jax_source(spec; want = :total, data).text
+        emitted[name] = text
+        @test occursin("def plate_setup(", text) == expects_setup
+    end
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON is needed to execute JAX host prepare_data hoisting checks"
+    else
+        mktempdir() do dir
+            for (name, text) in emitted
+                write(joinpath(dir, string(name) * ".py"), text)
+            end
+            driver = joinpath(dir, "driver.py")
+            write(driver, raw"""
+            import importlib.util, json, sys
+            import numpy as np
+
+            class CountedNP:
+                def __init__(self):
+                    self.exp_calls = 0
+                    self.log_calls = 0
+                def reset(self):
+                    r = (self.exp_calls, self.log_calls)
+                    self.exp_calls = 0
+                    self.log_calls = 0
+                    return r
+                def exp(self, x):
+                    self.exp_calls += 1
+                    return np.exp(x)
+                def log(self, x):
+                    self.log_calls += 1
+                    return np.log(x)
+                def __getattr__(self, name):
+                    return getattr(np, name)
+
+            with open(sys.argv[1]) as f:
+                req = json.load(f)
+            mods = {}
+            counter = CountedNP()
+            for r in req:
+                name = r["name"]
+                if name not in mods:
+                    spec = importlib.util.spec_from_file_location(name, sys.argv[2] + "/" + name + ".py")
+                    mod = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(mod)
+                    mod.np = counter
+                    mods[name] = mod
+            out = []
+            for r in req:
+                mod = mods[r["name"]]
+                counter.reset()
+                ok, value, error = True, None, None
+                try:
+                    prep = mod.prepare_data(**r["kwargs"])
+                    value = float(prep["s"])
+                except Exception as e:
+                    ok = False
+                    error = str(e)
+                ec, lc = counter.reset()
+                out.append({"ok": ok, "value": value, "error": error, "exp": ec, "log": lc})
+            sys.stdout.write(json.dumps(out))
+            """)
+            jval(x::AbstractFloat) = repr(Float64(x))
+            jval(x::AbstractVector) = "[" * join(map(jval, x), ",") * "]"
+            requests = String[]
+            expectations = Any[]
+            for (name, spec, _, _) in host_cases
+                native = prepare(spec; want = :total)
+                if name in (:host_repeated, :host_chained, :host_guarded, :host_checked, :host_selected, :host_ordered)
+                    for y in ROWS, t in (-0.5, 0.2)
+                        push!(requests, "{\"name\":\"" * string(name) * "\",\"kwargs\":{\"y\":" * jval(y) * ",\"t\":" * jval(t) * "}}")
+                        exp_res = try
+                            (:ok, native(1.0, y, t))
+                        catch e
+                            (:err, e isa ArgumentError ? "negative row" : "DomainError")
+                        end
+                        exp_c = name in (:host_repeated, :host_chained) ? Int(!isempty(y)) :
+                                name === :host_guarded ? Int(t > 0 && !isempty(y)) : 0
+                        log_c = name === :host_guarded ? Int(t <= 0 && !isempty(y)) :
+                                name === :host_checked ? Int(!isempty(y) && t >= 0) :
+                                name === :host_selected ? count(>(0.0), y) * Int(t >= 0) :
+                                name === :host_ordered ? nothing : 0
+                        push!(expectations, (name, exp_res, exp_c, log_c))
+                    end
+                elseif name === :host_norm_like
+                    for y in ROWS, sigma in (-0.5, 1.5)
+                        push!(requests, "{\"name\":\"host_norm_like\",\"kwargs\":{\"y\":" * jval(y) * ",\"mu\":0.25,\"sigma\":" * jval(sigma) * "}}")
+                        exp_res = try (:ok, native(1.0, y, 0.25, sigma)) catch; (:err, "DomainError") end
+                        push!(expectations, (name, exp_res, 0, Int(!isempty(y) && sigma >= 0)))
+                    end
+                elseif name === :host_varying
+                    for y in ROWS
+                        tv = collect(0.01 .* eachindex(y))
+                        push!(requests, "{\"name\":\"host_varying\",\"kwargs\":{\"y\":" * jval(y) * ",\"t\":" * jval(tv) * "}}")
+                        push!(expectations, (name, (:ok, native(1.0, y, tv)), length(y), 0))
+                    end
+                else
+                    for g in GROUPS
+                        push!(requests, "{\"name\":\"" * string(name) * "\",\"kwargs\":{\"groups\":" * jval(g) * ",\"t\":0.2}}")
+                        exp_c = name === :host_nested_outer ? Int(!isempty(g)) : count(!isempty, g)
+                        push!(expectations, (name, (:ok, native(1.0, g, 0.2)), exp_c, 0))
+                    end
+                end
+            end
+            req_path = joinpath(dir, "req.json")
+            write(req_path, "[" * join(requests, ",") * "]")
+            raw_out = read(`$RK_JAX_PYTHON $driver $req_path $dir`, String)
+            entries = [m.match for m in eachmatch(r"\{[^{}]+\}", raw_out)]
+            @test length(entries) == length(expectations)
+            for (entry, (name, exp_res, exp_c, log_c)) in zip(entries, expectations)
+                ok = occursin("\"ok\": true", entry)
+                ec = parse(Int, match(r"\"exp\": (\d+)", entry).captures[1])
+                lc = parse(Int, match(r"\"log\": (\d+)", entry).captures[1])
+                if first(exp_res) === :ok
+                    @test ok
+                    val = parse(Float64, match(r"\"value\": ([^,}]+)", entry).captures[1])
+                    @test val ≈ last(exp_res)
+                else
+                    @test !ok
+                    @test occursin(last(exp_res), entry)
+                end
+                @test ec == exp_c
+                log_c === nothing || @test lc == log_c
+            end
+        end
+    end
+end
+
+end

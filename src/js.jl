@@ -2796,7 +2796,7 @@ function _js_plate_fold!(ir, p, r, inputs)
     x = only(inputs)
     _js_isflatvector(x) || _js_matlike(x) || return nothing
     plate = get(p.producer, canon_id(p.graph, only(r.inputs).id), nothing)
-    plate !== nothing && plate.op isa _AuthoredPlateOp || return nothing
+    plate !== nothing && _is_authored_plate_op(plate.op) || return nothing
     fold = _plate_fold_description(r)
     fold === nothing && return nothing
     T = eltype(_js_type(x))
@@ -2872,6 +2872,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         elseif op isa _KernelSourceOp
             stable = _simplify() ? _stable_recipe_op(recipe) : op
             _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
+        elseif op isa _HoistedPlateOp
+            _js_plate!(fn, op.plate, inputs, hint; split = op.split)
         elseif op isa _AuthoredPlateOp
             _js_plate!(fn, op, inputs, hint)
         elseif op isa _AuthoredScanOp
@@ -3056,7 +3058,7 @@ end
 # An authored plate: a loop over its cells, each running the cell plan. A
 # mapped argument is read at the cell's position (one of length 1 at every
 # position, as broadcasting reads it); a shared argument is read whole.
-function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K,A}
+function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = nothing) where {K,A}
     mod = fn.mod
     body = op.kernel.plan
     length(body.want) == 1 || _js_error(mod, "a plate whose cell computes several values has no JavaScript translation yet")
@@ -3071,11 +3073,25 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
             cell[canon_id(body.graph, port.id)] =
                 a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a
         end
-        wants = _js_plan_body!(fn, body, cell)
+        if split !== nothing && !isempty(split.shared.recipes)
+            shared_ok = _js_plan_body!(fn, split.shared, cell; checks = ())
+            shared_ok === nothing && return nothing, Union{}
+        end
+        wants = _js_plan_body!(fn, split === nothing ? body : split.row, cell)
         wants === nothing && return nothing, Union{}
         value = only(wants)
         return value, _js_value_type(value)
     end
+    if split === nothing
+        all_types = Tuple(begin
+            T = _js_type(inputs[k])
+            mapped[k] ? eltype(T) : (T isa Type && T <: Base.RefValue ? eltype(T) : T)
+        end for k in eachindex(inputs))
+        shared_types = Tuple(!mapped[k] ? all_types[k] : nothing for k in eachindex(inputs))
+        split = _split_plate_invariants(body, shared_types; all_types)
+    end
+    has_setup = split !== nothing && !isempty(split.shared.recipes)
+    row_plan = split === nothing ? body : split.row
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     args = map(eachindex(inputs)) do i
         v = inputs[i]
@@ -3091,6 +3107,28 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
               _js_use!(mod, :_rk_bclen) * "(" * join(lengths, ", ") * ")") * ";")
     out = _js_local!(fn, hint)
     _js_line!(fn, "const " * out * " = new Array(" * n * ");")
+    shared_vals = Dict{ValueId,Any}()
+    if has_setup
+        # Validate axes and allocate before evaluating hoisted invariants; an
+        # empty plate skips shared work too.
+        _js_line!(fn, "if (" * n * " > 0) {")
+        fn.indent += 1
+        shared_ids = Set(canon_id(body.graph, v.id) for v in split.shared.have)
+        for (k, (v, a)) in enumerate(zip(body.have, args))
+            cid = canon_id(body.graph, v.id)
+            cid in shared_ids || continue
+            T = _js_type(a)
+            shared_vals[cid] = a isa _JsVal && T <: Base.RefValue && a.static ? _js_static(a.value[]) : a
+        end
+        shared_ok = _js_plan_body!(fn, split.shared, shared_vals; checks = ())
+        if shared_ok === nothing
+            fn.indent -= 1
+            _js_line!(fn, "}")
+            E = _checked_plate_element!(_UninferredValue[], op, map(_js_value_type, inputs), Symbol[])
+            T = Vector{E}
+            return _js_rt(out, T; ref = true), T
+        end
+    end
     i = _js_local!(fn, "i")
     _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
     fn.indent += 1
@@ -3120,8 +3158,14 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
             _js_rt(name, eltype(_js_type(a)); ref = true)
         end
     end
+    if has_setup
+        for v in split.outputs
+            cid = canon_id(body.graph, v.id)
+            cell[cid] = shared_vals[cid]
+        end
+    end
     # A nonreturning cell still leaves an empty plate on a zero-length axis.
-    wants = _js_plan_body!(fn, body, cell)
+    wants = _js_plan_body!(fn, row_plan, cell)
     E = if wants === nothing
         _checked_plate_element!(_UninferredValue[], op, map(_js_value_type, inputs), Symbol[])
     else
@@ -3131,6 +3175,10 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint) where {K
     end
     fn.indent -= 1
     _js_line!(fn, "}")
+    if has_setup
+        fn.indent -= 1
+        _js_line!(fn, "}")
+    end
     T = Vector{E}
     _js_rt(out, T; ref = true), T
 end
@@ -3333,6 +3381,7 @@ js_source(p::Plan; types = nothing, name = :kernel,
 
 function _js_source(p::Plan, types, name, shape)
     argtypes = _js_have_types(p, types)
+    p = _hoist_plan_plates(p, argtypes)
     mod = _JsModule()
     _js_identifier(name) == string(name) ||
         throw(ArgumentError("js_source: `$name` is not a JavaScript function name; pass another `name`"))
