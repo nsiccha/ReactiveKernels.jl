@@ -156,7 +156,9 @@ struct _UnsupportedConstructor <: Exception end
 function _constructor_call(callee)
     Meta.isexpr(callee, :curly) && return true
     callee === GlobalRef(Base, :Val) && return true
-    callee isa GlobalRef && callee.mod === (@__MODULE__) || return false
+    # A separate guard keeps callee typed for the name checks on Julia 1.10.
+    callee isa GlobalRef || return false
+    callee.mod === (@__MODULE__) || return false
     callee.name in (:Graph, :KernelSpec, :_AuthoredDeclaration) && return true
     name = String(callee.name)
     startswith(name, "_kernel_") || startswith(name, "_Kernel")

@@ -2075,7 +2075,9 @@ function _ls_product_loop(ex, products, root, wraps)
     _index_run_visit(ex) do read
         _index_run_read(read) || return
         arg = read.args[2]
-        arg isa Symbol && root(arg) in products && !haskey(rename, arg) || return
+        # A separate guard keeps arg typed for the later lookups on Julia 1.10.
+        arg isa Symbol || return
+        root(arg) in products && !haskey(rename, arg) || return
         source, raw = get(wraps, arg, (arg, true))
         rows = Expr(:call, GlobalRef(@__MODULE__, :_ls_product_rows), raw ? arg : source)
         value = raw ? rows : Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, rows)
