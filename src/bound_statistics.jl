@@ -1438,6 +1438,48 @@ function _ls_squared_ports(p::Plan, r::Recipe, total::Recipe)
     found
 end
 
+# A design product is linear in the vector it reads whole, even if computing
+# that vector is nonlinear in the live inputs. Give it the same value as a
+# named local before reading the location. The strict split boundaries keep
+# the operand's fused broadcasts intact and never cross a lazy branch.
+function _ls_outline_products(p, candidates, bound)
+    _, residual, dataonly = _partial_split(p, bound)
+    id(v) = canon_id(p.graph, v.id)
+    design(v) = id(v) in dataonly && typeintersect(valtype(v), AbstractMatrix) !== Union{}
+    needed = Set(id(v) for r in candidates for v in r.inputs)
+    outlines = Dict{Int,Any}()
+    for r in Iterators.reverse(residual)
+        length(r.outputs) == 1 && !r.effectful && id(only(r.outputs)) in needed || continue
+        union!(needed, (id(v) for v in r.inputs))
+        any(design, r.inputs) || continue
+        parts = _partial_split_parts(r; factors = true)
+        parts === nothing && continue
+        ports = first(_kernel_split_spec(parts.native))
+        mod = _kernel_endpoint_source_module(r.op)
+        nodes = parts.split.nodes
+        marked = fill(false, length(nodes))
+        for part in Iterators.flatten(((parts.split.root,), nodes))
+            ex = part.body
+            Meta.isexpr(ex, :call, 3) && _cell_base_product(ex.args[1], mod, ports) || continue
+            left = findfirst(name -> name === ex.args[2], ports)
+            left !== nothing && design(r.inputs[left]) || continue
+            for i in part.kids
+                ex.args[3] === _kernel_split_placeholder(i) || continue
+                any(j -> !(id(r.inputs[j]) in dataonly), nodes[i].own) || continue
+                types = (valtype(r.inputs[j]) for j in nodes[i].own)
+                T = _promote_op(parts.native.wholes[i], types...)
+                typeintersect(T, AbstractVector) === Union{} && continue
+                marked[i] = true
+            end
+        end
+        any(marked) && (outlines[r.id] = (; parts, marked))
+    end
+    isempty(outlines) && return p, dataonly
+    q, _ = _cell_outline(p, outlines)
+    # Splitting around the vector can also expose data-only siblings.
+    q, last(_partial_split(q, bound))
+end
+
 function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
     isempty(bound_values) && return p
     _ls_enabled() || return p
@@ -1457,7 +1499,8 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         push!(candidates, r)
     end
     isempty(candidates) && return p
-    _, _, dataonly = _partial_split(p, bound)
+    original = p
+    p, dataonly = _ls_outline_products(original, candidates, bound)
     weighted = Dict{Int,Any}()
     deferred = Dict{Int,Any}()
     rewrites = Dict{Int,Any}()
@@ -1494,9 +1537,10 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         # plate can precede this total and arrive as ordinary region outputs.
         next_start = max(next_start, findfirst(==(total), p.recipes) + 1)
     end
-    isempty(rewrites) && isempty(weighted) && isempty(deferred) && return p
-    copied = Graph(copy(g.values), copy(g.recipes), copy(g.producers), copy(g.aliases),
-                   g.version, nothing, copy(g.checks))
+    isempty(rewrites) && isempty(weighted) && isempty(deferred) && return original
+    graph = p.graph
+    copied = Graph(copy(graph.values), copy(graph.recipes), copy(graph.producers),
+                   copy(graph.aliases), graph.version, nothing, copy(graph.checks))
     recipes = Recipe[]
     fresh = minimum((r.id for r in p.recipes); init = 0) - 1
     # A binding-chosen candidate keeps its recipes; its fit and marker precede
@@ -1853,9 +1897,29 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         push!(checks, Expr(:call, GlobalRef(@__MODULE__, :_ls_product_argument),
             names[canon_id(g, v.id)]))
     end
-    # Keep the original call when an input is unavailable at region entry
-    # or the product is already required by another consumer.
+    # A product with a computed right operand can also scale a matrix or
+    # multiply two matrices. Only a vector supplies one coefficient per
+    # design column. Check its rank at entry, or require proof if the value
+    # is produced inside an overlapping region.
+    proof = nothing
     for r in fast.recipes
+        r.op isa Union{_LSLocationCall, _LSWeightedTotal} || continue
+        S, nd = typeof(r.op).parameters
+        offset = (r.op isa _LSLocationCall ? 2 : 3) + nd
+        for (_, slot, matrix) in _ls_terms(S)
+            matrix == 0 && continue
+            v = r.inputs[offset + slot]
+            valtype(v) <: AbstractVector && continue
+            id = canon_id(g, v.id)
+            if any(a -> canon_id(g, a.id) == id, fast.have)
+                push!(checks, Expr(:call, GlobalRef(Core, :isa), names[id],
+                                   GlobalRef(Base, :AbstractVector)))
+            else
+                proof === nothing && (proof = _plate_contract_value_types(fast))
+                T = get(proof, id, Any)
+                push!(checks, T !== Union{} && T <: AbstractVector)
+            end
+        end
         r.op isa _LSLocationCall{_LS_DIRECT_PRODUCT} || continue
         push!(checks, _ls_product_guard(fast, r, names))
     end

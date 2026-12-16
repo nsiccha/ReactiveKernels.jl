@@ -102,6 +102,11 @@ Values and derivatives agree with the per-row plate to rounding. Binding can
 improve accuracy when a large common offset in the response and the location
 would otherwise cost digits in each residual.
 
+The live vector can itself be computed. For example, `X * (s .* z)` and
+`w = s .* z` followed by `X * w` use the same eligibility checks. Only the
+design and observations are bound. The product `s .* z` still runs on each
+call and participates in the reverse derivative.
+
 A grouped location can combine group-specific intercepts and slopes with
 shared coefficients. For example, `alpha[g] .+ f .* beta[g] .+ u .* gamma`
 uses two local columns per group and one shared column. Binding projects the
