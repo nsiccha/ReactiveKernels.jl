@@ -50,16 +50,29 @@ function _jax_size_bound(size::_PyVal)
         return nothing
     _JaxSizeBound(_jax_static_sign(o.scale) < 0 ? :min : :max, o.key, o.scale, o.offset)
 end
+# The larger of the bounds `parts`: each a `_JaxSizeBound` or the code of a
+# static size in this function, as for the sizes of a broadcast.
+struct _JaxMaxBound
+    parts::Tuple
+end
 # Python code for a static bound on size `k` of the packed matrix `x`, or
 # "None". A stacked matrix knows its storage's rows, and from them its columns.
-function _jax_packed_bound(ctx, x::_PyVal, k::Int)
+# Prepared bounds are read only when code needs them.
+_jax_packed_bound(ctx, x::_PyVal, k::Int) = _jax_bound_code(ctx, _jax_packed_bound_of(x, k))
+function _jax_packed_bound_of(x::_PyVal, k::Int)
     if !isempty(x.limit)
         k == 1 && return x.limit
         _jax_stacked_packed(x) && return _jax_stacked_columns(x)
     end
-    b = k == 1 ? x.origin.rows : x.origin.cols
-    b === nothing && return "None"
+    k == 1 ? x.origin.rows : x.origin.cols
+end
+_jax_bound_code(ctx, ::Nothing) = "None"
+_jax_bound_code(ctx, b::String) = b
+_jax_bound_code(ctx, b::_JaxSizeBound) =
     _jax_offset(_jax_scaled(b.scale, _jax_prepared_bound!(ctx, b.kind, b.key)), "+", b.offset)
+function _jax_bound_code(ctx, b::_JaxMaxBound)
+    parts = unique(String[_jax_bound_code(ctx, p) for p in b.parts])
+    "None" in parts ? "None" : length(parts) == 1 ? only(parts) : "max(" * join(parts, ", ") * ")"
 end
 _jax_stacked_columns(x::_PyVal) =
     "(" * _py_atom(x.code) * ".shape[0] // max(" * x.limit * ", 1))"
@@ -434,11 +447,49 @@ def _rk_packed_operand(x, rows, cols, shape, width):
     return jnp.where(n > 0, x[i, j], 0)
 """
 
-# A vector (one column), an adjoint vector (one row) or a matrix broadcast
-# with the packed matrix `x`, as a vector over the entries of `x`. Each of
-# its sizes must be one or that of `x`: the block has no storage for the
-# larger result of a one-row or one-column `x`.
-function _jax_packed_operand(ctx, f, a::_PyVal, x::_PyVal)
+# A packed matrix's entries at those of a broadcast of shape `shape`, in its
+# column-major order: an axis of length one repeats. As in
+# `_rk_pack_matrix`, slots past the last entry repeat it.
+const _JAX_PACKED_BROADCAST = """
+def _rk_packed_broadcast(block, own, shape, width):
+    if not block.shape[0]:
+        return jnp.zeros((width,), dtype=block.dtype)
+    own = jnp.asarray(own, dtype=int)
+    n = shape[0] * shape[1]
+    stride = jnp.maximum(shape[0], 1)
+    pos = jnp.minimum(jnp.arange(width), jnp.maximum(n - 1, 0))
+    i = jnp.where(own[0] == 1, 0, pos % stride)
+    j = jnp.where(own[1] == 1, 0, pos // stride)
+    return jnp.where(n > 0, block[i + own[0] * j], 0)
+"""
+
+# The shape of a broadcast of operands of the sizes `sizes`, one pair each:
+# on each axis, the size that is not one. `valid` is Julia's condition that
+# every size is one or that. `fits` says that an operand has the result's
+# shape, so that the result has no more entries than that operand stores.
+const _JAX_PACKED_BROADCAST_SHAPE = """
+def _rk_packed_broadcast_shape(*sizes):
+    rows = cols = 1
+    for r, c in sizes:
+        rows, cols = jnp.where(rows == 1, r, rows), jnp.where(cols == 1, c, cols)
+    valid, fits = True, False
+    for r, c in sizes:
+        valid = valid & ((r == 1) | (r == rows)) & ((c == 1) | (c == cols))
+        fits = fits | ((r == rows) & (c == cols))
+    return jnp.asarray((rows, cols), dtype=int), valid, fits
+"""
+
+# An array broadcast with a packed matrix: its stored entries bound to a
+# name, its two sizes, static bounds on them and the size of its storage. A
+# vector is one column, an adjoint vector one row.
+function _jax_packed_broadcast_operand(ctx, f, a::_PyVal)
+    if _jax_packed_matrix(a)
+        block = _jax_bind!(ctx, :block, _jax_row_array(ctx, _jax_packed_vector(a)))
+        return (; code = block.code, packed = true, extent = a.extent,
+                sizes = _jax_length_pair(a.extent),
+                bounds = (_jax_packed_bound_of(a, 1), _jax_packed_bound_of(a, 2)),
+                storage = block.code * ".shape[0]")
+    end
     _jax_rank(a.T) <= 2 && a.T <: AbstractArray{<:Number} && !_jax_translation_only(a) ||
         _jax_error("mixing a packed matrix and a `", a.T, "` in `", f, "`", _jax_where(ctx))
     axes = _jax_padded_axes(a)
@@ -446,41 +497,83 @@ function _jax_packed_operand(ctx, f, a::_PyVal, x::_PyVal)
         a.T, "` whose padded axes are not known", _jax_where(ctx))
     vector, row = a.T <: AbstractVector, _jax_adjoint_vector(a.T)
     a = _jax_bind!(ctx, :operand, _jax_row_array(ctx, a))
-    axis_length(k) = axes & (1 << (k - 1)) != 0 ? a.extent :
-        vector && k == 2 || row && k == 1 ? "1" :
-        "jnp.shape(" * a.code * ")[" * (row ? "0" : string(k - 1)) * "]"
-    sizes = (axis_length(1), axis_length(2))
-    valid = ["((" * n * " == 1) | (" * n * " == " * m * "))"
-             for (n, m) in zip(sizes, _jax_length_pair(x.extent)) if n != "1"]
-    _jax_masked_check(ctx, _PyVal(join(valid, " & "), Bool), repr(_JAX_BROADCAST_MISMATCH *
-        " (a packed matrix is read at its own sizes)"))
-    stored = vector ? "[:, None]" : row ? "[None, :]" : ""
-    helper = _jax_helper!(ctx, "_rk_packed_operand", _JAX_PACKED_OPERAND)
-    code = helper * "(" * join((a.code * stored, sizes..., x.extent, x.code * ".shape[0]"), ", ") * ")"
-    entries = _jax_packed_vector(x)
-    _jax_bind!(ctx, :entries, _PyVal(code, Vector{eltype(a.T)}, false, entries.extent))
+    unit(k) = vector && k == 2 || row && k == 1
+    stored(k) = unit(k) ? "1" : "jnp.shape(" * a.code * ")[" * (row ? "0" : string(k - 1)) * "]"
+    length_of(k) = axes & (1 << (k - 1)) != 0 ? a.extent : stored(k)
+    (; code = a.code * (vector ? "[:, None]" : row ? "[None, :]" : ""), packed = false,
+     extent = "", sizes = (length_of(1), length_of(2)), bounds = (stored(1), stored(2)),
+     storage = "jnp.size(" * a.code * ")")
+end
+
+# The larger of the bounds `parts` of the operands' sizes on one axis, or
+# `nothing` without one for each. A size of one bounds nothing: the
+# broadcast takes the other operands' size.
+function _jax_max_bound(parts)
+    parts = unique(filter(p -> p != "1", collect(parts)))
+    any(isnothing, parts) && return nothing
+    isempty(parts) ? "1" : length(parts) == 1 ? only(parts) : _JaxMaxBound(Tuple(parts))
+end
+
+# A broadcast of a packed matrix with an array of another layout or another
+# packed matrix's sizes. Its shape is the broadcast's: a one-row packed
+# matrix against a matrix of more rows has the matrix's. Its storage is as
+# wide as its widest operand's, and every array operand is read at its
+# entries. Julia also broadcasts a row against a column of another length,
+# into more entries than either has: the check refuses that.
+function _jax_packed_broadcast(ctx, f, args)
+    operands = [_jax_is_array(a.T) ? _jax_packed_broadcast_operand(ctx, f, a) : nothing
+                for a in args]
+    arrays = filter(!isnothing, operands)
+    shape, valid, fits = map(h -> _jax_fresh(ctx, h), (:broadcast_shape, :valid_shape, :fits_shape))
+    helper = _jax_helper!(ctx, "_rk_packed_broadcast_shape", _JAX_PACKED_BROADCAST_SHAPE)
+    _jax_emit!(ctx, join((shape, valid, fits), ", ") * " = " * helper * "(" *
+                    join(("(" * join(o.sizes, ", ") * ")" for o in arrays), ", ") * ")")
+    _jax_masked_check(ctx, _PyVal(valid, Bool), repr(_JAX_BROADCAST_MISMATCH))
+    _jax_masked_check(ctx, _PyVal(fits, Bool), repr("broadcast: no operand has the result's " *
+        "shape, and a broadcast with a packed matrix stores only as many entries as its " *
+        "largest operand (a row against a column of another length gives more)"))
+    storage = unique(o.storage for o in arrays)
+    width = _jax_bind!(ctx, :width, _PyVal(length(storage) == 1 ? only(storage) :
+                                           "max(" * join(storage, ", ") * ")", Int, true))
+    entries = "(" * shape * "[0] * " * shape * "[1])"
+    inputs = map(args, operands) do a, o
+        o === nothing && return a
+        code = if o.packed
+            _jax_helper!(ctx, "_rk_packed_broadcast", _JAX_PACKED_BROADCAST) * "(" *
+                join((o.code, o.extent, shape, width.code), ", ") * ")"
+        else
+            _jax_helper!(ctx, "_rk_packed_operand", _JAX_PACKED_OPERAND) * "(" *
+                join((o.code, o.sizes..., shape, width.code), ", ") * ")"
+        end
+        _jax_bind!(ctx, :entries, _PyVal(code, Vector{eltype(a.T)}, false, entries))
+    end
+    result = _jax_broadcast(ctx, f, inputs)
+    # A row bound given as code is the result's `limit`, as for other
+    # packed matrices, so that a product can read it.
+    rows, cols = map(k -> _jax_max_bound(o.bounds[k] for o in arrays), (1, 2))
+    limit = rows isa String ? rows : ""
+    _PyVal(result.code, Matrix{eltype(result.T)}, false, shape, limit, 3,
+           _JaxPackedMatrix(0, isempty(limit) ? rows : nothing, cols))
 end
 
 # Whole-array elementwise operations on equally shaped blocks are vector
 # operations. Check both axes first: equal element counts are insufficient.
-# An unpacked array in a broadcast is read at the entries of the first block.
+# A broadcast with an unpacked array or with packed matrices whose sizes
+# can differ has the broadcast's shape (`_jax_packed_broadcast`).
 function _jax_packed_elementwise(ctx, f, args; broadcast)
-    if any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
+    unpacked = any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
+    if unpacked
         storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with an unpacked array")
         storage === nothing ||
             return broadcast ? _jax_broadcast(ctx, f, storage) : _jax_call(ctx, f, storage)
-    end
-    first_packed = findfirst(_jax_packed_matrix, args)
-    if any(a -> _jax_is_array(a.T) && !_jax_packed_matrix(a), args)
         broadcast || _jax_error("mixing a packed matrix and an unpacked array in `", f, "`",
                                 _jax_where(ctx))
-        args = copy(args)
-        args[first_packed] = _jax_bind!(ctx, :block, args[first_packed])
     end
-    x = args[first_packed]
+    x = args[findfirst(_jax_packed_matrix, args)]
+    broadcast && (unpacked || any(a -> _jax_packed_matrix(a) && a.extent != x.extent, args)) &&
+        return _jax_packed_broadcast(ctx, f, args)
     inputs = map(args) do a
         _jax_is_array(a.T) || return a
-        _jax_packed_matrix(a) || return _jax_packed_operand(ctx, f, a, x)
         if a.extent != x.extent
             equal = "jnp.all(" * a.extent * " == " * x.extent * ")"
             _jax_masked_check(ctx, _PyVal(equal, Bool),
