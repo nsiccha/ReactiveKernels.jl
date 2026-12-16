@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.57
+
+- A reader prepared with `NativeScheduling` again runs a data-only prefix
+  plate whose cells read a value computed at an earlier cell. Each scheduled
+  chunk of the prefix runs the cell loop in a function of its own, which did
+  not declare the values the loop carries from one cell to the next, so the
+  second cell of a chunk raised `UndefVarError` for such a value. Since the
+  unified plate-invariant hoisting (`a187908a`, during 0.2.49), a shared
+  value of the cell that may run only after a gather that can throw is
+  computed at the first cell, which made this the common case: every
+  ReactiveKernelsPPL indexed plate that reads two data columns
+  (`_ppl_linear_x = vec(x)`) failed with ``UndefVarError:
+  `plate__ppl_linear_x#k` not defined`` (snag `plate-shared-cal-a6eada71`,
+  Bruno's simulators and dense replays). A grid plate's value of one axis,
+  recomputed only where that axis moves, failed the same way on a grid one
+  cell long on that axis. The chunk now declares these values as a plate
+  program does; results equal the serial reader's.
+
 ## 0.2.56
 
 - In a `jax_source` module, a packed matrix (a cell's reshaped block or an
