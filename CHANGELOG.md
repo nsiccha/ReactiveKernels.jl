@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.55
+
+- A plate cell that takes the logarithm of a shared exponential,
+  `scale = exp(t)` then `log(scale)`, now gets `t` from the stable rewrites
+  also where the plate calls its invariant exponentials as
+  `_plate_invariant_exp`: a summed plate whose cells run one at a time, for
+  example because the logarithm sits in one arm of a lazy branch. It was
+  computed literally there, so it was `-Inf` once `exp(t)` underflowed, below
+  `t` of about -745, and its gradient was `0 * Inf`.
+
 ## 0.2.54
 
 - In a `prepare_nonallocating` program and its gradients, `collect` of a
