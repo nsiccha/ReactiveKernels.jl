@@ -3198,7 +3198,8 @@ Base.@nospecializeinfer function _plate_first_cell_prefix!(
         output = only(recipe.outputs)
         out = gensym(Symbol(:plate_first_, output.name))
         args = Any[_authored_plate_scalar_ref(inner, names, callargs, callvalues,
-                       prepared_arguments, atomic, input, cell, true)
+                       prepared_arguments, atomic, input, cell, true;
+                       read = GlobalRef(@__MODULE__, :_plate_first_cell_read))
                    for input in recipe.inputs]
         recipe.op isa _BoundConstant || _declare_typed_output!(block, output, out, declared)
         _lower_plate_recipe_native!(block, recipe, args, out,
@@ -3313,7 +3314,8 @@ end
 
 function _authored_plate_scalar_ref(inner::Plan, locals, callargs,
                                     callvalues, prepared_arguments, atomic,
-                                    input::Value, index, looped::Bool)
+                                    input::Value, index, looped::Bool;
+                                    read = nothing)
     graph = inner.graph
     cid = canon_id(graph, input.id)
     have_index = findfirst(value -> canon_id(graph, value.id) == cid, inner.have)
@@ -3331,9 +3333,11 @@ function _authored_plate_scalar_ref(inner::Plan, locals, callargs,
         # contract. Only this projection is unchecked; the cell body keeps
         # its own bounds checks. A checked read keeps LLVM from vectorizing
         # the cell loop.
-        return looped && !statically_scalar ?
-            _inbounds_value(Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
-                                 prepared_arguments[have_index], index)) : arg
+        # `read` replaces the projection (`_plate_first_cell_read`).
+        looped && !statically_scalar || return arg
+        read === nothing || return Expr(:call, read, prepared_arguments[have_index], index)
+        return _inbounds_value(Expr(:call, GlobalRef(Base.Broadcast, :_broadcast_getindex),
+                                    prepared_arguments[have_index], index))
     end
     locals[cid]
 end

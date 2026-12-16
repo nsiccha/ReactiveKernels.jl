@@ -2457,6 +2457,15 @@ end
 # cell's own work there (`_plate_first_cell_prefix!`); the caller has
 # established that the domain has cells.
 @inline _plate_first_cell(axes::Tuple) = CartesianIndex(map(first, axes))
+# A plate argument's value at that cell, read as the loop reads every cell
+# (`_authored_plate_scalar_ref`): in bounds by construction, because the
+# invariants, and the guard that reads this, run only for a plate that has
+# cells. It is declared nonthrowing so that the guard's query proves the cell's
+# own work on its arithmetic alone, as the split that hoisted the run did.
+Base.@assume_effects :nothrow function _plate_first_cell_read(prepared, cell)
+    @inline
+    @inbounds Base.Broadcast._broadcast_getindex(prepared, cell)
+end
 # The `@simd` iteration space of a pure total-only plate (see
 # `_lower_authored_plate_cells_native!`): one axis is its own indexable range,
 # several are their `CartesianIndices`. The loop body rebuilds the cell index
