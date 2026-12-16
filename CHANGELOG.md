@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.57
+
+- `jax_source` translates rows of a packed matrix with all their columns,
+  `z[idx, :]` for an integer vector `idx` and `z[i, :]` for one row, where
+  `z` is a block reshaped in a plate cell or a product whose row and column
+  counts may differ by cell. A gathered row sum over such a table,
+  `vec(sum(PHI .* z[idx, :]; dims = 2))`, raised `JAXEmissionError:
+  non-integer index into a packed matrix` (snag `jax-source-gathe-b11a6bba`:
+  BayesianRegressionModels' grouped HSGP of a record member, whose
+  coefficient table is a packed cell latent). Each index is checked against
+  the cell's row count and raises Julia's `BoundsError`. The rows take the
+  storage of `idx` times the largest column count `prepare_data` finds, or
+  the block's stored entries without one. Modules that emitted before are
+  unchanged: a read from data alone is still computed by `prepare_data`,
+  rows of a list of data matrices still use the common-column storage, and a
+  stacked matrix still reads its storage.
+
 ## 0.2.56
 
 - In a `jax_source` module, a packed matrix (a cell's reshaped block or an
