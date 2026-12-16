@@ -250,11 +250,11 @@ is time it could not place: its `callees` name where those samples were.
   package function), each as `(; name, primal_seconds, gradient_seconds)`,
   `name` being the function and its file, sorted by gradient time. The
   outermost such call counts, so a helper that calls further helpers is named
-  itself. For `(outside generated code)` it is the innermost function each
-  sample ran in, a Julia function where the stack has one (such as
-  `ad_value_and_gradient (ad.jl)`, `value_and_gradient
-  (reverse_onearg.jl)`, `enzyme_call (compiler.jl)` or the caller's own), else
-  the native one.
+  itself. For `(outside generated code)` it is the innermost package function
+  each sample ran in, RK's included (such as `ad_value_and_gradient (ad.jl)`,
+  `value_and_gradient (reverse_onearg.jl)`, `enzyme_call (compiler.jl)` or the
+  caller's own), so Base's work for it counts towards it; else a function of
+  Julia's own; else a native one, when the stack has no Julia frame.
 """
 struct ADCostPart
     name::String
@@ -513,16 +513,20 @@ function _derivative_call(frames::AbstractVector)
     any(index -> !_native_frame(frames[index]), 1:(inner - 1)) ? inner : 0
 end
 
-# The innermost function a sample outside every program ran in: its first frame
-# with a name that is not a `macro expansion`, a Julia function before a native
-# one, as `name (file)`.
+# The innermost function a sample outside every program ran in, as
+# `name (file)`: its first named frame (not a `macro expansion`) of a package,
+# RK included, so the time Base spends for the driver (`Array`, `getproperty`)
+# names the driver's function; else its first frame of Julia's own code; else
+# its first native one. A keyword method's body `#f#12` reads as `f`.
 function _outside_callee(frames::AbstractVector)
     named = filter(frame -> !isempty(String(frame.func)) &&
                             frame.func !== Symbol("macro expansion"), frames)
     isempty(named) && return nothing
-    index = findfirst(frame -> !_native_frame(frame), named)
-    frame = named[index === nothing ? 1 : index]
-    string(frame.func, " (", basename(String(frame.file)), ")")
+    julia = filter(!_native_frame, named)
+    index = findfirst(frame -> !_julia_own_file(String(frame.file)), julia)
+    frame = index !== nothing ? julia[index] : !isempty(julia) ? julia[1] : named[1]
+    name = replace(String(frame.func), r"^#(.+)#\d+$" => s"\1")
+    string(name, " (", basename(String(frame.file)), ")")
 end
 
 function _marker_label(frame)
@@ -581,14 +585,12 @@ end
 # RK's own source: the package and its extensions.
 const _RK_SOURCE = dirname(@__FILE__)
 const _RK_OWN_DIRECTORIES = (joinpath(_RK_SOURCE, ""), joinpath(dirname(_RK_SOURCE), "ext", ""))
-function _language_file(file)
-    # Base's files are recorded relative to its source directory (`./array.jl`),
-    # generated code as `none`.
-    isabspath(file) || return true
-    (occursin("/share/julia/base/", file) || occursin("/share/julia/stdlib/", file)) &&
-        return true
-    any(directory -> startswith(file, directory), _RK_OWN_DIRECTORIES)
-end
+_language_file(file) =
+    _julia_own_file(file) || any(directory -> startswith(file, directory), _RK_OWN_DIRECTORIES)
+# Base's files are recorded relative to its source directory (`./array.jl`),
+# generated code as `none`.
+_julia_own_file(file) =
+    !isabspath(file) || occursin("/share/julia/base/", file) || occursin("/share/julia/stdlib/", file)
 
 # Keep complete blocks so Profile can resolve the retained stacks once across
 # all windows. Each block ends in thread, task, clock and sleep metadata.

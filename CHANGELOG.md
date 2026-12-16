@@ -25,8 +25,9 @@ are recorded in the git history only.
 ## 0.2.61
 
 - `ad_cost_profile` names what its `(outside generated code)` part holds.
-  Each sample there records the innermost function it ran in, a Julia
-  function before a native one, in the part's `callees`, so the display's
+  Each sample there records the innermost package function it ran in, RK's
+  included (else Julia's own, else a native one), in the part's `callees`, so
+  the display's
   `mostly in` column says whether the time is the RK or
   DifferentiationInterface driver, Enzyme's thunk (`enzyme_call`), the caller,
   or native code with no Julia frame above it. The part had no callees

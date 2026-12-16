@@ -269,6 +269,17 @@ end
                            frame("", "libsystem_malloc.dylib"; c = true)]) ==
         ("(outside generated code)", true, "_platform_bzero (libsystem_platform.dylib)")
     @test RK._sample_info(Base.StackTraces.StackFrame[]) == ("(outside generated code)", false, nothing)
+    # Base's work for the driver names the driver; a keyword method's body
+    # `#f#12` reads as `f`; Julia's own function only when no package's is on
+    # the stack.
+    @test RK._sample_info(vcat(frame("jl_f_tuple", "builtins.c"; c = true), frame("Array", "./boot.jl"),
+                               frame("getproperty", "./Base.jl"), around[6:end])) ==
+        ("(outside generated code)", false, "ad_value_and_gradient (ad.jl)")
+    @test RK._sample_info([frame("ijl_apply_generic", "gf.c"; c = true),
+                           frame("#ad_value_and_gradient#6760", joinpath(RK._RK_SOURCE, "ad.jl"))]) ==
+        ("(outside generated code)", false, "ad_value_and_gradient (ad.jl)")
+    @test RK._sample_info([frame("jl_f_tuple", "builtins.c"; c = true), frame("getindex", "./essentials.jl")]) ==
+        ("(outside generated code)", false, "getindex (essentials.jl)")
     # macOS fills zeros in `_platform_bzero`: memory time, as `memset` is.
     @test RK._sample_info([frame("_platform_bzero", "libsystem_platform.dylib"; c = true),
                            frame("macro expansion", "./rk:b")]) == ("b", true, nothing)
