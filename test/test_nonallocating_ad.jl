@@ -1897,7 +1897,8 @@ end
 
 # A scan whose step builds its next state with a plate that reads the previous
 # one, as in `ScanPlateStepsFixture` (test_nonallocating.jl); `HISTORY` runs
-# its first step before the loop.
+# its first step before the loop. `LAGGED` and `GROWING` also sum over earlier
+# outputs inside the step, as a renewal does.
 module NaadScanPlateSteps
 using ReactiveKernels
 const REGISTER = @kernel naad_scan_plate_register(x::Vector{Float64},
@@ -1926,6 +1927,35 @@ const HISTORY = @kernel naad_scan_plate_history(x::Vector{Float64}, start::Vecto
     end
     total::Float64 = sum(abs2, hist)
 end
+const LAGGED = @kernel naad_scan_plate_lagged(x::Vector{Float64}, start::Vector{Float64},
+                                              w::Vector{Float64}, seed::Vector{Float64}) = begin
+    width = length(start)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] +
+            x[t] * sum(w[s] * earlier[t + s - 1] for s in eachindex(w); init = 0.0)
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
+end
+const GROWING = @kernel naad_scan_plate_growing(x::Vector{Float64}, start::Vector{Float64},
+                                                w::Vector{Float64}, seed::Vector{Float64}) = begin
+    width = length(start)
+    L = length(seed)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] +
+            x[t] * sum(w[s] * earlier[L + t - s] for s in 1:min(length(w), L + t - 1); init = 0.0)
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
+end
 end
 
 naad_gradient_bytes(prep, g, x, start) =
@@ -1933,6 +1963,9 @@ naad_gradient_bytes(prep, g, x, start) =
 naad_gradient_bytes(prep, g, x, start, seed) =
     (ad_value_and_gradient!(prep, g, x, start, seed);
      @allocated ad_value_and_gradient!(prep, g, x, start, seed))
+naad_gradient_bytes(prep, g, x, start, w, seed) =
+    (ad_value_and_gradient!(prep, g, x, start, w, seed);
+     @allocated ad_value_and_gradient!(prep, g, x, start, w, seed))
 
 @testset "reverse through a scan whose step builds its state with a plate" begin
     start = [0.3, -0.1, 0.7, 0.2]
@@ -1956,6 +1989,34 @@ naad_gradient_bytes(prep, g, x, start, seed) =
         println("NONALLOCATING_AD_ALLOC_BYTES\tscan_plate_", label, "\t", bytes)
         # The register's storage does not grow with the scan's length.
         @test allequal(bytes)
+    end
+end
+
+@testset "reverse through a scan whose step sums over earlier steps and builds its state with a plate" begin
+    start = [0.3, -0.1, 0.7, 0.2]
+    w = [0.2, -0.1, 0.05]
+    seed = [0.1, -0.2, 0.3]
+    xsof(n) = [sin(0.7t) for t in 1:n]
+    for (label, spec) in (("lagged", NaadScanPlateSteps.LAGGED),
+                          ("growing", NaadScanPlateSteps.GROWING))
+        have = (:x, :start, :w, :seed)
+        ordinary = prepare(spec; have, want = :total)
+        nonallocating = prepare_nonallocating(spec; have, want = :total)
+        bytes = Int[]
+        for n in (1, 2, 17, 400)
+            args = (xsof(n), start, w, seed)
+            reference = prepare_ad(ordinary, NA_AD_BACKEND, args...; active = :x)
+            reverse = prepare_ad(nonallocating, NA_AD_BACKEND, args...; active = :x)
+            value, gradient = ad_value_and_gradient(reference, args...)
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+            @test ad_value_and_gradient(reverse, args...) == (value, gradient)
+            n >= 17 && push!(bytes, naad_gradient_bytes(reverse, similar(args[1]), args...))
+        end
+        println("NONALLOCATING_AD_ALLOC_BYTES\tscan_plate_", label, "\t", bytes)
+        # No register and no shadow register per step: before, the gradient
+        # grew by 208 B per step. Enzyme's reverse pass may still record a few
+        # numbers per step for the loop inside it (17 B with Enzyme 0.13.224).
+        @test (bytes[2] - bytes[1]) / (400 - 17) < 2 * sizeof(start)
     end
 end
 

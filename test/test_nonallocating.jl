@@ -172,6 +172,10 @@ end
 # others are kept. `HISTORY` also reads the scan's `history =` buffer, and its
 # first step runs before the loop. `ROWS` collects each step's plate array,
 # and in `HELD` the plate's cells are arrays, one of them the carry itself.
+# `LAGGED` and `GROWING` also weigh earlier outputs with a generator's `sum`
+# inside a product, which lowers to a loop inside the step's statement: over a
+# fixed number of lags, and over `1:min(length(w), L + t - 1)`, as a renewal
+# sums its generation interval.
 module ScanPlateStepsFixture
 using ReactiveKernels
 const REGISTER = @kernel scan_plate_register(x::Vector{Float64}, start::Vector{Float64}) = begin
@@ -217,6 +221,35 @@ const HELD = @kernel scan_plate_held(x::Vector{Float64}, start::Vector{Float64})
         (next, sum(next))
     end
     total::Float64 = sum(outs)
+end
+const LAGGED = @kernel scan_plate_lagged(x::Vector{Float64}, start::Vector{Float64},
+                                         w::Vector{Float64}, seed::Vector{Float64}) = begin
+    width = length(start)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] +
+            x[t] * sum(w[s] * earlier[t + s - 1] for s in eachindex(w); init = 0.0)
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
+end
+const GROWING = @kernel scan_plate_growing(x::Vector{Float64}, start::Vector{Float64},
+                                           w::Vector{Float64}, seed::Vector{Float64}) = begin
+    width = length(start)
+    L = length(seed)
+    hist = scan(eachindex(x); init = start, history = seed) do regs, t, earlier
+        slot = mod(t - 1, width) + 1
+        new = 0.6 * regs[slot] +
+            x[t] * sum(w[s] * earlier[L + t - s] for s in 1:min(length(w), L + t - 1); init = 0.0)
+        next_regs = plate(1:width) do j
+            j == slot ? new : regs[j]
+        end
+        (next_regs, new)
+    end
+    total::Float64 = sum(abs2, hist)
 end
 end
 
@@ -1030,6 +1063,28 @@ end
         ordinary = prepare(F.HELD; have = (:x, :start), want = :total)
         for n in (1, 2, 3, 9)
             @test k(xsof(n), start) == ordinary(xsof(n), start)
+        end
+    end
+
+    @testset "a step that sums over earlier steps still refills its plate's two buffers" begin
+        # The generator's `sum` is a loop inside the step's statement; before,
+        # the loop rule left such a scan whole and the plate's array was
+        # allocated at every step.
+        F = ScanPlateStepsFixture
+        start = [0.3, -0.1, 0.7, 0.2]
+        w = [0.2, -0.1, 0.05]
+        seed = [0.1, -0.2, 0.3]
+        xsof(n) = [sin(0.7t) for t in 1:n]
+        for (label, spec) in (("lagged", F.LAGGED), ("growing", F.GROWING))
+            k = prepare_nonallocating(spec; have = (:x, :start, :w, :seed), want = :total)
+            ordinary = prepare(spec; have = (:x, :start, :w, :seed), want = :total)
+            for n in (0, 1, 2, 3, 40)
+                @test k(xsof(n), start, w, seed) == ordinary(xsof(n), start, w, seed)
+            end
+            short = kernel_allocations(k, xsof(8), start, w, seed)
+            long = kernel_allocations(k, xsof(400), start, w, seed)
+            println("NONALLOCATING_ALLOC_BYTES\tscan_plate_", label, "\t", short, "\t", long)
+            @test short == long
         end
     end
 
