@@ -145,6 +145,48 @@ end
     @test empty([0.3, 0.4], 1) == 0.0
 end
 
+# A response declared an abstract vector and a location another plate computes
+# (an unknown type to the planner), each read through `1.0 * x` as a front end
+# converts its ports: no row type is proved, yet the squared ports are found on
+# the vectors a usable binding passes, and every size takes the same lazy
+# location instead of a per-binding choice that grows the program with its rows.
+@kernel abstract_response_rows(X::Matrix{Float64}, y::AbstractVector{Float64}, a::Float64,
+                               beta::Vector{Float64}, sigma::Float64) = begin
+    product = X * beta
+    mu = plate(product, a) do t, c
+        c + t
+    end
+    lp = plate(y, mu) do yi, mi
+        normal(1.0 * mi, sigma).logpdf(1.0 * yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@testset "an abstract response and a computed location keep the lazy location" begin
+    p = plan(abstract_response_rows)
+    r = only(r for r in p.recipes if r.op isa RK._AuthoredPlateOp &&
+             RK._authored_plate_sum_recipe(p, r) !== nothing)
+    @test RK._ls_squared_ports(p, r, RK._authored_plate_sum_recipe(p, r)) == (1, 2)
+    sizes = Int[]
+    for n in (7, 73)
+        x = collect(range(-1.0, 1.0; length = n))
+        X = [x sin.(1:n)]
+        y = 0.2 .+ 0.5 .* x .+ 0.1 .* cos.(1:n)
+        k = prepare(abstract_response_rows; bound = (; X, y))
+        literal = prepare(abstract_response_rows; bound = (; X, y), bound_statistics = false)
+        @test count(op -> op isa RK._LSLocationCall, RK._kernel_ops(k)) == 1
+        @test count(c -> c isa RK._LSStatistics && c.usable, k.constants) == 1
+        @test !any(op -> op isa RK._LSLocationCall, RK._kernel_ops(literal))
+        push!(sizes, nodes(code_expr(k)))
+        for (a, beta, sigma) in ((0.3, [0.3, 0.4], 0.8), (-0.1, [-0.2, 0.9], 1.7))
+            @test k(a, beta, sigma) ≈ native_rows(X, y .- a, beta, sigma) rtol = 1e-12
+            @test k(a, beta, sigma) ≈ literal(a, beta, sigma) rtol = 1e-12
+        end
+    end
+    @test sizes[1] == sizes[2]
+end
+
 # The runtime guard reads a bound location's rows as their type, so a call whose
 # rows pass the law's `location::Float64` takes the collapsed residual and
 # reads no row of the bound design: its value does not change when the design's
