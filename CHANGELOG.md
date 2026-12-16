@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.48
+
+- Binding decides a plate branch whose condition reads written numbers alone,
+  such as the `1.0 > 0` of a law that checks its own scale, where the branch
+  hides more than arithmetic on fixed values. Until now such a condition
+  stayed in the rows, and the work behind it ran in every row: since
+  ReactiveKernelsDistributionKernels 0.1.31, `student_t(nu, location, 1.0)`
+  with bound or written `nu` computed its normalizer there. The branch also
+  hid the density from the stable rewrites, so a positive vector with a
+  Student-t prior lost its finite value and gradient beyond the overflow of
+  `exp`. Other values agree with the previous ones to rounding.
+
 ## 0.2.47
 
 - `jax_source` translates `sum(M; dims = 1)` and `sum(M; dims = 2)` for

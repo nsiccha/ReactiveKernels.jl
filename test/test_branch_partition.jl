@@ -874,6 +874,75 @@ end
     @test kernels[1].rebinding !== kernels[2].rebinding
 end
 
+# A condition on written numbers alone reads no bound data, and a plate over a
+# live vector has no lane count at preparation. The branch then stayed in the
+# cell, and work over fixed parameters behind it ran on every evaluation.
+@testset "a condition on written numbers hides no fixed work" begin
+    C = BranchPartition
+    RK = ReactiveKernels
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    plate_cell(k) = plate_body(only(r for r in k.plan.recipes
+                                    if r.op isa RK._AuthoredPlateOp))
+    has_branch(k) = any(r -> r.op isa RK._KernelSourceOp &&
+                             r.op.f isa RK._KernelBranch, plate_cell(k).recipes)
+    function calls(f)
+        C.arm_calls[] = 0
+        value = f()
+        value, C.arm_calls[]
+    end
+    x = [0.5, -1.5, 2.0]
+    ref(x, v) = sum(xi -> log(v) - abs2(xi / 1.5), x; init = 0.0)
+    for mode in (:taken, :all)
+        ready(spec; bound) = prepare(spec; have = keys(bound) == (:v,) ? (:x, :v) : (:x, :m),
+                                     want = :total, bound, branch_arms = mode)
+        # A live domain of any length: the fixed work ran once, at preparation.
+        k, count = calls(() -> ready(C.written_scale; bound = (; v = 2.5)))
+        @test count == 1
+        @test !has_branch(k)
+        for live in (x, x[1:1], Float64[])
+            value, count = calls(() -> k(live))
+            @test value ≈ ref(live, 2.5)
+            @test count == 0
+        end
+        value, gradient = RK.ad_value_and_gradient!(
+            prepare_ad(k, backend, x; active = :x), similar(x), x)
+        @test value ≈ ref(x, 2.5)
+        @test gradient ≈ -2 .* x ./ 1.5^2
+        @test typeof(ready(C.written_scale; bound = (; v = 4.0))) === typeof(k)
+
+        # Every parameter written, over bound rows.
+        k, count = calls(() -> ready(C.written_law; bound = (; x)))
+        @test count == 1
+        value, count = calls(() -> k(0.25))
+        @test value ≈ ref(x .- 0.25, 2.5)
+        @test count == 0
+
+        # The arm that is not taken evaluates nothing.
+        k, count = calls(() -> ready(C.written_bad_scale; bound = (; v = -1.0)))
+        @test count == 0
+        @test calls(() -> k(x)) == (-sum(x), 0)
+
+        # Fixed work that throws is left to the rows that run it.
+        k = ready(C.written_scale; bound = (; v = -1.0))
+        @test k(Float64[]) == 0.0
+        @test_throws DomainError k(x)
+
+        # A test that is not Julia's own comparison runs in every row.
+        C.cutoff_calls[] = 0
+        C.cutoff_flip[] = false
+        k = ready(C.written_observed; bound = (; v = 2.5))
+        @test C.cutoff_calls[] == 0
+        @test k(x) ≈ sum(x) + 3log(2.5)
+        C.cutoff_flip[] = true
+        @test k(x) ≈ -sum(x)
+        @test C.cutoff_calls[] == 6
+    end
+    # Without fixed work to gain, the cell keeps its branch: `v` is live.
+    kept = prepare(C.written_scale; have = (:x, :v), want = :total, bound = (; x))
+    @test has_branch(kept)
+    @test kept(2.5) ≈ ref(x, 2.5)
+end
+
 # A binding whose lanes take both arms keeps its partition's arm programs too:
 # the lanes, the bound arguments gathered onto them, the lane order and the
 # plate's lane count are bound constants, so another binding taking the same

@@ -59,6 +59,48 @@ end
     return cs
 end
 
+# Conditions that read written numbers alone, as a law that checks its own
+# parameters has where the model writes them. `counted_log` stands for the
+# law's normalizer: work over the fixed parameters `v`, behind the check.
+@kernel written_scale(x::Vector{Float64}, v::Float64) = begin
+    cs = plate(x, v) do xi, vi
+        scale = 1.5
+        value::Float64 = scale > 0 ? counted_log(vi) - abs2(xi / scale) : -Inf
+        value
+    end
+    total::Float64 = sum(cs)
+end
+
+@kernel written_bad_scale(x::Vector{Float64}, v::Float64) = begin
+    cs = plate(x, v) do xi, vi
+        scale = -1.5
+        value::Float64 = scale > 0 ? counted_log(vi) - abs2(xi / scale) : -xi
+        value
+    end
+    total::Float64 = sum(cs)
+end
+
+# Every parameter of the normalizer is written, and the live `m` is shared.
+@kernel written_law(x::Vector{Float64}, m::Float64) = begin
+    cs = plate(x, m) do xi, mi
+        shape = 2.5
+        scale = 1.5
+        value::Float64 = scale > 0 ? counted_log(shape) - abs2((xi - mi) / scale) : -Inf
+        value
+    end
+    total::Float64 = sum(cs)
+end
+
+# A test whose outcome a later definition or a state could change.
+@kernel written_observed(x::Vector{Float64}, v::Float64) = begin
+    cs = plate(x, v) do xi, vi
+        scale = 1.5
+        value::Float64 = changing_cutoff(scale, 2) ? counted_log(vi) + xi : -xi
+        value
+    end
+    total::Float64 = sum(cs)
+end
+
 @kernel throwing_cutoff(x::Vector{Float64}, y::Vector{Int}) = begin
     cs = plate(x, y) do z, i
         limit = 2

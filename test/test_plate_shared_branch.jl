@@ -639,6 +639,58 @@ end
     end
 end
 
+# Laws whose degrees of freedom are data or written, with a written scale: the
+# law's own check of that scale must not keep its normalizer in the rows.
+@kernel _student_prior(x::Vector{Float64}, nu::Float64) = begin
+    terms = plate(x, Ref(nu)) do xi, v
+        student_t(v, 0.0, 1.0).logpdf(xi)
+    end
+    total = sum(terms)
+end
+@kernel _student_prior_off(x::Vector{Float64}, nu::Float64) = begin
+    terms = plate(x, Ref(nu)) do xi, v
+        student_t(v, 0.0, -1.0).logpdf(xi)
+    end
+    total = sum(terms)
+end
+@kernel _student_written(x::Vector{Float64}, m::Float64) = begin
+    terms = plate(x, Ref(m)) do xi, mi
+        student_t(4.0, mi, 0.2).logpdf(xi)
+    end
+    total = sum(terms)
+end
+
+@testset "a law over fixed parameters prepares its normalizer" begin
+    RK = ReactiveKernels
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    x = [0.4, -1.3, 2.1]
+    # The density at zero is the normalizer alone: 2 / (pi * sqrt(3)) for three
+    # degrees of freedom and 3 / 8 for four.
+    log3, log4 = log(2 / (pi * sqrt(3))), log(3 / 8)
+    prepared(k) = Any[r.op.value for r in k.plan.recipes if r.op isa RK._BoundConstant]
+    reference(x, nu, normalizer) = sum(xi -> normalizer - (nu + 1) / 2 * log1p(xi^2 / nu), x)
+    k = prepare(_student_prior; bound = (; nu = 3.0), want = :total)
+    @test any(v -> v isa Float64 && v ≈ log3, prepared(k))
+    @test k(x) ≈ reference(x, 3.0, log3)
+    value, gradient = ad_value_and_gradient(prepare_ad(k, backend, x; active = :x), x)
+    @test value ≈ reference(x, 3.0, log3)
+    @test gradient ≈ -4 .* x ./ (3 .+ x .^ 2)
+    k = prepare(_student_written; bound = (; x), want = :total)
+    @test any(v -> v isa Float64 && v ≈ log4, prepared(k))
+    z = (x .- 0.3) ./ 0.2
+    @test k(0.3) ≈ reference(z, 4.0, log4) - 3log(0.2)
+    value, gradient = ad_value_and_gradient(prepare_ad(k, backend, 0.3; active = :m), 0.3)
+    @test gradient ≈ sum(5 .* z ./ (4 .+ z .^ 2)) / 0.2
+    # An invalid parameter keeps the law's value and its zero slope.
+    for (spec, nu) in ((_student_prior, -3.0), (_student_prior, 0.0),
+                       (_student_prior, NaN), (_student_prior_off, 3.0))
+        k = prepare(spec; bound = (; nu), want = :total)
+        value, gradient = ad_value_and_gradient(prepare_ad(k, backend, x; active = :x), x)
+        @test value == k(x) == -Inf
+        @test iszero(gradient)
+    end
+end
+
 @testset "bound data and native Reverse through a shared plate branch" begin
     y = [0.5, -1.0, 2.0, 0.25, 1.5]
     mu = [0.1, 0.2, -0.3, 0.4, 0.0]
