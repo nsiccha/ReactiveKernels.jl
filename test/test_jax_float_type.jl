@@ -192,6 +192,111 @@ end
     end
 end
 
+# A lazy branch whose arm also assigns a local returns its value with that
+# local, `(value, z)`: a literal value (`-Inf`, RKPPL's guard of a law's
+# density) is an element of that tuple, as of an explicit one, and under
+# JAX's 64-bit mode it is float64 beside the other arm's float32 (snag
+# jax-cond-carried-df73fd18).
+@traceable function jax_float_carried_guard(a, x)
+    z = x
+    y = if a == -Inf
+        -Inf
+    else
+        z = z + 1.0
+        a + z
+    end
+    return y + z
+end
+@kernel jax_float_carried_arm(a::Float64, x::Float64) = begin
+    total = jax_float_carried_guard(a, x)
+    return total
+end
+# A local first assigned in both arms, beside a literal value.
+@traceable function jax_float_fresh_guard(a, x)
+    y = if a > 0.0
+        w = a * x
+        a + w
+    else
+        w = x
+        -Inf
+    end
+    return exp(y) + w
+end
+@kernel jax_float_fresh_arm(a::Float64, x::Float64) = begin
+    total = jax_float_fresh_guard(a, x)
+    return total
+end
+# A tuple value whose leaves are literals in one arm.
+@traceable function jax_float_carried_tuple(a, x)
+    z = x
+    y = if a > 0.0
+        z = z + 1.0
+        (a + z, z)
+    else
+        (-Inf, 2.0)
+    end
+    return exp(y[1]) + y[2] + z
+end
+@kernel jax_float_carried_tuple_arm(a::Float64, x::Float64) = begin
+    total = jax_float_carried_tuple(a, x)
+    return total
+end
+# A `Float32` program's carried branch, in its default (64-bit) module.
+@traceable function jax_float32_carried_guard(a, x)
+    z = x
+    y = if a == -Inf32
+        -Inf32
+    else
+        z = z + 1.0f0
+        a + z
+    end
+    return exp(y) + z
+end
+@kernel jax_float32_carried_arm(a::Float32, x::Float32) = begin
+    total = jax_float32_carried_guard(a, x)
+    return total
+end
+
+@testset "jax_source: a literal value of a branch that assigns a local is float32" begin
+    carried64 = string(jax_source(jax_float_carried_arm; have = (:a, :x), want = :total))
+    carried32 = string(jax_source(jax_float_carried_arm; have = (:a, :x), want = :total,
+                                  float_type = Float32))
+    # The float64 module's arm is unchanged; the float32 one types its literal.
+    @test occursin("lambda: (-jnp.inf, jnp.asarray(z, dtype=jnp.float64))", carried64)
+    @test occursin("jnp.asarray(arm_value[0], dtype=jnp.float32)", carried32)
+    @test !occursin("lambda: (-jnp.inf,", carried32)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for (spec, xs) in ((jax_float_carried_arm, (1.5, -Inf)),
+                           (jax_float_fresh_arm, (1.5, -1.5)),
+                           (jax_float_carried_tuple_arm, (1.5, -1.5)))
+            native = prepare(spec; have = (:a, :x), want = :total)
+            src32 = jax_source(spec; have = (:a, :x), want = :total, float_type = Float32)
+            src64 = jax_source(spec; have = (:a, :x), want = :total)
+            for a in xs
+                args = (a, 2.0)
+                expected = native(args...)
+                # With 64-bit mode on (the float64 module imported first).
+                r = rk_jax_float32(src32, src64, :kernel, args)
+                @test r.x64 && !r.f64
+                @test r.dtype == "float32" && r.grad_dtype == "float32"
+                @test r.reference ≈ expected rtol = 1e-12
+                @test isinf(expected) ? r.value == expected :
+                    abs(r.value - expected) <= 8 * eps(Float32) * max(1, abs(expected))
+                @test r.grad ≈ r.reference_grad rtol = 1e-5
+            end
+        end
+        literal = jax_source(jax_float32_carried_arm; have = (:a, :x), want = :total)
+        native = prepare(jax_float32_carried_arm; have = (:a, :x), want = :total)
+        for a in (1.5f0, -Inf32)
+            r = rk_jax_float32(literal, nothing, :kernel, (a, 2.0f0))
+            @test r.x64 && !r.f64 && r.dtype == "float32"
+            @test r.value ≈ native(a, 2.0f0) rtol = 1e-6
+        end
+    end
+end
+
 # A parameter-dependent helper keeps the integer reductions on the device.
 @traceable function jax_weighted_extrema(a, row)
     isempty(row) && return zero(a)

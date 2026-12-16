@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.52
+
+- A lazy branch of a `jax_source` module whose arm also assigns a local now
+  returns a literal value in the branch's float type, as a branch without
+  such a local does since 0.2.27. Such a branch returns its value together
+  with the locals it assigns, as one tuple, and the literal was not cast:
+  in `if a == -Inf; -Inf; else; z = z + 1.0; a + z; end` the `-Inf` stayed a
+  Python float, which is float64 under JAX's 64-bit mode, while the other
+  arm's value was float32. A `float_type = Float32` module imported beside a
+  float64 one (as ReactiveKernelMethods bundles are), or a `Float32`
+  program's default module, raised `TypeError: cond branches must have equal
+  output types` (snag `jax-cond-carried-df73fd18`, ReactiveKernelsPPL's
+  `-Inf` guard of a truncated law whose `logcdf` assigns a local). The same
+  holds for a local first assigned in both arms and for a tuple value with
+  literal entries. Float64 modules are unchanged.
+
 ## 0.2.51
 
 - `jax_source` and `cpp_source` translate immutable structs that a program or a

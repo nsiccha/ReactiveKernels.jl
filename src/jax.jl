@@ -4216,22 +4216,29 @@ function _jax_if(ctx::_JaxContext, ex, value::Bool)
         # arm gives it, which the branch promotes with the other arm's
         # (`_jax_branch_type`). So is an integer value known while tracing:
         # it may be a prepared `StaticInt`, which is not a JAX value.
-        parts = [v.T === Nothing ? "None" :
-                 v.static && v.T isa Type && v.T <: Integer && !(v.T <: Bool) ?
-                 _jax_carry_value(ctx, v).code : v.code]
+        none = _PyVal("None", Nothing)
+        values = _PyVal[v.T === Nothing ? none :
+                        v.static && v.T isa Type && v.T <: Integer && !(v.T <: Bool) ?
+                        _jax_carry_value(ctx, v) : v]
         types = Any[_jax_typeof(v)]
         for n in carried
             c = ctx.locals[n]
-            push!(parts, _jax_carry_value(ctx, c).code)
+            push!(values, _jax_carry_value(ctx, c))
             push!(types, _jax_is_scalar(c.T) && isconcretetype(c.T) ? c.T : before[n].T)
         end
         for n in fresh
             c = _jax_fresh_local(ctx, n)
             push!(reached[n], c)
-            push!(parts, c.T === Nothing ? "None" : _jax_carry_value(ctx, c).code)
+            push!(values, c.T === Nothing ? none : _jax_carry_value(ctx, c))
             push!(types, c.T)
         end
-        _PyVal("(" * join(parts, ", ") * ")", Tuple{types...})
+        # Each element keeps what is known of it (`_JaxRecordLayout`), as an
+        # explicit tuple's do: a value known while tracing (`-Inf` beside a
+        # carried local) takes the branch's dtype (`_jax_branch_field`). The
+        # tuple has no length of its own: a carried array's crosses the branch
+        # with its local (`before`), not as a value port.
+        _PyVal(_jax_tuple_code(values), Tuple{types...}, false, "", "", 0,
+               _JaxRecordLayout(values, "", 0))
     end
     branch = _jax_conditional(ctx, condition, arm(ex.args[2]), arm(otherwise))
     branch.T === Union{} && return branch
