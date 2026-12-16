@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.61
+
+- In a `prepare_nonallocating` program and its gradients, a comprehension whose
+  entry sums a generator over a range, such as
+  `[sum(P[t - l + 1, l] * w[l] for l in 1:min(t, d)) for t in 1:n]`, fills one
+  reused buffer like any other comprehension. The sum is the loop ordinary
+  preparation already runs for it (`_kernel_native_folds`):
+  Base's left fold, its first term seeding the sum (small integers widen), a
+  filter before the term, `init`, and Base's empty result or error. Nested
+  sums, `collect` of such a generator and `cumsum`/`cumprod` of one are
+  included. Before, the statement allocated its array and its shadow on every
+  gradient (todo `03rvawl` on snag `cumprod-of-a-com-a332cb08`).
+- An update's call with an argument of a union type takes the union of the
+  types its members' signatures return, as Julia splits such a call (up to
+  four signatures); a signature that never returns adds nothing. The sum
+  above reads its accumulator, `Union{_NoFoldInit, T}`, so it is a `T`;
+  inferred over the whole union it was the union, and the entry was refused.
+
 ## 0.2.60
 
 - Building a runtime definition (`_kernel_eval_definition`, through which

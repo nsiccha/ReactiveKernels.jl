@@ -3817,36 +3817,46 @@ function _kernel_native_folds_walk(ex)
     ex isa Expr || return ex
     ex.head in (:quote, :inert, :meta, :macrocall) && return ex
     parts = _kernel_generator_fold_parts(ex)
-    if parts !== nothing && _kernel_native_range_iterator(parts.iterator) &&
-       !_kernel_fold_term_escapes(parts.term) &&
-       (parts.condition === nothing || !_kernel_fold_term_escapes(parts.condition))
-        iterator = _kernel_gensym(:native_sum_iterator)
-        accumulator = _kernel_gensym(:native_sum)
-        if parts.init isa _NoFoldInit
-            init = Expr(:call, GlobalRef(@__MODULE__, :_NoFoldInit))
-            add = GlobalRef(@__MODULE__, :_native_sum_add)
-            mapper = parts.term === parts.variable ? GlobalRef(Base, :identity) :
-                Expr(:call, GlobalRef(@__MODULE__, :_NativeEmptySumTerm))
-            result = Expr(:call, GlobalRef(@__MODULE__, :_native_sum_value),
-                          accumulator, mapper, iterator)
-        else
-            init = _kernel_native_folds_walk(parts.init)
-            add = GlobalRef(Base, :add_sum)
-            result = accumulator
-        end
-        update = Expr(:(=), accumulator,
-                      Expr(:call, add, accumulator, _kernel_native_folds_walk(parts.term)))
-        parts.condition === nothing ||
-            (update = Expr(:if, _kernel_native_folds_walk(parts.condition), update))
-        return Expr(:let,
-            Expr(:block,
-                 Expr(:(=), iterator, _kernel_native_folds_walk(parts.iterator)),
-                 Expr(:(=), accumulator, init)),
-            Expr(:block,
-                 Expr(:for, Expr(:(=), parts.variable, iterator), Expr(:block, update)),
-                 result))
-    end
+    parts !== nothing && _kernel_native_fold_eligible(parts) &&
+        return _kernel_native_fold_loop(parts, _kernel_native_folds_walk)
     Expr(ex.head, (_kernel_native_folds_walk(arg) for arg in ex.args)...)
+end
+
+# Whether the rewrite takes a generator fold's `parts`: a data-length iterator,
+# a plain term and a plain condition.
+_kernel_native_fold_eligible(parts) =
+    _kernel_native_range_iterator(parts.iterator) &&
+    !_kernel_fold_term_escapes(parts.term) &&
+    (parts.condition === nothing || !_kernel_fold_term_escapes(parts.condition))
+
+# The explicit-accumulator loop of a generator fold's `parts` (above), each of
+# its parts spelled by `walk`. `prepare_nonallocating` lowers the same loop
+# when it meets the fold in a comprehension's entry (`_traced_update_expr`).
+function _kernel_native_fold_loop(parts, walk)
+    iterator = _kernel_gensym(:native_sum_iterator)
+    accumulator = _kernel_gensym(:native_sum)
+    if parts.init isa _NoFoldInit
+        init = Expr(:call, GlobalRef(@__MODULE__, :_NoFoldInit))
+        add = GlobalRef(@__MODULE__, :_native_sum_add)
+        mapper = parts.term === parts.variable ? GlobalRef(Base, :identity) :
+            Expr(:call, GlobalRef(@__MODULE__, :_NativeEmptySumTerm))
+        result = Expr(:call, GlobalRef(@__MODULE__, :_native_sum_value),
+                      accumulator, mapper, iterator)
+    else
+        init = walk(parts.init)
+        add = GlobalRef(Base, :add_sum)
+        result = accumulator
+    end
+    update = Expr(:(=), accumulator, Expr(:call, add, accumulator, walk(parts.term)))
+    parts.condition === nothing ||
+        (update = Expr(:if, walk(parts.condition), update))
+    Expr(:let,
+        Expr(:block,
+             Expr(:(=), iterator, walk(parts.iterator)),
+             Expr(:(=), accumulator, init)),
+        Expr(:block,
+             Expr(:for, Expr(:(=), parts.variable, iterator), Expr(:block, update)),
+             result))
 end
 
 # Whether a fold's term (or condition) is anything but a plain expression: an
