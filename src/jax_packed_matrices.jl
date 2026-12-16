@@ -208,6 +208,42 @@ function _jax_packed_transpose(ctx, f, x::_PyVal)
            _JaxPackedMatrix(isempty(limit) ? 0 : 3 - o.stacked, o.cols, o.rows))
 end
 
+# In column-major order the quotient by the row count gives the column,
+# the remainder the row. Accumulate directly into the surviving axis so
+# (1,n) and (n,1) never need an n by n array. Keep a slot for inactive
+# reads, and repeat the last valid sum like other padded rows.
+const _JAX_PACKED_SUM = """
+def _rk_packed_sum(block, shape, axis, bound):
+    rows, cols = jnp.asarray(shape, dtype=int)
+    stride = jnp.maximum(rows, 1)
+    pos = jnp.arange(block.size)
+    valid = pos < rows * cols
+    group = pos // stride if axis == 0 else pos % stride
+    width = max(1, block.size if bound is None else bound)
+    sums = jax.ops.segment_sum(jnp.where(valid, block, 0), jnp.where(valid, group, 0), width)
+    count = cols if axis == 0 else rows
+    return jnp.expand_dims(sums[jnp.minimum(jnp.arange(width), jnp.maximum(count - 1, 0))], axis)
+"""
+
+function _jax_packed_sum(ctx, x::_PyVal, k::Int)
+    kept = 3 - k
+    count = _jax_length_pair(x.extent)[kept]
+    bound = _jax_packed_bound(ctx, x, kept)
+    entries = _jax_row_array(ctx, _jax_packed_vector(x)).code
+    # segment_sum accumulates in its operand's dtype. Julia's sum widens
+    # Boolean and narrow integer inputs before adding.
+    E = eltype(x.T) <: Integer ? _jax_return_type(sum, Any[x.T]) : eltype(x.T)
+    E === eltype(x.T) || (entries = "jnp.asarray(" * entries * ", dtype=" * _jax_dtype(E) * ")")
+    helper = _jax_helper!(ctx, "_rk_packed_sum", _JAX_PACKED_SUM)
+    code = helper * "(" * join((entries, x.extent, string(k - 1), bound), ", ") * ")"
+    result = _jax_bind!(ctx, :sums, _PyVal(code, Matrix{E}, false, count, "", kept))
+    # An empty reduced axis gives a zero for every entry of the other
+    # axis, whose length need not fit the input block in that case.
+    bound == "None" && _jax_masked_check(ctx, _PyVal(count * " <= " * result.code * ".size", Bool),
+        repr("sum: the result of summing an empty axis exceeds the block and has no static bound"))
+    result
+end
+
 # A full reduction visits precisely the vector's valid prefix. Route it
 # through the row lowering, including its non-empty guard for mapped calls.
 # Matrix-specific library operations cannot read the flat array directly.
@@ -224,6 +260,12 @@ function _jax_packed_call(ctx, f, args, kw)
     f in (transpose, adjoint) && isempty(kw) && return _jax_packed_transpose(ctx, f, only(args))
     if f in (sum, prod, maximum, minimum, all, any, LogExpFunctions.logsumexp)
         if any(p -> first(p) === :dims, kw)
+            if f === sum && length(args) == 1 && length(kw) == 1
+                d = last(only(kw))
+                _jax_known(ctx, d) && d.T isa Type && d.T <: Integer &&
+                    _jax_padded_dims_reducible(ctx, only(args), d) &&
+                    return _jax_packed_sum(ctx, only(args), parse(Int, d.code))
+            end
             storage = _jax_stacked_storage_args(ctx, args, "`" * string(f) * "` with `dims`")
             storage === nothing || return _jax_call(ctx, f, storage, kw)
             _jax_error("a dimension reduction on a packed matrix", _jax_where(ctx))

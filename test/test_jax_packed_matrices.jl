@@ -113,6 +113,72 @@ end
     return total
 end
 
+# Check both singleton axes, and make the result sensitive to the order of
+# the sums, not just the grand total. A zero-width matrix still has row sums.
+@kernel axis_sums(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
+    scores = plate(matrices) do M
+        rows = sum(a .* M; dims = 2)
+        cols = sum(a .* M; dims = 1)
+        first_row = isempty(rows) ? 0.0 : rows[1, 1]
+        last_col = isempty(cols) ? 0.0 : cols[1, end]
+        sum(abs2, vec(rows)) + 2 * sum(abs2, vec(cols)) + first_row + last_col +
+            size(rows, 1) + 10 * size(rows, 2) + 100 * size(cols, 1) + 1000 * size(cols, 2)
+    end
+    total = sum(scores)
+end
+
+# Read the packed matrix in a second plate, where the original storage
+# bounds are no longer available. Only the valid sums enter the broadcast.
+@kernel member_sums(rho::Float64, blocks::Vector{Vector{Float64}},
+                    shapes::Vector{Tuple{Int,Int}}) = begin
+    matrices = plate(blocks, shapes) do block, shape
+        reshape(rho .* block, shape)
+    end
+    scores = plate(matrices) do omega2
+        exponent = rho^2 .* vec(sum(omega2; dims = 2))
+        sum(exp.(-exponent)) + length(exponent)
+    end
+    total = sum(scores)
+end
+
+@testset "jax_source: sums by row and column of packed matrices" begin
+    mixed = [[1.0 2.0 3.0; 4.0 5.0 6.0], [1.0 -3.0; 2.0 0.0; 7.0 -1.0],
+             fill(2.0, 1, 1), zeros(0, 2), zeros(3, 0), zeros(0, 0)]
+    a = 0.5
+    for plate_layout in (:padded, :chains)
+        have = (:a, :matrices)
+        src = jax_source(axis_sums; have, want = :total, data = (; matrices = mixed), plate_layout)
+        @test occursin("_rk_packed_sum(", src.text)
+        @test src.text == jax_source(axis_sums; have, want = :total, plate_layout,
+                                    data = (; matrices = [ones(7, 1), ones(1, 9)])).text
+        rk_jax_available() || (@test_skip false; continue)
+        native = prepare(axis_sums; have, want = :total)
+        for ms in (mixed, [zeros(7, 0), zeros(0, 5)], Matrix{Float64}[])
+            r = rk_jax_evaluate(src, :kernel, (a, ms); grad = :joint, prepare = :arguments)
+            @test r.value ≈ native(a, ms)
+            @test r.joint_value ≈ r.value
+            derivative = sum(ms; init = 0.0) do M
+                rows, cols = vec(sum(M; dims = 2)), vec(sum(M; dims = 1))
+                2a * (sum(abs2, rows) + 2 * sum(abs2, cols)) +
+                    (isempty(rows) ? 0.0 : first(rows)) + (isempty(cols) ? 0.0 : last(cols))
+            end
+            @test r.grad ≈ derivative
+        end
+
+        have = (:rho, :blocks, :shapes)
+        data = (; blocks = vec.(mixed), shapes = size.(mixed))
+        src = jax_source(member_sums; have, want = :total, data, plate_layout)
+        r = rk_jax_evaluate(src, :kernel, (a, values(data)...); grad = :joint, prepare = :arguments)
+        @test r.value ≈ prepare(member_sums; have, want = :total)(a, values(data)...)
+        @test r.joint_value ≈ r.value
+        derivative = sum(mixed) do M
+            rows = vec(sum(M; dims = 2))
+            sum(-3a^2 .* rows .* exp.(-a^3 .* rows))
+        end
+        @test r.grad ≈ derivative
+    end
+end
+
 @testset "jax_source: prepare raw matrix lists with independent axes" begin
     matrices = [[1. 2.; 3. 4.], [5. 6. 7.]]
     have = (:a, :matrices)
@@ -197,12 +263,15 @@ end
                   jax_source(raw_total; have=(:a, :matrices), want=:total, data=(:matrices,),
                              plate_layout=:groups))
             write(joinpath(dir, "packed.py"), src)
+            write(joinpath(dir, "axis_sums.py"),
+                  jax_source(axis_sums; have=(:a, :matrices), want=:total, data=(:matrices,)))
             write(joinpath(dir, "columns.py"), jax_source(second_column; have, want = :total, data))
             driver = joinpath(dir, "structure.py")
             write(driver, raw"""
 import jax
 import numpy as np
 import raw
+import axis_sums
 import packed
 import columns
 
@@ -232,14 +301,20 @@ def inspect(jaxpr, width):
     return equations
 
 raw_counts = []
+sum_counts = []
 for n, pairs in [(17, 1), (53, 8)]:
     data = raw.prepare_data(matrices=[np.ones((1, n)), np.ones((n, 1))] * pairs)
     assert data["matrices"].shape == (2 * pairs, n)
     np.testing.assert_array_equal(data["matrices_lengths"], [(1, n), (n, 1)] * pairs)
     trace = jax.make_jaxpr(jax.value_and_grad(raw.kernel))(0.7, **data)
     raw_counts.append(inspect(trace, n))
+    data = axis_sums.prepare_data(matrices=[np.ones((1, n)), np.ones((n, 1))] * pairs)
+    trace = jax.make_jaxpr(jax.value_and_grad(axis_sums.kernel))(0.7, **data)
+    sum_counts.append(inspect(trace, n))
 print("Raw matrix value and gradient equation counts", raw_counts)
 assert raw_counts[0] > 0 and max(raw_counts) <= 2 * min(raw_counts), raw_counts
+print("Axis sum value and gradient equation counts", sum_counts)
+assert sum_counts[0] > 0 and max(sum_counts) <= 2 * min(sum_counts), sum_counts
 
 for module, k in [(packed, 1), (columns, 2)]:
     counts = []
@@ -523,7 +598,7 @@ end
         end
         M = stack(rows; dims = 1)
         sum(abs2, M * transpose(M)) + sum(abs2, M' * M) + sum(abs2, transpose(M) * x) +
-            size(transpose(M), 1)
+            size(transpose(M), 1) + sum(abs2, vec(sum(M; dims = 2)))
     end
     total = sum(scores)
     return total
@@ -577,11 +652,11 @@ end
     end
 end
 
-# A reduction along one axis still reads matrices of one column count. The
+# A product along one axis still reads matrices of one column count. The
 # error names the argument and the operation.
-@kernel column_sums(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
+@kernel column_products(a::Float64, matrices::Vector{Matrix{Float64}}) = begin
     scores = plate(matrices) do M
-        sum(abs2, sum(a .* M; dims = 1))
+        sum(abs2, prod(a .* M; dims = 1))
     end
     total = sum(scores)
     return total
@@ -589,9 +664,9 @@ end
 @testset "jax_source: an operation that needs a common column count names it" begin
     common = [[1.0 2.0; 3.0 4.0], [5.0 6.0]]
     have = (:a, :matrices)
-    src = jax_source(column_sums; have, want = :total, data = (; matrices = common))
+    src = jax_source(column_products; have, want = :total, data = (; matrices = common))
     if rk_jax_available()
-        native = prepare(column_sums; have, want = :total)
+        native = prepare(column_products; have, want = :total)
         r = rk_jax_evaluate(src, :kernel, (0.5, common); grad = :joint, prepare = :arguments)
         @test r.value ≈ native(0.5, common)
         mixed = [common[1], [5.0 6.0 7.0]]

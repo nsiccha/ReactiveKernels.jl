@@ -39,11 +39,12 @@ For varying dimensions, pass column-major blocks and shape pairs to a plate.
 `M = reshape(block, (rows, cols))` checks the valid length. One `:` infers a
 dimension. Helpers and subsequent plates retain `size`, `length`, scalar
 indexing, `vec`, broadcasts, [products](jax-matrices.md#Broadcasts-and-products-of-a-reshaped-block)
-and whole reductions.
+and whole reductions. [Row and column sums](jax-matrices.md#Row-and-column-sums)
+keep the reduced axis at length one.
 `M[:, j]` and `view(M, :, j)` check `1 ≤ j ≤ cols` even for zero rows.
 For shapes `(2,2)` and `(1,3)`, `M[:, 2]` selects block entries 3–4 and 2,
 respectively. Padding contributes neither values nor derivatives.
-Direct matrix output and single-axis reductions remain unsupported.
+Direct packed matrix output remains unsupported.
 
 For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
 `sum(M[r, :] * b)` counts each selected row, including repeats. In

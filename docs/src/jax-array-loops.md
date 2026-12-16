@@ -38,8 +38,9 @@ storage of every cell is as wide as the longest vector, so the matrix
 keeps both of its sizes alongside its entries in column-major order, the
 [packed matrix](jax.md) representation. `size`, sums, entries, columns,
 broadcasts with a scalar or an equally shaped matrix, and (since 0.2.7)
-transposes and all products read only the cell's own entries. Other
-operations, such as `sum(M; dims = 2)`, `M[:, idx]`, a conditional between
+transposes and all products read only the cell's own entries. This includes
+[row and column sums](jax-matrices.md#Row-and-column-sums) since 0.2.45.
+Other operations, such as `M[:, idx]`, a conditional between
 two such matrices or returning the matrix from the cell, read the stored
 layout. As before 0.2.2, every cell's vectors must then fill the stored
 width. Otherwise the module raises `stack: the vectors are shorter than
