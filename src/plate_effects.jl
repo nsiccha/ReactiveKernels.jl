@@ -153,16 +153,21 @@ end
 # proven pure and nonthrowing, and the run is free of effects, so the guard
 # may compute it once more. Without that, nothing the guard could do keeps the
 # first cell's order without repeating an effect, and the call stays empty.
+# The work is read first: where it is proven, as it is wherever its methods
+# are those the plate was lowered with, the answer needs nothing of the run,
+# whose inference (a law's normalizer, say) is then not paid for.
 function _plate_hoist_guard_generator(world::UInt, source, self, invariants, prefix, args)
     @nospecialize
-    computed = _plate_condition_effects(Tuple{invariants,args...}, world; allow_type = true)
-    work = _plate_condition_effects(Tuple{prefix,args...}, world;
-                                    allow_type = true, refine_nothrow = true)
     proven(found) = found !== nothing && Core.Compiler.is_effect_free(found.effects) &&
         Core.Compiler.is_nothrow(found.effects) && Core.Compiler.is_terminates(found.effects)
-    needed = !proven(work) && !proven(computed) && computed !== nothing &&
+    names = (:invariants, :prefix, :args)
+    work = _plate_condition_effects(Tuple{prefix,args...}, world;
+                                    allow_type = true, refine_nothrow = true)
+    proven(work) && return _plate_effects_answer(world, source, names, (work,), false)
+    computed = _plate_condition_effects(Tuple{invariants,args...}, world; allow_type = true)
+    needed = !proven(computed) && computed !== nothing &&
         Core.Compiler.is_effect_free(computed.effects)
-    _plate_effects_answer(world, source, (:invariants, :prefix, :args), (computed, work), needed)
+    _plate_effects_answer(world, source, names, (computed, work), needed)
 end
 @_plate_effects_query _plate_hoist_guard_generator function _plate_hoist_needs_guard(invariants, prefix, args...) end
 
