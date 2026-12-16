@@ -36,6 +36,23 @@ are recorded in the git history only.
   written. An invariant of that kind ahead of a decided value now stays at
   the first cell too, behind the statement it follows.
 
+## 0.2.56
+
+- In a `jax_source` module, a packed matrix (a cell's reshaped block or an
+  entry of a list of data matrices) with one row or one column now
+  broadcasts against a larger array, and the result has that array's shape.
+  In `weights .* table[g, :]`, a 1×k `weights` that `prepare_data` computes
+  per cell is repeated for each gathered row, as in Julia. The same holds
+  for another packed matrix of other sizes, and for a vector or an adjoint
+  vector that is longer than the block's one column or row. Before, each
+  size of the other operand had to be one or the block's, and these
+  broadcasts raised `DimensionMismatch` at run time (since 0.2.5). A
+  data-only range beside gathered rows (0.1.701) therefore failed too. The
+  result's storage is as wide as its widest operand's. A broadcast in which
+  no operand has the result's shape, such as a one-row block against a
+  column of another length, still raises an error at run time: its result
+  has more entries than any operand stores.
+
 ## 0.2.55
 
 - A plate cell that takes the logarithm of a shared exponential,
