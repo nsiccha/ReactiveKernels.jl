@@ -85,6 +85,26 @@ end)
 build_pair(def, @__MODULE__)
 ```
 
+From ReactiveKernels 0.2.43, you can pass modules and types directly in
+`bindings` and keep calls through them type stable. Each build uses the
+module and type you supply. Ordinary values such as a numerical offset
+remain runtime inputs to the helper.
+
+```@example graphs
+import Statistics
+function build_average(scope, T, offset)
+    def = :(average(x) = T(scope.mean(x)) + offset)
+    f = compile_helper(def; mod = @__MODULE__, bindings = (; scope, T, offset))
+    spec = @kernel summarize(x::Vector{Float64}) = begin
+        result = f(x)
+        return result
+    end
+    prepare(spec; type_stability = :error, type_stability_level = :all)
+end
+average = build_average(Statistics, Float64, 0.5)
+average([1., 3., 5.])
+```
+
 An ordinary helper can also serve as a callback. Each call here gives the
 nested function its own local `f`. The inputs can have different lengths.
 

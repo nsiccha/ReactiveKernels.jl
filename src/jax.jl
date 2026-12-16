@@ -9809,7 +9809,8 @@ function _jax_unpack_captures(body, environment::Symbol, captures)
     end
     any(isnothing, reads) && return body, captures
     names = Tuple(first.(reads))
-    inner.args[2], NamedTuple{names}(Tuple(getfield(captures, c) for c in last.(reads)))
+    fields = NamedTuple{names}(Tuple(getfield(captures, c) for c in last.(reads)))
+    _helper_unpack_scope(inner.args[2], fields)
 end
 _jax_op_body(f) = _jax_error("an embedded operation `", typeof(f), "` without its source")
 

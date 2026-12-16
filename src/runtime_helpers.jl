@@ -31,21 +31,59 @@ function _helper_binding(ex, mod, bindings)
     nothing
 end
 
+# Module and DataType fields erase which module or type the caller supplied.
+# Keep that identity in the environment type, even for two modules with the
+# same path. Julia's let handles local shadowing, field names and quotes.
+_helper_value(::Val{v}) where {v} = v
+
+function _helper_scope(body, constants)
+    isempty(constants) && return body
+    reads = [Expr(:(=), n, Expr(:call, GlobalRef(@__MODULE__, :_helper_value), n))
+             for n in constants]
+    Expr(:let, Expr(:block, reads...), body)
+end
+
+# The source emitters resolve a module or type from the captured object.
+# Unpack just the leading bindings generated above, leaving the authored
+# body and any ordinary Val arguments untouched.
+function _helper_unpack_scope(body, captures)
+    Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block) || return body, captures
+    fields = Pair{Symbol,Any}[]
+    for binding in body.args[1].args
+        Meta.isexpr(binding, :(=), 2) || return body, captures
+        name, read = binding.args
+        name isa Symbol && Meta.isexpr(read, :call, 2) &&
+            read.args[1] === GlobalRef(@__MODULE__, :_helper_value) &&
+            read.args[2] === name && haskey(captures, name) || return body, captures
+        field = getfield(captures, name)
+        field isa Val || return body, captures
+        value = _helper_value(field)
+        value isa Union{Module,Type} || return body, captures
+        push!(fields, name => value)
+    end
+    isempty(fields) && return body, captures
+    body.args[2], merge(captures, (; fields...))
+end
+
 # Each default and the body have their own lexical scope. In particular a
 # default can read an outer binding hidden in the body by a later argument.
 function _helper_record(params, body, mod, bindings)
     mentioned = _kernel_mentioned_names!(Set{Symbol}(), body)
     names = Tuple(n for n in keys(bindings) if n in mentioned && !(n in params))
-    captures = NamedTuple{names}(Tuple(getfield(bindings, n) for n in names))
+    constants = Tuple(n for n in names if getfield(bindings, n) isa Union{Module,Type})
+    captures = NamedTuple{names}(map(names) do n
+        value = getfield(bindings, n)
+        n in constants ? Val(value) : value
+    end)
     arguments = Expr(:tuple, params...)
-    source = Expr(:->, arguments, body)
     if _kernel_source_native_scope(body)
-        _constructor_can_lift(source) || throw(ArgumentError(
+        _constructor_can_lift(Expr(:->, arguments, body)) || throw(ArgumentError(
             "compile_helper needs read-only nested functions with simple arguments; " *
             "this scope requires native Julia closure lowering"))
         locals = union!(Set{Symbol}(names), params)
-        source = Expr(:->, arguments, _constructor_lift(body, locals, mod))
+        body = _constructor_lift(body, locals, mod, constants)
     end
+    source = Expr(:->, arguments, _helper_scope(body, constants))
     _kernel_compiled_source(captures, source, mod)
 end
 
@@ -55,7 +93,10 @@ end
 Build a callable from one named Julia function definition supplied as a value.
 The caller can immediately invoke it or pass it as a callback. The name in
 `def` is never installed in `mod`. Free names read the supplied `bindings`
-and then globals of `mod`. Each build holds its own values.
+and then globals of `mod`. Each build holds its own values. You can bind
+modules and types directly, for example `(; scope = Statistics, T = Float64)`
+for a body `T(scope.mean(x))`. The compiler sees the specific module and
+type while numerical captures remain runtime values.
 
 For example, `compile_helper(:(shift(x; offset) = leaf(x) .+ offset);
 mod = @__MODULE__, bindings = (; leaf = identity))` returns a function that

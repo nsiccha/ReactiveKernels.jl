@@ -1,8 +1,9 @@
 module RuntimeHelperTests
-using ReactiveKernels, Test
+using ReactiveKernels, Statistics, Test
 
 module Provider
 transform(x) = x + 3
+mean(x) = first(x)
 end
 transform(x) = x + 100
 scale(a) = x -> a .* x
@@ -43,6 +44,51 @@ const CENTER = :(function center(x) let f = bound; sum(v -> f(v), x) end end)
         @test (@inferred g(xs)) == sum(k .* xs)
         @test map(g, [xs, xs[1:1]]) == [k, -2k]
     end
+end
+
+@testset "module and type bindings retain each build's identity" begin
+    xs = [1., 3., 5.]
+    def = :(select(x) = T(scope.mean(x)) + offset)
+    build(scope, T, offset) = compile_helper(def; mod = Provider, bindings = (; scope, T, offset))
+    a = build(Statistics, Float64, 1)
+    b = build(Provider, Float64, 1)
+    c = build(Statistics, Float32, 1)
+    d = build(Statistics, Float64, 2)
+    @test (@inferred a(xs)) === 4.0
+    @test (@inferred b(xs)) === 2.0
+    @test (@inferred c(xs)) === 4.0f0
+    @test (@inferred d(xs)) === 5.0
+    @test typeof(a) === typeof(d)
+    @test a(xs) === 4.0
+
+    # The default sees the supplied type. The argument and inner let take
+    # precedence in the body, even when the definition is read back as text.
+    source = :(pick(x, y = T(scope.mean(x)); T = Float32) =
+        let scope = first
+            (y, T(scope(x)), :T)
+        end)
+    pick = compile_helper(Meta.parse(string(source)); mod = Provider,
+                          bindings = (; T = Float64, scope = Statistics))
+    @test (@inferred pick(xs)) === (3., 1.f0, :T)
+    @test (@inferred pick(xs, 7; T = identity)) === (7, 1., :T)
+
+    left, right = Module(:Source), Module(:Source)
+    pair(l, r) = compile_helper(:(pair() = (l, r)); mod = Provider, bindings = (; l, r))
+    forward, backward = pair(left, right), pair(right, left)
+    @test forward() === (left, right)
+    @test backward() === (right, left)
+    @test forward() === (left, right)
+
+    # A callback keeps its bindings after the helper returns. Locals and
+    # arguments that shadow those names still hold ordinary runtime values.
+    bindings = (; scope = Statistics, T = Float32)
+    make = compile_helper(:(make() = x -> T(scope.mean(x))); mod = Provider, bindings)
+    callback = @inferred make()
+    @test (@inferred callback(xs)) === 3.f0
+    shadow = compile_helper(:(make(f) = let scope = f
+                                  T -> scope(T)
+                              end); mod = Provider, bindings)
+    @test (@inferred shadow(first)(xs)) === 1.
 end
 
 @testset "lexical values, defaults and unsupported definitions" begin
