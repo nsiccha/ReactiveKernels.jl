@@ -1531,13 +1531,17 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     nothing
 end
 
-function _update_callee(mod, callee, bindings)
-    root = callee
-    while Meta.isexpr(root, :., 2)
-        root = first(root.args)
+# The name a dotted path starts from: `D` of `D.scale.s`, `Base` of `Base.sin`.
+function _update_field_root(ex)
+    while Meta.isexpr(ex, :., 2)
+        ex = first(ex.args)
     end
-    haskey(bindings, root) ? nothing : _nonalloc_resolve_function(mod, callee)
+    ex
 end
+
+_update_callee(mod, callee, bindings) =
+    haskey(bindings, _update_field_root(callee)) ? nothing :
+        _nonalloc_resolve_function(mod, callee)
 
 # The functions an update may call: index arithmetic and scalar math, none of
 # which keeps or writes its arguments.
@@ -1575,11 +1579,41 @@ function _traced_update_locals(statements, bindings, target)
     all(scan, statements) ? names : nothing
 end
 
+# Whether an update may read an operand of type `T` with all the storage it
+# holds visible to the destination driver's alias check
+# (`_replicated_aliases`): a bits number holds none, a strided array of bits
+# numbers is checked whole, and an immutable bundle of such values (a named
+# tuple of sizes and index vectors, a tuple, a struct) is checked field by
+# field. The update reads a bundle's fields by name (`D.n`, `D.ro[g]`), which
+# for a struct is a plain field read only under the default `getproperty`.
+# `seen` holds the bundles being checked: an immutable struct may name itself
+# as a field type (left undefined by its constructor), which no finite check
+# could accept.
+_update_readable_type(T, seen = ()) = T isa Type &&
+    (T <: Number ? isbitstype(T) :
+     T <: StridedArray{<:Number} ? isbitstype(eltype(T)) : _update_bundle_type(T, seen))
+_update_bundle_type(T, seen) = T isa DataType && isconcretetype(T) && isstructtype(T) &&
+    !ismutabletype(T) && !(T in seen) &&
+    (T <: Union{Tuple,NamedTuple} || _update_plain_properties(T)) &&
+    all(F -> _update_readable_type(F, (seen..., T)), fieldtypes(T))
+_update_plain_properties(T) =
+    which(getproperty, Tuple{T,Symbol}) === which(getproperty, Tuple{Any,Symbol})
+
+# Whether a macro call's name is Base's `@inbounds`, as the helper's module
+# resolves it (`@inbounds`, `Base.@inbounds`).
+function _update_inbounds_macro(mod, name)
+    resolved = _nonalloc_resolve_function(mod, name)
+    resolved !== nothing && first(resolved) === Base.var"@inbounds"
+end
+
 # Translate only reads of the visible operands and writes to the private
 # copy or to the update's scalar locals (`assignable`, their translated
 # names). Preserve the loop's lexical binding, iteration order and bounds
-# checks. An integer power keeps the `literal_pow` Julia lowers `x^2` to.
-# A name that is none of these may read a `const` number (`pi`, `NaN`). A
+# checks: an `@inbounds` the helper writes stays where it is, in Base's own
+# expansion, so the update elides the checks the helper elides and no other.
+# An integer power keeps the `literal_pow` Julia lowers `x^2` to.
+# A name that is none of these may read a `const` number (`pi`, `NaN`), and a
+# field read (`D.n`) reads its object's field. A
 # call outside `_TRACED_UPDATE_CALLS` (a special function, a distribution's
 # CDF) is translated too and pushed to `calls`: the update keeps it only if
 # each of its arguments is a bits value (`_update_calls_typed`), which the
@@ -1633,6 +1667,21 @@ function _traced_update_expr(ex, mod, bindings, target,
         callee = f === (^) ? Expr(:call, GlobalRef(Core, :getglobal),
                                   ref.mod, QuoteNode(ref.name)) : ref
         return Expr(:call, callee, args...)
+    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode &&
+           ex.args[2].value isa Symbol
+        # A field read (`D.n`), as the helper reads it; a broadcast (`f.(x)`)
+        # has a tuple here and stays outside the grammar.
+        object = lower(ex.args[1])
+        object === nothing && return nothing
+        return Expr(:., object, ex.args[2])
+    elseif ex.head === :macrocall && length(ex.args) == 3 &&
+           _update_inbounds_macro(mod, ex.args[1])
+        body = lower(ex.args[3])
+        body === nothing && return nothing
+        value = gensym(:inbounds)
+        return Expr(:block, Expr(:inbounds, true),
+                    Expr(:local, Expr(:(=), value, body)),
+                    Expr(:inbounds, :pop), value)
     elseif ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && length(ex.args) == 2
         lhs = first(ex.args)
         if Meta.isexpr(lhs, :ref)
@@ -1682,6 +1731,17 @@ function _update_expr_type(ex, env)
         parts = Any[_update_expr_type(a, env) for a in ex.args]
         any(==(Union{}), parts) && return Union{}
         return Tuple{parts...}
+    elseif ex.head === :. && length(ex.args) == 2 && ex.args[2] isa QuoteNode
+        # A field read of a bundle (`_update_bundle_type`) or of a value.
+        T = _update_expr_type(ex.args[1], env)
+        T === Union{} && return Union{}
+        name = ex.args[2].value
+        return T isa DataType && isconcretetype(T) && name isa Symbol && hasfield(T, name) &&
+            (T <: NamedTuple || _update_plain_properties(T)) ? fieldtype(T, name) : Any
+    elseif ex.head === :block
+        # `@inbounds value`, in Base's expansion.
+        read = _inbounds_read(ex)
+        read === nothing || return _update_expr_type(read, env)
     end
     Any
 end
@@ -1736,6 +1796,9 @@ function _update_types_settled!(env, code)
                    R isa Type && R !== Any ? eltype(R) : Any, changed)
             visit(ex.args[2], changed)
         elseif ex.head === :(=) && ex.args[1] isa Symbol
+            # The value may itself hold code, such as the loop an `@inbounds`
+            # statement's expansion assigns to its value.
+            visit(ex.args[2], changed)
             widen!(ex.args[1], _update_expr_type(ex.args[2], env), changed)
         elseif ex.head === :(=) && Meta.isexpr(ex.args[1], :tuple)
             lhs, rhs = ex.args
@@ -1797,7 +1860,10 @@ function _update_initial_step(ctx, f, types, names, resolved, call_args, binding
     (init === zeros || init === ones) && !isempty(call_args) || return nothing
     dims = call_args
     element = first(dims)
-    if element isa GlobalRef || Meta.isexpr(element, :., 2) ||
+    # A leading element type is a global (`Float64`, `Base.Float64`); a field
+    # read of an argument (`zeros(D.n)`) is a dimension.
+    if element isa GlobalRef ||
+       Meta.isexpr(element, :., 2) && !haskey(bindings, _update_field_root(element)) ||
        element isa Symbol && !haskey(bindings, element)
         element = _update_callee(ctx.mod, element, bindings)
         element !== nothing && first(element) === Float64 || return nothing
@@ -1873,9 +1939,7 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     initial === nothing && return nothing
     op, T, operands, argtypes, sizes = initial
     # All storage the update can read is visible to the runtime alias check.
-    all(t -> (t <: Number && isbitstype(t)) ||
-             (t <: StridedArray{<:Number} && isbitstype(eltype(t))), values(ctx.argtypes)) ||
-        return nothing
+    all(_update_readable_type, values(ctx.argtypes)) || return nothing
     _nonalloc_destination(ctx.cache_apply, op, T, Tuple(argtypes)) || return nothing
     dest = gensym(:updated)
     bindings[result] = dest
