@@ -1,1 +1,0 @@
-import{at as e,it as t,n,yt as r}from"./chunks/framework.BIYJhFWM.js";var i=JSON.parse(`{"title":"C++ source","description":"","frontmatter":{},"headers":[],"relativePath":"cpp.md","filePath":"cpp.md","lastUpdated":0}`);function a(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",44)]])}var o=n({name:`cpp.md`},[[`render`,a]]);export{i as __pageData,o as default};
