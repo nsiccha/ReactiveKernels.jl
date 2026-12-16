@@ -2856,10 +2856,11 @@ end
 #   that shifts, a branch that keeps it) allocates instead;
 # - any other value lives within its iteration, and its step keeps one buffer.
 #
-# A loop that the rule does not cover stays whole, as it was: one with a loop,
-# a jump or a plate inside, one whose body changes a carried value's type
-# (its steps are then undone), and one with a step whose slot is not a plain
-# value slot.
+# A loop that the rule does not cover stays whole, as it was: one with a loop
+# of its own as a statement, a jump or a plate inside, one whose body changes a
+# carried value's type, one with a step inside a loop nested in a statement's
+# value (in both cases its steps are then undone), and one with a step whose
+# slot is not a plain value slot.
 function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
                          types::Dict{Symbol,Any}, stmt::Expr, value_names::Set{Symbol})
     entry = copy(types)
@@ -2900,6 +2901,9 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
         T isa Type && T <: entry[name] || return undo()
     end
     new_body = Expr(:block, statements...)
+    # A loop nested in a statement's value runs many times per iteration,
+    # which the analysis below does not model: it may hold no step.
+    _nonalloc_nested_loop_step(new_body, length(prog.ops)) && return undo()
     # One slot per call site: a step of a table entry that existed before the
     # loop (a recipe's own call) may share that entry with a site outside the
     # loop, such as the scan's peeled first step. The loop's site takes an
@@ -2961,15 +2965,100 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
 end
 
 # Whether the loop rule covers a body: straight-line statements and branches,
-# without a nested loop, a jump out of the iteration, a nested function or a
-# plate's marked block (whose cell loop keeps its own storage).
-function _nonalloc_loop_supported(ex)
+# without a loop as a statement of its own, a `while`, a jump, a nested
+# function or a plate's marked block (whose cell loop keeps its own storage).
+# A `for` inside a statement's value is covered, such as the loop that a
+# generator's `sum` in a scan's step lowers to
+# (`let acc = 0.0; for s in 1:n; acc = acc + w[s] * x[s]; end; acc end`):
+# the statement rule leaves it as it is, and the loop rule checks that no step
+# ended up inside it (`_nonalloc_nested_loop_step`). Each name such a loop
+# assigns must be bound inside the statement, by the loop itself, an enclosing
+# `let` or a `local` (`bound`), so that what it holds leaves the statement only
+# as the statement's value, which `_nonalloc_loop_origins!` follows; a loop
+# that assigns a local of the body, or stores into an array or object not bound
+# inside the statement, is not covered.
+# `statement` is whether `ex` sits where the statement rule walks: the body,
+# a branch's arms, and their blocks. `nested` is whether `ex` is inside such a
+# loop.
+function _nonalloc_loop_supported(ex, statement::Bool = true, nested::Bool = false,
+                                  bound::Set{Symbol} = Set{Symbol}())
     ex isa Expr || return true
-    ex.head in (:for, :while, :break, :continue, :return, :goto, :symbolicgoto,
+    ex.head in (:while, :break, :continue, :return, :goto, :symbolicgoto,
                 :symboliclabel, :try, :function, :->, :global, :const, :macrocall) &&
         return false
     _is_plate_block(ex) && return false
-    all(_nonalloc_loop_supported, ex.args)
+    if ex.head === :for
+        statement && return false
+        spec, body = ex.args
+        inner = copy(bound)
+        for s in (Meta.isexpr(spec, :block) ? spec.args : Any[spec])
+            Meta.isexpr(s, :(=), 2) || return false
+            _nonalloc_loop_supported(s.args[2], false, nested, bound) || return false
+            _lhs_names!(inner, s.args[1])
+        end
+        return _nonalloc_loop_supported(body, false, true, inner)
+    elseif ex.head === :let
+        inner = copy(bound)
+        bindings, body = ex.args
+        for b in (Meta.isexpr(bindings, :block) ? bindings.args : Any[bindings])
+            if Meta.isexpr(b, :(=), 2)
+                _nonalloc_loop_supported(b.args[2], false, nested, inner) || return false
+                _lhs_names!(inner, b.args[1])
+            elseif b isa Symbol
+                push!(inner, b)
+            else
+                b isa LineNumberNode || return false
+            end
+        end
+        return _nonalloc_loop_supported(body, false, nested, inner)
+    elseif nested && ex.head === :block
+        # A `local` declares its names for the rest of the block.
+        inner = copy(bound)
+        for a in ex.args
+            if Meta.isexpr(a, :local)
+                for d in a.args
+                    Meta.isexpr(d, :(=), 2) || (_lhs_names!(inner, d); continue)
+                    _nonalloc_loop_supported(d.args[2], false, true, inner) || return false
+                    _lhs_names!(inner, d.args[1])
+                end
+            else
+                _nonalloc_loop_supported(a, false, true, inner) || return false
+            end
+        end
+        return true
+    elseif nested && (ex.head === :local || endswith(String(ex.head), "="))
+        # An assignment, an updating one (`+=`, `.=`) or a store.
+        _nonalloc_writes_bound(ex.args[1], bound) || return false
+    end
+    inner = statement && ex.head in (:block, :if, :elseif)
+    all(a -> _nonalloc_loop_supported(a, inner, nested, bound), ex.args)
+end
+
+# Whether everything that an assignment's left side `lhs` writes is in `bound`:
+# each name it binds, and the array or object that each store goes into.
+function _nonalloc_writes_bound(lhs, bound::Set{Symbol})
+    while Meta.isexpr(lhs, :ref) || Meta.isexpr(lhs, :.)
+        lhs = lhs.args[1]
+    end
+    lhs isa Symbol && return lhs in bound
+    Meta.isexpr(lhs, :(::), 2) && return _nonalloc_writes_bound(lhs.args[1], bound)
+    (Meta.isexpr(lhs, :tuple) || Meta.isexpr(lhs, :parameters)) &&
+        return all(a -> _nonalloc_writes_bound(a, bound), lhs.args)
+    false
+end
+
+# Whether a step call sits inside a `for` nested in a statement's value in the
+# loop body `ex`: a loop that `_nonalloc_loop_supported` accepts there. A loop
+# the step rule made a statement of its own, such as a comprehension's
+# (`_decompose_comprehension`), is left to `_nonalloc_loop_origins!`.
+function _nonalloc_nested_loop_step(ex, ops_length::Int, statement::Bool = true,
+                                    nested::Bool = false)
+    ex isa Expr || return false
+    nested && _nonalloc_step_index(ex, ops_length) !== nothing && return true
+    inner_nested = nested || ex.head === :for && !statement
+    inner_statement = statement && ex.head in (:block, :if, :elseif, :for)
+    any(a -> _nonalloc_nested_loop_step(a, ops_length, inner_statement, inner_nested),
+        ex.args)
 end
 
 # A slot that holds one value of its step and nothing else, which a second
@@ -3108,8 +3197,9 @@ end
 # retained (`_decompose_comprehension`): its stores all go into the array of
 # numbers that the comprehension's step made. What such a loop calls keeps no
 # argument, and its locals are not read after the statement. A body authored
-# with a loop of its own does not take the loop rule
-# (`_nonalloc_loop_supported`).
+# with a loop of its own as a statement does not take the loop rule
+# (`_nonalloc_loop_supported`); a loop inside a statement's value, such as a
+# generator's `sum`, is part of that statement here.
 function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, ex)
     ex isa Expr || return true
     if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)
