@@ -176,7 +176,9 @@ function _constructor_graph_call(x)
         isequal(op, first(source.value.args))
 end
 
-function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=false,
+# :stage compiles closed leaves for replay. :runtime supplies lexical operands
+# and must also exclude native closures when the environment happens to be empty.
+function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                            @nospecialize(captures::NamedTuple = NamedTuple()), graph_call=false)
     x isa LineNumberNode && return x
     x === _CONSTRUCTOR_ARGUMENT && throw(_UnsupportedConstructor())
@@ -191,18 +193,18 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=
     end
     x isa Expr || return _constructor_input!(inputs, x)
     _kernel_is_group_call(x) &&
-        return _constructor_form(x.args[1].args[2], inputs, locals, mod, stage_sources, captures)
+        return _constructor_form(x.args[1].args[2], inputs, locals, mod, mode, captures)
     if Meta.isexpr(x, :call, 4) && x.args[1] === GlobalRef(@__MODULE__, :_kernel_source_function)
         f, source, quoted_scope = x.args[2], x.args[3], x.args[4]
         if Meta.isexpr(f, :->, 2) && source isa QuoteNode && isequal(f, source.value) &&
                 quoted_scope isa QuoteNode && quoted_scope.value === mod
             _kernel_mentions_any(f, locals) && throw(_UnsupportedConstructor())
-            if stage_sources
+            if mode === :stage
                 _kernel_source_native_scope(f.args[2]) && throw(_UnsupportedConstructor())
                 # Compile the closed leaf once. Each replay creates its own recipe.
                 return _constructor_input!(inputs, _kernel_compiled_source(NamedTuple(), f, mod))
             end
-            captured = if isempty(captures)
+            captured = if isempty(captures) && mode === :normal
                 NamedTuple()
             else
                 # A native closure needs actual lexical bindings, including
@@ -219,11 +221,11 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=
     end
     if x.head === :->
         _kernel_mentions_any(x, locals) && throw(_UnsupportedConstructor())
-        (stage_sources || !isempty(captures)) && throw(_UnsupportedConstructor())
+        (mode !== :normal || !isempty(captures)) && throw(_UnsupportedConstructor())
         return Expr(:call, GlobalRef(@__MODULE__, :_constructor_closure),
                     _constructor_input!(inputs, mod), _constructor_input!(inputs, x))
     elseif Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
-        return Expr(:., _constructor_form(x.args[1], inputs, locals, mod, stage_sources, captures), x.args[2])
+        return Expr(:., _constructor_form(x.args[1], inputs, locals, mod, mode, captures), x.args[2])
     elseif x.head === :call
         graph_call || _constructor_call(first(x.args)) || throw(_UnsupportedConstructor())
     elseif x.head === :(=)
@@ -236,8 +238,8 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, stage_sources=
     # lowering. Decide eligibility before executing any instructions.
     x.head in (:let, :block, :(=), :ref, :call, :curly, :vect, :tuple, :parameters,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
-    splice = !stage_sources && _constructor_graph_call(x)
-    Expr(x.head, Any[_constructor_form(a, inputs, locals, mod, stage_sources, captures,
+    splice = mode !== :stage && _constructor_graph_call(x)
+    Expr(x.head, Any[_constructor_form(a, inputs, locals, mod, mode, captures,
                                         splice && i == 5) for (i, a) in enumerate(x.args)]...)
 end
 
@@ -259,10 +261,11 @@ function _construction_steps(mod, form, cache)
     end
 end
 
-function _construction_form(mod, construction, @nospecialize(captures::NamedTuple))
+function _construction_form(mod, construction, @nospecialize(captures::NamedTuple); strict=false)
     locals = _kernel_construction_locals!(Set{Symbol}(), construction)
     operands = Any[]
-    form = _constructor_form(construction, operands, locals, mod, false, captures)
+    mode = strict ? :runtime : :normal
+    form = _constructor_form(construction, operands, locals, mod, mode, captures)
     if !isempty(captures)
         # Exact callees can also be bare construction values. Put their
         # bindings in this build's frame, not in the shared instruction.
@@ -277,16 +280,47 @@ end
 # expansion fits before executing any instruction: a throwing constructor
 # may already have read or changed caller state and must never be retried.
 function _kernel_construct(mod::Module, construction::Expr,
-                           @nospecialize(captures::NamedTuple = NamedTuple()); cache=nothing)
+                           @nospecialize(captures::NamedTuple = NamedTuple());
+                           cache=nothing, strict=false)
     local steps, local_count, operands
     try
-        form, operands = _construction_form(mod, construction, captures)
+        form, operands = _construction_form(mod, construction, captures; strict)
         steps, local_count = _construction_steps(mod, form, cache)
     catch err
         err isa _UnsupportedConstructor || rethrow()
+        strict && throw(ArgumentError(
+            "KernelSpec cannot build this definition without Julia evaluation. " *
+            "Pass computed types and helper functions as bindings and use read-only recipe closures."))
         return _kernel_eval_construction(mod, construction, captures)
     end
     _run_build_steps(steps, local_count, operands)
+end
+
+_runtime_macro_error() = throw(ArgumentError(
+    "KernelSpec cannot expand Julia macros in a runtime definition"))
+
+"""
+    KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = (;))
+
+Build a stateless, function-shaped [`@kernel`](@ref) definition supplied at
+run time. Free names read `bindings` first, then globals in `mod`. The name
+in the signature is never installed. A bound child kernel is available during
+graph expansion, including inside a lazy branch.
+
+Use trusted definitions, as for `@kernel`. Construction does not evaluate
+generated Julia code. Syntax requiring Julia's own lowering, such as a
+`try` block, and macros left after graph expansion raise `ArgumentError`.
+Pass an already defined helper as a binding for such a recipe.
+"""
+function KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = NamedTuple())
+    _with_kernel_names(definition, mod, bindings) do
+        parts = _kernel_definition_parts(definition)
+        (parts === nothing || _kernel_body_has_methods(last(parts))) &&
+            throw(ArgumentError("KernelSpec requires a stateless function definition"))
+        construction = _kernel_stateless_definition(definition, parts, mod)
+        _has_macrocall(construction) && _runtime_macro_error()
+        _kernel_construct(mod, construction, bindings; strict = true)
+    end
 end
 
 # The generator can stage a direct positional call by its port types alone.
@@ -1031,7 +1065,7 @@ function _stage_build(mod, definition, count)
     length(seen) == count || throw(_UnsupportedConstructor())
     locals = _kernel_construction_locals!(Set{Symbol}(), construction)
     operands = Any[]
-    form = _constructor_form(construction, operands, locals, mod, true)
+    form = _constructor_form(construction, operands, locals, mod, :stage)
     dynamic = findall(x -> x isa Union{_BuildRecipeOperand,_BuildRecipeSource}, operands)
     steps, local_count, program = _build_program(mod, form)
     memos = _build_memos(steps, program, operands, dynamic, mod)
@@ -1052,7 +1086,7 @@ function _current_build_operation(mod, rhs, @nospecialize(f))
     deps = Symbol[rhs.args[2:end]...]
     op = _kernel_operation(rhs, deps, Set(deps); mod)
     args = Any[]
-    form = _constructor_form(op, args, Set{Symbol}(), mod, true)
+    form = _constructor_form(op, args, Set{Symbol}(), mod, :stage)
     _build_callable(mod, form)(args)
 end
 

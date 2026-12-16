@@ -53,6 +53,9 @@ function _kernel_ignore_throw_source(ex, mod, names; statement = false)
     # Inspect the expanded assertion, not its message: a removed throw never
     # evaluates its exception constructor or message arguments.
     if ex.head === :macrocall && mod isa Module
+        # Building the throw-stripped twin precedes constructor validation.
+        # Expanding a provider macro here would already run its code.
+        _runtime_expansion() === nothing || _runtime_macro_error()
         return _kernel_ignore_throw_source(macroexpand(mod, ex), mod, names;
                                            statement)
     end
