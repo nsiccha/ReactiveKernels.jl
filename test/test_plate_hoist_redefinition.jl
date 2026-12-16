@@ -44,11 +44,32 @@ checked(x) = x + 1.0
 end
 rechecked_cell(yi, t) = checked(yi) * log(t)
 
+# Work that stays pure: the guard folds away when Julia compiles the plate,
+# so the plate runs as it would without it (todo 0d1nbk3 accepts no slowdown).
+@kernel standardized(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        z = (yi - mu) / sigma
+        -0.5 * z * z - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+standardized_cell(yi, mu, sigma) = (z = (yi - mu) / sigma; -0.5 * z * z - log(sigma))
+
 const REVISED = prepare(revised)
 const RECHECKED = prepare(rechecked)
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 const CASES = [(y, t) for t in (-0.5, 2.0)
                for y in (Float64[], [1.0], [1.0, 2.0], [-1.0, 2.0])]
+
+@testset "a guard over work proven pure compiles to nothing" begin
+    k = prepare(standardized; want = :total)
+    y = [0.5, 1.5, 2.5]
+    @test k(y, 0.3, 1.7) ≈ sum(standardized_cell(yi, 0.3, 1.7) for yi in y)
+    @test_throws DomainError k(y, 0.3, -1.7)
+    @test occursin("_plate_hoist_guard", string(code_expr(k)))
+    typed = string(only(code_typed(k, Tuple{Vector{Float64},Float64,Float64}; optimize = true)))
+    @test !occursin("_plate_hoist_guarded", typed)
+end
 
 @testset "before a method changes, the plate keeps its order" begin
     for (y, t) in CASES
