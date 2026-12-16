@@ -484,7 +484,10 @@ function _partial_split_parts(r::Recipe; factors::Bool = false)
     ports = collect(Symbol, first(shape))
     length(ports) == length(r.inputs) || return nothing
     split = _kernel_split_nodes(r.source, ports; factors)
-    split === nothing || _kernel_split_shape(ports, split) == shape || return nothing
+    # Compare by `===`, the identity `shape` has as a type parameter: `==`
+    # would compile a Tuple comparison of untyped elements with Symbols, which
+    # a package's own Symbol comparison invalidates on Julia 1.10.
+    split === nothing || _kernel_split_shape(ports, split) === shape || return nothing
     split === nothing ? nothing : (; native, split)
 end
 
@@ -944,7 +947,7 @@ function _partial_speculate_recipe(r::Recipe, reads::Vector{Bool}, refused;
         end
         chosen = Int[i for i in eachindex(split.nodes)
                      if dataonly[i] && (parent[i] == 0 || !dataonly[parent[i]]) &&
-                        !((r.id, leaf.path, i) in refused)]
+                        !(_untyped((r.id, leaf.path, i)) in refused)]
         isempty(chosen) && continue
         holds = Bool[i in chosen for i in eachindex(split.nodes)]
         for (i, node) in enumerate(split.nodes)          # post-order
@@ -1157,7 +1160,8 @@ function _partial_split_leaf(native, source, count, mod)
     length(ports) == count || return nothing
     split = _kernel_split_nodes(source, ports; mod)
     split === nothing && return nothing
-    _kernel_split_shape(ports, split) == shape || return nothing
+    # `===`, not `==`, as in `_partial_split_parts`.
+    _kernel_split_shape(ports, split) === shape || return nothing
     (; native, split)
 end
 
