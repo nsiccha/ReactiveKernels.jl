@@ -1388,9 +1388,23 @@ end
 # the factored residuals (summed_plate_factors.jl) runs.
 _ls_enabled() = _bound_statistics() && _simplify() && !_footprint_recording()
 
+# A batched argument as the vector a usable binding passes: a bound response
+# narrowed to its class, or the location the statistics compute, an
+# `_LSLocation` (`_ls_location_eltype`). Its rows are the element type a
+# native vector declares, or `Float64`. A type that gives the plate's cells no
+# type (an abstract vector, or none) is read as the native vector of those
+# rows: without a cell type no row statement is proven pure and nonthrowing,
+# so the plate lowering keeps the shared work after them in its loop
+# (`late_shared`, plate_invariants.jl) and emits no summed factors to read.
 function _ls_vector_value(v::Value)
     T = typeintersect(valtype(v), AbstractVector)
-    T === Union{} ? v : Value{T}(v.id, v.name, v.declaration)
+    T === Union{} && return v
+    if _plate_contract_argument_type(T, false) === Any
+        E = eltype(T)
+        rows = Vector{_plate_guard_primitive(E) ? E : Float64}
+        typeintersect(T, rows) === Union{} || (T = rows)
+    end
+    Value{T}(v.id, v.name, v.declaration)
 end
 
 # The positions `(a, b)` of a plate's arguments whose squared difference its
@@ -1414,6 +1428,16 @@ function _ls_squared_ports(p::Plan, r::Recipe, total::Recipe)
     # Narrowed vector metadata above is only a pattern-analysis hint and must
     # not serve as evidence that an authored call check always passes.
     proof = _plate_contract_value_types(p)
+    # A batched argument whose proved type gives its cells no type
+    # (`_plate_contract_argument_type`) proves no cell check, and as `Any` it
+    # still proves none. Unproved, it leaves the plate lowering to take its
+    # cells from the vector above only where it decides which shared work runs
+    # ahead of the rows (`all_types`, `_lower_authored_plate_loop_native!`).
+    for (k, v) in enumerate(r.inputs)
+        k in atomic && continue
+        id = canon_id(g, v.id)
+        _plate_contract_argument_type(get(proof, id, Any), false) === Any && (proof[id] = Any)
+    end
     ast = first(_lower_with_ops(alone; contract_have_types = proof))
     signature = ast.args[1]
     params = Any[a isa Expr && a.head === :(::) ? a.args[1] : a for a in signature.args[3:end]]
