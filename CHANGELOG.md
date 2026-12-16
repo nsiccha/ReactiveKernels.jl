@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.46
+
+- `KernelSpec(definition; mod, bindings = (; child))` builds a stateless
+  graph from an `Expr` supplied at runtime. Local children participate in
+  graph expansion and each build has its own captures. The caller can
+  prepare and differentiate the result immediately. Unsupported syntax
+  raises `ArgumentError` without evaluating the definition.
+
 ## 0.2.45
 
 - Summed Gaussian plates can use bound least-squares statistics for a

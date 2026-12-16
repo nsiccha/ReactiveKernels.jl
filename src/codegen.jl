@@ -10815,26 +10815,32 @@ else
     # still reads its value in `m`, so it answers `m`, as for no binding.
     function _binding_owner(m::Module, name::Symbol)
         try
-            return Base.invokelatest(Base.binding_module, m, name)::Module
+            return _binding_query(Base.binding_module, m, name)::Module
         catch e
-            e isa ErrorException && Base.invokelatest(isdefined, m, name) || rethrow()
+            e isa ErrorException && _binding_query(isdefined, m, name) || rethrow()
             return m
         end
     end
     _binding_holder(m::Module, ::Symbol) = m
 end
 
+# Generated definitions can refer to a module created after their caller
+# entered its world. A runtime KernelSpec instead resolves names and compiles
+# its instructions in one world, including these canonicalization probes.
+_binding_query(f, m::Module, name::Symbol) =
+    _runtime_expansion() === nothing ? Base.invokelatest(f, m, name) : f(m, name)
+
 # `Some(value)` of the binding `name` denotes in `m`, or `nothing` when it
 # denotes no defined one. Binds nothing in `m`.
 function _global_value(m::Module, name::Symbol)
     holder = _binding_holder(m, name)
-    (holder !== nothing && Base.invokelatest(isdefined, holder, name)) || return nothing
-    Some(Base.invokelatest(getglobal, holder, name))
+    (holder !== nothing && _binding_query(isdefined, holder, name)) || return nothing
+    Some(_binding_query(getglobal, holder, name))
 end
 
 function _global_isconst(m::Module, name::Symbol)
     holder = _binding_holder(m, name)
-    holder !== nothing && Base.invokelatest(isconst, holder, name)
+    holder !== nothing && _binding_query(isconst, holder, name)
 end
 
 Base.@nospecializeinfer function _canonical_global(ref::GlobalRef)

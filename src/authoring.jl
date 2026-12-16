@@ -24,13 +24,29 @@
 mutable struct _KernelExpansionNames
     const fingerprint::String
     count::Int
+    const mod::Union{Module,Nothing}
+    const bindings::NamedTuple
 end
 
 # Task-local, as generators build programs from concurrent tasks.
 const _KERNEL_EXPANSION_NAMES = :_rk_kernel_expansion_names
 
-_with_kernel_names(f, source) = task_local_storage(f, _KERNEL_EXPANSION_NAMES,
-    _KernelExpansionNames(_kernel_source_fingerprint(source), 0))
+_with_kernel_names(f, source, mod = nothing, bindings = NamedTuple()) =
+    task_local_storage(f, _KERNEL_EXPANSION_NAMES,
+        _KernelExpansionNames(_kernel_source_fingerprint(source), 0, mod, bindings))
+
+# Child lifting, branch arms and plate cells all look up names during expansion,
+# before the constructor can supply any operands. Keep the bindings in the same
+# task-local scope as the generated names. A nested expansion gets its own scope.
+function _runtime_expansion()
+    scope = get(task_local_storage(), _KERNEL_EXPANSION_NAMES, nothing)
+    scope isa _KernelExpansionNames && scope.mod !== nothing ? scope : nothing
+end
+
+function _kernel_expansion_bindings(mod::Module)
+    scope = _runtime_expansion()
+    scope !== nothing && scope.mod === mod ? scope.bindings : nothing
+end
 
 # A generator names a whole program in several steps and calls itself for its
 # parts (RKPPL lowers a submodel inside its caller's lowering). They share one
@@ -3493,8 +3509,7 @@ _kernel_literal_power(callee, args) =
 _kernel_source_op_callee(callee::Symbol) =
     callee in (:vcat, :hcat, :cat, :vect, :eachcol, :getindex, :get, :dot)
 function _kernel_source_op_callee(callee::GlobalRef)
-    isdefined(callee.mod, callee.name) || return false
-    _kernel_source_op_function(getglobal(callee.mod, callee.name))
+    _kernel_source_op_function(_kernel_global_binding(callee.mod, callee.name))
 end
 _kernel_source_op_function(fn) = false
 function _kernel_source_op_function(fn::Function)
@@ -3707,9 +3722,7 @@ _native_function_replacement(fn) =
     fn === Base.:* ? :_native_mul : nothing
 function _native_callee_replacement(callee, mod)
     if callee isa GlobalRef
-        isdefined(callee.mod, callee.name) || return nothing
-        return _native_function_replacement(
-            getglobal(callee.mod, callee.name))
+        return _native_function_replacement(_kernel_global_binding(callee.mod, callee.name))
     end
     # Only a resolved binding is rewritten: a module that does not bind the
     # name, or source lowered without a module, keeps the call as written.
@@ -3768,7 +3781,7 @@ end
 function _kernel_native_folds(ex, mod, shadowed::Set{Symbol})
     mod isa Module || return ex
     :sum in shadowed && return ex
-    (isdefined(mod, :sum) && getglobal(mod, :sum) !== Base.sum) && return ex
+    _kernel_name_value(mod, :sum, Base.sum) === Base.sum || return ex
     _kernel_native_folds_walk(ex)
 end
 
@@ -4684,23 +4697,18 @@ end
 # definitions. Computed callees, graph-port calls and mutable globals retain
 # their definition-specific provenance.
 function _kernel_constant_callable(mod, callee)
-    if callee isa GlobalRef
-        return isdefined(callee.mod, callee.name) && isconst(callee.mod, callee.name) &&
-               getglobal(callee.mod, callee.name) isa Function
-    end
+    callee isa GlobalRef && return _kernel_global_binding(
+        callee.mod, callee.name; constant = true) isa Function
     mod isa Module || return false
-    if callee isa Symbol
-        return isdefined(mod, callee) && isconst(mod, callee) &&
-               getglobal(mod, callee) isa Function
-    elseif callee isa Expr && callee.head === :. && length(callee.args) == 2 &&
-           callee.args[1] isa Symbol && callee.args[2] isa QuoteNode
-        outer, inner = callee.args[1], callee.args[2].value
-        isdefined(mod, outer) && isconst(mod, outer) || return false
-        owner = getglobal(mod, outer)
-        return owner isa Module && isdefined(owner, inner) && isconst(owner, inner) &&
-               getglobal(owner, inner) isa Function
-    end
-    false
+    root = Meta.isexpr(callee, :., 2) ? first(callee.args) : callee
+    root isa Symbol || return false
+    bindings = _kernel_expansion_bindings(mod)
+    bindings !== nothing && haskey(bindings, root) && return false
+    value = _kernel_global_binding(mod, root; constant = true)
+    callee isa Symbol && return value isa Function
+    name = last(callee.args)
+    value isa Module && name isa QuoteNode && name.value isa Symbol &&
+        _kernel_global_binding(value, name.value; constant = true) isa Function
 end
 
 function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
@@ -4718,13 +4726,15 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
         args = rhs.args[2:end]
         callee_is_port = callee isa Symbol && callee in known
         generated_spec = callee isa Symbol ? get(nested_specs, callee, nothing) : nothing
-        callee_is_spec = generated_spec !== nothing ||
-                         (mod isa Module &&
-                          _kernel_resolve_binding(mod, callee) isa KernelSpec)
-        if callee_is_spec && !callee_is_port
+        resolved = generated_spec === nothing && mod isa Module && !callee_is_port ?
+                   _kernel_resolve_binding(mod, callee) : generated_spec
+        if (generated_spec !== nothing || resolved isa KernelSpec) && !callee_is_port
             all(arg -> arg isa Symbol && arg in known, args) || throw(ArgumentError(
                 "nested KernelSpec call arguments must be declared graph ports; " *
                 "assign an expression to a port before passing it to the nested kernel"))
+            # Use the graph that expansion actually inspected. A second
+            # lookup could bind an import or run a graph constructor again.
+            _runtime_expansion() !== nothing && return resolved
             return generated_spec === nothing ? callee : generated_spec
         end
         if callee isa Symbol && !callee_is_port && !_is_broadcast_operator(callee) &&
@@ -4742,7 +4752,7 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
             call_capture_name = callee isa Symbol ? QuoteNode(callee) :
                 callee isa Expr ? QuoteNode(first(callee.args)) : nothing
             resolved_callable = QuoteNode(callee isa GlobalRef ?
-                getglobal(callee.mod, callee.name) : _kernel_resolve_binding(mod, callee))
+                _kernel_global_binding(callee.mod, callee.name) : _kernel_resolve_binding(mod, callee))
         end
         # a call THROUGH A PORT — `callable(args…)` where the callee itself is a port (RK 07:24): the
         # first dep is the callable source, the rest are ordered args. Tagged `:portcall` so a prepared
@@ -5387,8 +5397,8 @@ function _kernel_reduction_gather(term, variable::Symbol, mod::Module)
 end
 
 _kernel_is_base_get(callee, mod::Module) =
-    (callee === :get && isdefined(mod, :get) && getglobal(mod, :get) === Base.get) ||
-    callee == GlobalRef(Base, :get) || callee == :(Base.get)
+    (callee === :get || callee == :(Base.get) || callee == GlobalRef(Base, :get)) &&
+    _kernel_resolve_binding(mod, callee) === Base.get
 
 _kernel_mentions(ex, name::Symbol) = ex === name ||
     (ex isa Expr && !(ex.head in (:quote, :inert)) &&
@@ -5448,7 +5458,7 @@ _kernel_has_node_marker(x) =
 # Reads bindings and opted-in structural graph constructors, never ordinary
 # Julia calls — inside the compiler boundary.
 _kernel_resolve_binding(::Module, callee::GlobalRef) =
-    isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing
+    _kernel_global_binding(callee.mod, callee.name)
 
 # Compiler integrations can reconstruct an authored graph from a printable
 # constructor expression. This is an opt-in structural operation, not Julia
@@ -5458,9 +5468,24 @@ _kernel_resolve_binding(::Module, callee::GlobalRef) =
 Base.@nospecializeinfer _kernel_resolve_graph_constructor(
     @nospecialize(f), @nospecialize(arguments), mod::Module) = nothing
 
+# Before Julia 1.12 even probing a name supplied by `using` can pin the
+# import in the provider. Read the holder as source canonicalization does.
+function _kernel_global_binding(mod, name, default = nothing; constant = false)
+    holder = _runtime_expansion() === nothing ? mod : _binding_holder(mod, name)
+    holder === nothing && return default
+    isdefined(holder, name) && (!constant || isconst(holder, name)) ?
+        getglobal(holder, name) : default
+end
+
+function _kernel_name_value(mod, name, default = nothing)
+    bindings = _kernel_expansion_bindings(mod)
+    bindings !== nothing && haskey(bindings, name) && return getfield(bindings, name)
+    _kernel_global_binding(mod, name, default)
+end
+
 function _kernel_resolve_binding(mod::Module, callee)
     if callee isa Symbol
-        isdefined(mod, callee) ? getglobal(mod, callee) : nothing
+        _kernel_name_value(mod, callee)
     elseif callee isa KernelSpec
         # A kernel spliced into a body (`$child(x)`) is that kernel, so its
         # call lowers as a named child's does. As a runtime application it was
@@ -5469,15 +5494,18 @@ function _kernel_resolve_binding(mod::Module, callee)
         callee
     elseif Meta.isexpr(callee, :call) && !isempty(callee.args)
         f = _kernel_resolve_binding(mod, first(callee.args))
-        spec = Base.invokelatest(_kernel_resolve_graph_constructor,
-                                f, callee.args[2:end], mod)
+        spec = if _runtime_expansion() === nothing
+            Base.invokelatest(_kernel_resolve_graph_constructor, f, callee.args[2:end], mod)
+        else
+            _kernel_resolve_graph_constructor(f, callee.args[2:end], mod)
+        end
         spec isa KernelSpec ? spec : nothing
     elseif callee isa Expr && callee.head === :(.) && length(callee.args) == 2 &&
            callee.args[2] isa QuoteNode
         outerval = _kernel_resolve_binding(mod, callee.args[1])
         inner = callee.args[2].value
         if outerval isa Module
-            inner isa Symbol && isdefined(outerval, inner) ? getglobal(outerval, inner) : nothing
+            inner isa Symbol ? _kernel_global_binding(outerval, inner) : nothing
         elseif outerval isa Union{_KernelObjectSkeleton,KernelObjectSpec}
             inner in kernel_endpoint_names(outerval) ? getproperty(outerval, inner) : nothing
         else
@@ -6158,7 +6186,8 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
             $order_var = $symbol_ref[]
             $have_var = $symbol_ref[]
             $want_var = $symbol_ref[]
-            $port_values_var = Vector{Any}(undef, $(length(port_order)))
+            $port_values_var = $(GlobalRef(Base, :Vector)){$(GlobalRef(Core, :Any))}(
+                $(GlobalRef(Core, :undef)), $(length(port_order)))
             $(prelude...)
             $(body...)
             $spec_ref($graph_var, $ports_var, $order_var, $have_var, $want_var,
@@ -6445,12 +6474,17 @@ function _kernel_macro(ex, __module__)
     definition === nothing &&
         return esc(_kernel_expand(ex, Tuple{Symbol,Any}[], nothing, __module__;
                                   authored_order = true))
-    name, inputs, call_signature, positional_names, raw_signature, block = definition
+    name, inputs, call_signature, _, _, block = definition
     # Discriminator (V7): nested methods ⇒ object kernel; else a methodless body that
     # MUTATES a field of the FIRST positional subject, or a `!!` name, is a stateful
     # free method, which is rejected; else the stateless expansion.
     _kernel_body_has_methods(block) &&
         return _kernel_stateful_expand(name, inputs, call_signature, block, __module__)
+    esc(Expr(:(=), name, _kernel_stateless_definition(ex, definition, __module__)))
+end
+
+function _kernel_stateless_definition(ex, definition, mod)
+    name, inputs, call_signature, positional_names, _, block = definition
     if _kernel_is_bangbang_name(name) ||
        (!isempty(positional_names) &&
         _kernel_body_mutates_subject(block, positional_names[1]))
@@ -6462,9 +6496,13 @@ function _kernel_macro(ex, __module__)
     stateless_body = _kernel_expression_result_body(name, inputs, block, ex.head === :(=))
     original_statements = block isa Expr && block.head === :block ? block.args : Any[block]
     authored_declarations = _kernel_enclosing_declarations(original_statements, inputs)
-    esc(Expr(:(=), name,
-             _kernel_expand(stateless_body, inputs, call_signature, __module__;
-                            authored_declarations, authored_order = true)))
+    # Default argument providers are lambdas over the earlier arguments.
+    # A runtime definition represents them just like recipe sources.
+    if _kernel_expansion_bindings(mod) !== nothing
+        call_signature = _kernel_source_functions(call_signature, mod)
+    end
+    _kernel_expand(stateless_body, inputs, call_signature, mod;
+                   authored_declarations, authored_order = true)
 end
 
 """
@@ -6546,8 +6584,8 @@ end
 # the same references as one built at run time.
 const _KERNEL_SCOPE_ORIGIN = Symbol("#_ReactiveKernels_scope_origin")
 _kernel_scope_origin(mod::Module) =
-    Base.invokelatest(isdefined, mod, _KERNEL_SCOPE_ORIGIN) ?
-        Base.invokelatest(getglobal, mod, _KERNEL_SCOPE_ORIGIN)::Module : mod
+    _binding_query(isdefined, mod, _KERNEL_SCOPE_ORIGIN) ?
+        _binding_query(getglobal, mod, _KERNEL_SCOPE_ORIGIN)::Module : mod
 
 function _kernel_scope_aliases(mod::Module, names::Set{Symbol})
     aliases = Any[]

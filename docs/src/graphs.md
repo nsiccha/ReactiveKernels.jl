@@ -119,8 +119,34 @@ map(center_row, [[-2.0, 3.0], [-4.0]])
 ```
 
 Use trusted definitions. Read-only lambdas and generators can capture
-arguments and `let` bindings. For a graph with selectable results, use
-`@kernel` and call the helper from a recipe.
+arguments and `let` bindings. An `@kernel` recipe can call the helper.
+
+## Graphs supplied at runtime
+
+Use `KernelSpec` when the definition arrives as an `Expr` and you need a
+graph with selectable results. Pass the provider's module as `mod` and
+local values as a named tuple. Here the child becomes part of the graph.
+The builder can immediately query both the result `y` and the intermediate
+value `v`.
+
+```@example graphs
+@kernel twice(x) = 2x
+function evaluate(definition, mod, child, x)
+    spec = KernelSpec(definition; mod, bindings = (; child))
+    (; y = prepare(spec)(x), v = prepare(spec; want = :v)(x))
+end
+definition = :(score(x::Float64) = begin
+    v = child(x)
+    y = v + x
+    return y
+end)
+evaluate(definition, @__MODULE__, twice, 3.0)
+```
+
+Free names in `bindings` take precedence over globals in `mod`. Each build
+gets its own values and leaves `score` unbound. Supply trusted, stateless
+definitions. The constructor rejects Julia macros and `try` blocks that
+require Julia's own lowering.
 
 ## Boundary
 
