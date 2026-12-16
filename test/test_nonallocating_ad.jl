@@ -578,7 +578,24 @@ naad_squash(x) = 1 / (1 + exp(-x))
              end for v in x, k in d:-1:1]
         score = sum(abs2, q)
     end
-    for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1))
+    # The same tables as `collect` of a generator, as BRM's RKBRMI writes a
+    # model's comprehension, with its module-qualified calls (co-report
+    # `bfd4f2ed`).
+    collected = @kernel naad_comprehension_collected(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        u = cumprod(Base.collect(1 - h[Base.min(c + j - 1, n)] for c in 1:n, j in 1:d); dims = 2)
+        score = sum(abs2, u * w)
+    end
+    collected_typed = @kernel naad_comprehension_collected_typed(x::Vector{Float64},
+            w::Vector{Float64}, n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        q = Base.collect(Float64, (1 - h[Base.min(c + j - 1, n)] for c in 1:n, j in 1:d))
+        u = cumsum(q; dims = 1)
+        score = sum(abs2, u * w) + q[1, 1]
+    end
+    for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1),
+                          (collected, 1), (collected_typed, 1))
         n, d = 9, 4
         x, w = sin.(1:n), [0.3, 0.5, 0.2, 0.7]
         plain = prepare(spec; have = (:x, :w, :n, :d), want = :score)

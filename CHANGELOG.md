@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.53
+
+- In a `prepare_nonallocating` program and its gradients, `collect` of a
+  generator, `collect(1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d)`, and
+  `collect(T, generator)` fill one reused buffer, as the comprehensions
+  `[…]` and `T[…]` they are have done since 0.2.18, and `cumsum`/`cumprod` of
+  one accumulate in its loops. Before, such a statement allocated its table
+  and its shadow on every gradient and ran Base's `cumprod`, which native
+  Enzyme differentiates at run time. This includes the models
+  BayesianRegressionModels 0.3.39's RKBRMI emits, which write every
+  comprehension this way (snag `cumprod-of-a-com-a332cb08`). Values, element
+  types and errors are those of Julia's `collect`.
+
 ## 0.2.52
 
 - A lazy branch of a `jax_source` module whose arm also assigns a local now

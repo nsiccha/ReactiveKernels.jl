@@ -1269,6 +1269,10 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     if callee isa Symbol
         haskey(ctx.argmap, callee) && return nothing
     end
+    if f === Base.collect
+        d = _decompose_comprehension(ctx, Expr(:call, callee, rawargs...))
+        d === nothing || return d
+    end
     # Scalar sum with runtime `init` keeps the exact keyword call, while its
     # array operands can use the ordinary reusable steps. Dimensional
     # reductions use `_RowReduceStep` below. Other keyword shapes retain the
@@ -1926,8 +1930,12 @@ end
 # `nothing`, with no step left behind, for any other node: a filter, nested
 # `for`s, a destructured loop variable, entries that are not numbers or have no
 # one type, or a value outside the grammar.
+#
+# `collect(generator)` and `collect(T, generator)` are the same comprehensions
+# (`_comprehension_syntax`).
 function _decompose_comprehension(ctx::_FusedDecomposition, node; scan = nothing)
-    Meta.isexpr(node, (:comprehension, :typed_comprehension)) || return nothing
+    node = _comprehension_syntax(ctx, node)
+    node === nothing && return nothing
     marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
     d = _decompose_comprehension_loops(ctx, node, scan)
     d === nothing || return d
@@ -1935,6 +1943,25 @@ function _decompose_comprehension(ctx::_FusedDecomposition, node; scan = nothing
     resize!(ctx.ops, marks[2])
     resize!(ctx.caches, marks[3])
     nothing
+end
+
+# A comprehension as written, `[value for …]` or `T[value for …]`, or as Julia
+# lowers it, `collect(generator)` or `collect(T, generator)`: the same array,
+# element type and errors. Generated sources write the call: BRM's RKBRMI emits
+# each model-scope comprehension as `Base.collect(generator)`, because RKPPL
+# takes no comprehension as a value (snag `cumprod-of-a-com-a332cb08`, co-report
+# `bfd4f2ed`). `nothing` for any other node, and for a `collect` that a binding
+# of the program shadows.
+function _comprehension_syntax(ctx::_FusedDecomposition, node)
+    Meta.isexpr(node, (:comprehension, :typed_comprehension)) && return node
+    Meta.isexpr(node, :call) && length(node.args) in (2, 3) || return nothing
+    generator = last(node.args)
+    Meta.isexpr(generator, :generator) || return nothing
+    length(node.args) == 3 && Meta.isexpr(node.args[2], :parameters) && return nothing
+    callee = _update_callee(ctx.mod, first(node.args), ctx.argmap)
+    callee !== nothing && first(callee) === Base.collect || return nothing
+    length(node.args) == 2 ? Expr(:comprehension, generator) :
+        Expr(:typed_comprehension, node.args[2], generator)
 end
 
 function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, scan)
