@@ -882,6 +882,28 @@ end
     return total
 end
 
+# The argument types of each plate that `k` runs as a call of its own.
+function _plate_call_arguments(k, args...)
+    code = first(only(code_typed(k, Tuple{map(typeof, args)...}; optimize = true)))
+    type(a) = a isa Core.SSAValue ? code.ssavaluetypes[a.id] :
+        a isa Core.Argument ? code.slottypes[a.n] : typeof(a isa QuoteNode ? a.value : a)
+    calls = Any[Meta.isexpr(s, :(=)) ? s.args[2] : s for s in code.code]
+    [Any[Core.Compiler.widenconst(type(a)) for a in c.args[3:end]] for c in calls
+     if Meta.isexpr(c, :invoke) && occursin("_PlateCall", string(c))]
+end
+
+@testset "a plate's own call receives the parts of its location" begin
+    # Bound data beside live values in one struct: Enzyme refuses the gradient
+    # of a call that takes it on Julia 1.13.
+    idx = repeat([2, 4, 7], 100)
+    u, f, y = randn(RNG, 300), randn(RNG, 300), randn(RNG, 300)
+    k = prepare(ls_rkppl_tuple; bound = (; idx, u, f, y))
+    @test _collapsed(k)
+    calls = _plate_call_arguments(k, randn(RNG, 7), 1.3, 0.5, 0.2, 0.4, 0.7)
+    @test length(calls) > 1
+    @test !any(T -> T <: RK._LSLocation, Iterators.flatten(calls))
+end
+
 @testset "gathered coefficients with shared scalar projections" begin
     # Two intercept and slope columns in every observed group, in shuffled order.
     idx = shuffle(RNG, repeat([2, 4, 7], 100))
