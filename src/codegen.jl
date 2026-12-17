@@ -3035,6 +3035,11 @@ _native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = 
 # first cell instead would carry its value through the cell loop, and reverse
 # mode records a carried array at every cell.
 #
+# A plate or scan over shared values alone is shared work too. It has no
+# operation to call, so the run of `head` that holds it is one plan, lowered as
+# the cell is (`regions`, each with the recipes it stands for): a plate that only
+# a sum of the same run reads streams into it, as it does within a cell.
+#
 # `checks` are the cell's input checks that run ahead of its statements and
 # that the evidence does not prove. They come first in the cell, so the first
 # cell runs them ahead of its late work as well.
@@ -3055,7 +3060,7 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                     allow_result = false, require_concrete = false)
     split === nothing && return nothing
     moved = split.moved
-    late = _nested_late_invariants(inner, split)
+    late = _nested_late_invariants(inner, split; regions = true)
     isempty(moved) && isempty(late) && return nothing
     residual = Recipe[r for (i, r) in enumerate(inner.recipes) if !(i in moved) && !(i in late)]
     head = Tuple{Int,Bool}[(i, true) for i in late]
@@ -3081,7 +3086,37 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
         cid in produced && !any(f -> canon_id(ig, f.id) == cid, frontier) &&
             push!(frontier, v)
     end
-    (; moved, head, checks, frontier, residual)
+    (; moved, head, checks, frontier, residual,
+       regions = _nested_shared_regions(inner, head, frontier))
+end
+
+# The runs of shared work in `head` that hold a plate or scan, as plans of cell
+# plan `inner`: each computes the values that the residual cell (`frontier`) or
+# a later part of `head` reads.
+function _nested_shared_regions(inner::Plan, head, frontier)
+    g = inner.graph
+    id(v) = canon_id(g, v.id)
+    regions = NamedTuple{(:indices, :plan),Tuple{Vector{Int},Plan}}[]
+    position = 1
+    while position <= length(head)
+        stop = something(findnext(!last, head, position), length(head) + 1)
+        indices = Int[first(head[k]) for k in position:stop-1]
+        position = something(findnext(last, head, stop), length(head) + 1)
+        recipes = Recipe[inner.recipes[i] for i in indices]
+        any(r -> r.op isa _LoweredOnlyOp, recipes) || continue
+        produced = Set(id(only(r.outputs)) for r in recipes)
+        have = Value[]
+        for r in recipes, v in r.inputs
+            id(v) in produced || any(h -> id(h) == id(v), have) || push!(have, v)
+        end
+        read = Set(id(v) for v in frontier)
+        for k in stop:length(head), v in inner.recipes[first(head[k])].inputs
+            push!(read, id(v))
+        end
+        want = Value[only(r.outputs) for r in recipes if id(only(r.outputs)) in read]
+        isempty(want) || push!(regions, (; indices, plan = _partial_subplan(inner, have, want, recipes)))
+    end
+    regions
 end
 
 # The call that runs input check `check` on `args` in a lowered body.
@@ -5708,7 +5743,12 @@ Base.@nospecializeinfer function _composed_cell_plan(inner::Plan, @nospecialize(
     for v in hoisted.frontier
         have_types[canon_id(g, v.id)] = get(types, canon_id(g, v.id), Any)
     end
-    (hoisted, _fuse_authored_plate_chains(scalar; have_types))
+    regions = map(hoisted.regions) do region
+        known = Dict{ValueId,Any}(canon_id(g, v.id) => get(types, canon_id(g, v.id), Any)
+                                  for v in region.plan.have)
+        (; region.indices, plan = _fuse_authored_plate_chains(region.plan; have_types = known))
+    end
+    ((; hoisted..., regions), _fuse_authored_plate_chains(scalar; have_types))
 end
 
 # Per input of cell plan `inner`, whether each check reading it accepts the
@@ -5826,8 +5866,19 @@ Base.@nospecializeinfer function _plate_nested_native!(
     offset = length(runtime_ops)
     append!(runtime_ops, _table_ops(constants, callables, recipes))
     append!(runtime_recipes, recipes)
+    # The cell's shared plates and scans, each run of them one program above the
+    # cells: what it computes is every cell's, so it keeps its own storage.
+    regions = Any[]
+    for region in (hoisted === nothing ? () : hoisted.regions)
+        program, tables... = _lower_with_ops(region.plan;
+            cell_have_types = _nested_cell_have_types(inner, region.plan, atomic, callvalues))
+        push!(regions, (; region.indices, ast = program, offset = length(runtime_ops),
+                        inputs = region.plan.have, outputs = region.plan.want))
+        append!(runtime_ops, _table_ops(tables...))
+        append!(runtime_recipes, last(tables))
+    end
     T = types[canon_id(inner.graph, only(inner.want).id)]
-    (; ast, offset, type = T, inputs = scalar.have, slots, slot_arguments,
+    (; ast, offset, type = T, inputs = scalar.have, slots, slot_arguments, regions,
        shares = Int[first(pair) for pair in shares],
        tables = cell_tables === nothing ? Symbol[] : cell_tables,
        invariants = hoisted === nothing ? Int[] : hoisted.moved,
@@ -6501,7 +6552,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     borrowed_inputs = Dict{Int,Vector{Bool}}()
     if cell_slots !== nothing
         emitted = Set(i for (_, indices) in groups for i in indices)
-        nested === nothing || union!(emitted, (i for (i, late) in nested.head if late))
+        nested === nothing || union!(emitted, (i for (i, late) in nested.head
+            if late && !any(region -> i in region.indices, nested.regions)))
         excluded = Set(canon_id(inner.graph, v.id) for v in inner.have)
         # What a shared call keeps stays in its table for the whole plate, so
         # it keeps its own allocation (`_shared_keyed_values`). What it
@@ -6723,6 +6775,21 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             head_locals[canon_id(inner.graph, only(recipe.outputs).id)],
             Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
     end
+    # A run of shared work that holds a plate or scan: its own program, whose
+    # results the cells read as they read the other shared values.
+    lower_region!(block, region) = begin
+        args = Any[_authored_plate_scalar_ref(
+            inner, head_locals, callargs, callvalues, prepared_arguments, atomic,
+            input, first_cell, false) for input in region.inputs]
+        result = gensym(:plate_shared_region)
+        append!(block.args, _embedded_statements(region.ast, args, result, region.offset))
+        for (k, output) in enumerate(region.outputs)
+            id = canon_id(inner.graph, output.id)
+            bound !== nothing && haskey(bound, id) && continue
+            push!(block.args, Expr(:(=), head_locals[id],
+                length(region.outputs) == 1 ? result : Expr(:ref, result, k)))
+        end
+    end
     # The loop computes the first cell's statements again, so they run here
     # only while they are free of effects. The split proved that for the
     # methods defined when it lowered the plate; `_plate_first_cell_ahead`
@@ -6736,6 +6803,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         stop = something(findnext(last, head, position), length(head) + 1)
         own = Int[first(head[k]) for k in position:stop-1]
         position = something(findnext(!last, head, stop), length(head) + 1)
+        region = nested === nothing || stop > length(head) ? nothing :
+            findfirst(q -> first(head[stop]) in q.indices, nested.regions)
         run = Int[first(head[k]) for k in stop:position-1
                   if bound === nothing || !haskey(bound,
                       canon_id(inner.graph, only(inner.recipes[first(head[k])].outputs).id))]
@@ -6743,7 +6812,11 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             append!(ahead, own)
             statements = Expr(:block)
             foreach(i -> lower_head!(statements, i, false), own)
-            guard = isempty(run) ? nothing : _plate_hoist_guard_call(inner, run, ahead, locals,
+            # A guard evaluates operations: of a run that holds a plate or scan,
+            # those ahead of it.
+            called = Int[i for i in Iterators.takewhile(
+                i -> !(inner.recipes[i].op isa _LoweredOnlyOp), run)]
+            guard = isempty(run) ? nothing : _plate_hoist_guard_call(inner, called, ahead, locals,
                 op_offset, callargs, callvalues, prepared_arguments, atomic, output_axes;
                 deferred, raw_arguments)
             if guard === nothing
@@ -6759,7 +6832,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 push!(invariants.args, Expr(:if, repeatable, statements))
             end
         end
-        foreach(i -> lower_head!(invariants, i, true), run)
+        region === nothing ? foreach(i -> lower_head!(invariants, i, true), run) :
+            lower_region!(invariants, nested.regions[region])
     end
 
     if pointwise_lhs !== nothing && !into

@@ -17,8 +17,9 @@ struct _PlateInvariantSplit
     outputs::Vector{Value}
     moved::Vector{Int}
     late_shared::Set{Int}
-    # Every recipe of the cell ahead of the last `late_shared` one is free of
-    # observable effects and terminating, though it may throw
+    # Every recipe of the cell ahead of the last `late_shared` one, but for
+    # plates and scans over shared values alone (`_plate_shared_region`), is free
+    # of observable effects and terminating, though it may throw
     # (`_plate_recipe_pure`). The first cell's recipes up to the late ones can
     # then run once ahead of the cell loop, the late ones after them, and the
     # loop afterwards: the first cell raises what it raises as written, and
@@ -90,6 +91,14 @@ function _plate_recipe_pure_nothrow(r::Recipe, input_types; nothrow::Bool = true
     end
     true
 end
+# A plate or scan whose cells declare no effect: over shared values alone it is
+# shared work, as the statements of those cells would be.
+_plate_shared_region(r::Recipe) = r.op isa _LoweredOnlyOp && !r.effectful &&
+    !isempty(r.inputs) && length(r.outputs) == 1 && !_plate_region_effectful(r.op)
+_plate_region_effectful(op::Union{_AuthoredPlateOp,_AuthoredScanOp}) =
+    any(q -> q.effectful || _plate_region_effectful(q.op), op.kernel.plan.recipes)
+_plate_region_effectful(op::_AuthoredPlateCellOp) = _plate_region_effectful(op.plate)
+_plate_region_effectful(op) = false
 _plate_recipe_pure(r::Recipe, input_types) = _plate_recipe_pure_nothrow(r, input_types; nothrow = false)
 
 # Split a plate cell's `Plan` into hoisted `shared` recipes and a residual `row`
@@ -146,6 +155,7 @@ function _split_plate_invariants(p::Plan, shared_types;
     # An earlier per-row recipe may have an observable effect, not only throw.
     prefix_impure = false
     late_prologue = true
+    regions = false
     moved = Int[]
     late_shared = Set{Int}()
     # The cell's own types for `r`'s inputs, or `nothing`.
@@ -207,8 +217,10 @@ function _split_plate_invariants(p::Plan, shared_types;
             foreach(v -> push!(shared_only_ids, cid(v)), r.outputs)
             row_pure_nothrow = length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&
                 _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing)
+            region = _plate_shared_region(r)
+            regions |= region
             row_pure_nothrow || (prefix_has_effect = true;
-                                 prefix_impure = true)
+                                 region || (prefix_impure = true))
             if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
                 T = _plate_recipe_output_type(r, in_types)
                 T isa Type && isconcretetype(T) && (value_types[cid(only(r.outputs))] = T)
@@ -230,7 +242,7 @@ function _split_plate_invariants(p::Plan, shared_types;
             return false
         end
     end
-    isempty(moved) && isempty(late_shared) && return nothing
+    isempty(moved) && isempty(late_shared) && !regions && return nothing
     outputs = Value[only(r.outputs) for r in prefix]
     # Preserve `p.producer` on both plans so stable rewrites in `row` (such as
     # `log(exp(t))`) can inspect a shared producer's operands directly. Keep
@@ -244,16 +256,20 @@ end
 
 # The `late_shared` recipes of `split` that can leave a cell that holds a plate
 # (`_nested_plate_invariants`), in plan order: each reads shared inputs, moved
-# work or another of these alone. A plate or scan over shared values stays in
-# the cell, with what reads it.
+# work or another of these alone. With `regions`, a plate or scan over shared
+# values (`_plate_shared_region`) leaves the cell as well, unless it computes the
+# cell's result; otherwise it stays in the cell, with what reads it.
 function _nested_late_invariants(inner::Plan, split::_PlateInvariantSplit;
-                                 movable = Returns(true))
+                                 movable = Returns(true), regions::Bool = false)
     g = inner.graph
     available = Set(canon_id(g, v.id) for v in Iterators.flatten((split.shared.have, split.outputs)))
+    wanted = Set(canon_id(g, v.id) for v in inner.want)
     late = Int[]
-    for i in sort!(collect(split.late_shared))
-        r = inner.recipes[i]
-        !(r.op isa _LoweredOnlyOp) && length(r.outputs) == 1 && movable(r) &&
+    for (i, r) in enumerate(inner.recipes)
+        region = regions && _plate_shared_region(r) &&
+            !(canon_id(g, only(r.outputs).id) in wanted)
+        region || i in split.late_shared && !(r.op isa _LoweredOnlyOp) || continue
+        length(r.outputs) == 1 && movable(r) &&
             all(v -> canon_id(g, v.id) in available, r.inputs) || continue
         push!(late, i)
         push!(available, canon_id(g, only(r.outputs).id))
