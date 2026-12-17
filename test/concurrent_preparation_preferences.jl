@@ -49,4 +49,11 @@ mktempdir() do dir
     finally
         popfirst!(LOAD_PATH)
     end
+    # The process keeps what it read: later preparations take the cached values
+    # without going back to the project files, and a scope still overrides them.
+    @test RK._plate_reverse_enabled()
+    @test !with_plate_reverse(RK._plate_reverse_enabled, false)
+    # A process that loads the package reads its own project.
+    RK._clear_preference!(RK._PLATE_REVERSE_PREFERENCE)
+    @test !RK._plate_reverse_enabled()
 end

@@ -3774,15 +3774,21 @@ _pr_batched_positions(rule::_PRGroupBroadcastRule) = _pr_batched_positions(rule.
 # Whether the AD path replaces eligible plate programs with generated rules:
 # opt-in while the reverse is validated across the corpus. The `plate_reverse`
 # preference (`"off"`, the default, or `"on"`) sets it for a project;
-# `with_plate_reverse` sets it for the preparations one call makes.
+# `with_plate_reverse` sets it for the preparations one call makes. A
+# preparation asks several times, so the preference is read once per process,
+# as the other preparation preferences are (`_PreferenceCache`); `__init__`
+# forgets a value read while an image was generated.
 const _PLATE_REVERSE_SCOPE = :ReactiveKernels_plate_reverse
+const _PLATE_REVERSE_PREFERENCE = _PreferenceCache{Bool}(nothing)
 function _plate_reverse_enabled()
     scoped = get(task_local_storage(), _PLATE_REVERSE_SCOPE, nothing)
     scoped === nothing || return scoped::Bool
-    value = Preferences.load_preference(_PREFERENCE_UUID, "plate_reverse", "off")
-    value in ("off", "on") || throw(ArgumentError(
-        "the ReactiveKernels preference `plate_reverse` must be \"off\" or \"on\"; got $(repr(value))"))
-    value == "on"
+    _cached_preference(_PLATE_REVERSE_PREFERENCE) do
+        value = Preferences.load_preference(_PREFERENCE_UUID, "plate_reverse", "off")
+        value in ("off", "on") || throw(ArgumentError(
+            "the ReactiveKernels preference `plate_reverse` must be \"off\" or \"on\"; got $(repr(value))"))
+        value == "on"
+    end
 end
 
 """
