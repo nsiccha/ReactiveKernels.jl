@@ -434,6 +434,86 @@ function _composed_density_analytic(y, mu, nu, scale)
     (; val, dmu, dnu, ds)
 end
 
+# A law's location computed in the cell from many values, as in a regression
+# with several predictors. The proof that it cannot throw must not depend on
+# how many values it reads: each has two possible types, so the combinations
+# double with every one.
+wide_log_scale(x::Float64) = x < 0 ? error("scale second") : log(x)
+@kernel wide_law(location::Float64, scale::Float64) = begin
+    log_scale::Float64 = wide_log_scale(scale)
+    logpdf(y::Float64)::Float64 = -log_scale - 0.5 * ((y - location) / scale)^2
+end
+@kernel wide_rows(b::Vector{Float64}, y::Vector{Float64}, x1::Vector{Float64},
+                  x2::Vector{Float64}, x3::Vector{Int}, scale::Float64) = begin
+    b0::Float64 = b[1]
+    b1::Float64 = b[2]
+    b2::Float64 = b[3]
+    b3::Float64 = b[4]
+    cells = plate(y, x1, x2, x3, b0, b1, b2, b3, scale) do y, x1, x2, x3, b0, b1, b2, b3, scale
+        wide_law(b0 + b1 * x1 - b2 * x2 / 2 + b3 * x1 * x2 * x3, scale).logpdf(y)
+    end
+    total = sum(cells)
+    return total
+end
+@kernel wide_throwing_rows(b::Vector{Float64}, y::Vector{Float64}, x1::Vector{Float64},
+                           x2::Vector{Float64}, scale::Float64) = begin
+    b0::Float64 = b[1]
+    b1::Float64 = b[2]
+    b2::Float64 = b[3]
+    cells = plate(y, x1, x2, b0, b1, b2, scale) do y, x1, x2, b0, b1, b2, scale
+        wide_law(b0 + b1 * x1 + b2 * throwing_argument(x2), scale).logpdf(y)
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "a location over many values is proven from its source" begin
+    inner = cell(wide_rows)
+    @test RK._plate_guards_ordered(inner)
+    k = prepare(wide_rows)
+    @test !occursin("_AuthoredCallCheck", string(code_expr(k)))
+    @test occursin("_plate_simd_cells", string(code_expr(k)))
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    b, scale = [0.3, -0.7, 1.1, 0.2], 1.4
+    design(n) = ([0.2 * i for i in 1:n], [cos(i) for i in 1:n], [i % 3 for i in 1:n])
+    x = design(2)
+    ad = prepare_ad(k, backend, b, [0.1, 0.2], x..., scale; active = :b)
+    for n in (0, 1, 18)
+        x1, x2, x3 = design(n)
+        y = [sin(3i) for i in 1:n]
+        columns = hcat(ones(n), x1, -x2 ./ 2, x1 .* x2 .* x3)
+        z = (y .- columns * b) ./ scale
+        value, gradient = ad_value_and_gradient(ad, b, y, x1, x2, x3, scale)
+        @test value ≈ -n * log(scale) - sum(abs2, z; init = 0.0) / 2 rtol = 1e-13
+        @test gradient ≈ columns' * z ./ scale rtol = 1e-12
+        @test prepare(wide_rows; bound = (; y, x1, x2, x3))(b, scale) ≈ value rtol = 1e-13
+    end
+    @test error_text(() -> k(b, [0.1], [0.2], [0.3], [1], -1.0)) == "scale second"
+
+    # An operand that can throw keeps the authored order: the argument first.
+    @test !RK._plate_guards_ordered(cell(wide_throwing_rows))
+    throwing = prepare(wide_throwing_rows)
+    rows(x2, scale) = throwing([0.1, 0.2, 0.3], [0.5], [1.0], [x2], scale)
+    @test rows(2.0, 1.0) ≈ -0.5 * (0.5 - 0.9)^2
+    @test error_text(() -> rows(-1.0, -1.0)) == "argument first"
+    @test error_text(() -> rows(1.0, -1.0)) == "scale second"
+
+    # What each call of the source can return, and the calls it refuses.
+    either, float, int = [Float64, Int], [Float64], [Int]
+    types = Dict{Symbol,Vector{DataType}}(:a => either, :b => either, :c => float, :i => int)
+    proven(ex) = RK._plate_movable_expr_types(RK._ls_resolved_source(ex, @__MODULE__, Set(keys(types))), types)
+    @test Set(proven(Expr(:call, :+, (:(a * b) for _ in 1:60)...))) == Set(either)
+    @test proven(:(a + c)) == float
+    @test proven(:(i * i + 2)) == int
+    @test proven(:(i / 2)) == float
+    @test proven(:(a + missing_name)) === nothing
+    @test proven(:(log(c) + a)) === nothing
+    @test proven(:(div(i, i))) === nothing
+    @test proven(:(c(a))) === nothing
+    @test proven(:(a < b ? a : b)) === nothing
+    @test proven(:(a + throwing_argument(c))) === nothing
+end
+
 @testset "composed nothrow check arguments hoist shared body work while preserving order" begin
     direct_inner = cell(_composed_direct_rows)
     @test RK._plate_guards_ordered(direct_inner)

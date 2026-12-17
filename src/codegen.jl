@@ -4862,11 +4862,75 @@ catch
     Any
 end
 
+# The types `f` can return over operands of the types in `operands`, or
+# `nothing` unless Julia proves every combination of them `nothrow` with a
+# concrete result. The combinations double with every operand of two types, so
+# more than `_PLATE_MOVABLE_COMBINATIONS` of them are not asked about.
+const _PLATE_MOVABLE_COMBINATIONS = 16
+_plate_movable_combinations(operands) = prod(length, operands; init = 1)
+function _plate_movable_call_types(@nospecialize(f), operands::Vector{Vector{DataType}})
+    _plate_movable_combinations(operands) <= _PLATE_MOVABLE_COMBINATIONS || return nothing
+    found = DataType[]
+    for Ts in Iterators.product(operands...)
+        _plate_nothrow(f, Ts) || return nothing
+        T = _plate_movable_return_type(f, Ts)
+        T isa DataType && isconcretetype(T) || return nothing
+        T in found || push!(found, T)
+    end
+    found
+end
+
+# The same for a recipe. One with more inputs than its operation can be asked
+# about whole, as a regression's location with two predictors
+# (`b0 + b1 * x1 + b2 * x2` reads five values), is proven from its source, one
+# call at a time: that grows with the expression, not with the combinations.
+function _plate_movable_recipe_types(r::Recipe, inputs::Vector{Vector{DataType}})
+    _plate_movable_combinations(inputs) <= _PLATE_MOVABLE_COMBINATIONS &&
+        return _plate_movable_call_types(r.op, inputs)
+    source = _ls_recipe_source(r)
+    source === nothing && return nothing
+    names, ex = source
+    length(names) == length(inputs) || return nothing
+    _plate_movable_expr_types(ex, Dict{Symbol,Vector{DataType}}(zip(names, inputs)))
+end
+
+# The callee must be a function of a constant global binding, never a
+# parameter. Base defines a sum or product of three or more operands as the
+# left fold of its two-operand calls, so it is asked about those.
+function _plate_movable_expr_types(@nospecialize(ex), types::Dict{Symbol,Vector{DataType}})
+    ex isa Symbol && return get(types, ex, nothing)
+    ex isa Union{Float64,Int64} && return DataType[typeof(ex)]
+    ex isa Expr || return nothing
+    if ex.head === :block
+        statements = Any[a for a in ex.args if !(a isa LineNumberNode)]
+        return length(statements) == 1 ?
+            _plate_movable_expr_types(only(statements), types) : nothing
+    end
+    ex.head === :call && ex.args[1] isa Union{GlobalRef,Function} || return nothing
+    f = _rw_resolve(ex.args[1], @__MODULE__)
+    f isa Function || return nothing
+    operands = Vector{DataType}[]
+    for a in Iterators.drop(ex.args, 1)
+        found = _plate_movable_expr_types(a, types)
+        found === nothing && return nothing
+        push!(operands, found)
+    end
+    (f === Base.:+ || f === Base.:*) && length(operands) > 2 ||
+        return _plate_movable_call_types(f, operands)
+    result = first(operands)
+    for operand in Iterators.drop(operands, 1)
+        result = _plate_movable_call_types(f, Vector{DataType}[result, operand])
+        result === nothing && return nothing
+    end
+    result
+end
+
 # Check arguments computed in the cell that cannot throw: a chain of scalar
 # recipes reading cell arguments (and bound constants), where Julia's effect
 # analysis proves every step (and any typed `:local` conversion) `nothrow` for
 # each combination of concrete input types reachable from
-# `_PLATE_MOVABLE_INPUT_TYPES` (for example RKPPL's `1.0 * v` port adapter and
+# `_PLATE_MOVABLE_INPUT_TYPES`, whole or call by call
+# (`_plate_movable_recipe_types`; for example RKPPL's `1.0 * v` port adapter and
 # standardized residuals `(x - location) / scale`; `log(s)` is not). Moving
 # such a computation cannot change which exception a cell raises first, so
 # `_plate_guards_ordered` lets it move, and the runtime guard requires its
@@ -4898,21 +4962,9 @@ function _plate_movable_args(inner::Plan)
         _embedded_kernel(r.op) === nothing || continue
         all(v -> haskey(value_types, canon_id(g, v.id)), r.inputs) || continue
         input_sets = Vector{DataType}[value_types[canon_id(g, v.id)] for v in r.inputs]
-        prod(length, input_sets; init = 1) <= 16 || continue
-        types = Iterators.product(input_sets...)
-        all(Ts -> _plate_nothrow(r.op, Ts), types) || continue
+        raw_types = _plate_movable_recipe_types(r, input_sets)
+        (raw_types === nothing || isempty(raw_types)) && continue
         out = only(r.outputs)
-        raw_types = DataType[]
-        ok = true
-        for Ts in types
-            T = _plate_movable_return_type(r.op, Ts)
-            if !(T isa DataType && isconcretetype(T))
-                ok = false
-                break
-            end
-            T in raw_types || push!(raw_types, T)
-        end
-        ok && !isempty(raw_types) || continue
         if out.declaration !== nothing && out.declaration.role === :local &&
                 out.declaration.type !== Any
             D = out.declaration.type
