@@ -3359,7 +3359,11 @@ end
 # Every plan lowers its gathered row sums as one operation each
 # (`_gathered_sum_plan`, lane_sources.jl), a loop that reads the table's rows
 # in place (`_cpp_call` of a `_GatheredRowSum`, cpp_arrays.jl).
-function _cpp_plan_body!(ctx, plan::Plan, values)
+#
+# `first_cell` names the shared work of a plate's cell that the first cell alone
+# computes (`_source_first_cell_values`), with the test for that cell and the
+# lines ahead of the loop, which declare the locals that hold it.
+function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     plan = _gathered_sum_plan(plan)
     pending = copy(plan.checks)
     function check_ready!()
@@ -3388,11 +3392,14 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
         op = recipe.op
         _cpp_takes_storage(op) || foreach(a -> _cpp_end_expiry!(ctx, a), args)
+        held = first_cell !== nothing && length(recipe.outputs) == 1 &&
+            canon_id(plan.graph, only(recipe.outputs).id) in first_cell.values
+        work = held ? _cpp_subcontext(ctx) : ctx
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
-            op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, scope, plan, recipe, op, args) :
-                _cpp_source_recipe(ctx, scope, plan, recipe, op, args)
+            op.f isa _KernelBranch ? _cpp_branch_recipe(work, scope, plan, recipe, op, args) :
+                _cpp_source_recipe(work, scope, plan, recipe, op, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _HoistedPlateOp
@@ -3402,9 +3409,31 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         else
             # A call whose operands' definitions compose with it (`log(v)` of
             # `v = exp(a)`): the stable form native computes.
-            stable = op isa Function ? _cpp_stable_recipe(ctx, scope, plan, recipe, args, nothing) :
+            stable = op isa Function ? _cpp_stable_recipe(work, scope, plan, recipe, args, nothing) :
                 nothing
-            stable === nothing ? _cpp_call(ctx, op, args) : stable
+            stable === nothing ? _cpp_call(work, op, args) : stable
+        end
+        if held
+            computed = _cpp_is_function(value) ? value : _cpp_value(work, value)
+            if computed isa _CppValue && computed.T in _CPP_SCALAR_TYPES
+                name = _cpp_name!(ctx, only(recipe.outputs).name)
+                push!(first_cell.lines, _cpp_type(computed.T) * " " * name * "{};")
+                _cpp_line!(ctx, "if (" * first_cell.test * ") {")
+                start = length(ctx.lines)
+                append!(ctx.lines, work.lines)
+                _cpp_line!(ctx, name * " = " * computed.code * ";")
+                _cpp_line!(ctx, "}")
+                last(ctx.lines) == "}" &&
+                    _join_first_cell_guards!(ctx.lines, start, first_cell.closed; brace = true)
+                values[canon_id(plan.graph, only(recipe.outputs).id)] = _CppValue(name, computed.T)
+                pop!(ctx.stack)
+                check_ready!()
+                continue
+            end
+            # No local holds a function, or the value of a call that never
+            # returns: every cell runs the work.
+            append!(ctx.lines, work.lines)
+            value = computed
         end
         if _cpp_unstored(value) && length(recipe.outputs) == 1
             # A function or a transposed array is known while translating, so
@@ -3542,14 +3571,15 @@ function _cpp_callee_fields(ctx, mod, captures)
         _cpp_callee_object_fields(ctx, callee, j)
     end
 end
-function _cpp_plan_call(ctx, plan, args)
-    if _cpp_is_portable(ctx)
+function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
+    # A cell that writes the locals its loop holds is emitted in that loop.
+    if _cpp_is_portable(ctx) && first_cell === nothing
         called = _cpp_plan_function_call(ctx, plan, args)
         called === nothing || return called
     end
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     values = Dict{ValueId,Any}(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
-    outs = _cpp_plan_body!(child, plan, values)
+    outs = _cpp_plan_body!(child, plan, values; first_cell)
     any(_cpp_is_bottom, outs) && return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     if !_cpp_is_portable(ctx)
         length(outs) > 1 && any(v -> _stored_array(v.T), outs) && _cpp_error(ctx,
@@ -3925,10 +3955,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
     p = _hoist_plan_plates(p, input_types;
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
-        shared_input = (j, atomic, T) -> begin
-            U = j in atomic ? _plate_contract_argument_type(T, true) : T
-            U isa Type && U in _CPP_SCALAR_TYPES
-        end)
+        shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))
     if _cpp_is_portable(ctx)
         e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
         return entry ? e : e.source

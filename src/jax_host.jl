@@ -1779,6 +1779,39 @@ function _host_cell_function!(ctx, hint, plan, types, origins, index; kwargs...)
     table * "[" * index * " - 1 if 1 <= " * index * " <= " * string(length(names)) * " else 0]", wants, extents
 end
 
+# One recipe of a plate's cell. Shared work that the split leaves in the cell
+# (`_source_first_cell_values`) runs in the first call alone: `first_cell.names`
+# gives the local of the enclosing function that holds it, `None` until then.
+function _host_cell_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe, first_cell)
+    v = first(recipe.outputs)
+    id = canon_id(p.graph, v.id)
+    held = get(first_cell.names, id, nothing)
+    held === nothing && return _jax_plan_recipe!(ctx, p, recipe)
+    scope = ctx.scope
+    start = length(scope.lines) + 1
+    scope.indent += 1
+    value = try
+        _jax_plan_recipe!(ctx, p, recipe)
+        _jax_lookup(ctx, p.graph, v)
+    finally
+        scope.indent -= 1
+    end
+    margin = "    "^scope.indent
+    if _jax_translation_only(value) || !isempty(value.extent) || !isempty(value.limit)
+        # No local holds a function, and an array with its length takes two.
+        for k in start:length(scope.lines)
+            scope.lines[k] = replace(scope.lines[k], r"^    "m => "")
+        end
+        return nothing
+    end
+    insert!(scope.lines, start, margin * "if " * held * " is None:")
+    push!(scope.lines, margin * "    " * held * " = " * value.code)
+    _join_first_cell_guards!(scope.lines, start, first_cell.closed; brace = false)
+    push!(first_cell.used, held)
+    scope.values[id] = _PyVal(held, value.T, value.static, "", "", value.padded, value.origin)
+    nothing
+end
+
 # A plate over vectors: the cell as a function, called on each element.
 # Uses the shared plate-invariant chokepoint (`plate_invariants.jl`) to evaluate
 # invariant recipes once inside a nonempty guard before the comprehension.
@@ -1843,8 +1876,21 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
             push!(args, v.code)
         end
     end
+    # The cell is a nested function: it assigns the shared work that its first
+    # call computes to locals of this one.
+    held = Dict{ValueId,String}(id => "" for id in _source_first_cell_values(body, split))
+    for r in body.recipes, v in r.outputs
+        id = canon_id(body.graph, v.id)
+        haskey(held, id) && (held[id] = _jax_fresh(ctx, v.name))
+    end
+    first_cell = (; names = held, used = Set{String}(), closed = Ref(0))
+    start = length(ctx.scope.lines) + 1
     cell, wants, _ = _host_cell_function!(ctx, :cell, row_plan, row_types, row_origins,
-                                          first(targets); closed = row_closed, extents = row_extents)
+                                          first(targets); closed = row_closed, extents = row_extents,
+                                          first_cell)
+    isempty(first_cell.used) ||
+        insert!(ctx.scope.lines, start, "    "^ctx.scope.indent *
+                join(sort!(collect(first_cell.used)), " = ") * " = None")
     E = _jax_typeof(only(wants))
     sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"

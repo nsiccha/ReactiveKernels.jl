@@ -374,6 +374,64 @@ const LATE_GROUPS = (
     [[1.0, 2.0], [-1.0]],
     [[0.5, -1.0], [2.0], [0.1, 0.2, 0.3]],
 )
+# A loop ahead of the shared work has no termination proof, so no backend runs
+# the first cell's on its own: the shared work stays in the loop, in the first
+# cell alone.
+@traceable function loop_total(yi, x)
+    yi < 0 && throw(ArgumentError("negative row"))
+    total = 0.0
+    for v in x
+        total += yi * v
+    end
+    total
+end
+@kernel loop_ahead(y::Vector{Float64}, x::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, Ref(x)) do yi, x
+        z = loop_total(yi, x)
+        scale = log(t)
+        z * scale + sqrt(2.0 + scale)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel loop_ahead_matrix(y::Matrix{Float64}, x::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, Ref(x)) do yi, x
+        z = loop_total(yi, x)
+        scale = log(t)
+        z * scale + sqrt(2.0 + scale)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel host_loop_ahead(theta::Float64, y::Vector{Float64}, x::Vector{Float64}, t::Float64) = begin
+    cells = plate(y, Ref(x)) do yi, x
+        z = loop_total(yi, x)
+        scale = log(t)
+        z * scale + sqrt(2.0 + scale)
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+const LOOP_AHEAD_X = [0.5, 2.0, 0.25]
+
+# Work over a vector that every cell shares. The helper writes into a copy of
+# it, and the cells go on reading the vector.
+@traceable function total_without_first(x)
+    v = copy(x)
+    v[1] = 0.0
+    total = 0.0
+    for e in v
+        total += e
+    end
+    total
+end
+@kernel shared_vector(y::Vector{Float64}, x::Vector{Float64}) = begin
+    doubled = 2.0 .* x
+    cells = plate(y, Ref(doubled)) do yi, d
+        scale = log(total_without_first(d))
+        yi * scale + d[1]
+    end
+    total::Float64 = sum(cells)
+end
+
 # `log(t)` runs once, where a first cell reaches it.
 late_logs(groups, t) = Int(!isempty(groups) && first(first(groups)) >= 0 && t >= 0)
 late_logs(y::Vector{Float64}, t) = Int(!isempty(y) && first(y) >= 0 && t >= 0)
@@ -752,6 +810,110 @@ end
     end
 end
 
+@testset "C++ computes shared work behind a loop in the first cell alone" begin
+    compiler = Sys.which("c++")
+    for runtime in (:exceptions, :portable), (name, spec, axes) in (
+            (:loop_ahead, loop_ahead, 1), (:loop_ahead_matrix, loop_ahead_matrix, 2))
+        # The exceptions runtime takes no matrix input.
+        axes == 2 && runtime === :exceptions && continue
+        native = prepare(spec; want = :total)
+        src = cpp_source(spec; name, want = :total, runtime)
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed for C++ loop_ahead checks"
+            continue
+        end
+        mktempdir() do dir
+            source = CPP_LOG_COUNTER * replace(src, "std::log(" => "counted_log(")
+            if runtime === :exceptions
+                source *= """
+                extern "C" int try_$name(const double* y, int64_t n, const double* x, int64_t k, double t, double* out) {
+                  try { *out = $name(y, n, x, k, t); return 0; }
+                  catch (const std::domain_error&) { return 4; }
+                  catch (const std::invalid_argument&) { return 5; }
+                }
+                """
+            elseif axes == 2
+                source *= """
+                extern "C" int try_$name(const double* y, int64_t n, int64_t m, const double* x, int64_t k, double t, double* out) {
+                  $(name)_inputs in = {{y, n, m}, {x, k}, t};
+                  $(name)_outputs result;
+                  int status = $name(&in, &result);
+                  if (status == 0) *out = result.rk_total;
+                  return status;
+                }
+                """
+            end
+            file, library = joinpath(dir, "loop.cpp"), joinpath(dir, "loop." * Libdl.dlext)
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O2 -Wall -Werror -fPIC -shared $flags $file -o $library`)
+            Libdl.dlopen(library) do handle
+                calls = Libdl.dlsym(handle, :take_log_calls)
+                f = Libdl.dlsym(handle, runtime === :portable && axes == 1 ? name : Symbol(:try_, name))
+                x = LOOP_AHEAD_X
+                for row in ROWS, t in (-0.5, 1.7)
+                    y = axes == 1 ? row : repeat(row, 1, 3)
+                    out = Ref(-99.0)
+                    status = axes == 1 ?
+                        ccall(f, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}),
+                              y, length(y), x, length(x), t, out) :
+                        ccall(f, Cint, (Ptr{Cdouble}, Int64, Int64, Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}),
+                              y, size(y, 1), size(y, 2), x, length(x), t, out)
+                    expected = try native(y, x, t) catch e; e end
+                    if expected isa Float64
+                        @test status == 0
+                        @test out[] ≈ expected
+                    else
+                        @test status != 0
+                        @test (status == 4) == (expected isa DomainError)
+                    end
+                    @test ccall(calls, Cint, ()) == late_logs(row, t)
+                end
+            end
+        end
+    end
+end
+
+@testset "C++ computes work over a shared vector once" begin
+    compiler = Sys.which("c++")
+    native = prepare(shared_vector; want = :total)
+    for runtime in (:exceptions, :portable)
+        src = cpp_source(shared_vector; name = :shared_vector, want = :total, runtime)
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed for C++ shared_vector checks"
+            continue
+        end
+        mktempdir() do dir
+            source = CPP_LOG_COUNTER * replace(src, "std::log(" => "counted_log(")
+            if runtime === :exceptions
+                source *= """
+                extern "C" int try_shared_vector(const double* y, int64_t n, const double* x, int64_t k, double* out) {
+                  try { *out = shared_vector(y, n, x, k); return 0; }
+                  catch (const std::domain_error&) { return 4; }
+                }
+                """
+            end
+            file, library = joinpath(dir, "vector.cpp"), joinpath(dir, "vector." * Libdl.dlext)
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O2 -Wall -Werror -fPIC -shared $flags $file -o $library`)
+            Libdl.dlopen(library) do handle
+                calls = Libdl.dlsym(handle, :take_log_calls)
+                f = Libdl.dlsym(handle, runtime === :portable ? :shared_vector : :try_shared_vector)
+                for y in ROWS, x in ([0.5, 2.0, 0.25], [1.0, -2.0])
+                    out = Ref(-99.0)
+                    status = ccall(f, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                   y, length(y), x, length(x), out)
+                    expected = try native(y, x) catch e; e end
+                    @test status == (expected isa DomainError ? 4 : 0)
+                    expected isa DomainError || @test out[] ≈ expected
+                    @test ccall(calls, Cint, ()) == Int(!isempty(y) && sum(x[2:end]) > 0)
+                end
+            end
+        end
+    end
+end
+
 @testset "JavaScript plate hoisting matches native values, errors, and call counts" begin
     js_cases = (
         (:repeated, repeated, (; y = Vector{Float64}, t = Float64)),
@@ -766,12 +928,14 @@ end
         (:nested_inner, nested_inner, (; groups = Vector{Vector{Float64}}, t = Float64)),
         (:nested_late_ordered, nested_late_ordered, (; groups = Vector{Vector{Float64}}, t = Float64)),
         (:nested_late_squares, nested_late_squares, (; groups = Vector{Vector{Float64}}, t = Float64)),
+        (:loop_ahead, loop_ahead, (; y = Vector{Float64}, x = Vector{Float64}, t = Float64)),
     )
     emitted = Dict{Symbol,String}()
     for (name, spec, tys) in js_cases
         src = ReactiveKernels.js_source(spec; want = :total, types = tys, name)
         emitted[name] = src
         @test occursin("for (let ", src)
+        name === :loop_ahead && @test count("if (i === 0) {", src) == 1
         if name in (:repeated, :chained, :guarded, :norm_like, :checked, :ordered, :nested_outer,
                     :nested_inner, :nested_late_ordered, :nested_late_squares)
             @test occursin("if (n", src)
@@ -852,6 +1016,13 @@ end
                         push!(requests, "{\"name\":\"varying\",\"args\":[" * jval(y) * "," * jval(tv) * "]}")
                         push!(expectations, (name, (:ok, native(y, tv)), length(y), 0))
                     end
+                elseif name === :loop_ahead
+                    for y in ROWS, t in (-0.5, 1.7)
+                        push!(requests, "{\"name\":\"loop_ahead\",\"args\":[" * jval(y) * "," *
+                              jval(LOOP_AHEAD_X) * "," * jval(t) * "]}")
+                        exp_res = try (:ok, native(y, LOOP_AHEAD_X, t)) catch e; (:err, string(nameof(typeof(e)))) end
+                        push!(expectations, (name, exp_res, 0, late_logs(y, t)))
+                    end
                 elseif name in (:nested_late_ordered, :nested_late_squares)
                     for g in LATE_GROUPS, t in (-0.5, 1.7)
                         push!(requests, "{\"name\":\"" * string(name) * "\",\"args\":[" * jval(g) * "," * jval(t) * "]}")
@@ -908,12 +1079,14 @@ end
         (:host_nested_inner, host_nested_inner, (:groups, :t), true),
         (:host_nested_late_ordered, host_nested_late_ordered, (:groups, :t), true),
         (:host_tuple_late, host_tuple_late, (:js, :g1, :g2, :t), true),
+        (:host_loop_ahead, host_loop_ahead, (:y, :x, :t), false),
     )
     emitted = Dict{Symbol,String}()
     for (name, spec, data, expects_setup) in host_cases
         text = jax_source(spec; want = :total, data).text
         emitted[name] = text
         @test occursin("def plate_setup(", text) == expects_setup
+        name === :host_loop_ahead && @test count("if scale is None:", text) == 1
     end
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON is needed to execute JAX host prepare_data hoisting checks"
@@ -1005,6 +1178,17 @@ end
                         tv = collect(0.01 .* eachindex(y))
                         push!(requests, "{\"name\":\"host_varying\",\"kwargs\":{\"y\":" * jval(y) * ",\"t\":" * jval(tv) * "}}")
                         push!(expectations, (name, (:ok, native(1.0, y, tv)), length(y), 0))
+                    end
+                elseif name === :host_loop_ahead
+                    for y in ROWS, t in (-0.5, 1.7)
+                        push!(requests, "{\"name\":\"host_loop_ahead\",\"kwargs\":{\"y\":" * jval(y) *
+                              ",\"x\":" * jval(LOOP_AHEAD_X) * ",\"t\":" * jval(t) * "}}")
+                        exp_res = try
+                            (:ok, native(1.0, y, LOOP_AHEAD_X, t))
+                        catch e
+                            (:err, e isa ArgumentError ? e.msg : "DomainError")
+                        end
+                        push!(expectations, (name, exp_res, 0, late_logs(y, t)))
                     end
                 elseif name === :host_nested_late_ordered
                     for g in LATE_GROUPS, t in (-0.5, 1.7)
