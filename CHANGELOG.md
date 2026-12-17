@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.74
+
+- The R bindings `cpp_r_bindings` writes remember the names of the last named
+  input list and where each input was, so a repeated call with the same names
+  in the same order no longer searches them. EpiNow2's gradient entry reads
+  168 inputs from a list of 203: its lookup drops from about 67,000
+  instructions per call to 4,600, where an unnamed list takes 4,100 (snag
+  `r-named-list-loo-5173f53f`). Other names, another order or another length
+  are searched as before. Nested tuples and named tuples read from named
+  lists gain the same way. Nothing changes for callers; regenerate the
+  bindings to get it.
+
 ## 0.2.73
 
 - The `plate_reverse` preference takes a third value, `"vector"`, and

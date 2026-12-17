@@ -97,50 +97,71 @@ const _CPP_R_RUNTIME = raw"""
    entry's inputs (`path` NULL) or the fields of the nested input record
    `path` (a tuple or named tuple). A named list gives each key its first
    element of that name and may hold other elements; an unnamed list holds
-   exactly the `count` elements in order. `order` lists the keys' positions
-   in strcmp order, so one pass over the list's names finds each key by
-   binary search. */
+   exactly the `count` elements in order.
+   `at` keeps the position of each key's element in the last named list, and
+   `*seen` a copy of that list's names. R stores equal strings once, and the
+   copy keeps these alive, so a list whose names are the same pointers has the
+   same names, and its elements are at the same positions. Any other names are
+   searched again: `order` lists the keys' positions in strcmp order, so one
+   pass over the names finds each key by binary search. at[0] < 0 marks a
+   search that did not finish. */
 static void rk_r_inputs(SEXP list, R_xlen_t count, const char *const *keys, const int *order,
-                        SEXP *found, const char *path, const char *entry) {
+                        SEXP *seen, R_xlen_t *at, SEXP *found, const char *path, const char *entry) {
     if (TYPEOF(list) != VECSXP) {
         if (path) Rf_error("%s: input '%s' must be a list", entry, path);
         Rf_error("%s: the inputs must be a list", entry);
     }
     if (count == 0) return;
     SEXP names = Rf_getAttrib(list, R_NamesSymbol);
+    const R_xlen_t n = XLENGTH(list);
     if (TYPEOF(names) != STRSXP) {
-        if (XLENGTH(list) != count) {
+        if (n != count) {
             if (path)
                 Rf_error("%s: an unnamed list for input '%s' holds its %lld fields in order, not %lld",
-                         entry, path, (long long)count, (long long)XLENGTH(list));
+                         entry, path, (long long)count, (long long)n);
             Rf_error("%s: an unnamed input list holds the entry's %lld inputs in order, not %lld",
-                     entry, (long long)count, (long long)XLENGTH(list));
+                     entry, (long long)count, (long long)n);
         }
         for (R_xlen_t k = 0; k < count; ++k) found[k] = VECTOR_ELT(list, k);
         return;
     }
-    R_xlen_t matched = 0;
-    for (R_xlen_t k = 0; k < count; ++k) found[k] = NULL;
-    for (R_xlen_t j = 0, n = XLENGTH(list); j < n && matched < count; ++j) {
-        SEXP name = STRING_ELT(names, j);
-        if (name == NA_STRING) continue;
-        const char *s = CHAR(name);
-        R_xlen_t lo = 0, hi = count;
-        while (lo < hi) {
-            R_xlen_t mid = lo + (hi - lo) / 2;
-            int c = strcmp(s, keys[order[mid]]);
-            if (c == 0) {
-                if (found[order[mid]] == NULL) { found[order[mid]] = VECTOR_ELT(list, j); ++matched; }
-                break;
+    if (*seen == NULL || at[0] < 0 || XLENGTH(*seen) != n ||
+        memcmp(STRING_PTR_RO(names), STRING_PTR_RO(*seen), (size_t)n * sizeof(SEXP)) != 0) {
+        R_xlen_t matched = 0, missing = -1;
+        at[0] = -1;
+        if (*seen == NULL || XLENGTH(*seen) != n) {
+            SEXP copy = PROTECT(Rf_allocVector(STRSXP, n));
+            R_PreserveObject(copy);
+            if (*seen != NULL) R_ReleaseObject(*seen);
+            *seen = copy;
+            UNPROTECT(1);
+        }
+        for (R_xlen_t j = 0; j < n; ++j) SET_STRING_ELT(*seen, j, STRING_ELT(names, j));
+        for (R_xlen_t k = 0; k < count; ++k) at[k] = -1;
+        for (R_xlen_t j = 0; j < n && matched < count; ++j) {
+            SEXP name = STRING_ELT(names, j);
+            if (name == NA_STRING) continue;
+            const char *s = CHAR(name);
+            R_xlen_t lo = 0, hi = count;
+            while (lo < hi) {
+                R_xlen_t mid = lo + (hi - lo) / 2;
+                int c = strcmp(s, keys[order[mid]]);
+                if (c == 0) {
+                    if (at[order[mid]] < 0) { at[order[mid]] = j; ++matched; }
+                    break;
+                }
+                if (c < 0) hi = mid; else lo = mid + 1;
             }
-            if (c < 0) hi = mid; else lo = mid + 1;
+        }
+        for (R_xlen_t k = 0; matched < count && missing < 0; ++k)
+            if (at[k] < 0) missing = k;
+        if (missing >= 0) {
+            at[0] = -1;
+            if (path) Rf_error("%s: missing input '%s.%s'", entry, path, keys[missing]);
+            Rf_error("%s: missing input '%s'", entry, keys[missing]);
         }
     }
-    for (R_xlen_t k = 0; matched < count && k < count; ++k)
-        if (found[k] == NULL) {
-            if (path) Rf_error("%s: missing input '%s.%s'", entry, path, keys[k]);
-            Rf_error("%s: missing input '%s'", entry, keys[k]);
-        }
+    for (R_xlen_t k = 0; k < count; ++k) found[k] = VECTOR_ELT(list, at[k]);
 }
 /* The dimensions of a matrix input: an R matrix (two dimensions). */
 static void rk_r_matrix(SEXP x, const char *name, const char *entry, int64_t *rows, int64_t *cols) {
@@ -464,16 +485,18 @@ end
 
 # Look up the elements `keys` (the HAVE ports, or a nested record's field keys)
 # of the R list `list` into the C array `found`, through `rk_r_inputs`: its
-# key table in the entry's order and that table's strcmp order. Julia orders
-# strings by their bytes, as strcmp does. `path` is the nested record's C
-# string literal, or "NULL" for the entry's inputs.
+# key table in the entry's order, that table's strcmp order, and the names and
+# positions of the last list this lookup matched. Julia orders strings by their
+# bytes, as strcmp does. `path` is the nested record's C string literal, or
+# "NULL" for the entry's inputs.
 function _cpp_r_lookup!(lines, list, keys, found, path, entry, indent)
     keys = string.(keys)
     order = sortperm(keys; by = codeunits) .- 1
     push!(lines, indent * "static const char *const $(found)_keys[] = {" * join(_cpp_c_literal.(keys), ", ") * "};",
         indent * "static const int $(found)_order[] = {" * join(order, ", ") * "};",
+        indent * "static SEXP $(found)_seen = NULL;", indent * "static R_xlen_t $(found)_at[$(length(keys))];",
         indent * "SEXP $found[$(length(keys))];",
-        indent * "rk_r_inputs($list, $(length(keys)), $(found)_keys, $(found)_order, $found, $path, $entry);")
+        indent * "rk_r_inputs($list, $(length(keys)), $(found)_keys, $(found)_order, &$(found)_seen, $(found)_at, $found, $path, $entry);")
 end
 
 function _cpp_r_entry_bindings(e::CppEntry)
@@ -617,7 +640,7 @@ function _cpp_r_record_read!(lines, layout::_CppABI, dest, x, port, entry, inden
             indent * "    $dest.data = rk_r_$(_CPP_R_KIND[eltype(T)])_vector(rk_m, $p, $entry, &rk_n, protections);",
             indent * "}")
     elseif isempty(layout.fields)
-        push!(lines, indent * "rk_r_inputs($x, 0, NULL, NULL, NULL, $p, $entry);")
+        push!(lines, indent * "rk_r_inputs($x, 0, NULL, NULL, NULL, NULL, NULL, $p, $entry);")
     else
         # Named after the depth, so a nested record's lookup sees its parent's.
         found = "rk_f$(length(indent))"
@@ -841,10 +864,12 @@ one cut with `cpp_source`'s arguments). For each entry `name` it defines
 name (other elements are ignored), or unnamed, holding exactly the entry's
 inputs in its argument order. R's `.Call` takes at most 65 arguments, which a
 large cut exceeds, so the inputs travel in one list. A named list is matched in
-one pass over its names, each looked up by binary search in the entry's ports,
-so in any order it costs little more than an unnamed one: reading the 95
-inputs of EpiNow2's density took 3.5–8.3 µs named and 2.5–6.7 µs unnamed,
-where earlier versions' scan of every name per port took 40–45 µs named.
+one pass over its names, each looked up by binary search in the entry's ports.
+The binding remembers the names it matched last and searches again only when
+they change. While calls pass the same names in the same order, a named list
+costs nearly what an unnamed one does: looking up EpiNow2's 168 inputs in a
+list of 203 takes about 4,600 instructions, against 4,100 in an unnamed list
+and 67,000 for the search.
 A `Float64` or `Float32`
 input is a numeric R value, an `Int64`, `Int32`, `UInt64` or `UInt32` input
 a numeric one holding representable integers (no `NA`), and a `Bool` input a logical, zero or one.
