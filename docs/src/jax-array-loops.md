@@ -105,6 +105,15 @@ generator (`sum`, `prod`, `maximum`, `minimum`, `any`, `all`, with a filter or
 `init`) take the same form. Julia evaluates every iterator before any element,
 so a later range cannot read an earlier target.
 
+A filter is applied as in Julia: the element is computed only where the filter
+holds. The batched code still maps every element, so each one is the
+conditional `c(j) ? f(j) : 0`. A check in an element the filter skips then
+raises nothing. One example is the index before the first dose in
+`sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j]; init = 0.0)`. A
+skipped element also adds nothing to the gradient, even where its derivative
+would be infinite (0.2.86 and later). The filter's own checks, and those of
+the elements it keeps, still raise.
+
 A range that ends at data (a padded row's length, or entries of the prepared
 data) masks its own axis in a reduction. A comprehension over such a range
 raises `JAXEmissionError`: a padded array carries one length, not one per
