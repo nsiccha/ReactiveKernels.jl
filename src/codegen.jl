@@ -3035,9 +3035,9 @@ _native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = 
 # first cell instead would carry its value through the cell loop, and reverse
 # mode records a carried array at every cell.
 #
-# A cell with an input check the evidence does not prove keeps its late work:
-# the check comes first in the cell, and neither that work's error nor the
-# first cell's statements may run ahead of it.
+# `checks` are the cell's input checks that run ahead of its statements and
+# that the evidence does not prove. They come first in the cell, so the first
+# cell runs them ahead of its late work as well.
 function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                   proven = nothing, arguments = nothing)
     ig = inner.graph
@@ -3055,7 +3055,7 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                     allow_result = false, require_concrete = false)
     split === nothing && return nothing
     moved = split.moved
-    late = proven === nothing || all(proven) ? _nested_late_invariants(inner, split) : Int[]
+    late = _nested_late_invariants(inner, split)
     isempty(moved) && isempty(late) && return nothing
     residual = Recipe[r for (i, r) in enumerate(inner.recipes) if !(i in moved) && !(i in late)]
     head = Tuple{Int,Bool}[(i, true) for i in late]
@@ -3063,6 +3063,15 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
         ahead = [i for i in 1:last(late) if !(i in moved)]
         any(i -> inner.recipes[i].op isa Union{_LoweredOnlyOp,_SharedCall}, ahead) ||
             (head = [(i, i in late) for i in ahead])
+    end
+    checks = InputCheck[]
+    if !isempty(late) && proven !== nothing
+        accepted = Dict(canon_id(ig, v.id) => ok for (v, ok) in zip(inner.have, proven))
+        for check in inner.checks
+            read = ValueId[canon_id(ig, a.id) for a in check.args if a isa Value]
+            all(in(keys(accepted)), read) && !all(cid -> accepted[cid], read) &&
+                push!(checks, check)
+        end
     end
     produced = Set(canon_id(ig, v.id) for i in Iterators.flatten((moved, late))
                    for v in inner.recipes[i].outputs)
@@ -3072,8 +3081,14 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
         cid in produced && !any(f -> canon_id(ig, f.id) == cid, frontier) &&
             push!(frontier, v)
     end
-    (; moved, head, frontier, residual)
+    (; moved, head, checks, frontier, residual)
 end
+
+# The call that runs input check `check` on `args` in a lowered body.
+_input_check_call(check::InputCheck, args...) =
+    Expr(:call, GlobalRef(@__MODULE__, :_input_check),
+         _authored_check(check.f) ? QuoteNode(check.f) :
+             GlobalRef(parentmodule(check.f), nameof(check.f)), args...)
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
 # authored plate or one cell of one, or `nothing` when the consumer reads that
@@ -3230,6 +3245,13 @@ Base.@nospecializeinfer function _plate_first_cell_prefix!(
                        prepared_arguments, atomic, input, cell, true;
                        read = GlobalRef(@__MODULE__, :_plate_first_cell_read))
                    for input in recipe.inputs]
+        # A read takes a name, through which the stable rewrites read it as
+        # they read a cell's own (`_rw_first_cell_program`).
+        for (k, arg) in enumerate(args)
+            arg isa Expr || continue
+            args[k] = gensym(:plate_first_read)
+            push!(block.args, Expr(:(=), args[k], arg))
+        end
         recipe.op isa _BoundConstant || _declare_typed_output!(block, output, out, declared)
         _lower_plate_recipe_native!(block, recipe, args, out,
             Expr(:ref, _CALLABLES_ARG, op_offset + i), nothing;
@@ -5793,6 +5815,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
        tables = cell_tables === nothing ? Symbol[] : cell_tables,
        invariants = hoisted === nothing ? Int[] : hoisted.moved,
        head = hoisted === nothing ? Tuple{Int,Bool}[] : hoisted.head,
+       checks = hoisted === nothing ? InputCheck[] : hoisted.checks,
        input_types = Any[types[cid] for cid in hint_ids])
 end
 
@@ -6636,9 +6659,17 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # raise where no cell does.
     first_cell = gensym(:plate_head_cell)
     head_locals = copy(locals)
-    if !all(last, head)
-        push!(invariants.args, :($first_cell = $(GlobalRef(Base, :first))(
-            $(GlobalRef(Base, :CartesianIndices))($output_axes))))
+    checks = nested === nothing ? InputCheck[] : nested.checks
+    if !isempty(checks) || !all(last, head)
+        # Ahead of the invariants too, which the checks precede in the cell.
+        entry = Any[:($first_cell = $(GlobalRef(Base, :first))(
+            $(GlobalRef(Base, :CartesianIndices))($output_axes)))]
+        for check in checks
+            push!(entry, _input_check_call(check, (a isa Value ?
+                _authored_plate_scalar_ref(inner, locals, callargs, callvalues,
+                    prepared_arguments, atomic, a, first_cell, true) : a for a in check.args)...))
+        end
+        prepend!(invariants.args, entry)
         head_declared = Set{Symbol}()
         for (recipe_index, late) in head
             late && continue
@@ -6659,11 +6690,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     end
     # The loop computes the first cell's statements again, so they run here
     # only while they are free of effects. The split proved that for the
-    # methods defined when it lowered the plate; `_plate_first_cell_repeatable`
+    # methods defined when it lowered the plate; `_plate_first_cell_ahead`
     # asks Julia again for those it compiles the plate with. Where they have an
-    # effect by then, the guard that moved invariants have keeps the first
-    # cell's order instead (`_plate_hoist_guard_call`): it runs them only once
-    # the shared work has raised.
+    # effect by then, it guards the shared work as moved invariants are
+    # (`_plate_hoist_guard_call`): it runs them only once that work has raised.
     ahead = Int[]
     repeatable = nothing
     position = 1
@@ -6684,10 +6714,14 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             if guard === nothing
                 append!(invariants.args, statements.args)
             else
-                query = Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell_repeatable),
-                             guard.args[3:end]...)
-                repeatable = repeatable === nothing ? query : Expr(:&&, repeatable, query)
-                push!(invariants.args, Expr(:if, repeatable, statements, Expr(:block, guard)))
+                # Statements behind an earlier run read what those ahead of it
+                # computed here.
+                answer = gensym(:plate_first_cell_ahead)
+                push!(invariants.args, Expr(:(=), answer,
+                    Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell_ahead),
+                         guard.args[2:end]...)))
+                repeatable = repeatable === nothing ? answer : Expr(:&&, repeatable, answer)
+                push!(invariants.args, Expr(:if, repeatable, statements))
             end
         end
         foreach(i -> lower_head!(invariants, i, true), run)
@@ -8691,9 +8725,7 @@ function _lower_with_ops_collecting(p::Plan;
     if checking
         have_cids = Set(canon_id(g, v.id) for v in p.have)
         at_entry(c) = all(a -> !(a isa Value) || canon_id(g, a.id) in have_cids, c.args)
-        check_call(c) = Expr(:call, GlobalRef(@__MODULE__, :_input_check),
-            _authored_check(c.f) ? QuoteNode(c.f) : GlobalRef(parentmodule(c.f), nameof(c.f)),
-            (a isa Value ? nm(a) : a for a in c.args)...)
+        check_call(c) = _input_check_call(c, (a isa Value ? nm(a) : a for a in c.args)...)
         for c in input_checks
             at_entry(c) && push!(body.args, check_call(c))
         end

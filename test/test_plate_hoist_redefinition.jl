@@ -153,7 +153,7 @@ end
     for (k, T) in ((PROLOGUE, Tuple{Vector{Float64},Float64}),
                    (NESTED_PROLOGUE, Tuple{Vector{Float64},Float64,Vector{Float64}}),
                    (last(EMBEDDED)[1], Tuple{Vector{Vector{Float64}},Vector{Float64}}))
-        @test occursin("_plate_first_cell_repeatable", string(code_expr(k)))
+        @test occursin("_plate_first_cell_ahead", string(code_expr(k)))
         typed = string(only(code_typed(k, T; optimize = true)))
         @test !occursin("_plate_first_cell_repeatable", typed)
         @test !occursin("_plate_hoist_guarded", typed)
