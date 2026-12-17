@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.69
+
+- A program whose nested anonymous functions call one higher-order function
+  at two levels now infers concretely, as the same program of native Julia
+  closures does. A `let` block inside an anonymous call in a ReactiveKernelsPPL
+  model (`mu = (x -> let t = 2.0; x + t end)(t)`, which calls
+  `_apply_anonymous` twice), `sum(i -> sum(j -> t * i * j, 1:3), 1:4)` in a
+  generated definition and such a body in `compile_helper` inferred `Any`:
+  every lifted lambda runs in the one `_KernelSource` call method, so Julia's
+  inference took the second call of the higher-order function from that
+  method for possible unbounded recursion and widened it. `prepare` warned
+  that the value was not concretely typed and static
+  `AutoEnzyme(mode = Enzyme.Reverse)` failed with `EnzymeNoTypeError` (snag
+  `rk-nested-constr-39073636`; it passed on 0.2.30, before definitions lifted
+  their lambdas). Each lambda's body now has its own identity for those
+  recursion limits, as each native closure has its own method: distinct
+  bodies no longer limit each other, and calls within one body are limited
+  as before. On Julia 1.10 the nested `sum` still infers `Any`, as native
+  closures do there. The code each record call splices is unchanged.
+
 ## 0.2.68
 
 - `ad_cost_profile` names what its `(outside generated code)` part holds.

@@ -299,3 +299,53 @@ end
                    collect(methods(RK.RuntimeGeneratedFunctions.generated_callfunc))))
     end
 end
+
+# Every source body runs in the one generated `_KernelSource` call method. A
+# higher-order function called from two nested lambdas of a generated
+# definition (RKPPL's `_apply_anonymous` around a `let` inside an anonymous
+# call) looked to Julia's inference like recursion through that method: the
+# inner call was widened, the recipe inferred `Any`, and Enzyme reverse failed
+# with `EnzymeNoTypeError` (snag `rk-nested-constr-39073636`). Native closures,
+# one method each, infer these concretely.
+module NestedLambdaInferenceFixtures
+using ReactiveKernels
+apply(f::F, args::Vararg{Any,N}) where {F,N} = f(args...)
+end
+
+@testset "Nested lambdas calling one higher-order function infer concretely" begin
+    RK = ReactiveKernels
+    F = NestedLambdaInferenceFixtures
+    cache = RK._KernelConstructors(F)
+    definitions = Any[
+        # The lambda's parameter shadows the definition's argument.
+        (:(apply_twice(t::Float64) = begin
+             mu = apply(x -> apply(t -> x + t, 2.0), t)
+             return mu
+         end), t -> t + 2.0, t -> 1.0),
+        (:(apply_thrice(t::Float64) = begin
+             mu = apply(x -> apply(y -> apply(z -> x * y + z, 0.5), 3.0), t)
+             return mu
+         end), t -> 3t + 0.5, t -> 3.0)]
+    # Julia 1.10 also widens `sum`'s keyword-body call between two levels of
+    # native closures, so there the program is not concrete Julia either.
+    VERSION >= v"1.11" && push!(definitions,
+        (:(sum_twice(t::Float64) = begin
+             mu = sum(i -> sum(j -> t * i * j, 1:3), 1:4)
+             return mu
+         end), t -> 60t, t -> 60.0))
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for (definition, reference, derivative) in definitions
+        spec = RK._kernel_eval_definition(cache, definition)
+        kernel = @test_logs min_level = Base.CoreLogging.Warn prepare(spec)
+        @test Base.invokelatest(kernel, 1.5) ≈ reference(1.5)
+        ad = prepare_ad(kernel, backend, 1.5; active = :t)
+        value, gradient = Base.invokelatest(ad_value_and_gradient, ad, 0.75)
+        @test value ≈ reference(0.75)
+        @test only(gradient) ≈ derivative(0.75)
+    end
+    # Frames of one body still limit each other; distinct bodies have
+    # distinct identities.
+    a = RK._source_body_token(Int)
+    @test RK._source_body_token(Int) === a
+    @test RK._source_body_token(Float64) !== a
+end

@@ -96,6 +96,8 @@ function __init__()
     # The clean value walks an image recorded name its process's programs and worlds
     # (`_CLEAN_VALUE_WALKS`).
     @lock _CLEAN_VALUE_WALKS_LOCK empty!(_CLEAN_VALUE_WALKS)
+    # The inference identities of source bodies (`_source_body_token`).
+    @lock _SOURCE_BODY_TOKENS_LOCK empty!(_SOURCE_BODY_TOKENS)
     # Programs that package images compiled (`compile`): those already loaded,
     # which in a system image are all the image holds, and those loaded later.
     _register_loaded_image_programs()
@@ -440,8 +442,11 @@ end
 # The static parameters are named as no source can spell a local: a local of
 # the spliced body may not share a static parameter's name (`R = Z * F'` in a
 # model's cell: "local variable name R conflicts with a static parameter").
-@inline @generated function (f::_KernelSource{var"#C",var"#R",var"#N"})(
-        args::Vararg{Any,var"#K"}) where {var"#C",var"#R",var"#N",var"#K"}
+# This is the body generator of the record call below; it receives the static
+# parameters and then the argument types, as an `@generated` body would: `args`
+# is the tuple of the vararg's types.
+function _kernel_source_call_expr(var"#C", var"#R", var"#N", var"#K", f, args)
+    @nospecialize
     forwarded = [Expr(:call, GlobalRef(Core, :getfield), :args, index)
                  for index in 1:var"#K"]
     if var"#N" === Nothing
@@ -467,6 +472,64 @@ end
             Base.@inline _kernel_latest_native_call(getfield(f, :native), $(forwarded...))
         end
     end
+end
+
+# Install compiler generator metadata without evaluating generated source:
+# `generator` names the object that produces the method's code.
+macro _custom_generated(generator, definition)
+    pushfirst!(definition.args[2].args,
+        Expr(:meta, :generated_only),
+        Expr(:meta, :generated, getfield(__module__, generator)))
+    esc(definition)
+end
+
+# Julia limits the argument types of a call when the same caller method has
+# already made a call to the same method further up the inference stack
+# (`edge_matches_sv`): the inner call is widened as possible unbounded
+# recursion. Caller frames are told apart only by their method and by the
+# method their generated code names for these heuristics
+# (`CodeInfo.method_for_inference_limit_heuristics`). Every record runs its
+# body in the one method below, so a higher-order function that two nested
+# bodies call (RKPPL's `_apply_anonymous` for a `let` inside an anonymous
+# call, `sum(i -> sum(j -> t * i * j, 1:3), 1:4)`) looked like recursion
+# through that method: the inner call was widened and the program inferred
+# `Any`, where the same program of native closures, one method each,
+# inferred concretely (snag `rk-nested-constr-39073636`). Each companion
+# body therefore names its own method object for those heuristics. It is
+# never called, defined in a method table or displayed, and is compared only
+# by identity. Frames of one body keep the same object, so they still limit
+# each other, as frames of one closure do. A process makes its own objects
+# (`__init__`).
+const _SOURCE_BODY_TOKENS = IdDict{Any,Method}()
+const _SOURCE_BODY_TOKENS_LOCK = ReentrantLock()
+function _source_body_token(@nospecialize(R))
+    R isa DataType && R <: _PrecompileWarmFunction && (R = R.parameters[1])
+    @lock _SOURCE_BODY_TOKENS_LOCK get!(_SOURCE_BODY_TOKENS, R) do
+        ccall(:jl_new_method_uninit, Ref{Method}, (Any,), @__MODULE__)
+    end
+end
+
+# Julia's own stub lowers `_kernel_source_call_expr`'s body as `@generated`
+# would: from Julia 1.12 it returns the CodeInfo (with its `isva` and binding
+# edges), on 1.10 and 1.11 the lambda the runtime would lower next. A
+# companion record's code then names its body's object.
+struct _KernelSourceCallGenerator
+    stub::Core.GeneratedFunctionStub
+end
+function (g::_KernelSourceCallGenerator)(world::UInt, source, @nospecialize(args...))
+    code = g.stub(world, source, args...)
+    code isa Core.CodeInfo || (code = ccall(:jl_expand, Any, (Any, Any), code, @__MODULE__))
+    # `args` is the static parameters `#C`, `#R`, `#N`, `#K`, then the argument types.
+    code isa Core.CodeInfo && args[3] === Nothing &&
+        (code.method_for_inference_limit_heuristics = _source_body_token(args[2]))
+    code
+end
+const _KERNEL_SOURCE_CALL_GENERATOR = _KernelSourceCallGenerator(Core.GeneratedFunctionStub(
+    _kernel_source_call_expr, Core.svec(:f, :args),
+    Core.svec(Symbol("#C"), Symbol("#R"), Symbol("#N"), Symbol("#K"))))
+
+@_custom_generated _KERNEL_SOURCE_CALL_GENERATOR function (f::_KernelSource{var"#C",var"#R",var"#N"})(
+        args::Vararg{Any,var"#K"}) where {var"#C",var"#R",var"#N",var"#K"}
 end
 
 @inline function _kernel_latest_native_call(f, args::Vararg{Any,N}) where {N}

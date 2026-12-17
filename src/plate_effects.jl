@@ -137,15 +137,8 @@ function _plate_condition_at_entry_generator(world::UInt, source, self, f, reads
     _plate_effects_answer(world, source, (:f,:reads,:axes,:args), (found,prefix), movable)
 end
 
-# Install compiler generator metadata without evaluating generated source.
-macro _plate_effects_query(generator, definition)
-    pushfirst!(definition.args[2].args,
-        Expr(:meta, :generated_only),
-        Expr(:meta, :generated, getfield(__module__, generator)))
-    esc(definition)
-end
-@_plate_effects_query _plate_condition_movable_generator function _plate_condition_movable(f, args...) end
-@_plate_effects_query _plate_condition_at_entry_generator function _plate_condition_at_entry_movable(f, reads, axes, args...) end
+@_custom_generated _plate_condition_movable_generator function _plate_condition_movable(f, args...) end
+@_custom_generated _plate_condition_at_entry_generator function _plate_condition_at_entry_movable(f, reads, axes, args...) end
 
 # Whether a run of plate invariants above the loop past the cell's own work
 # (`_plate_hoist_guard_call`) needs its guard for the methods of `world`:
@@ -169,7 +162,7 @@ function _plate_hoist_guard_generator(world::UInt, source, self, invariants, pre
         Core.Compiler.is_effect_free(computed.effects)
     _plate_effects_answer(world, source, names, (computed, work), needed)
 end
-@_plate_effects_query _plate_hoist_guard_generator function _plate_hoist_needs_guard(invariants, prefix, args...) end
+@_custom_generated _plate_hoist_guard_generator function _plate_hoist_needs_guard(invariants, prefix, args...) end
 
 # Keep the first cell's order ahead of a run of plate invariants above the loop
 # (`_plate_hoist_guard_call`). Empty while Julia proves the cell's work ahead
