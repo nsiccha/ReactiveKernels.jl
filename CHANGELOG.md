@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.75
+
+- `jax_source`'s `prepare_data` compares the labels of a categorical column
+  (CategoricalArrays) again: `findfirst(isequal(value), levels)`,
+  `isequal(value, level)` and `value == level` of a plate over a
+  `CategoricalVector` run on the labels a Python caller passes. Since 0.2.34,
+  which translates immutable structs as the record of their fields, such a
+  definition was refused or listed in `UNTRANSLATED`, because a
+  `CategoricalValue` is an immutable struct whose fields, a pool and a code,
+  never reach the module (snag `jax-source-isequ-9afa9fde`). An order of such
+  labels (`<`, `isless`, `max`, `maximum`) is refused with a message that says
+  why: Julia orders them by the array's levels, which the module does not hold.
+
 ## 0.2.74
 
 - `js_source` translates `sum(term for i in range)` and
