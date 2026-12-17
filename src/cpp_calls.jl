@@ -659,8 +659,8 @@ function _cpp_gather_call(ctx, f, args)
         "`", f, "` takes ", f === _readonly_gather_runs ? "three" : "two", " operands")
     array, index = _cpp_value(ctx, args[1]), _cpp_value(ctx, args[2])
     readonly = f !== _gather_copy
-    _cpp_is_array_index(index) && return _cpp_gather(ctx, array, index; owned = !readonly)
-    readonly && index.T <: AbstractUnitRange && return _cpp_view(ctx, Any[array, index])
+    _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index; owned = !readonly)
+    readonly && index.T <: AbstractVector && return _cpp_view(ctx, Any[array, index])
     _cpp_call(ctx, getindex, Any[array, index])
 end
 

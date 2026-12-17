@@ -653,7 +653,7 @@ function _cpp_view(ctx, args)
         "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
     range = _cpp_value(ctx, args[2])
     # `view(v, I)` at integer positions reads `v[I]` without writing it.
-    _cpp_is_array_index(range) && return _cpp_gather(ctx, array, range; owned = false)
+    _cpp_is_gather_index(range) && return _cpp_gather(ctx, array, range; owned = false)
     range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,
         "a view by a ", range.T, " index is not translated yet; a unit range `a:b` ",
         "or a vector of integer positions is")

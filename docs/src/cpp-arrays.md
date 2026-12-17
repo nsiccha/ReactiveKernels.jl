@@ -101,12 +101,11 @@ does a Boolean vector, which selects the entries where it is `true`:
 `v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
 (status 3).
 `view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)
-or as a copy (exception runtime); `view(v, idx)` and `view(v, mask)` read
-`v[idx]` and `v[mask]`. Views are
+or as a copy (exception runtime); `view(v, idx)` reads `v[idx]`. Views are
 read-only: writing through one raises `CppEmissionError`. A position outside
 `v` is the bounds error (status 3, or `std::out_of_range`); an empty range
-reads nothing. Matrix views, a Boolean matrix as an index and writes at a
-vector of positions or a mask raise `CppEmissionError`.
+reads nothing. Matrix views, a view at a mask, a Boolean matrix as an index
+and writes at a vector of positions or a mask raise `CppEmissionError`.
 
 ## Plates over arrays and tuples
 
