@@ -28,7 +28,8 @@
 # introduces no name, so a body reads alike each time it is shown.
 
 const _VECTOR_TAIL_CALLEES = (:_vector_rk_log1pexp, :_vector_log1pexp,
-    :_vector_loglogistic, :_vector_log1mlogistic, :_vector_softplus)
+    :_vector_loglogistic, :_vector_log1mlogistic, :_vector_softplus,
+    :_vector_rk_log1pexp_nonpositive, :_vector_softplus_nonpositive)
 
 _vector_tail_softplus(ex) = false
 function _vector_tail_softplus(ex::Expr)

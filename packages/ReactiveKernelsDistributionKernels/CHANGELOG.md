@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.39
+
+- `binomial` at a logit and `negative_binomial2` compute the softplus of
+  their never-positive argument (`-|logit|`, `-|log(mu / phi)|`) with
+  ReactiveKernels' `rk_log1pexp_nonpositive`, which returns the same Float64
+  value and partial there as `rk_log1pexp` with less arithmetic, so values
+  and gradients are unchanged. Needs ReactiveKernels 0.2.69.
+
 ## 0.1.38
 
 - Hidden Markov state posteriors normalize the smoothed probabilities at

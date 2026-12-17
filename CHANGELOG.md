@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.69
+
+- `rk_log1pexp_nonpositive(x)` (exported) is `log(1 + exp(x))` for an argument
+  its caller knows is not positive, such as the `-abs(t)` a stable law
+  computes as `ifelse(t > 0, -t, t)`. It has a generated derivative rule like
+  `rk_log1pexp`'s and returns `rk_log1pexp`'s Float64 value and partial bit
+  for bit at every `x <= 0`, tails and both zeros included, without its
+  `abs`, `max` and sign select. The sign is not checked: a positive argument
+  gets `log1p(exp(x))`, which is `Inf` above about 709. A summed plate's vector
+  loop calls its vector twin, whose value is the vector softplus's, and the
+  generated plate reverse reads that twin as its rule.
+
 ## 0.2.68
 
 - `ad_cost_profile` names what its `(outside generated code)` part holds.

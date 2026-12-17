@@ -3,7 +3,7 @@ module DistributionKernelSources
 using ReactiveKernels
 using LinearAlgebra
 import LogExpFunctions
-using ReactiveKernels: rk_log1pexp
+using ReactiveKernels: rk_log1pexp, rk_log1pexp_nonpositive
 import SpecialFunctions
 
 # The two special functions whose derivatives this repository owns, each
@@ -1393,7 +1393,7 @@ end
 const BINOMIAL_KERNEL_SOURCE = raw"""
 using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma, _log1mexp_negexp
 using LogExpFunctions: log1pexp
-using ReactiveKernels: @additive_endpoints, rk_log1pexp
+using ReactiveKernels: @additive_endpoints, rk_log1pexp, rk_log1pexp_nonpositive
 using SpecialFunctions: beta_inc
 
 import LogExpFunctions
@@ -1418,12 +1418,13 @@ import LogExpFunctions
         # The coefficient is zero at a zero or full count and with no trials.
         # The softplus is read at -|logit|, so it is finite and a row without
         # trials needs no guard: `0 * softplus` is zero at any logit but NaN.
+        # That argument is never positive, which its softplus states.
         lp::Float64 =
             (observed >= 0) & (observed <= n) ?
                 (positive = logit > 0;
                  weight = ifelse(positive, float(observed - n), float(observed));
                  coefficient + ifelse(weight == 0, 0.0, weight * logit) -
-                 float(n) * rk_log1pexp(ifelse(positive, -logit, logit))) :
+                 float(n) * rk_log1pexp_nonpositive(ifelse(positive, -logit, logit))) :
                 -Inf
         @recipe lp::Float64 =
             (observed >= 0) & (observed <= n) ?
@@ -1465,7 +1466,7 @@ end
     value::Float64 = if _integer_observation(observed) && observed >= 0 && phi > 0 && !isnan(log_mu)
         t = log_mu - log(phi)
         linear = t > 0 ? -phi * t : (observed == 0 ? 0.0 : observed * t)
-        logrising(phi, observed) + (linear - (phi + observed) * rk_log1pexp(ifelse(t > 0, -t, t)))
+        logrising(phi, observed) + (linear - (phi + observed) * rk_log1pexp_nonpositive(ifelse(t > 0, -t, t)))
     else
         -Inf
     end

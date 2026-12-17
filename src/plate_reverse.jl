@@ -202,6 +202,8 @@ function _pr_flatten!(stmts::Vector{Any}, ex, ctx::_PRCtx)
         # `_vector_softplus_call`: the same rule.
         if f === _vector_rk_log1pexp || f === _vector_log1pexp || f === _vector_softplus_call
             f, fref = _vector_softplus, GlobalRef(@__MODULE__, :_vector_softplus)
+        elseif f === _vector_rk_log1pexp_nonpositive
+            f, fref = _vector_softplus_nonpositive, GlobalRef(@__MODULE__, :_vector_softplus_nonpositive)
         end
         expanded = _pr_expand_stable_helper(f, ex.args[2:end], ctx)
         expanded === nothing || return _pr_flatten!(stmts, expanded, ctx)

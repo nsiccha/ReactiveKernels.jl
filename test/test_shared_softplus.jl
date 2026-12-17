@@ -417,6 +417,77 @@ _ulps(a, b) = a == b ? 0.0 : abs(a - b) / eps(abs(b))
     end
 end
 
+# A Bernoulli-logit cell spelled with the softplus of `-|t|`, as a stable law
+# writes it: `log1pexp(t) = max(t, 0) + log1pexp(-|t|)`.
+@kernel nonpositive_cells(y::Vector{Float64}, x::Vector{Float64}, a::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        t = a * xi
+        positive = t > 0
+        yi * t - ifelse(positive, t, 0.0) - rk_log1pexp_nonpositive(ifelse(positive, -t, t))
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "the softplus of an argument that is never positive" begin
+    f = rk_log1pexp_nonpositive
+    vf = ReactiveKernels._vector_softplus_nonpositive
+    @test f isa ScalarDerivativeRule && vf isa ScalarDerivativeRule
+    # `rk_log1pexp`'s value and partial bit for bit wherever the argument is
+    # not positive, tails and both zeros included, and its own primal's value.
+    grid = (range(-800.0, 0.0; length = 40_001)..., -1e300, -745.2, -745.0, -40.0,
+            prevfloat(-37.0), -37.0, nextfloat(-37.0), -1.0, -eps(), -floatmin(), -0.0, 0.0, -Inf)
+    for x in grid
+        @test f(x) === rk_log1pexp(x)
+        @test derivative_cut(f, (true,), x) === derivative_cut(rk_log1pexp, (true,), x)
+        @test derivative_cut(vf, (true,), x) === derivative_cut(rk_log1pexp, (true,), x)
+        # The vector twin's value is the vector softplus's, without its `max`.
+        @test vf(x) === ReactiveKernels._vector_softplus(x)
+    end
+    @test isnan(f(NaN)) && all(isnan, derivative_cut(f, (true,), NaN))
+    # A positive argument is outside its contract: it is `log1p(exp(x))`.
+    @test f(1.0) === log1p(exp(1.0)) && f(800.0) === Inf
+    # Ordinary AD of a function that calls it uses its rule's partial.
+    for x in (-50.0, -1.0, -0.0, 0.0), seed in (-1.3, 1.0)
+        partial = last(derivative_cut(rk_log1pexp, (true,), x))
+        @test Enzyme.autodiff(Enzyme.Reverse, z -> seed * f(z), Enzyme.Active(x))[1][1] === seed * partial
+        @test Enzyme.autodiff(Enzyme.Forward, f, Enzyme.Duplicated(x, seed))[1] === seed * partial
+    end
+    # A non-Float64 argument keeps the source's function outside a vector loop.
+    @test ReactiveKernels._vector_rk_log1pexp_nonpositive(-0.5f0) === f(-0.5f0)
+    @test ReactiveKernels._vector_rk_log1pexp_nonpositive(-0.5) === vf(-0.5)
+    @test f(-0.5f0) === log1p(Float64(exp(-0.5f0)))
+
+    twin = ReactiveKernels._vector_softplus_twin
+    @test twin(f, 2) === nothing && twin(f, 4) === :_vector_rk_log1pexp_nonpositive
+    wide = ReactiveKernels._vector_doubles() >= ReactiveKernels._VECTOR_SOFTPLUS_DOUBLES
+    @test occursin("_vector_rk_log1pexp_nonpositive", string(code_expr(prepare(nonpositive_cells)))) == wide
+    formula = ReactiveKernels._indexed_formula
+    for g in (GlobalRef(ReactiveKernels, :rk_log1pexp_nonpositive),
+              GlobalRef(ReactiveKernels, :_vector_rk_log1pexp_nonpositive))
+        @test formula(Expr(:call, g, :x), :x) == (:rk_log1pexp_nonpositive, :input)
+    end
+
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    for enabled in (false, true), nonallocating in (false, true), n in (0, 1, 7, 513)
+        x = [sin(i) * 30 for i in 1:n]; y = [Float64(isodd(i)) for i in 1:n]
+        for a in (0.7, -1.3, 40.0, 0.0)
+            t = a .* x
+            reference = sum(y .* t .- log1pexp.(t); init = 0.0)
+            with_plate_reverse(enabled) do
+                k = nonallocating ? prepare_nonallocating(nonpositive_cells, y, x, a) : prepare(nonpositive_cells)
+                @test k(y, x, a) ≈ reference rtol = 1e-13 atol = 1e-13
+                op = prepare_ad(k, backend, y, x, a; active = :a)
+                value, gradient = ad_value_and_gradient(op, y, x, a)
+                @test value ≈ reference rtol = 1e-13 atol = 1e-13
+                @test gradient ≈ sum((y .- logistic.(t)) .* x; init = 0.0) rtol = 1e-12 atol = 1e-12
+            end
+        end
+    end
+    # The generated plate reverse reads the vector twin as its rule.
+    @test last(only(plate_reverse_report(prepare(nonpositive_cells), 3))) == "rule"
+end
+
 # A summed plate over two vectors with the given cell, and the cell as a
 # function of its two values.
 macro softplus_cell(name, cell)

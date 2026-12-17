@@ -50,6 +50,32 @@ arithmetic before that output conversion.
 const rk_log1pexp = scalar_derivative_rule(rk_log1pexp_graph;
     primal=:value, partials=(x=:partial,), name=:rk_log1pexp)
 
+# For an argument that is never positive, `max(x, 0)` is zero and
+# `exp(-abs(x))` is `exp(x)`, so the joint recipe above is `log1p(q)` and
+# `q / (1 + q)` with `q = exp(x)`, without its `abs`, `max` and sign select.
+@kernel rk_log1pexp_nonpositive_graph(x::Real) = begin
+    q::Float64 = exp(x)
+    value::Float64 = log1p(q)
+    @recipe (value, partial::Float64) = (log1p(q), q / (1 + q))
+    return value, partial
+end
+
+"""
+    rk_log1pexp_nonpositive(x::Real)
+
+`log(1 + exp(x))` for an argument its caller knows is not positive, such as
+the `-abs(t)` a stable law computes as `ifelse(t > 0, -t, t)`, with a
+generated scalar derivative rule. The value and partial are `log1p(exp(x))`
+and `exp(x) / (1 + exp(x))` from one exponential: for every `x <= 0`, tails
+and both signed zeros included, the Float64 bits [`rk_log1pexp`](@ref)
+returns, from less arithmetic. The sign is the caller's statement and is not
+checked: a positive argument gets `log1p(exp(x))` too, which is `Inf` above
+about 709 where `rk_log1pexp` returns `x`.
+The result is Float64.
+"""
+const rk_log1pexp_nonpositive = scalar_derivative_rule(rk_log1pexp_nonpositive_graph;
+    primal=:value, partials=(x=:partial,), name=:rk_log1pexp_nonpositive)
+
 # ------------------------------------------------ the softplus of a vector loop
 #
 # Base's `log1p` chooses among range branches, so a loop that calls it stays
@@ -164,7 +190,25 @@ end
 @inline _vector_log1mlogistic(x::Float64) = -_vector_softplus_call(x)
 @inline _vector_log1mlogistic(x) = LogExpFunctions.log1mlogistic(x)
 
-_cell_known_total_return(::Type{<:Union{typeof(rk_log1pexp),typeof(_vector_rk_log1pexp)}},
+# The vector loop's softplus of an argument that is never positive: the vector
+# softplus's value without its `abs` and `max` (the same bits there), and the
+# derivative cut of `rk_log1pexp_nonpositive`, bit for bit.
+@_record_source @inline _vector_softplus_nonpositive_value(x::Float64) =
+    _vector_log1p(_native_scalar_exp(x))
+@kernel _vector_softplus_nonpositive_graph(x::Float64) = begin
+    value::Float64 = _vector_softplus_nonpositive_value(x)
+    q::Float64 = exp(x)
+    @recipe (value, partial::Float64) = (log1p(q), q / (1 + q))
+    return value, partial
+end
+const _vector_softplus_nonpositive = scalar_derivative_rule(_vector_softplus_nonpositive_graph;
+    primal=:value, partials=(x=:partial,), name=:_vector_softplus_nonpositive)
+@inline _vector_rk_log1pexp_nonpositive(x::Float64) = _vector_softplus_nonpositive(x)
+@inline _vector_rk_log1pexp_nonpositive(x) = rk_log1pexp_nonpositive(x)
+
+_cell_known_total_return(::Type{<:Union{typeof(rk_log1pexp),typeof(_vector_rk_log1pexp),
+                                        typeof(rk_log1pexp_nonpositive),
+                                        typeof(_vector_rk_log1pexp_nonpositive)}},
                          args::Vector{Any}) =
     length(args) == 1 && _cell_real_type(args[1]) ? Float64 : nothing
 _cell_known_total_return(::Type{<:Union{typeof(_vector_log1pexp),typeof(_vector_loglogistic),
@@ -228,6 +272,7 @@ const _VECTOR_SOFTPLUS_DOUBLES = 4
 
 # The functions that compute a softplus, each with the name of its vector twin.
 _vector_softplus_twins() = ((rk_log1pexp, :_vector_rk_log1pexp),
+    (rk_log1pexp_nonpositive, :_vector_rk_log1pexp_nonpositive),
     (LogExpFunctions.log1pexp, :_vector_log1pexp),
     (LogExpFunctions.loglogistic, :_vector_loglogistic),
     (LogExpFunctions.log1mlogistic, :_vector_log1mlogistic))
@@ -244,9 +289,10 @@ end
 
 # The function a vector-loop call stands for, for the passes that read a cell
 # by the function it computes: `LogExpFunctions.log1pexp` for either softplus
-# twin, the logistic logarithm for its twin.
+# twin, the nonpositive softplus and the logistic logarithm for their twins.
 _vector_softplus_source(f) =
     f === _vector_rk_log1pexp || f === _vector_log1pexp ? LogExpFunctions.log1pexp :
+    f === _vector_rk_log1pexp_nonpositive ? rk_log1pexp_nonpositive :
     f === _vector_loglogistic ? LogExpFunctions.loglogistic :
     f === _vector_log1mlogistic ? LogExpFunctions.log1mlogistic : f
 
@@ -262,8 +308,8 @@ _vector_safe_function(f) = f === (+) || f === (-) || f === (*) || f === (/) ||
     f === (!) || f === (&) || f === (|) || f === xor || f === isfinite ||
     f === Base.CartesianIndex || f === Base.Broadcast._broadcast_getindex ||
     f === _plate_read || f === _plate_total_add || f === _cell_multiplicity_weighted ||
-    f === rk_log1pexp || f === LogExpFunctions.log1pexp ||
-    f === _vector_rk_log1pexp || f === _vector_log1pexp ||
+    f === rk_log1pexp || f === LogExpFunctions.log1pexp || f === rk_log1pexp_nonpositive ||
+    f === _vector_rk_log1pexp || f === _vector_log1pexp || f === _vector_rk_log1pexp_nonpositive ||
     f === _vector_loglogistic || f === _vector_log1mlogistic
 
 # Whether a summed plate's cell `ex` is straight-line arithmetic: assignments
