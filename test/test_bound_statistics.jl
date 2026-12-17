@@ -1350,6 +1350,17 @@ end
     return total
 end
 
+@testset "the first cell of a bound product needs no guard" begin
+    rng = Xoshiro(20261217)
+    X, y = randn(rng, 40, 3), randn(rng, 40)
+    k = prepare(ls_dense_prod; bound = (; X, y))
+    @test occursin("_plate_hoist_guard", string(code_expr(k)))
+    typed = string(only(code_typed(k, Tuple{Vector{Float64},Float64}; optimize = true)))
+    @test !occursin("_plate_hoist_guarded", typed)
+    # The order the guard keeps where it is needed: an error of the shared work.
+    @test_throws DomainError k([0.1, 0.2, 0.3], -0.7)
+end
+
 @testset "bound statistics accept abs2 and equal-factor squares" begin
     rng = Xoshiro(20261210)
     n = 300
