@@ -2134,10 +2134,62 @@ function _ls_product_loop(ex, products, root, wraps)
     isempty(prefix) ? ex : Expr(:block, prefix..., _substitute_symbols(ex, rename))
 end
 
+# Whether `name` is `source` read through `Base.broadcastable` alone, which
+# returns the arrays and numbers a location holds as they are.
+function _ls_broadcasts(wraps, name::Symbol, source::Symbol)
+    while haskey(wraps, name)
+        name, broadcastable = wraps[name]
+        broadcastable || return false
+        name === source && return true
+    end
+    false
+end
+
+# A plate that runs as a call of its own (`_PlateBlock`, codegen.jl) builds each
+# location it reads again from the location's parts, so the call receives the
+# parts. A location holds bound data beside live values, and Enzyme refuses a
+# struct of both that a call takes from memory (`EnzymeRuntimeActivityError` on
+# Julia 1.13). `locations` holds each location's own call, which only builds the
+# struct. A part the plate reads already, such as its response, keeps the name
+# the plate reads it by, so the call does not receive it twice.
+function _ls_rebuild_locations(body::Expr, locations::Dict{Symbol,Expr}, root, wraps)
+    _index_run_replace(body) do ex
+        _is_plate_block(ex) || return ex
+        bound = _program_bound!(Set{Symbol}(), ex)
+        reads = filter!(!in(bound), _program_symbols!(Symbol[], Set{Symbol}(), ex))
+        part(arg) = arg
+        function part(arg::Symbol)
+            arg in reads && return arg
+            at = findfirst(name -> _ls_broadcasts(wraps, name, arg), reads)
+            at === nothing ? arg : reads[at]
+        end
+        prefix = Any[]
+        rename = Dict{Symbol,Symbol}()
+        function rebuilt(name::Symbol)
+            haskey(rename, name) && return rename[name]
+            value = if haskey(locations, name)
+                Expr(:call, map(part, locations[name].args)...)
+            else
+                source, broadcastable = wraps[name]
+                inner = rebuilt(source)
+                broadcastable ? Expr(:call, GlobalRef(Base, :broadcastable), inner) :
+                    Expr(:call, GlobalRef(Base.Broadcast, :preprocess), nothing, inner)
+            end
+            rename[name] = gensym(name)
+            push!(prefix, Expr(:(=), rename[name], value))
+            rename[name]
+        end
+        foreach(name -> haskey(locations, root(name)) && rebuilt(name), reads)
+        isempty(prefix) ? ex : Expr(:block, ex.args[1], prefix...,
+            (_substitute_symbols(arg, rename) for arg in ex.args[2:end])...)
+    end
+end
+
 function _lower_bound_statistics_native(body::Expr, ops)
     any(op -> op isa _LSLocationCall, ops) || return body
-    # Each location's response.
+    # Each location's response, and the call that builds it.
     responses = Dict{Symbol,Any}()
+    locations = Dict{Symbol,Expr}()
     products = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
@@ -2145,6 +2197,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
         rhs isa Expr && rhs.head === :call && _ls_location_callee(rhs.args[1], ops) &&
             length(rhs.args) >= 3 || return
         responses[lhs] = rhs.args[3]
+        locations[lhs] = rhs
         ops[_callable_slot(rhs.args[1])] isa _LSLocationCall{_LS_DIRECT_PRODUCT} &&
             push!(products, lhs)
     end
@@ -2152,7 +2205,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
     roots = _ls_roots(body)
     root(x) = get(roots, x, x)
     wraps = _ls_wraps(body)
-    _index_run_replace(body) do ex
+    body = _index_run_replace(body) do ex
         found = _ls_factored_block(ex)
         found === nothing && return _ls_product_loop(ex, products, root, wraps)
         partial, index, cellbody, block, at = found
@@ -2175,6 +2228,7 @@ function _lower_bound_statistics_native(body::Expr, ops)
             Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term)))
         Expr(:if, ex.args[1], Expr(:block, args...))
     end
+    _ls_rebuild_locations(body, locations, root, wraps)
 end
 
 # The roots of the arrays a factored cell body sums the squared difference of,
