@@ -22,6 +22,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.85
+
+- `cpp_source` and `cpp_entry` translate `push!(out, x)` onto a local vector
+  of numbers, so a loop that collects or filters entries no longer needs its
+  final length in advance. Values, errors and static Enzyme gradients are
+  Julia's, also for empty input, and `n` appends take time proportional to
+  `n`. The vector must be one the same function body made, and it may have
+  one name only until its last `push!` has run. Other uses, such as `push!`
+  onto an input or a second name for a vector that still grows, raise
+  `CppEmissionError`: a C++ array value holds its own length, so the second
+  name would miss later entries. See
+  [C++ vectors that grow](docs/src/cpp-growth.md).
+
+## 0.2.84
+
+- `cpp_source` and `cpp_entry` gave wrong values, with no error, since 0.2.81
+  for a read of a transposed matrix that keeps both axes and has a vector of
+  positions or a Boolean vector among its indices (`B'[rows, :]`,
+  `B'[:, cols]`, `B'[keep, :]`): the result had its rows and columns
+  exchanged. It now has Julia's shape and entries. Reads that keep one axis
+  (`B'[i, cols]`), and reads of a matrix that is not transposed, were right.
+- `Matrix{E}(transpose(M))` with another element type than `M`'s converts the
+  entries in generated C++. It kept them unconverted, which the portable
+  runtime's C++ did not compile.
+
 ## 0.2.83
 
 - `prepare_nonallocating` accepts a named tuple argument of more than 32 fields

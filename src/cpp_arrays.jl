@@ -40,7 +40,7 @@ function _cpp_matrix_ref(ctx, array, indices)
 end
 function _cpp_matrix_at(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
-    any(i -> _cpp_is_slice_index(i) || _cpp_is_array_index(i), indices) && return _cpp_slice(ctx, array, indices)
+    any(_cpp_keeps_axis, indices) && return _cpp_slice(ctx, array, indices)
     indices = _cpp_scalar_indices(ctx, array, indices)
     _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
               eltype(array.T))
@@ -104,7 +104,7 @@ function _cpp_slice(ctx, array, indices)
     foreach(_ -> _cpp_line!(child, "}"), kept)
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+    _cpp_built(ctx, child.lines, R)
 end
 
 # The axes of `a[I...]` with a colon or unit range among its indices, shared by
@@ -122,7 +122,7 @@ function _cpp_slice_axes!(ctx, array, indices; gather = false)
     # read checks it. Beside another kept axis, which may be empty, and along an
     # axis past the array's rank, which no element read indexes, the positions
     # are checked on their own.
-    several = count(i -> _cpp_is_slice_index(i) || _cpp_is_array_index(i), indices) > 1
+    several = count(_cpp_keeps_axis, indices) > 1
     for (d, index) in enumerate(indices)
         if gather && !several && d <= ndims(array.T) && _cpp_is_gather_index(index)
             gathers[d] = _cpp_positions!(ctx, index, "")
@@ -332,6 +332,8 @@ _cpp_is_gather_index(index) = index isa _CppValue && index.T <: AbstractVector &
 # is true.
 _cpp_is_array_index(index) = _cpp_is_gather_index(index) ||
     (index isa _CppValue && index.T <: AbstractVector && eltype(index.T) === Bool)
+# An index whose axis a read keeps: every one but an integer.
+_cpp_keeps_axis(index) = _cpp_is_slice_index(index) || _cpp_is_array_index(index)
 
 # The positions an array index selects along an axis of `extent` entries, as
 # the name of an integer vector. A mask must have one entry per entry of the
@@ -407,7 +409,7 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
+    owned ? _cpp_built(ctx, child.lines, R) : _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
 end
 
 # A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
@@ -475,7 +477,7 @@ function _cpp_call(ctx, ::_GatheredRowSum{First,Flatten}, args) where {First,Fla
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     S = matrix ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, S), S, true)
+    _cpp_built(ctx, child.lines, S)
 end
 
 # Stack a vector of equally sized vectors. The inserted dimension is runtime
@@ -511,7 +513,7 @@ function _cpp_stack(ctx, args, kw)
     _cpp_line!(child, "}")
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Matrix{E}), Matrix{E}, true)
+    _cpp_built(ctx, child.lines, Matrix{E})
 end
 
 # A vector vcat and a column-major hcat both append each operand as one
@@ -583,7 +585,7 @@ function _cpp_cat(ctx, op, args)
     stacked && _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     T = horizontal || stacked ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, T), T, true)
+    _cpp_built(ctx, child.lines, T)
 end
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The
@@ -603,7 +605,7 @@ function _cpp_range_vector(ctx, value)
     _cpp_store!(child, out, k, "static_cast<$type>(rk_cpp::at($r, $k))")
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+    _cpp_built(ctx, child.lines, Vector{E})
 end
 
 # `all(v)` and `any(v)` of a Boolean vector, as Julia's: `true` and `false`
