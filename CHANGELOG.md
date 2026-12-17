@@ -24,14 +24,15 @@ are recorded in the git history only.
 
 ## 0.2.83
 
-- `ifelse` of two float literals under a condition JAX traces, such as
-  `ifelse(isfinite(x), 0.0, NaN)`, now has the module's float type in a
-  `jax_source(...; float_type = Float32)` module. It was float64 under JAX's
-  64-bit mode, so as the value of a lazy branch's arm it raised `TypeError:
-  cond branches must have equal output types`: a beta-binomial density was one
-  such program. The same holds for a broadcast `ifelse.(mask, 0.0, 1.0)`, for a
-  literal beside a traced integer, and for a `Float32` program's default
-  module. Float64 modules are unchanged.
+- A float that a `jax_source(...; float_type = Float32)` module computes with
+  no float operand but literals now has the module's float type: `ifelse` of
+  two float literals under a condition JAX traces (`ifelse(isfinite(x), 0.0,
+  NaN)`, also broadcast), and arithmetic of a literal with a `Bool` or an
+  integer vector (`(x > 0) * 0.5`, `(x > 0) / 2`, `k .* 0.5`, `k .+ 0.5`).
+  It was float64 under JAX's 64-bit mode, so as the value of a lazy branch's
+  arm it raised `TypeError: cond branches must have equal output types`: a
+  beta-binomial density was one such program. A `Float32` program's default
+  module types such a literal as float32 too. Float64 modules are unchanged.
 
 ## 0.2.82
 

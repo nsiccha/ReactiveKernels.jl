@@ -331,13 +331,27 @@ end
     total = sum(terms)
     return total
 end
+# Arithmetic whose only float operand is a literal, beside a `Bool` or an
+# integer vector, scalar and broadcast.
+@kernel jax_float_mask_scale(a::Float64, x::Float64) = begin
+    total = a > 0 ? (x > 0) * 0.5 + (x > 1) / 2 : exp(x) + a
+    return total
+end
+@kernel jax_float_count_scale(a::Float64, k::Vector{Int}, x::Vector{Float64}) = begin
+    total = a > 0 ? sum(k .* 0.5) + sum(k .+ 0.5) + sum((x .> 0) .* 0.25) : sum(x) + a
+    return total
+end
 # A `Float32` program's, in its default (64-bit) module.
 @kernel jax_float32_choice_arm(a::Float32, x::Float32) = begin
     total = a > 0 ? ifelse(isfinite(x), 0.25f0, NaN32) : exp(x) + a
     return total
 end
+@kernel jax_float32_count_scale(a::Float32, n::Int) = begin
+    total = a > 0 ? n * 0.5f0 : exp(a)
+    return total
+end
 
-@testset "jax_source: ifelse of float literals is float32" begin
+@testset "jax_source: a float of literals, integers and Bools is float32" begin
     choice64 = string(jax_source(jax_float_choice_arm; want = :total))
     choice32 = string(jax_source(jax_float_choice_arm; want = :total, float_type = Float32))
     # The float64 module keeps its literals; the float32 one types one of them.
@@ -353,7 +367,9 @@ end
                               (jax_float_choice_nested, ((1.5, 2.0), (1.5, 0.5), (1.5, -1.0))),
                               (jax_float_choice_integer, ((1.5, 3), (1.5, 1), (-1.5, 3))),
                               (jax_float_choice_broadcast, ((1.5, x), (-1.5, x))),
-                              (jax_float_choice_rows, ((1.5, rows), (-1.5, rows))))
+                              (jax_float_choice_rows, ((1.5, rows), (-1.5, rows))),
+                              (jax_float_mask_scale, ((1.5, 2.0), (1.5, 0.5), (-1.5, 2.0))),
+                              (jax_float_count_scale, ((1.5, [0, 2, 5], x), (-1.5, [0, 2, 5], x))))
             native = prepare(spec; want = :total)
             src32 = jax_source(spec; want = :total, float_type = Float32)
             src64 = jax_source(spec; want = :total)
@@ -369,12 +385,14 @@ end
                 @test r.grad ≈ r.reference_grad rtol = 1e-5
             end
         end
-        literal = jax_source(jax_float32_choice_arm; want = :total)
-        native = prepare(jax_float32_choice_arm; want = :total)
-        for a in (1.5f0, -1.5f0)
-            r = rk_jax_float32(literal, nothing, :kernel, (a, 2.0f0))
-            @test r.x64 && !r.f64 && r.dtype == "float32"
-            @test r.value ≈ native(a, 2.0f0) rtol = 1e-6
+        for (spec, rest) in ((jax_float32_choice_arm, 2.0f0), (jax_float32_count_scale, 3))
+            literal = jax_source(spec; want = :total)
+            native = prepare(spec; want = :total)
+            for a in (1.5f0, -1.5f0)
+                r = rk_jax_float32(literal, nothing, :kernel, (a, rest))
+                @test r.x64 && !r.f64 && r.dtype == "float32"
+                @test r.value ≈ native(a, rest) rtol = 1e-6
+            end
         end
     end
 end

@@ -6923,7 +6923,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     args = _jax_float_operands(ctx, f, args)
     args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
-    args = _jax_choice_operands(ctx, f, args)
+    args = _jax_literal_operands(ctx, f, args)
     if haskey(_JAX_INFIX, f)
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
@@ -6959,14 +6959,15 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     _jax_result(f, args, name * "(" * _jax_args(args) * ")")
 end
 
-# A float that a float32 module computes from traced integers alone (`log(k)`,
-# `i / j`, `0.5 * k`) would be JAX's default float, float64 under 64-bit
-# mode: the integers are cast to the module's float first, as Julia's
-# promotion makes them `Float64`, the module's float type. A float operand
-# beside them (`x ^ n`) keeps them integers.
+# A float that a float32 module computes from traced integers or `Bool`s
+# alone (`log(k)`, `i / j`, `0.5 * k`, `(x > 0) / 2`) would be JAX's default
+# float, float64 under 64-bit mode: they are cast to the module's float
+# first, as Julia's promotion makes them `Float64`, the module's float type.
+# A float operand beside them (`x ^ n`) keeps them integers, and `ifelse`
+# keeps its condition (`_jax_literal_operands` types its values).
 function _jax_float_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
-    ctx.host === nothing && _jax_float_type() !== Float64 || return args
-    integer(a) = (E = _jax_eltype(a.T); E isa Type && E <: Integer && !(E <: Bool))
+    ctx.host === nothing && _jax_float_type() !== Float64 && f !== ifelse || return args
+    integer(a) = (E = _jax_eltype(a.T); E isa Type && E <: Integer)
     any(a -> !a.static && integer(a), args) || return args
     all(a -> a.static || integer(a), args) || return args
     T = _jax_return_type(f, [a.T isa Type ? a.T : Any for a in args])
@@ -7001,21 +7002,31 @@ function _jax_bool_operands(f, args::Vector{_PyVal})
     end
 end
 
-# `ifelse` of float literals under a traced condition (`ifelse(isfinite(x),
-# 0.0, NaN)`) has no operand with a float dtype: `jnp.where` gives JAX's
-# default float, float64 under 64-bit mode, where `jax.lax.cond` refuses it
-# beside a float32 arm. Where the values' float dtype is another (a float32
-# module, a `Float32` program), one literal takes it, as a branch's does
-# (`_jax_selection`). A traced integer beside a literal follows the literal.
-function _jax_choice_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
-    f === ifelse && length(args) == 3 && ctx.host === nothing && !args[1].static || return args
+# An operation whose float operands are all literals (`ifelse(isfinite(x),
+# 0.0, NaN)`, `(x > 0) * 0.5`, `k .+ 0.5` of an integer vector) has no
+# operand with a float dtype: JAX gives its value its default float, float64
+# under 64-bit mode, which `jax.lax.cond` refuses beside a float32 arm and a
+# loop refuses as a float32 carry. Where Julia's value is a float of another
+# dtype (a float32 module, a `Float32` program), one scalar literal takes it,
+# as a static branch arm does (`_jax_static_arm_dtype`), and a traced integer
+# or `Bool` beside it follows it. `ifelse`'s condition only selects.
+const _JAX_LITERAL_FLOAT_OPERATIONS = (ifelse, (+), (-), (*), (/), (^), min, max)
+function _jax_literal_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
+    ctx.host === nothing && f in _JAX_LITERAL_FLOAT_OPERATIONS && any(a -> !a.static, args) ||
+        return args
+    f === ifelse && length(args) != 3 && return args
+    values = f === ifelse ? (2, 3) : Tuple(eachindex(args))
     E = map(a -> _jax_eltype(a.T), args)
-    all(k -> E[k] isa Type && E[k] <: Real && (args[k].static || E[k] <: Integer), 2:3) || return args
+    all(k -> E[k] isa Type && E[k] <: Real && (args[k].static || E[k] <: Integer), values) ||
+        return args
     # A scalar literal: a static array keeps its layout fields.
     literal(a) = a.static && a.T isa Type && a.T <: AbstractFloat
-    k = literal(args[2]) ? 2 : literal(args[3]) ? 3 : 0
+    k = something(findfirst(k -> literal(args[k]), values), 0)
     k == 0 && return args
-    dtype = _jax_static_arm_dtype(promote_type(E[2], E[3]))
+    k = values[k]
+    R = f === ifelse ? promote_type(E[2], E[3]) :
+        _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
+    dtype = R isa Type ? _jax_static_arm_dtype(R) : nothing
     dtype === nothing && return args
     typed = copy(args)
     typed[k] = _PyVal("jnp.asarray(" * args[k].code * ", dtype=" * dtype * ")", args[k].T)
@@ -9477,7 +9488,7 @@ _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = fa
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
     _jax_check_label_order(ctx, f, args)
     any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
-    args = _jax_choice_operands(ctx, f, args)
+    args = _jax_literal_operands(ctx, f, args)
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).
