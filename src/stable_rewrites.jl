@@ -1784,6 +1784,8 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
         return Expr(:(=), ex.args[1], _rw_expr(ex.args[2], ctx, env))
     elseif head === :local
         return Expr(:local, Any[_rw_expr(a, ctx, env) for a in ex.args]...)
+    elseif head === :call && !isempty(ex.args) && _rw_first_cell_call(ex.args[1])
+        return Expr(:call, Any[_rw_first_cell_program(a, ctx) for a in ex.args]...)
     elseif head === :call && !isempty(ex.args)
         arm = _rw_arm_view(ctx, ex.args[1], Any[ex.args[2:end]...], env)
         rewritten = arm !== nothing ? _rw_resolve_view_rule(arm, ctx, env) :
@@ -1796,6 +1798,17 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
         return Expr(ex.head, ex.args[1], Any[_rw_expr(a, ctx, env) for a in ex.args[2:end]]...)
     end
     Expr(head, Any[_rw_expr(a, ctx, env) for a in ex.args]...)
+end
+
+# The calls ahead of a plate's loop that take the first cell's statements as
+# programs (`_plate_hoist_guard_call`). The programs compute what the cells
+# compute, so they are rewritten as the cells are, each in its own scope.
+_rw_first_cell_call(callee) = callee isa GlobalRef && callee.mod === @__MODULE__() &&
+    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead)
+_rw_first_cell_program(x, ::_RwContext) = x
+function _rw_first_cell_program(program::_PlateProgram, ctx::_RwContext)
+    ast = _stable_rewrites(program.ast, ctx.recipes; ctx.hoisted, ctx.parts, ctx.vectorize_cells)
+    ast === program.ast ? program : _PlateProgram(ast, program.axes, program.always_inline)
 end
 
 # A block's statements in order, each after the definitions before it.

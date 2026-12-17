@@ -128,6 +128,81 @@ end
     total::Float64 = sum(cells)
 end
 
+# A pure per-row statement that may throw (`log(yi)`) ahead of throwing shared
+# work (`log(sigma)`): the first cell runs up to the shared work ahead of the
+# cell loop (`late_prologue`), and the loop stays a vector loop.
+@kernel log_prefix(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        ly = log(yi)
+        -0.5 * ((ly - mu) / sigma)^2 - log(sigma) - ly
+    end
+    total::Float64 = sum(cells)
+end
+
+# The same with a per-row statement that has an effect, which runs once per
+# cell: the shared work stays at the first cell inside the loop.
+@kernel log_prefix_counted(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        ly = counted_log(yi)
+        -0.5 * ((ly - mu) / sigma)^2 - log(sigma) - ly
+    end
+    total::Float64 = sum(cells)
+end
+
+# An array read ahead of throwing shared work, as a group lookup is.
+@kernel lookup_prefix(y::Vector{Float64}, g::Vector{Int}, alpha::Vector{Float64},
+                      sigma::Float64) = begin
+    cells = plate(y, g, Ref(alpha)) do yi, gi, a
+        mu = a[gi]
+        -0.5 * ((yi - mu) / sigma)^2 - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
+# Shared work behind a statement of a cell that holds a plate. The statement
+# ahead reads one entry (`nested_late_entry`), raises on its own condition
+# (`nested_late_ordered`), or computes an array and runs a plate
+# (`nested_late_array`).
+@kernel nested_late_entry(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        entry = xs[1]
+        scale = counted_log(t)
+        root::Float64 = sqrt(scale)
+        inner = plate(xs) do xi
+            xi * scale + root
+        end
+        sum(inner) + entry
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_late_ordered(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        entry = xs[1] < 0.0 ? throw(ArgumentError("negative entry")) : xs[1]
+        scale = log(t)
+        inner = plate(xs) do xi
+            xi * scale
+        end
+        sum(inner) + entry
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_late_array(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        shifted = xs .+ t
+        squares = plate(shifted) do s
+            s^2
+        end
+        scale = counted_log(t)
+        inner = plate(shifted) do s
+            s * scale
+        end
+        sum(inner) + sum(squares)
+    end
+    total::Float64 = sum(cells)
+end
+
 @kernel nested_outer_counted(groups::Vector{Vector{Float64}}, t::Float64) = begin
     cells = plate(groups) do xs
         scale = counted_exp(-t)
@@ -268,6 +343,15 @@ function ordered_reference(y, t)
     total
 end
 
+function log_prefix_reference(y, mu, sigma)
+    total = 0.0
+    for yi in y
+        ly = log(yi)
+        total += -0.5 * ((ly - mu) / sigma)^2 - log(sigma) - ly
+    end
+    total
+end
+
 function norm_like_reference(y, mu, sigma)
     total = 0.0
     for yi in y
@@ -326,12 +410,12 @@ end
     k_norm([1.0], 0.0, 1.5)
     ast = string(k_norm.ast)
     @test occursin("_plate_simd_cells", ast)
-    @test !occursin("first_coordinate", ast)
+    @test !occursin("plate_first#", ast)
     k_mu = prepare(norm_like_computed_mu; want = :total)
     k_mu([1.0 2.0; 3.0 4.0], [1.0, 2.0], [0.5, -0.25], 1.5)
     ast_mu = string(k_mu.ast)
     @test occursin("_plate_simd_cells", ast_mu)
-    @test !occursin("first_coordinate", ast_mu)
+    @test !occursin("plate_first#", ast_mu)
     k_norm_c = prepare(norm_like_counted; want = :total)
     for y in ROWS, sigma in (-0.5, 1.5)
         if !isempty(y) && sigma < 0
@@ -398,6 +482,118 @@ end
         @test k_ni(g, 0.2) ≈ expected
         @test NATIVE_CALLS[] == count(!isempty, g)
     end
+end
+
+@testset "A pure per-row statement that may throw keeps the vector loop and first-cell error order" begin
+    # Exceptions keep the order of the cells as written (CONTRIBUTING, "Lazy
+    # branches"; first-cell order, todo 0oxwj1g), and shared work behind a
+    # statement that may only throw leaves the cell loop a vector loop: kept at
+    # the first cell inside the loop, it made such a plate's gradient 24 to 32%
+    # slower at 5,000 rows (todo 014kjrq).
+    k = prepare(log_prefix; want = :total)
+    k([1.0], 0.0, 1.5)
+    ast = string(k.ast)
+    @test occursin("_plate_simd_cells", ast)
+    @test !occursin("plate_first#", ast)
+    let op = only(r.op for r in k.plan.recipes if r.op isa ReactiveKernels._AuthoredPlateOp)
+        sp = ReactiveKernels._split_plate_invariants(
+            op.kernel.plan, (nothing, Float64, Float64); all_types = (Float64, Float64, Float64))
+        @test !isempty(sp.late_shared)
+        @test sp.late_prologue
+    end
+    raised(f) = try
+        (:ok, f())
+    catch e
+        (:err, e)
+    end
+    for (y, sigma) in ((Float64[], -0.5), ([2.0], 1.5), ([-1.0, 2.0], -0.5), ([1.0, -2.0], -0.5),
+                       ([1.0, -2.0], 0.5), ([0.3, 1.5, 2.1], 0.7), (fill(0.25, 257), 0.7))
+        expected = raised(() -> log_prefix_reference(y, 0.25, sigma))
+        actual = raised(() -> k(y, 0.25, sigma))
+        @test first(actual) === first(expected)
+        if first(expected) === :ok
+            @test last(actual) ≈ last(expected)
+        else
+            # Which statement raised: the cell's `log(yi)` or the shared `log(sigma)`.
+            @test last(actual) isa DomainError && last(actual).val === last(expected).val
+        end
+    end
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), [0.3, 1.5, 2.1], 0.25, 0.7;
+                    active = (:mu, :sigma))
+    for y in (Float64[], [0.3, 1.5, 2.1])
+        v, (dmu, dsigma) = ad_value_and_gradient(ad, y, 0.25, 0.7)
+        zs = (log.(y) .- 0.25) ./ 0.7
+        @test v ≈ log_prefix_reference(y, 0.25, 0.7)
+        @test dmu ≈ sum(zs; init = 0.0) / 0.7
+        @test dsigma ≈ sum(abs2, zs; init = 0.0) / 0.7 - length(y) / 0.7
+    end
+    kc = prepare(log_prefix_counted; want = :total)
+    kc([1.0], 0.0, 1.5)
+    @test occursin("plate_first#", string(kc.ast))
+    for y in ROWS
+        all(>(0), y) || continue
+        NATIVE_CALLS[] = 0
+        @test kc(y, 0.25, 0.7) ≈ log_prefix_reference(y, 0.25, 0.7)
+        @test NATIVE_CALLS[] == length(y)
+    end
+end
+
+@testset "An array read ahead of shared work keeps the vector loop and first-cell error order" begin
+    k = prepare(lookup_prefix; want = :total)
+    alpha = [0.1, -0.4, 0.25]
+    y, g = [0.3, -0.2, 0.9, 0.0], [1, 3, 3, 2]
+    @test k(y, g, alpha, 0.7) ≈ sum(@. -0.5 * ((y - alpha[g]) / 0.7)^2 - log(0.7))
+    ast = string(k.ast)
+    @test occursin("_plate_simd_cells", ast)
+    @test !occursin("plate_first#", ast)
+    @test k(Float64[], Int[], alpha, -0.7) == 0.0
+    @test_throws BoundsError k(y, [4, 1, 1, 1], alpha, -0.7)
+    @test_throws DomainError k(y, [1, 4, 1, 1], alpha, -0.7)
+    @test_throws BoundsError k(y, [1, 4, 1, 1], alpha, 0.7)
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), y, g, alpha, 0.7;
+                    active = (:alpha, :sigma))
+    v, (dalpha, dsigma) = ad_value_and_gradient(ad, y, g, alpha, 0.7)
+    z = (y .- alpha[g]) ./ 0.7
+    @test v ≈ k(y, g, alpha, 0.7)
+    @test dalpha ≈ [sum(z[g .== i]; init = 0.0) / 0.7 for i in 1:3]
+    @test dsigma ≈ sum(abs2, z) / 0.7 - length(y) / 0.7
+end
+
+@testset "Shared work behind a statement of a cell that holds a plate runs once" begin
+    # Work over shared values that every cell repeats is a bug (user guidance
+    # `plates_hoist_invariants`, RKPPLBench brief 2agdv2).
+    entry_reference(groups, t) = sum(xs -> sum(xs) * log(t) + length(xs) * sqrt(log(t)) + xs[1],
+                                     groups; init = 0.0)
+    array_reference(groups, t) = sum(xs -> sum(x -> (x + t) * log(t) + (x + t)^2, xs; init = 0.0),
+                                     groups; init = 0.0)
+    for (spec, reference, data) in (
+            (nested_late_entry, entry_reference,
+             ([Float64[]][1:0], [[0.5]], [[0.5, -1.0], [2.0], [0.1, 0.2, 0.3]])),
+            (nested_late_array, array_reference,
+             ([Float64[]][1:0], [Float64[]], [[0.5]], [[0.5, -1.0], Float64[], [0.1, 0.2, 0.3]])))
+        k = prepare(spec; want = :total)
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), data[end], 1.7; active = :t)
+        for groups in data
+            NATIVE_CALLS[] = 0
+            @test k(groups, 1.7) ≈ reference(groups, 1.7)
+            @test NATIVE_CALLS[] == Int(!isempty(groups))
+            v, dt = ad_value_and_gradient(ad, groups, 1.7)
+            @test v ≈ reference(groups, 1.7)
+            h = 1e-6
+            @test dt ≈ (reference(groups, 1.7 + h) - reference(groups, 1.7 - h)) / 2h rtol = 1e-7
+        end
+        @test k(data[1], -1.7) == 0.0
+        @test_throws DomainError k(data[end], -1.7)
+    end
+    # The first cell raises first, as written, where its own statements are
+    # proven free of effects.
+    k = prepare(nested_late_ordered; want = :total)
+    @test k([[0.5, 1.0], [2.0]], 1.7) ≈ 3.5 * log(1.7) + 2.5
+    @test k([Float64[]][1:0], -1.0) == 0.0
+    @test_throws ArgumentError k([[-0.5], [2.0]], -1.0)
+    @test_throws DomainError k([[0.5], [-2.0]], -1.0)
+    @test_throws ArgumentError k([[0.5], [-2.0]], 1.7)
+    @test_throws BoundsError k([Float64[]], -1.0)
 end
 
 const CPP_LOG_COUNTER = raw"""
@@ -724,6 +920,85 @@ end
             end
         end
     end
+end
+
+
+# `log(level)` is `yi` after the stable rewrites, which read `level`'s definition
+# across the statements, and `Inf` as written at 800.
+@kernel rewritten_prefix(y::Vector{Float64}, alpha::Vector{Float64}, sigma::Float64) = begin
+    cells = plate(y, Ref(alpha)) do yi, a
+        level = exp(yi)
+        k = round(Int, log(level))
+        mu = a[k]
+        mu - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
+@testset "The first cell ahead of shared work is rewritten as the cells are" begin
+    alpha = collect(1.0:900.0)
+    k = prepare(rewritten_prefix; want = :total)
+    @test k([800.0, 3.0], alpha, 1.0) == 803.0
+    @test_throws BoundsError k([1000.0, 3.0], alpha, -1.0)
+end
+
+# Declared shared work of a cell that holds a plate converts as written, whether
+# it is the cell's first statement or stands behind one that may throw.
+@kernel nested_declared(groups::Vector{Vector{Float64}}, n::Vector{Int}) = begin
+    cells = plate(groups) do xs
+        s::Float64 = sum(n)
+        inner = plate(xs) do x
+            x + (s isa Float64 ? 0.0 : 1000.0)
+        end
+        sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel nested_late_declared(groups::Vector{Vector{Float64}}, w::Vector{Float64}) = begin
+    cells = plate(groups) do xs
+        start = xs[1]
+        s::Int = sum(w)
+        inner = plate(xs) do x
+            x + s
+        end
+        sum(inner) + start
+    end
+    total::Float64 = sum(cells)
+end
+
+# The cell's argument check comes first in it. Over untyped groups nothing
+# proves the check, so the shared work stays behind it.
+@kernel checked_cell(xs::Vector{Float64}, t::Float64) = begin
+    entry = first(xs)
+    scale = log(t)
+    inner = plate(xs) do xi
+        xi * scale
+    end
+    out = sum(inner) + entry
+end
+@kernel nested_checked(groups::Vector{Any}, t::Float64) = begin
+    cells = plate(groups) do g
+        r = checked_cell(g, t)
+        r
+    end
+    total = sum(cells)
+end
+
+@testset "Shared work stays behind a cell's unproven argument check" begin
+    # Untyped groups dispatch at run time, which `prepare` warns about.
+    k = @test_logs (:warn,) match_mode = :any prepare(nested_checked; want = :total)
+    @test k(Any[[1.0, 2.0]], 2.0) ≈ 3.0 * log(2.0) + 1.0
+    @test_throws DomainError k(Any[[1.0, 2.0]], -1.0)
+    @test_throws MethodError k(Any[Float32[1, 2]], 2.0)
+    @test_throws MethodError k(Any[Float32[1, 2]], -1.0)
+end
+
+@testset "Declared shared work of a cell that holds a plate is converted" begin
+    groups = [[1.0, 2.0], [3.0]]
+    @test prepare(nested_declared; want = :total)(groups, [1, 2]) == 6.0
+    k = prepare(nested_late_declared; want = :total)
+    @test k(groups, [1.0, 1.0]) == 16.0
+    @test_throws InexactError k(groups, [1.0, 0.5])
 end
 
 end

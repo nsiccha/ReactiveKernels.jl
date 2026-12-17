@@ -183,3 +183,23 @@ end
     end
     nothing
 end
+
+# Whether the first cell's own statements (`prefix`), which a plate runs ahead
+# of its loop and again in it, are free of effects for the methods of `world`:
+# running them once more is then unobservable but for what they raise.
+function _plate_first_cell_repeatable_generator(world::UInt, source, self, prefix, args)
+    @nospecialize
+    work = _plate_condition_effects(Tuple{prefix,args...}, world; allow_type = true)
+    repeatable = work !== nothing && Core.Compiler.is_effect_free(work.effects) &&
+        Core.Compiler.is_terminates(work.effects)
+    _plate_effects_answer(world, source, (:prefix, :args), (work,), repeatable)
+end
+@_custom_generated _plate_first_cell_repeatable_generator function _plate_first_cell_repeatable(prefix, args...) end
+# Whether the plate runs `prefix` ahead of its loop and of the shared work
+# `invariants` behind it. Where it must not, the guard keeps the first cell's
+# order. A constant for the methods Julia compiles the plate with.
+@inline function _plate_first_cell_ahead(invariants::I, prefix::P, args::Vararg{Any,N}) where {I,P,N}
+    _plate_first_cell_repeatable(prefix, args...) && return true
+    _plate_hoist_guard(invariants, prefix, args...)
+    false
+end

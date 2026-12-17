@@ -17,6 +17,13 @@ struct _PlateInvariantSplit
     outputs::Vector{Value}
     moved::Vector{Int}
     late_shared::Set{Int}
+    # Every recipe of the cell ahead of the last `late_shared` one is free of
+    # observable effects and terminating, though it may throw
+    # (`_plate_recipe_pure`). The first cell's recipes up to the late ones can
+    # then run once ahead of the cell loop, the late ones after them, and the
+    # loop afterwards: the first cell raises what it raises as written, and
+    # what it computes again in the loop is unobservable.
+    late_prologue::Bool
 end
 
 struct _HoistedPlateOp{P<:_AuthoredPlateOp}
@@ -30,12 +37,16 @@ _unwrap_plate_op(op::_HoistedPlateOp) = op.plate
 
 # Proven pure and nonthrowing for the given concrete argument types: safe to
 # reorder across earlier or later per-row computations without altering
-# observable effects or first-cell exception order.
-function _plate_pure_nothrow(f, Ts)
+# observable effects or first-cell exception order. With `nothrow = false`,
+# proven free of effects though it may throw: evaluating it once more is
+# unobservable but for the exception it raises. Its value is not read then, so
+# it need not be proven consistent, which reading an array (`alpha[g]`) never is.
+# The termination proof leaves out loops, whose work would not be small.
+function _plate_pure_nothrow(f, Ts; nothrow::Bool = true)
     try
         eff = Base.infer_effects(f, Ts)
-        Core.Compiler.is_nothrow(eff) && Core.Compiler.is_effect_free(eff) &&
-            Core.Compiler.is_consistent(eff) && Core.Compiler.is_terminates(eff)
+        Core.Compiler.is_effect_free(eff) && Core.Compiler.is_terminates(eff) &&
+            (!nothrow || (Core.Compiler.is_nothrow(eff) && Core.Compiler.is_consistent(eff)))
     catch
         false
     end
@@ -56,7 +67,7 @@ function _plate_recipe_output_type(r::Recipe, input_types)
     T
 end
 
-function _plate_recipe_pure_nothrow(r::Recipe, input_types)
+function _plate_recipe_pure_nothrow(r::Recipe, input_types; nothrow::Bool = true)
     r.effectful && return false
     r.op isa _BoundConstant && return true
     r.op isa _LoweredOnlyOp && return false
@@ -70,15 +81,16 @@ function _plate_recipe_pure_nothrow(r::Recipe, input_types)
     end
     input_types !== nothing && all(T -> T isa Type && isconcretetype(T), input_types) ||
         return false
-    _plate_pure_nothrow(r.op, input_types) || return false
+    _plate_pure_nothrow(r.op, input_types; nothrow) || return false
     if typed_local
         D = out.declaration.type
         T = _plate_movable_return_type(r.op, input_types)
         (isconcretetype(D) && isconcretetype(T) &&
-         _plate_pure_nothrow(Base.convert, (Type{D}, T))) || return false
+         _plate_pure_nothrow(Base.convert, (Type{D}, T); nothrow)) || return false
     end
     true
 end
+_plate_recipe_pure(r::Recipe, input_types) = _plate_recipe_pure_nothrow(r, input_types; nothrow = false)
 
 # Split a plate cell's `Plan` into hoisted `shared` recipes and a residual `row`
 # plan.
@@ -102,7 +114,8 @@ end
 # or this recipe is itself proven pure and nonthrowing. A shared recipe blocked
 # only by `prefix_has_effect` (and its downstream shared-only dependents) is
 # recorded in `late_shared` and kept in `row` in plan order so first-cell error
-# and effect order is preserved.
+# and effect order is preserved. `late_prologue` records whether every per-row
+# recipe ahead of the last late one is pure though it may throw.
 function _split_plate_invariants(p::Plan, shared_types;
                                  all_types = nothing,
                                  proven = nothing,
@@ -130,8 +143,14 @@ function _split_plate_invariants(p::Plan, shared_types;
     isempty(shared_have_ids) && return nothing
     want_ids = Set(cid(v) for v in p.want)
     prefix_has_effect = false
+    # An earlier per-row recipe may have an observable effect, not only throw.
+    prefix_impure = false
+    late_prologue = true
     moved = Int[]
     late_shared = Set{Int}()
+    # The cell's own types for `r`'s inputs, or `nothing`.
+    blocking!(r, types) = prefix_impure || _plate_recipe_pure(r, types) || (prefix_impure = true)
+    late!(index) = (push!(late_shared, index); prefix_impure && (late_prologue = false))
     shared_only_ids = copy(shared_have_ids)
     recipe_index = 0
     prefix, residual, _ = _partial_split(p, shared_have_ids, Set{Int}()) do r, prefix_owned
@@ -155,11 +174,12 @@ function _split_plate_invariants(p::Plan, shared_types;
                 push!(shared_only_ids, out_id)
                 return true
             elseif type_ok && result_ok
-                push!(late_shared, recipe_index)
+                late!(recipe_index)
                 push!(shared_only_ids, out_id)
                 return false
             else
-                r_pure_nothrow || (prefix_has_effect = true)
+                r_pure_nothrow || (prefix_has_effect = true;
+                                   blocking!(r, concrete_inputs ? in_types : nothing))
                 return false
             end
         elseif pure_single && all(v -> cid(v) in shared_only_ids, r.inputs)
@@ -170,23 +190,25 @@ function _split_plate_invariants(p::Plan, shared_types;
             type_ok = (!require_concrete || (T isa Type && isconcretetype(T))) && output_allowed(T)
             result_ok = allow_result || !(out_id in want_ids)
             if type_ok && result_ok
-                push!(late_shared, recipe_index)
+                late!(recipe_index)
                 push!(shared_only_ids, out_id)
             else
                 _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing) ||
-                    (prefix_has_effect = true)
+                    (prefix_has_effect = true;
+                     blocking!(r, concrete_inputs ? in_types : nothing))
             end
             return false
         elseif !r.effectful && !(r.op isa _BoundConstant) &&
                 !_partial_written_literal(r) &&
                 all(v -> cid(v) in shared_only_ids, r.inputs)
             if prefix_has_effect
-                push!(late_shared, recipe_index)
+                late!(recipe_index)
             end
             foreach(v -> push!(shared_only_ids, cid(v)), r.outputs)
             row_pure_nothrow = length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&
                 _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing)
-            row_pure_nothrow || (prefix_has_effect = true)
+            row_pure_nothrow || (prefix_has_effect = true;
+                                 prefix_impure = true)
             if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
                 T = _plate_recipe_output_type(r, in_types)
                 T isa Type && isconcretetype(T) && (value_types[cid(only(r.outputs))] = T)
@@ -196,7 +218,11 @@ function _split_plate_invariants(p::Plan, shared_types;
             row_pure_nothrow = !r.effectful && !(r.op isa _LoweredOnlyOp) &&
                 length(r.outputs) == 1 &&
                 _plate_recipe_pure_nothrow(r, concrete_inputs ? in_types : nothing)
-            row_pure_nothrow || (prefix_has_effect = true)
+            row_pure_nothrow || (prefix_has_effect = true;
+                                 !r.effectful && !(r.op isa _LoweredOnlyOp) &&
+                                     length(r.outputs) == 1 ?
+                                     blocking!(r, concrete_inputs ? in_types : nothing) :
+                                     (prefix_impure = true))
             if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
                 T = _plate_recipe_output_type(r, in_types)
                 T isa Type && isconcretetype(T) && (value_types[cid(only(r.outputs))] = T)
@@ -212,7 +238,26 @@ function _split_plate_invariants(p::Plan, shared_types;
     # possibly unused when a rewrite bypasses them.
     shared = Plan(g, have, Value[], prefix, p.producer, p.cost, p.candidates, InputCheck[])
     row = Plan(g, [p.have; outputs], p.want, residual, p.producer, p.cost, p.candidates, p.checks)
-    _PlateInvariantSplit(shared, row, outputs, moved, late_shared)
+    _PlateInvariantSplit(shared, row, outputs, moved, late_shared,
+                         late_prologue && !isempty(late_shared))
+end
+
+# The `late_shared` recipes of `split` that can leave a cell that holds a plate
+# (`_nested_plate_invariants`), in plan order: each reads shared inputs, moved
+# work or another of these alone. A plate or scan over shared values stays in
+# the cell, with what reads it.
+function _nested_late_invariants(inner::Plan, split::_PlateInvariantSplit)
+    g = inner.graph
+    available = Set(canon_id(g, v.id) for v in Iterators.flatten((split.shared.have, split.outputs)))
+    late = Int[]
+    for i in sort!(collect(split.late_shared))
+        r = inner.recipes[i]
+        !(r.op isa _LoweredOnlyOp) && length(r.outputs) == 1 &&
+            all(v -> canon_id(g, v.id) in available, r.inputs) || continue
+        push!(late, i)
+        push!(available, canon_id(g, only(r.outputs).id))
+    end
+    late
 end
 
 _plate_default_shared_input(j::Int, atomic, T) =
@@ -263,11 +308,13 @@ function _hoist_plan_plates(p::Plan, input_types;
             if has_moved || hoisted_row !== row_plan
                 final_split = has_moved ?
                     _PlateInvariantSplit(split.shared, hoisted_row, split.outputs,
-                                         split.moved, split.late_shared) :
+                                         split.moved, split.late_shared,
+                                         split.late_prologue) :
                     _PlateInvariantSplit(Plan(inner.graph, Value[], Value[], Recipe[],
                                               inner.producer, 0.0, Recipe[], InputCheck[]),
                                          hoisted_row, Value[], Int[],
-                                         split === nothing ? Set{Int}() : split.late_shared)
+                                         split === nothing ? Set{Int}() : split.late_shared,
+                                         split !== nothing && split.late_prologue)
                 new_op = _HoistedPlateOp(op, final_split)
             end
         elseif op isa _LSRegion

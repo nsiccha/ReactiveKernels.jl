@@ -4,6 +4,13 @@ include("fixtures/wide_nested_plates.jl")
 include("type_stability_audit.jl")
 include("prepared_structure.jl")
 
+@kernel zero_axis(a::Float64, b::Float64) = begin
+    cells = plate(a, b) do x, y
+        x * y
+    end
+    return cells
+end
+
 @testset "Nested allocation type queries match the runtime allocation" begin
     RK = ReactiveKernels
     # Include scalar and zero-dimensional operands before the first axis,
@@ -23,8 +30,10 @@ include("prepared_structure.jl")
         expected = typeof(RK._plate_similar_output(marker, Float64, axes))
         @test RK._plate_array_type(Float64, Val(atomic), map(typeof, args)...) === expected
     end
-    @test RK._plate_array_type(Float64, Val(())) === Any
-    @test RK._plate_array_type(Float64, Val(()), Float64) === Any
+    # Without an axis the plate has one cell and returns it as it is.
+    @test RK._plate_array_type(Float64, Val(())) === Float64
+    @test RK._plate_array_type(Float64, Val(()), Float64) === Float64
+    @test prepare(zero_axis)(2.0, 3.0) === 6.0
 
     # Type-only calls in a generated body must fold, including a wide prefix
     # of scalars and an array excluded by the caller's explicit Ref semantics.
