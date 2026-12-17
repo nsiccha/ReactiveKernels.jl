@@ -924,7 +924,7 @@ end
 # a declared type keeps its storage: the pass rewrites no check there.
 function _cell_array_guard_call(ex::Expr)
     call = ex.head === :(=) && length(ex.args) == 2 ? ex.args[2] : ex
-    Meta.isexpr(call, :call) && length(call.args) >= 3 && _rw_first_cell_call(call.args[1]) &&
+    Meta.isexpr(call, :call) && length(call.args) >= 3 && _plate_first_cell_call(call.args[1]) &&
         call.args[2] isa _PlateProgram && call.args[3] isa _PlateProgram ? call : nothing
 end
 

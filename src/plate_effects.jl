@@ -203,3 +203,7 @@ end
     _plate_hoist_guard(invariants, prefix, args...)
     false
 end
+# Whether `callee` names one of the two calls above, which take the first
+# cell's statements as programs (`_plate_hoist_guard_call`).
+_plate_first_cell_call(callee) = callee isa GlobalRef && callee.mod === @__MODULE__() &&
+    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead)
