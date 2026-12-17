@@ -33,7 +33,7 @@ are recorded in the git history only.
   onto an input or a second name for a vector that still grows, raise
   `CppEmissionError`: a C++ array value holds its own length, so the second
   name would miss later entries. See
-  [Vectors that grow](docs/src/cpp-arrays.md#Vectors-that-grow).
+  [C++ vectors that grow](docs/src/cpp-growth.md).
 
 ## 0.2.84
 

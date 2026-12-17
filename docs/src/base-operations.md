@@ -78,8 +78,8 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   an element type `Vector{Float64}(x)`, give a fresh array of the entries; one
   the type cannot hold is an `InexactError` (status 7).
 - `push!(out, x)` lengthens a local vector of numbers, as a statement of its
-  own (0.2.83 and later); [C++ arrays](cpp-arrays.md#Vectors-that-grow) says
-  which vectors may grow. `append!`, `pop!` and other calls that change an
+  own (0.2.83 and later); [C++ vectors that grow](cpp-growth.md) says which
+  vectors may grow. `append!`, `pop!` and other calls that change an
   array's length raise `CppEmissionError`. Write a comprehension or `vcat`, or
   allocate the final length with `zeros(T, n)` and write its entries.
 - `collect(x)` and `repeat(x, m)` of a vector or a unit range build fresh
