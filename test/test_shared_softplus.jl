@@ -211,6 +211,29 @@ end
     @test all(i -> isapprox(called[i], logistic(x[i]); rtol = 1e-12), eachindex(x))
 end
 
+# The softplus of an argument that is never positive takes the same choice. Its
+# recipe is its value, smooth up to and including zero.
+@testset "native Enzyme differentiates the nonpositive recipe where the repair is loaded" begin
+    RKS = ReactiveKernels
+    extension = Base.get_extension(RKS, :ReactiveKernelsEnzymeExt)
+    repaired = extension._VECTOR_SOFTPLUS_RECIPE
+    @test which(RKS._vector_softplus_nonpositive_enzyme, Tuple{Float64}).module ===
+          (repaired ? extension : RKS)
+    x = -collect(range(0.0, 30.0; length = 4_001))
+    @test all(v -> RKS._vector_softplus_nonpositive_call(v) === RKS._vector_softplus_nonpositive(v), x)
+    called = softplus_loop_gradient(RKS._vector_softplus_nonpositive_call, x)
+    rule = softplus_loop_gradient(RKS._vector_softplus_nonpositive, x)
+    recipe = softplus_loop_gradient(RKS._vector_softplus_nonpositive_value, x)
+    @test rule != recipe
+    @test called == (repaired ? recipe : rule)
+    @test all(i -> isapprox(called[i], logistic(x[i]); rtol = 1e-12), eachindex(x))
+    for v in (-Inf, -1000.0, -745.2, -40.0, -1.0, -eps(), prevfloat(0.0), -0.0, 0.0)
+        dref = setprecision(() -> Float64(inv(1 + exp(-BigFloat(v)))), BigFloat, 512)
+        @test Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(RKS._vector_softplus_nonpositive_value),
+                              Enzyme.Active, Enzyme.Active(v))[1][1] ≈ dref rtol = 1e-12
+    end
+end
+
 # A summed plate over the owned softplus, over LogExpFunctions' softplus, and a
 # plate that keeps its cells; a broadcast under a dot product.
 @kernel owned_sum(y::Vector{Bool}, eta::Vector{Float64}) = begin

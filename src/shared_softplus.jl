@@ -203,7 +203,18 @@ end
 end
 const _vector_softplus_nonpositive = scalar_derivative_rule(_vector_softplus_nonpositive_graph;
     primal=:value, partials=(x=:partial,), name=:_vector_softplus_nonpositive)
-@inline _vector_rk_log1pexp_nonpositive(x::Float64) = _vector_softplus_nonpositive(x)
+
+# What a vector loop calls for it, and what native Enzyme differentiates there,
+# chosen as for the vector softplus (`_vector_softplus_call`): the rule, or
+# where the loaded Enzyme carries `simd_known_math_adjoints` the value's own
+# recipe, through a `Float64` method the Enzyme extension adds. The value has no
+# `abs`, `max` or select, so it needs no second spelling for its derivative.
+@inline _vector_softplus_nonpositive_call(x::Float64) =
+    EnzymeCore.within_autodiff() ? _vector_softplus_nonpositive_enzyme(x) :
+    _vector_softplus_nonpositive(x)
+@inline _vector_softplus_nonpositive_enzyme(x::Real) = _vector_softplus_nonpositive(x)
+
+@inline _vector_rk_log1pexp_nonpositive(x::Float64) = _vector_softplus_nonpositive_call(x)
 @inline _vector_rk_log1pexp_nonpositive(x) = rk_log1pexp_nonpositive(x)
 
 # The two vector softplus rules where a loop that runs their cut is itself
