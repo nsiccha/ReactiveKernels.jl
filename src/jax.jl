@@ -2872,6 +2872,22 @@ _jax_colon_call(ctx::_JaxContext, iter) =
     (iter.args[1] === :(:) ||
      iter.args[1] isa Union{GlobalRef,QuoteNode} && _jax_resolve(ctx, iter.args[1]) === Colon())
 
+# A generator's element and whether its filter keeps it (`nothing` without a
+# filter). Julia evaluates the filter at every element, and the element only
+# where it holds. The mapped function computes both everywhere, so a check in
+# the element is masked by the filter, as one in `b` of `a && b` is by `a`.
+function _jax_filtered_element(ctx::_JaxContext, body, condition)
+    condition === nothing && return _jax_expr(ctx, body), nothing
+    keep = _jax_expr(ctx, condition)
+    ctx.traced_branches += 1
+    value = try
+        _jax_with_guard(() -> _jax_expr(ctx, body), ctx.scope, keep.code)
+    finally
+        ctx.traced_branches -= 1
+    end
+    value, keep
+end
+
 # A generator over a vector's elements (`o.square for o in out`): `jax.vmap`
 # of the element over the vector, or over the columns of a vector of tuples;
 # a padded vector masks its padding as a filter does.
@@ -2891,7 +2907,7 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
     ctx.scope = inner
     value, keep = try
         ctx.locals[var] = _PyVal(element, eltype(xs.T))
-        (_jax_expr(ctx, body), condition === nothing ? nothing : _jax_expr(ctx, condition))
+        _jax_filtered_element(ctx, body, condition)
     finally
         ctx.scope = outer
         empty!(ctx.locals); merge!(ctx.locals, saved)
@@ -3030,8 +3046,7 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
         # reads are.
         element = () -> (foreach((a, var, index) -> _jax_bind_loop!(ctx, var, _jax_range_index(index, a.lo, a.hi)),
                                  axes, vars, element_indices);
-                         (_jax_expr(ctx, body),
-                          condition === nothing ? nothing : _jax_expr(ctx, condition)))
+                         _jax_filtered_element(ctx, body, condition))
         value, keep = masked ? _jax_with_data_reach(() -> _jax_with_guard(element, run, kept)) :
             element()
         _jax_translation_only(value) &&
