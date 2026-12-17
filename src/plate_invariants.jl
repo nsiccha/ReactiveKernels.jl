@@ -246,18 +246,62 @@ end
 # (`_nested_plate_invariants`), in plan order: each reads shared inputs, moved
 # work or another of these alone. A plate or scan over shared values stays in
 # the cell, with what reads it.
-function _nested_late_invariants(inner::Plan, split::_PlateInvariantSplit)
+function _nested_late_invariants(inner::Plan, split::_PlateInvariantSplit;
+                                 movable = Returns(true))
     g = inner.graph
     available = Set(canon_id(g, v.id) for v in Iterators.flatten((split.shared.have, split.outputs)))
     late = Int[]
     for i in sort!(collect(split.late_shared))
         r = inner.recipes[i]
-        !(r.op isa _LoweredOnlyOp) && length(r.outputs) == 1 &&
+        !(r.op isa _LoweredOnlyOp) && length(r.outputs) == 1 && movable(r) &&
             all(v -> canon_id(g, v.id) in available, r.inputs) || continue
         push!(late, i)
         push!(available, canon_id(g, only(r.outputs).id))
     end
     late
+end
+
+# The split a source backend (C++, JavaScript, JAX host) emits. It runs
+# `shared` once above the cells of a nonempty plate, so the shared work behind
+# a statement that may throw (`late_shared`) goes there too, as native codegen
+# runs it ahead of its cell loop (`_nested_plate_invariants`):
+# - where the statements ahead of it are proven pure (`late_prologue`),
+#   `shared` runs those of the first cell in their place, so that the first
+#   cell raises what it raises as written;
+# - in a cell that holds a plate, the shared work runs ahead of statements
+#   without that proof;
+# - in any other cell it stays behind them, in the cell.
+#
+# `shared.have` then lists the plate's per-cell arguments that the first cell
+# reads there, for which a backend passes the first cell's elements, and
+# `shared.checks` the cell's input checks that come ahead of that work.
+function _source_plate_split(p::Plan, shared_types; kwargs...)
+    split = _split_plate_invariants(p, shared_types; kwargs...)
+    split === nothing && return nothing
+    # A recipe without inputs has no type that `output_allowed` accepted.
+    late = _nested_late_invariants(p, split;
+        movable = r -> !isempty(r.inputs) || _partial_written_literal(r))
+    isempty(late) && return split
+    left = sort!([split.moved; late])
+    own = Int[i for i in 1:last(late) if !(i in left)]
+    if !split.late_prologue || any(i -> p.recipes[i].op isa Union{_LoweredOnlyOp,_SharedCall}, own)
+        any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return split
+        empty!(own)
+    end
+    g = p.graph
+    ids(values) = Set(canon_id(g, v.id) for v in values if v isa Value)
+    recipes = Recipe[p.recipes[i] for i in sort!([left; own])]
+    known = union(ids(p.have), ids(Iterators.flatten(r.outputs for r in recipes)))
+    checks = InputCheck[c for c in p.checks if issubset(ids(c.args), known)]
+    read = union(ids(split.shared.have), ids(Iterators.flatten(r.inputs for r in recipes)),
+                 ids(Iterators.flatten(c.args for c in checks)))
+    outputs = Value[only(p.recipes[i].outputs) for i in left]
+    shared = Plan(g, Value[v for v in p.have if canon_id(g, v.id) in read], Value[], recipes,
+                  p.producer, p.cost, p.candidates, checks)
+    row = Plan(g, [p.have; outputs], p.want,
+               Recipe[r for (i, r) in enumerate(p.recipes) if !(i in left)],
+               p.producer, p.cost, p.candidates, p.checks)
+    _PlateInvariantSplit(shared, row, outputs, left, setdiff(split.late_shared, late), false)
 end
 
 _plate_default_shared_input(j::Int, atomic, T) =
@@ -290,7 +334,7 @@ function _hoist_plan_plates(p::Plan, input_types;
                               for (j, T) in enumerate(arg_types))
             shared_types = Tuple(shared_input(j, atomic, T) ? all_types[j] : nothing
                                  for (j, T) in enumerate(arg_types))
-            split = _split_plate_invariants(inner, shared_types; all_types, output_allowed)
+            split = _source_plate_split(inner, shared_types; all_types, output_allowed)
             has_moved = split !== nothing && !isempty(split.moved)
             row_plan = has_moved ? split.row : inner
             # Propagate types into `row_plan` so nested plates hoist too.

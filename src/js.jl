@@ -3092,7 +3092,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
                 a isa _JsVal && a.static && a.value isa Base.RefValue ? _js_static(a.value[]) : a
         end
         if split !== nothing && !isempty(split.shared.recipes)
-            shared_ok = _js_plan_body!(fn, split.shared, cell; checks = ())
+            shared_ok = _js_plan_body!(fn, split.shared, cell)
             shared_ok === nothing && return nothing, Union{}
         end
         wants = _js_plan_body!(fn, split === nothing ? body : split.row, cell)
@@ -3106,7 +3106,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
             mapped[k] ? eltype(T) : (T isa Type && T <: Base.RefValue ? eltype(T) : T)
         end for k in eachindex(inputs))
         shared_types = Tuple(!mapped[k] ? all_types[k] : nothing for k in eachindex(inputs))
-        split = _split_plate_invariants(body, shared_types; all_types)
+        split = _source_plate_split(body, shared_types; all_types)
     end
     has_setup = split !== nothing && !isempty(split.shared.recipes)
     row_plan = split === nothing ? body : split.row
@@ -3125,20 +3125,40 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
               _js_use!(mod, :_rk_bclen) * "(" * join(lengths, ", ") * ")") * ";")
     out = _js_local!(fn, hint)
     _js_line!(fn, "const " * out * " = new Array(" * n * ");")
+    # The cell's value of input `k`, at the zero-based position `i`.
+    function cell_value(k, i)
+        a = args[k]
+        T = _js_type(a)
+        mapped[k] || return a isa _JsVal && T <: Base.RefValue && a.static ? _js_static(a.value[]) : a
+        index = single ? i : "(" * _js_plate_length(a) * " === 1 ? 0 : " * i * ")"
+        _js_gather_view(a) &&
+            return _js_call!(kir, getindex, Any[a, _js_rt("(" * index * " + 1)", Int64)], eltype(T))
+        _js_isrange(a) &&
+            return _js_rt("(" * _js_range_start(a) * " + " * index * ")", Int64; prec = _JS_ATOM)
+        if _js_vector_view(a)
+            # The view's creation checked its window. Read its parent at
+            # the cell position, retaining aliases without copying data.
+            x, r = a.fields
+            return _js_rt(x.code * "[" * _js_range_start(r) * " - 1 + " * index * "]", eltype(T))
+        end
+        name = _js_local!(fn, body.have[k].name)
+        el = single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
+        _js_line!(fn, "const " * name * " = " * el * ";")
+        _js_rt(name, eltype(T); ref = true)
+    end
     shared_vals = Dict{ValueId,Any}()
     if has_setup
         # Validate axes and allocate before evaluating hoisted invariants; an
-        # empty plate skips shared work too.
+        # empty plate skips shared work too. The first cell's own statements
+        # among them (`_source_plate_split`) read its elements.
         _js_line!(fn, "if (" * n * " > 0) {")
         fn.indent += 1
         shared_ids = Set(canon_id(body.graph, v.id) for v in split.shared.have)
-        for (k, (v, a)) in enumerate(zip(body.have, args))
+        for (k, v) in enumerate(body.have)
             cid = canon_id(body.graph, v.id)
-            cid in shared_ids || continue
-            T = _js_type(a)
-            shared_vals[cid] = a isa _JsVal && T <: Base.RefValue && a.static ? _js_static(a.value[]) : a
+            cid in shared_ids && (shared_vals[cid] = cell_value(k, "0"))
         end
-        shared_ok = _js_plan_body!(fn, split.shared, shared_vals; checks = ())
+        shared_ok = _js_plan_body!(fn, split.shared, shared_vals)
         if shared_ok === nothing
             fn.indent -= 1
             _js_line!(fn, "}")
@@ -3151,30 +3171,8 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
     _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
     fn.indent += 1
     cell = Dict{ValueId,Any}()
-    for (k, (v, a)) in enumerate(zip(body.have, args))
-        cell[canon_id(body.graph, v.id)] = if !mapped[k]
-            T = _js_type(a)
-            a isa _JsVal && T <: Base.RefValue && a.static ? _js_static(a.value[]) : a
-        elseif _js_gather_view(a)
-            index = single ? i : "(" * _js_plate_length(a) * " === 1 ? 0 : " * i * ")"
-            _js_call!(kir, getindex, Any[a, _js_rt("(" * index * " + 1)", Int64)], eltype(_js_type(a)))
-        elseif _js_isrange(a) || _js_vector_view(a)
-            index = single ? i : "(" * _js_plate_length(a) * " === 1 ? 0 : " * i * ")"
-            if _js_isrange(a)
-                _js_rt("(" * _js_range_start(a) * " + " * index * ")", Int64; prec = _JS_ATOM)
-            else
-                # The view's creation checked its window. Read its parent at
-                # the cell position, retaining aliases without copying data.
-                x, r = a.fields
-                _js_rt(x.code * "[" * _js_range_start(r) * " - 1 + " * index * "]",
-                    eltype(_js_type(a)))
-            end
-        else
-            name = _js_local!(fn, v.name)
-            el = single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
-            _js_line!(fn, "const " * name * " = " * el * ";")
-            _js_rt(name, eltype(_js_type(a)); ref = true)
-        end
+    for (k, v) in enumerate(body.have)
+        cell[canon_id(body.graph, v.id)] = cell_value(k, i)
     end
     if has_setup
         for v in split.outputs

@@ -1750,6 +1750,35 @@ end
 
 _host_hoistable_type(T) = !(T isa Type && (T <: Function || T <: Type || T <: Base.RefValue))
 
+# The function of a cell's plan and its results, as `_jax_plan_function!` gives
+# them. A cell that reads a tuple at the plate's position `index` is one
+# function per field, and the call selects among them.
+# Only tuple arities determine how many versions of the cell exist.
+# An out-of-range position uses the first version with its actual input:
+# Julia raises only if control flow reaches the offending tuple read.
+function _host_cell_function!(ctx, hint, plan, types, origins, index; kwargs...)
+    # Translating the plan records in its own copy which tuple it reads.
+    origins = Any[o === nothing ? nothing : _HostPlateIndex(o.field, o.arity) for o in origins]
+    name, wants, extents = _jax_plan_function!(ctx, hint, plan, types; origins, kwargs...)
+    at = findfirst(!isnothing, origins)
+    at !== nothing && origins[at].arity > 0 || return name, wants, extents
+    result = Any[_jax_typeof(w) for w in wants]
+    names = String[name]
+    arity = origins[at].arity
+    while length(names) < arity
+        origins[at] = _HostPlateIndex(length(names) + 1, arity)
+        next, others, _ = _jax_plan_function!(ctx, hint, plan, types; origins, kwargs...)
+        other = Any[_jax_typeof(w) for w in others]
+        other == result ||
+            _jax_error("a plate over a tuple's positions whose cells give `", join(result, "`, `"),
+                       "` and `", join(other, "`, `"), "` has no host translation", _jax_where(ctx))
+        push!(names, next)
+    end
+    table = _jax_fresh(ctx, :position_cells)
+    _jax_emit!(ctx, table * " = (" * join(names, ", ") * ",)")
+    table * "[" * index * " - 1 if 1 <= " * index * " <= " * string(length(names)) * " else 0]", wants, extents
+end
+
 # A plate over vectors: the cell as a function, called on each element.
 # Uses the shared plate-invariant chokepoint (`plate_invariants.jl`) to evaluate
 # invariant recipes once inside a nonempty guard before the comprehension.
@@ -1770,8 +1799,8 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     if split === nothing
         all_types = Tuple(T isa Type ? T : Any for T in cell_types)
         shared_types = Tuple(!mapped[i] ? all_types[i] : nothing for i in eachindex(inputs))
-        split = _split_plate_invariants(body, shared_types; all_types,
-                                        output_allowed = _host_hoistable_type)
+        split = _source_plate_split(body, shared_types; all_types,
+                                    output_allowed = _host_hoistable_type)
     end
     has_setup = split !== nothing && !isempty(split.shared.recipes)
     row_plan = split === nothing ? body : split.row
@@ -1790,20 +1819,19 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
     if has_setup
         shared_pos = Int[findfirst(u -> u === v, body.have) for v in split.shared.have]
         setup_plan = Plan(body.graph, split.shared.have, split.outputs, split.shared.recipes,
-                          body.producer, body.cost, body.candidates, InputCheck[])
-        setup_fn, setup_wants, setup_extents = _jax_plan_function!(ctx, :plate_setup, setup_plan,
-            Any[cell_types[i] for i in shared_pos];
+                          body.producer, body.cost, body.candidates, split.shared.checks)
+        # The first cell's own statements among them (`_source_plate_split`)
+        # read its elements.
+        first_cell(i) = mapped[i] ? _py_atom(inputs[i].code) * "[0]" : inputs[i].code
+        setup_fn, setup_wants, setup_extents = _host_cell_function!(ctx, :plate_setup, setup_plan,
+            Any[cell_types[i] for i in shared_pos], origins[shared_pos], first_cell(at);
             closed = Any[closed[i] for i in shared_pos])
-        setup_args = String[inputs[i].code for i in shared_pos if closed[i] === nothing]
+        setup_args = String[first_cell(i) for i in shared_pos if closed[i] === nothing]
         row_types = Any[cell_types; Any[_jax_typeof(w) for w in setup_wants]]
         row_closed = Any[closed; fill(nothing, length(setup_wants))]
         row_origins = Any[origins; fill(nothing, length(setup_wants))]
         row_extents = Bool[fill(false, length(cell_types)); setup_extents]
     end
-    cell, wants, _ = _jax_plan_function!(ctx, :cell, row_plan, row_types;
-                                         closed = row_closed, origins = row_origins,
-                                         extents = row_extents)
-    E = _jax_typeof(only(wants))
     targets = String[]
     args = String[]
     for (i, v) in enumerate(inputs)
@@ -1815,27 +1843,9 @@ function _host_plate(ctx::_JaxContext, recipe::Recipe, op::_AuthoredPlateOp{K,A}
             push!(args, v.code)
         end
     end
-    # Only tuple arities determine how many versions of the cell exist.
-    # An out-of-range position uses the first version with its actual input:
-    # Julia raises only if control flow reaches the offending tuple read.
-    if origins[at] !== nothing && origins[at].arity > 0
-        cells = String[cell]
-        while length(cells) < origins[at].arity
-            row_origins[at] = _HostPlateIndex(length(cells) + 1, origins[at].arity)
-            next_cell, results, _ = _jax_plan_function!(ctx, :cell, row_plan, row_types;
-                                                        closed = row_closed, origins = row_origins,
-                                                        extents = row_extents)
-            F = _jax_typeof(only(results))
-            F == E ||
-                _jax_error("a plate over a tuple's positions whose cells give `", E, "` and `", F,
-                           "` has no host translation", _jax_where(ctx))
-            push!(cells, next_cell)
-        end
-        table = _jax_fresh(ctx, :position_cells)
-        _jax_emit!(ctx, table * " = (" * join(cells, ", ") * ",)")
-        j = only(targets)
-        cell = table * "[" * j * " - 1 if 1 <= " * j * " <= " * string(length(cells)) * " else 0]"
-    end
+    cell, wants, _ = _host_cell_function!(ctx, :cell, row_plan, row_types, row_origins,
+                                          first(targets); closed = row_closed, extents = row_extents)
+    E = _jax_typeof(only(wants))
     sources = [inputs[i].code for i in eachindex(inputs) if mapped[i]]
     iterable = length(sources) == 1 ? only(sources) : "zip(" * join(sources, ", ") * ")"
     if !has_setup
