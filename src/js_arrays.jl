@@ -29,6 +29,37 @@ function _js_function_call(ir::_JsIR, ::typeof(fill!), args, T)
     _js_rt(out.code * ".fill(" * _js_runtime(ir.fn.mod, value).code * ")", _js_type(out); pure = false)
 end
 
+# `get(A, i, default)`, `get(f, A, i)` and `checkbounds(Bool, A, i...)` of an
+# array (`_entry_or`, `_index_within`). The index of `get` is one integer, or a
+# tuple of one integer per axis.
+function _js_function_call(ir::_JsIR, ::typeof(get), args, T)
+    computed = length(args) == 3 && !(_js_type(args[1]) <: AbstractArray) && _js_type(args[2]) <: AbstractArray
+    computed || length(args) == 3 && _js_type(args[1]) <: AbstractArray ||
+        return invoke(_js_function_call, Tuple{_JsIR,Function,Any,Any}, ir, get, args, T)
+    A, index, default = computed ? (args[2], args[3], args[1]) : args
+    I = _js_type(index)
+    index = _js_istuple(index) && !(I <: NamedTuple) ?
+        Any[_js_function_call(ir, Core.getfield, Any[index, _js_static(k)], fieldtype(I, k)) for k in 1:_js_tuple_length(index)] :
+        Any[index]
+    args = Any[A; default; _js_entry_indices(ir, get, A, index)]
+    computed || return _js_call!(ir, _entry_or, args, T)
+    # `f` may hold values of the caller, so its call stays in the caller.
+    _js_flush!(ir)
+    first(_js_inline!(ir.fn, _entry_or_call, args, "entry"))
+end
+function _js_function_call(ir::_JsIR, ::typeof(checkbounds), args, T)
+    length(args) >= 3 && args[1] isa _JsVal && args[1].static && args[1].value === Bool &&
+        _js_type(args[2]) <: AbstractArray ||
+        return invoke(_js_function_call, Tuple{_JsIR,Function,Any,Any}, ir, checkbounds, args, T)
+    _js_call!(ir, _index_within, Any[args[2]; _js_entry_indices(ir, checkbounds, args[2], args[3:end])], Bool)
+end
+function _js_entry_indices(ir, f, A, indices)
+    (length(indices) == 1 || length(indices) == ndims(_js_type(A))) && all(_js_isint, indices) && return indices
+    _js_error(ir.fn.mod, "`", f, "` of a `", _js_type(A), "` with ", length(indices) == 1 ? "an index" : "indices",
+              " of type ", join(("`$(_js_type(i))`" for i in indices), ", "),
+              " has no JavaScript translation; one integer or one per axis has")
+end
+
 # The runtime helpers (`_rk_matrix`, `_rk_ncols`, `_rk_at2`, `_rk_col`,
 # `_rk_row`, `_rk_mcopy`) are entries of `_JS_RUNTIME` in `js.jl`; those that
 # write into a matrix are here. A write converts the value to the matrix's
@@ -377,7 +408,10 @@ function _js_array_call(ir, f, args, T)
         _js_rowlike(m) || _js_matlike(m) || return nothing
         _js_rowlike(m) && (m = _js_row_matrix(mod, m))
     end
-    if f === getindex && length(args) == 3
+    if f === getindex && length(args) == 2 && _js_isint(args[2])
+        # `m[k]` counts the entries in column-major order.
+        return _js_fcall(ir, _js_use!(mod, :_rk_at_linear), Any[m, args[2]], T)
+    elseif f === getindex && length(args) == 3
         i, j = args[2], args[3]
         _js_isint(i) && _js_isint(j) && return _js_fcall(ir, _js_use!(mod, :_rk_at2), Any[m, i, j], T)
         _js_type(i) === Vector{Int64} && _js_isint(j) &&

@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.72
+
+- `cpp_source` (both runtimes) and `js_source` translate Base's
+  `get(A, i, default)` of an array: the entry at the integer index `i`, or at
+  a tuple of one index per axis, where it lies in `A`, and `default`
+  elsewhere. A ragged row ends at its own length. The superposition cell
+  `sum(w[j] * get(u, t - s[j], 0.0) for j in eachindex(w); init = 0.0)`
+  therefore serves native runs, C++ and JavaScript. Before, both stopped with
+  "`get` ... has no translation" (todo `0w7vfg3`). The read is a branch, so a
+  C++ gradient adds nothing to `A` for an index outside it, and the default
+  receives the cotangent. `get(f, A, i)`, which computes its default only
+  where it is needed, and the test `checkbounds(Bool, A, i...)` translate too.
+  A `Bool` or array index is refused with a message that names `get`, as is a
+  C++ default of another type than the entries.
+- `js_source` translates what that cell and those reads need:
+  `sum(term for i in range; init)` in a kernel's body, whose fold loop calls
+  `Base.add_sum`, and the read `m[k]` of a matrix in column-major order.
+
 ## 0.2.71
 
 - A `jax_source` module exported with `runtime_checks = :nan`, or one with a

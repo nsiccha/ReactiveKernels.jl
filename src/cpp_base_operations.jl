@@ -167,6 +167,7 @@ end
 
 # The translation of one of these Base calls, or `nothing` for any other.
 function _cpp_base_call(ctx, f, args)
+    f in (get, checkbounds) && return _cpp_total_read(ctx, f, args)
     # `!p` of a function known while translating is Julia's `(!) ∘ p`, a
     # function known too (`all(!isinf, x)`); a composed function calls its
     # inner function, then its outer one.
@@ -246,6 +247,43 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_undef_array(ctx, f, args[2:end])
     end
     nothing
+end
+
+# `get(A, i, default)`, `get(f, A, i)` and `checkbounds(Bool, A, i...)` of an
+# array (`_entry_or`, `_index_within`), or `nothing` for any other call. The
+# index of `get` is one integer, or a tuple of one integer per axis.
+function _cpp_total_read(ctx, f, args)
+    if f === checkbounds
+        length(args) >= 3 && args[1] === Bool && _cpp_indexed(args[2]) || return nothing
+        A = _cpp_value(ctx, args[2])
+        return _cpp_call(ctx, _index_within, Any[A; _cpp_entry_indices(ctx, f, A, args[3:end])])
+    end
+    length(args) == 3 || return nothing
+    computed = _cpp_is_function(args[1])
+    A, index, default = computed ? (args[2], args[3], args[1]) : args
+    _cpp_indexed(A) || return nothing
+    A = _cpp_value(ctx, A)
+    if index isa _CppValue && index.T <: Tuple
+        index = Any[_cpp_call(ctx, getindex, Any[index, _cpp_literal(ctx, k)]) for k in 1:fieldcount(index.T)]
+    else
+        index = Any[index]
+    end
+    indices = _cpp_entry_indices(ctx, f, A, index)
+    computed && return _cpp_call(ctx, _entry_or_call, Any[A; default; indices])
+    default = _cpp_value(ctx, default)
+    E = eltype(A.T)
+    E in _CPP_SCALAR_TYPES && default.T in _CPP_SCALAR_TYPES && E !== default.T &&
+        _cpp_error(ctx, "`get` of a `", A.T, "` with a default of type `", default.T, "` has a result of two types, ",
+                   "which no C++ value holds; give the entries and the default one type")
+    _cpp_call(ctx, _entry_or, Any[A; default; indices])
+end
+_cpp_indexed(A) = A isa _CppBroadcast || A isa _CppValue && A.T <: AbstractArray
+function _cpp_entry_indices(ctx, f, A, indices)
+    types = Any[i isa _CppValue ? i.T : _cpp_operand_type(i) for i in indices]
+    (length(indices) == 1 || length(indices) == ndims(A.T)) &&
+        all(T -> T isa Type && T <: Integer && T !== Bool, types) && return indices
+    _cpp_error(ctx, "`", f, "` of a `", A.T, "` with ", length(indices) == 1 ? "an index" : "indices", " of type ",
+               join(("`$T`" for T in types), ", "), " is not translated; one integer or one per axis is")
 end
 
 # Julia's isless puts NaNs last and negative zero before positive zero.
