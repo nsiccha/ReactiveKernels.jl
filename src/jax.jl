@@ -11816,7 +11816,7 @@ end
 # Emit every recipe of plan `p` into the current scope. Device code lowers a
 # gathered row sum as the one operation the plan rewrite makes of it
 # (`_gathered_sum_plan`); `prepare_data`'s host code keeps the statements.
-function _jax_plan!(ctx::_JaxContext, p::Plan)
+function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
     ctx.host === nothing && (p = _gathered_sum_plan(p))
     pending = collect(p.checks)
     function run_checks!()
@@ -11842,7 +11842,8 @@ function _jax_plan!(ctx::_JaxContext, p::Plan)
         _jax_demanded_recipes!(ctx, p, demand, labels, "\"all\"", available)
     else
         for recipe in p.recipes
-            _jax_plan_recipe!(ctx, p, recipe)
+            first_cell === nothing ? _jax_plan_recipe!(ctx, p, recipe) :
+                _host_cell_recipe!(ctx, p, recipe, first_cell)
             run_checks!()
         end
     end
@@ -12181,7 +12182,7 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
                              active_cells::Bool = false, guarded_axes = nothing,
                              row_widths::Bool = false, event_inputs = nothing,
                              record_axes = nothing, prefix = nothing, indexed_axes = nothing,
-                             shadows = nothing)
+                             shadows = nothing, first_cell = nothing)
     name = _jax_fresh(ctx, hint)
     outer = ctx.scope
     inner = _JaxScope(outer)
@@ -12245,7 +12246,10 @@ function _jax_plan_function!(ctx::_JaxContext, hint, p::Plan, types;
     # A matrix stacked in the cell leaves it in its storage layout
     # (`_jax_stacked_storage`), as every cell's matrix did before 0.2.2.
     function cell_wants()
-        _jax_plan!(ctx, p)
+        _jax_plan!(ctx, p; first_cell)
+        first_cell === nothing || isempty(first_cell.used) ||
+            pushfirst!(inner.lines, "    "^inner.indent * "nonlocal " *
+                       join(sort!(collect(first_cell.used)), ", "))
         [_jax_stacked_storage(ctx, _jax_lookup(ctx, p.graph, v), "returning it from the cell")
          for v in p.want]
     end
