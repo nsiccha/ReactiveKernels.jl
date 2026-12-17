@@ -9642,7 +9642,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     # scalar arguments, vectorized over the operands.
     # A scalar helper with checks needs the enclosing row's activity. The
     # local element function can close over it and pass it to the helper.
-    if R > 0 && ctx.host === nothing && !isempty(_JAX_GUARDS)
+    if R > 0 && ctx.host === nothing &&
+       (!isempty(_JAX_GUARDS) || _jax_lane_checks(ctx, f, eltypes))
         code, E = _jax_captured_broadcast(ctx, f, scalars, padded, referenced)
         return _PyVal(code, Array{E,R}, false, _jax_extent(meta), "", _jax_broadcast_padded(meta, R))
     end
@@ -9685,6 +9686,15 @@ function _jax_captured_broadcast(ctx::_JaxContext, f, scalars, padded, reference
     operands = padded[.!excluded]
     ctx.host === nothing || (operands = [_host_broadcast_operand(ctx, a) for a in operands])
     vectorize * "(" * _jax_args(operands) * ")", v.T
+end
+
+# Whether the code being emitted runs in a lane (`_JAX_LANES`) and `f`'s shared
+# helper (`_jax_scalar_function!`), which cannot read it, has a runtime check.
+function _jax_lane_checks(ctx::_JaxContext, f, types)
+    isempty(_jax_lanes(ctx)) && return false
+    get!(ctx.mod.helper_names, (:scalar_checks, objectid(f), Tuple(types))) do
+        _jax_scratch_effects(probe -> _jax_scalar_function!(probe, f, types), ctx) != 0
+    end
 end
 
 # A module-level Python function computing `f` on scalars of `types`.
@@ -9992,7 +10002,7 @@ function _jax_scalar_rule(ctx::_JaxContext,
     value = _PyVal(name * "(" * _jax_args(args) * ")", _jax_return_type(rule, collect(types)))
     shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts; masked)
     shared === nothing || return shared
-    masked && (value = _PyVal(name * "(" * _jax_args([args; _PyVal(_jax_active_condition(ctx), Bool)]) * ")",
+    masked && (value = _PyVal(name * "(" * _jax_args([args; _PyVal(_jax_check_condition(ctx), Bool)]) * ")",
                               value.T))
     _jax_bind!(ctx, :value, value)
 end
@@ -10006,7 +10016,7 @@ end
 # function's do (`_jax_function_guard!`). Native code checks only where the
 # call runs. Helpers without checks are shared by every site, guarded or not.
 function _jax_scalar_rule_masked(ctx, rule, types)
-    isempty(_JAX_GUARDS) && return false
+    isempty(_JAX_GUARDS) && isempty(_jax_lanes(ctx)) && return false
     name = get(ctx.mod.helper_names, (:scalar_rule, objectid(rule), types), nothing)
     name === nothing || return get(ctx.mod.helper_names, (:shared_effects, name), 0) != 0
     # Whether the helpers check is known once they are translated. Translate
@@ -11097,6 +11107,12 @@ function _jax_active_condition(ctx)
         push!(guards, guard)
     end
     foldl((a, b) -> "jnp.logical_and(" * a * ", " * b * ")", guards)
+end
+# That condition together with the lanes, for a helper whose checks alone read
+# it, or `nothing`.
+function _jax_check_condition(ctx)
+    guard = _jax_active_condition(ctx)
+    _jax_all_conditions(guard === nothing ? _jax_lanes(ctx) : [_jax_lanes(ctx); guard])
 end
 function _jax_function_guard!(ctx, scope, params, passed)
     guard = _jax_active_condition(ctx)
@@ -12879,6 +12895,29 @@ function _jax_mapped_array(v::_PyVal)
     leaf === nothing ? v.code : first(leaf)
 end
 
+# Whether a scan step, its statements `lines` returning `wants`, only adds,
+# subtracts and multiplies, and multiplies only values it reads, not ones it
+# computes: `carry + a * x`. Such a step is finite on padding, as are its partial
+# derivatives, so selecting its carry afterwards gives the value and the
+# derivative a lazy branch gives, for less. Any other line (a call, a division,
+# a power) is not recognised.
+const _JAX_STEP_ATOM = raw"-?\w+(?:\.\d+)?(?:\[\d+\])?"
+const _JAX_STEP_TERM = _JAX_STEP_ATOM * raw"(?: \* " * _JAX_STEP_ATOM * ")?"
+const _JAX_STEP_LINE = Regex("^ *(\\w+) = (" * _JAX_STEP_TERM * raw"(?: [+-] " * _JAX_STEP_TERM * ")*)\$")
+function _jax_polynomial_step(lines, wants)
+    any(v -> occursin(r"[^\w\s.,()\[\]]|\w\(", v.code), wants) && return false
+    computed = Set{SubString{String}}()
+    for line in lines
+        m = match(_JAX_STEP_LINE, line)
+        m === nothing && return false
+        for product in eachmatch(r"(\w+)(?:\[\d+\])? \* -?(\w+)", m[2])
+            any(in(computed), product.captures) && return false
+        end
+        push!(computed, m[1])
+    end
+    true
+end
+
 # Empty mapped axes retain their dimensions without tracing a cell that may
 # index empty shared storage. Recursion is over the fixed record schema only.
 function _jax_empty_record(v::_PyVal, shape::AbstractString; lengths::Bool = false)
@@ -13187,10 +13226,11 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     push!(outer.lines, "    "^outer.indent * "def " * step * "(" * step_args * "):")
     isempty(unpack) || push!(outer.lines, "    "^inner.indent * join(unpack, ", ") *
                             (length(unpack) == 1 ? "," : "") * " = " * xs)
-    if gathered && !isempty(position)
-        # A padded round has no gathered row. The last real event tag can
-        # still request its arm there. Guard the step, including arithmetic
-        # downstream of that arm, before differentiating a missing event.
+    if !isempty(position) && (gathered || !_jax_polynomial_step(inner.lines, wants))
+        # A padded step reads no entry of its row: its values are padding, and
+        # a gathered row is missing. The step is a lazy branch, as native code
+        # never takes it, so its arithmetic reaches neither the carry nor the
+        # derivative (`a / x` on padding has an infinite one).
         advance = _jax_identifier(inner.used, :advance)
         indent = "    "^inner.indent
         push!(outer.lines, indent * "def " * advance * "():")
