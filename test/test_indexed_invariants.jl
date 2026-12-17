@@ -400,8 +400,11 @@ end
     @test k_exp(events, p) ≈ exp_ref(p)
     @test k_exp(events, p_view) ≈ exp_ref(p)
     ad_exp = prepare_ad(k_exp, backend, events, p; active=:p)
-    grad_ref = zero(p)
-    Enzyme.autodiff(Enzyme.Reverse, exp_ref, Active, Duplicated(copy(p), grad_ref))
+    # The analytic gradient: Enzyme dogfood cannot yet differentiate `exp_ref`
+    # itself (snag `dogfood-runtime-d7aa5f73`, reproducer
+    # benchmark/enzyme_generator_closure_activity.jl).
+    grad_ref = sum(ev -> [ev[j] ? exp(p[j, k]) : -exp(-p[j, k]) for j in axes(p, 1), k in axes(p, 2)],
+                   events)
     @test ad_gradient(ad_exp, events, p) ≈ grad_ref
 
     # Float32 rk_log1pexp preserves its Float64 element result via safe fallback.
