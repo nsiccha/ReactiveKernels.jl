@@ -40,7 +40,7 @@ function _cpp_matrix_ref(ctx, array, indices)
 end
 function _cpp_matrix_at(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
-    any(i -> _cpp_is_slice_index(i) || _cpp_is_array_index(i), indices) && return _cpp_slice(ctx, array, indices)
+    any(_cpp_keeps_axis, indices) && return _cpp_slice(ctx, array, indices)
     indices = _cpp_scalar_indices(ctx, array, indices)
     _CppValue("rk_cpp::at(" * array.code * ", " * join((index.code for index in indices), ", ") * ")",
               eltype(array.T))
@@ -122,7 +122,7 @@ function _cpp_slice_axes!(ctx, array, indices; gather = false)
     # read checks it. Beside another kept axis, which may be empty, and along an
     # axis past the array's rank, which no element read indexes, the positions
     # are checked on their own.
-    several = count(i -> _cpp_is_slice_index(i) || _cpp_is_array_index(i), indices) > 1
+    several = count(_cpp_keeps_axis, indices) > 1
     for (d, index) in enumerate(indices)
         if gather && !several && d <= ndims(array.T) && _cpp_is_gather_index(index)
             gathers[d] = _cpp_positions!(ctx, index, "")
@@ -332,6 +332,8 @@ _cpp_is_gather_index(index) = index isa _CppValue && index.T <: AbstractVector &
 # is true.
 _cpp_is_array_index(index) = _cpp_is_gather_index(index) ||
     (index isa _CppValue && index.T <: AbstractVector && eltype(index.T) === Bool)
+# An index whose axis a read keeps: every one but an integer.
+_cpp_keeps_axis(index) = _cpp_is_slice_index(index) || _cpp_is_array_index(index)
 
 # The positions an array index selects along an axis of `extent` entries, as
 # the name of an integer vector. A mask must have one entry per entry of the

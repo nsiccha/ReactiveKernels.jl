@@ -55,6 +55,30 @@ end
 @form BOTH mask_length x[k .> 1]
 @form BOTH mask_rows_length reshape(x, n, 2)[k .> 1, 2]
 
+# The same reads of a transposed matrix, which reads its parent with the axes
+# exchanged: a result that keeps both axes has them in the transposed order.
+@form BOTH transposed_row_at (reshape(x, n, 2)')[2, k]
+@form BOTH transposed_column_at (reshape(x, n, 2)')[k, 1]
+@form BOTH transposed_columns_at flat((reshape(x, n, 2)')[:, k])
+@form BOTH transposed_rows_at flat((reshape(x, n, 2)')[k, :])
+@form BOTH transposed_rows_in flat((reshape(x, n, 2)')[k, 1:n])
+@form BOTH transposed_both_at flat((reshape(x, n, 2)')[k, k])
+@form BOTH transposed_trailing_at flat((reshape(x, n, 2)')[:, k, 1])
+@form BOTH transposed_linear_at (reshape(x, n, 2)')[k]
+@form BOTH transposed_integers_at flat((reshape(1:2n, n, 2)')[:, k])
+@form BOTH transposed_masked_columns flat((reshape(x, n, 2)')[:, [i > 1 for i in 1:n]])
+@form BOTH transposed_masked_both flat((reshape(x, n, 2)')[[j > 1 for j in 1:2], [i > 1 for i in 1:n]])
+@form BOTH transposed_mask_and_rows flat((reshape(x, n, 2)')[k, [i > 1 for i in 1:n]])
+@form BOTH transposed_mask_length flat((reshape(x, n, 2)')[k .> 1, :])
+@form BOTH transposed_named begin
+    T = transpose(reshape(x, n, 2))
+    flat(T[[false, true], :])
+end
+@form BOTH transposed_row_sums vec(sum((reshape(x, n, 2)')[k, :]; dims = 2))
+@form BOTH transposed_product_sums vec(sum((reshape(x, n, 2)')[:, k] .* (reshape(x, n, 2)')[:, k]; dims = 2))
+@form BOTH transposed_stacked flat(vcat((reshape(x, n, 2)')[:, k], (reshape(x, n, 2)')[:, k]))
+@form BOTH transposed_clamped flat(clamp.(reshape(x, n, 2)', -0.5, 1.0))
+
 # Fresh arrays of one loop iteration, whose storage the portable runtime reuses.
 @form BOTH read_in_loop begin
     A = reshape(x, n, 2)
@@ -87,6 +111,9 @@ end
 @form BOTH array_of_integers Array{Float64}(k)
 @form BOTH matrix_of flat(Matrix(reshape(x, n, 2)))
 @form BOTH matrix_of_integers flat(Matrix{Float64}(reshape(1:2n, n, 2)))
+@form BOTH matrix_of_transposed flat(Matrix(reshape(x, n, 2)'))
+@form BOTH matrix_of_transposed_integers flat(Matrix{Float64}(reshape(1:2n, n, 2)'))
+@form BOTH integers_of_transposed flat(Matrix{Int64}(reshape(x, n, 2)'))
 # The constructor's array is a copy: writing it leaves `x` alone.
 @form BOTH vector_written begin
     w = Vector(x)
@@ -163,7 +190,7 @@ end
 @kernel reads_loss(x::Vector{Float64}, n::Int64, k::Vector{Int64}) = begin
     result = begin
         A = reshape(x, n, 2)
-        picked = sum(abs2, A[k, 2]) + 2.0 * sum(A[k, :])
+        picked = sum(abs2, A[k, 2]) + 2.0 * sum(A[k, :]) + sum(abs2, A'[:, k] .* [1.0, 2.0])
         kept = sum(abs2, x[x .> 0.5])
         clamped = sum([clamp(v, -0.75, 1.5)^2 for v in x])
         S = vcat(A, 3.0 .* A)

@@ -266,7 +266,7 @@ function _cpp_matrix_conversion(ctx, f, args)
         _cpp_real_array(ctx, "Matrix(transpose(M))", m)
         T = _cpp_linalg_type(ctx, f, _cpp_transposed_type(a))
         result = _cpp_call(ctx, _cpp_linear_transposed_copy, Any[m, _cpp_literal(ctx, zero(eltype(m.T)))])
-        return _CppValue(result.code, T, result.owned)
+        return T === Matrix{eltype(m.T)} ? _CppValue(result.code, T, result.owned) : _cpp_array_copy(ctx, f, result)
     end
     value = _cpp_value(ctx, a)
     if _cpp_is_qr_q(value.T)
