@@ -78,6 +78,20 @@ _jax_ode_onset(t, y, p, s) = [-p * max(t - s, 0.0)]
     return total
 end
 
+# An array-valued right-hand-side argument, which the per-lane solve does not run.
+_jax_ode_rates(t, y, ks) = -ks .* y
+@kernel jax_ode_rates(u::Vector{Float64}, ts::Vector{Float64}) = begin
+    sol = rk_ode_rk45_tol(_jax_ode_rates, [1.0, 2.0], 0.0, ts, 1e-6, 1e-6, 10^4, exp.(u))
+    total = sum(sol)
+    return total
+end
+_jax_ode_decay(t, y, k) = [-k * y[1]]
+@kernel jax_ode_decay(u::Vector{Float64}, ts::Vector{Float64}) = begin
+    sol = rk_ode_rk45_tol(_jax_ode_decay, [1.0], 0.0, ts, 1e-6, 1e-6, 10^4, exp(u[1]))
+    total = u[2] * sum(sol[:, 1])
+    return total
+end
+
 @kernel jax_ode_stiff(u::Vector{Float64}, ts::Vector{Float64}) = begin
     sol = rk_ode_bdf_tol(_jax_ode_robertson, [1.0, 0.0, 0.0], 0.0, ts, 1e-8, 1e-10, 10^6,
                          exp(u[1]), 3e7, 1e4)
@@ -509,7 +523,7 @@ end
     @test !occursin("checkify", plain)
 end
 
-# On CUDA a module integrates every solve per lane in one Pallas kernel, with
+# On CUDA a module integrates every RK45 solve per lane in one Pallas kernel, with
 # forward-mode sensitivities (snag jax-ode-solve-gp-d427eb5a); `rk_ode_bdf_tol`
 # keeps diffrax there, also with forward-mode sensitivities.
 # `RK_JAX_ODE_KERNEL=interpret` runs that path on any backend, its kernel in
@@ -517,6 +531,66 @@ end
 # testsets above check the compiled kernel the same way.
 const _JAX_ODE_PALLAS = _JAX_ODE_PYTHON &&
     success(`$RK_JAX_PYTHON -c "from jax.experimental import pallas"`)
+
+# A Float32 RK45 solve takes the per-lane path on CPU too, in Pallas'
+# interpreter: Diffrax holds the time in one float and fails where error control
+# asks for a step shorter than float32's spacing there. The answers are closed
+# forms, so no native gradient is needed.
+@testset "a Float32 solve on the default path" begin
+    if _JAX_ODE_PALLAS
+        default(f) = withenv(f, "RK_JAX_ODE_KERNEL" => nothing)
+        module32(kernel) = jax_source(kernel; have = (:u, :ts), want = :total, float_type = Float32)
+        u, ts = [log(1e4), 10.0], [12.0]
+        got = default(() -> rk_jax_float32(module32(jax_ode_onset), nothing, :kernel, (u, ts)))
+        @test got.dtype == "float32" && !got.x64 && !got.f64
+        @test got.value ≈ -2e4 rtol = 1e-5
+        @test got.grad ≈ [-2e4, 2e4] rtol = 1e-4
+        # Diffrax still solves what the lanes do not run.
+        u, ts = [0.1, 0.2], [0.5, 2.0]
+        ks = exp.(u)
+        got = default(() -> rk_jax_float32(module32(jax_ode_rates), nothing, :kernel, (u, ts)))
+        @test got.dtype == "float32"
+        @test got.value ≈ sum(y0 * exp(-k * t) for (y0, k) in zip((1.0, 2.0), ks), t in ts) rtol = 1e-5
+        @test got.grad ≈ [-y0 * k * sum(t * exp(-k * t) for t in ts) for (y0, k) in zip((1.0, 2.0), ks)] rtol = 1e-4
+    else
+        @test_skip false
+    end
+end
+
+# The kernel's own loop has no derivative, so a second derivative goes through
+# Diffrax's solve of the same coupled system. Without that rule JAX tried to
+# differentiate the kernel, which failed or filled the memory.
+@testset "second derivatives of a per-lane solve" begin
+    if _JAX_ODE_PALLAS
+        u, ts = [0.1, 2.0], [0.5, 2.0]
+        k = exp(u[1])
+        first_u1 = -k * sum(t * exp(-k * t) for t in ts)
+        hessian = [u[2] * k * sum(t * (k * t - 1) * exp(-k * t) for t in ts) first_u1; first_u1 0.0]
+        for T in (Float32, Float64), path in ("interpret", nothing)
+            mktempdir() do dir
+                file = joinpath(dir, "decay.py")
+                write(file, jax_source(jax_ode_decay; have = (:u, :ts), want = :total, float_type = T))
+                program = """
+                    import importlib.util
+                    import jax, jax.numpy as jnp, numpy as np
+                    spec = importlib.util.spec_from_file_location('decay', $(_rk_py(file)))
+                    m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(m)
+                    ts = np.array([0.5, 2.0], np.$(lowercase(string(T))))
+                    f = lambda u: m.kernel(u, ts)
+                    us = jnp.asarray([[0.1, 2.0], [0.1, 2.0]], ts.dtype)
+                    h = jax.jit(jax.vmap(jax.jacrev(jax.grad(f))))(us)
+                    print(" ".join(repr(float(v)) for v in np.asarray(h).ravel()))
+                    """
+                got = parse.(Float64, split(withenv(() -> readchomp(`$RK_JAX_PYTHON -c $program`),
+                                                    "RK_JAX_ODE_KERNEL" => path)))
+                @test got ≈ [vec(hessian); vec(hessian)] rtol = 1e-4
+            end
+        end
+    else
+        @test_skip false
+    end
+end
 
 # Pallas' interpreter also runs a kernel that Triton refuses to compile: Triton
 # takes `select_n` only with two cases and a bool predicate, and a branch in a
@@ -622,14 +696,6 @@ end
         @test got.dtype == "float32" && !got.x64 && !got.f64
         @test got.value ≈ -2e4 rtol = 1e-5
         @test got.grad ≈ [-2e4, 2e4] rtol = 1e-4
-        # Diffrax holds the time in one float and still fails there.
-        @test_broken try
-            isapprox(diffrax_only(() -> rk_jax_float32(onset32, nothing, :kernel, (u, ts))).value, -2e4;
-                     rtol = 1e-5)
-        catch e
-            occursin(") failed", sprint(showerror, e)) || rethrow()
-            false
-        end
         # A right-hand side reached through a splatting helper.
         wrapped = jax_source(jax_ode_wrapped; have = (:u, :doses, :times), want = :total)
         wrapped_native = prepare(jax_ode_wrapped; have = (:u, :doses, :times), want = :total)

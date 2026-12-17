@@ -476,7 +476,16 @@ end
 
 # Install compiler generator metadata without evaluating generated source:
 # `generator` names the object that produces the method's code.
+# The method carries no source location. Generated code takes its method's line,
+# and path-specific coverage (`--code-coverage=@path`, which `Pkg.test` passes
+# for `coverage = true`) counts every line in a tracked file, so Julia infers
+# such code as not effect free. With a line in this file, no source record was
+# proven pure while this package measured its own coverage: its plates kept the
+# work that purity lets them share, and a least-squares plate lost its bound
+# statistics (snag `rk-0-2-69-loses-1117c95c`). The location names no authored
+# line, so a count of it would say nothing.
 macro _custom_generated(generator, definition)
+    Base.remove_linenums!(definition)
     pushfirst!(definition.args[2].args,
         Expr(:meta, :generated_only),
         Expr(:meta, :generated, getfield(__module__, generator)))

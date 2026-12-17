@@ -4,12 +4,13 @@ import Enzyme
 # `prepare_nonallocating` prepares the cell of a plate whose cells return arrays
 # as a kernel of its own. A slice such a cell passes only to calls that read it,
 # by the proof `prepare` uses (test_readonly_slices.jl pins the proof itself), is
-# copied into a buffer the cells reuse where the program has one, as for a row of
-# a dense array, and read in place where every cell would allocate its copy, as
-# for a row of `transpose(A)` (`_nonalloc_readonly_slice!`, src/nonallocating.jl).
+# read in place unless a SIMD loop benefits from an available contiguous
+# buffer. A cell left without buffers of its own keeps a matching result
+# (`_nested_plate_store`, the extension).
 module ReadonlyCellFixture
-using ReactiveKernels
-export response, response_twice, writes_row, returns_row, tells_type, keeps_row
+using ReactiveKernels, LinearAlgebra
+export response, response_twice, writes_row, returns_row, tells_type, keeps_row,
+    projected, passes, row_norm, other_norm
 
 # The reported shape: a vector per cell from one row of a coefficient matrix.
 function response(frequency, row, coordinate)
@@ -32,6 +33,21 @@ tells_type(frequency, row, coordinate) =
     row isa Vector ? response(frequency, row, coordinate) : zeros(size(frequency, 1))
 const KEPT = Any[]
 keeps_row(frequency, row, coordinate) = (push!(KEPT, row); response(frequency, row, coordinate))
+# A BLAS matrix-vector product of the caller's matrix (todo 1o58fyd).
+projected(frequency, row, coordinate) = transpose(frequency) * response(frequency, row, coordinate)
+# A loop in a helper reached by the read-only walk. Only the first reader
+# benefits from packing the row, even though both call the SIMD helper.
+@noinline function norm2(xs)
+    s = 0.0
+    @simd for i in eachindex(xs)
+        @inbounds s += xs[i] * xs[i]
+    end
+    s
+end
+row_norm(frequency, row, coordinate) = norm2(row) * coordinate
+other_norm(frequency, row, coordinate) = (norm2(coordinate) + row[1]) * coordinate
+# The cell's operand itself.
+passes(coordinate) = coordinate
 
 function total_of(cells)
     total = 0.0
@@ -54,7 +70,12 @@ for (name, callee, parent) in (
         (:rows_written, :writes_row, :(transpose(reshape(z, length(z) ÷ blocks, blocks)))),
         (:rows_returned, :returns_row, :(transpose(reshape(z, length(z) ÷ blocks, blocks)))),
         (:rows_typed, :tells_type, :(transpose(reshape(z, length(z) ÷ blocks, blocks)))),
-        (:rows_kept, :keeps_row, :(transpose(reshape(z, length(z) ÷ blocks, blocks)))))
+        (:rows_kept, :keeps_row, :(transpose(reshape(z, length(z) ÷ blocks, blocks)))),
+        (:rows_projected, :projected, :(reshape(z, blocks, length(z) ÷ blocks))),
+        (:rows_simd, :row_norm, :(reshape(z, blocks, length(z) ÷ blocks))),
+        (:rows_simd_transposed, :row_norm, :(transpose(reshape(z, length(z) ÷ blocks, blocks)))),
+        (:other_simd, :other_norm, :(reshape(z, blocks, length(z) ÷ blocks))),
+        (:dense_returned, :returns_row, :(reshape(z, blocks, length(z) ÷ blocks))))
     @eval @kernel $name(z::AbstractVector{Float64}, frequency::Matrix{Float64},
             block::Vector{Int}, coordinates::Vector{Vector{Float64}}, blocks::Int) = begin
         coefficients = $parent
@@ -156,6 +177,23 @@ end
     total = total_of_groups(field)
     return total
 end
+# A cell that returns its operand, and one plate's cells as its result.
+@kernel passed(z::AbstractVector{Float64}, coordinates::Vector{Vector{Float64}}) = begin
+    field = plate(coordinates) do coordinate
+        passes(coordinate)
+    end
+    total = total_of(field) * sum(z)
+    return total
+end
+@kernel fields(z::AbstractVector{Float64}, frequency::Matrix{Float64},
+        block::Vector{Int}, coordinates::Vector{Vector{Float64}}, blocks::Int) = begin
+    coefficients = reshape(z, blocks, length(z) ÷ blocks)
+    field = plate(block, coordinates) do b, coordinate
+        row = coefficients[b, :]
+        response(frequency, row, coordinate)
+    end
+    return field
+end
 # The taken arm of a lazy branch runs the recipes of a kernel that holds the plate.
 @kernel branched(z::AbstractVector{Float64}, frequency::Matrix{Float64},
         block::Vector{Int}, coordinates::Vector{Vector{Float64}}, blocks::Int,
@@ -182,6 +220,10 @@ rc_in_place(kernel) = occursin("_readonly_slice", string(code_expr(kernel; cells
 rc_gathers(kernel) = any(cell -> any(op -> op isa ReactiveKernels._GatherStep, cell.callables),
                          rc_cells(kernel))
 rc_copying(f) = withenv(f, "RK_READONLY_SLICES" => "0")
+# How each nested plate stores its cells' results (`_nested_plate_store`).
+rc_stores(kernel) = [typeof(slot[]).parameters[1] for slot in kernel.caches
+                     if slot isa Base.RefValue && slot[] isa RC_EXT._NestedPlateCache]
+rc_nodes(ex) = ex isa Expr ? 1 + sum(rc_nodes, ex.args; init = 0) : 0
 # As in test_readonly_slices.jl: values bit for bit, gradients to the last bits
 # Enzyme's contracted arithmetic may round differently.
 rc_same(a, b) = isapprox(a, b; rtol = 1e-13)
@@ -196,18 +238,19 @@ function rc_gradient(kernel, args)
     value, copy(gradient)
 end
 
-@testset "a nested plate's cell allocates no copy of a row: $name" for (name, args, in_place) in (
-        (:rows, rc_arguments(), false), (:indexed, rc_arguments(), false),
-        (:computed, rc_arguments(), false), (:transposed, rc_arguments(), true),
-        (:nested, (rc_arguments()[1:2]..., [[1, 2], Int[], [2]], [0.3, -0.2], 2), true),
-        (:branched, (rc_arguments()..., true), true))
+@testset "a nested plate's cell reads a row in place: $name" for (name, args) in (
+        (:rows, rc_arguments()), (:indexed, rc_arguments()),
+        (:computed, rc_arguments()), (:transposed, rc_arguments()),
+        (:rows_projected, rc_arguments()),
+        (:nested, (rc_arguments()[1:2]..., [[1, 2], Int[], [2]], [0.3, -0.2], 2)),
+        (:branched, (rc_arguments()..., true)))
     spec = getfield(RC, name)
     kernel = prepare_nonallocating(spec, args...)
     copying = rc_copying(() -> prepare_nonallocating(spec, args...))
     ordinary = rc_copying(() -> prepare(spec; exemplars = args))
-    # Either the view or the buffer the cells reuse.
-    @test rc_in_place(kernel) == in_place
-    @test rc_gathers(kernel) == !in_place
+    # A row of a dense array too: its buffer was written in every cell.
+    @test rc_in_place(kernel)
+    @test !rc_gathers(kernel)
     @test !rc_in_place(copying)
     z = copy(args[1])
     @test kernel(args...) == copying(args...) == ordinary(args...)
@@ -217,6 +260,54 @@ end
     @test rc_same(gradient, reference)
     @test rc_same(rc_gradient(copying, args)[2], reference)
     @test args[1] == z
+end
+
+@testset "an untaken cell does not read the row" begin
+    z, frequency, block, coordinates, blocks = args = rc_arguments()
+    kernel = prepare_nonallocating(RC.branched, args..., true)
+    invalid = fill(blocks + 1, length(block))
+    @test kernel(z, frequency, invalid, coordinates, blocks, false) == sum(z)
+    @test kernel(args..., true) == prepare(RC.branched; exemplars = (args..., true))(args..., true)
+end
+
+@testset "cell count and row length do not expand either program" begin
+    for spec in (RC.rows_projected, RC.rows_simd)
+        small = prepare_nonallocating(spec, rc_arguments()...)
+        large = prepare_nonallocating(spec, rc_arguments(; n = 200, blocks = 4, F = 64)...)
+        @test rc_nodes(code_expr(small)) == rc_nodes(code_expr(large))
+        @test rc_nodes(code_expr(only(rc_cells(small)))) ==
+              rc_nodes(code_expr(only(rc_cells(large))))
+    end
+end
+
+@testset "only a SIMD read of the row prefers a reusable buffer" begin
+    args = rc_arguments(; n = 7, blocks = 4, F = 64)
+    other = rc_arguments(; n = 3, blocks = 2, F = 7)
+    for (spec, buffered) in ((RC.rows_simd, true), (RC.rows_simd_transposed, false),
+                             (RC.other_simd, false))
+        kernel = prepare_nonallocating(spec, args...)
+        @test rc_gathers(kernel) == buffered
+        @test rc_in_place(kernel) == !buffered
+        @test rc_stores(kernel) == [buffered ? :copy : :keep]
+        # A SIMD reduction may round differently for a view. Compare the
+        # buffered path against the original contiguous implementation too.
+        ordinary = prepare(spec; exemplars = args)
+        @test occursin("_readonly_slice", string(code_expr(ordinary)))
+        copying = rc_copying(() -> prepare_nonallocating(spec, args...))
+        for point in (args, other, args)
+            @test rc_same(kernel(point...), ordinary(point...))
+            if buffered
+                @test kernel(point...) == copying(point...)
+            end
+        end
+        @test kernel(args[1], args[2], Int[], Vector{Float64}[], args[5]) == 0.0
+        before = deepcopy(args)
+        value, gradient = rc_gradient(kernel, args)
+        expected, reference = rc_gradient(ordinary, args)
+        @test rc_same(value, expected)
+        @test rc_same(gradient, reference)
+        @test args == before
+    end
 end
 
 @testset "a nested plate's cell keeps its copy: $name" for name in
@@ -277,11 +368,41 @@ end
     end
 end
 
-@testset "a row that has a buffer runs the copying program: $name" for name in (:rows, :indexed)
+@testset "a cell without buffers keeps its result as returned: $name" for (name, store) in (
+        (:rows, :keep), (:transposed, :keep), (:indexed, :keep), (:rows_projected, :keep),
+        # A row of `transpose(A)` that the cell returns is a copy of its own.
+        (:rows_returned, :keep),
+        # The cell's own array has a buffer, and a dense row it returns is copied
+        # into the buffer every cell reuses: the plate copies its result out.
+        (:computed, :copy), (:dense_returned, :copy))
     args = rc_arguments()
-    prepared() = prepare_nonallocating(getfield(RC, name), args...)
-    @test typeof(prepared()) === typeof(rc_copying(prepared))
-    @test typeof.(rc_cells(prepared())) == typeof.(rc_cells(rc_copying(prepared)))
+    spec = getfield(RC, name)
+    kernel = prepare_nonallocating(spec, args...)
+    @test rc_stores(kernel) == [store]
+    @test kernel(args...) == prepare(spec; exemplars = args)(args...)
+    empty!(RC.KEPT)
+end
+
+@testset "a kept result is the cell's, on every call" begin
+    z, frequency, block, coordinates, blocks = args = rc_arguments()
+    kernel = prepare_nonallocating(RC.fields, args...)
+    @test rc_stores(kernel) == [:keep]
+    ordinary(point) = prepare(RC.fields; exemplars = point)(point...)
+    first = copy(kernel(args...))
+    @test first == ordinary(args)
+    other = (-z, frequency, block, coordinates, blocks)
+    second = kernel(other...)
+    @test second == ordinary(other) != first
+    @test all(cell -> cell !== second[1], second[2:end])
+    # A cell may return its operand: the plate stores the caller's array, as
+    # `prepare` does, and neither call nor gradient writes into it.
+    point = ([0.5, 1.5], [[1.0, 2.0], [3.0, 4.0, 5.0], [6.0]])
+    kept = deepcopy(point[2])
+    passing = prepare_nonallocating(RC.passed, point...)
+    @test rc_stores(passing) == [:keep]
+    @test passing(point...) == prepare(RC.passed; exemplars = point)(point...)
+    @test rc_gradient(passing, point) == rc_gradient(prepare(RC.passed; exemplars = point), point)
+    @test point[2] == kept
 end
 
 @testset "the setting a kernel was prepared under is its own" begin

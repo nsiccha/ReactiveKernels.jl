@@ -125,6 +125,8 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     isempty(iterated) && _cpp_error(ctx, "a scan needs an iterated operand")
     any(a -> a isa _CppValue && a.T <: AbstractMatrix, args) && _cpp_error(ctx,
         "a matrix operand of a scan is not translated yet")
+    any(j -> !(j in shared) && args[j] isa _CppTransposed, eachindex(args)) && _cpp_error(ctx,
+        "a scan over a transposed array is not translated yet; as a shared operand it is")
     child = _cpp_subcontext(ctx)
     !_cpp_is_portable(ctx) && _cpp_has_array(args[1].T) && _cpp_error(ctx,
         "array-valued scan carry requires reference-preserving storage, not translated yet")
@@ -209,7 +211,7 @@ _cpp_plate_shares(T, atomic::Bool) = T isa Type && (atomic ? isconcretetype(T) :
 # which has no `_HoistedPlateOp` to carry one (`plate_invariants.jl`).
 function _cpp_plate_split(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     p = op.kernel.plan
-    arg_types = Tuple(a isa _CppValue ? a.T : Any for a in args)
+    arg_types = Tuple(a isa Union{_CppValue,_CppTransposed} ? _cpp_operand_type(a) : Any for a in args)
     all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
     shared_types = Tuple(a isa _CppValue && _cpp_plate_shares(T, j in A) ? all_types[j] : nothing
                          for (j, (a, T)) in enumerate(zip(args, arg_types)))

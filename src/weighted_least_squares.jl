@@ -507,10 +507,11 @@ function _ls_location_pending(p::Plan, g::Graph, r::Recipe, total::Recipe, rewri
         _authored_plate_sum_recipe(p, q) !== nothing), selected) && return nothing
     stem = Symbol(location.name)
     stats = value!(g, Symbol(stem, :_least_squares), _ls_fit_type(S))
-    loc = value!(g, Symbol(stem, :_least_squares_location), Any)
-    flag = value!(g, Symbol(stem, :_least_squares_pending), Bool)
     datavalues = Value[g.values[i] for i in data]
     livevalues = Value[g.values[i] for i in live]
+    loc = value!(g, Symbol(stem, :_least_squares_location),
+        _ls_location_type(datavalues, livevalues))
+    flag = value!(g, Symbol(stem, :_least_squares_pending), Bool)
     a = Recipe(id, (response, datavalues...), (stats,), _LSStatisticsOp{S}(), 0.0, nothing, false)
     read = Recipe(id-2, (stats, response, datavalues..., livevalues...), (loc,),
         _LSLocationCall(S, length(data), length(live), ()), 0.0, nothing, false)
