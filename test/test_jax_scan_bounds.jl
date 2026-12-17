@@ -114,6 +114,74 @@ end
     total
 end
 
+# JAX runs the steps of every row until the longest row ends. A shorter row's
+# remaining steps read past its end, where native code takes no step.
+@traceable jax_scan_bound_entry(v, j) = 2.0 * v[j]
+@traceable function jax_scan_bound_while(v)
+    i = 0
+    total = 0.0
+    while total < 3.0 && i < length(v)
+        total = total + jax_scan_bound_entry(v, i + 1)
+        i = i + 1
+    end
+    total
+end
+@kernel jax_scan_bound_helper(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        path = scan(eachindex(row), Ref(row); init = 0.0) do acc, j, row
+            next = acc + a * jax_scan_bound_entry(row, j)
+            (next, next)
+        end
+        sum(path)
+    end
+    total = sum(cells)
+    total
+end
+@kernel jax_scan_bound_stopping(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        a * jax_scan_bound_while(row)
+    end
+    total = sum(cells)
+    total
+end
+@kernel jax_scan_bound_past_end(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        path = scan(eachindex(row), Ref(row); init = 0.0) do acc, j, row
+            next = acc + a * row[j + 1]
+            (next, next)
+        end
+        sum(path)
+    end
+    total = sum(cells)
+    total
+end
+
+@testset "jax_source: a row's checks hold once its own steps end" begin
+    have = (:a, :rows)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        data = ([[1.0, 2.0, 3.0], [0.5]], [[0.1], [0.2, 0.3, 0.4]], [[0.5, 0.5]], [Float64[], [1.0]])
+        for k in (jax_scan_bound_helper, jax_scan_bound_stopping)
+            f = prepare(k; have, want = :total)
+            src = jax_source(k; have, want = :total)
+            for rows in data
+                # JAX reverses no `while` loop.
+                r = rk_jax_evaluate(src, "kernel", (0.7, rows); grad = k === jax_scan_bound_helper)
+                @test r.value ≈ f(0.7, rows) atol = 1e-12
+                k === jax_scan_bound_helper && @test r.grad ≈ f(1.0, rows) atol = 1e-12
+            end
+        end
+        # A step that native code takes still raises.
+        f = prepare(jax_scan_bound_past_end; have, want = :total)
+        src = jax_source(jax_scan_bound_past_end; have, want = :total)
+        for rows in data
+            @test_throws BoundsError f(0.7, rows)
+            @test_throws "BoundsError" rk_jax_evaluate(src, "kernel", (0.7, rows))
+        end
+    end
+end
+
 @testset "jax_source: prepared bounds through scans and ragged cells" begin
     have = (:a, :counts)
     rows = [[2, 4], [1], Int[]]

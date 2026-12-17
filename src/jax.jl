@@ -3266,13 +3266,22 @@ function _jax_expr(ctx::_JaxContext, ::Val{:while}, ex)
         ctx.scope = inner
         result = try
             names = [_jax_identifier(inner.used, n) for n in carried]
-            _jax_emit!(ctx, "(" * join(names, ", ") * ", _) = " * carry)
+            # `jax.vmap` runs the body for every row until the last one stops.
+            # The carried test says whether this row still runs. Once it does
+            # not, its checks hold.
+            running = _jax_identifier(inner.used, :running)
+            unpacked = "(" * join(names, ", ") * ", " * running * ") = " * carry
+            _jax_emit!(ctx, unpacked)
             for (n, name, v) in zip(carried, names, initial)
                 ctx.locals[n] = _jax_slots(v) ?
                     _PyVal(name, v.T, false, v.extent, v.limit, v.padded, v.origin) :
                     _PyVal(name, v.T, false, "", "", 0, _jax_carried_origin(v))
             end
-            build()
+            built = _jax_with_lane(build, inner, running)
+            named = Regex("\\b" * running * "\\b")
+            any(line -> occursin(named, line), @view inner.lines[2:end]) || occursin(named, built) ||
+                (inner.lines[1] = replace(inner.lines[1], ", " * running * ") = " => ", _) = "))
+            built
         finally
             ctx.scope = outer
             empty!(ctx.locals); merge!(ctx.locals, saved)
@@ -4720,7 +4729,7 @@ end
 # where it emitted them: a rolled back, captured or re-indented emission
 # (`_host_capture`, `_jax_unless_proven!`) is emitted again.
 function _jax_check_once!(emit, ctx::_JaxContext, condition::AbstractString, message::AbstractString)
-    key = join((last(g) for g in _JAX_GUARDS), " & ") * "\n" * condition * "\n" * message
+    key = join([_jax_lanes(ctx); last.(_JAX_GUARDS)], " & ") * "\n" * condition * "\n" * message
     scope = ctx.scope
     lines = scope.lines
     seen = get(scope.checked, key, nothing)
@@ -5002,9 +5011,10 @@ function _jax_masked_check_expr(ctx::_JaxContext, valid::Union{Nothing,_PyVal}, 
     name * "(" * held * ", " * message * ")"
 end
 # The condition such a check holds for: `valid` (`nothing`, a throw: never)
-# where the code runs, or wherever a data guard it runs under is false.
+# where the code runs, or wherever a data guard it runs under or a lane
+# (`_JAX_LANES`) is false.
 function _jax_check_held(ctx::_JaxContext, valid::Union{Nothing,_PyVal})
-    guards = String[]
+    guards = _jax_lanes(ctx)
     for (scope, guard) in _JAX_GUARDS
         _jax_scope_within(ctx.scope, scope) || _jax_error(
             valid === nothing ? "a throw" : "a runtime check",
@@ -5012,11 +5022,10 @@ function _jax_check_held(ctx::_JaxContext, valid::Union{Nothing,_PyVal})
             "has no JAX translation", _jax_where(ctx))
         push!(guards, guard)
     end
-    taken = isempty(guards) ? nothing :
-        foldl((a, b) -> "jnp.logical_and(" * a * ", " * b * ")", guards)
+    taken = _jax_all_conditions(guards)
     if valid === nothing
         # Every traced condition records its guard, so a throw has one.
-        taken === nothing && _jax_error("a throw that depends on data has no JAX translation",
+        isempty(_JAX_GUARDS) && _jax_error("a throw that depends on data has no JAX translation",
                                         _jax_where(ctx))
         _jax_not(taken)
     else
@@ -5075,6 +5084,27 @@ function _jax_with_guard(f, scope::_JaxScope, guard::AbstractString)
         pop!(_JAX_GUARDS)
     end
 end
+# Conditions under which native code runs the code being emitted, while JAX
+# runs it elsewhere too and drops the result: a scan's step past the end of a
+# padded sequence, and a `while` body on a row whose loop has stopped while
+# another row's still runs. Runtime checks hold where one is false. Nothing
+# else reads them: a guard would also keep the scan from sharing its row reads
+# and refuse a helper whose checks no guard can mask.
+const _JAX_LANES = Tuple{_JaxScope,String}[]
+function _jax_with_lane(f, scope::_JaxScope, lane::AbstractString)
+    push!(_JAX_LANES, (scope, lane))
+    try
+        return f()
+    finally
+        pop!(_JAX_LANES)
+    end
+end
+# Those of them the code being emitted can read. A module-level function reads
+# none of its caller's, and takes them as an argument (`_jax_named_function!`).
+_jax_lanes(ctx::_JaxContext) =
+    String[lane for (scope, lane) in _JAX_LANES if _jax_scope_within(ctx.scope, scope)]
+_jax_all_conditions(codes) =
+    isempty(codes) ? nothing : foldl((a, b) -> "jnp.logical_and(" * a * ", " * b * ")", codes)
 _jax_scope_within(s::_JaxScope, ancestor::_JaxScope) =
     s === ancestor || (s.parent !== nothing && _jax_scope_within(s.parent, ancestor))
 # Conditions that hold on every lane where the code being emitted runs, beside
@@ -10920,17 +10950,19 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
     # resolve its access placeholders and prove a bounded history carry.
     # A helper reading a plate cell also closes over that cell's operands.
     contextual = any(a -> _jax_contextual_value(a) || _jax_has_scan_read(ctx, a), inputs)
+    lane = contextual ? nothing : _jax_all_conditions(_jax_lanes(ctx))
     key = (:authored_function, objectid(f), Tuple(names),
-           Tuple(_jax_input_key(ctx, a) for a in inputs), !isempty(_JAX_GUARDS),
+           Tuple(_jax_input_key(ctx, a) for a in inputs), !isempty(_JAX_GUARDS), lane !== nothing,
            ctx.traced_branches > 0, _JAX_DATA_REACH[] > 0,
            contextual ? (ctx.scope, Tuple(_jax_contextual_input_key(a) for a in inputs),
-                         Tuple(last.(copy(_JAX_GUARDS)))) : nothing)
+                         Tuple(last.(copy(_JAX_GUARDS))), Tuple(_jax_lanes(ctx))) : nothing)
     cached = get(ctx.mod.helper_names, key, nothing)
     scope = _JaxScope(contextual ? ctx.scope : nothing; same_step = contextual)
     params, passed = String[], String[]
     arguments = contextual ? inputs :
         [_jax_function_input!(ctx, scope, params, passed, n, a) for (n, a) in zip(names, inputs)]
     guard = contextual ? nothing : _jax_function_guard!(ctx, scope, params, passed)
+    running = lane === nothing ? nothing : _jax_identifier(scope.used, :running)
     if cached === nothing
         inner = _JaxContext(ctx.mod, scope, ctx.recipe, source_module,
                             Dict{Symbol,_PyVal}(), nothing)
@@ -10941,7 +10973,8 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
             emit(inner, arguments)
         else
             _jax_with_function_guard(scope, guard) do
-                emit(inner, arguments)
+                running === nothing ? emit(inner, arguments) :
+                    _jax_with_lane(() -> emit(inner, arguments), scope, running)
             end
         end
         body = _jax_last_body!(nothing)
@@ -10959,6 +10992,9 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         text = join(scope.lines, "\n") * "\n" * v.code * "\n" * v.extent * "\n" * v.limit
         bounds = contextual ? String[] : [bn for (bn, _, _) in _jax_prepared_bounds(ctx.mod)
                   if occursin(Regex("\\b" * bn * "\\b"), text)]
+        # Only a runtime check reads the caller's lanes.
+        laned = running !== nothing && occursin(Regex("\\b" * running * "\\b"), text)
+        laned && push!(params, running)
         append!(params, bounds)
         binding = Base.Docs.Binding(parentmodule(typeof(f)), julia_name)
         documented = any(Base.Docs.modules) do m
@@ -10982,14 +11018,15 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         else
             push!(ctx.mod.helpers, join(lines, "\n"))
         end
-        cached = (name, result, bounds, effects, flat, identity, written)
+        cached = (name, result, bounds, effects, flat, identity, written, laned)
         ctx.mod.helper_names[key] = cached
     else
         # A reused check still prevents its caller's branch from being
         # discarded, even though this call emits no new helper definition.
         _JAX_EFFECTS[] += cached[4]
     end
-    name, v, bounds, _, flat, identity, written = cached
+    name, v, bounds, _, flat, identity, written, laned = cached
+    laned && push!(passed, lane)
     lengths = Dict{String,String}()
     # Lexically nested helpers capture these same expressions rather than
     # passing them, but identity field reads still retain their caller lengths.
@@ -13098,7 +13135,10 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
     static_before = _JAX_STATIC_EFFECTS[]
     ctx.scope = inner
     wants = try
-        _jax_plan!(ctx, body)
+        # JAX runs a padded step too, on entries past the sequence's end. Its
+        # checks hold there, as native code never takes that step.
+        isempty(position) ? _jax_plan!(ctx, body) :
+            _jax_with_lane(() -> _jax_plan!(ctx, body), inner, position * " < " * extent)
         [_jax_lookup(ctx, body.graph, v) for v in body.want]
     finally
         ctx.scope = outer
