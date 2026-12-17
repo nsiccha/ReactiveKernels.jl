@@ -1866,6 +1866,22 @@ end
         (@kernel comp_collect_scan(x::Vector{Float64}, n::Int) = begin
             y = cumprod(Base.collect(1 - 0.1 * x[Base.min(i + j - 1, n)] for i in 1:n, j in 1:3);
                         dims = 2) end),
+        # An entry that sums a generator over a range keeps Base's fold as a
+        # loop: the first term seeds it, small integers widen, a filter runs
+        # before the term, and `init` seeds an empty sum (todo `03rvawl`).
+        (@kernel comp_sum(x::Vector{Float64}, n::Int) = begin
+            y = [sum(x[i - l + 1] * l for l in 1:min(i, 3)) for i in 1:n] end),
+        (@kernel comp_sum_init(x::Vector{Float64}, n::Int) = begin
+            y = [sum(x[l] for l in 1:i if x[l] > 0; init = 0.0) for i in 0:n] end),
+        (@kernel comp_sum_own(x::Vector{Float64}, n::Int) = begin
+            y = [sum(l for l in 1:i) + sum(Int32(l) for l in 1:i + 1) for i in 0:n] end),
+        (@kernel comp_sum_nested(x::Vector{Float64}, n::Int) = begin
+            y = [sum(sum(x[k] for k in 1:l) / l for l in 1:i) for i in 1:n] end),
+        (@kernel comp_sum_scan(x::Vector{Float64}, n::Int) = begin
+            y = cumsum([sum(x[min(i + l, n)] for l in 1:j) for i in 1:n, j in 1:3]; dims = 2) end),
+        (@kernel comp_sum_collect(x::Vector{Float64}, n::Int) = begin
+            y = Base.collect(Base.sum(x[Base.min(t - l + 1, n)] * l for l in 1:Base.min(t, 3))
+                             for t in 1:n) end),
     )
     for spec in covered
         plain, x = prepare(spec; have = (:x, :n), want = :y), [0.5, -1.0, 2.0, 0.25, -3.0]
@@ -1888,6 +1904,15 @@ end
     # A read out of bounds fails as in the native comprehension.
     @test_throws BoundsError empty([1.0, 2.0], 3)
     @test_throws BoundsError buffered([1.0, 2.0], 3)
+    # An empty sum of terms without `init` fails as Base's does, inside the
+    # entry as at its top.
+    unseeded = prepare(@kernel(comp_sum_empty(x::Vector{Float64}, n::Int) = begin
+        y = [sum(x[l] for l in 1:i) for i in 0:n] end); have = (:x, :n), want = :y)
+    buffered = prepare_nonallocating(unseeded, [1.0, 2.0], 2)
+    @test collected(buffered) == 1
+    @test_throws MethodError unseeded([1.0, 2.0], 2)
+    @test_throws MethodError buffered([1.0, 2.0], 2)
+    @test_throws MethodError let x = [1.0, 2.0]; sum(x[l] for l in 1:0) end
     # Other comprehensions keep Julia's own: a filter, dependent iterators, and
     # entries of several types.
     others = (

@@ -22,6 +22,60 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.71
+
+- A `jax_source` module exported with `runtime_checks = :nan`, or one with a
+  numerical failure, can again be differentiated where a
+  `scalar_derivative_rule` runs a runtime check, such as the domain check of
+  a `log` in its function or its partials. Since 0.2.0 gave `log` and
+  `log1p` such checks, tracing the gradient raised `Cannot abstractly
+  evaluate a checkify.check which was not functionalized`. A
+  `derivative_rule` with a check failed the same way, its value included.
+  The call of the rule now reports its failed check, so a batched gradient
+  still needs no host callback, and a check that only the function runs is
+  no longer forgotten where the call is differentiated. A check that only
+  the derivative runs counts where the derivative is taken. Modules with
+  only ordinary checks under the default `runtime_checks = :raise` are
+  emitted as before.
+
+## 0.2.70
+
+- In a `prepare_nonallocating` program and its gradients, a comprehension whose
+  entry sums a generator over a range, such as
+  `[sum(P[t - l + 1, l] * w[l] for l in 1:min(t, d)) for t in 1:n]`, fills one
+  reused buffer like any other comprehension. The sum is the loop ordinary
+  preparation already runs for it (`_kernel_native_folds`):
+  Base's left fold, its first term seeding the sum (small integers widen), a
+  filter before the term, `init`, and Base's empty result or error. Nested
+  sums, `collect` of such a generator and `cumsum`/`cumprod` of one are
+  included. Before, the statement allocated its array and its shadow on every
+  gradient (todo `03rvawl` on snag `cumprod-of-a-com-a332cb08`).
+- An update's call with an argument of a union type takes the union of the
+  types its members' signatures return, as Julia splits such a call (up to
+  four signatures); a signature that never returns adds nothing. The sum
+  above reads its accumulator, `Union{_NoFoldInit, T}`, so it is a `T`;
+  inferred over the whole union it was the union, and the entry was refused.
+
+## 0.2.69
+
+- A program whose nested anonymous functions call one higher-order function
+  at two levels now infers concretely, as the same program of native Julia
+  closures does. A `let` block inside an anonymous call in a ReactiveKernelsPPL
+  model (`mu = (x -> let t = 2.0; x + t end)(t)`, which calls
+  `_apply_anonymous` twice), `sum(i -> sum(j -> t * i * j, 1:3), 1:4)` in a
+  generated definition and such a body in `compile_helper` inferred `Any`:
+  every lifted lambda runs in the one `_KernelSource` call method, so Julia's
+  inference took the second call of the higher-order function from that
+  method for possible unbounded recursion and widened it. `prepare` warned
+  that the value was not concretely typed and static
+  `AutoEnzyme(mode = Enzyme.Reverse)` failed with `EnzymeNoTypeError` (snag
+  `rk-nested-constr-39073636`; it passed on 0.2.30, before definitions lifted
+  their lambdas). Each lambda's body now has its own identity for those
+  recursion limits, as each native closure has its own method: distinct
+  bodies no longer limit each other, and calls within one body are limited
+  as before. On Julia 1.10 the nested `sum` still infers `Any`, as native
+  closures do there. The code each record call splices is unchanged.
+
 ## 0.2.68
 
 - `ad_cost_profile` names what its `(outside generated code)` part holds.

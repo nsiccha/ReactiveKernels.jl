@@ -1565,8 +1565,11 @@ function _traced_update_locals(statements, bindings, target)
     names = Symbol[]
     function scan(ex)
         ex isa Expr || return true
-        # A loop's iteration variable is bound by the loop itself.
+        # A loop's iteration variable is bound by the loop itself, and a
+        # generator's by its clause.
         Meta.isexpr(ex, :for, 2) && return scan(ex.args[2])
+        ex.head in (:generator, :filter) &&
+            return all(a -> Meta.isexpr(a, :(=), 2) ? scan(a.args[2]) : scan(a), ex.args)
         if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && length(ex.args) == 2
             lhs = first(ex.args)
             assigned = lhs isa Symbol ? (lhs,) :
@@ -1622,6 +1625,11 @@ end
 # CDF) is translated too and pushed to `calls`: the update keeps it only if
 # each of its arguments is a bits value (`_update_calls_typed`), which the
 # call can neither keep nor write.
+#
+# A generator's `sum` over a data-length range, `sum(term for i in 1:k [if
+# condition] [; init])`, is the loop the native body spells it as
+# (`_kernel_native_fold_loop`): Base's left fold, its first element, its empty
+# result and its errors. A `let` binds fresh locals in order, as in Julia.
 function _traced_update_expr(ex, mod, bindings, target,
                              assignable::Set{Symbol} = Set{Symbol}(),
                              calls::Vector{Any} = Any[])
@@ -1631,6 +1639,9 @@ function _traced_update_expr(ex, mod, bindings, target,
         return value !== nothing && something(value) isa Number &&
             isbits(something(value)) ? GlobalRef(mod, ex) : nothing
     end
+    # The one function value the grammar reads: the `identity` a fold of a
+    # generator's own variable asks Base about for its empty result.
+    ex isa GlobalRef && return ex == GlobalRef(Base, :identity) ? ex : nothing
     ex isa Union{Number,LineNumberNode} && return ex
     ex isa Expr || return nothing
     lower(arg) = _traced_update_expr(arg, mod, bindings, target, assignable, calls)
@@ -1648,10 +1659,35 @@ function _traced_update_expr(ex, mod, bindings, target,
         store = _traced_update_expr(body, mod, locals, target, assignable, calls)
         store === nothing && return nothing
         return Expr(:for, Expr(:(=), index, range), store)
+    elseif Meta.isexpr(ex, :let, 2)
+        header, body = ex.args
+        specs = Meta.isexpr(header, :block) ?
+            Any[a for a in header.args if !(a isa LineNumberNode)] : Any[header]
+        scope = bindings
+        assignments = Any[]
+        for spec in specs
+            Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol &&
+                spec.args[1] !== target || return nothing
+            value = _traced_update_expr(spec.args[2], mod, scope, target, assignable, calls)
+            value === nothing && return nothing
+            name = gensym(spec.args[1])
+            scope = merge(scope, Dict(spec.args[1] => name))
+            push!(assignable, name)
+            push!(assignments, Expr(:(=), name, value))
+        end
+        value = _traced_update_expr(body, mod, scope, target, assignable, calls)
+        value === nothing && return nothing
+        return Expr(:block, assignments..., value)
     elseif ex.head === :call
         resolved = _update_callee(mod, first(ex.args), bindings)
         resolved === nothing && return nothing
         f, ref = resolved
+        if f === Base.sum
+            parts = _kernel_generator_fold_parts(
+                Expr(:call, GlobalRef(Base, :sum), ex.args[2:end]...))
+            parts !== nothing && _kernel_native_fold_eligible(parts) &&
+                return lower(_kernel_native_fold_loop(parts, identity))
+        end
         args = _runtime_map(lower, ex.args[2:end])
         any(isnothing, args) && return nothing
         # logcosh is scalar math too: retaining its stable library call must
@@ -1746,13 +1782,34 @@ function _update_expr_type(ex, env)
         # `@inbounds value`, in Base's expansion.
         read = _inbounds_read(ex)
         read === nothing || return _update_expr_type(read, env)
+        # Otherwise its last expression's, such as a `let`'s or a fold's.
+        last = findlast(a -> !(a isa LineNumberNode), ex.args)
+        last === nothing || return _update_expr_type(ex.args[last], env)
     end
     Any
 end
 
+# A call with an argument of a union type dispatches on the value it holds, so
+# its type is the union over the signatures of the union's members, as Julia
+# splits such a call (up to four signatures, `Core.Compiler`'s
+# `MAX_UNION_SPLITTING`). A signature that never returns adds nothing. A
+# generator's `sum` reads its accumulator, `Union{_NoFoldInit, T}`, through
+# `_native_sum_value`, whose method for `_NoFoldInit` is Base's empty sum: the
+# zero of a generator of its own variable, otherwise the empty-collection
+# error, which adds nothing. Inferred over the whole union, the method for any
+# accumulator returned the union.
 function _update_call_type(f, types)
     any(==(Union{}), types) && return Union{}
-    _static_type(f, types...)
+    all(T -> T isa Type, types) || return Any
+    members = Any[Base.uniontypes(T) for T in types]
+    count = prod(length, members; init = 1)
+    1 < count <= 4 || return _static_type(f, types...)
+    returned = Any[]
+    for signature in Iterators.product(members...)
+        R = _inferred_return_type(f, Tuple(signature))
+        R === Union{} || push!(returned, R)
+    end
+    isempty(returned) ? Any : Union{returned...}
 end
 
 _update_bits_type(T) = T isa Type && T !== Union{} && all(isbitstype, Base.uniontypes(T))

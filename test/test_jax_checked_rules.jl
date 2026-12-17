@@ -1,0 +1,251 @@
+module JAXCheckedRuleTests
+using ReactiveKernels, Test
+using ReactiveKernels: FactorizationFailure
+include("jax_python.jl")
+
+# Custom derivative rules whose code runs a runtime check, in modules whose
+# functions run through `checkify`: checkify adds no checks to a JAX custom
+# rule, so the call has to report the rule's failed check.
+
+# A check in the function and in its partials (`log`'s domain check).
+@kernel checked_log_graph(x::Float64) = begin
+    y::Float64 = log(x)
+    dy::Float64 = inv(x)
+    return y, dy
+end
+const checked_log = scalar_derivative_rule(checked_log_graph; primal = :y, partials = (x = :dy,),
+                                           name = :checked_log)
+# A check only the partial runs.
+@kernel checked_slope_graph(x::Float64) = begin
+    y::Float64 = x * x
+    dy::Float64 = 2 * sqrt(x) * sqrt(x)
+    return y, dy
+end
+const checked_slope = scalar_derivative_rule(checked_slope_graph; primal = :y, partials = (x = :dy,),
+                                             name = :checked_slope)
+# A check in a function the module has already translated for another caller.
+@traceable checked_shared_root(x) = sqrt(x)
+@kernel checked_root_graph(x::Float64) = begin
+    y::Float64 = checked_shared_root(x)
+    dy::Float64 = 0.5 / y
+    return y, dy
+end
+const checked_root = scalar_derivative_rule(checked_root_graph; primal = :y, partials = (x = :dy,),
+                                            name = :checked_root)
+# A rule without any check.
+@kernel plain_cube_graph(x::Float64) = begin
+    y::Float64 = x * x * x
+    dy::Float64 = 3 * x * x
+    return y, dy
+end
+const plain_cube = scalar_derivative_rule(plain_cube_graph; primal = :y, partials = (x = :dy,),
+                                          name = :plain_cube)
+# An array derivative rule with an authored check.
+@traceable function checked_norm_joint(x)
+    total = sum(x)
+    total > 0 || throw(ArgumentError("the {total} must be positive"))
+    log(total), inv(total) .* one.(x)
+end
+@kernel checked_norm_graph(x::Vector{Float64}, dx::Vector{Float64}, bar::Float64) = begin
+    (y, partial) = checked_norm_joint(x)
+    tangent = sum(partial .* dx)
+    cotangent = partial .* bar
+    return y, tangent, cotangent
+end
+const checked_norm = derivative_rule(checked_norm_graph; primal = :y, directions = (x = :dx,),
+    tangent = :tangent, covector = :bar, cotangents = (x = :cotangent,), name = :checked_norm)
+
+# A numerical failure in the rule's function, and one only its partial runs.
+@traceable function checked_pivot(p)
+    p > 0 || throw(FactorizationFailure("the pivot is not positive"))
+    p
+end
+@kernel checked_pivot_graph(x::Float64) = begin
+    y::Float64 = log(checked_pivot(x))
+    dy::Float64 = inv(x)
+    return y, dy
+end
+const checked_pivot_log = scalar_derivative_rule(checked_pivot_graph; primal = :y, partials = (x = :dy,),
+                                                 name = :checked_pivot_log)
+@kernel checked_pivot_slope_graph(x::Float64) = begin
+    y::Float64 = x * x
+    dy::Float64 = 2 * checked_pivot(x)
+    return y, dy
+end
+const checked_pivot_slope = scalar_derivative_rule(checked_pivot_slope_graph; primal = :y,
+    partials = (x = :dy,), name = :checked_pivot_slope)
+
+@kernel checked_rules(a::Float64, xs::Vector{Float64}) = begin
+    call = 2 * checked_log(a) + plain_cube(a)
+    # Its own operand in a guarded cell: the check holds for the cells that
+    # take it.
+    cells = plate(xs, Ref(a)) do x, t
+        x > 0 ? checked_log(x * t) : 0.0
+    end
+    masked = sum(cells)
+    # An operand every cell shares, evaluated once (`_jax_guarded_scalar`).
+    shared_cells = plate(xs, Ref(a)) do x, t
+        x > 0 ? checked_log(t) * x : 0.0
+    end
+    shared = sum(shared_cells)
+    slope = checked_slope(a)
+    # The function checks nothing, its derivative each cell.
+    slope_cells = plate(xs, Ref(a)) do x, t
+        checked_slope(x * x * t)
+    end
+    slopes = sum(slope_cells)
+    earlier = checked_shared_root(a) + checked_root(a)
+    array = checked_norm(a .* xs)
+end
+# The default `runtime_checks = :raise` runs a module with a numerical failure
+# through checkify too.
+@kernel checked_rejections(a::Float64) = begin
+    ordinary = checked_log(a) + log(checked_pivot(2.0 - a))
+    primal = checked_pivot_log(a)
+    partial = checked_pivot_slope(a)
+end
+const CHECKED_WANTS = (:call, :masked, :shared, :slope, :slopes, :earlier, :array)
+checked_source(; kwargs...) = jax_source(checked_rules; have = (:a, :xs),
+    functions = NamedTuple{CHECKED_WANTS}(CHECKED_WANTS), rejecting = CHECKED_WANTS, kwargs...)
+
+@testset "a custom derivative rule's runtime checks in a checkified module" begin
+    xs = [1.0, -0.5, 2.0]
+    total = sum(xs)
+    native = NamedTuple{CHECKED_WANTS}(map(
+        want -> prepare(checked_rules; have = (:a, :xs), want), CHECKED_WANTS))
+    gradient = (call = a -> 2 / a + 3a^2, masked = a -> 2 / a, shared = a -> 3 / a, slope = a -> 2a,
+                slopes = a -> 2a * sum(abs2, xs .* xs),
+                earlier = a -> 1 / sqrt(a), array = a -> 1 / a)
+    for want in CHECKED_WANTS
+        @test isfinite(native[want](1.5, xs))
+        # Only the derivatives of `slope` and `slopes` are checked.
+        want in (:slope, :slopes) ? (@test native[want](-1.5, xs) == native[want](1.5, xs)) :
+            @test_throws Union{DomainError,ArgumentError} native[want](-1.5, xs)
+    end
+
+    # The default keeps JAX's own rules and the raising checks.
+    raising = checked_source()
+    @test occursin("@jax.custom_jvp", raising.text) && occursin("rule = _RKDerivativeRule(", raising.text)
+    @test !occursin("_RKCheckedJVP", raising.text) && !occursin("checkify", raising.text)
+    source = checked_source(runtime_checks = :nan)
+    @test occursin("@_RKCheckedJVP\ndef _checked_", source.text)
+    @test !occursin("@jax.custom_jvp\ndef _checked_", source.text)
+    @test occursin("return _rk_checked_derivative_rule(", source.text)
+    # A rule without a check keeps JAX's decorator, beside one with a check.
+    @test occursin("@jax.custom_jvp\ndef _plain_cube(", source.text)
+
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            write(joinpath(dir, "in_band.py"), source)
+            program = """
+                import importlib.util
+                import jax, jax.numpy as jnp, numpy as np
+                spec = importlib.util.spec_from_file_location('in_band', $(_rk_py(joinpath(dir, "in_band.py"))))
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                xs, chains = jnp.array($(_rk_py(xs))), jnp.array([1.5, -1.5, 0.25])
+
+                def check(name, values, gradients):
+                    f = lambda a: getattr(m, name)(a, xs)
+                    program = jax.jit(jax.vmap(jax.value_and_grad(f)))
+                    assert 'callback' not in program.lower(chains).as_text(), name
+                    v, g = map(np.asarray, program(chains))
+                    np.testing.assert_allclose(v[[0, 2]], values, rtol=1e-12, err_msg=name)
+                    np.testing.assert_allclose(g[[0, 2]], gradients, rtol=1e-12, err_msg=name)
+                    # The failing chain alone answers NaN, also where it is
+                    # differentiated, and in forward mode.
+                    assert np.isnan(v[1]), (name, v)
+                    value, tangent = jax.jit(lambda a: jax.jvp(f, (a,), (1.0,)))(1.5)
+                    np.testing.assert_allclose((value, tangent), (values[0], gradients[0]), rtol=1e-12)
+                    assert np.isnan(jax.jit(lambda a: jax.jvp(f, (a,), (1.0,)))(-1.5)[0])
+                    alone = np.asarray(jax.jit(jax.vmap(f))(chains))
+                    np.testing.assert_allclose(alone[[0, 2]], values, rtol=1e-12, err_msg=name)
+                    # A check only the derivative runs leaves the value.
+                    assert (alone[1] == alone[0] if name in ('slope', 'slopes')
+                            else np.isnan(alone[1])), (name, alone)
+
+                def explained(f, message):
+                    try:
+                        m.explain(f, -1.5)
+                    except Exception as e:
+                        assert message in str(e), str(e)
+                    else:
+                        raise AssertionError('explain did not raise: ' + message)
+
+                """ * join(("check($(_rk_py(string(want))), " *
+                    "$(_rk_py([native[want](a, xs) for a in (1.5, 0.25)])), " *
+                    "$(_rk_py([gradient[want](a) for a in (1.5, 0.25)])))\n" for want in CHECKED_WANTS)) * """
+                for name, message in (('call', 'log of a negative'), ('masked', 'log of a negative'),
+                                      ('shared', 'log of a negative'), ('earlier', 'sqrt of a negative'),
+                                      ('array', 'the {total} must be positive')):
+                    f = lambda a: getattr(m, name)(a, xs)
+                    explained(f, message)
+                    explained(jax.value_and_grad(f), message)
+                slope = lambda a: m.slope(a, xs)
+                assert m.explain(slope, -1.5) is None
+                explained(jax.value_and_grad(slope), 'a runtime check in the derivative of _checked_slope')
+                assert m.explain(jax.value_and_grad(slope), 1.5) is None
+                # The rules stay differentiable.
+                np.testing.assert_allclose(jax.grad(jax.grad(lambda a: m.call(a, xs)))(1.5),
+                                           -2 / 1.5**2 + 6 * 1.5, rtol=1e-12)
+                # Masked cells check nothing: no cell of these is taken.
+                for name in ('masked', 'shared'):
+                    v, g = jax.value_and_grad(lambda a: getattr(m, name)(a, -jnp.abs(xs)))(-1.5)
+                    assert v == 0 and g == 0, (name, v, g)
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
+
+@testset "numerical failures in a custom derivative rule" begin
+    wants = (:ordinary, :primal, :partial)
+    source(; kwargs...) = jax_source(checked_rejections; have = (:a,),
+        functions = NamedTuple{wants}(wants), rejecting = wants, kwargs...)
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            for policy in (:raise, :nan)
+                write(joinpath(dir, "$policy.py"), source(runtime_checks = policy))
+            end
+            program = """
+                import importlib.util
+                import jax, jax.numpy as jnp, numpy as np
+                for policy in ('raise', 'nan'):
+                    spec = importlib.util.spec_from_file_location(policy, $(_rk_py(dir)) + '/' + policy + '.py')
+                    m = importlib.util.module_from_spec(spec)
+                    spec.loader.exec_module(m)
+                    vg = {name: jax.jit(jax.vmap(jax.value_and_grad(getattr(m, name))))
+                          for name in ('ordinary', 'primal', 'partial')}
+                    v, g = vg['ordinary'](jnp.array([1.5, 3.0]))
+                    np.testing.assert_allclose((v[0], g[0]), (np.log(0.75), 1 / 1.5 - 2), rtol=1e-12)
+                    assert v[1] == -np.inf, (policy, v)
+                    v, g = vg['primal'](jnp.array([1.5, -1.5]))
+                    np.testing.assert_allclose((v[0], g[0]), (np.log(1.5), 1 / 1.5), rtol=1e-12)
+                    assert v[1] == -np.inf, (policy, v)
+                    # Only the derivative fails: -inf where it is taken.
+                    v, g = vg['partial'](jnp.array([1.5, -1.5]))
+                    np.testing.assert_allclose((v[0], g[0]), (2.25, 3.0), rtol=1e-12)
+                    assert v[1] == -np.inf, (policy, v)
+                    assert m.partial(-1.5) == 2.25, policy
+                    jax.effects_barrier()
+                    # An ordinary check still follows the module's policy.
+                    if policy == 'nan':
+                        assert np.isnan(vg['ordinary'](jnp.array([-1.5]))[0][0])
+                        continue
+                    try:
+                        jax.block_until_ready(vg['ordinary'](jnp.array([-1.5])))
+                        jax.effects_barrier()
+                    except Exception as e:
+                        assert 'log of a negative' in str(e), str(e)
+                    else:
+                        raise AssertionError('an ordinary check did not raise')
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
+end
