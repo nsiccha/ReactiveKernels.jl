@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.81
+
+- `cpp_source` and `cpp_entry` translate more ordinary array code, with
+  Julia's values and errors and ordinary static Enzyme gradients:
+  - a matrix read at a vector of integer positions on either axis
+    (`B[rows, j]`, `B[rows, :]`, `B[rows, cols]`);
+  - vectors and matrix axes read at a Boolean vector (`v[mask]`,
+    `v[v .> 0]`, `B[keep, :]`);
+  - `clamp(x, lo, hi)`;
+  - `first(x)` and `last(x)` of a vector, matrix or unit range;
+  - `Vector(x)`, `Array(x)` and `Matrix(A)`, also with an element type;
+  - `vcat` with a matrix among its operands;
+  - `reduce(vcat, rows)` of a vector of numerical vectors, in the portable
+    runtime.
+
+  Each raised `CppEmissionError` before. `push!` still does, and its message
+  now names what to write instead. See [C++ arrays](docs/src/cpp-arrays.md)
+  and [Base operations](docs/src/base-operations.md).
+
 ## 0.2.80
 
 - `cpp_source` and `cpp_entry` translate a transposed vector or matrix that is
