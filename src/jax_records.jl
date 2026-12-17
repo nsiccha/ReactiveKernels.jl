@@ -15,6 +15,22 @@ _jax_record_array(a::_PyVal) = _record_array(_jax_argument_type(a))
 _jax_dispatch_types(args) =
     Any[(T = _jax_argument_type(a); T === _JaxLambda ? Function : T) for a in args]
 
+# A categorical label (`_label_struct`) equals another as its text or number
+# does, but it orders by its array's levels, which the module does not hold:
+# Python would compare the text. So a call that orders labels, or that takes
+# an ordering to apply to them, is refused.
+const _LABEL_ORDERINGS = Base.IdSet{Any}(map(typeof, Any[<, <=, >, >=, isless, Base.isgreater, cmp,
+    min, max, minmax, clamp, minimum, maximum, extrema, argmin, argmax, findmin, findmax]))
+function _jax_check_label_order(ctx::_JaxContext, f, args::Vector{_PyVal})
+    typeof(f) in _LABEL_ORDERINGS || any(a -> _jax_argument_type(a) in _LABEL_ORDERINGS, args) ||
+        return nothing
+    k = findfirst(a -> _holds_label(_jax_argument_type(a)), args)
+    k === nothing && return nothing
+    _jax_error("`", f, "` of a `", _jax_argument_type(args[k]), "` orders categorical labels by ",
+               "their array's levels, which the module does not hold; compare their positions ",
+               "among the levels instead", _jax_where(ctx))
+end
+
 # `T(args...)` where `T` is a type a program or package defines and the call
 # gives an immutable struct: its constructor, inner, outer or Julia's own,
 # translated as a helper's body is. `nothing` for any other type.

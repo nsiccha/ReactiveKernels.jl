@@ -9,6 +9,49 @@ using Test
 
 const NODE = ReactiveKernels._js_default_node() !== nothing
 
+# `sum(term for i in range)` written in a kernel's own body, without `init`:
+# natively a loop whose accumulator is empty before the first term.
+@kernel js_body_sum(w::Vector{Float64}) = begin
+    value = sum(w[j] * 2.0 for j in eachindex(w))
+end
+@kernel js_body_sum_kept(w::Vector{Float64}) = begin
+    value = sum(w[j] for j in eachindex(w) if w[j] > 0)
+end
+@kernel js_body_sum_nested(w::Vector{Float64}) = begin
+    value = sum(sum(w[i] * w[j] for j in 1:i) for i in eachindex(w))
+end
+@kernel js_body_sum_index(n::Int) = begin
+    value = sum(i for i in 1:n if i > 2)
+end
+@kernel js_body_sum_ints(w::Vector{Int}) = begin
+    value = sum(w[j] * 3 for j in eachindex(w))
+end
+@kernel js_body_sum_flags(w::Vector{Float64}) = begin
+    value = sum(w[j] > 0 for j in eachindex(w))
+end
+@kernel js_body_sum_logs(w::Vector{Float64}) = begin
+    value = sum(log(w[j]) for j in eachindex(w))
+end
+@kernel js_body_sum_cells(w::Vector{Float64}, q::Vector{Int}) = begin
+    cells = plate(1:length(w), Ref(w), Ref(q)) do t, x, k
+        sum(x[t] * k[j] for j in eachindex(k))
+    end
+    value = sum(cells)
+end
+@kernel js_body_sum_complex(w::Vector{Float64}) = begin
+    value = real(sum(complex(w[j], 1.0) for j in eachindex(w)))
+end
+const BODY_SUMS = [
+    (js_body_sum, [([1.5, -2.0, 0.25],), ([-0.0],), (Float64[],), ([1e16, 1.0, -1e16],)]),
+    (js_body_sum_kept, [([1.5, -2.0, 0.25],), ([-1.0],), (Float64[],)]),
+    (js_body_sum_nested, [([1.5, -2.0, 0.25],), (Float64[],)]),
+    (js_body_sum_index, [(5,), (2,), (0,)]),
+    (js_body_sum_ints, [([1, -2, 5],), (Int[],)]),
+    (js_body_sum_flags, [([1.5, -2.0, 0.25],), (Float64[],)]),
+    (js_body_sum_logs, [([1.0, 2.0],), ([1.0, -1.0],)]),
+    (js_body_sum_cells, [([1.5, -2.0], [1, 2]), ([1.5], Int[]), (Float64[], Int[])]),
+]
+
 # Plain helpers, translated from their typed code: an index selection by a
 # threshold, the nearest admissible entry to a target (keyword default, early
 # return, `isempty`, `argmin`), and the highest admissible index (`init`).
@@ -294,6 +337,34 @@ end
         end
     end
 
+    @testset "a kernel body's sum without init: case $i" for (i, (k, cases)) in enumerate(BODY_SUMS)
+        source = ReactiveKernels.js_source(k; want = :value)
+        @test !occursin("NoFoldInit", string(source))
+        if !NODE
+            @test_skip "no node on the PATH"
+            continue
+        end
+        native = prepare(k; want = :value)
+        for (c, r) in zip(cases, ReactiveKernels.js_run(source, :kernel, cases))
+            expected = try
+                native(c...)
+            catch e
+                e
+            end
+            if expected isa Exception
+                # No terms: Base's error for a term of its own, as natively.
+                @test r.julia_error && r.error == string(nameof(typeof(expected)))
+            else
+                @test r.error === nothing && r.value === expected
+            end
+        end
+    end
+
+    @testset "a kernel body's sum is one loop" begin
+        kernel = body(ReactiveKernels.js_source(js_body_sum; want = :value), "kernel")
+        @test count("while (true)", kernel) + count("for (let", kernel) == 1
+    end
+
     @testset "unsupported iterators are named" begin
         e = try
             ReactiveKernels.js_source(js_iter_truthy; have = (:x,), want = :y, types = (; x = V))
@@ -307,6 +378,12 @@ end
             err
         end
         @test e isa ReactiveKernels.JSEmissionError && occursin("concrete element type", e.message)
+        e = try
+            ReactiveKernels.js_source(js_body_sum_complex; want = :value)
+        catch err
+            err
+        end
+        @test e isa ReactiveKernels.JSEmissionError && occursin("`sum` of terms of type `ComplexF64`", e.message)
     end
 end
 

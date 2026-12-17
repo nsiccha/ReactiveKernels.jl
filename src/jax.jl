@@ -5831,6 +5831,7 @@ _jax_static_scalars!(ctx::_JaxContext, args::Vector{_PyVal}) =
     any(a -> a.origin isa _JaxPreparedScalar, args) ?
         _PyVal[_jax_static_scalar!(ctx, a) for a in args] : args
 function _jax_call_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}, kw)
+    _jax_check_label_order(ctx, f, args)
     if any(_jax_record_operand, args)
         result = _jax_record_call(ctx, f, args, kw)
         result === nothing || return result
@@ -9452,6 +9453,7 @@ end
 _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false) =
     _jax_note_nonnegative!(ctx, f, args, _jax_broadcast_unnoted(ctx, f, args; equal_sizes))
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
+    _jax_check_label_order(ctx, f, args)
     any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;

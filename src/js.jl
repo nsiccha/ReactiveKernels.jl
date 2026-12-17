@@ -163,6 +163,10 @@ function _js_runtime(mod::_JsModule, v::_JsVal)
         return _js_rt(code, typeof(x); prec = startswith(code, "-") ? _JS_UNARY : _JS_ATOM, ref = true)
     elseif x === nothing
         return _js_rt("null", Nothing; ref = true)
+    elseif x isa _NoFoldInit
+        # The accumulator of a kernel's own `sum(term for i in 1:n)` before its
+        # first term (`_kernel_native_fold_loop`).
+        return _js_rt("null", _NoFoldInit; ref = true)
     elseif x isa Complex && _js_iscomplex_type(typeof(x))
         return _js_rt(_js_complex_literal(x), typeof(x); ref = false)
     elseif x isa Union{String,Symbol}

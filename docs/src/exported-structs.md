@@ -71,3 +71,9 @@ writes to a struct array's entries, and library methods of struct arrays with
 more than two dimensions raise an emission error. Arrays whose type fixes their
 size, such as an `SVector`, and the wrappers of Julia's standard libraries keep
 their own translations.
+
+An element of a `CategoricalArray` is its label, a string or a number, not a
+record. Pass `prepare_data` the labels, not the codes; it compares them with
+`isequal` and `==`. An order of labels, such as `<` or `maximum`, is refused,
+because it follows the array's levels, which the module does not hold: compare
+the labels' positions among the levels.
