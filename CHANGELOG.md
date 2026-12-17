@@ -22,6 +22,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.66
+
+- A `prepare_ad_*` preparation (and so an RKPPL `prepare_sampler`, query or
+  cell sampler) whose reverse-mode `AutoEnzyme` leaves `set_atomic_add` to
+  Enzyme no longer fails for a program that starts or waits for a task, such
+  as one calling `Threads.@spawn` (NNlib's `conv` in a Lux or Flux network,
+  for example). Since 0.1.13 RK prepares such a mode with plain shadow
+  updates, `set_atomic_add(mode, false)`, and the dogfood Enzyme refuses that
+  setting for a function that runs work on other threads, with an
+  `EnzymeAtomicAddError` the caller never asked for. The preparation now
+  prepares that program again with the caller's own mode, Enzyme's default
+  (atomic updates when Julia runs several default-pool threads), and stores
+  it as the operator's `backend`. A program without tasks keeps plain updates.
+  The preparation meets the refusal in its default derivative check or under
+  `warm = true`. One at `type_stability_level = :rk` or `:values` without
+  `warm` still evaluates nothing, so its first call raises the error: pass
+  `warm = true` there. A caller's own `set_atomic_add(mode, false)` still meets
+  Enzyme's refusal. Such a program now gets the derivative Enzyme itself gives it: correct for tasks that write
+  their results into memory, but a value taken from a task with `fetch` gets
+  none (Enzyme snag `fetch-of-a-task-937f2bf2`), where the refusal stopped it
+  before.
+
 ## 0.2.65
 
 - Preparing a kernel with bound data (`prepare(...; bound = ...)`) whose

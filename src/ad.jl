@@ -2767,7 +2767,8 @@ _ad_tangents_point(point, tangents::Tuple) =
 # therefore drop the cross-thread safety a backend adds for shadows other
 # threads could share; the Enzyme extension turns off atomic shadow
 # accumulation where the loaded Enzyme offers that switch and the caller left
-# it unset (snag prepared-rk-grad-788e46db). `op` names the operator, because
+# it unset (snag prepared-rk-grad-788e46db), unless Enzyme refuses it for the
+# program (`_ad_refuses_prepared_backend`). `op` names the operator, because
 # a backend whose mode is left to DifferentiationInterface runs reverse mode
 # only for gradients and pullbacks. A second-order backend applies the same
 # choice to each of its parts.
@@ -2832,17 +2833,65 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     position = _ad_plan_position(kernel)
     prepared_resolver = position === nothing ? resolver : _ADPlanBoxing{position,typeof(resolver)}(resolver)
     Treebars.@progress "prepare, compile and check the derivative"
-    _pr_checking_sites(sites) do
-        preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
-        storage = _ad_prepared_storage(op, backend, point, contexts)
-        # Built without compiling the constructor for this program's types.
-        prepared = _kernel_new_instance(PreparedADOperator{
-            active_selector,typeof(kernel),typeof(prepared_resolver),typeof(call),
-            typeof(backend),typeof(preparation),typeof(external_values),O,typeof(storage),
-        }, (kernel, prepared_resolver, call, backend, preparation, external_values, storage))::PreparedADOperator
-        evaluated = _ad_check_derivative(op, prepared, point, seeds, contexts, warm)
-        _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluated, sites)
+    chosen = backend !== requested
+    try
+        _ad_checked_preparation(op, kernel, prepared_resolver, call, backend, point,
+                                seeds, contexts, active_selector, external_values,
+                                warm, sites, chosen)
+    catch err
+        chosen && _ad_refuses_prepared_backend(err) || rethrow()
+        # The backend refused what the preparation chose for its caller: prepare
+        # the same program with the caller's own backend.
+        _ad_checked_preparation(op, kernel, prepared_resolver, call, requested, point,
+                                seeds, contexts, active_selector, external_values,
+                                warm, sites, false)
     end
+    end
+end
+
+# A setting `_ad_prepared_backend` chooses for its caller is a promise about the
+# program that only the backend can check, when it compiles the derivative: the
+# Enzyme extension's plain shadow updates do not hold for a function that starts
+# or waits for a task, and Enzyme refuses them there (snag
+# default-enzyme-r-d1359c2b). `_ad_refuses_prepared_backend(err)` says whether an
+# error thrown while the derivative was compiled or evaluated is such a refusal;
+# a backend extension defines it for its own. A preparation that evaluates its
+# operator at the exemplar (the derivative check, `warm`, plate-rule
+# verification) meets such a refusal and prepares again with the caller's
+# backend. A cold preparation evaluates nothing (snag
+# frozen-atlas-fir-2d4269a6), so there the first call raises the refusal. A
+# refusal of a setting the caller chose is the caller's to see, as any other
+# error.
+_ad_refuses_prepared_backend(err) = false
+
+const _AD_CHOSEN_BACKEND_SCOPE = :ReactiveKernels_chosen_backend
+
+# Whether `err`, caught by an exemplar evaluation that otherwise keeps the
+# preparation when the program throws, refuses a setting the running preparation
+# chose. Such an evaluation rethrows it to `_ad_operator_attempt`.
+_ad_refused_choice(err) =
+    get(task_local_storage(), _AD_CHOSEN_BACKEND_SCOPE, false)::Bool &&
+    _ad_refuses_prepared_backend(err)
+
+# Prepare, compile and check the derivative of `call` with `backend`; `chosen`
+# says the preparation chose a setting of `backend` for its caller. Returns as
+# `_ad_operator_attempt` does.
+function _ad_checked_preparation(op::Val{O}, kernel, prepared_resolver, call, backend,
+                                 point, seeds, contexts, active_selector,
+                                 external_values, warm::Bool, sites,
+                                 chosen::Bool) where {O}
+    task_local_storage(_AD_CHOSEN_BACKEND_SCOPE, chosen) do
+        _pr_checking_sites(sites) do
+            preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
+            storage = _ad_prepared_storage(op, backend, point, contexts)
+            # Built without compiling the constructor for this program's types.
+            prepared = _kernel_new_instance(PreparedADOperator{
+                active_selector,typeof(kernel),typeof(prepared_resolver),typeof(call),
+                typeof(backend),typeof(preparation),typeof(external_values),O,typeof(storage),
+            }, (kernel, prepared_resolver, call, backend, preparation, external_values, storage))::PreparedADOperator
+            evaluated = _ad_check_derivative(op, prepared, point, seeds, contexts, warm)
+            _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluated, sites)
+        end
     end
 end
 
@@ -2894,6 +2943,7 @@ function _ad_warm_evaluation(evaluate)
         true
     catch err
         err isa Union{InterruptException,_PRDeclined} && rethrow()
+        _ad_refused_choice(err) && rethrow()
         @warn "`warm = true` evaluates the gradient once at the exemplar to " *
               "compile it, and the program threw there. The preparation is " *
               "kept: whatever that evaluation did not reach compiles at its " *
@@ -3060,9 +3110,17 @@ the shadows its derivative accumulates into. Where the loaded Enzyme has
 to Enzyme (`AutoEnzyme()`, `AutoEnzyme(; mode = Enzyme.Reverse)`, or the
 reverse part of a `SecondOrder`) is prepared with `set_atomic_add(mode,
 false)`: plain shadow updates, where Enzyme would otherwise compile atomic ones
-in any process with several default-pool threads. A mode that sets it either
-way is kept. Every `prepare_ad_*` preparation does the same, and the prepared
-operator stores the backend it was prepared with.
+in any process with several default-pool threads. A program that itself starts
+or waits for a task (a `Threads.@spawn`, as in NNlib's `conv`) cannot take plain
+updates, because a task's reverse pass runs beside its caller's; Enzyme refuses
+them for it with an `EnzymeAtomicAddError`, so the preparation prepares that
+program again with the mode as given, which leaves the setting to Enzyme. It
+meets that refusal when it checks the derivative (`type_stability_level =
+:all`, the default) or warms it; a preparation that does neither evaluates
+nothing, and its first call raises the refusal: pass `warm = true` for such a
+program. A mode that sets the switch either way is kept, and a mode's own
+`false` still meets the refusal. Every `prepare_ad_*` preparation does the
+same, and the prepared operator stores the backend it was prepared with.
 
 A non-empty `bound` NamedTuple runs the [`partial_evaluation`](@ref) pre-pass
 first: the named ports are fixed to the supplied values, their data-only
