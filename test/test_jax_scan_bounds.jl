@@ -114,6 +114,154 @@ end
     total
 end
 
+# JAX runs the steps of every row until the longest row ends. A shorter row's
+# remaining steps read past its end, where native code takes no step.
+@traceable jax_scan_bound_entry(v, j) = 2.0 * v[j]
+@traceable function jax_scan_bound_while(v)
+    i = 0
+    total = 0.0
+    while total < 3.0 && i < length(v)
+        total = total + jax_scan_bound_entry(v, i + 1)
+        i = i + 1
+    end
+    total
+end
+@kernel jax_scan_bound_helper(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        path = scan(eachindex(row), Ref(row); init = 0.0) do acc, j, row
+            next = acc + a * jax_scan_bound_entry(row, j)
+            (next, next)
+        end
+        sum(path)
+    end
+    total = sum(cells)
+    total
+end
+@kernel jax_scan_bound_stopping(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        a * jax_scan_bound_while(row)
+    end
+    total = sum(cells)
+    total
+end
+@kernel jax_scan_bound_past_end(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        path = scan(eachindex(row), Ref(row); init = 0.0) do acc, j, row
+            next = acc + a * row[j + 1]
+            (next, next)
+        end
+        sum(path)
+    end
+    total = sum(cells)
+    total
+end
+
+# The check of a domain, inline and inside helpers that other callers share: a
+# broadcast function, a scalar rule and a derivative rule. A shorter row's
+# remaining steps compute on padding, where `x - 0.4` is negative.
+@traceable jax_scan_bound_log(x) = log(x - 0.4)
+@traceable function jax_scan_bound_thrown(x)
+    x < 0.4 && throw(ArgumentError("too small"))
+    x - 0.4
+end
+@kernel jax_scan_bound_root(x::Float64, y::Float64) = begin
+    value::Float64 = x + sqrt(y)
+    dx::Float64 = one(x)
+    dy::Float64 = 0.5 / sqrt(y)
+    return value, dx, dy
+end
+const JAX_SCAN_BOUND_ROOT = scalar_derivative_rule(jax_scan_bound_root; primal = :value,
+    partials = (x = :dx, y = :dy), name = :jax_scan_bound_root_rule)
+@kernel jax_scan_bound_logsum(x::Vector{Float64}, dx::Vector{Float64}, bar::Float64) = begin
+    y = sum(log.(x))
+    tangent = sum(dx ./ x)
+    cotangent = bar ./ x
+    return y, tangent, cotangent
+end
+const JAX_SCAN_BOUND_LOGSUM = derivative_rule(jax_scan_bound_logsum; primal = :y,
+    directions = (x = :dx,), tangent = :tangent, covector = :bar, cotangents = (x = :cotangent,),
+    name = :jax_scan_bound_logsum_rule)
+for (name, term) in ((:inline, :(log(x - 0.4))),
+                     (:helper, :(jax_scan_bound_log(x))),
+                     (:broadcast, :(sum(jax_scan_bound_log.([x, x + 1.0])))),
+                     (:thrown, :(sum(jax_scan_bound_thrown.([x, x + 1.0])))),
+                     (:scalar_rule, :(JAX_SCAN_BOUND_ROOT(1.0, x - 0.4))),
+                     (:derivative_rule, :(JAX_SCAN_BOUND_LOGSUM([x - 0.4, x]))),
+                     (:quotient, :(1.0 / x)), (:linear, :x))
+    @eval @kernel $(Symbol(:jax_scan_bound_domain_, name))(a::Float64, rows::Vector{Vector{Float64}}) = begin
+        cells = plate(rows) do row
+            path = scan(row; init = 0.0) do acc, x
+                next = acc + a * $term
+                (next, next)
+            end
+            sum(path)
+        end
+        total = sum(cells)
+        total
+    end
+end
+
+@testset "jax_source: checks in helpers hold once a row's own steps end" begin
+    have = (:a, :rows)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        for k in (jax_scan_bound_domain_inline, jax_scan_bound_domain_helper,
+                  jax_scan_bound_domain_broadcast, jax_scan_bound_domain_thrown,
+                  jax_scan_bound_domain_scalar_rule, jax_scan_bound_domain_derivative_rule)
+            f = prepare(k; have, want = :total)
+            src = jax_source(k; have, want = :total)
+            for rows in ([[1.0, 2.0, 3.0], [0.5]], [Float64[], [1.0]], [[0.5, 0.7]])
+                r = rk_jax_evaluate(src, "kernel", (0.7, rows); grad = true)
+                @test r.value ≈ f(0.7, rows) atol = 1e-12
+                @test r.grad ≈ f(1.0, rows) atol = 1e-12
+            end
+            rows = [[1.0, 2.0], [0.3]]
+            @test_throws Union{DomainError,ArgumentError} f(0.7, rows)
+            @test_throws r"DomainError|too small" rk_jax_evaluate(src, "kernel", (0.7, rows))
+        end
+        # A padded step reaches the derivative no more than the value, also
+        # without a check: `1 / x` on padding has an infinite derivative. A
+        # step that adds and multiplies what it reads needs no branch for it.
+        for (k, branches) in ((jax_scan_bound_domain_quotient, true), (jax_scan_bound_domain_linear, false))
+            f = prepare(k; have, want = :total)
+            src = jax_source(k; have, want = :total)
+            @test occursin("jax.lax.cond(position", string(src)) == branches
+            for rows in ([[1.0, 2.0, 3.0], [0.5]], [Float64[], [1.0]])
+                r = rk_jax_evaluate(src, "kernel", (0.7, rows); grad = true)
+                @test r.value ≈ f(0.7, rows) atol = 1e-12
+                @test r.grad ≈ f(1.0, rows) atol = 1e-12
+            end
+        end
+    end
+end
+
+@testset "jax_source: a row's checks hold once its own steps end" begin
+    have = (:a, :rows)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        data = ([[1.0, 2.0, 3.0], [0.5]], [[0.1], [0.2, 0.3, 0.4]], [[0.5, 0.5]], [Float64[], [1.0]])
+        for k in (jax_scan_bound_helper, jax_scan_bound_stopping)
+            f = prepare(k; have, want = :total)
+            src = jax_source(k; have, want = :total)
+            for rows in data
+                # JAX reverses no `while` loop.
+                r = rk_jax_evaluate(src, "kernel", (0.7, rows); grad = k === jax_scan_bound_helper)
+                @test r.value ≈ f(0.7, rows) atol = 1e-12
+                k === jax_scan_bound_helper && @test r.grad ≈ f(1.0, rows) atol = 1e-12
+            end
+        end
+        # A step that native code takes still raises.
+        f = prepare(jax_scan_bound_past_end; have, want = :total)
+        src = jax_source(jax_scan_bound_past_end; have, want = :total)
+        for rows in data
+            @test_throws BoundsError f(0.7, rows)
+            @test_throws "BoundsError" rk_jax_evaluate(src, "kernel", (0.7, rows))
+        end
+    end
+end
+
 @testset "jax_source: prepared bounds through scans and ragged cells" begin
     have = (:a, :counts)
     rows = [[2, 4], [1], Int[]]
