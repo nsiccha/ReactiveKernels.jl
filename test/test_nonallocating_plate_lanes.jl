@@ -63,6 +63,44 @@ hold(x) = (x, view(x, :))
     end
 end
 
+struct Keeper
+    kept::Vector{Float64}
+end
+# Cells that return records of eight fields: one holds its intermediate, one
+# only its row, while two readers keep the intermediate in a buffer. RK 0.2.82
+# refused them with `type_stability = :error` from five and seven fields.
+@kernel lane_records(u::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    held = plate(rows) do row
+        scaled = plate(row) do x
+            u[1] * x + u[2]
+        end
+        (; a = sum(scaled), row, b = 3 * sum(scaled), again = row, c = 5 * sum(scaled),
+           more = row, d = 7 * sum(scaled), scaled)
+    end
+end
+@kernel lane_row_records(u::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    held = plate(rows) do row
+        scaled = plate(row) do x
+            u[1] * x + u[2]
+        end
+        (; a = sum(scaled), row, b = 3 * sum(scaled), again = row, c = 5 * sum(scaled),
+           more = row, d = 7 * sum(scaled),
+           spread = LogExpFunctions.logsumexp(scaled) - sum(scaled))
+    end
+end
+# A loss over such records, for the gradient.
+pl_weigh(cells) = sum(cell.a + sum(abs2, cell.scaled) for cell in cells)
+@kernel lane_record_loss(u::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    held = plate(rows) do row
+        scaled = plate(row) do x
+            u[1] * x + u[2]
+        end
+        (; a = sum(scaled), row, b = 3 * sum(scaled), again = row, c = 5 * sum(scaled),
+           more = row, d = 7 * sum(scaled), scaled)
+    end
+    loss = pl_weigh(held)
+end
+
 @kernel lane_row(u::Vector{Float64}, row::Vector{Float64}) = begin
     scaled = plate(row) do x
         u[1] * x + u[2]
@@ -268,6 +306,72 @@ end
             @test !Base.mightalias(result[i][1], result[j][1])
             @test !Base.mightalias(result[i][2], result[j][1])
         end
+    end
+end
+
+# The check whether a cell's record holds its intermediate's buffer is RK's own
+# code, so over concretely typed inputs it adds no untyped value and no call
+# dispatched at run time (snag plate-cell-recor-79de1e13).
+@testset "a strict preparation accepts cells that return records of arrays" begin
+    u = [0.7, -0.3]
+    rows = [[1.0, 2.0], [3.0, 4.0], Float64[], [-2.0, 5.0]]
+    for spec in (PL.lane_records, PL.lane_row_records)
+        ordinary = prepare(spec; have = (:u, :rows), want = :held)
+        k = prepare_nonallocating(spec, u, rows; have = (:u, :rows), want = :held,
+                                  type_stability = :error)
+        @test pl_plate_lanes(k) == 1
+        @test occursin("_lane_release!", string(ReactiveKernels.code_expr(k)))
+        lane = findfirst(op -> op isa ReactiveKernels._NonallocPlateLane, k.callables)
+        for point in (u, [-0.4, 0.9], u)
+            result = k(point, rows)
+            @test result == ordinary(point, rows)
+            if spec === PL.lane_records
+                # Each cell's record takes its buffer, so no two share one.
+                @test !any(Base.mightalias(result[i].scaled, result[j].scaled)
+                           for i in eachindex(rows) for j in 1:i-1)
+            else
+                # A record that holds only its row leaves the buffer in its slot.
+                @test k.caches[lane][] isa Vector{Float64}
+            end
+        end
+    end
+    ordinary = prepare(PL.lane_record_loss; have = (:u, :rows), want = :loss)
+    k = prepare_nonallocating(PL.lane_record_loss, u, rows; have = (:u, :rows),
+                              want = :loss, type_stability = :error)
+    ad = prepare_ad(k, PL_BACKEND, u, rows; active = :u)
+    plain = prepare_ad(ordinary, PL_BACKEND, u, rows; active = :u)
+    g, refg = similar(u), similar(u)
+    for point in (u, [-0.4, 0.9])
+        k(point .+ 0.05, rows)
+        value, _ = ad_value_and_gradient!(ad, g, point, rows)
+        refvalue, _ = ad_value_and_gradient!(plain, refg, point, rows)
+        @test value ≈ refvalue ≈ ordinary(point, rows)
+        @test g ≈ refg
+    end
+    # The check alone, over every shape of result and buffer.
+    release! = ReactiveKernels._lane_release!
+    audited(result, slot) = isempty(ReactiveKernels._code_findings(release!,
+        Tuple{typeof(result),typeof(slot)}))
+    release_bytes(result, slot) = (release!(result, slot); @allocated release!(result, slot))
+    typed(buffer) = Base.RefValue{Union{Nothing,typeof(buffer)}}(buffer)
+    for buffer in ([1.0, 2.0], rand(2, 2), [1, 2], (; a = [1.0], b = [1, 2])),
+        apart in ((; total = 1.0, row = [1.0]), ([1.0], (; m = rand(2, 2), none = nothing)),
+                  [[1.0]], view([1.0], 1:1), Union{}[], Union{Nothing,Vector{Float64}}[nothing, [1.0]])
+        slot = typed(buffer)
+        @test audited(apart, slot) && release_bytes(apart, slot) == 0
+        @test release!(apart, slot) === apart && slot[] === buffer
+        array = buffer isa NamedTuple ? buffer.b : buffer
+        for held in (array, (; apart, array), (1, (; c = [view(array, 1:1)])))
+            slot = typed(buffer)
+            @test audited(held, slot)
+            @test release!(held, slot) === held && slot[] === nothing
+        end
+    end
+    # A value the check cannot see into may hold the buffer.
+    for opaque in (PL.Keeper([1.0]), (; total = 1.0, kept = PL.Keeper([1.0])), [PL.Keeper([1.0])])
+        slot = typed([1.0, 2.0])
+        @test audited(opaque, slot)
+        @test release!(opaque, slot) === opaque && slot[] === nothing
     end
 end
 

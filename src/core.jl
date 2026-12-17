@@ -1486,13 +1486,32 @@ end
     buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
     nothing
 end
+# A typed slot's check keeps the buffer's type: it is the walk RK's other typed
+# buffers use (`_replicated_aliases`), compiled for that type. The walk for an
+# untyped buffer (`_lane_may_reference`) looks `Base.mightalias` up at run time
+# and reads a callee's untyped slots, which `type_stability = :error` refuses
+# in a program that has neither (snag plate-cell-recor-79de1e13). A result that
+# holds a value neither walk sees into releases the buffer in both.
 @inline function _lane_release_slot!(result,
         slot::Base.RefValue{Union{Nothing,A}}) where {A<:Union{Array,NamedTuple}}
     buffer = slot[]
-    buffer === nothing || !_lane_may_reference(result, buffer) || (slot[] = nothing)
+    buffer === nothing && return nothing
+    (_lane_opaque(typeof(result)) || _replicated_aliases(buffer, result)) && (slot[] = nothing)
     nothing
 end
 @inline _lane_release_slot!(result, ::Nothing) = nothing
+# Whether a value of type `T` may hold an array out of reach of a walk over
+# arrays, tuples and named tuples: a constant of the compiled caller, as
+# `_replicated_may_contain_array` is.
+function _lane_opaque_type(@nospecialize(T))
+    T === Union{} && return false
+    T isa Union && return any(_lane_opaque_type, Base.uniontypes(T))
+    T <: AbstractArray && return _lane_opaque_type(eltype(T))
+    T <: Union{Tuple,NamedTuple} && isconcretetype(T) &&
+        return any(_lane_opaque_type, fieldtypes(T))
+    !isbitstype(T)
+end
+@generated _lane_opaque(::Type{T}) where {T} = _lane_opaque_type(T)
 
 # The lane slots of an RK-owned callee called from a position residual
 # (`_lane_call`): one state per call site, kept in that site's slot. A value
