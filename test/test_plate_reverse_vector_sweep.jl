@@ -555,6 +555,15 @@ end
     total::Float64 = sum(cells)
     return total
 end
+# One term reads a vector through an index, as a varying intercept does.
+@kernel poisson_sum_gather(y::Vector{Float64}, g::Vector{Int}, u::Vector{Float64}, z::Vector{Float64}) = begin
+    t = u .+ z[g]
+    cells = plate(y, t) do yi, ti
+        yi * ti - exp(ti)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
 # A lazy product is no sum: its plate stays with the backend.
 @kernel poisson_product(y::Vector{Float64}, u::Vector{Float64}, v::Vector{Float64}) = begin
     t = u .* v
@@ -635,6 +644,36 @@ allocated(op, gradient, point) = @allocated ad_value_and_gradient!(op, gradient,
     value, _ = ad_value_and_gradient!(op, gradient, u, v)
     @test gradient[1] ≈ slope rtol = 1e-14
     @test gradient[2] ≈ [sum(slope)] rtol = 1e-14
+end
+
+@testset "a lazy sum with an indexed term" begin
+    for (m, groups) in ((1, 1), (9, 3), (40, 7), (513, 60)), order in (:runs, :scattered)
+        g = [order === :runs ? 1 + (i - 1) * groups ÷ m : 1 + (7i) % groups for i in 1:m]
+        y = [Float64(i % 5) for i in 1:m]
+        u = [sin(2i) for i in 1:m]; z = [0.5 * cos(3k) for k in 1:groups]
+        for active in ((:u, :z), :u, :z)
+            op = last(prepare_bound(poisson_sum_gather, (; y, g), (u, z), active, :vector))
+            off = last(prepare_bound(poisson_sum_gather, (; y, g), (u, z), active, false))
+            for (a, b) in ((u, z), (2 .* u, z .- 1), (u, z))
+                slope = y .- exp.(a .+ b[g])
+                by_group = [sum(slope[g .== k]; init = 0.0) for k in 1:groups]
+                value = sum(y .* (a .+ b[g]) .- exp.(a .+ b[g]))
+                for prepared in (off, op)
+                    gradient = active isa Tuple ? (fill(99.0, m), fill(99.0, groups)) :
+                        fill(99.0, active === :u ? m : groups)
+                    v, _ = ad_value_and_gradient!(prepared, gradient, a, b)
+                    @test v ≈ value rtol = 1e-12 atol = 1e-12 * m
+                    parts = active isa Tuple ? gradient : (gradient,)
+                    wants = active isa Tuple ? (slope, by_group) : active === :u ? (slope,) : (by_group,)
+                    @test all(((h, w),) -> isapprox(h, w; rtol = 1e-12, atol = 1e-12 * m), zip(parts, wants))
+                end
+            end
+        end
+    end
+    # The sum takes the rule where the gathered term does.
+    m = 40; g = [1 + i % 7 for i in 1:m]; y = [Float64(i % 5) for i in 1:m]
+    op = last(prepare_bound(poisson_sum_gather, (; y, g), (sin.(1:m), cos.(1:7)), (:u, :z), :vector))
+    @test length(tape_slots(op)) == 1
 end
 
 @testset "other lazy operands under the vector setting" begin
