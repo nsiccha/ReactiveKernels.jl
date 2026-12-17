@@ -3701,10 +3701,159 @@ end
     end
     Expr(:call, :(p.f), operands...)
 end
-@inline function _pr_exp_rule(rule::_PlateSumRule{S,B}, inputs, shadows, shapes) where {S,B}
+@inline function _pr_exp_rule(rule::_PlateSumRule{S,B,P,R,J}, inputs, shadows, shapes) where {S,B,P,R,J}
     p = _pr_exp_program(inputs, Val(()), rule.program, shapes)
     r = _pr_exp_program(inputs, shadows, rule.reverse, shapes)
-    _PlateSumRule{S,B,typeof(p),typeof(r),true}(p, r)
+    _PlateSumRule{S,B,typeof(p),typeof(r),J === :vector ? J : true}(p, r)
+end
+
+# A lazy sum of vectors (`u .+ v .+ w`), or the rows one arm of a branch takes
+# from it, under the `"vector"` setting. Its shadow is the same lazy sum over
+# its terms' shadows, so the terms cross the AD rule boundary in its place,
+# each with the activity the backend gives it. The program and its reverse read
+# the entries from them (`_PRLeafSum`, added in the order the broadcast adds
+# them), and a cell's cotangent goes to every term (`_PRLeafShadow`).
+struct _PRLeafSum{T,L<:Tuple} <: _CellArray{T,1}
+    leaves::L
+end
+@inline _pr_leaf_sum(leaves::Tuple) = _PRLeafSum{Float64,typeof(leaves)}(leaves)
+Base.axes(a::_PRLeafSum) = axes(first(a.leaves))
+Base.size(a::_PRLeafSum) = size(first(a.leaves))
+Base.IndexStyle(::Type{<:_PRLeafSum}) = IndexLinear()
+@inline _pr_leaf_entry(leaves::Tuple{Any}, i) = @inbounds leaves[1][i]
+@inline _pr_leaf_entry(leaves::Tuple, i) =
+    _pr_leaf_entry(Base.front(leaves), i) + @inbounds(last(leaves)[i])
+@inline function Base.getindex(a::_PRLeafSum, i::Int)
+    @boundscheck checkbounds(a, i)
+    _pr_leaf_entry(a.leaves, i)
+end
+# A cell's index may be Cartesian; its read keeps the loop's `@inbounds`.
+Base.@propagate_inbounds Base.getindex(a::_PRLeafSum, i::CartesianIndex{1}) = a[i[1]]
+@inline _cell_array_materialize(a::_PRLeafSum) = _cell_array_store(a)
+struct _PRLeafShadow{L<:Tuple}
+    leaves::L
+end
+@inline _pr_shadow_add!(s::_PRLeafShadow, i, v) = _pr_each_leaf(_pr_shadow_add!, s.leaves, i, v)
+@inline _pr_row_add!(s::_PRLeafShadow, i, v) = _pr_each_leaf(_pr_row_add!, s.leaves, i, v)
+@inline _pr_each_leaf(add!, ::Tuple{}, i, v) = nothing
+@inline function _pr_each_leaf(add!::F, leaves::Tuple, i, v) where {F}
+    @inbounds add!(first(leaves), i, v)
+    _pr_each_leaf(add!, Base.tail(leaves), i, v)
+end
+@inline _pr_check_shadow(s::_PRLeafShadow, x::_PRLeafSum) = _pr_check_leaves(s.leaves, x.leaves)
+# By recursion: iterating tuples of mixed types would dispatch per leaf.
+@inline _pr_check_leaves(::Tuple{}, ::Tuple{}) = nothing
+@inline function _pr_check_leaves(shadows::Tuple, leaves::Tuple)
+    _pr_check_shadow(first(shadows), first(leaves))
+    _pr_check_leaves(Base.tail(shadows), Base.tail(leaves))
+end
+
+# The terms of a lazy sum of type `T` the expression `ex` gives, each with the
+# check that it has the sum's own axes (no term broadcasts), or `nothing` for
+# any other value. Only a first operand nests, as `u .+ v .+ w` nests it.
+function _pr_sum_leaves(@nospecialize(T), ex)
+    T isa DataType || return nothing
+    if T <: _CellBroadcast{Float64,1}
+        return _pr_sum_leaves(T.parameters[3], :(getfield($ex, :broadcast)))
+    elseif T <: Base.Broadcast.Broadcasted
+        T <: Base.Broadcast.Broadcasted{<:Any,<:Any,typeof(+),<:Tuple{Any,Any,Vararg{Any}}} || return nothing
+        leaves = Any[]
+        for (k, P) in enumerate(T.parameters[4].parameters)
+            term = :(getfield(getfield($ex, :args), $k))
+            if _pr_row_operand(P)
+                push!(leaves, (term, :(axes($term) == axes($ex))))
+            else
+                inner = k == 1 ? _pr_sum_leaves(P, term) : nothing
+                inner === nothing && return nothing
+                append!(leaves, inner)
+                push!(leaves, (nothing, :(axes($term) == axes($ex))))
+            end
+        end
+        return leaves
+    elseif T <: SubArray{Float64,1,<:_CellBroadcast,<:Tuple{AbstractVector{<:Integer}}}
+        inner = _pr_sum_leaves(T.parameters[3], :(parent($ex)))
+        inner === nothing && return nothing
+        return Any[(leaf === nothing ? nothing : :(Base.SubArray($leaf, parentindices($ex))), check)
+                   for (leaf, check) in inner]
+    end
+    nothing
+end
+
+# A type guard reads the row type of storage only, and `Any` for a lazy value,
+# so a plate over a lazy sum runs the arm with its authored checks, which takes
+# no rule. Every entry of a sum `_pr_sum_leaves` takes apart is converted to its
+# element type `Float64`: the guards of an AD program prepared under the
+# `"vector"` setting read that type (`_pr_lazy_sum_guards`).
+@generated _pr_guard_argument_type(::Type{T}, atomic...) where {T} =
+    isempty(atomic) && _pr_sum_leaves(T, :x) !== nothing ? Float64 :
+    :(_plate_guard_argument_type(T, atomic...))
+_pr_lazy_sum_guards(ast) = _index_run_replace(ast) do node
+    Meta.isexpr(node, :call) && _pr_is_ref(node.args[1], @__MODULE__, :_plate_guard_argument_type) || return node
+    Expr(:call, GlobalRef(@__MODULE__, :_pr_guard_argument_type), node.args[2:end]...)
+end
+
+# `f` over a call's operands with each lazy sum's terms in its place: `Sums`
+# holds, per sum, its position and those of its terms among the `N` expanded
+# operands (`M` before). A reverse's call continues with its seed, its schedule
+# and a shadow per position of `New`; `f` takes one per position of `Old`.
+struct _PRLeafProgram{Sums,M,N,Old,New,F}
+    f::F
+end
+_pr_leaf_program(::Val{Sums}, ::Val{M}, ::Val{N}, ::Val{Old}, ::Val{New}, f::F) where {Sums,M,N,Old,New,F} =
+    _PRLeafProgram{Sums,M,N,Old,New,F}(f)
+@generated function (p::_PRLeafProgram{Sums,M,N,Old,New})(args::Vararg{Any,K}) where {Sums,M,N,Old,New,K}
+    terms = Dict{Int,Any}(b => slots for (b, slots) in Sums)
+    operands = Any[haskey(terms, i) ?
+                   :(_pr_leaf_sum(($((:(getfield(args, $k)) for k in terms[i])...),))) :
+                   :(getfield(args, $i)) for i in 1:M]
+    if K > N
+        push!(operands, :(getfield(args, $(N + 1))), :(getfield(args, $(N + 2))))
+        shadow(k) = :(getfield(args, $(N + 2 + findfirst(==(k), New))))
+        for b in Old
+            push!(operands, haskey(terms, b) ?
+                  :(_PRLeafShadow(($((shadow(k) for k in terms[b])...),))) : shadow(b))
+        end
+        append!(operands, (:(getfield(args, $k)) for k in N+3+length(New):K))
+    end
+    Expr(:block, Expr(:meta, :inline), Expr(:call, :(p.f), operands...))
+end
+@inline function _pr_leaf_rule(rule::_PlateSumRule{S,B,P,R,J}, sums, count, expanded, ::Val{New}) where {S,B,P,R,J,New}
+    p = _pr_leaf_program(sums, count, expanded, Val(B), Val(New), rule.program)
+    r = _pr_leaf_program(sums, count, expanded, Val(B), Val(New), rule.reverse)
+    _PlateSumRule{S,New,typeof(p),typeof(r),J}(p, r)
+end
+# The call of `dispatch` with the terms of every lazy sum among the batched
+# operands in its place where no term broadcasts, else `otherwise`; `nothing`
+# without such a sum.
+function _pr_leaf_expr(B, types, dispatch, otherwise)
+    sited = _pr_sited(types)
+    count = length(types) - sited
+    operands = Any[:(getfield(args, $i)) for i in 1:count]
+    positions = Int[B...]
+    sums = Any[]
+    checks = Any[]
+    for b in B
+        parts = _pr_sum_leaves(types[b], operands[b])
+        parts === nothing && continue
+        append!(checks, (check for (_, check) in parts))
+        leaves = Any[leaf for (leaf, _) in parts if leaf !== nothing]
+        slots = Int[b]
+        operands[b] = first(leaves)
+        for leaf in leaves[2:end]
+            push!(operands, leaf)
+            push!(slots, length(operands))
+            push!(positions, length(operands))
+        end
+        push!(sums, (b, Tuple(slots)))
+    end
+    expanded = length(operands)
+    isempty(sums) && return nothing
+    expanded + sited <= _PLATE_CALL_MAX_ARGUMENTS || return nothing
+    sited && push!(operands, :(getfield(args, $(count + 1))))
+    extra = dispatch === :_pr_rule_applies ? (:check,) : ()
+    call = :($dispatch(_pr_leaf_rule(rule, $(Val(Tuple(sums))), $(Val(count)), $(Val(expanded)),
+                                     $(Val(Tuple(positions)))), ($(operands...),), $(extra...)))
+    :($(foldl((a, b) -> :($a && $b), checks)) ? $call : $otherwise)
 end
 
 # The augmented primal sweeps once. A grouped tape holds partials per parent
@@ -3962,6 +4111,10 @@ _pr_buffer_operand(::Type{Vector{Vector{Float64}}}) = true
 _pr_dense_row_operand(::Type) = false
 _pr_dense_row_operand(::Type{Vector{Float64}}) = true
 _pr_dense_row_operand(::Type{<:SubArray{Float64,1,Vector{Float64},<:Tuple{AbstractUnitRange{<:Integer}},true}}) = true
+# The operands whose rows a sweep in vector code can read and write: dense ones,
+# or a gather from one.
+_pr_row_operand(@nospecialize(T)) = _pr_dense_row_operand(T) ||
+    _pr_gather_value(T) && T isa DataType && _pr_row_operand(T.parameters[3])
 # A gathered operand's buffer has one entry per entry of the storage its
 # indices address. A plate that reads a few entries of a long vector would
 # clear and scale all of it on every call: such a call stays inline.
@@ -3986,7 +4139,7 @@ function _pr_target_expr(S, B, types, joint, make, one_pass = make)
     # the rows it reads and the cotangents it writes lie side by side: in the
     # operands themselves, or for a gathered operand in a tape in cell order.
     if joint === :vector
-        slotted && all(b -> _pr_dense_row_operand(types[b]) || _pr_gather_value(types[b]), B) || return inline
+        slotted && all(b -> _pr_row_operand(types[b]), B) || return inline
         return isempty(gathered) ? by_entry :
             one_pass(:(_PlateSumRuleOnePass{$S,$B,typeof(rule),:cells}(rule)))
     end
@@ -4026,6 +4179,7 @@ _pr_sited_reverse(::Type{<:RuntimeGeneratedFunctions.RuntimeGeneratedFunction{na
     names isa Tuple && !isempty(names) && last(names) === _PR_SITE
 _pr_sited_reverse(::Type{<:_PrecompileWarmFunction{F}}) where {F} = _pr_sited_reverse(F)
 _pr_sited_reverse(::Type{<:_PRExpProgram{I,J,F}}) where {I,J,F} = _pr_sited_reverse(F)
+_pr_sited_reverse(::Type{<:_PRLeafProgram{Sums,M,N,Old,New,F}}) where {Sums,M,N,Old,New,F} = _pr_sited_reverse(F)
 # The call itself, made in each branch: a target chosen by size and then called
 # would be a union of the two wrappers, boxed in the primal. A trailing site
 # record is not an operand of the program: only the one-pass call takes it on.
@@ -4037,6 +4191,13 @@ function _pr_rule_expr(S, B, types, joint, dispatch, projections)
         dispatch === :_pr_rule_applies && return false
         primal = :(getfield(rule, :program))
         return dispatch === :_pr_rule_target ? primal : Expr(:call, primal, operands...)
+    end
+    if joint === :vector && isempty(projections)
+        inline = dispatch === :_pr_rule_applies ? false :
+                 dispatch === :_pr_rule_target ? :(getfield(rule, :program)) :
+                 Expr(:call, :(getfield(rule, :program)), operands...)
+        expanded = _pr_leaf_expr(B, types, dispatch, inline)
+        expanded === nothing || return expanded
     end
     inputs = Tuple(b for b in B if types[b] <: _PRExpCells)
     if !isempty(inputs)
@@ -4194,9 +4355,10 @@ only through its vector form, and no cell may evaluate one arm of a branch
 lazily. A row of an operand is an entry of a `Float64` vector (a design
 product, a vector of effects) or one read through an index vector (`z[g]`, the
 rows of one arm of a branch on the data), whose values the sweep copies and
-whose cotangents it adds back in order. A plate over a lazy cell array
-(`u .+ v`) stays with the backend. [`plate_reverse_report`](@ref) run under
-this setting names the reason for every plate whose sweep is not vector code.
+whose cotangents it adds back in order, or the sum of such rows over a lazy
+`u .+ v`. A plate over any other lazy cell array (`u .* v`) stays with the
+backend. [`plate_reverse_report`](@ref) run under this setting names the
+reason for every plate whose sweep is not vector code.
 A Poisson-log regression is such a plate, and a Bernoulli-logit or
 Binomial-logit one where the CPU's vectors are wide enough for the vector
 softplus. Kernel preparation under `:vector`
@@ -4503,6 +4665,7 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
         node
     end
     new = replace(ast)
+    _plate_reverse_setting() === :vector && (new = _pr_lazy_sum_guards(new))
     # The remaining programs inline, as before. A preparation that owns AD
     # caches (the non-allocating program) inlines every plate without a rule,
     # as it does with the generated reverse disabled (`_ad_na_inline_plate`).

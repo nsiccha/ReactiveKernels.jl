@@ -526,6 +526,136 @@ end
     @test isempty(tape_slots(op))
 end
 
+# Plates over a lazy sum of vectors, as a design product plus per-row effects:
+# the plate reads `t[i]` without `t` being stored.
+@kernel poisson_sum(y::Vector{Float64}, u::Vector{Float64}, v::Vector{Float64}) = begin
+    t = u .+ v
+    cells = plate(y, t) do yi, ti
+        yi * ti - exp(ti)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# Three terms, and cells that call a kernel with a declared argument type: a
+# type guard decides whether its checks are needed.
+@kernel poisson_sum_guarded(y::Vector{Float64}, x::Vector{Float64}, u::Vector{Float64}, v::Vector{Float64}) = begin
+    t = u .+ v .+ x
+    cells = plate(y, t) do yi, ti
+        guarded_poisson_row(ti, yi)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# Each arm of a branch on the data reads its own rows of the sum.
+@kernel poisson_sum_lanes(y::Vector{Float64}, u::Vector{Float64}, v::Vector{Float64}) = begin
+    t = u .+ v
+    cells = plate(y, t) do yi, ti
+        yi == 0 ? -exp(ti) : yi * ti - exp(ti)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# A lazy product is no sum: its plate stays with the backend.
+@kernel poisson_product(y::Vector{Float64}, u::Vector{Float64}, v::Vector{Float64}) = begin
+    t = u .* v
+    cells = plate(y, t) do yi, ti
+        yi * ti - exp(ti)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# A lazy `exp.(x)` over one vector.
+@kernel poisson_rate(y::Vector{Float64}, x::Vector{Float64}) = begin
+    rate = exp.(x)
+    cells = plate(y, rate, x) do yi, ri, xi
+        yi * xi - ri
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+allocated(op, gradient, point) = @allocated ad_value_and_gradient!(op, gradient, point...)
+
+@testset "a plate over a lazy sum of vectors takes the vector sweep" begin
+    kernels = ((poisson_sum, false), (poisson_sum_guarded, true), (poisson_sum_lanes, false))
+    for (kernel, third) in kernels, m in (1, 2, 9, 40, 513), zeros_every in (0, 4)
+        y = [zeros_every > 0 && i % zeros_every == 0 ? 0.0 : Float64(1 + i % 5) for i in 1:m]
+        x = third ? [0.3 * cos(5i) for i in 1:m] : zeros(m)
+        u = [sin(2i) for i in 1:m]; v = [0.5 * cos(3i) for i in 1:m]
+        bound = third ? (; y, x) : (; y)
+        arms = kernel === poisson_sum_lanes ? length(unique(y .== 0)) : 1
+        # Both terms active, then one: the other is a constant the sweep reads.
+        for active in ((:u, :v), :u, :v)
+            off, op = map((false, :vector)) do setting
+                last(prepare_bound(kernel, bound, (u, v), active, setting))
+            end
+            @test isempty(tape_slots(off))
+            slots = tape_slots(op)
+            @test length(slots) == arms
+            for (a, b) in ((u, v), (3 .* v, u), (u, v))
+                t = a .+ b .+ x
+                slope = y .- exp.(t)
+                before = (copy(a), copy(b))
+                gradient = active isa Tuple ? (fill(99.0, m), fill(99.0, m)) : fill(99.0, m)
+                value, _ = ad_value_and_gradient!(op, gradient, a, b)
+                @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
+                for g in (active isa Tuple ? gradient : (gradient,))
+                    @test g ≈ slope rtol = 1e-12 atol = 1e-12
+                end
+                @test all(slot -> !slot.declined && !isempty(slot.tape), slots)
+                # No term is written, a constant one included.
+                @test (a, b) == before
+            end
+        end
+    end
+    # The sweep's own calls allocate nothing: what a call under the setting
+    # allocates beyond the backend's is the box in which some Enzyme versions
+    # keep a rule's tape, one per plate, whatever the number of rows.
+    for m in (40, 513)
+        y = [Float64(1 + i % 5) for i in 1:m]; u = sin.(1:m); v = cos.(1:m)
+        off, op = map((false, :vector)) do setting
+            last(prepare_bound(poisson_sum, (; y), (u, v), (:u, :v), setting))
+        end
+        gradient = (zeros(m), zeros(m))
+        foreach(o -> (allocated(o, gradient, (u, v)); allocated(o, gradient, (u, v))), (off, op))
+        @test allocated(op, gradient, (u, v)) <= allocated(off, gradient, (u, v)) + 16
+    end
+    # A term that broadcasts over the rows keeps the plate with the backend,
+    # decided by the call's sizes.
+    y = [1.0, 2.0, 3.0, 0.0]; u = [0.1, -0.2, 0.3, 0.4]; v = [0.5]
+    op = last(prepare_bound(poisson_sum, (; y), (u, v), (:u, :v), :vector))
+    gradient = (fill(99.0, 4), [99.0])
+    value, _ = ad_value_and_gradient!(op, gradient, u, v)
+    slope = y .- exp.(u .+ 0.5)
+    @test value ≈ sum(y .* (u .+ 0.5) .- exp.(u .+ 0.5)) rtol = 1e-14
+    @test gradient[1] ≈ slope rtol = 1e-14
+    @test gradient[2] ≈ [sum(slope)] rtol = 1e-14
+    # An operand prepared at full length may broadcast in a later call.
+    op = last(prepare_bound(poisson_sum, (; y), (u, copy(u)), (:u, :v), :vector))
+    value, _ = ad_value_and_gradient!(op, gradient, u, v)
+    @test gradient[1] ≈ slope rtol = 1e-14
+    @test gradient[2] ≈ [sum(slope)] rtol = 1e-14
+end
+
+@testset "other lazy operands under the vector setting" begin
+    for m in (1, 9, 40)
+        y = [Float64(i % 5) for i in 1:m]; u = sin.(1:m); v = cos.(1:m)
+        op = last(prepare_bound(poisson_product, (; y), (u, v), (:u, :v), :vector))
+        @test isempty(tape_slots(op))
+        gradient = (fill(99.0, m), fill(99.0, m))
+        value, _ = ad_value_and_gradient!(op, gradient, u, v)
+        slope = y .- exp.(u .* v)
+        @test value ≈ sum(y .* u .* v .- exp.(u .* v)) rtol = 1e-12 atol = 1e-12 * m
+        @test gradient[1] ≈ slope .* v rtol = 1e-12 atol = 1e-12
+        @test gradient[2] ≈ slope .* u rtol = 1e-12 atol = 1e-12
+        op = last(prepare_bound(poisson_rate, (; y), (u,), :x, :vector))
+        gradient = fill(99.0, m)
+        value, _ = ad_value_and_gradient!(op, gradient, u)
+        @test value ≈ sum(y .* u .- exp.(u)) rtol = 1e-12 atol = 1e-12 * m
+        @test gradient ≈ y .- exp.(u) rtol = 1e-12 atol = 1e-12
+    end
+end
+
 @testset "spans of plain arrays" begin
     @test RK._pr_spans(zeros(3), Base.OneTo(3))
     @test !RK._pr_spans(zeros(4), Base.OneTo(3))

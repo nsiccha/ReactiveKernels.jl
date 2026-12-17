@@ -38,7 +38,9 @@ are recorded in the git history only.
   `Float64` vector, such as a design product, or one read through an index
   vector, such as `z[g]` or the rows of one arm of a branch on the data: the
   sweep copies those values to its tape and adds their cotangents back in
-  order. A plate over a lazy cell array (`u .+ v`) keeps ordinary AD. A branch on
+  order. It may also be the sum of such rows over a lazy `u .+ v`, as a design
+  product plus per-row effects; a plate over any other lazy cell array
+  (`u .* v`) keeps ordinary AD. A branch on
   a cell's own values, such as a guard against an infinite rate, is vector
   code where both its arms are: the sweep runs both arms and selects, each
   arm adding into its own copy of the adjoints it carries past the branch, so
