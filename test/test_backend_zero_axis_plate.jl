@@ -87,10 +87,10 @@ for backend in (:jax, :js)
                 @test (positive.value, positive.grad) == (2.0, 0.25)
                 @test evaluate(backend, dotted_sqrt, ([1.0, 4.0],); have = (:x,), types = (; x = Vector{Float64})).value == [1.0, 2.0]
                 @test_throws ErrorException evaluate(backend, dotted_sqrt, ([1.0, -1.0],); have = (:x,), types = (; x = Vector{Float64}))
-                # Complex construction already has an explicit target limit;
-                # the real-domain check does not widen that restriction.
-                @test_throws ReactiveKernels.JAXEmissionError jax_source(complex_sqrt;
-                    have = (:x,), want = :cells, types = (; x = Float64))
+                # A complex square root has no domain check.
+                for x in (4.0, -4.0, 0.0, 2.25)
+                    @test evaluate(backend, complex_sqrt, (x,); have = (:x,), types = (; x = Float64)).value == imag(sqrt(complex(x, 0.0)))
+                end
                 @test evaluate(backend, padded_sqrt, ([[2.0, 5.0], Float64[]],); have = (:x,), types = (; x = Vector{Vector{Float64}})).value == [3.0, 0.0]
                 @test evaluate(backend, literal_sqrt, (1.0,); have = (:x,), types = (; x = Float64)).value == 3.0
             end

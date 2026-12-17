@@ -143,6 +143,40 @@ end
     @test ReactiveKernels._replicated_aliases((; a = shared), ((1, (; b = view(shared, 1:2))),))
 end
 
+# Records and tuples of more than 32 fields are walked like narrow ones: their
+# `values` and `Base.tail` are built by a call dispatched at run time, which
+# allocated and which `type_stability = :error` refuses (snag
+# namedtuple-over-fb8dab52).
+runtime_calls(f, args...) = count(
+    statement -> occursin("_apply_iterate", string(statement)),
+    only(code_typed(f, Tuple{map(typeof, args)...})).first.code)
+walk_bytes(f::F, args...) where {F} = (f(args...); @allocated f(args...))
+@testset "position lane forms: records of $n fields are walked in place" for n in (8, 24, 32, 33, 75)
+    aliases, may = ReactiveKernels._replicated_aliases, ReactiveKernels._lane_may_reference
+    buffer = rand(4)
+    record(last) = NamedTuple{Tuple(Symbol(:f, i) for i in 1:n)}(
+        (ntuple(i -> isodd(i) ? float(i) : [float(i)], n - 1)..., last))
+    apart, holding = record(rand(4)), record(view(buffer, 1:2))
+    for (free, held) in ((apart, holding), (values(apart), values(holding)),
+                         ((; inner = apart), (; inner = holding)))
+        @test !aliases(buffer, (free,)) && aliases(buffer, (held,))
+        @test !aliases(free, (buffer,)) && aliases(held, (buffer,))
+        @test !may(free, buffer) && may(held, buffer)
+        for (walk, args) in ((aliases, (buffer, (free,))), (aliases, (free, (buffer,))),
+                             (may, (free, buffer)))
+            @test runtime_calls(walk, args...) == 0
+            @test walk_bytes(walk, args...) == 0
+        end
+        # A borrowed reader's slot is untyped. The check must not look its
+        # method up by the buffer's type: that boxes the result at every cell.
+        check(result, slot) = may(result, slot[])
+        for slot in (Base.RefValue{Any}(buffer), Base.RefValue{Any}(rand(2, 2)))
+            @test check(held, slot) == (slot[] === buffer) && !check(free, slot)
+            @test walk_bytes(check, free, slot) == 0
+        end
+    end
+end
+
 # The per-cell bookkeeping of a plate whose cells are records costs no lookup
 # per cell (snag lane-cell-take-e-45c66e49):
 # - whether a cell type may hold an array is a constant of its compiled caller;

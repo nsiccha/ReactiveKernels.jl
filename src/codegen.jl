@@ -12354,7 +12354,10 @@ end
 # by their type and loop over arrays, so the walk allocates nothing: `any` with
 # a closure over a heterogeneous tuple dispatched and boxed at every element
 # (over a million allocations per call over a ragged population design, snag
-# reuse-readers-al-25b23112).
+# reuse-readers-al-25b23112). A named tuple is walked field by field too, not
+# through `values`: Julia builds the tuple of more than 32 fields with a call
+# dispatched at run time, which `type_stability = :error` refuses (snag
+# namedtuple-over-fb8dab52).
 function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
     Base.mightalias(cache, arg) && return true
     _replicated_may_contain_array(eltype(arg)) || return false
@@ -12363,20 +12366,18 @@ function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
     end
     false
 end
-_replicated_alias(cache::AbstractArray, arg::NamedTuple) =
-    _replicated_alias(cache, values(arg))
-_replicated_alias(cache::AbstractArray, arg::Tuple) = _replicated_alias_any(cache, arg)
+_replicated_alias(cache::AbstractArray, arg::Union{Tuple,NamedTuple}) =
+    _replicated_alias_any(cache, arg)
 _replicated_alias(cache::AbstractArray, arg) =
     !isbitstype(typeof(arg)) && _into_aliases(cache, arg)
 _replicated_alias(cache, arg) = false
-@generated function _replicated_alias_any(cache, items::Tuple)
+@generated function _replicated_alias_any(cache, items::Union{Tuple,NamedTuple})
     foldr((i, rest) -> :(_replicated_alias(cache, getfield(items, $i)) || $rest),
           1:fieldcount(items); init = false)
 end
 _replicated_aliases(cache::AbstractArray, args::Tuple) = _replicated_alias_any(cache, args)
 _replicated_aliases(cache::AbstractArray, args) = _replicated_alias(cache, args)
-_replicated_aliases(cache::NamedTuple, args) = _replicated_aliases(values(cache), args)
-@generated function _replicated_aliases(cache::Tuple, args)
+@generated function _replicated_aliases(cache::Union{Tuple,NamedTuple}, args)
     foldr((i, rest) -> :(_replicated_aliases(getfield(cache, $i), args) || $rest),
           1:fieldcount(cache); init = false)
 end
