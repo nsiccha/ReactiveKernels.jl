@@ -63,6 +63,74 @@ end
     y = scalar_rule(q[1], s) + scalar_rule(q[2], s) * scalar_rule(q[3], s)
 end
 
+# Three `Float64` partials: on x86-64 the C ABI returns this rule's struct tape
+# through memory. In a gradient entry that also allocates an array, static
+# Enzyme proves the entry's workspace constant beside such a tape from libEnzyme
+# `105f4496` on. Its parent `97e92095` and earlier builds stop with `Mismatched
+# activity` at the store of the workspace (snag `cpp-gradient-doc-d33adfd0`).
+@kernel bounded_graph(lo::Real, hi::Real, u::Real) = begin
+    y::Real = lo + (hi - lo) / (1 + exp(-u))
+    dlo::Real = 1 / (1 + exp(u))
+    dhi::Real = 1 / (1 + exp(-u))
+    du::Real = (hi - lo) * exp(-abs(u)) / (1 + exp(-abs(u)))^2
+end
+const bounded_rule = scalar_derivative_rule(bounded_graph; primal=:y,
+    partials=(lo=:dlo, hi=:dhi, u=:du), name=:bounded_value)
+@kernel bounded_model(q::Vector{Float64}, lo::Float64, hi::Float64, x::Vector{Float64}) = begin
+    y = begin
+        rho = bounded_rule(lo, hi, q[1])
+        sum(rho .* x)
+    end
+end
+
+@testset "C++ gradient entry: a struct tape returned through memory, beside an array" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    source = cpp_source(bounded_model; want=:y, name=:bounded, runtime=:portable, gradient=:q)
+    rule = only(cpp_registered_rules(source))
+    @test occursin("struct $(rule)_tape { double r0; double r1; double r2; };", source)
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        mktempdir() do dir
+            write(joinpath(dir,"bounded.cpp"), source * """
+            #include <cstdio>
+            int main() {
+              double q[2]={0.7,9}, x[5]={0.5,-1.25,2,0.125,3}, v=0, dq[2]={7,7};
+              rk_cpp_workspace* ws = bounded_workspace_new();
+              for (int call = 0; call < 3; ++call) {
+                int status = call == 0 ? bounded_gradient(q,2,-1.5,2.5,x,5,&v,dq)
+                                       : bounded_gradient_ws(ws,q,2,-1.5,2.5,x,5,&v,dq);
+                std::printf("%d %.17g %.17g %.17g",status,v,dq[0],dq[1]);
+                for (double e : x) std::printf(" %.17g",e);
+                std::puts("");
+              }
+              bounded_workspace_free(ws);
+            }
+            """)
+            run(`$clang -std=c++17 -O2 -S -emit-llvm $(joinpath(dir,"bounded.cpp")) -o $(joinpath(dir,"p.ll"))`)
+            log = joinpath(dir,"enzyme.log")
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $(joinpath(dir,"p.ll")) -o $(joinpath(dir,"e.ll"))`;
+                stderr=log))
+            ok || error("static Enzyme failed:\n" * read(log,String))
+            run(`$clang $(joinpath(dir,"e.ll")) -o $(joinpath(dir,"a.out"))`)
+            lines = readlines(`$(joinpath(dir,"a.out"))`)
+            @test length(lines) == 3
+            x = [0.5,-1.25,2.0,0.125,3.0]
+            logistic = 1 / (1 + exp(-0.7))
+            for line in lines
+                v = parse.(Float64,split(line))
+                @test v[1] == 0
+                @test v[2] ≈ sum(x) * (-1.5 + 4 * logistic)
+                @test v[3] ≈ sum(x) * 4 * logistic * (1 - logistic)
+                @test v[4] == 0
+                @test v[5:9] == x
+            end
+        end
+    end
+end
+
 @testset "C++ scalar rule graph adapters" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))

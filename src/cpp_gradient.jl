@@ -209,7 +209,8 @@ function _cpp_gradient_definition(ctx, name, arguments, ports, result_T, value, 
     # the primal's argument. The primal keeps it in the call's context beside
     # the owners of active arrays, which libEnzyme proves constant from
     # `f413cd6f` on, counting a call of the registered deallocator as a free
-    # (Enzyme snag `custom-allocator-946dc904`). No derivative-rule adapter
+    # (Enzyme snag `custom-allocator-946dc904`), and from `105f4496` on where a
+    # rule's struct tape is returned through memory. No derivative-rule adapter
     # reads the workspace through its context's shadow, which Enzyme leaves
     # without one (`cpp_rules.jl` reads `rk_context.ws` and
     # `rk_caller_context.ws`).

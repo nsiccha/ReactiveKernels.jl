@@ -70,6 +70,10 @@ to resolve the autodiff call. The resulting C needs no plugin.
 Since ReactiveKernels 0.2.36, passing the workspace as `enzyme_const`
 requires static libEnzyme `f413cd6f` or later, even for a null workspace.
 The build for called bodies (`8c0a239e`, below) includes this fix.
+An entry that allocates an array and calls a
+[derivative rule](manual-derivative-rules.md) with three or more `Float64`
+partials (two on wasm32) needs `105f4496` or later. Earlier builds can stop
+with `Mismatched activity` where the entry stores the workspace.
 
 For repeated calls, use `export.py --enzyme-option=-enzyme-pool-allocations=caller`
 (ReactiveKernels 0.1.600, libEnzyme `58f5a678` or later). This defines

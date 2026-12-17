@@ -80,7 +80,12 @@ runtime copies every retained array. The reverse accumulates into the active
 input shadows.
 A struct tape needs static libEnzyme `d446e665` (the native `dogfood` line) or
 later; earlier builds stop `opt` on it (Enzyme snag
-`static-c-custom-1a9b45fd`).
+`static-c-custom-1a9b45fd`). In a [gradient entry](cpp-gradient.md) that also
+allocates an array, a struct tape that the C ABI returns through memory needs
+libEnzyme `105f4496` or later. On x86-64 that is a tape of more than 16 bytes,
+such as three `Float64` partials; on wasm32 it is every struct tape. Earlier
+builds can stop with `Mismatched activity` where the entry stores its
+workspace.
 Both C++ runtimes support a `Float64` or `Float32` scalar result or a vector
 of `Float64`, `Float32`, `ComplexF64` or `ComplexF32`, numerical scalar inputs,
 and vectors of those element types or `Int64`/`Int32`. The portable runtime
