@@ -373,7 +373,7 @@ _cpp_rename_identifiers(source, names) =
 # identity or runtime inputs. Guards let independently emitted sources repeat
 # the unit in one translation unit, and keep each source usable by itself.
 function _cpp_shared_helper!(ctx, definition, symbols = ("rk_helper",))
-    definition = _cpp_resolve_branch_locals(ctx, definition)
+    definition = _cpp_finished(ctx, definition)
     digest = bytes2hex(SHA.sha256(definition))
     name = "rk_shared_" * digest
     names = Dict(s => replace(s, "rk_helper" => name) for s in symbols)
@@ -1418,6 +1418,41 @@ function _cpp_branch_text(ctx, kind, level)
     into = level.into === nothing ? nothing : _cpp_branch_storage(ctx, level.into)
     into === nothing || into[1] == storage[1] ? "" : into[1] * " = " * storage[1] * ";"
 end
+# The finished text of a function body: its branch locals resolved, then each
+# local that nothing reads declared `[[maybe_unused]]`, which -Wall's
+# -Wunused-variable and -Wunused-but-set-variable report otherwise. Julia code
+# leaves one where it never reads a name, where a translation reads only a
+# value's type (`zero(x)`, a test for `nothing`), and where a stable rewrite
+# reads a producer's operand instead (`log(s)` of `s = exp(u)` reads `u`).
+_cpp_finished(ctx, body::String) = _cpp_mark_unread(_cpp_resolve_branch_locals(ctx, body))
+# `auto x = …;`, `auto&& x = …;` and a conditional's `T x{};`, each on a line of
+# its own, as a store `x = …;` is.
+const _CPP_LOCAL_DECLARATION =
+    r"(?m)^ *(?:auto(?:&&)? (rk_[A-Za-z0-9_]*)(?= = )|(?!return )[^=;(){}\n]+ (rk_[A-Za-z0-9_]*)(?=\{\};$))"
+const _CPP_LOCAL_STORE = r"(?m)^ *(rk_[A-Za-z0-9_]*) = "
+# Counts each name's occurrences. One that only its declaration and stores hold
+# is unread. Every other occurrence counts as a read, so a name two scopes
+# declare, or one inside a string, can only keep a warning.
+function _cpp_mark_unread(code::String)
+    declarations = [(m, something(m[1], m[2])) for m in eachmatch(_CPP_LOCAL_DECLARATION, code)]
+    isempty(declarations) && return code
+    reads = Dict{SubString{String},Int}()
+    for m in eachmatch(r"(?<![A-Za-z0-9_])rk_[A-Za-z0-9_]*", code)
+        reads[m.match] = get(reads, m.match, 0) + 1
+    end
+    foreach(d -> reads[last(d)] -= 1, declarations)
+    foreach(m -> reads[m[1]] -= 1, eachmatch(_CPP_LOCAL_STORE, code))
+    out = IOBuffer(; sizehint = ncodeunits(code))
+    i = 1
+    for (m, name) in declarations
+        reads[name] == 0 || continue
+        stop = name.offset + ncodeunits(name)
+        write(out, SubString(code, i, stop), " [[maybe_unused]]")
+        i = stop + 1
+    end
+    write(out, SubString(code, i))
+    String(take!(out))
+end
 # The finished source with every branch local's token resolved. A declaration or
 # store that resolves to nothing drops its line.
 function _cpp_resolve_branch_locals(ctx, source::String)
@@ -1848,10 +1883,6 @@ function _cpp_expr(ctx, ex)
         # provisionally, held for that source alone (`_cpp_hold_pending!`).
         takes = _cpp_takes_storage(f)
         provisional = !takes && _cpp_is_portable(ctx) && f isa Function
-        # Each argument's local, by its declaration's line, which a
-        # translation that reads only the argument's type leaves unread
-        # (`_cpp_mark_unread!`).
-        argument_lines = Tuple{Int,String}[]
         # A kernel reading only some fields of a record argument
         # (`_cpp_callee_object_fields`) is passed those fields' storage.
         keyed = _cpp_is_portable(ctx) &&
@@ -1865,40 +1896,30 @@ function _cpp_expr(ctx, ex)
                 continue
             end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
-            value = _cpp_bind_argument!(ctx, x, takes || provisional, argument_lines, fields)
+            value = _cpp_bind_argument!(ctx, x, takes || provisional, fields)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
         pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
         if isempty(keywords)
-            start = length(ctx.lines)
-            result = try
+            return try
                 _cpp_call(ctx, f, args)
             finally
                 _cpp_end_pending!(ctx, pending)
             end
-            _cpp_mark_unread!(ctx.lines, argument_lines,
-                              _cpp_call_texts(ctx.lines, argument_lines, start, result))
-            return result
         end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
-            value = _cpp_bind_argument!(ctx, x, takes, argument_lines)
+            value = _cpp_bind_argument!(ctx, x, takes)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(kw, key => value)
         end
-        start = length(ctx.lines)
         result = f === stack ? _cpp_stack(ctx, args, kw) :
             f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
-        if result !== nothing
-            # `dims` is read while translating, so its local may stay unread.
-            _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
-            return result
-        end
+        result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)
-        _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
         result === nothing || return result
         return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
                           " and keywords ", join(first.(kw), ", "),
@@ -2897,48 +2918,8 @@ function _cpp_argument!(ctx, value, takes, fields = nothing)
     value
 end
 
-# A local that nothing after its declaration reads is declared
-# `[[maybe_unused]]`, because -Wall's -Wunused-variable reports it otherwise.
-# A call binds such a local for an argument whose translation reads only its
-# type (`zero(x)`, `oftype(x, y)`, a stable form's `_rw_float(a, b)`). A
-# stable rewrite leaves a producer unread when it reads the producer's
-# operand instead (`log(s)` of `s = exp(u)` reads `u`). `declared` holds each
-# local's declaration index in `lines` and its name. `texts` is all the code
-# that can read those locals, the declarations included, so a name read only
-# by its own declaration is unread. A name counts only as a whole `rk_`
-# identifier. A text that merely contains it, such as a string literal, can
-# only keep a warning; it can never drop a read.
-function _cpp_mark_unread!(lines, declared, texts)
-    isempty(declared) && return nothing
-    reads = Dict{String,Int}()
-    for text in texts, m in eachmatch(r"(?<![A-Za-z0-9_])rk_[A-Za-z0-9_]*", text)
-        reads[m.match] = get(reads, m.match, 0) + 1
-    end
-    for (index, name) in declared
-        get(reads, name, 0) == 1 && checkbounds(Bool, lines, index) || continue
-        for kind in ("auto ", "auto&& ")
-            prefix = kind * name * " = "
-            startswith(lines[index], prefix) || continue
-            lines[index] = kind * name * " [[maybe_unused]] = " * lines[index][ncodeunits(prefix)+1:end]
-            break
-        end
-    end
-    nothing
-end
-# A call argument's local (`_cpp_argument!`), its declaration's line noted
-# in `declared`.
-function _cpp_bind_argument!(ctx, x, takes, declared, fields = nothing)
-    value = _cpp_expr(ctx, x)
-    index = length(ctx.lines) + 1
-    bound = _cpp_argument!(ctx, value, takes, fields)
-    bound isa _CppValue && bound !== value && push!(declared, (index, bound.code))
-    bound
-end
-# The code a call emitted from line `start` on, its argument locals'
-# declarations and its result: what can read those locals.
-_cpp_call_texts(lines, declared, start, result) =
-    Iterators.flatten(((lines[i] for (i, _) in declared), @view(lines[start+1:end]),
-                       (result isa _CppValue ? result.code : "",)))
+# A call argument translated into a local of its own (`_cpp_argument!`).
+_cpp_bind_argument!(ctx, x, takes, fields = nothing) = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes, fields)
 
 # One keyword argument of a call as `name => expression`: `k = v`, or `k`
 # for `k = k`.
@@ -3482,9 +3463,6 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     end
     check_ready!()
     scope = _CppStableScope(values)
-    # Each recipe's local, by its declaration's line. A stable rewrite can
-    # leave a producer unread (`_cpp_mark_unread!`).
-    declared = Tuple{Int,String}[]
     for recipe in plan.recipes
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
@@ -3547,13 +3525,12 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         if _cpp_is_bottom(value)
             value = _cpp_bottom!(ctx, value)
             pop!(ctx.stack)
-            return _cpp_mark_unread_recipes!(ctx, declared, fill(value, length(plan.want)))
+            return fill(value, length(plan.want))
         end
         # A vector a multi-output recipe destructures is named for itself, not
         # for its first entry, which gets a local of its own below.
         name = _cpp_name!(ctx, length(recipe.outputs) == 1 || _cpp_is_record(value.T) ?
                           first(recipe.outputs).name : :unpack)
-        push!(declared, (length(ctx.lines) + 1, name))
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
         _cpp_pass_storage!(ctx, value.code, name, length(recipe.outputs) == 1 &&
             get(reads, canon_id(plan.graph, only(recipe.outputs).id), 0) == 1)
@@ -3570,7 +3547,6 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
                 element = _cpp_value(ctx, _cpp_destructure_element(ctx,
                     _CppValue(name, value.T, value.owned), i))
                 element_name = _cpp_name!(ctx, output.name)
-                push!(declared, (length(ctx.lines) + 1, element_name))
                 _cpp_line!(ctx, "auto " * element_name * " = " * element.code * ";")
                 values[id] = _CppValue(element_name, element.T, element.owned)
             end
@@ -3579,16 +3555,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         check_ready!()
     end
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
-    _cpp_mark_unread_recipes!(ctx, declared,
-                              Any[_cpp_value(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want])
-end
-# A plan body's recipe locals that neither a later line nor a WANT reads.
-function _cpp_mark_unread_recipes!(ctx, declared, outs)
-    isempty(declared) && return outs
-    texts = Iterators.flatten((@view(ctx.lines[first(first(declared)):end]),
-                               (v isa _CppValue ? v.code : "" for v in outs)))
-    _cpp_mark_unread!(ctx.lines, declared, texts)
-    outs
+    Any[_cpp_value(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want]
 end
 # How many times the plan's recipes and WANTs read each value.
 function _cpp_plan_reads(plan)
@@ -4073,7 +4040,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
         shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))
     if _cpp_is_portable(ctx)
-        e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
+        e = _cpp_source_portable(ctx, p, input_types, name, ports)
         return entry ? e : e.source
     end
     args = String[]
@@ -4118,11 +4085,9 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     end
     prototype = return_type * " " * string(name) * "(" * join(args, ", ") * ")"
     header = _cpp_c_header("", prototype, name)
-    _cpp_resolve_branch_locals(ctx, "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) *
+    body = _cpp_finished(ctx, join("  " .* _cpp_with_rule_slots(ctx.lines), "\n"))
+    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) *
         _cpp_runtime() * _cpp_feature_runtime(ctx) * _cpp_helper_text(ctx) *
         "\nextern \"C\" " *
-        return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" *
-        join("  " .* _cpp_with_rule_slots(ctx.lines), "\n") * "\n}\n")
+        return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" * body * "\n}\n"
 end
-_cpp_resolve_branch_locals(ctx, e::CppEntry) = CppEntry(e.name, _cpp_resolve_branch_locals(ctx, e.source),
-    e.inputs, e.want, e.result, e.result_names, e.gradient, e.record)

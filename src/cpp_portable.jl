@@ -627,7 +627,7 @@ _cpp_may_set_error(code) = occursin("rk_context", code) || occursin("[&]", code)
 
 function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     _cpp_line!(ctx, "return $(result.code);")
-    value = _cpp_portable_body(_cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned))
+    value = _cpp_portable_body(_cpp_finished(ctx, _cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned)))
     scalar = result.T <: Union{AbstractFloat,Integer,Bool}
     vector = result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
     scalar || vector || _cpp_error(ctx, "portable output must be one numerical scalar or vector")
