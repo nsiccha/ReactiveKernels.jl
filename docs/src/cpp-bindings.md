@@ -49,8 +49,11 @@ returns an entry ([C++ of a probabilistic program](https://nsiccha.github.io/Rea
 `inputs` is one R list: named by HAVE port, in any order and with other
 elements ignored, or unnamed with exactly the entry's inputs in order. One
 list argument keeps any number of inputs within `.Call`'s limit of 65
-arguments. From 0.1.596, a named list costs about as much as an unnamed one:
-one binary-search pass matches its names.
+arguments. A named list's names are matched by one binary-search pass, about
+400 instructions per input. From 0.2.77, each entry remembers the names it
+matched last and searches again only when they change. While the lists of
+repeated calls have the same names in the same order, a named list costs
+about as much as an unnamed one, also with hundreds of inputs.
 
 | Port type | Accepted R value |
 | --- | --- |
