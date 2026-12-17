@@ -20,9 +20,9 @@ works. Finite/negative-infinite ties give `-Inf`; positive-infinite ties give `N
 numbers, and `logsumexp(A; dims = 1)` or `dims = 2` a matrix's columns or
 rows. As in the library, the maximum's own term stays out of the sum, so a
 value near zero keeps its digits; a tie shares the softmax derivative.
-Compile a static gradient along `dims` with `-fno-vectorize`: at plain `-O2`,
-libEnzyme stops with ``Assertion `LegalOr' failed`` (Enzyme snag
-`type-analysis-ad-981b5f73`).
+A static gradient along `dims` needs libEnzyme `32c7df5a` or later at plain
+`-O2`. Earlier builds stop with ``Assertion `LegalOr' failed`` (Enzyme snag
+`type-analysis-ad-981b5f73`); compile with `-fno-vectorize` there.
 
 ## Stable rewrites
 
