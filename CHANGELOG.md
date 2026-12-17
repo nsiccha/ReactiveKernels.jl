@@ -34,10 +34,16 @@ are recorded in the git history only.
   reverse's sweep over the cells is vector code: the cells write no cotangent
   of their own (their active values are shared scalars), follow no index-run,
   grouped or bounded-quotient schedule, and call only what leaves the loop
-  vector code, an owned rule's cut only through its vector form. Every other
-  plate is differentiated by the backend, a preparation in which no plate
-  takes a rule is the one prepared with the generated reverse disabled, and
-  kernel preparation is that of `"off"`. `plate_reverse_report` run under the
+  vector code, an owned rule's cut only through its vector form. A branch on
+  a cell's own values, such as a guard against an infinite rate, is vector
+  code where both its arms are: the sweep runs both arms and selects, each
+  arm adding into its own copy of the adjoints it carries past the branch, so
+  the arm not taken adds nothing. A call through a field of a callable the
+  plate is given, as a kernel's branch calls its condition, is asked of the
+  compiler with that field's value. Every other plate is differentiated by
+  the backend, a preparation in which no plate takes a rule is the one
+  prepared with the generated reverse disabled, and kernel preparation is
+  that of `"off"`. `plate_reverse_report` run under the
   setting names why a plate's sweep is not vector code. The default stays
   `"off"`.
 - The generated reverse reads a cell's plain-array operands directly when

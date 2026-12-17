@@ -280,6 +280,89 @@ end
     @test isempty(tape_slots(op))
 end
 
+# A Poisson-log row guarded against an infinite rate, as DistributionKernels'
+# `poisson` writes it: the branch decides on the cell's own rate, so it stays
+# in the cells, which call its condition (`getfield(op, :condition)`). Written
+# in the cell, and in a kernel the cell calls.
+@kernel guarded_poisson(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        t = a + b * xi
+        rate = exp(t)
+        rate == Inf ? -rate : yi * t - rate
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel guarded_poisson_row(t::Float64, y::Float64) = begin
+    rate = exp(t)
+    lp::Float64 = rate == Inf ? -rate : y * t - rate
+    return lp
+end
+@kernel guarded_poisson_call(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        guarded_poisson_row(a + b * xi, yi)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# An arm that calls `log` of an active value keeps the loop scalar.
+@kernel guarded_log(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        t = a + b * xi
+        rate = exp(t)
+        rate == Inf ? -rate : yi * log(1.0 + t * t) - rate
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+# The value and the gradient of the coefficients `(a, b)` from operator `op`.
+function value_gradient(op, a, b)
+    g = (Ref(99.0), Ref(99.0))
+    v, _ = ad_value_and_gradient!(op, g, a, b)
+    (v, g[1][], g[2][])
+end
+
+@testset "a branch on a cell's own values runs both arms in the vector sweep" begin
+    for kernel in (guarded_poisson, guarded_poisson_call)
+        _, data, _ = poisson_case(9, 1.0)
+        k, _ = prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), :vector)
+        @test occursin(":condition", string(k.ast))
+        @test last(only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))) == "rule"
+        for m in (0, 1, 9, 513), s in (0.5, 3.0)
+            _, data, reference = poisson_case(m, s)
+            operators = map((false, true, :vector)) do setting
+                last(prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), setting))
+            end
+            @test length(tape_slots(operators[3])) == (m > 0)
+            for (a, b) in ((0.3, -0.2), (-1.1, 0.7))
+                expected, expected_gradient = reference(a, b)
+                scale = 1 + sum(abs, expected_gradient) + m * s
+                v, ga, gb = value_gradient(operators[3], a, b)
+                @test v ≈ expected rtol = 1e-12 atol = 1e-12 * scale
+                @test ga ≈ expected_gradient[1] rtol = 1e-12 atol = 1e-12 * scale
+                @test gb ≈ expected_gradient[2] rtol = 1e-12 atol = 1e-12 * scale * (1 + s)
+                _, ga0, gb0 = value_gradient(operators[1], a, b)
+                @test ga ≈ ga0 rtol = 1e-12 atol = 1e-12 * scale
+                @test gb ≈ gb0 rtol = 1e-12 atol = 1e-12 * scale * (1 + s)
+            end
+            # Where a cell's rate is infinite the select takes the guard's arm,
+            # and the arm not taken (`Inf - Inf`) adds nothing: the gradient is
+            # the generated reverse's with the branch kept. (Not where finite
+            # partials near `floatmax` overflow, as at `(709.5, 0.3)`: there
+            # the SIMD sum's order decides which infinity each part reaches.)
+            m > 0 && for (a, b) in ((800.0, 0.0), (0.0, 4000.0), (1.0, -4000.0))
+                @test isequal(value_gradient(operators[3], a, b), value_gradient(operators[2], a, b))
+            end
+        end
+    end
+    kernel, data, _ = poisson_case(9, 1.0)
+    k, op = prepare_bound(guarded_log, data, (0.3, -0.2), (:a, :b), :vector)
+    @test startswith(last(only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))),
+                     "its sweep is not vector code: ")
+    @test isempty(tape_slots(op))
+end
+
 @testset "spans of plain arrays" begin
     @test RK._pr_spans(zeros(3), Base.OneTo(3))
     @test !RK._pr_spans(zeros(4), Base.OneTo(3))

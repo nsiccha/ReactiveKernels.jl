@@ -483,7 +483,10 @@ function _pr_activity!(active::Set{Symbol}, stmts)
 end
 
 # Forward statements as Julia expressions; a branch stores its condition.
-function _pr_forward_exprs(stmts, cuts = Dict{Symbol,Tuple{Symbol,Expr}}())
+# `eager` runs both arms of every branch and selects its value with `ifelse`,
+# as the SIMD copy of a cell loop does under the `"vector"` setting, where
+# `_pr_vector_loop` admitted each arm as vector code, which cannot throw.
+function _pr_forward_exprs(stmts, cuts = Dict{Symbol,Tuple{Symbol,Expr}}(); eager::Bool = false)
     out = Any[]
     for s in stmts
         if s isa _PRAlias
@@ -496,6 +499,10 @@ function _pr_forward_exprs(stmts, cuts = Dict{Symbol,Tuple{Symbol,Expr}}())
             else
                 push!(out, :($(s.lhs) = $(Expr(:call, s.fref, s.args...))))
             end
+        elseif s isa _PRBranch && eager
+            append!(out, _pr_forward_exprs(s.then_stmts, cuts; eager),
+                    _pr_forward_exprs(s.else_stmts, cuts; eager))
+            push!(out, :($(s.lhs) = $(GlobalRef(Base, :ifelse))($(s.cond), $(s.then_result), $(s.else_result))))
         elseif s isa _PRBranch
             then_block = Expr(:block, _pr_forward_exprs(s.then_stmts, cuts)..., :($(s.lhs) = $(s.then_result)))
             # An `if` without an `else` arm has the value `nothing` there.
@@ -1990,10 +1997,34 @@ function _pr_vector_loop(stmts, cuts, exprs, st::_PRProgramState)
     # (`T = _rw_float(c, x)`), which the compiler folds, and its conversions
     # to that type (`convert(T, x)`), which the compiler asked of a `Float64`
     # operand cannot stand for.
-    types = Set{Symbol}()
+    reason = _pr_vector_stmts(stmts, cuts, st, Set{Symbol}())
+    reason === nothing || return reason
+    for ex in exprs
+        reason = _pr_vector_expr(ex, st)
+        reason === nothing || return reason
+    end
+    nothing
+end
+
+# The forward half of `_pr_vector_loop`. A branch of the cells is vector code
+# when both its arms are and each has a value: the SIMD copy runs both arms
+# and selects (`_pr_forward_exprs` with `eager`, `_pr_eager_branches`). An arm
+# of vector code makes no call that could throw, as `_vector_compiles` admits
+# no call left in the loop, so running the arm the cell does not take only
+# computes a value the select discards.
+function _pr_vector_stmts(stmts, cuts, st::_PRProgramState, types::Set{Symbol})
     for s in stmts
         if s isa _PRAlias
             s.rhs isa Symbol && s.rhs in types && push!(types, s.lhs)
+            continue
+        end
+        if s isa _PRBranch
+            (_pr_branch_value(s.then_result) && _pr_branch_value(s.else_result)) ||
+                return "a cell evaluates one arm of a branch lazily"
+            for arm in (s.then_stmts, s.else_stmts)
+                reason = _pr_vector_stmts(arm, cuts, st, types)
+                reason === nothing || return reason
+            end
             continue
         end
         s isa _PRCall || return "a cell evaluates one arm of a branch lazily"
@@ -2008,11 +2039,87 @@ function _pr_vector_loop(stmts, cuts, exprs, st::_PRProgramState)
             return "a cell calls `$(s.fref)`, which keeps a loop scalar"
         end
     end
-    for ex in exprs
-        reason = _pr_vector_expr(ex, st)
-        reason === nothing || return reason
-    end
     nothing
+end
+
+# An arm's value that a select can take: a name, or a `Float64` or `Bool`
+# literal (an `if` without an `else` arm has none).
+_pr_branch_value(x) = x isa Symbol || x isa Float64 || x isa Bool
+
+# The reverse expressions `exprs` of the SIMD copy with each branch on a
+# cell's values (`_pr_factored_sweep!`: `if c; A; else; B; end`) run eagerly.
+# Each arm adds into its own copy of every adjoint the cells carry past the
+# branch (a mutable adjoint or a shared sum, which an arm reads before it
+# writes), and the branch's condition selects the copy: the arm taken adds
+# exactly as it does lazily, and what the other computes, `NaN` included,
+# is discarded. A test of the sweep's type parameters stays a branch.
+function _pr_eager_branches(ex, st::_PRProgramState)
+    ex isa Expr || return ex
+    args = Any[_pr_eager_branches(a, st) for a in ex.args]
+    if ex.head === :if && length(args) == 3 && !_pr_static_test(args[1], st) &&
+            Meta.isexpr(args[2], :block) && Meta.isexpr(args[3], :block)
+        c, A, B = args
+        carried = union(_pr_carried(A), _pr_carried(B))
+        out = Any[]
+        renames = map((A, B)) do arm
+            names = Dict(x => gensym(x) for x in carried)
+            for x in carried
+                push!(out, :($(names[x]) = $x))
+            end
+            names
+        end
+        for (arm, names) in zip((A, B), renames)
+            push!(out, _substitute_symbols(arm, names))
+        end
+        for x in sort!(collect(carried))
+            push!(out, :($x = $(GlobalRef(Base, :ifelse))($c, $(renames[1][x]), $(renames[2][x]))))
+        end
+        return Expr(:block, out...)
+    end
+    Expr(ex.head, args...)
+end
+
+# The names `ex`, an arm of a branch, assigns after reading them first: the
+# adjoints it carries in from before the branch. A name the arm binds before
+# reading it is the arm's own.
+function _pr_carried(ex)
+    bound = Set{Symbol}(); carried = Set{Symbol}()
+    function reads!(e)
+        if e isa Symbol
+            e in bound || push!(carried, e)
+        elseif e isa Expr && !(e.head in (:quote, :inert, :meta, :line))
+            foreach(reads!, e.args)
+        end
+    end
+    function walk!(e)
+        if Meta.isexpr(e, :(=), 2) && (e.args[1] isa Symbol || Meta.isexpr(e.args[1], :tuple))
+            reads!(e.args[2]); _pr_assigned!(bound, e)
+        elseif Meta.isexpr(e, :block)
+            foreach(walk!, e.args)
+        elseif Meta.isexpr(e, :if) || Meta.isexpr(e, :elseif)
+            reads!(e.args[1]); foreach(walk!, @view e.args[2:end])
+        elseif Meta.isexpr(e, :local)
+            foreach(a -> a isa Symbol ? push!(bound, a) : walk!(a), e.args)
+        elseif e isa Expr || e isa Symbol
+            reads!(e)
+        end
+    end
+    walk!(ex)
+    assigned = Set{Symbol}()
+    _pr_assigned!(assigned, ex)
+    intersect!(carried, assigned)
+end
+
+# The names an assignment in `e`, at any depth, binds.
+function _pr_assigned!(found::Set{Symbol}, e)
+    e isa Expr || return found
+    if Meta.isexpr(e, :(=), 2)
+        lhs = e.args[1]
+        lhs isa Symbol && push!(found, lhs)
+        Meta.isexpr(lhs, :tuple) && foreach(a -> a isa Symbol && push!(found, a), lhs.args)
+    end
+    foreach(a -> _pr_assigned!(found, a), e.args)
+    found
 end
 
 # Whether the call `ex` of function `f` (`nothing` when its head does not
@@ -2020,8 +2127,16 @@ end
 function _pr_vector_call(ex, f, st::_PRProgramState)
     f === nothing && return false
     _vector_cell_safe(f) && return true
-    _vector_compiles(ex, callee -> callee isa Symbol && haskey(st.values, callee) ?
-                                   Some(st.values[callee]) : nothing)
+    # A head that names no global, such as a field of a program-local
+    # callable (`getfield(op, :condition)`), stands for `f`, its value.
+    head = ex.args[1]
+    lookup = callee -> callee isa Symbol && haskey(st.values, callee) ?
+                       Some(st.values[callee]) : callee === head ? Some(f) : nothing
+    # A predicate (`rate == Inf`, a kernel's own condition) is vector code
+    # where a select reads it, as a branch run eagerly does
+    # (`_pr_eager_branches`), though the probe's sum of a `Bool` is not.
+    _vector_compiles(ex, lookup) ||
+        _vector_compiles(Expr(:call, GlobalRef(Base, :ifelse), ex, 1.0, 0.0), lookup)
 end
 
 _pr_vector_callee(callee::Symbol, st::_PRProgramState) =
@@ -2949,12 +3064,22 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             vector = !indexed && isempty(q.divisors) && !_pr_calls(reverse, :_pr_shadow_add!)
             direct = if vector
                 vector_cuts = _pr_vector_cuts(cuts)
-                st.scalar === nothing &&
-                    (st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse...), st))
+                # Under the `"vector"` setting (`st.scalar` starts at
+                # `nothing` only there) a branch on a cell's values runs both
+                # its arms where that makes the loop vector code
+                # (`_pr_vector_stmts`); otherwise the branch stays.
+                reverse_v = reverse
+                eager = false
+                if st.scalar === nothing
+                    reverse_e = Any[_pr_eager_branches(ex, st) for ex in reverse]
+                    st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...), st)
+                    eager = st.scalar === nothing
+                    eager && (reverse_v = reverse_e)
+                end
                 :(@inbounds @simd for $linear in $cells
-                      $(_pr_forward_exprs(direct_in, vector_cuts)...)
+                      $(_pr_forward_exprs(direct_in, vector_cuts; eager)...)
                       $(value_in...)
-                      $(reverse...)
+                      $(reverse_v...)
                   end)
             else
                 st.scalar === nothing && (st.scalar =
