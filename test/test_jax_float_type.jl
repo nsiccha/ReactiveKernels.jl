@@ -378,11 +378,7 @@ end
     if rk_jax_available() && success(`$RK_JAX_PYTHON -c "import diffrax"`)
         args = ([0.2, -0.7, -1.0], [100.0, 80.0, 120.0],
                 [[0.5, 1.0, 2.0], [0.5, 3.0], [1.0, 2.0, 4.0, 8.0]])
-        # The float64 module, imported first, turns 64-bit mode on. diffrax's
-        # Dopri5 dense output itself multiplies its stages by a NumPy float64
-        # coefficient vector and rounds the product to the state's dtype
-        # (`FourthOrderPolynomialInterpolation`), so this trace holds float64
-        # there (`r.f64`); the values and gradient are float32.
+        # The float64 module, imported first, turns 64-bit mode on.
         r = rk_jax_float32(src32, src64, :kernel, args)
         @test r.x64
         @test r.dtype == "float32" && r.grad_dtype == "float32"
@@ -391,15 +387,19 @@ end
         alone = rk_jax_float32(src32, nothing, :kernel, args)
         @test !alone.x64 && alone.dtype == "float32"
         @test alone.value ≈ r.value rtol = 1e-6
-        # The per-lane CUDA path, in Pallas' interpreter on this backend: its
-        # steps are the module's own, with no float64 anywhere.
+        # A Float32 solve runs per lane on every backend: its steps are the
+        # module's own, with no float64 anywhere. Diffrax's Dopri5 dense output
+        # multiplies its stages by a NumPy float64 coefficient vector and rounds
+        # the product to the state's dtype (`FourthOrderPolynomialInterpolation`),
+        # so its trace may hold float64; its values and gradient are float32.
         if success(`$RK_JAX_PYTHON -c "from jax.experimental import pallas"`)
-            lanes = withenv(() -> rk_jax_float32(src32, src64, :kernel, args),
-                            "RK_JAX_ODE_KERNEL" => "interpret")
-            @test lanes.x64 && !lanes.f64
-            @test lanes.dtype == "float32" && lanes.grad_dtype == "float32"
-            @test lanes.value ≈ r.value rtol = 1e-5
-            @test lanes.grad ≈ r.grad rtol = 1e-3
+            @test !r.f64
+            diffrax = withenv(() -> rk_jax_float32(src32, src64, :kernel, args),
+                              "RK_JAX_ODE_KERNEL" => "off")
+            @test diffrax.x64
+            @test diffrax.dtype == "float32" && diffrax.grad_dtype == "float32"
+            @test diffrax.value ≈ r.value rtol = 1e-5
+            @test diffrax.grad ≈ r.grad rtol = 1e-3
         end
     else
         @test_skip false

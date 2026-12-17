@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.78
+
+- In a `float_type = Float32` JAX module, a `rk_ode_rk45_tol` solve runs per
+  lane on CPU too, as on CUDA since 0.2.64, so it takes a step shorter than
+  float32's spacing at the current time. It failed there (`-inf` in a
+  rejecting density) at a kink or a fast transient late in a long span where
+  the Float64 module's solve was finite. Values and gradients of other Float32
+  solves change by rounding. On a 24-subject density, a value with its gradient
+  took 9 ms instead of 94 ms, and eight of them under `vmap` 57 ms instead of
+  1.1 s; compiling that gradient took 15 s instead of 8 s. A right-hand
+  side the per-lane solve does not run (listed under
+  [JAX ODE solves](docs/src/jax-ode.md)), a module without
+  `jax.experimental.pallas` and `RK_JAX_ODE_KERNEL=off` still use diffrax,
+  which fails there. Float64 modules on CPU are unaffected.
+- `jax.jacrev(jax.grad(f))` through a per-lane solve gives the second
+  derivatives. It raised before, and `jax.jacfwd(jax.grad(f))` could take all
+  of the host's memory; that now raises, as it does with diffrax. Second
+  derivatives with respect to the solve's times raise.
+
 ## 0.2.77
 
 - The R bindings `cpp_r_bindings` writes remember the names of the last named

@@ -38,17 +38,21 @@
 # needs a step shorter than float32's spacing at t (2^-23 t: a kink in the
 # right-hand side or in a first variation's forcing, or a fast transient, late
 # in a long span) fails in diffrax as status 3; the lanes take it, as a
-# float64 solve does (snag float32-dopri5-l-54677538). The right-hand
+# float64 solve does (snag float32-dopri5-l-54677538). A float32 RK45 solve
+# therefore runs per lane on CPU too, in Pallas' interpreter, and diffrax there
+# solves only a right-hand side the lanes do not run. The right-hand
 # side runs from its traced jaxpr one state element at a time
 # (`_rk_soa_eval`), as Triton's power-of-two blocks require. Gradients are
 # forward-mode sensitivities: the kernel carries the tangents of the perturbed
 # inputs through the steps (diffrax stops gradients through step sizes, so this
 # is the derivative its reverse pass computes), and a custom VJP contracts them.
+# The kernel's loop has no derivative of its own, so a second derivative is
+# diffrax's, of the same coupled system (`_rk_lane_first`).
 # `rk_ode_bdf_tol` (Kvaerno5) and a right-hand side using a primitive the
 # element-wise evaluation lacks keep diffrax there, with forward-mode
 # sensitivities (`_rk_ode_forward`). `RK_ODE_KERNEL`
-# (environment `RK_JAX_ODE_KERNEL`) is "auto"; "off" keeps diffrax on CUDA
-# too, "interpret" runs the CUDA path anywhere with Pallas' interpreter (tests).
+# (environment `RK_JAX_ODE_KERNEL`) is "auto"; "off" keeps diffrax everywhere,
+# "interpret" runs the CUDA path anywhere with Pallas' interpreter (tests).
 const _JAX_ODE_SOLVE = """
 import diffrax
 import equinox as eqx
@@ -183,7 +187,7 @@ try:
 except ImportError:
     from jax.core import Literal as _RKLiteral
 
-# "auto": per-lane solves on CUDA, diffrax elsewhere; "off": diffrax everywhere;
+# "auto": per-lane solves on CUDA and in float32, diffrax elsewhere; "off": diffrax everywhere;
 # "interpret": the CUDA path on any backend, its kernel in Pallas' interpreter (tests).
 RK_ODE_KERNEL = _os.environ.get("RK_JAX_ODE_KERNEL", "auto")
 _RK_LANES = 32
@@ -497,8 +501,9 @@ def _rk_lane_all(ms):
 class _RKLaneSpec:
     '''What a lane kernel needs that is fixed at trace time; hashed by identity.'''
 
-    def __init__(self, jaxpr, S, W, dtype, leaves, interpret):
+    def __init__(self, jaxpr, field, S, W, dtype, leaves, interpret):
         self.jaxpr, self.S, self.W, self.dtype, self.interpret = jaxpr, S, W, dtype, interpret
+        self.field = field  # the right-hand side of (t, y, *leaves)
         # leaves: one (shape, dtype, is_float) per argument leaf of the right-hand side
         self.leaves = leaves
         self.float_rows, self.int_rows, r_f, r_i = [], [], S + 2 + W, 1
@@ -675,6 +680,12 @@ def _rk_lane_kernel(spec, rows):
 
         control = ([basis(i) for i in range(S)], [jnp.zeros((directions, BL), dtype)] * S)
 
+        # A later stage reads every earlier one. On CPU, XLA's fusion copied the
+        # earlier stages' work into each reader: 7 times the operations of the
+        # diffrax solve, twice the compile time and several times the run time
+        # of this kernel with its stages kept apart. Triton has no such fusion.
+        stage = jax.lax.optimization_barrier if spec.interpret else (lambda v: v)
+
         def step(st, dv, flags, control):
             thi, tlo, dt, y, f0 = st
             y = y + control[0]
@@ -682,11 +693,11 @@ def _rk_lane_kernel(spec, rows):
             count, target, saved, any_first = flags
             t1 = get(dv, T1)
             f0 = jax.lax.cond(any_first, lambda: rhs(thi + tlo, y, dv), lambda: f0)
-            k = [[v * dt for v in f0]]
+            k = [stage([v * dt for v in f0])]
             for a, c in zip(_RK_DOPRI5_A, _RK_DOPRI5_C):
                 yi = [v + _rk_lane_dot(a, stages) for v, stages in zip(y, zip(*k))]
                 fi = rhs(thi + (tlo + c * dt), yi, dv)
-                k.append([v * dt for v in fi])
+                k.append(stage([v * dt for v in fi]))
             y1, f1 = yi, fi
             err = [_rk_lane_dot(_RK_DOPRI5_E, stages) for stages in zip(*k)]
             # Triton supports integer reductions across the sensitivity axis.
@@ -880,6 +891,51 @@ def _rk_lane_pack(diff, nondiff, spec):
 
 
 @eqx.filter_custom_vjp
+def _rk_lane_first(diff, nondiff, spec, rows):
+    # The lanes' outputs, status and first derivatives. The kernel's loop has no
+    # derivative of its own: JAX's attempt fails, or fills the memory.
+    return _rk_lane_batched(spec, rows)(*_rk_lane_pack(diff, nondiff, spec))
+
+
+@_rk_lane_first.def_fwd
+def _rk_lane_first_fwd(perturbed, diff, nondiff, spec, rows):
+    out = _rk_lane_batched(spec, rows)(*_rk_lane_pack(diff, nondiff, spec))
+    return out, out[1]
+
+
+@_rk_lane_first.def_bwd
+def _rk_lane_first_bwd(code, grad_obj, perturbed, diff, nondiff, spec, rows):
+    # Second derivatives, through Diffrax's solve of the same coupled system,
+    # whose reverse pass can be taken. NaN where that solve fails and the lanes'
+    # did not.
+    S = spec.S
+    if any(S <= r < S + 3 for r in rows):
+        raise NotImplementedError("second derivatives of an ODE solve with respect to its times")
+    rtol, atol, dt0, _, limit, ileaves = nondiff
+    columns = [slice(1, 1 + S)] if 0 in rows else []
+    start = 1 + S
+    for fr in spec.float_rows:
+        if fr is not None:
+            if fr and fr[0] in rows:
+                columns.append(slice(start, start + len(fr)))
+            start += len(fr)
+
+    def outputs(diff):
+        y0, t0, t1, ts, fleaves = diff
+        floats, ints = iter(fleaves), iter(ileaves)
+        leaves = tuple(next(floats if f else ints) for _, _, f in spec.leaves)
+        ys, (partials, status) = _rk_dopri_outputs(
+            (y0, leaves), (t0, t1, ts), lambda t, y, ls: spec.field(t, y, *ls), _RKDopri5(),
+            (rtol, atol, dt0, limit), columns)
+        return (ys, jnp.swapaxes(partials, 1, 2)), status
+
+    primal, pull, status = jax.vjp(outputs, diff, has_aux=True)
+    grads, = pull(tuple(jnp.zeros_like(v) if g is None else g for g, v in zip((grad_obj[0], grad_obj[2]), primal)))
+    failed = (status != _RK_OK) & (code == _RK_OK)
+    return jax.tree.map(lambda g, p: jnp.where(failed, jnp.nan, g) if p else None, grads, perturbed)
+
+
+@eqx.filter_custom_vjp
 def _rk_lane_solve(diff, nondiff, spec):
     return _rk_lane_batched(spec, ())(*_rk_lane_pack(diff, nondiff, spec))
 
@@ -907,7 +963,7 @@ def _rk_lane_solve_fwd(perturbed, diff, nondiff, spec):
     rows = _rk_lane_rows(perturbed, spec)
     if not rows:
         return _rk_lane_batched(spec, ())(*_rk_lane_pack(diff, nondiff, spec)), None
-    ys, code, jac = _rk_lane_batched(spec, rows)(*_rk_lane_pack(diff, nondiff, spec))
+    ys, code, jac = _rk_lane_first(diff, nondiff, spec, rows)
     return (ys, code), jac
 
 
@@ -975,7 +1031,7 @@ def _rk_lane_prepare(rhs, y0, t0, args, W, interpret):
         return [_rk_soa_lift(out[s], (1,)) for s in range(S)]
 
     jax.eval_shape(trial)
-    spec = _RKLaneSpec(jaxpr, S, W, dtype, info, interpret)
+    spec = _RKLaneSpec(jaxpr, flat, S, W, dtype, info, interpret)
     return spec, leaves
 
 
@@ -1050,7 +1106,7 @@ def _rk_ode_mode():
         return "diffrax"
     if RK_ODE_KERNEL == "interpret":
         return "interpret"
-    return "cuda" if jax.default_backend() == "gpu" else "diffrax"
+    return "cuda" if jax.default_backend() == "gpu" else "cpu"
 
 
 _rk_warned_ode_rtol = False
@@ -1241,15 +1297,24 @@ def _rk_ode_solve(solver, rhs, y0, t0, ts, n, reltol, abstol, maxsteps, args, ac
         fn = rhs if coupled else eqx.filter_closure_convert(rhs, t0, y0, args)
         return _rk_ode_forward((fn, y0, t0, last, ts, args), solver, (rtol, atol, dtmin, dt0, limit))
 
-    def lane_path(interpret):
-        if not isinstance(solver, _RKDopri5):
+    def cpu_path():
+        # Diffrax holds the time in one float32, so it fails where error control
+        # needs a step shorter than float32's spacing at t. The lanes take it.
+        # Float64 needs no such step, and Diffrax runs every right-hand side.
+        return lane_path(True, diffrax_path) if coupled and dtype == jnp.float32 else diffrax_path()
+
+    def gpu_fallback(reason):
+        _warnings.warn(f"ReactiveKernels: an ODE right-hand side uses {reason}, which the per-lane GPU solve "
+                       "does not run; this solve uses diffrax with forward-mode sensitivities instead")
+        return forward_path()
+
+    def lane_path(interpret, otherwise=None):
+        if not coupled:
             return forward_path()
         try:
             spec, leaves = _rk_lane_prepare(rhs, y0, t0, args, width, interpret)
         except _RKSoAUnsupported as e:
-            _warnings.warn(f"ReactiveKernels: an ODE right-hand side uses {e}, which the per-lane GPU solve "
-                           "does not run; this solve uses diffrax with forward-mode sensitivities instead")
-            return forward_path()
+            return gpu_fallback(e) if otherwise is None else otherwise()
         floor = jax.lax.stop_gradient(last)
         for _ in range(100):
             floor = jnp.nextafter(floor, -jnp.inf)
@@ -1262,7 +1327,9 @@ def _rk_ode_solve(solver, rhs, y0, t0, ts, n, reltol, abstol, maxsteps, args, ac
     if mode == "interpret":
         ys, code = lane_path(True)
     elif mode == "cuda":
-        ys, code = jax.lax.platform_dependent(cuda=lambda: lane_path(False), default=diffrax_path)
+        ys, code = jax.lax.platform_dependent(cuda=lambda: lane_path(False), default=cpu_path)
+    elif mode == "cpu":
+        ys, code = cpu_path()
     else:
         ys, code = diffrax_path()
     status = jnp.where(valid, code, 1)
