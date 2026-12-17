@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.76
+
+- On Julia 1.13, the gradient of a plate over a bound matrix product whose cell
+  names its residual (`z = (yi - mi) / sigma; -0.5 * z * z - log(sigma)`) no
+  longer raises `EnzymeRuntimeActivityError`. Since 0.2.63 such a plate checked
+  its first cell in a separate call, which also computed `log(sigma)` twice per
+  evaluation. The check is now proven unneeded and compiles to nothing.
+
 ## 0.2.75
 
 - `jax_source`'s `prepare_data` compares the labels of a categorical column
