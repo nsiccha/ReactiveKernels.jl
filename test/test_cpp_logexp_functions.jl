@@ -398,13 +398,13 @@ end
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
         return
     end
-    whole = ((:lse_vector, lse_vector), (:lse_triple, lse_triple), LOGSUMEXP_MATRIX[1])
+    cases = ((:lse_vector, lse_vector), (:lse_triple, lse_triple), LOGSUMEXP_MATRIX...)
     # A loop that clang vectorizes along a matrix's columns or rows gets an
-    # overlap check on whose address sum libEnzyme's type analysis stops (Enzyme
-    # snag type-analysis-ad-981b5f73). `export.py` passes the scalar flags too.
+    # overlap check on its addresses. Differentiating it needs libEnzyme
+    # 32c7df5a or later; older plugins abort at plain -O2 (Enzyme snag
+    # type-analysis-ad-981b5f73). `export.py` passes the scalar flags.
     scalar = `-fno-vectorize -fno-slp-vectorize`
-    @testset "$(isempty(flags) ? "-O2" : "scalar IR")" for (flags, cases) in
-            ((``, whole), (scalar, (whole..., LOGSUMEXP_MATRIX[2:end]...)))
+    @testset "$(isempty(flags) ? "-O2" : "scalar IR")" for flags in (``, scalar)
         matrix = filter(case -> length(case) == 3, cases)
         mktempdir() do dir
             source = joinpath(dir, "reverse.cpp")
