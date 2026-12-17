@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.86
+
+- `jax_source` applies a generator's filter as Julia does:
+  `sum(f(j) for j in J if c(j))` computes `f(j)` only where `c(j)` holds. A
+  check in an element the filter skips, such as an index before the first
+  dose in `sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j])`, no
+  longer raises, and a skipped element adds nothing to the gradient, also
+  where its derivative is infinite. This holds for `sum`, `prod`, `maximum`,
+  `minimum`, `any`, `all` and filtered comprehensions, also under
+  `runtime_checks = :nan`. Checks of the filter itself and of the elements it
+  keeps still raise. See
+  [JAX array operations and loops](docs/src/jax-array-loops.md).
+
 ## 0.2.85
 
 - `cpp_source` and `cpp_entry` translate `push!(out, x)` onto a local vector
