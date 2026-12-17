@@ -294,6 +294,7 @@ function _ad_evaluation_report(reporter, op, prepared, point, seeds, contexts)
             Base.invokelatest(f, args...)
         catch err
             err isa Union{InterruptException,_PRDeclined} && rethrow()
+            _ad_refused_choice(err) && rethrow()
             _ADEvaluationFailure(_ad_exemplar_exception(err, catch_backtrace()))
         end
     end

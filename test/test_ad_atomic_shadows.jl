@@ -72,4 +72,65 @@ atomic_setting(backend::AutoEnzyme) = Enzyme.atomic_add(backend.mode)
     end
 end
 
+# Plain updates cannot hold for a function that starts and waits for a task,
+# because the reverse pass of the task runs beside its caller's. Where Enzyme
+# refuses them for it (`EnzymeAtomicAddError`), a mode left to Enzyme is
+# prepared again with the caller's own setting, whether the preparation checks
+# the derivative or warms it, while a caller's own `false` still meets the
+# refusal (snag default-enzyme-r-d1359c2b). The task is started with
+# one thread too, and Enzyme refuses it at every thread count. It writes its
+# result into memory, as NNlib's convolution does; Enzyme gives a value taken
+# from a task with `fetch` no derivative, with or without ReactiveKernels.
+const REFUSES = SWITCH && isdefined(Enzyme.Compiler, :EnzymeAtomicAddError)
+
+function squares!(out, q, range)
+    for i in range
+        out[i] = q[i]^2
+    end
+    nothing
+end
+
+function spawning_sum_of_squares(q)
+    out = similar(q)
+    task = Threads.@spawn squares!(out, q, 1:2)
+    squares!(out, q, 3:length(q))
+    wait(task)
+    sum(out)
+end
+
+@kernel spawning_objective(q::Vector{Float64}) = begin
+    total = spawning_sum_of_squares(q) / 2
+end
+
+@testset "a program that starts a task keeps Enzyme's default" begin
+    q = [0.3, -1.2, 2.0, 0.5]
+    prepare(backend; kwargs...) = prepare_ad(spawning_objective, backend, q;
+        want = :total, active = :q, kwargs...)
+    for backend in (AutoEnzyme(), AutoEnzyme(; mode = Enzyme.Reverse)),
+            settings in ((;), (; warm = true),
+                         (; warm = true, type_stability_level = :rk))
+        prepared = prepare(backend; settings...)
+        @test ad_gradient(prepared, q) ≈ q
+        REFUSES && @test stored(prepared) === backend
+    end
+    # A pullback chooses plain updates as a gradient does, and meets the same
+    # refusal.
+    pullback = prepare_ad_pullback(spawning_objective, AutoEnzyme(), 2.0, q;
+        want = :total, active = :q)
+    @test ad_pullback(pullback, 2.0, q) ≈ 2 .* q
+    REFUSES && @test stored(pullback) === AutoEnzyme()
+    if SWITCH
+        atomic = AutoEnzyme(; mode = Enzyme.set_atomic_add(Enzyme.Reverse, true))
+        prepared = prepare(atomic)
+        @test ad_gradient(prepared, q) ≈ q
+        @test stored(prepared) === atomic
+    end
+    if REFUSES
+        plain = AutoEnzyme(; mode = Enzyme.set_atomic_add(Enzyme.Reverse, false))
+        prepared = prepare(plain; type_stability_level = :values)
+        @test stored(prepared) === plain
+        @test_throws Enzyme.Compiler.EnzymeAtomicAddError ad_gradient(prepared, q)
+    end
+end
+
 end

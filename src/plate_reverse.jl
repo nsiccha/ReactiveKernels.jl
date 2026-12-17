@@ -3576,6 +3576,7 @@ function _pr_verified_preparation(op, prepared, point, seeds, contexts, evaluate
             true
         catch err
             err isa Union{InterruptException,_PRDeclined} && rethrow()
+            _ad_refused_choice(err) && rethrow()
             @warn "The derivative threw while verifying plate rules at the exemplar. Preparing the plates inline." exception = err
             false
         end
