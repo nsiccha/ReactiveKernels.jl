@@ -209,8 +209,12 @@ end
 # override. Lowering reads the preference when building the default program;
 # a direct cache hit need not scan the environment's preference files.
 # Explicit preparations continue to key on the effective preference.
-_unbound_plate_mode(graph_key) = _plate_reverse_enabled()
-_unbound_plate_mode(::Nothing) = get(task_local_storage(), _PLATE_REVERSE_SCOPE, nothing)
+_unbound_plate_mode(graph_key) = _plate_reverse_lowering()
+# An override is keyed by what lowering reads of it: `:vector` lowers as `false`.
+function _unbound_plate_mode(::Nothing)
+    setting = get(task_local_storage(), _PLATE_REVERSE_SCOPE, nothing)
+    setting === nothing ? nothing : setting === true
+end
 # The type of every key `_unbound_key` builds, written once. The key asserts
 # it and the `isequal` directives below are built from it, so a field added
 # to the key without its type here fails every preparation instead of leaving
@@ -473,7 +477,7 @@ function _prepare_bound!(cache::PreparationCache, g::Graph, @nospecialize(have),
     key = (:bound, graph_key, g.version, _have_sig(g, have), _sig(g, want),
            bound_sig, Tuple(_pass_key(p) for p in passes), on_error,
            _type_stability(), _type_stability_level(), _plan_mode(), _simplify(), _branch_arms(),
-           _bound_statistics(), _plate_reverse_enabled(), _bound_exemplar_key(exemplars),
+           _bound_statistics(), _plate_reverse_lowering(), _bound_exemplar_key(exemplars),
            exemplars !== nothing && _plate_batching_enabled(),
            exemplars !== nothing && _readonly_slices_enabled())::_BoundKey
     # Isolate both exemplar inference and bound row partitions per preparation.

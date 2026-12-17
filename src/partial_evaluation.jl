@@ -57,7 +57,7 @@ end
 _binding_preparation(::Nothing, data, on_error) = data
 function _binding_preparation(cache::BindingCache, data, on_error)
     settings = (on_error === :ignore, _simplify(), _bound_statistics(), _branch_arms(),
-                _plan_mode(), _plate_reverse_enabled(), _plate_batching_enabled(),
+                _plan_mode(), _plate_reverse_lowering(), _plate_batching_enabled(),
                 _readonly_slices_enabled())
     _BindingPreparation(data, _BindingContext(cache, settings))
 end
@@ -3662,7 +3662,7 @@ function _prepare_nonallocating_shared(@nospecialize(vectorizations), p::Plan, c
         all(pass -> Base.issingletontype(typeof(pass)), passes) ||
         return _prepare_nonallocating(p, cache_apply; have_types, exact_signature, passes)
     key = (:nonallocating, have_types, exact_signature, Tuple(_pass_key(q) for q in passes),
-           cache_apply, _simplify(), _bound_statistics(), _branch_arms(), _plan_mode(), _plate_reverse_enabled(),
+           cache_apply, _simplify(), _bound_statistics(), _branch_arms(), _plan_mode(), _plate_reverse_lowering(),
            _type_stability(), _type_stability_level(), _readonly_slices_enabled())
     constants = _bound_constants(p)
     template = @lock vectorizations.lock get(vectorizations.products, key, _UnbuiltTemplate())

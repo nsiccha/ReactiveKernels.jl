@@ -8654,7 +8654,7 @@ function _lower_with_ops_collecting(p::Plan;
             cell_window = cells !== nothing && r.id in cells.recipes
             total_recipe = cell_window ? nothing : _authored_plate_total_recipe(p, r)
             total_fold = total_recipe === nothing ? sum : _plate_total_consumer_fold(total_recipe)
-            nested_reverse = cell_have_types !== nothing && _plate_reverse_enabled()
+            nested_reverse = cell_have_types !== nothing && _plate_reverse_lowering()
             nested_ranks = nested_reverse && total_recipe !== nothing && total_fold === sum
             if (type_hints === nothing || cell_have_types !== nothing) &&
                     (exemplar_types !== nothing || branch || nested_ranks)

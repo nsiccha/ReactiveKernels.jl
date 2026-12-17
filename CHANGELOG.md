@@ -24,6 +24,31 @@ are recorded in the git history only.
 
 ## 0.2.69
 
+- The `plate_reverse` preference takes a third value, `"vector"`, and
+  `with_plate_reverse(f, :vector)` sets it for the preparations `f` makes.
+  `with_plate_reverse(f, setting; default = true)` sets it only where neither
+  an enclosing `with_plate_reverse` scope nor the preference has chosen one,
+  so a package can prefer a setting for its own preparations and leave its
+  callers' choice in place.
+  Under it a summed plate takes its generated reverse only where that
+  reverse's sweep over the cells is vector code: the cells write no cotangent
+  of their own (their active values are shared scalars), follow no index-run,
+  grouped or bounded-quotient schedule, and call only what leaves the loop
+  vector code, an owned rule's cut only through its vector form. Every other
+  plate is differentiated by the backend, a preparation in which no plate
+  takes a rule is the one prepared with the generated reverse disabled, and
+  kernel preparation is that of `"off"`. `plate_reverse_report` run under the
+  setting names why a plate's sweep is not vector code. The default stays
+  `"off"`.
+- The generated reverse reads a cell's plain-array operands directly when
+  they span the plate (it read only broadcast-extruded operands so), and
+  where the cells write no cotangent of their own that loop is a SIMD loop in
+  which the vector softplus rules compute their cut inline. On a
+  non-allocating kernel over 2,000 bound rows with two shared coefficients
+  (registered Enzyme 0.13.223, one process, fastest of 2,000 calls), the
+  value with gradient under `"vector"` against `"off"`: Bernoulli-logit
+  5.8 µs against 31.1 µs, Binomial-logit 6.7 against 21.0, Poisson-log 1.7
+  against 10.5.
 - `rk_log1pexp_nonpositive(x)` (exported) is `log(1 + exp(x))` for an argument
   its caller knows is not positive, such as the `-abs(t)` a stable law
   computes as `ifelse(t > 0, -t, t)`. It has a generated derivative rule like

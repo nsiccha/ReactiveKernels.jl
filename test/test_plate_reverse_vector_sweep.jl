@@ -196,6 +196,90 @@ end
     end
 end
 
+# A cell that calls `log` of an active value: the loop stays scalar.
+@kernel log_link(y::Vector{Float64}, x::Vector{Float64}, a::Float64, b::Float64) = begin
+    cells = plate(y, x) do yi, xi
+        t = a + b * xi
+        yi * log(1.0 + t * t) - t
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+function log_case(m, s)
+    x = [s * sin(3i) for i in 1:m]; y = [Float64(i % 4) for i in 1:m]
+    reference(a, b) = (t = a .+ b .* x;
+        (sum(y .* log.(1 .+ t .^ 2) .- t; init = 0.0),
+         [sum(y .* 2t ./ (1 .+ t .^ 2) .- 1; init = 0.0),
+          sum((y .* 2t ./ (1 .+ t .^ 2) .- 1) .* x; init = 0.0)]))
+    log_link, (; y, x), reference
+end
+
+@testset "the vector setting takes the generated reverse only for a sweep that is vector code" begin
+    @test with_plate_reverse(() -> (RK._plate_reverse_setting(), RK._plate_reverse_enabled(),
+                                    RK._plate_reverse_lowering()), :vector) === (:vector, true, false)
+    @test with_plate_reverse(() -> RK._plate_reverse_lowering(), true)
+    @test_throws ArgumentError with_plate_reverse(() -> nothing, :fast)
+    # `default = true` keeps an enclosing scope's choice and the preference's.
+    setting() = RK._plate_reverse_setting()
+    for outer in (false, true, :vector)
+        @test with_plate_reverse(() -> with_plate_reverse(setting, :vector; default = true), outer) === outer
+        @test with_plate_reverse(() -> with_plate_reverse(setting, true; default = true), outer) === outer
+    end
+    @test with_plate_reverse(setting, :vector; default = true) ===
+        (RK._plate_reverse_preference() === :unset ? :vector : setting())
+    wide = RK._vector_doubles() >= RK._VECTOR_SOFTPLUS_DOUBLES
+    for (case, scales, vector) in ((bernoulli_case, (1.0, 3000.0), wide),
+                                   (binomial_case, (1.0, 3000.0), wide),
+                                   (poisson_case, (0.5,), true),
+                                   (log_case, (1.0,), false))
+        kernel, data, _ = case(7, 1.0)
+        k, _ = prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), :vector)
+        # The kernel is prepared as with the generated reverse disabled.
+        off, _ = prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), false)
+        @test string(k.ast) == string(off.ast)
+        on = only(plate_reverse_report(k, (1, 2)))
+        report = only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))
+        @test last(on) == "rule"
+        @test (last(report) == "rule") == vector
+        vector || @test startswith(last(report), "its sweep is not vector code: ")
+        for m in (0, 1, 9, 513), s in scales
+            _, data, reference = case(m, s)
+            before = deepcopy(data)
+            operators = map((false, :vector)) do setting
+                last(prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), setting))
+            end
+            @test isempty(tape_slots(operators[1]))
+            slots = tape_slots(operators[2])
+            @test length(slots) == (vector && m > 0)
+            # A preparation in which no plate takes a rule is the disabled one.
+            vector || @test typeof(operators[2]) == typeof(operators[1])
+            for (a, b) in ((0.3, -0.2), (-1.1, 0.7))
+                expected, expected_gradient = reference(a, b)
+                scale = 1 + sum(abs, expected_gradient) + m * s
+                values = map(operators) do op
+                    gradient = (Ref(99.0), Ref(99.0))
+                    value, _ = ad_value_and_gradient!(op, gradient, a, b)
+                    ga, gb = gradient[1][], gradient[2][]
+                    @test value ≈ expected rtol = 1e-12 atol = 1e-12 * scale
+                    @test ga ≈ expected_gradient[1] rtol = 1e-12 atol = 1e-12 * scale
+                    @test gb ≈ expected_gradient[2] rtol = 1e-12 atol = 1e-12 * scale * (1 + s)
+                    (value, ga, gb)
+                end
+                @test all(slot -> !slot.declined && !isempty(slot.tape), slots)
+                @test values[2][2] ≈ values[1][2] rtol = 1e-12 atol = 1e-12 * scale
+                @test values[2][3] ≈ values[1][3] rtol = 1e-12 atol = 1e-12 * scale * (1 + s)
+            end
+            @test data == before
+        end
+    end
+    # A cell that writes its own cotangent keeps its plate inline.
+    kernel, (; y, x), _ = bernoulli_case(9, 1.0)
+    k, op = prepare_bound(kernel, (; y), (x, 0.3, -0.2), (:x, :a), :vector)
+    @test startswith(last(only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))),
+                     "its sweep is not vector code: ")
+    @test isempty(tape_slots(op))
+end
+
 @testset "spans of plain arrays" begin
     @test RK._pr_spans(zeros(3), Base.OneTo(3))
     @test !RK._pr_spans(zeros(4), Base.OneTo(3))
