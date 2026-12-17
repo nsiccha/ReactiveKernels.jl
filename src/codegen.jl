@@ -6428,6 +6428,7 @@ Base.@nospecializeinfer function _plate_late_split(
         T isa Type && isconcretetype(T) ? Any[T] :
             Any[get(admitted, canon_id(inner.graph, v.id), Any[T])...]
     end
+    # One split per combination: two types for each of up to four arguments.
     prod(length, choices; init = 1) <= 16 || return split(all_types)
     splits = [split(Tuple(types)) for types in Iterators.product(choices...)]
     answer(s) = s === nothing ? nothing : (s.late_shared, s.late_prologue)
