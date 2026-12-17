@@ -731,8 +731,32 @@ naad_squash(x) = 1 / (1 + exp(-x))
         u = cumsum(q; dims = 1)
         score = sum(abs2, u * w) + q[1, 1]
     end
+    # Entries that sum a generator: the diagonal sums of a survival table, as
+    # a model's mean writes them (todo `03rvawl`), seeded and filtered too.
+    diagonal = @kernel naad_comprehension_diagonal(x::Vector{Float64}, w::Vector{Float64},
+            n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        P = cumprod([1 - h[min(c + j - 1, n)] for c in 1:n, j in 1:d]; dims = 2)
+        m = [sum(P[t - l + 1, l] * w[l] for l in 1:min(t, d)) for t in 1:n]
+        score = sum(abs2, m)
+    end
+    diagonal_collected = @kernel naad_comprehension_diagonal_collected(x::Vector{Float64},
+            w::Vector{Float64}, n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        P = cumprod(Base.collect(1 - h[Base.min(c + j - 1, n)] for c in 1:n, j in 1:d); dims = 2)
+        m = Base.collect(Base.sum(P[t - l + 1, l] * w[l] for l in 1:Base.min(t, d))
+                         for t in 1:n)
+        score = sum(abs2, m)
+    end
+    diagonal_seeded = @kernel naad_comprehension_diagonal_seeded(x::Vector{Float64},
+            w::Vector{Float64}, n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        m = [sum(h[t - l + 1] * w[l] for l in 1:d if l <= t; init = 0.0) for t in 1:n]
+        score = sum(abs2, m)
+    end
     for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1),
-                          (collected, 1), (collected_typed, 1))
+                          (collected, 1), (collected_typed, 1), (diagonal, 2),
+                          (diagonal_collected, 2), (diagonal_seeded, 1))
         n, d = 9, 4
         x, w = sin.(1:n), [0.3, 0.5, 0.2, 0.7]
         plain = prepare(spec; have = (:x, :w, :n, :d), want = :score)
