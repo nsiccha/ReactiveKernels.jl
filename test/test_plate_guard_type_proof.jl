@@ -467,6 +467,42 @@ end
     return total
 end
 
+# A regression that writes out `p` predictors, with and without declared columns.
+function wide_regression(p, declared)
+    typed(name, T) = declared ? :($name::$T) : name
+    xs, bs = [Symbol(:x, j) for j in 1:p], [Symbol(:b, j) for j in 0:p]
+    location = Expr(:call, :+, :b0, (:($b * $x) for (b, x) in zip(bs[2:end], xs))...)
+    name = Symbol(:wide_regression_, p, declared ? :_typed : :_untyped)
+    @eval @kernel $name(b::Vector{Float64}, $(typed(:y, Vector{Float64})), scale::Float64,
+                        $((typed(x, Vector{Float64}) for x in xs)...)) = begin
+        $((:($(bs[j])::Float64 = b[$j]) for j in 1:(p + 1))...)
+        cells = plate(y, $(xs...), $(bs...), scale) do y, $(xs...), $(bs...), scale
+            wide_law($location, scale).logpdf(y)
+        end
+        total = sum(cells)
+        return total
+    end
+end
+
+# 31 predictors read 63 values of two possible types, and 32 read 65: more
+# combinations than an `Int` counts (`2^63` is negative, `2^65` is zero).
+@testset "counting combinations of types does not overflow" begin
+    for n in (4, 5, 62, 63, 64, 65, 200)
+        @test RK._combinations_within(fill([Float64, Int], n), 16) == (n <= 4)
+    end
+    @test RK._combinations_within((), 1)
+    n = 5
+    for (p, declared) in ((31, true), (32, true), (31, false))
+        kernel = wide_regression(p, declared)
+        columns = [cos(i * j) for i in 1:n, j in 1:p]
+        y, b, scale = [sin(3i) for i in 1:n], [0.1 * sin(j) for j in 1:(p + 1)], 1.4
+        bound = (; y, (Symbol(:x, j) => columns[:, j] for j in 1:p)...)
+        k = Base.invokelatest(prepare, kernel; bound)
+        z = (y .- hcat(ones(n), columns) * b) ./ scale
+        @test Base.invokelatest(k, b, scale) ≈ -n * log(scale) - sum(abs2, z) / 2 rtol = 1e-12
+    end
+end
+
 @testset "a location over many values is proven from its source" begin
     inner = cell(wide_rows)
     @test RK._plate_guards_ordered(inner)

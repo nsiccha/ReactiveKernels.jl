@@ -4862,14 +4862,25 @@ catch
     Any
 end
 
+# Whether taking one member of each of `options` gives at most `limit`
+# combinations. It stops at the first excess: the product of 63 pairs is past
+# `typemax(Int)`, and that of 64 wraps to zero.
+function _combinations_within(options, limit::Int)
+    count = 1
+    for members in options
+        count *= length(members)
+        count <= limit || return false
+    end
+    true
+end
+
 # The types `f` can return over operands of the types in `operands`, or
 # `nothing` unless Julia proves every combination of them `nothrow` with a
 # concrete result. The combinations double with every operand of two types, so
 # more than `_PLATE_MOVABLE_COMBINATIONS` of them are not asked about.
 const _PLATE_MOVABLE_COMBINATIONS = 16
-_plate_movable_combinations(operands) = prod(length, operands; init = 1)
 function _plate_movable_call_types(@nospecialize(f), operands::Vector{Vector{DataType}})
-    _plate_movable_combinations(operands) <= _PLATE_MOVABLE_COMBINATIONS || return nothing
+    _combinations_within(operands, _PLATE_MOVABLE_COMBINATIONS) || return nothing
     found = DataType[]
     for Ts in Iterators.product(operands...)
         _plate_nothrow(f, Ts) || return nothing
@@ -4885,7 +4896,7 @@ end
 # (`b0 + b1 * x1 + b2 * x2` reads five values), is proven from its source, one
 # call at a time: that grows with the expression, not with the combinations.
 function _plate_movable_recipe_types(r::Recipe, inputs::Vector{Vector{DataType}})
-    _plate_movable_combinations(inputs) <= _PLATE_MOVABLE_COMBINATIONS &&
+    _combinations_within(inputs, _PLATE_MOVABLE_COMBINATIONS) &&
         return _plate_movable_call_types(r.op, inputs)
     source = _ls_recipe_source(r)
     source === nothing && return nothing
@@ -6481,7 +6492,7 @@ Base.@nospecializeinfer function _plate_late_split(
             Any[get(admitted, canon_id(inner.graph, v.id), Any[T])...]
     end
     # One split per combination: two types for each of up to four arguments.
-    prod(length, choices; init = 1) <= 16 || return split(all_types)
+    _combinations_within(choices, 16) || return split(all_types)
     splits = [split(Tuple(types)) for types in Iterators.product(choices...)]
     answer(s) = s === nothing ? nothing : (s.late_shared, s.late_prologue)
     allequal(Iterators.map(answer, splits)) ? first(splits) : split(all_types)
