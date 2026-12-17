@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.65
+
+- Preparing a kernel with bound data (`prepare(...; bound = ...)`) whose
+  branch arm splits into data-only and live parts, or whose plate total is
+  lifted into a statement of its own (`total = sum(cells)`), no longer
+  compiles comparisons of an untyped value with a `Symbol`. On Julia 1.10, a
+  package that defines `==` or `isequal` between its own type and `Symbol`
+  (as NLopt does for its status codes), loaded after such a model was
+  prepared, discarded that compiled preparation code, and the next build
+  compiled it again (snag `rk-partial-split-5644c482`).
+  `test/test_symbol_invalidation.jl` now prepares such a kernel before it
+  probes.
+
 ## 0.2.64
 
 - In a `float_type = Float32` JAX module, a `rk_ode_rk45_tol` solve on
