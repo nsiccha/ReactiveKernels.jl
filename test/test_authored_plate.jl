@@ -74,6 +74,19 @@ isdefined(@__MODULE__, :AuthoredPlateChains) ||
     @test_throws DimensionMismatch unused(ones(2), y)
 end
 
+# Generated kernels call this helper at run time. Collected in a `Vector{Any}`,
+# its tuple did not infer: each call dispatched and allocated, and native Enzyme
+# refused the gradient of a plate that runs as a call of its own
+# (test_nonallocating_inactive_plate_ad.jl).
+@testset "a plate call's argument tuple infers for any operand count" begin
+    arguments(args) = ReactiveKernels._authored_plate_arguments(Val((2,)), args...)
+    for args in (([1.0], [2.0]), ntuple(i -> isodd(i) ? [1.0] : [i], 34))
+        wrapped = @inferred arguments(args)
+        @test length(wrapped) == length(args)
+        @test wrapped[1] === args[1] && wrapped[2][] === args[2]
+    end
+end
+
 @testset "authored plate chain: bound data with only Ref-atomic array HAVE" begin
     C = AuthoredPlateChains
     q = [0.7, -0.3]
