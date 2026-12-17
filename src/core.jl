@@ -492,6 +492,15 @@ macro _custom_generated(generator, definition)
     esc(definition)
 end
 
+# Define a method without a source location. Under path-specific coverage, as
+# above, Julia infers a method with a line in a tracked file as not effect
+# free, and every caller inherits that. Use it only for a method that does
+# nothing but call another function, so that coverage of this package does not
+# change which kernels are proven pure.
+macro _without_location(definition)
+    esc(Base.remove_linenums!(definition))
+end
+
 # Julia limits the argument types of a call when the same caller method has
 # already made a call to the same method further up the inference stack
 # (`edge_matches_sv`): the inner call is widened as possible unbounded
@@ -1150,7 +1159,12 @@ end
     C
 end
 
-@inline _native_mul(args...) = *(args...)
+# A kernel's `*` of numbers, such as the unit-coefficient adapter `1.0 * v`,
+# reaches Base through this method. With a line in this file, a row with such
+# a product was not proven pure while this package measured its own coverage,
+# and its least-squares plate lost its bound statistics
+# (`test_bound_statistics.jl`, snag `rk-0-2-69-loses-1117c95c`).
+@_without_location @inline _native_mul(args...) = *(args...)
 @inline function _native_mul(A::AbstractMatrix{TA},
                              B::AbstractVecOrMat{TB}) where {TA<:Real,TB<:Real}
     _native_mul_loops(A, B) || return A * B
