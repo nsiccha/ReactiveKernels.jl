@@ -159,13 +159,6 @@ end
 end
 @form REFUSED masked_readonly ReactiveKernels._readonly_gather(x, x .> 0.5)
 @form REFUSED masked_copy ReactiveKernels._gather_copy(x, x .> 0.5)
-@form REFUSED pushed begin
-    out = Float64[]
-    for v in x
-        push!(out, v)
-    end
-    out
-end
 @form REFUSED first_entries first(x, 2)
 @form REFUSED vector_of_matrix Vector(reshape(x, n, 2))
 @form REFUSED reduced_numbers reduce(vcat, x)
@@ -252,7 +245,6 @@ struct MatrixOut{T}; data::Ptr{T}; capacity::Int64; rows::Int64; cols::Int64; en
     for (name, spec) in REFUSED, runtime in (:portable, :exceptions)
         @test_throws CppEmissionError cpp_source(spec; want = :result, name, runtime)
     end
-    @test_throws "write a comprehension, or allocate the final length" cpp_source(pushed; want = :result, name = :pushed)
 
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for numerical checks"

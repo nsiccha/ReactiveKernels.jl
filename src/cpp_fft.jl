@@ -333,7 +333,7 @@ function _cpp_fft(ctx, kind::Symbol, args)
         "rk_cpp::fft_c2c($data, $n, $output, $(kind === :fft), $scale);"
     _cpp_line!(child, call)
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
+    _cpp_built(ctx, child.lines, Vector{T})
 end
 
 # The half spectrum `X` of a real signal of length `d`, its zero frequency and,
@@ -370,6 +370,6 @@ function _cpp_fourier_weight(ctx, args)
     _cpp_line!(child, "for (int64_t rk_k = 0; rk_k < $n; ++rk_k) $data[rk_k] = rk_cpp::data_of($input)[rk_k] * " *
                       "(rk_k == 0 || 2 * rk_k == rk_d ? rk_edge : rk_interior);")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+    _cpp_built(ctx, child.lines, Vector{E})
 end
 _cpp_external_call(ctx, ::typeof(_fourier_weight), args) = _cpp_fourier_weight(ctx, args)

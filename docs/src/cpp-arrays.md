@@ -109,6 +109,43 @@ read-only: writing through one raises `CppEmissionError`. A position outside
 reads nothing. Matrix views, a view at a mask, a Boolean matrix as an index
 and writes at a vector of positions or a mask raise `CppEmissionError`.
 
+## Vectors that grow
+
+`push!(out, x)` appends to a vector of numbers that the same function body
+made (0.2.83 and later), so a filter can be written as the usual loop:
+
+```julia
+@traceable function positive(v)
+    out = Float64[]
+    for x in v
+        x > 0 && push!(out, x)
+    end
+    out
+end
+```
+
+`out` may start as any new vector, such as `Float64[]`, `zeros(n)`, `copy(v)`,
+a comprehension or a broadcast. The loop may read it, write its entries and
+assign it another new vector. Each entry is converted to the element type (an
+`InexactError`, status 7, where Julia throws one). In the portable runtime a
+full vector moves to storage twice as large, so `n` appends take time
+proportional to `n`; the old storage is freed with the call's, or by a loop
+that frees its temporaries. Static Enzyme differentiates through the moves.
+
+A C++ array value holds its own length, so a second name would miss later
+appends. Until the last statement with a `push!` onto it has run, the vector
+may therefore have one name only. These raise `CppEmissionError`:
+
+- `other = out`, `view(out, 1:2)` under a name, a tuple or a function that
+  holds `out`, while a later `push!` can still lengthen it; assign a copy, or
+  take the second name after the loop;
+- `push!` onto an input, a function's argument or a captured vector;
+- `for x in out` around a `push!` onto `out`: Julia's loop would visit the new
+  entries. A loop over `eachindex(out)` runs over the positions there were at
+  its start, as in Julia;
+- `push!` inside another expression (`length(push!(out, x))`), and `push!`
+  onto a vector of vectors.
+
 ## Plates over arrays and tuples
 
 With a matrix operand (0.2.31+), `plate` produces a matrix in column-major

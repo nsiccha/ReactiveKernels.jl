@@ -104,7 +104,7 @@ function _cpp_slice(ctx, array, indices)
     foreach(_ -> _cpp_line!(child, "}"), kept)
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+    _cpp_built(ctx, child.lines, R)
 end
 
 # The axes of `a[I...]` with a colon or unit range among its indices, shared by
@@ -409,7 +409,7 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
+    owned ? _cpp_built(ctx, child.lines, R) : _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
 end
 
 # A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
@@ -477,7 +477,7 @@ function _cpp_call(ctx, ::_GatheredRowSum{First,Flatten}, args) where {First,Fla
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     S = matrix ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, S), S, true)
+    _cpp_built(ctx, child.lines, S)
 end
 
 # Stack a vector of equally sized vectors. The inserted dimension is runtime
@@ -513,7 +513,7 @@ function _cpp_stack(ctx, args, kw)
     _cpp_line!(child, "}")
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Matrix{E}), Matrix{E}, true)
+    _cpp_built(ctx, child.lines, Matrix{E})
 end
 
 # A vector vcat and a column-major hcat both append each operand as one
@@ -585,7 +585,7 @@ function _cpp_cat(ctx, op, args)
     stacked && _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     T = horizontal || stacked ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, T), T, true)
+    _cpp_built(ctx, child.lines, T)
 end
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The
@@ -605,7 +605,7 @@ function _cpp_range_vector(ctx, value)
     _cpp_store!(child, out, k, "static_cast<$type>(rk_cpp::at($r, $k))")
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{E}), Vector{E}, true)
+    _cpp_built(ctx, child.lines, Vector{E})
 end
 
 # `all(v)` and `any(v)` of a Boolean vector, as Julia's: `true` and `false`
