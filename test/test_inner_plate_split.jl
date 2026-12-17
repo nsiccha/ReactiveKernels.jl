@@ -368,7 +368,11 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         @test only(arm_parts(excluded.plan)).op.value == -Inf
         for x in (0.3, -6.0)
             @test excluded(x) === plain(x, -1.0) === -Inf
-            @test scalar_gradient(excluded, x) === scalar_gradient(plain, x, -1.0)
+            # A zero whose sign follows how the backend lowers the arm not
+            # taken: on Julia 1.10.12 under either Enzyme line, Enzyme's
+            # reverse of the plain Julia expression and of the bound program
+            # gives -0.0, and of the unbound program 0.0 (todo 014kjrq).
+            @test scalar_gradient(excluded, x) == scalar_gradient(plain, x, -1.0) == 0
         end
     end
 
