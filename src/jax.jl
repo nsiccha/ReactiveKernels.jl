@@ -8689,20 +8689,37 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(reduce), args::Vector{_
     # (`_JaxCallable`) inside a helper's lowered body.
     op = length(args) == 2 ? _jax_argument_type(args[1]) : nothing
     op === typeof(hcat) && return _jax_reduce_hcat(ctx, args[2])
-    op === typeof(vcat) || return _jax_function_call(ctx, reduce, args)
-    x = args[2]
-    T = x.T
-    T isa Type && T <: AbstractVector && eltype(T) isa Type && eltype(T) <: AbstractVector ||
-        return _jax_function_call(ctx, reduce, args)
-    E = eltype(eltype(T))
+    op === typeof(vcat) && _jax_vector_cells(args[2].T) || return _jax_function_call(ctx, reduce, args)
+    _jax_reduce_vcat(ctx, args[2])
+end
+_jax_vector_cells(@nospecialize(T)) =
+    T isa Type && T <: AbstractVector && eltype(T) isa Type && eltype(T) <: AbstractVector
+# `reduce(vcat, cells; init)`: the vector `init` followed by the cells'
+# entries, so no cells give `init` itself.
+function _jax_call_keywords(ctx::_JaxContext, ::typeof(reduce), args::Vector{_PyVal}, kw)
+    isempty(kw) && return _jax_call_positional(ctx, reduce, args)
+    names = first.(kw)
+    length(args) == 2 && names == [:init] && _jax_argument_type(args[1]) === typeof(vcat) &&
+        _jax_vector_cells(args[2].T) && _jax_rank(last(only(kw)).T) == 1 ||
+        _jax_error("keyword arguments ", join(names, ", "), " to `reduce` have no JAX translation, ",
+                   "except a vector `init` of `reduce(vcat, cells)` over vectors", _jax_where(ctx))
+    init = last(only(kw))
+    ctx.host === nothing || return _PyVal("np.concatenate([np.atleast_1d(r) for r in [" * init.code *
+        ", *" * args[2].code * "]])", _jax_return_type(vcat, [init.T, eltype(args[2].T)]), true)
+    _jax_call(ctx, vcat, _PyVal[init, _jax_reduce_vcat(ctx, args[2]; nonempty = false)])
+end
+function _jax_reduce_vcat(ctx::_JaxContext, x::_PyVal; nonempty::Bool = true)
+    E = eltype(eltype(x.T))
     ctx.host === nothing || return _PyVal("np.concatenate([np.atleast_1d(r) for r in " *
         x.code * "])", Vector{E}, true)
     padded = _jax_bind!(ctx, :cells, x)
-    # An uninitialized reduction needs a row even when its rows have no entries.
     grouped = _jax_group_rows(x)
-    count = grouped ? x.field_extents[1] : _py_atom(padded.code) * ".shape[0]"
-    _jax_call(ctx, _runtime_check, [_PyVal(count * " > 0", Bool, !grouped),
-        _PyVal(repr("reduce(vcat, cells): reducing over an empty collection is not allowed"), ArgumentError)])
+    if nonempty
+        # An uninitialized reduction needs a row even when its rows have no entries.
+        count = grouped ? x.field_extents[1] : _py_atom(padded.code) * ".shape[0]"
+        _jax_call(ctx, _runtime_check, [_PyVal(count * " > 0", Bool, !grouped),
+            _PyVal(repr("reduce(vcat, cells): reducing over an empty collection is not allowed"), ArgumentError)])
+    end
     row_lengths = _jax_row_lengths(x)
     flat = isempty(row_lengths) ? _JAX_FULL_ROWS : _jax_flat_positions(ctx, row_lengths)
     grouped && (flat = nothing)
@@ -9136,6 +9153,11 @@ _jax_plus_one(b::_PyVal) = match(r"^-?[0-9]+$", b.code) === nothing ?
 # For one-based vectors, equality of the logical lengths is equality of the
 # index domains. A ragged row's capacity is only the static bound for JAX.
 function _jax_eachindex_length(ctx::_JaxContext, args)
+    # `eachindex(IndexLinear(), A)` counts the entries of an array of any rank.
+    if length(args) == 2 && _jax_argument_type(first(args)) === IndexLinear && _jax_is_array(last(args).T)
+        x = last(args)
+        return ctx.host === nothing ? _jax_function_call(ctx, length, [x]) : _host_length(ctx, x)
+    end
     types = [a.T for a in args]
     !isempty(args) && all(T -> _jax_rank(T) == 1, types) ||
         _jax_error("`eachindex` of ", types, _jax_where(ctx))

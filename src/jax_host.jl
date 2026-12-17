@@ -1205,6 +1205,8 @@ function _host_call(ctx::_JaxContext, f, positional, kwargs)
     f === length && return _host_length(ctx, c)
     f === isempty && return _PyVal("(" * _host_length(ctx, c).code * " == 0)", Bool, true)
     key = _jax_expr(ctx, positional[f in (in, ∈) ? 1 : 2])
+    f === get && _jax_is_array(c.T) &&
+        return _jax_function_call(ctx, get, _PyVal[c, key, _jax_expr(ctx, positional[3])])
     if c.T isa Type && c.T <: AbstractSet
         (f === in || f === ∈) &&
             return _PyVal("(" * _host_set_key(ctx, key) * " in " * c.code * ")", Bool, true)
