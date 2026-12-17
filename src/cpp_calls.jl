@@ -13,24 +13,27 @@
 # arithmetic, which would otherwise pass array operands to C++ operators the
 # runtime does not define.
 
-# `transpose(x)` or `adjoint(x)` of a real vector: the vector itself, read as
-# a row. Julia's wrapper shares the vector's memory; this keeps the vector's
-# code and ownership. Only `*`, `vec` and a second transpose read one.
+# `transpose(x)` or `adjoint(x)` (`wrapper`) of a real vector: the vector
+# itself, read as a row. Julia's wrapper shares the vector's memory; this keeps
+# the vector's code and ownership, or its place among a called function's
+# parameters (`_cpp_lift`). `cpp_transposed.jl` reads, names and passes one.
 struct _CppRowVector
-    vector::_CppValue
+    vector::Union{_CppValue,_CppCapture}
+    wrapper::Function
 end
+_CppRowVector(vector) = _CppRowVector(vector, transpose)
 _cpp_value(ctx, ::_CppRowVector) = _cpp_error(ctx,
-    "a transposed vector is translated only as an operand of `*`, `vec`, `transpose`, `adjoint` ",
-    "or a dotted call")
+    "a transposed vector has no C++ storage of its own: it is translated where it is named, passed to a ",
+    "kernel or function, measured, indexed, reduced, or an operand of `*`, `vec`, `transpose`, `adjoint` or a ",
+    "dotted call; to return or store it, copy it with `permutedims(x)`")
 
 const _CPP_REAL_ELEMENTS = (Float64, Float32, Int64, Int32)
 
-_cpp_is_array(a) = a isa Union{_CppRowVector,_CppTransposedMatrix} || (a isa _CppValue && _stored_array(a.T))
+_cpp_is_array(a) = a isa _CppTransposed || (a isa _CppValue && _stored_array(a.T))
 _cpp_is_vector(a) = a isa _CppValue && a.T <: AbstractVector && _stored_array(a.T)
 _cpp_is_matrix(a) = a isa _CppValue && a.T <: AbstractMatrix && _stored_array(a.T)
 _cpp_is_number(a) = a isa _CppValue && a.T <: Number
-_cpp_operand_type(a) = a isa _CppRowVector ? Transpose{eltype(a.vector.T),a.vector.T} :
-    a isa _CppTransposedMatrix ? _cpp_transposed_type(a) :
+_cpp_operand_type(a) = a isa _CppTransposed ? _cpp_transposed_type(a) :
     a isa _CppValue ? a.T : Core.Typeof(a)
 
 function _cpp_real_array(ctx, name, value)
@@ -133,8 +136,11 @@ function _cpp_transpose(ctx, f, args)
     value = _cpp_value(ctx, a)
     value.T <: Real && return value
     # A broadcast reads the stored array at every entry, so it is named once.
-    _cpp_is_vector(value) && eltype(value.T) <: Real && return _CppRowVector(_cpp_matrix_operand!(ctx, value))
-    _cpp_is_matrix(value) && eltype(value.T) <: Real && return _CppTransposedMatrix(_cpp_matrix_operand!(ctx, value))
+    # The transposed value may be read again, so no read takes its storage.
+    _cpp_end_expiry!(ctx, value)
+    _cpp_is_vector(value) && eltype(value.T) <: Real && return _CppRowVector(_cpp_matrix_operand!(ctx, value), f)
+    _cpp_is_matrix(value) && eltype(value.T) <: Real &&
+        return _CppTransposedMatrix(_cpp_matrix_operand!(ctx, value), f)
     _cpp_error(ctx, "`", f, "` of a ", value.T,
                " is not translated yet; a real number's, vector's or matrix's is")
 end
@@ -261,7 +267,7 @@ function _cpp_array_arithmetic(ctx, f, args)
             (_cpp_is_vector(b) || _cpp_is_matrix(b) || b isa _CppTransposedMatrix) &&
             return _cpp_linalg_product(ctx, a, b)
         if a isa _CppRowVector
-            _cpp_is_matrix(b) && return _CppRowVector(_cpp_vector_matrix(ctx, a.vector, b))
+            _cpp_is_matrix(b) && return _cpp_transposed_of(a, _cpp_vector_matrix(ctx, a.vector, b))
             _cpp_is_vector(b) && return _cpp_dot(ctx, Any[a.vector, b])
         end
         if (_cpp_is_number(a) && _cpp_is_vector(b)) || (_cpp_is_vector(a) && _cpp_is_number(b))

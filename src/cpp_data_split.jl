@@ -162,7 +162,7 @@ end
 # them, `Any` where it gives none.
 function _cpp_native_types(r::Recipe, inputs)
     T = try
-        _partial_prefix_type(r.op, Any[v.value isa _CppValue ? v.value.T : Core.Typeof(v.value) for v in inputs])
+        _partial_prefix_type(r.op, Any[_cpp_operand_type(v.value) for v in inputs])
     catch err
         err isa InterruptException && rethrow()
         Any

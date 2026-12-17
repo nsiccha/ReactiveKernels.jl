@@ -47,12 +47,14 @@ end
 # matrix's code and ownership. Products and solves read it in place;
 # `Matrix(transpose(M))` copies it.
 struct _CppTransposedMatrix
-    matrix::_CppValue
+    matrix::Union{_CppValue,_CppCapture}
+    wrapper::Function
 end
+_CppTransposedMatrix(matrix) = _CppTransposedMatrix(matrix, transpose)
 _cpp_value(ctx, ::_CppTransposedMatrix) = _cpp_error(ctx,
-    "a transposed matrix is translated as an operand of `*`, `\\` or a dotted call, of ",
-    "`transpose` or `adjoint`, or copied with `Matrix(transpose(M))`")
-_cpp_transposed_type(a::_CppTransposedMatrix) = Core.Compiler.return_type(transpose, Tuple{a.matrix.T})
+    "a transposed matrix has no C++ storage of its own: it is translated where it is named, passed to a ",
+    "kernel or function, measured, indexed, reduced, or an operand of `*`, `\\`, `transpose`, `adjoint` or a ",
+    "dotted call; to return or store it, copy it with `Matrix(transpose(M))`")
 
 # A transposed vector or matrix as a broadcast operand (`A .* v'`,
 # `A .+ transpose(B)`): Julia's `1 × n` row and `n × m` matrix, read in place
@@ -253,6 +255,12 @@ end
 # or the thin columns of a QR factorization's `F.Q`.
 function _cpp_matrix_conversion(ctx, f, args)
     a = only(args)
+    if a isa _CppRowVector
+        T = _cpp_linalg_type(ctx, f, _cpp_transposed_type(a))
+        T === Matrix{eltype(a.vector.T)} || _cpp_error(ctx, "`", f, "` of ", _cpp_transposed_type(a), " gives ", T,
+            "; the translation keeps the element type")
+        return _cpp_transposed_copy(ctx, a)
+    end
     if a isa _CppTransposedMatrix
         m = a.matrix
         _cpp_real_array(ctx, "Matrix(transpose(M))", m)

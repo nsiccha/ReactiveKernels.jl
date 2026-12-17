@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.80
+
+- `cpp_source` and `cpp_entry` translate a transposed vector or matrix that is
+  a value of its own: named (`row = transpose(w); sum(x .* row)`), passed to a
+  kernel, an `@traceable` helper or a function (`inner(x, transpose(w))`), or
+  returned by one that is called. Only an operand of a product, a solve or a
+  dotted call was translated before; naming the same expression raised ``a
+  transposed vector is translated only as an operand of …`` (snag
+  `cpp-named-transp-9d91c72e`). `size`, `axes`, `length`, `X[i, j]`, slices,
+  `copy`, `collect` and the reductions read it, so a kernel that evaluates a
+  basis at the rows of a matrix takes one point as `transpose(point)`, and
+  `cpp_data_split` prepares that basis in its data kernel. The value shares its
+  parent's storage, as in Julia: nothing is copied. An output, a tuple's
+  element or the value of a conditional still needs a copy
+  (`permutedims(x)`, `Matrix(transpose(M))`), which the error now says. See
+  [C++ linear algebra](docs/src/cpp-linear-algebra.md).
+
 ## 0.2.79
 
 - In array-valued plate cells, `prepare_nonallocating` now reads eligible
