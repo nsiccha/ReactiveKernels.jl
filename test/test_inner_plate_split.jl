@@ -362,13 +362,15 @@ isdefined(@__MODULE__, :InnerPlateSplit) ||
         @test only(arm_parts(finite.plan)).op.value == log(2.0)
         @test scalar_gradient(finite, -1.0) === 0.0
         @test scalar_gradient(finite, 0.5) === log(2.0)
-        # So does a guarded term whose datum the guard excludes.
+        # So does a guarded term whose datum the guard excludes. The sign of its
+        # zero gradient means nothing: Enzyme computes `0.0 * y` in arithmetic
+        # marked `nsz`, with or without RK, so `-0.0` here is correct.
         plain = prepare(C.top_live_guard)
         excluded = prepare(C.top_live_guard; bound = (; y = -1.0))
         @test only(arm_parts(excluded.plan)).op.value == -Inf
         for x in (0.3, -6.0)
             @test excluded(x) === plain(x, -1.0) === -Inf
-            @test scalar_gradient(excluded, x) === scalar_gradient(plain, x, -1.0)
+            @test scalar_gradient(excluded, x) == scalar_gradient(plain, x, -1.0) == 0
         end
     end
 
