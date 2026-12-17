@@ -447,6 +447,13 @@ function _rk_at2(m, i, j) {
     throw new JuliaError("BoundsError", "attempt to access " + m.length + "×" + cols + " array at index [" + i + ", " + j + "]");
   return m[i - 1][j - 1];
 }""", [:JuliaError, :_rk_ncols]),
+    :_rk_at_linear => ("""
+function _rk_at_linear(m, k) {
+  const cols = _rk_ncols(m);
+  if (!(Number.isInteger(k) && k >= 1 && k <= m.length * cols))
+    throw new JuliaError("BoundsError", "attempt to access " + m.length + "×" + cols + " array at index [" + k + "]");
+  return m[(k - 1) % m.length][Math.floor((k - 1) / m.length)];
+}""", [:JuliaError, :_rk_ncols]),
     :_rk_col => ("""
 function _rk_col(m, j) {
   const cols = _rk_ncols(m);
@@ -1029,6 +1036,9 @@ function _js_expr!(ir::_JsIR, i, ex, T)
         folded = _js_lazy_broadcast(fv, args) ? nothing : _js_fold(fv, args)
         folded === nothing || return folded
         RT = Core.Compiler.widenconst(T)
+        # A closure an inlined helper was passed (`get(() -> log(d), A, i)`),
+        # with the values it captures.
+        fv isa _JsStruct && fv.T isa Type && fv.T <: Function && return _js_call!(ir, fv, args, RT)
         fv isa _JsVal && fv.static ||
             _js_error(mod, "a call through the runtime value `", fv isa _JsVal ? fv.code : fv,
                       "` has no JavaScript translation")
@@ -2164,6 +2174,10 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         PT = promote_type(map(_js_type, args)...)
         return _JsTuple(Any[_js_isirrational(a) ? _js_static(convert(PT, a.value)) : _js_convert(ir, PT, a)
                             for a in args], T)
+    elseif f === Base.add_sum && length(args) == 2 && all(a -> _js_isnumber(a) || _js_isbool(a), args)
+        # The step of `sum(… for i in 1:n; init)` in a kernel's body, whose
+        # native source is the loop of that fold (`_kernel_native_fold_loop`).
+        return _js_call!(ir, +, args, T)
     elseif f === Base.afoldl && length(args) >= 2 && args[1] isa _JsVal && args[1].static
         # `2 * π * r` is `*(2, π, r)`, whose method folds the operator from the left.
         op, y = args[1].value, args[2]
@@ -3311,7 +3325,8 @@ Translated:
 ordinary kernel recipes, broadcasts (fused, with Julia's length rules),
 `plate` and `scan` as loops, arithmetic and comparisons, `Base.Math`
 functions with Julia's domain errors, checked 1-based indexing (of a matrix:
-`m[i, j]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), vector literals and
+`m[i, j]`, `m[k]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), `get(A, i, default)`
+and `checkbounds(Bool, A, i...)` with integer indices, vector literals and
 matrix literals of numbers (`[a b; c d]`), `sum`/`prod`/`maximum`/`minimum`,
 `Vector{T}(x)` with `T` and source elements in `Float64`/`Int64`/`Bool`
 (vectors, their supported views, and `Int64` ranges): a runtime loop

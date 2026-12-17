@@ -396,6 +396,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_axes.jl",
     "test_cpp_base_operations.jl",
     "test_only_source.jl",
+    "test_get_source.jl",
     "test_cpp_declarations.jl",
     "test_cpp_branch_locals.jl",
     "test_cpp_stable_names.jl",

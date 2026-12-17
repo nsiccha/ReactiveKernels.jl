@@ -24,6 +24,34 @@ cpp_code = cpp_source(scalar_coordinate; runtime=:portable);
 f([1.2]) # 1.2; f(Float64[]) and f([1.2, 2.3]) throw ArgumentError
 ```
 
+## Reads outside an array
+
+From 0.2.72, `cpp_source` (both runtimes) and `js_source` translate Base's
+`get(A, i, default)` of a vector, matrix or range. It gives `A[i]` where the
+index lies in `A` and `default` elsewhere. The index is one integer, which
+counts a matrix's entries in column-major order, or a tuple of one integer per
+axis. A ragged row ends at its own length. So one superposition cell serves
+native runs and both modules:
+
+```@example total_read
+using ReactiveKernels
+@kernel superposed(units::Vector{Float64}, weights::Vector{Float64}, shifts::Vector{Int}) = begin
+    cells = plate(1:length(units), Ref(units), Ref(weights), Ref(shifts)) do t, u, w, s
+        sum(w[j] * get(u, t - s[j], 0.0) for j in eachindex(w); init = 0.0)
+    end
+    total = sum(cells)
+end
+cpp_code = cpp_source(superposed; want = :total, runtime = :portable);
+javascript = ReactiveKernels.js_source(superposed; want = :total);
+prepare(superposed; want = :total)([0.5, 0.3, 0.1], [2.0, 1.0], [0, 1])
+```
+
+The read is a branch. Outside `A` nothing is read, so a C++ gradient adds
+nothing to `A` there and the default receives the cotangent. `get(f, A, i)`
+calls `f` only outside `A`, and `checkbounds(Bool, A, i...)` is the test
+alone. A `Bool` or array index is refused. In C++ the default has the type of
+the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
+
 ## C++
 
 `cpp_source` translates these in both runtimes:

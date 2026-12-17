@@ -125,6 +125,9 @@ function _cpp_record_call(ctx, f, args)
                                          UnitRange{Int64}) for d in 1:ndims(A.T)])
         end
     end
+    # A read that is total over indices calls the authored `size` and `getindex`.
+    total = f in (get, checkbounds) ? _cpp_total_read(ctx, f, args) : nothing
+    total === nothing || return total
     f === checkbounds && _cpp_record_operand(first(args)) && _record_array(first(args).T) &&
         length(args) >= 2 && return _cpp_record_bounds(ctx, args)
     _cpp_call(ctx, f, Any[_cpp_stored_entries(ctx, a) for a in args])
