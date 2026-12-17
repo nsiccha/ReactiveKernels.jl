@@ -1688,4 +1688,93 @@ end
     end
 end
 
+# A law's arguments as ReactiveKernelsPPL writes them: each passes through a
+# `1.0 * v` adapter, so the cell computes before the law takes the scale's
+# logarithm, which may throw. `log` leaves the loop, and the sum is factored,
+# only where the cell's work ahead of it is proven to return, which needs the
+# type of the location it reads.
+@kernel ls_ports_gathered(g::Vector{Int}, u::Vector{Float64}, f::Vector{Float64}, y::Vector{Float64},
+                          alpha::Vector{Float64}, b::Float64, c::Float64, sigma::Float64) = begin
+    mu = alpha[g] .+ b .* u .+ c .* f
+    lp = plate(y, mu) do yi, mi
+        normal(1.0 * mi, 1.0 * sigma).logpdf(1.0 * yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel ls_ports_guarded(g::Vector{Int}, u::Vector{Float64}, f::Vector{Float64}, y::Vector{Float64},
+                         alpha::Vector{Float64}, b::Float64, c::Float64, sigma::Float64) = begin
+    mu = alpha[g] .+ b .* u .+ c .* f
+    lp = plate(y, mu) do yi, mi
+        sigma > 0 ? normal(1.0 * mi, 1.0 * sigma).logpdf(1.0 * yi) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel ls_ports_dense(X::Matrix{Float64}, y::Vector{Float64}, beta::Vector{Float64},
+                       sigma::Float64) = begin
+    mu = X * beta
+    lp = plate(y, mu) do yi, mi
+        sigma > 0 ? normal(1.0 * mi, 1.0 * sigma).logpdf(1.0 * yi) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+# The same with data declared by its abstract type, as ReactiveKernelsPPL
+# declares it: a row's type is then known only to the guard in front of the
+# loop, and the copy of the loop behind that guard has to read it there.
+@kernel ls_ports_abstract_gathered(g::AbstractVector{Int}, u::AbstractVector{Float64},
+                                   f::AbstractVector{Float64}, y::AbstractVector{Float64},
+                                   alpha::AbstractVector{Float64}, b::Float64, c::Float64,
+                                   sigma::Float64) = begin
+    mu = alpha[g] .+ b .* u .+ c .* f
+    lp = plate(y, mu) do yi, mi
+        sigma > 0 ? normal(1.0 * mi, 1.0 * sigma).logpdf(1.0 * yi) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel ls_ports_abstract_dense(X::AbstractMatrix{Float64}, y::AbstractVector{Float64},
+                                beta::AbstractVector{Float64}, sigma::Float64) = begin
+    mu = X * beta
+    lp = plate(y, mu) do yi, mi
+        sigma > 0 ? normal(1.0 * mi, 1.0 * sigma).logpdf(1.0 * yi) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+
+@testset "a law behind unit-coefficient adapters reads the statistics" begin
+    rng = Xoshiro(20261217)
+    n, J = 600, 20
+    g = repeat(1:J, inner = n ÷ J)
+    u, f, alpha = randn(rng, J)[g], randn(rng, n), randn(rng, J)
+    y = alpha[g] .+ 0.4 .* u .- 0.3 .* f .+ 0.5 .* randn(rng, n)
+    X = [ones(n) randn(rng, n, 2)]
+    beta = [0.3, 0.7, -0.2]
+    for (spec, bound, args) in (
+            (ls_ports_gathered, (; g, u, f, y), (alpha, 0.4, -0.3, 0.5)),
+            (ls_ports_guarded, (; g, u, f, y), (alpha, 0.4, -0.3, 0.5)),
+            (ls_ports_dense, (; X, y = X * beta .+ 0.5 .* randn(rng, n)), (beta, 0.5)),
+            (ls_ports_abstract_gathered, (; g, u, f, y), (alpha, 0.4, -0.3, 0.5)),
+            (ls_ports_abstract_dense, (; X, y = X * beta .+ 0.5 .* randn(rng, n)), (beta, 0.5)))
+        k = prepare(spec; bound)
+        rows = prepare(spec; bound, bound_statistics = false)
+        arm = first(only(_statistics_arms(code_expr(k))))
+        @test occursin("_ls_rss", string(arm))
+        # The lazy location has a declared type, so no cell checks its shape.
+        @test !occursin("_plate_unconditional_root", string(arm))
+        @test isempty(findings(k, typeof(args)))
+        @test _unit_call_bytes(k, args...) == 0
+        for sigma in (0.5, 1e-6, 500.0)
+            at = (Base.front(args)..., sigma)
+            v, grad = _value_gradient(k, at...)
+            vr, gradr = _value_gradient(rows, at...)
+            @test v ≈ vr rtol = 1e-12
+            @test all(splat((a, b) -> _agree(a, b; rtol = 1e-10)), zip(grad, gradr))
+        end
+    end
+end
+
 end

@@ -349,3 +349,20 @@ end
     @test RK._source_body_token(Int) === a
     @test RK._source_body_token(Float64) !== a
 end
+
+# Path-specific coverage (`Pkg.test(; coverage = true)`, the Julia LTS job on
+# GitHub) makes Julia infer code with a line in a tracked file as not effect
+# free. The record call's generated code takes its method's location, so a
+# location in this package's source cost every record its purity proof there,
+# and least-squares plates their bound statistics (snag
+# `rk-0-2-69-loses-1117c95c`; `test_bound_statistics.jl` checks the statistics).
+@testset "Compiler-generated methods carry no source location" begin
+    RK = ReactiveKernels
+    record = which(Tuple{RK._KernelSource{@NamedTuple{},Nothing,typeof(sin)},Float64})
+    for method in (record, only(methods(RK._plate_condition_movable)),
+                   only(methods(RK._plate_hoist_needs_guard)),
+                   only(methods(RK._cell_broadcast_composable)))
+        @test method.file === :none
+        @test method.line == 0
+    end
+end

@@ -35,8 +35,8 @@
 # A non-allocating program prepares the cell of a plate whose cells return
 # arrays as a kernel of its own (`_nonalloc_nested_plates`). The slices marked
 # here are rewritten in the plan that kernel is prepared from
-# (`_readonly_cell_plan`). Its step rule then reads in place those whose copy it
-# has no reused buffer for (`_nonalloc_readonly_slice!`).
+# (`_readonly_cell_plan`). Its step rule can keep a reusable contiguous buffer
+# for a strided SIMD read (`_nonalloc_readonly_slice!`).
 # A slice nested in a call is one recipe with that call and not a slice recipe;
 # RKPPL's cells split it (`__rk_split`), and a `@kernel` plate's do not.
 #
@@ -82,11 +82,12 @@ _readonly_slices_enabled() = get(ENV, "RK_READONLY_SLICES", "1") != "0"
 # The memo holds each frame's verdict, and every frame that refused with the
 # statement it refused at, innermost first, for the preparation log
 # (`_readonly_keeps_copy`).
-struct _ReadOnlyMemo
+mutable struct _ReadOnlyMemo
     verdicts::Dict{Tuple{Any,Int},Symbol}
     refusals::Vector{Any}
+    simd_read::Bool
 end
-_ReadOnlyMemo() = _ReadOnlyMemo(Dict{Tuple{Any,Int},Symbol}(), Any[])
+_ReadOnlyMemo() = _ReadOnlyMemo(Dict{Tuple{Any,Int},Symbol}(), Any[], false)
 _readonly_refuse!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int, @nospecialize(at)) =
     (push!(memo.refusals, (; sig, position, at)); :refuse)
 
@@ -213,6 +214,28 @@ _readonly_mentions(x::Core.UpsilonNode, slot::Core.Argument) =
 _readonly_mentions(x::Union{Core.PhiNode,Core.PhiCNode}, slot::Core.Argument) =
     any(k -> isassigned(x.values, k) && _readonly_mentions(x.values[k], slot), eachindex(x.values))
 
+# Julia puts the SIMD marker immediately before the loop's back edge. Look
+# for a load through this argument in that loop. A vectorized loop over a
+# different array in the same helper says nothing about the slice's layout.
+# This is a storage preference only, independent of the read-only verdict.
+function _readonly_simd_read(code::Core.CodeInfo, i::Int, derived)
+    i < length(code.code) || return false
+    edge = code.code[i + 1]
+    edge isa Core.GotoNode && edge.label < i || return false
+    for j in edge.label:i-1
+        read = code.code[j]
+        Meta.isexpr(read, :call) || continue
+        args = read.args
+        f = _readonly_callee(args[1])
+        if isdefined(Core, :arrayref) && f === Core.arrayref
+            args[3] in derived && return true
+        elseif isdefined(Core, :memoryrefget) && f === Core.memoryrefget
+            args[2] in derived && return true
+        end
+    end
+    false
+end
+
 function _reads_only_statement!(memo, code::Core.CodeInfo, i::Int, statement, derived)
     is_derived(x) = x in derived
     result(any_derived) = any_derived && !_readonly_holds_no_reference(
@@ -253,7 +276,12 @@ function _reads_only_statement!(memo, code::Core.CodeInfo, i::Int, statement, de
             return result(any(is_derived, @view args[2:end]))
         elseif statement.head === :enter
             return :refuse
-        elseif statement.head in (:boundscheck, :meta, :inbounds, :loopinfo, :aliasscope,
+        elseif statement.head === :loopinfo
+            if !memo.simd_read && Symbol("julia.simdloop") in args
+                memo.simd_read = _readonly_simd_read(code, i, derived)
+            end
+            return :clean
+        elseif statement.head in (:boundscheck, :meta, :inbounds, :aliasscope,
                 :popaliasscope, :gc_preserve_begin, :gc_preserve_end, :code_coverage_effect,
                 :isdefined, :throw_undef_if_not, :leave, :pop_exception, :coverageeffect)
             return :clean
@@ -521,7 +549,8 @@ the cell reads in place, given the types of `p`'s values
 by default those its own constants produce. The comment at the top of this file
 states the conditions.
 """
-function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_bound_values(p))
+function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_bound_values(p),
+                               prefer_buffer = nothing)
     marked = Set{Int}()
     inner = getfield(r.op.kernel, :plan)
     g, cell_graph = p.graph, inner.graph
@@ -561,14 +590,20 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_boun
                    if any(v -> canon_id(cell_graph, v.id) == slice, reader.inputs)]
         isempty(readers) && continue
         refusal = nothing
+        memo = _ReadOnlyMemo()
         for reader in readers
-            refusal = _readonly_reader(reader, input_types(reader), slice, cell_graph,
+            refusal = _readonly_reader(memo, reader, input_types(reader), slice, cell_graph,
                                        viewed, copied)
             refusal === nothing || (_readonly_keeps_copy(q, refusal.why;
                 reader = _lane_strip_lines(reader.source), viewed,
                 refused = _readonly_refusals_text(refusal.frames)); break)
         end
-        refusal === nothing && push!(marked, q.id)
+        refusal === nothing || continue
+        push!(marked, q.id)
+        if prefer_buffer !== nothing && memo.simd_read && viewed <: SubArray &&
+                !Base.iscontiguous(viewed)
+            push!(prefer_buffer, q.id)
+        end
     end
     marked
 end
@@ -586,16 +621,17 @@ end
 struct _ReadOnlySliceOp{F,O}
     slice::F
     authored::O
+    prefer_buffer::Bool
 end
 @inline (op::_ReadOnlySliceOp)(args...) = op.slice(args...)
 
-function _readonly_slice_recipe(q::Recipe)
+function _readonly_slice_recipe(q::Recipe, prefer_buffer::Bool)
     params = _readonly_slice_form(q).params
     out = gensym(:plate_slice)
     body = _readonly_slice_statements!(Expr(:block), q, params, out)
     push!(body.args, out)
     slice = compile(Expr(:function, Expr(:tuple, params...), body))
-    Recipe(q.id, q.inputs, q.outputs, _ReadOnlySliceOp(slice, q.op), q.cost,
+    Recipe(q.id, q.inputs, q.outputs, _ReadOnlySliceOp(slice, q.op, prefer_buffer), q.cost,
            q.cse_key, q.effectful, q.source)
 end
 _readonly_authored_recipe(r::Recipe) = Recipe(r.id, r.inputs, r.outputs,
@@ -611,9 +647,11 @@ The cell's own plan when there is none.
 function _readonly_cell_plan(p::Plan, r::Recipe, types, bound)
     inner = getfield(r.op.kernel, :plan)::Plan
     _readonly_slice_candidate(r) || return inner
-    marked = _readonly_cell_slices(p, r, types; bound)
+    prefer_buffer = Set{Int}()
+    marked = _readonly_cell_slices(p, r, types; bound, prefer_buffer)
     isempty(marked) && return inner
-    recipes = Recipe[q.id in marked ? _readonly_slice_recipe(q) : q for q in inner.recipes]
+    recipes = Recipe[q.id in marked ? _readonly_slice_recipe(q, q.id in prefer_buffer) : q
+                     for q in inner.recipes]
     producer = Dict(canon_id(inner.graph, v.id) => q for q in recipes for v in q.outputs)
     Plan(inner.graph, inner.have, inner.want, recipes, producer, inner.cost,
          inner.candidates, inner.checks)
@@ -636,7 +674,7 @@ _readonly_refusals_text(frames) = join((string("argument ", frame.position, " of
 # function itself), only reads the value `slice` over `viewed`, cannot tell it from
 # `copied`, and computes the same concrete type of result over both: `nothing` when
 # it does, else why not (`why`) and the frames that refused the proof (`frames`).
-function _readonly_reader(reader::Recipe, input_types, slice, cell_graph,
+function _readonly_reader(memo::_ReadOnlyMemo, reader::Recipe, input_types, slice, cell_graph,
                           @nospecialize(viewed), @nospecialize(copied))
     refuse(why) = (; why, frames = ())
     length(reader.outputs) == 1 || return refuse("its reader has several outputs")
@@ -668,7 +706,6 @@ function _readonly_reader(reader::Recipe, input_types, slice, cell_graph,
         return refuse("its reader does not infer one concrete result type over the view " *
             "and the copy")
     signature = Tuple{typeof(f), over(viewed).parameters...}
-    memo = _ReadOnlyMemo()
     verdicts = _runtime_collect(_reads_only!(memo, signature, k + 1) for k in positions)
     _all_of(v -> v === :reads, verdicts) && return nothing
     any(v -> v === :refuse, verdicts) || return refuse("its reader may return the slice, or a " *

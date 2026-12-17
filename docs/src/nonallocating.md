@@ -125,7 +125,7 @@ value a plate cell reads at its own rows.
 The plan rewrite that recognizes this form is the one every target lowers
 (0.1.615 and later): `jax_source` reads a prepared index's rows in blocks
 ([JAX translations](jax-translations.md#Rows-read-at-a-prepared-index)) and
-`cpp_source` emits one loop ([C++ arrays](cpp-arrays.md#Rows-read-at-an-index)).
+`cpp_source` emits one loop ([C++ broadcasts](cpp-broadcasts.md#Rows-read-at-an-index)).
 Those source emitters also fuse a sum whose gathered rows another value reads,
 a source region's output included, keeping the gather for that reader; a
 native program keeps the literal operations there. Rows with a declared type

@@ -1,9 +1,9 @@
 # C++ broadcasts and slice writes
 
 This guide continues [C++ arrays](cpp-arrays.md): the dotted calls that
-`cpp_source` fuses over vectors and matrices, reshaped arrays and transposed
-copies, and the writes of a value or a broadcast into a slice of an owned
-array, each with Julia's semantics.
+`cpp_source` fuses over vectors and matrices, row-wise products with rows read
+at an index, reshaped arrays and transposed copies, and the writes of a value
+or a broadcast into a slice of an owned array, each with Julia's semantics.
 
 ## Broadcasting
 
@@ -22,6 +22,27 @@ of `A` by `v[j]`, `exp.(-2 .* (transpose(c) .+ lv))` is the
 `DimensionMismatch` (status 1). From 0.2.9 `reshape(v, 1, n)` and
 `permutedims(v)` are one-row operands too
 ([below](#Reshaping-and-transposed-copies)).
+
+## Rows read at an index
+
+A row-wise product of a matrix with rows of a table read at an index,
+`vec(sum(A .* table[k, :]; dims=2))`, `sum(table[k, :] .* A; dims=2)` or
+`dropdims(…; dims=2)`, the product on a line of its own or not, is one runtime
+loop over the rows (0.1.615 and later), the operation the plan rewrite makes of
+it for every target ([native programs](nonallocating.md#Rows-read-at-an-index)).
+Each row reads its table row in place and adds its products in column order
+from zero, as the native loop does, so nothing rows × columns is allocated and
+a result of two or more rows has the native values bit for bit. Every entry of
+`k` is checked against the table's rows first, also when there are no
+columns (the bounds error, status 3, or `std::out_of_range`); then `A`
+broadcasts against the gathered rows, an extent of 1 repeating, and other
+extents that differ are a `DimensionMismatch` (status 1, or
+`std::invalid_argument`). `A` and `table` are `Float32` or `Float64`
+matrices, so the portable runtime translates it, and `k` a vector of integer
+positions. Ordinary reverse through the loop (static Enzyme) adds each row's
+cotangent into the table row it read. Integer matrices, whose products wrap
+in Julia, raise `CppEmissionError`. A sum whose gathered rows another value
+reads copies them first, as `table[k, :]` on its own does.
 
 ## Reshaping and transposed copies
 

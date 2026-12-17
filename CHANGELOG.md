@@ -22,6 +22,51 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.81
+
+- `cpp_source` and `cpp_entry` translate more ordinary array code, with
+  Julia's values and errors and ordinary static Enzyme gradients:
+  - a matrix read at a vector of integer positions on either axis
+    (`B[rows, j]`, `B[rows, :]`, `B[rows, cols]`);
+  - vectors and matrix axes read at a Boolean vector (`v[mask]`,
+    `v[v .> 0]`, `B[keep, :]`);
+  - `clamp(x, lo, hi)`;
+  - `first(x)` and `last(x)` of a vector, matrix or unit range;
+  - `Vector(x)`, `Array(x)` and `Matrix(A)`, also with an element type;
+  - `vcat` with a matrix among its operands;
+  - `reduce(vcat, rows)` of a vector of numerical vectors, in the portable
+    runtime.
+
+  Each raised `CppEmissionError` before. `push!` still does, and its message
+  now names what to write instead. See [C++ arrays](docs/src/cpp-arrays.md)
+  and [Base operations](docs/src/base-operations.md).
+
+## 0.2.80
+
+- `cpp_source` and `cpp_entry` translate a transposed vector or matrix that is
+  a value of its own: named (`row = transpose(w); sum(x .* row)`), passed to a
+  kernel, an `@traceable` helper or a function (`inner(x, transpose(w))`), or
+  returned by one that is called. Only an operand of a product, a solve or a
+  dotted call was translated before; naming the same expression raised ``a
+  transposed vector is translated only as an operand of …`` (snag
+  `cpp-named-transp-9d91c72e`). `size`, `axes`, `length`, `X[i, j]`, slices,
+  `copy`, `collect` and the reductions read it, so a kernel that evaluates a
+  basis at the rows of a matrix takes one point as `transpose(point)`, and
+  `cpp_data_split` prepares that basis in its data kernel. The value shares its
+  parent's storage, as in Julia: nothing is copied. An output, a tuple's
+  element or the value of a conditional still needs a copy
+  (`permutedims(x)`, `Matrix(transpose(M))`), which the error now says. See
+  [C++ linear algebra](docs/src/cpp-linear-algebra.md).
+
+## 0.2.79
+
+- In array-valued plate cells, `prepare_nonallocating` now reads eligible
+  dense rows in place and keeps a matching cell result directly when the
+  cell has no reusable buffers. This avoids copying shared matrices during
+  reverse differentiation of matrix-vector products. A cell can retain an
+  input array that it returns. A strided row read by a detected `@simd` loop
+  keeps its contiguous buffer when the cells can reuse one.
+
 ## 0.2.78
 
 - In a `float_type = Float32` JAX module, a `rk_ode_rk45_tol` solve runs per
