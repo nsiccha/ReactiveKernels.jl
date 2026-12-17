@@ -89,9 +89,10 @@ argument, keyword default or local that holds `nothing` binds no C++ local,
 and its tests `x isa Nothing`, `x === nothing`, `x !== nothing`,
 `x == nothing` and `isnothing(x)` are constants for a `nothing` and for a
 value alike. A helper `f(x; domain = nothing)` therefore emits, for each
-call, only the arm that call selects. Arithmetic on
-`nothing`, a tuple holding it, or any other read of its value raises
-`CppEmissionError`.
+call, only the arm that call selects. A tuple or named tuple may hold
+`nothing` (0.2.14 and later): its other fields are read as usual, and the
+same tests of the `nothing` read back from it are constants too. Arithmetic
+on `nothing` or any other read of its value raises `CppEmissionError`.
 
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
 `all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
