@@ -110,6 +110,8 @@ function __init__()
     # and its own `simplify` and `bound_statistics` preferences
     # (`simplify_setting.jl`).
     foreach(setting -> _clear_preference!(setting.preference), _PREPARATION_SETTINGS)
+    # and its own `plate_reverse` preference (`plate_reverse.jl`).
+    _clear_preference!(_PLATE_REVERSE_PREFERENCE)
     # The repository's package UUIDs are read from this process's installed
     # tree (`_rk_repository_module`).
     _RK_REPOSITORY_PACKAGE_UUIDS[] = nothing
