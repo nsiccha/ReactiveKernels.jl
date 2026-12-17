@@ -50,8 +50,14 @@ end
 end
 
 # Inside a plate the reverse pass also crosses the outer cell loop. Keep
-# the two column loops as separate calls there. Marking the whole call
-# expression noinline also prevents inlining its cache reads.
+# the two column loops as separate calls there, for any number of cells.
+# Inlined in the cell loop, a 295 x 28 scan took more than twice the
+# instructions of the separate call, and missed the cache far more at 16 cells.
+# A separate call adds up one cell's contributions to a scalar that the cells
+# share before adding them to its adjoint, so with several cells that adjoint
+# can differ in its last bits from one accumulated entry by entry.
+# Marking the whole call expression noinline also prevents inlining its
+# cache reads.
 @noinline _cell_sum_shifted_columns!(dest, x, pad, I) =
     _sum_shifted_columns!(dest, x, pad, I)
 
@@ -417,20 +423,16 @@ Base.@nospecializeinfer function _column_chain!(
                 dest = ready_buffer(dest)
                 states = map(ready_buffer, states)
             end
-            args = (dest, Expr(:tuple, states...), expr)
-            call = Expr(:call, GlobalRef(@__MODULE__, :_fill_scan_columns!), args...)
-            if cell !== nothing
-                separate = Expr(:call, GlobalRef(@__MODULE__, :_cell_fill_scan_columns!), args...)
-                push!(guards, :(!$(cell.mode).shared))
-                call = Expr(:if, :($(cell.mode).single), separate, call)
-            end
+            callee = cell === nothing ? :_fill_scan_columns! : :_cell_fill_scan_columns!
+            call = Expr(:call, GlobalRef(@__MODULE__, callee), dest,
+                        Expr(:tuple, states...), expr)
             check = foldr((a, b) -> :($a && $b), guards; init = Expr(:block, prep..., call))
             stmts[k] = Expr(:(=), name, Expr(:if, check, dest, block))
             for p in start:k-1
                 stmts[p] = nothing
             end
-            # A plate selects its scan call and owns its output slots at
-            # runtime. Keep its separate guarded sum and write-back path.
+            # A plate owns its output slots at runtime. Keep its separate
+            # guarded sum and write-back path.
             cell === nothing || return
             return (; index = k, call, check, block)
         end

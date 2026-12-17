@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.61
+
+- The prepared gradient of a plate whose cells run `cumsum` or `cumprod` along
+  `dims = 2` is faster with two or more cells. Every cell now runs its scans
+  in the column loops that only a one-cell plate used before. Cells of equal
+  size used the separate array steps. Four cells of 295 × 28 took 1.26 times
+  a handwritten loop, down from 2.92.
+- The derivative for a scalar that several such cells share can change in its
+  last bits, because each cell's terms are now added up first. Measured
+  against 256-bit arithmetic, it was closer to the exact derivative at 161 of
+  180 points. Values and the other derivatives are unchanged.
+
 ## 0.2.60
 
 - Building a runtime definition (`_kernel_eval_definition`, through which

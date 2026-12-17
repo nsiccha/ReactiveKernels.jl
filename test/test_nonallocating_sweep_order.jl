@@ -485,7 +485,15 @@ function check(k, r, ref, args)
     g = similar(x)
     v, _ = ad_value_and_gradient!(r, g, args...)
     @test v == value
-    @test g == expected
+    if length(args[2]) > 1
+        # The cells share one scalar, `x[1]`. The scan call of a cell adds up
+        # that cell's terms first, so only this entry can differ from the
+        # ordered steps, and only by rounding.
+        @test g[2:end] == expected[2:end]
+        @test g[1] ≈ expected[1] rtol = 1e-14
+    else
+        @test g == expected
+    end
     @test k(args...) ≈ value
     @test original == args
     g
@@ -591,6 +599,13 @@ end
                      [ones(3,3), ones(3,2), ones(3,3)], [ids, table(3,2), ids])
     check(k, r, ref, same)
     @test owned.tables[1] === owned.tables[2]
+    # Cells that share one workspace run the scans in column loops too. The
+    # concatenation's buffer, which only the ordered steps write, stays as it is.
+    @test !hascall(owned.kernel, :_fill_scan_columns!)
+    shared = owned.tables[1].caches[cat][]
+    fill!(shared, NaN)
+    check(k, r, ref, same)
+    @test owned.tables[1].caches[cat][] === shared && all(isnan, shared)
     check(k, r, ref, changed_width)
     check(k, r, ref, changed_width)
     for cell in (primal, owned)

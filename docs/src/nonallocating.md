@@ -41,7 +41,7 @@ A comprehension of numbers over ranges or dense vectors, such as `[x[i] * w[j] f
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 
-With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. When one scan feeds another directly, the first can run one column ahead and reuse two columns of its buffer. This preserves the order in which the reverse pass adds gradient terms.
+With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. A scan that feeds another directly can run one column ahead and reuse two buffer columns. Gradient terms keep their order, but a plate cell first totals its terms for a shared scalar.
 
 An intermediate authored plate inside another plate's cell can reuse a dense
 buffer owned by the kernel. Consecutive cells with matching axes reuse that
