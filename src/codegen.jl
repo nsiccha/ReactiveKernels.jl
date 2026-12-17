@@ -3018,6 +3018,19 @@ _native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = 
 # lowering emits them once inside the outer plate's nonempty guard and passes
 # their frontier to the residual cell. `proven` (`_cell_inputs_proven`) leaves
 # out of the shared work the inputs whose checks could fail.
+#
+# Shared work behind a statement of the cell that may throw (`late_shared`)
+# leaves the cell too: kept there, every cell would compute it again. `head`
+# lists what the lowering runs ahead of the cells for it, after `moved`, as
+# positions in `inner.recipes`, each with whether it is shared work. Where the
+# cell's own statements ahead of it are proven pure (`late_prologue`), the
+# first cell runs them there first, so it raises what it raises as written.
+# Statements that compute arrays or run plates have no such proof, and running
+# them once more would cost a cell's work, so the shared work runs ahead of
+# them: a plate whose first cell would raise, and whose shared work raises as
+# well, then reports the shared work's error. Computing the shared work at the
+# first cell instead would carry its value through the cell loop, and reverse
+# mode records a carried array at every cell.
 function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                   proven = nothing, arguments = nothing)
     ig = inner.graph
@@ -3033,17 +3046,26 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
         for pos in eachindex(inner.have))
     split = _split_plate_invariants(inner, shared_types; all_types, proven,
                                     allow_result = false, require_concrete = false)
-    (split === nothing || isempty(split.moved)) && return nothing
+    split === nothing && return nothing
     moved = split.moved
-    residual = split.row.recipes
-    produced = Set(canon_id(ig, v.id) for i in moved for v in inner.recipes[i].outputs)
+    late = _nested_late_invariants(inner, split)
+    isempty(moved) && isempty(late) && return nothing
+    residual = Recipe[r for (i, r) in enumerate(inner.recipes) if !(i in moved) && !(i in late)]
+    head = Tuple{Int,Bool}[(i, true) for i in late]
+    if !isempty(late) && split.late_prologue
+        ahead = [i for i in 1:last(late) if !(i in moved)]
+        any(i -> inner.recipes[i].op isa Union{_LoweredOnlyOp,_SharedCall}, ahead) ||
+            (head = [(i, i in late) for i in ahead])
+    end
+    produced = Set(canon_id(ig, v.id) for i in Iterators.flatten((moved, late))
+                   for v in inner.recipes[i].outputs)
     frontier = Value[]
     for q in residual, v in q.inputs
         cid = canon_id(ig, v.id)
         cid in produced && !any(f -> canon_id(ig, f.id) == cid, frontier) &&
             push!(frontier, v)
     end
-    (; moved, frontier, residual)
+    (; moved, head, frontier, residual)
 end
 
 # `producer` (an authored plate with output `cid`) composed into `consumer`, an
@@ -5646,6 +5668,7 @@ Base.@nospecializeinfer function _plate_nested_native!(
        shares = Int[first(pair) for pair in shares],
        tables = cell_tables === nothing ? Symbol[] : cell_tables,
        invariants = hoisted === nothing ? Int[] : hoisted.moved,
+       head = hoisted === nothing ? Tuple{Int,Bool}[] : hoisted.head,
        input_types = Any[types[cid] for cid in hint_ids])
 end
 
@@ -6296,6 +6319,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     borrowed_inputs = Dict{Int,Vector{Bool}}()
     if cell_slots !== nothing
         emitted = Set(i for (_, indices) in groups for i in indices)
+        nested === nothing || union!(emitted, (i for (i, late) in nested.head if late))
         excluded = Set(canon_id(inner.graph, v.id) for v in inner.have)
         # What a shared call keeps stays in its table for the whole plate, so
         # it keeps its own allocation (`_shared_keyed_values`). What it
@@ -6447,26 +6471,27 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), false)
         end
     end
-    if prologue
-        first_cell = gensym(:plate_head_cell)
-        push!(invariants.args, :($first_cell = $(GlobalRef(Base, :first))(
-            $(GlobalRef(Base, :CartesianIndices))($output_axes))))
-        for (roots, recipe_indices) in groups[1:last_late]
-            late = is_late_group(roots, recipe_indices)
-            isempty(roots) && !late && continue
-            for recipe_index in recipe_indices
-                recipe = inner.recipes[recipe_index]
-                output = only(recipe.outputs)
-                late && bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
-                    continue
-                args = Any[_authored_plate_scalar_ref(
-                    inner, locals, callargs, callvalues, prepared_arguments, atomic,
-                    input, first_cell, !late) for input in recipe.inputs]
-                lower_recipe!(invariants, recipe_index, args,
-                    locals[canon_id(inner.graph, output.id)],
-                    Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
-            end
-        end
+    # What runs ahead of the cells after the invariants, with whether it is
+    # shared work: the first cell up to its late invariants, or a nested cell's
+    # (`_nested_plate_invariants`).
+    head = nested !== nothing ? nested.head : !prologue ? Tuple{Int,Bool}[] :
+        Tuple{Int,Bool}[(i, is_late_group(roots, indices))
+                        for (roots, indices) in groups[1:last_late]
+                        if !isempty(roots) || is_late_group(roots, indices) for i in indices]
+    first_cell = gensym(:plate_head_cell)
+    all(last, head) || push!(invariants.args, :($first_cell = $(GlobalRef(Base, :first))(
+        $(GlobalRef(Base, :CartesianIndices))($output_axes))))
+    for (recipe_index, late) in head
+        recipe = inner.recipes[recipe_index]
+        output = only(recipe.outputs)
+        late && bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
+            continue
+        args = Any[_authored_plate_scalar_ref(
+            inner, locals, callargs, callvalues, prepared_arguments, atomic,
+            input, first_cell, !late) for input in recipe.inputs]
+        lower_recipe!(invariants, recipe_index, args,
+            locals[canon_id(inner.graph, output.id)],
+            Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
     end
 
     if pointwise_lhs !== nothing && !into

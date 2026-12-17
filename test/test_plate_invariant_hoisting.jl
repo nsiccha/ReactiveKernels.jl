@@ -149,6 +149,60 @@ end
     total::Float64 = sum(cells)
 end
 
+# An array read ahead of throwing shared work, as a group lookup is.
+@kernel lookup_prefix(y::Vector{Float64}, g::Vector{Int}, alpha::Vector{Float64},
+                      sigma::Float64) = begin
+    cells = plate(y, g, Ref(alpha)) do yi, gi, a
+        mu = a[gi]
+        -0.5 * ((yi - mu) / sigma)^2 - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
+# Shared work behind a statement of a cell that holds a plate. The statement
+# ahead reads one entry (`nested_late_entry`), raises on its own condition
+# (`nested_late_ordered`), or computes an array and runs a plate
+# (`nested_late_array`).
+@kernel nested_late_entry(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        entry = xs[1]
+        scale = counted_log(t)
+        root::Float64 = sqrt(scale)
+        inner = plate(xs) do xi
+            xi * scale + root
+        end
+        sum(inner) + entry
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_late_ordered(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        entry = xs[1] < 0.0 ? throw(ArgumentError("negative entry")) : xs[1]
+        scale = log(t)
+        inner = plate(xs) do xi
+            xi * scale
+        end
+        sum(inner) + entry
+    end
+    total::Float64 = sum(cells)
+end
+
+@kernel nested_late_array(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        shifted = xs .+ t
+        squares = plate(shifted) do s
+            s^2
+        end
+        scale = counted_log(t)
+        inner = plate(shifted) do s
+            s * scale
+        end
+        sum(inner) + sum(squares)
+    end
+    total::Float64 = sum(cells)
+end
+
 @kernel nested_outer_counted(groups::Vector{Vector{Float64}}, t::Float64) = begin
     cells = plate(groups) do xs
         scale = counted_exp(-t)
@@ -482,6 +536,64 @@ end
         @test kc(y, 0.25, 0.7) ≈ log_prefix_reference(y, 0.25, 0.7)
         @test NATIVE_CALLS[] == length(y)
     end
+end
+
+@testset "An array read ahead of shared work keeps the vector loop and first-cell error order" begin
+    k = prepare(lookup_prefix; want = :total)
+    alpha = [0.1, -0.4, 0.25]
+    y, g = [0.3, -0.2, 0.9, 0.0], [1, 3, 3, 2]
+    @test k(y, g, alpha, 0.7) ≈ sum(@. -0.5 * ((y - alpha[g]) / 0.7)^2 - log(0.7))
+    ast = string(k.ast)
+    @test occursin("_plate_simd_cells", ast)
+    @test !occursin("plate_first#", ast)
+    @test k(Float64[], Int[], alpha, -0.7) == 0.0
+    @test_throws BoundsError k(y, [4, 1, 1, 1], alpha, -0.7)
+    @test_throws DomainError k(y, [1, 4, 1, 1], alpha, -0.7)
+    @test_throws BoundsError k(y, [1, 4, 1, 1], alpha, 0.7)
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), y, g, alpha, 0.7;
+                    active = (:alpha, :sigma))
+    v, (dalpha, dsigma) = ad_value_and_gradient(ad, y, g, alpha, 0.7)
+    z = (y .- alpha[g]) ./ 0.7
+    @test v ≈ k(y, g, alpha, 0.7)
+    @test dalpha ≈ [sum(z[g .== i]; init = 0.0) / 0.7 for i in 1:3]
+    @test dsigma ≈ sum(abs2, z) / 0.7 - length(y) / 0.7
+end
+
+@testset "Shared work behind a statement of a cell that holds a plate runs once" begin
+    # Work over shared values that every cell repeats is a bug (user guidance
+    # `plates_hoist_invariants`, RKPPLBench brief 2agdv2).
+    entry_reference(groups, t) = sum(xs -> sum(xs) * log(t) + length(xs) * sqrt(log(t)) + xs[1],
+                                     groups; init = 0.0)
+    array_reference(groups, t) = sum(xs -> sum(x -> (x + t) * log(t) + (x + t)^2, xs; init = 0.0),
+                                     groups; init = 0.0)
+    for (spec, reference, data) in (
+            (nested_late_entry, entry_reference,
+             ([Float64[]][1:0], [[0.5]], [[0.5, -1.0], [2.0], [0.1, 0.2, 0.3]])),
+            (nested_late_array, array_reference,
+             ([Float64[]][1:0], [Float64[]], [[0.5]], [[0.5, -1.0], Float64[], [0.1, 0.2, 0.3]])))
+        k = prepare(spec; want = :total)
+        ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), data[end], 1.7; active = :t)
+        for groups in data
+            NATIVE_CALLS[] = 0
+            @test k(groups, 1.7) ≈ reference(groups, 1.7)
+            @test NATIVE_CALLS[] == Int(!isempty(groups))
+            v, dt = ad_value_and_gradient(ad, groups, 1.7)
+            @test v ≈ reference(groups, 1.7)
+            h = 1e-6
+            @test dt ≈ (reference(groups, 1.7 + h) - reference(groups, 1.7 - h)) / 2h rtol = 1e-7
+        end
+        @test k(data[1], -1.7) == 0.0
+        @test_throws DomainError k(data[end], -1.7)
+    end
+    # The first cell raises first, as written, where its own statements are
+    # proven free of effects.
+    k = prepare(nested_late_ordered; want = :total)
+    @test k([[0.5, 1.0], [2.0]], 1.7) ≈ 3.5 * log(1.7) + 2.5
+    @test k([Float64[]][1:0], -1.0) == 0.0
+    @test_throws ArgumentError k([[-0.5], [2.0]], -1.0)
+    @test_throws DomainError k([[0.5], [-2.0]], -1.0)
+    @test_throws ArgumentError k([[0.5], [-2.0]], 1.7)
+    @test_throws BoundsError k([Float64[]], -1.0)
 end
 
 const CPP_LOG_COUNTER = raw"""

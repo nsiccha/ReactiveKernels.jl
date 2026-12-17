@@ -18,7 +18,7 @@ struct _PlateInvariantSplit
     moved::Vector{Int}
     late_shared::Set{Int}
     # Every recipe of the cell ahead of the last `late_shared` one is free of
-    # observable effects, consistent and terminating, though it may throw
+    # observable effects and terminating, though it may throw
     # (`_plate_recipe_pure`). The first cell's recipes up to the late ones can
     # then run once ahead of the cell loop, the late ones after them, and the
     # loop afterwards: the first cell raises what it raises as written, and
@@ -38,13 +38,15 @@ _unwrap_plate_op(op::_HoistedPlateOp) = op.plate
 # Proven pure and nonthrowing for the given concrete argument types: safe to
 # reorder across earlier or later per-row computations without altering
 # observable effects or first-cell exception order. With `nothrow = false`,
-# proven pure though it may throw: evaluating it once more is unobservable but
-# for the exception it raises.
+# proven free of effects though it may throw: evaluating it once more is
+# unobservable but for the exception it raises. Its value is not read then, so
+# it need not be proven consistent, which reading an array (`alpha[g]`) never is.
+# The termination proof leaves out loops, whose work would not be small.
 function _plate_pure_nothrow(f, Ts; nothrow::Bool = true)
     try
         eff = Base.infer_effects(f, Ts)
-        (!nothrow || Core.Compiler.is_nothrow(eff)) && Core.Compiler.is_effect_free(eff) &&
-            Core.Compiler.is_consistent(eff) && Core.Compiler.is_terminates(eff)
+        Core.Compiler.is_effect_free(eff) && Core.Compiler.is_terminates(eff) &&
+            (!nothrow || (Core.Compiler.is_nothrow(eff) && Core.Compiler.is_consistent(eff)))
     catch
         false
     end
@@ -238,6 +240,24 @@ function _split_plate_invariants(p::Plan, shared_types;
     row = Plan(g, [p.have; outputs], p.want, residual, p.producer, p.cost, p.candidates, p.checks)
     _PlateInvariantSplit(shared, row, outputs, moved, late_shared,
                          late_prologue && !isempty(late_shared))
+end
+
+# The `late_shared` recipes of `split` that can leave a cell that holds a plate
+# (`_nested_plate_invariants`), in plan order: each reads shared inputs, moved
+# work or another of these alone. A plate or scan over shared values stays in
+# the cell, with what reads it.
+function _nested_late_invariants(inner::Plan, split::_PlateInvariantSplit)
+    g = inner.graph
+    available = Set(canon_id(g, v.id) for v in Iterators.flatten((split.shared.have, split.outputs)))
+    late = Int[]
+    for i in sort!(collect(split.late_shared))
+        r = inner.recipes[i]
+        !(r.op isa _LoweredOnlyOp) && length(r.outputs) == 1 &&
+            all(v -> canon_id(g, v.id) in available, r.inputs) || continue
+        push!(late, i)
+        push!(available, canon_id(g, only(r.outputs).id))
+    end
+    late
 end
 
 _plate_default_shared_input(j::Int, atomic, T) =
