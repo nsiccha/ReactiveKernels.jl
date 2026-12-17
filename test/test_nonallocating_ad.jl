@@ -671,6 +671,70 @@ end
     end
 end
 
+# A named tuple of any width is checked for aliases field by field, so a kernel
+# over one is prepared with `type_stability = :error`. Julia builds the `values`
+# of more than 32 fields with a call dispatched at run time (snag
+# `namedtuple-over-fb8dab52`: the chart data of a model, at least 75 fields).
+naad_wide_bundle(n, w) = NamedTuple{(:w, (Symbol(:f, i) for i in 2:n)...)}(
+    (w, (isodd(i) ? float(i) : [float(i)] for i in 2:n)...))
+@traceable function naad_bundle_update(D, x)
+    out = copy(x)
+    for i in eachindex(x)
+        out[i] = D.w[i] + out[i]
+    end
+    out
+end
+
+@testset "reverse through owned arrays over a named tuple of $n fields" for n in (32, 33, 75)
+    fill_step = @kernel naad_wide_fill(x::Vector{Float64}, D) = begin
+        y = naad_bundle_shift(D, x)
+        score = sum(abs2, y)
+    end
+    copy_step = @kernel naad_wide_copy(x::Vector{Float64}, D) = begin
+        y = naad_bundle_update(D, x)
+        score = sum(abs2, y)
+    end
+    x = 2.0 .+ sin.(1:12)
+    w = cos.(1:12)
+    wide = naad_wide_bundle(n, w)
+    warm_value(k, x, D) = (k(x, D); @allocated k(x, D))
+    warm_bytes(prep, g, x, D) = (ad_value_and_gradient!(prep, g, x, D);
+                                 @allocated ad_value_and_gradient!(prep, g, x, D))
+    for spec in (fill_step, copy_step),
+        D in (wide, (; w, inner = wide), (; w, fields = values(wide)))
+        k = prepare_nonallocating(spec, x, D; have = (:x, :D), want = :score,
+                                  type_stability = :error)
+        @test any(op -> op isa Union{ReactiveKernels._FillForUpdate,
+                                     ReactiveKernels._CopyForUpdate}, k.callables)
+        prep = prepare_ad(k, NA_AD_BACKEND, x, D; active = :x, type_stability = :error)
+        grad = similar(x)
+        for point in (x, 1.0 .- w, x)
+            @test k(point, D) ≈ sum(abs2, w .+ point)
+            value, _ = ad_value_and_gradient!(prep, grad, point, D)
+            @test value ≈ sum(abs2, w .+ point)
+            @test grad ≈ 2 .* (w .+ point)
+        end
+        @test warm_value(k, x, D) == 0
+        @test warm_bytes(prep, grad, x, D) == 0
+    end
+    # A previous result passed back in the first or the last of the fields is
+    # never the buffer the next result is written to.
+    shift = @kernel naad_wide_shift(x::Vector{Float64}, D) = begin
+        y = naad_bundle_shift(D, x)
+    end
+    for at_end in (false, true)
+        bundle(old) = at_end ? merge(naad_wide_bundle(n, w), (; last = old)) :
+            merge(naad_wide_bundle(n, old), (; last = w))
+        k = prepare_nonallocating(shift, x, bundle(copy(w)); type_stability = :error)
+        old = k(x, bundle(copy(w)))
+        saved = copy(old)
+        result = k(x, bundle(old))
+        @test !Base.mightalias(result, old)
+        @test old == saved
+        @test result == (at_end ? w : saved) .+ x
+    end
+end
+
 # Comprehensions are owned storage in the non-allocating program and in its
 # reverse shadow: the array is one reused buffer that plain loops fill, and a
 # running scan over a comprehension accumulates in those loops (snag

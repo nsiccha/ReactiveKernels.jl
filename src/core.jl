@@ -1593,9 +1593,13 @@ end
 # Any other value may hold an array.
 # The walk runs once per cell. It specializes on the result only: a slot's
 # buffer is untyped (`Ref{Any}`), so a method specialized on it would be found
-# at run time and box the result, a tuple included. Tuples recurse by type and
-# arrays loop, so the walk allocates nothing (`any` with a closure over a
-# heterogeneous tuple boxed every item).
+# at run time and box the result, a tuple included. Tuples and named tuples
+# recurse over their field indices and arrays loop, so the walk allocates
+# nothing (`any` with a closure over a heterogeneous tuple boxed every item;
+# `values` and `Base.tail` build a tuple of more than 32 fields with a call
+# dispatched at run time, snag namedtuple-over-fb8dab52). It is not a generated
+# function: called with an untyped buffer, one is itself dispatched at run time
+# (Julia 1.10 to 1.13).
 _lane_may_reference(result, @nospecialize(buffer)) = true
 _lane_may_reference(value::Number, @nospecialize(buffer)) = !isbitstype(typeof(value))
 function _lane_may_reference(result::AbstractArray, @nospecialize(buffer))
@@ -1610,12 +1614,13 @@ function _lane_may_reference(result::AbstractArray, @nospecialize(buffer))
     end
     false
 end
-_lane_may_reference(result::NamedTuple, @nospecialize(buffer)) =
-    _lane_may_reference(values(result), buffer)
-_lane_may_reference(::Tuple{}, @nospecialize(buffer)) = false
-@inline _lane_may_reference(result::Tuple, @nospecialize(buffer)) =
-    _lane_may_reference(first(result), buffer) ||
-    _lane_may_reference(Base.tail(result), buffer)
+_lane_may_reference(result::Union{Tuple,NamedTuple}, @nospecialize(buffer)) =
+    _lane_fields_may_reference(result, buffer, Val(fieldcount(typeof(result))))
+# Whether one of the first `N` fields may, the first one first.
+@inline _lane_fields_may_reference(result, @nospecialize(buffer), ::Val{0}) = false
+@inline _lane_fields_may_reference(result, @nospecialize(buffer), ::Val{N}) where {N} =
+    _lane_fields_may_reference(result, buffer, Val(N - 1)) ||
+    _lane_may_reference(getfield(result, N), buffer)
 # `Base.mightalias` on the untyped buffer was found at run time on every check
 # (about 110 ns, 8 % of a borrowed population read, snag
 # lane-cell-take-e-45c66e49). A slot holds a dense `Array` (`_lane_reuse`),

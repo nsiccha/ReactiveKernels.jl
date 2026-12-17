@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.83
+
+- `prepare_nonallocating` accepts a named tuple argument of more than 32 fields
+  with `type_stability = :error`, and no longer warns about it under the
+  default, where a helper that takes the named tuple fills `zeros`/`ones` or
+  updates a copy. The check whether such an argument shares memory with a
+  reused buffer read its `values`, which Julia builds with a call dispatched at
+  run time for more than 32 fields; it now reads the fields in place. So does
+  the check whether a plate cell's result, a named tuple or a tuple, holds a
+  reused buffer. Results are unchanged, and neither check allocates for wide
+  records any more (snag `namedtuple-over-fb8dab52`).
+
+## 0.2.82
+
+- On Julia 1.13, `Enzyme.autodiff` of a prepared kernel with several plates
+  could raise `EnzymeRuntimeActivityError` where one of them sums a
+  regression's squared residuals from bound statistics. Such a plate can run
+  as a call of its own, and now receives its data and coefficients instead of
+  a struct that holds both. `prepare_ad` was not affected.
+
 ## 0.2.81
 
 - `cpp_source` and `cpp_entry` translate more ordinary array code, with

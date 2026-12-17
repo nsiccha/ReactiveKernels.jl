@@ -209,7 +209,7 @@ function _jax_derivative_rule(ctx::_JaxContext,
         _JAX_EFFECTS[] += cached[4]
     end
     name, result_type, out_layout, _ = cached
-    guard = something(_jax_active_condition(ctx), "True")
+    guard = something(_jax_check_condition(ctx), "True")
     result = _jax_bind!(ctx, :value,
         _PyVal(name * "(" * join([first.(packed); guard], ", ") * ")", Any))
     _jax_port_unpack(ctx, result.code, result_type, out_layout)
