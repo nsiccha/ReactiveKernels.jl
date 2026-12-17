@@ -52,7 +52,6 @@ end
 @form BOTH masked_column reshape(x, n, 2)[[i > 1 for i in 1:n], 2]
 @form BOTH masked_both flat(reshape(x, n, 2)[[i > 1 for i in 1:n], [j > 1 for j in 1:2]])
 @form BOTH masked_positions 1.0 .* k[k .> 1]
-@form BOTH masked_copy ReactiveKernels._gather_copy(x, x .> 0.5)
 @form BOTH mask_length x[k .> 1]
 @form BOTH mask_rows_length reshape(x, n, 2)[k .> 1, 2]
 
@@ -132,6 +131,7 @@ end
     [sum(p)]
 end
 @form REFUSED masked_readonly ReactiveKernels._readonly_gather(x, x .> 0.5)
+@form REFUSED masked_copy ReactiveKernels._gather_copy(x, x .> 0.5)
 @form REFUSED pushed begin
     out = Float64[]
     for v in x
