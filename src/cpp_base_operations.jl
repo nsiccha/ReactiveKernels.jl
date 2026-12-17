@@ -105,6 +105,33 @@ end
 end
 # `collect(x)` of a vector or a range: a fresh vector of its entries.
 @_record_source _cpp_collect(x) = [x[i] for i in 1:length(x)]
+# `Vector{E}(x)` and `Matrix{E}(A)`: a fresh array of the entries converted to
+# `E`, with Julia's InexactError where one has no value there.
+@_record_source _cpp_converted_vector(x, E) = [E(x[i]) for i in 1:length(x)]
+@_record_source _cpp_converted_matrix(A, E) = [E(A[i, j]) for i in 1:size(A, 1), j in 1:size(A, 2)]
+# `clamp(x, lo, hi)` in Base's order of tests, so a NaN `x` stays NaN and
+# bounds out of order give `hi` before `lo`. `T` is the operands' promoted
+# type; only the chosen operand is converted, and it receives the cotangent.
+@_record_source _cpp_clamped(x, lo, hi, T) = x > hi ? T(hi) : (x < lo ? T(lo) : T(x))
+# `reduce(vcat, rows)` of vectors of numbers: their entries, one vector after
+# another, in one fresh vector. `E` is the rows' element type. Julia's reduction
+# has no value over no rows.
+@_record_source function _cpp_concatenated(rows, E)
+    length(rows) > 0 || error(_CPP_EMPTY_REDUCTION)
+    n = 0
+    for i in 1:length(rows)
+        n += length(rows[i])
+    end
+    out = zeros(E, n)
+    k = 0
+    for i in 1:length(rows)
+        for j in 1:length(rows[i])
+            k += 1
+            out[k] = rows[i][j]
+        end
+    end
+    return out
+end
 # `repeat(x, m)` of a vector or a range: `m` copies of its entries, one after
 # another, in a fresh vector; a negative count is Julia's ArgumentError.
 @_record_source function _cpp_repeat(x, m)
@@ -198,6 +225,24 @@ function _cpp_base_call(ctx, f, args)
     elseif (f in (sort, unique) && length(args) == 1) ||
            (f === searchsortedfirst && length(args) == 2)
         return _cpp_vector_order(ctx, f, args)
+    elseif f === clamp && length(args) == 3
+        x, lo, hi = _cpp_value.(Ref(ctx), args)
+        all(v -> v.T in _CPP_SCALAR_TYPES, (x, lo, hi)) || _cpp_error(ctx, "`clamp` of a ", x.T, " between a ", lo.T,
+            " and a ", hi.T, " is not translated yet; of numbers it is")
+        return _cpp_call(ctx, _cpp_clamped, Any[x, lo, hi, promote_type(x.T, lo.T, hi.T)])
+    elseif f === reduce && length(args) == 2 && args[1] in (vcat, _native_vcat) && _cpp_indexed(args[2])
+        rows = _cpp_value(ctx, args[2])
+        rows.T <: AbstractVector && eltype(rows.T) <: AbstractVector && eltype(eltype(rows.T)) in _CPP_SCALAR_TYPES ||
+            _cpp_error(ctx, "`reduce(vcat, x)` of a ", rows.T, " is not translated yet; of a vector of numerical ",
+                       "vectors it is")
+        return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
+    elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
+        return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
+    elseif f === push!
+        _cpp_error(ctx, "`push!` lengthens an array in place, which is not translated yet; write a comprehension, ",
+                   "or allocate the final length (`zeros(T, n)`) and write its entries")
+    elseif f isa Type && f <: Array && length(args) == 1 && _cpp_indexed(args[1])
+        return _cpp_array_copy(ctx, f, _cpp_value(ctx, args[1]))
     elseif f === repeat && length(args) == 2
         x, m = _cpp_value.(Ref(ctx), args)
         x.T <: AbstractVector && m.T <: Integer || _cpp_error(ctx, "`repeat` of a ", x.T, " and a ", m.T,
@@ -247,6 +292,38 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_undef_array(ctx, f, args[2:end])
     end
     nothing
+end
+
+# `first(x)` and `last(x)` of an array: its first or last entry, in
+# column-major order, whose read is out of bounds (status 3) where the array is
+# empty. A unit range holds its ends, so an empty one has both, as in Julia:
+# `last(3:1)` is 2.
+function _cpp_end_entry(ctx, f, x)
+    if x.T <: AbstractUnitRange
+        r = _cpp_name!(ctx, :range_operand)
+        _cpp_line!(ctx, "const rk_cpp::range $r = $(x.code);")
+        code = f === first ? "$r.first" : "($r.last < $r.first ? rk_cpp::subtract<int64_t>($r.first, 1) : $r.last)"
+        E = eltype(x.T)
+        return _CppValue(E === Int64 ? code : "static_cast<$(_cpp_type(E))>($code)", E)
+    end
+    x = _cpp_matrix_operand!(ctx, x)
+    index = f === first ? _cpp_literal(ctx, Int64(1)) : _CppValue("rk_cpp::length($(x.code))", Int64)
+    _cpp_call(ctx, getindex, Any[x, index])
+end
+
+# `Vector(x)`, `Matrix(A)` and `Array(x)`, or with an element type
+# `Vector{E}(x)`: a fresh array of `x`'s entries, as Julia's constructors give
+# it, where the type names an array of `x`'s dimensions.
+function _cpp_array_copy(ctx, A, x)
+    x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES || _cpp_error(ctx,
+        "`", A, "` of a ", x.T, " is not translated yet; of a numerical vector, matrix or unit range it is")
+    N = ndims(x.T)
+    Array{eltype(x.T),N} <: A &&
+        return _cpp_call(ctx, x.T <: AbstractUnitRange ? _cpp_collect : copy, Any[x])
+    E = eltype(A)
+    E in _CPP_SCALAR_TYPES && Array{E,N} <: A || _cpp_error(ctx, "`", A, "` of a ", x.T, " is not translated; ",
+        "an array type of the operand's dimensions, with a numerical element type or none, is")
+    _cpp_call(ctx, N == 1 ? _cpp_converted_vector : _cpp_converted_matrix, Any[x, E])
 end
 
 # `get(A, i, default)`, `get(f, A, i)` and `checkbounds(Bool, A, i...)` of an
