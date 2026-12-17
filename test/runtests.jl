@@ -216,6 +216,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_source.jl",
     "test_jax_packed_matrices.jl",
     "test_jax_padded_matrix_gathers.jl",
+    "test_jax_packed_row_gathers.jl",
     "test_jax_padded_hcat.jl",
     "test_jax_padded_vcat.jl",
     "test_backend_arithmetic_parity.jl",

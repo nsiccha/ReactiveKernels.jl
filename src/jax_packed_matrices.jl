@@ -606,6 +606,75 @@ def _rk_packed_column(block, rows, column, valid):
     return block[jnp.where(valid, offset + row, 0)]
 """
 
+# Rows of a packed matrix with all its columns, `M[rows, :]` or `M[i, :]`:
+# a packed matrix of `count` rows and the columns of `M`, entry `p` of its
+# column-major block being row `index[p % count]` of column `p // count`.
+# Its storage takes `index`'s storage times the static bound on the columns
+# (`bound`), or the block's entries without one. As in `_rk_pack_matrix`,
+# slots past the last entry repeat it, and a block or index without storage
+# keeps one slot for traced, inactive gathers.
+const _JAX_PACKED_ROWS = """
+def _rk_packed_rows(block, shape, index, count, bound):
+    index = jnp.reshape(jnp.asarray(index, dtype=int), (-1,))
+    rows = jnp.asarray(count, dtype=int)
+    out = jnp.stack((rows, jnp.asarray(shape[1], dtype=int)))
+    width = index.shape[0] * (block.shape[0] if bound is None else max(bound, 0))
+    if not block.shape[0] or not width:
+        return jnp.zeros(max(width, 1), dtype=block.dtype), out
+    n = rows * out[1]
+    stride = jnp.maximum(rows, 1)
+    pos = jnp.minimum(jnp.arange(width), jnp.maximum(n - 1, 0))
+    at = index[pos % stride] - 1 + jnp.asarray(shape[0], dtype=int) * (pos // stride)
+    return jnp.where(n > 0, block[jnp.where(n > 0, at, 0)], 0), out
+"""
+
+# `M[i, :]` (an integer `i`) or `M[rows, :]` (an integer vector `rows`) of
+# the packed matrix `x`: the row as a vector padded to the columns, or the
+# rows as a packed matrix whose row count is that of `rows`. Each authored
+# row is checked against the matrix's rows; padding slots of `rows` are not.
+function _jax_packed_rows(ctx, x::_PyVal, block::_PyVal, i::_PyVal)
+    rows, cols = _jax_length_pair(x.extent)
+    gather = _jax_is_array(i.T)
+    i = gather ? _jax_bind!(ctx, :index, _jax_row_array(ctx, i)) : i
+    index = _py_atom(i.code)
+    valid = "(" * index * " >= 1) & (" * index * " <= " * rows * ")"
+    if gather
+        mask = isempty(i.extent) ? nothing : _jax_padded_mask(i)
+        mask === nothing || (valid = "jnp.where(" * mask * ", " * valid * ", True)")
+        valid = "jnp.all(" * valid * ")"
+    end
+    _jax_masked_check(ctx, _PyVal(valid, Bool), repr("BoundsError: index outside packed matrix"))
+    count = !gather ? "1" : isempty(i.extent) ? index * ".shape[0]" : i.extent
+    helper = _jax_helper!(ctx, "_rk_packed_rows", _JAX_PACKED_ROWS)
+    entries = _jax_fresh(ctx, :block)
+    shape = _jax_fresh(ctx, :block_shape)
+    bound = _jax_packed_bound(ctx, x, 2)
+    _jax_emit!(ctx, entries * ", " * shape * " = " * helper * "(" *
+                    join((block.code, x.extent, i.code, count, bound), ", ") * ")")
+    E = eltype(x.T)
+    gather || return _PyVal(entries, Vector{E}, false, cols)
+    # The index's storage bounds the rows; the columns keep their bound.
+    _PyVal(entries, Matrix{E}, false, shape, index * ".shape[0]", 3,
+           _JaxPackedMatrix(0, nothing, x.origin.cols))
+end
+
+# Whether `M[rows, :]` of the packed matrix `x` keeps its refusal, because
+# the module's fallback for that refusal stores what it reads instead, as
+# before rows were translated: `prepare_data` computes a top-level plate's
+# data-only cell recipe for every cell (`_jax_cell_failure`), and a list of
+# data matrices (`_rk_matrix_rows`, whose bounds are `:max_rows`) is stored
+# with a common column count, its rows padded (`common_matrix_columns`).
+function _jax_packed_rows_fallback(ctx, x::_PyVal)
+    path = ctx.mod.path
+    if length(path) >= 2
+        key = (last(path[1]).id, last(path[2]).id)
+        key in ctx.mod.cell_data && !haskey(ctx.mod.cell_reasons, key) && return true
+    end
+    rows = x.origin.rows
+    rows isa _JaxSizeBound && rows.kind === :max_rows &&
+        !haskey(ctx.mod.helper_names, :common_matrix_columns)
+end
+
 function _jax_packed_index(ctx, x, indices; target = false)
     target && _jax_error("writing a packed matrix", _jax_where(ctx))
     function storage_index(message)
@@ -644,6 +713,9 @@ function _jax_packed_index(ctx, x, indices; target = false)
     integer(a) = a.T isa Type && a.T <: Integer && a.T !== Bool
     # `M[rows, j]` for an integer vector `rows` reads column `j` at them.
     gather = _jax_is_array(i.T) && ndims(i.T) == 1 && eltype(i.T) <: Integer && !_jax_logical(i.T)
+    # A stacked matrix keeps its storage read, as before rows were translated.
+    _jax_is_colon(j) && (integer(i) || gather) && !_jax_stacked_packed(x) &&
+        !_jax_packed_rows_fallback(ctx, x) && return _jax_packed_rows(ctx, x, block, i)
     integer(j) && (integer(i) || _jax_is_colon(i) || gather) ||
         return storage_index("non-integer index into a packed matrix")
     rows, cols = _jax_length_pair(x.extent)
