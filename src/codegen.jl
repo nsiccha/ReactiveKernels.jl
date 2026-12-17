@@ -4946,24 +4946,41 @@ end
 # value ids differ between two builds of one program, so an order read from a
 # `Dict` of them would give the same program two guards and two compiled types
 # (test_fresh_module.jl, "one program built twice compiles once").
-function _plate_movable_guard(inner::Plan, type_of)
-    _plate_guards_ordered(inner; movable = Dict{ValueId,Vector{ValueId}}()) && return Any[]
+_plate_movable_guard(inner::Plan, type_of) =
+    Any[Expr(:call, GlobalRef(Core, :(<:)), type_of(cid), Union{_PLATE_MOVABLE_INPUT_TYPES...})
+        for cid in _plate_movable_roots(inner)]
+function _plate_movable_roots(inner::Plan)
+    seen = ValueId[]
+    _plate_guards_ordered(inner; movable = Dict{ValueId,Vector{ValueId}}()) && return seen
     g = inner.graph
     movable = _plate_movable_args(inner)
-    terms = Any[]
-    seen = Set{ValueId}()
     for check in inner.checks, a in check.args
         a isa Value || continue
-        roots = get(movable, canon_id(g, a.id), nothing)
-        roots === nothing && continue
-        for cid in roots
-            cid in seen && continue
-            push!(seen, cid)
-            push!(terms, Expr(:call, GlobalRef(Core, :(<:)), type_of(cid),
-                              Union{_PLATE_MOVABLE_INPUT_TYPES...}))
+        for cid in get(movable, canon_id(g, a.id), ValueId[])
+            cid in seen || push!(seen, cid)
         end
     end
-    terms
+    seen
+end
+
+# The types each cell argument can have where `_plate_runtime_guard` holds: the
+# one a check requires of it, or those a moved argument is proven for. An
+# argument the guard does not test has no entry.
+function _plate_guarded_types(inner::Plan)
+    g = inner.graph
+    types = Dict{ValueId,Vector{DataType}}(
+        cid => DataType[_PLATE_MOVABLE_INPUT_TYPES...] for cid in _plate_movable_roots(inner))
+    have = Set(canon_id(g, v.id) for v in inner.have)
+    for check in inner.checks
+        required = _plate_check_signature(check.f)
+        length(required) == length(check.args) || continue
+        for (a, D) in zip(check.args, required)
+            a isa Value && D isa DataType && isconcretetype(D) || continue
+            cid = canon_id(g, a.id)
+            cid in have && (types[cid] = DataType[D])
+        end
+    end
+    types
 end
 
 # Whether every computed argument of an authored check runs before the body
@@ -6147,7 +6164,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
             dependencies, fastlocals, op_offset, scan_offsets, plate_type_exprs,
             nothing, lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes,
             program, deferred = fast_deferred,
-            readonly_slices, batch = nothing, cell, one, bound, total_seed, contract_types)
+            readonly_slices, batch = nothing, cell, one, bound, total_seed, contract_types,
+            type_guarded = true)
         _lower_authored_plate_loop_native!(fallback, inner, inner_kernel, atomic,
             callargs, callvalues, raw_arguments, prepared_arguments, marker,
             output_axes, pointwise_lhs, total_lhs, recycled, into, cells,
@@ -6385,9 +6403,13 @@ Base.@nospecializeinfer function _plate_late_invariants(
     split === nothing ? Set{Int}() : split.late_shared
 end
 
-# The split `_plate_late_invariants` reads, with `late_prologue`.
+# The split `_plate_late_invariants` reads, with `late_prologue`. `type_guarded`:
+# the cells run only where `_plate_runtime_guard` holds, so an argument of
+# unknown type has one of the types that guard admits (`_plate_guarded_types`).
+# The split they give is read only where all of them give the same one.
 Base.@nospecializeinfer function _plate_late_split(
-        inner::Plan, @nospecialize(atomic), @nospecialize(callvalues), contract_types)
+        inner::Plan, @nospecialize(atomic), @nospecialize(callvalues), contract_types;
+        type_guarded::Bool = false)
     all_types = Tuple(
         _plate_contract_argument_type(
             contract_types !== nothing && pos <= length(contract_types) &&
@@ -6398,7 +6420,18 @@ Base.@nospecializeinfer function _plate_late_split(
     shared_types = Tuple(
         _plate_shared_argument(pos, atomic, callvalues) ? all_types[pos] : nothing
         for pos in eachindex(callvalues))
-    _split_plate_invariants(inner, shared_types; all_types, require_concrete = false)
+    split(types) = _split_plate_invariants(inner, shared_types; all_types = types,
+                                           require_concrete = false)
+    type_guarded || return split(all_types)
+    admitted = _plate_guarded_types(inner)
+    choices = map(inner.have, all_types) do v, T
+        T isa Type && isconcretetype(T) ? Any[T] :
+            Any[get(admitted, canon_id(inner.graph, v.id), Any[T])...]
+    end
+    prod(length, choices; init = 1) <= 16 || return split(all_types)
+    splits = [split(Tuple(types)) for types in Iterators.product(choices...)]
+    answer(s) = s === nothing ? nothing : (s.late_shared, s.late_prologue)
+    allequal(Iterators.map(answer, splits)) ? first(splits) : split(all_types)
 end
 
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
@@ -6411,9 +6444,10 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         lane_arms; nonempty::Bool = false, total_fold = sum,
         runtime_ops, runtime_recipes, program::Bool = false, deferred = nothing,
         readonly_slices = Set{Int}(), batch = nothing, cell = nothing, one::Bool = false,
-        bound = nothing, total_seed = nothing, contract_types = nothing)
+        bound = nothing, total_seed = nothing, contract_types = nothing,
+        type_guarded::Bool = false)
     late_split = nested === nothing ?
-        _plate_late_split(inner, atomic, callvalues, contract_types) : nothing
+        _plate_late_split(inner, atomic, callvalues, contract_types; type_guarded) : nothing
     late_shared = late_split === nothing ? Set{Int}() : late_split.late_shared
     groups = nested === nothing ? _authored_plate_recipe_groups(
         inner, dependencies, root_positions, atomic, callvalues; late_shared) :

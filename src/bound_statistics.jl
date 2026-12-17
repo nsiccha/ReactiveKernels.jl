@@ -719,6 +719,20 @@ _ls_eltype(x::AbstractArray) = eltype(x)
 _ls_location_eltype(data, live) =
     promote_type(Float64, map(_ls_eltype, data)..., map(_ls_eltype, live)...)
 
+# The type the plan gives a location's value before any call: always a vector,
+# with the entries `_ls_location_eltype` finds where the declared types of its
+# parts decide them. A plate that reads a value of unknown type checks its shape
+# in every cell, and keeps shared work that may throw (a scale's logarithm)
+# inside its loop, because the cell's own work ahead of it is not proven to
+# return (`_split_plate_invariants`). Such a loop is not factored, and the
+# statistics then replace nothing.
+function _ls_location_type(data::Vector{Value}, live::Vector{Value})
+    entry(T) = T <: Number ? T : T <: AbstractArray ? eltype(T) : Any
+    entries = Any[entry(valtype(v)) for values in (data, live) for v in values]
+    all(isconcretetype, entries) || return AbstractVector
+    AbstractVector{foldl(promote_type, entries; init = Float64)}
+end
+
 # --- binding -----------------------------------------------------------------
 
 """
@@ -1596,9 +1610,10 @@ function _partial_bound_statistics(p::Plan, bound_values::Vector{Value})
         # Named from the location, never a fresh gensym: a name that changes
         # between preparations changes the prepared program's identity.
         stats = value!(copied, Symbol(stem, :_least_squares), _ls_fit_type(S))
-        loc = value!(copied, Symbol(stem, :_least_squares_location), Any)
         datavalues = Value[copied.values[id] for id in data]
         livevalues = Value[copied.values[id] for id in live]
+        loc = value!(copied, Symbol(stem, :_least_squares_location),
+            _ls_location_type(datavalues, livevalues))
         push!(recipes, Recipe(fresh, (response, datavalues...), (stats,),
             _LSStatisticsOp{S}(), 0.0, nothing, false))
         push!(recipes, Recipe(fresh - 1, (stats, response, datavalues..., livevalues..., location),
