@@ -5829,10 +5829,10 @@ Base.@nospecializeinfer function _plate_nested_native!(
         get(task_local_storage(), _PLATE_LANES, nothing) : nothing
     plate_lanes = nothing
     laned = Pair{ValueId,Pair{Symbol,Type}}[]
+    cell_types = Dict{ValueId,Any}()
     if outer_lanes !== nothing
         # The cell's ports receive one cell of each operand, typed from the
         # enclosing lowering's values.
-        cell_types = Dict{ValueId,Any}()
         for (position, v) in enumerate(inner.have)
             T = _plate_cell_value_type(_plate_lane_type(outer_lanes, callvalues[position]),
                                        position in atomic)
@@ -5867,13 +5867,43 @@ Base.@nospecializeinfer function _plate_nested_native!(
     append!(runtime_ops, _table_ops(constants, callables, recipes))
     append!(runtime_recipes, recipes)
     # The cell's shared plates and scans, each run of them one program above the
-    # cells: what it computes is every cell's, so it keeps its own storage.
+    # cells. Its values keep slots as the cell's do, the results included: they
+    # leave the program, not the plate, and a cell's result that holds one
+    # takes its buffer (`_lane_release!`).
     regions = Any[]
+    shared_types = outer_lanes === nothing || hoisted === nothing || isempty(hoisted.regions) ?
+        nothing : _nonalloc_value_types(inner,
+            Any[get(cell_types, canon_id(inner.graph, v.id), valtype(v)) for v in inner.have])
     for region in (hoisted === nothing ? () : hoisted.regions)
-        program, tables... = _lower_with_ops(region.plan;
-            cell_have_types = _nested_cell_have_types(inner, region.plan, atomic, callvalues))
+        q = region.plan
+        kept = Pair{ValueId,Symbol}[]
+        lanes = Pair{ValueId,Pair{Symbol,Type}}[]
+        region_lanes = nothing
+        if cell_slots !== nothing
+            excluded = union!(Set(canon_id(q.graph, v.id) for v in q.have),
+                              _shared_keyed_values(scalar), _shared_keyed_values(q))
+            append!(kept, (canon_id(q.graph, v.id) => gensym(Symbol(v.name, :_cell_slot))
+                           for v in _lane_slot_values(q, excluded)))
+            append!(cell_slots, (last(pair) for pair in kept))
+        elseif outer_lanes !== nothing
+            region_types, lanes = _plate_lane_types(q, Any[
+                get(shared_types, canon_id(inner.graph, v.id), valtype(v)) for v in q.have];
+                results = true, excluded = _shared_keyed_values(scalar))
+            region_lanes = _PlateLanes(outer_lanes, q, region_types)
+            append!(kept, (cid => first(lane) for (cid, lane) in lanes))
+        end
+        region_pushdowns = region_lanes === nothing ? isempty(kept) : true
+        program, tables... = _lower_with_ops(q; recycle = kept, pushdowns = region_pushdowns,
+            outline = region_pushdowns, cell_slots, plate_lanes = region_lanes,
+            cell_have_types = _nested_cell_have_types(inner, q, atomic, callvalues))
+        arguments = Any[last(pair) for pair in kept]
+        if region_lanes !== nothing
+            arguments = Any[_lane_argument(program, last(pair)) for pair in kept]
+            append!(region_lanes.lanes, (lane for (_, lane) in lanes if first(lane) in arguments))
+        end
         push!(regions, (; region.indices, ast = program, offset = length(runtime_ops),
-                        inputs = region.plan.have, outputs = region.plan.want))
+                        inputs = q.have, outputs = q.want, slot_arguments = arguments,
+                        slots = Symbol[slot for slot in arguments if slot isa Symbol]))
         append!(runtime_ops, _table_ops(tables...))
         append!(runtime_recipes, last(tables))
     end
@@ -6782,7 +6812,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             inner, head_locals, callargs, callvalues, prepared_arguments, atomic,
             input, first_cell, false) for input in region.inputs]
         result = gensym(:plate_shared_region)
-        append!(block.args, _embedded_statements(region.ast, args, result, region.offset))
+        append!(block.args, _embedded_statements(region.ast,
+            [args; region.slot_arguments], result, region.offset))
         for (k, output) in enumerate(region.outputs)
             id = canon_id(inner.graph, output.id)
             bound !== nothing && haskey(bound, id) && continue
@@ -6944,6 +6975,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # The result leaves the cell: it takes any slot buffer it shares memory
     # with or holds (`_lane_release!`).
     released = Symbol[(nested === nothing ? Symbol[] : nested.slots); last.(slotted)]::Vector{Symbol}
+    nested === nothing || foreach(region -> append!(released, region.slots), nested.regions)
     # A plate that stores its cells with tables (`stores_cells`, above) gives
     # each slot of a value computed at every cell a table
     # (`_lane_cell_take!`, `_lane_cell_release!`): cell `k` of the next position
@@ -8544,10 +8576,11 @@ end
 # slots of its plates other than its WANT and HAVE values (`_plate_lane_values`)
 # whose type is a concrete array: a non-allocating program types each slot by
 # it (`_nonallocating_program`). Any other plate allocates its output.
-function _plate_lane_types(p::Plan, have_types)
+# `results` and `excluded`: those of `_plate_lane_values`.
+function _plate_lane_types(p::Plan, have_types; results::Bool = false, excluded = ())
     types = _nonalloc_value_types(p, have_types)
     laned = Pair{ValueId,Pair{Symbol,Type}}[]
-    for v in _plate_lane_values(p)
+    for v in _plate_lane_values(p; results, excluded)
         cid = canon_id(p.graph, v.id)
         A = get(types, cid, Any)
         A isa Type && A <: Array && isconcretetype(A) || continue
@@ -8665,10 +8698,14 @@ _lane_slot_values(p::Plan, excluded) =
 # it keeps its own allocation. Every other value keeps its storage: a scan's
 # history buffer, for one, would also stop the scan from being read through
 # one slice (`_authored_scan_slice_demand`), which needs no buffer at all.
-function _plate_lane_values(p::Plan)
+# With `results`, a plate that is a WANT keeps a lane too: `p` is the shared work
+# of a plate's cells (`_nested_shared_regions`), whose results stay above them.
+# `excluded`: values the cells key a shared call with.
+function _plate_lane_values(p::Plan; results::Bool = false, excluded = ())
     g = p.graph
-    excluded = Set(canon_id(g, v.id) for v in vcat(p.want, p.have))
-    union!(excluded, _shared_keyed_values(p))
+    excluded = Set{ValueId}(excluded)
+    union!(excluded, (canon_id(g, v.id) for v in p.have), _shared_keyed_values(p))
+    results || union!(excluded, (canon_id(g, v.id) for v in p.want))
     Value[only(r.outputs) for r in p.recipes
           if r.op isa _AuthoredPlateOp && length(r.outputs) == 1 &&
              !(canon_id(g, only(r.outputs).id) in excluded) &&
