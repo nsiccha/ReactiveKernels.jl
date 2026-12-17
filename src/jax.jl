@@ -2874,18 +2874,34 @@ _jax_colon_call(ctx::_JaxContext, iter) =
 
 # A generator's element and whether its filter keeps it (`nothing` without a
 # filter). Julia evaluates the filter at every element, and the element only
-# where it holds. The mapped function computes both everywhere, so a check in
-# the element is masked by the filter, as one in `b` of `a && b` is by `a`.
+# where it holds. The mapped function runs at every element, so a filtered one
+# is the conditional `c(j) ? f(j) : 0`, whose value the filter then drops: a
+# skipped element's checks hold, and it reaches no derivative (`1 / x` at a
+# skipped zero has an infinite one, which a mask alone turns into NaN).
 function _jax_filtered_element(ctx::_JaxContext, body, condition)
-    condition === nothing && return _jax_expr(ctx, body), nothing
-    keep = _jax_expr(ctx, condition)
-    ctx.traced_branches += 1
-    value = try
-        _jax_with_guard(() -> _jax_expr(ctx, body), ctx.scope, keep.code)
-    finally
-        ctx.traced_branches -= 1
-    end
+    condition === nothing && return _jax_generator_element(ctx, body), nothing
+    keep = _jax_static_scalar!(ctx, _jax_expr(ctx, condition))
+    # A filter decided while emitting keeps every element or none. The
+    # reduction over none still has the element's type.
+    keep.code == "True" && return _jax_generator_element(ctx, body), keep
+    keep.code == "False" && return _jax_with_guard(() -> _jax_generator_element(ctx, body), ctx.scope, keep.code), keep
+    E = Ref{Any}()
+    value = _jax_conditional(ctx, keep, () -> begin
+            element = _jax_generator_element(ctx, body)
+            E[] = _jax_typeof(element)
+            element
+        end, () -> _jax_literal(zero(E[] === Union{} ? Bool : E[])))
     value, keep
+end
+# An element every generator maps: a number.
+function _jax_generator_element(ctx::_JaxContext, body)
+    value = _jax_expr(ctx, body)
+    _jax_translation_only(value) &&
+        _jax_error("storing a callable or type in a comprehension or generator has no JAX translation",
+                   _jax_where(ctx))
+    E = _jax_typeof(value)
+    E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
+    value
 end
 
 # A generator over a vector's elements (`o.square for o in out`): `jax.vmap`
@@ -2915,7 +2931,6 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
     f = _jax_element_callable!(ctx, inner, hint, [element],
                                keep === nothing ? value.code : "(" * value.code * ", " * keep.code * ")")
     E = _jax_typeof(value)
-    E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
     # An empty collection maps no element (`_jax_nonempty`).
     xs = _jax_bind!(ctx, :collection, xs)
     first_column = _jax_columns(xs.T) ? _jax_column(xs, 1) : xs
@@ -3049,12 +3064,8 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
                          _jax_filtered_element(ctx, body, condition))
         value, keep = masked ? _jax_with_data_reach(() -> _jax_with_guard(element, run, kept)) :
             element()
-        _jax_translation_only(value) &&
-            _jax_error("storing a callable or type in a comprehension or generator has no JAX translation",
-                       _jax_where(ctx))
         if masked
             E = _jax_typeof(value)
-            E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
             # Both arms return the element's type, and a filter's `Bool`.
             arm = "jnp.asarray(" * value.code * ", dtype=" * _jax_dtype(E) * ")"
             zero = "jnp.zeros((), dtype=" * _jax_dtype(E) * ")"
@@ -3092,7 +3103,6 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
     mapped = rank == 1 ? mapper * "(" * f * ")(" * only(indices) * ")" :
         f * "(" * join(indices, ", ") * ")"
     E = _jax_typeof(value)
-    E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
     # An empty range maps no element (`_jax_nonempty`); several map none when
     # any of them is empty.
     nonempty = _jax_all_nonempty([a.stepped ? _jax_nonempty("1", a.steps) : _jax_nonempty(a.lo.code, a.hi.code)

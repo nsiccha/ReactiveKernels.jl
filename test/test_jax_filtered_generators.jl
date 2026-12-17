@@ -1,7 +1,7 @@
 module JAXFilteredGeneratorTests
 # Julia evaluates the element of `f(j) for j in J if c(j)` only where `c(j)`
-# holds. The module computes it at every `j` and drops the others, so a
-# runtime check in the element holds wherever the filter does not.
+# holds. The module maps every `j` and drops the others, so a skipped element
+# must raise no runtime check and reach no derivative.
 using ReactiveKernels, Test
 include("jax_python.jl")
 
@@ -35,10 +35,10 @@ end
     total = sum(u[i] * u[k[j]] for i in eachindex(u), j in eachindex(k) if 1 <= k[j] <= length(u); init = 0.0)
 end
 @kernel filtered_maximum(u::Vector{Float64}, k::Vector{Int}) = begin
-    total = maximum(u[k[j]] for j in eachindex(k) if 1 <= k[j] <= length(u); init = -10.0)
+    total = maximum(u[k[j]] for j in eachindex(k) if 1 <= k[j] <= length(u))
 end
 @kernel filtered_minimum(u::Vector{Float64}, k::Vector{Int}) = begin
-    total = minimum(u[k[j]] for j in eachindex(k) if 1 <= k[j] <= length(u); init = 10.0)
+    total = minimum(u[k[j]] for j in eachindex(k) if 1 <= k[j] <= length(u))
 end
 @kernel filtered_any(u::Vector{Float64}, k::Vector{Int}) = begin
     total = any(u[k[j]] > 1.0 for j in eachindex(k) if 1 <= k[j] <= length(u)) ? 2u[1] : 3u[1]
@@ -46,9 +46,11 @@ end
 @kernel filtered_all(u::Vector{Float64}, k::Vector{Int}) = begin
     total = all(u[k[j]] > 0.0 for j in eachindex(k) if 1 <= k[j] <= length(u)) ? 2u[1] : 3u[1]
 end
-@kernel filtered_comprehension(u::Vector{Float64}, k::Vector{Int}) = begin
-    kept = [u[k[j]] for j in eachindex(k) if 1 <= k[j] <= length(u)]
-    total = sum(abs2, kept)
+# The module refuses a filtered comprehension of its arguments, whose length is
+# data. `prepare_data` evaluates this one.
+@kernel filtered_comprehension(u::Vector{Float64}, d::Vector{Float64}, k::Vector{Int}) = begin
+    kept = [d[k[j]] for j in eachindex(k) if 1 <= k[j] <= length(d)]
+    total = u[1] * sum(abs2, kept)
 end
 # A check nested in the element's own branch.
 @kernel filtered_branch(u::Vector{Float64}, k::Vector{Int}) = begin
@@ -66,15 +68,20 @@ end
 @kernel filtered_domain(u::Vector{Float64}, s::Vector{Float64}) = begin
     total = sum(sqrt(u[1] - s[j]) for j in eachindex(s) if u[1] > s[j]; init = 0.0)
 end
-@kernel branch_domain(u::Vector{Float64}, s::Vector{Float64}) = begin
-    total = sum(u[1] > s[j] ? sqrt(u[1] - s[j]) : 0.0 for j in eachindex(s); init = 0.0)
+# `1 / x` has no check, and an infinite derivative at a skipped zero.
+@kernel filtered_reciprocal(u::Vector{Float64}) = begin
+    total = sum(1 / x for x in u if x > 0.0; init = 0.0) + sum(1 / u[i] for i in eachindex(u) if u[i] > 0.0; init = 0.0)
+end
+# An element that only throws is its check.
+@kernel filtered_throw(u::Vector{Float64}) = begin
+    total = u[1] + sum(throw(ArgumentError("negative")) for x in u if x < 0.0; init = 0.0)
 end
 @kernel filtered_domain_kept(u::Vector{Float64}, s::Vector{Float64}) = begin
     total = sum(sqrt(u[1] - s[j]) for j in eachindex(s) if u[1] > s[j] - 1.0; init = 0.0)
 end
 
 const INDEXED = (; filtered_collection, filtered_enumerate, filtered_product, filtered_maximum,
-                 filtered_minimum, filtered_any, filtered_all, filtered_comprehension, filtered_branch)
+                 filtered_minimum, filtered_any, filtered_all, filtered_branch)
 
 # The gradient of `f` at `u` by central differences.
 function differences(f, u; h = 1e-6)
@@ -86,13 +93,14 @@ end
 
 # The module's value and gradient at `u`, with the data as arguments, through
 # `prepare_data` and bound, against native Julia.
-function agrees(spec, have, u, data)
+function agrees(spec, have, u, data; forms = (false, true, :arguments), gradient = nothing)
     native = prepare(spec; have, want = :total)
     f(u) = native(u, data...)
-    value, gradient = f(u), differences(f, u)
-    plain = jax_source(spec; have, want = :total)
-    bound = jax_source(spec; have, want = :total, data = NamedTuple{have[2:end]}(data))
-    for (src, how) in ((plain, false), (bound, true), (bound, :arguments))
+    value = f(u)
+    gradient = something(gradient, differences(f, u))
+    for how in forms
+        src = how === false ? jax_source(spec; have, want = :total) :
+            jax_source(spec; have, want = :total, data = NamedTuple{have[2:end]}(data))
         r = rk_jax_evaluate(src, "kernel", (u, data...); grad = true, prepare = how)
         @test r.value ≈ value rtol = 1e-14
         @test r.grad ≈ gradient rtol = 1e-7 atol = 1e-8
@@ -103,6 +111,13 @@ end
     sum_have = (:u, :w, :s)
     text = string(jax_source(filtered_sum; have = sum_have, want = :total))
     @test occursin(r"_rk_check\(jnp\.logical_or\(.*jnp\.logical_not\(", text)
+    err = try
+        jax_source(filtered_comprehension; have = (:u, :d, :k), want = :total)
+    catch e
+        e
+    end
+    @test err isa JAXEmissionError
+    @test occursin("a filtered comprehension has a data-dependent length", sprint(showerror, err))
 
     if !rk_jax_available()
         @test_skip false
@@ -115,7 +130,14 @@ end
             agrees(spec, (:u, :k), [0.5, 1.3, 0.1], ([0, 2, 7, 3],))
             agrees(spec, (:u, :k), [0.5, 1.3, 0.1], ([1, 2, 3],))
         end
-        @testset "data ends" agrees(filtered_stepped, (:u, :k, :stops), [0.5, 1.3, 0.1], ([0, 2, 7, 3], [0, 2, 4]))
+        # A range needs a static bound, which the bound data gives.
+        @testset "data ends" agrees(filtered_stepped, (:u, :k, :stops), [0.5, 1.3, 0.1], ([0, 2, 7, 3], [0, 2, 4]);
+                                    forms = (true, :arguments))
+        @testset "comprehension" agrees(filtered_comprehension, (:u, :d, :k), [0.5], ([1.0, 2.0, 3.0], [0, 2, 7, 3]);
+                                        forms = (true, :arguments))
+        @testset "reciprocal" agrees(filtered_reciprocal, (:u,), [0.5, 0.0, -2.0], ();
+                                     forms = (false,), gradient = [-8.0, 0.0, 0.0])
+        @testset "throw" agrees(filtered_throw, (:u,), [0.5, 2.0], (); forms = (false,))
         @testset "domain" agrees(filtered_domain, (:u, :s), [1.5], ([0.5, 2.0, 1.0],))
 
         # Checks that Julia does reach still raise.
@@ -128,6 +150,7 @@ end
             raises(filtered_kept_out_of_range, sum_have, (u, [2.0, 1.0], [0, 1]), "BoundsError")
             raises(filter_out_of_range, (:u, :k), (u, [1, 4]), "BoundsError")
             raises(filtered_domain_kept, (:u, :s), ([1.5], [0.5, 2.0]), "DomainError")
+            raises(filtered_throw, (:u,), ([0.5, -2.0],), "negative")
         end
         @testset "runtime_checks = :nan" begin
             for (spec, finite) in ((filtered_sum, true), (filtered_kept_out_of_range, false))
