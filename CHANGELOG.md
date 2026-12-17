@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.61
+
+- The reverse gradient of a `prepare_nonallocating` kernel works again for a
+  plate that no active input reaches and whose cell type is not declared, such
+  as a cell that returns its operand. Since 0.2.28, two helpers that such a
+  plate calls at run time returned tuples Julia could not infer: the call
+  dispatched and allocated, and native Enzyme could refuse the gradient with
+  `EnzymeMutabilityException`.
+
 ## 0.2.60
 
 - Building a runtime definition (`_kernel_eval_definition`, through which

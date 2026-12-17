@@ -182,8 +182,10 @@ end
 # Keep construction of the immutable Broadcasted descriptor inside the lowered
 # plate call.  On Julia 1.10, returning a multi-axis descriptor across either
 # helper boundary defeats scalar replacement and allocates on every reduction.
+# Generated kernels call this at run time, so the tuple's type must infer:
+# construction code's `_ntuple` collects into a `Vector{Any}` instead.
 @inline function _authored_plate_arguments(::Val{A}, args...) where {A}
-    _ntuple(length(args)) do index
+    ntuple(Val(length(args))) do index
         _authored_plate_argument(Val(A), index, getfield(args, index))
     end
 end
@@ -443,7 +445,8 @@ end
 # recovers a homogeneous element type at runtime.
 function _authored_plate_result_eltype(op::_AuthoredPlateOp{K,A},
                                        argtypes) where {K,A}
-    element_types = _ntuple(length(argtypes)) do position
+    # Called at run time too; see `_authored_plate_arguments`.
+    element_types = ntuple(Val(length(argtypes))) do position
         argtype = argtypes[position]
         (position in A || argtype <: Number) ? argtype : eltype(argtype)
     end
