@@ -23,13 +23,27 @@ _record_library_module(m::Module) =
 # is its entries: the translations hold one as a dense array.
 _record_sized_array(@nospecialize(T)) = T <: AbstractArray && hasmethod(size, Tuple{Type{T}})
 
+# An element of a categorical array is its label: the exported modules take and
+# hold it as that text or number, as they do any other label, never as the pool
+# and the code that CategoricalArrays stores. The package is known by its
+# identity, so ReactiveKernels neither depends on it nor compiles again when it
+# loads.
+const _CATEGORICAL_ARRAYS =
+    Base.PkgId(Base.UUID("324d7699-5711-5eae-9e2f-1d82baa6b597"), "CategoricalArrays")
+_label_struct(T::DataType) = nameof(T) === :CategoricalValue &&
+    Base.PkgId(parentmodule(T)) == _CATEGORICAL_ARRAYS
+# Whether a value of type `T` is such a label or holds one.
+_holds_label(@nospecialize(T)) = T isa Union ? any(_holds_label, Base.uniontypes(T)) :
+    T isa DataType && (_label_struct(T) || T <: AbstractArray && _holds_label(eltype(T)) ||
+                       T <: Union{Tuple,NamedTuple} && isconcretetype(T) && any(_holds_label, fieldtypes(T)))
+
 function _record_struct(@nospecialize(T))
     T isa DataType && isconcretetype(T) && isstructtype(T) && !ismutabletype(T) || return false
     T <: Union{Function,Exception,Type,Number,AbstractString,AbstractChar,AbstractRange,
                Tuple,NamedTuple} && return false
     # A type without fields is a singleton, which its type alone represents.
     fieldcount(T) > 0 || return false
-    !_record_library_module(parentmodule(T)) && !_record_sized_array(T)
+    !_record_library_module(parentmodule(T)) && !_record_sized_array(T) && !_label_struct(T)
 end
 _record_array(@nospecialize(T)) = T isa DataType && T <: AbstractArray && !(T <: Array) &&
     _record_struct(T)
