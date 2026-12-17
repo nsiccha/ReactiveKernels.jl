@@ -71,15 +71,45 @@ end
     y = nothing_local(x) + nothing_arms(x)
 end
 
+# A tuple or named tuple holds `nothing` as a C++ `nullptr` (0.2.14 and later,
+# snag `cpp-nothing-tupl-cf33a68f`). The value beside it is read as from any
+# tuple. A `nothing` read back by index, by name, by destructuring or in a
+# helper the tuple is passed to is again decided by its type alone.
+@traceable nothing_paired(x; d = nothing) = first((x, d))
+@traceable function nothing_field(x; d = nothing)
+    t = (x, d)
+    t[2] === nothing ? t[1] : 2x
+end
+@traceable function nothing_destructured(x; d = nothing)
+    a, b = (x, d)
+    b isa Nothing ? a : 2a
+end
+@traceable function nothing_named(x; d = nothing)
+    t = (optional = d, value = x)
+    isnothing(t.optional) ? t.value : 2x
+end
+@traceable nothing_second(t) = isnothing(t[2]) ? t[1] : 2t[1]
+@kernel nothing_tuple(x::Float64) = begin
+    y = nothing_paired(x)
+end
+@kernel nothing_tuple_reads(x::Float64) = begin
+    y = nothing_field(x) + nothing_destructured(x) + nothing_named(x)
+end
+# The same callee given a tuple with a `nothing` and one with a value.
+@kernel nothing_tuple_passed(x::Float64, b::Float64) = begin
+    y = nothing_second((x, nothing)) + nothing_second((x, b))
+end
+
 # Any other reading of `nothing` has no C++ value to read, as native Julia has
 # no method for it: emission refuses and names the call.
 @traceable nothing_added(x; d = nothing) = x + d
 @kernel nothing_arithmetic(x::Float64) = begin
     y = nothing_added(x)
 end
-@traceable nothing_paired(x; d = nothing) = first((x, d))
-@kernel nothing_tuple(x::Float64) = begin
-    y = nothing_paired(x)
+@traceable nothing_tuple_added(x; d = nothing) = sum_fields((x, d))
+@traceable sum_fields(t) = t[1] + t[2]
+@kernel nothing_tuple_arithmetic(x::Float64) = begin
+    y = nothing_tuple_added(x)
 end
 
 function compiled(f, sources, runtime)
@@ -115,7 +145,8 @@ const ENTRIES = (
     (:nothing_default, nothing_default), (:nothing_given, nothing_given),
     (:nothing_ignored, nothing_ignored), (:nothing_passed, nothing_passed),
     (:nothing_mixed, nothing_mixed), (:nothing_tests, nothing_tests),
-    (:nothing_locals, nothing_locals),
+    (:nothing_locals, nothing_locals), (:nothing_tuple, nothing_tuple),
+    (:nothing_tuple_reads, nothing_tuple_reads), (:nothing_tuple_passed, nothing_tuple_passed),
 )
 
 @testset "C++ of a helper whose formal or local holds nothing" begin
@@ -129,7 +160,7 @@ const ENTRIES = (
         doubled(source) = count("int64_t(2)", source)
         @test doubled(sources[1]) == doubled(sources[2]) == doubled(sources[4]) == 0
         @test doubled(sources[5]) == 2
-        for (kernel, pattern) in ((nothing_arithmetic, "`+` of `nothing`"), (nothing_tuple, "a tuple holding `nothing`"))
+        for (kernel, pattern) in ((nothing_arithmetic, "`+` of `nothing`"), (nothing_tuple_arithmetic, "`+` of `nothing`"))
             error = try
                 cpp_source(kernel; want = :y, name = :refused, runtime)
                 nothing
@@ -142,7 +173,7 @@ const ENTRIES = (
         compiled(sources, runtime) do handle
             for x in (-1.5, 0.0, 3.25)
                 for (name, kernel) in ENTRIES
-                    args = kernel === nothing_mixed ? (x, 0.75) :
+                    args = kernel === nothing_mixed || kernel === nothing_tuple_passed ? (x, 0.75) :
                            kernel === nothing_tests ? (x, -2.0, 4.0, 0.75) : (x,)
                     @test scalar_call(handle, name, runtime, args) == (0, prepare(kernel; want = :y)(args...))
                 end
