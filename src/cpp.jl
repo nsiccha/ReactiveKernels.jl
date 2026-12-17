@@ -1934,7 +1934,7 @@ function _cpp_expr(ctx, ex)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
-        _cpp_is_gather_index(index) && return _cpp_gather(ctx, array, index)
+        _cpp_is_array_index(index) && return _cpp_gather(ctx, array, index)
         proof = _cpp_bounds_proof!(ctx, array, ex.args[1], ex.args[2])
         code = proof === nothing ?
             "rk_cpp::at(" * array.code * ", " * _cpp_index(ctx, index) * ")" :
@@ -2616,7 +2616,7 @@ function _cpp_call(ctx, f, args)
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
         a.T <: AbstractVector && length(args) > 2 && return _cpp_matrix_at(ctx, a, args[2:end])
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
-        length(args) == 2 && _cpp_is_gather_index(index) && return _cpp_gather(ctx, a, index)
+        length(args) == 2 && _cpp_is_array_index(index) && return _cpp_gather(ctx, a, index)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
         eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
@@ -2640,7 +2640,7 @@ function _cpp_call(ctx, f, args)
         a.T in _CPP_SCALAR_TYPES || _cpp_error(ctx,
             "inv operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, /, Any[_cpp_literal(ctx, one(a.T)), a])
-    elseif f in (first, last)
+    elseif f in (first, last) && length(args) == 1
         a = _cpp_value(ctx, only(args))
         a.T <: Union{Tuple,NamedTuple} || _cpp_error(ctx,
             f, " is currently translated for numerical tuples")

@@ -71,6 +71,15 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   short circuit does. `sum(f, x)` and `prod(f, x)` reduce `f.(x)`; over no
   entries they raise the same error unless `f` is `identity`, `abs` or `abs2`. `f` is a
   named function or `!` of one; an anonymous function is not translated yet.
+- `clamp(x, lo, hi)` of numbers, and `clamp.(x, lo, hi)`, have the promoted
+  type of the three and keep a NaN `x` (0.2.79 and later). `first(x)` and
+  `last(x)` give the end entries of a vector, matrix or unit range; an empty
+  array has none (status 3). `Vector(x)`, `Array(x)` and `Matrix(A)`, or with
+  an element type `Vector{Float64}(x)`, give a fresh array of the entries; one
+  the type cannot hold is an `InexactError` (status 7).
+- `push!` and other calls that change an array's length raise
+  `CppEmissionError`. Write a comprehension, or allocate the final length with
+  `zeros(T, n)` and write its entries.
 - `collect(x)` and `repeat(x, m)` of a vector or a unit range build fresh
   vectors; a negative count is Julia's `ArgumentError`. `sum(A; dims = d)` and
   `prod(A; dims = d)` of a matrix, with `d` written as `1` or `2`, give its

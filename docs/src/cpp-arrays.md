@@ -3,7 +3,8 @@
 This guide continues [C++ translations](cpp-translations.md): the forms that
 make, read and describe vectors and matrices in `cpp_source`, each with
 Julia's semantics.
-Broadcasts, `reshape`, `vec`, `permutedims` and writes into slices are in
+Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
+rows and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
 
 ## Slices and comprehensions
@@ -45,7 +46,14 @@ literal to a name, `v = [a, b]`, or passes one to a kernel,
 `f([a, b], [K])`; `cpp_source` refused such a call before.
 
 `vcat(a, b, …)` and `[a; b]` (0.1.603+) append numerical scalars and vectors,
-including unit ranges, into a fresh vector. Matrix `vcat` raises `CppEmissionError`.
+including unit ranges, into a fresh vector. With a matrix among the operands
+(0.2.79 and later) the result is a matrix: a vector counts as one column and a
+number as one entry, and column counts that differ are an error (status 1).
+
+`reduce(vcat, rows)` of a vector of numerical vectors (0.2.79 and later) joins
+their entries into one fresh vector, so it needs the portable runtime, which
+holds [nested arrays](#Nested-results-and-stacking). No rows is an error
+(status 10), as in Julia, which has no value for that reduction.
 
 `hcat(a, b, …)` and `[a b]` (0.1.697+) join their columns into a fresh matrix.
 Each matrix contributes its runtime width, each vector or scalar one column.
@@ -87,32 +95,18 @@ call, only the arm that call selects. Arithmetic on
 
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
 `all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
+A matrix takes such a vector on either axis or both, beside integers, ranges
+and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.79 and later). So
+does a Boolean vector, which selects the entries where it is `true`:
+`v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
+(status 3).
 `view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)
-or as a copy (exception runtime); `view(v, idx)` reads `v[idx]`. Views are
+or as a copy (exception runtime); `view(v, idx)` and `view(v, mask)` read
+`v[idx]` and `v[mask]`. Views are
 read-only: writing through one raises `CppEmissionError`. A position outside
 `v` is the bounds error (status 3, or `std::out_of_range`); an empty range
-reads nothing. Matrix views and Boolean masks raise `CppEmissionError`.
-
-## Rows read at an index
-
-A row-wise product of a matrix with rows of a table read at an index,
-`vec(sum(A .* table[k, :]; dims=2))`, `sum(table[k, :] .* A; dims=2)` or
-`dropdims(…; dims=2)`, the product on a line of its own or not, is one runtime
-loop over the rows (0.1.615 and later), the operation the plan rewrite makes of
-it for every target ([native programs](nonallocating.md#Rows-read-at-an-index)).
-Each row reads its table row in place and adds its products in column order
-from zero, as the native loop does, so nothing rows × columns is allocated and
-a result of two or more rows has the native values bit for bit. Every entry of
-`k` is checked against the table's rows first, also when there are no
-columns (the bounds error, status 3, or `std::out_of_range`); then `A`
-broadcasts against the gathered rows, an extent of 1 repeating, and other
-extents that differ are a `DimensionMismatch` (status 1, or
-`std::invalid_argument`). `A` and `table` are `Float32` or `Float64`
-matrices, so the portable runtime translates it, and `k` a vector of integer
-positions. Ordinary reverse through the loop (static Enzyme) adds each row's
-cotangent into the table row it read. Integer matrices, whose products wrap
-in Julia, raise `CppEmissionError`, as does gathering `table[k, :]` on its
-own, which a sum whose gathered rows another value reads needs.
+reads nothing. Matrix views, a Boolean matrix as an index and writes at a
+vector of positions or a mask raise `CppEmissionError`.
 
 ## Plates over arrays and tuples
 
