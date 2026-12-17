@@ -629,7 +629,8 @@ end
 # axis marker, which is the first lane that is an axis. Each of these results
 # holds the array whole, so it is an alias; its readers are then checked like
 # any other. The plate itself reads it only through shape queries and one
-# `_broadcast_getindex` per cell coordinate (`_cell_array_lane_reads`).
+# `_broadcast_getindex` per cell coordinate (`_cell_array_lane_reads`); so does
+# the first cell's work ahead of its loop (`_plate_first_cell_read`).
 function _cell_array_lane(x, names)
     x isa Expr && x.head === :call || return false
     fn = _cell_array_function(first(x.args))
@@ -668,7 +669,7 @@ function _cell_array_lane_reads(fn, x, names)
         # the method (a plate over scalars alone has none).
         return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
     elseif fn === Base.Broadcast._broadcast_getindex || fn === _plate_read ||
-            fn === _cell_array_gather
+            fn === _plate_first_cell_read || fn === _cell_array_gather
         # A gather of a composed value is its indexing (`_cell_array_select`).
         return length(x.args) >= 3 && named(x.args[2]) && free(x.args[3:end])
     elseif fn === _plate_vector_sum
@@ -868,6 +869,118 @@ function _cell_array_elementwise_operands!(out, ex::Expr)
     out
 end
 
+# The names of `sources` that can hold an array of `aliases` whole, added to it.
+function _cell_array_grow_aliases!(aliases::Set{Symbol}, sources)
+    grew = true
+    while grew
+        grew = false
+        for (lhs, rhs) in sources
+            lhs in aliases && continue
+            if _cell_array_aliases(rhs, aliases)
+                push!(aliases, lhs); grew = true
+            end
+        end
+    end
+    aliases
+end
+
+# Whether `body` reads the arrays `aliases` name only as `_cell_array_reads`
+# allows. `sources` holds each name's defining expression, calls expanded.
+function _cell_array_body_reads(body, sources, repeated, aliases, recipes, authored_checks)
+    valid = Ref(true)
+    function check(ex)
+        valid[] || return
+        ex isa Expr || return
+        ex.head in (:quote, :inert) && return
+        guard = _cell_array_guard_call(ex)
+        if guard !== nothing
+            valid[] = _cell_array_guard_reads(guard, aliases, recipes)
+        elseif ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
+            lhs = ex.args[1]
+            # `sources` holds a name's last assignment; a name assigned
+            # more than once (a plate's running total) is read here.
+            rhs = _symbol_in(lhs, repeated) ? ex.args[2] : get(sources, lhs, ex.args[2])
+            valid[] = _cell_array_reads(rhs, aliases; alias=_symbol_in(lhs, aliases),
+                internal=rhs === ex.args[2], authored_checks)
+        elseif ex.head === :local && length(ex.args) == 1 &&
+                ex.args[1] isa Expr && ex.args[1].head === :(::)
+            return
+        elseif ex.head in (:block, :for, :while, :let, :if)
+            foreach(check, ex.args)
+        else
+            valid[] = _cell_array_reads(ex, aliases; internal=true, authored_checks)
+        end
+    end
+    check(body)
+    valid[]
+end
+
+# The call ahead of a plate's loop that takes the first cell's statements as
+# programs (`_plate_hoist_guard_call`), as a statement or as the value of one;
+# `nothing` for any other statement. The programs run inside the cell that
+# makes the call and keep none of the values it passes, so an array of that
+# cell does not escape through them: they are read, and rewritten, as the rest
+# of the cell is, each in its own scope. An array that a program checks against
+# a declared type keeps its storage: the pass rewrites no check there.
+function _cell_array_guard_call(ex::Expr)
+    call = ex.head === :(=) && length(ex.args) == 2 ? ex.args[2] : ex
+    Meta.isexpr(call, :call) && length(call.args) >= 3 && _rw_first_cell_call(call.args[1]) &&
+        call.args[2] isa _PlateProgram && call.args[3] isa _PlateProgram ? call : nothing
+end
+
+# The parameters of a guard's program that receive a value of `names`.
+function _cell_array_program_names(program, call, names)
+    parameters, captures = program.ast.args[1].args, call.args[4:end]
+    Set{Symbol}(p for (p, a) in zip(parameters, captures) if a isa Symbol && _symbol_in(a, names))
+end
+
+# A program's definitions: each name's expression with calls expanded, the
+# names assigned more than once, and those declared with a type.
+function _cell_array_program_definitions(body, recipes)
+    sources, repeated, typed = Dict{Symbol,Any}(), Set{Symbol}(), Set{Symbol}()
+    _index_run_visit(body) do ex
+        if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
+            _symbol_haskey(sources, ex.args[1]) && push!(repeated, ex.args[1])
+            sources[ex.args[1]] = _cell_array_expand_call(ex.args[2], recipes)
+        elseif ex.head === :local && length(ex.args) == 1 &&
+                Meta.isexpr(only(ex.args), :(::)) && only(ex.args).args[1] isa Symbol
+            push!(typed, only(ex.args).args[1])
+        end
+    end
+    sources, repeated, typed
+end
+
+function _cell_array_guard_reads(call, aliases, recipes)
+    all(a -> a isa Symbol || !_cell_array_has(a, aliases), call.args[4:end]) || return false
+    all(call.args[2:3]) do program
+        names = _cell_array_program_names(program, call, aliases)
+        isempty(names) && return true
+        body = program.ast.args[2]
+        sources, repeated, typed = _cell_array_program_definitions(body, recipes)
+        _cell_array_grow_aliases!(names, sources)
+        isdisjoint(names, repeated) && isdisjoint(names, typed) &&
+            _cell_array_body_reads(body, sources, repeated, names, recipes, false)
+    end
+end
+
+function _cell_array_guard_programs(call, changed, recipes)
+    programs = map(call.args[2:3]) do program
+        names = _cell_array_program_names(program, call, changed)
+        isempty(names) && return program
+        signature, body = program.ast.args
+        sources, repeated, _ = _cell_array_program_definitions(body, recipes)
+        _cell_array_grow_aliases!(names, sources)
+        lowered = _index_run_replace(body) do ex
+            ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return ex
+            rhs = _symbol_in(ex.args[1], repeated) ? ex.args[2] : sources[ex.args[1]]
+            rhs !== ex.args[2] && _cell_array_has(rhs, names) ? Expr(:(=), ex.args[1], rhs) : ex
+        end
+        _PlateProgram(Expr(program.ast.head, signature, lowered), program.axes,
+                      program.always_inline)
+    end
+    Expr(:call, call.args[1], programs..., call.args[4:end]...)
+end
+
 # Analyze flattened native def/use, including calls whose source belongs to a
 # different embedded kernel. Keep names and executable tables unchanged. A
 # returned value or unknown reader makes the candidate ineligible.
@@ -940,17 +1053,7 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             producer === nothing && continue
             gather = _cell_array_function(first(producer.args)) === _cell_array_gather
             gather && !(name in elementwise) && continue
-            aliases = Set([name])
-            grew = true
-            while grew
-                grew = false
-                for (lhs, rhs) in sources
-                    lhs in aliases && continue
-                    if _cell_array_aliases(rhs, aliases)
-                        push!(aliases, lhs); grew = true
-                    end
-                end
-            end
+            aliases = _cell_array_grow_aliases!(Set([name]), sources)
             isempty(intersect(aliases, repeated)) || continue
             # An authored check reads a gather's view as the copy Julia's
             # indexing returns only when the gather borrowed it from its source
@@ -962,29 +1065,8 @@ function _lower_cell_arrays_native(body::Expr, recipes)
             source = gather ? producer.args[2] : nothing
             authored_checks = !gather || source isa Symbol &&
                 !_symbol_in(name, letbound) && !any(a -> _symbol_in(a, declared), aliases)
-            valid = Ref(true)
-            function check(ex)
-                valid[] || return
-                ex isa Expr || return
-                ex.head in (:quote, :inert) && return
-                if ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol
-                    lhs = ex.args[1]
-                    # `sources` holds a name's last assignment; a name assigned
-                    # more than once (a plate's running total) is read here.
-                    rhs = _symbol_in(lhs, repeated) ? ex.args[2] : get(sources, lhs, ex.args[2])
-                    valid[] = _cell_array_reads(rhs, aliases; alias=_symbol_in(lhs, aliases),
-                        internal=rhs === ex.args[2], authored_checks)
-                elseif ex.head === :local && length(ex.args) == 1 &&
-                        ex.args[1] isa Expr && ex.args[1].head === :(::)
-                    return
-                elseif ex.head in (:block, :for, :while, :let, :if)
-                    foreach(check, ex.args)
-                else
-                    valid[] = _cell_array_reads(ex, aliases; internal=true, authored_checks)
-                end
-            end
-            check(body)
-            valid[] || continue
+            _cell_array_body_reads(body, sources, repeated, aliases, recipes,
+                                   authored_checks) || continue
             replacements[name] = producer
             sources[name] = producer
             union!(changed, aliases)
@@ -998,7 +1080,12 @@ function _lower_cell_arrays_native(body::Expr, recipes)
     end
     isempty(replacements) && return body
     lowered = _index_run_replace(body) do ex
-        if ex.head === :local && length(ex.args) == 1
+        guard = _cell_array_guard_call(ex)
+        if guard !== nothing
+            any(a -> _cell_array_has(a, changed), guard.args[4:end]) || return ex
+            call = _cell_array_guard_programs(guard, changed, recipes)
+            return ex.head === :(=) ? Expr(:(=), ex.args[1], call) : call
+        elseif ex.head === :local && length(ex.args) == 1
             typed = only(ex.args)
             typed isa Expr && typed.head === :(::) && _symbol_in(typed.args[1], changed) &&
                 return Expr(:local, typed.args[1])

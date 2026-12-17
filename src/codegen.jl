@@ -7751,10 +7751,16 @@ _PlateProgram(ast::Expr, axes) = _PlateProgram(ast, axes, false)
 function _rewrite_embedded(program::_PlateProgram, names::Dict{Symbol,Any}, op_offset::Int)
     # The function has its own scope; only its caller's axes name moves. A
     # program that receives the whole operation table (`_plate_hoist_guard_call`)
-    # reads its entries by position, and those move with the embedded body.
+    # reads its entries by position, and those move with the embedded body. So
+    # do the positions its inline statements' locals carry
+    # (`_inline_local_name`).
     signature, body = program.ast.args
-    _PlateProgram(Expr(program.ast.head, signature,
-                       _rewrite_embedded(body, Dict{Symbol,Any}(), op_offset)),
+    own = Dict{Symbol,Any}()
+    for name in _local_symbols!(Set{Symbol}(), body)
+        _inline_local_index(name) === nothing ||
+            (own[name] = _inline_shifted_local(name, op_offset))
+    end
+    _PlateProgram(Expr(program.ast.head, signature, _rewrite_embedded(body, own, op_offset)),
         program.axes === nothing ? nothing : get(names, program.axes, program.axes),
         program.always_inline)
 end
