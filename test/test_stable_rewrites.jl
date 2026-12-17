@@ -3,9 +3,13 @@
 # and `simplify = false` keeps the literal arithmetic (snag
 # `rk-stable-algebr-e6eb8f42`, user decision
 # `ReactiveKernels:snag.rk-stable-algebr-e6eb8f42/decisions/2026-11-08T04-13-58-283-17d8927`,
-# option 1). The literal `log(exp(u))` is `Inf` below u = -745 and its
-# ordinary reverse is `0 * Inf = NaN` beyond either edge; the oracle for every
-# value and derivative below is the stable mathematics in BigFloat.
+# option 1). The literal `log(exp(u))` is `-Inf` below u = -745, so the literal
+# program's value is `Inf` there. Its ordinary reverse forms `0 * Inf`, and
+# which edge is then `NaN` depends on Enzyme (Julia 1.10.12): registered
+# 0.13.224 returns the exact derivative at both, its dogfood line `875a279fa`
+# at u = 800 and `NaN` at u = -800 (todo 0f0a3be). The literal controls
+# therefore read the value. The oracle for every value and derivative below is
+# the stable mathematics in BigFloat.
 module StableRewritesTest
 
 import Enzyme
@@ -107,7 +111,6 @@ end
         @test _close(_reverse(k, u)[1], -1 / (1 + exp(U)))
     end
     # The literal program is the reported hole, kept under `simplify = false`.
-    @test isnan(_reverse(literal, 800.0)[1]) && isnan(_reverse(literal, -800.0)[1])
     @test literal(-800.0) == Inf
     # Where the literal is finite the two agree to within its rounding.
     for u in (-30.0, -1.0, 0.0, 3.0, 40.0)
@@ -125,7 +128,7 @@ end
     end
     literal = prepare_ad(stable_roundtrip, backend, 0.0; active = :u, want = :out,
                          simplify = false)
-    @test isnan(last(ad_value_and_gradient(literal, 800.0)))
+    @test first(ad_value_and_gradient(literal, -800.0)) == Inf
     # An enclosing setting reaches the preparations made inside it.
     inner = RK._with_simplify(false) do
         prepare(stable_roundtrip)
@@ -409,7 +412,6 @@ end
         @test _reactive_value(program, out, u) == prepare(stable_one_statement)(u)
     end
     @test _reactive_value(literal, out, -800.0) == Inf
-    @test isnan(_reactive_derivative(literal, out, 800.0))
     # The getters call the recipe through the table either way; the table
     # holds the rewritten source.
     getter(p) = p.getters[RK._slot_index(statevalue(p, out))]
