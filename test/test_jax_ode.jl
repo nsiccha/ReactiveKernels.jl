@@ -67,9 +67,10 @@ end
 end
 
 # A ramp of slope p from s: the first variation with respect to s has a
-# forcing that jumps by p at s, so the step across s that meets the tolerance
-# on it, about 1e-6 / (0.1 p), is shorter than float32's spacing at s = 10
-# (9.5e-7). The solution -p (t - s)^2 / 2 is quadratic: Dopri5 is exact on it.
+# forcing that jumps by p at s, as an infusion's does at its stop. The error
+# control on it asks for a step across s shorter than float32's spacing at
+# s = 10 (9.5e-7) at p = 1e4, not yet at p = 1e3. The solution
+# -p (t - s)^2 / 2 is quadratic: Dopri5 is exact on it.
 _jax_ode_onset(t, y, p, s) = [-p * max(t - s, 0.0)]
 @kernel jax_ode_onset(u::Vector{Float64}, ts::Vector{Float64}) = begin
     sol = rk_ode_rk45_tol(_jax_ode_onset, [0.0], 0.0, ts, 1e-6, 1e-6, 10^4, exp(u[1]), u[2])
@@ -616,14 +617,15 @@ end
         # A float32 lane takes a step shorter than float32's spacing at t, as
         # float64 does (snag float32-dopri5-l-54677538).
         onset32 = jax_source(jax_ode_onset; have = (:u, :ts), want = :total, float_type = Float32)
-        u, ts = [log(1000.0), 10.0], [12.0]
+        u, ts = [log(1e4), 10.0], [12.0]
         got = lanes(() -> rk_jax_float32(onset32, nothing, :kernel, (u, ts)))
         @test got.dtype == "float32" && !got.x64 && !got.f64
-        @test got.value ≈ -2000 rtol = 1e-5
-        @test got.grad ≈ [-2000, 2000] rtol = 1e-4
+        @test got.value ≈ -2e4 rtol = 1e-5
+        @test got.grad ≈ [-2e4, 2e4] rtol = 1e-4
         # Diffrax holds the time in one float and still fails there.
         @test_broken try
-            diffrax_only(() -> rk_jax_float32(onset32, nothing, :kernel, (u, ts))).value ≈ -2000
+            isapprox(diffrax_only(() -> rk_jax_float32(onset32, nothing, :kernel, (u, ts))).value, -2e4;
+                     rtol = 1e-5)
         catch e
             occursin(") failed", sprint(showerror, e)) || rethrow()
             false
