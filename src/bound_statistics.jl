@@ -2134,22 +2134,41 @@ function _ls_product_loop(ex, products, root, wraps)
     isempty(prefix) ? ex : Expr(:block, prefix..., _substitute_symbols(ex, rename))
 end
 
+# Whether `name` is `source` read through `Base.broadcastable` alone, which
+# returns the arrays and numbers a location holds as they are.
+function _ls_broadcasts(wraps, name::Symbol, source::Symbol)
+    while haskey(wraps, name)
+        name, broadcastable = wraps[name]
+        broadcastable || return false
+        name === source && return true
+    end
+    false
+end
+
 # A plate that runs as a call of its own (`_PlateBlock`, codegen.jl) builds each
 # location it reads again from the location's parts, so the call receives the
 # parts. A location holds bound data beside live values, and Enzyme refuses a
 # struct of both that a call takes from memory (`EnzymeRuntimeActivityError` on
 # Julia 1.13). `locations` holds each location's own call, which only builds the
-# struct.
+# struct. A part the plate reads already, such as its response, keeps the name
+# the plate reads it by, so the call does not receive it twice.
 function _ls_rebuild_locations(body::Expr, locations::Dict{Symbol,Expr}, root, wraps)
     _index_run_replace(body) do ex
         _is_plate_block(ex) || return ex
         bound = _program_bound!(Set{Symbol}(), ex)
+        reads = filter!(!in(bound), _program_symbols!(Symbol[], Set{Symbol}(), ex))
+        part(arg) = arg
+        function part(arg::Symbol)
+            arg in reads && return arg
+            at = findfirst(name -> _ls_broadcasts(wraps, name, arg), reads)
+            at === nothing ? arg : reads[at]
+        end
         prefix = Any[]
         rename = Dict{Symbol,Symbol}()
         function rebuilt(name::Symbol)
             haskey(rename, name) && return rename[name]
             value = if haskey(locations, name)
-                copy(locations[name])
+                Expr(:call, map(part, locations[name].args)...)
             else
                 source, broadcastable = wraps[name]
                 inner = rebuilt(source)
@@ -2160,9 +2179,7 @@ function _ls_rebuild_locations(body::Expr, locations::Dict{Symbol,Expr}, root, w
             push!(prefix, Expr(:(=), rename[name], value))
             rename[name]
         end
-        for name in _program_symbols!(Symbol[], Set{Symbol}(), ex)
-            name in bound || haskey(locations, root(name)) && rebuilt(name)
-        end
+        foreach(name -> haskey(locations, root(name)) && rebuilt(name), reads)
         isempty(prefix) ? ex : Expr(:block, ex.args[1], prefix...,
             (_substitute_symbols(arg, rename) for arg in ex.args[2:end])...)
     end
