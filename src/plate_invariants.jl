@@ -296,12 +296,15 @@ function _source_plate_split(p::Plan, shared_types; kwargs...)
     split = _split_plate_invariants(p, shared_types; kwargs...)
     split === nothing && return nothing
     # A recipe without inputs has no type that `output_allowed` accepted.
-    late = _nested_late_invariants(p, split;
+    late = _nested_late_invariants(p, split; regions = true,
         movable = r -> !isempty(r.inputs) || _partial_written_literal(r))
     isempty(late) && return split
     left = sort!([split.moved; late])
-    own = Int[i for i in 1:last(late) if !(i in left)]
-    if !split.late_prologue || any(i -> p.recipes[i].op isa Union{_LoweredOnlyOp,_SharedCall}, own)
+    # A plate or scan that is not late has nothing ahead of it that can raise.
+    own = Int[i for i in 1:something(findlast(in(split.late_shared), 1:last(late)), 0)
+              if !(i in left)]
+    if !isempty(own) && (!split.late_prologue ||
+            any(i -> p.recipes[i].op isa Union{_LoweredOnlyOp,_SharedCall}, own))
         any(r -> r.op isa _AuthoredPlateOp, p.recipes) || return split
         empty!(own)
     end
@@ -379,12 +382,18 @@ function _hoist_plan_plates(p::Plan, input_types;
             split = _source_plate_split(inner, shared_types; all_types, output_allowed)
             has_moved = split !== nothing && !isempty(split.moved)
             row_plan = has_moved ? split.row : inner
-            # Propagate types into `row_plan` so nested plates hoist too.
+            shared_plan = has_moved ? split.shared : nothing
+            # Propagate types into `row_plan` so nested plates hoist too, and
+            # into the shared work, which can hold plates of its own.
             row_have_types = if has_moved
                 inner_vt = _plate_contract_value_types(inner;
                     have_types = Dict{ValueId,Any}(canon_id(inner.graph, v.id) => T
                         for (v, T) in zip(inner.have, all_types) if T !== nothing),
                     checked = true)
+                any(q -> q.op isa _AuthoredPlateOp, shared_plan.recipes) &&
+                    (shared_plan = _hoist_plan_plates(shared_plan,
+                        Any[get(inner_vt, canon_id(inner.graph, v.id), valtype(v))
+                            for v in shared_plan.have]; output_allowed, shared_input))
                 Any[all_types...; Any[get(inner_vt, canon_id(inner.graph, v.id), valtype(v))
                                       for v in split.outputs]]
             else
@@ -393,7 +402,7 @@ function _hoist_plan_plates(p::Plan, input_types;
             hoisted_row = _hoist_plan_plates(row_plan, row_have_types; output_allowed, shared_input)
             if has_moved || hoisted_row !== row_plan
                 final_split = has_moved ?
-                    _PlateInvariantSplit(split.shared, hoisted_row, split.outputs,
+                    _PlateInvariantSplit(shared_plan, hoisted_row, split.outputs,
                                          split.moved, split.late_shared,
                                          split.late_prologue) :
                     _PlateInvariantSplit(Plan(inner.graph, Value[], Value[], Recipe[],
