@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.83
+
+- `ifelse` of two float literals under a condition JAX traces, such as
+  `ifelse(isfinite(x), 0.0, NaN)`, now has the module's float type in a
+  `jax_source(...; float_type = Float32)` module. It was float64 under JAX's
+  64-bit mode, so as the value of a lazy branch's arm it raised `TypeError:
+  cond branches must have equal output types`: a beta-binomial density was one
+  such program. The same holds for a broadcast `ifelse.(mask, 0.0, 1.0)`, for a
+  literal beside a traced integer, and for a `Float32` program's default
+  module. Float64 modules are unchanged.
+
 ## 0.2.82
 
 - On Julia 1.13, `Enzyme.autodiff` of a prepared kernel with several plates

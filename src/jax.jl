@@ -6923,6 +6923,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     args = _jax_float_operands(ctx, f, args)
     args = _jax_bool_operands(f, args)
     any(a -> !a.static, args) && (args = map(a -> _jax_float_static(ctx, a), args))
+    args = _jax_choice_operands(ctx, f, args)
     if haskey(_JAX_INFIX, f)
         op = _JAX_INFIX[f]
         length(args) == 1 && f === (-) &&
@@ -6998,6 +6999,27 @@ function _jax_bool_operands(f, args::Vector{_PyVal})
         _PyVal("jnp.asarray(" * a.code * ", dtype=" * _jax_dtype(E) * ")", T, false,
                a.extent, a.limit, a.padded, nothing)
     end
+end
+
+# `ifelse` of float literals under a traced condition (`ifelse(isfinite(x),
+# 0.0, NaN)`) has no operand with a float dtype: `jnp.where` gives JAX's
+# default float, float64 under 64-bit mode, where `jax.lax.cond` refuses it
+# beside a float32 arm. Where the values' float dtype is another (a float32
+# module, a `Float32` program), one literal takes it, as a branch's does
+# (`_jax_selection`). A traced integer beside a literal follows the literal.
+function _jax_choice_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
+    f === ifelse && length(args) == 3 && ctx.host === nothing && !args[1].static || return args
+    E = map(a -> _jax_eltype(a.T), args)
+    all(k -> E[k] isa Type && E[k] <: Real && (args[k].static || E[k] <: Integer), 2:3) || return args
+    # A scalar literal: a static array keeps its layout fields.
+    literal(a) = a.static && a.T isa Type && a.T <: AbstractFloat
+    k = literal(args[2]) ? 2 : literal(args[3]) ? 3 : 0
+    k == 0 && return args
+    dtype = _jax_static_arm_dtype(promote_type(E[2], E[3]))
+    dtype === nothing && return args
+    typed = copy(args)
+    typed[k] = _PyVal("jnp.asarray(" * args[k].code * ", dtype=" * dtype * ")", args[k].T)
+    typed
 end
 
 # A static float that NumPy computed (a host helper's value, `np.log(...)`) is
@@ -9455,6 +9477,7 @@ _jax_broadcast(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = fa
 function _jax_broadcast_unnoted(ctx::_JaxContext, f, args::Vector{_PyVal}; equal_sizes::Bool = false)
     _jax_check_label_order(ctx, f, args)
     any(_jax_record_array, args) && (args = _PyVal[_jax_stored_entries(ctx, a) for a in args])
+    args = _jax_choice_operands(ctx, f, args)
     any(_jax_packed_matrix, args) && return _jax_packed_elementwise(ctx, f, args; broadcast = true)
     # Stable forms and literal powers broadcast their numeric operands;
     # functions and `Val`s keep their Julia dispatch role (`_JaxStableForm`).

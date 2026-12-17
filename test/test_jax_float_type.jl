@@ -297,6 +297,88 @@ end
     end
 end
 
+# `ifelse` of two float literals has no operand with a float dtype, so
+# `jnp.where` gave JAX's default, float64 under 64-bit mode, which
+# `jax.lax.cond` refuses beside the other arm's float32 (snag
+# jax-float32-ifel-38541587: a beta-binomial density with no trials).
+@kernel jax_float_choice_arm(a::Float64, x::Float64) = begin
+    total = a > 0 ? ifelse(isfinite(x), 0.25, NaN) : exp(x) + a
+    return total
+end
+# No branch around it: the module's own result.
+@kernel jax_float_choice_result(a::Float64, x::Float64) = begin
+    total = ifelse(a > x, 2.0, 3.0)
+    return total
+end
+@kernel jax_float_choice_nested(a::Float64, x::Float64) = begin
+    total = a > 0 ? ifelse(x > 0, ifelse(x > 1, 0.25, 1.0), 2.0) : exp(x) + a
+    return total
+end
+# A traced integer beside a literal has no float dtype either.
+@kernel jax_float_choice_integer(a::Float64, n::Int) = begin
+    total = a > 0 ? a * ifelse(n > 2, n, 0.5) : exp(a)
+    return total
+end
+@kernel jax_float_choice_broadcast(a::Float64, x::Vector{Float64}) = begin
+    total = a > 0 ? sum(ifelse.(x .> 0, 0.25, 1.0)) : sum(x) + a
+    return total
+end
+# A ragged row's broadcast in a plate cell's branch.
+@kernel jax_float_choice_rows(a::Float64, rows::Vector{Vector{Int}}) = begin
+    terms = plate(rows, Ref(a)) do r, b
+        b > 0 ? sum(ifelse.(r .> 0, 0.5, 2.0)) : sum(r) + b
+    end
+    total = sum(terms)
+    return total
+end
+# A `Float32` program's, in its default (64-bit) module.
+@kernel jax_float32_choice_arm(a::Float32, x::Float32) = begin
+    total = a > 0 ? ifelse(isfinite(x), 0.25f0, NaN32) : exp(x) + a
+    return total
+end
+
+@testset "jax_source: ifelse of float literals is float32" begin
+    choice64 = string(jax_source(jax_float_choice_arm; want = :total))
+    choice32 = string(jax_source(jax_float_choice_arm; want = :total, float_type = Float32))
+    # The float64 module keeps its literals; the float32 one types one of them.
+    @test occursin("jnp.where(jnp.isfinite(x), 0.25, jnp.nan)", choice64)
+    @test occursin("jnp.where(jnp.isfinite(x), jnp.asarray(0.25, dtype=jnp.float32), jnp.nan)",
+                   choice32)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        x, rows = [0.5, -0.25, 1.5], [[1], Int[], [3, -2]]
+        for (spec, cases) in ((jax_float_choice_arm, ((1.5, 2.0), (1.5, Inf), (-1.5, 2.0))),
+                              (jax_float_choice_result, ((1.5, 2.0), (2.5, 2.0))),
+                              (jax_float_choice_nested, ((1.5, 2.0), (1.5, 0.5), (1.5, -1.0))),
+                              (jax_float_choice_integer, ((1.5, 3), (1.5, 1), (-1.5, 3))),
+                              (jax_float_choice_broadcast, ((1.5, x), (-1.5, x))),
+                              (jax_float_choice_rows, ((1.5, rows), (-1.5, rows))))
+            native = prepare(spec; want = :total)
+            src32 = jax_source(spec; want = :total, float_type = Float32)
+            src64 = jax_source(spec; want = :total)
+            for args in cases
+                expected = native(args...)
+                # With 64-bit mode on (the float64 module imported first).
+                r = rk_jax_float32(src32, src64, :kernel, args)
+                @test r.x64 && !r.f64
+                @test r.dtype == "float32" && r.grad_dtype == "float32"
+                @test isequal(r.reference, expected) || r.reference ≈ expected
+                @test isequal(r.value, expected) ||
+                    abs(r.value - expected) <= 8 * eps(Float32) * max(1, abs(expected))
+                @test r.grad ≈ r.reference_grad rtol = 1e-5
+            end
+        end
+        literal = jax_source(jax_float32_choice_arm; want = :total)
+        native = prepare(jax_float32_choice_arm; want = :total)
+        for a in (1.5f0, -1.5f0)
+            r = rk_jax_float32(literal, nothing, :kernel, (a, 2.0f0))
+            @test r.x64 && !r.f64 && r.dtype == "float32"
+            @test r.value ≈ native(a, 2.0f0) rtol = 1e-6
+        end
+    end
+end
+
 # A parameter-dependent helper keeps the integer reductions on the device.
 @traceable function jax_weighted_extrema(a, row)
     isempty(row) && return zero(a)
