@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.84
+
+- `prepare_nonallocating` with `type_stability = :error` no longer refuses a
+  plate whose cells return a record that holds arrays, such as
+  `(; a = sum(scaled), row, b = 3 * sum(scaled), …, scaled)`, with a
+  `TypeInstabilityError` that names ReactiveKernels' own
+  `_lane_may_reference`. Such a record was refused from five fields when it
+  held the cell's intermediate and from seven when it held only the row. The
+  check whether a record holds a reused buffer of a known array type now keeps
+  that type. Under the default `:warn` the same kernels no longer warn about
+  it. Values are unchanged (snag `plate-cell-recor-79de1e13`).
+
 ## 0.2.83
 
 - `prepare_nonallocating` accepts a named tuple argument of more than 32 fields
