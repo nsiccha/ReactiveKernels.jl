@@ -81,10 +81,10 @@ are recorded in the git history only.
   `warm = true`. One at `type_stability_level = :rk` or `:values` without
   `warm` still evaluates nothing, so its first call raises the error: pass
   `warm = true` there. A caller's own `set_atomic_add(mode, false)` still meets
-  Enzyme's refusal. Such a program now gets the derivative Enzyme itself gives it: correct for tasks that write
-  their results into memory, but a value taken from a task with `fetch` gets
-  none (Enzyme snag `fetch-of-a-task-937f2bf2`), where the refusal stopped it
-  before.
+  Enzyme's refusal. Such a program now gets the derivative Enzyme itself gives
+  it. One that takes a task's result with `fetch` needs an Enzyme with the
+  dogfood repair `fetched_task_results`: without it, that result gets no
+  derivative, and no error says so.
 
 ## 0.2.65
 
