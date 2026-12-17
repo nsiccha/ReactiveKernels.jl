@@ -43,6 +43,7 @@ function _indexed_formula_expr(formula, x)
     formula === :input && return x
     name, child = formula
     f = name === :rk_log1pexp ? GlobalRef(@__MODULE__, :rk_log1pexp) :
+        name === :rk_log1pexp_nonpositive ? GlobalRef(@__MODULE__, :rk_log1pexp_nonpositive) :
         name === :log1pexp ? GlobalRef(LogExpFunctions, name) : GlobalRef(Base, name)
     Expr(:call, f, _indexed_formula_expr(child, x))
 end
@@ -72,7 +73,8 @@ end
 
 @generated function _indexed_scalar_safe(::Val{F}, x::T,
                                          ::Val{Bound}) where {F,T<:Union{Float32,Float64},Bound}
-    T === Float32 && _indexed_formula_has(F, :rk_log1pexp) && return :(false)
+    T === Float32 && (_indexed_formula_has(F, :rk_log1pexp) ||
+        _indexed_formula_has(F, :rk_log1pexp_nonpositive)) && return :(false)
     _indexed_formula_guard(F, :x, !Bound)
 end
 _indexed_scalar_safe(formula, x, bound) = false
@@ -126,6 +128,8 @@ function _indexed_formula(source, argument)
     raw = _cell_array_function(source.args[1])
     name = if raw === rk_log1pexp || raw === _vector_rk_log1pexp
         :rk_log1pexp
+    elseif raw === rk_log1pexp_nonpositive || raw === _vector_rk_log1pexp_nonpositive
+        :rk_log1pexp_nonpositive
     else
         f = _vector_softplus_source(raw)
         f === (-) ? :- : f === log ? :log : f === log1p ? :log1p :

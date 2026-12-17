@@ -22,6 +22,55 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.73
+
+- The `plate_reverse` preference takes a third value, `"vector"`, and
+  `with_plate_reverse(f, :vector)` sets it for the preparations `f` makes.
+  `with_plate_reverse(f, setting; default = true)` sets it only where neither
+  an enclosing `with_plate_reverse` scope nor the preference has chosen one,
+  so a package can prefer a setting for its own preparations and leave its
+  callers' choice in place.
+  Under it a summed plate takes its generated reverse only where that
+  reverse's sweep over the cells is vector code: the cells write no cotangent
+  but that of their own row of an operand, follow no index-run, grouped or
+  bounded-quotient schedule, and call only what leaves the loop vector code,
+  an owned rule's cut only through its vector form. A row is an entry of a
+  `Float64` vector, such as a design product, or one read through an index
+  vector, such as `z[g]` or the rows of one arm of a branch on the data: the
+  sweep copies those values to its tape and adds their cotangents back in
+  order. It may also be the sum of such rows over a lazy `u .+ v`, as a design
+  product plus per-row effects; a plate over any other lazy cell array
+  (`u .* v`) keeps ordinary AD. A branch on
+  a cell's own values, such as a guard against an infinite rate, is vector
+  code where both its arms are: the sweep runs both arms and selects, each
+  arm adding into its own copy of the adjoints it carries past the branch, so
+  the arm not taken adds nothing. A call through a field of a callable the
+  plate is given, as a kernel's branch calls its condition, is asked of the
+  compiler with that field's value. Every other plate is differentiated by
+  the backend, a preparation in which no plate takes a rule is the one
+  prepared with the generated reverse disabled, and kernel preparation is
+  that of `"off"`. `plate_reverse_report` run under the
+  setting names why a plate's sweep is not vector code. The default stays
+  `"off"`.
+- The generated reverse reads a cell's plain-array operands directly when
+  they span the plate (it read only broadcast-extruded operands so), and
+  where the cells write no cotangent of their own that loop is a SIMD loop in
+  which the vector softplus rules compute their cut inline. On a
+  non-allocating kernel over 2,000 bound rows with two shared coefficients
+  (registered Enzyme 0.13.223, one process, fastest of 2,000 calls), the
+  value with gradient under `"vector"` against `"off"`: Bernoulli-logit
+  5.8 µs against 31.1 µs, Binomial-logit 6.7 against 21.0, Poisson-log 1.7
+  against 10.5.
+- `rk_log1pexp_nonpositive(x)` (exported) is `log(1 + exp(x))` for an argument
+  its caller knows is not positive, such as the `-abs(t)` a stable law
+  computes as `ifelse(t > 0, -t, t)`. It has a generated derivative rule like
+  `rk_log1pexp`'s and returns `rk_log1pexp`'s Float64 value and partial bit
+  for bit at every `x <= 0`, tails and both zeros included, without its
+  `abs`, `max` and sign select. The sign is not checked: a positive argument
+  gets `log1p(exp(x))`, which is `Inf` above about 709. A summed plate's vector
+  loop calls its vector twin, whose value is the vector softplus's, and the
+  generated plate reverse reads that twin as its rule.
+
 ## 0.2.72
 
 - `cpp_source` (both runtimes) and `js_source` translate Base's
