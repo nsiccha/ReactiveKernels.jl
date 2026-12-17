@@ -37,8 +37,9 @@ end
 
 # A vector's running sum or product is one destination step in both spellings,
 # so its derivative allocates no array. `cumprod` allocates nothing at all.
-# `cumsum` costs what Base's `cumsum!` costs under Enzyme, whichever spelling:
-# Enzyme kept one value per node of Base's pairwise recursion
+# `cumsum` costs what Base's `cumsum!` costs under Enzyme, whichever spelling.
+# That is nothing where Enzyme carries `:ignored_call_primals`. Without it,
+# Enzyme keeps one value per node of Base's pairwise recursion
 # (`benchmark/enzyme_recursive_prefix_tape.jl`, snag nonalloc-1d-cums-e804f1ed).
 @testset "reverse through a running sum or product of a vector" begin
     gradient_bytes(prepared::P, gradient, v) where {P} =
@@ -57,6 +58,8 @@ end
         end
         (; value = kernel(v), gradient, bytes = gradient_bytes(prepared, gradient, v))
     end
+    tape_free = isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:ignored_call_primals)
     for n in (5, 300)
         v = [1 + 0.1 * sin(i) for i in 1:n]
         plain, keyword = map(spec -> measured(spec, v), sums)
@@ -64,6 +67,7 @@ end
         @test plain.gradient == keyword.gradient
         @test keyword.gradient ≈ 2 .* reverse(cumsum(reverse(cumsum(v))))
         @test keyword.bytes == plain.bytes
+        tape_free && @test keyword.bytes == 0
         plain, keyword = map(spec -> measured(spec, v), products)
         @test plain.value === keyword.value === sum(cumprod(v))
         @test plain.gradient == keyword.gradient
