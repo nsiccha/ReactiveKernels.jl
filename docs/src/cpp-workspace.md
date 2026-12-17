@@ -91,7 +91,8 @@ the program's own calls to `workspace_give` as frees.
 
 This requires libEnzyme `f413cd6f` or later. The build required for called
 bodies in [C++ gradient entries](cpp-gradient.md) (`8c0a239e`) includes
-that change.
+that change. An entry that allocates an array and calls a derivative rule
+with several partials can need `105f4496`, as that guide describes.
 
 Run Enzyme as `-passes=preserve-nvvm,enzyme,preserve-nvvm-end`, as
 `benchmark/cpp_export/export.py` does. `preserve-nvvm` makes the registered
