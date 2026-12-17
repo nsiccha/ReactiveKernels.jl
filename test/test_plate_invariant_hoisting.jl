@@ -128,6 +128,27 @@ end
     total::Float64 = sum(cells)
 end
 
+# A pure per-row statement that may throw (`log(yi)`) ahead of throwing shared
+# work (`log(sigma)`): the first cell runs up to the shared work ahead of the
+# cell loop (`late_prologue`), and the loop stays a vector loop.
+@kernel log_prefix(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        ly = log(yi)
+        -0.5 * ((ly - mu) / sigma)^2 - log(sigma) - ly
+    end
+    total::Float64 = sum(cells)
+end
+
+# The same with a per-row statement that has an effect, which runs once per
+# cell: the shared work stays at the first cell inside the loop.
+@kernel log_prefix_counted(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
+    cells = plate(y) do yi
+        ly = counted_log(yi)
+        -0.5 * ((ly - mu) / sigma)^2 - log(sigma) - ly
+    end
+    total::Float64 = sum(cells)
+end
+
 @kernel nested_outer_counted(groups::Vector{Vector{Float64}}, t::Float64) = begin
     cells = plate(groups) do xs
         scale = counted_exp(-t)
@@ -268,6 +289,15 @@ function ordered_reference(y, t)
     total
 end
 
+function log_prefix_reference(y, mu, sigma)
+    total = 0.0
+    for yi in y
+        ly = log(yi)
+        total += -0.5 * ((ly - mu) / sigma)^2 - log(sigma) - ly
+    end
+    total
+end
+
 function norm_like_reference(y, mu, sigma)
     total = 0.0
     for yi in y
@@ -326,12 +356,12 @@ end
     k_norm([1.0], 0.0, 1.5)
     ast = string(k_norm.ast)
     @test occursin("_plate_simd_cells", ast)
-    @test !occursin("first_coordinate", ast)
+    @test !occursin("plate_first#", ast)
     k_mu = prepare(norm_like_computed_mu; want = :total)
     k_mu([1.0 2.0; 3.0 4.0], [1.0, 2.0], [0.5, -0.25], 1.5)
     ast_mu = string(k_mu.ast)
     @test occursin("_plate_simd_cells", ast_mu)
-    @test !occursin("first_coordinate", ast_mu)
+    @test !occursin("plate_first#", ast_mu)
     k_norm_c = prepare(norm_like_counted; want = :total)
     for y in ROWS, sigma in (-0.5, 1.5)
         if !isempty(y) && sigma < 0
@@ -397,6 +427,60 @@ end
         NATIVE_CALLS[] = 0
         @test k_ni(g, 0.2) ≈ expected
         @test NATIVE_CALLS[] == count(!isempty, g)
+    end
+end
+
+@testset "A pure per-row statement that may throw keeps the vector loop and first-cell error order" begin
+    # Exceptions keep the order of the cells as written (CONTRIBUTING, "Lazy
+    # branches"; first-cell order, todo 0oxwj1g), and shared work behind a
+    # statement that may only throw leaves the cell loop a vector loop: kept at
+    # the first cell inside the loop, it made such a plate's gradient 24 to 32%
+    # slower at 5,000 rows (todo 014kjrq).
+    k = prepare(log_prefix; want = :total)
+    k([1.0], 0.0, 1.5)
+    ast = string(k.ast)
+    @test occursin("_plate_simd_cells", ast)
+    @test !occursin("plate_first#", ast)
+    let op = only(r.op for r in k.plan.recipes if r.op isa ReactiveKernels._AuthoredPlateOp)
+        sp = ReactiveKernels._split_plate_invariants(
+            op.kernel.plan, (nothing, Float64, Float64); all_types = (Float64, Float64, Float64))
+        @test !isempty(sp.late_shared)
+        @test sp.late_prologue
+    end
+    raised(f) = try
+        (:ok, f())
+    catch e
+        (:err, e)
+    end
+    for (y, sigma) in ((Float64[], -0.5), ([2.0], 1.5), ([-1.0, 2.0], -0.5), ([1.0, -2.0], -0.5),
+                       ([1.0, -2.0], 0.5), ([0.3, 1.5, 2.1], 0.7), (fill(0.25, 257), 0.7))
+        expected = raised(() -> log_prefix_reference(y, 0.25, sigma))
+        actual = raised(() -> k(y, 0.25, sigma))
+        @test first(actual) === first(expected)
+        if first(expected) === :ok
+            @test last(actual) ≈ last(expected)
+        else
+            # Which statement raised: the cell's `log(yi)` or the shared `log(sigma)`.
+            @test last(actual) isa DomainError && last(actual).val === last(expected).val
+        end
+    end
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), [0.3, 1.5, 2.1], 0.25, 0.7;
+                    active = (:mu, :sigma))
+    for y in (Float64[], [0.3, 1.5, 2.1])
+        v, (dmu, dsigma) = ad_value_and_gradient(ad, y, 0.25, 0.7)
+        zs = (log.(y) .- 0.25) ./ 0.7
+        @test v ≈ log_prefix_reference(y, 0.25, 0.7)
+        @test dmu ≈ sum(zs; init = 0.0) / 0.7
+        @test dsigma ≈ sum(abs2, zs; init = 0.0) / 0.7 - length(y) / 0.7
+    end
+    kc = prepare(log_prefix_counted; want = :total)
+    kc([1.0], 0.0, 1.5)
+    @test occursin("plate_first#", string(kc.ast))
+    for y in ROWS
+        all(>(0), y) || continue
+        NATIVE_CALLS[] = 0
+        @test kc(y, 0.25, 0.7) ≈ log_prefix_reference(y, 0.25, 0.7)
+        @test NATIVE_CALLS[] == length(y)
     end
 end
 
