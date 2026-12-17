@@ -1101,11 +1101,9 @@ function _ad_na_owned_kernel(
         # plate loop. Keep the write-back driver for the ordered fallback.
         ports = _ad_na_ports(ast)
         stmts = copy(ast.args[2].args)
-        cell = (; ports, mode = gensym(:column_mode))
         _ad_ordered_columns!(stmts, swept.args[2].args, kernel.callables,
-                             Set{Symbol}(ports[i] for i in inactive), cell)
-        signature = Expr(:tuple, ast.args[1].args..., cell.mode)
-        ast = Expr(:function, signature, Expr(:block, stmts...))
+                             Set{Symbol}(ports[i] for i in inactive), (; ports))
+        ast = Expr(:function, ast.args[1], Expr(:block, stmts...))
         f = _ColumnCell(_compile_as_written(_nonallocating_body(ast)))
     end
     NonAllocatingKernel{S}(f, getfield(kernel, :constants),

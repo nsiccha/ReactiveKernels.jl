@@ -12399,16 +12399,14 @@ Base.@nospecializeinfer _native_body_call_expr(@nospecialize(F::Type{<:_SweptBod
 Base.@nospecializeinfer _differentiated_body_call_expr(@nospecialize(F::Type{<:_SweptBody}), f, args) =
     _differentiated_body_call_expr(fieldtype(F, :ordered), :(getfield($f, :ordered)), args)
 
-# A separate reverse call combines contributions to a captured scalar
-# before adding them to the enclosing adjoint. Across several cells this
-# can change the sum. The plate passes its cell count and workspace
-# sharing tests to the cell at runtime.
+# The body of a differentiated plate cell whose scans run in column loops.
+# The type tells the plate that a scan's width can change while the length of
+# the cell's result stays the same, so it rechecks the cell's buffer shapes.
 struct _ColumnCell{F}
     body::F
 end
-_native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args,
-                       mode = :((single = true, shared = false))) where {F} =
-    _native_body_call_expr(F, :(getfield($f, :body)), Any[args..., mode])
+_native_body_call_expr(::Type{<:_ColumnCell{F}}, f, args) where {F} =
+    _native_body_call_expr(F, :(getfield($f, :body)), args)
 
 # Emit positional arguments explicitly: splatting the captured `args` tuple
 # into the RGF call allocates (one tuple box per call) even though the emitted

@@ -173,15 +173,6 @@ function _buffer_shapes(cache::_NestedPlateCache, h::UInt)
     h
 end
 
-# When every cell refills the same workspace, reverse through the inlined
-# scan was slower than through the original steps. The shifted sum can
-# still skip its concatenation and gather.
-function _plate_column_mode(tables)
-    n = length(tables)
-    shared = n > 1 && all(t -> t === first(tables), tables)
-    (; single = n == 1, shared)
-end
-
 # The step returns its owned result array. A following plate can use its
 # rank and element type even when the authored plate's fallback is opaque.
 ReactiveKernels._nested_plate_result_type(
@@ -235,16 +226,11 @@ end
     cell = gensym(:cell_kernel)
     F = fieldtype(fieldtype(C, :kernel), :f)
     operands = Any[:(tables[$index]), cellargs...]
-    columns = F <: ReactiveKernels._ColumnCell
-    mode = columns ? :(_plate_column_mode(tables)) : nothing
-    body = columns ?
-        ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)), operands,
-            :column_mode) :
-        ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)), operands)
+    body = ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)), operands)
     # A wider scan can still return the same length vector. Recheck the
     # workspaces even when the result array fits, or previously equal
     # cells with different new widths keep replacing each other's buffers.
-    recheck = columns || F <: ReactiveKernels._SweptBody
+    recheck = F <: Union{ReactiveKernels._ColumnCell,ReactiveKernels._SweptBody}
     choose = recheck ? nothing : quote
         shapes[$index] = _buffer_shapes(tables[$index].caches, zero(UInt))
         regroup = true
@@ -276,7 +262,6 @@ end
         combined_axes = $combined
         result = _authored_plate_array_cache(cache.result, combined_axes)
         tables, shapes = _nested_plate_tables(cache, combined_axes)
-        column_mode = $mode
         $cell = cache.kernel
         regroup = false
         for $index in CartesianIndices(combined_axes)
