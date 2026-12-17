@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.64
+
+- In a `float_type = Float32` JAX module, a `rk_ode_rk45_tol` solve on
+  CUDA (and with `RK_JAX_ODE_KERNEL=interpret`) can take a step shorter than
+  float32's spacing at the current time, as a Float64 solve does: each lane
+  holds a step's start as an unevaluated sum of two floats. Error control
+  asks for such a step at a kink of the right-hand side or of a sensitivity's
+  forcing, such as an infusion that stops at a parameter's time, or across a
+  fast transient late in a long span. The solve failed there (`-inf` in a
+  rejecting density) where the Float64 module's was finite. Float64 modules
+  are unaffected. The diffrax solve (CPU by default) still holds the time in
+  one float and still fails there.
+
 ## 0.2.63
 
 - A plate that computes a shared value above its loop, past the cell's own
