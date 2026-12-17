@@ -44,6 +44,67 @@ checked(x) = x + 1.0
 end
 rechecked_cell(yi, t) = checked(yi) * log(t)
 
+# Work that may throw when the plate is lowered: the first cell runs it once
+# ahead of the loop, the shared work after it, and the loop runs it again. That
+# is unobservable only while the work has no effect.
+limited(x) = x < -5.0 ? throw(ArgumentError("low row")) : x + 1.0
+@kernel prologue(y::Vector{Float64}, t::Float64) = begin
+    cells = plate(y) do yi
+        x = limited(yi)
+        scale = log(t)
+        x * scale
+    end
+    total::Float64 = sum(cells)
+end
+prologue_cell(yi, t) = limited(yi) * log(t)
+
+# The same in a cell that holds a plate.
+nested_limited(x) = x < -5.0 ? throw(ArgumentError("low row")) : x + 1.0
+@kernel nested_prologue(y::Vector{Float64}, t::Float64, w::Vector{Float64}) = begin
+    cells = plate(y) do yi
+        x = nested_limited(yi)
+        scale = log(t)
+        inner = plate(w) do wi
+            wi * x
+        end
+        scale * sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+nested_prologue_cell(yi, t) = nested_limited(yi) * log(t) * 4.0
+
+# The guarded plate belongs to a kernel that another plate's cell calls, behind
+# operations of the outer cell, so its operations have other positions there.
+embedded_shifted(x) = x + 1.0
+embedded_limited(x) = x < -5.0 ? throw(ArgumentError("low row")) : x + 1.0
+doubled(x) = x * 2.0
+raised(x) = x + 3.0
+shared_log(t) = log(t)
+for (cell, outer, work) in ((:shifted_rows, :embedded_moved, :embedded_shifted),
+                            (:limited_rows, :embedded_late, :embedded_limited))
+    @eval @kernel $cell(xs::Vector{Float64}, b::Float64) = begin
+        inner = plate(xs) do xi
+            x = $work(xi)
+            scale = shared_log(b)
+            x * scale
+        end
+        out::Float64 = sum(inner)
+    end
+    @eval @kernel $outer(groups::Vector{Vector{Float64}}, t::Vector{Float64}) = begin
+        cells = plate(groups, t) do xs, ti
+            a::Float64 = doubled(ti)
+            b::Float64 = raised(a)
+            row = $cell(xs, b)
+            row * b
+        end
+        total::Float64 = sum(cells)
+    end
+end
+embedded_reference(work, groups, t) = sum(zip(groups, t)) do (xs, ti)
+    b = raised(doubled(ti))
+    sum(work(xi) * shared_log(b) for xi in xs) * b
+end
+
 # Work that stays pure: the guard folds away when Julia compiles the plate,
 # so the plate runs as it would without it (todo 0d1nbk3 accepts no slowdown).
 @kernel standardized(y::Vector{Float64}, mu::Float64, sigma::Float64) = begin
@@ -57,9 +118,26 @@ standardized_cell(yi, mu, sigma) = (z = (yi - mu) / sigma; -0.5 * z * z - log(si
 
 const REVISED = prepare(revised)
 const RECHECKED = prepare(rechecked)
+const PROLOGUE = prepare(prologue; want = :total)
+const NESTED_PROLOGUE = prepare(nested_prologue; want = :total)
+const EMBEDDED = ((prepare(embedded_moved; want = :total), embedded_shifted),
+                  (prepare(embedded_late; want = :total), embedded_limited))
 const BACKEND = AutoEnzyme(; mode = Enzyme.Reverse)
 const CASES = [(y, t) for t in (-0.5, 2.0)
                for y in (Float64[], [1.0], [1.0, 2.0], [-1.0, 2.0])]
+const WEIGHTS = [1.0, 3.0]
+function prologue_order()
+    for (y, t) in [CASES; [([-9.0, 2.0], t) for t in (-0.5, 2.0)]]
+        @test same(outcome(() -> PROLOGUE(y, t)), outcome(() -> reference(prologue_cell, y, t)))
+        @test same(outcome(() -> NESTED_PROLOGUE(y, t, WEIGHTS)),
+                   outcome(() -> reference(nested_prologue_cell, y, t)))
+    end
+    groups = [[1.0, 2.0], [3.0, 4.0]]
+    for (kernel, work) in EMBEDDED, t in ([1.0, 2.0], [1.0, -9.0], [-9.0, 1.0])
+        @test same(outcome(() -> kernel(groups, t)),
+                   outcome(() -> embedded_reference(work, groups, t)))
+    end
+end
 
 @testset "a guard over work proven pure compiles to nothing" begin
     k = prepare(standardized; want = :total)
@@ -71,7 +149,19 @@ const CASES = [(y, t) for t in (-0.5, 2.0)
     @test !occursin("_plate_hoist_guarded", typed)
 end
 
+@testset "work the first cell repeats, proven free of effects, needs no guard" begin
+    for (k, T) in ((PROLOGUE, Tuple{Vector{Float64},Float64}),
+                   (NESTED_PROLOGUE, Tuple{Vector{Float64},Float64,Vector{Float64}}),
+                   (last(EMBEDDED)[1], Tuple{Vector{Vector{Float64}},Vector{Float64}}))
+        @test occursin("_plate_first_cell_repeatable", string(code_expr(k)))
+        typed = string(only(code_typed(k, T; optimize = true)))
+        @test !occursin("_plate_first_cell_repeatable", typed)
+        @test !occursin("_plate_hoist_guarded", typed)
+    end
+end
+
 @testset "before a method changes, the plate keeps its order" begin
+    prologue_order()
     for (y, t) in CASES
         @test same(outcome(() -> REVISED(y, t)), outcome(() -> reference(revised_cell, y, t)))
         @test same(outcome(() -> RECHECKED(y, t)), outcome(() -> reference(rechecked_cell, y, t)))
@@ -85,8 +175,18 @@ end
 # The work gains an effect, or an error, after preparation.
 shifted(x::Float64) = (push!(TRACE, :shifted); x + 1.0)
 checked(x::Float64) = x < 0.0 ? throw(ArgumentError("negative row")) : x + 1.0
+limited(x::Float64) = (push!(TRACE, :limited); x + 1.0)
+nested_limited(x::Float64) = (push!(TRACE, :nested); x + 1.0)
+embedded_shifted(x::Float64) = (push!(TRACE, :embedded); x + 1.0)
+embedded_limited(x::Float64) = (push!(TRACE, :embedded); x + 1.0)
 
 @testset "a method added after preparation keeps the first cell's order" begin
+    prologue_order()
+    # The first cell's work still runs once.
+    @test outcome(() -> PROLOGUE([1.0, 2.0], 2.0)).trace == [:limited, :limited]
+    @test outcome(() -> NESTED_PROLOGUE([1.0, 2.0], 2.0, WEIGHTS)).trace == [:nested, :nested]
+    @test outcome(() -> PROLOGUE([1.0, 2.0], -0.5)) ==
+          (; result = (:error, DomainError), trace = [:limited])
     for (y, t) in CASES
         @test same(outcome(() -> REVISED(y, t)), outcome(() -> reference(revised_cell, y, t)))
         @test same(outcome(() -> RECHECKED(y, t)), outcome(() -> reference(rechecked_cell, y, t)))

@@ -966,6 +966,33 @@ end
     total::Float64 = sum(cells)
 end
 
+# The cell's argument check comes first in it. Over untyped groups nothing
+# proves the check, so the shared work stays behind it.
+@kernel checked_cell(xs::Vector{Float64}, t::Float64) = begin
+    entry = first(xs)
+    scale = log(t)
+    inner = plate(xs) do xi
+        xi * scale
+    end
+    out = sum(inner) + entry
+end
+@kernel nested_checked(groups::Vector{Any}, t::Float64) = begin
+    cells = plate(groups) do g
+        r = checked_cell(g, t)
+        r
+    end
+    total = sum(cells)
+end
+
+@testset "Shared work stays behind a cell's unproven argument check" begin
+    # Untyped groups dispatch at run time, which `prepare` warns about.
+    k = @test_logs (:warn,) match_mode = :any prepare(nested_checked; want = :total)
+    @test k(Any[[1.0, 2.0]], 2.0) ≈ 3.0 * log(2.0) + 1.0
+    @test_throws DomainError k(Any[[1.0, 2.0]], -1.0)
+    @test_throws MethodError k(Any[Float32[1, 2]], 2.0)
+    @test_throws MethodError k(Any[Float32[1, 2]], -1.0)
+end
+
 @testset "Declared shared work of a cell that holds a plate is converted" begin
     groups = [[1.0, 2.0], [3.0]]
     @test prepare(nested_declared; want = :total)(groups, [1, 2]) == 6.0

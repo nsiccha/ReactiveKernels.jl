@@ -190,3 +190,15 @@ end
     end
     nothing
 end
+
+# Whether the first cell's own statements (`prefix`), which a plate runs ahead
+# of its loop and again in it, are free of effects for the methods of `world`:
+# running them once more is then unobservable but for what they raise.
+function _plate_first_cell_repeatable_generator(world::UInt, source, self, prefix, args)
+    @nospecialize
+    work = _plate_condition_effects(Tuple{prefix,args...}, world; allow_type = true)
+    repeatable = work !== nothing && Core.Compiler.is_effect_free(work.effects) &&
+        Core.Compiler.is_terminates(work.effects)
+    _plate_effects_answer(world, source, (:prefix, :args), (work,), repeatable)
+end
+@_plate_effects_query _plate_first_cell_repeatable_generator function _plate_first_cell_repeatable(prefix, args...) end

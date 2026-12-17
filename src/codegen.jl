@@ -3034,6 +3034,10 @@ _native_lowering_plan(p::Plan) = _gathered_sum_plan(_lowering_plan(p); shared = 
 # well, then reports the shared work's error. Computing the shared work at the
 # first cell instead would carry its value through the cell loop, and reverse
 # mode records a carried array at every cell.
+#
+# A cell with an input check the evidence does not prove keeps its late work:
+# the check comes first in the cell, and neither that work's error nor the
+# first cell's statements may run ahead of it.
 function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                   proven = nothing, arguments = nothing)
     ig = inner.graph
@@ -3051,7 +3055,7 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
                                     allow_result = false, require_concrete = false)
     split === nothing && return nothing
     moved = split.moved
-    late = _nested_late_invariants(inner, split)
+    late = proven === nothing || all(proven) ? _nested_late_invariants(inner, split) : Int[]
     isempty(moved) && isempty(late) && return nothing
     residual = Recipe[r for (i, r) in enumerate(inner.recipes) if !(i in moved) && !(i in late)]
     head = Tuple{Int,Bool}[(i, true) for i in late]
@@ -6644,17 +6648,49 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             _declare_typed_output!(invariants, output, name, head_declared)
         end
     end
-    for (recipe_index, late) in head
+    lower_head!(block, recipe_index, late) = begin
         recipe = inner.recipes[recipe_index]
-        output = only(recipe.outputs)
-        late && bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
-            continue
         args = Any[_authored_plate_scalar_ref(
             inner, head_locals, callargs, callvalues, prepared_arguments, atomic,
             input, first_cell, !late) for input in recipe.inputs]
-        lower_recipe!(invariants, recipe_index, args,
-            head_locals[canon_id(inner.graph, output.id)],
+        lower_recipe!(block, recipe_index, args,
+            head_locals[canon_id(inner.graph, only(recipe.outputs).id)],
             Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
+    end
+    # The loop computes the first cell's statements again, so they run here
+    # only while they are free of effects. The split proved that for the
+    # methods defined when it lowered the plate; `_plate_first_cell_repeatable`
+    # asks Julia again for those it compiles the plate with. Where they have an
+    # effect by then, the guard that moved invariants have keeps the first
+    # cell's order instead (`_plate_hoist_guard_call`): it runs them only once
+    # the shared work has raised.
+    ahead = Int[]
+    repeatable = nothing
+    position = 1
+    while position <= length(head)
+        stop = something(findnext(last, head, position), length(head) + 1)
+        own = Int[first(head[k]) for k in position:stop-1]
+        position = something(findnext(!last, head, stop), length(head) + 1)
+        run = Int[first(head[k]) for k in stop:position-1
+                  if bound === nothing || !haskey(bound,
+                      canon_id(inner.graph, only(inner.recipes[first(head[k])].outputs).id))]
+        if !isempty(own)
+            append!(ahead, own)
+            statements = Expr(:block)
+            foreach(i -> lower_head!(statements, i, false), own)
+            guard = isempty(run) ? nothing : _plate_hoist_guard_call(inner, run, ahead, locals,
+                op_offset, callargs, callvalues, prepared_arguments, atomic, output_axes;
+                deferred, raw_arguments)
+            if guard === nothing
+                append!(invariants.args, statements.args)
+            else
+                query = Expr(:call, GlobalRef(@__MODULE__, :_plate_first_cell_repeatable),
+                             guard.args[3:end]...)
+                repeatable = repeatable === nothing ? query : Expr(:&&, repeatable, query)
+                push!(invariants.args, Expr(:if, repeatable, statements, Expr(:block, guard)))
+            end
+        end
+        foreach(i -> lower_head!(invariants, i, true), run)
     end
 
     if pointwise_lhs !== nothing && !into
@@ -7591,9 +7627,13 @@ struct _PlateProgram
 end
 _PlateProgram(ast::Expr) = _PlateProgram(ast, nothing)
 _PlateProgram(ast::Expr, axes) = _PlateProgram(ast, axes, false)
-function _rewrite_embedded(program::_PlateProgram, names::Dict{Symbol,Any}, ::Int)
-    # The function has its own scope; only its caller's axes name moves.
-    _PlateProgram(program.ast,
+function _rewrite_embedded(program::_PlateProgram, names::Dict{Symbol,Any}, op_offset::Int)
+    # The function has its own scope; only its caller's axes name moves. A
+    # program that receives the whole operation table (`_plate_hoist_guard_call`)
+    # reads its entries by position, and those move with the embedded body.
+    signature, body = program.ast.args
+    _PlateProgram(Expr(program.ast.head, signature,
+                       _rewrite_embedded(body, Dict{Symbol,Any}(), op_offset)),
         program.axes === nothing ? nothing : get(names, program.axes, program.axes),
         program.always_inline)
 end
