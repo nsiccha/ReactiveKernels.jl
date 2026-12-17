@@ -617,9 +617,12 @@ allocated(op, gradient, point) = @allocated ad_value_and_gradient!(op, gradient,
             end
         end
     end
-    # The sweep's own calls allocate nothing: what a call under the setting
-    # allocates beyond the backend's is the box in which some Enzyme versions
-    # keep a rule's tape, one per plate, whatever the number of rows.
+    # The sweep allocates nothing beyond the backend's own call. Without dogfood
+    # repair `custom_reverse_seed`, Enzyme boxes the seed of each rule call whose
+    # reverse it does not inline: 16 B a plate, whatever the number of rows
+    # (benchmark/repro_enzyme_active_seed_box.md).
+    seed_box = isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:custom_reverse_seed) ? 0 : 16
     for m in (40, 513)
         y = [Float64(1 + i % 5) for i in 1:m]; u = sin.(1:m); v = cos.(1:m)
         off, op = map((false, :vector)) do setting
@@ -627,7 +630,7 @@ allocated(op, gradient, point) = @allocated ad_value_and_gradient!(op, gradient,
         end
         gradient = (zeros(m), zeros(m))
         foreach(o -> (allocated(o, gradient, (u, v)); allocated(o, gradient, (u, v))), (off, op))
-        @test allocated(op, gradient, (u, v)) <= allocated(off, gradient, (u, v)) + 16
+        @test allocated(op, gradient, (u, v)) <= allocated(off, gradient, (u, v)) + seed_box
     end
     # A term that broadcasts over the rows keeps the plate with the backend,
     # decided by the call's sizes.
