@@ -6478,19 +6478,35 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         Tuple{Int,Bool}[(i, is_late_group(roots, indices))
                         for (roots, indices) in groups[1:last_late]
                         if !isempty(roots) || is_late_group(roots, indices) for i in indices]
+    # The first cell's own values take names of their own there. The stable
+    # rewrites (`stable_rewrites.jl`) read through a name only where it is
+    # assigned once; sharing the loop's names, the statements ahead of the
+    # cells would stay as written while the loop's are rewritten, and could
+    # raise where no cell does.
     first_cell = gensym(:plate_head_cell)
-    all(last, head) || push!(invariants.args, :($first_cell = $(GlobalRef(Base, :first))(
-        $(GlobalRef(Base, :CartesianIndices))($output_axes))))
+    head_locals = copy(locals)
+    if !all(last, head)
+        push!(invariants.args, :($first_cell = $(GlobalRef(Base, :first))(
+            $(GlobalRef(Base, :CartesianIndices))($output_axes))))
+        head_declared = Set{Symbol}()
+        for (recipe_index, late) in head
+            late && continue
+            output = only(inner.recipes[recipe_index].outputs)
+            name = gensym(Symbol(:plate_head_, output.name))
+            head_locals[canon_id(inner.graph, output.id)] = name
+            _declare_typed_output!(invariants, output, name, head_declared)
+        end
+    end
     for (recipe_index, late) in head
         recipe = inner.recipes[recipe_index]
         output = only(recipe.outputs)
         late && bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
             continue
         args = Any[_authored_plate_scalar_ref(
-            inner, locals, callargs, callvalues, prepared_arguments, atomic,
+            inner, head_locals, callargs, callvalues, prepared_arguments, atomic,
             input, first_cell, !late) for input in recipe.inputs]
         lower_recipe!(invariants, recipe_index, args,
-            locals[canon_id(inner.graph, output.id)],
+            head_locals[canon_id(inner.graph, output.id)],
             Expr(:ref, _CALLABLES_ARG, op_offset + recipe_index), !late)
     end
 
@@ -6532,12 +6548,17 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # A lane branch with arm graphs is inlined with first-use shared work
     # (`_plate_lane_arm_slots!`); its flags and shared locals are declared
     # above the loop.
+    # A cell that holds a plate declares its own values; what left it for the
+    # front of the cells is declared here, so that it converts as written.
     declarations = Any[]
-    if nested === nothing
+    ahead = nested === nothing ? nothing :
+        union(Set{Int}(nested.invariants), Int[i for (i, late) in nested.head if late])
+    if ahead === nothing || !isempty(ahead)
         typed = Expr(:block)
         declared = Set{Symbol}()
-        for recipe in inner.recipes, output in recipe.outputs
+        for (i, recipe) in enumerate(inner.recipes), output in recipe.outputs
             recipe.op isa _BoundConstant && continue
+            ahead === nothing || i in ahead || continue
             # An enclosing decision declared the invariants it holds (`bound`).
             bound !== nothing && haskey(bound, canon_id(inner.graph, output.id)) &&
                 continue

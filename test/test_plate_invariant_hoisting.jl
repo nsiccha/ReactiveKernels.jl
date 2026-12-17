@@ -922,4 +922,56 @@ end
     end
 end
 
+
+# `log(level)` is `yi` after the stable rewrites, which read `level`'s definition
+# across the statements, and `Inf` as written at 800.
+@kernel rewritten_prefix(y::Vector{Float64}, alpha::Vector{Float64}, sigma::Float64) = begin
+    cells = plate(y, Ref(alpha)) do yi, a
+        level = exp(yi)
+        k = round(Int, log(level))
+        mu = a[k]
+        mu - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
+@testset "The first cell ahead of shared work is rewritten as the cells are" begin
+    alpha = collect(1.0:900.0)
+    k = prepare(rewritten_prefix; want = :total)
+    @test k([800.0, 3.0], alpha, 1.0) == 803.0
+    @test_throws BoundsError k([1000.0, 3.0], alpha, -1.0)
+end
+
+# Declared shared work of a cell that holds a plate converts as written, whether
+# it is the cell's first statement or stands behind one that may throw.
+@kernel nested_declared(groups::Vector{Vector{Float64}}, n::Vector{Int}) = begin
+    cells = plate(groups) do xs
+        s::Float64 = sum(n)
+        inner = plate(xs) do x
+            x + (s isa Float64 ? 0.0 : 1000.0)
+        end
+        sum(inner)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel nested_late_declared(groups::Vector{Vector{Float64}}, w::Vector{Float64}) = begin
+    cells = plate(groups) do xs
+        start = xs[1]
+        s::Int = sum(w)
+        inner = plate(xs) do x
+            x + s
+        end
+        sum(inner) + start
+    end
+    total::Float64 = sum(cells)
+end
+
+@testset "Declared shared work of a cell that holds a plate is converted" begin
+    groups = [[1.0, 2.0], [3.0]]
+    @test prepare(nested_declared; want = :total)(groups, [1, 2]) == 6.0
+    k = prepare(nested_late_declared; want = :total)
+    @test k(groups, [1.0, 1.0]) == 16.0
+    @test_throws InexactError k(groups, [1.0, 0.5])
+end
+
 end
