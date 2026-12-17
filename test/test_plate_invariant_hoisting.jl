@@ -412,6 +412,26 @@ end
 end
 const LOOP_AHEAD_X = [0.5, 2.0, 0.25]
 
+# Work over a vector that every cell shares. The helper writes into a copy of
+# it, and the cells go on reading the vector.
+@traceable function total_without_first(x)
+    v = copy(x)
+    v[1] = 0.0
+    total = 0.0
+    for e in v
+        total += e
+    end
+    total
+end
+@kernel shared_vector(y::Vector{Float64}, x::Vector{Float64}) = begin
+    doubled = 2.0 .* x
+    cells = plate(y, Ref(doubled)) do yi, d
+        scale = log(total_without_first(d))
+        yi * scale + d[1]
+    end
+    total::Float64 = sum(cells)
+end
+
 # `log(t)` runs once, where a first cell reaches it.
 late_logs(groups, t) = Int(!isempty(groups) && first(first(groups)) >= 0 && t >= 0)
 late_logs(y::Vector{Float64}, t) = Int(!isempty(y) && first(y) >= 0 && t >= 0)
@@ -848,6 +868,46 @@ end
                         @test (status == 4) == (expected isa DomainError)
                     end
                     @test ccall(calls, Cint, ()) == late_logs(row, t)
+                end
+            end
+        end
+    end
+end
+
+@testset "C++ computes work over a shared vector once" begin
+    compiler = Sys.which("c++")
+    native = prepare(shared_vector; want = :total)
+    for runtime in (:exceptions, :portable)
+        src = cpp_source(shared_vector; name = :shared_vector, want = :total, runtime)
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed for C++ shared_vector checks"
+            continue
+        end
+        mktempdir() do dir
+            source = CPP_LOG_COUNTER * replace(src, "std::log(" => "counted_log(")
+            if runtime === :exceptions
+                source *= """
+                extern "C" int try_shared_vector(const double* y, int64_t n, const double* x, int64_t k, double* out) {
+                  try { *out = shared_vector(y, n, x, k); return 0; }
+                  catch (const std::domain_error&) { return 4; }
+                }
+                """
+            end
+            file, library = joinpath(dir, "vector.cpp"), joinpath(dir, "vector." * Libdl.dlext)
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O2 -Wall -Werror -fPIC -shared $flags $file -o $library`)
+            Libdl.dlopen(library) do handle
+                calls = Libdl.dlsym(handle, :take_log_calls)
+                f = Libdl.dlsym(handle, runtime === :portable ? :shared_vector : :try_shared_vector)
+                for y in ROWS, x in ([0.5, 2.0, 0.25], [1.0, -2.0])
+                    out = Ref(-99.0)
+                    status = ccall(f, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                   y, length(y), x, length(x), out)
+                    expected = try native(y, x) catch e; e end
+                    @test status == (expected isa DomainError ? 4 : 0)
+                    expected isa DomainError || @test out[] ≈ expected
+                    @test ccall(calls, Cint, ()) == Int(!isempty(y) && sum(x[2:end]) > 0)
                 end
             end
         end

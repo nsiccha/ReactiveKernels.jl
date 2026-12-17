@@ -200,13 +200,19 @@ function _cpp_plate_tuple(ctx, a)
     _CppValue(elements, vector.T, true)
 end
 
+# Whether every cell of a plate reads the same value of an input of type `T`: a
+# number, or whatever a `Ref` holds. Only a number computed from them leaves the
+# cell, as storage allocated in a cell is released with it.
+_cpp_plate_shares(T, atomic::Bool) = T isa Type && (atomic ? isconcretetype(T) : T in _CPP_SCALAR_TYPES)
+
 # The invariant split of a plate reached inside a closure or a rule region,
 # which has no `_HoistedPlateOp` to carry one (`plate_invariants.jl`).
 function _cpp_plate_split(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     p = op.kernel.plan
     arg_types = Tuple(a isa _CppValue ? a.T : Any for a in args)
     all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
-    shared_types = Tuple(a isa _CppValue && a.T in _CPP_SCALAR_TYPES ? a.T : nothing for a in args)
+    shared_types = Tuple(a isa _CppValue && _cpp_plate_shares(T, j in A) ? all_types[j] : nothing
+                         for (j, (a, T)) in enumerate(zip(args, arg_types)))
     get!(ctx.helpers.cache, (:plate_split, _CppSame(p), shared_types, all_types)) do
         _source_plate_split(p, shared_types; all_types,
             output_allowed = T -> T in _CPP_SCALAR_TYPES)

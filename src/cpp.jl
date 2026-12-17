@@ -3905,10 +3905,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
     p = _hoist_plan_plates(p, input_types;
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
-        shared_input = (j, atomic, T) -> begin
-            U = j in atomic ? _plate_contract_argument_type(T, true) : T
-            U isa Type && U in _CPP_SCALAR_TYPES
-        end)
+        shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))
     if _cpp_is_portable(ctx)
         e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
         return entry ? e : e.source
