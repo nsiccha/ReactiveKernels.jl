@@ -26,6 +26,12 @@ meets first.
   `ReactiveKernels.FactorizationFailure` (a covariance computed from
   parameters that cannot be factored at that point), gives `-inf` in either
   mode.
+- A check in a custom derivative rule (`scalar_derivative_rule`,
+  `derivative_rule`) counts like any other. One that only the derivative
+  runs fails the value where that derivative is taken, as under
+  `jax.value_and_grad`, and not where the value is computed alone. One that
+  only an array rule's reverse branch runs, after the value is known, makes
+  the gradient NaN instead.
 - The gradient at either failure is unspecified. Check the density before
   using its gradient.
 

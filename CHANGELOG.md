@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.71
+
+- A `jax_source` module exported with `runtime_checks = :nan`, or one with a
+  numerical failure, can again be differentiated where a
+  `scalar_derivative_rule` runs a runtime check, such as the domain check of
+  a `log` in its function or its partials. Since 0.2.0 gave `log` and
+  `log1p` such checks, tracing the gradient raised `Cannot abstractly
+  evaluate a checkify.check which was not functionalized`. A
+  `derivative_rule` with a check failed the same way, its value included.
+  The call of the rule now reports its failed check, so a batched gradient
+  still needs no host callback, and a check that only the function runs is
+  no longer forgotten where the call is differentiated. A check that only
+  the derivative runs counts where the derivative is taken. Modules with
+  only ordinary checks under the default `runtime_checks = :raise` are
+  emitted as before.
+
 ## 0.2.70
 
 - In a `prepare_nonallocating` program and its gradients, a comprehension whose

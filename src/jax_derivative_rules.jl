@@ -196,11 +196,13 @@ function _jax_derivative_rule(ctx::_JaxContext,
         params = ["x" * string(i) for i in 1:N]
         push!(params, "active")
         arguments = "(" * join(params, ", ") * ")"
-        push!(ctx.mod.helpers, "def " * name * "(" * join(params, ", ") * "):\n" *
-            "    rule = _RKDerivativeRule(" * primal * ", " * forward * ", " * stages * ", " * string(D) *
+        signature = "def " * name * "(" * join(params, ", ") * "):\n"
+        branches = "(" * primal * ", " * forward * ", " * stages * ", " * string(D) *
             ", " * _jax_rule_layout_code((layouts..., nothing)) * ", " * _jax_rule_layout_code(out_layout) *
-            ", " * _jax_rule_layout_code(Tuple(back_layouts)) *
-            ", " * arguments * ")\n    return rule(*" * arguments * ")")
+            ", " * _jax_rule_layout_code(Tuple(back_layouts)) * ", " * arguments * ")"
+        push!(ctx.mod.helpers, _jax_rule_helper!(ctx.mod,
+            signature * "    rule = _RKDerivativeRule" * branches * "\n    return rule(*" * arguments * ")",
+            signature * "    return _rk_checked_derivative_rule" * branches))
         cached = (name, _jax_argument_type(primal_value), out_layout, _JAX_EFFECTS[] - effects_before)
         ctx.mod.helper_names[key] = cached
     else
