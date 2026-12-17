@@ -4932,25 +4932,16 @@ def _rk_raising(f, /, *args, **kwargs):
 # a caller's `value_and_grad` drops a check inside a `scan` or `fori_loop`
 # body. `explain` raises the check such a NaN stands for.
 #
-# The first failure is the lowest failing code (as `Error.get_exception`
-# reads it), and checkify records each code's exception in the error's static
-# metadata. No public checkify accessor reads either inside a traced function,
-# so `_rk_first_failure_rejects` reads the error's fields.
+# checkify records each code's exception in the error's static metadata. No
+# public checkify accessor reads it or the failing code inside a traced
+# function, so `_JAX_FIRST_FAILURE` reads the error's fields.
 const _JAX_IN_BAND = """
 def _rk_first_failure_rejects(error):
     # Whether the first failed check is a numerical failure (_rk_reject).
-    rejections = []
-    for code, tree in error._metadata.items():
-        e = jax.tree_util.tree_unflatten(tree, [None] * tree.num_leaves)
-        if _rk_is_rejection(e):
-            rejections.append(code)
+    rejections = [code for code, e in _rk_failure_kinds(error) if _rk_is_rejection(e)]
     if not rejections:
         return False
-    first = None
-    for effect, failed in error._pred.items():
-        code = jnp.where(failed, error._code[effect], jnp.iinfo(jnp.int32).max)
-        first = code if first is None else jnp.minimum(first, code)
-    return jnp.isin(first, jnp.asarray(rejections, dtype=first.dtype))
+    return jnp.isin(_rk_first_failure(error), jnp.asarray(rejections, dtype=jnp.int32))
 
 
 def _rk_in_band(f, /, *args, **kwargs):
@@ -10037,7 +10028,7 @@ function _jax_scalar_rule_helpers!(ctx, rule::ScalarDerivativeRule{Name,N,Inputs
     helper(f, spec, ops) = masked ?
         first(_jax_rule_function(ctx, f, spec, ops, types; guarded = true, entry_checks = false)) :
         _jax_rule_function!(ctx, f, spec, ops, types; owner = name)
-    push!(ctx.mod.helpers, "@jax.custom_jvp\n" * helper(name, Primal, rule.primal_ops))
+    push!(ctx.mod.helpers, _jax_custom_jvp!(ctx.mod, helper(name, Primal, rule.primal_ops)))
 
     # Joint recipes often serve several activity masks. Emit their body
     # once, with the union of its requested outputs; each mask selects
@@ -14119,7 +14110,8 @@ end
 function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::String, prepare;
                            function_docs, source_regions, rejecting, layout)
     append!(mod.regions, source_regions)
-    union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES)
+    union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES,
+           _JAX_CHECKED_RULE_NAMES)
     _jax_runtime_checks() === :nan && _jax_module_helper!(mod, "explain", _JAX_EXPLAIN)
     bodies = String[]
     functions = JAXFunction[]
@@ -14177,7 +14169,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
     end
     push!(lines, header)
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
-    _jax_checkified(mod) && replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_CHECKIFIED))
+    _jax_checkified(mod) && _jax_checkify_helpers!(mod)
     for block in [mod.helpers; bodies]
         push!(lines, "")
         push!(lines, "")
@@ -14610,7 +14602,10 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
     _jax_rejects(mod) || _jax_module_helper!(mod, "_rk_checkify_message", _JAX_CHECKIFY_BASE)
     _jax_module_helper!(mod, "_rk_rejecting", _JAX_CHECKIFIED)
     in_band = _jax_runtime_checks() === :nan
-    in_band && _jax_module_helper!(mod, "_rk_in_band", _JAX_IN_BAND)
+    if in_band
+        _jax_module_helper!(mod, "_rk_first_failure", _JAX_FIRST_FAILURE)
+        _jax_module_helper!(mod, "_rk_in_band", _JAX_IN_BAND)
+    end
     lines, target = e.lines, e.target
     body = String[]
     if isempty(target)

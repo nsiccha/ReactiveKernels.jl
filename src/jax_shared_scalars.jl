@@ -154,7 +154,8 @@ function _jax_selected_cut!(ctx, cut; masked::Bool = false)
     get!(ctx.mod.helper_names, (:selected_cut, cut)) do
         name = _jax_private_identifier(ctx.mod.used, Symbol(cut, "_selected"))
         helper = masked ?
-            _jax_helper!(ctx, "_rk_selected_masked_cut", _jax_selected_cut_source(true)) :
+            _jax_helper!(ctx, "_rk_selected_masked_cut",
+                         _jax_custom_jvp!(ctx.mod, rstrip(_jax_selected_cut_source(true)))) :
             _jax_helper!(ctx, "_rk_selected_cut", _JAX_SELECTED_CUT)
         push!(ctx.mod.helpers, name * " = " * helper * "(" * cut * ")")
         name
@@ -206,9 +207,9 @@ function _jax_guarded_scalar(ctx, owner, args, value, N, cuts; masked::Bool = fa
         f = _jax_private_identifier(ctx.mod.used, Symbol(owner, "_guarded"))
         # A masked rule's checks hold where no cell demands its value.
         primal = _jax_if_nonempty(ctx, "demand", "lambda: " * owner * (masked ? "(*args, demand)" : "(*args)"))
-        push!(ctx.mod.helpers, "@jax.custom_jvp\ndef " * f *
+        push!(ctx.mod.helpers, _jax_custom_jvp!(ctx.mod, "def " * f *
               "(selected, demand, *args):\n    value = " * primal *
-              "\n    return jnp.where(selected, value, jnp.zeros_like(value))")
+              "\n    return jnp.where(selected, value, jnp.zeros_like(value))"))
         _jax_scalar_jvp!(ctx, f, N, cuts, ctx.mod.helper_names[(:scalar_cuts, owner)];
                          guarded = true, masked)
         f
