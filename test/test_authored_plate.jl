@@ -1607,6 +1607,13 @@ _emitted_once_log(s) = (_EMITTED_ONCE_CALLS[] += 1; log(s))
     end
     return sum(pointwise)
 end
+# Nothing to compute from the bound scalar alone.
+@kernel _emitted_once_scaled(xs::Vector{Float64}, s) = begin
+    pointwise = plate(xs, s) do x, si
+        x * si
+    end
+    return sum(pointwise)
+end
 @kernel _emitted_once_scan_cell(groups, scale::Float64) = begin
     pointwise = plate(groups) do g
         path = scan(g; init = 0.0) do carry, y
@@ -1771,21 +1778,24 @@ _lowered_body(kernel) = [replace(line, r"#\d+" => "#", r"#op\d+" => "#op",
     # A live untyped domain keeps its runtime guard.
     @test !_unguarded(prepare(_emitted_once_untyped))
 
-    # A bound scalar operand is a plate invariant computed above the loop.
+    # A bound scalar operand is a plate invariant. What the cells compute from
+    # it alone is computed once, at binding.
     xs = collect(range(-1.0, 2.0; length = 7))
-    scalar = prepare(_emitted_once_invariant; bound = (; s = 1.7))
+    for s in (1.7, fill(1.7))
+        _EMITTED_ONCE_CALLS[] = 0
+        kernel = prepare(_emitted_once_invariant; bound = (; s))
+        @test _EMITTED_ONCE_CALLS[] == 1
+        @test _unguarded(kernel)
+        @test _callable_mentions(kernel, _emitted_once_log) == 0
+        @test kernel(xs) ≈ sum(xs .* log(1.7))
+        @test _EMITTED_ONCE_CALLS[] == 1
+    end
+    # Cells that read the scalar itself need no guard either. A rank-0 array
+    # holds no axis, but is an array to its program (`rank0` below).
+    scalar = prepare(_emitted_once_scaled; bound = (; s = 1.7))
+    zerodim = prepare(_emitted_once_scaled; bound = (; s = fill(1.7)))
     @test _unguarded(scalar)
-    @test _callable_mentions(scalar, _emitted_once_log) == 1
-    _EMITTED_ONCE_CALLS[] = 0
-    @test scalar(xs) ≈ sum(xs .* log(1.7))
-    @test _EMITTED_ONCE_CALLS[] == 1
-    # A rank-0 array holds no axis but is not a scalar: it keeps the guard and
-    # is still computed once per call.
-    zerodim = prepare(_emitted_once_invariant; bound = (; s = fill(1.7)))
-    @test !_unguarded(zerodim)
-    _EMITTED_ONCE_CALLS[] = 0
-    @test zerodim(xs) ≈ sum(xs .* log(1.7))
-    @test _EMITTED_ONCE_CALLS[] == 1
+    @test scalar(xs) ≈ zerodim(xs) ≈ sum(xs .* 1.7)
 
     # A bound matrix operand lowers like a declared `Matrix`: a rank-2 axis
     # with no runtime axis test of its own, where the live untyped port keeps
@@ -1813,15 +1823,20 @@ _lowered_body(kernel) = [replace(line, r"#\d+" => "#", r"#op\d+" => "#op",
     @test length(only(values(cache.bound)).templates) == 2
 
     cache = PreparationCache()
-    first_scalar = prepare!(cache, _emitted_once_invariant; bound = (; s = 1.7))
-    narrow_scalar = prepare!(cache, _emitted_once_invariant; bound = (; s = 2.5f0))
-    rank0 = prepare!(cache, _emitted_once_invariant; bound = (; s = fill(1.7)))
+    first_scalar = prepare!(cache, _emitted_once_scaled; bound = (; s = 1.7))
+    narrow_scalar = prepare!(cache, _emitted_once_scaled; bound = (; s = 2.5f0))
+    rank0 = prepare!(cache, _emitted_once_scaled; bound = (; s = fill(1.7)))
     @test narrow_scalar.ast === first_scalar.ast
     @test rank0.ast !== first_scalar.ast
-    @test first_scalar(xs) ≈ rank0(xs) ≈ sum(xs .* log(1.7))
-    @test narrow_scalar(xs) ≈ sum(xs .* log(2.5f0))
-    # Rebinding a class seen earlier reuses its residual.
-    @test prepare!(cache, _emitted_once_invariant; bound = (; s = 0.3)).ast === first_scalar.ast
+    @test first_scalar(xs) ≈ rank0(xs) ≈ sum(xs .* 1.7)
+    @test narrow_scalar(xs) ≈ sum(xs .* 2.5f0)
+    # Rebinding a class seen earlier reuses its residual, also where that
+    # residual reads a value computed at binding.
+    @test prepare!(cache, _emitted_once_scaled; bound = (; s = 0.3)).ast === first_scalar.ast
+    first_log = prepare!(cache, _emitted_once_invariant; bound = (; s = 1.7))
+    second_log = prepare!(cache, _emitted_once_invariant; bound = (; s = 0.3))
+    @test second_log.ast === first_log.ast
+    @test second_log(xs) ≈ sum(xs .* log(0.3))
 end
 
 # --- per-cell reductions over a few host indices (snag plate-cell-gathe-94d4a929)

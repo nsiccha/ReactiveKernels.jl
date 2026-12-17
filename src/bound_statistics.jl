@@ -601,11 +601,19 @@ _ls_proportional(a, b) =
 @inline _ls_at(x::AbstractVector, i) = x[i]
 
 # Row `i` of `X * v`, summed in column order as `_native_mul`'s own loop does.
-@inline function _ls_row_product(X::AbstractMatrix, v::AbstractVector, i)
+# The loop runs over a finite axis. Julia proves no loop terminates by itself,
+# and the guard of a plate's first cell, whose work reads a row here, is dropped
+# only where that work is proven to (`_plate_hoist_needs_guard`). A guard that
+# stays computes the plate's shared work twice and passes the location, bound
+# data beside live values, to a call of its own, whose gradient Enzyme refuses
+# on Julia 1.13. The element type comes from `_promote_op`, since Julia 1.10
+# does not prove that `Base.promote_op` terminates.
+Base.@assume_effects :terminates_locally @inline function _ls_row_product(
+        X::AbstractMatrix, v::AbstractVector, i)
     # An isolated read must respect the same product as the plate. A whole
     # fallback loop obtains its vector once in _ls_product_loop.
     _native_mul_operand(X) || return (X * v)[i]
-    total = zero(Base.promote_op(LinearAlgebra.matprod, eltype(X), eltype(v)))
+    total = zero(_promote_op(LinearAlgebra.matprod, eltype(X), eltype(v)))
     for j in axes(X, 2)
         total += X[i, j] * v[j]
     end

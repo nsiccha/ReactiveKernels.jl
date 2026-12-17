@@ -202,8 +202,9 @@ end
 
 # Emit hoisted invariant scalar recipes produced by the shared plate-invariant
 # chokepoint (`plate_invariants.jl`). Uses the pre-computed `_HoistedPlateOp`
-# split when supplied, falling back to `_split_plate_invariants` for plates
-# reached dynamically inside closures or rule regions.
+# split when supplied, falling back to `_source_plate_split` for plates
+# reached dynamically inside closures or rule regions. Where the first cell's
+# own statements run among them, they read its elements.
 function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) where {K,A}
     p = op.kernel.plan
     if split === nothing
@@ -211,15 +212,17 @@ function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothin
         all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
         shared_types = Tuple(a isa _CppValue && a.T in _CPP_SCALAR_TYPES ? a.T : nothing for a in args)
         split = get!(ctx.helpers.cache, (:plate_split, _CppSame(p), shared_types, all_types)) do
-            _split_plate_invariants(p, shared_types; all_types,
+            _source_plate_split(p, shared_types; all_types,
                 output_allowed = T -> T in _CPP_SCALAR_TYPES)
         end
     end
     split === nothing && return p, args
     isempty(split.shared.recipes) && return split.row, args
     shared_ids = Set(canon_id(p.graph, v.id) for v in split.shared.have)
-    values = Dict{ValueId,Any}(canon_id(p.graph, v.id) => a
-        for (v, a) in zip(p.have, args) if canon_id(p.graph, v.id) in shared_ids)
+    first_cell = ("int64_t(1)", "int64_t(1)")
+    values = Dict{ValueId,Any}(canon_id(p.graph, v.id) =>
+            (j in A ? a : _cpp_broadcast_element(ctx, a, first_cell))
+        for (j, (v, a)) in enumerate(zip(p.have, args)) if canon_id(p.graph, v.id) in shared_ids)
     _cpp_plan_body!(ctx, split.shared, values)
     shared = Any[values[canon_id(p.graph, v.id)] for v in split.outputs]
     split.row, Any[args; shared]

@@ -225,6 +225,22 @@ end
     total::Float64 = sum(cells)
 end
 
+# The same cells for the source backends, which call `log` itself.
+@kernel nested_late_squares(groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        shifted = xs .+ 1.0
+        squares = plate(shifted) do s
+            s^2
+        end
+        scale = log(t)
+        inner = plate(shifted) do s
+            s * scale
+        end
+        sum(inner) + sum(squares)
+    end
+    total::Float64 = sum(cells)
+end
+
 # Host `prepare_data` counterparts for `jax_source`: the plate reads data ports
 # alone, and `theta` scales its sum on the device.
 @kernel host_repeated(theta::Float64, y::Vector{Float64}, t::Float64) = begin
@@ -324,6 +340,43 @@ end
     s = sum(cells)
     total::Float64 = theta * s
 end
+
+@kernel host_nested_late_ordered(theta::Float64, groups::Vector{Vector{Float64}}, t::Float64) = begin
+    cells = plate(groups) do xs
+        entry = xs[1] < 0.0 ? throw(ArgumentError("negative entry")) : xs[1]
+        scale = log(t)
+        inner = plate(xs) do xi
+            xi * scale
+        end
+        sum(inner) + entry
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+# The first cell's own statement reads a tuple of two field types at the
+# plate's position, which the host translates once per field.
+@kernel host_tuple_late(theta::Float64, js::Vector{Int}, g1::Vector{Int}, g2::Vector{String},
+                        t::Float64) = begin
+    columns = (g1, g2)
+    cells = plate(js) do j
+        rows = length(columns[j])
+        rows * log(t)
+    end
+    s = sum(cells)
+    total::Float64 = theta * s
+end
+
+const LATE_GROUPS = (
+    Vector{Float64}[],
+    [[0.5]],
+    [[-1.0], [2.0]],
+    [[1.0, 2.0], [-1.0]],
+    [[0.5, -1.0], [2.0], [0.1, 0.2, 0.3]],
+)
+# `log(t)` runs once, where a first cell reaches it.
+late_logs(groups, t) = Int(!isempty(groups) && first(first(groups)) >= 0 && t >= 0)
+late_logs(y::Vector{Float64}, t) = Int(!isempty(y) && first(y) >= 0 && t >= 0)
 
 const ROWS = (Float64[], [0.3], [-3.0, 0.0], [1.0, -3.0], [0.3, 1.5, 2.1], fill(0.25, 257))
 const GROUPS = (
@@ -649,6 +702,56 @@ extern "C" int take_log_calls() { int n = log_calls; log_calls = 0; return n; }
     end
 end
 
+@testset "C++ computes shared work once behind a statement that may throw" begin
+    compiler = Sys.which("c++")
+    native = prepare(log_prefix; want = :total)
+    for runtime in (:exceptions, :portable)
+        src = cpp_source(log_prefix; name = :log_prefix, want = :total, runtime)
+        # `log(sigma)` and the first row's `log(y)` run ahead of the rows.
+        body = src[first(findfirst("if (rk_cpp::length(", src)):end]
+        loop_pos = first(findfirst("for (int64_t rk_plate_index", body))
+        @test count("rk_cpp::log(", body[1:loop_pos]) == 2
+        @test !occursin("rk_sigma)", body[loop_pos:end]) ||
+            !occursin(r"rk_cpp::log\((rk_context, )?rk_sigma\)", body[loop_pos:end])
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed for C++ log_prefix checks"
+            continue
+        end
+        mktempdir() do dir
+            source = CPP_LOG_COUNTER * replace(src, "std::log(" => "counted_log(")
+            if runtime === :exceptions
+                source *= """
+                extern "C" int try_log_prefix(const double* y, int64_t n, double mu, double sigma, double* out) {
+                  try { *out = log_prefix(y, n, mu, sigma); return 0; }
+                  catch (const std::domain_error&) { return 4; }
+                }
+                """
+            end
+            file, library = joinpath(dir, "log.cpp"), joinpath(dir, "log." * Libdl.dlext)
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O2 -Wall -Werror -fPIC -shared $flags $file -o $library`)
+            Libdl.dlopen(library) do handle
+                calls = Libdl.dlsym(handle, :take_log_calls)
+                f = Libdl.dlsym(handle, runtime === :portable ? :log_prefix : :try_log_prefix)
+                for y in ROWS, sigma in (-0.5, 1.5)
+                    out = Ref(-99.0)
+                    status = ccall(f, Cint, (Ptr{Cdouble}, Int64, Cdouble, Cdouble, Ref{Cdouble}),
+                                   y, length(y), 0.25, sigma, out)
+                    expected = try native(y, 0.25, sigma) catch e; e end
+                    @test status == (expected isa DomainError ? 4 : 0)
+                    expected isa DomainError || @test out[] ≈ expected
+                    # The first row's `log(y)`, then `log(sigma)`, then each
+                    # row's up to the one that raises.
+                    rows = something(findfirst(<(0), y), length(y) + 1) - 1
+                    @test ccall(calls, Cint, ()) ==
+                        (rows == 0 ? 0 : sigma < 0 ? 1 : 2 + rows)
+                end
+            end
+        end
+    end
+end
+
 @testset "JavaScript plate hoisting matches native values, errors, and call counts" begin
     js_cases = (
         (:repeated, repeated, (; y = Vector{Float64}, t = Float64)),
@@ -661,13 +764,16 @@ end
         (:ordered, ordered, (; y = Vector{Float64}, t = Float64)),
         (:nested_outer, nested_outer, (; groups = Vector{Vector{Float64}}, t = Float64)),
         (:nested_inner, nested_inner, (; groups = Vector{Vector{Float64}}, t = Float64)),
+        (:nested_late_ordered, nested_late_ordered, (; groups = Vector{Vector{Float64}}, t = Float64)),
+        (:nested_late_squares, nested_late_squares, (; groups = Vector{Vector{Float64}}, t = Float64)),
     )
     emitted = Dict{Symbol,String}()
     for (name, spec, tys) in js_cases
         src = ReactiveKernels.js_source(spec; want = :total, types = tys, name)
         emitted[name] = src
         @test occursin("for (let ", src)
-        if name in (:repeated, :chained, :guarded, :norm_like, :checked, :nested_outer, :nested_inner)
+        if name in (:repeated, :chained, :guarded, :norm_like, :checked, :ordered, :nested_outer,
+                    :nested_inner, :nested_late_ordered, :nested_late_squares)
             @test occursin("if (n", src)
         end
     end
@@ -731,7 +837,7 @@ end
                         log_c = name === :guarded ? Int(t <= 0 && !isempty(y)) :
                                 name === :checked ? Int(!isempty(y) && t >= 0) :
                                 name === :selected ? count(>(0.0), y) * Int(t >= 0) :
-                                name === :ordered ? nothing : 0
+                                name === :ordered ? late_logs(y, t) : 0
                         push!(expectations, (name, exp_res, exp_c, log_c))
                     end
                 elseif name === :norm_like
@@ -745,6 +851,14 @@ end
                         tv = collect(0.01 .* eachindex(y))
                         push!(requests, "{\"name\":\"varying\",\"args\":[" * jval(y) * "," * jval(tv) * "]}")
                         push!(expectations, (name, (:ok, native(y, tv)), length(y), 0))
+                    end
+                elseif name in (:nested_late_ordered, :nested_late_squares)
+                    for g in LATE_GROUPS, t in (-0.5, 1.7)
+                        push!(requests, "{\"name\":\"" * string(name) * "\",\"args\":[" * jval(g) * "," * jval(t) * "]}")
+                        exp_res = try (:ok, native(g, t)) catch e; (:err, string(nameof(typeof(e)))) end
+                        # The squares raise nothing, so `log(t)` runs ahead of them.
+                        log_c = name === :nested_late_squares ? Int(!isempty(g) && t >= 0) : late_logs(g, t)
+                        push!(expectations, (name, exp_res, 0, log_c))
                     end
                 else
                     for g in GROUPS
@@ -774,7 +888,7 @@ end
                     @test err == last(exp_res)
                 end
                 @test ec == exp_c
-                log_c === nothing || @test lc == log_c
+                @test lc == log_c
             end
         end
     end
@@ -789,9 +903,11 @@ end
         (:host_norm_like, host_norm_like, (:y, :mu, :sigma), true),
         (:host_checked, host_checked, (:y, :t), true),
         (:host_selected, host_selected, (:y, :t), false),
-        (:host_ordered, host_ordered, (:y, :t), false),
+        (:host_ordered, host_ordered, (:y, :t), true),
         (:host_nested_outer, host_nested_outer, (:groups, :t), true),
         (:host_nested_inner, host_nested_inner, (:groups, :t), true),
+        (:host_nested_late_ordered, host_nested_late_ordered, (:groups, :t), true),
+        (:host_tuple_late, host_tuple_late, (:js, :g1, :g2, :t), true),
     )
     emitted = Dict{Symbol,String}()
     for (name, spec, data, expects_setup) in host_cases
@@ -868,14 +984,14 @@ end
                         exp_res = try
                             (:ok, native(1.0, y, t))
                         catch e
-                            (:err, e isa ArgumentError ? "negative row" : "DomainError")
+                            (:err, e isa ArgumentError ? e.msg : "DomainError")
                         end
                         exp_c = name in (:host_repeated, :host_chained) ? Int(!isempty(y)) :
                                 name === :host_guarded ? Int(t > 0 && !isempty(y)) : 0
                         log_c = name === :host_guarded ? Int(t <= 0 && !isempty(y)) :
                                 name === :host_checked ? Int(!isempty(y) && t >= 0) :
                                 name === :host_selected ? count(>(0.0), y) * Int(t >= 0) :
-                                name === :host_ordered ? nothing : 0
+                                name === :host_ordered ? late_logs(y, t) : 0
                         push!(expectations, (name, exp_res, exp_c, log_c))
                     end
                 elseif name === :host_norm_like
@@ -889,6 +1005,27 @@ end
                         tv = collect(0.01 .* eachindex(y))
                         push!(requests, "{\"name\":\"host_varying\",\"kwargs\":{\"y\":" * jval(y) * ",\"t\":" * jval(tv) * "}}")
                         push!(expectations, (name, (:ok, native(1.0, y, tv)), length(y), 0))
+                    end
+                elseif name === :host_nested_late_ordered
+                    for g in LATE_GROUPS, t in (-0.5, 1.7)
+                        push!(requests, "{\"name\":\"host_nested_late_ordered\",\"kwargs\":{\"groups\":" * jval(g) * ",\"t\":" * jval(t) * "}}")
+                        exp_res = try
+                            (:ok, native(1.0, g, t))
+                        catch e
+                            (:err, e isa ArgumentError ? e.msg : "DomainError")
+                        end
+                        push!(expectations, (name, exp_res, 0, late_logs(g, t)))
+                    end
+                elseif name === :host_tuple_late
+                    for js in ([1, 2, 1], [2], [3, 1], [1, 3]), t in (-0.5, 1.7)
+                        push!(requests, "{\"name\":\"host_tuple_late\",\"kwargs\":{\"js\":[" * join(js, ",") *
+                              "],\"g1\":[4,5,6],\"g2\":[\"a\",\"b\"],\"t\":" * jval(t) * "}}")
+                        exp_res = try
+                            (:ok, native(1.0, js, [4, 5, 6], ["a", "b"], t))
+                        catch e
+                            (:err, string(nameof(typeof(e))))
+                        end
+                        push!(expectations, (name, exp_res, 0, Int(first(js) <= 2 && t >= 0)))
                     end
                 else
                     for g in GROUPS
@@ -916,7 +1053,7 @@ end
                     @test occursin(last(exp_res), entry)
                 end
                 @test ec == exp_c
-                log_c === nothing || @test lc == log_c
+                @test lc == log_c
             end
         end
     end

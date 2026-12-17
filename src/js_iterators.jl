@@ -193,6 +193,38 @@ function _js_reduce_iter!(ir::_JsIR, op, it, T; init = nothing)
     _js_rt(acc, T; ref = true)
 end
 
+# The loop of `sum(term for i in 1:n)` in a kernel's own body, written without
+# `init` (`_kernel_native_fold_loop`): its accumulator, `Union{_NoFoldInit,T}`,
+# is null before the first term.
+function _js_function_call(ir::_JsIR, f::typeof(_native_sum_add), args, T)
+    mod, (acc, x) = ir.fn.mod, args
+    T isa DataType && T <: _JsNumber && (_js_isnumber(x) || _js_isbool(x)) ||
+        _js_error(mod, "`sum` of terms of type `", _js_type(x), "` has no JavaScript translation")
+    S = _js_type(acc)
+    S <: _NoFoldInit && return _js_convert(ir, T, x)
+    _NoFoldInit <: S || return _js_call!(ir, +, Any[acc, x], T)
+    acc, x = _js_simple!(ir, acc, "s"), _js_simple!(ir, _js_convert(ir, T, x), "x")
+    sum = _js_call!(ir, +, Any[_js_rt(acc.code, T; ref = true), x], T)
+    _js_rt(acc.code * " === null ? " * _js_runtime(mod, x).code * " : " * _js_runtime(mod, sum).code, T;
+           prec = _JS_COND)
+end
+function _js_function_call(ir::_JsIR, f::typeof(_native_sum_value), args, T)
+    mod, (acc, mapper, it) = ir.fn.mod, args
+    S = _js_type(acc)
+    _NoFoldInit <: S || return acc
+    # Base's answer for no terms depends on the mapper and the range's type alone.
+    empty = try
+        _native_sum_value(_NoFoldInit(), mapper.value, eltype(_js_type(it))[])
+    catch err
+        err
+    end
+    none = empty isa Exception ? _js_use!(mod, :_rk_throw) * "(" * _js_exception(mod, empty) * ")" :
+        _js_runtime(mod, _js_static(empty)).code
+    S === _NoFoldInit && return empty isa Exception ? _js_rt(none, Union{}; pure = false) : _js_static(empty)
+    acc = _js_simple!(ir, acc, "s")
+    _js_rt(acc.code * " === null ? " * none * " : " * acc.code, T; prec = _JS_COND, pure = !(empty isa Exception))
+end
+
 # The values of an iterator of `Bool`s, checked to be `Bool`s while translating.
 function _js_bool_iter(mod, it, what)
     src, stages = _js_iterchain(it)
