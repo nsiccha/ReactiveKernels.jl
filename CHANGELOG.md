@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.63
+
+- A plate that computes a shared value above its loop, past the cell's own
+  work, because that work was pure and nonthrowing when the plate was
+  prepared, now keeps the first cell's order when a method that work calls
+  is redefined afterwards to have an effect or to throw. Julia compiles the
+  plate with the new methods, so before, the shared value's error (say
+  `log(t)` of a negative `t`) came before that work's effects or its own
+  error at the first cell. Now, if the shared value throws, the first cell's
+  work runs first, with its effects and errors, and the shared value's error
+  follows, as in the plate as written. While the work stays pure, or the
+  shared value cannot throw, the check folds away when Julia compiles the
+  plate, and the plate compiles as before.
+
 ## 0.2.62
 
 - The reverse gradient of a `prepare_nonallocating` kernel works again for a
