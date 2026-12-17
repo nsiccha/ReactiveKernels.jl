@@ -6,6 +6,7 @@ Julia's semantics.
 Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
 rows and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
+`push!` onto a local vector is in [C++ vectors that grow](cpp-growth.md).
 
 ## Slices and comprehensions
 

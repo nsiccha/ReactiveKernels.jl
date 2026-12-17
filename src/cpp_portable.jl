@@ -559,7 +559,7 @@ end
 # adapters own their context. A name missing from this list would only keep
 # that loop's storage until the call returns.
 const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
-                                "rk_cpp::matrix_vector", "rk_cpp::linalg_")
+                                "rk_cpp::matrix_vector", "rk_cpp::linalg_", "rk_cpp::push(")
 # A call of a source body's function (`_cpp_function_call`) allocates where
 # that function's body may.
 _cpp_may_allocate(ctx, code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS) ||
@@ -588,6 +588,7 @@ function _cpp_loop_roots(ctx, ex)
 end
 _cpp_assigns(ex, name) = ex isa Expr &&
     ((ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && name in _cpp_local_names(ex.args[1])) ||
+     _cpp_is_push(ex, name) ||
      any(x -> _cpp_assigns(x, name), ex.args))
 
 function _cpp_store!(ctx, array, index, value; proof = nothing)

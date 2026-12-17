@@ -13,6 +13,7 @@ const SITE_PAGES = [
         "C++ function arguments" => "cpp-functions.md",
         "C++ special functions" => "cpp-special-functions.md",
         "C++ arrays" => "cpp-arrays.md",
+        "C++ vectors that grow" => "cpp-growth.md",
         "C++ broadcasts and slice writes" => "cpp-broadcasts.md",
         "C++ linear algebra" => "cpp-linear-algebra.md",
         "Fourier transforms" => "cpp-fourier.md",

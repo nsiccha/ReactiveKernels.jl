@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.85
+
+- `cpp_source` and `cpp_entry` translate `push!(out, x)` onto a local vector
+  of numbers, so a loop that collects or filters entries no longer needs its
+  final length in advance. Values, errors and static Enzyme gradients are
+  Julia's, also for empty input, and `n` appends take time proportional to
+  `n`. The vector must be one the same function body made, and it may have
+  one name only until its last `push!` has run. Other uses, such as `push!`
+  onto an input or a second name for a vector that still grows, raise
+  `CppEmissionError`: a C++ array value holds its own length, so the second
+  name would miss later entries. See
+  [C++ vectors that grow](docs/src/cpp-growth.md).
+
 ## 0.2.84
 
 - `cpp_source` and `cpp_entry` gave wrong values, with no error, since 0.2.81

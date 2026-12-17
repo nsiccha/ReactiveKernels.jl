@@ -77,9 +77,11 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   array has none (status 3). `Vector(x)`, `Array(x)` and `Matrix(A)`, or with
   an element type `Vector{Float64}(x)`, give a fresh array of the entries; one
   the type cannot hold is an `InexactError` (status 7).
-- `push!` and other calls that change an array's length raise
-  `CppEmissionError`. Write a comprehension, or allocate the final length with
-  `zeros(T, n)` and write its entries.
+- `push!(out, x)` lengthens a local vector of numbers, as a statement of its
+  own (0.2.85 and later); [C++ vectors that grow](cpp-growth.md) says which
+  vectors may grow. `append!`, `pop!` and other calls that change an
+  array's length raise `CppEmissionError`. Write a comprehension or `vcat`, or
+  allocate the final length with `zeros(T, n)` and write its entries.
 - `collect(x)` and `repeat(x, m)` of a vector or a unit range build fresh
   vectors; a negative count is Julia's `ArgumentError`. `sum(A; dims = d)` and
   `prod(A; dims = d)` of a matrix, with `d` written as `1` or `2`, give its

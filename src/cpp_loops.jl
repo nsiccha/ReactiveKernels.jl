@@ -114,7 +114,7 @@ function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ())
     isempty(setup) || _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Array{T,rank}
-    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+    _cpp_built(ctx, child.lines, R)
 end
 
 # Structured plan operations retain one runtime loop irrespective of input sizes.
@@ -181,7 +181,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     mark === nothing || push!(child.lines, "  " * _cpp_loop_release(mark, [carry]))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
+    _cpp_built(ctx, child.lines, Vector{T})
 end
 
 _cpp_has_array(T) = _stored_array(T) || _cpp_is_qr_q(T) ||
@@ -417,5 +417,5 @@ function _cpp_comprehension(ctx, generator, T)
     end
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+    _cpp_built(ctx, child.lines, R)
 end
