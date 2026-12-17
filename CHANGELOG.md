@@ -32,9 +32,13 @@ are recorded in the git history only.
   callers' choice in place.
   Under it a summed plate takes its generated reverse only where that
   reverse's sweep over the cells is vector code: the cells write no cotangent
-  of their own (their active values are shared scalars), follow no index-run,
-  grouped or bounded-quotient schedule, and call only what leaves the loop
-  vector code, an owned rule's cut only through its vector form. A branch on
+  but that of their own row of an operand, follow no index-run, grouped or
+  bounded-quotient schedule, and call only what leaves the loop vector code,
+  an owned rule's cut only through its vector form. A row is an entry of a
+  `Float64` vector, such as a design product, or one read through an index
+  vector, such as `z[g]` or the rows of one arm of a branch on the data: the
+  sweep copies those values to its tape and adds their cotangents back in
+  order. A plate over a lazy cell array (`u .+ v`) keeps ordinary AD. A branch on
   a cell's own values, such as a guard against an infinite rate, is vector
   code where both its arms are: the sweep runs both arms and selects, each
   arm adding into its own copy of the adjoints it carries past the branch, so

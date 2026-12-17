@@ -1874,8 +1874,10 @@ end
 # cells'. The buffer is a view of the same index vector (the Enzyme extension
 # builds it from the operand's own indices).
 @inline _pr_gather_dot(A::Base.Broadcast.Extruded, buffer) = _pr_gather_dot(A.x, buffer)
-function _pr_gather_dot(x::SubArray, buffer::SubArray)
-    p = _pr_gather_root(x); q = _pr_gather_root(buffer)
+function _pr_gather_dot(x::AbstractVector, buffer::SubArray)
+    # A buffer in cell order (a plain vector's, or a `:cells` tape's) is indexed
+    # as the operand is.
+    p, q = _pr_gather_value(typeof(buffer)) ? (_pr_gather_root(x), _pr_gather_root(buffer)) : (x, buffer)
     acc = zero(eltype(p)) * zero(eltype(q))
     @inbounds for j in eachindex(p, q)
         acc += p[j] * q[j]
@@ -2068,8 +2070,8 @@ function _pr_eager_branches(ex, st::_PRProgramState)
             end
             names
         end
-        for (arm, names) in zip((A, B), renames)
-            push!(out, _substitute_symbols(arm, names))
+        for (taken, arm, names) in zip((true, false), (A, B), renames)
+            push!(out, _pr_selected_stores(_substitute_symbols(arm, names), c, taken))
         end
         for x in sort!(collect(carried))
             push!(out, :($x = $(GlobalRef(Base, :ifelse))($c, $(renames[1][x]), $(renames[2][x]))))
@@ -2077,6 +2079,16 @@ function _pr_eager_branches(ex, st::_PRProgramState)
         return Expr(:block, out...)
     end
     Expr(ex.head, args...)
+end
+
+# An arm's row stores, run by every cell: a cell whose condition `c` selects
+# the other arm stores zero. A shadow that starts at zero holds no negative
+# zero, so the arm taken stores exactly what it does lazily.
+_pr_selected_stores(arm, c, taken::Bool) = _index_run_replace(arm) do node
+    Meta.isexpr(node, :call, 4) && _pr_is_ref(node.args[1], @__MODULE__, :_pr_row_add!) || return node
+    v = node.args[4]
+    Expr(:call, node.args[1:3]..., taken ? :($(GlobalRef(Base, :ifelse))($c, $v, 0.0)) :
+                                           :($(GlobalRef(Base, :ifelse))($c, 0.0, $v)))
 end
 
 # The names `ex`, an arm of a branch, assigns after reading them first: the
@@ -2149,8 +2161,23 @@ _pr_vector_callee(callee, st::_PRProgramState) = callee isa Function ? callee : 
 # A test of the sweep's `_PR_WANT_VALUE` type parameter, which the compiler
 # folds: `want isa Val{…}` or its negation.
 _pr_static_test(c, st::_PRProgramState) =
+    Meta.isexpr(c, :&&, 2) ? all(t -> _pr_static_test(t, st), c.args) :
     Meta.isexpr(c, :call, 2) && _pr_vector_callee(c.args[1], st) === (!) ? _pr_static_test(c.args[2], st) :
-    Meta.isexpr(c, :call, 3) && _pr_vector_callee(c.args[1], st) === isa && c.args[2] === _PR_WANT_VALUE
+    Meta.isexpr(c, :call, 3) && _pr_vector_callee(c.args[1], st) === isa &&
+        (c.args[2] === _PR_WANT_VALUE || c.args[2] in Base.values(st.shadow))
+
+# The reverse expressions `exprs` of the SIMD copy with every store of an
+# operand's cotangent at the cell's own index `linear` a row store
+# (`_pr_row_add!`), or why one cannot be.
+function _pr_row_stores(exprs, linear::Symbol)
+    reason = nothing
+    stored = Any[_index_run_replace(ex) do node
+        Meta.isexpr(node, :call, 4) && _pr_is_ref(node.args[1], @__MODULE__, :_pr_shadow_add!) || return node
+        node.args[3] === linear || (reason = "a cell writes a cotangent at another index than its own")
+        Expr(:call, GlobalRef(@__MODULE__, :_pr_row_add!), node.args[2:end]...)
+    end for ex in exprs]
+    stored, reason
+end
 
 # `nothing` when the value or reverse expression `ex` of a cell leaves its
 # loop vector code (see `_pr_vector_loop`), or the reason it does not.
@@ -2163,7 +2190,10 @@ function _pr_vector_expr(ex, st::_PRProgramState)
         f = _pr_vector_callee(args[1], st)
         # A field of a cut's value and partials, and a test of the sweep's
         # type parameters, are no work of the loop.
-        f === getfield || f === isa || _pr_vector_call(ex, f, st) ||
+        # An operand's cotangent and its store at the cell's own index are a
+        # product and a row store.
+        f === getfield || f === isa || f === _pr_row_add! || f === _pr_read_cotangent ||
+            _pr_vector_call(ex, f, st) ||
             return "the reverse calls `$(args[1])`, which keeps a loop scalar"
         args = @view args[2:end]
     elseif head in (:if, :elseif, :&&, :||)
@@ -3018,7 +3048,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         # reduction when the reverse writes independently by cell. Run-scheduled
         # loops keep their form for the index-run transformation below.
         raw = any(s -> _pr_is_read(s, st) && s.f === _plate_read, inloop)
-        scalar_inputs = !indexed && raw && isempty(cuts) ?
+        scalar_inputs = st.scalar === false && !indexed && raw && isempty(cuts) ?
             _pr_vectorized_cell_scalars(inloop, st, linear) : nothing
         if scalar_inputs !== nothing
             written = unique(st.prepared[r] for r in read_operands if haskey(st.shadow, st.prepared[r]))
@@ -3060,8 +3090,10 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             # reassociate theirs, so this copy is a SIMD loop, in which an
             # owned rule with a vector form computes its cut inline
             # (`_pr_vector_cuts`). Index runs and the bounded quotient sweep
-            # keep their own schedules.
-            vector = !indexed && isempty(q.divisors) && !_pr_calls(reverse, :_pr_shadow_add!)
+            # keep their own schedules. Under the `"vector"` setting a cell may
+            # also store its own row's cotangent (`_pr_row_stores`).
+            vector = !indexed && isempty(q.divisors) &&
+                (st.scalar !== false || !_pr_calls(reverse, :_pr_shadow_add!))
             direct = if vector
                 vector_cuts = _pr_vector_cuts(cuts)
                 # Under the `"vector"` setting (`st.scalar` starts at
@@ -3071,8 +3103,10 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 reverse_v = reverse
                 eager = false
                 if st.scalar === nothing
-                    reverse_e = Any[_pr_eager_branches(ex, st) for ex in reverse]
-                    st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...), st)
+                    reverse_e, st.scalar = _pr_row_stores(reverse, linear)
+                    reverse_e = Any[_pr_eager_branches(ex, st) for ex in reverse_e]
+                    st.scalar === nothing &&
+                        (st.scalar = _pr_vector_loop(direct_in, vector_cuts, (value_in..., reverse_e...), st))
                     eager = st.scalar === nothing
                     eager && (reverse_v = reverse_e)
                 end
@@ -3236,6 +3270,17 @@ end
 end
 @inline _pr_shadow_add!(s::_PRMappedShadow, i, v) = _pr_shadow_add!(s.storage, i, v)
 @inline _pr_shadow_add!(::Nothing, i, v) = nothing
+# The store of the SIMD copy of a cell loop, whose operands span the plate: a
+# row's cotangent goes to the shadow's entry at the cell's own index, with no
+# test for a singleton operand, so the store is vector code. The compiler
+# checks at run time that the shadow shares no storage with what the loop
+# reads, and runs the cells one at a time where it does.
+@inline _pr_row_add!(s::_PRMappedShadow, i, v) = _pr_row_add!(s.storage, i, v)
+@inline _pr_row_add!(::Nothing, i, v) = nothing
+Base.@propagate_inbounds function _pr_row_add!(shadow::AbstractArray, i, v)
+    shadow[i] += v
+    nothing
+end
 @inline function _pr_shadow_add!(shadow::AbstractArray, i, v)
     # Batched operands are one-dimensional, but may broadcast a single entry
     # over the plate. Its cotangent sums at that entry, just as its primal
@@ -3583,6 +3628,8 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
     # too.
     reuse = st.shared_cell_work || (st.joint_cell_cut && !isempty(groups)) ? true :
             st.joint_cell_cut ? :owned : false
+    # Under the `"vector"` setting the sweep itself pays for the buffers.
+    st.scalar === nothing && reuse !== false && !isempty(batched) && (reuse = :vector)
     _pr_index_run_schedule(fexpr, index_runs, prepared, shadow, params, batched), scalar, batched, reuse, projections,
         st.scalar
 end
@@ -3662,8 +3709,10 @@ end
 
 # The augmented primal sweeps once. A grouped tape holds partials per parent
 # entry of an indirect view. A logical tape holds partials per operand entry,
-# including each entry of an active tuple. The caller selects the layout
-# before Enzyme differentiates the call.
+# including each entry of an active tuple. A cell tape holds partials per cell,
+# and the values a gathered operand's cells read, so the sweep over it is the
+# logical one over dense vectors. The caller selects the layout before Enzyme
+# differentiates the call.
 struct _PlateSumRuleOnePass{S,B,R,Layout} <: Function
     rule::R
 end
@@ -3909,6 +3958,10 @@ _pr_buffer_operand(::Type{Vector{Float64}}) = true
 _pr_buffer_operand(::Type{<:SubArray{Float64,1,<:AbstractVector}}) = true
 _pr_buffer_operand(::Type{<:Tuple{Vararg{Float64}}}) = true
 _pr_buffer_operand(::Type{Vector{Vector{Float64}}}) = true
+# The operands whose rows lie side by side in memory: a vector, or a range of one.
+_pr_dense_row_operand(::Type) = false
+_pr_dense_row_operand(::Type{Vector{Float64}}) = true
+_pr_dense_row_operand(::Type{<:SubArray{Float64,1,Vector{Float64},<:Tuple{AbstractUnitRange{<:Integer}},true}}) = true
 # A gathered operand's buffer has one entry per entry of the storage its
 # indices address. A plate that reads a few entries of a long vector would
 # clear and scale all of it on every call: such a call stays inline.
@@ -3928,13 +3981,21 @@ function _pr_target_expr(S, B, types, joint, make, one_pass = make)
     tuples = any(b -> types[b] <: Tuple, B)
     gathered = [b for b in B if _pr_gather_value(types[b])]
     rows = any(b -> !(b in gathered) && !(types[b] <: Tuple), B)
+    by_entry = one_pass(:(_PlateSumRuleOnePass{$S,$B,typeof(rule),:logical}(rule)))
+    # A sweep chosen as vector code (the `"vector"` setting) is that only where
+    # the rows it reads and the cotangents it writes lie side by side: in the
+    # operands themselves, or for a gathered operand in a tape in cell order.
+    if joint === :vector
+        slotted && all(b -> _pr_dense_row_operand(types[b]) || _pr_gather_value(types[b]), B) || return inline
+        return isempty(gathered) ? by_entry :
+            one_pass(:(_PlateSumRuleOnePass{$S,$B,typeof(rule),:cells}(rule)))
+    end
     # Cell work the backend's two sweeps would repeat pays for a tape in owned
     # storage. A buffer per row needs work the backend's own scalar rules do
     # not already share (`joint === true`). Buffers per group entry and plain
     # scalar cotangents cost little, so any shared work pays for them.
     reuse = slotted && (joint !== false || tuples)
     logical = slotted && (joint === true || tuples)
-    by_entry = one_pass(:(_PlateSumRuleOnePass{$S,$B,typeof(rule),:logical}(rule)))
     isempty(gathered) && return (rows ? logical : reuse) ? by_entry : inline
     buffers = Expr(:call, :+, (:(length(_pr_gather_root(getfield(args, $b)))) for b in gathered)...)
     cells = :(length(getfield(args, $(first(gathered)))))
@@ -4125,15 +4186,20 @@ reports static eligibility.
 With `:vector` (preference value `"vector"`) a plate takes its generated
 reverse only where that reverse's sweep over the cells is vector code. Each
 cell loop must have the SIMD copy that the sweep takes when every operand a
-cell reads spans the plate: the cells write no cotangent of their own (their
-active values are shared scalars) and follow no index-run, grouped or
-bounded-quotient schedule. In that copy every call must leave the loop
-vector code, as `_vector_safe_cell` decides for a plate's primal loop, an
-owned rule's cut only through its vector form, and no cell may evaluate one
-arm of a branch lazily. [`plate_reverse_report`](@ref) run under this setting
-names the reason for every other plate. A Bernoulli-logit or Binomial-logit
-regression with scalar coefficients is such a plate where the CPU's vectors
-are wide enough for the vector softplus. Kernel preparation under `:vector`
+cell reads spans the plate: the cells write no cotangent but that of their own
+row of an operand, and follow no index-run, grouped or bounded-quotient
+schedule. In that copy every call must leave the loop vector code, as
+`_vector_safe_cell` decides for a plate's primal loop, an owned rule's cut
+only through its vector form, and no cell may evaluate one arm of a branch
+lazily. A row of an operand is an entry of a `Float64` vector (a design
+product, a vector of effects) or one read through an index vector (`z[g]`, the
+rows of one arm of a branch on the data), whose values the sweep copies and
+whose cotangents it adds back in order. A plate over a lazy cell array
+(`u .+ v`) stays with the backend. [`plate_reverse_report`](@ref) run under
+this setting names the reason for every plate whose sweep is not vector code.
+A Poisson-log regression is such a plate, and a Bernoulli-logit or
+Binomial-logit one where the CPU's vectors are wide enough for the vector
+softplus. Kernel preparation under `:vector`
 is that of a disabled reverse, and an AD preparation in which no plate takes
 a rule is the disabled one.
 

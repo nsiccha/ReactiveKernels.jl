@@ -272,12 +272,175 @@ end
             @test data == before
         end
     end
-    # A cell that writes its own cotangent keeps its plate inline.
-    kernel, (; y, x), _ = bernoulli_case(9, 1.0)
-    k, op = prepare_bound(kernel, (; y), (x, 0.3, -0.2), (:x, :a), :vector)
-    @test startswith(last(only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))),
-                     "its sweep is not vector code: ")
-    @test isempty(tape_slots(op))
+end
+
+# Regressions over a vector each cell reads its own entry of, as a design
+# product or a vector of per-row effects: the cell's reverse writes that
+# entry's cotangent.
+@kernel poisson_rows(y::Vector{Float64}, eta::Vector{Float64}) = begin
+    cells = plate(y, eta) do yi, t
+        rate = exp(t)
+        rate == Inf ? -rate : yi * t - rate
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel bernoulli_rows(y::Vector{Float64}, eta::Vector{Float64}) = begin
+    cells = plate(y, eta) do yi, t
+        yi * t - rk_log1pexp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# Two row vectors, one of them read by its product with a shared coefficient.
+@kernel poisson_effects(y::Vector{Float64}, eta::Vector{Float64}, z::Vector{Float64}, s::Float64) = begin
+    cells = plate(y, eta, z) do yi, ti, zi
+        t = ti + s * zi
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# Rows read through two index vectors, whose groups share entries.
+@kernel poisson_gather(y::Vector{Float64}, g::Vector{Int}, h::Vector{Int}, z::Vector{Float64}) = begin
+    cells = plate(y, z[g], z[h]) do yi, ti, ui
+        t = ti + 0.5 * ui
+        yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+# A branch on the data gives each arm the rows that take it, read through the
+# arm's own index vector.
+@kernel poisson_lanes(y::Vector{Float64}, eta::Vector{Float64}) = begin
+    cells = plate(y, eta) do yi, t
+        yi == 0 ? -exp(t) : yi * t - exp(t)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "a cell's store of its own row's cotangent is vector code" begin
+    wide = RK._vector_doubles() >= RK._VECTOR_SOFTPLUS_DOUBLES
+    report(k, active) = last(only(with_plate_reverse(() -> plate_reverse_report(k, active), :vector)))
+    rows(m, s) = (y = [Float64(i % 5) for i in 1:m], eta = [s * sin(2i) for i in 1:m])
+    poisson(y, t) = (sum(y .* t .- exp.(t); init = 0.0), y .- exp.(t))
+    bernoulli(y, t) = (sum(y .* t .- log1pexp.(t); init = 0.0), y .- logistic.(t))
+    for (kernel, reference, vector) in ((poisson_rows, poisson, true), (bernoulli_rows, bernoulli, wide))
+        (; y, eta) = rows(7, 1.0)
+        k, _ = prepare_bound(kernel, (; y), (eta,), :eta, :vector)
+        @test (report(k, 1) == "rule") == vector
+        for m in (0, 1, 2, 9, 40, 513), s in (0.5, 3.0, 30.0)
+            (; y, eta) = rows(m, s)
+            before = copy(eta)
+            off, op = map((false, :vector)) do setting
+                last(prepare_bound(kernel, (; y), (eta,), :eta, setting))
+            end
+            @test isempty(tape_slots(off))
+            @test length(tape_slots(op)) == (vector && m > 0)
+            # Another point of the same length, twice: the tape is reused.
+            for t in (eta, reverse(eta) ./ 2, eta)
+                expected, expected_gradient = reference(y, t)
+                gradient, gradient_off = fill(99.0, m), fill(99.0, m)
+                value, _ = ad_value_and_gradient!(op, gradient, t)
+                value_off, _ = ad_value_and_gradient!(off, gradient_off, t)
+                @test value ≈ expected rtol = 1e-12 atol = 1e-12 * (1 + m)
+                @test value ≈ value_off rtol = 1e-12 atol = 1e-12 * (1 + m)
+                @test gradient ≈ expected_gradient rtol = 1e-12 atol = 1e-12
+                @test gradient ≈ gradient_off rtol = 1e-12 atol = 1e-12
+                @test all(slot -> !slot.declined && !isempty(slot.tape), tape_slots(op))
+            end
+            @test eta == before
+        end
+    end
+    # An infinite rate takes the guard's arm in its own cell only.
+    y = [Float64(i % 5) for i in 1:17]; eta = [0.1i for i in 1:17]; eta[[4, 11]] .= 800.0
+    on, op = map((true, :vector)) do setting
+        last(prepare_bound(poisson_rows, (; y), (eta,), :eta, setting))
+    end
+    gradients = map((on, op)) do operator
+        gradient = fill(99.0, 17)
+        value, _ = ad_value_and_gradient!(operator, gradient, eta)
+        @test value == -Inf
+        gradient
+    end
+    @test gradients[2][[4, 11]] == [-Inf, -Inf]
+    finite = setdiff(1:17, (4, 11))
+    @test gradients[2][finite] ≈ (y .- exp.(eta))[finite] rtol = 1e-14
+    # Two row vectors and a shared coefficient; then one array given as both,
+    # whose entry takes both cotangents.
+    for m in (1, 9, 513)
+        (; y, eta) = rows(m, 1.0)
+        z = [cos(3i) for i in 1:m]
+        k, op = prepare_bound(poisson_effects, (; y), (eta, z, 0.4), (:eta, :z, :s), :vector)
+        @test report(k, (1, 2, 3)) == "rule"
+        @test length(tape_slots(op)) == 1
+        for other in (z, eta)
+            t = eta .+ 0.4 .* other
+            slope = y .- exp.(t)
+            gradient = (fill(99.0, m), fill(99.0, m), Ref(99.0))
+            value, _ = ad_value_and_gradient!(op, gradient, eta, other, 0.4)
+            @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
+            # One array given as both operands has one shadow: either port's
+            # gradient is the array's, as under every other setting.
+            both = other === eta ? 0.4 : 0.0
+            @test gradient[1] ≈ (1 + both) .* slope rtol = 1e-12 atol = 1e-12
+            @test gradient[2] ≈ (both == 0 ? 0.4 : 1.4) .* slope rtol = 1e-12 atol = 1e-12
+            @test gradient[3][] ≈ sum(slope .* other) rtol = 1e-12 atol = 1e-12 * m
+        end
+    end
+    # Rows read through index vectors: the sweep reads them from its tape, and
+    # every entry sums the cotangents of all rows that read it.
+    for m in (1, 2, 40, 513)
+        g = [1 + i % 3 for i in 1:m]; h = [3 - i % 2 for i in 1:m]
+        y = [Float64(i % 5) for i in 1:m]
+        k, op = prepare_bound(poisson_gather, (; y, g, h), ([0.1, -0.4, 0.7],), :z, :vector)
+        @test report(k, 1) == "rule"
+        slots = tape_slots(op)
+        @test length(slots) == 1
+        for z in ([0.1, -0.4, 0.7], [2.0, 0.0, -1.5], [0.1, -0.4, 0.7])
+            t = z[g] .+ 0.5 .* z[h]
+            slope = y .- exp.(t)
+            gradient = fill(99.0, 3)
+            value, _ = ad_value_and_gradient!(op, gradient, z)
+            @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
+            @test gradient ≈ [sum(slope[g .== j]; init = 0.0) + 0.5 * sum(slope[h .== j]; init = 0.0)
+                              for j in 1:3] rtol = 1e-12 atol = 1e-12 * m
+            @test !only(slots).declined && !isempty(only(slots).tape)
+        end
+    end
+    # A call the one pass does not cover sweeps into the operands' own shadows,
+    # where rows that read one entry add into it one after another.
+    let m = 513, g = [1 + i % 3 for i in 1:m], h = [3 - i % 2 for i in 1:m], z = [0.1, -0.4, 0.7]
+        y = [Float64(i % 5) for i in 1:m]
+        k, _ = prepare_bound(poisson_gather, (; y, g, h), (z,), :z, :vector)
+        rule = only(with_plate_reverse(:vector) do
+            ast, _ = RK._pr_collecting_marks(RK._PlateRuleMark[]) do
+                RK._pr_inline_plate_programs(k.ast, k, RK._pr_active_ports(k, (1,)); tape_slot = mark -> :nothing)
+            end
+            rules(ast)
+        end)
+        shadow = fill(1.0, 3)
+        rule.reverse(y, view(z, g), view(z, h), (Base.OneTo(m),), 0.0, 2.0, Val(false),
+                     view(shadow, g), view(shadow, h))
+        slope = y .- exp.(z[g] .+ 0.5 .* z[h])
+        @test shadow ≈ [1 + 2 * (sum(slope[g .== j]) + 0.5 * sum(slope[h .== j])) for j in 1:3] rtol = 1e-12
+    end
+    # One plate per arm of a branch on the data: both arms taken, or one by
+    # every row.
+    for m in (1, 9, 40, 513), zeros_every in (0, 1, 4)
+        y = [zeros_every > 0 && i % zeros_every == 0 ? 0.0 : Float64(1 + i % 5) for i in 1:m]
+        eta = [sin(2i) for i in 1:m]
+        _, op = prepare_bound(poisson_lanes, (; y), (eta,), :eta, :vector)
+        @test length(tape_slots(op)) == length(unique(y .== 0))
+        for t in (eta, 3 .* eta, eta)
+            gradient = fill(99.0, m)
+            value, _ = ad_value_and_gradient!(op, gradient, t)
+            @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
+            @test gradient ≈ y .- exp.(t) rtol = 1e-12 atol = 1e-12
+            @test all(slot -> !slot.declined && !isempty(slot.tape), tape_slots(op))
+        end
+    end
 end
 
 # A Poisson-log row guarded against an infinite rate, as DistributionKernels'

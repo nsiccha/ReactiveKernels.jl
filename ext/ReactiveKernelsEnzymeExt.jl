@@ -1209,9 +1209,12 @@ function EnzymeRules.augmented_primal(
         buffers = _pr_tape_buffers(layout, Val(B), args, tape)
         # A reverse that keeps measurements of its bound operands takes the
         # call's site record, where they live.
+        read = _pr_sweep_values(layout, Val(B), args, values, tape)
+        sweep = _pr_sweep_layout(layout)
         swept = _pr_sited_reverse(typeof(r.reverse)) ?
-            r.reverse(values..., 1.0, layout, buffers..., _pr_slot(annotations)) :
-            r.reverse(values..., 1.0, layout, buffers...)
+            r.reverse(read..., 1.0, sweep, buffers..., _pr_slot(annotations)) :
+            r.reverse(read..., 1.0, sweep, buffers...)
+        _pr_store_indices!(layout, Val(B), args, tape)
         _pr_store_cotangents!(tape, Base.tail(swept))
         return AugmentedReturn(needs_primal(config) ? first(swept) : nothing, nothing, tape)
     end
@@ -1272,7 +1275,77 @@ end
     all(s -> args.parameters[s] <: Union{Const,Active{Float64}}, S) ? :(true) : :(false)
 end
 
+# A cell tape (`:cells`) holds one partial per cell of each operand. For a
+# gathered operand it also holds the values its cells read, which the sweep
+# takes instead of the operand, and after the sweep in their place the storage
+# index of each cell's entry, where the reverse adds the scaled partials. So
+# the reverse reads no index and no operand entry here either.
+@generated function _pr_one_pass(::Val{:cells}, ::Val{S}, ::Val{B}, ::Val{O}, args::Tuple, ::Val) where {S,B,O}
+    for b in B
+        T = args.parameters[b]
+        T <: Const && continue
+        T <: Union{Duplicated,DuplicatedNoNeed} || return :(false)
+        T.parameters[1] <: Union{Vector{Float64},SubArray{Float64,1,<:AbstractVector}} || return :(false)
+    end
+    all(s -> args.parameters[s] <: Union{Const,Active{Float64}}, S) ? :(true) : :(false)
+end
+# The layout the sweep runs under: its buffers of a cell tape are dense vectors.
+@inline _pr_sweep_layout(layout::Val) = layout
+@inline _pr_sweep_layout(::Val{:cells}) = Val(:logical)
+# The operand values the sweep reads: those of a gathered operand of a cell
+# tape from the tape, behind its partials, where this copies them.
+@inline _pr_sweep_values(::Val, ::Val, args::Tuple, values::Tuple, tape) = values
+@generated function _pr_sweep_values(layout::Val{:cells}, ::Val{B}, args::Tuple, values::Tuple, tape) where {B}
+    body = Any[:(offset = 0)]
+    names = Any[:(getfield(values, $i)) for i in 1:length(values.parameters)]
+    for b in B
+        args.parameters[b] <: Const && continue
+        if _pr_gather_value(values.parameters[b])
+            name = Symbol(:dense, b)
+            push!(body, :($name = _pr_gathered_values!(tape, offset, getfield(values, $b))))
+            names[b] = name
+        end
+        push!(body, :(offset += _pr_buffer_size(layout, getfield(args, $b))))
+    end
+    push!(body, Expr(:tuple, names...))
+    Expr(:block, body...)
+end
+@inline function _pr_gathered_values!(tape::Vector{Float64}, offset::Int, x::SubArray)
+    n = length(x)
+    dense = view(tape, offset+n+1:offset+2n)
+    @inbounds for i in 1:n
+        dense[i] = x[i]
+    end
+    dense
+end
+# The storage index of a gathered operand's entry `i`, through nested gathers.
+@inline function _pr_root_index(x::SubArray, i)
+    j = Int(@inbounds only(parentindices(x))[i])
+    _pr_gather_value(typeof(parent(x))) ? _pr_root_index(parent(x), j) : j
+end
+# Store those indices, as the bits of a `Float64`, over the values swept.
+@inline _pr_store_indices!(::Val, ::Val, args::Tuple, tape) = nothing
+@generated function _pr_store_indices!(layout::Val{:cells}, ::Val{B}, args::Tuple, tape) where {B}
+    body = Any[:(offset = 0)]
+    for b in B
+        args.parameters[b] <: Const && continue
+        _pr_gather_value(args.parameters[b].parameters[1]) &&
+            push!(body, :(_pr_gathered_indices!(tape, offset, getfield(args, $b).val)))
+        push!(body, :(offset += _pr_buffer_size(layout, getfield(args, $b))))
+    end
+    push!(body, :nothing)
+    Expr(:block, body...)
+end
+@inline function _pr_gathered_indices!(tape::Vector{Float64}, offset::Int, x::SubArray)
+    n = length(x)
+    @inbounds for i in 1:n
+        tape[offset+n+i] = reinterpret(Float64, Int64(_pr_root_index(x, i)))
+    end
+    nothing
+end
+
 _pr_buffer_size(::Val{true}, a) = length(_pr_gather_root(a.dval))
+_pr_buffer_size(::Val{:cells}, a) = (_pr_gather_value(typeof(a.val)) ? 2 : 1) * length(a.val)
 _pr_buffer_size(::Val{:logical}, a::Active) = length(a.val)
 _pr_buffer_size(::Val{:logical}, a::Union{Duplicated,DuplicatedNoNeed}) = length(_pr_gather_root(a.dval))
 const _PRRaggedOperand = Union{Duplicated{Vector{Vector{Float64}}},DuplicatedNoNeed{Vector{Vector{Float64}}}}
@@ -1288,6 +1361,8 @@ end
 # slice, in both layouts, and retains the slice as its root for
 # `_pr_gather_dot`. Every other buffer is addressed in cell order.
 @inline _pr_buffer_view(::Val{true}, a, slice) = _pr_regather(slice, a.val)
+# The partials; a gathered operand's values or indices lie behind them.
+@inline _pr_buffer_view(::Val{:cells}, a, slice) = view(slice, 1:length(a.val))
 @inline _pr_buffer_view(::Val{:logical}, a, slice) = slice
 @inline _pr_buffer_view(::Val{:logical}, a::Union{Duplicated,DuplicatedNoNeed}, slice) =
     _pr_entry_buffer(slice, a.val)
@@ -1344,12 +1419,25 @@ end
     end
     arg.dval
 end
-@inline function _pr_scaled_shadow(layout::Val, arg::Union{Duplicated,DuplicatedNoNeed}, buffer::SubArray, ȳ)
-    shadow = _pr_buffer_storage(layout, arg.dval)
-    source = _pr_buffer_storage(layout, buffer)
-    @inbounds for i in eachindex(shadow, source)
-        shadow[i] += ȳ * source[i]
+@inline function _pr_scaled_shadow(::Val{:cells}, arg::Union{Duplicated,DuplicatedNoNeed}, buffer::SubArray, ȳ)
+    _pr_gather_value(typeof(arg.dval)) || return _pr_add_scaled!(arg.dval, buffer, ȳ)
+    shadow = _pr_gather_root(arg.dval)
+    tape = parent(buffer)
+    offset = first(only(parentindices(buffer))) - 1
+    n = length(buffer)
+    @inbounds for i in 1:n
+        shadow[reinterpret(Int64, tape[offset+n+i])] += ȳ * tape[offset+i]
     end
+    arg.dval
+end
+@inline function _pr_add_scaled!(shadow, buffer, ȳ)
+    @inbounds for i in eachindex(shadow, buffer)
+        shadow[i] += ȳ * buffer[i]
+    end
+    shadow
+end
+@inline function _pr_scaled_shadow(layout::Val, arg::Union{Duplicated,DuplicatedNoNeed}, buffer::SubArray, ȳ)
+    _pr_add_scaled!(_pr_buffer_storage(layout, arg.dval), _pr_buffer_storage(layout, buffer), ȳ)
     arg.dval
 end
 
