@@ -46,6 +46,10 @@ end
                 file=joinpath(dir,"nb2.cpp");library=joinpath(dir,"nb2." * Libdl.dlext)
                 write(file,source)
                 flags=runtime===:portable ? ["-fno-exceptions"] : String[]
+                # The source includes Boost's digamma; a host without Boost on
+                # its include path names a copy, as RK's C++ tests read it.
+                boost=get(ENV,"RK_CPP_BOOST_INCLUDE","")
+                isempty(boost) || append!(flags,["-isystem",boost])
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
                 handle=Libdl.dlopen(library)
                 try

@@ -1252,6 +1252,7 @@ end
 # Returns the rewritten statements too, which name the hidden operands.
 function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
                         exemplars::Tuple)
+    original = kernel
     expanded = kernel.f isa _SweptBody ? kernel.f.expanded : ()
     swept = kernel.f isa _SweptBody ? kernel.ast : nothing
     kernel = _ad_na_ordered(kernel)
@@ -1335,6 +1336,12 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         rewritten = first(_pr_inline_plate_programs(_extract_plate_programs(rewritten),
             (; constants = ad_constants, callables = ops),
             have_syms[_runtime_collect(_ad_selector_indices(active_selector))]; tape_slot))
+        # Under the `"vector"` setting, a program none of whose plates takes
+        # a rule is the one prepared with the generated reverse disabled.
+        isempty(slots) && _plate_reverse_setting() === :vector &&
+            return with_plate_reverse(false) do
+                _ad_na_program(original, active_selector, exemplars)
+            end
         ad_caches = (ad_caches..., slots...)
         ops = _pr_probe_callables(ops, sites)
     end
@@ -2791,7 +2798,7 @@ function _prepare_ad_operator(op::Val{O}, kernel::_ADKernel, resolver,
     Treebars.@progress_scope progress begin
         Treebars.@progress "retry with plate-wise reverse sweeps"
         retry = __progress__
-        with_plate_reverse(!isempty(result)) do
+        with_plate_reverse(_plate_reverse_retry(result)) do
             _prepare_ad_operator(op, kernel, resolver, requested, seeds, args,
                                  kwargs, active; retain, warm, allowed_sites = result,
                                  progress = retry)

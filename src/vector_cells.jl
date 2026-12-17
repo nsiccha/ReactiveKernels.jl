@@ -166,7 +166,8 @@ end
 _vector_cell_safe(f) = f === _log_exp_sum || f === _add_with_sign_proof ||
     f === _exp_with_sign_proof || f === _scale_with_sign_proof || f === _scaled_with_sign_proof ||
     any(twin -> f === twin, _RK_VECTOR_HELPERS) ||
-    (f !== rk_log1pexp && f !== LogExpFunctions.log1pexp && _vector_safe_function(f))
+    (f !== rk_log1pexp && f !== rk_log1pexp_nonpositive && f !== LogExpFunctions.log1pexp &&
+     _vector_safe_function(f))
 
 # `ex` with the vector form of each call that has one: the vector logarithm of
 # a sum of exponentials (vector_log.jl) and, where a vector holds enough cells
