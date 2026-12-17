@@ -22,6 +22,83 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.68
+
+- `ad_cost_profile` names what its `(outside generated code)` part holds.
+  Each sample there records the innermost package function it ran in, RK's
+  included (else Julia's own, else a native one), in the part's `callees`, so
+  the display's
+  `mostly in` column says whether the time is the RK or
+  DifferentiationInterface driver, Enzyme's thunk (`enzyme_call`), the caller,
+  or native code with no Julia frame above it. The part had no callees
+  before.
+- A gradient sample that ran inside the derivative Enzyme called but whose
+  debug location names no statement now counts as `(other statements)`, the
+  program's code outside its statements, instead of
+  `(outside generated code)`. On Linux such samples came from a buffered
+  helper's `log` calls, read as `_log @ log.jl` directly inside
+  `enzyme_call`. A sample whose frames inside that call are all native
+  (the thunk's own allocations) stays outside.
+- Samples in macOS's `_platform_bzero`, which fills `zeros` there, count as
+  memory management, as `memset` and `_platform_memset` already did.
+- The docstrings of `ad_cost_profile` and `ADCostPart` say what
+  `(outside generated code)` covers: a few microseconds of dispatch per call
+  on Linux, and every sample the profiler resolved to no frame of the program
+  or its derivative. A large or mostly-memory share there is time the
+  profiler could not place, not a cost of the driver.
+
+## 0.2.67
+
+- `jax_source` translates rows of a packed matrix with all their columns,
+  `z[idx, :]` for an integer vector `idx` and `z[i, :]` for one row, where
+  `z` is a block reshaped in a plate cell or a product whose row and column
+  counts may differ by cell. A gathered row sum over such a table,
+  `vec(sum(PHI .* z[idx, :]; dims = 2))`, raised `JAXEmissionError:
+  non-integer index into a packed matrix` (snag `jax-source-gathe-b11a6bba`:
+  BayesianRegressionModels' grouped HSGP of a record member, whose
+  coefficient table is a packed cell latent). Each index is checked against
+  the cell's row count and raises Julia's `BoundsError`. The rows take the
+  storage of `idx` times the largest column count `prepare_data` finds, or
+  the block's stored entries without one. Modules that emitted before are
+  unchanged: a read from data alone is still computed by `prepare_data`,
+  rows of a list of data matrices still use the common-column storage, and a
+  stacked matrix still reads its storage.
+
+## 0.2.66
+
+- A `prepare_ad_*` preparation (and so an RKPPL `prepare_sampler`, query or
+  cell sampler) whose reverse-mode `AutoEnzyme` leaves `set_atomic_add` to
+  Enzyme no longer fails for a program that starts or waits for a task, such
+  as one calling `Threads.@spawn` (NNlib's `conv` in a Lux or Flux network,
+  for example). Since 0.1.13 RK prepares such a mode with plain shadow
+  updates, `set_atomic_add(mode, false)`, and the dogfood Enzyme refuses that
+  setting for a function that runs work on other threads, with an
+  `EnzymeAtomicAddError` the caller never asked for. The preparation now
+  prepares that program again with the caller's own mode, Enzyme's default
+  (atomic updates when Julia runs several default-pool threads), and stores
+  it as the operator's `backend`. A program without tasks keeps plain updates.
+  The preparation meets the refusal in its default derivative check or under
+  `warm = true`. One at `type_stability_level = :rk` or `:values` without
+  `warm` still evaluates nothing, so its first call raises the error: pass
+  `warm = true` there. A caller's own `set_atomic_add(mode, false)` still meets
+  Enzyme's refusal. Such a program now gets the derivative Enzyme itself gives
+  it. One that takes a task's result with `fetch` needs an Enzyme with the
+  dogfood repair `fetched_task_results`: without it, that result gets no
+  derivative, and no error says so.
+
+## 0.2.65
+
+- Preparing a kernel with bound data (`prepare(...; bound = ...)`) whose
+  branch arm splits into data-only and live parts, or whose plate total is
+  lifted into a statement of its own (`total = sum(cells)`), no longer
+  compiles comparisons of an untyped value with a `Symbol`. On Julia 1.10, a
+  package that defines `==` or `isequal` between its own type and `Symbol`
+  (as NLopt does for its status codes), loaded after such a model was
+  prepared, discarded that compiled preparation code, and the next build
+  compiled it again (snag `rk-partial-split-5644c482`).
+  `test/test_symbol_invalidation.jl` now prepares such a kernel before it
+  probes.
+
 ## 0.2.64
 
 - In a `float_type = Float32` JAX module, a `rk_ode_rk45_tol` solve on

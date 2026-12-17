@@ -70,6 +70,16 @@ also when column counts differ between cells. Since 0.2.7 `B` can be another
 such matrix, including an entry `L[i]` of a list of data matrices, and
 `A * z`, `v' * z`, `transpose(z)` and `z'` are translated too.
 
+Since 0.2.67 a cell reads rows of such a block with all their columns:
+`z[idx, :]` for an integer vector `idx`, and `z[i, :]` for one row. A
+coefficient table with one row per group, read at each observation's group
+and summed against a basis, `vec(sum(PHI .* z[idx, :]; dims = 2))`, is one
+such read. Each index is checked against the cell's row count and raises
+Julia's `BoundsError`. The rows take the storage of `idx` times a bound on
+the columns, which `prepare_data` takes as for a product (below). A read from
+data alone is still computed by `prepare_data`, and rows of a list of data
+matrices still need a common column count.
+
 ## Memory of a product
 
 The storage of a product is a rectangle, so it needs a bound on each size.

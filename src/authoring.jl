@@ -5657,11 +5657,15 @@ function _kernel_lift_plate_folds(statements, mod, locals)
         collect!(st.args[2])
         f = fold_function(st.args[2])
         f === nothing && continue
-        plate_name = last(st.args[2].args)
+        # `fold_function` accepts only a plate's name as the last argument.
+        # Asserting it keeps the Symbol lookups typed on Julia 1.10, where
+        # an untyped key compiles comparisons a package's own Symbol
+        # comparison invalidates.
+        plate_name = last(st.args[2].args)::Symbol
         st.args[1] isa Symbol && st.args[1] !== _KERNEL_RETURN_PORT ?
             (whole[(f, plate_name)] = st.args[1]) : push!(blocked, plate_name)
     end
-    liftable(p) = !(p in blocked) && length(get(folds, p, ())) == 1
+    liftable(p::Symbol) = !(p in blocked) && length(get(folds, p, ())) == 1
     any(liftable, plates) || return statements
     result = Any[]
     for st in statements
@@ -5669,8 +5673,8 @@ function _kernel_lift_plate_folds(statements, mod, locals)
         function rewrite(ex, root = false)
             ex isa Expr || return ex
             f = fold_function(ex)
-            if f !== nothing && !root && liftable(last(ex.args))
-                key = (f, last(ex.args))
+            if f !== nothing && !root && liftable(last(ex.args)::Symbol)
+                key = (f, last(ex.args)::Symbol)
                 name = get(whole, key, nothing)
                 if name === nothing
                     name = whole[key] = _kernel_gensym(:plate_fold)

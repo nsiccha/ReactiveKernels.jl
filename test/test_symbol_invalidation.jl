@@ -22,6 +22,23 @@ if VERSION < v"1.11-"
             @assert prepare!(cache, squares) === kernel
             @assert kernel([1.0, 2.0]) == 5.0
 
+            # Bound data splits a branch arm's data-only operands from its
+            # live ones (`_partial_split_leaf`), and the plate's total is
+            # lifted into a statement of its own.
+            @kernel bound_arms(y, a::Float64) = begin
+                scores = plate(y) do yi
+                    a > 0 ? yi * exp(a) + yi * yi : yi - a
+                end
+                total = sum(scores)
+            end
+            bound = prepare(bound_arms; want = :total, bound = (; y = [0.5, 1.5]))
+            @assert bound(-1.0) == 4.0
+            @assert bound(1.0) ≈ 2 * exp(1.0) + 2.5
+            # The fixture must reach the split arm, or this log cannot show it.
+            leaf = only(methods(ReactiveKernels._partial_split_leaf))
+            @assert any(mi -> mi.specTypes.parameters[2] <: ReactiveKernels._KernelSplit,
+                        Base.specializations(leaf))
+
             struct Status end
             # A deliberately untyped comparison must appear in this very log.
             control(xs) = (isequal(xs[1], :name), isequal(:name, xs[1]))

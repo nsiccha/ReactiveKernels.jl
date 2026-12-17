@@ -838,11 +838,23 @@ end
 # process has more than one default-pool thread, whether or not another thread
 # can reach the shadow. A prepared operator's shadows are private to its running
 # call (`_ad_prepared_backend`), so a reverse mode that leaves the choice to
-# Enzyme is prepared with plain updates. Enzyme still keeps atomic updates in
-# code that starts or waits for a task or runs a threaded loop, and a mode
-# whose caller chose either way is kept. Only an Enzyme that has the switch
-# (`set_atomic_add`, EnzymeCore 0.8.27 on the local dogfood line) defines these
-# methods; with any other Enzyme the backend is stored as given.
+# Enzyme is prepared with plain updates, and a mode whose caller chose either way
+# is kept. Plain updates cannot hold for a differentiated function that itself
+# starts or waits for a task or runs a threaded loop, since the reverse pass of
+# a task runs beside its caller's. Enzyme refuses them for such a function with
+# an `EnzymeAtomicAddError` (from dogfood `99a5df2`) rather than compiling it
+# with atomic updates, so the preparation then prepares again with the caller's
+# own mode, Enzyme's default (`_ad_refuses_prepared_backend`, snag
+# default-enzyme-r-d1359c2b). Task bodies and dynamically dispatched callees are
+# compiled on their own with the default and are never refused. Only an Enzyme
+# that has the switch (`set_atomic_add`, EnzymeCore 0.8.27 on the local dogfood
+# line) defines these methods; with any other Enzyme the backend is stored as
+# given.
+@static if isdefined(Enzyme.Compiler, :EnzymeAtomicAddError)
+    ReactiveKernels._ad_refuses_prepared_backend(::Enzyme.Compiler.EnzymeAtomicAddError) =
+        true
+end
+
 @static if isdefined(Enzyme, :set_atomic_add)
     _plain_shadow_updates(mode::Enzyme.ReverseMode) =
         Enzyme.atomic_add(mode) === nothing ? Enzyme.set_atomic_add(mode, false) : mode
