@@ -109,23 +109,25 @@ end
 # `_rk_log_of(logistic, x)`. Each such helper has a twin, as `log1pexp` has
 # `_vector_log1pexp`: the vector softplus for a `Float64` where the helper's
 # own method computes a softplus, the helper itself for any other operands.
+# Each calls the vector softplus through `_vector_softplus_call`
+# (shared_softplus.jl), as `_vector_log1pexp` does.
 const _VectorOne = Union{Int,Float64,Float32,Float16}      # a literal one (`_rw_one`)
 const _VectorLogistic = typeof(LogExpFunctions.logistic)
 
 @inline _vector_log1p_of(f::F, x) where {F} = _rk_log1p_of(f, x)
-@inline _vector_log1p_of(::_RwExp, x::Float64) = _vector_softplus(x)
+@inline _vector_log1p_of(::_RwExp, x::Float64) = _vector_softplus_call(x)
 @inline _vector_log_one_plus_of(c, f::F, x) where {F} = _rk_log_one_plus_of(c, f, x)
-@inline _vector_log_one_plus_of(::_VectorOne, ::_RwExp, x::Float64) = _vector_softplus(x)
+@inline _vector_log_one_plus_of(::_VectorOne, ::_RwExp, x::Float64) = _vector_softplus_call(x)
 @inline _vector_log_of(f::F, x) where {F} = _rk_log_of(f, x)
-@inline _vector_log_of(::_VectorLogistic, x::Float64) = -_vector_softplus(-x)
+@inline _vector_log_of(::_VectorLogistic, x::Float64) = -_vector_softplus_call(-x)
 @inline _vector_log1p_neg_of(f::F, x) where {F} = _rk_log1p_neg_of(f, x)
-@inline _vector_log1p_neg_of(::_VectorLogistic, x::Float64) = -_vector_softplus(x)
+@inline _vector_log1p_neg_of(::_VectorLogistic, x::Float64) = -_vector_softplus_call(x)
 @inline _vector_log_one_minus_of(c, f::F, x) where {F} = _rk_log_one_minus_of(c, f, x)
-@inline _vector_log_one_minus_of(::_VectorOne, ::_VectorLogistic, x::Float64) = -_vector_softplus(x)
+@inline _vector_log_one_minus_of(::_VectorOne, ::_VectorLogistic, x::Float64) = -_vector_softplus_call(x)
 @inline _vector_log_sigmoid(c1, c2, f::F, u) where {F} = _rk_log_sigmoid(c1, c2, f, u)
-@inline _vector_log_sigmoid(::_VectorOne, ::_VectorOne, ::_RwExp, u::Float64) = -_vector_softplus(-u)
+@inline _vector_log_sigmoid(::_VectorOne, ::_VectorOne, ::_RwExp, u::Float64) = -_vector_softplus_call(-u)
 @inline _vector_log1m_sigmoid(c1, c2, f::F, u) where {F} = _rk_log1m_sigmoid(c1, c2, f, u)
-@inline _vector_log1m_sigmoid(::_VectorOne, ::_VectorOne, ::_RwExp, u::Float64) = -_vector_softplus(u)
+@inline _vector_log1m_sigmoid(::_VectorOne, ::_VectorOne, ::_RwExp, u::Float64) = -_vector_softplus_call(u)
 
 # Each such helper with its twin, the position of the function it is given
 # (literal ones stand before it) and the functions for which its method is a

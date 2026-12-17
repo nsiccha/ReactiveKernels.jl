@@ -90,20 +90,78 @@ end
 const _vector_softplus = scalar_derivative_rule(_vector_softplus_graph;
     primal=:value, partials=(x=:partial,), name=:_vector_softplus)
 
+# The vector softplus a vector loop calls: every `Float64` method below and
+# the helpers' twins (vector_cells.jl) call this.
+#
+# Outside native Enzyme it is the rule object `_vector_softplus`.
+# `EnzymeCore.within_autodiff()` is the constant `false` there. So a primal
+# call, every other AD backend and the generated plate reverse call the rule
+# as before. The generated plate reverse reads this call as the rule's
+# (`_pr_flatten!`), and its rule bodies run natively.
+#
+# Native Enzyme folds `within_autodiff()` to `true` when it compiles a
+# derivative and differentiates `_vector_softplus_enzyme`. Neither path is a
+# branch in the compiled loop.
+@inline _vector_softplus_call(x::Float64) =
+    EnzymeCore.within_autodiff() ? _vector_softplus_enzyme(x) : _vector_softplus(x)
+
+# What native Enzyme differentiates where a vector loop calls the softplus.
+# Here it is the rule, whose value and partial Enzyme calls out of line on
+# every row, with Base's `exp` and `log1p`. Plain Enzyme reversed the vector
+# recipe about four times slower.
+#
+# Where the loaded Enzyme carries dogfood repair `simd_known_math_adjoints`,
+# the Enzyme extension adds the `Float64` method that returns the vector
+# recipe (`_vector_softplus_recipe`). Enzyme then differentiates the recipe
+# itself as vector code. On an
+# RKPPL Bernoulli-logit plate this measured 0.8 to 1.0 times the gradient time,
+# with a first gradient about 45% shorter (decision `1f13o16` of
+# ReactiveKernels:flatppl-gap).
+#
+# This rule fallback goes once a registered Enzyme release carries the repair:
+# registered Enzyme from 0.13.220 pins its `Enzyme_jll` exactly, and no release
+# carries it yet. That release then becomes the Enzyme compat floor. The
+# recipe becomes this function's only method, and the extension's switch goes.
+@inline _vector_softplus_enzyme(x::Real) = _vector_softplus(x)
+
+# The vector recipe native Enzyme differentiates (`_vector_softplus_enzyme`).
+# Its Float64 values are `_vector_softplus_value`'s, bit for bit
+# (test/test_shared_softplus.jl). One comparison selects both operands:
+# `x + log1p(exp(-x))` for `x >= 0` and `log1p(exp(x))` below. Each operand is
+# smooth, and both have derivative `1/2` at zero, so the ordinary derivative
+# is `logistic(x)` whichever one a signed zero selects, however the compiler
+# rewrites the code that computes `x`.
+#
+# `_vector_softplus_value` has kinks at zero, in `max` and `abs`, and Enzyme
+# takes their derivatives there by different comparisons. In a plate cell
+# `-softplus(ifelse(y, -e, e))`, LLVM folds `abs(ifelse(y, -e, e))` to
+# `abs(e)`, so `abs`'s derivative is taken on the other side of zero from the
+# selected value. At `e = -0.0` the cell's ordinary derivative was `3/2` for
+# `y = true` and `1/2` for `y = false`, not `1/2` and `-1/2` (native Enzyme,
+# dogfood and registered). Spelling `max(x, 0)` as `ifelse(x >= 0, x, 0)`
+# leaves `abs`, and the cell's derivative for `y = true` is then `3/2` at
+# either zero. As a primal this form takes about 8% longer in a vector loop
+# (5,000 rows, Julia 1.10, AVX-512), so primal calls and the rule keep
+# `_vector_softplus_value`.
+@inline function _vector_softplus_recipe(x::Float64)
+    upper = x >= 0.0
+    ifelse(upper, x, 0.0) + _vector_log1p(_native_scalar_exp(ifelse(upper, -x, x)))
+end
+
 # What a vector loop calls where its source calls `rk_log1pexp` or
 # `LogExpFunctions.log1pexp`: the vector softplus for a `Float64`, the source's
 # own function for any other argument.
-@inline _vector_rk_log1pexp(x::Float64) = _vector_softplus(x)
+@inline _vector_rk_log1pexp(x::Float64) = _vector_softplus_call(x)
 @inline _vector_rk_log1pexp(x) = rk_log1pexp(x)
-@inline _vector_log1pexp(x::Float64) = _vector_softplus(x)
+@inline _vector_log1pexp(x::Float64) = _vector_softplus_call(x)
 @inline _vector_log1pexp(x) = LogExpFunctions.log1pexp(x)
 
 # The logarithms of a logistic are a softplus by definition
 # (`loglogistic(x) = -log1pexp(-x)`, `log1mlogistic(x) = -log1pexp(x)`), so a
 # vector loop computes them from the vector softplus too.
-@inline _vector_loglogistic(x::Float64) = -_vector_softplus(-x)
+@inline _vector_loglogistic(x::Float64) = -_vector_softplus_call(-x)
 @inline _vector_loglogistic(x) = LogExpFunctions.loglogistic(x)
-@inline _vector_log1mlogistic(x::Float64) = -_vector_softplus(x)
+@inline _vector_log1mlogistic(x::Float64) = -_vector_softplus_call(x)
 @inline _vector_log1mlogistic(x) = LogExpFunctions.log1mlogistic(x)
 
 _cell_known_total_return(::Type{<:Union{typeof(rk_log1pexp),typeof(_vector_rk_log1pexp)}},

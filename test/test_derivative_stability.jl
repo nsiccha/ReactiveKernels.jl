@@ -36,12 +36,15 @@ end
 end
 
 # A plate over RK's scalar rule: the rule's tape over the plate is a native
-# allocation whose size is the plate's length.
-@kernel logistic_rule(beta::Vector{Float64}, X::Matrix{Float64},
-                      y::Vector{Float64}) = begin
+# allocation whose size is the plate's length. `rk_expm1` has no vector twin,
+# so every Enzyme calls its rule in the cells. A summed plate's softplus is not
+# a rule call where Enzyme carries `simd_known_math_adjoints`
+# (`_vector_softplus_call`).
+@kernel expm1_rule(beta::Vector{Float64}, X::Matrix{Float64},
+                   y::Vector{Float64}) = begin
     eta = X * beta
     pointwise = plate(y, eta) do yi, ei
-        yi * ei - rk_log1pexp(ei)
+        yi * ei - rk_expm1(ei)
     end
     total::Float64 = sum(pointwise)
     return total
@@ -268,7 +271,7 @@ end
     # A custom rule's tape over a plate: native, its size known only at run time,
     # which `@allocated` does not count.
     rule_args = ([0.2, -0.3], X, yb)
-    prepared = prepare_ad(prepare(logistic_rule), backend, rule_args...; active = :beta)
+    prepared = prepare_ad(prepare(expm1_rule), backend, rule_args...; active = :beta)
     report = ad_derivative_report(() -> ad_value_and_gradient!(prepared, zeros(2), rule_args...))
     @test any(p -> last(p).kind === :native_allocation && last(p).bytes === nothing,
               report.allocations)
