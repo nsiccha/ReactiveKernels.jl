@@ -224,6 +224,12 @@ function _split_plate_invariants(p::Plan, shared_types;
             if length(r.outputs) == 1 && concrete_inputs && !(r.op isa _LoweredOnlyOp)
                 T = _plate_recipe_output_type(r, in_types)
                 T isa Type && isconcretetype(T) && (value_types[cid(only(r.outputs))] = T)
+            elseif region && require_concrete
+                # What reads this plate or scan can only move with its type.
+                out_id = cid(only(r.outputs))
+                T = get(_plate_contract_value_types(p; have_types = copy(value_types),
+                                                    checked = true), out_id, Any)
+                T isa Type && isconcretetype(T) && (value_types[out_id] = T)
             end
             return false
         else

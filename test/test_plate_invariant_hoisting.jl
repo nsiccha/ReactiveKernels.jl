@@ -520,6 +520,7 @@ end
     end
     total::Float64 = sum(cells)
 end
+warm_bytes(f::F, y, x) where {F} = (f(y, x); @allocated f(y, x))
 const INNER_CASES = (:inner_sum, :inner_entries, :inner_ordered, :inner_scan)
 const INNER_X = ([0.5, 2.0, 0.25], [1.0, -2.0, 3.0], Float64[])
 # The logarithms the program as written computes for the first cell.
@@ -811,17 +812,21 @@ extern "C" int take_log_calls() { int n = log_calls; log_calls = 0; return n; }
 @testset "A plate or scan over shared values runs once ahead of the cells" begin
     path_total(x) = (q = 0.0; s = 0.0; for l in log.(x); q = 0.5q + l; s += l + q; end; s)
     y, x = [0.5, 1.0, 2.0], [0.5, 2.0, 0.25]
-    for (k, reference) in ((counted_inner, (y, x) -> sum(y; init = 0.0) * path_total(x)),
-                           (deep_inner, (y, x) -> sum(y; init = 0.0) * sum(x) * sum(log, x)))
+    # Work shared by every cell of the innermost of three plates leaves that
+    # plate alone, so it runs once per cell of the outermost.
+    for (k, runs, reference) in (
+            (counted_inner, rows -> 1, (y, x) -> sum(y; init = 0.0) * path_total(x)),
+            (deep_inner, length, (y, x) -> sum(y; init = 0.0) * sum(x) * sum(log, x)))
         f = prepare(k; want = :total)
         owned = prepare_nonallocating(k, y, x; want = :total)
         for g in (f, owned), rows in (Float64[], [0.3], y, fill(0.25, 257))
             NATIVE_CALLS[] = 0
             @test g(rows, x) ≈ reference(rows, x)
-            @test NATIVE_CALLS[] == (isempty(rows) ? 0 : length(x))
+            @test NATIVE_CALLS[] == (isempty(rows) ? 0 : runs(rows) * length(x))
         end
-        owned(y, x)
-        @test (@allocated owned(y, x)) == 0
+        # A scan over the shared array allocates its own history, once.
+        @test warm_bytes(owned, y, x) == warm_bytes(owned, repeat(y, 100), x)
+        k === deep_inner && @test warm_bytes(owned, y, x) == 0
         ad = prepare_ad(f, AutoEnzyme(; mode = Enzyme.Reverse), y, x; active = (:y, :x))
         value, (dy, dx) = ad_value_and_gradient(ad, y, x)
         step = 1e-6
@@ -832,8 +837,7 @@ extern "C" int take_log_calls() { int n = log_calls; log_calls = 0; return n; }
     end
     # A sum of the inner plate streams: no array holds its entries.
     streamed = prepare(inner_sum; want = :total)
-    streamed(y, x)
-    @test (@allocated streamed(y, x)) <= 16
+    @test warm_bytes(streamed, y, x) == 0
     # The first error is the one the first cell raises as written.
     ordered = prepare(inner_ordered; want = :total)
     raised(f) = try f(); nothing catch e; e end

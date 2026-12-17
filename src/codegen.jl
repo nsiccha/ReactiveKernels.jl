@@ -3066,8 +3066,10 @@ function _nested_plate_invariants(inner::Plan, atomic, callvalues;
     head = Tuple{Int,Bool}[(i, true) for i in late]
     if !isempty(late) && split.late_prologue
         ahead = [i for i in 1:last(late) if !(i in moved)]
-        any(i -> inner.recipes[i].op isa Union{_LoweredOnlyOp,_SharedCall}, ahead) ||
-            (head = [(i, i in late) for i in ahead])
+        any(ahead) do i
+            op = inner.recipes[i].op
+            op isa _SharedCall || op isa _LoweredOnlyOp && !(i in late)
+        end || (head = [(i, i in late) for i in ahead])
     end
     checks = InputCheck[]
     if !isempty(late) && proven !== nothing
