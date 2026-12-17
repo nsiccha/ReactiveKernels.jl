@@ -3757,24 +3757,24 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
     Any[stmt]
 end
 
-# A slice the cell only reads (`_readonly_cell_plan`). A copy that this rule gives
-# a buffer is kept: the cells reuse the buffer, so the copy allocates nothing, and
-# a strided row that a cell reads several times is slower in place. Any other copy
-# would be allocated in every cell, so the cell reads the view instead, inline.
-# The rule is asked, rather than the array's type, so the choice is always the one
-# the program makes.
+# Read proved slices in place. Writing a row buffer in every cell can make
+# reverse mode save the other arrays the cell reads, including a shared BLAS
+# matrix. Keep the buffer for a strided SIMD read, where unit stride matters,
+# only if the ordinary copy step can actually reuse storage.
 function _nonalloc_readonly_slice!(prog::_StepProgram, r::Recipe, i::Int,
                                    types::Dict{Symbol,Any}, lhs::Symbol, callargs, stmt)
     authored = _readonly_authored_recipe(r)
     argtypes = _nonalloc_argument_types(types, callargs)
-    count = length(prog.ops)
-    prog.ops[i] = _recipe_table_entry(authored)
-    types[lhs] = _static_type(authored.op, argtypes...)
-    copied = _nonalloc_step!(prog, authored, i, types, lhs, callargs, stmt)
-    (prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end])) &&
-        return copied
-    resize!(prog.ops, count)
-    resize!(prog.caches, count)
+    if r.op.prefer_buffer
+        count = length(prog.ops)
+        prog.ops[i] = _recipe_table_entry(authored)
+        types[lhs] = _static_type(authored.op, argtypes...)
+        copied = _nonalloc_step!(prog, authored, i, types, lhs, callargs, stmt)
+        (prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end])) &&
+            return copied
+        resize!(prog.ops, count)
+        resize!(prog.caches, count)
+    end
     prog.ops[i] = r.op
     types[lhs] = _static_type(r.op, argtypes...)
     _readonly_slice_statements!(Expr(:block), authored, callargs, lhs).args

@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.79
+
+- In array-valued plate cells, `prepare_nonallocating` now reads eligible
+  dense rows in place and keeps a matching cell result directly when the
+  cell has no reusable buffers. This avoids copying shared matrices during
+  reverse differentiation of matrix-vector products. A cell can retain an
+  input array that it returns. A strided row read by a detected `@simd` loop
+  keeps its contiguous buffer when the cells can reuse one.
+
 ## 0.2.78
 
 - In a `float_type = Float32` JAX module, a `rk_ode_rk45_tol` solve runs per
