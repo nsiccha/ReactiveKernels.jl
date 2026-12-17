@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.74
+
+- `js_source` translates `sum(term for i in range)` and
+  `sum(term for i in range if condition)` written without `init` in a
+  kernel's own body or plate cell. It stopped with "the value
+  `ReactiveKernels._NoFoldInit()` ... is needed at run time". The module gives
+  native Julia's value and type, and Base's answer where there is no term:
+  zero for the range's own variable, an error for any other term
+  (todo `1phewps`).
+
 ## 0.2.73
 
 - The `plate_reverse` preference takes a third value, `"vector"`, and
