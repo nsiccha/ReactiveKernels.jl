@@ -1,7 +1,7 @@
 # C++ vectors that grow
 
 `push!(out, x)` appends to a vector of numbers that the same function body
-made (0.2.83 and later), so a filter can be written as the usual loop:
+made (0.2.84 and later), so a filter can be written as the usual loop:
 
 ```@example growing
 using ReactiveKernels
