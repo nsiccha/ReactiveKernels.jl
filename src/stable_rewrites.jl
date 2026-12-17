@@ -224,11 +224,11 @@ end
 # Only built-in floats have a pure, total reciprocal exponential: the generic
 # method does no work, so a matrix or a user number keeps the original helper
 # at its original call site (including its exceptions and dispatch).
-# The lowering keeps this work inside the nonempty-plate guard. Lazy cell
-# arms retain their original helper, so reverse mode never multiplies an
-# unused overflowing exponential by a zero adjoint; a lazy denominator's arm
-# reads a part only in the copy of its plate where that part is finite
-# (`_rk_div_by_unit_scale`, below).
+# The lowering keeps this work inside the nonempty-plate guard. Reverse mode
+# must never multiply an unused overflowing exponential by a zero adjoint, so
+# a lazy denominator's arm reads a part only in the copy of its plate where
+# that part is finite (`_rk_div_by_finite_scale`, `_rk_div_by_unit_scale`,
+# below); any other lazy cell arm retains its original helper.
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
 @_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
@@ -242,7 +242,8 @@ end
 # the literal does. In a lazy denominator's arm (`_rw_div_conditional`) only
 # the cells that select the arm read it, so when none does, reverse mode
 # multiplies a zero adjoint by a finite number, never by an overflowed
-# exponential. No cell branches on `ok`: that branch, on a value the loop
+# exponential. `1 / exp(x)` in such an arm is moved the same way
+# (`_rk_div_by_finite_scale`). No cell branches on `ok`: that branch, on a value the loop
 # never changes but inside the lazy denominator's own per-cell choice, made
 # Enzyme's reverse of a 62-row Normal plate take 214 ns against 25 ns for the
 # two copies, with the same primal time (Enzyme 0.13.221; todo 1l11ff9, snag
@@ -252,6 +253,8 @@ end
 @_record_source @inline _rk_div_by_unit_scale(c, f, x) = nothing
 @_record_source @inline _rk_div_by_unit_scale(c::Real, ::_RwExp, x::Base.IEEEFloat) =
     _rk_finite_exp(-convert(_rw_float(c, x), x))
+@_record_source @inline _rk_div_by_finite_scale(f, x) = nothing
+@_record_source @inline _rk_div_by_finite_scale(::_RwExp, x::Base.IEEEFloat) = _rk_finite_exp(-x)
 # `exp(t)` where it is finite: `log(floatmax)` itself may round up, so the
 # bound is strict, and a NaN `t` is not below it.
 @_record_source @inline _rk_finite_exp(t::Base.IEEEFloat) =
@@ -1193,7 +1196,10 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2], part)
     end
     f, x = _rw_ref(hit[1].f), hit[2]
-    scale = outer.broadcast ? nothing : _rw_loop_scale(ctx, env, f, x)
+    # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
+    scale = outer.broadcast ? nothing :
+        lazy === nothing ? _rw_loop_scale(ctx, env, f, x) :
+        lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_finite_scale, Any[f, x]) : nothing
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
 end
@@ -1201,10 +1207,10 @@ end
 # Distribute a division over its inline lazy denominator only when an arm
 # has a stable rewrite. Evaluate the numerator first and once, as the call
 # did, and retain the condition and each denominator inside its own arm.
-# No arm's reciprocal may move before this choice, except a unit-scaled
-# exponential's in the copy of the plate where it is finite
-# (`_rk_div_by_unit_scale`, `_rw_versioned_loop`): the cells that select its
-# arm then read it, and the others never use it.
+# No arm's reciprocal may move before this choice, except an exponential's,
+# unit-scaled or not, in the copy of the plate where it is finite
+# (`_rk_div_by_unit_scale`, `_rk_div_by_finite_scale`, `_rw_versioned_loop`):
+# the cells that select its arm then read it, and the others never use it.
 function _rw_div_conditional(outer::_RwView, ctx, env)
     outer.broadcast && return nothing
     denominator = outer.args[2]
@@ -1784,7 +1790,7 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
         return Expr(:(=), ex.args[1], _rw_expr(ex.args[2], ctx, env))
     elseif head === :local
         return Expr(:local, Any[_rw_expr(a, ctx, env) for a in ex.args]...)
-    elseif head === :call && !isempty(ex.args) && _rw_first_cell_call(ex.args[1])
+    elseif head === :call && !isempty(ex.args) && _plate_first_cell_call(ex.args[1])
         return Expr(:call, Any[_rw_first_cell_program(a, ctx) for a in ex.args]...)
     elseif head === :call && !isempty(ex.args)
         arm = _rw_arm_view(ctx, ex.args[1], Any[ex.args[2:end]...], env)
@@ -1800,11 +1806,9 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
     Expr(head, Any[_rw_expr(a, ctx, env) for a in ex.args]...)
 end
 
-# The calls ahead of a plate's loop that take the first cell's statements as
-# programs (`_plate_hoist_guard_call`). The programs compute what the cells
-# compute, so they are rewritten as the cells are, each in its own scope.
-_rw_first_cell_call(callee) = callee isa GlobalRef && callee.mod === @__MODULE__() &&
-    callee.name in (:_plate_hoist_guard, :_plate_first_cell_ahead)
+# The programs of a call ahead of a plate's loop (`_plate_first_cell_call`)
+# compute what the cells compute, so they are rewritten as the cells are, each
+# in its own scope.
 _rw_first_cell_program(x, ::_RwContext) = x
 function _rw_first_cell_program(program::_PlateProgram, ctx::_RwContext)
     ast = _stable_rewrites(program.ast, ctx.recipes; ctx.hoisted, ctx.parts, ctx.vectorize_cells)

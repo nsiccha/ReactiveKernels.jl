@@ -434,6 +434,122 @@ function _composed_density_analytic(y, mu, nu, scale)
     (; val, dmu, dnu, ds)
 end
 
+# A law's location computed in the cell from many values, as in a regression
+# with several predictors. The proof that it cannot throw must not depend on
+# how many values it reads: each has two possible types, so the combinations
+# double with every one.
+wide_log_scale(x::Float64) = x < 0 ? error("scale second") : log(x)
+@kernel wide_law(location::Float64, scale::Float64) = begin
+    log_scale::Float64 = wide_log_scale(scale)
+    logpdf(y::Float64)::Float64 = -log_scale - 0.5 * ((y - location) / scale)^2
+end
+@kernel wide_rows(b::Vector{Float64}, y::Vector{Float64}, x1::Vector{Float64},
+                  x2::Vector{Float64}, x3::Vector{Int}, scale::Float64) = begin
+    b0::Float64 = b[1]
+    b1::Float64 = b[2]
+    b2::Float64 = b[3]
+    b3::Float64 = b[4]
+    cells = plate(y, x1, x2, x3, b0, b1, b2, b3, scale) do y, x1, x2, x3, b0, b1, b2, b3, scale
+        wide_law(b0 + b1 * x1 - b2 * x2 / 2 + b3 * x1 * x2 * x3, scale).logpdf(y)
+    end
+    total = sum(cells)
+    return total
+end
+@kernel wide_throwing_rows(b::Vector{Float64}, y::Vector{Float64}, x1::Vector{Float64},
+                           x2::Vector{Float64}, scale::Float64) = begin
+    b0::Float64 = b[1]
+    b1::Float64 = b[2]
+    b2::Float64 = b[3]
+    cells = plate(y, x1, x2, b0, b1, b2, scale) do y, x1, x2, b0, b1, b2, scale
+        wide_law(b0 + b1 * x1 + b2 * throwing_argument(x2), scale).logpdf(y)
+    end
+    total = sum(cells)
+    return total
+end
+
+# A regression that writes out `p` predictors, with and without declared columns.
+function wide_regression(p, declared)
+    typed(name, T) = declared ? :($name::$T) : name
+    xs, bs = [Symbol(:x, j) for j in 1:p], [Symbol(:b, j) for j in 0:p]
+    location = Expr(:call, :+, :b0, (:($b * $x) for (b, x) in zip(bs[2:end], xs))...)
+    name = Symbol(:wide_regression_, p, declared ? :_typed : :_untyped)
+    @eval @kernel $name(b::Vector{Float64}, $(typed(:y, Vector{Float64})), scale::Float64,
+                        $((typed(x, Vector{Float64}) for x in xs)...)) = begin
+        $((:($(bs[j])::Float64 = b[$j]) for j in 1:(p + 1))...)
+        cells = plate(y, $(xs...), $(bs...), scale) do y, $(xs...), $(bs...), scale
+            wide_law($location, scale).logpdf(y)
+        end
+        total = sum(cells)
+        return total
+    end
+end
+
+# 31 predictors read 63 values of two possible types, and 32 read 65: more
+# combinations than an `Int` counts (`2^63` is negative, `2^65` is zero).
+@testset "counting combinations of types does not overflow" begin
+    for n in (4, 5, 62, 63, 64, 65, 200)
+        @test RK._combinations_within(fill([Float64, Int], n), 16) == (n <= 4)
+    end
+    @test RK._combinations_within((), 1)
+    n = 5
+    for (p, declared) in ((31, true), (32, true), (31, false))
+        kernel = wide_regression(p, declared)
+        columns = [cos(i * j) for i in 1:n, j in 1:p]
+        y, b, scale = [sin(3i) for i in 1:n], [0.1 * sin(j) for j in 1:(p + 1)], 1.4
+        bound = (; y, (Symbol(:x, j) => columns[:, j] for j in 1:p)...)
+        k = Base.invokelatest(prepare, kernel; bound)
+        z = (y .- hcat(ones(n), columns) * b) ./ scale
+        @test Base.invokelatest(k, b, scale) ≈ -n * log(scale) - sum(abs2, z) / 2 rtol = 1e-12
+    end
+end
+
+@testset "a location over many values is proven from its source" begin
+    inner = cell(wide_rows)
+    @test RK._plate_guards_ordered(inner)
+    k = prepare(wide_rows)
+    @test !occursin("_AuthoredCallCheck", string(code_expr(k)))
+    @test occursin("_plate_simd_cells", string(code_expr(k)))
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    b, scale = [0.3, -0.7, 1.1, 0.2], 1.4
+    design(n) = ([0.2 * i for i in 1:n], [cos(i) for i in 1:n], [i % 3 for i in 1:n])
+    x = design(2)
+    ad = prepare_ad(k, backend, b, [0.1, 0.2], x..., scale; active = :b)
+    for n in (0, 1, 18)
+        x1, x2, x3 = design(n)
+        y = [sin(3i) for i in 1:n]
+        columns = hcat(ones(n), x1, -x2 ./ 2, x1 .* x2 .* x3)
+        z = (y .- columns * b) ./ scale
+        value, gradient = ad_value_and_gradient(ad, b, y, x1, x2, x3, scale)
+        @test value ≈ -n * log(scale) - sum(abs2, z; init = 0.0) / 2 rtol = 1e-13
+        @test gradient ≈ columns' * z ./ scale rtol = 1e-12
+        @test prepare(wide_rows; bound = (; y, x1, x2, x3))(b, scale) ≈ value rtol = 1e-13
+    end
+    @test error_text(() -> k(b, [0.1], [0.2], [0.3], [1], -1.0)) == "scale second"
+
+    # An operand that can throw keeps the authored order: the argument first.
+    @test !RK._plate_guards_ordered(cell(wide_throwing_rows))
+    throwing = prepare(wide_throwing_rows)
+    rows(x2, scale) = throwing([0.1, 0.2, 0.3], [0.5], [1.0], [x2], scale)
+    @test rows(2.0, 1.0) ≈ -0.5 * (0.5 - 0.9)^2
+    @test error_text(() -> rows(-1.0, -1.0)) == "argument first"
+    @test error_text(() -> rows(1.0, -1.0)) == "scale second"
+
+    # What each call of the source can return, and the calls it refuses.
+    either, float, int = [Float64, Int], [Float64], [Int]
+    types = Dict{Symbol,Vector{DataType}}(:a => either, :b => either, :c => float, :i => int)
+    proven(ex) = RK._plate_movable_expr_types(RK._ls_resolved_source(ex, @__MODULE__, Set(keys(types))), types)
+    @test Set(proven(Expr(:call, :+, (:(a * b) for _ in 1:60)...))) == Set(either)
+    @test proven(:(a + c)) == float
+    @test proven(:(i * i + 2)) == int
+    @test proven(:(i / 2)) == float
+    @test proven(:(a + missing_name)) === nothing
+    @test proven(:(log(c) + a)) === nothing
+    @test proven(:(div(i, i))) === nothing
+    @test proven(:(c(a))) === nothing
+    @test proven(:(a < b ? a : b)) === nothing
+    @test proven(:(a + throwing_argument(c))) === nothing
+end
+
 @testset "composed nothrow check arguments hoist shared body work while preserving order" begin
     direct_inner = cell(_composed_direct_rows)
     @test RK._plate_guards_ordered(direct_inner)

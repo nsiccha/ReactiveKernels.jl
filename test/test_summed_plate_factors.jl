@@ -8,6 +8,7 @@
 module SummedPlateFactorsTest
 
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
+using InteractiveUtils: InteractiveUtils
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
     normal, laplace, cauchy, logistic, student_t, lognormal
 include("type_stability_audit.jl")
@@ -90,6 +91,15 @@ end
     lp = plate(y, mu) do yi, mi
         log_y = yi <= 0 ? 0.0 : log(yi)
         density = -0.5 * ((log_y - mi) / sigma)^2 - log(sigma) - log_y
+        yi <= 0 ? -Inf : density
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel support_of_logs(y::Vector{Float64}, log_y::Vector{Float64}, mu::Vector{Float64},
+                        sigma::Float64) = begin
+    lp = plate(y, log_y, mu) do yi, li, mi
+        density = -0.5 * ((li - mi) / sigma)^2 - log(sigma) - li
         yi <= 0 ? -Inf : density
     end
     total::Float64 = sum(lp)
@@ -296,6 +306,11 @@ end
 
 _code(k) = string(code_expr(k))
 _factored(k) = occursin("#factored", _code(k))
+function _entry_llvm(k, args...)
+    k(args...)
+    sprint(io -> InteractiveUtils.code_llvm(io, ReactiveKernels.RuntimeGeneratedFunctions.generated_callfunc,
+        Tuple{typeof(k.f.native),typeof(k.constants),typeof(k.callables),map(typeof, args)...}; debuginfo = :none))
+end
 function _loops(ex)
     ex isa Expr || return 0
     (ex.head === :while) + sum(_loops, ex.args; init = 0)
@@ -423,6 +438,22 @@ _scalar_gradient(k, y, mu, sigma) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const
             end
         end
         @test k(Float64[], Float64[], 0.7) == literal(Float64[], Float64[], 0.7) == 0.0
+    end
+    # Beside logarithms computed ahead of the loop, the factored loop computes
+    # several cells at once, their flags included. A `Bool` flag beside the sum
+    # kept it scalar, about four times slower (todo 0048fw7).
+    k, literal = prepare(support_of_logs), prepare(support_of_logs; simplify = false)
+    @test occursin("#factored_held\" = ", _code(k))
+    y = exp.(Y)
+    for obs in (y, [y[1:end-1]; 0.0], -y), sigma in (0.7, 1e-3)
+        @test _agrees(k(obs, Y, MU, sigma), literal(obs, Y, MU, sigma); rtol = 1e-14)
+    end
+    llvm = _entry_llvm(k, y, Y, MU, 0.7)
+    if Base.JLOptions().check_bounds != 1 && Base.JLOptions().code_coverage == 0 &&
+            Sys.ARCH in (:x86_64, :aarch64)
+        @test occursin(r"= or <\d+ x i\d+>", llvm)
+    else
+        @test_skip occursin(r"= or <\d+ x i\d+>", llvm)
     end
     # A value the arm computes itself stays in the arm: no cell off the
     # support takes its logarithm.

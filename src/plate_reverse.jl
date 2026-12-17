@@ -3573,10 +3573,11 @@ function _pr_program_reverse(ast::Expr, active_params, mod::Module, values::Dict
         p = assignment.args[1]
         shadow[p] = Symbol(p, :_shadow)
     end
-    if !isempty(groups)
-        for p in Base.values(prepared)
-            p in active && !haskey(shadow, p) && _pr_fail("no shadow for nested operand `$p`")
-        end
+    # An active operand the program computes itself has no shadow to add its
+    # cotangent to: an inner array of a nested total, or a least-squares
+    # location rebuilt from its parts (`_ls_rebuild_locations`).
+    for p in Base.values(prepared)
+        p in active && !haskey(shadow, p) && _pr_fail("no shadow for operand `$p`, which the plate computes")
     end
     # Values bound inside a cell are per cell: their adjoints restart in every
     # cell. Only values bound outside every cell loop accumulate across cells.

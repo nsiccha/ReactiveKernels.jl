@@ -844,9 +844,12 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     checks = runtime && !square ? unique(_spf_power_checks!(Any[], t, factor)) : Any[]
     # Whether a cell selected a shared value by its own condition
     # (`_spf_cell_selection`): each cell evaluates the condition, and the
-    # factored total is kept only when none did.
+    # factored total is kept only when none did. The flag is a `UInt8`: LLVM
+    # vectorizes a sum beside an integer it accumulates, and not beside a
+    # `Bool`, which left the whole loop scalar (todo 0048fw7).
     loop = _spf_with_cell(ex, index, Any[factored.statements...,
-        (:($selected = $(_spf_ref(:|))($selected, $h)) for h in held)...,
+        (:($selected = $(_spf_ref(:|))($selected, $(_spf_ref(:rem))($h::$(_spf_ref(:Bool)), $(_spf_ref(:UInt8)))))
+            for h in held)...,
         Expr(:(=), term, t),
         (:($precise = $(_spf_ref(:min))($precise, $check)) for check in checks)...,
         Expr(:(=), partial, Expr(:call, GlobalRef(@__MODULE__, :_plate_total_add), partial, term))])
@@ -897,7 +900,7 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     # Checked first: a total discarded for a cell that selected a shared
     # value is then never formed.
     isempty(held) || (keep = quote
-        $fast = !$selected
+        $fast = $(_spf_ref(:iszero))($selected)
         if $fast
             $keep
         end
@@ -905,7 +908,7 @@ function _spf_plate(ex::Expr, ops, recipes = nothing)
     factored_loop = quote
         if $fast
             $partial = $(GlobalRef(@__MODULE__, :_plate_run_seed))($accumulator)
-            $((isempty(held) ? () : (:($selected = false),))...)
+            $((isempty(held) ? () : (:($selected = $(0x00)),))...)
             $loop
             $keep
         end
