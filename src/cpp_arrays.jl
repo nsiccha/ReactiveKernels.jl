@@ -10,6 +10,7 @@ end
 _cpp_array_extent(array, d) = d > ndims(array.T) ? "int64_t(1)" :
     array.T <: AbstractVector ? "rk_cpp::length($(array.code))" :
     "rk_cpp::size($(array.code), int64_t($d))"
+_cpp_array_length(array) = "rk_cpp::length($(array.code))"
 function _cpp_matrix_indices(ctx, array, indices)
     isempty(indices) && _cpp_error(ctx, "an array access needs an index")
     array = _cpp_matrix_operand!(ctx, array)
@@ -18,11 +19,13 @@ function _cpp_matrix_indices(ctx, array, indices)
         child = _cpp_subcontext(ctx)
         child.locals[:begin] = _cpp_literal(ctx, Int64(1))
         child.locals[:end] = length(indices) == 1 ?
-            _CppValue("rk_cpp::length($(array.code))", Int64) :
+            _CppValue(_cpp_array_length(array), Int64) :
             _CppValue(_cpp_array_extent(array, d), Int64)
         value = _cpp_expr(child, index)
         append!(ctx.lines, child.lines)
-        if value isa _CppValue
+        # A literal index of a transposed array can decide its axis of extent
+        # 1 while translating, and no C++ reads it then.
+        if value isa _CppValue && !(array isa _CppTransposed && value.literal !== nothing)
             name = _cpp_name!(ctx, :array_index)
             _cpp_line!(ctx, "auto $name = $(value.code);")
             value = _CppValue(name, value.T, value.owned, value.literal)

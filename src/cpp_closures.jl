@@ -66,12 +66,13 @@ function _cpp_closure(ctx, ex)
             haskey(ctx.declarations, name) || continue
         value = _cpp_lookup(ctx, name)
         push!(names, name)
-        push!(captures, value isa _CppValue ? _cpp_captured!(ctx, value) : value)
+        push!(captures, _cpp_captured!(ctx, value))
     end
     _CppClosure(ex, params, param_types, body, ctx.source_module, ctx.captures, names, captures)
 end
 # A captured value is read at any later call, so no read of it is its
 # storage's last, and it is held in a local where its code computes it.
+_cpp_captured!(ctx, value) = value
 function _cpp_captured!(ctx, value::_CppValue)
     _cpp_is_nothing(value) && return value
     _cpp_is_bottom(value) && return value
@@ -132,7 +133,7 @@ function _cpp_closure_call(ctx, f::_CppClosure, args)
         " arguments is called with ", length(args))
     for (name, T, value) in zip(f.params, f.param_types, args)
         T === nothing && continue
-        S = value isa _CppValue ? value.T : Core.Typeof(value)
+        S = _cpp_operand_type(value)
         S <: T || _cpp_error(ctx, "argument `", name, "` of the function `", f, "` must have type ", T, "; got ", S)
     end
     locals = Dict{Symbol,Any}(zip(f.names, f.captures))

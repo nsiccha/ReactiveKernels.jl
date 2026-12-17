@@ -18,10 +18,43 @@ same for real matrices. Matrices need the portable runtime
 (`runtime = :portable`). A triangular operand's
 zero half is skipped, as in Julia's triangular products, so an infinite or
 NaN entry of the other operand that only meets those zeros adds no NaN.
-Mismatched sizes are a `DimensionMismatch`. A transposed matrix is read in
-place as an operand of `*` and `\`; to keep one in a local, copy it with
-`Matrix(transpose(M))`. A product of two transposed matrices raises
-`CppEmissionError`.
+Mismatched sizes are a `DimensionMismatch`. A product of two transposed
+matrices raises `CppEmissionError`.
+
+### Transposed arrays as values
+
+`transpose(x)` or `x'` of a real vector or matrix `x` shares `x`'s storage, as
+Julia's wrapper does, and is read in place. From 0.2.78 on it can be named by a
+statement or a local, passed to a kernel, an `@traceable` helper or a
+function, and returned by one that is called; before, only an operand of a
+product, a solve or a dotted call was translated. `size`, `axes`, `length`,
+indexing (`row[1, j]`, `X[i, j]`, `X[end]`), slices, `copy`, `collect` and the
+reductions `sum`, `prod`, `maximum`, `minimum`, `all` and `any` read it with
+Julia's results and bounds errors:
+
+```@example cpp-linear-algebra
+using ReactiveKernels, LinearAlgebra
+@kernel basis(X, modes) = begin
+    rows = plate(1:size(X, 1)) do i
+        plate(1:length(modes)) do j
+            sin(modes[j] * X[i, j])
+        end
+    end
+    B = stack(rows; dims = 1)
+end
+@kernel at_point(point::Vector{Float64}, modes::Vector{Int64}) = begin
+    B = basis(transpose(point), modes)
+end
+source = cpp_source(at_point; runtime = :portable)
+prepare(at_point)([0.5, 1.0], [1, 2])
+```
+
+It has no C++ storage of its own, so a transposed array that is an output, a
+tuple's element or the value of a conditional raises `CppEmissionError`, as
+does writing its entries. Copy it there, with `permutedims(x)` or
+`Matrix(transpose(M))`. A local keeps one transposed array. In the exception
+runtime a local cannot name the transpose of an array the source may still
+write, because that runtime's arrays do not share storage.
 
 Matrix-vector products have three build choices. The source defaults to
 Eigen and needs `<Eigen/Core>` on the include path. Defining

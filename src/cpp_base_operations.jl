@@ -567,6 +567,7 @@ end
 # numbers of one type are `===` when their bits are equal (a float's NaN
 # payloads and signed zeros included).
 function _cpp_egal(ctx, a, b)
+    a, b = (x isa _CppTransposed ? _cpp_value(ctx, x) : x for x in (a, b))
     S = a isa _CppValue ? a.T : Core.Typeof(a)
     T = b isa _CppValue ? b.T : Core.Typeof(b)
     a isa _CppValue && b isa _CppValue || return _cpp_static_bool(a === b)
@@ -622,6 +623,7 @@ function _cpp_init_reduction(ctx, f, args, kw)
         return nothing
     g, x = length(args) == 1 ? (identity, args[1]) : (args[1], args[2])
     g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+    x isa _CppTransposed && (x = _cpp_transposed_entries(ctx, x))
     _cpp_reduced_collection(ctx, f, x) || return nothing
     init = _cpp_value(ctx, last(only(kw)))
     init.T <: Real || _cpp_error(ctx, "`", f, "(x; init)` with an `init` of type ", init.T,
@@ -641,6 +643,7 @@ function _cpp_dims_reduction(ctx, f, args, kw)
     f in (sum, prod, LogExpFunctions.logsumexp) && length(args) == 1 && length(kw) == 1 &&
         first(only(kw)) === :dims || return nothing
     A = only(args)
+    A isa _CppTransposed && (A = _cpp_transposed_copy(ctx, A))
     # Any other operand keeps the keyword call's own translation or refusal.
     A isa _CppValue && A.T <: AbstractMatrix && !_cpp_is_wrapper(A.T) && eltype(A.T) in _CPP_SCALAR_TYPES ||
         return nothing

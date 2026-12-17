@@ -403,9 +403,10 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     levels = length(_cpp_branch_locals(ctx))
     value = _cpp_body!(child, body; result = true, completed, functions = !lazy)
     _cpp_settle_owned!(ctx, mark)
-    if _cpp_is_function(value)
-        # A function has no C++ value (`_CppClosure`): the body's statements
-        # run here, where the locals it captures stay in scope.
+    if _cpp_unstored(value)
+        # A function or a transposed array has no C++ value (`_CppClosure`,
+        # `_CppTransposed`): the body's statements run here, where the locals
+        # it captures or reads stay in scope.
         append!(ctx.lines, child.lines)
         return value
     end
@@ -502,7 +503,8 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         called = _cpp_function!(ctx, native, reads, mod, captures, arguments, locals, signature, captured)
         ctx.helpers.cache[key] = called
     end
-    # A body whose value is a function is translated in its caller.
+    # A body whose value is a function or a transposed array is translated in
+    # its caller.
     called === :function && return nothing
     _cpp_called(ctx, called, parameters)
 end
@@ -525,7 +527,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     end
     sub.locals[_CPP_LAST_READS_KEY] = reads
     value = _cpp_body!(sub, body; result = true, functions = true)
-    _cpp_is_function(value) && return :function
+    _cpp_unstored(value) && return :function
     types = Any[v.T for v in sub.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
@@ -554,7 +556,7 @@ function _cpp_plan_function_call(ctx, p, args)
     signature = Any[]
     captured = Pair{Symbol,_CppValue}[]
     for (v, a) in zip(p.have, args)
-        if _cpp_is_function(a)
+        if _cpp_unstored(a)
             push!(signature, (:constant, _cpp_lift(a, captured)))
             continue
         end
@@ -1025,6 +1027,7 @@ function _cpp_assign!(ctx, lhs, value)
         return value
     end
     lhs isa Symbol && value isa Function && return _cpp_bind_closure!(ctx, lhs, value)
+    lhs isa Symbol && value isa _CppTransposed && return _cpp_bind_transposed!(ctx, lhs, value)
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -1303,7 +1306,12 @@ function _cpp_branch_close!(ctx, slots, completing)
             ctx.unbound[name] = _CPP_SOME_PATHS
             continue
         end
-        # `_cpp_assign!` binds only numerical values.
+        if any(v -> v isa _CppTransposed, values)
+            ctx.unbound[name] = "is assigned a transposed array in the arms of a conditional and read after " *
+                "it; copy it there, with `permutedims(x)` or `Matrix(transpose(M))`, to keep it"
+            continue
+        end
+        # `_cpp_assign!` binds only numerical values otherwise.
         values = _CppValue[values...]
         T = first(values).T
         if !all(v -> v.T == T, values)
@@ -1496,7 +1504,8 @@ function _cpp_loop_node!(root, parent, signature)
     node
 end
 # `completed(ctx)` runs where the body completes, before it returns its value.
-# With `functions`, a body whose value is a function on its one path returns it.
+# With `functions`, a body whose value is a function or a transposed array
+# (`_cpp_unstored`) on its one path returns it.
 function _cpp_body!(ctx, body; result = false, completed = nothing, functions = false)
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
@@ -1518,7 +1527,7 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
     last = statements[i]
     if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
         value = _cpp_expr(ctx, last)
-        if functions && _cpp_is_function(value) && isempty(ctx.returns)
+        if functions && _cpp_unstored(value) && isempty(ctx.returns)
             completed === nothing || completed(ctx)
             return value
         end
@@ -1530,7 +1539,7 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
     end
     value = if result && Meta.isexpr(last, :return, 1)
         returned = _cpp_expr(ctx, only(last.args))
-        functions && _cpp_is_function(returned) && isempty(ctx.returns) && return returned
+        functions && _cpp_unstored(returned) && isempty(ctx.returns) && return returned
         _cpp_return!(ctx, returned)
     else
         _cpp_statement!(ctx, last)
@@ -1856,7 +1865,7 @@ function _cpp_expr(ctx, ex)
             mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, ex.args[2]; result = true, functions = true)
             _cpp_settle_owned!(ctx, mark)
-            if _cpp_is_function(value)
+            if _cpp_unstored(value)
                 append!(ctx.lines, child.lines)
                 return value
             end
@@ -1913,6 +1922,7 @@ function _cpp_expr(ctx, ex)
         head = _cpp_expr(ctx, ex.args[1])
         # `T[x, y, …]` is Julia's typed vector literal, `getindex(T, x, y, …)`.
         head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
+        head isa _CppTransposed && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
         array = _cpp_value(ctx, head)
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
@@ -2328,7 +2338,8 @@ function _cpp_type_test(ctx, f, args)
         length(args) == 2 || return nothing
         value, T = args
         T isa Type || _cpp_error(ctx, "`isa` with a type not known while translating is not translated yet")
-        S = value isa Union{Type,Function} ? Core.Typeof(value) : _cpp_julia_type(_cpp_value(ctx, value).T)
+        S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
+            _cpp_julia_type(_cpp_value(ctx, value).T)
         S <: T && return _cpp_static_bool(true)
         # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
         typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
@@ -2345,7 +2356,7 @@ function _cpp_type_test(ctx, f, args)
         # `x === nothing`: `nothing` is the one value of its type, and a C++
         # value's type is its Julia type, so the types decide it. Julia's `==`
         # of `nothing` and any other value is `===`.
-        S, T = (a isa _CppValue ? a.T : Core.Typeof(a) for a in args)
+        S, T = _cpp_argtypes(args)
         same = S === Nothing && T === Nothing
         same || typeintersect(S, T) === Union{} || _cpp_error(ctx,
             "`", f, "` of a ", S, " and a ", T, " depends on the runtime value; it is not translated yet")
@@ -2378,6 +2389,10 @@ function _cpp_call(ctx, f, args)
     if any(_cpp_record_operand, args)
         record = _cpp_record_call(ctx, f, args)
         record === nothing || return record
+    end
+    if any(a -> a isa _CppTransposed, args)
+        read = _cpp_transposed_call(ctx, f, args)
+        read === nothing || return read
     end
     f isa Union{_KernelObjectSkeleton,KernelObjectSpec} &&
         return _cpp_kernel_object_value(ctx, f, _kernel_object_parameter_names(f), args)
@@ -2706,7 +2721,7 @@ function _cpp_call(ctx, f, args)
                " has no C++ translation or captured source yet")
 end
 
-_cpp_argtypes(args) = Any[a isa _CppValue ? a.T : Core.Typeof(a) for a in args]
+_cpp_argtypes(args) = Any[_cpp_operand_type(a) for a in args]
 
 # A call that passes `nothing` (`_cpp_is_nothing`) binds it to a formal of a
 # translated body: a recorded helper's or a provided source's, or a kernel's,
@@ -2890,7 +2905,7 @@ function _cpp_bind_keywords!(ctx, f, source, locals, arguments, kw)
             value = pop!(remaining, name)
             if typed
                 T = _cpp_expr(_cpp_subcontext(ctx; mod = source[3], locals = Dict{Symbol,Any}()), annotation)
-                S = value isa _CppValue ? value.T : Core.Typeof(value)
+                S = _cpp_operand_type(value)
                 T isa Type && S isa Type && S <: T || _cpp_error(ctx, "keyword `", name, "` of `", f,
                                                                  "` must have type ", annotation, "; got ", S)
             end
@@ -3277,7 +3292,7 @@ end
 
 function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,Name}
     value = only(args)
-    S = _cpp_is_function(value) ? Core.Typeof(value) : _cpp_value(ctx, value).T
+    S = _cpp_unstored(value) ? _cpp_operand_type(value) : _cpp_value(ctx, value).T
     # The numerical ABI and each emitted operation retain their concrete
     # Julia type. A successful declared-argument check is therefore proved
     # here, without converting its value or inspecting runtime data.
@@ -3360,9 +3375,11 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
                 nothing
             stable === nothing ? _cpp_call(ctx, op, args) : stable
         end
-        if _cpp_is_function(value) && length(recipe.outputs) == 1
-            # A function is known while translating, so no C++ local holds it:
-            # the recipes that call it translate it there.
+        if _cpp_unstored(value) && length(recipe.outputs) == 1
+            # A function or a transposed array is known while translating, so
+            # no C++ local holds it: the recipes that read it translate it
+            # there, from a local that holds the transposed array's parent.
+            value isa _CppTransposed && (value = _cpp_held_transposed(ctx, value))
             values[canon_id(plan.graph, only(recipe.outputs).id)] = value
             pop!(ctx.stack)
             check_ready!()
@@ -3849,6 +3866,7 @@ include("cpp_rules.jl")
 include("cpp_calls.jl")
 include("cpp_base_operations.jl")
 include("cpp_linalg.jl")
+include("cpp_transposed.jl")
 include("cpp_matvec.jl")
 include("cpp_random.jl")
 include("cpp_gradient.jl")
