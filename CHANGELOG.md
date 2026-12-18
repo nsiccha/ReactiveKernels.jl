@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.119
+
+- `cpp_source` and `cpp_entry` gather a vector of numerical vectors at a
+  vector of integer positions or a Boolean mask in the portable runtime
+  (`ys[idx]`, `ys[mask]`, `view(ys, idx)`), as Julia's `getindex` does: a new
+  outer vector whose elements are the same inner vectors, repeats and any
+  order included, and the bounds error (status 3) for a position outside
+  `ys` or a mask of another length. Because the result holds the same inner
+  vectors, a write into one of its elements raises `CppEmissionError`, as
+  does a gather of a vector whose elements the body writes into (0.2.112).
+  ReactiveKernelsPPL's per-cell selection of a ragged response (`y[idx]`)
+  now translates. Before, these raised `a gather of a Vector{Vector{…}} is
+  not translated yet`. The exception runtime still refuses nested arrays.
+
 ## 0.2.118
 
 - `cpp_source` and `cpp_entry` translate `x in v` and `x ∉ v` of a vector of

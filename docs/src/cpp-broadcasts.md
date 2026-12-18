@@ -157,3 +157,9 @@ that name too, which a stored copy would not. Writes inside a nested
 function, generator or comprehension are refused, and so is a range read
 `rows[i:j]` of a vector whose elements are written. The exception runtime
 refuses every nested array.
+
+From 0.2.119 the portable runtime also gathers a vector of numerical vectors
+at a vector of integer positions or a Boolean mask, `ys[idx]` and `ys[mask]`,
+as Julia does: the result is a new vector holding the same inner vectors, so
+writing into one of its elements is refused like any element another name
+holds. A position outside `ys` is the bounds error (status 3).
