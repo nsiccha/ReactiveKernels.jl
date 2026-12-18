@@ -598,6 +598,7 @@ end
 # float32 value. `maximum` and `minimum` of integers take the bounds of the
 # entries' dtype, which reads `x` again: it is a name there.
 function _jax_reduction_identity(f, x::_PyVal, float::AbstractString)
+    x.T isa Type && x.T !== Union{} || return float
     E = _jax_eltype(x.T)
     E isa Type && E <: Integer || return float
     f === sum && return "0"
@@ -7037,7 +7038,8 @@ function _jax_literal_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
         return args
     f === ifelse && length(args) != 3 && return args
     values = f === ifelse ? (2, 3) : Tuple(eachindex(args))
-    E = map(a -> _jax_eltype(a.T), args)
+    # A value that never returns (`Union{}`, an arm that throws) has no entries.
+    E = map(a -> a.T isa Type && a.T !== Union{} ? _jax_eltype(a.T) : nothing, args)
     all(k -> E[k] isa Type && E[k] <: Real && (args[k].static || E[k] <: Integer), values) ||
         return args
     # A scalar literal: a static array keeps its layout fields.
@@ -7045,9 +7047,11 @@ function _jax_literal_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
     k = something(findfirst(k -> literal(args[k]), values), 0)
     k == 0 && return args
     k = values[k]
-    R = f === ifelse ? promote_type(E[2], E[3]) :
-        _jax_eltype(_jax_return_type(f, Any[a.T isa Type ? a.T : Any for a in args]))
-    dtype = R isa Type ? _jax_static_arm_dtype(R) : nothing
+    # The type of one entry of the value, from the operands' entries (a
+    # broadcast's operands are arrays, of which `+` has no method).
+    R = f === ifelse ? promote_type(E[2], E[3]) : _jax_return_type(f, Any[E...])
+    R isa Type && R !== Union{} || return args
+    dtype = _jax_static_arm_dtype(R)
     dtype === nothing && return args
     typed = copy(args)
     typed[k] = _PyVal("jnp.asarray(" * args[k].code * ", dtype=" * dtype * ")", args[k].T)
