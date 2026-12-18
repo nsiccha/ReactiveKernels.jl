@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.93
+
+- Under `prepare_nonallocating`, a `@traceable` helper that fills a fresh
+  `zeros`/`ones` array by indexed stores keeps its reused buffer, for the value
+  and for its reverse-mode shadow, in three more cases: it compares a bundle's
+  `Val` field with a quoted symbol (`if D.mode === Val(:square)`), passes a bits
+  type to a call (`floor(Int, t)`), or loops with `while`, which stays the
+  runtime loop it is. Each of these made the helper run as a plain call that
+  allocated its result and, under Enzyme, its shadow on every call. Values and
+  gradients are unchanged (snag `rk-0-2-84-prepar-24c76dcb`).
+
 ## 0.2.92
 
 - A WebAssembly module of the maintained exporter

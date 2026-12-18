@@ -671,6 +671,99 @@ end
     end
 end
 
+# A helper that compares a bundle's `Val` field with `Val(:symbol)`, passes a
+# type to a call (`floor(Int, t)`) or searches with a `while` loop writes its
+# fresh array in place too.
+@traceable function naad_update_symbol(D, x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        if D.mode === Val(:square)
+            out[i] = x[i]^2 + D.w[i]
+        else
+            out[i] = 2 * x[i] + D.w[i]
+        end
+    end
+    out
+end
+@traceable function naad_update_type_argument(D, x)
+    out = zeros(length(x))
+    for i in eachindex(x)
+        k = min(floor(Int, abs(x[i]) * 3), 2)
+        out[i] = (k + 1) * x[i] + D.w[k+1]
+    end
+    out
+end
+@traceable function naad_update_while(D, x)
+    out = zeros(length(x))
+    @inbounds for i in eachindex(x)
+        # The first weight from `i` on that is not zero, or the last one.
+        k = i
+        while k < length(x) && D.w[k] == 0.0
+            k += 1
+        end
+        out[i] = D.w[k] * x[i]
+    end
+    out
+end
+
+@testset "reverse through fill-and-store helpers with Val symbols, type arguments and while loops" begin
+    symbol = @kernel naad_update_symbol_kernel(x::Vector{Float64}, D) = begin
+        y = naad_update_symbol(D, x)
+        score = sum(abs2, y)
+    end
+    type_argument = @kernel naad_update_type_argument_kernel(x::Vector{Float64}, D) = begin
+        y = naad_update_type_argument(D, x)
+        score = sum(abs2, y)
+    end
+    search = @kernel naad_update_while_kernel(x::Vector{Float64}, D) = begin
+        y = naad_update_while(D, x)
+        score = sum(abs2, y)
+    end
+    weights(n) = [isodd(i ÷ 2) ? 0.0 : 0.5 + i / n for i in 1:n]
+    warm_value(k, x, D) = (k(x, D); @allocated k(x, D))
+    warm_bytes(prep, g, x, D) = (ad_value_and_gradient!(prep, g, x, D);
+                                 @allocated ad_value_and_gradient!(prep, g, x, D))
+    x = 0.9 .* sin.(1:12)
+    for spec in (symbol, type_argument, search), mode in (Val(:square), Val(:double))
+        D = (; w = weights(12), mode)
+        plain = prepare(spec; have = (:x, :D), want = :score)
+        buffered = prepare_nonallocating(plain, x, D)
+        @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+        expected = prepare_ad(plain, NA_AD_BACKEND, x, D; active = :x)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, x, D; active = :x)
+        grad, reference = similar(x), similar(x)
+        # Points on both sides of `floor`'s steps, and the first again.
+        for point in (x, 1.0 .- cos.(1:12), x)
+            @test buffered(point, D) == plain(point, D)
+            value, _ = ad_value_and_gradient!(actual, grad, point, D)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, D)
+            @test value == oracle
+            @test grad ≈ reference
+        end
+        @test warm_value(buffered, x, D) == 0
+        @test warm_bytes(actual, grad, x, D) == 0
+    end
+    # Each branch reads the field's value, not the first bundle's.
+    let plain = prepare(symbol; have = (:x, :D), want = :y)
+        for mode in (Val(:square), Val(:double))
+            D = (; w = weights(12), mode)
+            k = prepare_nonallocating(plain, x, D)
+            @test k(x, D) == plain(x, D) ==
+                (mode === Val(:square) ? x .^ 2 : 2 .* x) .+ D.w
+        end
+    end
+    # The search stays one runtime loop whatever the length, and an empty input
+    # runs it no time.
+    let plain = prepare(search; have = (:x, :D), want = :score)
+        code(n) = string(code_expr(prepare_nonallocating(
+            plain, sin.(1:n), (; w = weights(n), mode = Val(:square)))))
+        @test count("while ", code(4)) == count("while ", code(40)) == 1
+        k = prepare_nonallocating(plain, x, (; w = weights(12), mode = Val(:square)))
+        empty = (; w = Float64[], mode = Val(:square))
+        @test k(Float64[], empty) == plain(Float64[], empty) == 0.0
+    end
+end
+
 # A named tuple of any width is checked for aliases field by field, so a kernel
 # over one is prepared with `type_stability = :error`. Julia builds the `values`
 # of more than 32 fields with a call dispatched at run time (snag
