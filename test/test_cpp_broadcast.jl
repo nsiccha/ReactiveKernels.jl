@@ -62,7 +62,7 @@ const NAMES = (:shift, :scale, :fused, :pairs, :helper, :shared, :scalars, :guar
     # One fused body, independent of all runtime operand lengths. The output
     # publication loop is separate from this computation loop.
     @test count(r"for \(int64_t rk_broadcast_index", fused_source) == 1
-    @test count(r"auto rk_broadcast_output[^=]*= rk_cpp::filled", fused_source) == 1
+    @test count(r"auto rk_broadcast_output[^=]*= rk_cpp::uninitialized", fused_source) == 1
     @test occursin("rk_cpp::broadcast_length(rk_context", fused_source)
     @test all(s -> !occursin("throw ", s), sources)
 

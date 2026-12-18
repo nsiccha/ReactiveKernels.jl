@@ -603,7 +603,7 @@ end
 # scalars keeps its code. Helper bodies are inlined text, and generated rule
 # adapters own their context. A name missing from this list would only keep
 # that loop's storage until the call returns.
-const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
+const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::uninitialized", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
                                 "rk_cpp::matrix_vector", "rk_cpp::linalg_", "rk_cpp::push(", "rk_cpp::dict_insert(",
                                 "rk_cpp::dict_set(", "rk_cpp::dict_get_set(", "rk_cpp::dict_sorted_")
 # A call of a source body's function (`_cpp_function_call`) allocates where
