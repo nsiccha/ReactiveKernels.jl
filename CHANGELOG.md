@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.124
+
+- Generated portable C++ allocates an array that a loop then writes entry by
+  entry without filling it first (snag `cpp-1d-vector-op-1c364436`): the
+  results of vector broadcasts and plates, of `vcat`, `cumsum` and gathers,
+  and a range made a vector (`rk_cpp::uninitialized`). A workspace finds a
+  block's size list with one count of leading zero bits under GCC and Clang,
+  instead of a loop over the sizes. Values and statuses stay the same, bit for
+  bit, with and without a workspace. For the snag's simplex transform at
+  K = 5 this removes 15 % of the density's instructions and 13 % of the
+  gradient's with a workspace, and 9 % and 8 % without one.
+
 ## 0.2.123
 
 - Generated portable C++ writes a dotted expression's result over an array

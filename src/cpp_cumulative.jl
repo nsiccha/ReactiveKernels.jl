@@ -31,7 +31,8 @@ function _cpp_cumsum(ctx, args, kw)
     _cpp_guard!(child, "$dim < 1", 1, "std::invalid_argument(\"RK cumsum dimension\")")
     if !in_place
         _cpp_line!(child, "const int64_t $n = rk_cpp::length($input);")
-        _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+        # `cumsum_into` writes each of its entries.
+        _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($n);")
     end
     context = _cpp_is_portable(ctx) ? "rk_context, " : ""
     _cpp_line!(child, "rk_cpp::cumsum_into($context$out, $input, $dim == 1);")

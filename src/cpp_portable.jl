@@ -123,8 +123,13 @@ RK_CPP_NOINLINE static inline void* workspace_take(workspace* ws, size_t bytes) 
   if (!ws) return std::malloc(bytes);
   if (bytes > (SIZE_MAX >> 1) - workspace_header) return nullptr;
   size_t need = bytes + workspace_header;
+  // The size class: the least c >= 4 with 2^c >= need.
+#if defined(__GNUC__) || defined(__clang__)
+  unsigned c = need <= 16 ? 4u : unsigned(64 - __builtin_clzll(static_cast<unsigned long long>(need - 1)));
+#else
   unsigned c = 4;
   while ((size_t(1) << c) < need) ++c;
+#endif
   unsigned char* block = static_cast<unsigned char*>(ws->blocks[c]);
   if (block) ws->blocks[c] = *reinterpret_cast<void**>(block + sizeof(size_t));
   else if (!(block = static_cast<unsigned char*>(std::malloc(size_t(1) << c)))) return nullptr;
@@ -371,7 +376,8 @@ template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const view<T>& a, int64_t
 template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const array<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
 RK_CPP_ALWAYS_INLINE int64_t broadcast_get(const range& a, int64_t i) { return a.first == a.last ? a.first : a.first + (i - 1); }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void in_range_store(const array<T>& a, int64_t i, U value) { a.data[i-1] = value; }
-template<class T> array<T> filled(context& ctx, int64_t n, T value) {
+// Storage for `n` entries on the call's owner list, not yet constructed.
+template<class T> RK_CPP_ALWAYS_INLINE array<T> call_storage(context& ctx, int64_t n) {
   static_assert(std::is_trivially_destructible<T>::value, "call storage requires trivial destruction");
   static_assert(alignof(T) <= alignof(std::max_align_t), "call storage element alignment");
   if (ctx.error) return {nullptr, 0};
@@ -384,10 +390,22 @@ template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   unsigned char* block = static_cast<unsigned char*>(workspace_take(ctx.ws, owner_header + bytes));
   if (!block) { ctx.error = 5; return {nullptr, 0}; }
   owner* slot = reinterpret_cast<owner*>(block);
-  T* data = reinterpret_cast<T*>(block + owner_header);
   slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
-  for (int64_t i = 0; i < n; ++i) ::new (static_cast<void*>(data + i)) T(value);
-  return {data, n};
+  return {reinterpret_cast<T*>(block + owner_header), n};
+}
+template<class T> array<T> filled(context& ctx, int64_t n, T value) {
+  auto result = call_storage<T>(ctx, n);
+  for (int64_t i = 0; i < result.n; ++i) ::new (static_cast<void*>(result.data + i)) T(value);
+  return result;
+}
+// An array whose every entry the caller stores before it reads any: a loop
+// that writes each position fills it (a broadcast's result, vcat's, cumsum's).
+// Default initialization leaves a number without a value, so that loop's are
+// its only stores.
+template<class T> array<T> uninitialized(context& ctx, int64_t n) {
+  auto result = call_storage<T>(ctx, n);
+  for (int64_t i = 0; i < result.n; ++i) ::new (static_cast<void*>(result.data + i)) T;
+  return result;
 }
 template<class T> array<T> array_values(context& ctx, std::initializer_list<T> values) {
   auto result = filled<T>(ctx, static_cast<int64_t>(values.size()), T{});
@@ -585,7 +603,7 @@ end
 # scalars keeps its code. Helper bodies are inlined text, and generated rule
 # adapters own their context. A name missing from this list would only keep
 # that loop's storage until the call returns.
-const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
+const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::uninitialized", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
                                 "rk_cpp::matrix_vector", "rk_cpp::linalg_", "rk_cpp::push(", "rk_cpp::dict_insert(",
                                 "rk_cpp::dict_set(", "rk_cpp::dict_get_set(", "rk_cpp::dict_sorted_")
 # A call of a source body's function (`_cpp_function_call`) allocates where
@@ -632,7 +650,7 @@ end
 
 # Helpers requiring an error channel receive the context. This is a source
 # lowering pass over emitter-owned names, before the source leaves RK.
-const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
+const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "uninitialized", "copy", "prefix", "broadcast_length",
     "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "convert_int128", "sin", "cos", "tan", "loggamma", "checked_size_add",
     "size", "filled_matrix", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
     "dict_sorted_keys", "dict_sorted_values")

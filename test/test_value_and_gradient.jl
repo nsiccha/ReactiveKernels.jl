@@ -440,7 +440,7 @@ end
         # in the function of a body it calls (`_cpp_function_call`).
         owned_function = match(r"static int rk_shared_[a-f0-9]+\(.*?\n}\n"s, owned_source)
         @test owned_function !== nothing
-        @test occursin("rk_cpp::filled<double>(", reached_functions(owned_source, owned_function.match))
+        @test occursin(r"rk_cpp::(?:filled|uninitialized)<double>\(", reached_functions(owned_source, owned_function.match))
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :exceptions)
         # Enzyme would differentiate a nested Enzyme call.
         @test_throws CppEmissionError cpp_source(vg_outer; want = :value, runtime = :portable, gradient = :q)

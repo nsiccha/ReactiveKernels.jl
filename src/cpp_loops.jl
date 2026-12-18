@@ -203,8 +203,9 @@ function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     type = _cpp_array_element(ctx, T)
     _cpp_broadcast_axes!(child, cells)
     rank == 2 && push!(ctx.features, :matrix)
-    allocation = rank == 2 ? "filled_matrix" : "filled"
-    allocated = "rk_cpp::$allocation<$type>(" * join(lengths, ", ") * ", $type{})"
+    # The fill below writes every entry of the result.
+    allocated = rank == 2 ? "rk_cpp::filled_matrix<$type>(" * join(lengths, ", ") * ", $type{})" :
+        "rk_cpp::uninitialized<$type>($(only(lengths)))"
     target = rank == 1 ? findfirst(a -> a isa _CppValue && a.code in writable && a.owned === true &&
                                         a.T === Vector{T}, cells.arrays) : nothing
     if target === nothing

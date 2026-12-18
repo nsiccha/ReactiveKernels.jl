@@ -4383,6 +4383,8 @@ template<class T> std::vector<T> filled(int64_t n, T value) {
   if (n < 0) throw std::length_error("negative RK vector length");
   return std::vector<T>(static_cast<size_t>(n), value);
 }
+// A std::vector constructs each entry, so this runtime fills it as `filled`.
+template<class T> std::vector<T> uninitialized(int64_t n) { return filled<T>(n, T{}); }
 template<class T> std::vector<T> copy(const view<T>& a) {
   return a.n == 0 ? std::vector<T>() : std::vector<T>(a.begin(), a.end());
 }
