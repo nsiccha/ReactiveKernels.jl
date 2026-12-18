@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.135
+
+- `cpp_source` and `cpp_entry` translate `findfirst(f, v)` of a vector of
+  text and of a categorical column too, in both runtimes, as 0.2.127 does of a
+  numerical vector: `f` of each entry in order until it is `true`, giving that
+  position or `nothing`. A categorical column's entries are its labels, so
+  `findfirst(isequal(x), labels)` is the first position of `x` among them, and
+  `findfirst(isequal(label), levels)` a label's position among given levels.
+  An order passed as `f`, as in `findfirst(<(x), labels)`, is still refused.
+
 ## 0.2.134
 
 - Generated portable C++ computes a dotted vector that only the next recipe

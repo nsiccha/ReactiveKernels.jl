@@ -795,11 +795,15 @@ function _cpp_reduced_collection(ctx, f, x; text = false)
     _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
                "matrix or unit range it is", text ? ", and over a vector of text" : "")
 end
-# Whether `x in v` searches `v` entry by entry (`_cpp_in_vector`): a vector of
-# numbers or text, or a categorical column, whose labels it compares. A range,
-# a tuple and a set keep their own translations.
-_cpp_searched_vector(T) = T <: AbstractVector && !(T <: AbstractRange) &&
+# A vector whose entries a loop reads one by one, as `findfirst(f, v)`
+# (`_cpp_find_first`) does: a vector or range of numbers, a vector of text, or
+# a categorical column, whose entries are its labels.
+_cpp_entry_vector(T) = T <: AbstractVector &&
     (eltype(T) in _CPP_SCALAR_TYPES || eltype(T) === String || _cpp_label_column(T))
+# Whether `x in v` searches `v` entry by entry (`_cpp_in_vector`): such a
+# vector, whose labels it compares. A range, a tuple and a set keep their own
+# translations.
+_cpp_searched_vector(T) = _cpp_entry_vector(T) && !(T <: AbstractRange)
 
 function _cpp_in_char_tuple(ctx, needle, collection)
     item = _cpp_argument!(ctx, needle, false)
