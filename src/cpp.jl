@@ -90,6 +90,11 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel", Dict{Int,String
 # every remaining read lies in one dotted expression (`_CppLastReads`): that
 # expression's loop may write its result there (`_cpp_dotted_writable`). No
 # other read takes this storage, as it would an expiring local's.
+# `deferrable` holds, by expression, the one-argument calls a lazy `vcat`
+# operand's broadcast reads directly (`_cpp_deferrable!`): a `cumsum` among
+# them becomes a name that `_cpp_cat` gives storage, part of its block
+# (`_cpp_cumsum_deferred`). `deferred` maps each name that holds such a result
+# to its record until that storage is given.
 struct _CppOwnership
     storage::Dict{String,Any}
     changes::Vector{String}
@@ -109,9 +114,12 @@ struct _CppOwnership
     fresh_elements::Set{String}
     sole_elements::Set{String}
     dotted::Set{String}
+    deferrable::Base.IdSet{Any}
+    deferred::Dict{String,Any}
 end
 _CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}(),
-                                  Set{String}(), Set{String}(), Set{String}(), Set{String}())
+                                  Set{String}(), Set{String}(), Set{String}(), Set{String}(), Base.IdSet{Any}(),
+                                  Dict{String,Any}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -2189,9 +2197,17 @@ function _cpp_expr(ctx, ex)
         keyed = _cpp_is_portable(ctx) &&
             !any(x -> x isa Expr && x.head in (:parameters, :kw, :...), ex.args[2:end])
         lazy = _cpp_lazy_operand(f, @view ex.args[2:end])
+        # The deferred `cumsum` results of an enclosing operand, which this
+        # call leaves to its own `vcat`.
+        enclosing = lazy == 0 ? nothing : Set(keys(ctx.ownership.deferred))
         for (j, x) in enumerate(ex.args[2:end])
             if j == lazy
-                value = _cpp_expr(ctx, x.args[2])
+                marked = _cpp_deferrable!(ctx, x)
+                value = try
+                    _cpp_expr(ctx, x.args[2])
+                finally
+                    foreach(e -> delete!(ctx.ownership.deferrable, e), marked)
+                end
                 _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
                 push!(args, value)
                 continue
@@ -2211,11 +2227,18 @@ function _cpp_expr(ctx, ex)
         pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
         if isempty(keywords)
             writable = _cpp_dotted_writable(ctx, ex, f, args)
-            return try
-                isempty(writable) ? _cpp_call(ctx, f, args) : _cpp_materialize(ctx, only(args); writable)
+            result = try
+                deferred = f === cumsum && ex in ctx.ownership.deferrable ? _cpp_cumsum_deferred(ctx, args) : nothing
+                deferred !== nothing ? deferred :
+                    isempty(writable) ? _cpp_call(ctx, f, args) : _cpp_materialize(ctx, only(args); writable)
             finally
                 _cpp_end_pending!(ctx, pending)
             end
+            # The `cumsum` results of a lazy operand have their storage once
+            # `vcat` has its block (`_cpp_give_deferred!`).
+            lazy == 0 || keys(ctx.ownership.deferred) ⊆ enclosing || _cpp_error(ctx,
+                "internal: a deferred cumsum result of `", f, "` was given no storage")
+            return result
         end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
@@ -3333,6 +3356,10 @@ function _cpp_argument!(ctx, value, takes, fields = nothing)
     # A table is filled through the name that holds it (`cpp_tables.jl`).
     kind = _stored_array(value.T) || _cpp_is_table(value.T) ? "auto&& " : "auto "
     _cpp_line!(ctx, kind * name * " = " * value.code * ";")
+    # A deferred `cumsum` result (`_cpp_cumsum_deferred`) binds by reference,
+    # so the storage given to its name later is this argument's too.
+    record = get(ctx.ownership.deferred, value.code, nothing)
+    record === nothing || (ctx.ownership.deferred[name] = record)
     !_cpp_is_portable(ctx) && _stored_array(value.T) && value.owned === true &&
         _cpp_computes_array(value.code) && push!(ctx.ownership.temporaries, name)
     _cpp_pass_storage!(ctx, value.code, name, takes, takes ? _cpp_field_indices(value.T, fields) : ())

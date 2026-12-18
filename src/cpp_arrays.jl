@@ -611,6 +611,7 @@ function _cpp_cat(ctx, op, args)
     if cells !== nothing
         before = _cpp_name!(ctx, :vcat_before)
         _cpp_line!(child, "const int64_t $before = $(lazy == 1 ? "0" : sizes(1:lazy-1));")
+        _cpp_give_deferred!(child, cells.arrays, only(cells.lengths), out, before, type)
         _cpp_broadcast_fill!(child, cells, out, "$before + $(only(cells.indices))"; in_range)
     end
     _cpp_line!(child, "int64_t $position = 0;")
@@ -653,6 +654,27 @@ _cpp_is_materialized(x) = Meta.isexpr(x, :call, 2) &&
     x.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
 _cpp_is_broadcasted(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
     x.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+# Marks the one-argument calls of a name that the broadcast tree of `ex`, a
+# lazy `vcat` operand's materialization, reads directly: a `cumsum` among them
+# computes into `vcat`'s block (`_cpp_cumsum_deferred`). Portable only; the
+# exception runtime's vectors own their storage. Returns the marks.
+function _cpp_deferrable!(ctx, ex)
+    marked = Any[]
+    _cpp_is_portable(ctx) && _cpp_is_materialized(ex) || return marked
+    function walk(x)
+        _cpp_is_broadcasted(x) || return
+        for a in @view x.args[3:end]
+            if _cpp_is_broadcasted(a)
+                walk(a)
+            elseif Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol
+                push!(ctx.ownership.deferrable, a)
+                push!(marked, a)
+            end
+        end
+    end
+    walk(ex.args[2])
+    marked
+end
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The
 # record ABI publishes a vector from its storage, and a range has none: a

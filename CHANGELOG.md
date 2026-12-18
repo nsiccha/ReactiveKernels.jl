@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.125
+
+- Generated portable C++ computes a `cumsum` that a dotted `vcat` operand
+  reads directly into that operand's part of the `vcat` result, instead of
+  an array of its own (snag `cpp-1d-vector-op-1c364436`): in the simplex
+  transform's `vcat(0.0, .-(cumsum(w) .+ j .* w))` the loop reads each sum
+  where it then stores the entry. A sum of another element type than the
+  result's keeps an array of its own. Values and errors stay Julia's. For the
+  snag's simplex transform at K = 5 this removes 2 % of the density's
+  instructions and 2 % of the gradient's with a workspace, and 4 % and 3 %
+  without one. See [C++ vector chains](docs/src/cpp-vector-chains.md).
+
 ## 0.2.124
 
 - Generated portable C++ allocates an array that a loop then writes entry by

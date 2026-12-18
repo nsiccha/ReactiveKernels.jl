@@ -42,6 +42,57 @@ function _cpp_cumsum(ctx, args, kw)
     _CppValue(code, Vector{T}, true)
 end
 
+# A portable `cumsum` of a numerical vector that a lazy `vcat` operand's
+# broadcast reads directly (`_cpp_deferrable!`), or `nothing`. Its result is
+# a name of the input's length with no storage yet: `_cpp_give_deferred!`
+# gives it storage once the broadcast's destination exists, in the operand's
+# part of `vcat`'s block, and `cumsum_into` writes its entries there before
+# the loop reads each one where it later stores. Nothing
+# observable runs in between: Julia's sums run first, then the operands'
+# reads. An input that only its name holds is written over (`_cpp_cumsum`).
+function _cpp_cumsum_deferred(ctx, args)
+    length(args) == 1 || return nothing
+    a = _cpp_value(ctx, only(args))
+    a.T <: AbstractVector && eltype(a.T) in _CPP_SCALAR_TYPES || return nothing
+    T = Base.promote_op(Base.add_sum, eltype(a.T), eltype(a.T))
+    a.T === Vector{T} && a.owned === true &&
+        (a.code in ctx.ownership.temporaries || _cpp_holds_alone(ctx, a)) && return nothing
+    type = _cpp_array_element(ctx, T)
+    push!(ctx.features, :cumulative)
+    name = _cpp_name!(ctx, :cumsum_output)
+    _cpp_line!(ctx, "rk_cpp::array<$type> $name{nullptr, rk_cpp::length($(a.code))};")
+    ctx.ownership.deferred[name] = (; name, input = a.code, type)
+    _CppValue(name, Vector{T}, false)
+end
+# Storage for each deferred `cumsum` result among a broadcast's `arrays`, and
+# its sums. The first takes the end of the loop's part of `block`, the
+# `extent` entries after `before`: the axis check leaves the sum the loop's
+# length or 1 wherever the loop runs, and a sum of 1 entry, which the loop
+# reads at every index, is then the last, which the loop stores only after
+# that read. Where the loop does not run, nothing reads the sum. A sum of
+# another element type than the block's `element` (`cumsum` of `Float32` or
+# integer entries under a `Float64` `vcat`), and any other deferred sum, has an
+# array of its own. Their records end here.
+function _cpp_give_deferred!(ctx, arrays, extent, block = nothing, before = nothing,
+                             element = nothing)
+    records = unique([ctx.ownership.deferred[a.code] for a in arrays
+                      if a isa _CppValue && haskey(ctx.ownership.deferred, a.code)])
+    for record in records
+        name, type = record.name, record.type
+        if block !== nothing && type == element
+            _cpp_line!(ctx, "if ($extent > 0) {")
+            _cpp_line!(ctx, "$name = rk_cpp::array<$type>{$block.data + $before + ($extent - $name.n), $name.n};")
+            _cpp_line!(ctx, "rk_cpp::cumsum_into(rk_context, $name, $(record.input), true);")
+            _cpp_line!(ctx, "}")
+            block = nothing
+        else
+            _cpp_line!(ctx, "$name = rk_cpp::uninitialized<$type>($name.n);")
+            _cpp_line!(ctx, "rk_cpp::cumsum_into(rk_context, $name, $(record.input), true);")
+        end
+        filter!(kv -> kv.second !== record, ctx.ownership.deferred)
+    end
+end
+
 # `cumsum(A; dims = d)` of a numerical matrix. Julia's `_accumulate!` adds the
 # entries of each column (`d = 1`) or row (`d = 2`) one after another, not
 # pairwise as for a vector, and copies `A` for a larger `d`. Its first entry is

@@ -18,3 +18,14 @@ element type and length; an operand of extent 1 under a longer result keeps
 its array, and so does a name read again, in a loop, or whole by each entry,
 as `Ref(z)` is. A plan recipe that calls a function hands such storage to the
 function's recorded source, as a call in a source body does.
+
+A vertical `vcat` computes its last dotted operand, when only names and
+literals follow it, straight into its result, with no array of its own. From
+0.2.125 the portable runtime also sums a `cumsum` of a name that such an
+operand reads directly into that operand's part of the result: in
+`vcat(0.0, .-(cumsum(w) .+ j .* w))` the loop reads each sum before it
+stores the entry there. A sum of one entry under a longer operand takes the
+last entry of that part. A sum of another element type than the result's,
+such as a `Float32` sum under a `Float64` `vcat`, keeps an array of its own,
+and a `cumsum` over storage that only its input holds still writes over that
+storage instead.
