@@ -22,6 +22,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.96
+
+- Under `prepare_nonallocating`, a `@traceable` helper that fills a fresh
+  `zeros`/`ones` array keeps its reused buffer, for the value and for its
+  reverse-mode shadow, in two more cases. In the first, it returns the array
+  from inside a branch (`if D.mode === Val(:a) … return out end`), or from each
+  arm of an `if`/`elseif`/`else`. In the second, it makes the array under a
+  static branch, here `if D.factor === Val(:fused)`, and fills it by calls
+  that are not `@traceable`, such as a `fill!`-style helper and LAPACK's
+  `potrf!` on views of it. Only the arm that the bundle's type selects is
+  traced and run; the other arm never runs. A bundle's field is now read
+  without a call when the bundle is a concrete immutable struct or
+  `NamedTuple`, so `zeros(D.n)` of a field is buffered like `zeros(n)`. On the
+  reporter's workload the warm gradient fell from 1,660,880 B to 87,824 B per
+  call. What remains is allocated by the two callees that are not
+  `@traceable`. Values and gradients are unchanged (todo `0vgqgxf`).
+- Fixed: `prepare_ad` of a `prepare_nonallocating` kernel gave a zero gradient
+  for an array of literal size, such as `zeros(40)`, that a call whose name
+  ends in `!` then fills from the active input. The value was right. The
+  reverse pass had taken the array for a constant. Such an array now carries
+  its derivative.
+
 ## 0.2.93
 
 - Under `prepare_nonallocating`, a `@traceable` helper that fills a fresh

@@ -764,6 +764,225 @@ end
     end
 end
 
+# A helper that returns its array from inside a branch, before the stores the
+# other paths run, writes it in place too (todo 0vgqgxf). `@traceable` moves
+# the statements after the `if` into each arm that does not return, so the
+# body ends in an `if` whose every path ends with the array. An `@inbounds`
+# loop inside the returning arm stays whole.
+@traceable function naad_update_early_return(D, x)
+    out = zeros(length(x))
+    if D.mode === Val(:square)
+        @inbounds for i in eachindex(x)
+            out[i] = x[i]^2 + D.w[i]
+        end
+        return out
+    end
+    for i in eachindex(x)
+        out[i] = 2 * x[i] + D.w[i]
+    end
+    out
+end
+# Returns from an `elseif` chain: the first arm returns, the second goes on,
+# and the last returns the zeros as made.
+@traceable function naad_update_early_return_chain(D, x)
+    out = zeros(length(x))
+    if D.mode === Val(:square)
+        for i in eachindex(x)
+            out[i] = x[i]^2
+        end
+        return out
+    elseif D.mode === Val(:double)
+        for i in eachindex(x)
+            out[i] = 2 * x[i]
+        end
+    else
+        return out
+    end
+    for i in eachindex(x)
+        out[i] += D.w[i]
+    end
+    return out
+end
+
+@testset "reverse through fill-and-store helpers that return from a branch" begin
+    early = @kernel naad_update_early_return_kernel(x::Vector{Float64}, D) = begin
+        y = naad_update_early_return(D, x)
+        score = sum(abs2, y)
+    end
+    chain = @kernel naad_update_early_return_chain_kernel(x::Vector{Float64}, D) = begin
+        y = naad_update_early_return_chain(D, x)
+        score = sum(abs2, y)
+    end
+    weights(n) = [0.5 + i / n for i in 1:n]
+    warm_value(k, x, D) = (k(x, D); @allocated k(x, D))
+    warm_bytes(prep, g, x, D) = (ad_value_and_gradient!(prep, g, x, D);
+                                 @allocated ad_value_and_gradient!(prep, g, x, D))
+    x = 0.9 .* sin.(1:12)
+    for (spec, modes) in ((early, (Val(:square), Val(:double))),
+                          (chain, (Val(:square), Val(:double), Val(:none))))
+        for mode in modes
+            D = (; w = weights(12), mode)
+            plain = prepare(spec; have = (:x, :D), want = :score)
+            buffered = prepare_nonallocating(plain, x, D)
+            @test count(op -> op isa ReactiveKernels._FillForUpdate, buffered.callables) == 1
+            expected = prepare_ad(plain, NA_AD_BACKEND, x, D; active = :x)
+            actual = prepare_ad(buffered, NA_AD_BACKEND, x, D; active = :x)
+            grad, reference = similar(x), similar(x)
+            for point in (x, 1.0 .- cos.(1:12), x)
+                @test buffered(point, D) == plain(point, D)
+                value, _ = ad_value_and_gradient!(actual, grad, point, D)
+                oracle, _ = ad_value_and_gradient!(expected, reference, point, D)
+                @test value == oracle
+                @test grad ≈ reference
+            end
+            @test warm_value(buffered, x, D) == 0
+            @test warm_bytes(actual, grad, x, D) == 0
+        end
+    end
+    # Each path stores what the helper's own path stores; the path that
+    # returns first runs none of the stores after its `if`.
+    let plain = prepare(chain; have = (:x, :D), want = :y)
+        for mode in (Val(:square), Val(:double), Val(:none))
+            D = (; w = weights(12), mode)
+            k = prepare_nonallocating(plain, x, D)
+            @test k(x, D) == plain(x, D) ==
+                (mode === Val(:square) ? x .^ 2 :
+                 mode === Val(:double) ? 2 .* x .+ D.w : zeros(12))
+        end
+    end
+end
+
+# Callees that are not `@traceable`, so the program calls them as they are:
+# one fills blocks of a fresh array, another factors each block in place on a
+# view of it, by hand or with LAPACK (todo 0vgqgxf).
+function naad_fill_blocks!(L, D, R, s)
+    m = D.m
+    for b in 1:D.nb, j in 1:m, i in 1:m
+        L[(b - 1) * m * m + (j - 1) * m + i] = i == j ? s + R[b] + i : 0.1 * R[b] / (i + j)
+    end
+    L
+end
+function naad_cholesky_blocks!(L, D)
+    m = D.m
+    for b in 1:D.nb
+        A = reshape(view(L, (b - 1) * m * m + 1 : b * m * m), m, m)
+        for j in 1:m
+            for k in 1:j-1
+                A[j, j] -= A[j, k]^2
+            end
+            A[j, j] = sqrt(A[j, j])
+            for i in j+1:m
+                for k in 1:j-1
+                    A[i, j] -= A[i, k] * A[j, k]
+                end
+                A[i, j] /= A[j, j]
+            end
+        end
+    end
+    L
+end
+function naad_potrf_blocks!(L, D)
+    m = D.m
+    for b in 1:D.nb
+        LinearAlgebra.LAPACK.potrf!('L', reshape(view(L, (b - 1) * m * m + 1 : b * m * m), m, m))
+    end
+    L
+end
+const NAAD_OTHER_ARM = Ref(0)
+naad_other_factor(D, R, s) = (NAAD_OTHER_ARM[] += 1; [s * R[b] for b in 1:D.nb for _ in 1:D.m * D.m])
+# The array is made under a branch the bundle's type decides, sized by its
+# fields, and filled and factored by the callees above.
+@traceable function naad_static_factor(D, R, s)
+    if D.factor === Val(:fused)
+        L = zeros(D.nb * D.m * D.m)
+        naad_fill_blocks!(L, D, R, s)
+        naad_cholesky_blocks!(L, D)
+    else
+        L = naad_other_factor(D, R, s)
+    end
+    L
+end
+@traceable function naad_static_potrf(D, R, s)
+    if D.factor === Val(:fused)
+        L = zeros(D.nb * D.m * D.m)
+        naad_fill_blocks!(L, D, R, s)
+        naad_potrf_blocks!(L, D)
+    else
+        L = naad_other_factor(D, R, s)
+    end
+    L
+end
+naad_fill_all!(L, R) = (for i in eachindex(L); L[i] = 2 * R[mod1(i, length(R))]; end; L)
+
+@testset "reverse through a fresh array that opaque calls fill, made under a static branch" begin
+    by_hand = @kernel naad_static_factor_kernel(R::Vector{Float64}, s::Float64, D) = begin
+        L = naad_static_factor(D, R, s)
+        score = sum(abs2, L)
+    end
+    lapack = @kernel naad_static_potrf_kernel(R::Vector{Float64}, s::Float64, D) = begin
+        L = naad_static_potrf(D, R, s)
+        score = sum(abs2, L)
+    end
+    warm_value(k, R, s, D) = (k(R, s, D); @allocated k(R, s, D))
+    warm_bytes(prep, g, R, s, D) = (ad_value_and_gradient!(prep, g, R, s, D);
+                                    @allocated ad_value_and_gradient!(prep, g, R, s, D))
+    R, s = 0.5 .+ 0.25 .* sin.(1:40), 2.0
+    fused = (; nb = 40, m = 4, factor = Val(:fused))
+    for spec in (by_hand, lapack)
+        plain = prepare(spec; have = (:R, :s, :D), want = :score)
+        NAAD_OTHER_ARM[] = 0
+        buffered = prepare_nonallocating(plain, R, s, fused)
+        # The array is a buffer of the program, and only the arm the bundle's
+        # type takes runs, when preparing too.
+        @test count(op -> op isa ReactiveKernels._FillConstructorStep, called_ops(buffered)) == 1
+        expected = prepare_ad(plain, NA_AD_BACKEND, R, s, fused; active = :R)
+        actual = prepare_ad(buffered, NA_AD_BACKEND, R, s, fused; active = :R)
+        grad, reference = similar(R), similar(R)
+        for point in (R, 1.0 .- 0.2 .* cos.(1:40), R)
+            @test buffered(point, s, fused) == plain(point, s, fused)
+            value, _ = ad_value_and_gradient!(actual, grad, point, s, fused)
+            oracle, _ = ad_value_and_gradient!(expected, reference, point, s, fused)
+            @test value == oracle
+            @test grad ≈ reference rtol = 1e-12
+        end
+        @test warm_value(buffered, R, s, fused) == 0
+        spec === by_hand && @test warm_bytes(actual, grad, R, s, fused) == 0
+        @test NAAD_OTHER_ARM[] == 0
+        # The other arm, for a bundle that takes it, as the helper runs it.
+        other = (; nb = 40, m = 4, factor = Val(:other))
+        k = prepare_nonallocating(plain, R, s, other)
+        @test count(op -> op isa ReactiveKernels._FillConstructorStep, called_ops(k)) == 0
+        @test k(R, s, other) == plain(R, s, other)
+        g = similar(R)
+        ad_value_and_gradient!(prepare_ad(k, NA_AD_BACKEND, R, s, other; active = :R), g, R, s, other)
+        ad_value_and_gradient!(prepare_ad(plain, NA_AD_BACKEND, R, s, other; active = :R),
+                               reference, R, s, other)
+        @test g ≈ reference rtol = 1e-12
+        @test NAAD_OTHER_ARM[] > 0
+    end
+    # A fresh array of a literal size depends on no input. The reverse pass
+    # keeps it a buffer of its own when a call writes the active input into
+    # it, rather than a constant, through which the gradient was lost.
+    literal = @kernel naad_literal_fill_kernel(R::Vector{Float64}) = begin
+        L = naad_fill_all!(zeros(40), R)
+        score = sum(abs2, L)
+    end
+    plain = prepare(literal; have = (:R,), want = :score)
+    buffered = prepare_nonallocating(plain, R)
+    expected = prepare_ad(plain, NA_AD_BACKEND, R; active = :R)
+    actual = prepare_ad(buffered, NA_AD_BACKEND, R; active = :R)
+    grad, reference = similar(R), similar(R)
+    for point in (R, 2 .* R)
+        ad_value_and_gradient!(actual, grad, point)
+        ad_value_and_gradient!(expected, reference, point)
+        @test grad == reference
+        @test reference == 8 .* point
+    end
+    warm_once(prep, g, R) = (ad_value_and_gradient!(prep, g, R);
+                             @allocated ad_value_and_gradient!(prep, g, R))
+    @test warm_once(actual, grad, R) == 0
+end
+
 # A named tuple of any width is checked for aliases field by field, so a kernel
 # over one is prepared with `type_stability = :error`. Julia builds the `values`
 # of more than 32 fields with a call dispatched at run time (snag
