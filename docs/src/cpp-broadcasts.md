@@ -12,6 +12,15 @@ order. Runtime axes follow Julia's singleton expansion and empty-axis semantics;
 mismatches fail before element evaluation (status 1). Results are fresh;
 `Ref` shares whole arrays.
 
+From 0.2.98 the portable loops of a broadcast compare no bound at each entry:
+operands read at the loop's index, and a vector result's entries, stay in
+range by construction once the axes are checked, as in Julia's own broadcast.
+The same holds for a plate's cells, a vertical `vcat` and `cumsum`, which
+first checks once that its result has an entry for each of its input's. A
+loop then carries no error state, which a static Enzyme derivative would
+otherwise store for each entry. Where one array alone spans an axis, both
+runtimes read it at the index itself, with no test for an extent of 1.
+
 From 0.1.654 an operand may be a transposed vector, `v'` or `transpose(v)`
 (one row of `length(v)` columns), or a transposed matrix, `A'` or
 `transpose(A)` of a real matrix. Each is read in place, without a copy, with

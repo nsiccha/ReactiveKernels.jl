@@ -565,6 +565,9 @@ function _cpp_cat(ctx, op, args)
     axis = horizontal ? 2 : 1
     stacked = !horizontal && any(v -> v.T <: AbstractMatrix, operands)
     column = stacked ? _cpp_name!(ctx, :vcat_column) : ""
+    # A vector result has an entry for each position the operands fill, so
+    # each store stays in it (`_cpp_store!`'s `in_range`).
+    in_range = !horizontal && !stacked
     extent(i) = cells !== nothing && i == lazy ? only(cells.lengths) : _cpp_array_extent(operands[i], axis)
     sizes(range) = reduce((a, b) -> "rk_cpp::checked_size_add($a, $b)", (extent(i) for i in range))
     total = sizes(eachindex(operands))
@@ -593,7 +596,7 @@ function _cpp_cat(ctx, op, args)
     if cells !== nothing
         before = _cpp_name!(ctx, :vcat_before)
         _cpp_line!(child, "const int64_t $before = $(lazy == 1 ? "0" : sizes(1:lazy-1));")
-        _cpp_broadcast_fill!(child, cells, out, "$before + $(only(cells.indices))")
+        _cpp_broadcast_fill!(child, cells, out, "$before + $(only(cells.indices))"; in_range)
     end
     _cpp_line!(child, "int64_t $position = 0;")
     for (i, v) in enumerate(operands)
@@ -606,13 +609,15 @@ function _cpp_cat(ctx, op, args)
             k = _cpp_name!(ctx, Symbol(op, :_index))
             _cpp_line!(child, "for (int64_t $k = 1; $k <= " *
                 (stacked ? _cpp_array_extent(v, 1) : "rk_cpp::length($(v.code))") * "; ++$k) {")
-            _cpp_broadcast_read(v, stacked && v.T <: AbstractMatrix ? (k, column) : (k,))
+            stacked && v.T <: AbstractMatrix ? _cpp_broadcast_read(v, (k, column)) :
+                _cpp_is_portable(child) && _cpp_in_range_vector(v) ? _cpp_in_range_read(v, k) :
+                _cpp_broadcast_read(v, (k,))
         else
             v
         end
         element.T === E || (element = _cpp_value(child, _cpp_call(child, E, Any[element])))
         _cpp_line!(child, "++$position;")
-        _cpp_store!(child, out, stacked ? "$position, $column" : position, element.code)
+        _cpp_store!(child, out, stacked ? "$position, $column" : position, element.code; in_range)
         array && _cpp_line!(child, "}")
     end
     stacked && _cpp_line!(child, "}")

@@ -248,6 +248,124 @@ end
     check_errors(runtime)
 end
 
+# `cumsum` of a concatenation sums over the concatenation's own storage, and
+# the loops RK writes over an array's extent read and write in range
+# (docs/src/cpp-arrays.md). These use only correctly rounded operations, so
+# the sums equal Julia's bit for bit, a zero's sign and integer wraparound
+# included, on both sides of the 128 entries that make one block of Julia's
+# pairwise sum.
+@kernel summed_tail(u::Vector{Float64}) = begin
+    result = cumsum(vcat(u, u ./ 3.0))
+end
+@kernel summed_head(u::Vector{Float64}) = begin
+    result = cumsum(vcat(sqrt.(abs.(u)), u, 0.25))
+end
+@kernel summed_number(u::Vector{Float64}) = begin
+    result = cumsum(vcat(1.5, u))
+end
+@kernel summed_range(u::Vector{Float64}) = begin
+    result = cumsum(vcat(1:length(u), u .* u))
+end
+@kernel summed_names(u::Vector{Float64}) = begin
+    result = cumsum(vcat(u, u, -0.0))
+end
+@kernel summed_integers(u::Vector{Float64}) = begin
+    result = cumsum(vcat(eachindex(u), 3 .* eachindex(u)))
+end
+@kernel summed_wrapped(u::Vector{Float64}) = begin
+    result = cumsum(vcat(9223372036854775000, eachindex(u)))
+end
+const SUMMED = (; summed_tail, summed_head, summed_number, summed_range, summed_names,
+    summed_integers, summed_wrapped)
+@kernel unsummed_head(u::Vector{Float64}) = begin
+    result = vcat(sqrt.(abs.(u)), u, 0.25)
+end
+
+function check_summed(runtime)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(SUMMED)]
+    for (name, source) in zip(keys(SUMMED), sources)
+        @test (name, count("rk_cpp::filled<", source)) == (name, 1)
+        # A dotted operand that reads one array, which spans its axis alone,
+        # selects no repeat of an extent of 1. (`u .* u` reads `u` under two
+        # names, so each of them may repeat.)
+        name in (:summed_tail, :summed_head, :summed_integers) &&
+            @test (name, occursin("== 1 ? 1 :", source)) == (name, false)
+        # In range, the portable stores compare no bound.
+        runtime === :portable &&
+            @test (name, occursin("rk_cpp::store(rk_context", source), occursin("rk_cpp::in_range_store(", source)) ==
+                (name, false, true)
+    end
+    # The dotted operand's body is emitted once, as for the concatenation alone.
+    plain = cpp_source(unsummed_head; want=:result, name=:unsummed_head, runtime)
+    @test count("sqrt(", sources[2]) == count("sqrt(", plain)
+    check_vector_results(SUMMED, sources, runtime, [0:3; 62:66; 125:131; 255:258; 300; 4097])
+end
+
+# Compile `sources`, the kernels of `kernels` with one vector argument and a
+# vector result, and check each against Julia at the lengths `lengths`, bit for
+# bit and with the sign of each zero.
+function check_vector_results(kernels, sources, runtime, lengths)
+    sources = copy(sources)
+    if runtime === :exceptions
+        for (name, spec) in pairs(kernels)
+            type = eltype(prepare(spec; want=:result)([0.5])) === Int64 ? "int64_t" : "double"
+            push!(sources, """
+                extern "C" int checked_$name(const double* p, int64_t n, $type* out, int64_t capacity, int64_t* count) {
+                  try { *count = $name(p, n, out, capacity); return 0; }
+                  catch (...) { return 1; }
+                }
+                """)
+        end
+    end
+    prefix = runtime === :exceptions ? "checked_" : ""
+    with_library(sources, runtime) do handle
+        for (name, spec) in pairs(kernels), n in lengths
+            native, fn = prepare(spec; want=:result), Libdl.dlsym(handle, Symbol(prefix, name))
+            for u in (point(n) .* 3, [isodd(i) ? -0.0 : 0.0 for i in 1:n],
+                      [i == 2 ? NaN : (-1.0)^i * 1e10 / i for i in 1:n])
+                expected = native(u)
+                out, written = similar(expected), Ref(Int64(-1))
+                @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
+                    u, n, out, length(out), written) == 0
+                @test written[] == length(expected)
+                @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
+                    (name, n, true, true)
+            end
+        end
+    end
+end
+
+@testset "C++ cumsum of a concatenation sums as Julia does: $runtime" for runtime in RUNTIMES
+    check_summed(runtime)
+end
+
+# A plate's cells read their operands as a broadcast does: in range at the
+# loop's index where one array spans the axis alone, and repeating an extent of
+# 1 where several do.
+@kernel plated_sole(u::Vector{Float64}) = begin
+    result = plate(u) do ui
+        ui * ui + 1.0
+    end
+end
+@kernel plated_pair(u::Vector{Float64}) = begin
+    w = u[1:min(1, length(u))]
+    result = plate(u, w) do ui, wi
+        ui - 2.0 * wi
+    end
+end
+const PLATED = (; plated_sole, plated_pair)
+
+@testset "C++ plate cells read their operands in range: $runtime" for runtime in RUNTIMES
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(PLATED)]
+    @test !any(s -> occursin("== 1 ? 1 :", s), sources[1:1])
+    if runtime === :portable
+        @test occursin("rk_cpp::in_range_get(rk_u, rk_plate_index)", sources[1])
+        @test occursin("rk_cpp::broadcast_get(", sources[2])
+        @test all(s -> occursin("rk_cpp::in_range_store(rk_plate_output", s), sources)
+    end
+    check_vector_results(PLATED, sources, runtime, [0:3; 64])
+end
+
 # Static Enzyme through the reused storage, against native Enzyme.
 @kernel chained_ordered_loss(u::Vector{Float64}) = begin
     result = begin

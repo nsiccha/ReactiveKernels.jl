@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.98
+
+- Generated portable C++ reads and writes the entries of the loops it writes
+  over an array's own axis without checking each index (snag
+  `cpp-1d-vector-op-1c364436`): broadcast and plate operands at the loop's
+  index, vector broadcast, plate and `vcat` results, and `cumsum`, which checks
+  once that its result is long enough. The axes are still checked first, and
+  values and errors stay Julia's. A static Enzyme gradient of such a loop no
+  longer stores error state for each entry: for the snag's ordered transform
+  that removes 14 % to 27 % of the gradient's instructions (K = 5 to 50).
+  Where one array alone spans a broadcast axis, both runtimes drop its test for
+  an extent of 1. See [C++ broadcasts](docs/src/cpp-broadcasts.md).
+
 ## 0.2.97
 
 - Generated C++ allocates fewer arrays for a chain of vector operations, in

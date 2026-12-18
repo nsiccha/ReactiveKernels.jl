@@ -344,6 +344,18 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx,
   if (!proved) { store(ctx, a, i, value); return; }
   if (!ctx.error) a.data[i-1] = value;
 }
+// Accesses at a position their caller keeps within `1:length(a)`, as the loops
+// RK writes over an array's own extent do. They compare no bound and record no
+// error, so a loop of them carries no error state, which a derivative would
+// otherwise store for each entry. `broadcast_get` repeats the first entry of
+// an operand of extent 1, as a broadcast does.
+template<class T> RK_CPP_ALWAYS_INLINE T in_range_get(const view<T>& a, int64_t i) { return a.data[i-1]; }
+template<class T> RK_CPP_ALWAYS_INLINE T in_range_get(const array<T>& a, int64_t i) { return a.data[i-1]; }
+RK_CPP_ALWAYS_INLINE int64_t in_range_get(const range& a, int64_t i) { return a.first + (i - 1); }
+template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const view<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
+template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const array<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
+RK_CPP_ALWAYS_INLINE int64_t broadcast_get(const range& a, int64_t i) { return a.first == a.last ? a.first : a.first + (i - 1); }
+template<class T, class U> RK_CPP_ALWAYS_INLINE void in_range_store(const array<T>& a, int64_t i, U value) { a.data[i-1] = value; }
 template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   static_assert(std::is_trivially_destructible<T>::value, "call storage requires trivial destruction");
   static_assert(alignof(T) <= alignof(std::max_align_t), "call storage element alignment");
@@ -593,9 +605,12 @@ _cpp_assigns(ex, name) = ex isa Expr &&
      _cpp_is_push(ex, name) ||
      any(x -> _cpp_assigns(x, name), ex.args))
 
-function _cpp_store!(ctx, array, index, value; proof = nothing)
+# `in_range`: `index` stays within `array`, a vector the emitter's own loop
+# fills over its extent, so the portable store compares no bound.
+function _cpp_store!(ctx, array, index, value; proof = nothing, in_range = false)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
-        (proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
+        (in_range ? "rk_cpp::in_range_store($array, $index, $value);" :
+         proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
          "rk_cpp::bounded_store(rk_context, $array, $index, $value, $proof);") :
         "rk_cpp::at($array, $index) = $value;")
 end

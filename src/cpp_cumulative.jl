@@ -108,15 +108,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 */
 """
 
-# One accumulation serves both runtimes. They differ in how an access reports a
-# failure: the portable accessors record it in the call's context, and the
-# exception runtime's throw.
+# One accumulation serves both runtimes. The exception runtime's accessors throw
+# at a position out of range. The portable runtime checks once that `out` has
+# an entry for each of `x`'s; its loops then read and write in range
+# (`in_range_get`), so they carry no error state, which a derivative would
+# otherwise store for each entry.
 function _cpp_cumulative_runtime(portable::Bool)
     context = portable ? "ctx, " : ""
     output = portable ? "context& ctx, const array<T>& out" : "std::vector<T>& out"
     failed = portable ? "  if (ctx.error) return;\n" : ""
-    read(i) = portable ? "get(ctx, x, $i)" : "at(x, $i)"
-    write(i, value) = portable ? "store(ctx, out, $i, $value);" : "at(out, $i) = $value;"
+    sized = portable ? "  if (out.n < n) { ctx.error = 3; return; }\n" : ""
+    read(i) = portable ? "in_range_get(x, $i)" : "at(x, $i)"
+    write(i, value) = portable ? "in_range_store(out, $i, $value);" : "at(out, $i) = $value;"
     _cpp_cumulative_notice() * """
 #ifndef REACTIVEKERNELS_CPP_CUMULATIVE_HPP
 #define REACTIVEKERNELS_CPP_CUMULATIVE_HPP
@@ -144,7 +147,7 @@ T cumsum_pairwise($output, const X& x,
 template<class T, class X>
 RK_CPP_ALWAYS_INLINE void cumsum_into($output, const X& x, bool accumulate) {
 $failed  const int64_t n = length($(context)x);
-  if (!accumulate) {
+$sized  if (!accumulate) {
     for (int64_t i = 1; i <= n; ++i) $(write("i", "static_cast<T>($(read("i")))"))
     return;
   }
