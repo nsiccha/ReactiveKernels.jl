@@ -12,6 +12,8 @@ end
 function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
     _cpp_textual(T) && return "std::string_view"
+    _cpp_is_table(T) && return "rk_cpp::dict<" * _cpp_portable_type(_cpp_table_key(T), false) * ", " *
+        _cpp_portable_type(_cpp_table_value(T), false) * ">"
     _cpp_is_record(T) && return "std::tuple<" * join(
         (_cpp_record_type(T, i) === Nothing ? "std::nullptr_t" :
          _cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"

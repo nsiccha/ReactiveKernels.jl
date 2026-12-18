@@ -5,8 +5,9 @@ module CppTablesTests
 # vectors of tuples and their order (`sort`, `sort!`, `sortperm`, `by`,
 # `searchsortedlast`), `Dict` and `Set`, a local function that lengthens the
 # caller's vectors, `(; a, b) = x`, a module's `const` integer code, `iszero` and
-# `>(c)`. Each emitted kernel is compiled and compared with the native `prepare`
-# of the same kernel, its errors with Julia's.
+# `>(c)`; from 0.2.97 string keys and values, `ismissing` and a portable message
+# interpolating a vector. Each emitted kernel is compiled and compared with the
+# native `prepare` of the same kernel, its errors with Julia's.
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
@@ -144,6 +145,40 @@ end
     end
     1.0 .* sort!(collect(s))
 end
+# `ismissing` of a value whose type excludes `Missing` is `false`, decided
+# while translating, as `isnothing` is: a cell-label check of a row partition
+# (snag `cpp-source-ismis-3a1d029b`).
+@form BOTH never_missing begin
+    seen = Dict{eltype(k),Int64}()
+    repeated = false
+    for i in eachindex(k)
+        if ismissing(k[i]) || haskey(seen, k[i])
+            repeated = true
+        end
+        seen[k[i]] = i
+    end
+    [1.0 * repeated, 1.0 * ismissing(n), 1.0 * !ismissing(x), 1.0 * length(seen)]
+end
+# String keys and values compare by their bytes; sorted, they are in Julia's
+# `isless` order, field by field in a tuple.
+@form BOTH string_keys begin
+    d = Dict{String,Int64}()
+    named = Dict{Int64,String}()
+    tagged = Dict{Tuple{String,Int64},Int64}()
+    for (i, j) in enumerate(k)
+        key = j == 1 ? "a" : j == 2 ? "a\0" : j == 3 ? "é" : isodd(j) ? "" : "b"
+        d[key] = get(d, key, 0) + i
+        named[j] = isodd(j) ? "odd" : "even"
+        tagged[(key, j % 2)] = i
+    end
+    ks = sort!(collect(keys(d)))
+    vs = sort(collect(values(named)))
+    vcat([1.0 * d[q] for q in ks], 1.0 * searchsortedfirst(ks, ""), 1.0 * searchsortedfirst(ks, "a\0"),
+         1.0 * searchsortedfirst(ks, "é"), 1.0 * searchsortedfirst(ks, "z"), 1.0 * length(d),
+         1.0 * haskey(d, "a"), 1.0 * get(d, "zz", -1), 1.0 * searchsortedfirst(vs, "odd"),
+         1.0 * (get(named, 1, "none") == "odd"),
+         [10.0 * searchsortedfirst(ks, s) + j for (s, j) in sort!(collect(keys(tagged)))])
+end
 
 # A local function that lengthens the caller's vectors runs at each call, its
 # arguments evaluated first.
@@ -236,6 +271,13 @@ end
     vcat(positive, negative)
 end
 @form PORTABLE destructured signs_of(x)
+# A portable message keeps its authored text, so it may interpolate a vector,
+# as a label check reports the labels it read; the exception runtime, which
+# prints its message, refuses it.
+@form PORTABLE vector_message begin
+    all(>(0), k) || error("labels must be positive: $(k)")
+    1.0 .* k
+end
 
 const X = [-1.25, 0.25, 0.75, 2.0, 1.0, -0.5]
 const CASES = [(X, 3, [3, 1, 1]), (X, 3, [2, 1]), (X, 3, Int64[]), (X, 3, [4, 7]), (X, 3, [0]),
@@ -286,6 +328,36 @@ function compiled(f, sources; flags = String[])
         end
     end
 end
+
+# A row partition by string labels, as BRM's grouped reads compute it from
+# portable `Vector{String}` inputs: each row's cell position, 0 for a label
+# no cell has, then each label's rank among the sorted cell labels.
+@kernel label_rows(cells::Vector{String}, rows::Vector{String}) = positions = begin
+    seen = Dict{eltype(cells),Int64}()
+    unique_labels = true
+    for c in eachindex(cells)
+        if ismissing(cells[c]) || haskey(seen, cells[c])
+            unique_labels = false
+        end
+        seen[cells[c]] = c
+    end
+    unique_labels || throw(ArgumentError("each cell needs its own label, got $(cells)"))
+    levels = sort!(collect(keys(seen)))
+    out = zeros(Int64, length(rows) + length(cells))
+    for r in eachindex(rows)
+        out[r] = get(seen, rows[r], 0)
+    end
+    for c in eachindex(cells)
+        out[length(rows) + c] = searchsortedfirst(levels, cells[c])
+    end
+    out
+end
+struct VectorRecord{T}
+    data::Ptr{T}
+    length::Int64
+end
+record(a::Vector) = VectorRecord(pointer(a), Int64(length(a)))
+const Labels = VectorRecord{VectorRecord{UInt8}}
 
 function entry(fn, x, n, k)
     out, len = fill(-99.0, 512), Ref(Int64(-1))
@@ -361,6 +433,8 @@ end
             Refused.other_key; want = :result, runtime)
     end
     @test_throws "tuples containing arrays" cpp_source(destructured; want = :result, runtime = :exceptions)
+    @test_throws "is translated by the portable runtime" cpp_source(vector_message; want = :result,
+                                                                   runtime = :exceptions)
 
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for numerical checks"
@@ -380,6 +454,32 @@ end
                     same = expected isa Exception ? status == status_of(expected) : status == 0 && isequal(value, expected)
                     same || @info "C++ and native differ" runtime name x n k expected status value
                     @test same
+                end
+            end
+        end
+    end
+
+    @testset "string-keyed partition (portable inputs)" begin
+        partition = cpp_entry(label_rows; want = :positions, name = :label_rows)
+        native = prepare(label_rows; want = :positions)
+        labels = ["z", "", "a\0b", "é", "a", "e\u0301", "α", "a\0", "😀"]
+        many = ["cell-$j" for j in 41:-1:1]   # grows the table past its first 16 slots
+        cases = [(labels, [labels; "b"; "a"; ""; "a\0b\0"]), (String[], ["a"]), (["a"], String[]),
+                 (many, [many[mod1(7j, 41)] for j in 1:60]), (["a", "b", "a"], ["a"]), (["", ""], [""])]
+        compiled([partition.source]; flags = ["-fno-exceptions", "-Wall", "-Werror"]) do symbol
+            fn = symbol(:label_rows)
+            for (cells, rows) in cases
+                expected = try native(cells, rows) catch err; err end
+                a, b = [collect(codeunits(s)) for s in cells], [collect(codeunits(s)) for s in rows]
+                ra, rb = record.(a), record.(b)
+                out = fill(Int64(-99), length(cells) + length(rows) + 1)
+                result = Ref((pointer(out), Int64(length(out)), Int64(-1)))
+                status = GC.@preserve a b ra rb out ccall(fn, Cint,
+                    (Ref{Tuple{Labels,Labels}}, Ref{Tuple{Ptr{Int64},Int64,Int64}}), (record(ra), record(rb)), result)
+                if expected isa Exception
+                    @test expected isa ArgumentError && status == 1
+                else
+                    @test status == 0 && out[1:result[][3]] == expected
                 end
             end
         end

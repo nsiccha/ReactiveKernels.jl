@@ -44,8 +44,9 @@ vector of the body in place; `sort!(unique(v))` sorts the new vector.
 
 ## Dict and Set
 
-A `Dict` or `Set` whose keys and values are numbers or tuples of numbers is a
-hash table of the call. The translated operations are:
+A `Dict` or `Set` whose keys and values are numbers, strings or tuples of
+them (strings from 0.2.97) is a hash table of the call. The translated
+operations are:
 
 - `Dict{K,V}()`, `Set{T}()`;
 - `Dict(pairs)`, `Set(values)` and their generator forms
@@ -58,8 +59,13 @@ A `Dict{K,Int}` that an `enumerate` loop fills with first positions,
 `get!(d, v, i)`, and that is then only read by `get`, keeps its sorted lookup
 ([C++ translations](cpp-translations.md)).
 
-Keys compare as Julia's `isequal` does: all NaNs are one key, and -0.0 is a
-different key from 0.0. A missing key is Julia's `KeyError`. The portable
+Keys compare as Julia's `isequal` does: all NaNs are one key, -0.0 is a
+different key from 0.0, and two strings are one key when their UTF-8 bytes are
+equal, without normalization. Sorted, strings are in Julia's `isless` order,
+byte by byte. A string key or value is a `std::string` in the exception
+runtime. In the portable runtime it is a view of an input's label
+([`Vector{String}` inputs](cpp-aggregate.md)) or of a literal, both of which
+outlive the call. A missing key is Julia's `KeyError`. The portable
 runtime reports it as status 3; the exception runtime throws
 `std::out_of_range`. A key must already have the table's key type (`d[1]` of a
 `Dict{Float64,…}` is refused): Julia finds a key of another type by `isequal`
@@ -116,6 +122,11 @@ function value, translated as a closure.
   value, since Julia does not let it change. A floating-point constant, and a
   global that is not `const`, stay runtime HAVE inputs.
 - `iszero(x)` and `isone(x)` of a number are `x == 0` and `x == 1`.
+- `ismissing(x)` is decided by `x`'s type, as `isnothing(x)` is
+  ([C++ arrays](cpp-arrays.md)), from 0.2.97: `ismissing(v[k])` of a
+  numerical or string vector is `false`, as in a check that each cell has a
+  non-missing label. A test whose answer depends on the value raises
+  `CppEmissionError`.
 - `>(c)`, `<=(c)` and the other one-operand comparisons are functions of
   their first operand, as in `all(>(0), k)`.
 - A type parameter bound such as `AbstractVector{<:Integer}` in a helper's

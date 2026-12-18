@@ -2444,20 +2444,15 @@ function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
     first(values)
 end
 
-# The call forms of a type test (`isa(x, T)`, `<:(S, T)`) and a comparison of
-# two types (`eltype(x) === Float64`): a constant (`_cpp_static_bool`), or
-# `nothing` for a call that is not one.
+# The call forms of a type test (`isa(x, T)`, `<:(S, T)`, `isnothing(x)`,
+# `ismissing(x)`) and a comparison of two types (`eltype(x) === Float64`): a
+# constant (`_cpp_static_bool`), or `nothing` for a call that is not one.
 function _cpp_type_test(ctx, f, args)
     if f === isa
         length(args) == 2 || return nothing
         value, T = args
         T isa Type || _cpp_error(ctx, "`isa` with a type not known while translating is not translated yet")
-        S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
-            _cpp_julia_type(_cpp_value(ctx, value).T)
-        S <: T && return _cpp_static_bool(true)
-        # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
-        typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
-        _cpp_error(ctx, "`isa` of a ", S, " and ", T, " depends on the runtime value; it is not translated yet")
+        return _cpp_decided_isa(ctx, value, T, isa)
     elseif f === (<:) || f === (>:)
         length(args) == 2 && all(a -> a isa Type, args) || _cpp_error(ctx,
             "`", f, "` of operands that are not types known while translating is not translated yet")
@@ -2475,10 +2470,24 @@ function _cpp_type_test(ctx, f, args)
         same || typeintersect(S, T) === Union{} || _cpp_error(ctx,
             "`", f, "` of a ", S, " and a ", T, " depends on the runtime value; it is not translated yet")
         return _cpp_static_bool(f === (===) || f === (==) ? same : !same)
-    elseif f === isnothing && length(args) == 1
-        return _cpp_type_test(ctx, isa, Any[only(args), Nothing])
+    elseif (f === isnothing || f === ismissing) && length(args) == 1
+        # `nothing` and `missing` are each the one value of their type, so the
+        # operand's type decides the test: a value whose type excludes
+        # `Missing` (a number's, a string's) is never missing.
+        return _cpp_decided_isa(ctx, only(args), f === isnothing ? Nothing : Missing, f)
     end
     nothing
+end
+# `isa(value, T)` decided by the operand's type, or a refusal that names the
+# test `f` as written (`isa`, `isnothing` or `ismissing`).
+function _cpp_decided_isa(ctx, value, T, f)
+    S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
+        _cpp_julia_type(_cpp_value(ctx, value).T)
+    S <: T && return _cpp_static_bool(true)
+    # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
+    typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
+    _cpp_error(ctx, "`", f, "` of a ", S, f === isa ? " and $T" : "",
+               " depends on the runtime value; it is not translated yet")
 end
 
 # Julia's one-operand `*`, `+`, `&`, `|` and `xor` return their operand

@@ -112,6 +112,11 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   runtime reports the exception by its status alone. A helper that returns
   `nothing` after its checks is called as a statement, also where its result
   is bound or in a conditional's arm, and its result is that `nothing`.
+- A portable message may interpolate any value, such as the vector of labels
+  a check read (`"got $(labels)"`, 0.2.97 and later): the message keeps its
+  authored text, and the value is computed in order. The exception runtime,
+  which prints its message, interpolates numbers, Booleans, strings and
+  symbols, and refuses another value.
 
 A global numerical value a helper reads stays a refusal: numerical values
 remain runtime HAVE inputs. The exception, from 0.2.96, is a module's `const`

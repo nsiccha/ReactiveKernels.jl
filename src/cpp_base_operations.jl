@@ -999,13 +999,16 @@ function _cpp_interpolation(ctx, ex)
         end
         value = _cpp_value(ctx, _cpp_expr(ctx, part))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-        _cpp_textual(value.T) || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
-            " into a string is not translated yet; a number, a Boolean, a string or a symbol is")
         print(template, "\$(", part, ")")
         if _cpp_is_portable(ctx)
-            _cpp_line!(ctx, "static_cast<void>($(value.code));")
+            # The template keeps the authored text, so any value may be
+            # interpolated: it is computed, in order, and never printed.
+            isempty(value.code) || _cpp_line!(ctx, "static_cast<void>($(value.code));")
             continue
         end
+        _cpp_textual(value.T) || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
+            " into a string is translated by the portable runtime, whose message keeps the authored text; ",
+            "the exception runtime prints a number, a Boolean, a string or a symbol")
         name = _cpp_name!(ctx, :interpolated)
         _cpp_line!(ctx, "const auto $name = $(value.code);")
         push!(pieces, "rk_cpp::print_string($name)")
