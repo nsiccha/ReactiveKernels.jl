@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.100
+
+- `jax_source` translates `Complex.(x)` of a real vector and `Complex(a, b)`
+  and `Complex(a)` of real numbers, at a kernel's top level and in a plate's
+  cells, as `jax.lax.complex`, which `Complex.(re, im)` and `complex.(x)`
+  already used. `Complex.(x)` raised `no JAX dtype for Complex`, and
+  `Complex(a, b)` `constructing a Complex has no JAX translation`.
+- `jax_source` translates the three-argument `dot(x, A, y)` as
+  `dot(x, A * y)`, the product by the rule of `*` for `A` (a `Diagonal`
+  included). It emitted `jnp.vdot(x, A, y)`, which Python refuses.
+- In `jax_source`, a matrix that a function of each row of a ragged vector of
+  vectors returns with that row's length, such as `Diagonal.(rows)`, keeps
+  that length along both of its axes. A plate's cell then factors it
+  (`rk_cholesky_lower(C)`) and multiplies it (`C * row`) at its row's size.
+  For rows of different lengths both raised an error in Python before.
+
 ## 0.2.99
 
 - A literal prepared kernel (`prepare(spec; simplify = false)`) is entered
