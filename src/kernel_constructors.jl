@@ -462,8 +462,7 @@ end
 
 function _build_callable(mod, form)
     source = Expr(:->, _CONSTRUCTOR_ARGUMENT, form)
-    qualified = macroexpand(mod, Expr(Symbol("hygienic-scope"), source, mod))
-    compile(qualified)
+    compile(_julia_hygiene(mod, source))
 end
 
 # Compile one assembly call at a time. Each instruction reads its locals and
@@ -704,7 +703,7 @@ function _build_program(mod, form)
         source = Expr(:->, Expr(:tuple, _BUILD_FRAME, _CONSTRUCTOR_ARGUMENT,
                                 _BUILD_INDICES, _BUILD_SLOTS), body)
         run = get!(functions, source) do
-            compile(macroexpand(mod, Expr(Symbol("hygienic-scope"), source, mod)))
+            compile(_julia_hygiene(mod, source))
         end
         push!(steps, _BuildStep(run, indices, slots))
     end
