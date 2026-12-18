@@ -4,8 +4,9 @@ module CppBaseOperationsTests
 # cpp-source-jax-s-3b9a0201): `maximum(f, x)`, `all(f, x)`, `repeat`,
 # `collect`, `sum(A; dims)`, `Matrix{T}(undef, ...) .= x`, `for j in a, i in b`,
 # `eps`, `floatmin`, `signbit`, `copysign`, `hypot`, `isequal`, `===`, a type written
-# `T{P...}`, an interpolated exception message and a helper that returns
-# `nothing`. Each compiled entry is compared with the native kernel on the
+# `T{P...}`, an interpolated exception message, a helper that returns
+# `nothing`, `x in v` and `x ∉ v` of a vector, and `any`, `all`, `sum` and
+# `prod` of a function over a vector of text. Each compiled entry is compared with the native kernel on the
 # same inputs, its errors by status (portable) and message (exceptions).
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source
@@ -56,6 +57,21 @@ end
 # In the operands' float type: Float64 for an integer, Float32 beside one.
 @traceable g_hypot(x) = hypot(x, 2.0) + 3 * hypot(4, x) + 5 * hypot(3, 4) + 7 * hypot(Float32(x), 1)
 @traceable g_sumf(v) = sum(abs2, v) + prod(cos, v)
+# `in` compares each entry with `==`, entry first, as Julia's does: a NaN is in
+# no vector, `0.0` is in `[-0.0]`, and an integer is in a vector of floats.
+@traceable g_in(v) = (2.0 in v ? 1.0 : 0.0) + (0.0 in v ? 2.0 : 0.0) + (NaN in v ? 4.0 : 0.0) +
+                     (3 ∉ v ? 8.0 : 0.0) + (Inf in v ? 16.0 : 0.0) + (-0.0 ∈ v ? 32.0 : 0.0)
+# The first `n` of four words, none for `n = 0`: Julia's `sum` and `prod` of a
+# function over no words are the MethodError of an empty reduction.
+@traceable function g_text(n)
+    words = ["a", "bb", "", "ccc"]
+    some = [words[i] for i in 1:min(n, 4)]
+    ("bb" in some ? 1.0 : 0.0) + ("zz" ∉ some ? 2.0 : 0.0) + (any(isequal("ccc"), some) ? 4.0 : 0.0) +
+        (all(!isempty, some) ? 8.0 : 0.0) + 16.0 * sum(isempty, some) +
+        100.0 * prod(w -> w == "bb" ? 3 : 2, some)
+end
+# Julia's `length` of a string counts its characters, which its bytes do not give.
+@traceable g_text_length(n) = sum(length, [["a", "bb"][i] for i in 1:n])
 @traceable function g_checks(v)
     length(v) > 0 || error("empty")
     nothing
@@ -130,6 +146,12 @@ end
 @kernel b_sumf(v::Vector{Float64}) = begin
     y = g_sumf(v)
 end
+@kernel b_in(v::Vector{Float64}) = begin
+    y = g_in(v)
+end
+@kernel b_text(n::Int64) = begin
+    y = g_text(n)
+end
 @kernel b_checks(v::Vector{Float64}) = begin
     y = g_use_checks(v)
 end
@@ -143,9 +165,9 @@ const VECTORS = ([1.0, -2.5, 3.0], [-0.0, 0.0], [0.0, -0.0], [NaN, NaN], [2.0, 2
                  [-3.0], Float64[], [0.1, NaN, -7.0], [150.0, 2.0], [1.0, 200.0], [60.0])
 const CASES = (
     (:b_interp, :x), (:b_eps, :x), (:b_floatmin, :x), (:b_egal, :x), (:b_signbit, :x), (:b_hypot, :x),
-    (:b_repeat, :n), (:b_sumdims, :n), (:b_undef, :n), (:b_multiloop, :n),
+    (:b_repeat, :n), (:b_sumdims, :n), (:b_undef, :n), (:b_multiloop, :n), (:b_text, :n),
     (:b_maximum, :v), (:b_maxabs, :v), (:b_allf, :v), (:b_isequal, :v), (:b_sumf, :v), (:b_checks, :v),
-    (:b_broadcast_into, :v),
+    (:b_broadcast_into, :v), (:b_in, :v),
 )
 inputs(kind) = kind === :x ? SCALARS : kind === :n ? COUNTS : VECTORS
 argtypes(kind) = kind === :x ? (Float64,) : kind === :n ? (Int64,) : (Ptr{Float64}, Int64)
@@ -360,7 +382,11 @@ end
     y = g_indexed_broadcast(v)
 end
 
+@kernel r_text_length(n::Int64) = begin
+    y = 1.0 * g_text_length(n)
+end
 @testset "cpp_source: stated refusals" begin
+    @test_throws r"`length` of a `String` counts or steps through its characters" cpp_source(r_text_length; want = :y)
     @test_throws r"dims.*written as 1 or 2" cpp_source(r_dims; want = :y)
     @test_throws r"broadcast into one indexed entry" cpp_source(r_indexed; want = :y)
 end

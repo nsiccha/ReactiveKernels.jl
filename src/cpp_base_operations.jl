@@ -88,6 +88,21 @@ end
     end
     return result
 end
+# `x in v` of a vector: whether an entry `==` `x`, each entry compared first,
+# as Julia's `in` compares (`y == x`), until one is. A NaN is in no vector and
+# `0.0` is in `[-0.0]`, as `==` decides.
+@_record_source function _cpp_in_vector(x, v)
+    n = length(v)
+    i = 1
+    result = false
+    while !result && i <= n
+        if v[i] == x
+            result = true
+        end
+        i += 1
+    end
+    return result
+end
 # `sum(f, x)` and `prod(f, x)` are the sum and product of `f.(x)`, which Julia
 # computes for every entry before it reduces. Over no entries Julia's value is
 # `f` of the operation's identity for `identity`, `abs` and `abs2`
@@ -283,7 +298,7 @@ function _cpp_base_call(ctx, f, args)
         helper = f === minimum ? _cpp_minimum_of : g in (abs, abs2) ? _cpp_maximum_or_zero : _cpp_maximum_of
         return _cpp_call(ctx, helper, Any[g, x])
     elseif f in (all, any, sum, prod) && length(args) == 2
-        _cpp_reduced_collection(ctx, f, args[2]) || return nothing
+        _cpp_reduced_collection(ctx, f, args[2]; text = true) || return nothing
         args[1] isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
         total = args[1] in (identity, abs, abs2)
         helper = f === all ? _cpp_all_of : f === any ? _cpp_any_of :
@@ -306,6 +321,9 @@ function _cpp_base_call(ctx, f, args)
         field isa Symbol || field isa Integer && f === getfield || _cpp_error(ctx,
             "`", f, "` of a `", args[1].T, "` with a field not known while translating is not translated")
         return _cpp_record_field(ctx, args[1], field)
+    elseif (f === in || f === ∉) && length(args) == 2 && args[2] isa _CppValue && _cpp_searched_vector(args[2].T)
+        found = _cpp_call(ctx, _cpp_in_vector, Any[args[1], args[2]])
+        return f === in ? found : _cpp_call(ctx, !, Any[found])
     elseif f === collect && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
@@ -713,15 +731,23 @@ void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {
 
 # Whether `x` is a collection these reductions translate: a numerical vector,
 # matrix or unit range, or a categorical column, whose labels each call reads
-# as labels (`cpp_labels.jl`). A tuple keeps its own translations.
-function _cpp_reduced_collection(ctx, f, x)
+# as labels (`cpp_labels.jl`). With `text`, for a reduction calling a function
+# on each entry (`any(isequal("a"), v)`, `sum(length, v)`), a vector of text
+# too. A tuple keeps its own translations.
+function _cpp_reduced_collection(ctx, f, x; text = false)
     x isa _CppValue || return false
     x.T <: Union{Tuple,NamedTuple} && return false
     x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES && return true
     _cpp_label_column(x.T) && return true
+    text && x.T <: AbstractVector{String} && return true
     _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
-               "matrix or unit range it is")
+               "matrix or unit range it is", text ? ", and over a vector of text" : "")
 end
+# Whether `x in v` searches `v` entry by entry (`_cpp_in_vector`): a vector of
+# numbers or text, or a categorical column, whose labels it compares. A range,
+# a tuple and a set keep their own translations.
+_cpp_searched_vector(T) = T <: AbstractVector && !(T <: AbstractRange) &&
+    (eltype(T) in _CPP_SCALAR_TYPES || eltype(T) === String || _cpp_label_column(T))
 
 # A value known while translating whose operand is still evaluated, as Julia
 # evaluates it, for any effect or error it has.
