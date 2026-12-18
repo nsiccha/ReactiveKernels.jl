@@ -95,8 +95,48 @@ function _cpp_broadcast_element(ctx, x::_CppBroadcast, indices)
     _cpp_call(ctx, x.f, args)
 end
 
-_cpp_materialize(ctx, value::_CppValue) = value
-_cpp_materialize(ctx, broadcast::_CppBroadcast) = _cpp_broadcast_array(ctx, _cpp_broadcast_cells(ctx, broadcast))
+_cpp_materialize(ctx, value::_CppValue; writable = ()) = value
+_cpp_materialize(ctx, broadcast::_CppBroadcast; writable = ()) =
+    _cpp_broadcast_array(ctx, _cpp_broadcast_cells(ctx, broadcast); writable)
+# The operands of the dotted expression `ex` (`f(args...)`, a materialization)
+# whose storage its loop may write: the bindings of a portable local that the
+# expression reads for the last time and only it holds (`_CppOwnership`'s
+# `dotted`), read at the loop's index. Every other read of such a local in
+# the expression runs before the loop, and none may hold its storage, so the
+# loop reads each entry before it writes it. The locals' marks end here.
+function _cpp_dotted_writable(ctx, ex, f, args)
+    writable = Set{String}()
+    f === _native_broadcast_materialize && length(args) == 1 && only(args) isa _CppBroadcast || return writable
+    reads = _cpp_last_read_names(ctx)
+    names = Symbol[]
+    for (name, expression) in reads.dotted
+        expression === ex || continue
+        value = get(ctx.locals, name, nothing)
+        value isa _CppValue && value.code in ctx.ownership.dotted || continue
+        delete!(ctx.ownership.dotted, value.code)
+        push!(names, name)
+    end
+    isempty(names) && return writable
+    _cpp_dotted_operands!(writable, names, ex.args[2], only(args)) || empty!(writable)
+    writable
+end
+# The broadcast tree `syn` lowered as `low`: whether no operand but a direct
+# read of `names` reaches their storage, collecting those reads' bindings.
+function _cpp_dotted_operands!(writable, names, syn, low)
+    _cpp_is_broadcasted(syn) && low isa _CppBroadcast && length(syn.args) == length(low.args) + 2 || return false
+    _cpp_mentions(syn.args[2], names) && return false
+    for (x, value) in zip(@view(syn.args[3:end]), low.args)
+        if x isa Symbol && x in names
+            value isa _CppValue && value.T <: Vector || return false
+            push!(writable, value.code)
+        elseif _cpp_is_broadcasted(x)
+            _cpp_dotted_operands!(writable, names, x, value) || return false
+        elseif _cpp_mentions(x, names)
+            value isa _CppValue && !_cpp_has_array(value.T) || return false
+        end
+    end
+    true
+end
 function _cpp_broadcast_cells(ctx, broadcast::_CppBroadcast)
     arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
@@ -150,7 +190,9 @@ function _cpp_broadcast_fill!(ctx, cells, out, position; in_range = false)
     mark === nothing || push!(ctx.lines, _cpp_loop_release(mark, [held]))
     foreach(_ -> _cpp_line!(ctx, "}"), cells.indices)
 end
-function _cpp_broadcast_array(ctx, cells; setup = ())
+# `writable` holds operands whose storage the result may take
+# (`_cpp_dotted_writable`): a vector of the result's type and length.
+function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     (; rank, lengths, out, cell, value) = cells
     if isempty(cells.arrays)
         _cpp_line!(cell, "return $(value.code);")
@@ -162,7 +204,15 @@ function _cpp_broadcast_array(ctx, cells; setup = ())
     _cpp_broadcast_axes!(child, cells)
     rank == 2 && push!(ctx.features, :matrix)
     allocation = rank == 2 ? "filled_matrix" : "filled"
-    _cpp_line!(child, "auto $out = rk_cpp::$allocation<$type>(" * join(lengths, ", ") * ", $type{});")
+    allocated = "rk_cpp::$allocation<$type>(" * join(lengths, ", ") * ", $type{})"
+    target = rank == 1 ? findfirst(a -> a isa _CppValue && a.code in writable && a.owned === true &&
+                                        a.T === Vector{T}, cells.arrays) : nothing
+    if target === nothing
+        _cpp_line!(child, "auto $out = $allocated;")
+    else
+        a = cells.arrays[target].code
+        _cpp_line!(child, "auto $out = $a.n == $(only(lengths)) ? $a : $allocated;")
+    end
     # Validate all axes and allocate the result before evaluating any cell
     # work. A zero extent on either axis skips even the shared recipes.
     if !isempty(setup)

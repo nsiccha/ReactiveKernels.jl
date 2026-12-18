@@ -86,6 +86,10 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel", Dict{Int,String
 # `temporaries`, of the exception runtime, names the call arguments that hold
 # an array their call just computed (`_cpp_argument!`): no source name reads
 # one, so the call may take over its storage.
+# `dotted` names a portable local whose storage no other name holds and whose
+# every remaining read lies in one dotted expression (`_CppLastReads`): that
+# expression's loop may write its result there (`_cpp_dotted_writable`). No
+# other read takes this storage, as it would an expiring local's.
 struct _CppOwnership
     storage::Dict{String,Any}
     changes::Vector{String}
@@ -104,9 +108,10 @@ struct _CppOwnership
     # (`_cpp_hold_elements!`).
     fresh_elements::Set{String}
     sole_elements::Set{String}
+    dotted::Set{String}
 end
 _CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}(),
-                                  Set{String}(), Set{String}(), Set{String}())
+                                  Set{String}(), Set{String}(), Set{String}(), Set{String}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -432,6 +437,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         # A callee only reads a table (`cpp_tables.jl`).
         child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned,
                                        rebound ? nothing : _cpp_char_literal(operand))
+        _cpp_reads_dotted(reads, name, operand.T) && _cpp_pass_dotted!(child, operand.code, binding)
         _cpp_pass_storage!(child, operand.code, binding, _cpp_reads_last(reads, name, operand.T),
                            _cpp_field_indices(reads, name, operand.T))
         haskey(reads.fields, name) || _cpp_end_field_expiry!(child, operand)
@@ -529,7 +535,8 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         _cpp_parameter_type(ctx, operand) === nothing && return nothing
         last = _cpp_reads_last(reads, name, operand.T) && _cpp_holds_alone(ctx, operand)
         fields = _cpp_held_fields(ctx, operand, _cpp_field_indices(reads, name, operand.T))
-        push!(signature, (name, operand.T, operand.owned, last, fields))
+        dotted = _cpp_reads_dotted(reads, name, operand.T) && _cpp_holds_alone(ctx, operand)
+        push!(signature, (name, operand.T, operand.owned, last, fields, dotted))
         push!(parameters, operand)
     end
     all(c -> _cpp_parameter_type(ctx, last(c)) !== nothing, captured) || return nothing
@@ -562,6 +569,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
         sub.locals[argument] = _CppValue(binding, operand.T, operand.owned)
         entry[4] && push!(sub.ownership.expiring, binding)
         foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[5])
+        entry[6] && push!(sub.ownership.dotted, binding)
     end
     bound = _cpp_captured_parameters!(sub, params, captured)
     for (argument, entry) in zip(arguments, signature)
@@ -768,6 +776,17 @@ function _cpp_pass_storage!(ctx, from, to, last, fields = ())
     nothing
 end
 _cpp_end_expiry!(ctx, value) = (value isa _CppValue && delete!(ctx.ownership.expiring, value.code); nothing)
+# Storage that only `from` holds passes to `to`, whose every remaining read
+# lies in one dotted expression (`_CppLastReads`): that expression alone may
+# write it (`_cpp_dotted_writable`).
+function _cpp_pass_dotted!(ctx, from, to)
+    _cpp_is_portable(ctx) || return nothing
+    marks = ctx.ownership
+    passed = from in marks.fresh || from in marks.expiring
+    delete!(marks.expiring, from)
+    passed && push!(marks.dotted, to)
+    nothing
+end
 _cpp_field_code(code, i) = "std::get<$(i-1)>($code)"
 # A read of a whole record by a reader that does not say which fields it reads
 # ends every field's expiry.
@@ -808,21 +827,34 @@ end
 #   known fields of it (`_cpp_callee_field_keys`).
 # - `sole`: the names no other name can come to hold an element of before their
 #   last read (`_cpp_sole_elements`), each with the callees of its header reads.
+# - `dotted`: a parameter, or a local assigned once, whose every read (after
+#   that assignment) lies in one dotted expression of its own loop body or
+#   function, outside any nested function, generator or comprehension, at
+#   least one of them an operand of the expression's loop: `z` in
+#   `z .- logsumexp(z)`. Its other reads run before that loop. The expression,
+#   by identity (`_cpp_dotted_writable`).
 struct _CppLastReads
     whole::Set{Symbol}
     elements::Set{Symbol}
     fields::Dict{Symbol,Vector{Any}}
     sole::Dict{Symbol,Vector{Any}}
     assigned_once::Set{Symbol}
+    dotted::Dict{Symbol,Any}
 end
 _CppLastReads(sole = Dict{Symbol,Vector{Any}}()) =
-    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}())
+    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}(), Dict{Symbol,Any}())
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
-# Whether the one read of `name`, a value of type `T`, is the last use of its storage.
-_cpp_reads_last(reads::_CppLastReads, name, T) = name in reads.whole ||
-    (name in reads.elements && _cpp_elements_copy(T))
+# Whether the one read of `name`, a value of type `T`, is the last use of its
+# storage. A vector its dotted expression may write instead keeps it for that
+# expression (`_cpp_reads_dotted`).
+_cpp_reads_last(reads::_CppLastReads, name, T) = !_cpp_reads_dotted(reads, name, T) &&
+    (name in reads.whole || (name in reads.elements && _cpp_elements_copy(T)))
+# Whether `name`, a value of type `T`, ends in a dotted expression whose loop
+# may write its result over it: a vector of numbers.
+_cpp_reads_dotted(reads::_CppLastReads, name, T) = haskey(reads.dotted, name) &&
+    T isa Type && T <: Vector && eltype(T) in _CPP_SCALAR_TYPES
 _cpp_elements_copy(T) = T isa Type && T <: AbstractArray && !(T <: AbstractRange) &&
     eltype(T) in _CPP_SCALAR_TYPES
 # The positions of the fields of a `T` that `keys` name and that hold storage,
@@ -854,8 +886,36 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     # function, generator or comprehension holds it, and its key (a field, or
     # the call's callee and argument position).
     seen = Dict{Symbol,Vector{Tuple{Symbol,Any,Bool,Any}}}()
-    note!(name, kind, region, nested, key = nothing) =
+    # Alongside each use: the outermost dotted expression holding it, or
+    # `nothing`, and whether it is an operand of that expression's loop.
+    dotted_uses = Dict{Symbol,Vector{Tuple{Any,Bool}}}()
+    dotted = Ref{Any}(nothing)
+    operand = Ref(false)
+    # How often each dotted expression is visited: one that the body holds
+    # twice, as the same object, is not one read.
+    visits = IdDict{Any,Int}()
+    function note!(name, kind, region, nested, key = nothing)
         push!(get!(Vector{Tuple{Symbol,Any,Bool,Any}}, seen, name), (kind, region, nested, key))
+        push!(get!(Vector{Tuple{Any,Bool}}, dotted_uses, name), (dotted[], operand[]))
+    end
+    # The operands of a broadcast tree: a name is read at the loop's index, a
+    # nested broadcast is part of the same loop, and anything else runs first.
+    function operands(ex, region, nested)
+        if _cpp_is_broadcasted(ex)
+            visit(ex.args[2], region, nested)
+            for x in @view ex.args[3:end]
+                if x isa Symbol
+                    operand[] = true
+                    note!(x, :read, region, nested)
+                    operand[] = false
+                else
+                    operands(x, region, nested)
+                end
+            end
+        else
+            visit(ex, region, nested)
+        end
+    end
     function statement(ex, region, nested)
         if ex isa Expr && ex.head === :(=)
             target = ex.args[1]
@@ -875,6 +935,16 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     function visit(ex, region, nested)
         ex isa Symbol && return note!(ex, :read, region, nested)
         ex isa Expr && !_cpp_type_check(ex) || return
+        if dotted[] === nothing && _cpp_is_materialized(ex)
+            visits[ex] = get(visits, ex, 0) + 1
+            dotted[] = ex
+            try
+                operands(ex.args[2], region, nested)
+            finally
+                dotted[] = nothing
+            end
+            return
+        end
         if ex.head in _CPP_REPEATED_HEADS
             region = ex
             nested |= !(ex.head in (:for, :while))
@@ -919,6 +989,7 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
     reads = _CppLastReads(_cpp_sole_elements(body, params))
     for (name, uses) in seen
+        marks = dotted_uses[name]
         if name in params
             region = nothing
             any(u -> u[1] === :assign, uses) && continue
@@ -927,6 +998,12 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             push!(reads.assigned_once, name)
             region = uses[1][2]
             uses = uses[2:end]
+            marks = marks[2:end]
+        end
+        expression = first(marks)[1]
+        if expression !== nothing && visits[expression] == 1 && all(m -> m[1] === expression, marks) &&
+           any(m -> m[2], marks) && all(u -> u[2] === region && !u[3], uses)
+            reads.dotted[name] = expression
         end
         last = uses[end]
         if last[1] in (:read, :call) && last[2] === region
@@ -1238,6 +1315,7 @@ end
 # last (`_CppLastReads`): whole, or field by field.
 function _cpp_pass_new_local!(ctx, name, value, code)
     reads = _cpp_last_read_names(ctx)
+    _cpp_reads_dotted(reads, name, value.T) && _cpp_pass_dotted!(ctx, value.code, code)
     _cpp_pass_storage!(ctx, value.code, code, _cpp_reads_last(reads, name, value.T),
                        _cpp_field_indices(reads, name, value.T))
 end
@@ -2132,8 +2210,9 @@ function _cpp_expr(ctx, ex)
         end
         pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
         if isempty(keywords)
+            writable = _cpp_dotted_writable(ctx, ex, f, args)
             return try
-                _cpp_call(ctx, f, args)
+                isempty(writable) ? _cpp_call(ctx, f, args) : _cpp_materialize(ctx, only(args); writable)
             finally
                 _cpp_end_pending!(ctx, pending)
             end
@@ -3892,7 +3971,13 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
         op = recipe.op
-        _cpp_takes_storage(op) || foreach(a -> _cpp_end_expiry!(ctx, a), args)
+        # A call of a function passes its arguments' storage provisionally, as
+        # in a source body, held for the function's recorded source alone
+        # (`_cpp_hold_pending!`).
+        callee = op isa _KernelSourceOp ? op.f : op
+        provisional = !_cpp_takes_storage(op) && _cpp_is_portable(ctx) && callee isa Function
+        _cpp_takes_storage(op) || provisional || foreach(a -> _cpp_end_expiry!(ctx, a), args)
+        marks = provisional ? _cpp_hold_pending!(ctx, callee, args, true) : nothing
         held = first_cell !== nothing && length(recipe.outputs) == 1 &&
             canon_id(plan.graph, only(recipe.outputs).id) in first_cell.values
         work = held ? _cpp_subcontext(ctx) : ctx
@@ -3914,6 +3999,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
                 nothing
             stable === nothing ? _cpp_call(work, op, args) : stable
         end
+        _cpp_end_pending!(ctx, marks)
         if held
             computed = _cpp_is_function(value) ? value : _cpp_value(work, value)
             if computed isa _CppValue && computed.T in _CPP_SCALAR_TYPES

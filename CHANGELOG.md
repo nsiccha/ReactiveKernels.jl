@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.123
+
+- Generated portable C++ writes a dotted expression's result over an array
+  that only one name holds, where every remaining read of that name lies in
+  the expression (snag `cpp-1d-vector-op-1c364436`): in `z .- logsumexp(z)`,
+  `logsumexp(z)` runs before the loop, which then writes each entry where it
+  read it. A plan recipe that calls a function hands such storage to the
+  function's recorded source, as a call in a source body already did. For the
+  snag's simplex transform at K = 5 this removes 5 % of the density's
+  instructions and 5 % of the gradient's. See
+  [C++ vector chains](docs/src/cpp-vector-chains.md).
+
 ## 0.2.122
 
 - `cpp_source` translates `Char` literals passed between kernels, comparisons
