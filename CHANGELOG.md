@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.128
+
+- A kernel object interpolated into a definition, as in
+  `:(score(arg) = $gain(arg).value())` or `:(score(arg) = $offset.shift(arg))`,
+  contributes its endpoint graph just like a named object. A generator no
+  longer needs a global name for the object to splice the endpoint.
+
 ## 0.2.127
 
 - `cpp_source` translates `findfirst(f, x)` of a numerical vector or unit
