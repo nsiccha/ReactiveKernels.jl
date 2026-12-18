@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.91
+
+- `jax_source` translates a broadcast of a parametric type as Julia
+  computes it again. `Diagonal.(rows)` of a padded vector of vectors gives
+  each row's diagonal matrix, as in ReactiveKernelsPPL's
+  `y[g] ~ MvNormal(m, Diagonal(v))` inside a plate, and a parametric struct's
+  constructor broadcast over two vectors builds its records. Since 0.1.607
+  both became complex numbers (`jax.lax.complex`), so that covariance was a
+  singular matrix and the log density `-Inf`: the JAX rule for `Complex(x)`
+  and `Complex(re, im)` was a method on `typeof(Complex)`, which is
+  `UnionAll`, the type of every parametric type. It is a method on
+  `Type{Complex}` now. `Complex.(re, im)` and `complex.(x)` translate as
+  before (snag `jax-elementwise-53301184`).
+
 ## 0.2.90
 
 - New exports `random_gamma(key, counter, shape)` and
