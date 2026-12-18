@@ -4706,14 +4706,18 @@ function _plate_contract_array_element(::Type{Array{E,N}}) where {E,N}
     isconcretetype(E) || return Any
     _promote_op(_plate_read, Array{E,N}, CartesianIndex{N}) === E ? E : Any
 end
+# A `BitArray` is Base's own packed storage of `Bool`s: a cell reads one
+# `Bool` through Base's indexing, which its type fixes, as an `Array`'s does.
+_plate_contract_array_element(::Type{BitArray{N}}) where {N} =
+    _promote_op(_plate_read, BitArray{N}, CartesianIndex{N}) === Bool ? Bool : Any
 
 # The dimensional scheduler may omit an unused cell input along with its
 # redundant check. Only do that when its in-bounds read is itself removable;
 # otherwise the embedded cell binds its arguments before entering the body.
 # Composition can still use the returned-type evidence above for ragged data.
-function _plate_contract_array_read_elidable(::Type{Array{E,N}}) where {E,N}
+function _plate_contract_array_read_elidable(::Type{T}) where {N,T<:Union{Array{<:Any,N},BitArray{N}}}
     found = _plate_condition_effects(
-        Tuple{typeof(_plate_first_reads),Tuple{Array{E,N}},CartesianIndex{N}},
+        Tuple{typeof(_plate_first_reads),Tuple{T},CartesianIndex{N}},
         Base.get_world_counter(); refine_nothrow = true)
     found !== nothing && found.nothrow &&
         Core.Compiler.is_effect_free(found.effects) &&
