@@ -128,14 +128,20 @@ end
     total = k[1] + 3 * k[2]
 end
 
-# Trailing arguments read as one tuple that holds an array: the exception
-# runtime's tuples copy their arrays, which Julia's tuples share, so it refuses
-# to build one, as it refuses the literal `(x, a)`; the portable runtime's
-# arrays are shared handles, so it holds them.
+# Trailing arguments read as one tuple that holds an array. Effects and
+# ownership are semantic correctness (CONTRIBUTING.md, "Acceptance evidence"):
+# the exception runtime's tuples copy their arrays, where Julia's tuples share
+# them, so a write through the tuple would miss the caller's array. That
+# runtime refuses to build one, as it refuses the literal `(x, a)`; the
+# portable runtime's arrays are shared handles, so it holds them.
 lowered_parts_count(parts::Vararg{Any,N}) where {N} = length(parts) * sum(parts[1])
 @kernel lowered_whole_parts(x::Vector{Float64}) = total = lowered_parts_count(x, 1.0)
 
-# Lowered code with a loop is refused, as `jax_source` refuses it.
+# Lowered code with a loop is refused, as `jax_source` refuses it: the reader
+# rebuilds no structured loop from the code's jumps, and a loop whose trip
+# count is data stays a runtime loop, never unrolled (CONTRIBUTING.md,
+# "Data-dependent iteration"). A helper that calls itself with the same
+# argument types iterates so too, and inlining each call would never finish.
 function lowered_loop(v)
     s = 0.0
     for x in v
