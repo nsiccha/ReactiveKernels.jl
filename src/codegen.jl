@@ -6562,10 +6562,7 @@ Base.@nospecializeinfer function _plate_late_split(
         type_guarded::Bool = false)
     all_types = Tuple(
         _plate_contract_argument_type(
-            contract_types !== nothing && pos <= length(contract_types) &&
-                contract_types[pos] !== Any ?
-                contract_types[pos] : valtype(callvalues[pos]),
-            pos in atomic)
+            _plate_split_argument_type(contract_types, callvalues, pos), pos in atomic)
         for pos in eachindex(callvalues))
     shared_types = Tuple(
         _plate_shared_argument(pos, atomic, callvalues) ? all_types[pos] : nothing
@@ -6583,6 +6580,23 @@ Base.@nospecializeinfer function _plate_late_split(
     splits = [split(Tuple(types)) for types in Iterators.product(choices...)]
     answer(s) = s === nothing ? nothing : (s.late_shared, s.late_prologue)
     allequal(Iterators.map(answer, splits)) ? first(splits) : split(all_types)
+end
+
+# The type `_plate_late_split` reads for argument `pos`: its declaration-only
+# contract type, unless the plan's type of the value is a concrete subtype of
+# it. An RKPPL group effect `z::AbstractVector{Float64}` gathered as `z[group]`
+# has the contract type `SubArray` and the plan type of the view the program
+# computes. With the contract type alone, a cell reading it is not proven to
+# return, and work shared by every cell stays at the first cell. The plan type
+# is the evidence a plate with no contract types reads already, and a run the
+# split moves above the loop past the cell's own work is guarded for the types
+# Julia compiles the plate with (`_plate_hoist_guard_call`).
+function _plate_split_argument_type(contract_types, callvalues, pos::Int)
+    V = valtype(callvalues[pos])
+    contract_types !== nothing && pos <= length(contract_types) || return V
+    C = contract_types[pos]
+    C === Any && return V
+    C isa Type && !isconcretetype(C) && isconcretetype(V) && V <: C ? V : C
 end
 
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(

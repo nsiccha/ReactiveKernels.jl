@@ -159,6 +159,19 @@ end
     total::Float64 = sum(cells)
 end
 
+# The rows read a gathered view of an argument declared abstract, as RKPPL
+# reads a group effect `z::AbstractVector{Float64}` through `z[group]`
+# (todo 1fiwb9o).
+@kernel gathered_view_prefix(z::AbstractVector{Float64}, g::Vector{Int}, y::Vector{Float64},
+                             sd::Float64, sigma::Float64) = begin
+    zg = view(z, g)
+    cells = plate(y, zg) do yi, zi
+        mi = sd * zi
+        -0.5 * ((yi - mi) / sigma)^2 - log(sigma)
+    end
+    total::Float64 = sum(cells)
+end
+
 # Shared work behind a statement of a cell that holds a plate. The statement
 # ahead reads one entry (`nested_late_entry`), raises on its own condition
 # (`nested_late_ordered`), or computes an array and runs a plate
@@ -763,6 +776,35 @@ end
     @test v ≈ k(y, g, alpha, 0.7)
     @test dalpha ≈ [sum(z[g .== i]; init = 0.0) / 0.7 for i in 1:3]
     @test dsigma ≈ sum(abs2, z) / 0.7 - length(y) / 0.7
+end
+
+@testset "A gathered view of an abstract argument ahead of shared work keeps the vector loop" begin
+    # The view's declared type, `SubArray`, gives the row's `sd * zi` no cell
+    # type. Its type at the `Vector{Float64}` exemplar does, and with it
+    # `log(sigma)` leaves the cell loop instead of staying at the first cell
+    # (todo 1fiwb9o: a grouped RKPPL likelihood kept its log scale at the
+    # first row this way).
+    z, g, y = [0.3, -0.2, 0.9], [1, 3, 2, 3], [0.1, 0.5, -0.3, 0.2]
+    k = prepare_nonallocating(gathered_view_prefix, z, g, y, 1.3, 0.7; want = :total)
+    reference(g, y, sd, sigma) = sum(@. -0.5 * ((y - sd * z[g]) / sigma)^2 - log(sigma); init = 0.0)
+    long_g, long_y = [mod1(7i, 3) for i in 1:257], [0.01i for i in 1:257]
+    for (rows_g, rows_y) in ((g, y), (g[1:1], y[1:1]), (long_g, long_y))
+        @test k(z, rows_g, rows_y, 1.3, 0.7) ≈ reference(rows_g, rows_y, 1.3, 0.7)
+    end
+    ast = string(code_expr(k))
+    @test occursin("_plate_simd_cells", ast)
+    @test !occursin("plate_first#", ast)
+    @test_throws DomainError k(z, g, y, 1.3, -0.7)
+    @test k(z, Int[], Float64[], 1.3, -0.7) == 0.0
+    ad = prepare_ad(k, AutoEnzyme(; mode = Enzyme.Reverse), z, g, y, 1.3, 0.7;
+                    active = (:sd, :sigma))
+    for (rows_g, rows_y) in ((g, y), (Int[], Float64[]), (long_g, long_y))
+        v, (dsd, dsigma) = ad_value_and_gradient(ad, z, rows_g, rows_y, 1.3, 0.7)
+        r = rows_y .- 1.3 .* z[rows_g]
+        @test v ≈ reference(rows_g, rows_y, 1.3, 0.7)
+        @test dsd ≈ sum(r .* z[rows_g]; init = 0.0) / 0.7^2 atol = 1e-12
+        @test dsigma ≈ sum(abs2, r; init = 0.0) / 0.7^3 - length(rows_y) / 0.7 atol = 1e-12
+    end
 end
 
 @testset "Shared work behind a statement of a cell that holds a plate runs once" begin
