@@ -1,7 +1,7 @@
 module CppVarargSourcesTests
 
 # `@traceable` helpers with a trailing Vararg formal (`args...`,
-# `args::Vararg{T,N} where N`), which `cpp_source` refused until 0.2.115, and
+# `args::Vararg{T,N} where N`), which `cpp_source` refused until 0.2.120, and
 # what such a body reads its trailing arguments with: `sum` and `prod` over a
 # tuple, with or without `init`, and the `issorted` and `sizehint!` of a
 # helper that merges sorted vectors (Bruno's `_vs_combine_times`, snag
