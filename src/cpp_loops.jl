@@ -255,7 +255,8 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
     row, inputs = _cpp_plate_inputs!(setup, op, args; split)
     held = _source_first_cell_values(op.kernel.plan, split)
     _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices
-        cell_args = Any[j in A ? a : _cpp_broadcast_element(cell, a, indices)
+        # The shared work's values follow the plate's own arguments.
+        cell_args = Any[j in A || j > length(args) ? a : _cpp_broadcast_element(cell, a, indices)
                         for (j, a) in enumerate(inputs)]
         isempty(held) && return _cpp_plan_call(cell, row, cell_args)
         first_cell = (; values = held, lines = setup.lines, closed = Ref(0),

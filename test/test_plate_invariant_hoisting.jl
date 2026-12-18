@@ -1,6 +1,6 @@
 module PlateInvariantHoistingTests
 
-using ReactiveKernels, Test, Libdl, Enzyme, DifferentiationInterface
+using ReactiveKernels, Test, Libdl, Enzyme, DifferentiationInterface, MutatingFunctions
 
 isdefined(@__MODULE__, :rk_jax_available) || include(joinpath(@__DIR__, "jax_python.jl"))
 
@@ -432,6 +432,101 @@ end
     total::Float64 = sum(cells)
 end
 
+# A plate or scan over shared values alone (`logs`): one run of it serves every
+# cell. A sum reads it, the cells read its entries with their own values, or a
+# statement that may throw comes first.
+for (prefix, head, tail) in (("", (), ()), ("host_", (:(theta::Float64),), (:theta,)))
+    for (name, body) in (
+            (:inner_sum, quote
+                logs = plate(x) do xj
+                    log(xj)
+                end
+                yi * sum(logs)
+            end),
+            (:inner_entries, quote
+                logs = plate(x) do xj
+                    log(xj)
+                end
+                scaled = plate(logs, yi) do l, yi
+                    l * yi
+                end
+                sum(scaled)
+            end),
+            (:inner_ordered, quote
+                root = sqrt(yi)
+                logs = plate(x) do xj
+                    log(xj)
+                end
+                root * sum(logs)
+            end),
+            (:inner_scan, quote
+                logs = scan(x; init = 0.0) do acc, xj
+                    next = 0.5 * acc + log(xj)
+                    (next, next)
+                end
+                scaled = plate(logs, yi) do l, yi
+                    l * yi
+                end
+                sum(scaled)
+            end))
+        @eval @kernel $(Symbol(prefix, name))($(head...), y::Vector{Float64}, x::Vector{Float64}) = begin
+            cells = plate(y, Ref(x)) do yi, x
+                $(body.args...)
+            end
+            s = sum(cells)
+            total::Float64 = $(isempty(tail) ? :(s) : :(theta * s))
+        end
+    end
+end
+# The same over counted calls, a cell that keeps the shared array, and three
+# levels, the innermost over the outer shared values alone.
+@traceable keep_logs(logs, yi) = (logs = logs, y = yi)
+@kernel counted_inner(y::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(y, Ref(x)) do yi, x
+        logs = plate(x) do xj
+            counted_log(xj)
+        end
+        path = scan(logs; init = 0.0) do acc, l
+            next = 0.5 * acc + l
+            (next, next)
+        end
+        scaled = plate(logs, path, yi) do l, q, yi
+            (l + q) * yi
+        end
+        sum(scaled)
+    end
+    total::Float64 = sum(cells)
+end
+@kernel kept_inner(y::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(y, Ref(x)) do yi, x
+        logs = plate(x) do xj
+            counted_log(xj)
+        end
+        keep_logs(logs, yi)
+    end
+end
+@kernel deep_inner(y::Vector{Float64}, x::Vector{Float64}) = begin
+    cells = plate(y, Ref(x)) do yi, x
+        rows = plate(x, Ref(x), yi) do xi, x, yi
+            logs = plate(x) do xj
+                counted_log(xj)
+            end
+            scaled = plate(logs, xi) do l, xi
+                l * xi
+            end
+            yi * sum(scaled)
+        end
+        sum(rows)
+    end
+    total::Float64 = sum(cells)
+end
+warm_bytes(f::F, y, x) where {F} = (f(y, x); @allocated f(y, x))
+const INNER_CASES = (:inner_sum, :inner_entries, :inner_ordered, :inner_scan)
+const INNER_X = ([0.5, 2.0, 0.25], [1.0, -2.0, 3.0], Float64[])
+# The logarithms the program as written computes for the first cell.
+inner_logs(name, y, x) = isempty(y) || name === :inner_ordered && first(y) < 0 ? 0 :
+    something(findfirst(<(0), x), length(x) + 1) - 1
+
 # `log(t)` runs once, where a first cell reaches it.
 late_logs(groups, t) = Int(!isempty(groups) && first(first(groups)) >= 0 && t >= 0)
 late_logs(y::Vector{Float64}, t) = Int(!isempty(y) && first(y) >= 0 && t >= 0)
@@ -714,6 +809,51 @@ static double counted_log(double x) { ++log_calls; return std::log(x); }
 extern "C" int take_log_calls() { int n = log_calls; log_calls = 0; return n; }
 """
 
+@testset "A plate or scan over shared values runs once ahead of the cells" begin
+    path_total(x) = (q = 0.0; s = 0.0; for l in log.(x); q = 0.5q + l; s += l + q; end; s)
+    y, x = [0.5, 1.0, 2.0], [0.5, 2.0, 0.25]
+    # Work shared by every cell of the innermost of three plates leaves that
+    # plate alone, so it runs once per cell of the outermost.
+    for (k, runs, reference) in (
+            (counted_inner, rows -> 1, (y, x) -> sum(y; init = 0.0) * path_total(x)),
+            (deep_inner, length, (y, x) -> sum(y; init = 0.0) * sum(x) * sum(log, x)))
+        f = prepare(k; want = :total)
+        owned = prepare_nonallocating(k, y, x; want = :total)
+        for g in (f, owned), rows in (Float64[], [0.3], y, fill(0.25, 257))
+            NATIVE_CALLS[] = 0
+            @test g(rows, x) ≈ reference(rows, x)
+            @test NATIVE_CALLS[] == (isempty(rows) ? 0 : runs(rows) * length(x))
+        end
+        # A scan over the shared array allocates its own history, once.
+        @test warm_bytes(owned, y, x) == warm_bytes(owned, repeat(y, 100), x)
+        k === deep_inner && @test warm_bytes(owned, y, x) == 0
+        ad = prepare_ad(f, AutoEnzyme(; mode = Enzyme.Reverse), y, x; active = (:y, :x))
+        value, (dy, dx) = ad_value_and_gradient(ad, y, x)
+        step = 1e-6
+        @test value ≈ reference(y, x)
+        @test dy ≈ fill(reference([1.0], x), 3)
+        @test dx ≈ [(reference(y, x .+ step .* (1:3 .== i)) - reference(y, x .- step .* (1:3 .== i))) / 2step
+                    for i in 1:3] rtol = 1e-7
+    end
+    # A sum of the inner plate streams: no array holds its entries.
+    streamed = prepare(inner_sum; want = :total)
+    @test warm_bytes(streamed, y, x) == 0
+    # The first error is the one the first cell raises as written.
+    ordered = prepare(inner_ordered; want = :total)
+    raised(f) = try f(); nothing catch e; e end
+    @test raised(() -> ordered([-3.0], [1.0, -2.0])).val == -3.0
+    @test raised(() -> ordered([3.0, -3.0], [1.0, -2.0])).val == -2.0
+    @test raised(() -> ordered([3.0, -3.0], [1.0, 2.0])).val == -3.0
+    @test ordered(Float64[], [1.0, -2.0]) == 0.0
+    # Cells that keep the array keep it through later calls.
+    for g in (prepare(kept_inner; want = :cells), prepare_nonallocating(kept_inner, y, x; want = :cells))
+        cells = collect(g(y, x))
+        g(y, 10 .* x)
+        g(2 .* y, 7 .* x)
+        @test all(c.logs == log.(x) for c in cells) && [c.y for c in cells] == y
+    end
+end
+
 @testset "C++ hoists throwing shared work past pure per-row prefixes" begin
     compiler = Sys.which("c++")
     for runtime in (:exceptions, :portable)
@@ -914,6 +1054,47 @@ end
     end
 end
 
+@testset "C++ computes a plate or scan over shared values once" begin
+    compiler = Sys.which("c++")
+    for runtime in (:exceptions, :portable), name in INNER_CASES
+        spec = getfield(@__MODULE__, name)
+        native = prepare(spec; want = :total)
+        src = cpp_source(spec; name, want = :total, runtime)
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed for C++ $name checks"
+            continue
+        end
+        mktempdir() do dir
+            source = CPP_LOG_COUNTER * replace(src, "std::log(" => "counted_log(")
+            if runtime === :exceptions
+                source *= """
+                extern "C" int try_$name(const double* y, int64_t n, const double* x, int64_t k, double* out) {
+                  try { *out = $name(y, n, x, k); return 0; }
+                  catch (const std::domain_error&) { return 4; }
+                }
+                """
+            end
+            file, library = joinpath(dir, "inner.cpp"), joinpath(dir, "inner." * Libdl.dlext)
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O2 -Wall -Werror -fPIC -shared $flags $file -o $library`)
+            Libdl.dlopen(library) do handle
+                calls = Libdl.dlsym(handle, :take_log_calls)
+                f = Libdl.dlsym(handle, runtime === :portable ? name : Symbol(:try_, name))
+                for y in ROWS, x in INNER_X
+                    out = Ref(-99.0)
+                    status = ccall(f, Cint, (Ptr{Cdouble}, Int64, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                   y, length(y), x, length(x), out)
+                    expected = try native(y, x) catch e; e end
+                    @test status == (expected isa DomainError ? 4 : 0)
+                    expected isa DomainError || @test out[] ≈ expected
+                    @test ccall(calls, Cint, ()) == inner_logs(name, y, x)
+                end
+            end
+        end
+    end
+end
+
 @testset "JavaScript plate hoisting matches native values, errors, and call counts" begin
     js_cases = (
         (:repeated, repeated, (; y = Vector{Float64}, t = Float64)),
@@ -929,6 +1110,8 @@ end
         (:nested_late_ordered, nested_late_ordered, (; groups = Vector{Vector{Float64}}, t = Float64)),
         (:nested_late_squares, nested_late_squares, (; groups = Vector{Vector{Float64}}, t = Float64)),
         (:loop_ahead, loop_ahead, (; y = Vector{Float64}, x = Vector{Float64}, t = Float64)),
+        ((name, getfield(@__MODULE__, name), (; y = Vector{Float64}, x = Vector{Float64}))
+         for name in INNER_CASES)...,
     )
     emitted = Dict{Symbol,String}()
     for (name, spec, tys) in js_cases
@@ -1023,6 +1206,12 @@ end
                         exp_res = try (:ok, native(y, LOOP_AHEAD_X, t)) catch e; (:err, string(nameof(typeof(e)))) end
                         push!(expectations, (name, exp_res, 0, late_logs(y, t)))
                     end
+                elseif name in INNER_CASES
+                    for y in ROWS, x in INNER_X
+                        push!(requests, "{\"name\":\"$name\",\"args\":[" * jval(y) * "," * jval(x) * "]}")
+                        exp_res = try (:ok, native(y, x)) catch e; (:err, string(nameof(typeof(e)))) end
+                        push!(expectations, (name, exp_res, 0, inner_logs(name, y, x)))
+                    end
                 elseif name in (:nested_late_ordered, :nested_late_squares)
                     for g in LATE_GROUPS, t in (-0.5, 1.7)
                         push!(requests, "{\"name\":\"" * string(name) * "\",\"args\":[" * jval(g) * "," * jval(t) * "]}")
@@ -1080,6 +1269,8 @@ end
         (:host_nested_late_ordered, host_nested_late_ordered, (:groups, :t), true),
         (:host_tuple_late, host_tuple_late, (:js, :g1, :g2, :t), true),
         (:host_loop_ahead, host_loop_ahead, (:y, :x, :t), false),
+        ((Symbol(:host_, name), getfield(@__MODULE__, Symbol(:host_, name)), (:y, :x), true)
+         for name in INNER_CASES)...,
     )
     emitted = Dict{Symbol,String}()
     for (name, spec, data, expects_setup) in host_cases
@@ -1189,6 +1380,13 @@ end
                             (:err, e isa ArgumentError ? e.msg : "DomainError")
                         end
                         push!(expectations, (name, exp_res, 0, late_logs(y, t)))
+                    end
+                elseif Symbol(chopprefix(string(name), "host_")) in INNER_CASES
+                    for y in ROWS, x in INNER_X
+                        push!(requests, "{\"name\":\"$name\",\"kwargs\":{\"y\":" * jval(y) * ",\"x\":" * jval(x) * "}}")
+                        exp_res = try (:ok, native(1.0, y, x)) catch; (:err, "DomainError") end
+                        push!(expectations, (name, exp_res, 0,
+                            inner_logs(Symbol(chopprefix(string(name), "host_")), y, x)))
                     end
                 elseif name === :host_nested_late_ordered
                     for g in LATE_GROUPS, t in (-0.5, 1.7)
