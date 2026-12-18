@@ -223,8 +223,10 @@ function _cpp_base_call(ctx, f, args)
             " is not translated yet; of a vector or a unit range it is")
         return _cpp_call(ctx, _cpp_collect, Any[x])
     elseif (f in (sort, unique) && length(args) == 1) ||
-           (f === searchsortedfirst && length(args) == 2)
+           (f in (searchsortedfirst, searchsortedlast) && length(args) == 2)
         return _cpp_vector_order(ctx, f, args)
+    elseif f in (sort!, sortperm) && length(args) == 1
+        return _cpp_order_call(ctx, f, args, Pair{Symbol,Any}[])
     elseif f === clamp && length(args) == 3
         x, lo, hi = _cpp_value.(Ref(ctx), args)
         all(v -> v.T in _CPP_SCALAR_TYPES, (x, lo, hi)) || _cpp_error(ctx, "`clamp` of a ", x.T, " between a ", lo.T,
@@ -366,6 +368,7 @@ end
 # Keep the ordinary comparison translation for exact integer/float and
 # signed/unsigned comparisons. Both operands here are lambda parameters.
 function _cpp_order_less(ctx, A, B)
+    A <: Tuple && B <: Tuple && return _cpp_tuple_order_less(ctx, A, B)
     a, b = _CppValue("a", A), _CppValue("b", B)
     less = _cpp_call(ctx, <, Any[a, b]).code
     if A <: AbstractFloat || B <: AbstractFloat
@@ -381,17 +384,18 @@ function _cpp_order_runtime!(ctx)
     end
 end
 
-_cpp_orderable(x) = _cpp_is_vector(x) && !(x.T <: AbstractRange) &&
-    (eltype(x.T) in _CPP_SCALAR_TYPES || eltype(x.T) === String)
+_cpp_orderable(x) = _cpp_is_vector(x) && !(x.T <: AbstractRange) && _cpp_order_element(eltype(x.T))
 
 function _cpp_vector_order(ctx, f, args)
     x = first(args)
     _cpp_orderable(x) || return nothing
     T = eltype(x.T)
     _cpp_order_runtime!(ctx)
-    if f === searchsortedfirst
+    if f in (searchsortedfirst, searchsortedlast)
         key = _cpp_value(ctx, args[2])
-        (T === String ? key.T === String : key.T in _CPP_SCALAR_TYPES) || return nothing
+        (T === String ? key.T === String : T <: Tuple ? key.T <: Tuple && _cpp_order_element(key.T) :
+            key.T in _CPP_SCALAR_TYPES) || return nothing
+        f === searchsortedlast && return _cpp_search_last(ctx, x, key)
         less = _cpp_order_less(ctx, T, key.T)
         return _CppValue("rk_cpp::search_first($(x.code), $(key.code), $less)", Int64)
     end
@@ -550,6 +554,13 @@ int64_t search_first(const X& x, Key key, Less less) {
   if (x.begin() == x.end()) return 1;
   auto it = std::lower_bound(x.begin(), x.end(), key, less);
   return static_cast<int64_t>(it - x.begin()) + 1;
+}
+// The count of entries not after `key`: Julia's searchsortedlast.
+template<class X, class Key, class Less>
+int64_t search_last(const X& x, Key key, Less less) {
+  if (x.begin() == x.end()) return 0;
+  auto it = std::upper_bound(x.begin(), x.end(), key, less);
+  return static_cast<int64_t>(it - x.begin());
 }
 
 // Sort indices, breaking ties by original position. This is stable even for
@@ -778,14 +789,23 @@ end
 # (`Tuple{Real,Real}` in a type test, `Matrix{Float64}` constructing an array).
 function _cpp_curly(ctx, ex)
     parts = Any[]
+    # `AbstractVector{<:Integer}` is Julia's `AbstractVector{T} where T<:Integer`.
+    bounded = TypeVar[]
     for x in ex.args
+        if Meta.isexpr(x, (:<:, :>:), 1)
+            bound = _cpp_expr(ctx, x.args[1])
+            bound isa Type || _cpp_error(ctx, "the bound of `", x, "` in the type `", ex, "` is not a type")
+            push!(bounded, x.head === :<: ? TypeVar(:T, bound) : TypeVar(:T, bound, Any))
+            push!(parts, last(bounded))
+            continue
+        end
         value = x isa Integer ? x : _cpp_expr(ctx, x)
         value isa _CppValue && _cpp_error(ctx, "the type `", ex, "` has a parameter that is a runtime value; ",
             "a type of types and integers known while translating is translated")
         push!(parts, value)
     end
     try
-        Core.apply_type(parts...)
+        foldr(UnionAll, bounded; init = Core.apply_type(parts...))
     catch err
         err isa Union{TypeError,ErrorException,MethodError} || rethrow()
         _cpp_error(ctx, "the type `", ex, "` is not a type: ", sprint(showerror, err))

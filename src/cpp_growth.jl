@@ -14,8 +14,12 @@
 # capacity. A loop that frees its temporaries keeps the block the vector moved
 # to, as `push!` assigns the local (`_cpp_assigns`).
 
-_cpp_names_push(f) = f === push! || f === :push! || f isa GlobalRef && f.name === :push! ||
-    Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(:push!)
+# Whether the callee `f` of a source call names Base's function `name`: the
+# function itself, its name, a `GlobalRef` or a qualified name, as a kernel's
+# body may spell it.
+_cpp_names_call(f, name::Symbol) = f === getfield(Base, name) || f === name ||
+    f isa GlobalRef && f.name === name || Meta.isexpr(f, :., 2) && f.args[2] == QuoteNode(name)
+_cpp_names_push(f) = _cpp_names_call(f, :push!)
 _cpp_is_push(ex) = Meta.isexpr(ex, :call) && length(ex.args) >= 2 && _cpp_names_push(ex.args[1])
 _cpp_is_push(ex, name::Symbol) = _cpp_is_push(ex) && ex.args[2] === name
 
@@ -104,9 +108,18 @@ function _cpp_push!(ctx, ex)
     name isa Symbol && name in ctx.growing || _cpp_error(ctx, _CPP_PUSH_TARGET)
     haskey(ctx.locals, name) || _cpp_error(ctx, "`push!` lengthens `", _cpp_authored_name(name), "` before it is assigned")
     vector = _cpp_value(ctx, ctx.locals[name])
+    if _cpp_is_table(vector.T) && vector.T <: Set
+        for x in ex.args[3:end]
+            value = _cpp_expr(ctx, x)
+            _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+            _cpp_table_push!(ctx, vector, value)
+        end
+        return vector
+    end
     T = eltype(vector.T)
-    vector.T <: Vector && T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`push!` onto a ", vector.T,
-        " is not translated yet; onto a vector of numbers it is")
+    vector.T <: Vector && (T in _CPP_SCALAR_TYPES || _cpp_zip_part(T) && T !== String) ||
+        _cpp_error(ctx, "`push!` onto a ", vector.T,
+        " is not translated yet; onto a vector of numbers or of tuples of numbers it is")
     vector.owned === true || _cpp_error(ctx, "`push!` onto a borrowed vector is not permitted; copy it first")
     values = Any[]
     for x in ex.args[3:end]
@@ -120,7 +133,7 @@ function _cpp_push!(ctx, ex)
         push!(values, value)
     end
     for value in values
-        value.T === T || (value = _cpp_value(ctx, _cpp_call(ctx, T, Any[value])))
+        value.T === T || (value = _cpp_converted_entry(ctx, T, value))
         if _cpp_is_portable(ctx)
             get!(() -> (push!(ctx.helpers.definitions, _cpp_push_runtime()); true), ctx.helpers.cache, :push_runtime)
             _cpp_line!(ctx, "rk_cpp::push(rk_context, $(vector.code), $(value.code));")
@@ -164,3 +177,18 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE void push(context& ctx, array<T>
 }
 #endif
 """
+
+# An entry converted to the element type, as `push!` and a table's
+# `setindex!` convert it: a tuple field by field.
+function _cpp_converted_entry(ctx, T, value)
+    T <: Tuple || return _cpp_value(ctx, _cpp_call(ctx, T, Any[value]))
+    value.T <: Tuple && fieldcount(value.T) == fieldcount(T) || _cpp_error(ctx, "converting a ", value.T,
+        " to a ", T, " is not translated")
+    value = _cpp_held_record(ctx, value)
+    fields = Any[]
+    for i in 1:fieldcount(T)
+        field = _cpp_value(ctx, _cpp_call(ctx, getindex, Any[value, _cpp_literal(ctx, i)]))
+        push!(fields, field.T === fieldtype(T, i) ? field : _cpp_converted_entry(ctx, fieldtype(T, i), field))
+    end
+    _cpp_tuple(fields)
+end

@@ -22,6 +22,11 @@ source = cpp_source(kept; want = :y, name = :kept, runtime = :portable)
 prepare(kept)([1.5, -2.0, 0.5]), count("rk_cpp::push(rk_context", source)
 ```
 
+From 0.2.95 the vector may also hold tuples of numbers
+(`Tuple{Float64,Int}[]`), `push!` adds to a `Set` the body made, and a local
+function of the body may do the appending ([C++ tables, tuples and local
+helpers](cpp-tables.md)).
+
 `out` may start as any new vector, such as `Float64[]`, `zeros(n)`, `copy(v)`,
 a comprehension or a broadcast. The loop may read it, write its entries and
 assign it another new vector. Each entry is converted to the element type (an
@@ -39,7 +44,9 @@ may therefore have one name only. These raise `CppEmissionError`:
 - `other = out`, `view(out, 1:2)` under a name, a tuple or a function that
   holds `out`, while a later `push!` can still lengthen it; assign a copy, or,
   in the portable runtime, take the second name after the loop;
-- `push!` onto an input, a function's argument or a captured vector;
+- `push!` onto an input, a function's argument, or a vector that an anonymous
+  function or a function passed as a value captures. A local function the
+  body calls by name appends to the caller's vectors (0.2.95);
 - `for x in out` around a `push!` onto `out`: Julia's loop would visit the new
   entries. A loop over `eachindex(out)` runs over the positions there were at
   its start, as in Julia;

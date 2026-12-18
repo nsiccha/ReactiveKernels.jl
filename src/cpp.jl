@@ -226,6 +226,7 @@ function _cpp_type(T)
     # The portable runtime borrows strings (labels and literals) as views.
     _cpp_textual(T) && return "std::string"
     T <: AbstractUnitRange && return "rk_cpp::range"
+    _cpp_is_table(T) && return _cpp_table_type(T)
     (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     _stored_array(T) && T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
     _cpp_is_record(T) && return "std::tuple<" * join(
@@ -276,6 +277,10 @@ function _cpp_lookup(ctx, x::Symbol)
     isdefined(ctx.source_module, x) || _cpp_error(ctx, "unresolved name `$x`")
     v = getglobal(ctx.source_module, x)
     x in (:Inf, :NaN, :Inf32, :NaN32) && return _cpp_literal(ctx, v)
+    # A `const` integer code (`const NORTH = 1`) is one value for the session,
+    # which Julia compiles as a literal too; a number a model may vary stays an
+    # input.
+    _cpp_constant_code(ctx.source_module, x, v) && return _cpp_literal(ctx, v)
     v isa Union{Number,AbstractArray} && !(v isa AbstractIrrational) &&
         _cpp_error(ctx, "global numerical value `$x` must remain a runtime HAVE input")
     _cpp_literal(ctx, v)
@@ -389,7 +394,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         called = _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         called === nothing || return called
     end
-    body = _kernel_native_broadcasts(body)
+    body = _cpp_source_body(body)
     child = _cpp_subcontext(ctx; locals, mod, captures)
     # A new source body (its own locals) reads its names once or more; a block
     # or an arm keeps the analysis of the body around it.
@@ -403,9 +408,10 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         # A parameter the body rebinds needs storage of its own: assigning a
         # reference would rebind the caller's local, which Julia leaves alone.
         rebound = _cpp_rebinds(body, name)
-        declaration = _stored_array(operand.T) && !rebound ? "auto&& " : "auto "
+        declaration = (_stored_array(operand.T) || _cpp_is_table(operand.T)) && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
-        child.locals[name] = _CppValue(binding, operand.T, operand.owned)
+        # A callee only reads a table (`cpp_tables.jl`).
+        child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned)
         _cpp_pass_storage!(child, operand.code, binding, _cpp_reads_last(reads, name, operand.T),
                            _cpp_field_indices(reads, name, operand.T))
         haskey(reads.fields, name) || _cpp_end_field_expiry!(child, operand)
@@ -489,7 +495,7 @@ end
 # inline lambda (`_cpp_parameter_type`).
 function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     length(locals) == length(arguments) && all(name -> haskey(locals, name), arguments) || return nothing
-    native = _kernel_native_broadcasts(body)
+    native = _cpp_source_body(body)
     reads = _cpp_last_reads(native, arguments, _cpp_callee_fields(ctx, mod, captures))
     signature = Any[]
     parameters = _CppValue[]
@@ -1067,9 +1073,14 @@ function _cpp_assign!(ctx, lhs, value)
                        last(pair).code == value.code, ctx.locals)
         _cpp_error(ctx, "owned-array alias assignment `$lhs` is not translated yet")
     end
+    lhs isa Symbol && _cpp_is_table(value.T) && any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
+            last(pair).code == value.code, ctx.locals) && _cpp_error(ctx, "`", _cpp_authored_name(lhs),
+        "` would be a second name of a `", value.T, "`, which only one name may hold; build a table of its own")
     lhs isa Symbol && return _cpp_bind!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
         array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        _cpp_is_table(array.T) && length(lhs.args) == 2 &&
+            return _cpp_table_set!(ctx, array, _cpp_expr(ctx, lhs.args[2]), value)
         _record_struct(array.T) && _cpp_error(ctx, "writing an entry of a `", array.T, "`, an immutable ",
                                              "record of its fields, is not translated")
         array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")
@@ -1606,7 +1617,9 @@ function _cpp_statement!(ctx, ex)
             value = _cpp_push!(ctx, ex.head === :(=) ? ex.args[2] : ex)
             value === nothing || return _cpp_is_bottom(value) ? value : nothing
         end
-        if ex.head === :(=)
+        if (ex.head === :(=) || ex.head === :function) && Meta.isexpr(ex.args[1], (:call, :where))
+            return _cpp_define_function!(ctx, ex)
+        elseif ex.head === :(=)
             value = _cpp_expr(ctx, ex.args[2])
             _cpp_check_grown_alias(ctx, ex.args[1], ex.args[2], value)
             return _cpp_assign!(ctx, ex.args[1], value)
@@ -1667,6 +1680,8 @@ function _cpp_statement!(ctx, ex)
         elseif ex.head === :for
             nest = _nested_loop_iterations(ex)
             nest === ex || return _cpp_statement!(ctx, nest)
+            destructured = _cpp_enumeration(ctx, ex.args[1]) === nothing ? _cpp_destructured_loop(ex) : nothing
+            destructured === nothing || return _cpp_statement!(ctx, destructured)
             iterator = ex.args[1]
             pair = _cpp_enumeration(ctx, iterator)
             pair === nothing || _cpp_check_grown_loop(ctx, ex, nothing)
@@ -1676,6 +1691,7 @@ function _cpp_statement!(ctx, ex)
             iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
             iterable.T <: Tuple && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
+            _cpp_is_table(iterable.T) && _cpp_table_call(ctx, iterate, Any[iterable])
             _cpp_check_grown_loop(ctx, ex, iterable)
             name = _cpp_name!(ctx, iterator.args[1])
             sequence = _cpp_name!(ctx, :sequence)
@@ -1756,7 +1772,8 @@ function _cpp_statement!(ctx, ex)
     # evaluates it and drops its value, and its evaluation emitted its effects.
     _cpp_known_value(value) && return nothing
     value = _cpp_value(ctx, value)
-    isempty(value.code) || _cpp_line!(ctx, value.code * ";")
+    # A local's name read alone does nothing (`sort!(v)` gives `v`).
+    isempty(value.code) || _cpp_is_local_name(ctx, value.code) || _cpp_line!(ctx, value.code * ";")
     _cpp_is_bottom(value) ? _CppValue("", Union{}) : nothing
 end
 _cpp_known_value(x) = x isa Union{Symbol,Type,Function,Module} ||
@@ -1775,6 +1792,13 @@ function _cpp_expr(ctx, ex)
             lambda, captures, mod = lifted
             locals = Dict{Symbol,Any}(n => _cpp_expr(ctx, x) for (n, x) in pairs(captures))
             return _cpp_closure(_cpp_subcontext(ctx; mod, locals, captures = nothing), lambda)
+        end
+        if _cpp_table_constructor(f) && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :generator)
+            return _cpp_table_generator(ctx, f, ex.args[2])
+        end
+        if f in (sort, sort!) && length(ex.args) == 2
+            sorted = _cpp_sorted_table(ctx, ex.args[2])
+            sorted === nothing || return sorted
         end
         if f === get && length(ex.args) == 4 && ex.args[2] isa Symbol
             table = get(ctx.locals, ex.args[2], nothing)
@@ -1865,6 +1889,7 @@ function _cpp_expr(ctx, ex)
         end
         start = length(ctx.lines)
         result = f === stack ? _cpp_stack(ctx, args, kw) :
+            f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         if result !== nothing
@@ -1980,6 +2005,8 @@ function _cpp_expr(ctx, ex)
         array = _cpp_value(ctx, head)
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
+        _cpp_is_table(array.T) && length(ex.args) == 2 &&
+            return _cpp_table_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])
         array.T <: AbstractVector && length(ex.args) > 2 &&
             return _cpp_matrix_ref(ctx, array, ex.args[2:end])
@@ -2462,6 +2489,9 @@ end
 # as the caller translates it. `/` has no one-operand method, and a
 # one-operand comparison is a function (`Base.Fix2`), not a value.
 function _cpp_one_operand(ctx, f, x::_CppValue)
+    # `>(0)` is Julia's `Base.Fix2(>, 0)`: a function of its first operand,
+    # here a function value capturing the second (`all(>(0), v)`).
+    f in (<, <=, >, >=, ==, !=) && return _cpp_fixed_second(ctx, f, x)
     f in (*, +, &, |, xor) || _cpp_error(ctx, "`", f, "` of one operand is not a value: ",
         f === (/) ? "Julia has no such method" : "Julia returns a function (`Base.Fix2`)")
     T = Base.promote_op(f, x.T)
@@ -2473,6 +2503,11 @@ end
 
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    table = _cpp_table_call(ctx, f, args)
+    table === nothing || return table
+    f === zip && return _cpp_zip(ctx, args)
+    f === enumerate && length(args) == 1 && return _cpp_enumerate_value(ctx, only(args))
+    f === collect && length(args) == 1 && args[1] isa _CppZip && return _cpp_value(ctx, args[1])
     if any(_cpp_record_operand, args)
         record = _cpp_record_call(ctx, f, args)
         record === nothing || return record
@@ -2591,6 +2626,10 @@ function _cpp_call(ctx, f, args)
         # checks. Integer inputs retain their precision through the unary form.
         rounded = _cpp_call(ctx, f, Any[value])
         return _cpp_call(ctx, T, Any[rounded])
+    elseif f in (iszero, isone) && length(args) == 1 && _cpp_operand_type(only(args)) in _CPP_SCALAR_TYPES
+        # Julia's `x == 0` (`x == 1`): -0.0 is zero, NaN is neither.
+        value = _cpp_value(ctx, only(args))
+        return _CppValue("(" * value.code * (f === iszero ? " == 0)" : " == 1)"), Bool)
     elseif f in (exp, log, log1p, expm1, sqrt, sin, cos, tan, tanh, atanh, abs, floor, ceil, isfinite, isnan, isinf)
         value = _cpp_value(ctx, only(args))
         name = string(nameof(f))
@@ -2846,7 +2885,8 @@ _cpp_computes_array(code) = startswith(code, "([&]()") ||
 function _cpp_argument!(ctx, value, takes, fields = nothing)
     value isa _CppValue && value.T !== Nothing && !_cpp_is_bottom(value) || return value
     name = _cpp_name!(ctx, :argument)
-    kind = _stored_array(value.T) ? "auto&& " : "auto "
+    # A table is filled through the name that holds it (`cpp_tables.jl`).
+    kind = _stored_array(value.T) || _cpp_is_table(value.T) ? "auto&& " : "auto "
     _cpp_line!(ctx, kind * name * " = " * value.code * ";")
     !_cpp_is_portable(ctx) && _stored_array(value.T) && value.owned === true &&
         _cpp_computes_array(value.code) && push!(ctx.ownership.temporaries, name)
@@ -3612,7 +3652,7 @@ function _cpp_source_op_field_keys(ctx, op::_KernelSourceOp, source, j)
 end
 function _cpp_body_field_keys(ctx, body, names, mod, captures, j)
     1 <= j <= length(names) || return nothing
-    reads = _cpp_last_reads(_kernel_native_broadcasts(body), names, _cpp_callee_fields(ctx, mod, captures))
+    reads = _cpp_last_reads(_cpp_source_body(body), names, _cpp_callee_fields(ctx, mod, captures))
     get(reads.fields, names[j], nothing)
 end
 # The fields of its `j`-th argument a call of `f` reads, each once, or
@@ -3987,6 +4027,8 @@ end
 include("cpp_closures.jl")
 include("cpp_loops.jl")
 include("cpp_growth.jl")
+include("cpp_collections.jl")
+include("cpp_tables.jl")
 include("cpp_portable.jl")
 include("cpp_bounds.jl")
 include("cpp_complex.jl")

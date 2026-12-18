@@ -222,7 +222,12 @@ end
             end
         end
         push!(sources, cpp_source(snapshot; want=:retained, name=:snapshot, runtime))
-        @test_throws CppEmissionError cpp_source(shifted; want=:code, runtime)
+        @test !occursin("rk_cpp::dict", last(sources))
+        # `get!` of another value than the position is no first-position
+        # lookup: from 0.2.95 the general table translates it
+        # (`src/cpp_tables.jl`, `test/test_cpp_tables.jl`).
+        push!(sources, cpp_source(shifted; want=:code, name=:shifted, runtime))
+        @test occursin("rk_cpp::dict_get_set(", last(sources))
         if compiler === nothing
             @test_skip "compiled checks need a C++17 compiler"
             continue
@@ -264,6 +269,19 @@ end
                     check_positions(lookup_fn, keys, empty(queries), portable)
                 end
                 check_positions(Libdl.dlsym(handle, :lookup1), collect(20001:-1:1), collect(0:20002), portable)
+                fn = Libdl.dlsym(handle, :shifted)
+                for x in ([9, 3, 9], [4], [5, -1, 5, 7], collect(20001:-2:1))
+                    expected = Dict{Int,Int}()
+                    foreach(((i, v),) -> get!(expected, v, i + 1), enumerate(x))
+                    code = if portable
+                        k = Ref(Int64(-1))
+                        @test ccall(fn, Cint, (Ptr{Int64}, Int64, Ref{Int64}), x, length(x), k) == 0
+                        k[]
+                    else
+                        ccall(fn, Int64, (Ptr{Int64}, Int64), x, length(x))
+                    end
+                    @test code == get(expected, x[1], 0) == 2
+                end
                 fn = Libdl.dlsym(handle, :snapshot)
                 x = [9, 3, 9]
                 @test position(fn, x, 2, portable) == 1
