@@ -127,10 +127,10 @@ end
             vtotal(x, x)
     end
 end
-# Two vectors merged: Enzyme.jl's ordinary reverse of this shape is silently
-# zero (`benchmark/enzyme_swapped_merge_activity.jl`, Enzyme snag
-# `enzyme-jl-revers-8d9f08c6`), so central differences at inputs without ties
-# are its independent reference until the backend is fixed.
+# Two vectors merged: registered Enzyme.jl's ordinary reverse of this shape is
+# silently zero, its dogfood line right (Enzyme snag `enzyme-jl-revers-8d9f08c6`,
+# Enzyme's `test/overwritten_branch_cache.jl`), so central differences at inputs
+# without ties are its independent reference.
 @kernel merge_loss(x::Vector{Float64}, n::Int64, k::Vector{Int64}) = begin
     result = sum(abs2, combine_sorted(x, [0.5], 1.0 .* k))
 end
