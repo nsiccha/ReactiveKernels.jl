@@ -650,6 +650,8 @@ function _cpp_lazy_operand(f, xs)
 end
 _cpp_is_materialized(x) = Meta.isexpr(x, :call, 2) &&
     x.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
+_cpp_is_broadcasted(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
+    x.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The
 # record ABI publishes a vector from its storage, and a range has none: a

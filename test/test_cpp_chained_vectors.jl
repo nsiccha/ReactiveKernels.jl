@@ -303,8 +303,9 @@ end
 
 # Compile `sources`, the kernels of `kernels` with one vector argument and a
 # vector result, and check each against Julia at the lengths `lengths`, bit for
-# bit and with the sign of each zero.
-function check_vector_results(kernels, sources, runtime, lengths)
+# bit and with the sign of each zero; or, not `exact`, to a relative 1e-13, as
+# C++'s `logsumexp` agrees with Julia's.
+function check_vector_results(kernels, sources, runtime, lengths; exact = true)
     sources = copy(sources)
     if runtime === :exceptions
         for (name, spec) in pairs(kernels)
@@ -328,8 +329,12 @@ function check_vector_results(kernels, sources, runtime, lengths)
                 @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
                     u, n, out, length(out), written) == 0
                 @test written[] == length(expected)
-                @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
-                    (name, n, true, true)
+                if exact
+                    @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
+                        (name, n, true, true)
+                else
+                    @test (name, n, isapprox(out, expected; nans = true, rtol = 1e-13)) == (name, n, true)
+                end
             end
         end
     end
@@ -366,6 +371,79 @@ const PLATED = (; plated_sole, plated_pair)
     check_vector_results(PLATED, sources, runtime, [0:3; 64])
 end
 
+# A dotted expression writes its result over a local array that only that
+# local holds and that the expression reads for the last time: at the index
+# of its loop, and in calls with a number for result that run before the loop.
+@traceable chained_normalized(z) = z .- logsumexp(z)
+@kernel reused_local(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        z .- logsumexp(z)
+    end
+end
+@kernel reused_parameter(u::Vector{Float64}) = begin
+    result = chained_normalized(exp.(u))
+end
+@kernel reused_nested(u::Vector{Float64}) = begin
+    result = begin
+        z = u .+ 1.0
+        exp.(z .* z .- sum(z))
+    end
+end
+# A singleton operand of a longer broadcast keeps its storage at run time.
+@kernel reused_singleton(u::Vector{Float64}) = begin
+    result = begin
+        z = u[1:min(1, length(u))] .* 2.0
+        z .+ u
+    end
+end
+const REUSED = (; reused_local, reused_parameter, reused_nested, reused_singleton)
+# Its storage stays its own where it is read again later, read in a loop, read
+# whole by each cell or into another array first, or where it is the caller's
+# input.
+@kernel kept_reread(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        y = z .- logsumexp(z)
+        vcat(y, z)
+    end
+end
+@kernel kept_looped(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        s = zeros(length(u))
+        for k in 1:2
+            s = s .+ (z .- k)
+        end
+        s
+    end
+end
+@traceable chained_first_times(a, v) = a * v[1]
+@kernel kept_whole(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0 .+ 1.0
+        chained_first_times.(z, Ref(z))
+    end
+end
+@kernel kept_summed(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        z .- cumsum(z)
+    end
+end
+@kernel kept_input(u::Vector{Float64}) = begin
+    result = u .- logsumexp(u)
+end
+const KEPT = (; kept_reread, kept_looped, kept_whole, kept_summed, kept_input)
+const REUSE = r"rk_broadcast_output\w* = rk_\w+\.n == rk_broadcast_length\w* \? rk_\w+ :"
+
+@testset "C++ dotted expressions write over a local they read last: $runtime" for runtime in RUNTIMES
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(merge(REUSED, KEPT))]
+    reused = [occursin(REUSE, s) for s in sources]
+    @test reused == [runtime === :portable && name in keys(REUSED) for name in keys(merge(REUSED, KEPT))]
+    check_vector_results(merge(REUSED, KEPT), sources, runtime, [0:3; 5; 64; 129]; exact = false)
+end
+
 # Static Enzyme through the reused storage, against native Enzyme.
 @kernel chained_ordered_loss(u::Vector{Float64}) = begin
     result = begin
@@ -390,7 +468,13 @@ end
         sum(sin.(y))
     end
 end
-const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_loss)
+@kernel chained_normalized_loss(u::Vector{Float64}) = begin
+    result = begin
+        p = chained_normalized(exp.(u))
+        sum(p .* p)
+    end
+end
+const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_loss, chained_normalized_loss)
 
 @testset "Static Enzyme through C++ chains of vector operations" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
@@ -399,6 +483,8 @@ const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_los
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         sources = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u) for (name, spec) in pairs(LOSSES)]
+        # Each loss differentiates a dotted result written over its operand.
+        @test all(s -> occursin(REUSE, s), sources)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "chained" * ext) for ext in
                 (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))

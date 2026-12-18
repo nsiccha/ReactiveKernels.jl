@@ -21,6 +21,9 @@ loop then carries no error state, which a static Enzyme derivative would
 otherwise store for each entry. Where one array alone spans an axis, both
 runtimes read it at the index itself, with no test for an extent of 1.
 
+How a chain of dotted expressions keeps its arrays in the portable runtime is in
+[C++ vector chains](cpp-vector-chains.md).
+
 From 0.1.654 an operand may be a transposed vector, `v'` or `transpose(v)`
 (one row of `length(v)` columns), or a transposed matrix, `A'` or
 `transpose(A)` of a real matrix. Each is read in place, without a copy, with

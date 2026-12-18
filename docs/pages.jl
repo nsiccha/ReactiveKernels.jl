@@ -17,6 +17,7 @@ const SITE_PAGES = [
         "C++ tables, tuples and local helpers" => "cpp-tables.md",
         "C++ summary operations" => "cpp-summaries.md",
         "C++ broadcasts and slice writes" => "cpp-broadcasts.md",
+        "C++ vector chains" => "cpp-vector-chains.md",
         "C++ linear algebra" => "cpp-linear-algebra.md",
         "Fourier transforms" => "cpp-fourier.md",
         "Uniform Fourier sums" => "fourier-sums.md",
