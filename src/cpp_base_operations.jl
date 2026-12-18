@@ -283,6 +283,9 @@ end
 # The translation of one of these Base calls, or `nothing` for any other.
 function _cpp_base_call(ctx, f, args)
     f in (get, checkbounds) && return _cpp_total_read(ctx, f, args)
+    if f === repr && length(args) == 1 && only(args) isa _CppValue
+        return _cpp_repr(ctx, only(args))
+    end
     # `!p` of a function known while translating is Julia's `(!) ∘ p`, a
     # function known too (`all(!isinf, x)`); a composed function calls its
     # inner function, then its outer one.
@@ -321,8 +324,15 @@ function _cpp_base_call(ctx, f, args)
         field isa Symbol || field isa Integer && f === getfield || _cpp_error(ctx,
             "`", f, "` of a `", args[1].T, "` with a field not known while translating is not translated")
         return _cpp_record_field(ctx, args[1], field)
-    elseif (f === in || f === ∉) && length(args) == 2 && args[2] isa _CppValue && _cpp_searched_vector(args[2].T)
-        found = _cpp_call(ctx, _cpp_in_vector, Any[args[1], args[2]])
+    elseif (f === in || f === ∉) && length(args) == 2 && args[2] isa _CppValue
+        needle, collection = args
+        if _cpp_searched_vector(collection.T)
+            found = _cpp_call(ctx, _cpp_in_vector, args)
+        elseif needle isa _CppValue && needle.T === Char && collection.T <: Tuple{Vararg{Char}}
+            found = _cpp_in_char_tuple(ctx, needle, collection)
+        else
+            return nothing
+        end
         return f === in ? found : _cpp_call(ctx, !, Any[found])
     elseif f === collect && length(args) == 1
         x = _cpp_value(ctx, only(args))
@@ -749,6 +759,15 @@ end
 _cpp_searched_vector(T) = T <: AbstractVector && !(T <: AbstractRange) &&
     (eltype(T) in _CPP_SCALAR_TYPES || eltype(T) === String || _cpp_label_column(T))
 
+function _cpp_in_char_tuple(ctx, needle, collection)
+    item = _cpp_argument!(ctx, needle, false)
+    record = _cpp_held_record(ctx, collection)
+    count = fieldcount(record.T)
+    count == 0 && return _cpp_static_bool(false)
+    comparisons = (_cpp_record_field(ctx, record, index).code * " == " * item.code for index in 1:count)
+    _CppValue("(" * join(comparisons, " || ") * ")", Bool)
+end
+
 # A value known while translating whose operand is still evaluated, as Julia
 # evaluates it, for any effect or error it has.
 function _cpp_static_value(ctx, x, value::Bool)
@@ -1153,6 +1172,51 @@ function _cpp_broadcast_into_matrix!(ctx, destination, source, arrays)
     nothing
 end
 
+function _cpp_character(ctx, character::Char)
+    get!(ctx.helpers.cache, :character_runtime) do
+        push!(ctx.helpers.definitions, raw"""
+#ifndef REACTIVEKERNELS_CPP_CHARACTER_HPP
+#define REACTIVEKERNELS_CPP_CHARACTER_HPP
+namespace rk_cpp {
+struct character {
+  uint32_t bits;
+  const char* representation;
+  bool operator==(character other) const { return bits == other.bits; }
+  bool operator!=(character other) const { return bits != other.bits; }
+};
+}
+#endif
+""")
+        true
+    end
+    bits = string(reinterpret(UInt32, character); base = 10)
+    representation = _cpp_string_literal(repr(character))
+    _CppValue("rk_cpp::character{$(bits)U, $representation}", Char, false, character)
+end
+
+function _cpp_repr(ctx, value)
+    value.T === Char || value.T in _CPP_INTEGER_TYPES || value.T === Bool || return nothing
+    value.literal === nothing || return _cpp_literal(ctx, repr(value.literal))
+    if value.T === Char
+        return _CppValue("$(_cpp_backend_type(ctx, String))(($(value.code)).representation)", String)
+    end
+    if _cpp_is_portable(ctx)
+        _cpp_line!(ctx, "static_cast<void>($(value.code));")
+        text = _cpp_literal(ctx, "\$(repr(...))")
+        return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
+    end
+    _cpp_print_string_helpers!(ctx)
+    printer = value.T <: Unsigned ? "repr_unsigned" : "print_string"
+    _CppValue("rk_cpp::$printer($(value.code))", String)
+end
+
+function _cpp_print_string_helpers!(ctx)
+    get!(ctx.helpers.cache, :print_string_runtime) do
+        push!(ctx.helpers.definitions, _cpp_print_string_runtime())
+        true
+    end
+end
+
 # `"text $x more"`, a string Julia interpolates (`string("text ", x, " more")`):
 # each interpolated value is computed in order, as Julia computes it. The
 # exception runtime builds the message, each number printed as Julia's `print`
@@ -1188,10 +1252,7 @@ function _cpp_interpolation(ctx, ex)
         text = _cpp_literal(ctx, String(take!(template)))
         return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
     end
-    get!(ctx.helpers.cache, :print_string_runtime) do
-        push!(ctx.helpers.definitions, _cpp_print_string_runtime())
-        true
-    end
+    _cpp_print_string_helpers!(ctx)
     isempty(pieces) && return _cpp_literal(ctx, "")
     # The first piece is a `std::string`, so `+` appends each later one.
     _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
@@ -1285,6 +1346,13 @@ inline std::string print_string(double x) { return print_float(x); }
 inline std::string print_string(float x) { return print_float(x); }
 template<class T, typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type = 0>
 std::string print_string(T x) { return std::to_string(x); }
+template<class Integer> std::string repr_unsigned(Integer value) {
+  std::string text(2 + 2 * sizeof(Integer), '0');
+  text[1] = 'x';
+  for (auto index = text.size(); index > 2; value >>= 4)
+    text[--index] = "0123456789abcdef"[value & 15];
+  return text;
+}
 }
 #endif
 """

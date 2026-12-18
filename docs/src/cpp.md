@@ -217,6 +217,14 @@ remain lazy; the first failure stops subsequent work. The default runtime
 throws standard C++ exceptions. Other exception constructors and formatted
 `error` arguments remain unsupported.
 
+Character literals can pass between kernels and helpers. Compare them with
+`==` or `!=`, or test membership in a tuple, as in `direction in ('L', 'U')`.
+This does not add `Char` to the entry's input or output types. In an error
+message, `repr(direction)` includes the quotes and escapes Julia would print.
+`repr` of a signed 32- or 64-bit integer prints decimal digits; for an unsigned
+integer of either width it prints hexadecimal digits with a `0x` prefix and
+leading zeros. Portable entries report only the status.
+
 From 0.1.637, portable `Int64` unit-range loops, including generator sums, can
 prove stable vector accesses in bounds once. Failed or overflowing proofs retain
 per-access checks, preserving lazy branches, early exits and first-error order.

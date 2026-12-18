@@ -25,6 +25,7 @@ struct _CppValue
     literal::Any
 end
 _CppValue(code, T, owned = false) = _CppValue(code, T, owned, nothing)
+_cpp_char_literal(value) = value isa _CppValue && value.literal isa Char ? value.literal : nothing
 _cpp_field_owned(owned::Bool, i) = owned
 _cpp_field_owned(owned::Tuple, i) = owned[i]
 _cpp_common_owned(T, values) = _cpp_is_record(T) ?
@@ -230,6 +231,7 @@ function _cpp_type(T)
     T === UInt32 && return "uint32_t"
     T === Int128 && return "rk_cpp::int128"
     T === Bool && return "bool"
+    T === Char && return "rk_cpp::character"
     T === ComplexF64 && return "std::complex<double>"
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
@@ -249,6 +251,7 @@ function _cpp_type(T)
 end
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
+    x isa Char && return _cpp_character(ctx, x)
     x isa Int128 && return _cpp_int128_literal(ctx, x)
     if x isa Integer
         typeof(x) in _CPP_INTEGER_TYPES || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
@@ -427,7 +430,8 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         declaration = (_stored_array(operand.T) || _cpp_is_table(operand.T)) && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         # A callee only reads a table (`cpp_tables.jl`).
-        child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned)
+        child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned,
+                                       rebound ? nothing : _cpp_char_literal(operand))
         _cpp_pass_storage!(child, operand.code, binding, _cpp_reads_last(reads, name, operand.T),
                            _cpp_field_indices(reads, name, operand.T))
         haskey(reads.fields, name) || _cpp_end_field_expiry!(child, operand)
@@ -479,7 +483,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
         push!(ctx.ownership.built, code)
-    _CppValue(code, T, owned)
+    _CppValue(code, T, owned, isempty(child.returns) ? _cpp_char_literal(value) : nothing)
 end
 
 _cpp_returns_nothing(value) = value isa _CppValue && value.T === Nothing
@@ -567,6 +571,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     sub.locals[_CPP_LAST_READS_KEY] = reads
     value = _cpp_body!(sub, body; result = true, functions = true)
     _cpp_unstored(value) && return :function
+    isempty(sub.returns) && _cpp_char_literal(value) !== nothing && return :function
     types = Any[v.T for v in sub.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
@@ -2726,6 +2731,8 @@ function _cpp_type_test(ctx, f, args)
         length(args) == 2 && all(a -> a isa Type, args) || _cpp_error(ctx,
             "`", f, "` of operands that are not types known while translating is not translated yet")
         return _cpp_static_bool(f(args...))
+    elseif f in (===, !==, ==, !=) && length(args) == 2 && all(arg -> _cpp_char_literal(arg) !== nothing, args)
+        return _cpp_static_bool(f(args[1].literal, args[2].literal))
     elseif (f === (===) || f === (!==) || f === (==) || f === (!=)) && length(args) == 2 &&
            all(a -> a isa Type, args)
         return _cpp_static_bool(f(args...))
@@ -3946,7 +3953,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         for (i, output) in enumerate(recipe.outputs)
             id = canon_id(plan.graph, output.id)
             if length(recipe.outputs) == 1
-                values[id] = _CppValue(name, value.T, value.owned)
+                values[id] = _CppValue(name, value.T, value.owned, _cpp_char_literal(value))
             elseif _cpp_is_record(value.T)
                 values[id] = _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i),
                                        _cpp_field_owned(value.owned, i))
