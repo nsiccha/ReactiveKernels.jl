@@ -263,11 +263,11 @@ const TOP = @kernel literal_power_top(x::Vector{Float64}, w::Vector{Float64}) = 
     total::Float64 = sum(e)
 end
 const EXP = @kernel literal_power_exp(x::Vector{Float64}) = begin
-    e = exp.(x) .^ 2
+    e = exp.(x) .^ -2
     total::Float64 = sum(e)
 end
 const EXP_STABLE = @kernel literal_power_exp_stable(x::Vector{Float64}) = begin
-    e = exp.(2 .* x)
+    e = exp.(-2 .* x)
     total::Float64 = sum(e)
 end
 const SCAN = @kernel literal_power_scan(w::Vector{Float64}, xs::Vector{Float64},
@@ -1100,7 +1100,8 @@ end
         @test k(x, w) == prepare(F.TOP; have = (:x, :w), want = :total)(x, w)
         @test kernel_allocations(k, x, w) == 0
         # The stable rewrite still reads the power as the source spells it:
-        # `exp(x)^2` is computed as `exp(2x)`.
+        # `exp(x)^-2` is computed as `exp(-2x)` (a power of 1 or more stays a
+        # power: `_rw_fused_power`).
         k = prepare_nonallocating(F.EXP; have = (:x,), want = :total)
         @test k(x) == prepare(F.EXP_STABLE; have = (:x,), want = :total)(x)
         @test kernel_allocations(k, x) == 0
