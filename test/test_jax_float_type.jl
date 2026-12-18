@@ -341,6 +341,30 @@ end
     total = a > 0 ? sum(k .* 0.5) + sum(k .+ 0.5) + sum((x .> 0) .* 0.25) : sum(x) + a
     return total
 end
+# A reduction of integer or `Bool` entries that reads an identity in place of
+# padding or masked entries: a padded row's `sum` and `prod`, a padded
+# matrix's `sum` along all or one axis, a filtered generator's `sum` and
+# `maximum`. A float identity made the integer value a float.
+@kernel jax_float_count_rows(a::Float64, rows::Vector{Vector{Int}}) = begin
+    terms = plate(rows, Ref(a)) do r, b
+        m = r .* transpose(r)
+        b > 0 ? prod(r) + sum(r .> 0) + sum(m) + sum(sum(m; dims = 1)) + b : exp(b)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel jax_float_float_rows(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    terms = plate(rows, Ref(a)) do r, b
+        b > 0 ? sum(r) * b : exp(b)
+    end
+    total = sum(terms)
+    return total
+end
+@kernel jax_float_count_filter(a::Float64, k::Vector{Int}) = begin
+    total = a > 0 ? sum(k[i] for i in eachindex(k) if k[i] > 1) * 0.5 +
+                    maximum(k[i] for i in eachindex(k) if k[i] < 4) : exp(a)
+    return total
+end
 # A `Float32` program's, in its default (64-bit) module.
 @kernel jax_float32_choice_arm(a::Float32, x::Float32) = begin
     total = a > 0 ? ifelse(isfinite(x), 0.25f0, NaN32) : exp(x) + a
@@ -358,6 +382,12 @@ end
     @test occursin("jnp.where(jnp.isfinite(x), 0.25, jnp.nan)", choice64)
     @test occursin("jnp.where(jnp.isfinite(x), jnp.asarray(0.25, dtype=jnp.float32), jnp.nan)",
                    choice32)
+    # An integer row's `sum` reads an integer in place of its padding, in a
+    # float64 module too; a float row's keeps its float.
+    rows64 = string(jax_source(jax_float_choice_rows; want = :total))
+    @test occursin("jnp.sum(jnp.where((jnp.arange(r.shape[0]) < r_n), r, 0))", rows64)
+    @test occursin("jnp.sum(jnp.where((jnp.arange(r.shape[0]) < r_n), r, 0.0))",
+                   string(jax_source(jax_float_float_rows; want = :total)))
     if !rk_jax_available()
         @test_skip false
     else
@@ -369,7 +399,9 @@ end
                               (jax_float_choice_broadcast, ((1.5, x), (-1.5, x))),
                               (jax_float_choice_rows, ((1.5, rows), (-1.5, rows))),
                               (jax_float_mask_scale, ((1.5, 2.0), (1.5, 0.5), (-1.5, 2.0))),
-                              (jax_float_count_scale, ((1.5, [0, 2, 5], x), (-1.5, [0, 2, 5], x))))
+                              (jax_float_count_scale, ((1.5, [0, 2, 5], x), (-1.5, [0, 2, 5], x))),
+                              (jax_float_count_rows, ((1.5, rows), (-1.5, rows))),
+                              (jax_float_count_filter, ((1.5, [0, 2, 5]), (-1.5, [0, 2, 5]))))
             native = prepare(spec; want = :total)
             src32 = jax_source(spec; want = :total, float_type = Float32)
             src64 = jax_source(spec; want = :total)

@@ -590,6 +590,22 @@ function _jax_padded_reduced(ctx, f, v::_PyVal, neutral::AbstractString)
     x = _jax_bind!(ctx, :padded, v)
     "jnp.where(" * _jax_padded_mask(x) * ", " * x.code * ", " * neutral * ")"
 end
+# The identity that the reduction `f` of `x`'s entries reads in place of padding
+# or masked entries: `float`, the one it reads among floats, unless the entries
+# are integers or `Bool`s. Beside those a float identity would make JAX's value
+# a float, its default float (float64 under 64-bit mode), where Julia's is an
+# integer; a float32 module's lazy branch or loop then refuses it beside a
+# float32 value. `maximum` and `minimum` of integers take the bounds of the
+# entries' dtype, which reads `x` again: it is a name there.
+function _jax_reduction_identity(f, x::_PyVal, float::AbstractString)
+    E = _jax_eltype(x.T)
+    E isa Type && E <: Integer || return float
+    f === sum && return "0"
+    f === prod && return "1"
+    f === maximum || f === minimum || return float
+    E === Bool && return f === maximum ? "False" : "True"
+    "jnp.iinfo(jnp.result_type(" * x.code * "))." * (f === maximum ? "min" : "max")
+end
 
 # The Python keywords and module names an emitted identifier must not take.
 const _JAX_RESERVED = Set{String}(split("""
@@ -3134,9 +3150,14 @@ function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     ctx.host === nothing || return _host_generator_reduce(ctx, f, gen, kwargs)
     values, masks, _ = _jax_generator_values(ctx, gen)
     reduce, neutral = _JAX_GENERATOR_REDUCTIONS[f]
+    E = eltype(values.T)
+    if !isempty(masks)
+        (f === maximum || f === minimum) && E isa Type && E <: Integer && E !== Bool &&
+            (values = _jax_bind!(ctx, :values, values))
+        neutral = _jax_reduction_identity(f, values, neutral)
+    end
     operand = isempty(masks) ? values.code :
         "jnp.where(" * join(masks, " & ") * ", " * values.code * ", " * neutral * ")"
-    E = eltype(values.T)
     result = _PyVal(reduce * "(" * operand * ")", f in (any, all) ? Bool : E)
     for (k, v) in kwargs
         k === :init && f in (sum, prod) ||
@@ -5928,7 +5949,7 @@ function _jax_padded_dims_reduction(ctx::_JaxContext, f, x::_PyVal, k::Int)
     x = _jax_bind!(ctx, :padded, x)
     read = axes & bit == 0 ? x.code :
         "jnp.where(" * _jax_padded_mask(x, bit) * ", " * x.code * ", " *
-        _JAX_REDUCTION_IDENTITIES[f] * ")"
+        _jax_reduction_identity(f, x, _JAX_REDUCTION_IDENTITIES[f]) * ")"
     rest = axes & ~bit
     _PyVal("jnp." * _JAX_AXIS_REDUCTIONS[f] * "(" * read * ", axis=" * string(k - 1) *
            ", keepdims=True)", x.T, false, rest == 0 ? "" : x.extent, "", rest)
@@ -7727,14 +7748,15 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(sum), args::Vector{_PyVal
             _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
             return _PyVal("_rk_chain_sum(" * x.code * ", " * x.extent * ")", eltype(x.T))
         end
-        return _PyVal("jnp.sum(jnp.where(" * _jax_mask(x) * ", " * x.code * ", 0.0))", eltype(x.T))
+        return _PyVal("jnp.sum(jnp.where(" * _jax_mask(x) * ", " * x.code * ", " *
+                      _jax_reduction_identity(sum, x, "0.0") * "))", eltype(x.T))
     end
     # A padded array of rank two or more: its valid entries, along each
     # padded axis.
     length(args) == 1 && !isempty(args[1].extent) && _jax_is_array(args[1].T) &&
         !_jax_ragged(args[1].T) &&
-        return _PyVal("jnp.sum(" * _jax_padded_reduced(ctx, sum, args[1], "0.0") * ")",
-                      eltype(args[1].T))
+        return _PyVal("jnp.sum(" * _jax_padded_reduced(ctx, sum, args[1],
+                          _jax_reduction_identity(sum, args[1], "0.0")) * ")", eltype(args[1].T))
     length(args) == 1 && return _jax_result(sum, args, "jnp.sum(" * args[1].code * ")")
     length(args) == 2 && _jax_fixed_tuple_type(args[2]) !== nothing &&
         return _jax_tuple_fold(ctx, sum, _jax_function_of(args[1]), args[2], nothing)
@@ -7870,7 +7892,8 @@ for (f, name, neutral) in ((prod, "jnp.prod", "1.0"), (maximum, "jnp.max", "-jnp
             return _jax_integer_extremum(ctx, $f, $name, x)
         end
         isempty(x.extent) && return _jax_result($f, args, $name * "(" * _jax_collection_code(x) * ")")
-        _PyVal($name * "(" * _jax_padded_reduced(ctx, $f, x, $neutral) * ")", eltype(x.T))
+        _PyVal($name * "(" * _jax_padded_reduced(ctx, $f, x, _jax_reduction_identity($f, x, $neutral)) *
+               ")", eltype(x.T))
     end
 end
 # `div(a, b)` of integers truncates toward zero, as Julia's does (lowered

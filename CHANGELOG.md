@@ -32,7 +32,16 @@ are recorded in the git history only.
   It was float64 under JAX's 64-bit mode, so as the value of a lazy branch's
   arm it raised `TypeError: cond branches must have equal output types`: a
   beta-binomial density was one such program. A `Float32` program's default
-  module types such a literal as float32 too. Float64 modules are unchanged.
+  module types such a literal as float32 too, and a Float64 module's literals
+  are unchanged.
+- In every `jax_source` module, a reduction of integer or `Bool` entries that
+  reads an identity in place of padding or masked entries (a plate cell row's
+  `sum(r)`, `sum(r .> 0)` or `prod(r)`, a padded matrix's `sum(m; dims = 1)`,
+  `sum(k[i] for i in eachindex(k) if k[i] > 1)`) now gives an integer, as
+  Julia's does. Its float identity (`0.0`, `1.0`, `±jnp.inf`) made the value
+  a float, float64 under JAX's 64-bit mode, which a float32 module's lazy
+  branch refused beside a float32 arm. Float entries read the same identity
+  as before.
 
 ## 0.2.82
 
