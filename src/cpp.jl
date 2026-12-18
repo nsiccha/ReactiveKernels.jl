@@ -1100,6 +1100,15 @@ function _cpp_assign!(ctx, lhs, value)
     elseif lhs isa Expr && lhs.head === :tuple
         name = _cpp_name!(ctx, :unpack)
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
+        if !_cpp_is_record(value.T) && value.T <: AbstractVector
+            # Each target binds its entry in order (`_cpp_destructure_element`).
+            _cpp_pass_storage!(ctx, value.code, name, false)
+            held = _CppValue(name, value.T, value.owned)
+            for (i, target) in enumerate(lhs.args)
+                _cpp_assign!(ctx, target, _cpp_destructure_element(ctx, held, i))
+            end
+            return held
+        end
         _cpp_is_record(value.T) && !_record_struct(value.T) && length(lhs.args) <= length(_cpp_record_types(value.T)) ||
             _cpp_error(ctx, "destructuring ", length(lhs.args), " values from a ", value.T, " is not translated")
         # Each target reads its field once: a record held alone hands each
@@ -2277,6 +2286,36 @@ end
 _cpp_call(ctx, ::_RecordField{Name}, args) where {Name} =
     _cpp_field(ctx, _cpp_value(ctx, only(args)), Name)
 
+# Element `i` of `(a, b, …) = value`, the one Julia binds through
+# `Base.indexed_iterate` (`_kernel_destructure_element`): a tuple's or named
+# tuple's field, a QR factorization's Q and R, an eigendecomposition's values
+# and vectors, and a vector's entry `i`, a `BoundsError` when it is shorter.
+# A struct or a kernel object's value iterates by methods of its own, if any,
+# which are not translated. The plate cell's element reads
+# (`_plate_cell_plan`), a one-name `(a,) = value` (`_kernel_add_first!`), a
+# multi-output recipe of a vector and a source assignment of one read it here.
+function _cpp_destructure_element(ctx, value, i::Int)
+    value = _cpp_value(ctx, value)
+    _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+    T = value.T
+    if _cpp_is_record(T) && !_record_struct(T) && !(T <: KernelObjectValue)
+        n = length(_cpp_record_types(T))
+        i <= n || _cpp_error(ctx, "destructuring ", i, " values from a ", T,
+                             " of ", n, " throws a BoundsError")
+        value = _cpp_held_record(ctx, value)
+        return _CppValue("std::get<$(i-1)>(" * value.code * ")", _cpp_record_type(T, i),
+                         _cpp_field_owned(value.owned, i))
+    elseif T <: AbstractVector
+        return _cpp_call(ctx, getindex, Any[value, _cpp_literal(ctx, Int64(i))])
+    end
+    _cpp_error(ctx, "destructuring a ", T, " iterates it, which has no C++ translation; ",
+               "read its fields or entries by name or position")
+end
+_cpp_call(ctx, ::_KernelDestructureElement{I}, args) where {I} =
+    _cpp_destructure_element(ctx, only(args), I)
+_cpp_call(ctx, ::typeof(_kernel_destructure_first), args) =
+    _cpp_destructure_element(ctx, only(args), 1)
+
 # A kernel object called with values (`lognormal(mu, s)`,
 # `gamma(; shape, scale)`): its `KernelObjectValue`, the `std::tuple` of its
 # parameters. The emission keeps the object under the value's type, so a
@@ -3451,15 +3490,31 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
             pop!(ctx.stack)
             return _cpp_mark_unread_recipes!(ctx, declared, fill(value, length(plan.want)))
         end
-        name = _cpp_name!(ctx, first(recipe.outputs).name)
+        # A vector a multi-output recipe destructures is named for itself, not
+        # for its first entry, which gets a local of its own below.
+        name = _cpp_name!(ctx, length(recipe.outputs) == 1 || _cpp_is_record(value.T) ?
+                          first(recipe.outputs).name : :unpack)
         push!(declared, (length(ctx.lines) + 1, name))
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
         _cpp_pass_storage!(ctx, value.code, name, length(recipe.outputs) == 1 &&
             get(reads, canon_id(plan.graph, only(recipe.outputs).id), 0) == 1)
         for (i, output) in enumerate(recipe.outputs)
-            values[canon_id(plan.graph, output.id)] = length(recipe.outputs) == 1 ?
-                _CppValue(name, value.T, value.owned) :
-                _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i), _cpp_field_owned(value.owned, i))
+            id = canon_id(plan.graph, output.id)
+            if length(recipe.outputs) == 1
+                values[id] = _CppValue(name, value.T, value.owned)
+            elseif _cpp_is_record(value.T)
+                values[id] = _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i),
+                                       _cpp_field_owned(value.owned, i))
+            else
+                # A vector's entries are bound here, in order, as Julia binds
+                # them, so one too short throws whether or not the entry is read.
+                element = _cpp_value(ctx, _cpp_destructure_element(ctx,
+                    _CppValue(name, value.T, value.owned), i))
+                element_name = _cpp_name!(ctx, output.name)
+                push!(declared, (length(ctx.lines) + 1, element_name))
+                _cpp_line!(ctx, "auto " * element_name * " = " * element.code * ";")
+                values[id] = _CppValue(element_name, element.T, element.owned)
+            end
         end
         pop!(ctx.stack)
         check_ready!()

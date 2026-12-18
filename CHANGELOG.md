@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.89
+
+- `cpp_source` and `cpp_entry` translate `(a, b, …) = value` as Julia binds
+  it through `Base.indexed_iterate`, in a plate cell, in a kernel a cell
+  calls, in a kernel body and in recorded source: a tuple's or named tuple's
+  fields, and a vector's entries in order, with a `BoundsError` when the
+  vector is shorter. A plate cell destructuring a call's result, as in
+  `(ratio, total) = rates(k, v)`, was refused with `call to
+  ReactiveKernels._KernelDestructureElement{1}() … has no C++ translation`,
+  and a kernel body or recorded source destructuring a vector did not
+  translate. A struct's own iteration is still refused, now by name.
+
 ## 0.2.88
 
 - A float that a `jax_source(...; float_type = Float32)` module computes with

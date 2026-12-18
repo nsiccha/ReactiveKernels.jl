@@ -119,6 +119,14 @@ reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
 with numerical history; empty sequences execute no cell or step.
 Comparison chains (`lo<=x<=hi`) evaluate shared operands once and short-circuit.
 
+`(a, b, …) = value` binds what Julia binds through `Base.indexed_iterate`
+(0.2.89+), in a plate cell, a kernel it calls, a kernel body or recorded
+source: a tuple's or named tuple's fields, `(Q, R) = qr(A)`, and a vector's
+entries in order. An extra element is dropped; a vector with fewer entries
+throws a `BoundsError`, also when no later line reads the missing one. A
+struct that defines its own `iterate` raises `CppEmissionError`: read its
+fields by name instead.
+
 Construct and call a law or other method-bearing kernel inside a lazy branch
 or loop: `acc += normal(mu, sigma).cdf(x[i])`. A kernel whose loop makes this
 call can itself run inside another kernel's loop. Each
