@@ -202,6 +202,7 @@ function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     T = value.T
     type = _cpp_array_element(ctx, T)
     _cpp_broadcast_axes!(child, cells)
+    _cpp_give_deferred!(child, cells.arrays, rank == 1 ? only(lengths) : "")
     rank == 2 && push!(ctx.features, :matrix)
     # The fill below writes every entry of the result.
     allocated = rank == 2 ? "rk_cpp::filled_matrix<$type>(" * join(lengths, ", ") * ", $type{})" :

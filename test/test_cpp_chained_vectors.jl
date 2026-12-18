@@ -122,13 +122,14 @@ const VECTORS = (; chained_ordered, chained_simplex, chained_named, chained_comp
 
 # The arrays each chain allocates, in its emitted source. Where `cumsum` may
 # not write its operand, or a second dotted operand needs storage, one more.
-const ARRAYS = (chained_ordered = 1, chained_simplex = 4, chained_named = 1,
+const ARRAYS = (chained_ordered = 1, chained_simplex = 3, chained_named = 1,
     chained_comprehension = 1, chained_keyword = 1, chained_nested = 1, chained_recipes = 1,
     chained_reread = 3, chained_recipes_reread = 3, chained_alias = 3, chained_input = 2,
     chained_first = 1, chained_middle = 1, chained_two = 2, chained_range = 1,
     chained_converted = 2, chained_number = 1, chained_literal = 1)
-# The exception runtime tracks an argument just computed, not a local's last read.
-const EXCEPTIONS_ARRAYS = merge(ARRAYS, (chained_named = 2, chained_recipes = 2))
+# The exception runtime tracks an argument just computed, not a local's last
+# read, and gives a `cumsum` that a `vcat` operand reads an array of its own.
+const EXCEPTIONS_ARRAYS = merge(ARRAYS, (chained_named = 2, chained_recipes = 2, chained_simplex = 4))
 # It also refuses a second name for an owned array, as `chained_alias` has.
 vectors(runtime) = runtime === :portable ? VECTORS :
     Base.structdiff(VECTORS, NamedTuple{(:chained_alias,)})
@@ -473,6 +474,78 @@ const REUSE = r"rk_broadcast_output\w* = rk_\w+\.n == rk_broadcast_length\w* \? 
     reused = [occursin(REUSE, s) for s in sources]
     @test reused == [runtime === :portable && name in keys(REUSED) for name in keys(merge(REUSED, KEPT))]
     check_vector_results(merge(REUSED, KEPT), sources, runtime, [0:3; 5; 64; 129]; exact = false)
+end
+
+# A `cumsum` that a lazy `vcat` operand reads directly sums into that operand's
+# part of the `vcat` block, which the loop then reads at each index before it
+# stores there: the snag's simplex transform, an operand at an offset, and the
+# first of two sums (the second has an array of its own).
+@kernel into_simplex(u::Vector{Float64}) = begin
+    result = begin
+        j = eachindex(u)
+        w = u ./ sqrt.(j .* (j .+ 1.0))
+        vcat(0.0, .-(cumsum(w) .+ j .* w))
+    end
+end
+@kernel into_offset(u::Vector{Float64}) = begin
+    result = vcat(u, cumsum(u) .* 0.5, 2.0)
+end
+@kernel into_two(u::Vector{Float64}) = begin
+    result = begin
+        v = u .* 2.0
+        vcat(0.0, cumsum(u) .- cumsum(v) .+ v)
+    end
+end
+# A sum of extent 1 under a longer loop, which repeats its entry, is the last
+# entry of the operand's part, which the loop stores only after its last read.
+@kernel into_singleton(u::Vector{Float64}) = begin
+    result = begin
+        w = u[1:min(1, length(u))]
+        vcat(0.5, cumsum(w) .+ u .+ w)
+    end
+end
+const INTO = (; into_simplex, into_offset, into_two, into_singleton)
+# An integer sum under a floating-point `vcat` takes the broadcast of its own
+# array, and so an array of its own; so does a sum of another element type than
+# a block it is read into (`Float32` or integer sums under a `Float64` `vcat`);
+# a sum over storage only its input holds writes over that storage instead.
+@kernel apart_promoted(u::Vector{Float64}) = begin
+    result = begin
+        k = eachindex(u) .* 2
+        vcat(0.5, cumsum(k) .+ k)
+    end
+end
+@kernel apart_alone(u::Vector{Float64}) = begin
+    result = begin
+        w = u .* 2.0
+        vcat(0.0, cumsum(w) .+ 1.0)
+    end
+end
+@kernel apart_single(u::Vector{Float64}) = begin
+    result = begin
+        w = Float32.(u)
+        vcat(0.0, Float64.(cumsum(w) .+ w))
+    end
+end
+@kernel apart_integer(u::Vector{Float64}) = begin
+    result = begin
+        k = eachindex(u) .* 2
+        vcat(0.5, cumsum(k) .* 0.5 .+ k)
+    end
+end
+const APART = (; apart_promoted, apart_alone, apart_single, apart_integer)
+const INTO_BLOCK = r"rk_cumsum_output\w* = rk_cpp::array<double>\{rk_vcat\w*\.data \+ rk_vcat_before\w* \+ \(rk_broadcast_length\w* - rk_cumsum_output\w*\.n\), "
+const DEFERRED = r"rk_cpp::array<\w+> rk_cumsum_output\w*\{nullptr, "
+
+@testset "C++ cumsum sums into a vcat block: $runtime" for runtime in RUNTIMES
+    kernels = merge(INTO, APART)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
+    portable = runtime === :portable
+    counts = [(name, count(INTO_BLOCK, s), count(DEFERRED, s)) for (name, s) in zip(keys(kernels), sources)]
+    @test counts == [(:into_simplex, 1, 1), (:into_offset, 1, 1), (:into_two, 1, 2), (:into_singleton, 1, 1),
+                     (:apart_promoted, 0, 1), (:apart_alone, 0, 0), (:apart_single, 0, 1),
+                     (:apart_integer, 0, 1)] .|> (c -> portable ? c : (c[1], 0, 0))
+    check_vector_results(kernels, sources, runtime, [0:3; 5; 64; 127:130; 300])
 end
 
 # Static Enzyme through the reused storage, against native Enzyme.
