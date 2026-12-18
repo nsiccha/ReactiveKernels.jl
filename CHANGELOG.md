@@ -22,6 +22,28 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.117
+
+- `(; a, b) = x` written directly in a `@kernel` statement's block now binds
+  `a = x.a` and `b = x.b` as locals, evaluating `x` once, as Julia does. Before,
+  native `prepare` failed with `syntax: invalid assignment location
+  "(((parameters (globalref … a) (globalref … b))),)"`, and `cpp_source`
+  refused the target. The cause is Julia's macro hygiene (1.10 to 1.13), which
+  RK runs on each recipe source: it binds the targets of `(a, b) = x` as locals
+  but qualifies those of `(; a, b) = x`, and of `for (; a, b) in xs`, as
+  globals of the module. RK now writes the plain assignments before that
+  pass, with the rewrite `cpp_source` already applied to helper bodies; both
+  share it (`_split_property_destructuring`). The same forms now work in both
+  places: a target that declares its type (`(; a::Float64) = x`), a `let`
+  binding, and a loop variable (`for (; a, b) in xs`, each target a new local
+  per iteration). Before, `cpp_source` broke the `let` and loop forms in a
+  helper's body. `cpp_source`, `jax_source` and `js_source` emit a kernel
+  block that uses them. A name that is no property of the value raises
+  Julia's error natively, and `cpp_source` refuses it by name (todo
+  `052nxfj`, found while checking snag `rk-cpp-entry-rea-11131c42`).
+  `(; a, b) = f(x)` as a kernel statement of its own, defining two ports, is
+  still refused, as before.
+
 ## 0.2.116
 
 - `cpp_source` (both runtimes) translates `first(v, n)` and `last(v, n)` of a

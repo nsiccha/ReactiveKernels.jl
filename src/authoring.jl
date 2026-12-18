@@ -4640,6 +4640,106 @@ _exact_equal(x, y) = x === y
 
 _has_macrocall(ex) = ex isa Expr && (ex.head === :macrocall || any(_has_macrocall, ex.args))
 
+# `(; a, b) = x` binds `a = x.a` and `b = x.b`, evaluating `x` once, and its
+# value is `x`. A target may declare a type: `(; a::T) = x`. Julia's macro
+# hygiene (1.10 to 1.13) does not bind these targets as locals, as it does the
+# targets of `(a, b) = x`. It qualifies them as globals of the module instead,
+# and lowering then refuses the assignment ("invalid assignment location"). It
+# does the same to `for (; a, b) in xs`. So `_julia_hygiene` writes the plain
+# assignments first, and so does a backend that translates a recorded body
+# (`_cpp_source_body`). A `let` binds its targets in order, each a new local, as
+# its other bindings; a loop binds its entry, and each target in the body as a
+# new local per iteration. A generator's, `global`'s or `const`'s targets stay,
+# for Julia's own lowering.
+function _property_targets(lhs)
+    Meta.isexpr(lhs, :tuple, 1) && Meta.isexpr(lhs.args[1], :parameters) || return nothing
+    targets = lhs.args[1].args
+    !isempty(targets) && all(t -> t isa Symbol || Meta.isexpr(t, :(::), 2) && t.args[1] isa Symbol,
+                             targets) || return nothing
+    targets
+end
+_property_binding(ex) = Meta.isexpr(ex, :(=), 2) && _property_targets(ex.args[1]) !== nothing
+# Each target bound to the property of its name of `slot`.
+_property_reads(lhs, slot) = Any[Expr(:(=), t, Expr(:., slot, QuoteNode(t isa Symbol ? t : t.args[1])))
+                                 for t in _property_targets(lhs)]
+_property_names(lhs) = Set{Symbol}(t isa Symbol ? t : t.args[1] for t in _property_targets(lhs))
+_destructures_properties(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
+    (_property_binding(ex) || any(_destructures_properties, ex.args))
+
+# The statements of `(; a, b) = x`, the last one its value.
+function _property_statements(ex)
+    slot = gensym(:destructured)
+    Any[Expr(:(=), slot, _split_property_destructuring(ex.args[2]));
+        _property_reads(ex.args[1], slot); slot]
+end
+# A binding whose target stays: only its value is rewritten.
+_split_binding_value(b) = Meta.isexpr(b, :(=), 2) ?
+    Expr(:(=), b.args[1], _split_property_destructuring(b.args[2])) : _split_property_destructuring(b)
+
+function _split_property_destructuring(ex)
+    _destructures_properties(ex) || return ex
+    head = ex.head
+    if head === :block
+        out = Any[]
+        for (i, x) in enumerate(ex.args)
+            if _property_binding(x)
+                statements = _property_statements(x)
+                # A statement's value is unused unless it ends the block.
+                append!(out, i == length(ex.args) ? statements : statements[1:end-1])
+            else
+                push!(out, _split_property_destructuring(x))
+            end
+        end
+        return Expr(:block, out...)
+    elseif _property_binding(ex)
+        return Expr(:block, _property_statements(ex)...)
+    elseif head === :let && length(ex.args) == 2
+        bindings = Any[]
+        for b in (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]])
+            if _property_binding(b)
+                slot = gensym(:destructured)
+                push!(bindings, Expr(:(=), slot, _split_property_destructuring(b.args[2])))
+                append!(bindings, _property_reads(b.args[1], slot))
+            else
+                push!(bindings, _split_binding_value(b))
+            end
+        end
+        return Expr(:let, Expr(:block, bindings...), _split_property_destructuring(ex.args[2]))
+    elseif head === :for && length(ex.args) == 2
+        specs = Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : Any[ex.args[1]]
+        out, reads = Any[], Any[]
+        for (i, spec) in enumerate(specs)
+            # `for (; n) in xs, j in 1:n` reads `n` in a later range, before
+            # the body: that one stays.
+            if _property_binding(spec) &&
+                    !any(s -> _kernel_mentions_any(s, _property_names(spec.args[1])), specs[i+1:end])
+                slot = gensym(:entry)
+                push!(out, Expr(:(=), slot, _split_property_destructuring(spec.args[2])))
+                append!(reads, Any[Expr(:local, r) for r in _property_reads(spec.args[1], slot)])
+            else
+                push!(out, _split_binding_value(spec))
+            end
+        end
+        iteration = length(out) == 1 && !Meta.isexpr(ex.args[1], :block) ? only(out) : Expr(:block, out...)
+        return Expr(:for, iteration, Expr(:block, reads..., _split_property_destructuring(ex.args[2])))
+    elseif head === :local && length(ex.args) == 1 && _property_binding(ex.args[1])
+        statements = _property_statements(only(ex.args))
+        return Expr(:block, statements[1], Any[Expr(:local, r) for r in statements[2:end-1]]...,
+                    statements[end])
+    elseif head in (:generator, :filter)
+        return Expr(head, _split_property_destructuring(ex.args[1]),
+                    Any[_split_binding_value(a) for a in ex.args[2:end]]...)
+    elseif head in (:local, :global, :const)
+        return Expr(head, Any[_split_binding_value(a) for a in ex.args]...)
+    end
+    Expr(head, Any[_split_property_destructuring(a) for a in ex.args]...)
+end
+
+# Julia's own hygiene for `ex` in `mod`: locals renamed and free names
+# qualified in `mod`.
+_julia_hygiene(mod::Module, ex) =
+    macroexpand(mod, Expr(Symbol("hygienic-scope"), _split_property_destructuring(ex), mod))
+
 function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
     retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)
     key = (_ExactSource(source), collect(Symbol, names), mod)
@@ -4652,7 +4752,7 @@ function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module
         environment, QuoteNode(name))) for name in names]
     body = Expr(:let, Expr(:block, bindings...), source.args[2])
     runtime_source = Expr(:->, Expr(:tuple, environment, params...), body)
-    qualified = macroexpand(mod, Expr(Symbol("hygienic-scope"), runtime_source, mod))
+    qualified = _julia_hygiene(mod, runtime_source)
     # Hygiene renames the parameters too; the authored names are what the
     # readers of the companion's type and the JAX translation bind (`compile`
     # then spells a gensym among them canonically, the same in every build).
