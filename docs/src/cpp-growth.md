@@ -28,7 +28,8 @@ function of the body may do the appending ([C++ tables, tuples and local
 helpers](cpp-tables.md)).
 
 `out` may start as any new vector, such as `Float64[]`, `zeros(n)`, `copy(v)`,
-a comprehension or a broadcast. The loop may read it, write its entries and
+a comprehension or a broadcast, also behind `sizehint!(Float64[], n)` (0.2.98
+and later), which returns its vector and changes no value. The loop may read it, write its entries and
 assign it another new vector. Each entry is converted to the element type (an
 `InexactError`, status 7, where Julia throws one). In the portable runtime a
 full vector moves to storage twice as large, so `n` appends take time

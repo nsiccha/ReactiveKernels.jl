@@ -52,7 +52,7 @@ end
 # The runtime functions whose work grows with an array or a solve. Every other
 # one reads a fixed number of scalars or entries, or a length.
 const _CPP_LOOPING_CALLS = ("rk_cpp::sum", "rk_cpp::prod", "rk_cpp::filled", "rk_cpp::copy",
-                            "rk_cpp::cumsum_into", "rk_cpp::search_first", "rk_cpp::order_indices",
+                            "rk_cpp::cumsum_into", "rk_cpp::search_first", "rk_cpp::is_sorted", "rk_cpp::order_indices",
                             "rk_cpp::gather_ordered", "rk_cpp::matrix_vector", "rk_cpp::linalg_",
                             "rk_cpp::ode_", "rk_cpp::fft_")
 # Whether `code` runs a loop, itself or in a function it calls. The text of an

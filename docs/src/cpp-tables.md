@@ -38,9 +38,26 @@ a vector, converting each field to the element type.
 A vector of tuples of numbers is ordered by Julia's `isless`: field by
 field, NaN after every number and -0.0 before 0.0. `sort`, `sort!`,
 `sortperm`, `unique`, `searchsortedfirst` and `searchsortedlast` all use this
-order. The `by` keyword of `sort`, `sort!` and `sortperm` computes each key
+order, and so does `issorted` (0.2.98 and later) of a vector of numbers or
+tuples. The `by` keyword of `sort`, `sort!` and `sortperm` computes each key
 once and sorts stably, as Julia's default algorithm does. `sort!` sorts a
 vector of the body in place; `sort!(unique(v))` sorts the new vector.
+
+## Vararg arguments
+
+A call of an `@traceable` method whose last formal is a Vararg one
+(`args...`, `args::T...`, `args::Vararg{T,N} where {N}`; 0.2.98 and later)
+binds the leading formals one to one and the Vararg name to the trailing
+arguments as one tuple, of the length the call gives, as `jax_source` does;
+`N` reads that length. The body reads the tuple with `length(args)`,
+`args[i]`, `for a in args`, and `sum` or `prod` (`sum(length, args; init =
+0)`). Those fold a tuple from the left as Julia does: from `init` or the first
+term, small integers and `Bool` widened to `Int`, each step in the type
+`Base.add_sum` or `Base.mul_prod` gives. `sum` of an empty tuple without
+`init`, which Julia always throws for, raises `CppEmissionError`. A call with
+array arguments makes a tuple of arrays, which needs the portable runtime (see
+the end of this page). `break` and `continue` in a loop over the tuple are not
+translated yet, nor is `findfirst`, whose `nothing` has no C++ value.
 
 ## Dict and Set
 
