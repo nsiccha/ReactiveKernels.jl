@@ -58,7 +58,7 @@ end
 @kernel js_dot_inv(x::Vector{Float64}) = begin y = inv.(exp.(x)) end
 @kernel js_dot_div(x::Vector{Float64}, s::Float64) = begin y = s ./ exp.(x) end
 @kernel js_dot_div_unit(x::Vector{Float64}, s::Float64) = begin y = s ./ (1.0 .* exp.(x)) end
-@kernel js_dot_pow(x::Vector{Float64}) = begin y = exp.(x) .^ 2 end
+@kernel js_dot_pow(x::Vector{Float64}) = begin y = exp.(x) .^ -2 end
 @kernel js_dot_sqrt(x::Vector{Float64}) = begin y = sqrt.(exp.(x)) end
 # The other routes a broadcast takes: a matrix, a reduction, and plate cells
 # over numbers and over ragged rows.

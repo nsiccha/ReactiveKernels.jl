@@ -1011,6 +1011,61 @@ end
 _partial_written_literal(r::Recipe) =
     isempty(r.inputs) && r.op isa _KernelSourceOp && r.source isa Number
 
+# A law's support check inside a branch arm (`x <= 0 ? -Inf : density`, its
+# `x` an observation) reads and compares that observation in every cell of
+# every call, though binding knows its outcome in every cell. The arm reads
+# instead `if flag && x <= 0`, over one more argument: binding computes the
+# condition in every cell as one more speculative node of the arm, keyed
+# `(:arm_held, …)`, and keeps of it only whether any cell takes it
+# (`_partial_held_value`), one `Bool` every cell shares. In every cell
+# `flag && condition` is the condition: either it holds there, and so does
+# `flag`, or it does not. The summed plate factor pass decides a shared first
+# operand of `&&` once per call (`_spf_term`), so when no cell is off the
+# support its factored loop reads nothing for the check. Which branches read a
+# flag follows from the arm's graph and which of its inputs are bound, never
+# from the data; the flag's value is a run-time input, and the code reading it
+# does not change with it. A condition that throws in some cell keeps its arm
+# as it was, as any speculative node does.
+_partial_held_key(key) = key isa Tuple && !isempty(key) &&
+    (first(key) === :arm_held || _partial_held_key(last(key)))
+
+_partial_held_value(speculative, inner::Plan, v::Value, data) =
+    data isa AbstractArray{Bool} && begin
+        producer = get(inner.producer, canon_id(inner.graph, v.id), nothing)
+        producer !== nothing && _partial_held_key(get(speculative, producer.id, nothing))
+    end
+
+# The residual arm recipe `q`, a lazy branch whose condition reads only the
+# values `known` (bound, or cached by binding): the ids its condition reads,
+# its condition, and an operation over `q`'s inputs and one more, the flag,
+# that branches on `flag && condition`; `nothing` for any other recipe.
+function _partial_held_branch(q::Recipe, g, known::Set{ValueId})
+    q.op isa _KernelSourceOp && length(q.outputs) == 1 || return nothing
+    native = getfield(q.op, :f)
+    native isa _KernelBranch || return nothing
+    CI = typeof(native).parameters[1]
+    isempty(CI) && return nothing
+    ids = ValueId[canon_id(g, q.inputs[i].id) for i in CI]
+    _all_of(id -> id in known, ids) || return nothing
+    parts = _kernel_branch_parts(q.source)
+    parts === nothing && return nothing
+    names = _recipe_source_names(q)
+    length(names) == length(q.inputs) && allunique(names) || return nothing
+    spelled = Set{Symbol}(names)
+    _source_symbols!(spelled, q.source)
+    flag = :held
+    while flag in spelled
+        flag = Symbol(flag, :_)
+    end
+    condition, then_arm, else_arm = parts
+    body = Expr(:if, Expr(:&&, flag, condition), then_arm, else_arm)
+    op = _partial_source_op(Symbol(kernel_sourceop_token(q.op)), :_held,
+                            Symbol[names..., flag], body,
+                            _kernel_endpoint_source_module(q.op))
+    op === nothing && return nothing
+    (; ids, condition = getfield(native, :condition), source = condition, op, body)
+end
+
 # Inline endpoints and sequential arm bindings already have an authored graph.
 # Its dependency edges distinguish bound expressions from live locals without
 # speculating across lexical scope. Lift its pure data-only prefix into the
@@ -1079,21 +1134,42 @@ Base.@nospecializeinfer function _partial_speculate_graph_arm!(nodes, plans, nam
         available[canon_id(arm.graph, only(q.outputs).id)] = slot
     end
     ag = arm.graph
+    # Support checks on bound or cached values read a flag (see above).
+    known = Set{ValueId}(canon_id(ag, v.id) for v in arm.have if reads[positions[v.name::Symbol]])
+    union!(known, (canon_id(ag, v.id) for v in frontier))
+    held = Dict{Int,Any}()
+    for q in residual
+        key = (:arm_held, r.id, getfield(leaf, :path), q.id)
+        _untyped(key) in refused && continue
+        branch = _partial_held_branch(q, ag, known)
+        branch === nothing && continue
+        slot = count + length(nodes) + 1
+        push!(names, _kernel_split_placeholder(slot))
+        push!(nodes, (; inputs = Int[available[id] for id in branch.ids],
+                        native = branch.condition, source = branch.source, key))
+        held[q.id] = (; branch, slot)
+    end
     copied = Graph(copy(ag.values), copy(ag.recipes), copy(ag.producers),
                    copy(ag.aliases), ag.version, nothing, copy(ag.checks))
     renamed = Dict(canon_id(ag, v.id) => value!(copied,
         names[available[canon_id(ag, v.id)]], valtype(v)) for v in frontier)
+    flags = Dict(id => value!(copied, names[h.slot], Bool) for (id, h) in held)
     mapped(v) = get(renamed, canon_id(ag, v.id), v)
-    recipes = Recipe[Recipe(q.id, Tuple(mapped(v) for v in q.inputs), q.outputs,
-        q.op, q.cost, nothing, false, q.source) for q in residual]
+    recipes = Recipe[haskey(held, q.id) ?
+        Recipe(q.id, (Tuple(mapped(v) for v in q.inputs)..., flags[q.id]), q.outputs,
+               held[q.id].branch.op, q.cost, nothing, false, held[q.id].branch.body) :
+        Recipe(q.id, Tuple(mapped(v) for v in q.inputs), q.outputs,
+               q.op, q.cost, nothing, false, q.source) for q in residual]
     prepend!(recipes, written)
     template = Plan(copied, arm.have, arm.want, arm.recipes, arm.producer,
                     arm.cost, arm.candidates)
-    cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)...],
+    flag_values = Value[flags[q.id] for q in residual if haskey(held, q.id)]
+    cut = _partial_subplan(template, Value[arm.have..., mapped.(frontier)..., flag_values...],
                           Value[mapped(v) for v in arm.want], recipes)
     native = _partial_arm_function(cut)
     indices = Tuple(vcat([positions[v.name::Symbol] for v in arm.have],
-                         _runtime_collect(available[canon_id(ag, v.id)] for v in frontier)))
+                         _runtime_collect(available[canon_id(ag, v.id)] for v in frontier),
+                         Int[held[q.id].slot for q in residual if haskey(held, q.id)]))
     plans[getfield(leaf, :path)] = (; native, positions = indices, spec = cut)
     mapping[getfield(leaf, :source)] = Expr(:call, QuoteNode(native), (names[i] for i in indices)...)
     nothing
@@ -1810,6 +1886,11 @@ Base.@nospecializeinfer function _partial_plate_recipe(
         if data isa Ref
             push!(cache_names, v.name)
             push!(cache_data, data[])
+            push!(atomic, length(keep) + length(cache_data))
+        elseif _partial_held_value(analysis.speculative, inner, v, data)
+            # Whether any cell takes a support check (`_partial_held_branch`).
+            push!(cache_names, v.name)
+            push!(cache_data, any(data))
             push!(atomic, length(keep) + length(cache_data))
         elseif _partial_nested_cacheable(eltype(data))
             push!(cache_names, v.name)

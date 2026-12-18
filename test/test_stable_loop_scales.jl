@@ -91,6 +91,51 @@ end
     return total
 end
 
+# A scale an inlined call computes, the callee declaring the `Float64` the
+# caller's `Real` does not prove: the call keeps its argument check and passes
+# its result on through `identity` boundaries (`s.checked_call`), as RKPPL's
+# link of a sampled positive scale does.
+@kernel checked_exp(u::Float64) = begin
+    s = exp(u)
+    return s
+end
+
+@kernel called_divisor(u::Real, x::Vector{Float64}) = begin
+    s = checked_exp(u)
+    cells = plate(x) do xi
+        xi / s
+    end
+    total = sum(cells)
+    return total
+end
+
+# The same scale as a declared Float64 port's unit product.
+@kernel called_unit_divisor(u::Real, m::Float64, x::Vector{Float64}) = begin
+    s = 1.0 * checked_exp(u)
+    cells = plate(x) do xi
+        log1p(((xi - m) / s)^2)
+    end
+    total = sum(cells)
+    return total
+end
+
+# The same scale divided in an arm of a law's guard on its parameters, as a
+# Student-t law guards `nu > 0 && scale > 0`: only the cells of the plate's
+# copy where the reciprocal is finite read it.
+@kernel guarded_term(x::Float64, scale::Float64) = begin
+    out = scale > 0 ? log1p((x / scale)^2) : -Inf
+    return out
+end
+
+@kernel called_guarded_divisor(u::Real, x::Vector{Float64}) = begin
+    s = checked_exp(u)
+    cells = plate(x) do xi
+        guarded_term(xi, s)
+    end
+    total = sum(cells)
+    return total
+end
+
 function inventory(ast)
     heads = Dict{Symbol,Int}()
     scales = Int[]
@@ -165,6 +210,68 @@ end
         @test k(0.3, x) ≈ expected
         @test du ≈ -expected
         @test dx ≈ fill(3exp(-0.3), length(x))
+    end
+end
+
+@testset "a scale behind an inlined call's argument check is read through it" begin
+    x = [0.25, 0.5, 1.0]
+    for (kernel, args, oracle) in
+            ((called_divisor, (x,), (u, x) -> sum(x) * exp(-u)),
+             (called_unit_divisor, (0.2, x), (u, m, x) -> sum(log1p(((xi - m) * exp(-u))^2) for xi in x)))
+        k = prepare(kernel)
+        literal = prepare(kernel; simplify = false)
+        # The call keeps its boundary, and the cells read one reciprocal
+        # computed before their loop.
+        @test occursin("checked_call", string(code_expr(literal)))
+        @test occursin("checked_call", string(code_expr(k)))
+        report = inventory(code_expr(k))
+        @test report.scales == [0]
+        @test report.unscaled == 0
+        @test isempty(inventory(code_expr(literal)).scales)
+        for u in (-2.0, 0.3, 3.0)
+            @test k(u, args...) ≈ oracle(u, args...)
+            @test k(u, args...) ≈ literal(u, args...)
+            du = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                Enzyme.Active(u), map(Enzyme.Const, args)...)[1][1]
+            dl = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(literal), Enzyme.Active,
+                Enzyme.Active(u), map(Enzyme.Const, args)...)[1][1]
+            @test du ≈ dl
+        end
+        # The argument check still runs.
+        @test_throws Exception k(1, args...)
+    end
+end
+
+@testset "a scale divided in an arm of a guard on it is read in the copy where it is finite" begin
+    x = [0.25, 0.5, 1.0]
+    k = prepare(called_guarded_divisor)
+    literal = prepare(called_guarded_divisor; simplify = false)
+    report = inventory(code_expr(k))
+    @test !isempty(report.scales) && all(==(0), report.scales)
+    @test !isempty(report.versions)
+    @test report.unscaled == 0
+    @test isempty(inventory(code_expr(literal)).scales)
+    oracle(u) = exp(u) > 0 ? sum(log1p((xi * exp(-u))^2) for xi in x) : -Inf
+    gradient(kernel, u) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(kernel), Enzyme.Active,
+        Enzyme.Active(u), Enzyme.Const(x))[1][1]
+    for u in (-2.0, 0.3, 3.0)
+        @test k(u, x) ≈ oracle(u)
+        @test k(u, x) ≈ literal(u, x)
+        @test gradient(k, u) ≈ gradient(literal, u)
+    end
+    # Where the scale underflows the guard fails (-800), and where its
+    # reciprocal overflows the plate's other copy runs (-709.5: each cell's
+    # residual overflows, as the literal's does). Where the scale overflows,
+    # the literal's reverse is NaN and the stable division's is the slope of
+    # a vanishing residual, as before the guard.
+    @test k(-800.0, x) == literal(-800.0, x) == -Inf
+    @test gradient(k, -800.0) === gradient(literal, -800.0) === 0.0
+    @test k(-709.5, x) == literal(-709.5, x) == Inf
+    stable, authored = gradient(k, -709.5), gradient(literal, -709.5)
+    @test isnan(authored) ? isnan(stable) : stable == authored
+    for u in (705.0, 800.0)
+        @test k(u, x) == literal(u, x) == 0.0
+        @test gradient(k, u) == 0.0
     end
 end
 

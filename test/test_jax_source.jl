@@ -1241,7 +1241,7 @@ end
 end
 @kernel jax_stable_dotted_powers(a::Vector{Float64}) = begin
     v = exp.(a)
-    total = sum(sqrt.(v)) + sum(v .^ 2) + sum(v .- 1)
+    total = sum(sqrt.(v)) + sum(v .^ -2) + sum(v .- 1)
     return total
 end
 # A lazy arm's read of a value computed before the branch, as native rewrites
@@ -1251,12 +1251,12 @@ end
     total = a > 0 ? log1p(-p) : log(p)
     return total
 end
-# Powers of an exponential: the stable `_rk_pow_of(exp, a, Val(2))` reads its
+# Powers of an exponential: the stable `_rk_pow_of(exp, a, Val(-2))` reads its
 # method's `where` parameter `k`; `sqrt(exp(a))` is `exp(a / 2)`, finite at
 # a = 800, where `exp(a)` overflows.
 @kernel jax_stable_square(a::Float64) = begin
     v = exp(a)
-    total = v^2 + sqrt(v)
+    total = v^-2 + sqrt(v)
     return total
 end
 @kernel jax_stable_sqrt(a::Float64) = begin
@@ -2539,7 +2539,7 @@ end
         a = [300.0, -3.0, 0.5]
         r = rk_jax_evaluate(dotted_powers, "kernel", (a,); grad = true)
         @test r.value ≈ prepare(jax_stable_dotted_powers; have = (:a,), want = :total)(a) rtol = 1e-12
-        @test r.grad ≈ exp.(a ./ 2) ./ 2 .+ 2 .* exp.(2 .* a) .+ exp.(a) rtol = 1e-10
+        @test r.grad ≈ exp.(a ./ 2) ./ 2 .- 2 .* exp.(-2 .* a) .+ exp.(a) rtol = 1e-10
     end
     if rk_jax_available()
         native_across = prepare(jax_stable_across; have = (:a,), want = :total)
@@ -2558,7 +2558,7 @@ end
         square = jax_source(jax_stable_square; have = (:a,), want = :total)
         r = rk_jax_evaluate(square, "kernel", (1.0,); grad = true)
         @test r.value ≈ prepare(jax_stable_square; have = (:a,), want = :total)(1.0) rtol = 1e-12
-        @test only(r.grad) ≈ 2 * exp(2.0) + exp(0.5) / 2 rtol = 1e-12
+        @test only(r.grad) ≈ -2 * exp(-2.0) + exp(0.5) / 2 rtol = 1e-12
         root = jax_source(jax_stable_sqrt; have = (:a,), want = :total)
         r = rk_jax_evaluate(root, "kernel", (800.0,); grad = true)
         @test r.value ≈ prepare(jax_stable_sqrt; have = (:a,), want = :total)(800.0) rtol = 1e-12
