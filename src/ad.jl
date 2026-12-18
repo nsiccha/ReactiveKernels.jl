@@ -682,12 +682,130 @@ end
         # exactly the per-element read `getindex` performs after its bounds
         # check, so the values and the differentiated form are unchanged.
         # Several axes run nested loops (`_ad_na_fill!`).
+        _ad_na_direct(cache, instantiated) && return _ad_na_direct_fill!(cache, instantiated)
+        _ad_na_columns(cache, instantiated) && return _ad_na_column_fill!(cache, instantiated)
         f, args_tuple, hoisted = _ad_na_broadcast_hoisted(instantiated)
         return _ad_na_fill!(cache, f, args_tuple, hoisted, instantiated,
                             Base.axes(instantiated))
     end
     # Read-only slot (`_ad_na_cache_driver`): another shape's result is not kept.
     return Base.Broadcast.materialize(bc)
+end
+
+# A broadcast none of whose array operands is extruded: each has the
+# destination's axes (and does not share memory with it unless it is the
+# destination, `_direct_operands`), and each reads fast by a linear index. Every
+# cell then reads each operand at the destination's own linear index, so one
+# loop over `eachindex(cache)` fills it (`_direct_fill!`, the loop the vector
+# softplus takes outside AD). Base's per-element read instead derives each
+# operand's index again on every element from whether its length along each
+# axis is 1 (`Base.Broadcast.newindex`): under reverse-mode Enzyme, which
+# cannot tell that no store of the program changes those lengths, that kept
+# one comparison per element and operand on its tape (`Enzyme.API.printperf!`:
+# `Caching instruction %… = icmp eq i64 %arraylen…, 1`). The values each cell
+# computes are those of the loop it replaces.
+@inline _ad_na_direct(cache, bc::Base.Broadcast.Broadcasted) =
+    cache isa Array && _direct_operands(cache, Base.axes(cache), bc.args) &&
+    _ad_na_linear_operands(bc.args)
+@inline _ad_na_linear_operands(::Tuple{}) = true
+@inline _ad_na_linear_operands(args::Tuple) =
+    _ad_na_linear_operand(first(args)) && _ad_na_linear_operands(Base.tail(args))
+@inline _ad_na_linear_operand(x::AbstractArray) = IndexStyle(x) isa IndexLinear
+@inline _ad_na_linear_operand(x::Base.Broadcast.Broadcasted) = _ad_na_linear_operands(x.args)
+@inline _ad_na_linear_operand(x) = true
+@inline _ad_na_direct_fill!(cache::Array, bc::Base.Broadcast.Broadcasted) =
+    _direct_fill!(cache, _direct_hoist(bc), eachindex(cache))
+
+# A broadcast over two or more axes whose array operands are extruded only
+# where their type says so: each is either an array of no more axes than the
+# destination, with the destination's axes along its own (a vector against a
+# matrix's columns, `x .* A`), read fast by a linear index; or a row of the
+# destination's second axis (`v'`, `transpose(v)`, `A .* v'`). One loop per
+# axis after the first visits the destination's columns; at each, a row's
+# entry is read once, before the column's loop, and every other operand is
+# read in that loop at its own linear index of the column's entry
+# (`_ADColumn`). Base's per-element read reads a row again at every entry and
+# derives every operand's index from whether its length along each axis is 1
+# (`Base.Broadcast.newindex`). Reverse-mode Enzyme then also accumulated the
+# row's adjoint in memory at every entry, a load and a store to the same
+# address, each waiting on the one before, and kept the per-element length
+# tests on its tape; here the row's adjoint
+# is a sum over the column's loop and is added to the row's shadow once a
+# column. Each cell's values are those of the loop it replaces; derivatives
+# agree to rounding (the row's adjoint is summed in another order).
+@inline _ad_na_columns(cache, bc::Base.Broadcast.Broadcasted) =
+    cache isa Array && ndims(cache) >= 2 &&
+    _ad_na_column_operands(cache, Base.axes(cache), bc.args)
+@inline _ad_na_column_operands(cache, ax, ::Tuple{}) = true
+@inline _ad_na_column_operands(cache, ax, args::Tuple) =
+    _ad_na_column_operand(cache, ax, first(args)) &&
+    _ad_na_column_operands(cache, ax, Base.tail(args))
+@inline _ad_na_column_operand(cache, ax, ::Union{Number,Ref,AbstractArray{<:Any,0}}) = true
+@inline _ad_na_column_operand(cache, ax, x::Base.Broadcast.Broadcasted) =
+    _ad_na_column_operands(cache, ax, x.args)
+@inline _ad_na_column_operand(cache, ax, x::LinearAlgebra.AdjOrTransAbsVec) =
+    length(ax) == 2 && Base.axes(x, 2) == ax[2] && !Base.mightalias(cache, x)
+@inline _ad_na_column_operand(cache, ax, x::AbstractArray{<:Any,M}) where {M} =
+    M <= length(ax) && IndexStyle(x) isa IndexLinear &&
+    Base.axes(x) == ntuple(d -> ax[d], Val(M)) &&
+    (x === cache || !Base.mightalias(cache, x))
+@inline _ad_na_column_operand(cache, ax, x) = false
+
+# An operand's entries along one column: `x[offset + i]` is its entry at the
+# column's `i`-th one.
+struct _ADColumn{A}
+    x::A
+    offset::Int
+end
+Base.@propagate_inbounds _direct_at(c::_ADColumn, i) = c.x[c.offset + i]
+# The column at `J` (its indices along the axes after the first) of each
+# operand; `sizes` are the destination's.
+@inline _ad_na_column(x::Base.Broadcast.Broadcasted, J, sizes) =
+    _DirectCall(x.f, _ad_na_column_args(x.args, J, sizes))
+@inline _ad_na_column_args(::Tuple{}, J, sizes) = ()
+@inline _ad_na_column_args(args::Tuple, J, sizes) =
+    (_ad_na_column(first(args), J, sizes), _ad_na_column_args(Base.tail(args), J, sizes)...)
+@inline _ad_na_column(x::Union{Ref,AbstractArray{<:Any,0}}, J, sizes) = _direct_hoist(x)
+@inline _ad_na_column(x::Number, J, sizes) = x
+@inline _ad_na_column(x::LinearAlgebra.AdjOrTransAbsVec, J, sizes) =
+    _DirectScalar(@inbounds x[1, J[1]])
+@inline _ad_na_column(x::AbstractArray{<:Any,M}, J, sizes) where {M} =
+    _ADColumn(x, _ad_na_column_offset(Val(M), J, sizes))
+# The linear offset of entry `(1, J[1], …, J[M-1])` of an array with the first
+# `M` of `sizes`: an operand with fewer axes than the destination repeats
+# along the rest.
+@inline _ad_na_column_offset(::Val{1}, J, sizes) = 0
+@inline _ad_na_column_offset(::Val{M}, J, sizes) where {M} =
+    _ad_na_column_offset(Val(M - 1), J, sizes) +
+    (J[M - 1] - 1) * prod(ntuple(d -> sizes[d], Val(M - 1)))
+
+# Inlined, as `_ad_na_fill!` is: called out of line, the `Broadcasted` would
+# pass through a stack slot holding active and bound (`Const`) arrays together,
+# and static activity analysis rejects the constant arrays stored into it
+# (`EnzymeRuntimeActivityError`: constant memory stored to a differentiable
+# variable; Enzyme.jl 0.13.225).
+@generated function _ad_na_column_fill!(dest::Array{T,N},
+        bc::Base.Broadcast.Broadcasted) where {T,N}
+    outer = [Symbol(:j_, d) for d in 2:N]
+    body = quote
+        J = ($(outer...),)
+        cell = _ad_na_column(bc, J, sizes)
+        offset = _ad_na_column_offset(Val(N), J, sizes)
+        @inbounds for i in 1:sizes[1]
+            dest[offset + i] = _direct_at(cell, i)
+        end
+    end
+    for d in 2:N     # the second axis innermost
+        body = :(for $(outer[d - 1]) in 1:sizes[$d]
+            $body
+        end)
+    end
+    quote
+        Base.@_inline_meta
+        sizes = size(dest)
+        $body
+        dest
+    end
 end
 
 # AD-only plain-`+`/`-` array application into an owned cache slot. The
@@ -714,6 +832,7 @@ end
         # as the materialize loop above: the 1.12 per-element `Broadcasted`
         # allocation survives `@inbounds` under `--check-bounds=yes`. Several
         # axes run nested loops (`_ad_na_fill!`).
+        _ad_na_direct(cache, instantiated) && return _ad_na_direct_fill!(cache, instantiated)
         f, args_tuple, hoisted = _ad_na_broadcast_hoisted(instantiated)
         return _ad_na_fill!(cache, f, args_tuple, hoisted, instantiated,
                             Base.axes(instantiated))

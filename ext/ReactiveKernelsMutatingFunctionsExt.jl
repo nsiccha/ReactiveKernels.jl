@@ -900,6 +900,90 @@ end
     cache
 end
 
+# A gather by one index per axis of a strided array, at least two of them, each
+# a scalar, range, colon or integer vector (`x[pid, 1]`, `W[qid, :]`): nested
+# loops over the result's axes read `x` at the indexed entries into the cache,
+# in the result's memory order, as `x[i1, …, iN]` does. Before, these went
+# through a view and Base's `copyto!`, which iterates such a view with paired
+# Cartesian iterators: reverse-mode Enzyme cannot count that loop's trips, so it
+# kept the iteration state of every element in a cache grown by `realloc` on
+# every gradient, and Base copied the source first wherever it might share
+# memory with the cache. Every index is checked before any entry is read, and an
+# index outside `x` throws the `BoundsError` of `x[i1, …, iN]`. A Bool index, a
+# count of indices other than the rank, or a cache whose axes differ from the
+# result's take the previous path.
+@inline function _gather!(cache::Array{T}, x::StridedArray{T,N},
+        i1::ReactiveKernels._LaneIndex, i2::ReactiveKernels._LaneIndex,
+        rest::Vararg{ReactiveKernels._LaneIndex,M}) where {T,N,M}
+    idx = (i1, i2, rest...)
+    N == M + 2 || return _gather_slow!(cache, x, idx...)
+    any(i -> i isa AbstractArray{Bool}, idx) && return _gather_slow!(cache, x, idx...)
+    I = to_indices(x, idx)
+    axes(cache) == Base.index_shape(I...) || return x[idx...]
+    _axis_indices_inbounds(x, I) || throw(BoundsError(x, I))
+    _gather_axes!(cache, x, I)
+end
+
+# Whether every entry of every index lies on its axis of `x`, with integer
+# comparisons only (per-element `checkbounds` allocates under reverse-mode
+# Enzyme on Julia 1.12, as noted for the lane gathers below).
+@inline _axis_indices_inbounds(x, I::Tuple) = _axis_indices_inbounds(x, I, Val(1))
+@inline _axis_indices_inbounds(x, ::Tuple{}, ::Val) = true
+@inline function _axis_indices_inbounds(x, I::Tuple, ::Val{d}) where {d}
+    _axis_index_inbounds(size(x, d), first(I)) &&
+        _axis_indices_inbounds(x, Base.tail(I), Val(d + 1))
+end
+@inline _axis_index_inbounds(n::Int, i::Integer) = 1 <= i <= n
+@inline _axis_index_inbounds(n::Int, i::Base.Slice) = length(i) == n
+@inline _axis_index_inbounds(n::Int, i::AbstractRange{<:Integer}) =
+    isempty(i) || (1 <= minimum(i) && maximum(i) <= n)
+@inline function _axis_index_inbounds(n::Int, i::AbstractVector{<:Integer})
+    @inbounds for k in eachindex(i)
+        j = i[k]
+        1 <= j <= n || return false
+    end
+    true
+end
+
+# The loops: one per non-scalar index, the first index innermost, so the cache
+# is written in memory order; a scalar index is read once. Where `x` reads fast
+# by a linear index (an `Array`, a contiguous view, or a reshape of either, as a
+# parameter is), each loop adds its axis's part of the linear index of the entry
+# it reads, `(i_d - 1) * stride_d`; a reshape would otherwise turn every
+# subscript back into a linear index with an integer division.
+@generated function _gather_axes!(cache::Array, x::AbstractArray, I::Tuple)
+    N = length(I.parameters)
+    loops = Int[d for d in 1:N if !(I.parameters[d] <: Integer)]
+    linear = IndexStyle(x) isa IndexLinear
+    k(d) = Symbol(:k_, d)
+    j(d) = d in loops ? :(@inbounds I[$d][$(k(d))]) : :(I[$d])
+    # Linear index: offsets accumulated from the outermost axis inwards.
+    o(d) = Symbol(:o_, d)
+    s(d) = Symbol(:s_, d)
+    read = linear ? :(x[$(o(1))]) : :(x[$(map(j, 1:N)...)])
+    body = :(@inbounds cache[c += 1] = $read)
+    for d in 1:N     # innermost axis first; each wraps the axes inside it
+        if linear
+            body = :(let $(o(d)) = $(o(d + 1)) + ($(j(d)) - 1) * $(s(d))
+                $body
+            end)
+        end
+        if d in loops
+            body = :(for $(k(d)) in 1:length(I[$d])
+                $body
+            end)
+        end
+    end
+    strides = [:($(s(d)) = $(d == 1 ? 1 : :($(s(d - 1)) * size(x, $(d - 1))))) for d in 1:N]
+    quote
+        $(strides...)
+        $(o(N + 1)) = 1
+        c = 0
+        $body
+        cache
+    end
+end
+
 # Partitioned-plate lane gathers: `x[lanes]` elementwise into the cache, or a
 # fill when the argument is a singleton (the twin's indexed-view branch).
 # The guards mirror the twin's branch order exactly — the singleton check
