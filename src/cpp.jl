@@ -2078,6 +2078,7 @@ function _cpp_expr(ctx, ex)
             end
             return _cpp_generator_sum(ctx, ex.args[generator], initial)
         end
+        f === Tuple && generator == 2 && length(ex.args) == 2 && return _cpp_tuple_generator(ctx, ex.args[2])
         # A declared-type check is proved from its operands' types and reads
         # no runtime value: it neither binds an operand nor ends its storage.
         if f === _input_check || _authored_check(f)
@@ -2135,6 +2136,7 @@ function _cpp_expr(ctx, ex)
         result = f === stack ? _cpp_stack(ctx, args, kw) :
             f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
+            f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)
@@ -2549,6 +2551,19 @@ end
 # already name storage that outlives the statement.
 _cpp_names_storage(code) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ||
     ((m = match(r"^std::get<[0-9]+>\((.*)\)$", code)) !== nothing && _cpp_names_storage(m.captures[1]))
+# `sum` and `prod` of a tuple of numbers of one type, its fields added or
+# multiplied left to right as Julia folds them, each first converted as
+# `Base.add_sum` and `Base.mul_prod` convert it (small integers to `Int`).
+# The fields are the tuple type's, so the fold is structural.
+function _cpp_tuple_fold(ctx, f, a::_CppValue)
+    E = eltype(a.T)
+    fieldcount(a.T) > 0 && E in _CPP_SCALAR_TYPES && all(==(E), fieldtypes(a.T)) || _cpp_error(ctx,
+        "`", f, "` of a ", a.T, " is not translated yet; of a nonempty tuple of numbers of one type it is")
+    T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, E, E)
+    held = _cpp_held_record(ctx, a)
+    fields = Any[_cpp_call(ctx, T, Any[_cpp_record_field(ctx, held, i)]) for i in 1:fieldcount(a.T)]
+    foldl((x, y) -> _cpp_call(ctx, f === sum ? (+) : (*), Any[x, y]), fields)
+end
 function _cpp_held_record(ctx, value::_CppValue)
     _cpp_names_storage(value.code) && return value
     name = _cpp_name!(ctx, :record)
@@ -2980,6 +2995,7 @@ function _cpp_call(ctx, f, args)
         return _CppValue(code, T, true)
     elseif f === sum || f === prod
         a = _cpp_value(ctx, only(args))
+        a.T <: Union{Tuple,NamedTuple} && return _cpp_tuple_fold(ctx, f, a)
         T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
         _cpp_has_array(T) && _cpp_error(ctx, f, " with an array-valued result is not translated yet")
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)

@@ -35,6 +35,13 @@ full vector moves to storage twice as large, so `n` appends take time
 proportional to `n`; the old storage is freed with the call's, or by a loop
 that frees its temporaries. Static Enzyme differentiates through the moves.
 
+A comprehension of numbers with a filter or nested `for` clauses (0.2.114 and
+later), `[v for v in x if v > 0]` or `[i for i in eachindex(a) for _ in b]`,
+is these loops written out: the first clause outermost, each later clause's
+sequence evaluated for every element of the earlier ones, each element
+appended to a fresh vector. A clause of two iterators beside a filter or a
+nested clause, and elements that are not numbers, raise `CppEmissionError`.
+
 ## One name while it grows
 
 A C++ array value holds its own length, so a second name would miss later

@@ -13,14 +13,20 @@
 #
 # `max(n - corrected, 0)` keeps Statistics' NaN for an empty argument (and for
 # one entry, corrected) instead of `0 / -1`.
+#
+# For `cpp_source`, `median(x)` of a vector or a matrix of numbers is the core's
+# recorded translation (`_cpp_median`, src/cpp_base_operations.jl).
 module ReactiveKernelsStatisticsExt
 
 using Statistics: Statistics
-using ReactiveKernels: _JaxContext, _PyVal, _jax_error, _jax_where, _jax_is_array, _jax_known,
+using ReactiveKernels: ReactiveKernels, _JaxContext, _PyVal, _jax_error, _jax_where, _jax_is_array, _jax_known,
     _jax_is_colon, _jax_literal, _jax_broadcast, _jax_function_of, _jax_call_positional
 import ReactiveKernels: _jax_function_call, _jax_call, _plate_counted_fold
 
 _plate_counted_fold(::typeof(Statistics.mean)) = true
+
+ReactiveKernels._cpp_external_call(ctx, ::typeof(Statistics.median), args) =
+    length(args) == 1 ? ReactiveKernels._cpp_median(ctx, only(args)) : nothing
 
 const _Reduction = Union{typeof(Statistics.mean),typeof(Statistics.var),typeof(Statistics.std)}
 

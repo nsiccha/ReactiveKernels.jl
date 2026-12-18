@@ -387,13 +387,17 @@ end
 # long as `v` gathers the positions where it is true. `owned = false` is a read-only
 # gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
 # borrowed, so a write through it is refused, as one through `view(v, a:b)` is.
+# An entry may also be a record of numbers (`_cpp_number_record`), copied whole
+# as Julia's `getindex` copies an immutable entry.
+_cpp_number_record(E) = E isa DataType && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
+    fieldcount(E) > 0 && all(S -> S in _CPP_SCALAR_TYPES, fieldtypes(E))
 function _cpp_gather(ctx, array, indices; owned = true)
     array, indices = _cpp_value(ctx, array), _cpp_value(ctx, indices)
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a gather of a ", array.T, " is not translated yet; `v[I]` of a numerical vector is")
     E = eltype(array.T)
-    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a gather of a ", array.T, " is not translated yet; ",
-        "gathers of numerical vectors are")
+    E in _CPP_SCALAR_TYPES || _cpp_number_record(E) || _cpp_error(ctx, "a gather of a ", array.T,
+        " is not translated yet; gathers of vectors of numbers, and of tuples or named tuples of numbers, are")
     type = _cpp_array_element(ctx, E)
     parent = _cpp_name!(ctx, :gather_parent)
     _cpp_line!(ctx, "auto&& $parent = $(array.code);")

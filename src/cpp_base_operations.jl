@@ -139,6 +139,64 @@ end
     n = length(x)
     return [x[(k - 1) % n + 1] for k in 1:(n * m)]
 end
+# `repeat(x; inner = k, outer = m)` of a vector or a range: each entry `k` times
+# in a row, and that sequence `m` times, in a fresh vector of `length(x) * k * m`
+# entries. A count left out is 1; a negative one is Julia's ArgumentError, the
+# inner count's first.
+@_record_source function _cpp_repeat_counts(x, k, m)
+    k >= 0 || throw(ArgumentError("no inner repetition count may be negative; got $k"))
+    m >= 0 || throw(ArgumentError("no outer repetition count may be negative; got $m"))
+    n = length(x)
+    return [x[div(j - 1, k) % n + 1] for j in 1:(n * k * m)]
+end
+# `map(f, x)` of one array or range: `f` of each entry in order, in a fresh
+# array of `x`'s shape (a vector for a range), whose element type is `f`'s
+# result's, as Julia's `map` of one collection gives it.
+@_record_source _cpp_mapped(f, x) = [f(v) for v in x]
+# Statistics' `median(x)` of a vector of numbers (`ReactiveKernelsStatisticsExt`),
+# as `Statistics.median!` computes it: no entries is its ArgumentError, any NaN
+# entry gives NaN, and otherwise the entry in the middle of Julia's order
+# (`sort`, `isless`: -0.0 before 0.0), or for an even count the `middle` of the
+# two there, `a / 2 + b / 2`. The result is a float: of the entries' type, `T`,
+# for floats, and a Float64 for integers. Statistics selects the entries with
+# a partial sort; the order of the whole copy holds the same ones.
+@_record_source function _cpp_median_of_floats(x, T)
+    n = length(x)
+    n > 0 || throw(ArgumentError("median of an empty array is undefined"))
+    any(isnan, x) && return T(NaN)
+    s = sort(x)
+    h = div(n + 1, 2)
+    return isodd(n) ? s[h] : s[h] / 2 + s[h + 1] / 2
+end
+@_record_source function _cpp_median_of_integers(x)
+    n = length(x)
+    n > 0 || throw(ArgumentError("median of an empty array is undefined"))
+    s = sort(x)
+    h = div(n + 1, 2)
+    return isodd(n) ? Float64(s[h]) : s[h] / 2 + s[h + 1] / 2
+end
+function _cpp_median(ctx, x)
+    x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
+    x.T <: AbstractMatrix && _stored_array(x.T) && (x = _cpp_value(ctx, _cpp_call(ctx, vec, Any[x])))
+    E = x.T <: AbstractArray ? eltype(x.T) : nothing
+    _cpp_is_vector(x) && !(x.T <: AbstractRange) && E in _CPP_SCALAR_TYPES && E !== Bool ||
+        _cpp_error(ctx, "`median` of a ", x.T, " is not translated yet; of a vector or a matrix of numbers it is")
+    E <: AbstractFloat ? _cpp_call(ctx, _cpp_median_of_floats, Any[x, E]) :
+                         _cpp_call(ctx, _cpp_median_of_integers, Any[x])
+end
+# `repeat(x; inner, outer)` with integer counts (`_cpp_repeat_counts`).
+function _cpp_repeat_keywords(ctx, args, kw)
+    length(args) == 1 && all(k -> first(k) in (:inner, :outer), kw) && allunique(first.(kw)) || return nothing
+    x = only(args)
+    x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
+    counted(name) = (i = findfirst(k -> first(k) === name, kw);
+                   i === nothing ? _cpp_literal(ctx, Int64(1)) : _cpp_value(ctx, last(kw[i])))
+    k, m = counted(:inner), counted(:outer)
+    x.T <: AbstractVector && k.T <: Integer && m.T <: Integer && k.T !== Bool && m.T !== Bool ||
+        _cpp_error(ctx, "`repeat` of a ", x.T, " with inner and outer counts of types ", k.T, " and ", m.T,
+                   " is not translated yet; of a vector or a unit range with integer counts it is")
+    _cpp_call(ctx, _cpp_repeat_counts, Any[x, k, m])
+end
 # `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix: a matrix with one row
 # (`d == 1`) or one column (`d == 2`), each entry its column's or row's
 # entries combined in index order from the operation's identity, as Julia's
@@ -217,6 +275,22 @@ function _cpp_base_call(ctx, f, args)
                  f === sum ? (total ? _cpp_sum_of : _cpp_sum_of_nonempty) :
                              (total ? _cpp_prod_of : _cpp_prod_of_nonempty)
         return _cpp_call(ctx, helper, Any[args[1], args[2]])
+    elseif f === fieldnames && length(args) == 1 && args[1] isa DataType && isconcretetype(args[1])
+        # A type's field names are known while translating: a tuple of
+        # Symbols, as `Tuple(f(q) for q in fieldnames(T))` iterates them.
+        return fieldnames(args[1])
+    elseif f === map && length(args) == 2 && _cpp_indexed(args[2])
+        args[1] isa _CppValue && _cpp_error(ctx, "`map` of a runtime callable is not translated yet")
+        x = args[2] isa _CppBroadcast ? _cpp_materialize(ctx, args[2]) : args[2]
+        return _cpp_call(ctx, _cpp_mapped, Any[args[1], x])
+    elseif f in (getfield, getproperty) && length(args) == 2 && args[1] isa _CppValue &&
+           args[1].T <: Union{Tuple,NamedTuple}
+        # A field named while translating, `getfield(r, :a)` (also broadcast,
+        # `getfield.(rows, :a)`) or `getfield(t, 2)`, is the record's field.
+        field = args[2] isa _CppValue ? args[2].literal : args[2]
+        field isa Symbol || field isa Integer && f === getfield || _cpp_error(ctx,
+            "`", f, "` of a `", args[1].T, "` with a field not known while translating is not translated")
+        return _cpp_record_field(ctx, args[1], field)
     elseif f === collect && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
