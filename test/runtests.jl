@@ -326,6 +326,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_scaled_lengths.jl",
     "test_jax_padded_loops.jl",
     "test_jax_names.jl",
+    "test_jax_helper_names.jl",
     "test_jax_branch_forms.jl",
     "test_jax_branch_locals.jl",
     "test_jax_nested_source_ops.jl",
