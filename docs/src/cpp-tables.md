@@ -142,7 +142,9 @@ function value, translated as a closure.
 - `(; a, b) = x` reads `x.a` and `x.b`, with `x` evaluated once, in a
   helper's body and, from 0.2.117, directly in a kernel statement's block. A
   target may declare its type (`(; a::Float64) = x`), and a `let` or a loop
-  (`for (; a, b) in xs`) binds its targets the same way.
+  (`for (; a, b) in xs`) binds its targets the same way. From 0.2.119 it is
+  also a kernel statement of its own, in a plate cell or outside one, which
+  defines a port per name.
 - A module's `const` integer or Boolean (`const NORTH = 1`) is written as its
   value, since Julia does not let it change. A floating-point constant, and a
   global that is not `const`, stay runtime HAVE inputs.
