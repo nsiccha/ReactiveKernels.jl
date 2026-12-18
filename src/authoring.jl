@@ -5656,7 +5656,7 @@ end
 function _kernel_resolve_binding(mod::Module, callee)
     if callee isa Symbol
         _kernel_name_value(mod, callee)
-    elseif callee isa KernelSpec
+    elseif _kernel_is_kernel_argument(callee)
         # A kernel spliced into a body (`$child(x)`) is that kernel, so its
         # call lowers as a named child's does. As a runtime application it was
         # prepared at its first call, inside a differentiated caller too, where
