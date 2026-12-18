@@ -283,6 +283,14 @@ RK_CPP_ALWAYS_INLINE int64_t length(context& ctx, const range& a) {
   if (RK_CPP_UNLIKELY(d >= static_cast<uint64_t>(INT64_MAX))) { ctx.error = 8; return 0; }
   return static_cast<int64_t>(d) + 1;
 }
+// A vector's length, or -1 for a range too long to have one, with no error.
+template<class T> RK_CPP_ALWAYS_INLINE int64_t quiet_length(const view<T>& a) { return a.n; }
+template<class T> RK_CPP_ALWAYS_INLINE int64_t quiet_length(const array<T>& a) { return a.n; }
+RK_CPP_ALWAYS_INLINE int64_t quiet_length(const range& a) {
+  if (a.last < a.first) return 0;
+  uint64_t d = static_cast<uint64_t>(a.last) - static_cast<uint64_t>(a.first);
+  return d >= static_cast<uint64_t>(INT64_MAX) ? -1 : static_cast<int64_t>(d) + 1;
+}
 RK_CPP_ALWAYS_INLINE int64_t broadcast_length(context& ctx, int64_t a, int64_t b) {
   if (RK_CPP_UNLIKELY(ctx.error)) return 0;
   if (a == b || b == 1) return a;

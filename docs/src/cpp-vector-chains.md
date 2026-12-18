@@ -30,6 +30,19 @@ such as a `Float32` sum under a `Float64` `vcat`, keeps an array of its own,
 and a `cumsum` over storage that only its input holds still writes over that
 storage instead.
 
+From 0.2.128 a dotted vector that one recipe of a plan computes for the next
+recipe alone has no array of its own in the portable runtime where that
+recipe is such a `vcat` and reads the vector only in the dotted operand's
+tree, at the loop's index or through `cumsum`. That is the step vector `w` of
+`w = u ./ sqrt.(j .* (j .+ 1))` and `z = vcat(0.0, .-(cumsum(w) .+ j .* w))`.
+The loop computes each of the vector's entries once, and the `cumsum` as a
+running sum. It does so where every array it reads has the vector's length,
+of at most 128 entries, which `cumsum` sums one after another, and checks
+those lengths without reporting an error. Elsewhere the vector is computed
+first, as before. The `vcat`'s other operands must be names, numbers or
+`zero`/`one` of a type, and its loop's own code must set no error, so the
+vector's errors still come first, as in Julia.
+
 From 0.2.126 the portable runtime marks every branch that reports a status
 as unlikely (`RK_CPP_UNLIKELY`, `__builtin_expect` under GCC and Clang).
 Without the mark, Clang assumes each such branch is taken half the time. A

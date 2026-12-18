@@ -248,9 +248,9 @@ end
     check_values(runtime)
 end
 
-function check_errors(runtime)
-    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(ERRORS)]
-    runtime === :exceptions && append!(sources, (checked_entry(name, 2) for name in keys(ERRORS)))
+function check_errors(runtime, kernels = ERRORS)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
+    runtime === :exceptions && append!(sources, (checked_entry(name, 2) for name in keys(kernels)))
     prefix = runtime === :exceptions ? "checked_" : ""
     with_library(sources, runtime) do handle
         function status(name, u, v)
@@ -260,12 +260,12 @@ function check_errors(runtime)
                 u, length(u), v, length(v), out, length(out), n)
         end
         native(name, u, v) = try
-            prepare(getfield(ERRORS, name); want=:result)(u, v)
+            prepare(getfield(kernels, name); want=:result)(u, v)
             0
         catch err
             err isa DimensionMismatch ? 1 : err isa DomainError ? 4 : rethrow()
         end
-        for name in keys(ERRORS), (u, v) in (
+        for name in keys(kernels), (u, v) in (
                 ([1.0, 2.0], [1.0, 4.0]), ([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [1.0, -4.0]),
                 ([1.0, 2.0], [1.0, 2.0, -3.0]), (Float64[], Float64[]), ([1.0, 2.0], [-1.0]))
             @test (name, u, v, status(name, u, v)) == (name, u, v, native(name, u, v))
@@ -548,6 +548,84 @@ const DEFERRED = r"rk_cpp::array<\w+> rk_cumsum_output\w*\{nullptr, "
     check_vector_results(kernels, sources, runtime, [0:3; 5; 64; 127:130; 300])
 end
 
+# A step vector that only the next recipe reads, a `vcat` whose last dotted
+# operand reads it, is computed in that operand's loop wherever every array
+# the loop reads has the vector's length and that length is at most 128: its
+# `cumsum` is then a running sum there (docs/src/cpp-vector-chains.md). These are
+# recipes, as the snag's transform is: the transform itself, with and without
+# its normalization, a vector read three times, one with no `cumsum`, and a
+# `Float32` vector whose sums are `Float32`.
+@kernel steps_simplex(u::Vector{Float64}) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    result = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+end
+@kernel steps_transform(u::Vector{Float64}) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    z = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+    result = z .- logsumexp(z)
+end
+@kernel steps_thrice(u::Vector{Float64}) = begin
+    w = u .* u .+ 1.0
+    result = vcat(1.0, cumsum(w) .* w .+ w)
+end
+@kernel steps_plain(u::Vector{Float64}) = begin
+    w = u .* 2.0
+    result = vcat(0.0, w .+ 1.0, 2.0)
+end
+@kernel steps_single(u::Vector{Float64}) = begin
+    w = Float32.(u)
+    result = vcat(0.0, Float64.(cumsum(w) .+ w))
+end
+const STEPS = (; steps_simplex, steps_transform, steps_thrice, steps_plain, steps_single)
+# Computed first, into an array of their own: a vector a second recipe reads,
+# one whose reader's loop can set an error itself (`sqrt`), and one whose
+# reader computes another operand first (`Float64(length(u))`).
+@kernel steps_shared(u::Vector{Float64}) = begin
+    w = u .* 3.0
+    z = vcat(0.0, cumsum(w))
+    result = vcat(z, w)
+end
+@kernel steps_rooted(u::Vector{Float64}) = begin
+    w = u .* u
+    result = vcat(0.0, sqrt.(cumsum(w) .+ 1.0))
+end
+@kernel steps_counted(u::Vector{Float64}) = begin
+    w = u .* 2.0
+    result = vcat(Float64(length(u)), cumsum(w) .+ w)
+end
+const UNSTEPPED = (; steps_shared, steps_rooted, steps_counted)
+const FUSED = r"if \(rk_step_length\w* >= 0 && rk_step_length\w* <= 128[ )]"
+const RUNNING = r"rk_step_partial\w* \+= rk_step_entry"
+# Julia computes the vector before its reader: its errors come before the
+# reader's axis check, and an entry's error before a later one's.
+@kernel steps_domain(u::Vector{Float64}, v::Vector{Float64}) = begin
+    w = sqrt.(v)
+    result = vcat(0.0, cumsum(w) .+ u)
+end
+@kernel steps_mismatch(u::Vector{Float64}, v::Vector{Float64}) = begin
+    w = u .+ v
+    result = vcat(0.0, cumsum(w) .* sqrt.(w))
+end
+const STEP_ERRORS = (; steps_domain, steps_mismatch)
+
+@testset "C++ computes a step vector in its reader's loop: $runtime" for runtime in RUNTIMES
+    kernels = merge(STEPS, UNSTEPPED)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
+    fused = [(name, count(FUSED, s), count(RUNNING, s)) for (name, s) in zip(keys(kernels), sources)]
+    portable = runtime === :portable
+    @test fused == [(:steps_simplex, 1, 1), (:steps_transform, 1, 1), (:steps_thrice, 1, 1),
+                    (:steps_plain, 1, 0), (:steps_single, 1, 1), (:steps_shared, 0, 0),
+                    (:steps_rooted, 0, 0), (:steps_counted, 0, 0)] .|> (c -> portable ? c : (c[1], 0, 0))
+    exact = [name !== :steps_transform for name in keys(kernels)]
+    lengths = [0:3; 5; 64; 127:130; 300]
+    check_vector_results(NamedTuple{keys(kernels)[exact]}(kernels), sources[exact], runtime, lengths)
+    check_vector_results(NamedTuple{keys(kernels)[.!exact]}(kernels), sources[.!exact], runtime, lengths;
+                         exact = false)
+    check_errors(runtime, STEP_ERRORS)
+end
+
 # Static Enzyme through the reused storage, against native Enzyme.
 @kernel chained_ordered_loss(u::Vector{Float64}) = begin
     result = begin
@@ -579,6 +657,15 @@ end
     end
 end
 const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_loss, chained_normalized_loss)
+# The snag's transform as recipes, its step vector computed in its reader's loop.
+@kernel steps_simplex_loss(u::Vector{Float64}) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    z = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+    p = exp.(z .- logsumexp(z))
+    result = sum(p .* p)
+end
+const STEP_LOSSES = (; steps_simplex_loss)
 
 @testset "Static Enzyme through C++ chains of vector operations" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
@@ -589,6 +676,10 @@ const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_los
         sources = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u) for (name, spec) in pairs(LOSSES)]
         # Each loss differentiates a dotted result written over its operand.
         @test all(s -> occursin(REUSE, s), sources)
+        stepped = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u)
+                   for (name, spec) in pairs(STEP_LOSSES)]
+        @test all(s -> occursin(FUSED, s) && occursin(RUNNING, s), stepped)
+        append!(sources, stepped)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "chained" * ext) for ext in
                 (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
@@ -599,7 +690,7 @@ const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_los
             run(`$clang -O2 -shared -fPIC $bc -o $library`)
             handle = Libdl.dlopen(library)
             try
-                for (name, spec) in pairs(LOSSES), n in (0, 1, 2, 5, 20, 128, 129, 130, 300)
+                for (name, spec) in pairs(merge(LOSSES, STEP_LOSSES)), n in (0, 1, 2, 5, 20, 128, 129, 130, 300)
                     native = prepare(spec; want=:result)
                     u = point(n) ./ 10
                     before, expected = copy(u), zero(u)

@@ -52,6 +52,8 @@ end
 # reads. An input that only its name holds is written over (`_cpp_cumsum`).
 function _cpp_cumsum_deferred(ctx, args)
     length(args) == 1 || return nothing
+    # A step vector's sums run in its reader's loop (`cpp_steps.jl`).
+    only(args) isa _CppLazyArray && return _CppRunningSum(only(args))
     a = _cpp_value(ctx, only(args))
     a.T <: AbstractVector && eltype(a.T) in _CPP_SCALAR_TYPES || return nothing
     T = Base.promote_op(Base.add_sum, eltype(a.T), eltype(a.T))

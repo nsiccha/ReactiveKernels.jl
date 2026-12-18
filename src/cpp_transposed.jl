@@ -19,7 +19,7 @@ _cpp_transposed_type(x::_CppTransposed) =
 
 # A value no C++ local holds: the recipes, calls and bodies that receive it
 # read it while translating.
-_cpp_unstored(x) = _cpp_is_function(x) || x isa _CppTransposed
+_cpp_unstored(x) = _cpp_is_function(x) || x isa _CppTransposed || x isa _CppLazyArray
 
 # `x` with its parent in a local, for a value that is read any number of
 # times. None of those reads is the last of the parent's storage, so no later
