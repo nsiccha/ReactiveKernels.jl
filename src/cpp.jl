@@ -97,9 +97,15 @@ struct _CppOwnership
     temporaries::Set{String}
     # Expressions that fill an array of their own (`_cpp_built`).
     built::Set{String}
+    # The portable runtime's comprehensions that fill a fresh vector with
+    # fresh vectors (`_cpp_comprehension`), and the C++ locals holding one,
+    # assigned once, whose elements no other name can hold
+    # (`_cpp_hold_elements!`).
+    fresh_elements::Set{String}
+    sole_elements::Set{String}
 end
 _CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}(),
-                                  Set{String}())
+                                  Set{String}(), Set{String}(), Set{String}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -788,12 +794,15 @@ end
 #   in its own loop body or function, each field once, its fields: `x[k]` with
 #   a literal `k`, `x.name`, or the argument of a call whose callee reads only
 #   known fields of it (`_cpp_callee_field_keys`).
+# - `sole`: the names no other name can come to hold an element of before their
+#   last read (`_cpp_sole_elements`), each with the callees of its header reads.
 struct _CppLastReads
     whole::Set{Symbol}
     elements::Set{Symbol}
     fields::Dict{Symbol,Vector{Any}}
+    sole::Dict{Symbol,Vector{Any}}
 end
-_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}())
+_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Any}}())
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
@@ -894,7 +903,8 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
     keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
-    reads = _CppLastReads()
+    reads = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(),
+                          _cpp_sole_elements(body, params))
     for (name, uses) in seen
         if name in params
             region = nothing
@@ -921,6 +931,134 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             (reads.fields[name] = fields)
     end
     reads
+end
+# The callees of a header read: each reads an array's extents, never an entry
+# or an element of it.
+const _CPP_HEADER_CALLEES = (length, isempty, eachindex, firstindex, lastindex, axes, size)
+_cpp_header_name(f) = f isa Symbol ? any(g -> nameof(g) === f, _CPP_HEADER_CALLEES) :
+    f isa GlobalRef ? _cpp_header_name(f.name) : f isa QuoteNode ? _cpp_header_name(f.value) :
+    any(g -> g === f, _CPP_HEADER_CALLEES)
+# Whether a header callee as a source names it (`_cpp_header_name`) is one of
+# those functions where `ctx` translates it: a local or a capture may shadow it.
+function _cpp_header_callee(ctx, f)
+    f isa QuoteNode && (f = f.value)
+    callee = if f isa GlobalRef
+        isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
+    elseif f isa Symbol
+        haskey(ctx.locals, f) ? nothing :
+            ctx.captures !== nothing && hasproperty(ctx.captures, f) ? getproperty(ctx.captures, f) :
+            isdefined(ctx.source_module, f) ? getglobal(ctx.source_module, f) : nothing
+    else
+        f
+    end
+    any(g -> g === callee, _CPP_HEADER_CALLEES)
+end
+_cpp_assignment_head(head) = head isa Symbol && endswith(String(head), "=")
+_cpp_dotted_assignment_head(head) = _cpp_assignment_head(head) && startswith(String(head), ".")
+# The names of `body`, a source body with parameters `params`, that no other
+# name can come to hold an element of before their last read, so that a write
+# into one of their elements reaches no other name (`_cpp_element_target`).
+# Each maps to the callees its header reads name, which translation resolves
+# (`_cpp_header_callee`). Such a name is assigned once, as a statement, and
+# its body writes into one of its elements, outside any nested function,
+# generator or comprehension: an entry, `x[i][J...] = v` (or `op=`, `.=`,
+# `.op=`), or a whole element, `x[i] .= v`. Its other uses read an entry
+# `x[i][J...]`, or the extents of `x` or `x[i]` (`length(x[i])`, the callees
+# of `_CPP_HEADER_CALLEES`), anywhere; and its last use may read it whole, in
+# the loop body or function of its assignment. No use reads an element `x[i]`
+# as a value, which a name could then hold: Julia's would be the element
+# itself, where the translation may store a copy (`_cpp_stored`).
+function _cpp_sole_elements(body, params)
+    # Each use of a name, in the body's order: its kind (`:assign`, `:write`,
+    # `:entry`, `:header`, `:whole` or `:other`) and its loop body or function.
+    seen = Dict{Symbol,Vector{Tuple{Symbol,Any}}}()
+    callees = Dict{Symbol,Vector{Any}}()
+    note!(name, kind, region) = push!(get!(Vector{Tuple{Symbol,Any}}, seen, name), (kind, region))
+    element(ex) = Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol
+    entry(ex) = Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && element(ex.args[1])
+    # The index expressions of an element or an entry, read in order.
+    indices(ex, region, nested) = foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+    function statement(ex, region, nested)
+        ex = _cpp_unwrapped(ex)
+        if Meta.isexpr(ex, :local)
+            return foreach(x -> x isa Symbol || statement(x, region, nested), ex.args)
+        elseif Meta.isexpr(ex, :(=)) && !Meta.isexpr(ex.args[1], (:call, :where))
+            target = ex.args[1]
+            Meta.isexpr(target, :(::)) && (visit(target.args[2], region, nested); target = target.args[1])
+            if target isa Symbol
+                visit(ex.args[2], region, nested)
+                return note!(target, :assign, region)
+            end
+        end
+        visit(ex, region, nested)
+    end
+    function visit(ex, region, nested)
+        ex = _cpp_unwrapped(ex)
+        ex isa Symbol && return note!(ex, :whole, region)
+        ex isa Expr && !_cpp_type_check(ex) || return
+        head = ex.head
+        # A function a body defines may run after any later statement.
+        if head in _CPP_REPEATED_HEADS || head === :(=) && Meta.isexpr(ex.args[1], (:call, :where))
+            region = ex
+            nested |= !(head in (:for, :while))
+        end
+        if head === :block
+            foreach(x -> statement(x, region, nested), ex.args)
+        elseif head === :let
+            header = ex.args[1]
+            Meta.isexpr(header, :block) ? foreach(x -> statement(x, region, nested), header.args) :
+                statement(header, region, nested)
+            foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+        elseif head === :kw
+            foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+        elseif head === :tuple
+            for x in ex.args
+                Meta.isexpr(x, :(=)) && x.args[1] isa Symbol ? visit(x.args[2], region, nested) :
+                    visit(x, region, nested)
+            end
+        elseif _cpp_assignment_head(head) && length(ex.args) == 2 &&
+               (entry(ex.args[1]) || _cpp_dotted_assignment_head(head) && element(ex.args[1]))
+            # A write into an element, after its right-hand side, as Julia
+            # evaluates it.
+            target = ex.args[1]
+            visit(ex.args[2], region, nested)
+            whole = entry(target) ? target.args[1] : target
+            note!(whole.args[1], nested ? :other : :write, region)
+            indices(whole, region, nested)
+            target === whole || indices(target, region, nested)
+        elseif entry(ex)
+            note!(ex.args[1].args[1], :entry, region)
+            indices(ex.args[1], region, nested)
+            indices(ex, region, nested)
+        elseif head === :call && length(ex.args) in (2, 3) && _cpp_header_name(ex.args[1]) &&
+               (ex.args[2] isa Symbol || element(ex.args[2]))
+            x = ex.args[2]
+            name = x isa Symbol ? x : x.args[1]
+            note!(name, :header, region)
+            push!(get!(Vector{Any}, callees, name), ex.args[1])
+            x isa Symbol || indices(x, region, nested)
+            length(ex.args) == 3 && visit(ex.args[3], region, nested)
+        elseif element(ex)
+            note!(ex.args[1], :other, region)
+            indices(ex, region, nested)
+        else
+            foreach(x -> visit(x, region, nested), ex.args)
+        end
+    end
+    statement(body, nothing, false)
+    sole = Dict{Symbol,Vector{Any}}()
+    for (name, uses) in seen
+        name in params && continue
+        first(uses)[1] === :assign && count(u -> u[1] === :assign, uses) == 1 || continue
+        region = first(uses)[2]
+        rest = @view uses[2:end]
+        any(u -> u[1] === :write, rest) || continue
+        kept = u -> u[1] in (:write, :entry, :header)
+        last = rest[end]
+        all(kept, @view rest[1:end-1]) && (kept(last) || last[1] === :whole && last[2] === region) || continue
+        sole[name] = get(callees, name, Any[])
+    end
+    sole
 end
 # A call of an authored type check, as a source holds it (`_input_check(check,
 # x)` or the check object itself), which the C++ backend proves from types.
@@ -1040,7 +1178,47 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
     _cpp_pass_new_local!(ctx, name, value, code)
+    _cpp_hold_elements!(ctx, name, value, code)
     ctx.locals[name] = _CppValue(code, value.T, value.owned)
+end
+# A new local `name` (C++ `code`) holding a fresh vector of fresh vectors,
+# where its body's uses of it keep any other name from holding one of its
+# elements (`_CppLastReads.sole`), is the only holder of those elements: a
+# write into one reaches no other name (`_cpp_element_target`). It is assigned
+# once, so no later assignment changes what it holds.
+function _cpp_hold_elements!(ctx, name, value, code)
+    value.owned === true && value.code in ctx.ownership.fresh_elements || return nothing
+    callees = get(_cpp_last_read_names(ctx).sole, name, nothing)
+    callees !== nothing && all(f -> _cpp_header_callee(ctx, f), callees) && push!(ctx.ownership.sole_elements, code)
+    nothing
+end
+# An element `x[i]` of an owned local vector of numerical vectors, as the
+# target of a write into it: where `x` is such a local, a handle that writes
+# the element's entries; otherwise a refusal, as another name may hold the
+# element, or the caller (an input's row, or a local's array kept as an
+# element). `nothing` for any other target. The element is read as Julia
+# reads it, before the write's indices; its storage is the call's own, held by
+# no other name, which the runtime stores as a read-only view
+# (`rk_cpp::writable`).
+function _cpp_element_target(ctx, ex)
+    _cpp_is_portable(ctx) && Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol || return nothing
+    name = ex.args[1]
+    held = get(ctx.locals, name, nothing)
+    held isa _CppValue && held.owned === true && held.T <: Vector || return nothing
+    E = eltype(held.T)
+    E <: Vector && eltype(E) in _CPP_SCALAR_TYPES || return nothing
+    held.code in ctx.ownership.sole_elements && haskey(_cpp_last_read_names(ctx).sole, name) ||
+        _cpp_error(ctx, "writing into an element of `", _cpp_authored_name(name), "`, which another name may ",
+                   "hold, is not translated yet; it is where `", _cpp_authored_name(name), "` is assigned once a ",
+                   "comprehension of new vectors and no element is read whole, nor `", _cpp_authored_name(name),
+                   "` before its last use")
+    element = _cpp_value(ctx, _cpp_expr(ctx, ex))
+    _cpp_is_bottom(element) && return element
+    element.T === E || _cpp_error(ctx, "writing into `", _cpp_authored_name(name), "[…]`, a ", element.T,
+                                  " rather than one of its elements, is not translated yet")
+    handle = _cpp_name!(ctx, :element)
+    _cpp_line!(ctx, "auto " * handle * " = rk_cpp::writable(" * element.code * ");")
+    _CppValue(handle, E, true)
 end
 # A new local takes the storage its value holds alone where the body reads it
 # last (`_CppLastReads`): whole, or field by field.
@@ -1082,7 +1260,12 @@ function _cpp_assign!(ctx, lhs, value)
         "` would be a second name of a `", value.T, "`, which only one name may hold; build a table of its own")
     lhs isa Symbol && return _cpp_bind!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
-        array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        array = _cpp_element_target(ctx, lhs.args[1])
+        if array === nothing
+            array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        elseif _cpp_is_bottom(array)
+            return _cpp_bottom!(ctx, array)
+        end
         _cpp_is_table(array.T) && length(lhs.args) == 2 &&
             return _cpp_table_set!(ctx, array, _cpp_expr(ctx, lhs.args[2]), value)
         _record_struct(array.T) && _cpp_error(ctx, "writing an entry of a `", array.T, "`, an immutable ",
@@ -2076,6 +2259,11 @@ function _cpp_expr(ctx, ex)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
+        # Several elements of a local whose elements only it holds would make
+        # a second array holding them, past the writes into them.
+        (_cpp_is_slice_index(index) || _cpp_is_array_index(index)) && array.code in ctx.ownership.sole_elements &&
+            _cpp_error(ctx, "`", _cpp_authored_name(ex.args[1]), "[…]` with an array of indices reads several ",
+                       "elements that the body writes into, which only one name may hold; not translated yet")
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
         _cpp_is_array_index(index) && return _cpp_gather(ctx, array, index)
         proof = _cpp_bounds_proof!(ctx, array, ex.args[1], ex.args[2])

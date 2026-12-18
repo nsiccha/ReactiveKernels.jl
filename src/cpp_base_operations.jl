@@ -865,11 +865,14 @@ _cpp_is_broadcast_assignment(ex) = ex isa Expr && length(ex.args) == 2 &&
 function _cpp_broadcast_assign!(ctx, ex)
     head = String(ex.head)
     lhs, rhs = ex.args
-    Meta.isexpr(lhs, :ref) && return _cpp_indexed_broadcast_assign!(ctx, ex)
+    # `x[i] .= v` into an element its nested array alone holds writes that
+    # element's entries (`_cpp_element_target`).
+    element = Meta.isexpr(lhs, :ref) ? _cpp_element_target(ctx, lhs) : nothing
+    Meta.isexpr(lhs, :ref) && element === nothing && return _cpp_indexed_broadcast_assign!(ctx, ex)
     if head != ".="
         rhs = Expr(:call, Symbol(head[1:end-1]), lhs, rhs)
     end
-    destination = _cpp_value(ctx, _cpp_expr(ctx, lhs))
+    destination = element === nothing ? _cpp_value(ctx, _cpp_expr(ctx, lhs)) : element
     _cpp_is_bottom(destination) && return _cpp_bottom!(ctx, destination)
     destination.T <: Union{AbstractVector,AbstractMatrix} && !(destination.T <: AbstractRange) ||
         _cpp_error(ctx, "`.=` into a ", destination.T, " is not translated yet; into a vector or matrix it is")
@@ -942,7 +945,8 @@ end
 function _cpp_indexed_broadcast_assign!(ctx, ex)
     head = String(ex.head)
     lhs, rhs = ex.args
-    array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+    array = _cpp_element_target(ctx, lhs.args[1])
+    array === nothing && (array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1])))
     _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
     array.T <: AbstractArray || _cpp_error(ctx, "`", ex, "` into a ", array.T, " is not translated yet")
     array.owned || _cpp_error(ctx, "writing a borrowed input is not permitted; allocate an owned result")

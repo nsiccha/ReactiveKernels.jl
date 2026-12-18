@@ -27,7 +27,9 @@ _cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
     _cpp_portable_type(T, owned) : _cpp_backend_type(ctx, T)
 # Elements have one representation regardless of which iteration produced
 # them. Nested array handles are read-only views of call storage; records
-# preserve this recursively. The runtime constructs elements in place.
+# preserve this recursively. The runtime constructs elements in place. Only a
+# write into an element that its nested array alone holds writes through one
+# (`_cpp_element_target`).
 _cpp_element_needs_alias(T) = T <: AbstractUnitRange ? false :
     _stored_array(T) || _cpp_is_qr_q(T) ||
     (_cpp_is_record(T) && any(_cpp_element_needs_alias, _cpp_record_types(T)))
@@ -244,6 +246,13 @@ template<class T> struct array {
   T* end() const { return n == 0 ? data : data + n; }
 };
 template<class T> view<T>::view(const array<T>& a) : data(a.data), n(a.n) {}
+// A handle that writes the entries of `a`, an element of a nested array whose
+// elements the call allocated and that alone holds them, as translation
+// proves (`_cpp_element_target`). Elements are stored as read-only views; the
+// storage itself is the call's own, which it may write.
+template<class T> RK_CPP_ALWAYS_INLINE array<T> writable(const view<T>& a) {
+  return {const_cast<T*>(a.data), a.n};
+}
 template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const view<T>& a) { return a.data; }
 template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const array<T>& a) { return a.data; }
 struct range {
