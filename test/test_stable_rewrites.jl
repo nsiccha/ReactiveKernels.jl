@@ -209,6 +209,20 @@ end
     out = s^2
     return out
 end
+# A square the program discards: `exp(2u)` would overflow where `exp(u)` and
+# its square's slope `2exp(u)` do not, and its zero adjoint would meet an
+# infinite slope. (`s^2` with an `Int` literal is Base's compensated integer
+# power, whose own reverse is not finite there.)
+@kernel unselected_square(u::Float64, keep::Bool) = begin
+    s = exp(u)
+    out = ifelse(keep, s^2.0, 0.0)
+    return out
+end
+@kernel stable_root_power(u::Float64) = begin
+    s = exp(u)
+    out = s^-0.5
+    return out
+end
 @kernel stable_sqrt(u::Float64) = begin
     s = exp(u)
     out = sqrt(s)
@@ -270,6 +284,18 @@ end
     @test isinf(_reverse(prepare(stable_div; simplify = false), -400.0, 1.0)[1])
     k = prepare(stable_square)
     @test _close(k(-400.0), exp(big(-800.0))) && _close(_reverse(k, -400.0)[1], 2exp(big(-800.0)))
+    # A power above 1 stays as written (`_rw_fused_power`): where it is
+    # discarded its derivative is the authored 0, and a power below 1 is
+    # still computed as one exponential, finite where `exp(u)` overflows.
+    k = prepare(unselected_square)
+    @test !occursin("_rk_pow_of", _code(k))
+    @test k(500.0, false) == 0.0 && isinf(k(500.0, true))
+    @test _scalar_reverse(k, 500.0, false) === 0.0
+    @test _scalar_reverse(prepare(unselected_square; simplify = false), 500.0, false) === 0.0
+    k = prepare(stable_root_power)
+    @test occursin("_rk_pow_of", _code(k))
+    @test _close(k(-800.0), exp(big(400.0))) && _close(_scalar_reverse(k, -800.0), -exp(big(400.0)) / 2)
+    @test isinf(prepare(stable_root_power; simplify = false)(-800.0))
     k = prepare(stable_sqrt)
     @test _close(k(-800.0), exp(big(-400.0)))
     k = prepare(stable_sigmoid)

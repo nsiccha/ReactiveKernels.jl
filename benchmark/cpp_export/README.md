@@ -435,6 +435,8 @@ included. The first two calls keep `-fno-vectorize -fno-slp-vectorize`, so
 the Enzyme pass still receives scalar IR. The value entry of EpiNow2's London
 model at t = 761, for example, takes 0.70 to 0.74 times as long in Node as
 without SIMD, and agrees with the native library to within 1e-13 either way.
+That model had one GP basis function a day, 760 in all, not EpiNow2's default
+of 134; the default was not measured.
 Such a module runs in Chrome and Edge 91 or later, Firefox 89, Safari 16.4
 and Node 16.4. An engine without fixed-width SIMD refuses it at
 `WebAssembly.compile` with a validation error; it never computes with it. For

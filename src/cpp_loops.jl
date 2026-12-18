@@ -32,9 +32,47 @@ _cpp_broadcast_extent(x::_CppValue, d) = _cpp_array_extent(x, d)
 
 _cpp_broadcast_element(ctx, x, indices) = x
 _cpp_broadcast_element(ctx, x::_CppBroadcastScalar, indices) = x.value
+# The index of a broadcast loop's axis (`_cpp_broadcast_axes!`). Each operand's
+# extent along it is 1 or the axis length, so its position there is in range.
+# Where one stored array alone spans the axis (`sole`), that extent is the axis
+# length, and the array reads at the index itself, with no repeat of a
+# singleton extent to select.
+struct _CppAxisIndex
+    name::String
+    sole::Bool
+end
+Base.print(io::IO, i::_CppAxisIndex) = print(io, i.name)
+_cpp_broadcast_position(x, d, i) = "$(_cpp_array_extent(x, d)) == 1 ? 1 : $i"
+_cpp_broadcast_position(x, d, i::_CppAxisIndex) = i.sole ? i.name : "$(_cpp_array_extent(x, d)) == 1 ? 1 : $(i.name)"
 function _cpp_broadcast_element(ctx, x::_CppValue, indices)
     x.T <: Union{AbstractVector,AbstractMatrix} || return x
-    _cpp_broadcast_read(x, ["$(_cpp_array_extent(x, d)) == 1 ? 1 : $(indices[d])" for d in 1:ndims(x.T)])
+    i = first(indices)
+    i isa _CppAxisIndex && _cpp_is_portable(ctx) && _cpp_in_range_vector(x) &&
+        return _cpp_in_range_read(x, i.name; repeat = !i.sole)
+    _cpp_broadcast_read(x, [_cpp_broadcast_position(x, d, indices[d]) for d in 1:ndims(x.T)])
+end
+# A portable vector (an `array`, a `view` or a `range`) of numbers, which
+# `_cpp_in_range_read` reads.
+_cpp_in_range_vector(x) = x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES &&
+    (x.T <: AbstractUnitRange || !(x.T <: AbstractRange))
+# The entry of the portable vector `x` at `i`, which the loop the emitter
+# wrote around it keeps within `1:length(x)`, as Julia's own loops over an
+# array's axes assume (`@inbounds`); with `repeat`, an extent of 1 repeats its
+# entry, as a broadcast's operand does.
+function _cpp_in_range_read(x::_CppValue, i; repeat = false)
+    value = "rk_cpp::$(repeat ? "broadcast_get" : "in_range_get")($(x.code), $i)"
+    eltype(x.T) === Bool && (value = "static_cast<bool>($value)")
+    _CppValue(value, eltype(x.T))
+end
+# The axis indices of a broadcast over `arrays`. An axis is `sole` where only
+# one stored array spans it; the same array read twice spans it alone too.
+function _cpp_axis_indices(arrays, indices)
+    function axis(d, i)
+        spanning = unique(a -> a isa _CppValue ? a.code : objectid(a),
+                          filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
+        _CppAxisIndex(i, length(spanning) == 1 && only(spanning) isa _CppValue)
+    end
+    Any[axis(d, i) for (d, i) in enumerate(indices)]
 end
 # The entry of the stored array `x` at the given positions.
 function _cpp_broadcast_read(x::_CppValue, positions)
@@ -58,36 +96,70 @@ function _cpp_broadcast_element(ctx, x::_CppBroadcast, indices)
 end
 
 _cpp_materialize(ctx, value::_CppValue) = value
-function _cpp_materialize(ctx, broadcast::_CppBroadcast)
+_cpp_materialize(ctx, broadcast::_CppBroadcast) = _cpp_broadcast_array(ctx, _cpp_broadcast_cells(ctx, broadcast))
+function _cpp_broadcast_cells(ctx, broadcast::_CppBroadcast)
     arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
-    _cpp_broadcast_loop(ctx, arrays, :broadcast) do cell, indices
-        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, indices))
+    _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices
+        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, _cpp_axis_indices(arrays, indices)))
     end
 end
 
 # Dotted expressions and authored plates differ in the code for one cell,
 # but use the same axes, traversal order and lifetime for cell temporaries.
-function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ())
-    child = _cpp_subcontext(ctx)
+_cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ()) =
+    _cpp_broadcast_array(ctx, _cpp_broadcast_cells(emit_cell, ctx, arrays, prefix); setup)
+
+# One cell's code and the names of the axes it runs over. Its destination is
+# an array of its own (`_cpp_broadcast_array`) or a part of a larger one
+# (`_cpp_cat`).
+function _cpp_broadcast_cells(emit_cell, ctx, arrays, prefix)
     rank = maximum((_cpp_broadcast_rank(a) for a in arrays); init=0)
     lengths = [_cpp_name!(ctx, Symbol(prefix, :_length)) for _ in 1:rank]
     indices = [_cpp_name!(ctx, Symbol(prefix, :_index)) for _ in 1:rank]
     out = _cpp_name!(ctx, Symbol(prefix, :_output))
     cell = _cpp_subcontext(ctx)
     value = emit_cell(cell, indices)
-    if isempty(arrays)
+    (; arrays, prefix, rank, lengths, indices, out, cell, value)
+end
+# The runtime extent of each axis, which checks that the operands' axes agree.
+function _cpp_broadcast_axes!(ctx, cells)
+    for (d, n) in enumerate(cells.lengths)
+        _cpp_line!(ctx, "int64_t $n = 1;")
+        for array in cells.arrays
+            _cpp_line!(ctx, "$n = rk_cpp::broadcast_length($n, $(_cpp_broadcast_extent(array, d)));")
+        end
+    end
+end
+# The loops that compute every cell and store it in `out` at `position`.
+# `in_range` is `_cpp_store!`'s: `out` is a vector that `position` stays in.
+function _cpp_broadcast_fill!(ctx, cells, out, position; in_range = false)
+    (; cell, value) = cells
+    # Julia visits the first axis fastest. Rank fixes this nest; every extent
+    # stays a runtime value, including singleton and empty axes.
+    for (i, n) in Iterators.reverse(collect(zip(cells.indices, cells.lengths)))
+        _cpp_line!(ctx, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    end
+    mark = _cpp_loop_mark!(ctx, cell.lines, value.code)
+    append!(ctx.lines, cell.lines)
+    held = _cpp_name!(ctx, Symbol(cells.prefix, :_value))
+    _cpp_line!(ctx, "auto $held = $(value.code);")
+    _cpp_store!(ctx, out, position, held; in_range)
+    # Older outputs precede this iteration's mark. Keep only this cell's
+    # roots to avoid scanning all previous cells on every iteration.
+    mark === nothing || push!(ctx.lines, _cpp_loop_release(mark, [held]))
+    foreach(_ -> _cpp_line!(ctx, "}"), cells.indices)
+end
+function _cpp_broadcast_array(ctx, cells; setup = ())
+    (; rank, lengths, out, cell, value) = cells
+    if isempty(cells.arrays)
         _cpp_line!(cell, "return $(value.code);")
         return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
     end
+    child = _cpp_subcontext(ctx)
     T = value.T
     type = _cpp_array_element(ctx, T)
-    for (d, n) in enumerate(lengths)
-        _cpp_line!(child, "int64_t $n = 1;")
-        for array in arrays
-            _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, $(_cpp_broadcast_extent(array, d)));")
-        end
-    end
+    _cpp_broadcast_axes!(child, cells)
     rank == 2 && push!(ctx.features, :matrix)
     allocation = rank == 2 ? "filled_matrix" : "filled"
     _cpp_line!(child, "auto $out = rk_cpp::$allocation<$type>(" * join(lengths, ", ") * ", $type{});")
@@ -97,24 +169,21 @@ function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ())
         _cpp_line!(child, "if (rk_cpp::length($out) > 0) {")
         append!(child.lines, setup)
     end
-    # Julia visits the first axis fastest. Rank fixes this nest; every extent
-    # stays a runtime value, including singleton and empty axes.
-    for (i, n) in Iterators.reverse(collect(zip(indices, lengths)))
-        _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
-    end
-    mark = _cpp_loop_mark!(child, cell.lines, value.code)
-    append!(child.lines, cell.lines)
-    held = _cpp_name!(ctx, Symbol(prefix, :_value))
-    _cpp_line!(child, "auto $held = $(value.code);")
-    _cpp_store!(child, out, join(indices, ", "), held)
-    # Older outputs precede this iteration's mark. Keep only this cell's
-    # roots to avoid scanning all previous cells on every iteration.
-    mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
-    foreach(_ -> _cpp_line!(child, "}"), indices)
+    # A vector result has an entry for each index of its one axis.
+    _cpp_broadcast_fill!(child, cells, out, join(cells.indices, ", "); in_range = rank == 1)
     isempty(setup) || _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Array{T,rank}
-    _cpp_built(ctx, child.lines, R)
+    _cpp_new_array(ctx, child.lines, R)
+end
+
+# An array a loop of its own fills (`_cpp_built`). Where its elements are
+# numbers, nothing else holds any of its storage, so a call that takes
+# storage (`_cpp_pass_storage!`, `cumsum`) may take it over too.
+function _cpp_new_array(ctx, lines, R)
+    value = _cpp_built(ctx, lines, R)
+    eltype(R) in _CPP_SCALAR_TYPES && push!(ctx.ownership.fresh, value.code)
+    value
 end
 
 # Structured plan operations retain one runtime loop irrespective of input sizes.
@@ -255,8 +324,9 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
     row, inputs = _cpp_plate_inputs!(setup, op, args; split)
     held = _source_first_cell_values(op.kernel.plan, split)
     _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices
+        axes = _cpp_axis_indices(arrays, indices)
         # The shared work's values follow the plate's own arguments.
-        cell_args = Any[j in A || j > length(args) ? a : _cpp_broadcast_element(cell, a, indices)
+        cell_args = Any[j in A || j > length(args) ? a : _cpp_broadcast_element(cell, a, axes)
                         for (j, a) in enumerate(inputs)]
         isempty(held) && return _cpp_plan_call(cell, row, cell_args)
         first_cell = (; values = held, lines = setup.lines, closed = Ref(0),
@@ -330,7 +400,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         _cpp_line!(child, "if (!$seeded) { $name = $term; $seeded = true; } else {")
     end
     _cpp_line!(child, T <: Integer ?
-        "$name = rk_cpp::add<$(_cpp_type(T))>($name, $term);" :
+        "$name = $(_cpp_integer_arithmetic(child, "add", T, name, term));" :
         "$name += $term;")
     seeded === nothing || _cpp_line!(child, "}")
     test === nothing || _cpp_line!(child, "}")
@@ -355,15 +425,17 @@ end
 # fastest. Each sequence is evaluated once, before any element; the element
 # type is the element expression's (converted to `T` in the typed form), as
 # Julia infers it for a type-stable body, so an empty comprehension has it
-# too. Every axis stays a runtime loop. A filter's data-dependent length,
-# nested `for` clauses and more than two iterators are not translated yet.
+# too. Every axis stays a runtime loop. A filter or nested `for` clauses give
+# a length the data decide (`_cpp_grown_comprehension`); more than two
+# iterators are not translated yet.
 function _cpp_comprehension(ctx, generator, T)
+    (Meta.isexpr(generator, :flatten) ||
+     Meta.isexpr(generator, :generator) && any(x -> Meta.isexpr(x, :filter), generator.args[2:end])) &&
+        return _cpp_grown_comprehension(ctx, generator, T)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx,
-        "a comprehension with nested `for` clauses is not translated yet")
+        "a comprehension of the form `", generator, "` is not translated yet")
     generator = _cpp_destructured_generator(generator)
     iterators = generator.args[2:end]
-    any(x -> x isa Expr && x.head === :filter, iterators) && _cpp_error(ctx,
-        "a filtered comprehension has a data-dependent length; it is not translated yet")
     length(iterators) in (1, 2) || _cpp_error(ctx,
         "a comprehension over more than two iterators is not translated yet")
     child = _cpp_subcontext(ctx)
@@ -431,5 +503,120 @@ function _cpp_comprehension(ctx, generator, T)
     end
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _cpp_built(ctx, child.lines, R)
+    built = _cpp_new_array(ctx, child.lines, R)
+    # An element expression that allocates new storage each time it runs
+    # fills the vector with arrays no name holds (`_cpp_hold_elements!`).
+    !matrix && E <: Vector && eltype(E) in _CPP_SCALAR_TYPES && value.code in ctx.ownership.fresh &&
+        _cpp_is_portable(ctx) && push!(ctx.ownership.fresh_elements, built.code)
+    built
+end
+
+# A comprehension whose length the data decide: nested `for` clauses,
+# `[e for a in A for b in B]`, of which each later clause runs once for every
+# element of the earlier ones and may read them, and a filter on any clause,
+# `[e for a in A if p]`. Julia's order is that of the loops written out, the
+# first clause outermost, so it is translated as those loops, appending each
+# element to a fresh vector with `push!` (`cpp_growth.jl`), each loop a
+# runtime loop over its sequence, evaluated where Julia evaluates it. The
+# element type is the element expression's for the clauses' element types,
+# as Julia infers it (`T`'s in the typed form `T[...]`, to which each element
+# is converted), so no elements give an empty vector of it. A name the
+# element assigns follows the loops' scoping, which is the comprehension
+# closure's: one the function already has is the function's (Julia assigns it
+# through the closure), any other each element's own. A clause of several
+# iterators (`for a in A, b in B`) together with a filter or a nested clause,
+# and elements that are not numbers, are not translated yet.
+function _cpp_grown_comprehension(ctx, generator, T)
+    levels = Tuple{Any,Any}[]  # (iterator, filter or `nothing`), outermost first
+    element = _cpp_comprehension_levels!(ctx, levels, generator)
+    # The element type, from the element expression translated where each
+    # clause's variable holds an element of its sequence; these lines are
+    # not kept.
+    probe = _cpp_subcontext(ctx)
+    for (iterator, _) in levels
+        sequence = _cpp_value(probe, _cpp_expr(probe, iterator.args[2]))
+        sequence.T <: AbstractArray || _cpp_error(ctx, "a comprehension over a ", sequence.T,
+            " is not translated yet; one over a vector, a matrix or a unit range is")
+        for table in (probe.declarations, probe.unbound, probe.pending)
+            delete!(table, iterator.args[1])
+        end
+        probe.locals[iterator.args[1]] = _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T))
+    end
+    _cpp_shadow_locals!(probe, element)
+    value = _cpp_value(probe, _cpp_expr(probe, element))
+    _cpp_is_bottom(value) && _cpp_error(ctx,
+        "a comprehension whose element expression never returns is not translated yet")
+    E = T === nothing ? value.T : T
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a comprehension with a filter or nested `for` clauses ",
+        "whose elements are of type ", E, " is not translated yet; one whose elements are numbers is")
+    out = gensym(:comprehension)
+    body = Expr(:call, push!, out, element)
+    for (iterator, condition) in Iterators.reverse(levels)
+        condition === nothing || (body = Expr(:if, condition, Expr(:block, body)))
+        body = Expr(:for, iterator, Expr(:block, body))
+    end
+    _cpp_expr(ctx, Expr(:let, Expr(:block), Expr(:block, Expr(:(=), out, Expr(:ref, E)), body, out)))
+end
+# The clauses of a comprehension's generator, outermost first, into `levels`;
+# returns its element expression.
+function _cpp_comprehension_levels!(ctx, levels, ex)
+    nested = Meta.isexpr(ex, :flatten, 1)
+    generator = nested ? only(ex.args) : ex
+    Meta.isexpr(generator, :generator) && length(generator.args) >= 2 || _cpp_error(ctx,
+        "a comprehension of the form `", ex, "` is not translated yet")
+    clauses = generator.args[2:end]
+    condition = nothing
+    if length(clauses) == 1 && Meta.isexpr(only(clauses), :filter)
+        condition = only(clauses).args[1]
+        clauses = only(clauses).args[2:end]
+    end
+    length(clauses) == 1 || _cpp_error(ctx, "a comprehension clause of ", length(clauses), " iterators ",
+        "with a filter or a nested `for` clause is not translated yet; one iterator per clause is")
+    iterator = only(clauses)
+    Meta.isexpr(iterator, :(=), 2) && iterator.args[1] isa Symbol ||
+        _cpp_error(ctx, "a destructured comprehension iterator is not translated yet")
+    push!(levels, (iterator, condition))
+    nested ? _cpp_comprehension_levels!(ctx, levels, generator.args[1]) : generator.args[1]
+end
+
+# `Tuple(f(q) for q in t)` over a tuple `t` whose length its type gives: a
+# tuple of values known while translating (`fieldnames(T)`) or a tuple value.
+# The element expression is translated once for each entry in order, `q`
+# bound to it, so a field name it reads is known there (`getfield.(rows, q)`).
+# The count is the tuple type's, fixed structure rather than data. Each
+# element is held as it is computed, in Julia's order.
+function _cpp_tuple_generator(ctx, generator)
+    length(generator.args) == 2 && Meta.isexpr(generator.args[2], :(=), 2) &&
+        generator.args[2].args[1] isa Symbol || _cpp_error(ctx, "`Tuple` of a generator with a filter, ",
+            "several iterators or a destructured iterator is not translated yet")
+    name, source = generator.args[2].args
+    sequence = _cpp_expr(ctx, source)
+    _cpp_is_bottom(sequence) && return _cpp_bottom!(ctx, sequence)
+    entries = if sequence isa Tuple
+        Any[x for x in sequence]
+    elseif sequence isa _CppValue && sequence.T <: Tuple && isconcretetype(sequence.T)
+        held = _cpp_held_record(ctx, sequence)
+        Any[_cpp_record_field(ctx, held, i) for i in 1:fieldcount(sequence.T)]
+    else
+        _cpp_error(ctx, "`Tuple` of a generator over a ", _cpp_operand_type(sequence), " is not translated ",
+                   "yet; over a tuple, whose length its type gives, it is")
+    end
+    values = _CppValue[]
+    for entry in entries
+        body = _cpp_subcontext(ctx)
+        _cpp_shadow_locals!(body, generator.args[1])
+        for table in (body.declarations, body.unbound, body.pending)
+            delete!(table, name)
+        end
+        body.locals[name] = entry
+        value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        _cpp_has_array(value.T) && _cpp_error(ctx, "`Tuple` of a generator whose elements hold arrays ",
+            "(", value.T, ") is not translated yet; of numbers and records of numbers it is")
+        append!(ctx.lines, body.lines)
+        element = _cpp_name!(ctx, :tuple_element)
+        _cpp_line!(ctx, "auto " * element * " = " * value.code * ";")
+        push!(values, _CppValue(element, value.T, value.owned))
+    end
+    _cpp_tuple(values)
 end

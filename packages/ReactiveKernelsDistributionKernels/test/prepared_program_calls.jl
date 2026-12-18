@@ -40,7 +40,15 @@ end
 # its checks first, so its rows share nothing. The readers describe the
 # program for arguments of the declared types: of such an `if` they read the
 # guard and the first copy.
+#
+# A call ahead of a plate's loop that keeps the first cell's order before the
+# shared work hoisted above it (`RK._plate_first_cell_call`, RK 0.2.63) takes
+# that work and the first cell's statements as programs. It runs them only
+# where Julia no longer proves the work pure and nonthrowing for the methods it
+# compiles the plate with; statements the plate does run ahead of its loop
+# stand outside the call. The readers read only the values the call passes.
 function read_parts(ex::Expr)
+    ex.head === :call && RK._plate_first_cell_call(first(ex.args)) && return ex.args[4:end]
     ex.head === :if && length(ex.args) == 3 && type_guard(ex.args[1]) ?
         ex.args[1:2] : ex.args
 end

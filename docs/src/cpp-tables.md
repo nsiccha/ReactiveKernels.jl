@@ -38,7 +38,7 @@ a vector, converting each field to the element type.
 A vector of tuples of numbers is ordered by Julia's `isless`: field by
 field, NaN after every number and -0.0 before 0.0. `sort`, `sort!`,
 `sortperm`, `unique`, `searchsortedfirst` and `searchsortedlast` all use this
-order, and so does `issorted` (0.2.98 and later) of a vector of numbers or
+order, and so does `issorted` (0.2.115 and later) of a vector of numbers or
 tuples. The `by` keyword of `sort`, `sort!` and `sortperm` computes each key
 once and sorts stably, as Julia's default algorithm does. `sort!` sorts a
 vector of the body in place; `sort!(unique(v))` sorts the new vector.
@@ -46,7 +46,7 @@ vector of the body in place; `sort!(unique(v))` sorts the new vector.
 ## Vararg arguments
 
 A call of an `@traceable` method whose last formal is a Vararg one
-(`args...`, `args::T...`, `args::Vararg{T,N} where {N}`; 0.2.98 and later)
+(`args...`, `args::T...`, `args::Vararg{T,N} where {N}`; 0.2.115 and later)
 binds the leading formals one to one and the Vararg name to the trailing
 arguments as one tuple, of the length the call gives, as `jax_source` does;
 `N` reads that length. The body reads the tuple with `length(args)`,
@@ -61,8 +61,9 @@ translated yet, nor is `findfirst`, whose `nothing` has no C++ value.
 
 ## Dict and Set
 
-A `Dict` or `Set` whose keys and values are numbers or tuples of numbers is a
-hash table of the call. The translated operations are:
+A `Dict` or `Set` whose keys and values are numbers, strings or tuples of
+them (strings from 0.2.110) is a hash table of the call. The translated
+operations are:
 
 - `Dict{K,V}()`, `Set{T}()`;
 - `Dict(pairs)`, `Set(values)` and their generator forms
@@ -75,8 +76,15 @@ A `Dict{K,Int}` that an `enumerate` loop fills with first positions,
 `get!(d, v, i)`, and that is then only read by `get`, keeps its sorted lookup
 ([C++ translations](cpp-translations.md)).
 
-Keys compare as Julia's `isequal` does: all NaNs are one key, and -0.0 is a
-different key from 0.0. A missing key is Julia's `KeyError`. The portable
+Keys compare as Julia's `isequal` does: all NaNs are one key, -0.0 is a
+different key from 0.0, and two strings are one key when their UTF-8 bytes are
+equal, without normalization. Sorted, strings are in Julia's `isless` order,
+byte by byte. A string key or value is a `std::string` in the exception
+runtime. In the portable runtime it is a view of an input's label
+([`Vector{String}` inputs](cpp-aggregate.md)) or of a literal, both of which
+outlive the call. A string the body computes there, such as `"c$(i)"`, is an
+error message only, which keeps its authored text, so as a key or value it
+raises `CppEmissionError`; the exception runtime computes it. A missing key is Julia's `KeyError`. The portable
 runtime reports it as status 3; the exception runtime throws
 `std::out_of_range`. A key must already have the table's key type (`d[1]` of a
 `Dict{Float64,…}` is refused): Julia finds a key of another type by `isequal`
@@ -91,6 +99,27 @@ or `first` of one, raises `CppEmissionError`.
 A table, like a vector that grows ([C++ vectors that grow](cpp-growth.md)),
 is filled only through the name that made it. A second name (`e = d`) is
 refused, and a function the table is passed to may only read it.
+
+## Label ranges in Int128
+
+A dense table indexed by labels needs the range of its labels, which
+`maximum(labels) - minimum(labels) + 1` computes wrongly when it overflows
+`Int64`. From 0.2.113 `Int128` is an internal scalar of both runtimes, so
+`Int128(maximum(labels)) - Int128(minimum(labels)) + 1` has no overflow, and a
+checked `Int` of it is Julia's `InexactError` beyond `Int64` (status 7 of the
+portable runtime). The other translated operations are `Int128(x)` of an
+`Int64`, `Int32`, `UInt64`, `UInt32` or `Bool`, Int128 literals, `+`, `-` and
+`*` (wrapping, as in Julia), comparisons, `&`, `|`, `xor`, `abs`, `min` and
+`max`, and checked `Int32(x)`, `UInt64(x)`, `UInt32(x)` and `Bool(x)`.
+
+The C++ type is `__int128`, a GCC and Clang extension declared with
+`__extension__`, so `-Wall -pedantic` stays quiet. MSVC has no 128-bit
+integer, and a source that uses one stops there with `#error`. The product is
+formed from 64-bit products, so a wasm32 link against wasi-libc alone needs no
+compiler-rt builtin. An Int128 does not cross the entry ABI and is not an
+element of an array or a table: an input, an output, a `Vector{Int128}` or a
+`Dict` keyed by Int128 raises `CppEmissionError`, as do `/`, `div`, `rem`,
+shifts and float operands of an Int128.
 
 ## Local helpers that append
 
@@ -133,6 +162,11 @@ function value, translated as a closure.
   value, since Julia does not let it change. A floating-point constant, and a
   global that is not `const`, stay runtime HAVE inputs.
 - `iszero(x)` and `isone(x)` of a number are `x == 0` and `x == 1`.
+- `ismissing(x)` is decided by `x`'s type, as `isnothing(x)` is
+  ([C++ arrays](cpp-arrays.md)), from 0.2.110: `ismissing(v[k])` of a
+  numerical or string vector is `false`, as in a check that each cell has a
+  non-missing label. A test whose answer depends on the value raises
+  `CppEmissionError`.
 - `>(c)`, `<=(c)` and the other one-operand comparisons are functions of
   their first operand, as in `all(>(0), k)`.
 - A type parameter bound such as `AbstractVector{<:Integer}` in a helper's

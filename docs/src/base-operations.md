@@ -2,7 +2,9 @@
 
 Base operations that an `@traceable` helper writes in plain Julia, translated
 as Julia computes them (0.1.625 and later). This page continues
-[C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md).
+[C++ translations](cpp-translations.md) and [JAX translations](jax-translations.md);
+the JAX translations of the other operations are in
+[Base operations in JAX helpers](jax-base-operations.md).
 
 ## Checked singleton extraction
 
@@ -111,8 +113,13 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   with names alone.
 - `sign(x)` of a real scalar returns the same type as `x` and preserves
   `-0.0`, `0.0` and `NaN`.
+- Keyword `repeat`, `map`, integer `fld`, `cld`, `mod` and `mod1`,
+  Statistics' `median`, and the fields and folds of tuples (0.2.114 and later)
+  are in [C++ summary operations](cpp-summaries.md).
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
-  `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`; `isequal` of
+  `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`;
+  `hypot(x, y)` of two real numbers (0.2.110 and later), in the float type
+  they promote to, within an ulp of Julia's value; `isequal` of
   numbers (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true); `a === b`
   and `a !== b` of numbers (equal bits) and of values of two types, which are
   never `===` (`d === nothing` of a tuple `d`; a `nothing` argument's own
@@ -121,47 +128,20 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - An interpolated message, `"need positive, got $x"`, evaluates its values in
   order; the exception runtime prints each number as Julia's `print` does (a
   float's shortest round-tripping digits, `1.0e-5`, `NaN`), and the portable
-  runtime reports the exception by its status alone. A helper that returns
+  runtime reports the exception by its status alone. A message joined with
+  `*`, `"a positive " * "value for $n entries"`, is the same: literals are
+  joined while translating, and the exception runtime joins the rest at run
+  time (0.2.109+). A helper that returns
   `nothing` after its checks is called as a statement, also where its result
   is bound or in a conditional's arm, and its result is that `nothing`.
+- A portable message may interpolate any value, such as the vector of labels
+  a check read (`"got $(labels)"`, 0.2.110 and later): the message keeps its
+  authored text, and the value is computed in order. The exception runtime,
+  which prints its message, interpolates numbers, Booleans, strings and
+  symbols, and refuses another value.
 
 A global numerical value a helper reads stays a refusal: numerical values
 remain runtime HAVE inputs. The exception, from 0.2.96, is a module's `const`
 integer or Boolean, such as an enumeration's code (`const NORTH = 1`), which
 Julia does not let change and which is written as its value. A floating-point
 `const` stays an input.
-
-## JAX
-
-In `jax_source` device code, `maximum(f, x)`, `minimum(f, x)` and
-`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. `all(p, x)` and
-`any(p, x)` test every entry for a predicate that is total and pure over
-numbers, `iszero`, `isfinite`, `isnan`, `isinf`, `signbit` or `!` of one;
-another predicate is refused because Julia stops at the first entry that
-decides the value. `signbit` and `isequal` of numbers translate
-(`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true), as do `eps(x)` of
-a float, `copysign(x, y)` of a signed integer `x` (a float `x` keeps its
-lowered translation) and `for j in a, i in b`, Julia's loop nest. XLA flushes
-subnormal floats to zero, so `eps` and the bits of a subnormal value can
-differ from Julia's there. `A .= x` and `A .op= x` of a local array of static
-shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
-functionally, as `A[i] = v` does, with entries converted to its element type
-and a vector stored into a matrix as a column; `===` decides while tracing,
-on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
-`Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
-
-### Reads outside an array in JAX
-
-From 0.2.95, `jax_source` translates the superposition cell
-[above](#Reads-outside-an-array) too, with the same forms of `get` and
-`checkbounds`. A ragged row counts its own length, not its padding. Where the
-entry is a number, the module gathers one entry per cell and selects it or
-`default`; an index outside adds nothing to the array's gradient. Where the
-entry is a row or a record, and for `get(f, A, i)`, the read is a conditional.
-Prefer `get` to `checkbounds(Bool, A, i) ? A[i] : default` in a plate cell:
-`jax.vmap` copies the whole array for every cell of a conditional that reads
-it.
-
-`reduce(vcat, cells; init)` puts the vector `init` before the cells' entries
-and gives `init` when there are no cells, where `reduce(vcat, cells)` raises
-Julia's error.

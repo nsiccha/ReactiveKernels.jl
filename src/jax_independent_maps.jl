@@ -192,7 +192,8 @@ function _jax_copy_offset(ctx, index, var)
     # Translate through the ordinary scalar dispatch, including wrappers.
     # Only a pure sum ending in the induction variable is a contiguous copy.
     scope = _JaxScope(ctx.scope)
-    inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module, copy(ctx.locals), ctx.captures)
+    inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module, copy(ctx.locals), ctx.captures;
+                        caller = ctx)
     inner.traced_branches = ctx.traced_branches
     item = _jax_identifier(scope.used, :copy_index)
     inner.locals[var] = _PyVal(item, Int)
@@ -215,7 +216,8 @@ function _jax_map_sign(ctx, condition, op, entry, T)
         condition.args[end-1] === entry && condition.args[end] isa Real &&
         iszero(condition.args[end]) || return false
     scope = _JaxScope(ctx.scope)
-    inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module, copy(ctx.locals), ctx.captures)
+    inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module, copy(ctx.locals), ctx.captures;
+                        caller = ctx)
     inner.traced_branches = ctx.traced_branches
     variable = _jax_identifier(scope.used, :map_entry)
     inner.locals[entry] = _PyVal(variable, T)

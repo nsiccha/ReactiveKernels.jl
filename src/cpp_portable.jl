@@ -12,6 +12,8 @@ end
 function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
     _cpp_textual(T) && return "std::string_view"
+    _cpp_is_table(T) && return "rk_cpp::dict<" * _cpp_portable_type(_cpp_table_key(T), false) * ", " *
+        _cpp_portable_type(_cpp_table_value(T), false) * ">"
     _cpp_is_record(T) && return "std::tuple<" * join(
         (_cpp_record_type(T, i) === Nothing ? "std::nullptr_t" :
          _cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
@@ -25,11 +27,14 @@ _cpp_result_type(ctx, T, owned) = _cpp_is_portable(ctx) && T !== Union{} ?
     _cpp_portable_type(T, owned) : _cpp_backend_type(ctx, T)
 # Elements have one representation regardless of which iteration produced
 # them. Nested array handles are read-only views of call storage; records
-# preserve this recursively. The runtime constructs elements in place.
+# preserve this recursively. The runtime constructs elements in place. Only a
+# write into an element that its nested array alone holds writes through one
+# (`_cpp_element_target`).
 _cpp_element_needs_alias(T) = T <: AbstractUnitRange ? false :
     _stored_array(T) || _cpp_is_qr_q(T) ||
     (_cpp_is_record(T) && any(_cpp_element_needs_alias, _cpp_record_types(T)))
 function _cpp_array_element(ctx, T)
+    _cpp_int128_contained(T) && _cpp_int128_element(Vector{T})
     _cpp_is_complex(T) && return _cpp_type(_cpp_complex_type!(ctx, T))
     if !_cpp_is_portable(ctx)
         # std::vector copies its elements: storing an array would sever the
@@ -242,6 +247,13 @@ template<class T> struct array {
   T* end() const { return n == 0 ? data : data + n; }
 };
 template<class T> view<T>::view(const array<T>& a) : data(a.data), n(a.n) {}
+// A handle that writes the entries of `a`, an element of a nested array whose
+// elements the call allocated and that alone holds them, as translation
+// proves (`_cpp_element_target`). Elements are stored as read-only views; the
+// storage itself is the call's own, which it may write.
+template<class T> RK_CPP_ALWAYS_INLINE array<T> writable(const view<T>& a) {
+  return {const_cast<T*>(a.data), a.n};
+}
 template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const view<T>& a) { return a.data; }
 template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const array<T>& a) { return a.data; }
 struct range {
@@ -344,6 +356,18 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx,
   if (!proved) { store(ctx, a, i, value); return; }
   if (!ctx.error) a.data[i-1] = value;
 }
+// Accesses at a position their caller keeps within `1:length(a)`, as the loops
+// RK writes over an array's own extent do. They compare no bound and record no
+// error, so a loop of them carries no error state, which a derivative would
+// otherwise store for each entry. `broadcast_get` repeats the first entry of
+// an operand of extent 1, as a broadcast does.
+template<class T> RK_CPP_ALWAYS_INLINE T in_range_get(const view<T>& a, int64_t i) { return a.data[i-1]; }
+template<class T> RK_CPP_ALWAYS_INLINE T in_range_get(const array<T>& a, int64_t i) { return a.data[i-1]; }
+RK_CPP_ALWAYS_INLINE int64_t in_range_get(const range& a, int64_t i) { return a.first + (i - 1); }
+template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const view<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
+template<class T> RK_CPP_ALWAYS_INLINE T broadcast_get(const array<T>& a, int64_t i) { return a.data[a.n == 1 ? 0 : i - 1]; }
+RK_CPP_ALWAYS_INLINE int64_t broadcast_get(const range& a, int64_t i) { return a.first == a.last ? a.first : a.first + (i - 1); }
+template<class T, class U> RK_CPP_ALWAYS_INLINE void in_range_store(const array<T>& a, int64_t i, U value) { a.data[i-1] = value; }
 template<class T> array<T> filled(context& ctx, int64_t n, T value) {
   static_assert(std::is_trivially_destructible<T>::value, "call storage requires trivial destruction");
   static_assert(alignof(T) <= alignof(std::max_align_t), "call storage element alignment");
@@ -593,9 +617,12 @@ _cpp_assigns(ex, name) = ex isa Expr &&
      _cpp_is_push(ex, name) ||
      any(x -> _cpp_assigns(x, name), ex.args))
 
-function _cpp_store!(ctx, array, index, value; proof = nothing)
+# `in_range`: `index` stays within `array`, a vector the emitter's own loop
+# fills over its extent, so the portable store compares no bound.
+function _cpp_store!(ctx, array, index, value; proof = nothing, in_range = false)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
-        (proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
+        (in_range ? "rk_cpp::in_range_store($array, $index, $value);" :
+         proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :
          "rk_cpp::bounded_store(rk_context, $array, $index, $value, $proof);") :
         "rk_cpp::at($array, $index) = $value;")
 end
@@ -603,7 +630,7 @@ end
 # Helpers requiring an error channel receive the context. This is a source
 # lowering pass over emitter-owned names, before the source leaves RK.
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-    "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
+    "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "convert_int128", "sin", "cos", "tan", "loggamma", "checked_size_add",
     "size", "filled_matrix", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
     "dict_sorted_keys", "dict_sorted_values")
 function _cpp_portable_body(body)
@@ -627,7 +654,7 @@ _cpp_may_set_error(code) = occursin("rk_context", code) || occursin("[&]", code)
 
 function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
     _cpp_line!(ctx, "return $(result.code);")
-    value = _cpp_portable_body(_cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned))
+    value = _cpp_portable_body(_cpp_finished(ctx, _cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned)))
     scalar = result.T <: Union{AbstractFloat,Integer,Bool}
     vector = result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
     scalar || vector || _cpp_error(ctx, "portable output must be one numerical scalar or vector")

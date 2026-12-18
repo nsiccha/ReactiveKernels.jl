@@ -58,8 +58,6 @@ end
     end
 end
 @kernel comp_slices(v::Vector{Float64}, n::Int64) = begin result = sum([sum(v[1:k]) for k in 1:n]) end
-@kernel comp_filtered(v::Vector{Float64}) = begin result = [x for x in v if x > 0] end
-@kernel comp_nested(v::Vector{Float64}) = begin result = [x * y for x in v for y in v] end
 
 # Vector literals. The typed `T[x, y, …]` is `getindex(T, x, y, …)`: Julia
 # converts each element to `T`, so an integer or Boolean element becomes a
@@ -557,15 +555,15 @@ const AGGREGATE = ((gap_column, :gap_column), (mat_column, :mat_column), (mat_ro
 
 @testset "C++ slices, comprehensions and unsigned integers" begin
     # Forms whose result is not translated yet: the emitter names them
-    # instead of producing source that computes something else. A filter
-    # gives a data-dependent length, nested `for` clauses a flattened one,
-    # Julia's `div` and `min` of a signed and an unsigned integer follow their
+    # instead of producing source that computes something else. (Filtered
+    # and nested comprehensions translate from 0.2.114; their values are
+    # checked in test_cpp_summary_operations.jl.) Julia's `div` and `min` of
+    # a signed and an unsigned integer follow their
     # own rules (a negative operand of `min` is an InexactError), the typed
     # concatenations `T[a; b]` and `T[a b]` are not vector literals, and a
     # plate over a tuple of numbers of different types needs a cell type per
     # element.
-    for spec in (comp_filtered, comp_nested, u_mixed_div, u_mixed_min, lit_typed_vcat, lit_typed_hcat,
-                 plate_tuple_mixed)
+    for spec in (u_mixed_div, u_mixed_min, lit_typed_vcat, lit_typed_hcat, plate_tuple_mixed)
         @test_throws CppEmissionError cpp_source(spec; want = :result, runtime = :portable)
     end
     # Unsigned integers are scalars of both ABIs.

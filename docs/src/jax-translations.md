@@ -1,6 +1,6 @@
 # JAX translations
 
-Companion to [JAX source](jax.md): statistics reductions and package mappings; Base operations in helpers are in [Base operations](base-operations.md). The Julia that `prepare_data` runs is in [JAX host preparation](jax-host.md).
+Companion to [JAX source](jax.md): statistics reductions and package mappings; Base operations in helpers are in [Base operations](base-operations.md) and [Base operations in JAX helpers](jax-base-operations.md). The Julia that `prepare_data` runs is in [JAX host preparation](jax-host.md).
 
 ## Factorizations and triangular solves
 

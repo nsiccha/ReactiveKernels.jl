@@ -7,6 +7,7 @@ module CppIntegerOperandTests
 
 using ReactiveKernels, Test, Libdl
 import SpecialFunctions, LogExpFunctions
+include("cpp_test_helpers.jl")
 
 @kernel integer_special(n::Int, m::Int32, x::Float64) = begin
     result = [SpecialFunctions.loggamma(n), SpecialFunctions.loggamma(m + n),
@@ -66,8 +67,9 @@ end
     else
         native = prepare(integer_special; want = :result)
         native_digamma = prepare(integer_digamma; want = :result)
-        boost = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
-        boost_flags = isempty(boost) ? String[] : ["-isystem", boost]
+        digamma_header = "boost/math/special_functions/digamma.hpp"
+        boost_flags, boost = cpp_boost(digamma_header)
+        boost || @test_skip cpp_boost_skip(digamma_header)
         for runtime in (:exceptions, :portable)
             portable = runtime === :portable
             source = cpp_source(integer_special; want = :result, name = :integer_special, runtime)
@@ -79,6 +81,7 @@ end
                     @test all(close(out[i], expected[i]) for i in 1:7)
                 end
             end
+            boost || continue
             source = cpp_source(integer_digamma; want = :result, name = :integer_digamma, runtime)
             compiled(source, :integer_digamma, runtime; flags = boost_flags) do fn
                 for n in (1, 2, 3, 10, 1000)

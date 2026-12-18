@@ -3695,6 +3695,8 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
     args = Any[_kernel_native_calls(arg, mod, shadowed) for arg in ex.args]
     if ex.head === :call && !isempty(args)
         callee = ex.args[1]
+        folded = _native_wide_fold(callee, args, mod, shadowed)
+        folded === nothing || return folded
         replacement = _native_callee_shadowed(callee, shadowed) ? nothing :
             _native_callee_replacement(callee, mod)
         has_keywords = any(arg -> arg isa Expr && arg.head === :parameters, args)
@@ -3705,6 +3707,36 @@ function _kernel_native_calls(ex, mod, shadowed::Set{Symbol})
         end
     end
     Expr(ex.head, args...)
+end
+
+# A call of one of Base's folded operators (`a + b + c + …` is one call of
+# `+`) with more operands than `_NATIVE_FOLD_OPERANDS`, as the left-nested
+# binary calls it computes. Base's method for three or more operands is
+# `afoldl(op, op(op(a, b), c), rest...)`, which applies `op` pairwise from the
+# left (operators.jl), so each binary call here is one that call makes, in
+# its order, and the value and its derivative are the same. Base specializes
+# `afoldl` on at most 34 arguments (its method table's `max_args`): from 36
+# operands it is inferred over a tuple of unknown length, which may throw and
+# may not terminate, so a plate cell that computes it hoists nothing past it
+# and runs no vector loop, and every call is a dynamic call with a heap tuple.
+# A regression with 35 predictors written out took 29 µs at 46 rows where 34
+# took 0.3 µs (todo 0qr5dgw). The split starts below that limit, so it does
+# not rest on Base's exact count. A splatted operand or a keyword keeps the
+# call.
+const _NATIVE_FOLD_OPERANDS = 32
+const _NATIVE_FOLDED_OPERATORS = (:+, :*, :&, :|, :xor, :min, :max)
+function _native_wide_fold(callee, args, mod, shadowed)
+    length(args) - 1 > _NATIVE_FOLD_OPERANDS || return nothing
+    any(arg -> Meta.isexpr(arg, (:..., :parameters, :kw)), args) && return nothing
+    _native_callee_shadowed(callee, shadowed) && return nothing
+    fn = callee isa GlobalRef ? _kernel_global_binding(callee.mod, callee.name) :
+        mod isa Module ? _kernel_resolve_binding(mod, callee) : nothing
+    fn === nothing && return nothing
+    name = findfirst(op -> fn === getglobal(Base, op), _NATIVE_FOLDED_OPERATORS)
+    name === nothing && return nothing
+    op = GlobalRef(Base, _NATIVE_FOLDED_OPERATORS[name])
+    foldl((left, right) -> Expr(:call, op, left, right), args[4:end];
+          init = Expr(:call, op, args[2], args[3]))
 end
 
 _native_callee_shadowed(callee, shadowed) = false

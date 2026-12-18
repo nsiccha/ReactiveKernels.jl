@@ -387,13 +387,17 @@ end
 # long as `v` gathers the positions where it is true. `owned = false` is a read-only
 # gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
 # borrowed, so a write through it is refused, as one through `view(v, a:b)` is.
+# An entry may also be a record of numbers (`_cpp_number_record`), copied whole
+# as Julia's `getindex` copies an immutable entry.
+_cpp_number_record(E) = E isa DataType && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
+    fieldcount(E) > 0 && all(S -> S in _CPP_SCALAR_TYPES, fieldtypes(E))
 function _cpp_gather(ctx, array, indices; owned = true)
     array, indices = _cpp_value(ctx, array), _cpp_value(ctx, indices)
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a gather of a ", array.T, " is not translated yet; `v[I]` of a numerical vector is")
     E = eltype(array.T)
-    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a gather of a ", array.T, " is not translated yet; ",
-        "gathers of numerical vectors are")
+    E in _CPP_SCALAR_TYPES || _cpp_number_record(E) || _cpp_error(ctx, "a gather of a ", array.T,
+        " is not translated yet; gathers of vectors of numbers, and of tuples or named tuples of numbers, are")
     type = _cpp_array_element(ctx, E)
     parent = _cpp_name!(ctx, :gather_parent)
     _cpp_line!(ctx, "auto&& $parent = $(array.code);")
@@ -520,12 +524,35 @@ end
 # contiguous block. Only the shape check and allocation differ. A vcat with a
 # matrix operand is a matrix: each of its columns appends that column of every
 # operand, where a vector is one column and a number one entry.
+# A vector vcat computes a dotted operand that is still lazy here
+# (`_cpp_lazy_operand`) into its block, with no array of its own. Its cells
+# run first, so their errors come before any of the other operands'
+# conversions, as in Julia. One whose cells are no vector of the result's
+# element type is computed on its own.
 function _cpp_cat(ctx, op, args)
     isempty(args) && _cpp_error(ctx, "`", op, "` of no operands has no element type; it is not translated")
     horizontal = op === :hcat
     child = _cpp_subcontext(ctx)
     operands = _CppValue[]
-    for a in args
+    lazy = findfirst(a -> a isa _CppBroadcast, args)
+    cells = nothing
+    if lazy !== nothing
+        cells = _cpp_broadcast_cells(ctx, args[lazy])
+        others = Any[_cpp_value(ctx, a).T for (i, a) in enumerate(args) if i != lazy]
+        T = cells.value.T
+        if horizontal || cells.rank != 1 || !(T in _CPP_SCALAR_TYPES) || any(S -> S <: AbstractMatrix, others) ||
+           promote_type(T, (S <: AbstractArray ? eltype(S) : S for S in others)...) !== T
+            args = Any[args...]
+            args[lazy] = _cpp_broadcast_array(ctx, cells)
+            cells = nothing
+        end
+    end
+    for (i, a) in enumerate(args)
+        if cells !== nothing && i == lazy
+            _cpp_broadcast_axes!(child, cells)
+            push!(operands, _CppValue("", Vector{cells.value.T}))
+            continue
+        end
         v = _cpp_value(ctx, a)
         array = v.T <: Union{AbstractVector,AbstractMatrix}
         (array ? eltype(v.T) : v.T) in _CPP_SCALAR_TYPES ||
@@ -542,8 +569,12 @@ function _cpp_cat(ctx, op, args)
     axis = horizontal ? 2 : 1
     stacked = !horizontal && any(v -> v.T <: AbstractMatrix, operands)
     column = stacked ? _cpp_name!(ctx, :vcat_column) : ""
-    total = reduce((a, b) -> "rk_cpp::checked_size_add($a, $b)",
-                   (_cpp_array_extent(v, axis) for v in operands))
+    # A vector result has an entry for each position the operands fill, so
+    # each store stays in it (`_cpp_store!`'s `in_range`).
+    in_range = !horizontal && !stacked
+    extent(i) = cells !== nothing && i == lazy ? only(cells.lengths) : _cpp_array_extent(operands[i], axis)
+    sizes(range) = reduce((a, b) -> "rk_cpp::checked_size_add($a, $b)", (extent(i) for i in range))
+    total = sizes(eachindex(operands))
     if horizontal
         push!(ctx.features, :matrix)
         rows = _cpp_name!(ctx, :hcat_rows)
@@ -566,27 +597,49 @@ function _cpp_cat(ctx, op, args)
     else
         _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($total, $type{});")
     end
+    if cells !== nothing
+        before = _cpp_name!(ctx, :vcat_before)
+        _cpp_line!(child, "const int64_t $before = $(lazy == 1 ? "0" : sizes(1:lazy-1));")
+        _cpp_broadcast_fill!(child, cells, out, "$before + $(only(cells.indices))"; in_range)
+    end
     _cpp_line!(child, "int64_t $position = 0;")
-    for v in operands
+    for (i, v) in enumerate(operands)
+        if cells !== nothing && i == lazy
+            i == lastindex(operands) || _cpp_line!(child, "$position += $(only(cells.lengths));")
+            continue
+        end
         array = v.T <: AbstractArray
         element = if array
             k = _cpp_name!(ctx, Symbol(op, :_index))
             _cpp_line!(child, "for (int64_t $k = 1; $k <= " *
                 (stacked ? _cpp_array_extent(v, 1) : "rk_cpp::length($(v.code))") * "; ++$k) {")
-            _cpp_broadcast_read(v, stacked && v.T <: AbstractMatrix ? (k, column) : (k,))
+            stacked && v.T <: AbstractMatrix ? _cpp_broadcast_read(v, (k, column)) :
+                _cpp_is_portable(child) && _cpp_in_range_vector(v) ? _cpp_in_range_read(v, k) :
+                _cpp_broadcast_read(v, (k,))
         else
             v
         end
         element.T === E || (element = _cpp_value(child, _cpp_call(child, E, Any[element])))
         _cpp_line!(child, "++$position;")
-        _cpp_store!(child, out, stacked ? "$position, $column" : position, element.code)
+        _cpp_store!(child, out, stacked ? "$position, $column" : position, element.code; in_range)
         array && _cpp_line!(child, "}")
     end
     stacked && _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     T = horizontal || stacked ? Matrix{E} : Vector{E}
-    _cpp_built(ctx, child.lines, T)
+    _cpp_new_array(ctx, child.lines, T)
 end
+# The position in `xs`, the operands of a call of `f`, of the one `_cpp_cat`
+# computes into its block, or 0: the last dotted call, where only names and
+# literals follow it. Reading those runs no code, so all of Julia's operand
+# evaluation still precedes the cells.
+function _cpp_lazy_operand(f, xs)
+    f === vcat || f === _native_vcat || return 0
+    i = findlast(x -> x isa Expr, xs)
+    i !== nothing && _cpp_is_materialized(xs[i]) ? i : 0
+end
+_cpp_is_materialized(x) = Meta.isexpr(x, :call, 2) &&
+    x.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The
 # record ABI publishes a vector from its storage, and a range has none: a

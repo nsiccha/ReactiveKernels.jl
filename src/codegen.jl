@@ -4706,14 +4706,18 @@ function _plate_contract_array_element(::Type{Array{E,N}}) where {E,N}
     isconcretetype(E) || return Any
     _promote_op(_plate_read, Array{E,N}, CartesianIndex{N}) === E ? E : Any
 end
+# A `BitArray` is Base's own packed storage of `Bool`s: a cell reads one
+# `Bool` through Base's indexing, which its type fixes, as an `Array`'s does.
+_plate_contract_array_element(::Type{BitArray{N}}) where {N} =
+    _promote_op(_plate_read, BitArray{N}, CartesianIndex{N}) === Bool ? Bool : Any
 
 # The dimensional scheduler may omit an unused cell input along with its
 # redundant check. Only do that when its in-bounds read is itself removable;
 # otherwise the embedded cell binds its arguments before entering the body.
 # Composition can still use the returned-type evidence above for ragged data.
-function _plate_contract_array_read_elidable(::Type{Array{E,N}}) where {E,N}
+function _plate_contract_array_read_elidable(::Type{T}) where {N,T<:Union{Array{<:Any,N},BitArray{N}}}
     found = _plate_condition_effects(
-        Tuple{typeof(_plate_first_reads),Tuple{Array{E,N}},CartesianIndex{N}},
+        Tuple{typeof(_plate_first_reads),Tuple{T},CartesianIndex{N}},
         Base.get_world_counter(); refine_nothrow = true)
     found !== nothing && found.nothrow &&
         Core.Compiler.is_effect_free(found.effects) &&
@@ -9424,9 +9428,10 @@ function _lower_with_ops_collecting(p::Plan;
             continue
         end
         embedded = inline_embedded ? _embedded_kernel(r.op) : nothing
-        # The outer stable pass would rewrite a literal child's body after
-        # splicing. Keep its compiled call when the parent enables rewrites.
-        if embedded === nothing || (!embedded.simplify && _simplify())
+        # A literal child stays a call of its own (`_literal_body_call`): spliced,
+        # the outer stable pass would also rewrite its body, and Enzyme would
+        # add the caller's derivative terms between its own.
+        if embedded === nothing || !embedded.simplify
             push!(runtime_ops, r.op)
             push!(runtime_recipes, r)
             if haskey(pending_slices, r.id)
@@ -11828,7 +11833,37 @@ end
 # the generated model body or its operands.
 # The generator of each kernel's call method builds its body here once, so these
 # methods do not specialize on the body's type either (as `_prepare`).
-Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args)
+# Whether `F` is a literal kernel's generated body, which starts with
+# `_LITERAL_BODY_MARK` (`_literal_body`): its call is `_literal_body_call`.
+const _LITERAL_BODY_MARK = Expr(:meta, :noinline)
+_literal_body(ast::Expr) =
+    ast.head === :function && length(ast.args) == 2 && ast.args[2] isa Expr &&
+        ast.args[2].head === :block ?
+    Expr(:function, ast.args[1], Expr(:block, _LITERAL_BODY_MARK, ast.args[2].args...)) : ast
+Base.@nospecializeinfer function _literal_native_body(@nospecialize(F::Type))
+    F isa DataType && F <: _PrecompileWarmFunction && (F = F.parameters[1])
+    F isa DataType && F <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return false
+    _literal_marked(_companion_cached_body(F.parameters[2], F.parameters[4]))
+end
+# `compile` wraps a body as `return begin … end` between location metas.
+function _literal_marked(ex)
+    ex isa Expr || return false
+    ex == _LITERAL_BODY_MARK && return true
+    ex.head === :return && length(ex.args) == 1 && return _literal_marked(ex.args[1])
+    ex.head === :block || return false
+    for statement in ex.args
+        statement isa LineNumberNode && continue
+        statement isa Expr && statement.head === :meta && statement != _LITERAL_BODY_MARK &&
+            continue
+        return _literal_marked(statement)
+    end
+    false
+end
+
+Base.@nospecializeinfer function _native_body_call_expr(@nospecialize(F::Type), f, args;
+                                                        boundary::Bool = true)
+    boundary && _literal_native_body(F) &&
+        return :($(GlobalRef(@__MODULE__, :_literal_body_call))($f, $(args...)))
     if F <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction
         return :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
             $f, $(args...)))
@@ -11857,6 +11892,39 @@ for count in 0:_PLATE_CALL_MAX_ARGUMENTS
             $(_native_body_call_expr(F, :(getfield(call, :program)), arguments))
     end
 end
+
+# A literal kernel (`simplify = false`) is entered through a call Julia never
+# inlines, wherever it is called: by a kernel as a statement, inside an
+# expression or as a plate's cell, or by any other code. Enzyme then sums the
+# derivative contributions inside it before adding the sum to its caller's,
+# as JAX does for the `jax.jit`ed literal child (`_jax_literal_child_boundary!`,
+# jax.jl). Inlined, a caller's term of a shared scalar input was added between
+# two of the child's; where those cancel exactly (`loggamma(x + n) -
+# loggamma(x)` at `x = 2^62`, where `x + n == x`) it was lost, and the
+# gradient was 0 where the children's add up to 13 in `log(x)`. Enzyme fixes
+# no order of these additions: LLVM regrouped them under registered Enzyme's
+# fast-math `reassoc` and happened to keep the term; Enzyme dogfood computes
+# derivatives without `reassoc`. A call that returns its argument unchanged
+# does not help, since Enzyme reads its result as the argument itself. Array
+# inputs share their shadow with the caller, so their contributions still
+# meet in it in the order of the reverse sweep.
+#
+# The literal body starts with `_LITERAL_BODY_MARK` (`_literal_body`), which
+# `_native_body_call_expr` reads from the generated function's type
+# (`_literal_native_body`); the `:noinline` meta alone has no effect, since the
+# body is spliced into `generated_callfunc` and called `@inline`. One method
+# per operand count, each operand's type a parameter of its own, as for
+# `_PlateCall`.
+for count in 0:_PLATE_CALL_MAX_ARGUMENTS
+    local arguments = Any[Symbol("argument", index) for index in 1:count]
+    local types = Any[Symbol("Argument", index) for index in 1:count]
+    local typed = Any[:($argument::$type) for (argument, type) in zip(arguments, types)]
+    for F in (RuntimeGeneratedFunctions.RuntimeGeneratedFunction, _PrecompileWarmFunction)
+        @eval @noinline _literal_body_call(f::G, $(typed...)) where {G<:$F,$(types...)} =
+            $(_native_body_call_expr(F, :f, arguments; boundary = false))
+    end
+end
+@noinline _literal_body_call(f::G, args::Vararg{Any,N}) where {G,N} = f(args...)
 
 # A differentiated call boundary enters a warm wrapper's generated body
 # directly. The image-build branch above hands the operation table to a
@@ -12810,11 +12878,13 @@ Base.@nospecializeinfer function _prepare(p::Plan, ast::Expr,
                                           @nospecialize(callables::Tuple),
                                           @nospecialize(recipes::Tuple);
                                           exact_signature::Type = Nothing,
-                                          simplified::Bool = false)
+                                          simplified::Bool = false,
+                                          literal_boundary::Bool = false)
     # Every program compiled here gets the stable rewrites once, unless its
     # preparation already applied them (`_prepare_plan_body`).
     simplified || !_simplify() || (ast = _stable_rewrites(ast, recipes))
-    _prepared_kernel(compile(ast), constants, callables, Tuple(p.have), Tuple(p.want),
+    native = compile(literal_boundary ? _literal_body(ast) : ast)
+    _prepared_kernel(native, constants, callables, Tuple(p.have), Tuple(p.want),
         p, ast, recipes; exact_signature)
 end
 
@@ -13369,14 +13439,17 @@ function _prepare_plan_body(p::Plan; passes = (), bound = (), on_error = nothing
     isempty(passes) || (native_ast = transform(native_ast, passes...))
     # Each top-level plate loop in a function of its own (`_PlateProgram`).
     native_ast = _extract_plate_programs(native_ast)
+    # A literal kernel's compiled body carries `_LITERAL_BODY_MARK`; the body
+    # it keeps (`code_expr`) does not.
+    literal_boundary = !_simplify()
     # The callables the final body reads; a pass may read one the lowering's
     # body did not (`test_ad.jl`, a source transform over the scan metadata).
     callables = _native_table(native_ast, callables)
     _owns_array_regions(p) ||
         return _prepare(p, native_ast, constants, callables, recipes; exact_signature,
-                        simplified = true)
+                        simplified = true, literal_boundary)
 
-    native = compile(native_ast)
+    native = compile(literal_boundary ? _literal_body(native_ast) : native_ast)
     _prepared_kernel(_ArrayFunction(native), constants, callables, Tuple(p.have),
         Tuple(p.want), p, native_ast, recipes; exact_signature)
 end

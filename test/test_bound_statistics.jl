@@ -882,28 +882,6 @@ end
     return total
 end
 
-# The argument types of each plate that `k` runs as a call of its own.
-function _plate_call_arguments(k, args...)
-    code = first(only(code_typed(k, Tuple{map(typeof, args)...}; optimize = true)))
-    type(a) = a isa Core.SSAValue ? code.ssavaluetypes[a.id] :
-        a isa Core.Argument ? code.slottypes[a.n] : typeof(a isa QuoteNode ? a.value : a)
-    calls = Any[Meta.isexpr(s, :(=)) ? s.args[2] : s for s in code.code]
-    [Any[Core.Compiler.widenconst(type(a)) for a in c.args[3:end]] for c in calls
-     if Meta.isexpr(c, :invoke) && occursin("_PlateCall", string(c))]
-end
-
-@testset "a plate's own call receives the parts of its location" begin
-    # Bound data beside live values in one struct: Enzyme refuses the gradient
-    # of a call that takes it on Julia 1.13.
-    idx = repeat([2, 4, 7], 100)
-    u, f, y = randn(RNG, 300), randn(RNG, 300), randn(RNG, 300)
-    k = prepare(ls_rkppl_tuple; bound = (; idx, u, f, y))
-    @test _collapsed(k)
-    calls = _plate_call_arguments(k, randn(RNG, 7), 1.3, 0.5, 0.2, 0.4, 0.7)
-    @test length(calls) > 1
-    @test !any(T -> T <: RK._LSLocation, Iterators.flatten(calls))
-end
-
 @testset "gathered coefficients with shared scalar projections" begin
     # Two intercept and slope columns in every observed group, in shuffled order.
     idx = shuffle(RNG, repeat([2, 4, 7], 100))
@@ -1227,7 +1205,7 @@ end
     return total
 end
 
-@testset "a least-squares plate program receives each part of its location once" begin
+@testset "a least-squares plate program receives its location once" begin
     n = 200
     X = hcat(ones(n), collect(1.0:n) ./ n)
     y = 0.3 .+ 0.7 .* X[:, 2] .+ 0.1 .* sin.(1:n)
@@ -1246,25 +1224,24 @@ end
     end
 
     # When a shared branch selects a constant fallback (`sigma <= 0 => -Inf`),
-    # that arm's plate program receives neither y nor another part of the
-    # least-squares location.
+    # that arm's plate program does not receive the least-squares location or y.
     kg = prepare(ls_once_grouped_guarded; bound = (; g, x, y))
     ast = code_expr(kg)
     wraps = ls_once_wraps(ast)
-    parts = Set(Symbol[:alpha, :b, :g, :x, :y])
-    function find_statistics(node)
+    ls_names = Set{Symbol}()
+    function find_ls_names(node)
         node isa Expr || return
         if Meta.isexpr(node, :call) && first(node.args) isa RK._PlateProgram &&
                 ls_once_reads_rss(first(node.args).ast)
             for a in node.args[2:end]
-                a isa Symbol && occursin("least_squares", string(ls_once_root(wraps, a))) &&
-                    push!(parts, ls_once_root(wraps, a))
+                a isa Symbol && occursin("least_squares_location", string(ls_once_root(wraps, a))) &&
+                    push!(ls_names, ls_once_root(wraps, a))
             end
         end
-        foreach(find_statistics, node.args)
+        foreach(find_ls_names, node.args)
     end
-    find_statistics(ast)
-    @test length(parts) > 5
+    find_ls_names(ast)
+    @test !isempty(ls_names)
     const_inf_arms = 0
     non_rss_ls = 0
     function check_non_rss(node)
@@ -1276,7 +1253,7 @@ end
                     !occursin("standardized", body_str)
                 const_inf_arms += 1
                 for a in node.args[2:end]
-                    a isa Symbol && ls_once_root(wraps, a) in parts && (non_rss_ls += 1)
+                    a isa Symbol && ls_once_root(wraps, a) in ls_names && (non_rss_ls += 1)
                 end
             end
         end

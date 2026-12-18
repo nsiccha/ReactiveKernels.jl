@@ -50,15 +50,24 @@ type alone represents it, so it costs nothing at run time. A tag that stands
 alone as a statement, such as `(Val{:+}(); x)`, is dropped, as Julia drops it.
 
 A plain function of a package that has no C++ translation and no recorded or
-provided source is translated from its lowered code when that code has no
-branch and no loop, as `jax_source` translates such a helper. StanBlocks'
+provided source is read from its lowered code (0.2.94 and later), the code
+[`jax_source` translates](jax-helpers.md) for it too. From 0.2.111 this includes
+code that builds a tuple or a named tuple and code that branches only forward,
+such as `a ? b : c`, `&&`, `if`/`elseif` and an early return; the branches
+stay lazy. It covers the methods a package generates per size with a top-level
+`@eval` loop, a Vararg method, helpers that call one another, and StanBlocks'
 `jcall(Val{:+}(), scope, a, b)`, through which a `@deffun` body calls each
-function, is one: its callee is a global of a module the scope's type names
+function: its callee is a global of a module the scope's type names
 (`getglobal(M, name)`), and it passes its trailing arguments on with
-`f(args...)`. A function of Julia, a standard library or ReactiveKernels
-keeps its own translation. A helper with a branch or a loop, and one that
-calls itself with the same argument types, raise `CppEmissionError`: author
-it with `@traceable`, or supply its source with a provider.
+`f(args...)`. `@traceable` and provided sources come first, and a function of
+Julia, a standard library or ReactiveKernels keeps its own translation. A loop
+or an exception handler, a closure or struct built field by field in the
+lowered code, and a helper that calls itself with the same argument types
+raise `CppEmissionError`: author such a helper with `@traceable`, or supply its
+source with a provider. In the exception runtime, so does a Vararg helper that
+reads its trailing arguments as one tuple holding an array, as the literal
+`(x, a)` does; one that reads them at literal positions (`args[2]`) or only
+passes them on to a function that never reads them translates.
 
 ## Symbols
 

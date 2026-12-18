@@ -1222,6 +1222,11 @@ function _decompose_dotcall(ctx::_FusedDecomposition, func, tup,
         operand = _decompose(ctx, func, false)
         operand === nothing && return nothing
         value, T = operand
+        # A field of a bundle (`D.nmat`: a named tuple, or an immutable struct
+        # whose `getproperty` reads its fields) is the value it holds, read
+        # where the helper reads it, as are a factorization's properties.
+        _nonalloc_field_bundle(T, tup.value) &&
+            return (Expr(:., value, tup), fieldtype(T, tup.value))
         T isa Type && T <: LinearAlgebra.Cholesky || return nothing
         property_type = _static_type(_nonalloc_property, T, Val{tup.value})
         return (Expr(:., value, tup), property_type)
@@ -1237,6 +1242,9 @@ function _decompose_dotcall(ctx::_FusedDecomposition, func, tup,
 end
 
 @inline _nonalloc_property(x, ::Val{field}) where {field} = getproperty(x, field)
+_nonalloc_field_bundle(T, name) = T isa DataType && isconcretetype(T) && isstructtype(T) &&
+    !ismutabletype(T) && hasfield(T, name) && isconcretetype(fieldtype(T, name)) &&
+    (T <: NamedTuple || _update_plain_properties(T))
 
 function _decompose_arguments(ctx::_FusedDecomposition, rawargs,
                               allow_lazy_broadcast::Bool)
@@ -1980,6 +1988,47 @@ function _update_initial_step(ctx, f, types, names, resolved, call_args, binding
      Any[argtypes..., (ctx.argtypes[n] for n in names)...], sizes)
 end
 
+# The stores of a helper whose early returns `@traceable` moved into its
+# branches (`_traceable_tail_body`), so that its body ends in an `if` each path
+# of which ends with the array: `out = zeros(n); if c; …; out else …; out end`.
+# They are that `if` with each path's final `out` dropped, and the helper then
+# returns `out`, so the update leaves its stores where the helper returns and
+# does not return from the kernel. Nothing moves into or out of a loop, a `let`
+# or an `@inbounds` block, and a `nothing` the rewrite left as a statement of
+# its own, which does nothing, is dropped. `nothing` when a path ends with
+# anything else.
+function _update_tail_stores(ex, result)
+    ex === result && return Expr(:block)
+    if Meta.isexpr(ex, :block)
+        last = findlast(a -> !(a isa LineNumberNode), ex.args)
+        last === nothing && return nothing
+        tail = _update_tail_stores(ex.args[last], result)
+        tail === nothing && return nothing
+        kept = Any[a for a in ex.args[1:last-1] if !(a === nothing || a === :nothing)]
+        return Expr(:block, kept..., tail)
+    elseif (Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :elseif, 3))
+        arms = Any[_update_tail_stores(a, result) for a in ex.args[2:3]]
+        any(isnothing, arms) && return nothing
+        return Expr(ex.head, ex.args[1], arms...)
+    end
+    nothing
+end
+# The name the first path of a tail `if` ends with, if it is a name.
+function _update_tail_name(ex)
+    while true
+        ex isa Symbol && return ex
+        if Meta.isexpr(ex, :block)
+            last = findlast(a -> !(a isa LineNumberNode), ex.args)
+            last === nothing && return nothing
+            ex = ex.args[last]
+        elseif Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :elseif, 3)
+            ex = ex.args[2]
+        else
+            return nothing
+        end
+    end
+end
+
 # An update: statements that create the array `result` (`_update_initial_step`)
 # and then fill it with indexed stores, and return it. Scalar statements may
 # come before the array is made (`len = 0; for d in eachindex(m); len += m[d];
@@ -1989,6 +2038,12 @@ end
 # `shadowed` are names that hide a global function without being arguments (a
 # helper's static parameters).
 function _decompose_copy_update!(ctx, statements, result, f, types, names, shadowed)
+    if Meta.isexpr(result, :if)
+        name = _update_tail_name(result)
+        stores = name === nothing ? nothing : _update_tail_stores(result, name)
+        stores === nothing && return nothing
+        statements, result = Any[statements..., stores], name
+    end
     result isa Symbol && !haskey(ctx.argmap, result) || return nothing
     k = findfirst(st -> Meta.isexpr(st, :(=), 2) && st.args[1] === result, statements)
     k !== nothing && k < length(statements) || return nothing
@@ -2259,9 +2314,71 @@ function _decompose_traced_statement!(ctx::_FusedDecomposition, st)
         d === nothing && return false
         d[1] isa Symbol || push!(ctx.stmts, Expr(:(=), gensym(:traced_statement), d[1]))
         return true
+    elseif st.head === :if
+        # A branch the argument types decide, such as a bundle's `Val` field
+        # compared with `Val(:fused)`, runs the arm the call would take: only
+        # that arm is decomposed and run, the other never.
+        arm = _traced_static_arm(ctx, st)
+        arm === nothing && return false
+        statements = Meta.isexpr(arm, :block) ? arm.args : Any[arm]
+        return all(s -> s isa LineNumberNode || _decompose_traced_statement!(ctx, s), statements)
     end
     false
 end
+
+# The arm of `if`/`elseif` chain `st` that the argument types select, an empty
+# block when none does, or `nothing` when a condition is not decided by types.
+function _traced_static_arm(ctx::_FusedDecomposition, st)
+    taken = _traced_static_condition(ctx, st.args[1])
+    taken === nothing && return nothing
+    taken && return st.args[2]
+    length(st.args) < 3 && return Expr(:block)
+    other = st.args[3]
+    Meta.isexpr(other, :elseif) ? _traced_static_arm(ctx, other) : other
+end
+
+# `a === b` or `a !== b` of two values whose types are singletons (`Val(:fused)`,
+# a bundle's `Val` field, `nothing`): two such values are identical exactly when
+# their types are, so the types decide it. `nothing` for any other condition.
+function _traced_static_condition(ctx::_FusedDecomposition, cond)
+    if Meta.isexpr(cond, :block)
+        parts = filter(a -> !(a isa LineNumberNode), cond.args)
+        length(parts) == 1 || return nothing
+        cond = only(parts)
+    end
+    Meta.isexpr(cond, :call, 3) || return nothing
+    resolved = _update_callee(ctx.mod, cond.args[1], ctx.argmap)
+    resolved === nothing && return nothing
+    f = first(resolved)
+    f === (===) || f === (!==) || return nothing
+    A = _traced_singleton_type(ctx, cond.args[2])
+    B = _traced_singleton_type(ctx, cond.args[3])
+    A === nothing || B === nothing ? nothing : (A === B) == (f === (===))
+end
+
+# The singleton type of an argument, a field read of a bundle argument
+# (`D.factor`), `nothing`, or `Val` of a literal, or `nothing`.
+function _traced_singleton_type(ctx::_FusedDecomposition, ex)
+    T = if ex isa Symbol
+        haskey(ctx.argtypes, ex) ? ctx.argtypes[ex] :
+            haskey(ctx.argmap, ex) ? nothing :
+            (v = _nonalloc_resolve_const(ctx.mod, ex); v === nothing ? nothing : typeof(something(v)))
+    elseif Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && ex.args[2].value isa Symbol
+        R = _traced_bundle_type(ctx, ex.args[1])
+        name = ex.args[2].value
+        R isa DataType && isconcretetype(R) && hasfield(R, name) &&
+            (R <: NamedTuple || _update_plain_properties(R)) ? fieldtype(R, name) : nothing
+    elseif Meta.isexpr(ex, :call, 2)
+        resolved = _update_callee(ctx.mod, ex.args[1], ctx.argmap)
+        literal = ex.args[2]
+        resolved !== nothing && first(resolved) === Val &&
+            (literal isa QuoteNode && literal.value isa Symbol || literal isa Integer) ?
+            Val{literal isa QuoteNode ? literal.value : literal} : nothing
+    end
+    T isa Type && Base.issingletontype(T) ? T : nothing
+end
+_traced_bundle_type(ctx::_FusedDecomposition, ex) =
+    ex isa Symbol ? get(ctx.argtypes, ex, nothing) : nothing
 
 function _bind_traced!(ctx::_FusedDecomposition, name::Symbol, value)
     d = _decompose(ctx, value, false)

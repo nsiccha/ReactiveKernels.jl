@@ -17,7 +17,9 @@
 # ReactiveKernels meets this in `prepare_ad_pullback` of a scalar output, which
 # DifferentiationInterface evaluates in split mode: the pullback with seed 1.0
 # returned 0.0 for a parameter whose derivative is not zero, while
-# `prepare_ad` was right (snag `scalar-pullback-5e4ac6e0`).
+# `prepare_ad` was right (snag `scalar-pullback-5e4ac6e0`). There the read sat
+# in a helper the kernel calls; `test/test_ad_guarded_read_pullback.jl` covers
+# that case.
 #
 # Recorded on a Linux fleet host, Julia 1.10.12, 2026-12-17:
 #
@@ -30,8 +32,13 @@
 #     nested        right                 Reverse and split wrong
 #     branchy       right                 Reverse and split wrong
 #
-# So only the dogfood line is affected. Whether one of its changes causes this
-# or it lacks an upstream repair is not established.
+# So only the dogfood line was affected. The cause was its libEnzyme repair
+# `array_grow_callee_shadow_address` (from `d106f97c`): the read's bounds check
+# made libEnzyme tape the address of `p`'s shadow, which the reverse pass
+# allocates anew. `reverse_only_array_shadows` repairs it from dogfood
+# `7153b0a7`, libEnzyme `9e85705d` (Enzyme snag `guarded-read-spl-d4824409`).
+# On dogfood `589c06f9` with `9e85705d`, all five are right in both modes
+# (Julia 1.10.12, 2026-12-18). Julia 1.12 and 1.13 were not affected.
 #
 # The script exits with an error while any derivative is wrong.
 using Enzyme, LinearAlgebra

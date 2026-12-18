@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.98
+## 0.2.115
 
 - `cpp_source` and `cpp_entry` translate a call to an `@traceable` method
   with a trailing Vararg formal (`args...`, `args::T...`,
@@ -44,6 +44,303 @@ are recorded in the git history only.
 - `sizehint!(v, n)` translates: it returns `v`, and a new vector
   (`sizehint!(T[], n)`) stays new, so a `push!` onto the name it is assigned
   to translates.
+
+## 0.2.114
+
+- `cpp_source` and `cpp_entry` translate, in both runtimes, operations of
+  summary helpers they refused: `repeat(x; inner = k, outer = m)` of a vector
+  or unit range; comprehensions with nested `for` clauses or a filter,
+  `[k for k in eachindex(a) for _ in b]` and `[v for v in x if v > 0]`, as
+  their loops appending to a fresh vector of numbers; `fld`, `cld`, `mod` and
+  `mod1` of integers, with Julia's signs and `DivideError`; Statistics'
+  `median(x)` of a vector or matrix of numbers (NaN in, NaN out, Julia's
+  order of signed zeros); `map(f, x)` of one array or range, also with an
+  anonymous `f`; `getfield(r, :a)`, `getproperty(r, :a)` and
+  `getfield(t, 2)` with the field written in the call, also broadcast
+  (`getfield.(rows, :a)`); `Tuple(f(q) for q in t)` over a tuple whose length
+  its type gives (`fieldnames(T)`); and gathers `rows[idx]` and `rows[mask]`
+  of a vector of tuples or named tuples of numbers, also in a plate cell
+  (snag `rk-cpp-entry-rea-19495b7a`).
+- `sum(t)` and `prod(t)` of a tuple of numbers of one type, such as the
+  `Tuple` of a generator above, fold its fields as Julia does instead of
+  reaching the array reduction; of a tuple of mixed types they raise
+  `CppEmissionError`.
+
+## 0.2.113
+
+- `cpp_source` translates `Int128` as an internal scalar of both runtimes, so
+  a range of `Int64` labels can be formed without overflow and converted back
+  with a checked `Int`, as a dense label table's range check does
+  (`Int128(maximum(labels)) - Int128(minimum(labels)) + 1 <= 4 * length(labels) + 64`).
+  `Int128(x)` of an `Int64`, `Int32`, `UInt64`, `UInt32` or `Bool`, Int128
+  literals, `+`, `-` and `*` (wrapping), comparisons, `&`, `|`, `xor`, `abs`,
+  `min` and `max` are translated. `Int(x)`, `Int32(x)`, `UInt64(x)`,
+  `UInt32(x)` and `Bool(x)` of an Int128 are checked: a value outside the type
+  is Julia's `InexactError`, status 7 of the portable runtime. The C++ type is
+  GCC's and Clang's `__int128`, declared with `__extension__` so that
+  `-Wall -pedantic` stays quiet; a compiler without it, such as MSVC, stops
+  at an `#error`. The product is formed from 64-bit products, so a wasm32 link
+  against wasi-libc alone needs no compiler-rt builtin. An Int128 does not
+  cross the entry ABI and is not an element of an array or a table: such an
+  input, output, `Vector{Int128}` or `Dict` key raises `CppEmissionError`
+  naming the port or type (`cpp-tables.md`).
+
+## 0.2.112
+
+- `cpp_source` and `cpp_entry` translate writes into an element of a vector of
+  numerical vectors that the vector alone holds, in the portable runtime: a
+  local assigned once a comprehension whose element allocates a new vector
+  each time (`[Vector{Int}(undef, counts[k]) for k in 1:n]`, `zeros`, `fill`,
+  `copy`), whose body reads no element of it whole, nor the local itself
+  before its last use. `rows[a][j] = r`, its updates (`+=`, …), slice stores
+  (`rows[a][i:j] = v`) and broadcasts (`rows[a] .= v`, `rows[a][i:j] .*= c`)
+  write that element in place, so a partition that counts each cell's rows
+  and then fills the cells translates. Its other uses read or write entries
+  (`rows[a][j]`) and extents (`length`, `size`, `axes`, `eachindex`,
+  `firstindex`, `lastindex`, `isempty` of `rows` or `rows[a]`). Any other
+  write into an element of an owned vector of vectors raises
+  `CppEmissionError`, naming why: the element may be an input's row or
+  storage another name holds, which Julia's write would reach too. Writes
+  inside a nested function, generator or comprehension, and a range read
+  `rows[i:j]` of such a local, are refused. Before, every write into a nested
+  element raised `writing a borrowed input is not permitted`.
+
+## 0.2.111
+
+- `cpp_source` and `cpp_entry` read a plain helper that has no `@traceable`
+  source and no provider's source from its lowered code as Julia source, and
+  translate it as recorded source, as `jax_source` does: a function outside
+  Julia and the ReactiveKernels packages, called with positional arguments,
+  whose lowered code is straight-line or branches only forward. This replaces
+  0.2.94's statement-by-statement path, which took only straight-line code and
+  stopped at the first tuple or named tuple a helper built (`call to tuple ...
+  has no C++ translation`) and at a callee named through its module (`call to
+  getproperty with types Any[Module, Symbol]`). The methods a package
+  generates per size with a top-level `@eval` loop, one-line forwards to
+  another module's function (StanBlocks' `@deffun @juliacompat` methods, which
+  call `jcall` through the interpolated module), and helpers with
+  `a ? b : c`, `if`/`elseif` or an early return now translate, so a consumer no longer has to register their
+  source to export a kernel to C++. Branches stay lazy. A helper with a loop
+  or an exception handler still raises `CppEmissionError`, now naming the
+  loop. Both backends take the same lowered code (`_lowered_control`). See
+  [plain helpers](docs/src/cpp-functions.md#Dispatch-tags-and-plain-helpers)
+  (snag `rk-cpp-entry-rea-14fab8a5`).
+- A Vararg helper's trailing arguments read at a literal position
+  (`args[2]`) are read as they are, without building their tuple. Where the
+  helper reads them as one tuple that holds an array, the exception runtime
+  raises `CppEmissionError` as it does for the literal `(x, a)`, since its
+  tuples copy arrays that Julia's share; 0.2.94 copied them. Passing that
+  tuple on to a function that never reads it, as StanBlocks' `jcall` passes
+  its arguments to `_julia_result`, still translates in both runtimes.
+
+## 0.2.110
+
+- `cpp_source` and `cpp_entry` translate `ismissing(x)` as a constant decided
+  by `x`'s type, as `isnothing(x)` is: `ismissing(v[k])` of a numerical or
+  string vector is `false`. A test whose answer depends on the value raises
+  `CppEmissionError`.
+- A C++ `Dict` or `Set` may hold strings, and tuples with strings, as keys and
+  values, in both runtimes. Keys compare by their UTF-8 bytes, as Julia's
+  `isequal` compares strings, and sorted keys are in Julia's `isless` order.
+  In the portable runtime a string is a view of an input label or a literal;
+  a string computed there (`"c$(i)"`) is an error message only, and as a key
+  or value it raises `CppEmissionError`.
+- A portable message may interpolate any value, such as the vector of labels
+  a check read (`"got $(labels)"`): the portable runtime reports an exception
+  by its status and keeps the authored text. The exception runtime still
+  prints only numbers, Booleans, strings and symbols.
+- `hypot(x, y)` of two real numbers translates to `std::hypot` in the float
+  type they promote to, as Julia's (`hypot(3, 4) === 5.0`), within an ulp of
+  Julia's value.
+
+The first three are the first steps of a row partition keyed by its cells'
+labels, such as BRM's grouped reads, and `hypot` computes the factors of
+BRM's second-order random walk (snag `cpp-source-ismis-3a1d029b`). The rest
+of that partition still raises `CppEmissionError`: writing into an element of
+a `Vector{Vector{Int}}` the body built, and `Int128` arithmetic.
+
+## 0.2.109
+
+- `cpp_source` and `cpp_entry` translate `*` of strings, which Julia joins:
+  a message split over lines such as
+  `throw(ArgumentError("a positive " * "value for $n entries"))`. Before, it
+  was emitted as a numerical `rk_cpp::multiply<void>`, and the C++ did not
+  compile. Literals are joined while translating; otherwise the exception
+  runtime joins the operands, computed in order, and its message has Julia's
+  text. The portable runtime reports the exception by its status, as for an
+  interpolated message.
+- An operator Julia has no method for, such as `"a" + "b"` or `:a * "b"`,
+  raises `CppEmissionError` ("`+` of String, String has no method in Julia")
+  instead of emitting C++ that does not compile.
+
+## 0.2.108
+
+- `jax_source` translates `first(v, n)` and `last(v, n)` of a vector: its
+  first or last `min(n, length(v))` entries, with Julia's `ArgumentError` for
+  a negative `n`. `n` may come from the shapes (`length(steps)`), a bound
+  integer of the data or arithmetic on either, and a ragged row in a plate cell
+  counts its own length, not its padding. BayesianRegressionModels'
+  intrinsic second-order walk, `rw(t; order = 2, sum_to_zero = true)`, takes
+  `first(transformed, n)` and `last(differences, n - 2)`; its JAX export
+  stopped with "keyword arguments to `range` have no JAX translation", a call
+  inside Base's definitions (snag `jax-source-of-fi-68fd3740`). The module
+  writes no data length, so it serves data of any length.
+- `jax_source` also translates what those definitions call, `range` with
+  keywords over integers: `range(start; length)`, `range(; stop, length)`,
+  `range(; length)`, `range(start; stop)` and the stepped forms with a
+  `step`, as the range `start:stop` or `start:step:stop` that Julia builds. A
+  start, a stop and a length together (a floating-point range) and a
+  non-integer end are refused by name.
+
+## 0.2.107
+
+- A `prepare_nonallocating` gradient reads less memory and stores less.
+  - **Gathers.** A gather by one index per axis (`x[I, 1]`, `W[I, :]`,
+    `W[1, :]`) of a strided array is its own loop. Before, reverse-mode Enzyme
+    kept the iteration state of each element in a cache grown by `realloc` on
+    every gradient. On Enzyme's dogfood line its tape pool kept every such
+    cache (Enzyme snag `tape-pool-keeps-3730f09f`), until a gradient waited
+    forever at the pool's limit.
+  - **Broadcasts.** A broadcast whose operands all have the result's axes
+    reads each one at the result's own index. A row extruded along a matrix
+    (`A .* v'`) is read once per column, and its adjoint is added once per
+    column instead of once per entry.
+  - **Results.** Values are unchanged; gradients agree to rounding.
+
+## 0.2.106
+
+- `jax_source`: no local of a function shares the name of a module-level
+  helper it calls. A guarded helper's variant (one that takes its call's
+  `active` mask) can be named while another helper is translated, such as
+  `cnt` inside `twice` where a lazy branch calls `twice(w)`. It took a name
+  the kernel already gave a local (`cnt_2 = cnt(w)` before the branch), and a
+  later arm that called the variant called that array instead:
+  `TypeError: 'ArrayImpl' object is not callable` on every input. A helper's
+  name now avoids the locals of every function waiting for its translation,
+  at the scope each call is in, as well as the module's names.
+
+## 0.2.105
+
+- 0.2.82 is reverted. A plate that runs as a call of its own again receives
+  its least-squares location whole, instead of its data and coefficients
+  separately, and rebuilds nothing. 0.2.82 made that change only because
+  registered Enzyme 0.13.224 on Julia 1.13 raised `EnzymeRuntimeActivityError`
+  for such a call. With the Enzyme dogfood line that ReactiveKernels is
+  differentiated with, the gradient was right before 0.2.82, so the change
+  worked around an Enzyme defect instead of fixing it there. Values and
+  gradients are unchanged. With registered Enzyme on Julia 1.13 the error
+  returns; the Enzyme dogfood line does not raise it.
+
+## 0.2.104
+
+- Generated portable C++ reads and writes the entries of the loops it writes
+  over an array's own axis without checking each index (snag
+  `cpp-1d-vector-op-1c364436`): broadcast and plate operands at the loop's
+  index, vector broadcast, plate and `vcat` results, and `cumsum`, which checks
+  once that its result is long enough. The axes are still checked first, and
+  values and errors stay Julia's. A static Enzyme gradient of such a loop no
+  longer stores error state for each entry: for the snag's ordered transform
+  that removes 14 % to 27 % of the gradient's instructions (K = 5 to 50).
+  Where one array alone spans a broadcast axis, both runtimes drop its test for
+  an extent of 1. See [C++ broadcasts](docs/src/cpp-broadcasts.md).
+
+## 0.2.103
+
+- Generated C++ allocates fewer arrays for a chain of vector operations, in
+  both runtimes (snag `cpp-1d-vector-op-1c364436`). `cumsum` writes its sums
+  over an array that nothing else holds and nothing reads again, and `vcat`
+  computes its last dotted operand straight into its result, so
+  `cumsum(vcat(v, exp.(w)))` allocates one array instead of three. `cumsum` of
+  up to 128 elements no longer calls a recursive function, whose derivative
+  kept each call's values in allocated storage. Values, their rounding and the
+  order of errors are unchanged. Regenerate the source to get it.
+
+## 0.2.102
+
+- `cpp_source` marks every local of the generated C++ that nothing reads
+  `[[maybe_unused]]`. These are an authored local or a record held only for
+  one field, an argument nothing uses, or a value only one arm of a branch
+  reads. Before, GCC's `-Wall` reported such a local as unused, or set but
+  unused, so a build with `-Werror` failed, as an R package's can. A local
+  that is read is no longer marked. The generated code is otherwise
+  unchanged, and with it what the function computes.
+
+## 0.2.101
+
+- Under `prepare_nonallocating`, a `@traceable` helper that fills a fresh
+  `zeros`/`ones` array keeps its reused buffer, for the value and for its
+  reverse-mode shadow, in two more cases. In the first, it returns the array
+  from inside a branch (`if D.mode === Val(:a) … return out end`), or from each
+  arm of an `if`/`elseif`/`else`. In the second, it makes the array under a
+  static branch, here `if D.factor === Val(:fused)`, and fills it by calls
+  that are not `@traceable`, such as a `fill!`-style helper and LAPACK's
+  `potrf!` on views of it. Only the arm that the bundle's type selects is
+  traced and run; the other arm never runs. A bundle's field is now read
+  without a call when the bundle is a concrete immutable struct or
+  `NamedTuple`, so `zeros(D.n)` of a field is buffered like `zeros(n)`. On the
+  reporter's workload the warm gradient fell from 1,660,880 B to 87,824 B per
+  call. What remains is allocated by the two callees that are not
+  `@traceable`. Values and gradients are unchanged (todo `0vgqgxf`).
+- Fixed: `prepare_ad` of a `prepare_nonallocating` kernel gave a zero gradient
+  for an array of literal size, such as `zeros(40)`, that a call whose name
+  ends in `!` then fills from the active input. The value was right. The
+  reverse pass had taken the array for a constant. Such an array now carries
+  its derivative.
+
+## 0.2.100
+
+- `jax_source` translates `Complex.(x)` of a real vector and `Complex(a, b)`
+  and `Complex(a)` of real numbers, at a kernel's top level and in a plate's
+  cells, as `jax.lax.complex`, which `Complex.(re, im)` and `complex.(x)`
+  already used. `Complex.(x)` raised `no JAX dtype for Complex`, and
+  `Complex(a, b)` `constructing a Complex has no JAX translation`.
+- `jax_source` translates the three-argument `dot(x, A, y)` as
+  `dot(x, A * y)`, the product by the rule of `*` for `A` (a `Diagonal`
+  included). It emitted `jnp.vdot(x, A, y)`, which Python refuses.
+- In `jax_source`, a matrix that a function of each row of a ragged vector of
+  vectors returns with that row's length, such as `Diagonal.(rows)`, keeps
+  that length along both of its axes. A plate's cell then factors it
+  (`rk_cholesky_lower(C)`) and multiplies it (`C * row`) at its row's size.
+  For rows of different lengths both raised an error in Python before.
+
+## 0.2.99
+
+- A literal prepared kernel (`prepare(spec; simplify = false)`) is entered
+  natively through a call Julia never inlines, wherever it is called: by a
+  kernel as a statement (`a = child(x, n)`), inside an expression
+  (`child(x, n) + other(x, k)`) or as a plate's cell, and by any other code.
+  A literal caller no longer splices its statements either. Enzyme then sums
+  the derivative contributions inside it before its caller's, as the
+  documentation says and as the JAX module's `jax.jit` of the child does.
+  Inlined, a caller's term of a shared scalar input could fall between two of
+  the child's terms that cancel and be lost: at `x = 2^62` the gradient of
+  `left + right`, with `left = LITERAL(x, n)` and `right = STABLE(x, k)`, was
+  0 where the two children's gradients add up to `k / x`. Registered Enzyme
+  regrouped those additions (fast-math `reassoc`) and happened to keep the
+  term; Enzyme dogfood, which differentiates without `reassoc`, lost it.
+  Array inputs share their shadow with the caller, so their contributions are
+  still added in the order of the reverse sweep. The call is slower where a
+  loop calls a literal kernel per element: the gradient of a plate of 1000
+  cells that each call a literal kernel `a * b + log(a)` took 4.2 µs instead
+  of 1.2 µs, its value 2.8 µs instead of 2.3 µs.
+
+## 0.2.98
+
+- `js_source` names a helper translated from a keyword function's body after
+  that function (`washout`, numbered `washout_2` where the module already uses
+  the name), not after the method Julia lowers for it (`#washout#3418`, emitted
+  as `washout_3418`). That number counts every function lowered before it in
+  its package, so adding or removing a keyword function or closure ahead of it
+  changed the text and the hash of every module calling it (snag
+  `js-source-helper-9ded7ee1`). A module now depends only on its program.
+- No local of a `js_source` function shares the name of a helper it calls. An
+  input or helper argument named after a function the kernel calls by module
+  (`P.square(square)`, an ODE right-hand side `P.decay` beside an input
+  `decay`) shadowed the helper, and the module threw a `TypeError` when it
+  ran; the local or the helper now takes the next free name.
+- A module that calls a keyword helper, or had such a collision, changes its
+  text once with this version: a receipt that pins a module's hash is
+  regenerated against it.
 
 ## 0.2.97
 

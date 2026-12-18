@@ -22,6 +22,7 @@ function _cpp_abi_fields(names)
 end
 # `label` names the record field the type belongs to, for the refusal.
 function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
+    _cpp_int128_port(ctx, T, label)
     if _cpp_abi_scalar(T)
         return _CppABI(T, _cpp_type(T), Pair{String,_CppABI}[])
     elseif T <: Union{Tuple,NamedTuple}
@@ -483,7 +484,7 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     header = _cpp_c_header(join(declarations, "\n"), prototypes, name)
     result = _cpp_tuple(outs)
     _cpp_line!(ctx, "return $(result.code);")
-    value = _cpp_portable_body(_cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned))
+    value = _cpp_portable_body(_cpp_finished(ctx, _cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned)))
     leaves = Any[]
     _cpp_abi_leaves!(leaves, outputs, "rk_pending", "rk_result_value")
     # The body: its callers pass a non-null output record.

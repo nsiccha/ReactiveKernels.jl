@@ -17,6 +17,7 @@ module CppOdeTests
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
+include("cpp_test_helpers.jl")
 
 const NATIVE = Base.get_extension(ReactiveKernels, :ReactiveKernelsLowOrderRKExt) !== nothing
 
@@ -41,7 +42,20 @@ end
 @traceable cpp_ode_wrong_length(t, y) = [y[1], y[1]]
 @traceable cpp_ode_log(t, y) = [log(y[1])]
 @traceable cpp_ode_scalar(t, y) = -y[1]
-cpp_ode_untraced(t, y) = [-y[1]]
+# Plain functions, not `@traceable`, are translated from their lowered code:
+# a branch-free one since 0.2.94, one with a branch since 0.2.111.
+cpp_ode_plain(t, y) = [-y[1]]
+cpp_ode_branch(t, y) = y[1] > 0 ? [-y[1]] : [y[1]]
+# A plain function with a loop is refused: the lowered-code reader rebuilds no
+# structured loop, and a loop whose trip count is data is never unrolled
+# (CONTRIBUTING.md, "Data-dependent iteration").
+function cpp_ode_untraced(t, y)
+    dy = similar(y)
+    for i in eachindex(y)
+        dy[i] = -y[i]
+    end
+    dy
+end
 
 # Every entry of the solution in Julia's column order, read by linear index.
 @traceable function cpp_ode_flat(values)
@@ -119,6 +133,14 @@ end
     values = rk_ode_rk45_tol(cpp_ode_untraced, [1.0], 0.0, times, 1e-8, 1e-8, 10000)
     result = values[1, 1]
 end
+@kernel cpp_ode_plain_rhs(times::Vector{Float64}) = begin
+    values = rk_ode_rk45_tol(cpp_ode_plain, [1.0], 0.0, times, 1e-8, 1e-8, 10000)
+    result = values[1, 1]
+end
+@kernel cpp_ode_branch_rhs(times::Vector{Float64}) = begin
+    values = rk_ode_rk45_tol(cpp_ode_branch, [1.0], 0.0, times, 1e-8, 1e-8, 10000)
+    result = values[1, 1]
+end
 @kernel cpp_ode_scalar_rhs(times::Vector{Float64}) = begin
     values = rk_ode_rk45_tol(cpp_ode_scalar, [1.0], 0.0, times, 1e-8, 1e-8, 10000)
     result = values[1, 1]
@@ -175,6 +197,8 @@ const KERNELS = (
     (cpp_ode_row, :result, "row", (VECTOR..., Int64, Int64),
         "const double* ts, int64_t m, int64_t row, int64_t column", "ts, m, row, column"),
     (cpp_ode_write, :result, "write", VECTOR, "const double* ts, int64_t m", "ts, m"),
+    (cpp_ode_plain_rhs, :result, "plain", VECTOR, "const double* ts, int64_t m", "ts, m"),
+    (cpp_ode_branch_rhs, :result, "branch", VECTOR, "const double* ts, int64_t m", "ts, m"),
     (cpp_ode_copy, :result, "copy", VECTOR, "const double* ts, int64_t m", "ts, m"),
     (cpp_ode_slice, :column, "slice", VECTOR, "const double* ts, int64_t m", "ts, m"),
     (cpp_ode_vector_size, :result, "vector_size", VECTOR, "const double* ts, int64_t m", "ts, m"),
@@ -242,7 +266,7 @@ end
             @test !occursin("boost", cpp_source(cpp_ode_none; want = :total, name = :none, runtime))
             for (kernel, want, reason) in (
                     (cpp_ode_bdf, :result, "`rk_ode_bdf_tol` (FBDF) has no C++ translation yet"),
-                    (cpp_ode_untraced_rhs, :result, "the right-hand side of `rk_ode_rk45_tol`"),
+                    (cpp_ode_untraced_rhs, :result, ("`cpp_ode_untraced` has loops", "the right-hand side of `rk_ode_rk45_tol`")),
                     (cpp_ode_scalar_rhs, :result, "it returns a `Float64`"),
                     (cpp_ode_float_limit, :result, "the step limit of `rk_ode_rk45_tol` has type `Float64`"),
                     (cpp_ode_scalar_state, :result, "the initial state of `rk_ode_rk45_tol` has type `Float64`"))
@@ -253,18 +277,13 @@ end
                     e
                 end
                 @test error isa CppEmissionError
-                @test error isa CppEmissionError && occursin(reason, error.message)
+                @test error isa CppEmissionError && all(r -> occursin(r, error.message), reason isa String ? (reason,) : reason)
             end
         end
     end
 
     compiler = Sys.which("c++")
-    include_flags = haskey(ENV, "RK_CPP_BOOST_INCLUDE") ? `-isystem $(ENV["RK_CPP_BOOST_INCLUDE"])` : ``
-    boost = compiler !== nothing && mktempdir() do dir
-        probe = joinpath(dir, "probe.cpp")
-        write(probe, "#include <boost/numeric/odeint.hpp>\nint main() { return 0; }\n")
-        success(pipeline(`$compiler -std=c++17 -fsyntax-only $include_flags $probe`; stdout = devnull, stderr = devnull))
-    end
+    include_flags, boost = cpp_boost("boost/numeric/odeint.hpp"; compiler)
     if !boost
         @test_skip "a C++17 compiler and the Boost headers are needed to compile the emitted ODE solve"
     else
@@ -335,6 +354,11 @@ end
                 @testset "matrix reads" begin
                     times = [0.5, 1.0, 2.0]
                     @test both("write", times) == (0, 2.0)
+                    for name in ("plain", "branch")
+                        rhs_status, rhs_value = both(name, times)
+                        @test rhs_status == 0
+                        @test isapprox(rhs_value, exp(-0.5); rtol = 1e-6)
+                    end
                     copy_status, copy_value = both("copy", times)
                     @test copy_status == 0
                     @test isapprox(copy_value, exp(-0.5); rtol = 1e-6)

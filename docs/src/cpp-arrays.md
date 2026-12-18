@@ -6,7 +6,8 @@ Julia's semantics.
 Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
 rows and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
-`push!` onto a local vector is in [C++ vectors that grow](cpp-growth.md).
+`push!` onto a local vector, filtered comprehensions and nested `for` clauses
+are in [C++ vectors that grow](cpp-growth.md).
 
 ## Slices and comprehensions
 
@@ -29,9 +30,7 @@ gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
 first iterator. The element type is the element expression's, or `T`, also
 for an empty comprehension. Each axis is a runtime loop over a vector, a
-matrix or a unit range. A filtered comprehension, whose length depends on the
-data, nested `for` clauses and more than two iterators raise
-`CppEmissionError`.
+matrix or a unit range. More than two iterators raise `CppEmissionError`.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
 their promoted type as Julia converts them. The typed literal `T[x, y]`
@@ -141,11 +140,14 @@ and dimensions below 1 return status 1 or, in the exception runtime, throw
 later) adds along columns (`dims=1`) or rows (`dims=2`) one entry after
 another, as Julia does for a matrix, and copies the converted entries for a
 larger `dims`; it requires `dims`, as Julia does.
+[Chains of vector operations](cpp-workspace.md#storage-within-a-call)
+reuse storage.
 
 Nested array elements preserve aliases to their storage. Reading an element
-currently yields a read-only view: writing through it raises
-`CppEmissionError`, as writing through another borrowed view does. The
-replacement of an element containing arrays also raises `CppEmissionError`:
+yields a read-only view: writing through it raises `CppEmissionError`, as
+writing through another borrowed view does, unless the vector alone holds its
+elements ([writes into nested elements](cpp-broadcasts.md#Writes-into-nested-elements)).
+The replacement of an element containing arrays also raises `CppEmissionError`:
 retaining allocations that escape through arbitrary indexed writes is not
 implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
 would copy arrays and lose those aliases. Array-valued scan outputs,

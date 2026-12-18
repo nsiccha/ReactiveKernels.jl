@@ -503,6 +503,44 @@ end
     end
 end
 
+# Base's `+` of three or more operands is one `afoldl` call, which Julia
+# specializes on at most 34 arguments: from 36 operands it is inferred as a
+# call that may throw and may not terminate, and it runs as a dynamic call.
+# A location of more operands is computed as the binary calls Base's makes
+# (`_native_wide_fold`), so the cell's hoisted scale and vector row loop
+# remain, and the value is the same to the last bit.
+@testset "a location of more operands than Base unrolls keeps the vector row loop" begin
+    p, backend = 40, AutoEnzyme(; mode = Enzyme.Reverse)
+    kernel = wide_regression(p, true)
+    b, scale = [0.1 * sin(j) for j in 1:(p + 1)], 1.4
+    for n in (0, 1, 9)
+        columns = [cos(i * j) for i in 1:n, j in 1:p]
+        y = [sin(3i) for i in 1:n]
+        bound = (; y, (Symbol(:x, j) => columns[:, j] for j in 1:p)...)
+        k = Base.invokelatest(prepare, kernel; bound)
+        @test occursin("_plate_simd_cells", string(code_expr(k)))
+        design = hcat(ones(n), columns)
+        z = (y .- design * b) ./ scale
+        ad = Base.invokelatest(prepare_ad, k, backend, b, scale; active = :b)
+        value, gradient = Base.invokelatest(ad_value_and_gradient, ad, b, scale)
+        @test value ≈ -n * log(scale) - sum(abs2, z; init = 0.0) / 2 atol = 1e-12
+        @test Base.invokelatest(k, b, scale) ≈ value atol = 1e-12
+        @test gradient ≈ design' * z ./ scale atol = 1e-12
+    end
+    # Base's order of operations, for every folded operator.
+    for (f, op) in ((:+, +), (:*, *), (:min, min), (:max, max))
+        name = Symbol(:wide_fold_, nameof(op))
+        @eval @kernel $name(x::Vector{Float64}) = $(Expr(:call, f, (:(x[$i]) for i in 1:p)...))
+        x = [1.0 + sin(i) / 3 for i in 1:p]
+        @test Base.invokelatest(prepare(Base.invokelatest(getglobal, @__MODULE__, name)), x) === op(x...)
+    end
+    flags = [isodd(i) for i in 1:p]
+    @eval @kernel wide_fold_flags(x::Vector{Bool}) = $(Expr(:call, :&, (:(x[$i]) for i in 1:p)...)) |
+        $(Expr(:call, :xor, (:(x[$i]) for i in 1:p)...))
+    @test Base.invokelatest(prepare(Base.invokelatest(getglobal, @__MODULE__, :wide_fold_flags)), flags) ===
+        (&)(flags...) | xor(flags...)
+end
+
 @testset "a location over many values is proven from its source" begin
     inner = cell(wide_rows)
     @test RK._plate_guards_ordered(inner)

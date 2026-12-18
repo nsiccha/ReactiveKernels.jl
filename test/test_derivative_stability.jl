@@ -37,9 +37,7 @@ end
 
 # A plate over RK's scalar rule: the rule's tape over the plate is a native
 # allocation whose size is the plate's length. `rk_expm1` has no vector twin,
-# so every Enzyme calls its rule in the cells. A summed plate's softplus is not
-# a rule call where Enzyme carries `simd_known_math_adjoints`
-# (`_vector_softplus_call`).
+# so every Enzyme calls its rule in the cells.
 @kernel expm1_rule(beta::Vector{Float64}, X::Matrix{Float64},
                    y::Vector{Float64}) = begin
     eta = X * beta

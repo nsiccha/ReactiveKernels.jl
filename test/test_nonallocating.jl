@@ -263,11 +263,11 @@ const TOP = @kernel literal_power_top(x::Vector{Float64}, w::Vector{Float64}) = 
     total::Float64 = sum(e)
 end
 const EXP = @kernel literal_power_exp(x::Vector{Float64}) = begin
-    e = exp.(x) .^ 2
+    e = exp.(x) .^ -2
     total::Float64 = sum(e)
 end
 const EXP_STABLE = @kernel literal_power_exp_stable(x::Vector{Float64}) = begin
-    e = exp.(2 .* x)
+    e = exp.(-2 .* x)
     total::Float64 = sum(e)
 end
 const SCAN = @kernel literal_power_scan(w::Vector{Float64}, xs::Vector{Float64},
@@ -1100,7 +1100,8 @@ end
         @test k(x, w) == prepare(F.TOP; have = (:x, :w), want = :total)(x, w)
         @test kernel_allocations(k, x, w) == 0
         # The stable rewrite still reads the power as the source spells it:
-        # `exp(x)^2` is computed as `exp(2x)`.
+        # `exp(x)^-2` is computed as `exp(-2x)` (a power of 1 or more stays a
+        # power: `_rw_fused_power`).
         k = prepare_nonallocating(F.EXP; have = (:x,), want = :total)
         @test k(x) == prepare(F.EXP_STABLE; have = (:x,), want = :total)(x)
         @test kernel_allocations(k, x) == 0
@@ -1336,6 +1337,40 @@ end
         @test MutatingFunctions.apply!!(zeros(3), op, B, mask) == B[mask]
         @test_throws BoundsError MutatingFunctions.apply!!(zeros(3, 2), op, x, [3 1; 11 2; 4 4])
         @test_throws BoundsError MutatingFunctions.apply!!(zeros(3, 2), op, x, [3 1; 0 2; 4 4])
+    end
+
+    @testset "the gather step reads one index per axis in place" begin
+        # `x[i, j]` with a scalar, range, colon or integer vector for each axis
+        # fills the cache in the result's memory order, also from a reshaped
+        # view (read by linear index) and over three axes.
+        op = ReactiveKernels._GatherStep()
+        X = reshape(collect(1.0:20.0), 4, 5)
+        R = reshape(view(collect(0.0:40.0), 2:21), 4, 5)
+        Y = reshape(collect(1.0:24.0), 2, 3, 4)
+        cases = Any[(x, idx) for x in (X, R)
+                 for idx in (([4, 1, 4], 2), (3, :), ([2, 2], :), (2:3, [5, 1]), (:, 1),
+                             ([1, 4], 2:2), (Int[], :))]
+        append!(cases, [(Y, ([2, 1], 3, [4, 4, 1])), (Y, (1, :, 2)), (Y, (:, [3], 4))])
+        for (x, idx) in cases
+            expected = x[idx...]
+            cache = zeros(size(expected))
+            @test MutatingFunctions.apply!!(cache, op, x, idx...) === cache
+            @test cache == expected
+        end
+        # Every index is checked before an entry is read.
+        @test_throws BoundsError MutatingFunctions.apply!!(zeros(2), op, X, [5, 1], 2)
+        @test_throws BoundsError MutatingFunctions.apply!!(zeros(5), op, X, 0, :)
+        @test_throws BoundsError MutatingFunctions.apply!!(zeros(2), op, X, 2:3, 6)
+        # A cache of another shape returns a new result; a Bool index takes
+        # the view.
+        @test MutatingFunctions.apply!!(zeros(3), op, X, [1, 2], 3) == X[[1, 2], 3]
+        @test MutatingFunctions.apply!!(zeros(2, 5), op, X,
+                                        [true, false, true, false], :) == X[[1, 3], :]
+        gather_bytes(cache, x, i, j) = @allocated MutatingFunctions.apply!!(cache, op, x, i, j)
+        I = [4, 1, 4]
+        cache = zeros(3, 5)
+        gather_bytes(cache, R, I, :)
+        @test gather_bytes(cache, R, I, :) == 0
     end
 
     @testset "a running sum reads an elementwise operand in its own loop" begin

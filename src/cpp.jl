@@ -8,6 +8,8 @@ Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.
 
 # Portable exceptions use only a status. Their interpolated message keeps
 # the source template, whose bytes cannot stand in for the computed text.
+# A template's `literal` is that text where it is known
+# (`_cpp_interpolation`, `_cpp_string_product`).
 struct _CppMessageTemplate end
 _cpp_julia_type(T) = T === _CppMessageTemplate ? String : T
 # A value held as text: a string, an authored message, or a `Symbol` that a
@@ -77,8 +79,9 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel", Dict{Int,String
 # `fresh` is the code of each expression that allocates new storage every
 # time it runs, and `expiring` names a C++ local whose storage no other name
 # holds and whose next read is its last (`_cpp_pass_storage!`). That read may
-# take the storage instead of copying it. `loops` holds the loops being
-# lowered, the outermost first (`_cpp_loop!`).
+# take the storage instead of copying it, or write its result there
+# (`cumsum`). `loops` holds the loops being lowered, the outermost first
+# (`_cpp_loop!`).
 # `temporaries`, of the exception runtime, names the call arguments that hold
 # an array their call just computed (`_cpp_argument!`): no source name reads
 # one, so the call may take over its storage.
@@ -94,9 +97,15 @@ struct _CppOwnership
     temporaries::Set{String}
     # Expressions that fill an array of their own (`_cpp_built`).
     built::Set{String}
+    # The portable runtime's comprehensions that fill a fresh vector with
+    # fresh vectors (`_cpp_comprehension`), and the C++ locals holding one,
+    # assigned once, whose elements no other name can hold
+    # (`_cpp_hold_elements!`).
+    fresh_elements::Set{String}
+    sole_elements::Set{String}
 end
 _CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}(),
-                                  Set{String}())
+                                  Set{String}(), Set{String}(), Set{String}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -219,12 +228,15 @@ function _cpp_type(T)
     T === Int32 && return "int32_t"
     T === UInt64 && return "uint64_t"
     T === UInt32 && return "uint32_t"
+    T === Int128 && return "rk_cpp::int128"
     T === Bool && return "bool"
     T === ComplexF64 && return "std::complex<double>"
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
     # The portable runtime borrows strings (labels and literals) as views.
     _cpp_textual(T) && return "std::string"
+    (_cpp_is_table(T) ? any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) :
+        T isa DataType && T <: AbstractArray && _cpp_int128_contained(eltype(T))) && _cpp_int128_element(T)
     T <: AbstractUnitRange && return "rk_cpp::range"
     _cpp_is_table(T) && return _cpp_table_type(T)
     (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
@@ -235,6 +247,7 @@ function _cpp_type(T)
 end
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
+    x isa Int128 && return _cpp_int128_literal(ctx, x)
     if x isa Integer
         typeof(x) in _CPP_INTEGER_TYPES || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
         # An unsigned literal keeps its value: its decimal digits with the
@@ -253,7 +266,8 @@ function _cpp_literal(ctx, x)
     if x isa String
         literal = _cpp_string_literal(x)
         code = "$(_cpp_backend_type(ctx, String))($literal, $(ncodeunits(x)))"
-        return _CppValue(code, String)
+        # The text is known while translating: `*` joins literals there.
+        return _CppValue(code, String, false, x)
     end
     x isa AbstractIrrational && return _cpp_literal(ctx, Float64(x))
     return x
@@ -373,7 +387,7 @@ _cpp_rename_identifiers(source, names) =
 # identity or runtime inputs. Guards let independently emitted sources repeat
 # the unit in one translation unit, and keep each source usable by itself.
 function _cpp_shared_helper!(ctx, definition, symbols = ("rk_helper",))
-    definition = _cpp_resolve_branch_locals(ctx, definition)
+    definition = _cpp_finished(ctx, definition)
     digest = bytes2hex(SHA.sha256(definition))
     name = "rk_shared_" * digest
     names = Dict(s => replace(s, "rk_helper" => name) for s in symbols)
@@ -784,12 +798,15 @@ end
 #   in its own loop body or function, each field once, its fields: `x[k]` with
 #   a literal `k`, `x.name`, or the argument of a call whose callee reads only
 #   known fields of it (`_cpp_callee_field_keys`).
+# - `sole`: the names no other name can come to hold an element of before their
+#   last read (`_cpp_sole_elements`), each with the callees of its header reads.
 struct _CppLastReads
     whole::Set{Symbol}
     elements::Set{Symbol}
     fields::Dict{Symbol,Vector{Any}}
+    sole::Dict{Symbol,Vector{Any}}
 end
-_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}())
+_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Any}}())
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
@@ -890,7 +907,8 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
     keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
-    reads = _CppLastReads()
+    reads = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(),
+                          _cpp_sole_elements(body, params))
     for (name, uses) in seen
         if name in params
             region = nothing
@@ -917,6 +935,134 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
             (reads.fields[name] = fields)
     end
     reads
+end
+# The callees of a header read: each reads an array's extents, never an entry
+# or an element of it.
+const _CPP_HEADER_CALLEES = (length, isempty, eachindex, firstindex, lastindex, axes, size)
+_cpp_header_name(f) = f isa Symbol ? any(g -> nameof(g) === f, _CPP_HEADER_CALLEES) :
+    f isa GlobalRef ? _cpp_header_name(f.name) : f isa QuoteNode ? _cpp_header_name(f.value) :
+    any(g -> g === f, _CPP_HEADER_CALLEES)
+# Whether a header callee as a source names it (`_cpp_header_name`) is one of
+# those functions where `ctx` translates it: a local or a capture may shadow it.
+function _cpp_header_callee(ctx, f)
+    f isa QuoteNode && (f = f.value)
+    callee = if f isa GlobalRef
+        isdefined(f.mod, f.name) ? getglobal(f.mod, f.name) : nothing
+    elseif f isa Symbol
+        haskey(ctx.locals, f) ? nothing :
+            ctx.captures !== nothing && hasproperty(ctx.captures, f) ? getproperty(ctx.captures, f) :
+            isdefined(ctx.source_module, f) ? getglobal(ctx.source_module, f) : nothing
+    else
+        f
+    end
+    any(g -> g === callee, _CPP_HEADER_CALLEES)
+end
+_cpp_assignment_head(head) = head isa Symbol && endswith(String(head), "=")
+_cpp_dotted_assignment_head(head) = _cpp_assignment_head(head) && startswith(String(head), ".")
+# The names of `body`, a source body with parameters `params`, that no other
+# name can come to hold an element of before their last read, so that a write
+# into one of their elements reaches no other name (`_cpp_element_target`).
+# Each maps to the callees its header reads name, which translation resolves
+# (`_cpp_header_callee`). Such a name is assigned once, as a statement, and
+# its body writes into one of its elements, outside any nested function,
+# generator or comprehension: an entry, `x[i][J...] = v` (or `op=`, `.=`,
+# `.op=`), or a whole element, `x[i] .= v`. Its other uses read an entry
+# `x[i][J...]`, or the extents of `x` or `x[i]` (`length(x[i])`, the callees
+# of `_CPP_HEADER_CALLEES`), anywhere; and its last use may read it whole, in
+# the loop body or function of its assignment. No use reads an element `x[i]`
+# as a value, which a name could then hold: Julia's would be the element
+# itself, where the translation may store a copy (`_cpp_stored`).
+function _cpp_sole_elements(body, params)
+    # Each use of a name, in the body's order: its kind (`:assign`, `:write`,
+    # `:entry`, `:header`, `:whole` or `:other`) and its loop body or function.
+    seen = Dict{Symbol,Vector{Tuple{Symbol,Any}}}()
+    callees = Dict{Symbol,Vector{Any}}()
+    note!(name, kind, region) = push!(get!(Vector{Tuple{Symbol,Any}}, seen, name), (kind, region))
+    element(ex) = Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol
+    entry(ex) = Meta.isexpr(ex, :ref) && length(ex.args) >= 2 && element(ex.args[1])
+    # The index expressions of an element or an entry, read in order.
+    indices(ex, region, nested) = foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+    function statement(ex, region, nested)
+        ex = _cpp_unwrapped(ex)
+        if Meta.isexpr(ex, :local)
+            return foreach(x -> x isa Symbol || statement(x, region, nested), ex.args)
+        elseif Meta.isexpr(ex, :(=)) && !Meta.isexpr(ex.args[1], (:call, :where))
+            target = ex.args[1]
+            Meta.isexpr(target, :(::)) && (visit(target.args[2], region, nested); target = target.args[1])
+            if target isa Symbol
+                visit(ex.args[2], region, nested)
+                return note!(target, :assign, region)
+            end
+        end
+        visit(ex, region, nested)
+    end
+    function visit(ex, region, nested)
+        ex = _cpp_unwrapped(ex)
+        ex isa Symbol && return note!(ex, :whole, region)
+        ex isa Expr && !_cpp_type_check(ex) || return
+        head = ex.head
+        # A function a body defines may run after any later statement.
+        if head in _CPP_REPEATED_HEADS || head === :(=) && Meta.isexpr(ex.args[1], (:call, :where))
+            region = ex
+            nested |= !(head in (:for, :while))
+        end
+        if head === :block
+            foreach(x -> statement(x, region, nested), ex.args)
+        elseif head === :let
+            header = ex.args[1]
+            Meta.isexpr(header, :block) ? foreach(x -> statement(x, region, nested), header.args) :
+                statement(header, region, nested)
+            foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+        elseif head === :kw
+            foreach(x -> visit(x, region, nested), @view ex.args[2:end])
+        elseif head === :tuple
+            for x in ex.args
+                Meta.isexpr(x, :(=)) && x.args[1] isa Symbol ? visit(x.args[2], region, nested) :
+                    visit(x, region, nested)
+            end
+        elseif _cpp_assignment_head(head) && length(ex.args) == 2 &&
+               (entry(ex.args[1]) || _cpp_dotted_assignment_head(head) && element(ex.args[1]))
+            # A write into an element, after its right-hand side, as Julia
+            # evaluates it.
+            target = ex.args[1]
+            visit(ex.args[2], region, nested)
+            whole = entry(target) ? target.args[1] : target
+            note!(whole.args[1], nested ? :other : :write, region)
+            indices(whole, region, nested)
+            target === whole || indices(target, region, nested)
+        elseif entry(ex)
+            note!(ex.args[1].args[1], :entry, region)
+            indices(ex.args[1], region, nested)
+            indices(ex, region, nested)
+        elseif head === :call && length(ex.args) in (2, 3) && _cpp_header_name(ex.args[1]) &&
+               (ex.args[2] isa Symbol || element(ex.args[2]))
+            x = ex.args[2]
+            name = x isa Symbol ? x : x.args[1]
+            note!(name, :header, region)
+            push!(get!(Vector{Any}, callees, name), ex.args[1])
+            x isa Symbol || indices(x, region, nested)
+            length(ex.args) == 3 && visit(ex.args[3], region, nested)
+        elseif element(ex)
+            note!(ex.args[1], :other, region)
+            indices(ex, region, nested)
+        else
+            foreach(x -> visit(x, region, nested), ex.args)
+        end
+    end
+    statement(body, nothing, false)
+    sole = Dict{Symbol,Vector{Any}}()
+    for (name, uses) in seen
+        name in params && continue
+        first(uses)[1] === :assign && count(u -> u[1] === :assign, uses) == 1 || continue
+        region = first(uses)[2]
+        rest = @view uses[2:end]
+        any(u -> u[1] === :write, rest) || continue
+        kept = u -> u[1] in (:write, :entry, :header)
+        last = rest[end]
+        all(kept, @view rest[1:end-1]) && (kept(last) || last[1] === :whole && last[2] === region) || continue
+        sole[name] = get(callees, name, Any[])
+    end
+    sole
 end
 # A call of an authored type check, as a source holds it (`_input_check(check,
 # x)` or the check object itself), which the C++ backend proves from types.
@@ -1036,7 +1182,47 @@ function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
     code = _cpp_name!(ctx, name)
     _cpp_line!(ctx, "auto " * code * " = " * value.code * ";")
     _cpp_pass_new_local!(ctx, name, value, code)
+    _cpp_hold_elements!(ctx, name, value, code)
     ctx.locals[name] = _CppValue(code, value.T, value.owned)
+end
+# A new local `name` (C++ `code`) holding a fresh vector of fresh vectors,
+# where its body's uses of it keep any other name from holding one of its
+# elements (`_CppLastReads.sole`), is the only holder of those elements: a
+# write into one reaches no other name (`_cpp_element_target`). It is assigned
+# once, so no later assignment changes what it holds.
+function _cpp_hold_elements!(ctx, name, value, code)
+    value.owned === true && value.code in ctx.ownership.fresh_elements || return nothing
+    callees = get(_cpp_last_read_names(ctx).sole, name, nothing)
+    callees !== nothing && all(f -> _cpp_header_callee(ctx, f), callees) && push!(ctx.ownership.sole_elements, code)
+    nothing
+end
+# An element `x[i]` of an owned local vector of numerical vectors, as the
+# target of a write into it: where `x` is such a local, a handle that writes
+# the element's entries; otherwise a refusal, as another name may hold the
+# element, or the caller (an input's row, or a local's array kept as an
+# element). `nothing` for any other target. The element is read as Julia
+# reads it, before the write's indices; its storage is the call's own, held by
+# no other name, which the runtime stores as a read-only view
+# (`rk_cpp::writable`).
+function _cpp_element_target(ctx, ex)
+    _cpp_is_portable(ctx) && Meta.isexpr(ex, :ref, 2) && ex.args[1] isa Symbol || return nothing
+    name = ex.args[1]
+    held = get(ctx.locals, name, nothing)
+    held isa _CppValue && held.owned === true && held.T <: Vector || return nothing
+    E = eltype(held.T)
+    E <: Vector && eltype(E) in _CPP_SCALAR_TYPES || return nothing
+    held.code in ctx.ownership.sole_elements && haskey(_cpp_last_read_names(ctx).sole, name) ||
+        _cpp_error(ctx, "writing into an element of `", _cpp_authored_name(name), "`, which another name may ",
+                   "hold, is not translated yet; it is where `", _cpp_authored_name(name), "` is assigned once a ",
+                   "comprehension of new vectors and no element is read whole, nor `", _cpp_authored_name(name),
+                   "` before its last use")
+    element = _cpp_value(ctx, _cpp_expr(ctx, ex))
+    _cpp_is_bottom(element) && return element
+    element.T === E || _cpp_error(ctx, "writing into `", _cpp_authored_name(name), "[…]`, a ", element.T,
+                                  " rather than one of its elements, is not translated yet")
+    handle = _cpp_name!(ctx, :element)
+    _cpp_line!(ctx, "auto " * handle * " = rk_cpp::writable(" * element.code * ");")
+    _CppValue(handle, E, true)
 end
 # A new local takes the storage its value holds alone where the body reads it
 # last (`_CppLastReads`): whole, or field by field.
@@ -1078,7 +1264,12 @@ function _cpp_assign!(ctx, lhs, value)
         "` would be a second name of a `", value.T, "`, which only one name may hold; build a table of its own")
     lhs isa Symbol && return _cpp_bind!(ctx, lhs, value)
     if lhs isa Expr && lhs.head === :ref
-        array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        array = _cpp_element_target(ctx, lhs.args[1])
+        if array === nothing
+            array = _cpp_value(ctx, _cpp_expr(ctx, lhs.args[1]))
+        elseif _cpp_is_bottom(array)
+            return _cpp_bottom!(ctx, array)
+        end
         _cpp_is_table(array.T) && length(lhs.args) == 2 &&
             return _cpp_table_set!(ctx, array, _cpp_expr(ctx, lhs.args[2]), value)
         _record_struct(array.T) && _cpp_error(ctx, "writing an entry of a `", array.T, "`, an immutable ",
@@ -1417,6 +1608,41 @@ function _cpp_branch_text(ctx, kind, level)
     # An arm's local kept apart from the conditional's declared one.
     into = level.into === nothing ? nothing : _cpp_branch_storage(ctx, level.into)
     into === nothing || into[1] == storage[1] ? "" : into[1] * " = " * storage[1] * ";"
+end
+# The finished text of a function body: its branch locals resolved, then each
+# local that nothing reads declared `[[maybe_unused]]`, which -Wall's
+# -Wunused-variable and -Wunused-but-set-variable report otherwise. Julia code
+# leaves one where it never reads a name, where a translation reads only a
+# value's type (`zero(x)`, a test for `nothing`), and where a stable rewrite
+# reads a producer's operand instead (`log(s)` of `s = exp(u)` reads `u`).
+_cpp_finished(ctx, body::String) = _cpp_mark_unread(_cpp_resolve_branch_locals(ctx, body))
+# `auto x = …;`, `auto&& x = …;` and a conditional's `T x{};`, each on a line of
+# its own, as a store `x = …;` is.
+const _CPP_LOCAL_DECLARATION =
+    r"(?m)^ *(?:auto(?:&&)? (rk_[A-Za-z0-9_]*)(?= = )|(?!return )[^=;(){}\n]+ (rk_[A-Za-z0-9_]*)(?=\{\};$))"
+const _CPP_LOCAL_STORE = r"(?m)^ *(rk_[A-Za-z0-9_]*) = "
+# Counts each name's occurrences. One that only its declaration and stores hold
+# is unread. Every other occurrence counts as a read, so a name two scopes
+# declare, or one inside a string, can only keep a warning.
+function _cpp_mark_unread(code::String)
+    declarations = [(m, something(m[1], m[2])) for m in eachmatch(_CPP_LOCAL_DECLARATION, code)]
+    isempty(declarations) && return code
+    reads = Dict{SubString{String},Int}()
+    for m in eachmatch(r"(?<![A-Za-z0-9_])rk_[A-Za-z0-9_]*", code)
+        reads[m.match] = get(reads, m.match, 0) + 1
+    end
+    foreach(d -> reads[last(d)] -= 1, declarations)
+    foreach(m -> reads[m[1]] -= 1, eachmatch(_CPP_LOCAL_STORE, code))
+    out = IOBuffer(; sizehint = ncodeunits(code))
+    i = 1
+    for (m, name) in declarations
+        reads[name] == 0 || continue
+        stop = name.offset + ncodeunits(name)
+        write(out, SubString(code, i, stop), " [[maybe_unused]]")
+        i = stop + 1
+    end
+    write(out, SubString(code, i))
+    String(take!(out))
 end
 # The finished source with every branch local's token resolved. A declaration or
 # store that resolves to nothing drops its line.
@@ -1857,6 +2083,7 @@ function _cpp_expr(ctx, ex)
             end
             return _cpp_generator_sum(ctx, ex.args[generator], initial)
         end
+        f === Tuple && generator == 2 && length(ex.args) == 2 && return _cpp_tuple_generator(ctx, ex.args[2])
         # A declared-type check is proved from its operands' types and reads
         # no runtime value: it neither binds an operand nor ends its storage.
         if f === _input_check || _authored_check(f)
@@ -1873,15 +2100,18 @@ function _cpp_expr(ctx, ex)
         # provisionally, held for that source alone (`_cpp_hold_pending!`).
         takes = _cpp_takes_storage(f)
         provisional = !takes && _cpp_is_portable(ctx) && f isa Function
-        # Each argument's local, by its declaration's line, which a
-        # translation that reads only the argument's type leaves unread
-        # (`_cpp_mark_unread!`).
-        argument_lines = Tuple{Int,String}[]
         # A kernel reading only some fields of a record argument
         # (`_cpp_callee_object_fields`) is passed those fields' storage.
         keyed = _cpp_is_portable(ctx) &&
             !any(x -> x isa Expr && x.head in (:parameters, :kw, :...), ex.args[2:end])
+        lazy = _cpp_lazy_operand(f, @view ex.args[2:end])
         for (j, x) in enumerate(ex.args[2:end])
+            if j == lazy
+                value = _cpp_expr(ctx, x.args[2])
+                _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+                push!(args, value)
+                continue
+            end
             if x isa Expr && x.head === :parameters
                 foreach(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
                 continue
@@ -1890,42 +2120,33 @@ function _cpp_expr(ctx, ex)
                 continue
             end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
-            value = _cpp_bind_argument!(ctx, x, takes || provisional, argument_lines, fields)
+            value = _cpp_bind_argument!(ctx, x, takes || provisional, fields)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(args, value)
         end
         pending = provisional ? _cpp_hold_pending!(ctx, f, args, isempty(keywords)) : nothing
         if isempty(keywords)
-            start = length(ctx.lines)
-            result = try
+            return try
                 _cpp_call(ctx, f, args)
             finally
                 _cpp_end_pending!(ctx, pending)
             end
-            _cpp_mark_unread!(ctx.lines, argument_lines,
-                              _cpp_call_texts(ctx.lines, argument_lines, start, result))
-            return result
         end
         kw = Pair{Symbol,Any}[]
         for (key, x) in keywords
-            value = _cpp_bind_argument!(ctx, x, takes, argument_lines)
+            value = _cpp_bind_argument!(ctx, x, takes)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             push!(kw, key => value)
         end
-        start = length(ctx.lines)
         result = f === stack ? _cpp_stack(ctx, args, kw) :
             f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
+            f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
             f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Tuple ?
                 _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
-        if result !== nothing
-            # `dims` is read while translating, so its local may stay unread.
-            _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
-            return result
-        end
+        result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)
-        _cpp_mark_unread!(ctx.lines, argument_lines, _cpp_call_texts(ctx.lines, argument_lines, start, result))
         result === nothing || return result
         return _cpp_error(ctx, "keyword call to `$f` with types ", _cpp_argtypes(args),
                           " and keywords ", join(first.(kw), ", "),
@@ -2051,6 +2272,11 @@ function _cpp_expr(ctx, ex)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
+        # Several elements of a local whose elements only it holds would make
+        # a second array holding them, past the writes into them.
+        (_cpp_is_slice_index(index) || _cpp_is_array_index(index)) && array.code in ctx.ownership.sole_elements &&
+            _cpp_error(ctx, "`", _cpp_authored_name(ex.args[1]), "[…]` with an array of indices reads several ",
+                       "elements that the body writes into, which only one name may hold; not translated yet")
         _cpp_is_slice_index(index) && return _cpp_slice(ctx, array, Any[index])
         _cpp_is_array_index(index) && return _cpp_gather(ctx, array, index)
         proof = _cpp_bounds_proof!(ctx, array, ex.args[1], ex.args[2])
@@ -2142,6 +2368,8 @@ function _cpp_expr(ctx, ex)
         return _cpp_comprehension(ctx, ex.args[2], T)
     elseif ex.head === :macrocall
         _cpp_transparent_macro(ex) && return _cpp_expr(ctx, ex.args[end])
+        wide = _cpp_int128_macro(ex)
+        wide === nothing || return _cpp_literal(ctx, wide)
     elseif _cpp_function_literal(ex) !== nothing
         return _cpp_closure(ctx, ex)
     elseif Meta.isexpr(ex, :do, 2)
@@ -2330,6 +2558,19 @@ end
 # already name storage that outlives the statement.
 _cpp_names_storage(code) = occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", code) ||
     ((m = match(r"^std::get<[0-9]+>\((.*)\)$", code)) !== nothing && _cpp_names_storage(m.captures[1]))
+# `sum` and `prod` of a tuple of numbers of one type, its fields added or
+# multiplied left to right as Julia folds them, each first converted as
+# `Base.add_sum` and `Base.mul_prod` convert it (small integers to `Int`).
+# The fields are the tuple type's, so the fold is structural.
+function _cpp_tuple_fold(ctx, f, a::_CppValue)
+    E = eltype(a.T)
+    fieldcount(a.T) > 0 && E in _CPP_SCALAR_TYPES && all(==(E), fieldtypes(a.T)) || _cpp_error(ctx,
+        "`", f, "` of a ", a.T, " is not translated yet; of a nonempty tuple of numbers of one type it is")
+    T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, E, E)
+    held = _cpp_held_record(ctx, a)
+    fields = Any[_cpp_call(ctx, T, Any[_cpp_record_field(ctx, held, i)]) for i in 1:fieldcount(a.T)]
+    foldl((x, y) -> _cpp_call(ctx, f === sum ? (+) : (*), Any[x, y]), fields)
+end
 function _cpp_held_record(ctx, value::_CppValue)
     _cpp_names_storage(value.code) && return value
     name = _cpp_name!(ctx, :record)
@@ -2470,20 +2711,15 @@ function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
     first(values)
 end
 
-# The call forms of a type test (`isa(x, T)`, `<:(S, T)`) and a comparison of
-# two types (`eltype(x) === Float64`): a constant (`_cpp_static_bool`), or
-# `nothing` for a call that is not one.
+# The call forms of a type test (`isa(x, T)`, `<:(S, T)`, `isnothing(x)`,
+# `ismissing(x)`) and a comparison of two types (`eltype(x) === Float64`): a
+# constant (`_cpp_static_bool`), or `nothing` for a call that is not one.
 function _cpp_type_test(ctx, f, args)
     if f === isa
         length(args) == 2 || return nothing
         value, T = args
         T isa Type || _cpp_error(ctx, "`isa` with a type not known while translating is not translated yet")
-        S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
-            _cpp_julia_type(_cpp_value(ctx, value).T)
-        S <: T && return _cpp_static_bool(true)
-        # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
-        typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
-        _cpp_error(ctx, "`isa` of a ", S, " and ", T, " depends on the runtime value; it is not translated yet")
+        return _cpp_decided_isa(ctx, value, T, isa)
     elseif f === (<:) || f === (>:)
         length(args) == 2 && all(a -> a isa Type, args) || _cpp_error(ctx,
             "`", f, "` of operands that are not types known while translating is not translated yet")
@@ -2501,10 +2737,24 @@ function _cpp_type_test(ctx, f, args)
         same || typeintersect(S, T) === Union{} || _cpp_error(ctx,
             "`", f, "` of a ", S, " and a ", T, " depends on the runtime value; it is not translated yet")
         return _cpp_static_bool(f === (===) || f === (==) ? same : !same)
-    elseif f === isnothing && length(args) == 1
-        return _cpp_type_test(ctx, isa, Any[only(args), Nothing])
+    elseif (f === isnothing || f === ismissing) && length(args) == 1
+        # `nothing` and `missing` are each the one value of their type, so the
+        # operand's type decides the test: a value whose type excludes
+        # `Missing` (a number's, a string's) is never missing.
+        return _cpp_decided_isa(ctx, only(args), f === isnothing ? Nothing : Missing, f)
     end
     nothing
+end
+# `isa(value, T)` decided by the operand's type, or a refusal that names the
+# test `f` as written (`isa`, `isnothing` or `ismissing`).
+function _cpp_decided_isa(ctx, value, T, f)
+    S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
+        _cpp_julia_type(_cpp_value(ctx, value).T)
+    S <: T && return _cpp_static_bool(true)
+    # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
+    typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
+    _cpp_error(ctx, "`", f, "` of a ", S, f === isa ? " and $T" : "",
+               " depends on the runtime value; it is not translated yet")
 end
 
 # Julia's one-operand `*`, `+`, `&`, `|` and `xor` return their operand
@@ -2529,6 +2779,9 @@ end
 
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    # Only a package's function takes trailing arguments it may not read.
+    any(a -> a isa _CppTrailing, args) && !_cpp_package_function(f) &&
+        foreach(a -> a isa _CppTrailing && _cpp_value(ctx, a), args)
     table = _cpp_table_call(ctx, f, args)
     table === nothing || return table
     f === zip && return _cpp_zip(ctx, args)
@@ -2591,6 +2844,8 @@ function _cpp_call(ctx, f, args)
         _cpp_error(ctx, "portable string interpolation supplies an error message only. ",
             "Pass the computed label as input or compare with a string literal.")
     end
+    f === (*) && any(x -> x isa _CppValue && _cpp_textual(x.T), args) &&
+        return _cpp_string_product(ctx, args)
     if any(_cpp_is_nothing, args)
         called = _cpp_nothing_call(ctx, f, args)
         called === nothing || return called
@@ -2600,12 +2855,17 @@ function _cpp_call(ctx, f, args)
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
         length(values) == 1 && f !== (-) && return _cpp_one_operand(ctx, f, only(values))
+        _cpp_has_int128(values) && return _cpp_int128_operation(ctx, f, values)
         comparison = _cpp_mixed_comparison(ctx, f, values)
         comparison === nothing || return comparison
         op = f === xor ? "^" : string(nameof(f))
         code = length(values) == 1 ? "(" * op * only(values).code * ")" :
                "(" * join((v.code for v in values), " " * op * " ") * ")"
         T = Base.promote_op(f, (v.T for v in values)...)
+        # No result type: Julia has no method for these operands (`"a" + "b"`),
+        # and C++ would read the operator as one that returns no value.
+        T === Union{} && !any(_cpp_is_bottom, values) && _cpp_error(ctx, "`", f, "` of ",
+            join((_cpp_julia_type(v.T) for v in values), ", "), " has no method in Julia")
         # C++ promotes `bool & bool` (and `|`, `^`) to `int`; Julia keeps Bool.
         # Cast back so a store, binding or deduced template sees Julia's type.
         # Both operands are still evaluated, as Julia's `&` and `|` do.
@@ -2617,7 +2877,7 @@ function _cpp_call(ctx, f, args)
             else
                 code = first(values).code
                 for value in values[2:end]
-                    code = "rk_cpp::$operation<$(_cpp_type(T))>($code, $(value.code))"
+                    code = _cpp_integer_arithmetic(ctx, operation, T, code, value.code)
                 end
             end
         end
@@ -2668,6 +2928,10 @@ function _cpp_call(ctx, f, args)
             f in (abs, floor, ceil) ? value.T : float(value.T)
         f in (floor, ceil) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
+        if value.T === Int128
+            f === abs || _cpp_error(ctx, "`", f, "` of an Int128 is not translated yet; convert it with a checked `Int(x)` first")
+            return _CppValue("rk_cpp::absolute_int128($(value.code))", Int128)
+        end
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
         prefix = f in (log, log1p, sqrt, sin, cos, tan, atanh) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
@@ -2738,6 +3002,7 @@ function _cpp_call(ctx, f, args)
         return _CppValue(code, T, true)
     elseif f === sum || f === prod
         a = _cpp_value(ctx, only(args))
+        a.T <: Union{Tuple,NamedTuple} && return _cpp_tuple_fold(ctx, f, a)
         T = Base.promote_op(f === sum ? Base.add_sum : Base.mul_prod, eltype(a.T), eltype(a.T))
         _cpp_has_array(T) && _cpp_error(ctx, f, " with an array-valued result is not translated yet")
         return _CppValue("rk_cpp::" * string(nameof(f)) * "<$(_cpp_type(T))>(" * a.code * ")", T)
@@ -2801,7 +3066,7 @@ function _cpp_call(ctx, f, args)
         a = only(args)
         T = a isa Type ? a : _cpp_value(ctx, a).T
         f === zero && !(a isa Type) && T <: AbstractArray && return _cpp_zero_array(ctx, _cpp_value(ctx, a))
-        supported = f === floatmax ? (Float32, Float64) : _CPP_SCALAR_TYPES
+        supported = f === floatmax ? (Float32, Float64) : (_CPP_SCALAR_TYPES..., Int128)
         T in supported || _cpp_error(ctx, "", f, " operand representation for ", T,
             " is not translated yet")
         # These Base operations depend on the scalar type, not its runtime value.
@@ -2824,6 +3089,7 @@ function _cpp_call(ctx, f, args)
         return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
         a = _cpp_value(ctx, only(args))
+        (f === Int128 || a.T === Int128) && return _cpp_int128_conversion(ctx, f, a)
         convert = f <: Integer ? "rk_cpp::convert_integer" : "static_cast"
         return _CppValue(convert * "<" * _cpp_type(f) * ">(" * a.code * ")", f)
     elseif f === identity
@@ -2873,8 +3139,6 @@ function _cpp_call(ctx, f, args)
         constructed = _cpp_construct(ctx, f, args)
         constructed === nothing || return constructed
     end
-    lowered = _cpp_lowered_call(ctx, f, args)
-    lowered === nothing || return lowered
     _cpp_error(ctx, "call to `$f` with types ", _cpp_argtypes(args),
                " has no C++ translation or captured source yet")
 end
@@ -2969,48 +3233,8 @@ function _cpp_argument!(ctx, value, takes, fields = nothing)
     value
 end
 
-# A local that nothing after its declaration reads is declared
-# `[[maybe_unused]]`, because -Wall's -Wunused-variable reports it otherwise.
-# A call binds such a local for an argument whose translation reads only its
-# type (`zero(x)`, `oftype(x, y)`, a stable form's `_rw_float(a, b)`). A
-# stable rewrite leaves a producer unread when it reads the producer's
-# operand instead (`log(s)` of `s = exp(u)` reads `u`). `declared` holds each
-# local's declaration index in `lines` and its name. `texts` is all the code
-# that can read those locals, the declarations included, so a name read only
-# by its own declaration is unread. A name counts only as a whole `rk_`
-# identifier. A text that merely contains it, such as a string literal, can
-# only keep a warning; it can never drop a read.
-function _cpp_mark_unread!(lines, declared, texts)
-    isempty(declared) && return nothing
-    reads = Dict{String,Int}()
-    for text in texts, m in eachmatch(r"(?<![A-Za-z0-9_])rk_[A-Za-z0-9_]*", text)
-        reads[m.match] = get(reads, m.match, 0) + 1
-    end
-    for (index, name) in declared
-        get(reads, name, 0) == 1 && checkbounds(Bool, lines, index) || continue
-        for kind in ("auto ", "auto&& ")
-            prefix = kind * name * " = "
-            startswith(lines[index], prefix) || continue
-            lines[index] = kind * name * " [[maybe_unused]] = " * lines[index][ncodeunits(prefix)+1:end]
-            break
-        end
-    end
-    nothing
-end
-# A call argument's local (`_cpp_argument!`), its declaration's line noted
-# in `declared`.
-function _cpp_bind_argument!(ctx, x, takes, declared, fields = nothing)
-    value = _cpp_expr(ctx, x)
-    index = length(ctx.lines) + 1
-    bound = _cpp_argument!(ctx, value, takes, fields)
-    bound isa _CppValue && bound !== value && push!(declared, (index, bound.code))
-    bound
-end
-# The code a call emitted from line `start` on, its argument locals'
-# declarations and its result: what can read those locals.
-_cpp_call_texts(lines, declared, start, result) =
-    Iterators.flatten(((lines[i] for (i, _) in declared), @view(lines[start+1:end]),
-                       (result isa _CppValue ? result.code : "",)))
+# A call argument translated into a local of its own (`_cpp_argument!`).
+_cpp_bind_argument!(ctx, x, takes, fields = nothing) = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes, fields)
 
 # One keyword argument of a call as `name => expression`: `k = v`, or `k`
 # for `k = k`.
@@ -3044,7 +3268,10 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
         # keyword call by its positional argument types alone.
         source === nothing && (source = _provided_source(f, argtypes))
     end
+    lowered = source === nothing && isempty(kw) && all(T -> T isa Type, argtypes) &&
+        (source = _cpp_lowered_source(ctx, f, argtypes)) !== nothing
     source === nothing && return nothing
+    lowered && return _cpp_lowered_call(ctx, f, args, argtypes, source)
     names, body, mod = source[1:3]
     # A Vararg source's last formal reads the trailing arguments as one tuple,
     # whose length the call fixes, as `jax_source` binds it: the tuple literal
@@ -3069,6 +3296,82 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
     pop!(ctx.stack)
     result
+end
+
+# A function of a package, neither Julia's nor ReactiveKernels': its
+# translation is its recorded, provided or lowered source, never one of
+# Julia's or this package's own.
+_cpp_package_function(f) = f isa Function && Base.issingletontype(typeof(f)) && !_jax_internal_function(f)
+
+# A Vararg method's trailing arguments that its lowered code reads as one
+# tuple holding an array, in the exception runtime. That runtime's tuples copy
+# their arrays, which Julia's share, so it builds none (the literal refuses
+# likewise). It is passed on to a package's function, whose source may never
+# read it, as StanBlocks' `jcall` passes its arguments to `_julia_result`,
+# which returns the result alone; any read of it refuses.
+struct _CppTrailing
+    values::Tuple
+end
+_cpp_operand_type(x::_CppTrailing) = Tuple{map(_cpp_operand_type, x.values)...}
+_cpp_value(ctx, ::_CppTrailing) = _cpp_error(ctx, "tuples containing arrays require reference-preserving ",
+    "storage, not translated yet: the trailing arguments of a Vararg method, read as one tuple, ",
+    "hold an array (`runtime = :portable` holds them)")
+
+# A plain helper with no recorded or provided source, outside Julia and
+# ReactiveKernels: its method's lowered code read as source
+# (`_lowered_source`), the code `jax_source` translates too. `nothing` for
+# any other callable, which keeps its own translation or refusal.
+function _cpp_lowered_source(ctx, f, argtypes)
+    _cpp_package_function(f) || return nothing
+    source = get!(() -> _lowered_source(f, argtypes), ctx.helpers.cache,
+                  (:lowered_source, f, Tuple(argtypes)))
+    source isa String && _cpp_error(ctx, source, ". Define it with `@traceable` (its authored ",
+                                    "body is translated) or author it as a kernel; for a method a ",
+                                    "package generates, the package supplies its source with ",
+                                    "`ReactiveKernels.register_source_provider!`")
+    source
+end
+function _cpp_lowered_call(ctx, f, args, argtypes, (names, body, mod, trailing))
+    # A body that returns one of its arguments as it is, as StanBlocks'
+    # `_julia_result(scope, f, args, result) = result` does, is that argument,
+    # as `identity` is: the caller's value itself, which Julia returns, not a
+    # copy, and its storage stays the caller's.
+    if body isa Symbol
+        i = findfirst(==(body), names)
+        i === nothing || return args[i]
+    end
+    calls = get!(() -> Any[], ctx.helpers.cache, :lowered_calls)
+    key = (f, Tuple(argtypes))
+    key in calls && _cpp_error(ctx, "the function `", f, "` calls itself with argument types ",
+                               _cpp_argtypes(args), " in its lowered code, which has no C++ translation")
+    push!(calls, key)
+    try
+        _cpp_take_pending!(ctx, f, args)
+        push!(ctx.stack, string(f))
+        # Trailing arguments read as one tuple are that tuple's literal, except
+        # where the exception runtime could not hold it (`_CppTrailing`).
+        deferred = nothing
+        if trailing !== nothing
+            whole, rest = trailing
+            values = Any[arg for (name, arg) in zip(names, args) if name in rest]
+            if !_cpp_is_portable(ctx) && any(v -> v isa _CppValue && _stored_array(v.T), values)
+                deferred = whole => _CppTrailing(Tuple(values))
+            else
+                body = Expr(:block, Expr(:(=), whole, Expr(:tuple, rest...)), body)
+            end
+        end
+        # An argument the code never reads, such as a Vararg method's trailing
+        # `_...`, gets no local: -Wall reports an unread one.
+        read = Pair{Symbol,Any}[name => arg for (name, arg) in zip(names, args)
+                                if _kernel_mentions_any(body, Set([name]))]
+        deferred === nothing || push!(read, deferred)
+        result = _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(read), mod,
+                             captures = nothing, arguments = Symbol[first(r) for r in read])
+        pop!(ctx.stack)
+        result
+    finally
+        pop!(calls)
+    end
 end
 
 # The recorded source of an `@traceable` method with keyword formals that
@@ -3235,10 +3538,10 @@ end
 
 # Whether a call binds each argument once and runs once, so an argument whose
 # storage only it holds may hand that storage over (`_cpp_pass_storage!`): a
-# kernel or authored source, `copy`, `identity` and `sizehint!`, which returns
-# its vector (`_cpp_sizehint`). A loop over a body, an ODE right-hand side or a
-# lazy branch may read an argument again, and keeps it.
-_cpp_takes_storage(f) = f === copy || f === identity || f === sizehint!
+# kernel or authored source, `copy`, `identity`, `cumsum` and `sizehint!`,
+# which returns its vector (`_cpp_sizehint`). A loop over a body, an ODE
+# right-hand side or a lazy branch may read an argument again, and keeps it.
+_cpp_takes_storage(f) = f === copy || f === identity || f === cumsum || f === sizehint!
 _cpp_takes_storage(::Union{_KernelSource,PreparedKernel,_KernelPreparedChild,KernelSpec}) = true
 _cpp_takes_storage(op::_KernelSourceOp) = _cpp_takes_storage(op.f)
 _cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage(f.call)
@@ -3560,9 +3863,6 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     end
     check_ready!()
     scope = _CppStableScope(values)
-    # Each recipe's local, by its declaration's line. A stable rewrite can
-    # leave a producer unread (`_cpp_mark_unread!`).
-    declared = Tuple{Int,String}[]
     for recipe in plan.recipes
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
@@ -3625,13 +3925,12 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         if _cpp_is_bottom(value)
             value = _cpp_bottom!(ctx, value)
             pop!(ctx.stack)
-            return _cpp_mark_unread_recipes!(ctx, declared, fill(value, length(plan.want)))
+            return fill(value, length(plan.want))
         end
         # A vector a multi-output recipe destructures is named for itself, not
         # for its first entry, which gets a local of its own below.
         name = _cpp_name!(ctx, length(recipe.outputs) == 1 || _cpp_is_record(value.T) ?
                           first(recipe.outputs).name : :unpack)
-        push!(declared, (length(ctx.lines) + 1, name))
         _cpp_line!(ctx, "auto " * name * " = " * value.code * ";")
         _cpp_pass_storage!(ctx, value.code, name, length(recipe.outputs) == 1 &&
             get(reads, canon_id(plan.graph, only(recipe.outputs).id), 0) == 1)
@@ -3648,7 +3947,6 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
                 element = _cpp_value(ctx, _cpp_destructure_element(ctx,
                     _CppValue(name, value.T, value.owned), i))
                 element_name = _cpp_name!(ctx, output.name)
-                push!(declared, (length(ctx.lines) + 1, element_name))
                 _cpp_line!(ctx, "auto " * element_name * " = " * element.code * ";")
                 values[id] = _CppValue(element_name, element.T, element.owned)
             end
@@ -3657,16 +3955,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         check_ready!()
     end
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
-    _cpp_mark_unread_recipes!(ctx, declared,
-                              Any[_cpp_value(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want])
-end
-# A plan body's recipe locals that neither a later line nor a WANT reads.
-function _cpp_mark_unread_recipes!(ctx, declared, outs)
-    isempty(declared) && return outs
-    texts = Iterators.flatten((@view(ctx.lines[first(first(declared)):end]),
-                               (v isa _CppValue ? v.code : "" for v in outs)))
-    _cpp_mark_unread!(ctx.lines, declared, texts)
-    outs
+    Any[_cpp_value(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want]
 end
 # How many times the plan's recipes and WANTs read each value.
 function _cpp_plan_reads(plan)
@@ -4131,6 +4420,7 @@ include("cpp_data_split.jl")
 include("cpp_bindings.jl")
 include("cpp_value_and_gradient.jl")
 include("cpp_records.jl")
+include("cpp_int128.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
 # A portable translation records its entry (`CppEntry`); `entry = true` returns
@@ -4151,13 +4441,14 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
         shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))
     if _cpp_is_portable(ctx)
-        e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
+        e = _cpp_source_portable(ctx, p, input_types, name, ports)
         return entry ? e : e.source
     end
     args = String[]
     values = Dict{ValueId,Any}()
     for (v, T) in zip(p.have, input_types)
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
+        _cpp_int128_port(ctx, T, v.name)
         n = _cpp_name!(ctx, v.name)
         if T <: Vector && eltype(T) <: Union{AbstractFloat,Integer,Bool}
             push!(args, "const " * _cpp_type(eltype(T)) * "* " * n * "_data", "int64_t " * n * "_size")
@@ -4176,6 +4467,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
     result = only(outs)
     _cpp_is_bottom(result) && _cpp_error(ctx, "the C ABI output has no returning numerical type")
+    _cpp_int128_port(ctx, result.T, only(p.want).name)
     if result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
         data = _cpp_name!(ctx, :result_data)
         capacity = _cpp_name!(ctx, :result_capacity)
@@ -4196,11 +4488,9 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     end
     prototype = return_type * " " * string(name) * "(" * join(args, ", ") * ")"
     header = _cpp_c_header("", prototype, name)
-    _cpp_resolve_branch_locals(ctx, "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) *
+    body = _cpp_finished(ctx, join("  " .* _cpp_with_rule_slots(ctx.lines), "\n"))
+    "// Generated by ReactiveKernels.cpp_source.\n" * _cpp_header_source(header) *
         _cpp_runtime() * _cpp_feature_runtime(ctx) * _cpp_helper_text(ctx) *
         "\nextern \"C\" " *
-        return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" *
-        join("  " .* _cpp_with_rule_slots(ctx.lines), "\n") * "\n}\n")
+        return_type * " " * string(name) * "(" * join(args, ", ") * ") {\n" * body * "\n}\n"
 end
-_cpp_resolve_branch_locals(ctx, e::CppEntry) = CppEntry(e.name, _cpp_resolve_branch_locals(ctx, e.source),
-    e.inputs, e.want, e.result, e.result_names, e.gradient, e.record)

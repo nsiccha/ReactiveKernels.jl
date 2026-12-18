@@ -10,7 +10,7 @@ module SummedPlateFactorsTest
 using ReactiveKernels, Enzyme, DifferentiationInterface, Test
 using InteractiveUtils: InteractiveUtils
 using ReactiveKernelsDistributionKernels.DistributionKernelSources:
-    normal, laplace, cauchy, logistic, student_t, lognormal
+    normal, laplace, cauchy, logistic, student_t, lognormal, uniform
 include("type_stability_audit.jl")
 using .TypeStabilityAudit: findings, ad_call_findings
 
@@ -89,6 +89,24 @@ end
 @kernel shared_lognormal(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
     lp = plate(y, mu) do yi, mi
         lognormal(location = mi, scale = sigma).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# A law's density in the arm of a guard on its log scale, as RKPPL writes an
+# observation: its support check reads the observation alone, and binding
+# decides it (todo 1buj803).
+@kernel guarded_lognormal(y::Vector{Float64}, mu::Vector{Float64}, log_sigma::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        log_sigma > -Inf ? lognormal(location = mi, log_scale = log_sigma).logkernel(yi) : -Inf
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+# A support check that reads the law's parameters as well as the observation.
+@kernel guarded_uniform(y::Vector{Float64}, lower::Float64, upper::Float64) = begin
+    lp = plate(y) do yi
+        lower > -Inf ? uniform(lower, upper).logpdf(yi) : -Inf
     end
     total::Float64 = sum(lp)
     return total
@@ -503,6 +521,53 @@ _scalar_gradient(k, y, mu, sigma) = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const
     @test !occursin("#factored_held", _code(k))
     for obs in (exp.(Y), [-1.0; exp.(Y[2:end])])
         @test _agrees(k(obs, MU, 0.7), literal(obs, MU, 0.7); rtol = 1e-14)
+    end
+end
+
+@testset "a support check on bound data is decided at binding" begin
+    # Binding records whether any observed cell is off the support, a flag
+    # every cell shares, and the arm's check reads it first
+    # (`_partial_held_branch`): the factored loop decides the flag once per
+    # call, so it reads no observation for the check. One cell off the support
+    # makes the density -Inf; its other cells still give the slope.
+    flagged(code) = occursin(r"#held#op\d+", code)
+    _slopes(k, mu, log_sigma) = begin
+        dmu = zero(mu)
+        dls = Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(k), Enzyme.Active,
+                              Enzyme.Duplicated(copy(mu), dmu), Enzyme.Active(log_sigma))[1][2]
+        (dmu, dls)
+    end
+    literal = prepare(guarded_lognormal; simplify = false)
+    y = exp.(Y)
+    for obs in (y, [y[1:end-1]; 0.0], [-1.0; y[2:end]])
+        k = prepare(guarded_lognormal; bound = (; y = obs))
+        code = _code(k)
+        @test flagged(code)
+        @test occursin("#factored_partial", code)
+        @test !occursin("#factored_held\" | ", code)
+        for log_sigma in (log(0.7), log(2.0), log(1e-3), -Inf)
+            v, vl = k(MU, log_sigma), literal(obs, MU, log_sigma)
+            @test _agrees(v, vl; rtol = 1e-14)
+            all(>(0), obs) || isfinite(log_sigma) && @test v == -Inf
+            isfinite(log_sigma) || continue
+            g = _slopes(k, MU, log_sigma)
+            gl = _slopes((mu, ls) -> literal(obs, mu, ls), MU, log_sigma)
+            @test all(_agrees.(g[1], gl[1]; rtol = 1e-13))
+            @test _agrees(g[2], gl[2]; rtol = 1e-13)
+        end
+    end
+    # One flag, whatever the number of cells.
+    longer = prepare(guarded_lognormal; bound = (; y = repeat(y, 10)))
+    @test _loops(longer.ast) == _loops(prepare(guarded_lognormal; bound = (; y)).ast)
+    @test longer(repeat(MU, 10), log(0.7)) ≈ literal(repeat(y, 10), repeat(MU, 10), log(0.7)) rtol = 1e-13
+    empty = prepare(guarded_lognormal; bound = (; y = Float64[]))
+    @test empty(Float64[], log(0.7)) == 0.0
+    # A check that reads a parameter as well keeps its check in every cell.
+    k = prepare(guarded_uniform; bound = (; y = Y))
+    literal = prepare(guarded_uniform; simplify = false)
+    @test !flagged(_code(k))
+    for (lower, upper) in ((-2.0, 3.0), (0.5, 3.0), (-Inf, 1.0), (1.0, 0.0))
+        @test _agrees(k(lower, upper), literal(Y, lower, upper); rtol = 1e-14)
     end
 end
 

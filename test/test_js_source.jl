@@ -853,11 +853,12 @@ agree(a, b) = false
         kw = ReactiveKernels.js_source(js_keywords; have = (:x, :y, :share, :weight), want = (:lo, :hi, :t),
                                        types = (; x = V, y = V, share = Float64, weight = Float64))
         # the keyword sorter is inlined: the body function takes the keyword
-        # values, the default `scale = 2 * share` computed in the module
-        @test occursin(r"function js_kw_split_\d+\(share, offset, scale, x, y\) \{", kw)
+        # values, the default `scale = 2 * share` computed in the module. It is
+        # named after its function, without the number Julia's lowering gives it.
+        @test occursin("function js_kw_split(share, offset, scale, x, y) {", kw)
         @test occursin("2 * share", kw) && !occursin("kwcall", kw) && !occursin("structdiff", kw)
         # a named tuple is an object, read by field
-        @test occursin("return { lo: lo, hi: hi };", body(kw, "js_kw_split_" * match(r"js_kw_split_(\d+)", kw)[1]))
+        @test occursin("return { lo: lo, hi: hi };", body(kw, "js_kw_split"))
         # the loop over the data stays a loop; the destructured generator over
         # `1:3`, written in the source, is three allocations
         buffers = body(ReactiveKernels.js_source(js_destructure; have = (:x,), want = :out, types = (; x = V)),

@@ -1,12 +1,13 @@
 # `Dict` and `Set` in generated C++: a hash table of the call (`rk_cpp::dict`),
-# whose keys are numbers or tuples of numbers and whose values are numbers or
-# tuples of them. A `Set{T}` is a table of `T` to `bool`.
+# whose keys and values are numbers, strings or tuples of them. A `Set{T}` is a
+# table of `T` to `bool`.
 #
-# Keys compare as Julia's `isequal` does: all NaNs are one key, and -0.0 is not
-# 0.0. Julia iterates a Dict in the order of its own hash function, which the
-# generated code does not reproduce, so a table's keys or values are read only
-# sorted (`sort!(collect(keys(d)))`, `sort(collect(values(d)))`); any other
-# iteration is a `CppEmissionError`.
+# Keys compare as Julia's `isequal` does: all NaNs are one key, -0.0 is not
+# 0.0, and strings are equal when their bytes are. Julia iterates a Dict in
+# the order of its own hash function, which the generated code does not
+# reproduce, so a table's keys or values are read only sorted
+# (`sort!(collect(keys(d)))`, `sort(collect(values(d)))`); any other iteration
+# is a `CppEmissionError`.
 #
 # Like a growing vector (`cpp_growth.jl`), a table is held by one name: a
 # second name, or a function the table is passed to, would hold a handle that
@@ -16,7 +17,9 @@
 _cpp_is_table(T) = T isa DataType && (T <: Dict || T <: Set)
 _cpp_table_key(T) = T <: Dict ? keytype(T) : eltype(T)
 _cpp_table_value(T) = T <: Dict ? Base.valtype(T) : Bool
-_cpp_table_part(T) = T in _CPP_SCALAR_TYPES ||
+# A string is its UTF-8 bytes: a `std::string` in the exception runtime, and in
+# the portable one a view of an input's label or a literal, which outlive the call.
+_cpp_table_part(T) = T in _CPP_SCALAR_TYPES || T === String ||
     T <: Tuple && T isa DataType && !isempty(fieldtypes(T)) && all(_cpp_table_part, fieldtypes(T))
 _cpp_table_type(T) = "rk_cpp::dict<" * _cpp_type(_cpp_table_key(T)) * ", " * _cpp_type(_cpp_table_value(T)) * ">"
 
@@ -27,8 +30,9 @@ function _cpp_table_runtime!(ctx)
     end
 end
 function _cpp_check_table_type(ctx, T)
+    any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) && _cpp_int128_element(T)
     _cpp_table_part(_cpp_table_key(T)) && _cpp_table_part(_cpp_table_value(T)) || _cpp_error(ctx, "a `", T,
-        "` is not translated yet; a Dict or Set of numbers and tuples of numbers is")
+        "` is not translated yet; a Dict or Set of numbers, strings and tuples of them is")
     _cpp_table_runtime!(ctx)
     T
 end
@@ -36,16 +40,28 @@ end
 # An empty table, as new storage of its own.
 function _cpp_new_table(ctx, T)
     _cpp_check_table_type(ctx, T)
-    code = _cpp_table_type(T) * "{}"
+    code = (_cpp_is_portable(ctx) ? _cpp_portable_type(T, true) : _cpp_table_type(T)) * "{}"
     push!(ctx.ownership.fresh, code)
     _CppValue(code, T, true)
+end
+
+# A string the portable runtime computes (`"c$(i)"`, `a * b`) is an error
+# message that keeps its authored text, not the computed one, so it cannot be
+# a table's key or value.
+_cpp_holds_message(T) = T === _CppMessageTemplate ||
+    T isa DataType && T <: Tuple && any(_cpp_holds_message, fieldtypes(T))
+function _cpp_table_operand(ctx, table, x)
+    x = _cpp_value(ctx, x)
+    _cpp_holds_message(x.T) && _cpp_error(ctx, "a string computed by the portable runtime is an error message ",
+        "only, so it cannot be a key or value of a `", table.T, "`; pass the label as input or use a string literal")
+    x
 end
 
 # A key as the table holds it: of the key type itself, as Julia's lookup by
 # `isequal` and `hash` finds a key of another type only where both agree.
 function _cpp_table_key_operand(ctx, table, key)
     K = _cpp_table_key(table.T)
-    key = _cpp_value(ctx, key)
+    key = _cpp_table_operand(ctx, table, key)
     key.T === K || _cpp_error(ctx, "a key of type `", key.T, "` for a `", table.T, "` is not translated yet; ",
                               "convert it to `", K, "` first")
     key
@@ -53,7 +69,7 @@ end
 # A value converted to the table's value type, as Julia's `setindex!` does.
 function _cpp_table_value_operand(ctx, table, value)
     V = _cpp_table_value(table.T)
-    value = _cpp_value(ctx, value)
+    value = _cpp_table_operand(ctx, table, value)
     value.T === V ? value : _cpp_converted_entry(ctx, V, value)
 end
 
@@ -225,7 +241,8 @@ _cpp_changes_table(ex, name) = ex isa Expr && (
 # missing key as status 3; the exception one throws `std::out_of_range`.
 function _cpp_table_runtime(portable::Bool)
     common = raw"""
-// Julia's isequal of keys: all NaNs are one key, and -0.0 is not 0.0.
+// Julia's isequal of keys: all NaNs are one key, -0.0 is not 0.0, and strings
+// are equal when their bytes are.
 template<class T> bool key_equal(const T& a, const T& b) {
   if constexpr (std::is_floating_point<T>::value)
     return std::isnan(a) ? std::isnan(b) : a == b && std::signbit(a) == std::signbit(b);
@@ -249,6 +266,12 @@ template<class T> uint64_t key_hash(const T& a) {
     uint64_t bits;
     std::memcpy(&bits, &d, sizeof bits);
     return key_mix(bits);
+  } else if constexpr (std::is_convertible<const T&, std::string_view>::value) {
+    // FNV-1a of the bytes, then mixed like a number.
+    const std::string_view s(a);
+    uint64_t h = 0xcbf29ce484222325ULL;
+    for (const char c : s) { h ^= static_cast<unsigned char>(c); h *= 0x100000001b3ULL; }
+    return key_mix(h ^ static_cast<uint64_t>(s.size()));
   } else {
     return key_mix(static_cast<uint64_t>(a));
   }
@@ -264,6 +287,7 @@ template<class... T> uint64_t key_hash(const std::tuple<T...>& a) {
 #ifndef REACTIVEKERNELS_CPP_TABLE_HPP
 #define REACTIVEKERNELS_CPP_TABLE_HPP
 #include <cstring>
+#include <string_view>
 #include <utility>
 namespace rk_cpp {
 """ * common * raw"""
@@ -355,6 +379,7 @@ template<class K, class V, class Less> array<V> dict_sorted_values(context& ctx,
 #ifndef REACTIVEKERNELS_CPP_TABLE_HPP
 #define REACTIVEKERNELS_CPP_TABLE_HPP
 #include <cstring>
+#include <string_view>
 #include <utility>
 namespace rk_cpp {
 """ * common * raw"""
