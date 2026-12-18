@@ -2204,7 +2204,10 @@ function _jax_axis_lengths(x::_PyVal, dim::Int, n::AbstractString)
     dim == 1 && x.T isa Type && x.T <: AbstractVector && n == whole * ".shape[0]" ?
         (n, whole * ".size") : (n,)
 end
-function _jax_array_bounds!(ctx, x, parts, values, access)
+# `empty_rows`, when not `nothing`, is the static condition under which the
+# caller reads no row along axis 1 and reports there any index selecting one
+# (`_jax_gather_result`'s stand-in for a gather from an empty axis).
+function _jax_array_bounds!(ctx, x, parts, values, access; empty_rows = nothing)
     ctx.host === nothing && eltype(x.T) <: Number || return
     for (dim, i) in enumerate(values)
         i === nothing && continue
@@ -2225,6 +2228,8 @@ function _jax_array_bounds!(ctx, x, parts, values, access)
             mask = _jax_padded_mask(i)
             mask === nothing || (valid = "jnp.where($mask, $valid, True)")
             valid = "jnp.all($valid)"
+            # The stand-in for a gather from an empty axis reports it.
+            dim == 1 && empty_rows !== nothing && (valid = "($empty_rows or $valid)")
         elseif access !== nothing
             # The empty-axis stand-in reports the error at the original read.
             valid = "($n == 0 or $valid)"
@@ -2261,20 +2266,24 @@ function _jax_gather_result(ctx::_JaxContext, x::_PyVal, parts, T, values, kept:
     code = source * "[" * join(parts, ", ") * "]"
     selected = _jax_guarded_cell_row(ctx, x, values; target)
     selected === nothing || return _PyVal(first(selected), T)
-    _jax_array_bounds!(ctx, x, parts, values, access)
-    target && return _PyVal(code, T)
     array_index(v) = v !== nothing && _jax_is_array(v.T)
     k = findfirst(v -> array_index(v) && !isempty(v.extent), values)
     # A padded matrix stores no rows when every cell's matrix has none, and
     # JAX cannot trace a gather from that axis, whether the index is padded.
     matrix_read = length(parts) > 1 && !isempty(x.extent)
     matrix_read && k === nothing && (k = findfirst(array_index, values))
-    k === nothing && return _PyVal(code, T)
-    extent = values[k].extent
     # An empty selected row can be indexed by a padded vector inside the
     # cell. Even an untaken cond arm must have a traceable result shape.
     vector_read = length(parts) == 1 && ctx.scope.guarded_rows !== nothing &&
                   x.T <: AbstractVector{<:Number}
+    # The `empty_rows` stand-in below reads no row of an empty axis 1 and
+    # reports any index that selects one.
+    stand_in = !target && k == 1 && !(kept == 1 && !vector_read && !matrix_read)
+    _jax_array_bounds!(ctx, x, parts, values, access;
+                       empty_rows = stand_in ? source * ".shape[0] == 0" : nothing)
+    target && return _PyVal(code, T)
+    k === nothing && return _PyVal(code, T)
+    extent = values[k].extent
     kept == 1 && !vector_read && !matrix_read && return _PyVal(code, T, false, extent)
     k == 1 && count(array_index, values) == 1 ||
         _jax_error("a non-leading padded index or multiple array indices ",

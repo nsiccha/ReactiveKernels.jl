@@ -2800,6 +2800,9 @@ end
                     @test result.value == native(M0, [Int[]], b) == 0
                     @test isempty(result.grad)
                     @test_throws "cannot gather rows from an empty axis" rk_jax_evaluate(src, "kernel", (M0, [[1]], b); prepare = mode)
+                    # A row past a nonempty matrix's end is out of bounds.
+                    @test_throws BoundsError native(M, [[size(M, 1) + 1]], b)
+                    @test_throws "index outside selected row" rk_jax_evaluate(src, "kernel", (M, [[size(M, 1) + 1]], b); prepare = mode)
                 end
             end
         else
