@@ -8565,6 +8565,10 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(convert), args::Vector{_P
     _jax_traceable_or_lowered(ctx, convert, args)
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(LinearAlgebra.dot), args::Vector{_PyVal})
+    # `dot(x, A, y)` is `dot(x, A * y)`, `x` conjugated as in two-argument
+    # `dot`; the product takes the rule of `*` for `A`, a `Diagonal` included.
+    length(args) == 3 &&
+        return _jax_function_call(ctx, LinearAlgebra.dot, [args[1], _jax_call(ctx, *, args[2:3])])
     # Julia pairs linear indices when the shapes differ. NumPy's default
     # flattening order pairs different entries of a matrix and a vector.
     function linear(a)
@@ -9542,6 +9546,11 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
             return _jax_declared_conversion(ctx, T, only(args))
         return _PyVal("jnp.asarray(" * args[1].code * ", dtype=" * _jax_dtype(T) * ")", T)
     end
+    # `Complex(re, im)` and `Complex(x)` of real numbers, as `Complex.(re, im)`.
+    if T === Complex
+        v = _jax_elementwise_call(ctx, Complex, args)
+        v === nothing || return v
+    end
     _jax_error("constructing a `", T, "` has no JAX translation", _jax_where(ctx))
 end
 
@@ -9631,7 +9640,8 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
     referenced = [a.T isa _JaxAggregate && a.T.T <: Ref for a in args]
     values = [ref ? only(a.T.fields) : a for (a, ref) in zip(args, referenced)]
     # A numeric type broadcast over a value converts it, `Float64.(x)`.
-    if f isa Type && f <: Number && length(args) == 1 && !any(referenced)
+    # `Complex.(x)` names no dtype: its rule picks one from `x`, as Julia does.
+    if f isa Type && f <: Number && f !== Complex && length(args) == 1 && !any(referenced)
         x = only(meta)
         f <: Integer && _jax_eltype(_jax_argument_type(x)) <: Real &&
             return _jax_declared_conversion(ctx, R == 0 ? f : Array{f,R}, x)
@@ -9727,7 +9737,11 @@ function _jax_broadcast_body(ctx::_JaxContext, f, args::Vector{_PyVal}, meta)
         append!(outer.lines, inner.lines)
         push!(outer.lines, "    "^inner.indent * "return " * v.code * (own ? ", " * v.extent : ""))
         mapped = _jax_mapper(ctx) * "(" * fname * ")(" * x.code * ", " * x.extent * ")"
-        own || return _PyVal(mapped, Vector{v.T}, false, padded ? x.extent : "")
+        # A matrix of the row's length (`Diagonal(row)`) is padded along the
+        # axes it records, both for a square one: a cell reads it at its
+        # row's size, as a matrix `map` returns.
+        layout = padded && v.T <: AbstractMatrix ? _jax_matrix_cells(v) : nothing
+        own || return _PyVal(mapped, Vector{v.T}, false, padded ? x.extent : "", "", 0, layout)
         values, lengths = _jax_fresh(ctx, :rows), _jax_fresh(ctx, :row_lengths)
         _jax_emit!(ctx, values * ", " * lengths * " = " * mapped)
         return _PyVal(values, Vector{v.T}, false, lengths)
