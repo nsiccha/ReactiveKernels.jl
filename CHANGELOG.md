@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.127
+
+- `cpp_source` translates `findfirst(f, x)` of a numerical vector or unit
+  range in both runtimes: `f` is called entry by entry until it is `true`, in
+  one loop over the data. The position or `nothing` it gives is tested against
+  `nothing` (`===`, `!==`, `==`, `isnothing`, `isa`) at run time, and a
+  conditional's arm that runs only for a position reads it as an `Int64`, as
+  Julia's inference narrows it. A `nothing` read elsewhere is Julia's error
+  there: an index is an `ArgumentError` (status 1), arithmetic, order and
+  conversion are a `MethodError` (status 10), and `==` with a number is
+  `false`. Other uses, `findfirst` of a matrix and of a runtime callable raise
+  `CppEmissionError`.
+- `continue` and `break` in a `for` loop over a tuple translate as Julia
+  runs them: `continue` ends that element's iteration and `break` also skips
+  the later elements. They raised `CppEmissionError` before.
+
 ## 0.2.126
 
 - Generated portable C++ marks each branch that reports an error as unlikely

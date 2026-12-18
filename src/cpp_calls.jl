@@ -814,6 +814,7 @@ function _cpp_library_call(ctx, f, args)
     complex === nothing || return complex
     linalg = _cpp_linalg_call(ctx, f, args)
     linalg === nothing || return linalg
+    f === findfirst && return _cpp_findfirst(ctx, args)
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         any(_cpp_is_array, args) && return _cpp_array_arithmetic(ctx, f, args)
         return nothing

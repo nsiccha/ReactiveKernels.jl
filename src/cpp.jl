@@ -254,6 +254,8 @@ function _cpp_type(T)
     T === Nothing && return "void"
     # A categorical label is its number or text (`cpp_labels.jl`).
     _cpp_label(T) && return _cpp_type(_cpp_label_level(T))
+    # A position `findfirst` gives, 0 for `nothing` (`cpp_optional_index.jl`).
+    _cpp_is_optional_index(T) && return "int64_t"
     # The portable runtime borrows strings (labels and literals) as views.
     _cpp_textual(T) && return "std::string"
     (_cpp_is_table(T) ? any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) :
@@ -1402,6 +1404,12 @@ function _cpp_assign!(ctx, lhs, value)
             append!(ctx.lines, child.lines)
             return _cpp_slice_store!(ctx, array, Any[position], value; fresh)
         end
+        # Julia's `setindex!` checks the index (`to_indices`) before it converts the value.
+        if _cpp_is_optional_index(position)
+            append!(ctx.lines, child.lines)
+            empty!(child.lines)
+            position = _cpp_present_index(ctx, position)
+        end
         # The conversion is emitted before the index's code, as before slices.
         value.T <: eltype(array.T) || (value = _cpp_call(ctx, eltype(array.T), Any[value]))
         index = _cpp_index(child, position)
@@ -1950,6 +1958,42 @@ function _cpp_transparent_macro(ex)
 end
 _cpp_unwrapped(ex) = _cpp_transparent_macro(ex) ? _cpp_unwrapped(ex.args[end]) : ex
 
+# The scope of `let bindings; body end`: a subcontext of `ctx` in which each
+# binding is bound, in order, and the body's own locals are not yet, with
+# `nothing`; or, where a binding's value always throws, the subcontext that
+# throws it and that value. Its lines are the bindings' code.
+function _cpp_let_scope(ctx, bindings, body)
+    child = _cpp_subcontext(ctx)
+    bound = Set{Symbol}()
+    declared = _cpp_subcontext(ctx)
+    empty!(declared.declarations)
+    _cpp_collect_declarations!(declared, body)
+    for binding in bindings
+        binding isa LineNumberNode && continue
+        value = binding isa Expr && binding.head === :(=) ? _cpp_expr(child, binding.args[2]) : nothing
+        value === nothing || _cpp_check_grown_alias(child, binding.args[1], binding.args[2], value)
+        if _cpp_is_bottom(value)
+            _cpp_bottom!(child, value)
+            return child, value
+        end
+        for name in _cpp_local_names(binding)
+            push!(bound, name)
+            delete!(child.locals, name)
+            delete!(child.declarations, name)
+            delete!(child.pending, name)
+            haskey(declared.declarations, name) &&
+                (child.declarations[name] = declared.declarations[name])
+        end
+        if value === nothing
+            _cpp_local_declaration!(child, binding)
+        else
+            _cpp_assign!(child, binding.args[1], value)
+        end
+    end
+    _cpp_shadow_locals!(child, body; keep = bound)
+    child, nothing
+end
+
 function _cpp_statement!(ctx, ex)
     ex isa LineNumberNode && return
     _cpp_transparent_macro(ex) && return _cpp_statement!(ctx, ex.args[end])
@@ -2009,7 +2053,7 @@ function _cpp_statement!(ctx, ex)
             bottom = length(arms) == 2
             for (i, arm) in enumerate(arms)
                 i == 2 && _cpp_line!(ctx, "} else {")
-                child = _cpp_subcontext(ctx)
+                child = _cpp_narrowed(() -> _cpp_subcontext(ctx), ctx, ex.args[1], arm, i == 1)
                 value = _cpp_body!(child, arm)
                 bottom &= _cpp_is_bottom(value)
                 if !(_cpp_is_bottom(value) || _cpp_exits(arm))
@@ -2050,6 +2094,7 @@ function _cpp_statement!(ctx, ex)
                        " : " * sequence * ") {")
             child = _cpp_loop!(ctx, ex) do
                 local child = _cpp_subcontext(ctx)
+                delete!(child.locals, _CPP_TUPLE_BREAK)
                 _cpp_shadow_locals!(child, ex.args[2]; keep = Set([iterator.args[1]]))
                 delete!(child.locals, iterator.args[1])
                 delete!(child.declarations, iterator.args[1])
@@ -2093,6 +2138,7 @@ function _cpp_statement!(ctx, ex)
             condition, child = _cpp_loop!(ctx, ex) do
                 local condition = _cpp_boolean(ctx, _cpp_lambda(ctx, ex.args[1]; lazy = true))
                 local child = _cpp_subcontext(ctx)
+                delete!(child.locals, _CPP_TUPLE_BREAK)
                 _cpp_shadow_locals!(child, ex.args[2])
                 _cpp_body!(child, ex.args[2])
                 condition, child
@@ -2109,6 +2155,9 @@ function _cpp_statement!(ctx, ex)
             mark === nothing || push!(ctx.lines, release)
             return
         elseif ex.head in (:break, :continue)
+            # A `break` of a loop over a tuple also skips its later elements (`_cpp_tuple_loop!`).
+            broken = ex.head === :break ? get(ctx.locals, _CPP_TUPLE_BREAK, nothing) : nothing
+            broken === nothing || _cpp_line!(ctx, broken * " = true;")
             _cpp_line!(ctx, string(ex.head) * ";")
             return
         end
@@ -2271,34 +2320,8 @@ function _cpp_expr(ctx, ex)
                 inner = Expr(:let, Expr(:block, bindings[2:end]...), ex.args[2])
                 return _cpp_expr(ctx, Expr(:let, first(bindings), inner))
             end
-            child = _cpp_subcontext(ctx)
-            bound = Set{Symbol}()
-            declared = _cpp_subcontext(ctx)
-            empty!(declared.declarations)
-            _cpp_collect_declarations!(declared, ex.args[2])
-            for binding in bindings
-                binding isa LineNumberNode && continue
-                value = binding isa Expr && binding.head === :(=) ? _cpp_expr(child, binding.args[2]) : nothing
-                value === nothing || _cpp_check_grown_alias(child, binding.args[1], binding.args[2], value)
-                if _cpp_is_bottom(value)
-                    _cpp_bottom!(child, value)
-                    return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
-                end
-                for name in _cpp_local_names(binding)
-                    push!(bound, name)
-                    delete!(child.locals, name)
-                    delete!(child.declarations, name)
-                    delete!(child.pending, name)
-                    haskey(declared.declarations, name) &&
-                        (child.declarations[name] = declared.declarations[name])
-                end
-                if value === nothing
-                    _cpp_local_declaration!(child, binding)
-                else
-                    _cpp_assign!(child, binding.args[1], value)
-                end
-            end
-            _cpp_shadow_locals!(child, ex.args[2]; keep = bound)
+            child, bottom = _cpp_let_scope(ctx, bindings, ex.args[2])
+            bottom === nothing || return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
             mark = length(ctx.ownership.changes)
             value = _cpp_body!(child, ex.args[2]; result = true, functions = true)
             _cpp_settle_owned!(ctx, mark)
@@ -2322,8 +2345,8 @@ function _cpp_expr(ctx, ex)
             _cpp_branch_epilogue!(child, slots)
             push!(completing, child.locals)
         end
-        left = _cpp_lambda(ctx, ex.args[2]; completed, lazy = true)
-        right = _cpp_lambda(ctx, ex.args[3]; completed, lazy = true)
+        left = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[2]; completed, lazy = true), ctx, ex.args[1], ex.args[2], true)
+        right = _cpp_narrowed(() -> _cpp_lambda(ctx, ex.args[3]; completed, lazy = true), ctx, ex.args[1], ex.args[3], false)
         _cpp_branch_close!(ctx, slots, completing)
         value = _cpp_conditional(ctx, condition, left, right)
         # Arms that return `nothing` run for their effects (`_cpp_lambda`).
@@ -2382,6 +2405,7 @@ function _cpp_expr(ctx, ex)
         child.locals[:end] = _CppValue("rk_cpp::length(" * array.code * ")", Int64)
         index = _cpp_expr(child, ex.args[2])
         append!(ctx.lines, child.lines)
+        _cpp_is_optional_index(index) && (index = _cpp_present_index(ctx, index))
         # Several elements of a local whose elements only it holds would make
         # a second array holding them, past the writes into them.
         (_cpp_is_slice_index(index) || _cpp_is_array_index(index)) && array.code in ctx.ownership.sole_elements &&
@@ -2852,6 +2876,10 @@ function _cpp_type_test(ctx, f, args)
         # of `nothing` and any other value is `===`.
         S, T = _cpp_argtypes(args)
         same = S === Nothing && T === Nothing
+        if _cpp_is_optional_index(S) || _cpp_is_optional_index(T)
+            test = _cpp_type_test(ctx, isa, Any[args[_cpp_is_optional_index(S) ? 1 : 2], Nothing])
+            return f === (===) || f === (==) ? test : _CppValue("(!" * test.code * ")", Bool)
+        end
         same || typeintersect(S, T) === Union{} || _cpp_error(ctx,
             "`", f, "` of a ", S, " and a ", T, " depends on the runtime value; it is not translated yet")
         return _cpp_static_bool(f === (===) || f === (==) ? same : !same)
@@ -2871,6 +2899,11 @@ function _cpp_decided_isa(ctx, value, T, f)
     S <: T && return _cpp_static_bool(true)
     # A C++ value's type is its Julia type, so a type disjoint from it decides the test too.
     typeintersect(S, T) === Union{} && return _cpp_static_bool(false)
+    # A position `findfirst` gives is `nothing` where it holds 0 (`cpp_optional_index.jl`).
+    if _cpp_is_optional_index(S)
+        position = _cpp_value(ctx, value)
+        return _CppValue("(" * position.code * (Nothing <: T ? " == 0)" : " != 0)"), Bool)
+    end
     _cpp_error(ctx, "`", f, "` of a ", S, f === isa ? " and $T" : "",
                " depends on the runtime value; it is not translated yet")
 end
@@ -2975,6 +3008,10 @@ function _cpp_call(ctx, f, args)
     if any(arg -> arg isa AbstractIrrational, args)
         result = _cpp_irrational_call(ctx, f, args)
         result === nothing || return result
+    end
+    if any(_cpp_is_optional_index, args)
+        used = _cpp_optional_index_call(ctx, f, args)
+        used === nothing || return used
     end
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
@@ -3185,6 +3222,7 @@ function _cpp_call(ctx, f, args)
         end
         a.T <: AbstractMatrix && return _cpp_matrix_at(ctx, a, args[2:end])
         a.T <: AbstractVector && length(args) > 2 && return _cpp_matrix_at(ctx, a, args[2:end])
+        _cpp_is_optional_index(index) && (index = _cpp_present_index(ctx, index))
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
         length(args) == 2 && _cpp_is_array_index(index) && return _cpp_gather(ctx, a, index)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
@@ -4568,6 +4606,7 @@ include("cpp_ode.jl")
 include("cpp_rules.jl")
 include("cpp_calls.jl")
 include("cpp_base_operations.jl")
+include("cpp_optional_index.jl")
 include("cpp_linalg.jl")
 include("cpp_transposed.jl")
 include("cpp_matvec.jl")

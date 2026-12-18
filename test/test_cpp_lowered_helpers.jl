@@ -126,9 +126,8 @@ end
 # its lowered code, so the translation refuses it, as `jax_source` does.
 calls_itself(a) = calls_itself(a)
 @form REFUSED self_calling [calls_itself(x[1])]
-# A `break` leaves the loop, which the unrolled tuple loop no longer has: the
-# translation refuses it rather than run the later elements (CONTRIBUTING.md:
-# a nonconforming path is fixed or rejected).
+# A `break` leaves the loop and skips the later elements (0.2.127+;
+# `test_cpp_findfirst_loops.jl` has the other ways out of a tuple loop).
 @traceable function counted_until_large(parts::Tuple)
     count = 0
     for part in parts
@@ -137,7 +136,7 @@ calls_itself(a) = calls_itself(a)
     end
     count
 end
-@form REFUSED tuple_break [Float64(counted_until_large((x[1], n)))]
+@form FORMS tuple_break [Float64(counted_until_large((x[1], n)))]
 
 # The exception runtime refuses these forms with two existing limitations,
 # which `cpp_entry`'s portable runtime does not have: a tuple holding arrays
@@ -201,8 +200,6 @@ end
     for runtime in (:portable, :exceptions)
         @test_throws "calls itself with argument types" cpp_source(self_calling; want = :result,
                                                                    name = :self_calling, runtime)
-        @test_throws "in a loop over a tuple is not translated yet" cpp_source(tuple_break;
-            want = :result, name = :tuple_break, runtime)
     end
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for numerical checks"

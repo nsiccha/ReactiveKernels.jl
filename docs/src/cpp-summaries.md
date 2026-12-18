@@ -29,6 +29,19 @@ continues [Base operations in helpers](base-operations.md).
 - `rows[idx]` at a vector of integer positions and `rows[mask]` at a Boolean
   vector, where `rows` is a vector of tuples or named tuples of numbers, copy
   each entry whole, also in a plate cell (`rows[groups[o]]`).
+- `findfirst(f, x)` of a numerical vector or unit range (0.2.127 and later)
+  calls `f` entry by entry until it is `true`, and gives that entry's position
+  or `nothing`. A test against `nothing` (`===`, `!==`, `==`, `isnothing`,
+  `isa`) decides at run time, and a conditional's arm that runs only for a
+  position reads it as an `Int64`, as Julia's inference narrows it:
+  `z === nothing ? 0 : z` is an `Int64`. Elsewhere a `nothing` is decided
+  where it is read: indexing a vector with it is Julia's `ArgumentError`
+  (status 1), arithmetic, order and conversion are Julia's `MethodError`
+  (status 10), and `==` with a number is `false`. Other uses of a position,
+  such as `something(z, 0)`, a position of a matrix, a conditional whose arms
+  are a position and another integer, a position stored in an `Int64` local
+  outside such an arm (after `z === nothing && continue`, for example), and
+  `findfirst` of a runtime callable, raise `CppEmissionError`.
 
 Filtered and nested comprehensions are in
 [C++ vectors that grow](cpp-growth.md).
