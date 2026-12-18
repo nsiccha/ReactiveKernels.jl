@@ -1244,6 +1244,18 @@ end
     total = sum(sqrt.(v)) + sum(v .^ -2) + sum(v .- 1)
     return total
 end
+# Dotted literal integer powers of a float array, of its exponential (which
+# keeps the power for exponents above 1), and of an integer array, whose
+# negative literal power is a float.
+@kernel jax_literal_dotted_powers(a::Vector{Float64}) = begin
+    total = sum(a .^ 2) + sum(a .^ 3) + sum(a .^ 5) + sum(a .^ -1) + sum(a .^ -2) +
+            sum(exp.(a) .^ 2)
+    return total
+end
+@kernel jax_literal_integer_powers(k::Vector{Int}) = begin
+    total = sum(k .^ 2) + sum(k .^ -2) + sum(k .^ 0)
+    return total
+end
 # A lazy arm's read of a value computed before the branch, as native rewrites
 # a leaf arm: the arm stays lazy, and reads `a` instead of `p`.
 @kernel jax_stable_arm(a::Float64) = begin
@@ -2540,6 +2552,28 @@ end
         r = rk_jax_evaluate(dotted_powers, "kernel", (a,); grad = true)
         @test r.value ≈ prepare(jax_stable_dotted_powers; have = (:a,), want = :total)(a) rtol = 1e-12
         @test r.grad ≈ exp.(a ./ 2) ./ 2 .- 2 .* exp.(-2 .* a) .+ exp.(a) rtol = 1e-10
+    end
+    # A dotted literal integer power is array code, as a float exponent's is
+    # (todo 0fwta4r): `a .^ 2` is `a ** 2`, not a scalar helper vectorized
+    # over `a`. An integer base's negative literal power is a float.
+    literal_powers = jax_source(jax_literal_dotted_powers; have = (:a,), want = :total)
+    integer_powers = jax_source(jax_literal_integer_powers; have = (:k,), want = :total)
+    for src in (literal_powers, integer_powers)
+        @test !occursin("jnp.vectorize(", string(src))
+        @test !occursin("<function", string(src))
+    end
+    @test occursin("** 2", string(literal_powers))
+    if rk_jax_available()
+        a = [0.5, -1.25, 2.0, 3.5]
+        r = rk_jax_evaluate(literal_powers, "kernel", (a,); grad = true)
+        native = prepare(jax_literal_dotted_powers; have = (:a,), want = :total)
+        @test r.value ≈ native(a) rtol = 1e-12
+        @test r.grad ≈ 2 .* a .+ 3 .* a .^ 2 .+ 5 .* a .^ 4 .- a .^ -2 .- 2 .* a .^ -3 .+
+                       2 .* exp.(2 .* a) rtol = 1e-10
+        k = [2, -3, 1, 4]
+        r = rk_jax_evaluate(integer_powers, "kernel", (k,))
+        @test r.value ≈ prepare(jax_literal_integer_powers; have = (:k,), want = :total)(k) rtol = 1e-12
+        @test r.value ≈ sum(k .^ 2) + sum(1 ./ k .^ 2) + length(k) rtol = 1e-12
     end
     if rk_jax_available()
         native_across = prepare(jax_stable_across; have = (:a,), want = :total)

@@ -8122,10 +8122,39 @@ const _JaxElementwiseStableForm = Union{typeof(_rk_log_of),typeof(_rk_log_unit_o
 # acts on each element, as a dotted `exp` is `jnp.exp` of its array. Any other
 # form is a scalar function vectorized over its operands.
 function _jax_elementwise_call(ctx::_JaxContext, g::_JaxStableForm, args::Vector{_PyVal})
+    literal = _jax_literal_power(ctx, g, args)
+    literal === nothing || return literal
     ctx.host === nothing && g.helper isa _JaxElementwiseStableForm &&
         all(x -> x === nothing || x isa Union{_RwNonNegative,Val}, g.fixed) &&
         all(a -> a.T isa Type && a.T <: Real, args) || return nothing
     _jax_call_positional(ctx, g, args)
+end
+
+# A dotted literal integer power, `x .^ 2` (`literal_pow(^, x, Val(2))`), of a
+# real number other than a `Bool`: the power of the operand itself, as a dotted
+# power with a float exponent is (`x .^ 2.0`), not a scalar helper vectorized
+# over it. Julia's methods multiply the operand (`x*x`, `x*x*x`), as `x ** n`
+# does, and raise the reciprocal to a negative power (`i = inv(x); i*i`), so
+# that is computed first: `x ** -2` would be `1 / (x*x)`. An integer base's
+# negative literal power is a float (`2 .^ -2 == [0.25]`), so the base takes the
+# result's float type first. A runtime negative exponent of an integer base
+# raises instead (`_jax_power_code`); a literal one never does.
+function _jax_literal_power(ctx::_JaxContext, g::_JaxStableForm, args::Vector{_PyVal})
+    ctx.host === nothing && g.helper === Base.literal_pow && length(g.fixed) == 3 &&
+        g.fixed[1] === (^) && g.fixed[2] === nothing && g.fixed[3] isa Val &&
+        length(args) == 1 || return nothing
+    n = only(typeof(g.fixed[3]).parameters)
+    n isa Int || return nothing
+    x = only(args)
+    X = x.T
+    X isa Type && isconcretetype(X) && X <: Real && !(X <: Bool) || return nothing
+    E = _jax_return_type(g, Any[X])
+    E isa Type && isconcretetype(E) && E <: Real || return nothing
+    base = X <: Integer && E <: AbstractFloat ?
+        "jnp.asarray(" * x.code * ", dtype=" * _jax_dtype(E) * ")" : x.code
+    n < 0 && (base = _py_infix("/", ["1", base]))
+    abs(n) == 1 && return _PyVal(base, E)
+    _PyVal(_py_infix("**", [base, string(abs(n))]), E)
 end
 
 # RK's tie-exact `logsumexp` of a stable rewrite (`_rk_log_sum_of`), as
