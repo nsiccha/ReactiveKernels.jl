@@ -62,9 +62,11 @@ function _js_function_call(ir::_JsIR, f::typeof(rk_ode_rk45_tol), args, T)
         _js_error(mod, "the right-hand side `", g isa _JsStruct ? g.T : g, "` of `rk_ode_rk45_tol` returns a `", RT,
                   "` for (Float64, Vector{Float64}, ...); JavaScript needs a vector of numbers")
     push!(mod.stack, "the right-hand side of `rk_ode_rk45_tol`")
+    push!(mod.scopes, inner.taken)
     dy = _js_call!(kir, g, rargs, RT)
     code = _js_runtime(mod, dy).code
     _js_flush!(kir)
+    pop!(mod.scopes)
     pop!(mod.stack)
     union!(fn.taken, inner.taken)
     name = _js_local!(fn, "rhs")

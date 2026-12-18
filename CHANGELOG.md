@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.95
+
+- `js_source` names a helper translated from a keyword function's body after
+  that function (`washout`, numbered `washout_2` where the module already uses
+  the name), not after the method Julia lowers for it (`#washout#3418`, emitted
+  as `washout_3418`). That number counts every function lowered before it in
+  its package, so adding or removing a keyword function or closure ahead of it
+  changed the text and the hash of every module calling it (snag
+  `js-source-helper-9ded7ee1`). A module now depends only on its program.
+- No local of a `js_source` function shares the name of a helper it calls. An
+  input or helper argument named after a function the kernel calls by module
+  (`P.square(square)`, an ODE right-hand side `P.decay` beside an input
+  `decay`) shadowed the helper, and the module threw a `TypeError` when it
+  ran; the local or the helper now takes the next free name.
+- A module that calls a keyword helper, or had such a collision, changes its
+  text once with this version: a receipt that pins a module's hash is
+  regenerated against it.
+
 ## 0.2.94
 
 - `cpp_source` and `cpp_entry` translate a dispatch tag, a struct without
