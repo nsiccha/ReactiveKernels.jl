@@ -145,9 +145,10 @@ larger `dims`; it requires `dims`, as Julia does.
 reuse storage.
 
 Nested array elements preserve aliases to their storage. Reading an element
-currently yields a read-only view: writing through it raises
-`CppEmissionError`, as writing through another borrowed view does. The
-replacement of an element containing arrays also raises `CppEmissionError`:
+yields a read-only view: writing through it raises `CppEmissionError`, as
+writing through another borrowed view does, unless the vector alone holds its
+elements ([writes into nested elements](cpp-broadcasts.md#Writes-into-nested-elements)).
+The replacement of an element containing arrays also raises `CppEmissionError`:
 retaining allocations that escape through arbitrary indexed writes is not
 implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
 would copy arrays and lose those aliases. Array-valued scan outputs,

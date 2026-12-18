@@ -501,5 +501,10 @@ function _cpp_comprehension(ctx, generator, T)
     end
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _cpp_new_array(ctx, child.lines, R)
+    built = _cpp_new_array(ctx, child.lines, R)
+    # An element expression that allocates new storage each time it runs
+    # fills the vector with arrays no name holds (`_cpp_hold_elements!`).
+    !matrix && E <: Vector && eltype(E) in _CPP_SCALAR_TYPES && value.code in ctx.ownership.fresh &&
+        _cpp_is_portable(ctx) && push!(ctx.ownership.fresh_elements, built.code)
+    built
 end

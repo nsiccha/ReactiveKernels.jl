@@ -22,6 +22,26 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.112
+
+- `cpp_source` and `cpp_entry` translate writes into an element of a vector of
+  numerical vectors that the vector alone holds, in the portable runtime: a
+  local assigned once a comprehension whose element allocates a new vector
+  each time (`[Vector{Int}(undef, counts[k]) for k in 1:n]`, `zeros`, `fill`,
+  `copy`), whose body reads no element of it whole, nor the local itself
+  before its last use. `rows[a][j] = r`, its updates (`+=`, …), slice stores
+  (`rows[a][i:j] = v`) and broadcasts (`rows[a] .= v`, `rows[a][i:j] .*= c`)
+  write that element in place, so a partition that counts each cell's rows
+  and then fills the cells translates. Its other uses read or write entries
+  (`rows[a][j]`) and extents (`length`, `size`, `axes`, `eachindex`,
+  `firstindex`, `lastindex`, `isempty` of `rows` or `rows[a]`). Any other
+  write into an element of an owned vector of vectors raises
+  `CppEmissionError`, naming why: the element may be an input's row or
+  storage another name holds, which Julia's write would reach too. Writes
+  inside a nested function, generator or comprehension, and a range read
+  `rows[i:j]` of such a local, are refused. Before, every write into a nested
+  element raised `writing a borrowed input is not permitted`.
+
 ## 0.2.111
 
 - `cpp_source` and `cpp_entry` read a plain helper that has no `@traceable`
