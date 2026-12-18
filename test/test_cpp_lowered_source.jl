@@ -98,6 +98,36 @@ lowered_first_part(parts::Vararg{Any,N}) where {N} = sum(parts[1]) * parts[2]
     total = lowered_qualified(a, 2.0) + lowered_interpolated(a) + lowered_first_part(x, a)
 end
 
+# StanBlocks' `@deffun @juliacompat` writes a one-line forward, such as Bruno's
+# `pk_generator(::typeof(oral_2cmt), CL, Vc, Q, Vp, ka) = oral_2cmt_generator(...)`,
+# as `$stan.jcall($Val{:name}(), $stan._JuliaCallScope{$def_mod,false}(), args...)`
+# with both modules interpolated as values, so its lowered code reads
+# `getproperty(<module>, :jcall)`, which 0.2.94 refused (co-report 349ede75 from
+# Bruno:simulator:wasm). `jcall` selects its callee by `getglobal` of its
+# scope's static parameters and hands its arguments, a vector among them, to a
+# function that returns the result alone, as StanBlocks' `_julia_result` does.
+module LoweredStan
+struct CallScope{M,Rows} end
+callee(::CallScope{M}, ::Val{name}) where {M,name} = getglobal(M, name)
+result(::CallScope, ::F, args::Tuple, value) where {F} = value
+function jcall(tag::Val, scope::CallScope, args::Vararg{Any,N}) where {N}
+    f = callee(scope, tag)
+    result(scope, f, args, f(args...))
+end
+end
+module LoweredPMX
+import ..LoweredStan
+one_cmt(x) = x
+rates(x, CL, V) = (sum(x) * CL / V, -CL / V)
+@eval generator(::typeof(one_cmt), x, CL, V) =
+    $(LoweredStan).jcall($Val{:rates}(), $(LoweredStan).CallScope{$(@__MODULE__),false}(), x, CL, V)
+end
+
+@kernel lowered_jcall_forward(x::Vector{Float64}, a::Float64) = begin
+    k = LoweredPMX.generator(LoweredPMX.one_cmt, x, a, 2.0)
+    total = k[1] + 3 * k[2]
+end
+
 # Trailing arguments read as one tuple that holds an array: the exception
 # runtime's tuples copy their arrays, which Julia's tuples share, so it refuses
 # to build one, as it refuses the literal `(x, a)`; the portable runtime's
@@ -148,6 +178,8 @@ end
                (:lowered_branches, lowered_branches, (Ptr{Cdouble}, Int64, Cdouble, Cdouble),
                 [([1.5, 2.0], 0.5, 2.0), ([-1.0], -3.0, 0.0), ([4.0], 3.0, 2.5)]),
                (:lowered_forwards, lowered_forwards, (Ptr{Cdouble}, Int64, Cdouble),
+                [([1.5, 2.0], 0.5), ([-1.0, 0.25, 3.0], -3.0)]),
+               (:lowered_jcall_forward, lowered_jcall_forward, (Ptr{Cdouble}, Int64, Cdouble),
                 [([1.5, 2.0], 0.5), ([-1.0, 0.25, 3.0], -3.0)])]
     compiler = Sys.which("c++")
     mktempdir() do dir

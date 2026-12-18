@@ -34,8 +34,9 @@ are recorded in the git history only.
   has no C++ translation`) and at a callee named through its module (`call to
   getproperty with types Any[Module, Symbol]`). The methods a package
   generates per size with a top-level `@eval` loop, one-line forwards to
-  another module's function, and helpers with `a ? b : c`, `if`/`elseif` or an
-  early return now translate, so a consumer no longer has to register their
+  another module's function (StanBlocks' `@deffun @juliacompat` methods, which
+  call `jcall` through the interpolated module), and helpers with
+  `a ? b : c`, `if`/`elseif` or an early return now translate, so a consumer no longer has to register their
   source to export a kernel to C++. Branches stay lazy. A helper with a loop
   or an exception handler still raises `CppEmissionError`, now naming the
   loop. Both backends take the same lowered code (`_lowered_control`). See
