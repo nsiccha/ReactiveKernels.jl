@@ -22,6 +22,32 @@ end
 const MODEL_CONFIGURATION = 3.5
 @traceable configured_helper(x) = x + MODEL_CONFIGURATION
 @kernel captured_configuration(x::Float64) = begin result = configured_helper(x) end
+const logtwo = ReactiveKernels.LogExpFunctions.IrrationalConstants.logtwo
+@kernel subtract_logtwo(value::Float32) = result = value - logtwo
+@kernel conditional_logtwo(value::Float32) = result = value < 1.0f0 ? value : value - logtwo
+@kernel conditional_logtwo64(value::Float64) = result = value < 1.0 ? value : value - logtwo
+@traceable scaled(value, constant) = constant * value + logtwo
+@kernel irrational_arithmetic(value::Float32) = result = begin
+    constant = π
+    [scaled(value, constant), logtwo / value, value / constant, logtwo - value,
+     value * constant * logtwo]
+end
+@traceable function comparisons(value)
+    (value < π) + 2 * (value <= π) + 4 * (π < value) + 8 * (π <= value) +
+        16 * (value == π) + 32 * (value != π) + 64 * (logtwo >= value) +
+        128 * (value > logtwo) + 256 * isless(value, π) + 512 * isless(π, value)
+end
+@kernel compare32(value::Float32) = result = comparisons(value)
+@kernel compare64(value::Float64) = result = comparisons(value)
+
+@generated function call_scalar(entry, runtime, value::Input, ::Type{Output}) where {Input,Output}
+    quote
+        runtime === :exceptions && return ccall(entry, $Output, ($Input,), value)
+        result = Ref{$Output}()
+        ccall(entry, Cint, ($Input, Ref{$Output}), value, result) == 0 || return :failed
+        result[]
+    end
+end
 
 @testset "C++ scalar type properties and recorded algorithm literals" begin
     @test ReactiveKernels._LOGRISING_PRODUCT_MAX == ReactiveKernels._logrising_product_max() == 64
@@ -45,7 +71,9 @@ const MODEL_CONFIGURATION = 3.5
             sources = [cpp_source(spec; want = :result, name, runtime) for (spec,name) in
                 ((properties64,:properties64),(properties32,:properties32),
                  (reciprocal_integer,:reciprocal_integer),(tuple_ends,:tuple_ends),
-                 (owned_threshold,:owned_threshold))]
+                 (owned_threshold,:owned_threshold), (subtract_logtwo,:subtract_logtwo),
+                 (conditional_logtwo,:conditional_logtwo), (conditional_logtwo64,:conditional_logtwo64),
+                 (irrational_arithmetic,:irrational_arithmetic), (compare32,:compare32), (compare64,:compare64))]
             mktempdir() do dir
                 source = joinpath(dir,"properties.cpp")
                 library = joinpath(dir,"properties." * Libdl.dlext)
@@ -56,6 +84,35 @@ const MODEL_CONFIGURATION = 3.5
                 try
                     f64,f32 = Libdl.dlsym(handle,:properties64),Libdl.dlsym(handle,:properties32)
                     count=Ref{Int64}(0)
+                    arithmetic = Libdl.dlsym(handle, :irrational_arithmetic)
+                    native = prepare(irrational_arithmetic; want=:result)
+                    for value in Float32[-Inf, -0.0, 0, logtwo, 1.5, π, Inf, NaN]
+                        out = zeros(Float32, 5)
+                        size = if runtime === :portable
+                            @test ccall(arithmetic, Cint, (Float32, Ptr{Float32}, Int64, Ref{Int64}),
+                                        value, out, length(out), count) == 0
+                            count[]
+                        else
+                            ccall(arithmetic, Int64, (Float32, Ptr{Float32}, Int64), value, out, length(out))
+                        end
+                        @test size == length(out)
+                        @test isequal(out, native(value))
+                    end
+                    for (kernel, name, input, output) in (
+                        (subtract_logtwo, :subtract_logtwo, Float32, Float32),
+                        (conditional_logtwo, :conditional_logtwo, Float32, Float32),
+                        (conditional_logtwo64, :conditional_logtwo64, Float64, Float64),
+                        (compare32, :compare32, Float32, Int64),
+                        (compare64, :compare64, Float64, Int64))
+                        entry = Libdl.dlsym(handle, name)
+                        reference = prepare(kernel; want=:result)
+                        for constant in (π, logtwo)
+                            nearest = input(constant)
+                            for value in (prevfloat(nearest), nearest, nextfloat(nearest), input(NaN))
+                                @test isequal(call_scalar(entry, runtime, value, output), reference(value))
+                            end
+                        end
+                    end
                     for x in (-Inf,-0.0,0.0,3.0,Inf,NaN)
                         out=zeros(4)
                         n=if runtime === :portable

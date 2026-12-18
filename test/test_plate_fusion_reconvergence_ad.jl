@@ -43,14 +43,15 @@ _diamond_reverse_bytes(ad::A, gradient, args::Vararg{Any,N}) where {A,N} =
         ad = prepare_ad(k, backend, q, x; active = :q)
         base = sum(q) .* x
         expected = sum(x .* (cos.(base) .- sin.(base)); init = 0.0)
-        if VERSION < v"1.11-" && n == 0
+        if VERSION < v"1.11-" && n == 0 && pkgversion(Enzyme) < v"0.13.223" &&
+           !isdefined(Enzyme, :has_dogfood_repair)
             # Enzyme boundary (`CONTRIBUTING.md`,
             # `benchmark/repro_enzyme_branch_allocation_phi.jl`): over the empty
             # sequence the two summed readers meet an empty, never written
             # allocation in one value, and registered Enzyme 0.13.216 fails
             # static activity analysis on Julia 1.10.12. The Enzyme dogfood
-            # line repairs the class (decision `0ajp3qj`); an "Unexpected Pass"
-            # here is the signal to drop this pin.
+            # line repairs the class (decision `0ajp3qj`), and registered
+            # 0.13.223 passes on Julia 1.10.12 too.
             @test_broken ad_gradient(ad, q, x) ≈ fill(expected, 2)
         else
             @test ad_gradient(ad, q, x) ≈ fill(expected, 2)

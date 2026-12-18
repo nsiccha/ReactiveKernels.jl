@@ -25,6 +25,7 @@ struct _CppValue
     literal::Any
 end
 _CppValue(code, T, owned = false) = _CppValue(code, T, owned, nothing)
+_cpp_char_literal(value) = value isa _CppValue && value.literal isa Char ? value.literal : nothing
 _cpp_field_owned(owned::Bool, i) = owned
 _cpp_field_owned(owned::Tuple, i) = owned[i]
 _cpp_common_owned(T, values) = _cpp_is_record(T) ?
@@ -230,6 +231,7 @@ function _cpp_type(T)
     T === UInt32 && return "uint32_t"
     T === Int128 && return "rk_cpp::int128"
     T === Bool && return "bool"
+    T === Char && return "rk_cpp::character"
     T === ComplexF64 && return "std::complex<double>"
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
@@ -249,6 +251,7 @@ function _cpp_type(T)
 end
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
+    x isa Char && return _cpp_character(ctx, x)
     x isa Int128 && return _cpp_int128_literal(ctx, x)
     if x isa Integer
         typeof(x) in _CPP_INTEGER_TYPES || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
@@ -271,7 +274,6 @@ function _cpp_literal(ctx, x)
         # The text is known while translating: `*` joins literals there.
         return _CppValue(code, String, false, x)
     end
-    x isa AbstractIrrational && return _cpp_literal(ctx, Float64(x))
     return x
 end
 function _cpp_lookup(ctx, x::Symbol)
@@ -302,6 +304,7 @@ function _cpp_lookup(ctx, x::Symbol)
     _cpp_literal(ctx, v)
 end
 _cpp_value(ctx, x::_CppValue) = x
+_cpp_value(ctx, constant::AbstractIrrational) = _cpp_literal(ctx, Float64(constant))
 # A `Symbol` that a run-time operation reads (an element of `[:x, :g]`, an
 # argument interpolated into a message) is its name, as Julia prints it.
 function _cpp_value(ctx, x::Symbol)
@@ -427,7 +430,8 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         declaration = (_stored_array(operand.T) || _cpp_is_table(operand.T)) && !rebound ? "auto&& " : "auto "
         _cpp_line!(child, declaration * binding * " = " * operand.code * ";")
         # A callee only reads a table (`cpp_tables.jl`).
-        child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned)
+        child.locals[name] = _CppValue(binding, operand.T, _cpp_is_table(operand.T) ? false : operand.owned,
+                                       rebound ? nothing : _cpp_char_literal(operand))
         _cpp_pass_storage!(child, operand.code, binding, _cpp_reads_last(reads, name, operand.T),
                            _cpp_field_indices(reads, name, operand.T))
         haskey(reads.fields, name) || _cpp_end_field_expiry!(child, operand)
@@ -479,7 +483,7 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
         push!(ctx.ownership.fresh, code)
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
         push!(ctx.ownership.built, code)
-    _CppValue(code, T, owned)
+    _CppValue(code, T, owned, isempty(child.returns) ? _cpp_char_literal(value) : nothing)
 end
 
 _cpp_returns_nothing(value) = value isa _CppValue && value.T === Nothing
@@ -567,6 +571,7 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     sub.locals[_CPP_LAST_READS_KEY] = reads
     value = _cpp_body!(sub, body; result = true, functions = true)
     _cpp_unstored(value) && return :function
+    isempty(sub.returns) && _cpp_char_literal(value) !== nothing && return :function
     types = Any[v.T for v in sub.returns if v.T !== Union{}]
     value isa _CppValue && value.T !== Nothing && value.T !== Union{} && push!(types, value.T)
     if isempty(types)
@@ -808,8 +813,10 @@ struct _CppLastReads
     elements::Set{Symbol}
     fields::Dict{Symbol,Vector{Any}}
     sole::Dict{Symbol,Vector{Any}}
+    assigned_once::Set{Symbol}
 end
-_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Any}}())
+_CppLastReads(sole = Dict{Symbol,Vector{Any}}()) =
+    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}())
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
@@ -910,14 +917,14 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
     keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
-    reads = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(),
-                          _cpp_sole_elements(body, params))
+    reads = _CppLastReads(_cpp_sole_elements(body, params))
     for (name, uses) in seen
         if name in params
             region = nothing
             any(u -> u[1] === :assign, uses) && continue
         else
             length(uses) >= 2 && uses[1][1] === :assign && count(u -> u[1] === :assign, uses) == 1 || continue
+            push!(reads.assigned_once, name)
             region = uses[1][2]
             uses = uses[2:end]
         end
@@ -1238,7 +1245,8 @@ function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
     # type) is known while translating: later reads see the type, as they see
     # `eltype`'s, and no C++ local holds it.
-    if lhs isa Symbol && value isa Type && !haskey(ctx.declarations, lhs)
+    if lhs isa Symbol && !haskey(ctx.declarations, lhs) &&
+       (value isa Type || (value isa AbstractIrrational && lhs in _cpp_last_read_names(ctx).assigned_once))
         ctx.locals[lhs] = value
         return value
     end
@@ -2733,6 +2741,8 @@ function _cpp_type_test(ctx, f, args)
         length(args) == 2 && all(a -> a isa Type, args) || _cpp_error(ctx,
             "`", f, "` of operands that are not types known while translating is not translated yet")
         return _cpp_static_bool(f(args...))
+    elseif f in (===, !==, ==, !=) && length(args) == 2 && all(arg -> _cpp_char_literal(arg) !== nothing, args)
+        return _cpp_static_bool(f(args[1].literal, args[2].literal))
     elseif (f === (===) || f === (!==) || f === (==) || f === (!=)) && length(args) == 2 &&
            all(a -> a isa Type, args)
         return _cpp_static_bool(f(args...))
@@ -2862,6 +2872,10 @@ function _cpp_call(ctx, f, args)
     if any(_cpp_is_nothing, args)
         called = _cpp_nothing_call(ctx, f, args)
         called === nothing || return called
+    end
+    if any(arg -> arg isa AbstractIrrational, args)
+        result = _cpp_irrational_call(ctx, f, args)
+        result === nothing || return result
     end
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
@@ -3109,6 +3123,8 @@ function _cpp_call(ctx, f, args)
             "float operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
+        f in (Float32, Float64) && only(args) isa AbstractIrrational &&
+            return _cpp_literal(ctx, f(only(args)))
         a = _cpp_value(ctx, only(args))
         (f === Int128 || a.T === Int128) && return _cpp_int128_conversion(ctx, f, a)
         convert = f <: Integer ? "rk_cpp::convert_integer" : "static_cast"
@@ -3958,7 +3974,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         for (i, output) in enumerate(recipe.outputs)
             id = canon_id(plan.graph, output.id)
             if length(recipe.outputs) == 1
-                values[id] = _CppValue(name, value.T, value.owned)
+                values[id] = _CppValue(name, value.T, value.owned, _cpp_char_literal(value))
             elseif _cpp_is_record(value.T)
                 values[id] = _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i),
                                        _cpp_field_owned(value.owned, i))

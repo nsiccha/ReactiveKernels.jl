@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.120
+## 0.2.123
 
 - `cpp_source` and `cpp_entry` translate a call to an `@traceable` method
   with a trailing Vararg formal (`args...`, `args::T...`,
@@ -44,6 +44,34 @@ are recorded in the git history only.
 - `sizehint!(v, n)` translates: it returns `v`, and a new vector
   (`sizehint!(T[], n)`) stays new, so a `push!` onto the name it is assigned
   to translates.
+
+## 0.2.122
+
+- `cpp_source` translates `Char` literals passed between kernels, comparisons
+  with `==` and `!=`, and membership in a tuple of characters. Error messages
+  can use `repr` of a character or a 32- or 64-bit integer. The exception
+  runtime preserves Julia's quoting and integer formatting; portable entries
+  still report failures by status.
+
+## 0.2.121
+
+`cpp_source` keeps `Float32` arithmetic with irrational constants such as
+`π` and `logtwo` in `Float32`, including inside a conditional. Comparisons
+distinguish the exact constant from its nearest `Float32` or `Float64`.
+
+## 0.2.120
+
+- `cpp_source` and `cpp_entry` gather a vector of numerical vectors at a
+  vector of integer positions or a Boolean mask in the portable runtime
+  (`ys[idx]`, `ys[mask]`, `view(ys, idx)`), as Julia's `getindex` does: a new
+  outer vector whose elements are the same inner vectors, repeats and any
+  order included, and the bounds error (status 3) for a position outside
+  `ys` or a mask of another length. Because the result holds the same inner
+  vectors, a write into one of its elements raises `CppEmissionError`, as
+  does a gather of a vector whose elements the body writes into (0.2.112).
+  ReactiveKernelsPPL's per-cell selection of a ragged response (`y[idx]`)
+  now translates. Before, these raised `a gather of a Vector{Vector{…}} is
+  not translated yet`. The exception runtime still refuses nested arrays.
 
 ## 0.2.119
 

@@ -90,9 +90,17 @@ normal_gradient(a, s, t, y) = (
             kernel = bound ? prepare(spec; bound = data) : prepare(spec)
             args = bound ? (a, s) : (a, s, values(data)...)
             @test kernel(args...) ≈ expected
+            # Measured: registered Enzyme 0.13.223 and 0.13.225 differentiate
+            # the flat plate on Julia 1.10.12, and 0.13.225 on 1.12.7; the
+            # cells stay an Enzyme gap there. Dogfood Enzyme (0.13.224,
+            # `5337400a`) differentiates every case on Julia 1.10.12. An
+            # "Unexpected Pass" is the signal to narrow the mark.
+            dogfood = isdefined(Enzyme, :has_dogfood_repair)
+            passes = name == "flat" ? pkgversion(Enzyme) >= v"0.13.223" :
+                VERSION < v"1.11-" && dogfood
             for (active, derivative) in ((:a, da), (:s, ds))
                 prepared = prepare_ad(kernel, backend, args...; active)
-                @test_broken ad_value_and_gradient(prepared, args...)[2] ≈ derivative
+                @test ad_value_and_gradient(prepared, args...)[2] ≈ derivative broken = !passes
             end
         end
     end

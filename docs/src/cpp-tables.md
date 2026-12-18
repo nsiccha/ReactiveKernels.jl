@@ -38,7 +38,7 @@ a vector, converting each field to the element type.
 A vector of tuples of numbers is ordered by Julia's `isless`: field by
 field, NaN after every number and -0.0 before 0.0. `sort`, `sort!`,
 `sortperm`, `unique`, `searchsortedfirst` and `searchsortedlast` all use this
-order, and so does `issorted` (0.2.120 and later) of a vector of numbers or
+order, and so does `issorted` (0.2.123 and later) of a vector of numbers or
 tuples. The `by` keyword of `sort`, `sort!` and `sortperm` computes each key
 once and sorts stably, as Julia's default algorithm does. `sort!` sorts a
 vector of the body in place; `sort!(unique(v))` sorts the new vector.
@@ -46,7 +46,7 @@ vector of the body in place; `sort!(unique(v))` sorts the new vector.
 ## Vararg arguments
 
 A call of an `@traceable` method whose last formal is a Vararg one
-(`args...`, `args::T...`, `args::Vararg{T,N} where {N}`; 0.2.120 and later)
+(`args...`, `args::T...`, `args::Vararg{T,N} where {N}`; 0.2.123 and later)
 binds the leading formals one to one and the Vararg name to the trailing
 arguments as one tuple, of the length the call gives, as `jax_source` does;
 `N` reads that length. The body reads the tuple with `length(args)`,

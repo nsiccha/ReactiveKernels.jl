@@ -388,7 +388,10 @@ end
 # gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
 # borrowed, so a write through it is refused, as one through `view(v, a:b)` is.
 # An entry may also be a record of numbers (`_cpp_number_record`), copied whole
-# as Julia's `getindex` copies an immutable entry.
+# as Julia's `getindex` copies an immutable entry. A vector of numerical vectors
+# (portable runtime) gathers its elements' views: Julia's result holds the same
+# inner vectors, so each alias is kept, and a write into one of its elements is
+# refused as for any element another name may hold.
 _cpp_number_record(E) = E isa DataType && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
     fieldcount(E) > 0 && all(S -> S in _CPP_SCALAR_TYPES, fieldtypes(E))
 function _cpp_gather(ctx, array, indices; owned = true)
@@ -396,8 +399,15 @@ function _cpp_gather(ctx, array, indices; owned = true)
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a gather of a ", array.T, " is not translated yet; `v[I]` of a numerical vector is")
     E = eltype(array.T)
-    E in _CPP_SCALAR_TYPES || _cpp_number_record(E) || _cpp_error(ctx, "a gather of a ", array.T,
-        " is not translated yet; gathers of vectors of numbers, and of tuples or named tuples of numbers, are")
+    nested = E <: Vector && eltype(E) in _CPP_SCALAR_TYPES
+    E in _CPP_SCALAR_TYPES || nested || _cpp_number_record(E) || _cpp_error(ctx, "a gather of a ",
+        array.T, " is not translated yet; gathers of vectors of numbers, of vectors of them, and of ",
+        "tuples or named tuples of numbers, are")
+    # Julia's gather of a vector of vectors holds the same inner vectors, as
+    # the gathered views do; elements a written local alone holds
+    # (`_cpp_element_target`) would gain a second holder.
+    nested && array.code in ctx.ownership.sole_elements && _cpp_error(ctx, "a gather of a ", array.T,
+        " whose elements the body writes into, which only one name may hold, is not translated yet")
     type = _cpp_array_element(ctx, E)
     parent = _cpp_name!(ctx, :gather_parent)
     _cpp_line!(ctx, "auto&& $parent = $(array.code);")
