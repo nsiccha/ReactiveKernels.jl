@@ -73,6 +73,15 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   short circuit does. `sum(f, x)` and `prod(f, x)` reduce `f.(x)`; over no
   entries they raise the same error unless `f` is `identity`, `abs` or `abs2`. `f` is a
   named function or `!` of one; an anonymous function is not translated yet.
+  From 0.2.117 these four also reduce a vector of text with a function, as in
+  `any(isequal("a"), v)` or `all(!isempty, v)`. `isempty` of text tests for
+  no bytes, as Julia's does; its `length`, `lastindex` and `eachindex` count
+  or step through characters, which is refused (`CppEmissionError`).
+- `x in v` and `x ∉ v` of a vector of numbers or text (0.2.117 and later)
+  compare each entry with `==`, entry first, as Julia's `in` does: a NaN is in
+  no vector, `0.0` is in `[-0.0]`, and `3` is in `[3.0]`. A `Set` keeps its
+  own translation ([tables](cpp-tables.md)); a range or a tuple is not
+  searched this way.
 - `clamp(x, lo, hi)` of numbers, and `clamp.(x, lo, hi)`, have the promoted
   type of the three and keep a NaN `x` (0.2.81 and later). `first(x)` and
   `last(x)` give the end entries of a vector, matrix or unit range; an empty

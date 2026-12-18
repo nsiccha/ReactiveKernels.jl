@@ -2707,6 +2707,12 @@ function _cpp_call(ctx, ::_AliasInputs{Names}, args) where {Names}
     first(values)
 end
 
+# Julia's `length` of a string counts its characters, and its `lastindex` and
+# `eachindex` give where they start, which a string's bytes alone do not:
+# refused rather than read as a vector of bytes.
+_cpp_text_positions(ctx, f, value) = value isa _CppValue && value.T <: AbstractString && _cpp_error(ctx,
+    "`", f, "` of a `", value.T, "` counts or steps through its characters, which C++ emission does ",
+    "not translate yet; `isempty`, `==` and `isequal` of text translate")
 # The call forms of a type test (`isa(x, T)`, `<:(S, T)`, `isnothing(x)`,
 # `ismissing(x)`) and a comparison of two types (`eltype(x) === Float64`): a
 # constant (`_cpp_static_bool`), or `nothing` for a call that is not one.
@@ -2955,13 +2961,19 @@ function _cpp_call(ctx, f, args)
     elseif f === length || f === lastindex
         value = _cpp_value(ctx, only(args))
         value.T <: Union{Tuple,NamedTuple} && return _cpp_literal(ctx, fieldcount(value.T))
+        _cpp_text_positions(ctx, f, value)
         return _CppValue("rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")", Int64)
     elseif f === firstindex
         return _cpp_literal(ctx, Int64(1))
     elseif f === isempty
+        value = only(args)
+        # Text is empty when it holds no bytes, as Julia's `isempty` of a
+        # string tests (`ncodeunits(s) == 0`).
+        value isa _CppValue && value.T <: AbstractString && return _CppValue("(" * value.code * ").empty()", Bool)
         return _CppValue("(rk_cpp::length(" * _cpp_code(ctx, only(args)) * ") == 0)", Bool)
     elseif f === eachindex
         length(args) == 1 || _cpp_error(ctx, "multiple eachindex arguments are not translated yet")
+        _cpp_text_positions(ctx, f, only(args))
         return _CppValue("rk_cpp::range{1, rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")}", UnitRange{Int64})
     elseif f === axes
         return _cpp_axes(ctx, args)

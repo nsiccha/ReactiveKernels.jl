@@ -66,7 +66,24 @@ end
     end
     theta * code
 end
+# `in` and `∉` compare a label with `==`, as Julia's `in` does: a label among
+# given numbers, and a number among the column's labels.
+@kernel label_in(theta::Float64, labels::AbstractVector{NumberLabel}, known::Vector{Int64}) = result = begin
+    s = 0.0
+    for i in eachindex(labels)
+        s += (labels[i] in known) + 2 * (labels[i] ∉ known)
+    end
+    theta * (s + 4 * (known[1] in labels) + 8 * (99 ∉ labels))
+end
 # Columns of text.
+@kernel text_in(theta::Float64, labels::AbstractVector{<:CategoricalValue{String}},
+                known::Vector{String}) = result = begin
+    s = 0.0
+    for i in eachindex(labels)
+        s += (labels[i] in known) + 2 * (labels[i] ∉ known)
+    end
+    theta * (s + 4 * ("b" in labels) + 8 * ("zz" ∉ labels))
+end
 @kernel text_codes(theta::Float64, labels::AbstractVector{<:CategoricalValue{String}},
                    known::Vector{String}) = begin
     codes = plate(labels, Ref(known)) do value, level_values
@@ -109,11 +126,16 @@ const NUMBER_CASES = [
     ("codes among numbers", number_codes, (; labels = NUMBERS, known = [10, 20, 30])),
     ("codes beside an unknown label", number_codes, (; labels = REORDERED, known = [5, 7])),
     ("one label", one_label, (; label = NUMBERS[3], known = [30, 20, 10])),
+    ("in and ∉ among numbers", label_in, (; labels = NUMBERS, known = [10, 30])),
+    ("in and ∉ among reordered levels", label_in, (; labels = REORDERED, known = [5])),
+    ("in and ∉ over no labels", label_in, (; labels = NO_NUMBERS, known = [1])),
 ]
 const TEXT_CASES = [
     ("codes among text", text_codes, (; labels = TEXT, known = ["c", "b", "a"])),
     ("codes over no labels", text_codes, (; labels = NO_TEXT, known = ["a"])),
     ("text compared with literals, String and given text", text_literal, (; labels = TEXT, known = ["a", "b"])),
+    ("in and ∉ among text", text_in, (; labels = TEXT, known = ["a", "zz"])),
+    ("in and ∉ over no text", text_in, (; labels = NO_TEXT, known = ["a"])),
 ]
 types(data) = (; theta = Float64, map(typeof, data)...)
 entry(spec, data, name) = cpp_entry(spec; have = (:theta, keys(data)...), want = :result,

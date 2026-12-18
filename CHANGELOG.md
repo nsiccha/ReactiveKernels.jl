@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.117
+
+- `cpp_source` and `cpp_entry` translate `x in v` and `x ∉ v` of a vector of
+  numbers or text, in both runtimes. Each entry is compared with `==`, entry
+  first, as Julia's `in` compares it: a NaN is in no vector, `0.0` is in
+  `[-0.0]`, and an integer is in a vector of floats that holds it. A label of
+  a categorical column, or the column itself, compares by its labels. A
+  `Set` keeps its own translation.
+- `all(f, v)`, `any(f, v)`, `sum(f, v)` and `prod(f, v)` also reduce a vector
+  of text, as in `any(isequal("a"), v)` or `all(!isempty, v)`. Over no entries
+  `sum` and `prod` raise Julia's empty-reduction error, as they do over
+  numbers.
+- `isempty` of text translates: true when it holds no bytes, as in Julia.
+  `length`, `lastindex` and `eachindex` of text count or step through its
+  characters, so they are refused with a `CppEmissionError`. Before, they
+  emitted C++ that did not compile.
+
 ## 0.2.116
 
 - `cpp_source` (both runtimes) translates `first(v, n)` and `last(v, n)` of a
