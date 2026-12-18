@@ -538,20 +538,26 @@ end
 # (`_cpp_lazy_operand`) into its block, with no array of its own. Its cells
 # run first, so their errors come before any of the other operands'
 # conversions, as in Julia. One whose cells are no vector of the result's
-# element type is computed on its own.
-function _cpp_cat(ctx, op, args)
+# element type is computed on its own. A dotted operand that reads a step
+# vector computes it in its loop where it can (`_cpp_cat_steps`); `fused`
+# then carries that loop's cells, its length's name and its setup lines, and
+# `nothing` is returned where the loop cannot fill the block.
+function _cpp_cat(ctx, op, args; fused = nothing)
     isempty(args) && _cpp_error(ctx, "`", op, "` of no operands has no element type; it is not translated")
     horizontal = op === :hcat
     child = _cpp_subcontext(ctx)
     operands = _CppValue[]
     lazy = findfirst(a -> a isa _CppBroadcast, args)
+    fused === nothing && lazy !== nothing && _cpp_has_step(args[lazy]) &&
+        return _cpp_cat_steps(ctx, op, args, lazy)
     cells = nothing
     if lazy !== nothing
-        cells = _cpp_broadcast_cells(ctx, args[lazy])
+        cells = fused === nothing ? _cpp_broadcast_cells(ctx, args[lazy]) : fused.cells
         others = Any[_cpp_value(ctx, a).T for (i, a) in enumerate(args) if i != lazy]
         T = cells.value.T
         if horizontal || cells.rank != 1 || !(T in _CPP_SCALAR_TYPES) || any(S -> S <: AbstractMatrix, others) ||
            promote_type(T, (S <: AbstractArray ? eltype(S) : S for S in others)...) !== T
+            fused === nothing || return nothing
             args = Any[args...]
             args[lazy] = _cpp_broadcast_array(ctx, cells)
             cells = nothing
@@ -559,7 +565,11 @@ function _cpp_cat(ctx, op, args)
     end
     for (i, a) in enumerate(args)
         if cells !== nothing && i == lazy
-            _cpp_broadcast_axes!(child, cells)
+            if fused === nothing
+                _cpp_broadcast_axes!(child, cells)
+            else
+                _cpp_line!(child, "const int64_t $(only(cells.lengths)) = $(fused.n);")
+            end
             push!(operands, _CppValue("", Vector{cells.value.T}))
             continue
         end
@@ -612,6 +622,7 @@ function _cpp_cat(ctx, op, args)
         before = _cpp_name!(ctx, :vcat_before)
         _cpp_line!(child, "const int64_t $before = $(lazy == 1 ? "0" : sizes(1:lazy-1));")
         _cpp_give_deferred!(child, cells.arrays, only(cells.lengths), out, before, type)
+        fused === nothing || append!(child.lines, fused.setup)
         _cpp_broadcast_fill!(child, cells, out, "$before + $(only(cells.indices))"; in_range)
     end
     _cpp_line!(child, "int64_t $position = 0;")

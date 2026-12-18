@@ -34,7 +34,7 @@ _cpp_is_vector(a) = a isa _CppValue && a.T <: AbstractVector && _stored_array(a.
 _cpp_is_matrix(a) = a isa _CppValue && a.T <: AbstractMatrix && _stored_array(a.T)
 _cpp_is_number(a) = a isa _CppValue && a.T <: Number
 _cpp_operand_type(a) = a isa _CppTransposed ? _cpp_transposed_type(a) :
-    a isa _CppValue ? a.T : Core.Typeof(a)
+    a isa _CppLazyArray ? a.T : a isa _CppValue ? a.T : Core.Typeof(a)
 
 function _cpp_real_array(ctx, name, value)
     eltype(value.T) in _CPP_REAL_ELEMENTS || _cpp_error(ctx, name,

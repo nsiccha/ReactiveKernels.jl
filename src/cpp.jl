@@ -3279,7 +3279,7 @@ function _cpp_call(ctx, f, args)
         # Both read only the operand's static representation; the operand
         # itself was already evaluated in order.
         a = only(args)
-        T = a isa Type ? a : _cpp_julia_type(_cpp_value(ctx, a).T)
+        T = a isa Type ? a : a isa _CppLazyArray ? a.T : _cpp_julia_type(_cpp_value(ctx, a).T)
         f === typeof && a isa Type && _cpp_error(ctx, "typeof of a type is not translated yet")
         return f === eltype ? eltype(T) : T
     elseif f isa _KernelSource
@@ -4048,9 +4048,10 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     end
     check_ready!()
     scope = _CppStableScope(values)
-    for recipe in plan.recipes
+    for (k, recipe) in enumerate(plan.recipes)
         push!(ctx.stack, join(string.(getproperty.(recipe.outputs, :name)), ", "))
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
+        any(a -> a isa _CppLazyArray, args) && _cpp_read_steps!(ctx, scope, plan, recipe, args, values)
         op = recipe.op
         # A call of a function passes its arguments' storage provisionally, as
         # in a source body, held for the function's recorded source alone
@@ -4065,6 +4066,9 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
+            # A step vector that only the next recipe reads, in its loop (`cpp_steps.jl`).
+            step = held ? nothing : _cpp_step_recipe(ctx, scope, plan, k, args, reads, pending, first_cell)
+            step !== nothing ? step :
             op.f isa _KernelBranch ? _cpp_branch_recipe(work, scope, plan, recipe, op, args) :
                 _cpp_source_recipe(work, scope, plan, recipe, op, args)
         elseif op isa _AuthoredScanOp
@@ -4601,6 +4605,7 @@ end
 
 include("cpp_closures.jl")
 include("cpp_loops.jl")
+include("cpp_steps.jl")
 include("cpp_growth.jl")
 include("cpp_collections.jl")
 include("cpp_tables.jl")

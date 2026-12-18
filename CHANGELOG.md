@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.134
+
+- Generated portable C++ computes a dotted vector that only the next recipe
+  reads inside that recipe's `vcat` loop, with no array of its own, and sums a
+  `cumsum` of it there as a running sum (snag `cpp-1d-vector-op-1c364436`).
+  This is the step vector `w` of the simplex transform
+  `w = u ./ sqrt.(j .* (j .+ 1))`, `z = vcat(0, .-(cumsum(w) .+ j .* w))`. The
+  loop runs where every array it reads has the vector's length, of at most 128
+  entries, read without reporting an error (`rk_cpp::quiet_length`); there
+  Julia's `cumsum` adds the entries one after another. Elsewhere the vector is
+  computed first, as before. Values, errors and gradients are unchanged, bit
+  for bit. For the snag's simplex program, the gradient with a workspace takes
+  5 %, 7 % and 8 % less time at K = 5, 20 and 50 (195.7, 538.8 and 1251.2
+  instead of 206.8, 580.8 and 1362.4 ns), and the density 6 %, 9 % and 7 %
+  less. See [C++ vector chains](docs/src/cpp-vector-chains.md).
+
 ## 0.2.133
 
 - `cpp_source` and `cpp_entry` translate a call to an `@traceable` method
