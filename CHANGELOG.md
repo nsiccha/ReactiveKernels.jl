@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.119
+## 0.2.120
 
 - `cpp_source` and `cpp_entry` translate a call to an `@traceable` method
   with a trailing Vararg formal (`args...`, `args::T...`,
@@ -44,6 +44,22 @@ are recorded in the git history only.
 - `sizehint!(v, n)` translates: it returns `v`, and a new vector
   (`sizehint!(T[], n)`) stays new, so a `push!` onto the name it is assigned
   to translates.
+
+## 0.2.119
+
+- `(; a, b) = f(x)` is a `@kernel` statement of its own, in a plate cell or
+  outside one: it defines the ports `a` and `b` as `f(x).a` and `f(x).b`, with
+  `f(x)` evaluated once, as `(a, b) = f(x)` defines them by position. One name,
+  a typed name (`(; hi::Float64, lo) = f(x)`) and `@recipe` metadata work as
+  for `(a, b) = f(x)`. Before, `@kernel` refused it with `kernel ports must be
+  names or typed names such as x::Float64; got :($(Expr(:parameters, …)))`.
+  The statement is the positional `(a, b) = let s = f(x); (s.a, s.b) end` (one
+  name: `a = let s = f(x); s.a end`), so its one recipe computes every name.
+  `cpp_source` and `jax_source` emit it. `js_source` emits it outside a plate
+  cell, and with one name inside one; it refuses two or more names in a plate
+  cell, as it refuses the positional `(a, b) = f(x)` there (todo `1vr8g34`). A
+  name that is no property of the value raises Julia's error natively, and
+  `cpp_source` refuses it by name (todo `15olkdc`).
 
 ## 0.2.118
 

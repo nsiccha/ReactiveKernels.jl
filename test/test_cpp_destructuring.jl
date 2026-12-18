@@ -165,6 +165,38 @@ end
     total::Float64 = unpacked(ts) + unpacked_one(ds)
 end
 
+# `(; a, b) = value` as a statement of its own defines a port per name, read by
+# property, from 0.2.119 (todo 15olkdc); before, `@kernel` refused it with
+# "kernel ports must be names". In a plate cell and outside one, in another
+# order than the fields, one name, a typed name.
+@form BOTH properties_cell begin
+    vals = plate(ts, ds) do t, d
+        (; hi, lo) = bounds(t, d)
+        hi * lo
+    end
+    total::Float64 = sum(vals)
+end
+@form BOTH properties_body begin
+    (; lo, hi) = bounds(sum(ts), sum(ds))
+    total::Float64 = hi - 2lo
+end
+@form BOTH property_one begin
+    vals = plate(ts, ds) do t, d
+        (; hi) = bounds(t, d)
+        3hi
+    end
+    total::Float64 = sum(vals)
+end
+@form BOTH properties_typed begin
+    (; hi::Float64, lo) = bounds(sum(ts), sum(ds))
+    total::Float64 = hi * lo
+end
+# A name that is no property of the value: Julia's `getproperty` raises.
+@kernel property_missing(ts::Vector{Float64}, ds::Vector{Float64}) = begin
+    (; lo, width) = bounds(sum(ts), sum(ds))
+    total::Float64 = width - lo
+end
+
 @form REFUSED iterated_struct begin
     vals = plate(ts, ds) do t, d
         (i, j) = Iterable(t, d)
@@ -195,6 +227,8 @@ extern "C" int try_$name(const double* ts, int64_t nts, const double* ds, int64_
     end
     @test_throws "iterates it, which has no C++ translation" cpp_source(
         iterated_struct; want = :total, name = :iterated_struct)
+    @test_throws "has no field width" prepare(property_missing; want = :total)([1.0], [2.0])
+    @test_throws "no field `width`" cpp_source(property_missing; want = :total, name = :property_missing)
 
     # Every plate cell reads each name as its own element recipe.
     body = ReactiveKernels.plate_body(only(r for r in plan(cell).recipes

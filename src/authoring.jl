@@ -2873,7 +2873,8 @@ function _kernel_enclosing_declarations(statements, signature_inputs)
             raw = last(parts)
         end
         target = raw isa Expr && raw.head === :(=) ? raw.args[1] : raw
-        items = target isa Expr && target.head === :tuple ? target.args : Any[target]
+        items = something(_property_targets(target),
+                          target isa Expr && target.head === :tuple ? target.args : Any[target])
         for item in items
             type_expr = nothing
             item isa Expr && item.head === :(::) && length(item.args) == 2 &&
@@ -2883,6 +2884,33 @@ function _kernel_enclosing_declarations(statements, signature_inputs)
     end
     declarations
 end
+
+# A kernel statement `(; a, b) = rhs` defines the ports `a` and `b` as `rhs.a`
+# and `rhs.b`, with `rhs` evaluated once: the positional statement
+# `(a, b) = let s = rhs; (s.a, s.b) end`, whose one recipe computes both, as
+# that of `(a, b) = f(x)` does, and one target the plain `a = let s = rhs;
+# s.a end`. A typed target keeps its annotation, and `@recipe` metadata stays
+# (todo 15olkdc).
+_kernel_recipe_wrapper(ex) =
+    Meta.isexpr(ex, :macrocall) && length(ex.args) >= 3 && ex.args[1] === Symbol("@recipe")
+function _kernel_property_statement(ex)
+    if _kernel_recipe_wrapper(ex)
+        i = findlast(a -> !_kernel_is_line(a), ex.args)
+        return Expr(:macrocall, ex.args[1:i-1]..., _kernel_property_statement(ex.args[i]))
+    end
+    _property_binding(ex) || return ex
+    slot = _kernel_gensym(:destructured)
+    targets = _property_targets(ex.args[1])
+    reads = Any[Expr(:., slot, QuoteNode(t isa Symbol ? t : t.args[1])) for t in targets]
+    length(targets) == 1 &&
+        return Expr(:(=), only(targets), Expr(:let, Expr(:(=), slot, ex.args[2]), only(reads)))
+    Expr(:(=), Expr(:tuple, targets...),
+         Expr(:let, Expr(:(=), slot, ex.args[2]), Expr(:tuple, reads...)))
+end
+_kernel_property_statement_form(ex) = _property_binding(
+    _kernel_recipe_wrapper(ex) ? ex.args[findlast(a -> !_kernel_is_line(a), ex.args)] : ex)
+_kernel_property_statements(statements) = any(_kernel_property_statement_form, statements) ?
+    Any[_kernel_property_statement(s) for s in statements] : statements
 
 # The enclosing names whose every annotation names a `Number` type. Julia
 # broadcasts a number as one value, so such a name passed to `plate` is the
@@ -5901,7 +5929,7 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
     # for bodies with no `@node` (or only foreign `@node`).
     block = _kernel_normalize_call_kwargs(_kernel_lift_nodes(block, mod))
     raw_statements = block isa Expr && block.head === :block ? block.args : Any[block]
-    raw_statements = _kernel_desugar_loops(raw_statements, mod)
+    raw_statements = _kernel_property_statements(_kernel_desugar_loops(raw_statements, mod))
     normalized = _kernel_normalize_return_expressions(raw_statements)
     lifted = _kernel_lift_plate_expressions(normalized, mod, authored_names)
     statements = _kernel_lift_plate_folds(lifted, mod, authored_names)
