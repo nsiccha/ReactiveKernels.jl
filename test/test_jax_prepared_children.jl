@@ -160,13 +160,14 @@ end
 # Two children read one input: a literal increment `loggamma(x + n) -
 # loggamma(x)`, whose two partials cancel exactly at x = 2^62 (x + n == x),
 # and the stable one, whose partial n/x is below their rounding. Natively the
-# literal child is a call of its own (`_literal_child_call`), so its partials
+# literal child is a call of its own (`_literal_body_call`), so its partials
 # meet before the other child's; the JAX module keeps that order (`jax.jit` of
-# the literal child), in both orders and under both outer settings. Spliced,
-# the caller's term was added between the cancelling two and lost (the
-# derivative was 0). Registered Enzyme's fast-math `reassoc` hid that natively;
-# Enzyme dogfood, which differentiates without it, showed it, so the body is
-# also checked for the call.
+# the literal child), in both orders, under both outer settings, called as a
+# statement or inside an expression, and natively as a plate's cell too.
+# Inlined, the caller's term was added between the cancelling two and lost
+# (the derivative was 0). Registered Enzyme's fast-math `reassoc` hid that
+# natively; Enzyme dogfood, which differentiates without it, showed it, so the
+# literal body is also checked for the mark that keeps it a call.
 @kernel increment(a::Float64, n::Int) = begin
     value = loggamma(a + n) - loggamma(a)
     return value
@@ -185,14 +186,36 @@ end
     total = left + right
     return total
 end
+@kernel stable_expression(x::Float64, n::Int, k::Int) = begin
+    total = STABLE(x, n) + LITERAL(x, k)
+    return total
+end
+@kernel literal_expression(x::Float64, n::Int, k::Int) = begin
+    total = LITERAL(x, n) + STABLE(x, k)
+    return total
+end
+@kernel literal_cells(x::Float64, ns::Vector{Int}, k::Int) = begin
+    cells = plate(ns) do n
+        LITERAL(x, n)
+    end
+    total = sum(cells) + STABLE(x, k)
+    return total
+end
 
 @testset "Shared inputs of a literal and a stable child keep their derivatives" begin
+    @test ReactiveKernels._literal_native_body(typeof(LITERAL.f))
+    @test !ReactiveKernels._literal_native_body(typeof(STABLE.f))
+    for outer in (true, false), (x, ns, k_) in ((2.0^62, [71, 0, 13], 13), (2.0^62, [5], 65),
+                                                 (256.0, [65, 1], 8), (1.0, [3, 2], 2))
+        k = prepare(literal_cells; have = (:x, :ns, :k), want = :total, simplify = outer)
+        separate = sum(n -> native_gradient(LITERAL, x, n), ns) + native_gradient(STABLE, x, k_)
+        @test isapprox(native_gradient(k, x, ns, k_) * x, separate * x; atol = 1e-9, rtol = 1e-12)
+    end
     if rk_jax_available()
         for outer in (true, false), (spec, left, right) in
-                ((stable_first, STABLE, LITERAL), (literal_first, LITERAL, STABLE))
+                ((stable_first, STABLE, LITERAL), (literal_first, LITERAL, STABLE),
+                 (stable_expression, STABLE, LITERAL), (literal_expression, LITERAL, STABLE))
             k = prepare(spec; have = (:x, :n, :k), want = :total, simplify = outer)
-            body = string(ReactiveKernels.code_expr(k))
-            @test count("_literal_child_call", body) == 1
             src = ReactiveKernels._with_simplify(outer) do
                 jax_source(spec; have = (:x, :n, :k), want = :total)
             end

@@ -10878,8 +10878,8 @@ function _jax_named_function_call(ctx, f, names, inputs, source_module, emit, in
 end
 
 # A literal prepared child (`simplify = false`) stays a call of its own in a
-# native caller, and Enzyme accumulates its adjoint before adding it to its
-# caller's. Under JAX's ordinary reverse the child's function is `jax.jit`ed
+# native caller (`_literal_body_call`, codegen.jl), and Enzyme accumulates its
+# adjoint before adding it to its caller's. Under JAX's ordinary reverse the child's function is `jax.jit`ed
 # for the same reason: JAX transposes a jitted call as a unit, so the
 # derivative contributions inside the child are summed before they meet its
 # caller's. Spliced, a caller's later read of a shared input is added between

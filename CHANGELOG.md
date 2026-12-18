@@ -24,22 +24,24 @@ are recorded in the git history only.
 
 ## 0.2.95
 
-- A literal prepared kernel (`prepare(spec; simplify = false)`) that another
-  kernel calls as a statement's whole right-hand side (`a = child(x, n)`)
-  stays a call of its own natively, also inside a literal caller, which used
-  to splice its statements. Enzyme then sums the derivative contributions
-  inside it before its caller's, as the documentation says and as the JAX
-  module's `jax.jit` of the child does. Spliced, a caller's term
-  of a shared scalar input could fall between two of the child's terms that
-  cancel and be lost: at `x = 2^62` the gradient of `left + right`, with
-  `left = LITERAL(x, n)` and `right = STABLE(x, k)`, was 0 where the two
-  children's gradients add up to `k / x`.
-  Registered Enzyme regrouped those additions (fast-math `reassoc`) and
-  happened to keep the term; Enzyme dogfood, which differentiates without
-  `reassoc`, lost it. Array inputs share their shadow with the caller, so
-  their contributions are still added in the order of the reverse sweep. A
-  literal child called inside an expression (`child(x, n) + other(x, k)`) or
-  as a plate's cell is still inlined into its caller.
+- A literal prepared kernel (`prepare(spec; simplify = false)`) is entered
+  natively through a call Julia never inlines, wherever it is called: by a
+  kernel as a statement (`a = child(x, n)`), inside an expression
+  (`child(x, n) + other(x, k)`) or as a plate's cell, and by any other code.
+  A literal caller no longer splices its statements either. Enzyme then sums
+  the derivative contributions inside it before its caller's, as the
+  documentation says and as the JAX module's `jax.jit` of the child does.
+  Inlined, a caller's term of a shared scalar input could fall between two of
+  the child's terms that cancel and be lost: at `x = 2^62` the gradient of
+  `left + right`, with `left = LITERAL(x, n)` and `right = STABLE(x, k)`, was
+  0 where the two children's gradients add up to `k / x`. Registered Enzyme
+  regrouped those additions (fast-math `reassoc`) and happened to keep the
+  term; Enzyme dogfood, which differentiates without `reassoc`, lost it.
+  Array inputs share their shadow with the caller, so their contributions are
+  still added in the order of the reverse sweep. The call is slower where a
+  loop calls a literal kernel per element: the gradient of a plate of 1000
+  cells that each call a literal kernel `a * b + log(a)` took 4.2 µs instead
+  of 1.2 µs, its value 2.8 µs instead of 2.3 µs.
 
 ## 0.2.94
 
