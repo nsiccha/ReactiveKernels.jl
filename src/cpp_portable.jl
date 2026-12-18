@@ -559,7 +559,8 @@ end
 # adapters own their context. A name missing from this list would only keep
 # that loop's storage until the call returns.
 const _CPP_ALLOCATING_CALLS = ("rk_cpp::filled", "rk_cpp::copy", "rk_cpp::array_values", "rk_cpp::ode_rk45",
-                                "rk_cpp::matrix_vector", "rk_cpp::linalg_", "rk_cpp::push(")
+                                "rk_cpp::matrix_vector", "rk_cpp::linalg_", "rk_cpp::push(", "rk_cpp::dict_insert(",
+                                "rk_cpp::dict_set(", "rk_cpp::dict_get_set(", "rk_cpp::dict_sorted_")
 # A call of a source body's function (`_cpp_function_call`) allocates where
 # that function's body may.
 _cpp_may_allocate(ctx, code::AbstractString) = any(f -> occursin(f, code), _CPP_ALLOCATING_CALLS) ||
@@ -581,8 +582,9 @@ _cpp_loop_release(mark, roots = String[]) =
 function _cpp_loop_roots(ctx, ex)
     roots = String[]
     for (name, v) in ctx.locals
-        name isa Symbol && v isa _CppValue && _cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
-            _cpp_assigns(ex, name) && !(v.code in roots) && push!(roots, v.code)
+        name isa Symbol && v isa _CppValue && (_cpp_has_array(v.T) && !(v.T <: AbstractUnitRange) &&
+            _cpp_assigns(ex, name) || _cpp_is_table(v.T) && _cpp_changes_table(ex, name)) &&
+            !(v.code in roots) && push!(roots, v.code)
     end
     sort!(roots)
 end
@@ -602,7 +604,8 @@ end
 # lowering pass over emitter-owned names, before the source leaves RK.
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
     "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
-    "size", "filled_matrix", "ode_rk45")
+    "size", "filled_matrix", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
+    "dict_sorted_keys", "dict_sorted_values")
 function _cpp_portable_body(body)
     for name in _CPP_CONTEXT_HELPERS
         replacement = name == "at" ? "get" : name

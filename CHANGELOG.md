@@ -22,6 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.96
+
+- `cpp_source` and `cpp_entry` translate data preparation that builds lookup
+  tables and orders records, in both runtimes:
+  - `zip`, and loops and comprehensions that destructure tuples;
+  - vectors of tuples of numbers, including `push!` onto them and their order
+    (`sort`, `sort!`, `sortperm`, the `by` keyword, `unique`,
+    `searchsortedfirst`, `searchsortedlast`);
+  - `Dict` and `Set` of numbers and tuples of numbers.
+
+  Keys compare as Julia's `isequal` does. A table's keys or values are read
+  only sorted, as `sort!(collect(keys(d)))`: any other iteration raises
+  `CppEmissionError`, because Julia's order follows its own hash function.
+  The first-position lookup of 0.2.27 keeps its sorted lowering; a `Dict` it
+  refused, such as one `get!` fills with other values than positions, is now
+  a hash table.
+- A local function that appends to the caller's vectors or fills its tables
+  runs at each call, as Julia's shared variables require. Another local named
+  function is translated as a closure.
+- `(; a, b) = x`, `iszero`, `isone`, the one-operand comparisons `>(c)` and
+  their kin, and `AbstractVector{<:Integer}` in a helper's argument type are
+  translated.
+- A module's `const` integer or Boolean, such as an enumeration's code, is
+  written as its value. A floating-point `const` and a global that is not
+  `const` stay refused: they remain runtime HAVE inputs.
+
+See [C++ tables, tuples and local helpers](docs/src/cpp-tables.md).
+
 ## 0.2.95
 
 - `jax_source` translates Base's `get(A, i, default)` of an array: the entry

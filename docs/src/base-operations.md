@@ -113,8 +113,11 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   `nothing` after its checks is called as a statement, also where its result
   is bound or in a conditional's arm, and its result is that `nothing`.
 
-A global numerical constant a helper reads stays a refusal: numerical values
-remain runtime HAVE inputs.
+A global numerical value a helper reads stays a refusal: numerical values
+remain runtime HAVE inputs. The exception, from 0.2.96, is a module's `const`
+integer or Boolean, such as an enumeration's code (`const NORTH = 1`), which
+Julia does not let change and which is written as its value. A floating-point
+`const` stays an input.
 
 ## JAX
 

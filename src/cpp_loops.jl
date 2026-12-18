@@ -360,6 +360,7 @@ end
 function _cpp_comprehension(ctx, generator, T)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx,
         "a comprehension with nested `for` clauses is not translated yet")
+    generator = _cpp_destructured_generator(generator)
     iterators = generator.args[2:end]
     any(x -> x isa Expr && x.head === :filter, iterators) && _cpp_error(ctx,
         "a filtered comprehension has a data-dependent length; it is not translated yet")
