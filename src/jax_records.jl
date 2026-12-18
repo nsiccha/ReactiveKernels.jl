@@ -15,12 +15,9 @@ _jax_record_array(a::_PyVal) = _record_array(_jax_argument_type(a))
 _jax_dispatch_types(args) =
     Any[(T = _jax_argument_type(a); T === _JaxLambda ? Function : T) for a in args]
 
-# A categorical label (`_label_struct`) equals another as its text or number
-# does, but it orders by its array's levels, which the module does not hold:
-# Python would compare the text. So a call that orders labels, or that takes
-# an ordering to apply to them, is refused.
-const _LABEL_ORDERINGS = Base.IdSet{Any}(map(typeof, Any[<, <=, >, >=, isless, Base.isgreater, cmp,
-    min, max, minmax, clamp, minimum, maximum, extrema, argmin, argmax, findmin, findmax]))
+# A categorical label (`_label_struct`) orders by its array's levels, which
+# the module does not hold, so a call that orders labels (`_LABEL_ORDERINGS`,
+# records.jl) is refused.
 function _jax_check_label_order(ctx::_JaxContext, f, args::Vector{_PyVal})
     typeof(f) in _LABEL_ORDERINGS || any(a -> _jax_argument_type(a) in _LABEL_ORDERINGS, args) ||
         return nothing

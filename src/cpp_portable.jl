@@ -11,6 +11,7 @@ end
 # ownership, owned arrays are call storage and borrowed arrays are views.
 function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
+    _cpp_label(T) && return _cpp_portable_type(_cpp_label_level(T), owned)
     _cpp_textual(T) && return "std::string_view"
     _cpp_is_table(T) && return "rk_cpp::dict<" * _cpp_portable_type(_cpp_table_key(T), false) * ", " *
         _cpp_portable_type(_cpp_table_value(T), false) * ">"
@@ -42,7 +43,9 @@ function _cpp_array_element(ctx, T)
         _cpp_element_needs_alias(T) && _cpp_error(ctx, "nested arrays require reference-preserving portable storage")
         return _cpp_type(T)
     end
-    if _cpp_is_record(T)
+    if _cpp_label(T)
+        _cpp_array_element(ctx, _cpp_label_level(T))
+    elseif _cpp_is_record(T)
         foreach(S -> _cpp_array_element(ctx, S), _cpp_record_types(T))
     elseif T <: Union{AbstractVector,AbstractMatrix}
         T <: AbstractMatrix && push!(ctx.features, :matrix)
@@ -652,7 +655,7 @@ const _CPP_CONTEXT_HELPER_CALL = Regex("rk_cpp::(?:" * join(_CPP_CONTEXT_HELPERS
 _cpp_may_set_error(code) = occursin("rk_context", code) || occursin("[&]", code) ||
     occursin(_CPP_CONTEXT_HELPER_CALL, code)
 
-function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
+function _cpp_portable_export(ctx, inputs, result, name, want, ports = (); labels = Symbol[])
     _cpp_line!(ctx, "return $(result.code);")
     value = _cpp_portable_body(_cpp_finished(ctx, _cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned)))
     scalar = result.T <: Union{AbstractFloat,Integer,Bool}
@@ -698,5 +701,5 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = ())
         _cpp_feature_runtime(ctx) * _cpp_portable_body(_cpp_helper_text(ctx, lines..., entry)) *
         "\nextern \"C\" " * prototype * " {\n" * join("  " .* _cpp_with_rule_slots(lines), "\n") * "\n}\n" *
         _cpp_forward_definition(name, params) * _cpp_workspace_definitions(name) * entry
-    CppEntry(Symbol(name), source, inputs, want, result.T, result_names, derivatives, nothing)
+    CppEntry(Symbol(name), source, inputs, want, result.T, result_names, derivatives, nothing, labels)
 end

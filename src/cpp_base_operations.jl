@@ -610,11 +610,13 @@ void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {
 """
 
 # Whether `x` is a collection these reductions translate: a numerical vector,
-# matrix or unit range. A tuple keeps its own translations.
+# matrix or unit range, or a categorical column, whose labels each call reads
+# as labels (`cpp_labels.jl`). A tuple keeps its own translations.
 function _cpp_reduced_collection(ctx, f, x)
     x isa _CppValue || return false
     x.T <: Union{Tuple,NamedTuple} && return false
     x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES && return true
+    _cpp_label_column(x.T) && return true
     _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
                "matrix or unit range it is")
 end

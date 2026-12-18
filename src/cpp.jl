@@ -233,6 +233,8 @@ function _cpp_type(T)
     T === ComplexF64 && return "std::complex<double>"
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
+    # A categorical label is its number or text (`cpp_labels.jl`).
+    _cpp_label(T) && return _cpp_type(_cpp_label_level(T))
     # The portable runtime borrows strings (labels and literals) as views.
     _cpp_textual(T) && return "std::string"
     (_cpp_is_table(T) ? any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) :
@@ -698,6 +700,7 @@ function _cpp_parameter_type(ctx, v::_CppValue)
     _cpp_result_type(ctx, v.T, v.owned)
 end
 _cpp_parameter_representable(T) =
+    (_cpp_label(T) || _cpp_label_column(T)) && _cpp_parameter_representable(_cpp_label_storage(T)) ||
     T in _CPP_SCALAR_TYPES || T === Vector{String} || T === Vector{Symbol} || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T))) ||
@@ -2760,6 +2763,10 @@ function _cpp_call(ctx, f, args)
     # Only a package's function takes trailing arguments it may not read.
     any(a -> a isa _CppTrailing, args) && !_cpp_package_function(f) &&
         foreach(a -> a isa _CppTrailing && _cpp_value(ctx, a), args)
+    if any(_cpp_labelled, args)
+        labelled = _cpp_label_call(ctx, f, args)
+        labelled === nothing || return labelled
+    end
     table = _cpp_table_call(ctx, f, args)
     table === nothing || return table
     f === zip && return _cpp_zip(ctx, args)
@@ -2830,6 +2837,8 @@ function _cpp_call(ctx, f, args)
     end
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
+    # `isequal(x)` is `Base.Fix2(isequal, x)`, as `==(x)` is (`_cpp_one_operand`).
+    f === isequal && length(args) == 1 && return _cpp_fixed_second(ctx, isequal, _cpp_value(ctx, only(args)))
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
         length(values) == 1 && f !== (-) && return _cpp_one_operand(ctx, f, only(values))
@@ -3031,7 +3040,7 @@ function _cpp_call(ctx, f, args)
         length(args) == 2 && _cpp_is_slice_index(index) && return _cpp_slice(ctx, a, Any[index])
         length(args) == 2 && _cpp_is_array_index(index) && return _cpp_gather(ctx, a, index)
         code = "rk_cpp::at(" * a.code * ", " * _cpp_index(ctx, index) * ")"
-        eltype(a.T) === Bool && (code = "static_cast<bool>($code)")
+        _cpp_label_storage(eltype(a.T)) === Bool && (code = "static_cast<bool>($code)")
         return _CppValue(code, eltype(a.T))
     elseif f === view
         return _cpp_view(ctx, args)
@@ -4393,6 +4402,7 @@ include("cpp_bindings.jl")
 include("cpp_value_and_gradient.jl")
 include("cpp_records.jl")
 include("cpp_int128.jl")
+include("cpp_labels.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
 # A portable translation records its entry (`CppEntry`); `entry = true` returns
@@ -4422,13 +4432,17 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
         _cpp_int128_port(ctx, T, v.name)
         n = _cpp_name!(ctx, v.name)
-        if T <: Vector && eltype(T) <: Union{AbstractFloat,Integer,Bool}
-            push!(args, "const " * _cpp_type(eltype(T)) * "* " * n * "_data", "int64_t " * n * "_size")
+        refusal = _cpp_label_refusal(T)
+        refusal === nothing || _cpp_error(ctx, "HAVE `", v.name, "`: ", refusal)
+        # A categorical column crosses as its labels, a label as itself.
+        W = _cpp_label_storage(T)
+        if W <: Vector && eltype(W) <: Union{AbstractFloat,Integer,Bool}
+            push!(args, "const " * _cpp_type(eltype(W)) * "* " * n * "_data", "int64_t " * n * "_size")
             _cpp_guard!(ctx, n * "_size < 0 || (" * n * "_size != 0 && " * n * "_data == nullptr)", 1,
                         "std::invalid_argument(\"RK input vector\")")
-            _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(T)) * "> " * n * "{" * n * "_data, " * n * "_size};")
-        elseif T <: Union{AbstractFloat,Integer,Bool}
-            push!(args, _cpp_type(T) * " " * n)
+            _cpp_line!(ctx, "rk_cpp::view<" * _cpp_type(eltype(W)) * "> " * n * "{" * n * "_data, " * n * "_size};")
+        elseif W <: Union{AbstractFloat,Integer,Bool}
+            push!(args, _cpp_type(W) * " " * n)
         else
             _cpp_error(ctx, "HAVE `", v.name, "` has unsupported ABI type ", T,
                 "; this pointer/length ABI requires ordinary vectors with one-based contiguous storage")
@@ -4437,7 +4451,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     end
     outs = _cpp_plan_body!(ctx, p, values)
     length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
-    result = only(outs)
+    result = _cpp_unlabelled(only(outs))
     _cpp_is_bottom(result) && _cpp_error(ctx, "the C ABI output has no returning numerical type")
     _cpp_int128_port(ctx, result.T, only(p.want).name)
     if result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}

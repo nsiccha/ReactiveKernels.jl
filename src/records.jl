@@ -36,6 +36,18 @@ _label_struct(T::DataType) = nameof(T) === :CategoricalValue &&
 _holds_label(@nospecialize(T)) = T isa Union ? any(_holds_label, Base.uniontypes(T)) :
     T isa DataType && (_label_struct(T) || T <: AbstractArray && _holds_label(eltype(T)) ||
                        T <: Union{Tuple,NamedTuple} && isconcretetype(T) && any(_holds_label, fieldtypes(T)))
+# The text or number type of a label's type `CategoricalValue{T,R}`.
+_label_level(T::DataType) = T.parameters[1]
+
+# A label equals another as its text or number does, but it orders by its
+# array's levels, which neither an exported module nor a C++ entry holds:
+# Python and C++ would order the text or the number. So a call that orders
+# labels, or that takes an ordering to apply to them, is refused
+# (`jax_records.jl`, `cpp_labels.jl`).
+const _LABEL_ORDERINGS = Base.IdSet{Any}(map(typeof, Any[<, <=, >, >=, isless, Base.isgreater, cmp,
+    min, max, minmax, clamp, minimum, maximum, extrema, argmin, argmax, findmin, findmax,
+    sort, sort!, sortperm, sortperm!, issorted, searchsorted, searchsortedfirst, searchsortedlast,
+    partialsort, partialsort!, partialsortperm]))
 
 function _record_struct(@nospecialize(T))
     T isa DataType && isconcretetype(T) && isstructtype(T) && !ismutabletype(T) || return false

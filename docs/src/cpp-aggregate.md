@@ -92,6 +92,9 @@ int status = gc_labels(&inputs, &outputs);
 /* On success, outputs.rk_n == 2. */
 ```
 
+A categorical column of text crosses as this record too
+([C++ categorical columns](cpp-categorical.md), 0.2.114).
+
 Numerical `StepRange`, `StepRangeLen` and `LinRange` inputs use the input-vector
 record too: pass their element values in a contiguous buffer. This is entry
 serialization; the Julia model and its bound range remain unchanged. The R and

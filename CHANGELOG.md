@@ -22,6 +22,41 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.114
+
+- `cpp_entry` and `cpp_source` take a categorical column, a CategoricalArrays
+  vector without missing labels, and its labels, as their labels: never the
+  pool and codes CategoricalArrays stores, as an exported JAX module takes
+  them (0.2.72). A column of numbers crosses the C ABI as a vector of those
+  numbers, in both runtimes; a column of text crosses as a `Vector{String}`
+  input record does; a label as its number. Pass the column's type in
+  `types`. The value keeps it in the translation, so an authored argument
+  such as `group::AbstractVector{CategoricalValue{Int64,UInt32}}` is checked
+  as natively, where it was refused with `authored argument group requires
+  ... but its C++ operand represents Vector{Int64}`. Guide:
+  `docs/src/cpp-categorical.md`.
+- In the entry, `==`, `!=`, `isequal`, `unwrap` and `String` of labels
+  compare or give their text or number, as Julia does whichever pools they
+  come from, and the column is measured, indexed, iterated, passed to a
+  `@traceable` function and reduced with a function of each label, as in
+  `sum(isequal(x), v)`. An order of labels (`<`, `isless`, `maximum`, `sort`
+  and the like, also passed on as in `findfirst(<(x), v)`) is refused with a
+  `CppEmissionError`, because Julia orders labels by the column's levels,
+  which the entry does not hold. A call reading the pool (`levels`,
+  `levelcode`), `===`, and other Base functions of a label, such as
+  arithmetic, are refused too. Columns with missing labels, categorical
+  matrices and labels other than numbers and text are refused.
+- `CppEntry` records the categorical HAVE ports (`entry.labels`).
+  `cpp_r_bindings` takes an R factor for such a port, its levels read as the
+  labels (as numbers for a column of numbers), beside a vector of the
+  labels. An R factor is its codes, so before, passing one gave the entry the
+  codes.
+- `cpp_source` and `cpp_entry` translate the one-argument `isequal(x)`, Julia's
+  `Base.Fix2(isequal, x)`, as `==(x)` is translated: `sum(isequal(x), v)`
+  counts `x`. It raised `call to isequal ... has no C++ translation`.
+- `jax_source` also refuses sorting categorical labels (`sort`, `sortperm`,
+  `issorted`, `searchsortedfirst` and the like), which follows the levels too.
+
 ## 0.2.113
 
 - `cpp_source` translates `Int128` as an internal scalar of both runtimes, so

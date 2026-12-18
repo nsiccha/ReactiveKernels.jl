@@ -62,6 +62,7 @@ about as much as an unnamed one, also with hundreds of inputs.
 | `Int32` | integer, or double holding integers representable as `Int32` |
 | `UInt64`, `UInt32` | integer or double holding nonnegative integers within the type’s range |
 | `Bool` | logical, or integer or double holding zero or one |
+| [Categorical](cpp-categorical.md) (0.2.114) | factor, or vector of its labels |
 
 A scalar port takes a length-one vector. `NA` is refused for integer and
 `Bool` ports, and an inexact or out-of-range value is an R error naming the
