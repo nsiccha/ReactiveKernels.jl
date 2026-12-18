@@ -1,0 +1,1 @@
+import{at as e,it as t,n,yt as r}from"./chunks/framework.CCGr_Jlt.js";var i=JSON.parse(`{"title":"C++ source","description":"","frontmatter":{},"headers":[],"relativePath":"cpp.md","filePath":"cpp.md","lastUpdated":0}`),a=n({name:`cpp.md`},[[`render`,function(n,i,a,o,s,c){return r(),t(`div`,null,[...i[0]||=[e("",45)]])}]]);export{i as __pageData,a as default};
