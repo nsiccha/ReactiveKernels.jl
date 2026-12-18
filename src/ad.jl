@@ -748,11 +748,53 @@ _ad_na_empty_array(::Type{A}) where {A<:Array} = A(undef, ntuple(_ -> 0, ndims(A
 # Cache decisions shared by bindings of the same differentiated program.
 # Cell ports are positional, including captured operands. Record which
 # cannot depend on the active inputs at the plate call, before rebinding.
+#
+# A step's arguments do not show what is later written into its buffer: an
+# opaque call `fill_blocks!(L, R, s)` or a store `L[i] = x[i]` writes active
+# values into a `zeros(n)` whose only argument is a size. Such a step is
+# active (`written`, `_ad_na_writes!`); `defined` names the step each local's
+# buffer is, and `writes` collects the steps a walk finds written, from which
+# `_ad_na_program` walks the program again until no new one is found.
 struct _ADNASlots
     elided::Set{Int}
     inactive::Dict{Int,BitSet}
+    written::Set{Int}
+    writes::Set{Int}
+    defined::Dict{Symbol,Int}
 end
-_ADNASlots() = _ADNASlots(Set{Int}(), Dict{Int,BitSet}())
+_ADNASlots(written::Set{Int} = Set{Int}()) =
+    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), Dict{Symbol,Int}())
+# A trial walk's own cache decisions, recording the same writes.
+_ad_na_trial_slots(slots::_ADNASlots) =
+    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), slots.written, slots.writes, slots.defined)
+
+# The steps whose buffers `node` may write, when the active input reaches it:
+# the arrays passed to a call named with `!`, as `_nonalloc_has_store` and
+# `_sweep_effects` read such a call, and the array an indexed or broadcast
+# assignment writes. An argument names a buffer when it is a step's result,
+# directly or through a local bound to it.
+function _ad_na_writes!(slots::_ADNASlots, node::Expr, ops::Tuple)
+    targets = if node.head === :call
+        f = first(node.args)
+        name = f isa Symbol ? f : f isa GlobalRef ? f.name :
+            (slot = _callable_slot(f); slot !== nothing && 1 <= slot <= length(ops) &&
+             ops[slot] isa Function ? nameof(ops[slot]) : nothing)
+        name isa Symbol && endswith(String(name), "!") ? node.args[2:end] : Any[]
+    elseif node.head === :(=) && length(node.args) == 2 && Meta.isexpr(node.args[1], :ref)
+        Any[node.args[1].args[1]]
+    elseif node.head in (:.=, :+=, :-=, :*=, :/=) && length(node.args) == 2
+        lhs = node.args[1]
+        Any[Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs]
+    else
+        Any[]
+    end
+    for target in targets
+        step = target isa Symbol ? get(slots.defined, target, nothing) :
+            _nonalloc_step_index(target, length(ops))
+        step === nothing || push!(slots.writes, step)
+    end
+    slots
+end
 _ad_na_swept_cell(slot) = false
 
 # Taint-walk one program node, rewriting cache steps whose arguments are all
@@ -782,7 +824,7 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
     if step !== nothing
         callargs = node.args[4:end]
         rewritten = Any[]
-        step_tainted = false
+        step_tainted = step in slots.written
         step_free = true
         inactive = ops[step] isa _AuthoredPlateOp && _ad_na_swept_cell(caches[step]) ?
             BitSet() : nothing
@@ -882,8 +924,13 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
     node isa Expr || return node, false, true
     if node.head === :(=) && length(node.args) == 2 &&
             node.args[1] isa Symbol
+        rhs = node.args[2]
+        defining = rhs isa Symbol ? get(slots.defined, rhs, nothing) :
+            _nonalloc_step_index(rhs, length(ops))
+        defining === nothing ? delete!(slots.defined, node.args[1]) :
+            (slots.defined[node.args[1]] = defining)
         new_rhs, rhs_tainted, rhs_free =
-            _ad_na_walk(node.args[2], tainted, have_free, constants, ops, caches,
+            _ad_na_walk(rhs, tainted, have_free, constants, ops, caches,
                         slots, fold_values)
         if rhs_tainted
             push!(tainted, node.args[1])
@@ -914,6 +961,7 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
         node_tainted = node_tainted || arg_tainted
         node_free = node_free && arg_free
     end
+    node_tainted && _ad_na_writes!(slots, node, ops)
     Expr(node.head, new_args...), node_tainted, node_free
 end
 
@@ -1013,7 +1061,8 @@ function _ad_na_walk_loop(node::Expr, tainted::Set{Symbol}, have_free::Set{Symbo
     new_spec = walk_iteration(spec)
     while true
         t, f = copy(t_in), copy(f_in)
-        _ad_na_walk(body, t, f, constants, ops, caches, _ADNASlots(), copy(fold_values))
+        _ad_na_walk(body, t, f, constants, ops, caches, _ad_na_trial_slots(slots),
+                    copy(fold_values))
         t_next = union(t_in, intersect(t, assigned))
         f_next = setdiff(f_in, _runtime_call(setdiff, assigned, f)::AbstractSet)
         t_next == t_in && f_next == f_in && break
@@ -1294,21 +1343,29 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
             "active selector to name ports among the " *
             "$(length(inputs(kernel))) positional HAVE arguments"))
     seeded || _ad_na_seed!(kernel, exemplars)
-    tainted = Set{Symbol}(
-        have_syms[index] for index in _ad_selector_indices(active_selector))
-    have_free = Set{Symbol}()
-    cache_plan = _ADNASlots()
-    fold_values = Any[]
     constants, ops, caches = kernel.constants, kernel.callables, kernel.caches
     length(ops) == length(caches) || throw(ArgumentError(
         "AD preparation over a non-allocating kernel requires aligned " *
         "callables and cache tables; got $(length(ops)) callables and " *
         "$(length(caches)) caches"))
-    new_stmts = Any[]
-    for stmt in ast.args[2].args
-        new_stmt, _, _ = _ad_na_walk(stmt, tainted, have_free, constants, ops, caches,
-                                     cache_plan, fold_values)
-        push!(new_stmts, new_stmt)
+    # Walked again while it finds a step written with active values that it
+    # took as inactive; each walk marks more steps, of finitely many.
+    written = Set{Int}()
+    local cache_plan, fold_values, new_stmts
+    while true
+        tainted = Set{Symbol}(
+            have_syms[index] for index in _ad_selector_indices(active_selector))
+        have_free = Set{Symbol}()
+        cache_plan = _ADNASlots(written)
+        fold_values = Any[]
+        new_stmts = Any[]
+        for stmt in ast.args[2].args
+            new_stmt, _, _ = _ad_na_walk(stmt, tainted, have_free, constants, ops, caches,
+                                         cache_plan, fold_values)
+            push!(new_stmts, new_stmt)
+        end
+        issubset(cache_plan.writes, written) && break
+        union!(written, cache_plan.writes)
     end
     ad_caches = _ad_na_caches(kernel, cache_plan, expanded)
     if swept !== nothing && !plate_reverse
