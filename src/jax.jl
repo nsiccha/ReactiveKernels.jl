@@ -6997,6 +6997,14 @@ function _jax_integer_divisor!(ctx, f, x, y; broadcast = nothing)
     end
     _jax_binary_domain!(ctx, api, valid, "DivideError: integer division error", DivideError, broadcast)
 end
+# An operand `*` multiplies as a number (`2x`, `c * A`). Any other operand (an
+# object a package's `*` method gives a meaning) takes that method's
+# translation. On the host an optional number (`findfirst`'s result) is a
+# Python `None` or number, and `None * 2` raises where Julia's `nothing * 2`
+# does; a function keeps it as its (present, value) pair instead.
+_jax_multiplied_as_number(ctx::_JaxContext, a::_PyVal) = a.T isa Type &&
+    (a.T <: Number || a.T <: AbstractArray{<:Number} ||
+     ctx.host !== nothing && _jax_optional_payload(a.T) !== nothing)
 function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
     if any(a -> _jax_eltype(a.T) === Char, args)
         # A character's storage is not its numeric value. Mixed comparison
@@ -7030,7 +7038,7 @@ function _jax_scalar_or_elementwise(ctx::_JaxContext, f, args::Vector{_PyVal})
                       all(a -> a.static, args))
     end
     if f === (*) && count(a -> _jax_is_array(a.T), args) <= 1 &&
-       all(a -> a.T isa Type && (a.T <: Number || a.T <: AbstractArray{<:Number}), args)
+       all(a -> _jax_multiplied_as_number(ctx, a), args)
         return _jax_elementwise_result(f, args, _py_infix("*", [a.code for a in args]))
     end
     if f === (^) && length(args) == 2 && !_jax_is_array(args[1].T)
@@ -7387,7 +7395,7 @@ function _jax_function_call(ctx::_JaxContext, ::typeof(*), args::Vector{_PyVal})
             return _jax_result(*, args, _py_infix("@", [_py_atom(a.code) * "[:, None]", b.code]))
         return _jax_result(*, args, _py_infix("@", [a.code, b.code]))
     end
-    all(a -> a.T isa Type && (a.T <: Number || a.T <: AbstractArray{<:Number}), args) ||
+    all(a -> _jax_multiplied_as_number(ctx, a), args) ||
         return _jax_traceable_or_lowered(ctx, *, args)
     _jax_elementwise_result(*, args, _py_infix("*", [a.code, b.code]))
 end
@@ -12105,6 +12113,13 @@ function _jax_destructure_elements(ctx::_JaxContext, bound::_PyVal, indices)
         return [_jax_qr_component(ctx, bound, i) for i in indices]
     if _jax_is_tuple(T) || T isa _JaxAggregate && T.T <: Union{Tuple,NamedTuple}
         return [_jax_tuple_element(ctx, bound, _jax_literal(i)) for i in indices]
+    end
+    # On the host an optional tuple (both arms of `if m === nothing ... else m
+    # end`) is a Python `None` or tuple. Its elements are the tuple's, and
+    # `None` raises where Julia's destructuring of `nothing` does.
+    if ctx.host !== nothing && T isa Union && Nothing <: T && _jax_is_tuple(Base.nonnothingtype(T))
+        tuple = _PyVal(bound.code, Base.nonnothingtype(T), bound.static)
+        return [_jax_tuple_element(ctx, tuple, _jax_literal(i)) for i in indices]
     end
     if _jax_is_array(T) && !isempty(indices)
         n = _jax_call(ctx, length, [bound])
