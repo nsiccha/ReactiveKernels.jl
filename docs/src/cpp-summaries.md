@@ -26,7 +26,9 @@ continues [Base operations in helpers](base-operations.md).
   numbers or records of numbers. `sum(t)` and `prod(t)` of a tuple of numbers
   of one type add or multiply its fields left to right, small integers as
   `Int`; of a tuple of mixed types they raise `CppEmissionError`.
+- `rows[idx]` at a vector of integer positions and `rows[mask]` at a Boolean
+  vector, where `rows` is a vector of tuples or named tuples of numbers, copy
+  each entry whole, also in a plate cell (`rows[groups[o]]`).
 
 Filtered and nested comprehensions are in
-[C++ vectors that grow](cpp-growth.md), and gathers of vectors of tuples in
-[C++ arrays](cpp-arrays.md).
+[C++ vectors that grow](cpp-growth.md).

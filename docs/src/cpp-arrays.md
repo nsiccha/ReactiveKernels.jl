@@ -96,8 +96,6 @@ on `nothing` or any other read of its value raises `CppEmissionError`.
 
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
 `all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
-From 0.2.108 its entries may also be tuples or named tuples of numbers, each
-copied whole, also in a plate cell (`rows[groups[o]]`).
 A matrix takes such a vector on either axis or both, beside integers, ranges
 and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.81 and later). So
 does a Boolean vector, which selects the entries where it is `true`:
