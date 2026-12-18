@@ -236,7 +236,7 @@ struct _CppInlined
     # The binders around the definition, which a call keeps.
     depth::Int
 end
-_cpp_source_body(body) = _cpp_inline_local_functions(_cpp_split_properties(_kernel_native_broadcasts(body)))
+_cpp_source_body(body) = _cpp_inline_local_functions(_split_property_destructuring(_kernel_native_broadcasts(body)))
 function _cpp_inline_local_functions(body)
     _cpp_defines_function(body) || return body
     outer = union!(Set{Symbol}(_cpp_assigned_names!(Symbol[], body)), _cpp_declared_locals!(Symbol[], body))
@@ -394,36 +394,3 @@ end
 # A module's `const` integer or Boolean, as an enumeration's code
 # (`const NORTH = 1`). Julia does not let it change, and it reads no data.
 _cpp_constant_code(mod, name, v) = (v isa Integer && typeof(v) in _CPP_SCALAR_TYPES) && isconst(mod, name)
-
-# `(; a, b) = x` is Julia's `a = x.a; b = x.b`, with `x` evaluated once and
-# the assignment's value `x`.
-_cpp_property_targets(lhs) = Meta.isexpr(lhs, :tuple, 1) && Meta.isexpr(lhs.args[1], :parameters) &&
-    all(x -> x isa Symbol, lhs.args[1].args) ? Symbol[lhs.args[1].args...] : nothing
-_cpp_destructures_properties(ex) = ex isa Expr && !(ex.head in (:quote, :inert)) &&
-    (ex.head === :(=) && length(ex.args) == 2 && _cpp_property_targets(ex.args[1]) !== nothing ||
-     any(_cpp_destructures_properties, ex.args))
-function _cpp_property_assignments(ex)
-    names = _cpp_property_targets(ex.args[1])
-    slot = gensym(:destructured)
-    Any[Expr(:(=), slot, _cpp_split_properties(ex.args[2]));
-        [Expr(:(=), n, Expr(:., slot, QuoteNode(n))) for n in names]; slot]
-end
-function _cpp_split_properties(ex)
-    _cpp_destructures_properties(ex) || return ex
-    if ex.head === :block
-        out = Any[]
-        for (i, x) in enumerate(ex.args)
-            if Meta.isexpr(x, :(=), 2) && _cpp_property_targets(x.args[1]) !== nothing
-                statements = _cpp_property_assignments(x)
-                # A statement's value is unused unless it ends the block.
-                append!(out, i == length(ex.args) ? statements : statements[1:end-1])
-            else
-                push!(out, _cpp_split_properties(x))
-            end
-        end
-        return Expr(:block, out...)
-    end
-    Meta.isexpr(ex, :(=), 2) && _cpp_property_targets(ex.args[1]) !== nothing &&
-        return Expr(:block, _cpp_property_assignments(ex)...)
-    Expr(ex.head, map(_cpp_split_properties, ex.args)...)
-end

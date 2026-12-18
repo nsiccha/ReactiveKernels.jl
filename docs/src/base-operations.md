@@ -73,12 +73,26 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   short circuit does. `sum(f, x)` and `prod(f, x)` reduce `f.(x)`; over no
   entries they raise the same error unless `f` is `identity`, `abs` or `abs2`. `f` is a
   named function or `!` of one; an anonymous function is not translated yet.
+  From 0.2.118 these four also reduce a vector of text with a function, as in
+  `any(isequal("a"), v)` or `all(!isempty, v)`. `isempty` of text tests for
+  no bytes, as Julia's does; its `length`, `lastindex` and `eachindex` count
+  or step through characters, which is refused (`CppEmissionError`).
+- `x in v` and `x ∉ v` of a vector of numbers or text (0.2.118 and later)
+  compare each entry with `==`, entry first, as Julia's `in` does: a NaN is in
+  no vector, `0.0` is in `[-0.0]`, and `3` is in `[3.0]`. A `Set` keeps its
+  own translation ([tables](cpp-tables.md)); a range or a tuple is not
+  searched this way.
 - `clamp(x, lo, hi)` of numbers, and `clamp.(x, lo, hi)`, have the promoted
   type of the three and keep a NaN `x` (0.2.81 and later). `first(x)` and
   `last(x)` give the end entries of a vector, matrix or unit range; an empty
   array has none (status 3). `Vector(x)`, `Array(x)` and `Matrix(A)`, or with
   an element type `Vector{Float64}(x)`, give a fresh array of the entries; one
   the type cannot hold is an `InexactError` (status 7).
+- `first(v, n)` and `last(v, n)` of a numerical vector (0.2.116 and later)
+  give a fresh vector of its first or last `min(n, length(v))` entries, and a
+  negative `n` is Julia's `ArgumentError` (status 1). `n` is any integer: an
+  input, a length such as `length(steps)` or arithmetic on one, and a ragged
+  row counts its own length. Of a range or a matrix they are refused.
 - `push!(out, x)` lengthens a local vector of numbers, as a statement of its
   own (0.2.85 and later); [C++ vectors that grow](cpp-growth.md) says which
   vectors may grow. `append!`, `pop!` and other calls that change an

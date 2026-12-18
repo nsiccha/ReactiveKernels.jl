@@ -111,12 +111,17 @@ end
 @kernel labels_reduce(theta::Float64, labels::AbstractVector, level) = begin
     result = theta * (reduce(max, labels) == level)
 end
+# Sorted by the levels, the last label is "hi"; by their text it is "mid".
+@kernel labels_sorted(theta::Float64, labels::AbstractVector, level) = begin
+    result = theta * (sort(labels)[end] == level)
+end
 
 @testset "an order of categorical labels is refused, not taken from their text: $name" for (name, spec, expected) in (
         ("<", label_below, 2.0), (">= in a branch", label_branch, 5.0),
         ("isless", label_isless, 2.0), ("max", label_larger, 3.0),
         ("a broadcast <", labels_below, 2.0), ("findfirst of a curried <", labels_first_below, 1.0),
-        ("maximum", labels_maximum, 1.0), ("reduce of max", labels_reduce, 1.0))
+        ("maximum", labels_maximum, 1.0), ("reduce of max", labels_reduce, 1.0),
+        ("sort", labels_sorted, 1.0))
     data = (; labels = ORDERED, level = ORDERED[2])
     @test prepare(spec; have = (:theta, :labels, :level), want = :result)(1.0, values(data)...) == expected
     error = try
