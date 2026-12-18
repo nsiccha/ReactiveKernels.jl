@@ -1,5 +1,6 @@
 module CppDigammaTests
 using ReactiveKernels, SpecialFunctions, Test, Libdl
+include("cpp_test_helpers.jl")
 
 @kernel digamma_probe(x::Float64) = begin
     y = digamma(x)
@@ -7,6 +8,8 @@ end
 
 @testset "C++ digamma through Boost.Math" begin
     compiler = Sys.which("c++")
+    header = "boost/math/special_functions/digamma.hpp"
+    boost_flags, boost = cpp_boost(header; compiler)
     values = [-1000000.5, -100.25, -2.5, -1.25, -0.5, -0.1, -1e-5,
               1e-10, 0.1, 1.0, 1.4616321449683623, 2.0, 8.0, 1e10, 1e300,
               -3.0, -2.0, -1.0, -0.0, 0.0, Inf, NaN]
@@ -19,11 +22,14 @@ end
             @test_skip "C++17 compiler unavailable"
             continue
         end
+        if !boost
+            @test_skip cpp_boost_skip(header)
+            continue
+        end
         mktempdir() do dir
             file, library = joinpath(dir,"probe.cpp"), joinpath(dir,"probe."*Libdl.dlext)
             write(file,source)
-            include_dir = get(ENV,"RK_CPP_BOOST_INCLUDE","")
-            flags = isempty(include_dir) ? String[] : ["-isystem",include_dir]
+            flags = copy(boost_flags)
             runtime === :portable && push!(flags,"-fno-exceptions")
             run(`$compiler -std=c++17 -O2 -fPIC -shared $flags $file -o $library`)
             handle = Libdl.dlopen(library)

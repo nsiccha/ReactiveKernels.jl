@@ -3,3 +3,22 @@
 cpp_registered_rules(source) = unique([m.captures[1] for m in
     eachmatch(r"\b__enzyme_register_gradient_(\w+)\[3\]", source)
     if !endswith(m.captures[1], "_emit")])
+
+# The compiler flags for Boost's headers and whether `header` compiles with
+# them. `RK_CPP_BOOST_INCLUDE` names the directory; without it the compiler's
+# own include path is searched. A host with neither skips what needs Boost. A
+# set `RK_CPP_BOOST_INCLUDE` that does not provide `header` is an error, since
+# the headers are expected there (todo 1jcw2n7).
+function cpp_boost(header; compiler = Sys.which("c++"))
+    dir = get(ENV, "RK_CPP_BOOST_INCLUDE", "")
+    flags = isempty(dir) ? String[] : ["-isystem", dir]
+    compiler === nothing && return (flags, false)
+    found = mktempdir() do tmp
+        probe = joinpath(tmp, "probe.cpp")
+        write(probe, "#include <$header>\nint main() { return 0; }\n")
+        success(pipeline(`$compiler -std=c++17 -fsyntax-only $flags $probe`; stdout = devnull, stderr = devnull))
+    end
+    found || isempty(dir) || error("RK_CPP_BOOST_INCLUDE=$dir does not provide <$header>")
+    (flags, found)
+end
+cpp_boost_skip(header) = "Boost's <$header> is needed; set RK_CPP_BOOST_INCLUDE to its include directory"
