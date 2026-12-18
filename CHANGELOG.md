@@ -25,12 +25,17 @@ are recorded in the git history only.
 ## 0.2.135
 
 - `cpp_source` and `cpp_entry` translate `findfirst(f, v)` of a vector of
-  text and of a categorical column too, in both runtimes, as 0.2.127 does of a
-  numerical vector: `f` of each entry in order until it is `true`, giving that
-  position or `nothing`. A categorical column's entries are its labels, so
-  `findfirst(isequal(x), labels)` is the first position of `x` among them, and
-  `findfirst(isequal(label), levels)` a label's position among given levels.
-  An order passed as `f`, as in `findfirst(<(x), labels)`, is still refused.
+  text and of a categorical column too, as 0.2.127 does of a numerical vector:
+  `f` of each entry in order until it is `true`, giving that position or
+  `nothing`. Such inputs cross the portable runtime's record ABI; the
+  exception runtime takes vectors of numbers. A categorical column's entries
+  are its labels, so `findfirst(isequal(x), labels)` is the first position of
+  `x` among them, and `findfirst(isequal(label), levels)` a label's position
+  among given levels. So a factor coding such as
+  `Int(findfirst(isequal(value), level_values))` in a plate cell translates
+  over text levels too; `Int` of `nothing`, for a label the table lacks, is
+  Julia's `MethodError` (status 10). An order passed as `f`, as in
+  `findfirst(<(x), labels)`, is still refused.
 
 ## 0.2.134
 

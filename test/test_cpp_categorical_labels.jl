@@ -424,6 +424,121 @@ end
     end
 end
 
+# A row's position in a level table, as a regression model's factor coding
+# computes it in its data entry. `Int` of the position of a label the table
+# lacks, `nothing`, is Julia's MethodError: status 10 in the portable runtime,
+# a thrown message in the exception runtime.
+@kernel table_codes(values, level_values) = begin
+    indices = plate(values) do value
+        Int(findfirst(isequal(value), level_values))
+    end
+end
+const TABLE_CASES = [
+    ("text", ["b", "a", "c", "a"], ["a", "b", "c"]),
+    ("a categorical column of text", levels!(categorical(["b", "a", "c", "a"]), ["c", "b", "a"]), ["a", "b", "c"]),
+    ("integers", [20, 10, 30, 10], [10, 20, 30]),
+    ("text with a label the table lacks", ["b", "zz"], ["a", "b", "c"]),
+    ("a categorical column with a label the table lacks", categorical(["zz", "a"]), ["a", "b"]),
+    ("integers with one the table lacks", [20, 99], [10, 20, 30]),
+    ("no text", String[], ["a"]),
+    ("no labels", categorical(String[]), ["a"]),
+    ("no integers", Int64[], [10]),
+]
+table_types(values, level_values) = (; values = typeof(values), level_values = typeof(level_values))
+table_entry(values, level_values, name) = cpp_entry(table_codes; have = (:values, :level_values), want = :indices,
+                                                    types = table_types(values, level_values), name)
+# The portable record ABI of text or labels: both inputs as spans of byte
+# spans, the result as data, capacity and length.
+function call_text_table(f, values, level_values)
+    a, b = label_bytes(label(values)), label_bytes(level_values)
+    rows, keys = span.(a), span.(b)
+    out = fill(Int64(-99), length(values) + 1)
+    result = Ref((pointer(out), Int64(length(out)), Int64(-1)))
+    code = GC.@preserve a b rows keys out ccall(f, Cint,
+        (Ref{Tuple{LabelSpans,LabelSpans}}, Ref{Tuple{Ptr{Int64},Int64,Int64}}), (span(rows), span(keys)), result)
+    code, out[1:max(result[][3], 0)]
+end
+function call_integer_table(f, values, level_values)
+    out, len = fill(Int64(-99), length(values) + 1), Ref(Int64(-1))
+    code = ccall(f, Cint, (Ptr{Int64}, Int64, Ptr{Int64}, Int64, Ptr{Int64}, Int64, Ref{Int64}),
+                 values, length(values), level_values, length(level_values), out, length(out), len)
+    code, out[1:max(len[], 0)]
+end
+# The exception runtime's entry returns the result's length and throws; this
+# wrapper returns 10 with the thrown message.
+exception_table_wrapper(name) = """
+extern "C" int $(name)_status(const int64_t* v, int64_t nv, const int64_t* l, int64_t nl, int64_t* out,
+                             int64_t capacity, int64_t* length, char* message, int64_t message_capacity) {
+  try { *length = $name(v, nv, l, nl, out, capacity); return 0; }
+  catch (const std::exception& e) { std::snprintf(message, message_capacity, "%s", e.what()); return 10; }
+  catch (...) { return 99; }
+}
+"""
+function call_exception_table(f, values, level_values)
+    out, len, message = fill(Int64(-99), length(values) + 1), Ref(Int64(-1)), zeros(UInt8, 256)
+    code = ccall(f, Cint, (Ptr{Int64}, Int64, Ptr{Int64}, Int64, Ptr{Int64}, Int64, Ref{Int64}, Ptr{UInt8}, Int64),
+                 values, length(values), level_values, length(level_values), out, length(out), len, message,
+                 length(message))
+    code, out[1:max(len[], 0)], GC.@preserve(message, unsafe_string(pointer(message)))
+end
+
+@testset "a level table codes rows with findfirst, as native Julia does" begin
+    native = prepare(table_codes; have = (:values, :level_values), want = :indices)
+    # The search is a loop at run time: neither the column's length nor the
+    # table's reaches the source.
+    for (_, values, level_values) in TABLE_CASES[1:3]
+        longer = values isa AbstractVector{<:CategoricalValue} ? categorical(repeat(label(values), 40)) :
+                 repeat(values, 40)
+        @test table_entry(longer, [level_values; level_values], :codes).source ==
+              table_entry(values, level_values, :codes).source
+    end
+    if Sys.which("c++") === nothing
+        @test_skip "compiled categorical checks need a C++17 compiler"
+    else
+        names = [Symbol(:codes, j) for j in eachindex(TABLE_CASES)]
+        integer = [values isa Vector{Int64} for (_, values, _) in TABLE_CASES]
+        mktempdir() do dir
+            portable = compile(dir, join((table_entry(values, level_values, n).source
+                                          for ((_, values, level_values), n) in zip(TABLE_CASES, names)), "\n"),
+                               "tables")
+            # The exception runtime takes vectors of numbers, so the integer cases.
+            exceptions = compile(dir, "#include <cstdio>\n" * join((cpp_source(table_codes; have = (:values, :level_values),
+                                                                       want = :indices, name = n,
+                                                                       types = table_types(values, level_values)) *
+                                                            exception_table_wrapper(n)
+                                                            for ((_, values, level_values), n, int) in
+                                                                zip(TABLE_CASES, names, integer) if int), "\n"),
+                                 "table_exceptions"; exceptions = true)
+            try
+                for (j, ((name, values, level_values), n, int)) in enumerate(zip(TABLE_CASES, names, integer))
+                    expected = try native(values, level_values) catch e; e end
+                    j <= 3 && @test expected == [2, 1, 3, 1]
+                    f = Libdl.dlsym(portable, n)
+                    code, got = int ? call_integer_table(f, values, level_values) :
+                                      call_text_table(f, values, level_values)
+                    if expected isa MethodError
+                        @test code == 10
+                    else
+                        @test code == 0 && got == expected
+                    end
+                    if int
+                        code, got, message = call_exception_table(Libdl.dlsym(exceptions, Symbol(n, :_status)),
+                                                                  values, level_values)
+                        if expected isa MethodError
+                            @test code == 10 && startswith(message, "MethodError: no method matching Int64(::Nothing)")
+                        else
+                            @test code == 0 && got == expected
+                        end
+                    end
+                end
+            finally
+                Libdl.dlclose(portable)
+                Libdl.dlclose(exceptions)
+            end
+        end
+    end
+end
+
 @testset "the R bindings take a factor for a categorical port" begin
     R, Rscript = Sys.which("R"), Sys.which("Rscript")
     if Sys.which("c++") === nothing || R === nothing || Rscript === nothing
