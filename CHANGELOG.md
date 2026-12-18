@@ -38,11 +38,15 @@ are recorded in the git history only.
   a check read (`"got $(labels)"`): the portable runtime reports an exception
   by its status and keeps the authored text. The exception runtime still
   prints only numbers, Booleans, strings and symbols.
+- `hypot(x, y)` of two real numbers translates to `std::hypot` in the float
+  type they promote to, as Julia's (`hypot(3, 4) === 5.0`), within an ulp of
+  Julia's value.
 
-  These are the first steps of a row partition keyed by its cells' labels,
-  such as BRM's grouped reads (snag `cpp-source-ismis-3a1d029b`). The rest of
-  that partition still raises `CppEmissionError`: writing into an element of
-  a `Vector{Vector{Int}}` the body built, and `Int128` arithmetic.
+The first three are the first steps of a row partition keyed by its cells'
+labels, such as BRM's grouped reads, and `hypot` computes the factors of
+BRM's second-order random walk (snag `cpp-source-ismis-3a1d029b`). The rest
+of that partition still raises `CppEmissionError`: writing into an element of
+a `Vector{Vector{Int}}` the body built, and `Int128` arithmetic.
 
 ## 0.2.96
 

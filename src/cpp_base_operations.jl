@@ -282,6 +282,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, *, Any[x, x])
     elseif f === copysign && length(args) == 2
         return _cpp_copysign(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === hypot && length(args) == 2
+        return _cpp_hypot(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === isequal && length(args) == 2
         return _cpp_isequal(ctx, args...)
     elseif (f === (===) || f === (!==)) && length(args) == 2
@@ -665,6 +667,19 @@ function _cpp_copysign(ctx, x, y)
     sy = _cpp_call(ctx, signbit, Any[_CppValue(b, y.T)])
     T = _cpp_type(x.T)
     _CppValue("($(sx.code) != $(sy.code) ? rk_cpp::subtract<$T>(0, $a) : $a)", x.T)
+end
+
+# `hypot(x, y)` of real numbers: `sqrt(x^2 + y^2)` without overflow or
+# underflow in between, in the float type the operands promote to, as Julia's
+# (`hypot(3, 4) === 5.0`, `hypot(3f0, 4) === 5f0`). An infinite operand gives
+# Inf even beside a NaN, in both. Each is within an ulp of the exact result, so
+# the last bit may differ from Julia's.
+function _cpp_hypot(ctx, x, y)
+    (x.T in _CPP_SCALAR_TYPES && y.T in _CPP_SCALAR_TYPES && x.T !== Bool && y.T !== Bool) ||
+        _cpp_error(ctx, "hypot of a ", x.T, " and a ", y.T, " is not translated yet; of two real numbers it is")
+    T = float(promote_type(x.T, y.T))
+    x, y = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y))
+    _CppValue("std::hypot($(x.code), $(y.code))", T)
 end
 
 # `isequal(a, b)` of numbers, as Julia's: with a float operand, both NaN, or

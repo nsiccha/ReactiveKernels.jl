@@ -100,7 +100,9 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - `sign(x)` of a real scalar returns the same type as `x` and preserves
   `-0.0`, `0.0` and `NaN`.
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
-  `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`; `isequal` of
+  `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`;
+  `hypot(x, y)` of two real numbers (0.2.97 and later), in the float type
+  they promote to, within an ulp of Julia's value; `isequal` of
   numbers (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true); `a === b`
   and `a !== b` of numbers (equal bits) and of values of two types, which are
   never `===` (`d === nothing` of a tuple `d`; a `nothing` argument's own
