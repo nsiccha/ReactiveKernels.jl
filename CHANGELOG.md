@@ -22,6 +22,32 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.110
+
+- `cpp_source` and `cpp_entry` translate `ismissing(x)` as a constant decided
+  by `x`'s type, as `isnothing(x)` is: `ismissing(v[k])` of a numerical or
+  string vector is `false`. A test whose answer depends on the value raises
+  `CppEmissionError`.
+- A C++ `Dict` or `Set` may hold strings, and tuples with strings, as keys and
+  values, in both runtimes. Keys compare by their UTF-8 bytes, as Julia's
+  `isequal` compares strings, and sorted keys are in Julia's `isless` order.
+  In the portable runtime a string is a view of an input label or a literal;
+  a string computed there (`"c$(i)"`) is an error message only, and as a key
+  or value it raises `CppEmissionError`.
+- A portable message may interpolate any value, such as the vector of labels
+  a check read (`"got $(labels)"`): the portable runtime reports an exception
+  by its status and keeps the authored text. The exception runtime still
+  prints only numbers, Booleans, strings and symbols.
+- `hypot(x, y)` of two real numbers translates to `std::hypot` in the float
+  type they promote to, as Julia's (`hypot(3, 4) === 5.0`), within an ulp of
+  Julia's value.
+
+The first three are the first steps of a row partition keyed by its cells'
+labels, such as BRM's grouped reads, and `hypot` computes the factors of
+BRM's second-order random walk (snag `cpp-source-ismis-3a1d029b`). The rest
+of that partition still raises `CppEmissionError`: writing into an element of
+a `Vector{Vector{Int}}` the body built, and `Int128` arithmetic.
+
 ## 0.2.109
 
 - `cpp_source` and `cpp_entry` translate `*` of strings, which Julia joins:

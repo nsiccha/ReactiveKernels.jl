@@ -3,7 +3,7 @@ module CppBaseOperationsTests
 # `cpp_source` (both runtimes) and `jax_source` as Julia computes them (snag
 # cpp-source-jax-s-3b9a0201): `maximum(f, x)`, `all(f, x)`, `repeat`,
 # `collect`, `sum(A; dims)`, `Matrix{T}(undef, ...) .= x`, `for j in a, i in b`,
-# `eps`, `floatmin`, `signbit`, `copysign`, `isequal`, `===`, a type written
+# `eps`, `floatmin`, `signbit`, `copysign`, `hypot`, `isequal`, `===`, a type written
 # `T{P...}`, an interpolated exception message and a helper that returns
 # `nothing`. Each compiled entry is compared with the native kernel on the
 # same inputs, its errors by status (portable) and message (exceptions).
@@ -53,6 +53,8 @@ end
                           (isequal(Float32(v[2]), v[2]) ? 4.0 : 0.0)
 @traceable g_signbit(x) = (signbit(x) ? 1.0 : 0.0) + (signbit(-3) ? 2.0 : 0.0)
 @traceable g_copysign(x) = copysign(1.0, x) + 3 * copysign(2, x) + copysign(x, -1)
+# In the operands' float type: Float64 for an integer, Float32 beside one.
+@traceable g_hypot(x) = hypot(x, 2.0) + 3 * hypot(4, x) + 5 * hypot(3, 4) + 7 * hypot(Float32(x), 1)
 @traceable g_sumf(v) = sum(abs2, v) + prod(cos, v)
 @traceable function g_checks(v)
     length(v) > 0 || error("empty")
@@ -98,6 +100,9 @@ end
 @kernel b_signbit(x::Float64) = begin
     y = g_signbit(x) + g_copysign(x)
 end
+@kernel b_hypot(x::Float64) = begin
+    y = g_hypot(x)
+end
 @kernel b_repeat(n::Int64) = begin
     y = 1.0 * g_repeat(n) + g_collect(n)
 end
@@ -137,7 +142,7 @@ const COUNTS = (0, 1, 2, 5, 20)
 const VECTORS = ([1.0, -2.5, 3.0], [-0.0, 0.0], [0.0, -0.0], [NaN, NaN], [2.0, 2.0], [1.0, Inf],
                  [-3.0], Float64[], [0.1, NaN, -7.0], [150.0, 2.0], [1.0, 200.0], [60.0])
 const CASES = (
-    (:b_interp, :x), (:b_eps, :x), (:b_floatmin, :x), (:b_egal, :x), (:b_signbit, :x),
+    (:b_interp, :x), (:b_eps, :x), (:b_floatmin, :x), (:b_egal, :x), (:b_signbit, :x), (:b_hypot, :x),
     (:b_repeat, :n), (:b_sumdims, :n), (:b_undef, :n), (:b_multiloop, :n),
     (:b_maximum, :v), (:b_maxabs, :v), (:b_allf, :v), (:b_isequal, :v), (:b_sumf, :v), (:b_checks, :v),
     (:b_broadcast_into, :v),
