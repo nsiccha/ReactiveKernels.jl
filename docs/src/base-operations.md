@@ -96,7 +96,19 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   matrix is a column. An input is read-only, as for an indexed write, and a
   broadcast into indexed entries (`A[1:2] .= 0`) raises `CppEmissionError`.
 - `for j in a, i in b` is the loop nest Julia runs; a `break` leaves every
-  level, as in Julia.
+  level, as in Julia. A loop, block or statement under `@inbounds`, `@simd` or
+  `@boundscheck` (0.2.97 and later) translates as it does without the macro:
+  every index is still checked, and a `@simd` loop runs its iterations in
+  order.
+- `isless(a, b)` of numbers (0.2.97 and later) is Julia's order, the one
+  `sort` uses: `-0.0` before `0.0`, NaN after every other number, and an
+  integer and a float compared exactly.
+- `NamedTuple{names, T}(t)` and `NamedTuple{names}(t)` of a tuple (0.2.97 and
+  later) give the record the literal `(a = t[1], b = t[2])` gives, its numbers
+  converted to the field types (`InexactError`, status 7, where one cannot
+  hold the value). A tuple of another length throws Julia's error:
+  `ArgumentError` (status 1) with field types, `ErrorException` (status 10)
+  with names alone.
 - `sign(x)` of a real scalar returns the same type as `x` and preserves
   `-0.0`, `0.0` and `NaN`.
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;

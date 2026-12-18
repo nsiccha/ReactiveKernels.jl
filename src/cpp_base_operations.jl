@@ -284,6 +284,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_copysign(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === isequal && length(args) == 2
         return _cpp_isequal(ctx, args...)
+    elseif f === isless && length(args) == 2
+        return _cpp_isless(ctx, args...)
     elseif (f === (===) || f === (!==)) && length(args) == 2
         same = _cpp_egal(ctx, args...)
         f === (===) && return same
@@ -686,6 +688,16 @@ function _cpp_isequal(ctx, a, b)
     _CppValue("(($(nan(a)) && $(nan(b))) || ($(sa.code) == $(sb.code) && $(equal.code)))", Bool)
 end
 
+# `isless(a, b)` of numbers, in Julia's order, the one `sort` uses
+# (`_cpp_order_less`): NaN after every other number, -0.0 before 0.0, an
+# integer and a float compared exactly.
+function _cpp_isless(ctx, a, b)
+    a, b = _cpp_value(ctx, a), _cpp_value(ctx, b)
+    a.T in _CPP_SCALAR_TYPES && b.T in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "isless of a ", a.T, " and a ", b.T, " is not translated yet; of numbers it is")
+    _CppValue("($(_cpp_order_less(ctx, a.T, b.T)))($(a.code), $(b.code))", Bool)
+end
+
 # `a === b`. Values of two types (Julia's concrete types) are never `===`, and
 # `nothing === nothing`: both known while translating, as a type test is. Two
 # numbers of one type are `===` when their bits are equal (a float's NaN
@@ -786,7 +798,8 @@ function _cpp_dims_reduction(ctx, f, args, kw)
 end
 
 # `T{P, ...}`, a type applied to parameters known while translating
-# (`Tuple{Real,Real}` in a type test, `Matrix{Float64}` constructing an array).
+# (`Tuple{Real,Real}` in a type test, `Matrix{Float64}` constructing an array,
+# the names of `NamedTuple{(:a, :b)}`).
 function _cpp_curly(ctx, ex)
     parts = Any[]
     # `AbstractVector{<:Integer}` is Julia's `AbstractVector{T} where T<:Integer`.
@@ -799,7 +812,8 @@ function _cpp_curly(ctx, ex)
             push!(parts, last(bounded))
             continue
         end
-        value = x isa Integer ? x : _cpp_expr(ctx, x)
+        value = x isa Integer ? x : _cpp_written_names(x)
+        value === nothing && (value = _cpp_expr(ctx, x))
         value isa _CppValue && _cpp_error(ctx, "the type `", ex, "` has a parameter that is a runtime value; ",
             "a type of types and integers known while translating is translated")
         push!(parts, value)
@@ -810,6 +824,14 @@ function _cpp_curly(ctx, ex)
         err isa Union{TypeError,ErrorException,MethodError} || rethrow()
         _cpp_error(ctx, "the type `", ex, "` is not a type: ", sprint(showerror, err))
     end
+end
+
+# A type parameter written as a symbol, `:a`, or a tuple of them, `(:a, :b)`:
+# its value, or `nothing` for any other expression.
+function _cpp_written_names(x)
+    x isa QuoteNode && x.value isa Symbol && return x.value
+    Meta.isexpr(x, :tuple) && all(a -> a isa QuoteNode && a.value isa Symbol, x.args) || return nothing
+    Tuple(a.value for a in x.args)
 end
 
 # The dotted assignments `A .= x` and `A .op= x`.

@@ -406,6 +406,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_destructuring.jl",
     "test_cpp_lowered_helpers.jl",
     "test_cpp_tables.jl",
+    "test_cpp_loop_idioms.jl",
     "test_only_source.jl",
     "test_get_source.jl",
     "test_cpp_declarations.jl",

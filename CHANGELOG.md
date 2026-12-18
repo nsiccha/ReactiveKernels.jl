@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.97
+
+- `cpp_source` and `cpp_entry` (both runtimes) translate three idioms of
+  one-pass loops over a series that they refused:
+  - a loop, block or statement under `@inbounds`, `@simd` or `@boundscheck`,
+    as without the macro (`@inbounds for i in 2:length(x) … end` raised
+    ``source construct `for` is not translated yet``); every index is still
+    checked;
+  - `isless(a, b)` of numbers, in Julia's order: `-0.0` before `0.0`, NaN
+    after every other number, an integer and a float compared exactly;
+  - a named tuple type called on a tuple, `NamedTuple{(:a, :b), NTuple{2,
+    Float64}}((x[1], x[2]))` or `NamedTuple{(:a, :b)}((x, n))`: the record the
+    literal `(a = x[1], b = x[2])` gives, numbers converted to the field types,
+    and Julia's error for a tuple of another length.
+
 ## 0.2.96
 
 - `cpp_source` and `cpp_entry` translate data preparation that builds lookup
