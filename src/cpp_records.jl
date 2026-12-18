@@ -232,30 +232,18 @@ function _cpp_construct(ctx, F, args)
     value
 end
 
-# The trailing arguments of a Vararg method, which its last slot holds as one
-# tuple: a call that splats them (`f(args...)`) passes each on as it is, and
-# any other read of the slot is the tuple of their values.
-struct _CppVarargs
-    values::Vector{Any}
-end
-
-# A lowered body, statement by statement. `what` names it in refusals: the
-# constructor or the function `F`. A Vararg method (`nargs`, its slot count with
-# `F` itself) holds its trailing arguments in its last slot (`_CppVarargs`).
-function _cpp_lowered_body(ctx, F, code, args, statics; what = "constructor",
-                           isva = false, nargs = length(args) + 1)
+# A constructor's lowered body, statement by statement.
+function _cpp_lowered_body(ctx, F, code, args, statics)
     slots = Dict{Int,Any}(1 => F)
-    fixed = isva ? nargs - 2 : length(args)
-    for i in 1:fixed
-        slots[i + 1] = args[i]
+    for (i, a) in enumerate(args)
+        slots[i + 1] = a
     end
-    isva && (slots[nargs] = _CppVarargs(Any[args[fixed + 1:end]...]))
     results = Dict{Int,Any}()
     read(x) = x isa Core.SSAValue ? results[x.id] :
         x isa Core.SlotNumber ? slots[x.id] :
         x isa Core.Argument ? slots[x.n] :
         x isa QuoteNode ? _cpp_literal(ctx, x.value) :
-        x isa GlobalRef ? _cpp_lowered_global(ctx, what, F, x) :
+        x isa GlobalRef ? _cpp_lowered_global(ctx, F, x) :
         x isa Expr && x.head === :static_parameter ? _cpp_lowered_constant(ctx, statics[x.args[1]]) :
         x isa Expr && x.head === :boundscheck ? _cpp_static_bool(true) :
         x isa Expr ? run(x) : _cpp_lowered_constant(ctx, x)
@@ -269,22 +257,13 @@ function _cpp_lowered_body(ctx, F, code, args, statics; what = "constructor",
         end
         x isa Expr && x.head in (:static_parameter, :boundscheck) && return read(x)
         x isa Expr || return read(x)
-        x.head === :call || _cpp_error(ctx, "the ", what, " `", F, "` holds the lowered construct `",
+        x.head === :call || _cpp_error(ctx, "the constructor `", F, "` holds the lowered construct `",
                                        x.head, "`, which is not translated yet")
         f = read(x.args[1])
         operands = Any[read(a) for a in x.args[2:end]]
-        # `g(args...)`: each splatted tuple's values are `g`'s arguments.
-        f === Core._apply_iterate && length(operands) >= 2 && operands[1] === iterate &&
-            return _cpp_call(ctx, operands[2], _cpp_splatted(ctx, what, F, operands[3:end]))
-        # A global of a module known while translating (`getglobal(M, name)`
-        # of static parameters, as a dispatcher selects its callee) is that value.
-        f === Core.getglobal && length(operands) == 2 && operands[1] isa Module &&
-            operands[2] isa Symbol &&
-            return _cpp_lowered_global(ctx, what, F, GlobalRef(operands[1], operands[2]))
-        operands = Any[o isa _CppVarargs ? _cpp_varargs_tuple(ctx, what, F, o) : o for o in operands]
         f === Core.fieldtype && operands[1] isa Type && operands[2] isa _CppValue &&
             return fieldtype(operands[1], Int(operands[2].literal))
-        f === Core.apply_type && return _cpp_lowered_type(ctx, what, F, x.args[2:end], operands)
+        f === Core.apply_type && return _cpp_lowered_type(ctx, F, x.args[2:end], operands)
         f === convert && length(operands) == 2 && first(operands) isa Type &&
             operands[2] isa _CppValue && operands[2].T <: first(operands) && return operands[2]
         _cpp_call(ctx, f, operands)
@@ -293,20 +272,19 @@ function _cpp_lowered_body(ctx, F, code, args, statics; what = "constructor",
     while i <= length(code.code)
         st = code.code[i]
         if st isa Core.ReturnNode
-            value = read(st.val)
-            return value isa _CppVarargs ? _cpp_varargs_tuple(ctx, what, F, value) : value
+            return read(st.val)
         elseif st isa Core.GotoNode || st isa Core.GotoIfNot
             next = i + 1
             if st isa Core.GotoNode
                 next = Int(st.label)
             else
                 decided = _cpp_static_condition(read(st.cond))
-                decided === nothing && _cpp_error(ctx, "the ", what, " `", F, "` branches on a value ",
+                decided === nothing && _cpp_error(ctx, "the constructor `", F, "` branches on a value ",
                     "in code Julia does not record as source. Move the branch into an `@traceable` ",
                     "helper and construct the fields there")
                 decided || (next = Int(st.dest))
             end
-            next > i || _cpp_error(ctx, "the ", what, " `", F, "` has a loop in code Julia does not ",
+            next > i || _cpp_error(ctx, "the constructor `", F, "` has a loop in code Julia does not ",
                 "record as source. Move the loop into an `@traceable` helper")
             i = next
             continue
@@ -324,20 +302,14 @@ function _cpp_lowered_body(ctx, F, code, args, statics; what = "constructor",
         end
         i += 1
     end
-    _cpp_error(ctx, "the lowered ", what, " `", F, "` does not return")
+    _cpp_error(ctx, "the lowered constructor `", F, "` does not return")
 end
 
-# A global a lowered body reads: a function, type or module known while
-# translating. A number or array stays a runtime input, as in recorded source
-# (`_cpp_lookup`); a constructor keeps reading a constant as its literal.
-function _cpp_lowered_global(ctx, what, F, ref::GlobalRef)
-    isdefined(ref.mod, ref.name) || _cpp_error(ctx, "the ", what, " `", F, "` reads `", ref.mod, ".",
+# A global a lowered constructor reads, as its literal.
+function _cpp_lowered_global(ctx, F, ref::GlobalRef)
+    isdefined(ref.mod, ref.name) || _cpp_error(ctx, "the constructor `", F, "` reads `", ref.mod, ".",
                                                ref.name, "`, which is not defined")
-    v = getglobal(ref.mod, ref.name)
-    what == "function" && v isa Union{Number,AbstractArray} && !(v isa AbstractIrrational) &&
-        _cpp_error(ctx, "global numerical value `", ref.name, "` read by the function `", F,
-                   "` must remain a runtime HAVE input")
-    _cpp_literal(ctx, v)
+    _cpp_literal(ctx, getglobal(ref.mod, ref.name))
 end
 
 # A constant of a lowered body. A Boolean stays known while translating, as an
@@ -348,73 +320,14 @@ _cpp_lowered_constant(ctx, x) = x isa Bool ? _cpp_static_bool(x) : _cpp_literal(
 # translating, such as `false` in StanBlocks' `_JuliaCallScope{M}() =
 # _JuliaCallScope{M,false}()`. A literal of the lowered code stands for itself;
 # a parameter computed at run time cannot name a type.
-function _cpp_lowered_type(ctx, what, F, sources, operands)
+function _cpp_lowered_type(ctx, F, sources, operands)
     parameters = map(sources, operands) do source, operand
         source isa QuoteNode && return source.value
         source isa Union{Core.SSAValue,Core.SlotNumber,Core.Argument,GlobalRef,Expr} || return source
         operand isa _CppValue || return operand
-        operand.literal === nothing && _cpp_error(ctx, "the ", what, " `", F, "` builds a type from ",
+        operand.literal === nothing && _cpp_error(ctx, "the constructor `", F, "` builds a type from ",
             "a value known only at run time, which is not translated")
         operand.literal
     end
     Core.apply_type(parameters...)
-end
-
-function _cpp_splatted(ctx, what, F, tuples)
-    values = Any[]
-    for t in tuples
-        if t isa _CppVarargs
-            append!(values, t.values)
-        elseif t isa Tuple
-            append!(values, t)
-        else
-            _cpp_error(ctx, "the ", what, " `", F, "` splats a ", _cpp_operand_type(t),
-                       " in its lowered code, which is not translated yet")
-        end
-    end
-    values
-end
-
-# Trailing arguments read as a tuple, other than by a splat: the tuple of their
-# values, as the `(a, b)` literal builds it.
-function _cpp_varargs_tuple(ctx, what, F, v::_CppVarargs)
-    values = Any[x isa Symbol ? _cpp_value(ctx, x) : x for x in v.values]
-    all(x -> x isa _CppValue, values) || _cpp_error(ctx, "the ", what, " `", F,
-        "` reads its trailing arguments as a tuple holding a value known only while translating ",
-        "(such as a function), which is not translated yet")
-    _cpp_tuple(values)
-end
-
-# A package's plain function with no recorded source and no translation of its
-# own: its lowered code, when that is straight-line, as `jax_source` translates
-# such a helper (`_jax_lowered_call`). StanBlocks' `jcall` dispatcher, through
-# which a `@deffun` body calls every function, is one. Code with a branch or a
-# loop needs recorded source, whose structure the translation keeps; Julia's
-# and this package's own functions keep their translations, so for both the
-# refusal stands.
-const _CPP_LOWERING_STACK = Any[]
-function _cpp_lowered_call(ctx, f, args)
-    f isa Function && !(f isa Core.Builtin) && Base.issingletontype(typeof(f)) || return nothing
-    types = _cpp_argtypes(args)
-    selected = _record_method(f, types)
-    (selected === nothing || selected.library) && return nothing
-    method = selected.method
-    Base.hasgenerator(method) && return nothing
-    code = Base.uncompressed_ast(method)
-    any(st -> st isa Union{Core.GotoNode,Core.GotoIfNot} ||
-              st isa Expr && st.head in (:enter, :leave, :pop_exception), code.code) && return nothing
-    statics = ccall(:jl_type_intersection_with_env, Any, (Any, Any),
-                    Tuple{typeof(f),types...}, method.sig)[2]
-    key = (f, Tuple(types))
-    key in _CPP_LOWERING_STACK && _cpp_error(ctx, "the function `", f, "` calls itself with argument ",
-        "types (", join(string.(types), ", "), ") in its lowered code, which is not translated")
-    push!(_CPP_LOWERING_STACK, key)
-    push!(ctx.stack, string(f))
-    try
-        return _cpp_lowered_body(ctx, f, code, args, statics; what = "function",
-                                 isva = method.isva, nargs = Int(method.nargs))
-    finally
-        pop!(ctx.stack)
-        pop!(_CPP_LOWERING_STACK)
-    end
 end

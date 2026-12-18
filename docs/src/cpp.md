@@ -118,6 +118,8 @@ Source recorded by `@kernel` and `@traceable` supports scalar math, unit-range
 reductions, plates and [scans](scan.md). Scans carry scalars or numerical tuples
 with numerical history; empty sequences execute no cell or step.
 Comparison chains (`lo<=x<=hi`) evaluate shared operands once and short-circuit.
+A plain helper without recorded source is read from its lowered code
+([plain helpers](cpp-functions.md#Dispatch-tags-and-plain-helpers)).
 
 `(a, b, …) = value` binds what Julia binds through `Base.indexed_iterate`
 (0.2.89+), in a plate cell, a kernel it calls, a kernel body or recorded
