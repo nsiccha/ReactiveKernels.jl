@@ -2180,6 +2180,13 @@ end
 # checks the original one-based position, including on an indexed write.
 # Trace-static indices can use the shape directly. An induction variable
 # whose entire range fits needs no device check for that trace.
+# `n`, the length of `x`'s axis `dim`, in each spelling a static bound may
+# have: a vector's `length` is `x.size`, the number `x.shape[0]` is.
+function _jax_axis_lengths(x::_PyVal, dim::Int, n::AbstractString)
+    whole = _py_atom(x.code)
+    dim == 1 && x.T isa Type && x.T <: AbstractVector && n == whole * ".shape[0]" ?
+        (n, whole * ".size") : (n,)
+end
 function _jax_array_bounds!(ctx, x, parts, values, access)
     ctx.host === nothing && eltype(x.T) <: Number || return
     for (dim, i) in enumerate(values)
@@ -2187,10 +2194,11 @@ function _jax_array_bounds!(ctx, x, parts, values, access)
         i.T isa Type && _jax_eltype(i.T) <: Integer || continue
         padded = !iszero(_jax_padded_axes(x) & (1 << (dim - 1)))
         n = padded ? x.extent : _jax_dim_code(ctx, x, dim)
+        lengths = _jax_axis_lengths(x, dim, n)
         scalar = !_jax_is_array(i.T)
         # On a nonempty axis both endpoints exist. The empty-axis check
         # already guards this read and can move with it before a branch.
-        access !== nothing && scalar && i.static && i.code in ("1", n) && continue
+        access !== nothing && scalar && i.static && (i.code == "1" || i.code in lengths) && continue
         index = _py_atom(i.code)
         # A mask gathers at its zero-based positions. An authored integer
         # or integer array uses one-based positions. Ignore padding slots.
@@ -2210,7 +2218,7 @@ function _jax_array_bounds!(ctx, x, parts, values, access)
             bounds = padded || !scalar ? nothing : _jax_static_integer_bounds(i)
             if bounds !== nothing
                 lo, hi = bounds
-                lo == "1" && hi == n && return
+                lo == "1" && hi in lengths && return
                 within = "(($lo) >= 1 and ($hi) <= $n)"
                 access === nothing || (within = "($n == 0 or $within)")
                 check = _jax_masked_check_expr(ctx, _PyVal(valid, Bool), message)

@@ -1477,7 +1477,12 @@ end
     @test occursin("def applied(x: ArrayLike)", dispatch)
     @test occursin("applied(w)", dispatch)
     @test !occursin(r"<[a-z]", dispatch)
-    @test !occursin("None", dispatch)
+    # `x[1]` of a vector that may be empty is checked (since `4e7188a10`),
+    # which brings the `_rk_check` helper and its own `-> None` and
+    # `lambda: None` (`a2f5fefb8`). No translated value is `None`.
+    translated = replace(dispatch, r"(?ms)^def _rk_check\(.*?(?=^\S)" => "")
+    @test occursin("def applied(x: ArrayLike)", translated)
+    @test !occursin("None", translated)
     # Static guards are Python conditionals over NumPy values, not `lax.cond`.
     guarded = string(jax_source(jax_literal_guard; have = (:x,), want = :t))
     @test occursin("np.isfinite(", guarded)
