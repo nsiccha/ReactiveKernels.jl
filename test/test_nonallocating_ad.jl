@@ -2181,6 +2181,79 @@ end
     @test slot[] === buffer
 end
 
+# The differentiated program's broadcast loop reads operands of the
+# destination's shape at its own linear index (`_ad_na_direct_fill!`), and a
+# row extruded along a matrix once per column (`_ad_na_column_fill!`); any
+# other extrusion, a strided view and an operand sharing the destination's
+# memory keep the general loop. Each fills the slot's buffer with Base's
+# broadcast's values.
+@testset "the differentiated broadcast loops read operands as Base's broadcast does" begin
+    A = [0.1 * sin(i + 3j) for i in 1:5, j in 1:4]
+    B = [cos(i * j) for i in 1:5, j in 1:4]
+    v = [0.5 + 0.1j for j in 1:4]
+    c = [1.0 - 0.2i for i in 1:5]
+    buffer = zeros(5, 4)
+    slot = Ref(buffer)
+    lazy(f, args...) = Base.Broadcast.broadcasted(f, args...)
+    for bc in (lazy(*, A, lazy(exp, B)), lazy(+, lazy(*, A, v'), Ref(2.0)),
+               lazy(-, lazy(*, c, transpose(v)), B), lazy(*, A, reshape(v, 1, 4)),
+               lazy(*, A, view(repeat(B, 2), 1:2:9, :)), lazy(+, buffer, v'),
+               lazy(*, A, view(buffer, :, :)))
+        expected = copy(bc)
+        @test ReactiveKernels._ad_na_materialize_loop!(slot, bc) === buffer
+        @test buffer == expected
+    end
+    Y = [0.1 * (i + 2j - k) for i in 1:3, j in 1:4, k in 1:2]
+    cube = zeros(3, 4, 2)
+    bc = lazy(+, lazy(*, Y, A[1:3, :]), c[1:3])
+    @test ReactiveKernels._ad_na_materialize_loop!(Ref(cube), bc) == copy(bc)
+end
+
+# A gather by one index per axis (`W[I, :]`, `W[1, :]`, `W[I, 2]`), a row
+# extruded along a matrix and a product of one shape are the differentiated
+# program's own loops. Through Base's `copyto!` from a view, a gather's
+# derivative kept each element's iteration state in a cache Enzyme grew by
+# `realloc` on every call, and a dogfood Enzyme's tape pool, which `realloc`
+# bypasses, then kept every such block (Enzyme snag `tape-pool-keeps-3730f09f`).
+@testset "reverse through axis gathers and a row-scaled product" begin
+    spec = @kernel axis_gathers_reverse(W::Matrix{Float64}, Phi::Matrix{Float64},
+            I::Vector{Int}) = begin
+        v = W[1, :]
+        B = W[I, :] .* v'
+        C = Phi .* B
+        x = W[I, 2]
+        score = sum(abs2, vec(sum(C; dims = 2)) .* x)
+    end
+    reference(W, Phi, I) = sum(abs2,
+        vec(sum(Phi .* (W[I, :] .* W[1, :]'); dims = 2)) .* W[I, 2])
+    m, n, k = 6, 4, 40
+    W = [0.2 + 0.1 * sin(i + 3j) for i in 1:m, j in 1:n]
+    Phi = [cos(0.3 * i * j) for i in 1:k, j in 1:n]
+    I = [mod1(3i, m) for i in 1:k]
+    kernel = prepare_nonallocating(spec; have = (:W, :Phi, :I), want = :score)
+    @test count(op -> op isa ReactiveKernels._GatherStep, called_ops(kernel)) == 3
+    reverse = prepare_ad(kernel, NA_AD_BACKEND, W, Phi, I; active = :W,
+                         type_stability = :error, type_stability_level = :all)
+    warm_bytes(prep, g, W) = (ad_value_and_gradient!(prep, g, W, Phi, I);
+                              @allocated ad_value_and_gradient!(prep, g, W, Phi, I))
+    for W in (W, W .+ 0.05)
+        gradient = similar(W)
+        value, _ = ad_value_and_gradient!(reverse, gradient, W, Phi, I)
+        @test value ≈ reference(W, Phi, I)
+        @test gradient ≈ Enzyme.gradient(Enzyme.Reverse, w -> reference(w, Phi, I), W)[1]
+        @test warm_bytes(reverse, gradient, W) == 0
+    end
+    if isdefined(Enzyme.Compiler, :tape_pool_stats)
+        gradient = similar(W)
+        ad_value_and_gradient!(reverse, gradient, W, Phi, I)
+        before = Enzyme.Compiler.tape_pool_stats()
+        for _ in 1:20
+            ad_value_and_gradient!(reverse, gradient, W, Phi, I)
+        end
+        @test Enzyme.Compiler.tape_pool_stats().bytes == before.bytes
+    end
+end
+
 # A plate whose cells return arrays keeps its cell kernel in its slot, and the
 # differentiated program runs that kernel inside its own. A reshape in a cell
 # is a cached header step (`_array_header!`). Differentiated over the primal

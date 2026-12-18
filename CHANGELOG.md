@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.107
+
+- A `prepare_nonallocating` gradient reads less memory and stores less.
+  - **Gathers.** A gather by one index per axis (`x[I, 1]`, `W[I, :]`,
+    `W[1, :]`) of a strided array is its own loop. Before, reverse-mode Enzyme
+    kept the iteration state of each element in a cache grown by `realloc` on
+    every gradient. On Enzyme's dogfood line its tape pool kept every such
+    cache (Enzyme snag `tape-pool-keeps-3730f09f`), until a gradient waited
+    forever at the pool's limit.
+  - **Broadcasts.** A broadcast whose operands all have the result's axes
+    reads each one at the result's own index. A row extruded along a matrix
+    (`A .* v'`) is read once per column, and its adjoint is added once per
+    column instead of once per entry.
+  - **Results.** Values are unchanged; gradients agree to rounding.
+
 ## 0.2.106
 
 - `jax_source`: no local of a function shares the name of a module-level
