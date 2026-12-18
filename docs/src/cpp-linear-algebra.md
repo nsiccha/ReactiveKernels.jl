@@ -151,7 +151,7 @@ In WebAssembly both failure paths write to standard error by default: an
 assertion through the C library's `__assert_fail`, and the C++ ABI library's
 `operator new` (`noeh/libc++abi.a`) before it aborts. A module that links
 either imports WASI's `fd_write`, `fd_seek`, `fd_close` and `clock_time_get`,
-and a page cannot instantiate it with `{}`. From ReactiveKernels 0.2.84 the
+and a page cannot instantiate it with `{}`. From ReactiveKernels 0.2.88 the
 [exporter](cpp-bindings.md) compiles WebAssembly with `EIGEN_NO_DEBUG`, Eigen's
 switch for its assertions, and links its own `operator new`, which traps where
 an allocation fails. A module of its matrix-vector products and libc therefore

@@ -479,7 +479,7 @@ instantiates a module whose list is empty with `{}`.
 
 Two parts of the target keep a module that calls Eigen, such as one with the
 target's default matrix-vector products (`--matvec eigen`), free of imports
-(RK 0.2.84); without either, it imports `fd_write`, `fd_seek`, `fd_close` and
+(RK 0.2.88); without either, it imports `fd_write`, `fd_seek`, `fd_close` and
 `clock_time_get` from `wasi_snapshot_preview1`, for libc's stdio:
 
 - The target compiles with `EIGEN_NO_DEBUG`, Eigen's switch for its
