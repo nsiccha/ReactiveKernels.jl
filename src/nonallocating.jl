@@ -342,8 +342,15 @@ function _logsumexp_pass!(R::Array{Tuple{FT,FT}}, A::AbstractArray) where {FT}
     Base.reducedim!(LogExpFunctions._logsumexp_onepass_op, R, A)
 end
 
-"Slice or gather (`x[idx...]`); in-place layers may copy into a destination."
-struct _GatherStep end
+"""
+Slice or gather (`x[idx...]`); in-place layers may copy into a destination.
+
+`_GatherStep{true}` packs a row the cell's readers only read
+(`_nonalloc_row_choice!`): nothing the cell returns holds its buffer
+(`_readonly_cell_slices`), so a plate can keep the cell's result as returned.
+"""
+struct _GatherStep{UnreturnedRow} end
+_GatherStep() = _GatherStep{false}()
 @inline (::_GatherStep)(x, idx...) = x[idx...]
 
 """
@@ -4034,6 +4041,11 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
                                  Expr(:(=), packed, call))
         prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end]) ||
             return undo()
+        # The buffers the copy fills hold the row, which no reader returns.
+        for j in (i, count+1:length(prog.ops)...)
+            prog.ops[j] === _GatherStep() && prog.caches[j] !== nothing &&
+                (prog.ops[j] = _GatherStep{true}())
+        end
         renamed = Any[_substitute_symbols(s, Dict(lhs => packed)) for s in tail]
         packed_arm = _nonalloc_statements!(prog, recipes, packed_types, renamed, value_names)
         (in_place, copied, packed_arm, ops1, caches1)

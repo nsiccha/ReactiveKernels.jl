@@ -325,7 +325,9 @@ end
         @test rc_gathers(kernel) == buffered
         # A strided row reads in place too, while it is short (`rc_row_choice`).
         @test rc_in_place(kernel)
-        @test rc_stores(kernel) == [buffered ? :copy : :keep]
+        # The packed row's buffer is one nothing the cell returns holds
+        # (`_GatherStep{true}`), unlike `dense_returned`'s below.
+        @test rc_stores(kernel) == [:keep]
         # A SIMD reduction may round differently for a view. Compare the
         # buffered path against the original contiguous implementation too.
         ordinary = prepare(spec; exemplars = args)
