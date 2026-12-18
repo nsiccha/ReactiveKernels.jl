@@ -443,6 +443,43 @@ function _cpp_enumerate!(ctx, pair, body)
     _cpp_statement!(ctx, loop)
 end
 
+# `for x in t` over a tuple runs its body once per element, each time with that
+# element's own type (a C++ range loop needs one element type, and a
+# `std::tuple` has no iterator). The tuple's length and element types are
+# known while translating, so the loop is unrolled: the tuple is evaluated
+# once, and each element is bound in a `let` scope of its own, as Julia gives
+# each iteration a fresh scope. A `break`, `continue` or `return` of the loop
+# has no counterpart in the unrolled scopes and is refused.
+function _cpp_tuple_loop!(ctx, symbol, x, body)
+    Base.isvatuple(x.T) && _cpp_error(ctx, "a loop over a ", x.T, " of unknown length is not translated")
+    _cpp_leaves_loop(body) && _cpp_error(ctx, "`break`, `continue` or `return` in a loop over a ",
+        "tuple is not translated yet; the tuple's elements are visited by an unrolled loop")
+    if fieldcount(x.T) == 0
+        isempty(x.code) || _cpp_line!(ctx, "static_cast<void>(" * x.code * ");")
+        return
+    end
+    name = _cpp_name!(ctx, :tuple)
+    _cpp_line!(ctx, "const auto& $name = $(x.code);")
+    sequence = _CppValue(name, x.T)
+    for i in 1:fieldcount(x.T)
+        element = Expr(:(=), symbol, Expr(:call, getindex, sequence, i))
+        value = _cpp_statement!(ctx, Expr(:let, element, Expr(:block, body, nothing)))
+        # An element whose iteration always throws ends the loop there.
+        _cpp_is_bottom(value) && return value
+    end
+    return
+end
+# Whether `ex` leaves the loop around it: `return` outside a nested function,
+# `break` or `continue` outside a nested loop.
+function _cpp_leaves_loop(ex, nested = false)
+    ex isa Expr || return false
+    ex.head in (:function, :(->)) && return false
+    ex.head === :return && return true
+    ex.head in (:break, :continue) && return !nested
+    nested |= ex.head in (:for, :while)
+    any(x -> _cpp_leaves_loop(x, nested), ex.args)
+end
+
 # A local Dict filled by get!(d, key, position) in encounter order and
 # subsequently only read by get. A stable permutation of a snapshot gives
 # exactly its first positions, including when the original keys later change.
@@ -942,8 +979,8 @@ function _cpp_interpolation(ctx, ex)
         end
         value = _cpp_value(ctx, _cpp_expr(ctx, part))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-        _cpp_julia_type(value.T) === String || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
-            " into a string is not translated yet; a number, a Boolean or a string is")
+        _cpp_textual(value.T) || value.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "interpolating a ", value.T,
+            " into a string is not translated yet; a number, a Boolean, a string or a symbol is")
         print(template, "\$(", part, ")")
         if _cpp_is_portable(ctx)
             _cpp_line!(ctx, "static_cast<void>($(value.code));")
