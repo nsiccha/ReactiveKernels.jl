@@ -72,15 +72,23 @@ _js_type(v::_JsBroadcast) = v.T
 
 # --- module and function contexts ----------------------------------------------
 
+# A module's names and the functions it calls. A helper is named after its
+# Julia function and numbered within the module (`_js_helper_name!`), never by
+# a counter of Julia's. No local of a function that calls a helper shares its
+# name: a local avoids every helper named before it (`callables`), and a
+# helper avoids the locals of every function being translated when it is
+# named (`scopes`, their `taken` sets), which are the functions that can call it.
 mutable struct _JsModule
     defs::Vector{String}
     helpers::Dict{Any,Tuple{String,Any}}  # specialization => (name, return type)
     taken::Set{String}
     runtime::Set{Symbol}
     stack::Vector{String}
+    callables::Set{String}
+    scopes::Vector{Set{String}}
 end
 _JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Set{String}(),
-                        Set{Symbol}(), String[])
+                        Set{Symbol}(), String[], Set{String}(), Set{String}[])
 
 mutable struct _JsFn
     mod::_JsModule
@@ -117,10 +125,12 @@ function _js_identifier(name)
     s in _JS_RESERVED && (s = s * "_")
     s
 end
-function _js_unique!(taken::Set{String}, name, prefix = "")
+# `base` or `base_k` for the least `k` that neither `taken` nor a set in
+# `avoid` holds, added to `taken`.
+function _js_unique!(taken::Set{String}, name, prefix = ""; avoid = ())
     base = prefix * _js_identifier(name)
     s, k = base, 1
-    while s in taken
+    while s in taken || any(a -> s in a, avoid)
         k += 1
         s = base * "_" * string(k)
     end
@@ -132,10 +142,21 @@ function _js_local!(fn::_JsFn, name)
     # like `z#123` and `z#456`. Use the binding's position in this function
     # instead. The prefix keeps e.g. a generated `twice` from shadowing a
     # call to the helper `twice` in its own initializer.
+    avoid = (fn.mod.callables,)
     if occursin(r"#\d+", String(name))
-        return _js_unique!(fn.taken, _stable_generated_name(name), "_local_$(length(fn.taken) + 1)_")
+        return _js_unique!(fn.taken, _stable_generated_name(name), "_local_$(length(fn.taken) + 1)_"; avoid)
     end
-    _js_unique!(fn.taken, name)
+    _js_unique!(fn.taken, name; avoid)
+end
+# A helper's name: its Julia function's name without the numbers lowering
+# gives a generated function (a keyword function's body `#washout#3418` is
+# `washout`), numbered within the module. Those numbers count every function
+# lowered before it in its package, so they change whenever code ahead of it
+# does (snag `js-source-helper-9ded7ee1`).
+function _js_helper_name!(mod::_JsModule, f)
+    name = _js_unique!(mod.taken, _stable_generated_name(nameof(f)); avoid = mod.scopes)
+    push!(mod.callables, name)
+    name
 end
 
 # --- literals ----------------------------------------------------------------------
@@ -1747,10 +1768,11 @@ end
 
 function _js_helper!(mod::_JsModule, f, args, argtypes, key)
     ci, RT, m, sparams = _js_typed(mod, f, argtypes)
-    name = _js_unique!(mod.taken, nameof(f))
+    name = _js_helper_name!(mod, f)
     mod.helpers[key] = (name, RT)
     push!(mod.stack, "`" * string(nameof(f)) * "(" * join(("::" * string(T) for T in argtypes), ", ") * ")`")
     fn = _JsFn(mod)
+    push!(mod.scopes, fn.taken)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
     ir.slots[1] = _js_static(f)
@@ -1783,6 +1805,7 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key)
     lines = String[]
     _js_declare_slots!(ir)
     _js_body!(ir)
+    pop!(mod.scopes)
     pop!(mod.stack)
     push!(mod.defs, "function " * name * "(" * join(params, ", ") * ") {\n" * join(fn.lines, "\n") * "\n}")
     (name, RT)
@@ -2774,6 +2797,7 @@ end
 function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, shape;
                             exported::Bool = true)
     fn = _JsFn(mod)
+    push!(mod.scopes, fn.taken)
     values = Dict{ValueId,Any}()
     params = String[]
     for (v, T) in zip(p.have, argtypes)
@@ -2795,6 +2819,7 @@ function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, sh
         _js_line!(fn, "return " * _js_shape(shape, out) * ";")
         Any[_js_value_type(w) for w in wants]
     end
+    pop!(mod.scopes)
     code = (exported ? "export function " : "function ") * fname * "(" * join(params, ", ") * ") {\n" *
            join(fn.lines, "\n") * "\n}"
     code, out_types
@@ -3350,6 +3375,11 @@ as for a point outside the model's support.
 
 Generated locals are numbered within each JavaScript function, so Julia's
 process-wide gensym counter does not change their names on repeated exports.
+A helper is named after the Julia function it translates (a keyword
+function's body after that function) and numbered within the module, so the
+numbers Julia's lowering gives generated functions, which count everything
+lowered before them in their package, do not change the module's text either.
+No local of a function shares the name of a helper it calls.
 
 Authored immutable structs retain their fields and shared array storage.
 Their constructors and methods, including extensions of Base functions,
