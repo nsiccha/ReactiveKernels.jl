@@ -739,8 +739,9 @@ end
 # writing an input is, so no copy can stand in for a write Julia's view would
 # make to its parent.
 function _cpp_view(ctx, args)
-    length(args) == 2 || _cpp_error(ctx,
-        "a view of ", length(args) - 1, " indices is not translated yet; `view(v, a:b)` of a vector is")
+    length(args) == 3 && return _cpp_matrix_view(ctx, args)
+    length(args) == 2 || _cpp_error(ctx, "a view of ", length(args) - 1, " indices is not translated yet; ",
+        "`view(v, a:b)` of a vector and `view(A, i, j)` of a matrix are")
     array = _cpp_value(ctx, args[1])
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
@@ -759,6 +760,40 @@ function _cpp_view(ctx, args)
     _cpp_guard!(ctx, "$n > 0 && ($r.first < 1 || $r.last > rk_cpp::length($parent))", 3,
                 "std::out_of_range(\"RK view index\")")
     start = "rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1)"
+    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
+        "std::vector<$type>($start, $start + $n)"
+    _CppValue(code, Vector{E}, false)
+end
+# `view(A, :, j)` and `view(A, a:b, j)` of a matrix: a column or a run of one,
+# contiguous in column-major storage, read as `view(v, a:b)` reads a vector
+# (in place in the portable runtime, as a copy in the exception runtime, which
+# misses a later write to the parent: todo `1q9f4ed`) and read-only as it is.
+# Every index is checked before anything is read, as Julia's `checkbounds`
+# does: the column must lie in the matrix even when the run is empty (status 3,
+# or `std::out_of_range`). A view across columns (a row, a block, positions or
+# a mask) has no contiguous storage to read in place, and a copy would not see
+# a later write to its parent as Julia's view does, so it is refused.
+function _cpp_matrix_view(ctx, args)
+    array = _cpp_value(ctx, args[1])
+    E = eltype(array.T)
+    array.T <: AbstractMatrix && E in _CPP_SCALAR_TYPES || _cpp_error(ctx,
+        "a view of a ", array.T, " at two indices is not translated yet; of a numerical matrix it is")
+    # The exception runtime stores a Boolean matrix's entries as bits.
+    E === Bool && !_cpp_is_portable(ctx) && _cpp_error(ctx,
+        "a view of a Boolean matrix is not translated yet in the exception runtime; in the portable runtime it is")
+    indices = Any[index === Colon() ? index : _cpp_value(ctx, index) for index in args[2:3]]
+    rows, column = indices
+    _cpp_is_slice_index(rows) && column isa _CppValue && column.T <: Integer && column.T !== Bool ||
+        _cpp_error(ctx, "a view of a matrix at ", Any[_cpp_operand_type(index) for index in indices],
+                   " is not translated yet; a column or a run of one, `view(A, :, j)` or `view(A, a:b, j)`, ",
+                   "is, and so is the copy `A[I, J]`")
+    type = _cpp_array_element(ctx, E)
+    push!(ctx.features, :matrix)
+    array, firsts, lasts, _ = _cpp_slice_axes!(ctx, array, indices)
+    n = _cpp_name!(ctx, :view_length)
+    _cpp_line!(ctx, "const int64_t $n = $(lasts[1]) < $(firsts[1]) ? int64_t(0) : $(lasts[1]) - $(firsts[1]) + 1;")
+    offset = "($(firsts[2]) - 1) * $(_cpp_array_extent(array, 1)) + $(firsts[1]) - 1"
+    start = "rk_cpp::data_of($(array.code)) + ($n == 0 ? 0 : $offset)"
     code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
         "std::vector<$type>($start, $start + $n)"
     _CppValue(code, Vector{E}, false)
@@ -817,6 +852,7 @@ template<class T> struct matrix {
   auto end() const { return data.end(); }
 };
 template<class T> int64_t length(const matrix<T>& a) { return static_cast<int64_t>(a.data.size()); }
+template<class T> const T* data_of(const matrix<T>& a) { return a.data.data(); }
 template<class T> decltype(auto) at(const matrix<T>& a, int64_t i) {
   if (i < 1 || i > length(a)) throw std::out_of_range("RK matrix index");
   return a.data[static_cast<size_t>(i - 1)];

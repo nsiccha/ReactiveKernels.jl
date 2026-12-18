@@ -368,6 +368,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_portable.jl",
     "test_loop_iterations.jl",
     "test_cpp_view.jl",
+    "test_cpp_matrix_view.jl",
     "test_cpp_loop_storage.jl",
     "test_cpp_result_storage.jl",
     "test_cpp_field_ownership.jl",

@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.132
+
+- `cpp_source` (both runtimes) translates `view(A, :, j)` and
+  `view(A, a:b, j)` of a numerical matrix: a column or a run of one, which is
+  contiguous in column-major storage, read as `view(v, a:b)` of a vector is
+  (in place in the portable runtime, as a copy in the exception runtime) and
+  read-only as it is. Every index is checked first, as Julia's `checkbounds`
+  does: the column must lie in the matrix even when the run is empty (status
+  3, or `std::out_of_range`). ReactiveKernelsPPL reads a column gather
+  `A[idx, k]` through `view(A, :, k)`, which BayesianRegressionModels' grouped
+  reads in a given row order (`groups(...; order = ...)`) emit; their C++
+  sampler entry stopped with "a view of 2 indices is not translated yet".
+  Other two-index views (a row, a block, positions or a mask), a
+  zero-dimensional view at two integers and, in the exception runtime, a view
+  of a Boolean matrix are refused by name.
+
 ## 0.2.131
 
 - `cpp_source` (both runtimes) translates `evalpoly(x, p)` at a real `x`, as
