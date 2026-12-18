@@ -535,7 +535,9 @@ end
         k(0.3)
         @allocated k(0.3)
     end
-    @test bytes[2] < 2bytes[1]
+    # Since 0.2.69 neither call allocates, and 0 bytes for 40 groups is the
+    # best case.
+    @test bytes[2] == 0 || bytes[2] < 2bytes[1]
 end
 
 # A gather of a computed vector reads what `view` reads and has its type, without
