@@ -78,7 +78,11 @@ product_matrix_value(rows, m, n) =
     @test occursin("jnp.zeros((max(u.size, 0), max(v.size, 0)), dtype=jnp.float64)", vectors)
     matrix = string(jax_source(jax_product_matrix; have = (:A, :v), want = :M,
                                types = (; A = Matrix{Float64}, v = Vector{Float64})))
-    @test occursin("A[b - 1, j - 1] * v[j - 1], in_axes=(None, 0)), in_axes=(0, None))", matrix)
+    # `j in 1:size(A, 2)` does not bound `v`, so the element checks `v[j]`
+    # (since `4e7188a10`) and is a function rather than a `lambda`.
+    @test occursin("        return A[b - 1, j - 1] * v[j - 1]\n", matrix)
+    @test occursin("jax.vmap(jax.vmap(element, in_axes=(None, 0)), in_axes=(0, None))(" *
+                   "jnp.arange(1, A.shape[0] + 1), jnp.arange(1, A.shape[1] + 1))", matrix)
     padded = string(jax_source(jax_product_padded; have = (:R, :w), want = :total))
     @test occursin("in_axes=(None, 0)), in_axes=(0, None))(indices", padded)
     @test occursin(r"\(indices(_\d+)? <= r_n\)\[:, None\]", padded)

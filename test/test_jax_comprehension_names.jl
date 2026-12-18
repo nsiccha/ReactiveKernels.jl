@@ -31,15 +31,28 @@ const MIX = (have = (:w, :trans, :b), want = :total,
 
 @testset "jax_source: a comprehension binds its target" begin
     mix = string(jax_source(jax_comprehension_mix; MIX...))
-    @test occursin("    c = jax.vmap(lambda k: jnp.sum(jax.vmap(lambda i: w[i - 1] * trans[i - 1, k - 1])(jnp.arange(1, K + 1))", mix)
-    @test occursin("    m = jax.vmap(lambda k", mix)
-    generated = r"(?m)^\s*(?:def element(_\d+)?\(|(element|indices|values)(_\d+)? = )"
+    # `K = length(b)` bounds neither `w` nor `trans`, so the inner sum's
+    # element checks its indices (since `4e7188a10`) and has statements: `c`'s
+    # element is the function `c_element`, and the inner generator's, which
+    # has no target to be named after, is a nested `element`.
+    @test occursin("    def c_element(k):\n        def element(i):\n", mix)
+    @test occursin("            return w[i - 1] * trans[i - 1, k - 1]\n", mix)
+    @test occursin("    c = jax.vmap(c_element)(jnp.arange(1, K + 1))", mix)
+    # `m`'s reads of `c` and `b` stay within `1:K`, but the emitter does not
+    # see that the name `K` is `b.size`: its checks hold while JAX traces, so
+    # its element may be a `lambda` or `m_element`.
+    @test occursin(r"(?m)^    m = jax\.vmap\((lambda k|m_element\))", mix)
+    # No scaffolding in the kernel's body: no `def element` there (a nested
+    # generator's is one level deeper) and no `element`, `indices` or
+    # `values` binding.
+    generated = r"(?m)^(?:    def element(_\d+)?\(|\s*(element|indices|values)(_\d+)? = )"
     @test !occursin(generated, mix)
     @test !occursin(r"(?m)^\s*c = values", mix)
     block = string(jax_source(jax_comprehension_block; have = (:w, :b), want = :total))
     # `w[k]^2` is Julia's `literal_pow(^, x, Val(2))`, which is `x * x`
-    # (RK 0.1.443 lowers literal powers as Julia does).
-    @test occursin(r"(?m)^    def d_element\(k\):\n        t = w\[k - 1\] \* w\[k - 1\]\n", block)
+    # (RK 0.1.443 lowers literal powers as Julia does). `eachindex(b)` does
+    # not bound `w`, so the check of `w[k]` may come first.
+    @test occursin(r"(?m)^    def d_element\(k\):\n(?:        if not .*\n)?        t = w\[k - 1\] \* w\[k - 1\]\n", block)
     @test occursin("    d = jax.vmap(d_element)(jnp.arange(1, ", block)
     @test !occursin(generated, block)
     if !rk_jax_available()
