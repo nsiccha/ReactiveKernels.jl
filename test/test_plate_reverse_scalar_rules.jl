@@ -279,4 +279,25 @@ end
     @test RK._pr_known_value(:(Core.getfield(record, field)), ctx) === nothing
     @test something(RK._pr_known_value(:(Core.getfield(record, :other)), ctx)) === cos
 end
+
+@testset "a stable helper expands into the method its literal operands select" begin
+    # The copy of a plate whose cells compute their own reciprocal passes the
+    # scale `nothing` (`_rw_versioned_loop`); the copy that reads it passes a
+    # number. Each expands into its own method of the helper.
+    exp_ref = GlobalRef(Base, :exp)
+    for (f, args, reference) in (
+            (RK._rk_div_by_of, Any[:y, exp_ref, :u, nothing], (y, u, s) -> RK._rk_div_by_of(y, exp, u, nothing)),
+            (RK._rk_div_by_unit_of, Any[:y, 1.0, exp_ref, :u, nothing],
+             (y, u, s) -> RK._rk_div_by_unit_of(y, 1.0, exp, u, nothing)),
+            (RK._rk_div_by_unit_of, Any[:y, 1.0, exp_ref, :u, :s],
+             (y, u, s) -> RK._rk_div_by_unit_of(y, 1.0, exp, u, s)),
+            (RK._rk_div_by_unit_inv, Any[1.0, exp_ref, :u], (y, u, s) -> RK._rk_div_by_unit_inv(1.0, exp, u)))
+        expanded = RK._pr_expand_stable_helper(f, args, RK._PRCtx(@__MODULE__, 0))
+        @test expanded !== nothing
+        g = RK.compile(:((y, u, s) -> $expanded))
+        for u in (0.3, -2.0, -800.0)
+            @test isequal(g(0.7, u, exp(-u)), reference(0.7, u, exp(-u)))
+        end
+    end
+end
 end

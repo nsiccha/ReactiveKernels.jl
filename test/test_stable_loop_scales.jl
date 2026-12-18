@@ -630,6 +630,26 @@ end
     @test RK._rk_div_by_unit_of(0.7, 1.0, exp, big"0.3", nothing) == RK._rk_div_by_unit_of(0.7, 1.0, exp, big"0.3")
 end
 
+@testset "the generated plate reverse expands a unit-scaled reciprocal" begin
+    # A Normal law over RKPPL's `1.0 * exp(u)` scale divides each cell through
+    # `_rk_div_by_unit_of`, reading the reciprocal `_rk_div_by_unit_inv` once
+    # ahead of the cells. The generated reverse expands both into their
+    # methods, as it does `_rk_div_by_of` (`_RK_STABLE_HELPERS`).
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    x = [0.25 + i / 1000 for i in 1:257]
+    k, ad = with_plate_reverse(true) do
+        k = prepare(unit_divisor; bound = (; x))
+        k, prepare_ad(k, backend, 0.3, 0.1; active = :u)
+    end
+    @test plate_reverse_report(k) == [:total => "rule"]
+    for u in (-2.0, 0.3, 3.0, 800.0), m in (0.1, 0.251)
+        value, du = lazy_oracle(u, m, x)
+        v, g = ad_value_and_gradient(ad, u, m)
+        @test v ≈ value rtol = 1e-12 atol = 1e-14
+        @test g ≈ du rtol = 1e-12 atol = 1e-14
+    end
+end
+
 @testset "unsupported operand types keep their original dispatch" begin
     for u in (0.3f0, 0.3, Float16(0.3)), y in (0.7, 0.7 + 0.2im, [0.7, 1.2])
         scale = RK._rk_div_by_scale(exp, u)

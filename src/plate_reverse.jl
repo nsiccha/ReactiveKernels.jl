@@ -307,9 +307,13 @@ function _pr_expand_stable_helper(f, argexprs, ctx::_PRCtx)
 end
 
 # The type of a helper operand as the generator can know it: a constant
-# (function, literal, `Val(k)`), else a real scalar cell value.
+# (function, literal, `Val(k)`), else a real scalar cell value. A literal
+# `nothing` is the scale a plate copy passes where its cells compute their own
+# reciprocal (`_rk_div_by_of(y, exp, x, nothing)`): it selects the method that
+# does, never the one that multiplies by a scale.
 function _pr_operand_type(a, ctx::_PRCtx)
     a isa Number && return typeof(a)
+    a === nothing && return Nothing
     if a isa GlobalRef
         isdefined(a.mod, a.name) && return typeof(getglobal(a.mod, a.name))
     elseif a isa Symbol && haskey(ctx.values, a)
