@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.95
+
+- `jax_source` translates Base's `get(A, i, default)` of an array: the entry
+  at the integer index `i`, or at a tuple of one index per axis, where it lies
+  in the array, and `default` elsewhere. A ragged row in a plate cell counts
+  its own length, not its padding. So the superposition cell
+  `sum(w[j] * get(u, lag, 0.0) for j in eachindex(w); init = 0.0)` serves
+  native runs and the JAX module. Before, the export stopped with
+  "`eachindex` of DataType[IndexLinear, ...]", a call inside Base's definition
+  (snag `jax-source-get-a-16e76e57`). An entry that is a number is selected
+  after one gather, so a plate over many cells makes no copy of the array per
+  cell, and an index outside adds nothing to the array's gradient. On data
+  alone, `prepare_data` reads the entry.
+- `jax_source` also translates what that definition calls,
+  `checkbounds(Bool, A, i...)` with integer indices and
+  `eachindex(IndexLinear(), A)` of an array of any rank, the form
+  `get(f, A, i)` with a computed default, and `reduce(vcat, cells; init)` with
+  a vector `init`, which is the result when there are no cells.
+
 ## 0.2.94
 
 - `cpp_source` and `cpp_entry` translate a dispatch tag, a struct without

@@ -134,3 +134,19 @@ functionally, as `A[i] = v` does, with entries converted to its element type
 and a vector stored into a matrix as a column; `===` decides while tracing,
 on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
 `Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
+
+### Reads outside an array in JAX
+
+From 0.2.95, `jax_source` translates the superposition cell
+[above](#Reads-outside-an-array) too, with the same forms of `get` and
+`checkbounds`. A ragged row counts its own length, not its padding. Where the
+entry is a number, the module gathers one entry per cell and selects it or
+`default`; an index outside adds nothing to the array's gradient. Where the
+entry is a row or a record, and for `get(f, A, i)`, the read is a conditional.
+Prefer `get` to `checkbounds(Bool, A, i) ? A[i] : default` in a plate cell:
+`jax.vmap` copies the whole array for every cell of a conditional that reads
+it.
+
+`reduce(vcat, cells; init)` puts the vector `init` before the cells' entries
+and gives `init` when there are no cells, where `reduce(vcat, cells)` raises
+Julia's error.
