@@ -17,6 +17,7 @@ module CppOdeTests
 
 using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source, CppEmissionError
+include("cpp_test_helpers.jl")
 
 const NATIVE = Base.get_extension(ReactiveKernels, :ReactiveKernelsLowOrderRKExt) !== nothing
 
@@ -259,12 +260,7 @@ end
     end
 
     compiler = Sys.which("c++")
-    include_flags = haskey(ENV, "RK_CPP_BOOST_INCLUDE") ? `-isystem $(ENV["RK_CPP_BOOST_INCLUDE"])` : ``
-    boost = compiler !== nothing && mktempdir() do dir
-        probe = joinpath(dir, "probe.cpp")
-        write(probe, "#include <boost/numeric/odeint.hpp>\nint main() { return 0; }\n")
-        success(pipeline(`$compiler -std=c++17 -fsyntax-only $include_flags $probe`; stdout = devnull, stderr = devnull))
-    end
+    include_flags, boost = cpp_boost("boost/numeric/odeint.hpp"; compiler)
     if !boost
         @test_skip "a C++17 compiler and the Boost headers are needed to compile the emitted ODE solve"
     else
