@@ -34,6 +34,7 @@ _cpp_element_needs_alias(T) = T <: AbstractUnitRange ? false :
     _stored_array(T) || _cpp_is_qr_q(T) ||
     (_cpp_is_record(T) && any(_cpp_element_needs_alias, _cpp_record_types(T)))
 function _cpp_array_element(ctx, T)
+    _cpp_int128_contained(T) && _cpp_int128_element(Vector{T})
     _cpp_is_complex(T) && return _cpp_type(_cpp_complex_type!(ctx, T))
     if !_cpp_is_portable(ctx)
         # std::vector copies its elements: storing an array would sever the
@@ -629,7 +630,7 @@ end
 # Helpers requiring an error channel receive the context. This is a source
 # lowering pass over emitter-owned names, before the source leaves RK.
 const _CPP_CONTEXT_HELPERS = ("at", "length", "filled", "copy", "prefix", "broadcast_length",
-    "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "sin", "cos", "tan", "loggamma", "checked_size_add",
+    "log", "log1p", "sqrt", "atanh", "power", "convert_integer", "convert_int128", "sin", "cos", "tan", "loggamma", "checked_size_add",
     "size", "filled_matrix", "ode_rk45", "dict_insert", "dict_set", "dict_get_set", "dict_get",
     "dict_sorted_keys", "dict_sorted_values")
 function _cpp_portable_body(body)

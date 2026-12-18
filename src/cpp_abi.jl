@@ -22,6 +22,7 @@ function _cpp_abi_fields(names)
 end
 # `label` names the record field the type belongs to, for the refusal.
 function _cpp_abi_layout(ctx, T, cname, label = cname; input = false)
+    _cpp_int128_port(ctx, T, label)
     if _cpp_abi_scalar(T)
         return _CppABI(T, _cpp_type(T), Pair{String,_CppABI}[])
     elseif T <: Union{Tuple,NamedTuple}

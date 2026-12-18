@@ -30,6 +30,7 @@ function _cpp_table_runtime!(ctx)
     end
 end
 function _cpp_check_table_type(ctx, T)
+    any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) && _cpp_int128_element(T)
     _cpp_table_part(_cpp_table_key(T)) && _cpp_table_part(_cpp_table_value(T)) || _cpp_error(ctx, "a `", T,
         "` is not translated yet; a Dict or Set of numbers, strings and tuples of them is")
     _cpp_table_runtime!(ctx)
