@@ -65,7 +65,9 @@ equal, without normalization. Sorted, strings are in Julia's `isless` order,
 byte by byte. A string key or value is a `std::string` in the exception
 runtime. In the portable runtime it is a view of an input's label
 ([`Vector{String}` inputs](cpp-aggregate.md)) or of a literal, both of which
-outlive the call. A missing key is Julia's `KeyError`. The portable
+outlive the call. A string the body computes there, such as `"c$(i)"`, is an
+error message only, which keeps its authored text, so as a key or value it
+raises `CppEmissionError`; the exception runtime computes it. A missing key is Julia's `KeyError`. The portable
 runtime reports it as status 3; the exception runtime throws
 `std::out_of_range`. A key must already have the table's key type (`d[1]` of a
 `Dict{Float64,…}` is refused): Julia finds a key of another type by `isequal`

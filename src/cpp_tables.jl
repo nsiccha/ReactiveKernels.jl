@@ -44,11 +44,23 @@ function _cpp_new_table(ctx, T)
     _CppValue(code, T, true)
 end
 
+# A string the portable runtime computes (`"c$(i)"`, `a * b`) is an error
+# message that keeps its authored text, not the computed one, so it cannot be
+# a table's key or value.
+_cpp_holds_message(T) = T === _CppMessageTemplate ||
+    T isa DataType && T <: Tuple && any(_cpp_holds_message, fieldtypes(T))
+function _cpp_table_operand(ctx, table, x)
+    x = _cpp_value(ctx, x)
+    _cpp_holds_message(x.T) && _cpp_error(ctx, "a string computed by the portable runtime is an error message ",
+        "only, so it cannot be a key or value of a `", table.T, "`; pass the label as input or use a string literal")
+    x
+end
+
 # A key as the table holds it: of the key type itself, as Julia's lookup by
 # `isequal` and `hash` finds a key of another type only where both agree.
 function _cpp_table_key_operand(ctx, table, key)
     K = _cpp_table_key(table.T)
-    key = _cpp_value(ctx, key)
+    key = _cpp_table_operand(ctx, table, key)
     key.T === K || _cpp_error(ctx, "a key of type `", key.T, "` for a `", table.T, "` is not translated yet; ",
                               "convert it to `", K, "` first")
     key
@@ -56,7 +68,7 @@ end
 # A value converted to the table's value type, as Julia's `setindex!` does.
 function _cpp_table_value_operand(ctx, table, value)
     V = _cpp_table_value(table.T)
-    value = _cpp_value(ctx, value)
+    value = _cpp_table_operand(ctx, table, value)
     value.T === V ? value : _cpp_converted_entry(ctx, V, value)
 end
 

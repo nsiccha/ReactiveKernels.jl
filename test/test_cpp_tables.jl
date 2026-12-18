@@ -14,6 +14,7 @@ using ReactiveKernels: cpp_source, CppEmissionError
 
 const BOTH = Pair{Symbol,Any}[]      # both runtimes
 const PORTABLE = Pair{Symbol,Any}[]  # the exception runtime refuses a tuple holding arrays
+const EXCEPTIONS = Pair{Symbol,Any}[]  # the portable runtime computes no string
 macro form(list, name, body)
     esc(quote
         @kernel $name(x::Vector{Float64}, n::Int64, k::Vector{Int64}) = begin
@@ -178,6 +179,17 @@ end
          1.0 * haskey(d, "a"), 1.0 * get(d, "zz", -1), 1.0 * searchsortedfirst(vs, "odd"),
          1.0 * (get(named, 1, "none") == "odd"),
          [10.0 * searchsortedfirst(ks, s) + j for (s, j) in sort!(collect(keys(tagged)))])
+end
+
+# The exception runtime computes a string; the portable one keeps an
+# interpolation as an error message and refuses it as a key (`Refused.message_key`).
+@form EXCEPTIONS computed_keys begin
+    d = Dict{String,Int64}()
+    for (i, j) in enumerate(k)
+        d["cell-$(j)"] = get(d, "cell-$(j)", 0) + i
+    end
+    ks = sort!(collect(keys(d)))
+    vcat([1.0 * d[q] for q in ks], 1.0 * searchsortedfirst(ks, "cell-3"), 1.0 * haskey(d, "cell-$(n)"))
 end
 
 # A local function that lengthens the caller's vectors runs at each call, its
@@ -409,6 +421,17 @@ end
         [e[1]]
     end
 end
+# A portable message keeps its authored text, so "c$(i)" would make every
+# key one; the exception runtime computes it (`computed_keys`).
+@kernel message_key(k::Vector{Int64}) = begin
+    result = begin
+        d = Dict{String,Int64}()
+        for j in k
+            d["c$(j)"] = j
+        end
+        [1.0 * length(d)]
+    end
+end
 # A key converts only where its type is the table's: Julia finds a key of
 # another type by `isequal` and `hash`, not by conversion.
 @kernel other_key(x::Vector{Float64}) = begin
@@ -433,6 +456,8 @@ end
             Refused.other_key; want = :result, runtime)
     end
     @test_throws "tuples containing arrays" cpp_source(destructured; want = :result, runtime = :exceptions)
+    @test_throws "is an error message only, so it cannot be a key or value of a `Dict{String, Int64}`" cpp_source(
+        Refused.message_key; want = :result, runtime = :portable)
     @test_throws "is translated by the portable runtime" cpp_source(vector_message; want = :result,
                                                                    runtime = :exceptions)
 
@@ -441,7 +466,7 @@ end
         return
     end
 
-    @testset "values and errors ($runtime)" for (runtime, forms) in ((:portable, [BOTH; PORTABLE]), (:exceptions, BOTH))
+    @testset "values and errors ($runtime)" for (runtime, forms) in ((:portable, [BOTH; PORTABLE]), (:exceptions, [BOTH; EXCEPTIONS]))
         portable = runtime === :portable
         sources = [cpp_source(spec; want = :result, name, runtime) for (name, spec) in forms]
         portable || push!(sources, CHECKED, (checked(name) for (name, _) in forms)...)

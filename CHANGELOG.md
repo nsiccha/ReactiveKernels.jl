@@ -31,7 +31,9 @@ are recorded in the git history only.
 - A C++ `Dict` or `Set` may hold strings, and tuples with strings, as keys and
   values, in both runtimes. Keys compare by their UTF-8 bytes, as Julia's
   `isequal` compares strings, and sorted keys are in Julia's `isless` order.
-  In the portable runtime a string is a view of an input label or a literal.
+  In the portable runtime a string is a view of an input label or a literal;
+  a string computed there (`"c$(i)"`) is an error message only, and as a key
+  or value it raises `CppEmissionError`.
 - A portable message may interpolate any value, such as the vector of labels
   a check read (`"got $(labels)"`): the portable runtime reports an exception
   by its status and keeps the authored text. The exception runtime still
