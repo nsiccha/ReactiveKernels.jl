@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.88
+
+- A float that a `jax_source(...; float_type = Float32)` module computes with
+  no float operand but literals now has the module's float type: `ifelse` of
+  two float literals under a condition JAX traces (`ifelse(isfinite(x), 0.0,
+  NaN)`, also broadcast), and arithmetic of a literal with a `Bool` or an
+  integer vector (`(x > 0) * 0.5`, `(x > 0) / 2`, `k .* 0.5`, `k .+ 0.5`).
+  It was float64 under JAX's 64-bit mode, so as the value of a lazy branch's
+  arm it raised `TypeError: cond branches must have equal output types`: a
+  beta-binomial density was one such program. A `Float32` program's default
+  module types such a literal as float32 too, and a Float64 module's literals
+  are unchanged.
+- In every `jax_source` module, a reduction of integer or `Bool` entries that
+  reads an identity in place of padding or masked entries (a plate cell row's
+  `sum(r)`, `sum(r .> 0)` or `prod(r)`, a padded matrix's `sum(m; dims = 1)`,
+  `sum(k[i] for i in eachindex(k) if k[i] > 1)`) now gives an integer, as
+  Julia's does. Its float identity (`0.0`, `1.0`, `±jnp.inf`) made the value
+  a float, float64 under JAX's 64-bit mode, which a float32 module's lazy
+  branch refused beside a float32 arm. Float entries read the same identity
+  as before.
+
 ## 0.2.87
 
 - `prepare_nonallocating` with `type_stability = :error` no longer refuses a
