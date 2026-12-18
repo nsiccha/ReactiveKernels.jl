@@ -408,6 +408,35 @@ template<class I, class F> bool integer_float_compare(I i, F f, int op) {
 #endif
 """
 
+function _cpp_irrational_call(ctx, operation, args)
+    if operation in (+, *) && length(args) > 2
+        return foldl((left, right) -> _cpp_call(ctx, operation, Any[left, right]), args)
+    end
+    length(args) == 2 || return nothing
+    left, right = args
+    first_constant = left isa AbstractIrrational
+    constant, other = first_constant ? (left, right) : (right, left)
+    if operation in (+, -, *, /)
+        other_type = _cpp_operand_type(other)
+        scalar = other_type <: AbstractArray ? eltype(other_type) : other_type
+        scalar <: Real || return nothing
+        target = promote_type(typeof(constant), scalar)
+        target in (Float32, Float64) || return nothing
+        operands = Any[arg isa AbstractIrrational ? _cpp_literal(ctx, target(arg)) : arg for arg in args]
+        return _cpp_call(ctx, operation, operands)
+    end
+    operation in (<, <=, >, >=, ==, !=, isequal, isless) || return nothing
+    other isa AbstractIrrational && return _cpp_literal(ctx, operation(left, right))
+    other isa _CppValue && other.T in (Float32, Float64) || return nothing
+    if operation in (==, !=, isequal)
+        return _CppValue("(static_cast<void>($(other.code)), $(operation === (!=)))", Bool)
+    end
+    constant_less = xor(first_constant, operation in (>, >=))
+    bound = _cpp_literal(ctx, other.T(constant, constant_less ? RoundDown : RoundUp))
+    operands = constant_less ? Any[bound, other] : Any[other, bound]
+    _cpp_call(ctx, operation === isless ? isless : (<), operands)
+end
+
 function _cpp_mixed_comparison(ctx, f, values)
     f in (<, <=, >, >=, ==, !=) && length(values) == 2 || return nothing
     _cpp_mixed_signedness(values) || return _cpp_integer_float_comparison(ctx, f, values)

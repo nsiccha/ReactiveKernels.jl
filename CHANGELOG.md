@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.120
+
+`cpp_source` keeps `Float32` arithmetic with irrational constants such as
+`π` and `logtwo` in `Float32`, including inside a conditional. Comparisons
+distinguish the exact constant from its nearest `Float32` or `Float64`.
+
 ## 0.2.119
 
 - `(; a, b) = f(x)` is a `@kernel` statement of its own, in a plate cell or

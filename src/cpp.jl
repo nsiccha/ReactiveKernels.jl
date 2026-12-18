@@ -271,7 +271,6 @@ function _cpp_literal(ctx, x)
         # The text is known while translating: `*` joins literals there.
         return _CppValue(code, String, false, x)
     end
-    x isa AbstractIrrational && return _cpp_literal(ctx, Float64(x))
     return x
 end
 function _cpp_lookup(ctx, x::Symbol)
@@ -302,6 +301,7 @@ function _cpp_lookup(ctx, x::Symbol)
     _cpp_literal(ctx, v)
 end
 _cpp_value(ctx, x::_CppValue) = x
+_cpp_value(ctx, constant::AbstractIrrational) = _cpp_literal(ctx, Float64(constant))
 # A `Symbol` that a run-time operation reads (an element of `[:x, :g]`, an
 # argument interpolated into a message) is its name, as Julia prints it.
 function _cpp_value(ctx, x::Symbol)
@@ -808,8 +808,10 @@ struct _CppLastReads
     elements::Set{Symbol}
     fields::Dict{Symbol,Vector{Any}}
     sole::Dict{Symbol,Vector{Any}}
+    assigned_once::Set{Symbol}
 end
-_CppLastReads() = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), Dict{Symbol,Vector{Any}}())
+_CppLastReads(sole = Dict{Symbol,Vector{Any}}()) =
+    _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(), sole, Set{Symbol}())
 const _CPP_NO_LAST_READS = _CppLastReads()
 const _CPP_LAST_READS_KEY = gensym(:cpp_last_reads)
 _cpp_last_read_names(ctx) = get(ctx.locals, _CPP_LAST_READS_KEY, _CPP_NO_LAST_READS)
@@ -910,14 +912,14 @@ function _cpp_last_reads(body, params, callee_fields = nothing)
     shadowed(f) = f isa Symbol && (f in params || any(u -> u[1] === :assign, get(seen, f, ())))
     keys_of(use) = use[1] === :element ? (use[4] === nothing ? nothing : Any[use[4]]) :
         shadowed(use[4][1]) ? nothing : callee_fields(use[4]...)
-    reads = _CppLastReads(Set{Symbol}(), Set{Symbol}(), Dict{Symbol,Vector{Any}}(),
-                          _cpp_sole_elements(body, params))
+    reads = _CppLastReads(_cpp_sole_elements(body, params))
     for (name, uses) in seen
         if name in params
             region = nothing
             any(u -> u[1] === :assign, uses) && continue
         else
             length(uses) >= 2 && uses[1][1] === :assign && count(u -> u[1] === :assign, uses) == 1 || continue
+            push!(reads.assigned_once, name)
             region = uses[1][2]
             uses = uses[2:end]
         end
@@ -1238,7 +1240,8 @@ function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
     # type) is known while translating: later reads see the type, as they see
     # `eltype`'s, and no C++ local holds it.
-    if lhs isa Symbol && value isa Type && !haskey(ctx.declarations, lhs)
+    if lhs isa Symbol && !haskey(ctx.declarations, lhs) &&
+       (value isa Type || (value isa AbstractIrrational && lhs in _cpp_last_read_names(ctx).assigned_once))
         ctx.locals[lhs] = value
         return value
     end
@@ -2856,6 +2859,10 @@ function _cpp_call(ctx, f, args)
         called = _cpp_nothing_call(ctx, f, args)
         called === nothing || return called
     end
+    if any(arg -> arg isa AbstractIrrational, args)
+        result = _cpp_irrational_call(ctx, f, args)
+        result === nothing || return result
+    end
     library = _cpp_library_call(ctx, f, args)
     library === nothing || return library
     # `isequal(x)` is `Base.Fix2(isequal, x)`, as `==(x)` is (`_cpp_one_operand`).
@@ -3102,6 +3109,8 @@ function _cpp_call(ctx, f, args)
             "float operand representation for ", a.T, " is not translated yet")
         return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
+        f in (Float32, Float64) && only(args) isa AbstractIrrational &&
+            return _cpp_literal(ctx, f(only(args)))
         a = _cpp_value(ctx, only(args))
         (f === Int128 || a.T === Int128) && return _cpp_int128_conversion(ctx, f, a)
         convert = f <: Integer ? "rk_cpp::convert_integer" : "static_cast"
