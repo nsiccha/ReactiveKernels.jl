@@ -34,6 +34,7 @@ const SITE_PAGES = [
         "JAX host preparation" => "jax-host.md",
         "JAX translations" => "jax-translations.md",
         "Base operations in helpers" => "base-operations.md",
+        "Base operations in JAX helpers" => "jax-base-operations.md",
         "JAX runtime and derivatives" => "jax-runtime.md",
         "JAX runtime checks without host callbacks" => "jax-runtime-checks.md",
         "JAX plate layouts" => "jax-plate-layouts.md",

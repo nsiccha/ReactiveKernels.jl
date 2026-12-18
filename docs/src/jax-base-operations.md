@@ -1,0 +1,56 @@
+# Base operations in JAX helpers
+
+Base operations that an `@traceable` helper writes in plain Julia, as
+`jax_source` translates them into device code. This page continues
+[Base operations in helpers](base-operations.md) and
+[JAX translations](jax-translations.md).
+
+## Reductions, tests and stores
+
+In `jax_source` device code, `maximum(f, x)`, `minimum(f, x)` and
+`prod(f, x)` of an array reduce `f.(x)`, as `sum(f, x)` does. `all(p, x)` and
+`any(p, x)` test every entry for a predicate that is total and pure over
+numbers, `iszero`, `isfinite`, `isnan`, `isinf`, `signbit` or `!` of one;
+another predicate is refused because Julia stops at the first entry that
+decides the value. `signbit` and `isequal` of numbers translate
+(`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true), as do `eps(x)` of
+a float, `copysign(x, y)` of a signed integer `x` (a float `x` keeps its
+lowered translation) and `for j in a, i in b`, Julia's loop nest. XLA flushes
+subnormal floats to zero, so `eps` and the bits of a subnormal value can
+differ from Julia's there. `A .= x` and `A .op= x` of a local array of static
+shape, or of a fresh one (`Matrix{Float64}(undef, 2, 3) .= 0.5`), rebind `A`
+functionally, as `A[i] = v` does, with entries converted to its element type
+and a vector stored into a matrix as a column; `===` decides while tracing,
+on static values only. A data-dependent length (`repeat(1:n, 2)`, `collect(1:n)`,
+`Matrix{Float64}(undef, n, 2)`) keeps its stated refusal.
+
+## Reads outside an array in JAX
+
+From 0.2.95, `jax_source` translates the superposition cell of
+[Reads outside an array](base-operations.md#Reads-outside-an-array) too,
+with the same forms of `get` and `checkbounds`. A ragged row counts its own
+length, not its padding. Where the
+entry is a number, the module gathers one entry per cell and selects it or
+`default`; an index outside adds nothing to the array's gradient. Where the
+entry is a row or a record, and for `get(f, A, i)`, the read is a conditional.
+Prefer `get` to `checkbounds(Bool, A, i) ? A[i] : default` in a plate cell:
+`jax.vmap` copies the whole array for every cell of a conditional that reads
+it.
+
+`reduce(vcat, cells; init)` puts the vector `init` before the cells' entries
+and gives `init` when there are no cells, where `reduce(vcat, cells)` raises
+Julia's error.
+
+## Leading and trailing entries in JAX
+
+From 0.2.97, `jax_source` translates `first(v, n)` and `last(v, n)` of a
+vector, Base's first and last `min(n, length(v))` entries, and Julia's
+`ArgumentError` for a negative `n`. `n` comes from the shapes (`length(x)`),
+from an integer of the bound data, or from arithmetic on them, and the module
+writes no data length. A ragged row in a plate cell counts its own length.
+Base's definitions call `range` with keywords, which translates over
+integers: `range(start; length)`, `range(; stop, length)`, `range(; length)`,
+`range(start; stop)` and the forms with a `step` give the range
+`start:stop` or `start:step:stop` that Julia builds. A start, a stop and a
+length together build a floating-point range, which is refused, as are
+non-integer ends.
