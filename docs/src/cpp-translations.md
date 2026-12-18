@@ -146,29 +146,6 @@ both operands are evaluated, as in Julia.
 `oftype(x, y)` converts `y` to the type of the scalar `x` with `convert`'s
 checked integer conversion; like `zero(x)`, it reads only the type of `x`.
 
-`Int128` is an internal scalar of both runtimes (0.2.112 and later), so a
-range of `Int64` labels can be formed without overflow and converted back
-with a checked `Int`:
-
-```julia
-dense = Int128(maximum(labels)) - Int128(minimum(labels)) + 1 <= 4 * length(labels) + 64
-n = Int(Int128(maximum(labels)) - Int128(lo) + 1)   # InexactError beyond Int64
-```
-
-`Int128(x)` of an `Int64`, `Int32`, `UInt64`, `UInt32` or `Bool`, Int128
-literals, `+`, `-` and `*` (wrapping, as in Julia), comparisons, `&`, `|`,
-`xor`, `abs`, `min` and `max` are translated, and `Int(x)`, `Int32(x)`,
-`UInt64(x)`, `UInt32(x)` and `Bool(x)` of an Int128 are checked: a value
-outside the type is Julia's `InexactError`, status 7 of the portable
-runtime. The C++ type is `__int128`, a GCC and Clang extension declared with
-`__extension__`, so `-Wall -pedantic` stays quiet; MSVC has no 128-bit
-integer, and a source that uses one stops there with `#error`. The product
-is formed from 64-bit products, so a wasm32 link against wasi-libc alone
-needs no compiler-rt builtin. An Int128 does not cross the entry ABI and is
-not an element of an array or a table: an input, an output, a `Vector{Int128}`
-or a `Dict` keyed by Int128 raises `CppEmissionError`, as do `/`, `div`,
-`rem`, shifts and float operands of an Int128.
-
 ## Random draws
 
 `random_uniform`, `random_normal` and the other counter-based draws of

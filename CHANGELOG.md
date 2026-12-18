@@ -39,7 +39,7 @@ are recorded in the git history only.
   against wasi-libc alone needs no compiler-rt builtin. An Int128 does not
   cross the entry ABI and is not an element of an array or a table: such an
   input, output, `Vector{Int128}` or `Dict` key raises `CppEmissionError`
-  naming the port or type (`cpp-translations.md`).
+  naming the port or type (`cpp-tables.md`).
 
 ## 0.2.111
 

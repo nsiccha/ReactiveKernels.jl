@@ -83,6 +83,27 @@ A table, like a vector that grows ([C++ vectors that grow](cpp-growth.md)),
 is filled only through the name that made it. A second name (`e = d`) is
 refused, and a function the table is passed to may only read it.
 
+## Label ranges in Int128
+
+A dense table indexed by labels needs the range of its labels, which
+`maximum(labels) - minimum(labels) + 1` computes wrongly when it overflows
+`Int64`. From 0.2.112 `Int128` is an internal scalar of both runtimes, so
+`Int128(maximum(labels)) - Int128(minimum(labels)) + 1` has no overflow, and a
+checked `Int` of it is Julia's `InexactError` beyond `Int64` (status 7 of the
+portable runtime). The other translated operations are `Int128(x)` of an
+`Int64`, `Int32`, `UInt64`, `UInt32` or `Bool`, Int128 literals, `+`, `-` and
+`*` (wrapping, as in Julia), comparisons, `&`, `|`, `xor`, `abs`, `min` and
+`max`, and checked `Int32(x)`, `UInt64(x)`, `UInt32(x)` and `Bool(x)`.
+
+The C++ type is `__int128`, a GCC and Clang extension declared with
+`__extension__`, so `-Wall -pedantic` stays quiet. MSVC has no 128-bit
+integer, and a source that uses one stops there with `#error`. The product is
+formed from 64-bit products, so a wasm32 link against wasi-libc alone needs no
+compiler-rt builtin. An Int128 does not cross the entry ABI and is not an
+element of an array or a table: an input, an output, a `Vector{Int128}` or a
+`Dict` keyed by Int128 raises `CppEmissionError`, as do `/`, `div`, `rem`,
+shifts and float operands of an Int128.
+
 ## Local helpers that append
 
 A local function that appends to vectors of the function around it, or fills
