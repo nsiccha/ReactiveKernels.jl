@@ -322,10 +322,11 @@ end
 end
 
 @testset "cpp_source translates a method whose source a registered provider supplies" begin
-    # Without the provider's answer, a plain method has no C++ translation.
+    # Without the provider's answer, a plain method is read from its lowered
+    # code, which takes no loop: `provided_clamped`'s is refused.
     try
         PROVIDER_MODE[] = :off
-        @test_throws "has no C++ translation or captured source yet" cpp_source(
+        @test_throws "`provided_clamped` has loops or exception handlers" cpp_source(
             provided_calls; want = :total, name = :provided_calls)
         # A provider returns `nothing` or a `TraceableSource`; anything else
         # is an error, as in `jax_source`, not a silent fallback.

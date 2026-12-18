@@ -22,6 +22,34 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.111
+
+- `cpp_source` and `cpp_entry` read a plain helper that has no `@traceable`
+  source and no provider's source from its lowered code as Julia source, and
+  translate it as recorded source, as `jax_source` does: a function outside
+  Julia and the ReactiveKernels packages, called with positional arguments,
+  whose lowered code is straight-line or branches only forward. This replaces
+  0.2.94's statement-by-statement path, which took only straight-line code and
+  stopped at the first tuple or named tuple a helper built (`call to tuple ...
+  has no C++ translation`) and at a callee named through its module (`call to
+  getproperty with types Any[Module, Symbol]`). The methods a package
+  generates per size with a top-level `@eval` loop, one-line forwards to
+  another module's function (StanBlocks' `@deffun @juliacompat` methods, which
+  call `jcall` through the interpolated module), and helpers with
+  `a ? b : c`, `if`/`elseif` or an early return now translate, so a consumer no longer has to register their
+  source to export a kernel to C++. Branches stay lazy. A helper with a loop
+  or an exception handler still raises `CppEmissionError`, now naming the
+  loop. Both backends take the same lowered code (`_lowered_control`). See
+  [plain helpers](docs/src/cpp-functions.md#Dispatch-tags-and-plain-helpers)
+  (snag `rk-cpp-entry-rea-14fab8a5`).
+- A Vararg helper's trailing arguments read at a literal position
+  (`args[2]`) are read as they are, without building their tuple. Where the
+  helper reads them as one tuple that holds an array, the exception runtime
+  raises `CppEmissionError` as it does for the literal `(x, a)`, since its
+  tuples copy arrays that Julia's share; 0.2.94 copied them. Passing that
+  tuple on to a function that never reads it, as StanBlocks' `jcall` passes
+  its arguments to `_julia_result`, still translates in both runtimes.
+
 ## 0.2.110
 
 - `cpp_source` and `cpp_entry` translate `ismissing(x)` as a constant decided

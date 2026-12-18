@@ -11504,29 +11504,10 @@ function _jax_lowered_call_body(ctx::_JaxContext, f, args::Vector{_PyVal}, types
     end
     length(infos) == 1 || return nothing
     ci = only(infos)
-    # Inspect only reachable instructions: lowering can leave a jump after
-    # a return. Forward jumps are ordinary acyclic joins; each returning
-    # region follows them without unrolling a data-dependent loop.
-    pending, visited = [1], Set{Int}()
-    cyclic_or_exceptional = false
-    writes = false
-    while !isempty(pending)
-        i = pop!(pending)
-        i in visited && continue
-        1 <= i <= length(ci.code) || continue
-        push!(visited, i)
-        st = ci.code[i]
-        call = Meta.isexpr(st, :(=)) ? st.args[2] : st
-        writes |= Meta.isexpr(call, :call) && call.args[1] isa GlobalRef &&
-                  call.args[1].name === :materialize!
-        if st isa Core.GotoNode || st isa Core.GotoIfNot
-            dest = Int(st isa Core.GotoNode ? st.label : st.dest)
-            cyclic_or_exceptional |= dest <= i
-            push!(pending, dest)
-        end
-        cyclic_or_exceptional |= st isa Expr && st.head in (:enter, :leave, :pop_exception)
-        st isa Core.ReturnNode || st isa Core.GotoNode || push!(pending, i + 1)
-    end
+    # Forward jumps are ordinary acyclic joins; each returning region follows
+    # them without unrolling a data-dependent loop. `cpp_source` reads the
+    # same code (`_lowered_source`).
+    (; cyclic_or_exceptional, writes) = _lowered_control(ci)
     cyclic_or_exceptional &&
         _jax_error("the function `", f, "` has loops or branches, so its lowered code is ",
                    "not translated", _jax_where(ctx), ". Define it with `@traceable` (its ",

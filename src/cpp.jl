@@ -2563,6 +2563,9 @@ end
 
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    # Only a package's function takes trailing arguments it may not read.
+    any(a -> a isa _CppTrailing, args) && !_cpp_package_function(f) &&
+        foreach(a -> a isa _CppTrailing && _cpp_value(ctx, a), args)
     table = _cpp_table_call(ctx, f, args)
     table === nothing || return table
     f === zip && return _cpp_zip(ctx, args)
@@ -2913,8 +2916,6 @@ function _cpp_call(ctx, f, args)
         constructed = _cpp_construct(ctx, f, args)
         constructed === nothing || return constructed
     end
-    lowered = _cpp_lowered_call(ctx, f, args)
-    lowered === nothing || return lowered
     _cpp_error(ctx, "call to `$f` with types ", _cpp_argtypes(args),
                " has no C++ translation or captured source yet")
 end
@@ -3044,7 +3045,10 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
         # keyword call by its positional argument types alone.
         source === nothing && (source = _provided_source(f, argtypes))
     end
+    lowered = source === nothing && isempty(kw) && all(T -> T isa Type, argtypes) &&
+        (source = _cpp_lowered_source(ctx, f, argtypes)) !== nothing
     source === nothing && return nothing
+    lowered && return _cpp_lowered_call(ctx, f, args, argtypes, source)
     names, body, mod = source[1:3]
     length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
     length(source) >= 9 && !isempty(source[9]) && return _cpp_default_forward(ctx, f, source, args, kw)
@@ -3064,6 +3068,82 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     result = _cpp_lambda(ctx, body; locals, mod, captures = nothing, arguments)
     pop!(ctx.stack)
     result
+end
+
+# A function of a package, neither Julia's nor ReactiveKernels': its
+# translation is its recorded, provided or lowered source, never one of
+# Julia's or this package's own.
+_cpp_package_function(f) = f isa Function && Base.issingletontype(typeof(f)) && !_jax_internal_function(f)
+
+# A Vararg method's trailing arguments that its lowered code reads as one
+# tuple holding an array, in the exception runtime. That runtime's tuples copy
+# their arrays, which Julia's share, so it builds none (the literal refuses
+# likewise). It is passed on to a package's function, whose source may never
+# read it, as StanBlocks' `jcall` passes its arguments to `_julia_result`,
+# which returns the result alone; any read of it refuses.
+struct _CppTrailing
+    values::Tuple
+end
+_cpp_operand_type(x::_CppTrailing) = Tuple{map(_cpp_operand_type, x.values)...}
+_cpp_value(ctx, ::_CppTrailing) = _cpp_error(ctx, "tuples containing arrays require reference-preserving ",
+    "storage, not translated yet: the trailing arguments of a Vararg method, read as one tuple, ",
+    "hold an array (`runtime = :portable` holds them)")
+
+# A plain helper with no recorded or provided source, outside Julia and
+# ReactiveKernels: its method's lowered code read as source
+# (`_lowered_source`), the code `jax_source` translates too. `nothing` for
+# any other callable, which keeps its own translation or refusal.
+function _cpp_lowered_source(ctx, f, argtypes)
+    _cpp_package_function(f) || return nothing
+    source = get!(() -> _lowered_source(f, argtypes), ctx.helpers.cache,
+                  (:lowered_source, f, Tuple(argtypes)))
+    source isa String && _cpp_error(ctx, source, ". Define it with `@traceable` (its authored ",
+                                    "body is translated) or author it as a kernel; for a method a ",
+                                    "package generates, the package supplies its source with ",
+                                    "`ReactiveKernels.register_source_provider!`")
+    source
+end
+function _cpp_lowered_call(ctx, f, args, argtypes, (names, body, mod, trailing))
+    # A body that returns one of its arguments as it is, as StanBlocks'
+    # `_julia_result(scope, f, args, result) = result` does, is that argument,
+    # as `identity` is: the caller's value itself, which Julia returns, not a
+    # copy, and its storage stays the caller's.
+    if body isa Symbol
+        i = findfirst(==(body), names)
+        i === nothing || return args[i]
+    end
+    calls = get!(() -> Any[], ctx.helpers.cache, :lowered_calls)
+    key = (f, Tuple(argtypes))
+    key in calls && _cpp_error(ctx, "the function `", f, "` calls itself with argument types ",
+                               _cpp_argtypes(args), " in its lowered code, which has no C++ translation")
+    push!(calls, key)
+    try
+        _cpp_take_pending!(ctx, f, args)
+        push!(ctx.stack, string(f))
+        # Trailing arguments read as one tuple are that tuple's literal, except
+        # where the exception runtime could not hold it (`_CppTrailing`).
+        deferred = nothing
+        if trailing !== nothing
+            whole, rest = trailing
+            values = Any[arg for (name, arg) in zip(names, args) if name in rest]
+            if !_cpp_is_portable(ctx) && any(v -> v isa _CppValue && _stored_array(v.T), values)
+                deferred = whole => _CppTrailing(Tuple(values))
+            else
+                body = Expr(:block, Expr(:(=), whole, Expr(:tuple, rest...)), body)
+            end
+        end
+        # An argument the code never reads, such as a Vararg method's trailing
+        # `_...`, gets no local: -Wall reports an unread one.
+        read = Pair{Symbol,Any}[name => arg for (name, arg) in zip(names, args)
+                                if _kernel_mentions_any(body, Set([name]))]
+        deferred === nothing || push!(read, deferred)
+        result = _cpp_lambda(ctx, body; locals = Dict{Symbol,Any}(read), mod,
+                             captures = nothing, arguments = Symbol[first(r) for r in read])
+        pop!(ctx.stack)
+        result
+    finally
+        pop!(calls)
+    end
 end
 
 # The recorded source of an `@traceable` method with keyword formals that
