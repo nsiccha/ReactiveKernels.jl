@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.122
+
+- In a `prepare_nonallocating` plate whose cells return arrays, a cell that
+  reads a strided row with a `@simd` loop, such as `coefficients[b, :]` of a
+  matrix with more than one row summed by a helper's `@simd` loop, is faster.
+  - **Results.** The plate stores each cell's result as the cell returns it,
+    instead of copying it into an array of its own: the buffer the row is
+    packed into is one no reader returns. The copy took 5-12% of the value
+    and of the gradient.
+  - **Short rows.** The value reads a row shorter than 32 entries in place and
+    packs a longer one into the cell's reused buffer, choosing on each call by
+    the row's length. The gradient packs every such row: holding both reads
+    made it slower than packing alone.
+  - Against 0.2.114, whose non-allocating code 0.2.121 keeps unchanged, for
+    200 cells and rows of 16 to 256 entries on two CPUs, the value takes
+    0.82-0.98 of the time and the gradient 0.84-0.99. Warm calls allocate as
+    before. A row read in place may round its sum
+    differently; gradients agree to rounding.
+
 ## 0.2.121
 
 `cpp_source` keeps `Float32` arithmetic with irrational constants such as
