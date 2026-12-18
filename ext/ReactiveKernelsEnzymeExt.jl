@@ -759,53 +759,6 @@ function _enzyme_derivative_report(f)
     ReactiveKernels.ADDerivativeReport(report.value, report.derivatives)
 end
 
-# ------------------------------------------ the vector softplus of a vector loop
-
-# Whether the loaded Enzyme carries dogfood repair `simd_known_math_adjoints`
-# (libEnzyme 126d4f11 and later). With it, Enzyme's Reverse sums the adjoints
-# of scalars that every row of a `@simd` loop uses, through calls of known
-# math functions, as vector code. Without it those sums stay scalar.
-_simd_known_math_adjoints() =
-    isdefined(Enzyme, :has_dogfood_repair) &&
-    Enzyme.has_dogfood_repair(:simd_known_math_adjoints)
-
-# Where the loaded Enzyme carries the repair, native Enzyme differentiates the
-# vector softplus recipe itself, not the rule object (`_vector_softplus_enzyme`,
-# src/shared_softplus.jl).
-#
-# The choice is a method, so it is fixed when this image is built. Defining it
-# in `__init__` would take `Core.eval`. Reading a flag in the method would put
-# a branch in every row of the loop.
-#
-# This image is rebuilt whenever Enzyme's or Enzyme_jll's image is. Enzyme_jll
-# reads its libEnzyme path preferences at compile time. So the answer here is
-# the loaded library's, and `__init__` checks it (`_check_vector_softplus`).
-const _VECTOR_SOFTPLUS_RECIPE = _simd_known_math_adjoints()
-if _VECTOR_SOFTPLUS_RECIPE
-    @inline ReactiveKernels._vector_softplus_enzyme(x::Float64) =
-        ReactiveKernels._vector_softplus_recipe(x)
-    @inline ReactiveKernels._vector_softplus_nonpositive_enzyme(x::Float64) =
-        ReactiveKernels._vector_softplus_nonpositive_value(x)
-end
-
-# A process whose Enzyme answers otherwise than when this image was built: a
-# dogfood checkout's repair registry changed without a rebuild of Enzyme.
-# The gradients stay correct. Only the speed of a vector loop's softplus
-# differs from what the loaded Enzyme allows.
-function _check_vector_softplus()
-    loaded = _simd_known_math_adjoints()
-    loaded == _VECTOR_SOFTPLUS_RECIPE && return nothing
-    @warn "ReactiveKernels' Enzyme extension was built for an Enzyme " *
-          (_VECTOR_SOFTPLUS_RECIPE ? "with" : "without") *
-          " dogfood repair `simd_known_math_adjoints`, and the loaded Enzyme " *
-          (loaded ? "carries" : "lacks") * " it. Native Enzyme " *
-          (_VECTOR_SOFTPLUS_RECIPE ?
-           "differentiates the vector softplus recipe itself, about four times slower without the repair." :
-           "keeps the softplus rule in vector loops, where the recipe would be faster.") *
-          " Rebuild the extension's image (for example, touch Enzyme's source) to match." maxlog = 1
-    nothing
-end
-
 # Every answer is fixed for the process: it depends on the loaded Enzyme's
 # Julia source and, for `overwritten_reachable_data`, the libEnzyme it loaded.
 function __init__()
@@ -817,7 +770,6 @@ function __init__()
     ReactiveKernels._DERIVATIVE_REPORT_REACHABILITY[] =
         isdefined(Enzyme, :has_dogfood_repair) &&
         Enzyme.has_dogfood_repair(:derivative_report_reachability)
-    _check_vector_softplus()
     nothing
 end
 

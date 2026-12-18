@@ -131,53 +131,13 @@ end
     end
 end
 
-# The vector softplus recipe is what native Enzyme differentiates in a vector
-# loop where the loaded Enzyme carries dogfood repair
-# `simd_known_math_adjoints` (`_vector_softplus_call`). Its values are the
-# primal's, `_vector_softplus_value`. Its ordinary derivative is the logistic
-# at either signed zero, also in the logistic logarithm's spelling
-# `-softplus(-x)` and in a plate cell's `-softplus(ifelse(y, -e, e))`, where the
-# compiler folds `abs(ifelse(y, -e, e))` to `abs(e)`. The primal's kinks at
-# zero gave `3/2` or `1/2` there, not `1/2` or `-1/2`, so a linear predictor of
-# zero got a wrong gradient.
-@testset "ordinary differentiation of the vector softplus recipe" begin
-    RKS = ReactiveKernels
-    f = RKS._vector_softplus_recipe
-    spelled = RKS._vector_softplus_value
-    grid = (range(-800.0, 800.0; length = 4_001)..., -745.2, -40.0, -37.0, -1.0, -eps(),
-            prevfloat(0.0), -0.0, 0.0, nextfloat(0.0), eps(), 1.0, 33.9, 34.0, 40.0, 700.0,
-            1e300, -1e300, -Inf, Inf)
-    @test all(x -> f(x) === spelled(x), grid)
-    @test isnan(f(NaN))
-    for x in (-Inf, -1000.0, -40.0, -1.0, -eps(), prevfloat(0.0), -0.0, 0.0, nextfloat(0.0),
-              eps(), 1.0, 34.0, 40.0, 1000.0, Inf)
-        reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f),
-                                  Enzyme.Active, Enzyme.Active(x))
-        forward = only(Enzyme.autodiff(Enzyme.Forward, Enzyme.Const(f), Enzyme.Duplicated(x, 1.0)))
-        dref = setprecision(BigFloat, 512) do
-            Float64(inv(1 + exp(-BigFloat(x))))
-        end
-        @test reverse[2] === f(x)
-        @test reverse[1][1] ≈ dref rtol = 1e-12
-        @test forward ≈ dref rtol = 1e-12
-    end
-    logistic_log(x) = -f(-x)
-    for x in (-0.0, 0.0)
-        @test Enzyme.autodiff(Enzyme.Reverse, logistic_log, Enzyme.Active(x))[1][1] ≈ 0.5 rtol = 1e-12
-    end
-    cell(y, e) = -f(ifelse(y, -e, e))
-    for y in (true, false), e in (-0.0, 0.0)
-        @test Enzyme.autodiff(Enzyme.Reverse, cell, Enzyme.Const(y), Enzyme.Active(e))[1][2] ≈
-              (y ? 0.5 : -0.5) rtol = 1e-12
-    end
-end
-
-# Which derivative native Enzyme takes where a vector loop calls the softplus
-# (`_vector_softplus_call`). Where the loaded Enzyme carries dogfood repair
-# `simd_known_math_adjoints`, it differentiates the vector recipe and calls no
-# rule. Any other Enzyme calls the rule `_vector_softplus`, as before. This is
-# the requirement of decision `1f13o16` (ReactiveKernels:flatppl-gap, option 1):
-# the rule stays only where the loaded Enzyme lacks the repair.
+# What native Enzyme differentiates where a vector loop calls the softplus
+# (`_vector_softplus_call`) or its nonpositive twin: the rules, on every Enzyme.
+# Their derivatives are the logistic, in a `@simd` loop, at either signed zero,
+# in the logistic logarithm's spelling `-softplus(-x)` and in a plate cell's
+# `-softplus(ifelse(y, -e, e))`, where the compiler folds
+# `abs(ifelse(y, -e, e))` to `abs(e)`. Enzyme differentiating the value's
+# `max` and `abs` there gave `3/2` or `1/2`, not `1/2` or `-1/2`.
 function softplus_loop_sum(f::F, x::Vector{Float64}) where {F}
     total = 0.0
     @inbounds @simd for i in eachindex(x)
@@ -191,46 +151,39 @@ function softplus_loop_gradient(f, x)
                     Enzyme.Const(f), Enzyme.Duplicated(x, dx))
     dx
 end
-@testset "native Enzyme differentiates the vector recipe where the repair is loaded" begin
+@testset "native Enzyme differentiates the vector softplus rules" begin
     RKS = ReactiveKernels
-    extension = Base.get_extension(RKS, :ReactiveKernelsEnzymeExt)
-    repaired = isdefined(Enzyme, :has_dogfood_repair) &&
-               Enzyme.has_dogfood_repair(:simd_known_math_adjoints)
-    @test extension._VECTOR_SOFTPLUS_RECIPE == repaired
-    @test which(RKS._vector_softplus_enzyme, Tuple{Float64}).module === (repaired ? extension : RKS)
+    f = RKS._vector_softplus_call
     x = collect(range(-30.0, 30.0; length = 4_001))
-    # Outside a derivative, the call is the rule's value.
-    @test all(v -> RKS._vector_softplus_call(v) === RKS._vector_softplus(v), x)
-    called = softplus_loop_gradient(RKS._vector_softplus_call, x)
-    rule = softplus_loop_gradient(RKS._vector_softplus, x)
-    recipe = softplus_loop_gradient(RKS._vector_softplus_recipe, x)
-    # The two derivatives differ in the last bits of some rows, so the
-    # comparison below tells them apart.
-    @test rule != recipe
-    @test called == (repaired ? recipe : rule)
+    @test all(v -> f(v) === RKS._vector_softplus(v), x)
+    called = softplus_loop_gradient(f, x)
     @test all(i -> isapprox(called[i], logistic(x[i]); rtol = 1e-12), eachindex(x))
-end
-
-# The softplus of an argument that is never positive takes the same choice. Its
-# recipe is its value, smooth up to and including zero.
-@testset "native Enzyme differentiates the nonpositive recipe where the repair is loaded" begin
-    RKS = ReactiveKernels
-    extension = Base.get_extension(RKS, :ReactiveKernelsEnzymeExt)
-    repaired = extension._VECTOR_SOFTPLUS_RECIPE
-    @test which(RKS._vector_softplus_nonpositive_enzyme, Tuple{Float64}).module ===
-          (repaired ? extension : RKS)
+    for v in (-Inf, -1000.0, -40.0, -1.0, -eps(), prevfloat(0.0), -0.0, 0.0, nextfloat(0.0),
+              eps(), 1.0, 34.0, 40.0, 1000.0, Inf)
+        dref = setprecision(() -> Float64(inv(1 + exp(-BigFloat(v)))), BigFloat, 512)
+        reverse = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(f),
+                                  Enzyme.Active, Enzyme.Active(v))
+        @test reverse[2] === f(v)
+        @test reverse[1][1] ≈ dref rtol = 1e-12
+    end
+    logistic_log(v) = -f(-v)
+    for v in (-0.0, 0.0)
+        @test Enzyme.autodiff(Enzyme.Reverse, logistic_log, Enzyme.Active(v))[1][1] ≈ 0.5 rtol = 1e-12
+    end
+    cell(y, e) = -f(ifelse(y, -e, e))
+    for y in (true, false), e in (-0.0, 0.0)
+        @test Enzyme.autodiff(Enzyme.Reverse, cell, Enzyme.Const(y), Enzyme.Active(e))[1][2] ≈
+              (y ? 0.5 : -0.5) rtol = 1e-12
+    end
+    g = RKS._vector_softplus_nonpositive_call
     x = -collect(range(0.0, 30.0; length = 4_001))
-    @test all(v -> RKS._vector_softplus_nonpositive_call(v) === RKS._vector_softplus_nonpositive(v), x)
-    called = softplus_loop_gradient(RKS._vector_softplus_nonpositive_call, x)
-    rule = softplus_loop_gradient(RKS._vector_softplus_nonpositive, x)
-    recipe = softplus_loop_gradient(RKS._vector_softplus_nonpositive_value, x)
-    @test rule != recipe
-    @test called == (repaired ? recipe : rule)
+    @test all(v -> g(v) === RKS._vector_softplus_nonpositive(v), x)
+    called = softplus_loop_gradient(g, x)
     @test all(i -> isapprox(called[i], logistic(x[i]); rtol = 1e-12), eachindex(x))
     for v in (-Inf, -1000.0, -745.2, -40.0, -1.0, -eps(), prevfloat(0.0), -0.0, 0.0)
         dref = setprecision(() -> Float64(inv(1 + exp(-BigFloat(v)))), BigFloat, 512)
-        @test Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(RKS._vector_softplus_nonpositive_value),
-                              Enzyme.Active, Enzyme.Active(v))[1][1] ≈ dref rtol = 1e-12
+        @test Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(g), Enzyme.Active,
+                              Enzyme.Active(v))[1][1] ≈ dref rtol = 1e-12
     end
 end
 
