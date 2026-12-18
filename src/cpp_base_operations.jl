@@ -197,6 +197,21 @@ function _cpp_repeat_keywords(ctx, args, kw)
                    " is not translated yet; of a vector or a unit range with integer counts it is")
     _cpp_call(ctx, _cpp_repeat_counts, Any[x, k, m])
 end
+# `first(v, n)` and `last(v, n)` of a vector: its first or last
+# `min(n, length(v))` entries in a fresh vector, the slices Base's definitions
+# take (`v[range(begin; length = m)]`, `v[range(; stop = lastindex(v),
+# length = m)]`); a negative count is Julia's ArgumentError. A ragged row
+# counts its own length.
+const _CPP_NEGATIVE_COUNT = "Number of elements must be nonnegative"
+@_record_source function _cpp_leading(v, n)
+    n >= 0 || throw(ArgumentError(_CPP_NEGATIVE_COUNT))
+    return v[1:min(n, length(v))]
+end
+@_record_source function _cpp_trailing(v, n)
+    n >= 0 || throw(ArgumentError(_CPP_NEGATIVE_COUNT))
+    k = length(v)
+    return v[(k - min(n, k) + 1):k]
+end
 # `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix: a matrix with one row
 # (`d == 1`) or one column (`d == 2`), each entry its column's or row's
 # entries combined in index order from the operation's identity, as Julia's
@@ -314,6 +329,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
+    elseif f in (first, last) && length(args) == 2 && _cpp_indexed(args[1])
+        return _cpp_end_entries(ctx, f, _cpp_value.(Ref(ctx), args)...)
     elseif f === push!
         _cpp_error(ctx, _CPP_PUSH_TARGET)
     elseif f isa Type && f <: Array && length(args) == 1 && _cpp_indexed(args[1])
@@ -388,6 +405,17 @@ function _cpp_end_entry(ctx, f, x)
     x = _cpp_matrix_operand!(ctx, x)
     index = f === first ? _cpp_literal(ctx, Int64(1)) : _CppValue("rk_cpp::length($(x.code))", Int64)
     _cpp_call(ctx, getindex, Any[x, index])
+end
+
+# `first(v, n)` and `last(v, n)` of a numerical vector (`_cpp_leading`,
+# `_cpp_trailing`). A range would keep its type in Julia, and a matrix gives
+# its leading entries in column-major order; neither is translated yet.
+function _cpp_end_entries(ctx, f, v, n)
+    v.T <: AbstractVector && !(v.T <: AbstractRange) && eltype(v.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "`", f, "(v, n)` of a ", v.T, " is not translated yet; of a numerical vector it is")
+    n.T isa Type && n.T <: Integer || _cpp_error(ctx, "`", f, "(v, n)` with a count of type ", n.T,
+        " has no method in Julia; the count is an integer")
+    _cpp_call(ctx, f === first ? _cpp_leading : _cpp_trailing, Any[v, n])
 end
 
 # `Vector(x)`, `Matrix(A)` and `Array(x)`, or with an element type

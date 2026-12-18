@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.116
+
+- `cpp_source` (both runtimes) translates `first(v, n)` and `last(v, n)` of a
+  numerical vector: a fresh vector of its first or last `min(n, length(v))`
+  entries, with Julia's `ArgumentError` for a negative `n` (status 1 in the
+  portable runtime). `n` is any integer value: an input, a length such as
+  `length(steps)`, or arithmetic on either, and a ragged row in a plate cell
+  counts its own length. BayesianRegressionModels' intrinsic second-order
+  walk, `rw(t; order = 2, sum_to_zero = true)`, takes `first(transformed, n)`
+  and `last(differences, n - 2)`; its C++ export stopped with "call to
+  `first` with types Any[Vector{Float64}, Int64] has no C++ translation".
+  Static Enzyme differentiates the entries taken (measured with an LLVM 21
+  plugin of dogfood libEnzyme `d4ea6e59`). Of a range or a matrix the calls
+  are refused by name.
+
 ## 0.2.115
 
 - `cpp_entry` and `cpp_source` take a categorical column, a CategoricalArrays

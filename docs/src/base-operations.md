@@ -79,6 +79,11 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   array has none (status 3). `Vector(x)`, `Array(x)` and `Matrix(A)`, or with
   an element type `Vector{Float64}(x)`, give a fresh array of the entries; one
   the type cannot hold is an `InexactError` (status 7).
+- `first(v, n)` and `last(v, n)` of a numerical vector (0.2.116 and later)
+  give a fresh vector of its first or last `min(n, length(v))` entries, and a
+  negative `n` is Julia's `ArgumentError` (status 1). `n` is any integer: an
+  input, a length such as `length(steps)` or arithmetic on one, and a ragged
+  row counts its own length. Of a range or a matrix they are refused.
 - `push!(out, x)` lengthens a local vector of numbers, as a statement of its
   own (0.2.85 and later); [C++ vectors that grow](cpp-growth.md) says which
   vectors may grow. `append!`, `pop!` and other calls that change an
