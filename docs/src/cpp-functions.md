@@ -40,3 +40,41 @@ one that a condition on runtime values selects, and one in a local that also
 holds another value. It also names a body that assigns a local of the scope
 around it, a destructured, optional, keyword or splatted parameter, and a call
 with other argument counts or types than the function declares.
+
+## Dispatch tags and plain helpers
+
+A struct without fields, such as `Val{:+}()` or a package's `struct Columns
+end`, is a dispatch tag: `Tag()` constructs it in both runtimes (0.2.94 and
+later), and the methods it selects are translated, as `jax_source` does. Its
+type alone represents it, so it costs nothing at run time. A tag that stands
+alone as a statement, such as `(Val{:+}(); x)`, is dropped, as Julia drops it.
+
+A plain function of a package that has no C++ translation and no recorded or
+provided source is translated from its lowered code when that code has no
+branch and no loop, as `jax_source` translates such a helper. StanBlocks'
+`jcall(Val{:+}(), scope, a, b)`, through which a `@deffun` body calls each
+function, is one: its callee is a global of a module the scope's type names
+(`getglobal(M, name)`), and it passes its trailing arguments on with
+`f(args...)`. A function of Julia, a standard library or ReactiveKernels
+keeps its own translation. A helper with a branch or a loop, and one that
+calls itself with the same argument types, raise `CppEmissionError`: author
+it with `@traceable`, or supply its source with a provider.
+
+## Symbols
+
+A `Symbol` that a run-time operation reads is its name, as Julia prints it
+(0.2.94 and later). A vector of symbols, such as the column names
+`[:x, :group, :axis]` a data check holds, is a vector of those names. An
+element read at a run-time position can be passed to helpers that declare
+`::Symbol` and interpolated into an error message, which the exception
+runtime prints as Julia does.
+
+## Loops over tuples
+
+A `for` loop over a tuple, such as the tuple of columns a data check
+iterates, runs its body once per element with that element's type (0.2.94
+and later), so its elements may differ in type. A tuple's length is part of
+its type, not data, so the loop is unrolled: the tuple is evaluated once and
+each element is bound in a scope of its own, as Julia scopes each iteration.
+A loop over a tuple of unknown length, and a `break`, `continue` or `return`
+that leaves a loop over a tuple, raise `CppEmissionError`.

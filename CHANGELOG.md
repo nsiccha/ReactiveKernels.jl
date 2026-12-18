@@ -22,6 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.94
+
+- `cpp_source` and `cpp_entry` translate a dispatch tag, a struct without
+  fields constructed as `Tag()` (`Val{:+}()`, ReactiveKernelsPPL's
+  `_SliceCols()`), which raised `CppEmissionError` ("call to `Val{:+}` with
+  types Any[] has no C++ translation"). A tag alone in a statement is dropped,
+  as Julia drops it.
+- A plain package function with no C++ translation and no recorded or provided
+  source is translated from its lowered code when that code has no branch and
+  no loop, as `jax_source` does. StanBlocks' `jcall(Val{:f}(), scope, args...)`
+  dispatcher, through which `@deffun` bodies call every function, is one.
+  Helpers with branches or loops are still refused, with the same message.
+- `cumsum(A; dims)` of a numerical matrix is translated: it adds along `dims`
+  one entry after another, as Julia does, and copies for a larger `dims`.
+- A `Symbol` that a run-time operation reads is its name: a vector of column
+  names such as `[:x, :group]`, read at any position, passed to a `::Symbol`
+  argument or interpolated into an error message, no longer raises "a
+  compile-time value `x` reached a numerical operand".
+- A `for` loop over a tuple whose elements may differ in type, such as the
+  tuple of columns BayesianRegressionModels' ragged-row checks iterate, runs
+  its body once per element. It emitted a C++ range loop over a `std::tuple`,
+  which does not compile. A `break`, `continue` or `return` that leaves such
+  a loop raises `CppEmissionError`.
+
 ## 0.2.93
 
 - Under `prepare_nonallocating`, a `@traceable` helper that fills a fresh

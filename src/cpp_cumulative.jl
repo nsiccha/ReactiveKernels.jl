@@ -4,8 +4,9 @@ function _cpp_cumsum(ctx, args, kw)
     length(args) == 1 && (isempty(kw) || length(kw) == 1 && first(only(kw)) === :dims) ||
         _cpp_error(ctx, "cumsum expects one vector and an optional dims keyword")
     a = _cpp_value(ctx, only(args))
+    a.T <: AbstractMatrix && eltype(a.T) in _CPP_SCALAR_TYPES && return _cpp_cumsum_matrix(ctx, a, kw)
     a.T <: AbstractVector && eltype(a.T) in _CPP_SCALAR_TYPES ||
-        _cpp_error(ctx, "cumsum of ", a.T, " is not translated yet; of a numerical vector is")
+        _cpp_error(ctx, "cumsum of ", a.T, " is not translated yet; of a numerical vector or matrix is")
     d = isempty(kw) ? _cpp_literal(ctx, Int64(1)) : last(only(kw))
     d isa _CppValue && d.T <: Integer || _cpp_error(ctx, "cumsum dims must be an integer")
     T = Base.promote_op(Base.add_sum, eltype(a.T), eltype(a.T))
@@ -25,6 +26,43 @@ function _cpp_cumsum(ctx, args, kw)
     code = _cpp_wrap(ctx, child.lines, Vector{T})
     push!(ctx.ownership.fresh, code)
     _CppValue(code, Vector{T}, true)
+end
+
+# `cumsum(A; dims = d)` of a numerical matrix. Julia's `_accumulate!` adds the
+# entries of each column (`d = 1`) or row (`d = 2`) one after another, not
+# pairwise as for a vector, and copies `A` for a larger `d`. Its first entry is
+# converted to the sum's type, as `reduce_first` converts it, and integers wrap.
+function _cpp_cumsum_matrix(ctx, a, kw)
+    isempty(kw) && _cpp_error(ctx, "cumsum of a matrix requires `dims`, as Julia's does")
+    d = last(only(kw))
+    d isa _CppValue && d.T <: Integer || _cpp_error(ctx, "cumsum dims must be an integer")
+    T = Base.promote_op(Base.add_sum, eltype(a.T), eltype(a.T))
+    type = _cpp_array_element(ctx, T)
+    push!(ctx.features, :matrix)
+    child = _cpp_subcontext(ctx)
+    input, dim, rows, cols, out, i, j, entry = (_cpp_name!(ctx, s) for s in
+        (:cumsum_input, :cumsum_dim, :cumsum_rows, :cumsum_cols, :cumsum_output, :cumsum_row,
+         :cumsum_column, :cumsum_entry))
+    _cpp_line!(child, "const auto& $input = $(a.code);")
+    _cpp_line!(child, "const int64_t $dim = $(d.code);")
+    _cpp_guard!(child, "$dim < 1", 1, "std::invalid_argument(\"RK cumsum dimension\")")
+    source = _CppValue(input, a.T)
+    _cpp_line!(child, "const int64_t $rows = $(_cpp_array_extent(source, 1));")
+    _cpp_line!(child, "const int64_t $cols = $(_cpp_array_extent(source, 2));")
+    _cpp_line!(child, "auto $out = rk_cpp::filled_matrix<$type>($rows, $cols, $type{});")
+    # Columns outermost, so a row's previous entry is written before it is read.
+    _cpp_line!(child, "for (int64_t $j = 1; $j <= $cols; ++$j) {")
+    _cpp_line!(child, "for (int64_t $i = 1; $i <= $rows; ++$i) {")
+    _cpp_line!(child, "const $type $entry = static_cast<$type>($(_cpp_broadcast_read(source, (i, j)).code));")
+    previous = "rk_cpp::at($out, $dim == 1 ? $i - 1 : $i, $dim == 1 ? $j : $j - 1)"
+    sum = T <: Integer ? "rk_cpp::add<$type>($previous, $entry)" : "$previous + $entry"
+    _cpp_store!(child, out, "$i, $j", "(($dim == 1 && $i > 1) || ($dim == 2 && $j > 1)) ? $sum : $entry")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "}")
+    _cpp_line!(child, "return $out;")
+    code = _cpp_wrap(ctx, child.lines, Matrix{T})
+    push!(ctx.ownership.fresh, code)
+    _CppValue(code, Matrix{T}, true)
 end
 
 # The notice of the adapted accumulation, retained by the maintainer C exporter.

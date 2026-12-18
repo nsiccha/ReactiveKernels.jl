@@ -11,7 +11,7 @@ end
 # ownership, owned arrays are call storage and borrowed arrays are views.
 function _cpp_portable_type(T, owned)
     _cpp_exception_info(T) === nothing || return "int"
-    _cpp_julia_type(T) === String && return "std::string_view"
+    _cpp_textual(T) && return "std::string_view"
     _cpp_is_record(T) && return "std::tuple<" * join(
         (_cpp_record_type(T, i) === Nothing ? "std::nullptr_t" :
          _cpp_portable_type(_cpp_record_type(T, i), _cpp_field_owned(owned, i)) for i in eachindex(_cpp_record_types(T))), ", ") * ">"
@@ -42,7 +42,7 @@ function _cpp_array_element(ctx, T)
     elseif T <: Union{AbstractVector,AbstractMatrix}
         T <: AbstractMatrix && push!(ctx.features, :matrix)
         _cpp_array_element(ctx, eltype(T))
-    elseif !(T <: Union{AbstractFloat,Integer,Bool,String})
+    elseif !(T <: Union{AbstractFloat,Integer,Bool,String,Symbol})
         _cpp_error(ctx, "array element representation for ", T, " is not translated yet")
     end
     _cpp_portable_type(T, false)

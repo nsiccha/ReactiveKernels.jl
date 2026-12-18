@@ -10,6 +10,9 @@ Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.
 # the source template, whose bytes cannot stand in for the computed text.
 struct _CppMessageTemplate end
 _cpp_julia_type(T) = T === _CppMessageTemplate ? String : T
+# A value held as text: a string, an authored message, or a `Symbol` that a
+# translation reads at run time (`_cpp_value`), which is its name.
+_cpp_textual(T) = _cpp_julia_type(T) === String || T === Symbol
 
 struct _CppValue
     code::String
@@ -221,7 +224,7 @@ function _cpp_type(T)
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
     # The portable runtime borrows strings (labels and literals) as views.
-    _cpp_julia_type(T) === String && return "std::string"
+    _cpp_textual(T) && return "std::string"
     T <: AbstractUnitRange && return "rk_cpp::range"
     (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
     _stored_array(T) && T <: AbstractVector && return "std::vector<" * _cpp_type(eltype(T)) * ">"
@@ -278,6 +281,12 @@ function _cpp_lookup(ctx, x::Symbol)
     _cpp_literal(ctx, v)
 end
 _cpp_value(ctx, x::_CppValue) = x
+# A `Symbol` that a run-time operation reads (an element of `[:x, :g]`, an
+# argument interpolated into a message) is its name, as Julia prints it.
+function _cpp_value(ctx, x::Symbol)
+    text = _cpp_literal(ctx, String(x))
+    _CppValue(text.code, Symbol)
+end
 _cpp_value(ctx, x) = _cpp_error(ctx, "a compile-time value `$x` reached a numerical operand")
 _cpp_code(ctx, x) = _cpp_value(ctx, x).code
 
@@ -664,12 +673,12 @@ _cpp_holds_alone(ctx, v::_CppValue) = _cpp_has_array(v.T) && !(v.T <: AbstractUn
 # prefix, a view of a slice, an empty `nothing`) has none.
 function _cpp_parameter_type(ctx, v::_CppValue)
     isempty(v.code) && return nothing
-    _cpp_julia_type(v.T) === String && return _cpp_backend_type(ctx, String)
+    _cpp_textual(v.T) && return _cpp_backend_type(ctx, String)
     _cpp_parameter_representable(v.T) || return nothing
     _cpp_result_type(ctx, v.T, v.owned)
 end
 _cpp_parameter_representable(T) =
-    T in _CPP_SCALAR_TYPES || T === Vector{String} || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
+    T in _CPP_SCALAR_TYPES || T === Vector{String} || T === Vector{Symbol} || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T))) ||
     (_record_struct(T) && all(F -> F === Nothing || _cpp_parameter_representable(F), _cpp_record_types(T)))
@@ -1666,6 +1675,7 @@ function _cpp_statement!(ctx, ex)
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
             iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
+            iterable.T <: Tuple && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
             _cpp_check_grown_loop(ctx, ex, iterable)
             name = _cpp_name!(ctx, iterator.args[1])
             sequence = _cpp_name!(ctx, :sequence)
@@ -1740,10 +1750,17 @@ function _cpp_statement!(ctx, ex)
             return
         end
     end
-    value = _cpp_value(ctx, _cpp_expr(ctx, ex))
+    value = _cpp_expr(ctx, ex)
+    # A statement whose value is known while translating (a dispatch tag such
+    # as `Val{:+}()`, a type, a function) has nothing left to run: Julia
+    # evaluates it and drops its value, and its evaluation emitted its effects.
+    _cpp_known_value(value) && return nothing
+    value = _cpp_value(ctx, value)
     isempty(value.code) || _cpp_line!(ctx, value.code * ";")
     _cpp_is_bottom(value) ? _CppValue("", Union{}) : nothing
 end
+_cpp_known_value(x) = x isa Union{Symbol,Type,Function,Module} ||
+    Base.issingletontype(typeof(x)) && !(x isa Nothing)
 function _cpp_expr(ctx, ex)
     ex isa _CppValue && return ex
     ex isa Symbol && return _cpp_lookup(ctx, ex)
@@ -2787,6 +2804,8 @@ function _cpp_call(ctx, f, args)
         constructed = _cpp_construct(ctx, f, args)
         constructed === nothing || return constructed
     end
+    lowered = _cpp_lowered_call(ctx, f, args)
+    lowered === nothing || return lowered
     _cpp_error(ctx, "call to `$f` with types ", _cpp_argtypes(args),
                " has no C++ translation or captured source yet")
 end

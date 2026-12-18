@@ -137,7 +137,10 @@ In both runtimes, `cumsum` of a numerical vector uses Julia's pairwise
 floating-point accumulation and integer widening and wrapping. Empty inputs
 work. Runtime `dims=1` accumulates, larger dimensions copy converted elements,
 and dimensions below 1 return status 1 or, in the exception runtime, throw
-`std::invalid_argument`.
+`std::invalid_argument`. `cumsum(A; dims)` of a numerical matrix (0.2.94 and
+later) adds along columns (`dims=1`) or rows (`dims=2`) one entry after
+another, as Julia does for a matrix, and copies the converted entries for a
+larger `dims`; it requires `dims`, as Julia does.
 
 Nested array elements preserve aliases to their storage. Reading an element
 currently yields a read-only view: writing through it raises
