@@ -415,7 +415,7 @@ function _cpp_gather(ctx, array, indices; owned = true)
     child = _cpp_subcontext(ctx)
     n, k, out = _cpp_name!(ctx, :gather_length), _cpp_name!(ctx, :gather_position), _cpp_name!(ctx, :gather)
     _cpp_line!(child, "const int64_t $n = rk_cpp::length($positions);")
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($n);")
     _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
     read = "rk_cpp::at($parent, $(_cpp_position_at(positions, k)))"
     E === Bool && (read = "static_cast<bool>($read)")
@@ -605,7 +605,8 @@ function _cpp_cat(ctx, op, args)
         _cpp_line!(child, "auto $out = rk_cpp::filled_matrix<$type>($total, $cols, $type{});")
         _cpp_line!(child, "for (int64_t $column = 1; $column <= $cols; ++$column) {")
     else
-        _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($total, $type{});")
+        # The operands' loops below write each of its positions.
+        _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($total);")
     end
     if cells !== nothing
         before = _cpp_name!(ctx, :vcat_before)
@@ -665,7 +666,7 @@ function _cpp_range_vector(ctx, value)
         _cpp_name!(ctx, :range_position), _cpp_name!(ctx, :range_values)
     _cpp_line!(child, "const rk_cpp::range $r = $(value.code);")
     _cpp_line!(child, "const int64_t $n = rk_cpp::length($r);")
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($n);")
     _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
     _cpp_store!(child, out, k, "static_cast<$type>(rk_cpp::at($r, $k))")
     _cpp_line!(child, "}")

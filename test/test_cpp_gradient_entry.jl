@@ -86,9 +86,11 @@ end
 # A `Float64` array and an `Int64` one allocated through one call context, as
 # EpiNow2's `@rkppl` sampler entry allocates them (snag
 # `rkppl-cpp-gradie-4fefe0bf`). The runtime links the call's blocks through
-# one `void*` list; with `filled` kept out of line, static Enzyme's type
-# analysis merged both blocks' element types and stopped with `Illegal
-# updateAnalysis` in `rk_cpp::filled<long>` before libEnzyme `8d0630fb`.
+# one `void*` list; with the allocation kept out of line, static Enzyme's
+# type analysis merged both blocks' element types and stopped with `Illegal
+# updateAnalysis` in `rk_cpp::filled<long>` before libEnzyme `8d0630fb`. Its
+# arrays are `rk_cpp::uninitialized` since 0.2.115, which the same layout
+# reaches.
 @kernel ge_index(q::Vector{Float64}, idx::Vector{Int64}, w::Float64) = begin
     lp = begin
         v = q .* w
@@ -293,7 +295,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     # Both arrays of `ge_index` are blocks on the call's owner list, one of
     # `double` and one of `int64_t`.
     index = cpp_source(ge_index; want = :lp, name = :gi, runtime = :portable, gradient = :q)
-    @test occursin("rk_cpp::filled<double>(", index) && occursin("rk_cpp::filled<int64_t>(", index)
+    @test occursin("rk_cpp::uninitialized<double>(", index) && occursin("rk_cpp::uninitialized<int64_t>(", index)
     # `ge_running`'s body is a function of its own, which `ge_guarded` calls.
     guarded = cpp_source(ge_guarded; want = :lp, name = :gg, runtime = :portable, gradient = :q)
     @test occursin(r"^static rk_cpp::array<double> rk_shared_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
@@ -331,15 +333,15 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     end
     mktempdir() do dir
         # The sources are one translation unit, as a consumer includes them.
-        # Clang keeps `rk_cpp::filled<long>` out of line in it, as in a large
-        # generated kernel: the layout `ge_index` checks.
+        # Clang keeps `rk_cpp::uninitialized<long>` out of line in it, as in a
+        # large generated kernel: the layout `ge_index` checks.
         library = compile_entries(dir, "entries", model * ordered * model32 * plain * basis * pair * wide * index)
         ir = read(joinpath(dir, "entries.e.ll"), String)
         # Enzyme resolved its derivative's `digamma` to the internal definitions.
         @test !occursin(r"declare [^\n]*@digamma\(", ir)
         @test !occursin(r"declare [^\n]*@digammaf\(", ir)
         @test !occursin(r"call [^\n]*@__enzyme_autodiff", ir)
-        @test occursin(r"define [^\n]*@_ZN6rk_cpp6filledIlEE", read(joinpath(dir, "entries.ll"), String))
+        @test occursin(r"define [^\n]*@_ZN6rk_cpp13uninitializedIlEE", read(joinpath(dir, "entries.ll"), String))
         # Nothing but the entries is exported: the `digamma`s and the
         # workspace functions stay internal (Enzyme's `preserve-nvvm-end`
         # gives the registered workspace functions back their linkage).

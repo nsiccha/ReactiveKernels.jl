@@ -186,6 +186,31 @@ function with_library(f, sources, runtime)
 end
 
 point(n) = [sin(1.7i) + (i == 3 ? 0.0 : 0.1) for i in 1:n]
+# An array the source allocates: filled with a value, or for a loop that
+# writes each of its entries.
+const ALLOCATION = r"rk_cpp::(?:filled|uninitialized)<"
+
+# A portable entry also runs through one workspace, kept across a kernel's
+# inputs: each call takes back blocks an earlier call wrote (`rk_cpp::
+# uninitialized` leaves their entries as they were), so an entry it read
+# before writing would differ from its call without a workspace. `f` gets
+# `nothing` for the exception runtime.
+function with_workspace(f, handle, name, runtime)
+    runtime === :portable || return f(nothing)
+    workspace = ccall(Libdl.dlsym(handle, Symbol(name, :_workspace_new)), Ptr{Cvoid}, ())
+    entry = Libdl.dlsym(handle, Symbol(name, :_ws))
+    try
+        f((u, out, written) -> ccall(entry, Cint, (Ptr{Cvoid}, Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
+                                     workspace, u, length(u), out, length(out), written))
+    finally
+        ccall(Libdl.dlsym(handle, Symbol(name, :_workspace_free)), Cvoid, (Ptr{Cvoid},), workspace)
+    end
+end
+# Whether the workspace call of `u` writes `out`, the call's result without one.
+function reused(call, u, out)
+    again, written = similar(out), Ref(Int64(-1))
+    call(u, again, written) == 0 && written[] == length(out) && isequal(again, out)
+end
 
 function check_values(runtime)
     kernels = vectors(runtime)
@@ -193,7 +218,7 @@ function check_values(runtime)
     arrays = runtime === :portable ? ARRAYS : EXCEPTIONS_ARRAYS
     for (name, source) in zip(keys(kernels), sources)
         haskey(arrays, name) || continue
-        @test (name, count("rk_cpp::filled<", source)) == (name, arrays[name])
+        @test (name, count(ALLOCATION, source)) == (name, arrays[name])
     end
     runtime === :exceptions && append!(sources, (checked_entry(name, 1) for name in keys(kernels)))
     prefix = runtime === :exceptions ? "checked_" : ""
@@ -201,15 +226,18 @@ function check_values(runtime)
         for (name, spec) in pairs(kernels)
             native, fn = prepare(spec; want=:result), Libdl.dlsym(handle, Symbol(prefix, name))
             inputs = [point.([0, 1, 2, 3, 5, 127, 128, 129, 130, 300]); [[NaN, 1.0, -Inf], [-0.0], [0.0, -0.0]]]
-            for u in inputs
-                before, expected = copy(u), native(u)
-                out, n = fill(NaN, length(expected)), Ref(Int64(-1))
-                @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
-                    u, length(u), out, length(out), n) == 0
-                @test n[] == length(expected)
-                @test isapprox(out, expected; nans=true, rtol=1e-13) ||
-                    any(!isfinite, expected) && isequal(isfinite.(out), isfinite.(expected))
-                @test isequal(u, before)
+            with_workspace(handle, name, runtime) do reuse
+                for u in inputs
+                    before, expected = copy(u), native(u)
+                    out, n = fill(NaN, length(expected)), Ref(Int64(-1))
+                    @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
+                        u, length(u), out, length(out), n) == 0
+                    @test n[] == length(expected)
+                    @test isapprox(out, expected; nans=true, rtol=1e-13) ||
+                        any(!isfinite, expected) && isequal(isfinite.(out), isfinite.(expected))
+                    @test isequal(u, before)
+                    reuse === nothing || @test (name, length(u), reused(reuse, u, out)) == (name, length(u), true)
+                end
             end
         end
     end
@@ -284,7 +312,7 @@ end
 function check_summed(runtime)
     sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(SUMMED)]
     for (name, source) in zip(keys(SUMMED), sources)
-        @test (name, count("rk_cpp::filled<", source)) == (name, 1)
+        @test (name, count(ALLOCATION, source)) == (name, 1)
         # A dotted operand that reads one array, which spans its axis alone,
         # selects no repeat of an extent of 1. (`u .* u` reads `u` under two
         # names, so each of them may repeat.)
@@ -320,20 +348,23 @@ function check_vector_results(kernels, sources, runtime, lengths; exact = true)
     end
     prefix = runtime === :exceptions ? "checked_" : ""
     with_library(sources, runtime) do handle
-        for (name, spec) in pairs(kernels), n in lengths
+        for (name, spec) in pairs(kernels)
             native, fn = prepare(spec; want=:result), Libdl.dlsym(handle, Symbol(prefix, name))
-            for u in (point(n) .* 3, [isodd(i) ? -0.0 : 0.0 for i in 1:n],
-                      [i == 2 ? NaN : (-1.0)^i * 1e10 / i for i in 1:n])
-                expected = native(u)
-                out, written = similar(expected), Ref(Int64(-1))
-                @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
-                    u, n, out, length(out), written) == 0
-                @test written[] == length(expected)
-                if exact
-                    @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
-                        (name, n, true, true)
-                else
-                    @test (name, n, isapprox(out, expected; nans = true, rtol = 1e-13)) == (name, n, true)
+            with_workspace(handle, name, runtime) do reuse
+                for n in lengths, u in (point(n) .* 3, [isodd(i) ? -0.0 : 0.0 for i in 1:n],
+                                        [i == 2 ? NaN : (-1.0)^i * 1e10 / i for i in 1:n])
+                    expected = native(u)
+                    out, written = similar(expected), Ref(Int64(-1))
+                    @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
+                        u, n, out, length(out), written) == 0
+                    @test written[] == length(expected)
+                    if exact
+                        @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
+                            (name, n, true, true)
+                    else
+                        @test (name, n, isapprox(out, expected; nans = true, rtol = 1e-13)) == (name, n, true)
+                    end
+                    reuse === nothing || @test (name, n, reused(reuse, u, out)) == (name, n, true)
                 end
             end
         end
