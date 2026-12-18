@@ -483,7 +483,7 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     header = _cpp_c_header(join(declarations, "\n"), prototypes, name)
     result = _cpp_tuple(outs)
     _cpp_line!(ctx, "return $(result.code);")
-    value = _cpp_portable_body(_cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned))
+    value = _cpp_portable_body(_cpp_finished(ctx, _cpp_wrap(ctx, ctx.lines, result.T; owned = result.owned)))
     leaves = Any[]
     _cpp_abi_leaves!(leaves, outputs, "rk_pending", "rk_result_value")
     # The body: its callers pass a non-null output record.

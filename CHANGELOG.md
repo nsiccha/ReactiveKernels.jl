@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.102
+
+- `cpp_source` marks every local of the generated C++ that nothing reads
+  `[[maybe_unused]]`. These are an authored local or a record held only for
+  one field, an argument nothing uses, or a value only one arm of a branch
+  reads. Before, GCC's `-Wall` reported such a local as unused, or set but
+  unused, so a build with `-Werror` failed, as an R package's can. A local
+  that is read is no longer marked. The generated code is otherwise
+  unchanged, and with it what the function computes.
+
 ## 0.2.101
 
 - Under `prepare_nonallocating`, a `@traceable` helper that fills a fresh

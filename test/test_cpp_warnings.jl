@@ -15,12 +15,15 @@ module CppWarningTests
 # - a loop, generator or comprehension element that the Julia code never
 #   reads, as in `for _ in 1:n`, is [[maybe_unused]]: -Wunused-variable
 #   reports it otherwise;
+# - so is a local that no C++ reads: one the Julia code leaves unread, and one
+#   it reads only to test a `nothing`, which is decided while translating
+#   (-Wunused-variable, -Wunused-but-set-variable);
 # - a body-level `c && return v` or `c || return v` that more of the body
 #   follows continues as `if c; return v; end` does: the short-circuit's
 #   own value, `false` or `true`, is not left as a statement, which
 #   -Wunused-value reports (snag `cpp-source-short-3c8a3c38`).
 
-using ReactiveKernels, Test
+using ReactiveKernels, Test, Libdl
 using ReactiveKernels: cpp_source
 import AbstractFFTs
 using AbstractFFTs: rfft, irfft, fft
@@ -121,6 +124,75 @@ end
     y = first(ReactiveKernels._logrising_large(a, m, false))
 end
 
+# Locals that no C++ reads. `isnothing(t[2])` is decided from the types.
+@traceable unread_local(x) = (t = 2x; x)
+@traceable unread_tuple(x) = (t = (nothing,); isnothing(t[1]) ? x : 2x)
+@traceable unread_pair(x) = (t = (x, nothing); isnothing(t[2]) ? x : 2x)
+@traceable with_nothing(x) = (x, nothing)
+@traceable unread_record(x) = isnothing(with_nothing(x)[2]) ? x : 2x
+@traceable pair_weight(t) = isnothing(t[2]) ? 1.0 : 2.0
+@traceable unread_argument(x) = x + pair_weight((x, nothing))
+@traceable function unread_arms(x)
+    if x > 0
+        t = (x, nothing)
+    else
+        t = (2x, nothing)
+    end
+    isnothing(t[2]) ? x : 2x
+end
+@traceable function unread_number_arms(x)
+    if x > 0
+        t = x
+    else
+        t = 2x
+    end
+    3x
+end
+@traceable unread_twice(x) = (t = 2x; t = 3x; x)
+@traceable unread_array(x) = (t = [x, 2x]; x)
+@traceable function unread_chain(x)
+    s = 2x
+    t = s + 1
+    x
+end
+@traceable keyword_pair(x; d = nothing) = (t = (x, d); isnothing(t[2]) ? x : 2x)
+# The result reads the tuple; only the test's own copy of it stays unread.
+@traceable function keyword_arms(x; d = nothing)
+    if x > 0
+        t = (x, d)
+    else
+        t = (2x, d)
+    end
+    isnothing(t[2]) ? t[1] : 0.0
+end
+# The same names where C++ does read them.
+@traceable read_local(x) = (t = 2x; t + x)
+@traceable read_twice(x) = (t = 2x; t = 3x + t; t)
+@kernel local_unread(x::Float64) = begin y = unread_local(x) end
+@kernel tuple_unread(x::Float64) = begin y = unread_tuple(x) end
+@kernel pair_unread(x::Float64) = begin y = unread_pair(x) end
+@kernel record_unread(x::Float64) = begin y = unread_record(x) end
+@kernel argument_unread(x::Float64) = begin y = unread_argument(x) end
+@kernel arms_unread(x::Float64) = begin y = unread_arms(x) end
+@kernel number_arms_unread(x::Float64) = begin y = unread_number_arms(x) end
+@kernel twice_unread(x::Float64) = begin y = unread_twice(x) end
+@kernel array_unread(x::Float64) = begin y = unread_array(x) end
+@kernel chain_unread(x::Float64) = begin y = unread_chain(x) end
+@kernel body_unread(x::Float64) = begin
+    y = begin
+        t = 2x
+        x + 1
+    end
+end
+@kernel keyword_unread(x::Float64) = begin y = keyword_pair(x) end
+@kernel keyword_arms_unread(x::Float64) = begin y = keyword_arms(x) end
+@kernel local_read(x::Float64) = begin y = read_local(x) end
+@kernel twice_read(x::Float64) = begin y = read_twice(x) end
+
+const LOCALS = ((local_unread, :y), (tuple_unread, :y), (pair_unread, :y), (record_unread, :y),
+                (argument_unread, :y), (arms_unread, :y), (number_arms_unread, :y), (twice_unread, :y),
+                (array_unread, :y), (chain_unread, :y), (body_unread, :y),
+                (keyword_unread, :y), (keyword_arms_unread, :y))
 const CONDITIONED = ((equal_branch, :y), (equal_while, :steps))
 const UNREAD = ((unread_loop, :y, 2), (unread_generator, :y, 2), (unread_comprehension, :y, 1))
 const TRANSFORMS = ((real_transforms, :y), (complex_transform, :y))
@@ -134,6 +206,25 @@ function compilers()
         path === nothing || get!(found, realpath(path), path)
     end
     sort!(collect(values(found)))
+end
+
+# The compiled entries `unit_1`, `unit_2`, ... of one Float64, against native Julia.
+function test_values(compiler, object, unit, entries, runtime)
+    library = object * "." * Libdl.dlext
+    run(`$compiler -shared $object -o $library`)
+    Libdl.dlopen(library) do handle
+        for (k, (spec, want)) in enumerate(entries), x in (-1.5, 0.0, 3.25)
+            entry = Libdl.dlsym(handle, Symbol(unit, :_, k))
+            native = prepare(spec; want)(x)
+            if runtime === :portable
+                out = Ref(NaN)
+                @test ccall(entry, Cint, (Cdouble, Ref{Cdouble}), x, out) == 0
+                @test out[] === native
+            else
+                @test ccall(entry, Cdouble, (Cdouble,), x) === native
+            end
+        end
+    end
 end
 
 @testset "emitted C++ compiles without a warning under -Wall -pedantic" begin
@@ -166,6 +257,31 @@ end
             # `equal_branch` reads its loop's element.
             @test !occursin("[[maybe_unused]]", cpp_source(equal_branch; want = :y, runtime))
         end
+    end
+
+    @testset "a local that no C++ reads is [[maybe_unused]]" begin
+        for runtime in (:exceptions, :portable)
+            @testset "form $k ($runtime)" for (k, (spec, want)) in enumerate(LOCALS)
+                @test occursin("[[maybe_unused]]", cpp_source(spec; want, runtime))
+            end
+            for spec in (local_read, twice_read)
+                @test !occursin("[[maybe_unused]]", cpp_source(spec; want = :y, runtime))
+            end
+        end
+        marked = ReactiveKernels._cpp_mark_unread
+        unchanged(code) = marked(code) == code
+        @test marked("  auto rk_t = f(rk_x);\n  return rk_x;") == "  auto rk_t [[maybe_unused]] = f(rk_x);\n  return rk_x;"
+        @test marked("auto&& rk_t = rk_x;") == "auto&& rk_t [[maybe_unused]] = rk_x;"
+        @test marked("  std::tuple<double, int64_t> rk_t{};\n  if (rk_c) {\n    rk_t = g(1);\n  }") ==
+              "  std::tuple<double, int64_t> rk_t [[maybe_unused]]{};\n  if (rk_c) {\n    rk_t = g(1);\n  }"
+        # A name read by its own store, by a longer expression or by a nested body.
+        @test unchanged("auto rk_t = 1.0;\nrk_t = rk_t + 1.0;")
+        @test unchanged("auto rk_t = 1.0;\nauto rk_u = rk_t;\nreturn rk_u;")
+        @test unchanged("auto rk_t = 1.0;\nreturn ([&]() {\n  return rk_t;\n}());")
+        # `rk_t` is not `rk_t_2`, and a statement is no declaration.
+        @test marked("auto rk_t = 1.0;\nreturn rk_t_2;") == "auto rk_t [[maybe_unused]] = 1.0;\nreturn rk_t_2;"
+        @test unchanged("return rk_record{};") && unchanged("rk_t = 1.0;")
+        @test unchanged("auto rk_t [[maybe_unused]] = 1.0;")
     end
 
     @testset "a short-circuit early return leaves no unused value" begin
@@ -213,7 +329,7 @@ end
             units = ("conditions" => CONDITIONED, "real_transforms" => TRANSFORMS[1:1],
                      "complex_transform" => TRANSFORMS[2:2],
                      "unread_elements" => [(spec, want) for (spec, want, _) in UNREAD],
-                     "early_returns" => EARLY)
+                     "early_returns" => EARLY, "unread_locals" => LOCALS)
             for (unit, entries) in units
                 file = joinpath(dir, "$(unit)_$runtime.cpp")
                 write(file, join((cpp_source(spec; want, name = Symbol(unit, :_, k), runtime)
@@ -225,6 +341,8 @@ end
                         stdout = log, stderr = log))
                     compiled || println(compiler, ":\n", read(log, String))
                     @test compiled
+                    compiled && unit == "unread_locals" &&
+                        test_values(compiler, "$file.o", unit, entries, runtime)
                 end
             end
         end
