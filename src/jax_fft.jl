@@ -96,8 +96,11 @@ for (f, py) in ((real, "jnp.real"), (imag, "jnp.imag"), (conj, "jnp.conj"))
         _jax_result($f, args, "jnp.zeros_like(" * x.code * ")")
     end
 end
+# `Core.Typeof(Complex)` is `Type{Complex}`: `typeof(Complex)` is `UnionAll`,
+# which would take every parametric type broadcast over numbers here
+# (`Diagonal.(rows)`, a parametric struct) and make it complex.
 for f in (Complex, complex)
-    @eval function _jax_elementwise_call(ctx::_JaxContext, ::typeof($f), args::Vector{_PyVal})
+    @eval function _jax_elementwise_call(ctx::_JaxContext, ::Core.Typeof($f), args::Vector{_PyVal})
         if length(args) == 1
             x = only(args)
             E = _jax_eltype(x.T)
