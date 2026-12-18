@@ -182,3 +182,89 @@ length.
     end
     return values
 end
+
+# Gamma(a, 1) for a finite a >= 1 by Marsaglia and Tsang's method ("A simple
+# method for generating gamma variables", ACM TOMS 26(3), 363-372, 2000), as
+# JAX's `jax.random.gamma`, NumPy and Distributions.jl draw it. Attempt j
+# (from 0) reads its normal at counter 2j and its uniform at 2j + 1 of
+# `stream`, and the first accepted attempt gives the draw. Each attempt is
+# accepted with probability above 0.95, so the loop ends with probability 1
+# and takes 1.05 attempts or fewer on average. The squeeze uses only
+# arithmetic; the logarithmic test runs only where it fails.
+@_record_source function _random_gamma_marsaglia_tsang(stream, a)
+    d = a - 1 / 3
+    c = 1 / sqrt(9 * d)
+    value = NaN
+    attempt = 0
+    accepted = false
+    while !accepted
+        z = random_normal(stream, 2 * attempt)
+        v = 1 + c * z
+        if v > 0
+            v = v * v * v
+            u = random_uniform(stream, 2 * attempt + 1)
+            zz = z * z
+            if (u < 1 - 0.0331 * (zz * zz)) || (log(u) < 0.5 * zz + d * (1 - v + log(v)))
+                value = d * v
+                accepted = true
+            end
+        end
+        attempt = attempt + 1
+    end
+    return value
+end
+
+"""
+    random_gamma(key, counter, shape) -> Float64
+
+A Gamma draw with shape `shape` and scale 1, a pure function of the 64-bit
+`key` and `counter` and of `shape`: Marsaglia and Tsang's method, the one JAX's
+`jax.random.gamma`, NumPy and Distributions.jl use, reading its normals and
+uniforms from the key `random_fold(key, counter)`. One counter gives one
+draw, as for [`random_normal`](@ref), so use each counter of `key` once.
+Attempt `j` (from 0) reads [`random_normal`](@ref) at counter `2j` and
+[`random_uniform`](@ref) at `2j + 1` of that key; a shape below 1 draws
+Gamma(`shape + 1`) and multiplies it by `u^(1 / shape)`, with `u` the uniform
+at counter `-1`.
+
+Other laws follow from it: `scale * random_gamma(key, counter, shape)` is
+Gamma(`shape`, `scale`), `scale / random_gamma(key, counter, shape)` is
+InverseGamma(`shape`, `scale`), and `2 * random_gamma(key, counter, nu / 2)` is
+a chi-squared draw with `nu` degrees of freedom.
+
+A NaN shape gives NaN. A shape that is not positive, or is infinite, throws a
+`DomainError`, in emitted code too. `cpp_source` and `jax_source` translate
+it with the same counters, so they draw the native value to rounding: see the
+guide's Gamma draws section for when a last bit can differ.
+"""
+@_record_source function random_gamma(key, counter, shape)
+    a = float(shape)
+    value = NaN
+    if isnan(a)
+        value = NaN
+    elseif (a <= 0) | (a == Inf)
+        throw(DomainError(shape, "random_gamma(key, counter, shape) needs a finite shape > 0"))
+    elseif a < 1
+        stream = random_fold(key, counter)
+        value = _random_gamma_marsaglia_tsang(stream, a + 1) *
+            exp(log(random_uniform(stream, -1)) / a)
+    else
+        value = _random_gamma_marsaglia_tsang(random_fold(key, counter), a)
+    end
+    return value
+end
+
+"""
+    random_gammas(key, start, n, shape) -> Vector{Float64}
+
+`n` Gamma draws with shape `shape` and scale 1,
+`random_gamma(key, start + i - 1, shape)` for `i` in `1:n`. In `jax_source`,
+`n` must be known when JAX traces, such as an input's length.
+"""
+@_record_source function random_gammas(key, start, n, shape)
+    values = zeros(n)
+    for i in 1:n
+        values[i] = random_gamma(key, start + (i - 1), shape)
+    end
+    return values
+end

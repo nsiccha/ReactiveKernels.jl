@@ -4,8 +4,8 @@ A kernel draws random numbers with pure functions of a 64-bit key and a 64-bit
 counter. A draw has no generator state: the same key and counter always give
 the same number, so a kernel that draws stays a pure graph, a run can be split
 or resumed at any counter, and native Julia, [`cpp_source`](cpp.md) and
-[`jax_source`](jax.md) compute the same draws (JAX's normals to rounding, as Emitted draws below
-explains).
+[`jax_source`](jax.md) compute the same draws (JAX's normals and gamma draws to
+rounding, as Emitted draws and Gamma draws below explain).
 
 | Function | Result |
 | --- | --- |
@@ -14,6 +14,8 @@ explains).
 | `random_bool(key, counter)` | A fair `Bool` |
 | `random_uniforms(key, start, n)` | `n` uniforms at counters `start` to `start + n - 1` |
 | `random_normals(key, start, n)` | `n` normals at counters `start` to `start + n - 1` |
+| `random_gamma(key, counter, shape)` | A Gamma(`shape`, 1) `Float64` |
+| `random_gammas(key, start, n, shape)` | `n` Gamma draws at counters `start` to `start + n - 1` |
 | `random_fold(key, data)` | A new key for the label `data` |
 
 ## Keys and counters
@@ -56,11 +58,69 @@ draws
 The momentum reads counters 0 to `dimension - 1` and the acceptance uniform
 the next counter, so the two never share bits.
 
+## Gamma draws
+
+`random_gamma(key, counter, shape)` draws from the Gamma distribution with
+shape `shape` and scale 1 by Marsaglia and Tsang's method ("A simple method
+for generating gamma variables", ACM Transactions on Mathematical Software 26,
+2000), the method of `jax.random.gamma`, NumPy and Distributions.jl. Each
+attempt turns a normal into a candidate and accepts it with a uniform, with
+probability above 0.95, so a draw takes at most 1.05 attempts on average. The
+attempts read the key `random_fold(key, counter)`: attempt `j`, from 0, reads
+its normal at counter `2j` and its uniform at counter `2j + 1`. A shape below
+1 draws Gamma(`shape + 1`) and multiplies it by `u^(1 / shape)`, with `u` the
+uniform at counter `-1` of that key. One counter of `key` therefore gives one
+draw, as for a normal. The draw at a counter is not independent of the
+uniform at the same counter, so give each counter one draw, of whichever
+kind.
+
+Other laws are a scale or a ratio of a Gamma(`a`, 1) draw `g`:
+
+| Law | Draw |
+| --- | --- |
+| Gamma with shape `a` and scale `s` | `s * g` |
+| Gamma with shape `a` and rate `b` | `g / b` |
+| InverseGamma(`a`, `b`) | `b / g` |
+| Chi-squared with `nu` degrees of freedom | `2 * g` with `a = nu / 2` |
+
+A Student-t draw with `nu` degrees of freedom is a normal times the square
+root of an InverseGamma(`nu / 2`, `nu / 2`) variance, with the two from
+different keys:
+
+```@example random
+@kernel student_t_draws(seed::Int64, nu::Float64, x::Vector{Float64}) = begin
+    normals = random_normals(random_fold(seed, 1), 0, length(x))
+    variances = (nu / 2) ./ random_gammas(random_fold(seed, 2), 0, length(x), nu / 2)
+    draws = normals .* sqrt.(variances)
+end
+
+student_t = prepare(student_t_draws; want = :draws)
+t = student_t(2026, 4.0, zeros(5))
+@assert t ≈ random_normals(random_fold(2026, 1), 0, 5) .*
+    sqrt.(2.0 ./ random_gammas(random_fold(2026, 2), 0, 5, 2.0))
+t
+```
+
+A NaN shape gives NaN. A shape that is zero, negative or infinite throws a
+`DomainError`. In emitted C++, the exception runtime throws and the portable
+runtime returns its domain-error status. A `jax_source` module raises it as
+a failed check. No derivative with respect to the shape is defined yet:
+differentiating through the attempts would miss that which attempt is
+accepted depends on the shape.
+
+`cpp_source` and `jax_source` read the same counters. A draw is arithmetic on
+its accepted normal (with `exp` and `log` of one uniform for a shape below 1),
+so it agrees with native Julia as that normal does: see Emitted draws below.
+The acceptance test also compares a `log`. A math library whose `log`
+differs in the last bit can change the test's outcome only for a draw whose
+test lands within rounding of its boundary, about one draw in `10^16`. That
+draw then takes a later attempt, and so a different value.
+
 ## Emitted draws
 
 `random_fold` and `random_uniform` are the two primitives each emitter
-translates; the normal, the Bool and the vector fills are recorded source over
-them, so every backend evaluates the same arithmetic.
+translates; the normal, the Bool, the gamma draw and the vector fills are
+recorded source over them, so every backend evaluates the same arithmetic.
 
 - `cpp_source` emits Random123's Threefry2x32 block (D. E. Shaw Research) with
   its BSD license notice, in both runtimes. The block needs only `<cstdint>`

@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.88
+
+- New exports `random_gamma(key, counter, shape)` and
+  `random_gammas(key, start, n, shape)` draw from the Gamma distribution with
+  shape `shape` and scale 1 inside kernels, as pure functions of a key, a
+  counter and the shape, by Marsaglia and Tsang's method, in native Julia,
+  `cpp_source` (both runtimes) and `jax_source`. One counter gives one draw:
+  its attempts read the key `random_fold(key, counter)`. Scaled Gamma,
+  InverseGamma (`b / random_gamma(key, counter, a)`) and chi-squared draws
+  follow from it. A NaN shape gives NaN; a shape that is zero, negative or
+  infinite throws a `DomainError` (snag `drawing-a-gamma-ccdff33f`).
+
 ## 0.2.87
 
 - `prepare_nonallocating` with `type_stability = :error` no longer refuses a
