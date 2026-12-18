@@ -32,9 +32,47 @@ _cpp_broadcast_extent(x::_CppValue, d) = _cpp_array_extent(x, d)
 
 _cpp_broadcast_element(ctx, x, indices) = x
 _cpp_broadcast_element(ctx, x::_CppBroadcastScalar, indices) = x.value
+# The index of a broadcast loop's axis (`_cpp_broadcast_axes!`). Each operand's
+# extent along it is 1 or the axis length, so its position there is in range.
+# Where one stored array alone spans the axis (`sole`), that extent is the axis
+# length, and the array reads at the index itself, with no repeat of a
+# singleton extent to select.
+struct _CppAxisIndex
+    name::String
+    sole::Bool
+end
+Base.print(io::IO, i::_CppAxisIndex) = print(io, i.name)
+_cpp_broadcast_position(x, d, i) = "$(_cpp_array_extent(x, d)) == 1 ? 1 : $i"
+_cpp_broadcast_position(x, d, i::_CppAxisIndex) = i.sole ? i.name : "$(_cpp_array_extent(x, d)) == 1 ? 1 : $(i.name)"
 function _cpp_broadcast_element(ctx, x::_CppValue, indices)
     x.T <: Union{AbstractVector,AbstractMatrix} || return x
-    _cpp_broadcast_read(x, ["$(_cpp_array_extent(x, d)) == 1 ? 1 : $(indices[d])" for d in 1:ndims(x.T)])
+    i = first(indices)
+    i isa _CppAxisIndex && _cpp_is_portable(ctx) && _cpp_in_range_vector(x) &&
+        return _cpp_in_range_read(x, i.name; repeat = !i.sole)
+    _cpp_broadcast_read(x, [_cpp_broadcast_position(x, d, indices[d]) for d in 1:ndims(x.T)])
+end
+# A portable vector (an `array`, a `view` or a `range`) of numbers, which
+# `_cpp_in_range_read` reads.
+_cpp_in_range_vector(x) = x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES &&
+    (x.T <: AbstractUnitRange || !(x.T <: AbstractRange))
+# The entry of the portable vector `x` at `i`, which the loop the emitter
+# wrote around it keeps within `1:length(x)`, as Julia's own loops over an
+# array's axes assume (`@inbounds`); with `repeat`, an extent of 1 repeats its
+# entry, as a broadcast's operand does.
+function _cpp_in_range_read(x::_CppValue, i; repeat = false)
+    value = "rk_cpp::$(repeat ? "broadcast_get" : "in_range_get")($(x.code), $i)"
+    eltype(x.T) === Bool && (value = "static_cast<bool>($value)")
+    _CppValue(value, eltype(x.T))
+end
+# The axis indices of a broadcast over `arrays`. An axis is `sole` where only
+# one stored array spans it; the same array read twice spans it alone too.
+function _cpp_axis_indices(arrays, indices)
+    function axis(d, i)
+        spanning = unique(a -> a isa _CppValue ? a.code : objectid(a),
+                          filter(a -> _cpp_broadcast_rank(a) >= d, arrays))
+        _CppAxisIndex(i, length(spanning) == 1 && only(spanning) isa _CppValue)
+    end
+    Any[axis(d, i) for (d, i) in enumerate(indices)]
 end
 # The entry of the stored array `x` at the given positions.
 function _cpp_broadcast_read(x::_CppValue, positions)
@@ -63,7 +101,7 @@ function _cpp_broadcast_cells(ctx, broadcast::_CppBroadcast)
     arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
     _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices
-        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, indices))
+        _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, _cpp_axis_indices(arrays, indices)))
     end
 end
 
@@ -94,7 +132,8 @@ function _cpp_broadcast_axes!(ctx, cells)
     end
 end
 # The loops that compute every cell and store it in `out` at `position`.
-function _cpp_broadcast_fill!(ctx, cells, out, position)
+# `in_range` is `_cpp_store!`'s: `out` is a vector that `position` stays in.
+function _cpp_broadcast_fill!(ctx, cells, out, position; in_range = false)
     (; cell, value) = cells
     # Julia visits the first axis fastest. Rank fixes this nest; every extent
     # stays a runtime value, including singleton and empty axes.
@@ -105,7 +144,7 @@ function _cpp_broadcast_fill!(ctx, cells, out, position)
     append!(ctx.lines, cell.lines)
     held = _cpp_name!(ctx, Symbol(cells.prefix, :_value))
     _cpp_line!(ctx, "auto $held = $(value.code);")
-    _cpp_store!(ctx, out, position, held)
+    _cpp_store!(ctx, out, position, held; in_range)
     # Older outputs precede this iteration's mark. Keep only this cell's
     # roots to avoid scanning all previous cells on every iteration.
     mark === nothing || push!(ctx.lines, _cpp_loop_release(mark, [held]))
@@ -130,7 +169,8 @@ function _cpp_broadcast_array(ctx, cells; setup = ())
         _cpp_line!(child, "if (rk_cpp::length($out) > 0) {")
         append!(child.lines, setup)
     end
-    _cpp_broadcast_fill!(child, cells, out, join(cells.indices, ", "))
+    # A vector result has an entry for each index of its one axis.
+    _cpp_broadcast_fill!(child, cells, out, join(cells.indices, ", "); in_range = rank == 1)
     isempty(setup) || _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Array{T,rank}
@@ -284,8 +324,9 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
     row, inputs = _cpp_plate_inputs!(setup, op, args; split)
     held = _source_first_cell_values(op.kernel.plan, split)
     _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices
+        axes = _cpp_axis_indices(arrays, indices)
         # The shared work's values follow the plate's own arguments.
-        cell_args = Any[j in A || j > length(args) ? a : _cpp_broadcast_element(cell, a, indices)
+        cell_args = Any[j in A || j > length(args) ? a : _cpp_broadcast_element(cell, a, axes)
                         for (j, a) in enumerate(inputs)]
         isempty(held) && return _cpp_plan_call(cell, row, cell_args)
         first_cell = (; values = held, lines = setup.lines, closed = Ref(0),
