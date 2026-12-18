@@ -342,8 +342,15 @@ function _logsumexp_pass!(R::Array{Tuple{FT,FT}}, A::AbstractArray) where {FT}
     Base.reducedim!(LogExpFunctions._logsumexp_onepass_op, R, A)
 end
 
-"Slice or gather (`x[idx...]`); in-place layers may copy into a destination."
-struct _GatherStep end
+"""
+Slice or gather (`x[idx...]`); in-place layers may copy into a destination.
+
+`_GatherStep{true}` packs a row the cell's readers only read
+(`_nonalloc_row_choice!`): nothing the cell returns holds its buffer
+(`_readonly_cell_slices`), so a plate can keep the cell's result as returned.
+"""
+struct _GatherStep{UnreturnedRow} end
+_GatherStep() = _GatherStep{false}()
 @inline (::_GatherStep)(x, idx...) = x[idx...]
 
 """
@@ -818,9 +825,12 @@ mutable struct _StepProgram
     composed::Set{Symbol}
     # How many loop bodies the step rule is inside (`_nonalloc_loop!`).
     loop_depth::Int
+    # How many read choices of a row the step rule is inside
+    # (`_nonalloc_row_choice!`).
+    row_choice_depth::Int
 end
 _StepProgram(ops, caches, cache_apply) =
-    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}(), 0)
+    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}(), 0, 0)
 
 # --- cache ownership --------------------------------------------------------
 # A cache slot holds its step's first result, and every later call offers that
@@ -3048,6 +3058,34 @@ function _nonalloc_argument_types(types::Dict{Symbol,Any}, callargs)
         a isa Expr ? Any : typeof(a) for a in callargs]
 end
 
+# The statements of one block of the native program, each by the rule below,
+# except that a row a SIMD loop reads may choose its read with the statements
+# that read it (`_nonalloc_row_choice!`).
+function _nonalloc_statements!(prog::_StepProgram, recipes::Vector{Recipe},
+                               types::Dict{Symbol,Any}, statements, value_names::Set{Symbol})
+    out = Any[]
+    k = firstindex(statements)
+    while k <= lastindex(statements)
+        choice = _nonalloc_row_choice!(prog, recipes, types, statements, k, value_names)
+        if choice === nothing
+            append!(out, _nonalloc_statement!(prog, recipes, types, statements[k], value_names))
+            k += 1
+        else
+            append!(out, choice.statements)
+            k = choice.next
+        end
+    end
+    out
+end
+
+# The types after a branch: a name keeps a type both arms give it.
+function _nonalloc_join_types!(types::Dict{Symbol,Any}, a::Dict{Symbol,Any}, b::Dict{Symbol,Any})
+    for name in union(keys(a), keys(b))
+        types[name] = typejoin(get(a, name, Any), get(b, name, Any))
+    end
+    types
+end
+
 # One top-level statement of the native program. An operation call
 # `lhs = (__callables__[i])(callargs...)` takes the step rule; everything else
 # (a constant's read, the inlined plates, scans and cells, lane-filling
@@ -3572,10 +3610,8 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
         # The marked block includes work shared by the entire plate. Give its
         # straight-line statements the usual destinations inside the existing
         # nonempty guard. The cell loop keeps its own storage protocol.
-        body = Expr(:block, first(stmt.args))
-        for statement in stmt.args[2:end]
-            append!(body.args, _nonalloc_statement!(prog, recipes, types, statement, value_names))
-        end
+        body = Expr(:block, first(stmt.args),
+            _nonalloc_statements!(prog, recipes, types, stmt.args[2:end], value_names)...)
         return Any[body]
     end
     if Meta.isexpr(stmt, :if)
@@ -3584,17 +3620,12 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
         for arm in stmt.args[2:end]
             localtypes = copy(types)
             statements = Meta.isexpr(arm, :block) ? arm.args : Any[arm]
-            body = Any[]
-            for statement in statements
-                append!(body, _nonalloc_statement!(prog, recipes, localtypes, statement, value_names))
-            end
+            body = _nonalloc_statements!(prog, recipes, localtypes, statements, value_names)
             push!(arms, Expr(:block, body...))
             push!(armtypes, localtypes)
         end
         length(armtypes) == 1 && push!(armtypes, copy(types))
-        for name in union(keys(armtypes[1]), keys(armtypes[2]))
-            types[name] = typejoin(get(armtypes[1], name, Any), get(armtypes[2], name, Any))
-        end
+        _nonalloc_join_types!(types, armtypes[1], armtypes[2])
         return Any[Expr(:if, stmt.args[1], arms...)]
     end
     stmt isa Expr && stmt.head === :(=) && stmt.args[1] isa Symbol || return Any[stmt]
@@ -3897,8 +3928,10 @@ end
 
 # Read proved slices in place. Writing a row buffer in every cell can make
 # reverse mode save the other arrays the cell reads, including a shared BLAS
-# matrix. Keep the buffer for a strided SIMD read, where unit stride matters,
-# only if the ordinary copy step can actually reuse storage.
+# matrix. A strided row a SIMD loop reads chooses its read by its length where
+# the statements that read it allow (`_nonalloc_row_choice!`). Elsewhere it
+# keeps the buffer, where unit stride matters, only if the ordinary copy step
+# can actually reuse storage.
 function _nonalloc_readonly_slice!(prog::_StepProgram, r::Recipe, i::Int,
                                    types::Dict{Symbol,Any}, lhs::Symbol, callargs, stmt)
     authored = _readonly_authored_recipe(r)
@@ -3916,6 +3949,158 @@ function _nonalloc_readonly_slice!(prog::_StepProgram, r::Recipe, i::Int,
     prog.ops[i] = r.op
     types[lhs] = _static_type(r.op, argtypes...)
     _readonly_slice_statements!(Expr(:block), authored, callargs, lhs).args
+end
+
+# A strided row that a SIMD loop reads (`prefer_buffer`) is read in place when
+# it is short and packed into the cell's reused buffer when it is long
+# (`_readonly_row_in_place`). Its length is known only when the cell runs, so
+# the program holds both reads: the statement `statements[k]` reads the row in
+# place, a branch on its length follows, and each arm holds the statements
+# through the last one that reads the row, the second arm over the packed row.
+#
+#     row = _readonly_slice(coefficients, b, :)
+#     if _readonly_row_in_place(length(row))
+#         value = reader(row)
+#     else
+#         row_packed = <the copy step's statements>
+#         value = reader(row_packed)
+#     end
+#
+# Each arm calls the readers over one concrete type of row, and the readers
+# infer one concrete result type over both (`_readonly_reader`), so every name
+# an arm assigns has one type after the branch. The arms take the step rule
+# one after the other from the same table, and keep a table entry both
+# change only where both give it the same operation and the same type of slot,
+# which the one of the two that runs fills. An entry only one changes must not
+# be one the other reads.
+#
+# Anything else keeps the single read `_nonalloc_readonly_slice!` chooses:
+# statements between the row and its last reader that are not plain calls, a
+# row an argument expression would read twice, a copy step without a buffer,
+# conflicting table entries, and choices nested more than
+# `_NONALLOC_ROW_CHOICE_DEPTH` deep. Each nested choice doubles the
+# statements of its arm; the bound keeps that a constant of the program.
+const _NONALLOC_ROW_CHOICE_DEPTH = 2
+
+function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
+                               types::Dict{Symbol,Any}, statements, k::Int,
+                               value_names::Set{Symbol})
+    prog.row_choice_depth < _NONALLOC_ROW_CHOICE_DEPTH || return nothing
+    stmt = statements[k]
+    Meta.isexpr(stmt, :(=), 2) && stmt.args[1] isa Symbol &&
+        Meta.isexpr(stmt.args[2], :call) || return nothing
+    i = _callable_slot(stmt.args[2].args[1])
+    i isa Int && 1 <= i <= length(recipes) && length(recipes[i].outputs) == 1 || return nothing
+    r = recipes[i]
+    r.op isa _ReadOnlySliceOp && r.op.prefer_buffer || return nothing
+    lhs, call = stmt.args
+    callargs = call.args[2:end]
+    any(a -> a isa Expr, callargs) && return nothing
+    final = findlast(s -> _mentions_symbol(s, lhs), statements)
+    final !== nothing && final > k || return nothing
+    tail = statements[k+1:final]
+    all(_nonalloc_row_choice_statement, tail) || return nothing
+    any(s -> s.args[1] === lhs, tail) && return nothing
+
+    snapshot = (copy(prog.ops), copy(prog.caches), copy(prog.loop_steps),
+                copy(prog.composed), copy(types))
+    function undo()
+        ops, caches, loop_steps, composed, entry = snapshot
+        copy!(prog.ops, ops)
+        copy!(prog.caches, caches)
+        copy!(prog.loop_steps, loop_steps)
+        copy!(prog.composed, composed)
+        empty!(types)
+        merge!(types, entry)
+        nothing
+    end
+
+    _nonalloc_forget_locals!(types, value_names, stmt)
+    _nonalloc_note_composed!(prog, lhs, call)
+    authored = _readonly_authored_recipe(r)
+    argtypes = _nonalloc_argument_types(types, callargs)
+    # The row in place, as `_nonalloc_readonly_slice!` reads it.
+    prog.ops[i] = r.op
+    types[lhs] = _static_type(r.op, argtypes...)
+    viewed = _readonly_slice_statements!(Expr(:block), authored, callargs, lhs).args
+    n0 = length(prog.ops)
+    ops0, caches0 = prog.ops[1:n0], prog.caches[1:n0]
+    in_place_types, packed_types = copy(types), copy(types)
+    packed = gensym(Symbol(lhs, :_packed))
+    prog.row_choice_depth += 1
+    in_place, copied, packed_arm, ops1, caches1 = try
+        in_place = _nonalloc_statements!(prog, recipes, in_place_types, tail, value_names)
+        ops1, caches1 = prog.ops[1:n0], prog.caches[1:n0]
+        prog.ops[1:n0] = ops0
+        prog.caches[1:n0] = caches0
+        # The packed row, as `_nonalloc_readonly_slice!` copies it.
+        count = length(prog.ops)
+        prog.ops[i] = _recipe_table_entry(authored)
+        packed_types[packed] = _static_type(authored.op, argtypes...)
+        copied = _nonalloc_step!(prog, authored, i, packed_types, packed, callargs,
+                                 Expr(:(=), packed, call))
+        prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end]) ||
+            return undo()
+        # The buffers the copy fills hold the row, which no reader returns.
+        for j in (i, count+1:length(prog.ops)...)
+            prog.ops[j] === _GatherStep() && prog.caches[j] !== nothing &&
+                (prog.ops[j] = _GatherStep{true}())
+        end
+        renamed = Any[_substitute_symbols(s, Dict(lhs => packed)) for s in tail]
+        packed_arm = _nonalloc_statements!(prog, recipes, packed_types, renamed, value_names)
+        (in_place, copied, packed_arm, ops1, caches1)
+    finally
+        prog.row_choice_depth -= 1
+    end
+    in_place_reads = _nonalloc_table_reads!(Set{Int}(), in_place)
+    packed_reads = _nonalloc_table_reads!(Set{Int}(), Any[copied; packed_arm])
+    for j in 1:n0
+        o0, c0 = ops0[j], caches0[j]
+        o1, c1 = ops1[j], caches1[j]
+        o2, c2 = prog.ops[j], prog.caches[j]
+        first_kept = o1 === o0 && c1 === c0
+        second_kept = o2 === o0 && c2 === c0
+        if first_kept
+            second_kept || !(j in in_place_reads) || return undo()
+        elseif second_kept
+            j in packed_reads && return undo()
+            prog.ops[j], prog.caches[j] = o1, c1
+        elseif o1 === o2 && typeof(c1) === typeof(c2)
+            prog.ops[j], prog.caches[j] = o1, c1
+        else
+            return undo()
+        end
+    end
+    _nonalloc_join_types!(types, in_place_types, packed_types)
+    choose = Expr(:call, GlobalRef(@__MODULE__, :_readonly_row_in_place),
+                  Expr(:call, GlobalRef(Base, :length), lhs))
+    (; statements = Any[viewed...,
+                        Expr(:if, choose, Expr(:block, in_place...),
+                             Expr(:block, copied..., packed_arm...))],
+       next = final + 1)
+end
+
+# A statement an arm of a row's read choice may repeat: a plain assignment of
+# a call whose arguments are names, values or table entries.
+function _nonalloc_row_choice_statement(s)
+    Meta.isexpr(s, :(=), 2) && s.args[1] isa Symbol && Meta.isexpr(s.args[2], :call) ||
+        return false
+    all(a -> !(a isa Expr) || _nonalloc_table_ref(a), s.args[2].args)
+end
+_nonalloc_table_ref(a) = Meta.isexpr(a, :ref, 2) &&
+    a.args[1] in (_CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG) && a.args[2] isa Int
+
+# The operation table and cache entries statements read.
+function _nonalloc_table_reads!(found::Set{Int}, node)
+    if node isa AbstractVector
+        foreach(s -> _nonalloc_table_reads!(found, s), node)
+    elseif node isa Expr && node.head !== :quote
+        j = something(_table_slot(node, _CALLABLES_ARG), _table_slot(node, _CACHES_ARG),
+                      Some(nothing))
+        j === nothing || push!(found, j)
+        foreach(a -> _nonalloc_table_reads!(found, a), node.args)
+    end
+    found
 end
 
 # A pure recipe whose operation is a `@traceable` helper, such as RKPPL's
@@ -4749,9 +4934,8 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     # The plan's values keep their planned types; the walker types every other
     # local by the statement that assigns it (`_nonalloc_statement!`).
     value_names = Set{Symbol}(keys(types))
-    for stmt in ast.args[2].args
-        append!(body.args, _nonalloc_statement!(prog, recipe_list, types, stmt, value_names))
-    end
+    append!(body.args, _nonalloc_statements!(prog, recipe_list, types, ast.args[2].args,
+                                             value_names))
     # The same stable forms as `prepare` (`stable_rewrites.jl`). After the step
     # rule, whose decomposition spells out the fused sources `prepare` inlines:
     # the pass reads a composition or a branch's arm only from its expression.
