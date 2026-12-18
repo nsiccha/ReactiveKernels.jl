@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.112
+
+- `cpp_source` translates `Int128` as an internal scalar of both runtimes, so
+  a range of `Int64` labels can be formed without overflow and converted back
+  with a checked `Int`, as a dense label table's range check does
+  (`Int128(maximum(labels)) - Int128(minimum(labels)) + 1 <= 4 * length(labels) + 64`).
+  `Int128(x)` of an `Int64`, `Int32`, `UInt64`, `UInt32` or `Bool`, Int128
+  literals, `+`, `-` and `*` (wrapping), comparisons, `&`, `|`, `xor`, `abs`,
+  `min` and `max` are translated. `Int(x)`, `Int32(x)`, `UInt64(x)`,
+  `UInt32(x)` and `Bool(x)` of an Int128 are checked: a value outside the type
+  is Julia's `InexactError`, status 7 of the portable runtime. The C++ type is
+  GCC's and Clang's `__int128`, declared with `__extension__` so that
+  `-Wall -pedantic` stays quiet; a compiler without it, such as MSVC, stops
+  at an `#error`. The product is formed from 64-bit products, so a wasm32 link
+  against wasi-libc alone needs no compiler-rt builtin. An Int128 does not
+  cross the entry ABI and is not an element of an array or a table: such an
+  input, output, `Vector{Int128}` or `Dict` key raises `CppEmissionError`
+  naming the port or type (`cpp-translations.md`).
+
 ## 0.2.111
 
 - `cpp_source` and `cpp_entry` read a plain helper that has no `@traceable`

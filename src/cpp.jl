@@ -222,12 +222,15 @@ function _cpp_type(T)
     T === Int32 && return "int32_t"
     T === UInt64 && return "uint64_t"
     T === UInt32 && return "uint32_t"
+    T === Int128 && return "rk_cpp::int128"
     T === Bool && return "bool"
     T === ComplexF64 && return "std::complex<double>"
     T === ComplexF32 && return "std::complex<float>"
     T === Nothing && return "void"
     # The portable runtime borrows strings (labels and literals) as views.
     _cpp_textual(T) && return "std::string"
+    (_cpp_is_table(T) ? any(_cpp_int128_contained, (_cpp_table_key(T), _cpp_table_value(T))) :
+        T isa DataType && T <: AbstractArray && _cpp_int128_contained(eltype(T))) && _cpp_int128_element(T)
     T <: AbstractUnitRange && return "rk_cpp::range"
     _cpp_is_table(T) && return _cpp_table_type(T)
     (_stored_array(T) && T <: AbstractMatrix || _cpp_is_qr_q(T)) && return "rk_cpp::matrix<" * _cpp_type(eltype(T)) * ">"
@@ -238,6 +241,7 @@ function _cpp_type(T)
 end
 function _cpp_literal(ctx, x)
     x isa Bool && return _CppValue(x ? "true" : "false", Bool)
+    x isa Int128 && return _cpp_int128_literal(ctx, x)
     if x isa Integer
         typeof(x) in _CPP_INTEGER_TYPES || _cpp_error(ctx, "integer literal type ", typeof(x), " is not translated yet")
         # An unsigned literal keeps its value: its decimal digits with the
@@ -2167,6 +2171,8 @@ function _cpp_expr(ctx, ex)
         return _cpp_comprehension(ctx, ex.args[2], T)
     elseif ex.head === :macrocall
         _cpp_transparent_macro(ex) && return _cpp_expr(ctx, ex.args[end])
+        wide = _cpp_int128_macro(ex)
+        wide === nothing || return _cpp_literal(ctx, wide)
     elseif _cpp_function_literal(ex) !== nothing
         return _cpp_closure(ctx, ex)
     elseif Meta.isexpr(ex, :do, 2)
@@ -2639,6 +2645,7 @@ function _cpp_call(ctx, f, args)
     if f in (+, -, *, /, <, <=, >, >=, ==, !=, &, |, xor)
         values = _cpp_value.(Ref(ctx), args)
         length(values) == 1 && f !== (-) && return _cpp_one_operand(ctx, f, only(values))
+        _cpp_has_int128(values) && return _cpp_int128_operation(ctx, f, values)
         comparison = _cpp_mixed_comparison(ctx, f, values)
         comparison === nothing || return comparison
         op = f === xor ? "^" : string(nameof(f))
@@ -2660,7 +2667,7 @@ function _cpp_call(ctx, f, args)
             else
                 code = first(values).code
                 for value in values[2:end]
-                    code = "rk_cpp::$operation<$(_cpp_type(T))>($code, $(value.code))"
+                    code = _cpp_integer_arithmetic(ctx, operation, T, code, value.code)
                 end
             end
         end
@@ -2711,6 +2718,10 @@ function _cpp_call(ctx, f, args)
             f in (abs, floor, ceil) ? value.T : float(value.T)
         f in (floor, ceil) && value.T <: Integer && return value
         f === abs && value.T <: Unsigned && return value
+        if value.T === Int128
+            f === abs || _cpp_error(ctx, "`", f, "` of an Int128 is not translated yet; convert it with a checked `Int(x)` first")
+            return _CppValue("rk_cpp::absolute_int128($(value.code))", Int128)
+        end
         f === abs && value.T <: Integer && return _CppValue("rk_cpp::absolute<$(_cpp_type(value.T))>($(value.code))", value.T)
         prefix = f in (log, log1p, sqrt, sin, cos, tan, atanh) ? "rk_cpp::" : "std::"
         return _CppValue(prefix * name * "(" * value.code * ")", T)
@@ -2844,7 +2855,7 @@ function _cpp_call(ctx, f, args)
         a = only(args)
         T = a isa Type ? a : _cpp_value(ctx, a).T
         f === zero && !(a isa Type) && T <: AbstractArray && return _cpp_zero_array(ctx, _cpp_value(ctx, a))
-        supported = f === floatmax ? (Float32, Float64) : _CPP_SCALAR_TYPES
+        supported = f === floatmax ? (Float32, Float64) : (_CPP_SCALAR_TYPES..., Int128)
         T in supported || _cpp_error(ctx, "", f, " operand representation for ", T,
             " is not translated yet")
         # These Base operations depend on the scalar type, not its runtime value.
@@ -2867,6 +2878,7 @@ function _cpp_call(ctx, f, args)
         return _cpp_call(ctx, float(a.T), args)
     elseif f isa Type && f <: Union{AbstractFloat,Integer}
         a = _cpp_value(ctx, only(args))
+        (f === Int128 || a.T === Int128) && return _cpp_int128_conversion(ctx, f, a)
         convert = f <: Integer ? "rk_cpp::convert_integer" : "static_cast"
         return _CppValue(convert * "<" * _cpp_type(f) * ">(" * a.code * ")", f)
     elseif f === identity
@@ -4192,6 +4204,7 @@ include("cpp_data_split.jl")
 include("cpp_bindings.jl")
 include("cpp_value_and_gradient.jl")
 include("cpp_records.jl")
+include("cpp_int128.jl")
 cpp_source(p::Plan; types = nothing, name = :kernel, runtime = :exceptions, gradient = ()) =
     _translate_in_latest_world(() -> _cpp_source(p, types, name, runtime, gradient), String)
 # A portable translation records its entry (`CppEntry`); `entry = true` returns
@@ -4219,6 +4232,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     values = Dict{ValueId,Any}()
     for (v, T) in zip(p.have, input_types)
         isconcretetype(T) || _cpp_error(ctx, "HAVE `", v.name, "` requires a concrete type")
+        _cpp_int128_port(ctx, T, v.name)
         n = _cpp_name!(ctx, v.name)
         if T <: Vector && eltype(T) <: Union{AbstractFloat,Integer,Bool}
             push!(args, "const " * _cpp_type(eltype(T)) * "* " * n * "_data", "int64_t " * n * "_size")
@@ -4237,6 +4251,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     length(outs) == 1 || _cpp_error(ctx, "the C ABI currently returns one WANT")
     result = only(outs)
     _cpp_is_bottom(result) && _cpp_error(ctx, "the C ABI output has no returning numerical type")
+    _cpp_int128_port(ctx, result.T, only(p.want).name)
     if result.T <: AbstractVector && eltype(result.T) <: Union{AbstractFloat,Integer,Bool}
         data = _cpp_name!(ctx, :result_data)
         capacity = _cpp_name!(ctx, :result_capacity)

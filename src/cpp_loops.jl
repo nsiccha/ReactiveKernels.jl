@@ -400,7 +400,7 @@ function _cpp_generator_sum(ctx, generator, initial)
         _cpp_line!(child, "if (!$seeded) { $name = $term; $seeded = true; } else {")
     end
     _cpp_line!(child, T <: Integer ?
-        "$name = rk_cpp::add<$(_cpp_type(T))>($name, $term);" :
+        "$name = $(_cpp_integer_arithmetic(child, "add", T, name, term));" :
         "$name += $term;")
     seeded === nothing || _cpp_line!(child, "}")
     test === nothing || _cpp_line!(child, "}")
