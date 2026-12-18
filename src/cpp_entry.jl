@@ -37,7 +37,12 @@ struct CppEntry
     # output record layouts and the HAVE and WANT port names of their top-level
     # fields, in order. `nothing` for the scalar/vector ABI.
     record::Any
+    # The HAVE ports that are categorical labels or columns, which cross as
+    # their labels (`cpp_labels.jl`): the R bindings take an R factor there.
+    labels::Vector{Symbol}
 end
+CppEntry(name, source, inputs, want, result, result_names, gradient, record) =
+    CppEntry(name, source, inputs, want, result, result_names, gradient, record, Symbol[])
 
 Base.show(io::IO, e::CppEntry) = print(io, "CppEntry(:", e.name, ", ",
     e.record === nothing ? string(length(e.inputs), " inputs") : "record ABI",

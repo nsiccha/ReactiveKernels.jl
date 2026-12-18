@@ -299,6 +299,24 @@ static SEXP rk_r_utf8_vector(SEXP x, const char *name, const char *entry) {
     UNPROTECT(6);
     return result;
 }
+/* The labels of a categorical port (`text`: of text, else of numbers): an R
+   factor is its codes, so it becomes the level of each element, read as a
+   number where the labels are numbers. Any other vector is the labels. */
+static SEXP rk_r_labels(SEXP x, int text, const char *name, const char *entry, int *protections) {
+    if (!Rf_isFactor(x)) return x;
+    SEXP labels = PROTECT(Rf_asCharacterFactor(x)); ++*protections;
+    for (R_xlen_t i = 0; i < XLENGTH(labels); ++i)
+        if (STRING_ELT(labels, i) == NA_STRING) Rf_error("%s: input '%s' has a missing label", entry, name);
+    if (text) return labels;
+    SEXP number = PROTECT(Rf_lang2(Rf_install("as.numeric"), labels)); ++*protections;
+    SEXP call = PROTECT(Rf_lang2(Rf_install("suppressWarnings"), number)); ++*protections;
+    SEXP numbers = PROTECT(Rf_eval(call, R_BaseEnv)); ++*protections;
+    for (R_xlen_t i = 0; i < XLENGTH(numbers); ++i)
+        if (R_IsNA(REAL(numbers)[i]))
+            Rf_error("%s: input '%s' has the level '%s', which is not a number", entry, name,
+                     CHAR(STRING_ELT(labels, i)));
+    return numbers;
+}
 static const uint8_t *rk_r_utf8_bytes(SEXP s, int64_t *length) {
     *length = LENGTH(s);
     /* Keep bytes in call storage, without a protection per nested vector. */
@@ -499,6 +517,11 @@ function _cpp_r_lookup!(lines, list, keys, found, path, entry, indent)
         indent * "rk_r_inputs($list, $(length(keys)), $(found)_keys, $(found)_order, &$(found)_seen, $(found)_at, $found, $path, $entry);")
 end
 
+# The R value of the HAVE `port`, `x`: the labels of an R factor for a
+# categorical port (`rk_r_labels`), whose ABI type is `T`.
+_cpp_r_labels(x, port, T, e::CppEntry, p, entry) = port in e.labels ?
+    "rk_r_labels($x, $(Int(T === String || T === Vector{String})), $p, $entry, protections)" : x
+
 function _cpp_r_entry_bindings(e::CppEntry)
     name = string(e.name)
     entry = _cpp_c_literal(name)
@@ -510,7 +533,7 @@ function _cpp_r_entry_bindings(e::CppEntry)
     args = String[]
     for (k, input) in enumerate(e.inputs)
         field, port = "rk_$(k - 1)", _cpp_c_literal(input.port)
-        x = "rk_in[$(k - 1)]"
+        x = _cpp_r_labels("rk_in[$(k - 1)]", input.port, input.T, e, port, entry)
         if input.T <: Vector
             kind = _CPP_R_KIND[eltype(input.T)]
             push!(fields, "    const $(_cpp_type(eltype(input.T))) *$field; int64_t $(field)_n;")
@@ -729,7 +752,8 @@ function _cpp_r_record_bindings(e::CppEntry)
     isempty(inputs.fields) && push!(lines, "    (void)inputs; (void)a; (void)protections;")
     isempty(have) || _cpp_r_lookup!(lines, "inputs", have, "rk_in", "NULL", entry, "    ")
     for (k, ((field, layout), port)) in enumerate(zip(inputs.fields, have))
-        _cpp_r_record_read!(lines, layout, "a->$field", "rk_in[$(k - 1)]", string(port), entry, "    ")
+        x = _cpp_r_labels("rk_in[$(k - 1)]", port, layout.T, e, _cpp_c_literal(port), entry)
+        _cpp_r_record_read!(lines, layout, "a->$field", x, string(port), entry, "    ")
     end
     push!(lines, "}")
     # The buffers of the array results: a `Float64` result is written into the

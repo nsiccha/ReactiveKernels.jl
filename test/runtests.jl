@@ -378,6 +378,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_authored_errors.jl",
     "test_cpp_aggregate.jl",
     "test_cpp_nested_inputs.jl",
+    "test_cpp_categorical_labels.jl",
     "test_cpp_nested_outputs.jl",
     "test_cpp_complex_abi.jl",
     "test_cpp_ifelse.jl",

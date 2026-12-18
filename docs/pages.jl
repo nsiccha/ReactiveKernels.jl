@@ -26,6 +26,7 @@ const SITE_PAGES = [
         "R and WebAssembly bindings" => "cpp-bindings.md",
         "C++ workspaces" => "cpp-workspace.md",
         "Aggregate C records" => "cpp-aggregate.md",
+        "C++ categorical columns" => "cpp-categorical.md",
         "C++ ODE solves" => "cpp-ode.md",
         "Random draws" => "random.md",
         "JAX source" => "jax.md",
