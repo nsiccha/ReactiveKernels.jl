@@ -153,3 +153,17 @@ it.
 `reduce(vcat, cells; init)` puts the vector `init` before the cells' entries
 and gives `init` when there are no cells, where `reduce(vcat, cells)` raises
 Julia's error.
+
+### Leading and trailing entries in JAX
+
+From 0.2.97, `jax_source` translates `first(v, n)` and `last(v, n)` of a
+vector, Base's first and last `min(n, length(v))` entries, and Julia's
+`ArgumentError` for a negative `n`. `n` comes from the shapes (`length(x)`),
+from an integer of the bound data, or from arithmetic on them, and the module
+writes no data length. A ragged row in a plate cell counts its own length.
+Base's definitions call `range` with keywords, which translates over
+integers: `range(start; length)`, `range(; stop, length)`, `range(; length)`,
+`range(start; stop)` and the forms with a `step` give the range
+`start:stop` or `start:step:stop` that Julia builds. A start, a stop and a
+length together build a floating-point range, which is refused, as are
+non-integer ends.

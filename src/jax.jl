@@ -9173,18 +9173,10 @@ function _jax_call_positional(ctx::_JaxContext, ::Colon, args::Vector{_PyVal})
     limited = !isempty(b.limit) && (length(args) == 2 || args[2].code == "1")
     unit = length(args) == 2 || args[2].code == "1"
     # Ends that are data with a static number of steps (`_jax_trip_bound`,
-    # entries of the prepared data): that many elements from `a`, the ones
-    # past `b` repeating `b` as padding does, and the range's length as the
-    # extent that reductions and gathers mask by.
+    # entries of the prepared data).
     if !(_jax_known(ctx, a) && (_jax_known(ctx, b) || limited)) && unit
         steps = _jax_trip_bound(ctx, a, b)
-        if steps !== nothing
-            a, b = _jax_bind!(ctx, :first, a), _jax_bind!(ctx, :last, b)
-            count = "jnp.maximum(" * _py_infix("+", [_py_infix("-", [b.code, a.code]), "1"]) * ", 0)"
-            return _jax_bind!(ctx, :range, _PyVal("jnp.minimum(" *
-                _py_infix("+", [a.code, "jnp.arange(" * steps * ")"]) * ", " * b.code * ")",
-                UnitRange{Int}, false, count))
-        end
+        steps === nothing || return _jax_bounded_range(ctx, a, b, steps)
     end
     _jax_known(ctx, a) && (_jax_known(ctx, b) || limited) ||
         _jax_error("a range whose length depends on data has no JAX translation (its ",
@@ -9215,6 +9207,71 @@ function _jax_call_positional(ctx::_JaxContext, ::Colon, args::Vector{_PyVal})
     end
     _jax_with_origin(_PyVal("jnp.arange(" * a.code * ", " * _jax_plus_one(b) * ")", UnitRange{Int}),
                      _JaxScanRange(a.code))
+end
+# The range `a:b` of ends that are data, as `steps` elements from `a`, a
+# static number at least its length: the ones past `b` repeat `b` as padding
+# does, and the range's length is the extent that reductions and gathers
+# mask by.
+function _jax_bounded_range(ctx::_JaxContext, a::_PyVal, b::_PyVal, steps::AbstractString)
+    a, b = _jax_bind!(ctx, :first, a), _jax_bind!(ctx, :last, b)
+    count = "jnp.maximum(" * _py_infix("+", [_py_infix("-", [b.code, a.code]), "1"]) * ", 0)"
+    _jax_bind!(ctx, :range, _PyVal("jnp.minimum(" *
+        _py_infix("+", [a.code, "jnp.arange(" * steps * ")"]) * ", " * b.code * ")",
+        UnitRange{Int}, false, count))
+end
+# `range` with keywords over integers: the range `start:stop` or
+# `start:step:stop` that Julia builds from the ends, step and length given,
+# so the `Colon` rule above decides its static or data-limited length. A
+# start that is data with a length that has a static bound (a ragged row's
+# `last(row, k)`) takes that bound as its number of steps. Base's
+# `first(v, n)` calls `range(firstindex(v); length = m)` and `last(v, n)`
+# calls `range(; stop = lastindex(v), length = m)`. A start, a stop and a
+# length together build a floating-point range, which is refused.
+function _jax_call_keywords(ctx::_JaxContext, ::typeof(range), args::Vector{_PyVal}, kw)
+    isempty(kw) && return _jax_call_positional(ctx, range, args)
+    length(args) <= 2 ||
+        _jax_error("`range` with ", length(args), " positional arguments and keywords has no ",
+                   "JAX translation", _jax_where(ctx))
+    given = Dict{Symbol,_PyVal}(zip((:start, :stop), args))
+    for (name, v) in kw
+        name in (:start, :stop, :step, :length) ||
+            _jax_error("the keyword `", name, "` to `range` has no JAX translation", _jax_where(ctx))
+        haskey(given, name) && _jax_error("`range` given `", name, "` twice", _jax_where(ctx))
+        given[name] = v
+    end
+    for (name, v) in given
+        v.T isa Type && v.T <: Integer && !(v.T <: Bool) ||
+            _jax_error("`range` with a `", name, "` of type `", v.T, "` has no JAX translation ",
+                       "(integer starts, stops, steps and lengths do)", _jax_where(ctx))
+    end
+    start, stop, step, len = (get(given, k, nothing) for k in (:start, :stop, :step, :length))
+    unity = _jax_literal(1)
+    minus_one(v) = _jax_call(ctx, -, [v, unity])
+    if len !== nothing
+        start !== nothing && stop !== nothing &&
+            _jax_error("`range` with a start, a stop and a length (a floating-point range) has ",
+                       "no JAX translation", _jax_where(ctx))
+        if start === nothing && stop === nothing
+            step === nothing ||
+                _jax_error("`range` with a step and a length but no start or stop has no JAX ",
+                           "translation", _jax_where(ctx))
+            start = unity
+        end
+        span = step === nothing ? minus_one(len) : _jax_call(ctx, *, [step, minus_one(len)])
+        start === nothing ? (start = _jax_call(ctx, -, [stop, span])) :
+                            (stop = _jax_call(ctx, +, [start, span]))
+    end
+    stop === nothing &&
+        _jax_error("`range` without a stop or a length has no JAX translation", _jax_where(ctx))
+    start === nothing && step === nothing && (start = unity)
+    start === nothing &&
+        _jax_error("`range` with a step and a stop but no start or length has no JAX translation",
+                   _jax_where(ctx))
+    if step === nothing && len !== nothing && !_jax_known(ctx, start)
+        steps = len.static ? "max(" * len.code * ", 0)" : isempty(len.limit) ? nothing : len.limit
+        steps === nothing || return _jax_bounded_range(ctx, start, stop, steps)
+    end
+    _jax_call(ctx, Colon(), step === nothing ? [start, stop] : [start, step, stop])
 end
 _jax_plus_one(b::_PyVal) = match(r"^-?[0-9]+$", b.code) === nothing ?
     _py_infix("+", [b.code, "1"]) : string(parse(Int, b.code) + 1)

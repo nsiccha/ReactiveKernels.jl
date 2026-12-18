@@ -347,6 +347,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_filtered_generators.jl",
     "test_jax_eachindex.jl",
     "test_jax_get.jl",
+    "test_jax_first_last.jl",
     "test_jax_padded_broadcasts.jl",
     "test_jax_plate_broadcast.jl",
     "test_jax_row_matrices.jl",

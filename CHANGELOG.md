@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.97
+
+- `jax_source` translates `first(v, n)` and `last(v, n)` of a vector: its
+  first or last `min(n, length(v))` entries, with Julia's `ArgumentError` for
+  a negative `n`. `n` may come from the shapes (`length(steps)`), a bound
+  integer of the data or arithmetic on either, and a ragged row in a plate cell
+  counts its own length, not its padding. BayesianRegressionModels'
+  intrinsic second-order walk, `rw(t; order = 2, sum_to_zero = true)`, takes
+  `first(transformed, n)` and `last(differences, n - 2)`; its JAX export
+  stopped with "keyword arguments to `range` have no JAX translation", a call
+  inside Base's definitions (snag `jax-source-of-fi-68fd3740`). The module
+  writes no data length, so it serves data of any length.
+- `jax_source` also translates what those definitions call, `range` with
+  keywords over integers: `range(start; length)`, `range(; stop, length)`,
+  `range(; length)`, `range(start; stop)` and the stepped forms with a
+  `step`, as the range `start:stop` or `start:step:stop` that Julia builds. A
+  start, a stop and a length together (a floating-point range) and a
+  non-integer end are refused by name.
+
 ## 0.2.96
 
 - `cpp_source` and `cpp_entry` translate data preparation that builds lookup
