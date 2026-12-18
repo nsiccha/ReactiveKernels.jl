@@ -125,6 +125,8 @@ end
 @form BOTH rows_masked [r.a + r.b for r in rows_of(x)[x .> 0.5]]
 @form BOTH tuples_at [1.0 * t[2] for t in pairs_of(x)[k]]
 @form BOTH rows_in_helper [sum([r.a for r in rows_of(x)[k]])]
+# A sum over a tuple of a Float64 and an Int64, refused until 0.2.133.
+@form BOTH tuple_mixed_sum [sum((x[1], n))]
 
 const REFUSED = Pair{Symbol,Any}[]
 @form REFUSED repeat_tuple repeat(x; inner = (2,))
@@ -134,9 +136,13 @@ const REFUSED = Pair{Symbol,Any}[]
 @form REFUSED tuple_over_vector Tuple(v for v in x)
 @form REFUSED mapped_runtime_count map(+, x, x)
 @form REFUSED float_modulus [mod(v, 2.0) for v in x]
-@form REFUSED vectors_at [x[1:i] for i in 1:n][k]
-@form REFUSED tuple_mixed_sum [sum((x[1], n))]
 @form REFUSED field_unknown [getfield(r, ifelse(n > 1, :a, :b)) for r in rows_of(x)]
+# A gather at positions of a vector of vectors the body builds: the portable
+# runtime translates it since 0.2.120, its result holding the same inner
+# vectors as Julia's (test_cpp_nested_gathers.jl). The exception runtime's
+# `std::vector` elements would copy them, so it still refuses the nested local.
+const PORTABLE_ONLY = Pair{Symbol,Any}[]
+@form PORTABLE_ONLY vectors_at [x[1:i] for i in 1:n][k]
 
 const X = [-1.25, 0.25, 0.75, 2.0, 1.0, -0.5]
 const CASES = [(X, 3, [3, 1, 1]), (X, 3, [2, 1]), (X, 3, Int64[]), (X, 3, [4]), (X, 3, [1, 0]), (X, 3, [-1]),
@@ -218,11 +224,19 @@ function entry(fn, x, n, k)
 end
 
 struct VectorIn{T}; data::Ptr{T}; length::Int64; end
+# A nested result: the inner vectors' descriptors, then their packed values.
+struct NestedOut
+    data::Ptr{VectorIn{Float64}}; capacity::Int64; length::Int64
+    values::Ptr{Float64}; values_capacity::Int64; values_length::Int64
+end
 struct VectorOut{T}; data::Ptr{T}; capacity::Int64; length::Int64; end
 
 @testset "C++ summary operations" begin
     for (name, spec) in REFUSED, runtime in (:portable, :exceptions)
         @test_throws CppEmissionError cpp_source(spec; want = :result, name, runtime)
+    end
+    for (name, spec) in PORTABLE_ONLY
+        @test_throws CppEmissionError cpp_source(spec; want = :result, name, runtime = :exceptions)
     end
 
     if Sys.which("c++") === nothing
@@ -242,6 +256,36 @@ struct VectorOut{T}; data::Ptr{T}; capacity::Int64; length::Int64; end
                     status, value = entry(fn, x, n, k)
                     same = expected isa Exception ? status == status_of(expected) : status == 0 && isequal(value, expected)
                     same || @info "C++ and native differ" runtime name x n k expected status value
+                    @test same
+                end
+            end
+        end
+    end
+
+    @testset "a gathered vector of vectors (portable)" begin
+        sources = [cpp_source(spec; want = :result, name, runtime = :portable) for (name, spec) in PORTABLE_ONLY]
+        compiled(sources; flags = ["-fno-exceptions", "-Wall", "-Werror"]) do symbol
+            @testset "$name" for (name, spec) in PORTABLE_ONLY
+                native, fn = prepare(spec; want = :result), symbol(name)
+                for (x, n, k) in CASES
+                    expected = try native(copy(x), n, k) catch err; err end
+                    input = Ref((VectorIn(pointer(x), length(x)), n, VectorIn(pointer(k), length(k))))
+                    # The first call reports the lengths, the second fills the buffers.
+                    query = Ref(NestedOut(C_NULL, 0, 0, C_NULL, 0, 0))
+                    status = GC.@preserve x k ccall(fn, Cint, (Ptr{Cvoid}, Ref{NestedOut}), input, query)
+                    value = nothing
+                    if status == 0
+                        table = Vector{VectorIn{Float64}}(undef, query[].length)
+                        values = Vector{Float64}(undef, query[].values_length)
+                        out = Ref(NestedOut(pointer(table), length(table), 0, pointer(values), length(values), 0))
+                        status = GC.@preserve x k table values ccall(fn, Cint, (Ptr{Cvoid}, Ref{NestedOut}), input, out)
+                        if status == 0
+                            value = GC.@preserve table values [copy(unsafe_wrap(Array, e.data, e.length)) for e in table]
+                        end
+                    end
+                    same = expected isa Exception ? status == status_of(expected) :
+                        status == 0 && length(value) == length(expected) && all(map(isequal, value, expected))
+                    same || @info "C++ and native differ" name x n k expected status value
                     @test same
                 end
             end
