@@ -89,8 +89,11 @@ struct _CppOwnership
     # (`_cpp_hold_pending!`).
     pending::Vector{Any}
     temporaries::Set{String}
+    # Expressions that fill an array of their own (`_cpp_built`).
+    built::Set{String}
 end
-_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}())
+_CppOwnership() = _CppOwnership(Dict{String,Any}(), String[], Set{String}(), Set{String}(), Any[], Any[], Set{String}(),
+                                  Set{String}())
 
 mutable struct _CppContext
     locals::Dict{Symbol,Any}
@@ -118,10 +121,12 @@ mutable struct _CppContext
     # Range proofs owned by enclosing runtime loops. Helpers start afresh;
     # lexical subcontexts share a loop's collected, pure pre-loop checks.
     bounds::Vector{Any}
+    # The locals a later `push!` may still lengthen (`cpp_growth.jl`).
+    growing::Set{Symbol}
 end
 _CppContext(mod::Module = Main) = _CppContext(Dict{Symbol,Any}(), mod, nothing,
     String[], Set{String}(), Dict{String,Int}(), String[], Any[], Dict{Symbol,Any}(), Set{Symbol}(), _CppHelpers(),
-    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}(), Any[])
+    Dict{Symbol,String}(), _CppOwnership(), Dict{Symbol,Any}(), Any[], Set{Symbol}())
 
 _cpp_error_text(ctx, parts...) = string(parts...) *
     (isempty(ctx.stack) ? "" : " (in " * join(reverse(ctx.stack), ", called from ") * ")")
@@ -319,10 +324,11 @@ function _cpp_subcontext(ctx; mod = ctx.source_module, captures = ctx.captures,
     declarations = locals === nothing ? copy(ctx.declarations) : Dict{Symbol,Any}()
     unbound = locals === nothing ? copy(ctx.unbound) : Dict{Symbol,String}()
     pending = locals === nothing ? copy(ctx.pending) : Dict{Symbol,Any}()
+    growing = locals === nothing ? copy(ctx.growing) : Set{Symbol}()
     locals === nothing && (locals = copy(ctx.locals))
     locals[_CPP_MODE_KEY] = get(ctx.locals, _CPP_MODE_KEY, :exceptions)
     _CppContext(locals, mod, captures, String[], ctx.taken, ctx.numbers, ctx.stack, Any[], declarations,
-                ctx.features, ctx.helpers, unbound, ctx.ownership, pending, copy(ctx.bounds))
+                ctx.features, ctx.helpers, unbound, ctx.ownership, pending, copy(ctx.bounds), growing)
 end
 
 # A namespace-scope helper has no locals or storage from its caller. Its name
@@ -440,6 +446,8 @@ function _cpp_lambda(ctx, body; locals = nothing, mod = ctx.source_module,
     # local's storage may also be held by a name outside the lambda.
     isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.fresh &&
         push!(ctx.ownership.fresh, code)
+    isempty(child.returns) && value isa _CppValue && value.code in ctx.ownership.built &&
+        push!(ctx.ownership.built, code)
     _CppValue(code, T, owned)
 end
 
@@ -542,8 +550,10 @@ function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, sign
     escaping = Any[sub.returns...; value]
     owned = _cpp_common_owned(T, [v.owned for v in escaping if v isa _CppValue && v.T == T])
     # Returning an allocation that no local holds returns new storage on every call.
-    fresh = isempty(sub.returns) && value isa _CppValue && value.code in sub.ownership.fresh
-    _cpp_define_function!(sub, T, owned, params, sub.lines; fresh)
+    returned = isempty(sub.returns) && value isa _CppValue
+    fresh = returned && value.code in sub.ownership.fresh
+    built = returned && value.code in sub.ownership.built
+    _cpp_define_function!(sub, T, owned, params, sub.lines; fresh, built)
 end
 # A prepared plan called as a value (a prepared kernel, a kernel, a scan's step
 # or a plate's cell) becomes a function the same way, its HAVE inputs the
@@ -604,7 +614,7 @@ function _cpp_plan_function_call(ctx, p, args)
 end
 # The function's definition among the helpers. Its error returns are its
 # result type's default value, as an inline lambda's are.
-function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false)
+function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, built = false)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
     body = join("  " .* _cpp_with_rule_slots(["if (rk_context.error) return $returned;"; lines]), "\n")
@@ -613,7 +623,7 @@ function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false)
     name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
     helpers.functions[length(helpers.definitions)] = name
     _cpp_may_allocate(ctx, lines) && push!(helpers.allocating, name)
-    (; name, T, owned, fresh)
+    (; name, T, owned, fresh, built)
 end
 # A call reads each argument once: a local holding storage alone stops
 # expiring there (`_cpp_pass_storage!`), and the function the signature chose
@@ -643,6 +653,7 @@ function _cpp_called(ctx, called, parameters)
     # A function returning `nothing` runs for its effects (`_cpp_lambda`).
     called.T === Nothing && return _cpp_effects!(ctx, _CppValue(code, Nothing))
     called.fresh && push!(ctx.ownership.fresh, code)
+    called.built && push!(ctx.ownership.built, code)
     _CppValue(code, called.T, called.owned)
 end
 # Only storage passes, so a scalar's call is one signature however it is read.
@@ -978,6 +989,7 @@ function _cpp_merge_owned!(ctx, paths)
     end
 end
 function _cpp_bind!(ctx, name::Symbol, value::_CppValue)
+    _cpp_check_grown_bind(ctx, name, value)
     if haskey(ctx.locals, name)
         old = _cpp_value(ctx, ctx.locals[name])
         old.T == value.T || _cpp_error(ctx, "local `$name` changes type from ", old.T, " to ", value.T)
@@ -1510,8 +1522,11 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
         Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
+    grown = _cpp_grown_locals(ctx, statements)
+    union!(ctx.growing, keys(grown))
     i = 1
     while i < length(statements)
+        foreach(p -> p[2] < i && delete!(ctx.growing, p[1]), grown)
         if _cpp_first_positions!(ctx, statements[i], statements[i + 1])
             i += 2
             continue
@@ -1524,9 +1539,10 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
         completed === nothing || completed(ctx)
         return _CppValue("", Nothing)
     end
+    foreach(p -> p[2] < i && delete!(ctx.growing, p[1]), grown)
     last = statements[i]
     if result && !(last isa Expr && last.head in (:return, :for, :while, :break, :continue))
-        value = _cpp_expr(ctx, last)
+        value = _cpp_result_expr(ctx, last)
         if functions && _cpp_unstored(value) && isempty(ctx.returns)
             completed === nothing || completed(ctx)
             return value
@@ -1538,7 +1554,7 @@ function _cpp_body!(ctx, body; result = false, completed = nothing, functions = 
         return value
     end
     value = if result && Meta.isexpr(last, :return, 1)
-        returned = _cpp_expr(ctx, only(last.args))
+        returned = _cpp_result_expr(ctx, only(last.args))
         functions && _cpp_unstored(returned) && isempty(ctx.returns) && return returned
         _cpp_return!(ctx, returned)
     else
@@ -1556,9 +1572,9 @@ function _cpp_return!(ctx, value)
     nothing
 end
 # Whether `ex` is a statement that only runs: it leaves the body or loop, or
-# assigns. `a && ex` then is `if a; ex; end`, not a Boolean.
+# assigns or lengthens a vector. `a && ex` then is `if a; ex; end`, not a Boolean.
 _cpp_only_runs(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :(+=), :(-=), :(*=), :(/=)) ||
-    ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]))
+    _cpp_is_push(ex) || ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]))
 function _cpp_statement!(ctx, ex)
     ex isa LineNumberNode && return
     if ex isa Expr && ex.head in (:&&, :||) && _cpp_only_runs(ex)
@@ -1567,8 +1583,15 @@ function _cpp_statement!(ctx, ex)
                                     Expr(:if, condition, nothing, statement))
     end
     if ex isa Expr
+        if _cpp_is_push(ex) || ex.head === :(=) && ex.args[1] isa Symbol && _cpp_is_push(ex.args[2], ex.args[1])
+            # `out = push!(out, x)` assigns the vector to its own name.
+            value = _cpp_push!(ctx, ex.head === :(=) ? ex.args[2] : ex)
+            value === nothing || return _cpp_is_bottom(value) ? value : nothing
+        end
         if ex.head === :(=)
-            return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, ex.args[2]))
+            value = _cpp_expr(ctx, ex.args[2])
+            _cpp_check_grown_alias(ctx, ex.args[1], ex.args[2], value)
+            return _cpp_assign!(ctx, ex.args[1], value)
         elseif ex.head in (:(+=), :(-=), :(*=), :(/=))
             op = Symbol(first(String(ex.head)))
             return _cpp_assign!(ctx, ex.args[1], _cpp_expr(ctx, Expr(:call, op, ex.args...)))
@@ -1581,13 +1604,15 @@ function _cpp_statement!(ctx, ex)
             for declaration in ex.args
                 _cpp_local_declaration!(ctx, declaration)
                 if declaration isa Expr && declaration.head === :(=)
-                    value = _cpp_assign!(ctx, declaration.args[1], _cpp_expr(ctx, declaration.args[2]))
+                    value = _cpp_expr(ctx, declaration.args[2])
+                    _cpp_check_grown_alias(ctx, declaration.args[1], declaration.args[2], value)
+                    value = _cpp_assign!(ctx, declaration.args[1], value)
                     _cpp_is_bottom(value) && return value
                 end
             end
             return
         elseif ex.head === :return
-            return _cpp_return!(ctx, _cpp_expr(ctx, only(ex.args)))
+            return _cpp_return!(ctx, _cpp_result_expr(ctx, only(ex.args)))
         elseif ex.head in (:if, :elseif)
             condition = _cpp_expr(ctx, _cpp_condition_source(ex.args[1]))
             taken = _cpp_static_condition(condition)
@@ -1626,11 +1651,13 @@ function _cpp_statement!(ctx, ex)
             nest === ex || return _cpp_statement!(ctx, nest)
             iterator = ex.args[1]
             pair = _cpp_enumeration(ctx, iterator)
+            pair === nothing || _cpp_check_grown_loop(ctx, ex, nothing)
             pair === nothing || return _cpp_enumerate!(ctx, pair, ex.args[2])
             iterator isa Expr && iterator.head === :(=) && iterator.args[1] isa Symbol ||
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
             iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
+            _cpp_check_grown_loop(ctx, ex, iterable)
             name = _cpp_name!(ctx, iterator.args[1])
             sequence = _cpp_name!(ctx, :sequence)
             _cpp_line!(ctx, "const auto& " * sequence * " = " * iterable.code * ";")
@@ -1843,6 +1870,7 @@ function _cpp_expr(ctx, ex)
             for binding in bindings
                 binding isa LineNumberNode && continue
                 value = binding isa Expr && binding.head === :(=) ? _cpp_expr(child, binding.args[2]) : nothing
+                value === nothing || _cpp_check_grown_alias(child, binding.args[1], binding.args[2], value)
                 if _cpp_is_bottom(value)
                     _cpp_bottom!(child, value)
                     return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
@@ -2005,6 +2033,8 @@ function _cpp_expr(ctx, ex)
         value = _cpp_value(ctx, _cpp_expr(ctx, ex.args[2]))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
         _cpp_is_nothing(value) && (_cpp_assign!(ctx, ex.args[1], value); return value)
+        # The assigned value has two holders: the name and the expression.
+        _cpp_check_grown_alias(ctx, ex.args[1], ex.args[2], value)
         name = _cpp_name!(ctx, :assigned_value)
         kind = _stored_array(value.T) ? "auto&& " : "auto "
         _cpp_line!(ctx, kind * name * " = " * value.code * ";")
@@ -2082,6 +2112,7 @@ function _cpp_vector_of(ctx, values, T)
     elements = join((x.code for x in values), ", ")
     code = _cpp_is_portable(ctx) ? "rk_cpp::array_values<$type>(rk_context, {" * elements * "})" :
         "std::vector<" * _cpp_type(T) * ">{" * elements * "}"
+    push!(ctx.ownership.built, code)
     return _CppValue(code, Vector{T}, true)
 end
 
@@ -3328,7 +3359,11 @@ end
 # Every plan lowers its gathered row sums as one operation each
 # (`_gathered_sum_plan`, lane_sources.jl), a loop that reads the table's rows
 # in place (`_cpp_call` of a `_GatheredRowSum`, cpp_arrays.jl).
-function _cpp_plan_body!(ctx, plan::Plan, values)
+#
+# `first_cell` names the shared work of a plate's cell that the first cell alone
+# computes (`_source_first_cell_values`), with the test for that cell and the
+# lines ahead of the loop, which declare the locals that hold it.
+function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     plan = _gathered_sum_plan(plan)
     pending = copy(plan.checks)
     function check_ready!()
@@ -3357,11 +3392,14 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         args = Any[values[canon_id(plan.graph, v.id)] for v in recipe.inputs]
         op = recipe.op
         _cpp_takes_storage(op) || foreach(a -> _cpp_end_expiry!(ctx, a), args)
+        held = first_cell !== nothing && length(recipe.outputs) == 1 &&
+            canon_id(plan.graph, only(recipe.outputs).id) in first_cell.values
+        work = held ? _cpp_subcontext(ctx) : ctx
         value = if op isa _BoundConstant
             _cpp_error(ctx, "bound numerical data must remain runtime HAVE inputs")
         elseif op isa _KernelSourceOp
-            op.f isa _KernelBranch ? _cpp_branch_recipe(ctx, scope, plan, recipe, op, args) :
-                _cpp_source_recipe(ctx, scope, plan, recipe, op, args)
+            op.f isa _KernelBranch ? _cpp_branch_recipe(work, scope, plan, recipe, op, args) :
+                _cpp_source_recipe(work, scope, plan, recipe, op, args)
         elseif op isa _AuthoredScanOp
             _cpp_scan!(ctx, op, args)
         elseif op isa _HoistedPlateOp
@@ -3371,9 +3409,31 @@ function _cpp_plan_body!(ctx, plan::Plan, values)
         else
             # A call whose operands' definitions compose with it (`log(v)` of
             # `v = exp(a)`): the stable form native computes.
-            stable = op isa Function ? _cpp_stable_recipe(ctx, scope, plan, recipe, args, nothing) :
+            stable = op isa Function ? _cpp_stable_recipe(work, scope, plan, recipe, args, nothing) :
                 nothing
-            stable === nothing ? _cpp_call(ctx, op, args) : stable
+            stable === nothing ? _cpp_call(work, op, args) : stable
+        end
+        if held
+            computed = _cpp_is_function(value) ? value : _cpp_value(work, value)
+            if computed isa _CppValue && computed.T in _CPP_SCALAR_TYPES
+                name = _cpp_name!(ctx, only(recipe.outputs).name)
+                push!(first_cell.lines, _cpp_type(computed.T) * " " * name * "{};")
+                _cpp_line!(ctx, "if (" * first_cell.test * ") {")
+                start = length(ctx.lines)
+                append!(ctx.lines, work.lines)
+                _cpp_line!(ctx, name * " = " * computed.code * ";")
+                _cpp_line!(ctx, "}")
+                last(ctx.lines) == "}" &&
+                    _join_first_cell_guards!(ctx.lines, start, first_cell.closed; brace = true)
+                values[canon_id(plan.graph, only(recipe.outputs).id)] = _CppValue(name, computed.T)
+                pop!(ctx.stack)
+                check_ready!()
+                continue
+            end
+            # No local holds a function, or the value of a call that never
+            # returns: every cell runs the work.
+            append!(ctx.lines, work.lines)
+            value = computed
         end
         if _cpp_unstored(value) && length(recipe.outputs) == 1
             # A function or a transposed array is known while translating, so
@@ -3511,14 +3571,15 @@ function _cpp_callee_fields(ctx, mod, captures)
         _cpp_callee_object_fields(ctx, callee, j)
     end
 end
-function _cpp_plan_call(ctx, plan, args)
-    if _cpp_is_portable(ctx)
+function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
+    # A cell that writes the locals its loop holds is emitted in that loop.
+    if _cpp_is_portable(ctx) && first_cell === nothing
         called = _cpp_plan_function_call(ctx, plan, args)
         called === nothing || return called
     end
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     values = Dict{ValueId,Any}(canon_id(plan.graph, v.id) => a for (v, a) in zip(plan.have, args))
-    outs = _cpp_plan_body!(child, plan, values)
+    outs = _cpp_plan_body!(child, plan, values; first_cell)
     any(_cpp_is_bottom, outs) && return _CppValue(_cpp_wrap(ctx, child.lines, Union{}), Union{})
     if !_cpp_is_portable(ctx)
         length(outs) > 1 && any(v -> _stored_array(v.T), outs) && _cpp_error(ctx,
@@ -3851,6 +3912,7 @@ end
 
 include("cpp_closures.jl")
 include("cpp_loops.jl")
+include("cpp_growth.jl")
 include("cpp_portable.jl")
 include("cpp_bounds.jl")
 include("cpp_complex.jl")
@@ -3893,10 +3955,7 @@ function _cpp_source(p::Plan, types, name, runtime, gradient = (); entry = false
     length(input_types) == length(p.have) || throw(ArgumentError("one type is required per HAVE input"))
     p = _hoist_plan_plates(p, input_types;
         output_allowed = T -> T in _CPP_SCALAR_TYPES,
-        shared_input = (j, atomic, T) -> begin
-            U = j in atomic ? _plate_contract_argument_type(T, true) : T
-            U isa Type && U in _CPP_SCALAR_TYPES
-        end)
+        shared_input = (j, atomic, T) -> _cpp_plate_shares(T, j in atomic))
     if _cpp_is_portable(ctx)
         e = _cpp_resolve_branch_locals(ctx, _cpp_source_portable(ctx, p, input_types, name, ports))
         return entry ? e : e.source

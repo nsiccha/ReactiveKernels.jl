@@ -239,8 +239,7 @@ function _cpp_base_call(ctx, f, args)
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
     elseif f === push!
-        _cpp_error(ctx, "`push!` lengthens an array in place, which is not translated yet; write a comprehension, ",
-                   "or allocate the final length (`zeros(T, n)`) and write its entries")
+        _cpp_error(ctx, _CPP_PUSH_TARGET)
     elseif f isa Type && f <: Array && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_array_copy(ctx, f, _cpp_value(ctx, args[1]))
     elseif f === repeat && length(args) == 2

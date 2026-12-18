@@ -894,6 +894,108 @@ end
     @test branch_cell_bytes(4) == branch_cell_bytes(64)
 end
 
+# A plate runs a cell's shared work once above its loop, behind a guard that
+# holds the first cell's own work as a program (`_plate_hoist_guard`). That
+# program reads an array of the body as the loop does, so it does not keep the
+# array from composing: a gather still borrows its source, and a cell's matrix
+# allocates nothing.
+@kernel guarded_gather(alpha::Vector{Float64}, idx::Vector{Int}, x::Vector{Float64},
+                       y::Vector{Float64}, b::Float64, s::Float64) = begin
+    r = alpha[idx]
+    rows = plate(r, x, y) do ri, xi, yi
+        location = ri + b * xi
+        shared = log(s)
+        -shared - abs2(yi - location)
+    end
+    total = sum(rows)
+    return total
+end
+# With `count == 0` the first branch's `weighted` is a constant the plate runs
+# ahead of its cells, past the read of `eta`.
+@kernel guarded_columns(y::Vector{Float64}, eta::Matrix{Float64}, count::Int) = begin
+    nrows = size(eta, 1)
+    columns = plate(axes(eta, 2)) do k
+        cells = plate(1:nrows) do i
+            entry = eta[i, k]
+            value = if nrows == 1
+                weighted = count == 0 ? 0.0 : count * log1p(abs2(entry))
+                other = count == 1 ? 0.0 : entry
+                weighted + other
+            else
+                -abs2(y[i] - entry)
+            end
+            value
+        end
+        sum(cells)
+    end
+    total = sum(columns)
+    return total
+end
+@kernel guarded_cell_matrix(x::Vector{Vector{Float64}}, y::Vector{Vector{Float64}},
+                            b::Float64, count::Int) = begin
+    totals = plate(x, y) do xi, yi
+        eta = b .+ xi
+        table = hcat(eta, xi)
+        guarded_columns(yi, table, count)
+    end
+    total = sum(totals)
+    return total
+end
+function guarded_gather_bytes(k, n)
+    alpha, idx, x, y = collect(0.1:0.1:0.6), [mod1(5i, 6) for i in 1:n], fill(0.3, n), fill(0.2, n)
+    k(alpha, idx, x, y, 0.4, 1.3)
+    @allocated k(alpha, idx, x, y, 0.4, 1.3)
+end
+function guarded_matrix_bytes(k, n)
+    x, y = [fill(0.1c, 5) for c in 1:n], [fill(0.2, 5) for _ in 1:n]
+    k(x, y, 0.4, 0)
+    @allocated k(x, y, 0.4, 0)
+end
+
+@testset "work a guard holds as a program composes like the loop's" begin
+    calls(k, name) = occursin(string(name), string(code_expr(k)))
+    alpha, idx = collect(0.1:0.1:0.6), [mod1(5i, 6) for i in 1:40]
+    x, y = [sin(i) for i in 1:40], [cos(i) for i in 1:40]
+    k = prepare(guarded_gather)
+    @test calls(k, :_plate_hoist_guard) && calls(k, :_cell_array_gather)
+    @test k(alpha, idx, x, y, 0.4, 1.3) ≈
+        sum(@. -log(1.3) - abs2(y - (alpha[idx] + 0.4 * x)))
+    @test_throws DomainError k(alpha, idx, x, y, 0.4, -1.0)
+    @test_throws BoundsError k(alpha, [7], x[1:1], y[1:1], 0.4, 1.3)
+    guarded_gather_bytes(k, 4)
+    @test guarded_gather_bytes(k, 4) == guarded_gather_bytes(k, 4096)
+
+    xs, ys = [x[5c-4:5c] for c in 1:8], [y[5c-4:5c] for c in 1:8]
+    k = prepare(guarded_cell_matrix)
+    @test calls(k, :_plate_hoist_guard) && calls(k, :_cell_array_hcat)
+    @test k(xs, ys, 0.4, 0) ≈ sum(1:8) do c
+        -sum(abs2, ys[c] .- (0.4 .+ xs[c])) - sum(abs2, ys[c] .- xs[c])
+    end
+    single = [[0.3], [-0.2]]
+    for count in 0:2
+        mass(entry) = (count == 0 ? 0.0 : count * log1p(abs2(entry))) + (count == 1 ? 0.0 : entry)
+        @test k(single, single, 0.4, count) ≈ sum(v -> mass(0.4 + v[1]) + mass(v[1]), single)
+    end
+    guarded_matrix_bytes(k, 4)
+    @test guarded_matrix_bytes(k, 4) == guarded_matrix_bytes(k, 64)
+end
+
+# Embedding a kernel moves its recipes' positions, which the locals of its
+# inlined statements carry; a program the kernel holds moves them too.
+@testset "an embedded program's inlined statements name the moved recipe" begin
+    RK = ReactiveKernels
+    # As `_inline_source_form` writes it: the bindings in a block.
+    local_name = Symbol("#x#op3")
+    inlined = Expr(:let, Expr(:block, Expr(:(=), local_name, :a)),
+                   Expr(:call, :(__callables__[4]), local_name))
+    program = RK._PlateProgram(Expr(:function, Expr(:tuple, :__callables__, :a),
+        Expr(:block, Expr(:(=), :first_value, inlined), nothing)))
+    moved = RK._rewrite_embedded(program, Dict{Symbol,Any}(), 10)
+    statement = only(ex for ex in moved.ast.args[2].args if Meta.isexpr(ex, :(=)))
+    @test RK._inline_statement_call(statement.args[2]) == (13, Any[:a])
+    @test statement.args[2].args[2] == Expr(:call, :(__callables__[14]), Symbol("#x#op13"))
+end
+
 # One column of a matrix read at an integer vector, `A[I, k]`: a group effect's
 # margin read per row, the statement BRM names (`ranef = b[g_level, 1]`). Read
 # by a dotted sum it borrows the column, as a linear gather borrows its vector,

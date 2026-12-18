@@ -2833,9 +2833,30 @@ function _js_effect!(fn::_JsFn, v)
     v isa _JsVal && !v.static && !v.ref && _js_line!(fn, v.code * ";")
 end
 
+# The shared work a plate's cell computes in the first cell alone
+# (`_source_first_cell_values`): its values, the test for that cell, and the
+# locals ahead of the loop that hold them.
+struct _JsFirstCell
+    values::Set{ValueId}
+    test::String
+    held::Vector{String}
+    closed::Base.RefValue{Int}
+end
+
+# Remove the guard whose `if` is line `at`: the work under it has no value that
+# a local can hold (a number known while translating, a tuple, or none).
+function _js_unguard!(fn::_JsFn, at::Int)
+    deleteat!(fn.lines, at)
+    fn.indent -= 1
+    for k in at:length(fn.lines)
+        fn.lines[k] = replace(fn.lines[k], r"^  "m => "")
+    end
+end
+
 # The recipes of a plan, in order, in the current function. Returns its WANT
 # values, or `nothing` when control cannot reach the end of this plan.
-function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks)
+function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks,
+                        first_cell::Union{Nothing,_JsFirstCell} = nothing)
     mod = fn.mod
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     # The plan's input checks, each as soon as its arguments are known.
@@ -2860,6 +2881,12 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         push!(mod.stack, "recipe `" * outs * (isempty(where) ? "" : " = " * where) * "`")
         inputs = Any[values[canon_id(p.graph, v.id)] for v in recipe.inputs]
         hint = length(recipe.outputs) == 1 ? string(only(recipe.outputs).name) : "outputs"
+        held = first_cell !== nothing && length(recipe.outputs) == 1 &&
+            canon_id(p.graph, only(recipe.outputs).id) in first_cell.values
+        if held
+            _js_line!(fn, "if (" * first_cell.test * ") {")
+            fn.indent += 1
+        end
         start = length(fn.lines)
         before = copy(fn.taken)
         fold = _js_plate_fold!(kir, p, recipe, inputs)
@@ -2908,6 +2935,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         # Union{} has no value to convert, destructure or pass to later
         # recipes. Keep the call here so earlier checks and exceptions win.
         if RT === Union{}
+            held && _js_unguard!(fn, start)
             _js_effect!(fn, result)
             pop!(mod.stack)
             return nothing
@@ -2919,7 +2947,20 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                 result = _js_declared_conversion(kir, declaration.type, result)
                 _js_flush!(kir)
             end
-            if result isa _JsVal && !result.static && !result.ref
+            if held && !(result isa _JsVal && !result.static)
+                _js_unguard!(fn, start)
+                start -= 1
+                held = false
+            end
+            if held
+                name = _js_local!(fn, v.name)
+                push!(first_cell.held, name)
+                _js_line!(fn, name * " = " * result.code * ";")
+                fn.indent -= 1
+                _js_line!(fn, "}")
+                _join_first_cell_guards!(fn.lines, start, first_cell.closed; brace = true)
+                result = _js_rt(name, result.T; ref = true)
+            elseif result isa _JsVal && !result.static && !result.ref
                 name = _js_local!(fn, v.name)
                 _js_line!(fn, "const " * name * " = " * result.code * ";")
                 result = _js_rt(name, result.T; ref = true)
@@ -3168,6 +3209,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         end
     end
     i = _js_local!(fn, "i")
+    loop = length(fn.lines) + 1
     _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
     fn.indent += 1
     cell = Dict{ValueId,Any}()
@@ -3181,7 +3223,10 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         end
     end
     # A nonreturning cell still leaves an empty plate on a zero-length axis.
-    wants = _js_plan_body!(fn, row_plan, cell)
+    first_cell = _JsFirstCell(_source_first_cell_values(body, split), i * " === 0", String[], Ref(0))
+    wants = _js_plan_body!(fn, row_plan, cell; first_cell)
+    isempty(first_cell.held) ||
+        insert!(fn.lines, loop, "  "^(fn.indent - 1) * "let " * join(first_cell.held, ", ") * ";")
     E = if wants === nothing
         _checked_plate_element!(_UninferredValue[], op, map(_js_value_type, inputs), Symbol[])
     else

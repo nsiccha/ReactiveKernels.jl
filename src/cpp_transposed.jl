@@ -160,8 +160,8 @@ function _cpp_matrix_at(ctx, x::_CppRowVector, indices)
     _cpp_call(ctx, getindex, Any[x.vector, j])
 end
 # The entries and slices of a transposed matrix, read from the matrix with the
-# first two indices exchanged; a linear index counts down the transposed
-# columns.
+# first two indices exchanged, and a result that keeps both axes exchanged
+# back; a linear index counts down the transposed columns.
 function _cpp_matrix_at(ctx, x::_CppTransposedMatrix, indices)
     if length(indices) == 1
         k = only(indices)
@@ -175,7 +175,7 @@ function _cpp_matrix_at(ctx, x::_CppTransposedMatrix, indices)
                                                  _CppValue("(($at - 1) % $rows + 1)", Int64)])
     end
     value = _cpp_matrix_at(ctx, x.matrix, Any[indices[2], indices[1], indices[3:end]...])
-    all(_cpp_is_slice_index, indices[1:2]) || return value
+    all(_cpp_keeps_axis, indices[1:2]) || return value
     _cpp_transposed_copy(ctx, _cpp_held_transposed(ctx, _CppTransposedMatrix(value)))
 end
 _cpp_integer_index(index) = index isa _CppValue && index.T <: Integer && index.T !== Bool

@@ -6,6 +6,7 @@ Julia's semantics.
 Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
 rows and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
+`push!` onto a local vector is in [C++ vectors that grow](cpp-growth.md).
 
 ## Slices and comprehensions
 
@@ -100,7 +101,8 @@ A matrix takes such a vector on either axis or both, beside integers, ranges
 and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.81 and later). So
 does a Boolean vector, which selects the entries where it is `true`:
 `v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
-(status 3).
+(status 3). A transposed matrix is read the same way (0.2.84 and later; earlier
+versions exchanged the axes of a result that keeps both, as `B'[rows, :]`).
 `view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)
 or as a copy (exception runtime); `view(v, idx)` reads `v[idx]`. Views are
 read-only: writing through one raises `CppEmissionError`. A position outside

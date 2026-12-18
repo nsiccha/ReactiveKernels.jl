@@ -114,7 +114,7 @@ function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ())
     isempty(setup) || _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Array{T,rank}
-    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+    _cpp_built(ctx, child.lines, R)
 end
 
 # Structured plan operations retain one runtime loop irrespective of input sizes.
@@ -181,7 +181,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
     mark === nothing || push!(child.lines, "  " * _cpp_loop_release(mark, [carry]))
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
-    _CppValue(_cpp_wrap(ctx, child.lines, Vector{T}), Vector{T}, true)
+    _cpp_built(ctx, child.lines, Vector{T})
 end
 
 _cpp_has_array(T) = _stored_array(T) || _cpp_is_qr_q(T) ||
@@ -202,22 +202,29 @@ function _cpp_plate_tuple(ctx, a)
     _CppValue(elements, vector.T, true)
 end
 
-# Emit hoisted invariant scalar recipes produced by the shared plate-invariant
-# chokepoint (`plate_invariants.jl`). Uses the pre-computed `_HoistedPlateOp`
-# split when supplied, falling back to `_source_plate_split` for plates
-# reached dynamically inside closures or rule regions. Where the first cell's
-# own statements run among them, they read its elements.
-function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) where {K,A}
+# Whether every cell of a plate reads the same value of an input of type `T`: a
+# number, or whatever a `Ref` holds. Only a number computed from them leaves the
+# cell, as storage allocated in a cell is released with it.
+_cpp_plate_shares(T, atomic::Bool) = T isa Type && (atomic ? isconcretetype(T) : T in _CPP_SCALAR_TYPES)
+
+# The invariant split of a plate reached inside a closure or a rule region,
+# which has no `_HoistedPlateOp` to carry one (`plate_invariants.jl`).
+function _cpp_plate_split(ctx, op::_AuthoredPlateOp{K,A}, args) where {K,A}
     p = op.kernel.plan
-    if split === nothing
-        arg_types = Tuple(a isa Union{_CppValue,_CppTransposed} ? _cpp_operand_type(a) : Any for a in args)
-        all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
-        shared_types = Tuple(a isa _CppValue && a.T in _CPP_SCALAR_TYPES ? a.T : nothing for a in args)
-        split = get!(ctx.helpers.cache, (:plate_split, _CppSame(p), shared_types, all_types)) do
-            _source_plate_split(p, shared_types; all_types,
-                output_allowed = T -> T in _CPP_SCALAR_TYPES)
-        end
+    arg_types = Tuple(a isa Union{_CppValue,_CppTransposed} ? _cpp_operand_type(a) : Any for a in args)
+    all_types = Tuple(_plate_contract_argument_type(T, j in A) for (j, T) in enumerate(arg_types))
+    shared_types = Tuple(a isa _CppValue && _cpp_plate_shares(T, j in A) ? all_types[j] : nothing
+                         for (j, (a, T)) in enumerate(zip(args, arg_types)))
+    get!(ctx.helpers.cache, (:plate_split, _CppSame(p), shared_types, all_types)) do
+        _source_plate_split(p, shared_types; all_types,
+            output_allowed = T -> T in _CPP_SCALAR_TYPES)
     end
+end
+
+# Emit the invariant scalar recipes of `split` ahead of the loop. Where the
+# first cell's own statements run among them, they read its elements.
+function _cpp_plate_inputs!(ctx, op::_AuthoredPlateOp{K,A}, args; split) where {K,A}
+    p = op.kernel.plan
     split === nothing && return p, args
     isempty(split.shared.recipes) && return split.row, args
     shared_ids = Set(canon_id(p.graph, v.id) for v in split.shared.have)
@@ -244,11 +251,16 @@ function _cpp_plate!(ctx, op::_AuthoredPlateOp{K,A}, args; split = nothing) wher
         return _cpp_plan_call(ctx, row, inputs)
     end
     setup = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
+    split === nothing && (split = _cpp_plate_split(ctx, op, args))
     row, inputs = _cpp_plate_inputs!(setup, op, args; split)
+    held = _source_first_cell_values(op.kernel.plan, split)
     _cpp_broadcast_loop(ctx, arrays, :plate; setup = setup.lines) do cell, indices
         cell_args = Any[j in A ? a : _cpp_broadcast_element(cell, a, indices)
                         for (j, a) in enumerate(inputs)]
-        _cpp_plan_call(cell, row, cell_args)
+        isempty(held) && return _cpp_plan_call(cell, row, cell_args)
+        first_cell = (; values = held, lines = setup.lines, closed = Ref(0),
+                      test = join((i * " == 1" for i in indices), " && "))
+        _cpp_plan_call(cell, row, cell_args; first_cell)
     end
 end
 
@@ -417,5 +429,5 @@ function _cpp_comprehension(ctx, generator, T)
     end
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _CppValue(_cpp_wrap(ctx, child.lines, R), R, true)
+    _cpp_built(ctx, child.lines, R)
 end

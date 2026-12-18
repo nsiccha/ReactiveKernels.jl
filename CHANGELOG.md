@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.84
+## 0.2.88
 
 - A WebAssembly module of the maintained exporter
   (`benchmark/cpp_export/export.py --target wasm32-wasip1 --link`) whose
@@ -40,6 +40,56 @@ are recorded in the git history only.
   where `malloc` fails, and links it after `kernel.o`, so the module needs no
   `libc++abi.a`. The manifest of a linked module lists its imports as
   `link.imports` (snag `wasm-export-with-dedc2175`).
+
+## 0.2.87
+
+- `prepare_nonallocating` with `type_stability = :error` no longer refuses a
+  plate whose cells return a record that holds arrays, such as
+  `(; a = sum(scaled), row, b = 3 * sum(scaled), …, scaled)`, with a
+  `TypeInstabilityError` that names ReactiveKernels' own
+  `_lane_may_reference`. Such a record was refused from five fields when it
+  held the cell's intermediate and from seven when it held only the row. The
+  check whether a record holds a reused buffer of a known array type now keeps
+  that type. Under the default `:warn` the same kernels no longer warn about
+  it. Values are unchanged (snag `plate-cell-recor-79de1e13`).
+
+## 0.2.86
+
+- `jax_source` applies a generator's filter as Julia does:
+  `sum(f(j) for j in J if c(j))` computes `f(j)` only where `c(j)` holds. A
+  check in an element the filter skips, such as an index before the first
+  dose in `sum(a[j] * x[t - q[j]] for j in eachindex(q) if t > q[j])`, no
+  longer raises, and a skipped element adds nothing to the gradient, also
+  where its derivative is infinite. This holds for `sum`, `prod`, `maximum`,
+  `minimum`, `any`, `all` and filtered comprehensions, also under
+  `runtime_checks = :nan`. Checks of the filter itself and of the elements it
+  keeps still raise. See
+  [JAX array operations and loops](docs/src/jax-array-loops.md).
+
+## 0.2.85
+
+- `cpp_source` and `cpp_entry` translate `push!(out, x)` onto a local vector
+  of numbers, so a loop that collects or filters entries no longer needs its
+  final length in advance. Values, errors and static Enzyme gradients are
+  Julia's, also for empty input, and `n` appends take time proportional to
+  `n`. The vector must be one the same function body made, and it may have
+  one name only until its last `push!` has run. Other uses, such as `push!`
+  onto an input or a second name for a vector that still grows, raise
+  `CppEmissionError`: a C++ array value holds its own length, so the second
+  name would miss later entries. See
+  [C++ vectors that grow](docs/src/cpp-growth.md).
+
+## 0.2.84
+
+- `cpp_source` and `cpp_entry` gave wrong values, with no error, since 0.2.81
+  for a read of a transposed matrix that keeps both axes and has a vector of
+  positions or a Boolean vector among its indices (`B'[rows, :]`,
+  `B'[:, cols]`, `B'[keep, :]`): the result had its rows and columns
+  exchanged. It now has Julia's shape and entries. Reads that keep one axis
+  (`B'[i, cols]`), and reads of a matrix that is not transposed, were right.
+- `Matrix{E}(transpose(M))` with another element type than `M`'s converts the
+  entries in generated C++. It kept them unconverted, which the portable
+  runtime's C++ did not compile.
 
 ## 0.2.83
 

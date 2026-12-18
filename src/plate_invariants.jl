@@ -270,7 +270,8 @@ end
 #   cell raises what it raises as written;
 # - in a cell that holds a plate, the shared work runs ahead of statements
 #   without that proof;
-# - in any other cell it stays behind them, in the cell.
+# - in any other cell it stays behind them, and the first cell alone computes
+#   it (`_source_first_cell_values`).
 #
 # `shared.have` then lists the plate's per-cell arguments that the first cell
 # reads there, for which a backend passes the first cell's elements, and
@@ -302,6 +303,31 @@ function _source_plate_split(p::Plan, shared_types; kwargs...)
                Recipe[r for (i, r) in enumerate(p.recipes) if !(i in left)],
                p.producer, p.cost, p.candidates, p.checks)
     _PlateInvariantSplit(shared, row, outputs, left, setdiff(split.late_shared, late), false)
+end
+
+# The values a source backend computes in a plate's first cell alone, and holds
+# for the others: the shared work `split` leaves in the cell of plan `body`.
+# One with several results, a nested plate or scan, or a recipe without inputs
+# has no type that `output_allowed` accepted, and stays in every cell.
+function _source_first_cell_values(body::Plan, split)
+    held = Set{ValueId}()
+    split === nothing && return held
+    for i in split.late_shared
+        r = body.recipes[i]
+        length(r.outputs) == 1 && !(r.op isa _LoweredOnlyOp) &&
+            (!isempty(r.inputs) || _partial_written_literal(r)) &&
+            push!(held, canon_id(body.graph, only(r.outputs).id))
+    end
+    held
+end
+
+# Two guards of first-cell work without a line between them are one: `lines`
+# ends with a guarded block whose `if` is line `at`, and the previous block
+# ended at line `closed[]`, with a line of its own where `brace`.
+function _join_first_cell_guards!(lines, at::Int, closed::Base.RefValue{Int}; brace::Bool)
+    closed[] == at - 1 && deleteat!(lines, brace ? (at-1:at) : (at:at))
+    closed[] = length(lines)
+    nothing
 end
 
 _plate_default_shared_input(j::Int, atomic, T) =
