@@ -160,10 +160,13 @@ end
 # Two children read one input: a literal increment `loggamma(x + n) -
 # loggamma(x)`, whose two partials cancel exactly at x = 2^62 (x + n == x),
 # and the stable one, whose partial n/x is below their rounding. Natively the
-# literal child is a call of its own, so its partials meet before the other
-# child's; the JAX module keeps that order (`jax.jit` of the literal child),
-# in both orders and under both outer settings. Spliced, the caller's term
-# was added between the cancelling two and lost (the derivative was 0).
+# literal child is a call of its own (`_literal_child_call`), so its partials
+# meet before the other child's; the JAX module keeps that order (`jax.jit` of
+# the literal child), in both orders and under both outer settings. Spliced,
+# the caller's term was added between the cancelling two and lost (the
+# derivative was 0). Registered Enzyme's fast-math `reassoc` hid that natively;
+# Enzyme dogfood, which differentiates without it, showed it, so the body is
+# also checked for the call.
 @kernel increment(a::Float64, n::Int) = begin
     value = loggamma(a + n) - loggamma(a)
     return value
@@ -188,6 +191,8 @@ end
         for outer in (true, false), (spec, left, right) in
                 ((stable_first, STABLE, LITERAL), (literal_first, LITERAL, STABLE))
             k = prepare(spec; have = (:x, :n, :k), want = :total, simplify = outer)
+            body = string(ReactiveKernels.code_expr(k))
+            @test count("_literal_child_call", body) == 1
             src = ReactiveKernels._with_simplify(outer) do
                 jax_source(spec; have = (:x, :n, :k), want = :total)
             end

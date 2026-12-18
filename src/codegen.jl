@@ -9424,9 +9424,10 @@ function _lower_with_ops_collecting(p::Plan;
             continue
         end
         embedded = inline_embedded ? _embedded_kernel(r.op) : nothing
-        # The outer stable pass would rewrite a literal child's body after
-        # splicing. Keep its compiled call when the parent enables rewrites.
-        if embedded === nothing || (!embedded.simplify && _simplify())
+        # A literal child stays a call of its own (`_literal_child_call`):
+        # spliced, the outer stable pass would also rewrite its body, and
+        # Enzyme would add the caller's derivative terms between its own.
+        if embedded === nothing || !embedded.simplify
             push!(runtime_ops, r.op)
             push!(runtime_recipes, r)
             if haskey(pending_slices, r.id)
@@ -9476,8 +9477,7 @@ function _lower_with_ops_collecting(p::Plan;
                 ref === nothing || (destination = Expr(:call, ref, callargs...))
             end
             call = destination === nothing ?
-                Expr(:call, Expr(:ref, _CALLABLES_ARG, length(runtime_ops)), callargs...) :
-                destination
+                _table_call_expr(r.op, length(runtime_ops), callargs) : destination
             push!(body.args, Expr(:(=), lhs, call))
         else
             lanes = get(task_local_storage(), _PLATE_LANES, nothing)
@@ -12727,6 +12727,44 @@ end
     throw(ArgumentError("this kernel was prepared from exemplar argument " *
         "types $(Tuple(fieldtypes(S))) and was called with $(map(typeof, args)); " *
         "prepare another kernel for the new types"))
+
+# A literal prepared kernel (`simplify = false`) that a body calls as a recipe
+# of its own (a statement's whole right-hand side, `a = child(x, n)`) is
+# entered through a call of its own, never spliced into its caller: Enzyme then sums
+# every derivative contribution inside it before adding the sum to the
+# caller's, as a JAX module does for the `jax.jit`ed literal child
+# (`_jax_literal_child_boundary!`, jax.jl). Spliced (the `@inline` method
+# above, or its statements embedded in a literal caller), the caller's term
+# of a shared scalar input was added between two of the child's; where those
+# cancel exactly (`loggamma(x + n) - loggamma(x)` at `x = 2^62`, where
+# `x + n == x`), it was lost, and the gradient was 0 where the children's
+# add up to 13 in `log(x)`. Enzyme fixes no order of these additions: LLVM
+# regrouped them under registered Enzyme's fast-math `reassoc` and happened to
+# keep the term; Enzyme dogfood computes derivatives without `reassoc`. A
+# call that returns its argument unchanged does not help: Enzyme reads its
+# result as the argument itself. Array inputs share their shadow with the
+# caller, so their contributions still meet in it. One positional method per
+# operand count, each operand's type a parameter of its own, as for
+# `_KernelPreparedChild` (authoring.jl): a `Vararg` tuple hides a structured
+# operand's activity from Enzyme. A call inside an expression
+# (`child(x, n) + other(x, k)`) or as a plate's cell is still inlined.
+for count in 0:_PLATE_CALL_MAX_ARGUMENTS
+    local arguments = Any[Symbol("argument", index) for index in 1:count]
+    local types = Any[Symbol("Argument", index) for index in 1:count]
+    local typed = Any[:($a::$T) for (a, T) in zip(arguments, types)]
+    @eval @noinline _literal_child_call(child::PreparedKernel, $(typed...)) where {$(types...)} =
+        child($(arguments...))
+end
+@noinline _literal_child_call(child::PreparedKernel, args::Vararg{Any,N}) where {N} =
+    child(args...)
+
+# A body's call of the operation at table position `k` over `args`: a literal
+# prepared kernel through `_literal_child_call`, any other directly.
+_table_call_expr(op, k::Int, args) = _literal_kernel(op) ?
+    Expr(:call, GlobalRef(@__MODULE__, :_literal_child_call), Expr(:ref, _CALLABLES_ARG, k), args...) :
+    Expr(:call, Expr(:ref, _CALLABLES_ARG, k), args...)
+_literal_kernel(op) = false
+_literal_kernel(k::PreparedKernel) = !getfield(k, :simplify)
 
 # A prepared child a body calls (`_KernelPreparedChild`, a plate cell's or a
 # lazy arm's kernel) is entered through the same methods as its caller:
