@@ -141,6 +141,8 @@ and dimensions below 1 return status 1 or, in the exception runtime, throw
 later) adds along columns (`dims=1`) or rows (`dims=2`) one entry after
 another, as Julia does for a matrix, and copies the converted entries for a
 larger `dims`; it requires `dims`, as Julia does.
+[Chains of vector operations](cpp-workspace.md#storage-within-a-call)
+reuse storage.
 
 Nested array elements preserve aliases to their storage. Reading an element
 currently yields a read-only view: writing through it raises

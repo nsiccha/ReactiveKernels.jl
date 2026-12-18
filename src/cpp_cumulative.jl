@@ -1,5 +1,7 @@
 # Base.cumsum of a numerical vector. Floating-point addition follows Julia's
 # pairwise prefix accumulation; integer addition widens and wraps as add_sum.
+# Each entry is read before it is written, so the sums of an array that nothing
+# else holds and nothing reads again replace its entries.
 function _cpp_cumsum(ctx, args, kw)
     length(args) == 1 && (isempty(kw) || length(kw) == 1 && first(only(kw)) === :dims) ||
         _cpp_error(ctx, "cumsum expects one vector and an optional dims keyword")
@@ -15,11 +17,22 @@ function _cpp_cumsum(ctx, args, kw)
     child = _cpp_subcontext(ctx)
     input, dim, n, out = (_cpp_name!(ctx, s) for s in
         (:cumsum_input, :cumsum_dim, :cumsum_length, :cumsum_output))
-    _cpp_line!(child, "const auto& $input = $(a.code);")
+    in_place = a.T === Vector{T} && a.owned === true &&
+        (a.code in ctx.ownership.temporaries || _cpp_holds_alone(ctx, a))
+    if in_place
+        moved = a.code in ctx.ownership.temporaries ? "std::move($(a.code))" : a.code
+        _cpp_line!(child, "auto $out = $moved;")
+        _cpp_end_expiry!(ctx, a)
+        input = out
+    else
+        _cpp_line!(child, "const auto& $input = $(a.code);")
+    end
     _cpp_line!(child, "const auto $dim = $(d.code);")
     _cpp_guard!(child, "$dim < 1", 1, "std::invalid_argument(\"RK cumsum dimension\")")
-    _cpp_line!(child, "const int64_t $n = rk_cpp::length($input);")
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    if !in_place
+        _cpp_line!(child, "const int64_t $n = rk_cpp::length($input);")
+        _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    end
     context = _cpp_is_portable(ctx) ? "rk_context, " : ""
     _cpp_line!(child, "rk_cpp::cumsum_into($context$out, $input, $dim == 1);")
     _cpp_line!(child, "return $out;")
@@ -125,8 +138,11 @@ T cumsum_pairwise($output, const X& x,
   T right = cumsum_pairwise($(context)out, x, prefix + left, first + half, count - half);
   return left + right;
 }
+// A vector of up to 128 entries is one block of the pairwise sum. Its loop
+// stands outside the recursion, whose derivative keeps each call's values in
+// storage of its own.
 template<class T, class X>
-void cumsum_into($output, const X& x, bool accumulate) {
+RK_CPP_ALWAYS_INLINE void cumsum_into($output, const X& x, bool accumulate) {
 $failed  const int64_t n = length($(context)x);
   if (!accumulate) {
     for (int64_t i = 1; i <= n; ++i) $(write("i", "static_cast<T>($(read("i")))"))
@@ -136,7 +152,16 @@ $failed  const int64_t n = length($(context)x);
   T value = static_cast<T>($(read("1")));
   $(write("1", "value"))
   if constexpr (std::is_floating_point<T>::value) {
-    if (n > 1) cumsum_pairwise($(context)out, x, value, int64_t(2), n - 1);
+    if (n > 128) {
+      cumsum_pairwise($(context)out, x, value, int64_t(2), n - 1);
+    } else if (n > 1) {
+      T partial = static_cast<T>($(read("2")));
+      $(write("2", "value + partial"))
+      for (int64_t i = 3; i <= n; ++i) {
+        partial += static_cast<T>($(read("i")));
+        $(write("i", "value + partial"))
+      }
+    }
   } else {
     for (int64_t i = 2; i <= n; ++i) {
       value = add<T>(value, static_cast<T>($(read("i"))));

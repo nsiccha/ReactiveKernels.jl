@@ -58,36 +58,69 @@ function _cpp_broadcast_element(ctx, x::_CppBroadcast, indices)
 end
 
 _cpp_materialize(ctx, value::_CppValue) = value
-function _cpp_materialize(ctx, broadcast::_CppBroadcast)
+_cpp_materialize(ctx, broadcast::_CppBroadcast) = _cpp_broadcast_array(ctx, _cpp_broadcast_cells(ctx, broadcast))
+function _cpp_broadcast_cells(ctx, broadcast::_CppBroadcast)
     arrays = Any[]
     _cpp_broadcast_arrays!(ctx, arrays, broadcast)
-    _cpp_broadcast_loop(ctx, arrays, :broadcast) do cell, indices
+    _cpp_broadcast_cells(ctx, arrays, :broadcast) do cell, indices
         _cpp_value(cell, _cpp_broadcast_element(cell, broadcast, indices))
     end
 end
 
 # Dotted expressions and authored plates differ in the code for one cell,
 # but use the same axes, traversal order and lifetime for cell temporaries.
-function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ())
-    child = _cpp_subcontext(ctx)
+_cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ()) =
+    _cpp_broadcast_array(ctx, _cpp_broadcast_cells(emit_cell, ctx, arrays, prefix); setup)
+
+# One cell's code and the names of the axes it runs over. Its destination is
+# an array of its own (`_cpp_broadcast_array`) or a part of a larger one
+# (`_cpp_cat`).
+function _cpp_broadcast_cells(emit_cell, ctx, arrays, prefix)
     rank = maximum((_cpp_broadcast_rank(a) for a in arrays); init=0)
     lengths = [_cpp_name!(ctx, Symbol(prefix, :_length)) for _ in 1:rank]
     indices = [_cpp_name!(ctx, Symbol(prefix, :_index)) for _ in 1:rank]
     out = _cpp_name!(ctx, Symbol(prefix, :_output))
     cell = _cpp_subcontext(ctx)
     value = emit_cell(cell, indices)
-    if isempty(arrays)
+    (; arrays, prefix, rank, lengths, indices, out, cell, value)
+end
+# The runtime extent of each axis, which checks that the operands' axes agree.
+function _cpp_broadcast_axes!(ctx, cells)
+    for (d, n) in enumerate(cells.lengths)
+        _cpp_line!(ctx, "int64_t $n = 1;")
+        for array in cells.arrays
+            _cpp_line!(ctx, "$n = rk_cpp::broadcast_length($n, $(_cpp_broadcast_extent(array, d)));")
+        end
+    end
+end
+# The loops that compute every cell and store it in `out` at `position`.
+function _cpp_broadcast_fill!(ctx, cells, out, position)
+    (; cell, value) = cells
+    # Julia visits the first axis fastest. Rank fixes this nest; every extent
+    # stays a runtime value, including singleton and empty axes.
+    for (i, n) in Iterators.reverse(collect(zip(cells.indices, cells.lengths)))
+        _cpp_line!(ctx, "for (int64_t $i = 1; $i <= $n; ++$i) {")
+    end
+    mark = _cpp_loop_mark!(ctx, cell.lines, value.code)
+    append!(ctx.lines, cell.lines)
+    held = _cpp_name!(ctx, Symbol(cells.prefix, :_value))
+    _cpp_line!(ctx, "auto $held = $(value.code);")
+    _cpp_store!(ctx, out, position, held)
+    # Older outputs precede this iteration's mark. Keep only this cell's
+    # roots to avoid scanning all previous cells on every iteration.
+    mark === nothing || push!(ctx.lines, _cpp_loop_release(mark, [held]))
+    foreach(_ -> _cpp_line!(ctx, "}"), cells.indices)
+end
+function _cpp_broadcast_array(ctx, cells; setup = ())
+    (; rank, lengths, out, cell, value) = cells
+    if isempty(cells.arrays)
         _cpp_line!(cell, "return $(value.code);")
         return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
     end
+    child = _cpp_subcontext(ctx)
     T = value.T
     type = _cpp_array_element(ctx, T)
-    for (d, n) in enumerate(lengths)
-        _cpp_line!(child, "int64_t $n = 1;")
-        for array in arrays
-            _cpp_line!(child, "$n = rk_cpp::broadcast_length($n, $(_cpp_broadcast_extent(array, d)));")
-        end
-    end
+    _cpp_broadcast_axes!(child, cells)
     rank == 2 && push!(ctx.features, :matrix)
     allocation = rank == 2 ? "filled_matrix" : "filled"
     _cpp_line!(child, "auto $out = rk_cpp::$allocation<$type>(" * join(lengths, ", ") * ", $type{});")
@@ -97,24 +130,20 @@ function _cpp_broadcast_loop(emit_cell, ctx, arrays, prefix; setup = ())
         _cpp_line!(child, "if (rk_cpp::length($out) > 0) {")
         append!(child.lines, setup)
     end
-    # Julia visits the first axis fastest. Rank fixes this nest; every extent
-    # stays a runtime value, including singleton and empty axes.
-    for (i, n) in Iterators.reverse(collect(zip(indices, lengths)))
-        _cpp_line!(child, "for (int64_t $i = 1; $i <= $n; ++$i) {")
-    end
-    mark = _cpp_loop_mark!(child, cell.lines, value.code)
-    append!(child.lines, cell.lines)
-    held = _cpp_name!(ctx, Symbol(prefix, :_value))
-    _cpp_line!(child, "auto $held = $(value.code);")
-    _cpp_store!(child, out, join(indices, ", "), held)
-    # Older outputs precede this iteration's mark. Keep only this cell's
-    # roots to avoid scanning all previous cells on every iteration.
-    mark === nothing || push!(child.lines, _cpp_loop_release(mark, [held]))
-    foreach(_ -> _cpp_line!(child, "}"), indices)
+    _cpp_broadcast_fill!(child, cells, out, join(cells.indices, ", "))
     isempty(setup) || _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Array{T,rank}
-    _cpp_built(ctx, child.lines, R)
+    _cpp_new_array(ctx, child.lines, R)
+end
+
+# An array a loop of its own fills (`_cpp_built`). Where its elements are
+# numbers, nothing else holds any of its storage, so a call that takes
+# storage (`_cpp_pass_storage!`, `cumsum`) may take it over too.
+function _cpp_new_array(ctx, lines, R)
+    value = _cpp_built(ctx, lines, R)
+    eltype(R) in _CPP_SCALAR_TYPES && push!(ctx.ownership.fresh, value.code)
+    value
 end
 
 # Structured plan operations retain one runtime loop irrespective of input sizes.
@@ -431,5 +460,5 @@ function _cpp_comprehension(ctx, generator, T)
     end
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
-    _cpp_built(ctx, child.lines, R)
+    _cpp_new_array(ctx, child.lines, R)
 end
