@@ -1548,9 +1548,10 @@ end
 # With `functions`, a body whose value is a function or a transposed array
 # (`_cpp_unstored`) on its one path returns it.
 function _cpp_body!(ctx, body; result = false, completed = nothing, functions = false)
+    body = _cpp_unwrapped(body)
     _cpp_collect_declarations!(ctx, body)
     statements = body isa Expr && body.head === :block ?
-        Any[x for x in body.args if !(x isa LineNumberNode)] : Any[body]
+        Any[_cpp_unwrapped(x) for x in body.args if !(x isa LineNumberNode)] : Any[body]
     grown = _cpp_grown_locals(ctx, statements)
     union!(ctx.growing, keys(grown))
     i = 1
@@ -1602,10 +1603,29 @@ function _cpp_return!(ctx, value)
 end
 # Whether `ex` is a statement that only runs: it leaves the body or loop, or
 # assigns or lengthens a vector. `a && ex` then is `if a; ex; end`, not a Boolean.
-_cpp_only_runs(ex) = ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :(+=), :(-=), :(*=), :(/=)) ||
+_cpp_only_runs(ex) = _cpp_transparent_macro(ex) ? _cpp_only_runs(ex.args[end]) :
+    ex isa Expr && (ex.head in (:return, :break, :continue, :(=), :(+=), :(-=), :(*=), :(/=)) ||
     _cpp_is_push(ex) || ex.head in (:&&, :||) && _cpp_only_runs(ex.args[2]))
+# Macros that change no value the translation computes: `@inbounds` and
+# `@boundscheck` decide only whether Julia checks indices, which the
+# translation always checks, and `@simd` lets Julia reorder a loop's
+# iterations, which the translation runs in their order. A call of one is
+# translated as what it wraps, as a statement (`@inbounds for …`) and as a
+# value (`@inbounds x[i]`); a body's statements are read unwrapped, so its
+# analyses see the loop itself.
+const _CPP_TRANSPARENT_MACROS = (Symbol("@inbounds"), Symbol("@simd"), Symbol("@boundscheck"))
+function _cpp_transparent_macro(ex)
+    Meta.isexpr(ex, :macrocall) && length(ex.args) >= 3 || return false
+    name = ex.args[1]
+    name isa GlobalRef && (name = name.name)
+    Meta.isexpr(name, :., 2) && name.args[2] isa QuoteNode && (name = name.args[2].value)
+    name in _CPP_TRANSPARENT_MACROS
+end
+_cpp_unwrapped(ex) = _cpp_transparent_macro(ex) ? _cpp_unwrapped(ex.args[end]) : ex
+
 function _cpp_statement!(ctx, ex)
     ex isa LineNumberNode && return
+    _cpp_transparent_macro(ex) && return _cpp_statement!(ctx, ex.args[end])
     if ex isa Expr && ex.head in (:&&, :||) && _cpp_only_runs(ex)
         condition, statement = ex.args
         return _cpp_statement!(ctx, ex.head === :&& ? Expr(:if, condition, statement) :
@@ -2114,8 +2134,7 @@ function _cpp_expr(ctx, ex)
         T isa Type || _cpp_error(ctx, "a typed comprehension's element type must resolve to a type")
         return _cpp_comprehension(ctx, ex.args[2], T)
     elseif ex.head === :macrocall
-        name = ex.args[1]
-        name in (Symbol("@inbounds"), Symbol("@simd"), Symbol("@boundscheck")) && return _cpp_expr(ctx, ex.args[end])
+        _cpp_transparent_macro(ex) && return _cpp_expr(ctx, ex.args[end])
     elseif _cpp_function_literal(ex) !== nothing
         return _cpp_closure(ctx, ex)
     elseif Meta.isexpr(ex, :do, 2)
@@ -2556,6 +2575,10 @@ function _cpp_call(ctx, f, args)
     end
     tested = _cpp_type_test(ctx, f, args)
     tested === nothing || return tested
+    if f isa Type && f !== Union{} && f <: NamedTuple
+        named = _cpp_named_tuple(ctx, f, args)
+        named === nothing || return named
+    end
     if f in (==, !=, ===, !==, isequal, <, <=, >, >=, searchsortedfirst) &&
        any(x -> x isa _CppValue && x.T === _CppMessageTemplate, args)
         _cpp_error(ctx, "portable string interpolation supplies an error message only. ",
@@ -2850,6 +2873,48 @@ function _cpp_call(ctx, f, args)
 end
 
 _cpp_argtypes(args) = Any[_cpp_operand_type(a) for a in args]
+
+# `NamedTuple{names, T}(t)` and `NamedTuple{names}(t)` of a tuple: the record
+# whose fields are the tuple's elements, as the literal `(a = t[1], b = t[2])`
+# gives it, each converted to its field type in `T` as Julia's constructor
+# converts it. A named tuple is held as the tuple of its fields (the `:tuple`
+# construct in `_cpp_expr`), so a tuple whose elements have the field types
+# is the record itself. A tuple of another length throws Julia's error.
+# `nothing` for another argument.
+function _cpp_named_tuple(ctx, F, args)
+    length(args) == 1 && args[1] isa _CppValue && args[1].T <: Tuple || return nothing
+    t = only(args)
+    isconcretetype(t.T) || return nothing
+    body = Base.unwrap_unionall(F)
+    names = body.parameters[1]
+    names isa Tuple{Vararg{Symbol}} || return nothing
+    types = if isconcretetype(F)
+        fieldtypes(F)
+    elseif F isa UnionAll && body.parameters[2] === F.var
+        fieldtypes(t.T)
+    else
+        return nothing
+    end
+    if length(names) != fieldcount(t.T)
+        # Julia's constructor throws, or with names alone no such type exists.
+        E, message = isconcretetype(F) ? (ArgumentError, "Wrong number of arguments to named tuple constructor.") :
+            (ErrorException, "NamedTuple names and field types must have matching lengths")
+        return _cpp_throw!(ctx, Any[_cpp_exception(ctx, E, Any[_cpp_literal(ctx, message)])])
+    end
+    fieldtypes(t.T) == types && return _CppValue(t.code, NamedTuple{names,t.T}, t.owned)
+    all(T -> T in _CPP_SCALAR_TYPES, (fieldtypes(t.T)..., types...)) || _cpp_error(ctx, "`", F, "` of a `", t.T,
+        "` converts its values to the field types, which is translated for numbers only; ",
+        "pass values of the field types")
+    t = _cpp_held_record(ctx, t)
+    values = Any[]
+    for (i, (S, T)) in enumerate(zip(fieldtypes(t.T), types))
+        value = _cpp_call(ctx, getindex, Any[t, _cpp_literal(ctx, i)])
+        S === T || (value = _cpp_call(ctx, T, Any[value]))
+        push!(values, _cpp_value(ctx, value))
+    end
+    tuple = _cpp_tuple(values)
+    _CppValue(tuple.code, NamedTuple{names,tuple.T}, tuple.owned)
+end
 
 # A call that passes `nothing` (`_cpp_is_nothing`) binds it to a formal of a
 # translated body: a recorded helper's or a provided source's, or a kernel's,
