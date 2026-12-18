@@ -471,10 +471,40 @@ function _cpp_integer_division(ctx, f, args)
         push!(names, name)
     end
     x, y = names
-    overflow = T <: Signed && f === div ? " || ($x == std::numeric_limits<$type>::min() && $y == -1)" : ""
+    overflow = T <: Signed && f in (div, fld, cld) ? " || ($x == std::numeric_limits<$type>::min() && $y == -1)" : ""
     _cpp_guard!(ctx, "$y == 0$overflow", 4, "std::domain_error(\"RK integer division\")")
     f === div && return _CppValue("($x / $y)", T)
-    T <: Signed ? _CppValue("($y == -1 ? $type(0) : $x % $y)", T) : _CppValue("($x % $y)", T)
+    f === rem && return T <: Signed ? _CppValue("($y == -1 ? $type(0) : $x % $y)", T) : _CppValue("($x % $y)", T)
+    _cpp_rounded_division(ctx, f, T, x, y)
+end
+
+# Julia's `fld`, `cld`, `mod` and `mod1` of integers, from the truncated
+# quotient and remainder as Base derives them (`div(x, y, RoundDown)`,
+# `div(x, y, RoundUp)`, `mod`, `mod1`): the quotient one lower where the
+# division is inexact and the operands' signs differ, one higher where it is
+# inexact and they agree; the remainder moved by `y` where it is nonzero and
+# its sign differs from `y`'s (`mod(x, -1)` is 0), and `mod1`'s `y` in place of
+# a zero `mod`. `x` and `y` name the operands, `y` already checked nonzero.
+function _cpp_rounded_division(ctx, f, T, x, y)
+    type = _cpp_type(T)
+    signed = T <: Signed
+    if f in (fld, cld)
+        d = _cpp_name!(ctx, :quotient)
+        _cpp_line!(ctx, "const $type $d = $x / $y;")
+        inexact = "$d * $y != $x"
+        f === fld && return _CppValue(signed ? "($d - $type((($x < 0) != ($y < 0)) && $inexact))" : d, T)
+        return _CppValue(signed ? "($d + $type((($x > 0) == ($y > 0)) && $inexact))" : "($d + $type($inexact))", T)
+    end
+    m = _cpp_name!(ctx, :modulus)
+    if signed
+        r = _cpp_name!(ctx, :remainder)
+        _cpp_line!(ctx, "const $type $r = $y == -1 ? $type(0) : $x % $y;")
+        _cpp_line!(ctx, "const $type $m = $r != 0 && (($r < 0) != ($y < 0)) ? $type($r + $y) : $r;")
+    else
+        _cpp_line!(ctx, "const $type $m = $x % $y;")
+    end
+    f === mod && return _CppValue(m, T)
+    _CppValue("($m == 0 ? $y : $m)", T)
 end
 
 # `rem(x, T)`, also spelled `x % T`, converts the integer `x` to the integer
@@ -491,9 +521,10 @@ function _cpp_wrapping_conversion(ctx, f, x, T)
     value.T === T && return value
     _CppValue("static_cast<$(_cpp_type(T))>($(value.code))", T)
 end
-function _cpp_rem(ctx, args)
-    length(args) == 2 && args[2] isa Type && return _cpp_wrapping_conversion(ctx, rem, args[1], args[2])
-    _cpp_integer_division(ctx, rem, args)
+# `mod(x, T)` of an integer is `rem(x, T)`.
+function _cpp_rem(ctx, f, args)
+    length(args) == 2 && args[2] isa Type && return _cpp_wrapping_conversion(ctx, f, args[1], args[2])
+    _cpp_integer_division(ctx, f, args)
 end
 function _cpp_signedness(ctx, f, args)
     length(args) == 1 || _cpp_error(ctx, "`", f, "` takes one operand")
@@ -766,7 +797,13 @@ function _cpp_library_call(ctx, f, args)
     f in (_readonly_gather, _readonly_gather_runs, _gather_copy) && return _cpp_gather_call(ctx, f, args)
     f in (<<, >>, >>>) && return _cpp_shift(ctx, f, args)
     f === div && return _cpp_integer_division(ctx, div, args)
-    f === rem && return _cpp_rem(ctx, args)
+    f === rem && return _cpp_rem(ctx, rem, args)
+    # Of other operands (floats), these stay a recorded or provided source's.
+    if f in (fld, cld, mod, mod1) && length(args) == 2 && first(args) isa _CppValue &&
+       first(args).T in _CPP_INTEGER_TYPES && (f === mod && last(args) isa Type ||
+                                               last(args) isa _CppValue && last(args).T in _CPP_INTEGER_TYPES)
+        return f === mod ? _cpp_rem(ctx, mod, args) : _cpp_integer_division(ctx, f, args)
+    end
     f in (unsigned, signed) && return _cpp_signedness(ctx, f, args)
     f in (isodd, iseven) && return _cpp_parity(ctx, f, args)
     f === oftype && return _cpp_oftype(ctx, args)

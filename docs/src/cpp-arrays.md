@@ -6,7 +6,8 @@ Julia's semantics.
 Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
 rows and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
-`push!` onto a local vector is in [C++ vectors that grow](cpp-growth.md).
+`push!` onto a local vector, filtered comprehensions and nested `for` clauses
+are in [C++ vectors that grow](cpp-growth.md).
 
 ## Slices and comprehensions
 
@@ -29,9 +30,7 @@ gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
 first iterator. The element type is the element expression's, or `T`, also
 for an empty comprehension. Each axis is a runtime loop over a vector, a
-matrix or a unit range. A filtered comprehension, whose length depends on the
-data, nested `for` clauses and more than two iterators raise
-`CppEmissionError`.
+matrix or a unit range. More than two iterators raise `CppEmissionError`.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
 their promoted type as Julia converts them. The typed literal `T[x, y]`
@@ -97,6 +96,8 @@ on `nothing` or any other read of its value raises `CppEmissionError`.
 
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
 `all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
+From 0.2.108 its entries may also be tuples or named tuples of numbers, each
+copied whole, also in a plate cell (`rows[groups[o]]`).
 A matrix takes such a vector on either axis or both, beside integers, ranges
 and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.81 and later). So
 does a Boolean vector, which selects the entries where it is `true`:

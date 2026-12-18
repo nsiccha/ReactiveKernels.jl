@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.108
+
+- `cpp_source` and `cpp_entry` translate, in both runtimes, operations of
+  summary helpers they refused: `repeat(x; inner = k, outer = m)` of a vector
+  or unit range; comprehensions with nested `for` clauses or a filter,
+  `[k for k in eachindex(a) for _ in b]` and `[v for v in x if v > 0]`, as
+  their loops appending to a fresh vector of numbers; `fld`, `cld`, `mod` and
+  `mod1` of integers, with Julia's signs and `DivideError`; Statistics'
+  `median(x)` of a vector or matrix of numbers (NaN in, NaN out, Julia's
+  order of signed zeros); `map(f, x)` of one array or range, also with an
+  anonymous `f`; `getfield(r, :a)`, `getproperty(r, :a)` and
+  `getfield(t, 2)` with the field written in the call, also broadcast
+  (`getfield.(rows, :a)`); `Tuple(f(q) for q in t)` over a tuple whose length
+  its type gives (`fieldnames(T)`); and gathers `rows[idx]` and `rows[mask]`
+  of a vector of tuples or named tuples of numbers, also in a plate cell
+  (snag `rk-cpp-entry-rea-19495b7a`).
+- `sum(t)` and `prod(t)` of a tuple of numbers of one type, such as the
+  `Tuple` of a generator above, fold its fields as Julia does instead of
+  reaching the array reduction; of a tuple of mixed types they raise
+  `CppEmissionError`.
+
 ## 0.2.107
 
 - A `prepare_nonallocating` gradient reads less memory and stores less.

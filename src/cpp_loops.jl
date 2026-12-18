@@ -425,15 +425,17 @@ end
 # fastest. Each sequence is evaluated once, before any element; the element
 # type is the element expression's (converted to `T` in the typed form), as
 # Julia infers it for a type-stable body, so an empty comprehension has it
-# too. Every axis stays a runtime loop. A filter's data-dependent length,
-# nested `for` clauses and more than two iterators are not translated yet.
+# too. Every axis stays a runtime loop. A filter or nested `for` clauses give
+# a length the data decide (`_cpp_grown_comprehension`); more than two
+# iterators are not translated yet.
 function _cpp_comprehension(ctx, generator, T)
+    (Meta.isexpr(generator, :flatten) ||
+     Meta.isexpr(generator, :generator) && any(x -> Meta.isexpr(x, :filter), generator.args[2:end])) &&
+        return _cpp_grown_comprehension(ctx, generator, T)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx,
-        "a comprehension with nested `for` clauses is not translated yet")
+        "a comprehension of the form `", generator, "` is not translated yet")
     generator = _cpp_destructured_generator(generator)
     iterators = generator.args[2:end]
-    any(x -> x isa Expr && x.head === :filter, iterators) && _cpp_error(ctx,
-        "a filtered comprehension has a data-dependent length; it is not translated yet")
     length(iterators) in (1, 2) || _cpp_error(ctx,
         "a comprehension over more than two iterators is not translated yet")
     child = _cpp_subcontext(ctx)
@@ -502,4 +504,114 @@ function _cpp_comprehension(ctx, generator, T)
     _cpp_line!(child, "return $out;")
     R = matrix ? Matrix{E} : Vector{E}
     _cpp_new_array(ctx, child.lines, R)
+end
+
+# A comprehension whose length the data decide: nested `for` clauses,
+# `[e for a in A for b in B]`, of which each later clause runs once for every
+# element of the earlier ones and may read them, and a filter on any clause,
+# `[e for a in A if p]`. Julia's order is that of the loops written out, the
+# first clause outermost, so it is translated as those loops, appending each
+# element to a fresh vector with `push!` (`cpp_growth.jl`), each loop a
+# runtime loop over its sequence, evaluated where Julia evaluates it. The
+# element type is the element expression's for the clauses' element types,
+# as Julia infers it (`T`'s in the typed form `T[...]`, to which each element
+# is converted), so no elements give an empty vector of it. A name the
+# element assigns follows the loops' scoping, which is the comprehension
+# closure's: one the function already has is the function's (Julia assigns it
+# through the closure), any other each element's own. A clause of several
+# iterators (`for a in A, b in B`) together with a filter or a nested clause,
+# and elements that are not numbers, are not translated yet.
+function _cpp_grown_comprehension(ctx, generator, T)
+    levels = Tuple{Any,Any}[]  # (iterator, filter or `nothing`), outermost first
+    element = _cpp_comprehension_levels!(ctx, levels, generator)
+    # The element type, from the element expression translated where each
+    # clause's variable holds an element of its sequence; these lines are
+    # not kept.
+    probe = _cpp_subcontext(ctx)
+    for (iterator, _) in levels
+        sequence = _cpp_value(probe, _cpp_expr(probe, iterator.args[2]))
+        sequence.T <: AbstractArray || _cpp_error(ctx, "a comprehension over a ", sequence.T,
+            " is not translated yet; one over a vector, a matrix or a unit range is")
+        for table in (probe.declarations, probe.unbound, probe.pending)
+            delete!(table, iterator.args[1])
+        end
+        probe.locals[iterator.args[1]] = _CppValue(_cpp_name!(ctx, iterator.args[1]), eltype(sequence.T))
+    end
+    _cpp_shadow_locals!(probe, element)
+    value = _cpp_value(probe, _cpp_expr(probe, element))
+    _cpp_is_bottom(value) && _cpp_error(ctx,
+        "a comprehension whose element expression never returns is not translated yet")
+    E = T === nothing ? value.T : T
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a comprehension with a filter or nested `for` clauses ",
+        "whose elements are of type ", E, " is not translated yet; one whose elements are numbers is")
+    out = gensym(:comprehension)
+    body = Expr(:call, push!, out, element)
+    for (iterator, condition) in Iterators.reverse(levels)
+        condition === nothing || (body = Expr(:if, condition, Expr(:block, body)))
+        body = Expr(:for, iterator, Expr(:block, body))
+    end
+    _cpp_expr(ctx, Expr(:let, Expr(:block), Expr(:block, Expr(:(=), out, Expr(:ref, E)), body, out)))
+end
+# The clauses of a comprehension's generator, outermost first, into `levels`;
+# returns its element expression.
+function _cpp_comprehension_levels!(ctx, levels, ex)
+    nested = Meta.isexpr(ex, :flatten, 1)
+    generator = nested ? only(ex.args) : ex
+    Meta.isexpr(generator, :generator) && length(generator.args) >= 2 || _cpp_error(ctx,
+        "a comprehension of the form `", ex, "` is not translated yet")
+    clauses = generator.args[2:end]
+    condition = nothing
+    if length(clauses) == 1 && Meta.isexpr(only(clauses), :filter)
+        condition = only(clauses).args[1]
+        clauses = only(clauses).args[2:end]
+    end
+    length(clauses) == 1 || _cpp_error(ctx, "a comprehension clause of ", length(clauses), " iterators ",
+        "with a filter or a nested `for` clause is not translated yet; one iterator per clause is")
+    iterator = only(clauses)
+    Meta.isexpr(iterator, :(=), 2) && iterator.args[1] isa Symbol ||
+        _cpp_error(ctx, "a destructured comprehension iterator is not translated yet")
+    push!(levels, (iterator, condition))
+    nested ? _cpp_comprehension_levels!(ctx, levels, generator.args[1]) : generator.args[1]
+end
+
+# `Tuple(f(q) for q in t)` over a tuple `t` whose length its type gives: a
+# tuple of values known while translating (`fieldnames(T)`) or a tuple value.
+# The element expression is translated once for each entry in order, `q`
+# bound to it, so a field name it reads is known there (`getfield.(rows, q)`).
+# The count is the tuple type's, fixed structure rather than data. Each
+# element is held as it is computed, in Julia's order.
+function _cpp_tuple_generator(ctx, generator)
+    length(generator.args) == 2 && Meta.isexpr(generator.args[2], :(=), 2) &&
+        generator.args[2].args[1] isa Symbol || _cpp_error(ctx, "`Tuple` of a generator with a filter, ",
+            "several iterators or a destructured iterator is not translated yet")
+    name, source = generator.args[2].args
+    sequence = _cpp_expr(ctx, source)
+    _cpp_is_bottom(sequence) && return _cpp_bottom!(ctx, sequence)
+    entries = if sequence isa Tuple
+        Any[x for x in sequence]
+    elseif sequence isa _CppValue && sequence.T <: Tuple && isconcretetype(sequence.T)
+        held = _cpp_held_record(ctx, sequence)
+        Any[_cpp_record_field(ctx, held, i) for i in 1:fieldcount(sequence.T)]
+    else
+        _cpp_error(ctx, "`Tuple` of a generator over a ", _cpp_operand_type(sequence), " is not translated ",
+                   "yet; over a tuple, whose length its type gives, it is")
+    end
+    values = _CppValue[]
+    for entry in entries
+        body = _cpp_subcontext(ctx)
+        _cpp_shadow_locals!(body, generator.args[1])
+        for table in (body.declarations, body.unbound, body.pending)
+            delete!(table, name)
+        end
+        body.locals[name] = entry
+        value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        _cpp_has_array(value.T) && _cpp_error(ctx, "`Tuple` of a generator whose elements hold arrays ",
+            "(", value.T, ") is not translated yet; of numbers and records of numbers it is")
+        append!(ctx.lines, body.lines)
+        element = _cpp_name!(ctx, :tuple_element)
+        _cpp_line!(ctx, "auto " * element * " = " * value.code * ";")
+        push!(values, _CppValue(element, value.T, value.owned))
+    end
+    _cpp_tuple(values)
 end

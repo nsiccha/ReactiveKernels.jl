@@ -83,7 +83,11 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   array's length raise `CppEmissionError`. Write a comprehension or `vcat`, or
   allocate the final length with `zeros(T, n)` and write its entries.
 - `collect(x)` and `repeat(x, m)` of a vector or a unit range build fresh
-  vectors; a negative count is Julia's `ArgumentError`. `sum(A; dims = d)` and
+  vectors; a negative count is Julia's `ArgumentError`. So do, from 0.2.108,
+  `repeat(x; inner = k, outer = m)` with integer counts, either left out, and
+  `map(f, x)` of one vector, matrix or unit range, `f` a named or anonymous
+  function: the array of `f` of each entry, as the comprehension
+  `[f(v) for v in x]` gives it. `sum(A; dims = d)` and
   `prod(A; dims = d)` of a matrix, with `d` written as `1` or `2`, give its
   one-row or one-column matrix, each entry combined in index order from the
   operation's identity.
@@ -111,6 +115,23 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   with names alone.
 - `sign(x)` of a real scalar returns the same type as `x` and preserves
   `-0.0`, `0.0` and `NaN`.
+- `fld`, `cld`, `mod` and `mod1` of two integers (0.2.108 and later), with
+  Julia's signs: `mod(-1, 3)` is 2 and `mod1(3, 3)` is 3. A zero divisor, and
+  `fld` or `cld` of the least integer by -1, are a `DivideError` (status 4,
+  or `std::domain_error`); `mod(x, -1)` is 0. Of floats they stay refused.
+- Statistics' `median(x)` of a vector or matrix of numbers (0.2.108 and later,
+  with Statistics loaded): a float of the entries' type, or a `Float64` for
+  integers. Any NaN entry gives NaN, the order is Julia's (`-0.0` before
+  `0.0`), an even count gives `a / 2 + b / 2` of the two middle entries, and
+  no entries is an `ArgumentError` (status 1). The copy is sorted whole.
+- `getfield(r, :a)`, `getproperty(r, :a)` and `getfield(t, 2)` of a tuple or
+  named tuple with the field written in the call (0.2.108 and later), also
+  broadcast, `getfield.(rows, :a)`. `Tuple(f(q) for q in t)` over a tuple
+  whose length its type gives, such as `fieldnames(T)` or `(x, y)`, is the
+  tuple of `f` of each entry, `f` translated once per entry; its entries are
+  numbers or records of numbers. `sum(t)` and `prod(t)` of a tuple of numbers
+  of one type add or multiply its fields left to right, small integers as
+  `Int`; of a tuple of mixed types they raise `CppEmissionError`.
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
   `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`; `isequal` of
   numbers (`isequal(0.0, -0.0)` is false, `isequal(NaN, NaN)` true); `a === b`
