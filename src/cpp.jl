@@ -77,8 +77,9 @@ _CppHelpers() = _CppHelpers(String[], Dict{Any,Any}(), "kernel", Dict{Int,String
 # `fresh` is the code of each expression that allocates new storage every
 # time it runs, and `expiring` names a C++ local whose storage no other name
 # holds and whose next read is its last (`_cpp_pass_storage!`). That read may
-# take the storage instead of copying it. `loops` holds the loops being
-# lowered, the outermost first (`_cpp_loop!`).
+# take the storage instead of copying it, or write its result there
+# (`cumsum`). `loops` holds the loops being lowered, the outermost first
+# (`_cpp_loop!`).
 # `temporaries`, of the exception runtime, names the call arguments that hold
 # an array their call just computed (`_cpp_argument!`): no source name reads
 # one, so the call may take over its storage.
@@ -1907,7 +1908,14 @@ function _cpp_expr(ctx, ex)
         # (`_cpp_callee_object_fields`) is passed those fields' storage.
         keyed = _cpp_is_portable(ctx) &&
             !any(x -> x isa Expr && x.head in (:parameters, :kw, :...), ex.args[2:end])
+        lazy = _cpp_lazy_operand(f, @view ex.args[2:end])
         for (j, x) in enumerate(ex.args[2:end])
+            if j == lazy
+                value = _cpp_expr(ctx, x.args[2])
+                _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+                push!(args, value)
+                continue
+            end
             if x isa Expr && x.head === :parameters
                 foreach(k -> push!(keywords, _cpp_keyword_argument(ctx, k)), x.args)
                 continue
@@ -3204,9 +3212,10 @@ end
 
 # Whether a call binds each argument once and runs once, so an argument whose
 # storage only it holds may hand that storage over (`_cpp_pass_storage!`): a
-# kernel or authored source, `copy` and `identity`. A loop over a body, an ODE
-# right-hand side or a lazy branch may read an argument again, and keeps it.
-_cpp_takes_storage(f) = f === copy || f === identity
+# kernel or authored source, `copy`, `identity` and `cumsum`. A loop over a
+# body, an ODE right-hand side or a lazy branch may read an argument again, and
+# keeps it.
+_cpp_takes_storage(f) = f === copy || f === identity || f === cumsum
 _cpp_takes_storage(::Union{_KernelSource,PreparedKernel,_KernelPreparedChild,KernelSpec}) = true
 _cpp_takes_storage(op::_KernelSourceOp) = _cpp_takes_storage(op.f)
 _cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage(f.call)

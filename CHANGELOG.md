@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.103
+
+- Generated C++ allocates fewer arrays for a chain of vector operations, in
+  both runtimes (snag `cpp-1d-vector-op-1c364436`). `cumsum` writes its sums
+  over an array that nothing else holds and nothing reads again, and `vcat`
+  computes its last dotted operand straight into its result, so
+  `cumsum(vcat(v, exp.(w)))` allocates one array instead of three. `cumsum` of
+  up to 128 elements no longer calls a recursive function, whose derivative
+  kept each call's values in allocated storage. Values, their rounding and the
+  order of errors are unchanged. Regenerate the source to get it.
+
 ## 0.2.102
 
 - `cpp_source` marks every local of the generated C++ that nothing reads

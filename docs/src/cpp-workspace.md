@@ -100,6 +100,11 @@ functions external while Enzyme reads them, and `preserve-nvvm-end` makes them
 internal again. Without it, each file defines them as strong symbols, so two
 exported files do not link into one library.
 
+Optimize the result with `-passes='default<O2>'`, and pass `-O2` to the clang
+that compiles that bitcode too. Clang's default there is `-O0`, which gives
+unoptimized machine code from optimized bitcode: a gradient of a 50-element
+chain took 2.6 µs that way and 0.7 µs with `-O2`.
+
 Enzyme's own caches are not the program's arrays: they come from `malloc`,
 or from Enzyme's pool (see [C++ gradient entries](cpp-gradient.md)). With
 `-enzyme-pool-allocations=caller`, the pool is the workspace's own: the first
@@ -159,8 +164,9 @@ whose code allocates nothing gets no mark.
 
 The portable runtime also hands over storage that only one name holds at that
 name's last read (0.1.543 and later), where a copy would be the only other
-holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`. It
-is held by a computed argument, by a local assigned once and read once in the
+holder. Such storage is a fresh allocation, like `zeros(n)` or a `copy`, and
+since 0.2.103 also the numerical result of a dotted expression, a plate, a
+comprehension, `vcat` or `hcat`. It is held by a computed argument, by a local assigned once and read once in the
 same loop body or function, or by a plan value one recipe input reads. A
 kernel, authored source, `copy` or `identity` takes it, and so does a kernel
 parameter read once outside any loop or closure. A `copy` of storage taken
@@ -171,6 +177,14 @@ or read in a loop or closure its value comes from outside of, a value the
 kernel also returns, and an argument of a loop body, an ODE right-hand side or
 a branch, which may read it again. A declared-type check reads no runtime
 value and does not count. The exception runtime copies as before.
+
+A chain of vector operations allocates less in both runtimes (0.2.103 and
+later). `cumsum` writes its sums over an array handed to it this way when the
+element type stays the same; the exception runtime does so only for an array
+the call's own argument computes. `vcat` computes its last dotted operand
+straight into its result when only names and literals follow it and it already
+has the result's element type. `cumsum(vcat(v, exp.(w)))` then allocates one
+array instead of three. Values and the order of errors stay Julia's.
 
 Element accesses of an array of numbers copy what they read, so a local
 read whole once after accessing its elements, such as `X = copy(W)` written
