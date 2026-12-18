@@ -146,43 +146,11 @@ reuse storage.
 
 Nested array elements preserve aliases to their storage. Reading an element
 yields a read-only view: writing through it raises `CppEmissionError`, as
-writing through another borrowed view does, unless the vector alone holds
-its elements (0.2.112 and later). That is a local assigned once a
-comprehension whose element allocates a new numerical vector each time
-(`Vector{T}(undef, n)`, `zeros`, `fill`, `copy`), whose body never reads one
-of its elements whole, nor the local itself before its last use. Its other
-uses read or write entries (`rows[a][j]`) and read extents (`length`, `size`,
-`axes`, `eachindex`, `firstindex`, `lastindex` and `isempty` of `rows` or
-`rows[a]`). Writes into its elements then translate: `rows[a][j] = v` and its
-updates (`+=`, …), slice stores `rows[a][i:j] = v`, and broadcasts
-`rows[a] .= v` and `rows[a][i:j] .op= v`. A partition that counts each
-cell's rows and then fills every cell in place is one:
-
-```julia
-@kernel partition(labels::Vector{Int}, n::Int) = rows = begin
-    counts = zeros(Int, n)
-    for r in eachindex(labels)
-        counts[labels[r]] += 1
-    end
-    rows = [Vector{Int}(undef, counts[k]) for k in 1:n]
-    counts .= 0
-    for r in eachindex(labels)
-        a = labels[r]
-        counts[a] += 1
-        rows[a][counts[a]] = r
-    end
-    rows
-end
-```
-
-Any other write into an element of such a vector raises `CppEmissionError`
-and names why. The element may be an input's row, a local's array or an
-element another name holds, and Julia's write reaches that name too, which
-a stored copy would not. Writes inside a nested function, generator or
-comprehension are refused, and so is a range read `rows[i:j]` of a vector
-whose elements are written. The replacement of an element containing arrays
-(`rows[a] = v`) also raises `CppEmissionError`: retaining allocations that
-escape through arbitrary indexed writes is not implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
+writing through another borrowed view does, unless the vector alone holds its
+elements ([writes into nested elements](cpp-broadcasts.md#Writes-into-nested-elements)).
+The replacement of an element containing arrays also raises `CppEmissionError`:
+retaining allocations that escape through arbitrary indexed writes is not
+implemented yet. The exception runtime rejects nested arrays because its `std::vector` elements
 would copy arrays and lose those aliases. Array-valued scan outputs,
 array-valued `sum`/`prod` results and arrays of rank greater than two remain
 unsupported.

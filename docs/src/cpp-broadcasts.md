@@ -108,7 +108,52 @@ is Julia's:
   without one.
 
 Writing a borrowed input, or into an array whose elements are arrays, raises
-`CppEmissionError`, as for a scalar write. So does `.=` into one indexed entry,
+`CppEmissionError`, as for a scalar write, apart from the
+[writes into nested elements](#Writes-into-nested-elements) below. So does `.=` into one indexed entry,
 `w[1] .= x`, and a slice with more than two indices. The value of
 `a[I...] .= x` is a view of `a`, which is not translated; read `a` after the
 write.
+
+## Writes into nested elements
+
+From 0.2.112 the portable runtime writes into the elements of a vector of
+numerical vectors that the vector alone holds. That is a local assigned once
+a comprehension whose element allocates a new vector each time
+(`Vector{T}(undef, n)`, `zeros`, `fill`, `copy`), whose body never reads one
+of its elements whole, nor the local itself before its last use. Its other
+uses read or write entries (`rows[a][j]`) and read extents (`length`, `size`,
+`axes`, `eachindex`, `firstindex`, `lastindex` and `isempty` of `rows` or
+`rows[a]`). Writes into its elements then translate: `rows[a][j] = v` and its
+updates (`+=`, …), slice stores `rows[a][i:j] = v`, and broadcasts
+`rows[a] .= v` and `rows[a][i:j] .op= v`, each with the steps and errors
+above. A partition that counts each cell's rows and then fills every cell in
+place is one. Its translation writes each cell through `rk_cpp::writable`:
+
+```@example cpp-nested-writes
+using ReactiveKernels
+
+@kernel partition(labels::Vector{Int}, n::Int) = rows = begin
+    counts = zeros(Int, n)
+    for r in eachindex(labels)
+        counts[labels[r]] += 1
+    end
+    rows = [Vector{Int}(undef, counts[k]) for k in 1:n]
+    counts .= 0
+    for r in eachindex(labels)
+        a = labels[r]
+        counts[a] += 1
+        rows[a][counts[a]] = r
+    end
+    rows
+end
+source = cpp_source(partition; want=:rows, name=:partition, runtime=:portable)
+(prepare(partition; want=:rows)([2, 1, 2, 3, 1], 3), occursin("rk_cpp::writable(", source))
+```
+
+Any other write into an element of a vector of vectors raises
+`CppEmissionError` and names why. The element may be an input's row, a
+local's array or an element another name holds, and Julia's write reaches
+that name too, which a stored copy would not. Writes inside a nested
+function, generator or comprehension are refused, and so is a range read
+`rows[i:j]` of a vector whose elements are written. The exception runtime
+refuses every nested array.
