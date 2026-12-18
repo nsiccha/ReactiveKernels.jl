@@ -85,5 +85,6 @@ iterates, runs its body once per element with that element's type (0.2.94
 and later), so its elements may differ in type. A tuple's length is part of
 its type, not data, so the loop is unrolled: the tuple is evaluated once and
 each element is bound in a scope of its own, as Julia scopes each iteration.
-A loop over a tuple of unknown length, and a `break`, `continue` or `return`
-that leaves a loop over a tuple, raise `CppEmissionError`.
+`continue` and `break` leave it as Julia's do (0.2.122 and later): `continue`
+ends that element's iteration and `break` also skips every later element. A
+loop over a tuple of unknown length raises `CppEmissionError`.

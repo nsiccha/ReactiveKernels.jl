@@ -575,37 +575,61 @@ end
 # element's own type (a C++ range loop needs one element type, and a
 # `std::tuple` has no iterator). The tuple's length and element types are
 # known while translating, so the loop is unrolled: the tuple is evaluated
-# once, and each element is bound in a `let` scope of its own, as Julia gives
-# each iteration a fresh scope. A `break`, `continue` or `return` of the loop
-# has no counterpart in the unrolled scopes and is refused.
+# once, and each element's iteration is a block of its own that binds the
+# element (`_cpp_let_scope`), as Julia gives each iteration a fresh scope.
+# A body that can leave its iteration by `continue` or `break` runs each
+# iteration as a loop that runs once, `do { ... } while (false)`, which both
+# leave. A `break` also sets a flag that the later iterations test, so none of
+# them runs; the last iteration needs none.
 function _cpp_tuple_loop!(ctx, symbol, x, body)
     Base.isvatuple(x.T) && _cpp_error(ctx, "a loop over a ", x.T, " of unknown length is not translated")
-    _cpp_leaves_loop(body) && _cpp_error(ctx, "`break`, `continue` or `return` in a loop over a ",
-        "tuple is not translated yet; the tuple's elements are visited by an unrolled loop")
-    if fieldcount(x.T) == 0
+    # Authored sources refuse a `return` that crosses a loop before they
+    # reach the emitter (`_traceable_tail_body`), so none is translated here.
+    _cpp_returns(body) && _cpp_error(ctx, "`return` in a loop over a tuple is not translated yet")
+    n = fieldcount(x.T)
+    if n == 0
         isempty(x.code) || _cpp_line!(ctx, "static_cast<void>(" * x.code * ");")
         return
     end
     name = _cpp_name!(ctx, :tuple)
     _cpp_line!(ctx, "const auto& $name = $(x.code);")
     sequence = _CppValue(name, x.T)
-    for i in 1:fieldcount(x.T)
+    leaves = _cpp_leaves_loop(body)
+    broken = n > 1 && _cpp_leaves_loop(body, (:break,)) ? _cpp_name!(ctx, :tuple_break) : nothing
+    broken === nothing || _cpp_line!(ctx, "bool $broken = false;")
+    for i in 1:n
         element = Expr(:(=), symbol, Expr(:call, getindex, sequence, i))
-        value = _cpp_statement!(ctx, Expr(:let, element, Expr(:block, body, nothing)))
-        # An element whose iteration always throws ends the loop there.
-        _cpp_is_bottom(value) && return value
+        child, value = _cpp_let_scope(ctx, Any[element], body)
+        if value === nothing
+            child.locals[_CPP_TUPLE_BREAK] = i < n ? broken : nothing
+            mark = length(ctx.ownership.changes)
+            value = _cpp_body!(child, body)
+            _cpp_settle_owned!(ctx, mark)
+        end
+        guarded = broken !== nothing && i > 1
+        indent = guarded ? "  " : ""
+        guarded && _cpp_line!(ctx, "if (!$broken) {")
+        _cpp_line!(ctx, indent * (leaves ? "do {" : "{"))
+        append!(ctx.lines, indent * "  " .* child.lines)
+        append!(ctx.returns, child.returns)
+        _cpp_line!(ctx, indent * (leaves ? "} while (false);" : "}"))
+        guarded && _cpp_line!(ctx, "}")
+        # An iteration that always throws ends the loop there, unless the
+        # body may leave it first.
+        !leaves && _cpp_is_bottom(value) && return value
     end
     return
 end
-# Whether `ex` leaves the loop around it: `return` outside a nested function,
-# `break` or `continue` outside a nested loop.
-function _cpp_leaves_loop(ex, nested = false)
+# The key of a tuple loop's `break` flag among the locals of its iteration's
+# body: the flag's C++ name, or `nothing` where `break` needs no flag.
+const _CPP_TUPLE_BREAK = gensym(:cpp_tuple_break)
+# Whether `ex` has one of `heads`, `break` or `continue`, of the loop around
+# it: outside a nested function or loop.
+function _cpp_leaves_loop(ex, heads = (:break, :continue))
     ex isa Expr || return false
-    ex.head in (:function, :(->)) && return false
-    ex.head === :return && return true
-    ex.head in (:break, :continue) && return !nested
-    nested |= ex.head in (:for, :while)
-    any(x -> _cpp_leaves_loop(x, nested), ex.args)
+    ex.head in (:function, :(->), :for, :while) && return false
+    ex.head in heads && return true
+    any(x -> _cpp_leaves_loop(x, heads), ex.args)
 end
 
 # A local Dict filled by get!(d, key, position) in encounter order and

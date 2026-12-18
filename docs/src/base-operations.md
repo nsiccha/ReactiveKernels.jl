@@ -128,8 +128,9 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - `sign(x)` of a real scalar returns the same type as `x` and preserves
   `-0.0`, `0.0` and `NaN`.
 - Keyword `repeat`, `map`, integer `fld`, `cld`, `mod` and `mod1`,
-  Statistics' `median`, and the fields and folds of tuples (0.2.114 and later)
-  are in [C++ summary operations](cpp-summaries.md).
+  Statistics' `median`, and the fields and folds of tuples (0.2.114 and later),
+  and `findfirst(f, x)` with its `nothing` (0.2.122 and later) are in
+  [C++ summary operations](cpp-summaries.md).
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
   `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`;
   `hypot(x, y)` of two real numbers (0.2.110 and later), in the float type
