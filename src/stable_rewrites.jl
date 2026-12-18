@@ -226,9 +226,10 @@ end
 # at its original call site (including its exceptions and dispatch).
 # The lowering keeps this work inside the nonempty-plate guard. Reverse mode
 # must never multiply an unused overflowing exponential by a zero adjoint, so
-# a lazy denominator's arm reads a part only in the copy of its plate where
-# that part is finite (`_rk_div_by_finite_scale`, `_rk_div_by_unit_scale`,
-# below); any other lazy cell arm retains its original helper.
+# a lazy denominator's arm, or any branch arm of a plate cell (a law's guard
+# on its parameters), reads a part only in the copy of its plate where that
+# part is finite (`_rk_div_by_finite_scale`, `_rk_div_by_unit_scale`, below;
+# `_rw_arm_version`).
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
 @_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
@@ -239,8 +240,9 @@ end
 # only where it is finite (`ok`). The plate then runs in two copies
 # (`_rw_versioned_loop`): where `ok`, each cell reads `scale`, the same number
 # its own call computes; elsewhere each cell computes its own reciprocal, as
-# the literal does. In a lazy denominator's arm (`_rw_div_conditional`) only
-# the cells that select the arm read it, so when none does, reverse mode
+# the literal does. In a lazy denominator's arm (`_rw_div_conditional`), or a
+# cell's branch arm, only the cells that select the arm read it, so when none
+# does, reverse mode
 # multiplies a zero adjoint by a finite number, never by an overflowed
 # exponential. `1 / exp(x)` in such an arm is moved the same way
 # (`_rk_div_by_finite_scale`). No cell branches on `ok`: that branch, on a value the loop
@@ -462,6 +464,9 @@ struct _RwLoop
     prelude::Vector{Any}
     hoist::Bool                 # a plate loop, whose prelude runs before its cells
     versions::Vector{Pair{Symbol,Symbol}}  # cell operand => its prelude part (`_rw_loop_version`)
+    # A branch arm inside a plate cell: the plate whose copy where a part is
+    # finite the arm's cells may read it (`_rw_arm_version`), or `nothing`.
+    plate::Union{Nothing,_RwLoop}
 end
 
 struct _RwContext
@@ -479,7 +484,11 @@ end
 
 # A loop or branch the walk is inside, where nothing can be computed once
 # before the cells: a plate loop's `available` names are readable before it.
-_rw_barrier() = _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[])
+_rw_barrier(plate = nothing) =
+    _RwLoop(Set{Symbol}(), Dict{Any,Symbol}(), Any[], false, Pair{Symbol,Symbol}[], plate)
+# The plate around a branch arm entered from `loops`: the innermost loop if it
+# is a plate, or the plate around the arm it is.
+_rw_arm_plate(loops) = isempty(loops) ? nothing : (l = last(loops); l.hoist ? l : l.plate)
 
 # A name defined outside the loop being rewritten, under `hoisted`: readable
 # there, but its definition is not, so no rewrite moves the work that computed
@@ -839,17 +848,29 @@ end
 # is. An inline call's operands move with it; a definition's operands must be
 # readable at the site (`movable`).
 function _rw_operand(a, ctx::_RwContext, env)
-    # A name bound to another name (an inlined source's `let var"#x#opk" = x`)
-    # reads that name's definition.
-    hops = 0
-    while a isa Symbol
-        haskey(env, a) || return (nothing, false)
-        value = env[a]
-        value isa Symbol || return (_rw_view(value, ctx, env), true)
-        a = value
-        (hops += 1) > 64 && return (nothing, false)
+    named = false
+    for _ in 1:64
+        # A name bound to another name (an inlined source's `let var"#x#opk" = x`)
+        # reads that name's definition.
+        hops = 0
+        while a isa Symbol
+            haskey(env, a) || return (nothing, false)
+            value = env[a]
+            a = value
+            value isa Symbol || (named = true; break)
+            (hops += 1) > 64 && return (nothing, false)
+        end
+        a isa Symbol && return (nothing, false)
+        view = _rw_view(a, ctx, env)
+        named |= _rw_reads_named(a)
+        # An inlined call's boundary (`sigma.checked_call`, the call's checks
+        # stay at their own statements) is `identity` of the value it passes
+        # on: the call is that value's.
+        view !== nothing && view.f === identity && !view.broadcast &&
+            length(view.args) == 1 || return (view, named)
+        a = only(view.args)
     end
-    (_rw_view(a, ctx, env), _rw_reads_named(a))
+    (nothing, false)
 end
 # Whether the view of an inline expression reads a name's definition (a
 # declaration of a named value, possibly inside another wrapper): its operands
@@ -1165,6 +1186,8 @@ function _rw_rule_inv(outer::_RwView, ctx, env)
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
     hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
 end
+# `x`, or when it is `nothing` what `alternative()` gives.
+_rw_or(x, alternative) = x === nothing ? alternative() : x
 # `lazy` is the context around a lazy denominator's choice
 # (`_rw_div_conditional`), whose arm is `outer`.
 function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
@@ -1183,13 +1206,17 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         unit !== nothing && _rw_movable(unit[2], def, ctx, env) || return nothing
         f = _rw_ref(unit[1].f)
         # The reciprocal before the nearest plate's cells: every cell reads it
-        # (`_rk_div_by_unit_inv`), or, in a lazy denominator's arm, the cells
-        # of that plate's copy where it is finite do (`_rk_div_by_unit_scale`,
-        # `_rw_loop_version`), the plate as seen around the arm's choice.
+        # (`_rk_div_by_unit_inv`), or, in a lazy denominator's arm or a branch
+        # arm of the cell, the cells of that plate's copy where it is finite
+        # do (`_rk_div_by_unit_scale`, `_rw_loop_version`, `_rw_arm_version`),
+        # the plate as seen around the arm's choice.
+        operands = Any[c, f, unit[2]]
         part = outer.broadcast ? nothing :
             lazy === nothing ? (ctx.parts ?
-                _rw_loop_part(ctx, env, :_rk_div_by_unit_inv, Any[c, f, unit[2]]) : nothing) :
-            lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, Any[c, f, unit[2]]) :
+                _rw_or(_rw_loop_part(ctx, env, :_rk_div_by_unit_inv, operands),
+                       () -> _rw_arm_version(ctx, env, :_rk_div_by_unit_scale, operands)) :
+                nothing) :
+            lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, operands) :
             nothing
         return part === nothing ?
             _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2]) :
@@ -1198,7 +1225,8 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     f, x = _rw_ref(hit[1].f), hit[2]
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
     scale = outer.broadcast ? nothing :
-        lazy === nothing ? _rw_loop_scale(ctx, env, f, x) :
+        lazy === nothing ? _rw_or(_rw_loop_scale(ctx, env, f, x),
+                                  () -> _rw_arm_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x])) :
         lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_finite_scale, Any[f, x]) : nothing
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
@@ -1362,7 +1390,7 @@ end
 function _rw_plate_expr(ex, plate, ctx, env)
     assigned = keys(_rw_count!(Dict{Symbol,Int}(), ex))
     loop = _RwLoop(setdiff(union(ctx.params, keys(env)), assigned),
-                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[])
+                   Dict{Any,Symbol}(), Any[], true, Pair{Symbol,Symbol}[], nothing)
     push!(ctx.loops, loop)
     inner = ctx.hoisted ? Dict{Symbol,Any}(name => _RwOuter() for name in keys(env)) :
             copy(env)
@@ -1401,10 +1429,17 @@ function _rw_plate_expr(ex, plate, ctx, env)
         Expr(:call, GlobalRef(Base, :CartesianIndices), plate.axes)))
     Expr(:if, has_cells, Expr(:block, loop.prelude..., result))
 end
+# `f(x)^k` as `exp(k * x)` only for a power below 1, where it keeps a finite
+# value and slope beyond `exp(x)`'s range. Above 1 it overflows at a smaller
+# `x` than the authored power's operands do, so where the program discards
+# the power (an unselected arm, a factor its plate does not use), reverse mode
+# would multiply its zero adjoint by an infinite slope, NaN where the authored
+# derivative is 0; and it extends no range there.
+_rw_fused_power(k::Real) = k < 1
 function _rw_rule_pow(outer::_RwView, ctx, env)
     length(outer.args) == 2 || return nothing
     k = outer.args[2]
-    k isa Union{Int,Float64} || return nothing
+    k isa Union{Int,Float64} && _rw_fused_power(k) || return nothing
     hit = _rw_unary(outer.args[1], ctx, env, outer, _rw_is_exp)
     hit === nothing && return nothing
     power = k isa Int ? Expr(:call, GlobalRef(Base, :Val), k) : k
@@ -1414,7 +1449,7 @@ function _rw_rule_literal_pow(outer::_RwView, ctx, env)
     length(outer.args) == 3 || return nothing
     _rw_resolve(outer.args[1], @__MODULE__) === (^) || return nothing
     power = outer.args[3]
-    Meta.isexpr(power, :call, 2) && power.args[2] isa Int &&
+    Meta.isexpr(power, :call, 2) && power.args[2] isa Int && _rw_fused_power(power.args[2]) &&
         _rw_resolve(power.args[1], @__MODULE__) === Val || return nothing
     hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
     hit === nothing && return nothing
@@ -1444,9 +1479,9 @@ _rw_site_operand(a) = a isa Union{Number,Symbol,QuoteNode,GlobalRef} ||
 # nearest plate loop when every operand is readable there (a name the loop
 # never assigns, a literal, a constant), else `nothing`. One name serves every
 # use of the same call in that loop.
-function _rw_loop_part(ctx::_RwContext, env, helper, operands)
-    isempty(ctx.loops) && return nothing
-    loop = last(ctx.loops)
+function _rw_loop_part(ctx::_RwContext, env, helper, operands,
+                       loop = isempty(ctx.loops) ? nothing : last(ctx.loops))
+    loop === nothing && return nothing
     loop.hoist || return nothing
     resolved = Any[]
     for a in operands
@@ -1467,16 +1502,29 @@ end
 # two copies (`_rw_versioned_loop`), whose cells read `_rk_part_scale(part)`
 # where `_rk_part_ok(part)` holds and `nothing` elsewhere for the operand. One
 # operand serves every use of the same part in that loop.
-function _rw_loop_version(ctx::_RwContext, env, helper::Symbol, operands)
-    part = _rw_loop_part(ctx, env, helper, operands)
+function _rw_loop_version(ctx::_RwContext, env, helper::Symbol, operands,
+                          loop = isempty(ctx.loops) ? nothing : last(ctx.loops))
+    part = _rw_loop_part(ctx, env, helper, operands, loop)
     part === nothing && return nothing
-    loop = last(ctx.loops)
     for (operand, p) in loop.versions
         p === part && return operand
     end
     operand = Symbol("#stable_operand#", ctx.reads[] += 1)
     push!(loop.versions, operand => part)
     operand
+end
+
+# In a branch arm of a plate cell (a law's guard on its parameters, `nu > 0
+# && scale > 0 ? density : -Inf`), the same versioned part of the plate around
+# the arm, or `nothing`. Only the cells that take the arm read it, as in a
+# lazy denominator's arm (`_rw_div_conditional`): when none does, reverse mode
+# multiplies a zero adjoint by the finite part, never by an overflowed
+# exponential, and where the part is not finite the plate's other copy
+# computes what the source does.
+function _rw_arm_version(ctx::_RwContext, env, helper::Symbol, operands)
+    ctx.parts && !isempty(ctx.loops) || return nothing
+    plate = last(ctx.loops).plate
+    plate === nothing ? nothing : _rw_loop_version(ctx, env, helper, operands, plate)
 end
 
 # The plate loop `result` (rewritten from `original`) in its two copies
@@ -1763,8 +1811,9 @@ function _rw_expr(ex, ctx::_RwContext, env::Dict{Symbol,Any})
         loops = copy(ctx.loops)
         empty!(ctx.loops)
         # A branch inside a loop is still repeated, but nothing in it moves
-        # before the loop.
-        isempty(loops) || push!(ctx.loops, _rw_barrier())
+        # before the loop, except a part its cells read only in the copy of
+        # their plate where the part is finite (`_rw_arm_version`).
+        isempty(loops) || push!(ctx.loops, _rw_barrier(_rw_arm_plate(loops)))
         for a in ex.args[2:end]
             push!(args, _rw_expr(a, ctx, copy(env)))
         end

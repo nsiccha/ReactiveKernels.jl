@@ -62,7 +62,7 @@ end
     y = a .+ b
 end
 @kernel stable_power(x) = begin
-    y = exp.(x) .^ 2
+    y = exp.(x) .^ -2
 end
 @kernel scalar_inverse(x::Int) = begin
     y = x .^ -1
@@ -148,7 +148,7 @@ end
 @testset "stable algebra still recognizes literal broadcast powers" begin
     k = prepare(stable_power)
     x = [-2.0, 0.0, 2.0]
-    @test k(x) ≈ exp.(x) .^ 2
+    @test k(x) ≈ exp.(x) .^ -2
     @test occursin("_rk_pow_of", string(code_expr(k)))
 end
 end
