@@ -366,3 +366,16 @@ end
         @test method.line == 0
     end
 end
+
+# A kernel's `*` of numbers reaches Base through `_native_mul`'s forwarding
+# method, so a location of that method in this package's source cost a row
+# with such a product its purity proof under the same coverage
+# (`test_bound_statistics.jl`, "a law behind unit-coefficient adapters reads
+# the statistics", whose adapters are `1.0 * v`).
+@testset "A product of numbers reaches Base through a method without a location" begin
+    RK = ReactiveKernels
+    method = which(RK._native_mul, Tuple{Float64,Float64})
+    @test method === which(RK._native_mul, Tuple{Vararg{Any}})
+    @test method.file === :none
+    @test method.line == 0
+end
