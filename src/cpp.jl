@@ -2210,6 +2210,11 @@ function _cpp_expr(ctx, ex)
             _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
             return _cpp_call(ctx, f, Any[value, _cpp_literal(ctx, ex.args[3])])
         end
+        if f === sizehint! && length(ex.args) == 3 &&
+           !any(x -> Meta.isexpr(x, (:parameters, :kw, :...)), ex.args[2:3])
+            hinted = _cpp_sizehint_new!(ctx, ex.args[2], ex.args[3])
+            hinted === nothing || return hinted
+        end
         # A shape written in the call, `reshape(x, (2, :))`, is the same
         # dimensions given apart; no C++ tuple could hold its `:`.
         if f === reshape && length(ex.args) == 3 && Meta.isexpr(ex.args[3], :tuple)
@@ -2303,7 +2308,9 @@ function _cpp_expr(ctx, ex)
             f in (sort, sort!, sortperm) ? _cpp_order_call(ctx, f, args, kw) :
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
-            f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
+            f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
+            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Tuple ?
+                _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)
         result === nothing || return result
@@ -3451,9 +3458,14 @@ function _cpp_source_call(ctx, f, args, kw::Vector{Pair{Symbol,Any}})
     source === nothing && return nothing
     lowered && return _cpp_lowered_call(ctx, f, args, argtypes, source)
     names, body, mod = source[1:3]
-    length(names) == length(args) || _cpp_error(ctx, "vararg source is not translated yet")
+    # A Vararg source's last formal reads the trailing arguments as one tuple,
+    # whose length the call fixes, as `jax_source` binds it: the tuple literal
+    # of those arguments' values.
+    inputs = _traceable_arguments(source, args, rest -> _cpp_expr(ctx, Expr(:tuple, rest...)))
+    inputs === nothing && _cpp_error(ctx, "the call of `$f` passes ", length(args),
+                                     " arguments to a source with formals ", join(names, ", "))
     length(source) >= 9 && !isempty(source[9]) && return _cpp_default_forward(ctx, f, source, args, kw)
-    locals = Dict{Symbol,Any}(zip(names, args))
+    locals = Dict{Symbol,Any}(zip(names, inputs))
     arguments = collect(Symbol, names)
     # The `where` parameters the call binds, as `jax_source` reads them:
     # `exp(k * float(x))` of a `::Val{k}` argument reads the literal `k`.
@@ -3711,10 +3723,10 @@ end
 
 # Whether a call binds each argument once and runs once, so an argument whose
 # storage only it holds may hand that storage over (`_cpp_pass_storage!`): a
-# kernel or authored source, `copy`, `identity` and `cumsum`. A loop over a
-# body, an ODE right-hand side or a lazy branch may read an argument again, and
-# keeps it.
-_cpp_takes_storage(f) = f === copy || f === identity || f === cumsum
+# kernel or authored source, `copy`, `identity`, `cumsum` and `sizehint!`,
+# which returns its vector (`_cpp_sizehint`). A loop over a body, an ODE
+# right-hand side or a lazy branch may read an argument again, and keeps it.
+_cpp_takes_storage(f) = f === copy || f === identity || f === cumsum || f === sizehint!
 _cpp_takes_storage(::Union{_KernelSource,PreparedKernel,_KernelPreparedChild,KernelSpec}) = true
 _cpp_takes_storage(op::_KernelSourceOp) = _cpp_takes_storage(op.f)
 _cpp_takes_storage(f::Union{_KernelSplit,_KernelReduction}) = _cpp_takes_storage(f.call)

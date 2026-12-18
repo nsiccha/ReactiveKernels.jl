@@ -291,6 +291,11 @@ function _cpp_base_call(ctx, f, args)
     # inner function, then its outer one.
     f === (!) && length(args) == 1 && args[1] isa Function && return !args[1]
     f isa ComposedFunction && return _cpp_call(ctx, f.outer, Any[_cpp_call(ctx, f.inner, args)])
+    if f in (sum, prod)
+        folded = _cpp_tuple_reduction(ctx, f, args, Pair{Symbol,Any}[])
+        folded === nothing || return folded
+    end
+    f === sizehint! && length(args) == 2 && return _cpp_sizehint(ctx, args...)
     if f === only && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractArray || return nothing
@@ -339,7 +344,7 @@ function _cpp_base_call(ctx, f, args)
         x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
             " is not translated yet; of a vector or a unit range it is")
         return _cpp_call(ctx, _cpp_collect, Any[x])
-    elseif (f in (sort, unique) && length(args) == 1) ||
+    elseif (f in (sort, unique, issorted) && length(args) == 1) ||
            (f in (searchsortedfirst, searchsortedlast) && length(args) == 2)
         return _cpp_vector_order(ctx, f, args)
     elseif f in (sort!, sortperm) && length(args) == 1
@@ -537,6 +542,9 @@ function _cpp_vector_order(ctx, f, args)
         less = _cpp_order_less(ctx, T, key.T)
         return _CppValue("rk_cpp::search_first($(x.code), $(key.code), $less)", Int64)
     end
+    # Julia's `issorted(x)`: no entry before the one ahead of it in `isless`
+    # order, the order `sort` gives.
+    f === issorted && return _CppValue("rk_cpp::is_sorted($(x.code), $(_cpp_order_less(ctx, T, T)))", Bool)
     child = _cpp_subcontext(ctx)
     input, indices, n, out = (_cpp_name!(ctx, s) for s in
         (:order_input, :order_indices, :order_length, :order_output))
@@ -716,6 +724,12 @@ int64_t search_first(const X& x, Key key, Less less) {
   if (x.begin() == x.end()) return 1;
   auto it = std::lower_bound(x.begin(), x.end(), key, less);
   return static_cast<int64_t>(it - x.begin()) + 1;
+}
+// Whether no entry is before the one ahead of it: Julia's issorted. A custom
+// comparator keeps std::is_sorted in the header, also in Wasm.
+template<class X, class Less>
+bool is_sorted(const X& x, Less less) {
+  return std::is_sorted(x.begin(), x.end(), less);
 }
 // The count of entries not after `key`: Julia's searchsortedlast.
 template<class X, class Key, class Less>
@@ -1026,6 +1040,102 @@ function _cpp_init_reduction(ctx, f, args, kw)
                                          " is not translated yet")
     init.T === R || (init = _cpp_value(ctx, _cpp_call(ctx, R, Any[init])))
     _cpp_call(ctx, f === maximum ? _cpp_maximum_init : _cpp_minimum_init, Any[g, x, init])
+end
+
+# `sizehint!(v, n)` only reserves room: Julia returns `v` itself, and no value
+# depends on the hint (a portable vector's block doubles as it grows). The
+# size is still converted as Julia converts it, with its error: Julia 1.10
+# passes it to C as a `UInt` (an `InexactError` for a negative size), later
+# versions take `Int(n)`. `nothing` for anything but a vector of numbers.
+function _cpp_sizehint(ctx, v, n)
+    v isa _CppValue && v.T <: Vector && !(v.T <: AbstractRange) || return nothing
+    n = _cpp_value(ctx, n)
+    n.T <: Integer || _cpp_error(ctx, "`sizehint!` with a size of type ", n.T, " is not translated; an integer is")
+    converted = _cpp_value(ctx, _cpp_call(ctx, VERSION < v"1.11" ? UInt64 : Int64, Any[n]))
+    isempty(converted.code) || _cpp_is_local_name(ctx, converted.code) || converted.literal !== nothing ||
+        _cpp_line!(ctx, "static_cast<void>($(converted.code));")
+    v
+end
+# `sizehint!(v, n)` written in source, both operands evaluated here, in
+# Julia's order. A vector that is new storage (`sizehint!(T[], n)`) stays new
+# to the name it is returned to, as a `push!` on that name needs
+# (`_cpp_check_grown_bind`): when the size has code to run, the vector's
+# expression and then the size run in one lambda whose value is that storage.
+function _cpp_sizehint_new!(ctx, vector, size)
+    v = _cpp_value(ctx, _cpp_expr(ctx, vector))
+    _cpp_is_bottom(v) && return _cpp_bottom!(ctx, v)
+    fresh = v.code in ctx.ownership.fresh
+    if _cpp_new_storage(ctx, v) && v.T <: Vector && !_cpp_is_local_name(ctx, v.code)
+        child = _cpp_subcontext(ctx)
+        held = _cpp_name!(ctx, :hinted)
+        _cpp_line!(child, "auto $held = $(v.code);")
+        n = _cpp_value(child, _cpp_expr(child, size))
+        _cpp_is_bottom(n) && (append!(ctx.lines, child.lines); return _cpp_bottom!(ctx, n))
+        held_value = _CppValue(held, v.T, v.owned)
+        _cpp_sizehint(child, held_value, n)
+        # A size with nothing to run leaves the vector's expression as it is.
+        length(child.lines) == 1 && return v
+        _cpp_line!(child, "return $held;")
+        code = _cpp_wrap(ctx, child.lines, v.T)
+        push!(fresh ? ctx.ownership.fresh : ctx.ownership.built, code)
+        return _CppValue(code, v.T, true)
+    end
+    n = _cpp_value(ctx, _cpp_expr(ctx, size))
+    _cpp_is_bottom(n) && return _cpp_bottom!(ctx, n)
+    hinted = _cpp_sizehint(ctx, v, n)
+    hinted === nothing && _cpp_error(ctx, "`sizehint!` of a ", v.T, " is not translated yet; of a vector it is")
+    hinted
+end
+
+# `sum(t)`, `sum(f, t)`, `sum(f, t; init)` and `prod`'s of a tuple `t`, whose
+# elements may differ in type (a Vararg helper's trailing arguments,
+# `sum(length, args; init = 0)`). Julia folds a tuple from the left: from
+# `init`, or from `Base.reduce_first` of the first element, by `Base.add_sum`
+# or `Base.mul_prod`, each step in the type those give; the tuple's length and
+# element types are known while translating, so the fold is unrolled like a
+# loop over the tuple (`_cpp_tuple_loop!`), each step held in a local in that
+# order. `nothing` for an operand that is not a tuple or for other keywords.
+function _cpp_tuple_reduction(ctx, f, args, kw)
+    f in (sum, prod) && length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 ||
+        return nothing
+    t = last(args)
+    t isa _CppValue && t.T <: Tuple || return nothing
+    g = length(args) == 1 ? identity : first(args)
+    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+    Base.isvatuple(t.T) && _cpp_error(ctx, "`", f, "` over a ", t.T, " of unknown length is not translated")
+    op = f === sum ? Base.add_sum : Base.mul_prod
+    acc = isempty(kw) ? nothing : _cpp_value(ctx, last(only(kw)))
+    n = fieldcount(t.T)
+    n == 0 && acc === nothing && _cpp_error(ctx, "`", f, "` of an empty tuple without `init` is not translated; ",
+                                            "Julia throws for it")
+    # An empty tuple reads nothing: the fold is `init` itself, and binding the
+    # tuple would leave an unused local that `-Werror` builds refuse.
+    n == 0 && return acc
+    name = _cpp_name!(ctx, :tuple)
+    _cpp_line!(ctx, "const auto& $name = $(t.code);")
+    sequence = _CppValue(name, t.T)
+    for i in 1:n
+        element = _cpp_expr(ctx, Expr(:call, getindex, sequence, i))
+        v = _cpp_value(ctx, _cpp_call(ctx, g, Any[element]))
+        _cpp_is_bottom(v) && return _cpp_bottom!(ctx, v)
+        R = acc === nothing ? Core.Compiler.return_type(Base.reduce_first, Tuple{typeof(op),v.T}) :
+            Base.promote_op(op, acc.T, v.T)
+        R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "` over a ", t.T, " with ",
+                                             acc === nothing ? "first term" : "a step", " of type ", R,
+                                             " is not translated yet; of numbers it is")
+        # Julia's `add_sum` and `mul_prod` of numbers promote, as `+` and `*`
+        # do, widening small integers and `Bool` to `Int`: the same values as
+        # each operand converted to that type first.
+        v.T === R || (v = _cpp_value(ctx, _cpp_call(ctx, R, Any[v])))
+        if acc !== nothing
+            acc.T === R || (acc = _cpp_value(ctx, _cpp_call(ctx, R, Any[acc])))
+            v = _cpp_value(ctx, _cpp_call(ctx, f === sum ? (+) : (*), Any[acc, v]))
+        end
+        step = _cpp_name!(ctx, :reduced)
+        _cpp_line!(ctx, "const " * _cpp_type(R) * " " * step * " = " * v.code * ";")
+        acc = _CppValue(step, R)
+    end
+    acc
 end
 
 # `sum(A; dims = d)`, `prod(A; dims = d)` and LogExpFunctions'

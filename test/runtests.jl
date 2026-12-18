@@ -419,6 +419,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_tables.jl",
     "test_cpp_loop_idioms.jl",
     "test_cpp_summary_operations.jl",
+    "test_cpp_vararg_sources.jl",
     "test_only_source.jl",
     "test_get_source.jl",
     "test_cpp_declarations.jl",

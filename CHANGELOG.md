@@ -22,6 +22,29 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.133
+
+- `cpp_source` and `cpp_entry` translate a call to an `@traceable` method
+  with a trailing Vararg formal (`args...`, `args::T...`,
+  `args::Vararg{T,N} where {N}`), which they refused with
+  `vararg source is not translated yet`. The leading formals bind one to one
+  and the Vararg name reads the trailing arguments as one tuple, of the
+  length the call gives, as `jax_source` binds it; `N` reads that length.
+  The exception runtime still refuses a tuple holding an array, so a Vararg
+  call with array arguments needs the portable runtime (`cpp_entry`).
+- `sum(t)`, `sum(f, t)`, `sum(f, t; init)` and the same forms of `prod` of a
+  tuple translate, with elements of different types (`sum(length, args;
+  init = 0)` of a Vararg helper). The fold runs from the left as Julia's
+  does: from `init` or the first term, small integers and `Bool` widened to
+  `Int`, each step in the type `Base.add_sum` or `Base.mul_prod` gives.
+  `sum` of an empty tuple without `init`, which Julia always throws for, is
+  refused.
+- `issorted(v)` of a vector of numbers or tuples translates, in the `isless`
+  order `sort` uses (NaN last, `-0.0` before `0.0`).
+- `sizehint!(v, n)` translates: it returns `v`, and a new vector
+  (`sizehint!(T[], n)`) stays new, so a `push!` onto the name it is assigned
+  to translates.
+
 ## 0.2.132
 
 - `cpp_source` (both runtimes) translates `view(A, :, j)` and
