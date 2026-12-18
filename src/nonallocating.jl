@@ -1619,12 +1619,16 @@ end
 # checks: an `@inbounds` the helper writes stays where it is, in Base's own
 # expansion, so the update elides the checks the helper elides and no other.
 # An integer power keeps the `literal_pow` Julia lowers `x^2` to.
-# A name that is none of these may read a `const` number (`pi`, `NaN`), and a
-# field read (`D.n`) reads its object's field. A
+# A name that is none of these may read a `const` number (`pi`, `NaN`) or a
+# `const` bits type (`Int` of `floor(Int, x)`), a quoted symbol is a constant
+# (`:square` of `D.mode === Val(:square)`), and a field read (`D.n`) reads its
+# object's field. A
 # call outside `_TRACED_UPDATE_CALLS` (a special function, a distribution's
 # CDF) is translated too and pushed to `calls`: the update keeps it only if
-# each of its arguments is a bits value (`_update_calls_typed`), which the
-# call can neither keep nor write.
+# each of its arguments is a bits value or such a constant
+# (`_update_calls_typed`), which the call can neither keep nor write.
+# A `while` loop stays the loop it is: its condition is read anew before each
+# pass, as in the helper.
 #
 # A generator's `sum` over a data-length range, `sum(term for i in 1:k [if
 # condition] [; init])`, is the loop the native body spells it as
@@ -1636,13 +1640,14 @@ function _traced_update_expr(ex, mod, bindings, target,
     if ex isa Symbol
         haskey(bindings, ex) && return bindings[ex]
         value = _nonalloc_resolve_const(mod, ex)
-        return value !== nothing && something(value) isa Number &&
-            isbits(something(value)) ? GlobalRef(mod, ex) : nothing
+        return value !== nothing && _update_constant_value(something(value)) ?
+            GlobalRef(mod, ex) : nothing
     end
     # The one function value the grammar reads: the `identity` a fold of a
     # generator's own variable asks Base about for its empty result.
     ex isa GlobalRef && return ex == GlobalRef(Base, :identity) ? ex : nothing
     ex isa Union{Number,LineNumberNode} && return ex
+    ex isa QuoteNode && return ex.value isa Symbol ? ex : nothing
     ex isa Expr || return nothing
     lower(arg) = _traced_update_expr(arg, mod, bindings, target, assignable, calls)
     local_name(name) = name isa Symbol &&
@@ -1731,12 +1736,17 @@ function _traced_update_expr(ex, mod, bindings, target,
         else
             local_name(lhs) || return nothing
         end
-    elseif !(ex.head in (:block, :ref, :tuple, :if, :elseif, :&&, :||))
+    elseif !(ex.head in (:block, :ref, :tuple, :if, :elseif, :&&, :||, :while))
         return nothing
     end
     args = _runtime_map(lower, ex.args)
     any(isnothing, args) ? nothing : Expr(ex.head, args...)
 end
+
+# A global an update reads by name: a bits number, or a bits type, which a call
+# takes as a constant (`floor(Int, x)`).
+_update_constant_value(value) =
+    value isa Number ? isbits(value) : value isa DataType && isbitstype(value)
 
 # The static type of a translated update expression, by `_static_type` over
 # its parts: a name by `env` (the update's operands, its array, its locals),
@@ -1750,14 +1760,19 @@ function _update_expr_type(ex, env)
     ex isa Expr || return Core.Typeof(ex)
     if ex.head === :call
         callee = first(ex.args)
-        callee == GlobalRef(Base, :Val) && length(ex.args) == 2 &&
-            ex.args[2] isa Integer && return Val{ex.args[2]}
         f = if callee isa GlobalRef
             isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing
         elseif Meta.isexpr(callee, :call, 3) && callee.args[1] == GlobalRef(Core, :getglobal)
             getglobal(callee.args[2], callee.args[3].value)
         end
         f === nothing && return Any
+        # `Val` of a literal, the integer of a power (`Val(2)`) or a quoted
+        # symbol (`Val(:square)`), is that literal's type.
+        if f === Val && length(ex.args) == 2
+            literal = ex.args[2]
+            literal isa Integer && return Val{literal}
+            literal isa QuoteNode && literal.value isa Symbol && return Val{literal.value}
+        end
         return _update_call_type(f, Any[_update_expr_type(a, env) for a in ex.args[2:end]])
     elseif ex.head === :ref
         return _update_call_type(getindex, Any[_update_expr_type(a, env) for a in ex.args])
@@ -1815,13 +1830,19 @@ end
 _update_bits_type(T) = T isa Type && T !== Union{} && all(isbitstype, Base.uniontypes(T))
 
 # Whether every call outside `_TRACED_UPDATE_CALLS` that an update makes takes
-# only bits values. An update whose types do not settle is refused.
+# only bits values and constants: a quoted symbol or a bits type, which holds
+# no storage of the update's operands. An update whose types do not settle is
+# refused.
 function _update_calls_typed(calls, code, env)
     isempty(calls) && return true
     _update_types_settled!(env, code) &&
-        all(call -> all(a -> _update_bits_type(_update_expr_type(a, env)),
+        all(call -> all(a -> _update_constant_argument(a) ||
+                             _update_bits_type(_update_expr_type(a, env)),
                         call.args[2:end]), calls)
 end
+_update_constant_argument(a) = a isa QuoteNode ? a.value isa Symbol :
+    a isa GlobalRef && isdefined(a.mod, a.name) && isconst(a.mod, a.name) &&
+    _update_constant_value(getglobal(a.mod, a.name))
 
 # Add the types of an update's locals, loop indices and computed sizes to
 # `env`, by one flow-insensitive pass over its translated code: each name takes
