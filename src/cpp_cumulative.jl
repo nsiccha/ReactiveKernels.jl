@@ -168,8 +168,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 function _cpp_cumulative_runtime(portable::Bool)
     context = portable ? "ctx, " : ""
     output = portable ? "context& ctx, const array<T>& out" : "std::vector<T>& out"
-    failed = portable ? "  if (ctx.error) return;\n" : ""
-    sized = portable ? "  if (out.n < n) { ctx.error = 3; return; }\n" : ""
+    failed = portable ? "  if (RK_CPP_UNLIKELY(ctx.error)) return;\n" : ""
+    sized = portable ? "  if (RK_CPP_UNLIKELY(out.n < n)) { ctx.error = 3; return; }\n" : ""
     read(i) = portable ? "in_range_get(x, $i)" : "at(x, $i)"
     write(i, value) = portable ? "in_range_store(out, $i, $value);" : "at(out, $i) = $value;"
     _cpp_cumulative_notice() * """

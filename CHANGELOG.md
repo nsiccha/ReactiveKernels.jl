@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.126
+
+- Generated portable C++ marks each branch that reports an error as unlikely
+  (`RK_CPP_UNLIKELY`, defined with the runtime's other attributes), so clang
+  inlines a program's called functions into its entry instead of counting
+  every call after a few error checks as cold (snag
+  `cpp-1d-vector-op-1c364436`). Values, errors and gradients are unchanged.
+  For the snag's simplex transform at K = 5 the gradient with a workspace
+  takes 19 % less time (205 instead of 253 ns) and 18 % fewer instructions;
+  for its ordered transform, 6 % less time. The exception runtime throws, so
+  clang already treats its error paths as cold. See
+  [C++ vector chains](docs/src/cpp-vector-chains.md).
+
 ## 0.2.125
 
 - Generated portable C++ computes a `cumsum` that a dotted `vcat` operand

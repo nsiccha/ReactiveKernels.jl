@@ -443,7 +443,7 @@ template<class A> using linalg_element = typename std::decay<decltype(*std::decl
 // lower (1) or upper (2) triangle, the other entries zero.
 template<class R, class A> matrix<R> linalg_matrix(context& ctx, const A& a, int part) {
   auto result = filled_matrix<R>(ctx, a.rows, a.cols, R{});
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   for (int64_t j = 0; j < a.cols; ++j)
     for (int64_t i = 0; i < a.rows; ++i)
       if (part == 0 || (part == 1 ? i >= j : i <= j))
@@ -453,17 +453,17 @@ template<class R, class A> matrix<R> linalg_matrix(context& ctx, const A& a, int
 // `LowerTriangular(a)` and `UpperTriangular(a)`: a square matrix (status 1,
 // Julia's DimensionMismatch), its other triangle zero.
 template<class T, class A> matrix<T> linalg_triangle(context& ctx, const A& a, bool lower) {
-  if (ctx.error) return {};
-  if (a.rows != a.cols) { ctx.error = 1; return {}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (RK_CPP_UNLIKELY(a.rows != a.cols)) { ctx.error = 1; return {}; }
   return linalg_matrix<T>(ctx, a, lower ? 1 : 2);
 }
 // `Symmetric(a, :U)` or `Symmetric(a, :L)`: the named triangle and its mirror.
 template<class T, class A> matrix<T> linalg_symmetric(context& ctx, const A& a, bool upper) {
-  if (ctx.error) return {};
-  if (a.rows != a.cols) { ctx.error = 1; return {}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (RK_CPP_UNLIKELY(a.rows != a.cols)) { ctx.error = 1; return {}; }
   const int64_t n = a.rows;
   auto result = filled_matrix<T>(ctx, n, n, T{});
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   for (int64_t j = 0; j < n; ++j)
     for (int64_t i = 0; i < n; ++i)
       result.data[j * n + i] = (upper ? i <= j : i >= j) ? a.data[j * n + i] : a.data[i * n + j];
@@ -474,17 +474,17 @@ template<class T, class A> matrix<T> linalg_symmetric(context& ctx, const A& a, 
 // A non-square `a` is status 1. A failed pivot, and a NaN one Eigen's test
 // lets through, is `failure`, as Julia checks the factor's diagonal.
 template<class R, class A> matrix<R> linalg_cholesky(context& ctx, const A& a, int failure) {
-  if (ctx.error) return {};
-  if (a.rows != a.cols) { ctx.error = 1; return {}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (RK_CPP_UNLIKELY(a.rows != a.cols)) { ctx.error = 1; return {}; }
   auto l = linalg_matrix<R>(ctx, a, 1);
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   const int64_t n = a.rows;
   if (n == 0) return l;
   Eigen::Map<eigen_matrix<R>> storage(l.data, n, n);
   Eigen::LLT<Eigen::Ref<eigen_matrix<R>>, Eigen::Lower> factor(storage);
-  if (factor.info() != Eigen::Success) { ctx.error = failure; return {}; }
+  if (RK_CPP_UNLIKELY(factor.info() != Eigen::Success)) { ctx.error = failure; return {}; }
   for (int64_t j = 0; j < n; ++j)
-    if (!(l.data[j * n + j] > 0)) { ctx.error = failure; return {}; }
+    if (RK_CPP_UNLIKELY(!(l.data[j * n + j] > 0))) { ctx.error = failure; return {}; }
   return l;
 }
 // Solves in place with the triangle `UpLo` of the stored factor `l`, or with
@@ -502,7 +502,7 @@ template<class R, unsigned UpLo, bool Transposed, class L, class B> void linalg_
     linalg_triangular_apply<UpLo, Transposed>(factor, b);
   } else {
     auto converted = linalg_matrix<R>(ctx, l, 0);
-    if (ctx.error) return;
+    if (RK_CPP_UNLIKELY(ctx.error)) return;
     Eigen::Map<const eigen_matrix<R>> factor(converted.data, n, n);
     linalg_triangular_apply<UpLo, Transposed>(factor, b);
   }
@@ -511,16 +511,16 @@ template<class R, unsigned UpLo, bool Transposed, class L, class B> void linalg_
 // then each diagonal entry (status 4, SingularException), before it solves.
 template<class L> bool linalg_triangular_valid(context& ctx, const L& l, int64_t rows) {
   const int64_t n = l.rows;
-  if (l.cols != n || rows != n) { ctx.error = 1; return false; }
+  if (RK_CPP_UNLIKELY(l.cols != n || rows != n)) { ctx.error = 1; return false; }
   for (int64_t i = 0; i < n; ++i)
-    if (l.data[i * n + i] == 0) { ctx.error = 4; return false; }
+    if (RK_CPP_UNLIKELY(l.data[i * n + i] == 0)) { ctx.error = 4; return false; }
   return true;
 }
 template<class R, unsigned UpLo, bool Transposed, class L, class B>
 array<R> linalg_solve_vector(context& ctx, const L& l, const B& b) {
   if (ctx.error || !linalg_triangular_valid(ctx, l, b.n)) return {nullptr, 0};
   auto x = filled<R>(ctx, b.n, R{});
-  if (ctx.error) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
   for (int64_t i = 0; i < b.n; ++i) x.data[i] = static_cast<R>(b.data[i]);
   if (b.n == 0) return x;
   Eigen::Map<eigen_vector<R>> rhs(x.data, b.n);
@@ -531,7 +531,7 @@ template<class R, unsigned UpLo, bool Transposed, class L, class B>
 matrix<R> linalg_solve_matrix(context& ctx, const L& l, const B& b) {
   if (ctx.error || !linalg_triangular_valid(ctx, l, b.rows)) return {};
   auto x = linalg_matrix<R>(ctx, b, 0);
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   if (b.rows * b.cols == 0) return x;
   Eigen::Map<eigen_matrix<R>> rhs(x.data, b.rows, b.cols);
   linalg_triangular_solve<R, UpLo, Transposed>(ctx, l, rhs);
@@ -542,13 +542,13 @@ matrix<R> linalg_solve_matrix(context& ctx, const L& l, const B& b) {
 // min(m, n) x n upper triangle. Julia's dense QR refuses a matrix with
 // columns and no rows (status 1).
 template<class R, class A> std::tuple<matrix<R>, matrix<R>> linalg_qr(context& ctx, const A& a) {
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   const int64_t m = a.rows, n = a.cols, k = m < n ? m : n;
-  if (m == 0 && n != 0) { ctx.error = 1; return {}; }
+  if (RK_CPP_UNLIKELY(m == 0 && n != 0)) { ctx.error = 1; return {}; }
   auto packed = linalg_matrix<R>(ctx, a, 0);
   auto q = filled_matrix<R>(ctx, m, k, R{});
   auto r = filled_matrix<R>(ctx, k, n, R{});
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   if (k > 0) {
     Eigen::Map<eigen_matrix<R>> work(packed.data, m, n);
     Eigen::HouseholderQR<Eigen::Ref<eigen_matrix<R>>> factor(work);
@@ -565,30 +565,30 @@ template<class R, class A> std::tuple<matrix<R>, matrix<R>> linalg_qr(context& c
 template<class R, class A> bool linalg_symmetric_eigen_into(context& ctx, const A& a, array<R>& values,
                                                             matrix<R>* vectors) {
   const int64_t n = a.rows;
-  if (a.cols != n) { ctx.error = 1; return false; }
+  if (RK_CPP_UNLIKELY(a.cols != n)) { ctx.error = 1; return false; }
   for (int64_t i = 0; i < n * n; ++i)
-    if (!std::isfinite(static_cast<double>(a.data[i]))) { ctx.error = 1; return false; }
+    if (RK_CPP_UNLIKELY(!std::isfinite(static_cast<double>(a.data[i])))) { ctx.error = 1; return false; }
   values = filled<R>(ctx, n, R{});
   if (vectors) *vectors = filled_matrix<R>(ctx, n, n, R{});
-  if (ctx.error) return false;
+  if (RK_CPP_UNLIKELY(ctx.error)) return false;
   if (n == 0) return true;
   Eigen::Map<const eigen_matrix<linalg_element<A>>> input(a.data, n, n);
   Eigen::SelfAdjointEigenSolver<eigen_matrix<R>> solver(input.template cast<R>(),
       vectors ? Eigen::ComputeEigenvectors : Eigen::EigenvaluesOnly);
-  if (solver.info() != Eigen::Success) { ctx.error = 4; return false; }
+  if (RK_CPP_UNLIKELY(solver.info() != Eigen::Success)) { ctx.error = 4; return false; }
   Eigen::Map<eigen_vector<R>>(values.data, n) = solver.eigenvalues();
   if (vectors) Eigen::Map<eigen_matrix<R>>(vectors->data, n, n) = solver.eigenvectors();
   return true;
 }
 template<class R, class A> std::tuple<array<R>, matrix<R>> linalg_symmetric_eigen(context& ctx, const A& a) {
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   array<R> values{nullptr, 0};
   matrix<R> vectors{};
   if (!linalg_symmetric_eigen_into<R>(ctx, a, values, &vectors)) return {};
   return std::make_tuple(values, vectors);
 }
 template<class R, class A> array<R> linalg_symmetric_eigvals(context& ctx, const A& a) {
-  if (ctx.error) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
   array<R> values{nullptr, 0};
   if (!linalg_symmetric_eigen_into<R>(ctx, a, values, nullptr)) return {nullptr, 0};
   return values;

@@ -175,9 +175,13 @@ function _cpp_line!(ctx, s)
     else
         startswith(statement, "}") && _cpp_closes_unchecked(ctx.lines, statement)
     end
-    check && push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+    check && push!(ctx.lines, _cpp_error_check())
     nothing
 end
+# The check after a statement that may set the portable runtime's error: it
+# leaves with `returned`, or the enclosing function's value.
+_cpp_error_check(returned = "__RK_CPP_ERROR_RETURN__") =
+    "if (RK_CPP_UNLIKELY(rk_context.error)) return $returned;"
 # Whether a path reaches `closing` (a line starting with `}`, the last of
 # `lines`) past a header that may set the error without a check since: the
 # headers of its `if`/`else if` chain or loop, back to the first. Every path
@@ -669,7 +673,7 @@ end
 function _cpp_define_function!(ctx, T, owned, params, lines; fresh = false, built = false)
     type = _cpp_result_type(ctx, T, owned)
     returned = type == "void" ? "" : type * "{}"
-    body = join("  " .* _cpp_with_rule_slots(["if (rk_context.error) return $returned;"; lines]), "\n")
+    body = join("  " .* _cpp_with_rule_slots([_cpp_error_check(returned); lines]), "\n")
     body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
     helpers = ctx.helpers
     name = _cpp_shared_helper!(ctx, "static $type rk_helper(" * join(params, ", ") * ") {\n" * body * "\n}\n")
@@ -4213,6 +4217,13 @@ function _cpp_plan_call(ctx, plan, args; first_cell = nothing)
     _CppValue(_cpp_wrap(ctx, child.lines, result.T; owned = result.owned), result.T, result.owned)
 end
 
+# `RK_CPP_UNLIKELY` marks the condition of each branch that reports an error
+# (`_cpp_error_check`, `_cpp_guard!`). Without it each such branch counts as
+# taken half the time, so after a few checks clang counts a call as cold and
+# inlines none of a program's called functions into its entry. It has its own
+# guard, so a translation unit that already holds an older source's hint still
+# defines it.
+#
 # `RK_CPP_ALWAYS_INLINE` marks the portable runtime's small accessors. The
 # immediate closures are inlined into one entry function, and on a large one
 # GCC stops inlining calls when the function's growth limit is reached
@@ -4229,6 +4240,13 @@ _cpp_inline_hint() = raw"""
 #define RK_CPP_INLINE_LAMBDA
 #define RK_CPP_NOINLINE
 #define RK_CPP_ALWAYS_INLINE inline
+#endif
+#endif
+#ifndef RK_CPP_UNLIKELY
+#if defined(__GNUC__) || defined(__clang__)
+#define RK_CPP_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#else
+#define RK_CPP_UNLIKELY(x) (x)
 #endif
 #endif
 """

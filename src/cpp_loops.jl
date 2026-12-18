@@ -409,7 +409,7 @@ function _cpp_generator_sum(ctx, generator, initial)
             code = _cpp_name!(child, :sequence)
             line = "const auto $code = $(sequence.code);"
             push!(setup, line)
-            _cpp_may_set_error(line) && push!(setup, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+            _cpp_may_set_error(line) && push!(setup, _cpp_error_check())
             _cpp_bounds_loop!(child, parent, iterator.args[1], child.locals[iterator.args[1]],
                               sequence.T, code, generator.args[1])
         end
