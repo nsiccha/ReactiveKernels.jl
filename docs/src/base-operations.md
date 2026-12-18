@@ -131,6 +131,10 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   Statistics' `median`, and the fields and folds of tuples (0.2.114 and later),
   and `findfirst(f, x)` with its `nothing` (0.2.127 and later) are in
   [C++ summary operations](cpp-summaries.md).
+- `muladd(x, y, z)` of real numbers (0.2.131 and later) is `x * y + z`,
+  which C++, like Julia, may fuse. `evalpoly(x, p)` at a real `x` is Base's
+  Horner rule over a tuple or a vector; a complex `x`, or integer
+  coefficients at a float `x`, is refused.
 - `eps(T)`, `eps()`, `eps(x)` and `floatmin(T)` of `Float64` and `Float32`;
   `abs2` of a real number (`x * x`); `signbit`; `copysign(x, y)` of a float or signed integer `x`;
   `hypot(x, y)` of two real numbers (0.2.110 and later), in the float type

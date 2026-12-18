@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.131
+
+- `cpp_source` (both runtimes) translates `evalpoly(x, p)` at a real `x`, as
+  Base evaluates it: with a tuple of real coefficients, Base's own Horner
+  expression, one `muladd` per coefficient, fixed by the tuple's type; with a
+  numerical vector, a loop over its runtime length, where no coefficient is
+  Julia's `BoundsError` (status 3). `muladd(x, y, z)` of real numbers
+  translates as `x * y + z` of the operands promoted to one type, which C++,
+  like Julia, may fuse. LogExpFunctions' `logcosh` evaluates its kernel as
+  `evalpoly(x², p)` with twelve `Float64` coefficients, and RKPPL's LKJ
+  density takes `logcosh` of every unconstrained coordinate, so the C++
+  export of a model with a correlated group-level term, such as
+  BayesianRegressionModels' `(1 + x | g)`, stopped with "call to `evalpoly`
+  with types Any[Float64, NTuple{12, Float64}] has no C++ translation or
+  captured source yet". A complex `x`, and a vector whose element type
+  `muladd` would change, are refused by name.
+
 ## 0.2.130
 
 - In a `prepare_nonallocating` plate whose cells return arrays, a cell that

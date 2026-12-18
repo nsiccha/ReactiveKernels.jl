@@ -400,6 +400,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_warnings.jl",
     "test_cpp_slices_unsigned.jl",
     "test_cpp_first_last.jl",
+    "test_cpp_evalpoly.jl",
     "test_cpp_reshape.jl",
     "test_cpp_nested_arrays.jl",
     "test_cpp_nested_writes.jl",

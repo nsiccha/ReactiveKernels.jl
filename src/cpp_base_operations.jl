@@ -403,6 +403,10 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_copysign(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === hypot && length(args) == 2
         return _cpp_hypot(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === muladd && length(args) == 3
+        return _cpp_muladd(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === evalpoly && length(args) == 2
+        return _cpp_evalpoly(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === isequal && length(args) == 2
         return _cpp_isequal(ctx, args...)
     elseif f === isless && length(args) == 2
@@ -855,6 +859,70 @@ function _cpp_hypot(ctx, x, y)
     T = float(promote_type(x.T, y.T))
     x, y = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y))
     _CppValue("std::hypot($(x.code), $(y.code))", T)
+end
+
+# `muladd(x, y, z)` of real numbers, as Julia's: the operands promoted to one
+# type (`muladd(promote(x, y, z)...)`), then `x * y + z`, which Julia lets the
+# compiler fuse into one rounding or not. C++ has the same permission for
+# `x * y + z` written as one expression (`-ffp-contract`), so its result is
+# one of the two Julia allows; `std::fma` would demand the fused one, a
+# library call in wasm.
+function _cpp_muladd(ctx, x, y, z)
+    all(v -> v.T in _CPP_SCALAR_TYPES, (x, y, z)) || _cpp_error(ctx, "`muladd` of a ", x.T, ", a ", y.T,
+        " and a ", z.T, " is not translated yet; of real numbers it is")
+    T = promote_type(x.T, y.T, z.T)
+    x, y, z = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y, z))
+    _cpp_call(ctx, +, Any[_cpp_call(ctx, *, Any[x, y]), z])
+end
+
+# `evalpoly(x, p)` of a real number and real coefficients, as Base evaluates
+# it: Horner's rule from the last coefficient, each step a `muladd`. Of a
+# tuple, Base's generated method, `muladd(x, … muladd(x, p[N], p[N - 1]) …,
+# p[1])`: the tuple's length is part of its type, so that expression is fixed
+# structure, the same whatever the coefficients are, and each step keeps
+# Julia's own type (LogExpFunctions' `logcosh`, which RKPPL's LKJ density
+# calls, evaluates its kernel this way with twelve Float64 coefficients). Of a vector,
+# `_cpp_evalpoly_vector`'s loop over its runtime length. A complex `x` (Base
+# evaluates it by another recurrence) is refused by name.
+function _cpp_evalpoly(ctx, x, p)
+    x.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`evalpoly` at a ", x.T,
+        " is not translated yet; at a real number it is")
+    if p.T <: Tuple
+        all(T -> T in _CPP_SCALAR_TYPES, fieldtypes(p.T)) || _cpp_error(ctx, "`evalpoly` with coefficients ",
+            p.T, " is not translated yet; with real numbers it is")
+        n = fieldcount(p.T)
+        n > 0 || _cpp_error(ctx, "`evalpoly` with no coefficients reads `p[end]` of an empty tuple, ",
+                            "a BoundsError in Julia")
+        # Each operand is read once per step: name it once.
+        x, p = _cpp_held_part(ctx, x), _cpp_held_part(ctx, p)
+        entry(i) = _cpp_value(ctx, _cpp_call(ctx, getindex, Any[p, _cpp_literal(ctx, Int64(i))]))
+        result = entry(n)
+        for i in (n - 1):-1:1
+            result = _cpp_value(ctx, _cpp_call(ctx, muladd, Any[x, result, entry(i)]))
+        end
+        return result
+    end
+    p.T <: AbstractVector && _stored_array(p.T) && eltype(p.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "`evalpoly` with coefficients ", p.T, " is not translated yet; with a tuple or a ",
+                   "vector of real numbers it is")
+    # Base's loop starts from `p[end]` and then holds `muladd`'s type: one
+    # type throughout only when the coefficients already have it.
+    T = eltype(p.T)
+    promote_type(x.T, T) === T || _cpp_error(ctx, "`evalpoly` at a ", x.T, " with coefficients ", p.T,
+        " changes its result's type between Julia's first and later steps; convert the coefficients ",
+        "to ", promote_type(x.T, T), " first")
+    _cpp_call(ctx, _cpp_evalpoly_vector, Any[x, p])
+end
+# Base's `evalpoly(x, p)` of a vector (`Base._evalpoly`): from `p[end]` (no
+# coefficient is Julia's BoundsError, status 3), then `muladd(x, result,
+# p[i])` for `i` from `end - 1` down to 1, in a loop over the runtime length.
+@_record_source function _cpp_evalpoly_vector(x, p)
+    n = length(p)
+    result = p[n]
+    for k in 1:(n - 1)
+        result = muladd(x, result, p[n - k])
+    end
+    return result
 end
 
 # `isequal(a, b)` of numbers, as Julia's: with a float operand, both NaN, or
