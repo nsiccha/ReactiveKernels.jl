@@ -411,6 +411,10 @@ _zip(its...) = Base.Iterators.Zip(its)
 # distinct generated-function types hit Julia's recursion limit and infer
 # `Any` (the atlas model's branch cells and a cell query's gathered cell lost
 # their concrete types). `nothing` when the body is not in the cache.
+# The record call's own arguments, named as no source can spell a local (see
+# `_kernel_source_call_expr`); the method definition below spells them alike.
+const _SOURCE_SELF = Symbol("#source#")
+const _SOURCE_ARGS = Symbol("#args#")
 function _companion_call_body(@nospecialize(R), forwarded)
     R isa DataType && R <: _PrecompileWarmFunction && (R = R.parameters[1])
     R isa DataType && R <: RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return nothing
@@ -419,12 +423,12 @@ function _companion_call_body(@nospecialize(R), forwarded)
     body === nothing && return nothing
     argnames isa Tuple && length(argnames) == length(forwarded) + 1 || return nothing
     # Every argument is read before any parameter is bound: a parameter may
-    # be named like this method's own `f` or `args`. Qualify the helper too:
+    # be named like this method's own arguments. Qualify the helper too:
     # an authored parameter named `getfield` is local throughout this body.
     temporaries = [gensym(:argument) for _ in forwarded]
     environment = gensym(:captures)
     setup = Any[Expr(:(=), environment,
-                     Expr(:call, GlobalRef(Core, :getfield), :f, QuoteNode(:captures)))]
+                     Expr(:call, GlobalRef(Core, :getfield), _SOURCE_SELF, QuoteNode(:captures)))]
     append!(setup, (Expr(:(=), temporary, arg) for (temporary, arg) in _zip(temporaries, forwarded)))
     push!(setup, Expr(:(=), argnames[1], environment))
     append!(setup, (Expr(:(=), name, temporary)
@@ -442,19 +446,23 @@ end
 # The static parameters are named as no source can spell a local: a local of
 # the spliced body may not share a static parameter's name (`R = Z * F'` in a
 # model's cell: "local variable name R conflicts with a static parameter").
+# The arguments are too (`_SOURCE_SELF`, `_SOURCE_ARGS`). Named `f`, the
+# record would share its slot with an authored local `f`, which the spliced
+# body binds after reading every argument: natively the same result, but
+# `js_source` then lost the record its later reads need (todo 1r19i5c).
 # This is the body generator of the record call below; it receives the static
 # parameters and then the argument types, as an `@generated` body would: `args`
 # is the tuple of the vararg's types.
 function _kernel_source_call_expr(var"#C", var"#R", var"#N", var"#K", f, args)
     @nospecialize
-    forwarded = [Expr(:call, GlobalRef(Core, :getfield), :args, index)
+    forwarded = [Expr(:call, GlobalRef(Core, :getfield), _SOURCE_ARGS, index)
                  for index in 1:var"#K"]
     if var"#N" === Nothing
         spliced = _companion_call_body(var"#R", forwarded)
         spliced === nothing || return spliced
         return Expr(:block, Expr(:meta, :inline),
             :(Base.@inline RuntimeGeneratedFunctions.generated_callfunc(
-                getfield(f, :companion), getfield(f, :captures), $(forwarded...))))
+                getfield($_SOURCE_SELF, :companion), getfield($_SOURCE_SELF, :captures), $(forwarded...))))
     end
     # A native closure's method may be newer than the caller's world (a
     # kernel authored at run time). The query is `Core._hasmethod` on the
@@ -463,13 +471,13 @@ function _kernel_source_call_expr(var"#C", var"#R", var"#N", var"#K", f, args)
     # a loop that stayed in every call from Julia 1.12 on, so a plate cell
     # walked its argument types once per cell and did not vectorize.
     signature = Expr(:curly, GlobalRef(Core, :Tuple),
-                     :($(GlobalRef(Core, :Typeof))(getfield(f, :native))), args...)
+                     :($(GlobalRef(Core, :Typeof))(getfield($_SOURCE_SELF, :native))), args...)
     quote
         $(Expr(:meta, :inline))
         if Core._hasmethod($signature)
-            Base.@inline getfield(f, :native)($(forwarded...))
+            Base.@inline getfield($_SOURCE_SELF, :native)($(forwarded...))
         else
-            Base.@inline _kernel_latest_native_call(getfield(f, :native), $(forwarded...))
+            Base.@inline _kernel_latest_native_call(getfield($_SOURCE_SELF, :native), $(forwarded...))
         end
     end
 end
@@ -543,11 +551,11 @@ function (g::_KernelSourceCallGenerator)(world::UInt, source, @nospecialize(args
     code
 end
 const _KERNEL_SOURCE_CALL_GENERATOR = _KernelSourceCallGenerator(Core.GeneratedFunctionStub(
-    _kernel_source_call_expr, Core.svec(:f, :args),
+    _kernel_source_call_expr, Core.svec(_SOURCE_SELF, _SOURCE_ARGS),
     Core.svec(Symbol("#C"), Symbol("#R"), Symbol("#N"), Symbol("#K"))))
 
-@_custom_generated _KERNEL_SOURCE_CALL_GENERATOR function (f::_KernelSource{var"#C",var"#R",var"#N"})(
-        args::Vararg{Any,var"#K"}) where {var"#C",var"#R",var"#N",var"#K"}
+@_custom_generated _KERNEL_SOURCE_CALL_GENERATOR function (var"#source#"::_KernelSource{var"#C",var"#R",var"#N"})(
+        var"#args#"::Vararg{Any,var"#K"}) where {var"#C",var"#R",var"#N",var"#K"}
 end
 
 @inline function _kernel_latest_native_call(f, args::Vararg{Any,N}) where {N}
