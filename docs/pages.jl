@@ -15,6 +15,7 @@ const SITE_PAGES = [
         "C++ arrays" => "cpp-arrays.md",
         "C++ vectors that grow" => "cpp-growth.md",
         "C++ tables, tuples and local helpers" => "cpp-tables.md",
+        "C++ summary operations" => "cpp-summaries.md",
         "C++ broadcasts and slice writes" => "cpp-broadcasts.md",
         "C++ linear algebra" => "cpp-linear-algebra.md",
         "Fourier transforms" => "cpp-fourier.md",
