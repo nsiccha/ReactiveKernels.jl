@@ -12792,8 +12792,6 @@ end
         "types $(Tuple(fieldtypes(S))) and was called with $(map(typeof, args)); " *
         "prepare another kernel for the new types"))
 
-
-
 # A prepared child a body calls (`_KernelPreparedChild`, a plate cell's or a
 # lazy arm's kernel) is entered through the same methods as its caller:
 # `_prepared_call`, an `_ArrayFunction`'s call, `_native_array_body_call` and

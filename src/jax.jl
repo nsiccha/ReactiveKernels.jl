@@ -10879,15 +10879,16 @@ end
 
 # A literal prepared child (`simplify = false`) stays a call of its own in a
 # native caller (`_literal_body_call`, codegen.jl), and Enzyme accumulates its
-# adjoint before adding it to its caller's. Under JAX's ordinary reverse the child's function is `jax.jit`ed
-# for the same reason: JAX transposes a jitted call as a unit, so the
-# derivative contributions inside the child are summed before they meet its
-# caller's. Spliced, a caller's later read of a shared input is added between
-# two of the child's terms; where those cancel (`loggamma(x + n) -
-# loggamma(x)` at `x = 2^62`, where `x + n == x`) the caller's contribution
-# is absorbed and lost. Arguments known while tracing stay static, as the
-# child needs them (a size, a branch). Only a function whose parameters are
-# its plain numeric arguments is wrapped; any other keeps the spliced form.
+# adjoint before adding it to its caller's. Under JAX's ordinary reverse the
+# child's function is `jax.jit`ed for the same reason: JAX transposes a jitted
+# call as a unit, so the derivative contributions inside the child are summed
+# before they meet its caller's. Spliced, a caller's later read of a shared
+# input is added between two of the child's terms; where those cancel
+# (`loggamma(x + n) - loggamma(x)` at `x = 2^62`, where `x + n == x`) the
+# caller's contribution is absorbed and lost. Arguments known while tracing
+# stay static, as the child needs them (a size, a branch). Only a function
+# whose parameters are its plain numeric arguments is wrapped; any other keeps
+# the spliced form.
 function _jax_literal_child_boundary!(lines, ctx, f, name, v, arguments, params, contextual)
     f isa PreparedKernel && !f.simplify && !contextual && !v.static || return
     length(arguments) == length(params) || return
