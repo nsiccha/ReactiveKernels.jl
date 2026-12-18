@@ -58,6 +58,23 @@ end
     total::Float64 = sum(lp)
     return total
 end
+# The Student-t law guards its parameters: a cell is `-Inf` unless `nu > 0`
+# and the scale is positive. Given its log scale, it also selects between two
+# formulas by whether the reciprocal scale is representable.
+@kernel logscale_student(y::Vector{Float64}, mu::Vector{Float64}, t::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        student_t(nu = 4.0, location = mi, log_scale = t).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
+@kernel student_by_nu(y::Vector{Float64}, mu::Vector{Float64}, nu::Float64) = begin
+    lp = plate(y, mu) do yi, mi
+        student_t(nu = nu, location = mi, log_scale = 0.3).logpdf(yi)
+    end
+    total::Float64 = sum(lp)
+    return total
+end
 # An authored cell: the same algebra without a law.
 @kernel authored_normal(y::Vector{Float64}, mu::Vector{Float64}, sigma::Float64) = begin
     lp = plate(y, mu) do yi, mi
@@ -370,6 +387,31 @@ const MU = [0.1, 0.0, 0.9, 2.0, -0.5, 0.7, -0.3]
     # cell adds, and the scale enters once.
     code = _code(prepare(shared_normal))
     @test occursin(r"factored_term\" = \(var\"[^\"]*factored_read_1\" - var\"[^\"]*factored_read_2\"\) \^ 2", code)
+end
+
+@testset "a law's guard on its parameters is decided once per call" begin
+    # Each cell sums only the Student-t law's `log1p` term. The guard, the
+    # representable selection, the normalizer and the log scale leave the
+    # sum, whether the law is given its scale, its log scale or a shared
+    # degrees of freedom (todo 1dfayud).
+    for (kernel, values) in ((shared_student, (0.7, 2.0, 0.0, -1.0)),
+                             (logscale_student, (-3.0, 0.2, 5.0, 800.0, -800.0, -Inf)),
+                             (student_by_nu, (4.0, 0.5, Inf, 0.0, -1.0)))
+        k, literal = prepare(kernel), prepare(kernel; simplify = false)
+        @test occursin(r"#factored_term\" = [^\n]*_student_log1p", _code(k))
+        # Off the law's domain every cell is `-Inf` with no slope, and where the
+        # reciprocal scale is not representable the cells use the other
+        # formula: the plate's own loop runs, and each value and derivative is
+        # the literal program's.
+        for s in values
+            @test _agrees(k(Y, MU, s), literal(Y, MU, s); rtol = 1e-14)
+            g, gl = _gradient(k, Y, MU, s), _gradient(literal, Y, MU, s)
+            @test all(_agrees.(g[1], gl[1]; rtol = 1e-13))
+            @test _agrees(g[2], gl[2]; rtol = 1e-13)
+        end
+        @test k(Float64[], Float64[], first(values)) ==
+              literal(Float64[], Float64[], first(values)) == 0.0
+    end
 end
 
 @testset "a factor folded into the cell is used only while it is a normal number" begin

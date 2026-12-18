@@ -38,6 +38,15 @@
 #
 # A shared condition is assumed only where every cell evaluates it: not in
 # the arm of a branch, nor behind the first operand of another `&&` or `||`.
+# A branch on a shared condition is itself decided once per call, for the arm
+# that does the cell's work: one whose other arm is a value every cell shares
+# (a law's validity guard, `nu > 0 && scale > 0 ? density : -Inf`), or one
+# that reads a value the cell has already computed (`representable ? linked :
+# <the same density by another formula>`). Every cell then evaluates that
+# arm, so its own shared conditions are decided in turn, and the plate's own
+# loop runs whenever one does not hold (`_spf_shared_branch`). Without this,
+# guarding a law's parameters would end the factoring of everything the guard
+# encloses.
 #
 # A call can hide such a condition and a shared factor together. A law given
 # its log scale standardizes through one function that multiplies the residual
@@ -266,6 +275,8 @@ function _spf_term(e, env::Dict{Symbol,_SPFTerm}, ctx::_SPFCtx)
         length(e.args) == 3 || throw(_SPFAbort())
         decided = _spf_branch_term(e, env, ctx)
         decided === nothing || return decided
+        decided = _spf_shared_branch(e, env, ctx)
+        decided === nothing || return decided
         condition = _spf_term(e.args[1], env, ctx)
         condition.orig === true && return _spf_term(e.args[2], env, ctx)
         condition.orig === false && return _spf_term(e.args[3], env, ctx)
@@ -308,6 +319,76 @@ function _spf_cell_selection(e::Expr, condition::_SPFTerm, yes::_SPFTerm, no::_S
         return term
     end
     nothing
+end
+
+# A branch that every cell reaches and whose whole condition reads no cell
+# (a law's guard on its parameters, `nu > 0 && scale > 0 ? density : -Inf`):
+# the term of the arm the factored cell assumes, or `nothing` to read the
+# branch as written. The arm assumed is the one that does the cell's work
+# where the other is a value every cell shares (the law's value off its
+# parameter domain), or the value of a name the cell has already computed
+# (`representable ? linked : <the same law by another formula>`). The
+# condition is decided once per call, as a whole: a shared `&&` in it is not
+# split into the value under which its right side is not read, which would
+# assume the guard's other arm. Every cell then evaluates the assumed arm, so
+# the shared conditions in it are decided in turn, after this one, as the
+# cells evaluate them. The plate's own loop runs whenever one does not hold.
+function _spf_shared_branch(e::Expr, env, ctx::_SPFCtx)
+    ctx.guarded == 0 || return nothing
+    state = _spf_state(ctx)
+    # Each arm is read as the factored cell would read it were it assumed,
+    # the shared branches in it decided, and what that reading adds is
+    # undone before the next.
+    readable(read, x) = try
+        read(x, env, ctx)
+    catch err
+        err isa _SPFAbort || rethrow()
+        nothing
+    finally
+        _spf_restore!(ctx, state)
+    end
+    condition = readable(_spf_guarded, e.args[1])
+    yes, no = readable(_spf_term, e.args[2]), readable(_spf_term, e.args[3])
+    condition !== nothing && _spf_isshared(condition) && !(condition.orig isa Bool) ||
+        return nothing
+    value = _spf_assumed_arm(e, yes, no, env)
+    value === nothing && return nothing
+    push!(ctx.atoms, condition.orig => value)
+    term = try
+        _spf_term(e.args[value ? 2 : 3], env, ctx)
+    catch err
+        err isa _SPFAbort || rethrow()
+        nothing
+    end
+    term === nothing && _spf_restore!(ctx, state)
+    term
+end
+
+# Which arm `_spf_shared_branch` assumes (`true` for the first), or `nothing`.
+function _spf_assumed_arm(e::Expr, yes, no, env)
+    yes !== nothing && no !== nothing && _spf_isshared(yes) != _spf_isshared(no) &&
+        return !_spf_isshared(yes)
+    for (arm, term, value) in ((e.args[2], yes, true), (e.args[3], no, false))
+        term !== nothing && arm isa Symbol && haskey(env, arm) && term.orig isa Symbol &&
+            !_spf_isshared(term) && return value
+    end
+    nothing
+end
+
+# What reading a term adds to the context, to be undone when the reading is
+# not taken.
+_spf_state(ctx::_SPFCtx) = (length(ctx.atoms), length(ctx.reads), length(ctx.effects),
+    ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held))
+function _spf_restore!(ctx::_SPFCtx, state)
+    atoms, reads, effects, guarded, parts, factors, held = state
+    resize!(ctx.atoms, atoms)
+    resize!(ctx.reads, reads)
+    resize!(ctx.effects, effects)
+    ctx.guarded = guarded
+    resize!(ctx.parts, parts)
+    resize!(ctx.factors, factors)
+    resize!(ctx.held, held)
+    ctx
 end
 
 # The term of code that a cell evaluates only under a condition (a branch
@@ -402,22 +483,16 @@ end
 function _spf_branch_term(e::Expr, env, ctx::_SPFCtx)
     form = _spf_branch_form(e, ctx)
     form === nothing && return nothing
-    atoms, reads, effects, guarded, parts, factors, held = length(ctx.atoms), length(ctx.reads),
-        length(ctx.effects), ctx.guarded, length(ctx.parts), length(ctx.factors), length(ctx.held)
+    state = _spf_state(ctx)
     term = try
         _spf_term(form, env, ctx)
     catch err
         err isa _SPFAbort || rethrow()
         nothing
     end
-    term !== nothing && (length(ctx.atoms) > atoms || length(ctx.held) > held) && return term
-    resize!(ctx.held, held)
-    resize!(ctx.atoms, atoms)
-    resize!(ctx.reads, reads)
-    resize!(ctx.effects, effects)
-    resize!(ctx.parts, parts)
-    resize!(ctx.factors, factors)
-    ctx.guarded = guarded
+    term !== nothing && (length(ctx.atoms) > state[1] || length(ctx.held) > state[7]) &&
+        return term
+    _spf_restore!(ctx, state)
     nothing
 end
 
