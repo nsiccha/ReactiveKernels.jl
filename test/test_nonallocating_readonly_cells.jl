@@ -352,40 +352,47 @@ end
 
 @testset "a strided row a SIMD loop reads is packed only when it is long" begin
     RK = ReactiveKernels
-    # The value packs a row from 48 entries, the gradient from 128
-    # (`_readonly_row_in_place`).
-    @test RK._readonly_row_in_place(47) && !RK._readonly_row_in_place(48)
-    @test !RK._readonly_row_in_place(127)
+    # The value reads such a row in place below 32 entries; the gradient packs
+    # every one, holding no read in place (`_readonly_row_in_place`).
+    below = RK._READONLY_ROW_IN_PLACE_BELOW
+    @test below == 32 && RK._READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED == 0
+    @test RK._readonly_row_in_place(1) && RK._readonly_row_in_place(below - 1)
+    @test !RK._readonly_row_in_place(below)
     differentiated(n) = Enzyme.autodiff(Enzyme.Reverse,
         x -> RK._readonly_row_in_place(n) ? x : 2x, Enzyme.Active(1.0))[1][1]
-    @test differentiated(47) == differentiated(127) == 1.0
-    @test differentiated(128) == 2.0
+    @test differentiated(0) == differentiated(1) == differentiated(below - 1) == 2.0
     # Row length 2F, 200 cells, as measured.
     point(F) = rc_arguments(; n = 200, blocks = 4, F)
-    ordinary = prepare(RC.rows_simd; exemplars = point(23))
-    copying = rc_copying(() -> prepare_nonallocating(RC.rows_simd, point(23)...))
+    ordinary = prepare(RC.rows_simd; exemplars = point(15))
+    copying = rc_copying(() -> prepare_nonallocating(RC.rows_simd, point(15)...))
     # Prepared over short rows, the cell has packed none.
-    kernel = prepare_nonallocating(RC.rows_simd, point(23)...)
+    kernel = prepare_nonallocating(RC.rows_simd, point(15)...)
     @test rc_packed_lengths(kernel) == []
-    @test kernel(point(23)...) == ordinary(point(23)...)
+    @test kernel(point(15)...) == ordinary(point(15)...)
     @test rc_packed_lengths(kernel) == []
-    ad = prepare_ad(kernel, RC_BACKEND, point(23)...; active = :z)
-    for F in (23, 24, 63, 64, 128, 63)
+    ad = prepare_ad(kernel, RC_BACKEND, point(15)...; active = :z)
+    for F in (15, 16, 63, 128, 15)
         args = point(F)
         packed = rc_packed_lengths(kernel)
         # The packed row is read as the copying program reads it, the row in
         # place as `prepare`'s program does, bit for bit.
-        @test kernel(args...) == (2F < 48 ? ordinary : copying)(args...)
-        @test rc_packed_lengths(kernel) == (2F < 48 ? packed : [2F])
-        # The gradient packs into its own cells' buffers, from 128 entries.
-        differentiated = rc_packed_lengths(ad; without = kernel)
+        @test kernel(args...) == (2F < below ? ordinary : copying)(args...)
+        @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
+        # The gradient packs every row, into its own cells' buffers.
         value, gradient = ad_value_and_gradient(ad, args...)
-        @test rc_packed_lengths(ad; without = kernel) == (2F < 128 ? differentiated : [2F])
-        @test rc_packed_lengths(kernel) == (2F < 48 ? packed : [2F])
+        @test rc_packed_lengths(ad; without = kernel) == [2F]
+        @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
         expected, reference = rc_gradient(ordinary, args)
         @test rc_same(value, expected)
         @test rc_same(gradient, reference)
     end
+    # Warm calls allocate only the cells' results, whichever read they take.
+    bytes(f) = (f(); f(); minimum(@allocated(f()) for _ in 1:3))
+    short, long = point(15), point(64)
+    @test bytes(() -> kernel(short...)) == bytes(() -> kernel(long...))
+    g_short, g_long = zeros(length(short[1])), zeros(length(long[1]))
+    @test bytes(() -> ad_value_and_gradient!(ad, g_short, short...)) ==
+          bytes(() -> ad_value_and_gradient!(ad, g_long, long...))
 end
 
 @testset "a nested plate's cell keeps its copy: $name" for name in
