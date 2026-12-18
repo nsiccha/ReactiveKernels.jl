@@ -459,20 +459,46 @@ wasm32's `size_t`.
 
 `--link NAME` also links the module `NAME` in the output directory, with
 `wasm-ld` or the linker that `--wasm-ld` names. The module has no entry point
-(`--no-entry`): JavaScript calls its exports. Its inputs are `kernel.o` and
-then each `--link-input` file, an object or a library, in the order given:
+(`--no-entry`): JavaScript calls its exports. Its inputs are `kernel.o`,
+the driver's `operator-new.o` (below) and then each `--link-input` file, an
+object or a library, in the order given:
 where a math library and libc both define a function, the one named first
 provides it. `--export
 SYMBOL` exports a symbol, and `--link-flag` passes any other linker argument,
-written with `=` because it starts with a dash. The driver chooses none of
-these: the caller compiles its own C, such as the code that reads its data
-and calls the entry points, for the same target and sysroot, and names every
-library, such as the math library, compiler-rt builtins and wasi-libc. The
-manifest records each link input's path and SHA-256, checked again after the
+written with `=` because it starts with a dash. Apart from `operator-new.o`,
+the driver chooses none of these: the caller compiles its own C, such as the
+code that reads its data and calls the entry points, for the same target and
+sysroot, and names every library, such as the math library, compiler-rt
+builtins and wasi-libc. The manifest records each link input's path and SHA-256, checked again after the
 link, the exports, the flags and the module's digest. wasm-ld prints nothing
 on a clean link; the driver repeats any warning it gives. wasm-ld also writes
 `NAME` into the module's `name` section, so the same inputs give the same
-bytes only under the same `NAME`.
+bytes only under the same `NAME`. The manifest's `link.imports` lists what
+the module imports, each as `module.name`, in the module's order: a host
+instantiates a module whose list is empty with `{}`.
+
+Two parts of the target keep a module that calls Eigen, such as one with the
+target's default matrix-vector products (`--matvec eigen`), free of imports
+(RK 0.2.84); without either, it imports `fd_write`, `fd_seek`, `fd_close` and
+`clock_time_get` from `wasi_snapshot_preview1`, for libc's stdio:
+
+- The target compiles with `EIGEN_NO_DEBUG`, Eigen's switch for its
+  assertions, unless a `--define` names it already. An assertion's failure
+  handler, libc's `__assert_fail`, writes to standard error. RK's runtime
+  checks every size it passes Eigen and returns the status of Julia's error,
+  so the assertions cannot fail on its calls. A source that wants them back
+  writes `#undef EIGEN_NO_DEBUG` before it includes Eigen.
+- The driver writes `operator-new.cpp` and its object `operator-new.o`, a
+  weak global `operator new` that allocates with `malloc` and traps where
+  that fails. Eigen calls `operator new` only where an allocation failed, for
+  a size no allocation can have; `noeh/libc++abi.a`'s writes a message to
+  standard error there before it aborts. The module therefore needs no
+  libc++abi for Eigen, and one given as a `--link-input` provides no
+  `operator new`. A `--link-input` object that defines `operator new`
+  replaces the driver's; a library member does not.
+
+A module of RK's entries with Eigen's matrix-vector products and libc
+imports nothing, as with `--matvec loop`.
 
 ```sh
 python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
@@ -487,21 +513,28 @@ python3 benchmark/cpp_export/export.py model.cpp /scratch/new-export \
   --link-flag=-zstack-size=8388608
 ```
 
-`check_export_wasm32.py` checks the size type test on LLVM IR text and the
-option combinations the driver refuses. Given Clang, opt, an Enzyme plugin, the
+`check_export_wasm32.py` checks the size type test on LLVM IR text, the
+reader of a module's imports on modules it writes, and the option
+combinations the driver refuses. Given Clang, opt, an Enzyme plugin, the
 sysroot, wasm-ld, llvm-objdump and Node, it also exports two toy gradients,
 links them with wasi-libc, and compares their values and gradients in Node
 with references: one whose loop grows Enzyme's cache with `realloc`, and a
 61 × 61 column-major matrix-vector product. It exports them twice. With SIMD,
 the IR the Enzyme pass reads and writes must hold no `<2 x double>`, and the
 module must contain `f64x2` instructions; with `--no-simd`, the module must
-contain no SIMD instruction. With `--refused-enzyme` naming a plugin that
-declares `realloc(ptr, i64)`, it checks that the export refuses it:
+contain no SIMD instruction. With `--eigen` naming Eigen's headers, it links
+Eigen's matrix-vector products, in the shape RK emits them, with
+`noeh/libc++abi.a` and libc: the module must import nothing and compute both
+products. Two controls must import `fd_write`: an export that takes Eigen's
+assertions back, and the default's `kernel.o` linked with libc++abi's
+`operator new` in place of the driver's. Each manifest's `link.imports` must
+equal what Node reads. With `--refused-enzyme` naming a plugin that declares
+`realloc(ptr, i64)`, it checks that the export refuses it:
 
 ```sh
 python3 benchmark/cpp_export/check_export_wasm32.py \
   --clang clang++-21 --opt opt-21 --enzyme /path/to/LLVMEnzyme-21.so \
   --sysroot /path/to/wasi-sysroot-34.0 --wasm-ld wasm-ld-21 \
-  --objdump llvm-objdump-21 --node node \
+  --objdump llvm-objdump-21 --node node --eigen /path/to/eigen3 \
   --refused-enzyme /path/to/LLVMEnzyme-21-d446e665.so
 ```

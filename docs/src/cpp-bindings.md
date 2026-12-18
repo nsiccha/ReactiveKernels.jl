@@ -106,7 +106,10 @@ under its C name and the allocator `rk_wasm_alloc` and `rk_wasm_free`; the
 module exports its memory as usual. Use `benchmark/cpp_export/export.py
 --target wasm32-wasip1 --sysroot DIR --link model.wasm` to compile the
 entries and link the shim’s object with `--link-input`. The exporter’s
-README describes the libraries and link flags.
+README describes the libraries and link flags. From 0.2.84 a module of the
+entries, the shim and libc imports nothing,
+[Eigen](cpp-linear-algebra.md#Building-with-Eigen) included, so `imports`
+below can be `{}`; the manifest lists any as `link.imports`.
 
 Unless given `--no-simd`, the exporter compiles the entries with
 WebAssembly’s fixed-width SIMD (two doubles per instruction). Such a module

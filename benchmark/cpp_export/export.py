@@ -113,7 +113,95 @@ def _describe_size_mismatches(mismatches):
                      for name, kinds in mismatches.items() for kind, owners in kinds.items())
 
 
+def wasm_imports(data):
+    """Each import of a WebAssembly binary, as `module.name`, in its order."""
+    if data[:8] != b"\0asm\1\0\0\0":
+        raise ValueError("not a version 1 WebAssembly binary")
+    position = 8
+
+    def number():
+        nonlocal position
+        value = shift = 0
+        while True:
+            byte = data[position]
+            position += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if byte < 0x80:
+                return value
+
+    def name():
+        nonlocal position
+        size = number()
+        position += size
+        return data[position - size:position].decode()
+
+    def limits():
+        flags = number()
+        number()
+        if flags & 1:
+            number()
+
+    def value_type(imported):
+        # The one-byte types: numbers, v128, funcref and externref.
+        nonlocal position
+        if not 0x6F <= data[position] <= 0x7F or 0x71 <= data[position] <= 0x7A:
+            raise ValueError(f"import {imported} has a type this reader does not know")
+        position += 1
+
+    while position < len(data):
+        section = data[position]
+        position += 1
+        end = number() + position
+        if section != 2:
+            position = end
+            continue
+        imports = []
+        for _ in range(number()):
+            imports.append(name() + "." + name())
+            kind = data[position]
+            position += 1
+            if kind == 0:  # a function: its type
+                number()
+            elif kind == 1:  # a table: its element type and limits
+                value_type(imports[-1])
+                limits()
+            elif kind == 2:  # a memory: its limits
+                limits()
+            elif kind == 3:  # a global: its value type and mutability
+                value_type(imports[-1])
+                position += 1
+            elif kind == 4:  # a tag: its attribute and type
+                position += 1
+                number()
+            else:
+                raise ValueError(f"import {imports[-1]} has the unknown kind {kind}")
+        return imports
+    return []
+
+
 OVERLAY = "include-overlay.json"
+
+# The target's global operator new, written beside kernel.o as
+# operator-new.cpp and compiled to operator-new.o, which --link links after
+# kernel.o. Without exceptions, Eigen calls it only where an allocation failed
+# (`throw_std_bad_alloc`), for a size no allocation can have. wasi-sdk 34's
+# libc++abi.a (noeh) prints a message to standard error there, through libc's
+# stdio, so a module that links its operator new imports WASI's fd_write,
+# fd_seek, fd_close and clock_time_get; this one traps without a message.
+OPERATOR_NEW = """\
+// export.py: the global operator new of a WebAssembly module. It allocates
+// with malloc, as libc++abi's does, and traps where no memory is left, where
+// libc++abi's writes a message to stderr first. Weak: an object of the link
+// that defines operator new replaces it.
+extern "C" void *malloc(decltype(sizeof 0) size);
+
+__attribute__((weak)) void *operator new(decltype(sizeof 0) size) {
+  if (void *p = malloc(size ? size : 1))
+    return p;
+  __builtin_trap();
+}
+"""
 
 
 def program(tool):
@@ -157,7 +245,8 @@ def main():
                              "NAME in the output directory, without an entry point")
     target.add_argument("--wasm-ld", default="wasm-ld", help="the linker of --link")
     target.add_argument("--link-input", action="append", default=[], type=Path, metavar="FILE",
-                        help="object or library linked after kernel.o, in the order given")
+                        help="object or library linked after kernel.o and operator-new.o, "
+                             "in the order given")
     target.add_argument("--export", action="append", default=[], metavar="SYMBOL",
                         help="symbol the module exports")
     target.add_argument("--link-flag", action="append", default=[], metavar="FLAG",
@@ -174,7 +263,8 @@ def main():
             parser.error("--link-input, --export and --link-flag need --link")
         if args.link is not None and (Path(args.link).name != args.link or args.link in (
                 "translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", "kernel.o",
-                "kernel.h", "commands.json", "manifest.json", OVERLAY) or args.link.endswith(".log")):
+                "operator-new.cpp", "operator-new.o", "kernel.h", "commands.json",
+                "manifest.json", OVERLAY) or args.link.endswith(".log")):
             parser.error(f"--link names a new file in the output directory, not {args.link!r}")
     else:
         if args.cbe is None:
@@ -245,6 +335,12 @@ def main():
         defines.append("RK_CPP_MATVEC_" + matvec.upper())
     if "-enzyme-pool-allocations=caller" in args.enzyme_option and "RK_CPP_ENZYME_POOL" not in defines:
         defines.append("RK_CPP_ENZYME_POOL")
+    # Eigen's assertions (`eigen_assert`) call the C library's assert handler,
+    # which wasi-libc writes to stderr with, so a module that keeps one
+    # imports WASI functions. RK's runtime checks the sizes it passes Eigen
+    # and returns their status, so the target compiles without them.
+    if args.target and "EIGEN_NO_DEBUG" not in {d.split("=", 1)[0] for d in defines}:
+        defines.append("EIGEN_NO_DEBUG")
     flags = ["-std=c++17", "-O2", "-fno-vectorize", "-fno-slp-vectorize",
              "-fno-unroll-loops", "-fno-builtin-fmax", "-fno-builtin-fmin"]
     # Retain the actual translation unit, including generated-source includes.
@@ -301,6 +397,9 @@ def main():
         # The target's own code generator, in place of the C backend.
         run([args.clang, *target_flags, "-O2", "-c", "optimized.ll", "-o", "kernel.o"],
             "codegen.log")
+        (output / "operator-new.cpp").write_text(OPERATOR_NEW)
+        run([args.clang, *cxx_target_flags, *overlay_flags, "-std=c++17", "-O2", "-c",
+             "operator-new.cpp", "-o", "operator-new.o"], "operator-new.log")
         product = "kernel.o"
     else:
         uses = long_double_uses((output / "optimized.ll").read_text())
@@ -327,6 +426,8 @@ def main():
         r"/\* RK_CPP_C_HEADER\n(.*?)\*/",
         (output / "translation-unit.ii").read_text(), flags=re.DOTALL))
     artifacts = ["translation-unit.ii", "primal.ll", "enzyme.ll", "optimized.ll", product]
+    if args.target:
+        artifacts += ["operator-new.cpp", "operator-new.o"]
     if headers:
         (output / "kernel.h").write_text("\n".join(headers))
         artifacts.append("kernel.h")
@@ -338,12 +439,15 @@ def main():
                 "inputs": [{"path": str(path), "sha256": digest(path)} for path in link_inputs],
                 "exports": args.export, "flags": args.link_flag}
         run([args.wasm_ld, "--no-entry", *["--export=" + name for name in args.export],
-             *args.link_flag, "-o", args.link, "kernel.o", *map(str, link_inputs)], "link.log")
+             *args.link_flag, "-o", args.link, "kernel.o", "operator-new.o",
+             *map(str, link_inputs)], "link.log")
         if [{"path": str(path), "sha256": digest(path)} for path in link_inputs] != link["inputs"]:
             raise RuntimeError("a --link-input file changed during the link")
         # wasm-ld prints nothing on a clean link; show what it warned about.
         if warnings := (output / "link.log").read_text():
             print(warnings, end="", file=sys.stderr)
+        # What a host passes to WebAssembly.instantiate: nothing when empty.
+        link["imports"] = wasm_imports((output / args.link).read_bytes())
         artifacts.append(args.link)
         product = args.link
         tools.append(("wasm-ld", args.wasm_ld))

@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.84
+
+- A WebAssembly module of the maintained exporter
+  (`benchmark/cpp_export/export.py --target wasm32-wasip1 --link`) whose
+  entries call Eigen, such as the target's default matrix-vector products
+  (`--matvec eigen`, from 0.1.635), imports nothing when linked with libc, as
+  one built with `--matvec loop` does, so a page instantiates it with `{}`.
+  It imported WASI's `fd_write`, `fd_seek`, `fd_close` and `clock_time_get`
+  for libc's stdio, through two failure paths that write to standard error:
+  Eigen's assertions (libc's `__assert_fail`) and libc++abi's `operator new`,
+  which Eigen calls where an allocation failed. The target now compiles with
+  `EIGEN_NO_DEBUG` unless a `--define` names it, so `--define EIGEN_NO_DEBUG`
+  is no longer needed; RK's runtime checks every size it passes Eigen and
+  returns its status, so the assertions could not fail on its calls. The
+  exporter also writes `operator-new.o`, a weak `operator new` that traps
+  where `malloc` fails, and links it after `kernel.o`, so the module needs no
+  `libc++abi.a`. The manifest of a linked module lists its imports as
+  `link.imports` (snag `wasm-export-with-dedc2175`).
+
 ## 0.2.83
 
 - `prepare_nonallocating` accepts a named tuple argument of more than 32 fields
