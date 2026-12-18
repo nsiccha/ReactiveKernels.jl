@@ -35,8 +35,9 @@
 # A non-allocating program prepares the cell of a plate whose cells return
 # arrays as a kernel of its own (`_nonalloc_nested_plates`). The slices marked
 # here are rewritten in the plan that kernel is prepared from
-# (`_readonly_cell_plan`). Its step rule can keep a reusable contiguous buffer
-# for a strided SIMD read (`_nonalloc_readonly_slice!`).
+# (`_readonly_cell_plan`). Its step rule can pack a strided row a SIMD loop
+# reads into a reusable contiguous buffer, by the row's length
+# (`_nonalloc_row_choice!`, `_readonly_row_in_place`).
 # A slice nested in a call is one recipe with that call and not a slice recipe;
 # RKPPL's cells split it (`__rk_split`), and a `@kernel` plate's do not.
 #
@@ -624,6 +625,38 @@ struct _ReadOnlySliceOp{F,O}
     prefer_buffer::Bool
 end
 @inline (op::_ReadOnlySliceOp)(args...) = op.slice(args...)
+
+# Whether a cell reads a strided row that a SIMD loop reads (`prefer_buffer`)
+# in place, by its length `n`, which only the running cell knows
+# (`_nonalloc_row_choice!`). A short row is faster in place, a long one packed
+# into the cell's reused buffer, where the loop reads it at unit stride and
+# vectorizes. Differentiated, a row stays faster in place up to a greater
+# length: Enzyme's reverse pass also tapes the entries a packed row overwrites.
+# `within_autodiff()` is the constant `false` outside differentiation and
+# Enzyme's interpreter folds it to `true` inside, as `_nonallocating_call`
+# reads it, so the gradient of `prepare_ad` takes the second length and the
+# value the first.
+#
+# Measured (todo 07upouv, decision 15qyghm): the `@simd` sum of a row of
+# `reshape(z, k, :)`, strides 2, 4 and 8, 200 cells, on RK 0.2.96, Julia
+# 1.10.12, Enzyme dogfood. In-place time over packed time:
+#
+# | Row length | Value, strato2 | Value, gordito | Gradient, strato2 | Gradient, gordito |
+# | ---------- | -------------- | -------------- | ----------------- | ----------------- |
+# | 16-40      | 0.67-0.98      | 0.73-0.96      | 0.59-0.71         | 0.62-0.73         |
+# | 48         | 1.11-1.15      | 0.88-0.90      | 0.76-0.77         | 0.67-0.70         |
+# | 64         | 1.30-1.34      | 1.07-1.11      | 0.82-0.85         | 0.75-0.78         |
+# | 96         | 1.66-1.71      | 1.25-1.31      | 0.96-0.98         | 0.83-0.85         |
+# | 128        | 1.94-1.97      | 1.40-1.50      | 1.06-1.08         | 0.87-0.89         |
+# | 256        | 2.70-2.74      | 2.02-2.10      | 1.34-1.37         | 0.98-1.01         |
+#
+# Each bound is the shortest measured length at which in place stopped being
+# faster on either CPU, so at no measured length does either host read a row
+# in place where packing it is faster.
+const _READONLY_ROW_IN_PLACE_BELOW = 48
+const _READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED = 128
+@inline _readonly_row_in_place(n::Int) = n < (EnzymeCore.within_autodiff() ?
+    _READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED : _READONLY_ROW_IN_PLACE_BELOW)
 
 function _readonly_slice_recipe(q::Recipe, prefer_buffer::Bool)
     params = _readonly_slice_form(q).params

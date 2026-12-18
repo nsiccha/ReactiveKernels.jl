@@ -220,6 +220,42 @@ rc_in_place(kernel) = occursin("_readonly_slice", string(code_expr(kernel; cells
 rc_gathers(kernel) = any(cell -> any(op -> op isa ReactiveKernels._GatherStep, cell.callables),
                          rc_cells(kernel))
 rc_copying(f) = withenv(f, "RK_READONLY_SLICES" => "0")
+# The outermost nested plate caches reachable from `x`: a kernel's own, or
+# those of a gradient prepared from it together with the kernel's.
+function rc_plate_caches!(found::IdDict{Any,Nothing}, x, seen = IdDict{Any,Nothing}())
+    if x isa RC_EXT._NestedPlateCache
+        found[x] = nothing
+    elseif x isa Base.RefValue
+        isassigned(x) && rc_plate_caches!(found, x[], seen)
+    elseif isbits(x) || x isa Union{Module,Type,Symbol,String,Expr} ||
+            ismutable(x) && haskey(seen, x)
+    elseif x isa Array
+        seen[x] = nothing
+        eltype(x) <: Number || for i in eachindex(x)
+            isassigned(x, i) && rc_plate_caches!(found, x[i], seen)
+        end
+    else
+        ismutable(x) && (seen[x] = nothing)
+        for i in 1:nfields(x)
+            isdefined(x, i) && rc_plate_caches!(found, getfield(x, i), seen)
+        end
+    end
+    found
+end
+# The lengths of the rows the cells of those caches hold packed, without the
+# caches of `without`.
+function rc_packed_lengths(x; without = nothing)
+    caches = rc_plate_caches!(IdDict{Any,Nothing}(), x)
+    without === nothing || foreach(c -> delete!(caches, c), keys(rc_plate_caches!(IdDict{Any,Nothing}(), without)))
+    lengths = Int[]
+    for cache in keys(caches), tables in cache.tables
+        for (op, slot) in zip(tables.callables, tables.caches)
+            op isa ReactiveKernels._GatherStep && slot isa Base.RefValue &&
+                slot[] !== nothing && push!(lengths, length(slot[]))
+        end
+    end
+    unique(lengths)
+end
 # How each nested plate stores its cells' results (`_nested_plate_store`).
 rc_stores(kernel) = [typeof(slot[]).parameters[1] for slot in kernel.caches
                      if slot isa Base.RefValue && slot[] isa RC_EXT._NestedPlateCache]
@@ -287,7 +323,8 @@ end
                              (RC.other_simd, false))
         kernel = prepare_nonallocating(spec, args...)
         @test rc_gathers(kernel) == buffered
-        @test rc_in_place(kernel) == !buffered
+        # A strided row reads in place too, while it is short (`rc_row_choice`).
+        @test rc_in_place(kernel)
         @test rc_stores(kernel) == [buffered ? :copy : :keep]
         # A SIMD reduction may round differently for a view. Compare the
         # buffered path against the original contiguous implementation too.
@@ -296,7 +333,8 @@ end
         copying = rc_copying(() -> prepare_nonallocating(spec, args...))
         for point in (args, other, args)
             @test rc_same(kernel(point...), ordinary(point...))
-            if buffered
+            # `args`' rows are packed, `other`'s are read in place.
+            if buffered && point === args
                 @test kernel(point...) == copying(point...)
             end
         end
@@ -307,6 +345,44 @@ end
         @test rc_same(value, expected)
         @test rc_same(gradient, reference)
         @test args == before
+    end
+end
+
+@testset "a strided row a SIMD loop reads is packed only when it is long" begin
+    RK = ReactiveKernels
+    # The value packs a row from 48 entries, the gradient from 128
+    # (`_readonly_row_in_place`).
+    @test RK._readonly_row_in_place(47) && !RK._readonly_row_in_place(48)
+    @test !RK._readonly_row_in_place(127)
+    differentiated(n) = Enzyme.autodiff(Enzyme.Reverse,
+        x -> RK._readonly_row_in_place(n) ? x : 2x, Enzyme.Active(1.0))[1][1]
+    @test differentiated(47) == differentiated(127) == 1.0
+    @test differentiated(128) == 2.0
+    # Row length 2F, 200 cells, as measured.
+    point(F) = rc_arguments(; n = 200, blocks = 4, F)
+    ordinary = prepare(RC.rows_simd; exemplars = point(23))
+    copying = rc_copying(() -> prepare_nonallocating(RC.rows_simd, point(23)...))
+    # Prepared over short rows, the cell has packed none.
+    kernel = prepare_nonallocating(RC.rows_simd, point(23)...)
+    @test rc_packed_lengths(kernel) == []
+    @test kernel(point(23)...) == ordinary(point(23)...)
+    @test rc_packed_lengths(kernel) == []
+    ad = prepare_ad(kernel, RC_BACKEND, point(23)...; active = :z)
+    for F in (23, 24, 63, 64, 128, 63)
+        args = point(F)
+        packed = rc_packed_lengths(kernel)
+        # The packed row is read as the copying program reads it, the row in
+        # place as `prepare`'s program does, bit for bit.
+        @test kernel(args...) == (2F < 48 ? ordinary : copying)(args...)
+        @test rc_packed_lengths(kernel) == (2F < 48 ? packed : [2F])
+        # The gradient packs into its own cells' buffers, from 128 entries.
+        differentiated = rc_packed_lengths(ad; without = kernel)
+        value, gradient = ad_value_and_gradient(ad, args...)
+        @test rc_packed_lengths(ad; without = kernel) == (2F < 128 ? differentiated : [2F])
+        @test rc_packed_lengths(kernel) == (2F < 48 ? packed : [2F])
+        expected, reference = rc_gradient(ordinary, args)
+        @test rc_same(value, expected)
+        @test rc_same(gradient, reference)
     end
 end
 
