@@ -757,8 +757,16 @@ end
 # extent is `size`'s, read at run time, and a dimension below 1 is `size`'s
 # bounds error. `axes(x)` is the tuple of those ranges, one per dimension.
 function _cpp_axes(ctx, args)
-    length(args) in (1, 2) || _cpp_error(ctx, "axes takes an array and at most one dimension")
+    length(args) in (1, 2) || _cpp_error(ctx, "axes takes a value and at most one dimension")
     array = _cpp_value(ctx, first(args))
+    if array.T <: Number
+        _cpp_names_storage(array.code) || _cpp_line!(ctx, "(void)($(array.code));")
+        length(args) == 1 && return _cpp_tuple(_CppValue[])
+        dimension = _cpp_name!(ctx, :dimension)
+        _cpp_line!(ctx, "const int64_t $dimension = $(_cpp_index(ctx, args[2]));")
+        _cpp_guard!(ctx, "$dimension < 1", 3, "std::out_of_range(\"RK scalar dimension\")")
+        return _CppValue("rk_cpp::range{1, 1}", UnitRange{Int64})
+    end
     rank = array.T <: AbstractVector ? 1 : array.T <: AbstractMatrix ? 2 :
         _cpp_error(ctx, "axes of a ", array.T, " is not translated yet")
     if length(args) == 2
@@ -768,6 +776,38 @@ function _cpp_axes(ctx, args)
     array = _cpp_matrix_operand!(ctx, array)
     ranges = [_cpp_axes(ctx, Any[array, _cpp_literal(ctx, Int64(d))]).code for d in 1:rank]
     _CppValue("std::make_tuple(" * join(ranges, ", ") * ")", NTuple{rank,UnitRange{Int64}})
+end
+
+function _cpp_broadcast_shape(ctx, args)
+    isempty(args) && _cpp_error(ctx, "broadcast_shape needs at least one tuple of axes")
+    shapes = map(args) do arg
+        shape = _cpp_value(ctx, arg)
+        shape.T <: Tuple{Vararg{AbstractUnitRange{<:Integer}}} || _cpp_error(ctx,
+            "broadcast_shape expects tuples of integer unit ranges, got ", shape.T)
+        _cpp_held_record(ctx, shape)
+    end
+    result = _CppValue[]
+    for shape in shapes, dim in 1:fieldcount(shape.T)
+        axis = _cpp_record_field(ctx, shape, dim)
+        if dim > length(result)
+            push!(result, axis)
+        else
+            result[dim] = _cpp_broadcast_axis(ctx, result[dim].code, axis.code)
+        end
+    end
+    _cpp_tuple(result)
+end
+
+function _cpp_broadcast_axis(ctx, left, right)
+    take_right = _cpp_name!(ctx, :take_right)
+    axis = _cpp_name!(ctx, :broadcast_axis)
+    equal = "($left.first == $right.first && $left.last == $right.last)"
+    empty = "($left.last < $left.first && $right.last < $right.first)"
+    _cpp_line!(ctx, "const bool $take_right = $left.first == $left.last || $equal || $empty;")
+    _cpp_guard!(ctx, "!$take_right && $right.first != $right.last", 1,
+                "std::invalid_argument(\"RK broadcast axes differ\")")
+    _cpp_line!(ctx, "const auto $axis = $take_right ? $right : $left;")
+    _CppValue(axis, UnitRange{Int64})
 end
 
 

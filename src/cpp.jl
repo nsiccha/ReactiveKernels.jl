@@ -2311,7 +2311,7 @@ function _cpp_expr(ctx, ex)
             _cpp_pass_storage!(ctx, value.code, name, false)
             push!(values, _CppValue(name, value.T, value.owned))
         end
-        !_cpp_is_portable(ctx) && any(x -> x isa _CppValue && _stored_array(x.T), values) &&
+        !_cpp_is_portable(ctx) && any(value -> _stored_array(value.T) && !(value.T <: AbstractUnitRange), values) &&
             _cpp_error(ctx, "tuples containing arrays require reference-preserving storage, not translated yet")
         tuple = _cpp_tuple(values)
         alone && _cpp_is_portable(ctx) && _cpp_has_array(tuple.T) && push!(ctx.ownership.fresh, tuple.code)
@@ -2977,6 +2977,8 @@ function _cpp_call(ctx, f, args)
         return _CppValue("rk_cpp::range{1, rk_cpp::length(" * _cpp_code(ctx, only(args)) * ")}", UnitRange{Int64})
     elseif f === axes
         return _cpp_axes(ctx, args)
+    elseif f === Base.Broadcast.broadcast_shape
+        return _cpp_broadcast_shape(ctx, args)
     elseif f === Colon() || f === (:)
         length(args) == 2 || _cpp_error(ctx, "stepped ranges are not translated yet")
         return _CppValue("rk_cpp::range{" * join(_cpp_code.(Ref(ctx), args), ", ") * "}", UnitRange{Int64})

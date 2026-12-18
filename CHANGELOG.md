@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.120
+
+- `cpp_source` translates `axes(number)` as `()` and `axes(number, d)` as
+  `1:1` for positive `d`. `Base.Broadcast.broadcast_shape` combines tuples
+  of integer unit ranges at run time, expanding singleton axes and retaining
+  trailing dimensions. Incompatible axes give status 1 in `:portable`.
+
 ## 0.2.119
 
 - `(; a, b) = f(x)` is a `@kernel` statement of its own, in a plate cell or
