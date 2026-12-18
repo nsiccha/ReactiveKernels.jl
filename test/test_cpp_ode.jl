@@ -41,7 +41,9 @@ end
 @traceable cpp_ode_wrong_length(t, y) = [y[1], y[1]]
 @traceable cpp_ode_log(t, y) = [log(y[1])]
 @traceable cpp_ode_scalar(t, y) = -y[1]
-cpp_ode_untraced(t, y) = [-y[1]]
+# A plain function with a branch is neither traceable nor translated from its
+# lowered code (0.2.94 translates only a branch-free one), so it is refused.
+cpp_ode_untraced(t, y) = y[1] > 0 ? [-y[1]] : [y[1]]
 
 # Every entry of the solution in Julia's column order, read by linear index.
 @traceable function cpp_ode_flat(values)
