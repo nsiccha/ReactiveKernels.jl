@@ -99,6 +99,34 @@ end
     end
     theta * s
 end
+# The same positions written with `findfirst` (0.2.128 and later): a label's
+# among given levels, and a level's first in the column, 0 if absent.
+@traceable function found_among(value, level_values)
+    z = findfirst(isequal(value), level_values)
+    z === nothing ? 0 : z
+end
+@kernel number_found(theta::Float64, labels::AbstractVector{NumberLabel}, known::Vector{Int64}) = begin
+    codes = plate(labels, Ref(known)) do value, level_values
+        found_among(value, level_values)
+    end
+    result = theta * sum(codes)
+end
+@kernel first_found(theta::Float64, labels::AbstractVector{NumberLabel}, level) = result = begin
+    z = findfirst(isequal(level), labels)
+    theta * (z === nothing ? 0 : z)
+end
+@kernel text_found(theta::Float64, labels::AbstractVector{<:CategoricalValue{String}},
+                   known::Vector{String}) = begin
+    codes = plate(labels, Ref(known)) do value, level_values
+        found_among(value, level_values)
+    end
+    result = theta * sum(codes)
+end
+@kernel text_first(theta::Float64, labels::AbstractVector{<:CategoricalValue{String}},
+                   known::Vector{String}) = result = begin
+    z = findfirst(isequal(known[1]), labels)
+    theta * (z === nothing ? 0 : z)
+end
 
 const NUMBERS = categorical([30, 10, 20, 30, 20, 30])
 const REORDERED = levels!(categorical([7, 3, 7, 5]), [7, 5, 3, 1])
@@ -129,6 +157,12 @@ const NUMBER_CASES = [
     ("in and ∉ among numbers", label_in, (; labels = NUMBERS, known = [10, 30])),
     ("in and ∉ among reordered levels", label_in, (; labels = REORDERED, known = [5])),
     ("in and ∉ over no labels", label_in, (; labels = NO_NUMBERS, known = [1])),
+    ("findfirst among numbers", number_found, (; labels = NUMBERS, known = [10, 20, 30])),
+    ("findfirst beside an unknown label", number_found, (; labels = REORDERED, known = [5, 7])),
+    ("findfirst of a number in the column", first_found, (; labels = NUMBERS, level = 20)),
+    ("findfirst of a label in the column", first_found, (; labels = REORDERED, level = REORDERED[3])),
+    ("findfirst of an absent number", first_found, (; labels = REORDERED, level = 99)),
+    ("findfirst over no labels", first_found, (; labels = NO_NUMBERS, level = 1)),
 ]
 const TEXT_CASES = [
     ("codes among text", text_codes, (; labels = TEXT, known = ["c", "b", "a"])),
@@ -136,6 +170,12 @@ const TEXT_CASES = [
     ("text compared with literals, String and given text", text_literal, (; labels = TEXT, known = ["a", "b"])),
     ("in and ∉ among text", text_in, (; labels = TEXT, known = ["a", "zz"])),
     ("in and ∉ over no text", text_in, (; labels = NO_TEXT, known = ["a"])),
+    ("findfirst among text", text_found, (; labels = TEXT, known = ["c", "b", "a"])),
+    ("findfirst beside unknown text", text_found, (; labels = TEXT, known = ["b", "zz"])),
+    ("findfirst among text over no labels", text_found, (; labels = NO_TEXT, known = ["a"])),
+    ("findfirst of text in the column", text_first, (; labels = TEXT, known = ["a"])),
+    ("findfirst of absent text", text_first, (; labels = TEXT, known = ["zz"])),
+    ("findfirst of text over no labels", text_first, (; labels = NO_TEXT, known = ["a"])),
 ]
 types(data) = (; theta = Float64, map(typeof, data)...)
 entry(spec, data, name) = cpp_entry(spec; have = (:theta, keys(data)...), want = :result,

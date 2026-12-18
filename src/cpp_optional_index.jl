@@ -54,9 +54,10 @@ function _cpp_findfirst(ctx, args)
     x isa _CppBroadcast && (x = _cpp_materialize(ctx, x))
     f isa _CppValue && _cpp_error(ctx, "`findfirst` of a runtime callable is not translated yet; ",
                                   "of a function known while translating (`iszero`, `==(0)`, `v -> v > 0`) it is")
-    x isa _CppValue && x.T <: AbstractVector && eltype(x.T) in _CPP_SCALAR_TYPES ||
+    x isa _CppValue && _cpp_entry_vector(x.T) ||
         _cpp_error(ctx, "`findfirst` over a ", _cpp_operand_type(x), " is not translated yet; over a numerical ",
-                   "vector or a unit range it is (of a matrix Julia gives a `CartesianIndex`)")
+                   "vector or unit range, a vector of text or a categorical column it is ",
+                   "(of a matrix Julia gives a `CartesianIndex`)")
     found = _cpp_value(ctx, _cpp_call(ctx, _cpp_find_first, Any[f, x]))
     _cpp_is_bottom(found) && return found
     _CppValue(found.code, Union{Nothing,Int64})

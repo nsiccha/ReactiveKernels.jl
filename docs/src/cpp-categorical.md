@@ -40,7 +40,9 @@ and a C caller passes the labels, `unwrap.(group)`, as it would pass a
 compare their numbers or text, as Julia does whichever pools the operands
 come from; `unwrap` and `String` give them. From 0.2.118, `in` and `∉`
 compare a label with a vector's entries, and a value with the column's
-labels, by `==` too. The column is measured, indexed,
+labels, by `==` too. From 0.2.128, `findfirst(isequal(x), v)` gives a
+label's position among given levels, or a value's first position among the
+column's labels. The column is measured, indexed,
 iterated and reduced with a function of each label like any vector, and a
 `@traceable` function reads it from its source.
 

@@ -29,9 +29,10 @@ continues [Base operations in helpers](base-operations.md).
 - `rows[idx]` at a vector of integer positions and `rows[mask]` at a Boolean
   vector, where `rows` is a vector of tuples or named tuples of numbers, copy
   each entry whole, also in a plate cell (`rows[groups[o]]`).
-- `findfirst(f, x)` of a numerical vector or unit range (0.2.127 and later)
-  calls `f` entry by entry until it is `true`, and gives that entry's position
-  or `nothing`. A test against `nothing` (`===`, `!==`, `==`, `isnothing`,
+- `findfirst(f, x)` of a numerical vector or unit range (0.2.127 and later),
+  and of a vector of text or a categorical column (0.2.128 and later), calls
+  `f` entry by entry until it is `true`, and gives that entry's position or
+  `nothing`. A test against `nothing` (`===`, `!==`, `==`, `isnothing`,
   `isa`) decides at run time, and a conditional's arm that runs only for a
   position reads it as an `Int64`, as Julia's inference narrows it:
   `z === nothing ? 0 : z` is an `Int64`. Elsewhere a `nothing` is decided
