@@ -250,6 +250,99 @@ const PRINTED = (1.0, -0.0, 0.0, 0.1, 1 / 3, 1.0e-5, 1.0e-4, 0.001, 123456.0, 1.
     end
 end
 
+# A message joined with `*` (snag cpp-source-strin-bd83b987, ReactiveKernelsPPL's
+# messages split over lines): literals are joined while translating; an
+# interpolation or a chosen string is joined at run time by the exception
+# runtime and kept as authored text by the portable one, which reports the
+# exception by its status. `*` of a string and a symbol, and `+` of strings,
+# have no method in Julia and are refused.
+@traceable function g_joined(x, n)
+    x > 0 || throw(ArgumentError("a positive " * "value for $n entries"))
+    return x
+end
+@traceable g_literals(x) = x > 0 ? 2x : throw(ArgumentError("one " * "two" * " three"))
+@traceable g_chosen(x, n) = x > 0 ? 3x : throw(ArgumentError((n > 1 ? "entries" : "entry") * " need " * "x > 0, n=$n"))
+@kernel b_joined(x::Float64, n::Int64) = begin
+    y = g_joined(x, n)
+end
+@kernel b_literals(x::Float64, n::Int64) = begin
+    y = g_literals(x) + n
+end
+@kernel b_chosen(x::Float64, n::Int64) = begin
+    y = g_chosen(x, n)
+end
+@traceable g_symbol_join(x) = x > 0 ? x : throw(ArgumentError(:a * "b"))
+@traceable g_string_sum(x) = x > 0 ? x : throw(ArgumentError("a" + "b"))
+@kernel r_symbol_join(x::Float64) = begin
+    y = g_symbol_join(x)
+end
+@kernel r_string_sum(x::Float64) = begin
+    y = g_string_sum(x)
+end
+
+@testset "cpp_source: a message joined with `*`" begin
+    joined = (:b_joined, :b_literals, :b_chosen)
+    @test occursin("std::string(\"one two three\", 13)", cpp_source(b_literals; want = :y))
+    for runtime in (:portable, :exceptions)
+        @test all(k -> !occursin("multiply<void>", cpp_source(getfield(@__MODULE__, k); want = :y, runtime)), joined)
+    end
+    @test_throws r"`\*` of a string and a Symbol has no method in Julia" cpp_source(r_symbol_join; want = :y)
+    @test_throws r"`\+` of String, String has no method in Julia" cpp_source(r_string_sum; want = :y)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for the joined-message checks"
+        return
+    end
+    natives = [prepare(getfield(@__MODULE__, k); want = :y) for k in joined]
+    points = ((2.0, 1), (-1.0, 1), (-1.0, 2), (0.0, 7))
+    mktempdir() do dir
+        source = joinpath(dir, "joined.cpp")
+        calls = join(("try { $k(x, n); std::puts(\"returned\"); } catch (const std::invalid_argument& e) { std::puts(e.what()); }"
+                      for k in joined), "\n    ")
+        write(source, join((cpp_source(getfield(@__MODULE__, k); want = :y, name = k) for k in joined), "\n") * """
+            #include <cstdio>
+            int main() {
+              const double xs[] = {$(join((repr(p[1]) for p in points), ", "))};
+              const int64_t ns[] = {$(join((p[2] for p in points), ", "))};
+              for (int i = 0; i < $(length(points)); ++i) {
+                const double x = xs[i];
+                const int64_t n = ns[i];
+                $calls
+              }
+            }
+            """)
+        program = joinpath(dir, "joined")
+        run(`$compiler -std=c++17 -O1 $source -o $program`)
+        printed = readlines(`$program`)
+        expected = String[]
+        for (x, n) in points, f in natives
+            got = native(p -> f(p...), (x, n))
+            push!(expected, got isa ArgumentError ? got.msg : "returned")
+        end
+        @test printed == expected
+        @test "a positive value for 2 entries" in printed
+        @test "entry need x > 0, n=1" in printed
+
+        portable = joinpath(dir, "portable.cpp")
+        library = joinpath(dir, "portable." * Libdl.dlext)
+        write(portable, join((cpp_source(getfield(@__MODULE__, k); want = :y, name = k, runtime = :portable)
+                              for k in joined), "\n"))
+        run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $portable -o $library`)
+        handle = Libdl.dlopen(library)
+        try
+            for (k, f) in zip(joined, natives), (x, n) in points
+                got = native(p -> f(p...), (x, n))
+                out = Ref(-99.0)
+                status = ccall(Libdl.dlsym(handle, k), Cint, (Cdouble, Int64, Ref{Cdouble}), x, n, out)
+                want = got isa ArgumentError ? (1, -99.0) : (0, got)
+                @test (k, x, n, status, out[]) == (k, x, n, want...)
+            end
+        finally
+            Libdl.dlclose(handle)
+        end
+    end
+end
+
 # Translations that keep a stated refusal: a type parameter or a dimension
 # known only at run time, and a broadcast into one indexed entry (a slice
 # takes one: `test_cpp_slice_writes.jl`).

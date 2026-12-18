@@ -109,7 +109,10 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
 - An interpolated message, `"need positive, got $x"`, evaluates its values in
   order; the exception runtime prints each number as Julia's `print` does (a
   float's shortest round-tripping digits, `1.0e-5`, `NaN`), and the portable
-  runtime reports the exception by its status alone. A helper that returns
+  runtime reports the exception by its status alone. A message joined with
+  `*`, `"a positive " * "value for $n entries"`, is the same: literals are
+  joined while translating, and the exception runtime joins the rest at run
+  time (0.2.97+). A helper that returns
   `nothing` after its checks is called as a statement, also where its result
   is bound or in a conditional's arm, and its result is that `nothing`.
 

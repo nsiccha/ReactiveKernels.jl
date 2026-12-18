@@ -1012,13 +1012,54 @@ function _cpp_interpolation(ctx, ex)
     end
     if _cpp_is_portable(ctx)
         text = _cpp_literal(ctx, String(take!(template)))
-        return _CppValue(text.code, _CppMessageTemplate)
+        return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
     end
     get!(ctx.helpers.cache, :print_string_runtime) do
         push!(ctx.helpers.definitions, _cpp_print_string_runtime())
         true
     end
     isempty(pieces) && return _cpp_literal(ctx, "")
+    # The first piece is a `std::string`, so `+` appends each later one.
+    _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
+end
+
+# `a * b * ...` of strings, which Julia joins (`string(a, b, ...)`), such as a
+# message split over lines, `"a positive " * "value for $n entries"`. Literals
+# are joined while translating, into a literal. Otherwise the exception
+# runtime joins the operands, each computed in order first, as Julia computes
+# them; the portable runtime reports an exception by its status alone, so the
+# result is a message that keeps the authored text, as an interpolation's
+# does (`_cpp_interpolation`), with `$(...)` for a string known only at run
+# time. Julia's `*` has no method for a string beside a number or a symbol.
+function _cpp_string_product(ctx, args)
+    values = _CppValue[]
+    for arg in args
+        value = _cpp_value(ctx, arg)
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        _cpp_julia_type(value.T) === String || _cpp_error(ctx, "`*` of a string and a ", value.T,
+            " has no method in Julia, which joins only strings with `*`; interpolate the value instead: \"…\$(x)…\"")
+        push!(values, value)
+    end
+    texts = [v.literal isa String ? v.literal : nothing for v in values]
+    all(v -> v.T === String && v.literal isa String, values) && return _cpp_literal(ctx, join(texts))
+    if _cpp_is_portable(ctx)
+        for (value, text) in zip(values, texts)
+            text === nothing && !_cpp_is_local_name(ctx, value.code) &&
+                _cpp_line!(ctx, "static_cast<void>($(value.code));")
+        end
+        text = _cpp_literal(ctx, join(something(t, "\$(...)") for t in texts))
+        return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
+    end
+    pieces = String[]
+    for value in values
+        if value.literal isa String || _cpp_is_local_name(ctx, value.code)
+            push!(pieces, value.code)
+        else
+            name = _cpp_name!(ctx, :joined)
+            _cpp_line!(ctx, "const std::string $name = $(value.code);")
+            push!(pieces, name)
+        end
+    end
     # The first piece is a `std::string`, so `+` appends each later one.
     _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
 end

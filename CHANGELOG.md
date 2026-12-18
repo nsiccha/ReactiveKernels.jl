@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.97
+
+- `cpp_source` and `cpp_entry` translate `*` of strings, which Julia joins:
+  a message split over lines such as
+  `throw(ArgumentError("a positive " * "value for $n entries"))`. Before, it
+  was emitted as a numerical `rk_cpp::multiply<void>`, and the C++ did not
+  compile. Literals are joined while translating; otherwise the exception
+  runtime joins the operands, computed in order, and its message has Julia's
+  text. The portable runtime reports the exception by its status, as for an
+  interpolated message.
+- An operator Julia has no method for, such as `"a" + "b"` or `:a * "b"`,
+  raises `CppEmissionError` ("`+` of String, String has no method in Julia")
+  instead of emitting C++ that does not compile.
+
 ## 0.2.96
 
 - `cpp_source` and `cpp_entry` translate data preparation that builds lookup
