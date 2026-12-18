@@ -264,7 +264,8 @@ function _jax_region_call!(ctx, p, unit, demand, labels, selector, available, mo
         end
         visit(v)
     end
-    inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module, Dict{Symbol,_PyVal}(), nothing)
+    inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module, Dict{Symbol,_PyVal}(), nothing;
+                        caller = ctx)
     inner.traced_branches = ctx.traced_branches
     _jax_emit!(inner, "results = {}")
     inner_available = copy(input_demand)

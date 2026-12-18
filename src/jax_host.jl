@@ -2043,7 +2043,7 @@ function _host_function_call(ctx::_JaxContext, f, names::Vector{Symbol}, body, m
         scope, inner, v = nothing, nothing, nothing
         for pass in 1:4
             scope, _, _, locals = frame()
-            inner = _JaxContext(ctx.mod, scope, ctx.recipe, mod, locals, nothing)
+            inner = _JaxContext(ctx.mod, scope, ctx.recipe, mod, locals, nothing; caller = ctx)
             h = inner.host = _HostState(Set{String}(params); in_function = true)
             union!(h.params, params)
             for (s, p) in locals

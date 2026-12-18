@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.97
+
+- `jax_source`: no local of a function shares the name of a module-level
+  helper it calls. A guarded helper's variant (one that takes its call's
+  `active` mask) can be named while another helper is translated, such as
+  `cnt` inside `twice` where a lazy branch calls `twice(w)`. It took a name
+  the kernel already gave a local (`cnt_2 = cnt(w)` before the branch), and a
+  later arm that called the variant called that array instead:
+  `TypeError: 'ArrayImpl' object is not callable` on every input. A helper's
+  name now avoids the locals of every function waiting for its translation,
+  at the scope each call is in, as well as the module's names.
+
 ## 0.2.96
 
 - `cpp_source` and `cpp_entry` translate data preparation that builds lookup

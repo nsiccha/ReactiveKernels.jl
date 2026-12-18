@@ -837,10 +837,15 @@ mutable struct _JaxContext
     # scope the conditional is in (`_jax_branch_locals!`); a function body
     # translated has its own.
     unbound::Dict{Symbol,_JaxScope}
+    # The context this one translates for, or `nothing`: a helper's body (a
+    # module-level function, a rule's, a probe's) is translated while its
+    # caller waits at the call, in the scope it is in then. A helper named
+    # now must not be any of their locals (`_jax_named_function`).
+    caller::Union{Nothing,_JaxContext}
 end
-_JaxContext(mod, scope, recipe, source_module, locals, captures) =
+_JaxContext(mod, scope, recipe, source_module, locals, captures; caller = nothing) =
     _JaxContext(mod, scope, recipe, source_module, locals, captures, 0, nothing, nothing,
-                Dict{Symbol,_JaxScope}())
+                Dict{Symbol,_JaxScope}(), caller)
 
 # A value known while the code runs its Python control flow: a static value
 # under JAX, any value on the host.
@@ -919,10 +924,24 @@ function _jax_key_name(used::Set{String}, name; stable::Bool = true)
     _jax_identifier(used, name)
 end
 
-# A helper may be emitted after locals in its caller. Reserve against both
-# sets so a local result cannot shadow a later callable with the same name.
+# A helper may be emitted after locals of the functions that call it. A local
+# avoids every module name given before it (`_jax_fresh`); a helper avoids the
+# module's names and the locals of every function that can call it, so no
+# local shadows a callable. Those functions are the one being translated, the
+# ones its scope is nested in, and each caller waiting for it (`caller`), at
+# the scope its call is in: a guarded helper's variant named for one call can
+# be called by a later one (snag reactivekernels-cb4072bb).
 function _jax_named_function(ctx::_JaxContext, hint; private::Bool = false)
-    used = union(ctx.scope.used, ctx.mod.used)
+    used = copy(ctx.mod.used)
+    c = ctx
+    while c !== nothing
+        s = c.scope
+        while s !== nothing
+            union!(used, s.used)
+            s = s.parent
+        end
+        c = c.caller
+    end
     name = private ? _jax_private_identifier(used, hint) : _jax_identifier(used, hint)
     push!(ctx.mod.used, name)
     name
@@ -9834,7 +9853,7 @@ function _jax_scalar_function!(ctx::_JaxContext, f, types)
     scope = _JaxScope()
     params = [_jax_identifier(scope.used, Symbol(:x, i)) for i in eachindex(types)]
     inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module,
-                        Dict{Symbol,_PyVal}(), nothing)
+                        Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     host && (inner.host = _HostState(Set{String}(params)))
     v = _jax_shared_function(ctx, name) do
         _jax_call(inner, f, [_PyVal(p, T) for (p, T) in zip(params, types)])
@@ -10086,7 +10105,7 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     guard = guarded ? _jax_identifier(scope.used, :active) : nothing
     guard === nothing || push!(params, guard)
     inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module,
-                        Dict{Symbol,_PyVal}(), nothing)
+                        Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     inner.traced_branches = ctx.traced_branches
     function emit()
         arguments = layouts === nothing ? [_PyVal(p, T) for (p, T) in zip(params, types)] :
@@ -10153,7 +10172,7 @@ function _jax_scratch_effects(f, ctx::_JaxContext)
         v isa Union{AbstractVector,AbstractDict,AbstractSet} ? copy(v) : v
     end for k in fieldnames(_JaxModule))...)
     probe = _JaxContext(scratch, _JaxScope(), ctx.recipe, ctx.source_module,
-                        Dict{Symbol,_PyVal}(), nothing)
+                        Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     probe.traced_branches = ctx.traced_branches
     effects, positions = _JAX_EFFECTS[], _JAX_CELL_POSITIONS[]
     effects_mark = _jax_effects_mark()
@@ -10318,7 +10337,8 @@ function _host_plan_call(ctx, owner, p::Plan, args, hint)
     name = get(ctx.mod.helper_names, key, nothing)
     if name === nothing
         name = _jax_private_identifier(ctx.mod.used, Symbol("_rk_", hint, "_np"))
-        inner = _JaxContext(ctx.mod, scope, ctx.recipe, Main, Dict{Symbol,_PyVal}(), nothing)
+        inner = _JaxContext(ctx.mod, scope, ctx.recipe, Main, Dict{Symbol,_PyVal}(), nothing;
+                            caller = ctx)
         inner.host = _HostState(Set{String}(params); in_function = true)
         for (v, arg) in zip(p.have, arguments)
             if !_jax_translation_only(arg)
@@ -10604,7 +10624,7 @@ function _jax_vectorized_named_function!(ctx::_JaxContext, f, types)
         Base.issingletontype(typeof(f)) && _jax_default_translation(f) || return nothing
     scope = _JaxScope()
     inner = _JaxContext(ctx.mod, scope, ctx.recipe, ctx.source_module,
-                        Dict{Symbol,_PyVal}(), nothing)
+                        Dict{Symbol,_PyVal}(), nothing; caller = ctx)
     params = [_jax_identifier(scope.used, Symbol(:x, i)) for i in eachindex(types)]
     args = [_PyVal(p, T) for (p, T) in zip(params, types)]
     defined = nothing
@@ -11091,7 +11111,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
     running = lane === nothing ? nothing : _jax_identifier(scope.used, :running)
     if cached === nothing
         inner = _JaxContext(ctx.mod, scope, ctx.recipe, source_module,
-                            Dict{Symbol,_PyVal}(), nothing)
+                            Dict{Symbol,_PyVal}(), nothing; caller = ctx)
         inner.traced_branches = ctx.traced_branches
         before = _JAX_EFFECTS[]
         _jax_last_body!(nothing)
