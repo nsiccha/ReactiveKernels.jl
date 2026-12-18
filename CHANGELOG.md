@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.120
+
+- `js_source` translates destructuring where it refused or crashed. Each case
+  now emits, and Node gives native's values and errors:
+  - In a plate cell, two or more names (`(a, b) = f(x)`, `(; a, b) = f(x)`)
+    read the cell value's fields at their known positions. Before, it refused
+    every such cell with "a field read with a runtime field index" (todo
+    `1vr8g34`).
+  - Outside a plate cell, `(a, b) = v` of a vector (an input or a call's
+    value) reads its entries, an extra one dropped and a `BoundsError` when it
+    is shorter, and a helper's `(a, b) = v` of an array reads them as Base's
+    `indexed_iterate` does. Before, the former crashed inside the emitter with
+    `BoundsError: attempt to access DataType at index [1]` and the latter was
+    refused (todo `17pb79o`).
+  - A kernel local named `f` or `args`, as in `(e, f) = pair(x)` or `f = 2x`.
+    The generated call of a source record named its own arguments `f` and
+    `args`; an authored `f` shared the record's slot, which `js_source` then
+    could not read. They are now named as no source can spell a local,
+    as its static parameters already were. Native code, `cpp_source` and
+    `jax_source` were unaffected (todo `1r19i5c`).
+
 ## 0.2.119
 
 - `(; a, b) = f(x)` is a `@kernel` statement of its own, in a plate cell or
