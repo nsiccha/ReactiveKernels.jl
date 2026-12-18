@@ -8,6 +8,8 @@ Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.
 
 # Portable exceptions use only a status. Their interpolated message keeps
 # the source template, whose bytes cannot stand in for the computed text.
+# A template's `literal` is that text where it is known
+# (`_cpp_interpolation`, `_cpp_string_product`).
 struct _CppMessageTemplate end
 _cpp_julia_type(T) = T === _CppMessageTemplate ? String : T
 # A value held as text: a string, an authored message, or a `Symbol` that a
@@ -254,7 +256,8 @@ function _cpp_literal(ctx, x)
     if x isa String
         literal = _cpp_string_literal(x)
         code = "$(_cpp_backend_type(ctx, String))($literal, $(ncodeunits(x)))"
-        return _CppValue(code, String)
+        # The text is known while translating: `*` joins literals there.
+        return _CppValue(code, String, false, x)
     end
     x isa AbstractIrrational && return _cpp_literal(ctx, Float64(x))
     return x
@@ -2613,6 +2616,8 @@ function _cpp_call(ctx, f, args)
         _cpp_error(ctx, "portable string interpolation supplies an error message only. ",
             "Pass the computed label as input or compare with a string literal.")
     end
+    f === (*) && any(x -> x isa _CppValue && _cpp_textual(x.T), args) &&
+        return _cpp_string_product(ctx, args)
     if any(_cpp_is_nothing, args)
         called = _cpp_nothing_call(ctx, f, args)
         called === nothing || return called
@@ -2628,6 +2633,10 @@ function _cpp_call(ctx, f, args)
         code = length(values) == 1 ? "(" * op * only(values).code * ")" :
                "(" * join((v.code for v in values), " " * op * " ") * ")"
         T = Base.promote_op(f, (v.T for v in values)...)
+        # No result type: Julia has no method for these operands (`"a" + "b"`),
+        # and C++ would read the operator as one that returns no value.
+        T === Union{} && !any(_cpp_is_bottom, values) && _cpp_error(ctx, "`", f, "` of ",
+            join((_cpp_julia_type(v.T) for v in values), ", "), " has no method in Julia")
         # C++ promotes `bool & bool` (and `|`, `^`) to `int`; Julia keeps Bool.
         # Cast back so a store, binding or deduced template sees Julia's type.
         # Both operands are still evaluated, as Julia's `&` and `|` do.
