@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.95
+
+- 0.2.82 is reverted. A plate that runs as a call of its own again receives
+  its least-squares location whole, instead of its data and coefficients
+  separately, and rebuilds nothing. 0.2.82 made that change only because
+  registered Enzyme 0.13.224 on Julia 1.13 raised `EnzymeRuntimeActivityError`
+  for such a call. With the Enzyme dogfood line that ReactiveKernels is
+  differentiated with, the gradient was right before 0.2.82, so the change
+  worked around an Enzyme defect instead of fixing it there. Values and
+  gradients are unchanged. With registered Enzyme on Julia 1.13 the error
+  returns; the Enzyme dogfood line does not raise it.
+
 ## 0.2.94
 
 - `cpp_source` and `cpp_entry` translate a dispatch tag, a struct without
