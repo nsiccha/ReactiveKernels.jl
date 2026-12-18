@@ -29,3 +29,13 @@ last entry of that part. A sum of another element type than the result's,
 such as a `Float32` sum under a `Float64` `vcat`, keeps an array of its own,
 and a `cumsum` over storage that only its input holds still writes over that
 storage instead.
+
+From 0.2.126 the portable runtime marks every branch that reports a status
+as unlikely (`RK_CPP_UNLIKELY`, `__builtin_expect` under GCC and Clang).
+Without the mark, Clang assumes each such branch is taken half the time. A
+few checks in, it then counts every later call as cold and keeps the
+program's called functions out of line, and a
+[gradient entry](cpp-gradient.md) differentiates each one through a tape of
+its own. With the mark, Clang inlines them into the entry. For the simplex
+transform of snag `cpp-1d-vector-op-1c364436` at K = 5 the gradient takes
+19 % less time. Values, statuses and gradients are unchanged.

@@ -471,8 +471,8 @@ function _cpp_abi_walk_definition!(lines, layout, dest, source, n, id, pools)
 end
 
 function _cpp_abi_destination!(lines, spans, dest, n, query)
-    push!(lines, "if (!rk_context.error && !$query && ($dest.capacity < $n || ($n != 0 && $dest.data == nullptr))) rk_context.error = 6;")
-    push!(lines, "if (!rk_context.error && static_cast<uint64_t>($n) > SIZE_MAX / sizeof(*$dest.data)) rk_context.error = 8;")
+    push!(lines, "if (RK_CPP_UNLIKELY(!rk_context.error && !$query && ($dest.capacity < $n || ($n != 0 && $dest.data == nullptr)))) rk_context.error = 6;")
+    push!(lines, "if (RK_CPP_UNLIKELY(!rk_context.error && static_cast<uint64_t>($n) > SIZE_MAX / sizeof(*$dest.data))) rk_context.error = 8;")
     push!(spans, "{reinterpret_cast<uintptr_t>($dest.data), $query ? 0 : static_cast<size_t>($n) * sizeof(*$dest.data)}")
 end
 
@@ -539,8 +539,8 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     end
     push!(lines, "const rk_cpp::abi_span rk_spans[] = {" * join(spans, ", ") * "};")
     push!(lines, "if (!rk_context.error) for (size_t i = 0; i < sizeof(rk_spans) / sizeof(*rk_spans); ++i) {")
-    push!(lines, "  if (!rk_cpp::abi_span_valid(rk_spans[i])) rk_context.error = 1;")
-    push!(lines, "  for (size_t j = 0; j < i; ++j) if (rk_cpp::abi_overlap(rk_spans[i], rk_spans[j])) rk_context.error = 1;", "}")
+    push!(lines, "  if (RK_CPP_UNLIKELY(!rk_cpp::abi_span_valid(rk_spans[i]))) rk_context.error = 1;")
+    push!(lines, "  for (size_t j = 0; j < i; ++j) if (RK_CPP_UNLIKELY(rk_cpp::abi_overlap(rk_spans[i], rk_spans[j]))) rk_context.error = 1;", "}")
     # Snapshot each borrowed array result an output buffer overlaps before
     # publication, so a caller may reuse its input buffers for the next
     # checkpoint; every other result is published from the memory it reads

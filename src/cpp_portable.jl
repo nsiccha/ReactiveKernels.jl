@@ -62,7 +62,7 @@ function _cpp_wrap(ctx, lines, T; owned = true)
         type = _cpp_result_type(ctx, T, owned)
         returned = type == "void" ? "" : type * "{}"
         body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
-        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  if (rk_context.error) return $returned;\n" * body * "\n}())"
+        return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  " * _cpp_error_check(returned) * "\n" * body * "\n}())"
     end
     "([&]() RK_CPP_INLINE_LAMBDA {\n" * body * "\n}())"
 end
@@ -165,8 +165,8 @@ static inline void workspace_free(workspace* ws) {
   std::free(ws);
 }
 RK_CPP_ALWAYS_INLINE int64_t checked_size_add(context& ctx, int64_t a, int64_t b) {
-  if (ctx.error) return 0;
-  if (a < 0 || b < 0 || a > INT64_MAX - b) { ctx.error = 8; return 0; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return 0;
+  if (RK_CPP_UNLIKELY(a < 0 || b < 0 || a > INT64_MAX - b)) { ctx.error = 8; return 0; }
   return a + b;
 }
 inline void release(context& ctx) {
@@ -280,18 +280,18 @@ template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const array<T>& 
 RK_CPP_ALWAYS_INLINE int64_t length(context& ctx, const range& a) {
   if (ctx.error || a.last < a.first) return 0;
   uint64_t d = static_cast<uint64_t>(a.last) - static_cast<uint64_t>(a.first);
-  if (d >= static_cast<uint64_t>(INT64_MAX)) { ctx.error = 8; return 0; }
+  if (RK_CPP_UNLIKELY(d >= static_cast<uint64_t>(INT64_MAX))) { ctx.error = 8; return 0; }
   return static_cast<int64_t>(d) + 1;
 }
 RK_CPP_ALWAYS_INLINE int64_t broadcast_length(context& ctx, int64_t a, int64_t b) {
-  if (ctx.error) return 0;
+  if (RK_CPP_UNLIKELY(ctx.error)) return 0;
   if (a == b || b == 1) return a;
   if (a == 1) return b;
   ctx.error = 1; return 0;
 }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const view<T>& a, int64_t i) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.n) { ctx.error = 3; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.n)) { ctx.error = 3; return T{}; }
   return a.data[i-1];
 }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const array<T>& a, int64_t i) {
@@ -299,13 +299,13 @@ template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const array<T>& a, in
 }
 RK_CPP_ALWAYS_INLINE int64_t get(context& ctx, const range& a, int64_t i) {
   int64_t n = length(ctx, a);
-  if (ctx.error) return 0;
-  if (i < 1 || i > n) { ctx.error = 3; return 0; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return 0;
+  if (RK_CPP_UNLIKELY(i < 1 || i > n)) { ctx.error = 3; return 0; }
   return a.first + (i - 1);
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const array<T>& a, int64_t i, U value) {
-  if (ctx.error) return;
-  if (i < 1 || i > a.n) { ctx.error = 3; return; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return;
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.n)) { ctx.error = 3; return; }
   a.data[i-1] = value;
 }
 // Conservative index intervals. Overflow abandons a proof; it never changes
@@ -357,7 +357,7 @@ RK_CPP_ALWAYS_INLINE bool index_fits(index_interval a, int64_t n) {
 template<class A> RK_CPP_ALWAYS_INLINE auto bounded_get(context& ctx, const A& a, int64_t i, bool proved)
     -> typename std::remove_cv<typename std::remove_reference<decltype(a.data[0])>::type>::type {
   if (!proved) return get(ctx, a, i);
-  if (ctx.error) return {};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
   return a.data[i-1];
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void bounded_store(context& ctx, const array<T>& a, int64_t i, U value, bool proved) {
@@ -380,15 +380,15 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE void in_range_store(const array<
 template<class T> RK_CPP_ALWAYS_INLINE array<T> call_storage(context& ctx, int64_t n) {
   static_assert(std::is_trivially_destructible<T>::value, "call storage requires trivial destruction");
   static_assert(alignof(T) <= alignof(std::max_align_t), "call storage element alignment");
-  if (ctx.error) return {nullptr, 0};
-  if (n < 0 || static_cast<uint64_t>(n) > SIZE_MAX / sizeof(T)) {
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(n < 0 || static_cast<uint64_t>(n) > SIZE_MAX / sizeof(T))) {
     ctx.error = 2; return {nullptr, 0};
   }
   if (n == 0) return {nullptr, 0};
   size_t bytes = static_cast<size_t>(n) * sizeof(T);
-  if (bytes > SIZE_MAX - owner_header) { ctx.error = 2; return {nullptr, 0}; }
+  if (RK_CPP_UNLIKELY(bytes > SIZE_MAX - owner_header)) { ctx.error = 2; return {nullptr, 0}; }
   unsigned char* block = static_cast<unsigned char*>(workspace_take(ctx.ws, owner_header + bytes));
-  if (!block) { ctx.error = 5; return {nullptr, 0}; }
+  if (RK_CPP_UNLIKELY(!block)) { ctx.error = 5; return {nullptr, 0}; }
   owner* slot = reinterpret_cast<owner*>(block);
   slot->next = ctx.first; slot->bytes = bytes; ctx.first = slot;
   return {reinterpret_cast<T*>(block + owner_header), n};
@@ -409,7 +409,7 @@ template<class T> array<T> uninitialized(context& ctx, int64_t n) {
 }
 template<class T> array<T> array_values(context& ctx, std::initializer_list<T> values) {
   auto result = filled<T>(ctx, static_cast<int64_t>(values.size()), T{});
-  if (ctx.error) return result;
+  if (RK_CPP_UNLIKELY(ctx.error)) return result;
   int64_t i = 0; for (T value : values) result.data[i++] = value;
   return result;
 }
@@ -422,8 +422,8 @@ template<class T> array<T> copy(context& ctx, const array<T>& a) {
   return copy(ctx, view<T>{a.data, a.n});
 }
 template<class T> RK_CPP_ALWAYS_INLINE view<T> prefix(context& ctx, const array<T>& a, int64_t n) {
-  if (ctx.error) return {nullptr, 0};
-  if (n < 0 || n > a.n) { ctx.error = 3; return {nullptr, 0}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(n < 0 || n > a.n)) { ctx.error = 3; return {nullptr, 0}; }
   return {a.data, n};
 }
 template<class T, class A, class B> RK_CPP_ALWAYS_INLINE T add(A a, B b) {
@@ -495,72 +495,72 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE bool integer_fits(U x) {
   return static_cast<uintmax_t>(x) <= static_cast<uintmax_t>(std::numeric_limits<T>::max());
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE T convert_integer(context& ctx, U x) {
-  if (ctx.error) return T{};
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
   if constexpr (std::is_integral<U>::value) {
-    if (!integer_fits<T>(x)) { ctx.error = 7; return T{}; }
+    if (RK_CPP_UNLIKELY(!integer_fits<T>(x))) { ctx.error = 7; return T{}; }
   } else {
     // T's bounds are 0, 2 or powers of two, exact in U, so no wider type is
     // needed: the upper bound is twice the power of two that half of T's
     // maximum rounds up to (2 for bool, 2^63 for int64_t, 2^64 for uint64_t).
     const U lower = static_cast<U>(std::numeric_limits<T>::min());
     const U upper = static_cast<U>(std::numeric_limits<T>::max() / 2 + 1) * U(2);
-    if (!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper) {
+    if (RK_CPP_UNLIKELY(!std::isfinite(x) || std::trunc(x) != x || x < lower || x >= upper)) {
       ctx.error = 7; return T{};
     }
   }
   return static_cast<T>(x);
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE T power(context& ctx, T x, U y) {
-  if (ctx.error) return T{};
-  if (x < 0 && std::trunc(y) != y) { ctx.error = 4; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(x < 0 && std::trunc(y) != y)) { ctx.error = 4; return T{}; }
   return std::pow(x, y);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto log(context& ctx, T x) {
   using R = decltype(std::log(x));
-  if (ctx.error) return R{};
-  if (x < 0) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(x < 0)) { ctx.error = 4; return R{}; }
   return std::log(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto log1p(context& ctx, T x) {
   using R = decltype(std::log1p(x));
-  if (ctx.error) return R{};
-  if (x < -1) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(x < -1)) { ctx.error = 4; return R{}; }
   return std::log1p(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto sqrt(context& ctx, T x) {
   using R = decltype(std::sqrt(x));
-  if (ctx.error) return R{};
-  if (x < 0) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(x < 0)) { ctx.error = 4; return R{}; }
   return std::sqrt(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto atanh(context& ctx, T x) {
   using R = decltype(std::atanh(x));
-  if (ctx.error) return R{};
-  if (x < -1.0 || x > 1.0) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(x < -1.0 || x > 1.0)) { ctx.error = 4; return R{}; }
   return std::atanh(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto sin(context& ctx, T x) {
   using R = decltype(std::sin(x));
-  if (ctx.error) return R{};
-  if (std::isinf(x)) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(std::isinf(x))) { ctx.error = 4; return R{}; }
   return std::sin(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto cos(context& ctx, T x) {
   using R = decltype(std::cos(x));
-  if (ctx.error) return R{};
-  if (std::isinf(x)) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(std::isinf(x))) { ctx.error = 4; return R{}; }
   return std::cos(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto tan(context& ctx, T x) {
   using R = decltype(std::tan(x));
-  if (ctx.error) return R{};
-  if (std::isinf(x)) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(std::isinf(x))) { ctx.error = 4; return R{}; }
   return std::tan(x);
 }
 template<class T> RK_CPP_ALWAYS_INLINE auto loggamma(context& ctx, T x) {
   using R = decltype(std::lgamma(x));
-  if (ctx.error) return R{};
-  if (x < 0 && std::floor(x) != x && std::signbit(std::tgamma(x))) { ctx.error = 4; return R{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return R{};
+  if (RK_CPP_UNLIKELY(x < 0 && std::floor(x) != x && std::signbit(std::tgamma(x)))) { ctx.error = 4; return R{}; }
   return std::lgamma(x);
 }
 }
@@ -585,8 +585,8 @@ static void* __enzyme_allocation_like_rk_cpp_workspace_take[4] __attribute__((us
 function _cpp_guard!(ctx, condition, status, exception)
     condition = _cpp_statement_condition(condition)
     if _cpp_is_portable(ctx)
-        push!(ctx.lines, "if ($condition) { rk_context.error = $status; return __RK_CPP_ERROR_RETURN__; }")
-        _cpp_may_set_error(condition) && push!(ctx.lines, "if (rk_context.error) return __RK_CPP_ERROR_RETURN__;")
+        push!(ctx.lines, "if (RK_CPP_UNLIKELY($condition)) { rk_context.error = $status; return __RK_CPP_ERROR_RETURN__; }")
+        _cpp_may_set_error(condition) && push!(ctx.lines, _cpp_error_check())
     else
         _cpp_line!(ctx, "if ($condition) throw $exception;")
     end
@@ -693,7 +693,7 @@ function _cpp_portable_export(ctx, inputs, result, name, want, ports = (); label
         push!(lines, "  const int64_t n = rk_cpp::length(rk_context, rk_result_value);")
         push!(lines, "  if (rk_context.error) { /* no result is published */ }")
         push!(lines, "  else if ($output == nullptr && $capacity == 0) *$count = n;")
-        push!(lines, "  else if ($capacity < n || $output == nullptr) rk_context.error = 6;")
+        push!(lines, "  else if (RK_CPP_UNLIKELY($capacity < n || $output == nullptr)) rk_context.error = 6;")
         push!(lines, "  else { for (int64_t i = 0; i < n; ++i) $output[i] = rk_cpp::get(rk_context, rk_result_value, i + 1); *$count = n; }")
     end
     push!(lines, "}")

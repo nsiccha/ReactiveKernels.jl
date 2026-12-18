@@ -24,8 +24,8 @@ _cpp_has_int128(values) = any(v -> v isa _CppValue && v.T === Int128, values)
 function _cpp_int128_runtime(portable::Bool)
     conversion = portable ? raw"""
 template<class T> RK_CPP_ALWAYS_INLINE T convert_int128(context& ctx, int128 x) {
-  if (ctx.error) return T{};
-  if (!int128_fits<T>(x)) { ctx.error = 7; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(!int128_fits<T>(x))) { ctx.error = 7; return T{}; }
   return static_cast<T>(x);
 }
 """ : raw"""

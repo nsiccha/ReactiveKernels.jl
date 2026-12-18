@@ -885,29 +885,29 @@ template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const matrix<T>& a) { re
 template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix_view<T>& a) { return a.rows * a.cols; }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix<T>& a) { return a.rows * a.cols; }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows * a.cols)) { ctx.error = 3; return T{}; }
   return a.data[i - 1];
 }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i, int64_t j) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows || j < 1 || j > a.cols)) { ctx.error = 3; return T{}; }
   return a.data[(j - 1) * a.rows + i - 1];
 }
 template<class T, class... I> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix<T>& a, I... i) {
   return get(ctx, matrix_view<T>{a}, i...);
 }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t size(context& ctx, const matrix_view<T>& a, int64_t d) {
-  if (ctx.error) return 0;
-  if (d < 1) { ctx.error = 3; return 0; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return 0;
+  if (RK_CPP_UNLIKELY(d < 1)) { ctx.error = 3; return 0; }
   return d == 1 ? a.rows : d == 2 ? a.cols : 1;
 }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t size(context& ctx, const matrix<T>& a, int64_t d) {
   return size(ctx, matrix_view<T>{a}, d);
 }
 template<class T> matrix<T> filled_matrix(context& ctx, int64_t rows, int64_t cols, T value) {
-  if (ctx.error) return {};
-  if (rows < 0 || cols < 0 || (rows && cols > INT64_MAX / rows)) { ctx.error = 2; return {}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (RK_CPP_UNLIKELY(rows < 0 || cols < 0 || (rows && cols > INT64_MAX / rows))) { ctx.error = 2; return {}; }
   auto storage = filled<T>(ctx, rows * cols, value);
   return ctx.error ? matrix<T>{} : matrix<T>{storage.data, rows, cols};
 }
@@ -920,13 +920,13 @@ template<class T> matrix<T> copy(context& ctx, const matrix<T>& a) {
   return copy(ctx, matrix_view<T>{a});
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, U value) {
-  if (ctx.error) return;
-  if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return;
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows * a.cols)) { ctx.error = 3; return; }
   a.data[i - 1] = value;
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, int64_t j, U value) {
-  if (ctx.error) return;
-  if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return;
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows || j < 1 || j > a.cols)) { ctx.error = 3; return; }
   a.data[(j - 1) * a.rows + i - 1] = value;
 }
 // Whether an array of `n` elements has these extents, decided before their
@@ -937,12 +937,12 @@ inline bool reshape_fits(int64_t n, int64_t rows, int64_t cols) {
 // The array's own storage as a vector or a matrix, written through either name.
 template<class T, class A> auto reshaped(context& ctx, const A& a, int64_t n) {
   using handle = typename std::conditional<std::is_same<decltype(a.data), T*>::value, array<T>, view<T>>::type;
-  if (!ctx.error && !reshape_fits(length(ctx, a), n, 1)) ctx.error = 1;
+  if (RK_CPP_UNLIKELY(!ctx.error && !reshape_fits(length(ctx, a), n, 1))) ctx.error = 1;
   return ctx.error ? handle{nullptr, 0} : handle{a.data, n};
 }
 template<class T, class A> auto reshaped_matrix(context& ctx, const A& a, int64_t rows, int64_t cols) {
   using handle = typename std::conditional<std::is_same<decltype(a.data), T*>::value, matrix<T>, matrix_view<T>>::type;
-  if (!ctx.error && !reshape_fits(length(ctx, a), rows, cols)) ctx.error = 1;
+  if (RK_CPP_UNLIKELY(!ctx.error && !reshape_fits(length(ctx, a), rows, cols))) ctx.error = 1;
   return ctx.error ? handle{nullptr, 0, 0} : handle{a.data, rows, cols};
 }
 // `m * x` as LinearAlgebra's generic matrix-vector product: entry i is
@@ -973,10 +973,10 @@ RK_CPP_ALWAYS_INLINE T matrix_vector_four(T total, const C* c0, const C* c1, con
   return total;
 }
 template<class T, class M, class V> array<T> matrix_vector(context& ctx, const M& m, const V& x) {
-  if (ctx.error) return {nullptr, 0};
-  if (m.cols != x.n) { ctx.error = 1; return {nullptr, 0}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(m.cols != x.n)) { ctx.error = 1; return {nullptr, 0}; }
   auto result = filled<T>(ctx, m.rows, T{});
-  if (ctx.error) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
   T* r = result.data;
   const auto* a = m.data;
   const auto* v = x.data;

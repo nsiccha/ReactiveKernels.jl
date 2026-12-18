@@ -59,8 +59,8 @@ auto linalg_matvec(context& ctx, const A& a, const X& x) {
   using T = std::remove_cv_t<std::remove_pointer_t<decltype(a.data)>>;
   const int64_t rows = a.rows, cols = a.cols;
   const int64_t n = Transposed ? cols : rows, k = Transposed ? rows : cols;
-  if (ctx.error) return array<T>{nullptr, 0};
-  if (x.n != k) { ctx.error = 1; return array<T>{nullptr, 0}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return array<T>{nullptr, 0};
+  if (RK_CPP_UNLIKELY(x.n != k)) { ctx.error = 1; return array<T>{nullptr, 0}; }
 #if defined(RK_CPP_MATVEC_LOOP)
   if constexpr (!Transposed) return matrix_vector<T>(ctx, a, x);
 #endif
