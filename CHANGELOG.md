@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.122
+
+- `cpp_source` translates `Char` literals passed between kernels, comparisons
+  with `==` and `!=`, and membership in a tuple of characters. Error messages
+  can use `repr` of a character or a 32- or 64-bit integer. The exception
+  runtime preserves Julia's quoting and integer formatting; portable entries
+  still report failures by status.
+
 ## 0.2.121
 
 `cpp_source` keeps `Float32` arithmetic with irrational constants such as
