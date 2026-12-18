@@ -59,6 +59,45 @@ end
     uniforms = random_uniforms(random_fold(seed, 2), start, length(x))
 end
 
+# Gamma draws (snag drawing-a-gamma-ccdff33f): one draw, a fill counted by a
+# runtime integer, and a fill whose length JAX knows when it traces.
+@kernel random_gamma_kernel(key::Int64, counter::Int64, shape::Float64) = begin
+    g = random_gamma(key, counter, shape)
+end
+@kernel random_gamma_count(seed::Int64, start::Int64, count::Int64, shape::Float64) = begin
+    gammas = random_gammas(random_fold(seed, 6), start, count, shape)
+end
+@kernel random_gamma_tape(seed::Int64, start::Int64, shape::Float64, x::Vector{Float64}) = begin
+    gammas = random_gammas(random_fold(seed, 6), start, length(x), shape)
+end
+const GAMMA_SHAPES = (0.05, 0.5, 1.0, 2.5, 30.0, 1e4)
+
+# The documented schedule written out: attempt j reads its normal at counter
+# 2j and its uniform at 2j + 1 of `random_fold(key, counter)`, and a shape
+# below 1 multiplies Gamma(shape + 1) by the uniform at counter -1 raised to
+# 1 / shape.
+function documented_gamma(key, counter, shape)
+    stream = random_fold(key, counter)
+    a = shape < 1 ? shape + 1 : shape
+    d = a - 1 / 3
+    c = 1 / sqrt(9 * d)
+    j = 0
+    while true
+        z = random_normal(stream, 2j)
+        v = 1 + c * z
+        if v > 0
+            v = v * v * v
+            u = random_uniform(stream, 2j + 1)
+            zz = z * z
+            if u < 1 - 0.0331 * (zz * zz) || log(u) < 0.5 * zz + d * (1 - v + log(v))
+                g = d * v
+                return shape < 1 ? g * exp(log(random_uniform(stream, -1)) / shape) : g
+            end
+        end
+        j += 1
+    end
+end
+
 @testset "Threefry2x32-20 known answers and the uniform's bits" begin
     for kat in KNOWN_ANSWERS
         @test random_fold(as_key(kat.key), as_key(kat.counter)) == as_key(kat.bits)
@@ -120,6 +159,40 @@ end
     @test tapes(7, 100, 3) == random_normals(random_fold(7, 4), 100, 3)
     draw = prepare(random_draw_kernel; want = :z)
     @test draw(-1, 5) == random_normal(-1, 5)
+end
+
+@testset "Gamma draws" begin
+    key = random_fold(20261218, 0)
+    n = 20_000
+    for shape in GAMMA_SHAPES
+        g = [random_gamma(key, c, shape) for c in 0:n-1]
+        @test g == [documented_gamma(key, c, shape) for c in 0:n-1]
+        @test all(x -> 0 < x < Inf, g)
+        # Fixed draws against Gamma(shape, 1): the mean within five standard
+        # errors and the Kolmogorov-Smirnov distance below its 0.1% critical
+        # value, as for the normals above.
+        @test abs(mean(g) - shape) < 5 * sqrt(shape / n)
+        cdf = [first(gamma_inc(shape, x)) for x in sort(g)]
+        @test maximum(max.((1:n) ./ n .- cdf, cdf .- (0:n-1) ./ n)) < 1.95 / sqrt(n)
+    end
+    g = [random_gamma(key, c, 2.5) for c in 0:n-1]
+    @test abs(cor(g[1:end-1], g[2:end])) < 5 / sqrt(n)
+    other = [random_gamma(random_fold(20261218, 1), c, 2.5) for c in 0:n-1]
+    @test abs(cor(g, other)) < 5 / sqrt(n)
+
+    @test random_gammas(key, 7, 5, 2.5) == [random_gamma(key, c, 2.5) for c in 7:11]
+    @test random_gammas(key, -2, 3, 0.3) == [random_gamma(key, c, 0.3) for c in -2:0]
+    @test random_gammas(key, 0, 0, 2.5) == Float64[]
+    # An integer shape is its float; a NaN shape gives NaN without drawing.
+    @test random_gamma(key, 3, 2) == random_gamma(key, 3, 2.0)
+    @test isnan(random_gamma(key, 3, NaN))
+    for shape in (0.0, -1.0, Inf, -Inf)
+        @test_throws DomainError random_gamma(key, 3, shape)
+    end
+    draw = prepare(random_gamma_kernel; want = :g)
+    @test draw(-1, 5, 0.7) == random_gamma(-1, 5, 0.7)
+    tape = prepare(random_gamma_count; want = :gammas)
+    @test tape(3, 10, 4, 1.5) == random_gammas(random_fold(3, 6), 10, 4, 1.5)
 end
 
 # Compile emitted entries with the host's C++17 compiler; `flags` adds flags.
@@ -256,6 +329,57 @@ end
     end
 end
 
+# A gamma draw from emitted code: its value uses the math library's `log`
+# and `exp` only through a tail normal or a shape below 1, so it agrees with
+# native Julia to rounding.
+same_gamma(emitted, expected) = emitted == expected || isapprox(emitted, expected; rtol = 1e-14)
+
+@testset "Emitted C++ gamma draws" begin
+    for runtime in (:exceptions, :portable)
+        portable = runtime === :portable
+        sources = [cpp_source(random_gamma_kernel; want = :g, name = Symbol(:gamma_, runtime), runtime),
+                   cpp_source(random_gamma_count; want = :gammas, name = Symbol(:gammas_, runtime), runtime)]
+        portable && @test all(s -> !occursin("throw ", s), sources)
+        compile_cpp(sources, portable ? ["-fno-exceptions"] : String[]) do handle
+            scalar = Libdl.dlsym(handle, Symbol(:gamma_, runtime))
+            tape = Libdl.dlsym(handle, Symbol(:gammas_, runtime))
+            function call(key, counter, shape)
+                portable || return Cint(0), ccall(scalar, Cdouble, (Int64, Int64, Cdouble), key, counter, shape)
+                out = Ref(-7.0)
+                ccall(scalar, Cint, (Int64, Int64, Cdouble, Ref{Cdouble}), key, counter, shape, out), out[]
+            end
+            for shape in GAMMA_SHAPES
+                results = [(call(key, counter, shape), random_gamma(key, counter, shape))
+                           for key in KEYS, counter in 0:49]
+                @test all(results) do ((status, value), expected)
+                    status == 0 && same_gamma(value, expected)
+                end
+            end
+            status, value = call(1, 2, NaN)
+            @test status == 0 && isnan(value)
+            if portable
+                # A shape that is not positive, or is infinite, is a math
+                # domain error (status 4); the output is left.
+                for shape in (0.0, -1.0, Inf)
+                    @test call(1, 2, shape) == (4, -7.0)
+                end
+            end
+            n = 64
+            values = fill(NaN, n)
+            if portable
+                written = Ref(Int64(-1))
+                @test ccall(tape, Cint, (Int64, Int64, Int64, Cdouble, Ptr{Cdouble}, Int64, Ref{Int64}),
+                            11, -3, n, 0.3, values, n, written) == 0
+                @test written[] == n
+            else
+                @test ccall(tape, Int64, (Int64, Int64, Int64, Cdouble, Ptr{Cdouble}, Int64),
+                            11, -3, n, 0.3, values, n) == n
+            end
+            @test all(same_gamma.(values, random_gammas(random_fold(11, 6), -3, n, 0.3)))
+        end
+    end
+end
+
 # XLA contracts a multiply and an add into one fused multiply-add where the
 # processor has one, so a `jax_source` normal agrees with native Julia to
 # rounding, not bit for bit, even where AS 241 uses only arithmetic.
@@ -278,6 +402,10 @@ close_normal(emitted, key, counter) = isapprox(emitted, random_normal(key, count
     end
     @test js_error isa ReactiveKernels.JSEmissionError
     @test occursin("`random_uniform` and the other random draws have no JavaScript translation", sprint(showerror, js_error))
+    @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(random_gamma_kernel;
+        have = (:key, :counter, :shape), want = :g)
+    @test_throws JAXEmissionError jax_source(random_gamma_count; have = (:seed, :start, :count, :shape),
+                                             want = :gammas)
     rk_jax_available() || @test_skip "RK_JAX_PYTHON names no Python with jax"
 end
 
@@ -315,6 +443,21 @@ print((int(d[0]) << 32) | int(d[1]))
         else
             @test all(close_normal(values[i], random_fold(5, 1), -100 + i - 1) for i in 1:500)
         end
+    end
+
+    # Gamma draws: the same counters, so the native draw to rounding.
+    gamma = jax_source(random_gamma_kernel; have = (:key, :counter, :shape), want = :g)
+    for (k, c, a) in ((-1, 5, 0.3), (typemin(Int64), typemax(Int64), 2.5), (42, 2^32, 1.0), (7, 0, 1e4))
+        @test isapprox(rk_jax_evaluate(gamma, :kernel, (k, c, a)).value, random_gamma(k, c, a); rtol = 1e-13)
+    end
+    @test isnan(rk_jax_evaluate(gamma, :kernel, (1, 2, NaN)).value)
+    for a in (0.0, -1.0, Inf)
+        @test_throws "needs a finite shape > 0" rk_jax_evaluate(gamma, :kernel, (1, 2, a))
+    end
+    tape = jax_source(random_gamma_tape; have = (:seed, :start, :shape, :x), want = :gammas)
+    for a in GAMMA_SHAPES
+        values = rk_jax_evaluate(tape, :kernel, (5, -100, a, zeros(500))).value
+        @test all(isapprox.(values, random_gammas(random_fold(5, 6), -100, 500, a); rtol = 1e-13))
     end
 end
 
