@@ -82,23 +82,52 @@ const EXPONENTIALS = (exp, RK._native_exp, RK._plate_invariant_exp)
 # Exponentials in a prepared program as (loop depth, number of arguments).
 exponential_calls(prepared) = reduce(vcat, (calls_of(f, prepared) for f in EXPONENTIALS))
 
+# Whether an expression is the test of a log coordinate: a call of
+# `_representable_log_scale`, or the comparison that function's recorded body
+# makes, `abs(c) <= _log_max_float()`. A non-allocating program evaluates a
+# recorded function by its body (`RK._decompose_traceable`), and the limit in
+# it the same way, as `log(floatmax(Float64))`. The limit is evaluated here and
+# has to be the test's own: the formula of the tails
+# (`_standardized_logscale`) compares the same `abs(c)` with twice it.
+function coordinate_test(ex, operation)
+    ex isa Expr && ex.head === :call || return false
+    f = operation(first(ex.args))
+    f === Laws._representable_log_scale && return true
+    f === (<=) && length(ex.args) == 3 || return false
+    magnitude, limit = ex.args[2], ex.args[3]
+    magnitude isa Expr && magnitude.head === :call && length(magnitude.args) == 2 &&
+        operation(first(magnitude.args)) === abs &&
+        limit_value(limit, operation) === Laws._LOG_MAX_FLOAT
+end
+
+# The value of a limit written as a number, a global, or a call of the
+# functions `_log_max_float` is made of; `nothing` for any other expression.
+function limit_value(ex, operation)
+    ex isa Union{Real,Type} && return ex
+    ex isa GlobalRef && return limit_value(RK._rw_resolve(ex, RK), operation)
+    ex isa Expr && ex.head === :call || return nothing
+    f = operation(first(ex.args))
+    f in (log, floatmax, Laws._log_max_float) || return nothing
+    arguments = [limit_value(a, operation) for a in ex.args[2:end]]
+    any(isnothing, arguments) ? nothing : f(arguments...)
+end
+
 # The names a prepared program gives the test of a log coordinate: a local
-# assigned the test's call (the value the laws name, `_representable_link`'s
-# and `representable` in Gamma's helper kernel), a name bound to such a local,
+# assigned the test (the value the laws name, `_representable_link`'s and
+# `representable` in Gamma's helper kernel), a name bound to such a local,
 # and the parameter of a plate's program that receives one.
 function representable_names(prepared)
     operation = operations(prepared)
     names = Set{Any}()
     tail(ex) = ex isa Expr && ex.head in (:let, :block) && !isempty(ex.args) ?
         tail(last(filter(a -> !(a isa LineNumberNode), ex.args))) : ex
-    test(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
-        operation(first(ex.args)) === Laws._representable_log_scale
     # An inlined call's result passes through `identity` on its way to the
     # name the law gives it (the check of the call, RK 0.1.443): the value
     # keeps being the test's.
     passed(ex) = ex isa Expr && ex.head === :call && length(ex.args) == 2 &&
         operation(first(ex.args)) === identity && ex.args[2] in names
-    named(ex) = (value = tail(ex); test(value) || value in names || passed(value))
+    named(ex) = (value = tail(ex);
+        coordinate_test(value, operation) || value in names || passed(value))
     changed = true
     function visit(ex)
         ex isa RK._PlateProgram && return visit(ex.ast)
@@ -149,9 +178,9 @@ function reciprocals(prepared)
 end
 
 # The loop depths at which a prepared program decides whether the reciprocal
-# of its log scale is representable: by the test itself, written in a cell, or
-# through the condition a selection of the law keeps (`getfield(selection,
-# :condition)(log_scale)`).
+# of its log scale is representable: by the test itself (`coordinate_test`),
+# written in a cell, or through the condition a selection of the law keeps
+# (`getfield(selection, :condition)(log_scale)`).
 function decides_representable(prepared)
     operation = operations(prepared)
     found = Int[]
@@ -165,7 +194,7 @@ function decides_representable(prepared)
         ex.head in (:quote, :inert, :meta, :line) && return
         if ex.head === :call
             callee = first(ex.args)
-            if operation(callee) === Laws._representable_log_scale
+            if coordinate_test(ex, operation)
                 push!(found, depth)
             elseif callee isa Expr && callee.head === :call && length(callee.args) == 3 &&
                     callee.args[3] == QuoteNode(:condition)
