@@ -56,7 +56,7 @@ end
             s = s * e
             break
         end
-        s + sum(3.0 * e for e in x) + 10.0 * sum(e * k for e in x for k in 1:3; init = 0.5)
+        s + sum(3.0 * e for e in x) + 10.0 * sum(e * k for e in x, k in 1:3; init = 0.5)
     end
 end
 # Small integers and `Bool` sum as `Int`, as Julia's do.
