@@ -8,6 +8,8 @@ module CppLoweredHelpersTests
 # trailing arguments; and the column names a data check interpolates into its
 # message, as BayesianRegressionModels' ragged-row checks hold them, `[:x, :g]`,
 # and the loop over a tuple of columns those checks iterate.
+# From 0.2.150 a message written as a call, `string(a, b)` or `join(parts, ", ")`,
+# as StanBlocks' `@deffun` size checks write theirs (snag `cpp-string-call-5f8467e5`).
 # Each kernel is compiled and compared with the native `prepare` of the same
 # kernel, its errors with Julia's, and in the exception runtime the message.
 
@@ -138,6 +140,64 @@ calls_itself(a) = calls_itself(a)
 end
 @form FORMS tuple_break [Float64(counted_until_large((x[1], n)))]
 
+# A size check as StanBlocks' `@deffun` emits it: its message is a `string`
+# call over the names it is given and the sizes it read.
+@traceable check_size(x, i::Integer, expected, fname, argname) = begin
+    actual = size(x, i)
+    actual == expected || throw(DimensionMismatch(
+        string(fname, ": size mismatch — `", argname, "` dim ", i,
+               " (= ", actual, ") does not match expected ", expected)))
+    nothing
+end
+# The check of a size several arguments share, which lists each of them.
+@traceable check_size(x, i::Integer, expected, fname, argname, dimname, sites) = begin
+    actual = size(x, i)
+    if actual != expected
+        sizes = join((string("`", s[1], "` dim ", s[2], " (= ", s[3], ")") for s in sites), ", ")
+        throw(DimensionMismatch(string(fname, ": `", argname, "` dim ", i, " (= ", actual,
+            ") does not match `", dimname, "` (= ", expected, "); sizes: ", sizes, ".")))
+    end
+    nothing
+end
+@traceable sized(x, k, n) = (check_size(k, 1, n, :sized, :k); 2.0 .* x)
+@traceable shared_size(x, k, n) = begin
+    m = size(x, 1)
+    check_size(k, 1, m, :shared_size, :k, :m, ((:x, 1, size(x, 1)), (:k, 1, size(k, 1)), (:n, 1, n)))
+    x .+ 1.0
+end
+@form FORMS string_message sized(x, k, n)
+@form FORMS joined_message shared_size(x, k, n)
+# Numbers as `print` prints them, a vector's entries with another last
+# delimiter, and a generator with a filter or a destructured iterator.
+@traceable described(x, k, n) = begin
+    length(k) == 2 || throw(ArgumentError(string("x[1] = ", x[1], ", ", Float32(x[1]), ", ", x[1] > 0, "; k = ",
+        join(k, ", ", " and "), "; above 1: ", join((2j for j in k if j > 1), ';'), "; ",
+        join((string(a, "=", b) for (a, b) in ((:n, n), (:m, 2n))), " "), "; ", join(("a", :b, 3)), string(), string("!"))))
+    2.0 .* x
+end
+@form FORMS described_message described(x, k, n)
+# Each element runs, in order, also where the message is not kept: a position
+# past the end is the BoundsError Julia gives, not the ArgumentError.
+@traceable listed(x, k, n) = x[1] > 0 ? 2.0 .* x : throw(ArgumentError(join((string(k[j]) for j in 1:n), ",")))
+@form FORMS listed_positions listed(x, k, n)
+# `string` called through a dispatcher, and the call an interpolation lowers
+# to in a function without recorded source.
+@traceable dispatched_text(x, n) = n < 3 ? 2.0 .* x : throw(ErrorException(
+    dispatch(Val{:string}(), Scope{Base}(), "n = ", n, ", x[1] = ", x[1])))
+@form FORMS dispatched_message dispatched_text(x, n)
+lowered_text(n) = "n is $n, not 1"
+@traceable lowered_check(x, n) = n == 1 ? 2.0 .* x : throw(ErrorException(lowered_text(n)))
+@form FORMS lowered_message lowered_check(x, n)
+# `string(a, b)` is the call `"$a$b"` lowers to, so both emit the same C++.
+@traceable called_message(x, n) = n > 0 ? 2.0 .* x : throw(ArgumentError(string("n = ", n, " for ", x[1])))
+@traceable interpolated_message(x, n) = n > 0 ? 2.0 .* x : throw(ArgumentError("n = $n for $(x[1])"))
+@form FORMS called called_message(x, n)
+@form FORMS interpolated interpolated_message(x, n)
+
+# The forms whose `DimensionMismatch` or `ArgumentError` is authored above, so
+# that the exception runtime's message is Julia's.
+const AUTHORED = (:string_message, :joined_message, :described_message, :listed_positions, :called, :interpolated)
+
 # The exception runtime refuses these forms with two existing limitations,
 # which `cpp_entry`'s portable runtime does not have: a tuple holding arrays
 # ("tuples containing arrays require reference-preserving storage") and a
@@ -161,7 +221,7 @@ static std::string rk_last_message;
 extern "C" const char* rk_message() { return rk_last_message.c_str(); }
 template<class F> int rk_checked(F f) {
   try { f(); return 0; }
-  catch (const std::invalid_argument&) { return 1; }
+  catch (const std::invalid_argument& e) { rk_last_message = e.what(); return 1; }
   catch (const std::out_of_range&) { return 3; }
   catch (const std::runtime_error& e) { rk_last_message = e.what(); return 10; }
   catch (...) { return 99; }
@@ -201,6 +261,12 @@ end
         @test_throws "calls itself with argument types" cpp_source(self_calling; want = :result,
                                                                    name = :self_calling, runtime)
     end
+    for runtime in (:portable, :exceptions)
+        call, interpolation = (replace(cpp_source(spec; want = :result, name = :entry, runtime),
+                                       "called_message" => "message", "interpolated_message" => "message")
+                               for spec in (called, interpolated))
+        @test call == interpolation
+    end
     if Sys.which("c++") === nothing
         @test_skip "a C++17 compiler is needed for numerical checks"
         return
@@ -221,7 +287,8 @@ end
                     same || @info "C++ and native differ" runtime name n k expected status value
                     @test same
                     # The exception runtime prints the names as Julia does.
-                    if !portable && expected isa ErrorException
+                    if !portable && (expected isa ErrorException ||
+                                     name in AUTHORED && expected isa Union{ArgumentError,DimensionMismatch})
                         @test unsafe_string(ccall(symbol(:rk_message), Cstring, ())) == expected.msg
                     end
                 end

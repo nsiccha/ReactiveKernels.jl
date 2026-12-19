@@ -9,7 +9,7 @@ Base.showerror(io::IO, e::CppEmissionError) = print(io, "CppEmissionError: ", e.
 # Portable exceptions use only a status. Their interpolated message keeps
 # the source template, whose bytes cannot stand in for the computed text.
 # A template's `literal` is that text where it is known
-# (`_cpp_interpolation`, `_cpp_string_product`).
+# (`_cpp_interpolation`, `_cpp_string_product`, `_cpp_join`).
 struct _CppMessageTemplate end
 _cpp_julia_type(T) = T === _CppMessageTemplate ? String : T
 # A value held as text: a string, an authored message, or a `Symbol` that a
@@ -2236,6 +2236,12 @@ function _cpp_expr(ctx, ex)
             return _cpp_generator_sum(ctx, ex.args[generator], initial)
         end
         f === Tuple && generator == 2 && length(ex.args) == 2 && return _cpp_tuple_generator(ctx, ex.args[2])
+        if f in (string, join) && length(ex.args) > 2 && !any(x -> Meta.isexpr(x, (:parameters, :kw, :...)), ex.args)
+            # `string(a, b)` is what `"$a$b"` lowers to.
+            f === string && return _cpp_interpolation(ctx, ex.args[2:end])
+            Meta.isexpr(ex.args[2], (:generator, :flatten)) && length(ex.args) <= 4 &&
+                return _cpp_join(ctx, ex.args[2], ex.args[3:end])
+        end
         # A declared-type check is proved from its operands' types and reads
         # no runtime value: it neither binds an operand nor ends its storage.
         if f === _input_check || _authored_check(f)
@@ -2537,7 +2543,7 @@ function _cpp_expr(ctx, ex)
     elseif ex.head === :curly
         return _cpp_curly(ctx, ex)
     elseif ex.head === :string
-        return _cpp_interpolation(ctx, ex)
+        return _cpp_interpolation(ctx, ex.args)
     elseif _cpp_is_broadcast_assignment(ex)
         return _cpp_broadcast_assign!(ctx, ex)
     end
@@ -3027,6 +3033,12 @@ function _cpp_call(ctx, f, args)
     end
     f === (*) && any(x -> x isa _CppValue && _cpp_textual(x.T), args) &&
         return _cpp_string_product(ctx, args)
+    f === string && return _cpp_string_call(ctx, args)
+    f isa _CppJoinedPart && return _cpp_joined_part!(ctx, f, only(args))
+    if f === join && length(args) in 1:3 && first(args) isa _CppValue
+        part = gensym(:joined_element)
+        return _cpp_join(ctx, Expr(:generator, part, Expr(:(=), part, first(args))), args[2:end])
+    end
     if any(_cpp_is_nothing, args)
         called = _cpp_nothing_call(ctx, f, args)
         called === nothing || return called
