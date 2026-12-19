@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.149
+
+- `compile_helper` accepts a lambda, `do` block or generator that assigns its
+  own locals: `sum(map(x) do v; y = v^2; y + 1; end)`. Names follow Julia's
+  scope rules, and a local hides an entry of `bindings`. The helper's own body
+  may assign locals next to a nested function too, such as
+  `s = sum(x); map(v -> v - s, x)`. Before, each raised `ArgumentError`. A
+  recipe of a `KernelSpec` built from an expression accepts the same forms, and
+  `jax_source` and `cpp_source` translate them.
+- A nested function that assigns a variable of the scope around it, or reads
+  one that is assigned again later or may have no value yet, still raises
+  `ArgumentError`. The message now names the variable. See
+  [Helpers supplied at runtime](docs/src/graphs.md).
+
 ## 0.2.148
 
 - `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++
