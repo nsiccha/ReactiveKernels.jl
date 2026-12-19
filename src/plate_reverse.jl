@@ -1092,6 +1092,11 @@ function _pr_movable_query(c)
     _pr_is_ref(f, @__MODULE__, :_plate_condition_movable) ||
         _pr_is_ref(f, @__MODULE__, :_plate_condition_at_entry_movable)
 end
+# The condition `_rw_versioned_loop` puts before the copy of a plate whose
+# cells read a parameter-only part. Its else arm, where that part is not
+# finite, recomputes the part in every cell.
+_pr_part_query(c) = Meta.isexpr(c, :call) && length(c.args) == 2 &&
+    _pr_is_ref(c.args[1], @__MODULE__, :_rk_part_ok)
 
 # The running total a summed plate's result reads: `_plate_finish_total(marker,
 # total, sum)`, which ends an authored plate loop since RK 0.1.442, or
@@ -3334,15 +3339,17 @@ function _pr_program_block(stmts, st::_PRProgramState, indexed_cells; group_inde
                 :(if !isempty($(loop[1])); $fused; end))
         elseif Meta.isexpr(s, :if)
             arms = Any[s.args[1]]
-            fallback = _pr_movable_query(s.args[1])
+            fallback = _pr_movable_query(s.args[1]) || _pr_part_query(s.args[1])
             for (k, arm) in enumerate(s.args[2:end])
                 flags = (st.joint_cell_cut, st.shared_cell_work)
                 push!(arms, Expr(:block, _pr_program_block(
                     Meta.isexpr(arm, :block) ? arm.args : Any[arm], st, indexed_cells; group_index)...))
                 # The per-cell arm beside a branch's unswitched arms runs only
-                # where the compiled condition is not proved invariant. It is
-                # differentiated like any arm; the schedule (`_pr_target_expr`)
-                # follows the unswitched arms that its `Float64` operands take.
+                # where the compiled condition is not proved invariant, and the
+                # copy of a plate beside the one reading a parameter-only part
+                # only where that part is not finite. It is differentiated like
+                # any arm; the schedule (`_pr_target_expr`) follows the arms
+                # that its `Float64` operands take.
                 fallback && k == 2 && ((st.joint_cell_cut, st.shared_cell_work) = flags)
             end
             push!(fwd, Expr(:if, arms...))
