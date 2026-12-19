@@ -248,13 +248,17 @@ end
     check_values(runtime)
 end
 
-function check_errors(runtime, kernels = ERRORS)
+const ERROR_CASES = (
+    ([1.0, 2.0], [1.0, 4.0]), ([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [1.0, -4.0]),
+    ([1.0, 2.0], [1.0, 2.0, -3.0]), (Float64[], Float64[]), ([1.0, 2.0], [-1.0]))
+# The exception runtime throws `std::domain_error` for an InexactError too.
+function check_errors(runtime, kernels = ERRORS; cases = ERROR_CASES)
     sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
     runtime === :exceptions && append!(sources, (checked_entry(name, 2) for name in keys(kernels)))
     prefix = runtime === :exceptions ? "checked_" : ""
     with_library(sources, runtime) do handle
         function status(name, u, v)
-            out, n = fill(NaN, 64), Ref(Int64(-1))
+            out, n = fill(NaN, 256), Ref(Int64(-1))
             ccall(Libdl.dlsym(handle, Symbol(prefix, name)), Cint,
                 (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
                 u, length(u), v, length(v), out, length(out), n)
@@ -263,11 +267,10 @@ function check_errors(runtime, kernels = ERRORS)
             prepare(getfield(kernels, name); want=:result)(u, v)
             0
         catch err
-            err isa DimensionMismatch ? 1 : err isa DomainError ? 4 : rethrow()
+            err isa DimensionMismatch ? 1 : err isa DomainError ? 4 :
+                err isa InexactError ? (runtime === :portable ? 7 : 4) : rethrow()
         end
-        for name in keys(kernels), (u, v) in (
-                ([1.0, 2.0], [1.0, 4.0]), ([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [1.0, -4.0]),
-                ([1.0, 2.0], [1.0, 2.0, -3.0]), (Float64[], Float64[]), ([1.0, 2.0], [-1.0]))
+        for name in keys(kernels), (u, v) in cases
             @test (name, u, v, status(name, u, v)) == (name, u, v, native(name, u, v))
         end
     end
@@ -609,6 +612,17 @@ end
     result = vcat(0.0, cumsum(w) .* sqrt.(w))
 end
 const STEP_ERRORS = (; steps_domain, steps_mismatch)
+# An entry's `sqrt` fails with a DomainError and its `Int64` with an
+# InexactError, the `sqrt` first. The status is Julia's first error, a later
+# entry's other error included, in the fused loop and past 128 entries.
+@kernel steps_first_error(u::Vector{Float64}, v::Vector{Float64}) = begin
+    w = sqrt.(v) .+ Int64.(u)
+    result = vcat(0.0, cumsum(w) .+ u)
+end
+const FIRST_ERROR_CASES = (
+    ([1.0, 2.5], [-1.0, 4.0]), ([1.5, 2.0], [1.0, -4.0]), ([1.0, 2.0], [-1.0, -4.0]),
+    ([1.5, 2.5], [4.0, 4.0]), ([1.5], [-1.0]), ([1.0, 2.0], [1.0, 4.0]),
+    ([1.0; fill(1.5, 129)], [1.0; fill(-1.0, 129)]), ([1.5; fill(1.0, 129)], [1.0; fill(-1.0, 129)]))
 
 @testset "C++ computes a step vector in its reader's loop: $runtime" for runtime in RUNTIMES
     kernels = merge(STEPS, UNSTEPPED)
@@ -624,6 +638,9 @@ const STEP_ERRORS = (; steps_domain, steps_mismatch)
     check_vector_results(NamedTuple{keys(kernels)[.!exact]}(kernels), sources[.!exact], runtime, lengths;
                          exact = false)
     check_errors(runtime, STEP_ERRORS)
+    first_error = cpp_source(steps_first_error; want=:result, name=:steps_first_error, runtime)
+    @test count(FUSED, first_error) == (portable ? 1 : 0)
+    check_errors(runtime, (; steps_first_error); cases = FIRST_ERROR_CASES)
 end
 
 # Static Enzyme through the reused storage, against native Enzyme.

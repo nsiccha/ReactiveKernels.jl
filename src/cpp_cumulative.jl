@@ -167,9 +167,18 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 # an entry for each of `x`'s; its loops then read and write in range
 # (`in_range_get`), so they carry no error state, which a derivative would
 # otherwise store for each entry.
+#
+# The pairwise recursion past 128 entries is a call the compiler cannot inline.
+# It has internal linkage, and in the portable runtime it takes no context and
+# takes `out` and `x` by value, so the compiler can see that it reads `x` and
+# writes `out`'s entries and nothing else. As an opaque call that may capture
+# the context, it made Enzyme grow a cache on every gradient call for a later
+# loop over the result whose trip count it could no longer bound, even where
+# the recursion never runs (a step vector's fallback, `cpp_steps.jl`).
 function _cpp_cumulative_runtime(portable::Bool)
     context = portable ? "ctx, " : ""
     output = portable ? "context& ctx, const array<T>& out" : "std::vector<T>& out"
+    block = portable ? "array<T> out, X x" : "std::vector<T>& out, const X& x"
     failed = portable ? "  if (RK_CPP_UNLIKELY(ctx.error)) return;\n" : ""
     sized = portable ? "  if (RK_CPP_UNLIKELY(out.n < n)) { ctx.error = 3; return; }\n" : ""
     read(i) = portable ? "in_range_get(x, $i)" : "at(x, $i)"
@@ -179,8 +188,7 @@ function _cpp_cumulative_runtime(portable::Bool)
 #define REACTIVEKERNELS_CPP_CUMULATIVE_HPP
 namespace rk_cpp {
 template<class T, class X>
-T cumsum_pairwise($output, const X& x,
-                  T prefix, int64_t first, int64_t count) {
+static T cumsum_pairwise($block, T prefix, int64_t first, int64_t count) {
   if (count < 128) {
     T partial = static_cast<T>($(read("first")));
     $(write("first", "prefix + partial"))
@@ -191,8 +199,8 @@ T cumsum_pairwise($output, const X& x,
     return partial;
   }
   const int64_t half = count >> 1;
-  T left = cumsum_pairwise($(context)out, x, prefix, first, half);
-  T right = cumsum_pairwise($(context)out, x, prefix + left, first + half, count - half);
+  T left = cumsum_pairwise(out, x, prefix, first, half);
+  T right = cumsum_pairwise(out, x, prefix + left, first + half, count - half);
   return left + right;
 }
 // A vector of up to 128 entries is one block of the pairwise sum. Its loop
@@ -210,7 +218,7 @@ $sized  if (!accumulate) {
   $(write("1", "value"))
   if constexpr (std::is_floating_point<T>::value) {
     if (n > 128) {
-      cumsum_pairwise($(context)out, x, value, int64_t(2), n - 1);
+      cumsum_pairwise(out, x, value, int64_t(2), n - 1);
     } else if (n > 1) {
       T partial = static_cast<T>($(read("2")));
       $(write("2", "value + partial"))
