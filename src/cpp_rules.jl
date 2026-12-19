@@ -426,7 +426,8 @@ end
 
 function _cpp_rule_helpers!(ctx, name, definitions)
     if !_cpp_is_portable(ctx)
-        append!(ctx.helpers.definitions, definitions)
+        # `_cpp_shared_helper!` finishes the portable ones.
+        push!(ctx.helpers.definitions, _cpp_finished(ctx, join(definitions, "\n")))
         return name
     end
     symbols = [name * suffix for suffix in
