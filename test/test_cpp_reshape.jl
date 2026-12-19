@@ -45,6 +45,12 @@ end
 @form BOTH rs_temporary vec(permutedims(reshape(x .* 2.0, 2, n)))
 @form BOTH rs_slice vec(permutedims(reshape(x[1:end], 2, n)))
 @form BOTH rs_view vec(permutedims(reshape(view(x, 1:2n), 2, n)))
+@form BOTH rs_view_whole vec(permutedims(reshape(view(x, :), 2, n)))
+# A vector as one row, as ReactiveKernelsPPL's `_row_of` gives a multivariate
+# slice prior's shared mean (snag `cpp-source-of-vi-4c2db64f`).
+row_of(v) = reshape(view(v, :), 1, length(v))
+@form BOTH rs_row_helper vec(reshape(1:n, n, 1) .* row_of(x))
+@form BOTH rs_row_temporary vec(row_of(x .* 2.0))
 @form BOTH rs_conditional vec(permutedims(n > 1 ? reshape(x, 2, n) : reshape(x, n, 2)))
 @form BOTH rs_loop begin
     w = zeros(2n)
@@ -235,6 +241,10 @@ end
     end
 end
 
+@kernel grad_row(x::Vector{Float64}, c::Vector{Float64}, n::Int64) = begin
+    result = sum(vec(row_of(x)) .* view(x .* c, :))
+end
+
 status_of(::Union{DimensionMismatch,ArgumentError}) = 1
 status_of(::BoundsError) = 3
 status_of(err) = throw(err)
@@ -370,13 +380,15 @@ end
                     (joinpath(dir, f) for f in ("unit.cpp", "unit.ll", "unit.bc", "unit." * Libdl.dlext))
                 write(unit, join((cpp_source(grad_copy; want = :result, name = :grad_copy, runtime = :portable, gradient = :x),
                                   cpp_source(grad_shared; want = :result, name = :grad_shared, runtime = :portable, gradient = :x),
+                                  cpp_source(grad_row; want = :result, name = :grad_row, runtime = :portable, gradient = :x),
                                   cpp_source(series_loss; want = :result, name = :series_loss, runtime = :portable,
                                              gradient = (:R, :past))), "\n"))
                 run(`$clang -std=c++17 -O2 -fno-exceptions -fPIC -S -emit-llvm $unit -o $primal`)
                 run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end $primal -o $reverse_bc`)
                 run(`$clang -O2 -shared -fPIC $reverse_bc -o $library`)
                 handle = Libdl.dlopen(library)
-                for (name, spec) in (:grad_copy => grad_copy, :grad_shared => grad_shared), n in (1, 3, 6)
+                for (name, spec) in (:grad_copy => grad_copy, :grad_shared => grad_shared, :grad_row => grad_row),
+                        n in (1, 3, 6)
                     x, c = collect(range(-1.3; step = 0.31, length = 2n)), collect(range(0.4; step = 0.17, length = 2n))
                     native, expected = prepare(spec; want = :result), zeros(2n)
                     autodiff(Reverse, Const(native), Active, Duplicated(copy(x), expected), Const(c), Const(n))
