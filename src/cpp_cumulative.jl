@@ -175,6 +175,8 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 # the context, it made Enzyme grow a cache on every gradient call for a later
 # loop over the result whose trip count it could no longer bound, even where
 # the recursion never runs (a step vector's fallback, `cpp_steps.jl`).
+const _CPP_CUMSUM_BLOCK_SIZE = 128
+
 function _cpp_cumulative_runtime(portable::Bool)
     context = portable ? "ctx, " : ""
     output = portable ? "context& ctx, const array<T>& out" : "std::vector<T>& out"
@@ -189,7 +191,7 @@ function _cpp_cumulative_runtime(portable::Bool)
 namespace rk_cpp {
 template<class T, class X>
 static T cumsum_pairwise($block, T prefix, int64_t first, int64_t count) {
-  if (count < 128) {
+  if (count < $_CPP_CUMSUM_BLOCK_SIZE) {
     T partial = static_cast<T>($(read("first")));
     $(write("first", "prefix + partial"))
     for (int64_t i = first + 1; i < first + count; ++i) {
@@ -203,7 +205,7 @@ static T cumsum_pairwise($block, T prefix, int64_t first, int64_t count) {
   T right = cumsum_pairwise(out, x, prefix + left, first + half, count - half);
   return left + right;
 }
-// A vector of up to 128 entries is one block of the pairwise sum. Its loop
+// A vector of up to $_CPP_CUMSUM_BLOCK_SIZE entries is one block of the pairwise sum. Its loop
 // stands outside the recursion, whose derivative keeps each call's values in
 // storage of its own.
 template<class T, class X>
@@ -217,7 +219,7 @@ $sized  if (!accumulate) {
   T value = static_cast<T>($(read("1")));
   $(write("1", "value"))
   if constexpr (std::is_floating_point<T>::value) {
-    if (n > 128) {
+    if (n > $_CPP_CUMSUM_BLOCK_SIZE) {
       cumsum_pairwise(out, x, value, int64_t(2), n - 1);
     } else if (n > 1) {
       T partial = static_cast<T>($(read("2")));

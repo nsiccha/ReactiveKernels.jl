@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.137
+
+- Generated portable C++ can compute a dotted vector directly in its only
+  reader's `vcat` loop even past 128 entries. The limit still applies when
+  the loop needs `cumsum`, to preserve Julia's pairwise rounding.
+
 ## 0.2.136
 
 - Generated C++ sums a `cumsum` past 128 entries, pairwise as Julia does, in a
