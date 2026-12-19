@@ -55,7 +55,10 @@ function _cpp_abi_decode(ctx, T, value)
         end
         return _cpp_call(ctx, complex, parts)
     elseif T <: UnitRange{<:Integer}
+        # The range holds `int64_t` endpoints. Only a `UInt64` may not fit:
+        # its conversion is checked, as `Int64(x)` is.
         first, last = (_cpp_abi_part(ctx, value, i) for i in 1:2)
+        eltype(T) === UInt64 && ((first, last) = (_cpp_call(ctx, Int64, Any[x]) for x in (first, last)))
         return _CppValue("rk_cpp::range{$(first.code), $(last.code)}", T)
     elseif _cpp_is_record(T)
         value = _cpp_held_record(ctx, value)
@@ -84,8 +87,11 @@ function _cpp_abi_encode(ctx, value)
     elseif T <: UnitRange{<:Integer}
         name = _cpp_name!(ctx, :range_result)
         _cpp_line!(ctx, "auto $name = $(value.code);")
+        # The endpoints are values of the element type, held as `int64_t`.
+        E = eltype(T)
+        convert(code) = E === Int64 ? code : "static_cast<$(_cpp_type(E))>($code)"
         return _cpp_abi_named((:first, :last),
-            [_CppValue("$name.$field", eltype(T)) for field in (:first, :last)])
+            [_CppValue(convert("$name.$field"), E) for field in (:first, :last)])
     elseif _cpp_is_record(T)
         held = _cpp_held_record(ctx, value)
         parts = [_cpp_abi_encode(ctx, _cpp_abi_part(ctx, held, i)) for i in eachindex(_cpp_record_types(T))]

@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.144
+
+- A `UnitRange{UInt64}` input of portable C++ compiles with Clang, and an
+  endpoint above `typemax(Int64)` is an inexact conversion (status 7). Before,
+  Clang refused the generated source, and a GCC build read such an endpoint as
+  a negative number. A record that returns a unit range of `Int32`, `UInt32`
+  or `UInt64` also compiles with Clang now. See
+  [Aggregate C records](docs/src/cpp-aggregate.md).
+
 ## 0.2.143
 
 - `cpp_source` and `cpp_entry` give a power of two floats the type Julia

@@ -36,8 +36,10 @@ or vector ports; author real and imaginary inputs separately when both are activ
 
 A unit range inside a record, or supplied as a HAVE, crosses as `rk_first`
 and `rk_last` endpoints. This permits a retained numerical preparation record
-to be passed to another cut without expanding its ranges into arrays. A
-top-level unit-range WANT keeps the vector result described below.
+to be passed to another cut without expanding its ranges into arrays. The
+endpoints have the range's element type: `Int64`, `Int32`, `UInt64` or
+`UInt32`. A `UInt64` endpoint above `typemax(Int64)` is status 7 (0.2.144 and
+later). A top-level unit-range WANT keeps the vector result described below.
 
 | Array record | Fields, in order |
 | --- | --- |
