@@ -89,6 +89,9 @@ function _constructor_lift(ex, visible, mod, constants = ())
         params = ex.args[1]
         vars = Meta.isexpr(params, :tuple) ? params.args : Any[params]
         return _constructor_lambda(vars, ex.args[2], visible, mod, constants)
+    elseif head === :do
+        # `f(x) do v … end` is `f(v -> …, x)`.
+        return _constructor_lift(_jax_desugar_do(ex.args...), visible, mod, constants)
     elseif head === :generator
         return _constructor_generator(ex, visible, mod, constants)
     elseif head === :comprehension || head === :flatten
@@ -112,7 +115,9 @@ end
 # escaping control flow and macros still need Julia's own lexical scopes.
 function _constructor_simple_binders(ex)
     ex isa Expr || return true
-    ex.head in (:quote, :inert, :typed_comprehension, :do) && return false
+    ex.head in (:quote, :inert, :typed_comprehension) && return false
+    # The walk below reads a `do` block's parameters and body as a lambda's.
+    ex.head === :do && !Meta.isexpr(first(ex.args), :call) && return false
     if ex.head === :->
         p = ex.args[1]
         p isa Symbol || (p isa Expr && p.head === :tuple &&

@@ -92,6 +92,21 @@ end
     end
 end
 
+@testset "a do block exports as the lambda it stands for" begin
+    lambda, block = map((:(center(x) = sum(v -> bound(v) + 1, x)),
+                         :(center(x) = sum(x) do v; bound(v) + 1; end))) do def
+        centered(compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs)))
+    end
+    have, want = :xs, :total
+    @test string(jax_source(block; have, want)) == string(jax_source(lambda; have, want))
+    @test cpp_source(block; have, want, runtime = :portable, name = :total) ==
+          cpp_source(lambda; have, want, runtime = :portable, name = :total)
+    g = prepare(block; type_stability = :error, type_stability_level = :all)
+    xs = [-2.0, 3.0]
+    @test (@inferred g(xs)) === 7.0
+    @test only(Enzyme.gradient(Enzyme.Reverse, g, xs)) == sign.(xs)
+end
+
 @testset "the same keyword call and callback in portable C++" begin
     shifted, absolute = programs()
     source = cpp_source(shifted; have = (:offset, :xs), want = :total,

@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.146
+
+- `compile_helper` accepts a read-only `do` block wherever it accepts the same
+  lambda: `sum(map(x) do v; v^2 + 1; end)` builds like
+  `sum(map(v -> v^2 + 1, x))`. Before, it raised `ArgumentError`. A
+  `KernelSpec` built from an expression accepts one in a recipe too.
+
 ## 0.2.145
 
 - `cpp_source` translates a number read as the one-entry collection it is in
