@@ -155,11 +155,11 @@ end
 function immediate_object(definition, adapter, data, gain)
     before = RK._construction_evaluations()
     world = Base.get_world_counter()
-    child = build_kernel(definition; mod = @__MODULE__)
-    entry = build_kernel(adapter; mod = Provider, bindings = (; child))
+    child = kernel_from_expr(definition; mod = @__MODULE__)
+    entry = kernel_from_expr(adapter; mod = Provider, bindings = (; child))
     kernel = prepare(entry)
     values = kernel(data, gain)
-    total = prepare(build_kernel(:(total(data, gain) = sum(entry(data, gain)));
+    total = prepare(kernel_from_expr(:(total(data, gain) = sum(entry(data, gain)));
                                  mod = Provider, bindings = (; entry)))
     @test Base.get_world_counter() == world
     @test RK._construction_evaluations() == before
@@ -168,7 +168,7 @@ function immediate_object(definition, adapter, data, gain)
     (; child, entry, values, gradient)
 end
 
-@testset "build_kernel splices a runtime object's endpoint in the same world" begin
+@testset "kernel_from_expr splices a runtime object's endpoint in the same world" begin
     definition = :(accumulated(data, gain) = begin
         values = ReactiveKernels.scan(data; init = 0.0) do carry, value
             next = carry + gain * value
@@ -199,13 +199,13 @@ end
             value() + delta
         end
     end)
-    make(scale, offset) = build_kernel(definition; mod = Provider, bindings = (; scale, offset))
+    make(scale, offset) = kernel_from_expr(definition; mod = Provider, bindings = (; scale, offset))
     first_object = make(2.0, 3.0)
     second_object = make(4.0, 5.0)
     @test prepare(second_object.value)(2.0) == 13.0
     @test prepare(first_object.value)(2.0) == 7.0
     @test prepare(first_object.shifted)(2.0, 4.0) == 11.0
-    wrapper = build_kernel(:(wrapper(source, input) = begin
+    wrapper = kernel_from_expr(:(wrapper(source, input) = begin
         output() = source.value(input) + offset
     end); mod = Provider, bindings = (; offset = 10.0))
     @test prepare(wrapper(first_object).output)(2.0) == 17.0
@@ -233,7 +233,7 @@ end
     for definition in (:(score(input) = begin output() = @touch() end),
                        :(score(input) = begin base = @touch(); output() = base end),
                        :(score(input) = begin output() = try input catch; 0 end end))
-        @test_throws ArgumentError build_kernel(definition; mod = Provider)
+        @test_throws ArgumentError kernel_from_expr(definition; mod = Provider)
     end
     @test RK._construction_evaluations() == before
     @test iszero(Provider.expansions[])

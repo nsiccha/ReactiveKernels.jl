@@ -315,7 +315,7 @@ function _construction_plan(mod, construction, @nospecialize(captures::NamedTupl
     catch err
         err isa _UnsupportedConstructor || rethrow()
         strict && throw(ArgumentError(
-            "KernelSpec cannot build this definition without Julia evaluation. " *
+            "This runtime definition cannot be built without Julia evaluation. " *
             "Pass computed types and helper functions as bindings and use read-only recipe closures."))
         return nothing
     end
@@ -326,11 +326,11 @@ function _kernel_construct(mod::Module, construction::Expr,
                            cache=nothing, strict=false)
     plan = _construction_plan(mod, construction, captures; cache, strict)
     plan === nothing && return _kernel_eval_construction(mod, construction, captures)
-    _run_build_steps(plan.steps, plan.local_count, plan.operands)::KernelSpec
+    _run_build_steps(plan.steps, plan.local_count, plan.operands)
 end
 
 _runtime_macro_error() = throw(ArgumentError(
-    "KernelSpec cannot expand Julia macros in a runtime definition"))
+    "A runtime definition cannot contain Julia macros"))
 
 """
     KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = (;))
@@ -346,11 +346,11 @@ generated Julia code. Syntax requiring Julia's own lowering, such as a
 Pass an already defined helper as a binding for such a recipe.
 """
 function KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = NamedTuple())
-    _build_kernel(definition, mod, bindings, false)
+    _kernel_from_expr(definition, mod, bindings, false)
 end
 
 """
-    build_kernel(definition::Expr; mod::Module, bindings::NamedTuple = (;))
+    kernel_from_expr(definition::Expr; mod::Module, bindings::NamedTuple = (;))
 
 Build a trusted function-shaped [`@kernel`](@ref) definition supplied at run
 time. Without inner methods this returns a [`KernelSpec`](@ref). Pure inner
@@ -362,14 +362,14 @@ generated definitions or installs names or methods. Use `@kernel` for native
 calls on object values outside a graph. Use `KernelSpec(definition; mod, bindings)`
 when only a function graph is acceptable.
 """
-build_kernel(definition::Expr; mod::Module, bindings::NamedTuple = NamedTuple()) =
-    _build_kernel(definition, mod, bindings, true)
+kernel_from_expr(definition::Expr; mod::Module, bindings::NamedTuple = NamedTuple()) =
+    _kernel_from_expr(definition, mod, bindings, true)
 
-function _build_kernel(definition, mod, bindings, allow_object)
+function _kernel_from_expr(definition, mod, bindings, allow_object)
     _with_kernel_names(definition, mod, bindings) do
         parts = _kernel_definition_parts(definition)
         if parts === nothing
-            throw(ArgumentError(allow_object ? "build_kernel requires a function definition" :
+            throw(ArgumentError(allow_object ? "kernel_from_expr requires a function definition" :
                                 "KernelSpec requires a stateless function definition"))
         elseif _kernel_body_has_methods(last(parts))
             allow_object && return _runtime_kernel_object(parts, mod, bindings)
@@ -391,7 +391,7 @@ function (builder::_RuntimeEndpointBuilder)(owner, children)
     operands = copy(builder.operands)
     operands[1] = owner
     operands[2] = children
-    _run_build_steps(builder.steps, builder.local_count, operands)::Vector{KernelSpec}
+    _run_assembly_steps(builder.steps, builder.local_count, operands)::Vector{KernelSpec}
 end
 
 function _runtime_kernel_object(parts, mod, bindings)
@@ -400,7 +400,7 @@ function _runtime_kernel_object(parts, mod, bindings)
         _kernel_object_parts(inputs, _kernel_source_functions(signature, mod), block, mod)
     for method in methods
         method.name === :inv || method.name in endpoints.method_names ||
-            throw(ArgumentError("build_kernel requires a pure endpoint for :$(method.name)"))
+            throw(ArgumentError("kernel_from_expr requires a pure endpoint for :$(method.name)"))
     end
     (_has_macrocall(spec_expr) || _has_macrocall(endpoints.body)) && _runtime_macro_error()
     plan = _construction_plan(mod, endpoints.body, bindings;
@@ -1212,12 +1212,15 @@ function _replay_build(entry::_BuildConstructor, mod, calls)
     for (i, x) in enumerate(entry.operands)
         i in dynamic || (args[i] = _deepcopy_code(x, copies))
     end
-    spec = _run_build_steps(entry.steps, entry.local_count, args, entry.memos)::KernelSpec
+    spec = _run_build_steps(entry.steps, entry.local_count, args, entry.memos)
     key === nothing || _build_program_put!(whole, key, spec, copies, args)
     spec
 end
 
-function _run_build_steps(steps, local_count, args, memos=_BuildMemo[])
+_run_build_steps(steps, local_count, args, memos=_BuildMemo[]) =
+    _run_assembly_steps(steps, local_count, args, memos)::KernelSpec
+
+function _run_assembly_steps(steps, local_count, args, memos=_BuildMemo[])
     frame = Vector{Any}(undef, local_count)
     result = nothing
     function execute(j)
