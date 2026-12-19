@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.149
+
+- In generated C++, a view sees a later write to its parent, as in Julia.
+  `w = view(a, 1:2); a[1] = 100.0; sum(w)` read the old `a[1]` in the exception
+  runtime, and `view(a, idx)` did in both, with no error. Now `view(v, a:b)`,
+  `view(A, :, j)` and `view(A, a:b, j)` point into their parent in the
+  exception runtime too, so helpers, closures, loops and conditionals that
+  hold one see the write. `view(v, idx)` still copies its entries, and copies
+  them again where it is read after a write to `v` or `idx`. Where that is not
+  possible, as for one chosen by a conditional and read after the write,
+  `cpp_source` raises a `CppEmissionError` that names the local or port;
+  `copy(view(v, idx))` keeps the old entries. The exception runtime also refuses
+  a view read after its parent's name was assigned another array, which it
+  has freed. See [C++ arrays](docs/src/cpp-arrays.md).
+
 ## 0.2.148
 
 - `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++

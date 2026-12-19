@@ -207,7 +207,7 @@ end
 # array's handle may be written. It is never fresh storage that a later copy
 # may take over. The exception runtime's arrays each hold their own storage.
 # The result takes over a temporary's, which nothing else names, and copies a
-# borrowed array's, which nothing writes; an array that this source may still
+# borrowed array's, an input's or a view's (`cpp_views.jl`); an array that this source may still
 # write would leave one of the two stale, so it refuses as other aliases do.
 function _cpp_reshaped(ctx, f, value, extents)
     E = eltype(value.T)
@@ -227,6 +227,9 @@ function _cpp_reshaped(ctx, f, value, extents)
     end
     code = "rk_cpp::$(matrix ? "reshaped_matrix" : "reshaped")<$(_cpp_array_element(ctx, E))>(" *
         (_cpp_is_portable(ctx) ? "rk_context, " : "") * "$code, $(join(extents, ", ")))"
+    # The exception runtime's copy of a view misses a later write to its parent.
+    _cpp_is_portable(ctx) || owned ||
+        _cpp_took_view!(ctx, (code,), _cpp_view_roots(ctx, value.code); copied = true)
     _CppValue(code, matrix ? Matrix{E} : Vector{E}, owned)
 end
 _cpp_borrow(value) = _CppValue(value.code, value.T, _cpp_borrowed(value.T))

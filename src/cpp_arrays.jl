@@ -385,7 +385,9 @@ end
 # reading up to the first such position has the same outcome as checking every
 # position first. The copy is one runtime loop. `v[mask]` of a Boolean vector as
 # long as `v` gathers the positions where it is true. `owned = false` is a read-only
-# gather for a consumer of a view, not the value bound to the view's name.
+# gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
+# borrowed, so a write through it is refused, as one through `view(v, a:b)` is,
+# and a read of it after a write to `v` or `I` gathers again (`cpp_views.jl`).
 # An entry may also be a record of numbers (`_cpp_number_record`), copied whole
 # as Julia's `getindex` copies an immutable entry. A vector of numerical vectors
 # (portable runtime) gathers its elements' views: Julia's result holds the same
@@ -422,7 +424,11 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Vector{E}
-    owned ? _cpp_built(ctx, child.lines, R) : _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
+    owned && return _cpp_built(ctx, child.lines, R)
+    code = _cpp_wrap(ctx, child.lines, R; owned)
+    _cpp_took_view!(ctx, (code, out), _cpp_view_roots(ctx, parent, positions); copied = true,
+                    source = (_CppValue(parent, array.T, array.owned), _CppValue(positions, indices.T, indices.owned)))
+    _CppValue(code, R, owned)
 end
 
 # A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
@@ -741,42 +747,12 @@ function _cpp_shape!(ctx, value)
     Any[_CppValue(_cpp_array_extent(value, d), Int64) for d in 1:ndims(value.T)]
 end
 
-struct _CppLiveView
-    parent::_CppValue
-    positions::_CppValue
-end
-
-_cpp_unstored(::_CppLiveView) = true
-_cpp_operand_type(window::_CppLiveView) = Vector{eltype(window.parent.T)}
-_cpp_value(ctx, ::_CppLiveView) = _cpp_error(ctx,
-    "storing a live view here could lose later writes to its parent; use `copy(view(...))` for a snapshot")
-
-function _cpp_bind_view!(ctx, name, window)
-    (haskey(ctx.locals, name) || haskey(ctx.pending, name)) && _cpp_error(ctx,
-        "assigning a live view to a shared or reassigned local `", _cpp_authored_name(name), "` is not translated")
-    haskey(ctx.declarations, name) && _cpp_error(ctx, "assigning a live view to a typed local is not translated")
-    ctx.locals[name] = window
-end
-
-function _cpp_view_read(ctx, window::_CppLiveView)
-    parent, positions = window.parent, window.positions
-    _cpp_is_gather_index(positions) && return _cpp_gather(ctx, parent, positions; owned = false)
-    type = _cpp_array_element(ctx, eltype(parent.T))
-    count = "rk_cpp::length($(positions.code))"
-    data = "rk_cpp::data_of($(parent.code))"
-    start = "($count == 0 ? $data : $data + ($(positions.code).first - 1))"
-    _CppValue("rk_cpp::view<$type>{$start, $count}", _cpp_operand_type(window))
-end
-_cpp_view_read(ctx, value) = value
-
-function _cpp_view_output(ctx, window::_CppLiveView)
-    value = _cpp_view_read(ctx, window)
-    _cpp_is_portable(ctx) || _cpp_is_gather_index(window.positions) ||
-        (value = _CppValue("rk_cpp::copy($(value.code))", value.T))
-    _cpp_matrix_operand!(ctx, value)
-end
-_cpp_view_output(ctx, value) = _cpp_value(ctx, value)
-
+# `view(v, a:b)` of a vector: its contiguous elements `a` to `b`, read in
+# place, so a later write to `v` is seen through it (`cpp_views.jl`). An index
+# outside `v` is the bounds error (status 3; `out_of_range` in the exception
+# runtime) where native `view` throws a `BoundsError`; an empty range reads
+# nothing. The slice is borrowed: a write through it is refused as writing an
+# input is.
 function _cpp_view(ctx, args)
     length(args) == 3 && return _cpp_matrix_view(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "a view of ", length(args) - 1, " indices is not translated yet; ",
@@ -791,45 +767,32 @@ function _cpp_view(ctx, args)
         index = _CppValue("rk_cpp::range{1, $(_cpp_array_length(array))}", UnitRange{Int64})
     end
     range = _cpp_value(ctx, index)
-    indexed = _cpp_is_gather_index(range)
-    indexed || range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,
+    # `view(v, I)` at integer positions reads `v[I]` without writing it.
+    _cpp_is_gather_index(range) && return _cpp_gather(ctx, array, range; owned = false)
+    range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,
         "a view by a ", range.T, " index is not translated yet; a unit range `a:b` ",
         "or a vector of integer positions is")
     E = eltype(array.T)
     type = _cpp_array_element(ctx, E)
-    parent = _cpp_name!(ctx, :view_parent)
-    binding = _cpp_is_portable(ctx) ? "const auto" : "const auto&"
-    _cpp_line!(ctx, "$binding $parent = $(array.code);")
-    _cpp_end_expiry!(ctx, array)
-    held = _CppValue(parent, array.T)
-    if indexed
-        E in _CPP_SCALAR_TYPES || _cpp_number_record(E) ||
-            _cpp_error(ctx, "a view of a ", array.T, " at integer positions is not translated")
-        positions = _cpp_name!(ctx, :view_positions)
-        _cpp_line!(ctx, "$binding $positions = $(range.code);")
-        _cpp_end_expiry!(ctx, range)
-        _cpp_check_positions!(ctx, positions, "rk_cpp::length($parent)")
-        return _CppLiveView(held, _CppValue(positions, range.T))
-    end
-    r, n = _cpp_name!(ctx, :view_range), _cpp_name!(ctx, :view_length)
+    parent, r, n = _cpp_name!(ctx, :view_parent), _cpp_name!(ctx, :view_range), _cpp_name!(ctx, :view_length)
+    _cpp_line!(ctx, "auto&& $parent = $(array.code);")
     _cpp_line!(ctx, "const rk_cpp::range $r = $(range.code);")
     _cpp_line!(ctx, "const int64_t $n = rk_cpp::length($r);")
     _cpp_guard!(ctx, "$n > 0 && ($r.first < 1 || $r.last > rk_cpp::length($parent))", 3,
                 "std::out_of_range(\"RK view index\")")
-    _cpp_is_portable(ctx) || return _CppLiveView(held, _CppValue(r, range.T))
-    data = "rk_cpp::data_of($parent)"
-    start = "($n == 0 ? $data : $data + ($r.first - 1))"
-    _CppValue("rk_cpp::view<$type>{$start, $n}", Vector{E})
+    code = "rk_cpp::view<$type>{rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1), $n}"
+    _cpp_took_view!(ctx, (code, n), _cpp_view_roots(ctx, parent); copied = false,
+                    source = (_CppValue(parent, array.T, array.owned), _CppValue(r, range.T)))
+    _cpp_is_portable(ctx) || push!(ctx.ownership.views.pointers, code)
+    _CppValue(code, Vector{E}, false)
 end
 # `view(A, :, j)` and `view(A, a:b, j)` of a matrix: a column or a run of one,
-# contiguous in column-major storage, read as `view(v, a:b)` reads a vector
-# (in place in the portable runtime, as a copy in the exception runtime, which
-# misses a later write to the parent: todo `1q9f4ed`) and read-only as it is.
+# contiguous in column-major storage, read in place and read-only as
+# `view(v, a:b)` reads a vector.
 # Every index is checked before anything is read, as Julia's `checkbounds`
 # does: the column must lie in the matrix even when the run is empty (status 3,
 # or `std::out_of_range`). A view across columns (a row, a block, positions or
-# a mask) has no contiguous storage to read in place, and a copy would not see
-# a later write to its parent as Julia's view does, so it is refused.
+# a mask) has no contiguous storage to read in place, so it is refused.
 function _cpp_matrix_view(ctx, args)
     array = _cpp_value(ctx, args[1])
     E = eltype(array.T)
@@ -850,9 +813,9 @@ function _cpp_matrix_view(ctx, args)
     n = _cpp_name!(ctx, :view_length)
     _cpp_line!(ctx, "const int64_t $n = $(lasts[1]) < $(firsts[1]) ? int64_t(0) : $(lasts[1]) - $(firsts[1]) + 1;")
     offset = "($(firsts[2]) - 1) * $(_cpp_array_extent(array, 1)) + $(firsts[1]) - 1"
-    start = "rk_cpp::data_of($(array.code)) + ($n == 0 ? 0 : $offset)"
-    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
-        "std::vector<$type>($start, $start + $n)"
+    code = "rk_cpp::view<$type>{rk_cpp::data_of($(array.code)) + ($n == 0 ? 0 : $offset), $n}"
+    _cpp_took_view!(ctx, (code, n), _cpp_view_roots(ctx, array.code); copied = false)
+    _cpp_is_portable(ctx) || push!(ctx.ownership.views.pointers, code)
     _CppValue(code, Vector{E}, false)
 end
 

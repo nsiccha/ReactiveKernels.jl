@@ -1,0 +1,853 @@
+module CppViewWriteTests
+# What a view reads after a write to its parent, in both C++ runtimes
+# (`src/cpp_views.jl`). Julia's view reads its parent in place. Each program
+# here agrees with native Julia or is refused with a `CppEmissionError` that
+# names the case; none may read an old value or freed storage. The programs run
+# under the address and undefined-behaviour sanitizers where the compiler has
+# them, so a dangling read fails even if the old value is still there.
+# The derivative checks run only when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21
+# Enzyme plugin and clang++-21 and opt-21 are found.
+using ReactiveKernels, Test, Libdl
+using ReactiveKernels: cpp_source, CppEmissionError, @traceable
+
+const V = Vector{Float64}
+
+# A named view, then a write to its parent.
+@kernel range_view(x::V) = begin
+    y = begin
+        a = x .* 1.0
+        w = view(a, 1:2)
+        a[1] = 100.0
+        sum(w)
+    end
+end
+@kernel gather_view(x::V) = begin
+    y = begin
+        a = x .* 1.0
+        w = view(a, [1, 2])
+        a[1] = 100.0
+        sum(w)
+    end
+end
+@kernel written_positions(x::V) = begin
+    y = begin
+        a = x .* 1.0
+        i = [1, 2]
+        w = view(a, i)
+        i[1] = 3
+        sum(w)
+    end
+end
+@kernel column_view(x::V) = begin
+    y = begin
+        B = reshape(x .* 1.0, 3, 1) .+ 0.0
+        w = view(B, :, 1)
+        r = view(B, 2:3, 1)
+        B[2, 1] = 100.0
+        sum(w) + 3.0 * sum(r)
+    end
+end
+@kernel pushed_parent(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        push!(a, 1.0)
+        a[1] = 100.0
+        sum(w)
+    end
+end
+@kernel nested_views(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(view(a, 1:3), 1:2)
+        g = view(view(a, 1:3), [1, 2])
+        h = view(view(a, [3, 1]), 2:2)
+        a[1] = 100.0
+        sum(w) + sum(g) + sum(h)
+    end
+end
+@kernel second_name(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        u = w
+        a[1] = 100.0
+        sum(u) + sum(w)
+    end
+end
+@kernel dotted_writes(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        r = view(a, 2:3)
+        a[1:2] .= 4.0
+        s = sum(w) + sum(r)
+        a .= 5.0
+        s + sum(w) + sum(r)
+    end
+end
+@kernel sorted_parent(x::V) = begin
+    y = begin
+        a = x .* -1.0
+        w = view(a, [1, 2])
+        r = view(a, 1:1)
+        sort!(a)
+        sum(w) + r[1]
+    end
+end
+@kernel port_parent(x::V) = begin
+    a = x .* 1.0
+    w = view(a, 1:2)
+    s = begin
+        a[1] = 100.0
+        sum(a)
+    end
+    y = s + sum(w)
+end
+
+# A view a conditional chooses.
+@kernel chosen_view(x::V) = begin
+    y = begin
+        w = copy(x)
+        p = x[1] > 0 ? view(w, 1:2) : view(w, 2:3)
+        w[1] = 5.0
+        p[1] + w[2]
+    end
+end
+@kernel chosen_gather(x::V) = begin
+    y = begin
+        w = copy(x)
+        p = x[1] > 0 ? view(w, [1, 2]) : view(w, [2, 3])
+        w[1] = 5.0
+        p[1] + w[2]
+    end
+end
+@kernel view_or_array(x::V) = begin
+    y = begin
+        w = copy(x)
+        p = x[1] > 0 ? view(w, 1:2) : zeros(2)
+        sum(p)
+    end
+end
+@kernel view_or_array_written(x::V) = begin
+    y = begin
+        w = copy(x)
+        p = x[1] > 0 ? view(w, 1:2) : zeros(2)
+        w[1] = 5.0
+        sum(p)
+    end
+end
+@kernel written_in_an_arm(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        if x[1] > 0
+            a[1] = 9.0
+        end
+        sum(w)
+    end
+end
+
+# Helpers that write what they also view, or return a view.
+@traceable function write_then_read(w, v)
+    w[1] = 5.0
+    return v[1]
+end
+@traceable add_one!(w) = (w[1] += 1.0; nothing)
+@traceable window(v) = view(v, 1:2)
+@traceable picked(v) = view(v, [1, 2])
+@traceable function own_window(v)
+    a = v .* 2.0
+    a[1] = 7.0
+    return view(a, 1:2)
+end
+@traceable window_or_twice(v) = v[1] > 1.5 ? view(v, 1:2) : v .* 2.0
+@kernel helper_range(x::V) = begin
+    y = begin
+        w = copy(x)
+        write_then_read(w, view(w, 1:2))
+    end
+end
+@kernel helper_gather(x::V) = begin
+    y = begin
+        w = copy(x)
+        write_then_read(w, view(w, [1, 2]))
+    end
+end
+@kernel helper_writes(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        add_one!(a)
+        sum(w)
+    end
+end
+@kernel returned_range(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = window(a)
+        a[1] = 100.0
+        sum(w)
+    end
+end
+@kernel returned_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = picked(a)
+        a[1] = 100.0
+        sum(w)
+    end
+end
+
+# A view that outlives the scope of its parent.
+@kernel escaped_helper(x::V) = begin
+    y = sum(own_window(x))
+end
+@kernel escaped_let(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = let b = x .* 3.0
+            view(b, 1:2)
+        end
+        a[1] = 9.0
+        sum(w) + a[1]
+    end
+end
+@kernel escaped_port(x::V) = begin
+    z = begin
+        a = x .* 2.0
+        view(a, 1:2)
+    end
+    y = sum(z)
+end
+@kernel escaped_either(x::V) = begin
+    y = sum(window_or_twice(x))
+end
+@kernel temporary_parent(x::V) = begin
+    y = begin
+        w = view(x .* 2.0, 1:2)
+        g = view(x .* 2.0, [1, 2])
+        sum(w) + sum(g)
+    end
+end
+@kernel rebound_parent(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        a[1] = 10.0
+        a = x .* 2.0
+        a[2] = 9.0
+        sum(w)
+    end
+end
+@kernel rebound_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        a = x .* 2.0
+        sum(w)
+    end
+end
+
+# Loops.
+@kernel temporary_in_loop(x::V) = begin
+    y = begin
+        w = copy(x)
+        for i in 2:length(w)
+            w[i] = sum(view(w, 1:(i - 1))) + 1.0
+        end
+        w[end]
+    end
+end
+@kernel loop_reads_then_writes(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        s = 0.0
+        for j in 1:2
+            for i in 1:3
+                s += sum(w) + w[1]
+                a[1] += 1.0
+            end
+        end
+        s
+    end
+end
+@kernel while_reads(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        s = 0.0
+        while sum(w) < 9.0
+            s += w[1]
+            a[1] += 1.0
+        end
+        s
+    end
+end
+@kernel view_in_loop(x::V) = begin
+    y = begin
+        a = copy(x)
+        s = 0.0
+        for i in 1:3
+            w = view(a, 1:2)
+            g = view(a, [2, 3])
+            s += sum(w) + sum(g)
+            a = a .* 2.0
+        end
+        s
+    end
+end
+@kernel view_kept_by_loop(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        s = 0.0
+        for i in 1:3
+            b = x .* i
+            w = view(b, 1:2)
+            s += sum(w)
+        end
+        s + sum(w)
+    end
+end
+@kernel over_view(x::V) = begin
+    y = begin
+        a = copy(x)
+        s = 0.0
+        for v in view(a, 1:3)
+            a[3] = 50.0
+            s += v
+        end
+        s
+    end
+end
+@kernel over_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        s = 0.0
+        for v in view(a, [1, 2, 3])
+            a[3] = 50.0
+            s += v
+        end
+        s
+    end
+end
+@kernel comprehension_writes(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        z = [begin
+                 a[1] = t
+                 w[1]
+             end for t in x]
+        sum(z)
+    end
+end
+
+@kernel comprehension_over_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        z = [begin
+                 a[3] = 50.0
+                 v
+             end for v in view(a, [1, 2, 3])]
+        sum(z)
+    end
+end
+# An inner block reads the view again, then assigns the outer local.
+@kernel assigned_after_read(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        a[1] = 9.0
+        s = 0.0
+        if x[3] > 0
+            s += sum(w)
+            w = view(a, [2, 3])
+        end
+        s + sum(w)
+    end
+end
+# A view taken through a name that then holds another array.
+@kernel view_of_itself(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [3, 1, 2])
+        w = view(w, 2:3)
+        s = sum(w)
+        a[1] = 9.0
+        s
+    end
+end
+@kernel view_of_itself_written(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [3, 1, 2])
+        w = view(w, 2:3)
+        a[1] = 9.0
+        sum(w)
+    end
+end
+@kernel last_entries(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [3, 1, 2])
+        a[2] = 9.0
+        a[1] = 8.0
+        w[end] + 10.0 * w[begin + 1] + 100.0 * sum(w[2:end])
+    end
+end
+
+# Other holders of a view.
+@kernel closure_view(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        u = view(a, [2, 1])
+        g = t -> t * w[1] + u[2]
+        a[1] = 100.0
+        g(2.0)
+    end
+end
+@kernel tuple_view(x::V) = begin
+    y = begin
+        a = copy(x)
+        t = (view(a, 1:2), 1.0)
+        a[1] = 100.0
+        t[1][1] + t[2]
+    end
+end
+@kernel tuple_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        t = (view(a, [1, 2]), 1.0)
+        a[1] = 100.0
+        t[1][1] + t[2]
+    end
+end
+@kernel stored_over_array(x::V) = begin
+    y = begin
+        a = copy(x)
+        p = zeros(2)
+        p = view(a, 1:2)
+        a[1] = 100.0
+        sum(p)
+    end
+end
+@kernel transposed_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        r = transpose(w)
+        a[1] = 9.0
+        r * [1.0, 2.0]
+    end
+end
+@kernel reassigned_view(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        s = sum(w)
+        w = view(a, 2:3)
+        a[2] = 9.0
+        s += sum(w)
+        w = view(a, [3, 1])
+        s + sum(w)
+    end
+end
+
+# A name that a view was taken or kept through, then assigned another array.
+@kernel second_name_rebound(x::V) = begin
+    y = begin
+        a = copy(x)
+        b = x .* 2.0
+        w = view(a, [1, 2])
+        u = w
+        w = view(b, [1, 2])
+        a[1] = 9.0
+        sum(u) + sum(w)
+    end
+end
+@kernel kept_before_and_after(x::V) = begin
+    y = begin
+        a = copy(x)
+        p = zeros(2)
+        q = zeros(2)
+        w = view(a, 1:2)
+        p = w
+        a[1] = 9.0
+        q = w
+        sum(p) + 10.0 * sum(q)
+    end
+end
+@kernel rebound_then_written(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        a = x .* 2.0
+        a[1] = 50.0
+        sum(w) + a[1]
+    end
+end
+@kernel literal_parent(x::V) = begin
+    y = begin
+        a = [1.0, 2.0, 3.0]
+        w = view(a, [1, 2])
+        a[1] = x[1]
+        sum(w)
+    end
+end
+@kernel arms_assign_first(x::V) = begin
+    y = begin
+        a = copy(x)
+        if x[1] > 0
+            p = view(a, [1, 2])
+        else
+            p = view(x, [2, 3])
+        end
+        a[1] = 9.0
+        sum(p)
+    end
+end
+
+# A loop that gives an outer local another view: the next run reads that one.
+@kernel refreshed_at_the_end(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        s = 0.0
+        for i in 1:2
+            for j in 1:2
+                s += sum(w)
+                a[1] += 1.0
+                w = view(a, [1, 2])
+            end
+            s += w[1]
+        end
+        s
+    end
+end
+@kernel refreshed_before_a_read(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        s = sum(w)
+        for i in 1:3
+            a[1] += 1.0
+            w = view(a, [1, 2])
+            s += sum(w)
+        end
+        s
+    end
+end
+@kernel taken_for_the_next_run(x::V) = begin
+    y = begin
+        a = copy(x)
+        b = x .* 2.0
+        w = view(b, [1, 2])
+        s = 0.0
+        for i in 1:3
+            a[1] += 1.0
+            s += sum(w)
+            w = view(a, [1, 2])
+        end
+        s
+    end
+end
+@kernel left_in_the_middle(x::V) = begin
+    y = begin
+        a = copy(x)
+        b = x .* 2.0
+        w = view(b, [1, 2])
+        for i in 1:3
+            w = view(a, [1, 2])
+            a[1] += 1.0
+            if i == 2
+                break
+            end
+            w = view(b, [1, 2])
+        end
+        sum(w)
+    end
+end
+@kernel written_through_a_later_name(x::V) = begin
+    y = begin
+        a = copy(x)
+        b = x .* 2.0
+        w = view(a, [1, 2])
+        c = b
+        s = 0.0
+        for i in 1:3
+            s += sum(w)
+            c[1] = 7.0 * i
+            c = a
+        end
+        s
+    end
+end
+
+# Writes that no view sees.
+@kernel unrelated_writes(x::V) = begin
+    y = begin
+        a = copy(x)
+        b = copy(a)
+        w = view(a, [1, 2])
+        out = zeros(2)
+        b[1] = 9.0
+        for i in 1:2
+            out[i] = w[i] * 2.0
+        end
+        sum(out) + b[1]
+    end
+end
+
+const STALE = "read after a write"
+const LOOPED = "a loop reads a view and writes its parent"
+const REASSIGNED = "read after the name of its parent was assigned another array"
+const TUPLE = "tuples containing arrays"
+# Each program with the message that each runtime refuses it with, or
+# `nothing` where it translates.
+const CASES = [
+    # kernel                        exceptions                     portable
+    (:range_view,             nothing,                       nothing),
+    (:gather_view,            nothing,                       nothing),
+    (:written_positions,      nothing,                       nothing),
+    (:column_view,            nothing,                       nothing),
+    (:pushed_parent,          "push!",                       "push!"),
+    (:nested_views,           nothing,                       nothing),
+    (:second_name,            nothing,                       nothing),
+    (:dotted_writes,          nothing,                       nothing),
+    (:sorted_parent,          nothing,                       nothing),
+    (:port_parent,            nothing,                       nothing),
+    (:chosen_view,            nothing,                       nothing),
+    (:chosen_gather,          STALE,                         STALE),
+    (:view_or_array,          nothing,                       nothing),
+    (:view_or_array_written,  STALE,                         nothing),
+    (:written_in_an_arm,      nothing,                       nothing),
+    (:helper_range,           nothing,                       nothing),
+    (:helper_gather,          nothing,                       "also passed a view of it"),
+    (:helper_writes,          nothing,                       nothing),
+    (:returned_range,         nothing,                       nothing),
+    (:returned_gather,        STALE,                         STALE),
+    (:escaped_helper,         nothing,                       nothing),
+    (:escaped_let,            nothing,                       nothing),
+    (:escaped_port,           nothing,                       nothing),
+    (:escaped_either,         nothing,                       nothing),
+    (:temporary_parent,       nothing,                       nothing),
+    (:rebound_parent,         REASSIGNED,                    nothing),
+    (:rebound_gather,         nothing,                       nothing),
+    (:temporary_in_loop,      nothing,                       nothing),
+    (:loop_reads_then_writes, nothing,                       nothing),
+    (:while_reads,            nothing,                       nothing),
+    (:view_in_loop,           nothing,                       nothing),
+    (:view_kept_by_loop,      nothing,                       nothing),
+    (:over_view,              nothing,                       nothing),
+    (:over_gather,            LOOPED,                        LOOPED),
+    (:comprehension_writes,   LOOPED,                        LOOPED),
+    (:comprehension_over_gather, LOOPED,                     LOOPED),
+    (:assigned_after_read,    STALE,                         STALE),
+    (:view_of_itself,         nothing,                       nothing),
+    (:view_of_itself_written, STALE,                         STALE),
+    (:last_entries,           nothing,                       nothing),
+    (:closure_view,           nothing,                       nothing),
+    (:tuple_view,             TUPLE,                         nothing),
+    (:tuple_gather,           TUPLE,                         STALE),
+    (:stored_over_array,      nothing,                       nothing),
+    (:transposed_gather,      nothing,                       nothing),
+    (:reassigned_view,        nothing,                       nothing),
+    (:second_name_rebound,    nothing,                       nothing),
+    (:kept_before_and_after,  nothing,                       nothing),
+    (:rebound_then_written,   nothing,                       nothing),
+    (:literal_parent,         nothing,                       nothing),
+    (:arms_assign_first,      STALE,                         STALE),
+    (:refreshed_at_the_end,   nothing,                       nothing),
+    (:refreshed_before_a_read, nothing,                      nothing),
+    (:taken_for_the_next_run, STALE,                         STALE),
+    (:left_in_the_middle,     STALE,                         STALE),
+    (:written_through_a_later_name, "alias assignment",      nothing),
+    (:unrelated_writes,       nothing,                       nothing),
+]
+kernel(name) = getglobal(CppViewWriteTests, name)
+const INPUTS = ([1.0, 2.0, 3.0], [-0.5, 4.0, 0.25], [2.0, -3.5, 1.5])
+
+# The flags of the sanitizers the compiler can build and run a program with.
+function sanitizers(compiler, dir)
+    flags = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+    write(joinpath(dir, "probe.cpp"), "int main() { return 0; }\n")
+    probe = joinpath(dir, "probe")
+    ok = success(pipeline(`$compiler $flags $probe.cpp -o $probe`; stderr = devnull)) &&
+        success(pipeline(`$probe`; stderr = devnull))
+    ok ? flags : String[]
+end
+
+@testset "C++ views and later writes to their parents: $runtime" for (column, runtime) in
+                                                                      ((2, :exceptions), (3, :portable))
+    translated = Symbol[]
+    for case in CASES
+        name, refusal = case[1], case[column]
+        if refusal === nothing
+            push!(translated, name)
+        else
+            error = try
+                cpp_source(kernel(name); want = :y, runtime)
+                nothing
+            catch e
+                e
+            end
+            @testset "$name is refused" begin
+                @test error isa CppEmissionError
+                @test occursin(refusal, sprint(showerror, error))
+            end
+        end
+    end
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to run the emitted functions"
+        continue
+    end
+    sources = [cpp_source(kernel(name); want = :y, name, runtime) for name in translated]
+    calls = [runtime === :portable ?
+        "{ double out = 0; int status = $name(x, 3, &out); std::printf(\"%d %.17g\\n\", status, out); }" :
+        "std::printf(\"0 %.17g\\n\", $name(x, 3));" for name in translated]
+    # Each call reads an allocation of its own, so a read past it is seen too.
+    program = """
+    $(join(sources, "\n"))
+    #include <cstdio>
+    #include <vector>
+    int main() {
+      const std::vector<std::vector<double>> inputs{$(join(("{" * join(x, ", ") * "}" for x in INPUTS), ", "))};
+      for (const auto& input : inputs) {
+        const double* x = input.data();
+        $(join(calls, "\n    "))
+      }
+    }
+    """
+    mktempdir() do dir
+        file, binary = joinpath(dir, "views.cpp"), joinpath(dir, "views")
+        write(file, program)
+        flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+        run(`$compiler -std=c++17 -O1 $(sanitizers(compiler, dir)) $flags $file -o $binary`)
+        lines = split(chomp(read(addenv(`$binary`, "ASAN_OPTIONS" => "detect_leaks=0"), String)), '\n')
+        @test length(lines) == length(INPUTS) * length(translated)
+        results = Iterators.Stateful(lines)
+        for x in INPUTS, name in translated
+            status, value = split(popfirst!(results))
+            @testset "$name" begin
+                @test status == "0"
+                @test parse(Float64, value) == prepare(kernel(name); want = :y)(copy(x))
+            end
+        end
+    end
+end
+
+# A program that never writes a viewed parent takes each view once.
+@kernel read_only_views(x::V, idx::Vector{Int64}) = begin
+    y = begin
+        a = x .* 2.0
+        w = view(a, idx)
+        s = sum(w)
+        for i in eachindex(w)
+            s += w[i]
+        end
+        a[1] = 0.0
+        s + a[1]
+    end
+end
+@testset "a view is copied again only after a write: $runtime" for runtime in (:exceptions, :portable)
+    source = cpp_source(read_only_views; want = :y, runtime)
+    @test count("rk_current_view", source) == 0
+    @test count("rk_current_view", cpp_source(gather_view; want = :y, runtime)) > 0
+end
+
+# Ordinary derivatives through a view and a write to its parent.
+@kernel range_gradient(q::V) = begin
+    y = begin
+        a = q .* q
+        w = view(a, 1:2)
+        a[1] = q[2] * q[3]
+        sum(w .* w)
+    end
+end
+@kernel gather_gradient(q::V) = begin
+    y = begin
+        a = q .* q
+        w = view(a, [2, 1])
+        s = 0.0
+        for i in 1:2
+            s += w[2] * w[1]
+            a[1] = q[2] * q[3]
+        end
+        s
+    end
+end
+@kernel column_gradient(q::V) = begin
+    y = begin
+        B = reshape(q .* q, 3, 1) .+ 0.0
+        w = view(B, 1:2, 1)
+        B[1, 1] = q[2] * q[3]
+        sum(w .* w)
+    end
+end
+# With a₁ written to q₂q₃: the range and column give (q₂q₃)² + q₂⁴, and the
+# gather q₂²q₁² before the write plus q₂²·q₂q₃ after it.
+squares_gradient(q) = [0.0, 2q[2] * q[3]^2 + 4q[2]^3, 2q[2]^2 * q[3]]
+const GRADIENTS = [
+    (:range_gradient, squares_gradient),
+    (:gather_gradient, q -> [2q[1] * q[2]^2, 2q[2] * q[1]^2 + 3q[2]^2 * q[3], q[2]^3]),
+    (:column_gradient, squares_gradient),
+]
+@testset "derivatives through a view of a written parent: $runtime" for runtime in (:exceptions, :portable)
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
+        continue
+    end
+    # The exception runtime has no gradient entry of its own: Enzyme
+    # differentiates the emitted function as its caller would.
+    sources = [runtime === :portable ? cpp_source(kernel(name); want = :y, name, runtime, gradient = :q) :
+        cpp_source(kernel(name); want = :y, name, runtime) * """
+        extern int enzyme_dup, enzyme_const;
+        template<class R, class... A> R __enzyme_autodiff(void*, A...);
+        extern "C" int $(name)_gradient(const double* q, int64_t n, double* value, double* dq) {
+          *value = $name(q, n);
+          for (int64_t i = 0; i < n; ++i) dq[i] = 0.0;
+          __enzyme_autodiff<void>(reinterpret_cast<void*>($name), enzyme_dup, q, dq, enzyme_const, n);
+          return 0;
+        }
+        """ for (name, _) in GRADIENTS]
+    # One unit each: the declarations above may appear once in a unit.
+    for ((name, derivative), source) in zip(GRADIENTS, sources)
+        mktempdir() do dir
+            file, ll, ell, bc = (joinpath(dir, "view" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
+            write(file, source)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$clang -std=c++17 -O2 -fPIC $flags -S -emit-llvm $file -o $ll`)
+            run(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme,preserve-nvvm-end -S $ll -o $ell`)
+            run(`$opt -passes=default\<O2\> $ell -o $bc`)
+            library = joinpath(dir, "view." * Libdl.dlext)
+            run(`$clang -shared -fPIC $bc -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                entry = Libdl.dlsym(handle, Symbol(name, :_gradient))
+                native = prepare(kernel(name); want = :y)
+                for q in INPUTS
+                    value, dq = Ref(NaN), fill(NaN, 3)
+                    @test ccall(entry, Cint, (Ptr{Float64}, Int64, Ref{Float64}, Ptr{Float64}), q, 3, value, dq) == 0
+                    @test value[] ≈ native(copy(q))
+                    @test dq ≈ derivative(q)
+                    # The closed form is native Julia's own derivative.
+                    h = 1e-6
+                    step(i) = [j == i ? h : 0.0 for j in 1:3]
+                    @test derivative(q) ≈ [(native(q + step(i)) - native(q - step(i))) / 2h for i in 1:3] rtol = 1e-6
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+end

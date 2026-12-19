@@ -84,6 +84,7 @@ function _cpp_ode_rk45(ctx, args)
     # The right-hand side as a C++ function of (t, y), reading the extra
     # arguments from the enclosing scope, translated in a scope of its own.
     t, y = _cpp_name!(ctx, :ode_time), _cpp_name!(ctx, :ode_state)
+    order = ctx.ownership.views.count
     child = _cpp_subcontext(ctx; locals = Dict{Symbol,Any}())
     push!(ctx.stack, "the right-hand side of `rk_ode_rk45_tol`")
     value = _cpp_call(child, rhs, Any[_CppValue(t, Float64), _CppValue(y, Vector{Float64}), args[8:end]...])
@@ -91,7 +92,7 @@ function _cpp_ode_rk45(ctx, args)
         "it returns a `", type(value), "` for (Float64, Vector{Float64}, ...); a vector of real numbers is required")
     pop!(ctx.stack)
     _cpp_line!(child, "return " * value.code * ";")
-    body = _cpp_wrap(ctx, child.lines, value.T; owned = value.owned)
+    body = _cpp_wrap_array(ctx, child.lines, value.T, value.owned, [value.code], order)
     push!(ctx.features, :ode)
     code = "rk_cpp::ode_rk45([&](double $t, rk_cpp::view<double> $y) {\n  return " * body * ";\n}, " *
         y0.code * ", static_cast<double>(" * t0.code * "), " * ts.code *
