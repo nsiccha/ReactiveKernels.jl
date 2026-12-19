@@ -51,6 +51,11 @@ struct SumInput
     first::Int64
     last::Int64
 end
+struct UnsignedSumInput{E}
+    theta::Float64
+    first::E
+    last::E
+end
 struct GatherInput
     x::Ptr{Float64}
     length::Int64
@@ -79,6 +84,10 @@ const COUNTS = (-3, 0, 1, 2, 17)
                          runtime = :portable),
               cpp_source(range_record; want = :result, name = :range_record, types = (Float64, rows),
                          runtime = :portable),
+              cpp_source(range_sum; want = :result, name = :range_sum_u64, types = (Float64, Base.OneTo{UInt64}),
+                         runtime = :portable),
+              cpp_source(range_sum; want = :result, name = :range_sum_u32, types = (Float64, Base.OneTo{UInt32}),
+                         runtime = :portable),
               cpp_source(range_dispatch; want = :result, name = :range_dispatch, types = (Rows,), runtime = :portable)]
     # The caller's record is the one a `UnitRange` HAVE has.
     @test cpp_header(inputs[1]) == cpp_header(range_sum; want = :result, name = :range_sum,
@@ -88,8 +97,6 @@ const COUNTS = (-3, 0, 1, 2, 17)
     @test cpp_source(oneto_untyped; want = :result, types = (Int64,)) isa AbstractString
     @test_throws r"`Base.OneTo` of a Int32 is not translated yet" cpp_source(oneto_untyped; want = :result,
         types = (Int32,))
-    @test_throws r"unsupported aggregate ABI type Base.OneTo\{UInt64\}" cpp_source(range_sum; want = :result,
-        types = (Float64, Base.OneTo{UInt64}), runtime = :portable)
 
     compiler = Sys.which("c++")
     if compiler === nothing
@@ -110,6 +117,9 @@ const COUNTS = (-3, 0, 1, 2, 17)
             write(source, join(sources, "\n"))
             flags = runtime === :portable ? ["-fno-exceptions"] : String[]
             run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $source -o $library`)
+            # Clang refuses a narrowing endpoint that GCC only warns about.
+            clang = Sys.which("clang++")
+            clang === nothing || run(`$clang -std=c++17 -fsyntax-only $flags $source`)
             handle = Libdl.dlopen(library)
             try
                 entry(name) = Libdl.dlsym(handle, name)
@@ -166,6 +176,14 @@ const COUNTS = (-3, 0, 1, 2, 17)
                     status, value = call(:range_sum, SumInput(1.5, first, last))
                     @test status == 1 && isnan(value)
                 end
+                # Unsigned endpoints convert to the runtime's `int64_t`, checked.
+                for (E, name) in ((UInt64, :range_sum_u64), (UInt32, :range_sum_u32))
+                    for n in (0, 1, 17)
+                        @test call(name, UnsignedSumInput{E}(1.5, 1, n)) == (0, 1.5 * sum(Base.OneTo(E(n))))
+                    end
+                    @test call(name, UnsignedSumInput{E}(1.5, 2, 5))[1] == 1
+                end
+                @test call(:range_sum_u64, UnsignedSumInput{UInt64}(1.5, 1, typemax(UInt64)))[1] == 7
             finally
                 Libdl.dlclose(handle)
             end

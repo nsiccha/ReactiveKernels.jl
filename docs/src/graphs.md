@@ -148,6 +148,32 @@ gets its own values and leaves `score` unbound. Supply trusted, stateless
 definitions. The constructor rejects Julia macros and `try` blocks that
 require Julia's own lowering.
 
+Use `kernel_from_expr` instead when a definition can also contain named methods.
+It returns a `KernelSpec` for a function graph and a kernel object for a
+definition with pure methods. Pass the object to the next build as a binding:
+
+```@example graphs
+child_definition = :(child(input) = begin
+    scaled = gain * input
+    value() = scaled + offset
+end)
+child_graph = kernel_from_expr(child_definition; mod = @__MODULE__,
+                               bindings = (; gain = 2.0, offset = 1.0))
+entry_definition = :(entry(input) = child(input).value())
+entry_graph = kernel_from_expr(entry_definition; mod = @__MODULE__,
+                               bindings = (; child = child_graph))
+prepare(entry_graph)(3.0)  # 7.0
+```
+
+The call to `value()` becomes part of the graph during construction. Neither
+`child` nor `entry` is installed in the module. For calls on numeric object
+values outside a graph, define the object with `@kernel` instead: those
+calls use Julia methods installed at the definition site.
+
+Both constructors look up every global name in `mod`, `plate` and `scan`
+included. Pass a module with `using ReactiveKernels` when a definition
+contains either one; otherwise construction raises `ArgumentError`.
+
 ## Boundary
 
 `have` selects supplied values; `want` selects results. A value computed in one

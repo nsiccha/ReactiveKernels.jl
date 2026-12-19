@@ -10,7 +10,7 @@ _cpp_abi_parts_type(T) = NamedTuple{(:re, :im),Tuple{T,T}}
 # matrix it represents, which is what its storage holds (cpp_linalg.jl).
 _cpp_abi_is_dense(T) = T isa DataType && T <: Union{LowerTriangular,UpperTriangular,Symmetric}
 # A unit range crosses by its endpoints.
-_cpp_abi_is_range(T) = T <: Union{UnitRange{<:Integer},Base.OneTo{<:Signed}}
+_cpp_abi_is_range(T) = T <: Union{UnitRange{<:Integer},Base.OneTo{<:Integer}}
 function _cpp_abi_wire_type(T)
     T === Nothing && return Tuple{}
     # A categorical label crosses as its number or text, a column as the
@@ -57,10 +57,15 @@ function _cpp_abi_decode(ctx, T, value)
         end
         return _cpp_call(ctx, complex, parts)
     elseif _cpp_abi_is_range(T)
+        # The range holds `int64_t` endpoints. Only a `UInt64` may not fit:
+        # its conversion is checked, as `Int64(x)` is.
+        E = eltype(T)
         first, last = (_cpp_abi_part(ctx, value, i) for i in 1:2)
+        E === UInt64 && ((first, last) = (_cpp_call(ctx, Int64, Any[x]) for x in (first, last)))
         # A `Base.OneTo` stores only its stop: endpoints it cannot have are an
         # invalid input, not a range of another type.
-        T <: Base.OneTo && _cpp_guard!(ctx, "$(first.code) != 1 || $(last.code) < 0", 1, "")
+        T <: Base.OneTo && _cpp_guard!(ctx,
+            "$(first.code) != 1" * (E <: Signed ? " || $(last.code) < 0" : ""), 1, "")
         return _CppValue("rk_cpp::range{$(first.code), $(last.code)}", T)
     elseif _cpp_is_record(T)
         value = _cpp_held_record(ctx, value)
@@ -89,8 +94,11 @@ function _cpp_abi_encode(ctx, value)
     elseif _cpp_abi_is_range(T)
         name = _cpp_name!(ctx, :range_result)
         _cpp_line!(ctx, "auto $name = $(value.code);")
+        # The endpoints are values of the element type, held as `int64_t`.
+        E = eltype(T)
+        convert(code) = E === Int64 ? code : "static_cast<$(_cpp_type(E))>($code)"
         return _cpp_abi_named((:first, :last),
-            [_CppValue("$name.$field", eltype(T)) for field in (:first, :last)])
+            [_CppValue(convert("$name.$field"), E) for field in (:first, :last)])
     elseif _cpp_is_record(T)
         held = _cpp_held_record(ctx, value)
         parts = [_cpp_abi_encode(ctx, _cpp_abi_part(ctx, held, i)) for i in eachindex(_cpp_record_types(T))]

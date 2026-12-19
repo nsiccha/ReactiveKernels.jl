@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.140
+## 0.2.145
 
 - `cpp_source` translates `Base.OneTo(n)` of an `Int64` as the unit range
   `1:n` (empty, with the stop 0, for a negative `n`), in loops, plates,
@@ -33,6 +33,62 @@ are recorded in the git history only.
 - `jax_source` translates `Base.OneTo(n)` as `1:n` too: in loops, generators
   and comprehensions, as a plate's domain, and as a value. It stopped with
   `JAXEmissionError`; a `Base.OneTo` HAVE already translated.
+
+## 0.2.144
+
+- A `UnitRange{UInt64}` input of portable C++ compiles with Clang, and an
+  endpoint above `typemax(Int64)` is an inexact conversion (status 7). Before,
+  Clang refused the generated source, and a GCC build read such an endpoint as
+  a negative number. A record that returns a unit range of `Int32`, `UInt32`
+  or `UInt64` also compiles with Clang now. See
+  [Aggregate C records](docs/src/cpp-aggregate.md).
+
+## 0.2.143
+
+- `cpp_source` and `cpp_entry` give a power of two floats the type Julia
+  gives it: a `Float32` to a `Float64`, also as `.^`, is a `Float64`. It took
+  the type of the base, so `2.0f0^0.5` came back rounded to single precision
+  with no error. An integer exponent still keeps the type of the base. A
+  negative float to a NaN power is NaN, as in Julia, where the generated code
+  reported a domain error. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
+## 0.2.142
+
+- `kernel_from_expr(definition; mod, bindings)` builds either a function graph or
+  a pure object with named endpoints from a Julia expression, without installing
+  definitions. Pass the object as a binding to splice `child(x).value()` into
+  another graph. `KernelSpec(definition; mod, bindings)` still requires a
+  function graph.
+
+## 0.2.141
+
+- `cpp_source` translates `similar(A)`, `similar(A, T)`, `similar(A, dims...)`
+  and `similar(A, T, dims...)` of a numerical vector, range or matrix, with
+  integer extents or one tuple of them: a new array, as
+  `Array{T}(undef, dims...)` already was. It also translates SpecialFunctions'
+  `logabsgamma` and `logabsbeta` of `Float64`, `Float32` or integer operands,
+  and with them `logbeta` and `beta`, which call `logabsbeta`. Above 8 the
+  larger operand keeps SpecialFunctions' own formula, so two large log-gammas
+  never cancel. `similar` and `logbeta` raised `CppEmissionError` before
+  (snag `cpp-source-simil-969733fe`). See
+  [C++ special functions](docs/src/cpp-special-functions.md).
+- `cpp_source` translates a splat `f(xs...)` whose `xs` is a tuple or named
+  tuple: its values are arguments in place, and `xs` is evaluated once. A
+  splatted vector is still refused, because its length is data. `promote` of
+  real numbers translates too, and so does a destructuring assignment
+  `(a, b) = f(x)` in a plain helper read from its lowered code.
+
+## 0.2.140
+
+- `cpp_source` and `cpp_entry` translate a power of two integers, such as
+  `modes[1]^2`, `2^depth` or `v .^ 2`, in both C++ runtimes, with Julia's
+  values: the result has the type of the base and wraps in it. A negative
+  exponent of an integer base is Julia's `DomainError` (portable status 4),
+  unless the base or its negation is one; a negative literal, as in `x^-2`,
+  gives a float. Before, these raised `CppEmissionError`. A negative float to
+  an odd integer power past 2^53 keeps its sign. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
 
 ## 0.2.139
 

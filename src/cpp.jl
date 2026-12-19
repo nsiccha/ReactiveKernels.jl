@@ -2277,6 +2277,11 @@ function _cpp_expr(ctx, ex)
             elseif x isa Expr && x.head === :kw
                 push!(keywords, _cpp_keyword_argument(ctx, x))
                 continue
+            elseif Meta.isexpr(x, :..., 1)
+                spread = _cpp_splat!(ctx, x)
+                spread isa Vector || return _cpp_bottom!(ctx, spread)
+                append!(args, spread)
+                continue
             end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
             value = _cpp_bind_argument!(ctx, x, takes || provisional, fields)
@@ -2288,8 +2293,13 @@ function _cpp_expr(ctx, ex)
             writable = _cpp_dotted_writable(ctx, ex, f, args)
             result = try
                 deferred = f === cumsum && ex in ctx.ownership.deferrable ? _cpp_cumsum_deferred(ctx, args) : nothing
-                deferred !== nothing ? deferred :
+                if f === (^) && _kernel_literal_power(ex.args[1], @view ex.args[2:end])
+                    _cpp_literal_pow(ctx, f, args[1], Val(ex.args[3]))
+                elseif deferred !== nothing
+                    deferred
+                else
                     isempty(writable) ? _cpp_call(ctx, f, args) : _cpp_materialize(ctx, only(args); writable)
+                end
             finally
                 _cpp_end_pending!(ctx, pending)
             end
@@ -3111,9 +3121,14 @@ function _cpp_call(ctx, f, args)
     elseif f === LogExpFunctions.log1mexp
         return _cpp_log1mexp(ctx, args)
     elseif f === ^
-        values = _cpp_value.(Ref(ctx), args)
-        values[1].T <: AbstractFloat || _cpp_error(ctx, "integer exponentiation is not translated yet")
-        return _CppValue("rk_cpp::power(" * join((v.code for v in values), ", ") * ")", values[1].T)
+        base, exponent = _cpp_value.(Ref(ctx), args)
+        base.T <: AbstractFloat ||
+            (base.T in _CPP_SCALAR_TYPES && exponent.T in _CPP_SCALAR_TYPES && exponent.T <: Integer) ||
+            _cpp_error(ctx, "power of ", base.T, " by ", exponent.T, " is not translated yet")
+        # Julia promotes two floats first; an integer exponent keeps the base's type.
+        T = exponent.T <: AbstractFloat ? promote_type(base.T, exponent.T) : base.T
+        code = T === base.T ? base.code : "static_cast<$(_cpp_type(T))>($(base.code))"
+        return _CppValue("rk_cpp::power($code, $(exponent.code))", T)
     elseif f in (min, max)
         values = _cpp_value.(Ref(ctx), args)
         # Julia converts each operand to the promoted type, so a negative
@@ -3425,6 +3440,20 @@ end
 
 # A call argument translated into a local of its own (`_cpp_argument!`).
 _cpp_bind_argument!(ctx, x, takes, fields = nothing) = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes, fields)
+
+# The arguments a splat `xs...` passes: `xs`, evaluated once where it stands, is
+# a tuple or named tuple, whose type fixes how many values it has, and each is
+# an argument. A vector's length is data, and a C++ call takes a fixed number
+# of arguments. Returns `xs` itself where its evaluation always throws.
+function _cpp_splat!(ctx, x)
+    value = _cpp_value(ctx, _cpp_bind_argument!(ctx, x.args[1], false))
+    _cpp_is_bottom(value) && return value
+    value.T <: Union{Tuple,NamedTuple} && !Base.isvatuple(value.T) || _cpp_error(ctx, "the splat `", x, "` of a ",
+        value.T, " is not translated: how many arguments it passes must be known from its type, as a tuple's is")
+    # An empty tuple passes nothing; C++ warns of a local nothing reads.
+    fieldcount(value.T) == 0 && _cpp_line!(ctx, "static_cast<void>(" * value.code * ");")
+    Any[_cpp_argument!(ctx, _cpp_destructure_element(ctx, value, i), false) for i in 1:fieldcount(value.T)]
+end
 
 # One keyword argument of a call as `name => expression`: `k = v`, or `k`
 # for `k = k`.
@@ -4310,6 +4339,43 @@ _cpp_inline_hint() = raw"""
 #endif
 """
 
+function _cpp_power_runtime(portable)
+    prefix = portable ? "RK_CPP_ALWAYS_INLINE " : ""
+    context = portable ? "context& ctx, " : ""
+    check = portable ? "  if (RK_CPP_UNLIKELY(ctx.error)) return BaseType{};\n" : ""
+    failure = portable ? "ctx.error = 4; return BaseType{};" : "throw std::domain_error(\"RK power domain\");"
+    """
+    template<class BaseType, class Exponent> $(prefix)BaseType power($(context)BaseType base, Exponent exponent) {
+    $(check)  if constexpr (std::is_integral<BaseType>::value) {
+        if constexpr (std::is_signed<Exponent>::value) {
+          if (exponent < 0) {
+            if (base == BaseType(1)) return base;
+            if (base == BaseType(-1)) return (exponent & 1) ? base : BaseType(1);
+            $failure
+          }
+        }
+        BaseType result = 1;
+        while (exponent != 0) {
+          if (exponent & 1) result = multiply<BaseType>(result, base);
+          exponent >>= 1;
+          if (exponent != 0) base = multiply<BaseType>(base, base);
+        }
+        return result;
+      } else {
+        if constexpr (std::is_integral<Exponent>::value) {
+          // std::pow takes the exponent as a double, which rounds an odd one
+          // past 2^53 to an even one and would lose the sign of the base.
+          if ((exponent & 1) && std::abs(static_cast<double>(exponent)) >= 9007199254740992.0 && std::signbit(base))
+            return -std::pow(-base, exponent);
+        } else if (RK_CPP_UNLIKELY(base < 0 && std::trunc(exponent) != exponent && !std::isnan(exponent))) {
+          $failure
+        }
+        return std::pow(base, exponent);
+      }
+    }
+    """
+end
+
 _cpp_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_RUNTIME_HPP
@@ -4389,10 +4455,7 @@ template<class T, class U> T convert_integer(U x) {
   }
   return static_cast<T>(x);
 }
-template<class T, class U> T power(T x, U y) {
-  if (x < 0 && std::trunc(y) != y) throw std::domain_error("RK power domain");
-  return std::pow(x, y);
-}
+""" * _cpp_power_runtime(false) * raw"""
 template<class T> T min(std::initializer_list<T> args) {
   auto it = args.begin(); T value = *it++;
   for (; it != args.end(); ++it) {

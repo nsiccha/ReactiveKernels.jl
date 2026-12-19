@@ -518,11 +518,7 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE T convert_integer(context& ctx, 
   }
   return static_cast<T>(x);
 }
-template<class T, class U> RK_CPP_ALWAYS_INLINE T power(context& ctx, T x, U y) {
-  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
-  if (RK_CPP_UNLIKELY(x < 0 && std::trunc(y) != y)) { ctx.error = 4; return T{}; }
-  return std::pow(x, y);
-}
+""" * _cpp_power_runtime(true) * raw"""
 template<class T> RK_CPP_ALWAYS_INLINE auto log(context& ctx, T x) {
   using R = decltype(std::log(x));
   if (RK_CPP_UNLIKELY(ctx.error)) return R{};

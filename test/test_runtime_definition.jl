@@ -139,6 +139,164 @@ end
     @test derivative(positive.kernel, -4.0) == -1.0
 end
 
+@kernel reference_child(data, gain) = begin
+    values = ReactiveKernels.scan(data; init = 0.0) do carry, value
+        next = carry + gain * value
+        (next, next)
+    end
+    locations() = values
+end
+
+@kernel reference_entry(data, gain) = begin
+    values = reference_child(data, gain).locations()
+    return values
+end
+
+function immediate_object(definition, adapter, data, gain)
+    before = RK._construction_evaluations()
+    world = Base.get_world_counter()
+    child = kernel_from_expr(definition; mod = @__MODULE__)
+    entry = kernel_from_expr(adapter; mod = Provider, bindings = (; child))
+    kernel = prepare(entry)
+    values = kernel(data, gain)
+    total = prepare(kernel_from_expr(:(total(data, gain) = sum(entry(data, gain)));
+                                 mod = Provider, bindings = (; entry)))
+    @test Base.get_world_counter() == world
+    @test RK._construction_evaluations() == before
+    gradient = only(Enzyme.autodiff(Enzyme.Reverse, total, Enzyme.Active,
+                                    Enzyme.Const(data), Enzyme.Active(gain)))
+    (; child, entry, values, gradient)
+end
+
+@testset "kernel_from_expr splices a runtime object's endpoint in the same world" begin
+    definition = :(accumulated(data, gain) = begin
+        values = ReactiveKernels.scan(data; init = 0.0) do carry, value
+            next = carry + gain * value
+            (next, next)
+        end
+        locations() = values
+    end)
+    adapter = :(entry(data, gain) = begin
+        values = child(data, gain).locations()
+        return values
+    end)
+    data = [1.0, 2.0, 3.0]
+    result = immediate_object(definition, adapter, data, 0.5)
+    @test result.entry isa KernelSpec
+    @test result.values == prepare(reference_entry)(data, 0.5) == [0.5, 1.5, 3.0]
+    @test result.gradient == (nothing, 10.0)
+    @test prepare(result.child.locations)(data, 0.5) == result.values
+    @test !isdefined(@__MODULE__, :accumulated)
+    @test !isdefined(Provider, :entry)
+    @test_throws ArgumentError KernelSpec(definition; mod = @__MODULE__)
+end
+
+@testset "runtime object captures are per build, distinct from child ports" begin
+    definition = :(scaled(input) = begin
+        base = input * scale
+        value() = base + offset
+        function shifted(delta)
+            value() + delta
+        end
+    end)
+    make(scale, offset) = kernel_from_expr(definition; mod = Provider, bindings = (; scale, offset))
+    first_object = make(2.0, 3.0)
+    second_object = make(4.0, 5.0)
+    @test prepare(second_object.value)(2.0) == 13.0
+    @test prepare(first_object.value)(2.0) == 7.0
+    @test prepare(first_object.shifted)(2.0, 4.0) == 11.0
+    wrapper = kernel_from_expr(:(wrapper(source, input) = begin
+        output() = source.value(input) + offset
+    end); mod = Provider, bindings = (; offset = 10.0))
+    @test prepare(wrapper(first_object).output)(2.0) == 17.0
+    @test prepare(wrapper(second_object).output)(2.0) == 23.0
+    @test !isdefined(Provider, :scaled)
+end
+
+@testset "a runtime endpoint reads other endpoints as the macro's does" begin
+    inverse = kernel_from_expr(:(shift(loc) = begin
+        shifted(x) = x - loc
+        inv(shifted, z) = z + loc
+        back(p) = inv(shifted, p)
+        lazy(p) = p > 0 ? inv(shifted, p) : 0.0
+    end); mod = Provider)
+    @test prepare(inverse.back)(1.0, 5.0) == 6.0
+    @test prepare(inverse.lazy)(1.0, 5.0) == 6.0
+    @test prepare(inverse.lazy)(1.0, -5.0) == 0.0
+
+    child = kernel_from_expr(:(child(x, gain) = begin
+        scaled = gain * x
+        value() = scaled
+    end); mod = Provider)
+    parent = kernel_from_expr(:(parent(x, gain) = begin
+        moved = x + 1.0
+        twice() = 2 * child(moved, gain).value()
+        sibling() = twice() + moved
+        plus(delta) = scale * moved + delta
+        guarded(delta) = delta > 0 ? plus(2 * delta) + twice() : moved
+    end); mod = Provider, bindings = (; child, scale = 3.0))
+    @test prepare(parent.twice)(3.0, 2.0) == 16.0
+    @test prepare(parent.sibling)(3.0, 2.0) == 20.0
+    # A callee read inside a branch is prepared once per build and captured.
+    @test prepare(parent.guarded)(3.0, 2.0, 1.0) == 30.0
+    @test prepare(parent.guarded)(3.0, 2.0, -1.0) == 4.0
+end
+
+@kernel reference_cells(data, gain) = plate(data) do value
+    scaled = gain * value
+    scaled * scaled + 1.0
+end
+@kernel reference_steps(data, gain) = scan(data; init = 0.0) do carry, value
+    scaled = gain * value
+    next = carry + scaled * scaled + 1.0
+    (next, next)
+end
+
+# Build every definition in a world entered before construction.
+function immediate_kernels(definitions; mod, bindings)
+    before = (Base.get_world_counter(), RK._construction_evaluations())
+    kernels = map(d -> prepare(kernel_from_expr(d; mod, bindings)), definitions)
+    @test (Base.get_world_counter(), RK._construction_evaluations()) == before
+    kernels
+end
+
+@testset "runtime plates and scans call bound graphs and object endpoints" begin
+    square = KernelSpec(:(square(value) = value * value); mod = Provider)
+    child = kernel_from_expr(:(child(value, gain) = begin
+        scaled = gain * value
+        shifted() = scaled * scaled + 1.0
+    end); mod = Provider)
+    bindings = (; square, child)
+    cells = (:(cells(data, gain) = plate(data) do value
+                 square(gain * value) + 1.0
+             end),
+             :(cells(data, gain) = plate(data) do value
+                 child(value, gain).shifted()
+             end))
+    steps = (:(steps(data, gain) = scan(data; init = 0.0) do carry, value
+                 next = carry + square(gain * value) + 1.0
+                 (next, next)
+             end),
+             :(steps(data, gain) = scan(data; init = 0.0) do carry, value
+                 next = carry + child(value, gain).shifted()
+                 (next, next)
+             end))
+    kernels = map((cells, steps)) do definitions
+        immediate_kernels(definitions; mod = @__MODULE__, bindings)
+    end
+    data = [1.0, 2.0, 3.0]
+    total(kernel, data, gain) = sum(kernel(data, gain))
+    gradient(kernel) = last(only(Enzyme.autodiff(Enzyme.Reverse, total, Enzyme.Active,
+        Enzyme.Const(kernel), Enzyme.Const(data), Enzyme.Active(2.0))))
+    for (reference, group) in zip((reference_cells, reference_steps), kernels)
+        expected = prepare(reference)
+        for kernel in group
+            @test kernel(data, 2.0) == expected(data, 2.0)
+            @test gradient(kernel) == gradient(expected)
+        end
+    end
+end
+
 @testset "unsupported runtime syntax never falls back to evaluation" begin
     before = RK._construction_evaluations()
     # RK consumes graph annotations as syntax. Neither a recipe nor a default
@@ -156,6 +314,11 @@ end
     end
     @test_throws ArgumentError KernelSpec(:(score(x) = try x catch; y end);
                                           mod = Provider, bindings = (; y = 1))
+    for definition in (:(score(input) = begin output() = @touch() end),
+                       :(score(input) = begin base = @touch(); output() = base end),
+                       :(score(input) = begin output() = try input catch; 0 end end))
+        @test_throws ArgumentError kernel_from_expr(definition; mod = Provider)
+    end
     @test RK._construction_evaluations() == before
     @test iszero(Provider.expansions[])
     @test !isdefined(Provider, :score)

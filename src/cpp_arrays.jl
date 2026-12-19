@@ -734,11 +734,12 @@ function _cpp_zero_array(ctx, value)
     E = eltype(value.T)
     E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "zero of a ", value.T, " is not translated yet; ",
         "zero of a numerical vector or matrix is")
+    _cpp_call(ctx, zeros, Any[E, _cpp_shape!(ctx, value)...])
+end
+# The extents of a vector or matrix, each a runtime value, for an allocation.
+function _cpp_shape!(ctx, value)
     value = _cpp_matrix_operand!(ctx, value)
-    dims = value.T <: AbstractMatrix ?
-        Any[_CppValue("rk_cpp::size($(value.code), int64_t($d))", Int64) for d in 1:2] :
-        Any[_CppValue("rk_cpp::length($(value.code))", Int64)]
-    _cpp_call(ctx, zeros, Any[E, dims...])
+    Any[_CppValue(_cpp_array_extent(value, d), Int64) for d in 1:ndims(value.T)]
 end
 
 # `view(v, a:b)` of a vector: its contiguous elements `a` to `b`, read in
