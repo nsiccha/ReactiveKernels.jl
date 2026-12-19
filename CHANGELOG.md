@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.147
+## 0.2.149
 
 - Concatenating more than 32 operands, such as `hcat` of a design matrix's 33
   columns, `vcat`, a matrix literal or a vector literal, no longer dispatches
@@ -31,6 +31,26 @@ are recorded in the git history only.
   Julia leaves a splat of more than 32 operands a call dispatched at run time;
   the operands are now passed one by one. Results are unchanged (snag
   `rkbrmi-large-pro-61552a70`).
+
+## 0.2.148
+
+- `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++
+  runtimes, as `view(v, 1:length(v))`. A vector read as one row,
+  `reshape(view(v, :), 1, length(v))`, translates too. Before, the `:` raised
+  `CppEmissionError`. See [C++ arrays](docs/src/cpp-arrays.md).
+
+## 0.2.147
+
+- `cpp_source` and `cpp_entry` translate
+  `ReactiveKernels._runtime_check(valid, failure)` in both C++ runtimes, for
+  every exception type a `throw` translates. A false or `NaN`-comparing
+  predicate gives `failure`'s status in `:portable` (1 for an `ArgumentError`,
+  11 for a `ReactiveKernels.FactorizationFailure`) and throws its C++
+  exception in `:exceptions`; a true one does nothing. Before, the call raised
+  `CppEmissionError`. See [C++ source](docs/src/cpp.md).
+- The exception runtime builds an exception with a literal message where it
+  throws it. A check whose exception is passed to it, or to a helper, allocates
+  nothing when it passes.
 
 ## 0.2.146
 

@@ -187,11 +187,13 @@ port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
     failure_status(source) = match(r"auto (\w+) = (\d+);\n\s*auto \w+ = rk_cpp::linalg_cholesky<double>\(rk_context, \w+, \1\);",
                                    source)[2]
     @test failure_status(portable) == "11" && failure_status(before) == "1"
-    # An authored throw (C++ translates no direct `_runtime_check` call).
+    # An authored throw, and the same failure of a direct `_runtime_check`.
     pivots = [cpp_source(thrown_pivot; want = :total, name = :pivot, runtime)
               for runtime in (:portable, :exceptions)]
+    checked = [cpp_source(checked_pivot_density; want = :total, name = :checked, runtime)
+               for runtime in (:portable, :exceptions)]
     @test occursin(r"auto \w+ = 11;", pivots[1])
-    @test occursin("= rk_cpp::factorization_failure(", pivots[2]) &&
+    @test occursin("throw rk_cpp::factorization_failure(", pivots[2]) &&
           occursin("struct numerical_failure : std::runtime_error", pivots[2]) &&
           occursin("struct factorization_failure : numerical_failure", pivots[2])
     # Only a translation that throws one defines the exception runtime's types.
@@ -206,7 +208,7 @@ port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
     mktempdir() do dir
         file = joinpath(dir, "portable.cpp")
         library = joinpath(dir, "portable." * Libdl.dlext)
-        write(file, join([portable, before, pivots[1]], "\n"))
+        write(file, join([portable, before, pivots[1], checked[1]], "\n"))
         run(`$compiler -std=c++17 -O2 -fPIC -shared -fno-exceptions -isystem $EIGEN_INCLUDE $file -o $library`)
         handle = Libdl.dlopen(library)
         call(name, args...) = GC.@preserve args begin
@@ -223,11 +225,13 @@ port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
             @test first(call(:factored, u, Y, E, J)) == 11
             @test first(call(:before, u, Y, E, J)) == 1
         end
-        f = Libdl.dlsym(handle, :pivot)
-        out = Ref(NaN)
-        @test ccall(f, Cint, (Cdouble, Ptr{Cdouble}), -0.5, out) == 0
-        @test out[] ≈ log(1 - exp(-0.5)) - 0.25
-        @test ccall(f, Cint, (Cdouble, Ptr{Cdouble}), 0.5, out) == 11
+        for name in (:pivot, :checked)
+            f = Libdl.dlsym(handle, name)
+            out = Ref(NaN)
+            @test ccall(f, Cint, (Cdouble, Ptr{Cdouble}), -0.5, out) == 0
+            @test out[] ≈ log(1 - exp(-0.5)) - 0.25
+            @test ccall(f, Cint, (Cdouble, Ptr{Cdouble}), 0.5, out) == 11
+        end
         Libdl.dlclose(handle)
     end
     mktempdir() do dir
@@ -236,24 +240,28 @@ port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
         driver = raw"""
             #include <cstring>
             // A caller that rejects a numerical failure catches its base type.
-            extern "C" double rejecting(double x, int* kind) {
+            template<class F> double rejected(F f, double x, int* kind) {
               *kind = 0;
-              try { return pivot(x); }
+              try { return f(x); }
               catch (const rk_cpp::numerical_failure& e) {
                 *kind = std::strcmp(e.what(), "the pivot is not positive") == 0 ? 11 : -1;
                 return -std::numeric_limits<double>::infinity();
               }
             }
+            extern "C" double rejecting(double x, int* kind) { return rejected(pivot, x, kind); }
+            extern "C" double rejecting_check(double x, int* kind) { return rejected(checked, x, kind); }
             """
-        write(file, join([pivots[2], driver], "\n"))
+        write(file, join([pivots[2], checked[2], driver], "\n"))
         run(`$compiler -std=c++17 -O2 -fPIC -shared $file -o $library`)
         handle = Libdl.dlopen(library)
-        kind = Ref(Cint(-2))
-        f = Libdl.dlsym(handle, :rejecting)
-        @test ccall(f, Cdouble, (Cdouble, Ptr{Cint}), -0.5, kind) ≈ log(1 - exp(-0.5)) - 0.25
-        @test kind[] == 0
-        @test ccall(f, Cdouble, (Cdouble, Ptr{Cint}), 0.5, kind) == -Inf
-        @test kind[] == 11
+        for name in (:rejecting, :rejecting_check)
+            kind = Ref(Cint(-2))
+            f = Libdl.dlsym(handle, name)
+            @test ccall(f, Cdouble, (Cdouble, Ptr{Cint}), -0.5, kind) ≈ log(1 - exp(-0.5)) - 0.25
+            @test kind[] == 0
+            @test ccall(f, Cdouble, (Cdouble, Ptr{Cint}), 0.5, kind) == -Inf
+            @test kind[] == 11
+        end
         Libdl.dlclose(handle)
     end
 end

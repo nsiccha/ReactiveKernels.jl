@@ -228,4 +228,74 @@ end
     end
 end
 
+# `view(v, :)`, the whole vector (snag `cpp-source-of-vi-4c2db64f`), of an input
+# and of an array the kernel computes.
+@kernel whole_sum(x::Vector{Float64}) = begin
+    y = sum(view(x, :))
+end
+
+@kernel whole_computed(x::Vector{Float64}) = begin
+    y = sum(abs2, view(x .- 1.0, :)) + sum(view(view(x, :), 1:min(2, length(x))))
+end
+
+# The view reads its parent in place, so it sees the later write.
+@kernel whole_parent_written(x::Vector{Float64}) = begin
+    y = begin
+        a = x .* 1.0
+        w = view(a, :)
+        for i in eachindex(a)
+            a[i] = a[i] + 100.0
+        end
+        sum(w)
+    end
+end
+
+@kernel whole_write(x::Vector{Float64}) = begin
+    y = begin
+        w = view(x, :)
+        w[1] = 0.0
+        sum(w)
+    end
+end
+
+@testset "C++ view of a whole vector" begin
+    for runtime in (:portable, :exceptions)
+        @test_throws r"writing a borrowed input is not permitted" cpp_source(whole_write; want=:y, runtime)
+    end
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to call the emitted functions"
+        return
+    end
+    # The exception runtime copies a view (docs/src/cpp-arrays.md), so only the
+    # portable runtime sees a later write to the parent.
+    both = (:whole_sum => whole_sum, :whole_computed => whole_computed)
+    @testset "$runtime" for (runtime, kernels) in
+            (:portable => (both..., :whole_parent_written => whole_parent_written), :exceptions => both)
+        portable = runtime === :portable
+        mktempdir() do dir
+            file, library = joinpath(dir, "whole.cpp"), joinpath(dir, "whole." * Libdl.dlext)
+            write(file, join((cpp_source(kernel; want=:y, name, runtime) for (name, kernel) in kernels), "\n"))
+            flags = portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O1 -Wall -Wextra -Werror -fPIC -shared $flags $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for (name, kernel) in kernels, n in (0, 1, 2, 5, 300)
+                    x = collect(range(-1.25; step=0.5, length=n))
+                    saved, f, out = copy(x), Libdl.dlsym(handle, name), Ref(NaN)
+                    if portable
+                        @test ccall(f, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}), x, n, out) == 0
+                    else
+                        out[] = ccall(f, Cdouble, (Ptr{Cdouble}, Int64), x, n)
+                    end
+                    @test out[] ≈ prepare(kernel; want=:y)(x)
+                    @test x == saved
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
 end
