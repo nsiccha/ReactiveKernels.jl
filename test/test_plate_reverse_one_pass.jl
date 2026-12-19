@@ -862,6 +862,16 @@ gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
     small, large = index[1:2], index
     operands(ids) = (view(z, ids), 0.6, slot)
     @test RK._pr_rule_applies(joint, operands(small), RK._PRObserveSchedule(selected, 1))
+    # A program can take the kernel's callables as an operand. The probe's end
+    # in its recorder, which the clean program's do not: the recorded call
+    # signature is the clean one.
+    let callables = (sin, cos), recorded = Type[Union{}]
+        probe = RK._PRObserveSchedule((callables..., recorded), 1)
+        clean = (view(z, small), 0.6, callables, slot)
+        @test RK._pr_schedule_matches(probe, joint, (view(z, small), 0.6, (callables..., recorded), slot))
+        @test RK._pr_schedule_matches(only(recorded), joint, clean)
+        @test !RK._pr_schedule_matches(only(recorded), joint, (view(z, small), 0.6, (sin, tan), slot))
+    end
     for (ids, accepts) in ((small, true), (large, false), (small, true))
         @test RK._pr_rule_applies(joint, operands(ids))
         @test RK._pr_rule_applies(joint, operands(ids), only(selected)) == accepts

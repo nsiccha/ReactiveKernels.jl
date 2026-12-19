@@ -4005,17 +4005,27 @@ _pr_collecting_marks(f, marks::Vector{_PlateRuleMark}) =
 # tapes. Their backend activity requirements differ. Record the concrete call
 # signature on the selected arm of the native probe. On the same arm in the
 # clean program both types are already known, so membership folds to a Bool.
-struct _PRObserveSchedule
+# The probe's callables end in its recorder (`_pr_probe_callables`); `C` is
+# their type, so that a program taking the callables as an operand records
+# them as the clean program passes them, without the recorder.
+struct _PRObserveSchedule{C}
     selected::Vector{Type}
     ordinal::Int
 end
+_PRObserveSchedule(selected::Vector{Type}, ordinal::Int) =
+    _PRObserveSchedule{Union{}}(selected, ordinal)
+_PRObserveSchedule(callables::Tuple, ordinal::Int) =
+    _PRObserveSchedule{typeof(callables)}(last(callables)::Vector{Type}, ordinal)
 @inline _pr_schedule_matches(::Type{Allowed}, ::T, ::A) where {Allowed,T,A} =
     Tuple{T,A} <: Allowed
-function _pr_schedule_matches(probe::_PRObserveSchedule, ::T, ::A) where {T,A}
+function _pr_schedule_matches(probe::_PRObserveSchedule{C}, ::T, ::A) where {C,T,A}
     old = probe.selected[probe.ordinal]
-    probe.selected[probe.ordinal] = Union{old,Tuple{T,A}}
+    probe.selected[probe.ordinal] = Union{old,Tuple{T,_pr_unprobed(C, A)}}
     true
 end
+_pr_unprobed(::Type{Union{}}, ::Type{A}) where {A} = A
+_pr_unprobed(::Type{C}, ::Type{A}) where {C<:Tuple,A<:Tuple} =
+    Tuple{(P === C ? Tuple{collect(Any, C.parameters)[1:end-1]...} : P for P in A.parameters)...}
 
 function _pr_prepared_call(build, allowed, check_visits)
     _plate_reverse_enabled() || return build(), nothing
@@ -4653,7 +4663,7 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             # The else arm keeps the program call, which is inlined below.
             check = sites.selected === nothing ? allowed :
                 Expr(:call, GlobalRef(@__MODULE__, :_PRObserveSchedule),
-                     Expr(:ref, _CALLABLES_ARG, length(kernel.callables) + 1), mark.ordinal)
+                     _CALLABLES_ARG, mark.ordinal)
             condition = Expr(:call, GlobalRef(@__MODULE__, :_pr_rule_applies), rule,
                              Expr(:tuple, operands...), check)
             return Expr(:if, condition, called, node)
