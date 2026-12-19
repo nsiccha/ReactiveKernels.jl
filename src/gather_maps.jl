@@ -114,19 +114,20 @@ function _gather_map_sites!(sites, ex, cached::Set{Symbol})
 end
 
 # A source operation over `params` whose source is `body`, compiled as RK
-# compiles an authored capture-free source (`_kernel_source_function`), with
+# compiles an authored source (`_kernel_compiled_source`), with
 # its throw-stripped twin; `nothing` when the body needs a closure Julia owns.
 function _partial_source_op(token::Symbol, suffix::Symbol, params::Vector{Symbol}, body,
-                            mod::Module; form::Symbol = :fused)
+                            mod::Module; form::Symbol = :fused, captures::NamedTuple = NamedTuple())
     names = Set{Symbol}(params)
+    union!(names, keys(captures))
     native = _kernel_native_body(body, mod, names)
     stripped = _kernel_ignore_throw_source(body, mod, names)
     twin_native = _kernel_native_body(stripped, mod, names)
     (_kernel_source_native_scope(native) || _kernel_source_native_scope(twin_native)) &&
         return nothing
-    record = _kernel_source_function(identity,
+    record = _kernel_compiled_source(captures,
         Expr(:->, Expr(:tuple, params...), native), mod)
-    twin = _kernel_source_function(identity,
+    twin = _kernel_compiled_source(captures,
         Expr(:->, Expr(:tuple, params...), twin_native), mod)
     name = Val(Symbol(token, suffix))
     ignored = _KernelSourceOp(name, Val(form), twin, nothing, nothing, mod)

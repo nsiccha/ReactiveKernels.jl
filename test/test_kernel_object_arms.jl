@@ -59,6 +59,20 @@ end
     return sum(values)
 end
 
+@kernel shifted_log(location::Float64) = begin
+    standardized(value::Float64)::Float64 = log(value) - location
+    score(value::Float64)::Float64 = begin
+        shifted = value + 1.0
+        shifted <= 0.0 ? 0.0 : standardized(shifted)
+    end
+end
+@kernel shifted_scores(data::Vector{Float64}, location::Float64) = begin
+    values = plate(data) do value
+        location > -Inf ? shifted_log(location).score(value) : 0.0
+    end
+    return sum(values)
+end
+
 # Ordinary lexical values and bare callees have the same reconstruction
 # contract as a prepared bound endpoint. A same-named global is a decoy.
 const captured_transform = x -> -1000.0
@@ -150,6 +164,24 @@ end
         haskey(counts, ex.head) && (counts[ex.head] += 1)
         foreach(arg -> regions(arg, counts), ex.args)
         counts
+    end
+    @testset "a support check decided at binding keeps its prepared sibling" begin
+        shapes = map((Float64[], [1.0, 2.0], [-2.0, 2.0], collect(1.0:19.0))) do data
+            bound = prepare(shifted_scores; bound = (; data), type_stability = :error)
+            cached = prepare_nonallocating(bound, 1.0)
+            derivative = prepare_ad(cached, backend, 1.0; active = :location)
+            for location in (1.0, 2.0, -Inf)
+                selected = filter(value -> location > -Inf && value > -1.0, data)
+                expected = sum(value -> log(value + 1.0) - location, selected; init = 0.0)
+                @test bound(location) ≈ expected
+                value, slope = ad_value_and_gradient(derivative, location)
+                @test value ≈ expected
+                @test slope == -length(selected)
+            end
+            regions(code_expr(bound))
+        end
+        @test shapes[2][:for] + shapes[2][:while] > 0
+        @test shapes[2] == shapes[4]
     end
     # The shared scale guard makes lowering recover the arm's graph from its
     # source. Its prepared base endpoint must remain a lexical capture in
