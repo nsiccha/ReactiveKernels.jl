@@ -2081,6 +2081,7 @@ function _cpp_statement!(ctx, ex)
                 _cpp_error(ctx, "unsupported loop iterator `$iterator`")
             iterable = _cpp_value(ctx, _cpp_expr(ctx, iterator.args[2]))
             _cpp_is_bottom(iterable) && return _cpp_bottom!(ctx, iterable)
+            iterable = _cpp_number_entries(iterable)
             iterable.T <: Tuple && return _cpp_tuple_loop!(ctx, iterator.args[1], iterable, ex.args[2])
             _cpp_is_table(iterable.T) && _cpp_table_call(ctx, iterate, Any[iterable])
             _cpp_check_grown_loop(ctx, ex, iterable)
@@ -2319,7 +2320,7 @@ function _cpp_expr(ctx, ex)
             f === cumsum ? _cpp_cumsum(ctx, args, kw) :
             f === repeat ? _cpp_repeat_keywords(ctx, args, kw) :
             f in (maximum, minimum) ? _cpp_init_reduction(ctx, f, args, kw) :
-            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Tuple ?
+            f in (sum, prod) && !isempty(args) && last(args) isa _CppValue && last(args).T <: Union{Tuple,Number} ?
                 _cpp_tuple_reduction(ctx, f, args, kw) : _cpp_dims_reduction(ctx, f, args, kw)
         result === nothing || return result
         result = _cpp_source_call(ctx, f, args, kw)
@@ -2403,6 +2404,7 @@ function _cpp_expr(ctx, ex)
         array = _cpp_value(ctx, head)
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
+        _cpp_is_number(array) && return _cpp_number_ref(ctx, array, ex.args[2:end])
         _cpp_is_table(array.T) && length(ex.args) == 2 &&
             return _cpp_table_call(ctx, getindex, Any[array, _cpp_expr(ctx, ex.args[2])])
         array.T <: AbstractMatrix && return _cpp_matrix_ref(ctx, array, ex.args[2:end])

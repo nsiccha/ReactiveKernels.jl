@@ -4038,7 +4038,10 @@ function _traceable_hinted_definition(def)
     hints = Symbol[]
     inner = def
     while inner isa Expr && inner.head === :macrocall
-        position = findfirst(hint -> first(hint) == inner.args[1], _TRACEABLE_HINTS)
+        # `inner` is reassigned, so a closure that read it would box it and
+        # leave `inner.head` below untyped.
+        name = inner.args[1]
+        position = findfirst(hint -> (_untyped(first(hint)) == name)::Bool, _TRACEABLE_HINTS)
         position === nothing && break
         pushfirst!(hints, last(_TRACEABLE_HINTS[position]))
         inner = inner.args[end]

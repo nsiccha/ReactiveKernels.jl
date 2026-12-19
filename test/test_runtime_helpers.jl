@@ -91,6 +91,41 @@ end
     @test (@inferred shadow(first)(xs)) === 1.
 end
 
+@testset "a do block is the call with its function first" begin
+    xs = [1.0, 2.0]
+    build(def; bindings...) = compile_helper(def; mod = Provider, bindings = (; bindings...))
+    f = build(:(f(x) = sum(map(x) do v; v^2 + 1; end)))
+    @test (@inferred f(xs)) === 7.0
+    @test f(Float64[]) === 0.0
+
+    # Keywords stay keywords, and the block reads arguments and bindings.
+    total = build(:(total(x, k; start) = sum(x; init = start) do v
+        leaf(v) * k
+    end); leaf = abs)
+    @test (@inferred total([-1.0, 2.0], 3.0; start = 0.5)) === 9.5
+    @test (@inferred total(Float64[], 3.0; start = 0.5)) === 0.5
+    both = build(:(both(x, y) = map(x, y) do a, b; a - b; end))
+    @test (@inferred both(xs, [5.0, 7.0])) == [-4.0, -5.0]
+    call = build(:(call(x) = let g = (h -> h()); g() do; x + 1; end end))
+    @test call(2.0) === 3.0
+
+    # An inner parameter hides the outer one only inside its own block.
+    nested = build(:(nested(x) = map(x) do v
+        sum(x) do v; v * offset; end + v
+    end); offset = 10.0)
+    @test (@inferred nested(xs)) == [31.0, 32.0]
+    make = build(:(make(T, k) = map(T) do v; w -> scope.mean(w) * v + k; end);
+                 scope = Statistics)
+    @test [g(xs) for g in make([1.0, 2.0], 0.5)] == [2.0, 3.5]
+
+    # What a lambda may not do, a block may not do either.
+    for def in (:(bad(x) = map(x) do y; x += y; end),
+                :(bad(x) = map(x) do (a, b); a; end),
+                :(bad(x) = map(x) do a, a; a; end))
+        @test_throws ArgumentError build(def)
+    end
+end
+
 @testset "lexical values, defaults and unsupported definitions" begin
     def = :(f(x::Real = 2; y = z + x, z::Int = transform(y)) = (x, y, z))
     f = compile_helper(def; mod = Provider, bindings = (; x = -1, z = 7))

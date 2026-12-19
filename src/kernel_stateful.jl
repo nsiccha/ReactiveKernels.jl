@@ -413,7 +413,7 @@ function _kernel_endpoint_binding_names(endpoints, owner_names)
         x isa Expr || return
         if x.head === :call && !isempty(x.args)
             target = _kernel_endpoint_property_target(x.args[1], owners)
-            target === nothing || (target[1] in found || push!(found, target[1]))
+            target === nothing || (_symbol_in(target[1], found) || push!(found, target[1]))
         end
         foreach(walk, x.args)
     end
@@ -433,8 +433,8 @@ function _kernel_endpoint_dependencies(m, endpoint_names::Set{Symbol})
             # `inv(target, z)` reads the forward endpoint `target`'s graph.
             name === :inv && length(x.args) == 3 && x.args[2] isa Symbol &&
                 (name = x.args[2])
-            name in endpoint_names && name !== m.name &&
-                (name in deps || push!(deps, name))
+            _symbol_in(name, endpoint_names) && name !== m.name &&
+                (_symbol_in(name, deps) || push!(deps, name))
         end
         foreach(walk, x.args)
     end
