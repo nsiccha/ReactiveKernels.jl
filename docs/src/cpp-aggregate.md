@@ -39,7 +39,7 @@ and `rk_last` endpoints. This permits a retained numerical preparation record
 to be passed to another cut without expanding its ranges into arrays. The
 endpoints have the range's element type: `Int64`, `Int32`, `UInt64` or
 `UInt32`. A `UInt64` endpoint above `typemax(Int64)` is status 7 (0.2.144 and
-later). A `Base.OneTo` crosses the same way (0.2.145 and later): its `rk_first`
+later). A `Base.OneTo` crosses the same way (0.2.148 and later): its `rk_first`
 is 1 and its `rk_last` is not negative, and other endpoints return status 1. A
 top-level unit-range WANT keeps the vector result described below.
 
