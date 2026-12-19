@@ -1827,11 +1827,13 @@ end
 # so the nest settles as it did loop by loop. A loop is the same loop in a later
 # pass when it is the same child, in order, of the same loop, with the same
 # signature (`_cpp_loop_signature`); should a later pass lower other loops,
-# every loop of the nest settles on its own again (`alone`).
+# every loop of the nest settles on its own again (`alone`). What a run leaves
+# for the next in the views the nest reads settles with it (`_cpp_lower_run`).
 mutable struct _CppLoopNode
     signature::Any
     # The locals at its head that its passes demoted, by name, in order.
     demoted::Vector{Symbol}
+    views::_CppLoopViews
     children::Vector{_CppLoopNode}
     # How many children its current pass has lowered.
     next::Int
@@ -1841,7 +1843,7 @@ mutable struct _CppLoopNode
     dirty::Bool
     alone::Bool
 end
-_CppLoopNode(signature) = _CppLoopNode(signature, Symbol[], _CppLoopNode[], 0, 0, false, false)
+_CppLoopNode(signature) = _CppLoopNode(signature, Symbol[], _CppLoopViews(), _CppLoopNode[], 0, 0, false, false)
 # What tells a loop from its siblings in every pass: its kind, its iterator or
 # condition, and the first source line of its body.
 function _cpp_loop_signature(ex)
@@ -1852,7 +1854,8 @@ end
 function _cpp_loop!(lower_once, ctx, ex)
     loops = ctx.ownership.loops
     block(lowered) = (lowered isa Tuple ? last(lowered) : lowered).lines
-    lower() = _cpp_repeated(lower_once, ctx, block, _cpp_leaves_loop(ex.args[2]))
+    leaves = _cpp_leaves_loop(ex.args[2])
+    lower(found, stable) = _cpp_lower_run(lower_once, ctx, found, stable, block, leaves)
     signature = _cpp_loop_signature(ex)
     if isempty(loops)
         root = _CppLoopNode(signature)
@@ -1861,10 +1864,11 @@ function _cpp_loop!(lower_once, ctx, ex)
             while true
                 root.pass += 1
                 root.next, root.dirty = 0, false
-                mark = length(ctx.ownership.changes)
-                lowered = lower()
+                mark, entry = length(ctx.ownership.changes), _cpp_views_mark(ctx)
+                lowered, new = lower(root.views, true)
                 demoted = _cpp_settle_owned!(ctx, mark)
-                demoted || root.dirty || return lowered
+                demoted || root.dirty || new !== false || return lowered
+                _cpp_restore_views!(ctx, entry)
             end
         finally
             pop!(loops)
@@ -1874,10 +1878,12 @@ function _cpp_loop!(lower_once, ctx, ex)
     node = root.alone ? nothing : _cpp_loop_node!(root, last(loops)::_CppLoopNode, signature)
     if node === nothing
         root.alone = true
+        found = _CppLoopViews()
         while true
-            mark = length(ctx.ownership.changes)
-            lowered = lower()
-            _cpp_settle_owned!(ctx, mark) || return lowered
+            mark, entry = length(ctx.ownership.changes), _cpp_views_mark(ctx)
+            lowered, new = lower(found, true)
+            _cpp_settle_owned!(ctx, mark) || new !== false || return lowered
+            _cpp_restore_views!(ctx, entry)
         end
     end
     for name in node.demoted
@@ -1887,11 +1893,14 @@ function _cpp_loop!(lower_once, ctx, ex)
     node.next = 0
     mark = length(ctx.ownership.changes)
     push!(loops, node)
-    lowered = try
-        lower()
+    lowered, new = try
+        lower(node.views, false)
     finally
         pop!(loops)
     end
+    # A local without a name that lasts: the nest's loops settle one by one.
+    new === nothing && (root.alone = true)
+    new === false || (root.dirty = true)
     _cpp_settle_owned!(ctx, mark, node.demoted) && (root.dirty = true)
     lowered
 end

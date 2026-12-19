@@ -57,13 +57,14 @@ function _cpp_either_held(helds)
 end
 _cpp_named(held, names; view = held.view) = _CppHeld(held.storage, held.taken, names, view)
 
-# A C++ local: its place in the order of declarations, the lines of the block
+# A C++ local: its name, its place in the order of declarations, the lines of the block
 # that declares it (`nothing` where no one block assigns it), the name of an
 # array of its own, whether its C++ type is the exception runtime's
 # `rk_cpp::view`, whether it is an input under another name, and what it holds.
 # `latest` is the block that assigned it last, where that is not the one that
 # declares it, with what it holds there.
 mutable struct _CppBinding
+    name::String
     order::Int
     block::Any
     own::String
@@ -93,19 +94,20 @@ mutable struct _CppViews
     # By a value's code, the block that last took its view again, and the
     # local there that holds it.
     again::Dict{String,Tuple{Any,_CppValue}}
-    # The views read, with the names each read went through, those that a write
-    # passed, those that can be taken again no longer, and the locals that a
-    # block other than their own assigned, with what they and their last such
-    # block held before.
+    # In order: the views read, with the names each read went through; those that
+    # a write passed; those that can be taken again no longer, with what they
+    # were taken from; and the locals that a block other than their own assigned,
+    # with what they and their last such block held before.
     reads::Vector{Tuple{_CppTakenView,Set{String}}}
     lost::Vector{_CppTakenView}
-    cut::Vector{_CppTakenView}
+    cut::Vector{Tuple{_CppTakenView,Any}}
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
 end
 _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
     Dict{String,Any}(), Set{String}(), Dict{String,Vector{_CppTakenView}}(), Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
-    Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], _CppTakenView[], Tuple{_CppBinding,_CppHeld,Any}[])
+    Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], Tuple{_CppTakenView,Any}[],
+    Tuple{_CppBinding,_CppHeld,Any}[])
 
 _cpp_holds_array(T) = _cpp_has_array(T) && !(T <: AbstractUnitRange)
 _cpp_borrows(v::_CppValue) = v.T isa Type && v.owned !== true && _cpp_holds_array(v.T)
@@ -123,7 +125,7 @@ function _cpp_note_binding!(ctx, name, reference, codes; block = ctx.lines)
         _cpp_either_held([_cpp_local_held(ctx, name, name, reference, code) for code in codes])
     # An element a loop binds is not the sequence it is read from.
     block === nothing && (held = _cpp_named(held, held.names; view = nothing))
-    binding = views.bindings[name] = _CppBinding(order, block, name, points, port, held, nothing)
+    binding = views.bindings[name] = _CppBinding(name, order, block, name, points, port, held, nothing)
     for other in held.names
         other == name || push!(get!(() -> _CppBinding[], views.references, other), binding)
     end
@@ -293,6 +295,12 @@ function _cpp_lose!(views, view)
     nothing
 end
 
+function _cpp_cut!(views, view)
+    view.source === nothing && return nothing
+    push!(views.cut, (view, view.source))
+    view.source = nothing
+end
+
 # A write into the array `code`: the copies read from its storage are no longer
 # what Julia's views are. Two arrays that a C++ function receives may be one
 # array, or one a view of the other, in its caller.
@@ -318,12 +326,7 @@ end
 # storage that has ended.
 function _cpp_rebound!(ctx, name, own)
     views = ctx.ownership.views
-    for view in get(views.through, name, ())
-        view.source === nothing && continue
-        view.source = nothing
-        # A loop may have taken it again before this assignment.
-        view.current || push!(views.cut, view)
-    end
+    foreach(view -> _cpp_cut!(views, view), get(views.through, name, ()))
     filter!(entry -> !occursin(name, first(entry)), views.again)
     _cpp_is_portable(ctx) && return nothing
     for view in get(views.roots, own, ())
@@ -402,78 +405,137 @@ function _cpp_stale_error(ctx, name, views)
         "array another name, or use `runtime = :portable`, which keeps it")
 end
 
-# Lowers a body that runs any number of times. Each run starts with what held
-# before the loop, or with what an earlier run left. So the body is lowered
-# again where one run changes what the next reads: it writes past a view from
-# outside that it reads, which the next lowering takes again, or it assigns a
-# local from outside another view. `block` gives the lines of the lowered body,
-# and `leaves` tells whether a run can end in the middle.
-function _cpp_repeated(lower, ctx, block, leaves)
-    loops = ctx.ownership.loops
-    node = isempty(loops) ? nothing : last(loops)
-    next = node === nothing ? 0 : node.next
-    entry = _cpp_views_mark(ctx)
-    # What each local from outside that the body assigns held before the loop
-    # (there, and in any block), and the state the run lowered last starts in.
-    before, starts = Dict{_CppBinding,Tuple{_CppHeld,_CppHeld}}(), Dict{_CppBinding,Any}()
-    while true
-        mark = _cpp_views_mark(ctx)
-        lowered = lower()
-        assigned = _cpp_carried_locals(ctx, mark, entry.order)
-        left = Dict{_CppBinding,_CppHeld}(binding => !leaves && binding.latest !== nothing &&
-            binding.latest[1] === block(lowered) ? binding.latest[2] : binding.held for (binding, _) in assigned)
-        again = !isempty(_cpp_carried_views(ctx, mark, entry.order, left))
-        for (binding, held) in assigned
-            first_held = _cpp_entry_held(ctx, first(get!(before, binding, held)), entry)
-            start = _cpp_either_held([first_held, left[binding]])
-            state = _cpp_held_state(ctx, start, entry.order)
-            again |= state != get(() -> _cpp_held_state(ctx, first_held, entry.order), starts, binding)
-            starts[binding] = state
-            binding.held, binding.latest = start, nothing
-        end
-        if !again
-            for (binding, (_, anywhere)) in before
-                binding.latest = (ctx.lines, binding.held)
-                binding.held = _cpp_either_held([anywhere, binding.held])
-            end
-            return lowered
-        end
-        node === nothing || (node.next = next)
-    end
+# A loop's body runs any number of times, and each run starts with what held
+# before the loop or with what an earlier run left. So what one run leaves is
+# found by lowering the body, and the body is then lowered again, starting from
+# that too, until nothing new is found. A loop nest settles in passes of its
+# outermost loop, as its locals' ownership does (`_cpp_loop!`): each loop is
+# lowered once in a pass, starting from what its earlier passes found.
+
+# Arrays that a loop's body finds: those from outside the loop, by a key that
+# names them in every pass, and whether there are any that a run makes.
+struct _CppLoopArrays
+    outside::Set{Any}
+    inside::Bool
 end
+# What a run leaves in a local from outside the loop: the arrays it may share
+# storage with, and the views it may be (whether each is a copy, whether it is
+# current, and the arrays it reads).
+struct _CppLoopHeld
+    storage::_CppLoopArrays
+    taken::Vector{Tuple{Bool,Bool,_CppLoopArrays}}
+end
+# What a loop's lowerings found: the locals from outside whose view a run reads
+# and loses, those whose view it can then take again no longer, and what it
+# leaves in those that it assigns. `made` names the arrays of earlier runs.
+struct _CppLoopViews
+    lost::Set{Any}
+    cut::Set{Any}
+    left::Dict{Any,_CppLoopHeld}
+    made::String
+end
+_CppLoopViews() = _CppLoopViews(Set{Any}(), Set{Any}(), Dict{Any,_CppLoopHeld}(), string(gensym(:run)))
+
+_cpp_covers(old::_CppLoopArrays, new::_CppLoopArrays) = new.outside ⊆ old.outside && (old.inside || !new.inside)
+_cpp_covers(old::_CppLoopHeld, new::_CppLoopHeld) = _cpp_covers(old.storage, new.storage) &&
+    all(x -> any(y -> x[1] == y[1] && x[2] == y[2] && _cpp_covers(y[3], x[3]), old.taken), new.taken)
+
 _cpp_views_mark(ctx) = (views = ctx.ownership.views;
     (reads = length(views.reads), lost = length(views.lost), cut = length(views.cut),
      assigned = length(views.assigned), order = views.count))
-# The views from before `order` that one run of the body, lowered since `mark`,
-# reads and writes past, or can take again no longer, and that the next run then
-# reads: a name it read one through still leads to it when the run ends. `left`
-# gives what the locals that the body assigns hold then.
-function _cpp_carried_views(ctx, mark, order, left)
+# Lowers a loop's body once, starting from what its earlier lowerings `found`,
+# and adds what this one finds. Returns the lowered body and whether anything was
+# new. `block` gives the body's lines, `leaves` tells whether a run can end in
+# the middle, and `stable` whether the C++ names from outside the loop stay in
+# the next lowering, which names the rest by the source's locals.
+function _cpp_lower_run(lower, ctx, found, stable, block, leaves)
     views = ctx.ownership.views
-    gone = Set{_CppTakenView}(@view views.lost[mark.lost+1:end])
-    union!(gone, @view views.cut[mark.cut+1:end])
-    isempty(gone) && return _CppTakenView[]
-    function remains(view, names)
-        outside = [views.bindings[name] for name in names
-                   if haskey(views.bindings, name) && views.bindings[name].order <= order]
-        isempty(outside) || any(binding -> view in get(() -> _cpp_held_here(ctx, binding), left, binding).taken, outside)
+    entry = _cpp_views_mark(ctx)
+    for key in found.lost, view in _cpp_key_views(ctx, key)
+        _cpp_lose!(views, view)
     end
-    unique(view for (view, names) in @view(views.reads[mark.reads+1:end])
-           if view.order <= order && view in gone && remains(view, names))
-end
-# The locals from before `order` that the body lowered since `mark` assigns,
-# where that matters to a view: each with what it held where the loop is, and
-# in any block, before.
-function _cpp_carried_locals(ctx, mark, order)
-    views = ctx.ownership.views
-    carried = Dict{_CppBinding,Tuple{_CppHeld,_CppHeld}}()
-    isempty(views.roots) && return carried
-    for (binding, held, latest) in @view views.assigned[mark.assigned+1:end]
-        binding.order <= order || continue
+    for key in found.cut, view in _cpp_key_views(ctx, key)
+        _cpp_cut!(views, view)
+    end
+    for (key, left) in found.left
+        binding = _cpp_key_binding(ctx, key)
+        binding === nothing && continue
+        here = _cpp_entry_held(ctx, _cpp_held_here(ctx, binding), entry)
+        push!(views.assigned, (binding, binding.held, binding.latest))
+        binding.held = _cpp_either_held([here, _cpp_left_held(ctx, left, found.made, binding.name)])
+        binding.latest = nothing
+    end
+    lowered = lower()
+    isempty(views.roots) && return lowered, false
+    new = false
+    # The locals from outside that the body assigns, with what each held where the
+    # loop is and in any block, and what a run leaves in it.
+    before = Dict{_CppBinding,Tuple{_CppHeld,_CppHeld}}()
+    for (binding, held, latest) in @view views.assigned[entry.assigned+1:end]
+        binding.order <= entry.order || continue
         here = latest !== nothing && latest[1] === ctx.lines ? latest[2] : held
-        get!(carried, binding, (here, held))
+        get!(() -> (_cpp_entry_held(ctx, here, entry), held), before, binding)
     end
-    carried
+    left = Dict{_CppBinding,_CppHeld}(binding => !leaves && binding.latest !== nothing &&
+        binding.latest[1] === block(lowered) ? binding.latest[2] : binding.held for binding in keys(before))
+    # A view from outside that a run reads, through a local it does not assign,
+    # and writes past: the next run takes it again, or finds that it cannot.
+    lost = Set{_CppTakenView}(@view views.lost[entry.lost+1:end])
+    cut = Set{_CppTakenView}(view for (view, _) in @view(views.cut[entry.cut+1:end]) if !view.current)
+    for (view, names) in @view views.reads[entry.reads+1:end]
+        view.order <= entry.order && (view in lost || view in cut) || continue
+        holders = [views.bindings[name] for name in names if haskey(views.bindings, name)]
+        filter!(b -> b.order <= entry.order && !haskey(before, b) && view in _cpp_held_here(ctx, b).taken, holders)
+        isempty(holders) && continue
+        found_keys = filter!(!isnothing, Any[_cpp_loop_key(ctx, b, stable) for b in holders])
+        isempty(found_keys) && return lowered, nothing
+        for (gone, keys) in ((lost, found.lost), (cut, found.cut))
+            view in gone && !(first(found_keys) in keys) && (push!(keys, first(found_keys)); new = true)
+        end
+    end
+    if !isempty(before)
+        reach = stable ? nothing : _cpp_reach(ctx, before)
+        for (binding, (here, _)) in before
+            key = _cpp_loop_key(ctx, binding, stable)
+            key === nothing && return lowered, nothing
+            after = _cpp_loop_held(ctx, left[binding], entry.order, reach)
+            old = get(found.left, key, nothing)
+            if old === nothing
+                here.view === nothing && _cpp_covers(_cpp_loop_held(ctx, here, entry.order, reach), after) && continue
+                found.left[key] = after
+            else
+                _cpp_covers(old, after) && continue
+                found.left[key] = _CppLoopHeld(_CppLoopArrays(union(old.storage.outside, after.storage.outside),
+                    old.storage.inside || after.storage.inside), union(old.taken, after.taken))
+            end
+            new = true
+        end
+    end
+    # After the loop: what held before it, or what its last run left.
+    for (binding, (here, anywhere)) in before
+        after = _cpp_either_held([here, left[binding]])
+        declared = binding.block === ctx.lines
+        binding.latest = declared ? nothing : (ctx.lines, after)
+        binding.held = declared ? after : _cpp_either_held([anywhere, after])
+    end
+    lowered, new
+end
+# Undoes what lowering a body since `entry` recorded, before it is lowered again.
+function _cpp_restore_views!(ctx, entry)
+    views = ctx.ownership.views
+    foreach(view -> view.current = true, @view views.lost[entry.lost+1:end])
+    for (view, source) in Iterators.reverse(@view views.cut[entry.cut+1:end])
+        view.source = source
+    end
+    for (binding, held, latest) in Iterators.reverse(@view views.assigned[entry.assigned+1:end])
+        binding.held, binding.latest = held, latest
+    end
+    for log in (:reads, :lost, :cut, :assigned)
+        resize!(getfield(views, log), getfield(entry, log))
+    end
+    # Those of a discarded lowering name locals that no line declares.
+    filter!(entry_ -> get(views.made, last(last(entry_)).code, 0) <= entry.order, views.again)
+    nothing
 end
 # `held`, what a local held before a loop, where no run has assigned it: no run
 # has then written past its views either. One that the body loses since `entry`
@@ -482,42 +544,89 @@ function _cpp_entry_held(ctx, held, entry)
     views = ctx.ownership.views
     lost = @view views.lost[entry.lost+1:end]
     any(view -> !view.current && view in lost, held.taken) || return held
-    taken = map(held.taken) do view
-        !view.current && view in lost || return view
-        same = _CppTakenView(views.count += 1, view.copied, view.roots, nothing, true)
-        _cpp_note_roots!(ctx, same)
-        same
-    end
+    taken = _CppTakenView[!view.current && view in lost ?
+        _cpp_same_view(ctx, view.copied, view.roots, true) : view for view in held.taken]
     _CppHeld(held.storage, taken, held.names, nothing)
 end
-# What of `held` decides how a run that starts with it is lowered: whether it is
-# one view, the arrays from before `order` that it names, whether it names any
-# made later, and the views it may be. The arrays and views of two lowerings of
-# one body differ only in what was made later.
-function _cpp_held_state(ctx, held, order)
-    made = ctx.ownership.views.made
-    arrays(names) = (Set(name for name in names if get(made, name, 0) <= order), any(name -> get(made, name, 0) > order, names))
-    (held.view === nothing && !isempty(held.taken), arrays(held.storage),
-     Set((view.copied, view.current, arrays(view.roots)) for view in held.taken
-         if view.copied || !_cpp_is_portable(ctx)))
+function _cpp_same_view(ctx, copied, roots, current)
+    view = _CppTakenView(ctx.ownership.views.count += 1, copied, roots, nothing, current)
+    _cpp_note_roots!(ctx, view)
+    view
 end
+
+# The key of a local from outside a loop: its C++ name, or where that changes
+# from one lowering to the next, the source's name for it, or `nothing`.
+function _cpp_loop_key(ctx, binding, stable)
+    stable && return binding.name
+    names = Symbol[name for (name, value) in ctx.locals
+                   if value isa _CppValue && value.code == binding.name && _cpp_lasting_name(name)]
+    isempty(names) ? nothing : minimum(names)
+end
+_cpp_lasting_name(name) = !startswith(string(name), "##cpp_argument")
+_cpp_key_binding(ctx, key::String) = get(ctx.ownership.views.bindings, key, nothing)
+function _cpp_key_binding(ctx, key::Symbol)
+    value = get(ctx.locals, key, nothing)
+    value isa _CppValue ? _cpp_key_binding(ctx, value.code) : nothing
+end
+function _cpp_key_views(ctx, key)
+    binding = _cpp_key_binding(ctx, key)
+    binding === nothing ? _CppTakenView[] : _cpp_held_here(ctx, binding).taken
+end
+# The source's locals through which a loop's body reaches each array from
+# outside, as they are before the loop. No other array can be written there.
+function _cpp_reach(ctx, before)
+    views = ctx.ownership.views
+    reach = Dict{String,Vector{Symbol}}()
+    for (name, value) in ctx.locals
+        value isa _CppValue && value.T isa Type && _cpp_holds_array(value.T) && _cpp_lasting_name(name) || continue
+        binding = get(views.bindings, value.code, nothing)
+        held = haskey(before, binding) ? first(before[binding]) : _cpp_trace(ctx, value.code)
+        foreach(array -> push!(get!(() -> Symbol[], reach, array), name), held.storage)
+    end
+    reach
+end
+function _cpp_loop_held(ctx, held, order, reach)
+    made = ctx.ownership.views.made
+    function arrays(names)
+        outside = Set{Any}()
+        for name in names
+            get(made, name, 0) <= order || continue
+            reach === nothing ? push!(outside, name) : union!(outside, get(reach, name, ()))
+        end
+        _CppLoopArrays(outside, any(name -> get(made, name, 0) > order, names))
+    end
+    _CppLoopHeld(arrays(held.storage), unique((view.copied, view.current, arrays(view.roots)) for view in held.taken
+                                              if view.copied || !_cpp_is_portable(ctx)))
+end
+# `left` as a record of the pass that starts from it.
+function _cpp_left_held(ctx, left, run, name)
+    views = ctx.ownership.views
+    views.made[run] = typemax(Int)
+    function arrays(x)
+        names = Set{String}()
+        x.inside && push!(names, run)
+        for key in x.outside
+            key isa String ? push!(names, key) : haskey(ctx.locals, key) &&
+                union!(names, _cpp_trace(ctx, ctx.locals[key].code).storage)
+        end
+        names
+    end
+    _CppHeld(arrays(left.storage), _CppTakenView[_cpp_same_view(ctx, copied, arrays(roots), current)
+                                                 for (copied, current, roots) in left.taken], Set([name]), nothing)
+end
+
 # The same for a body that is lowered once (a comprehension's element, a
-# dotted call's cell), over the entries of `sequences`: it is refused.
+# dotted call's cell), over the entries of `sequences`: a run that leaves
+# anything for the next is refused.
 function _cpp_repeated_once(lower, ctx, sequences = ())
     mark = _cpp_views_mark(ctx)
-    lowered = lower()
-    assigned = _cpp_carried_locals(ctx, mark, mark.order)
-    left = Dict{_CppBinding,_CppHeld}(binding => binding.held for (binding, _) in assigned)
-    carried = _cpp_carried_views(ctx, mark, mark.order, left)
-    isempty(carried) || _cpp_repeated_error(ctx, carried)
-    for (binding, (held, _)) in assigned
-        taken = binding.held.taken
-        all(in(held.taken), taken) || _cpp_repeated_error(ctx, taken)
-    end
+    lowered, new = _cpp_lower_run(lower, ctx, _CppLoopViews(), true, _ -> nothing, true)
+    lost = @view ctx.ownership.views.lost[mark.lost+1:end]
+    new === false || _cpp_repeated_error(ctx, isempty(lost) ? ctx.ownership.views.reads : lost)
     foreach(sequence -> _cpp_check_iterated(ctx, sequence, mark), sequences)
     lowered
 end
-_cpp_repeated_error(ctx, views) = any(view -> view.copied, views) ?
+_cpp_repeated_error(ctx, views) = _cpp_is_portable(ctx) || any(view -> view isa _CppTakenView && view.copied, views) ?
     _cpp_error(ctx, "a loop reads a view and writes its parent or its positions, and this translation holds a copy ",
         "of that view's entries, which misses the write; take the view where the loop reads it, or copy it ",
         "(`copy(view(…))`) to keep the old entries") :
