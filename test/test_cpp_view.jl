@@ -355,11 +355,8 @@ end
         @test_skip "a C++17 compiler is needed to call the emitted functions"
         return
     end
-    # The exception runtime copies a view (docs/src/cpp-arrays.md), so only the
-    # portable runtime sees a later write to the parent.
-    both = (:whole_sum => whole_sum, :whole_computed => whole_computed)
-    @testset "$runtime" for (runtime, kernels) in
-            (:portable => (both..., :whole_parent_written => whole_parent_written), :exceptions => both)
+    kernels = (:whole_sum => whole_sum, :whole_computed => whole_computed, :whole_parent_written => whole_parent_written)
+    @testset "$runtime" for runtime in (:portable, :exceptions)
         portable = runtime === :portable
         mktempdir() do dir
             file, library = joinpath(dir, "whole.cpp"), joinpath(dir, "whole." * Libdl.dlext)

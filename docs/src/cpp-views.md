@@ -1,7 +1,7 @@
 # C++ views
 
 In generated C++, a view sees a later write to its parent, as in Julia, in both
-runtimes (0.2.148 and later):
+runtimes (0.2.149 and later):
 
 ```@example views
 using ReactiveKernels
@@ -19,12 +19,12 @@ source = cpp_source(reread; want = :y, name = :reread, runtime = :portable)
 prepare(reread; want = :y)([1.0, 2.0, 3.0])
 ```
 
-Before 0.2.148, the exception runtime's views and every `view(v, idx)` kept the
+Before 0.2.149, the exception runtime's views and every `view(v, idx)` kept the
 old entries without an error.
 
-A view of a range, `view(v, a:b)`, or of a matrix column or its run,
-`view(A, :, j)` or `view(A, a:b, j)`, points into its parent. A helper, a
-closure or a conditional that holds one sees the write too. A view at integer
+A view of a range, `view(v, a:b)`, of a whole vector, `view(v, :)`, or of a
+matrix column or its run, `view(A, :, j)` or `view(A, a:b, j)`, points into its
+parent. A helper, a closure or a conditional that holds one sees the write too. A view at integer
 positions, `view(v, idx)`, copies its entries and takes them again where it is
 read after a write to `v` or `idx`, in a loop too. Only such reads copy again.
 

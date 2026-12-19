@@ -66,6 +66,25 @@ end
         sum(w) + sum(g) + sum(h)
     end
 end
+# `view(v, :)` is the view at the vector's own range.
+@kernel whole_view(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, :)
+        g = view(view(a, [3, 1]), :)
+        a[1] = 100.0
+        sum(w) + sum(g)
+    end
+end
+@kernel whole_rebound(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, :)
+        a = x .* 2.0
+        a[1] = 9.0
+        sum(w) + sum(a)
+    end
+end
 @kernel second_name(x::V) = begin
     y = begin
         a = copy(x)
@@ -694,6 +713,8 @@ const CASES = [
     (:column_view,            nothing,                       nothing),
     (:pushed_parent,          "push!",                       "push!"),
     (:nested_views,           nothing,                       nothing),
+    (:whole_view,             nothing,                       nothing),
+    (:whole_rebound,          nothing,                       nothing),
     (:second_name,            nothing,                       nothing),
     (:dotted_writes,          nothing,                       nothing),
     (:sorted_parent,          nothing,                       nothing),
