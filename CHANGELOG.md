@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.147
+
+- `cpp_source` and `cpp_entry` translate
+  `ReactiveKernels._runtime_check(valid, failure)` in both C++ runtimes, for
+  every exception type a `throw` translates. A false or `NaN`-comparing
+  predicate gives `failure`'s status in `:portable` (1 for an `ArgumentError`,
+  11 for a `ReactiveKernels.FactorizationFailure`) and throws its C++
+  exception in `:exceptions`; a true one does nothing. Before, the call raised
+  `CppEmissionError`. See [C++ source](docs/src/cpp.md).
+- The exception runtime builds an exception with a literal message where it
+  throws it. A check whose exception is passed to it, or to a helper, allocates
+  nothing when it passes.
+
 ## 0.2.146
 
 - `compile_helper` accepts a read-only `do` block wherever it accepts the same
