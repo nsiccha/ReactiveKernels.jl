@@ -192,7 +192,7 @@ end
 struct _ConcatenateStep{F}
     f::F
 end
-@inline (op::_ConcatenateStep)(args...) = op.f(args...)
+@inline (op::_ConcatenateStep)(args::Vararg{Any,N}) where {N} = _operands_call(op.f, args)
 
 """
 Matrix product with a guarded destination. The in-place layer's raw `*`
@@ -996,10 +996,9 @@ _nonalloc_slot_value(::Type{T}) where {T} = T
 # reading a slot whose value type is not concrete returns its result as this
 # type (`_nonalloc_step_type`), so the slot keeps its buffer without hiding
 # the result's type from the rest of the program.
-@generated _nonalloc_call_type(op, args::Vararg{Any,N}) where {N} =
-    :(Base._return_type(op, $(Tuple{args...})))
-@inline _nonalloc_step_type(::Type{S}, op, args...) where {S} =
-    isconcretetype(_nonalloc_slot_value(S)) ? nothing : _nonalloc_call_type(op, args...)
+@inline @generated _nonalloc_step_type(::Type{S}, op, args::Vararg{Any,N}) where {S,N} =
+    isconcretetype(_nonalloc_slot_value(S)) ? nothing :
+        :(Base._return_type(op, $(Tuple{args...})))
 
 # Identity-preserving wrappers that are cheaper to rebuild inline than to
 # cache: caching them buys no buffer reuse and may force conversion copies.

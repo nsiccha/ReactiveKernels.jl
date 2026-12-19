@@ -170,6 +170,35 @@ _affine(M, e) = RK._native_hvcat((2, 3), M, RK._native_vcat(e, 0.0), 0.0, 0.0, 1
 _row(a, M) = RK._native_hcat(a, M[:, 1]', 1)
 _column(a, x) = RK._native_vcat(a, x, 1)
 
+# Julia leaves a splat of more than 32 operands a call dispatched at run time.
+# A companion's own code, inlined, must hold none: it walks its operands one by
+# one (snag `rkbrmi-large-pro-61552a70`, a design matrix of about 40 columns).
+splats(f, types) = count(
+    x -> Meta.isexpr(x, :call) && x.args[1] in (Core._apply_iterate, GlobalRef(Core, :_apply_iterate)),
+    only(code_typed(f, types)).first.code)
+@testset "native concatenation of $n operands passes them one by one" for n in (32, 33, 40)
+    vectors = ntuple(i -> _operand(Float64, i, 3), n)
+    matrices = ntuple(i -> _operand(Float64, i, 2, 1 + i % 2), n)
+    scalars = ntuple(i -> i / 7, n)
+    mixed = ntuple(i -> i % 3 == 0 ? _operand(Int, i, 3) : _operand(Float64, i, 3), n)
+    unequal = (vectors[1:(n - 1)]..., _operand(Float64, 0, 2))
+    for args in (vectors, matrices, scalars, mixed, unequal)
+        @test _same_as_base(RK._native_hcat, hcat, args...)
+        @test splats(RK._native_hcat, map(typeof, args)) == 0
+    end
+    rows = ntuple(i -> _operand(Float64, i, 1 + i % 2, 3), n)
+    for args in (vectors, scalars, mixed, unequal, rows)
+        @test _same_as_base(RK._native_vcat, vcat, args...)
+        @test splats(RK._native_vcat, map(typeof, args)) == 0
+    end
+    layout = (3, n - 5, 2)
+    blocks = ntuple(i -> i <= 3 ? fill(i / 2, 1, i == 1 ? n - 7 : 1) :
+                         i > n - 2 ? fill(i / 2, 2, i == n ? 1 : n - 6) : i / 2, n)
+    @test _same_as_base(RK._native_hvcat, hvcat, layout, blocks...)
+    @test splats(RK._native_hvcat, (typeof(layout), map(typeof, blocks)...)) == 0
+    @test RK._native_cat_eltype(mixed) === Base.promote_eltypeof(mixed...)
+end
+
 @testset "native scalar and mixed literals are inferred" begin
     M = [1.0 2.0; 3.0 4.0]
     @test @inferred(_system(0.5, 0.25)) == [-0.5 0; 0.5 -0.25]
