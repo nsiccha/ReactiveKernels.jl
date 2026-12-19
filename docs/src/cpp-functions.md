@@ -54,7 +54,8 @@ provided source is read from its lowered code (0.2.94 and later), the code
 [`jax_source` translates](jax-helpers.md) for it too. From 0.2.111 this includes
 code that builds a tuple or a named tuple and code that branches only forward,
 such as `a ? b : c`, `&&`, `if`/`elseif` and an early return; the branches
-stay lazy. It covers the methods a package generates per size with a top-level
+stay lazy. From 0.2.138 it includes a destructuring assignment `(a, b) = f(x)`.
+It covers the methods a package generates per size with a top-level
 `@eval` loop, a Vararg method, helpers that call one another, and StanBlocks'
 `jcall(Val{:+}(), scope, a, b)`, through which a `@deffun` body calls each
 function: its callee is a global of a module the scope's type names

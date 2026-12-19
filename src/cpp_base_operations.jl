@@ -410,6 +410,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_hypot(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === muladd && length(args) == 3
         return _cpp_muladd(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === promote && !isempty(args)
+        return _cpp_promote(ctx, _cpp_value.(Ref(ctx), args))
     elseif f === evalpoly && length(args) == 2
         return _cpp_evalpoly(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === isequal && length(args) == 2
@@ -423,6 +425,8 @@ function _cpp_base_call(ctx, f, args)
         return decided === nothing ? _CppValue("(!" * same.code * ")", Bool) : _cpp_static_bool(!decided)
     elseif f isa Type && f <: Array && !isempty(args) && args[1] isa UndefInitializer
         return _cpp_undef_array(ctx, f, args[2:end])
+    elseif f === similar && !isempty(args) && _cpp_indexed(args[1])
+        return _cpp_similar(ctx, args)
     end
     nothing
 end
@@ -866,6 +870,18 @@ function _cpp_copysign(ctx, x, y)
     _CppValue("($(sx.code) != $(sy.code) ? rk_cpp::subtract<$T>(0, $a) : $a)", x.T)
 end
 
+# The numbers `values`, each converted to `T` unless it is one already.
+_cpp_converted(ctx, T, values) =
+    Any[v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in values]
+
+# `promote(x, y, ...)` of real numbers: the tuple of them in the one type they
+# promote to.
+function _cpp_promote(ctx, values)
+    all(v -> v.T in _CPP_SCALAR_TYPES, values) || _cpp_error(ctx, "`promote` of argument types ",
+        Any[v.T for v in values], " is not translated yet; of real numbers it is")
+    _cpp_tuple(_cpp_converted(ctx, promote_type((v.T for v in values)...), values))
+end
+
 # `hypot(x, y)` of real numbers: `sqrt(x^2 + y^2)` without overflow or
 # underflow in between, in the float type the operands promote to, as Julia's
 # (`hypot(3, 4) === 5.0`, `hypot(3f0, 4) === 5f0`). An infinite operand gives
@@ -875,7 +891,7 @@ function _cpp_hypot(ctx, x, y)
     (x.T in _CPP_SCALAR_TYPES && y.T in _CPP_SCALAR_TYPES && x.T !== Bool && y.T !== Bool) ||
         _cpp_error(ctx, "hypot of a ", x.T, " and a ", y.T, " is not translated yet; of two real numbers it is")
     T = float(promote_type(x.T, y.T))
-    x, y = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y))
+    x, y = _cpp_converted(ctx, T, (x, y))
     _CppValue("std::hypot($(x.code), $(y.code))", T)
 end
 
@@ -889,7 +905,7 @@ function _cpp_muladd(ctx, x, y, z)
     all(v -> v.T in _CPP_SCALAR_TYPES, (x, y, z)) || _cpp_error(ctx, "`muladd` of a ", x.T, ", a ", y.T,
         " and a ", z.T, " is not translated yet; of real numbers it is")
     T = promote_type(x.T, y.T, z.T)
-    x, y, z = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y, z))
+    x, y, z = _cpp_converted(ctx, T, (x, y, z))
     _cpp_call(ctx, +, Any[_cpp_call(ctx, *, Any[x, y]), z])
 end
 
@@ -1023,6 +1039,25 @@ function _cpp_undef_array(ctx, A, dims)
         " extents, got ", rank)
     rank in (1, 2) || _cpp_error(ctx, "an array of ", rank, " dimensions is not translated yet")
     _cpp_call(ctx, zeros, Any[E, dims...])
+end
+
+# `similar(A)`, `similar(A, T)`, `similar(A, dims...)` and
+# `similar(A, T, dims...)` of a numerical vector, range or matrix: the new
+# `Array{T}(undef, dims...)` Julia makes, of `A`'s element type without `T` and
+# of its shape without extents. With extents it reads only `A`'s type; `A` is
+# still evaluated for any error it has.
+function _cpp_similar(ctx, args)
+    A = args[1] isa _CppBroadcast ? _cpp_materialize(ctx, args[1]) : _cpp_value(ctx, args[1])
+    rest = args[2:end]
+    E = !isempty(rest) && rest[1] isa Type ? popfirst!(rest) : eltype(A.T)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`similar` of a ", A.T, " with element type ", E,
+        " is not translated yet; a new vector or matrix of numbers is")
+    isempty(rest) && return _cpp_undef_array(ctx, Array{E}, _cpp_shape!(ctx, A))
+    extents(d) = d isa _CppValue && (d.T <: Integer || d.T <: Tuple{Vararg{Integer}} && length(rest) == 1)
+    all(extents, rest) || _cpp_error(ctx, "`similar` of a ", A.T, " with extents of types ",
+        _cpp_argtypes(rest), " is not translated yet; integers or one tuple of integers, such as `size(A)`, are")
+    _cpp_static_value(ctx, A, false)
+    _cpp_undef_array(ctx, Array{E}, rest)
 end
 
 # `maximum(x; init)`, `maximum(f, x; init)` and `minimum`'s: a fold from

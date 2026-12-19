@@ -449,6 +449,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_matvec.jl",
     "test_cpp_scalar_rule_adapters.jl",
     "test_cpp_digamma.jl",
+    "test_cpp_similar_logbeta.jl",
     "test_random.jl",
     "test_cpp_gradient_entry.jl",
     "test_cpp_data_split.jl",
