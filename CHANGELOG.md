@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.140
+
+- `cpp_source` and `cpp_entry` translate a power of two integers, such as
+  `modes[1]^2`, `2^depth` or `v .^ 2`, in both C++ runtimes, with Julia's
+  values: the result has the type of the base and wraps in it. A negative
+  exponent of an integer base is Julia's `DomainError` (portable status 4),
+  unless the base or its negation is one; a negative literal, as in `x^-2`,
+  gives a float. Before, these raised `CppEmissionError`. A negative float to
+  an odd integer power past 2^53 keeps its sign. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
 ## 0.2.139
 
 - Binding data to a plate preserves the values and prepared kernels captured
