@@ -1,7 +1,7 @@
 # C++ views
 
 In generated C++, a view sees a later write to its parent, as in Julia, in both
-runtimes (0.2.145 and later):
+runtimes (0.2.148 and later):
 
 ```@example views
 using ReactiveKernels
@@ -19,7 +19,7 @@ source = cpp_source(reread; want = :y, name = :reread, runtime = :portable)
 prepare(reread; want = :y)([1.0, 2.0, 3.0])
 ```
 
-Before 0.2.145, the exception runtime's views and every `view(v, idx)` kept the
+Before 0.2.148, the exception runtime's views and every `view(v, idx)` kept the
 old entries without an error.
 
 A view of a range, `view(v, a:b)`, or of a matrix column or its run,
