@@ -389,11 +389,8 @@ end
     MutatingFunctions.apply!!(slot[], op, args...)
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)
-    buffers = slot[]
     m, n = map(length, axes(x))
-    dest = m == 1 ? (n == 1 ? buffers.point : buffers.row) :
-                    (n == 1 ? buffers.column : buffers.full)
-    MutatingFunctions.apply!!(dest, op, x)
+    MutatingFunctions.apply!!(ReactiveKernels._ad_scan_destination(slot[], m, n), op, x)
 end
 
 # Julia leaves a splat of more than 32 operands as a dynamic _apply_iterate.
