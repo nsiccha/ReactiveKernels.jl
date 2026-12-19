@@ -33,8 +33,7 @@ overflow. Pass it as the failure of a checked factorization
 runtime check (`ReactiveKernels._runtime_check(valid, FactorizationFailure("…"))`)
 where the caller's model, not its code, decides whether the matrix can be
 factored, or throw it. `showerror` prints `message`. `cpp_source` translates
-it as the failure of `_cholesky_lower` and in a `throw`, not yet in a direct
-`_runtime_check` call, which it translates for no exception type.
+all three.
 
 A matrix of the wrong shape, or a finite matrix that violates the caller's
 structural contract (asymmetric, a nonzero upper triangle), is a bug in the

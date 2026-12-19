@@ -2992,6 +2992,7 @@ function _cpp_call(ctx, f, args)
     f === Base.literal_pow && return _cpp_literal_pow(ctx, args...)
     f === throw && return _cpp_throw!(ctx, args)
     f === error && return _cpp_throw!(ctx, Any[_cpp_exception(ctx, ErrorException, args)])
+    f === _runtime_check && return _cpp_runtime_check!(ctx, args)
     _cpp_exception_info(f) === nothing || return _cpp_exception(ctx, f, args)
     if f === _input_check
         _cpp_input_check(ctx, first(args), args[2:end])

@@ -2,14 +2,14 @@
 using Enzyme
 
 @testset "Ordinary reverse through authored C++ error guards" begin
-    specs = (checked_repeat, helper_guard, short_guard, first_error)
+    specs = (checked_repeat, helper_guard, short_guard, first_error, check_argument, check_in_arm)
     natives = [prepare(spec; want=:result) for spec in specs]
     counts = (0, 1, 7)
     reference = [Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active,
         Enzyme.Active(1.5), Enzyme.Const(count))[1][1]
         for native in natives, count in counts]
     @test reference ≈ [1.0 1.0 1.0; 3.0 3.0 3.0; 3.0 3.0 3.0;
-                       fill(0.5 / sqrt(1.5), 1, 3)]
+                       fill(0.5 / sqrt(1.5), 1, 3); fill(1 / 1.5, 1, 3); 3.0 3.0 3.0]
 
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
