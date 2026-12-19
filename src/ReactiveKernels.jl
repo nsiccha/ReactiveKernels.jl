@@ -202,7 +202,7 @@ export NativeScheduling
 export batched_ports, scalar_kernel
 export explain, code_expr, inputs, outputs, valtype
 export compose, extract, PreparationCache, BindingCache, prepare!, canon_id
-export KernelSpec, KernelObjectSpec, KernelObjectValue, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
+export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, jax_data_inputs, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
 export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_split, CppDataSplit, cpp_r_bindings,
     cpp_r_registration, cpp_wasm_bindings
