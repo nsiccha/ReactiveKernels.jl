@@ -2287,8 +2287,13 @@ function _cpp_expr(ctx, ex)
             writable = _cpp_dotted_writable(ctx, ex, f, args)
             result = try
                 deferred = f === cumsum && ex in ctx.ownership.deferrable ? _cpp_cumsum_deferred(ctx, args) : nothing
-                deferred !== nothing ? deferred :
+                if f === (^) && _kernel_literal_power(ex.args[1], @view ex.args[2:end])
+                    _cpp_literal_pow(ctx, f, args[1], Val(ex.args[3]))
+                elseif deferred !== nothing
+                    deferred
+                else
                     isempty(writable) ? _cpp_call(ctx, f, args) : _cpp_materialize(ctx, only(args); writable)
+                end
             finally
                 _cpp_end_pending!(ctx, pending)
             end
@@ -3110,9 +3115,11 @@ function _cpp_call(ctx, f, args)
     elseif f === LogExpFunctions.log1mexp
         return _cpp_log1mexp(ctx, args)
     elseif f === ^
-        values = _cpp_value.(Ref(ctx), args)
-        values[1].T <: AbstractFloat || _cpp_error(ctx, "integer exponentiation is not translated yet")
-        return _CppValue("rk_cpp::power(" * join((v.code for v in values), ", ") * ")", values[1].T)
+        base, exponent = _cpp_value.(Ref(ctx), args)
+        base.T <: AbstractFloat ||
+            (base.T in _CPP_SCALAR_TYPES && exponent.T in _CPP_SCALAR_TYPES && exponent.T <: Integer) ||
+            _cpp_error(ctx, "power of ", base.T, " by ", exponent.T, " is not translated yet")
+        return _CppValue("rk_cpp::power($(base.code), $(exponent.code))", base.T)
     elseif f in (min, max)
         values = _cpp_value.(Ref(ctx), args)
         # Julia converts each operand to the promoted type, so a negative
@@ -4307,6 +4314,43 @@ _cpp_inline_hint() = raw"""
 #endif
 """
 
+function _cpp_power_runtime(portable)
+    prefix = portable ? "RK_CPP_ALWAYS_INLINE " : ""
+    context = portable ? "context& ctx, " : ""
+    check = portable ? "  if (RK_CPP_UNLIKELY(ctx.error)) return BaseType{};\n" : ""
+    failure = portable ? "ctx.error = 4; return BaseType{};" : "throw std::domain_error(\"RK power domain\");"
+    """
+    template<class BaseType, class Exponent> $(prefix)BaseType power($(context)BaseType base, Exponent exponent) {
+    $(check)  if constexpr (std::is_integral<BaseType>::value) {
+        if constexpr (std::is_signed<Exponent>::value) {
+          if (exponent < 0) {
+            if (base == BaseType(1)) return base;
+            if (base == BaseType(-1)) return (exponent & 1) ? base : BaseType(1);
+            $failure
+          }
+        }
+        BaseType result = 1;
+        while (exponent != 0) {
+          if (exponent & 1) result = multiply<BaseType>(result, base);
+          exponent >>= 1;
+          if (exponent != 0) base = multiply<BaseType>(base, base);
+        }
+        return result;
+      } else {
+        if constexpr (std::is_integral<Exponent>::value) {
+          // std::pow takes the exponent as a double, which rounds an odd one
+          // past 2^53 to an even one and would lose the sign of the base.
+          if ((exponent & 1) && std::abs(static_cast<double>(exponent)) >= 9007199254740992.0 && std::signbit(base))
+            return -std::pow(-base, exponent);
+        } else if (RK_CPP_UNLIKELY(base < 0 && std::trunc(exponent) != exponent)) {
+          $failure
+        }
+        return std::pow(base, exponent);
+      }
+    }
+    """
+end
+
 _cpp_runtime() = _cpp_inline_hint() * raw"""
 #ifndef REACTIVEKERNELS_CPP_RUNTIME_HPP
 #define REACTIVEKERNELS_CPP_RUNTIME_HPP
@@ -4386,10 +4430,7 @@ template<class T, class U> T convert_integer(U x) {
   }
   return static_cast<T>(x);
 }
-template<class T, class U> T power(T x, U y) {
-  if (x < 0 && std::trunc(y) != y) throw std::domain_error("RK power domain");
-  return std::pow(x, y);
-}
+""" * _cpp_power_runtime(false) * raw"""
 template<class T> T min(std::initializer_list<T> args) {
   auto it = args.begin(); T value = *it++;
   for (; it != args.end(); ++it) {
