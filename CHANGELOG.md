@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.137
+
+- `cpp_source` translates `axes(number)` as `()` and `axes(number, d)` as
+  `1:1` for positive `d`. `Base.Broadcast.broadcast_shape` combines tuples
+  of integer unit ranges at run time, expanding singleton axes and retaining
+  trailing dimensions. Incompatible axes give status 1 in `:portable`.
+
 ## 0.2.136
 
 - Generated C++ sums a `cumsum` past 128 entries, pairwise as Julia does, in a

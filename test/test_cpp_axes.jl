@@ -39,6 +39,28 @@ end
     lp = sum(w)
 end
 
+@kernel cell_axes(rows::Vector{Int64}, cols::Vector{Int64}, scales::Vector{Float64},
+                  height::Int64, width::Int64) = begin
+    sizes = plate(eachindex(rows)) do index
+        matrix = fill(0.0, rows[index], cols[index])
+        scale = fill(0.0, height, width)
+        pair = Base.Broadcast.broadcast_shape(axes(matrix), axes(scale))
+        scalar = Base.Broadcast.broadcast_shape(axes(matrix), axes(scales[index]))
+        shape = Base.Broadcast.broadcast_shape(axes(scales[index]), pair, scalar)
+        length(shape[1]) + 100 * length(shape[2])
+    end
+    total = sum(sizes)
+end
+
+@kernel range_axes(start::Int64, count::Int64, dimension::Int64) = begin
+    result = begin
+        left = (start:(start + count - 1),)
+        right = (1:count, axes(count, dimension))
+        shape = Base.Broadcast.broadcast_shape(left, right)
+        first(shape[1]) + length(shape[2]) + length(axes(count))
+    end
+end
+
 const LENGTHS = (0, 1, 3, 17)
 frequencies(n) = [(pi * k / 4)^2 for k in 1:n]
 
@@ -50,9 +72,13 @@ frequencies(n) = [(pi * k / 4)^2 for k in 1:n]
     end
     weights = prepare(axes_weights; want = :total)
     loops = prepare(axes_loops; want = :result)
+    cells = prepare(cell_axes; want = :total)
+    ranges = prepare(range_axes; want = :result)
     for runtime in (:exceptions, :portable)
         sources = [cpp_source(axes_weights; want = :total, name = :axes_weights, runtime),
-                   cpp_source(axes_loops; want = :result, name = :axes_loops, runtime)]
+                   cpp_source(axes_loops; want = :result, name = :axes_loops, runtime),
+                   cpp_source(cell_axes; want = :total, name = :cell_axes, runtime),
+                   cpp_source(range_axes; want = :result, name = :range_axes, runtime)]
         mktempdir() do dir
             source, library = joinpath(dir, "axes.cpp"), joinpath(dir, "axes." * Libdl.dlext)
             write(source, join(sources, "\n"))
@@ -61,6 +87,46 @@ frequencies(n) = [(pi * k / 4)^2 for k in 1:n]
             handle = Libdl.dlopen(library)
             try
                 fw, fl = Libdl.dlsym(handle, :axes_weights), Libdl.dlsym(handle, :axes_loops)
+                cell_entry = Libdl.dlsym(handle, :cell_axes)
+                range_entry = Libdl.dlsym(handle, :range_axes)
+                output = Ref{Int64}(-1)
+                portable_cells(rows, cols, scales, height, width) =
+                    ccall(cell_entry, Cint, (Ptr{Int64}, Int64, Ptr{Int64}, Int64, Ptr{Float64},
+                          Int64, Int64, Int64, Ref{Int64}), rows, length(rows), cols, length(cols),
+                          scales, length(scales), height, width, output)
+                for (rows, cols, height, width) in (([2, 1], [2, 3], 1, 1), ([1, 3], [4, 1], 3, 4),
+                                                    ([0, 1], [1, 2], 0, 2), (Int64[], Int64[], 1, 1))
+                    scales = ones(length(rows))
+                    actual = if runtime === :portable
+                        @test portable_cells(rows, cols, scales, height, width) == 0
+                        output[]
+                    else
+                        ccall(cell_entry, Int64, (Ptr{Int64}, Int64, Ptr{Int64}, Int64, Ptr{Float64},
+                              Int64, Int64, Int64), rows, length(rows), cols, length(cols), scales,
+                              length(scales), height, width)
+                    end
+                    @test actual == cells(rows, cols, scales, height, width)
+                end
+                for (start, count) in ((1, 3), (4, 1), (2, 0))
+                    actual = if runtime === :portable
+                        @test ccall(range_entry, Cint, (Int64, Int64, Int64, Ref{Int64}),
+                                    start, count, 2, output) == 0
+                        output[]
+                    else
+                        ccall(range_entry, Int64, (Int64, Int64, Int64), start, count, 2)
+                    end
+                    @test actual == ranges(start, count, 2)
+                end
+                if runtime === :portable
+                    output[] = -1
+                    @test_throws DimensionMismatch cells([2], [3], [1.0], 2, 4)
+                    @test portable_cells([2], [3], [1.0], 2, 4) == 1
+                    @test portable_cells([2], [3], Float64[], 1, 1) == 3
+                    @test_throws DimensionMismatch ranges(2, 3, 1)
+                    @test ccall(range_entry, Cint, (Int64, Int64, Int64, Ref{Int64}), 2, 3, 1, output) == 1
+                    @test ccall(range_entry, Cint, (Int64, Int64, Int64, Ref{Int64}), 1, 3, 0, output) == 3
+                    @test output[] == -1
+                end
                 result = Ref(NaN)
                 # One compiled program for every length: the extent is data.
                 for n in LENGTHS, rho in (0.5, 2.0)
