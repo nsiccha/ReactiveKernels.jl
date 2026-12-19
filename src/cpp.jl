@@ -2276,6 +2276,11 @@ function _cpp_expr(ctx, ex)
             elseif x isa Expr && x.head === :kw
                 push!(keywords, _cpp_keyword_argument(ctx, x))
                 continue
+            elseif Meta.isexpr(x, :..., 1)
+                spread = _cpp_splat!(ctx, x)
+                spread isa Vector || return _cpp_bottom!(ctx, spread)
+                append!(args, spread)
+                continue
             end
             fields = keyed ? _cpp_callee_object_fields(ctx, f, j) : nothing
             value = _cpp_bind_argument!(ctx, x, takes || provisional, fields)
@@ -3429,6 +3434,20 @@ end
 
 # A call argument translated into a local of its own (`_cpp_argument!`).
 _cpp_bind_argument!(ctx, x, takes, fields = nothing) = _cpp_argument!(ctx, _cpp_expr(ctx, x), takes, fields)
+
+# The arguments a splat `xs...` passes: `xs`, evaluated once where it stands, is
+# a tuple or named tuple, whose type fixes how many values it has, and each is
+# an argument. A vector's length is data, and a C++ call takes a fixed number
+# of arguments. Returns `xs` itself where its evaluation always throws.
+function _cpp_splat!(ctx, x)
+    value = _cpp_value(ctx, _cpp_bind_argument!(ctx, x.args[1], false))
+    _cpp_is_bottom(value) && return value
+    value.T <: Union{Tuple,NamedTuple} && !Base.isvatuple(value.T) || _cpp_error(ctx, "the splat `", x, "` of a ",
+        value.T, " is not translated: how many arguments it passes must be known from its type, as a tuple's is")
+    # An empty tuple passes nothing; C++ warns of a local nothing reads.
+    fieldcount(value.T) == 0 && _cpp_line!(ctx, "static_cast<void>(" * value.code * ");")
+    Any[_cpp_argument!(ctx, _cpp_destructure_element(ctx, value, i), false) for i in 1:fieldcount(value.T)]
+end
 
 # One keyword argument of a call as `name => expression`: `k = v`, or `k`
 # for `k = k`.

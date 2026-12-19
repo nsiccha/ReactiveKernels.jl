@@ -802,8 +802,7 @@ function _cpp_logexp_scalar(ctx, f, args)
         return _cpp_call(ctx, implementation, values)
     end
     T = promote_type((v.T for v in values)...)
-    promoted = Any[v.T === T ? v : _cpp_call(ctx, T, Any[v]) for v in values]
-    _cpp_call(ctx, _cpp_logsubexp_float, promoted)
+    _cpp_call(ctx, _cpp_logsubexp_float, _cpp_converted(ctx, T, values))
 end
 
 # The translation of one of these calls, or `nothing` for any other call.

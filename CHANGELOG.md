@@ -22,6 +22,24 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.141
+
+- `cpp_source` translates `similar(A)`, `similar(A, T)`, `similar(A, dims...)`
+  and `similar(A, T, dims...)` of a numerical vector, range or matrix, with
+  integer extents or one tuple of them: a new array, as
+  `Array{T}(undef, dims...)` already was. It also translates SpecialFunctions'
+  `logabsgamma` and `logabsbeta` of `Float64`, `Float32` or integer operands,
+  and with them `logbeta` and `beta`, which call `logabsbeta`. Above 8 the
+  larger operand keeps SpecialFunctions' own formula, so two large log-gammas
+  never cancel. `similar` and `logbeta` raised `CppEmissionError` before
+  (snag `cpp-source-simil-969733fe`). See
+  [C++ special functions](docs/src/cpp-special-functions.md).
+- `cpp_source` translates a splat `f(xs...)` whose `xs` is a tuple or named
+  tuple: its values are arguments in place, and `xs` is evaluated once. A
+  splatted vector is still refused, because its length is data. `promote` of
+  real numbers translates too, and so does a destructuring assignment
+  `(a, b) = f(x)` in a plain helper read from its lowered code.
+
 ## 0.2.140
 
 - `cpp_source` and `cpp_entry` translate a power of two integers, such as

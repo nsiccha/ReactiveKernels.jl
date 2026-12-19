@@ -153,7 +153,8 @@ evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
 
 [C++ special functions](cpp-special-functions.md) covers SpecialFunctions'
-`loggamma`, `digamma`, `erf`, `erfc`, `erfcx`, `gamma_inc` and `besselix`.
+`loggamma`, `logbeta`, `digamma`, `erf`, `erfc`, `erfcx`, `gamma_inc` and
+`besselix`.
 
 Owned scalar-result rules emit graph-derived reverse registrations in both
 runtimes. LLVM `opt` must run `preserve-nvvm,enzyme,preserve-nvvm-end`;
