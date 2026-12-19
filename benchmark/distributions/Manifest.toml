@@ -538,11 +538,9 @@ version = "0.0.61+0"
 
 [[deps.LMDB]]
 deps = ["CEnum", "LMDB_jll"]
-git-tree-sha1 = "29bb153e1c804bb1cde70c61d7060dcb7c676fb5"
-repo-rev = "029c338dab880bae326a35415a87c76984a2ed28"
-repo-url = "https://github.com/nsiccha/LMDB.jl.git"
+git-tree-sha1 = "e0458fb636498ce6b14ca34a646885afac53c7e8"
 uuid = "11f193de-5e89-5f17-923a-7d207d56daf9"
-version = "3.0.1"
+version = "3.0.2"
 
 [[deps.LMDB_jll]]
 deps = ["Artifacts", "JLLWrappers", "Libdl"]
@@ -774,6 +772,18 @@ uuid = "3fa0cd96-eef1-5676-8a61-b3b8758bbffb"
 deps = ["SHA"]
 uuid = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
 
+[[deps.Random123]]
+deps = ["Random", "RandomNumbers"]
+git-tree-sha1 = "dbe5fd0b334694e905cb9fda73cd8554333c46e2"
+uuid = "74087812-796a-5b5d-8853-05524746bad3"
+version = "1.7.1"
+
+[[deps.RandomNumbers]]
+deps = ["Random"]
+git-tree-sha1 = "c6ec94d2aaba1ab2ff983052cf6a606ca5985902"
+uuid = "e6cf234a-135c-5ec9-84dd-332b85af5143"
+version = "1.6.0"
+
 [[deps.ReactantCore]]
 deps = ["ExpressionExplorer", "MacroTools"]
 git-tree-sha1 = "a995d76028ffa171906871188412a310a3c7ec18"
@@ -781,15 +791,17 @@ uuid = "a3311ec8-5e00-46d5-b541-4f83e724a433"
 version = "0.1.28"
 
 [[deps.ReactiveKernels]]
-deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "RuntimeGeneratedFunctions", "SLEEFPirates"]
+deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = "../.."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.1.487"
+version = "0.2.144"
 
     [deps.ReactiveKernels.extensions]
+    ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
     ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
     ReactiveKernelsChainRulesCoreExt = "ChainRulesCore"
     ReactiveKernelsEnzymeExt = "Enzyme"
+    ReactiveKernelsFourierToolsExt = ["FourierTools", "AbstractFFTs"]
     ReactiveKernelsLowOrderRKExt = ["OrdinaryDiffEqLowOrderRK", "SciMLBase", "SciMLSensitivity"]
     ReactiveKernelsMutatingFunctionsExt = "MutatingFunctions"
     ReactiveKernelsSciMLODEExt = ["SciMLBase", "SciMLSensitivity"]
@@ -798,9 +810,11 @@ version = "0.1.487"
     ReactiveKernelsStatisticsExt = "Statistics"
 
     [deps.ReactiveKernels.weakdeps]
+    AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
     ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
     Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
     Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"
+    FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
     MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
     OrdinaryDiffEqBDF = "6ad6398a-0878-4a85-9266-38940aa047c8"
     OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
@@ -814,7 +828,7 @@ version = "0.1.487"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.23"
+version = "0.1.39"
 
 [[deps.Reexport]]
 git-tree-sha1 = "45e428421666073eab6f2da5c9d310d99bb12f9b"
@@ -1039,6 +1053,24 @@ version = "0.1.6"
 
     [deps.Tracy.weakdeps]
     TracyProfiler_jll = "0c351ed6-8a68-550e-8b79-de6f926da83c"
+
+[[deps.Treebars]]
+deps = ["Dates", "JSON", "OrderedCollections", "PrecompileTools"]
+git-tree-sha1 = "dc8fcb3ec130b6d90c196e4ec12bc6150f30af07"
+repo-rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"
+repo-url = "https://github.com/nsiccha/Treebars.jl.git"
+uuid = "e1e568c4-3a56-40a4-95fa-9b9c6c16fccb"
+version = "0.1.14"
+
+    [deps.Treebars.extensions]
+    HTMXObjectsExt = ["HTMXObjects", "HTTP"]
+    HTTPExt = "HTTP"
+    TermExt = "Term"
+
+    [deps.Treebars.weakdeps]
+    HTMXObjects = "b12ef442-5798-4353-80f3-9562b03a0cb6"
+    HTTP = "cd3eb016-35fb-5094-929b-558a96fad6f3"
+    Term = "22787eb5-b846-44ae-b979-8e399b8463ab"
 
 [[deps.UUIDs]]
 deps = ["Random", "SHA"]
