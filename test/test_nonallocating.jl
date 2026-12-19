@@ -1971,6 +1971,106 @@ end
     @test prepare_nonallocating(plain, x)(x) == plain(x) == [0.2, 0.4]
 end
 
+# An entry reads an array of number arrays, such as the rows a plate collects,
+# as it reads a matrix (snag `comprehension-su-fb5d9786`).
+@testset "comprehension entries read arrays of arrays" begin
+    collected(k) = count(op -> op isa ReactiveKernels._CollectStep, k.callables)
+    warm(k, args...) = (k(args...); @allocated k(args...))
+    rows = [[0.5, -1.0, 2.0], [0.25, -3.0], [1.5, 4.0, -0.5, 2.5]]
+    other = [[1.0, 2.0], [-2.0, 0.5, 3.0], [0.75, -1.25]]
+    summed = @kernel rows_sum(rows, n::Int) = begin
+        y = [sum(rows[t - l + 1][l] * l for l in 1:min(t, 2)) for t in 1:n]
+    end
+    entry = @kernel rows_entry(rows, n::Int) = begin y = [rows[i][1] for i in 1:n] end
+    ragged = @kernel rows_ragged(rows, n::Int) = begin
+        y = [sum(rows[i][l] for l in 1:length(rows[i]); init = 0.0) for i in 1:n]
+    end
+    named = @kernel rows_named(rows, n::Int) = begin
+        y = [begin row = rows[i]; row[1] + length(row) end for i in 1:n]
+    end
+    scanned = @kernel rows_scan(rows, n::Int) = begin
+        y = cumsum([rows[i][j] for i in 1:n, j in 1:2]; dims = 2)
+    end
+    matrices = @kernel rows_matrices(rows, n::Int) = begin y = [rows[i][1, 2] for i in 1:n] end
+    second = @kernel rows_second(rows, n::Int) = begin y = [rows[i][2] for i in 1:n] end
+    nested = @kernel rows_nested(rows, n::Int) = begin y = [rows[1][i][2] for i in 1:n] end
+    integers = @kernel rows_integers(rows, n::Int) = begin y = [rows[i][1] + 1 for i in 1:n] end
+    collected_cells = @kernel rows_plate(rows, n::Int) = begin
+        cells = plate(rows) do row
+            2.0 .* row
+        end
+        y = [cells[i][1] * sum(cells[n - i + 1][l] for l in 1:2) for i in 1:n]
+    end
+    covered = (
+        (summed, rows, other), (entry, rows, other), (named, rows, other),
+        (scanned, rows, other), (collected_cells, rows, other), (nested, [rows], [other]),
+        # Rows of their own lengths, an empty one included.
+        (ragged, rows, [Float64[], [1.0], [2.0, 3.0]]),
+        (matrices, [[i 2.0i] for i in 1.0:3.0], [[3.0i i; i i] for i in 1.0:3.0]),
+        (second, collect(eachrow([1.0 2.0; 3.0 4.0; 5.0 6.0])), collect(eachrow(ones(3, 2)))),
+        (integers, [[1, 2], [3], [4]], [[5], [6], [7]]),
+    )
+    for (spec, first_rows, second_rows) in covered
+        plain = prepare(spec; have = (:rows, :n), want = :y)
+        buffered = prepare_nonallocating(plain, first_rows, 3)
+        @test collected(buffered) == 1
+        for (point, n) in ((first_rows, 3), (second_rows, 3), (first_rows, 2), (first_rows, 0),
+                           (first_rows, 3))
+            result, reference = buffered(point, n), plain(point, n)
+            @test typeof(result) === typeof(reference)
+            @test result == reference
+        end
+        @test warm(buffered, first_rows, 3) == 0
+    end
+    # The loops run over the run time lengths, however many rows there are.
+    plain = prepare(summed; have = (:rows, :n), want = :y)
+    loops(n) = count("for ", string(code_expr(
+        prepare_nonallocating(plain, [[1.0, i] for i in 1.0:n], n))))
+    @test loops(4) == loops(40)
+    # A row missing at run time fails as in the native comprehension, as does a
+    # row that is too short.
+    buffered = prepare_nonallocating(plain, rows, 3)
+    for bad in (rows[1:2], [[0.5], [0.25], [1.5]])
+        @test_throws BoundsError plain(bad, 3)
+        @test_throws BoundsError buffered(bad, 3)
+    end
+    # Rows no entry reads may be undefined, also once the buffer is reused.
+    partial = Vector{Vector{Float64}}(undef, 3)
+    partial[1], partial[2] = rows[1], rows[2]
+    for _ in 1:2
+        @test buffered(partial, 2) == plain(partial, 2)
+    end
+    @test_throws UndefRefError plain(partial, 3)
+    @test_throws UndefRefError buffered(partial, 3)
+    # The result is the kernel's buffer. Passed back as a row, it is read, so
+    # the entries go into another array.
+    mirror = @kernel rows_mirrored(rows, n::Int) = begin
+        y = [rows[1][n - i + 1] + rows[2][i] for i in 1:n]
+    end
+    mirrored = prepare(mirror; have = (:rows, :n), want = :y)
+    inputs, fixed = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [0.5, 0.25, 0.125]
+    buffered = prepare_nonallocating(mirrored, inputs, 3)
+    borrowed = buffered(inputs, 3)
+    @test buffered(inputs, 3) === borrowed
+    kept = copy(borrowed)
+    @test buffered([borrowed, fixed], 3) == mirrored([kept, fixed], 3)
+    @test borrowed == kept
+    # Rows of no one concrete array type, or of values that are not bits
+    # numbers, keep Julia's comprehension.
+    first_entries = prepare(entry; have = (:rows, :n), want = :y)
+    for kept_rows in (AbstractVector{Float64}[[1.0], 2.0:3.0], [Real[1.0], Real[2]],
+                      [BigFloat[1], BigFloat[2]])
+        kept = prepare_nonallocating(first_entries, kept_rows, 2)
+        @test collected(kept) == 0
+        @test kept(kept_rows, 2) == first_entries(kept_rows, 2)
+    end
+    # So does an entry that is a row: it is the input's own array, not a number.
+    whole = @kernel rows_whole(rows, n::Int) = begin y = [rows[i] for i in 1:n] end
+    kept = prepare_nonallocating(prepare(whole; have = (:rows, :n), want = :y), rows, 3)
+    @test collected(kept) == 0
+    @test all(splat(===), zip(kept(rows, 3), rows))
+end
+
 # Scan steps that build arrays with comprehensions, whose loops write numbers
 # into their own array, so nothing they read outlives the iteration.
 module ScanComprehensionFixture

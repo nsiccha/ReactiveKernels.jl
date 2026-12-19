@@ -37,7 +37,7 @@ When one statement reads a dotted expression over dense floating-point arrays en
 
 A gather `h[W]` fills a buffer shaped like the integer index array `W`, of any rank. Dotted calls and `cumsum` or `cumprod` with literal `dims` check every index and read directly through `W`. For floating-point matrices, RK computes dotted and gathered operands inside the scan loop, as in `cumprod(1 .- h[W]; dims = 2)`, not Base's type-unstable pass.
 
-A comprehension of numbers over ranges or dense vectors, `[x[i] * w[j] for i in 1:n, j in 1:d]` or its `collect`, fills one reused buffer, also when entries `sum` generators over ranges. `cumsum` and `cumprod` accumulate in its loops. A filter, a second `for`, or array or mixed entries still allocate.
+A comprehension of numbers over ranges or dense vectors, `[x[i] * w[j] for i in 1:n, j in 1:d]` or its `collect`, fills one reused buffer. Entries may `sum` generators over ranges and read plate rows, `rows[i][j]`. `cumsum` and `cumprod` accumulate in its loops. Filters, second `for`s and array or mixed entries allocate.
 
 Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-point matrices can share one loop over rows. For example, `U = cumsum(x; dims = 2)` followed by `P = hcat(v, U) .* r` needs only `P`'s buffer. Extra readers, intervening writes, queries on dotted intermediates or scalar calls that might throw can prevent fusion.
 

@@ -12630,6 +12630,16 @@ function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
     end
     false
 end
+# An entry of an `Array` may be undefined. It holds no array, and a program that
+# never reads it runs, so the walk passes over it.
+function _replicated_alias(cache::AbstractArray, arg::Array)
+    Base.mightalias(cache, arg) && return true
+    _replicated_may_contain_array(eltype(arg)) || return false
+    for i in eachindex(arg)
+        isassigned(arg, i) && _replicated_alias(cache, arg[i]) && return true
+    end
+    false
+end
 _replicated_alias(cache::AbstractArray, arg::Union{Tuple,NamedTuple}) =
     _replicated_alias_any(cache, arg)
 _replicated_alias(cache::AbstractArray, arg) =

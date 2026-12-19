@@ -2132,6 +2132,15 @@ function _comprehension_iterator(V)
         _static_type(axes, V) === Tuple{Base.OneTo{Int}}
 end
 
+# What a comprehension's entry may read by name: a range, or a bits number, a
+# strided array of them, or a dense array of such arrays at any depth, such as
+# the rows a plate collects (`rows[i][j]`). The buffer the entries fill is
+# compared with every array the operand holds (`_replicated_alias`).
+_comprehension_operand(T) = T isa Type && (T <: AbstractRange || T <: Number && isbitstype(T) ||
+    _comprehension_array(T))
+_comprehension_array(T) = T <: StridedArray{<:Number} && isbitstype(eltype(T)) ||
+    T <: Array && isconcretetype(T) && isconcretetype(eltype(T)) && _comprehension_array(eltype(T))
+
 # A comprehension `[value for i in I, j in J]` of numbers, or `T[...]`: one
 # step gives the array (`_CollectStep`), and one retained loop per iterator,
 # the first innermost as `collect` runs them, stores each entry. `value` is in
@@ -2252,11 +2261,7 @@ function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, sc
         operand isa Symbol && operand in read && (env[operand] = get(ctx.argtypes, name, Any))
     end
     captured = sort!(collect(keys(env)); by = string)
-    all(captured) do name
-        t = env[name]
-        t isa Type && (t <: AbstractRange || t <: Number && isbitstype(t) ||
-                       t <: StridedArray{<:Number} && isbitstype(eltype(t)))
-    end || return nothing
+    all(name -> _comprehension_operand(env[name]), captured) || return nothing
     argtypes = Any[env[name] for name in captured]
     _update_types_settled!(env, Any[loops(body)]) &&
         _update_calls_typed(calls, Any[loops(body)], env) || return nothing
