@@ -354,7 +354,8 @@ _runtime_macro_error() = throw(ArgumentError(
     KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = (;))
 
 Build a stateless, function-shaped [`@kernel`](@ref) definition supplied at
-run time. Free names read `bindings` first, then globals in `mod`. The name
+run time. Free names read `bindings` first, then globals in `mod`, which must
+therefore see `plate` and `scan` if the definition uses them. The name
 in the signature is never installed. A bound child kernel is available during
 graph expansion, including inside a lazy branch.
 

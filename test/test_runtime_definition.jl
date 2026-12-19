@@ -242,6 +242,61 @@ end
     @test prepare(parent.guarded)(3.0, 2.0, -1.0) == 4.0
 end
 
+@kernel reference_cells(data, gain) = plate(data) do value
+    scaled = gain * value
+    scaled * scaled + 1.0
+end
+@kernel reference_steps(data, gain) = scan(data; init = 0.0) do carry, value
+    scaled = gain * value
+    next = carry + scaled * scaled + 1.0
+    (next, next)
+end
+
+# Build every definition in a world entered before construction.
+function immediate_kernels(definitions; mod, bindings)
+    before = (Base.get_world_counter(), RK._construction_evaluations())
+    kernels = map(d -> prepare(kernel_from_expr(d; mod, bindings)), definitions)
+    @test (Base.get_world_counter(), RK._construction_evaluations()) == before
+    kernels
+end
+
+@testset "runtime plates and scans call bound graphs and object endpoints" begin
+    square = KernelSpec(:(square(value) = value * value); mod = Provider)
+    child = kernel_from_expr(:(child(value, gain) = begin
+        scaled = gain * value
+        shifted() = scaled * scaled + 1.0
+    end); mod = Provider)
+    bindings = (; square, child)
+    cells = (:(cells(data, gain) = plate(data) do value
+                 square(gain * value) + 1.0
+             end),
+             :(cells(data, gain) = plate(data) do value
+                 child(value, gain).shifted()
+             end))
+    steps = (:(steps(data, gain) = scan(data; init = 0.0) do carry, value
+                 next = carry + square(gain * value) + 1.0
+                 (next, next)
+             end),
+             :(steps(data, gain) = scan(data; init = 0.0) do carry, value
+                 next = carry + child(value, gain).shifted()
+                 (next, next)
+             end))
+    kernels = map((cells, steps)) do definitions
+        immediate_kernels(definitions; mod = @__MODULE__, bindings)
+    end
+    data = [1.0, 2.0, 3.0]
+    total(kernel, data, gain) = sum(kernel(data, gain))
+    gradient(kernel) = last(only(Enzyme.autodiff(Enzyme.Reverse, total, Enzyme.Active,
+        Enzyme.Const(kernel), Enzyme.Const(data), Enzyme.Active(2.0))))
+    for (reference, group) in zip((reference_cells, reference_steps), kernels)
+        expected = prepare(reference)
+        for kernel in group
+            @test kernel(data, 2.0) == expected(data, 2.0)
+            @test gradient(kernel) == gradient(expected)
+        end
+    end
+end
+
 @testset "unsupported runtime syntax never falls back to evaluation" begin
     before = RK._construction_evaluations()
     # RK consumes graph annotations as syntax. Neither a recipe nor a default

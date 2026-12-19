@@ -170,6 +170,10 @@ The call to `value()` becomes part of the graph during construction. Neither
 values outside a graph, define the object with `@kernel` instead: those
 calls use Julia methods installed at the definition site.
 
+Both constructors look up every global name in `mod`, `plate` and `scan`
+included. Pass a module with `using ReactiveKernels` when a definition
+contains either one; otherwise construction raises `ArgumentError`.
+
 ## Boundary
 
 `have` selects supplied values; `want` selects results. A value computed in one
