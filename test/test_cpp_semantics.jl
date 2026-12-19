@@ -227,11 +227,17 @@ end
 @kernel runtime_power(base, exponent) = result = base^exponent
 @kernel inverse_square(base::Int64) = result = base^-2
 @kernel sum_of_squares(values::Vector{Int64}) = result = sum(values .^ 2)
+@kernel dotted_powers(values::Vector{Float32}, exponents::Vector{Float64}) = begin
+    powers = values .^ exponents
+    result = sum(powers) + powers[1]
+end
 @kernel floor_of(modes, width) = begin
     rho_floor = modes[1] == 1 ? 0.0 : (4 * width / pi) * sqrt(log(100.0) / (modes[1]^2 - 1))
     return rho_floor
 end
 
+const FLOAT_POWERS = [(2.0, 0.5), (1.1, 0.1), (1.1, 2.0), (-2.0, 3.0), (-2.0, 0.5), (-Inf, 0.5),
+                      (0.0, -1.0), (-0.0, -3.0), (-0.0, 0.5), (-2.0, Inf), (-2.0, NaN), (1.0, NaN)]
 const POWER_CASES = (
     (Int64, Int64, [(0, 0), (0, -1), (2, -2), (2, 63), (3, 47), (typemax(Int64), 2),
                     (1, -3), (-1, -3), (-1, typemin(Int64)), (-1, typemax(Int64))]),
@@ -239,15 +245,28 @@ const POWER_CASES = (
     (UInt64, Int32, [(0, 0), (3, -1), (typemax(UInt64), -3)]),
     (UInt32, Bool, [(7, false), (7, true)]),
     (Bool, Int64, [(false, 0), (false, -2), (true, -3)]),
-    (Float64, Int64, [(2.0, -3), (-1.0, typemax(Int64)), (-0.0, 3)]))
+    (Float64, Int64, [(2.0, -3), (-1.0, typemax(Int64)), (-0.0, 3)]),
+    (Float32, Int64, [(1.1, 3), (2.0, -3), (-1.0, typemax(Int64))]),
+    # Two floats promote, so a Float32 beside a Float64 gives a Float64.
+    (Float32, Float64, FLOAT_POWERS),
+    (Float64, Float32, FLOAT_POWERS),
+    (Float32, Float32, FLOAT_POWERS),
+    (Float64, Float64, FLOAT_POWERS))
+power_type(base, exponent) = Base.promote_op(^, base, exponent)
 
 # `ccall` takes its argument types literally, so each pair has its own method.
 for (Base_, Exponent_, _) in POWER_CASES
     @eval call_power(pointer, base::$Base_, exponent::$Exponent_, output) =
-        ccall(pointer, Cint, ($Base_, $Exponent_, Ref{$Base_}), base, exponent, output)
+        ccall(pointer, Cint, ($Base_, $Exponent_, Ref{$(power_type(Base_, Exponent_))}), base, exponent, output)
 end
+# `std::pow` may differ from Julia's `^` of two floats in the last bits, far
+# below the rounding of a Float64 to a Float32.
+same_power(x, y, exponent) = x === y
+same_power(x::T, y::T, exponent::AbstractFloat) where {T<:AbstractFloat} =
+    isapprox(x, y; rtol = 4eps(T), nans = true) && (isnan(y) || signbit(x) == signbit(y))
 function check_power(pointer, base, exponent)
-    output = Ref(one(base))
+    initial = one(power_type(typeof(base), typeof(exponent)))
+    output = Ref(initial)
     status = call_power(pointer, base, exponent, output)
     expected = try
         base^exponent
@@ -256,10 +275,10 @@ function check_power(pointer, base, exponent)
         nothing
     end
     @test status == (expected === nothing ? 4 : 0)
-    @test output[] === (expected === nothing ? one(base) : expected)
+    @test same_power(output[], expected === nothing ? initial : expected, exponent)
 end
 
-@testset "C++ integer powers preserve the base type, overflow and domain" begin
+@testset "C++ powers have Julia's types, overflow and domain" begin
     compiler = Sys.which("c++")
     if compiler === nothing
         @test_skip "a C++17 compiler is needed for numerical ABI checks"
@@ -271,15 +290,17 @@ end
                 portable ? cpp_entry(floor_of; types, name = :floor_of).source :
                     cpp_source(floor_of; types, name = :floor_of),
                 cpp_source(inverse_square; want = :result, name = :inverse_square, runtime),
-                cpp_source(sum_of_squares; want = :result, name = :sum_of_squares, runtime)]
+                cpp_source(sum_of_squares; want = :result, name = :sum_of_squares, runtime),
+                cpp_source(dotted_powers; want = :result, name = :dotted_powers, runtime)]
             for (index, (base, exponent, _)) in enumerate(POWER_CASES)
                 name = Symbol("power_", index)
                 push!(sources, cpp_source(runtime_power; types = (base, exponent), want = :result, name, runtime))
                 portable && continue
                 input = ReactiveKernels._cpp_type(base)
                 count = ReactiveKernels._cpp_type(exponent)
+                result = ReactiveKernels._cpp_type(power_type(base, exponent))
                 push!(sources, """
-                extern "C" int checked_$name($input base, $count exponent, $input* output) {
+                extern "C" int checked_$name($input base, $count exponent, $result* output) {
                   try { *output = $name(base, exponent); return 0; }
                   catch (const std::domain_error&) { return 4; }
                 }
@@ -303,6 +324,16 @@ end
                     squares = Libdl.dlsym(handle, :sum_of_squares)
                     scalar = Ref(0.0)
                     total = Ref(Int64(0))
+                    dotted = Libdl.dlsym(handle, :dotted_powers)
+                    values, exponents = Float32[1.1, 2, 3], [0.1, 0.5, 2.0]
+                    if portable
+                        @test ccall(dotted, Cint, (Ptr{Float32}, Int64, Ptr{Float64}, Int64, Ref{Float64}),
+                                    values, 3, exponents, 3, scalar) == 0
+                    else
+                        scalar[] = ccall(dotted, Float64, (Ptr{Float32}, Int64, Ptr{Float64}, Int64),
+                                         values, 3, exponents, 3)
+                    end
+                    @test scalar[] ≈ sum(values .^ exponents) + values[1]^exponents[1] rtol = 1e-14
                     for value in (-2, 0, 4)
                         if portable
                             @test ccall(inverse, Cint, (Int64, Ref{Float64}), value, scalar) == 0
@@ -335,14 +366,17 @@ end
 
 @kernel power_loss(x::Vector{Float64}, n::Int64, m::Int64) = result = (sum(x .^ 3) + sum(x .^ n)) * m^2
 
-@testset "static Enzyme reverse through integer powers" begin
+@kernel mixed_power_loss(y::Vector{Float64}, base::Float32) = result = sum(base .^ y)
+
+@testset "static Enzyme reverse through powers" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
     clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
     opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
     if isempty(plugin) || clang === nothing || opt === nothing
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN, clang++-21 and opt-21"
     else
-        source = cpp_source(power_loss; want = :result, name = :power_loss, runtime = :portable, gradient = :x)
+        source = join((cpp_source(power_loss; want = :result, name = :power_loss, runtime = :portable, gradient = :x),
+                       cpp_source(mixed_power_loss; want = :result, name = :mixed_power_loss, runtime = :portable, gradient = :y)), "\n")
         mktempdir() do dir
             file, ll, ell, bc = (joinpath(dir, "power_loss" * ext) for ext in (".cpp", ".ll", ".e.ll", ".bc"))
             write(file, source)
@@ -361,6 +395,14 @@ end
                     @test value[] ≈ native(x, n, m)
                     # The closed form, an independent reference.
                     @test dx ≈ [(3 * v^2 + n * v^(n - 1)) * m^2 for v in x]
+                end
+                mixed = Libdl.dlsym(handle, :mixed_power_loss_gradient)
+                for y in (Float64[], [0.5], [-1.5, 0.1, 2.0]), base in (1.1f0, 3.0f0)
+                    value, dy = Ref(NaN), fill(NaN, length(y))
+                    @test ccall(mixed, Cint, (Ptr{Float64}, Int64, Float32, Ref{Float64}, Ptr{Float64}),
+                                y, length(y), base, value, dy) == 0
+                    @test value[] ≈ sum(base .^ y) rtol = 1e-14
+                    @test dy ≈ [base^v * log(Float64(base)) for v in y] rtol = 1e-14
                 end
             end
         end

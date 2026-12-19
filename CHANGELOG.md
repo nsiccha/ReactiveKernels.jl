@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.143
+
+- `cpp_source` and `cpp_entry` give a power of two floats the type Julia
+  gives it: a `Float32` to a `Float64`, also as `.^`, is a `Float64`. It took
+  the type of the base, so `2.0f0^0.5` came back rounded to single precision
+  with no error. An integer exponent still keeps the type of the base. A
+  negative float to a NaN power is NaN, as in Julia, where the generated code
+  reported a domain error. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
 ## 0.2.142
 
 - `kernel_from_expr(definition; mod, bindings)` builds either a function graph or
