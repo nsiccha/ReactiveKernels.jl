@@ -103,10 +103,10 @@ mod = @__MODULE__, bindings = (; leaf = identity))` returns a function that
 accepts a required keyword `offset`.
 
 Use ordinary named arguments with optional type names and defaults. Keywords
-may be required. Read-only lambdas and generators can capture arguments and
-`let` bindings. Multiple methods, `where` parameters, varargs, macros and
-nested functions that reassign outer variables are unsupported. Supply
-trusted code only. Calls execute the Julia operations in the definition.
+may be required. Read-only lambdas, `do` blocks and generators can capture
+arguments and `let` bindings. Multiple methods, `where` parameters, varargs,
+macros and nested functions that reassign outer variables are unsupported.
+Supply trusted code only. Calls execute the Julia operations in the definition.
 
 Use [`@kernel`](@ref) for a graph with named inputs and outputs. A helper
 called in a kernel is translated within each exporter's supported subset.

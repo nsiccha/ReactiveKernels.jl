@@ -176,6 +176,8 @@ end
         map((a, b) -> a * b + c, x, y)), ([1., 2.], [2., 3.], 2.0), [4., 8.])
     generated(cache, :(product(n::Int, m::Int) =
         sum(i*j for i in 1:n, j in 1:m)), (2, 3), 18)
+    generated(cache, :(block(x::Vector{Float64}, c::Float64) =
+        sum(x; init = c) do v; v * c; end), ([1., 2.], 2.0), 8.0)
 end
 
 @testset "Julia-owned scopes and unsupported construction syntax are counted" begin
