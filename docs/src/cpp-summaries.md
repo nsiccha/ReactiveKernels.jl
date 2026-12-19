@@ -19,6 +19,9 @@ continues [Base operations in helpers](base-operations.md).
   `std::domain_error`) unless `x` or `-x` is one. A negative exponent written
   as a literal gives a float instead, as in Julia: `2^-2` is 0.25, while
   `n = -2; 2^n` is the error. An integer to a float power stays refused.
+- `x^y` of two floats has the wider of their types (0.2.141 and later), also
+  as `.^`: `2.0f0^0.5` is a `Float64`. A float to an integer power keeps the
+  type of `x`. A negative `x` to a fractional `y` is a `DomainError`.
 - Statistics' `median(x)` of a vector or matrix of numbers (0.2.114 and later,
   with Statistics loaded): a float of the entries' type, or a `Float64` for
   integers. Any NaN entry gives NaN, the order is Julia's (`-0.0` before

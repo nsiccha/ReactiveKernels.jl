@@ -3119,7 +3119,10 @@ function _cpp_call(ctx, f, args)
         base.T <: AbstractFloat ||
             (base.T in _CPP_SCALAR_TYPES && exponent.T in _CPP_SCALAR_TYPES && exponent.T <: Integer) ||
             _cpp_error(ctx, "power of ", base.T, " by ", exponent.T, " is not translated yet")
-        return _CppValue("rk_cpp::power($(base.code), $(exponent.code))", base.T)
+        # Julia promotes two floats first; an integer exponent keeps the base's type.
+        T = exponent.T <: AbstractFloat ? promote_type(base.T, exponent.T) : base.T
+        code = T === base.T ? base.code : "static_cast<$(_cpp_type(T))>($(base.code))"
+        return _CppValue("rk_cpp::power($code, $(exponent.code))", T)
     elseif f in (min, max)
         values = _cpp_value.(Ref(ctx), args)
         # Julia converts each operand to the promoted type, so a negative
@@ -4342,7 +4345,7 @@ function _cpp_power_runtime(portable)
           // past 2^53 to an even one and would lose the sign of the base.
           if ((exponent & 1) && std::abs(static_cast<double>(exponent)) >= 9007199254740992.0 && std::signbit(base))
             return -std::pow(-base, exponent);
-        } else if (RK_CPP_UNLIKELY(base < 0 && std::trunc(exponent) != exponent)) {
+        } else if (RK_CPP_UNLIKELY(base < 0 && std::trunc(exponent) != exponent && !std::isnan(exponent))) {
           $failure
         }
         return std::pow(base, exponent);
