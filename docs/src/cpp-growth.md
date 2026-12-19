@@ -28,12 +28,20 @@ function of the body may do the appending ([C++ tables, tuples and local
 helpers](cpp-tables.md)).
 
 `out` may start as any new vector, such as `Float64[]`, `zeros(n)`, `copy(v)`,
-a comprehension or a broadcast. The loop may read it, write its entries and
+a comprehension or a broadcast, also behind `sizehint!(Float64[], n)` (0.2.133
+and later), which returns its vector and changes no value. The loop may read it, write its entries and
 assign it another new vector. Each entry is converted to the element type (an
 `InexactError`, status 7, where Julia throws one). In the portable runtime a
 full vector moves to storage twice as large, so `n` appends take time
 proportional to `n`; the old storage is freed with the call's, or by a loop
 that frees its temporaries. Static Enzyme differentiates through the moves.
+
+A comprehension of numbers with a filter or nested `for` clauses (0.2.114 and
+later), `[v for v in x if v > 0]` or `[i for i in eachindex(a) for _ in b]`,
+is these loops written out: the first clause outermost, each later clause's
+sequence evaluated for every element of the earlier ones, each element
+appended to a fresh vector. A clause of two iterators beside a filter or a
+nested clause, and elements that are not numbers, raise `CppEmissionError`.
 
 ## One name while it grows
 

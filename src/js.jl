@@ -2021,6 +2021,23 @@ const _JS_CHECKED = Dict{Any,Symbol}(
 const _JS_COMPARE = Dict{Any,String}(Base.:< => "<", Base.:<= => "<=", Base.:> => ">",
                                      Base.:>= => ">=", Base.:(==) => "===", Base.:!= => "!==")
 
+# Element `i` of `(a, b, …) = value` (`_kernel_destructure_element`), with `i`
+# known while translating, as a plate cell's element reads
+# (`_KernelDestructureElement{I}`, `_plate_cell_plan`) and a one-name
+# `(a,) = value` (`_kernel_destructure_first`) call it: a tuple's or named
+# tuple's field `i`, as `getfield` reads it natively. Translated as a function
+# of its own, `i` would be a runtime argument, which a field read refuses
+# (todo 1vr8g34). A vector's entry, also at a runtime `i`, translates from the
+# helper's body.
+function _js_function_call(ir::_JsIR, ::typeof(_kernel_destructure_element), args, T)
+    length(args) == 2 && args[2] isa _JsVal && args[2].static && args[2].value isa Int || return nothing
+    S = _js_type(args[1])
+    S <: Union{Tuple,NamedTuple} || return nothing
+    i = args[2].value
+    1 <= i <= fieldcount(S) || _js_error(ir.fn.mod, "destructuring element ", i, " of a `", S, "`")
+    _js_function_call(ir, Core.getfield, Any[args[1], args[2]], T)
+end
+
 function _js_function_call(ir::_JsIR, f::Function, args, T)
     mod = ir.fn.mod
     nums = all(a -> _js_isnumber(a) && !(_js_type(a) === Bool), args)
@@ -2032,6 +2049,13 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         1 <= i <= n || _js_error(mod, "destructuring element ", i, " of a `", _js_type(args[1]), "`")
         item = _js_function_call(ir, Core.getfield, Any[args[1], _js_static(i)], fieldtype(_js_type(args[1]), i))
         item === nothing && return nothing
+        return _JsTuple(Any[item, _js_static(i + 1)], Tuple{_js_type(item),Int})
+    elseif f === Base.indexed_iterate && length(args) in (2, 3) && _js_type(args[1]) <: Array &&
+           args[2] isa _JsVal && args[2].static && args[2].value isa Int
+        # `a, b = v` of an array, as Base defines it: `(v[i], i + 1)`, whose
+        # `getindex` raises the `BoundsError` when `v` is shorter (todo 17pb79o).
+        i = args[2].value
+        item = _js_call!(ir, getindex, Any[args[1], args[2]], eltype(_js_type(args[1])))
         return _JsTuple(Any[item, _js_static(i + 1)], Tuple{_js_type(item),Int})
     elseif f === Base.indexed_iterate && length(args) in (2, 3) && args[1] isa _JsStruct &&
            args[1].T === Base.Generator && args[1].fields[2] isa _JsVal && args[1].fields[2].static &&
@@ -3000,9 +3024,27 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             end
             values[canon_id(p.graph, v.id)] = result
         else
+            if result isa _JsVal && !result.static && !result.ref
+                # Each name reads the value: compute it once.
+                name = _js_local!(fn, "outputs")
+                _js_line!(fn, "const " * name * " = " * result.code * ";")
+                result = _js_rt(name, result.T; ref = true)
+            end
             for (k, v) in enumerate(recipe.outputs)
-                item = result isa _JsTuple ? result.items[k] :
+                item = if result isa _JsTuple
+                    result.items[k]
+                elseif RT <: Union{Tuple,NamedTuple}
                     _js_rt(_js_code(mod, result, _JS_ATOM) * "[" * string(k - 1) * "]", fieldtype(RT, k))
+                else
+                    # `(a, b) = v` of a vector: entry `k`, as Julia binds it
+                    # through `indexed_iterate` and a plate cell reads it
+                    # (`_KernelDestructureElement`), a `BoundsError` when `v`
+                    # is shorter. Read as a field, it crashed (todo 17pb79o).
+                    element = _KernelDestructureElement{k}()
+                    entry = _js_call!(kir, element, Any[result], _js_return_type(element, Any[RT]))
+                    _js_flush!(kir)
+                    entry
+                end
                 declaration = v.declaration
                 if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
                     item = _js_declared_conversion(kir, declaration.type, item)

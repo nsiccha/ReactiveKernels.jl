@@ -124,6 +124,10 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     # A user port called `inputs` must not shadow the record pointer.
     union!(ctx.taken, ("rk_inputs", "rk_outputs", "rk_pending", "rk_result_value", "rk_spans",
                        "rk_workspace", _cpp_abi_body_name(name)))
+    for (v, T) in zip(p.have, input_types)
+        refusal = _cpp_label_refusal(T)
+        refusal === nothing || _cpp_error(ctx, "HAVE `", v.name, "`: ", refusal)
+    end
     inputs = _cpp_abi_record(ctx, getproperty.(p.have, :name), input_types, "$(name)_inputs"; input = true)
     values = Dict{ValueId,Any}()
     names = String[]
@@ -140,12 +144,16 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     input_end = length(ctx.lines)
     outs = _cpp_plan_body!(ctx, p, values)
     any(_cpp_is_bottom, outs) && _cpp_error(ctx, "the C ABI output has no returning numerical type")
+    # A categorical label or column crosses as its labels, also as an output.
+    outs = Any[_cpp_unlabelled(out) for out in outs]
     legacy_output = length(outs) == 1 && (_cpp_abi_scalar(only(outs).T) ||
         (_stored_array(only(outs).T) && only(outs).T <: AbstractVector && _cpp_abi_scalar(eltype(only(outs).T))))
-    if all(_cpp_abi_legacy, input_types) && legacy_output
+    wire_types = Any[_cpp_abi_wire_type(T) for T in input_types]
+    labels = Symbol[v.name for (v, T) in zip(p.have, input_types) if _cpp_label(T) || _cpp_label_column(T)]
+    if all(_cpp_abi_legacy, wire_types) && legacy_output
         # Preserve the established scalar/vector ABI, using the same body.
         child = _cpp_subcontext(ctx)
-        entry_inputs = [_CppEntryInput(v.name, n, T) for (v, n, T) in zip(p.have, names, input_types)]
+        entry_inputs = [_CppEntryInput(v.name, n, T) for (v, n, T) in zip(p.have, names, wire_types)]
         for input in entry_inputs
             cname, T = input.cname, input.T
             T <: Vector || continue
@@ -153,7 +161,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
             _cpp_line!(child, "rk_cpp::view<$(_cpp_type(eltype(T)))> $cname{$(cname)_data, $(cname)_size};")
         end
         splice!(ctx.lines, 1:input_end, child.lines)
-        return _cpp_portable_export(ctx, entry_inputs, only(outs), name, only(p.want).name, ports)
+        return _cpp_portable_export(ctx, entry_inputs, only(outs), name, only(p.want).name, ports; labels)
     end
     isempty(ports) || length(outs) == 1 || _cpp_error(ctx, "a gradient entry needs one scalar WANT; ",
         "this cut has ", length(outs), " WANTs")
@@ -165,7 +173,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     have = Symbol[v.name for v in p.have]
     record = (inputs = inputs, outputs = outputs, have = have, want = Symbol[v.name for v in p.want])
     isempty(ports) && return CppEntry(Symbol(name), _cpp_aggregate_export(ctx, inputs, outputs, outs, name, leaves),
-        _CppEntryInput[], :_, nothing, ("", "", ""), Pair{Symbol,String}[], record)
+        _CppEntryInput[], :_, nothing, ("", "", ""), Pair{Symbol,String}[], record, labels)
     # The gradient entry takes the input record, as the primal does, and its
     # one scalar WANT as `T* value`.
     _cpp_gradient_nested_check(ctx)
@@ -176,7 +184,7 @@ function _cpp_source_portable(ctx, p, input_types, name, ports = ())
     _cpp_enzyme_digamma!(ctx)
     source = _cpp_aggregate_export(ctx, inputs, outputs, outs, name, leaves; gradient = (prototype, definition))
     CppEntry(Symbol(name), source, _CppEntryInput[], only(p.want).name, result_T, (value, "", ""),
-             derivatives, record)
+             derivatives, record, labels)
 end
 
 # The record entry's body, `static int rk_name_body(<leaves>, name_outputs*
@@ -463,8 +471,8 @@ function _cpp_abi_walk_definition!(lines, layout, dest, source, n, id, pools)
 end
 
 function _cpp_abi_destination!(lines, spans, dest, n, query)
-    push!(lines, "if (!rk_context.error && !$query && ($dest.capacity < $n || ($n != 0 && $dest.data == nullptr))) rk_context.error = 6;")
-    push!(lines, "if (!rk_context.error && static_cast<uint64_t>($n) > SIZE_MAX / sizeof(*$dest.data)) rk_context.error = 8;")
+    push!(lines, "if (RK_CPP_UNLIKELY(!rk_context.error && !$query && ($dest.capacity < $n || ($n != 0 && $dest.data == nullptr)))) rk_context.error = 6;")
+    push!(lines, "if (RK_CPP_UNLIKELY(!rk_context.error && static_cast<uint64_t>($n) > SIZE_MAX / sizeof(*$dest.data))) rk_context.error = 8;")
     push!(spans, "{reinterpret_cast<uintptr_t>($dest.data), $query ? 0 : static_cast<size_t>($n) * sizeof(*$dest.data)}")
 end
 
@@ -531,8 +539,8 @@ function _cpp_aggregate_export(ctx, inputs, outputs, outs, name, input_leaves; g
     end
     push!(lines, "const rk_cpp::abi_span rk_spans[] = {" * join(spans, ", ") * "};")
     push!(lines, "if (!rk_context.error) for (size_t i = 0; i < sizeof(rk_spans) / sizeof(*rk_spans); ++i) {")
-    push!(lines, "  if (!rk_cpp::abi_span_valid(rk_spans[i])) rk_context.error = 1;")
-    push!(lines, "  for (size_t j = 0; j < i; ++j) if (rk_cpp::abi_overlap(rk_spans[i], rk_spans[j])) rk_context.error = 1;", "}")
+    push!(lines, "  if (RK_CPP_UNLIKELY(!rk_cpp::abi_span_valid(rk_spans[i]))) rk_context.error = 1;")
+    push!(lines, "  for (size_t j = 0; j < i; ++j) if (RK_CPP_UNLIKELY(rk_cpp::abi_overlap(rk_spans[i], rk_spans[j]))) rk_context.error = 1;", "}")
     # Snapshot each borrowed array result an output buffer overlaps before
     # publication, so a caller may reuse its input buffers for the next
     # checkpoint; every other result is published from the memory it reads

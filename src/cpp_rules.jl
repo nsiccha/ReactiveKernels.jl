@@ -358,7 +358,7 @@ function _cpp_rule_functions!(ctx, rule, types)
             # The portable runtime takes the tape from the call's workspace.
             push!(lines, "unsigned char* $buffer = static_cast<unsigned char*>(" *
                 _cpp_rule_take(portable, "rk_context.ws", "$size > 0 ? $size : 1") * ");")
-            push!(lines, portable ? "if ($buffer == nullptr) { rk_context.error = 5; return nullptr; }" :
+            push!(lines, portable ? "if (RK_CPP_UNLIKELY($buffer == nullptr)) { rk_context.error = 5; return nullptr; }" :
                          "if ($buffer == nullptr) throw std::bad_alloc();")
             cursor = _cpp_name!(augment, :tape_cursor)
             push!(lines, "unsigned char* $cursor = $buffer;")
@@ -609,7 +609,7 @@ function _cpp_rule_vector_functions!(ctx, rule, a, bound, primal, result)
         String["const int64_t $m = rk_cpp::length($value);",
                "unsigned char* $block = static_cast<unsigned char*>(" *
                    _cpp_rule_take(portable, "rk_context.ws", block_bytes(m)) * ");",
-               "if ($block == nullptr) { " * (gradient == "nullptr" ? "" :
+               "if (RK_CPP_UNLIKELY($block == nullptr)) { " * (gradient == "nullptr" ? "" :
                    "if ($gradient != nullptr) " * _cpp_rule_give(portable, gradient, "rk_context.ws") * " ") *
                    (portable ? "rk_context.error = 5; return __RK_CPP_ERROR_RETURN__; }" : "throw std::bad_alloc(); }"),
                "std::memcpy($block, &$m, sizeof $m);",
@@ -736,7 +736,7 @@ function _cpp_rule_vector_cut!(ctx, rule, a, bound, T, handle, len, stage_lines,
     append!(lines, _cpp_rule_heap_size_lines(size, residuals, element; portable))
     push!(lines, "unsigned char* $gradient = static_cast<unsigned char*>(" *
         _cpp_rule_take(portable, "rk_context.ws", size) * ");",
-        portable ? "if ($gradient == nullptr) { rk_context.error = 5; return nullptr; }" :
+        portable ? "if (RK_CPP_UNLIKELY($gradient == nullptr)) { rk_context.error = 5; return nullptr; }" :
                    "if ($gradient == nullptr) throw std::bad_alloc();",
         "std::memcpy($gradient, &$m, sizeof $m);",
         "{ const int64_t rk_mask = $D; std::memcpy($gradient + 8, &rk_mask, sizeof rk_mask); }",

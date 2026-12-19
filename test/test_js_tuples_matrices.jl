@@ -341,6 +341,72 @@ js_not_bool(x) = all(v -> v > 0 ? true : nothing, (x, x))
     return y
 end
 
+# Destructuring in a plate cell: each name is an element read of the cell's
+# value (`_plate_cell_plan`), a tuple's or named tuple's field at a position
+# known while translating. Before, `js_source` translated the read as a
+# function of a runtime position and refused it ("a field read with a runtime
+# field index", todo 1vr8g34).
+js_moments(x, y) = (x + y, x - y, x * y)
+js_span(x, y) = (lo = min(x, y), hi = max(x, y))
+js_scaled(x, v) = (v .* x, v .+ x)
+@kernel js_cell_destructuring(xs, ys, w) = begin
+    products = plate(xs, ys) do x, y
+        (s, d, p) = js_moments(x, y)   # `d` is never read
+        s * p
+    end
+    spans = plate(xs, ys) do x, y
+        (lo, hi) = js_span(x, y)
+        hi - 2lo
+    end
+    named = plate(xs, ys) do x, y
+        (; hi, lo) = js_span(x, y)
+        hi * lo
+    end
+    firsts = plate(xs, ys) do x, y
+        (a,) = js_moments(x, y)
+        3a
+    end
+    dropped = plate(xs, ys) do x, y
+        (m, n) = js_moments(x, y)      # the third element is dropped
+        m - n
+    end
+    shared = plate(xs, Ref(w)) do x, v
+        (scaled, shifted) = js_scaled(x, v)
+        sum(scaled) - sum(shifted)
+    end
+    return (products, spans, named, firsts, dropped, shared)
+end
+
+# Locals named like the source call's own arguments once were (`f`, `args`),
+# in a cell and outside one. Before, `js_source` lost the source record its
+# later reads need ("the value `_KernelSource{…}` is needed at run time",
+# todo 1r19i5c).
+@kernel js_argument_names(xs, ys) = begin
+    cells = plate(xs, ys) do x, y
+        (e, f) = js_moments(x, y)
+        e * f
+    end
+    f = sum(xs)
+    args = 2f
+    return (cells, args)
+end
+
+# Destructuring a vector outside a plate cell, an input's and a call's, and in
+# a helper: its entries, an extra one dropped, a `BoundsError` when it is
+# shorter. Before, `js_source` crashed on the first two (`BoundsError: attempt
+# to access DataType at index [1]`) and refused the helper's `indexed_iterate`
+# (todo 17pb79o).
+js_pair(x) = [x, -x, 2x]
+js_unpacked(v) = ((a, b) = v; a - 2b)
+@kernel js_vector_destructuring(xs, ys) = begin
+    (p, q) = xs
+    (r,) = ys
+    (lo, hi) = js_pair(sum(ys))
+    unpacked = js_unpacked(xs)
+    total = p * q + r + hi - lo
+    return (total, unpacked)
+end
+
 const V = Vector{Float64}
 const M = Matrix{Float64}
 const CASES = [
@@ -394,6 +460,18 @@ const CASES = [
       ([1.0 2.0; 3.0 4.0], 3, 1, [1.0]),        # view(A, 3, :): a BoundsError
       ([1.0 2.0; 3.0 4.0], 1, 1, Float64[]),     # extrema(Float64[]): an error
       (zeros(0, 2), 1, 1, [1.0])]),              # extrema of an empty column
+    (:js_cell_destructuring, js_cell_destructuring, (:xs, :ys, :w),
+     (:products, :spans, :named, :firsts, :dropped, :shared), (; xs = V, ys = V, w = V),
+     [([0.5, 1.0, -2.0], [1.0, 0.0, 3.0], [1.0, -2.0]), (Float64[], Float64[], Float64[]),
+      ([1.5], [-0.25], Float64[]),
+      ([1.0, 2.0], [1.0], [1.0])]),              # cells of unequal length: a DimensionMismatch
+    (:js_argument_names, js_argument_names, (:xs, :ys), (:cells, :args), (; xs = V, ys = V),
+     [([0.5, 1.0], [2.0, -1.0]), (Float64[], Float64[])]),
+    (:js_vector_destructuring, js_vector_destructuring, (:xs, :ys), (:total, :unpacked),
+     (; xs = V, ys = V),
+     [([1.0, 2.0, 3.0], [4.0]), ([-0.5, 2.0], [1.0, 3.0]),
+      ([1.0], [4.0]),                            # (p, q) = xs: a BoundsError
+      ([1.0, 2.0], Float64[])]),                 # (r,) = ys: a BoundsError
 ]
 
 agree(a::Real, b::Real) = (isnan(a) && isnan(b)) ||

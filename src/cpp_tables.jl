@@ -311,14 +311,14 @@ template<class K, class V> int64_t dict_find(const dict<K, V>& d, const K& key) 
 }
 // The slot of `key`, made if it is new.
 template<class K, class V> int64_t dict_insert(context& ctx, dict<K, V>& d, const K& key) {
-  if (ctx.error) return -1;
+  if (RK_CPP_UNLIKELY(ctx.error)) return -1;
   int64_t i = d.used.n == 0 ? -1 : dict_slot(d, key);
   if (i >= 0 && d.used.data[i]) return i;
   if (4 * (d.count + 1) > 3 * d.used.n) {
-    if (d.used.n > INT64_MAX / 4) { ctx.error = 5; return -1; }
+    if (RK_CPP_UNLIKELY(d.used.n > INT64_MAX / 4)) { ctx.error = 5; return -1; }
     const int64_t n = d.used.n == 0 ? 16 : 2 * d.used.n;
     dict<K, V> larger{filled<K>(ctx, n, K{}), filled<V>(ctx, n, V{}), filled<unsigned char>(ctx, n, 0), d.count};
-    if (ctx.error) return -1;
+    if (RK_CPP_UNLIKELY(ctx.error)) return -1;
     for (int64_t j = 0; j < d.used.n; ++j) {
       if (!d.used.data[j]) continue;
       const int64_t k = dict_slot(larger, d.keys.data[j]);
@@ -343,9 +343,9 @@ template<class K, class V, class U> V dict_get_set(context& ctx, dict<K, V>& d, 
   return d.vals.data[i];
 }
 template<class K, class V> V dict_get(context& ctx, const dict<K, V>& d, const K& key) {
-  if (ctx.error) return V{};
+  if (RK_CPP_UNLIKELY(ctx.error)) return V{};
   const int64_t i = dict_find(d, key);
-  if (i < 0) { ctx.error = 3; return V{}; }
+  if (RK_CPP_UNLIKELY(i < 0)) { ctx.error = 3; return V{}; }
   return d.vals.data[i];
 }
 template<class K, class V> V dict_get_or(const dict<K, V>& d, const K& key, V fallback) {
@@ -357,7 +357,7 @@ template<class K, class V> int64_t dict_length(const dict<K, V>& d) { return d.c
 // Distinct keys have no ties in Julia's isless, so the order is Julia's.
 template<class K, class V, class Less> array<K> dict_sorted_keys(context& ctx, const dict<K, V>& d, Less less) {
   auto out = filled<K>(ctx, d.count, K{});
-  if (ctx.error) return out;
+  if (RK_CPP_UNLIKELY(ctx.error)) return out;
   int64_t k = 0;
   for (int64_t j = 0; j < d.used.n; ++j) if (d.used.data[j]) out.data[k++] = d.keys.data[j];
   std::sort(out.begin(), out.end(), less);
@@ -365,7 +365,7 @@ template<class K, class V, class Less> array<K> dict_sorted_keys(context& ctx, c
 }
 template<class K, class V, class Less> array<V> dict_sorted_values(context& ctx, const dict<K, V>& d, Less less) {
   auto out = filled<V>(ctx, d.count, V{});
-  if (ctx.error) return out;
+  if (RK_CPP_UNLIKELY(ctx.error)) return out;
   int64_t k = 0;
   for (int64_t j = 0; j < d.used.n; ++j) if (d.used.data[j]) out.data[k++] = d.vals.data[j];
   std::stable_sort(out.begin(), out.end(), less);

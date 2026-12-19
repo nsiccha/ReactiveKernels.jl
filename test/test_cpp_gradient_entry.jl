@@ -86,9 +86,11 @@ end
 # A `Float64` array and an `Int64` one allocated through one call context, as
 # EpiNow2's `@rkppl` sampler entry allocates them (snag
 # `rkppl-cpp-gradie-4fefe0bf`). The runtime links the call's blocks through
-# one `void*` list; with `filled` kept out of line, static Enzyme's type
-# analysis merged both blocks' element types and stopped with `Illegal
-# updateAnalysis` in `rk_cpp::filled<long>` before libEnzyme `8d0630fb`.
+# one `void*` list; with the allocation kept out of line, static Enzyme's
+# type analysis merged both blocks' element types and stopped with `Illegal
+# updateAnalysis` in `rk_cpp::filled<long>` before libEnzyme `8d0630fb`. Its
+# arrays are `rk_cpp::uninitialized` since 0.2.115, which the same layout
+# reaches.
 @kernel ge_index(q::Vector{Float64}, idx::Vector{Int64}, w::Float64) = begin
     lp = begin
         v = q .* w
@@ -293,7 +295,7 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
     # Both arrays of `ge_index` are blocks on the call's owner list, one of
     # `double` and one of `int64_t`.
     index = cpp_source(ge_index; want = :lp, name = :gi, runtime = :portable, gradient = :q)
-    @test occursin("rk_cpp::filled<double>(", index) && occursin("rk_cpp::filled<int64_t>(", index)
+    @test occursin("rk_cpp::uninitialized<double>(", index) && occursin("rk_cpp::uninitialized<int64_t>(", index)
     # `ge_running`'s body is a function of its own, which `ge_guarded` calls.
     guarded = cpp_source(ge_guarded; want = :lp, name = :gg, runtime = :portable, gradient = :q)
     @test occursin(r"^static rk_cpp::array<double> rk_shared_\w+\(rk_cpp::context& rk_context, rk_cpp::view<double> rk_x, bool rk_\w+\) \{"m, guarded)
@@ -329,17 +331,48 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
         run(`$clang -shared -fPIC $(joinpath(dir, name * ".bc")) -o $library`)
         return library
     end
+    # A `double` and an `int64_t` array of one call, against the closed form,
+    # without and with a workspace, and the bounds error.
+    function check_index(handle)
+        gi, gi_gradient = Libdl.dlsym(handle, :gi), Libdl.dlsym(handle, :gi_gradient)
+        gi_gradient_ws = Libdl.dlsym(handle, :gi_gradient_ws)
+        workspace = ccall(Libdl.dlsym(handle, :gi_workspace_new), Ptr{Cvoid}, ())
+        for (q, idx, w) in (([0.5, 1.5, -2.0, 3.0], [1, 2, 3, 4], 2.0), ([0.25, -1.0, 2.0], [3, 1, 3], -0.5),
+                            ([1.5], [1], 3.0))
+            value, dq, primal = Ref(NaN), fill(NaN, length(q)), Ref(NaN)
+            @test ccall(gi_gradient, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
+                q, length(q), idx, length(idx), w, value, dq) == 0
+            @test ccall(gi, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}),
+                q, length(q), idx, length(idx), w, primal) == 0
+            @test value[] === primal[]
+            @test value[] ≈ native(ge_index, q, idx, w) rtol = 1e-15
+            @test dq ≈ ge_index_dq(q, idx, w) rtol = 1e-15
+            # Twice through one workspace: the second call takes its
+            # blocks from the workspace's lists.
+            for _ in 1:2
+                value_ws, dq_ws = Ref(NaN), fill(NaN, length(q))
+                @test ccall(gi_gradient_ws, Cint,
+                    (Ptr{Cvoid}, Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
+                    workspace, q, length(q), idx, length(idx), w, value_ws, dq_ws) == 0
+                @test value_ws[] === value[] && dq_ws == dq
+            end
+        end
+        # An index past the vector: the bounds error, the value kept and
+        # the gradient zero.
+        value, dq = Ref(-1.0), fill(7.0, 2)
+        @test ccall(gi_gradient, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
+            [1.0, 2.0], 2, [0, 1], 2, 1.0, value, dq) == 3
+        @test value[] == -1.0 && dq == zeros(2)
+        ccall(Libdl.dlsym(handle, :gi_workspace_free), Cvoid, (Ptr{Cvoid},), workspace)
+    end
     mktempdir() do dir
         # The sources are one translation unit, as a consumer includes them.
-        # Clang keeps `rk_cpp::filled<long>` out of line in it, as in a large
-        # generated kernel: the layout `ge_index` checks.
         library = compile_entries(dir, "entries", model * ordered * model32 * plain * basis * pair * wide * index)
         ir = read(joinpath(dir, "entries.e.ll"), String)
         # Enzyme resolved its derivative's `digamma` to the internal definitions.
         @test !occursin(r"declare [^\n]*@digamma\(", ir)
         @test !occursin(r"declare [^\n]*@digammaf\(", ir)
         @test !occursin(r"call [^\n]*@__enzyme_autodiff", ir)
-        @test occursin(r"define [^\n]*@_ZN6rk_cpp6filledIlEE", read(joinpath(dir, "entries.ll"), String))
         # Nothing but the entries is exported: the `digamma`s and the
         # workspace functions stay internal (Enzyme's `preserve-nvvm-end`
         # gives the registered workspace functions back their linkage).
@@ -473,38 +506,23 @@ ge_guarded_dq(q, cumulative) = cumulative ? 2 .* reverse(cumsum(reverse(cumsum(q
             @test dq ≈ 2 .* d .* q .* t[1] rtol = 1e-15
             @test q == q0 && d == d0 && inputs[].t === t
 
-            # A `double` and an `int64_t` array of one call, against the
-            # closed form, without and with a workspace.
-            gi, gi_gradient = Libdl.dlsym(handle, :gi), Libdl.dlsym(handle, :gi_gradient)
-            gi_gradient_ws = Libdl.dlsym(handle, :gi_gradient_ws)
-            workspace = ccall(Libdl.dlsym(handle, :gi_workspace_new), Ptr{Cvoid}, ())
-            for (q, idx, w) in (([0.5, 1.5, -2.0, 3.0], [1, 2, 3, 4], 2.0), ([0.25, -1.0, 2.0], [3, 1, 3], -0.5),
-                                ([1.5], [1], 3.0))
-                value, dq, primal = Ref(NaN), fill(NaN, length(q)), Ref(NaN)
-                @test ccall(gi_gradient, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
-                    q, length(q), idx, length(idx), w, value, dq) == 0
-                @test ccall(gi, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}),
-                    q, length(q), idx, length(idx), w, primal) == 0
-                @test value[] === primal[]
-                @test value[] ≈ native(ge_index, q, idx, w) rtol = 1e-15
-                @test dq ≈ ge_index_dq(q, idx, w) rtol = 1e-15
-                # Twice through one workspace: the second call takes its
-                # blocks from the workspace's lists.
-                for _ in 1:2
-                    value_ws, dq_ws = Ref(NaN), fill(NaN, length(q))
-                    @test ccall(gi_gradient_ws, Cint,
-                        (Ptr{Cvoid}, Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
-                        workspace, q, length(q), idx, length(idx), w, value_ws, dq_ws) == 0
-                    @test value_ws[] === value[] && dq_ws == dq
-                end
-            end
-            # An index past the vector: the bounds error, the value kept and
-            # the gradient zero.
-            value, dq = Ref(-1.0), fill(7.0, 2)
-            @test ccall(gi_gradient, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Float64, Ref{Float64}, Ptr{Float64}),
-                [1.0, 2.0], 2, [0, 1], 2, 1.0, value, dq) == 3
-            @test value[] == -1.0 && dq == zeros(2)
-            ccall(Libdl.dlsym(handle, :gi_workspace_free), Cvoid, (Ptr{Cvoid},), workspace)
+            check_index(handle)
+        finally
+            Libdl.dlclose(handle)
+        end
+
+        # `ge_index` alone, with `rk_cpp::uninitialized` kept out of line, as
+        # a compiler may keep it in a large kernel (GCC's growth limits, or a
+        # call it counts as cold): static Enzyme's type analysis then reads
+        # both blocks' layout through the call.
+        allocator = "template<class T> array<T> uninitialized(context& ctx, int64_t n) {"
+        @test occursin(allocator, index)
+        outlined = replace(index, allocator => "template<class T> RK_CPP_NOINLINE array<T> uninitialized(context& ctx, int64_t n) {")
+        library = compile_entries(dir, "index", outlined)
+        @test occursin(r"define [^\n]*@_ZN6rk_cpp13uninitializedIlEE", read(joinpath(dir, "index.ll"), String))
+        handle = Libdl.dlopen(library)
+        try
+            check_index(handle)
         finally
             Libdl.dlclose(handle)
         end

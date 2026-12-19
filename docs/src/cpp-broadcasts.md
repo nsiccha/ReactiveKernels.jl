@@ -21,6 +21,9 @@ loop then carries no error state, which a static Enzyme derivative would
 otherwise store for each entry. Where one array alone spans an axis, both
 runtimes read it at the index itself, with no test for an extent of 1.
 
+How a chain of dotted expressions keeps its arrays in the portable runtime is in
+[C++ vector chains](cpp-vector-chains.md).
+
 From 0.1.654 an operand may be a transposed vector, `v'` or `transpose(v)`
 (one row of `length(v)` columns), or a transposed matrix, `A'` or
 `transpose(A)` of a real matrix. Each is read in place, without a copy, with
@@ -157,3 +160,9 @@ that name too, which a stored copy would not. Writes inside a nested
 function, generator or comprehension are refused, and so is a range read
 `rows[i:j]` of a vector whose elements are written. The exception runtime
 refuses every nested array.
+
+From 0.2.120 the portable runtime also gathers a vector of numerical vectors
+at a vector of integer positions or a Boolean mask, `ys[idx]` and `ys[mask]`,
+as Julia does: the result is a new vector holding the same inner vectors, so
+writing into one of its elements is refused like any element another name
+holds. A position outside `ys` is the bounds error (status 3).

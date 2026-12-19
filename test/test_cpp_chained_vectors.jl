@@ -122,13 +122,14 @@ const VECTORS = (; chained_ordered, chained_simplex, chained_named, chained_comp
 
 # The arrays each chain allocates, in its emitted source. Where `cumsum` may
 # not write its operand, or a second dotted operand needs storage, one more.
-const ARRAYS = (chained_ordered = 1, chained_simplex = 4, chained_named = 1,
+const ARRAYS = (chained_ordered = 1, chained_simplex = 3, chained_named = 1,
     chained_comprehension = 1, chained_keyword = 1, chained_nested = 1, chained_recipes = 1,
     chained_reread = 3, chained_recipes_reread = 3, chained_alias = 3, chained_input = 2,
     chained_first = 1, chained_middle = 1, chained_two = 2, chained_range = 1,
     chained_converted = 2, chained_number = 1, chained_literal = 1)
-# The exception runtime tracks an argument just computed, not a local's last read.
-const EXCEPTIONS_ARRAYS = merge(ARRAYS, (chained_named = 2, chained_recipes = 2))
+# The exception runtime tracks an argument just computed, not a local's last
+# read, and gives a `cumsum` that a `vcat` operand reads an array of its own.
+const EXCEPTIONS_ARRAYS = merge(ARRAYS, (chained_named = 2, chained_recipes = 2, chained_simplex = 4))
 # It also refuses a second name for an owned array, as `chained_alias` has.
 vectors(runtime) = runtime === :portable ? VECTORS :
     Base.structdiff(VECTORS, NamedTuple{(:chained_alias,)})
@@ -186,6 +187,31 @@ function with_library(f, sources, runtime)
 end
 
 point(n) = [sin(1.7i) + (i == 3 ? 0.0 : 0.1) for i in 1:n]
+# An array the source allocates: filled with a value, or for a loop that
+# writes each of its entries.
+const ALLOCATION = r"rk_cpp::(?:filled|uninitialized)<"
+
+# A portable entry also runs through one workspace, kept across a kernel's
+# inputs: each call takes back blocks an earlier call wrote (`rk_cpp::
+# uninitialized` leaves their entries as they were), so an entry it read
+# before writing would differ from its call without a workspace. `f` gets
+# `nothing` for the exception runtime.
+function with_workspace(f, handle, name, runtime)
+    runtime === :portable || return f(nothing)
+    workspace = ccall(Libdl.dlsym(handle, Symbol(name, :_workspace_new)), Ptr{Cvoid}, ())
+    entry = Libdl.dlsym(handle, Symbol(name, :_ws))
+    try
+        f((u, out, written) -> ccall(entry, Cint, (Ptr{Cvoid}, Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
+                                     workspace, u, length(u), out, length(out), written))
+    finally
+        ccall(Libdl.dlsym(handle, Symbol(name, :_workspace_free)), Cvoid, (Ptr{Cvoid},), workspace)
+    end
+end
+# Whether the workspace call of `u` writes `out`, the call's result without one.
+function reused(call, u, out)
+    again, written = similar(out), Ref(Int64(-1))
+    call(u, again, written) == 0 && written[] == length(out) && isequal(again, out)
+end
 
 function check_values(runtime)
     kernels = vectors(runtime)
@@ -193,7 +219,7 @@ function check_values(runtime)
     arrays = runtime === :portable ? ARRAYS : EXCEPTIONS_ARRAYS
     for (name, source) in zip(keys(kernels), sources)
         haskey(arrays, name) || continue
-        @test (name, count("rk_cpp::filled<", source)) == (name, arrays[name])
+        @test (name, count(ALLOCATION, source)) == (name, arrays[name])
     end
     runtime === :exceptions && append!(sources, (checked_entry(name, 1) for name in keys(kernels)))
     prefix = runtime === :exceptions ? "checked_" : ""
@@ -201,15 +227,18 @@ function check_values(runtime)
         for (name, spec) in pairs(kernels)
             native, fn = prepare(spec; want=:result), Libdl.dlsym(handle, Symbol(prefix, name))
             inputs = [point.([0, 1, 2, 3, 5, 127, 128, 129, 130, 300]); [[NaN, 1.0, -Inf], [-0.0], [0.0, -0.0]]]
-            for u in inputs
-                before, expected = copy(u), native(u)
-                out, n = fill(NaN, length(expected)), Ref(Int64(-1))
-                @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
-                    u, length(u), out, length(out), n) == 0
-                @test n[] == length(expected)
-                @test isapprox(out, expected; nans=true, rtol=1e-13) ||
-                    any(!isfinite, expected) && isequal(isfinite.(out), isfinite.(expected))
-                @test isequal(u, before)
+            with_workspace(handle, name, runtime) do reuse
+                for u in inputs
+                    before, expected = copy(u), native(u)
+                    out, n = fill(NaN, length(expected)), Ref(Int64(-1))
+                    @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
+                        u, length(u), out, length(out), n) == 0
+                    @test n[] == length(expected)
+                    @test isapprox(out, expected; nans=true, rtol=1e-13) ||
+                        any(!isfinite, expected) && isequal(isfinite.(out), isfinite.(expected))
+                    @test isequal(u, before)
+                    reuse === nothing || @test (name, length(u), reused(reuse, u, out)) == (name, length(u), true)
+                end
             end
         end
     end
@@ -219,26 +248,29 @@ end
     check_values(runtime)
 end
 
-function check_errors(runtime)
-    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(ERRORS)]
-    runtime === :exceptions && append!(sources, (checked_entry(name, 2) for name in keys(ERRORS)))
+const ERROR_CASES = (
+    ([1.0, 2.0], [1.0, 4.0]), ([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [1.0, -4.0]),
+    ([1.0, 2.0], [1.0, 2.0, -3.0]), (Float64[], Float64[]), ([1.0, 2.0], [-1.0]))
+# The exception runtime throws `std::domain_error` for an InexactError too.
+function check_errors(runtime, kernels = ERRORS; cases = ERROR_CASES)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
+    runtime === :exceptions && append!(sources, (checked_entry(name, 2) for name in keys(kernels)))
     prefix = runtime === :exceptions ? "checked_" : ""
     with_library(sources, runtime) do handle
         function status(name, u, v)
-            out, n = fill(NaN, 64), Ref(Int64(-1))
+            out, n = fill(NaN, 256), Ref(Int64(-1))
             ccall(Libdl.dlsym(handle, Symbol(prefix, name)), Cint,
                 (Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ptr{Float64}, Int64, Ref{Int64}),
                 u, length(u), v, length(v), out, length(out), n)
         end
         native(name, u, v) = try
-            prepare(getfield(ERRORS, name); want=:result)(u, v)
+            prepare(getfield(kernels, name); want=:result)(u, v)
             0
         catch err
-            err isa DimensionMismatch ? 1 : err isa DomainError ? 4 : rethrow()
+            err isa DimensionMismatch ? 1 : err isa DomainError ? 4 :
+                err isa InexactError ? (runtime === :portable ? 7 : 4) : rethrow()
         end
-        for name in keys(ERRORS), (u, v) in (
-                ([1.0, 2.0], [1.0, 4.0]), ([1.0, 2.0], [1.0, 2.0, 3.0]), ([1.0, 2.0], [1.0, -4.0]),
-                ([1.0, 2.0], [1.0, 2.0, -3.0]), (Float64[], Float64[]), ([1.0, 2.0], [-1.0]))
+        for name in keys(kernels), (u, v) in cases
             @test (name, u, v, status(name, u, v)) == (name, u, v, native(name, u, v))
         end
     end
@@ -284,7 +316,7 @@ end
 function check_summed(runtime)
     sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(SUMMED)]
     for (name, source) in zip(keys(SUMMED), sources)
-        @test (name, count("rk_cpp::filled<", source)) == (name, 1)
+        @test (name, count(ALLOCATION, source)) == (name, 1)
         # A dotted operand that reads one array, which spans its axis alone,
         # selects no repeat of an extent of 1. (`u .* u` reads `u` under two
         # names, so each of them may repeat.)
@@ -303,8 +335,9 @@ end
 
 # Compile `sources`, the kernels of `kernels` with one vector argument and a
 # vector result, and check each against Julia at the lengths `lengths`, bit for
-# bit and with the sign of each zero.
-function check_vector_results(kernels, sources, runtime, lengths)
+# bit and with the sign of each zero; or, not `exact`, to a relative 1e-13, as
+# C++'s `logsumexp` agrees with Julia's.
+function check_vector_results(kernels, sources, runtime, lengths; exact = true)
     sources = copy(sources)
     if runtime === :exceptions
         for (name, spec) in pairs(kernels)
@@ -319,17 +352,24 @@ function check_vector_results(kernels, sources, runtime, lengths)
     end
     prefix = runtime === :exceptions ? "checked_" : ""
     with_library(sources, runtime) do handle
-        for (name, spec) in pairs(kernels), n in lengths
+        for (name, spec) in pairs(kernels)
             native, fn = prepare(spec; want=:result), Libdl.dlsym(handle, Symbol(prefix, name))
-            for u in (point(n) .* 3, [isodd(i) ? -0.0 : 0.0 for i in 1:n],
-                      [i == 2 ? NaN : (-1.0)^i * 1e10 / i for i in 1:n])
-                expected = native(u)
-                out, written = similar(expected), Ref(Int64(-1))
-                @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
-                    u, n, out, length(out), written) == 0
-                @test written[] == length(expected)
-                @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
-                    (name, n, true, true)
+            with_workspace(handle, name, runtime) do reuse
+                for n in lengths, u in (point(n) .* 3, [isodd(i) ? -0.0 : 0.0 for i in 1:n],
+                                        [i == 2 ? NaN : (-1.0)^i * 1e10 / i for i in 1:n])
+                    expected = native(u)
+                    out, written = similar(expected), Ref(Int64(-1))
+                    @test ccall(fn, Cint, (Ptr{Float64}, Int64, Ptr{Cvoid}, Int64, Ref{Int64}),
+                        u, n, out, length(out), written) == 0
+                    @test written[] == length(expected)
+                    if exact
+                        @test (name, n, all(map(isequal, out, expected)), signbit.(out) == signbit.(expected)) ==
+                            (name, n, true, true)
+                    else
+                        @test (name, n, isapprox(out, expected; nans = true, rtol = 1e-13)) == (name, n, true)
+                    end
+                    reuse === nothing || @test (name, n, reused(reuse, u, out)) == (name, n, true)
+                end
             end
         end
     end
@@ -366,6 +406,243 @@ const PLATED = (; plated_sole, plated_pair)
     check_vector_results(PLATED, sources, runtime, [0:3; 64])
 end
 
+# A dotted expression writes its result over a local array that only that
+# local holds and that the expression reads for the last time: at the index
+# of its loop, and in calls with a number for result that run before the loop.
+@traceable chained_normalized(z) = z .- logsumexp(z)
+@kernel reused_local(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        z .- logsumexp(z)
+    end
+end
+@kernel reused_parameter(u::Vector{Float64}) = begin
+    result = chained_normalized(exp.(u))
+end
+@kernel reused_nested(u::Vector{Float64}) = begin
+    result = begin
+        z = u .+ 1.0
+        exp.(z .* z .- sum(z))
+    end
+end
+# A singleton operand of a longer broadcast keeps its storage at run time.
+@kernel reused_singleton(u::Vector{Float64}) = begin
+    result = begin
+        z = u[1:min(1, length(u))] .* 2.0
+        z .+ u
+    end
+end
+const REUSED = (; reused_local, reused_parameter, reused_nested, reused_singleton)
+# Its storage stays its own where it is read again later, read in a loop, read
+# whole by each cell or into another array first, or where it is the caller's
+# input.
+@kernel kept_reread(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        y = z .- logsumexp(z)
+        vcat(y, z)
+    end
+end
+@kernel kept_looped(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        s = zeros(length(u))
+        for k in 1:2
+            s = s .+ (z .- k)
+        end
+        s
+    end
+end
+@traceable chained_first_times(a, v) = a * v[1]
+@kernel kept_whole(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0 .+ 1.0
+        chained_first_times.(z, Ref(z))
+    end
+end
+@kernel kept_summed(u::Vector{Float64}) = begin
+    result = begin
+        z = u .* 2.0
+        z .- cumsum(z)
+    end
+end
+@kernel kept_input(u::Vector{Float64}) = begin
+    result = u .- logsumexp(u)
+end
+const KEPT = (; kept_reread, kept_looped, kept_whole, kept_summed, kept_input)
+const REUSE = r"rk_broadcast_output\w* = rk_\w+\.n == rk_broadcast_length\w* \? rk_\w+ :"
+
+@testset "C++ dotted expressions write over a local they read last: $runtime" for runtime in RUNTIMES
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(merge(REUSED, KEPT))]
+    reused = [occursin(REUSE, s) for s in sources]
+    @test reused == [runtime === :portable && name in keys(REUSED) for name in keys(merge(REUSED, KEPT))]
+    check_vector_results(merge(REUSED, KEPT), sources, runtime, [0:3; 5; 64; 129]; exact = false)
+end
+
+# A `cumsum` that a lazy `vcat` operand reads directly sums into that operand's
+# part of the `vcat` block, which the loop then reads at each index before it
+# stores there: the snag's simplex transform, an operand at an offset, and the
+# first of two sums (the second has an array of its own).
+@kernel into_simplex(u::Vector{Float64}) = begin
+    result = begin
+        j = eachindex(u)
+        w = u ./ sqrt.(j .* (j .+ 1.0))
+        vcat(0.0, .-(cumsum(w) .+ j .* w))
+    end
+end
+@kernel into_offset(u::Vector{Float64}) = begin
+    result = vcat(u, cumsum(u) .* 0.5, 2.0)
+end
+@kernel into_two(u::Vector{Float64}) = begin
+    result = begin
+        v = u .* 2.0
+        vcat(0.0, cumsum(u) .- cumsum(v) .+ v)
+    end
+end
+# A sum of extent 1 under a longer loop, which repeats its entry, is the last
+# entry of the operand's part, which the loop stores only after its last read.
+@kernel into_singleton(u::Vector{Float64}) = begin
+    result = begin
+        w = u[1:min(1, length(u))]
+        vcat(0.5, cumsum(w) .+ u .+ w)
+    end
+end
+const INTO = (; into_simplex, into_offset, into_two, into_singleton)
+# An integer sum under a floating-point `vcat` takes the broadcast of its own
+# array, and so an array of its own; so does a sum of another element type than
+# a block it is read into (`Float32` or integer sums under a `Float64` `vcat`);
+# a sum over storage only its input holds writes over that storage instead.
+@kernel apart_promoted(u::Vector{Float64}) = begin
+    result = begin
+        k = eachindex(u) .* 2
+        vcat(0.5, cumsum(k) .+ k)
+    end
+end
+@kernel apart_alone(u::Vector{Float64}) = begin
+    result = begin
+        w = u .* 2.0
+        vcat(0.0, cumsum(w) .+ 1.0)
+    end
+end
+@kernel apart_single(u::Vector{Float64}) = begin
+    result = begin
+        w = Float32.(u)
+        vcat(0.0, Float64.(cumsum(w) .+ w))
+    end
+end
+@kernel apart_integer(u::Vector{Float64}) = begin
+    result = begin
+        k = eachindex(u) .* 2
+        vcat(0.5, cumsum(k) .* 0.5 .+ k)
+    end
+end
+const APART = (; apart_promoted, apart_alone, apart_single, apart_integer)
+const INTO_BLOCK = r"rk_cumsum_output\w* = rk_cpp::array<double>\{rk_vcat\w*\.data \+ rk_vcat_before\w* \+ \(rk_broadcast_length\w* - rk_cumsum_output\w*\.n\), "
+const DEFERRED = r"rk_cpp::array<\w+> rk_cumsum_output\w*\{nullptr, "
+
+@testset "C++ cumsum sums into a vcat block: $runtime" for runtime in RUNTIMES
+    kernels = merge(INTO, APART)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
+    portable = runtime === :portable
+    counts = [(name, count(INTO_BLOCK, s), count(DEFERRED, s)) for (name, s) in zip(keys(kernels), sources)]
+    @test counts == [(:into_simplex, 1, 1), (:into_offset, 1, 1), (:into_two, 1, 2), (:into_singleton, 1, 1),
+                     (:apart_promoted, 0, 1), (:apart_alone, 0, 0), (:apart_single, 0, 1),
+                     (:apart_integer, 0, 1)] .|> (c -> portable ? c : (c[1], 0, 0))
+    check_vector_results(kernels, sources, runtime, [0:3; 5; 64; 127:130; 300])
+end
+
+# A step vector that only the next recipe reads, a `vcat` whose last dotted
+# operand reads it, is computed in that operand's loop wherever every array
+# the loop reads has the vector's length and that length is at most 128: its
+# `cumsum` is then a running sum there (docs/src/cpp-vector-chains.md). These are
+# recipes, as the snag's transform is: the transform itself, with and without
+# its normalization, a vector read three times, one with no `cumsum`, and a
+# `Float32` vector whose sums are `Float32`.
+@kernel steps_simplex(u::Vector{Float64}) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    result = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+end
+@kernel steps_transform(u::Vector{Float64}) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    z = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+    result = z .- logsumexp(z)
+end
+@kernel steps_thrice(u::Vector{Float64}) = begin
+    w = u .* u .+ 1.0
+    result = vcat(1.0, cumsum(w) .* w .+ w)
+end
+@kernel steps_plain(u::Vector{Float64}) = begin
+    w = u .* 2.0
+    result = vcat(0.0, w .+ 1.0, 2.0)
+end
+@kernel steps_single(u::Vector{Float64}) = begin
+    w = Float32.(u)
+    result = vcat(0.0, Float64.(cumsum(w) .+ w))
+end
+const STEPS = (; steps_simplex, steps_transform, steps_thrice, steps_plain, steps_single)
+# Computed first, into an array of their own: a vector a second recipe reads,
+# one whose reader's loop can set an error itself (`sqrt`), and one whose
+# reader computes another operand first (`Float64(length(u))`).
+@kernel steps_shared(u::Vector{Float64}) = begin
+    w = u .* 3.0
+    z = vcat(0.0, cumsum(w))
+    result = vcat(z, w)
+end
+@kernel steps_rooted(u::Vector{Float64}) = begin
+    w = u .* u
+    result = vcat(0.0, sqrt.(cumsum(w) .+ 1.0))
+end
+@kernel steps_counted(u::Vector{Float64}) = begin
+    w = u .* 2.0
+    result = vcat(Float64(length(u)), cumsum(w) .+ w)
+end
+const UNSTEPPED = (; steps_shared, steps_rooted, steps_counted)
+const FUSED = r"if \(rk_step_length\w* >= 0 && rk_step_length\w* <= 128[ )]"
+const RUNNING = r"rk_step_partial\w* \+= rk_step_entry"
+# Julia computes the vector before its reader: its errors come before the
+# reader's axis check, and an entry's error before a later one's.
+@kernel steps_domain(u::Vector{Float64}, v::Vector{Float64}) = begin
+    w = sqrt.(v)
+    result = vcat(0.0, cumsum(w) .+ u)
+end
+@kernel steps_mismatch(u::Vector{Float64}, v::Vector{Float64}) = begin
+    w = u .+ v
+    result = vcat(0.0, cumsum(w) .* sqrt.(w))
+end
+const STEP_ERRORS = (; steps_domain, steps_mismatch)
+# An entry's `sqrt` fails with a DomainError and its `Int64` with an
+# InexactError, the `sqrt` first. The status is Julia's first error, a later
+# entry's other error included, in the fused loop and past 128 entries.
+@kernel steps_first_error(u::Vector{Float64}, v::Vector{Float64}) = begin
+    w = sqrt.(v) .+ Int64.(u)
+    result = vcat(0.0, cumsum(w) .+ u)
+end
+const FIRST_ERROR_CASES = (
+    ([1.0, 2.5], [-1.0, 4.0]), ([1.5, 2.0], [1.0, -4.0]), ([1.0, 2.0], [-1.0, -4.0]),
+    ([1.5, 2.5], [4.0, 4.0]), ([1.5], [-1.0]), ([1.0, 2.0], [1.0, 4.0]),
+    ([1.0; fill(1.5, 129)], [1.0; fill(-1.0, 129)]), ([1.5; fill(1.0, 129)], [1.0; fill(-1.0, 129)]))
+
+@testset "C++ computes a step vector in its reader's loop: $runtime" for runtime in RUNTIMES
+    kernels = merge(STEPS, UNSTEPPED)
+    sources = [cpp_source(spec; want=:result, name, runtime) for (name, spec) in pairs(kernels)]
+    fused = [(name, count(FUSED, s), count(RUNNING, s)) for (name, s) in zip(keys(kernels), sources)]
+    portable = runtime === :portable
+    @test fused == [(:steps_simplex, 1, 1), (:steps_transform, 1, 1), (:steps_thrice, 1, 1),
+                    (:steps_plain, 1, 0), (:steps_single, 1, 1), (:steps_shared, 0, 0),
+                    (:steps_rooted, 0, 0), (:steps_counted, 0, 0)] .|> (c -> portable ? c : (c[1], 0, 0))
+    exact = [name !== :steps_transform for name in keys(kernels)]
+    lengths = [0:3; 5; 64; 127:130; 300]
+    check_vector_results(NamedTuple{keys(kernels)[exact]}(kernels), sources[exact], runtime, lengths)
+    check_vector_results(NamedTuple{keys(kernels)[.!exact]}(kernels), sources[.!exact], runtime, lengths;
+                         exact = false)
+    check_errors(runtime, STEP_ERRORS)
+    first_error = cpp_source(steps_first_error; want=:result, name=:steps_first_error, runtime)
+    @test count(FUSED, first_error) == (portable ? 1 : 0)
+    check_errors(runtime, (; steps_first_error); cases = FIRST_ERROR_CASES)
+end
+
 # Static Enzyme through the reused storage, against native Enzyme.
 @kernel chained_ordered_loss(u::Vector{Float64}) = begin
     result = begin
@@ -390,7 +667,22 @@ end
         sum(sin.(y))
     end
 end
-const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_loss)
+@kernel chained_normalized_loss(u::Vector{Float64}) = begin
+    result = begin
+        p = chained_normalized(exp.(u))
+        sum(p .* p)
+    end
+end
+const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_loss, chained_normalized_loss)
+# The snag's transform as recipes, its step vector computed in its reader's loop.
+@kernel steps_simplex_loss(u::Vector{Float64}) = begin
+    j = eachindex(u)
+    w = u ./ sqrt.(j .* (j .+ one(eltype(u))))
+    z = vcat(zero(eltype(w)), .-(cumsum(w) .+ j .* w))
+    p = exp.(z .- logsumexp(z))
+    result = sum(p .* p)
+end
+const STEP_LOSSES = (; steps_simplex_loss)
 
 @testset "Static Enzyme through C++ chains of vector operations" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
@@ -399,6 +691,12 @@ const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_los
         @test_skip "static Enzyme checks need RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         sources = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u) for (name, spec) in pairs(LOSSES)]
+        # Each loss differentiates a dotted result written over its operand.
+        @test all(s -> occursin(REUSE, s), sources)
+        stepped = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u)
+                   for (name, spec) in pairs(STEP_LOSSES)]
+        @test all(s -> occursin(FUSED, s) && occursin(RUNNING, s), stepped)
+        append!(sources, stepped)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "chained" * ext) for ext in
                 (".cpp", ".ll", ".e.ll", ".bc", "." * Libdl.dlext))
@@ -409,7 +707,7 @@ const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_los
             run(`$clang -O2 -shared -fPIC $bc -o $library`)
             handle = Libdl.dlopen(library)
             try
-                for (name, spec) in pairs(LOSSES), n in (0, 1, 2, 5, 20, 128, 129, 130, 300)
+                for (name, spec) in pairs(merge(LOSSES, STEP_LOSSES)), n in (0, 1, 2, 5, 20, 128, 129, 130, 300)
                     native = prepare(spec; want=:result)
                     u = point(n) ./ 10
                     before, expected = copy(u), zero(u)

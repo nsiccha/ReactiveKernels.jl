@@ -212,7 +212,7 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     functions = [m.captures[1] for m in eachmatch(r"^static double (rk_\w+)\(rk_cpp::context& rk_context"m, src)]
     @test count(functions[1] * "(rk_context, ", src) == 2
     @test count(functions[2] * "(rk_context, ", src) == 3
-    @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  if (rk_context.error) return double{};\n  auto rk_x", src)
+    @test !occursin("RK_CPP_INLINE_LAMBDA -> double {\n  " * ReactiveKernels._cpp_error_check("double{}") * "\n  auto rk_x", src)
     child = cpp_source(calls_child; want = :total, name = :calls_child, runtime = :portable)
     # The child kernel's plan and its recipe `lp`, each once, for two calls.
     # `lp`'s `log(1.0 + mu * mu)` is its stable form `log1p(mu * mu)`, a
@@ -227,8 +227,20 @@ definitions(src) = count(m -> true, eachmatch(r"^static [^\n(]+ rk_\w+\(rk_cpp::
     # A statement that cannot reach the context (a copy, arithmetic, a
     # literal) is not followed by an error check.
     for s in (src, child)
-        @test !occursin(r"auto rk_\w+ = rk_\w+;\n\s*if \(rk_context\.error\)", s)
-        @test !occursin(r"return [^\n]*;\n\s*if \(rk_context\.error\)", s)
+        # The check these look for is emitted where a statement may set it.
+        @test occursin(r"\n\s*if \(RK_CPP_UNLIKELY\(rk_context\.error\)\) return ", s)
+        @test !occursin(r"auto rk_\w+ = rk_\w+;\n\s*if \(RK_CPP_UNLIKELY\(rk_context\.error\)\)", s)
+        @test !occursin(r"return [^\n]*;\n\s*if \(RK_CPP_UNLIKELY\(rk_context\.error\)\)", s)
+    end
+    # Every branch that reports an error is marked unlikely, in the program
+    # and in the runtime: unmarked, clang counts the calls after a few checks
+    # as cold and keeps called functions out of line. The pattern finds an
+    # unmarked one.
+    unmarked = r"if \((?!RK_CPP_UNLIKELY\()[^\n]*\) \{? ?(?:rk_context|ctx)\.error = |if \((?:rk_context|ctx)\.error\) return"
+    @test occursin(unmarked, "  if (x < 0) { ctx.error = 4; return R{}; }") &&
+          occursin(unmarked, "if (rk_context.error) return double{};")
+    for s in (src, child, ReactiveKernels._cpp_portable_runtime())
+        @test !occursin(unmarked, s)
     end
     # The exception runtime is unchanged: it inlines each call.
     exceptions = cpp_source(called_terms; want = :total, name = :called_terms_x)

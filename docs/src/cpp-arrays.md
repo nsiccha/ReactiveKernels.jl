@@ -6,7 +6,8 @@ Julia's semantics.
 Broadcasts, `reshape`, `vec`, `permutedims`, row-wise products with gathered
 rows and writes into slices are in
 [C++ broadcasts and slice writes](cpp-broadcasts.md).
-`push!` onto a local vector is in [C++ vectors that grow](cpp-growth.md).
+`push!` onto a local vector, filtered comprehensions and nested `for` clauses
+are in [C++ vectors that grow](cpp-growth.md).
 
 ## Slices and comprehensions
 
@@ -29,9 +30,7 @@ gives a fresh array of the sequence's shape; two iterators,
 `[f(x, y) for x in xs, y in ys]`, give a matrix whose first axis follows the
 first iterator. The element type is the element expression's, or `T`, also
 for an empty comprehension. Each axis is a runtime loop over a vector, a
-matrix or a unit range. A filtered comprehension, whose length depends on the
-data, nested `for` clauses and more than two iterators raise
-`CppEmissionError`.
+matrix or a unit range. More than two iterators raise `CppEmissionError`.
 
 A vector literal `[x, y]` gives a fresh vector of its elements, converted to
 their promoted type as Julia converts them. The typed literal `T[x, y]`
@@ -103,12 +102,13 @@ does a Boolean vector, which selects the entries where it is `true`:
 `v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
 (status 3). A transposed matrix is read the same way (0.2.84 and later; earlier
 versions exchanged the axes of a result that keeps both, as `B'[rows, :]`).
-`view(v, a:b)` (0.1.552 and later) reads `v[a:b]` in place (portable runtime)
-or as a copy (exception runtime); `view(v, idx)` reads `v[idx]`. Views are
-read-only: writing through one raises `CppEmissionError`. A position outside
-`v` is the bounds error (status 3, or `std::out_of_range`); an empty range
-reads nothing. Matrix views, a view at a mask, a Boolean matrix as an index
-and writes at a vector of positions or a mask raise `CppEmissionError`.
+`view(v, a:b)` (0.1.552+) and a matrix column or its run, `view(A, :, j)` or
+`view(A, a:b, j)` (0.2.132+), read in place (portable runtime) or as a copy
+(exception runtime); `view(v, idx)` copies `v[idx]`. Copies miss later parent
+writes. Writing through a view raises `CppEmissionError`. An index
+outside the array is the bounds error (status 3, or `std::out_of_range`); an
+empty range reads nothing. Other views, a Boolean matrix as an index and
+writes at positions or a mask raise `CppEmissionError`.
 
 ## Plates over arrays and tuples
 

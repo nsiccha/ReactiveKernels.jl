@@ -883,7 +883,7 @@ Base.@nospecializeinfer function _pr_expression_cut(ex, mod, args, flags, @nospe
     ex isa Expr && ex.head in (:->, :function) && Meta.isexpr(ex.args[1], :tuple) || return nothing
     # Use Julia's lexical bindings: a let can shadow an argument, and a
     # free name belongs to the program's defining module.
-    ex = macroexpand(mod, Expr(Symbol("hygienic-scope"), ex, mod))
+    ex = _julia_hygiene(mod, ex)
     params = ex.args[1].args
     length(params) == length(known) + length(args) || return nothing
     all(p -> _pr_param_name(p) isa Symbol, params) || return nothing

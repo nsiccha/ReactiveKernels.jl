@@ -159,7 +159,6 @@ end
 end
 @form REFUSED masked_readonly ReactiveKernels._readonly_gather(x, x .> 0.5)
 @form REFUSED masked_copy ReactiveKernels._gather_copy(x, x .> 0.5)
-@form REFUSED first_entries first(x, 2)
 @form REFUSED vector_of_matrix Vector(reshape(x, n, 2))
 @form REFUSED reduced_numbers reduce(vcat, x)
 

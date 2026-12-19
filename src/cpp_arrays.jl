@@ -387,13 +387,27 @@ end
 # long as `v` gathers the positions where it is true. `owned = false` is a read-only
 # gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
 # borrowed, so a write through it is refused, as one through `view(v, a:b)` is.
+# An entry may also be a record of numbers (`_cpp_number_record`), copied whole
+# as Julia's `getindex` copies an immutable entry. A vector of numerical vectors
+# (portable runtime) gathers its elements' views: Julia's result holds the same
+# inner vectors, so each alias is kept, and a write into one of its elements is
+# refused as for any element another name may hold.
+_cpp_number_record(E) = E isa DataType && E <: Union{Tuple,NamedTuple} && isconcretetype(E) &&
+    fieldcount(E) > 0 && all(S -> S in _CPP_SCALAR_TYPES, fieldtypes(E))
 function _cpp_gather(ctx, array, indices; owned = true)
     array, indices = _cpp_value(ctx, array), _cpp_value(ctx, indices)
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a gather of a ", array.T, " is not translated yet; `v[I]` of a numerical vector is")
     E = eltype(array.T)
-    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "a gather of a ", array.T, " is not translated yet; ",
-        "gathers of numerical vectors are")
+    nested = E <: Vector && eltype(E) in _CPP_SCALAR_TYPES
+    E in _CPP_SCALAR_TYPES || nested || _cpp_number_record(E) || _cpp_error(ctx, "a gather of a ",
+        array.T, " is not translated yet; gathers of vectors of numbers, of vectors of them, and of ",
+        "tuples or named tuples of numbers, are")
+    # Julia's gather of a vector of vectors holds the same inner vectors, as
+    # the gathered views do; elements a written local alone holds
+    # (`_cpp_element_target`) would gain a second holder.
+    nested && array.code in ctx.ownership.sole_elements && _cpp_error(ctx, "a gather of a ", array.T,
+        " whose elements the body writes into, which only one name may hold, is not translated yet")
     type = _cpp_array_element(ctx, E)
     parent = _cpp_name!(ctx, :gather_parent)
     _cpp_line!(ctx, "auto&& $parent = $(array.code);")
@@ -401,7 +415,7 @@ function _cpp_gather(ctx, array, indices; owned = true)
     child = _cpp_subcontext(ctx)
     n, k, out = _cpp_name!(ctx, :gather_length), _cpp_name!(ctx, :gather_position), _cpp_name!(ctx, :gather)
     _cpp_line!(child, "const int64_t $n = rk_cpp::length($positions);")
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($n);")
     _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
     read = "rk_cpp::at($parent, $(_cpp_position_at(positions, k)))"
     E === Bool && (read = "static_cast<bool>($read)")
@@ -524,20 +538,26 @@ end
 # (`_cpp_lazy_operand`) into its block, with no array of its own. Its cells
 # run first, so their errors come before any of the other operands'
 # conversions, as in Julia. One whose cells are no vector of the result's
-# element type is computed on its own.
-function _cpp_cat(ctx, op, args)
+# element type is computed on its own. A dotted operand that reads a step
+# vector computes it in its loop where it can (`_cpp_cat_steps`); `fused`
+# then carries that loop's cells, its length's name and its setup lines, and
+# `nothing` is returned where the loop cannot fill the block.
+function _cpp_cat(ctx, op, args; fused = nothing)
     isempty(args) && _cpp_error(ctx, "`", op, "` of no operands has no element type; it is not translated")
     horizontal = op === :hcat
     child = _cpp_subcontext(ctx)
     operands = _CppValue[]
     lazy = findfirst(a -> a isa _CppBroadcast, args)
+    fused === nothing && lazy !== nothing && _cpp_has_step(args[lazy]) &&
+        return _cpp_cat_steps(ctx, op, args, lazy)
     cells = nothing
     if lazy !== nothing
-        cells = _cpp_broadcast_cells(ctx, args[lazy])
+        cells = fused === nothing ? _cpp_broadcast_cells(ctx, args[lazy]) : fused.cells
         others = Any[_cpp_value(ctx, a).T for (i, a) in enumerate(args) if i != lazy]
         T = cells.value.T
         if horizontal || cells.rank != 1 || !(T in _CPP_SCALAR_TYPES) || any(S -> S <: AbstractMatrix, others) ||
            promote_type(T, (S <: AbstractArray ? eltype(S) : S for S in others)...) !== T
+            fused === nothing || return nothing
             args = Any[args...]
             args[lazy] = _cpp_broadcast_array(ctx, cells)
             cells = nothing
@@ -545,7 +565,11 @@ function _cpp_cat(ctx, op, args)
     end
     for (i, a) in enumerate(args)
         if cells !== nothing && i == lazy
-            _cpp_broadcast_axes!(child, cells)
+            if fused === nothing
+                _cpp_broadcast_axes!(child, cells)
+            else
+                _cpp_line!(child, "const int64_t $(only(cells.lengths)) = $(fused.n);")
+            end
             push!(operands, _CppValue("", Vector{cells.value.T}))
             continue
         end
@@ -591,11 +615,14 @@ function _cpp_cat(ctx, op, args)
         _cpp_line!(child, "auto $out = rk_cpp::filled_matrix<$type>($total, $cols, $type{});")
         _cpp_line!(child, "for (int64_t $column = 1; $column <= $cols; ++$column) {")
     else
-        _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($total, $type{});")
+        # The operands' loops below write each of its positions.
+        _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($total);")
     end
     if cells !== nothing
         before = _cpp_name!(ctx, :vcat_before)
         _cpp_line!(child, "const int64_t $before = $(lazy == 1 ? "0" : sizes(1:lazy-1));")
+        _cpp_give_deferred!(child, cells.arrays, only(cells.lengths), out, before, type)
+        fused === nothing || append!(child.lines, fused.setup)
         _cpp_broadcast_fill!(child, cells, out, "$before + $(only(cells.indices))"; in_range)
     end
     _cpp_line!(child, "int64_t $position = 0;")
@@ -636,6 +663,29 @@ function _cpp_lazy_operand(f, xs)
 end
 _cpp_is_materialized(x) = Meta.isexpr(x, :call, 2) &&
     x.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
+_cpp_is_broadcasted(x) = Meta.isexpr(x, :call) && length(x.args) >= 2 &&
+    x.args[1] == GlobalRef(@__MODULE__, :_native_broadcasted)
+# Marks the one-argument calls of a name that the broadcast tree of `ex`, a
+# lazy `vcat` operand's materialization, reads directly: a `cumsum` among them
+# computes into `vcat`'s block (`_cpp_cumsum_deferred`). Portable only; the
+# exception runtime's vectors own their storage. Returns the marks.
+function _cpp_deferrable!(ctx, ex)
+    marked = Any[]
+    _cpp_is_portable(ctx) && _cpp_is_materialized(ex) || return marked
+    function walk(x)
+        _cpp_is_broadcasted(x) || return
+        for a in @view x.args[3:end]
+            if _cpp_is_broadcasted(a)
+                walk(a)
+            elseif Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol
+                push!(ctx.ownership.deferrable, a)
+                push!(marked, a)
+            end
+        end
+    end
+    walk(ex.args[2])
+    marked
+end
 
 # A unit range as a dense vector of its elements, as `collect` gives it. The
 # record ABI publishes a vector from its storage, and a range has none: a
@@ -649,7 +699,7 @@ function _cpp_range_vector(ctx, value)
         _cpp_name!(ctx, :range_position), _cpp_name!(ctx, :range_values)
     _cpp_line!(child, "const rk_cpp::range $r = $(value.code);")
     _cpp_line!(child, "const int64_t $n = rk_cpp::length($r);")
-    _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
+    _cpp_line!(child, "auto $out = rk_cpp::uninitialized<$type>($n);")
     _cpp_line!(child, "for (int64_t $k = 1; $k <= $n; ++$k) {")
     _cpp_store!(child, out, k, "static_cast<$type>(rk_cpp::at($r, $k))")
     _cpp_line!(child, "}")
@@ -700,8 +750,9 @@ end
 # writing an input is, so no copy can stand in for a write Julia's view would
 # make to its parent.
 function _cpp_view(ctx, args)
-    length(args) == 2 || _cpp_error(ctx,
-        "a view of ", length(args) - 1, " indices is not translated yet; `view(v, a:b)` of a vector is")
+    length(args) == 3 && return _cpp_matrix_view(ctx, args)
+    length(args) == 2 || _cpp_error(ctx, "a view of ", length(args) - 1, " indices is not translated yet; ",
+        "`view(v, a:b)` of a vector and `view(A, i, j)` of a matrix are")
     array = _cpp_value(ctx, args[1])
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
@@ -720,6 +771,40 @@ function _cpp_view(ctx, args)
     _cpp_guard!(ctx, "$n > 0 && ($r.first < 1 || $r.last > rk_cpp::length($parent))", 3,
                 "std::out_of_range(\"RK view index\")")
     start = "rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1)"
+    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
+        "std::vector<$type>($start, $start + $n)"
+    _CppValue(code, Vector{E}, false)
+end
+# `view(A, :, j)` and `view(A, a:b, j)` of a matrix: a column or a run of one,
+# contiguous in column-major storage, read as `view(v, a:b)` reads a vector
+# (in place in the portable runtime, as a copy in the exception runtime, which
+# misses a later write to the parent: todo `1q9f4ed`) and read-only as it is.
+# Every index is checked before anything is read, as Julia's `checkbounds`
+# does: the column must lie in the matrix even when the run is empty (status 3,
+# or `std::out_of_range`). A view across columns (a row, a block, positions or
+# a mask) has no contiguous storage to read in place, and a copy would not see
+# a later write to its parent as Julia's view does, so it is refused.
+function _cpp_matrix_view(ctx, args)
+    array = _cpp_value(ctx, args[1])
+    E = eltype(array.T)
+    array.T <: AbstractMatrix && E in _CPP_SCALAR_TYPES || _cpp_error(ctx,
+        "a view of a ", array.T, " at two indices is not translated yet; of a numerical matrix it is")
+    # The exception runtime stores a Boolean matrix's entries as bits.
+    E === Bool && !_cpp_is_portable(ctx) && _cpp_error(ctx,
+        "a view of a Boolean matrix is not translated yet in the exception runtime; in the portable runtime it is")
+    indices = Any[index === Colon() ? index : _cpp_value(ctx, index) for index in args[2:3]]
+    rows, column = indices
+    _cpp_is_slice_index(rows) && column isa _CppValue && column.T <: Integer && column.T !== Bool ||
+        _cpp_error(ctx, "a view of a matrix at ", Any[_cpp_operand_type(index) for index in indices],
+                   " is not translated yet; a column or a run of one, `view(A, :, j)` or `view(A, a:b, j)`, ",
+                   "is, and so is the copy `A[I, J]`")
+    type = _cpp_array_element(ctx, E)
+    push!(ctx.features, :matrix)
+    array, firsts, lasts, _ = _cpp_slice_axes!(ctx, array, indices)
+    n = _cpp_name!(ctx, :view_length)
+    _cpp_line!(ctx, "const int64_t $n = $(lasts[1]) < $(firsts[1]) ? int64_t(0) : $(lasts[1]) - $(firsts[1]) + 1;")
+    offset = "($(firsts[2]) - 1) * $(_cpp_array_extent(array, 1)) + $(firsts[1]) - 1"
+    start = "rk_cpp::data_of($(array.code)) + ($n == 0 ? 0 : $offset)"
     code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
         "std::vector<$type>($start, $start + $n)"
     _CppValue(code, Vector{E}, false)
@@ -778,6 +863,7 @@ template<class T> struct matrix {
   auto end() const { return data.end(); }
 };
 template<class T> int64_t length(const matrix<T>& a) { return static_cast<int64_t>(a.data.size()); }
+template<class T> const T* data_of(const matrix<T>& a) { return a.data.data(); }
 template<class T> decltype(auto) at(const matrix<T>& a, int64_t i) {
   if (i < 1 || i > length(a)) throw std::out_of_range("RK matrix index");
   return a.data[static_cast<size_t>(i - 1)];
@@ -846,29 +932,29 @@ template<class T> RK_CPP_ALWAYS_INLINE const T* data_of(const matrix<T>& a) { re
 template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix_view<T>& a) { return a.rows * a.cols; }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t length(context&, const matrix<T>& a) { return a.rows * a.cols; }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows * a.cols)) { ctx.error = 3; return T{}; }
   return a.data[i - 1];
 }
 template<class T> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix_view<T>& a, int64_t i, int64_t j) {
-  if (ctx.error) return T{};
-  if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return T{}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows || j < 1 || j > a.cols)) { ctx.error = 3; return T{}; }
   return a.data[(j - 1) * a.rows + i - 1];
 }
 template<class T, class... I> RK_CPP_ALWAYS_INLINE T get(context& ctx, const matrix<T>& a, I... i) {
   return get(ctx, matrix_view<T>{a}, i...);
 }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t size(context& ctx, const matrix_view<T>& a, int64_t d) {
-  if (ctx.error) return 0;
-  if (d < 1) { ctx.error = 3; return 0; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return 0;
+  if (RK_CPP_UNLIKELY(d < 1)) { ctx.error = 3; return 0; }
   return d == 1 ? a.rows : d == 2 ? a.cols : 1;
 }
 template<class T> RK_CPP_ALWAYS_INLINE int64_t size(context& ctx, const matrix<T>& a, int64_t d) {
   return size(ctx, matrix_view<T>{a}, d);
 }
 template<class T> matrix<T> filled_matrix(context& ctx, int64_t rows, int64_t cols, T value) {
-  if (ctx.error) return {};
-  if (rows < 0 || cols < 0 || (rows && cols > INT64_MAX / rows)) { ctx.error = 2; return {}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (RK_CPP_UNLIKELY(rows < 0 || cols < 0 || (rows && cols > INT64_MAX / rows))) { ctx.error = 2; return {}; }
   auto storage = filled<T>(ctx, rows * cols, value);
   return ctx.error ? matrix<T>{} : matrix<T>{storage.data, rows, cols};
 }
@@ -881,13 +967,13 @@ template<class T> matrix<T> copy(context& ctx, const matrix<T>& a) {
   return copy(ctx, matrix_view<T>{a});
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, U value) {
-  if (ctx.error) return;
-  if (i < 1 || i > a.rows * a.cols) { ctx.error = 3; return; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return;
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows * a.cols)) { ctx.error = 3; return; }
   a.data[i - 1] = value;
 }
 template<class T, class U> RK_CPP_ALWAYS_INLINE void store(context& ctx, const matrix<T>& a, int64_t i, int64_t j, U value) {
-  if (ctx.error) return;
-  if (i < 1 || i > a.rows || j < 1 || j > a.cols) { ctx.error = 3; return; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return;
+  if (RK_CPP_UNLIKELY(i < 1 || i > a.rows || j < 1 || j > a.cols)) { ctx.error = 3; return; }
   a.data[(j - 1) * a.rows + i - 1] = value;
 }
 // Whether an array of `n` elements has these extents, decided before their
@@ -898,12 +984,12 @@ inline bool reshape_fits(int64_t n, int64_t rows, int64_t cols) {
 // The array's own storage as a vector or a matrix, written through either name.
 template<class T, class A> auto reshaped(context& ctx, const A& a, int64_t n) {
   using handle = typename std::conditional<std::is_same<decltype(a.data), T*>::value, array<T>, view<T>>::type;
-  if (!ctx.error && !reshape_fits(length(ctx, a), n, 1)) ctx.error = 1;
+  if (RK_CPP_UNLIKELY(!ctx.error && !reshape_fits(length(ctx, a), n, 1))) ctx.error = 1;
   return ctx.error ? handle{nullptr, 0} : handle{a.data, n};
 }
 template<class T, class A> auto reshaped_matrix(context& ctx, const A& a, int64_t rows, int64_t cols) {
   using handle = typename std::conditional<std::is_same<decltype(a.data), T*>::value, matrix<T>, matrix_view<T>>::type;
-  if (!ctx.error && !reshape_fits(length(ctx, a), rows, cols)) ctx.error = 1;
+  if (RK_CPP_UNLIKELY(!ctx.error && !reshape_fits(length(ctx, a), rows, cols))) ctx.error = 1;
   return ctx.error ? handle{nullptr, 0, 0} : handle{a.data, rows, cols};
 }
 // `m * x` as LinearAlgebra's generic matrix-vector product: entry i is
@@ -934,10 +1020,10 @@ RK_CPP_ALWAYS_INLINE T matrix_vector_four(T total, const C* c0, const C* c1, con
   return total;
 }
 template<class T, class M, class V> array<T> matrix_vector(context& ctx, const M& m, const V& x) {
-  if (ctx.error) return {nullptr, 0};
-  if (m.cols != x.n) { ctx.error = 1; return {nullptr, 0}; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(m.cols != x.n)) { ctx.error = 1; return {nullptr, 0}; }
   auto result = filled<T>(ctx, m.rows, T{});
-  if (ctx.error) return {nullptr, 0};
+  if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
   T* r = result.data;
   const auto* a = m.data;
   const auto* v = x.data;

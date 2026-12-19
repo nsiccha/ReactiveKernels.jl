@@ -6,7 +6,8 @@ module CppTablesTests
 # `searchsortedlast`), `Dict` and `Set`, a local function that lengthens the
 # caller's vectors, `(; a, b) = x`, a module's `const` integer code, `iszero` and
 # `>(c)`; from 0.2.110 string keys and values, `ismissing` and a portable message
-# interpolating a vector. Each emitted kernel is compiled and compared with the
+# interpolating a vector; from 0.2.117 `(; a, b) = x` directly in a kernel
+# statement's block. Each emitted kernel is compiled and compared with the
 # native `prepare` of the same kernel, its errors with Julia's.
 
 using ReactiveKernels, Test, Libdl
@@ -283,6 +284,41 @@ end
     vcat(positive, negative)
 end
 @form PORTABLE destructured signs_of(x)
+# `(; a, b) = x` directly in a kernel statement's block, from 0.2.117. Julia's
+# macro hygiene qualified its names as globals of the module, so native
+# preparation failed too (todo 052nxfj). Names in another order than the
+# fields; in a loop body; typed; in a `let`; as a loop's variable.
+@traceable spread(v) = (; low = minimum(v), high = maximum(v), count = length(v))
+@form BOTH block_properties begin
+    (; high, low) = spread(x)
+    [high, low, high - low]
+end
+@form PORTABLE block_destructured begin
+    (; positive, negative) = split_signs(x)
+    vcat(negative, positive)
+end
+@form BOTH block_property_loop begin
+    total = 0.0
+    for j in k
+        (; low, count) = spread([1.0 * j, x[j]])
+        total += low * count
+    end
+    [total]
+end
+@form BOTH block_typed_properties begin
+    (; low::Float64, count::Int64) = spread(x)
+    [low, 1.0 * count]
+end
+@form BOTH block_let_properties let (; high, count) = spread(x), scaled = high * count
+    [scaled, high]
+end
+@form BOTH block_property_iteration begin
+    total = 0.0
+    for (; low, high) in [(; low = -v, high = 2v) for v in x]
+        total += high - low
+    end
+    [total]
+end
 # A portable message keeps its authored text, so it may interpolate a vector,
 # as a label check reports the labels it read; the exception runtime, which
 # prints its message, refuses it.

@@ -242,10 +242,10 @@ template<class Rhs, class Y0, class Ts>
 matrix<double> ode_rk45(context& ctx, Rhs&& rhs, const Y0& y0, double t0, const Ts& ts,
                         double rtol, double atol, int64_t maxsteps) {
   const matrix<double> none{nullptr, 0, 0};
-  if (ctx.error) return none;
+  if (RK_CPP_UNLIKELY(ctx.error)) return none;
   const int64_t n = length(ctx, y0), m = length(ctx, ts);
-  if (ctx.error) return none;
-  if (n == 0 || m == 0) { ctx.error = 1; return none; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return none;
+  if (RK_CPP_UNLIKELY(n == 0 || m == 0)) { ctx.error = 1; return none; }
   bool valid = std::isfinite(t0) && std::isfinite(rtol) && rtol >= 0 &&
       std::isfinite(atol) && atol >= 0 && (rtol > 0 || atol > 0) && maxsteps > 0;
   for (int64_t i = 1; valid && i <= n; ++i) valid = std::isfinite(static_cast<double>(get(ctx, y0, i)));
@@ -255,19 +255,19 @@ matrix<double> ode_rk45(context& ctx, Rhs&& rhs, const Y0& y0, double t0, const 
     valid = std::isfinite(t) && t > previous;
     previous = t;
   }
-  if (ctx.error) return none;
-  if (!valid || !std::isfinite(previous - t0)) { ctx.error = 4; return none; }
-  if (m > INT64_MAX / n) { ctx.error = 8; return none; }
+  if (RK_CPP_UNLIKELY(ctx.error)) return none;
+  if (RK_CPP_UNLIKELY(!valid || !std::isfinite(previous - t0))) { ctx.error = 4; return none; }
+  if (RK_CPP_UNLIKELY(m > INT64_MAX / n)) { ctx.error = 8; return none; }
   array<double> values = filled<double>(ctx, m * n, 0.0);
   ode_state x[2] = {ode_allocate(ctx, n), ode_allocate(ctx, n)};
   ode_state dxdt[2] = {ode_allocate(ctx, n), ode_allocate(ctx, n)};
   ode_state out = ode_allocate(ctx, n);
-  if (ctx.error) return none;
+  if (RK_CPP_UNLIKELY(ctx.error)) return none;
   auto system = [&](const ode_state& y, ode_state& dydt, double t) {
-    if (ctx.error) return;
+    if (RK_CPP_UNLIKELY(ctx.error)) return;
     owner* mark = ctx.first;
     auto&& value = rhs(t, view<double>{y.data, n});
-    if (!ctx.error && length(ctx, value) != n) ctx.error = 1;
+    if (RK_CPP_UNLIKELY(!ctx.error && length(ctx, value) != n)) ctx.error = 1;
     for (int64_t i = 0; !ctx.error && i < n; ++i) dydt.data[i] = static_cast<double>(get(ctx, value, i + 1));
     release_to(ctx, mark);
   };
@@ -284,7 +284,7 @@ matrix<double> ode_rk45(context& ctx, Rhs&& rhs, const Y0& y0, double t0, const 
       stepper.stepper().calc_state(static_cast<double>(get(ctx, ts, next)), out, x[1 - current],
                                    dxdt[1 - current], t_old, x[current], dxdt[current], t);
       for (int64_t i = 0; i < n; ++i) {
-        if (!std::isfinite(out.data[i])) { ctx.error = 9; return none; }
+        if (RK_CPP_UNLIKELY(!std::isfinite(out.data[i]))) { ctx.error = 9; return none; }
         values.data[i * m + (next - 1)] = out.data[i];
       }
       ++next;
@@ -295,7 +295,7 @@ matrix<double> ode_rk45(context& ctx, Rhs&& rhs, const Y0& y0, double t0, const 
       dt = last - t;  // the last step ends on the last output
       derivative_ready = false;
     }
-    if (steps++ >= maxsteps) { ctx.error = 9; return none; }
+    if (RK_CPP_UNLIKELY(steps++ >= maxsteps)) { ctx.error = 9; return none; }
     if (!derivative_ready) {
       system(x[current], dxdt[current], t);
       derivative_ready = true;
@@ -305,8 +305,8 @@ matrix<double> ode_rk45(context& ctx, Rhs&& rhs, const Y0& y0, double t0, const 
     controlled_step_result step = fail;
     do {
       step = stepper.try_step(system, x[current], dxdt[current], t, x[1 - current], dxdt[1 - current], dt);
-      if (ctx.error) return none;
-      if (tries++ >= 500) { ctx.error = 9; return none; }
+      if (RK_CPP_UNLIKELY(ctx.error)) return none;
+      if (RK_CPP_UNLIKELY(tries++ >= 500)) { ctx.error = 9; return none; }
     } while (step == fail);
     current = 1 - current;
   }

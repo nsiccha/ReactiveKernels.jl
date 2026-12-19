@@ -7,6 +7,21 @@ const RK = ReactiveKernels
     return total
 end
 
+@kernel gain(input::Float64) = begin
+    doubled = 2input
+    value() = doubled
+end
+
+@kernel offset() = begin
+    shift(input::Float64) = input + 1
+end
+
+@kernel transform(operation, input::Float64) = begin
+    value() = operation.shift(input)
+end
+
+@kernel shifted = transform(offset)
+
 # Exercise both generator entry points from a function whose world predates
 # the build. A world counter alone misses evaluation of a lowered thunk.
 function immediate(builder, definition, args)
@@ -53,6 +68,27 @@ program(k) = RK._program_expression(k.f isa RK._ArrayFunction ? k.f.native : k.f
         @test !isdefined(mod, definition.args[1].args[1])
         @test isequal(program(first.kernel), program(again.kernel))
     end
+end
+
+@testset "spliced objects own the same endpoint graphs as named objects" begin
+    mod = @__MODULE__
+    cache = RK._KernelConstructors(mod)
+    constructed(owner) = :(score(arg::Float64) = $owner(arg).value())
+    for (named, spliced, expected) in (
+            (constructed(:gain), constructed(gain), 6.0),
+            (constructed(:shifted), constructed(shifted), 4.0),
+            (:(score(arg::Float64) = offset.shift(arg)),
+             :(score(arg::Float64) = $offset.shift(arg)), 4.0))
+        reference = KernelSpec(named; mod)
+        fresh = KernelSpec(spliced; mod)
+        cached = immediate(cache, spliced, (3.0,))
+        @test cached.value == prepare(fresh)(3.0) == expected
+        @test map(recipe -> recipe.source, plan(cached.spec).recipes) ==
+              map(recipe -> recipe.source, plan(reference).recipes)
+        @test RK.jax_source(cached.spec).text == RK.jax_source(reference).text
+        @test RK.cpp_source(cached.spec) == RK.cpp_source(reference)
+    end
+    @test immediate(cache, constructed(gain), (5.0,)).value == 10.0
 end
 
 # A branch recovered at preparation time reads the free fields of its

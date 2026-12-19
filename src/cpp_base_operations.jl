@@ -88,6 +88,21 @@ end
     end
     return result
 end
+# `x in v` of a vector: whether an entry `==` `x`, each entry compared first,
+# as Julia's `in` compares (`y == x`), until one is. A NaN is in no vector and
+# `0.0` is in `[-0.0]`, as `==` decides.
+@_record_source function _cpp_in_vector(x, v)
+    n = length(v)
+    i = 1
+    result = false
+    while !result && i <= n
+        if v[i] == x
+            result = true
+        end
+        i += 1
+    end
+    return result
+end
 # `sum(f, x)` and `prod(f, x)` are the sum and product of `f.(x)`, which Julia
 # computes for every entry before it reduces. Over no entries Julia's value is
 # `f` of the operation's identity for `identity`, `abs` and `abs2`
@@ -138,6 +153,79 @@ end
     m >= 0 || throw(ArgumentError("no outer repetition count may be negative; got ($m,)"))
     n = length(x)
     return [x[(k - 1) % n + 1] for k in 1:(n * m)]
+end
+# `repeat(x; inner = k, outer = m)` of a vector or a range: each entry `k` times
+# in a row, and that sequence `m` times, in a fresh vector of `length(x) * k * m`
+# entries. A count left out is 1; a negative one is Julia's ArgumentError, the
+# inner count's first.
+@_record_source function _cpp_repeat_counts(x, k, m)
+    k >= 0 || throw(ArgumentError("no inner repetition count may be negative; got $k"))
+    m >= 0 || throw(ArgumentError("no outer repetition count may be negative; got $m"))
+    n = length(x)
+    return [x[div(j - 1, k) % n + 1] for j in 1:(n * k * m)]
+end
+# `map(f, x)` of one array or range: `f` of each entry in order, in a fresh
+# array of `x`'s shape (a vector for a range), whose element type is `f`'s
+# result's, as Julia's `map` of one collection gives it.
+@_record_source _cpp_mapped(f, x) = [f(v) for v in x]
+# Statistics' `median(x)` of a vector of numbers (`ReactiveKernelsStatisticsExt`),
+# as `Statistics.median!` computes it: no entries is its ArgumentError, any NaN
+# entry gives NaN, and otherwise the entry in the middle of Julia's order
+# (`sort`, `isless`: -0.0 before 0.0), or for an even count the `middle` of the
+# two there, `a / 2 + b / 2`. The result is a float: of the entries' type, `T`,
+# for floats, and a Float64 for integers. Statistics selects the entries with
+# a partial sort; the order of the whole copy holds the same ones.
+@_record_source function _cpp_median_of_floats(x, T)
+    n = length(x)
+    n > 0 || throw(ArgumentError("median of an empty array is undefined"))
+    any(isnan, x) && return T(NaN)
+    s = sort(x)
+    h = div(n + 1, 2)
+    return isodd(n) ? s[h] : s[h] / 2 + s[h + 1] / 2
+end
+@_record_source function _cpp_median_of_integers(x)
+    n = length(x)
+    n > 0 || throw(ArgumentError("median of an empty array is undefined"))
+    s = sort(x)
+    h = div(n + 1, 2)
+    return isodd(n) ? Float64(s[h]) : s[h] / 2 + s[h + 1] / 2
+end
+function _cpp_median(ctx, x)
+    x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
+    x.T <: AbstractMatrix && _stored_array(x.T) && (x = _cpp_value(ctx, _cpp_call(ctx, vec, Any[x])))
+    E = x.T <: AbstractArray ? eltype(x.T) : nothing
+    _cpp_is_vector(x) && !(x.T <: AbstractRange) && E in _CPP_SCALAR_TYPES && E !== Bool ||
+        _cpp_error(ctx, "`median` of a ", x.T, " is not translated yet; of a vector or a matrix of numbers it is")
+    E <: AbstractFloat ? _cpp_call(ctx, _cpp_median_of_floats, Any[x, E]) :
+                         _cpp_call(ctx, _cpp_median_of_integers, Any[x])
+end
+# `repeat(x; inner, outer)` with integer counts (`_cpp_repeat_counts`).
+function _cpp_repeat_keywords(ctx, args, kw)
+    length(args) == 1 && all(k -> first(k) in (:inner, :outer), kw) && allunique(first.(kw)) || return nothing
+    x = only(args)
+    x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
+    counted(name) = (i = findfirst(k -> first(k) === name, kw);
+                   i === nothing ? _cpp_literal(ctx, Int64(1)) : _cpp_value(ctx, last(kw[i])))
+    k, m = counted(:inner), counted(:outer)
+    x.T <: AbstractVector && k.T <: Integer && m.T <: Integer && k.T !== Bool && m.T !== Bool ||
+        _cpp_error(ctx, "`repeat` of a ", x.T, " with inner and outer counts of types ", k.T, " and ", m.T,
+                   " is not translated yet; of a vector or a unit range with integer counts it is")
+    _cpp_call(ctx, _cpp_repeat_counts, Any[x, k, m])
+end
+# `first(v, n)` and `last(v, n)` of a vector: its first or last
+# `min(n, length(v))` entries in a fresh vector, the slices Base's definitions
+# take (`v[range(begin; length = m)]`, `v[range(; stop = lastindex(v),
+# length = m)]`); a negative count is Julia's ArgumentError. A ragged row
+# counts its own length.
+const _CPP_NEGATIVE_COUNT = "Number of elements must be nonnegative"
+@_record_source function _cpp_leading(v, n)
+    n >= 0 || throw(ArgumentError(_CPP_NEGATIVE_COUNT))
+    return v[1:min(n, length(v))]
+end
+@_record_source function _cpp_trailing(v, n)
+    n >= 0 || throw(ArgumentError(_CPP_NEGATIVE_COUNT))
+    k = length(v)
+    return v[(k - min(n, k) + 1):k]
 end
 # `sum(A; dims = d)` and `prod(A; dims = d)` of a matrix: a matrix with one row
 # (`d == 1`) or one column (`d == 2`), each entry its column's or row's
@@ -195,11 +283,19 @@ end
 # The translation of one of these Base calls, or `nothing` for any other.
 function _cpp_base_call(ctx, f, args)
     f in (get, checkbounds) && return _cpp_total_read(ctx, f, args)
+    if f === repr && length(args) == 1 && only(args) isa _CppValue
+        return _cpp_repr(ctx, only(args))
+    end
     # `!p` of a function known while translating is Julia's `(!) ∘ p`, a
     # function known too (`all(!isinf, x)`); a composed function calls its
     # inner function, then its outer one.
     f === (!) && length(args) == 1 && args[1] isa Function && return !args[1]
     f isa ComposedFunction && return _cpp_call(ctx, f.outer, Any[_cpp_call(ctx, f.inner, args)])
+    if f in (sum, prod)
+        folded = _cpp_tuple_reduction(ctx, f, args, Pair{Symbol,Any}[])
+        folded === nothing || return folded
+    end
+    f === sizehint! && length(args) == 2 && return _cpp_sizehint(ctx, args...)
     if f === only && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractArray || return nothing
@@ -210,19 +306,45 @@ function _cpp_base_call(ctx, f, args)
         helper = f === minimum ? _cpp_minimum_of : g in (abs, abs2) ? _cpp_maximum_or_zero : _cpp_maximum_of
         return _cpp_call(ctx, helper, Any[g, x])
     elseif f in (all, any, sum, prod) && length(args) == 2
-        _cpp_reduced_collection(ctx, f, args[2]) || return nothing
+        _cpp_reduced_collection(ctx, f, args[2]; text = true) || return nothing
         args[1] isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
         total = args[1] in (identity, abs, abs2)
         helper = f === all ? _cpp_all_of : f === any ? _cpp_any_of :
                  f === sum ? (total ? _cpp_sum_of : _cpp_sum_of_nonempty) :
                              (total ? _cpp_prod_of : _cpp_prod_of_nonempty)
         return _cpp_call(ctx, helper, Any[args[1], args[2]])
+    elseif f === fieldnames && length(args) == 1 && args[1] isa DataType && isconcretetype(args[1])
+        # A type's field names are known while translating: a tuple of
+        # Symbols, as `Tuple(f(q) for q in fieldnames(T))` iterates them.
+        return fieldnames(args[1])
+    elseif f === map && length(args) == 2 && _cpp_indexed(args[2])
+        args[1] isa _CppValue && _cpp_error(ctx, "`map` of a runtime callable is not translated yet")
+        x = args[2] isa _CppBroadcast ? _cpp_materialize(ctx, args[2]) : args[2]
+        return _cpp_call(ctx, _cpp_mapped, Any[args[1], x])
+    elseif f in (getfield, getproperty) && length(args) == 2 && args[1] isa _CppValue &&
+           args[1].T <: Union{Tuple,NamedTuple}
+        # A field named while translating, `getfield(r, :a)` (also broadcast,
+        # `getfield.(rows, :a)`) or `getfield(t, 2)`, is the record's field.
+        field = args[2] isa _CppValue ? args[2].literal : args[2]
+        field isa Symbol || field isa Integer && f === getfield || _cpp_error(ctx,
+            "`", f, "` of a `", args[1].T, "` with a field not known while translating is not translated")
+        return _cpp_record_field(ctx, args[1], field)
+    elseif (f === in || f === ∉) && length(args) == 2 && args[2] isa _CppValue
+        needle, collection = args
+        if _cpp_searched_vector(collection.T)
+            found = _cpp_call(ctx, _cpp_in_vector, args)
+        elseif needle isa _CppValue && needle.T === Char && collection.T <: Tuple{Vararg{Char}}
+            found = _cpp_in_char_tuple(ctx, needle, collection)
+        else
+            return nothing
+        end
+        return f === in ? found : _cpp_call(ctx, !, Any[found])
     elseif f === collect && length(args) == 1
         x = _cpp_value(ctx, only(args))
         x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
             " is not translated yet; of a vector or a unit range it is")
         return _cpp_call(ctx, _cpp_collect, Any[x])
-    elseif (f in (sort, unique) && length(args) == 1) ||
+    elseif (f in (sort, unique, issorted) && length(args) == 1) ||
            (f in (searchsortedfirst, searchsortedlast) && length(args) == 2)
         return _cpp_vector_order(ctx, f, args)
     elseif f in (sort!, sortperm) && length(args) == 1
@@ -240,6 +362,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_call(ctx, _cpp_concatenated, Any[rows, eltype(eltype(rows.T))])
     elseif f in (first, last) && length(args) == 1 && _cpp_indexed(args[1])
         return _cpp_end_entry(ctx, f, _cpp_value(ctx, args[1]))
+    elseif f in (first, last) && length(args) == 2 && _cpp_indexed(args[1])
+        return _cpp_end_entries(ctx, f, _cpp_value.(Ref(ctx), args)...)
     elseif f === push!
         _cpp_error(ctx, _CPP_PUSH_TARGET)
     elseif f isa Type && f <: Array && length(args) == 1 && _cpp_indexed(args[1])
@@ -284,6 +408,10 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_copysign(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === hypot && length(args) == 2
         return _cpp_hypot(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === muladd && length(args) == 3
+        return _cpp_muladd(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === evalpoly && length(args) == 2
+        return _cpp_evalpoly(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === isequal && length(args) == 2
         return _cpp_isequal(ctx, args...)
     elseif f === isless && length(args) == 2
@@ -314,6 +442,17 @@ function _cpp_end_entry(ctx, f, x)
     x = _cpp_matrix_operand!(ctx, x)
     index = f === first ? _cpp_literal(ctx, Int64(1)) : _CppValue("rk_cpp::length($(x.code))", Int64)
     _cpp_call(ctx, getindex, Any[x, index])
+end
+
+# `first(v, n)` and `last(v, n)` of a numerical vector (`_cpp_leading`,
+# `_cpp_trailing`). A range would keep its type in Julia, and a matrix gives
+# its leading entries in column-major order; neither is translated yet.
+function _cpp_end_entries(ctx, f, v, n)
+    v.T <: AbstractVector && !(v.T <: AbstractRange) && eltype(v.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "`", f, "(v, n)` of a ", v.T, " is not translated yet; of a numerical vector it is")
+    n.T isa Type && n.T <: Integer || _cpp_error(ctx, "`", f, "(v, n)` with a count of type ", n.T,
+        " has no method in Julia; the count is an integer")
+    _cpp_call(ctx, f === first ? _cpp_leading : _cpp_trailing, Any[v, n])
 end
 
 # `Vector(x)`, `Matrix(A)` and `Array(x)`, or with an element type
@@ -403,6 +542,9 @@ function _cpp_vector_order(ctx, f, args)
         less = _cpp_order_less(ctx, T, key.T)
         return _CppValue("rk_cpp::search_first($(x.code), $(key.code), $less)", Int64)
     end
+    # Julia's `issorted(x)`: no entry before the one ahead of it in `isless`
+    # order, the order `sort` gives.
+    f === issorted && return _CppValue("rk_cpp::is_sorted($(x.code), $(_cpp_order_less(ctx, T, T)))", Bool)
     child = _cpp_subcontext(ctx)
     input, indices, n, out = (_cpp_name!(ctx, s) for s in
         (:order_input, :order_indices, :order_length, :order_output))
@@ -455,37 +597,61 @@ end
 # element's own type (a C++ range loop needs one element type, and a
 # `std::tuple` has no iterator). The tuple's length and element types are
 # known while translating, so the loop is unrolled: the tuple is evaluated
-# once, and each element is bound in a `let` scope of its own, as Julia gives
-# each iteration a fresh scope. A `break`, `continue` or `return` of the loop
-# has no counterpart in the unrolled scopes and is refused.
+# once, and each element's iteration is a block of its own that binds the
+# element (`_cpp_let_scope`), as Julia gives each iteration a fresh scope.
+# A body that can leave its iteration by `continue` or `break` runs each
+# iteration as a loop that runs once, `do { ... } while (false)`, which both
+# leave. A `break` also sets a flag that the later iterations test, so none of
+# them runs; the last iteration needs none.
 function _cpp_tuple_loop!(ctx, symbol, x, body)
     Base.isvatuple(x.T) && _cpp_error(ctx, "a loop over a ", x.T, " of unknown length is not translated")
-    _cpp_leaves_loop(body) && _cpp_error(ctx, "`break`, `continue` or `return` in a loop over a ",
-        "tuple is not translated yet; the tuple's elements are visited by an unrolled loop")
-    if fieldcount(x.T) == 0
+    # Authored sources refuse a `return` that crosses a loop before they
+    # reach the emitter (`_traceable_tail_body`), so none is translated here.
+    _cpp_returns(body) && _cpp_error(ctx, "`return` in a loop over a tuple is not translated yet")
+    n = fieldcount(x.T)
+    if n == 0
         isempty(x.code) || _cpp_line!(ctx, "static_cast<void>(" * x.code * ");")
         return
     end
     name = _cpp_name!(ctx, :tuple)
     _cpp_line!(ctx, "const auto& $name = $(x.code);")
     sequence = _CppValue(name, x.T)
-    for i in 1:fieldcount(x.T)
+    leaves = _cpp_leaves_loop(body)
+    broken = n > 1 && _cpp_leaves_loop(body, (:break,)) ? _cpp_name!(ctx, :tuple_break) : nothing
+    broken === nothing || _cpp_line!(ctx, "bool $broken = false;")
+    for i in 1:n
         element = Expr(:(=), symbol, Expr(:call, getindex, sequence, i))
-        value = _cpp_statement!(ctx, Expr(:let, element, Expr(:block, body, nothing)))
-        # An element whose iteration always throws ends the loop there.
-        _cpp_is_bottom(value) && return value
+        child, value = _cpp_let_scope(ctx, Any[element], body)
+        if value === nothing
+            child.locals[_CPP_TUPLE_BREAK] = i < n ? broken : nothing
+            mark = length(ctx.ownership.changes)
+            value = _cpp_body!(child, body)
+            _cpp_settle_owned!(ctx, mark)
+        end
+        guarded = broken !== nothing && i > 1
+        indent = guarded ? "  " : ""
+        guarded && _cpp_line!(ctx, "if (!$broken) {")
+        _cpp_line!(ctx, indent * (leaves ? "do {" : "{"))
+        append!(ctx.lines, indent * "  " .* child.lines)
+        append!(ctx.returns, child.returns)
+        _cpp_line!(ctx, indent * (leaves ? "} while (false);" : "}"))
+        guarded && _cpp_line!(ctx, "}")
+        # An iteration that always throws ends the loop there, unless the
+        # body may leave it first.
+        !leaves && _cpp_is_bottom(value) && return value
     end
     return
 end
-# Whether `ex` leaves the loop around it: `return` outside a nested function,
-# `break` or `continue` outside a nested loop.
-function _cpp_leaves_loop(ex, nested = false)
+# The key of a tuple loop's `break` flag among the locals of its iteration's
+# body: the flag's C++ name, or `nothing` where `break` needs no flag.
+const _CPP_TUPLE_BREAK = gensym(:cpp_tuple_break)
+# Whether `ex` has one of `heads`, `break` or `continue`, of the loop around
+# it: outside a nested function or loop.
+function _cpp_leaves_loop(ex, heads = (:break, :continue))
     ex isa Expr || return false
-    ex.head in (:function, :(->)) && return false
-    ex.head === :return && return true
-    ex.head in (:break, :continue) && return !nested
-    nested |= ex.head in (:for, :while)
-    any(x -> _cpp_leaves_loop(x, nested), ex.args)
+    ex.head in (:function, :(->), :for, :while) && return false
+    ex.head in heads && return true
+    any(x -> _cpp_leaves_loop(x, heads), ex.args)
 end
 
 # A local Dict filled by get!(d, key, position) in encounter order and
@@ -559,6 +725,12 @@ int64_t search_first(const X& x, Key key, Less less) {
   auto it = std::lower_bound(x.begin(), x.end(), key, less);
   return static_cast<int64_t>(it - x.begin()) + 1;
 }
+// Whether no entry is before the one ahead of it: Julia's issorted. A custom
+// comparator keeps std::is_sorted in the header, also in Wasm.
+template<class X, class Less>
+bool is_sorted(const X& x, Less less) {
+  return std::is_sorted(x.begin(), x.end(), less);
+}
 // The count of entries not after `key`: Julia's searchsortedlast.
 template<class X, class Key, class Less>
 int64_t search_last(const X& x, Key key, Less less) {
@@ -610,13 +782,36 @@ void gather_ordered(const X& x, const Indices& indices, Out& out, int64_t n) {
 """
 
 # Whether `x` is a collection these reductions translate: a numerical vector,
-# matrix or unit range. A tuple keeps its own translations.
-function _cpp_reduced_collection(ctx, f, x)
+# matrix or unit range, or a categorical column, whose labels each call reads
+# as labels (`cpp_labels.jl`). With `text`, for a reduction calling a function
+# on each entry (`any(isequal("a"), v)`, `sum(length, v)`), a vector of text
+# too. A tuple keeps its own translations.
+function _cpp_reduced_collection(ctx, f, x; text = false)
     x isa _CppValue || return false
     x.T <: Union{Tuple,NamedTuple} && return false
     x.T <: Union{AbstractVector,AbstractMatrix} && eltype(x.T) in _CPP_SCALAR_TYPES && return true
+    _cpp_label_column(x.T) && return true
+    text && x.T <: AbstractVector{String} && return true
     _cpp_error(ctx, "`", f, "` over a ", x.T, " is not translated yet; over a numerical vector, ",
-               "matrix or unit range it is")
+               "matrix or unit range it is", text ? ", and over a vector of text" : "")
+end
+# A vector whose entries a loop reads one by one, as `findfirst(f, v)`
+# (`_cpp_find_first`) does: a vector or range of numbers, a vector of text, or
+# a categorical column, whose entries are its labels.
+_cpp_entry_vector(T) = T <: AbstractVector &&
+    (eltype(T) in _CPP_SCALAR_TYPES || eltype(T) === String || _cpp_label_column(T))
+# Whether `x in v` searches `v` entry by entry (`_cpp_in_vector`): such a
+# vector, whose labels it compares. A range, a tuple and a set keep their own
+# translations.
+_cpp_searched_vector(T) = _cpp_entry_vector(T) && !(T <: AbstractRange)
+
+function _cpp_in_char_tuple(ctx, needle, collection)
+    item = _cpp_argument!(ctx, needle, false)
+    record = _cpp_held_record(ctx, collection)
+    count = fieldcount(record.T)
+    count == 0 && return _cpp_static_bool(false)
+    comparisons = (_cpp_record_field(ctx, record, index).code * " == " * item.code for index in 1:count)
+    _CppValue("(" * join(comparisons, " || ") * ")", Bool)
 end
 
 # A value known while translating whose operand is still evaluated, as Julia
@@ -682,6 +877,70 @@ function _cpp_hypot(ctx, x, y)
     T = float(promote_type(x.T, y.T))
     x, y = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y))
     _CppValue("std::hypot($(x.code), $(y.code))", T)
+end
+
+# `muladd(x, y, z)` of real numbers, as Julia's: the operands promoted to one
+# type (`muladd(promote(x, y, z)...)`), then `x * y + z`, which Julia lets the
+# compiler fuse into one rounding or not. C++ has the same permission for
+# `x * y + z` written as one expression (`-ffp-contract`), so its result is
+# one of the two Julia allows; `std::fma` would demand the fused one, a
+# library call in wasm.
+function _cpp_muladd(ctx, x, y, z)
+    all(v -> v.T in _CPP_SCALAR_TYPES, (x, y, z)) || _cpp_error(ctx, "`muladd` of a ", x.T, ", a ", y.T,
+        " and a ", z.T, " is not translated yet; of real numbers it is")
+    T = promote_type(x.T, y.T, z.T)
+    x, y, z = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y, z))
+    _cpp_call(ctx, +, Any[_cpp_call(ctx, *, Any[x, y]), z])
+end
+
+# `evalpoly(x, p)` of a real number and real coefficients, as Base evaluates
+# it: Horner's rule from the last coefficient, each step a `muladd`. Of a
+# tuple, Base's generated method, `muladd(x, … muladd(x, p[N], p[N - 1]) …,
+# p[1])`: the tuple's length is part of its type, so that expression is fixed
+# structure, the same whatever the coefficients are, and each step keeps
+# Julia's own type (LogExpFunctions' `logcosh`, which RKPPL's LKJ density
+# calls, evaluates its kernel this way with twelve Float64 coefficients). Of a vector,
+# `_cpp_evalpoly_vector`'s loop over its runtime length. A complex `x` (Base
+# evaluates it by another recurrence) is refused by name.
+function _cpp_evalpoly(ctx, x, p)
+    x.T in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`evalpoly` at a ", x.T,
+        " is not translated yet; at a real number it is")
+    if p.T <: Tuple
+        all(T -> T in _CPP_SCALAR_TYPES, fieldtypes(p.T)) || _cpp_error(ctx, "`evalpoly` with coefficients ",
+            p.T, " is not translated yet; with real numbers it is")
+        n = fieldcount(p.T)
+        n > 0 || _cpp_error(ctx, "`evalpoly` with no coefficients reads `p[end]` of an empty tuple, ",
+                            "a BoundsError in Julia")
+        # Each operand is read once per step: name it once.
+        x, p = _cpp_held_part(ctx, x), _cpp_held_part(ctx, p)
+        entry(i) = _cpp_value(ctx, _cpp_call(ctx, getindex, Any[p, _cpp_literal(ctx, Int64(i))]))
+        result = entry(n)
+        for i in (n - 1):-1:1
+            result = _cpp_value(ctx, _cpp_call(ctx, muladd, Any[x, result, entry(i)]))
+        end
+        return result
+    end
+    p.T <: AbstractVector && _stored_array(p.T) && eltype(p.T) in _CPP_SCALAR_TYPES ||
+        _cpp_error(ctx, "`evalpoly` with coefficients ", p.T, " is not translated yet; with a tuple or a ",
+                   "vector of real numbers it is")
+    # Base's loop starts from `p[end]` and then holds `muladd`'s type: one
+    # type throughout only when the coefficients already have it.
+    T = eltype(p.T)
+    promote_type(x.T, T) === T || _cpp_error(ctx, "`evalpoly` at a ", x.T, " with coefficients ", p.T,
+        " changes its result's type between Julia's first and later steps; convert the coefficients ",
+        "to ", promote_type(x.T, T), " first")
+    _cpp_call(ctx, _cpp_evalpoly_vector, Any[x, p])
+end
+# Base's `evalpoly(x, p)` of a vector (`Base._evalpoly`): from `p[end]` (no
+# coefficient is Julia's BoundsError, status 3), then `muladd(x, result,
+# p[i])` for `i` from `end - 1` down to 1, in a loop over the runtime length.
+@_record_source function _cpp_evalpoly_vector(x, p)
+    n = length(p)
+    result = p[n]
+    for k in 1:(n - 1)
+        result = muladd(x, result, p[n - k])
+    end
+    return result
 end
 
 # `isequal(a, b)` of numbers, as Julia's: with a float operand, both NaN, or
@@ -785,6 +1044,102 @@ function _cpp_init_reduction(ctx, f, args, kw)
                                          " is not translated yet")
     init.T === R || (init = _cpp_value(ctx, _cpp_call(ctx, R, Any[init])))
     _cpp_call(ctx, f === maximum ? _cpp_maximum_init : _cpp_minimum_init, Any[g, x, init])
+end
+
+# `sizehint!(v, n)` only reserves room: Julia returns `v` itself, and no value
+# depends on the hint (a portable vector's block doubles as it grows). The
+# size is still converted as Julia converts it, with its error: Julia 1.10
+# passes it to C as a `UInt` (an `InexactError` for a negative size), later
+# versions take `Int(n)`. `nothing` for anything but a vector of numbers.
+function _cpp_sizehint(ctx, v, n)
+    v isa _CppValue && v.T <: Vector && !(v.T <: AbstractRange) || return nothing
+    n = _cpp_value(ctx, n)
+    n.T <: Integer || _cpp_error(ctx, "`sizehint!` with a size of type ", n.T, " is not translated; an integer is")
+    converted = _cpp_value(ctx, _cpp_call(ctx, VERSION < v"1.11" ? UInt64 : Int64, Any[n]))
+    isempty(converted.code) || _cpp_is_local_name(ctx, converted.code) || converted.literal !== nothing ||
+        _cpp_line!(ctx, "static_cast<void>($(converted.code));")
+    v
+end
+# `sizehint!(v, n)` written in source, both operands evaluated here, in
+# Julia's order. A vector that is new storage (`sizehint!(T[], n)`) stays new
+# to the name it is returned to, as a `push!` on that name needs
+# (`_cpp_check_grown_bind`): when the size has code to run, the vector's
+# expression and then the size run in one lambda whose value is that storage.
+function _cpp_sizehint_new!(ctx, vector, size)
+    v = _cpp_value(ctx, _cpp_expr(ctx, vector))
+    _cpp_is_bottom(v) && return _cpp_bottom!(ctx, v)
+    fresh = v.code in ctx.ownership.fresh
+    if _cpp_new_storage(ctx, v) && v.T <: Vector && !_cpp_is_local_name(ctx, v.code)
+        child = _cpp_subcontext(ctx)
+        held = _cpp_name!(ctx, :hinted)
+        _cpp_line!(child, "auto $held = $(v.code);")
+        n = _cpp_value(child, _cpp_expr(child, size))
+        _cpp_is_bottom(n) && (append!(ctx.lines, child.lines); return _cpp_bottom!(ctx, n))
+        held_value = _CppValue(held, v.T, v.owned)
+        _cpp_sizehint(child, held_value, n)
+        # A size with nothing to run leaves the vector's expression as it is.
+        length(child.lines) == 1 && return v
+        _cpp_line!(child, "return $held;")
+        code = _cpp_wrap(ctx, child.lines, v.T)
+        push!(fresh ? ctx.ownership.fresh : ctx.ownership.built, code)
+        return _CppValue(code, v.T, true)
+    end
+    n = _cpp_value(ctx, _cpp_expr(ctx, size))
+    _cpp_is_bottom(n) && return _cpp_bottom!(ctx, n)
+    hinted = _cpp_sizehint(ctx, v, n)
+    hinted === nothing && _cpp_error(ctx, "`sizehint!` of a ", v.T, " is not translated yet; of a vector it is")
+    hinted
+end
+
+# `sum(t)`, `sum(f, t)`, `sum(f, t; init)` and `prod`'s of a tuple `t`, whose
+# elements may differ in type (a Vararg helper's trailing arguments,
+# `sum(length, args; init = 0)`). Julia folds a tuple from the left: from
+# `init`, or from `Base.reduce_first` of the first element, by `Base.add_sum`
+# or `Base.mul_prod`, each step in the type those give; the tuple's length and
+# element types are known while translating, so the fold is unrolled like a
+# loop over the tuple (`_cpp_tuple_loop!`), each step held in a local in that
+# order. `nothing` for an operand that is not a tuple or for other keywords.
+function _cpp_tuple_reduction(ctx, f, args, kw)
+    f in (sum, prod) && length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 ||
+        return nothing
+    t = last(args)
+    t isa _CppValue && t.T <: Tuple || return nothing
+    g = length(args) == 1 ? identity : first(args)
+    g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
+    Base.isvatuple(t.T) && _cpp_error(ctx, "`", f, "` over a ", t.T, " of unknown length is not translated")
+    op = f === sum ? Base.add_sum : Base.mul_prod
+    acc = isempty(kw) ? nothing : _cpp_value(ctx, last(only(kw)))
+    n = fieldcount(t.T)
+    n == 0 && acc === nothing && _cpp_error(ctx, "`", f, "` of an empty tuple without `init` is not translated; ",
+                                            "Julia throws for it")
+    # An empty tuple reads nothing: the fold is `init` itself, and binding the
+    # tuple would leave an unused local that `-Werror` builds refuse.
+    n == 0 && return acc
+    name = _cpp_name!(ctx, :tuple)
+    _cpp_line!(ctx, "const auto& $name = $(t.code);")
+    sequence = _CppValue(name, t.T)
+    for i in 1:n
+        element = _cpp_expr(ctx, Expr(:call, getindex, sequence, i))
+        v = _cpp_value(ctx, _cpp_call(ctx, g, Any[element]))
+        _cpp_is_bottom(v) && return _cpp_bottom!(ctx, v)
+        R = acc === nothing ? Core.Compiler.return_type(Base.reduce_first, Tuple{typeof(op),v.T}) :
+            Base.promote_op(op, acc.T, v.T)
+        R in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`", f, "` over a ", t.T, " with ",
+                                             acc === nothing ? "first term" : "a step", " of type ", R,
+                                             " is not translated yet; of numbers it is")
+        # Julia's `add_sum` and `mul_prod` of numbers promote, as `+` and `*`
+        # do, widening small integers and `Bool` to `Int`: the same values as
+        # each operand converted to that type first.
+        v.T === R || (v = _cpp_value(ctx, _cpp_call(ctx, R, Any[v])))
+        if acc !== nothing
+            acc.T === R || (acc = _cpp_value(ctx, _cpp_call(ctx, R, Any[acc])))
+            v = _cpp_value(ctx, _cpp_call(ctx, f === sum ? (+) : (*), Any[acc, v]))
+        end
+        step = _cpp_name!(ctx, :reduced)
+        _cpp_line!(ctx, "const " * _cpp_type(R) * " " * step * " = " * v.code * ";")
+        acc = _CppValue(step, R)
+    end
+    acc
 end
 
 # `sum(A; dims = d)`, `prod(A; dims = d)` and LogExpFunctions'
@@ -1023,6 +1378,51 @@ function _cpp_broadcast_into_matrix!(ctx, destination, source, arrays)
     nothing
 end
 
+function _cpp_character(ctx, character::Char)
+    get!(ctx.helpers.cache, :character_runtime) do
+        push!(ctx.helpers.definitions, raw"""
+#ifndef REACTIVEKERNELS_CPP_CHARACTER_HPP
+#define REACTIVEKERNELS_CPP_CHARACTER_HPP
+namespace rk_cpp {
+struct character {
+  uint32_t bits;
+  const char* representation;
+  bool operator==(character other) const { return bits == other.bits; }
+  bool operator!=(character other) const { return bits != other.bits; }
+};
+}
+#endif
+""")
+        true
+    end
+    bits = string(reinterpret(UInt32, character); base = 10)
+    representation = _cpp_string_literal(repr(character))
+    _CppValue("rk_cpp::character{$(bits)U, $representation}", Char, false, character)
+end
+
+function _cpp_repr(ctx, value)
+    value.T === Char || value.T in _CPP_INTEGER_TYPES || value.T === Bool || return nothing
+    value.literal === nothing || return _cpp_literal(ctx, repr(value.literal))
+    if value.T === Char
+        return _CppValue("$(_cpp_backend_type(ctx, String))(($(value.code)).representation)", String)
+    end
+    if _cpp_is_portable(ctx)
+        _cpp_line!(ctx, "static_cast<void>($(value.code));")
+        text = _cpp_literal(ctx, "\$(repr(...))")
+        return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
+    end
+    _cpp_print_string_helpers!(ctx)
+    printer = value.T <: Unsigned ? "repr_unsigned" : "print_string"
+    _CppValue("rk_cpp::$printer($(value.code))", String)
+end
+
+function _cpp_print_string_helpers!(ctx)
+    get!(ctx.helpers.cache, :print_string_runtime) do
+        push!(ctx.helpers.definitions, _cpp_print_string_runtime())
+        true
+    end
+end
+
 # `"text $x more"`, a string Julia interpolates (`string("text ", x, " more")`):
 # each interpolated value is computed in order, as Julia computes it. The
 # exception runtime builds the message, each number printed as Julia's `print`
@@ -1058,10 +1458,7 @@ function _cpp_interpolation(ctx, ex)
         text = _cpp_literal(ctx, String(take!(template)))
         return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
     end
-    get!(ctx.helpers.cache, :print_string_runtime) do
-        push!(ctx.helpers.definitions, _cpp_print_string_runtime())
-        true
-    end
+    _cpp_print_string_helpers!(ctx)
     isempty(pieces) && return _cpp_literal(ctx, "")
     # The first piece is a `std::string`, so `+` appends each later one.
     _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
@@ -1155,6 +1552,13 @@ inline std::string print_string(double x) { return print_float(x); }
 inline std::string print_string(float x) { return print_float(x); }
 template<class T, typename std::enable_if<std::is_integral<T>::value && !std::is_same<T, bool>::value, int>::type = 0>
 std::string print_string(T x) { return std::to_string(x); }
+template<class Integer> std::string repr_unsigned(Integer value) {
+  std::string text(2 + 2 * sizeof(Integer), '0');
+  text[1] = 'x';
+  for (auto index = text.size(); index > 2; value >>= 4)
+    text[--index] = "0123456789abcdef"[value & 15];
+  return text;
+}
 }
 #endif
 """

@@ -22,6 +22,376 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.136
+
+- Generated C++ sums a `cumsum` past 128 entries, pairwise as Julia does, in a
+  recursion with internal linkage that takes only the arrays it reads and
+  writes, by value (`rk_cpp::cumsum_pairwise`). As an opaque call that could
+  reach the portable runtime's context, it kept Enzyme from bounding a later
+  loop over the sum's result, which then grew a cache on every gradient call,
+  even where the recursion never ran, as in the fallback of a 0.2.134 step
+  vector. For the simplex program of snag `cpp-1d-vector-op-1c364436`, the
+  gradient with a workspace takes 5 %, 5 % and 6 % less time at K = 5, 20 and
+  50 (186.2, 503.2 and 1164.6 instead of 196.2, 531.2 and 1238.2 ns), level
+  with a hand-fused copy (188.2, 508.2 and 1159.1 ns); without the step
+  vector's fusion, 5 %, 4 % and 7 % less. Values, statuses and gradients are
+  unchanged, bit for bit. A test now checks that a fused step vector reports
+  Julia's first error where a later entry fails with another. See
+  [C++ vector chains](docs/src/cpp-vector-chains.md).
+
+## 0.2.135
+
+- `cpp_source` and `cpp_entry` translate `findfirst(f, v)` of a vector of
+  text and of a categorical column too, as 0.2.127 does of a numerical vector:
+  `f` of each entry in order until it is `true`, giving that position or
+  `nothing`. Such inputs cross the portable runtime's record ABI; the
+  exception runtime takes vectors of numbers. A categorical column's entries
+  are its labels, so `findfirst(isequal(x), labels)` is the first position of
+  `x` among them, and `findfirst(isequal(label), levels)` a label's position
+  among given levels. So a factor coding such as
+  `Int(findfirst(isequal(value), level_values))` in a plate cell translates
+  over text levels too; `Int` of `nothing`, for a label the table lacks, is
+  Julia's `MethodError` (status 10). An order passed as `f`, as in
+  `findfirst(<(x), labels)`, is still refused.
+
+## 0.2.134
+
+- Generated portable C++ computes a dotted vector that only the next recipe
+  reads inside that recipe's `vcat` loop, with no array of its own, and sums a
+  `cumsum` of it there as a running sum (snag `cpp-1d-vector-op-1c364436`).
+  This is the step vector `w` of the simplex transform
+  `w = u ./ sqrt.(j .* (j .+ 1))`, `z = vcat(0, .-(cumsum(w) .+ j .* w))`. The
+  loop runs where every array it reads has the vector's length, of at most 128
+  entries, read without reporting an error (`rk_cpp::quiet_length`); there
+  Julia's `cumsum` adds the entries one after another. Elsewhere the vector is
+  computed first, as before. Values, errors and gradients are unchanged, bit
+  for bit. For the snag's simplex program, the gradient with a workspace takes
+  5 %, 7 % and 8 % less time at K = 5, 20 and 50 (195.7, 538.8 and 1251.2
+  instead of 206.8, 580.8 and 1362.4 ns), and the density 6 %, 9 % and 7 %
+  less. See [C++ vector chains](docs/src/cpp-vector-chains.md).
+
+## 0.2.133
+
+- `cpp_source` and `cpp_entry` translate a call to an `@traceable` method
+  with a trailing Vararg formal (`args...`, `args::T...`,
+  `args::Vararg{T,N} where {N}`), which they refused with
+  `vararg source is not translated yet`. The leading formals bind one to one
+  and the Vararg name reads the trailing arguments as one tuple, of the
+  length the call gives, as `jax_source` binds it; `N` reads that length.
+  The exception runtime still refuses a tuple holding an array, so a Vararg
+  call with array arguments needs the portable runtime (`cpp_entry`).
+- `sum(t)`, `sum(f, t)`, `sum(f, t; init)` and the same forms of `prod` of a
+  tuple translate, with elements of different types (`sum(length, args;
+  init = 0)` of a Vararg helper). The fold runs from the left as Julia's
+  does: from `init` or the first term, small integers and `Bool` widened to
+  `Int`, each step in the type `Base.add_sum` or `Base.mul_prod` gives.
+  `sum` of an empty tuple without `init`, which Julia always throws for, is
+  refused.
+- `issorted(v)` of a vector of numbers or tuples translates, in the `isless`
+  order `sort` uses (NaN last, `-0.0` before `0.0`).
+- `sizehint!(v, n)` translates: it returns `v`, and a new vector
+  (`sizehint!(T[], n)`) stays new, so a `push!` onto the name it is assigned
+  to translates.
+
+## 0.2.132
+
+- `cpp_source` (both runtimes) translates `view(A, :, j)` and
+  `view(A, a:b, j)` of a numerical matrix: a column or a run of one, which is
+  contiguous in column-major storage, read as `view(v, a:b)` of a vector is
+  (in place in the portable runtime, as a copy in the exception runtime) and
+  read-only as it is. Every index is checked first, as Julia's `checkbounds`
+  does: the column must lie in the matrix even when the run is empty (status
+  3, or `std::out_of_range`). ReactiveKernelsPPL reads a column gather
+  `A[idx, k]` through `view(A, :, k)`, which BayesianRegressionModels' grouped
+  reads in a given row order (`groups(...; order = ...)`) emit; their C++
+  sampler entry stopped with "a view of 2 indices is not translated yet".
+  Other two-index views (a row, a block, positions or a mask), a
+  zero-dimensional view at two integers and, in the exception runtime, a view
+  of a Boolean matrix are refused by name.
+
+## 0.2.131
+
+- `cpp_source` (both runtimes) translates `evalpoly(x, p)` at a real `x`, as
+  Base evaluates it: with a tuple of real coefficients, Base's own Horner
+  expression, one `muladd` per coefficient, fixed by the tuple's type; with a
+  numerical vector, a loop over its runtime length, where no coefficient is
+  Julia's `BoundsError` (status 3). `muladd(x, y, z)` of real numbers
+  translates as `x * y + z` of the operands promoted to one type, which C++,
+  like Julia, may fuse. LogExpFunctions' `logcosh` evaluates its kernel as
+  `evalpoly(x², p)` with twelve `Float64` coefficients, and RKPPL's LKJ
+  density takes `logcosh` of every unconstrained coordinate, so the C++
+  export of a model with a correlated group-level term, such as
+  BayesianRegressionModels' `(1 + x | g)`, stopped with "call to `evalpoly`
+  with types Any[Float64, NTuple{12, Float64}] has no C++ translation or
+  captured source yet". A complex `x`, and a vector whose element type
+  `muladd` would change, are refused by name.
+
+## 0.2.130
+
+- In a `prepare_nonallocating` plate whose cells return arrays, a cell that
+  reads a strided row with a `@simd` loop, such as `coefficients[b, :]` of a
+  matrix with more than one row summed by a helper's `@simd` loop, is faster.
+  - **Results.** The plate stores each cell's result as the cell returns it,
+    instead of copying it into an array of its own: the buffer the row is
+    packed into is one no reader returns. The copy took 5-12% of the value
+    and of the gradient.
+  - **Short rows.** The value reads a row shorter than 32 entries in place and
+    packs a longer one into the cell's reused buffer, choosing on each call by
+    the row's length. The gradient packs every such row: holding both reads
+    made it slower than packing alone.
+  - Against 0.2.114, whose non-allocating code 0.2.121 keeps unchanged, for
+    200 cells and rows of 16 to 256 entries on two CPUs, the value takes
+    0.82-0.98 of the time and the gradient 0.84-0.99. Warm calls allocate as
+    before. A row read in place may round its sum
+    differently; gradients agree to rounding.
+
+## 0.2.129
+
+- `js_source` translates destructuring where it refused or crashed. Each case
+  now emits, and Node gives native's values and errors:
+  - In a plate cell, two or more names (`(a, b) = f(x)`, `(; a, b) = f(x)`)
+    read the cell value's fields at their known positions. Before, it refused
+    every such cell with "a field read with a runtime field index" (todo
+    `1vr8g34`).
+  - Outside a plate cell, `(a, b) = v` of a vector (an input or a call's
+    value) reads its entries, an extra one dropped and a `BoundsError` when it
+    is shorter, and a helper's `(a, b) = v` of an array reads them as Base's
+    `indexed_iterate` does. Before, the former crashed inside the emitter with
+    `BoundsError: attempt to access DataType at index [1]` and the latter was
+    refused (todo `17pb79o`).
+  - A kernel local named `f` or `args`, as in `(e, f) = pair(x)` or `f = 2x`.
+    The generated call of a source record named its own arguments `f` and
+    `args`; an authored `f` shared the record's slot, which `js_source` then
+    could not read. They are now named as no source can spell a local,
+    as its static parameters already were. Native code, `cpp_source` and
+    `jax_source` were unaffected (todo `1r19i5c`).
+
+## 0.2.128
+
+- A kernel object interpolated into a definition, as in
+  `:(score(arg) = $gain(arg).value())` or `:(score(arg) = $offset.shift(arg))`,
+  contributes its endpoint graph just like a named object. A generator no
+  longer needs a global name for the object to splice the endpoint.
+
+## 0.2.127
+
+- `cpp_source` translates `findfirst(f, x)` of a numerical vector or unit
+  range in both runtimes: `f` is called entry by entry until it is `true`, in
+  one loop over the data. The position or `nothing` it gives is tested against
+  `nothing` (`===`, `!==`, `==`, `isnothing`, `isa`) at run time, and a
+  conditional's arm that runs only for a position reads it as an `Int64`, as
+  Julia's inference narrows it. A `nothing` read elsewhere is Julia's error
+  there: an index is an `ArgumentError` (status 1), arithmetic, order and
+  conversion are a `MethodError` (status 10), and `==` with a number is
+  `false`. Other uses, `findfirst` of a matrix and of a runtime callable raise
+  `CppEmissionError`.
+- `continue` and `break` in a `for` loop over a tuple translate as Julia
+  runs them: `continue` ends that element's iteration and `break` also skips
+  the later elements. They raised `CppEmissionError` before.
+
+## 0.2.126
+
+- Generated portable C++ marks each branch that reports an error as unlikely
+  (`RK_CPP_UNLIKELY`, defined with the runtime's other attributes), so clang
+  inlines a program's called functions into its entry instead of counting
+  every call after a few error checks as cold (snag
+  `cpp-1d-vector-op-1c364436`). Values, errors and gradients are unchanged.
+  For the snag's simplex transform at K = 5 the gradient with a workspace
+  takes 19 % less time (205 instead of 253 ns) and 18 % fewer instructions;
+  for its ordered transform, 6 % less time. The exception runtime throws, so
+  clang already treats its error paths as cold. See
+  [C++ vector chains](docs/src/cpp-vector-chains.md).
+
+## 0.2.125
+
+- Generated portable C++ computes a `cumsum` that a dotted `vcat` operand
+  reads directly into that operand's part of the `vcat` result, instead of
+  an array of its own (snag `cpp-1d-vector-op-1c364436`): in the simplex
+  transform's `vcat(0.0, .-(cumsum(w) .+ j .* w))` the loop reads each sum
+  where it then stores the entry. A sum of another element type than the
+  result's keeps an array of its own. Values and errors stay Julia's. For the
+  snag's simplex transform at K = 5 this removes 2 % of the density's
+  instructions and 2 % of the gradient's with a workspace, and 4 % and 3 %
+  without one. See [C++ vector chains](docs/src/cpp-vector-chains.md).
+
+## 0.2.124
+
+- Generated portable C++ allocates an array that a loop then writes entry by
+  entry without filling it first (snag `cpp-1d-vector-op-1c364436`): the
+  results of vector broadcasts and plates, of `vcat`, `cumsum` and gathers,
+  and a range made a vector (`rk_cpp::uninitialized`). A workspace finds a
+  block's size list with one count of leading zero bits under GCC and Clang,
+  instead of a loop over the sizes. Values and statuses stay the same, bit for
+  bit, with and without a workspace. For the snag's simplex transform at
+  K = 5 this removes 15 % of the density's instructions and 13 % of the
+  gradient's with a workspace, and 9 % and 8 % without one.
+
+## 0.2.123
+
+- Generated portable C++ writes a dotted expression's result over an array
+  that only one name holds, where every remaining read of that name lies in
+  the expression (snag `cpp-1d-vector-op-1c364436`): in `z .- logsumexp(z)`,
+  `logsumexp(z)` runs before the loop, which then writes each entry where it
+  read it. A plan recipe that calls a function hands such storage to the
+  function's recorded source, as a call in a source body already did. For the
+  snag's simplex transform at K = 5 this removes 5 % of the density's
+  instructions and 5 % of the gradient's. See
+  [C++ vector chains](docs/src/cpp-vector-chains.md).
+
+## 0.2.122
+
+- `cpp_source` translates `Char` literals passed between kernels, comparisons
+  with `==` and `!=`, and membership in a tuple of characters. Error messages
+  can use `repr` of a character or a 32- or 64-bit integer. The exception
+  runtime preserves Julia's quoting and integer formatting; portable entries
+  still report failures by status.
+
+## 0.2.121
+
+`cpp_source` keeps `Float32` arithmetic with irrational constants such as
+`π` and `logtwo` in `Float32`, including inside a conditional. Comparisons
+distinguish the exact constant from its nearest `Float32` or `Float64`.
+
+## 0.2.120
+
+- `cpp_source` and `cpp_entry` gather a vector of numerical vectors at a
+  vector of integer positions or a Boolean mask in the portable runtime
+  (`ys[idx]`, `ys[mask]`, `view(ys, idx)`), as Julia's `getindex` does: a new
+  outer vector whose elements are the same inner vectors, repeats and any
+  order included, and the bounds error (status 3) for a position outside
+  `ys` or a mask of another length. Because the result holds the same inner
+  vectors, a write into one of its elements raises `CppEmissionError`, as
+  does a gather of a vector whose elements the body writes into (0.2.112).
+  ReactiveKernelsPPL's per-cell selection of a ragged response (`y[idx]`)
+  now translates. Before, these raised `a gather of a Vector{Vector{…}} is
+  not translated yet`. The exception runtime still refuses nested arrays.
+
+## 0.2.119
+
+- `(; a, b) = f(x)` is a `@kernel` statement of its own, in a plate cell or
+  outside one: it defines the ports `a` and `b` as `f(x).a` and `f(x).b`, with
+  `f(x)` evaluated once, as `(a, b) = f(x)` defines them by position. One name,
+  a typed name (`(; hi::Float64, lo) = f(x)`) and `@recipe` metadata work as
+  for `(a, b) = f(x)`. Before, `@kernel` refused it with `kernel ports must be
+  names or typed names such as x::Float64; got :($(Expr(:parameters, …)))`.
+  The statement is the positional `(a, b) = let s = f(x); (s.a, s.b) end` (one
+  name: `a = let s = f(x); s.a end`), so its one recipe computes every name.
+  `cpp_source` and `jax_source` emit it. `js_source` emits it outside a plate
+  cell, and with one name inside one; it refuses two or more names in a plate
+  cell, as it refuses the positional `(a, b) = f(x)` there (todo `1vr8g34`). A
+  name that is no property of the value raises Julia's error natively, and
+  `cpp_source` refuses it by name (todo `15olkdc`).
+
+## 0.2.118
+
+- `cpp_source` and `cpp_entry` translate `x in v` and `x ∉ v` of a vector of
+  numbers or text, in both runtimes. Each entry is compared with `==`, entry
+  first, as Julia's `in` compares it: a NaN is in no vector, `0.0` is in
+  `[-0.0]`, and an integer is in a vector of floats that holds it. A label of
+  a categorical column, or the column itself, compares by its labels. A
+  `Set` keeps its own translation.
+- `all(f, v)`, `any(f, v)`, `sum(f, v)` and `prod(f, v)` also reduce a vector
+  of text, as in `any(isequal("a"), v)` or `all(!isempty, v)`. Over no entries
+  `sum` and `prod` raise Julia's empty-reduction error, as they do over
+  numbers.
+- `isempty` of text translates: true when it holds no bytes, as in Julia.
+  `length`, `lastindex` and `eachindex` of text count or step through its
+  characters, so they are refused with a `CppEmissionError`. Before, they
+  emitted C++ that did not compile.
+
+## 0.2.117
+
+- `(; a, b) = x` written directly in a `@kernel` statement's block now binds
+  `a = x.a` and `b = x.b` as locals, evaluating `x` once, as Julia does. Before,
+  native `prepare` failed with `syntax: invalid assignment location
+  "(((parameters (globalref … a) (globalref … b))),)"`, and `cpp_source`
+  refused the target. The cause is Julia's macro hygiene (1.10 to 1.13), which
+  RK runs on each recipe source: it binds the targets of `(a, b) = x` as locals
+  but qualifies those of `(; a, b) = x`, and of `for (; a, b) in xs`, as
+  globals of the module. RK now writes the plain assignments before that
+  pass, with the rewrite `cpp_source` already applied to helper bodies; both
+  share it (`_split_property_destructuring`). The same forms now work in both
+  places: a target that declares its type (`(; a::Float64) = x`), a `let`
+  binding, and a loop variable (`for (; a, b) in xs`, each target a new local
+  per iteration). Before, `cpp_source` broke the `let` and loop forms in a
+  helper's body. `cpp_source`, `jax_source` and `js_source` emit a kernel
+  block that uses them. A name that is no property of the value raises
+  Julia's error natively, and `cpp_source` refuses it by name (todo
+  `052nxfj`, found while checking snag `rk-cpp-entry-rea-11131c42`).
+  `(; a, b) = f(x)` as a kernel statement of its own, defining two ports, is
+  still refused, as before.
+
+## 0.2.116
+
+- `cpp_source` (both runtimes) translates `first(v, n)` and `last(v, n)` of a
+  numerical vector: a fresh vector of its first or last `min(n, length(v))`
+  entries, with Julia's `ArgumentError` for a negative `n` (status 1 in the
+  portable runtime). `n` is any integer value: an input, a length such as
+  `length(steps)`, or arithmetic on either, and a ragged row in a plate cell
+  counts its own length. BayesianRegressionModels' intrinsic second-order
+  walk, `rw(t; order = 2, sum_to_zero = true)`, takes `first(transformed, n)`
+  and `last(differences, n - 2)`; its C++ export stopped with "call to
+  `first` with types Any[Vector{Float64}, Int64] has no C++ translation".
+  Static Enzyme differentiates the entries taken (measured with an LLVM 21
+  plugin of dogfood libEnzyme `d4ea6e59`). Of a range or a matrix the calls
+  are refused by name.
+
+## 0.2.115
+
+- `cpp_entry` and `cpp_source` take a categorical column, a CategoricalArrays
+  vector without missing labels, and its labels, as their labels: never the
+  pool and codes CategoricalArrays stores, as an exported JAX module takes
+  them (0.2.72). A column of numbers crosses the C ABI as a vector of those
+  numbers, in both runtimes; a column of text crosses as a `Vector{String}`
+  input record does; a label as its number. Pass the column's type in
+  `types`. The value keeps it in the translation, so an authored argument
+  such as `group::AbstractVector{CategoricalValue{Int64,UInt32}}` is checked
+  as natively, where it was refused with `authored argument group requires
+  ... but its C++ operand represents Vector{Int64}`. Guide:
+  `docs/src/cpp-categorical.md`.
+- In the entry, `==`, `!=`, `isequal`, `unwrap` and `String` of labels
+  compare or give their text or number, as Julia does whichever pools they
+  come from, and the column is measured, indexed, iterated, passed to a
+  `@traceable` function and reduced with a function of each label, as in
+  `sum(isequal(x), v)`. An order of labels (`<`, `isless`, `maximum`, `sort`
+  and the like, also passed on as in `findfirst(<(x), v)`) is refused with a
+  `CppEmissionError`, because Julia orders labels by the column's levels,
+  which the entry does not hold. A call reading the pool (`levels`,
+  `levelcode`), `===`, and other Base functions of a label, such as
+  arithmetic, are refused too. Columns with missing labels, categorical
+  matrices and labels other than numbers and text are refused.
+- `CppEntry` records the categorical HAVE ports (`entry.labels`).
+  `cpp_r_bindings` takes an R factor for such a port, its levels read as the
+  labels (as numbers for a column of numbers), beside a vector of the
+  labels. An R factor is its codes, so before, passing one gave the entry the
+  codes.
+- `cpp_source` and `cpp_entry` translate the one-argument `isequal(x)`, Julia's
+  `Base.Fix2(isequal, x)`, as `==(x)` is translated: `sum(isequal(x), v)`
+  counts `x`. It raised `call to isequal ... has no C++ translation`.
+- `jax_source` also refuses sorting categorical labels (`sort`, `sortperm`,
+  `issorted`, `searchsortedfirst` and the like), which follows the levels too.
+
+## 0.2.114
+
+- `cpp_source` and `cpp_entry` translate, in both runtimes, operations of
+  summary helpers they refused: `repeat(x; inner = k, outer = m)` of a vector
+  or unit range; comprehensions with nested `for` clauses or a filter,
+  `[k for k in eachindex(a) for _ in b]` and `[v for v in x if v > 0]`, as
+  their loops appending to a fresh vector of numbers; `fld`, `cld`, `mod` and
+  `mod1` of integers, with Julia's signs and `DivideError`; Statistics'
+  `median(x)` of a vector or matrix of numbers (NaN in, NaN out, Julia's
+  order of signed zeros); `map(f, x)` of one array or range, also with an
+  anonymous `f`; `getfield(r, :a)`, `getproperty(r, :a)` and
+  `getfield(t, 2)` with the field written in the call, also broadcast
+  (`getfield.(rows, :a)`); `Tuple(f(q) for q in t)` over a tuple whose length
+  its type gives (`fieldnames(T)`); and gathers `rows[idx]` and `rows[mask]`
+  of a vector of tuples or named tuples of numbers, also in a plate cell
+  (snag `rk-cpp-entry-rea-19495b7a`).
+- `sum(t)` and `prod(t)` of a tuple of numbers of one type, such as the
+  `Tuple` of a generator above, fold its fields as Julia does instead of
+  reaching the array reduction; of a tuple of mixed types they raise
+  `CppEmissionError`.
+
 ## 0.2.113
 
 - `cpp_source` translates `Int128` as an internal scalar of both runtimes, so

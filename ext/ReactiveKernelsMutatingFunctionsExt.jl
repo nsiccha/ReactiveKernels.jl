@@ -43,11 +43,18 @@ _nested_plate_writable(::Type{R}) where {R} = Base.promote_op(similar, R) === R
 # A cell without reusable buffers can store a matching result directly, as
 # ordinary preparation does. Copying it into a destination can make Enzyme
 # save a shared matrix for each cell's reverse BLAS call. A cell with buffers
-# can return one the next cell refills, so the plate still needs its own copy.
+# can return one the next cell refills, so the plate still needs its own copy,
+# unless each buffer holds a packed row its readers only read
+# (`ReactiveKernels._GatherStep{true}`), which nothing the cell returns holds.
 function _nested_plate_store(cell, ::Type{T}, ::Type{R}) where {T,R}
-    T === R && all(isnothing, getfield(cell, :caches)) && return :keep
+    caches, ops = getfield(cell, :caches), getfield(cell, :callables)
+    T === R && length(caches) == length(ops) &&
+        all(j -> _nested_plate_unreturned(caches[j], ops[j]), eachindex(caches)) &&
+        return :keep
     _nested_plate_writable(R) ? :copy : :replace
 end
+_nested_plate_unreturned(::Nothing, op) = true
+_nested_plate_unreturned(slot, op) = op isa ReactiveKernels._GatherStep{true}
 
 # A cell can return an array containing the buffers of another plate. A
 # shallow copy retains those buffers, which the next cell is free to refill.
@@ -246,9 +253,13 @@ end
         regroup = true
     end
     # A result that cannot be written into is stored again on every call, so it
-    # does not tell whether the cell has chosen its tables. A kept result's cell
-    # has no buffers to choose tables by.
-    store = W === :keep ? :(result[$index] = value) : W === :copy ? quote
+    # does not tell whether the cell has chosen its tables. Nor does a kept
+    # result, whose cell chooses by its packed rows' buffers, when it has any.
+    packs = any(S -> S !== Nothing, fieldtypes(fieldtype(fieldtype(C, :kernel), :caches)))
+    store = W === :keep ? (packs ? quote
+        result[$index] = value
+        iszero(shapes[$index]) && $choose
+    end : :(result[$index] = value)) : W === :copy ? quote
         if isassigned(result, $index) && axes(result[$index]) == axes(value)
             _nested_plate_copyto!(result[$index], value)
         else

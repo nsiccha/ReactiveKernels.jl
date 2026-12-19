@@ -162,13 +162,13 @@ _cpp_push_runtime() = raw"""
 #define REACTIVEKERNELS_CPP_PUSH_HPP
 namespace rk_cpp {
 template<class T, class U> RK_CPP_ALWAYS_INLINE void push(context& ctx, array<T>& a, U value) {
-  if (ctx.error) return;
+  if (RK_CPP_UNLIKELY(ctx.error)) return;
   int64_t capacity = a.data == nullptr ? 0 : static_cast<int64_t>(
       reinterpret_cast<const owner*>(reinterpret_cast<const unsigned char*>(a.data) - owner_header)->bytes / sizeof(T));
   if (a.n == capacity) {
-    if (capacity > INT64_MAX / 2) { ctx.error = 5; return; }
+    if (RK_CPP_UNLIKELY(capacity > INT64_MAX / 2)) { ctx.error = 5; return; }
     array<T> larger = filled<T>(ctx, capacity == 0 ? 4 : 2 * capacity, T{});
-    if (ctx.error) return;
+    if (RK_CPP_UNLIKELY(ctx.error)) return;
     for (int64_t i = 0; i < a.n; ++i) larger.data[i] = a.data[i];
     a.data = larger.data;
   }
