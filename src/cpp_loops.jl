@@ -10,6 +10,10 @@ end
 
 function _cpp_literal_pow(ctx, f, x, ::Val{P}) where {P}
     f === (^) || _cpp_error(ctx, "a custom literal power is not translated yet")
+    # Julia evaluates a negative literal power of an integer in floating point.
+    if P < 0 && x isa _CppValue && x.T <: Integer
+        x = _cpp_call(ctx, float, Any[x])
+    end
     _cpp_call(ctx, ^, Any[x, _cpp_literal(ctx, P)])
 end
 

@@ -13,6 +13,12 @@ continues [Base operations in helpers](base-operations.md).
   Julia's signs: `mod(-1, 3)` is 2 and `mod1(3, 3)` is 3. A zero divisor, and
   `fld` or `cld` of the least integer by -1, are a `DivideError` (status 4,
   or `std::domain_error`); `mod(x, -1)` is 0. Of floats they stay refused.
+- `x^n` of an integer `x` and an integer `n` (0.2.140 and later), also as
+  `.^`, keeps the type of `x`, and each product wraps in it: `Int32(2)^31` is
+  `typemin(Int32)`. A negative `n` is a `DomainError` (status 4, or
+  `std::domain_error`) unless `x` or `-x` is one. A negative exponent written
+  as a literal gives a float instead, as in Julia: `2^-2` is 0.25, while
+  `n = -2; 2^n` is the error. An integer to a float power stays refused.
 - Statistics' `median(x)` of a vector or matrix of numbers (0.2.114 and later,
   with Statistics loaded): a float of the entries' type, or a `Float64` for
   integers. Any NaN entry gives NaN, the order is Julia's (`-0.0` before
@@ -43,7 +49,7 @@ continues [Base operations in helpers](base-operations.md).
   are a position and another integer, a position stored in an `Int64` local
   outside such an arm (after `z === nothing && continue`, for example), and
   `findfirst` of a runtime callable, raise `CppEmissionError`.
-- A number is a collection of one entry, itself, as in Julia (0.2.140 and
+- A number is a collection of one entry, itself, as in Julia (0.2.141 and
   later): `length(x)` is 1, `isempty(x)` is `false`, `size(x)` and `axes(x)`
   are `()`, and `x[1]`, `x[end]`, `x[]`, `first(x)`, `last(x)` and `copy(x)`
   are `x`. `sum` and `prod` of it and a loop over it read that entry. An index
