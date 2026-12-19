@@ -40,6 +40,12 @@ are recorded in the git history only.
   quotient that reads the first cell's work, which divides exactly. Under
   the `"vector"` setting it reports "its sweep is not vector code: a cell
   computes shared work at its first cell".
+- A plate that runs in two copies, chosen by whether the reciprocal of a lazy
+  denominator's scale is finite, no longer throws `UndefVarError` in the copy
+  where it is not when its cells carry a value from one cell to the next: shared
+  work computed at the first cell, or work computed once per entry of one axis.
+  The second copy now declares its own name for such a value above its loop. Its
+  value and its gradient were both affected.
 
 ## 0.2.139
 

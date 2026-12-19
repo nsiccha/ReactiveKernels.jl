@@ -480,7 +480,8 @@ struct _RwContext
     parts::Bool                 # a kernel's parameter part may be computed once (native)
     vectorize_cells::Bool       # native preparation, after stable cell rewrites
     named::Vector{Any}          # definitions whose operands were given names (`_RwNamed`)
-    program::Any                # the whole body's assignment and read counts, before rewriting
+    program::Any                # the whole body's assignment and read counts and its
+                                # `local` declarations, before rewriting
 end
 
 # A loop or branch the walk is inside, where nothing can be computed once
@@ -1535,6 +1536,9 @@ end
 # (`_plate_direct_local`): a name assigned in both copies would no longer be
 # one definition. A name the program also assigns or reads outside the loop
 # (its running total, a flag declared above it) is the same in both copies.
+# A name only the cells assign and read but the program declares above the loop
+# carries its value from cell to cell (work computed at the first cell, or once
+# per entry of one axis): the second copy declares its own name above its loop.
 function _rw_versioned_loop(result, original, loop::_RwLoop, ctx::_RwContext)
     versions = loop.versions
     calls = Dict{Symbol,Any}(name => call for (call, name) in loop.scales)
@@ -1548,12 +1552,17 @@ function _rw_versioned_loop(result, original, loop::_RwLoop, ctx::_RwContext)
             continue
         mapping[name] = Symbol(name, "#fallback")
     end
+    own = Set{Symbol}(first(d) for d in _rw_declared!(Pair{Symbol,Any}[], original))
+    carried = Any[Expr(:local, declaration) for (name, declaration) in ctx.program.declared
+                  if haskey(mapping, name) && !(name in own)]
     foreach(((operand, _),) -> mapping[operand] = nothing, versions)
     ok = foldl((a, b) -> Expr(:&&, a, b),
                Any[Expr(:call, _rw_helper(:_rk_part_ok), part) for (_, part) in versions])
     fast = Expr(:block, Any[Expr(:(=), operand, _rw_part_value(get(calls, part, nothing), part))
                             for (operand, part) in versions]..., result)
-    Expr(:if, ok, fast, Expr(:block, _substitute_symbols(result, mapping)))
+    Expr(:if, ok, fast, Expr(:block,
+        Any[_substitute_symbols(d, mapping) for d in carried]...,
+        _substitute_symbols(result, mapping)))
 end
 
 # What the copy where every part is finite reads for the part `part = call`:
@@ -2074,6 +2083,21 @@ function _rw_reads!(reads::Dict{Symbol,Int}, ex)
     reads
 end
 
+# The names `ex` declares with `local` and no value, in order, each with its
+# declaration (`x` or `x::T`).
+function _rw_declared!(declared::Vector{Pair{Symbol,Any}}, ex)
+    ex isa Expr || return declared
+    ex.head in (:quote, :inert, :meta) && return declared
+    if ex.head === :local
+        for a in ex.args
+            name = Meta.isexpr(a, :(::), 2) ? a.args[1] : a
+            name isa Symbol && push!(declared, name => a)
+        end
+    end
+    foreach(a -> _rw_declared!(declared, a), ex.args)
+    declared
+end
+
 # Whether `rhs` is a call of a pure, total inner function of the rules over
 # names and literals, whose statement can go once nothing reads its name.
 function _rw_pure(rhs, ctx::_RwContext)
@@ -2189,7 +2213,8 @@ function _stable_rewrites(ast::Expr, recipes::Tuple,
                arg isa Expr && arg.head === :(::) && arg.args[1] isa Symbol ? arg.args[1] : nothing
         name === nothing || _symbol_get(counts, name, 0) == 0 && push!(params, name)
     end
-    program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]))
+    program = (; counts = copy(counts), reads = _rw_reads!(Dict{Symbol,Int}(), ast.args[2]),
+               declared = _rw_declared!(Pair{Symbol,Any}[], ast.args[2]))
     ctx = _RwContext(recipes, counts, params, Ref(0), hoisted, _RwLoop[], parts, vectorize_cells,
                      Any[], program)
     body = _rw_expr(ast.args[2], ctx, copy(definitions))
