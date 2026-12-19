@@ -1047,6 +1047,9 @@ function _partial_held_branch(q::Recipe, g, known::Set{ValueId})
     isempty(CI) && return nothing
     ids = ValueId[canon_id(g, q.inputs[i].id) for i in CI]
     _all_of(id -> id in known, ids) || return nothing
+    record = _source_record(native)
+    record === nothing && return nothing
+    _source_native(record) === nothing || return nothing
     parts = _kernel_branch_parts(q.source)
     parts === nothing && return nothing
     names = _recipe_source_names(q)
@@ -1061,7 +1064,7 @@ function _partial_held_branch(q::Recipe, g, known::Set{ValueId})
     body = Expr(:if, Expr(:&&, flag, condition), then_arm, else_arm)
     op = _partial_source_op(Symbol(kernel_sourceop_token(q.op)), :_held,
                             Symbol[names..., flag], body,
-                            _kernel_endpoint_source_module(q.op))
+                            _kernel_endpoint_source_module(q.op); captures = _source_captures(record))
     op === nothing && return nothing
     (; ids, condition = getfield(native, :condition), source = condition, op, body)
 end

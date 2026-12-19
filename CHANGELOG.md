@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.139
+
+- Binding data to a plate preserves the values and prepared kernels captured
+  by a branch when its support check is precomputed. In particular, evaluating
+  or differentiating a censored observation's `logcdf` no longer fails with
+  `UndefVarError: prepared standardized not defined`.
+
 ## 0.2.138
 
 - Generated portable C++ can compute a dotted vector directly in its only
