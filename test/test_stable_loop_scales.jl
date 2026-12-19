@@ -594,6 +594,23 @@ end
                     @test g ≈ du rtol = 1e-12 atol = 1e-14
                     u < 700 && @test candidate(u, m) ≈ literal(u, m, x) rtol = 1e-13
                 end
+                # The generated plate reverse differentiates every copy: where
+                # the part is finite its cells read the reciprocal
+                # (`_rw_part_value`), elsewhere each computes its own, given
+                # `nothing` in the part's place.
+                if n > 0
+                    @test all(r -> last(r) == "rule",
+                              with_plate_reverse(() -> plate_reverse_report(candidate, 1), true))
+                    rule = with_plate_reverse(true) do
+                        prepare_ad(candidate, backend, 0.3, 0.1; active = :u)
+                    end
+                    for u in (-2.0, 0.3, 3.0, 709.8, 710.0, 800.0), m in (0.1, 0.251)
+                        value, du = lazy_oracle(u, m, x)
+                        v, g = ad_value_and_gradient(rule, u, m)
+                        @test v ≈ value rtol = 1e-12 atol = 1e-14
+                        @test g ≈ du rtol = 1e-12 atol = 1e-14
+                    end
+                end
                 # Below -709.78 the reciprocal overflows, so each cell (in the
                 # lazy arm, each cell that selects it) computes its own, as the
                 # literal's division by a zero scale does.

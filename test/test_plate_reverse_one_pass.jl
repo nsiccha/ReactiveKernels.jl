@@ -260,6 +260,18 @@ seeded(rule, x, s, ȳ) = ȳ * rule(x, s)
     @test cot[3] ≈ 1.7 * ds(x, 0.6)
 end
 
+# A first-cell loop iterates its cells as written: a one-axis plate's as
+# `CartesianIndex`es, whose storage checks read the linear range they address.
+@testset "a one-axis plate's cells address their linear range" begin
+    cells = RK._plate_cells(CartesianIndices((5,)))
+    @test eltype(collect(cells)) == CartesianIndex{1}
+    @test RK._pr_linear_cells(cells) === Base.OneTo(5)
+    @test RK._pr_spans_all(RK._pr_linear_cells(cells), zeros(5), 2.0)
+    @test !RK._pr_spans_all(cells, zeros(5))
+    grid = RK._plate_cells(CartesianIndices((2, 3)))
+    @test RK._pr_linear_cells(grid) === grid
+end
+
 # The original public preparation reproducer, without a diagnostic adapter or
 # generator hook. Reuse each preparation with changed values and lengths.
 @kernel gathered_fanout(z::Vector{Float64}, groups::Vector{Int}, s::Float64) = begin
@@ -347,6 +359,12 @@ end
             prepare_sampler(built, plan, u; backend, nonallocating)
         end
         @test any(r -> last(r) == "rule", plate_reverse_report(on.kernel))
+        # The likelihood's cells read `z[group]` as a gathered view, whose
+        # declared type proves nothing about a cell: the late split takes the
+        # plan's type of the view (`_plate_split_argument_type`), so
+        # `log(sigma)` runs above the cell loop rather than at its first cell,
+        # the faster gradient without the rule.
+        @test !occursin("plate_first#", string(off.kernel.ast))
         for point in (u, u .+ 0.3, u .- 0.2)
             original = copy(point)
             g0, g1 = similar(point), similar(point)
@@ -371,6 +389,75 @@ end
             @test all(slot -> isempty(slot.tape) || length(slot.tape) >= J, slots)
             @test (@allocated sampler_value_and_gradient!(on, g, u)) < 8J
             @test (@allocated sampler_value_and_gradient!(off, g, u)) < 8J
+        end
+    end
+end
+
+# Shared work that may throw (`log(sigma)`) behind cell work with an effect
+# (`first_cell_log` counts its calls) stays at the first cell, inside the cell
+# loop (`late_shared` of `_split_plate_invariants`). The generated reverse of a
+# gathered plate computes it there too, after that cell's own work, which
+# raises first; its adjoint sums over the cells.
+const FIRST_CELL_CALLS = Ref(0)
+first_cell_log(x) = (FIRST_CELL_CALLS[] += 1; log(x))
+@kernel first_cell_shared(z::Vector{Float64}, groups::Vector{Int}, y::Vector{Float64},
+                          sigma::Float64) = begin
+    cells = plate(z[groups], y) do zi, yi
+        ly = first_cell_log(yi)
+        -0.5 * ((ly - zi) / sigma)^2 - log(sigma) - ly
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "shared work at the first cell of a gathered plate" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    function reference(z, groups, y, sigma)
+        value, dz, ds = 0.0, zero(z), 0.0
+        for (j, yi) in zip(groups, y)
+            r = (log(yi) - z[j]) / sigma
+            value += -0.5 * r^2 - log(sigma) - log(yi)
+            dz[j] += r / sigma
+            ds += r^2 / sigma - 1 / sigma
+        end
+        value, dz, ds
+    end
+    data(n, J) = ([0.3 * cos(j) for j in 1:J], [mod1(7i, J - 1) for i in 1:n],
+                  [1.2 + 0.5 * sin(i) for i in 1:n])
+    z0, groups0, y0 = data(300, 40)
+    raised(f) = try f(); nothing catch e; e end
+    for enabled in (false, true)
+        k, q = with_plate_reverse(enabled) do
+            k = prepare_nonallocating(first_cell_shared, z0, groups0, y0, 1.5)
+            k, prepare_ad(k, backend, z0, groups0, y0, 1.5; active = (:z, :sigma))
+        end
+        @test occursin("plate_first#", string(k.ast))
+        @test any(r -> last(r) == "rule", plate_reverse_report(k, (1, 4)))
+        for (n, J) in ((0, 5), (40, 8), (300, 40), (2000, 71)), sigma in (1.5, 0.4)
+            z, groups, y = data(n, J)
+            value, dz, ds = reference(z, groups, y, sigma)
+            v, (gz, gs) = ad_value_and_gradient(q, z, groups, y, sigma)
+            @test v ≈ value rtol = 1e-12
+            @test gz ≈ dz rtol = 1e-10 atol = 1e-12
+            @test gs ≈ ds rtol = 1e-10 atol = 1e-12
+            @test gz[end] == 0.0
+            if (n, J) == (300, 40)
+                # One pass keeps a buffer as long as `z` in the tape slot.
+                slots = [c for t in RK._ad_owned_storage(q) if t isa Tuple for c in t
+                         if c isa RK._PlateTapeSlot]
+                @test any(slot -> length(slot.tape) >= J, slots) == enabled
+                # The first cell's own work raises before the shared work, and
+                # the shared work raises at the first cell, before the second
+                # cell's own work.
+                for (row, scale, raises) in ((1, -2.0, -1.0), (2, -2.0, -2.0), (2, 1.5, -1.0))
+                    bad = copy(y); bad[row] = -1.0
+                    for f in (() -> k(z, groups, bad, scale),
+                              () -> ad_value_and_gradient(q, z, groups, bad, scale))
+                        e = raised(f)
+                        @test e isa DomainError && e.val == raises
+                    end
+                end
+            end
         end
     end
 end
