@@ -22,6 +22,94 @@ end
     end
 end
 
+@kernel changed_range(values::Vector{Float64}) = begin
+    result = begin
+        parent = values .* 1.0
+        window = view(parent, 1:2)
+        parent[1] = 100.0
+        sum(window)
+    end
+end
+
+@kernel changed_indices(values::Vector{Float64}, positions::Vector{Int64}) = begin
+    result = begin
+        parent = values .* 1.0
+        window = view(parent, positions)
+        parent[1] = 100.0
+        sum(window)
+    end
+end
+
+@kernel growing_parent(values::Vector{Float64}) = begin
+    result = begin
+        parent = copy(values)
+        window = view(parent, 1:2)
+        push!(parent, 1.0)
+        parent[1] = 100.0
+        sum(window)
+    end
+end
+
+@traceable function local_window(values)
+    parent = values .* 2.0
+    return view(parent, 2:length(parent))
+end
+
+@kernel escaped_window(values::Vector{Float64}) = begin
+    result = sum(local_window(values))
+end
+
+@testset "C++ views read the current parent" begin
+    for runtime in (:portable, :exceptions)
+        @test_throws "push!" cpp_source(growing_parent; want=:result, runtime)
+        compiler = Sys.which("c++")
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed to call the emitted functions"
+            continue
+        end
+        kernels = (; changed_range, changed_indices, escaped_window)
+        unit = join((cpp_source(kernel; want=:result, name, runtime) for (name, kernel) in pairs(kernels)), "\n")
+        mktempdir() do dir
+            file, library = joinpath(dir, "live.cpp"), joinpath(dir, "live." * Libdl.dlext)
+            write(file, unit)
+            flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+            run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for values in ([1.0, 2.0, 3.0], [0.5, -2.5, 5.5, 1.0])
+                    for name in (:changed_range, :escaped_window)
+                        entry = Libdl.dlsym(handle, name)
+                        expected = prepare(kernels[name]; want=:result)(values)
+                        if runtime === :portable
+                            result = Ref(NaN)
+                            @test ccall(entry, Cint, (Ptr{Float64}, Int64, Ref{Float64}),
+                                values, length(values), result) == 0
+                            @test result[] == expected
+                        else
+                            @test ccall(entry, Float64, (Ptr{Float64}, Int64), values, length(values)) == expected
+                        end
+                    end
+                    entry = Libdl.dlsym(handle, :changed_indices)
+                    for positions in ([1, 2], [3, 1, 1], Int64[])
+                        expected = prepare(changed_indices; want=:result)(values, positions)
+                        if runtime === :portable
+                            result = Ref(NaN)
+                            @test ccall(entry, Cint, (Ptr{Float64}, Int64, Ptr{Int64}, Int64, Ref{Float64}),
+                                values, length(values), positions, length(positions), result) == 0
+                            @test result[] == expected
+                        else
+                            @test ccall(entry, Float64, (Ptr{Float64}, Int64, Ptr{Int64}, Int64),
+                                values, length(values), positions, length(positions)) == expected
+                        end
+                    end
+                end
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
 # A package's input check that has a C++ translation runs as one; a check with
 # none refuses the plan (`test_cpp_declarations.jl`).
 @kernel checked_total(x::Vector{Float64}) = begin

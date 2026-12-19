@@ -1345,6 +1345,7 @@ function _cpp_assign!(ctx, lhs, value)
     end
     lhs isa Symbol && value isa Function && return _cpp_bind_closure!(ctx, lhs, value)
     lhs isa Symbol && value isa _CppTransposed && return _cpp_bind_transposed!(ctx, lhs, value)
+    lhs isa Symbol && value isa _CppLiveView && return _cpp_bind_view!(ctx, lhs, value)
     value = _cpp_value(ctx, value)
     _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
     if lhs isa Expr && lhs.head === :(::)
@@ -2407,7 +2408,7 @@ function _cpp_expr(ctx, ex)
         # `T[x, y, …]` is Julia's typed vector literal, `getindex(T, x, y, …)`.
         head isa Type && return _cpp_vector_literal(ctx, ex.args[2:end], head)
         head isa _CppTransposed && return _cpp_matrix_ref(ctx, head, ex.args[2:end])
-        array = _cpp_value(ctx, head)
+        array = _cpp_value(ctx, _cpp_view_read(ctx, head))
         _cpp_is_bottom(array) && return _cpp_bottom!(ctx, array)
         _record_struct(array.T) && return _cpp_record_ref(ctx, array, ex.args[2:end])
         _cpp_is_number(array) && return _cpp_number_ref(ctx, array, ex.args[2:end])
@@ -2955,6 +2956,13 @@ end
 
 function _cpp_call(ctx, f, args)
     f isa _CppValue && _cpp_error(ctx, "runtime callable arguments are not translated yet")
+    if any(arg -> arg isa _CppLiveView, args)
+        f === identity && length(args) == 1 && return only(args)
+        if f in (sum, prod, length, size, axes, isempty, eachindex, lastindex, firstindex, getindex,
+                 copy, collect, all, any, maximum, minimum, eltype, +, -, *, /, vcat, hcat, _native_vcat, _native_hcat)
+            args = Any[_cpp_view_read(ctx, arg) for arg in args]
+        end
+    end
     # Only a package's function takes trailing arguments it may not read.
     any(a -> a isa _CppTrailing, args) && !_cpp_package_function(f) &&
         foreach(a -> a isa _CppTrailing && _cpp_value(ctx, a), args)
@@ -4192,7 +4200,7 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
         check_ready!()
     end
     isempty(pending) || _cpp_error(ctx, "an input check has unavailable inputs")
-    Any[_cpp_value(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want]
+    Any[_cpp_view_output(ctx, values[canon_id(plan.graph, v.id)]) for v in plan.want]
 end
 # How many times the plan's recipes and WANTs read each value.
 function _cpp_plan_reads(plan)
