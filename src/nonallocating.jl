@@ -1417,6 +1417,17 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
     args, types = decomposed
     T = _static_type(f, types...)
     _nonalloc_is_lazy(f) && return (Expr(:call, fref, args...), T)
+    # A reduction of a vector broadcast reads it through a view
+    # (`_reduced_broadcast_view`). A matrix broadcast's reduction may instead
+    # join a row sweep (`_sweep_link`), which reads the step's result itself.
+    if (f === Base.sum || f === Base.prod ||
+        f === Base.minimum || f === Base.maximum) && length(args) == 1 &&
+            isconcretetype(T) && isbitstype(T) &&
+            only(types) isa DataType && only(types) <: Vector
+        bc = _reduced_broadcast(ctx, only(args))
+        bc === nothing || return (Expr(:call, fref, Expr(:call,
+            GlobalRef(@__MODULE__, :_reduced_broadcast_view), only(args), bc)), T)
+    end
     # A vector literal of numbers (`[w, 1 - w]`, which RKPPL computes once for
     # the cells that share it) is `vcat` of those numbers: the same element
     # type and values, filled into a buffer as `_decompose_vcat_numbers` fills
@@ -2453,6 +2464,68 @@ function _nonalloc_dims_const(kw)
         return Some(Tuple(v.args))
     nothing
 end
+
+# A reduction's operand that the decomposition materialized from a broadcast
+# (`sum(f.(x))`): the broadcast, when the statement just emitted is that
+# operand's `_MaterializeStep`. The reduction reads the step's result, which
+# has the broadcast's axes, and the names the broadcast reads; every later
+# step sees those reads, as it sees the reduction's read of the result.
+function _reduced_broadcast(ctx::_FusedDecomposition, operand)
+    operand isa Symbol && !isempty(ctx.stmts) || return nothing
+    statement = ctx.stmts[end]
+    Meta.isexpr(statement, :(=), 2) && statement.args[1] === operand || return nothing
+    call = statement.args[2]
+    Meta.isexpr(call, :call, 4) && call.args[1] === _CACHE_APPLY_ARG &&
+        Meta.isexpr(call.args[2], :ref, 2) && call.args[2].args[2] isa Int ||
+        return nothing
+    j = call.args[2].args[2] - ctx.offset
+    1 <= j <= length(ctx.ops) && ctx.ops[j] isa _MaterializeStep || return nothing
+    bc = call.args[4]
+    Meta.isexpr(bc, :call) && _reduced_rebuildable(ctx, bc) || return nothing
+    bc
+end
+# The view rebuilds the broadcast for its axes, so its arguments are evaluated
+# a second time. Only arguments that evaluate identically and compute nothing
+# qualify: names, constants, broadcasts of them, and a `view` of a name over
+# names, numbers and `lo:hi` ranges of them (RKPPL's `view(unconstrained,
+# 3:last)`; `_decompose_singleton_reduction` admits the same bounds). A
+# broadcast of any other call (`u[1] .* x`) keeps reading the buffer itself.
+function _reduced_rebuildable(ctx::_FusedDecomposition, ex)
+    (ex isa Symbol || ex isa GlobalRef || ex isa QuoteNode || isbits(ex)) && return true
+    Meta.isexpr(ex, :call) && !isempty(ex.args) || return false
+    f, operands = ex.args[1], @view ex.args[2:end]
+    f == GlobalRef(Base.Broadcast, :broadcasted) &&
+        return all(x -> _reduced_rebuildable(ctx, x), operands)
+    _reduced_resolves(ctx, f, Base.view) && length(operands) >= 2 &&
+        first(operands) isa Symbol &&
+        all(i -> _reduced_bound(i) || _reduced_range(ctx, i), @view operands[2:end])
+end
+_reduced_bound(x) = x isa Union{Symbol,Number}
+_reduced_range(ctx::_FusedDecomposition, ex) = Meta.isexpr(ex, :call, 3) &&
+    _reduced_resolves(ctx, ex.args[1], Base.:(:)) &&
+    _reduced_bound(ex.args[2]) && _reduced_bound(ex.args[3])
+function _reduced_resolves(ctx::_FusedDecomposition, f, value)
+    resolved = f isa Symbol ?
+        (haskey(ctx.argmap, f) ? nothing : _nonalloc_resolve_const(ctx.mod, f)) :
+        f isa GlobalRef ? _nonalloc_resolve_const(f.mod, f.name) : nothing
+    resolved !== nothing && something(resolved) === value
+end
+
+# The reduction reads its operand's buffer through a view over the
+# broadcast's axes. A fresh array's length is its operands' length, which the
+# compiler carries into the reduction and its derivative; a buffer's length is
+# a load from its memory, which the compiler cannot relate to the operands
+# (`Enzyme.API.printperf!` reports the same cached loads either way, so the
+# difference is in the code compiled for the loop). The view's axes are the
+# operands' (`instantiate` materializes no operand); it reads the same
+# elements, and Base reduces a contiguous view by the path it reduces the
+# array by (`_mapreduce` over linear indices), so the value is the same. The
+# view's bounds check holds by construction: the step returns its buffer only
+# when the buffer has these axes, and a fresh array of them otherwise.
+@inline _reduced_broadcast_view(a, bc::Base.Broadcast.Broadcasted) =
+    _reduced_view(a, Base.axes(Base.Broadcast.instantiate(bc)))
+@inline _reduced_view(a::Vector, axes::Tuple{Base.OneTo{Int}}) = view(a, only(axes))
+@inline _reduced_view(a, axes) = a
 
 # A scalar reduction (`sum`/`prod`/`minimum`/`maximum`) over a provably
 # single-element view is exactly that element — no summation algorithm runs, so
