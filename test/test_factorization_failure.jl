@@ -193,7 +193,7 @@ port(x::Vector{Float64}) = VectorIn(pointer(x), length(x))
     checked = [cpp_source(checked_pivot_density; want = :total, name = :checked, runtime)
                for runtime in (:portable, :exceptions)]
     @test occursin(r"auto \w+ = 11;", pivots[1])
-    @test occursin("= rk_cpp::factorization_failure(", pivots[2]) &&
+    @test occursin("throw rk_cpp::factorization_failure(", pivots[2]) &&
           occursin("struct numerical_failure : std::runtime_error", pivots[2]) &&
           occursin("struct factorization_failure : numerical_failure", pivots[2])
     # Only a translation that throws one defines the exception runtime's types.

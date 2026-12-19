@@ -186,7 +186,12 @@ end
         sources = [cpp_source(spec; want=:result, name=Symbol("check_", i), runtime)
                    for (i, spec) in enumerate(specs)]
         @test all(s -> !occursin("__RK_CPP_ERROR_RETURN__", s), sources)
-        @test !occursin("never", sources[10])
+        # A check that passes builds neither its message nor its exception:
+        # the exception runtime allocates both, so only the throw holds them.
+        if runtime === :exceptions
+            @test !occursin("\"never\"", sources[10])
+            @test !any(s -> occursin(r"auto \w+(?: \[\[maybe_unused\]\])? = (?:std::string|std::\w+_(?:argument|error)|rk_cpp::\w+_failure)\(", s), sources)
+        end
         err = try
             cpp_source(check_unsupported; want=:result, runtime)
         catch e

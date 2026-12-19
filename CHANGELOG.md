@@ -31,6 +31,9 @@ are recorded in the git history only.
   11 for a `ReactiveKernels.FactorizationFailure`) and throws its C++
   exception in `:exceptions`; a true one does nothing. Before, the call raised
   `CppEmissionError`. See [C++ source](docs/src/cpp.md).
+- The exception runtime builds an exception with a literal message where it
+  throws it. A check whose exception is passed to it, or to a helper, allocates
+  nothing when it passes.
 
 ## 0.2.140
 
