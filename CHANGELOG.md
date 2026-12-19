@@ -22,6 +22,23 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.136
+
+- Generated C++ sums a `cumsum` past 128 entries, pairwise as Julia does, in a
+  recursion with internal linkage that takes only the arrays it reads and
+  writes, by value (`rk_cpp::cumsum_pairwise`). As an opaque call that could
+  reach the portable runtime's context, it kept Enzyme from bounding a later
+  loop over the sum's result, which then grew a cache on every gradient call,
+  even where the recursion never ran, as in the fallback of a 0.2.134 step
+  vector. For the simplex program of snag `cpp-1d-vector-op-1c364436`, the
+  gradient with a workspace takes 5 %, 5 % and 6 % less time at K = 5, 20 and
+  50 (186.2, 503.2 and 1164.6 instead of 196.2, 531.2 and 1238.2 ns), level
+  with a hand-fused copy (188.2, 508.2 and 1159.1 ns); without the step
+  vector's fusion, 5 %, 4 % and 7 % less. Values, statuses and gradients are
+  unchanged, bit for bit. A test now checks that a fused step vector reports
+  Julia's first error where a later entry fails with another. See
+  [C++ vector chains](docs/src/cpp-vector-chains.md).
+
 ## 0.2.135
 
 - `cpp_source` and `cpp_entry` translate `findfirst(f, v)` of a vector of

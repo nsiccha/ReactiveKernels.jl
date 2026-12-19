@@ -43,6 +43,16 @@ first, as before. The `vcat`'s other operands must be names, numbers or
 `zero`/`one` of a type, and its loop's own code must set no error, so the
 vector's errors still come first, as in Julia.
 
+From 0.2.136 the recursion that sums a `cumsum` pairwise past 128 entries,
+a call the compiler cannot inline, has internal linkage and takes only the
+arrays it reads and writes, by value. As an opaque call that could reach the
+portable runtime's context, it kept Enzyme from bounding a later loop over the
+sum's result, which then grew a cache on every gradient call, even where the
+recursion never ran, as in a step vector's fallback. For the simplex transform
+of snag `cpp-1d-vector-op-1c364436` the gradient takes 5–6 % less time at
+K = 5, 20 and 50, level with a hand-fused copy. Values, statuses and gradients
+are unchanged.
+
 From 0.2.126 the portable runtime marks every branch that reports a status
 as unlikely (`RK_CPP_UNLIKELY`, `__builtin_expect` under GCC and Clang).
 Without the mark, Clang assumes each such branch is taken half the time. A
