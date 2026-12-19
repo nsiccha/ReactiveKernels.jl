@@ -80,6 +80,18 @@ end
     return total
 end
 
+# The same law about a mean `exp(a * xi)`, which each cell's value and slope
+# share.
+@kernel lazy_exp_mean(u::Float64, a::Float64, x::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(x) do xi
+        mu = exp(a * xi)
+        log1p(((xi - mu) / (s == 0 && xi == mu ? 1.0 : s))^2)
+    end
+    total = sum(cells)
+    return total
+end
+
 # The same cells over the scale itself: the denominator of the arm the plate
 # unswitches from `lazy_unit_divisor`'s choice where the scale is not zero.
 @kernel unit_divisor(u::Float64, m::Float64, x::Vector{Float64}) = begin
@@ -648,6 +660,90 @@ end
         @test v ≈ value rtol = 1e-12 atol = 1e-14
         @test g ≈ du rtol = 1e-12 atol = 1e-14
     end
+end
+
+@testset "the generated plate reverse takes a lazy denominator's two copies" begin
+    # A law's lazy denominator (`s == 0 && xi == m ? 1.0 : s`) runs its plate
+    # in two copies (`_rw_versioned_loop`). The copy where the reciprocal is
+    # finite reads it as `_rk_div_by_unit_inv` (`_rk_div_by_scale` without the
+    # unit), which the generated reverse expands. Its cells read `s` only in
+    # the guard, so the rule receives `s` without its derivative
+    # (`_pr_zero_cotangents`, `EnzymeCore.ignore_derivatives`). Passed active,
+    # the rule's zero cotangent met the overflowed partial of `exp(u)` above
+    # u = 709.78: a NaN gradient where Enzyme's own reverse forms no adjoint.
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
+    slots(ad) = [c for caches in RK._ad_owned_storage(ad) if caches isa Tuple
+                 for c in caches if c isa RK._PlateTapeSlot]
+    x = [0.25 + i / 1000 for i in 1:257]
+    for kernel in (lazy_unit_divisor, lazy_divisor)
+        k = prepare(kernel; bound = (; x))
+        candidates = nonallocating ? (k, prepare_nonallocating(k, 0.3, 0.1)) : (k,)
+        for candidate in candidates
+            ad = with_plate_reverse(true) do
+                prepare_ad(candidate, backend, 0.3, 0.1; active = :u)
+            end
+            @test with_plate_reverse(() -> plate_reverse_report(candidate), true) == [:total => "rule"]
+            for u in (-2.0, 0.3, 3.0, 709.7, 709.8, 800.0), m in (0.1, 0.251)
+                value, du = lazy_oracle(u, m, x)
+                v, g = ad_value_and_gradient(ad, u, m)
+                @test v ≈ value rtol = 1e-12 atol = 1e-14
+                @test g ≈ du rtol = 1e-12 atol = 1e-14
+            end
+            # These cells share no work between their value and their slope
+            # in the copy that reads the reciprocal, and only scalars are
+            # active: no one-pass tape pays, and the call runs inline
+            # (`_pr_part_query`). Counting the other copy's `exp` made the
+            # rule take a logical tape: 1.4 to 2.1 times the instructions of
+            # the backend's own reverse at 257 and 4,000 rows.
+            candidate isa RK.NonAllocatingKernel && @test isempty(slots(ad))
+        end
+        # Without a backend that passes an operand without its derivative,
+        # the plate keeps the backend's ordinary reverse and says why.
+        saved = RK._PR_INERT_REFUSAL[]
+        try
+            RK._PR_INERT_REFUSAL[] = "no backend here"
+            @test with_plate_reverse(() -> plate_reverse_report(k), true) ==
+                [:total => "its cells read `s` only where nothing is differentiated, and no backend here"]
+        finally
+            RK._PR_INERT_REFUSAL[] = saved
+        end
+    end
+    # A mean `exp(a * xi)` is work the cell's value and slope share, so the
+    # rule takes its one pass and receives `s`, read only in the guard. With
+    # `s` passed active, the gradient in `u` was NaN at 709.8 and 800.
+    k = prepare(lazy_exp_mean; bound = (; x))
+    @test with_plate_reverse(() -> plate_reverse_report(k), true) == [:total => "rule"]
+    candidates = nonallocating ? (k, prepare_nonallocating(k, 0.3, 0.1)) : (k,)
+    for candidate in candidates
+        on = with_plate_reverse(true) do
+            prepare_ad(candidate, backend, 0.3, 0.1; active = (:u, :a))
+        end
+        off = with_plate_reverse(false) do
+            prepare_ad(candidate, backend, 0.3, 0.1; active = (:u, :a))
+        end
+        for u in (-2.0, 0.3, 3.0, 709.7, 709.8, 800.0), a in (0.1, -0.4)
+            v1, g1 = ad_value_and_gradient(on, u, a)
+            v0, g0 = ad_value_and_gradient(off, u, a)
+            @test isfinite(v0) && all(isfinite, g0)
+            @test v1 ≈ v0 rtol = 1e-12 atol = 1e-14
+            @test all(isapprox.(g1, g0; rtol = 1e-12, atol = 1e-14))
+        end
+        if candidate isa RK.NonAllocatingKernel
+            @test length(slots(on)) == 1 && !only(slots(on)).declined
+        end
+    end
+    # An adjoint that receives only zeros, or sums of such adjoints, is zero;
+    # any other assignment (a product, a call, a destructuring, `-=`) is not.
+    sweep(body...) = Expr(:function, :((s, u, ybar)), Expr(:block, :(s_bar = 0.0), :(u_bar = 0.0),
+        :(for i in 1:3; t_bar = 0.0; u_bar = u_bar + ybar * i; $(body...); end), :((0.0, s_bar, u_bar))))
+    @test RK._pr_zero_cotangents(sweep(:(s_bar = s_bar + t_bar)), [:s, :u]) == [:s]
+    @test RK._pr_zero_cotangents(sweep(:(s_bar += t_bar + 0.0)), [:s, :u]) == [:s]
+    @test RK._pr_zero_cotangents(sweep(:(s_bar = s_bar + ybar * t_bar)), [:s, :u]) == Symbol[]
+    @test RK._pr_zero_cotangents(sweep(:(t_bar = u_bar), :(s_bar = s_bar + t_bar)), [:s, :u]) == Symbol[]
+    @test RK._pr_zero_cotangents(sweep(:((s_bar, t_bar) = (t_bar, 0.0))), [:s, :u]) == Symbol[]
+    @test RK._pr_zero_cotangents(sweep(:(s_bar -= t_bar)), [:s, :u]) == Symbol[]
+    @test RK._pr_zero_cotangents(sweep(:(s_bar = s_bar + ybar)), [:s, :u]) == Symbol[]
 end
 
 @testset "unsupported operand types keep their original dispatch" begin

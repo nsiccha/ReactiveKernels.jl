@@ -260,6 +260,13 @@ function _pr_expand_stable_helper(f, argexprs, ctx::_PRCtx)
     block = Any[]
     slots = Dict{Int,Any}(1 => f)
     for (i, a) in enumerate(argexprs)
+        # A constant operand stands where it is read: a helper a method body
+        # calls in turn (`_rk_div_by_of(y, f, x, nothing)` calls
+        # `_rk_div_by_of(y, f, x)`) then still sees the function it is given.
+        if a === nothing || a isa GlobalRef
+            slots[i + 1] = a
+            continue
+        end
         s = _pr_tmp!(ctx, :rw_arg)
         push!(block, :($s = $a))
         slots[i + 1] = s
@@ -4521,6 +4528,62 @@ function _pr_lazy_cell_arrays(body)
     lazy
 end
 
+# The scalar operands among `names` whose cotangent the reverse `rexpr` never
+# adds to: each value it assigns their adjoint, or an adjoint summed into it,
+# is a literal zero or a sum of such adjoints. The cells read such an operand
+# only where nothing is differentiated, such as a law's `s == 0` guard. Any
+# other assignment of a name (a product, a call, a destructuring, an update
+# other than `+=`) counts as a contribution.
+function _pr_zero_cotangents(rexpr, names)
+    sources = Dict{Symbol,Vector{Any}}()
+    live = Set{Symbol}()
+    targets!(found, lhs) = lhs isa Symbol ? push!(found, lhs) :
+        lhs isa Expr ? (foreach(a -> targets!(found, a), lhs.args); found) : found
+    function walk(node)
+        node isa Expr && node.head !== :quote || return
+        if node.head === :(=) && node.args[1] isa Symbol
+            push!(get!(Vector{Any}, sources, node.args[1]), node.args[2])
+        elseif node.head === :+= && node.args[1] isa Symbol
+            push!(get!(Vector{Any}, sources, node.args[1]), Expr(:call, :+, node.args[1], node.args[2]))
+        elseif node.head === :(=) || (node.head isa Symbol && endswith(String(node.head), "="))
+            union!(live, targets!(Set{Symbol}(), node.args[1]))
+        end
+        foreach(walk, node.args)
+    end
+    walk(rexpr)
+    adds_nothing(e) = (e isa Real && iszero(e)) ||
+        (e isa Symbol && haskey(sources, e) && !(e in live)) ||
+        (Meta.isexpr(e, :call) && (e.args[1] === :+ || e.args[1] == GlobalRef(Base, :+)) &&
+         all(adds_nothing, @view e.args[2:end]))
+    changed = true
+    while changed
+        changed = false
+        for (name, values) in sources
+            name in live && continue
+            all(adds_nothing, values) && continue
+            push!(live, name)
+            changed = true
+        end
+    end
+    Symbol[n for n in names if haskey(sources, _pr_bar(n)) && !(_pr_bar(n) in live)]
+end
+
+# An operand whose cotangent the generated reverse never adds to
+# (`_pr_zero_cotangents`) reaches its rule through `EnzymeCore.ignore_derivatives`:
+# the rule then sees a constant, and Enzyme forms no adjoint of what computed
+# it. That is how Enzyme differentiates the inlined plate, where such an
+# operand feeds only a comparison. Passed active, the rule's zero cotangent
+# meets that computation's own partial, and a zero times an overflowed `exp`
+# is NaN (RKPPL's scale `1.0 * exp(u)` at `u > 709.78`). An identity marked
+# `EnzymeRules.inactive` does not do this: its result still carries the
+# adjoint. The Enzyme extension stores `nothing` here when the loaded Enzyme
+# compiles `ignore_derivatives`; otherwise a plate with such an operand keeps
+# the backend's ordinary reverse, and `plate_reverse_report` gives this reason.
+const _PR_INERT_REFUSAL = Ref{Union{Nothing,String}}(
+    "no loaded backend extension passes an operand without its derivative")
+
+# The rule, its reverse expression, its projections, and the positions of its
+# operands that reach it without their derivative (`_PR_INERT_REFUSAL`).
 function _pr_compile_sum_rule(ast, active_params, values, bound::Vector{Symbol} = Symbol[])
     rexpr, scalar, batched, joint, projections, vector =
         _pr_program_reverse(ast, active_params, @__MODULE__, values, bound)
@@ -4529,11 +4592,12 @@ function _pr_compile_sum_rule(ast, active_params, values, bound::Vector{Symbol} 
     params = ast.args[1].args
     S = Tuple(findfirst(==(p), params) for p in scalar)
     B = Tuple(findfirst(==(p), params) for p in batched)
+    inert = Tuple(findfirst(==(p), params) for p in _pr_zero_cotangents(rexpr, scalar))
     primal = _PlateCall(_compile_as_written(ast))
     rev = _PlateCall(_compile_as_written(rexpr))
     checked = _pr_contains_source_guard(rexpr)
     rule = _PlateSumRule{S,B,typeof(primal),typeof(rev),joint,projections,checked}(primal, rev)
-    rule, rexpr, projections
+    rule, rexpr, projections, inert
 end
 
 function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
@@ -4558,11 +4622,14 @@ function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
             push!(bound, p)
         end
     end
-    isempty(active_params) && return nothing, "no active operand"
+    isempty(active_params) && return nothing, "no active operand", ()
     try
-        rule, rexpr, projections = _pr_compile_sum_rule(program.ast, active_params, values, bound)
+        rule, rexpr, projections, inert = _pr_compile_sum_rule(program.ast, active_params, values, bound)
+        isempty(inert) || _PR_INERT_REFUSAL[] === nothing || _pr_fail(
+            "its cells read `$(args[first(inert)])` only where nothing is differentiated, and " *
+            _PR_INERT_REFUSAL[])
         positions = Tuple(i for i in _pr_batched_positions(rule) if args[i] in lazy)
-        isempty(positions) && return rule, rexpr
+        isempty(positions) && return rule, rexpr, inert
         _plate_reverse_setting() === :vector &&
             _pr_fail("its sweep is not vector code: the cells read a lazy cell array by group")
         for i in positions
@@ -4572,11 +4639,15 @@ function _pr_rule_for(call::Expr, outer_active::Set{Symbol}, kernel,
         length(args) + 2length(positions) <= _PLATE_CALL_MAX_ARGUMENTS ||
             _pr_fail("the expanded group broadcast exceeds the plate call's operand limit")
         ast, shared = _pr_expand_group_reads(program.ast, positions)
-        expanded, info, _ = _pr_compile_sum_rule(ast, [active_params; shared], values, bound)
-        return _PRGroupBroadcastRule{positions,typeof(rule),typeof(expanded)}(rule, expanded), info
+        expanded, info, _, expanded_inert = _pr_compile_sum_rule(ast, [active_params; shared], values, bound)
+        # Either rule may run: an operand reaches them as a constant only
+        # where neither adds to its cotangent.
+        kept = Set{Symbol}(ast.args[1].args[i] for i in expanded_inert)
+        inert = Tuple(i for i in inert if params[i] in kept)
+        return _PRGroupBroadcastRule{positions,typeof(rule),typeof(expanded)}(rule, expanded), info, inert
     catch err
         err isa _PRIneligible || rethrow()
-        return nothing, err.reason
+        return nothing, err.reason, ()
     end
 end
 
@@ -4654,10 +4725,11 @@ function _pr_inline_plate_programs(ast::Expr, kernel, active_ports; tape_slot = 
             # The checked arm runs only for argument types its checks do not
             # prove, where a rule's `Float64` schedule never applies.
             checked && (push!(report, (reported(node.args[1]), _PR_CHECKED_ARM)); return node)
-            rule, info = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
+            rule, info, inert = _pr_rule_for(node.args[2], outer_active, kernel, lazy, constants)
             push!(report, (reported(node.args[1]), rule === nothing ? info : "rule"))
             rule === nothing && return node
-            operands = node.args[2].args[2:end]
+            operands = Any[i in inert ? Expr(:call, GlobalRef(EnzymeCore, :ignore_derivatives), a) : a
+                           for (i, a) in enumerate(node.args[2].args[2:end])]
             sites !== nothing &&
                 length(operands) < _PLATE_CALL_MAX_ARGUMENTS || return node
             allowed = sites.allowed === nothing ? Any : get(sites.allowed, ordinal[], Union{})
