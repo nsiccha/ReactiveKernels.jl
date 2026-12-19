@@ -167,6 +167,13 @@ end
 
 struct _UnsupportedConstructor <: Exception end
 
+# Marks a recipe capture whose value an earlier assembly step computes, such as
+# the prepared callee of an endpoint call in a lazy arm. The step that builds
+# the recipe reads it then.
+struct _StepCapture end
+_constructor_captures(fixed::NamedTuple, names::Tuple, values...) =
+    merge(fixed, NamedTuple{names}(values))
+
 # Julia gives some surface calls special lowering based on their syntax
 # (e.g. x^-1 selects literal_pow). Only lift arguments out of calls emitted
 # by the graph builder itself. Authored recipe bodies travel intact as inputs.
@@ -223,6 +230,7 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                 # Compile the closed leaf once. Each replay creates its own recipe.
                 return _constructor_input!(inputs, _kernel_compiled_source(NamedTuple(), f, mod))
             end
+            stepped = Symbol[]
             captured = if isempty(captures) && mode === :normal
                 NamedTuple()
             else
@@ -231,11 +239,18 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                 _kernel_source_native_scope(f.args[2]) && !_constructor_can_lift(f) &&
                     throw(_UnsupportedConstructor())
                 names = _kernel_free_ports(f, Set{Symbol}(keys(captures)))
-                NamedTuple{Tuple(names)}(Tuple(getfield(captures, name) for name in names))
+                fixed = Symbol[]
+                for name in names
+                    push!(getfield(captures, name) isa _StepCapture ? stepped : fixed, name)
+                end
+                NamedTuple{Tuple(fixed)}(Tuple(getfield(captures, name) for name in fixed))
             end
+            fields = _constructor_input!(inputs, captured)
+            isempty(stepped) ||
+                (fields = Expr(:call, GlobalRef(@__MODULE__, :_constructor_captures), fields,
+                               _constructor_input!(inputs, Tuple(stepped)), stepped...))
             return Expr(:call, GlobalRef(@__MODULE__, :_constructor_source),
-                        _constructor_input!(inputs, f), _constructor_input!(inputs, mod),
-                        _constructor_input!(inputs, captured))
+                        _constructor_input!(inputs, f), _constructor_input!(inputs, mod), fields)
         end
     end
     if x.head === :->
@@ -281,8 +296,8 @@ function _construction_steps(mod, form, cache)
 end
 
 function _construction_form(mod, construction, @nospecialize(captures::NamedTuple);
-                            strict=false, parameters=())
-    locals = _kernel_construction_locals!(Set{Symbol}(), construction)
+                            strict=false, parameters=(), prepared=())
+    locals = setdiff!(_kernel_construction_locals!(Set{Symbol}(), construction), prepared)
     operands = Any[]
     for name in parameters
         push!(locals, name)
@@ -290,7 +305,9 @@ function _construction_form(mod, construction, @nospecialize(captures::NamedTupl
     bindings = isempty(parameters) ? nothing :
         Any[Expr(:(=), name, _constructor_input!(operands, nothing)) for name in parameters]
     mode = strict ? :runtime : :normal
-    form = _constructor_form(construction, operands, locals, mod, mode, captures)
+    visible = isempty(prepared) ? captures :
+        merge(captures, NamedTuple{prepared}(map(_ -> _StepCapture(), prepared)))
+    form = _constructor_form(construction, operands, locals, mod, mode, visible)
     if !isempty(captures) || !isempty(parameters)
         bindings === nothing && (bindings = Any[])
         # Exact callees can also be bare construction values. Put their
@@ -307,9 +324,10 @@ end
 # expansion fits before executing any instruction: a throwing constructor
 # may already have read or changed caller state and must never be retried.
 function _construction_plan(mod, construction, @nospecialize(captures::NamedTuple);
-                            cache=nothing, strict=false, parameters=())
+                            cache=nothing, strict=false, parameters=(), prepared=())
     try
-        form, operands = _construction_form(mod, construction, captures; strict, parameters)
+        form, operands = _construction_form(mod, construction, captures;
+                                            strict, parameters, prepared)
         steps, local_count = _construction_steps(mod, form, cache)
         return (; steps, local_count, operands)
     catch err
@@ -404,7 +422,8 @@ function _runtime_kernel_object(parts, mod, bindings)
     end
     (_has_macrocall(spec_expr) || _has_macrocall(endpoints.body)) && _runtime_macro_error()
     plan = _construction_plan(mod, endpoints.body, bindings;
-                              strict = true, parameters = endpoints.parameters)
+                              strict = true, parameters = endpoints.parameters,
+                              prepared = endpoints.prepared)
     builder = _RuntimeEndpointBuilder(plan.steps, plan.local_count, plan.operands)
     templates = _KernelEndpointTemplates(endpoints.binding_names, endpoints.method_names,
                                          endpoints.method_args, builder)

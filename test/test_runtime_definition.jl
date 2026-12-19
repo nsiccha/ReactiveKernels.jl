@@ -213,6 +213,35 @@ end
     @test !isdefined(Provider, :scaled)
 end
 
+@testset "a runtime endpoint reads other endpoints as the macro's does" begin
+    inverse = kernel_from_expr(:(shift(loc) = begin
+        shifted(x) = x - loc
+        inv(shifted, z) = z + loc
+        back(p) = inv(shifted, p)
+        lazy(p) = p > 0 ? inv(shifted, p) : 0.0
+    end); mod = Provider)
+    @test prepare(inverse.back)(1.0, 5.0) == 6.0
+    @test prepare(inverse.lazy)(1.0, 5.0) == 6.0
+    @test prepare(inverse.lazy)(1.0, -5.0) == 0.0
+
+    child = kernel_from_expr(:(child(x, gain) = begin
+        scaled = gain * x
+        value() = scaled
+    end); mod = Provider)
+    parent = kernel_from_expr(:(parent(x, gain) = begin
+        moved = x + 1.0
+        twice() = 2 * child(moved, gain).value()
+        sibling() = twice() + moved
+        plus(delta) = scale * moved + delta
+        guarded(delta) = delta > 0 ? plus(2 * delta) + twice() : moved
+    end); mod = Provider, bindings = (; child, scale = 3.0))
+    @test prepare(parent.twice)(3.0, 2.0) == 16.0
+    @test prepare(parent.sibling)(3.0, 2.0) == 20.0
+    # A callee read inside a branch is prepared once per build and captured.
+    @test prepare(parent.guarded)(3.0, 2.0, 1.0) == 30.0
+    @test prepare(parent.guarded)(3.0, 2.0, -1.0) == 4.0
+end
+
 @testset "unsupported runtime syntax never falls back to evaluation" begin
     before = RK._construction_evaluations()
     # RK consumes graph annotations as syntax. Neither a recipe nor a default

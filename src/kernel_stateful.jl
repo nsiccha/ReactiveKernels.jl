@@ -641,6 +641,8 @@ _kernel_bound_endpoint(bindings, root, method) =
 
 _kernel_endpoint_output_type(spec::KernelSpec) = valtype(only(outputs(spec)))
 
+_kernel_inverse_endpoint(endpoint::KernelSpec, have, want) = extract(endpoint; have, want)
+
 function _kernel_endpoint_binding_spec!(st::_KernelEndpointBuildState,
                                         root::Symbol, method::Symbol)
     key = (root, method)
@@ -694,13 +696,9 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             target = args[1]
             value = args[2]
             input_name, input_type = st.inverse_targets[target::Symbol]
-            inverse_spec() = Expr(:call, GlobalRef(@__MODULE__, :extract),
-                Expr(:parameters,
-                     Expr(:kw, :have, Expr(:tuple,
-                         (QuoteNode(n) for n in st.residual_owner_names)...,
-                         QuoteNode(target))),
-                     Expr(:kw, :want, QuoteNode(input_name))),
-                st.endpoint_vars[target::Symbol])
+            inverse_spec() = Expr(:call, GlobalRef(@__MODULE__, :_kernel_inverse_endpoint),
+                st.endpoint_vars[target::Symbol],
+                QuoteNode((st.residual_owner_names..., target)), QuoteNode(input_name))
             in_place && return _kernel_endpoint_in_place_call!(
                 st, (:inv, target), Symbol("inv(", target, ")"), inverse_spec,
                 Any[st.residual_owner_names...; value], scoped)
@@ -978,6 +976,9 @@ function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
     arg_meta = _tuple(m.name => _tuple(first.(endpoint_formals[m.name])) for m in endpoints)
     (; binding_names = _tuple(binding_names), method_names = _tuple(m.name for m in endpoints),
        method_args = arg_meta, parameters = (owner_var, bindings_var),
+       # Locals the endpoints' recipes read. Each is assigned once, before its
+       # first reader.
+       prepared = _tuple(state.arm_children[key][1] for key in prepared_children),
        body = Expr(:block, builder_body...))
 end
 
