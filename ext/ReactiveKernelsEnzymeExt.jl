@@ -765,6 +765,7 @@ function __init__()
     _STRUCTURED_GRADIENT_INPLACE[] = _structured_gradient_inplace()
     _OVERWRITTEN_REACHABLE_DATA[] = _overwritten_reachable_data()
     ReactiveKernels._PR_INDEX_RUN_REFUSAL[] = _index_run_refusal()
+    ReactiveKernels._PR_INERT_REFUSAL[] = _inert_operand_refusal()
     ReactiveKernels._DERIVATIVE_REPORTER[] =
         _derivative_report_available() ? _enzyme_derivative_report : missing
     ReactiveKernels._DERIVATIVE_REPORT_REACHABILITY[] =
@@ -1137,6 +1138,16 @@ function _index_run_refusal()
     isdefined(Enzyme, :has_dogfood_repair) &&
         Enzyme.has_dogfood_repair(:unchanged_custom_rule_roots) && return nothing
     _INDEX_RUN_ROOTS_REFUSAL
+end
+
+# A generated plate rule receives an operand its reverse never differentiates
+# through `EnzymeCore.ignore_derivatives` (`_PR_INERT_REFUSAL`). Enzyme 0.13.81
+# added it, together with the compiler pass that removes its call (Enzyme
+# commit 8a2fa2ed, which also requires EnzymeCore 0.8.14).
+function _inert_operand_refusal()
+    pkgversion(Enzyme) >= v"0.13.81" && isdefined(Enzyme.EnzymeCore, :ignore_derivatives) &&
+        return nothing
+    "Enzyme $(pkgversion(Enzyme)) has no `ignore_derivatives` (Enzyme 0.13.81)"
 end
 
 # The one-pass tape is one `Vector{Float64}` holding the batched operands'

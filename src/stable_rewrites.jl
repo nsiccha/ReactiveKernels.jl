@@ -1425,7 +1425,7 @@ function _rw_plate_expr(ex, plate, ctx, env)
     end
     result = plate.replace(rewritten)
     isempty(loop.prelude) && return result
-    isempty(loop.versions) || (result = _rw_versioned_loop(result, ex, loop.versions, ctx))
+    isempty(loop.versions) || (result = _rw_versioned_loop(result, ex, loop, ctx))
     has_cells = Expr(:call, GlobalRef(Base, :!), Expr(:call, GlobalRef(Base, :isempty),
         Expr(:call, GlobalRef(Base, :CartesianIndices), plate.axes)))
     Expr(:if, has_cells, Expr(:block, loop.prelude..., result))
@@ -1535,7 +1535,9 @@ end
 # (`_plate_direct_local`): a name assigned in both copies would no longer be
 # one definition. A name the program also assigns or reads outside the loop
 # (its running total, a flag declared above it) is the same in both copies.
-function _rw_versioned_loop(result, original, versions, ctx::_RwContext)
+function _rw_versioned_loop(result, original, loop::_RwLoop, ctx::_RwContext)
+    versions = loop.versions
+    calls = Dict{Symbol,Any}(name => call for (call, name) in loop.scales)
     own_counts = _rw_count!(Dict{Symbol,Int}(), original)
     own_reads = _rw_reads!(Dict{Symbol,Int}(), original)
     mapping = Dict{Symbol,Any}()
@@ -1549,9 +1551,26 @@ function _rw_versioned_loop(result, original, versions, ctx::_RwContext)
     foreach(((operand, _),) -> mapping[operand] = nothing, versions)
     ok = foldl((a, b) -> Expr(:&&, a, b),
                Any[Expr(:call, _rw_helper(:_rk_part_ok), part) for (_, part) in versions])
-    fast = Expr(:block, Any[Expr(:(=), operand, Expr(:call, _rw_helper(:_rk_part_scale), part))
+    fast = Expr(:block, Any[Expr(:(=), operand, _rw_part_value(get(calls, part, nothing), part))
                             for (operand, part) in versions]..., result)
     Expr(:if, ok, fast, Expr(:block, _substitute_symbols(result, mapping)))
+end
+
+# What the copy where every part is finite reads for the part `part = call`:
+# the reciprocal the call's operands give, which there equals the part's
+# scale bit for bit (`_rk_finite_exp`) and is a stable helper the generated
+# plate reverse expands (`_RK_STABLE_HELPERS`). It is computed only in that
+# copy, so reverse mode never multiplies an overflowed exponential by a zero
+# adjoint. `_rk_part_scale(part)` for any other part.
+function _rw_part_value(call, part::Symbol)
+    if Meta.isexpr(call, :call)
+        f = call.args[1]
+        f == _rw_helper(:_rk_div_by_unit_scale) &&
+            return Expr(:call, _rw_helper(:_rk_div_by_unit_inv), call.args[2:end]...)
+        f == _rw_helper(:_rk_div_by_finite_scale) &&
+            return Expr(:call, _rw_helper(:_rk_div_by_scale), call.args[2:end]...)
+    end
+    Expr(:call, _rw_helper(:_rk_part_scale), part)
 end
 
 # An operand of such a part as the prelude reads it: a literal, a constant, a

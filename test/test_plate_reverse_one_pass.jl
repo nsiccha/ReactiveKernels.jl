@@ -675,13 +675,30 @@ const crossed = @rkppl begin
     mu = a .+ x .+ sd .* z[group] .+ sd2 .* w[group2]
     y .~ Normal.(mu, sigma)
 end
+# Likelihoods whose cells divide by their scale. A scale `sigma ~
+# Exponential(1)`, as in `crossed`, is a lazy denominator `c * exp(u)`: its
+# cells multiply by one reciprocal per evaluation, and their sweep reads no
+# quotient to certify. A scale of another form, here `0.25 + s * s`, stays a
+# quotient in every cell.
+const crossed_quotient = @rkppl begin
+    a ~ Normal(0, 5)
+    sd ~ Exponential(1)
+    sd2 ~ Exponential(1)
+    s ~ Exponential(1)
+    z[1:J] .~ Normal.(0, 1)
+    w[1:J2] .~ Normal.(0, 1)
+    sigma = 0.25 + s * s
+    mu = a .+ x .+ sd .* z[group] .+ sd2 .* w[group2]
+    y .~ Normal.(mu, sigma)
+end
 const two_slopes = @rkppl begin
     a ~ Normal(0, 5)
     b ~ Normal(0, 2)
     c ~ Normal(0, 2)
-    sigma ~ Exponential(1)
+    s ~ Exponential(1)
     tau ~ Exponential(1)
     z[1:J] .~ Normal.(0, tau)
+    sigma = 0.25 + s * s
     mu = a .+ b .* x .+ c .* w .+ z[group]
     y .~ Normal.(mu, sigma)
 end
@@ -760,8 +777,8 @@ end
     @test count(slot -> J <= length(slot.tape) < empty, slots) == 2
 end
 
-# The crossed likelihood divides by its shared scale, so its sweep certifies
-# the exponent range of what it reads. The covariate and the responses are
+# A crossed likelihood that divides each cell by its shared scale
+# (`crossed_quotient`) certifies the exponent range of what its sweep reads. The covariate and the responses are
 # bound data, the same at every call of one preparation: their ranges are
 # measured at its first call and kept in the rule call's tape slot. Another
 # binding has a preparation and a slot of its own.
@@ -775,7 +792,7 @@ end
     # The names are the function's own: an assignment to a name of the
     # testset would rebind that one.
     function prepared(y)
-        local plan = ScheduleModels.crossed(; group, group2, J, J2, x) | (; y)
+        local plan = ScheduleModels.crossed_quotient(; group, group2, J, J2, x) | (; y)
         local built = build_kernel(plan)
         local point = [0.1 * sin(i) for i in 1:built.layout.total]
         local ordinary = with_plate_reverse(false) do
@@ -862,6 +879,16 @@ gathered_call(rule, z, index, s, site) = rule(view(z, index), s, site)
     small, large = index[1:2], index
     operands(ids) = (view(z, ids), 0.6, slot)
     @test RK._pr_rule_applies(joint, operands(small), RK._PRObserveSchedule(selected, 1))
+    # A program can take the kernel's callables as an operand. The probe's end
+    # in its recorder, which the clean program's do not: the recorded call
+    # signature is the clean one.
+    let callables = (sin, cos), recorded = Type[Union{}]
+        probe = RK._PRObserveSchedule((callables..., recorded), 1)
+        clean = (view(z, small), 0.6, callables, slot)
+        @test RK._pr_schedule_matches(probe, joint, (view(z, small), 0.6, (callables..., recorded), slot))
+        @test RK._pr_schedule_matches(only(recorded), joint, clean)
+        @test !RK._pr_schedule_matches(only(recorded), joint, (view(z, small), 0.6, (sin, tan), slot))
+    end
     for (ids, accepts) in ((small, true), (large, false), (small, true))
         @test RK._pr_rule_applies(joint, operands(ids))
         @test RK._pr_rule_applies(joint, operands(ids), only(selected)) == accepts
