@@ -624,6 +624,62 @@ end
     end
 end
 
+# A splat passes the view itself, and `similar` makes an array of its own.
+@traceable function write_then_sum(w, v)
+    w[1] = 50.0
+    return sum(v)
+end
+@kernel splat_range(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        write_then_sum((a, w)...) + sum(w)
+    end
+end
+@kernel splat_gather(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, [1, 2])
+        write_then_sum((a, w)...) + sum(w)
+    end
+end
+@kernel similar_rebound(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        a = similar(a)
+        a .= 7.0
+        sum(w) + sum(a)
+    end
+end
+
+# `depth` loops, one in another, that each take a view, read it and one from
+# outside the nest after the loops within, and then write the parent of both.
+function view_nest(name, depth)
+    body = ""
+    for level in depth:-1:1
+        body = """
+        for i$level in 1:2
+            w$level = view(a, [1, 2])
+            $body
+            s += sum(w$level) + sum(w)
+            a[1] += 0.25
+        end"""
+    end
+    Core.eval(@__MODULE__, Meta.parse("""
+    @kernel $name(x::V) = begin
+        y = begin
+            a = copy(x)
+            w = view(a, [2, 1])
+            s = 0.0
+            $body
+            s
+        end
+    end"""))
+end
+view_nest(:view_nest_3, 3)
+view_nest(:view_nest_16, 16)
+
 const STALE = "read after a write"
 const LOOPED = "a loop reads a view and writes its parent"
 const REASSIGNED = "read after a loop or an arm assigned the name of its parent another array"
@@ -691,6 +747,10 @@ const CASES = [
     (:left_in_the_middle,     STALE,                         STALE),
     (:written_through_a_later_name, "alias assignment",      nothing),
     (:unrelated_writes,       nothing,                       nothing),
+    (:splat_range,            TUPLE,                         nothing),
+    (:splat_gather,           TUPLE,                         "also passed a view of it"),
+    (:similar_rebound,        nothing,                       nothing),
+    (:view_nest_3,            nothing,                       nothing),
 ]
 kernel(name) = getglobal(CppViewWriteTests, name)
 const INPUTS = ([1.0, 2.0, 3.0], [-0.5, 4.0, 0.25], [2.0, -3.5, 1.5])
@@ -782,6 +842,15 @@ end
     source = cpp_source(read_only_views; want = :y, runtime)
     @test count("rk_current_view", source) == 0
     @test count("rk_current_view", cpp_source(gather_view; want = :y, runtime)) > 0
+end
+
+# Each loop of a nest is lowered a few times, not twice as often as the loop
+# around it, which lowered the innermost of these 2^16 times.
+@testset "views in a deep loop nest are settled together: $runtime" for runtime in (:exceptions, :portable)
+    elapsed = @elapsed deep = cpp_source(view_nest_16; want = :y, runtime)
+    @test elapsed < 10
+    # Each level's write, once.
+    @test count("0.25", deep) == 16
 end
 
 # Ordinary derivatives through a view and a write to its parent.

@@ -113,7 +113,7 @@ raise `CppEmissionError`.
 ## What a view reads after a write to its parent
 
 As in Julia, a view sees a later write to its parent, in both runtimes
-(0.2.140+; before, the exception runtime's views and every `view(v, idx)`
+(0.2.145+; before, the exception runtime's views and every `view(v, idx)`
 kept the old entries without an error):
 
 ```julia
