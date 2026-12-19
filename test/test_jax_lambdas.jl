@@ -503,4 +503,60 @@ end
     end
 end
 
+# A `let` owns the names it binds and those it declares `local`; an assignment
+# to any other local of the function around it outlives the block.
+module LetScopes
+using ReactiveKernels
+@kernel reassigned(xs::Vector{Float64}) = begin
+    total = begin y = sum(xs); let k = 3.0; y = k * y; end; y end
+    return total
+end
+@kernel in_do_block(xs::Vector{Float64}) = begin
+    total = sum(map(xs) do v; y = v; let k = 3.0; y = k * y; end; y; end)
+    return total
+end
+@kernel nested(xs::Vector{Float64}) = begin
+    total = begin
+        y = sum(xs); z = 1.0
+        let k = 2.0
+            let y = 10.0; z = y + k; end
+            y += z
+        end
+        y * z
+    end
+    return total
+end
+@kernel owned(xs::Vector{Float64}) = begin
+    total = begin
+        y = sum(xs); z = 1.0
+        w = let y = 2y; local z; z = y + 1; y += z; y end
+        w + 10y + 100z
+    end
+    return total
+end
+@kernel header_value(xs::Vector{Float64}) = begin
+    total = begin y = sum(xs); w = let k = (y = 2y; y), y = 5.0; k + y end; w + 10y end
+    return total
+end
+@kernel array_write(xs::Vector{Float64}) = begin
+    total = begin a = 2 .* xs; let k = 3.0; a[1] = k; end; sum(a) end
+    return total
+end
+end
+
+@testset "a let keeps assignments to the locals around it" begin
+    xs = [-2.0, 3.0, 4.0]
+    s = sum(xs)
+    for (spec, expected) in ((LetScopes.reassigned, 3s), (LetScopes.in_do_block, 3s),
+                             (LetScopes.nested, (s + 12) * 12),
+                             (LetScopes.owned, (4s + 1) + 10s + 100),
+                             (LetScopes.header_value, (2s + 5) + 20s),
+                             (LetScopes.array_write, 2s + 4 + 3))
+        source = jax_source(spec; have = :xs, want = :total)
+        @test prepare(spec)(xs) == expected
+        rk_jax_available() &&
+            @test rk_jax_evaluate(source, :kernel, (xs,)).value ≈ expected
+    end
+end
+
 end # module JAXLambdaTests
