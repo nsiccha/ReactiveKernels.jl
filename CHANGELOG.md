@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.148
+
+- `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++
+  runtimes, as `view(v, 1:length(v))`. A vector read as one row,
+  `reshape(view(v, :), 1, length(v))`, translates too. Before, the `:` raised
+  `CppEmissionError`. See [C++ arrays](docs/src/cpp-arrays.md).
+
 ## 0.2.147
 
 - `cpp_source` and `cpp_entry` translate
