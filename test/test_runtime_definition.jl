@@ -139,6 +139,80 @@ end
     @test derivative(positive.kernel, -4.0) == -1.0
 end
 
+@kernel reference_child(data, gain) = begin
+    values = ReactiveKernels.scan(data; init = 0.0) do carry, value
+        next = carry + gain * value
+        (next, next)
+    end
+    locations() = values
+end
+
+@kernel reference_entry(data, gain) = begin
+    values = reference_child(data, gain).locations()
+    return values
+end
+
+function immediate_object(definition, adapter, data, gain)
+    before = RK._construction_evaluations()
+    world = Base.get_world_counter()
+    child = build_kernel(definition; mod = @__MODULE__)
+    entry = build_kernel(adapter; mod = Provider, bindings = (; child))
+    kernel = prepare(entry)
+    values = kernel(data, gain)
+    total = prepare(build_kernel(:(total(data, gain) = sum(entry(data, gain)));
+                                 mod = Provider, bindings = (; entry)))
+    @test Base.get_world_counter() == world
+    @test RK._construction_evaluations() == before
+    gradient = only(Enzyme.autodiff(Enzyme.Reverse, total, Enzyme.Active,
+                                    Enzyme.Const(data), Enzyme.Active(gain)))
+    (; child, entry, values, gradient)
+end
+
+@testset "build_kernel splices a runtime object's endpoint in the same world" begin
+    definition = :(accumulated(data, gain) = begin
+        values = ReactiveKernels.scan(data; init = 0.0) do carry, value
+            next = carry + gain * value
+            (next, next)
+        end
+        locations() = values
+    end)
+    adapter = :(entry(data, gain) = begin
+        values = child(data, gain).locations()
+        return values
+    end)
+    data = [1.0, 2.0, 3.0]
+    result = immediate_object(definition, adapter, data, 0.5)
+    @test result.entry isa KernelSpec
+    @test result.values == prepare(reference_entry)(data, 0.5) == [0.5, 1.5, 3.0]
+    @test result.gradient == (nothing, 10.0)
+    @test prepare(result.child.locations)(data, 0.5) == result.values
+    @test !isdefined(@__MODULE__, :accumulated)
+    @test !isdefined(Provider, :entry)
+    @test_throws ArgumentError KernelSpec(definition; mod = @__MODULE__)
+end
+
+@testset "runtime object captures are per build, distinct from child ports" begin
+    definition = :(scaled(input) = begin
+        base = input * scale
+        value() = base + offset
+        function shifted(delta)
+            value() + delta
+        end
+    end)
+    make(scale, offset) = build_kernel(definition; mod = Provider, bindings = (; scale, offset))
+    first_object = make(2.0, 3.0)
+    second_object = make(4.0, 5.0)
+    @test prepare(second_object.value)(2.0) == 13.0
+    @test prepare(first_object.value)(2.0) == 7.0
+    @test prepare(first_object.shifted)(2.0, 4.0) == 11.0
+    wrapper = build_kernel(:(wrapper(source, input) = begin
+        output() = source.value(input) + offset
+    end); mod = Provider, bindings = (; offset = 10.0))
+    @test prepare(wrapper(first_object).output)(2.0) == 17.0
+    @test prepare(wrapper(second_object).output)(2.0) == 23.0
+    @test !isdefined(Provider, :scaled)
+end
+
 @testset "unsupported runtime syntax never falls back to evaluation" begin
     before = RK._construction_evaluations()
     # RK consumes graph annotations as syntax. Neither a recipe nor a default
@@ -156,6 +230,11 @@ end
     end
     @test_throws ArgumentError KernelSpec(:(score(x) = try x catch; y end);
                                           mod = Provider, bindings = (; y = 1))
+    for definition in (:(score(input) = begin output() = @touch() end),
+                       :(score(input) = begin base = @touch(); output() = base end),
+                       :(score(input) = begin output() = try input catch; 0 end end))
+        @test_throws ArgumentError build_kernel(definition; mod = Provider)
+    end
     @test RK._construction_evaluations() == before
     @test iszero(Provider.expansions[])
     @test !isdefined(Provider, :score)

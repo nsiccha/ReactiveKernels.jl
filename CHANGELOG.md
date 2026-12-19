@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.140
+
+- `build_kernel(definition; mod, bindings)` builds either a function graph or
+  a pure object with named endpoints from a Julia expression, without installing
+  definitions. Pass the object as a binding to splice `child(x).value()` into
+  another graph. `KernelSpec(definition; mod, bindings)` still requires a
+  function graph.
+
 ## 0.2.139
 
 - Binding data to a plate preserves the values and prepared kernels captured
