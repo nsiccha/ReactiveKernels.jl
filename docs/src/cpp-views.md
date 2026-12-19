@@ -1,0 +1,82 @@
+# C++ views
+
+In generated C++, a view sees a later write to its parent, as in Julia, in both
+runtimes (0.2.145 and later):
+
+```@example views
+using ReactiveKernels
+
+@kernel reread(x::Vector{Float64}) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        a[1] = 100.0
+        sum(w)
+    end
+end
+
+source = cpp_source(reread; want = :y, name = :reread, runtime = :portable)
+prepare(reread; want = :y)([1.0, 2.0, 3.0])
+```
+
+Before 0.2.145, the exception runtime's views and every `view(v, idx)` kept the
+old entries without an error.
+
+A view of a range, `view(v, a:b)`, or of a matrix column or its run,
+`view(A, :, j)` or `view(A, a:b, j)`, points into its parent. A helper, a
+closure or a conditional that holds one sees the write too. A view at integer
+positions, `view(v, idx)`, copies its entries and takes them again where it is
+read after a write to `v` or `idx`, in a loop too. Only such reads copy again.
+
+## Reads that are refused
+
+A read that would miss a write raises a `CppEmissionError` that names the local
+or port:
+
+```@example views
+@kernel chosen(x::Vector{Float64}) = begin
+    y = begin
+        a = copy(x)
+        w = x[3] > 0 ? view(a, [1, 2]) : view(a, [2, 3])
+        a[1] = 100.0
+        sum(w)
+    end
+end
+
+try
+    cpp_source(chosen; want = :y, name = :chosen)
+catch err
+    println(sprint(showerror, err))
+end
+```
+
+This happens where a `view(v, idx)`
+
+- is chosen by a conditional, returned by a helper, or kept in a tuple or a
+  port, and is read after the write;
+- may be in a local that an arm or a loop assigned another view, and is read
+  after the write; a loop that takes the view again after each write, before
+  the next read, translates;
+- is what a `for` loop runs over while its body writes `v`, or is read in a
+  comprehension whose element writes `v`;
+- is passed, in the portable runtime, to a function that also receives `v` and
+  writes it.
+
+In the exception runtime the same holds for a range view in a local that is
+assigned more than once, and for one where the other arm of its conditional, or
+another `return` of its helper, gives a new array: there the value is a copy.
+
+To keep the old entries, write `copy(view(v, idx))`. A `push!` onto a viewed
+vector is [refused](cpp-growth.md#One-name-while-it-grows).
+
+## Views that outlive their parent's name
+
+A view of an array made in a helper, a `let` or a block may be returned from it.
+The portable runtime keeps every array until the call ends. The exception
+runtime returns a copy, which no later write could reach.
+
+A view also keeps reading its parent after the parent's name is assigned another
+array. The exception is a loop or an arm that assigns a name from outside it:
+the exception runtime has then freed the first array, so a view of it that is
+read after that raises `CppEmissionError`. Copy the view, or give the new array
+its own name.

@@ -35,7 +35,7 @@ are recorded in the git history only.
   `cpp_source` raises a `CppEmissionError` that names the local or port;
   `copy(view(v, idx))` keeps the old entries. The exception runtime also refuses
   a view read after a loop or an arm assigned its parent's name another array,
-  as it has freed the first. See [C++ arrays](docs/src/cpp-arrays.md).
+  as it has freed the first. See [C++ views](docs/src/cpp-views.md).
 
 ## 0.2.148
 

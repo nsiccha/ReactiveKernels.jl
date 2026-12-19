@@ -104,55 +104,12 @@ does a Boolean vector, which selects the entries where it is `true`:
 versions exchanged the axes of a result that keeps both, as `B'[rows, :]`).
 `view(v, a:b)` (0.1.552+), a matrix column or its run, `view(A, :, j)` or
 `view(A, a:b, j)` (0.2.132+), and `view(v, idx)` at integer positions are
-read-only: writing through one raises `CppEmissionError`. An index
+read-only: writing through one raises `CppEmissionError`. A view sees later
+writes to its parent ([C++ views](cpp-views.md)). An index
 outside the array is the bounds error (status 3, or `std::out_of_range`); an
 empty range reads nothing. `view(v, :)` (0.2.148+) is `view(v, 1:length(v))`.
 Other views, a Boolean matrix as an index and writes at positions or a mask
 raise `CppEmissionError`.
-
-## What a view reads after a write to its parent
-
-As in Julia, a view sees a later write to its parent, in both runtimes
-(0.2.145+; before, the exception runtime's views and every `view(v, idx)`
-kept the old entries without an error):
-
-```julia
-a = x .* 1.0
-w = view(a, 1:2)
-a[1] = 100.0
-sum(w)            # 100.0 + x[2]
-```
-
-A view of a range or a column points into its parent, so a helper, a closure
-or a conditional that holds it sees the write too. `view(v, idx)` copies its
-entries and takes them again where it is read after a write to `v` or `idx`,
-in a loop too. Only such reads copy again. A read that would miss a write
-instead raises a `CppEmissionError` that names the local or port. It does so
-where a `view(v, idx)`
-
-- is chosen by a conditional, returned by a helper, or kept in a tuple or a
-  port, and is read after the write;
-- may be in a local that an arm or a loop assigned another view, and is read
-  after the write; a loop that takes the view again after each write, before
-  the next read, translates;
-- is what a `for` loop runs over while its body writes `v`, or is read in a
-  comprehension whose element writes `v`;
-- is passed, in the portable runtime, to a function that also receives `v` and
-  writes it.
-
-In the exception runtime the same holds for a range view in a local that is
-assigned more than once, and for one where the other arm of its conditional, or
-another `return` of its helper, gives a new array: there the value is a copy. To
-keep the old entries, write `copy(view(v, idx))`.
-
-A view of an array made in a helper, a `let` or a block may be returned from it.
-The portable runtime keeps every array until the call ends. The exception
-runtime returns a copy, which no later write could reach. A view also keeps
-reading its parent after the parent's name is assigned another array. Only where
-a loop or an arm assigns a name from outside it has the exception runtime freed
-the first array, so a view of it that is read after that raises
-`CppEmissionError`; copy the view or give the new array its own name.
-A `push!` onto a viewed vector is [refused](cpp-growth.md#One-name-while-it-grows).
 
 ## Plates over arrays and tuples
 
