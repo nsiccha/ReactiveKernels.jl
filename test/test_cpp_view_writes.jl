@@ -240,6 +240,28 @@ end
         sum(w)
     end
 end
+# The column and the array assigned read the parent that the name then leaves.
+@kernel rebound_matrix(x::V) = begin
+    y = begin
+        B = reshape(x .* 1.0, 3, 1) .+ 0.0
+        w = view(B, :, 1)
+        B = B .* w[2]
+        B[1, 1] = 50.0
+        B = B .+ 1.0
+        sum(w) + 10.0 * sum(B)
+    end
+end
+@kernel rebound_in_an_arm(x::V) = begin
+    y = begin
+        a = copy(x)
+        w = view(a, 1:2)
+        if x[1] > 0
+            a = x .* 2.0
+            a[2] = 9.0
+        end
+        sum(w) + a[2]
+    end
+end
 @kernel rebound_gather(x::V) = begin
     y = begin
         a = copy(x)
@@ -604,7 +626,7 @@ end
 
 const STALE = "read after a write"
 const LOOPED = "a loop reads a view and writes its parent"
-const REASSIGNED = "read after the name of its parent was assigned another array"
+const REASSIGNED = "read after a loop or an arm assigned the name of its parent another array"
 const TUPLE = "tuples containing arrays"
 # Each program with the message that each runtime refuses it with, or
 # `nothing` where it translates.
@@ -635,7 +657,9 @@ const CASES = [
     (:escaped_port,           nothing,                       nothing),
     (:escaped_either,         nothing,                       nothing),
     (:temporary_parent,       nothing,                       nothing),
-    (:rebound_parent,         REASSIGNED,                    nothing),
+    (:rebound_parent,         nothing,                       nothing),
+    (:rebound_matrix,         nothing,                       nothing),
+    (:rebound_in_an_arm,      REASSIGNED,                    nothing),
     (:rebound_gather,         nothing,                       nothing),
     (:temporary_in_loop,      nothing,                       nothing),
     (:loop_reads_then_writes, nothing,                       nothing),

@@ -147,9 +147,11 @@ keep the old entries, write `copy(view(v, idx))`.
 
 A view of an array made in a helper, a `let` or a block may be returned from it.
 The portable runtime keeps every array until the call ends. The exception
-runtime returns a copy, which no later write could reach. It frees an array
-whose name is assigned another one, so a view of the first that is read after
-that raises `CppEmissionError`; copy the view or give the new array its own name.
+runtime returns a copy, which no later write could reach. A view also keeps
+reading its parent after the parent's name is assigned another array. Only where
+a loop or an arm assigns a name from outside it has the exception runtime freed
+the first array, so a view of it that is read after that raises
+`CppEmissionError`; copy the view or give the new array its own name.
 A `push!` onto a viewed vector is [refused](cpp-growth.md#One-name-while-it-grows).
 
 ## Plates over arrays and tuples

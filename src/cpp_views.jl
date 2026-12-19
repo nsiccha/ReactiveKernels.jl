@@ -14,9 +14,11 @@
 # The exception runtime's arrays are `std::vector`s, whose storage ends with
 # their C++ scope, or where their name is assigned another array. Julia's view
 # keeps its parent alive. There a view whose parent ends with a body is copied
-# as it leaves the body, where no later write can reach the parent, and a view
-# read after its parent's name was assigned another array is refused. The
-# portable runtime keeps every array until the call ends.
+# as it leaves the body, where no later write can reach the parent. Where the
+# block that declares the parent assigns its name another array, the first one
+# moves to a local of its own (`_cpp_keep_parent!`); where a loop or an arm does,
+# a view read after that is refused. The portable runtime keeps every array
+# until the call ends.
 #
 # All of this follows C++ names. Each local that the emitter declares records,
 # as it is declared, what the code that initializes it holds (`_CppHeld`): the
@@ -323,12 +325,12 @@ function _cpp_wrote!(ctx, code)
 end
 # The local `name` is assigned another array. A view is taken again through its
 # name no longer, and the exception runtime's view of the array it held points to
-# storage that has ended.
-function _cpp_rebound!(ctx, name, own)
+# storage that has ended, unless that was `kept`.
+function _cpp_rebound!(ctx, name, own; kept = false)
     views = ctx.ownership.views
     foreach(view -> _cpp_cut!(views, view), get(views.through, name, ()))
     filter!(entry -> !occursin(name, first(entry)), views.again)
-    _cpp_is_portable(ctx) && return nothing
+    (kept || _cpp_is_portable(ctx)) && return nothing
     for view in get(views.roots, own, ())
         view.copied || _cpp_lose!(views, view)
     end
@@ -400,9 +402,9 @@ function _cpp_stale_error(ctx, name, views)
     any(view -> view.copied, views) && _cpp_error(ctx, shown, " is a view, or holds one, read after a write to ",
         "its parent or its positions; this translation holds a copy of its entries here, which misses the write. ",
         "Read it before the write, take the view again after it, or copy it (`copy(view(…))`) to keep the old entries")
-    _cpp_error(ctx, shown, " is read after the name of its parent was assigned another array; Julia's view keeps ",
-        "the old array, which the exception runtime has freed. Copy the view (`copy(view(…))`), give the new ",
-        "array another name, or use `runtime = :portable`, which keeps it")
+    _cpp_error(ctx, shown, " is read after a loop or an arm assigned the name of its parent another array; Julia's ",
+        "view keeps the old array, which the exception runtime has freed. Copy the view (`copy(view(…))`), give ",
+        "the new array another name, or use `runtime = :portable`, which keeps it")
 end
 
 # A loop's body runs any number of times, and each run starts with what held
@@ -725,11 +727,15 @@ function _cpp_note_assigned!(ctx, name, old, value, text)
     holds(own) = alone ? _CppHeld(storage = Set([own]), names = Set([old.code])) :
         _cpp_local_held(ctx, old.code, own, false, text)
     before = binding.own
+    kept = false
     if binding.block === ctx.lines
         # The block that declares the local assigns it: it holds another array.
         own = string(old.code, '#', views.count += 1)
         views.made[own] = binding.order
-        binding.own, binding.held, binding.latest = own, holds(own), nothing
+        held = holds(own)
+        kept = _cpp_parent_read(ctx, before, name)
+        kept && (text = _cpp_keep_parent!(ctx, old.code, text))
+        binding.own, binding.held, binding.latest = own, held, nothing
         binding.port = false
     else
         # An arm or a loop's body, which may not run.
@@ -742,8 +748,26 @@ function _cpp_note_assigned!(ctx, name, old, value, text)
     for other in get(views.references, old.code, ())
         other.held = _cpp_named(_cpp_either_held([other.held, binding.held]), other.held.names; view = nothing)
     end
-    _cpp_rebound!(ctx, old.code, before)
+    _cpp_rebound!(ctx, old.code, before; kept)
     text
+end
+# Whether a local other than `name` holds a view that points into `array` in the
+# exception runtime, which frees an array with the local that holds it.
+function _cpp_parent_read(ctx, array, name)
+    views = ctx.ownership.views
+    pointing = filter(view -> view.current && !view.copied, get(views.roots, array, _CppTakenView[]))
+    !_cpp_is_portable(ctx) && !isempty(pointing) && any(ctx.locals) do (other, value)
+        other !== name && value isa _CppValue && _cpp_lasting_name(other) && value.T isa Type &&
+            _cpp_holds_array(value.T) && !isdisjoint(_cpp_trace(ctx, value.code).taken, pointing)
+    end
+end
+# Moves the array that `code` holds to a local of its own, which leaves its
+# entries where they are, after the assigned value is computed. Returns that value.
+function _cpp_keep_parent!(ctx, code, text)
+    next, parent = _cpp_name!(ctx, :assigned), _cpp_name!(ctx, :viewed)
+    _cpp_line!(ctx, "auto $next = $text;")
+    _cpp_line!(ctx, "auto $parent = std::move($code);")
+    "std::move($next)"
 end
 
 # What a call of a C++ function of its own does to its arguments' views: the
