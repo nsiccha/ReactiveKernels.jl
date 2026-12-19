@@ -127,6 +127,10 @@ end
     @test isempty(kernel(Float64[]))
     append!(weights, ones(32))
     @test kernel(fill(2.0, 32)) == fill(2.0, 32)
+    block = prepare(KernelSpec(:(weighted(xs::Vector{Float64}) =
+        map(eachindex(xs)) do i; weights[i] * xs[i]; end);
+        mod = Provider, bindings = (; weights)))
+    @test block([4.0, 8.0]) == [4.0, 8.0]
     @test RK._construction_evaluations() == before
 end
 

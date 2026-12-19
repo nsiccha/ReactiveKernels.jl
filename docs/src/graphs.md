@@ -118,8 +118,8 @@ center_row = compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs))
 map(center_row, [[-2.0, 3.0], [-4.0]])
 ```
 
-Use trusted definitions. Read-only lambdas and generators can capture
-arguments and `let` bindings. An `@kernel` recipe can call the helper.
+Use trusted definitions. Read-only lambdas, `do` blocks and generators can
+capture arguments and `let` bindings. An `@kernel` recipe can call the helper.
 
 ## Graphs supplied at runtime
 

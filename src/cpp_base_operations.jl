@@ -282,6 +282,8 @@ end
 
 # The translation of one of these Base calls, or `nothing` for any other.
 function _cpp_base_call(ctx, f, args)
+    number = _cpp_number_call(ctx, f, args)
+    number === nothing || return number
     f in (get, checkbounds) && return _cpp_total_read(ctx, f, args)
     if f === repr && length(args) == 1 && only(args) isa _CppValue
         return _cpp_repr(ctx, only(args))
@@ -429,6 +431,73 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_similar(ctx, args)
     end
     nothing
+end
+
+# A number is a collection of one entry, itself (Base's `number.jl`): its
+# `length` and its first and last index are 1, its `size` and `axes` are `()`
+# with extent 1 along every dimension, and `first(x)`, `last(x)`, `copy(x)` and
+# `x[1]` are `x`. Its type decides all of them, so no runtime function takes a
+# number as an array, and a program reading `length(x[i])` is the same Julia
+# source whether `x[i]` is a number or a vector. `nothing` for any other call.
+const _CPP_NUMBER_READS = (length, firstindex, lastindex, isempty, eachindex, size, axes, first, last, copy, getindex)
+function _cpp_number_call(ctx, f, args)
+    f in _CPP_NUMBER_READS && !isempty(args) || return nothing
+    x = first(args)
+    x isa Number && (x = _cpp_value(ctx, x))
+    _cpp_is_number(x) && !_cpp_is_bottom(x) || return nothing
+    f === getindex && return _cpp_number_at(ctx, x, args[2:end])
+    one_entry = _cpp_literal(ctx, Int64(1))
+    if length(args) == 1
+        f in (first, last, copy) && return x
+        _cpp_evaluated!(ctx, x)
+        f in (size, axes) && return _cpp_tuple(_CppValue[])
+        f === isempty && return _cpp_static_bool(false)
+        return f === eachindex ? _CppValue("rk_cpp::range{1, 1}", UnitRange{Int64}) : one_entry
+    elseif length(args) == 2 && f in (size, axes, firstindex, lastindex)
+        # Every dimension has extent 1; one below 1 is Julia's BoundsError.
+        _cpp_evaluated!(ctx, x)
+        dimension = _cpp_name!(ctx, :dimension)
+        _cpp_line!(ctx, "const int64_t $dimension = $(_cpp_index(ctx, args[2]));")
+        _cpp_guard!(ctx, "$dimension < 1", 3, "std::out_of_range(\"RK scalar dimension\")")
+        return f === axes ? _CppValue("rk_cpp::range{1, 1}", UnitRange{Int64}) : one_entry
+    end
+    nothing
+end
+
+# `x[i...]` of a number, whose indices are evaluated (with their statements
+# `lines`): `x` where each is 1, and otherwise Julia's BoundsError. `x` is
+# evaluated before its indices, as Julia evaluates it.
+function _cpp_number_at(ctx, x, indices; lines = String[])
+    checked = filter(index -> !(index isa _CppValue && index.literal === Int64(1)), indices)
+    if isempty(checked)
+        append!(ctx.lines, lines)
+        return x
+    end
+    if !_cpp_is_local_name(ctx, x.code)
+        held = _cpp_name!(ctx, :number)
+        _cpp_line!(ctx, "const auto $held = $(x.code);")
+        x = _CppValue(held, x.T, x.owned, x.literal)
+    end
+    append!(ctx.lines, lines)
+    positions = map(checked) do index
+        _cpp_is_optional_index(index) && (index = _cpp_present_index(ctx, index))
+        position = _cpp_name!(ctx, :number_index)
+        _cpp_line!(ctx, "const auto $position = $(_cpp_index(ctx, index));")
+        position
+    end
+    _cpp_guard!(ctx, join(("$position != 1" for position in positions), " || "), 3,
+                "std::out_of_range(\"RK number index\")")
+    x
+end
+# A number as the tuple of its one entry, for a translation that reads a
+# collection entry by entry (a loop, `sum`, `prod`); any other value as it is.
+_cpp_number_entries(x) = _cpp_is_number(x) && !_cpp_is_bottom(x) ? _cpp_tuple(_CppValue[x]) : x
+# The same read as source spells it, where `begin` and `end` are 1.
+function _cpp_number_ref(ctx, x, indices)
+    child = _cpp_subcontext(ctx)
+    child.locals[:begin] = child.locals[:end] = _cpp_literal(ctx, Int64(1))
+    values = Any[_cpp_expr(child, index) for index in indices]
+    _cpp_number_at(ctx, x, values; lines = child.lines)
 end
 
 # `first(x)` and `last(x)` of an array: its first or last entry, in
@@ -821,9 +890,13 @@ end
 # A value known while translating whose operand is still evaluated, as Julia
 # evaluates it, for any effect or error it has.
 function _cpp_static_value(ctx, x, value::Bool)
+    _cpp_evaluated!(ctx, x)
+    _cpp_static_bool(value)
+end
+function _cpp_evaluated!(ctx, x)
     isempty(x.code) || _cpp_is_local_name(ctx, x.code) || x.literal !== nothing ||
         _cpp_line!(ctx, "static_cast<void>($(x.code));")
-    _cpp_static_bool(value)
+    nothing
 end
 
 # `eps(T)` and `eps()` (Float64's) are constants of the type; `eps(x)` of a
@@ -1133,11 +1206,12 @@ end
 # or `Base.mul_prod`, each step in the type those give; the tuple's length and
 # element types are known while translating, so the fold is unrolled like a
 # loop over the tuple (`_cpp_tuple_loop!`), each step held in a local in that
-# order. `nothing` for an operand that is not a tuple or for other keywords.
+# order. A number is reduced as the tuple of itself. `nothing` for any other
+# operand or for other keywords.
 function _cpp_tuple_reduction(ctx, f, args, kw)
     f in (sum, prod) && length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 ||
         return nothing
-    t = last(args)
+    t = _cpp_number_entries(last(args))
     t isa _CppValue && t.T <: Tuple || return nothing
     g = length(args) == 1 ? identity : first(args)
     g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")

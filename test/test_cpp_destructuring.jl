@@ -32,7 +32,7 @@ end
 
 # Plain helpers, read from their lowered code, where `(a, b) = value` is a step
 # of `Base.indexed_iterate` per name. Julia 1.11 and later copy the state
-# between two steps, which C++ refused until 0.2.145 (snag
+# between two steps, which C++ refused until 0.2.147 (snag
 # `cpp-source-tuple-869c9f12`, whose helper is `plain_extent`).
 function plain_extent(X)
     n, k = size(X)
