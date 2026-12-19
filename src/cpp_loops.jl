@@ -409,6 +409,9 @@ function _cpp_generator_sum(ctx, generator, initial)
         parent = _cpp_subcontext(child)
         child.locals[iterator.args[1]] = _CppValue(index, eltype(sequence.T))
         code = sequence.code
+        # A number is its one entry (`_cpp_number_entries`), which C++'s range
+        # loop reads from a list of it.
+        _cpp_is_number(sequence) && (code = "std::initializer_list<$(_cpp_type(sequence.T))>{$code}")
         if _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
             code = _cpp_name!(child, :sequence)
             line = "const auto $code = $(sequence.code);"

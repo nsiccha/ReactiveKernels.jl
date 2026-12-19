@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.145
+
+- `cpp_source` translates a number read as the one-entry collection it is in
+  Julia, in both runtimes: `length(x)`, `firstindex(x)` and `lastindex(x)` are
+  1, `isempty(x)` is `false`, `eachindex(x)` is `1:1`, `size(x)` is `()`, and
+  `x[1]`, `x[end]`, `x[]`, `first(x)`, `last(x)` and `copy(x)` are `x`.
+  `sum` and `prod` of `x`, with a function or `init` too, `for e in x` and
+  `sum(f(e) for e in x)` read that one entry. An index other than 1 is Julia's
+  `BoundsError` (status 3 in `:portable`), as is a dimension below 1 in
+  `size(x, d)`. So a generated program can read
+  `max(length(lo[i]), length(loc[i]), 1)` whether `lo[i]` is a number or a
+  vector. Before, `length(x)`, `x[1]`, `sum(x)` and a loop over a number
+  emitted C++ that did not compile (snag `cpp-number-lengt-21bd5dba`).
+  `x[1:1]` and `x[:]`, which Julia has no method for, are refused.
+
 ## 0.2.144
 
 - A `UnitRange{UInt64}` input of portable C++ compiles with Clang, and an

@@ -52,6 +52,13 @@ continues [Base operations in helpers](base-operations.md).
   are a position and another integer, a position stored in an `Int64` local
   outside such an arm (after `z === nothing && continue`, for example), and
   `findfirst` of a runtime callable, raise `CppEmissionError`.
+- A number is a collection of one entry, itself, as in Julia (0.2.145 and
+  later): `length(x)` is 1, `isempty(x)` is `false`, `size(x)` and `axes(x)`
+  are `()`, and `x[1]`, `x[end]`, `x[]`, `first(x)`, `last(x)` and `copy(x)`
+  are `x`. `sum` and `prod` of it and a loop over it read that entry. An index
+  other than 1 is a `BoundsError` (status 3). A cell's
+  extent `max(length(lo[i]), length(loc[i]), 1)` is therefore the same source
+  whether `lo[i]` is a number or a vector.
 
 Filtered and nested comprehensions are in
 [C++ vectors that grow](cpp-growth.md).

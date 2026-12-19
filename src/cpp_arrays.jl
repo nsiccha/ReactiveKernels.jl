@@ -837,18 +837,11 @@ function _cpp_matrix_size(ctx, args)
 end
 # `axes(x, d)` is `Base.OneTo(size(x, d))`, the range `1:size(x, d)`: its
 # extent is `size`'s, read at run time, and a dimension below 1 is `size`'s
-# bounds error. `axes(x)` is the tuple of those ranges, one per dimension.
+# bounds error. `axes(x)` is the tuple of those ranges, one per dimension. A
+# number's are `_cpp_number_call`'s.
 function _cpp_axes(ctx, args)
     length(args) in (1, 2) || _cpp_error(ctx, "axes takes a value and at most one dimension")
     array = _cpp_value(ctx, first(args))
-    if array.T <: Number
-        _cpp_names_storage(array.code) || _cpp_line!(ctx, "(void)($(array.code));")
-        length(args) == 1 && return _cpp_tuple(_CppValue[])
-        dimension = _cpp_name!(ctx, :dimension)
-        _cpp_line!(ctx, "const int64_t $dimension = $(_cpp_index(ctx, args[2]));")
-        _cpp_guard!(ctx, "$dimension < 1", 3, "std::out_of_range(\"RK scalar dimension\")")
-        return _CppValue("rk_cpp::range{1, 1}", UnitRange{Int64})
-    end
     rank = array.T <: AbstractVector ? 1 : array.T <: AbstractMatrix ? 2 :
         _cpp_error(ctx, "axes of a ", array.T, " is not translated yet")
     if length(args) == 2
