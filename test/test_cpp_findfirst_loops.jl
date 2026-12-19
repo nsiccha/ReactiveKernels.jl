@@ -2,7 +2,9 @@ module CppFindfirstLoopsTests
 
 # `findfirst(f, v)` and the position or `nothing` it gives, and `break` and
 # `continue` in a loop over a tuple, which `cpp_source` refused until 0.2.127
-# (snag `cpp-source-a-tra-1fe3283c`). Each kernel is compiled and compared
+# (snag `cpp-source-a-tra-1fe3283c`), and the positions `findall` gives, which
+# it refused until 0.2.147 (snag `cpp-source-finda-f6233727`). Each kernel is
+# compiled and compared
 # with the native `prepare` of the same kernel, its errors with Julia's; a
 # tuple holding vectors needs the portable runtime. Static Enzyme gradients
 # run when `RK_CPP_ENZYME_PLUGIN` names an LLVM 21 Enzyme plugin (with
@@ -90,6 +92,32 @@ end
     [1.0 * found, 1.0 * after]
 end
 
+# Every matching position, in order: of a predicate's entries, a computed
+# mask, an integer vector and a range; none where nothing matches.
+@form BOTH all_missing 1.0 .* findall(isnan, x)
+@form BOTH all_of_mask 1.0 .* findall(x .> 0.0)
+@form BOTH all_not_in_mask 1.0 .* findall(!, x .> 0.0)
+@form BOTH all_of_integers 1.0 .* findall(i -> i > n, k)
+@form BOTH all_of_range 1.0 .* findall(isodd, 1:n)
+@form BOTH all_of_computed 1.0 .* findall(>(1.0), x .+ 0.5)
+@form BOTH entries_found x[findall(>(0.5), x)]
+# Positions read as any other vector of integers, also one a loop computes anew.
+@form BOTH positions_read begin
+    rows = findall(<(1.0), x)
+    [1.0 * length(rows), isempty(rows) ? -1.0 : 1.0 * rows[end], 1.0 * sum(rows)]
+end
+@form BOTH found_in_loop begin
+    w = copy(x)
+    for j in 1:n
+        for i in findall(>(j - 1), w)
+            w[i] = w[i] - 2j
+        end
+    end
+    w
+end
+# The predicate's error at an entry, also one after a match, is the call's.
+@form BOTH predicate_error 1.0 .* findall(v -> isnan(v) ? throw(ArgumentError("no entry")) : v > 0.5, x)
+
 # Loops over tuples of numbers.
 @traceable function positive_total(parts::Tuple)
     total = 0.0
@@ -170,6 +198,14 @@ end
     f = n > 1 ? iszero : isnan
     [1.0 * something_or(findfirst(f, x))]
 end
+@form REFUSED every_matrix_position [1.0 * length(findall(iszero, reshape(x, n, 2)))]
+@form REFUSED every_runtime_callable begin
+    f = n > 1 ? iszero : isnan
+    1.0 .* findall(f, x)
+end
+# Julia's `TypeError`: neither the entries nor the function's values are Booleans.
+@form REFUSED every_number 1.0 .* findall(x)
+@form REFUSED every_numerical_test 1.0 .* findall(v -> 2v, x)
 @form REFUSED something_of [1.0 * something(findfirst(iszero, x), 0)]
 @form REFUSED matrix_index [reshape(x, n, 2)[findfirst(iszero, x), 1]]
 @form REFUSED position_or_integer [1.0 * (n > 1 ? findfirst(iszero, x) : 0)]
@@ -242,6 +278,13 @@ end
     result = x
 end
 
+# The kernels of snag `cpp-source-finda-f6233727`: the rows of a column's
+# observed and missing entries, whose number is the data's.
+@kernel observed_rows(present::Vector{Bool}) = rows = findall(present)
+@kernel missing_rows(present::Vector{Bool}) = rows = findall(!, present)
+@kernel nan_rows(x::Vector{Float64}) = rows = findall(isnan, x)
+const ROWS = [:observed_rows => observed_rows, :missing_rows => missing_rows]
+
 # One loss reading `x` at found positions and through a tuple loop that
 # leaves by `continue` and `break`.
 @kernel found_loss(x::Vector{Float64}, n::Int64, k::Vector{Int64}) = begin
@@ -255,7 +298,7 @@ end
             total += part[j]^2
             break
         end
-        picked + total + sum(abs2, x)
+        picked + total + sum(abs2, x) + sum(x[findall(<(0.0), x)] .^ 3)
     end
 end
 
@@ -274,6 +317,9 @@ end
         @test count("for (", nested) - count("for (", base) == 1
         @test count("do {", nested) - count("do {", base) == 2
         @test count(r"rk_tuple_break\w* = true;", nested) == 1
+        # One loop tests each entry; two count and store the positions.
+        found = cpp_source(nan_rows; want = :rows, name = :nan_rows, runtime)
+        @test count("for (", found) - count("for (", base) == 3
     end
 
     if Sys.which("c++") === nothing
@@ -296,6 +342,25 @@ end
                     same || @info "C++ and native differ" runtime name x n k expected status value
                     @test same
                 end
+            end
+        end
+    end
+
+    @testset "rows of a column ($runtime)" for runtime in (:portable, :exceptions)
+        portable = runtime === :portable
+        sources = [cpp_source(spec; want = :rows, name, runtime) for (name, spec) in ROWS]
+        compiled(sources; flags = portable ? ["-fno-exceptions", "-Wall", "-Werror"] : ["-Wall"]) do symbol
+            for (name, spec) in ROWS, present in (Bool[1, 0, 0, 1], Bool[0, 0], Bool[1, 1, 1], Bool[0], Bool[])
+                out, len = fill(-99, 8), Ref(Int64(-1))
+                if portable
+                    status = ccall(symbol(name), Cint, (Ptr{Bool}, Int64, Ptr{Int64}, Int64, Ref{Int64}),
+                                   present, length(present), out, length(out), len)
+                    @test status == 0
+                else
+                    len[] = ccall(symbol(name), Int64, (Ptr{Bool}, Int64, Ptr{Int64}, Int64),
+                                  present, length(present), out, length(out))
+                end
+                @test out[1:len[]] == prepare(spec; want = :rows)(present)
             end
         end
     end

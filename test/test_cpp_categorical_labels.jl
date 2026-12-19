@@ -127,6 +127,18 @@ end
     z = findfirst(isequal(known[1]), labels)
     theta * (z === nothing ? 0 : z)
 end
+# Every position of a level in the column, and of a label among given text
+# (`findall`, 0.2.147 and later): their number, first and sum.
+@kernel all_found(theta::Float64, labels::AbstractVector{NumberLabel}, level) = result = begin
+    rows = findall(isequal(level), labels)
+    theta * (100 * length(rows) + sum(rows) + (isempty(rows) ? 0.5 : rows[1] / 8))
+end
+@kernel text_all(theta::Float64, labels::AbstractVector{<:CategoricalValue{String}},
+                 known::Vector{String}) = result = begin
+    rows = findall(isequal(known[1]), labels)
+    among = findall(!=(known[1]), known)
+    theta * (100 * length(rows) + sum(rows) + length(among) / 4 + sum(among) / 64)
+end
 
 const NUMBERS = categorical([30, 10, 20, 30, 20, 30])
 const REORDERED = levels!(categorical([7, 3, 7, 5]), [7, 5, 3, 1])
@@ -163,6 +175,10 @@ const NUMBER_CASES = [
     ("findfirst of a label in the column", first_found, (; labels = REORDERED, level = REORDERED[3])),
     ("findfirst of an absent number", first_found, (; labels = REORDERED, level = 99)),
     ("findfirst over no labels", first_found, (; labels = NO_NUMBERS, level = 1)),
+    ("findall of a number in the column", all_found, (; labels = NUMBERS, level = 30)),
+    ("findall of a label in the column", all_found, (; labels = REORDERED, level = REORDERED[1])),
+    ("findall of an absent number", all_found, (; labels = REORDERED, level = 99)),
+    ("findall over no labels", all_found, (; labels = NO_NUMBERS, level = 1)),
 ]
 const TEXT_CASES = [
     ("codes among text", text_codes, (; labels = TEXT, known = ["c", "b", "a"])),
@@ -176,6 +192,9 @@ const TEXT_CASES = [
     ("findfirst of text in the column", text_first, (; labels = TEXT, known = ["a"])),
     ("findfirst of absent text", text_first, (; labels = TEXT, known = ["zz"])),
     ("findfirst of text over no labels", text_first, (; labels = NO_TEXT, known = ["a"])),
+    ("findall of text", text_all, (; labels = TEXT, known = ["b", "a", "zz"])),
+    ("findall of absent text", text_all, (; labels = TEXT, known = ["zz", "zz"])),
+    ("findall of text over no labels", text_all, (; labels = NO_TEXT, known = ["a"])),
 ]
 types(data) = (; theta = Float64, map(typeof, data)...)
 entry(spec, data, name) = cpp_entry(spec; have = (:theta, keys(data)...), want = :result,

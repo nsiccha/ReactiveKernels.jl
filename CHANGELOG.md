@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.147
+
+- `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`
+  of a numerical vector, unit range, vector of text or categorical column, in
+  both runtimes: every position where the entry, or `f` of it, is `true`, in
+  order, as a vector of `Int64`s. It raised `CppEmissionError` before. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
 ## 0.2.146
 
 - `compile_helper` accepts a read-only `do` block wherever it accepts the same

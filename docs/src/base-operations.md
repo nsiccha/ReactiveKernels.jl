@@ -129,7 +129,7 @@ the entries: `get(x, i, 0)` of `Float64`s is refused, `get(x, i, 0.0)` is not.
   `-0.0`, `0.0` and `NaN`.
 - Keyword `repeat`, `map`, integer `fld`, `cld`, `mod` and `mod1`,
   Statistics' `median`, and the fields and folds of tuples (0.2.114 and later),
-  and `findfirst(f, x)` with its `nothing` (0.2.127 and later) are in
+  `findfirst(f, x)` with its `nothing` (0.2.127 and later) and `findall` are in
   [C++ summary operations](cpp-summaries.md).
 - `muladd(x, y, z)` of real numbers (0.2.131 and later) is `x * y + z`,
   which C++, like Julia, may fuse. `evalpoly(x, p)` at a real `x` is Base's

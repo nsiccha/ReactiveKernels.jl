@@ -47,20 +47,52 @@ _cpp_is_optional_index(_) = false
     return found
 end
 
+# The collection `x` that `search(f, x)`, `findfirst` or `findall`, reads
+# entry by entry, or an error where this call is not translated.
+function _cpp_searched(ctx, search, f, x)
+    x isa _CppBroadcast && (x = _cpp_materialize(ctx, x))
+    f isa _CppValue && _cpp_error(ctx, "`", search, "` of a runtime callable is not translated yet; ",
+                                  "of a function known while translating (`iszero`, `==(0)`, `v -> v > 0`) it is")
+    x isa _CppValue && _cpp_entry_vector(x.T) ||
+        _cpp_error(ctx, "`", search, "` over a ", _cpp_operand_type(x), " is not translated yet; over a numerical ",
+                   "vector or unit range, a vector of text or a categorical column it is ",
+                   "(of a matrix Julia gives a `CartesianIndex`)")
+    x
+end
+
 # The translation of `findfirst(f, x)`, or `nothing` for another call.
 function _cpp_findfirst(ctx, args)
     length(args) == 2 || return nothing
     f, x = args
-    x isa _CppBroadcast && (x = _cpp_materialize(ctx, x))
-    f isa _CppValue && _cpp_error(ctx, "`findfirst` of a runtime callable is not translated yet; ",
-                                  "of a function known while translating (`iszero`, `==(0)`, `v -> v > 0`) it is")
-    x isa _CppValue && _cpp_entry_vector(x.T) ||
-        _cpp_error(ctx, "`findfirst` over a ", _cpp_operand_type(x), " is not translated yet; over a numerical ",
-                   "vector or unit range, a vector of text or a categorical column it is ",
-                   "(of a matrix Julia gives a `CartesianIndex`)")
+    x = _cpp_searched(ctx, findfirst, f, x)
     found = _cpp_value(ctx, _cpp_call(ctx, _cpp_find_first, Any[f, x]))
     _cpp_is_bottom(found) && return found
     _CppValue(found.code, Union{Nothing,Int64})
+end
+
+# The translation of `findall(v)` of a vector of Booleans and `findall(f, x)`
+# of a vector or a range, or `nothing` for another call: a fresh vector of the
+# positions, `Int64`s from 1 in order, where the entry, or `f` of it, is true.
+# As Julia's `findall(f, x)` is `findall(f.(x))`, `f` is called once for each
+# entry, in order, before a position is stored; `_cpp_selected` then counts the
+# true entries and stores their positions, as for a mask `v[mask]`. The number
+# of positions is the data's.
+function _cpp_findall(ctx, args)
+    length(args) in (1, 2) || return nothing
+    if length(args) == 2
+        f, x = args
+        x = _cpp_searched(ctx, findall, f, x)
+        tested = _cpp_value(ctx, _cpp_call(ctx, _cpp_mapped, Any[f, x]))
+        _cpp_is_bottom(tested) && return tested
+    else
+        tested = only(args)
+        tested isa _CppBroadcast && (tested = _cpp_materialize(ctx, tested))
+    end
+    tested isa _CppValue && tested.T <: AbstractVector && eltype(tested.T) === Bool ||
+        _cpp_error(ctx, "`findall` needs a Boolean for each entry of a vector, got a ", _cpp_operand_type(tested),
+                   length(args) == 2 ? " of the function's values" : "",
+                   "; `findall(mask)` of a vector of Booleans and `findall(f, x)` of a function giving one are translated")
+    _cpp_call(ctx, _cpp_selected, Any[tested])
 end
 
 # A position Julia uses as an index: `nothing` there is Julia's

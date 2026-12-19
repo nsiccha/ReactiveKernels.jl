@@ -42,9 +42,9 @@ come from; `unwrap` and `String` give them. From 0.2.118, `in` and `∉`
 compare a label with a vector's entries, and a value with the column's
 labels, by `==` too. From 0.2.135, `findfirst(isequal(x), v)` gives a
 label's position among given levels, or a value's first position among the
-column's labels. The column is measured, indexed,
-iterated and reduced with a function of each label like any vector, and a
-`@traceable` function reads it from its source.
+column's labels; from 0.2.147, `findall(isequal(x), v)` gives all of them.
+The column is measured, indexed, iterated and reduced with a function of each
+label like any vector, and a `@traceable` function reads it from its source.
 
 An order of labels is refused with a `CppEmissionError`: `<`, `isless`,
 `max`, `maximum`, `sort`, `searchsortedfirst` and the like, also when such a
