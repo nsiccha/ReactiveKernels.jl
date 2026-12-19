@@ -660,7 +660,7 @@ const CASES = [
     (:kept_before_and_after,  nothing,                       nothing),
     (:rebound_then_written,   nothing,                       nothing),
     (:literal_parent,         nothing,                       nothing),
-    (:arms_assign_first,      STALE,                         STALE),
+    (:arms_assign_first,      "has no C++ local for it yet", STALE),
     (:refreshed_at_the_end,   nothing,                       nothing),
     (:refreshed_before_a_read, nothing,                      nothing),
     (:taken_for_the_next_run, STALE,                         STALE),
