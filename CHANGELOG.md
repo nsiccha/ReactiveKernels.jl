@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.150
+
+- `cpp_source` translates a message written as a call, `string("got ", n, " rows")`,
+  as the interpolation it equals, and `join` of a vector, a tuple or a
+  generator with its delimiters. The size checks StanBlocks' `@deffun` writes
+  into a function build their messages this way, so a function with one no
+  longer stops with ``call to `string` ... has no C++ translation``. The
+  exception runtime's text is Julia's; the portable runtime reports the status
+  alone, after computing each value in order. See
+  [C++ functions](docs/src/cpp-functions.md).
+
 ## 0.2.149
 
 - `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`

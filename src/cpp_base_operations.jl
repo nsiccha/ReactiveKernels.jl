@@ -1532,24 +1532,32 @@ function _cpp_print_string_helpers!(ctx)
     end
 end
 
-# `"text $x more"`, a string Julia interpolates (`string("text ", x, " more")`):
-# each interpolated value is computed in order, as Julia computes it. The
-# exception runtime builds the message, each number printed as Julia's `print`
-# prints it (a float's shortest digits that read back as it, "1.0e-5", "NaN");
-# the portable runtime reports an exception by its status alone, so its message
-# keeps the authored text.
-function _cpp_interpolation(ctx, ex)
+# `"text $x more"`, a string Julia interpolates, and `string("text ", x, " more")`,
+# the call Julia lowers it to: each value is computed in order, as Julia
+# computes it. The exception runtime builds the message, each number printed as
+# Julia's `print` prints it (a float's shortest digits that read back as it,
+# "1.0e-5", "NaN"); the portable runtime reports an exception by its status
+# alone, so its message keeps the authored text. Parts all known while
+# translating are joined there, into a literal.
+#
+# `evaluate` gives each part's value: the translation of its source expression,
+# or, for a call whose operands are translated already (`_cpp_string_call`),
+# the operand as it is (as `_cpp_vector_literal`'s does).
+function _cpp_interpolation(ctx, parts, evaluate = part -> _cpp_expr(ctx, part))
     pieces = String[]
     template = IOBuffer()
-    for part in ex.args
-        if part isa String
-            print(template, part)
-            push!(pieces, _cpp_literal(ctx, part).code)
+    known = true
+    for part in parts
+        value = part isa String ? nothing : _cpp_value(ctx, evaluate(part))
+        text = value === nothing ? part : _cpp_known_text(value)
+        if text !== nothing
+            print(template, text)
+            push!(pieces, _cpp_literal(ctx, text).code)
             continue
         end
-        value = _cpp_value(ctx, _cpp_expr(ctx, part))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-        print(template, "\$(", part, ")")
+        known = false
+        print(template, "\$(", part isa _CppValue ? "..." : part, ")")
         if _cpp_is_portable(ctx)
             # The template keeps the authored text, so any value may be
             # interpolated: it is computed, in order, and never printed.
@@ -1563,15 +1571,105 @@ function _cpp_interpolation(ctx, ex)
         _cpp_line!(ctx, "const auto $name = $(value.code);")
         push!(pieces, "rk_cpp::print_string($name)")
     end
+    known && return _cpp_literal(ctx, String(take!(template)))
     if _cpp_is_portable(ctx)
         text = _cpp_literal(ctx, String(take!(template)))
         return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
     end
     _cpp_print_string_helpers!(ctx)
-    isempty(pieces) && return _cpp_literal(ctx, "")
     # The first piece is a `std::string`, so `+` appends each later one.
     _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
 end
+# The text Julia prints for a value known while translating, or `nothing`. A
+# message template's literal is its authored text, not the computed one.
+_cpp_known_text(value) = value.T !== _CppMessageTemplate && value.literal isa Union{String,Char,Integer} ?
+    string(value.literal) : nothing
+
+# `string(a, b, ...)` of operands translated already: a call in source is
+# translated as the interpolation it is (`_cpp_expr`), and one operand, or a
+# callee known only while translating (StanBlocks' `jcall(Val{:string}(), ...)`),
+# arrives here. `string` of one text is that text, a `Symbol`'s its name.
+function _cpp_string_call(ctx, args)
+    if length(args) == 1
+        value = _cpp_value(ctx, only(args))
+        value.T === Symbol && return _CppValue(value.code, String)
+        _cpp_textual(value.T) && return value
+    end
+    _cpp_interpolation(ctx, args, identity)
+end
+
+# `join(parts, delimiter, last)`, the text a message lists sizes or names with,
+# such as StanBlocks' `join((string("`", s[1], "` = ", s[2]) for s in sites), ", ")`.
+# The generator's clauses are the loops they stand for (a loop over a tuple
+# visits its elements, whose number is part of its type). The exception runtime
+# collects each element as `string` prints it, then joins them; the portable
+# runtime keeps no computed text, so it runs the elements in order for their
+# errors alone and the result is a message, as an interpolation's is. Julia
+# evaluates the first clause's collection, then the delimiters, then the elements.
+function _cpp_join(ctx, generator, delimiters)
+    levels = Tuple{Any,Any}[]
+    element = _cpp_comprehension_levels!(ctx, levels,
+        Meta.isexpr(generator, :generator) ? _cpp_destructured_generator(generator) : generator)
+    iterator, condition = first(levels)
+    if !all(d -> d isa Union{String,Char,Symbol,QuoteNode,_CppValue}, delimiters)
+        collection = gensym(:joined_collection)
+        _cpp_statement!(ctx, Expr(:(=), collection, iterator.args[2]))
+        levels[1] = (Expr(:(=), iterator.args[1], collection), condition)
+    end
+    separators = _CppValue[]
+    for delimiter in delimiters
+        value = _cpp_value(ctx, _cpp_expr(ctx, delimiter))
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        push!(separators, _cpp_string_call(ctx, Any[value]))
+    end
+    portable = _cpp_is_portable(ctx)
+    parts = portable ? nothing : _cpp_name!(ctx, :joined_parts)
+    portable || _cpp_line!(ctx, "std::vector<std::string> $parts;")
+    body = Expr(:call, _CppJoinedPart(parts), Expr(:call, string, element))
+    for (iterator, condition) in Iterators.reverse(levels)
+        condition === nothing || (body = Expr(:if, condition, Expr(:block, body)))
+        body = Expr(:for, iterator, Expr(:block, body))
+    end
+    _cpp_statement!(ctx, body)
+    if portable
+        message = _cpp_literal(ctx, "\$(join(...))")
+        return _CppValue(message.code, _CppMessageTemplate, false, message.literal)
+    end
+    get!(ctx.helpers.cache, :join_strings_runtime) do
+        push!(ctx.helpers.definitions, _cpp_join_strings_runtime())
+        true
+    end
+    _CppValue("rk_cpp::join_strings(" * join([parts; (s.code for s in separators)...], ", ") * ")", String)
+end
+# The callee of one element of a `join`: it appends the text to the C++ vector
+# named `parts`, or drops it in the portable runtime (`nothing`).
+struct _CppJoinedPart
+    parts::Union{String,Nothing}
+end
+function _cpp_joined_part!(ctx, f, text)
+    _cpp_line!(ctx, f.parts === nothing ? "static_cast<void>($(text.code));" : "$(f.parts).push_back($(text.code));")
+    _CppValue("", Nothing)
+end
+# Julia's `join`: `last` separates the final two parts.
+_cpp_join_strings_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_JOIN_STRINGS_HPP
+#define REACTIVEKERNELS_CPP_JOIN_STRINGS_HPP
+namespace rk_cpp {
+inline std::string join_strings(const std::vector<std::string>& parts, const std::string& delimiter,
+                                const std::string& last) {
+  std::string text;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) text += i + 1 == parts.size() ? last : delimiter;
+    text += parts[i];
+  }
+  return text;
+}
+inline std::string join_strings(const std::vector<std::string>& parts, const std::string& delimiter = std::string()) {
+  return join_strings(parts, delimiter, delimiter);
+}
+}
+#endif
+"""
 
 # `a * b * ...` of strings, which Julia joins (`string(a, b, ...)`), such as a
 # message split over lines, `"a positive " * "value for $n entries"`. Literals

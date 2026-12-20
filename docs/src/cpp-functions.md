@@ -79,6 +79,16 @@ element read at a run-time position can be passed to helpers that declare
 `::Symbol` and interpolated into an error message, which the exception
 runtime prints as Julia does.
 
+## Messages written as calls
+
+From 0.2.150 `string("got ", n, " rows")` is translated as the interpolation
+it equals, `"got $n rows"` ([Base operations](base-operations.md)). So is
+`join(parts, ", ", " and ")` of a vector, a tuple or a generator, such as
+`join((string(s[1], " = ", s[2]) for s in sizes), ", ")`. The exception runtime
+builds Julia's text. The portable runtime reports the status alone: it computes
+each element in order, so an element that fails reports its own error, and
+keeps no text. Keywords, as in `string(n; base = 2)`, are not translated.
+
 ## Loops over tuples
 
 A `for` loop over a tuple, such as the tuple of columns a data check
