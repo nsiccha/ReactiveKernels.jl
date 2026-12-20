@@ -54,7 +54,8 @@ provided source is read from its lowered code (0.2.94 and later), the code
 [`jax_source` translates](jax-helpers.md) for it too. From 0.2.111 this includes
 code that builds a tuple or a named tuple and code that branches only forward,
 such as `a ? b : c`, `&&`, `if`/`elseif` and an early return; the branches
-stay lazy. It covers the methods a package generates per size with a top-level
+stay lazy. From 0.2.141 it includes a destructuring assignment `(a, b) = f(x)`.
+It covers the methods a package generates per size with a top-level
 `@eval` loop, a Vararg method, helpers that call one another, and StanBlocks'
 `jcall(Val{:+}(), scope, a, b)`, through which a `@deffun` body calls each
 function: its callee is a global of a module the scope's type names
@@ -77,6 +78,16 @@ A `Symbol` that a run-time operation reads is its name, as Julia prints it
 element read at a run-time position can be passed to helpers that declare
 `::Symbol` and interpolated into an error message, which the exception
 runtime prints as Julia does.
+
+## Messages written as calls
+
+From 0.2.150 `string("got ", n, " rows")` is translated as the interpolation
+it equals, `"got $n rows"` ([Base operations](base-operations.md)). So is
+`join(parts, ", ", " and ")` of a vector, a tuple or a generator, such as
+`join((string(s[1], " = ", s[2]) for s in sizes), ", ")`. The exception runtime
+builds Julia's text. The portable runtime reports the status alone: it computes
+each element in order, so an element that fails reports its own error, and
+keeps no text. Keywords, as in `string(n; base = 2)`, are not translated.
 
 ## Loops over tuples
 

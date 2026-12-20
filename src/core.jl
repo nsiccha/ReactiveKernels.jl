@@ -631,6 +631,11 @@ Base.@nospecializeinfer kernel_sourceop_token(@nospecialize(op::_KernelSourceOp)
     getfield(op, :token)::Symbol
 Base.@nospecializeinfer kernel_sourceop_form(@nospecialize(op::_KernelSourceOp)) =
     getfield(op, :form)::Symbol
+
+# A call through a port retains the same authored expression and positional
+# bindings as a fused source. Keep its distinct tag for destination planning.
+_kernel_expression_form(form::Symbol) = form === :fused || form === :portcall
+
 # The element type of an empty plate is Julia's empty-broadcast type: inferred
 # from the authored native cell over the operands' native element types, with
 # no cell evaluated. `nothing` for any other callable, or when inference gives
@@ -2372,6 +2377,9 @@ function _mark_source_call_recursion!()
         which(Tuple{_IgnoredThrowFunction,Vararg{Any}}),
         methods(_kernel_source_call)...,
         methods(_ignored_throw_call)...,
+        _signature_call_methods(_KernelSignatureCallable)...,
+        _signature_call_methods(_CompiledHelper)...,
+        methods(_kernel_signature_invoke)...,
     ]
     for method in methods_to_mark
         method.recursion_relation = _source_call_recursion_well_founded

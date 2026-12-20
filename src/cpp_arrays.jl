@@ -386,7 +386,8 @@ end
 # position first. The copy is one runtime loop. `v[mask]` of a Boolean vector as
 # long as `v` gathers the positions where it is true. `owned = false` is a read-only
 # gather (`_readonly_gather`, `view(v, I)`), a view natively: the copy is then
-# borrowed, so a write through it is refused, as one through `view(v, a:b)` is.
+# borrowed, so a write through it is refused, as one through `view(v, a:b)` is,
+# and a read of it after a write to `v` or `I` gathers again (`cpp_views.jl`).
 # An entry may also be a record of numbers (`_cpp_number_record`), copied whole
 # as Julia's `getindex` copies an immutable entry. A vector of numerical vectors
 # (portable runtime) gathers its elements' views: Julia's result holds the same
@@ -423,7 +424,11 @@ function _cpp_gather(ctx, array, indices; owned = true)
     _cpp_line!(child, "}")
     _cpp_line!(child, "return $out;")
     R = Vector{E}
-    owned ? _cpp_built(ctx, child.lines, R) : _CppValue(_cpp_wrap(ctx, child.lines, R; owned), R, owned)
+    owned && return _cpp_built(ctx, child.lines, R)
+    code = _cpp_wrap(ctx, child.lines, R; owned)
+    _cpp_took_view!(ctx, (code, out), _cpp_view_roots(ctx, parent, positions); copied = true,
+                    source = (_CppValue(parent, array.T, array.owned), _CppValue(positions, indices.T, indices.owned)))
+    _CppValue(code, R, owned)
 end
 
 # A gathered row sum (`_GatheredRowSum`, lane_sources.jl) of `a`, `table` and
@@ -734,21 +739,20 @@ function _cpp_zero_array(ctx, value)
     E = eltype(value.T)
     E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "zero of a ", value.T, " is not translated yet; ",
         "zero of a numerical vector or matrix is")
+    _cpp_call(ctx, zeros, Any[E, _cpp_shape!(ctx, value)...])
+end
+# The extents of a vector or matrix, each a runtime value, for an allocation.
+function _cpp_shape!(ctx, value)
     value = _cpp_matrix_operand!(ctx, value)
-    dims = value.T <: AbstractMatrix ?
-        Any[_CppValue("rk_cpp::size($(value.code), int64_t($d))", Int64) for d in 1:2] :
-        Any[_CppValue("rk_cpp::length($(value.code))", Int64)]
-    _cpp_call(ctx, zeros, Any[E, dims...])
+    Any[_CppValue(_cpp_array_extent(value, d), Int64) for d in 1:ndims(value.T)]
 end
 
 # `view(v, a:b)` of a vector: its contiguous elements `a` to `b`, read in
-# place. An index outside `v` is the bounds error (status 3; `out_of_range` in
-# the exception runtime) where native `view` throws a `BoundsError`; an empty
-# range reads nothing. The portable runtime's view reads the parent's storage;
-# the exception runtime's vectors are `std::vector`, so there it copies the
-# range. Either way the slice is borrowed: a write through it is refused as
-# writing an input is, so no copy can stand in for a write Julia's view would
-# make to its parent.
+# place, so a later write to `v` is seen through it (`cpp_views.jl`). An index
+# outside `v` is the bounds error (status 3; `out_of_range` in the exception
+# runtime) where native `view` throws a `BoundsError`; an empty range reads
+# nothing. The slice is borrowed: a write through it is refused as writing an
+# input is.
 function _cpp_view(ctx, args)
     length(args) == 3 && return _cpp_matrix_view(ctx, args)
     length(args) == 2 || _cpp_error(ctx, "a view of ", length(args) - 1, " indices is not translated yet; ",
@@ -756,7 +760,13 @@ function _cpp_view(ctx, args)
     array = _cpp_value(ctx, args[1])
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
-    range = _cpp_value(ctx, args[2])
+    index = args[2]
+    # `view(v, :)` is the view at the vector's own range, `1:length(v)`.
+    if index === Colon()
+        array = _cpp_matrix_operand!(ctx, array)
+        index = _CppValue("rk_cpp::range{1, $(_cpp_array_length(array))}", UnitRange{Int64})
+    end
+    range = _cpp_value(ctx, index)
     # `view(v, I)` at integer positions reads `v[I]` without writing it.
     _cpp_is_gather_index(range) && return _cpp_gather(ctx, array, range; owned = false)
     range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,
@@ -770,20 +780,19 @@ function _cpp_view(ctx, args)
     _cpp_line!(ctx, "const int64_t $n = rk_cpp::length($r);")
     _cpp_guard!(ctx, "$n > 0 && ($r.first < 1 || $r.last > rk_cpp::length($parent))", 3,
                 "std::out_of_range(\"RK view index\")")
-    start = "rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1)"
-    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
-        "std::vector<$type>($start, $start + $n)"
+    code = "rk_cpp::view<$type>{rk_cpp::data_of($parent) + ($n == 0 ? 0 : $r.first - 1), $n}"
+    _cpp_took_view!(ctx, (code, n), _cpp_view_roots(ctx, parent); copied = false,
+                    source = (_CppValue(parent, array.T, array.owned), _CppValue(r, range.T)))
+    _cpp_is_portable(ctx) || push!(ctx.ownership.views.pointers, code)
     _CppValue(code, Vector{E}, false)
 end
 # `view(A, :, j)` and `view(A, a:b, j)` of a matrix: a column or a run of one,
-# contiguous in column-major storage, read as `view(v, a:b)` reads a vector
-# (in place in the portable runtime, as a copy in the exception runtime, which
-# misses a later write to the parent: todo `1q9f4ed`) and read-only as it is.
+# contiguous in column-major storage, read in place and read-only as
+# `view(v, a:b)` reads a vector.
 # Every index is checked before anything is read, as Julia's `checkbounds`
 # does: the column must lie in the matrix even when the run is empty (status 3,
 # or `std::out_of_range`). A view across columns (a row, a block, positions or
-# a mask) has no contiguous storage to read in place, and a copy would not see
-# a later write to its parent as Julia's view does, so it is refused.
+# a mask) has no contiguous storage to read in place, so it is refused.
 function _cpp_matrix_view(ctx, args)
     array = _cpp_value(ctx, args[1])
     E = eltype(array.T)
@@ -804,9 +813,9 @@ function _cpp_matrix_view(ctx, args)
     n = _cpp_name!(ctx, :view_length)
     _cpp_line!(ctx, "const int64_t $n = $(lasts[1]) < $(firsts[1]) ? int64_t(0) : $(lasts[1]) - $(firsts[1]) + 1;")
     offset = "($(firsts[2]) - 1) * $(_cpp_array_extent(array, 1)) + $(firsts[1]) - 1"
-    start = "rk_cpp::data_of($(array.code)) + ($n == 0 ? 0 : $offset)"
-    code = _cpp_is_portable(ctx) ? "rk_cpp::view<$type>{$start, $n}" :
-        "std::vector<$type>($start, $start + $n)"
+    code = "rk_cpp::view<$type>{rk_cpp::data_of($(array.code)) + ($n == 0 ? 0 : $offset), $n}"
+    _cpp_took_view!(ctx, (code, n), _cpp_view_roots(ctx, array.code); copied = false)
+    _cpp_is_portable(ctx) || push!(ctx.ownership.views.pointers, code)
     _CppValue(code, Vector{E}, false)
 end
 
@@ -836,9 +845,10 @@ function _cpp_matrix_size(ctx, args)
 end
 # `axes(x, d)` is `Base.OneTo(size(x, d))`, the range `1:size(x, d)`: its
 # extent is `size`'s, read at run time, and a dimension below 1 is `size`'s
-# bounds error. `axes(x)` is the tuple of those ranges, one per dimension.
+# bounds error. `axes(x)` is the tuple of those ranges, one per dimension. A
+# number's are `_cpp_number_call`'s.
 function _cpp_axes(ctx, args)
-    length(args) in (1, 2) || _cpp_error(ctx, "axes takes an array and at most one dimension")
+    length(args) in (1, 2) || _cpp_error(ctx, "axes takes a value and at most one dimension")
     array = _cpp_value(ctx, first(args))
     rank = array.T <: AbstractVector ? 1 : array.T <: AbstractMatrix ? 2 :
         _cpp_error(ctx, "axes of a ", array.T, " is not translated yet")
@@ -849,6 +859,48 @@ function _cpp_axes(ctx, args)
     array = _cpp_matrix_operand!(ctx, array)
     ranges = [_cpp_axes(ctx, Any[array, _cpp_literal(ctx, Int64(d))]).code for d in 1:rank]
     _CppValue("std::make_tuple(" * join(ranges, ", ") * ")", NTuple{rank,UnitRange{Int64}})
+end
+# `Base.OneTo(n)` is the range `1:n`, whose stop is 0 for a negative `n`, as
+# Julia's constructor stores it. It keeps its own type, so a call of it
+# selects the method Julia does.
+function _cpp_oneto(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "`Base.OneTo` takes one count")
+    n = _cpp_value(ctx, only(args))
+    n.T === Int64 || _cpp_error(ctx, "`Base.OneTo` of a ", n.T, " is not translated yet; of an `Int64` it is")
+    stop = _cpp_call(ctx, max, Any[_cpp_literal(ctx, Int64(0)), n])
+    _CppValue("rk_cpp::range{1, " * stop.code * "}", Base.OneTo{Int64})
+end
+
+function _cpp_broadcast_shape(ctx, args)
+    isempty(args) && _cpp_error(ctx, "broadcast_shape needs at least one tuple of axes")
+    shapes = map(args) do arg
+        shape = _cpp_value(ctx, arg)
+        shape.T <: Tuple{Vararg{AbstractUnitRange{<:Integer}}} || _cpp_error(ctx,
+            "broadcast_shape expects tuples of integer unit ranges, got ", shape.T)
+        _cpp_held_record(ctx, shape)
+    end
+    result = _CppValue[]
+    for shape in shapes, dim in 1:fieldcount(shape.T)
+        axis = _cpp_record_field(ctx, shape, dim)
+        if dim > length(result)
+            push!(result, axis)
+        else
+            result[dim] = _cpp_broadcast_axis(ctx, result[dim].code, axis.code)
+        end
+    end
+    _cpp_tuple(result)
+end
+
+function _cpp_broadcast_axis(ctx, left, right)
+    take_right = _cpp_name!(ctx, :take_right)
+    axis = _cpp_name!(ctx, :broadcast_axis)
+    equal = "($left.first == $right.first && $left.last == $right.last)"
+    empty = "($left.last < $left.first && $right.last < $right.first)"
+    _cpp_line!(ctx, "const bool $take_right = $left.first == $left.last || $equal || $empty;")
+    _cpp_guard!(ctx, "!$take_right && $right.first != $right.last", 1,
+                "std::invalid_argument(\"RK broadcast axes differ\")")
+    _cpp_line!(ctx, "const auto $axis = $take_right ? $right : $left;")
+    _CppValue(axis, UnitRange{Int64})
 end
 
 

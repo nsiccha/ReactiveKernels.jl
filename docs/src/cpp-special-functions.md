@@ -12,6 +12,16 @@ whose joint cuts carry the shape partial through the value loop. Its
 values agree with SpecialFunctions to rounding, and a
 negative operand or the point (0, 0) is a math domain error.
 
+`logabsgamma(x)` and `logabsbeta(a, b)` (0.2.141+) of `Float64`, `Float32` or
+integer operands return Julia's pair of a value and a sign. `logbeta(a, b)`
+and `beta(a, b)` translate from their own code, which calls `logabsbeta`;
+`logbeta` is a math domain error where the beta function is negative. The
+emitted C++ takes SpecialFunctions' own choice of formula: where the larger
+operand exceeds 8 and both are positive, its expansion of
+`loggamma(b) - loggamma(a + b)`, which keeps the digits that subtracting two
+large log-gammas would lose, and a sum of log-gammas elsewhere. An AD
+compiler differentiates the selected formula.
+
 `besselix(nu, x)`, the scaled modified Bessel function `exp(-x) I_nu(x)`, of
 a `Float64` argument and a `Float64` or integer order emits ReactiveKernels'
 own algorithm as well: a power series, Debye's uniform expansion in large

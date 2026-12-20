@@ -167,6 +167,7 @@ function _cpp_order_call(ctx, f, args, kw)
         _cpp_line!(child, "const auto $input = rk_cpp::copy($(x.code));")
         _cpp_line!(child, "rk_cpp::gather_ordered($input, $indices, $(x.code), $n);")
         _cpp_line!(ctx, _cpp_wrap(ctx, child.lines, Nothing) * ";")
+        _cpp_wrote!(ctx, x.code)
         return x
     end
     out = _cpp_name!(ctx, :order_output)

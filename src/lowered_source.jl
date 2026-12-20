@@ -68,6 +68,50 @@ end
 # A known value as source: a symbol is quoted, any other value stands for itself.
 _lowered_embed(v) = v isa Symbol ? QuoteNode(v) : v
 
+# Julia lowers `(a, b) = v` to one step per name, each passing its state on:
+#
+#     %2 = Base.indexed_iterate(v, 1);          a = getfield(%2, 1); s = getfield(%2, 2)
+#     %5 = Base.indexed_iterate(v, 2, s);       b = getfield(%5, 1)
+#
+# `code` with each name read as that element of `v` (`_KernelDestructureElement`)
+# and the steps and states dropped. A step or a state that anything else reads,
+# as `(a, rest...) = v` reads its last state, leaves the code as it is.
+function _lowered_destructuring(code, sparams)
+    known(x) = something(_lowered_constant(x isa Core.SSAValue ? code[x.id] : x, sparams), Some(nothing))
+    called(st) = Meta.isexpr(st, :call) ? known(st.args[1]) : nothing
+    steps = Dict{Int,Any}()
+    for (k, st) in pairs(code)
+        called(st) === Base.indexed_iterate && length(st.args) in (3, 4) && st.args[3] isa Int &&
+            (steps[k] = st)
+    end
+    isempty(steps) && return code
+    # The slots the states are kept in, and whether `x` reads a step or a state.
+    states = Set{Int}()
+    reads(x) = x isa Core.SSAValue ? haskey(steps, x.id) :
+        x isa Core.SlotNumber ? x.id in states :
+        x isa Core.ReturnNode ? isdefined(x, :val) && reads(x.val) :
+        x isa Core.GotoIfNot ? reads(x.cond) :
+        x isa Expr && any(reads, x.args)
+    rewritten = copy(code)
+    foreach(k -> rewritten[k] = nothing, keys(steps))
+    # The reads `getfield(%k, 1)` and `getfield(%k, 2)` of a step, by themselves
+    # or assigned to a slot.
+    for (i, st) in pairs(code)
+        target, call = Meta.isexpr(st, :(=)) ? (st.args[1], st.args[2]) : (nothing, st)
+        called(call) === getfield && length(call.args) == 3 && call.args[2] isa Core.SSAValue &&
+            haskey(steps, call.args[2].id) && call.args[3] in (1, 2) || continue
+        step = steps[call.args[2].id]
+        if call.args[3] == 1
+            element = Expr(:call, _KernelDestructureElement{step.args[3]}(), step.args[2])
+            rewritten[i] = target === nothing ? element : Expr(:(=), target, element)
+        elseif target isa Core.SlotNumber
+            push!(states, target.id)
+            rewritten[i] = nothing
+        end
+    end
+    any(reads, rewritten) ? code : rewritten
+end
+
 """
     _lowered_source(f, types)
 
@@ -92,7 +136,9 @@ statement's value read once, where no other statement runs between the two,
 stays an expression at that read, as an authored body composes it; any other
 value is bound to a local. The calls Julia's lowering writes for syntax
 (`getindex`, `setindex!`, `tuple`, `getproperty` and `getglobal`, named
-tuples, splats and keyword calls) are written as that syntax again.
+tuples, splats and keyword calls) are written as that syntax again, and a
+destructuring assignment as one element read per name
+(`_lowered_destructuring`).
 """
 function _lowered_source(f, types)
     m = try
@@ -111,7 +157,7 @@ function _lowered_source(f, types)
     control.cyclic_or_exceptional &&
         return string("the function `", f, "` has loops or exception handlers, so its lowered ",
                       "code is not translated")
-    code, reachable = ci.code, control.visited
+    reachable = control.visited
     nfixed = m.isva ? Int(m.nargs) - 2 : Int(m.nargs) - 1
     (m.isva ? length(types) >= nfixed : length(types) == nfixed) || return nothing
     sparams = try
@@ -120,6 +166,7 @@ function _lowered_source(f, types)
     catch
         Core.svec()
     end
+    code = _lowered_destructuring(ci.code, sparams)
     refusal = Ref{Union{Nothing,String}}(nothing)
     refuse(parts...) = (refusal[] === nothing && (refusal[] = string(parts...)); :nothing)
 

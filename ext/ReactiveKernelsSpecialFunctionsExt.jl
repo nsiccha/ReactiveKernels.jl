@@ -11,6 +11,10 @@ import SpecialFunctions
 
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.loggamma), args) =
     ReactiveKernels._cpp_loggamma(ctx, args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.logabsgamma), args) =
+    ReactiveKernels._cpp_logabsgamma(ctx, args)
+ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.logabsbeta), args) =
+    ReactiveKernels._cpp_logabsbeta(ctx, args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.digamma), args) =
     ReactiveKernels._cpp_digamma(ctx, args)
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.erf), args) =
@@ -28,6 +32,50 @@ ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.besselix), arg
 ReactiveKernels._cpp_external_call(ctx, ::typeof(SpecialFunctions.besseli), args) =
     ReactiveKernels._cpp_error(ctx, "`besseli` is not translated to C++; ",
         "`besselix(nu, x)`, its exponentially scaled form exp(-x) besseli(nu, x), is")
+
+# `logabsbeta` of two floats of one type for `cpp_source`
+# (`ReactiveKernels._cpp_logabsbeta`), as SpecialFunctions computes it: above
+# b = 8 its `loggammadiv` takes `loggamma(b) - loggamma(a + b)` without the
+# cancellation of two large values. The operands are ordered by a branch, not
+# by `min` and `max`, whose derivatives at a == b could both go to one operand.
+ReactiveKernels.@_record_source ReactiveKernels._logabsbeta(a, b) =
+    a > b ? ReactiveKernels._logabsbeta_ordered(b, a) : ReactiveKernels._logabsbeta_ordered(a, b)
+
+# For a <= b. A nonpositive integer `a` is a pole of `gamma(a)`, which that of
+# `gamma(a + b)` cancels where `a + b` is one too and `b` a positive integer.
+ReactiveKernels.@_record_source function ReactiveKernels._logabsbeta_ordered(a, b)
+    value = oftype(a, Inf)
+    sign = 1
+    if a > 0
+        value = ReactiveKernels._logabsbeta_positive(a, b)
+    elseif isfinite(a) && floor(a) == a
+        if a + b <= 0 && floor(b) == b
+            if b > 0
+                c = 1 - a - b
+                value = c > b ? ReactiveKernels._logabsbeta_positive(b, c) :
+                    ReactiveKernels._logabsbeta_positive(c, b)
+            end
+            sign = 2 * floor(b / 2) == b ? 1 : -1
+        end
+    else
+        (la, sa) = SpecialFunctions.logabsgamma(a)
+        (lb, sb) = SpecialFunctions.logabsgamma(b)
+        (lab, sab) = SpecialFunctions.logabsgamma(a + b)
+        value = la + lb - lab
+        sign = sa * sb * sab
+    end
+    return value, sign
+end
+
+# For 0 < a <= b, where beta(a, b) is positive, or a positive `a` and a NaN `b`.
+ReactiveKernels.@_record_source function ReactiveKernels._logabsbeta_positive(a, b)
+    if b > 8
+        value = SpecialFunctions.loggammadiv(a, b) + SpecialFunctions.loggamma(a)
+    else
+        value = SpecialFunctions.loggamma(a) + SpecialFunctions.loggamma(b) - SpecialFunctions.loggamma(a + b)
+    end
+    return value
+end
 
 # Each arm computes only what it returns: a log-gamma evaluated outside the
 # taken arm would put its pole at a = 0 into the shape derivative.

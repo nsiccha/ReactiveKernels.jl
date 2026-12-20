@@ -147,6 +147,45 @@ _cpp_erfcx_runtime() = "#ifndef REACTIVEKERNELS_CPP_ERFCX_HPP\n#define REACTIVEK
     _cpp_faddeeva_notice() * "#include <cmath>\nnamespace rk_cpp {\nnamespace faddeeva {\nusing std::exp;\n\n" *
     _cpp_faddeeva_erfcx() * "\n}\n}\n#endif\n"
 
+# SpecialFunctions.logabsgamma(x) returns `(log(abs(gamma(x))), sign)`. The C
+# library's `lgamma` is the first; its sign, which C hands back through a
+# global that threads share, is computed here. SpecialFunctions gives the
+# poles (zero of either sign and the negative integers) and the infinities the
+# sign 1.
+function _cpp_logabsgamma(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "logabsgamma takes one operand")
+    value = _cpp_float_operand(ctx, only(args))
+    value.T in (Float64, Float32) || _cpp_error(ctx,
+        "logabsgamma requires a Float64, Float32 or integer operand, got ", value.T)
+    name = _cpp_name!(ctx, :gamma_operand)
+    _cpp_line!(ctx, "const auto $name = $(value.code);")
+    # As for `loggamma`, a gradient entry supplies the `digamma` Enzyme calls.
+    push!(ctx.features, Symbol(:loggamma_, value.T))
+    sign = _cpp_value(ctx, _cpp_call(ctx, _gamma_sign, Any[_CppValue(name, value.T)]))
+    _cpp_tuple(Any[_CppValue("std::lgamma($name)", value.T), sign])
+end
+# gamma changes sign at each nonpositive integer: it is negative on (-1, 0),
+# positive on (-2, -1), and so on.
+@_record_source _gamma_sign(x) =
+    x < 0 && isfinite(x) && floor(x) != x && 2 * floor(floor(x) / 2) != floor(x) ? -1 : 1
+
+# SpecialFunctions.logabsbeta(a, b) returns `(log(abs(beta(a, b))), sign)`, and
+# `logbeta` and `beta` call it. Its method swaps the operands
+# and reflects a nonpositive integer by calling itself, so its recorded source
+# (in the SpecialFunctions extension) writes those two steps out.
+function _cpp_logabsbeta(ctx, args)
+    length(args) == 2 || _cpp_error(ctx, "logabsbeta takes two operands")
+    values = _cpp_value.(Ref(ctx), args)
+    # Julia promotes the operands to one type and then takes `float` of it.
+    T = float(promote_type((value.T for value in values)...))
+    T in (Float64, Float32) && all(value -> value.T in _CPP_SCALAR_TYPES, values) || _cpp_error(ctx,
+        "logabsbeta requires Float64, Float32 or integer operands, got ", Any[value.T for value in values])
+    _cpp_call(ctx, _logabsbeta, _cpp_converted(ctx, T, values))
+end
+function _logabsbeta end
+function _logabsbeta_ordered end
+function _logabsbeta_positive end
+
 # SpecialFunctions computes the erfcx of a Float32 in Float64 and rounds the
 # result, and that of an integer in `float(x)`; the translation does the same.
 # Every operand has a value (NaN propagates, and the value is +Inf below

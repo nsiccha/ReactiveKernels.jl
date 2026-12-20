@@ -413,7 +413,7 @@ function _kernel_endpoint_binding_names(endpoints, owner_names)
         x isa Expr || return
         if x.head === :call && !isempty(x.args)
             target = _kernel_endpoint_property_target(x.args[1], owners)
-            target === nothing || (target[1] in found || push!(found, target[1]))
+            target === nothing || (_symbol_in(target[1], found) || push!(found, target[1]))
         end
         foreach(walk, x.args)
     end
@@ -433,8 +433,8 @@ function _kernel_endpoint_dependencies(m, endpoint_names::Set{Symbol})
             # `inv(target, z)` reads the forward endpoint `target`'s graph.
             name === :inv && length(x.args) == 3 && x.args[2] isa Symbol &&
                 (name = x.args[2])
-            name in endpoint_names && name !== m.name &&
-                (name in deps || push!(deps, name))
+            _symbol_in(name, endpoint_names) && name !== m.name &&
+                (_symbol_in(name, deps) || push!(deps, name))
         end
         foreach(walk, x.args)
     end
@@ -636,15 +636,20 @@ function _kernel_scope_spec(spec::KernelSpec, scope::Symbol)
                scoped.(spec.want_names), spec.call_signature)
 end
 
+_kernel_bound_endpoint(bindings, root, method) =
+    _kernel_scope_spec(getproperty(getfield(bindings, root), method), root)
+
+_kernel_endpoint_output_type(spec::KernelSpec) = valtype(only(outputs(spec)))
+
+_kernel_inverse_endpoint(endpoint::KernelSpec, have, want) = extract(endpoint; have, want)
+
 function _kernel_endpoint_binding_spec!(st::_KernelEndpointBuildState,
                                         root::Symbol, method::Symbol)
     key = (root, method)
     get!(st.binding_specs, key) do
         var = _kernel_gensym(Symbol(root, :_, method, :_endpoint))
-        bound = Expr(:call, GlobalRef(Core, :getfield), st.bindings_var, QuoteNode(root))
-        endpoint = Expr(:call, GlobalRef(Base, :getproperty), bound, QuoteNode(method))
-        rhs = Expr(:call, GlobalRef(@__MODULE__, :_kernel_scope_spec),
-                   endpoint, QuoteNode(root))
+        rhs = Expr(:call, GlobalRef(@__MODULE__, :_kernel_bound_endpoint),
+                   st.bindings_var, QuoteNode(root), QuoteNode(method))
         push!(st.binding_prelude, :($var = $rhs))
         var
     end
@@ -691,13 +696,9 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             target = args[1]
             value = args[2]
             input_name, input_type = st.inverse_targets[target::Symbol]
-            inverse_spec() = Expr(:call, GlobalRef(@__MODULE__, :extract),
-                Expr(:parameters,
-                     Expr(:kw, :have, Expr(:tuple,
-                         (QuoteNode(n) for n in st.residual_owner_names)...,
-                         QuoteNode(target))),
-                     Expr(:kw, :want, QuoteNode(input_name))),
-                st.endpoint_vars[target::Symbol])
+            inverse_spec() = Expr(:call, GlobalRef(@__MODULE__, :_kernel_inverse_endpoint),
+                st.endpoint_vars[target::Symbol],
+                QuoteNode((st.residual_owner_names..., target)), QuoteNode(input_name))
             in_place && return _kernel_endpoint_in_place_call!(
                 st, (:inv, target), Symbol("inv(", target, ")"), inverse_spec,
                 Any[st.residual_owner_names...; value], scoped)
@@ -724,9 +725,7 @@ function _kernel_endpoint_lift!(st::_KernelEndpointBuildState, x, lifted::Vector
             st.nested_specs[placeholder] = spec
             out = _kernel_endpoint_named_output!(
                 st, _kernel_scoped_port(root, method))
-            out_type = Expr(:call, GlobalRef(@__MODULE__, :valtype),
-                            Expr(:call, GlobalRef(Base, :only),
-                                 Expr(:call, GlobalRef(@__MODULE__, :outputs), spec)))
+            out_type = Expr(:call, GlobalRef(@__MODULE__, :_kernel_endpoint_output_type), spec)
             push!(lifted, Expr(:(=), Expr(:(::), out, out_type),
                                Expr(:call, placeholder, args...)))
             return out
@@ -867,8 +866,8 @@ function _kernel_endpoint_lower_body(m::_KernelMethod, st::_KernelEndpointBuildS
     Expr(:block, block...)
 end
 
-function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
-                                         methods::Vector{_KernelMethod}, mod::Module)
+function _kernel_endpoint_definition(signature_inputs, recipe_stmts,
+                                     methods::Vector{_KernelMethod}, mod::Module)
     endpoints = _KernelMethod[m for m in methods if _kernel_endpoint_candidate(m, mod)]
     owner_names = _kernel_endpoint_owner_names(signature_inputs, recipe_stmts)
     seen_endpoints = Set{Symbol}()
@@ -974,10 +973,13 @@ function _kernel_endpoint_templates_expr(signature_inputs, recipe_stmts,
     end
     # merge copies these fresh endpoints into the extracted graph.
     push!(builder_body, Expr(:ref, KernelSpec, (endpoint_vars[m.name] for m in endpoints)...))
-    builder = Expr(:->, Expr(:tuple, owner_var, bindings_var), Expr(:block, builder_body...))
     arg_meta = _tuple(m.name => _tuple(first.(endpoint_formals[m.name])) for m in endpoints)
-    Expr(:call, _KernelEndpointTemplates, QuoteNode(_tuple(binding_names)),
-         QuoteNode(_tuple(m.name for m in endpoints)), QuoteNode(arg_meta), builder)
+    (; binding_names = _tuple(binding_names), method_names = _tuple(m.name for m in endpoints),
+       method_args = arg_meta, parameters = (owner_var, bindings_var),
+       # Locals the endpoints' recipes read. Each is assigned once, before its
+       # first reader.
+       prepared = _tuple(state.arm_children[key][1] for key in prepared_children),
+       body = Expr(:block, builder_body...))
 end
 
 # The callee of an in-place endpoint call (`_kernel_endpoint_in_place_call!`):
@@ -1526,8 +1528,7 @@ kernel_graph(object::Union{_KernelObjectSkeleton,KernelObjectSpec}) =
 # the stateless machinery (`_kernel_expand`) and build the pure endpoint
 # templates. `_kernel_object_definition` returns those parts together with the
 # expression constructing the pure skeleton, for a front end that adds metadata.
-function _kernel_object_definition(name, signature_inputs, call_signature, block,
-                                   __module__)
+function _kernel_object_parts(signature_inputs, call_signature, block, mod)
     recipe_stmts = Any[]
     method_stmts = Tuple{Symbol,Any}[]   # (form, stmt)
     for stmt in _kernel_body_statements(block)
@@ -1546,10 +1547,19 @@ function _kernel_object_definition(name, signature_inputs, call_signature, block
     end
 
     recipe_block = Expr(:block, recipe_stmts...)
-    spec_expr = _kernel_expand(recipe_block, signature_inputs, call_signature, __module__;
+    spec_expr = _kernel_expand(recipe_block, signature_inputs, call_signature, mod;
                                authored_order = true)
-    endpoint_templates = _kernel_endpoint_templates_expr(
-        signature_inputs, recipe_stmts, methods, __module__)
+    endpoints = _kernel_endpoint_definition(signature_inputs, recipe_stmts, methods, mod)
+    (; recipe_stmts, methods, spec_expr, endpoints)
+end
+
+function _kernel_object_definition(name, signature_inputs, call_signature, block,
+                                   __module__)
+    (; recipe_stmts, methods, spec_expr, endpoints) =
+        _kernel_object_parts(signature_inputs, call_signature, block, __module__)
+    builder = Expr(:->, Expr(:tuple, endpoints.parameters...), endpoints.body)
+    endpoint_templates = Expr(:call, _KernelEndpointTemplates, QuoteNode(endpoints.binding_names),
+        QuoteNode(endpoints.method_names), QuoteNode(endpoints.method_args), builder)
     skeleton = Expr(:call, _StatefulKernelSkeleton, QuoteNode(name),
         # Capture a DETACHED IMMUTABLE snapshot of the owner spec at definition
         # time instead of storing the live mutable authority.

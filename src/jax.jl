@@ -1567,29 +1567,53 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     _jax_error("the assignment target `", lhs, "` has no JAX translation", _jax_where(ctx))
 end
 
+# The names `ex` declares `local` in its own scope, not in one nested in it.
+function _jax_declared_locals!(names::Set{Symbol}, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert, :->, :function, :let, :for, :while,
+                                 :generator, :comprehension)) || return names
+    ex.head === :local || (foreach(a -> _jax_declared_locals!(names, a), ex.args); return names)
+    foreach(a -> _jax_binder_names!(names, a isa Expr && a.head !== :(::) && a.head !== :tuple ?
+                                           a.args[1] : a), ex.args)
+    names
+end
+
+# A `let` owns the names it binds and those its body declares `local`. They
+# end with it; an assignment to any other outer local outlives it.
 function _jax_expr(ctx::_JaxContext, ::Val{:let}, ex)
     ctx.host === nothing || return _host_let(ctx, ex)
     bindings, body = ex.args
     saved = copy(ctx.locals)
+    after, hidden = saved, empty(saved)
+    hide!(s) = haskey(ctx.locals, s) && get!(hidden, s, ctx.locals[s])
     frame = _jax_frame()
     frame === nothing || (frame.lets += 1)
     try
         list = bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings]
         for binding in list
             binding isa LineNumberNode && continue
-            binding isa Symbol && continue
+            binding isa Symbol && (hide!(binding); continue)
             binding isa Expr && binding.head === :(=) ||
                 _jax_error("the let binding `", binding, "` has no JAX translation",
                            _jax_where(ctx))
-            _jax_assign!(ctx, binding.args[1], binding.args[2])
+            lhs, rhs = binding.args
+            name = Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs
+            v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
+            foreach(hide!, _jax_binder_names!(Set{Symbol}(), lhs))
+            _jax_destructure!(ctx, lhs, v)
         end
+        foreach(hide!, _jax_declared_locals!(Set{Symbol}(), body))
         # Its locals are Python names of this function, so its value is an
         # expression as any other: its caller names it or reads it once.
-        return _jax_expr(ctx, body)
+        result = _jax_expr(ctx, body)
+        after = empty(saved)
+        for (s, v) in saved
+            after[s] = get(hidden, s, get(ctx.locals, s, v))
+        end
+        return result
     finally
         frame === nothing || (frame.lets -= 1)
         empty!(ctx.locals)
-        merge!(ctx.locals, saved)
+        merge!(ctx.locals, after)
     end
 end
 
@@ -2912,11 +2936,16 @@ function _jax_element_callable!(ctx::_JaxContext, inner::_JaxScope, hint, params
 end
 
 # A loop or generator range `_jax_loop_range` reads: `a:b`, `eachindex(x)`,
-# `axes(x, 1)`.
+# `axes(x, 1)`, `Base.OneTo(n)`.
 _jax_is_range_form(ctx::_JaxContext, iter) =
     iter isa Expr && iter.head === :call &&
     (_jax_colon_call(ctx, iter) ||
-     length(iter.args) >= 2 && _jax_resolve(ctx, iter.args[1]) in (eachindex, axes))
+     length(iter.args) >= 2 && _jax_resolve(ctx, iter.args[1]) in (eachindex, axes) ||
+     _jax_oneto_call(ctx, iter))
+# `Base.OneTo(n)`, the range `1:n`.
+_jax_oneto_call(ctx::_JaxContext, iter) =
+    iter isa Expr && iter.head === :call && length(iter.args) == 2 &&
+    _jax_resolve(ctx, iter.args[1]) in (Base.OneTo, Base.OneTo{Int}, Base.oneto)
 # `a:b`, also as a generated body spells it, its callee qualified
 # (`Base.:(:)`): a kernel's loop embedded in another kernel's loop is
 # translated from that body (`_jax_source_call`).
@@ -4126,10 +4155,17 @@ _jax_loop_range(ctx::_JaxContext, iter) = _jax_loop_range(ctx, _jax_range_ends(c
 # static start (a `for` can use the logical prefix up to this limit).
 _jax_padded_stop(lo::_PyVal, hi::_PyVal) = lo.static && !hi.static && !isempty(hi.limit)
 
+# The count `n` of `Base.OneTo(n)`: an `Int`, as the entries then are.
+function _jax_oneto_count(ctx::_JaxContext, n::_PyVal)
+    _jax_argument_type(n) === Int || _jax_error("`Base.OneTo` of a `", n.T, "`", _jax_where(ctx))
+    n
+end
 # The translated ends `(first, last)` of a loop range.
 function _jax_range_ends(ctx::_JaxContext, iter)
     if _jax_colon_call(ctx, iter)
         lo, hi = _jax_expr(ctx, iter.args[2]), _jax_expr(ctx, iter.args[3])
+    elseif _jax_oneto_call(ctx, iter)
+        lo, hi = _jax_literal(1), _jax_oneto_count(ctx, _jax_expr(ctx, iter.args[2]))
     elseif iter isa Expr && iter.head === :call && _jax_resolve(ctx, iter.args[1]) === eachindex
         lo = _jax_literal(1)
         hi = _jax_eachindex_length(ctx, [_jax_expr(ctx, a) for a in iter.args[2:end]])
@@ -9406,6 +9442,26 @@ function _jax_axis(ctx::_JaxContext, x::_PyVal, dim::Int)
     _PyVal("jnp.arange(1, " * _jax_dim_code(ctx, x, dim) * " + 1)",
            Base.OneTo{Int}, false, extent)
 end
+# `map` with its function as a value, a runtime helper's nested function or a
+# named one: the `do` block that calls it on one element of each vector.
+function _jax_function_call(ctx::_JaxContext, ::typeof(map), args::Vector{_PyVal})
+    ctx.host === nothing && length(args) >= 2 &&
+        all(a -> a.T isa Type && a.T <: Vector, args[2:end]) ||
+        return _jax_traceable_or_lowered(ctx, map, args)
+    fun, elements = gensym(:element), [gensym(:entry) for _ in args[2:end]]
+    collections = [gensym(:collection) for _ in elements]
+    saved = ctx.locals
+    ctx.locals = copy(saved)
+    try
+        for (name, value) in zip((fun, collections...), args)
+            ctx.locals[name] = value
+        end
+        return _jax_expr(ctx, Val(:do), Expr(:do, Expr(:call, GlobalRef(Base, :map), collections...),
+            Expr(:->, Expr(:tuple, elements...), Expr(:call, fun, elements...))))
+    finally
+        ctx.locals = saved
+    end
+end
 function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_PyVal})
     x = only(args)
     if x.T isa _JaxAggregate && x.T.T <: Base.Generator
@@ -9637,6 +9693,11 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
     if ctx.host !== nothing
         v = _host_construct(ctx, T, args)
         v === nothing || return v
+    end
+    # `Base.OneTo(n)`: the range `1:n`, of its own type.
+    if (T === Base.OneTo || T === Base.OneTo{Int}) && length(args) == 1
+        v = _jax_call(ctx, Colon(), [_jax_literal(1), _jax_oneto_count(ctx, only(args))])
+        return _PyVal(v.code, Base.OneTo{Int}, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
     end
     # `Diagonal(v)` of a vector: the dense diagonal matrix (padded alike).
     if T === LinearAlgebra.Diagonal && length(args) == 1 && args[1].T isa Type &&
@@ -10526,6 +10587,16 @@ function _jax_call_positional(ctx::_JaxContext, spec::KernelSpec, args::Vector{_
     _jax_call_positional(ctx, k, args)
 end
 
+# A prepared kernel with keyword arguments or defaults, as a runtime helper
+# holds the one it calls (`_helper_capture`): its signature's source around its
+# prepared kernel (`_provided_source`), which fills them as Julia does.
+function _jax_call_positional(ctx::_JaxContext, k::_KernelSignatureCallable, args::Vector{_PyVal})
+    v = _jax_traceable_call(ctx, k, args)
+    v === nothing && _jax_error("the kernel `", k.target, "` does not accept argument types ",
+        Tuple(_jax_argument_type(a) for a in args), _jax_where(ctx))
+    v
+end
+
 # A kernel object called with values (`lognormal(mu, s)`,
 # `gamma(; shape, scale)`): its `KernelObjectValue`, held while translating as
 # the record of its parameters behind the object itself, a structural first
@@ -11208,6 +11279,41 @@ function _jax_has_scan_read(ctx, v::_PyVal)
     false
 end
 
+# Base.Docs.doc needs the REPL on recent Julia versions. Use the authored
+# text even when the REPL has already cached a Markdown rendering in .object.
+function _jax_doc_text(doc::Base.Docs.DocStr)
+    isempty(doc.text) && return string(doc.object)
+    io = IOBuffer()
+    for part in doc.text
+        # Packages can supply a formatter for their interpolated values.
+        if applicable(Base.Docs.formatdoc, io, doc, part)
+            Base.Docs.formatdoc(io, doc, part)
+        else
+            print(io, part)
+        end
+    end
+    String(take!(io))
+end
+
+function _jax_helper_doc(f, julia_name)
+    binding = Base.Docs.Binding(parentmodule(typeof(f)), julia_name)
+    docs = String[]
+    for m in Base.Docs.modules
+        metadata = Base.Docs.meta(m; autoinit = false)
+        metadata === nothing && continue
+        group = get(metadata, binding, nothing)
+        group === nothing && continue
+        if isempty(docs)
+            custom = Base.Docs.getdoc(f, Union{})
+            custom === nothing || return string(custom)
+        end
+        for sig in group.order
+            push!(docs, rstrip(_jax_doc_text(group.docs[sig])))
+        end
+    end
+    isempty(docs) ? nothing : join(docs, "\n\n")
+end
+
 function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin, hint = nothing)
     # Integer provenance and history access proofs refer to the surrounding
     # loop/scan. Keep those helpers lexically nested so the scan can still
@@ -11260,13 +11366,9 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         laned = running !== nothing && occursin(Regex("\\b" * running * "\\b"), text)
         laned && push!(params, running)
         append!(params, bounds)
-        binding = Base.Docs.Binding(parentmodule(typeof(f)), julia_name)
-        documented = any(Base.Docs.modules) do m
-            metadata = Base.Docs.meta(m; autoinit = false)
-            metadata !== nothing && haskey(metadata, binding)
-        end
         quantity = hint === nothing ? julia_name : lstrip(name, '_')
-        doc = documented ? string(Base.Docs.doc(f)) : "Compute `$quantity` " * origin * "."
+        doc = _jax_helper_doc(f, julia_name)
+        doc === nothing && (doc = "Compute `$quantity` " * origin * ".")
         signature = [n * ": ArrayLike" for n in params]
         lines = ["def " * name * "(" * join(signature, ", ") * ") -> " *
                  (_jax_plain_function_result(v) ?

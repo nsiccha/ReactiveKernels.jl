@@ -1130,9 +1130,31 @@ naad_squash(x) = 1 / (1 + exp(-x))
         m = [sum(h[t - l + 1] * w[l] for l in 1:d if l <= t; init = 0.0) for t in 1:n]
         score = sum(abs2, m)
     end
+    # The same sums over the rows a plate collects, as a model writes a table
+    # with one row per cell (snag `comprehension-su-fb5d9786`).
+    diagonal_rows = @kernel naad_comprehension_diagonal_rows(x::Vector{Float64},
+            w::Vector{Float64}, n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        rows = plate(h) do hc
+            hc .* w
+        end
+        m = [sum(rows[t - l + 1][l] * w[l] for l in 1:min(t, d)) for t in 1:n]
+        score = sum(abs2, m)
+    end
+    diagonal_rows_scaled = @kernel naad_comprehension_diagonal_rows_scaled(x::Vector{Float64},
+            w::Vector{Float64}, n::Int, d::Int) = begin
+        h = naad_squash.(x)
+        rows = plate(h) do hc
+            hc .* w
+        end
+        m = Base.collect(x[1] * Base.sum(rows[t - l + 1][l] * w[l] for l in 1:Base.min(t, d))
+                         for t in 1:n)
+        score = sum(abs2, m)
+    end
     for (spec, steps) in ((product, 1), (typed, 1), (bound, 1), (helper, 1), (elements, 1),
                           (collected, 1), (collected_typed, 1), (diagonal, 2),
-                          (diagonal_collected, 2), (diagonal_seeded, 1))
+                          (diagonal_collected, 2), (diagonal_seeded, 1),
+                          (diagonal_rows, 1), (diagonal_rows_scaled, 1))
         n, d = 9, 4
         x, w = sin.(1:n), [0.3, 0.5, 0.2, 0.7]
         plain = prepare(spec; have = (:x, :w, :n, :d), want = :score)

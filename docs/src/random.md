@@ -3,9 +3,10 @@
 A kernel draws random numbers with pure functions of a 64-bit key and a 64-bit
 counter. A draw has no generator state: the same key and counter always give
 the same number, so a kernel that draws stays a pure graph, a run can be split
-or resumed at any counter, and native Julia, [`cpp_source`](cpp.md) and
-[`jax_source`](jax.md) compute the same draws (JAX's normals and gamma draws to
-rounding, as Emitted draws and Gamma draws below explain).
+or resumed at any counter, and native Julia, [`cpp_source`](cpp.md),
+[`jax_source`](jax.md) and `js_source` compute the same draws (normals in the
+tails or under FMA contraction and gamma draws to rounding, as Emitted draws
+and Gamma draws below explain).
 
 | Function | Result |
 | --- | --- |
@@ -104,11 +105,12 @@ t
 A NaN shape gives NaN. A shape that is zero, negative or infinite throws a
 `DomainError`. In emitted C++, the exception runtime throws and the portable
 runtime returns its domain-error status. A `jax_source` module raises it as
-a failed check. No derivative with respect to the shape is defined yet:
+a failed check, and a `js_source` module throws `JuliaError("DomainError", ...)`.
+No derivative with respect to the shape is defined yet:
 differentiating through the attempts would miss that which attempt is
 accepted depends on the shape.
 
-`cpp_source` and `jax_source` read the same counters. A draw is arithmetic on
+`cpp_source`, `jax_source` and `js_source` read the same counters. A draw is arithmetic on
 its accepted normal (with `exp` and `log` of one uniform for a shape below 1),
 so it agrees with native Julia as that normal does: see Emitted draws below.
 The acceptance test also compares a `log`. A math library whose `log`
@@ -133,16 +135,23 @@ recorded source over them, so every backend evaluates the same arithmetic.
   A JAX array's length is static, so a fill's `n` must be known when JAX
   traces, such as an input's length (`random_normals(key, 0, length(x))`); a
   length counted by a runtime integer raises a `JAXEmissionError`.
-- `js_source` does not translate them yet.
+- `js_source` (0.2.156 and later) emits Random123's Threefry2x32-20 block with
+  its BSD license notice using JavaScript's 32-bit unsigned operations and
+  `Uint32Array`, with no external library. Because a JavaScript `Number` is
+  exact only up to `2^53`, `random_fold` returns a signed 64-bit `BigInt`, and
+  the random functions (and exported `Int64` inputs used only as random keys or
+  counters) accept either an exact `Number` integer (`|x| <= 2^53`) or a
+  64-bit `BigInt`. Non-key arithmetic on a `random_fold` result raises
+  `JSEmissionError`. Dynamic fill lengths work at run time.
 
-Folds, uniforms and Bools agree bit for bit across the three. In C++, a normal
-whose uniform lies within 0.425 of 1/2, about 85% of them, uses only
-products, sums and one division, and agrees bit for bit where the compiler
-does not fuse a multiply and an add. GCC and Clang both fuse by default in C++
-when the target has fused multiply-add instructions (arm64, or x86-64 with
-`-march=native`), so compile with `-ffp-contract=off`; baseline x86-64 has
-none. The other normals also call `log` and `sqrt`, whose last bit can differ
-between math libraries. XLA fuses
+Folds, uniforms and Bools agree bit for bit across all four. In C++ and
+JavaScript, a normal whose uniform lies within 0.425 of 1/2, about 85% of
+them, uses only products, sums and one division, and agrees bit for bit where
+the compiler does not fuse a multiply and an add (JavaScript never fuses). GCC
+and Clang both fuse by default in C++ when the target has fused multiply-add
+instructions (arm64, or x86-64 with `-march=native`), so compile with
+`-ffp-contract=off`; baseline x86-64 has none. The other normals also call
+`log` and `sqrt`, whose last bit can differ between math libraries. XLA fuses
 multiply-adds where the processor has them, so `jax_source` normals agree with
 native Julia to rounding (within a few units in the last place), not bit for
 bit.

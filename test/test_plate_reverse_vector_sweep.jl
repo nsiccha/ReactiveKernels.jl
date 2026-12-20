@@ -228,9 +228,13 @@ end
     @test with_plate_reverse(setting, :vector; default = true) ===
         (RK._plate_reverse_preference() === :unset ? :vector : setting())
     wide = RK._vector_doubles() >= RK._VECTOR_SOFTPLUS_DOUBLES
+    # Forced bounds checks (`--check-bounds=yes`, as `Pkg.test` runs) keep the
+    # Poisson sweep's `exp` loop scalar: the compiler asked about it
+    # (`_vector_compiles`) compiles a checked loop, and the setting declines.
+    checked = Base.JLOptions().check_bounds == 1
     for (case, scales, vector) in ((bernoulli_case, (1.0, 3000.0), wide),
                                    (binomial_case, (1.0, 3000.0), wide),
-                                   (poisson_case, (0.5,), true),
+                                   (poisson_case, (0.5,), !checked),
                                    (log_case, (1.0,), false))
         kernel, data, _ = case(7, 1.0)
         k, _ = prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), :vector)
@@ -322,11 +326,16 @@ end
 
 @testset "a cell's store of its own row's cotangent is vector code" begin
     wide = RK._vector_doubles() >= RK._VECTOR_SOFTPLUS_DOUBLES
+    # Forced bounds checks (`--check-bounds=yes`, as `Pkg.test` runs) keep each
+    # Poisson sweep's `exp` loop scalar, so the setting declines them ("its
+    # sweep is not vector code"), as for the Poisson case above, and the
+    # gradient comes from the ordinary reverse.
+    checked = Base.JLOptions().check_bounds == 1
     report(k, active) = last(only(with_plate_reverse(() -> plate_reverse_report(k, active), :vector)))
     rows(m, s) = (y = [Float64(i % 5) for i in 1:m], eta = [s * sin(2i) for i in 1:m])
     poisson(y, t) = (sum(y .* t .- exp.(t); init = 0.0), y .- exp.(t))
     bernoulli(y, t) = (sum(y .* t .- log1pexp.(t); init = 0.0), y .- logistic.(t))
-    for (kernel, reference, vector) in ((poisson_rows, poisson, true), (bernoulli_rows, bernoulli, wide))
+    for (kernel, reference, vector) in ((poisson_rows, poisson, !checked), (bernoulli_rows, bernoulli, wide))
         (; y, eta) = rows(7, 1.0)
         k, _ = prepare_bound(kernel, (; y), (eta,), :eta, :vector)
         @test (report(k, 1) == "rule") == vector
@@ -364,7 +373,9 @@ end
         @test value == -Inf
         gradient
     end
-    @test gradients[2][[4, 11]] == [-Inf, -Inf]
+    # The rule's slope at an infinite rate; the ordinary reverse differentiates
+    # the guard's constant arm.
+    checked || @test gradients[2][[4, 11]] == [-Inf, -Inf]
     finite = setdiff(1:17, (4, 11))
     @test gradients[2][finite] ≈ (y .- exp.(eta))[finite] rtol = 1e-14
     # Two row vectors and a shared coefficient; then one array given as both,
@@ -373,8 +384,8 @@ end
         (; y, eta) = rows(m, 1.0)
         z = [cos(3i) for i in 1:m]
         k, op = prepare_bound(poisson_effects, (; y), (eta, z, 0.4), (:eta, :z, :s), :vector)
-        @test report(k, (1, 2, 3)) == "rule"
-        @test length(tape_slots(op)) == 1
+        @test (report(k, (1, 2, 3)) == "rule") == !checked
+        @test length(tape_slots(op)) == !checked
         for other in (z, eta)
             t = eta .+ 0.4 .* other
             slope = y .- exp.(t)
@@ -395,9 +406,9 @@ end
         g = [1 + i % 3 for i in 1:m]; h = [3 - i % 2 for i in 1:m]
         y = [Float64(i % 5) for i in 1:m]
         k, op = prepare_bound(poisson_gather, (; y, g, h), ([0.1, -0.4, 0.7],), :z, :vector)
-        @test report(k, 1) == "rule"
+        @test (report(k, 1) == "rule") == !checked
         slots = tape_slots(op)
-        @test length(slots) == 1
+        @test length(slots) == !checked
         for z in ([0.1, -0.4, 0.7], [2.0, 0.0, -1.5], [0.1, -0.4, 0.7])
             t = z[g] .+ 0.5 .* z[h]
             slope = y .- exp.(t)
@@ -406,12 +417,12 @@ end
             @test value ≈ sum(y .* t .- exp.(t)) rtol = 1e-12 atol = 1e-12 * m
             @test gradient ≈ [sum(slope[g .== j]; init = 0.0) + 0.5 * sum(slope[h .== j]; init = 0.0)
                               for j in 1:3] rtol = 1e-12 atol = 1e-12 * m
-            @test !only(slots).declined && !isempty(only(slots).tape)
+            @test checked || !only(slots).declined && !isempty(only(slots).tape)
         end
     end
     # A call the one pass does not cover sweeps into the operands' own shadows,
     # where rows that read one entry add into it one after another.
-    let m = 513, g = [1 + i % 3 for i in 1:m], h = [3 - i % 2 for i in 1:m], z = [0.1, -0.4, 0.7]
+    checked || let m = 513, g = [1 + i % 3 for i in 1:m], h = [3 - i % 2 for i in 1:m], z = [0.1, -0.4, 0.7]
         y = [Float64(i % 5) for i in 1:m]
         k, _ = prepare_bound(poisson_gather, (; y, g, h), (z,), :z, :vector)
         rule = only(with_plate_reverse(:vector) do
@@ -432,7 +443,7 @@ end
         y = [zeros_every > 0 && i % zeros_every == 0 ? 0.0 : Float64(1 + i % 5) for i in 1:m]
         eta = [sin(2i) for i in 1:m]
         _, op = prepare_bound(poisson_lanes, (; y), (eta,), :eta, :vector)
-        @test length(tape_slots(op)) == length(unique(y .== 0))
+        @test length(tape_slots(op)) == (checked ? 0 : length(unique(y .== 0)))
         for t in (eta, 3 .* eta, eta)
             gradient = fill(99.0, m)
             value, _ = ad_value_and_gradient!(op, gradient, t)
@@ -487,17 +498,21 @@ function value_gradient(op, a, b)
 end
 
 @testset "a branch on a cell's own values runs both arms in the vector sweep" begin
+    # Forced bounds checks keep these Poisson sweeps' `exp` loops scalar, so
+    # the setting declines them, as for the Poisson cases above, and the
+    # gradient comes from the ordinary reverse.
+    checked = Base.JLOptions().check_bounds == 1
     for kernel in (guarded_poisson, guarded_poisson_call)
         _, data, _ = poisson_case(9, 1.0)
         k, _ = prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), :vector)
         @test occursin(":condition", string(k.ast))
-        @test last(only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))) == "rule"
+        @test (last(only(with_plate_reverse(() -> plate_reverse_report(k, (1, 2)), :vector))) == "rule") == !checked
         for m in (0, 1, 9, 513), s in (0.5, 3.0)
             _, data, reference = poisson_case(m, s)
             operators = map((false, true, :vector)) do setting
                 last(prepare_bound(kernel, data, (0.3, -0.2), (:a, :b), setting))
             end
-            @test length(tape_slots(operators[3])) == (m > 0)
+            @test length(tape_slots(operators[3])) == (m > 0 && !checked)
             for (a, b) in ((0.3, -0.2), (-1.1, 0.7))
                 expected, expected_gradient = reference(a, b)
                 scale = 1 + sum(abs, expected_gradient) + m * s
@@ -514,7 +529,8 @@ end
             # the generated reverse's with the branch kept. (Not where finite
             # partials near `floatmax` overflow, as at `(709.5, 0.3)`: there
             # the SIMD sum's order decides which infinity each part reaches.)
-            m > 0 && for (a, b) in ((800.0, 0.0), (0.0, 4000.0), (1.0, -4000.0))
+            # The ordinary reverse differentiates the guard's constant arm.
+            !checked && m > 0 && for (a, b) in ((800.0, 0.0), (0.0, 4000.0), (1.0, -4000.0))
                 @test isequal(value_gradient(operators[3], a, b), value_gradient(operators[2], a, b))
             end
         end
@@ -586,13 +602,16 @@ end
 allocated(op, gradient, point) = @allocated ad_value_and_gradient!(op, gradient, point...)
 
 @testset "a plate over a lazy sum of vectors takes the vector sweep" begin
+    # Forced bounds checks keep these Poisson sweeps scalar: the setting
+    # declines them, as above, and the ordinary reverse gives the gradient.
+    checked = Base.JLOptions().check_bounds == 1
     kernels = ((poisson_sum, false), (poisson_sum_guarded, true), (poisson_sum_lanes, false))
     for (kernel, third) in kernels, m in (1, 2, 9, 40, 513), zeros_every in (0, 4)
         y = [zeros_every > 0 && i % zeros_every == 0 ? 0.0 : Float64(1 + i % 5) for i in 1:m]
         x = third ? [0.3 * cos(5i) for i in 1:m] : zeros(m)
         u = [sin(2i) for i in 1:m]; v = [0.5 * cos(3i) for i in 1:m]
         bound = third ? (; y, x) : (; y)
-        arms = kernel === poisson_sum_lanes ? length(unique(y .== 0)) : 1
+        arms = checked ? 0 : kernel === poisson_sum_lanes ? length(unique(y .== 0)) : 1
         # Both terms active, then one: the other is a constant the sweep reads.
         for active in ((:u, :v), :u, :v)
             off, op = map((false, :vector)) do setting
@@ -673,10 +692,11 @@ end
             end
         end
     end
-    # The sum takes the rule where the gathered term does.
+    # The sum takes the rule where the gathered term does (under forced bounds
+    # checks, neither does).
     m = 40; g = [1 + i % 7 for i in 1:m]; y = [Float64(i % 5) for i in 1:m]
     op = last(prepare_bound(poisson_sum_gather, (; y, g), (sin.(1:m), cos.(1:7)), (:u, :z), :vector))
-    @test length(tape_slots(op)) == 1
+    @test length(tape_slots(op)) == !(Base.JLOptions().check_bounds == 1)
 end
 
 @testset "other lazy operands under the vector setting" begin

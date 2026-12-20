@@ -153,7 +153,8 @@ evaluation of an instance argument. Recorded helpers can provide fixed
 algorithm literals; numerical model settings still belong in runtime HAVEs.
 
 [C++ special functions](cpp-special-functions.md) covers SpecialFunctions'
-`loggamma`, `digamma`, `erf`, `erfc`, `erfcx`, `gamma_inc` and `besselix`.
+`loggamma`, `logbeta`, `digamma`, `erf`, `erfc`, `erfcx`, `gamma_inc` and
+`besselix`.
 
 Owned scalar-result rules emit graph-derived reverse registrations in both
 runtimes. LLVM `opt` must run `preserve-nvvm,enzyme,preserve-nvvm-end`;
@@ -206,6 +207,8 @@ the graph.
 Authored `throw` maps `ArgumentError`/`DimensionMismatch` to status 1,
 `DomainError` to 4, `OverflowError` to 8, `ErrorException`/`AssertionError`
 to 10, and `ReactiveKernels.FactorizationFailure` to 11; `error(message)` uses 10.
+`ReactiveKernels._runtime_check(valid, failure)` gives `failure`'s status where
+`valid` is false, as `valid || throw(failure)` does.
 Statuses 9 and 11 are numerical failures (native Julia's
 `ReactiveKernels.NumericalFailure`): the inputs were valid, but the method
 could not produce a value at that point, so a log-density caller may answer

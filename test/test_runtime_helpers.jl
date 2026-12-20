@@ -91,6 +91,192 @@ end
     @test (@inferred shadow(first)(xs)) === 1.
 end
 
+@testset "a do block is the call with its function first" begin
+    xs = [1.0, 2.0]
+    build(def; bindings...) = compile_helper(def; mod = Provider, bindings = (; bindings...))
+    f = build(:(f(x) = sum(map(x) do v; v^2 + 1; end)))
+    @test (@inferred f(xs)) === 7.0
+    @test f(Float64[]) === 0.0
+
+    # Keywords stay keywords, and the block reads arguments and bindings.
+    total = build(:(total(x, k; start) = sum(x; init = start) do v
+        leaf(v) * k
+    end); leaf = abs)
+    @test (@inferred total([-1.0, 2.0], 3.0; start = 0.5)) === 9.5
+    @test (@inferred total(Float64[], 3.0; start = 0.5)) === 0.5
+    both = build(:(both(x, y) = map(x, y) do a, b; a - b; end))
+    @test (@inferred both(xs, [5.0, 7.0])) == [-4.0, -5.0]
+    call = build(:(call(x) = let g = (h -> h()); g() do; x + 1; end end))
+    @test call(2.0) === 3.0
+
+    # An inner parameter hides the outer one only inside its own block.
+    nested = build(:(nested(x) = map(x) do v
+        sum(x) do v; v * offset; end + v
+    end); offset = 10.0)
+    @test (@inferred nested(xs)) == [31.0, 32.0]
+    make = build(:(make(T, k) = map(T) do v; w -> scope.mean(w) * v + k; end);
+                 scope = Statistics)
+    @test [g(xs) for g in make([1.0, 2.0], 0.5)] == [2.0, 3.5]
+
+    # What a lambda may not do, a block may not do either.
+    for def in (:(bad(x) = map(x) do y; x += y; end),
+                :(bad(x) = map(x) do (a, b); a; end),
+                :(bad(x) = map(x) do a, a; a; end))
+        @test_throws ArgumentError build(def)
+    end
+end
+
+# `def` built as a helper, and the same source compiled by Julia in the module
+# that supplies its globals. In that module a binding would be a global too.
+function helper_and_julia(def; mod = Provider, bindings...)
+    signature, body = def.args
+    plain = Module()
+    Core.eval(plain, :(using Statistics))
+    for (name, value) in pairs(bindings)
+        Core.eval(plain, Expr(:(=), name, QuoteNode(value)))
+    end
+    arguments = Expr(:tuple, signature.args[2:end]...)
+    compile_helper(def; mod, bindings = (; bindings...)), Core.eval(plain, Expr(:->, arguments, body))
+end
+
+@testset "a nested function assigns its own locals" begin
+    evaluations = ReactiveKernels._construction_evaluations()
+    xs = [1.0, 2.0]
+    for def in (:(f(x) = sum(map(v -> begin y = v^2; y + 1 end, x))),
+                :(f(x) = sum(map(x) do v; y = v^2; y + 1; end)),
+                :(f(x) = sum(begin y = v^2; y + 1 end for v in x)),
+                :(f(x) = sum([begin y = v^2; y += 1; y end for v in x if (c = v; c > 0)])))
+        f = compile_helper(def; mod = Provider)
+        @test (@inferred f(xs)) === 7.0
+    end
+
+    # Each body follows Julia's scopes: the same source as a plain function
+    # returns the same value, of the same type.
+    for def in (
+            # Locals of nested functions, at several levels.
+            :(f(x) = map(x) do v
+                y = v + 1
+                inner = sum(x) do w
+                    z = y * w
+                    z - v
+                end
+                inner + y
+            end),
+            # A parameter, an updating operator, a chain, a branch, a pattern.
+            :(f(x) = map(x) do v; v = 2v; v += 1; v; end),
+            :(f(x) = map(x) do v; a = b = v; a ÷= 2; a + b; end),
+            :(f(x) = map(x) do v; if v > 1; y = v else y = -v end; y; end),
+            :(f(x) = map(x) do v; y = 0.0; v > 1 && (y = v); y; end),
+            :(f(x) = map(x) do v; (a, b) = (v, 2v); (b, a) = (a, b); a - b; end),
+            :(f(x) = map(x) do v; (; re, im) = complex(v, 2v); re * im; end),
+            :(f(x) = begin (_, s) = (0, sum(x)); map(v -> begin (_, b) = (v, v * s); b end, x) end),
+            # A `let` assigns a local around it, or adds one of its own.
+            :(f(x) = map(x) do v
+                y = v
+                let k = 2
+                    y = k * y
+                    t = y + k
+                    t * y
+                end + y
+            end),
+            :(f(x) = map(x) do v; let a = begin t = v; t + 1 end, b = a + t; a * b end; end),
+            # Siblings share names, not variables.
+            :(f(x) = sum(v -> begin y = v; y end, x) - sum(begin y = 2v; y end for v in x)),
+            # A named tuple's fields are no assignments.
+            :(f(x) = map(x) do v; (y = v, z = 2v); end),
+            # Locals next to a nested function, captured with their final value.
+            :(f(x) = begin s = sum(x); map(v -> v - s, x) end),
+            :(f(x) = begin
+                s = sum(x)
+                s /= length(x)
+                centered = map(v -> v - s, x)
+                t = sum(abs2, centered)
+                map(v -> begin s1 = v * s; s1 + t end, centered)
+            end),
+            :(f(x) = begin
+                if length(x) > 1; s = 1.0 else s = 2.0 end
+                map(v -> v - s, x)
+            end),
+            :(f(x) = begin g = v -> (y = 2v; y); map(w -> g(w) + 1, x) end))
+        f, reference = helper_and_julia(def)
+        for x in (xs, [3.0], [-1.0, 0.5, 4.0])
+            @test (@inferred f(x)) == Base.invokelatest(reference, x)
+        end
+        @test typeof(f(xs)) === typeof(Base.invokelatest(reference, xs))
+    end
+    @test ReactiveKernels._construction_evaluations() == evaluations
+end
+
+@testset "a local hides a binding of its name" begin
+    xs = [1.0, 2.0]
+    for def in (
+            # In the nested function that assigns it, and only there.
+            :(f(x) = sum(map(v -> (s = 2v; s), x)) + s),
+            :(f(x) = map(x) do v; s = v; sum(w -> w * s, x); end),
+            :(f(x) = begin y = s; map(v -> begin s = v + y; s end, x) end),
+            # In the helper's own body.
+            :(f(x) = begin s = sum(x); map(v -> v - s, x) end),
+            # In a `let` block, which the binding is not read outside.
+            :(f(x) = map(v -> let; s = 2v; s + 1 end, x)))
+        f, reference = helper_and_julia(def; s = 10.0)
+        @test (@inferred f(xs)) == Base.invokelatest(reference, xs)
+    end
+    # As for a global, a read before the assignment finds no value.
+    f, reference = helper_and_julia(:(f(x) = map(v -> begin t = s; s = v; t end, x)); s = 10.0)
+    @test_throws UndefVarError f(xs)
+    @test_throws UndefVarError Base.invokelatest(reference, xs)
+    # A bound module or type hides like any value.
+    f = compile_helper(:(f(x) = map(v -> begin T = v; T + 1 end, x) .+ T(scope.mean(x)));
+                       mod = Provider, bindings = (; T = Float32, scope = Statistics))
+    @test (@inferred f(xs)) == [3.5, 4.5]
+end
+
+@testset "a nested function that shares a changing variable is refused" begin
+    refusal(def; bindings...) = try
+        compile_helper(def; mod = Provider, bindings = (; bindings...))
+        nothing
+    catch e
+        e isa ArgumentError || rethrow()
+        e.msg
+    end
+    for (def, reason) in (
+            # It assigns a variable of the scope around it, also one that is
+            # assigned only later, in a branch, or through several levels.
+            :(f(x) = map(y -> (x += y), x)) => "assigns `x`",
+            :(f(x) = let t = 0.0; map(v -> (t = t + v), x) end) => "assigns `t`",
+            :(f(x) = begin g = map(v -> (y = v; y), x); y = 1; (g, y) end) => "assigns `y`",
+            :(f(x) = begin x[1] > 0 && (y = 1); map(v -> (y = v; y), x) end) => "assigns `y`",
+            :(f(x) = map(v -> sum(w -> (v = w; v), x), x)) => "assigns `v`",
+            :(f(x) = begin y = 0.0; [begin y = v; y end for v in x] end) => "assigns `y`",
+            :(f(x) = map(v -> begin (x, b) = (v, v); b end, x)) => "assigns `x`",
+            # It reads one that changes after it is created. `g` would keep the
+            # first value of `s`, where Julia's closure returns the second.
+            :(f(x) = begin s = 1.0; g = v -> v + s; s = 2.0; map(g, x) end) => "`s` is assigned again",
+            :(f(x) = begin s = 1.0; g = v -> v + s; x[1] > 0 && (s = 2.0); map(g, x) end) =>
+                "`s` is assigned again",
+            :(f(x) = begin x = map(v -> v / sum(x), x); x end) => "`x` is assigned again",
+            :(f(x) = map(begin s = 1.0; v -> v + s end, begin s = 2.0; x end)) => "another operand",
+            # Or one that may have no value there.
+            :(f(x) = begin x[1] > 0 && (s = 1.0); map(v -> v + s, x) end) => "`s`, which may not",
+            :(f(x) = begin g = v -> v > 0 ? g(v - 1) : v; map(g, x) end) => "`g`, which may not",
+            # It writes into a value, or leaves Julia's plain scopes.
+            :(f(x) = map(v -> (x[1] = v), x)) => "plain names",
+            :(f(x) = map(v -> (y = [v]; y .= 1; y), x)) => "plain names",
+            :(f(x) = map(v -> begin y::Int = v; y end, x)) => "plain names",
+            :(f(x) = map(v -> begin (a, b...) = (v, v); a end, x)) => "plain names",
+            :(f(x) = map(v -> begin global y = v; y end, x)) => "`global`",
+            :(f(x) = map(v -> begin local y = v; y end, x)) => "`local`",
+            :(f(x) = map(v -> begin y = v; for i in 1:2; y += i end; y end, x)) => "`for`",
+            :(f(x) = map(v -> begin y = v; return y end, x)) => "`return`",
+            :(f(x) = map((a, (b, c)) -> a, x)) => "not plain names")
+        message = refusal(def)
+        @test message !== nothing && occursin(reason, message)
+    end
+    # One name for a `let` block's own local and for a binding next to it.
+    @test occursin("`s` is a local of one `let`",
+                   refusal(:(f(x) = map(v -> (let; s = v; s end) + s, x)); s = 1.0))
+end
+
 @testset "lexical values, defaults and unsupported definitions" begin
     def = :(f(x::Real = 2; y = z + x, z::Int = transform(y)) = (x, y, z))
     f = compile_helper(def; mod = Provider, bindings = (; x = -1, z = 7))

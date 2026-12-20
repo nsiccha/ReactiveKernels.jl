@@ -10,8 +10,8 @@
 # other than the dotted one are names, numbers and `zero`/`one` of a type,
 # and its loop's code outside the vector's entries is checked to set no error
 # (`_cpp_may_set_error`). The fused loop runs only where every array it reads
-# has the vector's length and that length is at most 128, a length `cumsum`
-# sums in one pass, entry after entry (`cumsum_into`); the lengths are read
+# has the vector's length and any running `cumsum` fits in one block of
+# Julia's pairwise sum (`cumsum_into`); the lengths are read
 # with no error (`rk_cpp::quiet_length`). Elsewhere, the vector is computed
 # first, into an array of its own, and the reader runs as before.
 
@@ -239,6 +239,7 @@ function _cpp_fused_cat(ctx, args, lazy, step)
     value = _cpp_cat(ctx, :vcat, args; fused = (; cells, n, setup))
     value === nothing && return nothing
     lengths = ["rk_cpp::quiet_length($(a.code))" for a in arrays]
-    condition = "$n >= 0 && $n <= 128" * join((" && $l == $n" for l in Iterators.drop(lengths, 1)))
+    limit = running ? " && $n <= $_CPP_CUMSUM_BLOCK_SIZE" : ""
+    condition = "$n >= 0$limit" * join((" && $l == $n" for l in Iterators.drop(lengths, 1)))
     String["const int64_t $n = $(first(lengths));", "if ($condition) {", "return $(value.code);", "}"]
 end

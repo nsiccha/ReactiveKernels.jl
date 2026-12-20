@@ -198,6 +198,8 @@ end
     for runtime in (:exceptions, :portable)
         source = cpp_source(crp_density; name = :crp, runtime)
         @test occursin("for (", source)
+        # No branch token is left (`test_cpp_rule_adapters.jl`); no compiler needed.
+        @test !occursin(r"[\x01\x02]", source)
         compiler === nothing && (@test_skip false; continue)
         mktempdir() do dir
             file, library = joinpath(dir, "crp.cpp"), joinpath(dir, "crp." * Libdl.dlext)

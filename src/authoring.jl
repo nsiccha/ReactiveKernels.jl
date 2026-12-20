@@ -244,6 +244,22 @@ Base.copy(callable::_KernelSignatureCallable{<:_ScheduledBatchedKernel}) =
     _kernel_signature_invoke(callable, args, NamedTuple(kwargs))
 end
 
+# A helper that calls another helper, or a kernel with keywords or defaults,
+# runs the inner call through the wrapper methods of the outer one. Each
+# wrapper holds the callables it can call, so the nesting is well founded like
+# that of source operations (core.jl, `_mark_source_call_recursion!`). Without
+# this, inference widened the inner call to `Any` unless something had inferred
+# it before (snag `a-compiled-helpe-940f14ec`).
+_source_callable_type(::Type{<:Union{_KernelSignatureCallable,_CompiledHelper}}) = true
+
+# The methods one call of a wrapper runs: its positional method, its keyword
+# method and the body both of them share.
+function _signature_call_methods(@nospecialize(T::Type))
+    method = which(Tuple{T,Vararg{Any}})
+    Method[method, which(Tuple{typeof(Core.kwcall),NamedTuple,T,Vararg{Any}}),
+           methods(Base.bodyfunction(method))...]
+end
+
 inputs(callable::_KernelSignatureCallable) = inputs(callable.target)
 outputs(callable::_KernelSignatureCallable) = outputs(callable.target)
 code_expr(callable::_KernelSignatureCallable; kwargs...) = code_expr(callable.target; kwargs...)
@@ -3926,13 +3942,13 @@ end
 # `try`, or a macro call (opaque syntax).  A nested generator's
 # `for` clauses bind its own variables and are not assignments; their
 # iterators and the generator's term are checked.
+const _KERNEL_JULIA_SCOPE_HEADS = (:return, :break, :continue, :local, :global, :const,
+    :for, :while, :try, :macrocall, :function, :symboliclabel, :symbolicgoto)
 function _kernel_fold_term_escapes(ex)
     ex isa Expr || return false
     ex.head in (:quote, :inert, :meta) && return false
     ex.head === :let && return !_kernel_fold_plain_let(ex)
-    ex.head in (:return, :break, :continue, :local, :global, :const, :for, :while,
-                :try, :macrocall, :function, :symboliclabel, :symbolicgoto) &&
-        return true
+    ex.head in _KERNEL_JULIA_SCOPE_HEADS && return true
     _kernel_assignment_head(ex.head) && return true
     if ex.head === :kw && length(ex.args) == 2
         return _kernel_fold_term_escapes(ex.args[2])
@@ -4038,7 +4054,10 @@ function _traceable_hinted_definition(def)
     hints = Symbol[]
     inner = def
     while inner isa Expr && inner.head === :macrocall
-        position = findfirst(hint -> first(hint) == inner.args[1], _TRACEABLE_HINTS)
+        # `inner` is reassigned, so a closure that read it would box it and
+        # leave `inner.head` below untyped.
+        name = inner.args[1]
+        position = findfirst(hint -> (_untyped(first(hint)) == name)::Bool, _TRACEABLE_HINTS)
         position === nothing && break
         pushfirst!(hints, last(_TRACEABLE_HINTS[position]))
         inner = inner.args[end]
@@ -4961,7 +4980,7 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
              nothing, nothing, QuoteNode(mod))
     end
     native = Expr(:->, Expr(:tuple, deps...), _kernel_native_body(rhs, mod, known))
-    if split && form === :fused
+    if split && _kernel_expression_form(form)
         native = _kernel_split_callable(rhs, deps, native,
             _kernel_split_native_body(mod, known), _kernel_split_ignored_body(mod, known))
     end
@@ -7886,4 +7905,5 @@ _record_field_pair(port::Symbol) = port => port
 _record_field_pair(read) = throw(ArgumentError(
     "a record field is `field => port` or a port name; got $(repr(read))"))
 
+include("constructor_scopes.jl")
 include("kernel_constructors.jl")

@@ -117,6 +117,12 @@ Writing a borrowed input, or into an array whose elements are arrays, raises
 `a[I...] .= x` is a view of `a`, which is not translated; read `a` after the
 write.
 
+`similar(a)`, `similar(a, T)`, `similar(a, n)` and `similar(a, T, m, n)` of a
+numerical vector, range or matrix (0.2.141+) allocate a new array to write
+into, as `Array{T}(undef, m, n)` does. Extents are integers or one tuple of
+them, such as `size(b)`; ranges such as `axes(b)` are refused. Julia leaves
+the entries undefined, so write each one before reading it.
+
 ## Writes into nested elements
 
 From 0.2.112 the portable runtime writes into the elements of a vector of

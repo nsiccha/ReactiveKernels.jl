@@ -282,6 +282,8 @@ end
 
 # The translation of one of these Base calls, or `nothing` for any other.
 function _cpp_base_call(ctx, f, args)
+    number = _cpp_number_call(ctx, f, args)
+    number === nothing || return number
     f in (get, checkbounds) && return _cpp_total_read(ctx, f, args)
     if f === repr && length(args) == 1 && only(args) isa _CppValue
         return _cpp_repr(ctx, only(args))
@@ -410,6 +412,8 @@ function _cpp_base_call(ctx, f, args)
         return _cpp_hypot(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === muladd && length(args) == 3
         return _cpp_muladd(ctx, _cpp_value.(Ref(ctx), args)...)
+    elseif f === promote && !isempty(args)
+        return _cpp_promote(ctx, _cpp_value.(Ref(ctx), args))
     elseif f === evalpoly && length(args) == 2
         return _cpp_evalpoly(ctx, _cpp_value.(Ref(ctx), args)...)
     elseif f === isequal && length(args) == 2
@@ -423,8 +427,77 @@ function _cpp_base_call(ctx, f, args)
         return decided === nothing ? _CppValue("(!" * same.code * ")", Bool) : _cpp_static_bool(!decided)
     elseif f isa Type && f <: Array && !isempty(args) && args[1] isa UndefInitializer
         return _cpp_undef_array(ctx, f, args[2:end])
+    elseif f === similar && !isempty(args) && _cpp_indexed(args[1])
+        return _cpp_similar(ctx, args)
     end
     nothing
+end
+
+# A number is a collection of one entry, itself (Base's `number.jl`): its
+# `length` and its first and last index are 1, its `size` and `axes` are `()`
+# with extent 1 along every dimension, and `first(x)`, `last(x)`, `copy(x)` and
+# `x[1]` are `x`. Its type decides all of them, so no runtime function takes a
+# number as an array, and a program reading `length(x[i])` is the same Julia
+# source whether `x[i]` is a number or a vector. `nothing` for any other call.
+const _CPP_NUMBER_READS = (length, firstindex, lastindex, isempty, eachindex, size, axes, first, last, copy, getindex)
+function _cpp_number_call(ctx, f, args)
+    f in _CPP_NUMBER_READS && !isempty(args) || return nothing
+    x = first(args)
+    x isa Number && (x = _cpp_value(ctx, x))
+    _cpp_is_number(x) && !_cpp_is_bottom(x) || return nothing
+    f === getindex && return _cpp_number_at(ctx, x, args[2:end])
+    one_entry = _cpp_literal(ctx, Int64(1))
+    if length(args) == 1
+        f in (first, last, copy) && return x
+        _cpp_evaluated!(ctx, x)
+        f in (size, axes) && return _cpp_tuple(_CppValue[])
+        f === isempty && return _cpp_static_bool(false)
+        return f === eachindex ? _CppValue("rk_cpp::range{1, 1}", UnitRange{Int64}) : one_entry
+    elseif length(args) == 2 && f in (size, axes, firstindex, lastindex)
+        # Every dimension has extent 1; one below 1 is Julia's BoundsError.
+        _cpp_evaluated!(ctx, x)
+        dimension = _cpp_name!(ctx, :dimension)
+        _cpp_line!(ctx, "const int64_t $dimension = $(_cpp_index(ctx, args[2]));")
+        _cpp_guard!(ctx, "$dimension < 1", 3, "std::out_of_range(\"RK scalar dimension\")")
+        return f === axes ? _CppValue("rk_cpp::range{1, 1}", UnitRange{Int64}) : one_entry
+    end
+    nothing
+end
+
+# `x[i...]` of a number, whose indices are evaluated (with their statements
+# `lines`): `x` where each is 1, and otherwise Julia's BoundsError. `x` is
+# evaluated before its indices, as Julia evaluates it.
+function _cpp_number_at(ctx, x, indices; lines = String[])
+    checked = filter(index -> !(index isa _CppValue && index.literal === Int64(1)), indices)
+    if isempty(checked)
+        append!(ctx.lines, lines)
+        return x
+    end
+    if !_cpp_is_local_name(ctx, x.code)
+        held = _cpp_name!(ctx, :number)
+        _cpp_line!(ctx, "const auto $held = $(x.code);")
+        x = _CppValue(held, x.T, x.owned, x.literal)
+    end
+    append!(ctx.lines, lines)
+    positions = map(checked) do index
+        _cpp_is_optional_index(index) && (index = _cpp_present_index(ctx, index))
+        position = _cpp_name!(ctx, :number_index)
+        _cpp_line!(ctx, "const auto $position = $(_cpp_index(ctx, index));")
+        position
+    end
+    _cpp_guard!(ctx, join(("$position != 1" for position in positions), " || "), 3,
+                "std::out_of_range(\"RK number index\")")
+    x
+end
+# A number as the tuple of its one entry, for a translation that reads a
+# collection entry by entry (a loop, `sum`, `prod`); any other value as it is.
+_cpp_number_entries(x) = _cpp_is_number(x) && !_cpp_is_bottom(x) ? _cpp_tuple(_CppValue[x]) : x
+# The same read as source spells it, where `begin` and `end` are 1.
+function _cpp_number_ref(ctx, x, indices)
+    child = _cpp_subcontext(ctx)
+    child.locals[:begin] = child.locals[:end] = _cpp_literal(ctx, Int64(1))
+    values = Any[_cpp_expr(child, index) for index in indices]
+    _cpp_number_at(ctx, x, values; lines = child.lines)
 end
 
 # `first(x)` and `last(x)` of an array: its first or last entry, in
@@ -817,9 +890,13 @@ end
 # A value known while translating whose operand is still evaluated, as Julia
 # evaluates it, for any effect or error it has.
 function _cpp_static_value(ctx, x, value::Bool)
+    _cpp_evaluated!(ctx, x)
+    _cpp_static_bool(value)
+end
+function _cpp_evaluated!(ctx, x)
     isempty(x.code) || _cpp_is_local_name(ctx, x.code) || x.literal !== nothing ||
         _cpp_line!(ctx, "static_cast<void>($(x.code));")
-    _cpp_static_bool(value)
+    nothing
 end
 
 # `eps(T)` and `eps()` (Float64's) are constants of the type; `eps(x)` of a
@@ -866,6 +943,18 @@ function _cpp_copysign(ctx, x, y)
     _CppValue("($(sx.code) != $(sy.code) ? rk_cpp::subtract<$T>(0, $a) : $a)", x.T)
 end
 
+# The numbers `values`, each converted to `T` unless it is one already.
+_cpp_converted(ctx, T, values) =
+    Any[v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in values]
+
+# `promote(x, y, ...)` of real numbers: the tuple of them in the one type they
+# promote to.
+function _cpp_promote(ctx, values)
+    all(v -> v.T in _CPP_SCALAR_TYPES, values) || _cpp_error(ctx, "`promote` of argument types ",
+        Any[v.T for v in values], " is not translated yet; of real numbers it is")
+    _cpp_tuple(_cpp_converted(ctx, promote_type((v.T for v in values)...), values))
+end
+
 # `hypot(x, y)` of real numbers: `sqrt(x^2 + y^2)` without overflow or
 # underflow in between, in the float type the operands promote to, as Julia's
 # (`hypot(3, 4) === 5.0`, `hypot(3f0, 4) === 5f0`). An infinite operand gives
@@ -875,7 +964,7 @@ function _cpp_hypot(ctx, x, y)
     (x.T in _CPP_SCALAR_TYPES && y.T in _CPP_SCALAR_TYPES && x.T !== Bool && y.T !== Bool) ||
         _cpp_error(ctx, "hypot of a ", x.T, " and a ", y.T, " is not translated yet; of two real numbers it is")
     T = float(promote_type(x.T, y.T))
-    x, y = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y))
+    x, y = _cpp_converted(ctx, T, (x, y))
     _CppValue("std::hypot($(x.code), $(y.code))", T)
 end
 
@@ -889,7 +978,7 @@ function _cpp_muladd(ctx, x, y, z)
     all(v -> v.T in _CPP_SCALAR_TYPES, (x, y, z)) || _cpp_error(ctx, "`muladd` of a ", x.T, ", a ", y.T,
         " and a ", z.T, " is not translated yet; of real numbers it is")
     T = promote_type(x.T, y.T, z.T)
-    x, y, z = (v.T === T ? v : _cpp_value(ctx, _cpp_call(ctx, T, Any[v])) for v in (x, y, z))
+    x, y, z = _cpp_converted(ctx, T, (x, y, z))
     _cpp_call(ctx, +, Any[_cpp_call(ctx, *, Any[x, y]), z])
 end
 
@@ -1025,6 +1114,25 @@ function _cpp_undef_array(ctx, A, dims)
     _cpp_call(ctx, zeros, Any[E, dims...])
 end
 
+# `similar(A)`, `similar(A, T)`, `similar(A, dims...)` and
+# `similar(A, T, dims...)` of a numerical vector, range or matrix: the new
+# `Array{T}(undef, dims...)` Julia makes, of `A`'s element type without `T` and
+# of its shape without extents. With extents it reads only `A`'s type; `A` is
+# still evaluated for any error it has.
+function _cpp_similar(ctx, args)
+    A = args[1] isa _CppBroadcast ? _cpp_materialize(ctx, args[1]) : _cpp_value(ctx, args[1])
+    rest = args[2:end]
+    E = !isempty(rest) && rest[1] isa Type ? popfirst!(rest) : eltype(A.T)
+    E in _CPP_SCALAR_TYPES || _cpp_error(ctx, "`similar` of a ", A.T, " with element type ", E,
+        " is not translated yet; a new vector or matrix of numbers is")
+    isempty(rest) && return _cpp_undef_array(ctx, Array{E}, _cpp_shape!(ctx, A))
+    extents(d) = d isa _CppValue && (d.T <: Integer || d.T <: Tuple{Vararg{Integer}} && length(rest) == 1)
+    all(extents, rest) || _cpp_error(ctx, "`similar` of a ", A.T, " with extents of types ",
+        _cpp_argtypes(rest), " is not translated yet; integers or one tuple of integers, such as `size(A)`, are")
+    _cpp_static_value(ctx, A, false)
+    _cpp_undef_array(ctx, Array{E}, rest)
+end
+
 # `maximum(x; init)`, `maximum(f, x; init)` and `minimum`'s: a fold from
 # `init` (`_cpp_maximum_init`) in the type `max` or `min` of `init` and `f` of
 # an entry promote to. `nothing` for any other keyword call.
@@ -1098,11 +1206,12 @@ end
 # or `Base.mul_prod`, each step in the type those give; the tuple's length and
 # element types are known while translating, so the fold is unrolled like a
 # loop over the tuple (`_cpp_tuple_loop!`), each step held in a local in that
-# order. `nothing` for an operand that is not a tuple or for other keywords.
+# order. A number is reduced as the tuple of itself. `nothing` for any other
+# operand or for other keywords.
 function _cpp_tuple_reduction(ctx, f, args, kw)
     f in (sum, prod) && length(args) in (1, 2) && all(((k, _),) -> k === :init, kw) && length(kw) <= 1 ||
         return nothing
-    t = last(args)
+    t = _cpp_number_entries(last(args))
     t isa _CppValue && t.T <: Tuple || return nothing
     g = length(args) == 1 ? identity : first(args)
     g isa _CppValue && _cpp_error(ctx, "`", f, "` of a runtime callable is not translated yet")
@@ -1423,24 +1532,32 @@ function _cpp_print_string_helpers!(ctx)
     end
 end
 
-# `"text $x more"`, a string Julia interpolates (`string("text ", x, " more")`):
-# each interpolated value is computed in order, as Julia computes it. The
-# exception runtime builds the message, each number printed as Julia's `print`
-# prints it (a float's shortest digits that read back as it, "1.0e-5", "NaN");
-# the portable runtime reports an exception by its status alone, so its message
-# keeps the authored text.
-function _cpp_interpolation(ctx, ex)
+# `"text $x more"`, a string Julia interpolates, and `string("text ", x, " more")`,
+# the call Julia lowers it to: each value is computed in order, as Julia
+# computes it. The exception runtime builds the message, each number printed as
+# Julia's `print` prints it (a float's shortest digits that read back as it,
+# "1.0e-5", "NaN"); the portable runtime reports an exception by its status
+# alone, so its message keeps the authored text. Parts all known while
+# translating are joined there, into a literal.
+#
+# `evaluate` gives each part's value: the translation of its source expression,
+# or, for a call whose operands are translated already (`_cpp_string_call`),
+# the operand as it is (as `_cpp_vector_literal`'s does).
+function _cpp_interpolation(ctx, parts, evaluate = part -> _cpp_expr(ctx, part))
     pieces = String[]
     template = IOBuffer()
-    for part in ex.args
-        if part isa String
-            print(template, part)
-            push!(pieces, _cpp_literal(ctx, part).code)
+    known = true
+    for part in parts
+        value = part isa String ? nothing : _cpp_value(ctx, evaluate(part))
+        text = value === nothing ? part : _cpp_known_text(value)
+        if text !== nothing
+            print(template, text)
+            push!(pieces, _cpp_literal(ctx, text).code)
             continue
         end
-        value = _cpp_value(ctx, _cpp_expr(ctx, part))
         _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
-        print(template, "\$(", part, ")")
+        known = false
+        print(template, "\$(", part isa _CppValue ? "..." : part, ")")
         if _cpp_is_portable(ctx)
             # The template keeps the authored text, so any value may be
             # interpolated: it is computed, in order, and never printed.
@@ -1454,15 +1571,105 @@ function _cpp_interpolation(ctx, ex)
         _cpp_line!(ctx, "const auto $name = $(value.code);")
         push!(pieces, "rk_cpp::print_string($name)")
     end
+    known && return _cpp_literal(ctx, String(take!(template)))
     if _cpp_is_portable(ctx)
         text = _cpp_literal(ctx, String(take!(template)))
         return _CppValue(text.code, _CppMessageTemplate, false, text.literal)
     end
     _cpp_print_string_helpers!(ctx)
-    isempty(pieces) && return _cpp_literal(ctx, "")
     # The first piece is a `std::string`, so `+` appends each later one.
     _CppValue("(std::string() + " * join(pieces, " + ") * ")", String)
 end
+# The text Julia prints for a value known while translating, or `nothing`. A
+# message template's literal is its authored text, not the computed one.
+_cpp_known_text(value) = value.T !== _CppMessageTemplate && value.literal isa Union{String,Char,Integer} ?
+    string(value.literal) : nothing
+
+# `string(a, b, ...)` of operands translated already: a call in source is
+# translated as the interpolation it is (`_cpp_expr`), and one operand, or a
+# callee known only while translating (StanBlocks' `jcall(Val{:string}(), ...)`),
+# arrives here. `string` of one text is that text, a `Symbol`'s its name.
+function _cpp_string_call(ctx, args)
+    if length(args) == 1
+        value = _cpp_value(ctx, only(args))
+        value.T === Symbol && return _CppValue(value.code, String)
+        _cpp_textual(value.T) && return value
+    end
+    _cpp_interpolation(ctx, args, identity)
+end
+
+# `join(parts, delimiter, last)`, the text a message lists sizes or names with,
+# such as StanBlocks' `join((string("`", s[1], "` = ", s[2]) for s in sites), ", ")`.
+# The generator's clauses are the loops they stand for (a loop over a tuple
+# visits its elements, whose number is part of its type). The exception runtime
+# collects each element as `string` prints it, then joins them; the portable
+# runtime keeps no computed text, so it runs the elements in order for their
+# errors alone and the result is a message, as an interpolation's is. Julia
+# evaluates the first clause's collection, then the delimiters, then the elements.
+function _cpp_join(ctx, generator, delimiters)
+    levels = Tuple{Any,Any}[]
+    element = _cpp_comprehension_levels!(ctx, levels,
+        Meta.isexpr(generator, :generator) ? _cpp_destructured_generator(generator) : generator)
+    iterator, condition = first(levels)
+    if !all(d -> d isa Union{String,Char,Symbol,QuoteNode,_CppValue}, delimiters)
+        collection = gensym(:joined_collection)
+        _cpp_statement!(ctx, Expr(:(=), collection, iterator.args[2]))
+        levels[1] = (Expr(:(=), iterator.args[1], collection), condition)
+    end
+    separators = _CppValue[]
+    for delimiter in delimiters
+        value = _cpp_value(ctx, _cpp_expr(ctx, delimiter))
+        _cpp_is_bottom(value) && return _cpp_bottom!(ctx, value)
+        push!(separators, _cpp_string_call(ctx, Any[value]))
+    end
+    portable = _cpp_is_portable(ctx)
+    parts = portable ? nothing : _cpp_name!(ctx, :joined_parts)
+    portable || _cpp_line!(ctx, "std::vector<std::string> $parts;")
+    body = Expr(:call, _CppJoinedPart(parts), Expr(:call, string, element))
+    for (iterator, condition) in Iterators.reverse(levels)
+        condition === nothing || (body = Expr(:if, condition, Expr(:block, body)))
+        body = Expr(:for, iterator, Expr(:block, body))
+    end
+    _cpp_statement!(ctx, body)
+    if portable
+        message = _cpp_literal(ctx, "\$(join(...))")
+        return _CppValue(message.code, _CppMessageTemplate, false, message.literal)
+    end
+    get!(ctx.helpers.cache, :join_strings_runtime) do
+        push!(ctx.helpers.definitions, _cpp_join_strings_runtime())
+        true
+    end
+    _CppValue("rk_cpp::join_strings(" * join([parts; (s.code for s in separators)...], ", ") * ")", String)
+end
+# The callee of one element of a `join`: it appends the text to the C++ vector
+# named `parts`, or drops it in the portable runtime (`nothing`).
+struct _CppJoinedPart
+    parts::Union{String,Nothing}
+end
+function _cpp_joined_part!(ctx, f, text)
+    _cpp_line!(ctx, f.parts === nothing ? "static_cast<void>($(text.code));" : "$(f.parts).push_back($(text.code));")
+    _CppValue("", Nothing)
+end
+# Julia's `join`: `last` separates the final two parts.
+_cpp_join_strings_runtime() = raw"""
+#ifndef REACTIVEKERNELS_CPP_JOIN_STRINGS_HPP
+#define REACTIVEKERNELS_CPP_JOIN_STRINGS_HPP
+namespace rk_cpp {
+inline std::string join_strings(const std::vector<std::string>& parts, const std::string& delimiter,
+                                const std::string& last) {
+  std::string text;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i > 0) text += i + 1 == parts.size() ? last : delimiter;
+    text += parts[i];
+  }
+  return text;
+}
+inline std::string join_strings(const std::vector<std::string>& parts, const std::string& delimiter = std::string()) {
+  return join_strings(parts, delimiter, delimiter);
+}
+}
+#endif
+"""
 
 # `a * b * ...` of strings, which Julia joins (`string(a, b, ...)`), such as a
 # message split over lines, `"a positive " * "value for $n entries"`. Literals

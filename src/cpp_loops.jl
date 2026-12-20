@@ -10,6 +10,10 @@ end
 
 function _cpp_literal_pow(ctx, f, x, ::Val{P}) where {P}
     f === (^) || _cpp_error(ctx, "a custom literal power is not translated yet")
+    # Julia evaluates a negative literal power of an integer in floating point.
+    if P < 0 && x isa _CppValue && x.T <: Integer
+        x = _cpp_call(ctx, float, Any[x])
+    end
     _cpp_call(ctx, ^, Any[x, _cpp_literal(ctx, P)])
 end
 
@@ -159,8 +163,9 @@ function _cpp_broadcast_cells(emit_cell, ctx, arrays, prefix)
     indices = [_cpp_name!(ctx, Symbol(prefix, :_index)) for _ in 1:rank]
     out = _cpp_name!(ctx, Symbol(prefix, :_output))
     cell = _cpp_subcontext(ctx)
-    value = emit_cell(cell, indices)
-    (; arrays, prefix, rank, lengths, indices, out, cell, value)
+    order = ctx.ownership.views.count
+    value = _cpp_repeated_once(() -> emit_cell(cell, indices), ctx, arrays)
+    (; arrays, prefix, rank, lengths, indices, out, cell, value, order)
 end
 # The runtime extent of each axis, which checks that the operands' axes agree.
 function _cpp_broadcast_axes!(ctx, cells)
@@ -196,7 +201,8 @@ function _cpp_broadcast_array(ctx, cells; setup = (), writable = ())
     (; rank, lengths, out, cell, value) = cells
     if isempty(cells.arrays)
         _cpp_line!(cell, "return $(value.code);")
-        return _CppValue(_cpp_wrap(ctx, cell.lines, value.T; owned = value.owned), value.T, value.owned)
+        return _CppValue(_cpp_wrap_array(ctx, cell.lines, value.T, value.owned, [value.code], cells.order),
+                         value.T, value.owned)
     end
     child = _cpp_subcontext(ctx)
     T = value.T
@@ -279,7 +285,7 @@ function _cpp_scan!(ctx, op::_AuthoredScanOp{K,A,I,H}, args) where {K,A,I,H}
         end
         push!(step_args, _CppValue("rk_cpp::prefix($out, rk_cpp::length($out))", _ScanHistory{T,Vector{T}}))
     end
-    step = _cpp_plan_call(child, op.kernel.plan, step_args)
+    step = _cpp_repeated_once(() -> _cpp_plan_call(child, op.kernel.plan, step_args), ctx, args)
     step.T <: Tuple && fieldcount(step.T) == 2 || _cpp_error(ctx, "scan step must return (carry, output)")
     C, T = fieldtypes(step.T)
     type = _cpp_array_element(ctx, T)
@@ -391,6 +397,7 @@ function _cpp_generator_sum(ctx, generator, initial)
     generator isa Expr && generator.head === :generator || _cpp_error(ctx, "expected a generator")
     child = _cpp_subcontext(ctx)
     loops = Tuple{String,String,Vector{String},Symbol,Any}[]
+    sequences = Any[]
     condition = nothing
     for iterator in generator.args[2:end]
         if Meta.isexpr(iterator, :filter, 2) && length(generator.args) == 2
@@ -405,6 +412,9 @@ function _cpp_generator_sum(ctx, generator, initial)
         parent = _cpp_subcontext(child)
         child.locals[iterator.args[1]] = _CppValue(index, eltype(sequence.T))
         code = sequence.code
+        # A number is its one entry (`_cpp_number_entries`), which C++'s range
+        # loop reads from a list of it.
+        _cpp_is_number(sequence) && (code = "std::initializer_list<$(_cpp_type(sequence.T))>{$code}")
         if _cpp_is_portable(child) && sequence.T <: AbstractUnitRange{Int64}
             code = _cpp_name!(child, :sequence)
             line = "const auto $code = $(sequence.code);"
@@ -414,12 +424,15 @@ function _cpp_generator_sum(ctx, generator, initial)
                               sequence.T, code, generator.args[1])
         end
         proof = length(child.bounds) > length(parent.bounds) ? last(child.bounds) : nothing
+        push!(sequences, sequence)
         push!(loops, (index, code, setup, iterator.args[1], proof))
     end
     predicate = _cpp_subcontext(child)
-    test = condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition))
     body = _cpp_subcontext(child)
-    value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+    test, value = _cpp_repeated_once(ctx, sequences) do
+        (condition === nothing ? nothing : _cpp_boolean(predicate, _cpp_expr(predicate, condition)),
+         _cpp_value(body, _cpp_expr(body, generator.args[1])))
+    end
     T = Base.promote_op(Base.add_sum, initial === nothing ? value.T : initial.T, value.T)
     name = _cpp_name!(ctx, :sum)
     init = initial === nothing ? "$(_cpp_type(T)){}" : initial.code
@@ -513,7 +526,7 @@ function _cpp_comprehension(ctx, generator, T)
         delete!(body.declarations, iterator.args[1])
         body.locals[iterator.args[1]] = _CppValue(element, eltype(sequence.T))
     end
-    value = _cpp_value(body, _cpp_expr(body, generator.args[1]))
+    value = _cpp_repeated_once(() -> _cpp_value(body, _cpp_expr(body, generator.args[1])), ctx, sequences)
     _cpp_is_bottom(value) && _cpp_error(ctx,
         "a comprehension whose element expression never returns is not translated yet")
     if T !== nothing && value.T !== T

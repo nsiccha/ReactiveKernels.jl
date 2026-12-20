@@ -13,6 +13,15 @@ continues [Base operations in helpers](base-operations.md).
   Julia's signs: `mod(-1, 3)` is 2 and `mod1(3, 3)` is 3. A zero divisor, and
   `fld` or `cld` of the least integer by -1, are a `DivideError` (status 4,
   or `std::domain_error`); `mod(x, -1)` is 0. Of floats they stay refused.
+- `x^n` of an integer `x` and an integer `n` (0.2.140 and later), also as
+  `.^`, keeps the type of `x`, and each product wraps in it: `Int32(2)^31` is
+  `typemin(Int32)`. A negative `n` is a `DomainError` (status 4, or
+  `std::domain_error`) unless `x` or `-x` is one. A negative exponent written
+  as a literal gives a float instead, as in Julia: `2^-2` is 0.25, while
+  `n = -2; 2^n` is the error. An integer to a float power stays refused.
+- `x^y` of two floats has the wider of their types (0.2.143 and later), also
+  as `.^`: `2.0f0^0.5` is a `Float64`. A float to an integer power keeps the
+  type of `x`. A negative `x` to a fractional `y` is a `DomainError`.
 - Statistics' `median(x)` of a vector or matrix of numbers (0.2.114 and later,
   with Statistics loaded): a float of the entries' type, or a `Float64` for
   integers. Any NaN entry gives NaN, the order is Julia's (`-0.0` before
@@ -43,6 +52,19 @@ continues [Base operations in helpers](base-operations.md).
   are a position and another integer, a position stored in an `Int64` local
   outside such an arm (after `z === nothing && continue`, for example), and
   `findfirst` of a runtime callable, raise `CppEmissionError`.
+- A number is a collection of one entry, itself, as in Julia (0.2.145 and
+  later): `length(x)` is 1, `isempty(x)` is `false`, `size(x)` and `axes(x)`
+  are `()`, and `x[1]`, `x[end]`, `x[]`, `first(x)`, `last(x)` and `copy(x)`
+  are `x`. `sum` and `prod` of it and a loop over it read that entry. An index
+  other than 1 is a `BoundsError` (status 3). A cell's
+  extent `max(length(lo[i]), length(loc[i]), 1)` is therefore the same source
+  whether `lo[i]` is a number or a vector.
+- `findall(v)` of a Boolean vector, and `findall(f, x)` of the collections
+  `findfirst` takes (0.2.149 and later), give every position where the entry,
+  or `f` of it, is `true`, in order, as a fresh vector of `Int64`s, empty where
+  there is none. As in Julia, `f` is called once for each entry before any
+  position is stored. Of a matrix, with a runtime callable, or where the
+  entries or the values of `f` are not Booleans, it raises `CppEmissionError`.
 
 Filtered and nested comprehensions are in
 [C++ vectors that grow](cpp-growth.md).

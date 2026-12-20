@@ -69,8 +69,9 @@ fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
 and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
 error for `d < 1` (status 3, as for a matrix). `axes(x, d)` of a vector or
 matrix is the range `1:size(x, d)`, its extent and its error `size`'s, and
-`axes(x)` the tuple of those ranges (0.1.618 and later), so a plate, scan or
-loop over `axes(v, 1)` iterates a vector's positions as over `eachindex(v)`.
+`axes(x)` the tuple of those ranges (0.1.618+), so a plate, scan or
+loop over `axes(v, 1)` iterates as over `eachindex(v)`. `Base.OneTo(n)` is
+`1:n` (0.2.158+).
 
 A type test of types known while translating is a constant, as Julia's
 compiler folds it for concrete argument types (0.1.603 and later):
@@ -95,20 +96,21 @@ same tests of the `nothing` read back from it are constants too. Arithmetic
 on `nothing` or any other read of its value raises `CppEmissionError`.
 
 `v[idx]` at a vector of integer positions copies `v[idx[k]]` in order, and
-`all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555 and later).
+`all(v)` and `any(v)` of a Boolean vector are Julia's (0.1.555+).
 A matrix takes such a vector on either axis or both, beside integers, ranges
-and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.81 and later). So
+and colons: `B[rows, j]`, `B[i, cols]`, `B[rows, :]` (0.2.81+). So
 does a Boolean vector, which selects the entries where it is `true`:
 `v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
-(status 3). A transposed matrix is read the same way (0.2.84 and later; earlier
+(status 3). A transposed matrix is read the same way (0.2.84+; earlier
 versions exchanged the axes of a result that keeps both, as `B'[rows, :]`).
-`view(v, a:b)` (0.1.552+) and a matrix column or its run, `view(A, :, j)` or
-`view(A, a:b, j)` (0.2.132+), read in place (portable runtime) or as a copy
-(exception runtime); `view(v, idx)` copies `v[idx]`. Copies miss later parent
-writes. Writing through a view raises `CppEmissionError`. An index
+`view(v, a:b)` (0.1.552+), a matrix column or its run, `view(A, :, j)` or
+`view(A, a:b, j)` (0.2.132+), and `view(v, idx)` at integer positions are
+read-only: writing through one raises `CppEmissionError`. A view sees later
+writes to its parent ([C++ views](cpp-views.md)). An index
 outside the array is the bounds error (status 3, or `std::out_of_range`); an
-empty range reads nothing. Other views, a Boolean matrix as an index and
-writes at positions or a mask raise `CppEmissionError`.
+empty range reads nothing. `view(v, :)` (0.2.148+) is `view(v, 1:length(v))`.
+Other views, a Boolean matrix as an index and writes at positions or a mask
+raise `CppEmissionError`.
 
 ## Plates over arrays and tuples
 

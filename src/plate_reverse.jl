@@ -1616,6 +1616,10 @@ function _pr_quotient_products(terms)
         Expr(:tuple, factors...)
     end
 end
+# Whether `values` name work the cells compute at their first cell
+# (`_pr_first_cell_names`), which the coefficients above the loop cannot read.
+_pr_reads_first_cell(q, values) = any(x -> x isa Symbol && x in q.first_cell, values)
+
 function _pr_factored_quotient!(out, fc, terms, partial, toplevel, q)
     _, num, d = partial.args
     if length(terms) != 1
@@ -1633,7 +1637,7 @@ function _pr_factored_quotient!(out, fc, terms, partial, toplevel, q)
     n === 1 || push!(factors, n)
     value = :($(GlobalRef(@__MODULE__, :_pr_quotient))(($(factors...),), $d))
     if toplevel && length(shared) <= 3 && all(x -> x isa Union{Symbol,Number}, shared) &&
-            _pr_is_invariant(fc, d, true)
+            _pr_is_invariant(fc, d, true) && !_pr_reads_first_cell(q, (d, shared...))
         # A factor that is itself a bounded quotient (`z = x / σ`, computed
         # as `x * r`) enters the cell's product as its numerator, and its
         # reciprocal joins the coefficient: the sweep then sums and scatters
@@ -1955,6 +1959,11 @@ end
 @inline _pr_spans(::Union{Number,Base.RefValue}, cells) = true
 @inline _pr_spans(_, cells) = false
 @inline _pr_spans_all(cells, operands...) = all(A -> _pr_spans(A, cells), operands)
+# The linear range whose entries a one-axis plate's cells address
+# (`_plate_cells`), for the checks of a loop that iterates those cells.
+@inline _pr_linear_cells(cells::Base.Generator{<:AbstractUnitRange{Int},Type{CartesianIndex}}) =
+    cells.iter
+@inline _pr_linear_cells(cells) = cells
 @inline _pr_direct_read(A::Base.Broadcast.Extruded, i) = Base.Broadcast._broadcast_getindex(A, i)
 @inline _pr_direct_read(A::Base.Broadcast.Extruded, i::Int) = @inbounds A.x[i]
 @inline function _pr_direct_read(A::Base.Broadcast.Extruded, i::CartesianIndex{N}) where {N}
@@ -2918,9 +2927,82 @@ function _pr_quotient_loop(body, visible)
     isempty(carried) ? call : Expr(:(=), Expr(:tuple, carried...), call)
 end
 
+# A cell loop that computes shared work at its first cell (the `late_shared`
+# groups of `_split_plate_invariants`: work that may throw behind cell work
+# that may throw or have an effect) runs each such group as `if first … end`
+# and ends
+# `previous = index; first = false` (`has_scheduled_groups` in
+# `_lower_authored_plate_loop_native!`). Returns the cell without that tail
+# and the flag `first`, or the cell and `nothing` when it has no such tail.
+# Only the first-cell groups may read the flag, and nothing may read
+# `previous`: a group scheduled by the cell before it is not shared work.
+function _pr_first_cell_schedule(body)
+    length(body) >= 3 || return body, nothing
+    flag, previous = body[end], body[end - 1]
+    Meta.isexpr(flag, :(=), 2) && flag.args[1] isa Symbol && flag.args[2] === false &&
+        Meta.isexpr(previous, :(=), 2) && previous.args[1] isa Symbol &&
+        previous.args[2] isa Symbol || return body, nothing
+    first, prior = flag.args[1], previous.args[1]
+    cell = body[1:end-2]
+    for s in cell
+        work = Meta.isexpr(s, :if, 2) && s.args[1] === first ? s.args[2] : s
+        (_mentions_symbol(work, first) || _mentions_symbol(work, prior)) &&
+            _pr_fail("a cell schedules its work by the cell before it")
+    end
+    cell, first
+end
+
+# The names of the first-cell work (`late`) after `folded` fixed the shared
+# conditions, with every other invariant statement that reads one of them:
+# work the cells compute once, at their first cell. Each is invariant, so its
+# adjoint accumulates across the cells and its reverse runs once after the loop.
+# The cell's own statements read it as they read the other shared values.
+function _pr_first_cell_names(folded, invariant::Set{Symbol}, late::Set{Symbol})
+    found = Set{Symbol}()
+    isempty(late) && return found
+    for s in folded
+        s isa Union{_PRAlias,_PRCall} || continue
+        if s.lhs in late
+            s.lhs in invariant || _pr_fail("the first cell's shared work reads the cell")
+            push!(found, s.lhs)
+        elseif s.lhs in invariant
+            reads = s isa _PRAlias ? Any[s.rhs] : Any[s.fref, s.args...]
+            any(a -> a isa Symbol && a in found, reads) && push!(found, s.lhs)
+        end
+    end
+    issubset(intersect(late, _pr_bound!(Set{Symbol}(), folded)), found) ||
+        _pr_fail("the first cell's shared work branches")
+    found
+end
+
+# The cell's forward statements: `inloop`, with the first-cell work (`late`)
+# where the cells compute it, each run of it under `if first`, and `first`
+# cleared once the cell has run it.
+function _pr_first_cell_forward(folded, hoisted::Set{Symbol}, late::Set{Symbol}, first::Symbol)
+    out = Any[]
+    run = Any[]
+    function close!()
+        isempty(run) && return
+        push!(out, _PRBranch(gensym(:first_cell), first, copy(run), nothing, Any[], nothing))
+        empty!(run)
+    end
+    for s in folded
+        if s isa Union{_PRAlias,_PRCall} && s.lhs in hoisted
+            s.lhs in late && push!(run, s)
+        else
+            close!()
+            push!(out, s)
+        end
+    end
+    close!()
+    push!(out, _PRAlias(first, false))
+    out
+end
+
 function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed::Bool)
     body = Any[a for a in cell.args if !(a isa LineNumberNode)]
     isempty(body) && _pr_fail("empty cell")
+    body, first_cell = _pr_first_cell_schedule(body)
     last_stmt = body[end]
     Meta.isexpr(last_stmt, :(=), 2) && last_stmt.args[1] in st.totals ||
         _pr_fail("cell loop does not end by accumulating the total")
@@ -2931,9 +3013,19 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
     any(s -> !isdisjoint(st.totals, _pr_reads!(Set{Symbol}(), s, st.mod, st.values)),
         body[1:end-1]) && _pr_fail("a cell reads a running total")
     stmts = Any[]
+    # The names the first-cell work binds: its statements join the cell's in
+    # place, as unconditional statements over shared values.
+    late = Set{Symbol}()
     ctx = _PRCtx(st.mod, st.counter, st.values)
     for s in body[1:end-1]
-        _pr_flatten!(stmts, s, ctx)
+        if first_cell !== nothing && Meta.isexpr(s, :if, 2) && s.args[1] === first_cell
+            work = Any[]
+            _pr_flatten!(work, s.args[2], ctx)
+            _pr_bound!(late, work)
+            append!(stmts, work)
+        else
+            _pr_flatten!(stmts, s, ctx)
+        end
     end
     density = acc.args[3]
     result = density isa Symbol ? density : _pr_flatten!(stmts, density, ctx)
@@ -2977,6 +3069,11 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         inv2 = _pr_invariant_statements(folded, st, cellvars)
         hoisted = Any[s for s in folded if (s isa _PRAlias || s isa _PRCall) && s.lhs in inv2]
         inloop = Any[s for s in folded if !((s isa _PRAlias || s isa _PRCall) && s.lhs in inv2)]
+        # The shared work computed at the first cell stays there in the
+        # forward; the rest of the shared work runs above the loop.
+        late_now = _pr_first_cell_names(folded, inv2, late)
+        early = Any[s for s in hoisted if !(s.lhs in late_now)]
+        first_work = Any[s for s in hoisted if s.lhs in late_now]
         active = copy(st.active)
         for _ in 1:2
             _pr_mark_reads!(active, folded, st)
@@ -2998,12 +3095,14 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         coefficients = Any[]
         q = (normal = gensym(:bounded_quotients), targets = Any[], shared = Any[], divisors = Any[],
              sums = Dict{Symbol,Symbol}(), fast = Dict{Symbol,Tuple{Any,Any}}(),
-             inverses = Dict{Any,Symbol}())
+             inverses = Dict{Any,Symbol}(), first_cell = late_now)
         # In the bounded sweep a cell quotient by an invariant divisor is its
         # numerator times the divisor's reciprocal, computed once above the loop.
         # `q.fast` maps the quotient, and every alias of it, to its numerator and
         # divisor, so the reverse can move that reciprocal into the coefficients
         # it scales its sums by after the loop (`_pr_factored_quotient!`).
+        # The reciprocal is computed above the loop, where first-cell work
+        # has not run yet: a quotient by such work divides exactly.
         fast_divisions = Dict{Symbol,Expr}()
         for s in inloop
             if s isa _PRAlias
@@ -3012,7 +3111,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             end
             s isa _PRCall && s.f === Base.:/ && length(s.args) == 2 || continue
             x, d = s.args
-            d isa Symbol && d in cellvars && !(d in inv2) && continue
+            d isa Symbol && (d in cellvars && !(d in inv2) || d in late_now) && continue
             push!(q.targets, x)
             push!(q.divisors, d)
             r = get!(q.inverses, d) do
@@ -3042,12 +3141,34 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             _pr_flush_counts!(fc)
             coefficients, flush = fc.pre, fc.post
             union!(partial_sums, Base.values(fc.sums))
-            _pr_reverse_exprs!(after, hoisted, active, copy(defined); touched = st.touched, cuts)
+            # The first-cell work reads only shared values and work above the
+            # loop, never the cells, so its sweep comes first, and only where a
+            # cell ran it and cleared `first`: otherwise no cell added to its
+            # adjoints. Adjoints it reaches first start at zero ahead of it, so
+            # the sweep of the work above the loop finds them defined either way.
+            swept = copy(defined)
+            for t in sort!(collect(_pr_touched!(Set{Symbol}(), first_work, active)))
+                bar = _pr_bar(t)
+                bar in swept || (push!(after, :($bar = 0.0)); push!(swept, bar))
+            end
+            first_sweep = Any[]
+            _pr_reverse_exprs!(first_sweep, first_work, active, swept; touched = st.touched, cuts)
+            isempty(first_sweep) || push!(after, :(if !$first_cell; $(first_sweep...); end))
+            _pr_reverse_exprs!(after, early, active, swept; touched = st.touched, cuts)
         end
         # Select joint cuts from the reverse's actual uses before emitting the
         # forward. Hoisted calls stay above the loop; branch-local calls stay lazy.
-        forward_pre = _pr_forward_exprs(hoisted, cuts)
-        forward_in = _pr_forward_exprs(inloop, cuts)
+        # The first-cell work and its cuts are bound in the loop and read after it.
+        first_names = Symbol[]
+        for s in first_work
+            push!(first_names, s.lhs)
+            haskey(cuts, s.lhs) && push!(first_names, first(cuts[s.lhs]))
+        end
+        early_forward = _pr_forward_exprs(early, cuts)
+        forward_pre = Any[early_forward..., (Expr(:local, name) for name in first_names)...]
+        forward_stmts = isempty(late_now) ? inloop :
+            _pr_first_cell_forward(folded, inv2, late_now, first_cell)
+        forward_in = _pr_forward_exprs(forward_stmts, cuts)
         # The cell's value, for a sweep that also returns the plate's total
         # (`_PR_WANT_VALUE`): its invariant terms once, `ncells` times, after
         # the loop, and one partial sum per cell-varying term in it.
@@ -3055,7 +3176,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             inloop, inv2, cellvars, result, total, acc.args[1], ncells, st;
             reverse, normal = isempty(q.divisors) ? nothing : q.normal, sums = partial_sums,
             quotients = q)
-        direct_in, read_operands = _pr_direct_reads(inloop, st)
+        direct_in, read_operands = _pr_direct_reads(forward_stmts, st)
         cellbody = Expr(:block, forward_in..., value_in..., reverse...)
         plain_loop = :(@inbounds for $linear in $cells
                            $cellbody
@@ -3064,8 +3185,15 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
         # reduction when the reverse writes independently by cell. Run-scheduled
         # loops keep their form for the index-run transformation below.
         raw = any(s -> _pr_is_read(s, st) && s.f === _plate_read, inloop)
-        scalar_inputs = st.scalar === false && !indexed && raw && isempty(cuts) ?
+        # A cell that computes shared work at its first cell carries that work,
+        # and the flag, to the cells after it: its loops keep their order.
+        scalar_inputs = st.scalar === false && !indexed && raw && isempty(cuts) && isempty(late_now) ?
             _pr_vectorized_cell_scalars(inloop, st, linear) : nothing
+        # A first-cell loop iterates its cells as written (`_plate_cells`), a
+        # one-axis plate's as `CartesianIndex`es of its linear range. Its runtime
+        # checks compare operand storage with that range, at the same entries.
+        checked_cells = isempty(late_now) ? cells :
+            :($(GlobalRef(@__MODULE__, :_pr_linear_cells))($cells))
         if scalar_inputs !== nothing
             written = unique(st.prepared[r] for r in read_operands if haskey(st.shadow, st.prepared[r]))
             shadows = map(p -> st.shadow[p], written)
@@ -3108,7 +3236,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             # (`_pr_vector_cuts`). Index runs and the bounded quotient sweep
             # keep their own schedules. Under the `"vector"` setting a cell may
             # also store its own row's cotangent (`_pr_row_stores`).
-            vector = !indexed && isempty(q.divisors) &&
+            vector = !indexed && isempty(q.divisors) && isempty(late_now) &&
                 (st.scalar !== false || !_pr_calls(reverse, :_pr_shadow_add!))
             direct = if vector
                 vector_cuts = _pr_vector_cuts(cuts)
@@ -3134,6 +3262,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             else
                 st.scalar === nothing && (st.scalar =
                     indexed ? "a cell loop under an index-run schedule" :
+                    !isempty(late_now) ? "a cell computes shared work at its first cell" :
                     !isempty(q.divisors) ? "a cell loop under the bounded quotient schedule" :
                     "a cell writes the cotangent of its own operand")
                 :(@inbounds for $linear in $cells
@@ -3142,7 +3271,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                       $(reverse...)
                   end)
             end
-            loop = :(if $(GlobalRef(@__MODULE__, :_pr_spans_all))($cells, $(read_operands...))
+            loop = :(if $(GlobalRef(@__MODULE__, :_pr_spans_all))($checked_cells, $(read_operands...))
                          $direct
                      else
                          $plain_loop
@@ -3161,8 +3290,15 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                     node
                 end
             end
-            scalars = isempty(cuts) ? _pr_vectorized_cell_scalars(inloop, st, linear) : nothing
+            # The certificate checks the scalars the cells read above the loop.
+            # First-cell work is scanned with the cell, so the scalars it reads
+            # are checked there instead of the values it computes.
+            scanned = Any[first_work..., inloop...]
+            scalars = isempty(cuts) ? _pr_vectorized_cell_scalars(scanned, st, linear) : nothing
             proved = scalars === nothing ? nothing : _pr_quotient_bounds!(q, inloop, st, scalars, inv2)
+            # The certificate measures the shared values its targets reach
+            # above the loop, so first-cell work among them keeps the loop exact.
+            proved === nothing || _pr_reads_first_cell(q, q.shared) && (proved = nothing)
             if proved !== nothing
                 written = unique(st.prepared[r] for r in read_operands if haskey(st.shadow, st.prepared[r]))
                 shadows = map(p -> st.shadow[p], written)
@@ -3172,7 +3308,7 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 measure = Any[:($measured = $(GlobalRef(@__MODULE__, :_pr_scalar_exponents))(($(checked...),)))]
                 structure = :(Base.all($(GlobalRef(@__MODULE__, :_pr_vector_scalar)), ($(scalars...),)) &&
                               !Base.any(iszero, ($(unique(q.divisors)...),)))
-                for s in inloop
+                for s in scanned
                     if s isa _PRCall && s.fref isa Symbol
                         structure = :($(s.fref) === $(QuoteNode(s.f)) && $structure)
                     end
@@ -3187,18 +3323,21 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                 storage = if all(iszero, ordinals)
                     :($(GlobalRef(@__MODULE__, :_pr_within_range))(
                         $(GlobalRef(@__MODULE__, :_pr_storage_exponents))(
-                            $measured, $cells, ($(read_operands...),), ($(shadows...),)), $targets))
+                            $measured, $checked_cells, ($(read_operands...),), ($(shadows...),)), $targets))
                 else
                     st.sited = true
                     :($(GlobalRef(@__MODULE__, :_pr_within_range))(
                         $(GlobalRef(@__MODULE__, :_pr_storage_exponents))(
-                            $measured, $cells, ($(read_operands...),), ($(shadows...),),
+                            $measured, $checked_cells, ($(read_operands...),), ($(shadows...),),
                             $_PR_SITE, ($(ordinals...),)), $targets))
                 end
                 certificate = :($structure && $storage)
                 ordinary = specialize(loop, 2)
                 exceptional = specialize(plain_loop, 3)
-                if !indexed
+                # A loop compiled on its own returns what it writes that the
+                # sweep reads, all of it bound before the call: the first-cell
+                # work, bound in the loop, keeps the loops inline.
+                if !indexed && isempty(late_now)
                     visible = union(st.outer, keys(st.prepared), Base.values(st.prepared),
                                     Base.values(st.shadow), keys(st.values), scalars,
                                     (cells, ncells, _PR_WANT_VALUE, total, _pr_bar(total)))
@@ -3248,6 +3387,10 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
             end
         end
         isempty(q.divisors) || pushfirst!(coefficients, measure..., :($(q.normal) = $certificate))
+        # What runs above the loop cannot read the work of its first cell.
+        isempty(first_names) || isdisjoint(first_names, _mentioned_symbols!(Set{Symbol}(),
+            Expr(:block, early_forward..., init..., coefficients..., value_pre...))) ||
+            _pr_fail("work above the cell loop reads what its first cell computes")
         quote
             $(forward_pre...)
             $(init...)

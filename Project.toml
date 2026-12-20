@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.136"
+version = "0.2.160"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -54,7 +54,6 @@ ReactiveKernelsStatisticsExt = "Statistics"
 Distributions = {url = "https://github.com/nsiccha/Distributions.jl.git", rev = "42eb27aeeb9c6da302eb81a3e9bfb77bac25c419"}
 SpecialFunctions = {url = "https://github.com/nsiccha/SpecialFunctions.jl.git", rev = "34ca7f6c7fd3698bd5db1642f9435124ea8996a1"}
 StatsFuns = {url = "https://github.com/nsiccha/StatsFuns.jl.git", rev = "12e056b8a3c84f77bd773361f986d5dad3dcc1ab"}
-LMDB = {url = "https://github.com/nsiccha/LMDB.jl.git", rev = "029c338dab880bae326a35415a87c76984a2ed28"}
 OutputSignatures = {url = "https://github.com/nsiccha/OutputSignatures.jl.git", rev = "3bfb4c247fb349e0c209cad5e9af61da9d68a72d"}
 Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687ea8c7634c3d89431e7c5b2aba017191"}
 
@@ -73,7 +72,6 @@ FFTA = "0.3"
 FourierTools = "0.5.2"
 InverseFunctions = "0.1"
 LambertW = "1"
-LMDB = "3"
 LogExpFunctions = "0.3.6, 1.0.2"
 OutputSignatures = "0.1.6"
 MutatingFunctions = "0.1.6"
@@ -105,7 +103,6 @@ Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 FFTA = "b86e33f2-c0db-4aa1-a6e0-ab43e668529e"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
 LambertW = "984bce1d-4616-540c-a9ee-88d1112d94c9"
-LMDB = "11f193de-5e89-5f17-923a-7d207d56daf9"
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
 Pkg = "44cfe95a-1eb2-52ea-b672-e2afdf69b78f"

@@ -174,6 +174,7 @@ function _cpp_captured_parameters!(ctx, params, captured)
     map(captured) do (name, value)
         binding = _cpp_name!(ctx, name)
         push!(params, _cpp_parameter_type(ctx, value) * " " * binding)
+        _cpp_note_parameter!(ctx, binding, value.T)
         _CppValue(binding, value.T, value.owned)
     end
 end

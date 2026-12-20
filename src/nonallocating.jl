@@ -1573,7 +1573,7 @@ function _update_field_root(ex)
 end
 
 _update_callee(mod, callee, bindings) =
-    haskey(bindings, _update_field_root(callee)) ? nothing :
+    _symbol_haskey(bindings, _update_field_root(callee)) ? nothing :
         _nonalloc_resolve_function(mod, callee)
 
 # The functions an update may call: index arithmetic and scalar math, none of
@@ -1605,8 +1605,8 @@ function _traced_update_locals(statements, bindings, target)
                 Meta.isexpr(lhs, :tuple) && all(a -> a isa Symbol, lhs.args) ?
                 Tuple(lhs.args) : ()
             for name in assigned
-                (name === target || haskey(bindings, name)) && return false
-                name in names || push!(names, name)
+                (name === target || _symbol_haskey(bindings, name)) && return false
+                _symbol_in(name, names) || push!(names, name)
             end
             return scan(ex.args[2])
         end
@@ -1680,7 +1680,7 @@ function _traced_update_expr(ex, mod, bindings, target,
     ex isa Expr || return nothing
     lower(arg) = _traced_update_expr(arg, mod, bindings, target, assignable, calls)
     local_name(name) = name isa Symbol &&
-        get(bindings, name, nothing) in assignable
+        _symbol_in(get(bindings, name, nothing), assignable)
     if Meta.isexpr(ex, :for, 2)
         iter, body = ex.args
         Meta.isexpr(iter, :(=), 2) || return nothing
@@ -1689,7 +1689,7 @@ function _traced_update_expr(ex, mod, bindings, target,
         range = lower(domain)
         range === nothing && return nothing
         index = gensym(name)
-        locals = merge(bindings, Dict(name => index))
+        locals = merge(bindings, Dict(name::Symbol => index))
         store = _traced_update_expr(body, mod, locals, target, assignable, calls)
         store === nothing && return nothing
         return Expr(:for, Expr(:(=), index, range), store)
@@ -1704,8 +1704,8 @@ function _traced_update_expr(ex, mod, bindings, target,
                 spec.args[1] !== target || return nothing
             value = _traced_update_expr(spec.args[2], mod, scope, target, assignable, calls)
             value === nothing && return nothing
-            name = gensym(spec.args[1])
-            scope = merge(scope, Dict(spec.args[1] => name))
+            name = gensym(spec.args[1]::Symbol)
+            scope = merge(scope, Dict(spec.args[1]::Symbol => name))
             push!(assignable, name)
             push!(assignments, Expr(:(=), name, value))
         end
@@ -1955,16 +1955,17 @@ end
 # other statement. The operands end with every argument in `names`, which the
 # stores may read; the size statements compute the dimensions that are
 # expressions, and run before the step.
-function _update_initial_step(ctx, f, types, names, resolved, call_args, bindings,
-                              target, calls)
+function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, call_args,
+                              bindings, target, calls)
     init = first(resolved)
     if init === copy && length(call_args) == 1
         array = only(call_args)
+        array isa Symbol || return nothing
         T = get(ctx.argtypes, array, Any)
         T <: Array && isconcretetype(T) && _static_type(f, types...) === T ||
             return nothing
         which(copy, Tuple{T}) === which(copy, Tuple{Array}) || return nothing
-        others = filter(!=(array), names)
+        others = filter(n -> n !== array, names)
         return (_CopyForUpdate(), T, Any[ctx.argmap[array], (ctx.argmap[n] for n in others)...],
                 Any[T, (ctx.argtypes[n] for n in others)...], Any[])
     end
@@ -1974,7 +1975,7 @@ function _update_initial_step(ctx, f, types, names, resolved, call_args, binding
     # A leading element type is a global (`Float64`, `Base.Float64`); a field
     # read of an argument (`zeros(D.n)`) is a dimension.
     if element isa GlobalRef ||
-       Meta.isexpr(element, :., 2) && !haskey(bindings, _update_field_root(element)) ||
+       Meta.isexpr(element, :., 2) && !_symbol_haskey(bindings, _update_field_root(element)) ||
        element isa Symbol && !haskey(bindings, element)
         element = _update_callee(ctx.mod, element, bindings)
         element !== nothing && first(element) === Float64 || return nothing
@@ -2063,7 +2064,10 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
         name = _update_tail_name(result)
         stores = name === nothing ? nothing : _update_tail_stores(result, name)
         stores === nothing && return nothing
-        statements, result = Any[statements..., stores], name
+        # A call, not an assignment to `result`: the closures below would box
+        # a reassigned `result` and leave every lookup of it untyped.
+        return _decompose_copy_update!(ctx, Any[statements..., stores], name, f, types,
+                                       names, shadowed)
     end
     result isa Symbol && !haskey(ctx.argmap, result) || return nothing
     k = findfirst(st -> Meta.isexpr(st, :(=), 2) && st.args[1] === result, statements)
@@ -2075,7 +2079,7 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     # A static parameter can shadow a global function just as a formal can.
     bindings = copy(ctx.argmap)
     for name in shadowed
-        bindings[name] = nothing
+        bindings[name::Symbol] = nothing
     end
     locals = _traced_update_locals(Any[before..., updates...], bindings, result)
     locals === nothing && return nothing
@@ -2092,7 +2096,7 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
         _traced_update_expr(Expr(:block, before...), ctx.mod, bindings, result,
                             assignable, calls)
     isempty(before) || preamble !== nothing || return nothing
-    initial = _update_initial_step(ctx, f, types, names, resolved,
+    initial = _update_initial_step(ctx, f, types, collect(Symbol, names)::Vector{Symbol}, resolved,
                                    call.args[2:end], bindings, result, calls)
     initial === nothing && return nothing
     op, T, operands, argtypes, sizes = initial
@@ -2100,7 +2104,7 @@ function _decompose_copy_update!(ctx, statements, result, f, types, names, shado
     all(_update_readable_type, values(ctx.argtypes)) || return nothing
     _nonalloc_destination(ctx.cache_apply, op, T, Tuple(argtypes)) || return nothing
     dest = gensym(:updated)
-    bindings[result] = dest
+    bindings[result::Symbol] = dest
     stores = _traced_update_expr(Expr(:block, updates...), ctx.mod, bindings,
                                  result, assignable, calls)
     stores === nothing && return nothing
@@ -2127,6 +2131,15 @@ function _comprehension_iterator(V)
         isconcretetype(eltype(V)) && isbitstype(eltype(V)) &&
         _static_type(axes, V) === Tuple{Base.OneTo{Int}}
 end
+
+# What a comprehension's entry may read by name: a range, or a bits number, a
+# strided array of them, or a dense array of such arrays at any depth, such as
+# the rows a plate collects (`rows[i][j]`). The buffer the entries fill is
+# compared with every array the operand holds (`_replicated_alias`).
+_comprehension_operand(T) = T isa Type && (T <: AbstractRange || T <: Number && isbitstype(T) ||
+    _comprehension_array(T))
+_comprehension_array(T) = T <: StridedArray{<:Number} && isbitstype(eltype(T)) ||
+    T <: Array && isconcretetype(T) && isconcretetype(eltype(T)) && _comprehension_array(eltype(T))
 
 # A comprehension `[value for i in I, j in J]` of numbers, or `T[...]`: one
 # step gives the array (`_CollectStep`), and one retained loop per iterator,
@@ -2248,11 +2261,7 @@ function _decompose_comprehension_loops(ctx::_FusedDecomposition, node::Expr, sc
         operand isa Symbol && operand in read && (env[operand] = get(ctx.argtypes, name, Any))
     end
     captured = sort!(collect(keys(env)); by = string)
-    all(captured) do name
-        t = env[name]
-        t isa Type && (t <: AbstractRange || t <: Number && isbitstype(t) ||
-                       t <: StridedArray{<:Number} && isbitstype(eltype(t)))
-    end || return nothing
+    all(name -> _comprehension_operand(env[name]), captured) || return nothing
     argtypes = Any[env[name] for name in captured]
     _update_types_settled!(env, Any[loops(body)]) &&
         _update_calls_typed(calls, Any[loops(body)], env) || return nothing
@@ -3266,8 +3275,9 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     spec, body = stmt.args
     Meta.isexpr(spec, :(=), 2) && spec.args[1] isa Symbol &&
         Meta.isexpr(body, :block) && _nonalloc_loop_supported(body) || return kept
+    variable = spec.args[1]::Symbol
     assigned = _assigned_names!(Set{Symbol}(), body, _REBINDING_HEADS)
-    isdisjoint(assigned, value_names) && !(spec.args[1] in value_names) || return kept
+    isdisjoint(assigned, value_names) && !(variable in value_names) || return kept
     iterated = _nonalloc_expr_type(entry, spec.args[2])
     iterated isa Type && iterated !== Any || return kept
     # Every iteration's element has this type, not just the first one's.
@@ -3275,7 +3285,7 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     element isa Type && isconcretetype(element) || return kept
     carried = _nonalloc_exposed!(Set{Symbol}(), Set{Symbol}(), assigned, body)
     localtypes = copy(types)
-    localtypes[spec.args[1]] = element
+    localtypes[variable] = element
     for name in carried
         T = get(entry, name, Any)
         T isa Type && isconcretetype(T) || return kept
@@ -3319,15 +3329,17 @@ function _nonalloc_loop!(prog::_StepProgram, recipes::Vector{Recipe},
     steps = Set{Int}()
     _nonalloc_map_steps!((j, call) -> (push!(steps, j); call), new_body, length(prog.ops))
     all(j -> _nonalloc_value_slot(prog.caches[j]), steps) || return undo()
-    # Where each step's value reaches.
-    origins = Dict{Symbol,Set{Any}}(name => Set{Any}([:carried]) for name in carried)
+    # Where each step's value reaches. Both kinds of entry are untyped here: a
+    # set that mixes them compares a typed `:carried` with each as `_symbol_in`
+    # says a lookup must not.
+    origins = Dict{Symbol,Set{Any}}(name => Set{Any}(Any[:carried]) for name in carried)
     escaped = Set{Any}()
     _nonalloc_loop_origins!(origins, escaped, localtypes, prog.ops, new_body)
     carried_steps = Set{Int}()
     recurrent = false
     for name in carried
-        reached = get(origins, name, Set{Any}([:carried]))
-        recurrent |= :carried in reached
+        reached = get(origins, name, Set{Any}(Any[:carried]))
+        recurrent |= any(j -> j === :carried, reached)
         for j in reached
             j isa Int && push!(carried_steps, j)
         end
@@ -3575,8 +3587,8 @@ function _nonalloc_loop_origins!(origins::Dict{Symbol,Set{Any}}, escaped::Set{An
         end
         length(arms) == 1 && push!(arms, origins)
         for name in union(keys(arms[1]), keys(arms[2]))
-            origins[name] = union(get(arms[1], name, Set{Any}([:carried])),
-                                  get(arms[2], name, Set{Any}([:carried])))
+            origins[name] = union(get(arms[1], name, Set{Any}(Any[:carried])),
+                                  get(arms[2], name, Set{Any}(Any[:carried])))
         end
     elseif ex.head === :for && _nonalloc_number_stores(origins, ops, ex)
         # A comprehension's loops write numbers into its own array, which
@@ -3600,7 +3612,7 @@ end
 function _nonalloc_number_stores(origins::Dict{Symbol,Set{Any}}, ops::Vector{Any}, ex)
     ex isa Expr || return true
     if ex.head in (:(=), :(+=), :(-=), :(*=), :(/=)) && Meta.isexpr(ex.args[1], :ref)
-        reached = get(origins, first(ex.args[1].args), ())
+        reached = _symbol_get(origins, first(ex.args[1].args), ())
         !isempty(reached) && all(j -> j isa Int && ops[j] isa _CollectStep, reached) ||
             return false
     end
@@ -3773,7 +3785,8 @@ const _CELL_ARRAY_PRODUCERS = (:_cell_array_broadcast, :_cell_array_hcat,
 function _nonalloc_note_composed!(prog::_StepProgram, lhs::Symbol, rhs)
     composed = rhs isa Symbol ? rhs in prog.composed :
         Meta.isexpr(rhs, :call) && !isempty(rhs.args) && rhs.args[1] isa GlobalRef &&
-        rhs.args[1].mod === (@__MODULE__) && rhs.args[1].name in _CELL_ARRAY_PRODUCERS
+        rhs.args[1].mod === (@__MODULE__) &&
+        _symbol_in(rhs.args[1].name, _CELL_ARRAY_PRODUCERS)
     composed ? push!(prog.composed, lhs) : delete!(prog.composed, lhs)
     nothing
 end
@@ -4119,7 +4132,7 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
             prog.ops[j] === _GatherStep() && prog.caches[j] !== nothing &&
                 (prog.ops[j] = _GatherStep{true}())
         end
-        renamed = Any[_substitute_symbols(s, Dict(lhs => packed)) for s in tail]
+        renamed = Any[_substitute_symbols(s, Dict(lhs::Symbol => packed)) for s in tail]
         packed_arm = _nonalloc_statements!(prog, recipes, packed_types, renamed, value_names)
         (in_place, copied, packed_arm, ops1, caches1)
     finally
@@ -4385,7 +4398,7 @@ function _sweep_uses!(reads, queries, aliases, node, definitions, ops)
     node isa Expr && !(node.head in (:quote, :inert)) || return
     if Meta.isexpr(node, :(=), 2) && node.args[1] isa Symbol
         lhs, rhs = node.args
-        if rhs isa Symbol && haskey(definitions, lhs)
+        if rhs isa Symbol && _symbol_haskey(definitions, lhs)
             push!(get!(Vector{Symbol}, aliases, rhs), lhs)
         else
             _sweep_uses!(reads, queries, aliases, rhs, definitions, ops)
@@ -4396,7 +4409,7 @@ function _sweep_uses!(reads, queries, aliases, node, definitions, ops)
     if node.head === :call && length(node.args) >= 2 && node.args[2] isa Symbol
         f = _nonalloc_callee(node.args[1], ops)
         if any(q -> f === q, (size, axes, length, ndims, eltype))
-            push!(queries, node.args[2])
+            push!(queries, node.args[2]::Symbol)
             start = 3
         end
     end
@@ -4718,8 +4731,9 @@ function _nonalloc_table_definitions(body)
     repeated = Set{Symbol}()
     _index_run_visit(body) do ex
         ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return
-        haskey(definitions, ex.args[1]) && push!(repeated, ex.args[1])
-        definitions[ex.args[1]] = ex.args[2]
+        name = ex.args[1]::Symbol
+        haskey(definitions, name) && push!(repeated, name)
+        definitions[name] = ex.args[2]
     end
     foreach(name -> delete!(definitions, name), repeated)
     definitions
@@ -4856,7 +4870,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
         parent, args = call.args[2], call.args[3:end]
     end
     parent isa Symbol && haskey(owners, parent) || return call
-    owner = owners[parent]
+    owner = owners[parent::Symbol]
     slot = prog.caches[owner]
     slot isa Base.RefValue || return call
     A = _nonalloc_slot_value(eltype(slot))

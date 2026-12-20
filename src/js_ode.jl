@@ -54,7 +54,7 @@ function _js_function_call(ir::_JsIR, f::typeof(rk_ode_rk45_tol), args, T)
     fn = ir.fn
     extra = Any[_js_closed!(ir, a, "arg") for a in args[8:end]]
     t, y = _js_local!(fn, "t"), _js_local!(fn, "y")
-    inner = _JsFn(mod, String[], fn.indent + 1, copy(fn.taken))
+    inner = _JsFn(mod, String[], fn.indent + 1, copy(fn.taken), fn.key_params, fn.nonkey_params)
     kir = _js_ir(inner, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     rargs = Any[_js_rt(t, Float64; ref = true), _js_rt(y, Vector{Float64}; ref = true), extra...]
     RT = _js_return_type(g, Any[_js_argtype(a) for a in rargs])

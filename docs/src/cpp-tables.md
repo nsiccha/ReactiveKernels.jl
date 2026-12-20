@@ -59,6 +59,9 @@ array arguments makes a tuple of arrays, which needs the portable runtime (see
 the end of this page). `break` and `continue` in a loop over the tuple are not
 translated yet, nor is `findfirst`, whose `nothing` has no C++ value.
 
+A splat `f(a, xs...)` (0.2.141 and later) passes the values of a tuple or named
+tuple `xs`. A splatted vector is refused: its length is data.
+
 ## Dict and Set
 
 A `Dict` or `Set` whose keys and values are numbers, strings or tuples of

@@ -11127,8 +11127,8 @@ end
 # map to distinct names (the map is a bijection on the symbols it touches), so
 # hygiene is preserved; quoted data and every other symbol are untouched. A
 # name derived from a gensym carries its counter too (a bound lazy-arm lane,
-# `lane_then_##plate_argument#245`), so a `##` anywhere marks one; an authored
-# identifier cannot contain it (snag `compiled-reader-be3cadbb`).
+# `lane_then_##plate_argument#245`), so a `##` anywhere marks one. This can
+# also number a generated port whose original name has no counter.
 _lowering_gensym(s::Symbol) =
     (str = String(s); !isempty(str) && (str[1] == '#' || occursin("##", str)))
 
@@ -12630,6 +12630,16 @@ function _replicated_alias(cache::AbstractArray, arg::AbstractArray)
     end
     false
 end
+# An entry of an `Array` may be undefined. It holds no array, and a program that
+# never reads it runs, so the walk passes over it.
+function _replicated_alias(cache::AbstractArray, arg::Array)
+    Base.mightalias(cache, arg) && return true
+    _replicated_may_contain_array(eltype(arg)) || return false
+    for i in eachindex(arg)
+        isassigned(arg, i) && _replicated_alias(cache, arg[i]) && return true
+    end
+    false
+end
 _replicated_alias(cache::AbstractArray, arg::Union{Tuple,NamedTuple}) =
     _replicated_alias_any(cache, arg)
 _replicated_alias(cache::AbstractArray, arg) =
@@ -13845,9 +13855,14 @@ function _spelled_parameter_name(name::Symbol, spelled)
     # the source's one gensym of that base is the parameter.
     base = _gensym_base(name)
     base === nothing && return name
-    matches = Symbol[s for s in spelled if _gensym_base(s) == base]
+    matches = Symbol[s for s in spelled if _parameter_base_matches(s, base)]
     length(matches) == 1 ? only(matches) : name
 end
+# `_canonical_locals` adds a counter to an unnumbered `##name` too. A
+# plain `name` in the same source is a distinct binding.
+_parameter_base_matches(s::Symbol, base) =
+    s === Symbol("##", base) || _gensym_base(s) == base
+
 # The same for the parameters of a source over `inputs` (the recipe's values,
 # one per parameter in order). A companion spells several parameters of one
 # gensym base canonically (two lifted cell invariants, `##cell_invariant#2`
@@ -13861,11 +13876,13 @@ Base.@nospecializeinfer function _spelled_parameter_names(names, spelled,
     result = Symbol[_spelled_parameter_name(name, spelled) for name in names]
     length(inputs) == length(names) || return result
     for (index, name) in enumerate(names)
-        result[index] === name && !(_symbol_in(name, spelled)) || continue
+        # A canonical counter may coincide with another input's actual
+        # counter. In that case the positional spelling still wins.
+        input = inputs[index].name
+        input !== name && _symbol_in(input, spelled) || continue
         base = _gensym_base(name)
         base === nothing && continue
-        input = inputs[index].name
-        _symbol_in(input, spelled) && _gensym_base(input) == base && (result[index] = input)
+        _parameter_base_matches(input, base) && (result[index] = input)
     end
     result
 end

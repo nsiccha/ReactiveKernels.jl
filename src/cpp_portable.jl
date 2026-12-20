@@ -56,7 +56,8 @@ function _cpp_array_element(ctx, T)
     _cpp_portable_type(T, false)
 end
 
-function _cpp_wrap(ctx, lines, T; owned = true)
+# `returned`: the exception runtime's C++ type of a body whose returns differ in theirs.
+function _cpp_wrap(ctx, lines, T; owned = true, returned = nothing)
     body = join("  " .* lines, "\n")
     if _cpp_is_portable(ctx)
         type = _cpp_result_type(ctx, T, owned)
@@ -64,7 +65,7 @@ function _cpp_wrap(ctx, lines, T; owned = true)
         body = replace(body, "__RK_CPP_ERROR_RETURN__" => returned)
         return "([&]() RK_CPP_INLINE_LAMBDA -> $type {\n  " * _cpp_error_check(returned) * "\n" * body * "\n}())"
     end
-    "([&]() RK_CPP_INLINE_LAMBDA {\n" * body * "\n}())"
+    "([&]() RK_CPP_INLINE_LAMBDA " * (returned === nothing ? "" : "-> $returned ") * "{\n" * body * "\n}())"
 end
 
 _cpp_portable_runtime() = _cpp_inline_hint() * raw"""
@@ -518,11 +519,7 @@ template<class T, class U> RK_CPP_ALWAYS_INLINE T convert_integer(context& ctx, 
   }
   return static_cast<T>(x);
 }
-template<class T, class U> RK_CPP_ALWAYS_INLINE T power(context& ctx, T x, U y) {
-  if (RK_CPP_UNLIKELY(ctx.error)) return T{};
-  if (RK_CPP_UNLIKELY(x < 0 && std::trunc(y) != y)) { ctx.error = 4; return T{}; }
-  return std::pow(x, y);
-}
+""" * _cpp_power_runtime(true) * raw"""
 template<class T> RK_CPP_ALWAYS_INLINE auto log(context& ctx, T x) {
   using R = decltype(std::log(x));
   if (RK_CPP_UNLIKELY(ctx.error)) return R{};
@@ -649,6 +646,7 @@ _cpp_assigns(ex, name) = ex isa Expr &&
 # `in_range`: `index` stays within `array`, a vector the emitter's own loop
 # fills over its extent, so the portable store compares no bound.
 function _cpp_store!(ctx, array, index, value; proof = nothing, in_range = false)
+    _cpp_wrote!(ctx, array)
     _cpp_line!(ctx, _cpp_is_portable(ctx) ?
         (in_range ? "rk_cpp::in_range_store($array, $index, $value);" :
          proof === nothing ? "rk_cpp::store(rk_context, $array, $index, $value);" :

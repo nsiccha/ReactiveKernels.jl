@@ -35,11 +35,12 @@ recipe alone has no array of its own in the portable runtime where that
 recipe is such a `vcat` and reads the vector only in the dotted operand's
 tree, at the loop's index or through `cumsum`. That is the step vector `w` of
 `w = u ./ sqrt.(j .* (j .+ 1))` and `z = vcat(0.0, .-(cumsum(w) .+ j .* w))`.
-The loop computes each of the vector's entries once, and the `cumsum` as a
-running sum. It does so where every array it reads has the vector's length,
-of at most 128 entries, which `cumsum` sums one after another, and checks
-those lengths without reporting an error. Elsewhere the vector is computed
-first, as before. The `vcat`'s other operands must be names, numbers or
+The loop computes each entry once if every array it reads has the vector's
+length. It checks those lengths without reporting an error. From 0.2.138
+only a reader that uses `cumsum` needs the length to be at most 128: up to
+that length a running sum matches Julia's rounding. For longer sums or
+unequal lengths the vector is computed first, as before.
+The `vcat`'s other operands must be names, numbers or
 `zero`/`one` of a type, and its loop's own code must set no error, so the
 vector's errors still come first, as in Julia.
 

@@ -553,8 +553,8 @@ end
 
 # A step vector that only the next recipe reads, a `vcat` whose last dotted
 # operand reads it, is computed in that operand's loop wherever every array
-# the loop reads has the vector's length and that length is at most 128: its
-# `cumsum` is then a running sum there (docs/src/cpp-vector-chains.md). These are
+# the loop reads has the vector's length. Only a running `cumsum` limits the
+# length to 128 (docs/src/cpp-vector-chains.md). These are
 # recipes, as the snag's transform is: the transform itself, with and without
 # its normalization, a vector read three times, one with no `cumsum`, and a
 # `Float32` vector whose sums are `Float32`.
@@ -577,11 +577,15 @@ end
     w = u .* 2.0
     result = vcat(0.0, w .+ 1.0, 2.0)
 end
+@kernel steps_with_sum(u::Vector{Float64}) = begin
+    w = u .* 2.0
+    result = vcat(0.0, cumsum(w) .+ 1.0, 2.0)
+end
 @kernel steps_single(u::Vector{Float64}) = begin
     w = Float32.(u)
     result = vcat(0.0, Float64.(cumsum(w) .+ w))
 end
-const STEPS = (; steps_simplex, steps_transform, steps_thrice, steps_plain, steps_single)
+const STEPS = (; steps_simplex, steps_transform, steps_thrice, steps_plain, steps_with_sum, steps_single)
 # Computed first, into an array of their own: a vector a second recipe reads,
 # one whose reader's loop can set an error itself (`sqrt`), and one whose
 # reader computes another operand first (`Float64(length(u))`).
@@ -599,7 +603,8 @@ end
     result = vcat(Float64(length(u)), cumsum(w) .+ w)
 end
 const UNSTEPPED = (; steps_shared, steps_rooted, steps_counted)
-const FUSED = r"if \(rk_step_length\w* >= 0 && rk_step_length\w* <= 128[ )]"
+const FUSED = r"if \(rk_step_length\w* >= 0[ )]"
+const BLOCK_LIMIT = r"rk_step_length\w* <= 128\b"
 const RUNNING = r"rk_step_partial\w* \+= rk_step_entry"
 # Julia computes the vector before its reader: its errors come before the
 # reader's axis check, and an entry's error before a later one's.
@@ -607,17 +612,25 @@ const RUNNING = r"rk_step_partial\w* \+= rk_step_entry"
     w = sqrt.(v)
     result = vcat(0.0, cumsum(w) .+ u)
 end
+@kernel steps_plain_domain(offsets::Vector{Float64}, values::Vector{Float64}) = begin
+    steps = sqrt.(values)
+    result = vcat(0.0, steps .+ offsets)
+end
 @kernel steps_mismatch(u::Vector{Float64}, v::Vector{Float64}) = begin
     w = u .+ v
     result = vcat(0.0, cumsum(w) .* sqrt.(w))
 end
-const STEP_ERRORS = (; steps_domain, steps_mismatch)
+const STEP_ERRORS = (; steps_domain, steps_plain_domain, steps_mismatch)
 # An entry's `sqrt` fails with a DomainError and its `Int64` with an
 # InexactError, the `sqrt` first. The status is Julia's first error, a later
 # entry's other error included, in the fused loop and past 128 entries.
 @kernel steps_first_error(u::Vector{Float64}, v::Vector{Float64}) = begin
     w = sqrt.(v) .+ Int64.(u)
     result = vcat(0.0, cumsum(w) .+ u)
+end
+@kernel steps_plain_first_error(offsets::Vector{Float64}, values::Vector{Float64}) = begin
+    steps = sqrt.(values) .+ Int64.(offsets)
+    result = vcat(0.0, steps .+ offsets)
 end
 const FIRST_ERROR_CASES = (
     ([1.0, 2.5], [-1.0, 4.0]), ([1.5, 2.0], [1.0, -4.0]), ([1.0, 2.0], [-1.0, -4.0]),
@@ -630,17 +643,23 @@ const FIRST_ERROR_CASES = (
     fused = [(name, count(FUSED, s), count(RUNNING, s)) for (name, s) in zip(keys(kernels), sources)]
     portable = runtime === :portable
     @test fused == [(:steps_simplex, 1, 1), (:steps_transform, 1, 1), (:steps_thrice, 1, 1),
-                    (:steps_plain, 1, 0), (:steps_single, 1, 1), (:steps_shared, 0, 0),
+                    (:steps_plain, 1, 0), (:steps_with_sum, 1, 1), (:steps_single, 1, 1), (:steps_shared, 0, 0),
                     (:steps_rooted, 0, 0), (:steps_counted, 0, 0)] .|> (c -> portable ? c : (c[1], 0, 0))
+    @test count.(Ref(BLOCK_LIMIT), sources) == count.(Ref(RUNNING), sources)
     exact = [name !== :steps_transform for name in keys(kernels)]
     lengths = [0:3; 5; 64; 127:130; 300]
     check_vector_results(NamedTuple{keys(kernels)[exact]}(kernels), sources[exact], runtime, lengths)
     check_vector_results(NamedTuple{keys(kernels)[.!exact]}(kernels), sources[.!exact], runtime, lengths;
                          exact = false)
-    check_errors(runtime, STEP_ERRORS)
-    first_error = cpp_source(steps_first_error; want=:result, name=:steps_first_error, runtime)
-    @test count(FUSED, first_error) == (portable ? 1 : 0)
-    check_errors(runtime, (; steps_first_error); cases = FIRST_ERROR_CASES)
+    check_errors(runtime, STEP_ERRORS;
+                 cases = (ERROR_CASES..., (ones(129), ones(130)), (ones(129), [ones(129); -1.0])))
+    first_errors = (; steps_first_error, steps_plain_first_error)
+    for (name, spec) in pairs(first_errors)
+        source = cpp_source(spec; want=:result, name, runtime)
+        @test count(FUSED, source) == (portable ? 1 : 0)
+        @test count(BLOCK_LIMIT, source) == (portable && name === :steps_first_error ? 1 : 0)
+    end
+    check_errors(runtime, first_errors; cases = FIRST_ERROR_CASES)
 end
 
 # Static Enzyme through the reused storage, against native Enzyme.
@@ -682,7 +701,12 @@ const LOSSES = (; chained_ordered_loss, chained_simplex_loss, chained_nested_los
     p = exp.(z .- logsumexp(z))
     result = sum(p .* p)
 end
-const STEP_LOSSES = (; steps_simplex_loss)
+@kernel steps_plain_loss(u::Vector{Float64}) = begin
+    steps = u .* 2.0
+    joined = vcat(0.0, steps .+ 1.0, 2.0)
+    result = sum(joined .* joined)
+end
+const STEP_LOSSES = (; steps_simplex_loss, steps_plain_loss)
 
 @testset "Static Enzyme through C++ chains of vector operations" begin
     plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
@@ -695,7 +719,9 @@ const STEP_LOSSES = (; steps_simplex_loss)
         @test all(s -> occursin(REUSE, s), sources)
         stepped = [cpp_source(spec; want=:result, name, runtime=:portable, gradient=:u)
                    for (name, spec) in pairs(STEP_LOSSES)]
-        @test all(s -> occursin(FUSED, s) && occursin(RUNNING, s), stepped)
+        @test all(occursin.(Ref(FUSED), stepped))
+        @test occursin.(Ref(RUNNING), stepped) == [true, false]
+        @test occursin.(Ref(BLOCK_LIMIT), stepped) == [true, false]
         append!(sources, stepped)
         mktempdir() do dir
             file, ll, ell, bc, library = (joinpath(dir, "chained" * ext) for ext in
@@ -707,7 +733,7 @@ const STEP_LOSSES = (; steps_simplex_loss)
             run(`$clang -O2 -shared -fPIC $bc -o $library`)
             handle = Libdl.dlopen(library)
             try
-                for (name, spec) in pairs(merge(LOSSES, STEP_LOSSES)), n in (0, 1, 2, 5, 20, 128, 129, 130, 300)
+                for (name, spec) in pairs(merge(LOSSES, STEP_LOSSES)), n in (0, 1, 2, 5, 20, 127, 128, 129, 130, 300)
                     native = prepare(spec; want=:result)
                     u = point(n) ./ 10
                     before, expected = copy(u), zero(u)

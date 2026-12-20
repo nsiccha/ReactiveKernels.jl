@@ -22,6 +22,282 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.160
+
+- A helper built by `compile_helper` that calls another such helper infers the
+  same concrete type whichever of the two is inferred first. Before, the outer
+  one inferred `Any` unless the inner one had been inferred already, and
+  `prepare(...; type_stability = :error)` refused a kernel calling it. The same
+  holds for a kernel with keywords or defaults that calls another one.
+- A helper that only calls a bound `KernelSpec`, as in `child(x .* a)` or
+  `child.(xs)`, holds that kernel prepared when the helper is built, so the
+  call infers its type and no longer looks the kernel up on every call. A later
+  edit of the child's graph does not change the helper. A helper that uses the
+  kernel in any other way, such as `child(; want = :y)`, keeps the graph.
+- Such a helper exports more: `js_source` translates it, where it refused the
+  call for its `Any` result, and `jax_source`, `cpp_source` and `js_source`
+  translate a called kernel with keywords or defaults, given or omitted.
+
+## 0.2.159
+
+- A plate cell calling a function input as `fn(z[i])` now tracks the
+  selected row of `z`, including when the input has a generated name.
+  If a bound singleton function provably ignores a view argument, the
+  cell's footprint omits the rows of that view.
+
+## 0.2.158
+
+- `cpp_source` translates `Base.OneTo(n)` of an `Int64` as the unit range
+  `1:n` (empty, with the stop 0, for a negative `n`), in loops, plates,
+  `length`, `first`, `last` and indexing. A `Base.OneTo` HAVE, alone or inside
+  a record, crosses the portable record ABI as a `UnitRange` does, by
+  `rk_first` and `rk_last`; endpoints no `Base.OneTo` has (a first other than
+  1, a negative last) return status 1. Both stopped with `CppEmissionError`.
+- `jax_source` translates `Base.OneTo(n)` as `1:n` too: in loops, generators
+  and comprehensions, as a plate's domain, and as a value. It stopped with
+  `JAXEmissionError`; a `Base.OneTo` HAVE already translated.
+
+## 0.2.157
+
+- A comprehension whose entries read an array of number arrays, such as the rows
+  a plate collects, fills one reused buffer in a `prepare_nonallocating` program
+  and its gradient, as one that reads a matrix does:
+  `m = [sum(rows[t - l + 1][l] * w[l] for l in 1:min(t, d)) for t in 1:n]`.
+  The rows may differ in length. It previously ran Julia's `collect`, which
+  allocated the result on every call, and its shadow on every gradient.
+- The check that keeps a reused buffer apart from the inputs passes over
+  undefined entries of an input array. It previously threw `UndefRefError` even
+  when the program never read them.
+
+## 0.2.156
+
+- `js_source` translates the counter-based random draws (`random_fold`,
+  `random_uniform`, `random_normal`, `random_bool`, `random_uniforms`,
+  `random_normals`, `random_gamma`, `random_gammas`) by emitting Random123's
+  Threefry2x32-20 block with its BSD license notice in 32-bit JavaScript
+  operations. Folds, uniforms, Bools and central-region normals agree bit for
+  bit with native Julia, `cpp_source` and `jax_source`; tail normals and Gamma
+  draws agree to rounding. `random_fold` returns a signed 64-bit `BigInt`,
+  random primitives, key-only `Int64` module inputs, and bound 64-bit `Int64`
+  keys accept either an exact `Number` integer (`|x| <= 2^53`) or a 64-bit
+  `BigInt`, and `js_run` encodes `BigInt` inputs and decodes `BigInt` outputs
+  to `Int64`. Before, random draws raised `JSEmissionError`. See
+  [Random draws](docs/src/random.md).
+
+## 0.2.155
+
+- `jax_source` works in Julia scripts that call documented helpers such as
+  `random_normal` without loading `REPL`. The generated Python functions keep
+  the original Julia docstring text, including the indentation of signatures.
+
+## 0.2.154
+
+- The generated plate reverse covers a plate whose cells compute shared work
+  at their first cell. The native lowering keeps shared work that may throw,
+  such as `log(sigma)`, inside the cell loop, computed once under the first
+  cell's flag, when per-row work ahead of it has an effect or is not proven
+  pure, so that the first cell's exceptions and effects keep their order
+  (0.2.49). The generated reverse now computes that work at the first cell
+  too, after the first cell's own work, sums its cotangent over the cells and
+  sweeps it once after the loop. Such a plate reports `"rule"` in
+  `plate_reverse_report` where it reported "cell loop does not end by
+  accumulating the total", and takes the one-pass schedule where it applies.
+  Its cells keep their order. A one-axis plate's checks of its operands'
+  storage read the linear range its cells address, so its reverse reads
+  operands directly and keeps the bounded quotient schedule, except for a
+  quotient that reads the first cell's work, which divides exactly. Under
+  the `"vector"` setting it reports "its sweep is not vector code: a cell
+  computes shared work at its first cell".
+- A plate that runs in two copies, chosen by whether the reciprocal of a lazy
+  denominator's scale is finite, no longer throws `UndefVarError` in the copy
+  where it is not when its cells carry a value from one cell to the next: shared
+  work computed at the first cell, or work computed once per entry of one axis.
+  The second copy now declares its own name for such a value above its loop. Its
+  value and its gradient were both affected.
+
+## 0.2.153
+
+- `cpp_source` with `runtime = :exceptions` again returns C++ that compiles for
+  a kernel calling a derivative rule whose graph assigns a local in the arms of
+  a conditional, as the Chinese restaurant process and negative binomial
+  densities of ReactiveKernelsDistributionKernels do. Since 0.2.97 the rule's
+  functions kept internal tokens in place of those locals, which compilers
+  reject. The portable runtime was right. A local of such a function that
+  nothing reads is now `[[maybe_unused]]`, as elsewhere.
+
+## 0.2.152
+
+- In generated C++, a view sees a later write to its parent, as in Julia.
+  `w = view(a, 1:2); a[1] = 100.0; sum(w)` read the old `a[1]` in the exception
+  runtime, and `view(a, idx)` did in both, with no error. Now `view(v, a:b)`,
+  `view(A, :, j)` and `view(A, a:b, j)` point into their parent in the
+  exception runtime too, so helpers, closures, loops and conditionals that
+  hold one see the write. `view(v, idx)` still copies its entries, and copies
+  them again where it is read after a write to `v` or `idx`. Where that is not
+  possible, as for one chosen by a conditional and read after the write,
+  `cpp_source` raises a `CppEmissionError` that names the local or port;
+  `copy(view(v, idx))` keeps the old entries. The exception runtime also refuses
+  a view read after a loop or an arm assigned its parent's name another array,
+  as it has freed the first. See [C++ views](docs/src/cpp-views.md).
+
+## 0.2.151
+
+- `compile_helper` accepts a lambda, `do` block or generator that assigns its
+  own locals: `sum(map(x) do v; y = v^2; y + 1; end)`. Names follow Julia's
+  scope rules, and a local hides an entry of `bindings`. The helper's own body
+  may assign locals next to a nested function too, such as
+  `s = sum(x); map(v -> v - s, x)`. Before, each raised `ArgumentError`. A
+  recipe of a `KernelSpec` built from an expression accepts the same forms.
+  `jax_source` and `cpp_source` translate the lambdas and `do` blocks, and still
+  refuse a helper's generator.
+- `jax_source` translates `map` of a helper's lambda, `do` block or named
+  function over vectors. Before, it raised `JAXEmissionError`.
+- `jax_source` keeps an assignment that a `let` block makes to a local around
+  it: `y = v; let k = 3.0; y = k * y; end; y` is `3v`. Before, every kernel
+  with such a block returned a wrong value in JAX, here `v`. `cpp_source` and
+  native kernels were right.
+- A nested function that assigns a variable of the scope around it, or reads
+  one that is assigned again later or may have no value yet, still raises
+  `ArgumentError`. The message now names the variable. See
+  [Helpers supplied at runtime](docs/src/graphs.md).
+
+## 0.2.150
+
+- `cpp_source` translates a message written as a call, `string("got ", n, " rows")`,
+  as the interpolation it equals, and `join` of a vector, a tuple or a
+  generator with its delimiters. The size checks StanBlocks' `@deffun` writes
+  into a function build their messages this way, so a function with one no
+  longer stops with ``call to `string` ... has no C++ translation``. The
+  exception runtime's text is Julia's; the portable runtime reports the status
+  alone, after computing each value in order. See
+  [C++ functions](docs/src/cpp-functions.md).
+
+## 0.2.149
+
+- `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`
+  of a numerical vector, unit range, vector of text or categorical column, in
+  both runtimes: every position where the entry, or `f` of it, is `true`, in
+  order, as a vector of `Int64`s. It raised `CppEmissionError` before. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
+## 0.2.148
+
+- `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++
+  runtimes, as `view(v, 1:length(v))`. A vector read as one row,
+  `reshape(view(v, :), 1, length(v))`, translates too. Before, the `:` raised
+  `CppEmissionError`. See [C++ arrays](docs/src/cpp-arrays.md).
+
+## 0.2.147
+
+- `cpp_source` and `cpp_entry` translate
+  `ReactiveKernels._runtime_check(valid, failure)` in both C++ runtimes, for
+  every exception type a `throw` translates. A false or `NaN`-comparing
+  predicate gives `failure`'s status in `:portable` (1 for an `ArgumentError`,
+  11 for a `ReactiveKernels.FactorizationFailure`) and throws its C++
+  exception in `:exceptions`; a true one does nothing. Before, the call raised
+  `CppEmissionError`. See [C++ source](docs/src/cpp.md).
+- The exception runtime builds an exception with a literal message where it
+  throws it. A check whose exception is passed to it, or to a helper, allocates
+  nothing when it passes.
+
+## 0.2.146
+
+- `compile_helper` accepts a read-only `do` block wherever it accepts the same
+  lambda: `sum(map(x) do v; v^2 + 1; end)` builds like
+  `sum(map(v -> v^2 + 1, x))`. Before, it raised `ArgumentError`. A
+  `KernelSpec` built from an expression accepts one in a recipe too.
+
+## 0.2.145
+
+- `cpp_source` translates a number read as the one-entry collection it is in
+  Julia, in both runtimes: `length(x)`, `firstindex(x)` and `lastindex(x)` are
+  1, `isempty(x)` is `false`, `eachindex(x)` is `1:1`, `size(x)` is `()`, and
+  `x[1]`, `x[end]`, `x[]`, `first(x)`, `last(x)` and `copy(x)` are `x`.
+  `sum` and `prod` of `x`, with a function or `init` too, `for e in x` and
+  `sum(f(e) for e in x)` read that one entry. An index other than 1 is Julia's
+  `BoundsError` (status 3 in `:portable`), as is a dimension below 1 in
+  `size(x, d)`. So a generated program can read
+  `max(length(lo[i]), length(loc[i]), 1)` whether `lo[i]` is a number or a
+  vector. Before, `length(x)`, `x[1]`, `sum(x)` and a loop over a number
+  emitted C++ that did not compile (snag `cpp-number-lengt-21bd5dba`).
+  `x[1:1]` and `x[:]`, which Julia has no method for, are refused.
+
+## 0.2.144
+
+- A `UnitRange{UInt64}` input of portable C++ compiles with Clang, and an
+  endpoint above `typemax(Int64)` is an inexact conversion (status 7). Before,
+  Clang refused the generated source, and a GCC build read such an endpoint as
+  a negative number. A record that returns a unit range of `Int32`, `UInt32`
+  or `UInt64` also compiles with Clang now. See
+  [Aggregate C records](docs/src/cpp-aggregate.md).
+
+## 0.2.143
+
+- `cpp_source` and `cpp_entry` give a power of two floats the type Julia
+  gives it: a `Float32` to a `Float64`, also as `.^`, is a `Float64`. It took
+  the type of the base, so `2.0f0^0.5` came back rounded to single precision
+  with no error. An integer exponent still keeps the type of the base. A
+  negative float to a NaN power is NaN, as in Julia, where the generated code
+  reported a domain error. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
+## 0.2.142
+
+- `kernel_from_expr(definition; mod, bindings)` builds either a function graph or
+  a pure object with named endpoints from a Julia expression, without installing
+  definitions. Pass the object as a binding to splice `child(x).value()` into
+  another graph. `KernelSpec(definition; mod, bindings)` still requires a
+  function graph.
+
+## 0.2.141
+
+- `cpp_source` translates `similar(A)`, `similar(A, T)`, `similar(A, dims...)`
+  and `similar(A, T, dims...)` of a numerical vector, range or matrix, with
+  integer extents or one tuple of them: a new array, as
+  `Array{T}(undef, dims...)` already was. It also translates SpecialFunctions'
+  `logabsgamma` and `logabsbeta` of `Float64`, `Float32` or integer operands,
+  and with them `logbeta` and `beta`, which call `logabsbeta`. Above 8 the
+  larger operand keeps SpecialFunctions' own formula, so two large log-gammas
+  never cancel. `similar` and `logbeta` raised `CppEmissionError` before
+  (snag `cpp-source-simil-969733fe`). See
+  [C++ special functions](docs/src/cpp-special-functions.md).
+- `cpp_source` translates a splat `f(xs...)` whose `xs` is a tuple or named
+  tuple: its values are arguments in place, and `xs` is evaluated once. A
+  splatted vector is still refused, because its length is data. `promote` of
+  real numbers translates too, and so does a destructuring assignment
+  `(a, b) = f(x)` in a plain helper read from its lowered code.
+
+## 0.2.140
+
+- `cpp_source` and `cpp_entry` translate a power of two integers, such as
+  `modes[1]^2`, `2^depth` or `v .^ 2`, in both C++ runtimes, with Julia's
+  values: the result has the type of the base and wraps in it. A negative
+  exponent of an integer base is Julia's `DomainError` (portable status 4),
+  unless the base or its negation is one; a negative literal, as in `x^-2`,
+  gives a float. Before, these raised `CppEmissionError`. A negative float to
+  an odd integer power past 2^53 keeps its sign. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
+## 0.2.139
+
+- Binding data to a plate preserves the values and prepared kernels captured
+  by a branch when its support check is precomputed. In particular, evaluating
+  or differentiating a censored observation's `logcdf` no longer fails with
+  `UndefVarError: prepared standardized not defined`.
+
+## 0.2.138
+
+- Generated portable C++ can compute a dotted vector directly in its only
+  reader's `vcat` loop even past 128 entries. The limit still applies when
+  the loop needs `cumsum`, to preserve Julia's pairwise rounding.
+
+## 0.2.137
+
+- `cpp_source` translates `axes(number)` as `()` and `axes(number, d)` as
+  `1:1` for positive `d`. `Base.Broadcast.broadcast_shape` combines tuples
+  of integer unit ranges at run time, expanding singleton axes and retaining
+  trailing dimensions. Incompatible axes give status 1 in `:portable`.
+
 ## 0.2.136
 
 - Generated C++ sums a `cumsum` past 128 entries, pairwise as Julia does, in a

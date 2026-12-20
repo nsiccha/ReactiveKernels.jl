@@ -45,12 +45,14 @@ end
 # surroundings can use the same source record as the enclosing recipe. Its
 # code is shared. Its environment is assembled where the lambda occurs, from
 # the argument values of that invocation (including an outer iteration).
+# A name its body assigns is its own local (`_constructor_refusal`), also where
+# an entry of `visible` from the bindings has that name.
 function _constructor_lambda(params, body, visible, mod, constants)
-    locals = union!(copy(visible), params)
-    outer = filter(n -> !(n in params), constants)
-    lifted = _constructor_lift(body, locals, mod, outer)
+    own = union!(_scope_function_locals(body), params)
+    outer = filter(n -> !(n in own), constants)
+    lifted = _constructor_lift(body, union(visible, own), mod, outer)
     expr = Expr(:->, Expr(:tuple, params...), lifted)
-    names = Tuple(_kernel_free_ports(expr, visible))
+    names = Tuple(_kernel_free_ports(expr, setdiff(visible, own)))
     # A returned callback needs the same module and type identities after
     # it has escaped its parent's call. Only rewrap the names it captures.
     expr.args[2] = _helper_scope(lifted, filter(in(outer), names))
@@ -89,6 +91,9 @@ function _constructor_lift(ex, visible, mod, constants = ())
         params = ex.args[1]
         vars = Meta.isexpr(params, :tuple) ? params.args : Any[params]
         return _constructor_lambda(vars, ex.args[2], visible, mod, constants)
+    elseif head === :do
+        # `f(x) do v … end` is `f(v -> …, x)`.
+        return _constructor_lift(_jax_desugar_do(ex.args...), visible, mod, constants)
     elseif head === :generator
         return _constructor_generator(ex, visible, mod, constants)
     elseif head === :comprehension || head === :flatten
@@ -104,15 +109,22 @@ function _constructor_lift(ex, visible, mod, constants = ())
             constants = filter(!=(name), constants)
         end
         return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod, constants))
+    elseif head in _SCOPE_UPDATES
+        # As Julia lowers it, so the operator is a name like any other.
+        name, value = ex.args
+        return Expr(:(=), name, Expr(:call, _scope_update_operator(head), name,
+                                     _constructor_lift(value, visible, mod, constants)))
     end
     Expr(head, Any[_constructor_lift(a, visible, mod, constants) for a in ex.args]...)
 end
 
-# Restrict the lifting to read-only expressions with simple binders. Assignments,
-# escaping control flow and macros still need Julia's own lexical scopes.
+# Restrict the lifting to simple binders. `_constructor_refusal` checks the
+# scopes; escaping control flow and macros still need Julia's own.
 function _constructor_simple_binders(ex)
     ex isa Expr || return true
-    ex.head in (:quote, :inert, :typed_comprehension, :do) && return false
+    ex.head in (:quote, :inert, :typed_comprehension) && return false
+    # The walk below reads a `do` block's parameters and body as a lambda's.
+    ex.head === :do && !Meta.isexpr(first(ex.args), :call) && return false
     if ex.head === :->
         p = ex.args[1]
         p isa Symbol || (p isa Expr && p.head === :tuple &&
@@ -146,8 +158,13 @@ function _distinct_symbol_binders(binder, xs::Vector)
     return true
 end
 
-_constructor_can_lift(source) =
-    !_kernel_fold_term_escapes(source.args[2]) && _constructor_simple_binders(source)
+# The captures no local in `own` hides.
+Base.@nospecializeinfer function _constructor_unhidden(@nospecialize(captures::NamedTuple),
+                                                       own::Set{Symbol})
+    names = Tuple(Symbol[n for n in keys(captures) if !(n in own)])
+    length(names) == length(captures) ? captures :
+        NamedTuple{names}(Tuple(Any[getfield(captures, n) for n in names]))
+end
 
 # RKPPL also uses the two-argument form to bind a data-only generator.
 # A recovered branch supplies the free fields of the original closure.
@@ -158,7 +175,9 @@ Base.@nospecializeinfer function _constructor_source(
         if !_constructor_can_lift(source)
             return _kernel_source_function(_constructor_closure(mod, source), source, mod)
         end
-        locals = Set{Symbol}(keys(captures))
+        own = _scope_function_locals(body)
+        captures = _constructor_unhidden(captures, own)
+        locals = union!(own, keys(captures))
         union!(locals, Meta.isexpr(params, :tuple) ? params.args : (params,))
         source = Expr(:->, params, _constructor_lift(body, locals, mod))
     end
@@ -166,6 +185,13 @@ Base.@nospecializeinfer function _constructor_source(
 end
 
 struct _UnsupportedConstructor <: Exception end
+
+# Marks a recipe capture whose value an earlier assembly step computes, such as
+# the prepared callee of an endpoint call in a lazy arm. The step that builds
+# the recipe reads it then.
+struct _StepCapture end
+_constructor_captures(fixed::NamedTuple, names::Tuple, values...) =
+    merge(fixed, NamedTuple{names}(values))
 
 # Julia gives some surface calls special lowering based on their syntax
 # (e.g. x^-1 selects literal_pow). Only lift arguments out of calls emitted
@@ -176,7 +202,7 @@ function _constructor_call(callee)
     # A separate guard keeps callee typed for the name checks on Julia 1.10.
     callee isa GlobalRef || return false
     callee.mod === (@__MODULE__) || return false
-    callee.name in (:Graph, :KernelSpec, :_AuthoredDeclaration) && return true
+    callee.name in (:Graph, :KernelSpec, :_AuthoredDeclaration, :valtype) && return true
     name = String(callee.name)
     startswith(name, "_kernel_") || startswith(name, "_Kernel")
 end
@@ -223,6 +249,7 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                 # Compile the closed leaf once. Each replay creates its own recipe.
                 return _constructor_input!(inputs, _kernel_compiled_source(NamedTuple(), f, mod))
             end
+            stepped = Symbol[]
             captured = if isempty(captures) && mode === :normal
                 NamedTuple()
             else
@@ -231,11 +258,18 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
                 _kernel_source_native_scope(f.args[2]) && !_constructor_can_lift(f) &&
                     throw(_UnsupportedConstructor())
                 names = _kernel_free_ports(f, Set{Symbol}(keys(captures)))
-                NamedTuple{Tuple(names)}(Tuple(getfield(captures, name) for name in names))
+                fixed = Symbol[]
+                for name in names
+                    push!(getfield(captures, name) isa _StepCapture ? stepped : fixed, name)
+                end
+                NamedTuple{Tuple(fixed)}(Tuple(getfield(captures, name) for name in fixed))
             end
+            fields = _constructor_input!(inputs, captured)
+            isempty(stepped) ||
+                (fields = Expr(:call, GlobalRef(@__MODULE__, :_constructor_captures), fields,
+                               _constructor_input!(inputs, Tuple(stepped)), stepped...))
             return Expr(:call, GlobalRef(@__MODULE__, :_constructor_source),
-                        _constructor_input!(inputs, f), _constructor_input!(inputs, mod),
-                        _constructor_input!(inputs, captured))
+                        _constructor_input!(inputs, f), _constructor_input!(inputs, mod), fields)
         end
     end
     if x.head === :->
@@ -280,16 +314,26 @@ function _construction_steps(mod, form, cache)
     end
 end
 
-function _construction_form(mod, construction, @nospecialize(captures::NamedTuple); strict=false)
-    locals = _kernel_construction_locals!(Set{Symbol}(), construction)
+function _construction_form(mod, construction, @nospecialize(captures::NamedTuple);
+                            strict=false, parameters=(), prepared=())
+    locals = setdiff!(_kernel_construction_locals!(Set{Symbol}(), construction), prepared)
     operands = Any[]
+    for name in parameters
+        push!(locals, name)
+    end
+    bindings = isempty(parameters) ? nothing :
+        Any[Expr(:(=), name, _constructor_input!(operands, nothing)) for name in parameters]
     mode = strict ? :runtime : :normal
-    form = _constructor_form(construction, operands, locals, mod, mode, captures)
-    if !isempty(captures)
+    visible = isempty(prepared) ? captures :
+        merge(captures, NamedTuple{prepared}(map(_ -> _StepCapture(), prepared)))
+    form = _constructor_form(construction, operands, locals, mod, mode, visible)
+    if !isempty(captures) || !isempty(parameters)
+        bindings === nothing && (bindings = Any[])
         # Exact callees can also be bare construction values. Put their
         # bindings in this build's frame, not in the shared instruction.
-        bindings = Any[Expr(:(=), name, _constructor_input!(operands, value))
-                       for (name, value) in pairs(captures)]
+        for (name, value) in pairs(captures)
+            push!(bindings, Expr(:(=), name, _constructor_input!(operands, value)))
+        end
         form = Expr(:let, Expr(:block), Expr(:block, bindings..., form))
     end
     form, operands
@@ -298,31 +342,40 @@ end
 # Use the same assembly instructions as staged builds. Decide whether the
 # expansion fits before executing any instruction: a throwing constructor
 # may already have read or changed caller state and must never be retried.
-function _kernel_construct(mod::Module, construction::Expr,
-                           @nospecialize(captures::NamedTuple = NamedTuple());
-                           cache=nothing, strict=false)
-    local steps, local_count, operands
+function _construction_plan(mod, construction, @nospecialize(captures::NamedTuple);
+                            cache=nothing, strict=false, parameters=(), prepared=())
     try
-        form, operands = _construction_form(mod, construction, captures; strict)
+        form, operands = _construction_form(mod, construction, captures;
+                                            strict, parameters, prepared)
         steps, local_count = _construction_steps(mod, form, cache)
+        return (; steps, local_count, operands)
     catch err
         err isa _UnsupportedConstructor || rethrow()
         strict && throw(ArgumentError(
-            "KernelSpec cannot build this definition without Julia evaluation. " *
-            "Pass computed types and helper functions as bindings and use read-only recipe closures."))
-        return _kernel_eval_construction(mod, construction, captures)
+            "This runtime definition cannot be built without Julia evaluation. " *
+            "Pass computed types and helper functions as bindings, and use recipe closures " *
+            "that assign only their own local variables."))
+        return nothing
     end
-    _run_build_steps(steps, local_count, operands)
+end
+
+function _kernel_construct(mod::Module, construction::Expr,
+                           @nospecialize(captures::NamedTuple = NamedTuple());
+                           cache=nothing, strict=false)
+    plan = _construction_plan(mod, construction, captures; cache, strict)
+    plan === nothing && return _kernel_eval_construction(mod, construction, captures)
+    _run_build_steps(plan.steps, plan.local_count, plan.operands)
 end
 
 _runtime_macro_error() = throw(ArgumentError(
-    "KernelSpec cannot expand Julia macros in a runtime definition"))
+    "A runtime definition cannot contain Julia macros"))
 
 """
     KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = (;))
 
 Build a stateless, function-shaped [`@kernel`](@ref) definition supplied at
-run time. Free names read `bindings` first, then globals in `mod`. The name
+run time. Free names read `bindings` first, then globals in `mod`, which must
+therefore see `plate` and `scan` if the definition uses them. The name
 in the signature is never installed. A bound child kernel is available during
 graph expansion, including inside a lazy branch.
 
@@ -332,14 +385,71 @@ generated Julia code. Syntax requiring Julia's own lowering, such as a
 Pass an already defined helper as a binding for such a recipe.
 """
 function KernelSpec(definition::Expr; mod::Module, bindings::NamedTuple = NamedTuple())
+    _kernel_from_expr(definition, mod, bindings, false)
+end
+
+"""
+    kernel_from_expr(definition::Expr; mod::Module, bindings::NamedTuple = (;))
+
+Build a trusted function-shaped [`@kernel`](@ref) definition supplied at run
+time. Without inner methods this returns a [`KernelSpec`](@ref). Pure inner
+methods define a kernel object instead. Pass it as a binding to another
+definition to splice calls such as `child(x).value()` into that graph.
+
+Free names read `bindings` before globals in `mod`. Neither form evaluates
+generated definitions or installs names or methods. Use `@kernel` for native
+calls on object values outside a graph. Use `KernelSpec(definition; mod, bindings)`
+when only a function graph is acceptable.
+"""
+kernel_from_expr(definition::Expr; mod::Module, bindings::NamedTuple = NamedTuple()) =
+    _kernel_from_expr(definition, mod, bindings, true)
+
+function _kernel_from_expr(definition, mod, bindings, allow_object)
     _with_kernel_names(definition, mod, bindings) do
         parts = _kernel_definition_parts(definition)
-        (parts === nothing || _kernel_body_has_methods(last(parts))) &&
+        if parts === nothing
+            throw(ArgumentError(allow_object ? "kernel_from_expr requires a function definition" :
+                                "KernelSpec requires a stateless function definition"))
+        elseif _kernel_body_has_methods(last(parts))
+            allow_object && return _runtime_kernel_object(parts, mod, bindings)
             throw(ArgumentError("KernelSpec requires a stateless function definition"))
+        end
         construction = _kernel_stateless_definition(definition, parts, mod)
         _has_macrocall(construction) && _runtime_macro_error()
         _kernel_construct(mod, construction, bindings; strict = true)
     end
+end
+
+struct _RuntimeEndpointBuilder
+    steps::Vector{_BuildStep}
+    local_count::Int
+    operands::Vector{Any}
+end
+
+function (builder::_RuntimeEndpointBuilder)(owner, children)
+    operands = copy(builder.operands)
+    operands[1] = owner
+    operands[2] = children
+    _run_assembly_steps(builder.steps, builder.local_count, operands)::Vector{KernelSpec}
+end
+
+function _runtime_kernel_object(parts, mod, bindings)
+    name, inputs, signature, _, _, block = parts
+    (; spec_expr, endpoints, methods) =
+        _kernel_object_parts(inputs, _kernel_source_functions(signature, mod), block, mod)
+    for method in methods
+        method.name === :inv || method.name in endpoints.method_names ||
+            throw(ArgumentError("kernel_from_expr requires a pure endpoint for :$(method.name)"))
+    end
+    (_has_macrocall(spec_expr) || _has_macrocall(endpoints.body)) && _runtime_macro_error()
+    plan = _construction_plan(mod, endpoints.body, bindings;
+                              strict = true, parameters = endpoints.parameters,
+                              prepared = endpoints.prepared)
+    builder = _RuntimeEndpointBuilder(plan.steps, plan.local_count, plan.operands)
+    templates = _KernelEndpointTemplates(endpoints.binding_names, endpoints.method_names,
+                                         endpoints.method_args, builder)
+    owner = _kernel_construct(mod, spec_expr, bindings; strict = true)
+    _StatefulKernelSkeleton(name, _kernel_capture_child(name, owner), templates)
 end
 
 # The generator can stage a direct positional call by its port types alone.
@@ -1147,7 +1257,10 @@ function _replay_build(entry::_BuildConstructor, mod, calls)
     spec
 end
 
-function _run_build_steps(steps, local_count, args, memos=_BuildMemo[])
+_run_build_steps(steps, local_count, args, memos=_BuildMemo[]) =
+    _run_assembly_steps(steps, local_count, args, memos)::KernelSpec
+
+function _run_assembly_steps(steps, local_count, args, memos=_BuildMemo[])
     frame = Vector{Any}(undef, local_count)
     result = nothing
     function execute(j)
@@ -1179,5 +1292,5 @@ function _run_build_steps(steps, local_count, args, memos=_BuildMemo[])
             end
         end
     end
-    result::KernelSpec
+    result
 end
