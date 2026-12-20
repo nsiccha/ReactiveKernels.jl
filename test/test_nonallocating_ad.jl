@@ -2709,3 +2709,32 @@ end
         @test ad_value_and_gradient(reverse, args...) == (value, gradient)
     end
 end
+
+# A design matrix of `n` columns. Past 32 operands the step's splat was a call
+# dispatched at run time, in the gradient too (snag `rkbrmi-large-pro-61552a70`).
+module NaadWideConcatenation
+using ReactiveKernels
+for n in (32, 33, 40)
+    columns = [:(exp.(b[$i] .* x)) for i in 1:n]
+    @eval @kernel $(Symbol(:columns_, n))(b::Vector{Float64}, x::Vector{Float64}) = begin
+        total::Float64 = sum(abs2, hcat($(columns...)))
+    end
+    @eval @kernel $(Symbol(:stacked_, n))(b::Vector{Float64}, x::Vector{Float64}) = begin
+        total::Float64 = sum(abs2, vcat($(columns...)))
+    end
+end
+end
+@testset "reverse through a concatenation of $n operands" for n in (32, 33, 40)
+    b, x = [sin(i) / 3 for i in 1:n], collect(range(-1.0, 1.0; length = 7))
+    expected = [sum(2 * xj * exp(2 * bi * xj) for xj in x) for bi in b]
+    for form in (:columns_, :stacked_)
+        spec = getfield(NaadWideConcatenation, Symbol(form, n))
+        kernel = prepare_nonallocating(spec; have = (:b, :x), want = :total)
+        reverse = prepare_ad(kernel, NA_AD_BACKEND, b, x; active = :b,
+                             type_stability = :error, type_stability_level = :all)
+        gradient = similar(b)
+        value, _ = ad_value_and_gradient!(reverse, gradient, b, x)
+        @test value ≈ sum(exp(2 * bi * xj) for bi in b, xj in x) rtol = 1e-12
+        @test gradient ≈ expected rtol = 1e-10
+    end
+end

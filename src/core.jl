@@ -908,27 +908,47 @@ const _NativeColumnOperand = Union{Number,_NativeVector}
 @inline _native_cat_base_operand(
     a::Base.ReshapedArray{<:Any,2,<:_NativeVectorView}) = copy(a)
 
+# Julia leaves a splat of more than 32 operands, the one in `Base.tail`
+# included, a `Core._apply_iterate` call dispatched at run time
+# (`max_tuple_splat`). A design matrix of 33 columns reaches that, so every
+# walk over a concatenation's operand tuple is spelled out from its length.
+_operand_fields(args) = [:(getfield(args, $i)) for i in 1:fieldcount(args)]
+# `f(args...)` and `(a, rest...)`. Base's `hcat` and `vcat` splat their own
+# operands again, so a call of more than 32 is not inlined: the caller's code
+# holds one static call, not Base's dispatch.
+@inline @generated function _operands_call(f::F, args::Tuple) where {F}
+    call = Expr(:call, :f, _operand_fields(args)...)
+    fieldcount(args) <= 32 ? call : :(@noinline $call)
+end
+@inline @generated _operands_tuple(a, rest::Tuple) =
+    Expr(:tuple, :a, [:(getfield(rest, $i)) for i in 1:fieldcount(rest)]...)
+@inline @generated _native_cat_base_operands(args::Tuple) =
+    Expr(:tuple, [:(_native_cat_base_operand($a)) for a in _operand_fields(args)]...)
+# `Base.promote_eltypeof(args...)`: the same pairs, promoted in the same order.
+@inline @generated _native_cat_eltype(args::Tuple) =
+    foldr((a, b) -> :(promote_type($a, $b)),
+          [:(Base.eltypeof($a)) for a in _operand_fields(args)])
+@inline @generated _native_cat_eltypes_equal(::Type{T}, args::Tuple) where {T} =
+    Expr(:block, [:(eltype($a) === T || return false) for a in _operand_fields(args)]...,
+         true)
+
 # Sizes over an operand tuple, one inlined call per operand.
-@inline _native_cat_width_sum(::Tuple{}) = 0
-@inline _native_cat_width_sum(args::Tuple) =
-    _native_cat_width(first(args)) + _native_cat_width_sum(Base.tail(args))
-@inline _native_cat_height_sum(::Tuple{}) = 0
-@inline _native_cat_height_sum(args::Tuple) =
-    size(first(args), 1) + _native_cat_height_sum(Base.tail(args))
-@inline _native_cat_heights_equal(height, ::Tuple{}) = true
-@inline _native_cat_heights_equal(height, args::Tuple) =
-    size(first(args), 1) == height &&
-    _native_cat_heights_equal(height, Base.tail(args))
-@inline _native_cat_widths_equal(width, ::Tuple{}) = true
-@inline _native_cat_widths_equal(width, args::Tuple) =
-    _native_cat_width(first(args)) == width &&
-    _native_cat_widths_equal(width, Base.tail(args))
-@inline _native_cat_heights(::Tuple{}) = ()
-@inline _native_cat_heights(args::Tuple) =
-    (size(first(args), 1), _native_cat_heights(Base.tail(args))...)
-@inline _native_cat_widths(::Tuple{}) = ()
-@inline _native_cat_widths(args::Tuple) =
-    (_native_cat_width(first(args)), _native_cat_widths(Base.tail(args))...)
+@inline @generated _native_cat_width_sum(args::Tuple) =
+    Expr(:block, :(total = 0),
+         [:(total += _native_cat_width($a)) for a in _operand_fields(args)]..., :total)
+@inline @generated _native_cat_height_sum(args::Tuple) =
+    Expr(:block, :(total = 0),
+         [:(total += size($a, 1)) for a in _operand_fields(args)]..., :total)
+@inline @generated _native_cat_heights_equal(height, args::Tuple) =
+    Expr(:block, [:(size($a, 1) == height || return false) for a in _operand_fields(args)]...,
+         true)
+@inline @generated _native_cat_widths_equal(width, args::Tuple) =
+    Expr(:block, [:(_native_cat_width($a) == width || return false)
+                  for a in _operand_fields(args)]..., true)
+@inline @generated _native_cat_heights(args::Tuple) =
+    Expr(:tuple, [:(size($a, 1)) for a in _operand_fields(args)]...)
+@inline @generated _native_cat_widths(args::Tuple) =
+    Expr(:tuple, [:(_native_cat_width($a)) for a in _operand_fields(args)]...)
 
 # Write the operand `a` into `out` (column-major, `stride` rows) with its
 # first element at row `row + 1`, column `column + 1`, converting to the
@@ -988,51 +1008,50 @@ end
     end
 end
 
-@inline _native_hcat(args...) = hcat(args...)
-@inline function _native_hcat(a::_NativeCatOperand, rest::_NativeCatOperand...)
-    args = (a, rest...)
-    T = Base.promote_eltypeof(args...)
-    isbitstype(T) || return hcat(args...)
+@inline _native_hcat(args::Vararg{Any,N}) where {N} = _operands_call(hcat, args)
+@inline function _native_hcat(a::_NativeCatOperand,
+                              rest::Vararg{_NativeCatOperand,N}) where {N}
+    args = _operands_tuple(a, rest)
+    T = _native_cat_eltype(args)
+    isbitstype(T) || return _operands_call(hcat, args)
     height = size(a, 1)
     _native_cat_heights_equal(height, rest) ||
-        return hcat(map(_native_cat_base_operand, args)...)::Matrix{T}
+        return _operands_call(hcat, _native_cat_base_operands(args))::Matrix{T}
     out = Matrix{T}(undef, height, _native_cat_width_sum(args))
     _native_hcat_copy!(out, height, 0, args)
 end
-@inline _native_hcat_copy!(out, height, column, ::Tuple{}) = out
-@inline function _native_hcat_copy!(out, height, column, args::Tuple)
-    a = first(args)
-    _native_cat_block!(out, height, 0, column, a)
-    _native_hcat_copy!(out, height, column + _native_cat_width(a),
-                       Base.tail(args))
-end
+@inline @generated _native_hcat_copy!(out, height, column, args::Tuple) =
+    Expr(:block, [quote
+        _native_cat_block!(out, height, 0, column, $a)
+        column += _native_cat_width($a)
+    end for a in _operand_fields(args)]..., :out)
 
-@inline _native_vcat(args...) = vcat(args...)
+@inline _native_vcat(args::Vararg{Any,N}) where {N} = _operands_call(vcat, args)
 @inline function _native_vcat(a::_NativeColumnOperand,
-                              rest::_NativeColumnOperand...)
-    args = (a, rest...)
-    T = Base.promote_eltypeof(args...)
-    isbitstype(T) || return vcat(args...)
+                              rest::Vararg{_NativeColumnOperand,N}) where {N}
+    args = _operands_tuple(a, rest)
+    T = _native_cat_eltype(args)
+    isbitstype(T) || return _operands_call(vcat, args)
     out = Vector{T}(undef, _native_cat_height_sum(args))
     _native_vcat_copy!(out, length(out), 0, args)
 end
-@inline function _native_vcat(a::_NativeCatOperand, rest::_NativeCatOperand...)
-    args = (a, rest...)
-    T = Base.promote_eltypeof(args...)
-    isbitstype(T) || return vcat(args...)
+@inline function _native_vcat(a::_NativeCatOperand,
+                              rest::Vararg{_NativeCatOperand,N}) where {N}
+    args = _operands_tuple(a, rest)
+    T = _native_cat_eltype(args)
+    isbitstype(T) || return _operands_call(vcat, args)
     width = _native_cat_width(a)
     _native_cat_widths_equal(width, rest) ||
-        return vcat(map(_native_cat_base_operand, args)...)::Matrix{T}
+        return _operands_call(vcat, _native_cat_base_operands(args))::Matrix{T}
     height = _native_cat_height_sum(args)
     out = Matrix{T}(undef, height, width)
     _native_vcat_copy!(out, height, 0, args)
 end
-@inline _native_vcat_copy!(out, height, row, ::Tuple{}) = out
-@inline function _native_vcat_copy!(out, height, row, args::Tuple)
-    a = first(args)
-    _native_cat_block!(out, height, row, 0, a)
-    _native_vcat_copy!(out, height, row + size(a, 1), Base.tail(args))
-end
+@inline @generated _native_vcat_copy!(out, height, row, args::Tuple) =
+    Expr(:block, [quote
+        _native_cat_block!(out, height, row, 0, $a)
+        row += size($a, 1)
+    end for a in _operand_fields(args)]..., :out)
 
 # The errors of layouts `hvcat` rejects, built out of line from sizes only.
 @noinline _native_hvcat_count_mismatch(rows, n) = ArgumentError(
@@ -1069,32 +1088,26 @@ function _native_hvcat_shape(rows::Tuple{Vararg{Int}}, heights::Tuple,
     (height, width)
 end
 
-@inline _native_hvcat(rows, args...) = hvcat(rows, args...)
+@inline _native_hvcat(rows, args::Vararg{Any,N}) where {N} =
+    _operands_call(hvcat, _operands_tuple(rows, args))
 @inline function _native_hvcat(rows::Tuple{Vararg{Int}}, a::_NativeCatOperand,
-                               rest::_NativeCatOperand...)
-    args = (a, rest...)
-    T = Base.promote_eltypeof(args...)
-    isbitstype(T) || return hvcat(rows, args...)
+                               rest::Vararg{_NativeCatOperand,N}) where {N}
+    args = _operands_tuple(a, rest)
+    T = _native_cat_eltype(args)
+    isbitstype(T) || return _operands_call(hvcat, _operands_tuple(rows, args))
     height, width = _native_hvcat_shape(rows, _native_cat_heights(args),
                                         _native_cat_widths(args))
     out = Matrix{T}(undef, height, width)
-    _native_hvcat_copy!(out, height, rows, 1, 1, 0, 0, args)
+    _native_hvcat_copy!(out, height, rows, args)
 end
-@inline _native_hvcat_copy!(out, height, rows, i, j, row, column, ::Tuple{}) =
-    out
-@inline function _native_hvcat_copy!(out, height, rows, i, j, row, column,
-                                     args::Tuple)
-    a = first(args)
-    _native_cat_block!(out, height, row, column, a)
-    # One recursive call per operand: the next block starts a new block row
-    # after the last block of row `i`.
-    last = j == rows[i]
-    _native_hvcat_copy!(out, height, rows,
-                        last ? i + 1 : i, last ? 1 : j + 1,
-                        last ? row + size(a, 1) : row,
-                        last ? 0 : column + _native_cat_width(a),
-                        Base.tail(args))
-end
+# The next block starts a new block row after the last block of row `i`.
+@inline @generated _native_hvcat_copy!(out, height, rows, args::Tuple) =
+    Expr(:block, :(i = 1), :(j = 1), :(row = 0), :(column = 0), [quote
+        _native_cat_block!(out, height, row, column, $a)
+        last = j == rows[i]
+        i, j, row, column = last ? i + 1 : i, last ? 1 : j + 1,
+            last ? row + size($a, 1) : row, last ? 0 : column + _native_cat_width($a)
+    end for a in _operand_fields(args)]..., :out)
 
 # Native matrix products.  Base's `*` of a matrix and a vector or matrix with
 # an operand that is not strided, such as a view of a lazily indexed vector,
@@ -1895,22 +1908,23 @@ end
 # bits element type fill a matching recycled `Vector`, operand by operand, as
 # `_native_vcat` fills its fresh one; any other operands, and an operand that
 # may share memory with the buffer, take `_native_vcat`.
-@inline _lane_vcat(recycled, args...) = _native_vcat(args...)
+@inline _lane_vcat(recycled, args::Vararg{Any,N}) where {N} =
+    _operands_call(_native_vcat, args)
 @inline function _lane_vcat(recycled, a::_NativeColumnOperand,
                             rest::Vararg{_NativeColumnOperand,N}) where {N}
-    args = (a, rest...)
-    T = Base.promote_eltypeof(args...)
-    isbitstype(T) || return _native_vcat(args...)
+    args = _operands_tuple(a, rest)
+    T = _native_cat_eltype(args)
+    isbitstype(T) || return _operands_call(_native_vcat, args)
     n = _native_cat_height_sum(args)
     buffer = _lane_reuse(recycled, T, (Base.OneTo(n),))
-    buffer === nothing && return _lane_keep!(recycled, _native_vcat(args...))
-    _lane_vcat_aliases(buffer, args) && return _lane_keep!(recycled, _native_vcat(args...))
+    buffer === nothing && return _lane_keep!(recycled, _operands_call(_native_vcat, args))
+    _lane_vcat_aliases(buffer, args) &&
+        return _lane_keep!(recycled, _operands_call(_native_vcat, args))
     _native_vcat_copy!(buffer, n, 0, args)
 end
-@inline _lane_vcat_aliases(buffer, ::Tuple{}) = false
-@inline _lane_vcat_aliases(buffer, args::Tuple) =
-    (first(args) isa AbstractArray && Base.mightalias(first(args), buffer)) ||
-    _lane_vcat_aliases(buffer, Base.tail(args))
+@inline @generated _lane_vcat_aliases(buffer, args::Tuple) =
+    Expr(:block, [:($a isa AbstractArray && Base.mightalias($a, buffer) && return true)
+                  for a in _operand_fields(args)]..., false)
 
 # `zeros`, `ones` and `fill` of integer dimensions in a lazy-branch arm
 # (`_lane_source_expr`): Base's fresh array, or a matching recycled buffer

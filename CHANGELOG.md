@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.161
+
+- Concatenating more than 32 operands, such as `hcat` of a design matrix's 33
+  columns, `vcat`, a matrix literal or a vector literal, no longer dispatches
+  at run time in prepared and non-allocating programs or in their gradients,
+  so `type_stability = :error` accepts it and the default no longer warns.
+  Julia leaves a splat of more than 32 operands a call dispatched at run time;
+  the operands are now passed one by one. Results are unchanged (snag
+  `rkbrmi-large-pro-61552a70`).
+
 ## 0.2.160
 
 - A helper built by `compile_helper` that calls another such helper infers the

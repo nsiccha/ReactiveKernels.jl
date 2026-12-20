@@ -2311,3 +2311,54 @@ end
         @test RK._VECTOR_FOLDS[] in (1, 2)
     end
 end
+
+# A concatenation of `n` columns or numbers computed from the parameters, as a
+# design matrix of that many population terms is.
+module WideConcatenationFixture
+using ReactiveKernels
+for n in (32, 33, 40)
+    columns = [:(exp.(b[$i] .* x)) for i in 1:n]
+    @eval @kernel $(Symbol(:columns_, n))(b::Vector{Float64}, x::Vector{Float64}) = begin
+        total::Float64 = sum(abs2, hcat($(columns...)))
+    end
+    @eval @kernel $(Symbol(:stacked_, n))(b::Vector{Float64}, x::Vector{Float64}) = begin
+        total::Float64 = sum(abs2, vcat($(columns...)))
+    end
+    @eval @kernel $(Symbol(:literal_, n))(b::Vector{Float64}, x::Vector{Float64}) = begin
+        total::Float64 = sum(abs2, [$([:(b[$i] * $(i / 8)) for i in 1:n]...)]) + sum(x)
+    end
+end
+end
+
+# Every method the step can take, an empty slot's and the fallbacks' included.
+@testset "a concatenation step of $n operands holds no run-time splat" for n in (32, 33, 40)
+    splats(types) = count(
+        x -> Meta.isexpr(x, :call) && x.args[1] in (Core._apply_iterate, GlobalRef(Core, :_apply_iterate)),
+        only(code_typed(MutatingFunctions.apply!!, types)).first.code)
+    vectors = ntuple(i -> collect(i .+ (1.0:3.0)), n)
+    strided = ntuple(i -> view(reshape(collect(i .+ (1.0:8.0)), 4, 2), 1:2:3, :), n)
+    for (f, args) in ((hcat, vectors), (hcat, strided), (vcat, vectors), (vcat, strided),
+                      (ReactiveKernels._native_vcat, vectors))
+        step, expected = ReactiveKernels._ConcatenateStep(f), f(args...)
+        for cache in (nothing, fill!(similar(expected), NaN), similar(expected, 0, size(expected)[2:end]...))
+            @test MutatingFunctions.apply!!(cache, step, args...) == expected
+            @test splats((typeof(cache), typeof(step), map(typeof, args)...)) == 0
+        end
+    end
+end
+
+@testset "a concatenation of $n operands keeps its buffer and dispatches nothing" for n in (32, 33, 40)
+    b, x = [sin(i) / 3 for i in 1:n], collect(range(-1.0, 1.0; length = 7))
+    for (form, expected) in ((:columns_, sum(exp(2 * bi * xj) for bi in b, xj in x)),
+                             (:stacked_, sum(exp(2 * bi * xj) for bi in b, xj in x)),
+                             (:literal_, sum(abs2, b .* (1:n) ./ 8) + sum(x)))
+        spec = getfield(WideConcatenationFixture, Symbol(form, n))
+        k = prepare_nonallocating(spec; have = (:b, :x), want = :total,
+                                  type_stability = :error)
+        @test any(op -> op isa ReactiveKernels._ConcatenateStep, called_ops(k))
+        @test k(b, x) ≈ expected rtol = 1e-12
+        @test kernel_allocations(k, b, x) == 0
+        # Another length reseeds the buffer.
+        @test k(b, [x; x]) ≈ (form === :literal_ ? expected + sum(x) : 2 * expected) rtol = 1e-12
+    end
+end

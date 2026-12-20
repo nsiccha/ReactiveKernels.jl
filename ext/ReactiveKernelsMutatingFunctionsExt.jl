@@ -345,10 +345,19 @@ ReactiveKernels._nonalloc_fresh_seeded_slot(slot::Base.RefValue{<:_NestedPlateCa
     end
 end
 
-@inline function cache_apply!(slot::Base.RefValue{S}, op, args...) where {S}
-    R = ReactiveKernels._nonalloc_step_type(S, op, args...)
-    R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args...)
-    slot[] = MutatingFunctions.apply!!(slot[], op, args...)
+# A step's calls, with its operands passed one by one: Julia leaves a splat of
+# more than 32 operands a call dispatched at run time, as a design matrix of 33
+# columns needs (snag `rkbrmi-large-pro-61552a70`). The cache stays an argument
+# of its own, so a slot that can still be empty splits into two static calls.
+@inline @generated _apply_operands!!(cache, op, args::Tuple) =
+    :(MutatingFunctions.apply!!(cache, op, $(ReactiveKernels._operand_fields(args)...)))
+@inline @generated _operands_step_type(::Type{S}, op, args::Tuple) where {S} =
+    :(ReactiveKernels._nonalloc_step_type(S, op, $(ReactiveKernels._operand_fields(args)...)))
+
+@inline function cache_apply!(slot::Base.RefValue{S}, op, args::Vararg{Any,N}) where {S,N}
+    R = _operands_step_type(S, op, args)
+    R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args)
+    slot[] = _apply_operands!!(slot[], op, args)
 end
 
 # A slot whose value type preparation could not infer (`Ref{Any}`) is read as
@@ -357,10 +366,10 @@ end
 # `Any`, the result reached every later use, each plate cell's included, as an
 # untyped value that dispatched at run time and boxed its numbers.
 @inline function _cache_apply_as!(slot::Base.RefValue, ::Type{R}, op,
-                                  args...) where {R}
+                                  args::Tuple) where {R}
     cache = slot[]
-    result = cache isa R ? MutatingFunctions.apply!!(cache, op, args...) :
-        MutatingFunctions.apply!!(nothing, op, args...)
+    result = cache isa R ? _apply_operands!!(cache, op, args) :
+        _apply_operands!!(nothing, op, args)
     slot[] = result
     result
 end
@@ -369,9 +378,9 @@ end
 # Reuse the box when the factor is identical, or when a tuple (such as
 # RKPPL's simplex and its log-Jacobian) keeps its destination buffers.
 @inline function cache_apply!(slot::Base.RefValue{Union{Nothing,T}}, op,
-                              args...) where {T<:Union{Tuple,LinearAlgebra.Cholesky,LinearAlgebra.LowerTriangular}}
+                              args::Vararg{Any,N}) where {T<:Union{Tuple,LinearAlgebra.Cholesky,LinearAlgebra.LowerTriangular},N}
     cache = slot[]
-    result = MutatingFunctions.apply!!(cache, op, args...)
+    result = _apply_operands!!(cache, op, args)
     _keeps_buffers(cache, result) || (slot[] = result)
     result
 end
@@ -385,8 +394,8 @@ end
 # its slots are seeded and read-only. `apply!!` fills the slot's buffer when
 # the result fits it and returns any other result, which is not kept. A nested
 # plate's slot holds the cell kernel and its arrays, and keeps its driver.
-@inline cache_fill!(slot::Base.RefValue, op, args...) =
-    MutatingFunctions.apply!!(slot[], op, args...)
+@inline cache_fill!(slot::Base.RefValue, op, args::Vararg{Any,N}) where {N} =
+    _apply_operands!!(slot[], op, args)
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)
     buffers = slot[]
@@ -444,8 +453,8 @@ ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
 # helper that takes the slot VALUE (not the Ref) and returns the value the
 # getter stores back. `MutatingFunctions.apply!!` already has that exact
 # contract — including immutable/isbits passthrough — so it IS the reactive hook.
-@inline reactive_cache_apply(cache, op, args...) =
-    MutatingFunctions.apply!!(cache, op, args...)
+@inline reactive_cache_apply(cache, op, args::Vararg{Any,N}) where {N} =
+    _apply_operands!!(cache, op, args)
 
 # An authored plate's pointwise result is one ordinary single-output recipe.
 # Reuse that recipe's borrowed cache after the first call while preserving the
@@ -682,26 +691,22 @@ end
 # Enzyme reverse rejects (snag `rkppl-vcat-of-pa-decf6725`).
 @inline _vcat_trailing_size(a, ::Val{M}) where {M} =
     ntuple(d -> size(a, d + 1), Val(M))
-@inline _vcat_operands_fit(::Type{T}, ::Val{N}, trailing, ::Tuple{}) where {T,N} =
-    true
-@inline _vcat_operands_fit(::Type{T}, ::Val{N}, trailing,
-                           args::Tuple) where {T,N} =
-    first(args) isa AbstractArray{T,N} &&
-    _vcat_trailing_size(first(args), Val(N - 1)) == trailing &&
-    _vcat_operands_fit(T, Val(N), trailing, Base.tail(args))
+@inline @generated _vcat_operands_fit(::Type{T}, ::Val{N}, trailing,
+                                      args::Tuple) where {T,N} =
+    Expr(:block, [:($a isa AbstractArray{T,N} &&
+                    _vcat_trailing_size($a, Val(N - 1)) == trailing || return false)
+                  for a in ReactiveKernels._operand_fields(args)]..., true)
 @inline _vcat_destination_matches(cache::Array{T,N}, args) where {T,N} =
     _vcat_operands_fit(T, Val(N), _vcat_trailing_size(cache, Val(N - 1)), args) &&
     size(cache, 1) == ReactiveKernels._native_cat_height_sum(args)
 
 # Copy each operand's rows into the cache in order, one call per operand.
-@inline _vcat_copy_rows!(cache::Array, row, ::Tuple{}) = cache
-@inline function _vcat_copy_rows!(cache::Array{T,N}, row,
-                                  args::Tuple) where {T,N}
-    a = first(args)
-    rows = size(a, 1)
-    copyto!(view(cache, row+1:row+rows, ntuple(_ -> Colon(), Val(N - 1))...), a)
-    _vcat_copy_rows!(cache, row + rows, Base.tail(args))
-end
+@inline @generated _vcat_copy_rows!(cache::Array{T,N}, row, args::Tuple) where {T,N} =
+    Expr(:block, [quote
+        rows = size($a, 1)
+        copyto!(view(cache, row+1:row+rows, $(fill(:, N - 1)...)), $a)
+        row += rows
+    end for a in ReactiveKernels._operand_fields(args)]..., :cache)
 
 # A square dense matrix plus a `UniformScaling` (`K + sigma * I`), into a
 # matching cache (`ReactiveKernels._uniform_add_into!`).
@@ -722,10 +727,21 @@ end
     cache
 end
 
+# A concatenation into an empty slot, and an `hcat` of operands the block copy
+# below does not cover, return the step's own result, as MutatingFunctions'
+# generic methods do. Those splat the operands, which Julia dispatches at run
+# time past 32 of them.
+@inline MutatingFunctions.apply!!(
+        ::Nothing, op::ReactiveKernels._ConcatenateStep,
+        args::Vararg{Any,M}) where {M} = ReactiveKernels._operands_call(op.f, args)
+@inline MutatingFunctions.apply!!(
+        ::Array, op::ReactiveKernels._ConcatenateStep{typeof(hcat)},
+        args::Vararg{Any,M}) where {M} = ReactiveKernels._operands_call(op.f, args)
+
 @inline function MutatingFunctions.apply!!(
         cache::Array{T,N}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},
-        args...) where {T,N}
-    _vcat_destination_matches(cache, args) || return op.f(args...)
+        args::Vararg{Any,M}) where {T,N,M}
+    _vcat_destination_matches(cache, args) || return ReactiveKernels._operands_call(op.f, args)
     _vcat_copy_rows!(cache, 0, args)
 end
 
@@ -740,14 +756,14 @@ end
         cache::Matrix{T}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},
         a::ReactiveKernels._NativeMatrix,
         rest::Vararg{ReactiveKernels._NativeMatrix,N}) where {T,N}
-    args = (a, rest...)
-    all(x -> eltype(x) === T, args) || return op.f(args...)
+    args = ReactiveKernels._operands_tuple(a, rest)
+    ReactiveKernels._native_cat_eltypes_equal(T, args) || return ReactiveKernels._operands_call(op.f, args)
     width = size(a, 2)
     size(cache, 2) == width && ReactiveKernels._native_cat_widths_equal(width, rest) ||
-        return op.f(args...)
+        return ReactiveKernels._operands_call(op.f, args)
     n = ReactiveKernels._native_cat_height_sum(args)
-    size(cache, 1) == n || return op.f(args...)
-    ReactiveKernels._lane_vcat_aliases(cache, args) && return op.f(args...)
+    size(cache, 1) == n || return ReactiveKernels._operands_call(op.f, args)
+    ReactiveKernels._lane_vcat_aliases(cache, args) && return ReactiveKernels._operands_call(op.f, args)
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
 end
 
@@ -764,14 +780,15 @@ const _BufferedHcatOperand = Union{ReactiveKernels._NativeCatOperand,
         cache::Matrix{T}, op::ReactiveKernels._ConcatenateStep{typeof(hcat)},
         a::_BufferedHcatOperand,
         rest::Vararg{_BufferedHcatOperand,N}) where {T,N}
-    args = (a, rest...)
-    isbitstype(T) && Base.promote_eltypeof(args...) === T || return op.f(args...)
+    args = ReactiveKernels._operands_tuple(a, rest)
+    isbitstype(T) && ReactiveKernels._native_cat_eltype(args) === T ||
+        return ReactiveKernels._operands_call(op.f, args)
     height = size(a, 1)
     size(cache, 1) == height &&
         ReactiveKernels._native_cat_heights_equal(height, rest) &&
         size(cache, 2) == ReactiveKernels._native_cat_width_sum(args) ||
-        return op.f(args...)
-    ReactiveKernels._lane_vcat_aliases(cache, args) && return op.f(args...)
+        return ReactiveKernels._operands_call(op.f, args)
+    ReactiveKernels._lane_vcat_aliases(cache, args) && return ReactiveKernels._operands_call(op.f, args)
     ReactiveKernels._native_hcat_copy!(cache, height, 0, args)
 end
 
@@ -801,11 +818,11 @@ end
         cache::Vector{T}, op::ReactiveKernels._ConcatenateStep{typeof(vcat)},
         a::ReactiveKernels._NativeColumnOperand,
         rest::Vararg{ReactiveKernels._NativeColumnOperand,N}) where {T,N}
-    args = (a, rest...)
-    all(x -> eltype(x) === T, args) || return op.f(args...)
+    args = ReactiveKernels._operands_tuple(a, rest)
+    ReactiveKernels._native_cat_eltypes_equal(T, args) || return ReactiveKernels._operands_call(op.f, args)
     n = ReactiveKernels._native_cat_height_sum(args)
-    length(cache) == n || return op.f(args...)
-    ReactiveKernels._lane_vcat_aliases(cache, args) && return op.f(args...)
+    length(cache) == n || return ReactiveKernels._operands_call(op.f, args)
+    ReactiveKernels._lane_vcat_aliases(cache, args) && return ReactiveKernels._operands_call(op.f, args)
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
 end
 
@@ -833,11 +850,12 @@ end
         op::ReactiveKernels._ConcatenateStep{typeof(ReactiveKernels._native_vcat)},
         a::ReactiveKernels._NativeColumnOperand,
         rest::Vararg{ReactiveKernels._NativeColumnOperand,N}) where {T,N}
-    args = (a, rest...)
-    isbitstype(T) && Base.promote_eltypeof(args...) === T || return op.f(args...)
+    args = ReactiveKernels._operands_tuple(a, rest)
+    isbitstype(T) && ReactiveKernels._native_cat_eltype(args) === T ||
+        return ReactiveKernels._operands_call(op.f, args)
     n = ReactiveKernels._native_cat_height_sum(args)
-    length(cache) == n || return op.f(args...)
-    ReactiveKernels._lane_vcat_aliases(cache, args) && return op.f(args...)
+    length(cache) == n || return ReactiveKernels._operands_call(op.f, args)
+    ReactiveKernels._lane_vcat_aliases(cache, args) && return ReactiveKernels._operands_call(op.f, args)
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
 end
 
