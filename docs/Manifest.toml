@@ -229,6 +229,12 @@ git-tree-sha1 = "970758a3d591a2a5c2a907c53f2e2f8c1b1d3537"
 uuid = "944b1d66-785c-5afd-91f1-9de20f533193"
 version = "0.7.9"
 
+[[deps.CodecZstd]]
+deps = ["TranscodingStreams", "Zstd_jll"]
+git-tree-sha1 = "da54a6cd93c54950c15adf1d336cfd7d71f51a56"
+uuid = "6b39b394-51ab-5f42-8807-6242bab2b4c2"
+version = "0.8.7"
+
 [[deps.ColorTypes]]
 deps = ["FixedPointNumbers", "Random"]
 git-tree-sha1 = "af523e59de94de05b9b367a2ca4d63233aacd222"
@@ -249,7 +255,9 @@ version = "0.13.4"
 
 [[deps.CommonMark]]
 deps = ["PrecompileTools"]
-git-tree-sha1 = "7c8fe02c7eb6fe22e89d3990123a2a931ca8fcfb"
+git-tree-sha1 = "071e10eb5062e60415fa8e7feb7bb2aafd2e3278"
+repo-rev = "8d2d08a9c65c9b6cebc4ffecf0ac9b1a13be64c7"
+repo-url = "https://github.com/nsiccha/CommonMark.jl.git"
 uuid = "a80b9123-70ca-4bc0-993e-6e3bcb318db6"
 version = "1.0.4"
 weakdeps = ["Markdown", "MarkdownAST"]
@@ -653,19 +661,19 @@ version = "2.56.0+0"
 
 [[deps.HTMX]]
 deps = ["Markdown", "OrderedCollections", "PrecompileTools", "ScopedValues"]
-git-tree-sha1 = "9f8e5c0dbe97f5c52762929080ee3e4cd39deb1e"
-repo-rev = "f8c2376e18e3aeab72ff20418652a1bc7a0c91e9"
+git-tree-sha1 = "7819993389c0a4fef542414e648027c90f396974"
+repo-rev = "fd619e33b7f43befb72d2c49be02528fb3ae0a9b"
 repo-url = "https://github.com/nsiccha/HTMX.jl.git"
 uuid = "27f3e1ef-6ef8-44dc-9e9a-2fb23ed44e83"
-version = "1.4.7"
+version = "1.4.10"
 
 [[deps.HTMXObjects]]
-deps = ["Base64", "CodecZlib", "CommonMark", "Dates", "DynamicObjects", "FileWatching", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "SHA", "ScopedValues", "Sockets", "Tables"]
-git-tree-sha1 = "7213eeaf067f59041b5fd704adf143494438ff9a"
-repo-rev = "da78a1cc84b0efb676d48c5c41d8beddd72eab1e"
+deps = ["Base64", "CodecZlib", "CodecZstd", "CommonMark", "Dates", "DynamicObjects", "FileWatching", "HTMX", "HTTP", "IntervalSets", "JSON", "LazyArtifacts", "LibGit2", "MIMEs", "Markdown", "PrecompileTools", "REPL", "Random", "SHA", "ScopedValues", "Sockets", "Tables"]
+git-tree-sha1 = "8bdb706491a9aa50d99d8af3fa2de3cd6a72818d"
+repo-rev = "d9152c88bfaf07149c15f7dcdfb0f6e964eed8f1"
 repo-url = "https://github.com/nsiccha/HTMXObjects.jl.git"
 uuid = "b12ef442-5798-4353-80f3-9562b03a0cb6"
-version = "0.1.232"
+version = "0.1.309"
 weakdeps = ["Treebars"]
 
     [deps.HTMXObjects.extensions]
@@ -1161,7 +1169,7 @@ version = "1.6.0"
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = ".."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.6"
+version = "0.2.160"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"
@@ -1195,7 +1203,7 @@ version = "0.2.6"
 deps = ["LinearAlgebra", "LogExpFunctions", "ReactiveKernels", "SpecialFunctions"]
 path = "../packages/ReactiveKernelsDistributionKernels"
 uuid = "4b169cd9-fc12-43fd-ba39-43e54ed8db7a"
-version = "0.1.32"
+version = "0.1.39"
 
 [[deps.Reexport]]
 git-tree-sha1 = "45e428421666073eab6f2da5c9d310d99bb12f9b"
@@ -1524,6 +1532,12 @@ version = "0.21.74"
 deps = ["Libdl"]
 uuid = "83775a58-1f1d-513f-b197-d71354ab007a"
 version = "1.2.13+1"
+
+[[deps.Zstd_jll]]
+deps = ["Artifacts", "JLLWrappers", "Libdl"]
+git-tree-sha1 = "d8ddbe9d8bcde5bde9aa55c26020e6f53683fba6"
+uuid = "3161d3a3-bdf6-5164-811a-617609db77b4"
+version = "1.6.0+1"
 
 [[deps.libblastrampoline_jll]]
 deps = ["Artifacts", "Libdl"]
