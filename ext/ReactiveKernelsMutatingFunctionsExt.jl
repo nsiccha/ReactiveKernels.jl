@@ -22,18 +22,57 @@ import MutatingFunctions
 # `W` says how the loop stores a cell's result (`_nested_plate_store`): it
 # fills a stored array again (`:copy`), stores a copy (`:replace`, for an
 # `SVector` or a range, which cannot be written into), or stores the result
-# itself (`:keep`).
-mutable struct _NestedPlateCache{W,K,R,T,N}
+# itself (`:keep`). `in_place` is `nothing`, or the tables over which the cells
+# read their rows in place (`_InPlaceRows`).
+mutable struct _NestedPlateCache{W,K,R,T,N,P}
     kernel::K
     result::R
     tables::Array{T,N}
     shapes::Array{UInt,N}
+    const in_place::P
 end
-_NestedPlateCache{W}(kernel::K, result::R, tables::Array{T,N},
-        shapes::Array{UInt,N}) where {W,K,R,T,N} =
-    _NestedPlateCache{W,K,R,T,N}(kernel, result, tables, shapes)
-_NestedPlateCache{W}(kernel, result) where {W} = _NestedPlateCache{W}(kernel, result,
-    fill(getfield(kernel, :tables), size(result)), zeros(UInt, size(result)))
+_NestedPlateCache{W}(kernel::K, result::R, tables::Array{T,N}, shapes::Array{UInt,N},
+        in_place::P) where {W,K,R,T,N,P} =
+    _NestedPlateCache{W,K,R,T,N,P}(kernel, result, tables, shapes, in_place)
+_NestedPlateCache{W}(kernel, result, rows = nothing) where {W} = _NestedPlateCache{W}(
+    kernel, result, fill(getfield(kernel, :tables), size(result)),
+    zeros(UInt, size(result)), _nested_plate_in_place(kernel, rows))
+
+# A cell that reads strided rows with a SIMD loop holds both reads of each, in
+# place and packed into a buffer, and chooses by the row's length
+# (`ReactiveKernels._readonly_row_in_place`). Where the sizes of the plate's
+# shared operands decide every such length, `rows` (`((operand, dims), ...)`,
+# `ReactiveKernels._nonalloc_row_ports`), the plate chooses once, before its
+# loop: when all are short it runs the same cell program over `tables`, which
+# hold no slot, so every choice in it is the constant "in place". That loop
+# writes no buffer, so Enzyme's reverse pass can read the rows again from their
+# parent; a choice inside the loop keeps a write some cell may make. Only for
+# cells whose buffers all hold such rows, the ones that keep their results:
+# any other cell's loop writes its buffers whichever way it reads its rows.
+struct _InPlaceRows{Rows,T}
+    tables::T
+end
+_InPlaceRows{Rows}(tables::T) where {Rows,T} = _InPlaceRows{Rows,T}(tables)
+_nested_plate_in_place(kernel, ::Nothing) = nothing
+function _nested_plate_in_place(kernel, rows::Tuple)
+    tables = getfield(kernel, :tables)
+    _InPlaceRows{rows}(ReactiveKernels._NonallocTables(tables.constants, tables.callables,
+        _tuple_map(_ -> nothing, tables.caches), tables.cache_apply))
+end
+_nested_plate_rows(::Type{Nothing}) = nothing
+_nested_plate_rows(::Type{<:_InPlaceRows{Rows}}) where {Rows} = Rows
+_nested_plate_rows(cache::_NestedPlateCache) = _nested_plate_rows(typeof(cache.in_place))
+
+# Whether the plate reads its cells' rows in place, over its operands' names.
+# The plate's own body reads `within_autodiff()`: Julia evaluates a pure call of
+# constants, such as the sizes of a static array, as ordinary code, in which it
+# is `false`.
+_nested_plate_rows_in_place_expr(rows, operands) =
+    foldr((test, rest) -> :($test && $rest), map(rows) do (operand, dims)
+        sizes = [:(size($(operands[operand]), $d)) for d in dims]
+        :(ReactiveKernels._readonly_rows_in_place(*($(sizes...)),
+            ReactiveKernels.EnzymeCore.within_autodiff()))
+    end)
 
 # `similar` returns an array that can be written into. A type it gives back
 # unchanged is one; for an `SVector` it returns an `MVector`, for a range a
@@ -151,7 +190,7 @@ _nested_plate_fresh_value(x) = ReactiveKernels._ad_na_owned_cell_value(x)
 _nested_plate_fresh_value(cache::_NestedPlateCache{W}) where {W} = _NestedPlateCache{W}(
     _nested_plate_kernel(cache.kernel,
         _tuple_map(_nested_plate_fresh_slot, getfield(cache.kernel, :caches))),
-    similar(cache.result, ntuple(_ -> 0, ndims(cache.result))))
+    similar(cache.result, ntuple(_ -> 0, ndims(cache.result))), _nested_plate_rows(cache))
 
 # The same program over other slots.
 _nested_plate_kernel(kernel::ReactiveKernels.NonAllocatingKernel{F,K,O,C,A,IN,OUT,S},
@@ -210,14 +249,18 @@ function ReactiveKernels._nested_plate_cache(op::ReactiveKernels._AuthoredPlateO
         eltype(argtypes[i]) for i in eachindex(argtypes))
     all(isconcretetype, celltypes) || return nothing
     all(r -> length(r.outputs) == 1, p.recipes) || return nothing
+    row_ports = Ref{Any}(nothing)
     cell = ReactiveKernels._prepare_nonallocating(p, cache_apply!;
-        have_types=celltypes, bound)
+        have_types=celltypes, bound, row_ports)
     # Keep the copy's representation even when the plate can retain the result.
     # For example, a SubArray copied to a Vector still requires the copy.
     R = Base.promote_op(copy, T)
     isconcretetype(R) || return nothing
     result = Array{R,N}(undef, ntuple(_ -> 0, N)...)
-    Ref(_NestedPlateCache{_nested_plate_store(cell, T, R)}(cell, result))
+    store = _nested_plate_store(cell, T, R)
+    rows = row_ports[]
+    hoisted = store === :keep && rows !== nothing && all(row -> first(row) in A, rows)
+    Ref(_NestedPlateCache{store}(cell, result, hoisted ? rows : nothing))
 end
 
 @generated function cache_apply!(slot::Base.RefValue{C},
@@ -242,8 +285,8 @@ end
     # The cell kernel is prepared over exactly these operands.
     cell = gensym(:cell_kernel)
     F = fieldtype(fieldtype(C, :kernel), :f)
-    operands = Any[:(tables[$index]), cellargs...]
-    body = ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)), operands)
+    body(tables) = ReactiveKernels._native_body_call_expr(F, :(getfield($cell, :f)),
+        Any[tables, cellargs...])
     # A wider scan can still return the same length vector. Recheck the
     # workspaces even when the result array fits, or previously equal
     # cells with different new widths keep replacing each other's buffers.
@@ -277,23 +320,48 @@ end
             regroup = true
         end
     end : nothing
+    choice, workspaces = nothing, :(_nested_plate_tables(cache, combined_axes))
+    cells = quote
+        for $index in CartesianIndices(combined_axes)
+            value = $(body(:(tables[$index])))
+            $store
+            $update
+        end
+    end
+    rows = _nested_plate_rows(fieldtype(C, :in_place))
+    if rows !== nothing
+        choice = :(in_place = $(_nested_plate_rows_in_place_expr(rows, wrapped)))
+        # The cells' packed rows and what they were chosen by stay as they are.
+        workspaces = :(in_place ? (cache.tables, cache.shapes) : $workspaces)
+        cells = quote
+            if in_place
+                bufferless = getfield(getfield(cache, :in_place), :tables)
+                for $index in CartesianIndices(combined_axes)
+                    result[$index] = $(body(:bufferless))
+                end
+            else
+                $cells
+            end
+        end
+    end
     quote
         $(Expr(:meta, :inline))
         $(bindings...)
         cache = slot[]
         combined_axes = $combined
         result = _authored_plate_array_cache(cache.result, combined_axes)
-        tables, shapes = _nested_plate_tables(cache, combined_axes)
         $cell = cache.kernel
+        $choice
+        tables, shapes = $workspaces
         regroup = false
-        for $index in CartesianIndices(combined_axes)
-            value = $body
-            $store
-            $update
-        end
-        cache.result = result
+        $cells
+        # After both loops, not at the end of the one that packs: there, the
+        # reverse of the packing loop read the row's index and the operand's
+        # size again for every entry, and gradients over rows of 96 to 256
+        # entries took 8 to 18% longer.
         cache.tables = regroup ? _nested_plate_group(tables, shapes) : tables
         cache.shapes = shapes
+        cache.result = result
         isempty(combined_axes) ? result[] : result
     end
 end
@@ -328,6 +396,23 @@ ReactiveKernels._nonalloc_fresh_seeded_slot(slot::Base.RefValue{<:_NestedPlateCa
     F = fieldtype(fieldtype(C, :kernel), :f)
     body = ReactiveKernels._differentiated_body_call_expr(F, :(getfield($cell, :f)),
         Any[tables, cellargs...])
+    cells(source) = quote
+        $tables = $source
+        for $index in CartesianIndices(combined_axes)
+            # The cell's result can be a buffer of its slots, which the next
+            # cell fills again.
+            result[$index] = copy($body)
+        end
+    end
+    loop = cells(:(ReactiveKernels._nonalloc_differentiated_tables($cell)))
+    rows = _nested_plate_rows(fieldtype(C, :in_place))
+    rows === nothing || (loop = quote
+        if $(_nested_plate_rows_in_place_expr(rows, wrapped))
+            $(cells(:(getfield(getfield(cache, :in_place), :tables))))
+        else
+            $loop
+        end
+    end)
     quote
         $(Expr(:meta, :inline))
         $(bindings...)
@@ -335,12 +420,7 @@ ReactiveKernels._nonalloc_fresh_seeded_slot(slot::Base.RefValue{<:_NestedPlateCa
         combined_axes = $combined
         result = _authored_plate_fresh_array(cache.result, combined_axes)
         $cell = cache.kernel
-        $tables = ReactiveKernels._nonalloc_differentiated_tables($cell)
-        for $index in CartesianIndices(combined_axes)
-            # The cell's result can be a buffer of its slots, which the next
-            # cell fills again.
-            result[$index] = copy($body)
-        end
+        $loop
         isempty(combined_axes) ? result[] : result
     end
 end
@@ -425,15 +505,16 @@ function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}, inactive
     # The ordered cell fills intermediate buffers the sweep never needed.
     # Let the first call group cells by those shapes as well.
     cache.kernel.f isa ReactiveKernels._SweptBody &&
-        return _NestedPlateCache{W}(kernel, result)
+        return _NestedPlateCache{W}(kernel, result, _nested_plate_rows(cache))
     for index in eachindex(primal)
         isassigned(primal, index) &&
             (result[index] = ReactiveKernels._replicated_snapshot(primal[index]))
     end
     T = typeof(getfield(kernel, :tables))
-    # Cells that share tables share the copy.
+    # Cells that share tables share the copy. A plate that read its cells' rows
+    # in place has not given its cells tables, or keeps those of an earlier call.
     copies = IdDict{Any,T}()
-    tables = Array{T,ndims(primal)}(undef, size(primal))
+    tables = Array{T,ndims(primal)}(undef, size(cache.tables))
     for index in eachindex(tables)
         shared = cache.tables[index]
         tables[index] = get!(copies, shared) do
@@ -441,7 +522,8 @@ function ReactiveKernels._ad_na_owned_seed(cache::_NestedPlateCache{W}, inactive
                 _nested_plate_kernel(cache.kernel, shared.caches)), :tables)
         end
     end
-    _NestedPlateCache{W}(kernel, result, tables, copy(cache.shapes))
+    _NestedPlateCache{W}(kernel, result, tables, copy(cache.shapes),
+        _nested_plate_in_place(kernel, _nested_plate_rows(cache)))
 end
 ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
     ReactiveKernels._ad_na_owned_seed(cache)

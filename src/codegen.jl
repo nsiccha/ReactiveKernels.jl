@@ -13157,14 +13157,15 @@ _nonallocating_plan_supported(p::Plan) = _nonallocating_unsupported_recipe(p) ==
 function _prepare_nonallocating(p::Plan, cache_apply; have_types=nothing,
                                 exact_signature::Bool=false, passes=(),
                                 lowered_recipes::Union{Nothing,Base.RefValue{Any}}=nothing,
-                                bound=Set{ValueId}())
+                                bound=Set{ValueId}(),
+                                row_ports::Union{Nothing,Base.RefValue{Any}}=nothing)
     r = _nonallocating_unsupported_recipe(p)
     if r !== nothing
         throw(ArgumentError(
             "prepare_nonallocating requires single-output recipes; recipe $(r.id) has $(length(r.outputs)) outputs"))
     end
     rewritten, constants, callables, caches, recipes, ordered =
-        _nonallocating_program(p; have_types, cache_apply, passes, bound)
+        _nonallocating_program(p; have_types, cache_apply, passes, bound, row_ports)
     lowered_recipes === nothing || (lowered_recipes[] = recipes)
     exact_signature &&
         (rewritten = _nonalloc_exact_signature(rewritten, have_types))

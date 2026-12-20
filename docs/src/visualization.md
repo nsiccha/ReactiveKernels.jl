@@ -85,9 +85,14 @@ copy, a row read by a comprehension, a row with a declared type
 `prepare_nonallocating` also reads a row of a dense matrix in place.
 Copying each row into a buffer the cells reuse allocates nothing, but a
 reverse gradient may then have to save the other arrays a cell reads, such as a
-matrix all cells multiply by, once per cell. A row of a dense matrix read by a
-`@simd` loop is the exception: it keeps that buffer, because the loop runs
-faster over contiguous memory.
+matrix all cells multiply by, once per cell. A strided row of a dense matrix
+that a `@simd` loop reads is the exception: a long one is copied into that
+buffer, because the loop runs faster over contiguous memory, and a short one is
+read in place. The cell's program holds both reads. When the plate's shared
+operands decide the length of every such row, as in `A[b, :]` of a matrix all
+cells share, and the cells have no other buffers, the plate chooses once per
+call: the value reads rows under 32 entries in place and the gradient rows under
+48. Otherwise the cell chooses for the value, and the gradient copies.
 
 Set `RK_READONLY_SLICES=0` in the environment while preparing to compare with
 the program that copies every row.

@@ -828,9 +828,14 @@ mutable struct _StepProgram
     # How many read choices of a row the step rule is inside
     # (`_nonalloc_row_choice!`).
     row_choice_depth::Int
+    # The length of each row with a read choice, as the array it is sliced
+    # from and that array's dimensions whose sizes multiply to it, or `nothing`
+    # for a length the cell's indices decide (`_nonalloc_row_extent`).
+    row_choices::Vector{Union{Nothing,Tuple{Symbol,Tuple{Vararg{Int}}}}}
 end
 _StepProgram(ops, caches, cache_apply) =
-    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}(), 0, 0)
+    _StepProgram(ops, caches, cache_apply, Set{Int}(), Set{Symbol}(), 0, 0,
+                 Union{Nothing,Tuple{Symbol,Tuple{Vararg{Int}}}}[])
 
 # --- cache ownership --------------------------------------------------------
 # A cache slot holds its step's first result, and every later call offers that
@@ -4044,12 +4049,17 @@ end
 # through the last one that reads the row, the second arm over the packed row.
 #
 #     row = _readonly_slice(coefficients, b, :)
-#     if _readonly_row_in_place(length(row))
+#     if _readonly_row_in_place(__caches__[i], length(row))
 #         value = reader(row)
 #     else
 #         row_packed = <the copy step's statements>
 #         value = reader(row_packed)
 #     end
+#
+# `__caches__[i]` is the slot the copy fills. Over tables without one the
+# condition is the constant `true`, and the same body is a program that only
+# reads in place: a plate that can tell its rows' lengths before its loop runs
+# its cells over such tables (`_nonalloc_row_extent`).
 #
 # Each arm calls the readers over one concrete type of row, and the readers
 # infer one concrete result type over both (`_readonly_reader`), so every name
@@ -4088,9 +4098,10 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
     any(s -> s.args[1] === lhs, tail) && return nothing
 
     snapshot = (copy(prog.ops), copy(prog.caches), copy(prog.loop_steps),
-                copy(prog.composed), copy(types))
+                copy(prog.composed), copy(prog.row_choices), copy(types))
     function undo()
-        ops, caches, loop_steps, composed, entry = snapshot
+        ops, caches, loop_steps, composed, row_choices, entry = snapshot
+        copy!(prog.row_choices, row_choices)
         copy!(prog.ops, ops)
         copy!(prog.caches, caches)
         copy!(prog.loop_steps, loop_steps)
@@ -4113,7 +4124,7 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
     in_place_types, packed_types = copy(types), copy(types)
     packed = gensym(Symbol(lhs, :_packed))
     prog.row_choice_depth += 1
-    in_place, copied, packed_arm, ops1, caches1 = try
+    in_place, copied, packed_arm, ops1, caches1, slot = try
         in_place = _nonalloc_statements!(prog, recipes, in_place_types, tail, value_names)
         ops1, caches1 = prog.ops[1:n0], prog.caches[1:n0]
         prog.ops[1:n0] = ops0
@@ -4124,16 +4135,18 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
         packed_types[packed] = _static_type(authored.op, argtypes...)
         copied = _nonalloc_step!(prog, authored, i, packed_types, packed, callargs,
                                  Expr(:(=), packed, call))
-        prog.caches[i] !== nothing || any(!isnothing, @view prog.caches[count+1:end]) ||
-            return undo()
+        filled = (i, count+1:length(prog.ops)...)
+        at = findfirst(j -> prog.caches[j] !== nothing, filled)
+        at === nothing && return undo()
+        slot = filled[at]
         # The buffers the copy fills hold the row, which no reader returns.
-        for j in (i, count+1:length(prog.ops)...)
+        for j in filled
             prog.ops[j] === _GatherStep() && prog.caches[j] !== nothing &&
                 (prog.ops[j] = _GatherStep{true}())
         end
         renamed = Any[_substitute_symbols(s, Dict(lhs::Symbol => packed)) for s in tail]
         packed_arm = _nonalloc_statements!(prog, recipes, packed_types, renamed, value_names)
-        (in_place, copied, packed_arm, ops1, caches1)
+        (in_place, copied, packed_arm, ops1, caches1, slot)
     finally
         prog.row_choice_depth -= 1
     end
@@ -4157,12 +4170,46 @@ function _nonalloc_row_choice!(prog::_StepProgram, recipes::Vector{Recipe},
         end
     end
     _nonalloc_join_types!(types, in_place_types, packed_types)
+    push!(prog.row_choices, _nonalloc_row_extent(authored, callargs, argtypes))
     choose = Expr(:call, GlobalRef(@__MODULE__, :_readonly_row_in_place),
+                  Expr(:ref, _CACHES_ARG, slot),
                   Expr(:call, GlobalRef(Base, :length), lhs))
     (; statements = Any[viewed...,
                         Expr(:if, choose, Expr(:block, in_place...),
                              Expr(:block, copied..., packed_arm...))],
        next = final + 1)
+end
+
+# The length of the row a slice `A[i...]` reads, where `A` alone decides it:
+# `(A, dims)`, the dimensions read whole, when every other index is a number
+# and the indices cover `A`'s dimensions one by one. `nothing` otherwise: a
+# range or a vector of indices has a length of its own.
+function _nonalloc_row_extent(authored::Recipe, callargs, argtypes)
+    form = _readonly_slice_form(authored)
+    array, T = callargs[form.array], argtypes[form.array]
+    array isa Symbol && T isa Type && T <: AbstractArray && isconcretetype(T) &&
+        ndims(T) == length(form.parts) || return nothing
+    all(form.parts) do part
+        P = _readonly_part_type(part, argtypes, form)
+        P === Colon || P isa Type && P <: Integer
+    end || return nothing
+    (array, Tuple(findall(part -> part isa Colon, form.parts)))
+end
+
+# The rows of a cell program's read choices by the program's HAVE ports:
+# `((port, dims), ...)`, or `nothing` when it has no choice or one whose length
+# is not the size of a port. `ports` are the program's typed arguments.
+function _nonalloc_row_ports(row_choices, ports)
+    isempty(row_choices) && return nothing
+    names = map(port -> Meta.isexpr(port, :(::), 2) ? port.args[1] : port, ports)
+    rows = Tuple{Int,Tuple{Vararg{Int}}}[]
+    for row in row_choices
+        row === nothing && return nothing
+        port = findfirst(name -> name === row[1], names)
+        port === nothing && return nothing
+        (port, row[2]) in rows || push!(rows, (port, row[2]))
+    end
+    Tuple(rows)
 end
 
 # A statement an arm of a row's read choice may repeat: a plain assignment of
@@ -4952,7 +4999,7 @@ function _nonalloc_step_loop(prog, body)
 end
 
 """
-    _nonallocating_program(p::Plan; have_types, cache_apply, passes, bound) -> (ast, constants, callables, caches, recipes, ordered)
+    _nonallocating_program(p::Plan; have_types, cache_apply, passes, bound, row_ports) -> (ast, constants, callables, caches, recipes, ordered)
 
 The non-allocating step program of `p`. It is the native program ordinary
 `prepare` compiles (`_lower_with_ops` over `_native_lowering_plan(p)`): plate
@@ -4973,11 +5020,14 @@ The tables are the native lowering's, so every inlined `__constants__[i]` and
 slots are appended to the callables and caches, which share one index.
 
 `bound` holds the HAVE values that are bound data of an enclosing program, for
-the cell kernel of a nested plate.
+the cell kernel of a nested plate. `row_ports`, a `Ref`, receives the ports whose
+sizes are the lengths of the rows the program reads in place or packs
+(`_nonalloc_row_ports`).
 """
 function _nonallocating_program(p::Plan; have_types = nothing,
                                 cache_apply = nothing, passes = (),
-                                bound = Set{ValueId}())
+                                bound = Set{ValueId}(),
+                                row_ports::Union{Nothing,Base.RefValue{Any}} = nothing)
     lowered = _branch_regions(_native_lowering_plan(p))
     argument_types = have_types === nothing ?
         map(valtype, Tuple(lowered.have)) : have_types
@@ -5076,6 +5126,7 @@ function _nonallocating_program(p::Plan; have_types = nothing,
     expanded = BitSet()
     swept = _nonalloc_sweeps!(prog, types, recipe_list, constants, body, expanded)
     ports = ast.args[1].args[3:2 + length(lowered.have)]
+    row_ports === nothing || (row_ports[] = _nonalloc_row_ports(prog.row_choices, ports))
     program(stmts) = _extract_plate_programs(Expr(:function,
         Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG,
              _CACHE_APPLY_ARG, ports...), _nonalloc_broadcast_constants(stmts)))
