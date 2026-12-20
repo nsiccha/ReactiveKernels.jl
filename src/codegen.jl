@@ -759,6 +759,11 @@ _labeled_value(item) =
     item isa Expr && item.head in (:(=), :kw) && length(item.args) == 2 &&
         item.args[1] isa Symbol ? item.args[2] : item
 
+# In `(a = (b = x),)` only `b` is assigned. Strip the label at the tuple
+# boundary so assignment walks still visit the entire value.
+_assignment_children(ex::Expr) =
+    ex.head === :tuple ? (_labeled_value(item) for item in ex.args) : ex.args
+
 function _local_symbols!(symbols::Set{Symbol}, node)
     node isa Expr || return symbols
     node.head in _INLINE_OPAQUE_HEADS && return symbols

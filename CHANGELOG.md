@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.177
+
+- `jax_source` and `cpp_source` distinguish named tuple fields from assignments
+  inside their values. A loop that builds `(f = x[i],)` no longer carries an
+  unchanged local `f`. This lets JAX translate the loop even when `f` is a
+  function.
+
 ## 0.2.176
 
 - A `jax_source` module can now trace `id > 0 ? sum(R[id]) : fallback` when
