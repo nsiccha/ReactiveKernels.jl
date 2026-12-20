@@ -100,16 +100,24 @@ end
 
 @testset "bindings of one program, and other array lengths, share the pieces" begin
     b = [sin(i) / 5 for i in 1:9]
-    # Bindings share a program for as long as a kernel of it is alive.
-    k1 = kernel(predictors, x3, y3)
-    first_binding = prepared_gradient(k1, b, (200, 60))
+    first_binding = prepared_gradient(kernel(predictors, x3, y3), b, (200, 60))
     longer = [collect(range(-2.0, 1.0; length = n)) for n in (40, 2, 13)]
     k = kernel(predictors, longer, [cos.(eachindex(x)) for x in longer])
-    second_binding = GC.@preserve k1 prepared_gradient(k, b, (200, 60))
+    second_binding = prepared_gradient(k, b, (200, 60))
     @test typeof(second_binding.call) === typeof(first_binding.call)
     (v0, g0), (v1, g1) = evaluate(prepared_gradient(k, b, WHOLE), b), evaluate(second_binding, b)
     @test v1 ≈ v0 rtol = 1e-14
     @test g1 ≈ g0 rtol = 1e-13
+end
+
+# Reading the size infers a copy of the body twice. Nothing but the copy holds
+# its source, so a collection in between once left a large program whole.
+@generated collecting(x) = (GC.gc(); :(x + 1))
+@testset "a collection while the size is read changes nothing" begin
+    ast = Expr(:->, Expr(:tuple, :b), Expr(:block, :(u = $collecting(b)), :(return u)))
+    read = RK._ad_split_profile(ast, RK._ad_split_statements(ast), Any[Float64])
+    @test read.code[1] > 0
+    @test read.locals[:u] == Any[Float64]
 end
 
 # The grouping on its own: which statements may move, and where a piece ends.

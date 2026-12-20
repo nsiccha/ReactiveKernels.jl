@@ -46,7 +46,6 @@ Base.@nospecializeinfer function _ad_split_body(@nospecialize(f), types::Vector{
     statements = _ad_split_statements(ast)
     statements === nothing && return f
     profile = _ad_split_profile(ast, statements, types)
-    profile === nothing && return f
     sum(profile.code) >= min_code || return f
     names = Set{Symbol}(_program_parameter(ast.args[1].args[i]) for i in active)
     split = _ad_split(ast, statements, profile, names, piece_code)
@@ -129,8 +128,13 @@ Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector
     tt = Base.signature_type(RuntimeGeneratedFunctions.generated_callfunc,
                              (typeof(probe), types...))
     typed(optimize) = first(only(Base.code_typed_by_type(tt; optimize, debuginfo = :source)))
-    inferred, inlined = typed(false), typed(true)
-    inferred isa Core.CodeInfo && inlined isa Core.CodeInfo || return nothing
+    # Only `probe` itself keeps its source: once it is collected, its type has
+    # no code to infer.
+    inferred, inlined = GC.@preserve probe (typed(false), typed(true))
+    inferred isa Core.CodeInfo && inlined isa Core.CodeInfo || error(
+        "ReactiveKernels could not read the size of a program to differentiate: " *
+        "Julia inferred no code for a copy of it (got $(typeof(inferred)) and " *
+        "$(typeof(inlined))). This is a ReactiveKernels defect.")
     prefix = string(_SOURCE_MARKER_PREFIX, _AD_SPLIT_SCOPE)
     code = zeros(Int, length(statements))
     for i in eachindex(inlined.code)
