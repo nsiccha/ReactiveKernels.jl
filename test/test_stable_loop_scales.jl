@@ -594,6 +594,23 @@ end
                     @test g ≈ du rtol = 1e-12 atol = 1e-14
                     u < 700 && @test candidate(u, m) ≈ literal(u, m, x) rtol = 1e-13
                 end
+                # The generated plate reverse differentiates every copy: where
+                # the part is finite its cells read the reciprocal
+                # (`_rw_part_value`), elsewhere each computes its own, given
+                # `nothing` in the part's place.
+                if n > 0
+                    @test all(r -> last(r) == "rule",
+                              with_plate_reverse(() -> plate_reverse_report(candidate, 1), true))
+                    rule = with_plate_reverse(true) do
+                        prepare_ad(candidate, backend, 0.3, 0.1; active = :u)
+                    end
+                    for u in (-2.0, 0.3, 3.0, 709.8, 710.0, 800.0), m in (0.1, 0.251)
+                        value, du = lazy_oracle(u, m, x)
+                        v, g = ad_value_and_gradient(rule, u, m)
+                        @test v ≈ value rtol = 1e-12 atol = 1e-14
+                        @test g ≈ du rtol = 1e-12 atol = 1e-14
+                    end
+                end
                 # Below -709.78 the reciprocal overflows, so each cell (in the
                 # lazy arm, each cell that selects it) computes its own, as the
                 # literal's division by a zero scale does.
@@ -755,6 +772,97 @@ end
         @test RK._rk_div_by_scale(exp, u) === nothing
         y = u isa Matrix ? Matrix{Float64}(I, 2, 2) : 0.7
         @test RK._rk_div_by_of(y, exp, u, nothing) == RK._rk_div_by_of(y, exp, u)
+    end
+end
+
+# A plate that runs in two copies (a lazy denominator) and computes shared work
+# at its first cell (`log(s)`, which may throw, behind a call with an effect):
+# the copy where the scale's reciprocal is not finite carries that work to its
+# later cells.
+const LAZY_FIRST_CALLS = Ref(0)
+lazy_first_log(x) = (LAZY_FIRST_CALLS[] += 1; log(x))
+@kernel lazy_first_cell(u::Float64, z::Vector{Float64}, groups::Vector{Int}, y::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(z[groups], y) do zi, yi
+        ly = lazy_first_log(yi)
+        -0.5 * ((ly - zi) / (s == 0 && ly == zi ? 1.0 : s))^2 - log(s) - ly
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+# Work that reads one axis of a two-axis plate: its value too is carried from
+# one cell to the next.
+@kernel lazy_two_axes(u::Float64, a::Vector{Float64}, b::Matrix{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(a, b) do ai, bj
+        la = lazy_first_log(ai)
+        lb = lazy_first_log(bj)
+        -0.5 * ((la - lb) / (s == 0 && la == lb ? 1.0 : s))^2 - log(s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "both copies of a plate carry the work of its first cell" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
+    z = [0.1, -0.2, 0.3]
+    groups = [1, 2, 3, 1, 2, 3, 1]
+    y = [1.2 + 0.1i for i in 1:7]
+    # `log(exp(u))` is `u` in the kernel too, so this holds where `exp` leaves the range.
+    oracle(u) = sum(i -> -0.5 * ((log(y[i]) - z[groups[i]]) / exp(u))^2 - u - log(y[i]),
+                    eachindex(y))
+    # d/du of -r^2 exp(-2u) / 2 - u, summed over the cells.
+    du(u) = sum(i -> (log(y[i]) - z[groups[i]])^2 * exp(-2u) - 1.0, eachindex(y))
+    # Cells with no residual take the guard's `1.0` at a zero scale, so the
+    # second copy has a finite value, and its slope in `u` is -1 per cell.
+    levels = [1.3, 1.7, 2.1]
+    exact = (-800.0, log.(levels), groups, levels[groups])
+    finite = sum(i -> 800.0 - log(levels[i]), groups)
+    for rule in (false, true)
+        with_plate_reverse(rule) do
+            k = prepare(lazy_first_cell)
+            for candidate in (nonallocating ?
+                    (k, prepare_nonallocating(k, 0.3, z, groups, y)) : (k,))
+                ast = string(candidate.ast)
+                # The case under test: two copies, with work at the first cell.
+                @test occursin("_rk_part_ok", ast) && occursin("plate_first#", ast)
+                ad = prepare_ad(candidate, backend, 0.3, z, groups, y; active = :u)
+                for u in (-2.0, 0.3, 3.0)
+                    @test candidate(u, z, groups, y) ≈ oracle(u)
+                    value, grad = ad_value_and_gradient(ad, u, z, groups, y)
+                    @test value ≈ oracle(u)
+                    @test grad ≈ du(u)
+                end
+                @test candidate(800.0, z, groups, y) ≈ oracle(800.0)
+                # The scale is zero: the second copy runs.
+                @test candidate(-800.0, z, groups, y) == oracle(-800.0) == -Inf
+                @test first(ad_value_and_gradient(ad, -800.0, z, groups, y)) == -Inf
+                @test candidate(exact...) ≈ finite
+                value, grad = ad_value_and_gradient(ad, exact...)
+                @test value ≈ finite
+                @test grad ≈ -7.0
+            end
+        end
+    end
+end
+
+@testset "both copies of a two-axis plate carry the work of one axis" begin
+    nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
+    a = [1.3, 1.7, 2.1]
+    b = [1.1 1.9]
+    oracle(u) = sum(-0.5 * ((log(x) - log(y)) / exp(u))^2 - u for x in a, y in b)
+    k = prepare(lazy_two_axes)
+    for candidate in (nonallocating ? (k, prepare_nonallocating(k, 0.3, a, b)) : (k,))
+        @test occursin("_rk_part_ok", string(candidate.ast))
+        for u in (-2.0, 0.3, 3.0, 800.0)
+            @test candidate(u, a, b) ≈ oracle(u)
+        end
+        # The scale is zero: the second copy runs. Cells with no residual take
+        # the guard's `1.0`, so their value is finite.
+        @test candidate(-800.0, a, b) == oracle(-800.0) == -Inf
+        @test candidate(-800.0, fill(1.3, 3), fill(1.3, 1, 2)) ≈ 6 * 800.0
     end
 end
 end

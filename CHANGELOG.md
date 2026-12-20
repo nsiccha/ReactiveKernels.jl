@@ -22,6 +22,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.154
+
+- The generated plate reverse covers a plate whose cells compute shared work
+  at their first cell. The native lowering keeps shared work that may throw,
+  such as `log(sigma)`, inside the cell loop, computed once under the first
+  cell's flag, when per-row work ahead of it has an effect or is not proven
+  pure, so that the first cell's exceptions and effects keep their order
+  (0.2.49). The generated reverse now computes that work at the first cell
+  too, after the first cell's own work, sums its cotangent over the cells and
+  sweeps it once after the loop. Such a plate reports `"rule"` in
+  `plate_reverse_report` where it reported "cell loop does not end by
+  accumulating the total", and takes the one-pass schedule where it applies.
+  Its cells keep their order. A one-axis plate's checks of its operands'
+  storage read the linear range its cells address, so its reverse reads
+  operands directly and keeps the bounded quotient schedule, except for a
+  quotient that reads the first cell's work, which divides exactly. Under
+  the `"vector"` setting it reports "its sweep is not vector code: a cell
+  computes shared work at its first cell".
+- A plate that runs in two copies, chosen by whether the reciprocal of a lazy
+  denominator's scale is finite, no longer throws `UndefVarError` in the copy
+  where it is not when its cells carry a value from one cell to the next: shared
+  work computed at the first cell, or work computed once per entry of one axis.
+  The second copy now declares its own name for such a value above its loop. Its
+  value and its gradient were both affected.
+
 ## 0.2.153
 
 - `cpp_source` with `runtime = :exceptions` again returns C++ that compiles for
