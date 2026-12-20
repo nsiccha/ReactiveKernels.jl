@@ -32,7 +32,7 @@ end
 
 # Plain helpers, read from their lowered code, where `(a, b) = value` is a step
 # of `Base.indexed_iterate` per name. Julia 1.11 and later copy the state
-# between two steps, which C++ refused until 0.2.147 (snag
+# between two steps, which C++ refused until 0.2.150 (snag
 # `cpp-source-tuple-869c9f12`, whose helper is `plain_extent`).
 function plain_extent(X)
     n, k = size(X)
@@ -268,7 +268,8 @@ extern "C" int try_$name(const double* ts, int64_t nts, const double* ds, int64_
     end
     @test_throws "iterates it, which has no C++ translation" cpp_source(
         iterated_struct; want = :total, name = :iterated_struct)
-    @test_throws "has no field width" prepare(property_missing; want = :total)([1.0], [2.0])
+    # Julia 1.12 and later quote the name.
+    @test_throws r"has no field `?width" prepare(property_missing; want = :total)([1.0], [2.0])
     @test_throws "no field `width`" cpp_source(property_missing; want = :total, name = :property_missing)
 
     # Every plate cell reads each name as its own element recipe.

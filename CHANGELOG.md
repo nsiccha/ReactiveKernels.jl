@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.147
+## 0.2.150
 
 - `cpp_source` and `cpp_entry` translate a destructuring assignment
   `(a, b) = f(x)` in a plain helper on Julia 1.11 and later too, and with it
@@ -30,6 +30,34 @@ are recorded in the git history only.
   1.10: newer versions copy the iteration state between two names, and the
   helper was still refused with "call to `indexed_iterate` … has no C++
   translation". See [Functions and calls](docs/src/cpp-functions.md).
+
+## 0.2.149
+
+- `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`
+  of a numerical vector, unit range, vector of text or categorical column, in
+  both runtimes: every position where the entry, or `f` of it, is `true`, in
+  order, as a vector of `Int64`s. It raised `CppEmissionError` before. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
+
+## 0.2.148
+
+- `cpp_source` and `cpp_entry` translate `view(v, :)` of a vector in both C++
+  runtimes, as `view(v, 1:length(v))`. A vector read as one row,
+  `reshape(view(v, :), 1, length(v))`, translates too. Before, the `:` raised
+  `CppEmissionError`. See [C++ arrays](docs/src/cpp-arrays.md).
+
+## 0.2.147
+
+- `cpp_source` and `cpp_entry` translate
+  `ReactiveKernels._runtime_check(valid, failure)` in both C++ runtimes, for
+  every exception type a `throw` translates. A false or `NaN`-comparing
+  predicate gives `failure`'s status in `:portable` (1 for an `ArgumentError`,
+  11 for a `ReactiveKernels.FactorizationFailure`) and throws its C++
+  exception in `:exceptions`; a true one does nothing. Before, the call raised
+  `CppEmissionError`. See [C++ source](docs/src/cpp.md).
+- The exception runtime builds an exception with a literal message where it
+  throws it. A check whose exception is passed to it, or to a helper, allocates
+  nothing when it passes.
 
 ## 0.2.146
 

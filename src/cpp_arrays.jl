@@ -757,7 +757,13 @@ function _cpp_view(ctx, args)
     array = _cpp_value(ctx, args[1])
     array.T <: AbstractVector && !(array.T <: AbstractRange) || _cpp_error(ctx,
         "a view of a ", array.T, " is not translated yet; `view(v, a:b)` of a vector is")
-    range = _cpp_value(ctx, args[2])
+    index = args[2]
+    # `view(v, :)` is the view at the vector's own range, `1:length(v)`.
+    if index === Colon()
+        array = _cpp_matrix_operand!(ctx, array)
+        index = _CppValue("rk_cpp::range{1, $(_cpp_array_length(array))}", UnitRange{Int64})
+    end
+    range = _cpp_value(ctx, index)
     # `view(v, I)` at integer positions reads `v[I]` without writing it.
     _cpp_is_gather_index(range) && return _cpp_gather(ctx, array, range; owned = false)
     range.T <: AbstractUnitRange{<:Integer} || _cpp_error(ctx,

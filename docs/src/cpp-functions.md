@@ -55,7 +55,7 @@ provided source is read from its lowered code (0.2.94 and later), the code
 code that builds a tuple or a named tuple and code that branches only forward,
 such as `a ? b : c`, `&&`, `if`/`elseif` and an early return; the branches
 stay lazy. From 0.2.141 it includes a destructuring assignment `(a, b) = f(x)`,
-on Julia 1.11 and later from 0.2.147.
+on Julia 1.11 and later from 0.2.150.
 It covers the methods a package generates per size with a top-level
 `@eval` loop, a Vararg method, helpers that call one another, and StanBlocks'
 `jcall(Val{:+}(), scope, a, b)`, through which a `@deffun` body calls each
