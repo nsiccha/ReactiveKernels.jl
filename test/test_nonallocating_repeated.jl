@@ -168,3 +168,61 @@ end
         @test bound_number_na_primal_bytes(k, q0) == 0
     end
 end
+
+# A Base function as a HAVE argument. Julia does not specialize a method on a
+# `Function` argument that it only passes on, so each measuring helper below
+# names the function's type (`f::F`). A helper without that is compiled for
+# `f::Function` and reaches the kernel by dynamic dispatch, and the bytes that
+# dispatch allocates belong to the helper, not to the kernel.
+function_port_na_spec = @kernel function_port_nonallocating(
+        q::Vector{Float64}, rows::Vector{Vector{Float64}}, fun) = begin
+    cells = plate(rows) do row
+        s = fun(q[1])
+        s .* row
+    end
+    y::Float64 = sum(sum, cells) + fun(q[2])
+    return y
+end
+
+struct FunctionPortSoftsign
+    width::Float64
+end
+(f::FunctionPortSoftsign)(x) = x / (f.width + abs(x))
+
+function function_port_primal_bytes(k, q, rows, f::F) where {F}
+    k(q, rows, f)
+    k(q, rows, f)
+    @allocated k(q, rows, f)
+end
+
+function function_port_gradient_bytes(ad, g, q, rows, f::F) where {F}
+    ad_value_and_gradient!(ad, g, q, rows, f)
+    ad_value_and_gradient!(ad, g, q, rows, f)
+    @allocated ad_value_and_gradient!(ad, g, q, rows, f)
+end
+
+@testset "a function argument allocates nothing in warm calls" begin
+    rows = [collect(range(0.2; step = 0.1, length = n)) for n in (3, 0, 5)]
+    q0, q1 = [0.7, -0.3], [-0.4, 0.9]
+    backend = AutoEnzyme(mode = Enzyme.Reverse)
+    have = (:q, :rows, :fun)
+    # `cos` is a `Function`; the callable struct is not and is the control.
+    for f in (cos, FunctionPortSoftsign(1.5))
+        k = prepare_nonallocating(function_port_na_spec, q0, rows, f; have, want = :y)
+        plain = prepare(function_port_na_spec; have, want = :y)
+        ad = prepare_ad(k, backend, q0, rows, f; active = :q)
+        reference = prepare_ad(plain, backend, q0, rows, f; active = :q)
+        g, g_reference = similar(q0), similar(q0)
+        for q in (q0, q1, q0)
+            @test k(q, rows, f) ≈ plain(q, rows, f)
+            value, gradient = ad_value_and_gradient!(ad, g, q, rows, f)
+            value_reference, _ = ad_value_and_gradient!(
+                reference, g_reference, q, rows, f)
+            @test gradient === g
+            @test value ≈ value_reference
+            @test g ≈ g_reference
+        end
+        @test function_port_primal_bytes(k, q1, rows, f) == 0
+        @test function_port_gradient_bytes(ad, g, q1, rows, f) == 0
+    end
+end
