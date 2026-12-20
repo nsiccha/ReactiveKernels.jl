@@ -45,12 +45,14 @@ end
 # surroundings can use the same source record as the enclosing recipe. Its
 # code is shared. Its environment is assembled where the lambda occurs, from
 # the argument values of that invocation (including an outer iteration).
+# A name its body assigns is its own local (`_constructor_refusal`), also where
+# an entry of `visible` from the bindings has that name.
 function _constructor_lambda(params, body, visible, mod, constants)
-    locals = union!(copy(visible), params)
-    outer = filter(n -> !(n in params), constants)
-    lifted = _constructor_lift(body, locals, mod, outer)
+    own = union!(_scope_function_locals(body), params)
+    outer = filter(n -> !(n in own), constants)
+    lifted = _constructor_lift(body, union(visible, own), mod, outer)
     expr = Expr(:->, Expr(:tuple, params...), lifted)
-    names = Tuple(_kernel_free_ports(expr, visible))
+    names = Tuple(_kernel_free_ports(expr, setdiff(visible, own)))
     # A returned callback needs the same module and type identities after
     # it has escaped its parent's call. Only rewrap the names it captures.
     expr.args[2] = _helper_scope(lifted, filter(in(outer), names))
@@ -107,12 +109,17 @@ function _constructor_lift(ex, visible, mod, constants = ())
             constants = filter(!=(name), constants)
         end
         return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod, constants))
+    elseif head in _SCOPE_UPDATES
+        # As Julia lowers it, so the operator is a name like any other.
+        name, value = ex.args
+        return Expr(:(=), name, Expr(:call, _scope_update_operator(head), name,
+                                     _constructor_lift(value, visible, mod, constants)))
     end
     Expr(head, Any[_constructor_lift(a, visible, mod, constants) for a in ex.args]...)
 end
 
-# Restrict the lifting to read-only expressions with simple binders. Assignments,
-# escaping control flow and macros still need Julia's own lexical scopes.
+# Restrict the lifting to simple binders. `_constructor_refusal` checks the
+# scopes; escaping control flow and macros still need Julia's own.
 function _constructor_simple_binders(ex)
     ex isa Expr || return true
     ex.head in (:quote, :inert, :typed_comprehension) && return false
@@ -151,8 +158,13 @@ function _distinct_symbol_binders(binder, xs::Vector)
     return true
 end
 
-_constructor_can_lift(source) =
-    !_kernel_fold_term_escapes(source.args[2]) && _constructor_simple_binders(source)
+# The captures no local in `own` hides.
+Base.@nospecializeinfer function _constructor_unhidden(@nospecialize(captures::NamedTuple),
+                                                       own::Set{Symbol})
+    names = Tuple(Symbol[n for n in keys(captures) if !(n in own)])
+    length(names) == length(captures) ? captures :
+        NamedTuple{names}(Tuple(Any[getfield(captures, n) for n in names]))
+end
 
 # RKPPL also uses the two-argument form to bind a data-only generator.
 # A recovered branch supplies the free fields of the original closure.
@@ -163,7 +175,9 @@ Base.@nospecializeinfer function _constructor_source(
         if !_constructor_can_lift(source)
             return _kernel_source_function(_constructor_closure(mod, source), source, mod)
         end
-        locals = Set{Symbol}(keys(captures))
+        own = _scope_function_locals(body)
+        captures = _constructor_unhidden(captures, own)
+        locals = union!(own, keys(captures))
         union!(locals, Meta.isexpr(params, :tuple) ? params.args : (params,))
         source = Expr(:->, params, _constructor_lift(body, locals, mod))
     end
@@ -339,7 +353,8 @@ function _construction_plan(mod, construction, @nospecialize(captures::NamedTupl
         err isa _UnsupportedConstructor || rethrow()
         strict && throw(ArgumentError(
             "This runtime definition cannot be built without Julia evaluation. " *
-            "Pass computed types and helper functions as bindings and use read-only recipe closures."))
+            "Pass computed types and helper functions as bindings, and use recipe closures " *
+            "that assign only their own local variables."))
         return nothing
     end
 end

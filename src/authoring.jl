@@ -3926,13 +3926,13 @@ end
 # `try`, or a macro call (opaque syntax).  A nested generator's
 # `for` clauses bind its own variables and are not assignments; their
 # iterators and the generator's term are checked.
+const _KERNEL_JULIA_SCOPE_HEADS = (:return, :break, :continue, :local, :global, :const,
+    :for, :while, :try, :macrocall, :function, :symboliclabel, :symbolicgoto)
 function _kernel_fold_term_escapes(ex)
     ex isa Expr || return false
     ex.head in (:quote, :inert, :meta) && return false
     ex.head === :let && return !_kernel_fold_plain_let(ex)
-    ex.head in (:return, :break, :continue, :local, :global, :const, :for, :while,
-                :try, :macrocall, :function, :symboliclabel, :symbolicgoto) &&
-        return true
+    ex.head in _KERNEL_JULIA_SCOPE_HEADS && return true
     _kernel_assignment_head(ex.head) && return true
     if ex.head === :kw && length(ex.args) == 2
         return _kernel_fold_term_escapes(ex.args[2])
@@ -7889,4 +7889,5 @@ _record_field_pair(port::Symbol) = port => port
 _record_field_pair(read) = throw(ArgumentError(
     "a record field is `field => port` or a port name; got $(repr(read))"))
 
+include("constructor_scopes.jl")
 include("kernel_constructors.jl")

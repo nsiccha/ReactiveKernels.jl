@@ -68,21 +68,27 @@ end
 # Each default and the body have their own lexical scope. In particular a
 # default can read an outer binding hidden in the body by a later argument.
 function _helper_record(params, body, mod, bindings)
+    native = _kernel_source_native_scope(body)
+    own = Set{Symbol}(params)
+    if native
+        refusal = _constructor_refusal(Expr(:->, Expr(:tuple, params...), body))
+        refusal === nothing || throw(ArgumentError(
+            "compile_helper cannot build this body without Julia's own closure lowering: " *
+            "$refusal. A nested function takes plain names as arguments and assigns only " *
+            "its own locals, and what it reads from the scope around it must be assigned " *
+            "before the function is created and not again"))
+        # An assigned name is a local of the helper and hides the binding.
+        union!(own, _scope_function_locals(body))
+    end
     mentioned = _kernel_mentioned_names!(Set{Symbol}(), body)
-    names = Tuple(n for n in keys(bindings) if n in mentioned && !(n in params))
+    names = Tuple(n for n in keys(bindings) if n in mentioned && !(n in own))
     constants = Tuple(n for n in names if getfield(bindings, n) isa Union{Module,Type})
     captures = NamedTuple{names}(map(names) do n
         value = getfield(bindings, n)
         n in constants ? Val(value) : value
     end)
     arguments = Expr(:tuple, params...)
-    if _kernel_source_native_scope(body)
-        _constructor_can_lift(Expr(:->, arguments, body)) || throw(ArgumentError(
-            "compile_helper needs read-only nested functions with simple arguments; " *
-            "this scope requires native Julia closure lowering"))
-        locals = union!(Set{Symbol}(names), params)
-        body = _constructor_lift(body, locals, mod, constants)
-    end
+    native && (body = _constructor_lift(body, union!(own, names), mod, constants))
     source = Expr(:->, arguments, _helper_scope(body, constants))
     _kernel_compiled_source(captures, source, mod)
 end
@@ -103,9 +109,15 @@ mod = @__MODULE__, bindings = (; leaf = identity))` returns a function that
 accepts a required keyword `offset`.
 
 Use ordinary named arguments with optional type names and defaults. Keywords
-may be required. Read-only lambdas, `do` blocks and generators can capture
-arguments and `let` bindings. Multiple methods, `where` parameters, varargs,
-macros and nested functions that reassign outer variables are unsupported.
+may be required. Lambdas, `do` blocks and generators can read the arguments and
+locals around them and assign their own locals, with Julia's scope rules. A name
+that the definition assigns hides an entry of `bindings`, as it would a global.
+
+A nested function keeps the values its surroundings have when it is created. One
+that assigns a variable of the scope around it, or reads one that is assigned
+again later, therefore raises an `ArgumentError`. So do loops, `local`, `global`
+and writes such as `x[i] = v` in a definition that contains a nested function.
+Multiple methods, `where` parameters, varargs and macros are unsupported.
 Supply trusted code only. Calls execute the Julia operations in the definition.
 
 Use [`@kernel`](@ref) for a graph with named inputs and outputs. A helper

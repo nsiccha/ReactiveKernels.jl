@@ -134,6 +134,29 @@ end
     @test RK._construction_evaluations() == before
 end
 
+@testset "a recipe's nested function assigns its own locals" begin
+    weights, offset = [0.25, 0.75], 10.0
+    build(def) = KernelSpec(def; mod = Provider, bindings = (; weights, offset))
+    before = RK._construction_evaluations()
+    for (def, expected) in (
+            (:(f(xs::Vector{Float64}) = map(eachindex(xs)) do i; y = weights[i]; y * xs[i]; end),
+             [1.0, 6.0]),
+            (:(f(xs::Vector{Float64}) = [begin y = 2v; y += 1; y end for v in xs]), [9.0, 17.0]),
+            # A recipe's own local, and one that hides a binding.
+            (:(f(xs::Vector{Float64}) = let s = sum(xs); m = s / 2; map(v -> v - m, xs) end),
+             [-2.0, 2.0]),
+            (:(f(xs::Vector{Float64}) = map(v -> begin offset = 2v; offset end, xs) .+ offset),
+             [18.0, 26.0]))
+        kernel = prepare(build(def); type_stability = :error, type_stability_level = :all)
+        @test (@inferred kernel([4.0, 8.0])) == expected
+    end
+    @test RK._construction_evaluations() == before
+    for def in (:(f(xs::Vector{Float64}) = let s = 0.0; map(v -> (s += v), xs) end),
+                :(f(xs::Vector{Float64}) = let s = 0.0; g = v -> v + s; s = 1.0; map(g, xs) end))
+        @test_throws ArgumentError build(def)
+    end
+end
+
 @testset "a local child stays inside its lazy arm" begin
     root = KernelSpec(:(root(x) = sqrt(x)); mod = Provider)
     guarded = :(score(x) = x > 0 ? child(x) : -x)

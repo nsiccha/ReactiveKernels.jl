@@ -118,8 +118,40 @@ center_row = compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs))
 map(center_row, [[-2.0, 3.0], [-4.0]])
 ```
 
-Use trusted definitions. Read-only lambdas, `do` blocks and generators can
-capture arguments and `let` bindings. An `@kernel` recipe can call the helper.
+A nested function can assign its own locals, and so can the helper around it.
+From ReactiveKernels 0.2.151, `do` blocks with several statements work as in
+Julia:
+
+```@example graphs
+def = :(function spread(x)
+    center = sum(x) / length(x)
+    sum(x) do v
+        distance = v - center
+        distance^2
+    end
+end)
+spread = compile_helper(def; mod = @__MODULE__)
+spread([1.0, 3.0])
+```
+
+A nested function keeps the values its surroundings have when it is created.
+`compile_helper` refuses one that assigns a variable of the scope around it, or
+reads one that is assigned again later. Give the new value a name of its own:
+
+```@example graphs
+def = :(function rescale(x)
+    x = map(v -> v / sum(x), x)
+    return x
+end)
+try
+    compile_helper(def; mod = @__MODULE__)
+catch e
+    showerror(stdout, e)
+end
+```
+
+A name that the definition assigns hides an entry of `bindings`. Use trusted
+definitions. An `@kernel` recipe can call the helper.
 
 ## Graphs supplied at runtime
 

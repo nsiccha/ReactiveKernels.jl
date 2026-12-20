@@ -1567,29 +1567,53 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     _jax_error("the assignment target `", lhs, "` has no JAX translation", _jax_where(ctx))
 end
 
+# The names `ex` declares `local` in its own scope, not in one nested in it.
+function _jax_declared_locals!(names::Set{Symbol}, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert, :->, :function, :let, :for, :while,
+                                 :generator, :comprehension)) || return names
+    ex.head === :local || (foreach(a -> _jax_declared_locals!(names, a), ex.args); return names)
+    foreach(a -> _jax_binder_names!(names, a isa Expr && a.head !== :(::) && a.head !== :tuple ?
+                                           a.args[1] : a), ex.args)
+    names
+end
+
+# A `let` owns the names it binds and those its body declares `local`. They
+# end with it; an assignment to any other outer local outlives it.
 function _jax_expr(ctx::_JaxContext, ::Val{:let}, ex)
     ctx.host === nothing || return _host_let(ctx, ex)
     bindings, body = ex.args
     saved = copy(ctx.locals)
+    after, hidden = saved, empty(saved)
+    hide!(s) = haskey(ctx.locals, s) && get!(hidden, s, ctx.locals[s])
     frame = _jax_frame()
     frame === nothing || (frame.lets += 1)
     try
         list = bindings isa Expr && bindings.head === :block ? bindings.args : Any[bindings]
         for binding in list
             binding isa LineNumberNode && continue
-            binding isa Symbol && continue
+            binding isa Symbol && (hide!(binding); continue)
             binding isa Expr && binding.head === :(=) ||
                 _jax_error("the let binding `", binding, "` has no JAX translation",
                            _jax_where(ctx))
-            _jax_assign!(ctx, binding.args[1], binding.args[2])
+            lhs, rhs = binding.args
+            name = Meta.isexpr(lhs, :(::)) ? lhs.args[1] : lhs
+            v = _jax_with_target(() -> _jax_expr(ctx, rhs), ctx, rhs, name)
+            foreach(hide!, _jax_binder_names!(Set{Symbol}(), lhs))
+            _jax_destructure!(ctx, lhs, v)
         end
+        foreach(hide!, _jax_declared_locals!(Set{Symbol}(), body))
         # Its locals are Python names of this function, so its value is an
         # expression as any other: its caller names it or reads it once.
-        return _jax_expr(ctx, body)
+        result = _jax_expr(ctx, body)
+        after = empty(saved)
+        for (s, v) in saved
+            after[s] = get(hidden, s, get(ctx.locals, s, v))
+        end
+        return result
     finally
         frame === nothing || (frame.lets -= 1)
         empty!(ctx.locals)
-        merge!(ctx.locals, saved)
+        merge!(ctx.locals, after)
     end
 end
 
@@ -9405,6 +9429,26 @@ function _jax_axis(ctx::_JaxContext, x::_PyVal, dim::Int)
     end
     _PyVal("jnp.arange(1, " * _jax_dim_code(ctx, x, dim) * " + 1)",
            Base.OneTo{Int}, false, extent)
+end
+# `map` with its function as a value, a runtime helper's nested function or a
+# named one: the `do` block that calls it on one element of each vector.
+function _jax_function_call(ctx::_JaxContext, ::typeof(map), args::Vector{_PyVal})
+    ctx.host === nothing && length(args) >= 2 &&
+        all(a -> a.T isa Type && a.T <: Vector, args[2:end]) ||
+        return _jax_traceable_or_lowered(ctx, map, args)
+    fun, elements = gensym(:element), [gensym(:entry) for _ in args[2:end]]
+    collections = [gensym(:collection) for _ in elements]
+    saved = ctx.locals
+    ctx.locals = copy(saved)
+    try
+        for (name, value) in zip((fun, collections...), args)
+            ctx.locals[name] = value
+        end
+        return _jax_expr(ctx, Val(:do), Expr(:do, Expr(:call, GlobalRef(Base, :map), collections...),
+            Expr(:->, Expr(:tuple, elements...), Expr(:call, fun, elements...))))
+    finally
+        ctx.locals = saved
+    end
 end
 function _jax_function_call(ctx::_JaxContext, ::typeof(collect), args::Vector{_PyVal})
     x = only(args)

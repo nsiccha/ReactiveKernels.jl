@@ -22,6 +22,27 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.151
+
+- `compile_helper` accepts a lambda, `do` block or generator that assigns its
+  own locals: `sum(map(x) do v; y = v^2; y + 1; end)`. Names follow Julia's
+  scope rules, and a local hides an entry of `bindings`. The helper's own body
+  may assign locals next to a nested function too, such as
+  `s = sum(x); map(v -> v - s, x)`. Before, each raised `ArgumentError`. A
+  recipe of a `KernelSpec` built from an expression accepts the same forms.
+  `jax_source` and `cpp_source` translate the lambdas and `do` blocks, and still
+  refuse a helper's generator.
+- `jax_source` translates `map` of a helper's lambda, `do` block or named
+  function over vectors. Before, it raised `JAXEmissionError`.
+- `jax_source` keeps an assignment that a `let` block makes to a local around
+  it: `y = v; let k = 3.0; y = k * y; end; y` is `3v`. Before, every kernel
+  with such a block returned a wrong value in JAX, here `v`. `cpp_source` and
+  native kernels were right.
+- A nested function that assigns a variable of the scope around it, or reads
+  one that is assigned again later or may have no value yet, still raises
+  `ArgumentError`. The message now names the variable. See
+  [Helpers supplied at runtime](docs/src/graphs.md).
+
 ## 0.2.150
 
 - `cpp_source` translates a message written as a call, `string("got ", n, " rows")`,

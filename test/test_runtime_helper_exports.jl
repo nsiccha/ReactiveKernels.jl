@@ -107,6 +107,89 @@ end
     @test only(Enzyme.gradient(Enzyme.Reverse, g, xs)) == sign.(xs)
 end
 
+# Every form with its value as a plain Julia function of the same input.
+const LOCAL_FORMS = [
+    :(f(x) = sum(map(v -> begin y = v^2; y + 1 end, x))) => x -> sum(v -> v^2 + 1, x),
+    :(f(x) = sum(x) do v; y = 2v; y += bound(v); y * y; end) => x -> sum(v -> (2v + abs(v))^2, x),
+    :(f(x) = sum(v -> begin y = v; let k = 3.0; y = k * y; end; y end, x)) => x -> sum(v -> 3v, x),
+    :(f(x) = sum(map(v -> begin t = sum(w -> begin q = w * v; q end, x); t * v end, x))) =>
+        x -> sum(x) * sum(abs2, x),
+    :(f(x) = sum(x) do v; if v > 0; y = v else y = -2v end; y; end) =>
+        x -> sum(v -> v > 0 ? v : -2v, x),
+    :(f(x) = sum(x) do v; (a, b) = (v, 2v); a * b; end) => x -> sum(v -> 2v^2, x),
+    :(f(x) = begin s = sum(x); s /= length(x); sum(v -> (d = v - s; d * d), x) end) =>
+        x -> sum(v -> (v - sum(x) / length(x))^2, x),
+    # The nested `bound` is a local and hides the binding.
+    :(f(x) = sum(v -> begin bound = 2v; bound end, x) + bound(sum(x))) =>
+        x -> 2sum(x) + abs(sum(x))]
+# `cpp_source` has no `map` over two vectors.
+const LOCAL_PAIRS =
+    :(f(x) = sum(map((a, b) -> begin c = a * b; c + a end, x, 2 .* x))) => x -> sum(v -> 2v^2 + v, x)
+const LOCAL_GENERATOR =
+    :(f(x) = sum(begin y = 3v; y end for v in x)) => x -> sum(v -> 3v, x)
+local_form(def) = centered(compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs)))
+local_forms() = [local_form(def) for (def, _) in LOCAL_FORMS]
+const LOCAL_INPUTS = ([-2.0, 3.0], [0.5], collect(-3.0:4.0))
+
+@testset "nested functions with their own locals prepare and differentiate" begin
+    for (def, reference) in [LOCAL_FORMS; LOCAL_PAIRS; LOCAL_GENERATOR]
+        g = prepare(local_form(def); type_stability = :error, type_stability_level = :all)
+        for xs in LOCAL_INPUTS
+            @test (@inferred g(xs)) ≈ reference(xs)
+            @test only(Enzyme.gradient(Enzyme.Reverse, g, xs)) ≈
+                  only(Enzyme.gradient(Enzyme.Reverse, reference, xs))
+        end
+    end
+end
+
+@testset "nested functions with their own locals in JAX" begin
+    forms = [LOCAL_FORMS; LOCAL_PAIRS]
+    sources = [jax_source(local_form(def); have = :xs, want = :total) for (def, _) in forms]
+    if rk_jax_available()
+        for (source, (_, reference)) in zip(sources, forms), xs in LOCAL_INPUTS
+            result = rk_jax_evaluate(source, :kernel, (xs,); grad = true)
+            @test result.value ≈ reference(xs)
+            @test result.grad ≈ only(Enzyme.gradient(Enzyme.Reverse, reference, xs))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON is not configured"
+    end
+end
+
+# An exporter names the form it has no translation of.
+@testset "a helper's generator is refused by name" begin
+    spec = local_form(first(LOCAL_GENERATOR))
+    @test_throws "generator" jax_source(spec; have = :xs, want = :total)
+    @test_throws "Base.Generator" cpp_source(spec; have = :xs, want = :total,
+                                             runtime = :portable, name = :total)
+end
+
+@testset "nested functions with their own locals in C++" begin
+    names = [Symbol(:local_form_, i) for i in eachindex(LOCAL_FORMS)]
+    sources = [cpp_source(spec; have = :xs, want = :total, runtime = :portable, name)
+               for (spec, name) in zip(local_forms(), names)]
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "C++17 compiler unavailable"
+    else
+        mktempdir() do dir
+            for (source, name, (_, reference)) in zip(sources, names, LOCAL_FORMS)
+                file, lib = joinpath(dir, "$name.cpp"), joinpath(dir, "$name." * Libdl.dlext)
+                write(file, source)
+                run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $lib`)
+                Libdl.dlopen(lib) do handle
+                    output = Ref(0.0)
+                    for xs in LOCAL_INPUTS
+                        @test ccall(Libdl.dlsym(handle, name), Cint,
+                                    (Ptr{Cdouble}, Int64, Ref{Cdouble}), xs, length(xs), output) == 0
+                        @test output[] ≈ reference(xs)
+                    end
+                end
+            end
+        end
+    end
+end
+
 @testset "the same keyword call and callback in portable C++" begin
     shifted, absolute = programs()
     source = cpp_source(shifted; have = (:offset, :xs), want = :total,
