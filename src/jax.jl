@@ -964,7 +964,7 @@ end
 # type or callable value (`Val{2}` of a lowered literal power) exists only
 # while translating.
 function _jax_bind!(ctx::_JaxContext, hint, v::_PyVal)
-    v = _jax_closed_record!(ctx, hint, v)
+    v = _jax_closed_binding!(ctx, hint, v)
     (_jax_translation_only(v) || occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", v.code)) && return v
     name = _jax_fresh(ctx, hint)
     _jax_emit!(ctx, name * " = " * v.code)
@@ -972,18 +972,17 @@ function _jax_bind!(ctx::_JaxContext, hint, v::_PyVal)
     _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 
-# A tuple or named tuple that holds a function or a type, `(abs, sum(x))`, has
-# no Python value either: that field's code is a placeholder such as
-# `<function abs>`. Its fields stay apart while translating, the function as
-# one bound to a name does, and each other field is computed once. (`:` is a
-# function whose code, `None`, is Python.)
-_jax_placeholder(v::_PyVal) = startswith(v.code, '<') && _jax_closed_callable(v) !== nothing
+# A recipe can supply a function or type directly or in a tuple such as
+# `(abs, sum(x))`. Keep placeholders like `<function abs>` in the translator
+# and bind each runtime field once. The function `:` has valid Python code, `None`.
+_jax_placeholder(v::_PyVal) = startswith(v.code, '<') ? _jax_closed_callable(v) : nothing
 _jax_holds_placeholder(v::_PyVal) = v.origin isa _JaxRecordLayout &&
-    any(f -> _jax_placeholder(f) || _jax_holds_placeholder(f), v.origin.fields)
-function _jax_closed_record!(ctx::_JaxContext, hint, v::_PyVal)
+    any(f -> _jax_placeholder(f) !== nothing || _jax_holds_placeholder(f), v.origin.fields)
+function _jax_closed_binding!(ctx::_JaxContext, hint, v::_PyVal)
+    closed = _jax_placeholder(v)
+    closed === nothing || return closed
     !_jax_translation_only(v) && _jax_holds_placeholder(v) || return v
-    fields = _PyVal[_jax_placeholder(f) ? _jax_closed_callable(f) : _jax_bind!(ctx, hint, f)
-                    for f in v.origin.fields]
+    fields = _PyVal[_jax_bind!(ctx, hint, f) for f in v.origin.fields]
     _PyVal("<record>", _JaxAggregate(v.T, fields), all(f -> f.static, fields))
 end
 
@@ -1535,7 +1534,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     if lhs isa Symbol
         # A local such as `let f = abs` binds the function itself. Source
         # can carry it in a singleton type instead of a lowered callable.
-        v = _jax_closed_record!(ctx, lhs, v)
+        v = _jax_closed_binding!(ctx, lhs, v)
         closed = _jax_closed_callable(v)
         closed === nothing || (ctx.locals[lhs] = closed; return)
         _jax_rebinding!(ctx, lhs)
@@ -12241,7 +12240,7 @@ function _jax_define!(ctx::_JaxContext, g::Graph, v::Value, val::_PyVal; bind::B
         occursin('#', String(v.name)) && _jax_numeric_literal(val.code) && (bind = false)
     # A value that exists only while translating (a law value, a callable)
     # has no Python value to bind, as in `_jax_bind!`: its readers use it.
-    bind && (val = _jax_closed_record!(ctx, v.name, val))
+    bind && (val = _jax_closed_binding!(ctx, v.name, val))
     _jax_translation_only(val) && (bind = false)
     if bind
         name = _jax_fresh(ctx, get(ctx.scope.hints, id, v.name))

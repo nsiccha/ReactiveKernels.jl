@@ -1,6 +1,6 @@
 # JAX helpers
 
-This guide continues [JAX source](jax.md): which helpers with loops and branches translate. How the JAX module of an `@rkppl` model shares the functions of its submodels is ReactiveKernelsPPL's guide [JAX submodels](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/jax-submodels).
+This guide continues [JAX source](jax.md). For sharing functions across `@rkppl` submodels, see ReactiveKernelsPPL's [JAX submodels](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/jax-submodels).
 
 ## Helpers with loops and branches
 
@@ -36,17 +36,19 @@ Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
 
 Independent copies can use [array operations](jax-array-loops.md).
 
-Anonymous functions (`i -> w[i]`, `(i,) -> w[i]`, `(i::Int) -> w[i]`,
-`function (i) ... end`, and `do` blocks) passed to a `@kernel`, `@traceable`,
-source-provided or plain helper — or broadcast or mapped directly — translate
-in both JAX functions and `prepare_data`. Captures of outer data, parameters
-and module globals stay runtime inputs (never spliced as literals), lambda
-parameters shadow outer names, body-local assignments stay local, and distinct
-lambdas emit distinct helpers while structurally identical bodies share one.
+JAX functions and `prepare_data` translate anonymous functions
+(`i -> w[i]`, `(i,) -> w[i]`, `(i::Int) -> w[i]`, `function (i) ... end`
+and `do` blocks) passed to `@kernel`, `@traceable`, source-provided or plain
+helpers, broadcasts and `map`. Captured data, parameters and module globals
+stay runtime inputs. Lambda parameters shadow outer names, assignments stay
+local and structurally identical bodies share a helper.
 Callee loops over data stay runtime loops, maps or scans. Destructuring,
 default, keyword or vararg lambda parameters, `return` inside a lambda,
 rebinding or mutating outer locals, and returning or storing a callable as a
 runtime value raise `JAXEmissionError`.
+
+One recipe can supply a singleton function or type (`f = abs`) for another
+to call (`y = f(x)`). The exporter resolves `f` during translation.
 
 `@traceable` methods also accept named keywords, including required and typed
 keywords. Calls such as `weighted(xs; scale)` bind by name. Omitted defaults

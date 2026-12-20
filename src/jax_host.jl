@@ -217,7 +217,7 @@ function _host_one_call(code::AbstractString)
 end
 
 function _host_bind!(ctx::_JaxContext, lhs::Symbol, v::_PyVal)
-    v = _jax_closed_record!(ctx, lhs, v)
+    v = _jax_closed_binding!(ctx, lhs, v)
     _jax_translation_only(v) && (ctx.locals[lhs] = v; return)
     v.T === Union{} && return
     h = ctx.host

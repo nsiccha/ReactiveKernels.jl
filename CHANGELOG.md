@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.178
+
+- `jax_source` now translates a call when another recipe supplies the function
+  or type directly. A function could produce invalid Python and a type could
+  cause the exporter to reject the call.
+
 ## 0.2.177
 
 - `jax_source` and `cpp_source` distinguish named tuple fields from assignments
