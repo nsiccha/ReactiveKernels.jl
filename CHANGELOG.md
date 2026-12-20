@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.177
+
+- When a plate gradient packs a strided row of a new length for a SIMD
+  loop, later cells reuse the new buffer. Since 0.2.175 each cell could
+  allocate its own copy. The earlier buffer keeps its length.
+
 ## 0.2.176
 
 - A `jax_source` module can now trace `id > 0 ? sum(R[id]) : fallback` when

@@ -489,7 +489,11 @@ end
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && !(cache isa R) &&
         return _apply_fixed_operands!!(nothing, op, args)
-    _apply_fixed_operands!!(cache, op, args)
+    result = _apply_fixed_operands!!(cache, op, args)
+    # A packed row belongs to its readers alone. Keep a fresh row for the
+    # next cell without resizing the old row or any of its shadows.
+    op isa ReactiveKernels._GatherStep{true} && (slot[] = result)
+    result
 end
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)

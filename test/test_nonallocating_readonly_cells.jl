@@ -263,20 +263,20 @@ function rc_plate_caches!(found::IdDict{Any,Nothing}, x, seen = IdDict{Any,Nothi
     end
     found
 end
-# The lengths of the rows the cells of those caches hold packed, without the
-# caches of `without`.
-function rc_packed_lengths(x; without = nothing)
+# The rows the cells hold packed, excluding the caches of `without`.
+function rc_packed_rows(x; without = nothing)
     caches = rc_plate_caches!(IdDict{Any,Nothing}(), x)
     without === nothing || foreach(c -> delete!(caches, c), keys(rc_plate_caches!(IdDict{Any,Nothing}(), without)))
-    lengths = Int[]
+    rows = Any[]
     for cache in keys(caches), tables in cache.tables
         for (op, slot) in zip(tables.callables, tables.caches)
             op isa ReactiveKernels._GatherStep && slot isa Base.RefValue &&
-                slot[] !== nothing && push!(lengths, length(slot[]))
+                slot[] !== nothing && push!(rows, slot[])
         end
     end
-    unique(lengths)
+    rows
 end
+rc_packed_lengths(x; without = nothing) = unique(length.(rc_packed_rows(x; without)))
 # How each nested plate stores its cells' results (`_nested_plate_store`).
 rc_stores(kernel) = [typeof(slot[]).parameters[1] for slot in kernel.caches
                      if slot isa Base.RefValue && slot[] isa RC_EXT._NestedPlateCache]
@@ -405,19 +405,27 @@ end
     @test rc_packed_lengths(kernel) == []
     ad = prepare_ad(kernel, RC_BACKEND, point(15)...; active = :z)
     last_short, first_long = (gradient_below - 1) ÷ 2, cld(gradient_below, 2)
-    for F in (15, last_short, 16, first_long, 63, 128, 15)
+    for F in (15, last_short, 16, first_long, 63, 128, first_long, 15)
         args = point(F)
         packed, ad_packed = rc_packed_lengths(kernel), rc_packed_lengths(ad; without = kernel)
         # The packed row is read as the copying program reads it, the row in
         # place as `prepare`'s program does, bit for bit.
         @test kernel(args...) == (2F < below ? ordinary : copying)(args...)
         @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
-        # The gradient packs its long rows into its own cells' buffers.
+        # A longer or shorter packed row must leave the previous vector intact.
+        previous = [(row, length(row)) for row in rc_packed_rows(ad; without = kernel)]
         value, gradient = ad_value_and_gradient(ad, args...)
-        @test value == (2F < gradient_below ? ordinary : copying)(args...)
+        intact = all(length(row) == n for (row, n) in previous)
+        @test intact
+        intact || break
         @test rc_packed_lengths(ad; without = kernel) == (2F < gradient_below ? ad_packed : [2F])
         @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
         expected, reference = rc_gradient(ordinary, args)
+        # A SIMD sum can round differently under Enzyme. For an exact check
+        # of the chosen row layout, differentiate both sides.
+        in_place = 2F < gradient_below
+        @test value == (in_place ? expected : first(rc_gradient(copying, args)))
+        @test rc_same(value, (in_place ? ordinary : copying)(args...))
         @test rc_same(value, expected)
         @test rc_same(gradient, reference)
         # Enzyme over the kernel's own call, whose cells' slots are fresh.
