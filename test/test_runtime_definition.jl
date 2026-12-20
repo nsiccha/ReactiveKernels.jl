@@ -134,6 +134,39 @@ end
     @test RK._construction_evaluations() == before
 end
 
+@testset "type bindings in runtime plates and callbacks" begin
+    strict = (; type_stability = :error, type_stability_level = :all)
+    def = :(total(xs::Vector{Float64}) = begin
+        terms = plate(eachindex(xs)) do i
+            origin = T(0.0)
+            point = T(xs[i])
+            (point - origin)^2
+        end
+        return sum(terms)
+    end)
+    build(T) = prepare(kernel_from_expr(def; mod = @__MODULE__, bindings = (; T)); strict...)
+    kernel = build(Float64)
+    single = build(Float32)
+    backend = RK.DifferentiationInterface.AutoEnzyme(mode = Enzyme.Reverse)
+    ad = prepare_ad(kernel, backend, [1.0, 2.0]; active = :xs, strict...)
+    reference(xs) = sum(abs2, xs)
+    for xs in (Float64[], [3.0], [-4.0, 7.0], collect(-8.0:8.0))
+        @test (@inferred kernel(xs)) === reference(xs)
+        @test (@inferred single(xs)) === reference(Float32.(xs))
+        value, gradient = ad_value_and_gradient(ad, xs)
+        @test value === reference(xs)
+        @test gradient == only(Enzyme.gradient(Enzyme.Reverse, reference, xs))
+    end
+
+    # A nested callback captures the type again when the recipe runs.
+    mapped = :(mapped(xs::Vector{Float64}) = map(x -> T(x + offset), xs))
+    bindings = (; T = Float32, offset = 0.25)
+    f = prepare(KernelSpec(mapped; mod = Provider, bindings); strict...)
+    ys = @inferred f([1.0, 2.0])
+    @test ys isa Vector{Float32}
+    @test ys == Float32[1.25, 2.25]
+end
+
 @testset "a recipe's nested function assigns its own locals" begin
     weights, offset = [0.25, 0.75], 10.0
     build(def) = KernelSpec(def; mod = Provider, bindings = (; weights, offset))

@@ -166,6 +166,19 @@ Base.@nospecializeinfer function _constructor_unhidden(@nospecialize(captures::N
         NamedTuple{names}(Tuple(Any[getfield(captures, n) for n in names]))
 end
 
+# A plain NamedTuple stores Float64 as a DataType, so a call through the
+# field infers Any. Keep the type itself in the field type. Both the recipe
+# and its inlined form read the original value with getfield. A type with
+# free variables cannot parameterize a concrete environment.
+_constructor_type_binding(@nospecialize(x)) = x isa Type && !Base.has_free_typevars(x)
+
+Base.@nospecializeinfer function _constructor_environment(@nospecialize(captures::NamedTuple))
+    fields = values(captures)
+    _any_of(_constructor_type_binding, fields) || return captures
+    types = Any[_constructor_type_binding(x) ? Type{x} : typeof(x) for x in fields]
+    _kernel_new_instance(NamedTuple{keys(captures),Tuple{types...}}, fields)
+end
+
 # RKPPL also uses the two-argument form to bind a data-only generator.
 # A recovered branch supplies the free fields of the original closure.
 Base.@nospecializeinfer function _constructor_source(
@@ -179,9 +192,13 @@ Base.@nospecializeinfer function _constructor_source(
         captures = _constructor_unhidden(captures, own)
         locals = union!(own, keys(captures))
         union!(locals, Meta.isexpr(params, :tuple) ? params.args : (params,))
-        source = Expr(:->, params, _constructor_lift(body, locals, mod))
+        # A lifted callback builds a fresh environment when it runs. Forward
+        # the type names so it keeps their identity there too.
+        constants = Tuple(Symbol[n for n in keys(captures)
+                                 if _constructor_type_binding(getfield(captures, n))])
+        source = Expr(:->, params, _constructor_lift(body, locals, mod, constants))
     end
-    _kernel_compiled_source(captures, source, mod)
+    _kernel_compiled_source(_constructor_environment(captures), source, mod)
 end
 
 struct _UnsupportedConstructor <: Exception end
