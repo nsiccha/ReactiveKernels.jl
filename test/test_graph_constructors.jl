@@ -76,6 +76,65 @@ end
     @test Base.get_world_counter() == world
 end
 
+# The selector reads the index from a reconstructed piece of syntax. The
+# expansion hook sees the same index as a literal in the constructor call.
+function syntax_graph(arguments)
+    expr = only(arguments)
+    index = last(expr.args)
+    isequal(expr, Expr(:call, GlobalRef(Base, :getindex), QuoteNode(:x), index)) ||
+        error("unexpected graph argument")
+    selected_graph(index, (:x,))
+end
+function ReactiveKernels._kernel_resolve_graph_constructor(
+        ::typeof(syntax_graph), arguments, ::Module)
+    tuple = only(arguments)
+    Meta.isexpr(tuple, :tuple, 1) || return nothing
+    expr = only(tuple.args)
+    Meta.isexpr(expr, :call, 5) && last(expr.args) isa Int || return nothing
+    selected_graph(last(expr.args), (:x,))
+end
+
+@testset "printable syntax is assembled from each build's operands" begin
+    RK = ReactiveKernels
+    mod = @__MODULE__
+    select = GlobalRef(mod, :syntax_graph)
+    definition(arg) = :(generated(x::Vector{Float64}) = begin
+        y = ($select(($arg,)))(x)
+        return sum(y)
+    end)
+    ref = GlobalRef(Core, :GlobalRef)
+    quote_node = GlobalRef(Core, :QuoteNode)
+    expr = GlobalRef(Core, :Expr)
+    syntax(i) = :($expr(:call, $ref(Base, :getindex), $quote_node(:x), $i))
+    readers = (identity, Meta.parse ∘ string)
+    before = RK._construction_evaluations()
+    world = Base.get_world_counter()
+    for readback in readers
+        cache = RK._KernelConstructors(mod)
+        for (i, expected) in ((1, 7.0), (2, 10.0), (1, 7.0))
+            def = definition(readback(syntax(i)))
+            kernel = prepare(RK._kernel_eval_definition(cache, def))
+            @test kernel([2.0, 3.0]) == expected
+            @test kernel(Float64[]) == 0.0
+            @test !occursin("syntax_graph", string(code_expr(kernel)))
+        end
+        @test length(cache.thunks) == 1
+    end
+    @test RK._construction_evaluations() == before
+    @test Base.get_world_counter() == world
+
+    # Opting in the selector does not opt in arbitrary nested calls or
+    # a different binding with the same spelling as a Core constructor.
+    for arg in (:(Core.Expr(:call, ordinary_source(), Core.QuoteNode(:x), 1)),
+                :(Other.Expr(:call, Core.GlobalRef(Base, :getindex), Core.QuoteNode(:x), 1)))
+        construction = RK._kernel_definition_construction(mod, definition(arg))
+        @test RK._construction_plan(mod, construction, (;)) === nothing
+    end
+    parsed = Meta.parse(string(syntax(1)))
+    construction = RK._kernel_definition_construction(mod, definition(parsed))
+    @test RK._construction_plan(mod, construction, (; Core = mod)) === nothing
+end
+
 @noinline function child_revision_only()
     child = deepcopy(piece)
     kernel_revision(child), WeakRef(child.graph)
