@@ -31,6 +31,7 @@ does not itself run or authorize a new sampling or benchmarking campaign.
 
 | Area | Entry point |
 | --- | --- |
+| Concurrent in-place gradients | [Timing, worker stacks and optional Linux counters](gradient_workers/README.md) |
 | Distribution kernels | [Setup and workloads](distributions/README.md) |
 | Native differential equations | [BDF experiments](native_bdf/README.md) |
 | Gaussian-process consumer | [Public motorcycle-data comparison](brm_hsgp/README.md) |
