@@ -16,6 +16,14 @@
 # wherever the module does keeps its plain access: an empty axis there fails
 # while tracing, as Julia's access fails on every call.
 #
+# A padded array (a plate cell's row of a ragged table, a matrix padded per
+# cell) has the same form without a check of its own. Its stored axis has no
+# entries where every row is empty, and the access already has checks beside
+# it that compare each index with the row's own length
+# (`_jax_array_bounds!`). They raise wherever an access to an empty row runs,
+# whether the stored axis has entries or not, so they stay as they are and
+# only the traced access needs the stand-in.
+#
 # The check is no runtime-check effect (`_JAX_EFFECTS`, `_JAX_STATIC_EFFECTS`).
 # A trace holds it only where an indexed axis is empty, and JAX failed to
 # trace such an access before, so every module that traced before keeps its
@@ -71,24 +79,30 @@ end
 
 # An access with index parts whose values are `values` and kept dimensions
 # `keeps` (`_jax_index_part`) that needs the empty-axis form: its
-# scalar-indexed axes, its number of index parts and its check's condition.
-# `nothing` for an access in code that always runs, and for any but a plain
-# array read or written by scalar indices beside literal colons and written
-# ranges (no padded, ragged, static or record array, and no index array).
+# scalar-indexed axes, its number of index parts and its check's condition
+# (`nothing` for a padded array, whose index checks report it). `nothing` for
+# an access in code that always runs, and for any but a plain or padded array
+# read or written by scalar indices beside literal colons and written ranges
+# (no ragged, static or record array, and no index array).
 struct _JaxEmptyAxisAccess
     axes::Vector{Int}
     parts::Int
-    held::String
+    held::Union{Nothing,String}
 end
 function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps)
-    (x.static || !isempty(x.extent) || !(x.T isa Type) || _jax_ragged(x.T) ||
-     !(eltype(x.T) <: Number)) && return nothing
+    (x.static || !(x.T isa Type) || _jax_ragged(x.T) || !(eltype(x.T) <: Number)) &&
+        return nothing
     axes = [d for d in eachindex(keeps) if keeps[d] == 0]
     isempty(axes) && return nothing
     all(d -> keeps[d] == 0 || values[d] === nothing, eachindex(keeps)) || return nothing
     held = _jax_empty_axis_held(ctx)
-    held === nothing ? nothing : _JaxEmptyAxisAccess(axes, length(keeps), held)
+    held === nothing && return nothing
+    _JaxEmptyAxisAccess(axes, length(keeps), isempty(x.extent) ? held : nothing)
 end
+# The access whose own check stands in for the index checks beside it on an
+# empty axis (`_jax_array_bounds!`): none of a padded array's.
+_jax_empty_axis_reports(::Nothing) = nothing
+_jax_empty_axis_reports(access::_JaxEmptyAxisAccess) = access.held === nothing ? nothing : access
 
 const _JAX_EMPTY_ACCESS = """
 def _rk_empty_access(value: Any, valid: ArrayLike, message: str) -> Any:
@@ -106,12 +120,13 @@ _jax_empty_axis_nonempty(source::AbstractString, access::_JaxEmptyAxisAccess) =
         join((source * ".shape[" * string(d - 1) * "] != 0" for d in access.axes), " and ")
 
 # `code`, the access `access` to the array `source` (of Julia type `T`),
-# where its scalar-indexed axes have entries; else `value` behind the
-# access's check.
+# where its scalar-indexed axes have entries; else `value`, behind the
+# access's check where it has one.
 function _jax_empty_axis_select(ctx::_JaxContext, source::AbstractString,
                                 access::_JaxEmptyAxisAccess, @nospecialize(T),
                                 code::AbstractString, value::AbstractString)
     nonempty = _jax_empty_axis_nonempty(source, access)
+    access.held === nothing && return _py_conditional(code, nonempty, value)
     _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
     name = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS)
     message = repr("BoundsError: attempt to access an empty axis of " * string(T))
@@ -140,10 +155,11 @@ _jax_empty_axis_entry(source::AbstractString, access::_JaxEmptyAxisAccess, parts
                     _jax_empty_axis_zero(source, access, parts))
 
 # The read `hoisted` (a name bound before the branch) where the arm reads it:
-# the name, behind the access's check where an indexed axis of `source` is
-# empty. The arm then captures that number and no more.
+# the name, behind the access's check (where it has one) where an indexed axis
+# of `source` is empty. The arm then captures that number and no more.
 function _jax_empty_axis_hoisted(ctx::_JaxContext, source::AbstractString,
                                  access::_JaxEmptyAxisAccess, @nospecialize(T), hoisted::_PyVal)
+    access.held === nothing && return hoisted
     code = _jax_empty_axis_select(ctx, source, access, T, hoisted.code, hoisted.code)
     _PyVal(code, hoisted.T, false, hoisted.extent, hoisted.limit, hoisted.padded, hoisted.origin,
            hoisted.field_extents)

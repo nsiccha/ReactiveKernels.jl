@@ -135,13 +135,14 @@ const JAX_PADDED_LOOP_KERNELS = (jax_padded_loop_fixed, jax_padded_loop_unpadded
     end
     # A lane may take none of the steps, so the write and its read are the
     # access where `y` has entries, as Python decides while JAX traces
-    # (`_jax_empty_axis_access`).
-    @test occursin(r"y_\d+ = \(y_\d+\.at\[0\]\.set\(\(y_\d+\[0\] if y_\d+\.size != 0 else .*?\) \+ r\[t - 1\]\) if y_\d+\.size != 0 else ",
+    # (`_jax_empty_axis_access`). The row's own read has that form too, with
+    # zero where every row is empty.
+    @test occursin(r"y_\d+ = \(y_\d+\.at\[0\]\.set\(\(y_\d+\[0\] if y_\d+\.size != 0 else .*?\) \+ \(r\[t - 1\] if r\.size != 0 else jnp\.zeros\(\(\), dtype=r\.dtype\)\)\) if y_\d+\.size != 0 else ",
                    sources[jax_padded_loop_fixed])
     # An array of the row's length: written at the loop index, then its
-    # padding repeats its last valid entry.
+    # padding repeats its last valid entry. Without entries it stays as it is.
     rowwise = sources[jax_padded_loop_rowwise]
-    @test occursin(r"out_\d+ = out_\d+\.at\[t - 1\]\.set\(jnp\.exp\(", rowwise)
+    @test occursin(r"out_\d+ = \((out_\d+)\.at\[t - 1\]\.set\(jnp\.exp\(.*\) if \1\.size != 0 else \1\)", rowwise)
     @test occursin("jax.lax.dynamic_index_in_dim(", rowwise)
     # An array of another length keeps its entries as they are.
     @test !occursin("dynamic_index_in_dim(", sources[jax_padded_loop_unpadded])

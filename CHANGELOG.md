@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.165
+
+- A `jax_source` module traces a guarded scalar index into a plate cell's row
+  when every row is empty: `id > 0 ? r[id] : fallback`, `isempty(r) ? 0.0 :
+  r[1]`, the same read in a loop whose number of steps is data, a write
+  `w[id] = v`, and an entry or a column of a matrix per cell (`x[1, 2]`,
+  `x[:, j]`). A table that the program computes has no columns then, and JAX,
+  which traces both arms of a branch, raised `IndexError: index is out of
+  bounds for axis 0 with size 0` although no cell takes the read (snag
+  `emit-the-jax-mod-ccef7164`). An index that does run on an empty row raises
+  `BoundsError`, as in Julia. Where the table has columns the trace is
+  unchanged.
+
 ## 0.2.164
 
 - `y / exp(u)` and `y / (c * exp(u))` keep their value where `exp(-u)`
