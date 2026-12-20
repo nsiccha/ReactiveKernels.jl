@@ -262,6 +262,92 @@ end
     end
 end
 
+# A `for` loop whose ends are data of its cell. JAX runs its body for every cell
+# until the longest loop ends: a finished cell's index stays one past its own
+# last step, which may be past its row.
+@traceable function jax_scan_bound_until(a, row, lo, hi)
+    t = a
+    for i in lo:hi
+        row[i] > 4.0 && break
+        t += a * row[i]
+    end
+    t
+end
+for (name, loop) in (
+        (:rows, :(for i in lo:hi; t += a * row[i]; end)),
+        (:helper, :(for i in lo:hi; t += a * jax_scan_bound_entry(row, i); end)),
+        (:start, :(for i in lo:2; t += a * row[i]; end)),
+        (:until, :(t = jax_scan_bound_until(a, row, lo, hi))),
+        (:nested, :(for i in lo:hi; for j in i:hi; t += a * row[j]; end; end)),
+        (:shrinking, :(n = hi; for i in lo:n; t += a * row[i]; n -= 1; end)),
+        (:past_end, :(for i in lo:hi; t += a * row[i + 1]; end)))
+    @eval @kernel $(Symbol(:jax_scan_bound_loop_, name))(a::Float64, rows::Vector{Vector{Float64}},
+            los::Vector{Int}, his::Vector{Int}) = begin
+        cells = plate(rows, los, his) do row, lo, hi
+            s = begin
+                t = a
+                $loop
+                t
+            end
+            s
+        end
+        total = sum(cells)
+        total
+    end
+end
+
+@testset "jax_source: a counted loop's checks hold once its own steps end" begin
+    have = (:a, :rows, :los, :his)
+    if !rk_jax_available()
+        @test_skip false
+    else
+        rows = [[2.0, 5.0], Float64[], [3.0]]
+        # Cells that take different numbers of steps, up to the end of their row.
+        steps = ((ones(Int, 3), [1, 0, 1]), (ones(Int, 3), [2, 0, 1]), ([3, 1, 1], [2, 0, 1]))
+        for k in (jax_scan_bound_loop_rows, jax_scan_bound_loop_helper,
+                  jax_scan_bound_loop_until, jax_scan_bound_loop_nested)
+            f = prepare(k; have, want = :total)
+            src = jax_source(k; have, want = :total)
+            for (los, his) in steps
+                @test rk_jax_evaluate(src, "kernel", (0.7, rows, los, his)).value ≈
+                    f(0.7, rows, los, his) atol = 1e-12
+            end
+            # A step the cell takes still raises, in the longest row (unless the
+            # loop has stopped before it), in a shorter one and in an empty one.
+            stopped = k === jax_scan_bound_loop_until
+            stopped && @test rk_jax_evaluate(src, "kernel", (0.7, rows, ones(Int, 3), [3, 0, 1])).value ≈
+                f(0.7, rows, ones(Int, 3), [3, 0, 1]) atol = 1e-12
+            for his in (stopped ? ([1, 0, 2], [1, 1, 1]) : ([3, 0, 1], [1, 0, 2], [1, 1, 1]))
+                @test_throws BoundsError f(0.7, rows, ones(Int, 3), his)
+                @test_throws "BoundsError" rk_jax_evaluate(src, "kernel", (0.7, rows, ones(Int, 3), his))
+            end
+        end
+        # The range keeps the end it had when the loop started.
+        f = prepare(jax_scan_bound_loop_shrinking; have, want = :total)
+        src = jax_source(jax_scan_bound_loop_shrinking; have, want = :total)
+        @test rk_jax_evaluate(src, "kernel", (0.7, rows, ones(Int, 3), [2, 0, 1])).value ≈
+            f(0.7, rows, ones(Int, 3), [2, 0, 1]) atol = 1e-12
+        # Only the start is data: a cell starting past the end takes no step.
+        f = prepare(jax_scan_bound_loop_start; have, want = :total)
+        src = jax_source(jax_scan_bound_loop_start; have, want = :total)
+        for los in ([1, 3, 3], [2, 3, 4], [3, 3, 3])
+            @test rk_jax_evaluate(src, "kernel", (0.7, rows, los, [0, 0, 0])).value ≈
+                f(0.7, rows, los, [0, 0, 0]) atol = 1e-12
+        end
+        @test_throws BoundsError f(0.7, rows, [1, 3, 2], [0, 0, 0])
+        @test_throws "BoundsError" rk_jax_evaluate(src, "kernel", (0.7, rows, [1, 3, 2], [0, 0, 0]))
+        # A read one past the index raises on the last step native code takes.
+        f = prepare(jax_scan_bound_loop_past_end; have, want = :total)
+        src = jax_source(jax_scan_bound_loop_past_end; have, want = :total)
+        @test rk_jax_evaluate(src, "kernel", (0.7, rows, ones(Int, 3), [1, 0, 0])).value ≈
+            f(0.7, rows, ones(Int, 3), [1, 0, 0]) atol = 1e-12
+        for his in ([2, 0, 0], [1, 0, 1])
+            @test_throws BoundsError f(0.7, rows, ones(Int, 3), his)
+            @test_throws "BoundsError" rk_jax_evaluate(src, "kernel", (0.7, rows, ones(Int, 3), his))
+        end
+    end
+end
+
 @testset "jax_source: prepared bounds through scans and ragged cells" begin
     have = (:a, :counts)
     rows = [[2, 4], [1], Int[]]
