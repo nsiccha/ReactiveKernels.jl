@@ -32,6 +32,18 @@ end
     true
 end
 
+# A plate groups cells by the shapes in all their slots. If the padded
+# column or gather still has another width, run the ordered steps once to
+# replace those buffers too. Otherwise two cells that become equal again
+# would keep separate tables just because the fast sum skips these slots.
+# Pass the slots themselves. Two more possibly empty buffers as arguments
+# would make Julia dispatch the guard at run time.
+@inline function _shifted_columns(dest, x, pad, I, padded_slot, gathered_slot)
+    padded, gathered = padded_slot[], gathered_slot[]
+    padded isa Vector && gathered isa Matrix && _shifted_columns(dest, x, pad, I) &&
+        size(gathered) == size(I) && length(padded) == length(x) + 1
+end
+
 # Sum in the same column order as sum!(dest, x[I]). Keep even the padded
 # additions, which can affect signed zero.
 @inline function _sum_shifted_columns!(dest, x, pad, I)
@@ -184,6 +196,9 @@ Base.@nospecializeinfer function _ad_ordered_columns!(
         end
         args = (dest, x, pad, I)
         guard = Expr(:call, GlobalRef(@__MODULE__, :_shifted_columns), args...)
+        if cell !== nothing
+            push!(guard.args, cat.args[2], gather.args[2])
+        end
         sum_op = cell === nothing ? :_sum_shifted_columns! : :_cell_sum_shifted_columns!
         fast = Expr(:call, GlobalRef(@__MODULE__, sum_op), args...)
         stmts[k] = Expr(:(=), c.args[1], Expr(:if, guard, fast, Expr(:block, a, b, reduce)))
