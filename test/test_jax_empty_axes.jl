@@ -342,6 +342,66 @@ const ROW_HAVE = (:a, :R, :ids)
 const CELL_HAVE = (:a, :X, :ids)
 const OUTSIDE_AXIS = "BoundsError: index outside array axis"
 
+# Here the cells select whole rows from a shared table. A computed table
+# with fixed-width rows stores just the values. A ragged input also stores
+# the row lengths, which a read of `length(table[id])` can use on its own.
+@kernel jax_empty_table_dense(a::Float64, x::Vector{Float64}, ids::Vector{Int}) = begin
+    rows = plate(x) do t
+        r = [a * t, 2a * t]
+        r
+    end
+    cells = plate(ids, Ref(rows)) do id, table
+        s = id > 0 ? sum(table[id]) : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+@kernel jax_empty_table_ragged(a::Float64, R::Vector{Vector{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(ids, Ref(R)) do id, table
+        s = id > 0 ? a * sum(table[id]) : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+@kernel jax_empty_table_length(a::Float64, R::Vector{Vector{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(ids, Ref(R)) do id, table
+        s = id > 0 ? a * length(table[id]) : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "guarded whole rows of a table without rows" begin
+    empty_rows = Vector{Float64}[]
+    ragged = [[2.0, 5.0], [3.0]]
+    for spec in (jax_empty_table_dense, jax_empty_table_ragged, jax_empty_table_length)
+        dense = spec === jax_empty_table_dense
+        have = dense ? (:a, :x, :ids) : ROW_HAVE
+        f = prepare(spec; have, want = :total)
+        src = jax_source(spec; have, want = :total)
+        @test occursin(r"if table(_n)?\.shape\[0\] != 0 else", string(src))
+        empty = dense ? Float64[] : empty_rows
+        @test f(1.5, empty, [0, 0]) == 3.0
+        @test_throws BoundsError f(1.5, empty, [0, 1])
+        rk_jax_available() || (@test_skip false; continue)
+        inputs = dense ? (empty,) : rk_jax_pad(empty)
+        @test raised_bounds(run_device(src, (1.5, inputs..., [0, 1])))
+        # A table with rows but no columns still allows the row read.
+        cases = dense ? ((empty, [0, 0]), ([2.0, 3.0], [2, 0, 1])) :
+            ((empty, [0, 0]), (ragged, [2, 0, 1]), ([Float64[], Float64[]], [1, 2]))
+        for (rows, ids) in cases
+            data = dense ? (rows,) : isempty(rows) ? inputs : stored_rows(rows)
+            r = run_device(src, (1.5, data..., ids))
+            @test r.value ≈ f(1.5, rows, ids)
+            # Each selected row and each fallback is linear in a.
+            @test only(r.grad) ≈ f(1.0, rows, ids)
+        end
+    end
+end
+
 @testset "guarded entries of rows that are all empty" begin
     none, some = [Float64[], Float64[]], [[2.0, 5.0], Float64[], [3.0]]
     picks = ((none, [0, 0]), (some, [0, 0, 0]), (some, [1, 0, 1]), (some, [2, 0, 1]))

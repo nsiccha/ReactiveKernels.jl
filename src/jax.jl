@@ -2229,6 +2229,9 @@ function _jax_ragged_index(ctx, x, parts, T, values, kept; target)
         _jax_record_selected_source!(ctx, code, (_py_atom(x.code), only(values).code))
     end
     if length(values) == 1 && kept == 0 && !target && only(values) !== nothing
+        if selected === nothing
+            code, extent = _jax_empty_ragged_row(ctx, x, parts, code, rows, extent)
+        end
         count = _jax_group_rows(x) ? x.field_extents[1] : "None"
         ctx.scope.selected_lengths[extent] = (rows, only(values).code, count)
         # The prepared layout records the width of a numeric row read by each group.
@@ -9294,7 +9297,11 @@ function _jax_index_values(ctx::_JaxContext, x::_PyVal, indices::Vector{_PyVal})
         isempty(x.extent) && _jax_error("a ragged array without its lengths", _jax_where(ctx))
         return _jax_ragged_index(ctx, x, parts, T, gathered, kept; target=false)
     end
-    _jax_gather_result(ctx, x, parts, T, gathered, kept)
+    v = _jax_gather_result(ctx, x, parts, T, gathered, kept)
+    if kept == 0 && x.origin isa _JaxDenseRows
+        return _jax_empty_axis_read(ctx, x, parts, v, _jax_empty_row_access(ctx, x))
+    end
+    v
 end
 
 # A range value, `a:b`: the array of its elements. JAX arrays have static

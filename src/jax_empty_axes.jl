@@ -79,17 +79,28 @@ end
 
 # An access with index parts whose values are `values` and kept dimensions
 # `keeps` (`_jax_index_part`) that needs the empty-axis form: its
-# scalar-indexed axes, its number of index parts and its check's condition
-# (`nothing` for a padded array, whose index checks report it). `nothing` for
-# an access in code that always runs, and for any but a plain or padded array
-# read or written by scalar indices beside literal colons and written ranges
-# (no ragged, static or record array, and no index array).
+# scalar-indexed axes, whether they exhaust the stored shape, and its check's
+# condition (`nothing` when the access already has a check). A whole row has
+# its own shape after the indexed axis, even though Julia writes one index.
 struct _JaxEmptyAxisAccess
     axes::Vector{Int}
-    parts::Int
+    scalar::Bool
     held::Union{Nothing,String}
 end
+
+# Dense rows and ragged rows both index the leading axis. A table with
+# rows but no columns still has valid row indices.
+function _jax_empty_row_access(ctx::_JaxContext, x::_PyVal)
+    !x.static && x.T isa Type && x.T <: AbstractVector{<:AbstractArray{<:Number}} || return nothing
+    held = _jax_empty_axis_held(ctx)
+    held === nothing && return nothing
+    _JaxEmptyAxisAccess([1], false, _jax_group_rows(x) ? nothing : held)
+end
+
+# Scalar indices beside literal colons and written ranges, no index arrays.
 function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps)
+    x.origin isa _JaxDenseRows && length(keeps) == 1 && only(keeps) == 0 &&
+        return _jax_empty_row_access(ctx, x)
     (x.static || !(x.T isa Type) || _jax_ragged(x.T) || !(eltype(x.T) <: Number)) &&
         return nothing
     axes = [d for d in eachindex(keeps) if keeps[d] == 0]
@@ -97,7 +108,7 @@ function _jax_empty_axis_access(ctx::_JaxContext, x::_PyVal, values, keeps)
     all(d -> keeps[d] == 0 || values[d] === nothing, eachindex(keeps)) || return nothing
     held = _jax_empty_axis_held(ctx)
     held === nothing && return nothing
-    _JaxEmptyAxisAccess(axes, length(keeps), isempty(x.extent) ? held : nothing)
+    _JaxEmptyAxisAccess(axes, length(axes) == length(keeps), isempty(x.extent) ? held : nothing)
 end
 # The access whose own check stands in for the index checks beside it on an
 # empty axis (`_jax_array_bounds!`): none of a padded array's.
@@ -116,8 +127,10 @@ def _rk_empty_access(value: Any, valid: ArrayLike, message: str) -> Any:
 # Whether the scalar-indexed axes of `source` all have entries, which Python
 # decides while JAX traces.
 _jax_empty_axis_nonempty(source::AbstractString, access::_JaxEmptyAxisAccess) =
-    length(access.axes) == access.parts ? source * ".size != 0" :
+    access.scalar ? source * ".size != 0" :
         join((source * ".shape[" * string(d - 1) * "] != 0" for d in access.axes), " and ")
+_jax_empty_axis_message(@nospecialize(T)) =
+    repr("BoundsError: attempt to access an empty axis of " * string(T))
 
 # `code`, the access `access` to the array `source` (of Julia type `T`),
 # where its scalar-indexed axes have entries; else `value`, behind the
@@ -129,7 +142,7 @@ function _jax_empty_axis_select(ctx::_JaxContext, source::AbstractString,
     access.held === nothing && return _py_conditional(code, nonempty, value)
     _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
     name = _jax_helper!(ctx, "_rk_empty_access", _JAX_EMPTY_ACCESS)
-    message = repr("BoundsError: attempt to access an empty axis of " * string(T))
+    message = _jax_empty_axis_message(T)
     _py_conditional(code, nonempty, name * "(" * value * ", " * access.held * ", " * message * ")")
 end
 
@@ -138,17 +151,35 @@ end
 # from zeros with one entry along each scalar-indexed axis.
 function _jax_empty_axis_zero(source::AbstractString, access::_JaxEmptyAxisAccess, parts)
     dtype = "dtype=" * source * ".dtype"
-    length(access.axes) == access.parts && return "jnp.zeros((), " * dtype * ")"
+    access.scalar && return "jnp.zeros((), " * dtype * ")"
+    length(parts) == 1 && return "jnp.zeros(" * source * ".shape[1:], " * dtype * ")"
     shape = [d in access.axes ? "1" : source * ".shape[" * string(d - 1) * "]"
              for d in eachindex(parts)]
     at = [d in access.axes ? "0" : parts[d] for d in eachindex(parts)]
     "jnp.zeros((" * join(shape, ", ") * ",), " * dtype * ")[" * join(at, ", ") * "]"
 end
 
-# A read `code` of `source` at `parts` taken before a branch whose arm reads
-# it under a guard not defined there (`_jax_entry_before_branch`): the entry,
-# or a zero where an indexed axis is empty, without the check, which stays
-# in the arm (`_jax_empty_axis_hoisted`).
+# Either the row or its length can be used alone. Check the read once in
+# its arm and protect both expressions independently, so a nonempty table
+# still gathers only what the original expression reads. A group already
+# checks the index against its own row count in `_jax_ragged_index`.
+function _jax_empty_ragged_row(ctx, x, parts, code, lengths, extent)
+    access = _jax_empty_row_access(ctx, x)
+    access === nothing && return code, extent
+    source = _py_atom(x.code)
+    if access.held !== nothing
+        check = _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
+        message = _jax_empty_axis_message(x.T)
+        _jax_emit!(ctx, "if " * source * ".shape[0] == 0: " * check * "(" *
+                   access.held * ", " * message * ")")
+    end
+    _jax_empty_axis_entry(source, access, parts, code),
+        _jax_empty_axis_entry(_py_atom(lengths), access, parts, extent)
+end
+
+# A read whose check is separate: the entry or a zero where an indexed axis
+# is empty. This also lets `_jax_entry_before_branch` take a read before a
+# guard is defined and leave its check in the arm (`_jax_empty_axis_hoisted`).
 _jax_empty_axis_entry(source::AbstractString, access::_JaxEmptyAxisAccess, parts,
                       code::AbstractString) =
     _py_conditional(code, _jax_empty_axis_nonempty(source, access),
