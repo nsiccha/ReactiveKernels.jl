@@ -4870,6 +4870,39 @@ end
     op(A, args...)
 end
 
+# Look through one local assignment only when its consumer is adjacent.
+function _nonalloc_next_call(stmts, i)
+    i < length(stmts) || return nothing
+    reader = stmts[i + 1]
+    Meta.isexpr(reader, :(=), 2) && reader.args[1] isa Symbol ? reader.args[2] : nothing
+end
+
+# Require a tree of Base numeric broadcasts down to the actual operands.
+# A user-defined broadcasted method could inspect the array it receives.
+function _nonalloc_numeric_broadcast(leaf, ex, @nospecialize(ops))
+    _sweep_broadcasted(ex) || return leaf(ex)
+    length(ex.args) >= 3 || return false
+    f = _nonalloc_callee(ex.args[2], ops)
+    f isa _NativeBroadcastArithmetic ||
+        (length(ex.args) == 3 && (f === sin || f === cos)) || return false
+    _all_of(a -> _nonalloc_numeric_broadcast(leaf, a, ops), @view ex.args[3:end])
+end
+
+_nonalloc_linear_type(T) =
+    T isa DataType && T <: Union{_NativeBroadcastNumber,Vector{<:_NativeBroadcastNumber}}
+
+# A nested broadcast beside vec can read an integer gather. Its generated
+# temporary, unlike a planned value, has its type on the destination slot.
+function _nonalloc_linear_leaf(prog, arg, types, definitions, constants)
+    if arg isa Symbol && haskey(definitions, arg)
+        j = _nonalloc_step_index(definitions[arg], length(prog.ops))
+        if j !== nothing && prog.ops[j] isa _GatherStep && prog.caches[j] isa Base.RefValue
+            return _nonalloc_slot_value(eltype(prog.caches[j])) <: Vector{<:_NativeBroadcastNumber}
+        end
+    end
+    _nonalloc_linear_type(_nonalloc_static_type(arg, types, definitions, constants, prog.ops))
+end
+
 # Only a direct operand of these destination steps can lose its vec header.
 # Keep ordinary vectors at user dispatch boundaries, in lazy broadcasts that
 # can escape, and anywhere the vector itself could be observed or mutated.
@@ -4879,25 +4912,27 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
         j !== nothing && prog.ops[j] isa _MaterializeStep || return false
         _nonalloc_callee(reader.args[2], prog.ops) isa _NativeBroadcastArithmetic ||
             return false
-        start = 3
-    else
-        j = _nonalloc_step_index(reader, length(prog.ops))
-        j === nothing && return false
-        op = prog.ops[j]
-        op isa _ConcatenateStep && (op.f === vcat || op.f === _native_vcat) || return false
-        start = 4
+        return _all_of(@view reader.args[3:end]) do arg
+            arg === call && return true
+            _nonalloc_numeric_broadcast(arg, prog.ops) do leaf
+                _nonalloc_linear_leaf(prog, leaf, types, definitions, constants)
+            end
+        end
     end
-    for i in start:length(reader.args)
+    j = _nonalloc_step_index(reader, length(prog.ops))
+    j === nothing && return false
+    op = prog.ops[j]
+    op isa _ConcatenateStep && (op.f === vcat || op.f === _native_vcat) || return false
+    for i in 4:length(reader.args)
         reader.args[i] === call && continue
         T = _nonalloc_static_type(reader.args[i], types, definitions, constants, prog.ops)
-        T isa DataType && T <: Union{_NativeBroadcastNumber,Vector{<:_NativeBroadcastNumber}} ||
-            return false
+        _nonalloc_linear_type(T) || return false
     end
     true
 end
 
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
-                                reader, outer)
+                                reader, outer, operand)
     Meta.isexpr(call, :call) || return call
     f = _nonalloc_callee(first(call.args), prog.ops)
     (f === reshape || f === vec || f === dropdims) || return call
@@ -4922,7 +4957,7 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     A = _nonalloc_slot_value(eltype(slot))
     A isa DataType && A <: Array && isconcretetype(A) || return call
     if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} &&
-            _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
+            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants)
         return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
     end
     shape_types = _runtime_map(a -> _nonalloc_static_type(a, types, definitions, constants, prog.ops), args)
@@ -4946,8 +4981,9 @@ end
 # over a step's buffer is shared between iterations too. Its value lives as
 # long as the buffer it reads, which the rule has already checked. A branch
 # reaches such a loop through its arms.
-function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
-    function rewrite(x, reader = nothing, outer = nothing)
+function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
+                            counts = _program_symbol_counts(body))
+    function rewrite(x, reader = nothing, outer = nothing, operand = x)
         if Meta.isexpr(x, :if)
             # The loop rule's choice between a carried step's two buffers.
             arms = _runtime_map(rewrite, x.args[2:end])
@@ -4963,23 +4999,35 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants)
             replacement.args[i] = child
         end
         _nonalloc_header_call!(prog, replacement, owners, types, definitions, constants,
-                               reader, outer)
+                               reader, outer, operand)
     end
     for (i, st) in pairs(body.args)
         if Meta.isexpr(st, :if) && !_has_plate_block(st)
             for arm in st.args[2:end]
                 Meta.isexpr(arm, :block) &&
-                    _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants)
+                    _nonalloc_headers!(prog, arm, copy(owners), types, definitions, constants, counts)
             end
             continue
         elseif Meta.isexpr(st, :for, 2) && Meta.isexpr(st.args[2], :block) &&
                 _nonalloc_step_loop(prog, st.args[2])
-            _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants)
+            _nonalloc_headers!(prog, st.args[2], copy(owners), types, definitions, constants, counts)
             continue
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
         name, rhs = st.args
-        updated = rewrite(rhs)
+        # Splitting a data-only sibling during partial evaluation can name
+        # the live vec. Treat that name as the operand only if its assignment
+        # and the very next broadcast are its only occurrences in the program.
+        reader = outer = nothing
+        if Meta.isexpr(rhs, :call, 2) && rhs.args[2] isa Symbol && counts[name] == 2 &&
+                _nonalloc_callee(first(rhs.args), prog.ops) === vec
+            outer = _nonalloc_next_call(body.args, i)
+            if Meta.isexpr(outer, :call, 4) && _sweep_broadcasted(outer.args[4])
+                bc = outer.args[4]
+                any(a -> a === name, @view bc.args[3:end]) && (reader = bc)
+            end
+        end
+        updated = rewrite(rhs, reader, outer, name)
         updated === rhs || (body.args[i] = Expr(:(=), name, updated))
         step = _nonalloc_step_index(rhs, length(prog.ops))
         if step !== nothing

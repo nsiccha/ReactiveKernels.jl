@@ -99,4 +99,76 @@ end
     @test result == dest
     @test !Base.mightalias(result, x)
 end
+
+# The result includes a tuple. Discard it inside the specialized call so the
+# allocation check measures only the work writing the caller's gradient.
+function discard_gradient!(r::R, g::G, args::A) where {R,G,A}
+    ad_value_and_gradient!(r, g, args...)
+    nothing
+end
+function check_gradient(k, r, args, value, derivative)
+    saved = deepcopy(args)
+    @test k(args...) ≈ value atol=1e-12
+    g = fill(NaN, size(first(args)))
+    for _ in 1:3
+        v, result = ad_value_and_gradient!(r, g, args...)
+        @test v ≈ value atol=1e-12
+        @test result === g
+        @test g ≈ derivative
+    end
+    discard_gradient!(r, g, args)
+    @test (@allocated discard_gradient!(r, g, args)) == 0
+    @test g ≈ derivative
+    @test args == saved
+end
+
+@testset "a single vec reader survives binding its broadcast sibling" begin
+    spec = @kernel scaled_squares(x::Matrix{Float64}, w::Matrix{Float64}, ids::Vector{Int}) = begin
+        terms = vec(x .* x) .* sin.(cos.(w[1, ids]))
+        score = sum(terms)
+    end
+    have = (:x, :w, :ids)
+    x = [0.2 -1.0; 1.5 0.1]
+    w = [0.3 -0.5; -0.4 0.1]
+    ids = [2, 1, 1, 2]
+    backend = AutoEnzyme(mode = Enzyme.Reverse)
+    sizes = Int[]
+    for (a, b, j) in ((x, w, ids), (-x, -2w, [1, 2, 1, 1]),
+                       (repeat(x, 8, 1), w, repeat(ids, 8)), (zeros(0, 2), w, Int[]))
+        saved = (copy(b), copy(j))
+        k = prepare_nonallocating(spec, a; have, want = :score, bound = (; w = b, ids = j))
+        @test columns(k) == 1
+        push!(sizes, nodes(code_expr(k), _ -> 1))
+        bound = prepare_ad(k, backend, a; active = :x, type_stability = :error)
+        weights = sin.(cos.(b[1, j]))
+        for y in (a, a .+ 0.25)
+            value = sum(vec(y .* y) .* weights)
+            derivative = 2 .* y .* reshape(weights, size(y))
+            check_gradient(k, bound, (y,), value, derivative)
+            @test (b, j) == saved
+        end
+    end
+    @test allequal(sizes)
+end
+
+# A reader may see the actual vector, including when a second use is an
+# otherwise eligible broadcast.
+kind(::Vector) = 1
+kind(::AbstractVector) = 2
+@testset "a named vec stays a vector at observable boundaries" begin
+    spec = @kernel visible_column(x::Matrix{Float64}, y::Vector{Float64}) = begin
+        squares = x .* x
+        column = vec(squares)
+        values = column .* y
+        tag = kind(column)
+    end
+    x = [0.2 -1.0; 1.5 0.1]
+    y = [2.0]
+    k = prepare_nonallocating(spec; have = (:x, :y), want = (:squares, :column, :values, :tag))
+    a, v, out, tag = k(x, y)
+    @test v isa Vector{Float64} && Base.mightalias(v, a)
+    @test tag == 1
+    @test columns(k) == 0
+    @test out == vec(x .* x) .* y
+end
 end
