@@ -973,11 +973,11 @@ version = "0.4.2"
 
 [[deps.MutatingFunctions]]
 deps = ["LinearAlgebra", "Random", "Statistics"]
-git-tree-sha1 = "358e44a0221f3642ad750ce0665d4b09bee319a6"
-repo-rev = "0a288a655832b7cd8fe45907cd5af6c8ba92c743"
+git-tree-sha1 = "350c78ba0b6c209fe344c86acb70d2e36fdbef3f"
+repo-rev = "03397c5280e7bd27169d1f6eb2119a702b7d9340"
 repo-url = "https://github.com/nsiccha/MutatingFunctions.jl.git"
 uuid = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
-version = "0.1.6"
+version = "0.1.10"
 
 [[deps.NDTools]]
 deps = ["LinearAlgebra", "MutableShiftedArrays", "Random", "Statistics"]
@@ -1169,7 +1169,7 @@ version = "1.6.0"
 deps = ["DiffRules", "DifferentiationInterface", "EnzymeCore", "InteractiveUtils", "InverseFunctions", "LinearAlgebra", "LogExpFunctions", "OutputSignatures", "PrecompileTools", "Preferences", "Profile", "Random", "Random123", "RuntimeGeneratedFunctions", "SHA", "SLEEFPirates", "Treebars"]
 path = ".."
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
-version = "0.2.160"
+version = "0.2.175"
 
     [deps.ReactiveKernels.extensions]
     ReactiveKernelsAbstractFFTsExt = "AbstractFFTs"

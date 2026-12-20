@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.175
+
+- Repeated gradients of a `prepare_nonallocating` kernel keep their prepared
+  buffers at the same length, including inside ragged plates. A step that
+  needs another length uses fresh storage. Resizing a buffer could leave
+  Enzyme's shadow too short and corrupt memory on a later call. The extension
+  now requires MutatingFunctions 0.1.9 or later.
+
 ## 0.2.174
 
 - A summed plate that divides by `1.0 * exp(u)` now keeps a finite slope
