@@ -946,17 +946,11 @@ end
     return total
 end
 
-@testset "a quotient stays finite where its scale's reciprocal overflows" begin
+@testset "a quotient and its slope stay finite at tiny scales" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
     nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
     slope(g) = g isa AbstractArray ? sum(g) : g
     n = 3
-    # A plate's slope through `y / (1.0 * exp(u))` is -Inf from before the
-    # reciprocal overflows, where the plate's ordinary copy runs (seen at
-    # u = -700 and -708): a separate defect, todo 0oq8824.
-    edge = -log(floatmax(Float64))
-    unit_slope_broken(kernel, u, y) =
-        kernel in (tiny_shared_unit, tiny_lazy_unit) && u > edge && y != 0
     check(kernel, shape, oracle) = begin
         at(u) = shape === :varying ? fill(u, n) : u
         rows(y) = shape === :scalar ? y : fill(y, n)
@@ -966,6 +960,16 @@ end
             rule && @test all(r -> last(r) == "rule",
                 with_plate_reverse(() -> plate_reverse_report(candidate, 1), true))
             ad = with_plate_reverse(() -> prepare_ad(candidate, backend, at(0.3), rows(0.5); active = :u), rule)
+            # The factored sum uses inv(s). Its derivative in s can overflow
+            # even when the reciprocal and the derivative in u are finite.
+            if kernel in (tiny_shared_unit, tiny_lazy_unit)
+                for u in (-300.0, -360.0, -361.0, -700.0)
+                    value, du = oracle(big(u), big(1e-5))
+                    v, g = ad_value_and_gradient(ad, u, rows(1e-5))
+                    @test v ≈ Float64(value) rtol = 1e-12
+                    @test g ≈ Float64(du) rtol = 1e-12
+                end
+            end
             for u in (-708.0, -709.9, -720.0, -740.0), y in (0.0, 1e-12)
                 value, du = oracle(big(u), big(y))
                 isfinite(Float64(value)) && isfinite(2Float64(du)) || continue
@@ -974,7 +978,7 @@ end
                 u > -710 && @test candidate(at(u), rows(y)) ≈ literal(at(u), rows(y)) rtol = 1e-12
                 v, g = ad_value_and_gradient(ad, at(u), rows(y))
                 @test v ≈ Float64(value) rtol = 1e-12
-                @test slope(g) ≈ Float64(du) rtol = 1e-12 broken = unit_slope_broken(kernel, u, y)
+                @test slope(g) ≈ Float64(du) rtol = 1e-12
             end
         end
     end

@@ -209,6 +209,16 @@ end
 @_record_source @inline _rk_inv_of(f::F, x) where {F} = inv(f(x))
 @_record_source @inline _rk_inv_of(::_RwExp, x::Real) = exp(-float(x))
 
+# Factoring a summed plate turns `y / s` into a shared `inv(s)`. For
+# `s = 1.0 * exp(x)`, differentiating that reciprocal literally can overflow
+# before the chain rule multiplies by exp(x). Keep the unit's promotion and,
+# for operands without a stable method, the order of the original product.
+@_record_source @inline _rk_inv_of(f::F, x, c, unit_first::Bool) where {F} =
+    inv(unit_first ? c * f(x) : f(x) * c)
+# exp(::Int) gives a Float64 even for a Float32 unit.
+@_record_source @inline _rk_inv_of(::_RwExp, x::Real, c::Real, unit_first::Bool) =
+    exp(-convert(_rw_float(c, float(x)), x))
+
 # `y * exp(t)` with the exponential applied as two equal factors. `exp(t)`
 # alone overflows from t = 709.78 on (Float64), where `exp(-t)` is still a
 # nonzero subnormal down to t = 745: the one product then gives `0 * Inf`, NaN,
@@ -1195,11 +1205,29 @@ function _rw_rule_minus(outer::_RwView, ctx, env)
     hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_log_odds_of, _rw_ref(hit[1].f), hit[2])
 end
 
+# The same unit product occurs in the denominator of a division and in
+# the shared reciprocal that the summed-plate pass lifts out of its loop.
+function _rw_unit_exp(a, ctx, env, outer)
+    inner, def = _rw_operand(a, ctx, env)
+    inner !== nothing && _rw_fits(outer, inner) &&
+        (inner.f === (*) || inner.f === _native_mul) && length(inner.args) == 2 ||
+        return nothing
+    unit_first = _rw_one(inner.args[1])
+    unit_first || _rw_one(inner.args[2]) || return nothing
+    c, y = unit_first ? (inner.args[1], inner.args[2]) : (inner.args[2], inner.args[1])
+    hit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
+    hit !== nothing && _rw_movable(hit[2], def, ctx, env) || return nothing
+    (; c, f = _rw_ref(hit[1].f), x = hit[2], unit_first)
+end
+
 # `inv(exp(x))`, `y / exp(x)`, `exp(x)^k`, `sqrt(exp(x))`.
 function _rw_rule_inv(outer::_RwView, ctx, env)
     length(outer.args) == 1 || return nothing
     hit = _rw_unary(only(outer.args), ctx, env, outer, _rw_is_exp)
-    hit === nothing ? nothing : _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
+    hit === nothing || return _rw_emit(ctx, outer, :_rk_inv_of, _rw_ref(hit[1].f), hit[2])
+    unit = _rw_unit_exp(only(outer.args), ctx, env, outer)
+    unit === nothing && return nothing
+    _rw_emit(ctx, outer, :_rk_inv_of, unit.f, unit.x, unit.c, unit.unit_first)
 end
 # `x`, or when it is `nothing` what `alternative()` gives.
 _rw_or(x, alternative) = x === nothing ? alternative() : x
@@ -1211,21 +1239,15 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     conditional === nothing || return conditional
     hit = _rw_unary(outer.args[2], ctx, env, outer, _rw_is_exp)
     if hit === nothing
-        inner, def = _rw_operand(outer.args[2], ctx, env)
-        inner !== nothing && _rw_fits(outer, inner) &&
-            (inner.f === (*) || inner.f === _native_mul) && length(inner.args) == 2 &&
-            any(_rw_one, inner.args) || return nothing
-        c, y = _rw_one(inner.args[1]) ? (inner.args[1], inner.args[2]) :
-                                      (inner.args[2], inner.args[1])
-        unit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
-        unit !== nothing && _rw_movable(unit[2], def, ctx, env) || return nothing
-        f = _rw_ref(unit[1].f)
+        unit = _rw_unit_exp(outer.args[2], ctx, env, outer)
+        unit === nothing && return nothing
+        (; c, f, x) = unit
         # The reciprocal before the nearest plate's cells, read by the cells
         # of that plate's copy where it is finite (`_rk_div_by_unit_scale`,
         # `_rw_loop_version`): in a lazy denominator's arm or a branch arm of
         # the cell, the plate as seen around the arm's choice
         # (`_rw_arm_version`).
-        operands = Any[c, f, unit[2]]
+        operands = Any[c, f, x]
         part = outer.broadcast ? nothing :
             lazy === nothing ? (ctx.parts ?
                 _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_unit_scale, operands),
@@ -1234,8 +1256,8 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
             lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, operands) :
             nothing
         return part === nothing ?
-            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2]) :
-            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, unit[2], part)
+            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x) :
+            _rw_emit(ctx, outer, :_rk_div_by_unit_of, outer.args[1], c, f, x, part)
     end
     f, x = _rw_ref(hit[1].f), hit[2]
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.

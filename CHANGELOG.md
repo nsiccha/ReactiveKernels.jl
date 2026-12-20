@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.165
+
+- A summed plate that divides by `1.0 * exp(u)` now keeps a finite slope
+  at tiny scales such as `u = -700`, including when the denominator is
+  selected by a lazy branch. The stable rewrite computes the shared
+  reciprocal as `exp(-u)` in the product's floating-point type. This also
+  applies to explicit `inv(1.0 * exp(u))` and `inv(exp(u) * 1.0)`. Results
+  at ordinary scales can change in the last digits. As with other stable
+  rewrites, `simplify = false` keeps the literal arithmetic.
+
 ## 0.2.164
 
 - `y / exp(u)` and `y / (c * exp(u))` keep their value where `exp(-u)`
