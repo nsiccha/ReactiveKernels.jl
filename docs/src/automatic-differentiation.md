@@ -1,10 +1,10 @@
 # Prepared differentiation
 
-Use `prepare_ad` to select a scalar objective and its active input, then reuse the prepared derivative calculation with changing parameter values. ReactiveKernels supplies the graph boundary through DifferentiationInterface; a loaded backend performs differentiation.
+Use `prepare_ad` to differentiate a scalar objective as its active input changes. DifferentiationInterface connects the kernel to a loaded backend.
 
 ## Active input
 
-This example uses Enzyme. The data and scale are ordinary runtime inputs but only the parameter vector is active.
+Here Enzyme differentiates only the parameter vector.
 
 ```@example gradients
 using ReactiveKernels, DifferentiationInterface
@@ -27,7 +27,7 @@ reference = data - 2scale * q
 (; gradient, reference)
 ```
 
-Inactive arguments remain arguments at evaluation time. Preparing with one data vector does not freeze that vector's values. Bind genuinely fixed data through `bound` when its preprocessing should belong to the prepared object.
+Supply inactive arguments on every call. Bind fixed data with `bound` to preprocess it once.
 
 ## Caller-owned output
 
@@ -41,7 +41,27 @@ value, returned = ad_value_and_gradient!(ad, buffer, q, data, scale)
 (; value, gradient=copy(buffer), caller_owned=returned === buffer)
 ```
 
-A prepared pullback handles an output cotangent for scalar, array or selected multiple outputs. Pushforwards and Hessian-vector products have separate preparation APIs. Their supported active structures and backend requirements are stated in the [differentiation reference](api.md); choose the operator needed rather than constructing a dense Jacobian unnecessarily.
+For output cotangents, prepare a pullback over one or several outputs. See the [reference](api.md) for pushforwards, Hessian-vector products, supported inputs and backends.
+
+## Independent callers
+
+With a nonallocating kernel and reverse Enzyme, create [`prepare_workers`](@ref) at the point where tasks take ownership. Each concurrent task gets one pair and its own gradient buffer, even if it changes threads.
+
+```@example gradients
+using MutatingFunctions
+bound = prepare(objective; have=(:q, :data, :scale), want=:density, bound=(; data, scale))
+k = prepare_nonallocating(bound, q)
+p = prepare_ad(k, backend, q; active=:q)
+workers = prepare_workers(p, 2)
+w = first(workers)
+v, g = ad_value_and_gradient!(w.prepared, similar(q), q)
+@assert v ≈ w.kernel(q) && g ≈ reference
+(; v, g)
+```
+
+Keep the source idle and fixed data unchanged through worker creation. Workers share a snapshot of proven read-only arrays. Uncertain storage stays private. Later independent deep copies can duplicate the shared arrays.
+
+Supply example arguments to `prepare_nonallocating` for a fixed signature. Without one, workers keep private copies. Use pure functions without mutable global state and an Enzyme build that supports concurrent garbage collection.
 
 ## A sub-kernel's gradient in a kernel
 

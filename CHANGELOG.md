@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.188
+
+- `prepare_workers(prepared, n)` makes independent value and gradient
+  workers from a nonallocating kernel prepared with reverse `AutoEnzyme`.
+  Workers share a snapshot of fixed arrays that both programs only read.
+
 ## 0.2.187
 
 - `required_input_names(spec; have, want)` and `required_input_names(plan)`

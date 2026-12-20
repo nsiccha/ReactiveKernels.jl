@@ -22,6 +22,16 @@ The first command needs no system profiler. The tests exercise the optional
 Linux counters when available. They check correctness and accounting without
 requiring a speed difference or a minimum number of random samples.
 
+## Compare worker preparation
+
+Run `julia --project --startup-file=no -t4 benchmark/gradient_workers/shared_preparation.jl`
+in the same environment. Both paths start with one warm prepared gradient.
+The comparison reports the median of five group setup times and bytes allocated
+in that trial. Fixed matrix bytes count distinct coefficient arrays across the
+workers, excluding the source and work buffers. Four alternating windows report
+aggregate gradients per second, overlap and wall time per call for each worker.
+Each worker alternates two points and checks against ordinary matrix arithmetic.
+
 ## Bring a workload
 
 Include [GradientWorkers.jl](GradientWorkers.jl) from the matching checkout.
