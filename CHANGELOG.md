@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.155
+
+- `jax_source` works in Julia scripts that call documented helpers such as
+  `random_normal` without loading `REPL`. The generated Python functions keep
+  the original Julia docstring text, including the indentation of signatures.
+
 ## 0.2.154
 
 - The generated plate reverse covers a plate whose cells compute shared work
