@@ -3661,8 +3661,9 @@ of identifiers. Leave one scalar objective and name all other WANT ports in
 that keeps the primal sweep ([`ad_retains_primal_sweep`](@ref)).
 [`ad_value_gradient_and_retained!`](@ref) returns an owned
 snapshot of those values. [`ad_value_and_gradient!`](@ref) skips that copy.
-Retaining preparations keep the exemplar buffers even at new input sizes to
-avoid a second primal sweep. Steps that need a different size may allocate.
+Retention keeps the exemplar buffers to avoid a second primal sweep.
+Steps that support changing sizes, such as broadcasts, may allocate
+each time the size differs.
 
 The preparation seeds the kernel's caches once with the exemplar arguments,
 then differentiates the same step program through AD-owned concretely-typed
@@ -3690,10 +3691,10 @@ and gradients are unchanged. For every buffer to be reused, prepare at a point
 where the program evaluates. An `InterruptException` is rethrown.
 
 Result types must be stable across calls. A step whose result type changes
-after preparation fails loudly. Prepare at the sizes you plan to reuse.
-Changing sizes can require fresh storage even when the types stay the same.
-Like every [`PreparedADKernel`](@ref), the stored preparation is mutable and not
-thread-safe; prepare one object per concurrent caller.
+after preparation fails loudly. A materialized plate or scan that fills a
+fixed buffer also requires the exemplar shape. Prepare the gradient again
+for a different shape. Like every [`PreparedADKernel`](@ref), the stored
+preparation is mutable and not thread-safe. Prepare one per concurrent caller.
 
 Forward-mode backends that push dual numbers through the differentiated
 arguments (e.g. `AutoForwardDiff`) are not supported: the cache slots cannot
