@@ -1,6 +1,7 @@
 module PlateDirectReadsTests
 using ReactiveKernels, DifferentiationInterface, Enzyme, Test
 using ReactiveKernels: code_expr
+include("prepared_structure.jl")
 
 # A plate's cells read each batched array that has exactly the plate's axes
 # directly, under a check made once per call; an array that broadcasting
@@ -83,6 +84,7 @@ end
     s = 0.6
     one = prepare(direct_one_total)
     program = string(code_expr(one))
+    @test occursin("ReactiveKernels._plate_simd_cells", program)
     @test occursin("ReactiveKernels._plate_read", program)
     @test !occursin("ReactiveKernels._plate_spans_axis", program)
     @test one(s, y) ≈ sum(@. -0.5 * (y / s)^2 - log(s))
@@ -91,6 +93,60 @@ end
     prepared = prepare_ad(one, backend, s, y; active = :s)
     value, ds = ad_value_and_gradient(prepared, s, y)
     @test ds ≈ sum(@. y^2 / s^3 - 1 / s)
+end
+
+@kernel sum_prefixes(rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        s = begin
+            t = 0.0
+            for x in row
+                x > 4.0 && break
+                t += x
+            end
+            t
+        end
+        s
+    end
+    total = sum(cells)
+    total
+end
+
+@kernel sum_selected(rows::Vector{Vector{Float64}}) = begin
+    cells = plate(rows) do row
+        s = begin
+            t = 0.0
+            for x in row
+                x > 4.0 && continue
+                t += x
+            end
+            t
+        end
+        s
+    end
+    total = sum(cells)
+    total
+end
+
+@testset "break and continue affect only the current plate row" begin
+    for (spec, keep) in ((sum_prefixes, row -> accumulate(&, row .<= 4.0)),
+                         (sum_selected, row -> row .<= 4.0))
+        k = prepare(spec)
+        @test occursin("ReactiveKernels._plate_read", string(code_expr(k)))
+        # A value after the first skipped entry distinguishes break from continue.
+        for rows in (Vector{Float64}[], [Float64[]], [[2.0, 5.0], [3.0]],
+                     [[2.0, 5.0, 1.0], Float64[], [6.0, 3.0], [-1.0]])
+            masks = map(keep, rows)
+            expected = sum((sum(row[mask]) for (row, mask) in zip(rows, masks)); init = 0.0)
+            @test k(rows) == expected
+            @test only(Enzyme.gradient(Enzyme.Reverse, k, rows)) == masks
+        end
+        forms = map((2, 64)) do n
+            rows = [fill(1.0, i == 1 ? n : 1) for i in 1:n]
+            prepared_structure(code_expr(prepare(spec; exemplars = (rows,))))
+        end
+        @test forms[1] == forms[2]
+        @test forms[1].depth >= 2
+    end
 end
 
 @testset "a multi-dimensional plate over full and extruded arrays" begin

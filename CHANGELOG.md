@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.161
+
+- A native kernel that only sums a plate now accepts `break` and `continue`
+  in a loop inside the cell. They stop or skip work within that row and
+  leave the following rows unaffected. Previously, preparation raised
+  `SimdError` when Julia expanded `@simd` on the outer loop.
+
 ## 0.2.160
 
 - A helper built by `compile_helper` that calls another such helper infers the
