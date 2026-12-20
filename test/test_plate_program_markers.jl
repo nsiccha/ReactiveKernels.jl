@@ -30,4 +30,46 @@ end
     end
 end
 
+# On Julia 1.10 the expanded @simd loop called the input vector as zero(n).
+@kernel observed(zero::AbstractVector{Float64}, a::Float64) = begin
+    pw = plate(zero, a) do z, mu
+        d::Float64 = (z - mu)^2
+        d
+    end
+    loss::Float64 = sum(pw)
+    return loss
+end
+
+@kernel renamed(target::AbstractVector{Float64}, a::Float64) = begin
+    pw = plate(target, a) do z, mu
+        d::Float64 = (z - mu)^2
+        d
+    end
+    loss::Float64 = sum(pw)
+    return loss
+end
+
+# The cell can reuse the input's name, and the next input can already have
+# the spelling the lowering would choose for that first input.
+@kernel reused(zero::AbstractVector{Float64}, zero_1::Float64) = begin
+    pw = plate(zero, zero_1) do zero, mu
+        (zero - mu)^2
+    end
+    loss::Float64 = sum(pw)
+    return loss
+end
+
+@testset "a summed plate keeps its loop globals separate from inputs" begin
+    k = prepare(observed)
+    control = prepare(renamed)
+    same = prepare(reused)
+    for x in (Float64[], [0.0], [1.0, -0.5, 2.0])
+        expected = sum(abs2, x .- 0.1)
+        @test k(x, 0.1) == control(x, 0.1)
+        @test k(x, 0.1) ≈ expected
+        @test same(x, 0.1) ≈ expected
+        @test prepare(observed; bound = (; zero = x))(0.1) ≈ expected
+    end
+end
+
 end

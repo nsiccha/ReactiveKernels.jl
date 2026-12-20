@@ -90,8 +90,12 @@ function _varnames(p::Plan)
     for r in p.recipes, o in r.outputs; push!(ids, canon_id(g, o.id)); end
     for w in p.want; push!(ids, canon_id(g, w.id)); end
     unique!(ids)
+    # Julia 1.10–1.12's @simd expands in the caller's scope. Its loop reads
+    # Base.simd_*, zero(n), <, += and nothing. A value bound under one of
+    # those names would be captured by the plate program even when the cell
+    # never reads it. Disambiguate the local only, keeping the port's name.
     used = Set{Symbol}((_CONSTANTS_ARG, _CALLABLES_ARG, _CACHES_ARG, _CACHE_APPLY_ARG,
-                        _TABLES_ARG))
+                        _TABLES_ARG, :Base, :zero, :<, :+, :nothing))
     out = Dict{ValueId,Symbol}()
     named = _class_name_values(g)
     # Plan order is stable across equivalent graphs; graph IDs are not. Use
