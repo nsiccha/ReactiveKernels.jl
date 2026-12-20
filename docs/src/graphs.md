@@ -119,7 +119,7 @@ map(center_row, [[-2.0, 3.0], [-4.0]])
 ```
 
 A nested function can assign its own locals, and so can the helper around it.
-From ReactiveKernels 0.2.149, `do` blocks with several statements work as in
+From ReactiveKernels 0.2.150, `do` blocks with several statements work as in
 Julia:
 
 ```@example graphs

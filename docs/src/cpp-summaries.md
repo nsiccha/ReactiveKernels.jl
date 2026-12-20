@@ -59,6 +59,12 @@ continues [Base operations in helpers](base-operations.md).
   other than 1 is a `BoundsError` (status 3). A cell's
   extent `max(length(lo[i]), length(loc[i]), 1)` is therefore the same source
   whether `lo[i]` is a number or a vector.
+- `findall(v)` of a Boolean vector, and `findall(f, x)` of the collections
+  `findfirst` takes (0.2.149 and later), give every position where the entry,
+  or `f` of it, is `true`, in order, as a fresh vector of `Int64`s, empty where
+  there is none. As in Julia, `f` is called once for each entry before any
+  position is stored. Of a matrix, with a runtime callable, or where the
+  entries or the values of `f` are not Booleans, it raises `CppEmissionError`.
 
 Filtered and nested comprehensions are in
 [C++ vectors that grow](cpp-growth.md).

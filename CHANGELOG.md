@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.149
+## 0.2.150
 
 - `compile_helper` accepts a lambda, `do` block or generator that assigns its
   own locals: `sum(map(x) do v; y = v^2; y + 1; end)`. Names follow Julia's
@@ -42,6 +42,14 @@ are recorded in the git history only.
   one that is assigned again later or may have no value yet, still raises
   `ArgumentError`. The message now names the variable. See
   [Helpers supplied at runtime](docs/src/graphs.md).
+
+## 0.2.149
+
+- `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`
+  of a numerical vector, unit range, vector of text or categorical column, in
+  both runtimes: every position where the entry, or `f` of it, is `true`, in
+  order, as a vector of `Int64`s. It raised `CppEmissionError` before. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
 
 ## 0.2.148
 
