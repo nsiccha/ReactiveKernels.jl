@@ -48,6 +48,9 @@ end`, is a dispatch tag: `Tag()` constructs it in both runtimes (0.2.94 and
 later), and the methods it selects are translated, as `jax_source` does. Its
 type alone represents it, so it costs nothing at run time. A tag that stands
 alone as a statement, such as `(Val{:+}(); x)`, is dropped, as Julia drops it.
+From 0.2.161, a test such as `tag isa Columns` on a dispatch tag selects the
+branch during translation, even when the tag is a default argument. A local
+assigned the result of a type test just once keeps that result known.
 
 A plain function of a package that has no C++ translation and no recorded or
 provided source is read from its lowered code (0.2.94 and later), the code
