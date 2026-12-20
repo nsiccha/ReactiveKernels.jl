@@ -231,7 +231,7 @@ Base.@nospecializeinfer function _constructor_source(
         source::Expr, mod::Module, @nospecialize(captures::NamedTuple = NamedTuple()))
     if _kernel_source_native_scope(source.args[2])
         params, body = source.args
-        if !_constructor_can_lift(source)
+        if !_constructor_can_lift(source, keys(captures))
             return _kernel_source_function(_constructor_closure(mod, source), source, mod)
         end
         own = _scope_function_locals(body)
@@ -336,7 +336,7 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
             else
                 # A native closure needs actual lexical bindings, including
                 # shared boxes. Leave those to Julia before any step runs.
-                _kernel_source_native_scope(f.args[2]) && !_constructor_can_lift(f) &&
+                _kernel_source_native_scope(f.args[2]) && !_constructor_can_lift(f, keys(captures)) &&
                     throw(_UnsupportedConstructor())
                 names = _kernel_free_ports(f, Set{Symbol}(keys(captures)))
                 fixed = Symbol[]

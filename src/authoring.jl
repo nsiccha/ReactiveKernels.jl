@@ -4785,7 +4785,8 @@ end
 # Julia's own hygiene for `ex` in `mod`: locals renamed and free names
 # qualified in `mod`.
 _julia_hygiene(mod::Module, ex) =
-    macroexpand(mod, Expr(Symbol("hygienic-scope"), _split_property_destructuring(ex), mod))
+    macroexpand(mod, Expr(Symbol("hygienic-scope"),
+                          _qualify_outer_reads(mod, _split_property_destructuring(ex)), mod))
 
 function _kernel_hygienic_source(source::Expr, names::Tuple, params, mod::Module)
     retained = ccall(:jl_generating_output, Cint, ()) == 0 && !_has_macrocall(source)

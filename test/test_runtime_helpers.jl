@@ -289,6 +289,45 @@ end
     @test (@inferred f(xs)) == [3.5, 4.5]
 end
 
+module Globals
+using ReactiveKernels
+g = 11.0
+h = 5.0
+end
+
+# Julia's macro hygiene alone reads a name that any `let` or loop of a function
+# binds as a local of the whole function.
+@testset "a `let` or loop that binds a global's name leaves other reads of it alone" begin
+    for (i, body) in enumerate((
+            :((let g = x; g end) + g),
+            :(g + (let g = x; g end)),
+            :((let g = g + x; g end) + g),
+            :((let; g = x; g + 1 end) + g),
+            :((let g = x, h = g; g + h end) + (let h = 2x; h end) + g * h),
+            :((let g = x; let g = g + 1; g end + g end) + g),
+            :((let (g, h) = (x, 2x); g * h end) + g - h),
+            :((let g = (; g = x); g.g end) + (; g).g),
+            :((let g = x; round(g; digits = 1) end) + g),
+            :((let x = 2x; x end) + x),
+            :(begin s = 0.0; for g in 1:3; s += g * x; end; s + g end),
+            :(begin s = 0.0; while s < x; g = 1.0; s += g; end; s + g end),
+            # A name the function itself assigns is its local everywhere.
+            :(begin y = (let g = x; g end); g = 2.0; y + g end),
+            # In and around a nested function.
+            :(sum(map(v -> (let g = v; g end) + g, [x, 2x]))),
+            :(sum(map(v -> (let; g = v; g end) + g, [x, 2x]))),
+            :((let g = x; sum(map(v -> v + g, [x, 2x])) end) + g),
+            :((let g = x; sum(map(g -> g + 1, [x, g])) end) + g)))
+        expected = Base.invokelatest(Core.eval(Globals, :(x -> $body)), 1.5)
+        @test compile_helper(:(f(x) = $body); mod = Globals)(1.5) === expected
+        runtime = KernelSpec(:(r(x::Float64) = begin y::Float64 = $body; return y end); mod = Globals)
+        @test prepare(runtime)(1.5) === expected
+        authored = Core.eval(Globals,
+            :(@kernel $(Symbol(:authored_, i))(x::Float64) = begin y::Float64 = $body; return y end))
+        @test Base.invokelatest(prepare(authored), 1.5) === expected
+    end
+end
+
 @testset "a nested function that shares a changing variable is refused" begin
     refusal(def; bindings...) = try
         compile_helper(def; mod = Provider, bindings = (; bindings...))
@@ -333,9 +372,12 @@ end
         message = refusal(def)
         @test message !== nothing && occursin(reason, message)
     end
-    # One name for a `let` block's own local and for a binding next to it.
+    # One name for a `let` block's own local and for a binding next to it, or for
+    # a global that a nested function reads.
     @test occursin("`s` is a local of one `let`",
                    refusal(:(f(x) = map(v -> (let; s = v; s end) + s, x)); s = 1.0))
+    @test occursin("`s` is a local of one `let`",
+                   refusal(:(f(x) = map(v -> (let; s = v; s end) + sum(w -> w + s, x), x))))
 end
 
 @testset "lexical values, defaults and unsupported definitions" begin

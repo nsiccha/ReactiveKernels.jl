@@ -5966,9 +5966,12 @@ Base.@nospecializeinfer function _plate_nested_native!(
             append!(kept, (cid => first(lane) for (cid, lane) in lanes))
         end
         region_pushdowns = region_lanes === nothing ? isempty(kept) : true
-        program, tables... = _lower_with_ops(q; recycle = kept, pushdowns = region_pushdowns,
-            outline = region_pushdowns, cell_slots, plate_lanes = region_lanes,
-            cell_have_types = _nested_cell_have_types(inner, q, atomic, callvalues))
+        # Each result by name: `program, tables... =` slices a tuple of untyped
+        # values, which widens with `similar` (construction_iteration.jl).
+        program, region_constants, region_callables, region_recipes =
+            _lower_with_ops(q; recycle = kept, pushdowns = region_pushdowns,
+                outline = region_pushdowns, cell_slots, plate_lanes = region_lanes,
+                cell_have_types = _nested_cell_have_types(inner, q, atomic, callvalues))
         arguments = Any[last(pair) for pair in kept]
         if region_lanes !== nothing
             arguments = Any[_lane_argument(program, last(pair)) for pair in kept]
@@ -5977,8 +5980,8 @@ Base.@nospecializeinfer function _plate_nested_native!(
         push!(regions, (; region.indices, ast = program, offset = length(runtime_ops),
                         inputs = q.have, outputs = q.want, slot_arguments = arguments,
                         slots = Symbol[slot for slot in arguments if slot isa Symbol]))
-        append!(runtime_ops, _table_ops(tables...))
-        append!(runtime_recipes, last(tables))
+        append!(runtime_ops, _table_ops(region_constants, region_callables, region_recipes))
+        append!(runtime_recipes, region_recipes)
     end
     T = types[canon_id(inner.graph, only(inner.want).id)]
     (; ast, offset, type = T, inputs = scalar.have, slots, slot_arguments, regions,
@@ -6575,9 +6578,12 @@ Base.@nospecializeinfer function _plate_late_split(
                                            require_concrete = false)
     type_guarded || return split(all_types)
     admitted = _plate_guarded_types(inner)
-    choices = map(inner.have, all_types) do v, T
-        T isa Type && isconcretetype(T) ? Any[T] :
-            Any[get(admitted, canon_id(inner.graph, v.id), Any[T])...]
+    # A loop, not `map` over a tuple of unknown length, which widens its result
+    # with `similar` (construction_iteration.jl).
+    choices = Vector{Any}[]
+    for (v, T) in _zip(inner.have, all_types)
+        push!(choices, T isa Type && isconcretetype(T) ? Any[T] :
+            Any[get(admitted, canon_id(inner.graph, v.id), Any[T])...])
     end
     # One split per combination: two types for each of up to four arguments.
     _combinations_within(choices, 16) || return split(all_types)

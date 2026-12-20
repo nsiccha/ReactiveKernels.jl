@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.171
+
+- A `let` or loop that binds the name of a module global no longer breaks other
+  reads of that global in the same recipe or helper: `(let g = x; g end) + g`
+  adds the global `g`. It raised `UndefVarError`. A nested function may now
+  also have such a `let` block assign the name, `(let; g = v; g end) + g`;
+  `compile_helper` refused it.
+- `jax_source` translates a tuple or named tuple that holds a function or a
+  type, `(f, b) = (abs, sum(xs))`, within a recipe, between recipes and in a
+  plate cell. It returned a module that Python could not import.
+- Loading CategoricalArrays after preparing a first model no longer makes Julia
+  compile part of the plate lowering again.
+
 ## 0.2.170
 
 Runtime recipes and `compile_helper` now build typed comprehensions,
