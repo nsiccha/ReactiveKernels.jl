@@ -46,7 +46,7 @@ end
 # for every lane. The unselected read receives a zero cotangent. No index
 # lies in an array without entries, which JAX refuses to index.
 const _JAX_GET = """
-def _rk_get(x: ArrayLike, index: tuple, default: ArrayLike, shape: tuple | None = None) -> Array:
+def _rk_get(x: ArrayLike, index: tuple, default: ArrayLike, shape: tuple | None = None) -> jax.Array:
     # Julia's `get(x, index, default)`: the entry at the one-based `index` where
     # it lies in `shape` (a padded array's valid sizes), else `default`.
     x = jnp.asarray(x)

@@ -22,6 +22,11 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.183
+
+- Python 3.12 can import `jax_source` modules that use `get(A, i, default)`
+  on numeric arrays. The helper now names its return type as `jax.Array`.
+
 ## 0.2.182
 
 - JAX modules exported with `runtime_checks = :nan` now offer
