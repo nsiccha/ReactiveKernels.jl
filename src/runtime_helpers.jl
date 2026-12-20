@@ -65,6 +65,32 @@ function _helper_unpack_scope(body, captures)
     body.args[2], merge(captures, (; fields...))
 end
 
+# A `KernelSpec` called by position looks its prepared kernel up in its graph on
+# every call, which inference cannot see through. A scope that only calls the
+# kernel holds the prepared one instead, as a lazy arm of a kernel does
+# (`_kernel_prepare_child`). Any other read, such as `child(; want = :y)` or
+# `map(child, xs)`, keeps the graph.
+_helper_capture(value, name, body) = value
+_helper_capture(spec::KernelSpec, name, body) =
+    _helper_only_calls(body, name) ? _kernel_direct_callable(spec) : spec
+
+# Whether `x` reads `name` only as the function of `name(a, ...)` or
+# `name.(a, ...)`.
+_helper_only_calls(x, name) = true
+_helper_only_calls(x::Symbol, name) = x !== name
+function _helper_only_calls(x::Expr, name)
+    operands = if Meta.isexpr(x, :call) && x.args[1] === name
+        x.args[2:end]
+    elseif Meta.isexpr(x, :., 2) && x.args[1] === name && Meta.isexpr(x.args[2], :tuple)
+        x.args[2].args
+    else
+        return all(a -> _helper_only_calls(a, name), x.args)
+    end
+    !isempty(operands) &&
+        !any(a -> a isa Expr && a.head in (:parameters, :kw, :(...)), operands) &&
+        all(a -> _helper_only_calls(a, name), operands)
+end
+
 # Each default and the body have their own lexical scope. In particular a
 # default can read an outer binding hidden in the body by a later argument.
 function _helper_record(params, body, mod, bindings)
@@ -85,7 +111,7 @@ function _helper_record(params, body, mod, bindings)
     constants = Tuple(n for n in names if getfield(bindings, n) isa Union{Module,Type})
     captures = NamedTuple{names}(map(names) do n
         value = getfield(bindings, n)
-        n in constants ? Val(value) : value
+        n in constants ? Val(value) : _helper_capture(value, n, body)
     end)
     arguments = Expr(:tuple, params...)
     native && (body = _constructor_lift(body, union!(own, names), mod, constants))
@@ -148,8 +174,11 @@ end
 
 # The source readers bind positional and keyword defaults in the same order
 # as native calls. Pass them the actual source records: both emitters already
-# know how to read their qualified bodies and per-instance capture fields.
-function _provided_source(f::_CompiledHelper{F,S}, types) where {F,S}
+# know how to read their qualified bodies and per-instance capture fields. A
+# kernel with keywords or defaults that a helper holds (`_helper_capture`) has
+# the same argument layout around its prepared kernel.
+function _provided_source(f::Union{_CompiledHelper{F,S},_KernelSignatureCallable{F,S}},
+                          types) where {F,S}
     p, k, mask, declared = S.parameters[1:4]
     n = length(types)
     n <= length(p) && all(mask[n+1:length(p)]) || return nothing

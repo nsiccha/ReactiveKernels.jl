@@ -2372,6 +2372,9 @@ function _mark_source_call_recursion!()
         which(Tuple{_IgnoredThrowFunction,Vararg{Any}}),
         methods(_kernel_source_call)...,
         methods(_ignored_throw_call)...,
+        _signature_call_methods(_KernelSignatureCallable)...,
+        _signature_call_methods(_CompiledHelper)...,
+        methods(_kernel_signature_invoke)...,
     ]
     for method in methods_to_mark
         method.recursion_relation = _source_call_recursion_well_founded

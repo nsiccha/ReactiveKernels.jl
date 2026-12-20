@@ -244,6 +244,22 @@ Base.copy(callable::_KernelSignatureCallable{<:_ScheduledBatchedKernel}) =
     _kernel_signature_invoke(callable, args, NamedTuple(kwargs))
 end
 
+# A helper that calls another helper, or a kernel with keywords or defaults,
+# runs the inner call through the wrapper methods of the outer one. Each
+# wrapper holds the callables it can call, so the nesting is well founded like
+# that of source operations (core.jl, `_mark_source_call_recursion!`). Without
+# this, inference widened the inner call to `Any` unless something had inferred
+# it before (snag `a-compiled-helpe-940f14ec`).
+_source_callable_type(::Type{<:Union{_KernelSignatureCallable,_CompiledHelper}}) = true
+
+# The methods one call of a wrapper runs: its positional method, its keyword
+# method and the body both of them share.
+function _signature_call_methods(@nospecialize(T::Type))
+    method = which(Tuple{T,Vararg{Any}})
+    Method[method, which(Tuple{typeof(Core.kwcall),NamedTuple,T,Vararg{Any}}),
+           methods(Base.bodyfunction(method))...]
+end
+
 inputs(callable::_KernelSignatureCallable) = inputs(callable.target)
 outputs(callable::_KernelSignatureCallable) = outputs(callable.target)
 code_expr(callable::_KernelSignatureCallable; kwargs...) = code_expr(callable.target; kwargs...)

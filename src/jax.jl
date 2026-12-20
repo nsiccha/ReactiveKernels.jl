@@ -10570,6 +10570,16 @@ function _jax_call_positional(ctx::_JaxContext, spec::KernelSpec, args::Vector{_
     _jax_call_positional(ctx, k, args)
 end
 
+# A prepared kernel with keyword arguments or defaults, as a runtime helper
+# holds the one it calls (`_helper_capture`): its signature's source around its
+# prepared kernel (`_provided_source`), which fills them as Julia does.
+function _jax_call_positional(ctx::_JaxContext, k::_KernelSignatureCallable, args::Vector{_PyVal})
+    v = _jax_traceable_call(ctx, k, args)
+    v === nothing && _jax_error("the kernel `", k.target, "` does not accept argument types ",
+        Tuple(_jax_argument_type(a) for a in args), _jax_where(ctx))
+    v
+end
+
 # A kernel object called with values (`lognormal(mu, s)`,
 # `gamma(; shape, scale)`): its `KernelObjectValue`, held while translating as
 # the record of its parameters behind the object itself, a structural first

@@ -22,6 +22,22 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.158
+
+- A helper built by `compile_helper` that calls another such helper infers the
+  same concrete type whichever of the two is inferred first. Before, the outer
+  one inferred `Any` unless the inner one had been inferred already, and
+  `prepare(...; type_stability = :error)` refused a kernel calling it. The same
+  holds for a kernel with keywords or defaults that calls another one.
+- A helper that only calls a bound `KernelSpec`, as in `child(x .* a)` or
+  `child.(xs)`, holds that kernel prepared when the helper is built, so the
+  call infers its type and no longer looks the kernel up on every call. A later
+  edit of the child's graph does not change the helper. A helper that uses the
+  kernel in any other way, such as `child(; want = :y)`, keeps the graph.
+- Such a helper exports more: `js_source` translates it, where it refused the
+  call for its `Any` result, and `jax_source`, `cpp_source` and `js_source`
+  translate a called kernel with keywords or defaults, given or omitted.
+
 ## 0.2.157
 
 - A comprehension whose entries read an array of number arrays, such as the rows

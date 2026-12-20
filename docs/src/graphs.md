@@ -118,6 +118,22 @@ center_row = compile_helper(def; mod = @__MODULE__, bindings = (; bound = abs))
 map(center_row, [[-2.0, 3.0], [-4.0]])
 ```
 
+A helper can call another helper or a kernel supplied in `bindings`. From
+ReactiveKernels 0.2.158 these calls are type stable. The outer helper holds a
+kernel it calls as prepared when the helper is built.
+
+```@example graphs
+shifted = compile_helper(:(shifted(x) = x .+ offset);
+                         mod = @__MODULE__, bindings = (; offset = 0.25))
+doubled = KernelSpec(:(doubled(x) = begin
+    y = 2 .* x
+    return y
+end); mod = @__MODULE__)
+both = compile_helper(:(both(x, a) = shifted(doubled(x .* a)));
+                      mod = @__MODULE__, bindings = (; shifted, doubled))
+both([1.0, -2.0], 3.0)
+```
+
 A nested function can assign its own locals, and so can the helper around it.
 From ReactiveKernels 0.2.151, `do` blocks with several statements work as in
 Julia:
