@@ -64,6 +64,20 @@ end
     total = sum(terms)
     return total
 end
+# Each intermediate has just one reader. The square root must be evaluated
+# even if no plate entry is read. The difference can stay lazy.
+@kernel weighted_difference(x::Vector{Float64}, z::Vector{Float64}) = begin
+    energy = x .* (x .+ abs.(z))
+    weight = sqrt.(energy)
+    curve = z .+ x .* (z .- x)
+    delta = curve .- z
+    shifted = delta .+ 0.25
+    terms = plate(weight, shifted) do a, b
+        a * b
+    end
+    total = sum(terms)
+    return total
+end
 # A composed value that is a plate's only lane is also its axis marker, which
 # gives the plate's buffer its container type and shape and reads no entry.
 @kernel single_lane(B::Matrix{Float64}, I::Vector{Int}, h::Vector{Float64},
@@ -137,6 +151,42 @@ function shared_B(B, I, h, y, a, phi)
 end
 const SHARED_HAVE = (:B, :I, :h, :y, :a, :phi)
 
+function weighted_bytes(k, r, g, x, z)
+    k(x, z)
+    ad_value_and_gradient!(r, g, x, z)
+    ((@allocated k(x, z)), (@allocated ad_value_and_gradient!(r, g, x, z)))
+end
+
+@testset "deep broadcast operands of a stored and a lazy reader" begin
+    spec = SharedCellFixture.weighted_difference
+    x, z = [0.2, 0.7, 1.5], [-0.5, 0.8, 1.1]
+    k = prepare_nonallocating(spec, x, z; have=(:x, :z), want=:total)
+    code = string(code_expr(k))
+    @test occursin(r"\benergy = __cache_apply__\(", code)
+    @test occursin(r"\bcurve = __cache_apply__\(", code)
+    @test occursin(r"\bdelta = ReactiveKernels\._cell_array_broadcast", code)
+    @test occursin(r"\bshifted = ReactiveKernels\._cell_array_broadcast", code)
+    r = prepare_ad(k, AutoEnzyme(mode=Enzyme.Reverse), x, z; active=:x,
+                   type_stability=:error, type_stability_level=:all)
+    for (a, b) in ((x, z), (reverse(x), -z), (Float64[], Float64[]),
+                   (repeat(x, 20), repeat(z, 20)), (x, z))
+        saved = copy(a), copy(b)
+        weight = sqrt.(a .* (a .+ abs.(b)))
+        delta = ((b .+ a .* (b .- a)) .- b) .+ 0.25
+        value = sum(weight .* delta)
+        gradient = delta .* (2 .* a .+ abs.(b)) ./ (2 .* weight) .+ weight .* (b .- 2 .* a)
+        g = similar(a)
+        @test k(a, b) ≈ value
+        @test first(ad_value_and_gradient!(r, g, a, b)) ≈ value
+        @test g ≈ gradient
+        @test weighted_bytes(k, r, g, a, b) == (0, 0)
+        @test g ≈ gradient
+        @test (a, b) == saved
+    end
+    @test_throws DomainError k([-0.5], [1.0])
+    @test_throws DimensionMismatch k(x, z[1:2])
+end
+
 @testset "a composed value two statements read fills one buffer" begin
     F = SharedCellFixture
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
@@ -197,7 +247,12 @@ end
     @test occursin("_plate_dependency_changed", code)
     @test occursin(r"\ba = ReactiveKernels\._cell_array_broadcast", code)
     @test occursin(r"\bb = ReactiveKernels\._cell_array_broadcast", code)
-    @test !occursin("_cell_broadcast_recipe", code)
+    # Only the three-level operand of `a` exceeds the fusion limit.
+    @test occursin(r"\bmu = __cache_apply__\(", code)
+    @test count("_cell_broadcast_recipe", code) == 1
+    scheduled_bytes(k, u, x, y, kappa) = (k(u, x, y, kappa);
+        @allocated k(u, x, y, kappa))
+    @test scheduled_bytes(k, 0.3, x, y, kappa) == 0
     allocating = prepare(F.scheduled_lanes)
     backend = AutoEnzyme(; mode=Enzyme.Reverse)
     for u in (-0.4, 0.0, 0.3)

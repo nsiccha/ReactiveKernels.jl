@@ -52,6 +52,57 @@ grad_bytes(r, g, x, ids) = (ad_value_and_gradient!(r, g, x, ids);
     @test nodes(code_expr(small), _ -> 1) == nodes(code_expr(large), _ -> 1)
 end
 
+square_shift(z) = z * z + z
+
+@testset "a linear read beside a nested broadcast over a temporary" begin
+    # Both the owned matrix and the gathered sibling depend on the active
+    # input, so reverse must accumulate into the same gradient through both.
+    spec = @kernel scaled_entries(x::Matrix{Float64}, ids::Vector{Int}) = begin
+        terms = vec(x .* x) .* exp.(cos.(x[1, ids]))
+        score = sum(terms)
+    end
+    x = [0.2 -1.0; 1.5 0.1]
+    ids = [2, 1, 1, 2]
+    have = (:x, :ids)
+    k = prepare_nonallocating(spec; have, want = :score)
+    @test columns(k) == 1
+    r = prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), x, ids; active = :x,
+                   type_stability = :error, type_stability_level = :all)
+    for (a, ii) in ((x, ids), (-x, reverse(ids)), (x, [1]),
+                    (zeros(1, 0), Int[]), (x, ids))
+        g = similar(a)
+        weight = exp.(cos.(a[1, ii]))
+        expected = sum(vec(a .* a) .* weight)
+        ref = reshape(2 .* vec(a) .* weight, size(a))
+        for i in eachindex(a)
+            j = ii[mod1(i, length(ii))]
+            t = a[1, j]
+            ref[1, j] -= a[i]^2 * exp(cos(t)) * sin(t)
+        end
+        @test k(a, ii) ≈ expected
+        value, dest = ad_value_and_gradient!(r, g, a, ii)
+        @test value ≈ expected
+        @test dest === g
+        @test g ≈ ref
+    end
+    @test grad_bytes(r, similar(x), x, ids) == 0
+    @test_throws DimensionMismatch k(x, [1, 2])
+    @test_throws BoundsError k(x, [1, 3, 1, 1])
+    small = prepare_nonallocating(spec, x; have, want = :score, bound = (; ids))
+    large = prepare_nonallocating(spec, repeat(x, 8, 1); have, want = :score,
+                                  bound = (; ids = repeat(ids, 8)))
+    @test columns(small) == columns(large) == 1
+    @test nodes(code_expr(small), _ -> 1) == nodes(code_expr(large), _ -> 1)
+
+    # A user function in the sibling broadcast keeps ordinary dispatch.
+    custom = @kernel shifted_entries(x::Matrix{Float64}, w::Vector{Float64}) = begin
+        terms = vec(x .* x) .* square_shift.(w)
+    end
+    c = prepare_nonallocating(custom; have = (:x, :w), want = :terms)
+    @test columns(c) == 0
+    @test c(x, x[1, ids]) == vec(x .* x) .* square_shift.(x[1, ids])
+end
+
 @testset "vec identity and storage" begin
     spec = @kernel matrix_and_vector(x::Matrix{Float64}) = begin
         a = x .* x
