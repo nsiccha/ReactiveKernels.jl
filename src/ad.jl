@@ -1620,6 +1620,59 @@ _ad_na_ports(ast) = map(ast.args[1].args[5:end]) do arg
     arg isa Expr && arg.head === :(::) ? arg.args[1] : arg
 end
 
+# Only a typed input that the program never rebinds has the declared type
+# at the gather. In particular, don't infer this from preparation exemplars.
+function _ad_na_gather_ports(signature, body)
+    rebound = _assigned_names!(Set{Symbol}(), body, _REBINDING_HEADS)
+    ports = Dict{Symbol,DataType}()
+    for arg in signature.args[5:end]
+        Meta.isexpr(arg, :(::), 2) || continue
+        name, T = arg.args
+        name isa Symbol && name ∉ rebound && T isa DataType && (ports[name] = T)
+    end
+    ports
+end
+
+# The walk has turned a read of inactive runtime data into a plain gather.
+# Keep the bounds check at that assignment, but read through the indices in
+# the next materialization. A single use and a closed numeric broadcast rule
+# out observing the vector, changing its inputs, or invoking custom dispatch
+# between the check and the read. Active gathers retain their ordered scatter,
+# and a folded gather is already a constant load.
+Base.@nospecializeinfer function _ad_na_gather_views!(stmts, signature, @nospecialize(ops),
+                                                      elided, active)
+    any(i -> ops[i] isa _GatherStep, elided) || return
+    body = Expr(:block, stmts...)
+    counts = _program_symbol_counts(body)
+    ports = _ad_na_gather_ports(signature, body)
+    for i in eachindex(stmts)
+        st = stmts[i]
+        Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
+        name, call = st.args
+        Meta.isexpr(call, :call, 4) && counts[name] == 2 || continue
+        j = _callable_slot(first(call.args))
+        j !== nothing && j in elided && ops[j] isa _GatherStep || continue
+        _, x, row, idx = call.args
+        row isa Int && x isa Symbol && idx isa Symbol && x ∉ active && idx ∉ active &&
+            get(ports, x, Any) <: Matrix{<:Base.IEEEFloat} &&
+            get(ports, idx, Any) === Vector{Int} || continue
+        fill = _nonalloc_next_call(stmts, i)
+        Meta.isexpr(fill, :call, 3) &&
+            first(fill.args) == GlobalRef(@__MODULE__, :_ad_na_materialize_loop!) || continue
+        bc = fill.args[3]
+        _sweep_broadcasted(bc) && _nonalloc_mentions(bc, name) || continue
+        safe = _nonalloc_numeric_broadcast(bc, ops) do a
+            a === name || a isa _NativeBroadcastNumber ||
+                (a isa Symbol && _nonalloc_linear_type(get(ports, a, nothing))) ||
+                (Meta.isexpr(a, :call, 2) && a.args[2] isa Symbol &&
+                 first(a.args) == GlobalRef(@__MODULE__, :_LinearColumn))
+        end
+        safe || continue
+        line = Expr(:call, GlobalRef(Base, :view), x, row, Colon())
+        stmts[i] = Expr(:(=), name, Expr(:call, GlobalRef(@__MODULE__, :_IndexGather), line, idx))
+    end
+end
+
 # Build the differentiated program for a `NonAllocatingKernel`: seed the
 # primal caches with the preparation exemplars, elide the cache steps that
 # cannot see the active input (storing caller-owned constant data into a
@@ -1679,11 +1732,11 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         "$(length(caches)) caches"))
     # Walked again while it finds a step written with active values that it
     # took as inactive; each walk marks more steps, of finitely many.
+    active_ports = Set{Symbol}(have_syms[i] for i in _ad_selector_indices(active_selector))
     written = Set{Int}()
     local cache_plan, fold_values, new_stmts
     while true
-        tainted = Set{Symbol}(
-            have_syms[index] for index in _ad_selector_indices(active_selector))
+        tainted = copy(active_ports)
         have_free = Set{Symbol}()
         cache_plan = _ADNASlots(written)
         fold_values = Any[]
@@ -1696,9 +1749,10 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
         issubset(cache_plan.writes, written) && break
         union!(written, cache_plan.writes)
     end
+    _ad_na_gather_views!(new_stmts, ast.args[1], ops, cache_plan.elided, active_ports)
     ad_caches = _ad_na_caches(kernel, cache_plan, expanded)
     if swept !== nothing && !plate_reverse
-        inactive = _runtime_call(setdiff, Set(have_syms), have_syms[_runtime_collect(_ad_selector_indices(active_selector))])::Set
+        inactive = _runtime_call(setdiff, Set(have_syms), active_ports)::Set
         _ad_ordered_columns!(new_stmts, swept.args[2].args, ops, inactive)
     end
     folded = Int[x.step for x in fold_values]
