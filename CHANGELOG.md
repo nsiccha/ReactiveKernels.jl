@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.177
+
+- `partition_footprint` follows fixed slices such as `a .* M[:, 1]` through
+  a reshape of a packed view. It counts only the selected column when
+  the reshape shares storage. A copy still reads the full block.
+
 ## 0.2.176
 
 - A `jax_source` module can now trace `id > 0 ? sum(R[id]) : fallback` when

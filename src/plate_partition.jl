@@ -811,10 +811,23 @@ _footprint_guarded(guard, kind, expr) = guard === nothing ? (kind, expr) :
 # Keep the read expression itself lazy: its view or row metadata may only be
 # bound inside the same nonempty region in the value lowering.
 function _footprint_entry(kind, expr)
+    kind === :reshape && return expr # the alias check decides the kind at run time
     kind === :conditional || return Expr(:tuple, QuoteNode(kind), expr)
     guard, inner_kind, inner_expr = expr
     Expr(:if, guard, _footprint_entry(inner_kind, inner_expr),
         Expr(:tuple, QuoteNode(:positions), Expr(:ref, Int)))
+end
+
+# Reshaping packed storage preserves linear positions. Check the actual
+# binding, since a typed local can turn a reshaped view into a dense copy.
+# Only forward positions for a known alias with the same linear indexing.
+function _footprint_reshape_entry(source, result, records)
+    source isa AbstractArray && firstindex(source) == 1 &&
+        ((result isa Base.ReshapedArray && parent(result) === source) ||
+         (source isa Array && result isa Array && _same_array_start(source, result))) ||
+        return (:whole, nothing)
+    positions = _footprint_positions(result, records)
+    positions === :whole ? (:whole, nothing) : (:positions, positions)
 end
 
 # A capture reads linear positions `v[q]` of a vector. Of any other array it may
@@ -870,6 +883,8 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
     guard = nothing
     record(cid, kind, expr) = push!(get!(() -> Tuple{Symbol,Any}[], reads, cid),
         _footprint_guarded(guard, kind, expr))
+    entries_for(cid) = Expr(:tuple, (_footprint_entry(k, e)
+        for (k, e) in get(reads, cid, Tuple{Symbol,Any}[]))...)
     # A view's reads are mapped at its binding: only a view whose value and
     # operands the body binds at its top level (not one a scan, a fused plate
     # or a branch arm absorbed) forwards its readers' positions.
@@ -903,20 +918,38 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                 mapping[view.params[s]] = Expr(:call, GlobalRef(Base, :LinearIndices), names[cid])
                 indexmap = _footprint_replace(view.native, mapping)
                 out = cidof(only(r.outputs))
-                entries = Expr(:tuple, (_footprint_entry(k, e)
-                    for (k, e) in get(reads, out, Tuple{Symbol,Any}[]))...)
+                entries = entries_for(out)
                 positions = view.declared_check === nothing ?
                     Expr(:call, GlobalRef(@__MODULE__, :_footprint_view_positions),
                         indexmap, names[out], entries) :
                     Expr(:call, GlobalRef(@__MODULE__, :_footprint_typed_view_positions),
                         raw, view.declared_check, indexmap, names[out], entries)
                 record(cid, :gathered, positions)
+            elseif f !== nothing && f.kind === :reshape && f.roles[s] === :reshape_source &&
+                    get(names, cid, nothing) in bound &&
+                    get(names, cidof(only(r.outputs)), nothing) in bound
+                out = cidof(only(r.outputs))
+                if any(entry -> first(entry) === :whole, get(reads, out, ()))
+                    record(cid, :whole, nothing)
+                else
+                    record(cid, :reshape, Expr(:call, GlobalRef(@__MODULE__, :_footprint_reshape_entry),
+                        names[cid], names[out], entries_for(out)))
+                end
             elseif literal !== nothing && first(literal) == s
                 record(cid, :literal, last(literal))
             else
                 constant = f === nothing ? nothing :
                     _footprint_constant(r, f, s, producers, cidof, slot)
-                constant === nothing && (constant = _footprint_inline_positions(r, s))
+                if constant === nothing
+                    inline = _footprint_inline_reads(r, s)
+                    if inline !== nothing
+                        for indices in inline.slices
+                            record(cid, :literal, indices)
+                        end
+                        isempty(inline.positions) && continue
+                        constant = inline.positions
+                    end
+                end
                 if constant !== nothing && cid == selected_cid
                     positions = Int[]
                     _footprint_selected_positions!(positions, last(selection), constant)
@@ -931,9 +964,7 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
         selection === nothing || port.name === first(selection) || continue
         selected = selection === nothing ? nothing : last(selection)
         cid = cidof(port)
-        records = Any[_footprint_entry(kind, expr)
-                      for (kind, expr) in get(reads, cid, Tuple{Symbol,Any}[])]
-        push!(entries, Expr(:tuple, QuoteNode(port.name), names[cid], Expr(:tuple, records...),
+        push!(entries, Expr(:tuple, QuoteNode(port.name), names[cid], entries_for(cid),
                             QuoteNode(selected)))
     end
     Expr(:call, GlobalRef(@__MODULE__, :_footprint_collect), Expr(:tuple, entries...))
@@ -1016,39 +1047,51 @@ end
 _footprint_literal_index(ex) = nothing
 
 # The positions a recipe computed whole reads of its input `s` when every read
-# of that input, however deep in the expression, selects literal linear
-# positions: `tanh.(view(u, 8:3:14))` (RKPPL's stacked LKJ edges), `f(u[3])`.
+# of that input, however deep in the expression, selects literal positions:
+# `tanh.(view(u, 8:3:14))`, `f(u[3])`, `a .* M[:, 2]`. Keep Cartesian indices
+# until the footprint runs, when the actual axes are known.
 # The reader of such a view may read all of it, never more, so this is a
 # structural read set; `nothing` when any read is bare, has another index, or
 # sits under a branch, whose inactive arm may hold an invalid literal.
-function _footprint_inline_positions(r::Recipe, s::Int)
+function _footprint_inline_reads(r::Recipe, s::Int)
     analyzed = _cell_native(r)
     analyzed === nothing && return nothing
     native, params, mod = analyzed
     source = params[s]
     positions = Int[]
+    slices = Tuple[]
     function walk(ex)
         ex isa Symbol && return ex !== source
         ex isa Expr || return true
         ex.head in _CELL_PLAIN_HEADS && !(ex.head in (:if, :&&, :||)) || return false
-        target, index = if ex.head === :ref && length(ex.args) == 2
-            ex.args[1], ex.args[2]
-        elseif ex.head === :call && length(ex.args) == 3 &&
+        indices = if ex.head === :ref && length(ex.args) >= 2 && ex.args[1] === source
+            ex.args[2:end]
+        elseif ex.head === :call && length(ex.args) >= 3 && ex.args[2] === source &&
                 !_native_callee_shadowed(ex.args[1], params) &&
                 _cell_binding(ex.args[1], mod) in (Base.view, Base.getindex)
-            ex.args[2], ex.args[3]
+            ex.args[3:end]
         else
-            nothing, nothing
+            return all(walk, ex.args)
         end
-        if target === source
-            selected = _footprint_literal_index(index)
+        if length(indices) == 1
+            selected = _footprint_literal_index(only(indices))
             selected === nothing && return false
             append!(positions, selected)
-            return true
+        else
+            all(i -> _cell_free_of(i, params), indices) || return false
+            slice = _cell_gather_tail(indices, mod)
+            slice === nothing && return false
+            push!(slices, slice)
         end
-        all(walk, ex.args)
+        true
     end
-    walk(native) && !isempty(positions) ? positions : nothing
+    walk(native) && !(isempty(positions) && isempty(slices)) ? (; positions, slices) : nothing
+end
+
+# Locality and prefix planning require known linear positions before execution.
+function _footprint_inline_positions(r::Recipe, s::Int)
+    reads = _footprint_inline_reads(r, s)
+    reads === nothing || !isempty(reads.slices) ? nothing : reads.positions
 end
 
 # ----------------------------------------------------------- shared prefix
@@ -1230,7 +1273,7 @@ function _footprint_positions(port, records::Tuple)
         elseif kind in (:gathered, :positions)
             append!(positions, _cell_partition_positions(read))
         elseif kind === :literal
-            push!(positions, LinearIndices(port)[read...])
+            _footprint_append!(positions, LinearIndices(port)[read...])
         else
             throw(ArgumentError("unknown footprint read kind $kind"))
         end
