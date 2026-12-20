@@ -218,4 +218,92 @@ end
     @test destination ≈ literal_gradient(args...) atol = 1e-10
     @test (@allocated ad_value_and_gradient!(ad, destination, u)) <= 4096
 end
+
+# Mix the channels of selected palette entries, with independent gains
+# on the channels and a different filter at each output pixel.
+@kernel function mix_channels(palette::Matrix{Float64}, pixels::Vector{Int},
+                              filters::Matrix{Float64}, gains::Vector{Float64})
+    mixed = sum(filters .* (palette[pixels, :] .* gains'); dims=2)
+    return mixed
+end
+@kernel function mix_energy(palette::Matrix{Float64}, pixels::Vector{Int},
+                            filters::Matrix{Float64}, gains::Vector{Float64})
+    mixed = vec(sum((palette[pixels, :] .* transpose(gains)) .* filters; dims=2))
+    energy = sum(abs2, mixed)
+    return energy
+end
+@kernel function mix_twice(palette::Matrix{Float64}, pixels::Vector{Int},
+                           filters::Matrix{Float64}, gains::Vector{Float64})
+    picked = palette[pixels, :]
+    mixed = sum(filters .* (picked .* gains'); dims=2)
+    return mixed, picked
+end
+
+function palette_case(n, k)
+    palette = [cos(2i + j) for i in 1:5, j in 1:k]
+    pixels = [mod1(3i + 1, 4) for i in 1:n]
+    filters = [sin(i - 3j) for i in 1:n, j in 1:k]
+    gains = cos.(1:k)
+    (palette, pixels, filters, gains)
+end
+literal_mix(p, ids, f, g) = sum(f .* (p[ids, :] .* g'); dims=2)
+
+@testset "a nested broadcast reads selected rows directly into the sum" begin
+    args = palette_case(7, 3)
+    mix = prepare_nonallocating(mix_channels, args...)
+    @test occursin("_GatheredRows", string(code_expr(mix)))
+    for (n, k) in ((7, 3), (0, 3), (6, 0), (1, 257), (5, 1), (1024, 17))
+        p, ids, f, g = palette_case(n, k)
+        @test mix(p, ids, f, g) == literal_mix(p, ids, f, g)
+        reverse!(ids)
+        @test mix(p, ids, f, g) == literal_mix(p, ids, f, g)
+    end
+    wide = palette_case(1024, 17)
+    @test (@allocated mix(wide...)) <= 1024
+    @test program_text(prepare_nonallocating(mix_channels, wide...)) == program_text(mix)
+    p, ids, f, g = args
+    bound = prepare_nonallocating(mix_channels, p; bound = (; pixels = ids, filters = f, gains = g))
+    @test occursin("_GatheredRows", string(code_expr(bound)))
+    @test bound(p) == literal_mix(args...)
+    @test mix(p, [2], f, g) == literal_mix(p, [2], f, g)
+    @test_throws DimensionMismatch mix(p, ids[2:end], f, g)
+    @test_throws BoundsError mix(p, [0], f, g)
+    @test_throws BoundsError mix(p[:, 1:0], [6], f[:, 1:0], Float64[])
+
+    # Reuse the result as a source of the next call, with and without a gather.
+    p, ids, f, g = palette_case(5, 1)
+    old = mix(p, ids, f, g)
+    saved = copy(old)
+    @test mix(old, ids, f, g) == literal_mix(saved, ids, f, g)
+    @test old == saved
+    old = mix(p, ids, f, g)
+    saved = copy(old)
+    @test mix(p, ids, old, g) == literal_mix(p, ids, saved, g)
+    @test old == saved
+
+    p, ids, f, g = args
+    both = prepare_nonallocating(mix_twice, args...)
+    @test !occursin("_GatheredRows", string(code_expr(both)))
+    @test both(args...) == (literal_mix(args...), p[ids, :])
+end
+
+@testset "reverse through selected rows and channel gains" begin
+    args = palette_case(127, 41)
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    active = (:palette, :gains)
+    ordinary = prepare_ad(prepare(mix_energy), backend, args...; active)
+    kernel = prepare_nonallocating(mix_energy, args...)
+    @test occursin("_GatheredRows", string(code_expr(kernel)))
+    reverse = prepare_ad(kernel, backend, args...; active)
+    p, ids, f, g = args
+    dest = (similar(p), similar(g))
+    for point in (args, (p .+ 0.1, reverse!(copy(ids)), f, 2 .* g))
+        value, gradient = ad_value_and_gradient(ordinary, point...)
+        actual, _ = ad_value_and_gradient!(reverse, dest, point...)
+        @test actual ≈ value
+        @test dest[1] ≈ gradient[1]
+        @test dest[2] ≈ gradient[2]
+    end
+    @test (@allocated ad_value_and_gradient!(reverse, dest, args...)) <= 4096
+end
 end

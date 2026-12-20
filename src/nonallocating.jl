@@ -252,6 +252,17 @@ struct _RowReduceStep{F,D}
 end
 @inline (op::_RowReduceStep)(A) = op.f(A; dims = op.dims)
 
+# The entries for a fused sum are still a broadcast when the reduction
+# receives them. A fresh destination follows the same path as a reused one.
+struct _RowSumEntries{B}
+    bc::B
+end
+@inline function (op::_RowReduceStep{typeof(sum)})(entries::_RowSumEntries)
+    b = entries.bc
+    out = Matrix{_sweep_eltype(b)}(undef, length(first(axes(b))), 1)
+    _sum_columns!(out, b)
+end
+
 """
 Running sum or product along a preparation-constant axis (`cumsum`/`cumprod`
 with a literal `dims` keyword). Keep that axis in the type so the allocating
@@ -424,6 +435,60 @@ end
 # scan that writes over either reads a copy.
 Base.dataids(g::_IndexGather) = (Base.dataids(g.x)..., Base.dataids(g.idx)...)
 Base.unaliascopy(g::_IndexGather) = _IndexGather(Base.unaliascopy(g.x), Base.unaliascopy(g.idx))
+
+# A checked read of x[rows, :] inside a single-use row sum. Keep the
+# original bounds check at the gather, even for an empty column axis.
+struct _GatheredRows{T,X<:AbstractMatrix{T}} <: AbstractMatrix{T}
+    x::X
+    rows::Vector{Int}
+    @inline function _GatheredRows(x::X, rows::Vector{Int}, ::Colon) where {T,X<:AbstractMatrix{T}}
+        _indices_in_bounds(rows, 1, size(x, 1)) || throw(BoundsError(x, (rows, :)))
+        new{T,X}(x, rows)
+    end
+end
+Base.size(g::_GatheredRows) = (length(g.rows), size(g.x, 2))
+Base.dataids(g::_GatheredRows) = (Base.dataids(g.x)..., Base.dataids(g.rows)...)
+@inline _into_aliases(dst, g::_GatheredRows, seen) = _into_aliases(dst, (g.x, g.rows), seen)
+Base.@propagate_inbounds Base.getindex(g::_GatheredRows, i::Int, j::Int) = g.x[g.rows[i], j]
+
+# Like the broadcast fill, visit columns in storage order, with a row
+# vector's entry loaded once per column. A reshaped contiguous view also
+# admits linear reads. Repeated row numbers scatter in reverse storage
+# order, just as in the separate gather's derivative.
+struct _GatheredColumn{X}
+    x::X
+    rows::Vector{Int}
+    offset::Int
+end
+@inline _ad_na_column_operand(dest, ax, g::_GatheredRows) =
+    axes(g) == ax && !Base.mightalias(dest, g)
+@inline _ad_na_column(g::_GatheredRows, J, sizes) =
+    _GatheredColumn(g.x, g.rows, (J[1] - 1) * size(g.x, 1))
+Base.@propagate_inbounds _direct_at(c::_GatheredColumn, i) = c.x[c.offset + c.rows[i]]
+
+@inline function _sum_columns!(out::Matrix{T}, bc) where {T}
+    ax = axes(bc)
+    sizes = map(length, ax)
+    # A single row can take Base's pairwise path. Preserve its order.
+    sizes[1] == 1 && return sum!(out, Base.Broadcast.materialize(bc))
+    fill!(out, zero(T))
+    # Singleton expansion can change between calls. Use Base's broadcast
+    # indices then, still visiting each entry once in storage order.
+    if !_ad_na_column_operands(out, ax, bc.args)
+        @inbounds for I in CartesianIndices(ax)
+            out[I[1]] += Base.Broadcast._broadcast_getindex(bc, I)
+        end
+        return out
+    end
+    @inbounds for j in 1:sizes[2]
+        cell = _ad_na_column(bc, (j,), sizes)
+        for i in 1:sizes[1]
+            out[i] += _direct_at(cell, i)
+        end
+    end
+    out
+end
+
 # A running scan of an index gather it reads lazily (`_AccumulateStep` above).
 @inline (op::_AccumulateStep)(g::_IndexGather) = op(copy(g))
 
@@ -4567,6 +4632,69 @@ function _sweep_scalar_type(cache, @nospecialize(S))
     end
 end
 
+# Only reads of plain numerical data and scalar arithmetic may move
+# through the gather. In particular, a call or an overloaded index could
+# mutate the source before the lazy read. Match the lowered broadcast
+# tree, preserving its nesting and the operand order of every call.
+function _row_sum_operand(ex, rows, typed, definitions, constants, ops)
+    if _sweep_broadcasted(ex)
+        _nonalloc_callee(ex.args[2], ops) isa _NativeBroadcastArithmetic || return false
+        return all(a -> _row_sum_operand(a, rows, typed, definitions, constants, ops),
+                   @view ex.args[3:end])
+    end
+    ex === rows && return true
+    f = Meta.isexpr(ex, :call, 2) ? _nonalloc_callee(ex.args[1], ops) : nothing
+    row = f === adjoint || f === transpose
+    arg = row ? ex.args[2] : ex
+    arg isa Union{Symbol,Number} || return false
+    T = _nonalloc_static_type(arg, typed, definitions, constants, ops)
+    T isa DataType && isconcretetype(T) || return false
+    row && return T <: Vector{<:Base.IEEEFloat}
+    T <: Union{Base.IEEEFloat,Base.BitInteger,Vector{<:Base.IEEEFloat},Matrix{<:Base.IEEEFloat}}
+end
+
+# Fuse adjacent steps in the common body, before the primal-only row
+# sweeps. The gather checks its indices in place. Both it and the
+# broadcast stay lazy until the reduction. Retain the sum's original
+# destination (including its cached vec header), so the AD program sees
+# the same column order without either matrix or its shadow.
+function _nonalloc_row_sums!(prog, typed, definitions, constants, stmts, uses)
+    single(n) = haskey(definitions, n) && get(uses.reads, n, 0) == 1 &&
+        !haskey(uses.aliases, n) && !(n in uses.queries)
+    for (i, stmt) in pairs(stmts)
+        if Meta.isexpr(stmt, :block)
+            _nonalloc_row_sums!(prog, typed, definitions, constants, stmt.args, uses)
+            continue
+        end
+        i >= 3 && Meta.isexpr(stmt, :(=), 2) || continue
+        call = stmt.args[2]
+        j = _nonalloc_step_index(call, length(prog.ops))
+        j !== nothing && prog.ops[j] === _RowReduceStep(sum, 2) || continue
+        gather, product = stmts[i-2], stmts[i-1]
+        Meta.isexpr(gather, :(=), 2) && Meta.isexpr(product, :(=), 2) || continue
+        rows, getrows = gather.args
+        values = product.args[1]
+        rows isa Symbol && values isa Symbol && call.args[4] === values &&
+            single(rows) && single(values) || continue
+        g = _nonalloc_step_index(getrows, length(prog.ops))
+        link = _sweep_link(prog, product)
+        g !== nothing && prog.ops[g] === _GatherStep() && length(getrows.args) == 6 &&
+            link !== nothing && link.kind === :broadcast || continue
+        x, idx, tail = getrows.args[4:end]
+        kind(a) = _nonalloc_static_type(a, typed, definitions, constants, prog.ops)
+        X = kind(x)
+        X isa DataType && X <: _NativeMatrix && eltype(X) <: Base.IEEEFloat &&
+            kind(idx) === Vector{Int} && kind(tail) === Colon || continue
+        bc = only(link.args)
+        _nonalloc_mentions(bc, rows) &&
+            _row_sum_operand(bc, rows, typed, definitions, constants, prog.ops) || continue
+        gather.args[2] = Expr(:call, GlobalRef(@__MODULE__, :_GatheredRows), x, idx, tail)
+        product.args[2] = Expr(:call, GlobalRef(@__MODULE__, :_RowSumEntries),
+                               Expr(:call, GlobalRef(Base.Broadcast, :instantiate), bc))
+        prog.caches[g] = prog.caches[link.step] = nothing
+    end
+end
+
 """
     _nonalloc_sweeps!(prog, types, recipes, constants, body, expanded)
 
@@ -4605,7 +4733,10 @@ axes are fixed by preparation.
 function _nonalloc_sweeps!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
                            constants, body::Expr, expanded)
     # A broadcast only extends a sweep. Most programs have no starting link.
-    any(op -> op isa _AccumulateStep || op isa _ConcatenateStep, prog.ops) || return body
+    sweeps = any(op -> op isa _AccumulateStep || op isa _ConcatenateStep, prog.ops)
+    sums = any(op -> op === _RowReduceStep(sum, 2), prog.ops) &&
+           any(op -> op === _GatherStep(), prog.ops)
+    sweeps || sums || return body
     definitions = _nonalloc_table_definitions(body)
     step_types = Dict{Symbol,Any}()
     for (name, rhs) in definitions
@@ -4618,6 +4749,8 @@ function _nonalloc_sweeps!(prog::_StepProgram, types::Dict{Symbol,Any}, recipes,
             aliases = Dict{Symbol,Vector{Symbol}}())
     _sweep_uses!(uses..., body, definitions, prog.ops)
     typed = merge(step_types, types)
+    sums && _nonalloc_row_sums!(prog, typed, definitions, constants, body.args, uses)
+    sweeps || return body
     destinations = Dict{Int,Int}()
     swept = copy(body)
     _nonalloc_sweep_block!(prog, typed, recipes, constants, swept.args,

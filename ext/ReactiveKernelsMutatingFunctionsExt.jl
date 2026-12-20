@@ -1137,6 +1137,23 @@ end
     cache
 end
 
+# A fused sum can reuse its result only when no entry reads that storage.
+# As for _MaterializeStep, register the fixed form directly. Forwarding
+# the broadcast through the generic wrapper cost a full matrix shadow.
+@inline function MutatingFunctions.apply!!(cache::Matrix{T},
+        op::ReactiveKernels._RowReduceStep{typeof(sum)},
+        entries::ReactiveKernels._RowSumEntries) where {T}
+    MutatingFunctions.apply_fixed!!(cache, op, entries)
+end
+@inline function MutatingFunctions.apply_fixed!!(cache::Matrix{T},
+        op::ReactiveKernels._RowReduceStep{typeof(sum)},
+        entries::ReactiveKernels._RowSumEntries) where {T}
+    b = entries.bc
+    size(cache) == (length(first(axes(b))), 1) && ReactiveKernels._sweep_eltype(b) === T &&
+        !ReactiveKernels._into_aliases(cache, b.args) || return op(entries)
+    ReactiveKernels._sum_columns!(cache, b)
+end
+
 # The first stage of `logsumexp(A; dims)`, one pass to pairs
 # (`ReactiveKernels._LogSumExpPass`), refilled in an owned array of the same
 # shape and pair type; anything else reseeds through the twin.
