@@ -2235,6 +2235,16 @@ end
     @test buffer == [3.0, 3.0, 3.0]
     @test ReactiveKernels._ad_na_arith_loop!(slot, -, [1.0, 1.0], [2.0, 2.0]) == [-1.0, -1.0]
     @test slot[] === buffer
+
+    # Ordinary apply!! may resize a vector when copying a view. Its shadow
+    # keeps the seeded length, so the differentiated call must leave it intact.
+    source = collect(1.0:5.0)
+    @test driver(slot, copy, view(source, 2:4)) === buffer
+    @test buffer == [2.0, 3.0, 4.0]
+    longer = driver(slot, copy, view(source, 2:5))
+    @test longer == [2.0, 3.0, 4.0, 5.0]
+    @test slot[] === buffer
+    @test buffer == [2.0, 3.0, 4.0]
 end
 
 # The differentiated program's broadcast loop reads operands of the

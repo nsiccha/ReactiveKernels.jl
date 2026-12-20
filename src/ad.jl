@@ -841,9 +841,8 @@ end
     return f(args...)
 end
 
-# A matrix plus a `UniformScaling` (`K + sigma * I`) fills the cache as the
-# primal step does (`_uniform_add_into!`), not through `A + J`, which would
-# allocate the matrix and its shadow on every gradient.
+# Filling the cache for a matrix plus a `UniformScaling` (`K + sigma * I`)
+# avoids allocating the matrix and its shadow on every gradient.
 @inline _ad_na_arith_loop!(slot::Base.RefValue, ::typeof(+), A::Matrix,
                            J::UniformScaling) = _uniform_add_into!(slot[], A, J)
 

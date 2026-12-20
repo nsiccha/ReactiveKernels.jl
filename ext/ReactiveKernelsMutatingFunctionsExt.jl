@@ -813,25 +813,6 @@ end
         row += rows
     end for a in ReactiveKernels._operand_fields(args)]..., :cache)
 
-# A square dense matrix plus a `UniformScaling` (`K + sigma * I`), into a
-# matching cache (`ReactiveKernels._uniform_add_into!`).
-@inline MutatingFunctions.apply!!(cache::Matrix{T}, ::typeof(+), A::Matrix{T},
-        J::LinearAlgebra.UniformScaling) where {T} =
-    ReactiveKernels._uniform_add_into!(cache, A, J)
-
-# The unary minus of a dense array is its elementwise negation
-# (`broadcast_preserving_zero_d(-, A)`, `abstractarraymath.jl`), so into a
-# cache of the operand's own type and shape `broadcast!` computes the same
-# values with no temporary. An operand whose negation has another element
-# type (`Bool`) never meets such a cache, and a structured array or a view
-# keeps the allocating call, as MutatingFunctions' two-operand forms do.
-@inline function MutatingFunctions.apply!!(
-        cache::Array{T,N}, ::typeof(-), a::Array{T,N}) where {T,N}
-    isconcretetype(T) && axes(cache) == axes(a) || return -a
-    Base.Broadcast.broadcast!(-, cache, a)
-    cache
-end
-
 # A concatenation into an empty slot, and an `hcat` of operands the block copy
 # below does not cover, return the step's own result, as MutatingFunctions'
 # generic methods do. Those splat the operands, which Julia dispatches at run
@@ -897,23 +878,6 @@ const _BufferedHcatOperand = Union{ReactiveKernels._NativeCatOperand,
     ReactiveKernels._native_hcat_copy!(cache, height, 0, args)
 end
 
-# `permutedims` of a dense matrix: each entry copied to its transposed place,
-# which is what Base's `permutedims(A)` computes into its fresh result.
-# Another element type or shape, or an argument that may share memory with
-# the cache, returns the call's own result. A vector's `permutedims` gets no
-# method here: Base returns it reshaped to one row, sharing the vector's
-# memory, so a slot seeded with that first result would be the caller's
-# vector, which a later call would overwrite.
-@inline function MutatingFunctions.apply!!(cache::Matrix{T}, ::typeof(permutedims),
-        A::ReactiveKernels._NativeMatrix) where {T}
-    eltype(A) === T && size(cache) == reverse(size(A)) &&
-        !Base.mightalias(cache, A) || return permutedims(A)
-    for j in axes(A, 2), i in axes(A, 1)
-        @inbounds cache[j, i] = A[i, j]
-    end
-    cache
-end
-
 # `vcat` of numbers and dense vectors of the cache's element type into a vector cache:
 # the operands' rows in order, through the native body's unrolled copy
 # (`_native_vcat_copy!`) rather than a loop over the operand tuple, whose
@@ -929,20 +893,6 @@ end
     length(cache) == n || return ReactiveKernels._operands_call(op.f, args)
     ReactiveKernels._lane_vcat_aliases(cache, args) && return ReactiveKernels._operands_call(op.f, args)
     ReactiveKernels._native_vcat_copy!(cache, n, 0, args)
-end
-
-# `copy` of a contiguous view of a vector, as RKPPL reads each scalar layout
-# entry (`copy(view(unconstrained, i:i))`): the same values through the native
-# body's element copy. Base's generic `copyto!` from a view iterates paired
-# index ranges whose state native Enzyme reverse records on its tape on every
-# gradient call (144 B per copy). A cache of another length or one that may
-# share memory with the view takes the step's own result.
-@inline function MutatingFunctions.apply!!(
-        cache::Vector{T}, ::typeof(copy),
-        A::ReactiveKernels._NativeVectorView) where {T}
-    eltype(A) === T && length(cache) == length(A) || return copy(A)
-    Base.mightalias(cache, A) && return copy(A)
-    ReactiveKernels._native_vcat_copy!(cache, length(cache), 0, (A,))
 end
 
 # The native body's `vcat` of numbers and dense vectors (`_native_vcat`), the

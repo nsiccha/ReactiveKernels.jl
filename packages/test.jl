@@ -1,4 +1,4 @@
-using Pkg
+using Pkg, Test
 
 const EXAMPLE_PACKAGES = (
     "ReactiveKernelsDistributionKernels",
@@ -20,6 +20,10 @@ function selected_packages(args)
             if package ∉ excluded]
 end
 
-for package in selected_packages(ARGS)
-    Pkg.test(package; coverage = false)
+@testset "Example packages" begin
+    @testset "$package" for package in selected_packages(ARGS)
+        Pkg.test(package; coverage = false)
+    end
+    # Load all extension triggers only after the package subprocesses finish.
+    isempty(ARGS) && include("test_piracies.jl")
 end
