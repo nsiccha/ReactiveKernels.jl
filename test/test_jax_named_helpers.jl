@@ -15,6 +15,9 @@ Square of `x` times `s`.
 """
 named_scaled_square(x, s) = s * x^2
 
+"For integers, raise `x` to power $(1 + 1) before scaling."
+named_scaled_square(x::Integer, s::Integer) = s * x^2
+
 """
     named_clipped(x, lo)
 
@@ -81,12 +84,33 @@ end
 pydefs(text) = [m[1] for m in eachmatch(r"(?m)^def (\w+)\(", text)]
 docstring(text, name) = split(split(text, "def " * name * "(")[2], "\"\"\"")[2]
 
+@testset "a script exports documented helpers before loading REPL" begin
+    # The test runner can already have loaded REPL, which supplies the
+    # interactive doc lookup on recent Julia versions.
+    script = raw"""
+        using ReactiveKernels
+        @kernel draw(key::Int64, position::Int64) = begin
+            z = random_normal(random_fold(key, position), 0)
+        end
+        src = jax_source(draw)
+        @assert occursin("A standard normal draw", src.text)
+
+        using REPL
+        # Looking up help caches rendered Markdown on the docstring.
+        Base.Docs.doc(random_normal)
+        @assert jax_source(draw).text == src.text
+        """
+    cmd = `$(Base.julia_cmd()) --startup-file=no --compile=min --project=$(Base.active_project()) -e $script`
+    @test success(pipeline(cmd; stdout = stdout, stderr = stderr))
+end
+
 @testset "a plain helper is a named, documented function" begin
     types = (; x = Float64, s = Float64, lo = Float64)
     src = jax_source(named_toy; have = (:x, :s, :lo), want = :v, types)
     text = src.text
     @test occursin("def named_scaled_square(x: ArrayLike, s: ArrayLike) -> jax.Array:", text)
-    @test occursin("Square of `x` times `s`.", docstring(text, "named_scaled_square"))
+    @test occursin("Square of `x` times `s`.\n\n    For integers, raise `x` to power 2 before scaling.",
+                   docstring(text, "named_scaled_square"))
     @test occursin("def named_clipped(x: ArrayLike, lo: ArrayLike)", text)
     @test occursin("named_scaled_square(x, s)", split(text, "def kernel(")[2])
     @test count(==("named_scaled_square"), pydefs(text)) == 1

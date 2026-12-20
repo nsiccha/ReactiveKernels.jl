@@ -11208,6 +11208,41 @@ function _jax_has_scan_read(ctx, v::_PyVal)
     false
 end
 
+# Base.Docs.doc needs the REPL on recent Julia versions. Use the authored
+# text even when the REPL has already cached a Markdown rendering in .object.
+function _jax_doc_text(doc::Base.Docs.DocStr)
+    isempty(doc.text) && return string(doc.object)
+    io = IOBuffer()
+    for part in doc.text
+        # Packages can supply a formatter for their interpolated values.
+        if applicable(Base.Docs.formatdoc, io, doc, part)
+            Base.Docs.formatdoc(io, doc, part)
+        else
+            print(io, part)
+        end
+    end
+    String(take!(io))
+end
+
+function _jax_helper_doc(f, julia_name)
+    binding = Base.Docs.Binding(parentmodule(typeof(f)), julia_name)
+    docs = String[]
+    for m in Base.Docs.modules
+        metadata = Base.Docs.meta(m; autoinit = false)
+        metadata === nothing && continue
+        group = get(metadata, binding, nothing)
+        group === nothing && continue
+        if isempty(docs)
+            custom = Base.Docs.getdoc(f, Union{})
+            custom === nothing || return string(custom)
+        end
+        for sig in group.order
+            push!(docs, rstrip(_jax_doc_text(group.docs[sig])))
+        end
+    end
+    isempty(docs) ? nothing : join(docs, "\n\n")
+end
+
 function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin, hint = nothing)
     # Integer provenance and history access proofs refer to the surrounding
     # loop/scan. Keep those helpers lexically nested so the scan can still
@@ -11260,13 +11295,9 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         laned = running !== nothing && occursin(Regex("\\b" * running * "\\b"), text)
         laned && push!(params, running)
         append!(params, bounds)
-        binding = Base.Docs.Binding(parentmodule(typeof(f)), julia_name)
-        documented = any(Base.Docs.modules) do m
-            metadata = Base.Docs.meta(m; autoinit = false)
-            metadata !== nothing && haskey(metadata, binding)
-        end
         quantity = hint === nothing ? julia_name : lstrip(name, '_')
-        doc = documented ? string(Base.Docs.doc(f)) : "Compute `$quantity` " * origin * "."
+        doc = _jax_helper_doc(f, julia_name)
+        doc === nothing && (doc = "Compute `$quantity` " * origin * ".")
         signature = [n * ": ArrayLike" for n in params]
         lines = ["def " * name * "(" * join(signature, ", ") * ") -> " *
                  (_jax_plain_function_result(v) ?
