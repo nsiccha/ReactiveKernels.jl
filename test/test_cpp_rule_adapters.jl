@@ -148,6 +148,126 @@ const S = 1.3
 emit(runtime, name) = cpp_source(adapter_model; have = (:q, :w, :s), want = :lp,
                                  name, runtime)
 
+# Cuts whose conditionals assign a local first in each arm. The primal, the
+# staged primal and the reverse cut each have one.
+# y = s * x^2 for x > 0, else 3x. x̄ = 2 s ȳ x or 3 ȳ, s̄ = ȳ x^2 or 0.
+@kernel adapter_branch_graph(x::Float64, s::Float64, ybar::Float64) = begin
+    y::Float64 = begin
+        if x > 0.0
+            v = x * x
+            w = s
+        else
+            v = x
+            w = 3.0
+        end
+        v * w
+    end
+    x_bar::Float64 = begin
+        if x > 0.0
+            d = 2.0 * s * x
+        else
+            d = 3.0
+        end
+        d * ybar
+    end
+    s_bar::Float64 = begin
+        if x > 0.0
+            e = x * x
+        else
+            e = 0.0
+        end
+        e * ybar
+    end
+end
+const adapter_branch = derivative_rule(adapter_branch_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar, s = :s_bar), name = :adapter_branch)
+@kernel adapter_branch_model(q::Vector{Float64}, s::Float64) = begin
+    lp = begin
+        acc = 0.0
+        for i in 1:length(q)
+            acc += adapter_branch(q[i], s)
+        end
+        acc
+    end
+end
+# The same for a vector result, whose functions are built separately.
+@kernel adapter_branch_vector_graph(x::Vector{Float64}, ybar::Vector{Float64}) = begin
+    y::Vector{Float64} = begin
+        out = zeros(length(x))
+        for i in 1:length(x)
+            if x[i] > 0.0
+                v = x[i] * x[i]
+            else
+                v = 3.0 * x[i]
+            end
+            out[i] = v
+        end
+        out
+    end
+    x_bar::Vector{Float64} = begin
+        g = zeros(length(x))
+        for i in 1:length(x)
+            if x[i] > 0.0
+                d = 2.0 * x[i]
+            else
+                d = 3.0
+            end
+            g[i] = d * ybar[i]
+        end
+        g
+    end
+end
+const adapter_branch_vector = derivative_rule(adapter_branch_vector_graph; primal = :y, covector = :ybar,
+    cotangents = (x = :x_bar,), name = :adapter_branch_vector)
+@kernel adapter_branch_vector_model(q::Vector{Float64}) = begin
+    lp = sum(adapter_branch_vector(q))
+end
+
+# `cpp_source` writes a branch local as a token between the bytes 0x01 and
+# 0x02 until the function holding it is finished; none may reach the source.
+@testset "a rule's conditionals leave no branch token in the source" begin
+    for runtime in (:exceptions, :portable), (model, name) in
+            ((adapter_branch_model, :branch), (adapter_branch_vector_model, :branch_vector))
+        source = cpp_source(model; want = :lp, name, runtime)
+        @test !occursin(r"[\x01\x02]", source)
+        @test occursin("_reverse(", source)
+    end
+end
+
+@testset "a rule's conditionals compute Julia's values in C++" begin
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed for numerical checks"
+    else
+        q = [0.5, -1.25, 2.0, 0.0]
+        scalar, vector = prepare(adapter_branch_model), prepare(adapter_branch_vector_model)
+        mktempdir() do dir
+            for runtime in (:exceptions, :portable)
+                file, library = joinpath(dir, "$runtime.cpp"), joinpath(dir, "$runtime." * Libdl.dlext)
+                write(file, cpp_source(adapter_branch_model; want = :lp, name = :branch, runtime) * "\n" *
+                            cpp_source(adapter_branch_vector_model; want = :lp, name = :branch_vector, runtime))
+                flags = runtime === :portable ? ["-fno-exceptions"] : String[]
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $flags $file -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    f, g, out = Libdl.dlsym(handle, :branch), Libdl.dlsym(handle, :branch_vector), Ref(0.0)
+                    if runtime === :portable
+                        @test ccall(f, Cint, (Ptr{Cdouble}, Int64, Cdouble, Ref{Cdouble}), q, length(q), 0.7, out) == 0
+                        @test out[] ≈ scalar(q, 0.7)
+                        @test ccall(g, Cint, (Ptr{Cdouble}, Int64, Ref{Cdouble}), q, length(q), out) == 0
+                        @test out[] ≈ vector(q)
+                    else
+                        @test ccall(f, Cdouble, (Ptr{Cdouble}, Int64, Cdouble), q, length(q), 0.7) ≈ scalar(q, 0.7)
+                        @test ccall(g, Cdouble, (Ptr{Cdouble}, Int64), q, length(q)) ≈ vector(q)
+                    end
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+end
+
 @testset "cpp_source derivative_rule adapters" begin
     native = prepare(adapter_model; want = :lp)(Q, W, S)
     @test native ≈ S * sum(W .* Q .^ 2) + S * sum(Q)

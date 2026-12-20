@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.153
+
+- `cpp_source` with `runtime = :exceptions` again returns C++ that compiles for
+  a kernel calling a derivative rule whose graph assigns a local in the arms of
+  a conditional, as the Chinese restaurant process and negative binomial
+  densities of ReactiveKernelsDistributionKernels do. Since 0.2.97 the rule's
+  functions kept internal tokens in place of those locals, which compilers
+  reject. The portable runtime was right. A local of such a function that
+  nothing reads is now `[[maybe_unused]]`, as elsewhere.
+
 ## 0.2.152
 
 - In generated C++, a view sees a later write to its parent, as in Julia.
