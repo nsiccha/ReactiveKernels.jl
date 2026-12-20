@@ -559,6 +559,35 @@ end
     end
 end
 
+increment(x) = x + 1
+
+@kernel convert_value(x::Float64) = begin
+    T = Float32
+    y = T(x)
+    return y
+end
+
+@testset "one recipe supplies a function or type that another calls" begin
+    body = KernelSpec(:(calc(x::Float64, f::$(typeof(increment))) = begin
+        y = f(x)
+        return y
+    end); mod = @__MODULE__)
+    helper = KernelSpec(:(provide() = begin
+        f::$(typeof(increment)) = $increment
+        return f
+    end); mod = @__MODULE__)
+    spec = ReactiveKernels.compose(body, helper)
+    @test prepare(spec; have = (:x,), want = :y)(3.0) == 4.0
+    check_parity(spec, (:x,), :y, (3.0,))
+    check_parity(spec, (:x,), :y, (-2.0,); data = ())
+    # With all inputs bound, the call moves into prepare_data.
+    host = jax_source(spec; have = (:x,), want = :y, data = (:x,))
+    @test !occursin("<function ", host.text)
+    check_parity(convert_value, (:x,), :y, (1.2,))
+    # A JAX result needs a runtime representation. Only the call has one.
+    @test_throws ReactiveKernels.JAXEmissionError jax_source(helper; have = (), want = :f)
+end
+
 # A function or type in a tuple has no Python value: it stays with the
 # translation, as one bound to a name does, and the other fields are computed.
 module CallableTuples
