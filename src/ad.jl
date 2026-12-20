@@ -1265,8 +1265,7 @@ function _ad_na_owned_kernel(
                     length(primal))
     ast, f = kernel.ast, kernel.f
     if swept !== nothing
-        # Unlike the outer program, cells learn their buffer sizes in the
-        # plate loop. Keep the write-back driver for the ordered fallback.
+        # The ordered fallback learns its initially empty slots in the plate loop.
         ports = _ad_na_ports(ast)
         stmts = copy(ast.args[2].args)
         _ad_ordered_columns!(stmts, swept.args[2].args, kernel.callables,
@@ -1274,8 +1273,9 @@ function _ad_na_owned_kernel(
         ast = Expr(:function, ast.args[1], Expr(:block, stmts...))
         f = _ColumnCell(_compile_as_written(_nonallocating_body(ast)))
     end
+    driver = _ad_na_cache_driver(getfield(kernel, :cache_apply))
     NonAllocatingKernel{S}(f, getfield(kernel, :constants),
-        getfield(kernel, :callables), caches, getfield(kernel, :cache_apply),
+        getfield(kernel, :callables), caches, driver,
         getfield(kernel, :inputs), getfield(kernel, :outputs), getfield(kernel, :plan),
         ast)
 end
@@ -1295,9 +1295,9 @@ function _ad_na_header_slots!(slots::Set{Int}, node)
     slots
 end
 
-# A cell kernel's own driver stores each result back into its slot, so an
-# owned slot keeps the slot's declared type where the copy has it; a nested
-# plate's copy has a cell kernel of another type.
+# A cell can seed an empty slot on first use, so an owned slot keeps the
+# slot's declared type where the copy has it. A nested plate's copy has a
+# cell kernel of another type.
 _ad_na_owned_slot(slot) = slot
 function _ad_na_owned_slot(slot::Base.RefValue{T}) where {T}
     owned = _ad_na_owned_cell_value(slot[])

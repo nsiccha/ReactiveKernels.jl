@@ -112,12 +112,13 @@ end
 end
 
 # The tables of each cell, one per shape, in a new array: the loop's own array
-# stays as it was, so a reverse pass reads it instead of keeping copies. The
-# first cell of a shape keeps its tables unless another shape has them.
+# stays as it was, so a reverse pass reads it instead of keeping copies.
+# A shared table holds the buffers of its last writer. Give that shape first
+# choice so a gradient seeded after one pass can reuse those buffers as is.
 @noinline function _nested_plate_group(tables::Array{T}, shapes) where {T}
     grouped = similar(tables)
     known, groups = UInt[], T[]
-    for index in eachindex(tables, shapes)
+    for index in Iterators.reverse(eachindex(tables, shapes))
         group = _nested_plate_position(known, shapes[index])
         if group == 0
             own = tables[index]
@@ -390,16 +391,30 @@ end
     all(_tuple_map(_keeps_buffer, cache, result))
 @inline _keeps_buffer(cache, result) = isbits(cache) || cache === result
 
-# The differentiated program's driver (`ReactiveKernels._ad_na_cache_driver`):
-# its slots are seeded and read-only. `apply!!` fills the slot's buffer when
-# the result fits it and returns any other result, which is not kept. A nested
-# plate's slot holds the cell kernel and its arrays, and keeps its driver.
-@inline cache_fill!(slot::Base.RefValue, op, args::Vararg{Any,N}) where {N} =
-    _apply_operands!!(slot[], op, args)
+# Pass wide argument lists one operand at a time, as in _apply_operands!!.
+@inline @generated _apply_fixed_operands!!(cache, op, args::Tuple) =
+    :(MutatingFunctions.apply_fixed!!(cache, op, $(ReactiveKernels._operand_fields(args)...)))
+
+# Enzyme's shadow of a seeded buffer keeps its original length across calls.
+# Fill the buffer only when it fits. A nested cell can still have an empty
+# slot after grouping by shape, in which case it learns its buffer on first use.
+@inline function cache_fill!(slot::Base.RefValue{S}, op, args::Vararg{Any,N}) where {S,N}
+    cache = slot[]
+    if cache === nothing
+        result = _apply_fixed_operands!!(nothing, op, args)
+        slot[] = result
+        return result
+    end
+    # As in cache_apply!, refine a cell's untyped slot before dispatch.
+    R = _operands_step_type(S, op, args)
+    R isa Type && isconcretetype(R) && !(cache isa R) &&
+        return _apply_fixed_operands!!(nothing, op, args)
+    _apply_fixed_operands!!(cache, op, args)
+end
 @inline function cache_fill!(slot::Base.RefValue{<:ReactiveKernels._ADScanBuffers},
                              op::ReactiveKernels._AccumulateStep, x)
     m, n = map(length, axes(x))
-    MutatingFunctions.apply!!(ReactiveKernels._ad_scan_destination(slot[], m, n), op, x)
+    MutatingFunctions.apply_fixed!!(ReactiveKernels._ad_scan_destination(slot[], m, n), op, x)
 end
 
 # Julia leaves a splat of more than 32 operands as a dynamic _apply_iterate.
@@ -591,7 +606,14 @@ end
     cache
 end
 
-@inline function MutatingFunctions.apply!!(
+# Materialization already requires matching axes. Register the fixed form
+# directly too: forwarding a vector through the generic fixed wrapper costs
+# one temporary shadow per broadcast in a differentiated plate cell.
+@inline MutatingFunctions.apply!!(cache::AbstractArray,
+        op::ReactiveKernels._MaterializeStep, bc::Base.Broadcast.Broadcasted) =
+    MutatingFunctions.apply_fixed!!(cache, op, bc)
+
+@inline function MutatingFunctions.apply_fixed!!(
         cache::AbstractArray, ::ReactiveKernels._MaterializeStep,
         bc::Base.Broadcast.Broadcasted)
     instantiated = Base.Broadcast.instantiate(bc)
@@ -1008,6 +1030,17 @@ end
         $body
         cache
     end
+end
+
+# External forms receive the original cache from `apply_fixed!!`. Give the
+# ordinary gather a matching destination so it never resizes an AD buffer.
+@inline function MutatingFunctions.apply_fixed!!(
+        cache::Vector{T}, gather::ReactiveKernels._LaneGather,
+        x::AbstractVector{T}, lanes::AbstractVector{<:Integer},
+        count::Base.RefValue{Int}) where {T}
+    dest = eltype(lanes) === Bool || length(cache) == length(lanes) ?
+        cache : similar(cache, length(lanes))
+    MutatingFunctions.apply!!(dest, gather, x, lanes, count)
 end
 
 # Partitioned-plate lane gathers: `x[lanes]` elementwise into the cache, or a

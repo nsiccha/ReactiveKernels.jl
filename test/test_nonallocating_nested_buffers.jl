@@ -24,6 +24,25 @@ end
     end
     total = total_cells(cells)
 end
+function weighted(a, x)
+    total = 0.0
+    for i in eachindex(a, x)
+        total += a[i] * x[i]
+    end
+    total
+end
+@kernel filled(u, x) = begin
+    a = fill(u[1], length(x))
+    total = weighted(a, x) + u[2]^2
+end
+scaled(a, row, offset) = [a[i] * row[i] + offset for i in eachindex(a, row)]
+@kernel filled_cells(u, rows) = begin
+    cells = plate(rows) do row
+        a = fill(u[1], length(row))
+        scaled(a, row, u[2])
+    end
+    total = total_cells(cells)
+end
 invalid_cell(u, row) = fill(u[1] / row[0], size(row))
 @kernel guarded(u, rows, take) = begin
     cells = plate(rows) do row
@@ -131,6 +150,88 @@ function nb_reference(u, rows)
         g2 -= a * sin(u[2] * a)
     end
     value, [g1, g2]
+end
+
+# A successful first call at another length can leave a too-short shadow
+# for the next call. Stop at a changed buffer before asking for that gradient.
+@testset "a differentiated fill keeps its seeded length" begin
+    u = [0.7, -0.3]
+    g = similar(u)
+    x3, x5 = collect(1.0:3.0), collect(1.0:5.0)
+    k = prepare_nonallocating(NestedBufferFixture.filled, u, x3;
+        have=(:u, :x), want=:total)
+    ad = prepare_ad(k, NB_BACKEND, u, x3; active=:u)
+    slot = only(s for s in last(ad.external_values).data if
+        s isa Base.RefValue && s[] isa Vector{Float64})
+    buffer = slot[]
+    @test length(buffer) == 3
+    for x in (x3, x5, x3, x5, x3, x5)
+        value, _ = ad_value_and_gradient!(ad, g, u, x)
+        @test value ≈ u[1] * sum(x) + u[2]^2
+        @test g ≈ [sum(x), 2u[2]]
+        @test slot[] === buffer
+        @test length(buffer) == 3
+        length(buffer) == 3 || break
+    end
+end
+
+@testset "a differentiated ragged plate keeps its seeded lengths" begin
+    u = [0.7, -0.3]
+    g = similar(u)
+    rows = nb_rows([2, 0, 5, 2, 3])
+    changed = nb_rows([4, 0, 1, 4, 5])
+    k = prepare_nonallocating(NestedBufferFixture.filled_cells, u, rows;
+        have=(:u, :rows), want=:total)
+    # Just the seeding evaluation. The first and last cells differ in length.
+    ad = prepare_ad(k, NB_BACKEND, u, rows; active=:u, type_stability_level=:values)
+    plate_cache = nb_nested(last(ad.external_values).data)
+    step = only(findall(==(fill), plate_cache.kernel.callables))
+    @test length(plate_cache.tables[end].caches[step][]) == length(last(rows))
+    for data in (rows, changed, rows, changed, changed, rows)
+        seeded = [(s, s[], length(s[])) for t in plate_cache.tables
+                  for s in (t.caches[step],) if s[] !== nothing]
+        value, _ = ad_value_and_gradient!(ad, g, u, data)
+        expected = [sum(sum, data), sum(length, data)]
+        @test value ≈ u[1] * expected[1] + u[2] * expected[2]
+        @test g ≈ expected
+        intact = all(s[] === a && length(a) == n for (s, a, n) in seeded)
+        @test intact
+        intact || break
+    end
+end
+
+# Partitioned programs can borrow a view instead. Exercise the buffered
+# gather directly through the differentiated driver and a reused DI cache.
+function nb_lane_sum(x, lanes, slot)
+    sum(NB_EXT.cache_fill!(slot, ReactiveKernels._LaneGather(), x, lanes, Ref(length(x))))
+end
+@testset "a differentiated lane gather keeps its seeded length" begin
+    short, long = [3, 1, 3], [2, 1, 3, 1, 2]
+    for x in ([2.0, 3.0, 5.0], [7.0])
+        buffer = zeros(3)
+        slot = Ref(buffer)
+        gather = ReactiveKernels._LaneGather()
+        n = Ref(length(x))
+        @test NB_EXT.cache_fill!(slot, gather, x, short, n) === buffer
+        before = copy(buffer)
+        @test NB_EXT.cache_fill!(slot, gather, x, long, n) == gather(x, long, n)
+        @test buffer == before
+        @test isempty(NB_EXT.cache_fill!(slot, gather, x, Int[], n))
+        @test buffer == before
+        context = DifferentiationInterface.Cache(slot)
+        g = similar(x)
+        prep = prepare_gradient(nb_lane_sum, NB_BACKEND, x, Constant(short), context)
+        for lanes in (short, long, short, long, long, short)
+            value, _ = value_and_gradient!(nb_lane_sum, g, prep, NB_BACKEND,
+                                            x, Constant(lanes), context)
+            indices = length(x) == 1 ? ones(Int, length(lanes)) : lanes
+            @test value == sum(x[indices])
+            @test g == [count(==(i), indices) for i in eachindex(x)]
+            @test slot[] === buffer
+            @test length(buffer) == 3
+            length(buffer) == 3 || break
+        end
+    end
 end
 
 @testset "ragged array cells keep their intermediate buffers" begin
