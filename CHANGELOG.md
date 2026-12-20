@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.157
+
+- A comprehension whose entries read an array of number arrays, such as the rows
+  a plate collects, fills one reused buffer in a `prepare_nonallocating` program
+  and its gradient, as one that reads a matrix does:
+  `m = [sum(rows[t - l + 1][l] * w[l] for l in 1:min(t, d)) for t in 1:n]`.
+  The rows may differ in length. It previously ran Julia's `collect`, which
+  allocated the result on every call, and its shadow on every gradient.
+- The check that keeps a reused buffer apart from the inputs passes over
+  undefined entries of an input array. It previously threw `UndefRefError` even
+  when the program never read them.
+
 ## 0.2.156
 
 - `js_source` translates the counter-based random draws (`random_fold`,

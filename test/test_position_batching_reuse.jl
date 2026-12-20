@@ -397,6 +397,13 @@ end
         ([(; cov=(; values=view(output, :, 1)))],))
     @test ReactiveKernels._replicated_aliases(output,
         (Any[(; cov=(; values=view(output, :, 1)))],))
+    # An undefined entry holds no array, and the entries after it still count.
+    sparse = Vector{Vector{Float64}}(undef, 3)
+    @test !ReactiveKernels._replicated_aliases(output, (sparse,))
+    sparse[3] = zeros(2)
+    @test !ReactiveKernels._replicated_aliases(output, (sparse,))
+    sparse[3] = vec(output)
+    @test ReactiveKernels._replicated_aliases(output, (sparse,))
     _borrowed_alias_guard(caches, (records,))
     bytes = minimum(@allocated(_borrowed_alias_guard(caches, (records,))) for _ in 1:5)
     @test bytes <= 32_768
