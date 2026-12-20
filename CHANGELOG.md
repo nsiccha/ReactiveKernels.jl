@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.159
+
+- A plate cell calling a function input as `fn(z[i])` now tracks the
+  selected row of `z`, including when the input has a generated name.
+  If a bound singleton function provably ignores a view argument, the
+  cell's footprint omits the rows of that view.
+
 ## 0.2.158
 
 - `cpp_source` translates `Base.OneTo(n)` of an `Int64` as the unit range

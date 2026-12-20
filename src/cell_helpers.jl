@@ -152,7 +152,8 @@ function _cell_helper_ir(F, arguments; closure = nothing, scalar = false,
     end
 end
 
-function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = false)
+function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = false,
+                           bound_types = false)
     input_types === nothing && return nothing
     length(r.outputs) == 1 && !r.effectful || return nothing
     if r.op isa _KernelSourceOp
@@ -160,9 +161,18 @@ function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = fa
         source === nothing && return nothing
         ex, params, mod = source
         Meta.isexpr(ex, :call) || return nothing
-        _native_callee_shadowed(ex.args[1], params) && return nothing
-        stable && !_kernel_constant_callable(mod, ex.args[1]) && return nothing
-        f = _cell_binding(ex.args[1], mod)
+        callee = ex.args[1]
+        if _native_callee_shadowed(callee, params)
+            # Only binding-derived types can identify the function here.
+            # Other callers pass estimates used for row planning.
+            bound_types && callee isa Symbol || return nothing
+            F = input_types[findfirst(==(callee), params)]
+            F isa DataType && F <: Function && Base.issingletontype(F) || return nothing
+            f = F.instance
+        else
+            stable && !_kernel_constant_callable(mod, callee) && return nothing
+            f = _cell_binding(callee, mod)
+        end
         all(a -> a in params, ex.args[2:end]) || return nothing
         positions = _runtime_collect(findfirst(==(a), params) for a in ex.args[2:end])
     else

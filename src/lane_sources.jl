@@ -34,7 +34,7 @@
 # `_lane_ones`, `_lane_fill`), returning exactly the value the closure would. The source is
 # reinterpreted only when that is unambiguous:
 #
-# - the operation is an ordinary-mode `:fused` source closure without
+# - the operation is an ordinary-mode `:fused` or `:portcall` source without
 #   captures (an `on_error = :ignore` twin keeps its own stripped body), or
 #   the all-in-one closure of such a lazy branch (`_KernelBranch`);
 # - the closure's parameters name the recipe inputs positionally, so a
@@ -204,7 +204,7 @@ end
 function _lane_source_closure(r::Recipe; branches::Bool = false, outlined::Bool = false)
     op = r.op
     op isa _KernelSourceOp || return nothing
-    kernel_sourceop_form(op) === :fused || return nothing
+    _kernel_expression_form(kernel_sourceop_form(op)) || return nothing
     # Ordinary authored operations carry their ignore-mode twin; the twin
     # itself (selected by `on_error = :ignore`) does not, and its body differs.
     outlined || getfield(op, :ignored_throws) !== nothing || return nothing

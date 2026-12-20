@@ -4964,7 +4964,7 @@ function _kernel_operation_body(rhs, deps::Vector{Symbol}, known::Set{Symbol};
              nothing, nothing, QuoteNode(mod))
     end
     native = Expr(:->, Expr(:tuple, deps...), _kernel_native_body(rhs, mod, known))
-    if split && form === :fused
+    if split && _kernel_expression_form(form)
         native = _kernel_split_callable(rhs, deps, native,
             _kernel_split_native_body(mod, known), _kernel_split_ignored_body(mod, known))
     end

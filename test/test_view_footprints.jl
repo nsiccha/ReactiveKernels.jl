@@ -13,6 +13,85 @@ Base.size(x::ReadVector) = size(x.data)
 Base.IndexStyle(::Type{<:ReadVector}) = IndexLinear()
 Base.getindex(x::ReadVector, i::Int) = (push!(x.reads, i); x.data[i])
 
+# A generated port can start with ## without having a gensym counter.
+@kernel transformed(u::AbstractVector{Float64}, rows::Vector{Int}, var"##transform") = begin
+    z = view(u, 1:3)
+    terms = plate(rows) do i
+        var"##transform"(z[i])
+    end
+    return terms
+end
+shift(x) = x + 0.25
+shift_by(c) = x -> x + c
+
+@testset "a callable input keeps the cell's indexed read" begin
+    RK = ReactiveKernels
+    port = Symbol("##transform")
+    numbered = Symbol("##transform#2")
+    # A canonical counter can coincide with a different input's spelling.
+    @test RK._spelled_parameter_names([numbered, Symbol("##transform#3")],
+        Set([:transform, port, numbered]), ((name = port,), (name = numbered,))) == [port, numbered]
+    spec = plate_cell(transformed, :terms; index = :t, locality = :error)
+    have = (:u, :rows, port, :t)
+    u, rows = [1.0, -2.0, 4.0], [3, 1, 3, 2]
+    for fn in (shift, shift_by(0.5), shift_by(-0.25))
+        bound = (; rows, var"##transform" = fn)
+        q = prepare(spec; have, want = :terms_cell, bound, exemplars = (u, 1))
+        fp = partition_footprint_kernel(q)
+        @test only(e.reason for e in partition_locality(q) if e.value === :z) === :read_at_rows
+        for t in eachindex(rows)
+            @test q(u, t) == fn(u[rows[t]])
+            @test Base.invokelatest(fp, u, t).u == [rows[t]]
+        end
+        cell = only(r for r in q.plan.recipes if r.op isa RK._AuthoredPlateCellOp)
+        r = only(cell.op.plate.kernel.plan.recipes)
+        @test RK.kernel_sourceop_form(r.op) === :portcall
+        @test first(RK._recipe_source_names(r)) === port
+        @test RK._native_callee_shadowed(port, RK._lane_source_closure(r)[2])
+        @test RK._inline_source_form(r, [:f, :v, :i], 1) !== nothing
+        ad = prepare_ad(q, AutoEnzyme(; mode = Enzyme.Reverse), u, 1; active = :u)
+        value, gradient = ad_value_and_gradient(ad, u, 1)
+        @test value == fn(u[3])
+        @test gradient == [0.0, 0.0, 1.0]
+    end
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init = 0) : 1
+    sizes = map((1, 100)) do n
+        bound = (; rows = repeat(rows, n), var"##transform" = shift)
+        q = prepare(spec; have, want = :terms_cell, bound, exemplars = (u, 1))
+        fp = partition_footprint_kernel(q)
+        @test Base.invokelatest(fp, -u, length(bound.rows)).u == [2]
+        nodes(code_expr(fp))
+    end
+    @test sizes[1] == sizes[2]
+end
+
+# The live parameter shadows a global function that ignores its first argument.
+ignore_view(v, x) = 2x
+read_view(v, x) = sum(v) + x
+@kernel view_call(u::AbstractVector{Float64}, indices::Vector{Vector{Int}}, ignore_view) = begin
+    terms = plate(indices) do ix
+        v = view(u, ix)
+        ignore_view(v, u[1])
+    end
+    return terms
+end
+
+@testset "only a proven unused view drops out of a port call" begin
+    u, indices = [2.0, -1.0, 3.0], [[3, 2, 3], Int[], [2]]
+    spec = plate_cell(view_call, :terms; index = :t, locality = :error)
+    have = (:u, :indices, :ignore_view, :t)
+    live = prepare(spec; have, want = :terms_cell, bound = (; indices))
+    for fn in (ignore_view, read_view)
+        q = prepare(spec; have, want = :terms_cell, bound = (; indices, ignore_view = fn))
+        for (t, ix) in pairs(indices)
+            tracked = ReadVector(u)
+            @test q(tracked, t) == live(u, fn, t) == fn(view(u, ix), u[1])
+            @test partition_footprint(q, u, t).u == sort!(unique(tracked.reads))
+            @test partition_footprint(live, u, fn, t).u == sort!(unique([1; ix]))
+        end
+    end
+end
+
 ignore_block(block) = 0.0
 @kernel ignored(u::AbstractVector{Float64}, ranges::Vector{UnitRange{Int}},
                 ks::Vector{Int}) = begin

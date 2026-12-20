@@ -2948,7 +2948,7 @@ end
 # order `op` takes them after `inputs`, or `nothing`.
 function _cell_part_reads(r::Recipe, params, mod, read_of)
     op = r.op
-    op isa _KernelSourceOp && kernel_sourceop_form(op) === :fused && mod isa Module ||
+    op isa _KernelSourceOp && _kernel_expression_form(kernel_sourceop_form(op)) && mod isa Module ||
         return nothing
     record = getfield(op, :f)
     record isa _KernelSource && _source_native(record) === nothing &&
@@ -2978,7 +2978,7 @@ function _cell_part_reads(r::Recipe, params, mod, read_of)
     used = _kernel_collect_symbols!(Set{Symbol}(), source)
     kept = Int[j for j in eachindex(params) if params[j] in used]
     operation = _partial_source_op(kernel_sourceop_token(op), :_reads,
-        vcat(params[kept], names), source, mod)
+        vcat(params[kept], names), source, mod; form = kernel_sourceop_form(op))
     operation === nothing && return nothing
     (; reads = Pair{Any,Any}[ex => last(reads[findfirst(q -> isequal(first(q), ex), reads)])
                              for ex in distinct],

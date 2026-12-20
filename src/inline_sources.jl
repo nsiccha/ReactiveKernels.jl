@@ -83,7 +83,7 @@ const _INLINE_SCOPE_HEADS = (:->, :function, :let, :for, :generator, :comprehens
 function _inline_source_form(r::Recipe, callargs, slot::Int)
     op = r.op
     op isa _KernelSourceOp || return nothing
-    kernel_sourceop_form(op) === :fused || return nothing
+    _kernel_expression_form(kernel_sourceop_form(op)) || return nothing
     # A plain source inlines, and so do a fused source with data-only split
     # nodes (`_KernelSplit`) and a lazy branch (`_KernelBranch`): a residual
     # plan calls the whole source, and partial evaluation and the plate
