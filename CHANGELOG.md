@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.162
+
+- `cpp_source` and `cpp_entry` translate a destructuring assignment
+  `(a, b) = f(x)` in a plain helper on Julia 1.11 and later too, and with it
+  `logbeta` and `beta`. 0.2.141 added this, but it only took effect on Julia
+  1.10: newer versions copy the iteration state between two names, and the
+  helper was still refused with "call to `indexed_iterate` … has no C++
+  translation". See [Functions and calls](docs/src/cpp-functions.md).
+
 ## 0.2.161
 
 - Concatenating more than 32 operands, such as `hcat` of a design matrix's 33

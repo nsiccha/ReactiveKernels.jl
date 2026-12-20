@@ -73,6 +73,10 @@ _lowered_embed(v) = v isa Symbol ? QuoteNode(v) : v
 #     %2 = Base.indexed_iterate(v, 1);          a = getfield(%2, 1); s = getfield(%2, 2)
 #     %5 = Base.indexed_iterate(v, 2, s);       b = getfield(%5, 1)
 #
+# Julia 1.11 and later copy the state before the step that reads it:
+#
+#     %6 = s;    %7 = Base.indexed_iterate(v, 2, %6)
+#
 # `code` with each name read as that element of `v` (`_KernelDestructureElement`)
 # and the steps and states dropped. A step or a state that anything else reads,
 # as `(a, rest...) = v` reads its last state, leaves the code as it is.
@@ -85,9 +89,10 @@ function _lowered_destructuring(code, sparams)
             (steps[k] = st)
     end
     isempty(steps) && return code
-    # The slots the states are kept in, and whether `x` reads a step or a state.
-    states = Set{Int}()
-    reads(x) = x isa Core.SSAValue ? haskey(steps, x.id) :
+    # The slots the states are kept in, the statements that copy such a slot,
+    # and whether `x` reads a step or a state.
+    states, copies = Set{Int}(), Set{Int}()
+    reads(x) = x isa Core.SSAValue ? haskey(steps, x.id) || x.id in copies :
         x isa Core.SlotNumber ? x.id in states :
         x isa Core.ReturnNode ? isdefined(x, :val) && reads(x.val) :
         x isa Core.GotoIfNot ? reads(x.cond) :
@@ -108,6 +113,11 @@ function _lowered_destructuring(code, sparams)
             push!(states, target.id)
             rewritten[i] = nothing
         end
+    end
+    for (i, st) in pairs(code)
+        st isa Core.SlotNumber && st.id in states || continue
+        push!(copies, i)
+        rewritten[i] = nothing
     end
     any(reads, rewritten) ? code : rewritten
 end
