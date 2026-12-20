@@ -126,6 +126,11 @@ end
     end
     dest
 end
+# Ask LLVM to mask the last vector's inactive lanes, including their stores.
+# Used for a broadcast and for the final step of a generated plate reverse.
+_folded_loopinfo() = Expr(:loopinfo, Symbol("julia.simdloop"),
+                          (Symbol("llvm.loop.vectorize.predicate.enable"), true))
+
 # Over one axis, where this process's compiler folds the loop's last cells
 # into one masked vector step (LLVM's tail folding; `_vector_folds`), not one
 # cell at a time. The vector softplus costs about twice Base's softplus a
@@ -137,8 +142,7 @@ end
 @eval @inline function _direct_fill_folded!(dest, cell, indices::AbstractUnitRange)
     @inbounds for i in indices
         dest[i] = _direct_at(cell, i)
-        $(Expr(:loopinfo, Symbol("julia.simdloop"),
-               (Symbol("llvm.loop.vectorize.predicate.enable"), true)))
+        $(_folded_loopinfo())
     end
     dest
 end

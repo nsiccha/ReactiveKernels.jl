@@ -2011,6 +2011,32 @@ function _pr_vector_cuts(cuts::Dict{Symbol,Tuple{Symbol,Expr}})
     out
 end
 
+# A vector cut runs the softplus and its partial together. The scalar copy of
+# that arithmetic is expensive. Keep whole steps unmasked and ask LLVM to fold
+# just the remaining cells into a masked step where the compiler supports it.
+# Use the primal's split, but never repeat a cell here: its cotangent may be
+# added to a shadow. The second loop iterates exactly the remaining indices.
+function _pr_simd_sweep(linear, cells, body, fold)
+    fold || return :(@inbounds @simd for $linear in $cells
+                         $body
+                     end)
+    width = _vector_doubles()
+    whole = GlobalRef(@__MODULE__, :_plate_whole_steps)
+    tail = GlobalRef(@__MODULE__, :_plate_last_step)
+    start = GlobalRef(@__MODULE__, :_plate_whole_steps_end)
+    :(@inbounds begin
+          @simd for $linear in $whole($cells, $width)
+              $body
+          end
+          if $tail($cells, $width)
+              for $linear in $start($cells, $width):last($cells)
+                  $(copy(body))
+                  $(_folded_loopinfo())
+              end
+          end
+      end)
+end
+
 # Under the `"vector"` setting (`_plate_reverse_setting`): whether the SIMD
 # copy of a cell loop is vector code, as a summed plate's primal loop is when
 # `_vector_safe_cell` holds. `stmts` are its forward statements, `cuts` the
@@ -3254,11 +3280,10 @@ function _pr_fused_loop(range, linear, cell::Expr, st::_PRProgramState, indexed:
                     eager = st.scalar === nothing
                     eager && (reverse_v = reverse_e)
                 end
-                :(@inbounds @simd for $linear in $cells
-                      $(_pr_forward_exprs(direct_in, vector_cuts; eager)...)
-                      $(value_in...)
-                      $(reverse_v...)
-                  end)
+                sweep = Expr(:block, _pr_forward_exprs(direct_in, vector_cuts; eager)...,
+                             value_in..., reverse_v...)
+                fold = eager && !isempty(vector_cuts) && _vector_folds()
+                _pr_simd_sweep(linear, cells, sweep, fold)
             else
                 st.scalar === nothing && (st.scalar =
                     indexed ? "a cell loop under an index-run schedule" :
