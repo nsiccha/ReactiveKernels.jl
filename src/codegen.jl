@@ -6603,6 +6603,12 @@ function _plate_split_argument_type(contract_types, callvalues, pos::Int)
     C isa Type && !isconcretetype(C) && isconcretetype(V) && V <: C ? V : C
 end
 
+# Base.@simd checks the entire syntax tree, including inner loops and quotes.
+# A break or continue there needs the ordinary outer cell loop.
+_plate_has_loop_control(ex) = ex isa Expr &&
+    (ex.head === :break || ex.head === :continue || _any_of(_plate_has_loop_control, ex.args))
+_plate_has_loop_control(ex::QuoteNode) = _plate_has_loop_control(ex.value)
+
 Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         body, inner::Plan, @nospecialize(inner_kernel), @nospecialize(atomic),
         @nospecialize(callargs), @nospecialize(callvalues), raw_arguments,
@@ -7156,7 +7162,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         Expr(:for, Expr(:(=), index, iteration), loopbody)
     isempty(table_entries) ||
         (cell_loop = Expr(:block, :($cell_number = 0), take_flags..., cell_loop))
-    # A pure total-only plate is a scalar reduction, so it runs under `@simd`.
+    # A pure total-only plate can run under `@simd` if its cell syntax allows it.
     # SIMD needs an indexable iteration space, whereas `_plate_cells` returns
     # a Generator for one axis: `_plate_simd_cells` iterates that axis's range
     # directly (and several axes as their `CartesianIndices`), and the body
@@ -7165,10 +7171,11 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # before an embedded kernel renames locals: late macro expansion can
     # interpret its renamed index as a module global.
     # A cell that fills lane slots carries state from one cell to the next.
-    summed = !one && accumulator !== nothing && pointwise_lhs === nothing &&
+    simd_sum = !one && accumulator !== nothing && pointwise_lhs === nothing &&
         total_fold === sum && !has_scheduled_groups && nested === nothing &&
-        isempty(released) && all(r -> !r.effectful, inner.recipes)
-    if summed
+        isempty(released) && all(r -> !r.effectful, inner.recipes) &&
+        !_plate_has_loop_control(loopbody)
+    if simd_sum
         linear = gensym(:plate_linear)
         # The compiler can turn this loop into vector code when its cell is
         # straight-line arithmetic (`_vector_safe_cell`), and a softplus in
@@ -7254,7 +7261,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 name isa Symbol && push!(shared_names, name)
             end
             cell_loop = _plate_direct_read_loop(cell_loop, raw_arguments,
-                prepared_arguments, callvalues, output_axes, shared_names; copy = summed)
+                prepared_arguments, callvalues, output_axes, shared_names; copy = simd_sum)
         end
         if reduction === nothing
             push!(execution.args, batched ? _lower_plate_batched_native(batch, inner, locals,
