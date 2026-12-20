@@ -1036,10 +1036,15 @@ from the boundary `have`. Values in `have` are authoritative and are never
 recomputed (gist §7). Cyclic alternatives may use external grounding producers;
 throws `PlanningError` when no executable selection exists.
 """
-function plan(g::Graph; have = (), want = ())
+plan(g::Graph; have = (), want = ()) =
+    first(_plan_with_inputs(g, _value_vector(have), _value_vector(want)))
+
+# Keep the caller's slots alongside the plan for queries that need the original
+# names. A lone alias is already canonical by the time it reaches p.have.
+function _plan_with_inputs(g::Graph, have::Vector{Value}, wants::Vector{Value})
     # Repeating one Value is set-like. Distinct names in an alias class keep
     # their positional slots; selection itself still uses canonical values.
-    requested = unique(v -> v.id, _value_vector(have))
+    requested = unique(v -> v.id, have)
     groups = _have_alias_groups(g, requested)
     haves = Value[]
     seen_have = Set{ValueId}()
@@ -1049,7 +1054,6 @@ function plan(g::Graph; have = (), want = ())
         push!(seen_have, cid)
         push!(haves, g.values[cid])
     end
-    wants = _value_vector(want)
     have_ids = Set(canon_id(g, v.id) for v in haves)
     want_ids = [canon_id(g, v.id) for v in wants]
     # A boundary join is also an executable input contract. Retain it when a
@@ -1082,8 +1086,51 @@ function plan(g::Graph; have = (), want = ())
         end
     end
     p = Plan(g, haves, wants, recipes, producer, cost, [g.recipes[rid] for rid in cand_ids])
-    _plan_alias_boundary(p, requested, groups)
+    _plan_alias_boundary(p, requested, groups), requested
 end
+
+# A split must preserve the checks of its existing interface. When choosing a
+# new interface, an input's own declaration alone need not give it a slot.
+function _boundary_reads(p::Plan; include_input_types::Bool)
+    g = p.graph
+    reads = Set{ValueId}()
+    for r in p.recipes, v in r.inputs
+        push!(reads, canon_id(g, v.id))
+    end
+    for v in p.want
+        push!(reads, canon_id(g, v.id))
+    end
+    for c in p.checks
+        !include_input_types && c.f isa _AuthoredInputCheck && continue
+        for a in c.args
+            a isa Value && push!(reads, canon_id(g, a.id))
+        end
+    end
+    reads
+end
+
+function _required_input_names(p::Plan, requested)
+    reads = _boundary_reads(p; include_input_types = false)
+    Tuple(original.name for (original, slot) in zip(requested, p.have)
+          if canon_id(p.graph, slot.id) in reads)
+end
+
+"""
+    required_input_names(spec::KernelSpec; have=inputs(spec), want=outputs(spec))
+    required_input_names(p::Plan)
+
+Return a tuple of input names for a new cut, in HAVE order. Include inputs
+read by the selected recipes, returned directly or needed for checks such as
+shape, alias agreement and nested calls. An input's own type declaration
+alone does not require passing it to the new cut. The original plan and its
+checks are unchanged.
+
+The specification form preserves the requested names, counting a repeated
+port once. The plan form uses the planned names, which can resolve a single
+alias to its representative. Query before binding data, then pass the result
+as `have` to [`prepare`](@ref) or [`cpp_entry`](@ref) with the same `want`.
+"""
+required_input_names(p::Plan) = _required_input_names(p, p.have)
 
 # The position in a planned HAVE boundary of the port a caller names by an
 # alias, or `nothing`. `plan` keeps one canonical value per HAVE identity, so

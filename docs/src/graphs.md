@@ -274,6 +274,30 @@ Dependencies shared by several requested values are computed once. Declared
 alternative producers are selected by cost; a cost describes planning
 preference, not a timing measurement.
 
+### Choose the inputs for a smaller cut
+
+The calibration's `scaled` value needs only `x` and `slope`. To discover these
+names before binding data, ask `required_input_names` about the desired output
+and use the result as the new input list.
+
+```@example graphs
+available = (:x, :slope, :intercept)
+have = required_input_names(calibration; have=available, want=:scaled)
+scale_only = prepare(calibration; have, want=:scaled)
+(; have, scaled=scale_only(2.0, 3.0))
+```
+
+The tuple follows the supplied order. It includes inputs read by selected
+recipes, returned directly or needed for shape, alias and nested call checks.
+An otherwise unused argument can be omitted even when it has a declared type.
+The original function still checks that argument. `inputs` and `extract` keep
+the full requested boundary.
+
+Use the same `have` and `want` with `cpp_entry` to pass just these arguments
+at runtime. For an extracted view, `required_input_names(view)` uses its
+defaults. For an existing plan, `required_input_names(selected)` uses the
+planned names, which can differ from a requested alias.
+
 ## Generated expression
 
 The expression below is the program returned by `code_expr`, with only line

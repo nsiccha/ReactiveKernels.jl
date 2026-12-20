@@ -400,7 +400,30 @@ end
     end
 end
 
+@kernel ds_cut(u::Float64, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a = length(x) * u
+    b = a + sum(y)
+    return b
+end
+function ds_enclosing(child)
+    @kernel outer(u::Float64, x::Vector{Float64}) = begin
+        scaled = child(u, x)
+        return scaled
+    end
+end
+
 @testset "the compiled entries" begin
+    # Select the child's inputs before composing it. The original interface
+    # (including the unused typed training column) remains available.
+    cut = extract(ds_cut; want = :a)
+    have = required_input_names(cut)
+    @test have == (:u, :x)
+    @test inputs_of(cpp_data_split(cut; data = (:x, :y)).varying) == [:u, :x, :y]
+    @test [i.port for i in cpp_entry(cut; have).inputs] == [:u, :x]
+    outer = ds_enclosing(prepare(cut; have))
+    entry = cpp_entry(outer; name = :ds_scaled)
+    @test [i.port for i in entry.inputs] == [:u, :x]
+    @test !occursin("rk_y", cpp_header(entry))
     split = ds_split()
     factor = cpp_data_split(ds_factor; data = :x, want = :lp)
     include_eigen = ["-isystem", joinpath(Eigen_jll.artifact_dir, "include", "eigen3")]
@@ -414,10 +437,17 @@ end
     else
         mktempdir() do dir
             file, library = joinpath(dir, "split.cpp"), joinpath(dir, "split." * Libdl.dlext)
-            write(file, source())
+            write(file, source(), entry.source)
             run(`$compiler -std=c++17 -O1 -fPIC -fno-exceptions -shared $include_eigen $file -o $library`)
             handle = Libdl.dlopen(library)
             try
+                scaled = Libdl.dlsym(handle, :ds_scaled)
+                for x in (Float64[], [1.0, 2.0, 3.0])
+                    result = Ref{Float64}()
+                    @test ccall(scaled, Cint, (Float64, Ptr{Float64}, Int64, Ref{Float64}),
+                                2.0, x, length(x), result) == 0
+                    @test result[] == prepare(outer)(2.0, x) == 2.0 * length(x)
+                end
                 # One pair of entries serves data sets of different sizes.
                 for (x, y, m) in DS_DATA
                     prepared = ds_prepare(Libdl.dlsym(handle, :ds_data), x, y, m)

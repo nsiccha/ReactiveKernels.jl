@@ -207,14 +207,6 @@ function _cpp_data_frontier(p::Plan, bound::Set{ValueId}, known)
     sort!(filter!(id -> !(id in later), found); by = id -> producer[id])
 end
 
-# The values `p` reads from its HAVE boundary.
-function _cpp_boundary_reads(p::Plan)
-    g = p.graph
-    reads = Set{ValueId}(canon_id(g, v.id) for r in p.recipes for v in r.inputs)
-    union!(reads, (canon_id(g, v.id) for v in p.want))
-    union!(reads, (canon_id(g, a.id) for c in p.checks for a in c.args if a isa Value))
-end
-
 # `spec` with a port for each of the values `ids`, and the ports' names: the
 # port a value already has, else the name it is authored under, which for a
 # value of a called kernel is its path (`f.PHI`). A generated name drops its
@@ -360,7 +352,7 @@ function _cpp_data_split(spec, data, have, want, types, keep)
         append!(ids, found)
         _cpp_bind_data!(scan, bound, found)
     end
-    reads = _cpp_boundary_reads(p)
+    reads = _boundary_reads(p; include_input_types = true)
     ids = ValueId[id for (i, id) in enumerate(ids) if i <= kept_count || id in reads]
 
     exposed, prepared = _cpp_expose(spec, ids)
