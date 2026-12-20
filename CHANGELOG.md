@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.169
+
+- `kernel_from_expr` and `KernelSpec` keep the identity of a type supplied
+  through `bindings`. With `T = Float64`, Julia now infers `Float64` for
+  `T(0.0)` and `T(xs[i])` in a plate over a vector of doubles. Previously
+  these calls inferred `Any` and could trigger warnings during preparation
+  of both the kernel and its reverse derivative.
+
 ## 0.2.168
 
 - Generated graph constructors can take static arguments written with
