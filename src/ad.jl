@@ -2606,7 +2606,7 @@ end
 _ad_hidden_operands(retaining::_ADRetainingCall, values) =
     _ad_hidden_operands(retaining.call, Base.front(values))
 
-function _ad_retaining_call(kernel::PreparedKernel, call, external_values,
+function _ad_retaining_call(kernel::_ADKernel, call, external_values,
                             resolved::Tuple, active_selector, retain::Tuple)
     objective, retained = _ad_output_positions(kernel, retain)
     # The differentiated call's exemplar sweep fixes the box's concrete type,
@@ -2622,8 +2622,11 @@ end
 function _ad_retained_values(prepared)
     retaining = prepared.call
     retained = _ad_retained_box(retaining, prepared)[]
-    _ad_retained_with_constants(retaining, retaining.call,
-                                Base.front(prepared.external_values), retained)
+    values = _ad_retained_with_constants(retaining, retaining.call,
+                                         Base.front(prepared.external_values), retained)
+    # The box borrows the step program's buffers. Snapshot the complete result
+    # only when it escapes, outside AD. Ordinary gradient calls need no copy.
+    prepared.kernel isa NonAllocatingKernel ? _replicated_snapshot(values) : values
 end
 
 _ad_retained_with_constants(retaining, call, external_values, retained) = retained
@@ -2639,15 +2642,6 @@ _ad_retained_with_constants(retaining, call, external_values, retained) = retain
         constant = DifferentiationInterface.unwrap(last(external_values))[]
         NamedTuple{$N}(($(fields...),))
     end
-end
-
-function _ad_retaining_call(kernel::NonAllocatingKernel, call, external_values,
-                            resolved::Tuple, active_selector, retain::Tuple)
-    # Its WANT values live in cache slots the next call overwrites, so a
-    # retained value would need an owned copy inside the differentiated call.
-    throw(ArgumentError(
-        "retained WANT outputs are not built yet for a NonAllocatingKernel; " *
-        "prepare them from the dataflow kernel (`prepare`)"))
 end
 
 # Array outputs or several selected WANT ports. The kernel returns them from one
@@ -3277,9 +3271,13 @@ function _ad_checked_preparation(op::Val{O}, kernel, prepared_resolver, call, ba
                                  chosen::Bool, resolved::Tuple) where {O}
     task_local_storage(_AD_CHOSEN_BACKEND_SCOPE, chosen) do
         _pr_checking_sites(sites) do
-            preparation = _ad_renewing(op, kernel,
-                _ad_operator_preparation(op, call, backend, point, seeds, contexts),
-                resolved, contexts)
+            preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
+            # Renewal can run a second primal at a new shape. Retention promises
+            # one sweep even there. Keep the exemplar buffers and let steps
+            # whose sizes differ use fresh storage for that call.
+            if !(call isa _ADRetainingCall)
+                preparation = _ad_renewing(op, kernel, preparation, resolved, contexts)
+            end
             storage = _ad_prepared_storage(op, backend, point, contexts)
             # Built without compiling the constructor for this program's types.
             prepared = _kernel_new_instance(PreparedADOperator{
@@ -3653,12 +3651,18 @@ function prepare_ad(kernel::PreparedKernel,
 end
 
 """
-    prepare_ad(kernel, backend, args...; active, warm=false, progress=nothing) -> PreparedADKernel
+    prepare_ad(kernel, backend, args...; active, retain=(), warm=false, progress=nothing) -> PreparedADKernel
 
 Prepare a reusable gradient for a low-level [`NonAllocatingKernel`](@ref)
 whose boundary is already fully selected. Such kernels accept only their
-positional HAVE values and must expose exactly one scalar WANT. `active` may be
-one port identifier or an ordered tuple of identifiers.
+positional HAVE values. `active` may be one port identifier or an ordered tuple
+of identifiers. Leave one scalar objective and name all other WANT ports in
+`retain`, as for a [`PreparedKernel`](@ref). Retention requires a backend
+that keeps the primal sweep ([`ad_retains_primal_sweep`](@ref)).
+[`ad_value_gradient_and_retained!`](@ref) returns an owned
+snapshot of those values. [`ad_value_and_gradient!`](@ref) skips that copy.
+Retaining preparations keep the exemplar buffers even at new input sizes to
+avoid a second primal sweep. Steps that need a different size may allocate.
 
 The preparation seeds the kernel's caches once with the exemplar arguments,
 then differentiates the same step program through AD-owned concretely-typed
@@ -3677,19 +3681,18 @@ so the differentiated callable carries no bound data and ordinary reverse-mode
 The seeding call evaluates the program at the exemplar arguments, so their
 values decide which operations the gradient gives a reusable buffer: those
 that call reaches, which excludes a branch it does not take. The exemplar
-need not be a point where the program evaluates. If the program throws there
+must allow evaluation when retaining outputs, to establish their types.
+Otherwise, if the program throws there
 (an ODE that does not integrate at the exemplar, a domain error), preparation
 warns, naming the error, and continues: the operations that call did not
 reach allocate on every gradient call, as an untaken branch's do, and values
 and gradients are unchanged. For every buffer to be reused, prepare at a point
 where the program evaluates. An `InterruptException` is rethrown.
 
-Result types must be stable across calls: a step whose result type changes
-after preparation fails loudly instead of silently reseeding. Each materialized
-plate or scan output fills the buffer the exemplar call produced, so the
-gradient also keeps those shapes: a call whose output has another shape fails
-loudly; prepare the gradient again for it. Like every
-[`PreparedADKernel`](@ref), the stored preparation is mutable and not
+Result types must be stable across calls. A step whose result type changes
+after preparation fails loudly. Prepare at the sizes you plan to reuse.
+Changing sizes can require fresh storage even when the types stay the same.
+Like every [`PreparedADKernel`](@ref), the stored preparation is mutable and not
 thread-safe; prepare one object per concurrent caller.
 
 Forward-mode backends that push dual numbers through the differentiated
