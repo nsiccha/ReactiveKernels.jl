@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.161
+
+- In `prepare_nonallocating`, a plate whose cells read strided rows of a shared
+  matrix with a `@simd` loop (`A[b, :]`) chooses once per call between reading
+  them in place and copying them into a buffer. Its gradient now reads rows
+  under 48 entries in place, which took 0.82 to 0.92 of the time over rows of 16
+  to 28 entries and about the same from 32. The value keeps its bound of 32.
+  This needs rows whose length the sizes of the shared operands decide, in cells
+  with no other buffers; other gradients still copy every such row. Where the
+  choice changes, results can differ by rounding, since the loop sums in another
+  order.
+
 ## 0.2.160
 
 - A helper built by `compile_helper` that calls another such helper infers the

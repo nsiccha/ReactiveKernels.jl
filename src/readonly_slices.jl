@@ -36,8 +36,9 @@
 # arrays as a kernel of its own (`_nonalloc_nested_plates`). The slices marked
 # here are rewritten in the plan that kernel is prepared from
 # (`_readonly_cell_plan`). Its step rule can pack a strided row a SIMD loop
-# reads into a reusable contiguous buffer, by the row's length
-# (`_nonalloc_row_choice!`, `_readonly_row_in_place`).
+# reads into a reusable contiguous buffer, by the row's length, chosen by the
+# cell (`_nonalloc_row_choice!`, `_readonly_row_in_place`) or once by its plate
+# (`_readonly_rows_in_place`).
 # A slice nested in a call is one recipe with that call and not a slice recipe;
 # RKPPL's cells split it (`__rk_split`), and a `@kernel` plate's do not.
 #
@@ -626,42 +627,50 @@ struct _ReadOnlySliceOp{F,O}
 end
 @inline (op::_ReadOnlySliceOp)(args...) = op.slice(args...)
 
-# Whether a cell reads a strided row that a SIMD loop reads (`prefer_buffer`)
-# in place, by its length `n`, which only the running cell knows
-# (`_nonalloc_row_choice!`). A short row is faster in place, a long one packed
+# Whether a strided row that a SIMD loop reads (`prefer_buffer`) is read in
+# place, by its length `n`. A short row is faster in place, a long one packed
 # into the cell's reused buffer, where the loop reads it at unit stride and
-# vectorizes. `within_autodiff()` is the constant `false` outside
-# differentiation and Enzyme's interpreter folds it to `true` inside, as
-# `_nonallocating_call` reads it, so the gradient of `prepare_ad` takes the
-# second bound and the value the first. A bound of 0 folds the choice to the
-# constant `false`, so that program holds the packed read alone.
+# vectorizes. Who chooses depends on where the length is known:
 #
-# Measured (todo 07upouv, decision 15qyghm): the `@simd` sum of a row of
-# `reshape(z, 4, :)`, 200 cells that keep their results, Julia 1.10.12, Enzyme
-# dogfood, each arm of the program that holds both reads forced in turn:
+# - The plate, once before its loop (`_readonly_rows_in_place`), where the sizes
+#   of its shared operands decide the length of every such row. It chooses for
+#   the value and for the gradient. When it reads in place, its cells run over
+#   tables that hold no slot, for which the cell's own choice is the constant
+#   `true`, so that loop writes no buffer.
+# - The cell otherwise (`_nonalloc_row_choice!`), for the value only. Its
+#   gradient packs every row: a write into the buffer that can follow a row's
+#   reads in the plate's loop keeps Enzyme's reverse pass from reading the row
+#   again from its parent, and in place was then slower on one of the two CPUs
+#   below from 16 entries (todo 07upouv).
 #
-# | Row length | Value, in place over packed | | Gradient, in place over packing only | |
+# `within_autodiff()` is the constant `false` outside differentiation and
+# Enzyme's interpreter folds it to `true` inside, as `_nonallocating_call` reads
+# it.
+#
+# Measured (todo 18jvspw): the `@simd` sum of a row of `reshape(z, 4, :)`, 200
+# cells that keep their results, Julia 1.10.12, Enzyme dogfood be9fbab1, the
+# program that only reads in place over the one that packs:
+#
+# | Row length | Value     |           | Gradient  |           |
 # | ---------- | --------- | --------- | --------- | --------- |
 # |            | strato2   | gordito   | strato2   | gordito   |
-# | 16-28      | 0.93-0.96 | 0.91-0.97 | 1.04-1.10 | 0.93-1.00 |
-# | 32-48      | 1.24-1.59 | 1.14-1.17 | 1.14-1.25 | 1.04-1.11 |
-# | 64         | 1.76      | 1.50      | 1.31      | 1.23      |
-# | 128        | 2.59      | 2.00      | 1.56      | 1.43      |
-# | 256        | 3.40      | 2.65      | 1.72      | 1.64      |
+# | 16-28      | 0.93-0.96 | 0.91-0.97 | 0.85-0.91 | 0.83-0.89 |
+# | 32-46      | 1.14-1.24 | 1.08-1.19 | 0.96-1.01 | 0.93-0.98 |
+# | 48-56      | 1.45-1.52 | 1.08-1.09 | 1.08-1.09 | 0.93-0.94 |
+# | 64         | 1.73      | 1.47      | 1.18      | 1.04      |
+# | 128        | 2.51      | 1.93      | 1.42      | 1.21      |
+# | 256        | 3.21      | 2.78      | 1.63      | 1.33      |
 #
-# Each bound is the shortest measured length at which in place stopped being
-# faster on either CPU. Differentiated, that is the shortest: in place was
-# slower on strato2 from 16. Holding both reads also slowed the gradient's
-# packed arm by up to 10% against a program that only packs: once a write into
-# the buffer can follow a row's reads in the plate's loop, Enzyme's reverse pass
-# no longer reads the row from its parent. A hand-written Enzyme loop of the
-# same reads shows both. So the gradient packs every such row.
+# The value's first row is from todo 07upouv. Each bound is the shortest measured
+# length at which in place was clearly slower on either CPU.
 const _READONLY_ROW_IN_PLACE_BELOW = 32
-const _READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED = 0
-@inline _readonly_row_in_place(n::Int) = _readonly_row_in_place(n,
-    EnzymeCore.within_autodiff() ? _READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED :
-                                   _READONLY_ROW_IN_PLACE_BELOW)
-@inline _readonly_row_in_place(n::Int, below::Int) = below > 0 && n < below
+const _READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED = 48
+@inline _readonly_row_in_place(::Nothing, n::Int) = true
+@inline _readonly_row_in_place(slot, n::Int) =
+    !EnzymeCore.within_autodiff() && n < _READONLY_ROW_IN_PLACE_BELOW
+@inline _readonly_rows_in_place(n::Int, differentiated::Bool) =
+    n < (differentiated ? _READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED :
+                          _READONLY_ROW_IN_PLACE_BELOW)
 
 function _readonly_slice_recipe(q::Recipe, prefer_buffer::Bool)
     params = _readonly_slice_form(q).params

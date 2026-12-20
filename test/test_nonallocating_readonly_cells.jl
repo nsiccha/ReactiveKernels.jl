@@ -45,6 +45,7 @@ projected(frequency, row, coordinate) = transpose(frequency) * response(frequenc
     s
 end
 row_norm(frequency, row, coordinate) = norm2(row) * coordinate
+pair_norm(row, other, coordinate) = (norm2(row) * norm2(other)) * coordinate
 other_norm(frequency, row, coordinate) = (norm2(coordinate) + row[1]) * coordinate
 # The cell's operand itself.
 passes(coordinate) = coordinate
@@ -82,6 +83,26 @@ for (name, callee, parent) in (
         field = plate(block, coordinates) do b, coordinate
             row = coefficients[b, :]
             $callee(frequency, row, coordinate)
+        end
+        total = total_of(field)
+        return total
+    end
+end
+# Rows a SIMD loop reads whose lengths the plate's shared operands decide, here
+# of two matrices, and whose lengths they do not: a range the cell computes, and
+# a matrix of the cell's own.
+for (name, rows) in (
+        (:rows_simd_pair, (:(coefficients[b, :]), :(wide[b, :]))),
+        (:rows_simd_range, (:(coefficients[b, 1:size(coefficients, 2)]), :(wide[b, :]))),
+        (:rows_simd_computed, (:((coefficients .* coordinate[1])[b, :]), :(wide[b, :]))))
+    @eval @kernel $name(z::AbstractVector{Float64}, w::AbstractVector{Float64},
+            block::Vector{Int}, coordinates::Vector{Vector{Float64}}, blocks::Int) = begin
+        coefficients = reshape(z, blocks, length(z) ÷ blocks)
+        wide = reshape(w, blocks, length(w) ÷ blocks)
+        field = plate(block, coordinates) do b, coordinate
+            row = $(rows[1])
+            other = $(rows[2])
+            pair_norm(row, other, coordinate)
         end
         total = total_of(field)
         return total
@@ -259,6 +280,9 @@ end
 # How each nested plate stores its cells' results (`_nested_plate_store`).
 rc_stores(kernel) = [typeof(slot[]).parameters[1] for slot in kernel.caches
                      if slot isa Base.RefValue && slot[] isa RC_EXT._NestedPlateCache]
+# The rows each nested plate chooses how to read before its loop (`_InPlaceRows`).
+rc_rows(kernel) = [RC_EXT._nested_plate_rows(slot[]) for slot in kernel.caches
+                   if slot isa Base.RefValue && slot[] isa RC_EXT._NestedPlateCache]
 rc_nodes(ex) = ex isa Expr ? 1 + sum(rc_nodes, ex.args; init = 0) : 0
 # As in test_readonly_slices.jl: values bit for bit, gradients to the last bits
 # Enzyme's contracted arithmetic may round differently.
@@ -352,39 +376,56 @@ end
 
 @testset "a strided row a SIMD loop reads is packed only when it is long" begin
     RK = ReactiveKernels
-    # The value reads such a row in place below 32 entries; the gradient packs
-    # every one, holding no read in place (`_readonly_row_in_place`).
+    # The plate reads its cells' rows in place when they are short, by a bound
+    # for the value and one for the gradient (`_readonly_rows_in_place`).
     below = RK._READONLY_ROW_IN_PLACE_BELOW
-    @test below == 32 && RK._READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED == 0
-    @test RK._readonly_row_in_place(1) && RK._readonly_row_in_place(below - 1)
-    @test !RK._readonly_row_in_place(below)
-    differentiated(n) = Enzyme.autodiff(Enzyme.Reverse,
-        x -> RK._readonly_row_in_place(n) ? x : 2x, Enzyme.Active(1.0))[1][1]
-    @test differentiated(0) == differentiated(1) == differentiated(below - 1) == 2.0
+    gradient_below = RK._READONLY_ROW_IN_PLACE_BELOW_DIFFERENTIATED
+    @test RK._readonly_rows_in_place(below - 1, false) && !RK._readonly_rows_in_place(below, false)
+    @test RK._readonly_rows_in_place(gradient_below - 1, true) &&
+          !RK._readonly_rows_in_place(gradient_below, true)
+    # A cell that chooses for itself does so in the value alone; over tables
+    # without a buffer it reads in place at any length.
+    slot = Ref{Union{Nothing,Vector{Float64}}}(nothing)
+    @test RK._readonly_row_in_place(slot, below - 1) && !RK._readonly_row_in_place(slot, below)
+    @test RK._readonly_row_in_place(nothing, typemax(Int))
+    # 1 where the differentiated call reads in place, 2 where it packs.
+    differentiated(slot, n) = Enzyme.autodiff(Enzyme.Reverse,
+        (x, slot, n) -> ReactiveKernels._readonly_row_in_place(slot, n) ? x : 2x,
+        Enzyme.Active(1.0), Enzyme.Const(slot), Enzyme.Const(n))[1][1]
+    @test differentiated(slot, 1) == 2.0 && differentiated(nothing, typemax(Int)) == 1.0
     # Row length 2F, 200 cells, as measured.
     point(F) = rc_arguments(; n = 200, blocks = 4, F)
     ordinary = prepare(RC.rows_simd; exemplars = point(15))
     copying = rc_copying(() -> prepare_nonallocating(RC.rows_simd, point(15)...))
     # Prepared over short rows, the cell has packed none.
     kernel = prepare_nonallocating(RC.rows_simd, point(15)...)
+    @test last.(only(rc_rows(kernel))) == ((2,),) && rc_rows(copying) == [nothing]
     @test rc_packed_lengths(kernel) == []
     @test kernel(point(15)...) == ordinary(point(15)...)
     @test rc_packed_lengths(kernel) == []
     ad = prepare_ad(kernel, RC_BACKEND, point(15)...; active = :z)
-    for F in (15, 16, 63, 128, 15)
+    last_short, first_long = (gradient_below - 1) ÷ 2, cld(gradient_below, 2)
+    for F in (15, last_short, 16, first_long, 63, 128, 15)
         args = point(F)
-        packed = rc_packed_lengths(kernel)
+        packed, ad_packed = rc_packed_lengths(kernel), rc_packed_lengths(ad; without = kernel)
         # The packed row is read as the copying program reads it, the row in
         # place as `prepare`'s program does, bit for bit.
         @test kernel(args...) == (2F < below ? ordinary : copying)(args...)
         @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
-        # The gradient packs every row, into its own cells' buffers.
+        # The gradient packs its long rows into its own cells' buffers.
         value, gradient = ad_value_and_gradient(ad, args...)
-        @test rc_packed_lengths(ad; without = kernel) == [2F]
+        @test value == (2F < gradient_below ? ordinary : copying)(args...)
+        @test rc_packed_lengths(ad; without = kernel) == (2F < gradient_below ? ad_packed : [2F])
         @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
         expected, reference = rc_gradient(ordinary, args)
         @test rc_same(value, expected)
         @test rc_same(gradient, reference)
+        # Enzyme over the kernel's own call, whose cells' slots are fresh.
+        dz = zero(args[1])
+        Enzyme.autodiff(Enzyme.Reverse, Enzyme.Const(kernel), Enzyme.Active,
+            Enzyme.Duplicated(args[1], dz), map(Enzyme.Const, args[2:end])...)
+        @test rc_same(dz, reference)
+        @test rc_packed_lengths(kernel) == (2F < below ? packed : [2F])
     end
     # Warm calls allocate only the cells' results, whichever read they take.
     bytes(f) = (f(); f(); minimum(@allocated(f()) for _ in 1:3))
@@ -393,6 +434,41 @@ end
     g_short, g_long = zeros(length(short[1])), zeros(length(long[1]))
     @test bytes(() -> ad_value_and_gradient!(ad, g_short, short...)) ==
           bytes(() -> ad_value_and_gradient!(ad, g_long, long...))
+    # No cell: both loops are empty.
+    @test kernel(short[1], short[2], Int[], Vector{Float64}[], short[5]) == 0.0
+    @test_throws BoundsError kernel(short[1], short[2], [5], short[4][1:1], short[5])
+    @test_throws BoundsError kernel(long[1], long[2], [5], long[4][1:1], long[5])
+end
+
+@testset "a plate chooses for its cells where its operands decide every row's length" begin
+    _, _, block, coordinates, blocks = rc_arguments(; n = 40, blocks = 4, F = 2)
+    operands(F, G) = (collect(range(-0.3, 0.4; length = 2F * blocks)),
+                      collect(range(0.5, -0.2; length = 2G * blocks)), block, coordinates, blocks)
+    for (spec, chooses) in ((RC.rows_simd_pair, true), (RC.rows_simd_range, false),
+                            (RC.rows_simd_computed, false))
+        exemplar = operands(8, 8)
+        kernel = prepare_nonallocating(spec, exemplar...)
+        @test rc_in_place(kernel) && rc_gathers(kernel)
+        hoisted = only(rc_rows(kernel))
+        # The two rows are of different shared operands.
+        chooses ? (@test allunique(first.(hoisted)) && last.(hoisted) == ((2,), (2,))) :
+            (@test hoisted === nothing)
+        ordinary = prepare(spec; exemplars = exemplar)
+        ad = prepare_ad(kernel, RC_BACKEND, exemplar...; active = :z)
+        # Both short, one long, the other long, both long, and short again.
+        for (F, G) in ((8, 8), (8, 64), (64, 8), (64, 64), (8, 8))
+            args = operands(F, G)
+            @test rc_same(kernel(args...), ordinary(args...))
+            value, gradient = ad_value_and_gradient(ad, args...)
+            expected, reference = rc_gradient(ordinary, args)
+            @test rc_same(value, expected)
+            @test rc_same(gradient, reference)
+        end
+    end
+    # No strided row a SIMD loop reads, so nothing to choose.
+    args = rc_arguments()
+    @test rc_rows(prepare_nonallocating(RC.rows, args...)) == [nothing]
+    @test rc_rows(prepare_nonallocating(RC.rows_simd_transposed, args...)) == [nothing]
 end
 
 @testset "a nested plate's cell keeps its copy: $name" for name in
