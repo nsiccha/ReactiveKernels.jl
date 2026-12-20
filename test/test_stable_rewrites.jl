@@ -199,6 +199,15 @@ end
     out = inv(s)
     return out
 end
+@kernel stable_inv_unit(u::Real) = begin
+    s = exp(u) * 1.0
+    out = inv(s)
+    return out
+end
+@kernel scaled_inv(u::Float64, c::Float64) = begin
+    out = inv(c * exp(u))
+    return out
+end
 @kernel stable_div(u::Float64, x::Float64) = begin
     ell = exp(u)
     out = cos(x / ell)
@@ -279,6 +288,11 @@ end
     @test _vgradient(k, [800.0, 1.0]) ≈ [1.0, 0.0] atol = 1e-300
     k = prepare(stable_inv)
     @test _close(_reverse(k, -400.0)[1], -exp(big(400.0)))
+    k = prepare(stable_inv_unit)
+    @test _close(_reverse(k, -400.0)[1], -exp(big(400.0)))
+    @test k(-90f0) isa Float64
+    @test _close(k(-90f0), exp(big(90.0)))
+    @test prepare(scaled_inv)(0.3, 2.0) ≈ exp(-0.3) / 2
     k = prepare(stable_div)
     @test isfinite(_reverse(k, -400.0, 1.0)[1])
     @test isinf(_reverse(prepare(stable_div; simplify = false), -400.0, 1.0)[1])
@@ -575,6 +589,7 @@ end
     @test RK._rk_log_of(exp, 3) === 3.0
     @test RK._rk_log_of(exp, 2.5f0) === 2.5f0
     @test RK._rk_pow_of(exp, 1.0f0, Val(2)) isa Float32
+    @test RK._rk_inv_of(exp, -90, 1f0, true) === exp(90.0)
     @test RK._rk_log_one_plus(1.0, 1.0f-3) isa Float64
     @test RK._rk_log_one_plus(1, 1.0f-3) isa Float32
     @test RK._rk_logsumexp([Inf, 1.0]) == Inf
@@ -582,6 +597,8 @@ end
     @test RK._rk_logsumexp([-Inf, -Inf]) == -Inf
     A = [0.2 0.1; 0.1 0.3]
     @test RK._rk_log_of(exp, A) == log(exp(A))
+    @test RK._rk_inv_of(exp, A, 1.0, true) == inv(1.0 * exp(A))
+    @test RK._rk_inv_of(exp, A, 1.0, false) == inv(exp(A) * 1.0)
     @test RK._rk_pow_of(exp, A, Val(2)) == exp(A)^2
 end
 
