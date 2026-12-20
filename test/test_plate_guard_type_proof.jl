@@ -271,6 +271,26 @@ end
     @test isempty(arguments(Float64[], -1.0))
 end
 
+@testset "plate contracts combine declarations of aliases and accept partial evidence" begin
+    g = Graph()
+    declared(T) = RK._AuthoredDeclaration(T, :input)
+    x = value!(g, :x, Float64)
+    a = value!(g, :a, Float64; declaration = declared(Real))
+    b = value!(g, :b, Float64; declaration = declared(Float64))
+    y = value!(g, :y, Float64; declaration = declared(Number))
+    hint = value!(g, :hint, Vector{Float64})
+    for v in (a, b)
+        add!(g; inputs = (x,), outputs = (v,), op = abs, cse_key = :magnitude)
+    end
+    @test RK.canon_id(g, b.id) == a.id
+    p = plan(g; have = (a, y, hint), want = (a, y, hint))
+    proof = RK._plate_contract_value_types(p; have_types = Dict(y.id => Int))
+    @test proof[a.id] === Float64
+    @test proof[y.id] === Int
+    @test proof[hint.id] === Any
+    @test RK._plate_contract_value_types(p)[y.id] === Number
+end
+
 # A formal the called kernel computes itself is checked inside the call. It is
 # no argument of the call, so it does not keep the checked loop: the call's
 # own check orders the recipe that produces it behind the call's arguments.

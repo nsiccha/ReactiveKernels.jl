@@ -69,6 +69,25 @@ end
         body, constants, callables; externalize_scalars = true)
     @test values == (data, 0.5)
     @test external([0.1, 0.2], values...) == body(constants, callables, [0.1, 0.2])
+
+    # The fallback decision is memoized too. Its key has one type at every
+    # width, and distinguishes both the slots and their reconstruction.
+    memo = ReactiveKernels._ExternalizedBodies()
+    function bind(table)
+        _, operands = ReactiveKernels._externalize_bound_array_call(
+            body, table, callables; externalize_scalars = true, body_memo = memo)
+        operands
+    end
+    @test bind(constants) === constants
+    rebound = ((weights = [4.0],), -0.5)
+    @test bind(rebound) === rebound
+    @test length(memo.bodies) == 1
+    bind(((other = data.weights,), 0.5))
+    bind((nothing, data, 0.5))
+    bind((data, ntuple(Float64, 40)...))
+    @test length(memo.bodies) == 4
+    @test all(isnothing, Base.values(memo.bodies))
+    @test all(k -> typeof(k) === typeof(first(keys(memo.bodies))), keys(memo.bodies))
 end
 
 # Kernels whose bound data leave many hidden operands, evaluated once at file
