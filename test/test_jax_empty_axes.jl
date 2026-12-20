@@ -136,16 +136,16 @@ try:
     else:
         print("(value = %r,)" % float(jax.jit(module.kernel)(*args)))
 except Exception as e:
-    # Whether the error is the empty-axis check's `BoundsError`.
+    # Whether the error is the expected check's `BoundsError`.
     print("(bounds = %s,)" % ("true" if sys.argv[4] in str(e) else "false"))
 """
-function run_device(src, args; joint = true)
+function run_device(src, args; joint = true, message = EMPTY_AXIS)
     dir = mktempdir()
     write(joinpath(dir, "rk_module.py"), src)
     write(joinpath(dir, "args.py"), "ARGS = [" * join(map(_rk_py_input, args), ", ") * "]\n")
     write(joinpath(dir, "driver.py"), DRIVER)
     files = (joinpath(dir, "driver.py"), joinpath(dir, "rk_module.py"), joinpath(dir, "args.py"))
-    out = read(`$RK_JAX_PYTHON $files $(joint ? "joint" : "value") $EMPTY_AXIS`, String)
+    out = read(`$RK_JAX_PYTHON $files $(joint ? "joint" : "value") $message`, String)
     Base.eval(Module(), Meta.parse(out))
 end
 raised_bounds(r) = haskey(r, :bounds) && r.bounds
@@ -269,6 +269,157 @@ end
     text = string(jax_source(jax_empty_axes_statics; have = (:u,), want = :value))
     @test !occursin("_rk_empty_access", text)
     @test !occursin(".size != 0", text)
+end
+
+# Rows of a ragged table that are all empty (snag emit-the-jax-mod-ccef7164,
+# an EpiNow2 model where no record has breakpoints). A table the program
+# computes is then stored without columns, so each cell's row has no entries
+# and a scalar index into it raised `IndexError` in an arm no cell takes. The
+# module's own checks against each row's length report an index that runs.
+@kernel jax_empty_rows_pick(a::Float64, R::Vector{Vector{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(R, ids) do r, id
+        s = id > 0 ? a * r[id] : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+# The read of a literal position is taken before the branch.
+@kernel jax_empty_rows_first(a::Float64, R::Vector{Vector{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(R, ids) do r, id
+        s = id > 0 ? a * r[1] : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+# A loop whose number of steps is data.
+@kernel jax_empty_rows_loop(a::Float64, R::Vector{Vector{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(R, ids) do r, id
+        s = begin
+            t = a
+            for i in 1:id
+                t += a * r[i]
+            end
+            t
+        end
+        s
+    end
+    total = sum(cells)
+    return total
+end
+# An entry and a column of a matrix per cell.
+@kernel jax_empty_rows_entry(a::Float64, X::Vector{Matrix{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(X, ids) do x, id
+        s = id > 0 ? a * x[id, 2] : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+@kernel jax_empty_rows_column(a::Float64, X::Vector{Matrix{Float64}}, ids::Vector{Int}) = begin
+    cells = plate(X, ids) do x, id
+        s = id > 0 ? a * sum(x[:, id]) : a
+        s
+    end
+    total = sum(cells)
+    return total
+end
+
+# A ragged input as the table the program would compute: as wide as its
+# longest row, so without columns where every row is empty (`pad_ragged`
+# stores at least one column).
+function stored_rows(rows::Vector{<:VecOrMat{Float64}})
+    lengths = size.(rows, 1)
+    width, tail = maximum(lengths; init = 0), Base.tail(size(first(rows)))
+    table = zeros(length(rows), width, tail...)
+    for (k, row) in enumerate(rows), i in 1:(lengths[k] == 0 ? 0 : width)
+        selectdim(selectdim(table, 1, k), 1, i) .= selectdim(row, 1, min(i, lengths[k]))
+    end
+    table, lengths
+end
+const ROW_HAVE = (:a, :R, :ids)
+const CELL_HAVE = (:a, :X, :ids)
+const OUTSIDE_AXIS = "BoundsError: index outside array axis"
+
+@testset "guarded entries of rows that are all empty" begin
+    none, some = [Float64[], Float64[]], [[2.0, 5.0], Float64[], [3.0]]
+    picks = ((none, [0, 0]), (some, [0, 0, 0]), (some, [1, 0, 1]), (some, [2, 0, 1]))
+    # The cells of a loop take equally many steps here: the check in its body
+    # also runs for a cell that is done while another one steps. JAX does not
+    # reverse a loop whose end is traced.
+    steps = ((none, [0, 0]), (some, [0, 0, 0]), ([[2.0, 5.0], [4.0, 1.0]], [2, 2]))
+    for (spec, joint, cases) in ((jax_empty_rows_pick, true, picks),
+                                 (jax_empty_rows_first, true, picks),
+                                 (jax_empty_rows_loop, false, steps))
+        src = jax_source(spec; have = ROW_HAVE, want = :total)
+        # The read alone has the conditional; its checks are the row's own.
+        @test occursin(" if r.size != 0 else jnp.zeros((), dtype=r.dtype))", string(src))
+        @test !occursin("_rk_empty_access", string(src))
+        f = prepare(spec; have = ROW_HAVE, want = :total)
+        rk_jax_available() || (@test_skip false; continue)
+        call(rows, ids) =
+            run_device(src, (1.5, stored_rows(rows)..., ids); joint, message = OUTSIDE_AXIS)
+        for (rows, ids) in cases
+            r = call(rows, ids)
+            @test r.value ≈ f(1.5, rows, ids)
+            # Every cell is linear in `a`.
+            joint && @test only(r.grad) ≈ f(1.0, rows, ids)
+        end
+        # An index Julia refuses raises, whether the table has columns or not.
+        for (rows, ids) in ((none, [0, 1]), (some, [1, 1, 1]))
+            @test_throws BoundsError f(1.5, rows, ids)
+            @test raised_bounds(call(rows, ids))
+        end
+    end
+end
+
+@testset "guarded entries and columns of matrices that are all empty" begin
+    A, B = [1.0 2.0; 3.0 4.0], [5.0 6.0]
+    for (spec, none, axis) in ((jax_empty_rows_entry, zeros(0, 2), "size"),
+                               (jax_empty_rows_column, zeros(2, 0), "shape[1]"))
+        src = jax_source(spec; have = CELL_HAVE, want = :total)
+        @test occursin(" if x.$axis != 0 else jnp.zeros(", string(src))
+        f = prepare(spec; have = CELL_HAVE, want = :total)
+        rk_jax_available() || (@test_skip false; continue)
+        call(cells, ids) = run_device(src, (1.5, stored_rows(cells)..., ids); message = OUTSIDE_AXIS)
+        for (cells, ids) in (([none, none], [0, 0]), ([A, B], [0, 0]), ([A, B], [2, 1]))
+            r = call(cells, ids)
+            @test r.value ≈ f(1.5, cells, ids)
+            @test only(r.grad) ≈ f(1.0, cells, ids)
+        end
+        @test_throws BoundsError f(1.5, [none, none], [0, 1])
+        @test raised_bounds(call([none, none], [0, 1]))
+    end
+end
+
+# The reported shape: one plate computes the rows, another reads them.
+@kernel jax_empty_rows_computed(u::Vector{Float64}, counts::Vector{Int}, ids::Vector{Int}) = begin
+    rows = plate(counts) do n
+        zs = [2 * u[j] for j in 1:n]
+        zs
+    end
+    cells = plate(rows, ids) do r, id
+        s = id > 0 ? r[id] : u[1]
+        s
+    end
+    total = sum(cells)
+    return total
+end
+@testset "guarded entries of computed rows that are all empty" begin
+    have = (:u, :counts, :ids)
+    src = jax_source(jax_empty_rows_computed; have, want = :total, data = (:counts, :ids))
+    f = prepare(jax_empty_rows_computed; have, want = :total)
+    u = [0.5, 1.5, 2.5]
+    if rk_jax_available()
+        for (counts, ids) in (([0, 0], [0, 0]), ([0, 3], [0, 2]), ([1, 2], [1, 0]))
+            r = rk_jax_evaluate(src, "kernel", (u, counts, ids); grad = :joint, prepare = true)
+            @test r.value ≈ f(u, counts, ids)
+            @test r.grad ≈ fd_gradient(f, u, counts, ids) atol = 1e-6
+        end
+    else
+        @test_skip false
+    end
 end
 
 end

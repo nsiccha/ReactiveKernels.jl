@@ -2077,15 +2077,19 @@ function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
             axes === nothing &&
                 _jax_error("slicing a padded group vector has no JAX translation", _jax_where(ctx))
             _jax_array_bounds!(ctx, x, parts, values, nothing)
-            return _PyVal(_py_atom(x.code) * "[" * join(parts, ", ") * "]", T, false, x.extent,
-                          "", axes)
+            access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
+            v = _PyVal(_py_atom(x.code) * "[" * join(parts, ", ") * "]", T, false, x.extent,
+                       "", axes)
+            return target ? _jax_empty_axis_target(v, access) :
+                _jax_empty_axis_read(ctx, x, parts, v, access)
         end
         return _jax_gather_result(ctx, x, parts, T, values, kept; target)
     end
     # A scalar index into an axis that may be empty, in code that may never
     # run (`_jax_empty_axis_access`).
     access = _jax_empty_axis_access(ctx, x, values, keeps_dims)
-    v = _jax_gather_result(ctx, x, parts, T, values, kept; target, access)
+    v = _jax_gather_result(ctx, x, parts, T, values, kept; target,
+                           access = _jax_empty_axis_reports(access))
     target && return _jax_empty_axis_target(v, access)
     kept == 0 || return _jax_empty_axis_read(ctx, x, parts, v, access)
     hoisted = _jax_entry_before_branch(ctx, x, parts, v, access)
