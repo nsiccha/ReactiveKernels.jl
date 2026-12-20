@@ -184,6 +184,7 @@ function _js_literal_element(mod, a, E)
     end
     S === Bool && return "(" * _js_code(mod, a, _JS_COND + 1) * " ? 1 : 0)"
     S <: _JsNumber || return nothing
+    E === Float64 && _js_isbigint(a) && return "Number(" * _js_runtime(mod, a).code * ")"
     E === Int64 && S === Float64 && return _js_use!(mod, :_rk_int) * "(" * _js_runtime(mod, a).code * ")"
     _js_runtime(mod, a).code
 end
@@ -207,7 +208,7 @@ function _js_vector_copy(ir, T, source)
     _js_line!(ir.fn, out * "[" * i * " - 1] = " * _js_runtime(ir.fn.mod, converted).code * ";")
     ir.fn.indent -= 1
     _js_line!(ir.fn, "}")
-    _js_rt(out, T; ref = true)
+    _js_rt(out, T; ref = true, bigint = _js_isbigint(converted))
 end
 
 function _js_array_literal(ir, items, T)
@@ -220,7 +221,8 @@ function _js_array_literal(ir, items, T)
         c === nothing && return nothing
         push!(codes, c)
     end
-    _js_rt("[" * join(codes, ", ") * "]", T; pure = false)
+    _js_rt("[" * join(codes, ", ") * "]", T; pure = false,
+           bigint = eltype(T) === Int64 && any(_js_isbigint, items))
 end
 
 # A matrix literal of numbers, `[a b; c d]` (`hvcat`, in a kernel's recipe RK's

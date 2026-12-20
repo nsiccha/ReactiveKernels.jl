@@ -120,9 +120,23 @@ export function spin(x) { for (;;) {} }
             @test e isa ReactiveKernels.JSRunError && occursin("not available", e.message)
         end
 
+        @testset "BigInt values cross as 64-bit Int64" begin
+            mod = """
+export const INPUTS = [{ name: "k", type: "Int64" }];
+export const OUTPUTS = [{ name: "k", type: "Int64" }];
+export const RETURNS = "k";
+export function id(k) { return k; }
+"""
+            for v in (typemin(Int64), Int64(-1), Int64(0), typemax(Int64))
+                o = only(js_run(mod, :id, [(BigInt(v),)]))
+                @test o.error === nothing && o.value === v && !o.inputs_mutated
+            end
+        end
+
         @testset "arguments without a JavaScript form are refused" begin
             @test_throws ArgumentError js_run(ECHO, :echo, [(["a" => 1],)])
             @test_throws ArgumentError js_run(ECHO, :echo, [(2^60,)])
+            @test_throws ArgumentError js_run(ECHO, :echo, [(typemin(Int64),)])
             @test_throws ArgumentError js_run(ECHO, :echo, [([1.0],)]; vectors = :typed)
         end
     end

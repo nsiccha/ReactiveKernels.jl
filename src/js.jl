@@ -45,10 +45,12 @@ struct _JsVal
     pure::Bool
     prec::Int
     ref::Bool
+    bigint::Bool
+    param::Int
 end
-_js_rt(code, T; pure = true, prec = _JS_ATOM, ref = false) =
-    _JsVal(code, T, false, nothing, pure, prec, ref)
-_js_static(x) = _JsVal("", Core.Typeof(x), true, x, true, _JS_ATOM, true)
+_js_rt(code, T; pure = true, prec = _JS_ATOM, ref = false, bigint = false, param = 0) =
+    _JsVal(code, T, false, nothing, pure, prec, ref, bigint, param)
+_js_static(x) = _JsVal("", Core.Typeof(x), true, x, true, _JS_ATOM, true, false, 0)
 
 # Translation-time aggregates: a tuple of values, and a lazy broadcast.
 struct _JsTuple
@@ -69,6 +71,11 @@ _js_type(v::_JsStruct) = v.RT
 _js_type(v::_JsVal) = v.T
 _js_type(v::_JsTuple) = v.T
 _js_type(v::_JsBroadcast) = v.T
+_js_isbigint(v::_JsVal) = v.bigint
+_js_isbigint(v::_JsTuple) = any(_js_isbigint, v.items)
+_js_isbigint(::Any) = false
+_js_param(v::_JsVal) = v.param
+_js_param(::Any) = 0
 
 # --- module and function contexts ----------------------------------------------
 
@@ -81,22 +88,44 @@ _js_type(v::_JsBroadcast) = v.T
 mutable struct _JsModule
     defs::Vector{String}
     helpers::Dict{Any,Tuple{String,Any}}  # specialization => (name, return type)
+    helper_meta::Dict{String,Tuple{Bool,BitVector}}  # name => (returns_bigint, key_only_params)
     taken::Set{String}
     runtime::Set{Symbol}
     stack::Vector{String}
     callables::Set{String}
     scopes::Vector{Set{String}}
 end
-_JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Set{String}(),
-                        Set{Symbol}(), String[], Set{String}(), Set{String}[])
+_JsModule() = _JsModule(String[], Dict{Any,Tuple{String,Any}}(), Dict{String,Tuple{Bool,BitVector}}(),
+                        Set{String}(), Set{Symbol}(), String[], Set{String}(), Set{String}[])
 
 mutable struct _JsFn
     mod::_JsModule
     lines::Vector{String}
     indent::Int
     taken::Set{String}
+    key_params::BitVector
+    nonkey_params::BitVector
 end
-_JsFn(mod) = _JsFn(mod, String[], 1, Set{String}())
+_JsFn(mod, nparams::Int = 0) = _JsFn(mod, String[], 1, Set{String}(), falses(nparams), falses(nparams))
+
+function _js_mark_key_param!(fn::_JsFn, v)
+    p = _js_param(v)
+    p > 0 && p <= length(fn.key_params) && (fn.key_params[p] = true)
+    nothing
+end
+function _js_mark_nonkey_param!(fn::_JsFn, v)
+    if v isa _JsVal
+        p = v.param
+        p > 0 && p <= length(fn.nonkey_params) && (fn.nonkey_params[p] = true)
+    elseif v isa _JsTuple
+        foreach(e -> _js_mark_nonkey_param!(fn, e), v.items)
+    elseif v isa _JsStruct
+        foreach(e -> _js_mark_nonkey_param!(fn, e), v.fields)
+    elseif v isa _JsBroadcast
+        foreach(e -> _js_mark_nonkey_param!(fn, e), v.args)
+    end
+    nothing
+end
 
 function _js_error(mod::_JsModule, parts...)
     where = isempty(mod.stack) ? "" : " (in " * join(reverse(mod.stack), ", called from ") * ")"
@@ -168,7 +197,8 @@ function _js_number(x::Float64)
 end
 _js_number(x::Float32) = _js_number(Float64(x))
 function _js_number(x::Integer)
-    abs(x) <= 2^53 || throw(JSEmissionError("the integer $x is not exact as a JavaScript number"))
+    -(Int64(1) << 53) <= x <= (Int64(1) << 53) ||
+        throw(JSEmissionError("the integer $x is not exact as a JavaScript number"))
     string(x)
 end
 _js_string_literal(s) = "\"" * escape_string(String(s)) * "\""
@@ -852,6 +882,7 @@ mutable struct _JsIR
     slots::Vector{Any}
     slot_names::Vector{String}
     slot_assigns::Vector{Int}
+    slot_bigint::BitVector
     uses::Vector{Int}
     use_block::Vector{Int}
     block_of::Vector{Int}
@@ -921,7 +952,7 @@ function _js_narrow(v, T)
     end
     RT = Core.Compiler.widenconst(T)
     RT !== v.T && RT <: v.T && isconcretetype(RT) || return v
-    _JsVal(v.code, RT, false, nothing, v.pure, v.prec, v.ref)
+    _JsVal(v.code, RT, false, nothing, v.pure, v.prec, v.ref, v.bigint, v.param)
 end
 
 # Bind a value to a name when its code is not simple, so it may be read twice.
@@ -930,7 +961,7 @@ function _js_simple!(ir::_JsIR, v::_JsVal, hint = "t")
     v.ref && return v
     name = _js_local!(ir.fn, hint)
     _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
-    _js_rt(name, v.T; ref = true)
+    _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
 end
 _js_simple!(ir::_JsIR, v, hint = "t") = v
 
@@ -940,7 +971,7 @@ function _js_flush!(ir::_JsIR)
         v = ir.ssa[i]::_JsVal
         name = _js_local!(ir.fn, "t" * string(i))
         _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
-        ir.ssa[i] = _js_rt(name, v.T; ref = true)
+        ir.ssa[i] = _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
     end
     empty!(ir.pending)
 end
@@ -991,7 +1022,7 @@ function _js_define_ssa!(ir::_JsIR, i, v, T)
                 name = _js_local!(ir.fn, "t" * string(i))
                 _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
             end
-            v = _js_rt(name, v.T; ref = true)
+            v = _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
         end
     end
     ir.ssa[i] = v
@@ -1014,7 +1045,7 @@ function _js_assign_slot!(ir::_JsIR, n, v)
                 name = _js_local!(ir.fn, ir.ci.slotnames[n])
                 _js_line!(ir.fn, "const " * name * " = " * v.code * ";")
             end
-            v = _js_rt(name, v.T; ref = true)
+            v = _js_rt(name, v.T; ref = true, bigint = v.bigint, param = v.param)
         end
         ir.slots[n] = v
     elseif v isa _JsStruct && all(f -> f isa _JsVal, v.fields)
@@ -1038,14 +1069,17 @@ function _js_assign_slot!(ir::_JsIR, n, v)
                 ir.decl_at += 1
             end
             _js_line!(ir.fn, copy * " = " * _js_runtime(ir.fn.mod, f).code * ";")
-            push!(fields, _js_rt(copy, f.T; ref = true))
+            push!(fields, _js_rt(copy, f.T; ref = true, bigint = f.bigint, param = f.param))
         end
         ir.slots[n] = _JsStruct(v.T, fields, v.RT)
     else
         r = _js_runtime(ir.fn.mod, v)
         _js_flush!(ir)
         _js_line!(ir.fn, name * " = " * r.code * ";")
-        ir.slots[n] = _js_rt(name, Core.Compiler.widenconst(ir.ci.slottypes[n]); ref = true)
+        _js_mark_nonkey_param!(ir.fn, v)
+        ir.slot_bigint[n] |= _js_isbigint(v)
+        ir.slots[n] = _js_rt(name, Core.Compiler.widenconst(ir.ci.slottypes[n]); ref = true,
+                             bigint = ir.slot_bigint[n])
     end
 end
 
@@ -1104,6 +1138,10 @@ end
 function _js_foldable(fv, args)
     fv isa _JsVal && fv.static || return false
     f = fv.value
+    # Do not constant-fold random draws: `random_fold` produces arbitrary 64-bit
+    # Int64s (beyond JS Number's 2^53 limit), and literal calls emit the
+    # Threefry runtime consistently with `cpp_source` and `jax_source`.
+    (f === random_fold || f === random_uniform) && return false
     f isa Core.Builtin && return true
     f isa Type && return true
     types = Any[a isa _JsVal && a.static ? Core.Typeof(a.value) : _js_argtype(a) for a in args]
@@ -1122,6 +1160,7 @@ function _js_fold(fv, args)
     fv isa _JsVal && fv.static || return nothing
     all(a -> a isa _JsVal && a.static, args) || return nothing
     f = fv.value
+    (f === random_fold || f === random_uniform) && return nothing
     vals = Any[a.value for a in args]
     ok = if f === getproperty || f === getfield || f === Core.getfield
         # a constant of a module (`Iterators.filter` in a helper), as a global reads
@@ -1497,7 +1536,7 @@ function _js_ir(fn::_JsFn, ci::Core.CodeInfo, nargs::Int, sparams::Core.SimpleVe
         st isa Expr && st.head === :(=) && st.args[1] isa Core.SlotNumber && (assigns[st.args[1].id] += 1)
     end
     _JsIR(fn, ci, nargs, Vector{Any}(nothing, n), Vector{Any}(nothing, nslots),
-          fill("", nslots), assigns, uses, use_block, cfg_blocks, length(blocks) > 1, Set{String}(), 0, 0, Int[],
+          fill("", nslots), assigns, falses(nslots), uses, use_block, cfg_blocks, length(blocks) > 1, Set{String}(), 0, 0, Int[],
           nothing, "", Any[], sparams, Dict{Int,String}())
 end
 
@@ -1535,7 +1574,12 @@ function _js_declare_slots!(ir::_JsIR)
             _js_line!(ir.fn, "let " * name * ";")
         end
         ir.slot_names[n] = name
-        n <= ir.nargs && (ir.slots[n] = _js_rt(name, Core.Compiler.widenconst(ir.ci.slottypes[n]); ref = true))
+        if n <= ir.nargs
+            old = ir.slots[n]
+            ir.slot_bigint[n] = _js_isbigint(old)
+            ir.slots[n] = _js_rt(name, Core.Compiler.widenconst(ir.ci.slottypes[n]); ref = true,
+                                 bigint = ir.slot_bigint[n], param = _js_param(old))
+        end
     end
     ir.decl_at = length(ir.fn.lines)
     ir.decl_indent = ir.fn.indent
@@ -1609,6 +1653,72 @@ function _js_kwerr(mod::_JsModule, args)
     _js_rt("throw new JuliaError(\"MethodError\", " * _js_string_literal(msg) * ")", Union{}; pure = false)
 end
 
+# Track how a function's `Int64` parameters are used (key-only vs general
+# JavaScript `Number` operations) and refuse `Number`-only operations on a
+# 64-bit `BigInt` key returned by `random_fold` at emit time rather than
+# letting JavaScript throw a runtime `TypeError`.
+function _js_check_bigint_and_params!(ir::_JsIR, f, args::Vector{Any})
+    mod = ir.fn.mod
+    # Random primitives, user/RK helpers, closures, authored records and
+    # prepared kernels propagate key/BigInt state themselves.
+    (f === random_uniform || f === random_fold || f isa PreparedKernel) && return nothing
+    (f isa _AuthoredInputCheck || f isa _AuthoredCallCheck || f === _input_check) && return nothing
+    if f === Core.kwcall && length(args) >= 2 && _js_type(args[1]) <: NamedTuple &&
+       args[2] isa _JsVal && args[2].static && !_js_table_only(args[2].value)
+        return nothing
+    end
+    if !(f isa Core.Builtin) && !(f isa Type) && !(f isa Core.IntrinsicFunction) && !_js_table_only(f)
+        return nothing
+    end
+    if f isa Type && _js_record_type(f)
+        foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
+        return nothing
+    end
+    # Structural pass-throughs that forward values without coercing to Number.
+    if f in (Core.tuple, tuple, Core.getfield, getfield, getproperty, Base.indexed_iterate,
+             _kernel_destructure_element, Core._apply_iterate, Core.typeassert, isa,
+             identity, real, Int64, Base.Broadcast.broadcasted, _native_broadcasted,
+             Base.Broadcast.materialize, _native_broadcast_materialize, Base.Broadcast.materialize!,
+             Core.throw, throw, Base.structdiff, pairs, Base.Generator, collect, map,
+             first, last, length, size, eachindex, LinearIndices, axes, firstindex, lastindex,
+             view, Base.not_sametype, Core._hasmethod) ||
+       (f isa Type && f <: NamedTuple) ||
+       (f === convert && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value === Int64)
+        return nothing
+    end
+    refuse(op) = _js_error(mod, "a 64-bit key from `random_fold` is a BigInt in JavaScript and cannot be used with `",
+                           op, "`; pass keys to `random_fold` or the random draws")
+    if f === getindex
+        if !isempty(args) && args[1] isa _JsVal && args[1].static && args[1].value isa Type
+            # Typed array literal `T[a, b, ...]`: Int64/Float64 allow BigInt elements.
+            args[1].value in (Int64, Float64) || (any(_js_isbigint, args[2:end]) && refuse(f))
+            foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args[2:end])
+            return nothing
+        end
+        length(args) >= 2 && any(_js_isbigint, args[2:end]) && refuse(f)
+        length(args) >= 2 && foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args[2:end])
+        return nothing
+    elseif f === setindex!
+        length(args) >= 3 && any(_js_isbigint, args[3:end]) && refuse(f)
+        length(args) >= 2 && foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args[2:end])
+        return nothing
+    elseif f === fill
+        length(args) >= 2 && _js_isbigint(args[2]) && refuse(f)
+        foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
+        return nothing
+    elseif f in (Base.vect, vcat, _native_vcat, copy, push!, ==, !=, ===, <, <=, >, >=,
+                 iszero, ifelse, Core.ifelse, string, LazyString, Float64, float, something) ||
+           (f isa Type && f <: Exception) ||
+           (f === convert && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value === Float64) ||
+           (f isa Type && f in (Vector{Int64}, Vector{Float64}) && length(args) == 1)
+        foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
+        return nothing
+    end
+    any(_js_isbigint, args) && refuse(f)
+    foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args)
+    nothing
+end
+
 function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     mod = ir.fn.mod
     # A sub-kernel's value and gradient needs the backend's own AD, which no
@@ -1617,6 +1727,7 @@ function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
         "an ad_value_and_gradient_kernel has no JavaScript translation: a JavaScript " *
         "module has no automatic differentiation; jax_source and " *
         "cpp_source(runtime = :portable) translate it"))
+    _js_check_bigint_and_params!(ir, f, args)
     v = _js_record_call(ir, f, args, T)
     v === nothing || return v
     v = _js_complex_call(ir, f, args, T)
@@ -1752,26 +1863,43 @@ function _js_helper_call!(ir::_JsIR, f, args::Vector{Any}, T)
         return value
     end
     statics = Tuple(_js_specialized(a) ? a.value : nothing for a in args)
-    key = (f, Tuple(argtypes), statics)
-    name, RT = get(mod.helpers, key, ("", nothing))
-    if isempty(name)
-        name, RT = _js_helper!(mod, f, args, argtypes, key)
+    arg_bigints = Tuple(_js_isbigint(a) for a in args)
+    base_key = (f, Tuple(argtypes), statics)
+    name, RT = get(mod.helpers, base_key, ("", nothing))
+    reusable = if !isempty(name) && any(arg_bigints)
+        kp = get(mod.helper_meta, name, (false, falses(0)))[2]
+        all(k -> !arg_bigints[k] || (k <= length(kp) && kp[k]), eachindex(arg_bigints))
+    else
+        !isempty(name)
     end
+    if !reusable
+        key = any(arg_bigints) ? (f, Tuple(argtypes), statics, arg_bigints) : base_key
+        name, RT = get(mod.helpers, key, ("", nothing))
+        if isempty(name)
+            name, RT = _js_helper!(mod, f, args, argtypes, key, arg_bigints)
+        end
+    end
+    ret_bigint, h_key_params = get(mod.helper_meta, name, (false, falses(0)))
     rargs = String[]
-    for a in args
+    for (k, a) in enumerate(args)
         _js_specialized(a) && continue
+        if k <= length(h_key_params) && h_key_params[k]
+            _js_mark_key_param!(ir.fn, a)
+        else
+            _js_mark_nonkey_param!(ir.fn, a)
+        end
         push!(rargs, _js_runtime(mod, a).code)
     end
     pure = all(a -> _js_type(a) <: Union{Number,Bool}, args)
-    _js_rt(name * "(" * join(rargs, ", ") * ")", RT; pure)
+    _js_rt(name * "(" * join(rargs, ", ") * ")", RT; pure, bigint = ret_bigint)
 end
 
-function _js_helper!(mod::_JsModule, f, args, argtypes, key)
+function _js_helper!(mod::_JsModule, f, args, argtypes, key, arg_bigints = falses(length(args)))
     ci, RT, m, sparams = _js_typed(mod, f, argtypes)
     name = _js_helper_name!(mod, f)
     mod.helpers[key] = (name, RT)
     push!(mod.stack, "`" * string(nameof(f)) * "(" * join(("::" * string(T) for T in argtypes), ", ") * ")`")
-    fn = _JsFn(mod)
+    fn = _JsFn(mod, length(args))
     push!(mod.scopes, fn.taken)
     nargs = Int(m.nargs)
     ir = _js_ir(fn, ci, nargs, sparams)
@@ -1785,7 +1913,8 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key)
         else
             p = _js_local!(fn, ci.slotnames[k+1])
             push!(params, p)
-            ir.slots[k+1] = _js_rt(p, argtypes[k]; ref = true)
+            ir.slots[k+1] = _js_rt(p, argtypes[k]; ref = true, bigint = arg_bigints[k],
+                                   param = argtypes[k] === Int64 ? k : 0)
         end
     end
     if m.isva
@@ -1797,7 +1926,8 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key)
             else
                 p = _js_local!(fn, string(ci.slotnames[nargs]) * "_" * string(k - nfixed))
                 push!(params, p)
-                push!(items, _js_rt(p, argtypes[k]; ref = true))
+                push!(items, _js_rt(p, argtypes[k]; ref = true, bigint = arg_bigints[k],
+                                    param = argtypes[k] === Int64 ? k : 0))
             end
         end
         ir.slots[nargs] = _JsTuple(items, Tuple{argtypes[nfixed+1:end]...})
@@ -1807,6 +1937,9 @@ function _js_helper!(mod::_JsModule, f, args, argtypes, key)
     _js_body!(ir)
     pop!(mod.scopes)
     pop!(mod.stack)
+    ret_bigint = any(_js_isbigint, ir.returned)
+    h_key_params = BitVector(fn.key_params[k] && !fn.nonkey_params[k] for k in 1:length(args))
+    mod.helper_meta[name] = (ret_bigint, h_key_params)
     push!(mod.defs, "function " * name * "(" * join(params, ", ") * ") {\n" * join(fn.lines, "\n") * "\n}")
     (name, RT)
 end
@@ -1850,7 +1983,7 @@ function _js_inline!(fn::_JsFn, f, args::Vector{Any}, hint)
     any(l -> occursin("break " * label * ";", l), fn.lines[k+1:end]) ||
         (fn.lines[k] = replace(fn.lines[k], label * ": {" => "{"))
     _js_line!(fn, "}")
-    _js_rt(name, RT; ref = true), RT
+    _js_rt(name, RT; ref = true, bigint = any(_js_isbigint, ir.returned)), RT
 end
 
 # Straight-line inlined code: statements in order, the return value kept as a value.
@@ -1957,7 +2090,7 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
     _js_line!(ir.fn, out * "[" * i * "] = " * _js_runtime(mod, e).code * ";")
     ir.fn.indent -= 1
     _js_line!(ir.fn, "}")
-    _js_rt(out, dest === nothing ? T : dest.T; ref = true)
+    _js_rt(out, dest === nothing ? T : dest.T; ref = true, bigint = _js_isbigint(e))
 end
 
 function _js_element!(ir::_JsIR, v, elements, i)
@@ -1970,7 +2103,7 @@ function _js_element!(ir::_JsIR, v, elements, i)
     elseif haskey(elements, v)
         T = _js_type(v)
         ET = _js_isrange(v) ? Int64 : eltype(T)
-        return _js_rt(elements[v], ET; pure = true)
+        return _js_rt(elements[v], ET; pure = true, bigint = !_js_isrange(v) && _js_isbigint(v))
     elseif v isa _JsVal && v.static && v.value isa Ref
         # Any `Ref` type: the function of a dotted stable form is in a `_RwFn`.
         return _js_static(v.value[])
@@ -2146,7 +2279,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === inv && nums && length(args) == 1
         return _js_infix(ir, "/", _JS_MUL, _js_static(1.0), args[1], T)
     elseif haskey(_JS_COMPARE, f) && length(args) == 2 && all(a -> _js_isnumber(a), args)
-        return _js_infix(ir, _JS_COMPARE[f], f in (==, !=) ? _JS_EQ : _JS_REL, args[1], args[2], T)
+        op = f in (==, !=) && (_js_isbigint(args[1]) || _js_isbigint(args[2])) ?
+             (f === (==) ? "==" : "!=") : _JS_COMPARE[f]
+        return _js_infix(ir, op, f in (==, !=) ? _JS_EQ : _JS_REL, args[1], args[2], T)
     elseif haskey(_JS_COMPARE, f) && length(args) == 2 && all(_js_isbool, args)
         return _js_infix(ir, _JS_COMPARE[f], f in (==, !=) ? _JS_EQ : _JS_REL, args[1], args[2], T)
     elseif f === (!) && length(args) == 1 && _js_isbool(args[1])
@@ -2157,7 +2292,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         return _js_infix(ir, "!==", _JS_EQ, args[1], args[2], Bool)
     elseif f === ifelse && length(args) == 3 && _js_isbool(args[1])
         return _js_rt(_js_code(mod, args[1], _JS_COND + 1) * " ? " * _js_code(mod, args[2], _JS_COND) *
-                      " : " * _js_code(mod, args[3], _JS_COND), T; prec = _JS_COND)
+                      " : " * _js_code(mod, args[3], _JS_COND), T; prec = _JS_COND,
+                      bigint = _js_isbigint(args[2]) || _js_isbigint(args[3]))
     elseif f in (min, max) && nums && length(args) >= 2
         return _js_fcall(ir, f === min ? "Math.min" : "Math.max", args, T)
     elseif haskey(_JS_MATH, f) && nums && length(args) == 1
@@ -2306,10 +2442,12 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         d = args[2]
         d isa _JsVal && d.static && d.value == 1 && return _js_call!(ir, length, Any[args[1]], Int64)
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_isint(args[2])
-        return _js_fcall(ir, _js_use!(mod, :_rk_at), args, T)
+        r = _js_fcall(ir, _js_use!(mod, :_rk_at), args, T)
+        return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = r.pure, prec = r.prec, bigint = true) : r
     elseif f === getindex && length(args) == 2 && _js_isanyvector(args[1]) && _js_type(args[2]) === Vector{Int64}
         # `x[index]` for a vector of indices: a new vector, every index checked first.
-        return _js_fcall(ir, _js_use!(mod, :_rk_gather), args, T; pure = false)
+        r = _js_fcall(ir, _js_use!(mod, :_rk_gather), args, T; pure = false)
+        return _js_isbigint(args[1]) ? _js_rt(r.code, r.T; pure = false, prec = r.prec, bigint = true) : r
     elseif f === view && length(args) == 2 && _js_isanyvector(args[1]) && _js_isrange(args[2])
         # `@view x[a:b]`, read where it is used (`sum`, `length`, `getindex`).
         x, r = _js_simple!(ir, args[1], "x"), _js_range!(ir, args[2])
@@ -2331,7 +2469,8 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         _js_line!(ir.fn, "if (!(" * i.code * " >= 1 && " * i.code * " <= " * _js_range_length(r) * ")) throw new " *
                          _js_use!(mod, :JuliaError) * "(\"BoundsError\",\"attempt to access \" + " *
                          _js_range_length(r) * " + \"-element view at index [\" + " * i.code * " + \"]\");")
-        return _js_rt(x.code * "[" * _js_range_start(r) * " + " * _js_code(mod, i, _JS_ADD + 1) * " - 2]", T)
+        return _js_rt(x.code * "[" * _js_range_start(r) * " + " * _js_code(mod, i, _JS_ADD + 1) * " - 2]", T;
+                      bigint = _js_isbigint(x))
     elseif f === setindex! && length(args) == 3 && _js_isanyvector(args[1]) && _js_isint(args[3])
         _js_isflatvector(args[1]) || _js_type(args[2]) === eltype(_js_type(args[1])) || return nothing
         return _js_fcall(ir, _js_use!(mod, :_rk_set), args, T; pure = false)
@@ -2462,9 +2601,9 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
                       (f === zeros ? "0" : "1") * ")", T; pure = false)
     elseif f === fill && length(args) == 2 && _js_isnumber(args[1]) && _js_isint(args[2])
         return _js_rt("new Array(" * _js_runtime(mod, args[2]).code * ").fill(" *
-                      _js_runtime(mod, args[1]).code * ")", T; pure = false)
+                      _js_runtime(mod, args[1]).code * ")", T; pure = false, bigint = _js_isbigint(args[1]))
     elseif f === copy && length(args) == 1 && _js_isanyvector(args[1])
-        return _js_rt(_js_code(mod, args[1], _JS_ATOM) * ".slice()", T; pure = false)
+        return _js_rt(_js_code(mod, args[1], _JS_ATOM) * ".slice()", T; pure = false, bigint = _js_isbigint(args[1]))
     elseif f === collect && length(args) == 1 && args[1] isa _JsStruct && args[1].T === Base.Generator
         g = args[1]
         return _js_materialize!(ir, _JsBroadcast(g.fields[1] isa _JsVal ? g.fields[1].value : g.fields[1],
@@ -2494,7 +2633,7 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
            !isempty(args) && all(a -> _js_type(a) === eltype(T) || _js_type(a) === T, args)
         # a vector concatenated from vectors and numbers of its element type: a new array
         items = (_js_type(a) === T ? "..." * _js_code(mod, a, _JS_UNARY) : _js_runtime(mod, a).code for a in args)
-        return _js_rt("[" * join(items, ", ") * "]", T; pure = false)
+        return _js_rt("[" * join(items, ", ") * "]", T; pure = false, bigint = any(_js_isbigint, args))
     elseif f === (*) && length(args) >= 2 && all(a -> a isa _JsVal && _js_type(a) <: AbstractString, args)
         # string concatenation, as an error message builds it
         return _js_rt(join((_js_code(mod, a, _JS_ADD + 1) for a in args), " + "), String; prec = _JS_ADD)
@@ -2518,9 +2657,10 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
     elseif f === something && length(args) == 2 && Nothing <: _js_type(args[1]) && _js_isnumber(args[2]) &&
            T === _js_type(args[2])
         return _js_rt(_js_code(mod, args[1], _JS_OR + 1) * " ?? " * _js_code(mod, args[2], _JS_OR + 1), T;
-                      prec = _JS_OR)
+                      prec = _JS_OR, bigint = _js_isbigint(args[1]) || _js_isbigint(args[2]))
     elseif f === iszero && length(args) == 1 && _js_isnumber(args[1])
-        return _js_rt(_js_code(mod, args[1], _JS_EQ + 1) * " === 0", Bool; prec = _JS_EQ)
+        op = _js_isbigint(args[1]) ? " == 0" : " === 0"
+        return _js_rt(_js_code(mod, args[1], _JS_EQ + 1) * op, Bool; prec = _JS_EQ)
     elseif f in (cumprod, cumsum) && length(args) == 1 &&
            ((T == _js_type(args[1]) &&
              ((_js_istuple(args[1]) && _js_number_tuple(T, eltype(T))) ||
@@ -2645,7 +2785,8 @@ function _js_function_call(ir::_JsIR, f::Core.Builtin, args, T)
             return _js_rt(_js_code(mod, a, _JS_EQ) * " === null", Bool; prec = _JS_EQ)
         end
         all(_js_isfloat, args) && return _js_fcall(ir, "Object.is", args, Bool)
-        all(a -> _js_isint(a) || _js_isbool(a), args) && return _js_infix(ir, "===", _JS_EQ, a, b, Bool)
+        all(a -> _js_isint(a) || _js_isbool(a), args) &&
+            return _js_infix(ir, (_js_isbigint(a) || _js_isbigint(b)) ? "==" : "===", _JS_EQ, a, b, Bool)
         all(a -> _js_type(a) <: Array && (_js_isvector(a) || _js_ismatrix(a)), args) &&
             return _js_infix(ir, "===", _JS_EQ, a, b, Bool)
     elseif f === Core.ifelse
@@ -2696,7 +2837,9 @@ function _js_convert(ir, T, v)
         v isa _JsVal && v.static && return _js_static(T(v.value))
         return _js_rt(_js_code(ir.fn.mod, v, _JS_COND + 1) * " ? 1 : 0", T; prec = _JS_COND)
     end
-    T === Float64 && S <: _JsNumber && return _js_rt(v.code, Float64; prec = v.prec, ref = v.ref, pure = v.pure)
+    T === Float64 && S <: _JsNumber && return _js_isbigint(v) ?
+        _js_rt("Number(" * _js_runtime(ir.fn.mod, v).code * ")", Float64) :
+        _js_rt(v.code, Float64; prec = v.prec, ref = v.ref, pure = v.pure)
     T === Int64 && S === Float64 && return _js_fcall(ir, _js_use!(ir.fn.mod, :_rk_int), Any[v], Int64)
     _js_iscomplex_type(T) && (S <: Union{_JsNumber,Bool} || S <: Complex) &&
         return _js_complex_construct(ir, T, Any[v], T)
@@ -2819,22 +2962,39 @@ end
 # The kernel function of a plan. An exported one checks its inputs; an inner
 # one (a prepared kernel a recipe calls) is called with translated values.
 function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, shape;
-                            exported::Bool = true)
-    fn = _JsFn(mod)
+                            exported::Bool = true, arg_bigints = falses(length(argtypes)))
+    fn = _JsFn(mod, length(argtypes))
     push!(mod.scopes, fn.taken)
     values = Dict{ValueId,Any}()
     params = String[]
-    for (v, T) in zip(p.have, argtypes)
+    int_checks = Tuple{Int,Int,String}[]
+    for (idx, (v, T)) in enumerate(zip(p.have, argtypes))
         name = _js_local!(fn, v.name)
         push!(params, name)
         if exported
-            check, helper = _js_input_check(mod, name, T)
-            push!(mod.runtime, helper)
-            _js_line!(fn, check)
+            if T === Int64
+                _js_line!(fn, "")
+                push!(int_checks, (idx, length(fn.lines), name))
+            else
+                check, helper = _js_input_check(mod, name, T)
+                push!(mod.runtime, helper)
+                _js_line!(fn, check)
+            end
         end
-        values[canon_id(p.graph, v.id)] = _js_rt(name, T; ref = true)
+        values[canon_id(p.graph, v.id)] = _js_rt(name, T; ref = true,
+            bigint = idx <= length(arg_bigints) && arg_bigints[idx],
+            param = T === Int64 ? idx : 0)
     end
     wants = _js_plan_body!(fn, p, values)
+    for (idx, line_idx, name) in int_checks
+        if fn.key_params[idx] && !fn.nonkey_params[idx]
+            push!(mod.runtime, :_rk_key)
+            fn.lines[line_idx] = "  _rk_key(" * _js_string_literal(name) * ", " * name * ");"
+        else
+            push!(mod.runtime, :_rk_number)
+            fn.lines[line_idx] = "  _rk_number(" * _js_string_literal(name) * ", " * name * ", true);"
+        end
+    end
     out_types = if wants === nothing
         fill(Union{}, length(p.want))
     else
@@ -2843,6 +3003,9 @@ function _js_plan_function!(mod::_JsModule, fname::String, p::Plan, argtypes, sh
         _js_line!(fn, "return " * _js_shape(shape, out) * ";")
         Any[_js_value_type(w) for w in wants]
     end
+    ret_bigint = wants !== nothing && any(_js_isbigint, wants)
+    p_key_params = BitVector(fn.key_params[idx] && !fn.nonkey_params[idx] for idx in eachindex(argtypes))
+    mod.helper_meta[fname] = (ret_bigint, p_key_params)
     pop!(mod.scopes)
     code = (exported ? "export function " : "function ") * fname * "(" * join(params, ", ") * ") {\n" *
            join(fn.lines, "\n") * "\n}"
@@ -3008,11 +3171,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                 fn.indent -= 1
                 _js_line!(fn, "}")
                 _join_first_cell_guards!(fn.lines, start, first_cell.closed; brace = true)
-                result = _js_rt(name, result.T; ref = true)
+                result = _js_rt(name, result.T; ref = true, bigint = result.bigint, param = result.param)
             elseif result isa _JsVal && !result.static && !result.ref
                 name = _js_local!(fn, v.name)
                 _js_line!(fn, "const " * name * " = " * result.code * ";")
-                result = _js_rt(name, result.T; ref = true)
+                result = _js_rt(name, result.T; ref = true, bigint = result.bigint, param = result.param)
             elseif result isa _JsVal && result.ref && !result.static && !(result.code in before) &&
                    result.code in fn.taken && result.code != _js_identifier(v.name)
                 # a local this recipe computed: name it after its value
@@ -3020,7 +3183,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                 for k in start+1:length(fn.lines)
                     fn.lines[k] = _js_rename(fn.lines[k], result.code, name)
                 end
-                result = _js_rt(name, result.T; ref = true)
+                result = _js_rt(name, result.T; ref = true, bigint = result.bigint, param = result.param)
             end
             values[canon_id(p.graph, v.id)] = result
         else
@@ -3113,6 +3276,10 @@ end
 # runtime operands of the executable body, not specialization parameters.
 function _js_bound(mod::_JsModule, x::Union{Float64,Int64,Bool,UnitRange{Int64},Base.OneTo{Int64}}, hint)
     name = _js_module_name!(mod, "_rk_bound_", hint)
+    if x isa Int64 && !(-(Int64(1) << 53) <= x <= (Int64(1) << 53))
+        push!(mod.defs, "const " * name * " = " * string(x) * "n;")
+        return _js_rt(name, Int64; ref = true, bigint = true)
+    end
     code = _js_runtime(mod, _js_static(x)).code
     x isa AbstractRange && (code = "Object.freeze(" * code * ")")
     push!(mod.defs, "const " * name * " = " * code * ";")
@@ -3124,7 +3291,7 @@ function _js_bound(mod::_JsModule, x::Union{Tuple,NamedTuple}, hint)
     x isa Tuple && _js_uniform_tuple(typeof(x)) || return t
     name = _js_module_name!(mod, "_rk_bound_", hint)
     push!(mod.defs, "const " * name * " = Object.freeze(" * _js_runtime(mod, t).code * ");")
-    _js_rt(name, typeof(x); ref = true)
+    _js_rt(name, typeof(x); ref = true, bigint = _js_isbigint(t))
 end
 function _js_bound(mod::_JsModule, x::ComplexF64, hint)
     name = _js_module_name!(mod, "_rk_bound_", hint)
@@ -3158,7 +3325,8 @@ function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
         A isa Type && A <: valtype(v) || _js_error(mod, "a prepared kernel's input `", v.name,
             "` (a `", valtype(v), "`) given a `", A, "`")
     end
-    key = (:prepared, objectid(k), Tuple(argtypes))
+    arg_bigints = Tuple(_js_isbigint(a) for a in args)
+    key = any(arg_bigints) ? (:prepared, objectid(k), Tuple(argtypes), arg_bigints) : (:prepared, objectid(k), Tuple(argtypes))
     name, RT = get(mod.helpers, key, ("", nothing))
     if isempty(name)
         hint = length(p.want) == 1 ? only(p.want).name : :kernel
@@ -3166,7 +3334,7 @@ function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
         shape = length(p.want) == 1 ? only(p.want).name : Tuple(v.name for v in p.want)
         push!(mod.stack, "prepared kernel `" * string(hint) * "`")
         code, out_types = _with_simplify(k.simplify) do
-            _js_plan_function!(mod, name, p, argtypes, shape; exported = false)
+            _js_plan_function!(mod, name, p, argtypes, shape; exported = false, arg_bigints)
         end
         pop!(mod.stack)
         push!(mod.defs, code)
@@ -3176,9 +3344,17 @@ function _js_function_call(ir::_JsIR, k::PreparedKernel, args, T)
         # the kernel stays alive, so its id stays unique
         mod.helpers[(:prepared_kernel, objectid(k))] = ("", k)
     end
+    ret_bigint, p_key_params = get(mod.helper_meta, name, (false, falses(0)))
+    for (idx, a) in enumerate(args)
+        if idx <= length(p_key_params) && p_key_params[idx]
+            _js_mark_key_param!(ir.fn, a)
+        else
+            _js_mark_nonkey_param!(ir.fn, a)
+        end
+    end
     rargs = String[_js_runtime(mod, a).code for a in args]
     _js_flush!(ir)
-    _js_rt(name * "(" * join(rargs, ", ") * ")", RT; pure = false)
+    _js_rt(name * "(" * join(rargs, ", ") * ")", RT; pure = false, bigint = ret_bigint)
 end
 
 # An authored plate: a loop over its cells, each running the cell plan. A
@@ -3252,7 +3428,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         name = _js_local!(fn, body.have[k].name)
         el = single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
         _js_line!(fn, "const " * name * " = " * el * ";")
-        _js_rt(name, eltype(T); ref = true)
+        _js_rt(name, eltype(T); ref = true, bigint = _js_isbigint(a))
     end
     shared_vals = Dict{ValueId,Any}()
     if has_setup
@@ -3294,10 +3470,12 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
     wants = _js_plan_body!(fn, row_plan, cell; first_cell)
     isempty(first_cell.held) ||
         insert!(fn.lines, loop, "  "^(fn.indent - 1) * "let " * join(first_cell.held, ", ") * ";")
+    out_bigint = false
     E = if wants === nothing
         _checked_plate_element!(_UninferredValue[], op, map(_js_value_type, inputs), Symbol[])
     else
         w = only(wants)
+        out_bigint = _js_isbigint(w)
         _js_line!(fn, out * "[" * i * "] = " * _js_runtime(mod, w).code * ";")
         _js_value_type(w)
     end
@@ -3308,7 +3486,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         _js_line!(fn, "}")
     end
     T = Vector{E}
-    _js_rt(out, T; ref = true), T
+    _js_rt(out, T; ref = true, bigint = out_bigint), T
 end
 
 # An authored scan: a loop over its sequences carrying the step's state; the
@@ -3345,7 +3523,17 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
     _js_line!(fn, "for (let " * i * " = 0; " * i * " < " * n * "; " * i * "++) {")
     fn.indent += 1
     step = Dict{ValueId,Any}()
-    step[canon_id(body.graph, body.have[1].id)] = _js_rt(carry, _js_value_type(inputs[1]); ref = true)
+    carry_T = _js_value_type(inputs[1])
+    carry_param = _js_param(inputs[1])
+    carry_slot = 0
+    if carry_T === Int64 && !_js_isbigint(inputs[1]) && carry_param == 0
+        push!(fn.key_params, false)
+        push!(fn.nonkey_params, false)
+        carry_slot = length(fn.nonkey_params)
+        carry_param = carry_slot
+    end
+    step[canon_id(body.graph, body.have[1].id)] = _js_rt(carry, carry_T; ref = true,
+        bigint = _js_isbigint(inputs[1]), param = carry_param)
     for (k, a) in enumerate(seqs)
         v = body.have[1+k]
         step[canon_id(body.graph, v.id)] = if _js_isrange(a)
@@ -3353,7 +3541,7 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
         else
             name = _js_local!(fn, v.name)
             _js_line!(fn, "const " * name * " = " * a.code * "[" * i * "];")
-            _js_rt(name, eltype(_js_type(a)); ref = true)
+            _js_rt(name, eltype(_js_type(a)); ref = true, bigint = _js_isbigint(a))
         end
     end
     for (k, j) in enumerate(shared)
@@ -3362,6 +3550,7 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
         step[canon_id(body.graph, body.have[1+length(seqs)+k].id)] = a
     end
     wants = _js_plan_body!(fn, body, step)
+    out_bigint = false
     T = if wants === nothing
         # A step can fail computing its carry and have an independently
         # typed output. Use the same type walk as the native value audit.
@@ -3371,6 +3560,11 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
         _scan_result_type(op, types, outputs[canon_id(body.graph, body.want[2].id)])
     else
         next, output = wants
+        if !_js_isbigint(inputs[1]) && _js_isbigint(next) && carry_param > 0 &&
+           carry_param <= length(fn.nonkey_params) && fn.nonkey_params[carry_param]
+            _js_error(mod, "a scan step carries a 64-bit key from `random_fold` (a BigInt in JavaScript) into a Number operation on the next iteration")
+        end
+        out_bigint = _js_isbigint(output)
         o = _js_runtime(mod, output)
         _js_line!(fn, out * "[" * i * (I ? " + 1" : "") * "] = " * o.code * ";")
         _js_line!(fn, carry * " = " * _js_runtime(mod, next).code * ";")
@@ -3378,7 +3572,7 @@ function _js_scan!(fn::_JsFn, op::_AuthoredScanOp{K,A,I,H}, inputs, hint) where 
     end
     fn.indent -= 1
     _js_line!(fn, "}")
-    _js_rt(out, T; ref = true), T
+    _js_rt(out, T; ref = true, bigint = out_bigint), T
 end
 
 _js_typename(T) = string(T)
@@ -3489,6 +3683,13 @@ from FourierTools' Julia code.
 storage with the parent. Its dimensions must be nonnegative: Julia can
 construct a `ReshapedArray` view with negative axes, which JavaScript's
 array representation cannot hold and explicitly refuses.
+Counter-based random draws (`random_fold`, `random_uniform`, `random_normal`,
+`random_bool`, `random_uniforms`, `random_normals`, `random_gamma`,
+`random_gammas`) emit Random123's Threefry2x32-20 block with its BSD notice
+using 32-bit JavaScript operations; `random_fold` returns a signed 64-bit
+`BigInt`, and random calls accept either an exact `Number` integer
+(`|x| <= 2^53`) or a `BigInt` key. Non-key arithmetic on a `random_fold`
+result raises `JSEmissionError`.
 Plain Julia helpers are translated from their
 typed code, branches, early returns and loops included, without annotation;
 helpers taking views retain the view's parent and index expressions by inlining

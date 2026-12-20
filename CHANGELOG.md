@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.156
+
+- `js_source` translates the counter-based random draws (`random_fold`,
+  `random_uniform`, `random_normal`, `random_bool`, `random_uniforms`,
+  `random_normals`, `random_gamma`, `random_gammas`) by emitting Random123's
+  Threefry2x32-20 block with its BSD license notice in 32-bit JavaScript
+  operations. Folds, uniforms, Bools and central-region normals agree bit for
+  bit with native Julia, `cpp_source` and `jax_source`; tail normals and Gamma
+  draws agree to rounding. `random_fold` returns a signed 64-bit `BigInt`,
+  random primitives, key-only `Int64` module inputs, and bound 64-bit `Int64`
+  keys accept either an exact `Number` integer (`|x| <= 2^53`) or a 64-bit
+  `BigInt`, and `js_run` encodes `BigInt` inputs and decodes `BigInt` outputs
+  to `Int64`. Before, random draws raised `JSEmissionError`. See
+  [Random draws](docs/src/random.md).
+
 ## 0.2.155
 
 - `jax_source` works in Julia scripts that call documented helpers such as
