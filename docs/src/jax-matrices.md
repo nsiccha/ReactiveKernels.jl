@@ -7,6 +7,26 @@ stores both sizes beside the entries, as described under
 [JAX array operations and loops](jax-array-loops.md) covers stacking and
 joining vectors.
 
+## Packed results
+
+A packed matrix result is a pair of JAX arrays, `values, shapes`. For one
+matrix, `values` is a vector and `shapes` holds `(rows, cols)`. For a plate
+of `N` matrices, `values` has one padded row per member and `shapes` has
+size `(N, 2)`, even for an empty plate. This preserves the difference between `(0, 2)` and `(3, 0)`.
+The pair occupies one tuple slot or one dictionary key, so a named request
+can unpack `values, shapes = result["matrices"]`.
+
+Outside JIT, read `m, n = map(int, shapes[i])` and reconstruct member `i`
+with `values[i, :m*n].reshape((m, n), order="F")`. Inside JIT, keep the
+fixed capacity and mask padding before a reduction. The valid positions are
+`jnp.arange(values.shape[1]) < jnp.prod(shapes, axis=1)[:, None]`.
+
+For instance, a row starting with `[4, 5, 6, 7]` and shape `(2, 2)` gives
+columns `[4, 5]` and `[6, 7]`. Ignore entries past the first `m*n` in each
+row. The storage layout determines their values. If the member count itself
+is padded, returning the collection would also require its valid count.
+This case remains unsupported.
+
 ## Row and column sums
 
 For a cell with an `m` × `n` matrix `M`, `sum(M; dims = 2)` returns an

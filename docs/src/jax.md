@@ -44,7 +44,7 @@ keep the reduced axis at length one.
 `M[:, j]` and `view(M, :, j)` check `1 ≤ j ≤ cols` even for zero rows.
 For shapes `(2,2)` and `(1,3)`, `M[:, 2]` selects block entries 3–4 and 2,
 respectively. Padding contributes neither values nor derivatives.
-Direct packed matrix output remains unsupported.
+[Packed matrix results](jax-matrices.md#Packed-results) return `(values, shapes)` even for empty matrices.
 
 For a ragged row index `r`, `M[r, :]` and `view(M, r, :)` keep every column.
 `sum(M[r, :] * b)` counts each selected row, including repeats. In

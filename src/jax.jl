@@ -4820,7 +4820,7 @@ function _jax_authored_argument(ctx, T, x::_PyVal; boundary = false)
                    " is unsupported by this target representation")
     end
     # One physical vector per matrix, including in an authored helper.
-    if _jax_packed_matrix(x) || x.origin isa _JaxMatrixCells && x.origin.packed
+    if _jax_packed_storage(x)
         R -= 1
     end
     valid = a * ".ndim == " * string(R) * " and (" * dtype * ")"
@@ -15499,6 +15499,7 @@ _jax_annotation(::Type{Tuple{Vector{Int},Matrix{Int}}}) = "tuple[ArrayLike, Arra
 function _jax_return_annotation(w, wants)
     w isa NamedTuple && return "dict"
     w isa Symbol || return "tuple"
+    _jax_packed_storage(only(wants)) && return "tuple"
     T = only(wants).T
     T isa Type && T <: NamedTuple ? "dict" : T isa Type && T <: Tuple ? "tuple" :
         _record_struct(T) ? "tuple" :
@@ -15535,14 +15536,39 @@ function _jax_nested_dict(w::NamedTuple, wants)
     "{" * join(entries, ", ") * "}"
 end
 
+_jax_packed_storage(v::_PyVal) = _jax_packed_matrix(v) ||
+    v.origin isa _JaxMatrixCells && v.origin.packed
+
+# The same pair occupies one result slot even inside a tuple or dictionary.
+# Retain the Julia type for JAXFunction.outputs, but consume the extent here:
+# it is neither a separate _lengths key nor a length to trim a bare result by.
+function _jax_packed_output(ctx, v)
+    _jax_group_rows(v) && _jax_error("a packed matrix collection with a padded member count ",
+        "needs an additional length to distinguish inactive members", _jax_where(ctx))
+    values = v.code
+    if ctx.mod.layout === :chains
+        # A prepared matrix list may still be contiguous, and one selected
+        # matrix may be a lazy row. Plate results are already arrays.
+        _jax_helper!(ctx, "_RKChainRows", _JAX_CHAIN_ROWS)
+        helper = _jax_helper!(ctx, "_rk_matrix_values", """
+def _rk_matrix_values(x):
+    if isinstance(x, _RKChainRows):
+        return jax.vmap(lambda i: _rk_vcat_tail(x[i]))(jnp.arange(x.shape[0]))
+    return _rk_vcat_tail(x)
+""")
+        values = helper * "(" * values * ")"
+    end
+    code = "(jnp.asarray(" * values * _jax_input_dtype(v.T) * "), jnp.asarray(" * v.extent * "))"
+    _jax_with_origin(_PyVal(code, v.T), v.origin)
+end
+
 # Public numerical results are arrays, including constants and nested leaves.
 # Helpers and host preparation keep static scalars usable as shapes and bounds.
 # A returned named tuple is a `dict` keyed by its field names.
 function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
     v.T === Union{} && return v # an unconditional diagnostic has no returned fields
     arrays && (v = _jax_stacked_storage(ctx, v, "returning it as an output"))
-    arrays && (_jax_packed_matrix(v) || v.origin isa _JaxMatrixCells && v.origin.packed) &&
-        _jax_error("a packed matrix as a public JAX output", _jax_where(ctx))
+    arrays && _jax_packed_storage(v) && return _jax_packed_output(ctx, v)
     # Keep the one-axis representation inside the program, but export
     # Julia's one-row matrix even when the row is empty.
     arrays && _jax_adjoint_vector(v.T) && (v = _jax_row_matrix(v))
