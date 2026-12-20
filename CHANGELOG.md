@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.149
+## 0.2.150
 
 - Concatenating more than 32 operands, such as `hcat` of a design matrix's 33
   columns, `vcat`, a matrix literal or a vector literal, no longer dispatches
@@ -31,6 +31,14 @@ are recorded in the git history only.
   Julia leaves a splat of more than 32 operands a call dispatched at run time;
   the operands are now passed one by one. Results are unchanged (snag
   `rkbrmi-large-pro-61552a70`).
+
+## 0.2.149
+
+- `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`
+  of a numerical vector, unit range, vector of text or categorical column, in
+  both runtimes: every position where the entry, or `f` of it, is `true`, in
+  order, as a vector of `Int64`s. It raised `CppEmissionError` before. See
+  [C++ summary operations](docs/src/cpp-summaries.md).
 
 ## 0.2.148
 
