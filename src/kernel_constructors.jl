@@ -211,8 +211,8 @@ end
 # where _kernel_operation_body puts the original call head, itself a call,
 # directly in _kernel_add!'s operation slot. The expander has already
 # resolved it to a KernelSpec. Run the constructor with this build's operands
-# at the same point as the expansion. Its arguments still use the ordinary
-# construction vocabulary. A staged splice uses _bind_build_calls instead.
+# at the same point as the expansion. Only its arguments can contain syntax
+# constructors. A staged splice uses _bind_build_calls instead.
 function _constructor_graph_call(x)
     x.head === :call && length(x.args) >= 9 &&
         first(x.args) === GlobalRef(@__MODULE__, :_kernel_add!) || return false
@@ -221,10 +221,28 @@ function _constructor_graph_call(x)
         isequal(op, first(source.value.args))
 end
 
+# A generator can spell syntax as data, e.g. Core.Expr(:ref, :x, 1).
+# Printing and parsing a GlobalRef to the constructor gives a dotted name.
+# A local or captured Core must not authorize a different callable.
+function _constructor_syntax_call(callee, mod, locals, @nospecialize(captures))
+    if callee isa GlobalRef
+        callee.mod === Core || return false
+        name = callee.name
+    elseif Meta.isexpr(callee, :., 2) && callee.args[1] === :Core &&
+           callee.args[2] isa QuoteNode
+        (:Core in locals || haskey(captures, :Core)) && return false
+        _kernel_global_binding(mod, :Core; constant = true) === Core || return false
+        name = callee.args[2].value
+    else
+        return false
+    end
+    name === :Expr || name === :QuoteNode || name === :GlobalRef
+end
+
 # :stage compiles closed leaves for replay. :runtime supplies lexical operands
 # and must also exclude native closures when the environment happens to be empty.
 function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
-                           @nospecialize(captures::NamedTuple = NamedTuple()), graph_call=false)
+                           @nospecialize(captures::NamedTuple = NamedTuple()), context = :ordinary)
     x isa LineNumberNode && return x
     x === _CONSTRUCTOR_ARGUMENT && throw(_UnsupportedConstructor())
     x isa Symbol && return x
@@ -280,7 +298,11 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
     elseif Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
         return Expr(:., _constructor_form(x.args[1], inputs, locals, mod, mode, captures), x.args[2])
     elseif x.head === :call
-        graph_call || _constructor_call(first(x.args)) || throw(_UnsupportedConstructor())
+        callee = first(x.args)
+        context === :graph_call || _constructor_call(callee) ||
+            (context === :graph_argument &&
+             _constructor_syntax_call(callee, mod, locals, captures)) ||
+            throw(_UnsupportedConstructor())
     elseif x.head === :(=)
         # A short-form function definition needs Julia's lexical scope.
         lhs = first(x.args)
@@ -292,8 +314,19 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
     x.head in (:let, :block, :(=), :ref, :call, :curly, :vect, :tuple, :parameters,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
     splice = mode !== :stage && _constructor_graph_call(x)
-    Expr(x.head, Any[_constructor_form(a, inputs, locals, mod, mode, captures,
-                                        splice && i == 5) for (i, a) in enumerate(x.args)]...)
+    form = Expr(x.head)
+    sizehint!(form.args, length(x.args))
+    for (i, a) in enumerate(x.args)
+        child = if splice && i == 5
+            :graph_call
+        elseif context !== :ordinary && !(x.head === :call && i == 1)
+            :graph_argument
+        else
+            :ordinary
+        end
+        push!(form.args, _constructor_form(a, inputs, locals, mod, mode, captures, child))
+    end
+    form
 end
 
 function _kernel_eval_definition(cache::_KernelConstructors, definition::Expr)

@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.161
+
+- Generated graph constructors can take static arguments written with
+  `Core.Expr`, `Core.QuoteNode` and `Core.GlobalRef`, including nested calls
+  and tuples. These arguments no longer force Julia to evaluate the entire
+  kernel definition. Each build reconstructs them from its own values.
+
 ## 0.2.160
 
 - A helper built by `compile_helper` that calls another such helper infers the
