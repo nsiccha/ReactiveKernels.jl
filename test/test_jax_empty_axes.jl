@@ -345,10 +345,8 @@ const OUTSIDE_AXIS = "BoundsError: index outside array axis"
 @testset "guarded entries of rows that are all empty" begin
     none, some = [Float64[], Float64[]], [[2.0, 5.0], Float64[], [3.0]]
     picks = ((none, [0, 0]), (some, [0, 0, 0]), (some, [1, 0, 1]), (some, [2, 0, 1]))
-    # The cells of a loop take equally many steps here: the check in its body
-    # also runs for a cell that is done while another one steps. JAX does not
-    # reverse a loop whose end is traced.
-    steps = ((none, [0, 0]), (some, [0, 0, 0]), ([[2.0, 5.0], [4.0, 1.0]], [2, 2]))
+    # JAX does not reverse a loop whose end is traced.
+    steps = (picks..., ([[2.0, 5.0], [4.0, 1.0]], [2, 2]))
     for (spec, joint, cases) in ((jax_empty_rows_pick, true, picks),
                                  (jax_empty_rows_first, true, picks),
                                  (jax_empty_rows_loop, false, steps))
