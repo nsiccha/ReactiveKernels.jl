@@ -207,6 +207,64 @@ end
     @test ReactiveKernels._construction_evaluations() == evaluations
 end
 
+@testset "typed comprehensions, arguments and locals keep Julia's conversions" begin
+    before = ReactiveKernels._construction_evaluations()
+    build(def; bindings...) = compile_helper(def; mod = Provider, bindings = (; bindings...))
+    for T in (Float32, Float64)
+        squares = build(:(f(xs) = T[x^2 for x in xs]); T)
+        @test (@inferred squares(Int[])) isa Vector{T}
+        @test (@inferred squares([1 2; 3 4])) == T[1 4; 9 16]
+        grid = build(:(f(xs) = T[i+j for i in xs, j in 1:3]); T)
+        @test (@inferred grid(1:2)) == T[2 3 4; 3 4 5]
+        @test size(grid(1:0)) == (0, 3)
+        filtered = build(:(f(xs) = T[x^2 for x in xs if x > 0]); T)
+        @test (@inferred filtered([-1, 2])) == T[4]
+        @test eltype(filtered([-1])) === T
+        ragged = build(:(f(xs) = T[x for row in xs for x in row]); T)
+        @test ragged([[1], Int[], [2, 3]]) == T[1, 2, 3]
+        # A declaration shadows the enclosing variable. A write returns its
+        # original right-hand side, while each subsequent read sees a T.
+        mapped = build(:(f(t, xs) = (map(xs) do i
+            local t::T
+            a = (t = i)
+            b = t
+            t = i + 1
+            (a, b, t)
+        end, t)); T)
+        @test (@inferred mapped(42, [3])) == ([(3, T(3), T(4))], 42)
+        @test eltype(first(mapped(42, [3]))) === Tuple{Int,T,T}
+        scoped = build(:(f(t, xs) = (let
+            local t::T = 2
+            t += 1
+            map(v -> t * v, xs)
+        end, t)); T)
+        @test (@inferred scoped(42, [3])) == (T[9], 42)
+    end
+    for (def, expected) in ((:(f(t, xs) = t()[x for x in xs()]), [:xs, :t]),
+                            (:(f(t, xs) = t()[x for x in xs() if x > 0]), [:t, :xs]))
+        order = Symbol[]
+        @test build(def)(() -> (push!(order, :t); Float64),
+                         () -> (push!(order, :xs); 1:2)) == [1., 2.]
+        @test order == expected
+    end
+    @test build(:(f(xs) = map(v -> (local y = v; y), xs)))([2]) == [2]
+    guarded = build(:(f(xs) = map(v -> (local t::Int; v < 0 ? 0 : (t = v; t)), xs)))
+    @test guarded([-0.5, 1.0]) == [0, 1]
+    @test_throws InexactError build(:(f(xs) = Int[x for x in xs]))([0.5])
+    @test_throws InexactError build(:(f(xs) = map(x -> (local t::Int; t = 0; t = x; t), xs)))([0.5])
+    select = build(:(f(w, xs) = map((i::Base.Int) -> w[i], xs)))
+    @test (@inferred select([3., 4.], [2, 1])) == [4., 3.]
+    @test_throws MethodError select([3., 4.], [1.0])
+    callback = build(:(f(w) = (i::Int) -> w[i]))([3., 4.])
+    @test applicable(callback, 1) && !applicable(callback, 1.0)
+    @test_throws MethodError callback(1.0)
+    real = build(:(f(k) = (x::Real) -> k * x))(2)
+    @test (@inferred real(3.5)) == 7.0
+    @test_throws MethodError real("3")
+    @test_throws ArgumentError build(:(f(k) = (x::Real, y) -> k * x + y))
+    @test ReactiveKernels._construction_evaluations() == before
+end
+
 @testset "a local hides a binding of its name" begin
     xs = [1.0, 2.0]
     for def in (
@@ -265,7 +323,10 @@ end
             :(f(x) = map(v -> begin y::Int = v; y end, x)) => "plain names",
             :(f(x) = map(v -> begin (a, b...) = (v, v); a end, x)) => "plain names",
             :(f(x) = map(v -> begin global y = v; y end, x)) => "`global`",
-            :(f(x) = map(v -> begin local y = v; y end, x)) => "`local`",
+            :(f(x) = begin local t::Float64; g = v -> v + t; t = 1; map(g, x) end) =>
+                "`t`, which may not",
+            :(f(x) = begin local t::Float64; t = 1; g = v -> v + t; t = 2; map(g, x) end) =>
+                "`t` is assigned again",
             :(f(x) = map(v -> begin y = v; for i in 1:2; y += i end; y end, x)) => "`for`",
             :(f(x) = map(v -> begin y = v; return y end, x)) => "`return`",
             :(f(x) = map((a, (b, c)) -> a, x)) => "not plain names")
