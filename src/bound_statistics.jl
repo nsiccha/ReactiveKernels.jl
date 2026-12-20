@@ -1976,8 +1976,8 @@ function _ls_region_program(fast::Plan, literal::Plan, statistics,
         Expr(:block, Expr(:if, condition,
             Expr(:block, _embedded_statements(fast_ast, [args; lanes], result, 0;
                 source_ids = fast_ids, value_ids)...),
-            Expr(:block, _embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
-                source_ids = literal_ids, value_ids)...)),
+            _ls_arm_block(_embedded_statements(literal_ast, [args; lanes], result, length(fast_ops);
+                source_ids = literal_ids, value_ids))),
             Expr(:return, result)))
     ast, (fast_constants..., literal_constants...), (fast_ops..., literal_ops...),
         (fast_recipes..., literal_recipes...)

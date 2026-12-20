@@ -70,7 +70,15 @@ end
         dbeta = zeros(2)
         result = Enzyme.autodiff(Enzyme.ReverseWithPrimal, Enzyme.Const(k), Enzyme.Active,
             Enzyme.Duplicated(copy(beta), dbeta), Enzyme.Active(0.7))
-        @test result[2] == literal(beta, 0.7)
+        # Every residual is exactly zero, so the value is the sum of 400 equal
+        # row terms. The rows are summed under `@simd`, which lets each
+        # compilation choose the order: under `--check-bounds=yes`, Enzyme's
+        # primal of the least-squares row arm's plate, a call of its own
+        # (`_ls_arm_block`), adds them in sequence and lands 18 ulps from the
+        # literal's vectorized sum. That is within the n * eps bound of a
+        # sequential sum of n terms. The refused statistics cannot cancel at
+        # this scale (beta is about 1e14) and would miss far beyond that bound.
+        @test isapprox(result[2], literal(beta, 0.7); rtol = length(y) * eps())
         @test dbeta == zeros(2)
         @test result[1][2] ≈ -length(y) / 0.7
     end

@@ -8143,6 +8143,19 @@ function _program_slot_arguments(node, slots::Vector{Pair{Expr,Symbol}})
     Expr(node.head, Any[_program_slot_arguments(arg, slots) for arg in node.args]...)
 end
 
+# The first statement of a least-squares region's row arm (`_ls_region_program`),
+# the arm a fit that binding refuses runs. A plate in it keeps its program's
+# call even where it is the body's only plate (`always_inline`): inlined, it put
+# the rows in one function with the statistics arm, and a refused fit with 919
+# rows took 1.29 times the gradient instructions of the same model without
+# bound statistics, against 0.62 as a call (todo 1hg7pjd). A taken fit never
+# reaches the call. A line node passes embedding and every walker unchanged; a
+# pass that drops line nodes leaves the plate inline.
+const _LS_ARM_MARK = LineNumberNode(0, Symbol("#least-squares-arm"))
+_ls_arm_block(statements) = Expr(:block, _LS_ARM_MARK, statements...)
+_is_ls_arm_block(node) = node isa Expr && node.head === :block &&
+    !isempty(node.args) && first(node.args) == _LS_ARM_MARK
+
 # `ast` with each marked plate block (`_PlateBlock`) a call of its own
 # `_PlateProgram`, or its statements inline where it rebinds a name the rest of
 # the body binds.
@@ -8155,8 +8168,10 @@ function _extract_plate_programs(ast::Expr, captures = (); inline_single::Bool =
         name === nothing || push!(parameters, name)
     end
     blocks = Expr[]
-    collect_blocks(node) = node isa Expr && node.head !== :quote &&
-        (_is_plate_block(node) ? push!(blocks, node) : foreach(collect_blocks, node.args))
+    arm_blocks = Base.IdSet{Expr}()   # the plate blocks of a row arm (`_ls_arm_block`)
+    collect_blocks(node, arm = false) = node isa Expr && node.head !== :quote &&
+        (_is_plate_block(node) ? (push!(blocks, node); arm && push!(arm_blocks, node)) :
+         foreach(n -> collect_blocks(n, arm || _is_ls_arm_block(node)), node.args))
     collect_blocks(ast.args[2])
     isempty(blocks) && return ast
     single_plate = _program_plate_count(ast.args[2]) == 1
@@ -8216,7 +8231,7 @@ function _extract_plate_programs(ast::Expr, captures = (); inline_single::Bool =
         program = _PlateProgram(Expr(:function,
             Expr(:tuple, free..., (last(pair) for pair in slots)...),
             Expr(:block, redeclared..., rewritten..., result)),
-            first(block.args).axes, single_plate)
+            first(block.args).axes, single_plate && !(block in arm_blocks))
         call = Expr(:call, program, free..., (copy(first(pair)) for pair in slots)...)
         call = isempty(outputs) ? call :
             Expr(:(=), length(outputs) == 1 ? only(outputs) : Expr(:tuple, outputs...), call)
