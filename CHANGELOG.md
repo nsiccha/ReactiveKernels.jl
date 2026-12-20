@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.180
+
+- `plate_partition` and `plate_cell` now evaluate `f.(z[group])` at the
+  selected rows when `f` is a kernel input, including a bound closure.
+  Previously, strict locality rejected the broadcast through an input
+  even when the same function worked by name.
+
 ## 0.2.179
 
 - `jax_source` now returns packed matrices as `(values, shapes)`. Each matrix
