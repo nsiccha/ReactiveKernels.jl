@@ -82,8 +82,8 @@ end
 # At each point, the non-allocating kernel prepared there and the one prepared
 # at the first point: the ordinary kernel's value, a gradient that agrees with
 # its gradient, inputs left as they were. The kernel prepared at the point
-# allocates nothing; the first one's primal allocates nothing at any length.
-# (The gradient prepared at one length allocates at another: todo `0xm00gz`.)
+# allocates nothing; the first one's primal allocates nothing at any length,
+# nor its gradient from the third call at a length on (`_ad_renew!`).
 # Returns the kernel prepared at the first point.
 function rb_check(kernel, have, points)
     ordinary = prepare(kernel; have, want = :total)
@@ -95,9 +95,11 @@ function rb_check(kernel, have, points)
         ad = prepare_ad(k, RB_BACKEND, args...; active = :u)
         g = rb_agrees(k, ad, plain, ordinary, args)
         rb_agrees(reused, reused_ad, plain, ordinary, args)
+        rb_agrees(reused, reused_ad, plain, ordinary, args)
         @test rb_bytes(k, args...) == 0
         @test rb_gradient_bytes(ad, g, args...) == 0
         @test rb_bytes(reused, args...) == 0
+        @test rb_gradient_bytes(reused_ad, g, args...) == 0
         # The rule rewrites the program's text alone: every length takes it alike.
         @test rb_views(k) == rb_views(reused)
     end

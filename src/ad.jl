@@ -1395,13 +1395,224 @@ function _ad_na_caches(kernel, slots, expanded)
             return _ad_na_cell_cache(kernel.caches[i], slots.inactive[i])
         end
         slot = _ad_na_concretize_cache(kernel.caches[i], i, kernel.callables[i])
-        if i in expanded
-            a = slot[]
-            return Ref(_ADScanBuffers(a, similar(a, 1, size(a, 2)),
-                                      similar(a, size(a, 1), 1), similar(a, 1, 1)))
-        end
+        i in expanded && return Ref(_ad_scan_buffers(slot[]))
         slot
     end
+end
+
+_ad_scan_buffers(a) = _ADScanBuffers(a, similar(a, 1, size(a, 2)),
+                                     similar(a, size(a, 1), 1), similar(a, 1, 1))
+# The buffer a scan fills for an operand of `m` rows and `n` columns, and the
+# buffers with that one replaced by `a`.
+@inline _ad_scan_destination(b::_ADScanBuffers, m, n) =
+    m == 1 ? (n == 1 ? b.point : b.row) : (n == 1 ? b.column : b.full)
+_ad_scan_with(b::_ADScanBuffers, m, n, a) =
+    m == 1 ? (n == 1 ? _ADScanBuffers(b.full, b.row, b.column, a) :
+                       _ADScanBuffers(b.full, a, b.column, b.point)) :
+             (n == 1 ? _ADScanBuffers(b.full, b.row, a, b.point) :
+                       _ADScanBuffers(a, b.row, b.column, b.point))
+
+# A gradient prepared at one data shape and called at another finds buffers of
+# the prepared shape in its cache table: a step whose result has another shape
+# computes a fresh one on every call (`_ad_na_materialize_loop!`), since the
+# differentiated program never stores into its table. A store there, even on a
+# branch the call does not take, cost the reverse sweep up to 9 % at shapes
+# that fit (CaptureMth): the backend can then no longer read the table as
+# unchanged. The table is renewed outside the differentiated program instead.
+# The preparation records the array sizes of the kernel's inputs (`_ad_shape`);
+# its bound values and its own storage keep theirs. A call at other sizes than
+# the table's counts the bytes it allocates (`Base.gc_bytes`, which also counts
+# other threads' allocations meanwhile), and the next call, at the same sizes,
+# renews the table if that call allocated: the kernel's steps run once at its
+# inputs, over caches of their own, each slot whose buffer does not fit the new
+# result takes a copy of it, and if any did, the backend prepares the gradient
+# again over the same program, so its shadows match. A table that serves the
+# new sizes as it is (a scan's buffers for its singleton shapes, steps whose
+# sizes do not follow the inputs') is left alone; calls at the table's sizes
+# count nothing. The prepared table and its preparation are kept: a call at
+# the prepared sizes puts them back before it runs, which allocates nothing,
+# so those sizes never wait for a renewal. Inputs whose sizes change on every
+# call keep the allocating steps of an unrenewed table, without a renewal per
+# call. A renewal runs only
+# the steps its call reaches: a step on a branch that call does not take keeps
+# its buffer, and computes a fresh result whenever a later call at the same
+# sizes takes that branch, as preparation leaves the steps its exemplar does
+# not reach (`_ad_na_seed!`).
+mutable struct _ADRenewing{K,P,T}
+    key::K
+    previous::K
+    preparation::P
+    primal::Any
+    # `Base.gc_bytes()` before a call at other sizes than the table's, else -1.
+    mark::Int64
+    # Whether the last call at other sizes allocated.
+    allocated::Bool
+    # The prepared sizes, preparation and buffers (`_ad_table_snapshot`).
+    const origin::K
+    const original::P
+    const snapshot::T
+end
+
+@inline _ad_preparation(preparation) = preparation
+@inline _ad_preparation(renewing::_ADRenewing) = renewing.preparation
+
+_ad_renewing(op, kernel, preparation, args, contexts) = preparation
+function _ad_renewing(::Val{:gradient}, ::NonAllocatingKernel, preparation, args, contexts)
+    table = _ad_cache_table(contexts...)
+    table === nothing && return preparation
+    key = _ad_shape(args)
+    _ADRenewing(key, key, preparation, nothing, -1, false, key, preparation,
+                _ad_table_snapshot(table))
+end
+
+# The buffers a renewal may replace (`_ad_na_refill_slot!`), kept by reference,
+# and their return to their slots. A slot that holds anything else, `nothing`
+# or a value of any type included, is `_ADUnkept()`. Generated, as `_ad_shape`
+# is: a table can hold more than 32 slots.
+struct _ADKept{T}
+    value::T
+end
+struct _ADUnkept end
+@generated _ad_table_snapshot(table::Tuple) =
+    Expr(:tuple, (:(_ad_slot_value(getfield(table, $i))) for i in 1:fieldcount(table))...)
+_ad_slot_value(slot::Base.RefValue{T}) where {T<:Union{Array,_ADScanBuffers}} =
+    _ADKept{T}(slot[])
+_ad_slot_value(slot) = _ADUnkept()
+@generated function _ad_restore_table!(table::Tuple, snapshot::Tuple)
+    Expr(:block, (:(_ad_restore_slot!(getfield(table, $i), getfield(snapshot, $i)))
+                  for i in 1:fieldcount(table))..., nothing)
+end
+_ad_restore_slot!(slot::Base.RefValue{T}, kept::_ADKept{T}) where {T} =
+    (slot[] = kept.value; nothing)
+_ad_restore_slot!(slot, ::_ADUnkept) = nothing
+
+_ad_cache_table() = nothing
+_ad_cache_table(context::DifferentiationInterface.Cache, rest...) =
+    DifferentiationInterface.unwrap(context)
+_ad_cache_table(context, rest...) = _ad_cache_table(rest...)
+
+# The sizes of the arrays among a call's inputs. Built and compared field by
+# field: over 32 or more entries, `map` and `==` on a tuple loop with a call
+# dispatched per entry, and `Tuple` of a named tuple calls one dispatched at
+# run time.
+_ad_shape(x::AbstractArray) = size(x)
+_ad_shape(x) = nothing
+@generated _ad_shape(x::Union{Tuple,NamedTuple}) =
+    Expr(:tuple, (:(_ad_shape(getfield(x, $i))) for i in 1:fieldcount(x))...)
+
+_ad_same_shape(a, b) = a === b
+@generated function _ad_same_shape(a::Tuple, b::Tuple)
+    fieldcount(a) == fieldcount(b) || return false
+    Expr(:&&, true, (:(_ad_same_shape(getfield(a, $i), getfield(b, $i)))
+                     for i in 1:fieldcount(a))...)
+end
+
+@inline _ad_renew!(prepared, args, point, contexts) = nothing
+@inline function _ad_renew!(prepared::PreparedADOperator{I,K,R,F,B,<:_ADRenewing{S}},
+        args, point, contexts) where {I,K,R,F,B,S}
+    renewing = getfield(prepared, :preparation)
+    key = _ad_shape(args)
+    # Other argument types: the backend's own check refuses the call.
+    key isa S || return nothing
+    previous = renewing.previous
+    renewing.previous = key
+    _ad_same_shape(key, renewing.key) && return nothing
+    _ad_renew_other!(prepared, renewing, args, point, contexts, key, previous)
+end
+
+@noinline function _ad_renew_other!(prepared, renewing::_ADRenewing, args, point,
+                                    contexts, key, previous)
+    if _ad_same_shape(key, renewing.origin)
+        _ad_restore_table!(_ad_cache_table(contexts...), renewing.snapshot)
+        renewing.preparation = renewing.original
+        renewing.key = key
+        return nothing
+    end
+    if renewing.allocated && _ad_same_shape(key, previous)
+        _ad_renew_table!(prepared, renewing, args, point, contexts, key)
+        _ad_same_shape(key, renewing.key) && return nothing
+    end
+    # A call that throws leaves this unset.
+    renewing.allocated = false
+    renewing.mark = Base.gc_bytes()
+    nothing
+end
+
+# After the backend's gradient call: records whether a call at other sizes
+# than the table's allocated.
+@inline _ad_renew_seen!(prepared) = nothing
+@inline function _ad_renew_seen!(
+        prepared::PreparedADOperator{I,K,R,F,B,<:_ADRenewing}) where {I,K,R,F,B}
+    renewing = getfield(prepared, :preparation)
+    renewing.mark < 0 || _ad_renew_measured!(renewing)
+    nothing
+end
+@noinline function _ad_renew_measured!(renewing::_ADRenewing)
+    renewing.allocated = Base.gc_bytes() > renewing.mark
+    renewing.mark = -1
+    nothing
+end
+
+@noinline function _ad_renew_table!(prepared::PreparedADOperator, renewing::_ADRenewing,
+                                    args, point, contexts, key)
+    if renewing.primal === nothing
+        renewing.primal = _ad_na_private_primal(getfield(prepared, :kernel))
+    end
+    kernel = _ad_na_ordered(renewing.primal)
+    try
+        kernel(args...)
+    catch err
+        err isa InterruptException && rethrow()
+        # The gradient call raises the program's own error.
+        return nothing
+    end
+    if _ad_na_refill!(_ad_cache_table(contexts...), getfield(kernel, :caches))
+        renewing.preparation = _ad_operator_preparation(Val(:gradient),
+            getfield(prepared, :call), getfield(prepared, :backend), point, (), contexts)
+    end
+    renewing.key = key
+    nothing
+end
+
+# The kernel's own caches stay the kernel's: a gradient call never runs it.
+function _ad_na_private_primal(
+        kernel::NonAllocatingKernel{F,K,O,C,A,IN,OUT,S}) where {F,K,O,C,A,IN,OUT,S}
+    NonAllocatingKernel{S}(getfield(kernel, :f), getfield(kernel, :constants),
+        getfield(kernel, :callables), deepcopy(getfield(kernel, :caches)),
+        getfield(kernel, :cache_apply), getfield(kernel, :inputs),
+        getfield(kernel, :outputs), getfield(kernel, :plan), getfield(kernel, :ast))
+end
+
+# Whether any slot took a new buffer. The plate rules' tape slots follow the
+# step slots in the table.
+function _ad_na_refill!(table::Tuple, primal::Tuple)
+    changed = false
+    for i in 1:min(length(table), length(primal))
+        changed |= _ad_na_refill_slot!(table[i], primal[i])
+    end
+    changed
+end
+_ad_na_refill_slot!(slot, primal) = false
+function _ad_na_refill_slot!(slot::Base.RefValue{T}, primal::Base.RefValue) where {T<:Array}
+    value = primal[]
+    value isa AbstractArray && size(value) != size(slot[]) || return false
+    owned = _ad_na_owned_seed(value)
+    owned isa T || return false
+    slot[] = owned
+    true
+end
+function _ad_na_refill_slot!(slot::Base.RefValue{<:_ADScanBuffers},
+                             primal::Base.RefValue)
+    value = primal[]
+    value isa AbstractMatrix || return false
+    buffers = slot[]
+    m, n = size(value)
+    destination = _ad_scan_destination(buffers, m, n)
+    size(destination) == size(value) && return false
+    owned = _ad_na_owned_seed(value)
+    owned isa typeof(destination) || return false
+    slot[] = _ad_scan_with(buffers, m, n, owned)
+    true
 end
 
 include("ad_column_scans.jl")
@@ -3017,17 +3228,19 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     prepared_resolver = position === nothing ? resolver : _ADPlanBoxing{position,typeof(resolver)}(resolver)
     Treebars.@progress "prepare, compile and check the derivative"
     chosen = backend !== requested
+    # The kernel's inputs as the prepared resolver gives them to each call.
+    given = _ad_box_plan(resolved, Val(position))
     try
         _ad_checked_preparation(op, kernel, prepared_resolver, call, backend, point,
                                 seeds, contexts, active_selector, external_values,
-                                warm, sites, chosen)
+                                warm, sites, chosen, given)
     catch err
         chosen && _ad_refuses_prepared_backend(err) || rethrow()
         # The backend refused what the preparation chose for its caller: prepare
         # the same program with the caller's own backend.
         _ad_checked_preparation(op, kernel, prepared_resolver, call, requested, point,
                                 seeds, contexts, active_selector, external_values,
-                                warm, sites, false)
+                                warm, sites, false, given)
     end
     end
 end
@@ -3062,10 +3275,12 @@ _ad_refused_choice(err) =
 function _ad_checked_preparation(op::Val{O}, kernel, prepared_resolver, call, backend,
                                  point, seeds, contexts, active_selector,
                                  external_values, warm::Bool, sites,
-                                 chosen::Bool) where {O}
+                                 chosen::Bool, resolved::Tuple) where {O}
     task_local_storage(_AD_CHOSEN_BACKEND_SCOPE, chosen) do
         _pr_checking_sites(sites) do
-            preparation = _ad_operator_preparation(op, call, backend, point, seeds, contexts)
+            preparation = _ad_renewing(op, kernel,
+                _ad_operator_preparation(op, call, backend, point, seeds, contexts),
+                resolved, contexts)
             storage = _ad_prepared_storage(op, backend, point, contexts)
             # Built without compiling the constructor for this program's types.
             prepared = _kernel_new_instance(PreparedADOperator{
@@ -3742,6 +3957,7 @@ function _ad_prepared_arguments(
         "values; got $(length(resolved))"))
     point, contexts =
         _ad_arguments(Val(I), (resolved..., prepared.external_values...), storage)
+    _ad_renew!(prepared, resolved, point, contexts)
     point, contexts
 end
 
@@ -3749,8 +3965,9 @@ function ad_gradient(prepared::PreparedADKernel, args...; kwargs...)
     point, contexts = _ad_prepared_arguments(
         prepared, args, NamedTuple(kwargs))
     gradient = DifferentiationInterface.gradient(
-        prepared.call, prepared.preparation, prepared.backend,
+        prepared.call, _ad_preparation(prepared.preparation), prepared.backend,
         point, contexts...)
+    _ad_renew_seen!(prepared)
     _ad_restore_cotangent(point, gradient)
 end
 
@@ -3771,8 +3988,9 @@ end
 
 function _ad_prepared_value_and_gradient(prepared, point, contexts)
     value, gradient = DifferentiationInterface.value_and_gradient(
-        prepared.call, prepared.preparation, prepared.backend,
+        prepared.call, _ad_preparation(prepared.preparation), prepared.backend,
         point, contexts...)
+    _ad_renew_seen!(prepared)
     value, _ad_restore_cotangent(point, gradient)
 end
 
@@ -4559,8 +4777,10 @@ thread-safe; use one per concurrent caller.
             "selected HAVE boundary expects " *
             string(length(inputs(prepared.kernel))) *
             " values; got $N"))
-        _ad_prepared_value_and_gradient!(
-            prepared, gradient, $point, ($(contexts...),))
+        point = $point
+        contexts = ($(contexts...),)
+        _ad_renew!(prepared, args, point, contexts)
+        _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)
     end
 end
 
@@ -4573,9 +4793,11 @@ function ad_value_and_gradient!(
 end
 
 function _ad_prepared_value_and_gradient!(prepared, gradient, point, contexts)
-    DifferentiationInterface.value_and_gradient!(
-        prepared.call, gradient, prepared.preparation, prepared.backend,
+    result = DifferentiationInterface.value_and_gradient!(
+        prepared.call, gradient, _ad_preparation(prepared.preparation), prepared.backend,
         point, contexts...)
+    _ad_renew_seen!(prepared)
+    result
 end
 
 """

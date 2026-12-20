@@ -780,9 +780,12 @@ end
         prepared, gradient, point, contexts)
     if (!isempty(contexts) || _STRUCTURED_GRADIENT_INPLACE[]) &&
        _prepared_structured_destinations(prepared, point, gradient, contexts)
-        return ReactiveKernels.DifferentiationInterface.value_and_gradient!(
-            prepared.call, gradient, prepared.preparation, backend,
+        result = ReactiveKernels.DifferentiationInterface.value_and_gradient!(
+            prepared.call, gradient,
+            ReactiveKernels._ad_preparation(prepared.preparation), backend,
             point, contexts...)
+        ReactiveKernels._ad_renew_seen!(prepared)
+        return result
     end
     ReactiveKernels._ad_copy_value_and_gradient!(prepared, gradient, point, contexts)
 end
