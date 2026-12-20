@@ -209,27 +209,40 @@ end
 @_record_source @inline _rk_inv_of(f::F, x) where {F} = inv(f(x))
 @_record_source @inline _rk_inv_of(::_RwExp, x::Real) = exp(-float(x))
 
+# `y * exp(t)` with the exponential applied as two equal factors. `exp(t)`
+# alone overflows from t = 709.78 on (Float64), where `exp(-t)` is still a
+# nonzero subnormal down to t = 745: the one product then gives `0 * Inf`, NaN,
+# for a zero `y` whose written quotient `y / exp(-t)` is 0, and Inf for a small
+# `y` whose quotient is finite. Each factor here is finite up to t = 1419, so
+# the result is the quotient wherever that is finite, and reverse mode never
+# multiplies an infinite partial by a zero adjoint. Choosing between the two
+# forms in each cell (`ifelse` on `t`) cost a plate with one scale per cell 30%
+# of its value's time.
+@_record_source @inline function _rk_times_exp(y::Real, t::Real)
+    half = exp(t / 2)
+    y * half * half
+end
+
 # `y / f(x)`.
 @_record_source @inline _rk_div_by_of(y, f::F, x) where {F} = y / f(x)
-@_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Real) = y * exp(-float(x))
+@_record_source @inline _rk_div_by_of(y::Real, ::_RwExp, x::Real) = _rk_times_exp(y, -float(x))
 
 # The same denominator behind a literal unit product (a declared Float64
 # port). Keep the product's promotion, and the literal operation for other
 # types, as `_rk_log_unit_of` does.
 @_record_source @inline _rk_div_by_unit_of(y, c, f::F, x) where {F} = y / (c * f(x))
 @_record_source @inline _rk_div_by_unit_of(y::Real, c::Real, ::_RwExp, x::Real) =
-    y * exp(-convert(_rw_float(c, x), x)) / c
+    _rk_times_exp(y, -convert(_rw_float(c, x), x)) / c
 
 # The parameter-only part of a rewritten division can run before a loop.
 # Only built-in floats have a pure, total reciprocal exponential: the generic
 # method does no work, so a matrix or a user number keeps the original helper
 # at its original call site (including its exceptions and dispatch).
-# The lowering keeps this work inside the nonempty-plate guard. Reverse mode
-# must never multiply an unused overflowing exponential by a zero adjoint, so
-# a lazy denominator's arm, or any branch arm of a plate cell (a law's guard
-# on its parameters), reads a part only in the copy of its plate where that
-# part is finite (`_rk_div_by_finite_scale`, `_rk_div_by_unit_scale`, below;
-# `_rw_arm_version`).
+# The lowering keeps this work inside the nonempty-plate guard. A cell reads
+# the reciprocal only in the copy of its plate where that is finite
+# (`_rk_div_by_finite_scale`, `_rk_div_by_unit_scale`, below): a zero times an
+# overflowed one is NaN, in a cell's value, and in reverse mode for an arm no
+# cell takes (a lazy denominator's, or a law's guard on its parameters).
 @_record_source @inline _rk_div_by_scale(f, x) = nothing
 @_record_source @inline _rk_div_by_scale(f::_RwExp, x::Base.IEEEFloat) = _rk_inv_of(f, x)
 @_record_source @inline _rk_div_by_of(y, f, x, scale) = _rk_div_by_of(y, f, x)
@@ -238,9 +251,9 @@ end
 
 # A unit-scaled reciprocal `1 / (c * exp(x))` runs before a plate's cells
 # only where it is finite (`ok`). The plate then runs in two copies
-# (`_rw_versioned_loop`): where `ok`, each cell reads `scale`, the same number
-# its own call computes; elsewhere each cell computes its own reciprocal, as
-# the literal does. In a lazy denominator's arm (`_rw_div_conditional`), or a
+# (`_rw_versioned_loop`): where `ok`, each cell multiplies by `scale`;
+# elsewhere each cell applies its own exponential in two factors
+# (`_rk_times_exp`). In a lazy denominator's arm (`_rw_div_conditional`), or a
 # cell's branch arm, only the cells that select the arm read it, so when none
 # does, reverse mode
 # multiplies a zero adjoint by a finite number, never by an overflowed
@@ -261,8 +274,8 @@ end
 # bound is strict, and a NaN `t` is not below it.
 @_record_source @inline _rk_finite_exp(t::Base.IEEEFloat) =
     t < log(floatmax(t)) ? (ok = true, scale = exp(t)) : (ok = false, scale = zero(t))
-# The reciprocal a plain (not lazy) unit division's every cell reads, the same
-# number its own call computes, as `_rk_div_by_scale` is for `_rk_div_by_of`.
+# The reciprocal the cells of that copy read, for a unit division as
+# `_rk_div_by_scale` is for `_rk_div_by_of` (`_rw_part_value`).
 @_record_source @inline _rk_div_by_unit_inv(c, f, x) = nothing
 @_record_source @inline _rk_div_by_unit_inv(c::Real, ::_RwExp, x::Base.IEEEFloat) =
     exp(-convert(_rw_float(c, x), x))
@@ -445,7 +458,7 @@ _rk_shared_part(f) = nothing
 const _RK_STABLE_HELPERS = (_rk_log_of, _rk_log_unit_of, _rk_log1p_of, _rk_log1p_neg_of, _rk_log_one_minus_of,
     _rk_one_minus_of, _rk_log_one_plus, _rk_log_one_plus_of, _rk_log_add_of, _rk_log_sum_of, _rk_logit_of,
     _rk_log_odds_of, _rk_exp_log_of, _rk_minus_one_of, _rk_inv_of, _rk_div_by_of, _rk_div_by_unit_of,
-    _rk_div_by_scale, _rk_div_by_unit_inv, _rk_pow_of,
+    _rk_times_exp, _rk_div_by_scale, _rk_div_by_unit_inv, _rk_pow_of,
     _rk_sqrt_of, _rk_log_sigmoid, _rk_log1m_sigmoid, _rk_at_exp1, _rk_at_exp_std1, _rk_at_exp,
     _rk_at_exp_std, _rk_gamma_increment)
 
@@ -1207,15 +1220,15 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
         unit = _rw_unary(y, ctx, env, outer, _rw_is_exp)
         unit !== nothing && _rw_movable(unit[2], def, ctx, env) || return nothing
         f = _rw_ref(unit[1].f)
-        # The reciprocal before the nearest plate's cells: every cell reads it
-        # (`_rk_div_by_unit_inv`), or, in a lazy denominator's arm or a branch
-        # arm of the cell, the cells of that plate's copy where it is finite
-        # do (`_rk_div_by_unit_scale`, `_rw_loop_version`, `_rw_arm_version`),
-        # the plate as seen around the arm's choice.
+        # The reciprocal before the nearest plate's cells, read by the cells
+        # of that plate's copy where it is finite (`_rk_div_by_unit_scale`,
+        # `_rw_loop_version`): in a lazy denominator's arm or a branch arm of
+        # the cell, the plate as seen around the arm's choice
+        # (`_rw_arm_version`).
         operands = Any[c, f, unit[2]]
         part = outer.broadcast ? nothing :
             lazy === nothing ? (ctx.parts ?
-                _rw_or(_rw_loop_part(ctx, env, :_rk_div_by_unit_inv, operands),
+                _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_unit_scale, operands),
                        () -> _rw_arm_version(ctx, env, :_rk_div_by_unit_scale, operands)) :
                 nothing) :
             lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_unit_scale, operands) :
@@ -1227,8 +1240,9 @@ function _rw_rule_div(outer::_RwView, ctx, env; lazy = nothing)
     f, x = _rw_ref(hit[1].f), hit[2]
     # Before the nearest plate's cells, as for a unit-scaled reciprocal above.
     scale = outer.broadcast ? nothing :
-        lazy === nothing ? _rw_or(_rw_loop_scale(ctx, env, f, x),
-                                  () -> _rw_arm_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x])) :
+        lazy === nothing ? (ctx.parts ?
+            _rw_or(_rw_loop_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x]),
+                   () -> _rw_arm_version(ctx, env, :_rk_div_by_finite_scale, Any[f, x])) : nothing) :
         lazy.parts ? _rw_loop_version(lazy, env, :_rk_div_by_finite_scale, Any[f, x]) : nothing
     scale === nothing ? _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x) :
         _rw_emit(ctx, outer, :_rk_div_by_of, outer.args[1], f, x, scale)
@@ -1264,29 +1278,6 @@ function _rw_div_conditional(outer::_RwView, ctx, env)
                   for (r, arm) in zip(rewritten, arms)]
     Expr(:let, Expr(:block, Expr(:(=), name, outer.args[1])),
          Expr(:if, denominator.args[1], results...))
-end
-
-# Use the nearest plate whose entry can read the coordinate. No cell
-# reads, calls or array values are moved: a name must dominate the loop and
-# remain unassigned/unmutated throughout it. Inlined source aliases may name
-# the same outer coordinate. One scale serves every use in that loop.
-function _rw_loop_scale(ctx::_RwContext, env, f, x)
-    for _ in 1:64
-        x isa Symbol && get(env, x, nothing) isa Symbol || break
-        x = env[x]
-    end
-    for loop in Iterators.take(Iterators.reverse(ctx.loops), 1)
-        loop.hoist || continue
-        (x isa Number || (x isa Symbol && _symbol_in(x, loop.available))) || continue
-        key = (f, x)
-        return get!(loop.scales, key) do
-            name = Symbol("#stable_scale#", ctx.reads[] += 1)
-            push!(loop.prelude, Expr(:(=), name,
-                Expr(:call, _rw_helper(:_rk_div_by_scale), f, x)))
-            name
-        end
-    end
-    nothing
 end
 
 # Recognize only RK's own cell loops. Their domain is CartesianIndices over

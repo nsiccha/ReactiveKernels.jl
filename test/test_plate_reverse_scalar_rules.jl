@@ -295,8 +295,9 @@ end
         expanded = RK._pr_expand_stable_helper(f, args, RK._PRCtx(@__MODULE__, 0))
         @test expanded !== nothing
         g = RK.compile(:((y, u, s) -> $expanded))
-        for u in (0.3, -2.0, -800.0)
-            @test isequal(g(0.7, u, exp(-u)), reference(0.7, u, exp(-u)))
+        # At -709.9 and -800 the reciprocal overflows (`_rk_times_exp`).
+        for u in (0.3, -2.0, -709.9, -800.0), y in (0.7, 1e-5, 0.0)
+            @test isequal(g(y, u, exp(-u)), reference(y, u, exp(-u)))
         end
     end
 end

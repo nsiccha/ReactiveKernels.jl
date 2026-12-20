@@ -195,7 +195,10 @@ end
         push!(shapes, inventory(code_expr(k)).heads)
         for candidate in candidates
             report = inventory(code_expr(candidate))
-            @test report.scales == [0]
+            # Before the loops: whether the reciprocal is finite, and the one
+            # that copy's cells read. The other copy's cells compute their own.
+            @test report.scales == [0, 0]
+            @test report.versions == [0] && report.unscaled == 0
             ad = prepare_ad(candidate, backend, 0.3; active = :u)
             for u in (-2.0, 0.3, 3.0)
                 expected = 3sum(x) * exp(-u)
@@ -233,11 +236,11 @@ end
         k = prepare(kernel)
         literal = prepare(kernel; simplify = false)
         # The call keeps its boundary, and the cells read one reciprocal
-        # computed before their loop.
+        # computed before their loop, in the copy of it where that is finite.
         @test occursin("checked_call", string(code_expr(literal)))
         @test occursin("checked_call", string(code_expr(k)))
         report = inventory(code_expr(k))
-        @test report.scales == [0]
+        @test report.scales == [0, 0] && report.versions == [0]
         @test report.unscaled == 0
         @test isempty(inventory(code_expr(literal)).scales)
         for u in (-2.0, 0.3, 3.0)
@@ -579,11 +582,9 @@ end
                 report = inventory(code_expr(candidate))
                 n == 0 || @test !isempty(report.scales) && all(iszero, report.scales)
                 @test report.unscaled == 0
-                # The lazy arm's plate runs in two copies, chosen outside every loop.
+                # The plate runs in two copies, chosen outside every loop.
                 @test all(iszero, report.versions)
-                kernel === unit_divisor && @test isempty(report.versions) && report.fallback == 0
-                kernel !== unit_divisor && n > 0 &&
-                    @test !isempty(report.versions) && report.fallback > 0
+                n > 0 && @test !isempty(report.versions) && report.fallback > 0
                 ad = prepare_ad(candidate, backend, 0.3, 0.1; active = :u)
                 # At 800 the reciprocal underflows to a finite zero.
                 for u in (-2.0, 0.3, 3.0, 800.0), m in (0.1, 0.251)
@@ -612,8 +613,8 @@ end
                     end
                 end
                 # Below -709.78 the reciprocal overflows, so each cell (in the
-                # lazy arm, each cell that selects it) computes its own, as the
-                # literal's division by a zero scale does.
+                # lazy arm, each cell that selects it) applies its own in two
+                # factors. These residuals overflow there, as the literal's do.
                 for u in (-800.0, -746.0, -709.0)
                     @test isequal(candidate(u, 0.1), literal(u, 0.1, x))
                 end
@@ -628,8 +629,9 @@ end
         @test ad_value_and_gradient(ad, -800.0, 0.5) == (0.0, 0.0)
     end
     # What each copy's cells read agrees with the helper alone: the part's
-    # scale where it is usable, `nothing` elsewhere, and a plain division's
-    # reciprocal everywhere.
+    # scale or the copy's reciprocal where it is usable, to rounding (the helper
+    # applies its exponential in two factors), and `nothing` elsewhere, exactly.
+    near(a, b, T) = isapprox(a, b; rtol = 8eps(T), atol = 8nextfloat(zero(T)))
     for T in (Float16, Float32, Float64), u in (-800, -746, -88, -11, 0.3, 11, 88, 800)
         U = T(u)
         part = RK._rk_div_by_unit_scale(1.0, exp, U)
@@ -641,12 +643,13 @@ end
         @test plain.ok == isfinite(exp(-U))
         for y in (T(0.7), T(-2.5), 0.7)
             alone = RK._rk_div_by_of(y, exp, U)
-            plain.ok && @test isequal(RK._rk_div_by_of(y, exp, U, RK._rk_part_scale(plain)), alone)
+            plain.ok && @test near(RK._rk_div_by_of(y, exp, U, RK._rk_part_scale(plain)), alone, T)
+            plain.ok && @test RK._rk_div_by_scale(exp, U) === RK._rk_part_scale(plain)
             @test isequal(RK._rk_div_by_of(y, exp, U, nothing), alone)
             alone = RK._rk_div_by_unit_of(y, 1.0, exp, U)
-            part.ok && @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, RK._rk_part_scale(part)), alone)
+            part.ok && @test near(RK._rk_div_by_unit_of(y, 1.0, exp, U, RK._rk_part_scale(part)), alone, Float64)
+            part.ok && @test RK._rk_div_by_unit_inv(1.0, exp, U) === RK._rk_part_scale(part)
             @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, nothing), alone)
-            @test isequal(RK._rk_div_by_unit_of(y, 1.0, exp, U, RK._rk_div_by_unit_inv(1.0, exp, U)), alone)
         end
     end
     @test RK._rk_div_by_unit_scale(1.0, exp, big"0.3") === nothing
@@ -766,7 +769,8 @@ end
 @testset "unsupported operand types keep their original dispatch" begin
     for u in (0.3f0, 0.3, Float16(0.3)), y in (0.7, 0.7 + 0.2im, [0.7, 1.2])
         scale = RK._rk_div_by_scale(exp, u)
-        @test isequal(RK._rk_div_by_of(y, exp, u, scale), RK._rk_div_by_of(y, exp, u))
+        @test RK._rk_div_by_of(y, exp, u, scale) ≈ RK._rk_div_by_of(y, exp, u) rtol = 8eps(typeof(u))
+        y isa Real || @test isequal(RK._rk_div_by_of(y, exp, u, scale), y / exp(u))
     end
     for u in (big"0.3", [0.1 0.0; 0.0 0.2])
         @test RK._rk_div_by_scale(exp, u) === nothing
@@ -864,5 +868,143 @@ end
         @test candidate(-800.0, a, b) == oracle(-800.0) == -Inf
         @test candidate(-800.0, fill(1.3, 3), fill(1.3, 1, 2)) ≈ 6 * 800.0
     end
+end
+
+# A quotient by a scale `exp(u)` that is a subnormal number: below u = -709.78
+# the reciprocal overflows, and `y * exp(-u)` was NaN for `y == 0` and Inf for
+# a small `y`, whose quotient is finite (todo 1qb65z4). One kernel per kind of
+# site: no loop, a scale every cell reads, a lazy denominator and a guard's arm
+# (the plate's second copy), a scale per cell, and a dotted call.
+@kernel tiny_scalar(u::Float64, y::Float64) = begin
+    s = exp(u)
+    q = y / s
+    return q
+end
+@kernel tiny_scalar_unit(u::Float64, y::Float64) = begin
+    s = 1.0 * exp(u)
+    q = y / s
+    return q
+end
+@kernel tiny_shared(u::Float64, y::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(y) do yi
+        yi / s
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel tiny_shared_unit(u::Float64, y::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(y) do yi
+        yi / s
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel tiny_lazy(u::Float64, y::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(y) do yi
+        yi / (s == 0 && yi == 0.0 ? 1.0 : s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel tiny_lazy_unit(u::Float64, y::Vector{Float64}) = begin
+    s = 1.0 * exp(u)
+    cells = plate(y) do yi
+        yi / (s == 0 && yi == 0.0 ? 1.0 : s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel tiny_guarded(u::Float64, y::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(y) do yi
+        yi >= 0 ? yi / s : 0.0
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel tiny_varying(u::Vector{Float64}, y::Vector{Float64}) = begin
+    cells = plate(u, y) do ui, yi
+        yi / exp(ui)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+@kernel tiny_dotted(u::Vector{Float64}, y::Vector{Float64}) = begin
+    q = sum(y ./ exp.(u))
+    return q
+end
+# A Normal law's cell: `log(exp(u))` is `u`, so its slope with no residual is -1.
+@kernel tiny_normal(u::Float64, y::Vector{Float64}) = begin
+    s = exp(u)
+    cells = plate(y) do yi
+        -0.5 * (yi / s)^2 - log(s)
+    end
+    total::Float64 = sum(cells)
+    return total
+end
+
+@testset "a quotient stays finite where its scale's reciprocal overflows" begin
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
+    slope(g) = g isa AbstractArray ? sum(g) : g
+    n = 3
+    # A plate's slope through `y / (1.0 * exp(u))` is -Inf from before the
+    # reciprocal overflows, where the plate's ordinary copy runs (seen at
+    # u = -700 and -708): a separate defect, todo 0oq8824.
+    edge = -log(floatmax(Float64))
+    unit_slope_broken(kernel, u, y) =
+        kernel in (tiny_shared_unit, tiny_lazy_unit) && u > edge && y != 0
+    check(kernel, shape, oracle) = begin
+        at(u) = shape === :varying ? fill(u, n) : u
+        rows(y) = shape === :scalar ? y : fill(y, n)
+        k, literal = prepare(kernel), prepare(kernel; simplify = false)
+        candidates = nonallocating ? (k, prepare_nonallocating(k, at(0.3), rows(0.5))) : (k,)
+        for candidate in candidates, rule in (shape === :plate ? (false, true) : (false,))
+            rule && @test all(r -> last(r) == "rule",
+                with_plate_reverse(() -> plate_reverse_report(candidate, 1), true))
+            ad = with_plate_reverse(() -> prepare_ad(candidate, backend, at(0.3), rows(0.5); active = :u), rule)
+            for u in (-708.0, -709.9, -720.0, -740.0), y in (0.0, 1e-12)
+                value, du = oracle(big(u), big(y))
+                isfinite(Float64(value)) && isfinite(2Float64(du)) || continue
+                @test candidate(at(u), rows(y)) ≈ Float64(value) rtol = 1e-12
+                # The written quotient, where a subnormal scale still holds its digits.
+                u > -710 && @test candidate(at(u), rows(y)) ≈ literal(at(u), rows(y)) rtol = 1e-12
+                v, g = ad_value_and_gradient(ad, at(u), rows(y))
+                @test v ≈ Float64(value) rtol = 1e-12
+                @test slope(g) ≈ Float64(du) rtol = 1e-12 broken = unit_slope_broken(kernel, u, y)
+            end
+        end
+    end
+    for kernel in (tiny_scalar, tiny_scalar_unit)
+        check(kernel, :scalar, (u, y) -> (y * exp(-u), -y * exp(-u)))
+    end
+    for kernel in (tiny_shared, tiny_shared_unit, tiny_lazy, tiny_lazy_unit, tiny_guarded)
+        check(kernel, :plate, (u, y) -> (n * y * exp(-u), -n * y * exp(-u)))
+    end
+    for kernel in (tiny_varying, tiny_dotted)
+        check(kernel, :varying, (u, y) -> (n * y * exp(-u), -n * y * exp(-u)))
+    end
+    check(tiny_normal, :plate, (u, y) -> (n * (-(y * exp(-u))^2 / 2 - u), n * ((y * exp(-u))^2 - 1)))
+
+    # The formula alone, for every built-in float: the product to rounding
+    # where the exponential is finite, and beyond it, up to about twice that
+    # argument, a zero stays zero and a small number keeps its quotient.
+    for T in (Float16, Float32, Float64)
+        edge = log(floatmax(T))
+        for (t, y) in ((T(-1), T(0.7)), (T(0), T(-2.5)), (T(0.3), T(0.7)), (T(5), T(-2.5)),
+                       (prevfloat(edge), T(0.5)), (edge * T(1.02), sqrt(floatmin(T))))
+            @test RK._rk_times_exp(y, t) isa T
+            @test RK._rk_times_exp(y, t) ≈ T(big(y) * exp(big(t))) rtol = 8eps(T)
+        end
+        for t in T[-1, prevfloat(edge), nextfloat(edge), edge * T(1.05), edge * T(1.5)]
+            @test RK._rk_times_exp(zero(T), t) === zero(T)
+        end
+        @test RK._rk_times_exp(one(T), T(Inf)) === T(Inf)
+        @test isnan(RK._rk_times_exp(one(T), T(NaN)))
+    end
+    @test RK._rk_times_exp(0.7, big"800.0") ≈ 0.7 * exp(big"800.0")
 end
 end

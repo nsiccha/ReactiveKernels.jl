@@ -13237,7 +13237,8 @@ the program. A graph prepared with exemplars is compiled afresh.
 
 Preparation computes numerically fragile compositions in their stable form
 (`simplify = true`, the default): `log(exp(u))` as `u`, `log(logistic(x))` as
-`loglogistic(x)`, `log(1 + x)` as `log1p(x)`, `y / exp(u)` as `y * exp(-u)`,
+`loglogistic(x)`, `log(1 + x)` as `log1p(x)`, `y / exp(u)` as `y * exp(-u)`
+(with the exponential in two equal factors where `exp(-u)` may overflow),
 `log(exp(a) + exp(b))` as a log-sum-exp, and the rest of the rule table in
 `src/stable_rewrites.jl`. The literal composition is finite only where
 its intermediate is representable, and its ordinary reverse forms `0 * Inf` at
