@@ -45,6 +45,12 @@ end
     end
     total = total_cells(cells)
 end
+@kernel scaled_call(u, rows) = begin
+    cells = plate(rows) do row
+        u[1] * cos.(row)
+    end
+    total = total_cells(cells)
+end
 # The product is an operand of a broadcast.
 @kernel inside(u, rows) = begin
     cells = plate(rows) do row
@@ -102,6 +108,7 @@ const SP_CASES = (
     (:quotient, ScalarProductFixture.quotient, ()),
     (:left_quotient, ScalarProductFixture.left_quotient, ()),
     (:scaled_broadcast, ScalarProductFixture.scaled_broadcast, ()),
+    (:scaled_call, ScalarProductFixture.scaled_call, ()),
     (:inside, ScalarProductFixture.inside, ()),
     (:callable, ScalarProductFixture.callable, (Softsign(1.5),)),
 )
@@ -129,6 +136,26 @@ const SP_CASES = (
         @test sp_bytes(k, (u, rows, extra...)) == 0
         @test sp_bytes(k, (u, changed, extra...)) == 0
     end
+end
+
+# A Base function is a `Function`, unlike `Softsign`: the cell broadcasts it
+# the same way and keeps its buffer, so a call's bytes do not grow with its
+# cells. (The kernel's entry still costs a few bytes per call for a `Function`
+# argument, todo `0k5y2yw`.)
+@testset "a Base function passed into a cell keeps a buffer" begin
+    u = [0.7, -0.3]
+    few = sp_rows([3, 0])
+    many = sp_rows([3, 0, 5, 3, 0, 4, 2, 0, 6, 1])
+    ordinary = prepare(ScalarProductFixture.callable; have=(:u, :rows, :f), want=:total)
+    k = prepare_nonallocating(ScalarProductFixture.callable, u, many, cos;
+        have=(:u, :rows, :f), want=:total)
+    cache = sp_nested(k)
+    @test sp_slots(cache) == 1
+    @test typeof(cache).parameters[1] === :copy
+    for data in (few, many, few)
+        @test k(u, data, cos) == ordinary(u, data, cos)
+    end
+    @test sp_bytes(k, (u, many, cos)) == sp_bytes(k, (u, few, cos))
 end
 
 # The quotient's cell reached MutatingFunctions' `/`, whose destination must
