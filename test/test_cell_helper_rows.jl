@@ -53,6 +53,46 @@ end
     end
 end
 
+# A generated function input can start with ## without a gensym counter.
+@kernel broadcast_rows(z::AbstractVector{Float64}, indices::Vector{Int},
+                       subject::Vector{Int}, var"##transform") = begin
+    field = var"##transform".(z[indices])
+    density = plate(field) do x
+        x^2
+    end
+end
+
+increment(x) = x + 1
+shift_by(c) = x -> x + c
+
+@testset "a broadcast through a function input gathers only the partition's rows" begin
+    spec = plate_partition(broadcast_rows, :density; by=:subject, index=:label,
+                           locality=:error)
+    have = (:z, :indices, :subject, Symbol("##transform"), :label)
+    z = [0.2, 0.7, -0.3]
+    nodes(x) = x isa Expr ? 1 + sum(nodes, x.args; init=0) : 1
+    for fn in (increment, shift_by(0.5), shift_by(-0.25))
+        sizes = map((1, 50)) do n
+            indices, subject = repeat([1, 3, 1, 2], n), repeat([1, 2, 1, 2], n)
+            bound = (; indices, subject, var"##transform" = fn)
+            k = prepare(spec; have, want=:partition_total, bound, exemplars=(z, 1))
+            @test only(e.status for e in partition_locality(k) if e.value === :field) === :rows
+            # The other label's indices are out of bounds for this input.
+            @test k(z[1:1], 1) ≈ 2n * fn(z[1])^2
+            ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), z, 1; active=:z)
+            for label in 1:2
+                selected = indices[subject .== label]
+                @test partition_footprint(k, z, label).z == sort(unique(selected))
+                value, gradient = ad_value_and_gradient(ad, z, label)
+                @test value ≈ sum(abs2, fn.(z[selected]))
+                @test gradient ≈ [2count(==(i), selected)*fn(z[i]) for i in eachindex(z)]
+            end
+            nodes(code_expr(k))
+        end
+        @test sizes[1] == sizes[2]
+    end
+end
+
 # Indexing and iteration need not agree for a custom vector. Recovering a
 # comprehension as an indexed gather without proving that order is incorrect.
 struct ReversedIteration <: AbstractVector{Int}

@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.175
+
+- `plate_partition` and `plate_cell` now evaluate `f.(z[group])` at the
+  selected rows when `f` is a kernel input, including a bound closure.
+  Previously, strict locality rejected the broadcast through an input
+  even when the same function worked by name.
+
 ## 0.2.173
 
 - A `let` or loop that binds the name of a module global no longer breaks other

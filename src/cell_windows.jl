@@ -1271,12 +1271,19 @@ function _cell_form(r::Recipe; outlined::Bool = false)
         push!(leaves, factor)
         true
     end
-    # A dotted literal power `x .^ n` keeps Julia's lowering since RK 0.1.443,
-    # `broadcasted(literal_pow, ^, x, Val(n))` (`_kernel_native_broadcasts`):
-    # `^` and `Val(n)` are fixed arguments, and only `x` is read by row.
-    lazy!(ex) = _cell_free_of(ex.args[2], params) &&
-        (_cell_literal_power(ex, params, mod) ? operand!(ex.args[4]) :
-         all(operand!, ex.args[3:end]))
+    function lazy!(ex)
+        # In `f.(x)` every row calls the same `f`. A callable input contributes
+        # no broadcast axes and must stay whole even when other inputs are sliced.
+        fn = ex.args[2]
+        if param(fn)
+            push!(uses[position[fn]], :whole)
+        else
+            _cell_free_of(fn, params) || return false
+            # In `broadcasted(literal_pow, ^, x, Val(n))` only `x` is read by row.
+            _cell_literal_power(ex, params, mod) && return operand!(ex.args[4])
+        end
+        all(operand!, ex.args[3:end])
+    end
     kind = :pointwise
     operand = 0
     parts = Any[]
