@@ -2,17 +2,18 @@
 # passes the caller already applied. Only its terminal materialization can be
 # deferred directly to the destination. The buffered path below reads this
 # same prepared body.
-struct _IntoBroadcast{B}
+struct _IntoBroadcast{B,D}
     value::B
+    declared::Type{D}
 end
 
-function _defer_final_broadcast(ex)
+function _defer_final_broadcast(ex, declared)
     ex isa Expr || return nothing
     if Meta.isexpr(ex, :call, 2) &&
        ex.args[1] == GlobalRef(@__MODULE__, :_native_broadcast_materialize)
-        return Expr(:call, GlobalRef(@__MODULE__, :_IntoBroadcast), ex.args[2])
+        return Expr(:call, GlobalRef(@__MODULE__, :_IntoBroadcast), ex.args[2], declared)
     elseif ex.head in (:let, :block) && !isempty(ex.args)
-        tail = _defer_final_broadcast(last(ex.args))
+        tail = _defer_final_broadcast(last(ex.args), declared)
         tail === nothing || return Expr(ex.head, ex.args[1:end-1]..., tail)
     end
     nothing
@@ -27,13 +28,25 @@ function _into_program(k::PreparedKernel)
     Meta.isexpr(ret, :return, 1) && Meta.isexpr(store, :(=), 2) || return k
     name, rhs = store.args
     name isa Symbol && only(ret.args) === name || return k
-    # A previous declaration can convert the RHS on assignment, and a closure
-    # may see the binding. In either case keep the ordinary computation intact.
-    (_mentions_symbol(signature, name) ||
-     any(stmt -> _mentions_symbol(stmt, name), @view(body.args[1:end-2]))) && return k
-    deferred = _defer_final_broadcast(rhs)
+    # Carry the emitter's literal local type to the write. Any other use
+    # (including a closure capturing the binding) needs the assignment itself.
+    (_mentions_symbol(signature, name) || _mentions_symbol(rhs, name)) && return k
+    prefix = Any[]
+    declared = nothing
+    for stmt in @view body.args[1:end-2]
+        if !_mentions_symbol(stmt, name)
+            push!(prefix, stmt)
+            continue
+        end
+        declared === nothing && Meta.isexpr(stmt, :local, 1) || return k
+        target = only(stmt.args)
+        Meta.isexpr(target, :(::), 2) && target.args[1] === name &&
+            target.args[2] isa Type || return k
+        declared = target.args[2]
+    end
+    deferred = _defer_final_broadcast(rhs, something(declared, Any))
     deferred === nothing && return k
-    ast = Expr(:function, signature, Expr(:block, body.args[1:end-2]..., Expr(:return, deferred)))
+    ast = Expr(:function, signature, Expr(:block, prefix..., Expr(:return, deferred)))
     _prepared_kernel(compile(ast), k.constants, k.callables, k.inputs, k.outputs,
                      k.plan, ast, k.lowered_recipes; exact_signature = _exact_signature(k),
                      simplify = k.simplify)
@@ -149,7 +162,7 @@ function _into_direct_operand_type(T::Type{<:Base.Broadcast.Broadcasted})
         end
 end
 _into_direct_result(T) = false
-_into_direct_result(::Type{_IntoBroadcast{B}}) where {B} = _into_direct_operand_type(B)
+_into_direct_result(::Type{<:_IntoBroadcast{B}}) where {B} = _into_direct_operand_type(B)
 
 function _into_scratch(k, direct, types, cache_apply)
     all(T -> isconcretetype(T) && T <: _IntoNumeric, types) || return nothing
@@ -366,8 +379,21 @@ _write_result!(dst, value) = throw(ArgumentError("prepare_into expected an array
     dst
 end
 
-@inline _write_result!(dst, b::_IntoBroadcast) =
-    _write_result!(dst, _native_broadcast_materialize(b.value))
+# A typed local skips conversion only if the materialized array already
+# satisfies it. Ask the same allocator as _native_broadcast_copy (Bool can
+# give a BitArray). Preserve the completed source for custom destinations
+# and for broadcasts that could throw after writing a prefix.
+@inline function _into_direct_assignment(dst, ready, ::Type{T}, ::Type{D}) where {T,D}
+    D === Any && return true
+    dst isa _IntoDense && dst isa StridedArray{<:_NativeBroadcastNumber} || return false
+    _cell_broadcast_composable(ready) || return false
+    result = _promote_op(similar, typeof(ready), Type{T})
+    isconcretetype(result) && result <: D
+end
+
+@inline _into_materialize(b::_IntoBroadcast) =
+    _declared_body_value(b.declared, _native_broadcast_materialize(b.value))
+@inline _write_result!(dst, b::_IntoBroadcast) = _write_result!(dst, _into_materialize(b))
 @inline function _write_result!(dst, b::_IntoBroadcast{<:Base.Broadcast.Broadcasted{Base.Broadcast.DefaultArrayStyle{N}}}) where {N}
     bc = b.value
     # Stay within native arithmetic on ordinary numeric storage. A user-defined
@@ -376,13 +402,14 @@ end
     if N != 0 && !_native_broadcast_wide(bc) && _native_broadcast_operand(bc)
         ready = Base.Broadcast.instantiate(bc)
         T = Base.Broadcast.combine_eltypes(ready.f, ready.args)
-        if isconcretetype(T) && T <: eltype(dst) && !_into_aliases(dst, bc.args)
+        if isconcretetype(T) && _into_direct_assignment(dst, ready, T, b.declared) &&
+           T <: eltype(dst) && !_into_aliases(dst, bc.args)
             _into_check_axes(dst, ready)
             _native_broadcast_copyto!(dst, ready)
             return dst
         end
     end
-    _write_result!(dst, _native_broadcast_materialize(bc))
+    _write_result!(dst, _into_materialize(b))
 end
 
 # The borrowed driver already routes every final stack through an output slot.

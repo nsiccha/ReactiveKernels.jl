@@ -31,6 +31,36 @@ read_first(x) = x + observed[1]
 @kernel read_before_writing(x) = begin
     y = read_first.(x)
 end
+@kernel declared_square(x::Vector{Float64}) = begin
+    result::Vector{Float64} = x .* x
+end
+@kernel declared_shift(x, offset) = begin
+    result::AbstractArray = x .* x .+ offset
+end
+@kernel rounded_square(x) = begin
+    result::Vector{Float32} = x .* x
+end
+@kernel integer_square(x) = begin
+    result::Vector{Int} = x .* x
+end
+@kernel declared_minimum(x, y) = begin
+    result::Vector{UInt} = min.(x, y)
+end
+@kernel declared_read(x) = begin
+    result::Vector{Float64} = read_first.(x)
+end
+
+# Only accepts an already evaluated source, which it can retain.
+struct KeepsCopy <: AbstractVector{Float64}
+    data::Vector{Float64}
+    source::Base.RefValue{Vector{Float64}}
+end
+Base.size(dst::KeepsCopy) = size(dst.data)
+function Base.copyto!(dst::KeepsCopy, src::Vector{Float64})
+    dst.source[] = src
+    copyto!(dst.data, src)
+    dst
+end
 
 struct Unread <: AbstractVector{Any} end
 Base.size(::Unread) = (3,)
@@ -39,6 +69,79 @@ Base.getindex(::Unread, i::Int) = error("inactive input was read")
 function warm_bytes(f, dst, x, h, g)
     f(dst, x, h, g)
     @allocated f(dst, x, h, g)
+end
+
+function check_disjoint_writes(writer, a, b, expected)
+    first, second = similar(a), similar(b)
+    original = (copy(a), copy(b))
+    @test (@inferred writer(first, a)) === first
+    saved = copy(first)
+    for x in (b, a, b, a)
+        call = @timed writer(second, x)
+        @test call.bytes == 0
+        @test call.value === second
+        @test second == expected(x)
+    end
+    @test (a, b) == original
+    @test first == saved == expected(a)
+end
+
+@testset "a terminal broadcast respects its declared result" begin
+    x = [1., 2.]
+    square! = prepare_into(declared_square, x)
+    for n in (0, 2, 1024)
+        a = collect(1.0:n)
+        check_disjoint_writes(square!, a, a .+ 1, v -> v .* v)
+    end
+    @test_throws ArgumentError square!(x, x)
+    wrong = fill(-1., 3)
+    @test_throws DimensionMismatch square!(wrong, x)
+    @test wrong == fill(-1., 3)
+
+    offset = fill(0.5f0, 2, 3)
+    shift! = prepare_into(declared_shift; bound = (; offset))
+    check_disjoint_writes(shift!, ones(Float32, 2, 3), fill(2f0, 2, 3),
+                          v -> v .* v .+ offset)
+    @test_throws ArgumentError shift!(offset, copy(offset))
+
+    # A wider destination does not excuse skipping conversion at the local.
+    v = [1., 1.1]
+    rounded! = prepare_into(prepare(rounded_square))
+    @test rounded!(similar(v), v) == Float32.(v .* v) != v .* v
+    dst = fill(-1., 2)
+    integer! = prepare_into(integer_square)
+    @test_throws InexactError integer!(dst, v)
+    @test dst == [-1., -1.]
+    @test integer!(dst, [2, 3]) === dst
+    @test dst == [4., 9.]
+    # A pass may write the same local inside the RHS. The first assignment
+    # must still convert, even though the final broadcast would succeed.
+    function assign_first(ast)
+        body = ast.args[2].args
+        name, rhs = body[end-1].args
+        store = Expr(:(=), name, Expr(:block, :($name = [0.5]), rhs))
+        Expr(:function, ast.args[1], Expr(:block, body[1:end-2]..., store, body[end]))
+    end
+    passed = prepare(integer_square; passes = (assign_first,))
+    @test_throws InexactError passed([2, 3])
+    @test_throws InexactError prepare_into(passed)(dst, [2, 3])
+    @test dst == [4., 9.]
+    integers = fill(-1, 2)
+    @test_throws InexactError square!(integers, v)
+    @test integers == [-1, -1]
+
+    # Even native min can fail on the second element during promotion.
+    unsigned = fill(UInt(9), 2)
+    @test_throws InexactError prepare_into(declared_minimum)(unsigned, [1, -1], UInt[2, 2])
+    @test unsigned == UInt[9, 9]
+    kept = KeepsCopy(similar(x), Ref{Vector{Float64}}())
+    @test square!(kept, x) === kept
+    @test kept.source[] == kept.data == [1., 4.]
+    @test !Base.mightalias(kept.source[], kept.data)
+    observed .= (7., 0., 0.)
+    input = [1., 2., 3.]
+    expected = read_first.(input)
+    @test prepare_into(declared_read)(observed, input) == expected
 end
 
 @testset "caller-owned prepared outputs" begin
