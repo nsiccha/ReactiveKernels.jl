@@ -23,6 +23,11 @@ change rounding, so choose the authored form that matches the algorithm.
 Inspect the emitted source and measure the actual workload: eliminating a
 copy loop alone does not establish a speedup for an entire sampler.
 
+Since 0.2.165, a field name in a named tuple does not add a variable to
+the loop carry. For example, with `f = abs` outside the loop, a step can
+build `r = (f = x[i],)` and call `f(r.f)`. Only the field value comes from
+`x[i]`. The function stays outside the carry.
+
 ## Stacking vectors inside a plate
 
 For a group of vectors, `stack(rows; dims = 1)` puts each vector in a

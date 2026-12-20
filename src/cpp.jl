@@ -1543,7 +1543,7 @@ function _cpp_assigned_names!(names, ex)
     for target in targets, name in _cpp_local_names(target)
         name in names || push!(names, name)
     end
-    foreach(x -> _cpp_assigned_names!(names, x), ex.args)
+    foreach(x -> _cpp_assigned_names!(names, x), _assignment_children(ex))
     names
 end
 # Whether a statement arm always leaves its block by `return`, `break` or

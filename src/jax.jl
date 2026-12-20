@@ -3895,7 +3895,7 @@ function _jax_assigned_names!(names::Set{Symbol}, ex)
     if (ex.head === :(=) || haskey(_JAX_UPDATING, ex.head)) && length(ex.args) == 2
         _jax_assigned_target!(names, ex.args[1])
     end
-    foreach(a -> _jax_assigned_names!(names, a), ex.args)
+    foreach(a -> _jax_assigned_names!(names, a), _assignment_children(ex))
     names
 end
 # The local an assignment target writes, as `_jax_destructure!` binds it: a
@@ -3993,7 +3993,7 @@ function _jax_scope_assigned!(names::Set{Symbol}, ex)
             !Meta.isexpr(ex.args[1], :call)
         _jax_bound_target!(names, ex.args[1])
     end
-    foreach(a -> _jax_scope_assigned!(names, a), ex.args)
+    foreach(a -> _jax_scope_assigned!(names, a), _assignment_children(ex))
     names
 end
 # The names `ex` assigns on every path through it that completes, or `nothing`
