@@ -1544,7 +1544,12 @@ function _rw_versioned_loop(result, original, loop::_RwLoop, ctx::_RwContext)
         mapping[name] = Symbol(name, "#fallback")
     end
     own = Set{Symbol}(first(d) for d in _rw_declared!(Pair{Symbol,Any}[], original))
-    carried = Any[Expr(:local, declaration) for (name, declaration) in ctx.program.declared
+    # `ctx.program` is untyped: read its declarations at their own type, so that
+    # `name` is a `Symbol` in both lookups. Untyped, they compare it with
+    # `isequal`, which a package's method on its own type and `Symbol` would
+    # invalidate (`test_nonallocating_symbol_invalidation.jl`).
+    declared = ctx.program.declared::Vector{Pair{Symbol,Any}}
+    carried = Any[Expr(:local, declaration) for (name, declaration) in declared
                   if haskey(mapping, name) && !(name in own)]
     foreach(((operand, _),) -> mapping[operand] = nothing, versions)
     ok = foldl((a, b) -> Expr(:&&, a, b),
