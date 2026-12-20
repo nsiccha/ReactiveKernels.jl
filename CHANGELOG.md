@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.179
+
+- `jax_source` now returns packed matrices as `(values, shapes)`. Each matrix
+  retains its column-major entries and both dimensions, including when one
+  or both dimensions are zero. The pair occupies one slot in a tuple or
+  one key in a named result.
+
 ## 0.2.178
 
 - `jax_source` now translates a call when another recipe supplies the function

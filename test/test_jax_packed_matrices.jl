@@ -141,6 +141,93 @@ end
     total = sum(scores)
 end
 
+@kernel matrix_at(i::Int, matrices::Vector{Matrix{Float64}}) = begin
+    chosen = matrices[i]
+    return chosen
+end
+
+@testset "jax_source: packed matrix results" begin
+    blocks = [[1., 2., 3.], [4., 5., 6., 7.], Float64[], Float64[], Float64[]]
+    shapes = [(3, 1), (2, 2), (0, 2), (3, 0), (0, 0)]
+    have = (:a, :blocks, :shapes)
+    functions = (direct = :matrices, pair = (:matrices, :a),
+                 named = (inner = (matrices = :matrices, matrices_lengths = :a),))
+    native = prepare(packed_cells; have, want = :matrices)
+    expected = native(2., blocks, shapes)
+    for plate_layout in (:padded, :groups, :chains)
+        src = jax_source(packed_cells; have, functions, data = (; blocks, shapes), plate_layout)
+        more = (; blocks = repeat(blocks, 8), shapes = repeat(shapes, 8))
+        @test src.text == jax_source(packed_cells; have, functions, data = more, plate_layout).text
+        @test occursin(r"def direct\(.*\) -> tuple:", src.text)
+        direct = only(f for f in src.functions if f.name == "direct")
+        @test last(only(direct.outputs)) == Vector{Matrix{Float64}}
+        raw = jax_source(matrix_at; have = (:i, :matrices), want = (:matrices, :chosen),
+                         data = (:matrices,), plate_layout)
+        rk_jax_available() || (@test_skip false; continue)
+        mktempdir() do dir
+            write(joinpath(dir, "draw.py"), src)
+            write(joinpath(dir, "select_matrix.py"), raw)
+            driver = joinpath(dir, "results.py")
+            write(driver, """
+import jax
+import jax.numpy as jnp
+import numpy as np
+import draw, select_matrix
+
+def check(result, matrices):
+    values, shapes = result
+    assert isinstance(values, jax.Array) and values.dtype == np.float64
+    assert isinstance(shapes, jax.Array) and np.issubdtype(shapes.dtype, np.integer)
+    assert values.ndim == 2 and values.shape[0] == len(matrices)
+    assert shapes.shape == (len(matrices), 2)
+    for row, shape, reference in zip(values, shapes, matrices):
+        np.testing.assert_array_equal(shape, reference.shape)
+        actual = np.asarray(row[:reference.size]).reshape(reference.shape, order="F")
+        np.testing.assert_array_equal(actual, reference)
+
+expected = $(_rk_py_input(expected))
+data = draw.prepare_data(blocks=$(_rk_py_input(blocks)), shapes=$(_rk_py_input(shapes)))
+check(draw.direct(2., **data), expected)
+if hasattr(draw, "GROUPED_PLATES"):
+    grouped = draw.prepare_plate_layout(data, groups=2)
+    check(jax.jit(draw.direct)(2., **grouped), expected)
+matrices, a = jax.jit(draw.pair)(2., **data)
+check(matrices, expected)
+assert a == 2.
+inner = jax.jit(draw.named)(2., **data)["inner"]
+check(inner["matrices"], expected)
+assert inner["matrices_lengths"] == 2.
+batched = jax.jit(jax.vmap(lambda a: draw.direct(a, **data)))(jnp.array([2., -2.]))
+check(tuple(x[1] for x in batched), [-m for m in expected])
+
+def loss(a):
+    values, shapes = draw.direct(a, **data)
+    valid = jnp.arange(values.shape[1]) < jnp.prod(shapes, axis=1)[:, None]
+    return jnp.where(valid, values, 0.).sum()
+
+np.testing.assert_allclose(jax.jit(jax.value_and_grad(loss))(2.), (56., 28.))
+direct = jax.jit(draw.direct)
+for ms in ([m.T for m in expected], [np.array([[3., 1., 2.]])], expected[2:], []):
+    changed = draw.prepare_data(blocks=[m.ravel(order="F") for m in ms],
+                                shapes=[m.shape for m in ms])
+    check(direct(1., **changed), ms)
+
+raw = select_matrix.prepare_data(matrices=expected)
+for i in (0, 1, 2, 3):
+    all_matrices, (values, shape) = jax.jit(select_matrix.kernel)(i + 1, **raw)
+    check(all_matrices, expected)
+    check((values[None, :], shape[None, :]), [expected[i]])
+""")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver`; stdout, stderr))
+        end
+    end
+    if rk_jax_available()
+        src = jax_source(packed_cells; have, want = :matrices, data = (:blocks, :shapes))
+        @test_throws "DimensionMismatch" rk_jax_evaluate(src, :kernel,
+            (2., blocks[1:2], [(2, 2), (2, 2)]); prepare = :arguments)
+    end
+end
+
 @testset "jax_source: sums by row and column of packed matrices" begin
     mixed = [[1.0 2.0 3.0; 4.0 5.0 6.0], [1.0 -3.0; 2.0 0.0; 7.0 -1.0],
              fill(2.0, 1, 1), zeros(0, 2), zeros(3, 0), zeros(0, 0)]
@@ -263,16 +350,19 @@ end
                   jax_source(raw_total; have=(:a, :matrices), want=:total, data=(:matrices,),
                              plate_layout=:groups))
             write(joinpath(dir, "packed.py"), src)
+            write(joinpath(dir, "draw.py"), jax_source(packed_cells; have, want = :matrices, data))
             write(joinpath(dir, "axis_sums.py"),
                   jax_source(axis_sums; have=(:a, :matrices), want=:total, data=(:matrices,)))
             write(joinpath(dir, "columns.py"), jax_source(second_column; have, want = :total, data))
             driver = joinpath(dir, "structure.py")
             write(driver, raw"""
 import jax
+import jax.numpy as jnp
 import numpy as np
 import raw
 import axis_sums
 import packed
+import draw
 import columns
 
 for module in (packed, columns):
@@ -316,12 +406,18 @@ assert raw_counts[0] > 0 and max(raw_counts) <= 2 * min(raw_counts), raw_counts
 print("Axis sum value and gradient equation counts", sum_counts)
 assert sum_counts[0] > 0 and max(sum_counts) <= 2 * min(sum_counts), sum_counts
 
-for module, k in [(packed, 1), (columns, 2)]:
+def draw_sum(a, **data):
+    values, shapes = draw.kernel(a, **data)
+    valid = jnp.arange(values.shape[1]) < jnp.prod(shapes, axis=1)[:, None]
+    return jnp.where(valid, values, 0.).sum()
+
+for module, k in [(packed, 1), (columns, 2), (draw, 1)]:
     counts = []
     for n, pairs in [(17, 1), (53, 8)]:
         data = module.prepare_data(blocks=[np.ones(k*n)] * (2 * pairs),
                                    shapes=[(k, n), (n, k)] * pairs)
-        trace = jax.make_jaxpr(jax.value_and_grad(module.kernel))(0.7, **data)
+        kernel = draw_sum if module is draw else module.kernel
+        trace = jax.make_jaxpr(jax.value_and_grad(kernel))(0.7, **data)
         counts.append(inspect(trace, n))
     print(module.__name__, "value and gradient equation counts", counts)
     assert counts[0] > 0 and max(counts) <= 2 * min(counts), counts
