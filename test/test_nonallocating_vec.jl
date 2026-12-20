@@ -99,4 +99,146 @@ end
     @test result == dest
     @test !Base.mightalias(result, x)
 end
+
+# The result includes a tuple. Discard it inside the specialized call so the
+# allocation check measures only the work writing the caller's gradient.
+function discard_gradient!(r::R, g::G, args::A) where {R,G,A}
+    ad_value_and_gradient!(r, g, args...)
+    nothing
+end
+function check_gradient(k, r, args, value, derivative)
+    saved = deepcopy(args)
+    @test k(args...) ≈ value atol=1e-12
+    g = fill(NaN, size(first(args)))
+    for _ in 1:3
+        v, result = ad_value_and_gradient!(r, g, args...)
+        @test v ≈ value atol=1e-12
+        @test result === g
+        @test g ≈ derivative
+    end
+    discard_gradient!(r, g, args)
+    @test (@allocated discard_gradient!(r, g, args)) == 0
+    @test g ≈ derivative
+    @test args == saved
+end
+
+@testset "a single vec reader survives binding its broadcast sibling" begin
+    spec = @kernel scaled_squares(x::Matrix{Float64}, w::Matrix{Float64}, ids::Vector{Int}) = begin
+        terms = vec(x .* x) .* sin.(cos.(w[1, ids]))
+        score = sum(terms)
+    end
+    have = (:x, :w, :ids)
+    x = [0.2 -1.0; 1.5 0.1]
+    w = [0.3 -0.5; -0.4 0.1]
+    ids = [2, 1, 1, 2]
+    backend = AutoEnzyme(mode = Enzyme.Reverse)
+    live = prepare_nonallocating(spec; have, want = :score)
+    r = prepare_ad(live, backend, x, w, ids; active = :x, type_stability = :error)
+    @test columns(live) == 1
+    sizes = Int[]
+    for (a, b, j) in ((x, w, ids), (-x, -2w, [1, 2, 1, 1]),
+                       (repeat(x, 8, 1), w, repeat(ids, 8)), (zeros(0, 2), w, Int[]))
+        saved = (copy(b), copy(j))
+        k = prepare_nonallocating(spec, a; have, want = :score, bound = (; w = b, ids = j))
+        @test columns(k) == 1
+        push!(sizes, nodes(code_expr(k), _ -> 1))
+        bound = prepare_ad(k, backend, a; active = :x, type_stability = :error)
+        weights = sin.(cos.(b[1, j]))
+        for y in (a, a .+ 0.25)
+            value = sum(vec(y .* y) .* weights)
+            derivative = 2 .* y .* reshape(weights, size(y))
+            check_gradient(k, bound, (y,), value, derivative)
+            @test (b, j) == saved
+            check_gradient(live, r, (y, b, j), value, derivative)
+        end
+    end
+    @test allequal(sizes)
+    @test_throws DimensionMismatch live(x, w, [1, 2])
+end
+
+# A reader may see the actual vector, including when a second use is an
+# otherwise eligible broadcast.
+kind(::Vector) = 1
+kind(::AbstractVector) = 2
+@testset "a named vec stays a vector at observable boundaries" begin
+    spec = @kernel visible_column(x::Matrix{Float64}, y::Vector{Float64}) = begin
+        squares = x .* x
+        column = vec(squares)
+        values = column .* y
+        tag = kind(column)
+    end
+    x = [0.2 -1.0; 1.5 0.1]
+    y = [2.0]
+    k = prepare_nonallocating(spec; have = (:x, :y), want = (:squares, :column, :values, :tag))
+    a, v, out, tag = k(x, y)
+    @test v isa Vector{Float64} && Base.mightalias(v, a)
+    @test tag == 1
+    @test columns(k) == 0
+    @test out == vec(x .* x) .* y
+end
+
+@testset "a runtime gather reads inactive inputs on every gradient" begin
+    spec = @kernel row_weight(x::Vector{Float64}, w::Matrix{Float64}, ids::Vector{Int}) = begin
+        terms = x .* w[1, ids]
+        score = sum(terms)
+    end
+    have = (:x, :w, :ids)
+    k = prepare_nonallocating(spec; have, want = :score)
+    x = [0.2, 1.5, -1.0, 0.1]
+    w = [0.3 -0.5; -0.4 0.1]
+    ids = [2, 1, 1, 2]
+    backend = AutoEnzyme(mode = Enzyme.Reverse)
+    r = prepare_ad(k, backend, x, w, ids; active = :x, type_stability = :error)
+    for (a, b, j) in ((x, w, ids), (x .+ 0.5, -w, [1, 2, 1, 1]),
+                       (ones(3), ones(1, 4), [4, 1, 4]), (Float64[], w, Int[]), (x, w, ids))
+        weights = b[1, j]
+        check_gradient(k, r, (a, b, j), sum(a .* weights), weights)
+    end
+    check_gradient(k, r, (x, w, [2]), sum(x .* w[1, 2]), fill(w[1, 2], length(x)))
+    # Change the contents of the same inactive arguments used to prepare r.
+    w[1, 1] = 2.0
+    reverse!(ids, 1, 2)
+    weights = w[1, ids]
+    check_gradient(k, r, (x, w, ids), sum(x .* weights), weights)
+    fixed = prepare_nonallocating(spec, x; have, want = :score, bound = (; w, ids))
+    bound = prepare_ad(fixed, backend, x; active = :x, type_stability = :error)
+    check_gradient(fixed, bound, (x,), sum(x .* weights), weights)
+
+    # In the program Enzyme sees, the gather owns no differentiable slot.
+    # Its index checks must still precede the broadcast's shape check.
+    f, slots, constants, ops, _, _ = ReactiveKernels._ad_na_program(k, 1, (x, w, ids))
+    gather = only(findall(op -> op isa ReactiveKernels._GatherStep, ops))
+    @test slots[gather] === nothing
+    driver = ReactiveKernels._ad_na_cache_driver(k.cache_apply)
+    @test_throws BoundsError f(constants, ops, slots, driver, x, w, [0, 1])
+    @test_throws BoundsError f(constants, ops, slots, driver, x, zeros(0, 2), ids)
+    @test_throws DimensionMismatch f(constants, ops, slots, driver, x, w, [1, 2])
+    @test_throws BoundsError k(x, w, [1, 1, 3, 2])
+    @test_throws DimensionMismatch k(x, w, [1, 2])
+
+    # A repeated index in a differentiable source gathers two contributions.
+    rw = prepare_ad(k, backend, x, w, ids; active = :w)
+    gw = similar(w)
+    v, _ = ad_value_and_gradient!(rw, gw, x, w, ids)
+    @test v ≈ sum(x .* w[1, ids]) atol=1e-12
+    @test gw ≈ [x[1]+x[3] x[2]+x[4]; 0.0 0.0]
+end
+
+# A custom broadcast constructor can distinguish a gather from a view.
+weighted(x, y) = x * y
+Base.Broadcast.broadcasted(::typeof(weighted), x::Vector, y::AbstractVector) =
+    Base.Broadcast.broadcasted(y isa Vector ? (*) : (+), x, y)
+@testset "an observable inactive gather keeps vector dispatch" begin
+    spec = @kernel custom_row(x::Vector{Float64}, w::Matrix{Float64}, ids::Vector{Int}) = begin
+        terms = weighted.(x, w[1, ids])
+        score = sum(terms)
+    end
+    x, w, ids = [2.0, 3.0], [1.0 4.0], [2, 1]
+    k = prepare_nonallocating(spec; have = (:x, :w, :ids), want = :score)
+    r = prepare_ad(k, AutoEnzyme(mode = Enzyme.Reverse), x, w, ids; active = :x)
+    g = similar(x)
+    v, _ = ad_value_and_gradient!(r, g, x, w, ids)
+    @test v == k(x, w, ids) == 11.0
+    @test g == [4.0, 1.0]
+end
 end
