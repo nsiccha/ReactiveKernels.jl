@@ -339,7 +339,7 @@ function _cell_broadcast_composable_generator(world::UInt, source, self, bc)
         _cell_broadcast_tree_eltype(bc, world, findings) !== nothing
     _plate_effects_answer(world, source, (:bc,), findings, composable)
 end
-@_custom_generated _cell_broadcast_composable_generator function _cell_broadcast_composable(bc) end
+# ReactiveKernels.jl installs the generated method after the stable helpers.
 
 _cell_array_operand(x) = false
 _cell_array_operand(x::_CellReal) = true
