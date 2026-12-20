@@ -208,7 +208,7 @@ Base.@nospecializeinfer function _footprint_unused(@nospecialize(f), types, posi
 end
 
 function _footprint_unused_view(r, j, input_types)
-    call = _cell_helper_call(r, input_types; stable = true)
+    call = _cell_helper_call(r, input_types; stable = true, bound_types = true)
     call === nothing && return false
     positions = findall(a -> a.expr === call.params[j], call.args)
     length(positions) == 1 || return false

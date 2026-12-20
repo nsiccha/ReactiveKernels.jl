@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.150
+
+- A plate cell calling a function input as `fn(z[i])` now tracks the
+  selected row of `z`, including when the input has a generated name.
+  If a bound singleton function provably ignores a view argument, the
+  cell's footprint omits the rows of that view.
+
 ## 0.2.149
 
 - `cpp_source` translates `findall(v)` of a Boolean vector and `findall(f, x)`

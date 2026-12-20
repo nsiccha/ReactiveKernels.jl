@@ -631,6 +631,11 @@ Base.@nospecializeinfer kernel_sourceop_token(@nospecialize(op::_KernelSourceOp)
     getfield(op, :token)::Symbol
 Base.@nospecializeinfer kernel_sourceop_form(@nospecialize(op::_KernelSourceOp)) =
     getfield(op, :form)::Symbol
+
+# A call through a port retains the same authored expression and positional
+# bindings as a fused source. Keep its distinct tag for destination planning.
+_kernel_expression_form(form::Symbol) = form === :fused || form === :portcall
+
 # The element type of an empty plate is Julia's empty-broadcast type: inferred
 # from the authored native cell over the operands' native element types, with
 # no cell evaluated. `nothing` for any other callable, or when inference gives

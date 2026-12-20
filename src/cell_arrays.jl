@@ -559,7 +559,7 @@ function _cell_array_source(r::Recipe, args)
     r.effectful && return nothing
     op = r.op
     op isa _KernelSourceOp || return nothing
-    kernel_sourceop_form(op) === :fused && getfield(op, :ignored_throws) !== nothing ||
+    _kernel_expression_form(kernel_sourceop_form(op)) && getfield(op, :ignored_throws) !== nothing ||
         return nothing
     f = getfield(op, :f)
     f isa _KernelBranch && (f = getfield(f, :call))

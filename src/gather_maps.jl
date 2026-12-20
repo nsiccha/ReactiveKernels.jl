@@ -148,7 +148,7 @@ function _partial_gather_maps!(recipes::Vector{Recipe}, readable, g::Graph, part
     isempty(cached) && return part
     length(params) == length(part.inputs) || return part
     op = part.op
-    op isa _KernelSourceOp && kernel_sourceop_form(op) === :fused || return part
+    op isa _KernelSourceOp && _kernel_expression_form(kernel_sourceop_form(op)) || return part
     record = getfield(op, :f)
     record isa _KernelSource && _source_native(record) === nothing &&
         isempty(_source_captures(record)) || return part
@@ -182,7 +182,7 @@ function _partial_gather_maps!(recipes::Vector{Recipe}, readable, g::Graph, part
     condition = foldl((a, b) -> Expr(:&&, a, b), tests)
     source = Expr(:if, condition, interchanged, copy(body))
     operation = _partial_source_op(token, :_gather, vcat(params, Symbol[covers[k::Symbol] for k in indices]),
-                               source, mod)
+                               source, mod; form = kernel_sourceop_form(op))
     operation === nothing && return part
     operation = _KernelSourceOp(Val(kernel_sourceop_token(operation)),
         Val(kernel_sourceop_form(operation)), _KernelGatherMap(operation.f),
