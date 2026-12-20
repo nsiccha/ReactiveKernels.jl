@@ -11,8 +11,8 @@
 #
 # Scope rules: a function body and a `let` open a scope; `begin`, `if` and a call
 # do not. A name assigned anywhere in a scope is the variable of that name of an
-# enclosing function or `let` if there is one, wherever it is assigned there, and
-# a new local of this scope otherwise. A global, or an entry of `bindings`, is no
+# enclosing function or `let` if there is one, wherever it is assigned there,
+# unless `local` introduces a fresh variable. A global, or an entry of `bindings`, is no
 # such variable: the new local hides it. `let a = x, b = y` nests two `let`s, and
 # the value of a binding belongs to the scope around that binding.
 
@@ -21,6 +21,10 @@ const _SCOPE_UPDATES = (:+=, :-=, :*=, :/=, ://=, :\=, :^=, :÷=, :%=, :<<=, :>>
 
 # The operator of `x op= y`, which Julia lowers as `x = x op y`.
 _scope_update_operator(head::Symbol) = Symbol(chop(String(head)))
+
+# In a parameter or a local declaration only the name is bound. The type
+# expression is a read, not another binding.
+_scope_name(decl) = Meta.isexpr(decl, :(::), 2) ? decl.args[1] : decl
 
 # The names an assignment binds, or `nothing` for one that writes into a value
 # (`x[i] = v`, `x.a = v`, `x .= v`) or needs Julia's own lowering (a declared
@@ -66,6 +70,13 @@ function _scope_assigned!(names::Set{Symbol}, ex, blocks::Bool)
         end
     elseif head === :let
         _scope_let_assigned!(names, _scope_let_bindings(ex), 1, ex.args[2], blocks)
+    elseif head === :local
+        for arg in ex.args
+            decl = Meta.isexpr(arg, :(=), 2) ? arg.args[1] : arg
+            name = _scope_name(decl)
+            name isa Symbol && push!(names, name)
+            Meta.isexpr(arg, :(=), 2) && _scope_assigned!(names, arg.args[2], blocks)
+        end
     elseif head in (:tuple, :parameters)
         for arg in ex.args
             _scope_assigned!(names, _scope_field_value(arg), blocks)
@@ -86,7 +97,12 @@ end
 
 function _scope_let_assigned!(names::Set{Symbol}, bindings, k::Int, body, blocks::Bool)
     if k > length(bindings)
-        blocks && _scope_assigned!(names, body, true)
+        if blocks
+            # Explicit locals of a let never hide a binding in the function
+            # around it, even when assigned in the body.
+            inner = _scope_assigned!(Set{Symbol}(), body, true)
+            union!(names, setdiff!(inner, _kernel_explicit_locals!(Set{Symbol}(), body)))
+        end
         return names
     end
     name, value = bindings[k].args
@@ -172,6 +188,16 @@ function _scope_walk!(check::_ScopeCheck, fn::_ScopeFunction, flow::_ScopeFlow,
         all(b -> Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol, _scope_let_bindings(ex)) ||
             return _scope_problem!(check, "it has a `let` that does more than bind names to values")
         _scope_let!(check, fn, flow, env, _scope_let_bindings(ex), 1, ex.args[2])
+    elseif head === :local
+        for arg in ex.args
+            initialized = Meta.isexpr(arg, :(=), 2)
+            decl = initialized ? arg.args[1] : arg
+            name = _scope_name(decl)
+            name isa Symbol || return _scope_problem!(check, "it contains `local` without a simple name")
+            decl isa Expr && _scope_walk!(check, fn, flow, env, decl.args[2])
+            # A declaration alone does not give a closure a value to copy.
+            initialized && _scope_assign!(check, fn, flow, env, Expr(:(=), name, arg.args[2]))
+        end
     elseif head === :kw
         _scope_walk!(check, fn, flow, env, ex.args[2])
     elseif head in (:tuple, :parameters)
@@ -246,8 +272,9 @@ end
 
 # Adds the variables a new scope introduces by assigning them in `ex`.
 function _scope_enter!(check, fn, env, ex, block::Bool)
+    declared = _kernel_explicit_locals!(Set{Symbol}(), ex)
     for name in _scope_assigned!(Set{Symbol}(), ex, false)
-        haskey(env, name) && continue
+        haskey(env, name) && !(name in declared) && continue
         _scope_variable!(check, fn, env, name)
         block && push!(fn.blocks, name)
     end
@@ -277,8 +304,8 @@ end
 # locals, and what it reads from outside it reads as its creation found it.
 function _scope_function!(check, fn::_ScopeFunction, flow::_ScopeFlow, env, params, body)
     inner, start, scope = _ScopeFunction(fn.depth + 1), _ScopeFlow(), copy(env)
-    for name in params
-        push!(start.defined, _scope_variable!(check, inner, scope, name))
+    for param in params
+        push!(start.defined, _scope_variable!(check, inner, scope, _scope_name(param)))
     end
     _scope_enter!(check, inner, scope, body, false)
     _scope_walk!(check, inner, start, scope, body)
@@ -315,8 +342,8 @@ end
 # Why the nested functions of `source`, itself a function, need Julia's closure
 # lowering, or `nothing` when they can be lifted.
 function _constructor_refusal(source::Expr)
-    _constructor_simple_binders(source) ||
-        return "it has a nested function whose arguments are not plain names"
+    _constructor_simple_binders(source, true) ||
+        return "it has unsupported syntax or arguments that are not plain names or a single typed name"
     # Without an assignment every variable keeps the value it starts with.
     _kernel_fold_term_escapes(source.args[2]) || return nothing
     check = _ScopeCheck(Symbol[], Int[], nothing)

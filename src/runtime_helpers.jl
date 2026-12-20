@@ -100,7 +100,7 @@ function _helper_record(params, body, mod, bindings)
         refusal = _constructor_refusal(Expr(:->, Expr(:tuple, params...), body))
         refusal === nothing || throw(ArgumentError(
             "compile_helper cannot build this body without Julia's own closure lowering: " *
-            "$refusal. A nested function takes plain names as arguments and assigns only " *
+            "$refusal. A nested function takes plain names or one typed name and assigns only " *
             "its own locals, and what it reads from the scope around it must be assigned " *
             "before the function is created and not again"))
         # An assigned name is a local of the helper and hides the binding.
@@ -135,13 +135,16 @@ mod = @__MODULE__, bindings = (; leaf = identity))` returns a function that
 accepts a required keyword `offset`.
 
 Use ordinary named arguments with optional type names and defaults. Keywords
-may be required. Lambdas, `do` blocks and generators can read the arguments and
-locals around them and assign their own locals, with Julia's scope rules. A name
-that the definition assigns hides an entry of `bindings`, as it would a global.
+may be required. A lambda or `do` block with one argument can give it a type
+such as `i::Int`. A mismatched argument raises a `MethodError`. These functions and
+generators can read the arguments and locals around them and assign their own
+locals. A declaration such as `local t::Float64` converts each assignment to
+`t`. A typed comprehension such as `Float64[x^2 for x in xs]` converts each
+element. A local hides an entry of `bindings`, as it would a global.
 
 A nested function keeps the values its surroundings have when it is created. One
 that assigns a variable of the scope around it, or reads one that is assigned
-again later, therefore raises an `ArgumentError`. So do loops, `local`, `global`
+again later, therefore raises an `ArgumentError`. So do loops, `global`
 and writes such as `x[i] = v` in a definition that contains a nested function.
 Multiple methods, `where` parameters, varargs and macros are unsupported.
 Supply trusted code only. Calls execute the Julia operations in the definition.

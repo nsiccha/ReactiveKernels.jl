@@ -41,6 +41,17 @@ function _constructor_closure(mod::Module, source::Expr)
     _constructor_eval(_kernel_eval_module(mod, source), source)
 end
 
+# A unary callback can put its argument type directly in its call method.
+# In particular applicable(f, x) then sees the same restriction as f(x).
+struct _TypedUnary{T,F} <: Function
+    target::F
+    _TypedUnary(target::F, ::Type{T}) where {T,F} = new{T,F}(target)
+end
+@inline (f::_TypedUnary{T})(x::T) where {T} = f.target(x)
+
+# Evaluate the iterator first without adding a fresh name to the cached source.
+@inline _constructor_collect(iter, T) = collect(T, iter)
+
 # In a generated recipe, an anonymous function that only reads its
 # surroundings can use the same source record as the enclosing recipe. Its
 # code is shared. Its environment is assembled where the lambda occurs, from
@@ -90,12 +101,31 @@ function _constructor_lift(ex, visible, mod, constants = ())
     if head === :->
         params = ex.args[1]
         vars = Meta.isexpr(params, :tuple) ? params.args : Any[params]
-        return _constructor_lambda(vars, ex.args[2], visible, mod, constants)
+        all(v -> v isa Symbol, vars) &&
+            return _constructor_lambda(vars, ex.args[2], visible, mod, constants)
+        # A signature belongs to the enclosing scope. The lifted body
+        # receives the argument after dispatch, with no conversion.
+        _kernel_validate_function_signature!(params, setdiff(visible, constants),
+                                             Set{Symbol}(), Set{Symbol}())
+        name, type = only(vars).args
+        target = _constructor_lambda(Symbol[name], ex.args[2], visible, mod, constants)
+        return Expr(:call, GlobalRef(@__MODULE__, :_TypedUnary), target, type)
     elseif head === :do
         # `f(x) do v … end` is `f(v -> …, x)`.
         return _constructor_lift(_jax_desugar_do(ex.args...), visible, mod, constants)
     elseif head === :generator
         return _constructor_generator(ex, visible, mod, constants)
+    elseif head === :typed_comprehension
+        T, gen = ex.args
+        type = _constructor_lift(T, visible, mod, constants)
+        iter = _constructor_lift(gen, visible, mod, constants)
+        # Julia evaluates the ranges before the element type for a simple
+        # comprehension, but calls collect(T, generator) directly for a
+        # filter or nested for. Keep that order, including for empty inputs.
+        if Meta.isexpr(gen, :generator) && !Meta.isexpr(gen.args[2], :filter)
+            return Expr(:call, GlobalRef(@__MODULE__, :_constructor_collect), iter, type)
+        end
+        return Expr(:call, GlobalRef(Base, :collect), type, iter)
     elseif head === :comprehension || head === :flatten
         f = head === :flatten ? GlobalRef(Base.Iterators, :flatten) : GlobalRef(Base, :collect)
         return Expr(:call, f, _constructor_lift(only(ex.args), visible, mod, constants))
@@ -108,6 +138,9 @@ function _constructor_lift(ex, visible, mod, constants = ())
             push!(locals, name)
             constants = filter(!=(name), constants)
         end
+        declared = _kernel_explicit_locals!(Set{Symbol}(), ex.args[2])
+        union!(locals, declared)
+        constants = filter(!in(declared), constants)
         return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod, constants))
     elseif head in _SCOPE_UPDATES
         # As Julia lowers it, so the operator is a name like any other.
@@ -118,17 +151,30 @@ function _constructor_lift(ex, visible, mod, constants = ())
     Expr(head, Any[_constructor_lift(a, visible, mod, constants) for a in ex.args]...)
 end
 
+# A type in a method signature is fixed when Julia defines the method.
+# Do not move an arbitrary call in that position into each invocation.
+function _constructor_type_name(ex)
+    ex isa Union{Symbol,GlobalRef,Type} && return true
+    Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode && return _constructor_type_name(ex.args[1])
+    Meta.isexpr(ex, :curly) && all(_constructor_type_name, ex.args)
+end
+
 # Restrict the lifting to simple binders. `_constructor_refusal` checks the
 # scopes; escaping control flow and macros still need Julia's own.
-function _constructor_simple_binders(ex)
+function _constructor_simple_binders(ex, outer = false)
     ex isa Expr || return true
-    ex.head in (:quote, :inert, :typed_comprehension) && return false
+    ex.head in (:quote, :inert) && return false
     # The walk below reads a `do` block's parameters and body as a lambda's.
     ex.head === :do && !Meta.isexpr(first(ex.args), :call) && return false
     if ex.head === :->
         p = ex.args[1]
-        p isa Symbol || (p isa Expr && p.head === :tuple &&
-                         _distinct_symbol_binders(identity, p.args)) || return false
+        vars = Meta.isexpr(p, :tuple) ? p.args : Any[p]
+        if !outer && length(vars) == 1 && Meta.isexpr(only(vars), :(::), 2)
+            name, type = only(vars).args
+            name isa Symbol && _constructor_type_name(type) || return false
+        else
+            _distinct_symbol_binders(identity, vars) || return false
+        end
     elseif ex.head === :generator
         parts = _history_generator_clauses(ex)
         parts === nothing && return false

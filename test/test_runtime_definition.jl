@@ -40,6 +40,27 @@ function immediate(definition, child, x)
     (; spec, kernel, value, gradient = derivative(kernel, x))
 end
 
+@testset "typed runtime callbacks preserve the primal and reverse derivative" begin
+    definition = :(score(x::Float64, n::Int) = let
+        w = Float64[x*i for i in 1:n]
+        sum(map((i::Int) -> let
+            local z::Float64
+            z = w[i]
+            z*z
+        end, eachindex(w)))
+    end)
+    before = RK._construction_evaluations()
+    kernel = prepare(KernelSpec(definition; mod = Provider); type_stability = :error)
+    x = 1.5
+    for n in (0, 3, 64)
+        @test kernel(x, n) == sum(abs2, x .* (1:n))
+        dx, _ = only(Enzyme.autodiff(Enzyme.Reverse, kernel, Enzyme.Active,
+                                    Enzyme.Active(x), Enzyme.Const(n)))
+        @test dx == 2x * sum(abs2, 1:n)
+    end
+    @test RK._construction_evaluations() == before
+end
+
 @testset "a runtime definition builds a fresh, composable graph" begin
     addition = :(score(x) = begin
         v = child(x)

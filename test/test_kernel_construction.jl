@@ -180,6 +180,22 @@ end
         sum(x; init = c) do v; v * c; end), ([1., 2.], 2.0), 8.0)
 end
 
+@testset "typed recipe closures build and run in the caller's world" begin
+    cache = RK._KernelConstructors(@__MODULE__)
+    programs = 0
+    for xs in (Int[], [2, 1], repeat([1, 2], 64))
+        w = [3., 4.]
+        generated(cache, :(squares(v::Vector{Int}) = Float64[x^2 for x in v]),
+                  (xs,), Float64[x^2 for x in xs])
+        generated(cache, :(select(w::Vector{Float64}, xs::Vector{Int}) =
+            map((i::Int) -> w[i], xs)), (w, xs), w[xs])
+        generated(cache, :(scaled(w::Vector{Float64}, xs::Vector{Int}) =
+            map(i -> (local t::Float64; t = 2 * w[i]; t / 2), xs)), (w, xs), w[xs])
+        isempty(xs) && (programs = length(cache.thunks))
+        @test length(cache.thunks) == programs > 0
+    end
+end
+
 @testset "Julia-owned scopes and unsupported construction syntax are counted" begin
     cache = RK._KernelConstructors(@__MODULE__)
     # A closure that updates a shared cell retains Julia's lexical scope.

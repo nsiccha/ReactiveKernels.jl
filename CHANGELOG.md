@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.161
+
+Runtime recipes and `compile_helper` now build typed comprehensions,
+single-argument callbacks such as `(i::Int) -> w[i]` and callbacks with
+explicit locals such as `local t::Float64` without evaluating Julia source.
+The comprehension converts each element and the local converts each write.
+The callback rejects a mismatched argument with a `MethodError`.
+
 ## 0.2.160
 
 - A helper built by `compile_helper` that calls another such helper infers the
