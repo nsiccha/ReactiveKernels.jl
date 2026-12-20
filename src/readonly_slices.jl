@@ -88,8 +88,10 @@ mutable struct _ReadOnlyMemo
     verdicts::Dict{Tuple{Any,Int},Symbol}
     refusals::Vector{Any}
     simd_read::Bool
+    worker::Bool
 end
-_ReadOnlyMemo() = _ReadOnlyMemo(Dict{Tuple{Any,Int},Symbol}(), Any[], false)
+_ReadOnlyMemo(; worker=false) =
+    _ReadOnlyMemo(Dict{Tuple{Any,Int},Symbol}(), Any[], false, worker)
 _readonly_refuse!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int, @nospecialize(at)) =
     (push!(memo.refusals, (; sig, position, at)); :refuse)
 
@@ -137,11 +139,14 @@ function _reads_only!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
     haskey(verdicts, key) && return verdicts[key]
     # A recursive call adds no sink beyond the ones its frames show, but its
     # result may be derived until its frame has been read.
-    verdicts[key] = :returns
+    # Workers reuse this memo across independent roots. Do not let a
+    # recursive callee cache a provisional verdict for another root.
+    verdicts[key] = memo.worker ? :refuse : :returns
     verdicts[key] = _reads_only_frame!(memo, sig, position)
 end
 
 function _reads_only_frame!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
+    memo.worker && _worker_blas_read(sig, position) && return :reads
     typed = Base.code_typed_by_type(sig; optimize = true)
     length(typed) == 1 || return _readonly_refuse!(memo, sig, position, "no unique typed body")
     code = first(only(typed))
@@ -268,6 +273,7 @@ function _reads_only_statement!(memo, code::Core.CodeInfo, i::Int, statement, de
             any(v -> v === :refuse, verdicts) && return :refuse
             return result(any(v -> v === :returns, verdicts))
         elseif statement.head === :call
+            memo.worker && is_derived(args[1]) && return :refuse
             any(is_derived, @view args[2:end]) || return :clean
             f = _readonly_callee(args[1])
             # A thrown value leaves every frame of this walk: none holds a `try`.

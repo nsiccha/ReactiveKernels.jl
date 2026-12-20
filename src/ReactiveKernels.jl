@@ -86,6 +86,7 @@ include("cell_arrays.jl")
 include("indexed_invariants.jl")
 include("error_policy.jl")
 include("ad.jl")
+include("ad_workers.jl")
 include("derivative_stability.jl")
 include("ad_accumulation.jl")
 include("ad_cost.jl")
@@ -171,7 +172,7 @@ export PartitionLocalityError, PartitionSeparabilityError, partition_locality, p
 export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
 export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan
 export partial_evaluation
-export prepare_ad, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
+export prepare_ad, prepare_workers, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
     ad_value_and_gradient_kernel
 export ad_cost_profile, ADCostProfile, ADCostPart
 export ad_derivative_report, ADDerivativeReport
