@@ -2801,35 +2801,20 @@ function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
 end
 
 # Base's product or quotient of an array and a number, `a * x`, `x * a`,
-# `x / a` or `a \ x`, is that array's elementwise broadcast: the generic
-# method is `broadcast_preserving_zero_d(op, ...)`, which for an array of rank
-# one or more is `materialize(broadcasted(op, ...))`. The operation (`*`, `/`
-# or `\`) when that generic method is the one arguments of `types` call, else
-# `nothing`: a diagonal matrix, say, keeps its own method. Callers also require
-# the result to be an `Array`, as the broadcast of a range or of an adjoint
-# vector is not.
+# `x / a` or `a \ x` (`_scalar_array_method`), is that array's elementwise
+# broadcast: for an array of rank one or more, `broadcast_preserving_zero_d`
+# is `materialize(broadcasted(op, ...))`. The operation (`*`, `/` or `\`) when
+# a call of `f` (`*`, `/`, `\` or `_native_mul`) with arguments of the
+# concrete `types` is that method, else `nothing`. Callers also require the
+# result to be an `Array`, as the broadcast of a range or of an adjoint vector
+# is not.
 function _scalar_array_op(f, types)
     op = f === _native_mul ? Base.:* : f
-    op === Base.:* || op === Base.:/ || op === Base.:\ || return nothing
-    length(types) == 2 && all(t -> t isa DataType && isconcretetype(t), types) ||
-        return nothing
-    A, B = types
-    generic = if A <: Number && B <: AbstractArray && op !== Base.:/
-        Tuple{Number,AbstractArray}
-    elseif A <: AbstractArray && B <: Number && op !== Base.:\
-        Tuple{AbstractArray,Number}
-    else
-        return nothing
-    end
-    ndims(A <: Number ? B : A) >= 1 || return nothing
-    called = try
-        (f === _native_mul && which(f, Tuple{A,B}) !== which(f, Tuple{Any,Any})) &&
-            return nothing
-        which(op, Tuple{A,B})
-    catch
-        return nothing
-    end
-    called === which(op, generic) ? op : nothing
+    length(types) == 2 && all(t -> t isa DataType && isconcretetype(t), types) &&
+        _scalar_array_method(op, types...) || return nothing
+    ndims(types[1] <: Number ? types[2] : types[1]) >= 1 || return nothing
+    f === _native_mul && !_native_mul_forwards(types) && return nothing
+    op
 end
 
 # Such a call decomposed as the dotted call: a dotted operand, as in

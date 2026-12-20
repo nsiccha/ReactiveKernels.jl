@@ -1207,6 +1207,33 @@ end
     _native_mul_accumulate!(C, A, B)
 end
 
+# The one method a call of `f` with arguments of `types` can reach, when a single
+# method fully covers them, else `nothing`.
+function _unique_method(f, types)
+    matches = Base._methods_by_ftype(Tuple{typeof(f), types...}, -1,
+                                     Base.get_world_counter())
+    matches !== nothing && length(matches) == 1 && only(matches).fully_covers ||
+        return nothing
+    only(matches).method
+end
+
+# Whether `_native_mul` with arguments of `types` is `*` itself: no method
+# above takes them, so the call is `_native_mul(args...) = *(args...)`.
+_native_mul_forwards(types) =
+    _unique_method(_native_mul, types) === which(_native_mul, Tuple{Vararg{Any}})
+
+# Whether `op(::A, ::B)` reaches Base's product or quotient of an array and a
+# number (arraymath.jl): `a * x`, `x * a`, `x / a` or `a \ x`, each
+# `broadcast_preserving_zero_d(op, A, B)`. A diagonal matrix, say, has its own.
+function _scalar_array_method(op, A, B)
+    kinds = (A <: Number ? Number : A <: AbstractArray ? AbstractArray : nothing,
+             B <: Number ? Number : B <: AbstractArray ? AbstractArray : nothing)
+    op === Base.:* && kinds in ((Number, AbstractArray), (AbstractArray, Number)) ||
+        op === Base.:/ && kinds == (AbstractArray, Number) ||
+        op === Base.:\ && kinds == (Number, AbstractArray) || return false
+    _unique_method(op, (A, B)) === which(op, Tuple{kinds...})
+end
+
 # The softmax of each column of a dense matrix. The exponentials are one pass
 # over the whole output: a loop per column is as short as the column, most of
 # it outside vector registers when the rows are a few categories. The output is
