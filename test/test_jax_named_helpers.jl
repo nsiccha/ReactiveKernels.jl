@@ -195,6 +195,12 @@ end
             @test r.value ≈ (y / exp(0.2))^2 + 0.2
             @test r.grad ≈ -2 * (y / exp(0.2))^2 + 1
         end
+        # `exp(-u)` overflows while `sigma` is not zero: a zero `y` gives `u`.
+        for u in (-709.9, -720.0)
+            r = rk_jax_evaluate(src, :kernel, (u, 0.0); grad = true)
+            @test r.value ≈ u
+            @test r.grad ≈ 1
+        end
     end
 end
 

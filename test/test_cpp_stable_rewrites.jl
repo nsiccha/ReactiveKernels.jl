@@ -49,7 +49,8 @@ end
 const SCALAR = (:cs_log_exp, :cs_two, :cs_branch, :cs_log1p_exp, :cs_log_add, :cs_pow2,
                 :cs_log_sigmoid, :cs_log1m_logistic, :cs_logit_logistic)
 const VECTOR = (:cs_dot, :cs_log_sum)
-const POINTS = (-800.0, -745.5, -40.0, -1.0, -1.0e-9, 0.0, 0.5, 30.0, 709.9, 800.0)
+# At -720 and -709.9 `exp(u)` is not zero and `exp(-u)` overflows.
+const POINTS = (-800.0, -745.5, -720.0, -709.9, -40.0, -1.0, -1.0e-9, 0.0, 0.5, 30.0, 709.9, 800.0)
 
 kernel(name) = getfield(@__MODULE__, name)
 emit(name, runtime; simplify = true, symbol = name) = RK._with_simplify(simplify) do
@@ -177,6 +178,7 @@ end
                 for u in POINTS, y in (-2.0, 0.0, 1.5)
                     compare(:cs_scale, u, y)
                 end
+                @test compare(:cs_scale, -709.9, 0.0) == 709.9
                 for u in Float32.((-120, -104.5, -1, 0, 0.5, 30, 90))
                     compare(:cs_log_exp32, u)
                 end

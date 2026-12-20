@@ -91,6 +91,8 @@ end
 @kernel js_dot_part_sum(x::Vector{Float64}, nu::Float64) = begin y = sum(js_log1p_square.(nu, exp.(x))) end
 # The literals lose every digit, or overflow, at the far values.
 const DOTTED_X = [-800.0, -40.0, -1.5, -1e-10, 0.0, 0.25, 36.0, 40.0, 300.0]
+# `exp(-x)` overflows here while `exp(x)` is not zero.
+const DOTTED_TINY = [-709.9, -720.0, -740.0]
 const DOTTED_M = [0.1 -0.2 0.3; 1.0 2.0 -30.0]
 const DOTTED = [
     (:js_dot_one_minus, "_rk_one_minus_of", [(DOTTED_X, 3.0), ([1.0, 2.0], 3.0), (Float64[], 3.0)]),
@@ -105,8 +107,8 @@ const DOTTED = [
     (:js_dot_logit, "_rk_logit_of", [(DOTTED_X,)]),
     (:js_dot_minus_one, "_rk_minus_one_of", [(DOTTED_X,)]),
     (:js_dot_inv, "_rk_inv_of", [(DOTTED_X,)]),
-    (:js_dot_div, "_rk_div_by_of", [(DOTTED_X, 2.5)]),
-    (:js_dot_div_unit, "_rk_div_by_unit_of", [(DOTTED_X, 2.5)]),
+    (:js_dot_div, "_rk_div_by_of", [(DOTTED_X, 2.5), (DOTTED_TINY, 0.0), (DOTTED_TINY, 1e-5)]),
+    (:js_dot_div_unit, "_rk_div_by_unit_of", [(DOTTED_X, 2.5), (DOTTED_TINY, 0.0), (DOTTED_TINY, 1e-5)]),
     (:js_dot_pow, "_rk_pow_of", [(DOTTED_X,)]),
     (:js_dot_sqrt, "_rk_sqrt_of", [(DOTTED_X,)]),
     (:js_dot_matrix, "_rk_one_minus_of", [(DOTTED_M, 2.0), (zeros(0, 3), 2.0)]),

@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.164
+
+- `y / exp(u)` and `y / (c * exp(u))` keep their value where `exp(-u)`
+  overflows but `exp(u)` is still nonzero (`u` from about -745 to -709.78 in
+  Float64). A zero `y` gave `NaN` there and a small one `Inf`; they now give 0
+  and the finite quotient, and a zero `y` has a finite derivative. The rewrite
+  applies the exponential in two equal factors, `h = exp(-u / 2)` and
+  `y * h * h`, in scalar and dotted calls and in plate cells that have their
+  own scale, so those results may differ from 0.2.154's in the last digits. A
+  plate whose cells share one scale runs in two copies, as one with a lazy
+  denominator already did: where `exp(-u)` is finite its cells multiply by that
+  one reciprocal as before, and elsewhere each cell applies the two factors.
+  `cpp_source`, `jax_source` and `js_source` translate the same formula.
+
 ## 0.2.163
 
 - A `jax_source` module no longer raises `BoundsError` for valid data where a
