@@ -113,8 +113,9 @@ unit_slopes(units, weights, rows) = [sum(weights[(k - 1) ÷ (length(rows) ÷ len
     bound(r) = string(jax_source(superposed; have = ports, want = :total, data = (; weights, rows = r)))
     # The read selects a number; it is no conditional whose batched form would
     # copy `units` for every cell. The module does not grow with the data.
-    @test occursin("* _rk_get(u, (index,), 0.0)", bound(rows))
-    @test bound(rows) == bound(repeat(rows, 50))
+    source = bound(rows)
+    @test occursin("* _rk_get(u, (index,), 0.0)", source)
+    @test source == bound(repeat(rows, 50))
     @test_throws "`get` of a `Vector{Float64}` with an index of type `UnitRange{Int64}`" jax_source(
         range_read; have = (:u,), want = :value)
     @test_throws "`get` of a `Array{Float64, 3}` with 2 indices" jax_source(
@@ -126,6 +127,18 @@ unit_slopes(units, weights, rows) = [sum(weights[(k - 1) ÷ (length(rows) ÷ len
     if !rk_jax_available()
         @test_skip false
     else
+        # Python 3.12 resolves annotations on import. On 3.14 force that lookup too.
+        mktempdir() do dir
+            write(joinpath(dir, "get_module.py"), source)
+            program = raw"""
+import sys
+sys.path.insert(0, sys.argv[1])
+import get_module
+import jax
+assert get_module._rk_get.__annotations__["return"] is jax.Array
+"""
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program $dir`; stdout, stderr))
+        end
         for r in (rows, [5, 2, 3, 400, -1, 0, 1, 2], zeros(Int, 8)), data in ((), (:weights, :rows))
             agrees(superposed, ports, :total, (units, weights, r); grad = unit_slopes(units, weights, r), data)
         end
