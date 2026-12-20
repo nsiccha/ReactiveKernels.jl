@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.185
+
+- The nonallocating extension now requires MutatingFunctions 0.1.10.
+  MutatingFunctions supplies matrix addition with `UniformScaling`, unary
+  minus on dense arrays, matrix `permutedims` and copying a contiguous
+  vector view. Loading ReactiveKernels no longer changes how those calls
+  dispatch. Differentiated copies still leave a wrong-sized buffer intact.
+
 ## 0.2.184
 
 - When a plate gradient packs a strided row of a new length for a SIMD

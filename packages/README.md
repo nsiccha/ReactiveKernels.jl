@@ -51,10 +51,13 @@ julia --startup-file=no --project=packages packages/test.jl
 julia --startup-file=no --project=docs docs/make.jl
 ```
 
-`packages/test.jl` tests every package by default. Package names restrict it to
-those packages, and `--exclude=<name>` skips one.
-A failing test or test file does not stop the suite: every
-later file still runs, and the run then fails, listing each recorded failure.
+`packages/test.jl` tests each package, then checks for type piracy in
+ReactiveKernels, its extensions and the local packages. Run just the
+piracy check with `julia --project=packages packages/test_piracies.jl`.
+Passing package names or `--exclude=<name>` to `packages/test.jl` skips the
+repository-wide check and restricts the package tests to the selection.
+A package failure still lets the other packages and the piracy check run.
+The runner reports all failures at the end.
 
 The checked-in `[sources]` entries become useful automatically on newer Julia
 versions; `setup.jl` remains the Julia-1.10-compatible source of local path

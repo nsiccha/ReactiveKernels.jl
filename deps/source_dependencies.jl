@@ -14,7 +14,7 @@ const RK_SOURCE_PROJECTS = (joinpath(@__DIR__, "..", "Project.toml"),
 # ReactiveKernelsPPL lives in its own repository, nsiccha/ReactiveKernelsPPL.jl.
 # The tests and benchmarks here that write `@rkppl` models take it at the commit
 # `packages/Project.toml` pins (`[sources.ReactiveKernelsPPL]`).
-const RK_PPL_SOURCE_PROJECT = joinpath(@__DIR__, "..", "packages", "Project.toml")
+const RK_PACKAGES_PROJECT = joinpath(@__DIR__, "..", "packages", "Project.toml")
 
 function rk_source_pins(projects = RK_SOURCE_PROJECTS)
     sources = Dict{String,Any}()
@@ -29,12 +29,13 @@ function rk_source_pins(projects = RK_SOURCE_PROJECTS)
     return sources
 end
 
-function rk_source_dependencies(; projects = RK_SOURCE_PROJECTS)
+function rk_source_dependencies(; projects = RK_SOURCE_PROJECTS, names = nothing)
     sources = rk_source_pins(projects)
     root = joinpath(dirname(Base.active_project()), ".rk-deps")
     mkpath(root)
     specs = PackageSpec[]
     for (name, source) in sort!(collect(sources); by=first)
+        isnothing(names) || name in names || continue
         url, revision = source["url"], source["rev"]
         occursin(r"^[0-9a-f]{40}$", revision) || error("expected an exact source revision for $name")
         path = joinpath(root, name * "-" * revision)
@@ -55,7 +56,7 @@ end
 # `Pkg.develop` takes no revision, and on Julia 1.10 a fresh environment cannot
 # `Pkg.add` it before ReactiveKernels itself is developed there.
 rk_ppl_dependency() =
-    only(rk_source_dependencies(; projects = (RK_PPL_SOURCE_PROJECT,)))
+    only(rk_source_dependencies(; projects = (RK_PACKAGES_PROJECT,), names = ("ReactiveKernelsPPL",)))
 
 if abspath(PROGRAM_FILE) == @__FILE__
     # The root project already has URL-based [sources]. Adding the exact URL

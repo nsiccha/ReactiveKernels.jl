@@ -971,9 +971,9 @@ end
 # LinearAlgebra computes it: a copy of the matrix with `λ` added along its
 # diagonal, into a matching cache. Copied element by element, the loop native
 # Enzyme reverse differentiates. Another shape, element type or a cache that
-# may share memory with the matrix takes Base's own call, and its errors. The
-# primal step (the MutatingFunctions extension's `apply!!`) and the
-# differentiated one (`_ad_na_arith_loop!`) both fill through it.
+# may share memory with the matrix takes Base's own call, and its errors.
+# `_ad_na_arith_loop!` uses this loop for the differentiated step. The primal
+# step uses MutatingFunctions' own `apply!!` method.
 @inline function _uniform_add_into!(cache::Matrix{T}, A::Matrix{T},
                                     J::UniformScaling) where {T}
     (Base.promote_op(+, T, typeof(J.λ)) === T && size(A, 1) == size(A, 2) &&

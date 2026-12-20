@@ -16,9 +16,9 @@ const LOCAL_PACKAGE_PATHS = (
 # its sandbox from the pruned parent manifest, so a package that is neither
 # registered nor in this env fails with "expected package ... to be
 # registered". ReactiveKernelsPPL, which RK's tests of `@rkppl` models load,
-# comes from nsiccha/ReactiveKernelsPPL.jl at the commit this environment's
-# `[sources.ReactiveKernelsPPL]` pins (`rk_ppl_dependency`).
+# and the FourierTools version needed to load its RK extension both come
+# from this environment's [sources].
 Pkg.develop([PackageSpec[PackageSpec(path = path) for path in LOCAL_PACKAGE_PATHS];
-             rk_source_dependencies(); rk_ppl_dependency()])
+             rk_source_dependencies(; projects = (RK_SOURCE_PROJECTS..., RK_PACKAGES_PROJECT))])
 Pkg.instantiate()
 Pkg.precompile()
