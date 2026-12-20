@@ -22,10 +22,15 @@ const _AD_SPLIT_MIN_CODE = 60_000
 # The inlined statements a piece aims for.
 const _AD_SPLIT_PIECE_CODE = 10_000
 
-# Whether the loaded Enzyme compiles pieces; its extension sets it. A piece
-# returns its tape beside its values, whose GC roots Enzyme drops without the
-# dogfood repair `forward_over_reverse_tape`: registered 0.13.227 crashed the
-# process on 8 regression blocks in 18 pieces, which it differentiates whole.
+# Whether the loaded Enzyme compiles pieces; its extension sets it. That takes
+# two dogfood repairs. Both failures below are 8 regression blocks in 18
+# pieces, which the same Enzyme differentiates whole:
+# - `forward_over_reverse_tape`: a piece returns its tape beside its values,
+#   and Enzyme dropped the GC roots of that return. Registered 0.13.227 crashed
+#   the process.
+# - `memset_past_field`: LLVM zeroes neighbouring fields of a piece's returned
+#   tuple in one `memset`, which Enzyme could not type. Dogfood `439590b1`
+#   stopped with `EnzymeNoTypeError`.
 const _AD_SPLIT_ENZYME = Ref(false)
 _ad_split_supported(backend) = _ad_native_enzyme(backend) && _AD_SPLIT_ENZYME[]
 
