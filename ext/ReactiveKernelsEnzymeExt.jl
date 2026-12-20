@@ -771,6 +771,9 @@ function __init__()
     ReactiveKernels._DERIVATIVE_REPORT_REACHABILITY[] =
         isdefined(Enzyme, :has_dogfood_repair) &&
         Enzyme.has_dogfood_repair(:derivative_report_reachability)
+    ReactiveKernels._AD_SPLIT_ENZYME[] =
+        isdefined(Enzyme, :has_dogfood_repair) &&
+        Enzyme.has_dogfood_repair(:forward_over_reverse_tape)
     nothing
 end
 

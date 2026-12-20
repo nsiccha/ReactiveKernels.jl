@@ -60,6 +60,9 @@ prepared_gradient(k, b, sizes; kw...) =
     RK._with_ad_split(() -> prepare_ad(k, backend, b; active = :b, kw...), sizes...)
 evaluate(prepared, b) = (g = similar(b); (ad_value_and_gradient!(prepared, g, b)[1], g))
 const WHOLE = (typemax(Int), 1)
+# Pieces need a dogfood repair of Enzyme; without it every program stays whole.
+const SPLITS = isdefined(Enzyme, :has_dogfood_repair) &&
+    Enzyme.has_dogfood_repair(:forward_over_reverse_tape)
 
 x3 = [collect(range(-1.0, 1.0; length = n)) for n in (5, 7, 4)]
 y3 = [sin.(1:n) for n in (5, 7, 4)]
@@ -74,7 +77,7 @@ kernel(spec, x, y) = prepare_nonallocating(spec; have = (:b, :x, :y), want = :to
         whole = prepared_gradient(k, first(points), WHOLE)
         split = prepared_gradient(k, first(points), sizes; type_stability = :error)
         @test pieces(whole) == 0
-        @test pieces(split) >= 2
+        @test SPLITS ? pieces(split) >= 2 : pieces(split) == 0
         for b in points
             (v0, g0), (v1, g1) = evaluate(whole, b), evaluate(split, b)
             @test v1 ≈ v0 rtol = 1e-14
@@ -96,6 +99,21 @@ end
     default = prepare_ad(k, backend, b; active = :b)
     @test pieces(default) == 0
     @test body(default) == body(prepared_gradient(k, b, WHOLE))
+end
+
+@testset "an Enzyme that cannot compile pieces gets none" begin
+    @test RK._AD_SPLIT_ENZYME[] == SPLITS
+    k = kernel(predictors, x3, y3)
+    b = [sin(i) / 5 for i in 1:9]
+    RK._AD_SPLIT_ENZYME[] = false
+    whole = try
+        prepared_gradient(k, b, (200, 60))
+    finally
+        RK._AD_SPLIT_ENZYME[] = SPLITS
+    end
+    @test pieces(whole) == 0
+    @test RK._ad_split_supported(backend) == SPLITS
+    @test !RK._ad_split_supported(AutoForwardDiff())
 end
 
 @testset "bindings of one program, and other array lengths, share the pieces" begin

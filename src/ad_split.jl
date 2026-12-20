@@ -22,23 +22,38 @@ const _AD_SPLIT_MIN_CODE = 60_000
 # The inlined statements a piece aims for.
 const _AD_SPLIT_PIECE_CODE = 10_000
 
+# Whether the loaded Enzyme compiles pieces; its extension sets it. A piece
+# returns its tape beside its values, whose GC roots Enzyme drops without the
+# dogfood repair `forward_over_reverse_tape`: registered 0.13.227 crashed the
+# process on 8 regression blocks in 18 pieces, which it differentiates whole.
+const _AD_SPLIT_ENZYME = Ref(false)
+_ad_split_supported(backend) = _ad_native_enzyme(backend) && _AD_SPLIT_ENZYME[]
+
+const _AD_SPLIT_SCOPE = :ReactiveKernels_ad_split
+const _AD_SPLIT_SIZES_SCOPE = :ReactiveKernels_ad_split_sizes
+
+# Build a program for `backend`, in pieces where the backend compiles them.
+_ad_splitting(f, backend) =
+    task_local_storage(f, _AD_SPLIT_SCOPE, _ad_split_supported(backend))
+
 # The two sizes for the preparations inside `f()`. Internal: a test cannot
 # afford a program past `_AD_SPLIT_MIN_CODE`.
 _with_ad_split(f, min_code::Int, piece_code::Int) =
-    task_local_storage(f, :ReactiveKernels_ad_split, (min_code, piece_code))
-_ad_split_sizes() = get(task_local_storage(), :ReactiveKernels_ad_split,
-    (_AD_SPLIT_MIN_CODE, _AD_SPLIT_PIECE_CODE))::Tuple{Int,Int}
+    task_local_storage(f, _AD_SPLIT_SIZES_SCOPE, (min_code, piece_code))
+# `nothing` where the running preparation does not split.
+_ad_split_sizes() = get(task_local_storage(), _AD_SPLIT_SCOPE, false)::Bool ?
+    get(task_local_storage(), _AD_SPLIT_SIZES_SCOPE,
+        (_AD_SPLIT_MIN_CODE, _AD_SPLIT_PIECE_CODE))::Tuple{Int,Int} : nothing
 
 """
-    _ad_split_body(f, types, active) -> callable
+    _ad_split_body(f, types, active, min_code, piece_code) -> callable
 
 The compiled body `f`, called with arguments of types `types`, or the same
-statements in pieces when its inlined code is large. `active` holds the
-positions of the arguments the derivative is taken in.
+statements in pieces when its inlined code has `min_code` statements. `active`
+holds the positions of the arguments the derivative is taken in.
 """
 Base.@nospecializeinfer function _ad_split_body(@nospecialize(f), types::Vector{Any},
-                                                active)
-    min_code, piece_code = _ad_split_sizes()
+                                                active, min_code::Int, piece_code::Int)
     _native_generated_function(f) isa
         RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return f
     all(isconcretetype, types) || return f
@@ -56,13 +71,15 @@ end
 # bindings of one step program read its code once.
 Base.@nospecializeinfer function _ad_split_body!(memo, @nospecialize(f),
                                                  @nospecialize(arguments::Tuple), active)
+    sizes = _ad_split_sizes()
+    sizes === nothing && return f
     types = Any[Core.Typeof(getfield(arguments, i)) for i in 1:nfields(arguments)]
-    memo === nothing && return _ad_split_body(f, types, active)
-    key = (:split, typeof(f), types, _ad_split_sizes())
+    memo === nothing && return _ad_split_body(f, types, active, sizes...)
+    key = (:split, typeof(f), types, sizes)
     @lock memo.lock begin
         haskey(memo.bodies, key) && return memo.bodies[key]
     end
-    body = _ad_split_body(f, types, active)
+    body = _ad_split_body(f, types, active, sizes...)
     @lock memo.lock get!(memo.bodies, key, body)
 end
 
@@ -98,7 +115,7 @@ function _ad_split_statements(ast)
     Any[s for s in body.args if !(s isa LineNumberNode)]
 end
 
-const _AD_SPLIT_SCOPE = "split:"
+const _AD_SPLIT_MARK = "split:"
 
 # For each statement, the number of statements Julia's inlining makes of it;
 # and the inferred type of each local. The body is inferred once more with a
@@ -111,7 +128,7 @@ Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector
         if s isa Expr && s.head === :return
             push!(marked, s)
         else
-            push!(marked, _source_scope_open(string(_AD_SPLIT_SCOPE, i))..., s,
+            push!(marked, _source_scope_open(string(_AD_SPLIT_MARK, i))..., s,
                   _SOURCE_SCOPE_CLOSE...)
         end
     end
@@ -135,7 +152,7 @@ Base.@nospecializeinfer function _ad_split_profile(ast::Expr, statements::Vector
         "ReactiveKernels could not read the size of a program to differentiate: " *
         "Julia inferred no code for a copy of it (got $(typeof(inferred)) and " *
         "$(typeof(inlined))). This is a ReactiveKernels defect.")
-    prefix = string(_SOURCE_MARKER_PREFIX, _AD_SPLIT_SCOPE)
+    prefix = string(_SOURCE_MARKER_PREFIX, _AD_SPLIT_MARK)
     code = zeros(Int, length(statements))
     for i in eachindex(inlined.code)
         for frame in Iterators.reverse(_code_frames(inlined, i))

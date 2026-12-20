@@ -127,7 +127,7 @@ Preparing a native Enzyme gradient for a large program can take minutes, most of
 
 ## Large programs
 
-A backend's compile time grows faster than the function it differentiates. When a non-allocating program reaches 60,000 statements after Julia has inlined its calls, `prepare_ad` and its relatives differentiate it in pieces: consecutive statements become functions of their own, each compiled separately. Nothing in the model changes, no option is needed, and smaller programs are differentiated whole.
+Native Enzyme's compile time grows faster than the function it differentiates. With the Enzyme dogfood repair `forward_over_reverse_tape`, `prepare_ad` and its relatives differentiate a non-allocating program in pieces when it reaches 60,000 statements after Julia has inlined its calls: consecutive statements become functions of their own, each compiled separately. Nothing in the model changes and no option is needed. Smaller programs, and every program with another Enzyme or backend, are differentiated whole.
 
 Derivative rules for an owned mathematical primitive belong to one [derivative graph](manual-derivative-rules.md). The native primal and the derivative use that graph's selected computations.
 

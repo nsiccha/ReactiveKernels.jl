@@ -3268,8 +3268,10 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     # The exemplars type the program exactly as the derivative will see it.
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
     candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend)) do
-        _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
-                 retain, _ad_operator_seeding(op, seeds, backend)...)
+        _ad_splitting(backend) do
+            _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
+                     retain, _ad_operator_seeding(op, seeds, backend)...)
+        end
     end
     call, point, contexts, active_selector, external_values = candidate
     # Before the backend makes its shadows of the cache table.
