@@ -503,6 +503,18 @@ function table(m, n)
     [i < j ? m*n+1 : (j-1)*m+i-j+1 for i in 1:m, j in 1:n]
 end
 
+# Both running products in shifted have the shape of the cell's index
+# matrix. Distinct tables alone don't show that the scans can reuse them.
+function scan_buffers(cell, indices)
+    steps = findall(op -> op isa RK._AccumulateStep, cell.kernel.callables)
+    @test length(steps) == 2
+    buffers = [t.caches[j][] for t in cell.tables, j in steps]
+    for i in eachindex(indices), j in axes(buffers, 2)
+        @test buffers[i, j] isa Matrix && size(buffers[i, j]) == size(indices[i])
+    end
+    buffers
+end
+
 @testset "plate scan with repeated inputs" begin
     x = [0.25,-0.25,-0.25,-0.25]
     ix = [2 1; 1 3; 4 1]
@@ -568,16 +580,19 @@ end
          [ids, table(3,2), ids, table(0,3)])
     check(k, r, ref, b)
     check(k, r, ref, b)
+    owned = nested(last(r.external_values).data)
     @test owned.tables[1] === owned.tables[3]
     @test owned.tables[1] !== owned.tables[2]
+    scans = scan_buffers(owned, b[2])
     primal = nested(k.caches)
     @test all(!(slot isa Base.RefValue) || slot !== primal.kernel.caches[i]
               for (i,slot) in pairs(owned.kernel.caches))
     @test all(owned.result[i] !== primal.result[i] for i in eachindex(b[2]))
-    snapshots = deepcopy(owned.result)
+    snapshots = deepcopy((owned.result, scans))
     k(x .+ 0.5, Base.tail(b)...)
-    @test isequal(snapshots, owned.result)
+    @test isequal(snapshots, (owned.result, scans))
     check(k, r, ref, b)
+    @test all(scans .=== scan_buffers(nested(last(r.external_values).data), b[2]))
     check(k, r, ref, (x,[ix[:,1:0]],[w[:,1:1]],[table(3,1)]))
     check(k, r, ref, (x,[ix[1:1,:]],[w[1:1,:]],[table(1,3)]))
     check(k, r, ref, (x,Matrix{Int}[],Matrix{Float64}[],Matrix{Int}[]))
@@ -598,6 +613,7 @@ end
     changed_width = (first(same), [ix, ix[:,1:1], ix],
                      [ones(3,3), ones(3,2), ones(3,3)], [ids, table(3,2), ids])
     check(k, r, ref, same)
+    owned = nested(last(r.external_values).data)
     @test owned.tables[1] === owned.tables[2]
     # Cells that share one workspace run the scans in column loops too. The
     # concatenation's buffer, which only the ordered steps write, stays as it is.
@@ -606,15 +622,34 @@ end
     fill!(shared, NaN)
     check(k, r, ref, same)
     @test owned.tables[1].caches[cat][] === shared && all(isnan, shared)
+    seeded = [slot[] for slot in owned.tables[1].caches
+              if slot isa Base.RefValue && slot[] isa Array]
+    sizes = size.(seeded)
     check(k, r, ref, changed_width)
+    @test size.(seeded) == sizes
     check(k, r, ref, changed_width)
+    primal, owned = nested(k.caches), nested(last(r.external_values).data)
     for cell in (primal, owned)
         @test cell.tables[1] === cell.tables[3]
         @test cell.tables[1] !== cell.tables[2]
     end
     workspaces = owned.tables
+    scans = scan_buffers(owned, changed_width[2])
     check(k, r, ref, changed_width)
+    owned = nested(last(r.external_values).data)
     @test workspaces === owned.tables
+    @test all(scans .=== scan_buffers(owned, changed_width[2]))
+
+    # The guarded sum skips its padded column and gather. Their previous
+    # sizes must not keep the middle cell separate once the widths agree.
+    narrow = [slot[] for slot in owned.tables[2].caches
+              if slot isa Base.RefValue && slot[] isa Array]
+    sizes = size.(narrow)
+    check(k, r, ref, same)
+    @test size.(narrow) == sizes
+    for cell in (nested(k.caches), nested(last(r.external_values).data))
+        @test cell.tables[1] === cell.tables[2] === cell.tables[3]
+    end
 
     # Rebinding the same template must reuse the program but own its buffers.
     function bound_cell(args)

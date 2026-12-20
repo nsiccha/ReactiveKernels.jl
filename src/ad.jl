@@ -1272,7 +1272,7 @@ function _ad_na_owned_kernel(
         ast = Expr(:function, ast.args[1], Expr(:block, stmts...))
         f = _ColumnCell(_compile_as_written(_nonallocating_body(ast)))
     end
-    driver = _ad_na_cache_driver(getfield(kernel, :cache_apply))
+    driver = _ad_na_cache_driver(getfield(kernel, :cache_apply), f)
     NonAllocatingKernel{S}(f, getfield(kernel, :constants),
         getfield(kernel, :callables), caches, driver,
         getfield(kernel, :inputs), getfield(kernel, :outputs), getfield(kernel, :plan),
@@ -1356,8 +1356,10 @@ Base.@nospecializeinfer _ad_na_concretize_cache(@nospecialize(slot::Base.RefValu
 # into a `Ref`-held buffer differentiated 1.5x slower with the store-back than
 # without it, and diamonds' (5000 x 24 design) non-allocating gradient ran
 # 1.3x the ordinary one. The MutatingFunctions extension supplies the
-# read-only twin of its driver.
+# read-only twin of its driver. Nested column cells also need to retain
+# fresh buffers when their shape changes, so the plate can group them.
 _ad_na_cache_driver(cache_apply) = cache_apply
+_ad_na_cache_driver(cache_apply, cell) = _ad_na_cache_driver(cache_apply)
 
 # Name each externalized position after the variable its program reads it
 # into (`X = __constants__[1]`: a bound port or a folded step's result),
