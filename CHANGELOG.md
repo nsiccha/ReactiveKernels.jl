@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.189
+
+- In `prepare_nonallocating`, a call through a HAVE port whose static type is
+  a singleton function type (`f::typeof(g)`, or an exemplar or bound value
+  `g`, as RKPPL types a captured callable) is the call `g(...)`: a registered
+  `MutatingFunctions.apply!!` form of `g` keeps its cache slot as the call by
+  name does, and a warm call allocates nothing for it. A call through any
+  other port, such as a closure with captures, still runs as one operation.
+
 ## 0.2.188
 
 - `prepare_workers(prepared, n)` makes independent value and gradient

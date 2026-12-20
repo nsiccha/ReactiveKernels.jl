@@ -636,6 +636,13 @@ Base.@nospecializeinfer kernel_sourceop_form(@nospecialize(op::_KernelSourceOp))
 # bindings as a fused source. Keep its distinct tag for destination planning.
 _kernel_expression_form(form::Symbol) = form === :fused || form === :portcall
 
+# The function a callable of static type `F` is, when `F` says which: a
+# singleton function type (`typeof(sin)`) has exactly one instance, so a port
+# of that type, where its type is known for the call, holds that function.
+# `nothing` for any other type, a closure with captures included.
+Base.@nospecializeinfer _singleton_callable(@nospecialize(F)) =
+    F isa DataType && F <: Function && Base.issingletontype(F) ? F.instance : nothing
+
 # The element type of an empty plate is Julia's empty-broadcast type: inferred
 # from the authored native cell over the operands' native element types, with
 # no cell evaluated. `nothing` for any other callable, or when inference gives

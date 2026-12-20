@@ -166,9 +166,8 @@ function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = fa
             # Only binding-derived types can identify the function here.
             # Other callers pass estimates used for row planning.
             bound_types && callee isa Symbol || return nothing
-            F = input_types[findfirst(==(callee), params)]
-            F isa DataType && F <: Function && Base.issingletontype(F) || return nothing
-            f = F.instance
+            f = _singleton_callable(input_types[findfirst(==(callee), params)])
+            f === nothing && return nothing
         else
             stable && !_kernel_constant_callable(mod, callee) && return nothing
             f = _cell_binding(callee, mod)
