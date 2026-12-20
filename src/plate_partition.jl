@@ -1772,8 +1772,16 @@ end
 # The names a statement assigns anywhere inside it (plain and destructuring
 # assignments, loop variables, locals), and with `heads =
 # _REBINDING_HEADS` also those an updating assignment (`x += y`) rebinds.
+# A named tuple's field name is a label, not an assignment: a scan step that
+# returns `(total = y, b = z)` assigns no `total`.
 function _assigned_names!(names::Set{Symbol}, ex, heads = (:(=), :local))
     ex isa Expr || return names
+    if ex.head === :tuple
+        for a in ex.args
+            _assigned_names!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a, heads)
+        end
+        return names
+    end
     ex.head in heads && !isempty(ex.args) && _lhs_names!(names, ex.args[1])
     foreach(a -> _assigned_names!(names, a, heads), ex.args)
     names
