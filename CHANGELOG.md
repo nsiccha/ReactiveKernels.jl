@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.186
+
+- `prepare_ad` now accepts `retain` on a `NonAllocatingKernel` with reverse
+  `AutoEnzyme`. Gradient calls reuse the prepared buffers. Calls that return
+  retained values take an owned snapshot from the same sweep.
+
 ## 0.2.185
 
 - The nonallocating extension now requires MutatingFunctions 0.1.10.
