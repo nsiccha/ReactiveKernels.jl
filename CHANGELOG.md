@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.181
+
+- JAX modules exported with `runtime_checks = :nan` now offer
+  `checked_value_and_grad(f)` for scalar functions named by `rejecting`.
+  The result includes a check code per evaluation, so a compiled loop can
+  retain a failure even when it discards the proposal. `raise_failed(code)`
+  reports the diagnostic on the host without rerunning the function.
+  **Breaking:** If a `:nan` export already uses either new name in
+  `functions`, rename that entry to avoid shadowing the diagnostic helper.
+
 ## 0.2.180
 
 - `plate_partition` and `plate_cell` now evaluate `f.(z[group])` at the

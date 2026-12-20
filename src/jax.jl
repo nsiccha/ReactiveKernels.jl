@@ -4996,6 +4996,7 @@ def _rk_checkify_message(message):
 
 # A concurrent trace must not reduce the caller's chains as plate cells.
 _RK_TRACING = _ContextVar("rk_tracing", default=False)
+_RK_DIAGNOSING = _ContextVar("rk_diagnosing", default=False)
 
 
 def _rk_traced(f, /, *args, **kwargs):
@@ -5110,13 +5111,86 @@ def _rk_in_band(f, /, *args, **kwargs):
     if _RK_EXPLAINING.get():
         return _rk_raising(f, *args, **kwargs)
     error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
+    if _RK_DIAGNOSING.get():
+        status = _rk_status(error)
+        return jnp.where(status == 0, value, jnp.where(status < 0, -jnp.inf, jnp.nan)), status
     rejected = _rk_first_failure_rejects(error)
     return jnp.where(error.has_error(), jnp.where(rejected, -jnp.inf, jnp.nan), value)
+
+
+from threading import Lock as _RKLock
+_RK_MESSAGE_LOCK = _RKLock()
+
+
+def _rk_status(error):
+    # JAX assigns fresh check numbers on each trace. Intern just the static
+    # messages in this module, including when two shapes trace concurrently.
+    first = _rk_first_failure(error)
+    status = jnp.int32(0)
+    for code, exc in _rk_failure_kinds(error):
+        if _rk_is_rejection(exc):
+            number = -1
+        else:
+            message = exc.fmt_string.format()
+            with _RK_MESSAGE_LOCK:
+                number = _RK_MESSAGES.setdefault(message, len(_RK_MESSAGES) + 1)
+        status = jnp.where(first == code, number, status)
+    return status
+
+
+def _rk_checked_gradient(f):
+    # The value's checks are already data in the auxiliary result, even
+    # inside scans. The outer transform sees only the pullback's checks.
+    gradient = checkify.checkify(jax.value_and_grad(f, has_aux=True))
+
+    def evaluate(*args, **kwargs):
+        token = _RK_DIAGNOSING.set(True)
+        try:
+            error, ((value, status), grad) = gradient(*args, **kwargs)
+        finally:
+            _RK_DIAGNOSING.reset(token)
+        return value, grad, jnp.where(status != 0, status, _rk_status(error))
+    return evaluate
+"""
+const _JAX_UNCHECKED_GRADIENT = """
+def _rk_checked_gradient(f):
+    gradient = jax.value_and_grad(f)
+
+    def evaluate(*args, **kwargs):
+        value, grad = gradient(*args, **kwargs)
+        return value, grad, jnp.int32(0)
+    return evaluate
 """
 # Even a density with no device-side checks has the same diagnostic API.
 # It need not import checkify for that.
 const _JAX_EXPLAIN = """
 _RK_EXPLAINING = _ContextVar("rk_explaining", default=False)
+_RK_MESSAGES = {}
+
+
+def checked_value_and_grad(f, /):
+    \"\"\"Return a function of the same arguments yielding value, gradient
+    with respect to the first argument and an int32 check status. A positive
+    status identifies an error, a negative one a numerical rejection.
+    Zero means no check failed, even if the arithmetic produced NaN.
+    \"\"\"
+    if f not in _RK_DENSITIES:
+        raise ValueError("expected an uncompiled density named by rejecting in this module")
+    return _rk_checked_gradient(f)
+
+
+def raise_failed(code, /):
+    \"\"\"On the host, raise the ordinary check identified by one positive
+    status from this module. Zero and numerical rejections return None.
+    \"\"\"
+    from operator import index
+    code = index(code)
+    if code <= 0:
+        return
+    for message, number in _RK_MESSAGES.copy().items():
+        if code == number:
+            raise RuntimeError(message)
+    raise ValueError("unknown check status for this module")
 
 
 def explain(f, /, *args, **kwargs):
@@ -14063,8 +14137,12 @@ functions named by `rejecting`. Each failing `jax.vmap` lane returns NaN
 if an ordinary check fails first, or `-inf` if a numerical method fails
 first. Gradients at either failure are unspecified. Other module functions
 still raise. Call `explain(f, *args, **kwargs)` with an uncompiled module
-function or composition to raise the underlying error. This mode reserves
-the name `explain` and requires at least one entry in `rejecting`.
+function or composition to raise the underlying error. For a scalar density
+in `rejecting`, `checked_value_and_grad(f)(q, **data)` returns the value,
+gradient and an Int32 status. Positive identifies an ordinary check for
+`raise_failed(status)`, including a reverse-only failure, negative means
+numerical rejection, and zero means no failed check. This mode reserves
+these three names and requires at least one entry in `rejecting`.
 
 Both modes need a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
@@ -14180,11 +14258,15 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
             "jax_source: `rejecting` names `$fname`, whose WANT is not one value"))
     end
     # `runtime_checks` changes only the functions `rejecting` names, and a
-    # `:nan` module defines `explain`.
+    # `:nan` module defines its own diagnostic functions.
     runtime_checks === :nan && isempty(rejecting) && throw(ArgumentError(
         "jax_source: `runtime_checks = :nan` changes the functions `rejecting` names, and it names none"))
-    runtime_checks === :nan && haskey(functions, :explain) && throw(ArgumentError(
-        "jax_source: a `runtime_checks = :nan` module defines `explain`, which is also one of `functions`"))
+    if runtime_checks === :nan
+        for name in (:explain, :checked_value_and_grad, :raise_failed)
+            haskey(functions, name) && throw(ArgumentError(
+                "jax_source: a `runtime_checks = :nan` module defines `$name`, which is also one of `functions`"))
+        end
+    end
     plans = _jax_function_plans(spec, have, functions)
     _jax_with_float_type(float_type) do
         _jax_with_runtime_checks(runtime_checks) do
@@ -14591,7 +14673,10 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
     append!(mod.regions, source_regions)
     union!(mod.used, ("jax", "jnp", "jsp", "np", "ssp", "scipy"), _JAX_PROCESS_SHARED_NAMES,
            _JAX_CHECKED_RULE_NAMES)
-    _jax_runtime_checks() === :nan && _jax_module_helper!(mod, "explain", _JAX_EXPLAIN)
+    if _jax_runtime_checks() === :nan
+        union!(mod.used, ("checked_value_and_grad", "raise_failed"))
+        _jax_module_helper!(mod, "explain", _JAX_EXPLAIN)
+    end
     bodies = String[]
     functions = JAXFunction[]
     if prepare === nothing
@@ -15215,6 +15300,10 @@ function _jax_functions!(mod, bodies, functions, plans, types;
     end
     for b in blocks
         push!(bodies, b isa String ? b : _jax_entry_text(mod, b, rejecting))
+    end
+    if _jax_runtime_checks() === :nan
+        _jax_checkified(mod) || _jax_module_helper!(mod, "_rk_checked_gradient", _JAX_UNCHECKED_GRADIENT)
+        push!(bodies, "_RK_DENSITIES = (" * join([public_names[n] for n in rejecting], ", ") * ",)")
     end
     append!(functions, (emitted[fname] for (fname, _) in plans))
 end

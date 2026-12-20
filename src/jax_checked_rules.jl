@@ -122,9 +122,14 @@ def _rk_checked_derivative_rule(primal, forward, stages, differentiable, layouts
 
         def checked_back(*xs):
             *residuals, (covector, _), active = xs
-            cotangents, failure = _rk_with_failure([], back, *residuals, covector, active)
+            error, cotangents = checkify.checkify(back)(*residuals, covector, active)
+            # Only the checked gradient has a second checkify pass to
+            # receive the error. Keep ordinary gradients effect-free.
+            if _RK_DIAGNOSING.get():
+                checkify.check_error(error)
+            failed = error.has_error()
             return jax.tree.map(
-                lambda c: jnp.where(failure > 0, jnp.nan, c)
+                lambda c: jnp.where(failed, jnp.nan, c)
                 if jnp.issubdtype(jnp.result_type(c), jnp.inexact) else c, cotangents)
         return checked, checked_back
 

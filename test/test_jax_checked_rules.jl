@@ -200,6 +200,99 @@ checked_source(; kwargs...) = jax_source(checked_rules; have = (:a, :xs),
     end
 end
 
+# These checks need the incoming cotangent. Replaying only the primal
+# cannot reveal them, and changing the sign of the cotangent matters.
+@traceable function checked_pullback(x, bar)
+    x[1] * bar != -2 || throw(FactorizationFailure("reverse numerical failure"))
+    x[1] * bar >= 0 || throw(ArgumentError("reverse {check} failed"))
+    bar .* one.(x)
+end
+@kernel sum_graph(x::Vector{Float64}, bar::Float64) = begin
+    y = sum(x)
+    dx = checked_pullback(x, bar)
+    return y, dx
+end
+const checked_sum = derivative_rule(sum_graph; primal = :y, covector = :bar,
+    cotangents = (x = :dx,), name = :checked_sum)
+@traceable function checked_total(x)
+    a = x[1]
+    a > -5 || throw(ArgumentError("early check"))
+    a > -4 || throw(FactorizationFailure("numerical rejection"))
+    a > -3 || throw(ArgumentError("late check"))
+    y = checked_sum(x)
+    z = abs(a)
+    a == 2 ? -Inf : (a == 3 ? -y : y) + sin(z) * sqrt(z)
+end
+@kernel checked_density(x::Vector{Float64}) = begin
+    lp = checked_total(x)
+end
+
+@testset "keep the first checked failure when discarding a proposal" begin
+    native = prepare(checked_density; want = :lp)
+    @test_throws ArgumentError native([-5.0])
+    @test_throws FactorizationFailure native([-4.0])
+    @test_throws ArgumentError native([-3.0])
+    src = jax_source(checked_density; functions = (density = :lp,),
+                     rejecting = (:density,), runtime_checks = :nan)
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            path = joinpath(dir, "model.py")
+            write(path, src)
+            program = """
+                import importlib.util
+                import jax, jax.numpy as jnp, numpy as np
+                spec = importlib.util.spec_from_file_location('model', $(_rk_py(path)))
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                xs = jnp.array([[0.], [-1.], [-2.], [-3.], [-4.], [-5.], [2.], [1.], [3.]])
+                ordinary = jax.vmap(jax.value_and_grad(m.density))
+                v, g = jax.jit(ordinary)(xs)
+                checked = jax.vmap(m.checked_value_and_grad(m.density))
+                batch = jax.jit(checked)
+                assert 'callback' not in batch.lower(xs).as_text()
+                assert not jax.make_jaxpr(checked)(xs).effects
+                assert not jax.make_jaxpr(ordinary)(xs).effects
+                value, grad, status = batch(xs)
+                np.testing.assert_allclose(value, v)
+                np.testing.assert_allclose(grad, g)
+                np.testing.assert_allclose(value[:3], $(_rk_py([native([a]) for a in (0., -1., -2.)])))
+                assert np.isnan(grad[:3]).all()
+                assert np.isnan(value[3]) and np.isneginf(value[4]) and np.isnan(value[5])
+                assert np.isneginf(value[6]) and np.isnan(grad[8, 0])
+                np.testing.assert_allclose((value[7], grad[7, 0]),
+                    ($(_rk_py(native([1.0]))), 1 + np.cos(1) + np.sin(1)/2))
+                assert status.dtype == jnp.int32
+                np.testing.assert_array_equal(jnp.sign(status), [0, 1, -1, 1, -1, 1, 0, 0, 1])
+                assert m.raise_failed(status[0]) is None and m.raise_failed(status[2]) is None
+
+                @jax.jit
+                def scan(proposals):
+                    def step(first, x):
+                        _, _, code = checked(x)
+                        return jnp.where((first == 0) & (code > 0), code, first), None
+                    return jax.lax.scan(step, jnp.zeros(proposals.shape[1], jnp.int32), proposals)[0]
+
+                # Each step discards every proposal. Keep one code per chain.
+                proposals = xs[jnp.array([[0, 4, 6], [1, 3, 7], [5, 1, 2]])]
+                for n in (1, 32):
+                    first = scan(jnp.tile(proposals, (n, 1, 1)))
+                    np.testing.assert_array_equal(first, [status[1], status[3], 0])
+                for code, expected in ((first[0], 'reverse {check} failed'), (first[1], 'late check'),
+                                       (status[5], 'early check'), (status[8], 'reverse {check} failed')):
+                    try:
+                        m.raise_failed(code)
+                    except RuntimeError as e:
+                        assert expected in str(e), e
+                    else:
+                        raise AssertionError('missing failure: ' + expected)
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
+
 @testset "numerical failures in a custom derivative rule" begin
     wants = (:ordinary, :primal, :partial)
     source(; kwargs...) = jax_source(checked_rejections; have = (:a,),

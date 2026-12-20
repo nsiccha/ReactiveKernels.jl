@@ -40,20 +40,62 @@ A failed plate cell or loop step affects the whole evaluation. When
 nonfinite results. Checks in `prepare_data` and exceptions raised while
 tracing still raise where they occur.
 
-## Finding the failed check
+## Keeping a failure across proposals
+
+A finite value and a NaN gradient can come from ordinary arithmetic or
+from a failed check in a reverse rule. To distinguish them, pass the
+uncompiled scalar density named in `rejecting` to
+`model.checked_value_and_grad`. The resulting function takes the same
+arguments as the density. It returns the value, the gradient with respect
+to the first positional argument, and one signed 32-bit integer.
+
+| Status | Meaning |
+|---|---|
+| Zero | No check failed. The arithmetic can still give NaN or the density can return `-inf` outside its support. |
+| Negative | A numerical failure came first. Reject the proposal. |
+| Positive | An ordinary runtime check failed first. Report it with `model.raise_failed(status)`. |
+
+The value calculation takes precedence over checks in the reverse pass.
+Use the status even when the value is finite. A reverse-only failure can
+leave that value unchanged. The checked call differentiates once and
+requires no host callback for these checks.
+
+For example, to keep the first ordinary failure per chain in a
+`jax.lax.scan` even when you discard the proposal, carry one extra
+integer per chain.
+
+1. Define `evaluate = model.checked_value_and_grad(model.log_density)`
+   and initialize `first = jnp.zeros(nchains, dtype=jnp.int32)`.
+2. At each step evaluate the proposed points with
+   `value, grad, status = jax.vmap(lambda q: evaluate(q, **p))(points)`,
+   where `p` holds the shared prepared data.
+3. Update `first = jnp.where((first == 0) & (status > 0), status, first)`
+   before deciding which proposals to keep.
+4. After the scan, iterate over `jax.device_get(first)` on the host
+   and call `model.raise_failed(code)` for each entry.
+
+`raise_failed` raises `RuntimeError` with the check message for a positive
+code and returns `None` for zero or a numerical rejection. It takes one
+code at a time, so this procedure reports the first affected chain in
+chain order. Decode codes with the same loaded module that produced them.
+It assigns codes to messages while tracing. They can change across imports.
+
+## Replaying a value check
 
 Pass the original, uncompiled function and the failing point to
 `model.explain(model.log_density, q, **p)`. This evaluates the function
 again, raises the first failed check and returns `None` if all checks pass.
 A composition such as `jax.vmap(model.log_density)` also works. Passing a
-previously compiled function keeps its compiled failure policy.
+previously compiled function keeps its compiled failure policy. Replaying
+the density alone does not run its reverse rules.
 
 ## Runtime requirements
 
 When device checks are present, this mode uses `jax.experimental.checkify`
 inside each function. It requires the JAX fork with `Error.has_error` and
 the differentiation fixes described in the `jax_source` docstring.
-A module with no device checks still defines `explain`.
+A `:nan` module with no device checks still defines `explain`,
+`checked_value_and_grad` and `raise_failed`. Its status is always zero.
 
 Other callbacks are independent of this setting. Diffrax uses Equinox
 callbacks for its own runtime errors. Setting `EQX_ON_ERROR=nan` before

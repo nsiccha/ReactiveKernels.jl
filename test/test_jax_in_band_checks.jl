@@ -61,6 +61,10 @@ in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
     # Necessary: the module's own `explain` would shadow the function.
     @test_throws r"defines `explain`" jax_source(in_band_roots; have = (:a, :xs, :ys),
         functions = (explain = :total,), rejecting = (:explain,), runtime_checks = :nan)
+    for name in (:checked_value_and_grad, :raise_failed)
+        @test_throws ArgumentError jax_source(in_band_square; have = (:a,),
+            functions = NamedTuple{(name,)}((:squared,)), rejecting = (name,), runtime_checks = :nan)
+    end
 
     if !rk_jax_available()
         @test_skip "RK_JAX_PYTHON not set"
@@ -81,6 +85,16 @@ in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
                     return m
                 m, plain, raising = map(load, ('in_band', 'plain', 'raising'))
                 assert plain.explain(plain.density, 3.0) is None
+                assert jax.jit(plain.checked_value_and_grad(plain.density))(3.0) == (9., 6., 0)
+                assert plain.raise_failed(0) is None
+                assert not hasattr(raising, 'checked_value_and_grad')
+                for other in (m.value, plain.density, jax.jit(m.density)):
+                    try:
+                        m.checked_value_and_grad(other)
+                    except ValueError:
+                        pass
+                    else:
+                        raise AssertionError('accepted a function outside rejecting')
 
                 def count(x, hit):
                     if hasattr(x, 'eqns'):
@@ -121,6 +135,19 @@ in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
                 # Each failing chain alone answers NaN: the plate check
                 # (3.5, at finite arithmetic) and the loop check (1.2).
                 assert np.isfinite(v[[0, 3]]).all() and np.isnan(v[[1, 2]]).all(), v
+                checked = m.checked_value_and_grad(m.density)
+                batch = jax.jit(jax.vmap(lambda a: checked(a, **prepared)))
+                cv, cg, codes = map(np.asarray, batch(points))
+                np.testing.assert_allclose(cv, v)
+                np.testing.assert_allclose(cg, g)
+                np.testing.assert_array_equal(codes > 0, [False, True, True, False])
+                for code, message in zip(codes[1:3], ('the cell bound must exceed a', 'DomainError')):
+                    try:
+                        m.raise_failed(code)
+                    except RuntimeError as e:
+                        assert message in str(e), e
+                    else:
+                        raise AssertionError('missing failure: ' + message)
                 np.testing.assert_allclose(jax.jit(density)(2.0), native, rtol=1e-12)
                 assert np.isnan(jax.jit(density)(1.2))
                 # The same emitted loop handles longer inputs with one scan.
@@ -130,6 +157,12 @@ in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
                     trace = jax.make_jaxpr(f)(2.0)
                     assert count(trace, lambda name: name == 'scan') == 1
                     np.testing.assert_allclose(f(2.0), n * (np.sqrt(1.5) + 4.0))
+                    trace = jax.make_jaxpr(lambda a: checked(a, **data))(2.0)
+                    # The forward and reverse scans each keep one body.
+                    assert count(trace, lambda name: name == 'scan') == 2
+                    v, g, status = checked(2.0, **data)
+                    np.testing.assert_allclose((v, g), jax.value_and_grad(f)(2.0))
+                    assert status == 0
 
                 # The other functions still raise, as natively.
                 assert callbacks(jax.make_jaxpr(value)(2.0)) > 0
@@ -162,6 +195,53 @@ in_band_source(; xs = [0.5, 1.5], ys = [3.0, 4.0], kwargs...) =
                         raise AssertionError('explain did not raise at ' + repr(args))
                 # explain leaves the compiled density answering NaN.
                 assert np.isnan(chains(points)[0][1])
+                """
+            @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
+        end
+    end
+end
+
+@kernel in_band_rows(a::Float64, rows::Vector{Vector{Float64}}) = begin
+    totals = plate(rows) do row
+        terms = plate(row) do y
+            y < 0 ? y * a : in_band_checked_gap(y, a)
+        end
+        sum(terms)
+    end
+    total = sum(totals)
+end
+
+@testset "only active entries of ragged rows contribute a check" begin
+    cases = (Vector{Float64}[], [Float64[]], [[-1.0], Float64[]],
+             [[-1.0, 3.0], Float64[], [4.0]], [fill(3.0, 32), [4.0]])
+    source(rows) = jax_source(in_band_rows; functions = (density = :total,),
+        data = (; rows), rejecting = (:density,), runtime_checks = :nan)
+    src = source(first(cases))
+    @test all(rows -> source(rows).text == src.text, cases)
+    native = prepare(in_band_rows; want = :total)
+    values = [native(2.0, rows) for rows in cases]
+    @test_throws ArgumentError native(3.5, last(cases))
+    if !rk_jax_available()
+        @test_skip "RK_JAX_PYTHON not set"
+    else
+        mktempdir() do dir
+            path = joinpath(dir, "model.py")
+            write(path, src)
+            program = """
+                import importlib.util
+                import jax, jax.numpy as jnp, numpy as np
+                spec = importlib.util.spec_from_file_location('model', $(_rk_py(path)))
+                m = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(m)
+                checked = m.checked_value_and_grad(m.density)
+                for rows, value in zip($(_rk_py(collect(cases))), $(_rk_py(values))):
+                    p = m.prepare_data(rows=[np.asarray(r, dtype=float) for r in rows])
+                    points = jnp.array([2., 3.5])
+                    v, g, s = jax.jit(jax.vmap(lambda a: checked(a, **p)))(points)
+                    np.testing.assert_allclose(v[0], value)
+                    expected = sum(y if y < 0 else -1 for row in rows for y in row)
+                    np.testing.assert_allclose(g[0], expected)
+                    assert s[0] == 0 and bool(s[1] > 0) == any(0 <= y <= 3.5 for row in rows for y in row)
                 """
             @test success(pipeline(`$RK_JAX_PYTHON -c $program`; stdout, stderr))
         end
@@ -233,6 +313,10 @@ end
                         raise AssertionError('no error: ' + repr(message))
 
                 density = jax.jit(m.density)
+                checked = jax.jit(m.checked_value_and_grad(m.density))
+                assert checked(slow, good, ts)[2] == 0
+                assert checked(slow, bad, ts)[2] < 0
+                assert checked(fast, bad, ts)[2] > 0
                 assert callbacks(jax.make_jaxpr(jax.value_and_grad(m.density))(slow, good, ts)) == 0
                 np.testing.assert_allclose(density(slow, good, ts), raising.density(slow, good, ts), rtol=1e-12)
                 # The solve failure answers -inf in both modes.
