@@ -12,6 +12,7 @@
 module SharedLogScaleTests
 
 using Test, ReactiveKernels, Enzyme
+using MutatingFunctions: MutatingFunctions # loads `prepare_nonallocating`
 import ReactiveKernels as RK
 import ReactiveKernelsDistributionKernels.DistributionKernelSources as Laws
 import Distributions as D
@@ -86,6 +87,18 @@ include(joinpath(@__DIR__, "prepared_program_calls.jl"))
 using .PreparedProgramCalls: calls_of as _calls_of, decides_representable as _decides_representable,
     reciprocals as _reciprocals
 
+# A value under a comparison of `abs(t)` with the limit of the test of a log
+# coordinate, with the limit the tails' formula compares it with, and with a
+# limit the caller gives.
+for (name, limit) in (:own => :(Laws._log_max_float()), :tails => :(2 * Laws._log_max_float()),
+                      :given => :u)
+    @eval @kernel $(Symbol(:limited_, name))(t::Float64, u::Float64) = begin
+        inside::Bool = abs(t) <= $limit
+        value::Float64 = exp(ifelse(inside, -t, 0.0)) + u
+        return value
+    end
+end
+
 # The ordinary reverse gradient in the locations and the shared log scale.
 function _gradient(k, y, mu, t)
     dmu = zero(mu)
@@ -142,6 +155,15 @@ const OUTSIDE_EDGE = (nextfloat(EDGE), -nextfloat(EDGE))
     end
 end
 
+@testset "a program that writes the test out is read by its limit" begin
+    written(name) = prepare_nonallocating(prepare(_kernel(:limited, name)), 0.2, 1.0)
+    @test _decides_representable(written(:own)) == _reciprocals(written(:own)) == [0]
+    for name in (:tails, :given)
+        @test isempty(_decides_representable(written(name)))
+        @test isempty(_reciprocals(written(name)))
+    end
+end
+
 @testset "every law that standardizes by a log scale is covered" begin
     @test STANDARDIZED == sort!(collect(keys(CASES)))
 end
@@ -149,8 +171,11 @@ end
 @testset "$name: one reciprocal for the cells that share a log scale" for name in sort!(collect(keys(CASES)))
     reference = CASES[name].reference
     Y = CASES[name].observe.(REALS)
-    for kind in (:summed, :kept)
+    for kind in (:summed, :kept), nonallocating in (false, true)
+        # The non-allocating program writes the test of the log scale out as
+        # the comparison it makes, where the ordinary program calls it.
         shared = prepare(_kernel(kind, name))
+        nonallocating && (shared = prepare_nonallocating(shared, Y, MU, 0.2))
         # The reciprocal is computed outside every loop and no loop computes
         # it again, and the plate decides once, before its cells, whether the
         # reciprocal is representable: no cell selects.
