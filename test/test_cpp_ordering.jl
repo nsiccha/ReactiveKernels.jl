@@ -1,13 +1,17 @@
 module CppOrderingTests
 
 using ReactiveKernels, Test, Libdl, Enzyme
+import CategoricalArrays as CA
 
 @kernel ordered(x, needle) = begin
     distinct = unique(x)
     sorted = sort(x)
     levels = sort(unique(x))
+    data_levels = CA.levels(x)
     position = searchsortedfirst(x, needle)
 end
+
+@kernel group_count(x::Vector{Int64}, q::Float64) = value = q * length(CA.levels(x))
 
 # The provider only supplies the method with the requested argument types.
 # One body defines both the native reference and the source sent to C++.
@@ -186,9 +190,12 @@ end
     for runtime in (:portable, :exceptions)
         portable = runtime === :portable
         sources = String[]
-        for (i, x) in enumerate(vectors), want in (:distinct, :sorted, :levels)
+        for (i, x) in enumerate(vectors), want in (:distinct, :sorted, :levels, :data_levels)
             push!(sources, cpp_source(ordered; have=(:x,), want, types=(; x=typeof(x)),
                                       name=Symbol(want, i), runtime))
+            if want === :data_levels
+                @test count("rk_cpp::order_indices<", last(sources)) == 1
+            end
         end
         for (i, (x, needles)) in enumerate(searches)
             push!(sources, cpp_source(ordered; have=(:x, :needle), want=:position,
@@ -243,7 +250,7 @@ end
                     for x in (empty(pattern), pattern[1:1], pattern, repeat(pattern, 100))
                         before = copy(x)
                         for (want, expected) in ((:distinct, unique(x)), (:sorted, sort(x)),
-                                                 (:levels, sort(unique(x))))
+                                                 (:levels, sort(unique(x))), (:data_levels, CA.levels(x)))
                             fn = Libdl.dlsym(handle, Symbol(want, i))
                             # Compare NaN payloads, signed zeros and the order of ties too.
                             @test reinterpret(UInt8, vector_result(fn, x, portable)) == reinterpret(UInt8, expected)
@@ -315,6 +322,10 @@ end
         levels = sort(unique(x))
         @test dx == [findfirst(==(v), x) == j ? searchsortedfirst(levels, v) : 0 for (j, v) in pairs(x)]
     end
+    counted = prepare(group_count)
+    count_gradients = [Enzyme.gradient(Enzyme.Reverse, (g, q) -> counted(g, q), Enzyme.Const(g), q)[2]
+                       for (g, _, q) in labelled]
+    @test count_gradients == [length(CA.levels(g)) for (g, _, _) in labelled]
     label_gradients = [Enzyme.gradient(Enzyme.Reverse, (l, y, q) -> label(l, y, q), Enzyme.Const(l), y, q)[2:3]
                        for (l, y, q) in labelled]
     spellings = ["z", "a", "", "a\0b", "é", "e\u0301", "α", "😀"]
@@ -339,6 +350,7 @@ end
         @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
     else
         source = cpp_source(level_loss; name=:level_ad, runtime=:portable, gradient=:x) * "\n" *
+                 cpp_source(group_count; name=:count_ad, runtime=:portable, gradient=:q) * "\n" *
                  cpp_source(label_loss; name=:label_ad, types=(labels=Vector{Int64},),
                             runtime=:portable, gradient=(:y, :q)) * "\n" *
                  cpp_source(label_loss; name=:text_ad, types=(labels=Vector{String},),
@@ -362,6 +374,15 @@ end
                     @test isequal(out[], level(x))
                     @test dx == expected
                     @test x == before
+                end
+                entry = Libdl.dlsym(handle, :count_ad_gradient)
+                for ((g, _, q), expected) in zip(labelled, count_gradients)
+                    before, out, dq = copy(g), Ref(NaN), Ref(NaN)
+                    @test ccall(entry, Cint, (Ptr{Int64}, Int64, Float64, Ref{Float64}, Ref{Float64}),
+                                g, length(g), q, out, dq) == 0
+                    @test out[] == counted(before, q)
+                    @test dq[] == expected
+                    @test g == before
                 end
                 entry = Libdl.dlsym(handle, :label_ad_gradient)
                 for ((l, y, q), (dy_expected, dq_expected)) in zip(labelled, label_gradients)

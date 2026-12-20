@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.167
+
+- `cpp_source` and `cpp_entry` translate `DataAPI.levels(x)` for plain
+  numerical vectors and portable text inputs. The entry computes the sorted
+  distinct labels and their count from the data at run time. A categorical
+  column still needs its pool supplied separately.
+- C++ emission decides `isa` tests on fieldless dispatch tags at translation
+  time, including a helper's default argument. The decision survives a
+  single assignment, including the temporary Julia introduces for `||`.
+
 ## 0.2.166
 
 - A typed `@kernel` input named `zero` now works in a summed plate. On Julia

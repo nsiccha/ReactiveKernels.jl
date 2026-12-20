@@ -1363,9 +1363,12 @@ end
 function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
     # type) is known while translating: later reads see the type, as they see
-    # `eltype`'s, and no C++ local holds it.
+    # `eltype`'s, and no C++ local holds it. Keep a decided test through
+    # a single assignment too. Julia lowers `test || x` to a temporary
+    # read both as the condition and as the result when true.
     if lhs isa Symbol && !haskey(ctx.declarations, lhs) &&
-       (value isa Type || (value isa AbstractIrrational && lhs in _cpp_last_read_names(ctx).assigned_once))
+       (value isa Type || ((value isa AbstractIrrational || _cpp_static_condition(value) !== nothing) &&
+                           lhs in _cpp_last_read_names(ctx).assigned_once))
         ctx.locals[lhs] = value
         return value
     end
@@ -2641,8 +2644,8 @@ end
 # compiler folds it for concrete argument types. Its value carries the
 # constant as its literal, so a conditional, `!`, `&&` or `||` written around
 # the test is decided while translating too: the arm Julia does not run is not
-# translated, as `jax_source` leaves it out. Only the test as written in the
-# condition is decided; a local holding its result is a runtime Bool.
+# translated, as `jax_source` leaves it out. A local assigned that result
+# once retains the decision (`_cpp_assign!`).
 _cpp_static_bool(x::Bool) = _CppValue(x ? "true" : "false", Bool, false, x)
 _cpp_static_condition(value) =
     value isa _CppValue && value.T === Bool && value.literal isa Bool ? value.literal : nothing
@@ -2973,6 +2976,11 @@ end
 # `isa(value, T)` decided by the operand's type, or a refusal that names the
 # test `f` as written (`isa`, `isnothing` or `ismissing`).
 function _cpp_decided_isa(ctx, value, T, f)
+    # A fieldless dispatch tag is the Julia value itself. It has no C++
+    # storage. A slice write's placeholder, in contrast, stands for a view.
+    if f === isa && _cpp_singleton(typeof(value)) && !(value isa _CppSliceWrite)
+        return _cpp_static_bool(value isa T)
+    end
     S = value isa Union{Type,Function,_CppTransposed} ? _cpp_operand_type(value) :
         _cpp_julia_type(_cpp_value(ctx, value).T)
     S <: T && return _cpp_static_bool(true)

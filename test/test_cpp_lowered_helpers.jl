@@ -35,6 +35,16 @@ end
 # simplex per column of the log-simplex matrix.
 struct Columns end
 struct Rows end
+# A singleton used as a default argument is never read as a Boolean.
+# Both the type test and the short circuit are decided before emission.
+use_columns(tag = Columns()) = tag isa Columns || tag
+column_value(x, tag = Columns()) = tag isa Columns || tag ? Float64(length(x)) : x[0]
+@form FORMS tag_test begin
+    columns = Columns() isa Columns
+    columns = n == length(k)
+    [column_value(x), use_columns() ? 2.0 : x[0], Columns() isa Rows ? x[0] : 3.0,
+     columns ? 4.0 : 5.0]
+end
 @traceable oriented(::Columns, A) = A
 @traceable oriented(::Rows, A) = transpose(A)
 @traceable unoriented(::Columns, P) = P

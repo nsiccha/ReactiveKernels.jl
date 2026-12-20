@@ -346,7 +346,7 @@ function _cpp_base_call(ctx, f, args)
         x.T <: AbstractVector || _cpp_error(ctx, "`collect` of a ", x.T,
             " is not translated yet; of a vector or a unit range it is")
         return _cpp_call(ctx, _cpp_collect, Any[x])
-    elseif (f in (sort, unique, issorted) && length(args) == 1) ||
+    elseif (length(args) == 1 && (f in (sort, unique, issorted) || _cpp_default_levels(f, only(args)))) ||
            (f in (searchsortedfirst, searchsortedlast) && length(args) == 2)
         return _cpp_vector_order(ctx, f, args)
     elseif f in (sort!, sortperm) && length(args) == 1
@@ -625,7 +625,10 @@ function _cpp_vector_order(ctx, f, args)
     type = _cpp_array_element(ctx, T)
     _cpp_line!(child, "const auto& $input = $(x.code);")
     _cpp_line!(child, "auto $indices = rk_cpp::filled<int64_t>(rk_cpp::length($input), 0);")
-    _cpp_line!(child, "const int64_t $n = rk_cpp::order_indices<$(f === unique)>($input, $indices, $less);")
+    # sort keeps all entries, unique restores encounter order, and levels
+    # keeps the distinct entries in the order the first sort already gave.
+    order = f === sort ? "false" : f === unique ? "true" : "true, true"
+    _cpp_line!(child, "const int64_t $n = rk_cpp::order_indices<$order>($input, $indices, $less);")
     _cpp_line!(child, "auto $out = rk_cpp::filled<$type>($n, $type{});")
     _cpp_line!(child, "rk_cpp::gather_ordered($input, $indices, $out, $n);")
     _cpp_line!(child, "return $out;")
@@ -814,7 +817,7 @@ int64_t search_last(const X& x, Key key, Less less) {
 
 // Sort indices, breaking ties by original position. This is stable even for
 // distinct NaN payloads and keeps all temporary storage in the RK workspace.
-template<bool Distinct, class X, class Indices, class Less>
+template<bool Distinct, bool Sorted = !Distinct, class X, class Indices, class Less>
 int64_t order_indices(const X& x, Indices& indices, Less less) {
   auto first = indices.begin(), last = indices.end();
   if (first == last) return 0;
@@ -824,13 +827,14 @@ int64_t order_indices(const X& x, Indices& indices, Less less) {
     return less(value[i], value[j]) || (i < j && !less(value[j], value[i]));
   });
   if constexpr (Distinct) {
-    // Equivalence under isless is isequal. Keep the first of each group
-    // and restore encounter order among the surviving positions.
+    // Equivalence under isless is isequal. Keep the first of each group.
     last = std::unique(first, last, [=](int64_t i, int64_t j) {
       return !less(value[i], value[j]) && !less(value[j], value[i]);
     });
-    // Keep this instantiation in the translation unit. With the default
-    // comparator libc++ calls an external __sort unavailable in Wasm.
+  }
+  if constexpr (!Sorted) {
+    // Restore encounter order for unique. With the default comparator
+    // libc++ calls an external __sort unavailable in Wasm.
     std::sort(first, last, [](int64_t i, int64_t j) { return i < j; });
   }
   return static_cast<int64_t>(last - first);

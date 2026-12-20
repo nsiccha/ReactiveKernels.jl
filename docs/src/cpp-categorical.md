@@ -56,6 +56,12 @@ Base function of a label, such as arithmetic: `unwrap` the label to compute
 with its number. Columns with missing labels, categorical matrices, and
 labels other than numbers and text are refused when the entry is translated.
 
+For a plain vector of numbers or a portable `Vector{String}`, the default
+`DataAPI.levels(g)` returns the sorted distinct entries (0.2.167 and later).
+The same compiled entry can read different numbers of groups. For example,
+`length(levels(g))` gives 2 for `[5, 3, 5]` and 3 for `[5, 3, 4]`.
+Use `unique(g)` when the labels should stay in first-seen order.
+
 ## Bindings
 
 The [R bindings](cpp-bindings.md#R) take, for a categorical port, an R

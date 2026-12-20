@@ -1,5 +1,6 @@
 module CppNestedInputsTests
 using ReactiveKernels, Test, Libdl
+using CategoricalArrays: levels
 
 @kernel nested_score(q::Vector{Float64}, rows::Vector{Vector{Int64}}, enabled::Bool) = begin
     score = begin
@@ -16,6 +17,7 @@ using ReactiveKernels, Test, Libdl
     end
 end
 @kernel group_count(g::Vector{String}) = n = length(sort(unique(g)))
+@kernel level_count(g::Vector{String}) = n = length(levels(g))
 
 # The result exposes the order of both arrays without exporting strings:
 # the first position of each distinct label in the full sorted array,
@@ -134,6 +136,7 @@ label_bytes(g) = [collect(codeunits(x)) for x in g]
 
 @testset "Portable string descriptors and ordering" begin
     entry = cpp_entry(group_count; have=(:g,), want=:n, name=:group_count)
+    counted = cpp_entry(level_count; want=:n, name=:level_count)
     codes = cpp_entry(label_codes; want=:codes, name=:label_codes)
     literal = cpp_entry(label_literal; want=:hit, name=:label_literal)
     message = cpp_entry(label_message; want=:n, name=:label_message)
@@ -154,10 +157,11 @@ label_bytes(g) = [collect(codeunits(x)) for x in g]
         @test_skip "compiled string checks need a C++17 compiler"
     else
         mktempdir() do dir
-            src = join((entry.source, codes.source, literal.source, message.source), "\n")
+            src = join((entry.source, counted.source, codes.source, literal.source, message.source), "\n")
             lib = compile_source(dir, src, "labels")
             try
                 groups = Libdl.dlsym(lib, :group_count)
+                count_levels = Libdl.dlsym(lib, :level_count)
                 encode = Libdl.dlsym(lib, :label_codes)
                 hit = Libdl.dlsym(lib, :label_literal)
                 guard = Libdl.dlsym(lib, :label_message)
@@ -165,18 +169,20 @@ label_bytes(g) = [collect(codeunits(x)) for x in g]
                     # Equal strings at different addresses, including prefixes and embedded NULs.
                     a, b = label_bytes(g), label_bytes(queries)
                     rows, keys = record.(a), record.(b)
-                    out, matches = Ref(Int64(-1)), Ref(false)
+                    out, nlevels, matches = Ref(Int64(-1)), Ref(Int64(-1)), Ref(false)
                     data = fill(Int64(-1), length(g) + length(queries))
                     result = Ref((pointer(data), Int64(length(data)), Int64(-1)))
                     GC.@preserve a b rows keys data begin
                         @test ccall(guard, Cint, (Ref{Labels}, Ref{Int64}), record(rows), out) == (isempty(g) ? 0 : 10)
                         @test out[] == (isempty(g) ? 0 : -1)
                         @test ccall(groups, Cint, (Ref{Labels}, Ref{Int64}), record(rows), out) == 0
+                        @test ccall(count_levels, Cint, (Ref{Labels}, Ref{Int64}), record(rows), nlevels) == 0
                         @test ccall(hit, Cint, (Ref{Labels}, Ref{Bool}), record(rows), matches) == 0
                         @test ccall(encode, Cint, (Ref{Tuple{Labels,Labels}}, Ref{Tuple{Ptr{Int64},Int64,Int64}}),
                             (record(rows), record(keys)), result) == 0
                     end
                     @test out[] == length(unique(g))
+                    @test nlevels[] == length(levels(g))
                     @test matches[] == (!isempty(g) && first(g) == "a\0b")
                     @test data[1:result[][3]] == native(g, queries)
                     @test (a, b) == (label_bytes(g), label_bytes(queries))

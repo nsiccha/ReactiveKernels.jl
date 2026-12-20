@@ -71,6 +71,15 @@ function _cpp_label_package_function(f)
 end
 _cpp_label_unwrap(f) = _cpp_label_package_function(f) && nameof(f) === :unwrap
 
+# DataAPI's fallback for a plain vector sorts its distinct nonmissing
+# entries. These element types cannot contain missing. Check dispatch too:
+# a specialized levels method can include values absent from the vector.
+function _cpp_default_levels(f, x)
+    f isa Function && Base.issingletontype(typeof(f)) && nameof(f) === :levels &&
+        Base.PkgId(parentmodule(f)) == _DATA_API && x isa _CppValue && x.T <: Vector &&
+        _cpp_orderable(x) && which(f, Tuple{x.T}) === which(f, Tuple{Any})
+end
+
 # Julia's own functions that read a label only as a value to compare, hold or
 # test the type of, and so run on its stored number or text. Each of them,
 # and every function a program or package wrote, is translated as for any
