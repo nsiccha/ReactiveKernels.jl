@@ -94,6 +94,7 @@ const _MATRIX_CORE_TESTS = (
     "test_authoring.jl",
     "test_runtime_helpers.jl",
     "test_runtime_helper_exports.jl",
+    "test_nested_helper_inference.jl",
     "test_julia_syntax_bindings.jl",
     "test_symbol_invalidation.jl",
     "test_additive_endpoints.jl",

@@ -64,6 +64,76 @@ end
     @test map(g, [xs, [-1.0]]) == [5.0, 1.0]
 end
 
+# A helper that calls another helper, and a kernel with a default and a keyword
+# called both with and without them. The helpers hold the kernel prepared.
+function nested_totals()
+    weighted = KernelSpec(:(weighted(x::Vector{Float64}, s::Float64 = 3.0; t::Float64 = s) = begin
+        out = x .* s .+ t
+        return out
+    end); mod = @__MODULE__)
+    inner = compile_helper(:(inner(x) = weighted(x) .+ 0.5); mod = @__MODULE__,
+                           bindings = (; weighted))
+    outer = compile_helper(:(outer(x, a) = inner(x .* a) .+ weighted(x, a)); mod = @__MODULE__,
+                           bindings = (; inner, weighted))
+    KernelSpec(:(nested(a::Float64, xs::Vector{Float64}) = begin
+        ys = outer(xs, a)
+        total = sum(ys)
+        return total
+    end); mod = @__MODULE__, bindings = (; outer))
+end
+nested_reference(a, xs) = sum(4 .* a .* xs .+ 3.5 .+ a)
+
+@testset "nested helpers and their kernels in every exporter" begin
+    spec = nested_totals()
+    f = prepare(spec; type_stability = :error, type_stability_level = :all)
+    for (a, xs) in CASES
+        @test (@inferred f(a, xs)) ≈ nested_reference(a, xs)
+        @test only(Enzyme.gradient(Enzyme.Reverse, t -> f(t, xs), a)) ≈ sum(4 .* xs .+ 1)
+    end
+    jax = jax_source(spec; have = (:a, :xs), want = :total)
+    if rk_jax_available()
+        for (a, xs) in CASES
+            result = rk_jax_evaluate(jax, :kernel, (a, xs); grad = true)
+            @test result.value ≈ nested_reference(a, xs)
+            @test only(result.grad) ≈ sum(4 .* xs .+ 1)
+        end
+    else
+        @test occursin("jnp.sum", string(jax))
+        @test_skip "RK_JAX_PYTHON is not configured"
+    end
+    cpp = cpp_source(spec; have = (:a, :xs), want = :total, runtime = :portable,
+                     name = :nested_total)
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "C++17 compiler unavailable"
+    else
+        mktempdir() do dir
+            file, lib = joinpath(dir, "nested.cpp"), joinpath(dir, "nested." * Libdl.dlext)
+            write(file, cpp)
+            run(`$compiler -std=c++17 -O1 -fPIC -shared -fno-exceptions $file -o $lib`)
+            Libdl.dlopen(lib) do handle
+                output = Ref(0.0)
+                for (a, xs) in CASES
+                    @test ccall(Libdl.dlsym(handle, :nested_total), Cint,
+                                (Cdouble, Ptr{Cdouble}, Int64, Ref{Cdouble}),
+                                a, xs, length(xs), output) == 0
+                    @test output[] ≈ nested_reference(a, xs)
+                end
+            end
+        end
+    end
+    js = ReactiveKernels.js_source(spec; have = (:a, :xs), want = :total,
+        types = (; a = Float64, xs = Vector{Float64}), name = :nested_total)
+    if Sys.which("node") === nothing
+        @test_skip "Node unavailable"
+    else
+        for (result, (a, xs)) in zip(ReactiveKernels.js_run(js, :nested_total, CASES), CASES)
+            @test result.error === nothing
+            @test result.value ≈ nested_reference(a, xs)
+        end
+    end
+end
+
 @testset "the same runtime helper source in JAX" begin
     shifted, absolute = programs()
     source = jax_source(shifted; have = (:offset, :xs), want = :total)
