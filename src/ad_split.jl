@@ -22,15 +22,18 @@ const _AD_SPLIT_MIN_CODE = 60_000
 # The inlined statements a piece aims for.
 const _AD_SPLIT_PIECE_CODE = 10_000
 
-# Whether the loaded Enzyme compiles pieces; its extension sets it. That takes
-# two dogfood repairs. Both failures below are 8 regression blocks in 18
-# pieces, which the same Enzyme differentiates whole:
-# - `forward_over_reverse_tape`: a piece returns its tape beside its values,
-#   and Enzyme dropped the GC roots of that return. Registered 0.13.227 crashed
-#   the process.
-# - `memset_past_field`: LLVM zeroes neighbouring fields of a piece's returned
-#   tuple in one `memset`, which Enzyme could not type. Dogfood `439590b1`
-#   stopped with `EnzymeNoTypeError`.
+# Whether the loaded Enzyme compiles pieces; its extension sets it. Both
+# failures below are 8 regression blocks in 18 pieces, which the same Enzyme
+# differentiates whole:
+# - A piece returns its tape beside its values, and Enzyme dropped the GC roots
+#   of that return without the dogfood repair `forward_over_reverse_tape`.
+#   Registered 0.13.227 crashed the process.
+# - LLVM zeroes neighbouring fields of a piece's returned tuple in one `memset`,
+#   which dogfood `439590b1` (2026-11-08) could not type: `EnzymeNoTypeError`.
+#   Dogfood `02824d3b` (2026-12-08) differentiates it; which change between
+#   them fixed it was not isolated. So the gate asks for the repair `02824d3b`
+#   registers, `batched_box_float_shadow`, as a mark of that version, not as
+#   the fix.
 const _AD_SPLIT_ENZYME = Ref(false)
 _ad_split_supported(backend) = _ad_native_enzyme(backend) && _AD_SPLIT_ENZYME[]
 

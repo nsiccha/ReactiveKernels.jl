@@ -60,9 +60,10 @@ prepared_gradient(k, b, sizes; kw...) =
     RK._with_ad_split(() -> prepare_ad(k, backend, b; active = :b, kw...), sizes...)
 evaluate(prepared, b) = (g = similar(b); (ad_value_and_gradient!(prepared, g, b)[1], g))
 const WHOLE = (typemax(Int), 1)
-# Pieces need two dogfood repairs of Enzyme; without them every program stays whole.
+# Pieces need Enzyme's dogfood line from 2026-12-08 (`_AD_SPLIT_ENZYME`); before it,
+# and on registered Enzyme, every program stays whole.
 const SPLITS = isdefined(Enzyme, :has_dogfood_repair) &&
-    all(Enzyme.has_dogfood_repair, (:forward_over_reverse_tape, :memset_past_field))
+    all(Enzyme.has_dogfood_repair, (:forward_over_reverse_tape, :batched_box_float_shadow))
 
 x3 = [collect(range(-1.0, 1.0; length = n)) for n in (5, 7, 4)]
 y3 = [sin.(1:n) for n in (5, 7, 4)]

@@ -773,7 +773,7 @@ function __init__()
         Enzyme.has_dogfood_repair(:derivative_report_reachability)
     ReactiveKernels._AD_SPLIT_ENZYME[] =
         isdefined(Enzyme, :has_dogfood_repair) &&
-        all(Enzyme.has_dogfood_repair, (:forward_over_reverse_tape, :memset_past_field))
+        all(Enzyme.has_dogfood_repair, (:forward_over_reverse_tape, :batched_box_float_shadow))
     nothing
 end
 
