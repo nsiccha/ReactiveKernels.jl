@@ -58,9 +58,15 @@ end
 # the argument values of that invocation (including an outer iteration).
 # A name its body assigns is its own local (`_constructor_refusal`), also where
 # an entry of `visible` from the bindings has that name.
-function _constructor_lambda(params, body, visible, mod, constants)
+# The constructors keep the names of outer constants a `Tuple{Vararg{Symbol}}`
+# through each filter, which on a tuple infers as `Tuple`: an untyped name
+# compares with `isequal` or `==`, which a package's method on its own type and
+# `Symbol` would invalidate (`test_nonallocating_symbol_invalidation.jl`).
+const _ConstructorNames = Tuple{Vararg{Symbol}}
+
+function _constructor_lambda(params, body, visible, mod, constants::_ConstructorNames)
     own = union!(_scope_function_locals(body), params)
-    outer = filter(n -> !(n in own), constants)
+    outer = filter(n -> !(n in own), constants)::_ConstructorNames
     lifted = _constructor_lift(body, union(visible, own), mod, outer)
     expr = Expr(:->, Expr(:tuple, params...), lifted)
     names = Tuple(_kernel_free_ports(expr, setdiff(visible, own)))
@@ -76,7 +82,7 @@ end
 # As in Julia, a comma group takes a product of the ranges before binding
 # the iteration names, whereas another `for` iterates a generator of
 # generators. Never collect either one unless the source requests it.
-function _constructor_generator(gen, visible, mod, constants)
+function _constructor_generator(gen, visible, mod, constants::_ConstructorNames)
     clauses, filters = _history_generator_clauses(gen)
     vars = Symbol[v for (v, _) in clauses]
     ranges = Any[_constructor_lift(range, visible, mod, constants) for (_, range) in clauses]
@@ -94,7 +100,7 @@ function _constructor_generator(gen, visible, mod, constants)
     Expr(:call, GlobalRef(Base, :Generator), f, it)
 end
 
-function _constructor_lift(ex, visible, mod, constants = ())
+function _constructor_lift(ex, visible, mod, constants::_ConstructorNames = ())
     ex isa Expr || return ex
     head = ex.head
     head in (:quote, :inert, :meta) && return ex
@@ -134,13 +140,14 @@ function _constructor_lift(ex, visible, mod, constants = ())
         bindings = Expr(:block)
         for binding in (Meta.isexpr(ex.args[1], :block) ? ex.args[1].args : (ex.args[1],))
             name, value = binding.args
+            name = name::Symbol
             push!(bindings.args, Expr(:(=), name, _constructor_lift(value, locals, mod, constants)))
             push!(locals, name)
-            constants = filter(!=(name), constants)
+            constants = filter(!=(name), constants)::_ConstructorNames
         end
         declared = _kernel_explicit_locals!(Set{Symbol}(), ex.args[2])
         union!(locals, declared)
-        constants = filter(!in(declared), constants)
+        constants = filter(!in(declared), constants)::_ConstructorNames
         return Expr(:let, bindings, _constructor_lift(ex.args[2], locals, mod, constants))
     elseif head in _SCOPE_UPDATES
         # As Julia lowers it, so the operator is a name like any other.

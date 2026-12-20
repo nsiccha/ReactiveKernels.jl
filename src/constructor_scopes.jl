@@ -413,7 +413,12 @@ end
 
 # The names the `let` blocks and loops in `ex` bind, at any depth.
 function _block_names!(names::Set{Symbol}, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return names
+    # Each guard on its own line: a guard joined to the type test by `&&` leaves
+    # `ex` untyped after it, and an untyped `ex.head in (:let, :for)` compares
+    # with `==`, which a package's method on `Symbol` and its own type would
+    # invalidate (`test_nonallocating_symbol_invalidation.jl`).
+    ex isa Expr || return names
+    ex.head in (:quote, :inert, :meta) && return names
     if ex.head in (:let, :for) && length(ex.args) == 2
         for binding in _scope_let_bindings(ex)
             _kernel_assignment_names!(names, Meta.isexpr(binding, :(=)) ? binding.args[1] : binding)
@@ -428,7 +433,9 @@ end
 
 function _outer_reads(mod::Module, ex, locals::Set{Symbol}, blocks::Set{Symbol})
     ex isa Symbol && return ex in blocks && !(ex in locals) ? GlobalRef(mod, ex) : ex
-    ex isa Expr && !(ex.head in _OPAQUE_HEADS) || return ex
+    # Two guards, as in `_block_names!`, so `ex` stays an `Expr` below.
+    ex isa Expr || return ex
+    ex.head in _OPAQUE_HEADS && return ex
     head = ex.head
     read(x) = _outer_reads(mod, x, locals, blocks)
     if head in (:let, :for) && length(ex.args) == 2
