@@ -35,6 +35,11 @@ function _cpp_held_transposed(ctx, x::_CppTransposed)
     _cpp_transposed_of(x, _CppValue(name, array.T, array.owned))
 end
 _cpp_matrix_operand!(ctx, x::_CppTransposed) = _cpp_held_transposed(ctx, x)
+function _cpp_current(ctx, x::_CppTransposed, name = nothing)
+    parent = _cpp_transposed_parent(x)
+    current = _cpp_current(ctx, parent, name)
+    current === parent ? x : _cpp_transposed_of(x, current)
+end
 _cpp_argument!(ctx, x::_CppTransposed, takes, fields = nothing) = _cpp_held_transposed(ctx, x)
 _cpp_captured!(ctx, x::_CppTransposed) =
     _cpp_transposed_of(x, _cpp_captured!(ctx, _cpp_transposed_parent(x)))

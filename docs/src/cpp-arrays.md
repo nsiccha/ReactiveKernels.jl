@@ -102,10 +102,10 @@ does a Boolean vector, which selects the entries where it is `true`:
 `v[mask]`, `v[v .> 0]`, `B[keep, :]`. A mask must be as long as its axis
 (status 3). A transposed matrix is read the same way (0.2.84+; earlier
 versions exchanged the axes of a result that keeps both, as `B'[rows, :]`).
-`view(v, a:b)` (0.1.552+) and a matrix column or its run, `view(A, :, j)` or
-`view(A, a:b, j)` (0.2.132+), read in place (portable runtime) or as a copy
-(exception runtime); `view(v, idx)` copies `v[idx]`. Copies miss later parent
-writes. Writing through a view raises `CppEmissionError`. An index
+`view(v, a:b)` (0.1.552+), a matrix column or its run, `view(A, :, j)` or
+`view(A, a:b, j)` (0.2.132+), and `view(v, idx)` at integer positions are
+read-only: writing through one raises `CppEmissionError`. A view sees later
+writes to its parent ([C++ views](cpp-views.md)). An index
 outside the array is the bounds error (status 3, or `std::out_of_range`); an
 empty range reads nothing. `view(v, :)` (0.2.148+) is `view(v, 1:length(v))`.
 Other views, a Boolean matrix as an index and writes at positions or a mask

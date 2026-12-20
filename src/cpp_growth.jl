@@ -141,6 +141,7 @@ function _cpp_push!(ctx, ex)
             _cpp_line!(ctx, "$(vector.code).push_back($(value.code));")
         end
     end
+    _cpp_wrote!(ctx, vector.code)
     vector
 end
 const _CPP_PUSH_TARGET = "`push!` is translated as a statement of its own, onto a local vector that the same " *
