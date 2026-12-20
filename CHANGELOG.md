@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.166
+
+- A `jax_source` module can now trace `id > 0 ? sum(R[id]) : fallback` when
+  the table has no rows. JAX used to raise `IndexError` even when every cell
+  took the fallback. This works for fixed-width and ragged numeric rows,
+  including a read of just `length(R[id])`. A cell that takes the read on a
+  table without rows raises `BoundsError`.
+
 ## 0.2.165
 
 - A `jax_source` module traces a guarded scalar index into a plate cell's row
