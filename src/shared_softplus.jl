@@ -236,10 +236,10 @@ end
 # Whether this process's compiler runs the materialize step's folded loop
 # (`_direct_fill_folded!`) of the vector softplus over a view as vector code:
 # AVX-512 does (masked vector steps), AVX2 leaves it scalar. Read once per
-# process from that compiled loop, as `_vector_doubles` is, when a program
-# first applies the vector softplus to a broadcast; 0 means not read yet,
-# and a step then runs the unfolded loop (`__init__` resets it), 1 folds,
-# 2 does not.
+# process from that compiled loop, as `_vector_doubles` is, on the first
+# broadcast or generated reverse that asks for a masked softplus step.
+# 0 means not read yet, and a broadcast then runs the unfolded loop
+# (`__init__` resets it), 1 folds, 2 does not.
 const _VECTOR_FOLDS = Ref(0)
 function _vector_folds()
     folds = _VECTOR_FOLDS[]

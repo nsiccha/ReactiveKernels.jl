@@ -88,7 +88,7 @@ end
 rules(x::Expr) = vcat(Meta.isexpr(x, :call) && first(x.args) isa RK._PlateSumRule ?
                       Any[first(x.args)] : Any[], (rules(a) for a in x.args)...)
 rules(x) = Any[]
-reverse_source(k, active) = with_plate_reverse(true) do
+reverse_source(k, active, setting = true) = with_plate_reverse(setting) do
     ast, _ = RK._pr_collecting_marks(RK._PlateRuleMark[]) do
         RK._pr_inline_plate_programs(k.ast, k, RK._pr_active_ports(k, active);
                                      tape_slot = mark -> :nothing)
@@ -246,7 +246,7 @@ end
         @test last(on) == "rule"
         @test (last(report) == "rule") == vector
         vector || @test startswith(last(report), "its sweep is not vector code: ")
-        for m in (0, 1, 9, 513), s in scales
+        for m in (0, 1, 9, 12, 15, 513), s in scales
             _, data, reference = case(m, s)
             before = deepcopy(data)
             operators = map((false, :vector)) do setting
@@ -339,7 +339,15 @@ end
         (; y, eta) = rows(7, 1.0)
         k, _ = prepare_bound(kernel, (; y), (eta,), :eta, :vector)
         @test (report(k, 1) == "rule") == vector
-        for m in (0, 1, 2, 9, 40, 513), s in (0.5, 3.0, 30.0)
+        if vector
+            # Only a vector cut on a compiler with masked steps gets the
+            # second loop. A repeated last cell would add its cotangent twice.
+            source = reverse_source(k, 1, :vector)
+            folded = kernel === bernoulli_rows && RK._vector_folds()
+            @test occursin("_plate_last_step", source) == folded
+            @test occursin("llvm.loop.vectorize.predicate.enable", source) == folded
+        end
+        for m in (0, 1, 2, 7:16..., 40, 513), s in (0.5, 3.0, 30.0)
             (; y, eta) = rows(m, s)
             before = copy(eta)
             off, op = map((false, :vector)) do setting
