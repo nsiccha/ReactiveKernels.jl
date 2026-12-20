@@ -167,7 +167,15 @@ function caught_alias(t)
         fill!(a, 0.)
     end
 end
-@noinline recurse(a, i) = i > 0 ? recurse(a, i - 1) : a[1]
+@noinline function recurse!(a, i)
+    i > 0 && return forward!(a, i - 1)
+    a[1] = 0.0
+end
+@noinline forward!(a, i) = recurse!(a, i)
+function two_paths!(t)
+    recurse!(t.read, length(t.read))
+    forward!(t.other, length(t.other))
+end
 function multiply(t)
     mul!(t.out, t.A, t.x)
     sum(abs2, t.out)
@@ -194,12 +202,17 @@ end
     @test read in escaped && other in escaped
     @test !RK._worker_private_uses!(Base.IdSet{Any}(), RK._ReadOnlyMemo(worker=true),
         Tuple{typeof(caught_alias),typeof(t)}, Dict{Any,Any}(Core.Argument(2) => t))
-    @test read in private_arrays(x -> recurse(x.read, length(x.read)), t)
+    # Each entry to the recursive cycle can reach the same write.
+    recursive = private_arrays(two_paths!, t)
+    @test read in recursive && other in recursive
+    @test isempty(private_arrays(x -> sum(x.read), t))
     @test read == ones(8)
-    product = (; A=ones(7, 3), out=ones(7), x=ones(3))
-    private = private_arrays(multiply, product)
-    @test product.out in private
-    @test !(product.A in private) && !(product.x in private)
+    for product in ((; A=ones(7, 3), out=ones(7), x=ones(3)),
+                    (; A=ones(7, 3), out=ones(7, 2), x=ones(3, 2)))
+        private = private_arrays(multiply, product)
+        @test product.out in private
+        @test !(product.A in private) && !(product.x in private)
+    end
 
     # A reshape can have a distinct array header over exactly the same bytes.
     header = reshape(read, 2, 4)
@@ -211,6 +224,7 @@ end
     shared, aliases = RK._worker_buffers(fixed, Base.IdSet{Any}((header,)), true)
     @test !haskey(shared, read) && !haskey(shared, header) && haskey(shared, other)
     @test length(aliases) == 1
+    @test_throws ArgumentError RK._worker_arrays!(Base.IdSet{Any}(), (; ptr=pointer(read)))
 end
 
 end

@@ -6,7 +6,8 @@ and its reverse `AutoEnzyme` gradient from one [`prepare_ad`](@ref) result.
 Each element `w` of the returned vector provides `w.kernel(args...)` and
 `ad_value_and_gradient!(w.prepared, g, args...)`. Give each concurrent task
 one element and a disjoint destination `g`. A task can migrate between
-threads. Finish a call before reusing its worker.
+threads. Finish a call before reusing its worker. Concurrent calls need an
+Enzyme build that supports concurrent garbage collection.
 
 Keep `p` idle and bound data unchanged from preparation through this call.
 The workers own a snapshot independent of the source. They share fixed
@@ -51,7 +52,9 @@ function _worker_blas_read(@nospecialize(sig), position)
         length(ts) == 8 && position in (5, 6) || return false
     elseif isdefined(LinearAlgebra, :gemv!) && f === typeof(LinearAlgebra.gemv!)
         length(ts) in (5, 6, 7) && position in (4, 5) || return false
-    elseif isdefined(LinearAlgebra, :gemm_wrapper!) && f === typeof(LinearAlgebra.gemm_wrapper!)
+    elseif (isdefined(LinearAlgebra, :gemm_wrapper!) && f === typeof(LinearAlgebra.gemm_wrapper!)) ||
+           (isdefined(LinearAlgebra, :_generic_matmatmul!) && f === typeof(LinearAlgebra._generic_matmatmul!))
+        # The generic fallback copies A and B into local tiles and writes C.
         length(ts) in (6, 7) && position in (5, 6) || return false
     elseif f === typeof(mul!)
         length(ts) in (4, 6) && position in (3, 4) || return false
@@ -106,6 +109,14 @@ struct _WorkerDerived
     sources::Vector{Any}
 end
 
+# A recursive call can see a provisional verdict for an unfinished frame.
+# Share only a completed root verdict across independent operands.
+function _worker_operand!(memo, @nospecialize(sig), position)
+    get!(memo.verdicts, (sig, position)) do
+        _reads_only!(_ReadOnlyMemo(worker=true), sig, position)
+    end
+end
+
 # The optimized bodies take the kernel and the packed contexts as aggregates.
 # Follow constant field selections to the actual operands, so a write into a
 # different field (in particular the adjacent cache tuple) does not taint the
@@ -148,7 +159,7 @@ function _worker_private_uses!(private, memo, @nospecialize(sig), roots)
             for j in 2:length(stmt.args)
                 arg = stmt.args[j]
                 haskey(roots, arg) || continue
-                verdict = _reads_only!(memo, mi.specTypes, j - 1)
+                verdict = _worker_operand!(memo, mi.specTypes, j - 1)
                 verdict === :refuse && _worker_arrays!(private, roots[arg], seen)
                 verdict === :returns && push!(derived, roots[arg])
             end

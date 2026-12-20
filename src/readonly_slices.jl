@@ -139,9 +139,7 @@ function _reads_only!(memo::_ReadOnlyMemo, @nospecialize(sig), position::Int)
     haskey(verdicts, key) && return verdicts[key]
     # A recursive call adds no sink beyond the ones its frames show, but its
     # result may be derived until its frame has been read.
-    # Workers reuse this memo across independent roots. Do not let a
-    # recursive callee cache a provisional verdict for another root.
-    verdicts[key] = memo.worker ? :refuse : :returns
+    verdicts[key] = :returns
     verdicts[key] = _reads_only_frame!(memo, sig, position)
 end
 
