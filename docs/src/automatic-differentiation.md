@@ -125,6 +125,10 @@ Preparing a native Enzyme gradient for a large program can take minutes, most of
 
 `prepare_ad_pullback`, `prepare_ad_pushforward`, `prepare_ad_hvp` and `prepare_ad_third` take the same keyword and show the same phases. A preparation that retries with plate-wise reverse sweeps shows the retry's phases under a "retry with plate-wise reverse sweeps" node. A Treebars snapshot file (`snapshot_progress`) of the node stays current through the compile from Treebars 0.1.14. The default `progress = nothing` records nothing, and a preparation's result is the same either way.
 
+## Large programs
+
+A backend's compile time grows faster than the function it differentiates. When a non-allocating program reaches 60,000 statements after Julia has inlined its calls, `prepare_ad` and its relatives differentiate it in pieces: consecutive statements become functions of their own, each compiled separately. Nothing in the model changes, no option is needed, and smaller programs are differentiated whole.
+
 Derivative rules for an owned mathematical primitive belong to one [derivative graph](manual-derivative-rules.md). The native primal and the derivative use that graph's selected computations.
 
 The [Eight-schools example](https://nsiccha.github.io/ReactiveKernelsPPL.jl/dev/eight-schools) explains the density and coordinate boundary that a sampler differentiates.

@@ -8133,21 +8133,25 @@ _program_parameter(arg) = nothing
 # differentiated body passes its bound arrays as operands of their own
 # (`_externalize_bound_array_call`), which a table read inside an already
 # compiled program would not see.
-function _program_slot_arguments(node, slots::Vector{Pair{Expr,Symbol}})
+# `caches` gives each `__caches__[k]` an argument of its own as well; otherwise
+# a program that reads one receives the table.
+function _program_slot_arguments(node, slots::Vector{Pair{Expr,Symbol}}; caches::Bool = false)
     callable = _callable_slot(node)
     constant = callable === nothing ? _constant_slot(node) : nothing
-    if callable !== nothing || constant !== nothing
+    cache = caches ? _cache_slot(node) : nothing
+    if callable !== nothing || constant !== nothing || cache !== nothing
         index = findfirst(pair -> first(pair) == node, slots)
         if index === nothing
-            name = callable === nothing ? Symbol("##plate_constant#", constant) :
-                Symbol("##plate_callable#", callable)
+            name = callable !== nothing ? Symbol("##plate_callable#", callable) :
+                constant !== nothing ? Symbol("##plate_constant#", constant) :
+                Symbol("##plate_cache#", cache)
             push!(slots, copy(node) => name)
             index = length(slots)
         end
         return last(slots[index])
     end
     node isa Expr && node.head !== :quote || return node
-    Expr(node.head, Any[_program_slot_arguments(arg, slots) for arg in node.args]...)
+    Expr(node.head, Any[_program_slot_arguments(arg, slots; caches) for arg in node.args]...)
 end
 
 # The first statement of a least-squares region's row arm (`_ls_region_program`),
@@ -8166,7 +8170,8 @@ _is_ls_arm_block(node) = node isa Expr && node.head === :block &&
 # `ast` with each marked plate block (`_PlateBlock`) a call of its own
 # `_PlateProgram`, or its statements inline where it rebinds a name the rest of
 # the body binds.
-function _extract_plate_programs(ast::Expr, captures = (); inline_single::Bool = false)
+function _extract_plate_programs(ast::Expr, captures = (); inline_single::Bool = false,
+                                 caches::Bool = false)
     ast.head in (:function, :->) && length(ast.args) == 2 &&
         ast.args[1] isa Expr && ast.args[1].head === :tuple || return ast
     parameters = Set{Symbol}(captures)
@@ -8210,7 +8215,7 @@ function _extract_plate_programs(ast::Expr, captures = (); inline_single::Bool =
                          _program_symbols!(Symbol[], Set{Symbol}(), block)
                          if name in inside && body_used[name] > times * block_used[name]]
         slots = Pair{Expr,Symbol}[]
-        rewritten = Any[_program_slot_arguments(statement, slots) for statement in statements]
+        rewritten = Any[_program_slot_arguments(statement, slots; caches) for statement in statements]
         # A name the body declares and the block assigns, but which no
         # assignment binds before it, is declared again at the program's own
         # function scope, where the block's loop would otherwise make it a
@@ -13701,6 +13706,7 @@ _readable_callee(op::_TypeOperation) = _readable_callee(_type_operation_type(op)
 # `__constants__[k]`; `nothing` for any other expression.
 _callable_slot(node) = _table_slot(node, _CALLABLES_ARG)
 _constant_slot(node) = _table_slot(node, _CONSTANTS_ARG)
+_cache_slot(node) = _table_slot(node, _CACHES_ARG)
 function _table_slot(node, table::Symbol)
     node isa Expr && node.head === :ref && length(node.args) == 2 &&
         node.args[1] === table && node.args[2] isa Int || return nothing

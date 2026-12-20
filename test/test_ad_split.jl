@@ -1,0 +1,161 @@
+module ADSplitTests
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
+const RK = ReactiveKernels
+const backend = AutoEnzyme(; mode = Enzyme.Reverse)
+
+# The differentiated body of a large program runs in separately compiled
+# pieces (`ad_split.jl`, snag `rkbrmi-start-up-c31e3789`). A program large
+# enough to split by itself takes minutes to compile, so these tests split
+# small ones by lowering the two sizes (`_with_ad_split`).
+
+# Each predictor has its own design matrix, built from the parameters.
+@kernel predictors(b::Vector{Float64}, x::Vector{Vector{Float64}}, y::Vector{Vector{Float64}}) = begin
+    X1 = hcat(exp.(b[1] .* x[1]), exp.(b[2] .* x[1]), exp.(b[3] .* x[1]))
+    mu1 = X1 * view(b, 1:3)
+    l1 = sum(abs2, y[1] .- mu1)
+    X2 = hcat(exp.(b[4] .* x[2]), exp.(b[5] .* x[2]), exp.(b[6] .* x[2]))
+    mu2 = X2 * view(b, 4:6)
+    l2 = sum(abs2, y[2] .- mu2)
+    X3 = hcat(exp.(b[7] .* x[3]), exp.(b[8] .* x[3]), exp.(b[9] .* x[3]))
+    mu3 = X3 * view(b, 7:9)
+    l3 = sum(abs2, y[3] .- mu3)
+    total::Float64 = l1 + l2 + l3
+    return total
+end
+
+# Plates, whose loops and running totals the lowering writes into the body, and
+# a value every later statement reads.
+@kernel plates(b::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    scale = exp(b[1])
+    p1 = plate(x, y) do xi, yi
+        -0.5 * ((yi - b[2] * xi) / scale)^2 - log(scale)
+    end
+    s1 = sum(p1)
+    p2 = plate(x, y) do xi, yi
+        xi > 0 ? -abs2(yi - b[3] * xi) / scale : b[3] * yi
+    end
+    s2 = sum(p2)
+    p3 = plate(x, y) do xi, yi
+        cos(b[4] * xi) * yi * scale
+    end
+    s3 = sum(p3)
+    total::Float64 = s1 + s2 * s3
+    return total
+end
+
+# The final body the backend differentiates, and how many pieces it calls.
+function body(prepared)
+    f = getfield(prepared.call, 1)
+    while !(f isa RK.RuntimeGeneratedFunctions.RuntimeGeneratedFunction)
+        f = getfield(f, 1)
+    end
+    RK._program_expression(f)
+end
+statements(prepared) = filter(s -> !(s isa LineNumberNode), body(prepared).args[2].args)
+is_piece(s) = s isa Expr && (s.head === :call ? first(s.args) isa RK._PlateCall :
+    s.head === :(=) && is_piece(s.args[2]))
+pieces(prepared) = count(is_piece, statements(prepared))
+
+prepared_gradient(k, b, sizes; kw...) =
+    RK._with_ad_split(() -> prepare_ad(k, backend, b; active = :b, kw...), sizes...)
+evaluate(prepared, b) = (g = similar(b); (ad_value_and_gradient!(prepared, g, b)[1], g))
+const WHOLE = (typemax(Int), 1)
+
+x3 = [collect(range(-1.0, 1.0; length = n)) for n in (5, 7, 4)]
+y3 = [sin.(1:n) for n in (5, 7, 4)]
+xs, ys = collect(range(-1.0, 1.0; length = 9)), cos.(1:9)
+kernel(spec, x, y) = prepare_nonallocating(spec; have = (:b, :x, :y), want = :total, bound = (; x, y))
+
+@testset "a split body computes the whole body's value and gradient" begin
+    for (spec, x, y, points, sizes) in
+            ((predictors, x3, y3, [[sin(i + s) / 5 for i in 1:9] for s in 0:2], (200, 60)),
+             (plates, xs, ys, [[0.1, 0.4, -0.3, 0.8], [-0.7, 0.0, 1.5, -2.0]], (1, 40)))
+        k = kernel(spec, x, y)
+        whole = prepared_gradient(k, first(points), WHOLE)
+        split = prepared_gradient(k, first(points), sizes; type_stability = :error)
+        @test pieces(whole) == 0
+        @test pieces(split) >= 2
+        for b in points
+            (v0, g0), (v1, g1) = evaluate(whole, b), evaluate(split, b)
+            @test v1 ≈ v0 rtol = 1e-14
+            @test v1 ≈ k(b) rtol = 1e-13
+            @test g1 ≈ g0 rtol = 1e-13
+            h = 1e-6
+            differences = map(eachindex(b)) do i
+                e = [j == i ? h : 0.0 for j in eachindex(b)]
+                (k(b .+ e) - k(b .- e)) / 2h
+            end
+            @test g1 ≈ differences rtol = 1e-6
+        end
+    end
+end
+
+@testset "an ordinary program stays whole" begin
+    k = kernel(predictors, x3, y3)
+    b = [sin(i) / 5 for i in 1:9]
+    default = prepare_ad(k, backend, b; active = :b)
+    @test pieces(default) == 0
+    @test body(default) == body(prepared_gradient(k, b, WHOLE))
+end
+
+@testset "bindings of one program, and other array lengths, share the pieces" begin
+    b = [sin(i) / 5 for i in 1:9]
+    first_binding = prepared_gradient(kernel(predictors, x3, y3), b, (200, 60))
+    longer = [collect(range(-2.0, 1.0; length = n)) for n in (40, 2, 13)]
+    k = kernel(predictors, longer, [cos.(eachindex(x)) for x in longer])
+    second_binding = prepared_gradient(k, b, (200, 60))
+    @test typeof(second_binding.call) === typeof(first_binding.call)
+    (v0, g0), (v1, g1) = evaluate(prepared_gradient(k, b, WHOLE), b), evaluate(second_binding, b)
+    @test v1 ≈ v0 rtol = 1e-14
+    @test g1 ≈ g0 rtol = 1e-13
+end
+
+# The grouping on its own: which statements may move, and where a piece ends.
+profile(statements, code, types) = (; code,
+    locals = Dict{Symbol,Vector{Any}}(name => Any[T] for (name, T) in types))
+function grouped(statements, code, types; active = Set([:b]), piece = 10)
+    ast = Expr(:function, :((__constants__, __callables__, __caches__, b)), Expr(:block, statements...))
+    out = RK._ad_split(ast, Any[statements...], profile(statements, code, types), active, piece)
+    out === nothing ? nothing : out.args[2].args
+end
+called(s) = s isa Expr && s.head === :(=) && s.args[2] isa Expr &&
+    first(s.args[2].args) isa RK._PlateProgram
+returned(s) = s.args[1] isa Symbol ? [s.args[1]] : s.args[1].args
+
+@testset "what a piece may return" begin
+    floats(names...) = [name => Float64 for name in names]
+    # Two pieces, with the data-only call between them left in the body.
+    data_between = grouped([:(u = f(b)), :(d = g(__constants__[1])), :(v = h(u, d, b)), :(return v)],
+                           [10, 10, 10, 0], floats(:u, :d, :v))
+    @test [called(s) for s in data_between] == [true, false, true, false]
+    @test data_between[2] == :(d = g(__constants__[1]))
+    # A type never leaves the piece that computes it, so its readers join it.
+    typed = grouped([:(T = typeof(b)), :(u = f(T, b)), :(v = h(u, b)), :(return v)],
+                    [10, 10, 10, 0], [:T => Type{Float64}, floats(:u, :v)...])
+    @test [called(s) for s in typed] == [true, true, false]
+    @test returned(typed[1]) == [:u]
+    # Nor does a value of no one type, or one assigned on some paths only.
+    for first_statement in (:(u = f(b)), :(if b > 0; u = f(b); end))
+        T = first_statement.head === :if ? Float64 : Union{Nothing,Float64}
+        out = grouped([first_statement, :(v = h(u, b)), :(w = h(v, b)), :(return w)],
+                      [10, 10, 10, 0], [:u => T, floats(:v, :w)...])
+        @test returned(out[1]) == [:v]
+    end
+    # One piece alone is no split.
+    @test grouped([:(u = f(b)), :(return u)], [10, 0], floats(:u)) === nothing
+end
+
+@testset "set-up statements move only past what they do not read" begin
+    floats = [name => Float64 for name in (:u, :v, :w, :a, :c)]
+    # `c` names data and is read by the second piece: it runs before the first.
+    out = grouped([:(u = f(b)), :(c = __constants__[2]), :(v = f(u, b)), :(w = h(v, c, b)), :(return w)],
+                  [5, 0, 5, 10, 0], floats)
+    @test out[1] == :(c = __constants__[2])
+    @test returned(out[2]) == [:v] && returned(out[3]) == [:w]
+    # `a` names a value the piece computes: it stays after it.
+    out = grouped([:(u = f(b)), :(a = u), :(v = f(a, b)), :(w = h(v, b)), :(return w)],
+                  [5, 0, 5, 10, 0], floats)
+    @test returned(out[1]) == [:v]
+    @test occursin("a = u", string(out[1]))
+end
+end
