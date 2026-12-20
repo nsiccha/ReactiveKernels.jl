@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.163
+
+- A `jax_source` module no longer raises `BoundsError` for valid data where a
+  plate cell loops over a range whose end or start is data, as in
+  `for i in 1:n; t += r[i]; end`, and the cells take different numbers of
+  steps. JAX runs such a loop's body for every cell until the longest loop ends,
+  and the checks of a cell that had finished read one step past its own last.
+  They now hold there, as those of `while` loops and scans do. An index that is
+  out of range in a step the cell takes still raises.
+
 ## 0.2.162
 
 - `cpp_source` and `cpp_entry` translate a destructuring assignment

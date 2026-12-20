@@ -3556,10 +3556,18 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
             ctx.locals[n] = _PyVal(name, v.T, false, v.extent, v.limit, v.padded, _jax_carried_origin(v))
         end
         # A range with a data end may take no step where the loop runs.
-        _jax_with_data_reach(!(lo.static && hi.static)) do
+        take_step() = _jax_with_data_reach(!(lo.static && hi.static)) do
             _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
             statements = body isa Expr && body.head === :block ? body.args : Any[body]
             _jax_statements(ctx, statements; value = false)
+        end
+        # `jax.vmap` runs the body for every cell until the longest loop ends.
+        # A finished cell's index stays one past its own last step, where its
+        # checks hold.
+        if exact || (lo.static && hi.static)
+            take_step()
+        else
+            _jax_with_lane(take_step, inner, _py_infix("<=", [index, hi.code]))
         end
         [ctx.locals[n] for n in carried]
     finally
