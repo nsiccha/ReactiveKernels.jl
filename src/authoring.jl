@@ -7110,11 +7110,22 @@ Base.@nospecializeinfer function _kernel_port_sig(@nospecialize(spec::KernelSpec
     ids
 end
 
+Base.@nospecializeinfer function _plan_with_inputs(@nospecialize(spec::KernelSpec), have, want)
+    _plan_with_inputs(getfield(spec, :graph),
+        _kernel_selected_values(spec, have, getfield(spec, :have_names), :have),
+        _kernel_selected_values(spec, want, getfield(spec, :want_names), :want))
+end
+
 Base.@nospecializeinfer function plan(@nospecialize(spec::KernelSpec);
         have = _KERNEL_DEFAULT_BOUNDARY, want = _KERNEL_DEFAULT_BOUNDARY)
-    plan(getfield(spec, :graph);
-         have = _kernel_selection(spec, have, getfield(spec, :have_names), :have),
-         want = _kernel_selection(spec, want, getfield(spec, :want_names), :want))
+    first(_plan_with_inputs(spec, have, want))
+end
+
+Base.@nospecializeinfer function required_input_names(@nospecialize(spec::KernelSpec);
+        have = _KERNEL_DEFAULT_BOUNDARY, want = _KERNEL_DEFAULT_BOUNDARY)
+    flat, _ = _kernel_want_shape(want)
+    p, requested = _plan_with_inputs(spec, have, flat)
+    _required_input_names(p, requested)
 end
 
 # Resolve the spec-level `bound` NamedTuple (authored port name => data) into

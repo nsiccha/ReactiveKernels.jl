@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.187
+
+- `required_input_names(spec; have, want)` and `required_input_names(plan)`
+  list the inputs to pass to a smaller cut. The tuple keeps direct results
+  and inputs needed for shape, alias and nested call checks. An unused
+  argument's own type declaration alone does not keep it in the list.
+
 ## 0.2.186
 
 - `prepare_ad` now accepts `retain` on a `NonAllocatingKernel` with reverse

@@ -200,7 +200,7 @@ export lower, lower_with_ops, lower_batched, replica, plate_body, plate_cell, sc
 export prepare_batched, vectorize
 export NativeScheduling
 export batched_ports, scalar_kernel
-export explain, code_expr, inputs, outputs, valtype
+export explain, code_expr, inputs, required_input_names, outputs, valtype
 export compose, extract, PreparationCache, BindingCache, prepare!, canon_id
 export KernelSpec, KernelObjectSpec, KernelObjectValue, kernel_from_expr, @kernel, @node, @traceable, kernel_graph, kernel_revision, port
 export jax_source, jax_data_inputs, JAXSource, JAXFunction, JAXEmissionError, TraceableSource, register_source_provider!
