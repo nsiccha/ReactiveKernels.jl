@@ -50,6 +50,25 @@ end
     return histories
 end
 
+# Columns named like values of the kernel (`total` is also its result), beside an
+# array carry that each step builds with a plate. A column's name is a label of
+# the step's named tuple, not an assignment of the value it shares a name with.
+@kernel labelled_columns(x, w) = begin
+    P = length(w)
+    start = plate(1:P) do g
+        w[g]
+    end
+    columns = scan(eachindex(x); init = start, history = (total = 0.0, b = 0.0)) do state, j, earlier
+        y = x[j] * state[(j - 1) % P + 1] + (j == 1 ? 0.0 : 0.5 * earlier.total[j - 1])
+        next = plate(1:P) do g
+            0.9 * state[g] + 0.1 * y
+        end
+        (next, (total = y, b = y * y))
+    end
+    total = sum(columns.total) + sum(columns.b)
+    return total
+end
+
 function reference(x)
     a, b = 1.0, 0.0
     for j in eachindex(x)
@@ -57,6 +76,15 @@ function reference(x)
         b += a * a
     end
     isempty(x) ? 0.0 : a + b
+end
+function labelled_reference(x, w)
+    state, last, total = copy(w), 0.0, 0.0
+    for j in eachindex(x)
+        last = x[j] * state[(j - 1) % length(w) + 1] + 0.5 * last
+        state = 0.9 .* state .+ 0.1 * last
+        total += last + last * last
+    end
+    total
 end
 function dreference(f, x; h = 1e-6)
     map(eachindex(x)) do i
@@ -150,5 +178,34 @@ end
     end
     @test histories[1].a !== histories[2].a
     @test histories[1].b !== histories[2].b
+end
+
+@testset "columns named like the kernel's values keep an array carry's buffers" begin
+    w = [0.3, -0.2, 0.7]
+    value_bytes, gradient_bytes = Int[], Int[]
+    for n in (0, 1, 5, 40, 80)
+        x = collect(range(-0.6; step = 0.03, length = n))
+        run = prepare_nonallocating(labelled_columns, x, w; STRICT...)
+        @test run(x, w) ≈ labelled_reference(x, w)
+        n == 0 && continue
+        n >= 40 && push!(value_bytes, bytes(run, x, w))
+        other = reverse(x)
+        @test run(other, w) ≈ labelled_reference(other, w)
+        prep = prepare_ad(run, BACKEND, x, w; active = (:x, :w))
+        g = (zero(x), zero(w))
+        for point in (x, other)
+            value, _ = ad_value_and_gradient!(prep, g, point, w)
+            @test value ≈ labelled_reference(point, w)
+            @test isapprox(g[1], dreference(p -> labelled_reference(p, w), point);
+                           rtol = 1e-6, atol = 1e-8)
+            @test isapprox(g[2], dreference(p -> labelled_reference(point, p), w);
+                           rtol = 1e-6, atol = 1e-8)
+        end
+        n >= 40 && push!(gradient_bytes, bytes(gradient!, prep, g, x, w))
+    end
+    # The carry alternates between two buffers: 40 more steps allocate nothing
+    # more, in the value and in the gradient.
+    @test allequal(value_bytes)
+    @test allequal(gradient_bytes)
 end
 end
