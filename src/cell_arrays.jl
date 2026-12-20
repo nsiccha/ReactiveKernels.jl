@@ -963,22 +963,25 @@ function _cell_array_guard_reads(call, aliases, recipes)
     end
 end
 
-function _cell_array_guard_programs(call, changed, recipes)
-    programs = map(call.args[2:3]) do program
-        names = _cell_array_program_names(program, call, changed)
-        isempty(names) && return program
-        signature, body = program.ast.args
-        sources, repeated, _ = _cell_array_program_definitions(body, recipes)
-        _cell_array_grow_aliases!(names, sources)
-        lowered = _index_run_replace(body) do ex
-            ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return ex
-            rhs = _symbol_in(ex.args[1], repeated) ? ex.args[2] : sources[ex.args[1]]
-            rhs !== ex.args[2] && _cell_array_has(rhs, names) ? Expr(:(=), ex.args[1], rhs) : ex
-        end
-        _PlateProgram(Expr(program.ast.head, signature, lowered), program.axes,
-                      program.always_inline)
+# The guard's two programs, one call each: `map` over them infers no element
+# type, so it widens its result with `similar` (construction_iteration.jl).
+_cell_array_guard_programs(call, changed, recipes) = Expr(:call, call.args[1],
+    _cell_array_guard_program(call.args[2], call, changed, recipes),
+    _cell_array_guard_program(call.args[3], call, changed, recipes), call.args[4:end]...)
+
+function _cell_array_guard_program(program, call, changed, recipes)
+    names = _cell_array_program_names(program, call, changed)
+    isempty(names) && return program
+    signature, body = program.ast.args
+    sources, repeated, _ = _cell_array_program_definitions(body, recipes)
+    _cell_array_grow_aliases!(names, sources)
+    lowered = _index_run_replace(body) do ex
+        ex.head === :(=) && length(ex.args) == 2 && ex.args[1] isa Symbol || return ex
+        rhs = _symbol_in(ex.args[1], repeated) ? ex.args[2] : sources[ex.args[1]]
+        rhs !== ex.args[2] && _cell_array_has(rhs, names) ? Expr(:(=), ex.args[1], rhs) : ex
     end
-    Expr(:call, call.args[1], programs..., call.args[4:end]...)
+    _PlateProgram(Expr(program.ast.head, signature, lowered), program.axes,
+                  program.always_inline)
 end
 
 # Analyze flattened native def/use, including calls whose source belongs to a

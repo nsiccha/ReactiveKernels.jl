@@ -964,11 +964,27 @@ end
 # type or callable value (`Val{2}` of a lowered literal power) exists only
 # while translating.
 function _jax_bind!(ctx::_JaxContext, hint, v::_PyVal)
+    v = _jax_closed_record!(ctx, hint, v)
     (_jax_translation_only(v) || occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", v.code)) && return v
     name = _jax_fresh(ctx, hint)
     _jax_emit!(ctx, name * " = " * v.code)
     _jax_bound_alias!(ctx, name, v)
     _PyVal(name, v.T, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
+end
+
+# A tuple or named tuple that holds a function or a type, `(abs, sum(x))`, has
+# no Python value either: that field's code is a placeholder such as
+# `<function abs>`. Its fields stay apart while translating, the function as
+# one bound to a name does, and each other field is computed once. (`:` is a
+# function whose code, `None`, is Python.)
+_jax_placeholder(v::_PyVal) = startswith(v.code, '<') && _jax_closed_callable(v) !== nothing
+_jax_holds_placeholder(v::_PyVal) = v.origin isa _JaxRecordLayout &&
+    any(f -> _jax_placeholder(f) || _jax_holds_placeholder(f), v.origin.fields)
+function _jax_closed_record!(ctx::_JaxContext, hint, v::_PyVal)
+    !_jax_translation_only(v) && _jax_holds_placeholder(v) || return v
+    fields = _PyVal[_jax_placeholder(f) ? _jax_closed_callable(f) : _jax_bind!(ctx, hint, f)
+                    for f in v.origin.fields]
+    _PyVal("<record>", _JaxAggregate(v.T, fields), all(f -> f.static, fields))
 end
 
 # --- types and ranks ----------------------------------------------------------------
@@ -1519,6 +1535,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     if lhs isa Symbol
         # A local such as `let f = abs` binds the function itself. Source
         # can carry it in a singleton type instead of a lowered callable.
+        v = _jax_closed_record!(ctx, lhs, v)
         closed = _jax_closed_callable(v)
         closed === nothing || (ctx.locals[lhs] = closed; return)
         _jax_rebinding!(ctx, lhs)
@@ -1621,13 +1638,13 @@ function _jax_expr(ctx::_JaxContext, ::Val{:tuple}, ex)
     if !isempty(ex.args) && all(a -> a isa Expr && a.head in (:(=), :kw), ex.args)
         names = Tuple(Symbol(a.args[1]) for a in ex.args)
         values = [_jax_expr(ctx, a.args[2]) for a in ex.args]
-        return _jax_record_value(values, NamedTuple{names,Tuple{(v.T for v in values)...}})
+        return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_argument_type(v) for v in values)...}})
     end
     if length(ex.args) == 1 && ex.args[1] isa Expr && ex.args[1].head === :parameters
         params = ex.args[1].args
         names = Tuple(Symbol(a isa Symbol ? a : a.args[1]) for a in params)
         values = [_jax_expr(ctx, a isa Symbol ? a : a.args[2]) for a in params]
-        return _jax_record_value(values, NamedTuple{names,Tuple{(v.T for v in values)...}})
+        return _jax_record_value(values, NamedTuple{names,Tuple{(_jax_argument_type(v) for v in values)...}})
     end
     _jax_call_positional(ctx, tuple, _jax_positional_values(ctx, ex.args))
 end
@@ -12204,6 +12221,7 @@ function _jax_define!(ctx::_JaxContext, g::Graph, v::Value, val::_PyVal; bind::B
         occursin('#', String(v.name)) && _jax_numeric_literal(val.code) && (bind = false)
     # A value that exists only while translating (a law value, a callable)
     # has no Python value to bind, as in `_jax_bind!`: its readers use it.
+    bind && (val = _jax_closed_record!(ctx, v.name, val))
     _jax_translation_only(val) && (bind = false)
     if bind
         name = _jax_fresh(ctx, get(ctx.scope.hints, id, v.name))

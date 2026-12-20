@@ -559,4 +559,83 @@ end
     end
 end
 
+# A function or type in a tuple has no Python value: it stays with the
+# translation, as one bound to a name does, and the other fields are computed.
+module CallableTuples
+using ReactiveKernels
+@kernel destructured(xs::Vector{Float64}) = begin
+    total = begin (c, b) = (abs, sum(xs)); c(b) end
+    return total
+end
+@kernel named(xs::Vector{Float64}) = begin
+    total = begin (; f, b) = (; f = abs, b = sum(xs)); f(b) + 2b end
+    return total
+end
+@kernel named_local(xs::Vector{Float64}) = begin
+    total = begin
+        double = v -> 2v
+        (; f, b) = (; f = double, b = sum(xs))
+        (; g) = (g = double, b = b)
+        f(b) + g(b)
+    end
+    return total
+end
+@kernel nested(xs::Vector{Float64}) = begin
+    total = begin ((f, g), b) = ((abs, sin), sum(xs)); f(b) + g(b) end
+    return total
+end
+@kernel with_type(xs::Vector{Float64}) = begin
+    total = begin (T, b) = (Float64, sum(xs)); T(b) + one(T) end
+    return total
+end
+@kernel with_colon(xs::Vector{Float64}) = begin
+    total = begin d = (:, 1); sum(reshape(xs, d)) end
+    return total
+end
+@kernel two_recipes(xs::Vector{Float64}) = begin
+    pair = (abs, sum(xs))
+    total = begin (f, b) = pair; f(b) end
+    return total
+end
+@kernel in_cells(xs::Vector{Float64}) = begin
+    cells = plate(xs) do x
+        (f, b) = (abs, x)
+        f(b) + 2b
+    end
+    total = sum(cells)
+    return total
+end
+const magnitude = compile_helper(:(magnitude(xs) = begin (c, b) = (abs, sum(xs)); c(b) end);
+                                 mod = @__MODULE__)
+@kernel in_helper(xs::Vector{Float64}) = begin
+    total = magnitude(xs)
+    return total
+end
+@kernel called_in_place(xs::Vector{Float64}) = begin
+    total = begin t = (abs, sum(xs)); t[1](t[2]) end
+    return total
+end
+end
+
+@testset "a tuple that holds a function or a type" begin
+    xs = [-2.0, -3.5, 1.0]
+    s = sum(xs)
+    for (spec, expected) in ((CallableTuples.destructured, abs(s)),
+                             (CallableTuples.named, abs(s) + 2s),
+                             (CallableTuples.named_local, 4s),
+                             (CallableTuples.nested, abs(s) + sin(s)),
+                             (CallableTuples.with_type, s + 1),
+                             (CallableTuples.with_colon, s),
+                             (CallableTuples.two_recipes, abs(s)),
+                             (CallableTuples.in_cells, sum(abs, xs) + 2s),
+                             (CallableTuples.in_helper, abs(s)))
+        source = jax_source(spec; have = :xs, want = :total)
+        @test !occursin(r"<(function|type|record|tuple)", string(source))
+        @test prepare(spec)(xs) ≈ expected
+        rk_jax_available() &&
+            @test rk_jax_evaluate(source, :kernel, (xs,)).value ≈ expected
+    end
+    @test_throws "t[1]" jax_source(CallableTuples.called_in_place; have = :xs, want = :total)
+end
+
 end # module JAXLambdaTests

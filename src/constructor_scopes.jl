@@ -131,13 +131,16 @@ struct _ScopeFunction
     depth::Int
     captures::BitSet        # the variables of enclosing functions it reads
     outside::Set{Symbol}    # the names it reads that are no variable
+    nested::Set{Symbol}     # those a function nested in it reads
     blocks::Set{Symbol}     # the names its `let` blocks add by assigning them
 end
-_ScopeFunction(depth::Int) = _ScopeFunction(depth, BitSet(), Set{Symbol}(), Set{Symbol}())
+_ScopeFunction(depth::Int) =
+    _ScopeFunction(depth, BitSet(), Set{Symbol}(), Set{Symbol}(), Set{Symbol}())
 
 mutable struct _ScopeCheck
     names::Vector{Symbol}               # per variable, its name
     owners::Vector{Int}                 # and the depth of its function
+    supplied::Set{Symbol}               # the names the definition is given values for
     problem::Union{Nothing,String}      # the first obstacle found
 end
 
@@ -309,13 +312,16 @@ function _scope_function!(check, fn::_ScopeFunction, flow::_ScopeFlow, env, para
     end
     _scope_enter!(check, inner, scope, body, false)
     _scope_walk!(check, inner, start, scope, body)
-    # Macro hygiene, which qualifies the globals of the lifted source, reads
-    # such a name as the block's local in the whole function.
+    # The lifted function would hold a supplied value under this name, and so
+    # would one nested in it: the block would assign that copy. A global has no
+    # copy (`_qualify_outer_reads`).
     for name in inner.blocks
-        name in inner.outside && _scope_problem!(check, "`", name, "` is a local of one ",
-            "`let` block and a name from outside the function elsewhere in it")
+        (name in inner.nested || name in inner.outside && name in check.supplied) &&
+            _scope_problem!(check, "`", name, "` is a local of one ",
+                "`let` block and a name from outside the function elsewhere in it")
     end
     union!(fn.outside, inner.outside)
+    union!(fn.nested, inner.outside)
     for id in inner.captures
         if check.owners[id] != fn.depth
             push!(fn.captures, id)
@@ -340,14 +346,131 @@ function _scope_generator!(check, fn, flow, env, ex::Expr)
 end
 
 # Why the nested functions of `source`, itself a function, need Julia's closure
-# lowering, or `nothing` when they can be lifted.
-function _constructor_refusal(source::Expr)
+# lowering, or `nothing` when they can be lifted. `supplied`: the names the
+# definition is given values for (its bindings or captures).
+function _constructor_refusal(source::Expr, supplied)
     _constructor_simple_binders(source, true) ||
         return "it has unsupported syntax or arguments that are not plain names or a single typed name"
     # Without an assignment every variable keeps the value it starts with.
     _kernel_fold_term_escapes(source.args[2]) || return nothing
-    check = _ScopeCheck(Symbol[], Int[], nothing)
+    check = _ScopeCheck(Symbol[], Int[], Set{Symbol}(supplied), nothing)
     _scope_walk!(check, _ScopeFunction(0), _ScopeFlow(), Dict{Symbol,Int}(), source)
     check.problem
 end
-_constructor_can_lift(source) = _constructor_refusal(source) === nothing
+_constructor_can_lift(source, supplied) = _constructor_refusal(source, supplied) === nothing
+
+# Julia's macro hygiene qualifies the globals of a source (`_julia_hygiene`). It
+# takes every name that a `let` or a loop binds for a local of the whole function
+# around it, so `(let g = x; g end) + g` read a local `g` that nothing assigns
+# where Julia reads the global. The reads of such a name outside the scopes that
+# bind it are qualified here first, as hygiene qualifies any other global.
+# A name counts as a local wherever that is in doubt, which leaves it to hygiene.
+# So does a source with a nested function, `try` or macro call.
+function _qualify_outer_reads(mod::Module, ex)
+    Meta.isexpr(ex, :->, 2) || return ex
+    params, body = ex.args
+    blocks = _block_names!(Set{Symbol}(), body)
+    isempty(blocks) && return ex
+    _kernel_source_native_scope(body) && return ex
+    locals = _level_names!(_kernel_bound_names!(Set{Symbol}(), params), body)
+    Expr(:->, params, _outer_reads(mod, body, locals, blocks))
+end
+
+const _OPAQUE_HEADS = (:quote, :inert, :meta, :where, :global, :const, :escape,
+                       Symbol("hygienic-scope"), :break, :continue, :symboliclabel, :symbolicgoto)
+
+# The names `ex` assigns or declares in the scope it stands in.
+function _level_names!(names::Set{Symbol}, ex)
+    ex isa Expr || return names
+    head = ex.head
+    if head in (:global, :const)
+        foreach(arg -> _kernel_assignment_names!(names, Meta.isexpr(arg, :(=)) ? arg.args[1] : arg), ex.args)
+    elseif head in _OPAQUE_HEADS
+        # Binds nothing here.
+    elseif head in (:let, :for) && length(ex.args) == 2
+        # The values of a header stand outside the block.
+        for binding in _scope_let_bindings(ex)
+            Meta.isexpr(binding, :(=), 2) && _level_names!(names, binding.args[2])
+        end
+    elseif head === :while
+        _level_names!(names, first(ex.args))
+    elseif head === :local
+        for arg in ex.args
+            _kernel_assignment_names!(names, Meta.isexpr(arg, :(=)) ? arg.args[1] : arg)
+            _level_names!(names, arg)
+        end
+    elseif head in (:tuple, :parameters)
+        foreach(arg -> _level_names!(names, _scope_field_value(arg)), ex.args)
+    elseif head === :kw
+        _level_names!(names, last(ex.args))
+    else
+        head === :(=) || head in _SCOPE_UPDATES ?
+            _kernel_assignment_names!(names, first(ex.args)) : nothing
+        foreach(arg -> _level_names!(names, arg), ex.args)
+    end
+    names
+end
+
+# The names the `let` blocks and loops in `ex` bind, at any depth.
+function _block_names!(names::Set{Symbol}, ex)
+    ex isa Expr && !(ex.head in (:quote, :inert, :meta)) || return names
+    if ex.head in (:let, :for) && length(ex.args) == 2
+        for binding in _scope_let_bindings(ex)
+            _kernel_assignment_names!(names, Meta.isexpr(binding, :(=)) ? binding.args[1] : binding)
+        end
+        _level_names!(names, ex.args[2])
+    elseif ex.head === :while
+        _level_names!(names, last(ex.args))
+    end
+    foreach(arg -> _block_names!(names, arg), ex.args)
+    names
+end
+
+function _outer_reads(mod::Module, ex, locals::Set{Symbol}, blocks::Set{Symbol})
+    ex isa Symbol && return ex in blocks && !(ex in locals) ? GlobalRef(mod, ex) : ex
+    ex isa Expr && !(ex.head in _OPAQUE_HEADS) || return ex
+    head = ex.head
+    read(x) = _outer_reads(mod, x, locals, blocks)
+    if head in (:let, :for) && length(ex.args) == 2
+        scope = copy(locals)
+        bindings = Any[]
+        for binding in _scope_let_bindings(ex)
+            if Meta.isexpr(binding, :(=), 2)
+                target, value = binding.args
+                push!(bindings, Expr(:(=), target, _outer_reads(mod, value, scope, blocks)))
+                _kernel_assignment_names!(scope, target)
+            else
+                push!(bindings, binding)
+                _kernel_assignment_names!(scope, binding)
+            end
+        end
+        _level_names!(scope, ex.args[2])
+        return Expr(head, Meta.isexpr(ex.args[1], :block) ? Expr(:block, bindings...) : only(bindings),
+                    _outer_reads(mod, ex.args[2], scope, blocks))
+    elseif head === :while
+        return Expr(:while, read(ex.args[1]),
+                    _outer_reads(mod, ex.args[2], _level_names!(copy(locals), ex.args[2]), blocks))
+    elseif (head === :(=) || head in _SCOPE_UPDATES) && length(ex.args) == 2
+        return Expr(head, _outer_target_reads(mod, ex.args[1], locals, blocks), read(ex.args[2]))
+    elseif head === :local
+        return Expr(:local, Any[Meta.isexpr(arg, :(=)) ? read(arg) : arg for arg in ex.args]...)
+    elseif head === :kw && length(ex.args) == 2
+        return Expr(:kw, ex.args[1], read(ex.args[2]))
+    elseif head in (:tuple, :parameters)
+        # `a = v` labels a field, and `(; a)` is `(; a = a)`.
+        return Expr(head, Any[Meta.isexpr(arg, :(=), 2) ? Expr(:(=), arg.args[1], read(arg.args[2])) :
+            head === :parameters && arg isa Symbol && !(read(arg) isa Symbol) ?
+            Expr(:kw, arg, read(arg)) : read(arg) for arg in ex.args]...)
+    elseif head === :. && length(ex.args) == 2
+        return Expr(:., read(ex.args[1]), ex.args[2] isa Symbol ? ex.args[2] : read(ex.args[2]))
+    end
+    Expr(head, Any[read(arg) for arg in ex.args]...)
+end
+
+# An assignment's target reads only what it indexes or takes a field of.
+function _outer_target_reads(mod::Module, target, locals::Set{Symbol}, blocks::Set{Symbol})
+    target isa Expr || return target
+    target.head in (:ref, :.) && return _outer_reads(mod, target, locals, blocks)
+    target.head === :tuple || return target
+    Expr(:tuple, Any[_outer_target_reads(mod, t, locals, blocks) for t in target.args]...)
+end

@@ -97,7 +97,7 @@ function _helper_record(params, body, mod, bindings)
     native = _kernel_source_native_scope(body)
     own = Set{Symbol}(params)
     if native
-        refusal = _constructor_refusal(Expr(:->, Expr(:tuple, params...), body))
+        refusal = _constructor_refusal(Expr(:->, Expr(:tuple, params...), body), keys(bindings))
         refusal === nothing || throw(ArgumentError(
             "compile_helper cannot build this body without Julia's own closure lowering: " *
             "$refusal. A nested function takes plain names or one typed name and assigns only " *
