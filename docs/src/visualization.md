@@ -91,8 +91,9 @@ buffer, because the loop runs faster over contiguous memory, and a short one is
 read in place. The cell's program holds both reads. When the plate's shared
 operands decide the length of every such row, as in `A[b, :]` of a matrix all
 cells share, and the cells have no other buffers, the plate chooses once per
-call: the value reads rows under 32 entries in place and the gradient rows under
-48. Otherwise the cell chooses for the value, and the gradient copies.
+call. It reads all rows in place if each has fewer than 32 entries for the
+value or fewer than 48 entries for the gradient. Otherwise each cell chooses
+how to read its rows for the value, and the gradient copies them.
 
 Set `RK_READONLY_SLICES=0` in the environment while preparing to compare with
 the program that copies every row.
