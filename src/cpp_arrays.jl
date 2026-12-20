@@ -860,6 +860,16 @@ function _cpp_axes(ctx, args)
     ranges = [_cpp_axes(ctx, Any[array, _cpp_literal(ctx, Int64(d))]).code for d in 1:rank]
     _CppValue("std::make_tuple(" * join(ranges, ", ") * ")", NTuple{rank,UnitRange{Int64}})
 end
+# `Base.OneTo(n)` is the range `1:n`, whose stop is 0 for a negative `n`, as
+# Julia's constructor stores it. It keeps its own type, so a call of it
+# selects the method Julia does.
+function _cpp_oneto(ctx, args)
+    length(args) == 1 || _cpp_error(ctx, "`Base.OneTo` takes one count")
+    n = _cpp_value(ctx, only(args))
+    n.T === Int64 || _cpp_error(ctx, "`Base.OneTo` of a ", n.T, " is not translated yet; of an `Int64` it is")
+    stop = _cpp_call(ctx, max, Any[_cpp_literal(ctx, Int64(0)), n])
+    _CppValue("rk_cpp::range{1, " * stop.code * "}", Base.OneTo{Int64})
+end
 
 function _cpp_broadcast_shape(ctx, args)
     isempty(args) && _cpp_error(ctx, "broadcast_shape needs at least one tuple of axes")

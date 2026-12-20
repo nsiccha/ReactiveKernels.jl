@@ -2936,11 +2936,16 @@ function _jax_element_callable!(ctx::_JaxContext, inner::_JaxScope, hint, params
 end
 
 # A loop or generator range `_jax_loop_range` reads: `a:b`, `eachindex(x)`,
-# `axes(x, 1)`.
+# `axes(x, 1)`, `Base.OneTo(n)`.
 _jax_is_range_form(ctx::_JaxContext, iter) =
     iter isa Expr && iter.head === :call &&
     (_jax_colon_call(ctx, iter) ||
-     length(iter.args) >= 2 && _jax_resolve(ctx, iter.args[1]) in (eachindex, axes))
+     length(iter.args) >= 2 && _jax_resolve(ctx, iter.args[1]) in (eachindex, axes) ||
+     _jax_oneto_call(ctx, iter))
+# `Base.OneTo(n)`, the range `1:n`.
+_jax_oneto_call(ctx::_JaxContext, iter) =
+    iter isa Expr && iter.head === :call && length(iter.args) == 2 &&
+    _jax_resolve(ctx, iter.args[1]) in (Base.OneTo, Base.OneTo{Int}, Base.oneto)
 # `a:b`, also as a generated body spells it, its callee qualified
 # (`Base.:(:)`): a kernel's loop embedded in another kernel's loop is
 # translated from that body (`_jax_source_call`).
@@ -4150,10 +4155,17 @@ _jax_loop_range(ctx::_JaxContext, iter) = _jax_loop_range(ctx, _jax_range_ends(c
 # static start (a `for` can use the logical prefix up to this limit).
 _jax_padded_stop(lo::_PyVal, hi::_PyVal) = lo.static && !hi.static && !isempty(hi.limit)
 
+# The count `n` of `Base.OneTo(n)`: an `Int`, as the entries then are.
+function _jax_oneto_count(ctx::_JaxContext, n::_PyVal)
+    _jax_argument_type(n) === Int || _jax_error("`Base.OneTo` of a `", n.T, "`", _jax_where(ctx))
+    n
+end
 # The translated ends `(first, last)` of a loop range.
 function _jax_range_ends(ctx::_JaxContext, iter)
     if _jax_colon_call(ctx, iter)
         lo, hi = _jax_expr(ctx, iter.args[2]), _jax_expr(ctx, iter.args[3])
+    elseif _jax_oneto_call(ctx, iter)
+        lo, hi = _jax_literal(1), _jax_oneto_count(ctx, _jax_expr(ctx, iter.args[2]))
     elseif iter isa Expr && iter.head === :call && _jax_resolve(ctx, iter.args[1]) === eachindex
         lo = _jax_literal(1)
         hi = _jax_eachindex_length(ctx, [_jax_expr(ctx, a) for a in iter.args[2:end]])
@@ -9681,6 +9693,11 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
     if ctx.host !== nothing
         v = _host_construct(ctx, T, args)
         v === nothing || return v
+    end
+    # `Base.OneTo(n)`: the range `1:n`, of its own type.
+    if (T === Base.OneTo || T === Base.OneTo{Int}) && length(args) == 1
+        v = _jax_call(ctx, Colon(), [_jax_literal(1), _jax_oneto_count(ctx, only(args))])
+        return _PyVal(v.code, Base.OneTo{Int}, v.static, v.extent, v.limit, v.padded, v.origin, v.field_extents)
     end
     # `Diagonal(v)` of a vector: the dense diagonal matrix (padded alike).
     if T === LinearAlgebra.Diagonal && length(args) == 1 && args[1].T isa Type &&

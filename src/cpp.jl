@@ -749,7 +749,8 @@ function _cpp_parameter_type(ctx, v::_CppValue)
 end
 _cpp_parameter_representable(T) =
     (_cpp_label(T) || _cpp_label_column(T)) && _cpp_parameter_representable(_cpp_label_storage(T)) ||
-    T in _CPP_SCALAR_TYPES || T === Vector{String} || T === Vector{Symbol} || T === UnitRange{Int64} || _cpp_exception_info(T) !== nothing ||
+    T in _CPP_SCALAR_TYPES || T === Vector{String} || T === Vector{Symbol} ||
+    T === UnitRange{Int64} || T === Base.OneTo{Int64} || _cpp_exception_info(T) !== nothing ||
     ((T <: Vector || T <: Matrix) && isconcretetype(T) && eltype(T) in _CPP_SCALAR_TYPES) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_cpp_parameter_representable, fieldtypes(T))) ||
     (_record_struct(T) && all(F -> F === Nothing || _cpp_parameter_representable(F), _cpp_record_types(T)))
@@ -3229,6 +3230,8 @@ function _cpp_call(ctx, f, args)
     elseif f === Colon() || f === (:)
         length(args) == 2 || _cpp_error(ctx, "stepped ranges are not translated yet")
         return _CppValue("rk_cpp::range{" * join(_cpp_code.(Ref(ctx), args), ", ") * "}", UnitRange{Int64})
+    elseif f === Base.OneTo || f === Base.OneTo{Int64} || f === Base.oneto
+        return _cpp_oneto(ctx, args)
     elseif f in (zeros, ones, fill)
         if f === fill
             value = _cpp_value(ctx, args[1]); dims = args[2:end]; T = value.T

@@ -96,7 +96,8 @@ emitted.
 A comprehension over several iterators, `[f(i, j) for i in a, j in b]`, is
 Julia's product of the iterators: an array with one axis per iterator, entry
 `[i, j]` the element at both, as Julia gives it (0.1.656 and later). An
-iterator is a range (`1:n`, `eachindex(x)`, `axes(A, d)`) or a vector,
+iterator is a range (`1:n`, `eachindex(x)`, `axes(A, d)`, `Base.OneTo(n)` from
+0.2.158) or a vector,
 `enumerate` or `zip`. The emitted code maps the element once per axis,
 `jax.vmap(jax.vmap(f, in_axes=(None, 0)), in_axes=(0, None))(r, s)`, so every
 entry is computed in one batched operation, not one loop step per row. Typed

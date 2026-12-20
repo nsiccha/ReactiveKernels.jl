@@ -69,8 +69,9 @@ fresh array of zeros of its shape. `size(v)` of a vector is `(length(v),)`,
 and `size(v, d)` is its length for `d == 1`, 1 for a later dimension, and an
 error for `d < 1` (status 3, as for a matrix). `axes(x, d)` of a vector or
 matrix is the range `1:size(x, d)`, its extent and its error `size`'s, and
-`axes(x)` the tuple of those ranges (0.1.618 and later), so a plate, scan or
-loop over `axes(v, 1)` iterates a vector's positions as over `eachindex(v)`.
+`axes(x)` the tuple of those ranges (0.1.618+), so a plate, scan or
+loop over `axes(v, 1)` iterates as over `eachindex(v)`. `Base.OneTo(n)` is
+`1:n` (0.2.158+).
 
 A type test of types known while translating is a constant, as Julia's
 compiler folds it for concrete argument types (0.1.603 and later):

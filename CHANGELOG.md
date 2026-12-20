@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.158
+
+- `cpp_source` translates `Base.OneTo(n)` of an `Int64` as the unit range
+  `1:n` (empty, with the stop 0, for a negative `n`), in loops, plates,
+  `length`, `first`, `last` and indexing. A `Base.OneTo` HAVE, alone or inside
+  a record, crosses the portable record ABI as a `UnitRange` does, by
+  `rk_first` and `rk_last`; endpoints no `Base.OneTo` has (a first other than
+  1, a negative last) return status 1. Both stopped with `CppEmissionError`.
+- `jax_source` translates `Base.OneTo(n)` as `1:n` too: in loops, generators
+  and comprehensions, as a plate's domain, and as a value. It stopped with
+  `JAXEmissionError`; a `Base.OneTo` HAVE already translated.
+
 ## 0.2.157
 
 - A comprehension whose entries read an array of number arrays, such as the rows
