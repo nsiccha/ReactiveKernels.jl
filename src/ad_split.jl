@@ -83,12 +83,12 @@ Base.@nospecializeinfer function _ad_split_body!(memo, @nospecialize(f),
     sizes === nothing && return f
     types = Any[Core.Typeof(getfield(arguments, i)) for i in 1:nfields(arguments)]
     memo === nothing && return _ad_split_body(f, types, active, sizes...)
-    key = (:split, typeof(f), types, sizes)
+    key = (typeof(f), types, sizes)
     @lock memo.lock begin
-        haskey(memo.bodies, key) && return memo.bodies[key]
+        haskey(memo.split, key) && return memo.split[key]
     end
     body = _ad_split_body(f, types, active, sizes...)
-    @lock memo.lock get!(memo.bodies, key, body)
+    @lock memo.lock get!(Returns{Any}(body), memo.split, key)
 end
 
 # The same for a body whose bound values cross as hidden operands `values`:

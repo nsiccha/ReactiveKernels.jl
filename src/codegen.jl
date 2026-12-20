@@ -12246,11 +12246,16 @@ end
 # lookup and insertion for each program's entire operand list. Neither vector
 # is changed after construction.
 const _ExternalizedBodyKey = Tuple{Vector{Int},Vector{Any}}
+# `split` holds the bodies `_ad_split_body!` (ad_split.jl) makes of these, by the
+# body's type, its argument types and the two sizes.
+const _ADSplitBodyKey = Tuple{DataType,Vector{Any},Tuple{Int,Int}}
 struct _ExternalizedBodies
     lock::ReentrantLock
     bodies::Dict{_ExternalizedBodyKey,Any}
+    split::Dict{_ADSplitBodyKey,Any}
 end
-_ExternalizedBodies() = _ExternalizedBodies(ReentrantLock(), Dict{_ExternalizedBodyKey,Any}())
+_ExternalizedBodies() = _ExternalizedBodies(ReentrantLock(), Dict{_ExternalizedBodyKey,Any}(),
+                                            Dict{_ADSplitBodyKey,Any}())
 
 function _externalized_body!(memo::_ExternalizedBodies, @nospecialize(f),
                              positions::Vector{Int}, values::Vector{Any})
