@@ -774,7 +774,6 @@ end
         @test RK._rk_div_by_of(y, exp, u, nothing) == RK._rk_div_by_of(y, exp, u)
     end
 end
-end
 
 # A plate that runs in two copies (a lazy denominator) and computes shared work
 # at its first cell (`log(s)`, which may throw, behind a call with an effect):
@@ -807,6 +806,7 @@ end
 
 @testset "both copies of a plate carry the work of its first cell" begin
     backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
     z = [0.1, -0.2, 0.3]
     groups = [1, 2, 3, 1, 2, 3, 1]
     y = [1.2 + 0.1i for i in 1:7]
@@ -815,47 +815,54 @@ end
                     eachindex(y))
     # d/du of -r^2 exp(-2u) / 2 - u, summed over the cells.
     du(u) = sum(i -> (log(y[i]) - z[groups[i]])^2 * exp(-2u) - 1.0, eachindex(y))
+    # Cells with no residual take the guard's `1.0` at a zero scale, so the
+    # second copy has a finite value, and its slope in `u` is -1 per cell.
+    levels = [1.3, 1.7, 2.1]
+    exact = (-800.0, log.(levels), groups, levels[groups])
+    finite = sum(i -> 800.0 - log(levels[i]), groups)
     for rule in (false, true)
         with_plate_reverse(rule) do
-            k = prepare_nonallocating(lazy_first_cell, 0.3, z, groups, y)
-            ast = string(k.ast)
-            # The case under test: two copies, with work at the first cell.
-            @test occursin("_rk_part_ok", ast) && occursin("plate_first#", ast)
-            ad = prepare_ad(k, backend, 0.3, z, groups, y; active = :u)
-            for u in (-2.0, 0.3, 3.0)
-                @test k(u, z, groups, y) ≈ oracle(u)
-                value, grad = ad_value_and_gradient(ad, u, z, groups, y)
-                @test value ≈ oracle(u)
-                @test grad ≈ du(u)
+            k = prepare(lazy_first_cell)
+            for candidate in (nonallocating ?
+                    (k, prepare_nonallocating(k, 0.3, z, groups, y)) : (k,))
+                ast = string(candidate.ast)
+                # The case under test: two copies, with work at the first cell.
+                @test occursin("_rk_part_ok", ast) && occursin("plate_first#", ast)
+                ad = prepare_ad(candidate, backend, 0.3, z, groups, y; active = :u)
+                for u in (-2.0, 0.3, 3.0)
+                    @test candidate(u, z, groups, y) ≈ oracle(u)
+                    value, grad = ad_value_and_gradient(ad, u, z, groups, y)
+                    @test value ≈ oracle(u)
+                    @test grad ≈ du(u)
+                end
+                @test candidate(800.0, z, groups, y) ≈ oracle(800.0)
+                # The scale is zero: the second copy runs.
+                @test candidate(-800.0, z, groups, y) == oracle(-800.0) == -Inf
+                @test first(ad_value_and_gradient(ad, -800.0, z, groups, y)) == -Inf
+                @test candidate(exact...) ≈ finite
+                value, grad = ad_value_and_gradient(ad, exact...)
+                @test value ≈ finite
+                @test grad ≈ -7.0
             end
-            @test k(800.0, z, groups, y) ≈ oracle(800.0)
-            # The scale is zero: the second copy runs, and the value is -Inf.
-            @test k(-800.0, z, groups, y) == oracle(-800.0) == -Inf
-            @test first(ad_value_and_gradient(ad, -800.0, z, groups, y)) == -Inf
-            # Cells with no residual then take the guard's `1.0`, so the second
-            # copy has a finite value, and its slope in `u` is -1 per cell.
-            levels = [1.3, 1.7, 2.1]
-            exact = (-800.0, log.(levels), groups, levels[groups])
-            expected = sum(i -> 800.0 - log(levels[i]), groups)
-            @test k(exact...) ≈ expected
-            value, grad = ad_value_and_gradient(ad, exact...)
-            @test value ≈ expected
-            @test grad ≈ -7.0
         end
     end
 end
 
 @testset "both copies of a two-axis plate carry the work of one axis" begin
+    nonallocating = Base.get_extension(RK, :ReactiveKernelsMutatingFunctionsExt) !== nothing
     a = [1.3, 1.7, 2.1]
     b = [1.1 1.9]
-    k = prepare_nonallocating(lazy_two_axes, 0.3, a, b)
-    @test occursin("_rk_part_ok", string(k.ast))
     oracle(u) = sum(-0.5 * ((log(x) - log(y)) / exp(u))^2 - u for x in a, y in b)
-    for u in (-2.0, 0.3, 3.0, 800.0)
-        @test k(u, a, b) ≈ oracle(u)
+    k = prepare(lazy_two_axes)
+    for candidate in (nonallocating ? (k, prepare_nonallocating(k, 0.3, a, b)) : (k,))
+        @test occursin("_rk_part_ok", string(candidate.ast))
+        for u in (-2.0, 0.3, 3.0, 800.0)
+            @test candidate(u, a, b) ≈ oracle(u)
+        end
+        # The scale is zero: the second copy runs. Cells with no residual take
+        # the guard's `1.0`, so their value is finite.
+        @test candidate(-800.0, a, b) == oracle(-800.0) == -Inf
+        @test candidate(-800.0, fill(1.3, 3), fill(1.3, 1, 2)) ≈ 6 * 800.0
     end
-    # The scale is zero: the second copy runs. Cells with no residual take the
-    # guard's `1.0`, so their value is finite.
-    @test k(-800.0, a, b) == oracle(-800.0) == -Inf
-    @test k(-800.0, fill(1.3, 3), fill(1.3, 1, 2)) ≈ 6 * 800.0
+end
 end
