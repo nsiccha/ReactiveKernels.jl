@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.190
+
+- In `prepare_nonallocating`, plate cells can reuse storage for a dense
+  array scaled by a number (`a * row`, `row * a`, `row / a` or `a \ row`)
+  and for a broadcast through a callable input such as `f.(row)`.
+  In particular, `row / a` now works for rows of different lengths,
+  including empty rows, where it could throw a `DimensionMismatch`.
+
 ## 0.2.189
 
 - In `prepare_nonallocating`, a call through a HAVE port whose static type is

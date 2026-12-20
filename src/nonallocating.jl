@@ -1496,6 +1496,8 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         reduced = _decompose_singleton_reduction(ctx, rawargs[1])
         reduced !== nothing && return reduced
     end
+    scaled = _decompose_scalar_array(ctx, f, rawargs, false)
+    scaled === nothing || return scaled
     decomposed = _decompose_arguments(ctx, rawargs, false)
     decomposed === nothing && return nothing
     args, types = decomposed
@@ -2681,22 +2683,48 @@ end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, base::Symbol, rawargs,
                               allow_lazy_broadcast::Bool)
-    haskey(ctx.argmap, base) && return nothing
+    haskey(ctx.argmap, base) &&
+        return _decompose_argument_broadcast(ctx, base, rawargs, allow_lazy_broadcast)
     rf = _nonalloc_resolve_function(ctx.mod, base)
     rf === nothing && return nothing
     _decompose_broadcast(ctx, rf[1], rf[2], rawargs, allow_lazy_broadcast;
                          literal_power = _kernel_literal_power(base, rawargs))
 end
 
-function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
+# A callable the cell receives (`f.(x)` over a plate operand `f`, as RKPPL
+# passes a captured helper into a cell) broadcasts as a constant function does:
+# the operand is the broadcast's function and its type types the result. Before,
+# such a broadcast left the whole statement to one opaque call, which allocated
+# its result, and every array it built, in every cell.
+function _decompose_argument_broadcast(ctx::_FusedDecomposition, base::Symbol,
+                                       rawargs, allow_lazy_broadcast::Bool)
+    F = get(ctx.argtypes, base, Any)
+    F isa DataType && isconcretetype(F) &&
+        !(F <: Union{Number,AbstractArray,Tuple,NamedTuple,Type}) || return nothing
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    d = _decompose_broadcast(ctx, nothing, ctx.argmap[base], rawargs,
+                             allow_lazy_broadcast; ftype = F)
+    if d !== nothing
+        T = allow_lazy_broadcast ? _static_type(Base.Broadcast.materialize, d[2]) : d[2]
+        isconcretetype(T) && return d
+    end
+    resize!(ctx.stmts, marks[1])
+    resize!(ctx.ops, marks[2])
+    resize!(ctx.caches, marks[3])
+    nothing
+end
+
+function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
                               rawargs, allow_lazy_broadcast::Bool;
-                              literal_power::Bool = false)
+                              literal_power::Bool = false,
+                              ftype = _nonalloc_constant_type(f))
     exponent_type = literal_power ? typeof(Val(rawargs[2])) : nothing
     if literal_power
         rawargs = Any[fref, rawargs[1],
             Expr(:call, GlobalRef(Base, :Val), rawargs[2])]
         f = Base.literal_pow
         fref = GlobalRef(Base, :literal_pow)
+        ftype = _nonalloc_constant_type(f)
     end
     args = Any[]
     types = Any[]
@@ -2718,12 +2746,13 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref::GlobalRef,
     if twin !== nothing && _vector_safe_broadcast(types)
         f = getglobal(@__MODULE__, twin)
         fref = GlobalRef(@__MODULE__, twin)
+        ftype = _nonalloc_constant_type(f)
         # Whether its loop folds (`_materialize_direct!`), read before it runs.
         _vector_folds()
     end
     bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
               fref, args...)
-    BT = _static_type(Base.Broadcast.broadcasted, _nonalloc_constant_type(f), types...)
+    BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
     isconcretetype(T) && isbitstype(T) &&
@@ -2736,8 +2765,18 @@ end
 # its elementwise negation (`broadcast_preserving_zero_d(-, A)`), so inside
 # the enclosing broadcast an operand `-A`, as in `log1pexp.(-x)`, reads the
 # same values as `.-A`: it joins the broadcast lazily instead of materializing
-# a negated copy on every call. Every other operand decomposes as before.
+# a negated copy on every call. A product or quotient of an array and a number
+# (`_scalar_array_op`), as in `exp.(c * x)`, joins it the same way. Every
+# other operand decomposes as before.
 function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
+    if raw isa Expr && raw.head === :call && length(raw.args) == 3 &&
+       !(raw.args[1] isa Symbol && haskey(ctx.argmap, raw.args[1]))
+        rf = _nonalloc_resolve_function(ctx.mod, raw.args[1])
+        if rf !== nothing
+            d = _decompose_scalar_array(ctx, rf[1], raw.args[2:3], true)
+            d === nothing || return d
+        end
+    end
     if raw isa Expr && raw.head === :call && length(raw.args) == 2 &&
        raw.args[1] === :-
         rf = _nonalloc_resolve_function(ctx.mod, :-)
@@ -2759,6 +2798,81 @@ function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
         end
     end
     _decompose(ctx, raw, true)
+end
+
+# Base's product or quotient of an array and a number, `a * x`, `x * a`,
+# `x / a` or `a \ x`, is that array's elementwise broadcast: the generic
+# method is `broadcast_preserving_zero_d(op, ...)`, which for an array of rank
+# one or more is `materialize(broadcasted(op, ...))`. The operation (`*`, `/`
+# or `\`) when that generic method is the one arguments of `types` call, else
+# `nothing`: a diagonal matrix, say, keeps its own method. Callers also require
+# the result to be an `Array`, as the broadcast of a range or of an adjoint
+# vector is not.
+function _scalar_array_op(f, types)
+    op = f === _native_mul ? Base.:* : f
+    op === Base.:* || op === Base.:/ || op === Base.:\ || return nothing
+    length(types) == 2 && all(t -> t isa DataType && isconcretetype(t), types) ||
+        return nothing
+    A, B = types
+    generic = if A <: Number && B <: AbstractArray && op !== Base.:/
+        Tuple{Number,AbstractArray}
+    elseif A <: AbstractArray && B <: Number && op !== Base.:\
+        Tuple{AbstractArray,Number}
+    else
+        return nothing
+    end
+    ndims(A <: Number ? B : A) >= 1 || return nothing
+    called = try
+        (f === _native_mul && which(f, Tuple{A,B}) !== which(f, Tuple{Any,Any})) &&
+            return nothing
+        which(op, Tuple{A,B})
+    catch
+        return nothing
+    end
+    called === which(op, generic) ? op : nothing
+end
+
+# Such a call decomposed as the dotted call: a dotted operand, as in
+# `c * (y .- m)`, fuses into the one broadcast, which keeps a buffer of its
+# own, or with `lazy` joins the enclosing broadcast. Each entry is `op` of the
+# number and the operand's entry, as the call computes it. Before, only `*` of
+# two arrays decomposed, so the whole statement ran as one opaque call: in a
+# plate cell a fresh vector per cell (two for `c * (y .- m)`), and a quotient
+# reached the pre-sized `/` destination, which threw once a ragged cell
+# changed the row length. `nothing`, with no step left behind, for any other
+# call.
+function _decompose_scalar_array(ctx::_FusedDecomposition, f, rawargs, lazy::Bool)
+    length(rawargs) == 2 &&
+        (f === Base.:* || f === _native_mul || f === Base.:/ || f === Base.:\) ||
+        return nothing
+    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
+    function rollback()
+        resize!(ctx.stmts, marks[1])
+        resize!(ctx.ops, marks[2])
+        resize!(ctx.caches, marks[3])
+        nothing
+    end
+    # The operands as the call receives them, for the method it calls.
+    decomposed = _decompose_arguments(ctx, rawargs, false)
+    decomposed === nothing && return rollback()
+    op = _scalar_array_op(f, decomposed[2])
+    T = _static_type(f, decomposed[2]...)
+    op !== nothing && T isa DataType && isconcretetype(T) && T <: Array ||
+        return rollback()
+    rollback()
+    opref = GlobalRef(Base, nameof(op))
+    d = _decompose_broadcast(ctx, op, opref, rawargs, lazy)
+    d !== nothing &&
+        (lazy ? _static_type(Base.Broadcast.materialize, d[2]) : d[2]) === T &&
+        return d
+    # An operand that cannot join the broadcast is materialized first.
+    rollback()
+    decomposed = _decompose_arguments(ctx, rawargs, false)
+    decomposed === nothing && return rollback()
+    args, types = decomposed
+    bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), opref, args...)
+    lazy && return (bc, _static_type(Base.Broadcast.broadcasted, typeof(op), types...))
+    (_emit_step!(ctx, _MaterializeStep(), T, bc), T)
 end
 
 # An index a gather step reads: a scalar, range, colon or integer vector
@@ -4056,6 +4170,17 @@ function _nonalloc_step!(prog::_StepProgram, r::Recipe, i::Int,
         if wrap !== nothing
             j = _step!(prog, _row_product_parent, _nonalloc_slot(Vector{eltype(argtypes[1])}))
             return Any[Expr(:(=), lhs, Expr(:call, wrap, _step_call(j, callargs...)))]
+        end
+        # `a * x`, `x / a` and `a \ x` are broadcasts (`_scalar_array_op`). The
+        # in-place layer's `/` and `\` instead require a pre-sized destination,
+        # which a plate cell of another length does not have.
+        scaled = _scalar_array_op(op, argtypes)
+        if scaled !== nothing && T isa DataType && isconcretetype(T) && T <: Array
+            prog.ops[i] = _MaterializeStep()
+            prog.caches[i] = _nonalloc_slot(T)
+            bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
+                      GlobalRef(Base, nameof(scaled)), callargs...)
+            return Any[Expr(:(=), lhs, _step_call(i, bc))]
         end
         if r.op isa _KernelSourceOp && !(r.source isa _NoKernelSource)
             dec = _decompose_fused_recipe!(prog, r, callargs, argtypes, lhs)
