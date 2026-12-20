@@ -4762,11 +4762,17 @@ _plate_range_element(T) = _plate_guard_primitive(T) ? T : Any
 function _plate_contract_value_types(p::Plan; have_types = nothing, checked::Bool = false)
     g = p.graph
     types = Dict{ValueId,Any}()
+    # Index the graph once, and only if a port lacks evidence from its caller.
+    declarations = nothing
     for v in p.have
         cid = canon_id(g, v.id)
-        types[cid] = have_types !== nothing && haskey(have_types, cid) ? have_types[cid] :
-            foldl((T, d) -> typeintersect(T, d.type),
-                  _authored_boundary_declarations(g, v); init = Any)
+        if have_types !== nothing && haskey(have_types, cid)
+            types[cid] = have_types[cid]
+            continue
+        end
+        declarations === nothing && (declarations = _authored_declarations(g))
+        types[cid] = foldl((T, d) -> typeintersect(T, d.type),
+            _authored_boundary_declarations(declarations, g, v); init = Any)
     end
     enforced = checked ? _checked_input_types(p) : nothing
     function input_type(r, v)
@@ -4853,9 +4859,10 @@ end
 # No metadata or representative element participates. Custom broadcast
 # containers keep the unknown result unless their allocation protocol is
 # covered explicitly here.
-function _plate_contract_output_type(op::_AuthoredPlateOp, inputs)
+Base.@nospecializeinfer function _plate_contract_output_type(
+        @nospecialize(op::_AuthoredPlateOp), inputs)
     _all_of(_concrete_value_type, inputs) || return Any
-    atomic = typeof(op).parameters[2]
+    atomic = (typeof(op)::DataType).parameters[2]
     _all_of(enumerate(inputs)) do (i, T)
         i in atomic || ((T <: Union{Number,Array,Base.RefValue,Tuple} ||
                          _plate_contract_range_element(T) !== Any) &&
@@ -4864,7 +4871,7 @@ function _plate_contract_output_type(op::_AuthoredPlateOp, inputs)
     celltypes = Any[_plate_contract_argument_type(T, i in atomic)
                     for (i, T) in enumerate(inputs)]
     _all_of(_concrete_value_type, celltypes) || return Any
-    inner = op.kernel.plan
+    inner = getfield(getfield(op, :kernel), :plan)::Plan
     evidence = Dict(canon_id(inner.graph, v.id) => T for (v, T) in _zip(inner.have, celltypes))
     types = _plate_contract_value_types(inner; have_types = evidence)
     element = get(types, canon_id(inner.graph, only(inner.want).id), Any)
@@ -12073,23 +12080,22 @@ Base.@nospecializeinfer function _externalize_bound_array_call(@nospecialize(f),
         externalize_scalars::Bool = false, body_memo = nothing)
     # Walk the table without a generator or `ntuple` over it: those compile
     # once per table type, so once per program (snag `rkbrmi-start-up-c31e3789`).
-    found = Int[]
+    positions = Int[]
     for index in 1:nfields(constants)
         value = getfield(constants, index)
         value === nothing && continue
         (_has_external_bound_array(value, min_elements) ||
-         externalize_scalars && _has_external_bound_scalar(value)) && push!(found, index)
+         externalize_scalars && _has_external_bound_scalar(value)) && push!(positions, index)
     end
-    isempty(found) && return nothing, ()
-    positions = Tuple(found)
-    values = Tuple(Any[_externalize_bound_value(getfield(constants, index),
-                                                materialize_view_copies)
-                       for index in found])
+    isempty(positions) && return nothing, ()
     entries = Vector{Any}(undef, nfields(constants))
-    for index in 1:nfields(constants)
-        slot = findfirst(==(index), found)
-        entries[index] = slot === nothing ? getfield(constants, index) :
-            _ExternalBoundArraySlot{slot}()
+    for i in eachindex(entries)
+        entries[i] = getfield(constants, i)
+    end
+    values = Vector{Any}(undef, length(positions))
+    for (slot, index) in enumerate(positions)
+        values[slot] = _externalize_bound_value(entries[index], materialize_view_copies)
+        entries[index] = _ExternalBoundArraySlot{slot}()
     end
     stripped = Tuple(entries)
     structured = any(value -> value isa Union{Tuple,NamedTuple} ||
@@ -12098,9 +12104,10 @@ Base.@nospecializeinfer function _externalize_bound_array_call(@nospecialize(f),
         body_memo === nothing ? _externalize_bound_array_body(f, positions, values) :
         _externalized_body!(body_memo, f, positions, values)
     callable = external_body === nothing ? f : external_body
-    external_values = external_body === nothing ? values : _bound_operand_leaves(values)
+    external_values = external_body === nothing ? Tuple(values) :
+        Tuple(Iterators.flatten(_bound_operand_leaves(v) for v in values))
     call = _kernel_new_instance(_ExternalizedBoundArrayCall{
-        typeof(callable),typeof(stripped),typeof(callables),positions,
+        typeof(callable),typeof(stripped),typeof(callables),Tuple(positions),
         external_body !== nothing,length(external_values)},
         (callable, stripped, callables))
     call, external_values
@@ -12230,20 +12237,24 @@ end
 # body depends on the positions and on how each value rebuilds
 # (`_bound_rebuild_expr`), never on the numbers or arrays it reads, so the
 # bindings of one step program share it (`_ADNAProgram`).
+# Keep the fresh position and shape vectors as the key. A tuple key compiled
+# lookup and insertion for each program's entire operand list. Neither vector
+# is changed after construction.
+const _ExternalizedBodyKey = Tuple{Vector{Int},Vector{Any}}
 struct _ExternalizedBodies
     lock::ReentrantLock
-    bodies::Dict{Any,Any}
+    bodies::Dict{_ExternalizedBodyKey,Any}
 end
-_ExternalizedBodies() = _ExternalizedBodies(ReentrantLock(), Dict{Any,Any}())
+_ExternalizedBodies() = _ExternalizedBodies(ReentrantLock(), Dict{_ExternalizedBodyKey,Any}())
 
 function _externalized_body!(memo::_ExternalizedBodies, @nospecialize(f),
-                             positions::Tuple, values::Tuple)
-    key = (positions, map(_bound_value_shape, values))
+                             positions::Vector{Int}, values::Vector{Any})
+    key = (positions, Any[_bound_value_shape(v) for v in values])
     @lock memo.lock begin
         haskey(memo.bodies, key) && return memo.bodies[key]
     end
     body = _externalize_bound_array_body(f, positions, values)
-    @lock memo.lock get!(memo.bodies, key, body)
+    @lock memo.lock get!(Returns{Any}(body), memo.bodies, key)
 end
 
 # How `_bound_rebuild_expr` rebuilds a bound value: its structure and the

@@ -172,11 +172,15 @@ values (`_readonly_value_types`), or `nothing` when it keeps its cell loop. The
 comment at the top of this file states the conditions.
 """
 _plate_batch_plan(p::Plan, r::Recipe, types) = _plate_batch_plan(p, r.op, r.inputs, types)
-function _plate_batch_plan(p::Plan, op::_AuthoredPlateOp, values, types)
-    inner = getfield(op.kernel, :plan)
+Base.@nospecializeinfer function _plate_batch_plan(p::Plan,
+        @nospecialize(op::_AuthoredPlateOp), @nospecialize(values), types)
+    inner = getfield(getfield(op, :kernel), :plan)::Plan
     g, cg = p.graph, inner.graph
     atomic = (typeof(op)::DataType).parameters[2]
-    outer = Any[get(types, canon_id(g, v.id), Any) for v in values]
+    outer = Any[]
+    for v in values
+        push!(outer, get(types, canon_id(g, v.id), Any))
+    end
     length(outer) == length(inner.have) || return nothing
     _all_of(T -> T isa Type && isconcretetype(T), outer) || return nothing
     arguments = Any[_plate_argument_type(T, position in atomic) for (position, T) in enumerate(outer)]

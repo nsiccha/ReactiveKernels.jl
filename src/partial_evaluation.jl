@@ -129,7 +129,8 @@ function _prefix_program(programs, p::Plan, have::Vector{Value}, outputs::Vector
     kernel = @lock programs.lock get(programs.kernels, key, nothing)
     kernel === nothing || return kernel
     kernel = build()
-    @lock programs.lock get!(programs.kernels, key, kernel)
+    # Keep get! from compiling for every generated prefix kernel.
+    @lock programs.lock get!(Returns{Any}(kernel), programs.kernels, key)
 end
 
 # Run only missing producers of the demanded prefix frontier. Returning all

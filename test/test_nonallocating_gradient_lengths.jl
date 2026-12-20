@@ -36,6 +36,11 @@ end
     end
     total = sum(terms)
 end
+weighted(u, data) = sum(u .* data.weights)
+@kernel bound_lengths(u::Vector{Float64}, data, x, scale) = begin
+    terms = u[1] .* x .+ u[2]
+    total::Float64 = weighted(u, data) + scale * sum(abs2.(terms))
+end
 # Its buffered steps read only `u`, whose length does not change.
 @kernel lengths_fixed(u::Vector{Float64}, x::Vector{Float64}) = begin
     v = u .* u .+ 1.0
@@ -88,6 +93,41 @@ function gl_check(kernel, have, points)
         @test gl_gradient_bytes(ad, g, args...) == 0
     end
     @test all(map(===, gl_buffers(k), buffers))
+end
+
+@testset "rebound gradients share the rewritten body and own their buffers" begin
+    RK = ReactiveKernels
+    u = [0.7, -0.3]
+    bindings = ((data = (weights = [2.0, -0.5],), x = [0.1, 0.7], scale = 1.5),
+                (data = (weights = [-1.0, 3.0],), x = [-0.2, 0.1, 0.3], scale = -0.4))
+    saved = deepcopy(bindings)
+    pairs = map(bindings) do bound
+        k = prepare(GL.bound_lengths; have = (:u, :data, :x, :scale), want = :total,
+            bound, exemplars = (u,), _nonallocating = RK._NonallocatingSelection(Returns(true)))
+        k, prepare_ad(k, GL_BACKEND, u; active = :u)
+    end
+    k1, k2 = RK._ad_na_ordered.(first.(pairs))
+    @test k1.ast === k2.ast
+    program = only(values(RK._ad_na_programs(k1.ast).entries))
+    @test only(values(program.externalized.bodies)) !== nothing
+    @test any(c -> c isa Base.RefValue, k1.caches)
+    @test all(a !== b for (a, b) in zip(k1.caches, k2.caches) if a isa Base.RefValue)
+    for i in (1, 2, 1)
+        k, ad = pairs[i]
+        (; data, x, scale) = bindings[i]
+        point = u .+ i
+        y = point[1] .* x .+ point[2]
+        expected = sum(point .* data.weights) + scale * sum(abs2, y)
+        @test k(point) ≈ expected
+        buffers = gl_buffers(k)
+        g = similar(point)
+        value, returned = ad_value_and_gradient!(ad, g, point)
+        @test value ≈ expected
+        @test returned === g
+        @test g ≈ data.weights .+ 2scale .* [sum(y .* x), sum(y)]
+        @test all(map(===, gl_buffers(k), buffers))
+    end
+    @test bindings == saved
 end
 
 @testset "a gradient renews its buffers for new data lengths" begin
