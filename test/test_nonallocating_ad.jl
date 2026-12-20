@@ -76,6 +76,40 @@ end
     end
 end
 
+# A vector result keeps the cell's buffers in nested plate slots that can hold
+# either a vector or nothing. On Julia 1.10, Reverse used to dispatch and box
+# integers when cumsum called resize! on a vector from such a slot.
+@testset "reverse through cumsum in a vector-valued plate cell" begin
+    if isdefined(Enzyme, :has_dogfood_repair) &&
+            Enzyme.has_dogfood_repair(:array_grow_dispatch_free_slots)
+        spec = @kernel cumulative_scores(x::Vector{Float64}, scale::Matrix{Float64},
+                                         rows::Vector{Vector{Float64}}) = begin
+            scores = plate(eachindex(rows), Ref(x), Ref(scale), rows) do i, x, scale, row
+                weights = x .* scale[i, :]
+                share = weights ./ sum(weights)
+                prediction = 4 .* cumsum(share)[1:(length(x) - 1)]
+                -0.5 .* (row .- prediction) .^ 2
+            end
+            total::Float64 = sum(sum, scores)
+            return total
+        end
+        args = (ones(3), [1.0 2.0 1.0; 2.0 1.0 1.0], [[0.0, 4.0], [1.0, 1.0]])
+        kernel = prepare_nonallocating(prepare(spec; want = :total), args...)
+        prepared = prepare_ad(kernel, NA_AD_BACKEND, args...; active = :x,
+                              type_stability = :error)
+        report = ad_derivative_report(prepared, args...)
+        @test any(d -> d.func === typeof(prepared.call) && d.findings !== nothing,
+                  report.derivatives)
+        @test isempty(report.unstable)
+        # Predictions [1, 3] and [2, 3] give row gradients [-0.5, 1, -0.5] and [-2, 0, 2].
+        value, gradient = report.value
+        @test value ≈ -3.5
+        @test gradient ≈ [-2.5, 1.0, 1.5]
+    else
+        @test_skip false # needs Enzyme's repair :array_grow_dispatch_free_slots
+    end
+end
+
 # A gather by an index matrix and the running product beside it are
 # destination steps; the derivative calls neither Base's `cumprod` pass, which
 # native Enzyme differentiates at run time, nor anything else unstable.
