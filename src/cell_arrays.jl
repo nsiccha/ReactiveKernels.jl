@@ -163,8 +163,8 @@ end
 @inline _cell_broadcast_entry(bc, index) = _native_broadcast_wide(bc) ?
     (@inbounds _native_broadcast_getindex(bc, index)) : bc[index]
 # The fused broadcast a composed value computes its entries from: what a
-# non-allocating program materializes into the buffer of a value several
-# statements read (`_nonalloc_store_shared_cells!`).
+# non-allocating program materializes into the buffer of a shared value or
+# a deep broadcast operand (`_nonalloc_store_shared_cells!`).
 @inline _cell_broadcast_recipe(a::_CellBroadcast) = a.broadcast
 
 # The entries of a composed vector at an integer vector or unit range of
@@ -339,7 +339,7 @@ function _cell_broadcast_composable_generator(world::UInt, source, self, bc)
         _cell_broadcast_tree_eltype(bc, world, findings) !== nothing
     _plate_effects_answer(world, source, (:bc,), findings, composable)
 end
-@_custom_generated _cell_broadcast_composable_generator function _cell_broadcast_composable(bc) end
+# ReactiveKernels.jl installs the generated method after the stable helpers.
 
 _cell_array_operand(x) = false
 _cell_array_operand(x::_CellReal) = true
@@ -416,8 +416,10 @@ end
 # bound) had not compiled after 18 minutes under `Pkg.test`'s
 # `--check-bounds=yes`.
 const _CELL_FUSED_OPERAND_DEPTH = 2
-@generated _cell_broadcast_shallow(::_CellBroadcast{T,N,B}) where {T,N,B} =
+_cell_broadcast_fits(@nospecialize(B)) =
     _cell_recipe_depth(B) <= _CELL_FUSED_OPERAND_DEPTH
+@generated _cell_broadcast_shallow(::_CellBroadcast{T,N,B}) where {T,N,B} =
+    _cell_broadcast_fits(B)
 @inline _cell_array_fused(x) = x
 @inline _cell_array_fused(r::Base.RefValue{T}) where {T} =
     Base.issingletontype(T) ? _CellSingletonRef{T}(r[]) : r
@@ -837,26 +839,26 @@ function _cell_array_child(x)
     x
 end
 
-# The bare names an authored argument check reads.
-function _cell_array_checked_names!(out, ex::Expr)
-    _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
-        length(ex.args) >= 3 && _cell_array_authored_check(ex.args[2]) || return out
-    for a in ex.args[3:end]
+# Bare operands following a call's function, check or marker argument.
+function _cell_array_operand_names!(out, ex::Expr)
+    for i in 3:length(ex.args)
+        a = ex.args[i]
         a isa Symbol && push!(out, a)
     end
     out
 end
 
+# The bare names an authored argument check reads.
+function _cell_array_checked_names!(out, ex::Expr)
+    _cell_array_function(first(ex.args)) in (_input_check, _cell_array_input_check) &&
+        length(ex.args) >= 3 && _cell_array_authored_check(ex.args[2]) || return out
+    _cell_array_operand_names!(out, ex)
+end
+
 function _cell_array_elementwise_operands!(out, ex::Expr)
     fn = _cell_array_function(first(ex.args))
-    if fn === _native_broadcasted || fn === Base.Broadcast.broadcasted
-        for a in ex.args[3:end]
-            a isa Symbol && push!(out, a)
-        end
-    elseif fn === _authored_plate_marker
-        for a in ex.args[3:end]
-            a isa Symbol && push!(out, a)
-        end
+    if fn === _native_broadcasted || fn === Base.Broadcast.broadcasted || fn === _authored_plate_marker
+        _cell_array_operand_names!(out, ex)
     elseif fn === _plate_vector_sum
         # The vector a cell's scalar sum reads entry by entry.
         last(ex.args) isa Symbol && push!(out, last(ex.args))

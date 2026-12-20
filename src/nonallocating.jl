@@ -4332,10 +4332,16 @@ function _nonalloc_cache_reads!(slots::Set{Int}, node)
 end
 
 # A lazy cell array (`_cell_array_broadcast`, `_lower_cell_arrays_native`)
-# computes an entry each time something reads it. Read by one statement, that
-# is once per entry, and staying lazy saves the store. Read by more, each
-# reader computes every entry again, gathers included: BRM's one-formula
-# predictor `eta = .+(a, b[g, 1], field[pos], m, d)`, read by the buffered
+# computes an entry each time something reads it. A shallow operand joins
+# its reader's broadcast, saving a store. A deeper operand cannot join:
+# a materializing reader makes a fresh array (`_cell_array_stored_operand`),
+# and a lazy reader nests the two recipes' getindex calls, which can box
+# both recipes at every entry. Give that operand its own step even for one
+# reader. Keep direct entry reads (e.g. by a plate) lazy.
+#
+# With multiple readers, each computes every entry again, gathers included.
+# BRM's one-formula predictor `eta = .+(a, b[g, 1], field[pos], m, d)`,
+# read by the buffered
 # inverse link `mu = logistic.(eta)` and by the stable complement
 # `_rk_one_minus_of.(1, logistic, eta)` of the likelihood plate, ran its sum
 # and both gathers twice per row (snag fused-row-operan-f914f8a0). Such a value
@@ -4344,8 +4350,7 @@ end
 # total arithmetic over dense floating storage (`_cell_array_operand`), so
 # computing all of them up front raises nothing a reader would not have
 # raised. The buffer is filled from the value's own fused recipe (its
-# `broadcast`), so an operand that is itself a deeper recipe is read entry by
-# entry there too, not stored first. The readers are counted after the stable
+# `broadcast`). The readers are counted after the stable
 # rewrites, which can add one (the complement above reads through `mu`'s
 # buffer to `eta`), and through plain aliases. A plate's axis marker
 # (`##plate_axis`, `_lower_authored_plate_native!`) is not a reader: it gives
@@ -4359,11 +4364,17 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
                                        body::Expr)
     statements = body.args
     assigned = Dict{Symbol,Int}()
+    operands = Set{Symbol}()
+    _index_run_visit(body) do ex
+        ex.head === :call && _rw_is_broadcasted(_cell_array_function(first(ex.args))) &&
+            _cell_array_operand_names!(operands, ex)
+    end
     for stmt in statements
         name = _assignment_symbol(stmt)
         name === nothing && continue
         assigned[name] = get(assigned, name, 0) + 1
     end
+    stored = false
     for (i, stmt) in enumerate(statements)
         name = _assignment_symbol(stmt)
         name === nothing && continue
@@ -4371,6 +4382,12 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
         assigned[name] == 1 && Meta.isexpr(rhs, :call, 2) &&
             rhs.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) || continue
         T = get(types, name, Any)
+        # A preceding store can make this recipe shallow again. Propagate
+        # its shorter type through the chain, including plain aliases.
+        if stored
+            inferred = _nonalloc_expr_type(types, rhs, prog.ops)
+            inferred isa DataType && isconcretetype(inferred) && (T = inferred)
+        end
         T isa DataType && T <: _CellBroadcast && isconcretetype(T) && ndims(T) == 1 &&
             eltype(T) in (Float32, Float64) && !_nonalloc_wide_type(T.parameters[3]) ||
             continue
@@ -4390,15 +4407,22 @@ function _nonalloc_store_shared_cells!(prog::_StepProgram, types::Dict{Symbol,An
                 push!(aliases, k); push!(names, alias); grew = true
             end
         end
-        readers = 0
-        for (k, other) in enumerate(statements)
-            k == i || k in aliases || (readers += _nonalloc_entry_reads(other, names))
+        if isdisjoint(names, operands) || _cell_broadcast_fits(T.parameters[3])
+            for n in names
+                types[n] = T
+            end
+            readers = 0
+            for (k, other) in enumerate(statements)
+                k == i || k in aliases || (readers += _nonalloc_entry_reads(other, names))
+                readers >= 2 && break
+            end
+            readers >= 2 || continue
         end
-        readers >= 2 || continue
         A = Array{eltype(T),1}
         j = _step!(prog, _MaterializeStep(), _nonalloc_slot(A))
         statements[i] = Expr(:(=), name, _step_call(j,
             Expr(:call, GlobalRef(@__MODULE__, :_cell_broadcast_recipe), rhs)))
+        stored = true
         for n in names
             types[n] = A
         end
@@ -5021,7 +5045,7 @@ function _nonalloc_numeric_broadcast(leaf, ex, @nospecialize(ops))
     length(ex.args) >= 3 || return false
     f = _nonalloc_callee(ex.args[2], ops)
     f isa _NativeBroadcastArithmetic ||
-        (length(ex.args) == 3 && (f === sin || f === cos)) || return false
+        (length(ex.args) == 3 && (f === sin || f === cos || f === exp)) || return false
     _all_of(a -> _nonalloc_numeric_broadcast(leaf, a, ops), @view ex.args[3:end])
 end
 
@@ -5270,8 +5294,8 @@ function _nonallocating_program(p::Plan; have_types = nothing,
         end
     end
     # After the rewrites, which can add a reader (a stable complement reads
-    # the operand of a buffered `mu = logistic.(eta)`): a lazy value read by
-    # more than one statement fills a buffer once.
+    # the operand of a buffered `mu = logistic.(eta)`), store shared values
+    # and broadcast operands too deep to fuse.
     _nonalloc_store_shared_cells!(prog, types, body)
     # A value the native lowering never materializes (a summed plate, a scan
     # streamed into its plate, a row computed in a cell) leaves its lane unused.

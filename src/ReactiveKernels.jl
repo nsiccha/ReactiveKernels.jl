@@ -108,6 +108,10 @@ include("stable_rewrites.jl")
 include("symmetric_eigen_rules.jl")
 include("affine_logistic.jl")
 include("shared_softplus.jl")
+# A generator sees the methods available when its generated method is defined.
+# When loading from source it needs the operand and return types registered by
+# stable_rewrites.jl and shared_softplus.jl to keep their broadcasts lazy.
+@_custom_generated _cell_broadcast_composable_generator function _cell_broadcast_composable(bc) end
 include("shared_expm1.jl")
 include("vector_log.jl")
 include("vector_cells.jl")
