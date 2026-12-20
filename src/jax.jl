@@ -10909,6 +10909,19 @@ function _jax_named_lowered_call(ctx::_JaxContext, f, args::Vector{_PyVal})
         return nothing
     end
     length(infos) == 1 || return nothing
+    # A lowered dispatcher can pass the callable, its arguments and its
+    # scalar result to an adapter. A contextual helper closes over these
+    # inputs. If its entire body returns the result, keep the expression
+    # visible to proofs such as _jax_map_sign. Check the selected overload
+    # and allow only the empty statements left by e.g. @inline.
+    if !isempty(_JAX_LOWERING_STACK) && any(a -> a.T isa _JaxCallable, args) &&
+       any(_jax_contextual_value, args) && _jax_is_scalar(last(args).T)
+        code = only(infos).code
+        ret = last(code)
+        ret isa Core.ReturnNode && isdefined(ret, :val) &&
+            ret.val === Core.SlotNumber(length(args) + 1) &&
+            all(isnothing, @view code[1:end-1]) && return last(args)
+    end
     emit(inner, arguments) = _jax_lowered_call(inner, f, arguments)
     inline() = _jax_lowered_call(ctx, f, args)
     _jax_named_function_call(ctx, f, names, args, ctx.source_module, emit, inline,

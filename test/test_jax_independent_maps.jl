@@ -70,6 +70,63 @@ end
         end
     end
 end
+
+# The dispatcher calls a result adapter after the operation. Only a
+# pass-through method leaves the comparison and its scalar prefix intact.
+struct MapScope{M} end
+@inline adapt_result(::MapScope, ::F, args::Tuple, value) where {F} = value
+adapt_result(::MapScope{:invert}, f, args::Tuple, value::Bool) = !value
+function dispatched(::Val{op}, scope::MapScope, args...) where {op}
+    f = getglobal(Base, op)
+    adapt_result(scope, f, args, f(args...))
+end
+@traceable function dispatched_map(table, a, scope)
+    y = fill(a, length(table))
+    for i in 1:length(table)
+        x = table[i]
+        p = dispatched(Val{:*}(), MapScope{:plain}(), x, a)
+        if dispatched(Val{:>}(), scope, x, 0.0)
+            y[i] = p + a
+        elseif dispatched(Val{:<}(), MapScope{:plain}(), x, 0.0)
+            y[i] = -p
+        end
+    end
+    y
+end
+@kernel function dispatched_total(a::Float64, table::Vector{Float64})
+    y = dispatched_map(table, a, MapScope{:plain}())
+    total = sum(y)
+    return total
+end
+@kernel function inverted_total(a::Float64, table::Vector{Float64})
+    y = dispatched_map(table, a, MapScope{:invert}())
+    total = sum(y)
+    return total
+end
+
+@testset "A dispatcher's scalar result adapter preserves sign groups only when transparent" begin
+    have = (:a, :table)
+    src = jax_source(dispatched_total; have, want=:total, data=(:table,))
+    other = jax_source(inverted_total; have, want=:total, data=(:table,))
+    @test occursin("_rk_sign_groups", string(src))
+    @test !occursin("_rk_sign_groups", string(other))
+    @test string(jax_source(dispatched_total; have, want=:total, data=(table=[1., -2.],))) ==
+          string(jax_source(dispatched_total; have, want=:total, data=(table=zeros(64),)))
+    if rk_jax_available()
+        native = prepare(dispatched_total; have, want=:total)
+        for t in (Float64[], [3., -2., 0., -0., NaN], [1., 2.], [-3., -1.])
+            r = rk_jax_evaluate(src, :kernel, (1.5, t); prepare=:arguments, grad=:joint)
+            @test r.value == r.joint_value == native(1.5, t)
+            # This map is linear in a, including the untouched slots.
+            @test r.grad == native(1.0, t)
+        end
+        t = [2., -4., 0.]
+        r = rk_jax_evaluate(other, :kernel, (1.5, t); prepare=:arguments, grad=:joint)
+        @test r.joint_value == sum(dispatched_map(t, 1.5, MapScope{:invert}()))
+        @test r.grad == sum(dispatched_map(t, 1.0, MapScope{:invert}()))
+    end
+end
+
 @traceable function copy_corner(x, a)
     out = fill(a, size(x, 1), size(x, 2))
     for i in 1:size(x, 1)
