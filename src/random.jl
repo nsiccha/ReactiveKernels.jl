@@ -8,10 +8,10 @@
 # counter, each split into its high and low 32-bit words, to two output words,
 # joined high word first. The block comes from established implementations:
 # Random123.jl natively, a transcription of D. E. Shaw Research's Random123
-# `threefry.h` in emitted C++ (`src/cpp_random.jl`), and JAX's own
-# `threefry_2x32`, its default generator, in `jax_source`
-# (`src/jax_random.jl`). The tests check all three against Random123's
-# known-answer vectors.
+# `threefry.h` in emitted C++ (`src/cpp_random.jl`) and emitted JavaScript
+# (`src/js_random.jl`), and JAX's own `threefry_2x32`, its default generator,
+# in `jax_source` (`src/jax_random.jl`). The tests check all four against
+# Random123's known-answer vectors.
 #
 # `random_fold` and `random_uniform` are the two primitives each backend
 # translates; the normal and Bool draws and the vector fills are recorded
@@ -59,8 +59,8 @@ random_fold(key::Integer, data::Integer) = _random_bits(key, data) % Int64
 A uniform draw on the open interval (0, 1), a pure function of the 64-bit
 `key` and `counter`: the top 52 bits `m` of one Threefry2x32-20 block give
 `(m + 1/2) / 2^52`, from `2^-53` to `1 - 2^-53`. Every value is exact, so
-native Julia, `cpp_source` and `jax_source` return the same `Float64` for the
-same key and counter.
+native Julia, `cpp_source`, `jax_source` and `js_source` return the same
+`Float64` for the same key and counter.
 
 Different counters under one key, and different keys, give independent draws;
 the same key and counter always give the same draw. A kernel that needs `n`
@@ -74,8 +74,6 @@ draws reads `n` distinct counters, or folds a label into its key with
     z = random_normal(key, 1)
 end
 ```
-
-`js_source` does not translate the random functions yet.
 """
 random_uniform(key::Integer, counter::Integer) = _random_unit(_random_bits(key, counter))
 
@@ -133,14 +131,16 @@ the inverse normal distribution function (Wichura's AS 241, as R's `qnorm`)
 of [`random_uniform(key, counter)`](@ref random_uniform). One counter gives
 one normal, so a run can be split or resumed at any counter.
 
-`cpp_source` and `jax_source` evaluate the same arithmetic. In C++, a draw
-whose uniform lies within 0.425 of 1/2 (about 85% of them) uses only products,
-sums and one division and agrees bit for bit where the compiler does not fuse
-a multiply and an add. GCC and Clang both fuse by default in C++ when the target
-has fused multiply-add instructions (arm64, or x86-64 with `-march=native`), so
-compile with `-ffp-contract=off`; baseline x86-64 has none. The other draws also
-call `log` and `sqrt`, whose last bit can differ between math libraries. XLA fuses multiply-adds where the
-processor has them, so `jax_source` normals agree to rounding.
+`cpp_source`, `jax_source` and `js_source` evaluate the same arithmetic. In
+C++ and JavaScript, a draw whose uniform lies within 0.425 of 1/2 (about 85%
+of them) uses only products, sums and one division and agrees bit for bit
+where the compiler does not fuse a multiply and an add (JavaScript never
+fuses). GCC and Clang both fuse by default in C++ when the target has fused
+multiply-add instructions (arm64, or x86-64 with `-march=native`), so compile
+with `-ffp-contract=off`; baseline x86-64 has none. The other draws also call
+`log` and `sqrt`, whose last bit can differ between math libraries. XLA fuses
+multiply-adds where the processor has them, so `jax_source` normals agree to
+rounding.
 """
 @_record_source random_normal(key, counter) = _random_normal_quantile(random_uniform(key, counter))
 
@@ -233,9 +233,9 @@ InverseGamma(`shape`, `scale`), and `2 * random_gamma(key, counter, nu / 2)` is
 a chi-squared draw with `nu` degrees of freedom.
 
 A NaN shape gives NaN. A shape that is not positive, or is infinite, throws a
-`DomainError`, in emitted code too. `cpp_source` and `jax_source` translate
-it with the same counters, so they draw the native value to rounding: see the
-guide's Gamma draws section for when a last bit can differ.
+`DomainError`, in emitted code too. `cpp_source`, `jax_source` and `js_source`
+translate it with the same counters, so they draw the native value to rounding:
+see the guide's Gamma draws section for when a last bit can differ.
 """
 @_record_source function random_gamma(key, counter, shape)
     a = float(shape)

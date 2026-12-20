@@ -1,11 +1,12 @@
 module RandomDrawTests
 
 # Counter-based random draws (`src/random.jl`; snag portable-cpp-rng-bcd9879c,
-# user decision 1f5aydo): one Threefry2x32-20 block per draw, the same bits
-# natively, in emitted C++ (both runtimes) and in `jax_source`.
+# user decision 1f5aydo; JS support snag planned-a-browse-624479bf): one
+# Threefry2x32-20 block per draw, the same bits natively, in emitted C++ (both
+# runtimes), in `jax_source`, and in `js_source`.
 
 using ReactiveKernels, Test, Libdl, SpecialFunctions, Statistics
-using ReactiveKernels: cpp_source, cpp_header, JAXEmissionError
+using ReactiveKernels: cpp_source, cpp_header, JAXEmissionError, JSEmissionError, js_source, js_run
 include(joinpath(@__DIR__, "jax_python.jl"))
 
 # Random123's known-answer vectors for Threefry2x32 with 20 rounds
@@ -393,20 +394,227 @@ close_normal(emitted, key, counter) = isapprox(emitted, random_normal(key, count
                                              float_type = Float32)
     # A JAX array's length is static: a fill counted by a runtime integer has none.
     @test_throws JAXEmissionError jax_source(random_tapes; have = (:seed, :start, :count), want = :normals_a)
-    # Not translated yet; the refusal names the draw, not the native internals.
-    js_error = try
-        ReactiveKernels.js_source(random_draw_kernel; have = (:key, :counter), want = :z)
-        nothing
-    catch e
-        e
-    end
-    @test js_error isa ReactiveKernels.JSEmissionError
-    @test occursin("`random_uniform` and the other random draws have no JavaScript translation", sprint(showerror, js_error))
-    @test_throws ReactiveKernels.JSEmissionError ReactiveKernels.js_source(random_gamma_kernel;
-        have = (:key, :counter, :shape), want = :g)
     @test_throws JAXEmissionError jax_source(random_gamma_count; have = (:seed, :start, :count, :shape),
                                              want = :gammas)
     rk_jax_available() || @test_skip "RK_JAX_PYTHON names no Python with jax"
+end
+
+# Generic sequential forward simulation (scan inside plate): each step draws
+# a Bernoulli event and a 3-level ordinal value from keyed uniforms, feeding
+# the streak back into the next step's probability.
+@kernel seq_ensemble(seed::Int64, n_paths::Int64, n_steps::Int64, base_p::Float64) = begin
+    paths = plate(1:n_paths) do path_idx
+        path_key = random_fold(seed, path_idx)
+        scan(1:n_steps; init = 0) do streak, step_idx
+            step_key = random_fold(path_key, step_idx)
+            p = min(0.95, base_p + 0.05 * streak)
+            event = random_uniform(step_key, 0) < p
+            u_ord = random_uniform(step_key, 1)
+            level = event ? (u_ord < 0.5 ? 1 : (u_ord < 0.85 ? 2 : 3)) : 0
+            next_streak = event ? streak + 1 : 0
+            (next_streak, level)
+        end
+    end
+end
+
+@kernel plain_js_kernel(x::Float64) = begin
+    y = x + 1.0
+end
+@kernel random_gamma_int_shape(key::Int64, counter::Int64, shape::Int64) = begin
+    g = random_gamma(key, counter, shape)
+end
+
+@kernel random_js_extras(seed::Int64, n::Int64) = begin
+    # Chained folds, literal keys, static Int32/UInt32/UInt64 literals,
+    # comparisons, Float64 conversion, and broadcast over folded keys.
+    k1 = random_fold(seed, 1)
+    k2 = random_fold(k1, 2)
+    u_chain = random_uniform(k2, 0)
+    u_lit = random_uniform(random_fold(2026, 1), Int32(-1))
+    u_u32 = random_uniform(k1, UInt32(7))
+    u_u64 = random_uniform(0x13198a2e03707344, 0x243f6a8885a308d3)
+    same_k = k1 == random_fold(seed, 1)
+    zero_k = k1 == 0
+    kf = Float64(k1)
+    ks = random_fold.(seed, 1:n)
+    us = random_uniform.(ks, 0)
+end
+
+@kernel random_js_bad_arith(seed::Int64) = begin
+    x = random_fold(seed, 1) + 1
+end
+@kernel random_js_bad_len(seed::Int64) = begin
+    v = zeros(random_fold(seed, 1))
+end
+@kernel random_js_bad_idx(seed::Int64, v::Vector{Float64}) = begin
+    x = v[random_fold(seed, 1)]
+end
+@kernel random_js_bad_bc(seed::Int64, n::Int64) = begin
+    ys = random_fold.(seed, 1:n) .+ 1
+end
+@kernel random_js_bad_type(x::Float64) = begin
+    u = random_uniform(x, 0)
+end
+@kernel random_js_bad_scan(seed::Int64, n::Int64) = begin
+    out = scan(1:n; init = seed) do carry, i
+        bad = carry + 1
+        (random_fold(carry, i), bad)
+    end
+end
+
+js_arg(x::Int64) = -(Int64(1) << 53) <= x <= (Int64(1) << 53) ? x : BigInt(x)
+
+@testset "js_source draws the native numbers" begin
+    fold_src = js_source(random_fold_kernel; have = (:key, :data), want = :folded, name = :fold)
+    draw_src = js_source(random_draw_kernel; have = (:key, :counter), want = (:u, :z, :b), name = :draw)
+    tapes_src = js_source(random_tapes; have = (:seed, :start, :count),
+                          want = (:normals_a, :uniforms_a, :uniforms_b, :normals_b), name = :tapes)
+    gamma_src = js_source(random_gamma_kernel; have = (:key, :counter, :shape), want = :g, name = :gamma)
+    gammas_src = js_source(random_gamma_count; have = (:seed, :start, :count, :shape), want = :gammas, name = :gammas)
+
+    # Random123's BSD notice is emitted once per module that draws, never in modules without draws.
+    for s in (fold_src, draw_src, tapes_src, gamma_src, gammas_src)
+        @test occursin("RK_JS_THIRD_PARTY_NOTICE", s) && occursin("D. E. Shaw Research", s)
+        @test count("function _rk_threefry2x32", s) == 1
+    end
+    plain_src = js_source(plain_js_kernel; have = (:x,), want = :y)
+    @test !occursin("RK_JS_THIRD_PARTY_NOTICE", plain_src) && !occursin("_rk_threefry2x32", plain_src)
+
+    # Non-key operations on 64-bit BigInt keys and unsupported argument types raise JSEmissionError.
+    @test_throws JSEmissionError js_source(random_js_bad_arith; have = (:seed,), want = :x)
+    @test_throws JSEmissionError js_source(random_js_bad_len; have = (:seed,), want = :v)
+    @test_throws JSEmissionError js_source(random_js_bad_idx; have = (:seed, :v), want = :x)
+    @test_throws JSEmissionError js_source(random_js_bad_bc; have = (:seed, :n), want = :ys)
+    @test_throws JSEmissionError js_source(random_js_bad_type; have = (:x,), want = :u)
+    @test_throws JSEmissionError js_source(random_js_bad_scan; have = (:seed, :n), want = :out)
+
+    if ReactiveKernels._js_default_node() === nothing
+        @test_skip "no node on the PATH"
+    else
+        # Random123 known-answer vectors (including the 64-bit digits-of-pi vector via BigInt).
+        kat_cases = [(js_arg(as_key(kat.key)), js_arg(as_key(kat.counter))) for kat in KNOWN_ANSWERS]
+        for (kat, fo, dr) in zip(KNOWN_ANSWERS, js_run(fold_src, :fold, kat_cases), js_run(draw_src, :draw, kat_cases))
+            @test fo.error === nothing && fo.value === as_key(kat.bits)
+            @test dr.error === nothing
+            u, z, b = dr.value
+            @test u === random_uniform(as_key(kat.key), as_key(kat.counter))
+            @test same_normal(z, as_key(kat.key), as_key(kat.counter))
+            @test b === random_bool(as_key(kat.key), as_key(kat.counter))
+        end
+
+        # Full KEYS × COUNTERS grid (crossing sign bit, 2^32, typemin/typemax).
+        grid = [(key, counter) for key in KEYS for counter in COUNTERS]
+        grid_cases = [(js_arg(k), js_arg(c)) for (k, c) in grid]
+        for ((key, counter), fo, dr) in zip(grid, js_run(fold_src, :fold, grid_cases), js_run(draw_src, :draw, grid_cases))
+            @test fo.error === nothing && fo.value === random_fold(key, counter)
+            @test dr.error === nothing
+            u, z, b = dr.value
+            @test u === random_uniform(key, counter)
+            @test same_normal(z, key, counter)
+            @test b === random_bool(key, counter)
+        end
+
+        # Central and tail normals.
+        tail_counters = Int64[]
+        let key = random_fold(3, 0)
+            for c in 0:10_000
+                central(random_uniform(key, c)) || push!(tail_counters, c)
+                length(tail_counters) == 20 && break
+            end
+        end
+        norm_key = random_fold(3, 0)
+        norm_counters = [0:200; tail_counters]
+        norm_cases = [(js_arg(norm_key), c) for c in norm_counters]
+        for (c, dr) in zip(norm_counters, js_run(draw_src, :draw, norm_cases))
+            @test dr.error === nothing
+            @test dr.value[1] === random_uniform(norm_key, c)
+            @test same_normal(dr.value[2], norm_key, c)
+            @test dr.value[3] === random_bool(norm_key, c)
+        end
+
+        # Vector fills with dynamic lengths, negative starts, and both Number and BigInt seeds.
+        tape_cases = [(7, 100, 0), (7, 100, 1), (99, -10, 50), (BigInt(typemin(Int64)), 0, 32)]
+        for (c, o) in zip(tape_cases, js_run(tapes_src, :tapes, tape_cases))
+            seed = Int64(c[1])
+            start, n = c[2], c[3]
+            @test o.error === nothing
+            na, ua, ub, nb = o.value
+            @test ua == random_uniforms(random_fold(seed, 2), start, n)
+            @test ub == random_uniforms(random_fold(seed, 3), start, n)
+            @test all(same_normal(na[i], random_fold(seed, 1), start + i - 1) for i in 1:n)
+            @test all(same_normal(nb[i], random_fold(seed, 4), start + i - 1) for i in 1:n)
+        end
+
+        # Gamma draws across all shapes, NaN, DomainError, and vector fills.
+        # For shape < 1, `exp(log(u) / shape)` amplifies a 1-ULP difference between
+        # V8's `Math.log` and Julia's `Base.log` by `1 / shape`, matching the `1e-13`
+        # tolerance used for `jax_source` below.
+        same_js_gamma(emitted, expected, shape) =
+            emitted == expected || isapprox(emitted, expected; rtol = shape < 1 ? 1e-13 : 1e-14)
+        gamma_grid = [(key, counter, shape) for shape in GAMMA_SHAPES for key in KEYS[1:4] for counter in 0:19]
+        gamma_cases = [(js_arg(k), c, a) for (k, c, a) in gamma_grid]
+        for ((k, c, a), o) in zip(gamma_grid, js_run(gamma_src, :gamma, gamma_cases))
+            @test o.error === nothing && same_js_gamma(o.value, random_gamma(k, c, a), a)
+        end
+        @test isnan(only(js_run(gamma_src, :gamma, [(1, 2, NaN)])).value)
+        for bad_shape in (0.0, -1.0, Inf, -Inf)
+            o = only(js_run(gamma_src, :gamma, [(1, 2, bad_shape)]))
+            @test o.julia_error && o.error == "DomainError" && occursin("needs a finite shape > 0", o.message)
+        end
+        for n in (0, 1, 64)
+            o = only(js_run(gammas_src, :gammas, [(11, -3, n, 0.3)]))
+            @test o.error === nothing
+            @test all(same_gamma.(o.value, random_gammas(random_fold(11, 6), -3, n, 0.3)))
+        end
+        # Integer shape translates too.
+        int_gamma_src = js_source(random_gamma_int_shape; have = (:key, :counter, :shape), want = :g, name = :igamma)
+        o_ig = only(js_run(int_gamma_src, :igamma, [(5, 3, 2)]))
+        @test o_ig.error === nothing && same_gamma(o_ig.value, random_gamma(5, 3, 2))
+
+        # Chained folds, literals, comparisons, Float64 conversion, and folded-key broadcasts.
+        extras_want = (:u_chain, :u_lit, :u_u32, :u_u64, :same_k, :zero_k, :kf, :ks, :us)
+        extras_src = js_source(random_js_extras; have = (:seed, :n), want = extras_want, name = :extras)
+        extras_native = prepare(random_js_extras; have = (:seed, :n), want = extras_want)
+        for (seed, n) in ((2026, 0), (2026, 6), (-42, 4))
+            o = only(js_run(extras_src, :extras, [(seed, n)]))
+            @test o.error === nothing
+            @test o.value == extras_native(seed, n)
+        end
+
+        # Bound seeds (both safe Number and 64-bit folded key) through prepared kernel export.
+        for bkey in (2026, random_fold(2026, 1))
+            bound_k = prepare(random_draw_kernel; have = (:key, :counter), want = (:u, :b),
+                              bound = (; key = bkey))
+            bound_src = js_source(bound_k; name = :bound_draw)
+            for c in (0, 1, -7, 42)
+                o = only(js_run(bound_src, :bound_draw, [(c,)]))
+                @test o.error === nothing && o.value === bound_k(c)
+            end
+        end
+
+        # Sequential day-by-day forward simulation (scan inside plate) matches native bit for bit.
+        ens_src = js_source(seq_ensemble; have = (:seed, :n_paths, :n_steps, :base_p),
+                            want = :paths, name = :simulate)
+        ens_native = prepare(seq_ensemble; have = (:seed, :n_paths, :n_steps, :base_p), want = :paths)
+        # Sizes stay runtime loops (never statically unrolled).
+        @test count("for (let ", ens_src) >= 2
+        for args in ((1, 1, 0, 0.2), (1, 3, 14, 0.15), (2, 4, 30, 0.25), (-99, 2, 20, 0.4))
+            o = only(js_run(ens_src, :simulate, [args]))
+            @test o.error === nothing && o.value == ens_native(args...)
+        end
+        # Changing the seed ("roll again") changes the simulated paths without changing code.
+        @test only(js_run(ens_src, :simulate, [(1, 3, 30, 0.25)])).value !=
+              only(js_run(ens_src, :simulate, [(2, 3, 30, 0.25)])).value
+
+        # Boundary checks: unsafe Number (> 2^53) or out-of-Int64 BigInt refused at _rk_key,
+        # and BigInt refused on non-key Int64 inputs (start/count).
+        bad_unsafe = only(js_run(fold_src, :fold, [(Float64(2)^60, 0)]))
+        @test bad_unsafe.julia_error && bad_unsafe.error == "ArgumentError"
+        bad_wide = only(js_run(fold_src, :fold, [(BigInt(2)^63, 0)]))
+        @test bad_wide.julia_error && bad_wide.error == "ArgumentError"
+        bad_count = only(js_run(tapes_src, :tapes, [(7, BigInt(0), 4)]))
+        @test bad_count.julia_error && bad_count.error == "ArgumentError"
+    end
 end
 
 rk_jax_available() && @testset "jax_source draws: Python parity" begin
