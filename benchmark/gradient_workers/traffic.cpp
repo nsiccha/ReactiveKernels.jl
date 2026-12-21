@@ -2,8 +2,13 @@
 // No trace of addresses or values leaves the process.
 #include <QBDI.h>
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <future>
+#include <poll.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 namespace {
@@ -34,8 +39,7 @@ struct Span {
 
 // One read/write pair for the callback, then n pairs for buffer access
 // volume and n more for the number of distinct buffer bytes touched.
-extern "C" int gradient_traffic(rword callback, const rword *bounds, size_t n,
-                                Bytes *out) try {
+static int trace(rword callback, const rword *bounds, size_t n, Bytes *out) try {
     // QBDI 0.12 cannot preserve AVX-512 registers. A native Julia loop
     // or a library routine such as memmove can use them on these hosts.
     if (__builtin_cpu_supports("avx512f")) return 6;
@@ -98,6 +102,31 @@ extern "C" int gradient_traffic(rword callback, const rword *bounds, size_t n,
         s.count[n].written = std::count(s.writes.begin(), s.writes.end(), true);
     }
     return 0;
+} catch (...) {
+    return 5;
+}
+
+// A blocked native call can't run a Julia timer or another QBDI callback.
+// Never unwind through a suspended allocator or resume a partial gradient.
+extern "C" int gradient_traffic_bounded(rword callback, const rword *bounds,
+                                        size_t n, Bytes *out, int seconds) try {
+    std::promise<void> done;
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    std::thread guard([deadline, ready = done.get_future()] {
+        if (ready.wait_until(deadline) == std::future_status::timeout) {
+            constexpr char msg[] = "incomplete trace: native QBDI timeout, discard this run\n";
+            // Don't wait for a full stderr pipe on the failure path.
+            pollfd err{STDERR_FILENO, POLLOUT, 0};
+            if (poll(&err, 1, 0) > 0 && (err.revents & POLLOUT)) {
+                [[maybe_unused]] auto sent = write(err.fd, msg, sizeof(msg) - 1);
+            }
+            _exit(124);
+        }
+    });
+    int status = trace(callback, bounds, n, out);
+    done.set_value();
+    guard.join();
+    return status;
 } catch (...) {
     return 5;
 }

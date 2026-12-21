@@ -1,15 +1,38 @@
 # Optional, single-caller experiment. See README.md for the build and CPU target.
 include("example.jl")
+import Libdl
 
 const traffic_lib = get(ENV, "RK_TRAFFIC_LIB", "")
 
+# QBDI and its callbacks allocate, even while tracing malloc itself. Keep
+# the helper and all its dependencies in a separate glibc link namespace.
+# Reuse that namespace across sequential traces in this disposable process.
+const traffic_entry = Ref{Ptr{Cvoid}}(C_NULL)
+function load_traffic()
+    traffic_entry[] != C_NULL && return traffic_entry[]
+    # Native Linux x86-64 LM_ID_NEWLM, RTLD_NOW | RTLD_LOCAL. Libdl's
+    # portable flag values are different from the native ones.
+    handle = ccall(:dlmopen, Ptr{Cvoid}, (Clong, Cstring, Cint), -1, abspath(traffic_lib), 2)
+    if handle == C_NULL
+        reason = ccall(:dlerror, Cstring, ())
+        error("cannot isolate QBDI: ", reason == C_NULL ? "dlmopen failed" : unsafe_string(reason))
+    end
+    traffic_entry[] = Libdl.dlsym(handle, :gradient_traffic_bounded)
+end
+
+# Only use a disposable process. The native deadline exits it on a stall.
 function trace_call(w, buffers::NamedTuple)
     Sys.islinux() && Sys.ARCH === :x86_64 || error("this recipe uses Linux x86-64")
+    isinteractive() && error("run the trace in a disposable noninteractive process")
     Threads.nthreads() == BLAS.get_num_threads() == 1 || error("use one caller and serial BLAS")
     isfile(traffic_lib) || error("set RK_TRAFFIC_LIB to the built traffic helper")
+    timeout = tryparse(Cint, get(ENV, "RK_TRAFFIC_TIMEOUT_SECONDS", "120"))
+    !isnothing(timeout) && timeout > 0 || throw(ArgumentError(
+        "RK_TRAFFIC_TIMEOUT_SECONDS must be a positive 32-bit integer"))
     all(x -> x isa Array && isbitstype(eltype(x)), buffers) ||
         throw(ArgumentError("name the dense backing arrays with isbits elements"))
 
+    trace = load_traffic()
     audit = GradientWorkers.audit(w)
     result = Ref(w.call(1))
     function invoke()
@@ -33,8 +56,8 @@ function trace_call(w, buffers::NamedTuple)
     counts = zeros(UInt, 2, 1 + 2n)
     status = GC.@preserve buffers begin
         bounds = UInt[b for x in buffers for b in (UInt(pointer(x)), UInt(pointer(x)) + sizeof(x))]
-        ccall((:gradient_traffic, traffic_lib), Cint,
-              (Ptr{Cvoid}, Ptr{UInt}, Csize_t, Ptr{UInt}), callback, bounds, n, counts)
+        ccall(trace, Cint, (Ptr{Cvoid}, Ptr{UInt}, Csize_t, Ptr{UInt}, Cint),
+              callback, bounds, n, counts, timeout)
     end
     status == 1 && throw(ArgumentError("name overlapping storage only once"))
     status == 2 && error("QBDI could not start recording")
