@@ -63,6 +63,14 @@ for `n`. A scalar loaded from JSON need not be known when the compiler
 checks the output shape. A tuple of scalars formed in a kernel can be
 read at literal positions such as `pair[2]`.
 
+Use `reshape(v, rows, cols)` to form a matrix from a real vector or
+packed view. For each binding, supply two positive integer dimensions
+whose product equals the vector length. The first `rows` values form
+the first column. Pass the row count as a program dimension when
+querying the matrix itself. An elementwise plate over this matrix
+retains both axes. Multiple packed matrices in one plate must have
+matching axes.
+
 RK reads ordinary helpers from the selected Julia method. An array
 argument selects the whole-array method in a call and the element
 method in a broadcast.

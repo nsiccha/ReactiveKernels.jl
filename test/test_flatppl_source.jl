@@ -355,3 +355,81 @@ end
 end
 
 end
+
+module FlatPPLReshapeTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel matrix(x, m, k) = y = reshape(x, m, k)
+@kernel packed(u, offset, m, k) = begin
+    raw::AbstractVector{Float64} = Base.view(u, (offset + 1):(offset + m*k))
+    y::AbstractMatrix{Float64} = reshape(raw, m, k)
+end
+@kernel product(u, offset, m, k, b) = begin
+    A = reshape(view(u, (offset + 1):(offset + m*k)), m, k)
+    y = A * b
+end
+@kernel pointwise(x, m, k) = begin
+    a = reshape(x, m, k)
+    squares = plate(a) do v
+        v * v
+    end
+    total = sum(squares)
+end
+@kernel mismatched(x, m, k) = begin
+    a = reshape(x, m, k)
+    b = reshape(x, k, m)
+    y = plate(a, b) do v, w
+        v + w
+    end
+end
+@kernel mixed(x, m, k) = begin
+    a = reshape(x, m, k)
+    y = plate(a, x) do v, w
+        v + w
+    end
+end
+
+pick(x::Matrix) = vec(x)[1]
+pick(x::Base.ReshapedArray) = vec(x)[2]
+@kernel dispatch(x, m, k) = y = pick(reshape(x, m, k))
+@kernel dispatch_view(x, m, k) = y = pick(reshape(view(x, 1:length(x)), m, k))
+
+@testset "Column-major matrices retain their packed vector and both axes" begin
+    x = collect(1.0:6.0)
+    data = (; x, m=2, k=3)
+    src = RK.flatppl_source(matrix, data)
+    @test src.dims == (2,3)
+    @test src.text == "kernel(port1, port2, port3) = colstack(splitblocks(port1, port2))"
+    @test RK.prepare(matrix)(x, 2, 3) == [1 3 5; 2 4 6]
+    @test endswith(RK.flatppl_source(dispatch, data).text, "[1]")
+    @test endswith(RK.flatppl_source(dispatch_view, data).text, "[2]")
+    @test RK.prepare(dispatch_view)(x, 2, 3) == 2.0
+    @test RK.flatppl_source(pointwise, data; want=:squares).dims == (2,3)
+    @test RK.prepare(pointwise; want=:squares)(x, 2, 3) == [1 9 25; 4 16 36]
+    @test RK.flatppl_source(pointwise, data; want=:total).text ==
+          "kernel(port1, port2, port3) = sum((port1 .* port1))"
+    @test_throws "unequal matrix plate axes" RK.flatppl_source(mismatched, data)
+    @test_throws "mixed vector and matrix" RK.flatppl_source(mixed, data)
+    @test_throws "invalid reshape" RK.flatppl_source(matrix, (; x, m=0, k=3))
+    @test_throws "invalid reshape" RK.flatppl_source(matrix, (; x, m=-2, k=-3))
+    @test_throws "incompatible reshape" RK.flatppl_source(matrix, (; x, m=2, k=2))
+    @test_throws OverflowError RK.flatppl_source(matrix, (; x, m=typemax(Int), k=2))
+    @test_throws "real vector" RK.flatppl_source(matrix, (x=collect(1:6), m=2, k=3))
+    sources = String[]
+    for (m,k,offset) in ((3,1,1), (2,3,2), (23,3,4))
+        u = sin.(1:(offset + m*k + 1))
+        args = (; u, offset, m, k)
+        mat = RK.flatppl_source(packed, args)
+        @test mat.dims == (m,k)
+        @test RK.prepare(packed)(u, offset, m, k) == reshape(u[offset+1:offset+m*k], m, k)
+        @test RK.flatppl_source(product, (; args..., b=ones(k))).dims == (m,)
+        push!(sources, mat.text)
+    end
+    @test all(==(first(sources)), sources)
+    @test_throws "index outside" RK.flatppl_source(packed, (u=x, offset=1, m=2, k=3))
+end
+
+end

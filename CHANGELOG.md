@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.204
+
+- `ReactiveKernels.flatppl_source` can reshape a real vector or a
+  packed view into a matrix in Julia's column order. It checks both
+  dimensions and retains the matrix shape through elementwise plates.
+
 ## 0.2.203
 
 - `ReactiveKernels.flatppl_source` checks nested kernel argument
