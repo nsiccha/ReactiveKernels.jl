@@ -17,7 +17,10 @@ function load_traffic()
         reason = ccall(:dlerror, Cstring, ())
         error("cannot isolate QBDI: ", reason == C_NULL ? "dlmopen failed" : unsafe_string(reason))
     end
-    traffic_entry[] = Libdl.dlsym(handle, :gradient_traffic_bounded)
+    # Older helpers can return success with stale vector elements.
+    entry = Libdl.dlsym_e(handle, :gradient_traffic_bounded_v2)
+    entry == C_NULL && error("rebuild RK_TRAFFIC_LIB from the matching traffic.cpp")
+    traffic_entry[] = entry
 end
 
 # Only use a disposable process. The native deadline exits it on a stall.

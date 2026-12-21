@@ -160,14 +160,23 @@ r = trace_call(w, (x=w.a, g=w.g, dst=w.dst))
 The audit warms and checks both inputs and records Julia allocations without
 tracing. The helper traces one `w.call(1)` after `w.call(2)`. The worker checks
 the returned value, borrowed gradient and destination outside the trace.
+Compare every gradient element against an independent or untraced reference.
+If any check fails, discard the run even if the native trace returned success.
 Use a synchronous call that does not resize or replace the named storage.
+
+Rebuild the helper when updating the script. Older helpers could change
+numerical results and the loader rejects them. For example, a 128-bit AVX
+write clears the upper half of the same 256-bit register. QBDI 0.12 can
+restore stale values there when execution crosses a branch. The helper
+[disables selective floating-point saves](https://qbdi.readthedocs.io/en/stable/api_cpp.html#_CPPv4N4QBDI7Options24OPT_DISABLE_OPTIONAL_FPRE)
+and starts the trace with the caller's rounding and subnormal settings.
 
 The tracer itself allocates while it records memory accesses. If the measured
 call is inside the same allocator, [re-entry can deadlock](https://qbdi.readthedocs.io/en/stable/intro.html#limitations)
 even with zero Julia heap allocations. The recipe loads the helper once with
 [`dlmopen`](https://man7.org/linux/man-pages/man3/dlmopen.3.html) in a separate
-namespace so the tracer uses its own allocator. Rebuild the helper when
-updating the script. It will fail if it cannot load in isolation.
+namespace so the tracer uses its own allocator. It will fail if it cannot
+load in isolation.
 
 Each native trace has a 120-second wall clock limit. Set
 `RK_TRAFFIC_TIMEOUT_SECONDS` to a positive integer to change it. The limit
@@ -176,7 +185,9 @@ stop a blocked trace even if the caller cannot run a Julia timer. On timeout
 the process exits with status 124 without running cleanup. Discard that
 run. A timeout leaves the counts unknown and does not identify the cause.
 The [optional tests](test_traffic.jl) check a nested gradient, native
-allocations and a deliberately blocked call in a child process.
+allocations, subnormal handling and a deliberately blocked child process.
+They compile a small [AVX regression test](test_traffic.cpp) in a temporary
+directory and run it on CPUs with AVX.
 
 | Quantity | What it counts |
 | --- | --- |
