@@ -127,6 +127,46 @@ end
     total = sum(terms)
 end
 
+@kernel lane_paired(u::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    a = u[1]
+    terms = plate(rows) do row
+        f = a .* row
+        h = a .* row .+ row
+        mu = sum(f) + sum(h)
+        mu * mu
+    end
+    total = sum(terms)
+end
+@kernel lane_combined(u, rows, offsets) = begin
+    a = u[1]
+    terms = plate(rows, offsets) do row, offset
+        f = a .* row
+        h = a .* offset
+        abs2(sum(f) + sum(abs2, h))
+    end
+    total = sum(terms)
+end
+@kernel lane_nested_sums(u, rows) = begin
+    a = u[1]
+    terms = plate(rows) do row
+        z = plate(row) do x
+            x * x
+        end
+        f = a .* row
+        h = a .* row .+ row
+        abs2(sum(z) + sum(f) + sum(h))
+    end
+    total = sum(terms)
+end
+read_dense(v::Vector) = first(v)
+@kernel lane_other_reader(u, rows) = begin
+    terms = plate(rows) do row
+        f = u[1] .* row
+        sum(f) + read_dense(f)
+    end
+    total = sum(terms)
+end
+
 # A cell sums a selection of a vector it computes: the selection, and the
 # vector it reads, are read by that sum alone.
 @kernel lane_selection(q::Vector{Float64}, x::Vector{Vector{Float64}},
@@ -529,6 +569,94 @@ function pl_ad_bytes(ad, g, args::Vararg{Any,N}) where {N}
         ad_value_and_gradient!(ad, g, args...)
     end
     @allocated ad_value_and_gradient!(ad, g, args...)
+end
+
+function pl_check_sums(k, ad, args::Vararg{Any,N}) where {N}
+    g = fill(NaN, length(first(args)))
+    value, dest = ad_value_and_gradient!(ad, g, args...)
+    @test dest === g
+    @test value ≈ k(args...)
+    @test pl_bytes(k, args...) == 0
+    @test pl_ad_bytes(ad, g, args...) == 0
+    @test (@allocations k(args...)) == 0
+    @test (@allocations ad_value_and_gradient!(ad, g, args...)) == 0
+    value, only(g)
+end
+
+@testset "two sums inside one cell expression reuse independent prefixes" begin
+    rows = [collect(1.0:n) for n in (2, 4, 1)]
+    saved = deepcopy(rows)
+    ordinary = prepare(PL.lane_paired; bound = (; rows), want = :total)
+    k = prepare_nonallocating(ordinary, [0.3])
+    ad = prepare_ad(k, PL_BACKEND, [0.3]; active = :u, type_stability = :error,
+                    type_stability_level = :all)
+    factor = sum(r -> sum(r)^2, rows)
+    for a in (0.3, -0.4, 0.3)
+        value, derivative = pl_check_sums(k, ad, [a])
+        @test value ≈ factor * (2a + 1)^2
+        @test derivative ≈ 4factor * (2a + 1)
+        @test rows == saved
+    end
+    buffers = [k.caches[i][] for i in eachindex(k.callables)
+               if k.callables[i] isa ReactiveKernels._NonallocPlateLane]
+    @test length.(buffers) == [4, 4]
+    @test !Base.mightalias(buffers...)
+    @test all(!Base.mightalias(b, row) for b in buffers, row in rows)
+
+    # A nested plate embeds the whole cell, as does a checked fallback.
+    point = [0.3]
+    k = prepare_nonallocating(PL.lane_nested_sums, point, rows;
+                              have = (:u, :rows), want = :total)
+    ad = prepare_ad(k, PL_BACKEND, point, rows; active = :u)
+    value, derivative = pl_check_sums(k, ad, point, rows)
+    means = [sum(abs2, r) + (2only(point) + 1) * sum(r) for r in rows]
+    @test value ≈ sum(abs2, means)
+    @test derivative ≈ 4sum(means .* sum.(rows))
+
+    # A second argument can span the plate or broadcast a singleton. Exercise
+    # both loops on one preparation, including growth and shorter refills.
+    ordinary = prepare(PL.lane_combined; have = (:u, :rows, :offsets), want = :total)
+    small = ([0.7], rows, pl_rows([4, 0, 3]))
+    large = ([-0.4], pl_rows([0, 17, 1, 1024, 5]), [[0.5, 0.25]])
+    k = prepare_nonallocating(ordinary, small...)
+    ad = prepare_ad(k, PL_BACKEND, small...; active = :u)
+    plain = prepare_ad(ordinary, PL_BACKEND, small...; active = :u)
+    for args in (small, large, small)
+        before = deepcopy(args)
+        value, derivative = pl_check_sums(k, ad, args...)
+        refvalue, refg = ad_value_and_gradient!(plain, zeros(1), args...)
+        @test value ≈ refvalue
+        @test derivative ≈ only(refg)
+        @test args == before
+    end
+    shape = pl_body_size(code_expr(k))
+    @test first(shape) > 0
+    @test shape == pl_body_size(code_expr(prepare_nonallocating(ordinary, large...)))
+    @test k([0.3], Vector{Float64}[], Vector{Float64}[]) == 0.0
+    @test_throws DimensionMismatch k([0.3], rows, rows[1:2])
+
+    # Exercise Base's recursive sum too. Its Reverse can allocate a tape
+    # even for a preallocated view (Enzyme snag reverse-of-a-loo-d9773a80).
+    long = ([-0.4], pl_rows([0, 2000, 1]), [[0.5, 0.25]])
+    value, g = ad_value_and_gradient!(ad, zeros(1), long...)
+    refvalue, refg = ad_value_and_gradient!(plain, zeros(1), long...)
+    @test value ≈ refvalue
+    @test g ≈ refg
+    @test pl_bytes(k, long...) == 0
+
+    # Each slot follows its own operand's type. A left fold would lose the
+    # small terms between the two large ones.
+    row = ones(Float32, 4097)
+    row[1], row[end] = 1f8, -1f8
+    mixed = (Float32[1], [row], [[0.5]])
+    k = prepare_nonallocating(ordinary, mixed...)
+    @test k(mixed...) === ordinary(mixed...) === abs2(sum(row) + 0.25)
+    @test pl_bytes(k, mixed...) == 0
+
+    # Another reader observes the original dense vector, never a descriptor.
+    other = prepare_nonallocating(PL.lane_other_reader, [0.5], rows;
+                                  have = (:u, :rows), want = :total)
+    @test other([0.5], rows) == sum(r -> (sum(r) + first(r)) / 2, rows)
 end
 
 @testset "a cell's sum of a selection of a computed vector fills a kernel-owned prefix" begin
