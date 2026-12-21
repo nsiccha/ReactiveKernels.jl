@@ -2102,8 +2102,13 @@ end
 # a `Vector{Any}` from 32, and the element call splatted the operands, a
 # run-time `Core._apply_iterate` past 32. Widths 31 to 33 and 40 bracket the
 # last two limits.
-na_fill_bytes(dest, f, args, hoisted, bc) =
-    @allocated ReactiveKernels._ad_na_fill!(dest, f, args, hoisted, bc, axes(bc))
+# The hoist and the fill are measured together, as the materialize step runs
+# them; a wrapper that takes `f` only to pass it on is not specialized on it,
+# and its call to the fill would dispatch at run time.
+na_fill_bytes(dest, bc) = @allocated begin
+    f, args, hoisted = ReactiveKernels._ad_na_broadcast_hoisted(bc)
+    ReactiveKernels._ad_na_fill!(dest, f, args, hoisted, bc, axes(bc))
+end
 @testset "AD-only fills keep their operands' types at $n operands" for n in
         (11, 12, 31, 32, 33, 40)
     operands = Any[isodd(j) ? collect(1.0:5.0) .* j : Ref(Float64(j)) for j in 1:n]
@@ -2118,7 +2123,8 @@ na_fill_bytes(dest, f, args, hoisted, bc) =
     @test dest == copy(bc)
     # Past 33 operands Base's own `+(a, b, c, xs...)` splats its rest into
     # `afoldl`, which allocates whatever calls it.
-    n <= 33 && @test na_fill_bytes(dest, f, args, hoisted, bc) == 0
+    na_fill_bytes(dest, bc)
+    n <= 33 && @test na_fill_bytes(dest, bc) == 0
 end
 
 # Regression means of `n` operands (an intercept, a gathered group effect and
