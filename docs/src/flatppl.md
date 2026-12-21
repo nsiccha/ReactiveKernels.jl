@@ -25,6 +25,14 @@ Insert `src.text` once in the FlatPPL program. Reserve `predict` and the
 corresponding FlatPPL expressions as trusted strings. RK uses `src.inputs`
 to put the arguments in plan order.
 
+Give RK all original inputs in their native Julia types. For example,
+a plan may check a vector of string labels even when its predictor
+reads only resolved integer positions and effects. RK runs the
+original checks and lists only the value inputs in `src.inputs`.
+Use that list when binding the target. An incorrect label type still
+fails, and live string operations remain unsupported. When no value
+inputs remain, `src((;))` returns the name of a value binding.
+
 ```@example flatppl
 call = src((group="bound.group", x="point.x"))
 @assert call == "predict(point.x, bound.group)"
@@ -55,6 +63,8 @@ returns a rectangular array in FlatPPL, with one row per cell and
 one column per column of `tau`. The result's `dims` gives both sizes.
 Repeated indices select repeated rows. Supply one-based integer
 positions after resolving any labels against the declared axis.
+To select one column, use `view(tau, :, k)` with a one-based integer
+`k`. The result is a vector with one element per row.
 
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions
@@ -73,13 +83,18 @@ Use `reshape(v, rows, cols)` to form a matrix from a real vector or
 packed view. For each binding, supply two positive integer dimensions
 whose product equals the vector length. The first `rows` values form
 the first column. Pass the row count as a program dimension when
-querying the matrix itself. An elementwise plate over this matrix
-retains both axes. Multiple packed matrices in one plate must have
-matching axes.
+querying the matrix itself.
 
-Scale a packed matrix with `A .* s` or `s .* A` for a `Float64`
-scalar `s`. For a vector of scales, select the scalar explicitly,
-for example `A .* tau[1]`.
+Scale a matrix with `A .* s` or `s .* A` for a `Float64` scalar `s`.
+For a vector of scales, select the scalar explicitly, for example
+`A .* tau[1]`. You can supply `A` directly as a `Matrix{Float64}` at
+the plan's input boundary or form it with `reshape` in the kernel.
+
+An elementwise plate pairs matrix entries by row and column. It
+retains both axes, including a single row or column. The matrices
+can mix direct inputs and reshaped vectors. All matrices iterated
+by the plate must have the same shape. A vector with the same
+number of entries has a different axis and cannot be paired directly.
 
 RK reads ordinary helpers from the selected Julia method. An array
 argument selects the whole-array method in a call and the element
@@ -94,6 +109,11 @@ for the current binding.
 The emitter can follow a prepared kernel with a retained plan and a
 single output. It supports scalar arithmetic, broadcasts, vector sums,
 elementwise plates and scalar scans whose output equals the next state.
+Products of several real factors preserve their order. A scalar
+expression can use `<=`, Boolean `&` and eager `ifelse` on real values.
+For example, a guard inside an exponential must still select a valid
+argument before the exponential is evaluated.
+
 When a scan reads several sequences, they must have the same length.
 RK uses a single index to read them in each step. A step can gather the
 previous input with `x[t - 1]` if iteration starts at two.

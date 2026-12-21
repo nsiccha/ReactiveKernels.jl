@@ -11,6 +11,7 @@ Base.print(io::IO, src::FlatPPLSource) = print(io, src.text)
 Base.show(io::IO, ::MIME"text/plain", src::FlatPPLSource) = print(io, src.text)
 
 function (src::FlatPPLSource)(bindings)
+    isempty(src.inputs) && return src.name
     args = map(src.inputs) do name
         haskey(bindings, name) || throw(ArgumentError("missing FlatPPL expression for $name"))
         ex = bindings[name]
@@ -128,6 +129,14 @@ function select_rows(x, i, cols)
     SelectedRows(x, i)
 end
 
+function column_view(x, rows, i)
+    x isa MatrixTerm && rows === (:) && i isa Term && i.element === Int &&
+        i.n === nothing && i.bounds !== nothing || unsupported("expected a scalar column view")
+    1 <= first(i.bounds) <= last(i.bounds) <= x.cols || unsupported("column index outside $x")
+    T = Base.promote_op(view, x.julia_type, Colon, Int)
+    Term("$x[:, $i]", Float64, x.rows, nothing, false, T)
+end
+
 # Preserve a structural tuple as a group of terms. A runtime index is
 # never a license to choose a tuple field based on one binding.
 function fields(args)
@@ -145,6 +154,8 @@ end
 gather(::MatrixTerm, _) = unsupported("matrix indexing")
 
 function constant!(ctx, x::Float64)
+    # FlatPPL prints a literal NaN this way. It cannot be stored in JSON.
+    isnan(x) && return Term("divide(0.0, 0.0)", Float64)
     isfinite(x) || unsupported("nonfinite scalar")
     name = "$(ctx.name)_c$(length(ctx.constants)+1)"
     push!(ctx.constants, name => x)
@@ -329,8 +340,11 @@ function call!(ctx, f, args; broadcast=false)
         if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
             a, b = args
             mat, value = a isa MatrixTerm ? (a,b) : (b,a)
-            mat.packed !== nothing && value isa Term && value.element === Float64 &&
-                value.n === nothing || unsupported("expected a packed matrix and a real scalar")
+            value isa Term && value.element === Float64 && value.n === nothing ||
+                unsupported("expected a matrix and a real scalar")
+            if mat.packed === nothing
+                return MatrixTerm("($a .* $b)", mat.rows, mat.cols, Matrix{Float64}, nothing)
+            end
             operands = a isa MatrixTerm ? (mat.packed.values, b) : (a, mat.packed.values)
             flat = scalar!(ctx, f, operands)
             return stack_columns(flat, mat.packed.rows, mat.rows, mat.cols, Matrix{Float64})
@@ -345,6 +359,7 @@ function call!(ctx, f, args; broadcast=false)
             end
         end
         f === getindex && length(args) == 3 && return select_rows(args...)
+        f === view && length(args) == 3 && return column_view(args...)
         if f === (*) || f === RK._native_mul
             length(args) == 2 || unsupported("matrix product arity")
             a, b = args
@@ -417,6 +432,22 @@ function scalar!(ctx, f, args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
+    if f === (*) && length(args) > 2 && all(x -> x.element === Float64, args)
+        # Julia multiplies three or more real scalars from the left.
+        return foldl((a,b) -> scalar!(ctx, *, (a,b)), args)
+    end
+    # Only translate eager scalar operations present in the input graph.
+    # A _KernelBranch still requires lazy control flow.
+    if n === nothing
+        if f === (<=) && length(args) == 2 && all(x -> x.element === Float64, args)
+            return Term("($(args[1]) <= $(args[2]))", Bool)
+        elseif f === (&) && length(args) == 2 && all(x -> x.element === Bool, args)
+            return Term("($(args[1]) && $(args[2]))", Bool)
+        elseif f === ifelse && length(args) == 3 && args[1].element === Bool &&
+               args[2].element === args[3].element === Float64
+            return Term("ifelse($(join(args, ", ")))", Float64)
+        end
+    end
     # Packed positions often combine an offset with an index. Track the
     # extrema, including a negative stride, until the eventual gather.
     if f in (+, -, *) && length(args) == 2 &&
@@ -549,19 +580,25 @@ end
 function recipe!(ctx, r, args)
     op = r.op
     if RK.recipe_kind(r) === :plate
-        # The scalar cell algebra lifts to the vector axis. Shared arrays
-        # stay whole until a gather indexes them with a column of indices.
+        # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
+        # Keep a column-major vector only when every iterated matrix
+        # has one. Otherwise lift all cell operations over both axes.
         grid = nothing
+        packed = true
+        for (j, x) in enumerate(args)
+            x isa MatrixTerm && !(j in shared) || continue
+            if grid !== nothing && (grid.rows != x.rows || grid.cols != x.cols)
+                unsupported("unequal matrix plate axes")
+            end
+            grid = x
+            packed &= x.packed !== nothing
+        end
         cell = map(enumerate(args)) do (j,x)
             if x isa MatrixTerm
                 j in shared && return x
-                x.packed === nothing && unsupported("plate needs a packed matrix")
-                if grid !== nothing && (grid.rows != x.rows || grid.cols != x.cols)
-                    unsupported("unequal matrix plate axes")
-                end
-                grid = x
-                return mapped(x.packed.values, true)
+                packed && return mapped(x.packed.values, true)
+                return Term(x.code, Float64, x.rows * x.cols, nothing, true, x.julia_type)
             end
             x isa Term || unsupported("non-vector plate argument")
             x.mapped && unsupported("nested plate")
@@ -583,6 +620,7 @@ function recipe!(ctx, r, args)
         y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
         if grid !== nothing
             y.element === Float64 || unsupported("non-real matrix plate result")
+            packed || return MatrixTerm(y.code, grid.rows, grid.cols, Matrix{Float64}, nothing)
             return stack_columns(mapped(y, false), grid.packed.rows, grid.rows, grid.cols, Matrix{Float64})
         end
         return mapped(y, false)
@@ -612,10 +650,10 @@ function check_contract(::RK._AuthoredCallCheck{Types,Names}, args) where {Types
     end
 end
 
-function body!(ctx, plan, args; inputs=nothing)
-    length(plan.have) == length(args) || unsupported("plan input count")
+function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.checks)
+    length(have) == length(args) || unsupported("plan input count")
     key(v) = RK.canon_id(plan.graph, v.id)
-    values = Dict{RK.ValueId,Any}(key(v) => a for (v,a) in zip(plan.have, args))
+    values = Dict{RK.ValueId,Any}(key(v) => a for (v,a) in zip(have, args))
     for r in plan.recipes
         r.effectful && unsupported("effectful recipe")
         length(r.outputs) == 1 || unsupported("multiple outputs in a recipe")
@@ -624,7 +662,7 @@ function body!(ctx, plan, args; inputs=nothing)
     end
     # A shape check can read a computed length. Use the exact integer
     # known for this binding while keeping the length expression in source.
-    for check in plan.checks
+    for check in checks
         if inputs === nothing && RK._authored_check(check.f)
             all(a -> a isa RK.Value, check.args) || unsupported("non-port authored check")
             check_contract(check.f, map(a -> values[key(a)], check.args))
@@ -633,8 +671,7 @@ function body!(ctx, plan, args; inputs=nothing)
         inputs === nothing && unsupported("check inside a plate or scan")
         actual = map(check.args) do a
             a isa RK.Value || return a
-            j = findfirst(v -> key(v) == key(a), plan.have)
-            j === nothing || return inputs[plan.have[j].name]
+            haskey(inputs, key(a)) && return inputs[key(a)]
             x = values[key(a)]
             x isa Term && x.n === nothing && x.bounds !== nothing &&
                 first(x.bounds) == last(x.bounds) || unsupported("check on intermediate $(a.name)")
@@ -645,17 +682,40 @@ function body!(ctx, plan, args; inputs=nothing)
     [values[key(v)] for v in plan.want]
 end
 
+function bind_inputs(plan, inputs)
+    # Check the original plan on the original bindings. Replanning with
+    # only value readers would drop contracts on unused formals.
+    key(v) = RK.canon_id(plan.graph, v.id)
+    bound = Dict{RK.ValueId,Any}()
+    for v in plan.have
+        haskey(inputs, v.name) || unsupported("missing input $(v.name)")
+        bound[key(v)] = inputs[v.name]
+    end
+    checks = RK.InputCheck[]
+    for check in plan.checks
+        # Preserve check order when one needs a computed length.
+        if isempty(checks) && all(a -> !(a isa RK.Value) || haskey(bound, key(a)), check.args)
+            check.f(map(a -> a isa RK.Value ? bound[key(a)] : a, check.args)...)
+        else
+            push!(checks, check)
+        end
+    end
+    live = Set(v.id for v in RK._needed_have(plan.graph, plan, Set(keys(bound))))
+    have = filter(v -> key(v) in live, plan.have)
+    have, bound, checks
+end
+
 function emit(plan::RK.Plan, inputs, name)
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
            offsets=IdDict{Term,Tuple{Function,Term,Term}}())
-    names = Symbol[v.name for v in plan.have]
+    have, bound, checks = bind_inputs(plan, inputs)
+    names = Symbol[v.name for v in have]
     params = map(enumerate(names)) do (j, port)
-        haskey(inputs, port) || unsupported("missing input $port")
         input("port$j", inputs[port])
     end
-    result = only(body!(ctx, plan, params; inputs))
+    result = only(body!(ctx, plan, params; inputs=bound, have, checks))
     dims = if result isa MatrixTerm
         (result.rows, result.cols)
     elseif result isa SelectedRows
@@ -665,7 +725,9 @@ function emit(plan::RK.Plan, inputs, name)
     else
         unsupported("expected one numeric result")
     end
-    push!(ctx.definitions, "$name($(join(params, ", "))) = $result")
+    # FlatPPL has value bindings instead of zero-argument functions.
+    lhs = isempty(params) ? name : "$name($(join(params, ", ")))"
+    push!(ctx.definitions, "$lhs = $result")
     RK.FlatPPLSource(name, names, join(ctx.definitions, "\n"), ctx.constants, dims)
 end
 
@@ -679,21 +741,27 @@ using ._FlatPPL: _flatppl_function_call
 
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
-scalars and nonempty vectors of those types. For a matrix-vector product
-use a nonempty `Matrix{Float64}` and a `Vector{Float64}`. Bind again for
+scalars, nonempty vectors of those types and nonempty `Matrix{Float64}`
+inputs. For a matrix-vector product use a `Vector{Float64}`. Bind again for
 each new data set to check its shapes and one-based index ranges.
 A row selection `tau[r, :]` returns a vector. When each plate cell
 selects a row, the target returns a rectangular array with one row per
 cell. Its `dims` gives the number of cells and the width of each row.
+`view(tau, :, k)` with a scalar integer selects a column.
 Use `reshape(v, rows, cols)` to read a real vector or packed view as
 a matrix in column-major order. Both dimensions must be positive and
 their product must equal the vector length at binding time.
+Both supplied and reshaped matrices support scaling by a real scalar
+and elementwise plates over matrices of the same shape.
 
 The result's `text` contains function definitions. Reserve `name` and its
 underscore prefix in the calling program. Declare each pair in `constants`
 as a real field of the program's `bound` data record. `dims` gives the output
-shape for this binding. Calling the result on a named tuple or dictionary
-of trusted FlatPPL expressions formats a call in the plan's input order.
+shape for this binding. Supply every HAVE input for the original checks.
+Only inputs read by a recipe or result appear in `src.inputs`, in plan
+order. Calling the result on a named tuple or dictionary of trusted
+FlatPPL expressions formats the corresponding call, or the bare binding
+name when no value inputs remain.
 
 For example, with inputs `(:x, :group)` in that order, the call
 `src((group="bound.group", x="point.x"))` returns the expression
