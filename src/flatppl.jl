@@ -113,8 +113,8 @@ end
 stack_columns(x, rows, m, k, T) =
     MatrixTerm("colstack(splitblocks($x, $rows))", m, k, T, (; values=x, rows))
 
-# Each cell selecting an entire row produces a vector. Keep this
-# distinct from a matrix input until the caller requests the result.
+# A plate of row vectors and a matrix share a FlatPPL representation.
+# Keep their Julia semantics distinct until the rows are assembled.
 struct SelectedRows
     code::String
     rows::Int
@@ -127,8 +127,18 @@ function select_rows(x, i, cols)
     x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
         i.bounds !== nothing || unsupported("expected a matrix row selection")
     1 <= first(i.bounds) <= last(i.bounds) <= x.rows || unsupported("row index outside $x")
-    i.n === nothing && return Term("$x[$i, :]", Float64, x.cols)
-    SelectedRows("$x[$i, :]", i.n, x.cols, i.mapped)
+    code = "$x[$i, :]"
+    i.n === nothing && return Term(code, Float64, x.cols)
+    i.mapped && return SelectedRows(code, i.n, x.cols, true)
+    MatrixTerm(code, i.n, x.cols, Matrix{Float64}, nothing)
+end
+
+function stack_rows(rows, width, nrows)
+    rows isa SelectedRows && !rows.mapped || unsupported("expected a plate of rows")
+    matches(x, n) = x isa Term && x.element === Int && x.n === nothing && x.bounds == (n, n)
+    matches(nrows, rows.rows) || unsupported("row count differs from the declared axis")
+    matches(width, rows.cols) || unsupported("row width differs from the declared axis")
+    MatrixTerm(rows.code, rows.rows, rows.cols, Matrix{Float64}, nothing)
 end
 
 function column_view(x, rows, i)
@@ -335,6 +345,10 @@ function call!(ctx, f, args; broadcast=false)
     if f === reshape && !broadcast
         length(args) == 3 || unsupported("expected two reshape dimensions")
         return packed_matrix(args...)
+    end
+    if f === RK._stack_rows && !broadcast
+        length(args) == 3 || unsupported("row assembly arity")
+        return stack_rows(args...)
     end
     f === tuple && !broadcast && return fields(args)
     if any(x -> x isa Tuple, args)
@@ -879,6 +893,8 @@ each new data set to check its shapes and one-based index ranges.
 A row selection `tau[r, :]` returns a vector. When each plate cell
 selects a row, the target returns a rectangular array with one row per
 cell. Its `dims` gives the number of cells and the width of each row.
+When a plan assembles these rows into a matrix, both declared sizes
+must match at binding time.
 `view(tau, :, k)` with a scalar integer selects a column.
 Use `reshape(v, rows, cols)` to read a real vector or packed view as
 a matrix in column-major order. Both dimensions must be positive and

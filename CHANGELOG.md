@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.211
+
+- `ReactiveKernels.flatppl_source` checks the declared row count and
+  width when a plan assembles selected rows into a matrix. Subsequent
+  operations can read the matrix, including a view of one column.
+
 ## 0.2.210
 
 - `ReactiveKernels.flatppl_source` checks the arguments of a typed
