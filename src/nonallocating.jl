@@ -2802,9 +2802,8 @@ end
 # (`_scalar_array_op`), as in `exp.(c * x)`, joins it the same way. Every
 # other operand decomposes as before.
 function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw, fuse_scale::Bool)
-    if fuse_scale && raw isa Expr && raw.head === :call && length(raw.args) == 3 &&
-       !(raw.args[1] isa Symbol && haskey(ctx.argmap, raw.args[1]))
-        rf = _nonalloc_resolve_function(ctx.mod, raw.args[1])
+    if fuse_scale && raw isa Expr && raw.head === :call && length(raw.args) == 3
+        rf = _update_callee(ctx.mod, first(raw.args), ctx.argmap)
         if rf !== nothing && _scale_operator(rf[1])
             return _decompose_call_resolved(ctx, raw.args[1], rf[1], rf[2],
                                             raw.args[2:3], true)
