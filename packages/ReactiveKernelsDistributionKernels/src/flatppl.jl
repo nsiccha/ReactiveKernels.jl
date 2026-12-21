@@ -1,0 +1,70 @@
+"""
+    ReactiveKernelsDistributionKernels.flatppl_law(kernel, args::Tuple; broadcast=false)
+
+Format a law for a core FlatPPL draw or `logdensityof`. Pass the actual
+`DistributionKernelSources` constructor and trusted FlatPPL expressions in
+its positional order. For example, `gamma` takes shape and rate, whereas
+`exponential` takes scale. Use `broadcast=true` when at least one argument
+is a vector and each other argument is a scalar or a matching vector.
+
+The caller supplies the constructor's valid parameter domain, including
+finite positive rates after conversion. For `negative_binomial` the
+probability must be strictly between zero and one. Keep any necessary
+support checks, truncation or normalization around the call. A scalar
+law shared by several independent draws needs `iid` at the call site.
+"""
+function flatppl_law(kernel, args::Tuple; broadcast::Bool=false)
+    all(x -> x isa AbstractString, args) ||
+        throw(ArgumentError("FlatPPL law arguments must be source expressions"))
+    D = DistributionKernelSources
+    dot = broadcast ? "." : ""
+    function count_args(n)
+        length(args) == n || throw(ArgumentError("expected $n FlatPPL law arguments"))
+    end
+    for (object, name, n) in ((D.normal, "Normal", 2),
+                              (D.cauchy, "Cauchy", 2),
+                              (D.laplace, "Laplace", 2),
+                              (D.logistic, "Logistic", 2),
+                              (D.chi_squared, "ChiSquared", 1),
+                              (D.lognormal, "LogNormal", 2),
+                              (D.binomial, "Binomial", 2),
+                              (D.bernoulli, "Bernoulli", 1),
+                              (D.poisson, "Poisson", 1),
+                              (D.beta, "Beta", 2),
+                              (D.gamma, "Gamma", 2),
+                              (D.inverse_gamma, "InverseGamma", 2),
+                              (D.weibull, "Weibull", 2))
+        kernel === object || continue
+        count_args(n)
+        return "$name$dot($(join(args, ", ")))"
+    end
+    if kernel === D.uniform
+        count_args(2)
+        lo, hi = args
+        broadcast && return "broadcast((a, b) -> Uniform(interval(a, b)), $lo, $hi)"
+        return "Uniform(interval($lo, $hi))"
+    elseif kernel === D._categorical_distribution || kernel === D.dirichlet
+        count_args(1)
+        broadcast && throw(ArgumentError("expected one vector parameter"))
+        name = kernel === D.dirichlet ? "Dirichlet" : "Categorical"
+        return "$name($(only(args)))"
+    elseif kernel === D.exponential
+        count_args(1)
+        return "Exponential$dot(1.0 $dot/ ($(only(args))))"
+    elseif kernel === D.negative_binomial2
+        count_args(2)
+        mu, phi = args
+        return "NegativeBinomial$dot($phi, (($phi) $dot/ ($mu)))"
+    elseif kernel === D.negative_binomial
+        count_args(2)
+        r, p = args
+        # The target uses the shape and rate of a Poisson mixing law.
+        return "NegativeBinomial$dot($r, (($p) $dot/ (1.0 $dot- ($p))))"
+    elseif kernel === D.student_t
+        count_args(3)
+        nu, loc, scale = args
+        broadcast && return "broadcast((d, m, s) -> locscale(StudentT(d), m, s), $nu, $loc, $scale)"
+        return "locscale(StudentT($nu), $loc, $scale)"
+    end
+    throw(ArgumentError("no FlatPPL law for this distribution kernel"))
+end
