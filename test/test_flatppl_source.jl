@@ -504,3 +504,138 @@ end
 end
 
 end
+
+module FlatPPLMatrixInputTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel grouped(x, m, k, tau) = begin
+    z = reshape(x, m, k)
+    b = z .* tau[1]
+end
+@kernel flipped(z, tau) = b = tau[1] .* z
+@kernel vector_scale(z, tau) = b = z .* tau
+@kernel square_error(a::Float64, b::Float64) = cost = (a-b)*(a-b)
+@kernel residual(z, obs) = begin
+    costs = plate(z, obs) do a, b
+        square_error(a, b)
+    end
+    score = -sum(costs)
+end
+@kernel mixed(z, x, m, k) = begin
+    other = reshape(x, m, k)
+    costs = plate(z, other) do a, b
+        (a-b)*(a-b)
+    end
+end
+
+@testset "Matrix inputs at a constrained cut retain both axes" begin
+    cut = RK.plan(grouped; have=(:z, :tau), want=:b)
+    programs = String[]
+    for (m,k) in ((3,1), (2,3), (1,4), (23,3))
+        z = reshape(sin.(1:m*k), m, k)
+        obs = reshape(cos.(1:m*k), m, k)
+        tau = [-0.8]
+        src = RK.flatppl_source(cut, (; z, tau))
+        @test src.dims == (m,k)
+        @test src.text == "kernel(port1, port2) = (port1 .* port2[1])"
+        @test RK.flatppl_source(flipped, (; z, tau)).text ==
+              "kernel(port1, port2) = (port2[1] .* port1)"
+        @test RK.prepare(cut)(z, tau) == z .* tau[1]
+        data = (; z, obs)
+        @test RK.flatppl_source(residual, data; want=:costs).dims == (m,k)
+        @test RK.prepare(residual; want=:costs)(z, obs) == (z .- obs).^2
+        score = RK.flatppl_source(residual, data; want=:score)
+        @test score.dims == ()
+        @test score.text == "kernel(port1, port2) = (-sum(((port1 .- port2) .* (port1 .- port2))))"
+        pair = RK.flatppl_source(mixed, (; z, x=vec(obs), m, k); want=:costs)
+        @test pair.dims == (m,k)
+        @test occursin("port1 .- colstack(splitblocks(port2, port3))", pair.text)
+        push!(programs, pair.text)
+        @test_throws "real scalar" RK.flatppl_source(vector_scale, (; z, tau))
+        @test_throws "unequal matrix plate axes" RK.flatppl_source(
+            residual, (; z, obs=permutedims(obs)); want=:score)
+        @test_throws "mixed vector and matrix" RK.flatppl_source(
+            residual, (; z, obs=vec(obs)); want=:score)
+    end
+    @test all(==(first(programs)), programs)
+    @test_throws "empty input" RK.flatppl_source(cut, (z=zeros(2,0), tau=[2.0]))
+end
+
+end
+
+module FlatPPLBoundInputTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel
+
+@kernel lookup(labels::AbstractVector{String}, idx, effects) = out = effects[idx]
+@kernel live(labels::AbstractVector{String}, idx) = out = labels[idx]
+@kernel fixed(labels::AbstractVector{String}) = out = 0.25
+@kernel first_value(labels::AbstractVector{String}, x) = out = x[1]
+@kernel bycolumn(z,k) = out = view(z,:,k)
+@kernel bypacked(x,m,n,k) = out = view(reshape(x,m,n),:,k)
+pick(x::Vector) = x[1]
+pick(x::SubArray) = x[2]
+@kernel view_dispatch(z,k) = out = pick(view(z,:,k))
+@kernel triple(a,b,c) = out = a*b*c
+@kernel guarded(x) = out = ifelse((-2.0 <= x) & (x <= 2.0),
+    exp.(ifelse((-2.0 <= x) & (x <= 2.0), x, 0.0)), NaN)
+
+@testset "Check every binding and emit only value inputs" begin
+    labels = ["b","a","b"]
+    idx = [2,1,2]
+    effects = [0.2,0.7]
+    data = (; labels, idx, effects)
+    p = RK.plan(lookup)
+    @test !isempty(p.checks)
+    @test RK.prepare(p)(labels, idx, effects) == [0.7,0.2,0.7]
+    src = RK.flatppl_source(p, data)
+    @test src.inputs == [:idx, :effects]
+    @test src.text == "kernel(port1, port2) = port2[port1]"
+    @test src((idx="data.index", effects="point.values")) == "kernel(data.index, point.values)"
+    @test RK.flatppl_source(lookup, data; want=:effects).inputs == [:effects]
+    @test_throws "unsupported" RK.flatppl_source(lookup, data; want=:labels)
+    @test_throws MethodError RK.flatppl_source(p, (; data..., labels=idx))
+    @test_throws MethodError RK.flatppl_source(first_value, (labels=idx, x=String[]))
+    @test_throws "missing input labels" RK.flatppl_source(p, (; idx, effects))
+    @test_throws "unsupported" RK.flatppl_source(live, data)
+    constant = RK.flatppl_source(fixed, (; labels))
+    @test isempty(constant.inputs)
+    @test constant.text == "kernel = bound.kernel_c1"
+    @test constant((;)) == "kernel"
+    @test_throws MethodError RK.flatppl_source(fixed, (labels=idx,))
+end
+
+@testset "Column views keep the row count and Julia view type" begin
+    z = [1.0 2.0; 3.0 4.0; 5.0 6.0]
+    src = RK.flatppl_source(bycolumn, (; z, k=2))
+    @test src.text == "kernel(port1, port2) = port1[:, port2]"
+    @test src.dims == (3,)
+    @test RK.prepare(bycolumn)(z, 2) == z[:,2]
+    @test endswith(RK.flatppl_source(view_dispatch, (; z, k=1)).text, "[2]")
+    @test RK.prepare(view_dispatch)(z, 1) == 3.0
+    packed(m,n,k) = RK.flatppl_source(bypacked, (x=sin.(1:m*n), m, n, k))
+    @test packed(2,1,1).text == packed(23,3,2).text
+    @test packed(2,1,1).dims == (2,)
+    @test_throws "column index outside" packed(2,1,0)
+    @test_throws "column index outside" packed(3,2,3)
+    @test_throws "scalar column" RK.flatppl_source(bycolumn, (; z, k=[1]))
+end
+
+@testset "Real products and eager guarded exponentials" begin
+    @test RK.flatppl_source(triple, (a=1.0,b=2.0,c=3.0)).text ==
+          "kernel(port1, port2, port3) = ((port1 * port2) * port3)"
+    src = RK.flatppl_source(guarded, (x=0.1,))
+    @test count("ifelse(", src.text) == 2
+    @test occursin("exp(ifelse(", src.text)
+    @test occursin("divide(0.0, 0.0)", src.text)
+    @test src.text == RK.flatppl_source(guarded, (x=1000.0,)).text
+    @test isnan(RK.prepare(guarded)(1000.0))
+    @test RK.prepare(guarded)(-2.0) == exp(-2.0)
+end
+
+end

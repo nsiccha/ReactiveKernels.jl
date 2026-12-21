@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.206
+
+- `ReactiveKernels.flatppl_source` supports scaling a real matrix
+  supplied directly as a plan input. Elementwise plates can pair
+  direct and reshaped matrices with matching row and column counts.
+- Select a matrix column with `view(A, :, k)`. The emitter also handles
+  products of several real factors and eager scalar range checks.
+- **Breaking:** Generated FlatPPL signatures omit inputs used only for
+  checks or unused by the plan. Keep supplying all original Julia inputs
+  for validation and bind only `src.inputs` when calling the result.
+  A constant result uses a value binding.
+
 ## 0.2.205
 
 - `ReactiveKernels.flatppl_source` supports elementwise scaling of a
