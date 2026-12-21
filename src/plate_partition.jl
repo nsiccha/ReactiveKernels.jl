@@ -774,10 +774,14 @@ end
 # `_footprint_collect`): the rows it is sliced to, the positions gathers and
 # captures read, the constant positions of a bound-indexed read, or `:whole`.
 # Reads of values computed whole are whole; a port read by nothing is empty.
+# With `footprint_per_output` the body returns such a named tuple per wanted
+# value instead, each of the reads that value depends on (`_footprint_groups`).
 const _FOOTPRINT = :ReactiveKernels_footprint
 mutable struct _FootprintRecords
     const records::Dict{ValueId,Vector{Tuple{Symbol,Any}}}
     const selection::Any
+    # Whether to return each wanted value's reads rather than their union.
+    const per_output::Bool
     # Whether the lowering being footprinted has begun: a lowering nested in
     # it (a plate body, an embedded kernel) runs blind to the recording
     # (`_lower_with_ops_collecting`).
@@ -785,8 +789,8 @@ mutable struct _FootprintRecords
     # Nonempty-row guard of the exclusive region currently being emitted.
     guard::Any
 end
-_FootprintRecords(selection = nothing) =
-    _FootprintRecords(Dict{ValueId,Vector{Tuple{Symbol,Any}}}(), selection, false, nothing)
+_FootprintRecords(selection = nothing, per_output = false) = _FootprintRecords(
+    Dict{ValueId,Vector{Tuple{Symbol,Any}}}(), selection, per_output, false, nothing)
 
 # A packed-vector projection, owned by the prepared footprint. The sorted
 # indices let ranges skip excluded blocks without visiting their elements.
@@ -846,13 +850,53 @@ function _footprint_record_capture!(d, cid::ValueId, expr; existing = nothing)
     nothing
 end
 
+# The groups of recipes whose reads a per-output footprint keeps apart. Group
+# `j` is what only the wanted value `p.want[j]` depends on, that value's own
+# whole read included; a recipe several groups read starts a group of its own,
+# and one that a single group reads joins it. `owner` is each recipe's group
+# (`0`: no wanted value depends on it), and `needs` the pairs `(group, needed)`
+# of a group and one whose values it reads. `needed` is always the larger
+# number, so descending order meets a group after everything it needs. There
+# are at most as many pairs as recipe inputs, however many values are wanted.
+function _footprint_groups(p::Plan)
+    cidof(v) = canon_id(p.graph, v.id)
+    # The first producer in execution order computes a value; a HAVE has none.
+    producer = Dict{ValueId,Int}(cidof(v) => 0 for v in p.have)
+    for (i, r) in enumerate(p.recipes), o in r.outputs
+        get!(producer, cidof(o), i)
+    end
+    readers = [Int[] for _ in p.recipes]
+    function reads!(group, v)
+        i = get(producer, cidof(v), 0)
+        i == 0 || push!(readers[i], group)
+        nothing
+    end
+    foreach(((j, v),) -> reads!(j, v), enumerate(p.want))
+    count = length(p.want)
+    owner = zeros(Int, length(p.recipes))
+    needs = Tuple{Int,Int}[]
+    for i in reverse(eachindex(p.recipes))
+        groups = unique!(sort!(readers[i]))
+        isempty(groups) && continue
+        if length(groups) == 1
+            owner[i] = only(groups)
+        else
+            owner[i] = count += 1
+            append!(needs, ((group, count) for group in groups))
+        end
+        foreach(v -> reads!(owner[i], v), p.recipes[i].inputs)
+    end
+    (; owner, needs, count)
+end
+
 # The return expression of a footprint body: each HAVE port's name, value and
 # recorded reads, plus the reads of the recipes the window emitter never
 # saw (computed whole: a bound-indexed gather or literal range view reads
 # constant positions, anything else the whole port). `recipes` are the
 # lowering's table recipes (`runtime_recipes`): a position read from bound
 # data is then read from the constants table when the footprint runs, so
-# the body of one program is the same for every binding.
+# the body of one program is the same for every binding. Every read carries
+# the group it belongs to (`_footprint_groups`); a union footprint has one.
 function _footprint_return(p::Plan, cells, names, declared = nothing, body = nothing;
                            guards = Dict{Int,Any}(), recipes = (), ops = nothing)
     recording = task_local_storage(_FOOTPRINT)
@@ -863,7 +907,11 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
     for r in p.recipes, o in r.outputs
         producers[cidof(o)] = r
     end
-    wants = Set(cidof(v) for v in p.want)
+    groups = recording.per_output ? _footprint_groups(p) : nothing
+    # Emitted plate cells record reads without a group; `partition_footprints`
+    # lowers the values that depend on one separately.
+    groups === nothing || isempty(recording.records) ||
+        error("internal: a per-output footprint met a plate cell")
     selection = recording.selection
     selected_port = selection === nothing ? nothing :
         findfirst(port -> port.name === first(selection), p.have)
@@ -879,24 +927,30 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
         end
     end
     slot(r) = get(slots, r, nothing)
-    reads = Dict(cid => copy(entries) for (cid, entries) in recording.records)
+    Entries = Vector{Tuple{Symbol,Any}}
+    reads = Dict{ValueId,Dict{Int,Entries}}(
+        cid => Dict(1 => copy(entries)) for (cid, entries) in recording.records)
     guard = nothing
-    record(cid, kind, expr) = push!(get!(() -> Tuple{Symbol,Any}[], reads, cid),
+    record(group, cid, kind, expr) = push!(
+        get!(Entries, get!(Dict{Int,Entries}, reads, cid), group),
         _footprint_guarded(guard, kind, expr))
-    entries_for(cid) = Expr(:tuple, (_footprint_entry(k, e)
-        for (k, e) in get(reads, cid, Tuple{Symbol,Any}[]))...)
+    readers(cid) = haskey(reads, cid) ? sort!(collect(keys(reads[cid]))) : Int[]
+    entries_for(cid, group) = Expr(:tuple,
+        (_footprint_entry(k, e) for (k, e) in reads[cid][group])...)
     # A view's reads are mapped at its binding: only a view whose value and
     # operands the body binds at its top level (not one a scan, a fused plate
     # or a branch arm absorbed) forwards its readers' positions.
     bound = body === nothing ? Set{Symbol}() :
         _footprint_bound_names(body, p, names; guards = values(guards))
-    for cid in wants
-        record(cid, :whole, nothing)
+    for (j, v) in enumerate(p.want)
+        record(groups === nothing ? 1 : j, cidof(v), :whole, nothing)
     end
     # Walk consumers before producers so an actual view forwards its readers'
     # positions to the parent. Constructing a view only reads shape/index
     # metadata; a copying gather retains the ordinary eager read below.
-    for r in reverse(p.recipes)
+    for (i, r) in Iterators.reverse(collect(enumerate(p.recipes)))
+        group = groups === nothing ? 1 : groups.owner[i]
+        group == 0 && continue
         guard = get(guards, r.id, nothing)
         r.op isa _AuthoredPlateCellOp && continue
         any(o -> cidof(o) in pushed, r.outputs) && continue
@@ -913,7 +967,7 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
         for (s, input) in enumerate(r.inputs)
             cid = cidof(input)
             if packed !== nothing && haskey(packed, s)
-                record(cid, :gathered, packed[s])
+                record(group, cid, :gathered, packed[s])
                 continue
             end
             if view !== nothing && s == view.slot && _footprint_indices_free(view) &&
@@ -926,25 +980,30 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                 mapping[view.params[s]] = Expr(:call, GlobalRef(Base, :LinearIndices), names[cid])
                 indexmap = _footprint_replace(view.native, mapping)
                 out = cidof(only(r.outputs))
-                entries = entries_for(out)
-                positions = view.declared_check === nothing ?
-                    Expr(:call, GlobalRef(@__MODULE__, :_footprint_view_positions),
-                        indexmap, names[out], entries) :
-                    Expr(:call, GlobalRef(@__MODULE__, :_footprint_typed_view_positions),
-                        raw, view.declared_check, indexmap, names[out], entries)
-                record(cid, :gathered, positions)
+                for reader in readers(out)
+                    entries = entries_for(out, reader)
+                    positions = view.declared_check === nothing ?
+                        Expr(:call, GlobalRef(@__MODULE__, :_footprint_view_positions),
+                            indexmap, names[out], entries) :
+                        Expr(:call, GlobalRef(@__MODULE__, :_footprint_typed_view_positions),
+                            raw, view.declared_check, indexmap, names[out], entries)
+                    record(reader, cid, :gathered, positions)
+                end
             elseif f !== nothing && f.kind === :reshape && f.roles[s] === :reshape_source &&
                     get(names, cid, nothing) in bound &&
                     get(names, cidof(only(r.outputs)), nothing) in bound
                 out = cidof(only(r.outputs))
-                if any(entry -> first(entry) === :whole, get(reads, out, ()))
-                    record(cid, :whole, nothing)
-                else
-                    record(cid, :reshape, Expr(:call, GlobalRef(@__MODULE__, :_footprint_reshape_entry),
-                        names[cid], names[out], entries_for(out)))
+                for reader in readers(out)
+                    if any(entry -> first(entry) === :whole, reads[out][reader])
+                        record(reader, cid, :whole, nothing)
+                    else
+                        record(reader, cid, :reshape,
+                            Expr(:call, GlobalRef(@__MODULE__, :_footprint_reshape_entry),
+                                names[cid], names[out], entries_for(out, reader)))
+                    end
                 end
             elseif literal !== nothing && first(literal) == s
-                record(cid, :literal, last(literal))
+                record(group, cid, :literal, last(literal))
             else
                 constant = f === nothing ? nothing :
                     _footprint_constant(r, f, s, producers, cidof, slot)
@@ -952,7 +1011,7 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                     inline = _footprint_inline_reads(r, s)
                     if inline !== nothing
                         for indices in inline.slices
-                            record(cid, :literal, indices)
+                            record(group, cid, :literal, indices)
                         end
                         isempty(inline.positions) && continue
                         constant = inline.positions
@@ -963,19 +1022,54 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
                     _footprint_selected_positions!(positions, last(selection), constant)
                     constant = positions
                 end
-                record(cid, constant === nothing ? :whole : :positions, constant)
+                record(group, cid, constant === nothing ? :whole : :positions, constant)
             end
         end
     end
+    groups === nothing || return _footprint_outputs_return(p, groups, reads, names, cidof)
     entries = Any[]
     for port in p.have
         selection === nothing || port.name === first(selection) || continue
         selected = selection === nothing ? nothing : last(selection)
         cid = cidof(port)
-        push!(entries, Expr(:tuple, QuoteNode(port.name), names[cid], entries_for(cid),
+        push!(entries, Expr(:tuple, QuoteNode(port.name), names[cid],
+                            haskey(reads, cid) ? entries_for(cid, 1) : Expr(:tuple),
                             QuoteNode(selected)))
     end
     Expr(:call, GlobalRef(@__MODULE__, :_footprint_collect), Expr(:tuple, entries...))
+end
+
+# The same per wanted value. Each group's reads are one call each, of a few
+# argument types whatever the size of the program: a tuple of every group's
+# reads would be a type that grows with it. The sets are combined at run time.
+function _footprint_outputs_return(p::Plan, groups, reads, names, cidof)
+    sets = Symbol("##footprint_sets") # no program value; the same for every binding
+    calls = Any[]
+    filled = falses(groups.count)
+    call!(f, args...) = push!(calls, Expr(:call, GlobalRef(@__MODULE__, f), sets, args...))
+    for (k, port) in enumerate(p.have)
+        cid = cidof(port)
+        haskey(reads, cid) || continue
+        for (group, entries) in sort!(collect(reads[cid]); by = first)
+            filled[group] = true
+            whole = any(entry -> first(entry) === :whole, entries)
+            for (kind, expr) in (whole ? ((:whole, nothing),) : entries)
+                call!(:_footprint_read!, group, k, names[cid], _footprint_entry(kind, expr))
+            end
+        end
+    end
+    # Descending, so a needed group's own needs are known: one that leads to no
+    # read of a port (bound data, literals) is left out.
+    for (group, needed) in Iterators.reverse(groups.needs)
+        filled[needed] || continue
+        filled[group] = true
+        call!(:_footprint_need!, group, needed)
+    end
+    ports = QuoteNode(Tuple(port.name for port in p.have))
+    call!(:_footprint_outputs, Expr(:call, Expr(:curly, GlobalRef(Base, :Val), ports)),
+          length(p.want))
+    Expr(:let, Expr(:(=), sets, Expr(:call, GlobalRef(@__MODULE__, :_FootprintSets), groups.count)),
+         Expr(:block, calls...))
 end
 
 # The constant positions a recipe computed whole reads of its input `s`, when
@@ -1290,6 +1384,82 @@ function _footprint_positions(port, records::Tuple)
 end
 @inline _cell_partition_positions(q::Integer) = Int[q]
 
+# The reads of a per-output footprint's groups while its body runs: each group's
+# own as runs `(port, first, last)` of linear positions, and the groups it
+# needs. Runs keep a block of parameters or a data range one element, and a
+# whole read is the run of every position, which absorbs any other of its port.
+struct _FootprintSets
+    runs::Vector{Vector{Tuple{Int,Int,Int}}}
+    needs::Vector{Vector{Int}}
+end
+_FootprintSets(count::Int) = _FootprintSets(
+    [Tuple{Int,Int,Int}[] for _ in 1:count], [Int[] for _ in 1:count])
+const _FOOTPRINT_WHOLE_RUN = (typemin(Int), typemax(Int))
+
+@noinline function _footprint_read!(sets::_FootprintSets, group::Int, k::Int, port, entry)
+    _footprint_runs!(sets.runs[group], k, _footprint_positions(port, (entry,)))
+end
+_footprint_runs!(runs, k::Int, ::Symbol) = (push!(runs, (k, _FOOTPRINT_WHOLE_RUN...)); nothing)
+function _footprint_runs!(runs, k::Int, positions::Vector{Int}) # sorted and unique
+    for i in positions
+        if !isempty(runs) && last(runs)[1] == k && last(runs)[3] == i - 1
+            runs[end] = (k, last(runs)[2], i)
+        else
+            push!(runs, (k, i, i))
+        end
+    end
+end
+@noinline _footprint_need!(sets::_FootprintSets, group::Int, needed::Int) =
+    (push!(sets.needs[group], needed); nothing)
+
+# Sorted runs without overlap or adjacency, in place.
+function _footprint_merge_runs!(runs)
+    length(runs) <= 1 && return runs
+    sort!(runs)
+    n = 1
+    for j in 2:length(runs)
+        k, lo, hi = runs[j]
+        port, first, last = runs[n]
+        if k == port && (lo <= last || lo == last + 1)
+            runs[n] = (port, first, max(last, hi))
+        else
+            runs[n += 1] = (k, lo, hi)
+        end
+    end
+    resize!(runs, n)
+end
+
+# One named tuple per wanted value: the first `count` groups, each with the
+# reads of every group it needs, directly or through another.
+@noinline function _footprint_outputs(sets::_FootprintSets, ::Val{ports}, count::Int) where {ports}
+    (; runs, needs) = sets
+    readers = zeros(Int, length(runs))
+    foreach(needed -> foreach(d -> readers[d] += 1, needed), needs)
+    for group in reverse(eachindex(runs))
+        for needed in needs[group]
+            append!(runs[group], runs[needed])
+            # A shared group's set is dropped at its last reader.
+            (readers[needed] -= 1) == 0 && (runs[needed] = Tuple{Int,Int,Int}[])
+        end
+        _footprint_merge_runs!(runs[group])
+    end
+    Row = _FootprintRow{ports,length(ports)}
+    Row[_footprint_row(Row, runs[j]) for j in 1:count]
+end
+const _FootprintReads = Union{Vector{Int},Symbol}
+const _FootprintRow{ports,N} = NamedTuple{ports,NTuple{N,_FootprintReads}}
+function _footprint_row(::Type{Row}, runs) where {Row}
+    reads = _FootprintReads[Int[] for _ in 1:fieldcount(Row)]
+    for (k, first, last) in runs
+        if (first, last) == _FOOTPRINT_WHOLE_RUN
+            reads[k] = :whole
+        else
+            append!(reads[k]::Vector{Int}, first:last)
+        end
+    end
+    Row(Tuple(reads))
+end
+
 function _footprint_selected_positions!(out, selection::_FootprintSelection, i::Integer)
     checkbounds(Bool, selection.mask, i) && selection.mask[i] && push!(out, i)
     out
@@ -1331,11 +1501,29 @@ function _footprint_selected(port::AbstractVector, records::Tuple, selection::_F
     unique!(sort!(positions))
 end
 
-const _FOOTPRINT_KERNELS = IdDict{Any,Any}()
-# Per kernel prepared from exemplars, the footprint kernels of other argument
-# types (`partition_footprint`), by the arguments' types.
-const _FOOTPRINT_RETYPED = IdDict{Any,Dict{Any,Any}}()
+# The footprint kernels `partition_footprint` and `partition_footprints` keep:
+# each kernel's own, and per kernel prepared from exemplars those of other
+# argument types, by the arguments' types.
+struct _FootprintKernels
+    typed::IdDict{Any,Any}
+    retyped::IdDict{Any,Dict{Any,Any}}
+end
+_FootprintKernels() = _FootprintKernels(IdDict{Any,Any}(), IdDict{Any,Dict{Any,Any}}())
+const _FOOTPRINT_KERNELS = _FootprintKernels()
+const _FOOTPRINTS_KERNELS = _FootprintKernels()
 const _FOOTPRINT_LOCK = ReentrantLock()
+
+function _kept_footprint_kernel(prepare, kept::_FootprintKernels, kernel::PreparedKernel, args)
+    lock(_FOOTPRINT_LOCK) do
+        typed = get!(() -> prepare(kernel, nothing), kept.typed, kernel)
+        signature = _exact_signature(typed)
+        signature === Nothing || args isa signature ||
+            length(args) != fieldcount(signature) || return get!(
+            () -> prepare(kernel, map(typeof, args)),
+            get!(() -> Dict{Any,Any}(), kept.retyped, kernel), typeof(args))
+        typed
+    end
+end
 
 """
     partition_footprint(kernel::PreparedKernel, args...) -> NamedTuple
@@ -1382,14 +1570,8 @@ footprint of the same plan lowered from those arguments' types, which is what
 a kernel prepared from them would read; it prepares that once per type.
 """
 function partition_footprint(kernel::PreparedKernel, args...)
-    footprint = lock(_FOOTPRINT_LOCK) do
-        typed = get!(() -> partition_footprint_kernel(kernel), _FOOTPRINT_KERNELS, kernel)
-        signature = _exact_signature(typed)
-        signature === Nothing || args isa signature ||
-            length(args) != fieldcount(signature) || return get!(
-            () -> _partition_footprint_kernel(kernel, nothing; argument_types = map(typeof, args)),
-            get!(() -> Dict{Any,Any}(), _FOOTPRINT_RETYPED, kernel), typeof(args))
-        typed
+    footprint = _kept_footprint_kernel(_FOOTPRINT_KERNELS, kernel, args) do kernel, argument_types
+        _partition_footprint_kernel(kernel, nothing; argument_types)
     end
     Base.invokelatest(footprint, args...)
 end
@@ -1404,14 +1586,18 @@ prepares it once here and holds it itself. Call a freshly prepared kernel
 through `Base.invokelatest` when crossing Julia's world-age boundary.
 """
 partition_footprint_kernel(kernel::PreparedKernel) = _partition_footprint_kernel(kernel, nothing)
-function _partition_footprint_kernel(kernel::PreparedKernel, selection; argument_types = nothing)
+# `plan` is the kernel's own, or that of some of its outputs over the same HAVE.
+function _partition_footprint_kernel(kernel::PreparedKernel, selection; argument_types = nothing,
+                                     per_output::Bool = false, plan::Plan = kernel.plan)
     # A plate several cells read is composed into them first: each composed
     # cell's reads are recorded at that cell's positions
     # (`_footprint_capture_program`), and their union is what computing the
     # plate once at the union of the rows reads. Composing here, before
     # lowering, also keeps a view the plate read from becoming a typed local
     # (`_owns_array_regions`), which a footprint must take as a whole read.
-    p = _cell_compose_shared(_lowering_plan(kernel.plan))
+    p = _lowering_plan(plan)
+    per_output && length(p.want) > 1 && (p = _footprint_compose_views(p))
+    p = _cell_compose_shared(p)
     # Row demand uses the value kernel's type evidence and retains its call
     # guard, except for a plan port: footprints recompute that bookkeeping
     # and ignore the supplied plan (the documented placeholder is nothing).
@@ -1420,9 +1606,188 @@ function _partition_footprint_kernel(kernel::PreparedKernel, selection; argument
         _plan_port_types(p, Any[argument_types...], Any)
     exact_signature = exemplar_types === nothing ? Nothing : Tuple{exemplar_types...}
     ast, constants, callables, recipes = _sharing_cell_plans() do
-        _lower_with_ops(p; footprint = true, footprint_selection = selection, exemplar_types)
+        _lower_with_ops(p; footprint = true, footprint_selection = selection,
+                        footprint_per_output = per_output, exemplar_types)
     end
     _prepare(p, ast, constants, _native_table(ast, callables), recipes; exact_signature)
+end
+
+"""
+    partition_footprints(kernel::PreparedKernel, args...) -> Vector{<:NamedTuple}
+
+The [`partition_footprint`](@ref) of each output of `kernel` separately, in the
+order its WANTs were requested: element `j` holds, for each HAVE port, the
+positions that computing the `j`-th output with `args` reads, or `:whole`. A
+kernel with one WANT returns one element, its `partition_footprint`.
+
+With `q = prepare(model; have = (:u,), want = (:mu, :sigma))`,
+`partition_footprints(q, u)[2].u` holds the positions of `u` that `sigma` reads.
+
+All outputs share one lowering and one compilation, so ask one kernel with many
+WANTs instead of preparing a kernel per output. The positions follow the rules
+of `partition_footprint`, applied to this kernel's own evaluation: an output
+reads what the values it depends on read, including another output it is
+computed from. Outputs that read one view, or one plate of views, keep their
+own positions of it. Together they can therefore be fewer than
+`partition_footprint(kernel, args...)`, which counts a plate of views that
+several values read as a whole. An output that depends on a
+[`plate_cell`](@ref) or [`plate_partition`](@ref) is lowered on its own, since
+the rows such a cell reads depend on the output.
+
+The footprint kernel is kept per `kernel`, and per argument types for a kernel
+prepared from `exemplars`, as for `partition_footprint`.
+"""
+function partition_footprints(kernel::PreparedKernel, args...)
+    footprints = _kept_footprint_kernel(_FOOTPRINTS_KERNELS, kernel, args) do kernel, argument_types
+        _partition_footprints_kernel(kernel; argument_types)
+    end
+    Base.invokelatest(footprints, args...)
+end
+
+"""
+    partition_footprints_kernel(kernel::PreparedKernel) -> PreparedKernel
+
+The kernel [`partition_footprints`](@ref) evaluates: called with `kernel`'s HAVE
+arguments, it returns the footprint of each output. `partition_footprints`
+prepares and keeps one per kernel for the process; prepare it once here to hold
+it yourself. Call a freshly prepared kernel through `Base.invokelatest` when
+crossing Julia's world-age boundary.
+"""
+partition_footprints_kernel(kernel::PreparedKernel) = _partition_footprints_kernel(kernel)
+function _partition_footprints_kernel(kernel::PreparedKernel; argument_types = nothing)
+    p = kernel.plan
+    celled = _footprint_celled_wants(p)
+    any(celled) || return _partition_footprint_kernel(kernel, nothing; argument_types,
+                                                      per_output = true)
+    outputs = Vector{Int}[[j] for j in findall(celled)]
+    all(celled) || push!(outputs, findall(!, celled))
+    kernels = Any[_partition_footprint_kernel(kernel, nothing; argument_types,
+        per_output = !celled[first(js)], plan = _footprint_outputs_plan(p, js)) for js in outputs]
+    # The parts answer the same arguments; one kernel calls them in turn.
+    ports = Tuple(v.name for v in p.have)
+    op = _FootprintParts{_FootprintRow{ports,length(ports)}}(kernels, outputs)
+    graph = Graph()
+    have = Value[value!(graph, v.name, valtype(v); declaration = v.declaration) for v in p.have]
+    want = value!(graph, :footprints, Any)
+    add!(graph, Tuple(have) => (want,), op)
+    parts = plan(graph; have, want = (want,))
+    _prepare(parts, _lower_with_ops(parts)...; exact_signature = _exact_signature(first(kernels)))
+end
+
+# The footprints of a kernel whose outputs are not all lowered together:
+# `outputs[i]` are the positions, among the kernel's outputs, that
+# `kernels[i]` answers.
+struct _FootprintParts{Row}
+    kernels::Vector{Any}
+    outputs::Vector{Vector{Int}}
+end
+function (parts::_FootprintParts{Row})(args...) where {Row}
+    rows = Vector{Row}(undef, sum(length, parts.outputs))
+    for (kernel, js) in zip(parts.kernels, parts.outputs)
+        reads = kernel(args...)
+        rows[js] = reads isa NamedTuple ? Row[Row(Tuple(reads))] : reads
+    end
+    rows
+end
+
+# Which of a plan's WANTs depend on a plate cell or partition.
+function _footprint_celled_wants(p::Plan)
+    any(r -> r.op isa _AuthoredPlateCellOp, p.recipes) || return falses(length(p.want))
+    cidof(v) = canon_id(p.graph, v.id)
+    computed = Set(cidof(v) for v in p.have)
+    celled = Set{ValueId}()
+    for r in p.recipes
+        found = r.op isa _AuthoredPlateCellOp || any(v -> cidof(v) in celled, r.inputs)
+        for o in r.outputs
+            cid = cidof(o)
+            cid in computed && continue
+            push!(computed, cid)
+            found && push!(celled, cid)
+        end
+    end
+    BitVector(cidof(v) in celled for v in p.want)
+end
+
+# The plan of some of a plan's WANTs, over the same HAVE.
+function _footprint_outputs_plan(p::Plan, outputs, recipes = p.recipes)
+    want = p.want[outputs]
+    cidof(v) = canon_id(p.graph, v.id)
+    producer = Dict{ValueId,Int}(cidof(v) => 0 for v in p.have)
+    for (i, r) in enumerate(recipes), o in r.outputs
+        get!(producer, cidof(o), i)
+    end
+    needed = falses(length(recipes))
+    need!(v) = (i = get(producer, cidof(v), 0); i == 0 || (needed[i] = true); nothing)
+    foreach(need!, want)
+    for i in reverse(eachindex(recipes))
+        needed[i] && foreach(need!, recipes[i].inputs)
+    end
+    _partial_subplan(p, p.have, want, recipes[needed])
+end
+
+# A plate that only builds views, such as each member's `reshape(view(u,
+# spans[i]), dims[i])`, reads what the plate reading its cells reads of them,
+# which the lowering follows once the two are one loop
+# (`_footprint_packed_reads!`). Fusion makes them one when a single plate reads
+# the first and it is no output. For several outputs, copy it into each plate
+# that reads it, so asking for one more output does not turn the reads of
+# another into the whole port. The copied body is a few statements, and a
+# footprint drops the values its reads do not need.
+function _footprint_compose_views(p::Plan)
+    g = p.graph
+    cidof(v) = canon_id(g, v.id)
+    readers = Dict{ValueId,Vector{Int}}()
+    for (i, r) in enumerate(p.recipes), cid in Set(cidof(v) for v in r.inputs)
+        push!(get!(() -> Int[], readers, cid), i)
+    end
+    wanted = Set(cidof(v) for v in p.want)
+    types = Ref{Any}(nothing)
+    value_types() = types[] === nothing ?
+        (types[] = _plate_contract_value_types(p; checked = true)) : types[]
+    recipes = copy(p.recipes)
+    changed = false
+    # Ascending, so a view of a view is first composed with what it views.
+    for index in eachindex(recipes)
+        recipes[index].op isa _AuthoredPlateLike || continue
+        producer = recipes[index] = _built_plate_recipe(recipes[index])
+        length(producer.outputs) == 1 || continue
+        cid = cidof(only(producer.outputs))
+        reading = get(readers, cid, Int[])
+        length(reading) + (cid in wanted) > 1 && _footprint_builds_views(p, producer) || continue
+        for i in reading
+            i > index && recipes[i].op isa _AuthoredPlateLike || continue
+            composed = _compose_plate_into(g, producer, recipes[i], cid; value_types)
+            composed === nothing && continue
+            recipes[i] = composed
+            changed = true
+        end
+    end
+    # A reader composed here may now be another's sole view.
+    changed ? _lowering_plan(_footprint_outputs_plan(p, eachindex(p.want), recipes)) : p
+end
+
+# Whether a plate's cell value is a view, or a view reshaped, of one of its
+# inputs. The cell's other statements then only compute where the view is.
+function _footprint_builds_views(p::Plan, r::Recipe)
+    inner = r.op.kernel.plan
+    any(t -> t.effectful || t.op isa Union{_AuthoredPlateOp,_AuthoredScanOp}, inner.recipes) &&
+        return false
+    cid(v) = canon_id(inner.graph, v.id)
+    views = Set{ValueId}()
+    types = nothing
+    for t in inner.recipes
+        access = _footprint_access(t; typed = false)
+        if access !== nothing && access.kind === :view
+            push!(views, cid(only(t.outputs)))
+            continue
+        end
+        slot = findfirst(v -> cid(v) in views, t.inputs)
+        slot === nothing && continue
+        types === nothing && (types = _footprint_cell_types(r.op, r.inputs, p.graph, p.recipes))
+        types === nothing && return false
+        _footprint_reshape_op(t, slot, types, cid) === nothing || push!(views, cid(only(t.outputs)))
+    end
+    cid(only(inner.want)) in views
 end
 
 # The argument types `kernel` was prepared from (its exact signature), with
