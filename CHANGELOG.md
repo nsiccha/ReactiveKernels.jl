@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.209
+
+- `ad_pullback`, `ad_value_and_pullback` and `ad_value_and_pullback!` on a
+  prepared pullback check whether a seed, argument or destination shares
+  memory with what the call reads or writes without allocating, at a cost
+  linear in the number of bound data fields. Bound data with hundreds of
+  fields made these checks allocate and grow quadratically: about 1 ms and
+  780 KB per call at 336 fields.
+
 ## 0.2.208
 
 - A strided real matrix, or its transpose or adjoint, times a strided vector of

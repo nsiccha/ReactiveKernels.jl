@@ -4153,21 +4153,64 @@ _ad_cache_content(context::DifferentiationInterface.Cache) =
     (DifferentiationInterface.unwrap(context),)
 _ad_cache_content(context) = ()
 
+# A value of such a type holds no array a caller's value could share memory
+# with: isbits values (`nothing`, numbers, `Bool`s) and what the walks below
+# never enter. Decided from the type, so the walks skip such fields and
+# elements without visiting them.
+_ad_holds_no_storage(::Type{T}) where {T} =
+    isbitstype(T) || T <: Union{Function,Module,Type,Symbol,String}
+
+# The fields of a `T` the walk over held storage reads. A nested plate calls
+# the cell body over its runtime tables. The plan and syntax tree contain
+# partially filled dictionaries and cycles.
+_ad_walked_fields(::Type{T}) where {T} = ntuple(identity, fieldcount(T))
+_ad_walked_fields(::Type{T}) where {T<:NonAllocatingKernel} =
+    map(name -> Base.fieldindex(T, name), (:f, :tables))
+_ad_walked_fields(::Type{T}) where {T<:PreparedKernel} =
+    map(name -> Base.fieldindex(T, name), (:f, :constants, :callables))
+
+# The walks below are generated from the types they read: one check per field
+# that can hold storage, read in place through every tuple, named tuple or
+# other immutable struct for which `inline` holds, and a call `leaf(value)` at
+# any other value. Recursing through `Base.tail` instead lost the element
+# types of a wide tuple (bound data with hundreds of fields) past Julia's
+# tuple-length limit, so each step dispatched dynamically and copied the rest
+# of the tuple: quadratic in its length. Passing an immutable value to a call
+# that Julia 1.10 did not inline boxed it.
+function _ad_fields_check(::Type{T}, value, leaf, inline) where {T}
+    checks = Any[]
+    for i in _ad_walked_fields(T)
+        check = _ad_value_check(fieldtype(T, i), :(getfield($value, $i)),
+                                leaf, inline)
+        check === false && continue
+        push!(checks, T <: Union{Tuple,NamedTuple} ? check :
+                      :(isdefined($value, $i) && $check))
+    end
+    isempty(checks) ? false : foldr((a, b) -> Expr(:||, a, b), checks)
+end
+_ad_value_check(::Type{T}, value, leaf, inline) where {T} =
+    _ad_holds_no_storage(T) ? false :
+    inline(T) ? _ad_fields_check(T, value, leaf, inline) : leaf(value)
+_ad_inline_tuple(::Type{T}) where {T} =
+    isconcretetype(T) && T <: Union{Tuple,NamedTuple}
+_ad_inline_immutable(::Type{T}) where {T} =
+    isconcretetype(T) && isstructtype(T) && !ismutabletype(T) &&
+    !(T <: AbstractArray)
+_ad_held_leaf(value) = :(_ad_any_array(f, x, $value))
+
 # Whether a caller's value `x` may share memory with what `held` holds.
 # A conservative match (e.g. disjoint views of one parent) costs only a copy.
 _ad_shares_memory(x, held, ids = nothing) = false
-_ad_shares_memory(x::Union{Tuple,NamedTuple}, held, ids) =
-    _ad_any_shares_memory(Tuple(x), held, ids)
+@generated _ad_shares_memory(x::X, held, ids) where {X<:Union{Tuple,NamedTuple}} =
+    _ad_fields_check(X, :x, value -> :(_ad_shares_memory($value, held, ids)),
+                     _ad_inline_tuple)
 _ad_shares_memory(x::Base.RefValue, held, ids) =
     isassigned(x) && _ad_shares_memory(x[], held, ids)
-_ad_any_shares_memory(::Tuple{}, held, ids) = false
-_ad_any_shares_memory(x::Tuple, held, ids) =
-    _ad_shares_memory(first(x), held, ids) ||
-    _ad_any_shares_memory(Base.tail(x), held, ids)
 
 function _ad_shares_memory(x::AbstractArray, held, ids)
     held === () && return false
-    isbitstype(eltype(x)) && return _ad_any_array(Base.mightalias, x, held)
+    _ad_holds_no_storage(eltype(x)) &&
+        return _ad_any_array(Base.mightalias, x, held)
     # Comparing every row of a ragged seed with every cached row is quadratic.
     # Index the storage identities used by mightalias, including the outer array
     # and view parents. Refill the index as rows can change per call.
@@ -4188,34 +4231,23 @@ _ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
 # capturing it (or a Set wrapper) on each visit to a nested cell's tables.
 function _ad_any_array(f::F, x, a::AbstractArray) where {F}
     f(x, a) && return true
-    isbitstype(eltype(a)) && return false
+    _ad_holds_no_storage(eltype(a)) && return false
     # A scratch slot can be empty until its cell first runs. Later slots
     # can already hold arrays that overlap an input.
     for i in eachindex(a)
-        isassigned(a, i) && _ad_any_array(f, x, a[i]) && return true
+        isassigned(a, i) && _ad_any_element(f, x, a, i) && return true
     end
     false
 end
-_ad_any_array(f::F, x, held::Base.RefValue) where {F} =
-    isassigned(held) && _ad_any_array(f, x, held[])
-_ad_any_array(f::F, x, held::NamedTuple) where {F} = _ad_any_array(f, x, values(held))
-_ad_any_array(f, x, ::Tuple{}) = false
-_ad_any_array(f::F, x, held::Tuple) where {F} =
-    _ad_any_array(f, x, first(held)) || _ad_any_array(f, x, Base.tail(held))
-# A nested plate calls the cell body over its runtime tables. The plan and
-# syntax tree contain partially filled dictionaries and cycles.
-@inline _ad_any_array(f::F, x, k::NonAllocatingKernel) where {F} =
-    _ad_any_array(f, x, k.f) || _ad_any_array(f, x, k.tables)
-@inline _ad_any_array(f::F, x, k::PreparedKernel) where {F} =
-    _ad_any_array(f, x, k.f) || _ad_any_array(f, x, k.constants) ||
-    _ad_any_array(f, x, k.callables)
-@generated function _ad_any_array(f::F, x, held::H) where {F,H}
-    (isstructtype(H) && fieldcount(H) > 0 &&
-     !(H <: Union{Function,Module,Type,Symbol,String})) || return false
-    checks = [:(isdefined(held, $i) && _ad_any_array(f, x, getfield(held, $i)))
-              for i in 1:fieldcount(H)]
-    foldr((a, b) -> Expr(:||, a, b), checks)
-end
+# Element `i` of `a`, read in place like a field.
+@generated _ad_any_element(f::F, x, a::A, i) where {F,A} = Expr(:block,
+    :(element = a[i]),
+    _ad_value_check(eltype(A), :element, _ad_held_leaf, _ad_inline_immutable))
+# References, mutable structs and dynamically typed values the generated
+# checks reach, and the held values a walk starts from.
+@generated _ad_any_array(f::F, x, held::H) where {F,H} =
+    isstructtype(H) && !_ad_holds_no_storage(H) ?
+        _ad_fields_check(H, :held, _ad_held_leaf, _ad_inline_immutable) : false
 
 # `x` itself when it shares no memory with `held`, else a copy of the same type.
 _ad_unshared(x, held, ids = nothing) =
