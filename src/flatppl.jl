@@ -1,7 +1,54 @@
-"""Experimental core FlatPPL expressions for deterministic cuts of an RK plan."""
-module FlatKernels
+# FlatPPL functions are embedded in a caller's program. Keep the names of
+# the inputs in plan order so the same function can serve multiple queries.
+struct FlatPPLSource
+    name::String
+    inputs::Vector{Symbol}
+    text::String
+    constants::Vector{Pair{String,Float64}}
+    dims::Union{Tuple{},Tuple{Int}}
+end
+Base.print(io::IO, src::FlatPPLSource) = print(io, src.text)
+Base.show(io::IO, ::MIME"text/plain", src::FlatPPLSource) = print(io, src.text)
 
-import ReactiveKernels as RK
+function (src::FlatPPLSource)(bindings)
+    args = map(src.inputs) do name
+        haskey(bindings, name) || throw(ArgumentError("missing FlatPPL expression for $name"))
+        ex = bindings[name]
+        ex isa AbstractString || throw(ArgumentError("expected FlatPPL source text for $name"))
+        ex
+    end
+    "$(src.name)($(join(args, ", ")))"
+end
+
+"""
+    ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
+
+Pack a column of vectors for a FlatPPL plate that sums each cell.
+Supply the returned `values`, `starts` and `ends` arrays as the fields
+of a single record argument. Each empty cell contributes the additive
+identity. The outer column must contain at least one cell.
+"""
+function flatppl_segments(groups::Vector{Vector{Float64}})
+    isempty(groups) && throw(ArgumentError("FlatPPL kernel: empty outer column"))
+    values, starts, ends = Float64[], Int[], Int[]
+    for xs in groups
+        if isempty(xs)
+            push!(values, 0.0)
+        else
+            append!(values, xs)
+        end
+        push!(starts, 1)
+        while length(starts) < length(values)
+            push!(starts, 0)
+        end
+        push!(ends, length(values))
+    end
+    (; values, starts, ends)
+end
+
+module _FlatPPL
+
+import ..ReactiveKernels as RK
 
 unsupported(message) = throw(ArgumentError("FlatPPL kernel: $message"))
 
@@ -26,12 +73,11 @@ function input(code, data::Union{Float64,Int,Vector{Float64},Vector{Int}})
     bounds = eltype(data) == Int ? (data isa Int ? (data, data) : extrema(data)) : nothing
     Term(code, eltype(data), n, bounds)
 end
-
-struct Emitter
-    name::String
-    definitions::Vector{String}
-    constants::Vector{Pair{String,Float64}}
+function input(code, data::Vector{Vector{Float64}})
+    isempty(data) && unsupported("empty outer column")
+    Term(code, Vector{Float64}, length(data))
 end
+input(code, data) = unsupported("expected a Float64 or Int scalar or vector for $code")
 
 function constant!(ctx, x::Float64)
     isfinite(x) || unsupported("nonfinite scalar")
@@ -51,9 +97,24 @@ function axis(args)
 end
 
 function gather(x, i)
+    x.element === Vector{Float64} && unsupported("ragged gather")
     !x.mapped && x.n !== nothing && i.bounds !== nothing || unsupported("unverified index $x[$i]")
     1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("index outside $x")
     Term("$x[$i]", x.element, i.n, x.bounds, i.mapped)
+end
+
+function sum!(ctx, x)
+    if x.element === Vector{Float64} && x.mapped
+        # A new segment discards the old carry before adding its first
+        # value. Only a choice between valid scalars is eager here.
+        step = "$(ctx.name)_sum$(length(ctx.definitions)+1)"
+        push!(ctx.definitions,
+              "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + data.values[i]")
+        code = "scan($step, 0.0, indicesof($x.values), $x)[$x.ends]"
+        return Term(code, Float64, x.n, nothing, true)
+    end
+    x.element === Float64 && x.n !== nothing && !x.mapped || unsupported("sum domain")
+    Term("sum($x)", Float64)
 end
 
 # Use RK's source reader. In particular a captured helper denotes a function
@@ -70,16 +131,36 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE)
     expr!(ctx, body, env, RK._kernel_endpoint_source_module(f), captures)
 end
 
+function helper_source(f, types)
+    source = RK._provided_source(f, types)
+    if source === nothing
+        # Ordinary named Julia functions use the same method reader as
+        # cpp_source and jax_source. Never execute a helper on sample data.
+        RK._cpp_package_function(f) || unsupported("no recorded source for $f")
+        source = RK._lowered_source(f, types)
+        source isa String && unsupported(source)
+        source === nothing && unsupported("no source for $f")
+        source[4] === nothing || unsupported("vararg tuple in $f")
+    end
+    source
+end
+
 function helper!(ctx, f, args)
     types = Tuple(x.element for x in args)
-    source = RK._provided_source(f, types)
-    source === nothing && unsupported("no recorded source for $f")
+    key = (f, types)
+    key in ctx.active && unsupported("recursive helper $f")
+    source = helper_source(f, types)
     names, body, mod = source[1:3]
     length(names) == length(args) || unsupported("helper arity")
     length(source) >= 7 && !isempty(source[7]) && unsupported("helper keywords")
     length(source) >= 9 && !isempty(source[9]) && unsupported("helper defaults")
     formals = [Term("arg$i", x.element) for (i,x) in enumerate(args)]
-    result = expr!(ctx, body, Dict{Symbol,Any}(zip(names, formals)), mod, (;))
+    push!(ctx.active, key)
+    result = try
+        expr!(ctx, body, Dict{Symbol,Any}(zip(names, formals)), mod, (;))
+    finally
+        pop!(ctx.active)
+    end
     result.n === nothing || unsupported("vector result of scalar helper")
     id = "$(ctx.name)_helper$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$id($(join(formals, ", "))) = $result")
@@ -92,6 +173,22 @@ function call!(ctx, f, args; broadcast=false)
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return call!(ctx, first(args), args[2:end]; broadcast=true)
     f === identity && return only(args)
+    if f isa Union{RK.PreparedKernel,RK._KernelPreparedChild}
+        broadcast && unsupported("broadcast of a prepared kernel")
+        kernel = f isa RK.PreparedKernel ? f : f.kernel
+        kernel.plan === RK._EXECUTION_PLAN && unsupported("discarded prepared plan")
+        length(kernel.plan.want) == 1 || unsupported("prepared kernel needs one output")
+        return only(body!(ctx, kernel.plan, args))
+    end
+    f === sum && !broadcast && return sum!(ctx, only(args))
+    any(x -> x isa Term && x.element === Vector{Float64}, args) &&
+        unsupported("ragged columns require a per-cell sum")
+    if f === collect || f === vec
+        x = only(args)
+        !broadcast && !x.mapped && x.n !== nothing || unsupported("expected a vector for $f")
+        # A collected range or linearized column already has one axis.
+        return x
+    end
     broadcast && f in (getindex, view, RK._readonly_gather, vcat, RK._native_vcat,
                         (:), eachindex, length) && unsupported("broadcast of $f")
     if f in (getindex, view, RK._readonly_gather) && length(args) == 2
@@ -132,12 +229,26 @@ function scalar!(ctx, f, args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
+    # Preserve a structural one-step lag and check the shifted range at
+    # its eventual gather, including the first iteration.
+    if f === (-) && length(args) == 2 && args[2].code == "1"
+        i = first(args)
+        if i.bounds !== nothing && first(i.bounds) > typemin(Int)
+            lo, hi = i.bounds
+            return Term("($i $dot- 1)", Int, n, (lo - 1, hi - 1))
+        end
+    end
+    if f === (/) && length(args) == 2 && args[1].element === Float64 &&
+       args[2].element === Int && args[2].n === nothing && args[2].bounds !== nothing &&
+       first(args[2].bounds) > 0
+        return Term("($(args[1]) $dot/ $(args[2]))", Float64, n)
+    end
     if f in (+, -, *, /)
         all(x -> x.element === Float64, args) || unsupported("integer arithmetic in $f")
         f === (-) && length(args) == 1 && return Term("(-$(only(args)))", Float64, n)
         length(args) == 2 || unsupported("arity of $f")
         return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
-    elseif f in (tanh, exp, expm1, sin, cos, abs) && only(args).element === Float64
+    elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt) && only(args).element === Float64
         return Term("$f$dot($(only(args)))", Float64, n)
     end
     helper!(ctx, f, args)
@@ -150,7 +261,7 @@ function expr!(ctx, ex, env, mod, captures)
     # Literal structural indices, e.g. a first element or a lag-one start.
     # A bound index instead comes from an integer input with checked bounds.
     ex isa Int && return Term(string(ex), Int, nothing, (ex, ex))
-    ex isa Function && return ex
+    ex isa Union{Function,RK.PreparedKernel,RK._KernelPreparedChild} && return ex
     field = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
     if field && haskey(env, ex.args[1])
         record, name = env[ex.args[1]], ex.args[2].value
@@ -241,36 +352,83 @@ function recipe!(ctx, r, args)
     call!(ctx, op, args)
 end
 
-function body!(ctx, plan, args)
+function body!(ctx, plan, args; inputs=nothing)
     length(plan.have) == length(args) || unsupported("plan input count")
     key(v) = RK.canon_id(plan.graph, v.id)
     values = Dict{RK.ValueId,Any}(key(v) => a for (v,a) in zip(plan.have, args))
     for r in plan.recipes
         r.effectful && unsupported("effectful recipe")
+        length(r.outputs) == 1 || unsupported("multiple outputs in a recipe")
         result = recipe!(ctx, r, [values[key(v)] for v in r.inputs])
         values[key(only(r.outputs))] = result
+    end
+    # A shape check can read a computed length. Use the exact integer
+    # known for this binding while keeping the length expression in source.
+    for check in plan.checks
+        inputs === nothing && unsupported("check inside a plate or scan")
+        actual = map(check.args) do a
+            a isa RK.Value || return a
+            j = findfirst(v -> key(v) == key(a), plan.have)
+            j === nothing || return inputs[plan.have[j].name]
+            x = values[key(a)]
+            x isa Term && x.n === nothing && x.bounds !== nothing &&
+                first(x.bounds) == last(x.bounds) || unsupported("check on intermediate $(a.name)")
+            first(x.bounds)
+        end
+        check.f(actual...)
     end
     [values[key(v)] for v in plan.want]
 end
 
-"""
-    emit(plan, inputs; name="predict")
-
-Translate a single-output, deterministic RK plan. Supply a dictionary from
-HAVE names to terms. The caller declares the returned constants as real data
-fields of the FlatPPL record `bound` and inserts the definitions before use.
-Reserve `name` and its `name_` prefix for this cut. Callers must validate each
-binding before reuse, including the range of every index array.
-"""
-function emit(plan::RK.Plan, inputs; name="predict")
-    occursin(r"^[A-Za-z][A-Za-z0-9_]*$", name) || unsupported("invalid name $name")
-    ctx = Emitter(name, String[], Pair{String,Float64}[])
-    args = [inputs[v.name] for v in plan.have]
-    params = [rename(x, "port$j") for (j,x) in enumerate(args)]
-    result = only(body!(ctx, plan, params))
-    result isa Term || unsupported("expected one numeric result")
+function emit(plan::RK.Plan, inputs, name)
+    occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
+    length(plan.want) == 1 || unsupported("expected one output")
+    ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[])
+    names = Symbol[v.name for v in plan.have]
+    params = map(enumerate(names)) do (j, port)
+        haskey(inputs, port) || unsupported("missing input $port")
+        input("port$j", inputs[port])
+    end
+    result = only(body!(ctx, plan, params; inputs))
+    result isa Term && result.element in (Int, Float64) || unsupported("expected one numeric result")
     push!(ctx.definitions, "$name($(join(params, ", "))) = $result")
-    (; name, ctx.definitions, ctx.constants, result, call="$name($(join(args, ", ")))")
+    dims = result.n === nothing ? () : (result.n,)
+    RK.FlatPPLSource(name, names, join(ctx.definitions, "\n"), ctx.constants, dims)
 end
 
+end # module _FlatPPL
+
+"""
+    ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel)
+    ReactiveKernels.flatppl_source(plan::Plan, inputs; name=:kernel)
+
+Translate one deterministic result to core FlatPPL. Supply a named tuple or
+dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
+scalars and nonempty vectors of those types. Bind again for each new data
+set to check its shapes and one-based index ranges.
+
+The result's `text` contains function definitions. Reserve `name` and its
+underscore prefix in the calling program. Declare each pair in `constants`
+as a real field of the program's `bound` data record. `dims` gives the output
+shape for this binding. Calling the result on a named tuple or dictionary
+of trusted FlatPPL expressions formats a call in the plan's input order.
+
+For example, with inputs `(:x, :group)` in that order, the call
+`src((group="bound.group", x="point.x"))` returns the expression
+`"kernel(point.x, bound.group)"`.
+
+The supported subset includes scalar arithmetic and helpers, prepared
+calls with a retained plan, vector broadcasts, sums and gathers, elementwise
+plates and single-sequence scalar scans whose output equals the next state.
+For a per-cell sum, pass a vector of real vectors and bind the record from
+`ReactiveKernels.flatppl_segments`. Lazy branches and empty scans are
+unsupported. The caller supplies data, distributions and queries.
+"""
+function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
+                        want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)
+    p = want === _KERNEL_DEFAULT_BOUNDARY ? plan(spec; have) :
+        plan(spec; have, want=_kernel_want_leaves(want))
+    flatppl_source(p, inputs; name)
 end
+flatppl_source(p::Plan, inputs; name=:kernel) =
+    _translate_in_latest_world(() -> _FlatPPL.emit(p, inputs, String(name)), FlatPPLSource)

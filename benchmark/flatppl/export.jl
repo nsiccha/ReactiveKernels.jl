@@ -3,7 +3,6 @@
 import ReactiveKernels as RK, ReactiveKernelsPPL as P
 import JSON
 using Test
-include("FlatKernels.jl")
 include("fixtures.jl")
 include(abspath(ENV["RKPPL_FLATPPL"]))
 const F = RKPPLFlatPPL
@@ -40,7 +39,7 @@ end
 # A fused affine recipe can refer to an identity block of the packed
 # vector directly. Build this port in layout order without enumerating
 # the array coordinates or substituting a transformed value.
-function predictor_plan(spec, layout, ports, query)
+function predictor_plan(spec, layout, ports, query, inputs)
     cut() = RK.plan(spec; have=Tuple(sort!(collect(keys(ports)))), want=:mu)
     try
         return cut()
@@ -53,8 +52,9 @@ function predictor_plan(spec, layout, ports, query)
         pieces = [isempty(e.dims) ? "[$(args[e.name])]" : string(args[e.name]) for e in entries]
         "cat($(join(pieces, ", ")))"
     end
-    ports[:unconstrained] = FlatKernels.Term(pack(ports), Float64, layout.total)
+    ports[:unconstrained] = pack(ports)
     query[:unconstrained] = pack(query)
+    inputs[:unconstrained] = zeros(layout.total)
     cut()
 end
 
@@ -70,34 +70,36 @@ function program(built, plan)
              first(s.args) in (:~, Symbol(".~"))]
     @assert length(draws) == length(built.layout.entries) + 1
     foreach(st -> F.emit!(p, st), draws[1:end-1])
-    ports = Dict{Symbol,FlatKernels.Term}()
+    inputs = Dict{Symbol,Any}()
+    ports = Dict{Symbol,String}()
     query = Dict{Symbol,String}()
     for e in built.layout.entries
         val = p.values[e.name]
-        n = isempty(val.dims) ? nothing : only(val.dims)
-        ports[e.name] = FlatKernels.Term(val.code, Float64, n)
+        # Only the type and shape of each real draw are needed to emit it.
+        inputs[e.name] = isempty(val.dims) ? 0.0 : zeros(only(val.dims))
+        ports[e.name] = val.code
         query[e.name] = "point.$val"
     end
     for name in (:x, :g)
         haskey(plan.columns, name) || continue
-        ports[name] = FlatKernels.input(F.value(p, name).code, plan.columns[name])
-        query[name] = ports[name].code
+        inputs[name] = plan.columns[name]
+        ports[name] = F.value(p, name).code
+        query[name] = ports[name]
     end
-    cut = predictor_plan(spec, built.layout, ports, query)
-    kernel = FlatKernels.emit(cut, ports)
+    cut = predictor_plan(spec, built.layout, ports, query, inputs)
+    kernel = RK.flatppl_source(cut, inputs; name=:predict)
     for (id, value) in kernel.constants
         push!(p.inputs, id => "reals")
         p.data[id] = value
     end
-    append!(p.statements, kernel.definitions)
+    push!(p.statements, kernel.text)
     id = F.identifier(p, :mu)
-    push!(p.statements, "$id = $(kernel.call)")
-    p.values[:mu] = F.Value(id, (kernel.result.n,))
+    push!(p.statements, "$id = $(kernel(ports))")
+    p.values[:mu] = F.Value(id, kernel.dims)
     F.emit!(p, last(draws))
     @assert length(p.observed) == 1 && isempty(p.logweights) && isempty(p.factors)
     @assert length(p.coordinates) == built.layout.total
     sizes = external_sizes!(p)
-    expected = [query[v.name] for v in cut.have]
     source = """
     flatppl_compat = "0.1"
     $(join(("$k = external(posintegers)" for k in sort!(collect(keys(sizes)))), "\n"))
@@ -106,7 +108,7 @@ function program(built, plan)
     joint = lawof(record($(F.record(p.joint))))
     posterior = restrict(joint, record($(F.record(p.observed))))
     point = elementof(cartprod($(F.record(p.latent))))
-    expected = $(kernel.name)($(join(expected, ", ")))
+    expected = $(kernel(query))
     inputs = point
     outputs = logdensityof(posterior, point)
     """
@@ -144,6 +146,5 @@ function export_cases(root)
 end
 
 if abspath(PROGRAM_FILE) == @__FILE__
-    include("guards.jl")
     @testset "FlatPPL export" export_cases(mkpath(only(ARGS)))
 end

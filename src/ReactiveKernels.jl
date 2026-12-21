@@ -168,6 +168,7 @@ include("js_random.jl")
 include("js_records.jl")
 include("js_complex.jl")
 include("cpp.jl")
+include("flatppl.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError

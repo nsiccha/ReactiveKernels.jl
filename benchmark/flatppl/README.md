@@ -13,21 +13,23 @@ The C++ emitter resolves source recipes in `_cpp_source_recipe` in
 [`cpp_loops.jl`](../../src/cpp_loops.jl). JavaScript walks canonical
 value IDs in `_js_plan_body!` and enters the bodies with `_js_plate!` and
 `_js_scan!` in [`js.jl`](../../src/js.jl).
-[`FlatKernels.jl`](FlatKernels.jl) reads the same plan, including the
+[`flatppl.jl`](../../src/flatppl.jl) reads the same plan, including the
 generated operation body and the recorded source of a compiled helper.
-It uses RK internals and is a research module outside the package API.
+The package provides `ReactiveKernels.flatppl_source`. Only the model
+bridge and numerical experiment depend on the external exporter.
 
 1. Select the deterministic output on `P.export_spec(built, plan)` with
    `RK.plan(spec; have, want=:mu)`. Here `P` is ReactiveKernelsPPL.
    The test bridge supplies a packed vector only when the affine recipe
    needs one and all layout entries have identity transforms.
-2. Supply each input by its RK port name. Use `FlatKernels.input(code, data)`
-   for data and `FlatKernels.Term(code, Float64, n)` for a sampled vector
-   (omit `n` for a scalar). The code names an existing FlatPPL value.
-3. Call `k = FlatKernels.emit(cut, ports; name="predict")`. Reserve that
-   identifier and its prefix, add `k.constants` as real fields of `bound`,
-   and insert `k.definitions` before using `k.call`. Revalidate on each
-   binding. The bounds check on a gather uses that binding's integer data.
+2. Provide example inputs by RK port name. Use the actual index arrays.
+   The test bridge supplies zeros of the right shape for the real draws.
+3. Call `k = RK.flatppl_source(cut, inputs; name=:predict)`. Reserve that
+   identifier and its prefix, add `k.constants` as real fields of `bound`
+   and insert `k.text` before the calls. Pass named FlatPPL expressions
+   to `k(ports)` for the observation and `k(query)` for the point query.
+   Revalidate on each binding. The bounds check on a gather uses that
+   binding's integer data.
 
 [`export.jl`](export.jl) demonstrates this for one predictor between the
 priors and a vector observation. It uses the original exporter for the
@@ -58,7 +60,7 @@ julia --startup-file=no --project="$RK_ENV" benchmark/flatppl/native.jl "$out"
   give the compiler build and Python installation commands. Use FlatPPL
   Rust `b612d635e3f959e597957533e6338197ae93cf57` and Python
   `548ace310ad1384c7b98f30c8f2d0b861ec7c308`, JAX and jaxlib 0.12.0.1.
-- The Julia run uses Julia 1.10.12, RK 0.2.199, ReactiveKernelsPPL
+- The Julia run uses Julia 1.10.12, RK 0.2.201, ReactiveKernelsPPL
   `eec7a1dd46d57ab28fb8b22b91ed4755ac905c6e`, MutatingFunctions
   `7f029c3e7e7bae54c2cda8ff41c3b0d20bc359da`, Enzyme
   `0b3ea488aff5d863f752ad6e0d846ae7f30b2850` with its matching EnzymeCore
@@ -112,5 +114,7 @@ carry that is also the output, including a one-field named carry. A
 zero-step scan needs an empty sequence, which the pinned FlatPPL build
 cannot construct here. The bridge tests that refusal. Empty vectors,
 out-of-range gathers and lazy branches outside the subset are rejected
-in [`guards.jl`](guards.jl). Ragged plates, arbitrary history, multiple
-carry fields and stochastic scan statements are outside this experiment.
+in the [package tests](../../test/test_flatppl_source.jl). The package also
+supports [per-cell sums](../../docs/src/flatppl.md) of unequal-length vectors.
+General ragged plates, arbitrary history, multiple carry fields and stochastic
+scan statements are outside this experiment.

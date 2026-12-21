@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.201
+
+- `ReactiveKernels.flatppl_source` translates a single deterministic kernel
+  result into core FlatPPL function definitions. It supports captured scalar
+  helpers, prepared calls, checked vector gathers, elementwise plates and
+  scalar scans. `ReactiveKernels.flatppl_segments` packs unequal-length
+  vectors for a per-cell sum.
+
 ## 0.2.200
 
 - `ReactiveKernels.DistributionParameterFailure(message)` is a
