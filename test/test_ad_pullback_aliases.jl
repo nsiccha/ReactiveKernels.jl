@@ -93,6 +93,89 @@ end
     @test value[2] == 0.5 .* rows[2]
 end
 
+# The first coordinate scales each cell. The remaining coordinates form
+# matrices packed by columns, with a different number of rows per cell.
+@kernel pullback_matrix(x, blocks, dims, rows, indices) = begin
+    a = x[1]
+    z = plate(blocks, dims) do block, shape
+        reshape(view(x, block), shape)
+    end
+    cross2 = plate(z) do cell
+        a .* cell[:, 1]
+    end
+    cross3 = plate(z) do cell
+        a .* cell[:, 2] .+ cell[:, 1]
+    end
+    f = plate(indices) do i
+        a .* rows[i]
+    end
+    h = plate(indices) do i
+        a .* rows[i] .+ rows[i]
+    end
+    return cross2, cross3, f, h
+end
+
+function ragged_cost(q, p, dx, seed, x)
+    q(x)
+    ad_value_and_pullback!(p, dx, seed, x)
+    (@allocated(q(x)),
+     @allocated(ad_value_and_pullback!(p, dx, seed, x)),
+     @allocations(ad_value_and_pullback!(p, dx, seed, x)))
+end
+
+@testset "ragged pullbacks of matrix columns and independent rows" begin
+    ns = [2, 4, 1]
+    dims = [(m, 3) for m in ns]
+    rows = [collect(1.0:m) for m in ns]
+    offsets = cumsum([1; prod.(dims)])
+    blocks = [(offsets[i] + 1):offsets[i + 1] for i in eachindex(ns)]
+    bound = (; blocks, dims, rows, indices = collect(eachindex(rows)))
+    x = fill(0.3, last(offsets))
+    dx = similar(x)
+    unit = ntuple(_ -> ones.(ns), 2)
+    signed = (copy.(rows), [-row ./ 2 for row in rows])
+    # Older Enzyme builds allocate caches of Julia references on each
+    # reverse pass even when the per-cell arrays are reused.
+    pooled = isdefined(Enzyme, :has_dogfood_repair) &&
+             Enzyme.has_dogfood_repair(:tracked_tape_pool)
+    @testset "$want" for want in ((:cross2, :cross3), (:f, :h))
+        cross = want == (:cross2, :cross3)
+        q = prepare_nonallocating(prepare(pullback_matrix; want, bound), x)
+        p = prepare_ad_pullback(q, REV, unit, x; active = :x)
+        out, _ = ad_value_and_pullback!(p, dx, unit, x)
+        saved = map(copy, out)
+        for (u, seed) in ((x, unit), (sin.(eachindex(x)), signed), (x, unit))
+            original = deepcopy((u, seed))
+            (f, h), g = ad_value_and_pullback!(p, dx, seed, u)
+            @test (u, seed) == original
+            @test g === dx
+            @test f === out[1] && h === out[2]
+            @test all(f .=== saved[1]) && all(h .=== saved[2])
+            expected = zero(u)
+            for i in eachindex(ns)
+                z = reshape(u[blocks[i]], dims[i])
+                v, w = cross ? (z[:, 1], z[:, 2]) : (rows[i], rows[i])
+                @test f[i] ≈ u[1] .* v
+                @test h[i] ≈ u[1] .* w .+ v
+                s, t = seed[1][i], seed[2][i]
+                expected[1] += sum(v .* s) + sum(w .* t)
+                if cross
+                    # Both outputs read the first column. Neither reads the third.
+                    dz = reshape(view(expected, blocks[i]), dims[i])
+                    dz[:, 1] .= u[1] .* s .+ t
+                    dz[:, 2] .= u[1] .* t
+                end
+            end
+            @test g ≈ expected
+            primal, bytes, count = ragged_cost(q, p, dx, seed, u)
+            @test primal == 0
+            if pooled
+                @test (bytes, count) == (0, 0)
+            end
+        end
+    end
+end
+
 @testset "borrowed NonAllocatingKernel pullback values fed back" begin
     p = prepare_ad_pullback(na(pullback_alias_exp, x0; want = :y), REV, s0, x0;
                             active = :x)
