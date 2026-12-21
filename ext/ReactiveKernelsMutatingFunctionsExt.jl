@@ -435,7 +435,11 @@ end
 @inline @generated _operands_step_type(::Type{S}, op, args::Tuple) where {S} =
     :(ReactiveKernels._nonalloc_step_type(S, op, $(ReactiveKernels._operand_fields(args)...)))
 
-@inline function cache_apply!(slot::Base.RefValue{S}, op, args::Vararg{Any,N}) where {S,N}
+# Let Julia decide whether to inline a step when seeding or running the primal.
+# A materialization can include several loops and a fresh-buffer path. Reusing
+# the method for equal operand types avoids cloning them at every assignment.
+# Keep the operation type explicit even when the callable is only forwarded.
+function cache_apply!(slot::Base.RefValue{S}, op::F, args::Vararg{Any,N}) where {S,F,N}
     R = _operands_step_type(S, op, args)
     R isa Type && isconcretetype(R) && return _cache_apply_as!(slot, R, op, args)
     slot[] = _apply_operands!!(slot[], op, args)

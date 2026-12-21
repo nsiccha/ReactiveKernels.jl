@@ -21,6 +21,13 @@ end
     z = y .* x .- u[1]
     total = sum(z .* z) + sum(y)
 end
+# Two calls to the same buffer operation. Both results stay live, and each
+# buffer can change length independently of the other.
+@kernel repeated_steps(u::Vector{Float64}, x::Vector{Float64}, y::Vector{Float64}) = begin
+    a = u[1] .* x .+ u[2]
+    b = u[1] .* y .+ u[2]
+    total = sum(abs2, a) - sum(abs2, b) + sum(a) - 2 * sum(b)
+end
 @kernel lengths_extremes(u::Vector{Float64}, x::Vector{Float64}) = begin
     total = maximum(u[1] .* x) + minimum(u[2] .+ abs.(x))
 end
@@ -139,6 +146,11 @@ end
     end
     @testset "a chain of broadcasts" begin
         gl_check(GL.lengths_chain, (:u, :x), [(u, x[1:n]) for n in lengths])
+    end
+    @testset "repeated steps with independent buffers" begin
+        y = reverse(x)
+        sizes = ((9, 9), (0, 9), (12, 4), (4, 12), (4, 0), (9, 9))
+        gl_check(GL.repeated_steps, (:u, :x, :y), [(u, x[1:n], y[1:m]) for (n, m) in sizes])
     end
     @testset "extremes" begin
         gl_check(GL.lengths_extremes, (:u, :x), [(u, x[1:n]) for n in lengths if n > 0])
