@@ -578,9 +578,13 @@ using ReactiveKernels: @kernel
 @kernel first_value(labels::AbstractVector{String}, x) = out = x[1]
 @kernel bycolumn(z,k) = out = view(z,:,k)
 @kernel bypacked(x,m,n,k) = out = view(reshape(x,m,n),:,k)
+@kernel indexed_column(z,k) = out = z[:, k]
+@kernel called_column(z,k) = out = getindex(z, :, k)
+@kernel packed_column(x,m,n,k) = out = reshape(x,m,n)[:, k]
 pick(x::Vector) = x[1]
 pick(x::SubArray) = x[2]
 @kernel view_dispatch(z,k) = out = pick(view(z,:,k))
+@kernel copy_dispatch(z,k) = out = pick(z[:, k])
 @kernel triple(a,b,c) = out = a*b*c
 @kernel guarded(x) = out = ifelse((-2.0 <= x) & (x <= 2.0),
     exp.(ifelse((-2.0 <= x) & (x <= 2.0), x, 0.0)), NaN)
@@ -610,7 +614,7 @@ pick(x::SubArray) = x[2]
     @test_throws MethodError RK.flatppl_source(fixed, (labels=idx,))
 end
 
-@testset "Column views keep the row count and Julia view type" begin
+@testset "Column reads keep the row count and Julia copy or view type" begin
     z = [1.0 2.0; 3.0 4.0; 5.0 6.0]
     src = RK.flatppl_source(bycolumn, (; z, k=2))
     @test src.text == "kernel(port1, port2) = port1[:, port2]"
@@ -618,7 +622,22 @@ end
     @test RK.prepare(bycolumn)(z, 2) == z[:,2]
     @test endswith(RK.flatppl_source(view_dispatch, (; z, k=1)).text, "[2]")
     @test RK.prepare(view_dispatch)(z, 1) == 3.0
+    @test endswith(RK.flatppl_source(copy_dispatch, (; z, k=1)).text, "[1]")
+    @test RK.prepare(copy_dispatch)(z, 1) == 1.0
+    for spec in (indexed_column, called_column)
+        column = RK.flatppl_source(spec, (; z, k=2))
+        @test column.text == src.text
+        @test column.dims == (3,)
+        result = RK.prepare(spec)(z, 2)
+        @test result == z[:,2]
+        @test result isa Vector{Float64} && !Base.mightalias(result, z)
+        @test_throws "column index outside" RK.flatppl_source(spec, (; z, k=0))
+        @test_throws "column index outside" RK.flatppl_source(spec, (; z, k=3))
+        @test_throws "scalar column" RK.flatppl_source(spec, (; z, k=[1]))
+        @test_throws "scalar column" RK.flatppl_source(spec, (; z, k=1.0))
+    end
     packed(m,n,k) = RK.flatppl_source(bypacked, (x=sin.(1:m*n), m, n, k))
+    @test RK.flatppl_source(packed_column, (x=vec(z), m=3, n=2, k=2)).text == packed(3,2,2).text
     @test packed(2,1,1).text == packed(23,3,2).text
     @test packed(2,1,1).dims == (2,)
     @test_throws "column index outside" packed(2,1,0)
@@ -750,6 +769,7 @@ end
     end
     M = RK._stack_rows(rows, width, nrows)
     col = view(M, :, j)
+    copied = M[:, j]
 end
 @kernel restack(A, ga, width, nrows) = M = RK._stack_rows(A[ga, :], width, nrows)
 
@@ -767,6 +787,12 @@ end
         @test src.dims == (nrows,)
         @test src.text == "kernel(port1, port2, port3, port4, port5, port6, port7) = (port1[port2, :] .* port3[port4, :])[:, port7]"
         @test RK.prepare(assembled; want=:col)(values(data)...) == A[ga,j] .* B[gb,j]
+        copied = RK.flatppl_source(assembled, data; want=:copied)
+        @test copied.text == src.text
+        @test copied.dims == (nrows,)
+        @test RK.prepare(assembled; want=:copied)(values(data)...) == A[ga,j] .* B[gb,j]
+        @test_throws "column index outside" RK.flatppl_source(
+            assembled, (; data..., j=width+1); want=:copied)
         emit(d) = RK.flatppl_source(assembled, d; want=:col)
         @test_throws "row width" emit((; data..., width=width+1))
         @test_throws "row count" emit((; data..., nrows=nrows+1))
