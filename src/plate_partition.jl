@@ -16,8 +16,8 @@
 #
 # - `:rows` — computed at the rows the cell reads (pushed);
 # - `:input` — a HAVE port, a lazy view of inputs (`_cell_lazy_view`), or a
-#   `view(A, lo:hi)` of those that one reader also reads whole: read at rows
-#   as a view, or whole, never computed;
+#   `view` of those (`_cell_input_views`), which builds no elements: read at
+#   rows as a view, or whole, never computed. `A[lo:hi]` copies and is not one;
 # - `:data` — a bound constant (data): the same;
 # - `:scalar` — a number; it has no rows;
 # - `:shared` — computed whole because the evaluation genuinely needs it
