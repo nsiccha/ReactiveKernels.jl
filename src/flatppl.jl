@@ -5,7 +5,7 @@ struct FlatPPLSource
     inputs::Vector{Symbol}
     text::String
     constants::Vector{Pair{String,Float64}}
-    dims::Union{Tuple{},Tuple{Int}}
+    dims::Union{Tuple{},Tuple{Int},Tuple{Int,Int}}
 end
 Base.print(io::IO, src::FlatPPLSource) = print(io, src.text)
 Base.show(io::IO, ::MIME"text/plain", src::FlatPPLSource) = print(io, src.text)
@@ -93,6 +93,22 @@ function input(code, data::Matrix{Float64})
     MatrixTerm(code, size(data)...)
 end
 
+# Each cell selecting an entire row produces a vector. Keep this
+# distinct from a matrix input until the caller requests the result.
+struct SelectedRows
+    matrix::MatrixTerm
+    index::Term
+end
+Base.print(io::IO, x::SelectedRows) = print(io, x.matrix, "[", x.index, ", :]")
+
+function select_rows(x, i, cols)
+    x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
+        i.bounds !== nothing || unsupported("expected a matrix row selection")
+    1 <= first(i.bounds) <= last(i.bounds) <= x.rows || unsupported("row index outside $x")
+    i.n === nothing && return Term("$x[$i, :]", Float64, x.cols)
+    SelectedRows(x, i)
+end
+
 # Preserve a structural tuple as a group of terms. A runtime index is
 # never a license to choose a tuple field based on one binding.
 function fields(args)
@@ -137,16 +153,30 @@ function gather(x::Term, i::Term, f=getindex)
     Term("$x[$i]", x.element, i.n, x.bounds, false, T)
 end
 
+# Empty cells are represented by a zero. Lift only transformations
+# that preserve this padding and read the very same segment layout.
+struct SegmentItems
+    column::Term
+    item::String
+end
+items(x::SegmentItems) = x
+function items(x)
+    x isa Term && x.mapped && x.element === Vector{Float64} ||
+        unsupported("ragged columns require a per-cell sum")
+    SegmentItems(x, "data.values[i]")
+end
+function sum!(ctx, values::SegmentItems)
+    step = "$(ctx.name)_sum$(length(ctx.definitions)+1)"
+    # Both carry values are valid scalars. A new segment discards the
+    # old carry before adding its first value.
+    push!(ctx.definitions,
+          "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + $(values.item)")
+    x = values.column
+    code = "scan($step, 0.0, indicesof($x.values), $x)[$x.ends]"
+    Term(code, Float64, x.n, nothing, true)
+end
 function sum!(ctx, x)
-    if x.element === Vector{Float64} && x.mapped
-        # A new segment discards the old carry before adding its first
-        # value. Only a choice between valid scalars is eager here.
-        step = "$(ctx.name)_sum$(length(ctx.definitions)+1)"
-        push!(ctx.definitions,
-              "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + data.values[i]")
-        code = "scan($step, 0.0, indicesof($x.values), $x)[$x.ends]"
-        return Term(code, Float64, x.n, nothing, true)
-    end
+    x.element === Vector{Float64} && x.mapped && return sum!(ctx, items(x))
     x.element === Float64 && x.n !== nothing && !x.mapped || unsupported("sum domain")
     Term("sum($x)", Float64)
 end
@@ -244,8 +274,10 @@ function call!(ctx, f, args; broadcast=false)
             f in (getindex, RK._readonly_gather) || unsupported("tuple operation $f")
         return gather(args...)
     end
+    any(x -> x isa SelectedRows, args) && unsupported("operation on selected rows")
     if any(x -> x isa MatrixTerm, args)
         broadcast && unsupported("matrix broadcast")
+        f === getindex && length(args) == 3 && return select_rows(args...)
         if f === (*) || f === RK._native_mul
             length(args) == 2 || unsupported("matrix product arity")
             a, b = args
@@ -259,8 +291,14 @@ function call!(ctx, f, args; broadcast=false)
         return helper!(ctx, f, args; whole=true)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
-    any(x -> x isa Term && x.element === Vector{Float64}, args) &&
-        unsupported("ragged columns require a per-cell sum")
+    if any(x -> x isa SegmentItems || x isa Term && x.element === Vector{Float64}, args)
+        broadcast && (f === (*) || f === RK._native_mul || f === (+) || f === (-)) &&
+            length(args) == 2 || unsupported("ragged columns require a per-cell sum")
+        a, b = items.(args)
+        a.column === b.column || unsupported("different ragged columns")
+        op = f === RK._native_mul ? (*) : f
+        return SegmentItems(a.column, "($(a.item) $op $(b.item))")
+    end
     if f === collect || f === vec
         x = only(args)
         !broadcast && !x.mapped && x.n !== nothing || unsupported("expected a vector for $f")
@@ -375,6 +413,8 @@ function expr!(ctx, ex, env, mod, captures)
         x = lower(only(ex.args))
         x isa Term && x.n === nothing || unsupported("vector of vectors")
         return Term("[$x]", x.element, 1, x.bounds)
+    elseif Meta.isexpr(ex, :ref, 3)
+        return select_rows(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)
         return gather(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
@@ -390,18 +430,32 @@ function scan!(ctx, op, step, args)
     RK._scan_has_history(op) && unsupported("scan with arbitrary history")
     shared = RK._scan_shared_parameters(op)
     iterated = setdiff(2:length(args), shared)
-    length(iterated) == 1 || unsupported("scan needs one sequence")
+    isempty(iterated) && unsupported("scan needs a sequence")
+    all(j -> args[j] isa Term && args[j].n !== nothing &&
+             args[j].element in (Float64, Int) && !args[j].mapped, iterated) ||
+        unsupported("scan needs vector operands")
+    n = axis(args[iterated])
     # RKPPL represents even a scalar lag as a one-field named tuple.
     # Preserve the field name while translating reads and the next carry.
-    init, xs = args[1], args[only(iterated)]
+    init, xs = args[1], args[first(iterated)]
     seed = init isa NamedTuple ? only(init) : init
-    seed.n === nothing && xs.n !== nothing || unsupported("scan domain")
+    seed isa Term && seed.n === nothing || unsupported("scan domain")
     # FlatPPL scan returns every new carry. Retain the seed only when RK
     # includes it. A different projection would need a separate record field.
     carry = rename(seed, "state")
     firstarg = init isa NamedTuple ? NamedTuple{keys(init)}((carry,)) : carry
-    params = Any[firstarg, Term("item", xs.element, nothing, xs.bounds)]
-    append!(params, [rename(args[j], "ctx.arg$j") for j in shared])
+    # A FlatPPL scan consumes one axis. Multiple series share an index
+    # and keep the original arrays in the context, in argument order.
+    indexed = length(iterated) > 1
+    columns = indexed ? (2:length(args)) : shared
+    series = indexed ? "indicesof($xs)" : xs.code
+    params = Any[firstarg]
+    for j in 2:length(args)
+        a = args[j]
+        item = indexed ? "ctx.arg$j[item]" : "item"
+        push!(params, j in shared ? rename(a, "ctx.arg$j") :
+                                   Term(item, a.element, nothing, a.bounds))
+    end
     state, output = body!(ctx, step, params)
     if init isa NamedTuple
         state isa NamedTuple && keys(state) == keys(init) || unsupported("changed scan fields")
@@ -410,13 +464,13 @@ function scan!(ctx, op, step, args)
     state == output && state.n === nothing && state.element == seed.element ||
         unsupported("scan with distinct carry and output")
     name = "$(ctx.name)_step$(length(ctx.definitions)+1)"
-    context = join(("arg$j = $(args[j])" for j in shared), ", ")
-    formal = isempty(shared) ? "" : ", ctx"
-    actual = isempty(shared) ? "" : ", record($context)"
+    context = join(("arg$j = $(args[j])" for j in columns), ", ")
+    formal = isempty(columns) ? "" : ", ctx"
+    actual = isempty(columns) ? "" : ", record($context)"
     push!(ctx.definitions, "$name(state, item$formal) = $state")
-    code = "scan($name, $seed, $xs$actual)"
+    code = "scan($name, $seed, $series$actual)"
     initial = RK._scan_includes_init(op)
-    Term(initial ? "cat([$seed], $code)" : code, state.element, xs.n + initial)
+    Term(initial ? "cat([$seed], $code)" : code, state.element, n + initial)
 end
 
 function recipe!(ctx, r, args)
@@ -424,11 +478,19 @@ function recipe!(ctx, r, args)
     if RK.recipe_kind(r) === :plate
         # The scalar cell algebra lifts to the vector axis. Shared arrays
         # stay whole until a gather indexes them with a column of indices.
-        all(x -> x isa Term, args) || unsupported("non-vector plate argument")
-        any(x -> x.mapped, args) && unsupported("nested plate")
-        cell = [mapped(x, !(j in RK._plate_atomic(op))) for (j,x) in enumerate(args)]
-        n = axis(filter(x -> x.mapped, cell))
+        shared = RK._plate_atomic(op)
+        cell = map(enumerate(args)) do (j,x)
+            x isa MatrixTerm && j in shared && return x
+            x isa Term || unsupported("non-vector plate argument")
+            x.mapped && unsupported("nested plate")
+            mapped(x, !(j in shared))
+        end
+        n = axis(x for x in cell if x isa Term && x.mapped)
         y = only(body!(ctx, RK.plate_body(r), cell))
+        if y isa SelectedRows
+            y.index.mapped && y.index.n === n || unsupported("plate row has no matching axis")
+            return SelectedRows(y.matrix, mapped(y.index, false))
+        end
         y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
         return mapped(y, false)
     elseif RK.recipe_kind(r) === :scan
@@ -437,6 +499,24 @@ function recipe!(ctx, r, args)
         return source!(ctx, op.f, args, r.source)
     end
     call!(ctx, op, args)
+end
+
+# Only Julia's authored-argument checks test a type alone. A mapped
+# column represents one scalar in this call, including at a plate of
+# length one. Package shape checks still require the original input.
+contract_type(x::Term) = x.mapped ? x.element : argument_type(x)
+contract_type(x::MatrixTerm) = argument_type(x)
+contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
+contract_type(x) = unsupported("unknown operand in an authored argument check")
+function check_contract(::RK._AuthoredInputCheck{T,Name}, args) where {T,Name}
+    S = contract_type(only(args))
+    S <: T || unsupported("authored argument $Name requires $T, got $S")
+end
+function check_contract(::RK._AuthoredCallCheck{Types,Names}, args) where {Types,Names}
+    length(Types.parameters) == length(args) || unsupported("authored call check arity")
+    for (T, name, x) in zip(Types.parameters, Names, args)
+        check_contract(RK._AuthoredInputCheck{T,name}(), (x,))
+    end
 end
 
 function body!(ctx, plan, args; inputs=nothing)
@@ -452,6 +532,11 @@ function body!(ctx, plan, args; inputs=nothing)
     # A shape check can read a computed length. Use the exact integer
     # known for this binding while keeping the length expression in source.
     for check in plan.checks
+        if inputs === nothing && RK._authored_check(check.f)
+            all(a -> a isa RK.Value, check.args) || unsupported("non-port authored check")
+            check_contract(check.f, map(a -> values[key(a)], check.args))
+            continue
+        end
         inputs === nothing && unsupported("check inside a plate or scan")
         actual = map(check.args) do a
             a isa RK.Value || return a
@@ -477,9 +562,14 @@ function emit(plan::RK.Plan, inputs, name)
         input("port$j", inputs[port])
     end
     result = only(body!(ctx, plan, params; inputs))
-    result isa Term && result.element in (Int, Float64) || unsupported("expected one numeric result")
+    dims = if result isa SelectedRows
+        (result.index.n, result.matrix.cols)
+    elseif result isa Term && result.element in (Int, Float64)
+        result.n === nothing ? () : (result.n,)
+    else
+        unsupported("expected one numeric result")
+    end
     push!(ctx.definitions, "$name($(join(params, ", "))) = $result")
-    dims = result.n === nothing ? () : (result.n,)
     RK.FlatPPLSource(name, names, join(ctx.definitions, "\n"), ctx.constants, dims)
 end
 
@@ -496,6 +586,9 @@ dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
 scalars and nonempty vectors of those types. For a matrix-vector product
 use a nonempty `Matrix{Float64}` and a `Vector{Float64}`. Bind again for
 each new data set to check its shapes and one-based index ranges.
+A row selection `tau[r, :]` returns a vector. When each plate cell
+selects a row, the target returns a rectangular array with one row per
+cell. Its `dims` gives the number of cells and the width of each row.
 
 The result's `text` contains function definitions. Reserve `name` and its
 underscore prefix in the calling program. Declare each pair in `constants`
@@ -510,10 +603,12 @@ For example, with inputs `(:x, :group)` in that order, the call
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
 broadcasts, sums, gathers and slices, real matrix-vector products, elementwise
-plates and single-sequence scalar scans whose output equals the next state.
+plates and scalar scans over equally long sequences. A scan must output
+its next state. Nested calls retain their argument type checks.
 For a per-cell sum, pass a vector of real vectors and bind the record from
-`ReactiveKernels.flatppl_segments`. Lazy branches and empty scans are
-unsupported. The caller supplies data, distributions and queries.
+`ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
+products, sums or differences within the same vector. Lazy branches
+and empty scans are unsupported. The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
                         want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)

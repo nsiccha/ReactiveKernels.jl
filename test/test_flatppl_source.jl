@@ -229,3 +229,129 @@ end
     @test_throws "scalar_required" RK.flatppl_source(number, (; x))
 end
 end
+
+module FlatPPLRegionTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel smooth(x::Float64) = y = tanh(x)
+@kernel nested(x) = begin
+    totals = plate(x) do a
+        smooth(a)
+    end
+end
+@kernel forscan(x, init) = begin
+    trajectory = scan(x; init=init) do prev, v
+        term = smooth(v)
+        z = prev + term
+        (z, z)
+    end
+end
+@kernel ignored(x::Float64, b::Float64) = z = x
+@kernel check_unused(x, b) = begin
+    y = plate(x, b) do a, unused
+        ignored(a, unused)
+    end
+end
+@kernel guarded(x) = begin
+    y = plate(x) do a
+        a > 0.0 ? sqrt(a) : a
+    end
+end
+@kernel series(a, b, base, coef) = begin
+    y = scan(a, b; init=base, include_init=true) do prev, x, v
+        z = prev * v + x * coef
+        (z, z)
+    end
+end
+@kernel group_sum(groups) = begin
+    y = plate(groups) do x
+        sum(x .* x)
+    end
+end
+@kernel unsafe(groups) = begin
+    y = plate(groups) do x
+        sum(exp.(x))
+    end
+end
+@kernel two(groups, other) = begin
+    y = plate(groups, other) do x, y
+        sum(x .* y)
+    end
+end
+
+@testset "Typed calls in plates and scans preserve argument contracts" begin
+    x = sin.(1:3)
+    @test RK.flatppl_source(nested, (; x)).text == "kernel(port1) = tanh.(port1)"
+    @test occursin("tanh(item)", RK.flatppl_source(forscan, (; x, init=0.1)).text)
+    @test RK.flatppl_source(check_unused, (; x, b=x)).dims == (3,)
+    @test_throws MethodError RK.prepare(check_unused)(x, [1,2,3])
+    @test_throws "authored argument b requires Float64" RK.flatppl_source(
+        check_unused, (; x, b=[1,2,3]))
+    xs = [-1.0, 0.0, 4.0]
+    @test RK.prepare(guarded)(xs) == [-1.0, 0.0, 2.0]
+    @test_throws "lazy branch" RK.flatppl_source(guarded, (x=xs,))
+end
+
+@testset "An aligned scan retains one step and checks every sequence" begin
+    path(n) = RK.flatppl_source(series, (a=sin.(1:n), b=cos.(1:n), base=0.3, coef=0.61))
+    src = path(3)
+    @test src.dims == (4,)
+    @test src.text == path(1).text == path(23).text
+    @test count("scan(", src.text) == 1
+    @test occursin("state * ctx.arg3[item]", src.text)
+    @test occursin("ctx.arg2[item] * ctx.arg4", src.text)
+    @test occursin("cat([port3], scan(", src.text)
+    @test_throws "unequal vector lengths" RK.flatppl_source(series,
+        (a=[1.0], b=[1.0,2.0], base=0.3, coef=0.61))
+end
+
+@testset "A ragged sum of squares preserves empty cells" begin
+    groups = [[0.2,0.4], Float64[], [-0.1]]
+    src = RK.flatppl_source(group_sum, (; groups))
+    @test RK.prepare(group_sum)(groups) ≈ [0.2, 0.0, 0.01]
+    @test src.dims == (3,)
+    @test src.text == RK.flatppl_source(group_sum, (groups=[Float64[]],)).text
+    @test count("scan(", src.text) == 1
+    @test occursin("data.values[i] * data.values[i]", src.text)
+    @test_throws ArgumentError RK.flatppl_source(unsafe, (; groups))
+    @test_throws "different ragged columns" RK.flatppl_source(two, (; groups, other=groups))
+end
+
+end
+
+module FlatPPLRowTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel single(tau, r) = y = tau[r, :]
+@kernel take_rows(tau, group) = begin
+    y = plate(eachindex(group)) do i
+        tau[group[i], :]
+    end
+end
+@kernel direct(tau, group) = begin
+    y = plate(group) do r
+        tau[r, :]
+    end
+end
+
+@testset "Matrix rows retain the one-based group order and the full second axis" begin
+    tau = reshape(sin.(1:8), 2, 4)
+    group = [1,2,1]
+    src = RK.flatppl_source(take_rows, (; tau, group))
+    @test src.dims == (3,4)
+    @test src.text == RK.flatppl_source(take_rows,
+        (tau=ones(5,3), group=mod1.(1:23,5))).text
+    @test RK.flatppl_source(direct, (; tau, group)).text == "kernel(port1, port2) = port1[port2, :]"
+    @test RK.prepare(take_rows)(tau, group) == [tau[r, :] for r in group]
+    @test RK.flatppl_source(single, (; tau, r=2)).dims == (4,)
+    @test_throws "row index outside" RK.flatppl_source(single, (; tau, r=0))
+    @test_throws "row index outside" RK.flatppl_source(take_rows, (; tau, group=[1,3]))
+end
+
+end
