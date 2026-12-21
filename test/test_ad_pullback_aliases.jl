@@ -48,7 +48,7 @@ const s0 = collect(range(0.5, 1.5; length = n))
     slots = Matrix{Vector{Float64}}(undef, 2, 2)
     row = ones(4)
     slots[2, 2] = row
-    ids = Set{UInt}()
+    ids = Dict{UInt,Nothing}()
     for a in (slots, view(slots, :, 2:2))
         @test RK._ad_shares_memory(a, a, ids)
         @test RK._ad_shares_memory(view(row, 2:3), a, ids)
