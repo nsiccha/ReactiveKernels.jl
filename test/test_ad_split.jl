@@ -60,10 +60,23 @@ prepared_gradient(k, b, sizes; kw...) =
     RK._with_ad_split(() -> prepare_ad(k, backend, b; active = :b, kw...), sizes...)
 evaluate(prepared, b) = (g = similar(b); (ad_value_and_gradient!(prepared, g, b)[1], g))
 const WHOLE = (typemax(Int), 1)
-# Pieces need Enzyme's dogfood line from 2026-12-08 (`_AD_SPLIT_ENZYME`); before it,
-# and on registered Enzyme, every program stays whole.
+const EXT = Base.get_extension(RK, :ReactiveKernelsEnzymeExt)
 const SPLITS = isdefined(Enzyme, :has_dogfood_repair) &&
-    all(Enzyme.has_dogfood_repair, (:forward_over_reverse_tape, :batched_box_float_shadow))
+    EXT._ad_split_available(Enzyme.has_dogfood_repair, VERSION)
+
+@testset "split eligibility excludes the Julia 1.10 guarded-read regression" begin
+    # benchmark/repro_enzyme_guarded_read_split.jl records a silent zero on
+    # Julia 1.10 from libEnzyme d106f97c until the repair in 9e85705d.
+    before = (:forward_over_reverse_tape, :batched_box_float_shadow)
+    affected = (before..., :array_grow_callee_shadow_address)
+    repaired = (affected..., :reverse_only_array_shadows)
+    @test !EXT._ad_split_available(in((:forward_over_reverse_tape,)), v"1.10.12")
+    @test !EXT._ad_split_available(in((:batched_box_float_shadow,)), v"1.10.12")
+    @test EXT._ad_split_available(in(before), v"1.10.12")
+    @test !EXT._ad_split_available(in(affected), v"1.10.12")
+    @test EXT._ad_split_available(in(repaired), v"1.10.12")
+    @test EXT._ad_split_available(in(affected), v"1.12.7")
+end
 
 x3 = [collect(range(-1.0, 1.0; length = n)) for n in (5, 7, 4)]
 y3 = [sin.(1:n) for n in (5, 7, 4)]
