@@ -21,12 +21,22 @@ normal(x,y) = x + y
             (D.bernoulli, "Bernoulli", ("p",)),
             (D.poisson, "Poisson", ("rate",)))
         @test flatppl_law(kernel,args) == "$target($(join(args,", ")))"
-        @test flatppl_law(kernel,args;broadcast=true) == "$target.($(join(args,", ")))"
+        vector = flatppl_law(kernel,args; broadcast=true)
+        if target in ("LogNormal", "Gamma", "InverseGamma", "Beta", "Weibull")
+            @test vector == "broadcast((x, y) -> $target(x, y), $(join(args,", ")))"
+        elseif target == "ChiSquared"
+            @test vector == "broadcast(x -> ChiSquared(x), df)"
+        else
+            @test vector == "$target.($(join(args,", ")))"
+        end
+        @test_throws ArgumentError flatppl_law(kernel,(); broadcast=true)
         @test_throws ArgumentError flatppl_law(kernel,())
     end
     @test flatppl_law(D.uniform, ("lo","hi")) == "Uniform(interval(lo, hi))"
     @test flatppl_law(D.exponential, ("a + b",)) == "Exponential(1.0 / (a + b))"
-    @test flatppl_law(D.exponential, ("s",); broadcast=true) == "Exponential.(1.0 ./ (s))"
+    @test flatppl_law(D.exponential, ("s",); broadcast=true) ==
+          "broadcast(x -> Exponential(1.0 / (x)), s)"
+    @test_throws ArgumentError flatppl_law(D.exponential, ("s", "t"); broadcast=true)
     @test flatppl_law(D.student_t, ("d","m","s")) == "locscale(StudentT(d), m, s)"
     @test flatppl_law(D.negative_binomial2, ("mu","phi")) == "NegativeBinomial(phi, ((phi) / (mu)))"
     @test flatppl_law(D.negative_binomial, ("r","p")) == "NegativeBinomial(r, ((p) / (1.0 - (p))))"

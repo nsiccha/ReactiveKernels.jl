@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.210
+
+- `ReactiveKernels.flatppl_source` checks the arguments of a typed
+  child kernel inlined inside a `let` block. It can select between
+  available real values using equality and inequality guards.
+- A plate can multiply two independently selected matrix rows
+  elementwise when the rows have equal widths.
+
 ## 0.2.209
 
 - `ad_pullback`, `ad_value_and_pullback` and `ad_value_and_pullback!` on a

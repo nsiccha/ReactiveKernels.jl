@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.42
+
+- `flatppl_law` preserves the positive support of vector Exponential,
+  ChiSquared, Gamma, InverseGamma, LogNormal and Weibull draws and the
+  unit interval for Beta. The explicit broadcast keeps FlatPPL's
+  posterior coordinate transform consistent with the scalar law.
+
 ## 0.1.41
 
 - `ReactiveKernelsDistributionKernels.flatppl_law` formats a distribution

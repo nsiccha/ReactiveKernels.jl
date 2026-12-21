@@ -639,3 +639,109 @@ end
 end
 
 end
+
+module FlatPPLScopedTests
+
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+using Test
+
+@kernel quadratic(x::Float64, center::Float64) = begin
+    d::Float64 = x - center
+    q::Float64 = d * d
+    return q
+end
+
+@kernel twice(m, center) = result = (let t = center
+    quadratic(tanh(m), t)
+end) + (let t = m
+    quadratic(t, center)
+end)
+
+@kernel distances(xs, centers) = begin
+    parts = plate(xs, centers) do x, center
+        d = let t = x
+            quadratic(t, center)
+        end
+        d
+    end
+    total = sum(parts)
+end
+
+@kernel normalized(x, m, s) = begin
+    q = (x - m) / (s == 0 && x == m ? 1.0 : s)
+    weight = log(s)
+    total = -0.5 * log(2π) - 0.5 * q^2 - (s == 0 && x != m ? 0.0 : weight)
+end
+@kernel score(x, m, s) = value = let t = x
+    normalized(t, m, s)
+end
+@kernel deferred(x, y) = value = let t = x
+    t == y ? 0.0 : log(t)
+end
+
+@testset "Scoped checks cannot change the surrounding bindings" begin
+    F = RK._FlatPPL
+    x, y = F.Term("x", Float64), F.Term("y", Int)
+    env = Dict{Symbol,Any}(:x => x, :y => y)
+    read_scope(ex) = F.expr!(nothing, ex, env, @__MODULE__, (;))
+    @test read_scope(:(let x = y, z = x; z end)) === y
+    @test env[:x] === x && !haskey(env, :z)
+    @test_throws "uninitialized local" read_scope(:(let; t = t; t end))
+    @test_throws "reassignment" read_scope(:(let; x = y; x end))
+    @test_throws "local conversion" read_scope(:(let; local t::$(Float64); t = y; t end))
+    check = RK._AuthoredCallCheck{Tuple{Float64,Int},(:left,:right)}(())
+    checked(f) = Expr(:let, Expr(:block), Expr(:block,
+        Expr(:call, GlobalRef(RK, :_input_check), QuoteNode(f), :x, :y), :x))
+    @test read_scope(checked(check)) === x
+    @test_throws "non-authored check" read_scope(checked(identity))
+    env[:y] = x
+    @test_throws "authored argument right" read_scope(checked(check))
+end
+
+@testset "Inlined calls keep their local names and argument checks" begin
+    src = RK.flatppl_source(twice, (m=0.25, center=0.75))
+    @test src.text == "kernel(port1, port2) = (((tanh(port1) - port2) * (tanh(port1) - port2)) + ((port1 - port2) * (port1 - port2)))"
+    @test RK.prepare(twice)(0.25, 0.75) ≈ (tanh(0.25) - 0.75)^2 + 0.25
+    for n in (1, 23)
+        xs = sin.(1:n)
+        centers = cos.(1:n)
+        program = RK.flatppl_source(distances, (; xs, centers))
+        @test program.text == "kernel(port1, port2) = sum(((port1 .- port2) .* (port1 .- port2)))"
+        @test RK.prepare(distances)(xs, centers) ≈ sum(abs2, xs .- centers)
+        @test_throws "authored argument x" RK.flatppl_source(distances, (xs=ones(Int,n), centers=centers))
+    end
+    data = (x=0.25, m=0.25, s=0.75)
+    guarded = RK.flatppl_source(score, data)
+    @test count("ifelse(", guarded.text) == 3
+    @test occursin("log(port3)", guarded.text)
+    @test RK.flatppl_source(score, (x=1.0, m=0.2, s=2.0)).text == guarded.text
+    @test RK.prepare(score)(values(data)...) ≈ -0.5 * log(2π) - log(0.75)
+    @test RK.prepare(deferred)(-1.0, -1.0) == 0.0
+    @test_throws "lazy branch" RK.flatppl_source(deferred, (x=-1.0, y=-1.0))
+end
+
+@kernel pair_rows(A, ga, B, gb) = begin
+    rows = plate(ga, gb) do i, j
+        A[i, :] .* B[j, :]
+    end
+end
+
+@testset "Elementwise row products use independent indices" begin
+    for (m, n, k, len) in ((1,4,1,7), (3,5,4,23))
+        A = reshape(sin.(1:m*k), m, k)
+        B = reshape(cos.(1:n*k), n, k)
+        ga = mod1.(1:len, m)
+        gb = mod1.(3 .- (1:len), n - 1)
+        data = (; A, ga, B, gb)
+        src = RK.flatppl_source(pair_rows, data)
+        @test src.text == "kernel(port1, port2, port3, port4) = (port1[port2, :] .* port3[port4, :])"
+        @test src.dims == (len, k)
+        @test RK.prepare(pair_rows)(A, ga, B, gb) == [A[i,:] .* B[j,:] for (i,j) in zip(ga,gb)]
+        @test_throws "row index outside" RK.flatppl_source(pair_rows, (; data..., gb=fill(n+1,len)))
+        @test_throws "row index outside" RK.flatppl_source(pair_rows, (; data..., ga=zeros(Int,len)))
+        @test_throws "unequal selected row axes" RK.flatppl_source(pair_rows, (; data..., B=ones(n,k+1)))
+    end
+end
+
+end
