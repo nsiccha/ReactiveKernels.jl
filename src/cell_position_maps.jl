@@ -1030,12 +1030,7 @@ function _cell_position_proof(F, types::Vector{Any})
     nothing
 end
 
-function _cell_position_form(r::Recipe, input_types; outlined = false)
-    call = _cell_helper_call(r, input_types; outlined)
-    call === nothing && return nothing
-    (; f, params, args) = call
-    f isa Function && Base.issingletontype(typeof(f)) &&
-        !(_parentmodule(f) in (Core, Base)) || return nothing
+function _cell_position_form(f, params, args)
     proof = _cell_position_proof(typeof(f), Any[a.type for a in args])
     proof === nothing && return nothing
     inputs = Int[findfirst(==(a.expr), params) for a in args]

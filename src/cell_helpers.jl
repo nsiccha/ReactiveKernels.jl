@@ -153,7 +153,7 @@ function _cell_helper_ir(F, arguments; closure = nothing, scalar = false,
 end
 
 function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = false,
-                           bound_types = false)
+                           is_bound = Returns(false))
     input_types === nothing && return nothing
     length(r.outputs) == 1 && !r.effectful || return nothing
     if r.op isa _KernelSourceOp
@@ -163,10 +163,12 @@ function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = fa
         Meta.isexpr(ex, :call) || return nothing
         callee = ex.args[1]
         if _native_callee_shadowed(callee, params)
-            # Only binding-derived types can identify the function here.
-            # Other callers pass estimates used for row planning.
-            bound_types && callee isa Symbol || return nothing
-            f = _singleton_callable(input_types[findfirst(==(callee), params)])
+            # A row estimate or a live input's exemplar cannot fix the
+            # function whose body we are about to recover.
+            callee isa Symbol || return nothing
+            slot = findfirst(==(callee), params)
+            slot !== nothing && is_bound(slot) || return nothing
+            f = _singleton_callable(input_types[slot])
             f === nothing && return nothing
         else
             stable && !_kernel_constant_callable(mod, callee) && return nothing
@@ -183,12 +185,17 @@ function _cell_helper_call(r::Recipe, input_types; outlined = false, stable = fa
     (; f, params, args)
 end
 
-function _cell_helper_form(r::Recipe, input_types; outlined = false)
-    call = _cell_helper_call(r, input_types; outlined)
+function _cell_helper_form(r::Recipe, input_types; outlined, is_bound)
+    call = _cell_helper_call(r, input_types; outlined, is_bound)
     call === nothing && return nothing
     (; f, params, args) = call
     f isa Function && Base.issingletontype(typeof(f)) &&
         !(_parentmodule(f) in (Core, Base)) || return nothing
+    form = _cell_comprehension_form(f, params, args, input_types)
+    form === nothing ? _cell_position_form(f, params, args) : form
+end
+
+function _cell_comprehension_form(f, params, args, input_types)
     mapped = _cell_helper_ir(typeof(f), args)
     mapped isa _CellHelperGenerator || return nothing
     iterator = findfirst(==(mapped.iterator.expr), params)

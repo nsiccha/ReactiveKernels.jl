@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.192
+
+- `plate_cell` and `plate_partition` recognize ordinary row helpers supplied
+  through `bound`. A singleton function such as a wrapper around
+  `[z[i] for i in indices]` gets the same row and footprint checks as a
+  named call. Rebinding the helper or changing the types used to select its
+  method cannot reuse the previous method's row program.
+
 ## 0.2.191
 
 - Reading back a printed kernel now builds ports typed with `typeof(M.f)`

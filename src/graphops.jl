@@ -75,10 +75,12 @@ hoisted constant stays a per-call branch and follows each binding's value.
 An authored plate that reads a bound argument lowers for that argument's
 class — scalar, vector, rank-N array or tuple — as if its port declared it, so
 its residual is kept per class: a bound `1:n` and a bound `Vector` domain share
-one, a bound scalar operand has another. Element types and extents never split
-it. The cache is caller-owned and grows with the distinct boundaries (and those
-shapes) prepared through it; it never observes the bound values afterwards and
-retains none of them. Rebinding is not specialized on the graph's kernel
+one, a bound scalar operand has another. Element types and extents do not
+affect that class. When a singleton function feeds a selected cell through
+a binding, the residual also depends on the types of its bound inputs, since
+the cell can inline a particular helper method. The caller owns the cache,
+which grows with the distinct boundaries and residuals prepared through it.
+It retains no bound values. Rebinding is not specialized on the graph's kernel
 types, so a graph's first rebinding in a process compiles nothing once any
 graph has rebound. Lookups and first-time preparations hold the cache's lock,
 so one cache may serve concurrent tasks.
@@ -544,7 +546,8 @@ function _prepare_bound_entry!(cache::PreparationCache, g::Graph, @nospecialize(
     # cell values stay runtime constants.
     run_classes = _bound_index_run_classes(entry.index_run_slots, entry.boundary.constants,
                                           specialized, hoisted)
-    template_key = _ShapeKey((classes, run_classes, signature))
+    cell_signature = _bound_cell_signature(entry.cell_slots, hoisted)
+    template_key = _ShapeKey((classes, run_classes, cell_signature, signature))
     # A caller selecting the non-allocating program (`_NonallocatingSelection`)
     # takes it where an earlier caller with its selector chose it for this key
     # (`_NonallocatingChoice`), and the ordinary template wherever one is built.
@@ -629,6 +632,7 @@ for (f, types) in ((_bound_entry, (Plan, Any)), (_bound_entry, (Plan, Any, Set{A
                    (_bound_build, (_BoundEntry, Any, Any, Any, Any, _BoundVectorizations, Any)),
                    (_partial_residual, (Plan, _PartialBoundary, Any)),
                    (_partial_plate_classes, (_PartialBoundary, Any)),
+                   (_bound_cell_signature, (Vector{Int}, Any)),
                    (_partial_narrow_plate_inputs, (Plan, _PartialBoundary, Tuple)),
                    (_partial_inner_plates, (Plan, Dict{ValueId,Any}, _PlateRewrites, Set{ValueId})),
                    (_plate_exclusions, (_PlateRewrites, Int, Plan)),

@@ -152,6 +152,50 @@ end
         want=:density_cell, bound=(indices=[4, 2, 1, 3],))
 end
 
+gather_rows(z, indices) = [z[i] for i in indices]
+wrapped_rows(z, indices) = gather_rows(z, indices)
+shifted_rows(z, indices) = [z[i] + 1 for i in indices]
+paired_rows(z, indices) = [z[i] + indices[i] for i in eachindex(indices)]
+@kernel captured_rows(z::AbstractVector{Float64}, indices::AbstractVector{Int},
+                      var"##helper") = begin
+    field = var"##helper"(z, indices)
+    density = plate(field) do x
+        x^2
+    end
+end
+
+@testset "a bound helper retains its own row proof across bindings" begin
+    z, indices = [0.2, 0.7, -0.3, 0.4], [4, 2, 1, 3]
+    spec = plate_cell(captured_rows, :density; index=:cell, locality=:error)
+    have = (:z, :indices, Symbol("##helper"), :cell)
+    cache = PreparationCache()
+    bind(fn, ix=indices) = prepare!(cache, spec; have, want=:density_cell,
+        bound=(indices=ix, var"##helper"=fn))
+    k = bind(wrapped_rows)
+    @test only(e.status for e in partition_locality(k) if e.value === :field) === :rows
+    # All other reads are out of bounds here.
+    @test k(z[1:1], 3) == z[1]^2
+    @test_throws BoundsError k(z[1:1], 1)
+    ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), z, 1; active=:z)
+    for (cell, i) in enumerate(indices)
+        @test partition_footprint(k, z, cell).z == [i]
+        value, gradient = ad_value_and_gradient(ad, z, cell)
+        @test value ≈ z[i]^2
+        @test gradient ≈ [j == i ? 2z[i] : 0.0 for j in eachindex(z)]
+    end
+    longer = bind(wrapped_rows, repeat(indices, 50))
+    @test longer.f === k.f
+    @test longer(z, 200) == z[3]^2
+    @test bind(shifted_rows)(z, 1) == (z[4] + 1)^2
+    paired = bind(paired_rows)
+    @test paired(z, 1) == (z[1] + indices[1])^2
+    @test partition_footprint(paired, z, 1).z == [1]
+    @test_throws PartitionLocalityError bind(wrapped_rows, ReversedIteration(indices))
+    @test_throws PartitionLocalityError bind(dispatched)
+    @test_throws PartitionLocalityError bind((x, ix) -> [x[i] + sum(z) for i in ix])
+    @test_throws PartitionLocalityError prepare(spec; have, want=:density_cell, bound=(; indices))
+end
+
 trajectory(x, scale) = [sin(x), scale*x^2]
 trajectories(z, indices, scale) = [trajectory(z[i], scale) for i in indices]
 @kernel trajectory_rows(z::AbstractVector{Float64}, indices::Vector{Int},

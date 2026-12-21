@@ -3514,16 +3514,47 @@ struct _NonallocTemplate
     signature::Type         # the exemplar call signature (`Nothing` without exemplars)
 end
 
+# A cell can recover the body of a helper supplied by a bound input, even
+# inside a source outlined during lowering. Record its possible dependencies
+# before outlining. An intermediate argument's type can depend on its inputs.
+function _partial_cell_slots(g::Graph, b::_PartialBoundary)
+    any(r -> r.op isa _AuthoredPlateCellOp, b.residual) || return Int[]
+    needed = Set{ValueId}()
+    for r in Iterators.reverse(b.residual)
+        r.op isa _AuthoredPlateCellOp ||
+            any(v -> canon_id(g, v.id) in needed, r.outputs) || continue
+        for v in r.inputs
+            push!(needed, canon_id(g, v.id))
+        end
+    end
+    [j for (j, v) in enumerate(b.constants) if canon_id(g, v.id) in needed]
+end
+
+# Only a singleton function can supply a bound helper body. Its method and
+# the row proof (including the iterator's traversal order) depend on types.
+function _bound_cell_signature(slots::Vector{Int}, @nospecialize(hoisted))
+    for j in slots
+        _singleton_callable(typeof(hoisted[j])) === nothing && continue
+        types = Vector{Any}(undef, length(slots))
+        for (i, slot) in enumerate(slots)
+            types[i] = typeof(hoisted[slot])
+        end
+        return Tuple(types)
+    end
+    ()
+end
+
 struct _BoundEntry
     plan::Plan
     boundary::_PartialBoundary
     prefix::Any          # prepared prefix kernel, or `nothing` without constants
     plates::Bool         # residual authored plates: the inner-plate pass runs per binding
     index_run_slots::Vector{Int} # finite flat/grouped policy constants
+    cell_slots::Vector{Int}      # constants feeding selected cells
     # Per plate-class tuple, the residual recipe tail after value-independent
     # plate-chain fusion. No binding's constant recipes or values are retained.
     fused::Dict{_ShapeKey,Vector{Recipe}}
-    # Per (plate classes, index-run schedule classes, plate-rewrite
+    # Per (plate classes, index-run schedule classes, cell signature, plate-rewrite
     # signature): a `_BoundTemplate`; the kernel itself when it has no
     # constant slots; or `nothing` (a residual whose read constants do not
     # fill exactly their own operation-table slots: the per-binding path). An
@@ -3563,6 +3594,7 @@ function _bound_entry(p::Plan, @nospecialize(ports), refused = Set{Any}())
              _prepare_plan(_partial_prefix_plan(p, boundary))
     plates = any(r -> r.op isa _AuthoredPlateOp || _grouped_sum_choice(r), boundary.residual)
     _BoundEntry(p, boundary, prefix, plates, _partial_index_run_slots(p.graph,boundary),
+                _partial_cell_slots(p.graph, boundary),
                 Dict{_ShapeKey,Vector{Recipe}}(), Dict{_ShapeKey,Any}(),
                 Dict{_ShapeKey,_PlateRewrites}(), speculative,
                 Dict{_ShapeKey,_BoundVectorizations}(), Set{Any}(), _PrefixPrograms())
