@@ -201,7 +201,9 @@ end
 # (`_lane_source_expr` only; the slice and window analyses read other shapes).
 # `outlined`: `r` is a part a cell lowering outlined from an authored
 # operation (`_cell_outline`), which carries no twin of its own.
-function _lane_source_closure(r::Recipe; branches::Bool = false, outlined::Bool = false)
+# `inspect_captures` is for reading argument uses without rebuilding the call.
+function _lane_source_closure(r::Recipe; branches::Bool = false, outlined::Bool = false,
+                              inspect_captures::Bool = false)
     op = r.op
     op isa _KernelSourceOp || return nothing
     _kernel_expression_form(kernel_sourceop_form(op)) || return nothing
@@ -211,28 +213,30 @@ function _lane_source_closure(r::Recipe; branches::Bool = false, outlined::Bool 
     r.source isa Union{Expr,Symbol} || return nothing
     branches || !(getfield(op, :f) isa _KernelBranch) || return nothing
     callable = _lane_source_callable(getfield(op, :f))
-    params = _lane_source_params(callable, r)
+    params = _lane_source_params(callable, r, inspect_captures)
     params === nothing && return nothing
     (callable, params, _kernel_endpoint_source_module(op))
 end
 
-# The parameter names of a capture-free source over the recipe `r`'s inputs,
+# The parameter names of a source over the recipe `r`'s inputs,
 # as `r.source` spells them, when it takes as many distinct named parameters,
 # or `nothing`: a record's (`_KernelSource`), or a raw closure's through its
 # one method (an outlined cell part, `_cell_outline`, or a hand-built
 # operation). The source reads its inputs by these names, which need not be
 # the input values' names: a composed child's recipe reads its formals
 # (`A * w`) over the caller's values (`X`, `b`), or over values scoped under
-# the caller's name (`pointwise.X`). A source over captured values keeps its
-# ordinary execution here.
-Base.@nospecializeinfer function _lane_source_params(@nospecialize(f), r::Recipe)
+# the caller's name (`pointwise.X`). Rewrites need capture-free source. Read
+# analysis can also inspect a companion with a separate captures argument.
+Base.@nospecializeinfer function _lane_source_params(@nospecialize(f), r::Recipe,
+                                                    inspect_captures::Bool = false)
     n = length(r.inputs)
     record = _source_record(f)
     if record === nothing
         f isa Function && fieldcount(typeof(f)) == 0 || return nothing
         params = _closure_parameter_names(f, n)
     else
-        isempty(_source_captures(record)) || return nothing
+        isempty(_source_captures(record)) ||
+            (inspect_captures && _source_native(record) === nothing) || return nothing
         params = _source_params(record, n)
     end
     params === nothing && return nothing
