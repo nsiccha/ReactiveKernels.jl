@@ -339,29 +339,16 @@ function _cell_elementwise_arithmetic(f, args)
     # The native body calls `_native_mul` for `*` (core.jl); with a number
     # operand it is `_native_mul(args...) = *(args...)`, Base's `*` itself.
     if f === _native_mul
-        Number in kinds || return nothing
-        forwarding = Base._methods_by_ftype(Tuple{typeof(f), types...}, -1,
-                                            Base.get_world_counter())
-        forwarding !== nothing && length(forwarding) == 1 &&
-            only(forwarding).method === which(_native_mul, Tuple{Vararg{Any}}) ||
-            return nothing
+        Number in kinds && _native_mul_forwards(types) || return nothing
         f = Base.:*
     end
-    standards = if f in (Base.:-, Base.:+) && kinds == (AbstractArray,)
-        f === Base.:- ? (which(-, Tuple{AbstractArray}),) :
+    if f in (Base.:-, Base.:+) && kinds == (AbstractArray,)
+        standards = f === Base.:- ? (which(-, Tuple{AbstractArray}),) :
             (which(+, Tuple{AbstractArray{<:Number}}), which(+, Tuple{Array}))
-    elseif f === Base.:* && kinds in ((Number, AbstractArray), (AbstractArray, Number)) ||
-           f === Base.:/ && kinds == (AbstractArray, Number) ||
-           f === Base.:\ && kinds == (Number, AbstractArray)
-        (which(f, Tuple{kinds...}),)
+        _unique_method(f, types) in standards || return nothing
     else
-        return nothing
+        length(types) == 2 && _scalar_array_method(f, types...) || return nothing
     end
-    matches = Base._methods_by_ftype(Tuple{typeof(f), types...}, -1, Base.get_world_counter())
-    matches === nothing && return nothing
-    length(matches) == 1 && only(matches).fully_covers || return nothing
-    method = only(matches).method
-    method.module === Base && method in standards || return nothing
     (; f, args, types, arrays = Int[k for k in eachindex(args) if arrays[k] !== nothing])
 end
 

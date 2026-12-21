@@ -1356,8 +1356,8 @@ Base.@nospecializeinfer _ad_na_concretize_cache(@nospecialize(slot::Base.RefValu
 # into a `Ref`-held buffer differentiated 1.5x slower with the store-back than
 # without it, and diamonds' (5000 x 24 design) non-allocating gradient ran
 # 1.3x the ordinary one. The MutatingFunctions extension supplies the
-# read-only twin of its driver. Nested column cells also need to retain
-# fresh buffers when their shape changes, so the plate can group them.
+# read-only twin of its driver. Nested cells retain fresh broadcast buffers
+# and column workspaces when shapes change, so the plate can group them.
 _ad_na_cache_driver(cache_apply) = cache_apply
 _ad_na_cache_driver(cache_apply, cell) = _ad_na_cache_driver(cache_apply)
 

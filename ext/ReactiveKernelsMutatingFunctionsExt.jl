@@ -511,14 +511,21 @@ end
 end
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
-# A column cell's ordered fallback can run at a new scan width even when
-# the plate and its results have unchanged sizes. Keep the fresh destinations
-# so _buffer_shapes sees the widths this cell used. The old buffers and their
-# shadows keep their original sizes, and the plate copies the cell's result
-# before another cell can reuse its storage.
+# A broadcast can produce a new row length. Keep its fresh destination in
+# the cell so _buffer_shapes can regroup the rows by the new lengths. The
+# plate copies the result before the next cell borrows it. The old buffer
+# and its shadow keep their original sizes.
+ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), cell) = _cell_fill!
+@inline _cell_fill!(args::Vararg{Any,N}) where {N} =
+    ReactiveKernels._operands_call(cache_fill!, args)
+@inline _cell_fill!(slot::Base.RefValue, op::ReactiveKernels._MaterializeStep, bc) =
+    _retain_cell_fill!(slot, op, bc)
+
+# A column cell's ordered fallback also needs the widths of its other
+# intermediates, even when the plate and its results have unchanged sizes.
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), ::ReactiveKernels._ColumnCell) =
-    _column_cell_fill!
-@inline function _column_cell_fill!(args::Vararg{Any,N}) where {N}
+    _retain_cell_fill!
+@inline function _retain_cell_fill!(args::Vararg{Any,N}) where {N}
     slot, op = args[1], args[2]
     result = ReactiveKernels._operands_call(cache_fill!, args)
     if ReactiveKernels._nonalloc_fresh_step(op) && result isa Array &&
