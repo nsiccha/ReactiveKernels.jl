@@ -1033,7 +1033,7 @@ end
 function _cell_position_form(f, params, args)
     proof = _cell_position_proof(typeof(f), Any[a.type for a in args])
     proof === nothing && return nothing
-    inputs = Int[findfirst(==(a.expr), params) for a in args]
+    inputs = Int[_cell_helper_position(params, a) for a in args]
     roles = fill(:whole, length(params))
     for j in unique(inputs)
         # One input passed as several arguments has one role.
@@ -1173,7 +1173,7 @@ function _cell_vec_form(r::Recipe, input_types; outlined = false)
     call.f === Base.vec && length(call.args) == 1 || return nothing
     T = only(call.args).type
     T isa Type && T !== Union{} && T <: AbstractArray || return nothing
-    j = findfirst(==(only(call.args).expr), call.params)
+    j = _cell_helper_position(call.params, only(call.args))
     roles = fill(:whole, length(call.params))
     roles[j] = :vec_source
     _CellForm(:vec, roles, zeros(Int, length(roles)), [j], 0)
