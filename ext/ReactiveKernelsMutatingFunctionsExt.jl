@@ -22,18 +22,24 @@ import MutatingFunctions
 # `W` says how the loop stores a cell's result (`_nested_plate_store`): it
 # fills a stored array again (`:copy`), stores a copy (`:replace`, for an
 # `SVector` or a range, which cannot be written into), or stores the result
-# itself (`:keep`). `in_place` is `nothing`, or the tables over which the cells
-# read their rows in place (`_InPlaceRows`).
-mutable struct _NestedPlateCache{W,K,R,T,N,P}
+# itself (`:keep`). An integer is the terminal step that fills the row
+# directly, with no intermediate buffer. `spans` indexes those destinations
+# for overlap checks. `in_place` is `nothing`, or the tables over which the
+# cells read their rows in place (`_InPlaceRows`).
+mutable struct _NestedPlateCache{W,K,R,T,N,P,D}
     kernel::K
     result::R
     tables::Array{T,N}
     shapes::Array{UInt,N}
     const in_place::P
+    const spans::D
 end
-_NestedPlateCache{W}(kernel::K, result::R, tables::Array{T,N}, shapes::Array{UInt,N},
-        in_place::P) where {W,K,R,T,N,P} =
-    _NestedPlateCache{W,K,R,T,N,P}(kernel, result, tables, shapes, in_place)
+function _NestedPlateCache{W}(kernel::K, result::R, tables::Array{T,N}, shapes::Array{UInt,N},
+        in_place::P) where {W,K,R,T,N,P}
+    spans = W isa Int && kernel.cache_apply === cache_apply! ?
+        (rows=eltype(R)[], order=Int[]) : nothing
+    _NestedPlateCache{W,K,R,T,N,P,typeof(spans)}(kernel, result, tables, shapes, in_place, spans)
+end
 _NestedPlateCache{W}(kernel, result, rows = nothing) where {W} = _NestedPlateCache{W}(
     kernel, result, fill(getfield(kernel, :tables), size(result)),
     zeros(UInt, size(result)), _nested_plate_in_place(kernel, rows))
@@ -79,17 +85,167 @@ _nested_plate_rows_in_place_expr(rows, operands) =
 # `Vector`.
 _nested_plate_writable(::Type{R}) where {R} = Base.promote_op(similar, R) === R
 
+# A terminal writer may borrow the plate's destination. Follow the single
+# return back through simple aliases only, each with exactly one use. A
+# branch, conversion, additional reader or shared slot keeps the copy.
+function _nested_plate_terminal(cell, R)
+    R <: Array && isbitstype(eltype(R)) || return nothing
+    cell.f isa ReactiveKernels._SweptBody && return nothing
+    body = cell.ast.args[2]
+    ret = last(body.args)
+    Meta.isexpr(ret, :return, 1) || return nothing
+    name = only(ret.args)
+    counts = ReactiveKernels._program_symbol_counts(body)
+    for i in length(body.args)-1:-1:1
+        stmt = body.args[i]
+        stmt isa LineNumberNode && continue
+        name isa Symbol && Meta.isexpr(stmt, :(=), 2) && first(stmt.args) === name ||
+            return nothing
+        rhs = last(stmt.args)
+        if Meta.isexpr(rhs, :call, 3) &&
+                first(rhs.args) == GlobalRef(ReactiveKernels, :_plate_finish_output)
+            j = _terminal_plate_lane(cell, body.args, i, name, counts)
+        else
+            counts[name] == 2 || return nothing
+            if rhs isa Symbol
+                name = rhs
+                continue
+            end
+            j = ReactiveKernels._nonalloc_step_index(rhs, length(cell.callables))
+            j !== nothing && cell.callables[j] isa Union{ReactiveKernels._MaterializeStep,
+                ReactiveKernels._GatherStep{false}} || return nothing
+        end
+        j !== nothing && cell.caches[j] isa Base.RefValue{Union{Nothing,R}} &&
+            _plate_slot_uses(body, j) == 1 || return nothing
+        return j
+    end
+    nothing
+end
+
+_plate_slot_uses(node, j) = 0
+function _plate_slot_uses(node::Expr, j)
+    ReactiveKernels._table_slot(node, ReactiveKernels._CACHES_ARG) == j && return 1
+    sum(a -> _plate_slot_uses(a, j), node.args; init=0)
+end
+
+# The native plate emitter allocates the result, runs its guarded fill loop,
+# then finishes that same result. Only the dedicated lane for that output
+# can take a row. Intermediates inside the loop keep their normal slots.
+function _terminal_plate_lane(cell, stmts, i, name, counts)
+    i >= 3 && Meta.isexpr(stmts[i-1], :if) || return nothing
+    finish = last(stmts[i].args)
+    last(finish.args) === name || return nothing
+    alloc = stmts[i-2]
+    Meta.isexpr(alloc, :(=), 2) && first(alloc.args) === name || return nothing
+    call = last(alloc.args)
+    Meta.isexpr(call, :call, 8) &&
+        call.args[1] == GlobalRef(ReactiveKernels, :_lane_acquire) &&
+        call.args[5] == GlobalRef(ReactiveKernels, :_plate_similar_output) &&
+        call.args[6] === finish.args[2] || return nothing
+    lane = call.args[2]
+    lane isa Symbol && counts[lane] == 2 || return nothing
+    for stmt in stmts
+        Meta.isexpr(stmt, :(=), 2) && first(stmt.args) === lane || continue
+        j = ReactiveKernels._table_slot(last(stmt.args), ReactiveKernels._CACHES_ARG)
+        j !== nothing && cell.callables[j] isa ReactiveKernels._NonallocLane && return j
+    end
+    nothing
+end
+
+# A returned row can come back as *any* input row, including a later one.
+# Check before writing the first cell. Keep a sorted index of the owned
+# rows so the check need not compare each input with every output. The
+# differentiated program has private storage that callers never see.
+struct _RowDestinations{A,R}
+    result::A
+    rows::Vector{R}
+    order::Vector{Int}
+end
+
+# Even a zero-length input must not become its own output. Empty arrays
+# may share a data pointer, so compare the headers in that case.
+@inline _row_start(a) = isempty(a) ? UInt(pointer_from_objref(a)) : UInt(pointer(a))
+@inline _row_stop(a) = _row_start(a) + max(1, sizeof(a))
+
+function _index_rows!(d, result)
+    copyto!(resize!(d.rows, length(result)), result)
+    sortperm!(resize!(d.order, length(result)), d.rows; by=_row_start)
+    nothing
+end
+
+# A wide plate has one check per operand. Keep the search out of that
+# argument list, and inline it once in the loop over dense rows below.
+@noinline function ReactiveKernels._into_storage_overlap(d::_RowDestinations, a::Array)
+    isempty(d.order) && return false
+    # Owned rows are disjoint. Only the last one starting below the
+    # input's end can overlap it, even for a different dense header.
+    hi = _row_stop(a)
+    hi <= _row_start(d.rows[first(d.order)]) && return false
+    lastrow = d.rows[last(d.order)]
+    _row_start(a) >= _row_stop(lastrow) && return false
+    i = searchsortedfirst(d.order, hi; lt=(j, stop) -> _row_start(d.rows[j]) < stop)
+    row = d.rows[d.order[i-1]]
+    _row_stop(row) > _row_start(a)
+end
+ReactiveKernels._into_storage_overlap(d::_RowDestinations, a::AbstractArray) =
+    isbitstype(eltype(a)) && ReactiveKernels._into_fields_alias(d, a, nothing)
+
+# No cycle tracking is needed to descend a dense array of numeric rows.
+function ReactiveKernels._into_aliases(d::_RowDestinations, a::Array{<:Array{<:Number}}, seen)
+    Base.mightalias(d.result, a) && return true
+    for i in eachindex(a)
+        isassigned(a, i) || continue
+        row = a[i]
+        if isbitstype(eltype(row))
+            (Base.@inline ReactiveKernels._into_storage_overlap(d, row)) && return true
+        else
+            ReactiveKernels._into_aliases(d, row, seen) && return true
+        end
+    end
+    false
+end
+
+function _reuse_rows(d, result, args)
+    length(d.rows) == length(result) || return false
+    # A caller may have replaced a row, or resized it and moved its data.
+    previous = zero(UInt)
+    for i in d.order
+        row = d.rows[i]
+        isassigned(result, i) && result[i] === row || return false
+        start = _row_start(row)
+        start >= previous || return false
+        previous = start
+    end
+    !ReactiveKernels._into_aliases(_RowDestinations(result, d.rows, d.order), args)
+end
+
+# Substitute a destination only in the current call's immutable tables.
+# Even on an exception the shared table never holds a result row.
+struct _CellDestination{R}
+    row::Union{Nothing,R}
+end
+@inline cache_apply!(dst::_CellDestination, op, args::Vararg{Any,N}) where {N} =
+    _apply_operands!!(dst.row, op, args)
+@inline _cell_fill!(dst::_CellDestination, op, args::Vararg{Any,N}) where {N} =
+    _apply_fixed_operands!!(dst.row, op, args)
+@inline ReactiveKernels._lane_reuse(dst::_CellDestination, ::Type{T},
+        ax::NTuple{N,Any}) where {T,N} = ReactiveKernels._lane_reuse(dst.row, T, ax)
+
 # A cell without reusable buffers can store a matching result directly, as
 # ordinary preparation does. Copying it into a destination can make Enzyme
 # save a shared matrix for each cell's reverse BLAS call. A cell with buffers
 # can return one the next cell refills, so the plate still needs its own copy,
-# unless each buffer holds a packed row its readers only read
-# (`ReactiveKernels._GatherStep{true}`), which nothing the cell returns holds.
+# unless it returns a single terminal writer or its buffers only hold
+# packed rows that nothing the cell returns holds (`_GatherStep{true}`).
 function _nested_plate_store(cell, ::Type{T}, ::Type{R}) where {T,R}
     caches, ops = getfield(cell, :caches), getfield(cell, :callables)
     T === R && length(caches) == length(ops) &&
         all(j -> _nested_plate_unreturned(caches[j], ops[j]), eachindex(caches)) &&
         return :keep
+    if T === R
+        step = _nested_plate_terminal(cell, R)
+        step === nothing || return step
+    end
     _nested_plate_writable(R) ? :copy : :replace
 end
 _nested_plate_unreturned(::Nothing, op) = true
@@ -223,8 +379,13 @@ end
 _buffer_shapes(x, h::UInt) = hash(h)
 _buffer_shapes(x::AbstractArray, h::UInt) = hash(size(x), h)
 _buffer_shapes(x::LinearAlgebra.Cholesky, h::UInt) = hash(size(x), h)
-function _buffer_shapes(cache::_NestedPlateCache, h::UInt)
+function _buffer_shapes(cache::_NestedPlateCache{W}, h::UInt) where {W}
     h = hash(size(cache.result), h)
+    if W isa Int
+        for row in cache.result
+            h = hash(size(row), h)
+        end
+    end
     for shape in cache.shapes
         h = hash(shape, h)
     end
@@ -329,6 +490,39 @@ end
             $update
         end
     end
+    prepare_rows = finish_rows = nothing
+    if W isa Int
+        types = fieldtypes(fieldtype(fieldtype(C, :kernel), :caches))
+        others = any(i -> i != W && types[i] !== Nothing, eachindex(types))
+        guarded = fieldtype(C, :spans) !== Nothing
+        rowtype = eltype(fieldtype(C, :result))
+        # With no other buffers all cells can read the kernel's own
+        # table. No per-cell table or shape index is needed.
+        others || (workspaces = :((cache.tables, cache.shapes)))
+        dst = :(_CellDestination{$rowtype}(destination))
+        slots = [i == W ? dst : :(table.caches[$i]) for i in eachindex(types)]
+        call = body(:(ReactiveKernels._NonallocFreshTables(table.constants,
+            table.callables, ($(slots...),), table.cache_apply)))
+        if guarded
+            prepare_rows = quote
+                changed = result !== cache.result || !_reuse_rows(cache.spans, result, args)
+                changed && result === cache.result && (result = similar(result))
+            end
+            finish_rows = :(changed && _index_rows!(cache.spans, result))
+        end
+        cells = quote
+            for $index in CartesianIndices(combined_axes)
+                destination = isassigned(result, $index) ? result[$index] : nothing
+                table = $(others ? :(tables[$index]) : :(getfield($cell, :tables)))
+                value = $call
+                if value !== destination
+                    result[$index] = value
+                    $(guarded ? :(changed = true) : nothing)
+                    $(others ? choose : nothing)
+                end
+            end
+        end
+    end
     rows = _nested_plate_rows(fieldtype(C, :in_place))
     if rows !== nothing
         choice = :(in_place = $(_nested_plate_rows_in_place_expr(rows, wrapped)))
@@ -352,10 +546,12 @@ end
         combined_axes = $combined
         result = _authored_plate_array_cache(cache.result, combined_axes)
         $cell = cache.kernel
+        $prepare_rows
         $choice
         tables, shapes = $workspaces
         regroup = false
         $cells
+        $finish_rows
         # After both loops, not at the end of the one that packs: there, the
         # reverse of the packing loop read the row's index and the operand's
         # size again for every entry, and gradients over rows of 96 to 256
@@ -513,8 +709,8 @@ ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!)) = cache_fill!
 
 # A broadcast can produce a new row length. Keep its fresh destination in
 # the cell so _buffer_shapes can regroup the rows by the new lengths. The
-# plate copies the result before the next cell borrows it. The old buffer
-# and its shadow keep their original sizes.
+# plate copies a shared result before the next cell borrows it. Terminal
+# destinations have no shared slot. Old buffers and shadows keep their sizes.
 ReactiveKernels._ad_na_cache_driver(::typeof(cache_apply!), cell) = _cell_fill!
 @inline _cell_fill!(args::Vararg{Any,N}) where {N} =
     ReactiveKernels._operands_call(cache_fill!, args)

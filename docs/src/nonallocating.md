@@ -51,6 +51,12 @@ Eligible plates inside embedded prepared kernels use the same mechanism.
 Numeric vector literals also use reusable storage. Each preparation owns its
 buffers independently; runtime cell counts and shapes remain changeable.
 
+When a plate returns dense arrays, a final broadcast, gather or inner plate
+loop can fill each cell's result directly. Equal-sized rows still have
+separate storage. A change in one row's shape can replace that row while
+the other rows keep their buffers. If the cell reads the array again before
+returning it, the plate can still need a copy.
+
 ## Caller-owned outputs
 
 Use [`prepare_into`](@ref) when the caller already owns the output storage.

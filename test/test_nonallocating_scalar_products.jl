@@ -82,6 +82,34 @@ end
     end
     total = total_cells(cells)
 end
+@kernel scale(u, rows) = begin
+    scale = u[1]
+    cells = plate(rows) do row
+        y = scale .* row
+        y
+    end
+    total = sum(sum, cells)
+end
+@kernel gather(u, rows) = begin
+    cells = plate(rows) do indices
+        u[indices]
+    end
+    total = sum(sum, cells)
+end
+@kernel loop(u, rows) = begin
+    cells = plate(rows) do row
+        plate(row) do x
+            u[1] * x
+        end
+    end
+    total = sum(sum, cells)
+end
+@kernel selected(u, rows) = begin
+    cells = plate(rows) do row
+        a = u[1] .* row
+        sum(a) > 0 ? a : row
+    end
+end
 @kernel expanded(a, row, other) = begin
     y = other .+ exp.(a * sqrt.(row))
 end
@@ -110,6 +138,8 @@ sp_rows(lengths) = [collect(range(0.2; step=0.1, length=n)) for n in lengths]
 sp_nested(k) = only(c[] for c in k.caches if c isa Base.RefValue &&
     c[] isa SP_EXT._NestedPlateCache)
 sp_slots(cache) = count(!isnothing, getfield(cache.kernel, :caches))
+sp_broadcast(cache) = only(findall(op -> op isa ReactiveKernels._MaterializeStep,
+    cache.kernel.callables))
 function sp_bytes(k, args)
     for _ in 1:2
         k(args...)
@@ -147,10 +177,9 @@ const SP_CASES = (
         ordinary = prepare(kern; have=names, want=:total)
         k = prepare_nonallocating(kern, u, rows, extra...; have=names, want=:total)
         cache = sp_nested(k)
-        # Before, these cells ran as one opaque call with no slot, and the
-        # plate kept each cell's fresh array (`:keep`).
+        # Only the terminal step has a slot. Its destination is the result row.
         @test sp_slots(cache) == 1
-        @test typeof(cache).parameters[1] === :copy
+        @test typeof(cache).parameters[1] === sp_broadcast(cache)
         if name === :normalized
             @test any(op -> op isa ReactiveKernels._KernelSplit, cache.kernel.callables)
         end
@@ -181,12 +210,83 @@ end
         have=(:u, :rows, :f), want=:total)
     cache = sp_nested(k)
     @test sp_slots(cache) == 1
-    @test typeof(cache).parameters[1] === :copy
+    @test typeof(cache).parameters[1] === sp_broadcast(cache)
     for data in (few, many, few)
         @test k(u, data, cos) == ordinary(u, data, cos)
     end
     @test sp_port_bytes(k, u, many, cos) == 0
     @test sp_port_bytes(k, u, few, cos) == 0
+end
+
+@testset "terminal rows have independent reusable destinations" begin
+    u = [3., -2.]
+    rows = [[1., 4.], Float64[], [7., 5., 1.], [2., 8.]]
+    indices = [[2, 1], Int[], [1, 2, 2], [1, 1]]
+    have = (:u, :rows)
+    for (spec, data) in ((ScalarProductFixture.scale, rows),
+                         (ScalarProductFixture.gather, indices),
+                         (ScalarProductFixture.loop, rows))
+        plain = prepare(spec; have, want=:cells)
+        k = prepare_nonallocating(spec, u, data; have, want=:cells, type_stability=:error)
+        step = typeof(sp_nested(k)).parameters[1]
+        @test step isa Int
+        initial = copy(k(u, data))
+        @test initial == plain(u, data)
+        @test initial[1] !== initial[4]
+        @test all(dest !== src for dest in initial for src in data)
+        changed = k(-u, data)
+        @test changed == plain(-u, data)
+        @test all(a === b for (a, b) in zip(initial, changed))
+        for xs in (reverse(data), data[1:0], data[1:3], data)
+            @test k(u, xs) == plain(u, xs)
+            @test sp_bytes(k, (u, xs)) == 0
+            @test isnothing(sp_nested(k).kernel.caches[step][])
+            @test isempty(sp_nested(k).tables)
+        end
+        # A caller-installed row is never a destination, even when it fits.
+        foreign = [1.0, 2.0]
+        k(u, data)[1] = foreign
+        @test k(u, data) == plain(u, data)
+        @test foreign == [1.0, 2.0]
+        if spec === ScalarProductFixture.gather
+            @test_throws BoundsError k(u, [[1, 2], Int[], [1, 2, 3], [2, 2]])
+            @test k(u, data) == plain(u, data)
+            source = first(k(u, data))
+            original = copy(source)
+            @test k(source, data) == plain(original, data)
+            @test source == original
+        else
+            # The first result is read *after* another cell could overwrite it.
+            for permute in (identity, reverse)
+                inputs = permute(k(u, data))
+                original = deepcopy(inputs)
+                @test k(u, inputs) == plain(u, original)
+                @test inputs == original
+            end
+            empty_inputs = copy(k(u, [Float64[]]))
+            @test only(k(u, empty_inputs)) !== only(empty_inputs)
+        end
+
+        total = prepare(spec; have, want=:total)
+        buffered = prepare_nonallocating(total, u, data)
+        ad = prepare_ad(buffered, SP_BACKEND, u, data; active=:u)
+        g = similar(u)
+        for xs in (data, reverse(data), data), point in (u, -u)
+            value, grad = ad_value_and_gradient!(ad, g, point, xs)
+            @test value == total(point, xs)
+            @test grad == Enzyme.gradient(Enzyme.Reverse, x -> total(x, xs), point)[1]
+            @test sp_gradient_bytes(ad, g, (point, xs)) == 0
+        end
+    end
+
+    # An additional reader and a branch can return either the intermediate
+    # or the input. The plate still needs its own copy.
+    spec = ScalarProductFixture.selected
+    k = prepare_nonallocating(spec, u, rows; have, want=:cells)
+    @test typeof(sp_nested(k)).parameters[1] === :copy
+    for point in (u, -u)
+        @test k(point, rows) == prepare(spec; have, want=:cells)(point, rows)
+    end
 end
 
 @testset "a product keeps its own axes inside a larger broadcast" begin
@@ -265,15 +365,16 @@ end
     g = similar(u)
     plate = only(s[] for s in last(ad.external_values).data if
         s isa Base.RefValue && s[] isa SP_EXT._NestedPlateCache)
-    step = only(findall(op -> op isa ReactiveKernels._MaterializeStep, plate.kernel.callables))
+    step = sp_broadcast(plate)
     for data in (rows, sp_rows(zeros(Int, 6)), sp_rows([1, 2, 5, 0, 4, 0]), rows)
-        seeded = [(a, length(a)) for t in plate.tables for a in (t.caches[step][],)
-                  if a !== nothing]
+        seeded = [(a, length(a)) for a in plate.result]
         args = (u, data, cos)
         @test sp_gradient_bytes(ad, g, args) == 0
         # A previous destination may still have a shadow of its original size.
         @test all(length(a) == n for (a, n) in seeded)
-        @test all(length(t.caches[step][]) == length(row) for (t, row) in zip(plate.tables, data))
+        @test length.(plate.result) == length.(data)
+        @test isnothing(plate.kernel.caches[step][])
+        @test isempty(plate.tables)
         value, _ = ad_value_and_gradient!(ad, g, args...)
         @test value == k(args...)
         @test g ≈ [sum(row -> sum(cos, row; init=0.0), data), sum(length, data)]
