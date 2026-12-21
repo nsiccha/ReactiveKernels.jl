@@ -1065,3 +1065,58 @@ end
 end
 
 end
+
+module FlatPPLDimensionTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel
+
+@kernel scaled(a, b, M) = y = a * (b * sqrt(2pi)) ^ (size(M, 2) / 2)
+@kernel greek(a, b, M) = y = a * (b * sqrt(2π)) ^ (size(M, 2) / 2)
+@kernel extent(M, d) = y = size(M, d)
+@kernel power(x, y) = z = x^y
+@kernel first_value(a, b) = y = ifelse(true, a, b)
+@kernel second_value(a, b) = y = ifelse(false, a, b)
+@kernel quotient(a, b) = y = a / b
+@kernel local_factor(a, pi) = y = a * sqrt(2pi)
+
+@testset "Matrix axes remain in the exponent" begin
+    args = (; a=0.3, b=0.6, M=ones(4,1))
+    source(k, data=args) = RK.flatppl_source(k, data; want=:y, name=:amp)
+    s = source(scaled)
+    @test s.inputs == [:a, :b, :M]
+    @test s.text == source(greek).text
+    @test s.constants == source(greek).constants == ["amp_c1" => 2π]
+    @test endswith(s.text, "(port1 * ((port2 * sqrt(bound.amp_c1)) ^ (sizeof(port3)[2] / 2)))")
+    f = RK.prepare(scaled; want=:y)
+    for (m, n) in ((4,1), (3,2), (4,3), (5,5))
+        M = ones(m,n)
+        @test source(scaled, (; args..., M)).text == s.text
+        @test f(args.a, args.b, M) == args.a * (args.b * sqrt(2π)) ^ (n / 2)
+        for d in (1, 2)
+            result = source(extent, (; M, d))
+            @test endswith(result.text, "sizeof(port1)[port2]")
+            @test result.dims == ()
+        end
+    end
+    for d in (0, -1, 3, 1.0, [1])
+        @test_throws "matrix dimension" source(extent, (; M=args.M, d))
+    end
+    @test_throws "empty input" source(scaled, (; args..., M=zeros(0,1)))
+    @test_throws ArgumentError source(quotient, (; a=1, b=0))
+    @test_throws ArgumentError source(local_factor, (; a=0.3, pi=3.0))
+    @test endswith(RK.flatppl_source(power, (; x=1.2, y=0.5); want=:z).text,
+                   "(port1 ^ port2)")
+end
+
+@testset "Boolean literals keep the authored selection" begin
+    for (spec, flag) in ((first_value,true), (second_value,false))
+        val = RK.flatppl_source(spec, (; a=0.1, b=0.8); want=:y)
+        @test isempty(val.constants)
+        @test endswith(val.text, "ifelse($flag, port1, port2)")
+        @test RK.prepare(spec; want=:y)(0.1,0.8) == (flag ? 0.1 : 0.8)
+    end
+end
+
+end
