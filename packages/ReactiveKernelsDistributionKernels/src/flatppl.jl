@@ -6,6 +6,8 @@ Format a law for a core FlatPPL draw or `logdensityof`. Pass the actual
 its positional order. For example, `gamma` takes shape and rate, whereas
 `exponential` takes scale. Use `broadcast=true` when at least one argument
 is a vector and each other argument is a scalar or a matching vector.
+For positive and unit-interval laws this emits an explicit lambda so
+FlatPPL infers the support when constructing a posterior's coordinates.
 
 The caller supplies the constructor's valid parameter domain, including
 finite positive rates after conversion. For `negative_binomial` the
@@ -20,6 +22,17 @@ function flatppl_law(kernel, args::Tuple; broadcast::Bool=false)
     dot = broadcast ? "." : ""
     function count_args(n)
         length(args) == n || throw(ArgumentError("expected $n FlatPPL law arguments"))
+    end
+    # A dotted constructor can infer a real vector even when each draw
+    # has bounded support. Keep the scalar constructor visible to inference,
+    # including the conversion from exponential scale to rate.
+    if broadcast && any(k -> kernel === k, (D.exponential, D.chi_squared, D.lognormal,
+                                              D.beta, D.gamma, D.inverse_gamma, D.weibull))
+        unary = kernel === D.exponential || kernel === D.chi_squared
+        count_args(unary ? 1 : 2)
+        params = unary ? "x" : "(x, y)"
+        law = flatppl_law(kernel, unary ? ("x",) : ("x", "y"))
+        return "broadcast($params -> $law, $(join(args, ", ")))"
     end
     for (object, name, n) in ((D.normal, "Normal", 2),
                               (D.cauchy, "Cauchy", 2),
