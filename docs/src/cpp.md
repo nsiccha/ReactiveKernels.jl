@@ -184,7 +184,7 @@ and call-owned storage; the numerical function does not throw C++ exceptions.
 | Scalar `T` | `T* result` | Integer status |
 | Vector with elements `T` | `T* result, int64_t capacity, int64_t* length` | Integer status |
 
-Status zero means success. Failures preserve output storage and length.
+Failures preserve output storage and length.
 The vector length query uses null result and zero
 capacity with a valid length pointer. As in the default mode, it evaluates
 the graph.
@@ -203,22 +203,21 @@ the graph.
 | 9 | An [ODE solve](cpp-ode.md) failed |
 | 10 | Authored `ErrorException` or `AssertionError` |
 | 11 | A matrix factorization failed at a valid input (`ReactiveKernels.FactorizationFailure`) |
+| 12 | A distribution argument failed a trial check (`ReactiveKernels.DistributionParameterFailure`) |
 
 Authored `throw` maps `ArgumentError`/`DimensionMismatch` to status 1,
-`DomainError` to 4, `OverflowError` to 8, `ErrorException`/`AssertionError`
-to 10, and `ReactiveKernels.FactorizationFailure` to 11; `error(message)` uses 10.
-`ReactiveKernels._runtime_check(valid, failure)` gives `failure`'s status where
-`valid` is false, as `valid || throw(failure)` does.
-Statuses 9 and 11 are numerical failures (native Julia's
-`ReactiveKernels.NumericalFailure`): the inputs were valid, but the method
-could not produce a value at that point, so a log-density caller may answer
-`-Inf` there. In the default runtime they throw `rk_cpp::ode_solve_failure`
-and `rk_cpp::factorization_failure`, both derived from
-`rk_cpp::numerical_failure`. Constructors take translated string messages;
-`DomainError` also evaluates its value. Construction alone succeeds. Guards
-remain lazy; the first failure stops subsequent work. The default runtime
-throws standard C++ exceptions. Other exception constructors and formatted
-`error` arguments remain unsupported.
+`DomainError` to 4 and `OverflowError` to 8. `error(message)` uses 10.
+`ReactiveKernels._runtime_check(valid, failure)` behaves like
+`valid || throw(failure)`.
+Statuses 9, 11 and 12 represent `ReactiveKernels.NumericalFailure`. A
+log-density caller may answer `-Inf` where evaluation failed. In the default
+runtime catch `rk_cpp::numerical_failure` for all three subclasses
+(`rk_cpp::ode_solve_failure`, `rk_cpp::factorization_failure` and
+`rk_cpp::distribution_parameter_failure`). Ordinary errors use standard C++
+exceptions. Constructors take translated string messages. `DomainError`
+also evaluates its value. Construction alone succeeds. Guards remain lazy.
+The first failure stops subsequent work. Other exception constructors and
+formatted `error` arguments remain unsupported.
 
 Character literals can pass between kernels and helpers. Compare them with
 `==` or `!=`, or test membership in a tuple, as in `direction in ('L', 'U')`.
