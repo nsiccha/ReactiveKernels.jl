@@ -79,6 +79,7 @@ Term(code, T, n=nothing, bounds=nothing, mapped=false) =
 Base.print(io::IO, x::Term) = print(io, x.code)
 rename(x::Term, name) = Term(name, x.element, x.n, x.bounds, x.mapped, x.julia_type)
 mapped(x, flag) = Term(x.code, x.element, x.n, x.bounds, flag && x.n !== nothing, x.julia_type)
+input(code, ::Bool) = Term(code, Bool)
 function input(code, data::Union{Float64,Int,Vector{Float64},Vector{Int}})
     n = data isa Vector ? length(data) : nothing
     n == 0 && unsupported("empty input $code")
@@ -362,6 +363,12 @@ function call!(ctx, f, args; broadcast=false)
         x = first(args)
         if x isa Term && x.element === Vector{Float64} && !x.mapped
             f === vec && length(args) == 1 && return x
+            if f === eachindex && length(args) == 1
+                # There is one end per cell, including empty cells.
+                ids = Term("indicesof($x.ends)", Int, x.n, (1, x.n), false, Base.OneTo{Int})
+                ctx.indices[ids] = collect(1:x.n)
+                return ids
+            end
             (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&
                 return read_index(ctx, args...)
         end
@@ -437,7 +444,10 @@ function call!(ctx, f, args; broadcast=false)
         x = only(args)
         !broadcast && !x.mapped && x.n !== nothing || unsupported("expected a vector for $f")
         # A collected range or linearized column already has one axis.
-        return f === vec ? x : Term(x.code, x.element, x.n, x.bounds)
+        f === vec && return x
+        result = Term(x.code, x.element, x.n, x.bounds)
+        haskey(ctx.indices, x) && (ctx.indices[result] = ctx.indices[x])
+        return result
     end
     broadcast && f in (getindex, view, RK._readonly_gather, vcat, RK._native_vcat,
                         (:), eachindex, length) && unsupported("broadcast of $f")
@@ -446,9 +456,11 @@ function call!(ctx, f, args; broadcast=false)
         return gather(args..., f)
     end
     if f === RK._native_vcat || f === vcat
-        all(x -> x.n !== nothing && !x.mapped && x.element === Float64, args) ||
-            unsupported("concatenation requires real vectors")
-        return Term("cat($(join(args, ", ")))", Float64, sum(x -> x.n, args))
+        !isempty(args) && all(x -> x isa Term && !x.mapped && x.element === Float64, args) ||
+            unsupported("concatenation requires real scalars or vectors")
+        parts = map(x -> x.n === nothing ? "[$x]" : x.code, args)
+        code = length(parts) == 1 ? only(parts) : "cat($(join(parts, ", ")))"
+        return Term(code, Float64, sum(x -> something(x.n, 1), args))
     end
     if f === (:) && length(args) == 2
         start, stop = args
@@ -683,8 +695,12 @@ function expr!(ctx, ex, env, mod, captures)
         return read_index(ctx, lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
         f = lower(first(ex.args))
-        if f === (^) && length(ex.args) == 3 && ex.args[3] === 2
-            x = lower(ex.args[2])
+        # A helper's lowered code carries a Val{2} object and the actual
+        # power function. Only this call has the same meaning as x^2.
+        if (f === (^) && length(ex.args) == 3 && ex.args[3] === 2) ||
+           (f === Base.literal_pow && length(ex.args) == 4 &&
+            ex.args[2] === (^) && ex.args[4] === Val(2))
+            x = lower(ex.args[end-1])
             x isa Term && x.element === Float64 && (x.n === nothing || x.mapped) ||
                 unsupported("non-real square")
             return call!(ctx, *, (x,x))
@@ -771,7 +787,7 @@ function recipe!(ctx, r, args)
             if x isa CellOperand
                 j in shared && return x
                 grid === nothing || unsupported("mixed ragged and matrix plate axes")
-                x isa Union{CellInput,BlockViews,CellValues} && !x.mapped ||
+                x isa Union{CellInput,BlockColumn,CellValues} && !x.mapped ||
                     unsupported("invalid ragged plate argument")
                 return map_cells(x, true)
             end
@@ -790,9 +806,9 @@ function recipe!(ctx, r, args)
             any(i -> args[i] isa Term && cell[i].mapped, eachindex(args)) &&
                 unsupported("mixed vector and matrix plate axes")
         end
-        n = axis(x for x in cell if x isa Union{Term,CellInput,BlockViews,CellValues} && x.mapped)
+        n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
         y = only(body!(ctx, RK.plate_body(r), cell))
-        if y isa Union{BlockViews,CellValues}
+        if y isa Union{BlockColumn,CellValues}
             grid === nothing && y.mapped && y.n == n || unsupported("cell result axis")
             return map_cells(y, false)
         end
@@ -822,15 +838,17 @@ end
 contract_type(x::Term) = x.mapped ? x.element : argument_type(x)
 contract_type(x::MatrixTerm) = argument_type(x)
 contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
+contract_type(x::BlockRanges) = typeof(x.ranges)
 contract_type(x) = unsupported("unknown operand in an authored argument check")
-function check_contract(::RK._AuthoredInputCheck{T,Name}, args) where {T,Name}
-    S = contract_type(only(args))
+check_contract(f, args) = check_contract_types(f, map(contract_type, args))
+function check_contract_types(::RK._AuthoredInputCheck{T,Name}, args) where {T,Name}
+    S = only(args)
     S <: T || unsupported("authored argument $Name requires $T, got $S")
 end
-function check_contract(::RK._AuthoredCallCheck{Types,Names}, args) where {Types,Names}
+function check_contract_types(::RK._AuthoredCallCheck{Types,Names}, args) where {Types,Names}
     length(Types.parameters) == length(args) || unsupported("authored call check arity")
     for (T, name, x) in zip(Types.parameters, Names, args)
-        check_contract(RK._AuthoredInputCheck{T,name}(), (x,))
+        check_contract_types(RK._AuthoredInputCheck{T,name}(), (x,))
     end
 end
 
@@ -844,15 +862,21 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
         result = recipe!(ctx, r, [values[key(v)] for v in r.inputs])
         values[key(only(r.outputs))] = result
     end
-    # A shape check can read a computed length. Use the exact integer
-    # known for this binding while keeping the length expression in source.
     for check in checks
-        if inputs === nothing && RK._authored_check(check.f)
-            all(a -> a isa RK.Value, check.args) || unsupported("non-port authored check")
-            check_contract(check.f, map(a -> values[key(a)], check.args))
+        # Authored argument checks only ask whether each argument isa T.
+        # A check may mix an intermediate and an unused bound argument.
+        if RK._authored_check(check.f) && (inputs === nothing ||
+                any(a -> a isa RK.Value && !haskey(inputs, key(a)), check.args))
+            types = map(check.args) do a
+                a isa RK.Value || unsupported("non-port authored check")
+                inputs !== nothing && haskey(inputs, key(a)) && return typeof(inputs[key(a)])
+                contract_type(values[key(a)])
+            end
+            check_contract_types(check.f, types)
             continue
         end
         inputs === nothing && unsupported("check inside a plate or scan")
+        # Other checks need actual values, including any computed lengths.
         actual = map(check.args) do a
             a isa RK.Value || return a
             haskey(inputs, key(a)) && return inputs[key(a)]
@@ -934,7 +958,8 @@ using ._FlatPPL: _flatppl_function_call
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
 scalars, nonempty vectors of those types and nonempty `Matrix{Float64}`
-inputs. For a matrix-vector product use a `Vector{Float64}`. Bind again for
+inputs. Supply a scalar `Bool` for an eager `ifelse` flag. For a
+matrix-vector product use a `Vector{Float64}`. Bind again for
 each new data set to check its shapes and one-based index ranges.
 A row selection `tau[r, :]` returns a vector. When each plate cell
 selects a row, the target returns a rectangular array with one row per

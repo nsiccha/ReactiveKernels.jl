@@ -902,3 +902,166 @@ end
 end
 
 end
+
+module FlatPPLPredictorTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, @traceable, plate
+
+@kernel checked(x::Float64, b::Float64, labels::AbstractVector{String}) = y = x
+@kernel derived(a, b, labels) = begin
+    loc = exp.(a)
+    y = checked(loc, b, labels)
+end
+@kernel vector_arg(x::AbstractVector{Float64}) = y = x
+@kernel vector_result(a) = begin
+    loc = exp.(a)
+    y = vector_arg(loc)
+end
+@kernel join_reals(a, b) = y = vcat(a, b)
+@kernel design(M, a, b) = begin
+    coef = vcat(a, b)
+    y = M * coef
+end
+
+@testset "Authored type checks on intermediate results" begin
+    args = (; a=0.25, b=2.0, labels=["first"])
+    p = RK.plan(derived; want=:y)
+    @test RK.prepare(p)(args.a, args.b, args.labels) == exp(args.a)
+    @test RK.flatppl_source(p, args).inputs == [:a]
+    @test_throws "requires Float64" RK.flatppl_source(p, (; args..., a=[0.25]))
+    @test_throws "requires Float64" RK.flatppl_source(p, (; args..., b=2))
+    @test_throws "requires AbstractVector" RK.flatppl_source(p, (; args..., labels=[1]))
+    q = RK.plan(vector_result; want=:y)
+    @test RK.flatppl_source(q, (a=[0.2,0.3],)).dims == (2,)
+    @test_throws "requires AbstractVector" RK.flatppl_source(q, (a=0.2,))
+    # A user check on a computed vector cannot be proved from its type.
+    check = RK.InputCheck(only(q.have).id, x -> error("requires the actual data"), (only(q.want),))
+    push!(q.checks, check)
+    @test_throws "check on intermediate" RK.flatppl_source(q, (a=[0.2,0.3],))
+end
+
+@testset "Concatenation preserves the coefficient order" begin
+    for (a,b,pattern) in ((0.4,[1.,2.],"cat([port1], port2)"),
+                          ([1.,2.],0.4,"cat(port1, [port2])"),
+                          (0.4,1.2,"cat([port1], [port2])"),
+                          ([0.4],[1.2],"cat(port1, port2)"))
+        result = RK.flatppl_source(join_reals, (; a,b); want=:y)
+        @test endswith(result.text, pattern)
+        @test result.dims == size(vcat(a, b))
+    end
+    @test_throws "real scalars or vectors" RK.flatppl_source(join_reals, (; a=1,b=[0.3]); want=:y)
+    small = RK.flatppl_source(design, (; M=ones(3,3), a=0.5, b=[0.1,0.3]); want=:y)
+    large = RK.flatppl_source(design, (; M=ones(17,9), a=0.5, b=ones(8)); want=:y)
+    @test small.text == large.text
+    @test large.dims == (17,)
+    @test occursin("port1 * cat([port2], port3)", small.text)
+end
+
+@traceable level(mu, sigma) = mu + sigma^2 / 2
+ordinary(mu, sigma) = mu + sigma^2 / 2
+cube(x) = x^3
+other(x, n) = x+n
+shift(x) = Base.literal_pow(other, x, Val(2))
+@kernel traced(mu, sigma) = y = level(mu, sigma)
+@kernel plain(mu, sigma) = y = ordinary(mu, sigma)
+@kernel cubed(a) = y = cube(a)
+@kernel shifted(a) = y = shift(a)
+@kernel eager(flag, x, y) = z = ifelse(flag, x, y)
+@kernel deferred(flag, x, y) = z = flag ? log(x) : y
+
+@testset "Lowered real squares and bound flags" begin
+    for spec in (traced, plain)
+        f = RK.flatppl_source(spec, (; mu=0.75, sigma=-0.25); want=:y)
+        @test occursin("arg2 * arg2", f.text)
+        @test isempty(f.constants)
+        @test RK.prepare(spec; want=:y)(0.75,-0.25) == 0.78125
+    end
+    @test_throws ArgumentError RK.flatppl_source(shifted, (a=0.25,); want=:y)
+    @test_throws ArgumentError RK.flatppl_source(cubed, (a=0.25,); want=:y)
+    @test_throws "non-real square" RK.flatppl_source(traced, (; mu=0.25, sigma=2); want=:y)
+    args = (; flag=true, x=-1.0, y=0.4)
+    f = RK.flatppl_source(eager, args; want=:z)
+    @test f.text == RK.flatppl_source(eager, (; args..., flag=false); want=:z).text
+    @test endswith(f.text, "ifelse(port1, port2, port3)")
+    @test_throws "lazy branch" RK.flatppl_source(deferred, (; args..., flag=false); want=:z)
+end
+
+ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i=1:length(offsets)-1]
+block(x, dims::Tuple{Int}) = x
+block(x, dims::Tuple{}) = x[1]
+RK._flatppl_function_call(ctx, ::typeof(ranges), args) =
+    RK._FlatPPL.block_ranges(ctx, only(args))
+RK._flatppl_function_call(ctx, ::typeof(block), args) =
+    RK._FlatPPL.cell_block(args...)
+
+@kernel scales(s, offsets, dims, pick, t) = begin
+    blocks = ranges(offsets)
+    sig = plate(collect(eachindex(t)), pick) do i, j
+        block(view(s, blocks[j]), dims[j])
+    end
+    y = plate(collect(eachindex(t)), sig) do i, x
+        x
+    end
+end
+@kernel product(a, b, oa, ob, da, db, ia, ib, g, t) = begin
+    la = ranges(oa)
+    lb = ranges(ob)
+    loc = plate(collect(eachindex(t)), ia) do i, j
+        block(view(a, la[j]), da[j])
+    end
+    ls = plate(collect(eachindex(t)), ib) do i, j
+        block(view(b, lb[j]), db[j])
+    end
+    z = plate(collect(eachindex(t)), loc, ls) do i, x, u
+        x .* exp.(u)
+    end
+    y = plate(collect(eachindex(t)), z) do i, v
+        v[vec(g)[i]] .+ vec(t)[i]
+    end
+end
+@kernel selected(a, b, oa, ob, da, db, ia, ib, g, t, rows) = begin
+    computed = product(a, b, oa, ob, da, db, ia, ib, g, t)
+    y = computed[rows]
+end
+
+@testset "Scalar cells and independently selected transformed blocks" begin
+    t = [[0.1,0.5,0.9], [0.4,1.1]]
+    s = (; s=[0.5,2.0], offsets=[0,1,2], dims=[(),()], pick=[1,2], t)
+    scale(d) = RK.flatppl_source(scales, d; want=:y)
+    f = scale(s)
+    @test f.dims == (2,)
+    @test endswith(f.text, "port1[port2[port4] .+ 1]")
+    @test scale((; s..., pick=[2,2])).text == f.text
+    @test RK.prepare(scales; want=:y)(s.s, s.offsets, s.dims, [2,2], t) == [2.0,2.0]
+    @test_throws "scalar block length" scale((; s..., offsets=[0,2,2]))
+    @test_throws "scalar block length" scale((; s..., offsets=[0,0,2]))
+    @test_throws "outside block table" scale((; s..., dims=[()]))
+    m = (; a=sin.(1:6), b=cos.(1:6), oa=[0,2,6], ob=[0,4,6], da=[(2,),(4,)],
+         db=[(4,),(2,)], ia=[2,1], ib=[1,2], g=[[3,1,3],[2,1]], t)
+    emit(d) = RK.flatppl_source(product, d; want=:y)
+    pred = emit(m)
+    @test pred.dims == (5,)
+    @test occursin("port1[port3[port7[port9.cells]] .+ port9.values]", pred.text)
+    @test occursin("exp.(port2[port4[port8[port9.cells]] .+ port9.values])", pred.text)
+    @test RK.prepare(product; want=:y)(values(m)...) ==
+        [m.a[2 .+ m.g[1]] .* exp.(m.b[m.g[1]]) .+ t[1],
+         m.a[m.g[2]] .* exp.(m.b[4 .+ m.g[2]]) .+ t[2]]
+    @test_throws "unequal local block widths" emit((; m..., ib=[2,1]))
+    @test_throws "outside local block" emit((; m..., g=[m.g[1],[1,3]]))
+    select(rows) = RK.flatppl_source(selected, (; m..., rows); want=:y)
+    @test select([1,2]).dims == pred.dims
+    @test_throws "needs cell order" select([2,1])
+    @test_throws "needs cell order" select([1,1])
+    @test_throws "needs cell order" select([1])
+    for k in (3,17)
+        @test scale((; s..., pick=fill(2,k), t=fill(t[1],k))).text == f.text
+        other = (; m..., ia=fill(2,k), ib=fill(1,k),
+                 g=fill(fill(3,k),k), t=fill(zeros(k),k))
+        @test emit(other).text == pred.text
+        @test emit(other).dims == (k*k,)
+    end
+end
+
+end
