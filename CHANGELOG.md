@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.195
+
+- `jax_source` now emits a `plate_cell` at a runtime one-based linear
+  position. The selected cell uses the plate's broadcast domain and scalar
+  body. A pointwise vector gather such as `x[group]` reads only the selected
+  index, including when both inputs are prepared data. Unsupported row
+  computations raise `JAXEmissionError`.
+
 ## 0.2.194
 
 - `random_index(key, counter, n)` draws a uniform `Int64` in `1:n` for a

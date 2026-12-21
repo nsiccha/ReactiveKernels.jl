@@ -1,0 +1,122 @@
+module JAXPlateCellTests
+using ReactiveKernels, Test
+include("jax_python.jl")
+
+@kernel function additive(x::Vector{Float64}, y::Vector{Float64})
+    entries = plate(x, y) do a, b
+        a + b
+    end
+    return entries
+end
+
+@kernel function indexed(x::Vector{Float64}, group::Vector{Int})
+    values = x[group]
+    entries = plate(values) do a
+        a > 0 ? log(a) : -a
+    end
+    return entries
+end
+
+@kernel function grid(x::Matrix{Float64}, y::Vector{Float64})
+    entries = plate(x, y) do a, b
+        a - b
+    end
+    return entries
+end
+
+@kernel function captured(x::Vector{Float64}, group::Vector{Int})
+    squares = x .* x
+    entries = plate(group, Ref(squares)) do i, table
+        table[i]
+    end
+    return entries
+end
+
+@kernel function packed(x::Vector{Float64}, group::Vector{Int}, stop::Int)
+    block::AbstractVector{Float64} = view(x, 2:stop)
+    a = x[1]
+    entries = plate(a, block[group]) do intercept, offset
+        intercept + offset
+    end
+    return entries
+end
+
+@kernel function chained(x::Vector{Float64}, rows::Vector{Vector{Int}})
+    parts = plate(rows, Ref(x)) do ids, table
+        sum(table[ids])
+    end
+    entries = plate(parts) do a
+        [a, a * a]
+    end
+    return entries
+end
+
+@kernel function cumulative(x::Vector{Float64})
+    prefix::Vector{Float64} = cumsum(x)
+    entries = plate(prefix) do a
+        2a
+    end
+    return entries
+end
+
+select(spec) = plate_cell(spec, :entries; index = :row, name = :selected, locality = :error)
+
+@testset "JAX selects a single plate cell at a runtime position" begin
+    have = (:x, :y, :row)
+    want = :selected
+    types = (x = Vector{Float64}, y = Vector{Float64}, row = Int)
+    x = [0.25, -0.75, 4., 5.]
+    y = [1.5, 0.25, 0.25, 0.25]
+    cell = select(additive)
+    native = prepare(cell; have, want)
+    @test [native(x, y, i) for i in eachindex(x)] == x + y
+    @test native(x, [2.], 3) == 6.
+    @test_throws BoundsError native(x, y, 0)
+    bound = jax_source(cell; have, want, types, data = (; y))
+    @test string(bound) == string(jax_source(cell; have, want, types, data = (y = ones(21),)))
+    direct = jax_source(cell; have, want, types)
+    @test_throws JAXEmissionError jax_source(cell; have, want, types = (row = Float64,))
+    matrix = jax_source(select(grid); have, want, types = (row = Int,))
+    @test prepare(select(grid); have, want)([1. 3.; 2. 4.], [1., 5.], 3) == 2.
+
+    # A bad gather outside the selected row must never run.
+    picked = select(indexed)
+    positions = [3, 2, 20]
+    read = prepare(picked; have = (:x, :group, :row), want)
+    @test read(x, positions, 1) == log(4.)
+    @test read(x, positions, 2) == 0.75
+    gather = jax_source(picked; have = (:x, :group, :row), want,
+                        types = (row = Int,), data = (:group,))
+    both = jax_source(picked; have = (:x, :group, :row), types = (row = Int,),
+                      functions = (one = :selected, full = :entries))
+    prepared = jax_source(picked; have = (:x, :group, :row), want,
+                          types = (row = Int,), data = (:x, :group))
+    capture = jax_source(select(captured); have = (:x, :group, :row), want,
+                         types = (row = Int,), data = (:group,))
+    block = jax_source(select(packed); have = (:x, :group, :stop, :row), want,
+                       types = (row = Int,), data = (:group, :stop))
+    rows = [Int[], [2, 2, 1], [20]]
+    vector_cell = select(chained)
+    pair = prepare(vector_cell; have = (:x, :rows, :row), want)
+    @test pair(x, rows, 1) == [0., 0.]
+    @test pair(x, rows, 2) == [-1.25, 1.5625]
+    chain = jax_source(vector_cell; have = (:x, :rows, :row), want,
+                       types = (row = Int,), data = (:rows,))
+
+    # As in native preparation, locality=:error must name a whole producer
+    # that the cell reads only at rows (plate_cell's locality contract).
+    @test_throws PartitionLocalityError jax_source(select(cumulative);
+        have = (:x, :row), want, types = (row = Int,))
+    if rk_jax_available()
+        mktempdir() do dir
+            for (name, src) in pairs((; direct, bound, matrix, both, gather, prepared, capture, block, chain))
+                write(joinpath(dir, string(name, ".py")), src)
+            end
+            driver = joinpath(@__DIR__, "jax_plate_cell.py")
+            @test success(pipeline(`$RK_JAX_PYTHON $driver $dir`; stdout, stderr))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON not set"
+    end
+end
+end

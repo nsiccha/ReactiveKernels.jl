@@ -231,7 +231,7 @@ _jax_callable_type(f) = Core.Typeof(f)
 _jax_callable_type(f::_JaxClosure) = f.F
 _jax_argument_type(v::_PyVal) = v.T isa _JaxCallable ? _jax_callable_type(v.T.f) :
     v.T isa _JaxAggregate ? v.T.T : v.T
-_jax_translation_only(v::_PyVal) = v.T isa Union{_JaxCallable,_JaxAggregate}
+_jax_translation_only(v::_PyVal) = v.T isa Union{_JaxCallable,_JaxAggregate,_JaxCellRows}
 _PyVal(code::AbstractString, @nospecialize(T)) = _PyVal(String(code), T, false, "", "", 0)
 _PyVal(code::AbstractString, @nospecialize(T), static::Bool) =
     _PyVal(String(code), T, static, "", "", 0)
@@ -1906,6 +1906,10 @@ end
 # Index `x` with Julia indices `indices` (source expressions). An assignment
 # `target` reads the position only, so its gather carries no extent.
 function _jax_index(ctx::_JaxContext, x::_PyVal, indices; target::Bool = false)
+    if x.T isa _JaxCellRows
+        !target && length(indices) == 1 || _jax_error("a cell producer needs one read index", _jax_where(ctx))
+        return _jax_cell_read(ctx, x.T, _jax_bound_expr(ctx, x, 1, only(indices)))
+    end
     _jax_record_operand(x) && return _jax_record_index(ctx, x, indices, target)
     _jax_packed_matrix(x) && return _jax_packed_index(ctx, x, indices; target)
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
@@ -4911,6 +4915,10 @@ function _jax_call_positional(ctx::_JaxContext, ::_AuthoredCallCheck{Types}, arg
 end
 
 function _jax_declared_conversion(ctx, T, x::_PyVal)
+    if x.T isa _JaxCellRows && T <: AbstractVector
+        read(at) = _jax_declared_conversion(ctx, eltype(T), x.T.read(at))
+        return _PyVal("", _JaxCellRows(x.T.shape, read))
+    end
     S = _jax_argument_type(x)
     alternatives = _jax_authored_type_alternatives(x)
     if length(alternatives) > 1 && !all(A -> A <: T, alternatives)
@@ -9324,6 +9332,7 @@ end
 # Index with already translated index values (an integer, an integer array
 # or a `Bool` mask).
 function _jax_index_values(ctx::_JaxContext, x::_PyVal, indices::Vector{_PyVal})
+    x.T isa _JaxCellRows && return _jax_index(ctx, x, indices)
     _jax_packed_matrix(x) && return _jax_packed_index(ctx, x, indices)
     _jax_slots(x) && return _jax_slots_index(ctx, x, indices)
     # On the host a ragged value is a list of arrays: `prepare_data` gathers
@@ -12330,6 +12339,9 @@ end
 # gathered row sum as the one operation the plan rewrite makes of it
 # (`_gathered_sum_plan`); `prepare_data`'s host code keeps the statements.
 function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
+    if ctx.host === nothing && _jax_has_cells(p)
+        p = _jax_cell_plan(p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
+    end
     ctx.host === nothing && (p = _gathered_sum_plan(p))
     pending = collect(p.checks)
     function run_checks!()
@@ -12673,6 +12685,10 @@ function _jax_arm_plan(ctx::_JaxContext, p::Plan, env::Dict{Symbol,_PyVal},
         ctx.scope.values[canon_id(p.graph, v.id)] = env[v.name]
         haskey(links, v.name) && (ctx.scope.links[canon_id(p.graph, v.id)] = links[v.name])
     end
+    _jax_arm_result(ctx, p)
+end
+
+function _jax_arm_result(ctx, p)
     recipe = ctx.recipe
     try
         _jax_plan!(ctx, p)
@@ -12891,27 +12907,7 @@ function _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
         T isa Type && (T <: Number || T <: Base.RefValue ||
                        T <: AbstractArray && ndims(T) == 0)
     end
-    if all(zero_axis(i, v) for (i, v) in enumerate(inputs))
-        body = op.kernel.plan
-        env = Dict{Symbol,_PyVal}()
-        for (i, (port, value)) in enumerate(zip(body.have, inputs))
-            T = _jax_argument_type(value)
-            env[port.name] = if value.T isa _JaxAggregate && T <: Base.RefValue
-                only(value.T.fields)
-            elseif T <: Base.RefValue
-                _PyVal(value.code, eltype(T), value.static, value.extent, value.limit,
-                       value.padded, value.origin, value.field_extents)
-            elseif !(i in A) && T <: AbstractArray && ndims(T) == 0
-                _PyVal(_py_atom(value.code) * "[()]", eltype(T), value.static)
-            else
-                value
-            end
-        end
-        arm = _jax_arm_function(ctx, :cell, () -> _jax_arm_plan(ctx, body, env))
-        value = arm.value
-        return [_PyVal(_jax_run_arm!(ctx, arm), value.T, value.static, value.extent,
-                       value.limit, value.padded, value.origin, value.field_extents)]
-    end
+    all(zero_axis(i, v) for (i, v) in enumerate(inputs)) && return _jax_scalar_plate(ctx, op, inputs)
     ctx.host === nothing || return _host_plate(ctx, recipe, op, inputs)
     inputs = [_jax_slots_rows(ctx, v) for v in inputs]
     body = op.kernel.plan
@@ -15201,6 +15197,8 @@ function _jax_functions!(mod, bodies, functions, plans, types;
     blocks = Union{String,_JaxEntry}[]
     groups = Vector{eltype(plans)}[]
     for entry in plans
+        fname, (p, w) = entry
+        _jax_has_cells(p) && (entry = fname => (_jax_cell_plan(p, _jax_have_types(p, types)), w))
         index = findfirst(group -> all(_jax_compatible_plans(entry.second[1], e.second[1])
                                        for e in group), groups)
         index === nothing ? push!(groups, [entry]) : push!(groups[index], entry)
