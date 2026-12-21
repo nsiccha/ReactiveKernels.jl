@@ -12,7 +12,7 @@
 
 const _CPP_STATUS_MEANINGS = ("success", "input shape", "length", "bounds", "domain",
     "allocation", "output capacity", "inexact conversion", "integer overflow",
-    "ODE solve failure", "authored error", "factorization failure")
+    "ODE solve failure", "authored error", "factorization failure", "distribution parameter failure")
 
 _cpp_binding_entries(entry::CppEntry) = _cpp_binding_entries([entry])
 function _cpp_binding_entries(entries)

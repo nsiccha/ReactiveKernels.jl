@@ -3612,7 +3612,8 @@ It also exports `INPUTS` and `OUTPUTS` (names and Julia types), `RETURNS`
 `JuliaError`, the class of the errors it throws; `error.name` is the Julia
 exception type (`DomainError`, `BoundsError`, `DimensionMismatch`, …).
 A numerical failure (native Julia's `ReactiveKernels.NumericalFailure`) is
-one named `ODESolveFailure` or `FactorizationFailure`, with the message
+one named `ODESolveFailure`, `FactorizationFailure` or
+`DistributionParameterFailure`, with the message
 Julia's `showerror` prints: a log-density caller may answer `-Inf` for it,
 as for a point outside the model's support.
 `types` gives each HAVE value's type, by name, where its port has none.

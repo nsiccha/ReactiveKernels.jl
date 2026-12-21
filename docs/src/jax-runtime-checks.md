@@ -21,11 +21,11 @@ meets first.
 
 - An ordinary runtime check, such as the domain check for a square root,
   gives NaN.
-- A numerical failure, such as an ODE solve exceeding its step budget or a
-  check or factorization whose failure is a
-  `ReactiveKernels.FactorizationFailure` (a covariance computed from
-  parameters that cannot be factored at that point), gives `-inf` in either
-  mode.
+- A numerical failure gives `-inf` in either mode. This includes an ODE
+  solve exceeding its step budget, a covariance that cannot be factored
+  at that point (`ReactiveKernels.FactorizationFailure`) and a failed
+  trial check on a computed distribution argument
+  (`ReactiveKernels.DistributionParameterFailure`).
 - A check in a custom derivative rule (`scalar_derivative_rule`,
   `derivative_rule`) counts like any other. One that only the derivative
   runs fails the value where that derivative is taken, as under

@@ -156,10 +156,25 @@ include("discrete_checks.jl")
 # Constructor parameter validation for structural Distributions adapters. The
 # numerical law itself remains in the objects below; this scalar operation is
 # shared with the parameter it checks and never constructs a Distribution.
+@traceable _valid_distribution_parameter(value::Real, nonnegative::Bool) =
+    nonnegative ? value >= 0 : value > 0
+
 @traceable function _checked_distribution_parameter(value::Real, nonnegative::Bool)
-    valid = nonnegative ? value >= 0 : value > 0
-    valid || throw(DomainError(value, nonnegative ?
+    _valid_distribution_parameter(value, nonnegative) || throw(DomainError(value, nonnegative ?
         "distribution parameter must be nonnegative" : "distribution parameter must be positive"))
+    Float64(value)
+end
+
+# The model graph selects this entry only for an argument that depends on
+# the trial point. A fixed sibling argument still uses the constructor check.
+@traceable function _checked_trial_distribution_parameter(value::Real, nonnegative::Bool)
+    if !_valid_distribution_parameter(value, nonnegative)
+        if !isfinite(value) || value == 0
+            throw(ReactiveKernels.DistributionParameterFailure(nonnegative ?
+                "distribution parameter must be nonnegative" : "distribution parameter must be positive"))
+        end
+        return _checked_distribution_parameter(value, nonnegative)
+    end
     Float64(value)
 end
 
