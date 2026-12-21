@@ -2095,6 +2095,59 @@ end
     @test dest == A .+ row .* 2.0
 end
 
+# The AD-only fills keep every operand's type at any operand count (snag
+# `rk-ad-broadcast-10677923`): the hoisted operands were an `ntuple` of a
+# run-time length, which Julia 1.10.12 infers concretely only up to 10
+# elements, so a mean of 12 operands read in a plate cell left the prepared
+# entry call and its reverse derivative dispatching at run time; and the
+# element call splatted the operands, a run-time `Core._apply_iterate` past
+# 32. Widths 31 to 33 and 40 bracket the splat limit.
+na_fill_bytes(dest, f, args, hoisted, bc) =
+    @allocated ReactiveKernels._ad_na_fill!(dest, f, args, hoisted, bc, axes(bc))
+@testset "AD-only fills keep their operands' types at $n operands" for n in
+        (11, 12, 31, 32, 33, 40)
+    operands = Any[isodd(j) ? collect(1.0:5.0) .* j : Ref(Float64(j)) for j in 1:n]
+    bc = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(+, operands...))
+    f, args, hoisted = @inferred ReactiveKernels._ad_na_broadcast_hoisted(bc)
+    @test hoisted == Tuple(x isa Ref ? x[] : x for x in operands)
+    dest = zeros(5)
+    @test ReactiveKernels._ad_na_fill!(dest, f, args, hoisted, bc, axes(bc)) === dest
+    @test dest == copy(bc)
+    # Past 33 operands Base's own `+(a, b, c, xs...)` splats its rest into
+    # `afoldl`, which allocates whatever calls it.
+    n <= 33 && @test na_fill_bytes(dest, f, args, hoisted, bc) == 0
+end
+
+# A tainted mean of 12 operands, materialized because a plate cell reads it.
+# The length-1 `b` is extruded, so the step takes the indexed AD-only fill
+# (`_ad_na_fill!`), not the direct linear one.
+@kernel wide_mean_plate_naad(theta::Vector{Float64}, b::Vector{Float64},
+        x1::Vector{Float64}, x2::Vector{Float64}, x3::Vector{Float64},
+        x4::Vector{Float64}, x5::Vector{Float64}, x6::Vector{Float64},
+        x7::Vector{Float64}, x8::Vector{Float64}, x9::Vector{Float64},
+        x10::Vector{Float64}, y::Vector{Float64}) = begin
+    mu = .+(theta, b, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10)
+    lp = plate(y, mu) do yi, mi
+        -0.5 * (yi - mi)^2
+    end
+    total::Float64 = sum(lp)
+end
+@testset "a tainted mean of 12 operands read in a plate cell" begin
+    theta0 = collect(range(-0.5, 0.5; length = 6))
+    xs = Tuple(collect(range(0.1j, 0.2j; length = 6)) for j in 1:10)
+    y0 = collect(range(1.0, 2.0; length = 6))
+    bound = (; b = [0.25], (Symbol(:x, j) => xs[j] for j in 1:10)..., y = y0)
+    kbna = prepare_nonallocating(wide_mean_plate_naad; have = (:theta, keys(bound)...),
+                                 want = :total, bound)
+    prep = prepare_ad(kbna, NA_AD_BACKEND, theta0; active = :theta,
+                      type_stability = :error)
+    mu = theta0 .+ 0.25 .+ sum(xs)
+    gradient = similar(theta0)
+    value, _ = ad_value_and_gradient!(prep, gradient, theta0)
+    @test value ≈ sum(-0.5 .* (y0 .- mu) .^ 2)
+    @test gradient ≈ y0 .- mu
+end
+
 # A non-allocating program takes its operation table, cache tuple and cache
 # driver ahead of the HAVE ports. Called through the RGF vararg wrapper, whose
 # one-tuple splat of every operand stays a dynamic `Core._apply_iterate` past

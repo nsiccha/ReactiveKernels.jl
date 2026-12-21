@@ -537,11 +537,6 @@ end
                      hoisted, index) = hoisted
 @inline _ad_na_fetch(x, hoisted, index) =
     Base.Broadcast._broadcast_getindex(x, index)
-@inline function _ad_na_scalar_args(args::Tuple, hoisted::Tuple, index)
-    (_ad_na_fetch(args[1], hoisted[1], index),
-     _ad_na_scalar_args(Base.tail(args), Base.tail(hoisted), index)...)
-end
-@inline _ad_na_scalar_args(::Tuple{}, ::Tuple{}, index) = ()
 
 # Hoist the element fetch out of the per-element `Broadcasted` dispatch: the
 # instantiated descriptor re-derefs its `Ref` scalars and re-dispatches
@@ -550,12 +545,19 @@ end
 # descriptor allocate (the same `Broadcasted` per-element work the plate loop
 # below avoids). Deref each scalar-like once per call and apply the hoisted
 # `f` directly; the per-element values are unchanged.
-@inline function _ad_na_broadcast_hoisted(bc::Base.Broadcast.Broadcasted)
-    hoisted = ntuple(length(bc.args)) do position
-        _ad_na_hoist(bc.args[position])
-    end
-    return bc.f, bc.args, hoisted
-end
+#
+# The hoisted tuple and the element call in `_ad_na_fill!` name every
+# operand once, so they keep each operand's type at any operand count.
+# `ntuple(f, n)` with a run-time `n` infers a concrete tuple only up to 10
+# elements, and a splat `f(t...)` of a longer tuple, or a `Base.tail`
+# recursion over one, stays a run-time `Core._apply_iterate` past 32 (Julia
+# 1.10.12): a 12-operand mean read in a plate cell left the prepared entry
+# call and its reverse derivative dispatching at run time (snag
+# `rk-ad-broadcast-10677923`).
+@inline _ad_na_broadcast_hoisted(bc::Base.Broadcast.Broadcasted) =
+    (bc.f, bc.args, _ad_na_hoist_args(bc.args))
+@inline _ad_na_hoist_args(args::Tuple{Vararg{Any,K}}) where {K} =
+    ntuple(position -> _ad_na_hoist(args[position]), Val(K))
 
 # The element loop of the AD-only fills (`_ad_na_plate_loop!`,
 # `_ad_na_materialize_loop!`, `_ad_na_arith_loop!`): `dest[index] =
@@ -571,15 +573,20 @@ end
 # each element read are exactly those of `eachindex(bc)`, so values are
 # unchanged; derivatives agree to rounding (the reverse may sum an extruded
 # leaf's adjoint in another order). One axis or none keeps `eachindex(bc)`, a
-# plain range (or the single zero-dimensional index).
+# plain range (or the single zero-dimensional index). The element call passes
+# each operand's element as its own argument, `f(_ad_na_fetch(args[1], …),
+# …, _ad_na_fetch(args[K], …))`, never a splat (see
+# `_ad_na_broadcast_hoisted`).
 @generated function _ad_na_fill!(dest, f, args::Tuple, hoisted::Tuple,
                                  bc::Base.Broadcast.Broadcasted, axes::Tuple)
     N = length(axes.parameters)
+    cell = :(f($((:(_ad_na_fetch(args[$k], hoisted[$k], index))
+                  for k in 1:length(args.parameters))...)))
     if N <= 1
         return quote
             Base.@_inline_meta
             @inbounds for index in eachindex(bc)
-                dest[index] = f(_ad_na_scalar_args(args, hoisted, index)...)
+                dest[index] = $cell
             end
             return dest
         end
@@ -587,7 +594,7 @@ end
     loop_indices = [Symbol(:index_, d) for d in 1:N]
     loop = quote
         index = CartesianIndex($(loop_indices...))
-        dest[index] = f(_ad_na_scalar_args(args, hoisted, index)...)
+        dest[index] = $cell
     end
     for d in 1:N
         loop = :(for $(loop_indices[d]) in axes[$d]
