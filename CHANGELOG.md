@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.194
+
+- `partition_footprint` follows fixed slices such as `m[:, 2]` inside a
+  plate that reshapes a packed view into each member matrix. Each member
+  contributes its own positions, even when row counts differ or are zero.
+  Dynamic columns, whole-matrix uses and eager copies stay conservative.
+
 ## 0.2.193
 
 - `plate_cell` and `plate_partition` preserve indexed reads in calls such as

@@ -219,18 +219,52 @@ end
 # rank estimates need not describe the actual argument's dispatch type.
 Base.@nospecializeinfer function _footprint_cell_types(@nospecialize(plate),
                                                        @nospecialize(values), emitter)
-    g = emitter.pushdowns.graph
+    _footprint_cell_types(plate, values, emitter.pushdowns.graph, emitter.runtime_recipes)
+end
+
+Base.@nospecializeinfer function _footprint_cell_types(@nospecialize(plate),
+                                                       @nospecialize(values), g, recipes)
     bound = Dict(canon_id(g, only(r.outputs).id) => typeof(r.op.value)
-                 for r in emitter.runtime_recipes if r.op isa _BoundConstant)
+                 for r in recipes if r.op isa _BoundConstant)
     inputs = Any[get(bound, canon_id(g, v.id), Any) for v in values]
     _plate_lane_cell_types(plate.kernel.plan, typeof(plate).parameters[2], inputs)
 end
 
-# A selected plate's footprint for one shared array. Independent recipes
+# A direct reshape or a helper whose only operation is returning that
+# reshape. Dispatch must be fixed by the binding: the same helper may read
+# a scalar for an empty shape tuple. Never call it on the integer map,
+# which could select an unrelated method.
+function _footprint_reshape_op(r, slot, types, cid)
+    length(r.outputs) == 1 && valtype(only(r.outputs)) === Any && !r.effectful ||
+        return nothing
+    form = _cell_form(r)
+    if form !== nothing && form.kind === :reshape && form.roles[slot] === :reshape_source
+        return r.op
+    end
+    slot == 1 && length(r.inputs) >= 2 || return nothing
+    call = _cell_helper_call(r, Any[get(types, cid(v), Any) for v in r.inputs]; stable = true)
+    call === nothing && return nothing
+    [a.expr for a in call.args] == call.params || return nothing
+    call.f === Base.reshape && return Base.reshape
+    call.f isa Function && Base.issingletontype(typeof(call.f)) &&
+        !(_parentmodule(call.f) in (Core, Base)) || return nothing
+    code = _cell_helper_code(typeof(call.f), Tuple(a.type for a in call.args))
+    code === nothing && return nothing
+    length(code.code) == 2 || return nothing
+    stmt, ret = code.code
+    ret isa Core.ReturnNode && isdefined(ret, :val) && ret.val === Core.SSAValue(1) &&
+        Meta.isexpr(stmt, :call, length(call.args) + 1) &&
+        _pr_source_literal(first(stmt.args)) === Some(Base.reshape) &&
+        all(i -> stmt.args[i + 1] === Core.SlotNumber(i + 1), eachindex(call.args)) ||
+        return nothing
+    Base.reshape
+end
+
+# A plate's footprint for one shared array. Independent recipes
 # supply the indices; dependent numerical computations are absent. Keeping
 # these as ordinary graph recipes retains data-size-independent loop code.
 Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::Int,
-                                                           @nospecialize(context = nothing))
+        @nospecialize(context = nothing); reshapes = nothing)
     old = inner.graph
     cid(v) = canon_id(old, v.id)
     g = Graph()
@@ -262,6 +296,17 @@ Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::I
             continue
         end
         union!(dependent, (cid(v) for v in r.outputs))
+        if reshapes !== nothing && haskey(reshapes, r.id)
+            j, op = reshapes[r.id]
+            # Neither the dimensions nor an index may depend on the block.
+            slots == [j] && haskey(views, cid(r.inputs[j])) || return nothing
+            args = _tuple(k == j ? views[cid(v)] : mapped[cid(v)]
+                          for (k, v) in enumerate(r.inputs))
+            w = fresh()
+            add!(g; inputs=args, outputs=(w,), op)
+            views[cid(only(r.outputs))] = w
+            continue
+        end
         access = _footprint_access(r)
         if access !== nothing && slots == [access.slot] &&
                 haskey(views, cid(r.inputs[access.slot]))
@@ -332,6 +377,68 @@ Base.@nospecializeinfer function _footprint_capture_program(inner::Plan, root::I
     add!(g; inputs=_tuple(reads), outputs=(result,), op=_footprint_join)
     p = plan(g; have, want=result)
     _prepare(p, _lower_with_ops(p; inline_embedded=false)...)
+end
+
+# A whole plate normally counts its captures in full. Follow a capture
+# only if every use goes through a view and a reshape to fixed slices.
+# A copy, a bare use, or a read in an untaken arm keeps the default.
+function _footprint_packed_reshapes(inner, root, types)
+    cid(v) = canon_id(inner.graph, v.id)
+    blocks = Set{ValueId}()
+    matrices = Set{ValueId}()
+    reshapes = Dict{Int,Tuple{Int,Any}}()
+    for r in inner.recipes, (j, v) in enumerate(r.inputs)
+        id = cid(v)
+        if id == root
+            access = _footprint_access(r)
+            access !== nothing && access.kind === :view && access.slot == j &&
+                _footprint_indices_free(access) || return nothing
+            push!(blocks, cid(only(r.outputs)))
+        elseif id in blocks
+            op = _footprint_reshape_op(r, j, types, cid)
+            op === nothing && return nothing
+            reshapes[r.id] = (j, op)
+            push!(matrices, cid(only(r.outputs)))
+        elseif id in matrices
+            _footprint_inline_reads(r, j) === nothing && return nothing
+        end
+    end
+    isempty(reshapes) && return nothing
+    any(v -> cid(v) in blocks || cid(v) in matrices, inner.want) && return nothing
+    reshapes
+end
+
+# A producer of packed views can fuse with its pointwise reader. Recover
+# the fixed slices inside the fused loop with the same integer index program
+# used for selected cells. Only bound data can fix a helper's dispatch.
+function _footprint_packed_reads!(body, ops, recipes, r, g, names)
+    plate = r.op
+    atomic = _plate_atomic(plate)
+    inner = plate.kernel.plan
+    isempty(atomic) && return nothing
+    sources = Set{ValueId}()
+    for t in inner.recipes
+        t.effectful && return nothing
+        access = _footprint_access(t; typed = false)
+        access !== nothing && access.kind === :view || continue
+        push!(sources, canon_id(inner.graph, t.inputs[access.slot].id))
+    end
+    isempty(sources) && return nothing
+    reads = Dict{Int,Symbol}()
+    types = nothing
+    for s in atomic
+        root = canon_id(inner.graph, inner.have[s].id)
+        root in sources || continue
+        types === nothing && (types = _footprint_cell_types(plate, r.inputs, g, recipes))
+        types === nothing && return nothing
+        reshapes = _footprint_packed_reshapes(inner, root, types)
+        reshapes === nothing && continue
+        program = _footprint_capture_program(inner, s; reshapes)
+        program === nothing && continue
+        args = Any[names[canon_id(g, v.id)] for v in r.inputs]
+        reads[s] = _footprint_plate_reads!(body, ops, recipes, program, atomic, args, r.inputs)
+    end
+    reads
 end
 
 r_params(r::Recipe) = _cell_native(r)[2]

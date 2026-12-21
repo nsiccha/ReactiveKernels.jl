@@ -854,7 +854,7 @@ end
 # data is then read from the constants table when the footprint runs, so
 # the body of one program is the same for every binding.
 function _footprint_return(p::Plan, cells, names, declared = nothing, body = nothing;
-                           guards = Dict{Int,Any}(), recipes = ())
+                           guards = Dict{Int,Any}(), recipes = (), ops = nothing)
     recording = task_local_storage(_FOOTPRINT)
     g = p.graph
     cidof(v) = canon_id(g, v.id)
@@ -906,8 +906,16 @@ function _footprint_return(p::Plan, cells, names, declared = nothing, body = not
         view = access !== nothing && access.kind === :view ? access : nothing
         f = _cell_form(r)
         literal = f === nothing ? _footprint_literal_read(r) : nothing
+        packed = if r.op isa _AuthoredPlateOp && ops !== nothing && guard === nothing &&
+                all(v -> get(names, cidof(v), nothing) in bound, r.inputs)
+            _footprint_packed_reads!(body, ops, recipes, r, g, names)
+        end
         for (s, input) in enumerate(r.inputs)
             cid = cidof(input)
+            if packed !== nothing && haskey(packed, s)
+                record(cid, :gathered, packed[s])
+                continue
+            end
             if view !== nothing && s == view.slot && _footprint_indices_free(view) &&
                     all(v -> get(names, cidof(v), nothing) in bound,
                         (r.inputs..., only(r.outputs)))
@@ -1341,7 +1349,9 @@ label or cell index by the same row analysis that computes the evaluation:
 a lazy branch contributes both arms, a bound-indexed read its constant
 positions, and a view the parent positions its readers read (constructing a
 view reads none; a typed local that converts a view into a copy reads every
-viewed position). In a cell, a Julia call that provably leaves a view argument
+viewed position). When a plate reshapes a packed view and reads fixed
+slices of the result in the same loop, each member's shape and offset
+determine its positions. In a cell, a Julia call that provably leaves a view argument
 unused contributes no positions for it. Other arguments still contribute
 their eager reads, even when the call returns a constant.
 A read nested in a larger expression, `tanh.(view(u, 2:3:8))`,
