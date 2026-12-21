@@ -81,7 +81,8 @@ end
 
 # The names `ex` assigns at any depth.
 function _body_assigned_anywhere!(names::Set{Symbol}, ex)
-    ex isa Expr && !(ex.head in (:quote, :inert)) || return names
+    ex isa Expr || return names
+    (ex.head === :quote || ex.head === :inert) && return names
     if ex.head === :tuple
         foreach(a -> _body_assigned_anywhere!(names, Meta.isexpr(a, :(=), 2) ? a.args[2] : a),
                 ex.args)
@@ -312,7 +313,7 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
     end
     lhs, rhs = ex.args
     if Meta.isexpr(lhs, :ref)
-        A = get(env, lhs.args[1], Any)
+        A = _symbol_get(env, lhs.args[1], Any)
         A isa DataType && A <: StridedArray && isbitstype(eltype(A)) || return false
         indices = Any[]
         for i in lhs.args[2:end]
@@ -328,7 +329,7 @@ function _body_emit!(out::Vector{Any}, ex, env, inbounds::Bool)
         value === nothing && return false
         rhs = something(value)
     elseif Meta.isexpr(rhs, :call, 3) && rhs.args[1] == GlobalRef(Core, :getfield)
-        T = get(env, rhs.args[2], Any)
+        T = _symbol_get(env, rhs.args[2], Any)
         T isa DataType && T <: Tuple && isconcretetype(T) && rhs.args[3] <= fieldcount(T) ||
             return false
     end
@@ -452,25 +453,25 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     env = Dict{Symbol,Any}(name => T for (name, T) in operands)
     _update_types_settled!(env, Any[code]) || return false
-    origins = Dict{Symbol,Set{Any}}()
+    origins = Dict{Symbol,Set{Int}}()
     for name in _body_assigned_anywhere!(Set{Symbol}(), code)
-        origins[name] = Set{Any}()
+        origins[name] = Set{Int}()
     end
     while _body_origins!(origins, code, env)
     end
-    fresh = Set{Any}()
+    fresh = Set{Int}()
     _body_kept!(fresh, code, origins, env, ctx) || return false
     reads = _BodyReads(Dict{Int,Set{Symbol}}(), Dict{Int,Set{Symbol}}())
     _body_live!(Set{Symbol}(), reads, code, false)
     for (j, names) in reads.repeated
-        any(name -> haskey(origins, name) && any(==(j), origins[name]), names) && push!(fresh, j)
+        any(name -> j in get(origins, name, ()), names) && push!(fresh, j)
     end
     _body_unguarded!(fresh, code, reads, origins, env, ctx)
-    filter!(j -> j isa Int, fresh)
+    delete!(fresh, _BODY_INPUT)
     length(fresh) < length(ctx.ops) - before || return false
     isempty(fresh) && return true
     _nonalloc_map_steps!(emitted, steps) do j, call
-        any(==(j), fresh) || return call
+        j in fresh || return call
         ctx.caches[j-ctx.offset] = nothing
         _plain_call(j, call.args[4:end]...)
     end
@@ -483,17 +484,17 @@ end
 # (`_CollectStep`) may have such an operand, since they give the right values or
 # a new array then, so for them only later reads count. Another operation, such
 # as `v = A * v`, reads its operands while it writes.
-function _body_unguarded!(fresh::Set{Any}, ex, reads, origins, env, ctx::_FusedDecomposition)
+function _body_unguarded!(fresh::Set{Int}, ex, reads, origins, env, ctx::_FusedDecomposition)
     ex isa Expr || return fresh
     if ex.head === :body_step
         j, T = ex.args[1]::Int, ex.args[2]
         op = ctx.ops[j-ctx.offset]
-        may_be_input(name) = any(==(:input), get(origins, name, (:input,))) &&
+        may_be_input(name) = _BODY_INPUT in get(origins, name, (_BODY_INPUT,)) &&
             _body_may_share(get(env, name, Any), T)
         if !(op isa Union{_FillForUpdate,_CopyForUpdate})
             operands = op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
                 _symbol_refs!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
-            own(name) = haskey(reads.repeated, j) && any(==(j), get(origins, name, ()))
+            own(name) = haskey(reads.repeated, j) && j in get(origins, name, ())
             (any(may_be_input, reads.after[j]) ||
              any(name -> may_be_input(name) || own(name), operands)) && push!(fresh, j)
         end
@@ -508,17 +509,18 @@ _body_may_share(S, T) = !(S isa Type) || !isbitstype(S) && !(S <: Type) &&
       eltype(S) !== eltype(T))
 
 # The storage a value may be, or share memory with: the steps whose buffers
-# those are, and `:input` for storage the body did not make. The rule reads
+# those are, and `_BODY_INPUT` for storage the body did not make. The rule reads
 # every assignment without regard to order.
-function _body_reached(ex, origins::Dict{Symbol,Set{Any}}, env)
-    reached = Set{Any}()
+const _BODY_INPUT = 0
+function _body_reached(ex, origins::Dict{Symbol,Set{Int}}, env)
+    reached = Set{Int}()
     _body_reached!(reached, ex, origins, env)
     reached
 end
-function _body_reached!(reached::Set{Any}, ex, origins, env)
+function _body_reached!(reached::Set{Int}, ex, origins, env)
     if ex isa Expr
         if ex.head === :body_step
-            push!(reached, ex.args[1])
+            push!(reached, ex.args[1]::Int)
             _nonalloc_holds_no_references(ex.args[2]) ||
                 foreach(a -> _body_reached!(reached, a, origins, env), ex.args[3:end])
         elseif ex.head === :block
@@ -532,23 +534,24 @@ function _body_reached!(reached::Set{Any}, ex, origins, env)
         end
     elseif ex isa Symbol
         T = get(env, ex, Any)
-        _update_bits_type(T) || union!(reached, get(origins, ex, (:input,)))
+        _update_bits_type(T) || union!(reached, get(origins, ex, (_BODY_INPUT,)))
     elseif !(ex isa LineNumberNode || ex isa QuoteNode)
         T = _update_expr_type(ex, env)
-        T isa DataType && (isbitstype(T) || T <: Type) || push!(reached, :input)
+        T isa DataType && (isbitstype(T) || T <: Type) || push!(reached, _BODY_INPUT)
     end
     reached
 end
 
 # One pass over the assignments, a loop's variable included, which may be an
 # array of the array of arrays it iterates. Whether any name gained an origin.
-function _body_origins!(origins::Dict{Symbol,Set{Any}}, ex, env)
+function _body_origins!(origins::Dict{Symbol,Set{Int}}, ex, env)
     ex isa Expr || return false
     changed = false
-    if ex.head === :(=) && ex.args[1] isa Symbol
-        held = origins[ex.args[1]]
+    name = ex.head === :(=) ? ex.args[1] : nothing
+    if name isa Symbol
+        held = origins[name]
         before = length(held)
-        _update_bits_type(get(env, ex.args[1], Any)) ||
+        _update_bits_type(get(env, name, Any)) ||
             union!(held, _body_reached(ex.args[2], origins, env))
         changed = length(held) > before
     end
@@ -560,15 +563,15 @@ end
 
 # Collect in `kept` the steps whose arrays a call may keep. `false` when the
 # body stores into storage it did not make.
-function _body_kept!(kept::Set{Any}, ex, origins, env, ctx::_FusedDecomposition)
+function _body_kept!(kept::Set{Int}, ex, origins, env, ctx::_FusedDecomposition)
     ex isa Expr || return true
     if ex.head in _BODY_STORES && Meta.isexpr(ex.args[1], :ref)
-        any(==(:input), _body_reached(ex.args[1].args[1], origins, env)) && return false
+        _BODY_INPUT in _body_reached(ex.args[1].args[1], origins, env) && return false
     elseif ex.head === :call
         args = ex.args[2:end]
-        reached = Set{Any}()
+        reached = Set{Int}()
         foreach(a -> _body_reached!(reached, a, origins, env), args)
-        any(j -> j isa Int, reached) &&
+        any(!=(_BODY_INPUT), reached) &&
             _body_call_keeps(_body_callee(ex.args[1], env, ctx),
                              Any[_update_expr_type(a, env) for a in args]) &&
             union!(kept, reached)
@@ -642,7 +645,7 @@ function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
     if ex.head === :block
         foreach(a -> _body_live!(live, reads, a, looped), Iterators.reverse(ex.args))
     elseif ex.head === :(=) && ex.args[1] isa Symbol
-        delete!(live, ex.args[1])
+        delete!(live, ex.args[1]::Symbol)
         _body_live!(live, reads, ex.args[2], looped)
     elseif ex.head === :local
         foreach(a -> a isa Symbol ? delete!(live, a) : _body_live!(live, reads, a, looped),
@@ -661,7 +664,7 @@ function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
         while true
             start = _body_live!(copy(live), reads, ex.args[2], true)
             if ex.head === :for
-                delete!(start, head.args[1])
+                delete!(start, head.args[1]::Symbol)
             else
                 union!(start, after)
                 _body_live!(start, reads, head, true)
