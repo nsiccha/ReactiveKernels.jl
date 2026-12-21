@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.192
+
+- `random_index(key, counter, n)` draws a uniform `Int64` in `1:n` for a
+  positive runtime `Int64` count. Julia, C++, JAX and JavaScript give the
+  same index. Retries leave other counters untouched. JavaScript vector
+  reads now accept `BigInt` indices, including results of `random_fold`,
+  and check their bounds at runtime.
+
 ## 0.2.191
 
 - Reading back a printed kernel now builds ports typed with `typeof(M.f)`

@@ -7,6 +7,8 @@
 
 _cpp_external_call(ctx, ::typeof(random_uniform), args) = _cpp_random_call(ctx, "random_uniform", Float64, args)
 _cpp_external_call(ctx, ::typeof(random_fold), args) = _cpp_random_call(ctx, "random_fold", Int64, args)
+_cpp_external_call(ctx, ::typeof(_random_index_candidate), args) =
+    _cpp_random_call(ctx, "random_index_candidate", Int64, args)
 
 function _cpp_random_call(ctx, name, T, args)
     length(args) == 2 || _cpp_error(ctx, "$name takes a key and a counter")
@@ -104,6 +106,11 @@ inline int64_t random_fold(int64_t key, int64_t data) {
   int64_t folded;
   std::memcpy(&folded, &bits, sizeof folded);
   return folded;
+}
+// As in _random_index_reduce, zero means retry. The caller checked n > 0.
+inline int64_t random_index_candidate(int64_t word, int64_t count) {
+  const uint64_t w = static_cast<uint64_t>(word), n = static_cast<uint64_t>(count);
+  return w < (-n % n) ? 0 : static_cast<int64_t>(w % n + 1);
 }
 }
 #endif

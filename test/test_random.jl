@@ -1,8 +1,8 @@
 module RandomDrawTests
 
 # Counter-based random draws (`src/random.jl`; snag portable-cpp-rng-bcd9879c,
-# user decision 1f5aydo; JS support snag planned-a-browse-624479bf): one
-# Threefry2x32-20 block per draw, the same bits natively, in emitted C++ (both
+# user decision 1f5aydo; JS support snag planned-a-browse-624479bf):
+# Threefry2x32-20 gives the same bits natively, in emitted C++ (both
 # runtimes), in `jax_source`, and in `js_source`.
 
 using ReactiveKernels, Test, Libdl, SpecialFunctions, Statistics
@@ -35,6 +35,71 @@ end
     u = random_uniform(key, counter)
     z = random_normal(key, counter)
     b = random_bool(key, counter)
+end
+
+@kernel index_draw(key::Int64, counter::Int64, n::Int64) = begin
+    index = random_index(key, counter, n)
+end
+@kernel index_draws(key::Int64, n::Int64, count::Int64) = begin
+    indices = [random_index(key, i, n) for i in 1:count]
+end
+@kernel index_tape(key::Int64, n::Int64, counters::Vector{Int64}) = begin
+    indices = [random_index(key, i, n) for i in counters]
+end
+@kernel index_reads(key::Int64, x::Vector{Float64}, count::Int64) = begin
+    indices = [random_index(key, i, length(x)) for i in 1:count]
+    values = x[indices]
+    first_draw = x[random_index(key, 1, length(x))]
+end
+
+# Just above 2^64 / 3, nearly a third of all words need a retry.
+const RETRY_N = Int64((UInt128(1) << 64) ÷ 3 + 1)
+const INDEX_SIZES = (1, 2, 3, 10, 2^32, 2^53 + 1, RETRY_N, typemax(Int64))
+const BAD_SIZES = (0, -1, typemin(Int64))
+
+function documented_index(key, counter, n)
+    stream = random_fold(key, counter)
+    threshold = (UInt128(1) << 64) % n
+    for j in 0:Int64(threshold)
+        word = reinterpret(UInt64, random_fold(stream, j))
+        word >= threshold && return Int64(word % n + 1), j
+    end
+    error("no accepted word")
+end
+
+@testset "Uniform one-based indices" begin
+    # Exhaust the actual reduction at reduced word width. Bucket zero
+    # counts rejections, and all other buckets must have the same size.
+    for n in 1:255
+        counts = zeros(Int, n + 1)
+        for w in 0:255
+            i = ReactiveKernels._random_index_reduce(UInt8(w), UInt8(n))
+            counts[1 + Int(i)] += 1
+        end
+        @test counts == [256 % n; fill(256 ÷ n, n)]
+    end
+    scalar = prepare(index_draw; want = :index)
+    draws = prepare(index_draws; want = :indices)
+    tape = prepare(index_tape; want = :indices)
+    for n in INDEX_SIZES
+        for k in KEYS, c in [COUNTERS; typemin(Int64)]
+            expected, _ = documented_index(k, c, n)
+            @test 1 <= expected <= n
+            @test scalar(k, c, n) === expected
+        end
+        expected = [first(documented_index(-4, i, n)) for i in 1:64]
+        @test draws(-4, n, 64) == expected
+        @test draws(-4, n, 7) == expected[1:7]
+        @test [tape(-4, n, collect(1:7)); tape(-4, n, collect(8:64))] == expected
+        @test draws(-4, n, 64) == expected
+    end
+    @test maximum(last(documented_index(-4, i, RETRY_N)) for i in 1:64) >= 2
+    @test (@inferred random_index(7, -1, RETRY_N)) isa Int64
+    for n in BAD_SIZES
+        @test_throws DomainError scalar(0, 1, n)
+        @test_throws DomainError draws(0, n, 1)
+        @test isempty(draws(0, n, 0))
+    end
 end
 
 # Unsigned keys and counters read as their bits, natively and in C++.
@@ -212,6 +277,46 @@ function compile_cpp(f, sources, flags)
             f(handle)
         finally
             Libdl.dlclose(handle)
+        end
+    end
+end
+
+@testset "C++ one-based indices" begin
+    for runtime in (:exceptions, :portable)
+        portable = runtime === :portable
+        sources = [cpp_source(index_draw; want = :index, name = :draw_index, runtime),
+                   cpp_source(index_draws; want = :indices, name = :draw_indices, runtime)]
+        @test occursin("for (const int64_t rk_i : rk_sequence)", sources[2])
+        @test occursin("while (", sources[2])
+        @test count("rk_cpp::random_index_candidate(", sources[2]) == 1
+        compile_cpp(sources, portable ? ["-fno-exceptions"] : String[]) do handle
+            scalar = Libdl.dlsym(handle, :draw_index)
+            tape = Libdl.dlsym(handle, :draw_indices)
+            function call(k, c, n)
+                portable || return (0, ccall(scalar, Int64, (Int64, Int64, Int64), k, c, n))
+                out = Ref(Int64(-1))
+                status = ccall(scalar, Cint, (Int64, Int64, Int64, Ref{Int64}), k, c, n, out)
+                status, out[]
+            end
+            for n in INDEX_SIZES
+                @test all(call(k, c, n) == (0, random_index(k, c, n)) for k in KEYS, c in COUNTERS)
+                for len in (0, 7, 64)
+                    out = zeros(Int64, len)
+                    if portable
+                        written = Ref(Int64(-1))
+                        @test ccall(tape, Cint, (Int64, Int64, Int64, Ptr{Int64}, Int64, Ref{Int64}),
+                                    -4, n, len, out, len, written) == 0
+                        @test written[] == len
+                    else
+                        @test ccall(tape, Int64, (Int64, Int64, Int64, Ptr{Int64}, Int64),
+                                    -4, n, len, out, len) == len
+                    end
+                    @test out == [random_index(-4, i, n) for i in 1:len]
+                end
+            end
+            if portable
+                @test all(call(0, 1, n) == (4, -1) for n in BAD_SIZES)
+            end
         end
     end
 end
@@ -446,7 +551,7 @@ end
 @kernel random_js_bad_len(seed::Int64) = begin
     v = zeros(random_fold(seed, 1))
 end
-@kernel random_js_bad_idx(seed::Int64, v::Vector{Float64}) = begin
+@kernel random_js_folded_idx(seed::Int64, v::Vector{Float64}) = begin
     x = v[random_fold(seed, 1)]
 end
 @kernel random_js_bad_bc(seed::Int64, n::Int64) = begin
@@ -480,10 +585,9 @@ js_arg(x::Int64) = -(Int64(1) << 53) <= x <= (Int64(1) << 53) ? x : BigInt(x)
     plain_src = js_source(plain_js_kernel; have = (:x,), want = :y)
     @test !occursin("RK_JS_THIRD_PARTY_NOTICE", plain_src) && !occursin("_rk_threefry2x32", plain_src)
 
-    # Non-key operations on 64-bit BigInt keys and unsupported argument types raise JSEmissionError.
+    # Number-only operations on BigInt keys and unsupported argument types raise JSEmissionError.
     @test_throws JSEmissionError js_source(random_js_bad_arith; have = (:seed,), want = :x)
     @test_throws JSEmissionError js_source(random_js_bad_len; have = (:seed,), want = :v)
-    @test_throws JSEmissionError js_source(random_js_bad_idx; have = (:seed, :v), want = :x)
     @test_throws JSEmissionError js_source(random_js_bad_bc; have = (:seed, :n), want = :ys)
     @test_throws JSEmissionError js_source(random_js_bad_type; have = (:x,), want = :u)
     @test_throws JSEmissionError js_source(random_js_bad_scan; have = (:seed, :n), want = :out)
@@ -491,6 +595,32 @@ js_arg(x::Int64) = -(Int64(1) << 53) <= x <= (Int64(1) << 53) ? x : BigInt(x)
     if ReactiveKernels._js_default_node() === nothing
         @test_skip "no node on the PATH"
     else
+        scalar = js_source(index_draw; want = :index, name = :draw_index)
+        draws = js_source(index_draws; want = :indices, name = :draw_indices)
+        reads = js_source(index_reads; want = (:values, :first_draw), name = :read_indices)
+        @test count("function _rk_random_index(", draws) == 1
+        @test occursin(r"for \(let i = 0;[^{}]+\{\s+const \w+ = _rk_random_index\(", draws)
+        cases = [(js_arg(k), js_arg(c), js_arg(n)) for n in INDEX_SIZES for k in KEYS for c in COUNTERS]
+        results = js_run(scalar, :draw_index, cases)
+        @test length(results) == length(cases)
+        @test all(o.error === nothing && o.value === random_index(Int64.(a)...) for (o, a) in zip(results, cases))
+        for n in BAD_SIZES
+            o = only(js_run(scalar, :draw_index, [(1, 0, js_arg(n))]))
+            @test o.julia_error && o.error == "DomainError"
+        end
+        for n in (3, RETRY_N), len in (0, 7, 64)
+            o = only(js_run(draws, :draw_indices, [(-4, js_arg(n), len)]))
+            @test o.error === nothing && o.value == [random_index(-4, i, n) for i in 1:len]
+        end
+        @test only(js_run(draws, :draw_indices, [(7, 0, 0)])).value == Int64[]
+        x = [4.5, 1.2, -3.0]
+        selected = only(js_run(reads, :read_indices, [(7, x, 12)]))
+        expected_reads = prepare(index_reads; want = (:values, :first_draw))(7, x, 12)
+        @test selected.error === nothing && selected.value == expected_reads
+        # A BigInt index is checked at full width before any conversion.
+        folded = js_source(random_js_folded_idx; want = :x, name = :folded_read)
+        @test only(js_run(folded, :folded_read, [(1, x)])).error == "BoundsError"
+
         # Random123 known-answer vectors (including the 64-bit digits-of-pi vector via BigInt).
         kat_cases = [(js_arg(as_key(kat.key)), js_arg(as_key(kat.counter))) for kat in KNOWN_ANSWERS]
         for (kat, fo, dr) in zip(KNOWN_ANSWERS, js_run(fold_src, :fold, kat_cases), js_run(draw_src, :draw, kat_cases))
@@ -618,6 +748,22 @@ js_arg(x::Int64) = -(Int64(1) << 53) <= x <= (Int64(1) << 53) ? x : BigInt(x)
 end
 
 rk_jax_available() && @testset "jax_source draws: Python parity" begin
+    scalar = jax_source(index_draw; want = :index)
+    indices = jax_source(index_tape; want = :indices)
+    @test occursin("jax.lax.while_loop", string(indices))
+    for n in (1, 3, RETRY_N, typemax(Int64))
+        k, c = typemin(Int64), typemax(Int64)
+        @test rk_jax_evaluate(scalar, :kernel, (k, c, n)).value === random_index(k, c, n)
+    end
+    for n in BAD_SIZES
+        @test_throws "random_index needs a positive count" rk_jax_evaluate(scalar, :kernel, (7, 1, n))
+    end
+    for count in (0, 7, 64)
+        values = rk_jax_evaluate(indices, :kernel, (-4, RETRY_N, collect(1:count))).value
+        @test values isa Vector{Int64}
+        @test values == [random_index(-4, i, RETRY_N) for i in 1:count]
+    end
+
     fold_src = jax_source(random_fold_kernel; have = (:key, :data), want = :folded)
     for kat in KNOWN_ANSWERS
         @test rk_jax_evaluate(fold_src, :kernel, (as_key(kat.key), as_key(kat.counter))).value == as_key(kat.bits)

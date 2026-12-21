@@ -31,12 +31,23 @@ def _rk_random_uniform(key, counter):
 def _rk_random_fold(key, data):
     # The block's 64 bits as a two's-complement key.
     return jax.lax.bitcast_convert_type(_rk_random_bits(key, data), jnp.int64)
+""",
+    "_rk_random_index_candidate" => """
+def _rk_random_index_candidate(word, count):
+    # Unsigned reduction, with zero signalling a retry as in _random_index_reduce.
+    w = jax.lax.bitcast_convert_type(word, jnp.uint64)
+    # JAX traces the loop even for a negative Python constant. Leave
+    # reporting invalid counts to the draw's runtime check.
+    n = jax.lax.bitcast_convert_type(jnp.asarray(count, jnp.int64), jnp.uint64)
+    return jnp.where(w < (-n % n), 0, w % n + 1).astype(jnp.int64)
 """)
 
 _jax_elementwise_call(ctx::_JaxContext, f::typeof(random_uniform), args::Vector{_PyVal}) =
     _jax_random_call(ctx, f, "_rk_random_uniform", args)
 _jax_elementwise_call(ctx::_JaxContext, f::typeof(random_fold), args::Vector{_PyVal}) =
     _jax_random_call(ctx, f, "_rk_random_fold", args)
+_jax_elementwise_call(ctx::_JaxContext, f::typeof(_random_index_candidate), args::Vector{_PyVal}) =
+    _jax_random_call(ctx, f, "_rk_random_index_candidate", args)
 
 function _jax_random_call(ctx::_JaxContext, f, name, args::Vector{_PyVal})
     length(args) == 2 || _jax_error("`", f, "` takes a key and a counter", _jax_where(ctx))
