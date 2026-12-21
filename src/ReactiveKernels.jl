@@ -173,7 +173,8 @@ include("flatppl.jl")
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError
 export PartitionLocalityError, PartitionSeparabilityError, partition_locality, plate_partition,
-    partition_footprint, partition_footprint_kernel, partition_separability,
+    partition_footprint, partition_footprint_kernel,
+    partition_footprints, partition_footprints_kernel, partition_separability,
     partition_plan, partition_plan_kernel
 export PreparedADOperator, PreparedADPushforward, PreparedADHVP, PreparedADThird
 export value, value!, add!, plan, prepare, prepare_into, prepare_nonallocating, plate, scan, @plate, @scan

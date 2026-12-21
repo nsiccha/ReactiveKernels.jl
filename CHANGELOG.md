@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.213
+
+- `partition_footprints(kernel, args...)` returns the footprint of each
+  output of a kernel separately, in the order its WANTs were requested: a
+  vector with one `partition_footprint` result per output.
+  `partition_footprints_kernel(kernel)` is its prepared form. All outputs
+  share one lowering and one compilation, where asking per output took a
+  prepared kernel and a compiled footprint kernel each. Outputs that share
+  a view, or a plate of views, keep their own positions. Outputs that
+  depend on a `plate_cell` or `plate_partition` are still lowered one by
+  one.
+
 ## 0.2.212
 
 - `ReactiveKernels.flatppl_source` accepts `A[:, k]` and
