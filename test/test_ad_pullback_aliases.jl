@@ -23,6 +23,15 @@ end
     y::Vector{Float64} = exp.(x) .* z
     return y
 end
+@kernel pullback_ragged(x::Vector{Float64}, rows::Vector{Vector{Float64}}) = begin
+    f = plate(rows) do row
+        x[1] .* row
+    end
+    h = plate(rows) do row
+        x[1] .* row .+ row
+    end
+    return f, h
+end
 
 na(spec, args...; want) = prepare_nonallocating(prepare(spec; want), args...)
 function disjoint_bytes(p, dx, s, args::Vararg{Any,N}) where {N}
@@ -34,6 +43,55 @@ const n = 16
 const x0 = sin.(1.0:n) ./ 2
 const x1 = cos.(1.0:n) ./ 3
 const s0 = collect(range(0.5, 1.5; length = n))
+
+@testset "unassigned slots do not hide later aliases" begin
+    slots = Matrix{Vector{Float64}}(undef, 2, 2)
+    row = ones(4)
+    slots[2, 2] = row
+    ids = Set{UInt}()
+    for a in (slots, view(slots, :, 2:2))
+        @test RK._ad_shares_memory(a, a, ids)
+        @test RK._ad_shares_memory(view(row, 2:3), a, ids)
+        @test RK._ad_shares_memory(a, view(row, 2:3), ids)
+        @test RK._ad_shares_memory([view(row, 2:3)], a, ids)
+        @test !RK._ad_shares_memory([copy(row)], a, ids)
+        @test !RK._ad_shares_memory(copy(row), a, ids)
+        @test !RK._ad_shares_memory(a, copy(row), ids)
+    end
+end
+
+@testset "repeated pullbacks of ragged plate outputs" begin
+    rows = [collect(1.0:m) for m in (2, 4, 1, 0)]
+    seed = ntuple(_ -> ones.(length.(rows)), 2)
+    x = fill(0.3, 4)
+    dx = similar(x)
+    p = prepare_ad_pullback(na(pullback_ragged, x, rows; want = (:f, :h)),
+                            REV, seed, x, rows; active = :x)
+    for a in (0.3, -0.5, 0.3)
+        x[1] = a
+        (f, h), g = ad_value_and_pullback!(p, dx, seed, x, rows)
+        @test g === dx
+        @test g ≈ [28.0, 0, 0, 0]
+        @test f == [a .* row for row in rows]
+        @test h == [a .* row .+ row for row in rows]
+    end
+    @test disjoint_bytes(p, dx, seed, x, rows) == 0
+
+    # A fresh outer array can still borrow one of the preparation's rows.
+    (f, _), _ = ad_value_and_pullback!(p, dx, seed, x, rows)
+    borrowed = copy(seed[1])
+    borrowed[2] = f[2]
+    expected = 28.0 - sum(rows[2]) + x[1] * sum(abs2, rows[2])
+    x[1] = -0.5
+    (updated, h), _ = ad_value_and_pullback!(p, dx, (borrowed, seed[2]), x, rows)
+    @test updated[2] === borrowed[2]
+    @test dx ≈ [expected, 0, 0, 0]
+    destination = h[2]
+    (_, value), g = ad_value_and_pullback!(p, destination, seed, x, rows)
+    @test g === destination
+    @test g ≈ [28.0, 0, 0, 0]
+    @test value[2] == 0.5 .* rows[2]
+end
 
 @testset "borrowed NonAllocatingKernel pullback values fed back" begin
     p = prepare_ad_pullback(na(pullback_alias_exp, x0; want = :y), REV, s0, x0;
