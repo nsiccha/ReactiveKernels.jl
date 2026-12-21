@@ -29,6 +29,8 @@ are recorded in the git history only.
   and for a broadcast through a callable input such as `f.(row)`.
   In particular, `row / a` now works for rows of different lengths,
   including empty rows, where it could throw a `DimensionMismatch`.
+  After row lengths change, repeated gradients can reuse the new broadcast
+  buffers without resizing the original buffers or their shadows.
 
 ## 0.2.189
 

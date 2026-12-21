@@ -256,6 +256,30 @@ end
     end
 end
 
+@testset "a cell gradient reuses new broadcast lengths" begin
+    u = [0.8, -0.5]
+    rows = sp_rows([4, 2, 0, 9, 0, 5])
+    k = prepare_nonallocating(ScalarProductFixture.callable, u, rows, cos;
+        have=(:u, :rows, :f), want=:total)
+    ad = prepare_ad(k, SP_BACKEND, u, rows, cos; active=:u)
+    g = similar(u)
+    plate = only(s[] for s in last(ad.external_values).data if
+        s isa Base.RefValue && s[] isa SP_EXT._NestedPlateCache)
+    step = only(findall(op -> op isa ReactiveKernels._MaterializeStep, plate.kernel.callables))
+    for data in (rows, sp_rows(zeros(Int, 6)), sp_rows([1, 2, 5, 0, 4, 0]), rows)
+        seeded = [(a, length(a)) for t in plate.tables for a in (t.caches[step][],)
+                  if a !== nothing]
+        args = (u, data, cos)
+        @test sp_gradient_bytes(ad, g, args) == 0
+        # A previous destination may still have a shadow of its original size.
+        @test all(length(a) == n for (a, n) in seeded)
+        @test all(length(t.caches[step][]) == length(row) for (t, row) in zip(plate.tables, data))
+        value, _ = ad_value_and_gradient!(ad, g, args...)
+        @test value == k(args...)
+        @test g ≈ [sum(row -> sum(cos, row; init=0.0), data), sum(length, data)]
+    end
+end
+
 @testset "a scaled array outside a plate" begin
     u = [0.7, -0.3]
     x = collect(0.1:0.1:1.0)
