@@ -325,7 +325,7 @@ end
 # before the backend ever sees the differentiated call.
 Base.@nospecializeinfer function _ad_kernel_call(
         @nospecialize(kernel::PreparedKernel), @nospecialize(args::Tuple),
-        ::Val{I}) where {I}
+        ::Val{I}, splitting = nothing) where {I}
     kernel = _ad_inline_plate_programs(kernel, I)
     if kernel.f isa _ArrayFunction
         callables = _ad_native_callables(kernel)
@@ -1908,7 +1908,7 @@ function _ad_na_plate_region(node, call, declared)
 end
 
 function _ad_kernel_call(kernel::NonAllocatingKernel, args::Tuple,
-                         ::Val{I}) where {I}
+                         ::Val{I}, splitting = nothing) where {I}
     f, ad_caches, ad_constants, ad_callables, stmts, program =
         _ad_na_program(kernel, I, args)
     driver = _ad_na_cache_driver(kernel.cache_apply)
@@ -1934,12 +1934,12 @@ function _ad_kernel_call(kernel::NonAllocatingKernel, args::Tuple,
     active = 4 .+ _ad_selector_indices(I)
     operands = (ad_caches, driver, args...)
     if externalized === nothing
-        f = _ad_split_body!(memo, f, (ad_constants, ad_callables, operands...), active)
+        f = _ad_split_body!(memo, f, (ad_constants, ad_callables, operands...), active, splitting)
         return _ADNonAllocatingKernelCall{I,false,typeof(f),typeof(ad_constants),
                                           typeof(ad_callables),typeof(driver)}(
             f, ad_constants, ad_callables, driver), (cache_context,)
     end
-    externalized = _ad_split_externalized(memo, externalized, values, operands, active)
+    externalized = _ad_split_externalized(memo, externalized, values, operands, active, splitting)
     packed, pack = _pack_named_hidden_operands(
         externalized, values,
         _ad_na_slot_names(stmts, _externalized_slots(externalized)), ad_constants)
@@ -2466,12 +2466,12 @@ _ad_plan_argument(op, plan) = plan
 # `keep_values`.
 function _ad_call(kernel::_ADKernel, resolved::Tuple, active;
                   scalar_output::Bool = true, retain::Tuple = (),
-                  seed = nothing, keep_values::Bool = false)
+                  seed = nothing, keep_values::Bool = false, splitting = nothing)
     active_selector = _ad_active_selector(kernel, active)
     _ad_validate_kernel(kernel, active_selector, resolved;
                         scalar_output, retain)
     call, external_values =
-        _ad_kernel_call(kernel, resolved, Val(active_selector))
+        _ad_kernel_call(kernel, resolved, Val(active_selector), splitting)
     call = _ad_packed_operands_call(call, active_selector,
         (_ad_box_plan(resolved, Val(_ad_plan_position(kernel)))..., external_values...))
     constant = _ad_constant_outputs(
@@ -3268,11 +3268,11 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     resolved = _ad_resolve(resolver, args, kwargs)
     # The exemplars type the program exactly as the derivative will see it.
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
+    attempt = _ad_split_attempt(backend, kernel)
+    splitting = attempt.enabled ? attempt : nothing
     candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend)) do
-        _ad_splitting(backend) do
-            _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
-                     retain, _ad_operator_seeding(op, seeds, backend)...)
-        end
+        _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
+                 retain, splitting, _ad_operator_seeding(op, seeds, backend)...)
     end
     call, point, contexts, active_selector, external_values = candidate
     # Before the backend makes its shadows of the cache table.
@@ -3290,7 +3290,7 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     chosen = backend !== requested
     # The kernel's inputs as the prepared resolver gives them to each call.
     given = _ad_box_plan(resolved, Val(position))
-    try
+    result = try
         _ad_checked_preparation(op, kernel, prepared_resolver, call, backend, point,
                                 seeds, contexts, active_selector, external_values,
                                 warm, sites, chosen, given)
@@ -3302,6 +3302,8 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
                                 seeds, contexts, active_selector, external_values,
                                 warm, sites, false, given)
     end
+    result isa PreparedADOperator && _record_ad_split!(O, attempt)
+    result
     end
 end
 

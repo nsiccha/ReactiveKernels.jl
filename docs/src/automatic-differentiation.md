@@ -124,7 +124,26 @@ For a separately differentiated function such as `copyto!`, the source lines ide
 
 ## Large programs
 
-Compiling the first native Enzyme gradient can take minutes. At 60,000 statements after Julia inlining, `prepare_ad*` attempts to group consecutive statements in a non-allocating program into separately compiled functions. Smaller programs and those without two suitable groups stay whole.
+Compiling the first native Enzyme gradient can take minutes. At 60,000 statements after Julia inlining, `prepare_ad*` tries to group consecutive statements in a non-allocating program into separately compiled functions.
+
+Wrap the preparation or a constructor that calls it in [`ad_split_report`](@ref). It returns the block's value alongside one report per completed preparation in the current task.
+
+```@example gradients
+prepared, reports = ad_split_report() do
+    prepare_ad(k, backend, q; active=:q)
+end
+@assert ad_gradient(prepared, q) ≈ reference
+only(reports)
+```
+
+Compare `statements` with `threshold` when RK measured the body. Reusing an existing operator leaves `reports` empty.
+
+| `status` | `reason` | What happened |
+|---|---|---|
+| `:ineligible` | e.g. `:below_threshold` or `:enzyme_build` | RK skipped grouping. |
+| `:fallback` | `:too_few_groups` | RK could form at most one group. |
+| `:fallback` | `:too_few_pieces` | Some groups stayed inline, leaving fewer than two calls. |
+| `:split` | `:extracted` | RK emitted at least two separate calls. `pieces` gives the count. |
 
 Splitting requires Enzyme dogfood with `forward_over_reverse_tape` and `batched_box_float_shadow`. On Julia 1.10, builds with `array_grow_callee_shadow_address` also need `reverse_only_array_shadows` because a guarded read in a separate function could lose its derivative. Other builds and backends keep the whole program.
 

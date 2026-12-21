@@ -37,24 +37,88 @@ const _AD_SPLIT_PIECE_CODE = 10_000
 const _AD_SPLIT_ENZYME = Ref(false)
 _ad_split_supported(backend) = _ad_native_enzyme(backend) && _AD_SPLIT_ENZYME[]
 
-const _AD_SPLIT_SCOPE = :ReactiveKernels_ad_split
+const _AD_SPLIT_REPORT_SCOPE = :ReactiveKernels_ad_split_report
 const _AD_SPLIT_SIZES_SCOPE = :ReactiveKernels_ad_split_sizes
 
-# Build a program for `backend`, in pieces where the backend compiles them.
-_ad_splitting(f, backend) =
-    task_local_storage(f, _AD_SPLIT_SCOPE, _ad_split_supported(backend))
+"""
+    ad_split_report(f::Function) -> (; value, reports)
+
+Run `f()` once and return its value with the native Enzyme splitting decisions
+of the AD operators prepared in the current task, in completion order. This
+works even when `f` returns a wrapper that hides the operator. Only the
+innermost report collects a preparation. Failed attempts, evaluations of an
+existing operator and preparations in other tasks add no entries.
+
+Each entry names the `operator` (for example `:gradient`) and gives its
+`status` and `reason`. An `:ineligible` program skipped grouping. A
+`:fallback` formed too few groups or retained fewer than two pieces after
+extraction. A `:split` program calls at least two pieces. `pieces` counts
+the calls RK emitted for this split. `statements` counts Julia statements
+after inlining, or is `nothing` if RK did not measure the body. `threshold`
+is the minimum such count for grouping.
+"""
+function ad_split_report(f::Function)
+    reports = NamedTuple[]
+    value = task_local_storage(f, _AD_SPLIT_REPORT_SCOPE, reports)
+    (; value, reports)
+end
 
 # The two sizes for the preparations inside `f()`. Internal: a test cannot
 # afford a program past `_AD_SPLIT_MIN_CODE`.
 _with_ad_split(f, min_code::Int, piece_code::Int) =
     task_local_storage(f, _AD_SPLIT_SIZES_SCOPE, (min_code, piece_code))
-# `nothing` where the running preparation does not split.
-_ad_split_sizes() = get(task_local_storage(), _AD_SPLIT_SCOPE, false)::Bool ?
-    get(task_local_storage(), _AD_SPLIT_SIZES_SCOPE,
-        (_AD_SPLIT_MIN_CODE, _AD_SPLIT_PIECE_CODE))::Tuple{Int,Int} : nothing
+
+# Cache the decision with the callable, never the collector or the bound data.
+struct _ADSplitBody
+    body::Any
+    status::Symbol
+    reason::Symbol
+    statements::Union{Nothing,Int}
+    pieces::Int
+end
+_ad_unsplit(@nospecialize(f), reason, statements = nothing) =
+    _ADSplitBody(f, :ineligible, reason, statements, 0)
+
+# A plate-rule probe can build the call twice. Keep only the last body of
+# this attempt and publish it only if the preparation succeeds.
+function _ad_split_attempt(backend, @nospecialize(kernel))
+    sizes = get(task_local_storage(), _AD_SPLIT_SIZES_SCOPE,
+                (_AD_SPLIT_MIN_CODE, _AD_SPLIT_PIECE_CODE))::Tuple{Int,Int}
+    enabled = kernel isa NonAllocatingKernel && _ad_split_supported(backend)
+    result = Ref{_ADSplitBody}()
+    if !enabled
+        reason = kernel isa PreparedKernel ? :allocating_kernel :
+            _ad_native_enzyme(backend) ? :enzyme_build : :backend
+        result[] = _ad_unsplit(nothing, reason)
+    end
+    (; sizes, result, enabled)
+end
+
+function _record_ad_split!(operator, attempt)
+    reports = get(task_local_storage(), _AD_SPLIT_REPORT_SCOPE, nothing)
+    reports === nothing && return
+    (; status, reason, statements, pieces) = attempt.result[]
+    push!(reports, (; operator, status, reason, statements, threshold = first(attempt.sizes), pieces))
+end
+
+# Only the new, top-level calls count. Extraction can leave a proposed
+# piece inline, for instance when it would take too many operands.
+function _ad_split_piece(statement)
+    statement isa Expr || return false
+    call = statement.head === :(=) ? statement.args[2] : statement
+    call isa Expr && call.head === :call && first(call.args) isa _PlateProgram &&
+        !first(call.args).always_inline
+end
+
+function _ad_split_extracted(split, n)
+    pieces = count(_ad_split_piece, split.args[2].args)
+    body = _compile_as_written(split)
+    pieces < 2 && return _ADSplitBody(body, :fallback, :too_few_pieces, n, pieces)
+    _ADSplitBody(body, :split, :extracted, n, pieces)
+end
 
 """
-    _ad_split_body(f, types, active, min_code, piece_code) -> callable
+    _ad_split_body(f, types, active, min_code, piece_code) -> _ADSplitBody
 
 The compiled body `f`, called with arguments of types `types`, or the same
 statements in pieces when its inlined code has `min_code` statements. `active`
@@ -63,24 +127,32 @@ holds the positions of the arguments the derivative is taken in.
 Base.@nospecializeinfer function _ad_split_body(@nospecialize(f), types::Vector{Any},
                                                 active, min_code::Int, piece_code::Int)
     _native_generated_function(f) isa
-        RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return f
-    all(isconcretetype, types) || return f
+        RuntimeGeneratedFunctions.RuntimeGeneratedFunction || return _ad_unsplit(f, :unsupported_body)
+    all(isconcretetype, types) || return _ad_unsplit(f, :nonconcrete_arguments)
     ast = _program_expression(_native_generated_function(f))
     statements = _ad_split_statements(ast)
-    statements === nothing && return f
+    statements === nothing && return _ad_unsplit(f, :unsupported_body)
     profile = _ad_split_profile(ast, statements, types)
-    sum(profile.code) >= min_code || return f
+    n = sum(profile.code)
+    n >= min_code || return _ad_unsplit(f, :below_threshold, n)
     names = Set{Symbol}(_program_parameter(ast.args[1].args[i]) for i in active)
     split = _ad_split(ast, statements, profile, names, piece_code)
-    split === nothing ? f : _compile_as_written(split)
+    split === nothing && return _ADSplitBody(f, :fallback, :too_few_groups, n, 0)
+    _ad_split_extracted(split, n)
 end
 
 # `_ad_split_body` at the types of `arguments`, kept in `memo` so that the
 # bindings of one step program read its code once.
 Base.@nospecializeinfer function _ad_split_body!(memo, @nospecialize(f),
-                                                 @nospecialize(arguments::Tuple), active)
-    sizes = _ad_split_sizes()
-    sizes === nothing && return f
+                                                 @nospecialize(arguments::Tuple), active, attempt)
+    attempt === nothing && return f
+    entry = _ad_cached_split!(memo, f, arguments, active, attempt.sizes)
+    attempt.result[] = entry
+    entry.body
+end
+
+Base.@nospecializeinfer function _ad_cached_split!(memo, @nospecialize(f),
+                                                   @nospecialize(arguments::Tuple), active, sizes)
     types = Any[Core.Typeof(getfield(arguments, i)) for i in 1:nfields(arguments)]
     memo === nothing && return _ad_split_body(f, types, active, sizes...)
     key = (typeof(f), types, sizes)
@@ -95,7 +167,7 @@ end
 # as its trailing arguments, or in the constants table its call rebuilds.
 Base.@nospecializeinfer function _ad_split_externalized(memo,
         @nospecialize(call::_ExternalizedBoundArrayCall), @nospecialize(values::Tuple),
-        @nospecialize(operands::Tuple), active)
+        @nospecialize(operands::Tuple), active, attempt)
     F, C, O, positions, rewritten, count = typeof(call).parameters
     f, constants, callables = getfield(call, :f), getfield(call, :constants),
         getfield(call, :callables)
@@ -108,7 +180,7 @@ Base.@nospecializeinfer function _ad_split_externalized(memo,
         end
         (Tuple(entries), callables, operands...)
     end
-    body = _ad_split_body!(memo, f, arguments, active)
+    body = _ad_split_body!(memo, f, arguments, active, attempt)
     body === f && return call
     _kernel_new_instance(_ExternalizedBoundArrayCall{
         typeof(body),C,O,positions,rewritten,count}, (body, constants, callables))

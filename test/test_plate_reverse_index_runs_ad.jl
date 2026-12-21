@@ -184,9 +184,13 @@ end
     @test accepted === :both || collect(keys(accepted)) == [1]
     expected_count = accepted === :both ? 2 : 1
     for warm in (false, true)
-        prepared = with_plate_reverse() do
-            prepare_ad(kernel, backend, q, s, idx; active=(:q, :s), warm)
+        prepared, reports = ad_split_report() do
+            with_plate_reverse() do
+                prepare_ad(kernel, backend, q, s, idx; active=(:q, :s), warm)
+            end
         end
+        # Neither the visit probe nor a declined trial adds a report.
+        @test only(reports).reason === :allocating_kernel
         @test site_count(prepared) == expected_count
         for ids in (idx, idx[1:7], reverse(idx))
             value, (dq, ds) = ad_value_and_gradient(prepared, q, s, ids)
