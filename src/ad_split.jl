@@ -428,6 +428,38 @@ function _ad_split_run(parts, start, loads, assigned_at, needed, aim)
     cut == 0 ? (length(parts), false) : (cut, 4cut_size >= aim)
 end
 
+# A separate reverse call must save the intermediate state of its loops
+# until the caller has used their results. In a program with many array
+# results this cost can outweigh the saving in compilation. In particular,
+# a group returning a table of arrays can keep a copy of every cell.
+# Keep such a group in the caller, without changing the cuts on either side.
+_ad_split_loop(x) = x isa Expr && !(x.head in (:quote, :inert)) &&
+    (x.head in (:for, :while) || any(_ad_split_loop, x.args))
+
+function _ad_split_keep_inline(parts, start, stop, lastread, locals)
+    first_array = nothing
+    multiple = false
+    for i in start:stop
+        part = parts[i]
+        # A load used after the cut stays outside the piece.
+        part.kind === :load && continue
+        for name in part.binds
+            get(lastread, name, 0) > stop || continue
+            for T in get(locals, name, ())
+                W = _code_widen(T)
+                W <: AbstractArray || continue
+                W <: AbstractArray{<:AbstractArray} && return true
+                if first_array === nothing
+                    first_array = name
+                elseif name !== first_array
+                    multiple = true
+                end
+            end
+        end
+    end
+    multiple && any(i -> _ad_split_loop(parts[i].statement), start:stop)
+end
+
 # `ast` with runs of its statements as pieces, or `nothing` when fewer than two
 # form. A statement that reads nothing depending on the active input stays in
 # the body, so a piece returns active values only.
@@ -455,7 +487,7 @@ function _ad_split(ast::Expr, statements::Vector{Any}, profile, active, piece_co
     start = 1
     while start <= length(parts)
         stop, split = _ad_split_run(parts, start, loads, assigned_at, needed, piece_code)
-        if split
+        if split && !_ad_split_keep_inline(parts, start, stop, lastread, profile.locals)
             body = Any[]
             for i in start:stop
                 push!(loads.inside[i] <= stop ? body : out, parts[i].statement)

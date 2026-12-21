@@ -271,6 +271,32 @@ returned(s) = s.args[1] isa Symbol ? [s.args[1]] : s.args[1].args
     @test grouped([:(u = f(b)), :(return u)], [10, 0], floats(:u)) === nothing
 end
 
+@testset "loop and nested array results crossing a reverse call" begin
+    loop = :(for i in eachindex(a); a[i] += b; end)
+    work = [:(a = f(b)), :(c = g(b)), loop, :(u = h(a, b)), :(v = j(u, c)), :(return v)]
+    sizes = [3, 3, 4, 10, 10, 0]
+    vectors = [:a => Vector{Float64}, :c => Vector{Float64}, :u => Float64, :v => Float64]
+    # Keep both results and the loop in the caller, with the same two
+    # independent cuts afterwards.
+    out = grouped(work, sizes, vectors)
+    @test out[1:3] == work[1:3]
+    @test [returned(s) for s in out if called(s)] == [[:u], [:v]]
+    # The same two columns of a straight-line calculation can leave together.
+    columns = copy(work)
+    columns[3] = :(a = scale(a, b))
+    @test returned(first(grouped(columns, sizes, vectors))) == [:a, :c]
+    # A single vector and a scalar also do not require keeping the loop inline.
+    scalar = [:a => Vector{Float64}, :c => Float64, :u => Float64, :v => Float64]
+    @test returned(first(grouped(work, sizes, scalar))) == [:a, :c]
+
+    table = [:(a = cells(b)), :(u = h(a, b)), :(v = j(u, b)), :(return v)]
+    nested = [:a => Vector{Vector{Float64}}, :u => Float64, :v => Float64]
+    out = grouped(table, [10, 10, 10, 0], nested)
+    @test first(out) == first(table)
+    @test [returned(s) for s in out if called(s)] == [[:u], [:v]]
+    @test grouped([table[1], table[2], :(return u)], [10, 10, 0], nested) === nothing
+end
+
 @testset "set-up statements move only past what they do not read" begin
     floats = [name => Float64 for name in (:u, :v, :w, :a, :c)]
     # `c` names data and is read by the second piece: it runs before the first.
