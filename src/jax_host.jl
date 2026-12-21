@@ -3298,7 +3298,15 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
     for (fname, (p, w)) in plans
         bound = Value[v for v in p.have if v.name in data_ports]
         ids = Set{ValueId}(canon_id(g, v.id) for v in bound)
-        pre, residual, _ = _partial_split(p, ids, excluded)
+        # A gather on bound arrays can still be invalid at an unselected
+        # position. Keep the row reads with the cell that requests them.
+        omit = excluded
+        if _jax_has_cells(p)
+            p = _jax_cell_plan(p, [have_types[v.name] for v in p.have])
+            omit = union!(copy(excluded), (r.id for r in p.recipes
+                                           if r.op isa Union{_JaxCellProducer,_JaxCellSelection}))
+        end
+        pre, residual, _ = _partial_split(p, ids, omit)
         # A recipe of the prefix that reads no data (a literal, a prior's
         # scale) stays in the functions too, where JAX folds it, unless the
         # device translation needs the host. Such constants and their
