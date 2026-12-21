@@ -394,6 +394,42 @@ logistic(x) = 1 / (1 + exp(-x))
 double(x) = 2 .* x
 end
 
+# Calls through a port. A port declared with a singleton function type holds
+# that one function, so its call keeps the slot its by-name call keeps.
+module PortCalleeFixture
+using ReactiveKernels
+using MutatingFunctions
+select_exp(x, keep) = [keep[i] == 1 ? exp(x[i]) : 0.0 for i in eachindex(x)]
+function MutatingFunctions.apply!!(cache::Vector{Float64}, ::typeof(select_exp),
+                                   x::Vector{Float64}, keep::Vector{Int})
+    length(cache) == length(x) || resize!(cache, length(x))
+    for i in eachindex(x)
+        cache[i] = keep[i] == 1 ? exp(x[i]) : 0.0
+    end
+    cache
+end
+const BY_NAME = @kernel port_by_name(x::Vector{Float64}, keep::Vector{Int}) = begin
+    y::Vector{Float64} = select_exp(x, keep)
+    total::Float64 = sum(y)
+end
+const BY_PORT = @kernel port_call(f::typeof(select_exp), x::Vector{Float64},
+                                  keep::Vector{Int}) = begin
+    y::Vector{Float64} = f(x, keep)
+    total::Float64 = sum(y)
+end
+const NESTED = @kernel port_call_nested(f::typeof(select_exp), x::Vector{Float64},
+                                        keep::Vector{Int}) = begin
+    total::Float64 = sum(f(x .+ 1.0, keep))
+end
+const UNTYPED = @kernel port_untyped(f, x::Vector{Float64}, keep::Vector{Int}) = begin
+    y::Vector{Float64} = f(x, keep)
+    total::Float64 = sum(y)
+end
+end
+
+# Specialized on the function argument, which the caller only passes on.
+port_allocations(k, f::F, x, y) where {F} = (k(f, x, y); @allocated k(f, x, y))
+
 # Composed children whose formals are not the caller's argument names. The
 # const binding shares the name of a formal, which shadows it in the child.
 const na_child_scale = 3.0
@@ -2361,4 +2397,48 @@ end
         # Another length reseeds the buffer.
         @test k(b, [x; x]) ≈ (form === :literal_ ? expected + sum(x) : 2 * expected) rtol = 1e-12
     end
+end
+
+@testset "a call through a singleton-typed port keeps its by-name slot" begin
+    F = PortCalleeFixture
+    xs = [0.01 .* sin.((1:40) .+ t) for t in 1:3]
+    keeps = [Int.(isodd.(1:40)), Int.(iseven.(1:40)), Int.((1:40) .% 3 .== 0)]
+    scale = 2.0
+    closure = (x, keep) -> scale .* PortCalleeFixture.select_exp(x, keep)
+    by_name = prepare_nonallocating(F.BY_NAME; have = (:x, :keep), want = :total)
+    by_port = prepare_nonallocating(F.BY_PORT; have = (:f, :x, :keep), want = :total,
+                                    type_stability = :error)
+    nested = prepare_nonallocating(F.NESTED; have = (:f, :x, :keep), want = :total,
+                                   type_stability = :error)
+    untyped = prepare_nonallocating(F.UNTYPED; have = (:f, :x, :keep), want = :total)
+    # An exemplar of the function itself types the untyped port as its singleton.
+    by_exemplar = prepare_nonallocating(F.UNTYPED, F.select_exp, xs[1], keeps[1];
+                                        have = (:f, :x, :keep), want = :total,
+                                        type_stability = :error)
+    # An exemplar types the port by a closure: concrete, but not a singleton.
+    captured = prepare_nonallocating(F.UNTYPED, closure, xs[1], keeps[1];
+                                     have = (:f, :x, :keep), want = :total)
+    for t in (1, 2, 3, 1, 3, 2)
+        expected = sum(F.select_exp(xs[t], keeps[t]))
+        @test by_port(F.select_exp, xs[t], keeps[t]) == by_name(xs[t], keeps[t]) == expected
+        @test nested(F.select_exp, xs[t], keeps[t]) == sum(F.select_exp(xs[t] .+ 1.0, keeps[t]))
+        @test untyped(F.select_exp, xs[t], keeps[t]) == expected
+        @test by_exemplar(F.select_exp, xs[t], keeps[t]) == expected
+        @test untyped(closure, xs[t], keeps[t]) == captured(closure, xs[t], keeps[t]) ==
+            2 * expected
+    end
+    # The port's declared type admits no other function.
+    @test_throws MethodError by_port(closure, xs[1], keeps[1])
+    # The registered form fills a slot, as for the call by name.
+    @test F.select_exp in called_ops(by_port)
+    @test F.select_exp in called_ops(nested)
+    @test F.select_exp in called_ops(by_exemplar)
+    @test kernel_allocations(by_name, xs[2], keeps[2]) == 0
+    @test port_allocations(by_port, F.select_exp, xs[2], keeps[2]) == 0
+    @test port_allocations(nested, F.select_exp, xs[2], keeps[2]) == 0
+    @test port_allocations(by_exemplar, F.select_exp, xs[2], keeps[2]) == 0
+    # A port whose type does not name its function keeps the plain call.
+    @test !(F.select_exp in called_ops(untyped))
+    @test !(F.select_exp in called_ops(captured))
+    @test port_allocations(captured, closure, xs[2], keeps[2]) > 0
 end

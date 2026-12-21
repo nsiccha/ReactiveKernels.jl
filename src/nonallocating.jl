@@ -38,9 +38,12 @@
 # free symbol against that module, requires the binding to be `const`, and emits
 # `GlobalRef`s to those exact bindings — never name-based guesses. Module-qualified callees
 # (`Pkg.f`) resolve through the same rule, requiring every path segment to be
-# a `const` module binding. Any source shape outside the grammar (keyword
-# calls other than constant-`dims` reductions, a non-`const` global, a call
-# through a port — including `dims` read from a port) falls back to the
+# a `const` module binding. A call through a port resolves only when the
+# port's static type is a singleton function type, which names the one
+# function it can hold (`_nonalloc_port_function`). Any source shape outside
+# the grammar (keyword calls other than constant-`dims` reductions, a
+# non-`const` global, a call through any other port — including `dims` read
+# from a port) falls back to the
 # previous whole-recipe cache step, so decomposition never widens behavior;
 # it only exposes the same computation at a granularity the in-place layer
 # can reuse.
@@ -1342,9 +1345,20 @@ function _decompose_arguments(ctx::_FusedDecomposition, rawargs,
     (args, types)
 end
 
+# A call through a port resolves as a call by name when the port's static type
+# is a singleton function type (`_singleton_callable`): the program's
+# signature and input checks admit no other value, as inference bounds a
+# computed one. The emitted code still reads the port. Any other port, a
+# closure with captures included, returns `nothing`: its call keeps the
+# whole-recipe step.
+function _nonalloc_port_function(ctx::_FusedDecomposition, name::Symbol)
+    f = _singleton_callable(get(ctx.argtypes, name, Any))
+    f === nothing ? nothing : (f, ctx.argmap[name])
+end
+
 function _decompose_call(ctx::_FusedDecomposition, callee::Symbol, rawargs)
-    haskey(ctx.argmap, callee) && return nothing        # call through a port
-    rf = _nonalloc_resolve_function(ctx.mod, callee)
+    rf = haskey(ctx.argmap, callee) ? _nonalloc_port_function(ctx, callee) :
+        _nonalloc_resolve_function(ctx.mod, callee)
     rf === nothing && return nothing
     _decompose_call_resolved(ctx, callee, rf[1], rf[2], rawargs)
 end
@@ -1357,9 +1371,6 @@ end
 
 function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
                                   rawargs)
-    if callee isa Symbol
-        haskey(ctx.argmap, callee) && return nothing
-    end
     if f === Base.collect
         d = _decompose_comprehension(ctx, Expr(:call, callee, rawargs...))
         d === nothing || return d
@@ -2953,7 +2964,8 @@ end
 function _decompose_fused_recipe!(prog::_StepProgram, r::Recipe, callargs,
                                   input_types, lhs)
     op = r.op
-    kernel_sourceop_form(op) === :fused || return nothing
+    # A call through a port is a fused expression with the port as its callee.
+    _kernel_expression_form(kernel_sourceop_form(op)) || return nothing
     # The source reads its inputs by its parameter names, not by the input
     # values' names (`_lane_source_params`); a capturing source keeps its step.
     # A lazy branch's source is its `if`, over its all-in-one closure's
