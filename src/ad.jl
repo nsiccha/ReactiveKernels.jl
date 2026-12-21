@@ -546,18 +546,16 @@ end
 # below avoids). Deref each scalar-like once per call and apply the hoisted
 # `f` directly; the per-element values are unchanged.
 #
-# The hoisted tuple and the element call in `_ad_na_fill!` name every
-# operand once, so they keep each operand's type at any operand count.
-# `ntuple(f, n)` with a run-time `n` infers a concrete tuple only up to 10
-# elements, and a splat `f(t...)` of a longer tuple, or a `Base.tail`
-# recursion over one, stays a run-time `Core._apply_iterate` past 32 (Julia
-# 1.10.12): a 12-operand mean read in a plate cell left the prepared entry
-# call and its reverse derivative dispatching at run time (snag
-# `rk-ad-broadcast-10677923`).
+# The hoisted tuple (`_native_broadcast_map`) and the element call in
+# `_ad_na_fill!` name every operand once, so they keep each operand's type at
+# any operand count. `ntuple(f, n)` with a run-time `n` infers a concrete
+# tuple only up to 10 elements, and a splat `f(t...)` of a longer tuple, or a
+# `Base.tail` recursion over one, stays a run-time `Core._apply_iterate` past
+# 32 (Julia 1.10.12): a mean of 11 to 31 operands that plate cells gathered
+# left the prepared entry call and its reverse derivative dispatching at run
+# time (snag `rk-ad-broadcast-10677923`).
 @inline _ad_na_broadcast_hoisted(bc::Base.Broadcast.Broadcasted) =
-    (bc.f, bc.args, _ad_na_hoist_args(bc.args))
-@inline _ad_na_hoist_args(args::Tuple{Vararg{Any,K}}) where {K} =
-    ntuple(position -> _ad_na_hoist(args[position]), Val(K))
+    (bc.f, bc.args, _native_broadcast_map(_ad_na_hoist, bc.args))
 
 # The element loop of the AD-only fills (`_ad_na_plate_loop!`,
 # `_ad_na_materialize_loop!`, `_ad_na_arith_loop!`): `dest[index] =

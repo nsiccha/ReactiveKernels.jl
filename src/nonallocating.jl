@@ -101,7 +101,12 @@ end
 struct _DirectScalar{T}
     value::T
 end
-@inline _direct_hoist(x::Base.Broadcast.Broadcasted) = _DirectCall(x.f, map(_direct_hoist, x.args))
+# Base's `map` over a tuple of 32 or more operands goes through a
+# `Vector{Any}`; `_native_broadcast_map` keeps their types (snag
+# `rk-ad-broadcast-10677923`: a 32-operand mean refused at
+# `type_stability = :error`).
+@inline _direct_hoist(x::Base.Broadcast.Broadcasted) =
+    _DirectCall(x.f, _native_broadcast_map(_direct_hoist, x.args))
 @inline _direct_hoist(x::Union{Ref,AbstractArray{<:Any,0}}) = _DirectScalar(x[])
 @inline _direct_hoist(::Ref{Type{T}}) where {T} = _DirectScalar{Type{T}}(T)
 @inline _direct_hoist(x) = x

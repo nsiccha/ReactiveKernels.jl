@@ -2098,16 +2098,19 @@ end
 # The AD-only fills keep every operand's type at any operand count (snag
 # `rk-ad-broadcast-10677923`): the hoisted operands were an `ntuple` of a
 # run-time length, which Julia 1.10.12 infers concretely only up to 10
-# elements, so a mean of 12 operands read in a plate cell left the prepared
-# entry call and its reverse derivative dispatching at run time; and the
-# element call splatted the operands, a run-time `Core._apply_iterate` past
-# 32. Widths 31 to 33 and 40 bracket the splat limit.
+# elements, the direct fill's operands a Base tuple `map`, which goes through
+# a `Vector{Any}` from 32, and the element call splatted the operands, a
+# run-time `Core._apply_iterate` past 32. Widths 31 to 33 and 40 bracket the
+# last two limits.
 na_fill_bytes(dest, f, args, hoisted, bc) =
     @allocated ReactiveKernels._ad_na_fill!(dest, f, args, hoisted, bc, axes(bc))
 @testset "AD-only fills keep their operands' types at $n operands" for n in
         (11, 12, 31, 32, 33, 40)
     operands = Any[isodd(j) ? collect(1.0:5.0) .* j : Ref(Float64(j)) for j in 1:n]
     bc = Base.Broadcast.instantiate(Base.Broadcast.broadcasted(+, operands...))
+    direct = @inferred ReactiveKernels._direct_hoist(bc)
+    @test direct.args == Tuple(x isa Ref ? ReactiveKernels._DirectScalar(x[]) : x
+                               for x in operands)
     f, args, hoisted = @inferred ReactiveKernels._ad_na_broadcast_hoisted(bc)
     @test hoisted == Tuple(x isa Ref ? x[] : x for x in operands)
     dest = zeros(5)
@@ -2118,42 +2121,48 @@ na_fill_bytes(dest, f, args, hoisted, bc) =
     n <= 33 && @test na_fill_bytes(dest, f, args, hoisted, bc) == 0
 end
 
-# A regression mean of 12 operands (an intercept, a gathered group effect and
-# ten coefficient-times-covariate terms) that plate cells over groups gather:
-# the mean is a materialized tainted step, and the gather's view is not
-# linearly indexed, so the step takes the indexed AD-only fill
-# (`_ad_na_fill!`). On RK 62f67acc8 its preparation was refused here with
-# the `_ntuple` of `_ad_na_broadcast_hoisted` (snag `rk-ad-broadcast-10677923`).
-@kernel wide_mean_groups_naad(beta::Vector{Float64}, r::Vector{Float64},
-        g::Vector{Int}, x1::Vector{Float64}, x2::Vector{Float64},
-        x3::Vector{Float64}, x4::Vector{Float64}, x5::Vector{Float64},
-        x6::Vector{Float64}, x7::Vector{Float64}, x8::Vector{Float64},
-        x9::Vector{Float64}, x10::Vector{Float64}, y::Vector{Float64},
-        groups::Vector{Vector{Int}}) = begin
-    mu = .+(beta[1], r[g], beta[2] .* x1, beta[3] .* x2, beta[4] .* x3,
-            beta[5] .* x4, beta[6] .* x5, beta[7] .* x6, beta[8] .* x7,
-            beta[9] .* x8, beta[10] .* x9, beta[11] .* x10)
-    lp = plate(groups) do ix
-        sum(-0.5 .* (y[ix] .- mu[ix]) .^ 2)
+# Regression means of `n` operands (an intercept, a gathered group effect and
+# `n - 2` coefficient-times-covariate terms) that plate cells over groups
+# gather, as BRM's `@plate for p in groups(g)` does: the mean is a
+# materialized tainted step, and the gather's view is not linearly indexed, so
+# the step takes the indexed AD-only fill (`_ad_na_fill!`). On RK 62f67acc8
+# their preparation was refused at `type_stability = :error`: at 11 to 31
+# operands by the `_ntuple` of `_ad_na_broadcast_hoisted`, at 32 by
+# `map(_direct_hoist, …)` (snag `rk-ad-broadcast-10677923`). Ten operands and
+# 33 or more were accepted.
+const WIDE_MEAN_WIDTHS = (11, 12, 31, 32)
+for n in WIDE_MEAN_WIDTHS
+    xs = [Symbol(:x, j) for j in 1:(n - 2)]
+    declared = (:($x::Vector{Float64}) for x in xs)
+    terms = (:(beta[$(j + 1)] .* $(xs[j])) for j in 1:(n - 2))
+    @eval @kernel $(Symbol(:wide_mean_groups_naad_, n))(beta::Vector{Float64},
+            r::Vector{Float64}, g::Vector{Int}, $(declared...), y::Vector{Float64},
+            groups::Vector{Vector{Int}}) = begin
+        mu = .+(beta[1], r[g], $(terms...))
+        lp = plate(groups) do ix
+            sum(-0.5 .* (y[ix] .- mu[ix]) .^ 2)
+        end
+        total::Float64 = sum(lp)
     end
-    total::Float64 = sum(lp)
 end
-@testset "a mean of 12 operands gathered by plate cells over groups" begin
-    beta0 = collect(range(0.1, 1.1; length = 11))
+@testset "a mean of $n operands gathered by plate cells over groups" for n in
+        WIDE_MEAN_WIDTHS
+    spec = getfield(@__MODULE__, Symbol(:wide_mean_groups_naad_, n))
+    beta0 = collect(range(0.1, 1.1; length = n - 1))
     r0, g0 = [0.1, -0.2, 0.3], [1, 2, 3, 1, 2, 3]
-    xs = Tuple(collect(range(0.1j, 0.2j; length = 6)) for j in 1:10)
+    xs = Tuple(collect(range(0.1j, 0.2j; length = 6)) for j in 1:(n - 2))
     y0 = collect(range(1.0, 2.0; length = 6))
-    bound = (; r = r0, g = g0, (Symbol(:x, j) => xs[j] for j in 1:10)..., y = y0,
-             groups = [[1, 2], [3, 4, 5], [6]])
-    kbna = prepare_nonallocating(wide_mean_groups_naad;
-                                 have = (:beta, keys(bound)...), want = :total, bound)
+    bound = (; r = r0, g = g0, (Symbol(:x, j) => xs[j] for j in 1:(n - 2))...,
+             y = y0, groups = [[1, 2], [3, 4, 5], [6]])
+    kbna = prepare_nonallocating(spec; have = (:beta, keys(bound)...),
+                                 want = :total, bound)
     # Vacuity: the mean stays a materialized step.
     @test any(op -> op isa ReactiveKernels._MaterializeStep, called_ops(kbna))
     prep = prepare_ad(kbna, NA_AD_BACKEND, beta0; active = :beta,
                       type_stability = :error)
     gradient = similar(beta0)
     for beta in (beta0, beta0 .+ 0.01)
-        mu = beta[1] .+ r0[g0] .+ sum(beta[j + 1] .* xs[j] for j in 1:10)
+        mu = beta[1] .+ r0[g0] .+ sum(beta[j + 1] .* xs[j] for j in 1:(n - 2))
         value, _ = ad_value_and_gradient!(prep, gradient, beta)
         @test value ≈ sum(-0.5 .* (y0 .- mu) .^ 2)
         @test gradient ≈ [sum(y0 .- mu); [sum((y0 .- mu) .* x) for x in xs]]
