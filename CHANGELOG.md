@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.190
+
+- `plate_cell` and `plate_partition` preserve indexed reads in calls such as
+  `combine(items[j], other[k])` when `kernel_from_expr` supplies `combine`
+  through `bindings`. A producer that supports row selection runs only at
+  the requested rows when all its readers use those rows.
+
 ## 0.2.189
 
 - In `prepare_nonallocating`, a call through a HAVE port whose static type is

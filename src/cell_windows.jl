@@ -1059,8 +1059,8 @@ const _CELL_PLAIN_HEADS = (:call, :ref, :tuple, :., Symbol("'"), :vect, :hcat,
     :vcat, :row, :nrow, :ncat, :parameters, :kw, :comparison, :&&, :||, :if,
     :curly, :..., :string, :(::))
 
-function _cell_source(r::Recipe; outlined::Bool = false, branches::Bool = false)
-    closure = _lane_source_closure(r; outlined, branches)
+function _cell_source(r::Recipe; kwargs...)
+    closure = _lane_source_closure(r; kwargs...)
     closure === nothing && return nothing
     _, params, mod = closure
     source = _lane_expand_dot(_lane_strip_lines(r.source), mod)
@@ -2027,13 +2027,17 @@ end
 # Numerical lowering still runs the full guarded source. No authored branch
 # acquires this equivalence merely by having the same expression shape.
 function _cell_capture_native(r::Recipe; branches::Bool = false)
-    analyzed = _cell_native(r; branches)
+    # A binding in `f(v[q])` does not hide the read of v. Only inspect the
+    # arguments here. The original operation still calls f with its captures.
+    analyzed = _cell_source(r; branches, inspect_captures = true)
     analyzed === nothing && return nothing
-    r.op.f isa _KernelGatherMap || return analyzed
-    _, params, mod = analyzed
-    source = _lane_expand_dot(_lane_strip_lines(r.source), mod)
-    Meta.isexpr(source, :if, 3) || return nothing
-    native = _lane_strip_lines(_kernel_native_body(source.args[3], mod, Set{Symbol}(params)))
+    source, params, mod = analyzed
+    if r.op.f isa _KernelGatherMap
+        Meta.isexpr(source, :if, 3) || return nothing
+        source = source.args[3]
+    end
+    names = union!(Set{Symbol}(params), _source_capture_names(r.op.f))
+    native = _lane_strip_lines(_kernel_native_body(source, mod, names))
     (native, params, mod)
 end
 
@@ -2091,9 +2095,9 @@ function _cell_capture_reader(inner::Plan, roots, atomic, cid;
         analyzed === nothing && return nothing
         native, params, mod = analyzed
         reads = Any[]
-        tails = Any[]
+        tails = branch_read === nothing ? nothing : Any[]
         _cell_capture_reads!(reads, native, Set{Symbol}(params[slots]), mod;
-            tails = branch || guarded ? tails : nothing) || return nothing
+            tails, guarded = branch || guarded) || return nothing
         for (j, read) in enumerate(reads)
             q, via = read isa Symbol ? (read, nothing) : (read.args[2], read.args[1])
             b = root(params, recipe, q)
@@ -2102,8 +2106,8 @@ function _cell_capture_reader(inner::Plan, roots, atomic, cid;
             (w === nothing || (w != 0 && !(w in atomic)) || w == b) && return nothing
             # A branch may not force an inactive index lookup: both the
             # optional shared lookup and its result must be bound and valid.
-            if branch || guarded
-                branch_read !== nothing && branch_read(b, w, tails[j]) || return nothing
+            if tails !== nothing && tails[j] !== nothing
+                branch_read(b, w, tails[j]) || return nothing
             end
             (b, w) in found || push!(found, (b, w))
         end
@@ -2117,7 +2121,11 @@ end
 # row); each such `q`, or `w[q]`, is recorded. A gather call `f(v, q)` or
 # `f(v, w[q])` (`_cell_gather_call`) is the read `v[q]` or `v[w[q]]`; its callee
 # is a `GlobalRef`, which no name of the body can shadow.
-function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing)
+# A conditional can also occur inside a call argument, without a _KernelBranch.
+# Record the trailing indices for reads that need a bounds proof, or decline
+# such reads when the caller requires unconditional positions.
+function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing,
+                              guarded = tails !== nothing)
     ex isa Symbol && return !_symbol_in(ex, captured)
     ex isa Expr || return true
     ex.head in _CELL_PLAIN_HEADS || return false
@@ -2130,12 +2138,15 @@ function _cell_capture_reads!(reads, ex, captured, mod; tails = nothing)
         name(index) || Meta.isexpr(index, :ref, 2) && all(name, index.args) ||
             return false
         all(arg -> _cell_colon(arg, mod) || arg isa Int, read[3:end]) || return false
+        guarded && tails === nothing && return false
         push!(reads, index)
-        tails === nothing || push!(tails, Any[_cell_colon(arg, mod) ? Colon() : arg
-                                             for arg in read[3:end]])
+        tails === nothing || push!(tails, guarded ?
+            Any[_cell_colon(arg, mod) ? Colon() : arg for arg in read[3:end]] : nothing)
         return true
     end
-    all(arg -> _cell_capture_reads!(reads, arg, captured, mod; tails), ex.args)
+    lazy = ex.head in (:if, :&&, :||)
+    all(i -> _cell_capture_reads!(reads, ex.args[i], captured, mod; tails,
+        guarded = guarded || ex.head === :comparison || (lazy && i > 1)), eachindex(ex.args))
 end
 
 # Whether a call `f(v, I)` returns the entries `v[I]` and reads nothing else of
