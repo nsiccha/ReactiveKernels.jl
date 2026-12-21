@@ -772,6 +772,40 @@ end
     @test all(p -> p isa Vector{Float64}, picked)
 end
 
+# A typed array literal `T[a, b, ...]` parses as an index into `T`
+# (`Expr(:ref, T, a, b, ...)`), but it builds a vector and gathers nothing:
+# read entry by entry it keeps Julia's literal. Routed through the gather's
+# generic method it would splat its entries, and past Julia's 32-element
+# splat limit that call dispatches at run time (snag `prepare-the-char-bd53b0dc`:
+# an RKPPL elementwise prior argument `Float64[s1, ..., s40]`).
+for n in (4, 32, 40)
+    entries = [:(a * $(Float64(j)) + b) for j in 1:n]
+    @eval @kernel $(Symbol(:typed_literal_scales_, n))(a::Float64, b::Float64,
+                                                      x::Vector{Float64}) = begin
+        s = Float64[$(entries...)]
+        terms = plate(x, s) do xi, si
+            abs2(xi / si)
+        end
+        total = sum(terms)
+        return total
+    end
+end
+typed_literal_value(a, b, x) = sum(abs2(x[j] / (a * j + b)) for j in eachindex(x))
+typed_literal_a(a, b, x) = sum(-2abs2(x[j]) * j / (a * j + b)^3 for j in eachindex(x))
+
+@testset "a typed array literal read entry by entry is not a gather" begin
+    for (n, spec) in ((4, typed_literal_scales_4), (32, typed_literal_scales_32),
+                      (40, typed_literal_scales_40))
+        k = prepare(spec; type_stability=:error)
+        @test !occursin("_cell_array_gather", string(code_expr(k)))
+        x = collect(range(0.1, 2.0; length=n))
+        @test k(0.3, 1.1, x) ≈ typed_literal_value(0.3, 1.1, x)
+        ad = prepare_ad(k, AutoEnzyme(; mode=Enzyme.Reverse), 0.3, 1.1, x;
+                        active=:a, type_stability=:error)
+        @test ad_gradient(ad, 0.3, 1.1, x) ≈ typed_literal_a(0.3, 1.1, x)
+    end
+end
+
 # A gather also passed to a declared argument stays borrowed: the check reads
 # its view as the copy Julia's indexing returns (`_CellGathered`), the
 # `Vector{Float64}` that `gather_squares` declares. A view the source's own
