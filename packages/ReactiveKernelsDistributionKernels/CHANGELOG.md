@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.41
+
+- `ReactiveKernelsDistributionKernels.flatppl_law` formats a distribution
+  kernel's positional arguments for use in a FlatPPL draw or density.
+  It recognizes constructors by object identity and converts scales and
+  count parameters where the target uses a different parameterization.
+
 ## 0.1.40
 
 - Model adapters can use

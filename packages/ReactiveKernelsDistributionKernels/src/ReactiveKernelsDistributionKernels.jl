@@ -1,6 +1,7 @@
 module ReactiveKernelsDistributionKernels
 
 include("distribution_kernel_sources.jl")
+include("flatppl.jl")
 
 export DistributionKernelSources
 
