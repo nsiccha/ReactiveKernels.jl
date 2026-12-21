@@ -63,6 +63,12 @@ for `n`. A scalar loaded from JSON need not be known when the compiler
 checks the output shape. A tuple of scalars formed in a kernel can be
 read at literal positions such as `pair[2]`.
 
+For `(offset + 1):(offset + n)` and `start:(start + (n - 1))`, RK
+uses `n` as the length. The offset or start can come from the data.
+RK still validates both endpoints and the one-based index range.
+If the endpoints use different offsets, supply every input to the
+length expression as a program dimension.
+
 Use `reshape(v, rows, cols)` to form a matrix from a real vector or
 packed view. For each binding, supply two positive integer dimensions
 whose product equals the vector length. The first `rows` values form
@@ -70,6 +76,10 @@ the first column. Pass the row count as a program dimension when
 querying the matrix itself. An elementwise plate over this matrix
 retains both axes. Multiple packed matrices in one plate must have
 matching axes.
+
+Scale a packed matrix with `A .* s` or `s .* A` for a `Float64`
+scalar `s`. For a vector of scales, select the scalar explicitly,
+for example `A .* tau[1]`.
 
 RK reads ordinary helpers from the selected Julia method. An array
 argument selects the whole-array method in a call and the element

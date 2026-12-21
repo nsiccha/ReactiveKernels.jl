@@ -433,3 +433,74 @@ pick(x::Base.ReshapedArray) = vec(x)[2]
 end
 
 end
+
+module FlatPPLPackedScaleTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel
+
+@kernel crossed(x, p, n) = begin
+    start = ((2 + p) + 1) + 1
+    stop = start + (n - 1)
+    raw = view(x, start:stop)
+    y = reshape(raw, n, 1)
+end
+@kernel firstblock(x, n) = y = view(x, 3:(2 + n))
+@kernel direct(x, p, n) = y = view(x, (p + 1):(p + n))
+@kernel different(x, p, q, n) = y = view(x, (p + 1):(q + n))
+@kernel other_step(x, p, n, k) = y = view(x, p:(p + (n - k)))
+
+@testset "Packed range lengths follow checked operands" begin
+    x = sin.(1:11)
+    p, n = 2, 4
+    src = RK.flatppl_source(crossed, (; x, p, n); want=:y)
+    @test src.dims == (4,1)
+    @test occursin("zeros(port3)", src.text)
+    @test occursin("(2 + port2)", src.text)
+    @test RK.prepare(crossed; want=:y)(x, p, n) == reshape(x[6:9], 4, 1)
+    @test src.text == RK.flatppl_source(crossed, (x=sin.(1:26), p=1, n=22); want=:y).text
+    @test occursin("zeros(port2)", RK.flatppl_source(firstblock, (; x, n)).text)
+    @test occursin("zeros(port3)", RK.flatppl_source(direct, (; x, p, n)).text)
+    # Equal input values do not identify two ports. A supplied 1 is
+    # likewise a runtime operand and must survive the next binding.
+    distinct = RK.flatppl_source(different, (; x, p, q=p, n))
+    @test occursin("(port3 + port4) - (port2 + 1) + 1", distinct.text)
+    @test distinct.text == RK.flatppl_source(different, (; x, p, q=3, n)).text
+    @test occursin("(port3 - port4)", RK.flatppl_source(other_step, (; x, p, n, k=1)).text)
+    @test_throws "index outside" RK.flatppl_source(crossed, (; x, p, n=7); want=:y)
+    @test_throws "empty scan" RK.flatppl_source(crossed, (; x, p, n=0); want=:y)
+    @test_throws "positive index" RK.flatppl_source(direct, (; x, p=-1, n))
+    @test_throws OverflowError RK.flatppl_source(crossed, (; x, p=typemax(Int), n); want=:y)
+end
+
+@kernel scaled(x, p, m, k, tau) = begin
+    start = p + 1
+    stop = start + (m*k - 1)
+    mat = reshape(view(x, start:stop), m, k)
+    y = mat .* tau[1]
+end
+@kernel reversed(x, p, m, k, tau) =
+    y = tau[1] .* reshape(view(x, (p+1):(p+m*k)), m, k)
+@kernel vector_scale(x, m, k, tau) = y = reshape(x, m, k) .* tau
+
+@testset "A scalar scales each element of a packed matrix" begin
+    for spec in (scaled, reversed)
+        definitions = String[]
+        for (m, k, p) in ((3,1,2), (2,3,1), (23,3,7))
+            x = cos.(1:(p + m*k + 1))
+            tau = [-0.23]
+            src = RK.flatppl_source(spec, (; x, p, m, k, tau); want=:y)
+            @test src.dims == (m,k)
+            @test RK.prepare(spec; want=:y)(x, p, m, k, tau) ==
+                  reshape(x[p+1:p+m*k], m, k) .* tau[1]
+            push!(definitions, src.text)
+        end
+        @test all(==(first(definitions)), definitions)
+        @test occursin("zeros((port3 * port4))", first(definitions))
+        @test occursin(spec === scaled ? ".* port5[1]" : "port5[1] .*", first(definitions))
+    end
+    @test_throws "real scalar" RK.flatppl_source(vector_scale, (x=ones(3), m=3, k=1, tau=[0.1]))
+end
+
+end

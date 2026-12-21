@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.205
+
+- `ReactiveKernels.flatppl_source` supports elementwise scaling of a
+  packed real matrix by a real scalar. It uses the supplied length of
+  a packed range directly when both endpoints share a checked offset,
+  so the offset can remain in the data.
+
 ## 0.2.204
 
 - `ReactiveKernels.flatppl_source` can reshape a real vector or a
