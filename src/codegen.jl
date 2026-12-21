@@ -5565,11 +5565,14 @@ end
 
 # `recycled`: the lane slot of the recipe's value (`_lower_authored_plate_loop_native!`),
 # which a scan, dotted call or slice fills instead of allocating.
+# `sum_form`: the recipe's parameters and expression with a scratch slot
+# for each eligible reduction (`_plate_sum_lanes!`).
 # `slot_inlines`: whether this lowering emits sources inline (the cell
 # kernel's own lowering did the same, so the position's record is read for
 # its captures only); a `Bool`, so the keyword call has one instance for every
 # plate.
 function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
+                                     sum_form = nothing,
                                      recycled = nothing, slot_inlines::Bool = false,
                                      shared::Union{Nothing,Symbol} = nothing,
                                      borrowed::Union{Nothing,Vector{Bool}} = nothing,
@@ -5596,19 +5599,14 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
     # branch's form keeps the branch (`_lane_source_expr`). A non-allocating
     # plate can also keep the scratch of a scalar reduction in a typed slot.
     names = Any[gensym(:plate_lane_argument) for _ in args]
-    destination = if recycled === nothing
-        nothing
-    elseif get(task_local_storage(), _CELL_SLOTS, nothing) !== nothing
-        _lane_source_expr(recipe, names, recycled)
-    else
-        _plate_sum_expr(recipe, names, recycled)
-    end
-    if destination === nothing && recycled !== nothing &&
-            get(task_local_storage(), _CELL_SLOTS, nothing) === nothing
-        # A sum of a vector the cell computed reads that local by its own
-        # name: the cell-array pass composes a value by its readers.
+    destination = if sum_form !== nothing
+        # A computed vector must retain its cell-local name: the cell-array
+        # pass checks all its readers before composing it into a sum.
+        params, source = sum_form
         names = Any[arg isa Symbol ? arg : name for (name, arg) in _zip(names, args)]
-        destination = _plate_vector_sum_expr(recipe, names, recycled)
+        _substitute_symbols(source, Dict(zip(params, names)))
+    elseif recycled !== nothing
+        _lane_source_expr(recipe, names, recycled)
     end
     if destination !== nothing
         _push_each!(body.args, (Expr(:(=), name, arg) for (name, arg) in _zip(names, args)
@@ -6472,93 +6470,79 @@ function _plate_invariant_exp_calls!(ex)
     ex
 end
 
-# A plate lane for the vector that a scalar sum consumes: the dotted call of
-# `sum(a .* b)`, typed from the cell's result, whose actual broadcast element
-# type the call site checks; or a vector the cell computes and sums by name,
-# `sum(y)` or `sum(f, y)` (`_plate_summed_operand`), typed from that value
-# when it is planned as a dense `Float32` or `Float64` vector.
+# A scalar recipe can contain several sums, e.g. g(sum(z) + sum(f) + sum(h)).
+# Plan each read independently, before the direct and broadcast-indexed loops
+# are copied. The source form uses fresh argument names so the call site can
+# bind a computed argument once and leave an existing local visible to the
+# cell-array pass. Each sum has its own typed scratch, never a row-sized table.
+function _plate_has_sum(ex)
+    ex isa Expr && !(ex.head in (:quote, :inert)) || return false
+    ex.head === :call && length(ex.args) in (2, 3) &&
+        _kernel_split_callee_name(first(ex.args)) === :sum && return true
+    any(_plate_has_sum, ex.args)
+end
+_plate_sum_candidate(r) = !r.effectful && length(r.outputs) == 1 &&
+    (r.op === sum && length(r.inputs) == 1 ||
+     r.op isa _KernelSourceOp && _plate_has_sum(r.source))
+
 Base.@nospecializeinfer function _plate_sum_lanes!(
-        slotted, inner::Plan, groups, @nospecialize(atomic), @nospecialize(callvalues))
-    lanes = get(task_local_storage(), _PLATE_LANES, nothing)
-    lanes === nothing && return
-    types = nothing
+        inner::Plan, groups, @nospecialize(atomic), @nospecialize(callvalues))
+    outer = get(task_local_storage(), _PLATE_LANES, nothing)
+    outer === nothing && return nothing
+    forms = Dict{Int,Tuple{Vector{Symbol},Expr}}()
+    lanes = nothing
     for (_, indices) in groups, i in indices
         r = inner.recipes[i]
-        r.effectful && continue
-        dotted = r.op isa _KernelSourceOp && _cell_sum_source(r.source) &&
-            _cell_dotted(r.source.args[2])
-        operand = dotted ? nothing : _plate_summed_operand(inner, r)
-        dotted || operand !== nothing || continue
-        if types === nothing
-            inputs = Any[_plate_cell_value_type(_plate_lane_type(lanes, v), j in atomic)
+        _plate_sum_candidate(r) || continue
+        if lanes === nothing
+            inputs = Any[_plate_cell_value_type(_plate_lane_type(outer, v), j in atomic)
                          for (j, v) in enumerate(callvalues)]
-            types = _nonalloc_value_types(inner, inputs)
+            lanes = _PlateLanes(outer, inner, _nonalloc_value_types(inner, inputs))
         end
-        T = if dotted
-            get(types, canon_id(inner.graph, only(r.outputs).id), Any)
+        params = Symbol[gensym(:sum_argument) for _ in r.inputs]
+        source = _plate_sum_source!(lanes, inner, r, params)
+        source === nothing || (forms[i] = (params, source))
+    end
+    isempty(forms) ? nothing : forms
+end
+
+# Both the scheduled cell and a whole embedded cell (e.g. the fallback
+# retaining argument checks) read the same positional Base.sum forms.
+function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
+    source = r.op === sum ? Expr(:call, GlobalRef(Base, :sum), only(params)) :
+        _cell_array_source(r, params)
+    source isa Expr || return nothing
+    inputs = Dict(zip(params, r.inputs))
+    lowered = _index_run_replace(source) do call
+        Meta.isexpr(call, :call) && length(call.args) in (2, 3) &&
+            _cell_array_function(first(call.args)) === sum || return call
+        operand = last(call.args)
+        if length(call.args) == 2 && _cell_materialize(operand)
+            # The dotted form checks its actual element type at the call.
+            T = get(lanes.types, canon_id(p.graph, only(r.outputs).id), Any)
+            T in (Float32, Float64) || return call
+            helper = :_plate_broadcast_sum
+            args = (first(call.args), operand.args[2])
         else
-            V = get(types, canon_id(inner.graph, operand.id), Any)
-            V === Vector{Float32} ? Float32 : V === Vector{Float64} ? Float64 : Any
+            # Only a vector computed in this cell. A nested plate already
+            # stores its output in its own lane or streams it into the sum.
+            operand isa Symbol && haskey(inputs, operand) || return call
+            any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), call.args) && return call
+            id = canon_id(p.graph, inputs[operand].id)
+            producer = get(p.producer, id, nothing)
+            (producer === nothing || producer.op isa _AuthoredPlateOp) && return call
+            V = get(lanes.types, id, Any)
+            V === Vector{Float32} || V === Vector{Float64} || return call
+            T = eltype(V)
+            helper = :_plate_vector_sum
+            args = call.args
         end
-        T in (Float32, Float64) || continue
         slot = gensym(:plate_sum)
-        push!(slotted, i => slot)
         push!(lanes.lanes, slot => Vector{T})
+        Expr(:call, GlobalRef(@__MODULE__, helper), slot, args...)
     end
+    lowered === source ? nothing : lowered
 end
-
-# The input value a cell recipe `sum(y)` or `sum(f, y)` reads whole, when
-# another recipe of the same cell computes it: `nothing` for any other
-# recipe, including one with keywords (`init`, `dims`) or one summing a plate
-# argument or an input of the cell. A cell `sum(y)` over one value is stored
-# as Base's `sum` itself; any other is an authored source operation.
-function _plate_summed_operand(inner::Plan, r::Recipe)
-    operand = if r.op === sum
-        length(r.inputs) == 1 || return nothing
-        only(r.inputs)
-    else
-        r.op isa _KernelSourceOp || return nothing
-        source = r.source
-        _plate_positional_sum(source) &&
-            _kernel_split_callee_name(source.args[1]) === :sum || return nothing
-        y = last(source.args)
-        closure = _lane_source_closure(r)
-        closure === nothing && return nothing
-        position = findfirst(name -> name === y, closure[2])
-        position === nothing && return nothing
-        r.inputs[position]
-    end
-    id = canon_id(inner.graph, operand.id)
-    any(q -> q !== r && any(v -> canon_id(inner.graph, v.id) == id, q.outputs),
-        inner.recipes) || return nothing
-    operand
-end
-
-function _plate_sum_expr(recipe, names, slot)
-    source = _cell_array_source(recipe, names)
-    Meta.isexpr(source, :call, 2) && _cell_materialize(source.args[2]) || return nothing
-    Expr(:call, GlobalRef(@__MODULE__, :_plate_broadcast_sum),
-         slot, source.args[1], source.args[2].args[2])
-end
-
-# `sum(y)` or `sum(f, y)` over a vector the cell computes
-# (`_plate_summed_operand`), `names` naming that local as the cell does. The
-# cell-array pass reads `y` as this call's operand (`_cell_array_lane_reads`),
-# so a `y` it composes is summed through the slot instead of being stored.
-function _plate_vector_sum_expr(recipe, names, slot)
-    callee = GlobalRef(@__MODULE__, :_plate_vector_sum)
-    if recipe.op === sum
-        length(names) == 1 && only(names) isa Symbol || return nothing
-        return Expr(:call, callee, slot, GlobalRef(Base, :sum), only(names))
-    end
-    source = _cell_array_source(recipe, names)
-    _plate_positional_sum(source) || return nothing
-    Expr(:call, callee, slot, source.args...)
-end
-# A call `g(y)` or `g(f, y)` of positional arguments, `y` a name.
-_plate_positional_sum(source) = Meta.isexpr(source, :call) &&
-    length(source.args) in (2, 3) && last(source.args) isa Symbol &&
-    !any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), source.args)
 
 # The recipes of a plate cell over shared values alone that the cells as
 # written compute at their first cell, in plan order, and not above their loop:
@@ -6716,9 +6700,12 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                                               :_cell_slot)))
         end
         append!(cell_slots, (last(pair) for pair in slotted))
-    elseif nested === nothing
-        _plate_sum_lanes!(slotted, inner, groups, atomic, callvalues)
     end
+    # A sum's private scratch cannot escape into a cell result, so it needs
+    # neither a release nor a table entry. Both indexing paths share it.
+    sum_forms = cell_slots === nothing && nested === nothing ?
+        _plate_sum_lanes!(inner, groups, atomic, callvalues) : nothing
+    sum_form(i) = sum_forms === nothing ? nothing : get(sum_forms, i, nothing)
     slot_of(i) = (k = findfirst(pair -> first(pair) == i, slotted);
                   k === nothing ? nothing : last(slotted[k]))
     # A scan read only through one slice is emitted where that slice is read
@@ -6763,6 +6750,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
         haskey(getfield(c, :slices), recipe_index) || return _lower_plate_recipe_native!(
             block, inner.recipes[recipe_index], args, out, operation,
             get(getfield(c, :scan_offsets), recipe_index, nothing); recycled = slot_of(recipe_index),
+            sum_form = sum_form(recipe_index),
             slot_inlines = _inline_sources_enabled(),
             shared = looped ? get(shares, inner.recipes[recipe_index].id, nothing) : nothing,
             borrowed = get(borrowed_inputs, inner.recipes[recipe_index].id, nothing),
@@ -6795,8 +6783,8 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             all(indices) do i
                 op = inner.recipes[i].op
                 !haskey(slices, i) && !(i in sliced_scans) &&
-                    slot_of(i) === nothing && !(op isa _SharedCall) &&
-                    !(op isa _AuthoredScanOp)
+                    slot_of(i) === nothing && sum_form(i) === nothing &&
+                    !(op isa _SharedCall) && !(op isa _AuthoredScanOp)
             end
         end
     looped_late(roots, indices) = !prologue && is_late_group(roots, indices)
@@ -7189,11 +7177,11 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
     # before an embedded kernel renames locals: late macro expansion can
     # interpret its renamed index as a module global.
     # A cell that fills lane slots carries state from one cell to the next.
-    simd_sum = !one && accumulator !== nothing && pointwise_lhs === nothing &&
+    simple_sum = !one && accumulator !== nothing && pointwise_lhs === nothing &&
         total_fold === sum && !has_scheduled_groups && nested === nothing &&
         isempty(released) && all(r -> !r.effectful, inner.recipes) &&
         !_plate_has_loop_control(loopbody)
-    if simd_sum
+    if simple_sum && sum_forms === nothing
         linear = gensym(:plate_linear)
         # The compiler can turn this loop into vector code when its cell is
         # straight-line arithmetic (`_vector_safe_cell`), and a softplus in
@@ -7279,7 +7267,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
                 name isa Symbol && push!(shared_names, name)
             end
             cell_loop = _plate_direct_read_loop(cell_loop, raw_arguments,
-                prepared_arguments, callvalues, output_axes, shared_names; copy = simd_sum)
+                prepared_arguments, callvalues, output_axes, shared_names; copy = simple_sum)
         end
         if reduction === nothing
             push!(execution.args, batched ? _lower_plate_batched_native(batch, inner, locals,
@@ -9528,6 +9516,13 @@ function _lower_with_ops_collecting(p::Plan;
                 recycled(canon_id(g, only(r.outputs).id)) : nothing
             destination === nothing ||
                 (destination = _lane_source_expr(r, callargs, destination))
+            if destination === nothing && cell_have_types !== nothing && _plate_sum_candidate(r)
+                # A whole plate cell is embedded with its own checks. Its
+                # inputs have already been bound to locals by this lowering.
+                lanes = get(task_local_storage(), _PLATE_LANES, nothing)
+                lanes === nothing ||
+                    (destination = _plate_sum_source!(lanes, p, r, callargs))
+            end
             if destination === nothing && inline_sources
                 # The recipe's source in the body; its record, whose captures
                 # the body reads, in the slot (`inline_sources.jl`).
