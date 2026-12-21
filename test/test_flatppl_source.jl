@@ -33,6 +33,15 @@ end
     end
 end
 @kernel lag_index(x, t) = y = x[t - 1]
+const prepared_path = RK.prepare(trajectory; want=:mu)
+@kernel apply_path(x, a, b) = y = prepared_path(x, a, b)
+@kernel centered(x) = y = x .- sum(x) / length(x)
+@kernel nested(x, group, rows) = y = x[group[rows]]
+@kernel totals(x) = begin
+    y = plate(x) do values
+        sum(values)
+    end
+end
 
 function predictor(offset)
     helper = RK.compile_helper(:(shift(x) = tanh(x + offset));
@@ -73,17 +82,38 @@ end
     @test count("tanh(", small.text) == 1
 
     effects(x, b, g) = RK.flatppl_source(grouped, (; x, a=0.1, b, g))
-    cells = effects(short, [0.4, -0.2], [2, 1, 2])
-    @test cells.dims == (3,)
-    @test cells.text == effects(long, ones(5), mod1.(1:61, 5)).text
-    @test occursin(".*", cells.text)
+    grouped_cells = effects(short, [0.4, -0.2], [2, 1, 2])
+    @test grouped_cells.dims == (3,)
+    @test grouped_cells.text == effects(long, ones(5), mod1.(1:61, 5)).text
+    @test occursin(".*", grouped_cells.text)
     @test_throws "index outside" effects(short, [0.4, -0.2], [2, 3, 2])
 
     path(x) = RK.flatppl_source(trajectory, (; x, a=0.1, b=0.75))
     @test path(short).dims == (3,)
     @test path(short).text == path(long).text
+    @test RK.flatppl_source(apply_path, (x=short, a=0.1, b=0.75)).text == path(short).text
     @test count("scan(", path(short).text) == 1
     @test_throws "empty scan" path([0.1])
+end
+
+@testset "Sums and nested one-based positions" begin
+    x = [0.25, 0.75]
+    @test occursin("sum(port1) / lengthof(port1)", RK.flatppl_source(centered, (; x)).text)
+    select(group, rows) = RK.flatppl_source(nested, (; x, group, rows))
+    @test occursin("port1[port2[port3]]", select([2, 1], [1, 2, 1]).text)
+    @test_throws "index outside" select([1, 2], [0, 1])
+    @test_throws "index outside" select([1, 3], [2, 1])
+
+    groups = [x, Float64[], [-0.3]]
+    @test RK.prepare(totals)(groups) == [1.0, 0.0, -0.3]
+    @test RK.flatppl_segments(groups) ==
+          (values=[0.25, 0.75, 0.0, -0.3], starts=[1, 0, 1, 1], ends=[2, 3, 4])
+    emit(values) = RK.flatppl_source(totals, (x=values,))
+    src = emit(groups)
+    @test src.dims == (3,)
+    @test count("scan(", src.text) == 1
+    @test src.text == emit(fill(Float64[], 17)).text == emit([sin.(1:100)]).text
+    @test_throws "empty outer column" emit(Vector{Float64}[])
 end
 
 @testset "Ordinary helpers in a plate and a lagged scan" begin

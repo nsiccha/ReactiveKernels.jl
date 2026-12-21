@@ -26,7 +26,9 @@ are recorded in the git history only.
 
 - `ReactiveKernels.flatppl_source` translates a single deterministic kernel
   result into core FlatPPL function definitions. It supports captured scalar
-  helpers, checked vector gathers, elementwise plates and scalar scans.
+  helpers, prepared calls, checked vector gathers, elementwise plates and
+  scalar scans. `ReactiveKernels.flatppl_segments` packs unequal-length
+  vectors for a per-cell sum.
 
 ## 0.2.199
 

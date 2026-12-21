@@ -52,8 +52,35 @@ Helpers built with `compile_helper` can also capture real values. For each
 value to the program's `bound` data record. Use the constants returned
 for the current binding.
 
-The emitter also supports scalar arithmetic, broadcasts, elementwise
-plates and single-sequence scalar scans whose output equals the next
-state. A step can gather the previous input with `x[t - 1]` if the
+## Iteration and reductions
+
+The emitter can follow a prepared kernel with a retained plan and a
+single output. It supports scalar arithmetic, broadcasts, vector sums,
+elementwise plates and single-sequence scalar scans whose output equals
+the next state. A step can gather the previous input with `x[t - 1]` if
 iteration starts at two. A plate can call a helper on indexed values.
-It rejects lazy branches, recursive helpers and empty scans.
+Lazy branches, recursive helpers and empty scans are unsupported.
+
+For a plate that sums one vector per cell, pass the original column of
+vectors to `flatppl_source`. Use `flatppl_segments` to pack that same
+column into three arrays for the model. The first array contains the
+values. The others mark each cell's start and give its last position.
+
+```@example flatppl
+@kernel totals(x) = begin
+    y = plate(x) do xs
+        sum(xs)
+    end
+end
+groups = [[0.25, 0.75], Float64[], [-0.3]]
+tot = ReactiveKernels.flatppl_source(totals, (x=groups,))
+packed = ReactiveKernels.flatppl_segments(groups)
+@assert packed.ends == [2, 3, 4]
+tot((x="record(values = bound.v, starts = bound.s, ends = bound.e)",))
+```
+
+Here `bound.v`, `bound.s` and `bound.e` hold `packed.values`,
+`packed.starts` and `packed.ends`. Declare them as vectors of reals,
+nonnegative integers and positive integers, respectively. A single scan
+restarts the sum at each cell. The empty middle cell contributes zero.
+This representation supports per-cell sums only.

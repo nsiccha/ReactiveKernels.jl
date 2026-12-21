@@ -20,6 +20,32 @@ function (src::FlatPPLSource)(bindings)
     "$(src.name)($(join(args, ", ")))"
 end
 
+"""
+    ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
+
+Pack a column of vectors for a FlatPPL plate that sums each cell.
+Supply the returned `values`, `starts` and `ends` arrays as the fields
+of a single record argument. Each empty cell contributes the additive
+identity. The outer column must contain at least one cell.
+"""
+function flatppl_segments(groups::Vector{Vector{Float64}})
+    isempty(groups) && throw(ArgumentError("FlatPPL kernel: empty outer column"))
+    values, starts, ends = Float64[], Int[], Int[]
+    for xs in groups
+        if isempty(xs)
+            push!(values, 0.0)
+        else
+            append!(values, xs)
+        end
+        push!(starts, 1)
+        while length(starts) < length(values)
+            push!(starts, 0)
+        end
+        push!(ends, length(values))
+    end
+    (; values, starts, ends)
+end
+
 module _FlatPPL
 
 import ..ReactiveKernels as RK
@@ -47,6 +73,10 @@ function input(code, data::Union{Float64,Int,Vector{Float64},Vector{Int}})
     bounds = eltype(data) == Int ? (data isa Int ? (data, data) : extrema(data)) : nothing
     Term(code, eltype(data), n, bounds)
 end
+function input(code, data::Vector{Vector{Float64}})
+    isempty(data) && unsupported("empty outer column")
+    Term(code, Vector{Float64}, length(data))
+end
 input(code, data) = unsupported("expected a Float64 or Int scalar or vector for $code")
 
 function constant!(ctx, x::Float64)
@@ -67,9 +97,24 @@ function axis(args)
 end
 
 function gather(x, i)
+    x.element === Vector{Float64} && unsupported("ragged gather")
     !x.mapped && x.n !== nothing && i.bounds !== nothing || unsupported("unverified index $x[$i]")
     1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("index outside $x")
     Term("$x[$i]", x.element, i.n, x.bounds, i.mapped)
+end
+
+function sum!(ctx, x)
+    if x.element === Vector{Float64} && x.mapped
+        # A new segment discards the old carry before adding its first
+        # value. Only a choice between valid scalars is eager here.
+        step = "$(ctx.name)_sum$(length(ctx.definitions)+1)"
+        push!(ctx.definitions,
+              "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + data.values[i]")
+        code = "scan($step, 0.0, indicesof($x.values), $x)[$x.ends]"
+        return Term(code, Float64, x.n, nothing, true)
+    end
+    x.element === Float64 && x.n !== nothing && !x.mapped || unsupported("sum domain")
+    Term("sum($x)", Float64)
 end
 
 # Use RK's source reader. In particular a captured helper denotes a function
@@ -128,6 +173,16 @@ function call!(ctx, f, args; broadcast=false)
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return call!(ctx, first(args), args[2:end]; broadcast=true)
     f === identity && return only(args)
+    if f isa Union{RK.PreparedKernel,RK._KernelPreparedChild}
+        broadcast && unsupported("broadcast of a prepared kernel")
+        kernel = f isa RK.PreparedKernel ? f : f.kernel
+        kernel.plan === RK._EXECUTION_PLAN && unsupported("discarded prepared plan")
+        length(kernel.plan.want) == 1 || unsupported("prepared kernel needs one output")
+        return only(body!(ctx, kernel.plan, args))
+    end
+    f === sum && !broadcast && return sum!(ctx, only(args))
+    any(x -> x isa Term && x.element === Vector{Float64}, args) &&
+        unsupported("ragged columns require a per-cell sum")
     if f === collect || f === vec
         x = only(args)
         !broadcast && !x.mapped && x.n !== nothing || unsupported("expected a vector for $f")
@@ -183,12 +238,17 @@ function scalar!(ctx, f, args)
             return Term("($i $dot- 1)", Int, n, (lo - 1, hi - 1))
         end
     end
+    if f === (/) && length(args) == 2 && args[1].element === Float64 &&
+       args[2].element === Int && args[2].n === nothing && args[2].bounds !== nothing &&
+       first(args[2].bounds) > 0
+        return Term("($(args[1]) $dot/ $(args[2]))", Float64, n)
+    end
     if f in (+, -, *, /)
         all(x -> x.element === Float64, args) || unsupported("integer arithmetic in $f")
         f === (-) && length(args) == 1 && return Term("(-$(only(args)))", Float64, n)
         length(args) == 2 || unsupported("arity of $f")
         return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
-    elseif f in (tanh, exp, expm1, sin, cos, abs) && only(args).element === Float64
+    elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt) && only(args).element === Float64
         return Term("$f$dot($(only(args)))", Float64, n)
     end
     helper!(ctx, f, args)
@@ -201,7 +261,7 @@ function expr!(ctx, ex, env, mod, captures)
     # Literal structural indices, e.g. a first element or a lag-one start.
     # A bound index instead comes from an integer input with checked bounds.
     ex isa Int && return Term(string(ex), Int, nothing, (ex, ex))
-    ex isa Function && return ex
+    ex isa Union{Function,RK.PreparedKernel,RK._KernelPreparedChild} && return ex
     field = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
     if field && haskey(env, ex.args[1])
         record, name = env[ex.args[1]], ex.args[2].value
@@ -330,7 +390,7 @@ function emit(plan::RK.Plan, inputs, name)
         input("port$j", inputs[port])
     end
     result = only(body!(ctx, plan, params; inputs))
-    result isa Term || unsupported("expected one numeric result")
+    result isa Term && result.element in (Int, Float64) || unsupported("expected one numeric result")
     push!(ctx.definitions, "$name($(join(params, ", "))) = $result")
     dims = result.n === nothing ? () : (result.n,)
     RK.FlatPPLSource(name, names, join(ctx.definitions, "\n"), ctx.constants, dims)
@@ -357,9 +417,11 @@ For example, with inputs `(:x, :group)` in that order, the call
 `src((group="bound.group", x="point.x"))` returns the expression
 `"kernel(point.x, bound.group)"`.
 
-The supported subset includes scalar arithmetic and helpers, vector
-broadcasts and gathers, elementwise plates and single-sequence scalar scans
-whose output equals the next state. Lazy branches and empty scans are
+The supported subset includes scalar arithmetic and helpers, prepared
+calls with a retained plan, vector broadcasts, sums and gathers, elementwise
+plates and single-sequence scalar scans whose output equals the next state.
+For a per-cell sum, pass a vector of real vectors and bind the record from
+`ReactiveKernels.flatppl_segments`. Lazy branches and empty scans are
 unsupported. The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,

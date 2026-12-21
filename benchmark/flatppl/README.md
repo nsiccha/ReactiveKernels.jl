@@ -114,5 +114,7 @@ carry that is also the output, including a one-field named carry. A
 zero-step scan needs an empty sequence, which the pinned FlatPPL build
 cannot construct here. The bridge tests that refusal. Empty vectors,
 out-of-range gathers and lazy branches outside the subset are rejected
-in the [package tests](../../test/test_flatppl_source.jl). Ragged plates, arbitrary history, multiple
-carry fields and stochastic scan statements are outside this experiment.
+in the [package tests](../../test/test_flatppl_source.jl). The package also
+supports [per-cell sums](../../docs/src/flatppl.md) of unequal-length vectors.
+General ragged plates, arbitrary history, multiple carry fields and stochastic
+scan statements are outside this experiment.
