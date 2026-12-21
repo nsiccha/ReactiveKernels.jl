@@ -2972,8 +2972,8 @@ _jax_oneto_call(ctx::_JaxContext, iter) =
 # `a:b`, also as a generated body spells it, its callee qualified
 # (`Base.:(:)`): a kernel's loop embedded in another kernel's loop is
 # translated from that body (`_jax_source_call`).
-_jax_colon_call(ctx::_JaxContext, iter) =
-    iter isa Expr && iter.head === :call && length(iter.args) == 3 &&
+_jax_colon_call(ctx::_JaxContext, iter, nargs = 2) =
+    iter isa Expr && iter.head === :call && length(iter.args) == nargs + 1 &&
     (iter.args[1] === :(:) ||
      iter.args[1] isa Union{GlobalRef,QuoteNode} && _jax_resolve(ctx, iter.args[1]) === Colon())
 
@@ -3528,10 +3528,25 @@ function _jax_for(ctx, binding, body, running, bounds)
     if target isa Symbol && _jax_is_range_form(ctx, iter)
         ends = bounds === nothing ? _jax_range_ends(ctx, iter) : bounds
         return _jax_range_for(ctx, target, body, ends...; running)
+    elseif target isa Symbol && _jax_colon_call(ctx, iter, 3) && iter.args[3] === -1
+        # Evaluate the ends once, in source order. The increasing counter
+        # spans the same interval, including when the interval is empty.
+        hi = _jax_descending_end(ctx, :first, iter.args[2])
+        lo = _jax_descending_end(ctx, :last, iter.args[4])
+        return _jax_range_for(ctx, _JaxDescendingIndex(target), body, lo, hi; running)
     end
     _jax_with_loop_element(ctx, binding) do var, n
         _jax_range_for(ctx, var, body, _jax_literal(1), n; running)
     end
+end
+
+# A literal -1 promotes narrower signed endpoints to Int in Julia.
+function _jax_descending_end(ctx, hint, ex)
+    v = _jax_static_scalar!(ctx, _jax_expr(ctx, ex))
+    v.T in (Int8, Int16, Int32, Int64) ||
+        _jax_error("a descending loop end of type `", v.T, "`", _jax_where(ctx))
+    v = _jax_declared_conversion(ctx, Int, v)
+    _jax_int_literal(v) ? v : _jax_bind!(ctx, hint, v)
 end
 
 # A loop from `lo` to `hi` binding `var` (a name, or a collection's element
@@ -3622,6 +3637,21 @@ function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyV
         ctx.locals[n] = _jax_loop_carried(ctx, result, k, v, updated[k])
     end
     _PyVal("None", Nothing, true)
+end
+
+# At counter k in lo:hi, bind the authored index of hi:-1:lo. Keep its
+# interval proof for nested loops such as (i + 1):hi in back substitution.
+struct _JaxDescendingIndex
+    target::Symbol
+end
+_jax_loop_targets(var::_JaxDescendingIndex) = (var.target,)
+_jax_loop_hint(::_JaxDescendingIndex) = :position
+function _jax_bind_loop!(ctx::_JaxContext, var::_JaxDescendingIndex, index::_PyVal)
+    bounds = index.origin::_JaxBetween
+    offset = _py_infix("-", [index.code, bounds.lo.code])
+    code = _py_infix("-", [bounds.hi.code, offset])
+    ctx.locals[var.target] = _jax_bind!(ctx, var.target, _jax_range_index(code, bounds.lo, bounds.hi))
+    nothing
 end
 
 # A loop over the elements of a vector, or of `enumerate` of one, is the
