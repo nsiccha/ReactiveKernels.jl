@@ -34,10 +34,8 @@ and `Base.afoldl`.
 Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
 `prepare_data` uses the same translation.
 
-For back substitution, write `for i in length(x):-1:1`. A device loop over
-`hi:-1:lo` with signed integer bounds and a literal step of `-1` visits both
-ends and runs zero times when `hi < lo`. It uses the same bounds for reverse
-differentiation as `lo:hi`, without building an array of indices.
+For back substitution, use `for i in hi:-1:lo` with signed integer bounds
+and a literal `-1`.
 
 Independent copies can use [array operations](jax-array-loops.md).
 
