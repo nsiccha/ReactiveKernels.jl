@@ -64,6 +64,27 @@ end
     end
     total = total_cells(cells)
 end
+@kernel mapped(u, rows, f) = begin
+    cells = plate(rows) do row
+        f.(row .+ u[2])
+    end
+    total = total_cells(cells)
+end
+@kernel dotted_scale(u, rows, f) = begin
+    cells = plate(rows) do row
+        u[1] .* f.(row)
+    end
+    total = total_cells(cells)
+end
+@kernel normalized(u, rows) = begin
+    cells = plate(rows) do row
+        u[2] .+ u[1] * (row ./ sum(row))
+    end
+    total = total_cells(cells)
+end
+@kernel expanded(a, row, other) = begin
+    y = other .+ exp.(a * sqrt.(row))
+end
 @kernel top(u, x) = begin
     y = u[1] * x
     total = sum(y) + u[2]
@@ -111,6 +132,9 @@ const SP_CASES = (
     (:scaled_call, ScalarProductFixture.scaled_call, ()),
     (:inside, ScalarProductFixture.inside, ()),
     (:callable, ScalarProductFixture.callable, (Softsign(1.5),)),
+    (:mapped, ScalarProductFixture.mapped, (Softsign(1.5),)),
+    (:dotted_scale, ScalarProductFixture.dotted_scale, (Softsign(1.5),)),
+    (:normalized, ScalarProductFixture.normalized, ()),
 )
 
 @testset "ragged scaled cells keep a buffer" begin
@@ -127,6 +151,9 @@ const SP_CASES = (
         # plate kept each cell's fresh array (`:keep`).
         @test sp_slots(cache) == 1
         @test typeof(cache).parameters[1] === :copy
+        if name === :normalized
+            @test any(op -> op isa ReactiveKernels._KernelSplit, cache.kernel.callables)
+        end
         copy_k = deepcopy(k)
         for data in (rows, changed, rows), point in points
             args = (point, data, extra...)
@@ -138,10 +165,13 @@ const SP_CASES = (
     end
 end
 
-# A Base function is a `Function`, unlike `Softsign`: the cell broadcasts it
-# the same way and keeps its buffer, so a call's bytes do not grow with its
-# cells. (The kernel's entry still costs a few bytes per call for a `Function`
-# argument, todo `0k5y2yw`.)
+# A measurement wrapper forwarding a Function must specialize on its type.
+function sp_port_bytes(k, u, rows, f::F) where {F}
+    k(u, rows, f)
+    k(u, rows, f)
+    @allocated k(u, rows, f)
+end
+
 @testset "a Base function passed into a cell keeps a buffer" begin
     u = [0.7, -0.3]
     few = sp_rows([3, 0])
@@ -155,7 +185,40 @@ end
     for data in (few, many, few)
         @test k(u, data, cos) == ordinary(u, data, cos)
     end
-    @test sp_bytes(k, (u, many, cos)) == sp_bytes(k, (u, few, cos))
+    @test sp_port_bytes(k, u, many, cos) == 0
+    @test sp_port_bytes(k, u, few, cos) == 0
+end
+
+@testset "a product keeps its own axes inside a larger broadcast" begin
+    spec = ScalarProductFixture.expanded
+    have = (:a, :row, :other)
+    k = prepare_nonallocating(spec, 2.0, [1.0], Float64[]; have, want=:y)
+    plain = prepare(spec; have, want=:y)
+    for other in (Float64[], [3.0, 4.0], Float64[])
+        @test k(2.0, [1.0], other) == plain(2.0, [1.0], other)
+    end
+    # The inner sqrt is eager because * is undotted. An empty outer result
+    # cannot suppress its exception.
+    @test_throws DomainError plain(2.0, [-1.0], Float64[])
+    @test_throws DomainError k(2.0, [-1.0], Float64[])
+end
+
+# Count destination lookups for the single leaf of a nested product. Trying
+# each product twice at preparation would visit the leaf 2^depth times.
+mutable struct SPVisits
+    count::Int
+end
+function ReactiveKernels._nonalloc_destination(visits::SPVisits, ::typeof(copy), T, types)
+    visits.count += 1
+    true
+end
+@testset "preparing nested products visits each leaf once" begin
+    visits = SPVisits(0)
+    ctx = ReactiveKernels._FusedDecomposition(@__MODULE__, Dict{Symbol,Any}(:a=>:a, :x=>:x),
+        Dict{Symbol,Any}(:a=>Float64, :x=>Vector{Float64}), Any[], Any[], Any[], 0, visits)
+    d = ReactiveKernels._decompose(ctx, :(a * (a * (a * copy(x)))), false)
+    @test d[2] === Vector{Float64}
+    @test visits.count == 1
 end
 
 # The quotient's cell reached MutatingFunctions' `/`, whose destination must
@@ -173,7 +236,7 @@ end
     rows = sp_rows([3, 0, 5, 3, 0, 4])
     changed = sp_rows([4, 0, 1, 4, 5, 0])
     for (name, kern, extra) in SP_CASES
-        name in (:left, :quotient, :scaled_broadcast, :callable) || continue
+        name in (:left, :quotient, :scaled_broadcast, :callable, :normalized) || continue
         names = (:u, :rows, (:f for _ in extra)...)
         ordinary = prepare(kern; have=names, want=:total)
         k = prepare_nonallocating(kern, u, rows, extra...; have=names, want=:total)

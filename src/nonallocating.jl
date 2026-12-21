@@ -1171,7 +1171,8 @@ _nonalloc_constant_type(value) = Core.Typeof(value)
 # the node is outside the supported grammar (the caller then falls back to the
 # whole-recipe cache step). `allow_lazy_broadcast` keeps a dotted child lazy
 # inside an enclosing dotted call, preserving Julia's dot fusion exactly.
-function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
+function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
+                    fuse_scale::Bool = true)
     if node isa Symbol
         haskey(ctx.argmap, node) &&
             return (ctx.argmap[node], get(ctx.argtypes, node, Any))
@@ -1203,7 +1204,7 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
         base = callee isa Symbol ? _nonalloc_undotted(callee) : nothing
         base === nothing ||
             return _decompose_broadcast(ctx, base, node.args[2:end],
-                                        allow_lazy_broadcast)
+                                        allow_lazy_broadcast, fuse_scale)
         return _decompose_call(ctx, callee, node.args[2:end])
     end
     # Postfix `'` parses as `Expr(:')` and `.'` as `Expr(:.')` — unary
@@ -1222,7 +1223,7 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool)
         return _decompose_getindex(ctx, node.args[1], node.args[2:end])
     node.head === :. && length(node.args) == 2 &&
         return _decompose_dotcall(ctx, node.args[1], node.args[2],
-                                  allow_lazy_broadcast)
+                                  allow_lazy_broadcast, fuse_scale)
     (node.head === :if || node.head === :elseif) && 2 <= length(node.args) <= 3 &&
         return _decompose_branch(ctx, node)
     node.head === :tuple && return _decompose_tuple(ctx, node)
@@ -1239,7 +1240,7 @@ end
 function _decompose_tuple(ctx::_FusedDecomposition, node::Expr)
     any(a -> a isa Expr && a.head in (:(=), :..., :parameters, :kw), node.args) &&
         return nothing
-    decomposed = _decompose_arguments(ctx, node.args, false)
+    decomposed = _decompose_arguments(ctx, node.args)
     decomposed === nothing && return nothing
     args, types = decomposed
     all(t -> t isa Type && isconcretetype(t), types) || return nothing
@@ -1303,7 +1304,7 @@ end
 # factor after the reusable step. Leave that property access to Julia so
 # each LinearAlgebra version retains its own triangle and wrapper semantics.
 function _decompose_dotcall(ctx::_FusedDecomposition, func, tup,
-                             allow_lazy_broadcast::Bool)
+                             allow_lazy_broadcast::Bool, fuse_scale::Bool)
     if tup isa QuoteNode && tup.value isa Symbol
         operand = _decompose(ctx, func, false)
         operand === nothing && return nothing
@@ -1319,12 +1320,12 @@ function _decompose_dotcall(ctx::_FusedDecomposition, func, tup,
     end
     tup isa Expr && tup.head === :tuple || return nothing
     if func isa Symbol
-        return _decompose_broadcast(ctx, func, tup.args, allow_lazy_broadcast)
+        return _decompose_broadcast(ctx, func, tup.args, allow_lazy_broadcast, fuse_scale)
     end
     rf = _nonalloc_resolve_function(ctx.mod, func)
     rf === nothing && return nothing
     _decompose_broadcast(ctx, rf[1], rf[2], tup.args, allow_lazy_broadcast;
-                         literal_power = _kernel_literal_power(func, tup.args))
+                         fuse_scale, literal_power = _kernel_literal_power(func, tup.args))
 end
 
 @inline _nonalloc_property(x, ::Val{field}) where {field} = getproperty(x, field)
@@ -1332,12 +1333,11 @@ _nonalloc_field_bundle(T, name) = T isa DataType && isconcretetype(T) && isstruc
     !ismutabletype(T) && hasfield(T, name) && isconcretetype(fieldtype(T, name)) &&
     (T <: NamedTuple || _update_plain_properties(T))
 
-function _decompose_arguments(ctx::_FusedDecomposition, rawargs,
-                              allow_lazy_broadcast::Bool)
+function _decompose_arguments(ctx::_FusedDecomposition, rawargs; dotted = nothing)
     args = Any[]
     types = Any[]
-    for raw in rawargs
-        d = _decompose(ctx, raw, allow_lazy_broadcast)
+    for (i, raw) in enumerate(rawargs)
+        d = _decompose(ctx, raw, i === dotted)
         d === nothing && return nothing
         push!(args, d[1])
         push!(types, d[2])
@@ -1370,7 +1370,7 @@ function _decompose_call(ctx::_FusedDecomposition, callee, rawargs)
 end
 
 function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
-                                  rawargs)
+                                  rawargs, lazy_scale::Bool = false)
     if f === Base.collect
         d = _decompose_comprehension(ctx, Expr(:call, callee, rawargs...))
         d === nothing || return d
@@ -1433,7 +1433,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         fused === nothing || return fused
         fused = _decompose_comprehension(ctx, only(positional); scan = (f, axis))
         fused === nothing || return fused
-        decomposed = _decompose_arguments(ctx, positional, false)
+        decomposed = _decompose_arguments(ctx, positional)
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
@@ -1453,7 +1453,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         # one-pass reduction to pairs, then `first(r) + log1p(last(r))`.
         dimsval = _nonalloc_dims_const(only(kwargs))
         dimsval === nothing && return nothing
-        decomposed = _decompose_arguments(ctx, positional, false)
+        decomposed = _decompose_arguments(ctx, positional)
         decomposed === nothing && return nothing
         args, types = decomposed
         A = only(types)
@@ -1478,7 +1478,7 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         dimsval === nothing && return nothing
         # A dimensional reduction retains singleton axes, including when
         # its operand already has just one entry.
-        decomposed = _decompose_arguments(ctx, positional, false)
+        decomposed = _decompose_arguments(ctx, positional)
         decomposed === nothing && return nothing
         args, types = decomposed
         length(types) == 1 && types[1] isa Type || return nothing
@@ -1496,12 +1496,34 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         reduced = _decompose_singleton_reduction(ctx, rawargs[1])
         reduced !== nothing && return reduced
     end
-    scaled = _decompose_scalar_array(ctx, f, rawargs, false)
-    scaled === nothing || return scaled
-    decomposed = _decompose_arguments(ctx, rawargs, false)
+    product = length(rawargs) == 2 && _scale_operator(f)
+    # Keep a dotted operand available for fusion, but check dispatch on the
+    # type the original (undotted) call receives. Visit each operand once:
+    # trying the product and then decomposing the same arguments again makes
+    # preparation exponential in the depth of nested multiplications.
+    # With two dotted operands preserve the original materialization order.
+    dotted = if product
+        left, right = _cell_dotted(rawargs[1]), _cell_dotted(rawargs[2])
+        left == right ? nothing : left ? 1 : 2
+    end
+    decomposed = _decompose_arguments(ctx, rawargs; dotted)
     decomposed === nothing && return nothing
     args, types = decomposed
+    BT = dotted === nothing ? nothing : types[dotted]
+    dotted === nothing || (types[dotted] = _static_type(Base.Broadcast.materialize, BT))
     T = _static_type(f, types...)
+    if product && T isa DataType && isconcretetype(T) && T <: Array
+        op = _scalar_array_op(f, types)
+        if op !== nothing
+            scaled = _decompose_scalar_array(ctx, op, args, types, T, dotted, BT, lazy_scale)
+            scaled === nothing || return scaled
+        end
+    end
+    if dotted !== nothing
+        # A matrix product, a specialized method, or incompatible broadcast
+        # styles need the materialized operand as in the authored call.
+        args[dotted] = _materialize_broadcast!(ctx, args[dotted], types[dotted])
+    end
     _nonalloc_is_lazy(f) && return (Expr(:call, fref, args...), T)
     # A reduction of a vector broadcast reads it through a view
     # (`_reduced_broadcast_view`). A matrix broadcast's reduction may instead
@@ -2682,13 +2704,13 @@ function _decompose_singleton_reduction(ctx::_FusedDecomposition, raw)
 end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, base::Symbol, rawargs,
-                              allow_lazy_broadcast::Bool)
+                              allow_lazy_broadcast::Bool, fuse_scale::Bool)
     haskey(ctx.argmap, base) &&
-        return _decompose_argument_broadcast(ctx, base, rawargs, allow_lazy_broadcast)
+        return _decompose_argument_broadcast(ctx, base, rawargs, allow_lazy_broadcast, fuse_scale)
     rf = _nonalloc_resolve_function(ctx.mod, base)
     rf === nothing && return nothing
     _decompose_broadcast(ctx, rf[1], rf[2], rawargs, allow_lazy_broadcast;
-                         literal_power = _kernel_literal_power(base, rawargs))
+                         fuse_scale, literal_power = _kernel_literal_power(base, rawargs))
 end
 
 # A callable the cell receives (`f.(x)` over a plate operand `f`, as RKPPL
@@ -2697,13 +2719,13 @@ end
 # such a broadcast left the whole statement to one opaque call, which allocated
 # its result, and every array it built, in every cell.
 function _decompose_argument_broadcast(ctx::_FusedDecomposition, base::Symbol,
-                                       rawargs, allow_lazy_broadcast::Bool)
+                                       rawargs, allow_lazy_broadcast::Bool, fuse_scale::Bool)
     F = get(ctx.argtypes, base, Any)
     F isa DataType && isconcretetype(F) &&
         !(F <: Union{Number,AbstractArray,Tuple,NamedTuple,Type}) || return nothing
     marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
     d = _decompose_broadcast(ctx, nothing, ctx.argmap[base], rawargs,
-                             allow_lazy_broadcast; ftype = F)
+                             allow_lazy_broadcast; fuse_scale, ftype = F)
     if d !== nothing
         T = allow_lazy_broadcast ? _static_type(Base.Broadcast.materialize, d[2]) : d[2]
         isconcretetype(T) && return d
@@ -2716,7 +2738,7 @@ end
 
 function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
                               rawargs, allow_lazy_broadcast::Bool;
-                              literal_power::Bool = false,
+                              literal_power::Bool = false, fuse_scale::Bool = true,
                               ftype = _nonalloc_constant_type(f))
     exponent_type = literal_power ? typeof(Val(rawargs[2])) : nothing
     if literal_power
@@ -2728,8 +2750,15 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
     end
     args = Any[]
     types = Any[]
+    # In `other .+ a * f.(row)` the product must evaluate over row's own
+    # axes, even when other expands the result or makes it empty. Only let
+    # a scale join this dotted tree if no sibling can change its axes.
+    if fuse_scale && length(rawargs) > 1
+        fuse_scale = count(x -> !(_nonalloc_expr_type(ctx.argtypes, x) <: Number),
+                           rawargs) <= 1
+    end
     for raw in rawargs
-        d = _decompose_broadcast_operand(ctx, raw)
+        d = _decompose_broadcast_operand(ctx, raw, fuse_scale)
         d === nothing && return nothing
         push!(args, d[1])
         push!(types, d[2])
@@ -2755,10 +2784,14 @@ function _decompose_broadcast(ctx::_FusedDecomposition, f, fref,
     BT = _static_type(Base.Broadcast.broadcasted, ftype, types...)
     allow_lazy_broadcast && return (bc, BT)
     T = _static_type(Base.Broadcast.materialize, BT)
-    isconcretetype(T) && isbitstype(T) &&
-        return (Expr(:call, GlobalRef(Base.Broadcast, :materialize), bc), T)
     T isa Type || return nothing
-    (_emit_step!(ctx, _MaterializeStep(), T, bc), T)
+    (_materialize_broadcast!(ctx, bc, T), T)
+end
+
+function _materialize_broadcast!(ctx::_FusedDecomposition, bc, T)
+    isconcretetype(T) && isbitstype(T) &&
+        return Expr(:call, GlobalRef(Base.Broadcast, :materialize), bc)
+    _emit_step!(ctx, _MaterializeStep(), T, bc)
 end
 
 # An operand of a dotted call. Base defines the unary minus of an array as
@@ -2768,13 +2801,13 @@ end
 # a negated copy on every call. A product or quotient of an array and a number
 # (`_scalar_array_op`), as in `exp.(c * x)`, joins it the same way. Every
 # other operand decomposes as before.
-function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
-    if raw isa Expr && raw.head === :call && length(raw.args) == 3 &&
+function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw, fuse_scale::Bool)
+    if fuse_scale && raw isa Expr && raw.head === :call && length(raw.args) == 3 &&
        !(raw.args[1] isa Symbol && haskey(ctx.argmap, raw.args[1]))
         rf = _nonalloc_resolve_function(ctx.mod, raw.args[1])
-        if rf !== nothing
-            d = _decompose_scalar_array(ctx, rf[1], raw.args[2:3], true)
-            d === nothing || return d
+        if rf !== nothing && _scale_operator(rf[1])
+            return _decompose_call_resolved(ctx, raw.args[1], rf[1], rf[2],
+                                            raw.args[2:3], true)
         end
     end
     if raw isa Expr && raw.head === :call && length(raw.args) == 2 &&
@@ -2797,7 +2830,7 @@ function _decompose_broadcast_operand(ctx::_FusedDecomposition, raw)
             resize!(ctx.caches, marks[3])
         end
     end
-    _decompose(ctx, raw, true)
+    _decompose(ctx, raw, true, fuse_scale)
 end
 
 # Base's product or quotient of an array and a number, `a * x`, `x * a`,
@@ -2817,46 +2850,23 @@ function _scalar_array_op(f, types)
     op
 end
 
-# Such a call decomposed as the dotted call: a dotted operand, as in
-# `c * (y .- m)`, fuses into the one broadcast, which keeps a buffer of its
-# own, or with `lazy` joins the enclosing broadcast. Each entry is `op` of the
-# number and the operand's entry, as the call computes it. Before, only `*` of
-# two arrays decomposed, so the whole statement ran as one opaque call: in a
-# plate cell a fresh vector per cell (two for `c * (y .- m)`), and a quotient
-# reached the pre-sized `/` destination, which threw once a ragged cell
-# changed the row length. `nothing`, with no step left behind, for any other
-# call.
-function _decompose_scalar_array(ctx::_FusedDecomposition, f, rawargs, lazy::Bool)
-    length(rawargs) == 2 &&
-        (f === Base.:* || f === _native_mul || f === Base.:/ || f === Base.:\) ||
-        return nothing
-    marks = (length(ctx.stmts), length(ctx.ops), length(ctx.caches))
-    function rollback()
-        resize!(ctx.stmts, marks[1])
-        resize!(ctx.ops, marks[2])
-        resize!(ctx.caches, marks[3])
-        nothing
+_scale_operator(f) = f === Base.:* || f === _native_mul || f === Base.:/ || f === Base.:\
+
+# Fuse the array operand in `c * (y .- m)` only if the fused broadcast still
+# materializes to the original result type. A dotted scalar, for example,
+# must be evaluated once even if the array is empty.
+function _decompose_scalar_array(ctx::_FusedDecomposition, op, args, types, T,
+                                 dotted, operand_type, lazy::Bool)
+    if dotted !== nothing
+        types[dotted] <: Array || return nothing
+        types = copy(types)
+        types[dotted] = operand_type
     end
-    # The operands as the call receives them, for the method it calls.
-    decomposed = _decompose_arguments(ctx, rawargs, false)
-    decomposed === nothing && return rollback()
-    op = _scalar_array_op(f, decomposed[2])
-    T = _static_type(f, decomposed[2]...)
-    op !== nothing && T isa DataType && isconcretetype(T) && T <: Array ||
-        return rollback()
-    rollback()
-    opref = GlobalRef(Base, nameof(op))
-    d = _decompose_broadcast(ctx, op, opref, rawargs, lazy)
-    d !== nothing &&
-        (lazy ? _static_type(Base.Broadcast.materialize, d[2]) : d[2]) === T &&
-        return d
-    # An operand that cannot join the broadcast is materialized first.
-    rollback()
-    decomposed = _decompose_arguments(ctx, rawargs, false)
-    decomposed === nothing && return rollback()
-    args, types = decomposed
-    bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted), opref, args...)
-    lazy && return (bc, _static_type(Base.Broadcast.broadcasted, typeof(op), types...))
+    BT = _static_type(Base.Broadcast.broadcasted, typeof(op), types...)
+    _static_type(Base.Broadcast.materialize, BT) === T || return nothing
+    bc = Expr(:call, GlobalRef(Base.Broadcast, :broadcasted),
+              GlobalRef(Base, nameof(op)), args...)
+    lazy && return (bc, BT)
     (_emit_step!(ctx, _MaterializeStep(), T, bc), T)
 end
 
@@ -2875,7 +2885,7 @@ function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
         dx = _traced_value!(ctx, dx)
         _decompose_end_indices(ctx, dx, idxraws)
     else
-        _decompose_arguments(ctx, idxraws, false)
+        _decompose_arguments(ctx, idxraws)
     end
     decomposed === nothing && return nothing
     idxs, itypes = decomposed
@@ -3032,7 +3042,7 @@ function _decompose_vcat_numbers(ctx::_FusedDecomposition, rawargs)
     for raw in rawargs
         if _nonalloc_vect_operand(raw)
             isempty(raw.args) && return nothing
-            decomposed = _decompose_arguments(ctx, raw.args, false)
+            decomposed = _decompose_arguments(ctx, raw.args)
             decomposed === nothing && return nothing
             args, types = decomposed
             all(t -> t isa Type && isconcretetype(t) && t <: Number, types) ||
