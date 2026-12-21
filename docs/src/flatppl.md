@@ -167,3 +167,34 @@ from the same vector with `.+`, `.-` or `.*` before summing. Each of
 these operations preserves the zero used to pad an empty cell. An
 operation such as `exp.(xs)` would turn that zero into one, so RK
 rejects it.
+
+## Gather local positions from packed vectors
+
+Each cell can have a different number of rows. Suppose two cells use
+positions `[[2, 1, 2], [1]]` in their respective vectors. For a plan
+that selects one contiguous block per cell, pass the original integer
+vectors to `flatppl_source`. Bind the resulting argument with the same
+packing function used for real data.
+
+```@example flatppl
+indices = ReactiveKernels.flatppl_segments([[2, 1, 2], [1]])
+@assert indices.values == [2, 1, 2, 1]
+@assert indices.cells == [1, 1, 1, 2]
+@assert indices.ends == [3, 4]
+```
+
+In addition to `starts` and `ends`, this record contains integer
+`values` and positive integer `cells`. Each index cell needs at least
+one row. Bind a vector of one-element shape tuples as the integer
+column `first.(shapes)`. Keep offsets and block selectors as integer
+columns. Offsets start at zero and end at the packed vector length.
+
+For applications that expose their block operations through RK's
+callable hooks, the expression for a local gather is
+`z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
+for each cell and `g` is the index record. RK checks each local position
+against that block's length. A per-row addition requires matching
+cell lengths. The result is a single vector in cell order, so repeated
+positions stay repeated. A pointwise plate can also read a scalar per
+cell and sum the results within each cell. Rebind for every data set
+to check the shapes, ordering and local indices again.

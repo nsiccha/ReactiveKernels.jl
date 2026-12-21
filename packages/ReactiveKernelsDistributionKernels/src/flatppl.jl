@@ -1,5 +1,5 @@
 """
-    ReactiveKernelsDistributionKernels.flatppl_law(kernel, args::Tuple; broadcast=false)
+    ReactiveKernelsDistributionKernels.flatppl_law(kernel, args::Tuple; broadcast=false, ports=nothing)
 
 Format a law for a core FlatPPL draw or `logdensityof`. Pass the actual
 `DistributionKernelSources` constructor and trusted FlatPPL expressions in
@@ -9,19 +9,47 @@ is a vector and each other argument is a scalar or a matching vector.
 For positive and unit-interval laws this emits an explicit lambda so
 FlatPPL infers the support when constructing a posterior's coordinates.
 
+For Poisson, Bernoulli and Binomial, `ports` can select an alternative
+input coordinate. Pass `(:log_rate,)`, `(:logit,)` or `(:n, :logit)`
+respectively. Keep the predictor in that coordinate. The constructor
+applies `exp` or `invlogit` once. The natural tuples `(:rate,)`,
+`(:p,)` and `(:n, :p)` give the ordinary positional forms.
+
 The caller supplies the constructor's valid parameter domain, including
 finite positive rates after conversion. For `negative_binomial` the
 probability must be strictly between zero and one. Keep any necessary
 support checks, truncation or normalization around the call. A scalar
 law shared by several independent draws needs `iid` at the call site.
 """
-function flatppl_law(kernel, args::Tuple; broadcast::Bool=false)
+function flatppl_law(kernel, args::Tuple; broadcast::Bool=false, ports=nothing)
     all(x -> x isa AbstractString, args) ||
         throw(ArgumentError("FlatPPL law arguments must be source expressions"))
     D = DistributionKernelSources
     dot = broadcast ? "." : ""
     function count_args(n)
         length(args) == n || throw(ArgumentError("expected $n FlatPPL law arguments"))
+    end
+    function broadcast_law(unary)
+        params = unary ? "x" : "(x, y)"
+        law = flatppl_law(kernel, unary ? ("x",) : ("x", "y"); ports)
+        "broadcast($params -> $law, $(join(args, ", ")))"
+    end
+    if ports !== nothing
+        natural, linked, transform = if kernel === D.poisson
+            ((:rate,), (:log_rate,), "exp")
+        elseif kernel === D.bernoulli
+            ((:p,), (:logit,), "invlogit")
+        elseif kernel === D.binomial
+            ((:n, :p), (:n, :logit), "invlogit")
+        else
+            throw(ArgumentError("no FlatPPL port selection for this distribution kernel"))
+        end
+        count_args(length(natural))
+        if ports === linked
+            broadcast && return broadcast_law(length(args) == 1)
+            return flatppl_law(kernel, (Base.front(args)..., "$transform($(last(args)))"))
+        end
+        ports === natural || throw(ArgumentError("expected ports $natural or $linked"))
     end
     # A dotted constructor can infer a real vector even when each draw
     # has bounded support. Keep the scalar constructor visible to inference,
@@ -30,9 +58,7 @@ function flatppl_law(kernel, args::Tuple; broadcast::Bool=false)
                                               D.beta, D.gamma, D.inverse_gamma, D.weibull))
         unary = kernel === D.exponential || kernel === D.chi_squared
         count_args(unary ? 1 : 2)
-        params = unary ? "x" : "(x, y)"
-        law = flatppl_law(kernel, unary ? ("x",) : ("x", "y"))
-        return "broadcast($params -> $law, $(join(args, ", ")))"
+        return broadcast_law(unary)
     end
     for (object, name, n) in ((D.normal, "Normal", 2),
                               (D.cauchy, "Cauchy", 2),

@@ -46,4 +46,24 @@ normal(x,y) = x + y
     @test_throws ArgumentError flatppl_law(normal, ("mu","sigma"))
     @test_throws ArgumentError flatppl_law(D.normal, (0.0,1.0))
 end
+
+@testset "Response coordinates stay inside the scalar law" begin
+    for (f, args, natural, linked, scalar, vector) in (
+            (D.poisson, ("a + b",), (:rate,), (:log_rate,), "Poisson(exp(a + b))",
+             "broadcast(x -> Poisson(exp(x)), a + b)"),
+            (D.bernoulli, ("eta",), (:p,), (:logit,), "Bernoulli(invlogit(eta))",
+             "broadcast(x -> Bernoulli(invlogit(x)), eta)"),
+            (D.binomial, ("n","eta"), (:n,:p), (:n,:logit), "Binomial(n, invlogit(eta))",
+             "broadcast((x, y) -> Binomial(x, invlogit(y)), n, eta)"))
+        for broadcast in (false,true)
+            @test flatppl_law(f, args; broadcast, ports=natural) == flatppl_law(f, args; broadcast)
+            @test flatppl_law(f, args; broadcast, ports=linked) == (broadcast ? vector : scalar)
+            @test_throws ArgumentError flatppl_law(f, (); broadcast, ports=linked)
+        end
+    end
+    @test_throws ArgumentError flatppl_law(D.binomial, ("x","n"); ports=(:logit,:n))
+    @test_throws ArgumentError flatppl_law(D.poisson, ("x",); ports=(:logit,))
+    @test_throws ArgumentError flatppl_law(D.bernoulli, ("x",); ports=(:log_rate,))
+    @test_throws ArgumentError flatppl_law(normal, ("x",); ports=(:logit,))
+end
 end

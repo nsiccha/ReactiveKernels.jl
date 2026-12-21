@@ -804,3 +804,101 @@ end
 end
 
 end
+
+module FlatPPLCellTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+# These two methods model an application's contiguous block convention.
+ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i in 1:length(offsets)-1]
+block(x, dims::Tuple{Int}) = x
+RK._flatppl_function_call(ctx, ::typeof(ranges), args) =
+    RK._FlatPPL.block_ranges(ctx, only(args))
+RK._flatppl_function_call(ctx, ::typeof(block), args) =
+    RK._FlatPPL.cell_vector(args...)
+
+@kernel cells(z, offsets, dims, pick, ord, g, t, y, s) = begin
+    blocks = ranges(offsets)
+    views = plate(pick) do j
+        block(view(z, blocks[j]), dims[j])
+    end
+    means = plate(ord, views) do i, u
+        u[vec(g)[i]] .+ vec(t)[i]
+    end
+    sums = plate(means, y, s) do m, w, scale
+        residuals = plate(m, w, scale) do a, b, c
+            ((a - b) / c)^2
+        end
+        sum(residuals)
+    end
+    total = sum(sums)
+end
+
+@kernel scalar_shape(z, offsets, dims, pick, g) = begin
+    blocks = ranges(offsets)
+    views = plate(pick, dims) do j, shape
+        block(view(z, blocks[j]), shape[j])
+    end
+    means = plate(views, g) do u, idx
+        u[idx]
+    end
+end
+
+@testset "Local indices and ragged inner plates" begin
+    packed = RK.flatppl_segments([[1, 2, 1], [1]])
+    @test packed == (values=[1, 2, 1, 1], starts=[1, 0, 0, 1], ends=[3, 4], cells=[1, 1, 1, 2])
+    @test_throws "empty outer column" RK.flatppl_segments(Vector{Int}[])
+    @test_throws "empty index cell" RK.flatppl_segments([[1], Int[]])
+
+    data = (; z=collect(1.0:5.0), offsets=[0, 2, 5], dims=[(2,), (3,)],
+            pick=[2, 1], ord=[1, 2], g=[[3, 1, 3], [2]], t=[[0.5, 0.1, 0.2], [0.3]],
+            y=[[1.0, 2.0, 3.0], [1.0]], s=[1.0, 2.0])
+    emit(d) = RK.flatppl_source(cells, d; want=:total)
+    mu = RK.flatppl_source(cells, data; want=:means)
+    @test mu.dims == (4,)
+    @test endswith(mu.text, "(port1[port2[port4[port6.cells]] .+ port6.values] .+ port7.values)")
+    src = emit(data)
+    @test src.dims == ()
+    @test count("scan(", src.text) == 1
+    @test occursin("port9[port6.cells]", src.text)
+    @test isempty(src.constants)
+    expected = (5.5-1.0)^2 + (3.1-2.0)^2 + (5.2-3.0)^2 + ((2.3-1.0)/2.0)^2
+    @test RK.prepare(RK.plan(cells; want=:total))(values(data)...) ≈ expected
+
+    for n in (1, 17)
+        g = [fill(1, i) for i in 1:n]
+        ord = collect(1:n)
+        repeated = (; data..., g, ord, pick=ones(Int, n), s=ones(n),
+                    t=[zeros(i) for i in ord], y=[ones(i) for i in ord])
+        @test emit(repeated).text == src.text
+        other = RK.flatppl_source(cells, repeated; want=:means)
+        @test other.text == mu.text
+        @test other.dims == (sum(ord),)
+    end
+
+    # The third local element of the first block would spill into the
+    # next block even though the corresponding packed index is valid.
+    for j in (0, -1, 3)
+        @test_throws "outside local block" emit((; data..., g=[[3, 1, 3], [j]]))
+    end
+    @test_throws "empty index cell" emit((; data..., g=[[3, 1, 3], Int[]]))
+    @test_throws "invalid block offsets" emit((; data..., offsets=[1, 2, 5]))
+    @test_throws "invalid block offsets" emit((; data..., offsets=[0, 6, 5]))
+    @test_throws "invalid block offsets" emit((; data..., offsets=[0, typemax(Int), typemax(Int)]))
+    @test_throws "packed block length" emit((; data..., offsets=[0, 2, 4]))
+    @test_throws "outside block table" emit((; data..., pick=[3, 1]))
+    @test_throws "block shape mismatch" emit((; data..., dims=[(3,), (2,)]))
+    @test_throws "needs cell order" emit((; data..., ord=[2, 1]))
+    @test_throws "unaligned ragged inputs" emit((; data..., t=[ones(2), ones(2)]))
+    @test_throws "unaligned ragged inputs" emit((; data..., y=[ones(2), ones(2)]))
+    @test_throws "unequal vector lengths" emit((; data..., s=[1.0]))
+
+    # A position in the shape column gives a tuple. The same position
+    # inside that tuple gives an Int and cannot select the block method.
+    one = (; z=[1., 2.], offsets=[0, 2], dims=[(2,)], pick=[1], g=[[1, 1]])
+    @test_throws "scalar field of a cell shape" RK.flatppl_source(scalar_shape, one; want=:means)
+end
+
+end

@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.213
+
+- FlatPPL can gather local indices from packed vector blocks, add aligned
+  observations and reduce pointwise results within each cell. The integer
+  form of `flatppl_segments` supplies the cell number for each row.
+  Binding checks every index against its selected block.
+
 ## 0.2.212
 
 - `ReactiveKernels.flatppl_source` accepts `A[:, k]` and
