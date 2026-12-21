@@ -86,12 +86,31 @@ struct MatrixTerm
     code::String
     rows::Int
     cols::Int
+    julia_type::Type
+    # A packed matrix still has its original column-major sequence. Keep
+    # the row expression too, so a plate can restore the same two axes.
+    packed::Union{Nothing,NamedTuple{(:values,:rows),Tuple{Term,Term}}}
 end
 Base.print(io::IO, x::MatrixTerm) = print(io, x.code)
 function input(code, data::Matrix{Float64})
     isempty(data) && unsupported("empty input $code")
-    MatrixTerm(code, size(data)...)
+    MatrixTerm(code, size(data)..., typeof(data), nothing)
 end
+
+function packed_matrix(x, rows, cols)
+    x isa Term && x.element === Float64 && x.n !== nothing && !x.mapped ||
+        unsupported("reshape requires a real vector")
+    all(d -> d isa Term && d.element === Int && d.n === nothing &&
+             d.bounds !== nothing && first(d.bounds) == last(d.bounds) &&
+             first(d.bounds) > 0, (rows, cols)) || unsupported("invalid reshape dimensions")
+    m, k = first(rows.bounds), first(cols.bounds)
+    Base.Checked.checked_mul(m, k) == x.n || unsupported("incompatible reshape dimensions")
+    T = Base.promote_op(reshape, argument_type(x), Int, Int)
+    isconcretetype(T) && T <: AbstractMatrix{Float64} || unsupported("unknown reshape type")
+    stack_columns(x, rows, m, k, T)
+end
+stack_columns(x, rows, m, k, T) =
+    MatrixTerm("colstack(splitblocks($x, $rows))", m, k, T, (; values=x, rows))
 
 # Each cell selecting an entire row produces a vector. Keep this
 # distinct from a matrix input until the caller requests the result.
@@ -175,6 +194,8 @@ function sum!(ctx, values::SegmentItems)
     code = "scan($step, 0.0, indicesof($x.values), $x)[$x.ends]"
     Term(code, Float64, x.n, nothing, true)
 end
+sum!(ctx, x::MatrixTerm) =
+    x.packed === nothing ? Term("sum($x)", Float64) : sum!(ctx, x.packed.values)
 function sum!(ctx, x)
     x.element === Vector{Float64} && x.mapped && return sum!(ctx, items(x))
     x.element === Float64 && x.n !== nothing && !x.mapped || unsupported("sum domain")
@@ -214,7 +235,7 @@ function helper_source(f, types)
     source
 end
 
-argument_type(x::MatrixTerm) = Matrix{Float64}
+argument_type(x::MatrixTerm) = x.julia_type
 function argument_type(x::Term)
     isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
     x.julia_type
@@ -268,6 +289,10 @@ function call!(ctx, f, args; broadcast=false)
         value === nothing || return value
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    if f === reshape && !broadcast
+        length(args) == 3 || unsupported("expected two reshape dimensions")
+        return packed_matrix(args...)
+    end
     f === tuple && !broadcast && return fields(args)
     if any(x -> x isa Tuple, args)
         !broadcast && length(args) == 2 && first(args) isa Tuple &&
@@ -277,6 +302,14 @@ function call!(ctx, f, args; broadcast=false)
     any(x -> x isa SelectedRows, args) && unsupported("operation on selected rows")
     if any(x -> x isa MatrixTerm, args)
         broadcast && unsupported("matrix broadcast")
+        if length(args) == 1
+            x = only(args)
+            f === sum && return sum!(ctx, x)
+            if f === vec && x.packed !== nothing
+                v = x.packed.values
+                return Term(v.code, Float64, v.n, nothing, false, Base.promote_op(vec, x.julia_type))
+            end
+        end
         f === getindex && length(args) == 3 && return select_rows(args...)
         if f === (*) || f === RK._native_mul
             length(args) == 2 || unsupported("matrix product arity")
@@ -479,19 +512,39 @@ function recipe!(ctx, r, args)
         # The scalar cell algebra lifts to the vector axis. Shared arrays
         # stay whole until a gather indexes them with a column of indices.
         shared = RK._plate_atomic(op)
+        grid = nothing
         cell = map(enumerate(args)) do (j,x)
-            x isa MatrixTerm && j in shared && return x
+            if x isa MatrixTerm
+                j in shared && return x
+                x.packed === nothing && unsupported("plate needs a packed matrix")
+                if grid !== nothing && (grid.rows != x.rows || grid.cols != x.cols)
+                    unsupported("unequal matrix plate axes")
+                end
+                grid = x
+                return mapped(x.packed.values, true)
+            end
             x isa Term || unsupported("non-vector plate argument")
             x.mapped && unsupported("nested plate")
             mapped(x, !(j in shared))
         end
+        if grid !== nothing
+            # Julia broadcasts a vector down the first matrix axis. Matching
+            # total lengths alone cannot establish that correspondence.
+            any(i -> args[i] isa Term && cell[i].mapped, eachindex(args)) &&
+                unsupported("mixed vector and matrix plate axes")
+        end
         n = axis(x for x in cell if x isa Term && x.mapped)
         y = only(body!(ctx, RK.plate_body(r), cell))
         if y isa SelectedRows
+            grid === nothing || unsupported("matrix plate of rows")
             y.index.mapped && y.index.n === n || unsupported("plate row has no matching axis")
             return SelectedRows(y.matrix, mapped(y.index, false))
         end
         y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
+        if grid !== nothing
+            y.element === Float64 || unsupported("non-real matrix plate result")
+            return stack_columns(mapped(y, false), grid.packed.rows, grid.rows, grid.cols, Matrix{Float64})
+        end
         return mapped(y, false)
     elseif RK.recipe_kind(r) === :scan
         return scan!(ctx, op, RK.scan_body(r), args)
@@ -562,7 +615,9 @@ function emit(plan::RK.Plan, inputs, name)
         input("port$j", inputs[port])
     end
     result = only(body!(ctx, plan, params; inputs))
-    dims = if result isa SelectedRows
+    dims = if result isa MatrixTerm
+        (result.rows, result.cols)
+    elseif result isa SelectedRows
         (result.index.n, result.matrix.cols)
     elseif result isa Term && result.element in (Int, Float64)
         result.n === nothing ? () : (result.n,)
@@ -589,6 +644,9 @@ each new data set to check its shapes and one-based index ranges.
 A row selection `tau[r, :]` returns a vector. When each plate cell
 selects a row, the target returns a rectangular array with one row per
 cell. Its `dims` gives the number of cells and the width of each row.
+Use `reshape(v, rows, cols)` to read a real vector or packed view as
+a matrix in column-major order. Both dimensions must be positive and
+their product must equal the vector length at binding time.
 
 The result's `text` contains function definitions. Reserve `name` and its
 underscore prefix in the calling program. Declare each pair in `constants`
