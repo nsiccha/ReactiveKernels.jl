@@ -18,8 +18,11 @@
 # A buffer stands in for a fresh array only while nothing else can still read
 # what it held:
 # - A previous result may come back as an input. Every array the body makes
-#   therefore passes all inputs that can hold storage (`guards`) to the alias
-#   check of the destination driver, in nested helpers as well.
+#   with `zeros`, `ones` or `copy` therefore passes all inputs that can hold
+#   storage (`guards`) to the alias check of the destination driver, in nested
+#   helpers as well. The step of another expression (`2 .* x`) passes only what
+#   it reads, and may write over it, so it keeps its buffer only if no input
+#   that could be its previous array is read later.
 # - A step inside a loop runs again. It keeps its buffer only if no name that
 #   may still hold the array of an earlier iteration is read later
 #   (`_body_live!`).
@@ -457,11 +460,12 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     fresh = Set{Any}()
     _body_kept!(fresh, code, origins, env, ctx) || return false
-    across = Dict{Int,Set{Symbol}}()
-    _body_live!(Set{Symbol}(), across, code, false)
-    for (j, names) in across
+    reads = _BodyReads(Dict{Int,Set{Symbol}}(), Dict{Int,Set{Symbol}}())
+    _body_live!(Set{Symbol}(), reads, code, false)
+    for (j, names) in reads.repeated
         any(name -> haskey(origins, name) && any(==(j), origins[name]), names) && push!(fresh, j)
     end
+    _body_unguarded!(fresh, code, reads, origins, env, ctx)
     filter!(j -> j isa Int, fresh)
     length(fresh) < length(ctx.ops) - before || return false
     isempty(fresh) && return true
@@ -472,6 +476,31 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     end
     true
 end
+
+# Collect in `fresh` the steps without guards after which the body still reads
+# an input that may be the step's previous array. That array may be one the step
+# is not passed, or one it is: a broadcast writes over an operand that is its
+# destination, which is right only if nothing reads the operand again.
+function _body_unguarded!(fresh::Set{Any}, ex, reads, origins, env, ctx::_FusedDecomposition)
+    ex isa Expr || return fresh
+    if ex.head === :body_step
+        j, T = ex.args[1]::Int, ex.args[2]
+        if !(ctx.ops[j-ctx.offset] isa Union{_FillForUpdate,_CopyForUpdate}) &&
+           any(reads.after[j]) do name
+               any(==(:input), get(origins, name, (:input,))) &&
+                   _body_may_share(get(env, name, Any), T)
+           end
+            push!(fresh, j)
+        end
+    end
+    foreach(a -> _body_unguarded!(fresh, a, reads, origins, env, ctx), ex.args)
+    fresh
+end
+
+# Whether a value of type `S` can be, or hold, an array of type `T`.
+_body_may_share(S, T) = !(S isa Type) || !isbitstype(S) && !(S <: Type) &&
+    !(S <: Array && isbitstype(eltype(S)) && T <: Array && isbitstype(eltype(T)) &&
+      eltype(S) !== eltype(T))
 
 # The storage a value may be, or share memory with: the steps whose buffers
 # those are, and `:input` for storage the body did not make. The rule reads
@@ -591,59 +620,67 @@ function _body_call_keeps(callee, types)
       all(_nonalloc_holds_no_references, types))
 end
 
+# What `_body_live!` finds for each step.
+struct _BodyReads
+    after::Dict{Int,Set{Symbol}}
+    repeated::Dict{Int,Set{Symbol}}
+end
+
 # Which names are read after `ex`, given those read later (`live`), walked
 # backwards in evaluation order: afterwards `live` holds the names read from
-# `ex` on. `across[j]` collects, for a step inside a loop, the names whose
-# values are read after the step has written its buffer again.
-function _body_live!(live::Set{Symbol}, across::Dict{Int,Set{Symbol}}, ex, looped::Bool)
+# `ex` on. `reads.after[j]` collects the names read after step `j` has written
+# its buffer, and `reads.repeated[j]` the same for a step inside a loop, which
+# has written it before.
+function _body_live!(live::Set{Symbol}, reads::_BodyReads, ex, looped::Bool)
     ex isa Symbol && return push!(live, ex)
     ex isa Expr || return live
     if ex.head === :block
-        foreach(a -> _body_live!(live, across, a, looped), Iterators.reverse(ex.args))
+        foreach(a -> _body_live!(live, reads, a, looped), Iterators.reverse(ex.args))
     elseif ex.head === :(=) && ex.args[1] isa Symbol
         delete!(live, ex.args[1])
-        _body_live!(live, across, ex.args[2], looped)
+        _body_live!(live, reads, ex.args[2], looped)
     elseif ex.head === :local
-        foreach(a -> a isa Symbol ? delete!(live, a) : _body_live!(live, across, a, looped),
+        foreach(a -> a isa Symbol ? delete!(live, a) : _body_live!(live, reads, a, looped),
                 Iterators.reverse(ex.args))
     elseif ex.head === :if || ex.head === :elseif || ex.head === :&& || ex.head === :||
         after = copy(live)
         length(ex.args) == 3 && empty!(live)
         for arm in ex.args[2:end]
-            union!(live, _body_live!(copy(after), across, arm, looped))
+            union!(live, _body_live!(copy(after), reads, arm, looped))
         end
-        _body_live!(live, across, ex.args[1], looped)
+        _body_live!(live, reads, ex.args[1], looped)
     elseif ex.head === :for || ex.head === :while
         head = ex.args[1]
         after = copy(live)
-        ex.head === :while && _body_live!(live, across, head, true)
+        ex.head === :while && _body_live!(live, reads, head, true)
         while true
-            start = _body_live!(copy(live), across, ex.args[2], true)
+            start = _body_live!(copy(live), reads, ex.args[2], true)
             if ex.head === :for
                 delete!(start, head.args[1])
             else
                 union!(start, after)
-                _body_live!(start, across, head, true)
+                _body_live!(start, reads, head, true)
             end
             issubset(start, live) && break
             union!(live, start)
         end
-        ex.head === :for && _body_live!(live, across, head.args[2], looped)
+        ex.head === :for && _body_live!(live, reads, head.args[2], looped)
     elseif ex.head === :body_step
         j = ex.args[1]::Int
-        looped && union!(get!(Set{Symbol}, across, j), live)
-        _body_live_operands!(live, across, ex.args[3:end], looped)
+        union!(get!(Set{Symbol}, reads.after, j), live)
+        looped && union!(get!(Set{Symbol}, reads.repeated, j), live)
+        _body_live_operands!(live, reads, ex.args[3:end], looped)
     elseif !(ex.head in (:inbounds, :meta, :line, :boundscheck, :quote, :inert))
-        _body_live_operands!(live, across, ex.args, looped)
+        _body_live_operands!(live, reads, ex.args, looped)
     end
     live
 end
 
 # Operands are all evaluated before they are used, so an array read by one is
 # still in use while a step in another runs.
-function _body_live_operands!(live::Set{Symbol}, across, operands, looped::Bool)
+function _body_live_operands!(live::Set{Symbol}, reads::_BodyReads, operands, looped::Bool)
     foreach(a -> _symbol_refs!(live, a), operands)
-    foreach(a -> _body_live!(live, across, a, looped), Iterators.reverse(operands))
+    foreach(a -> _body_live!(live, reads, a, looped), Iterators.reverse(operands))
     foreach(a -> _symbol_refs!(live, a), operands)
     live
 end

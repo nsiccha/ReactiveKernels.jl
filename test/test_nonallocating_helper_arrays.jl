@@ -102,6 +102,28 @@ end
     end
     old
 end
+# A dotted expression beside a loop, which reads another input after it.
+@traceable function ha_dotted(x, w)
+    a = 2.0 .* x
+    b = zeros(length(x))
+    for i in 1:length(x)
+        b[i] = a[i] * w[i]
+    end
+    (a, b)
+end
+# A loop whose steps read the array the same step made one iteration before.
+@traceable function ha_iterated(A, v, n)
+    b = zeros(length(v))
+    for t in 1:n
+        v = A * v
+        u = v .+ 1.0
+        v = u .* u[end]
+    end
+    for i in 1:length(v)
+        b[i] = v[i]
+    end
+    (v, b)
+end
 # One array is passed to a function that keeps it.
 const HA_KEPT = Vector{Float64}[]
 ha_keep(x)::Float64 = (push!(HA_KEPT, x); 0.0)
@@ -142,6 +164,12 @@ const HA_BRANCH = @kernel ha_branch_kernel(x::Vector{Float64}) = begin
 end
 const HA_PREVIOUS = @kernel ha_previous_kernel(x::Vector{Float64}, n::Int) = begin
     y = ha_previous(x, n)
+end
+const HA_DOTTED = @kernel ha_dotted_kernel(x::Vector{Float64}, w::Vector{Float64}) = begin
+    y = ha_dotted(x, w)
+end
+const HA_ITERATED = @kernel ha_iterated_kernel(A::Matrix{Float64}, v::Vector{Float64}, n::Int) = begin
+    y = ha_iterated(A, v, n)
 end
 const HA_KEEPING = @kernel ha_kept_kernel(x::Vector{Float64}) = begin
     y = ha_kept(x)
@@ -221,6 +249,14 @@ ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
             @test k(again, 3) == expected
             @test again == saved
         end
+        # Whichever argument the previous result comes back as.
+        k, plain = prepare_nonallocating(HA_DOTTED, x, 2x), prepare(HA_DOTTED)
+        for member in 1:2, pass in (y -> (y, 2x), y -> (3x, y), y -> (y, y))
+            k(x, 2x)
+            again = k(x, 2x)[member]
+            expected = deepcopy(plain(map(copy, pass(again))...))
+            @test k(pass(again)...) == expected
+        end
         k, plain = prepare_nonallocating(HA_COLUMNS, L), prepare(HA_COLUMNS)
         again = k(L)
         saved, expected = copy(again), plain(copy(again))
@@ -235,6 +271,11 @@ ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
         end
         # `copy(x)` keeps its buffer. The array of the loop does not.
         @test ha_buffers(k) == 1
+
+        plain, k = prepare(HA_ITERATED), prepare_nonallocating(HA_ITERATED, L, x, 3)
+        for (point, n) in ((x, 3), (2x, 4), (x, 0), (x, 1), (-x, 3))
+            @test k(L, point, n) == plain(L, point, n)
+        end
 
         k = prepare_nonallocating(HA_KEEPING, x)
         @test ha_buffers(k) == 1
