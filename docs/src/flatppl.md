@@ -65,6 +65,10 @@ Repeated indices select repeated rows. Supply one-based integer
 positions after resolving any labels against the declared axis.
 Within a plate, `A[i, :] .* B[j, :]` keeps the two indices independent.
 The matrices may have different row counts and must have equal widths.
+When the plan assembles these rows into a matrix, RK checks the declared
+row count and width against the plate length and the selected rows.
+FlatPPL already represents the rows as a matrix, so subsequent operations
+use that same expression.
 To select one column, use `view(tau, :, k)` with a one-based integer
 `k`. The result is a vector with one element per row.
 

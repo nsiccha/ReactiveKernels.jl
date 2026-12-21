@@ -744,4 +744,37 @@ end
     end
 end
 
+@kernel assembled(A, ga, B, gb, width, nrows, j) = begin
+    rows = plate(ga, gb) do i, l
+        A[i, :] .* B[l, :]
+    end
+    M = RK._stack_rows(rows, width, nrows)
+    col = view(M, :, j)
+end
+@kernel restack(A, ga, width, nrows) = M = RK._stack_rows(A[ga, :], width, nrows)
+
+@testset "A matrix assembled from plate rows retains both declared axes" begin
+    for (m, n, width, nrows, j) in ((1, 4, 1, 7, 1), (3, 5, 4, 23, 3))
+        A = reshape(sin.(1:m*width), m, width)
+        B = reshape(cos.(1:n*width), n, width)
+        ga = mod1.(1:nrows, m)
+        gb = mod1.(3 .- (1:nrows), n - 1)
+        data = (; A, ga, B, gb, width, nrows, j)
+        matrix = RK.flatppl_source(assembled, data; want=:M)
+        @test matrix.dims == (nrows, width)
+        @test endswith(matrix.text, "= (port1[port2, :] .* port3[port4, :])")
+        src = RK.flatppl_source(assembled, data; want=:col)
+        @test src.dims == (nrows,)
+        @test src.text == "kernel(port1, port2, port3, port4, port5, port6, port7) = (port1[port2, :] .* port3[port4, :])[:, port7]"
+        @test RK.prepare(assembled; want=:col)(values(data)...) == A[ga,j] .* B[gb,j]
+        emit(d) = RK.flatppl_source(assembled, d; want=:col)
+        @test_throws "row width" emit((; data..., width=width+1))
+        @test_throws "row count" emit((; data..., nrows=nrows+1))
+        @test_throws "row count" emit((; data..., nrows=Float64(nrows)))
+        @test_throws "column index outside" emit((; data..., j=width+1))
+        # Indexing by a vector already returns a matrix in Julia.
+        @test_throws "expected a plate of rows" RK.flatppl_source(restack, (; A, ga, width, nrows))
+    end
+end
+
 end
