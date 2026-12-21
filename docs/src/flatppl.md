@@ -25,13 +25,11 @@ Insert `src.text` once in the FlatPPL program. Reserve `predict` and the
 corresponding FlatPPL expressions as trusted strings. RK uses `src.inputs`
 to put the arguments in plan order.
 
-Give RK all original inputs in their native Julia types. For example,
-a plan may check a vector of string labels even when its predictor
-reads only resolved integer positions and effects. RK runs the
-original checks and lists only the value inputs in `src.inputs`.
-Use that list when binding the target. An incorrect label type still
-fails, and live string operations remain unsupported. When no value
-inputs remain, `src((;))` returns the name of a value binding.
+Give RK all original Julia inputs, including labels used only in checks.
+RK verifies declared argument types even for intermediate results.
+Other checks require actual values. Incorrect label types fail and
+live string operations remain unsupported. Bind only the inputs in
+`src.inputs`. If this list is empty, `src((;))` names a value binding.
 
 ```@example flatppl
 call = src((group="bound.group", x="point.x"))
@@ -42,6 +40,7 @@ println(call)
 ## Rebind the inputs
 
 Supply `Float64` or `Int` scalars and nonempty vectors of those types.
+Bind a scalar `Bool` as `booleans` for eager `ifelse(flag, x, y)`.
 Pass the actual index data so the emitter can check one-based bounds.
 For real-valued draws it needs their types and shapes. Emit again on
 each new binding. Changing the number of rows leaves this function
@@ -59,16 +58,12 @@ and a `Vector{Float64}` with one entry per column. RK keeps the matrix
 product in the target. JSON matrix data must be nested by row.
 
 Select a row with `tau[r, :]`. A plate returning `tau[group[i], :]`
-returns a rectangular array in FlatPPL, with one row per cell and
-one column per column of `tau`. The result's `dims` gives both sizes.
-Repeated indices select repeated rows. Supply one-based integer
-positions after resolving any labels against the declared axis.
-Within a plate, `A[i, :] .* B[j, :]` keeps the two indices independent.
-The matrices may have different row counts and must have equal widths.
-When the plan assembles these rows into a matrix, RK checks the declared
-row count and width against the plate length and the selected rows.
-FlatPPL already represents the rows as a matrix, so subsequent operations
-use that same expression.
+produces a matrix with one row per cell, including repeats. Resolve
+labels against the declared axis and supply one-based positions.
+Within a plate, `A[i, :] .* B[j, :]` uses independent indices. The
+matrices must have equal widths but may have different row counts.
+RK checks the declared matrix dimensions against the plate length
+and row width. The result's `dims` gives both sizes.
 To select one column, use `tau[:, k]`, `getindex(tau, :, k)` or
 `view(tau, :, k)` with a one-based integer `k`. Each returns one
 element per row. RK uses the Julia type of the copied column or the
@@ -98,15 +93,16 @@ For a vector of scales, select the scalar explicitly, for example
 `A .* tau[1]`. You can supply `A` directly as a `Matrix{Float64}` at
 the plan's input boundary or form it with `reshape` in the kernel.
 
-An elementwise plate pairs matrix entries by row and column. It
-retains both axes, including a single row or column. The matrices
-can mix direct inputs and reshaped vectors. All matrices iterated
-by the plate must have the same shape. A vector with the same
-number of entries has a different axis and cannot be paired directly.
+An elementwise plate can mix input and reshaped matrices. Both axes
+must match, including singleton dimensions. A vector of equal length
+has a different axis and cannot be paired directly.
 
 RK reads ordinary helpers from the selected Julia method. An array
 argument selects the whole-array method in a call and the element
 method in a broadcast.
+A helper can square a real scalar with `x^2`. For a coefficient vector
+such as `vcat(intercept, slopes)`, supply real scalars and real vectors
+in the order of the design matrix columns.
 Helpers built with `compile_helper` can also capture real values. For each
 `field => value` in `src.constants`, add a real field of that name and
 value to the program's `bound` data record. Use the constants returned
@@ -198,3 +194,16 @@ cell lengths. The result is a single vector in cell order, so repeated
 positions stay repeated. A pointwise plate can also read a scalar per
 cell and sum the results within each cell. Rebind for every data set
 to check the shapes, ordering and local indices again.
+
+For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
+`length.(shapes)` as a column of nonnegative integers in the target.
+These zeros describe the ranks. Each selected block must hold one
+value. An application whose callable returns the first element for
+`Tuple{}` and the vector for `Tuple{Int}` can use
+`ReactiveKernels._FlatPPL.cell_block` in its callable hook.
+
+Within a cell, `a .* exp.(b)` can precede a local gather. The selected
+vectors must have the same length within that cell. Their block numbers
+and offsets can differ. The result uses the same local positions in
+each vector and preserves repeated positions. When indexing whole cells
+of this result, keep every cell in order.

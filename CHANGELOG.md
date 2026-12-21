@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.215
+
+- FlatPPL checks authored argument types on intermediate results. It
+  supports mixed real scalar and vector `vcat`, literal squares in Julia
+  helpers and scalar Boolean inputs for eager `ifelse`.
+- Cell plates can select scalar blocks and gather from equal-length
+  vectors combined with `.*` and `exp.`. Each operand keeps its own
+  block offsets and selectors.
+
 ## 0.2.214
 
 - FlatPPL can gather local indices from packed vector blocks, add aligned
