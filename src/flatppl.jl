@@ -23,17 +23,24 @@ end
 
 """
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
+    ReactiveKernels.flatppl_segments(groups::Vector{Vector{Int}})
 
 Pack a column of vectors for a FlatPPL plate that sums each cell.
 Supply the returned `values`, `starts` and `ends` arrays as the fields
 of a single record argument. Each empty cell contributes the additive
 identity. The outer column must contain at least one cell.
+
+Integer index vectors must have at least one entry in every cell.
+The integer record also contains `cells`, the one-based cell of each
+entry in `values`. Unlike a sum, a gather has no neutral padding index.
 """
-function flatppl_segments(groups::Vector{Vector{Float64}})
+function flatppl_segments(groups::Union{Vector{Vector{Float64}},Vector{Vector{Int}}})
     isempty(groups) && throw(ArgumentError("FlatPPL kernel: empty outer column"))
-    values, starts, ends = Float64[], Int[], Int[]
+    T = eltype(eltype(groups))
+    values, starts, ends = T[], Int[], Int[]
     for xs in groups
         if isempty(xs)
+            T === Float64 || throw(ArgumentError("FlatPPL kernel: empty index cell"))
             push!(values, 0.0)
         else
             append!(values, xs)
@@ -44,7 +51,8 @@ function flatppl_segments(groups::Vector{Vector{Float64}})
         end
         push!(ends, length(values))
     end
-    (; values, starts, ends)
+    T === Float64 && return (; values, starts, ends)
+    (; values, starts, ends, cells=cumsum(starts))
 end
 
 module _FlatPPL
@@ -210,16 +218,16 @@ function items(x)
         unsupported("ragged columns require a per-cell sum")
     SegmentItems(x, "data.values[i]")
 end
-function sum!(ctx, values::SegmentItems)
+function segment_sum!(ctx, x, item, data)
     step = "$(ctx.name)_sum$(length(ctx.definitions)+1)"
     # Both carry values are valid scalars. A new segment discards the
     # old carry before adding its first value.
     push!(ctx.definitions,
-          "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + $(values.item)")
-    x = values.column
-    code = "scan($step, 0.0, indicesof($x.values), $x)[$x.ends]"
+          "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + $item")
+    code = "scan($step, 0.0, indicesof($x.values), $data)[$x.ends]"
     Term(code, Float64, x.n, nothing, true)
 end
+sum!(ctx, x::SegmentItems) = segment_sum!(ctx, x.column, x.item, x.column)
 sum!(ctx, x::MatrixTerm) =
     x.packed === nothing ? Term("sum($x)", Float64) : sum!(ctx, x.packed.values)
 function sum!(ctx, x)
@@ -227,6 +235,8 @@ function sum!(ctx, x)
     x.element === Float64 && x.n !== nothing && !x.mapped || unsupported("sum domain")
     Term("sum($x)", Float64)
 end
+
+include("flatppl_cells.jl")
 
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
@@ -345,6 +355,17 @@ function call!(ctx, f, args; broadcast=false)
         value === nothing || return value
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    if any(x -> x isa CellOperand, args)
+        return cell_call!(ctx, f, args, broadcast)
+    end
+    if !broadcast && !isempty(args)
+        x = first(args)
+        if x isa Term && x.element === Vector{Float64} && !x.mapped
+            f === vec && length(args) == 1 && return x
+            (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&
+                return read_index(ctx, args...)
+        end
+    end
     if f === reshape && !broadcast
         length(args) == 3 || unsupported("expected two reshape dimensions")
         return packed_matrix(args...)
@@ -659,7 +680,7 @@ function expr!(ctx, ex, env, mod, captures)
     elseif Meta.isexpr(ex, :ref, 3)
         return matrix_index(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)
-        return gather(lower.(ex.args)...)
+        return read_index(ctx, lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
         f = lower(first(ex.args))
         if f === (^) && length(ex.args) == 3 && ex.args[3] === 2
@@ -679,7 +700,7 @@ function expr!(ctx, ex, env, mod, captures)
 end
 
 function scan!(ctx, op, step, args)
-    any(x -> x isa Union{Tuple,MatrixTerm}, args) && unsupported("non-vector scan argument")
+    any(x -> x isa Union{Tuple,MatrixTerm,CellOperand}, args) && unsupported("non-vector scan argument")
     RK._scan_has_history(op) && unsupported("scan with arbitrary history")
     shared = RK._scan_shared_parameters(op)
     iterated = setdiff(2:length(args), shared)
@@ -731,6 +752,9 @@ function recipe!(ctx, r, args)
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
+        if any(x -> x isa CellValues && x.mapped, args)
+            return inner_cells!(ctx, r, args, shared)
+        end
         # Keep a column-major vector only when every iterated matrix
         # has one. Otherwise lift all cell operations over both axes.
         grid = nothing
@@ -744,6 +768,13 @@ function recipe!(ctx, r, args)
             packed &= x.packed !== nothing
         end
         cell = map(enumerate(args)) do (j,x)
+            if x isa CellOperand
+                j in shared && return x
+                grid === nothing || unsupported("mixed ragged and matrix plate axes")
+                x isa Union{CellInput,BlockViews,CellValues} && !x.mapped ||
+                    unsupported("invalid ragged plate argument")
+                return map_cells(x, true)
+            end
             if x isa MatrixTerm
                 j in shared && return x
                 packed && return mapped(x.packed.values, true)
@@ -759,8 +790,12 @@ function recipe!(ctx, r, args)
             any(i -> args[i] isa Term && cell[i].mapped, eachindex(args)) &&
                 unsupported("mixed vector and matrix plate axes")
         end
-        n = axis(x for x in cell if x isa Term && x.mapped)
+        n = axis(x for x in cell if x isa Union{Term,CellInput,BlockViews,CellValues} && x.mapped)
         y = only(body!(ctx, RK.plate_body(r), cell))
+        if y isa Union{BlockViews,CellValues}
+            grid === nothing && y.mapped && y.n == n || unsupported("cell result axis")
+            return map_cells(y, false)
+        end
         if y isa SelectedRows
             grid === nothing || unsupported("matrix plate of rows")
             y.mapped && y.rows === n || unsupported("plate row has no matching axis")
@@ -822,6 +857,7 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
             a isa RK.Value || return a
             haskey(inputs, key(a)) && return inputs[key(a)]
             x = values[key(a)]
+            x isa BlockRanges && return x.ranges
             x isa Term && x.n === nothing && x.bounds !== nothing &&
                 first(x.bounds) == last(x.bounds) || unsupported("check on intermediate $(a.name)")
             first(x.bounds)
@@ -858,17 +894,24 @@ function emit(plan::RK.Plan, inputs, name)
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
+           indices=IdDict{Term,Vector{Int}}(), lengths=IdDict{Term,Vector{Int}}(),
            offsets=IdDict{Term,Tuple{Function,Term,Term}}())
     have, bound, checks = bind_inputs(plan, inputs)
     names = Symbol[v.name for v in have]
     params = map(enumerate(names)) do (j, port)
-        input("port$j", inputs[port])
+        x = inputs[port]
+        param = input("port$j", x)
+        x isa Vector{Int} && (ctx.indices[param] = x)
+        x isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(x))
+        param
     end
     result = only(body!(ctx, plan, params; inputs=bound, have, checks))
     dims = if result isa MatrixTerm
         (result.rows, result.cols)
     elseif result isa SelectedRows
         (result.rows, result.cols)
+    elseif result isa CellValues && !result.mapped
+        (sum(length, result.layout.data),)
     elseif result isa Term && result.element in (Int, Float64)
         result.n === nothing ? () : (result.n,)
     else
@@ -926,8 +969,11 @@ plates and scalar scans over equally long sequences. A scan must output
 its next state. Nested calls retain their argument type checks.
 For a per-cell sum, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
-products, sums or differences within the same vector. Inlined child
-calls retain their local bindings. An equality guard can select between
+products, sums or differences within the same vector. For a plate
+of local gathers from packed vector blocks, bind the integer index
+column with `flatppl_segments` too. Every index cell must be nonempty.
+A vector result from each such cell is concatenated in cell order.
+Inlined child calls retain their local bindings. An equality guard can select between
 existing real values. Branches with deferred computations and empty
 scans are unsupported. The caller supplies data, distributions and queries.
 """

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.43
+
+- `flatppl_law` accepts a `ports` tuple for a Poisson log rate or a
+  Bernoulli or Binomial logit. The scalar constructor applies the inverse
+  link once, including inside a broadcast.
+
 ## 0.1.42
 
 - `flatppl_law` preserves the positive support of vector Exponential,

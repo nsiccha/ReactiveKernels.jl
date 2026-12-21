@@ -1,0 +1,168 @@
+# Cell-local vector gathers. Keep the matrix-free index calculation in
+# the target and use the original integer columns only to check bounds.
+abstract type CellOperand end
+
+struct CellInput{T} <: CellOperand
+    code::String
+    data::Vector{T}
+    n::Int
+    mapped::Bool
+end
+Base.print(io::IO, x::CellInput) = print(io, x.code)
+function input(code, data::Union{Vector{Vector{Int}},Vector{Tuple{Int}}})
+    isempty(data) && unsupported("empty outer column")
+    data isa Vector{Vector{Int}} && any(isempty, data) && unsupported("empty index cell")
+    CellInput(code, data, length(data), false)
+end
+map_cells(x::CellInput, flag) = CellInput(x.code, x.data, x.n, flag)
+contract_type(x::CellInput{T}) where {T} = x.mapped ? T : Vector{T}
+
+# A package that constructs the consecutive ranges offsets[j]+1:offsets[j+1]
+# can expose its callable by dispatch through _flatppl_function_call.
+struct BlockRanges <: CellOperand
+    offsets::Term
+    ranges::Vector{UnitRange{Int}}
+end
+function block_ranges(ctx, offsets)
+    offsets isa Term && !offsets.mapped || unsupported("expected a vector of offsets")
+    data = bound_indices(ctx, offsets)
+    length(data) >= 2 && first(data) == 0 && issorted(data) && data[end-1] < typemax(Int) ||
+        unsupported("invalid block offsets")
+    BlockRanges(offsets, [(data[i]+1):data[i+1] for i in 1:length(data)-1])
+end
+function bound_indices(ctx, i)
+    i isa Term && i.element === Int && i.n !== nothing || unsupported("expected an index column")
+    raw = get(ctx.indices, mapped(i,false), nothing)
+    raw === nothing && unsupported("expected bound integer indices")
+    raw
+end
+
+struct BlockSelection <: CellOperand
+    blocks::BlockRanges
+    index::Term
+    ids::Vector{Int}
+end
+struct BlockViews <: CellOperand
+    source::Term
+    selection::BlockSelection
+    n::Int
+    mapped::Bool
+end
+map_cells(x::BlockViews, flag) = BlockViews(x.source, x.selection, x.n, flag)
+function select_blocks(ctx, i, data)
+    i isa Term && i.mapped || unsupported("expected a mapped block index")
+    ids = bound_indices(ctx, i)
+    all(j -> checkbounds(Bool, data, j), ids) || unsupported("index outside block table")
+    ids
+end
+
+struct BlockShapes <: CellOperand
+    widths::Vector{Int}
+end
+# A vector-valued block uses only the one-dimensional shape method.
+function cell_vector(x, dims)
+    x isa BlockViews && x.mapped && dims isa BlockShapes ||
+        unsupported("expected a vector block and one-dimensional shapes")
+    sel = x.selection
+    dims.widths == length.(sel.blocks.ranges[sel.ids]) || unsupported("block shape mismatch")
+    x
+end
+
+# The flat expression is a vector in cell order. Its index column supplies
+# the per-observation cell IDs and the scan boundaries for per-cell sums.
+struct CellValues <: CellOperand
+    code::String
+    layout::CellInput{Vector{Int}}
+    n::Int
+    mapped::Bool
+end
+Base.print(io::IO, x::CellValues) = print(io, x.code)
+map_cells(x::CellValues, flag) = CellValues(x.code, x.layout, x.n, flag)
+contract_type(x::CellValues) = x.mapped ? Vector{Float64} : Vector{Vector{Float64}}
+
+function read_index(ctx, x, i)
+    if x isa BlockRanges
+        return BlockSelection(x, i, select_blocks(ctx, i, x.ranges))
+    elseif x isa CellInput{Tuple{Int}}
+        # Indexing one cell's shape yields an integer, not a shape tuple.
+        x.mapped && unsupported("scalar field of a cell shape")
+        ids = select_blocks(ctx, i, x.data)
+        return BlockShapes(first.(x.data[ids]))
+    elseif x isa CellInput || (x isa Term && x.element === Vector{Float64})
+        # The source accesses an entire column in cell order. Arbitrary
+        # permutations require a second gather of the segment boundaries.
+        !x.mapped && i isa Term && i.mapped &&
+            bound_indices(ctx, i) == Base.OneTo(x.n) || unsupported("ragged gather needs cell order")
+        return x isa CellInput ? map_cells(x,true) : mapped(x,true)
+    elseif x isa BlockViews && i isa CellInput{Vector{Int}}
+        x.mapped && i.mapped && x.n == i.n || unsupported("incompatible cell axes")
+        sel = x.selection
+        for (id, group) in zip(sel.ids, i.data)
+            width = length(sel.blocks.ranges[id])
+            all(j -> 1 <= j <= width, group) || unsupported("index outside local block")
+        end
+        positions = "$(sel.blocks.offsets)[$(sel.index)[$i.cells]] .+ $i.values"
+        return CellValues("$(x.source)[$positions]", i, i.n, true)
+    end
+    (x isa CellOperand || i isa CellOperand) && unsupported("unsupported cell index")
+    gather(x, i)
+end
+
+function aligned_values(ctx, layout, x)
+    x isa Term && x.mapped && x.element === Vector{Float64} &&
+        get(ctx.lengths, mapped(x,false), nothing) == length.(layout.data) ||
+        unsupported("unaligned ragged inputs")
+    "$x.values"
+end
+
+function cell_call!(ctx, f, args, broadcast)
+    if !broadcast
+        f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
+            return only(args)
+        (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&
+            return read_index(ctx, args...)
+        if f === view && length(args) == 2 && args[2] isa BlockSelection
+            x, sel = args
+            x isa Term && x.element === Float64 && !x.mapped &&
+                x.n == last(last(sel.blocks.ranges)) || unsupported("packed block length")
+            return BlockViews(x, sel, sel.index.n, true)
+        end
+        if f === sum && length(args) == 1 && only(args) isa CellValues
+            x = only(args)
+            x.mapped || unsupported("expected a sum within a cell")
+            layout = x.layout
+            data = "record(starts = $layout.starts, values = $(x.code))"
+            return segment_sum!(ctx, layout, "data.values[i]", data)
+        end
+    elseif f === (+) && length(args) == 2 && first(args) isa CellValues
+        x, y = args
+        x.mapped || unsupported("expected cell-local values")
+        rhs = aligned_values(ctx, x.layout, y)
+        return CellValues("($(x.code) .+ $rhs)", x.layout, x.n, true)
+    end
+    unsupported("operation $f on ragged cells")
+end
+
+# Map each cell's scalar operands to its own rows. Lower the pointwise
+# program once. Its checks and branch restrictions apply unchanged.
+function inner_cells!(ctx, r, args, shared)
+    isempty(shared) || unsupported("shared inner plate operand")
+    x = first(a for a in args if a isa CellValues)
+    layout = x.layout
+    n = sum(length, layout.data)
+    cell = map(args) do a
+        code = if a isa CellValues
+            a.mapped && a.layout === layout || unsupported("different cell layouts")
+            a.code
+        elseif a isa Term && a.mapped && a.element === Float64 && a.n == x.n
+            "$a[$layout.cells]"
+        else
+            aligned_values(ctx, layout, a)
+        end
+        Term(code, Float64, n, nothing, true)
+    end
+    y = only(body!(ctx, RK.plate_body(r), cell))
+    y isa Term && y.mapped && y.n == n && y.element === Float64 ||
+        unsupported("ragged inner result axis")
+    CellValues(y.code, layout, x.n, true)
+end
