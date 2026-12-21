@@ -63,6 +63,8 @@ returns a rectangular array in FlatPPL, with one row per cell and
 one column per column of `tau`. The result's `dims` gives both sizes.
 Repeated indices select repeated rows. Supply one-based integer
 positions after resolving any labels against the declared axis.
+Within a plate, `A[i, :] .* B[j, :]` keeps the two indices independent.
+The matrices may have different row counts and must have equal widths.
 To select one column, use `view(tau, :, k)` with a one-based integer
 `k`. The result is a vector with one element per row.
 
@@ -120,8 +122,17 @@ previous input with `x[t - 1]` if iteration starts at two.
 
 A plate or scan can call a typed kernel. RK checks the declared types
 of its arguments, including unused ones. Each mapped column supplies
-one element to the call. Lazy branches, recursive helpers and empty
-scans are unsupported.
+one element to the call. A child inlined in a `let` block retains
+its argument checks and local names. Its typed locals must already
+have compatible values. Implicit conversions are unsupported.
+
+An expression such as `(x - m) / (s == 0 && x == m ? 1.0 : s)`
+selects the denominator before division. Here both alternatives are
+available values. The supported comparisons are `==` and `!=` on
+real values, including comparison to zero. A branch that needs to
+defer a calculation or an array access remains unsupported. Supply
+valid arguments to mathematical functions, including positive values
+for a finite logarithm. Recursive helpers and empty scans are unsupported.
 
 For a plate that sums one vector per cell, pass the original column of
 vectors to `flatppl_source`. Use `flatppl_segments` to pack that same

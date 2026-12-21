@@ -116,17 +116,19 @@ stack_columns(x, rows, m, k, T) =
 # Each cell selecting an entire row produces a vector. Keep this
 # distinct from a matrix input until the caller requests the result.
 struct SelectedRows
-    matrix::MatrixTerm
-    index::Term
+    code::String
+    rows::Int
+    cols::Int
+    mapped::Bool
 end
-Base.print(io::IO, x::SelectedRows) = print(io, x.matrix, "[", x.index, ", :]")
+Base.print(io::IO, x::SelectedRows) = print(io, x.code)
 
 function select_rows(x, i, cols)
     x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
         i.bounds !== nothing || unsupported("expected a matrix row selection")
     1 <= first(i.bounds) <= last(i.bounds) <= x.rows || unsupported("row index outside $x")
     i.n === nothing && return Term("$x[$i, :]", Float64, x.cols)
-    SelectedRows(x, i)
+    SelectedRows("$x[$i, :]", i.n, x.cols, i.mapped)
 end
 
 function column_view(x, rows, i)
@@ -215,7 +217,7 @@ end
 
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
-function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE)
+function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing)
     # Split operations retain the complete computation in their call field,
     # just as for _cpp_source_operation. Leave splitting to the target.
     f isa Union{RK._KernelSplit,RK._KernelReduction} && (f = f.call)
@@ -225,7 +227,8 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE)
     names, body, captures = RK._translation_op_body(f, source)
     length(names) == length(args) || unsupported("source arity")
     env = Dict{Symbol,Any}(zip(names, args))
-    expr!(ctx, body, env, RK._kernel_endpoint_source_module(f), captures)
+    mod === nothing && (mod = RK._kernel_endpoint_source_module(f))
+    expr!(ctx, body, env, mod, captures)
 end
 
 function helper_source(f, types)
@@ -319,6 +322,10 @@ function call!(ctx, f, args; broadcast=false)
         length(kernel.plan.want) == 1 || unsupported("prepared kernel needs one output")
         return only(body!(ctx, kernel.plan, args))
     end
+    if f isa RK._KernelSourceOp
+        broadcast && unsupported("broadcast of an inlined operation")
+        return source!(ctx, f.f, args, f.source; mod=RK._kernel_endpoint_source_module(f))
+    end
     f isa RK._KernelSource && return source!(ctx, f, args)
     if !broadcast
         value = _flatppl_function_call(ctx, f, args)
@@ -335,7 +342,14 @@ function call!(ctx, f, args; broadcast=false)
             f in (getindex, RK._readonly_gather) || unsupported("tuple operation $f")
         return gather(args...)
     end
-    any(x -> x isa SelectedRows, args) && unsupported("operation on selected rows")
+    if any(x -> x isa SelectedRows, args)
+        broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2 &&
+            all(x -> x isa SelectedRows && x.mapped, args) ||
+            unsupported("operation on selected rows")
+        a, b = args
+        a.rows == b.rows && a.cols == b.cols || unsupported("unequal selected row axes")
+        return SelectedRows("($a .* $b)", a.rows, a.cols, true)
+    end
     if any(x -> x isa MatrixTerm, args)
         if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
             a, b = args
@@ -472,15 +486,121 @@ function scalar!(ctx, f, args)
         f === (-) && length(args) == 1 && return Term("(-$(only(args)))", Float64, n)
         length(args) == 2 || unsupported("arity of $f")
         return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
-    elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt) && only(args).element === Float64
+    elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt, log) && only(args).element === Float64
         return Term("$f$dot($(only(args)))", Float64, n)
     end
     helper!(ctx, f, args)
 end
 
+# A deferred child call is a let with argument bindings, checks, and
+# the child's operations in order. Only translate straight-line locals.
+function scoped!(ctx, bindings, body, outer, mod, captures)
+    env = copy(outer)
+    function value(ex)
+        isempty(RK._kernel_scope_assignments!(Set{Symbol}(), ex)) ||
+            unsupported("nested assignment in let")
+        expr!(ctx, ex, env, mod, captures)
+    end
+    for b in (Meta.isexpr(bindings, :block) ? bindings.args : (bindings,))
+        b isa LineNumberNode && continue
+        Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || unsupported("let binding")
+        # A binding reads the previous scope before it shadows the name.
+        env[b.args[1]] = value(b.args[2])
+    end
+    lines = Meta.isexpr(body, :block) ? body.args : (body,)
+    # A local read before its assignment must not resolve to a global.
+    for name in RK._kernel_scope_assignments!(Set{Symbol}(), body)
+        haskey(env, name) && unsupported("reassignment of $name in let")
+        env[name] = nothing
+    end
+    declarations = Dict{Symbol,Type}()
+    result = nothing
+    for line in lines
+        line isa LineNumberNode && continue
+        if Meta.isexpr(line, :local, 1)
+            decl = only(line.args)
+            Meta.isexpr(decl, :(::), 2) && decl.args[1] isa Symbol &&
+                decl.args[2] isa Type || unsupported("local declaration in let")
+            name, T = decl.args
+            env[name] === nothing && !haskey(declarations, name) ||
+                unsupported("repeated declaration of $name in let")
+            declarations[name] = T
+            result = nothing
+        elseif Meta.isexpr(line, :(=), 2) && line.args[1] isa Symbol
+            name, rhs = line.args
+            env[name] === nothing || unsupported("reassignment of $name in let")
+            result = value(rhs)
+            if haskey(declarations, name)
+                contract_type(result) <: declarations[name] ||
+                    unsupported("local conversion of $name in let")
+            end
+            env[name] = result
+        elseif Meta.isexpr(line, :call) && first(line.args) === GlobalRef(RK, :_input_check)
+            check = line.args[2]
+            check isa QuoteNode && RK._authored_check(check.value) ||
+                unsupported("non-authored check in let")
+            check_contract(check.value, value.(line.args[3:end]))
+            result = nothing
+        else
+            result = value(line)
+        end
+    end
+    result === nothing && unsupported("let without a value")
+    result
+end
+
+# Selection is safe only between values already in scope. Never descend
+# into an untaken expression to synthesize its value. A short-circuit
+# comparison may likewise read only existing numbers or literals.
+function select!(lower, env, condition, yes, no)
+    function operand(ex)
+        if Meta.isexpr(ex, :block)
+            lines = filter(x -> !(x isa LineNumberNode), ex.args)
+            length(lines) == 1 || unsupported("lazy branch")
+            return operand(only(lines))
+        end
+        ex isa Float64 || ex === 0 || (ex isa Symbol && haskey(env, ex)) ||
+            unsupported("lazy branch")
+        x = lower(ex)
+        x isa Term && (x.n === nothing || x.mapped) &&
+            (x.element === Float64 || ex === 0) || unsupported("branch operand")
+        x
+    end
+    function compare(ex)
+        Meta.isexpr(ex, :call, 3) || unsupported("branch comparison")
+        f = lower(ex.args[1])
+        f === (==) || f === (!=) || unsupported("branch comparison")
+        a, b = operand.(ex.args[2:3])
+        n = axis((a,b))
+        dot = n === nothing ? "" : "."
+        # FlatPPL equality accepts discrete values. The two ordered
+        # comparisons also give false if either real operand is NaN.
+        eq = "(($a $dot<= $b) $dot&& ($b $dot<= $a))"
+        Term(f === (==) ? eq : "($(dot)!$eq)", Bool, n)
+    end
+    c = if Meta.isexpr(condition, :&&, 2)
+        a, b = compare.(condition.args)
+        n = axis((a,b))
+        op = n === nothing ? "&&" : ".&&"
+        Term("($a $op $b)", Bool, n)
+    else
+        compare(condition)
+    end
+    a, b = operand(yes), operand(no)
+    a.element === b.element === Float64 || unsupported("non-real selection")
+    n = axis((c,a,b))
+    dot = n === nothing ? "" : "."
+    Term("ifelse$dot($c, $a, $b)", Float64, n, nothing, n !== nothing)
+end
+
 function expr!(ctx, ex, env, mod, captures)
-    ex isa Symbol && haskey(env, ex) && return env[ex]
+    if ex isa Symbol && haskey(env, ex)
+        env[ex] === nothing && unsupported("uninitialized local $ex")
+        return env[ex]
+    end
+    Meta.isexpr(ex, :let, 2) && return scoped!(ctx, ex.args..., env, mod, captures)
     ex isa QuoteNode && ex.value isa Symbol && return ex.value
+    ex isa QuoteNode && ex.value isa RK._KernelSourceOp && return ex.value
     ex isa QuoteNode && return expr!(ctx, ex.value, env, mod, captures)
     ex isa Float64 && return constant!(ctx, ex)
     # Literal structural indices, e.g. a first element or a lag-one start.
@@ -499,7 +619,9 @@ function expr!(ctx, ex, env, mod, captures)
         return expr!(ctx, v, env, mod, captures)
     end
     lower(x) = expr!(ctx, x, env, mod, captures)
-    if Meta.isexpr(ex, :block)
+    if Meta.isexpr(ex, :if, 3)
+        return select!(lower, env, ex.args...)
+    elseif Meta.isexpr(ex, :block)
         result = nothing
         for line in ex.args
             line isa LineNumberNode && continue
@@ -522,7 +644,17 @@ function expr!(ctx, ex, env, mod, captures)
     elseif Meta.isexpr(ex, :ref, 2)
         return gather(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
-        return call!(ctx, lower(first(ex.args)), lower.(ex.args[2:end]))
+        f = lower(first(ex.args))
+        if f === (^) && length(ex.args) == 3 && ex.args[3] === 2
+            x = lower(ex.args[2])
+            x isa Term && x.element === Float64 && (x.n === nothing || x.mapped) ||
+                unsupported("non-real square")
+            return call!(ctx, *, (x,x))
+        elseif (f === RK._native_mul || f === (*)) && length(ex.args) == 3 &&
+               ex.args[2] === 2 && ex.args[3] === GlobalRef(Base.MathConstants, :π)
+            return constant!(ctx, 2π)
+        end
+        return call!(ctx, f, lower.(ex.args[2:end]))
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
         return call!(ctx, lower(first(ex.args)), lower.(ex.args[2].args); broadcast=true)
     end
@@ -614,8 +746,8 @@ function recipe!(ctx, r, args)
         y = only(body!(ctx, RK.plate_body(r), cell))
         if y isa SelectedRows
             grid === nothing || unsupported("matrix plate of rows")
-            y.index.mapped && y.index.n === n || unsupported("plate row has no matching axis")
-            return SelectedRows(y.matrix, mapped(y.index, false))
+            y.mapped && y.rows === n || unsupported("plate row has no matching axis")
+            return SelectedRows(y.code, y.rows, y.cols, false)
         end
         y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
         if grid !== nothing
@@ -719,7 +851,7 @@ function emit(plan::RK.Plan, inputs, name)
     dims = if result isa MatrixTerm
         (result.rows, result.cols)
     elseif result isa SelectedRows
-        (result.index.n, result.matrix.cols)
+        (result.rows, result.cols)
     elseif result isa Term && result.element in (Int, Float64)
         result.n === nothing ? () : (result.n,)
     else
@@ -774,8 +906,10 @@ plates and scalar scans over equally long sequences. A scan must output
 its next state. Nested calls retain their argument type checks.
 For a per-cell sum, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
-products, sums or differences within the same vector. Lazy branches
-and empty scans are unsupported. The caller supplies data, distributions and queries.
+products, sums or differences within the same vector. Inlined child
+calls retain their local bindings. An equality guard can select between
+existing real values. Branches with deferred computations and empty
+scans are unsupported. The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
                         want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)
