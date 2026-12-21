@@ -1869,9 +1869,8 @@ function _cell_value_types(p::Plan; argument_types = nothing,
         if form === nothing
             form = _cell_arithmetic_form(r, inputs; outlined = r.id in outlined)
             form === nothing &&
-                (form = _cell_helper_form(r, inputs; outlined = r.id in outlined))
-            form === nothing &&
-                (form = _cell_position_form(r, inputs; outlined = r.id in outlined))
+                (form = _cell_helper_form(r, inputs; outlined = r.id in outlined,
+                    is_bound = j -> canon_id(p.graph, r.inputs[j].id) in bound))
             form === nothing && (form = _cell_vec_form(r, inputs; outlined = r.id in outlined))
             known[r] = form
         end
