@@ -69,8 +69,10 @@ When the plan assembles these rows into a matrix, RK checks the declared
 row count and width against the plate length and the selected rows.
 FlatPPL already represents the rows as a matrix, so subsequent operations
 use that same expression.
-To select one column, use `view(tau, :, k)` with a one-based integer
-`k`. The result is a vector with one element per row.
+To select one column, use `tau[:, k]`, `getindex(tau, :, k)` or
+`view(tau, :, k)` with a one-based integer `k`. Each returns one
+element per row. RK uses the Julia type of the copied column or the
+view when selecting a helper method.
 
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions

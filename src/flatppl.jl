@@ -123,7 +123,8 @@ struct SelectedRows
 end
 Base.print(io::IO, x::SelectedRows) = print(io, x.code)
 
-function select_rows(x, i, cols)
+function matrix_index(x, i, cols)
+    i === (:) && return select_column(getindex, x, i, cols)
     x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
         i.bounds !== nothing || unsupported("expected a matrix row selection")
     1 <= first(i.bounds) <= last(i.bounds) <= x.rows || unsupported("row index outside $x")
@@ -141,11 +142,13 @@ function stack_rows(rows, width, nrows)
     MatrixTerm(rows.code, rows.rows, rows.cols, Matrix{Float64}, nothing)
 end
 
-function column_view(x, rows, i)
+function select_column(f, x, rows, i)
     x isa MatrixTerm && rows === (:) && i isa Term && i.element === Int &&
-        i.n === nothing && i.bounds !== nothing || unsupported("expected a scalar column view")
+        i.n === nothing && i.bounds !== nothing || unsupported("expected a scalar column index")
     1 <= first(i.bounds) <= last(i.bounds) <= x.cols || unsupported("column index outside $x")
-    T = Base.promote_op(view, x.julia_type, Colon, Int)
+    # The target reads the same values. A Julia helper may distinguish a
+    # copied column from a view when selecting its method.
+    T = Base.promote_op(f, x.julia_type, Colon, Int)
     Term("$x[:, $i]", Float64, x.rows, nothing, false, T)
 end
 
@@ -386,8 +389,8 @@ function call!(ctx, f, args; broadcast=false)
                 return Term(v.code, Float64, v.n, nothing, false, Base.promote_op(vec, x.julia_type))
             end
         end
-        f === getindex && length(args) == 3 && return select_rows(args...)
-        f === view && length(args) == 3 && return column_view(args...)
+        f === getindex && length(args) == 3 && return matrix_index(args...)
+        f === view && length(args) == 3 && return select_column(view, args...)
         if f === (*) || f === RK._native_mul
             length(args) == 2 || unsupported("matrix product arity")
             a, b = args
@@ -654,7 +657,7 @@ function expr!(ctx, ex, env, mod, captures)
         x isa Term && x.n === nothing || unsupported("vector of vectors")
         return Term("[$x]", x.element, 1, x.bounds)
     elseif Meta.isexpr(ex, :ref, 3)
-        return select_rows(lower.(ex.args)...)
+        return matrix_index(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)
         return gather(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
@@ -895,7 +898,8 @@ selects a row, the target returns a rectangular array with one row per
 cell. Its `dims` gives the number of cells and the width of each row.
 When a plan assembles these rows into a matrix, both declared sizes
 must match at binding time.
-`view(tau, :, k)` with a scalar integer selects a column.
+`tau[:, k]` and `view(tau, :, k)` select a column with a scalar integer.
+Julia helpers dispatch on a copy or a view respectively.
 Use `reshape(v, rows, cols)` to read a real vector or packed view as
 a matrix in column-major order. Both dimensions must be positive and
 their product must equal the vector length at binding time.

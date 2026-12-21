@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.212
+
+- `ReactiveKernels.flatppl_source` accepts `A[:, k]` and
+  `getindex(A, :, k)` for a checked scalar column index. A Julia helper
+  receiving the column selects its method for a copy. Passing
+  `view(A, :, k)` still selects the method for a view.
+
 ## 0.2.211
 
 - `ReactiveKernels.flatppl_source` checks the declared row count and
