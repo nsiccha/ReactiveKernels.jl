@@ -272,6 +272,31 @@ end
 # requests the ordinary source reader.
 _flatppl_function_call(ctx, f, args) = nothing
 
+# Use only checked operands of the two ends of the same range. Equality
+# of the values at this binding does not establish a common start.
+function packed_extent(ctx, start, stop)
+    last_op = get(ctx.offsets, stop, nothing)
+    last_op === nothing && return nothing
+    op, a, b = last_op
+    op === (+) || return nothing
+    one = Term("1", Int, nothing, (1, 1))
+    # start : (start + (n - 1))
+    shortened = get(ctx.offsets, b, nothing)
+    if a === start && shortened !== nothing && shortened[1] === (-) && shortened[3] === one
+        return shortened[2]
+    end
+    # (offset + 1) : (offset + n)
+    first_op = get(ctx.offsets, start, nothing)
+    first_op === ((+), a, one) && return b
+    # A literal offset plus one can already be folded into the start.
+    lo = first(start.bounds)
+    if start === Term(string(lo), Int, nothing, (lo, lo)) &&
+       a === Term(string(lo - 1), Int, nothing, (lo - 1, lo - 1))
+        return b
+    end
+    nothing
+end
+
 function call!(ctx, f, args; broadcast=false)
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return call!(ctx, first(args), args[2:end]; broadcast=true)
@@ -301,6 +326,15 @@ function call!(ctx, f, args; broadcast=false)
     end
     any(x -> x isa SelectedRows, args) && unsupported("operation on selected rows")
     if any(x -> x isa MatrixTerm, args)
+        if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
+            a, b = args
+            mat, value = a isa MatrixTerm ? (a,b) : (b,a)
+            mat.packed !== nothing && value isa Term && value.element === Float64 &&
+                value.n === nothing || unsupported("expected a packed matrix and a real scalar")
+            operands = a isa MatrixTerm ? (mat.packed.values, b) : (a, mat.packed.values)
+            flat = scalar!(ctx, f, operands)
+            return stack_columns(flat, mat.packed.rows, mat.rows, mat.cols, Matrix{Float64})
+        end
         broadcast && unsupported("matrix broadcast")
         if length(args) == 1
             x = only(args)
@@ -356,7 +390,9 @@ function call!(ctx, f, args; broadcast=false)
         lo, hi = first(start.bounds), last(stop.bounds)
         lo >= 1 || unsupported("range must start at a positive index")
         hi >= lo || unsupported("empty scan or plate range")
+        extent = packed_extent(ctx, start, stop)
         code = start.code == "1" ? "indicesof(zeros($stop))" :
+               extent !== nothing ? "(indicesof(zeros($extent)) .+ ($start - 1))" :
                start.code == "2" ? "(indicesof(zeros($stop - 1)) .+ 1)" :
                "(indicesof(zeros($stop - $start + 1)) .+ ($start - 1))"
         return Term(code, Int, hi-lo+1, (lo, hi), false, UnitRange{Int})
@@ -389,7 +425,11 @@ function scalar!(ctx, f, args)
         op = f === (+) ? Base.Checked.checked_add :
              f === (-) ? Base.Checked.checked_sub : Base.Checked.checked_mul
         bounds = extrema(op(i, j) for i in a.bounds for j in b.bounds)
-        return Term("($a $dot$f $b)", Int, n, bounds)
+        result = Term("($a $dot$f $b)", Int, n, bounds)
+        if n === nothing && (f === (+) || f === (-))
+            ctx.offsets[result] = (f, a, b)
+        end
+        return result
     end
     if f === (/) && length(args) == 2 && args[1].element === Float64 &&
        args[2].element === Int && args[2].n === nothing && args[2].bounds !== nothing &&
@@ -608,7 +648,8 @@ end
 function emit(plan::RK.Plan, inputs, name)
     occursin(r"^[A-Za-z][A-Za-z0-9_]*\z", name) || unsupported("invalid name $name")
     length(plan.want) == 1 || unsupported("expected one output")
-    ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[])
+    ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
+           offsets=IdDict{Term,Tuple{Function,Term,Term}}())
     names = Symbol[v.name for v in plan.have]
     params = map(enumerate(names)) do (j, port)
         haskey(inputs, port) || unsupported("missing input $port")
