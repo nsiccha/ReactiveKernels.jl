@@ -292,28 +292,31 @@ function _ad_split_arrange(parts, run, lastread)
     before, inside
 end
 
-# How many operands the piece of `inside` takes: the names it reads that the
-# body binds outside it, or bound before it (`assigned`) when the piece rebinds
-# them, and the table entries it reads.
-function _ad_split_operands(parts, inside, known, assigned)
+# The operands are table entries and names bound outside the piece. A name
+# rebound in the piece counts only if it was assigned before the run began.
+function _ad_split_operands(parts, inside, assigned_at, start)
     reads, binds, slots = Set{Symbol}(), Set{Symbol}(), Set{Expr}()
     for i in inside
         union!(reads, parts[i].reads); union!(binds, parts[i].binds); union!(slots, parts[i].slots)
     end
-    count(name -> name in binds ? name in assigned : name in known, reads) + length(slots)
+    count(name -> name in binds ? get(assigned_at, name, typemax(Int)) < start :
+                                  haskey(assigned_at, name), reads) + length(slots)
 end
 
-# Whether a piece can end with `run`: each name it binds that a later statement
-# reads has been assigned whichever way the run went, and can be returned.
-function _ad_split_can_end(parts, run, assigned, lastread, locals)
-    surely = copy(assigned)
-    foreach(i -> union!(surely, parts[i].assigned), run)
-    all(run) do i
-        parts[i].kind === :load || all(parts[i].binds) do name
-            get(lastread, name, 0) <= last(run) ||
-                name in surely && _ad_split_returnable(locals, name)
+# A piece must keep a local until its last use or, for a returnable value,
+# until it is assigned on every path. Each statement contributes one lower
+# bound on the cut. This avoids copying all earlier bindings at every cut.
+function _ad_split_needed_until(part, assigned_at, lastread, locals)
+    part.kind === :load && return 0
+    needed = 0
+    for name in part.binds
+        stop = get(lastread, name, 0)
+        if _ad_split_returnable(locals, name)
+            stop = min(stop, assigned_at[name])
         end
+        needed = max(needed, stop)
     end
+    needed
 end
 
 # `ast` with runs of its statements as pieces, or `nothing` when fewer than two
@@ -322,14 +325,23 @@ end
 function _ad_split(ast::Expr, statements::Vector{Any}, profile, active, piece_code::Int)
     parts = _ad_split_read(statements, profile, active)
     lastread = Dict{Symbol,Int}()
-    for (i, part) in enumerate(parts), name in part.reads
-        lastread[name] = i
+    # Parameters are available at entry. A conditional assignment alone
+    # introduces a name but never guarantees a value for it.
+    assigned_at = Dict{Symbol,Int}(_program_parameter(arg) => 0 for arg in ast.args[1].args)
+    for (i, part) in enumerate(parts)
+        for name in part.reads
+            lastread[name] = i
+        end
+        for name in part.binds
+            get!(assigned_at, name, typemax(Int))
+        end
+        for name in part.assigned
+            assigned_at[name] = min(get(assigned_at, name, i), i)
+        end
     end
-    assigned = Set{Symbol}(_program_parameter(arg) for arg in ast.args[1].args)
-    known = mapreduce(part -> part.binds, union, parts; init = assigned)
     out = Any[]
     run = Int[]
-    pieces = cut = 0
+    pieces = cut = needed = 0
     # The first `count` pending statements leave as a piece, or as statements
     # of the body when they are not worth one.
     function emit!(count)
@@ -342,18 +354,15 @@ function _ad_split(ast::Expr, statements::Vector{Any}, profile, active, piece_co
         else
             append!(out, Any[parts[i].statement for i in members])
         end
-        foreach(i -> union!(assigned, parts[i].assigned), members)
         cut = 0
     end
-    function leave!(i)
-        push!(out, parts[i].statement)
-        union!(assigned, parts[i].assigned)
-    end
+    leave!(i) = push!(out, parts[i].statement)
     for (i, part) in enumerate(parts)
         if part.kind === :body
             cut > 0 && emit!(cut)
             foreach(leave!, splice!(run, eachindex(run)))
             leave!(i)
+            needed = 0
             continue
         end
         # A piece ends at the cut nearer its aim: before a statement that would
@@ -364,10 +373,12 @@ function _ad_split(ast::Expr, statements::Vector{Any}, profile, active, piece_co
         end
         push!(run, i)
         if cut > 0 && _ad_split_operands(parts, last(_ad_split_arrange(parts, run, lastread)),
-                                         known, assigned) > _PLATE_CALL_MAX_ARGUMENTS
+                                         assigned_at, first(run)) > _PLATE_CALL_MAX_ARGUMENTS
             emit!(cut)
         end
-        _ad_split_can_end(parts, run, assigned, lastread, profile.locals) || continue
+        # A previous cut can only remove statements whose bound it met.
+        needed = max(needed, _ad_split_needed_until(part, assigned_at, lastread, profile.locals))
+        i >= needed || continue
         cut = length(run)
         size(run) >= piece_code && emit!(cut)
     end

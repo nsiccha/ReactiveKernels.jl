@@ -183,6 +183,12 @@ returned(s) = s.args[1] isa Symbol ? [s.args[1]] : s.args[1].args
                       [10, 10, 10, 0], [:u => T, floats(:v, :w)...])
         @test returned(out[1]) == [:v]
     end
+    # A conditional binding cannot cross a cut until a later assignment
+    # guarantees a value on both paths. It can then leave before its last use.
+    definite = grouped([:(if b > 0; u = f(b); end), :(u = g(b)), :(v = h(u, b)), :(return v)],
+                       [10, 10, 10, 0], floats(:u, :v))
+    @test [called(s) for s in definite] == [true, true, false]
+    @test returned(definite[1]) == [:u]
     # One piece alone is no split.
     @test grouped([:(u = f(b)), :(return u)], [10, 0], floats(:u)) === nothing
 end
