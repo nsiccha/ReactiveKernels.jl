@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.200
+
+- `ReactiveKernels.DistributionParameterFailure(message)` is a
+  `NumericalFailure` for a distribution argument computed at a trial point.
+  JAX rejecting functions return negative infinity. Portable C++ returns
+  status 12 and the exception runtime throws
+  `rk_cpp::distribution_parameter_failure`. JavaScript reports a
+  `JuliaError` named `DistributionParameterFailure`.
+
 ## 0.2.199
 
 - `ad_split_report() do ... end` returns the block's value and one report per

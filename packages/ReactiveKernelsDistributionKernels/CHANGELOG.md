@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.1.40
+
+- Model adapters can use
+  `DistributionKernelSources._checked_trial_distribution_parameter` for
+  arguments computed from sampled variables. Failed positivity checks on
+  nonfinite values or zero throw `ReactiveKernels.DistributionParameterFailure`.
+  Finite negatives and failed ordinary constructor checks keep their
+  `DomainError`. Requires ReactiveKernels 0.2.200.
+
 ## 0.1.39
 
 - `binomial` at a logit and `negative_binomial2` compute the softplus of

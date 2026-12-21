@@ -27,13 +27,14 @@ function _cpp_exception_info(T)
     # its own beside the ODE solve's 9, so that a caller can reject the point
     # instead of failing (`_cpp_numerical_failure_runtime`).
     T === FactorizationFailure && return (11, "rk_cpp::factorization_failure")
+    T === DistributionParameterFailure && return (12, "rk_cpp::distribution_parameter_failure")
     nothing
 end
 
 # The exception runtime's numerical failures: `rk_cpp::numerical_failure`, as
-# Julia's `ReactiveKernels.NumericalFailure`, is the base of the ODE solve's
-# (`rk_cpp::ode_solve_failure`, `cpp_ode.jl`) and the factorization's, so a
-# caller that rejects such a point catches it once.
+# Julia's `ReactiveKernels.NumericalFailure`, is the common base (also for
+# `rk_cpp::ode_solve_failure` in cpp_ode.jl). A caller that rejects such a
+# point catches it once.
 _cpp_numerical_failure_runtime() = raw"""
 #ifndef REACTIVEKERNELS_CPP_NUMERICAL_FAILURE_HPP
 #define REACTIVEKERNELS_CPP_NUMERICAL_FAILURE_HPP
@@ -46,6 +47,9 @@ struct numerical_failure : std::runtime_error {
 // A matrix factorization failed at a valid input: native Julia throws
 // ReactiveKernels.FactorizationFailure there.
 struct factorization_failure : numerical_failure {
+  using numerical_failure::numerical_failure;
+};
+struct distribution_parameter_failure : numerical_failure {
   using numerical_failure::numerical_failure;
 };
 }

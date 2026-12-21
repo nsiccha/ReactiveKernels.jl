@@ -14140,7 +14140,9 @@ translates it: the caller needs no `Base.invokelatest`.
 
 Where a numerical method cannot produce a value at a valid input (natively a
 `ReactiveKernels.NumericalFailure`: an ODE solve that exceeds its per-output
-budget or fails, or a failed runtime check or factorization whose failure is a
+budget or fails, a `ReactiveKernels.DistributionParameterFailure` for a
+distribution argument computed from a trial point, or a failed runtime
+check or factorization whose failure is a
 `ReactiveKernels.FactorizationFailure`, such as
 `_cholesky_lower(A, FactorizationFailure("…"))` of a matrix computed from the
 function's arguments), a module function raises, as the native program throws,

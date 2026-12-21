@@ -4,8 +4,9 @@
 Supertype of the exceptions a numerical method throws when it cannot produce
 a value at the point it was asked about although its inputs are valid: an ODE
 the solver cannot integrate there (`ReactiveKernels.ODESolveFailure`), or a
-matrix factorization that fails at the point although its inputs are valid
-(`ReactiveKernels.FactorizationFailure`). Invalid inputs (an empty state,
+matrix factorization that fails at the point (`ReactiveKernels.FactorizationFailure`),
+or a distribution argument that cannot be computed at that point
+(`ReactiveKernels.DistributionParameterFailure`). Invalid inputs (an empty state,
 unordered output times, a negative tolerance, a matrix of the wrong shape)
 throw `ArgumentError`, `DomainError` or `DimensionMismatch` instead, and a bug
 in the caller's code throws whatever it throws.
@@ -16,7 +17,8 @@ factorization fails. ReactiveKernelsPPL's sampler targets do that for this
 type only; every other exception propagates. `jax_source` translates such a
 failure as a rejecting check (the functions its `rejecting` names answer
 `-inf`), `cpp_source` as a status of its own (9 for an ODE solve, 11 for a
-factorization; `rk_cpp::numerical_failure` in the exception runtime), and
+factorization, 12 for a distribution parameter, all `rk_cpp::numerical_failure`
+in the exception runtime), and
 `js_source` as a `JuliaError` named after the type.
 """
 abstract type NumericalFailure <: Exception end
@@ -44,3 +46,20 @@ struct FactorizationFailure <: NumericalFailure
     message::String
 end
 Base.showerror(io::IO, e::FactorizationFailure) = print(io, e.message)
+
+"""
+    ReactiveKernels.DistributionParameterFailure(message::String) <: NumericalFailure
+
+A positivity check failed on a distribution argument computed from a trial
+point. For example, a positive scale can underflow to zero even at a finite
+log scale. A sampler can reject this evaluation. The failure alone does
+not establish that the exact density is zero.
+
+The distribution adapter uses this failure for a rejected nonfinite value
+or a zero where strict positivity is required. Invalid fixed inputs and
+finite negative arguments keep their ordinary `DomainError`.
+"""
+struct DistributionParameterFailure <: NumericalFailure
+    message::String
+end
+Base.showerror(io::IO, e::DistributionParameterFailure) = print(io, e.message)
