@@ -118,10 +118,12 @@ measure physical memory traffic.
 Use [traffic.jl](traffic.jl) to see which arrays a serial call reads and
 writes, including accesses in generated reverse code. Run it separately from
 timings. The trace changes execution speed and cache behavior. Keep the normal
-CPU target and use a disposable process with one Julia thread and serial BLAS.
+CPU target and use a disposable, noninteractive process with one Julia
+thread and serial BLAS. A timeout ends that process, including any other
+work it owns.
 
 The optional [C++ helper](traffic.cpp) uses [QBDI 0.12.0](https://github.com/QBDI/QBDI/releases/tag/v0.12.0)
-on Linux x86-64. It refuses AVX-512 hosts
+on Linux x86-64 with glibc. It refuses AVX-512 hosts
 because the tracer [cannot preserve those registers](https://qbdi.readthedocs.io/en/stable/architecture_support.html).
 Use the Julia environment above. For example, from the repository root on
 a compatible Ubuntu system with a C++17 compiler and `dpkg-deb`, build in
@@ -136,9 +138,10 @@ a temporary directory without installing anything system-wide.
   dpkg-deb -x "$tmp/q.deb" "$tmp/q"
   lib="$tmp/q/usr/lib/x86_64-linux-gnu"
   export RK_TRAFFIC_LIB="$tmp/traffic.so"
-  c++ -std=c++17 -O2 -shared -fPIC -I"$tmp/q/usr/include" -L"$lib" \
+  c++ -std=c++17 -pthread -O2 -shared -fPIC -I"$tmp/q/usr/include" -L"$lib" \
       -Wl,-rpath,"$lib" benchmark/gradient_workers/traffic.cpp -o "$RK_TRAFFIC_LIB" -lQBDI
   julia --project --startup-file=no -t1 benchmark/gradient_workers/traffic.jl
+  julia --project --startup-file=no -t1 benchmark/gradient_workers/test_traffic.jl
 )
 ```
 
@@ -158,6 +161,22 @@ The audit warms and checks both inputs and records Julia allocations without
 tracing. The helper traces one `w.call(1)` after `w.call(2)`. The worker checks
 the returned value, borrowed gradient and destination outside the trace.
 Use a synchronous call that does not resize or replace the named storage.
+
+The tracer itself allocates while it records memory accesses. If the measured
+call is inside the same allocator, [re-entry can deadlock](https://qbdi.readthedocs.io/en/stable/intro.html#limitations)
+even with zero Julia heap allocations. The recipe loads the helper once with
+[`dlmopen`](https://man7.org/linux/man-pages/man3/dlmopen.3.html) in a separate
+namespace so the tracer uses its own allocator. Rebuild the helper when
+updating the script. It will fail if it cannot load in isolation.
+
+Each native trace has a 120-second wall clock limit. Set
+`RK_TRAFFIC_TIMEOUT_SECONDS` to a positive integer to change it. The limit
+excludes setup, warmup and the Julia checks. A separate native thread can
+stop a blocked trace even if the caller cannot run a Julia timer. On timeout
+the process exits with status 124 without running cleanup. Discard that
+run. A timeout leaves the counts unknown and does not identify the cause.
+The [optional tests](test_traffic.jl) check a nested gradient, native
+allocations and a deliberately blocked call in a child process.
 
 | Quantity | What it counts |
 | --- | --- |
