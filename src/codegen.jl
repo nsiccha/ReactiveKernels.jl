@@ -13599,6 +13599,15 @@ is a singleton function type (`f::typeof(g)`, or an exemplar or bound value
 any other port, such as a closure with captures, runs as one operation. Source
 shapes outside that grammar run as one operation.
 
+A [`@traceable`](@ref) helper with loops and indexed stores gets a buffer for
+each array it makes with `zeros`, `ones` or `copy`: one array or several
+returned in a tuple, arrays made in a loop or a branch, and those of the
+`@traceable` helpers it calls. Its statements, loops and branches run as
+written. An array still read in the next iteration, or passed to a function
+that may keep it, is allocated afresh. A helper that stores into its own
+argument, calls itself, or uses `break`, `continue` or a statement outside this
+grammar is called as written and allocates its arrays.
+
 Cache types and step selection are fixed at preparation from static types. A
 HAVE port without a concrete declared type leaves everything computed from it
 untyped. Pass `exemplars`, one value per positional HAVE port in `inputs`

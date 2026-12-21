@@ -882,48 +882,99 @@ _ad_na_empty_array(::Type{A}) where {A<:Array} = A(undef, ntuple(_ -> 0, ndims(A
 # A step's arguments do not show what is later written into its buffer: an
 # opaque call `fill_blocks!(L, R, s)` or a store `L[i] = x[i]` writes active
 # values into a `zeros(n)` whose only argument is a size. Such a step is
-# active (`written`, `_ad_na_writes!`); `defined` names the step each local's
-# buffer is, and `writes` collects the steps a walk finds written, from which
-# `_ad_na_program` walks the program again until no new one is found.
+# active (`written`, `_ad_na_writes!`), and `writes` collects the steps a walk
+# finds written, from which `_ad_na_program` walks the program again until no
+# new one is found. `buffers` holds the steps whose buffers each local may be
+# (`_ad_na_buffers`), and `stored` every step whose buffer some statement writes,
+# with active values or not: its seeded value holds what those statements wrote.
 struct _ADNASlots
     elided::Set{Int}
     inactive::Dict{Int,BitSet}
     written::Set{Int}
     writes::Set{Int}
-    defined::Dict{Symbol,Int}
+    buffers::Dict{Symbol,Set{Int}}
+    stored::Set{Int}
 end
-_ADNASlots(written::Set{Int} = Set{Int}()) =
-    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), Dict{Symbol,Int}())
+_ADNASlots(written::Set{Int}, buffers::Dict{Symbol,Set{Int}}, stored::Set{Int}) =
+    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), written, Set{Int}(), buffers, stored)
 # A trial walk's own cache decisions, recording the same writes.
 _ad_na_trial_slots(slots::_ADNASlots) =
-    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), slots.written, slots.writes, slots.defined)
+    _ADNASlots(Set{Int}(), Dict{Int,BitSet}(), slots.written, slots.writes, slots.buffers,
+               slots.stored)
 
-# The steps whose buffers `node` may write, when the active input reaches it:
-# the arrays passed to a call named with `!`, as `_nonalloc_has_store` and
-# `_sweep_effects` read such a call, and the array an indexed or broadcast
-# assignment writes. An argument names a buffer when it is a step's result,
-# directly or through a local bound to it.
+# The steps whose buffers each local of a program may be, or share memory with,
+# over all its assignments whatever their order: a step's own result, and for
+# any other value those of everything its expression reads. A local bound in the
+# arms of a branch, or to an entry of a tuple of arrays, reaches every one.
+function _ad_na_buffers(body, ops::Tuple)
+    buffers = Dict{Symbol,Set{Int}}()
+    while _ad_na_buffers!(buffers, body, ops)
+    end
+    buffers
+end
+function _ad_na_buffers!(buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+    node isa Expr || return false
+    changed = false
+    if node.head === :(=) && length(node.args) == 2 &&
+       (node.args[1] isa Symbol || Meta.isexpr(node.args[1], :tuple))
+        reached = _ad_na_reached!(Set{Int}(), buffers, node.args[2], ops)
+        for name in _lhs_names!(Set{Symbol}(), node.args[1])
+            held = get!(Set{Int}, buffers, name)
+            issubset(reached, held) && continue
+            union!(held, reached)
+            changed = true
+        end
+    end
+    for arg in node.args
+        changed |= _ad_na_buffers!(buffers, arg, ops)
+    end
+    changed
+end
+function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+    if node isa Symbol
+        haskey(buffers, node) && union!(reached, buffers[node])
+    elseif node isa Expr
+        step = _nonalloc_step_index(node, length(ops))
+        step === nothing ?
+            foreach(arg -> _ad_na_reached!(reached, buffers, arg, ops), node.args) :
+            push!(reached, step)
+    end
+    reached
+end
+# Every step whose buffer a statement of the program may write.
+function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+    node isa Expr || return stored
+    for target in _ad_na_write_targets(node, ops)
+        _ad_na_reached!(stored, buffers, target, ops)
+    end
+    foreach(arg -> _ad_na_stored!(stored, buffers, arg, ops), node.args)
+    stored
+end
+
+# The steps whose buffers `node` may write, when the active input reaches it.
 function _ad_na_writes!(slots::_ADNASlots, node::Expr, ops::Tuple)
-    targets = if node.head === :call
+    for target in _ad_na_write_targets(node, ops)
+        _ad_na_reached!(slots.writes, slots.buffers, target, ops)
+    end
+    slots
+end
+# What `node` itself may write: the arrays passed to a call named with `!`, as
+# `_nonalloc_has_store` and `_sweep_effects` read such a call, and the array an
+# indexed or broadcast assignment writes. `x += y` of a name binds a new value.
+function _ad_na_write_targets(node::Expr, ops::Tuple)
+    if node.head === :call
+        _nonalloc_step_index(node, length(ops)) === nothing || return Any[]
         f = first(node.args)
         name = f isa Symbol ? f : f isa GlobalRef ? f.name :
             (slot = _callable_slot(f); slot !== nothing && 1 <= slot <= length(ops) &&
              ops[slot] isa Function ? nameof(ops[slot]) : nothing)
-        name isa Symbol && endswith(String(name), "!") ? node.args[2:end] : Any[]
-    elseif node.head === :(=) && length(node.args) == 2 && Meta.isexpr(node.args[1], :ref)
-        Any[node.args[1].args[1]]
-    elseif node.head in (:.=, :+=, :-=, :*=, :/=) && length(node.args) == 2
+        return name isa Symbol && endswith(String(name), "!") ? node.args[2:end] : Any[]
+    elseif node.head in (:(=), :.=, :+=, :-=, :*=, :/=) && length(node.args) == 2
         lhs = node.args[1]
-        Any[Meta.isexpr(lhs, :ref) ? lhs.args[1] : lhs]
-    else
-        Any[]
+        Meta.isexpr(lhs, :ref) && return Any[lhs.args[1]]
+        node.head === :.= && return Any[lhs]
     end
-    for target in targets
-        step = target isa Symbol ? get(slots.defined, target, nothing) :
-            _nonalloc_step_index(target, length(ops))
-        step === nothing || push!(slots.writes, step)
-    end
-    slots
+    Any[]
 end
 _ad_na_swept_cell(slot) = false
 
@@ -977,6 +1028,14 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
                 step_tainted, !step_tainted && step_free
         end
         if !step_tainted && caches[step] isa Base.RefValue
+            if step_free && !isempty(callargs) && step in slots.stored
+                # Later statements write into this step's array, and they run
+                # again on every call: they need the array as the step makes it,
+                # not its seeded value, which they already filled. What they
+                # write is as free of the inputs as the step.
+                return Expr(:call, _CACHE_APPLY_ARG, Expr(:ref, _CACHES_ARG, step),
+                            Expr(:ref, _CALLABLES_ARG, step), rewritten...), false, true
+            end
             if step_free && !isempty(callargs)
                 # The step's seeded value, appended to the constants table.
                 push!(slots.elided, step)
@@ -1055,10 +1114,6 @@ function _ad_na_walk(node, tainted::Set{Symbol}, have_free::Set{Symbol},
     if node.head === :(=) && length(node.args) == 2 &&
             node.args[1] isa Symbol
         rhs = node.args[2]
-        defining = rhs isa Symbol ? get(slots.defined, rhs, nothing) :
-            _nonalloc_step_index(rhs, length(ops))
-        defining === nothing ? delete!(slots.defined, node.args[1]) :
-            (slots.defined[node.args[1]] = defining)
         new_rhs, rhs_tainted, rhs_free =
             _ad_na_walk(rhs, tainted, have_free, constants, ops, caches,
                         slots, fold_values)
@@ -1749,11 +1804,13 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     # took as inactive; each walk marks more steps, of finitely many.
     active_ports = Set{Symbol}(have_syms[i] for i in _ad_selector_indices(active_selector))
     written = Set{Int}()
+    buffers = _ad_na_buffers(ast.args[2], ops)
+    stored = _ad_na_stored!(Set{Int}(), buffers, ast.args[2], ops)
     local cache_plan, fold_values, new_stmts
     while true
         tainted = copy(active_ports)
         have_free = Set{Symbol}()
-        cache_plan = _ADNASlots(written)
+        cache_plan = _ADNASlots(written, buffers, stored)
         fold_values = Any[]
         new_stmts = Any[]
         for stmt in ast.args[2].args

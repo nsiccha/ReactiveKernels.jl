@@ -1155,7 +1155,17 @@ struct _FusedDecomposition
     caches::Vector{Any}
     offset::Int
     cache_apply::Any
+    # Inside a body with loops (`_decompose_body!`): the operands, with their
+    # types, that every array made there is checked against. `nothing` outside.
+    guards::Union{Nothing,Vector{Tuple{Any,Any}}}
+    # The `@traceable` calls being decomposed, outermost first, by signature. A
+    # helper that calls itself keeps its plain call. `nothing` when only the type
+    # of an expression is asked for, which decomposes no helper.
+    active::Union{Nothing,Vector{Any}}
 end
+_FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply) =
+    _FusedDecomposition(mod, argmap, argtypes, stmts, ops, caches, offset, cache_apply,
+                        nothing, Any[])
 
 function _emit_step!(ctx::_FusedDecomposition, op, ::Type{T}, args...) where {T}
     push!(ctx.ops, op)
@@ -1238,12 +1248,20 @@ function _decompose(ctx::_FusedDecomposition, node, allow_lazy_broadcast::Bool,
     nothing
 end
 
-# A tuple `(a, b)` of plain values, as a straight-line helper returns several
-# results (`return z, l, lr`): its values decomposed in order, each evaluated
-# once where the tuple is built. Names, splats and keywords (`(; a)`,
-# `(a = 1,)`, `(a...,)`), or a value of an abstract type, are outside the
-# grammar.
+# A tuple `(a, b)` of plain values, as a helper returns several results
+# (`return z, l, lr`): its values decomposed in order, each evaluated once where
+# the tuple is built. A named tuple (`(; a, b = x)`, `(a = 1,)`) is that tuple
+# with names. A splat, or a value of an abstract type, is outside the grammar.
 function _decompose_tuple(ctx::_FusedDecomposition, node::Expr)
+    named = _named_tuple_values(node)
+    if named !== nothing
+        names, values = named
+        d = _decompose_tuple(ctx, Expr(:tuple, values...))
+        d === nothing && return nothing
+        return (Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
+                                 Expr(:tuple, _runtime_map(QuoteNode, names)...)), d[1]),
+                NamedTuple{Tuple(names),d[2]})
+    end
     any(a -> a isa Expr && a.head in (:(=), :..., :parameters, :kw), node.args) &&
         return nothing
     decomposed = _decompose_arguments(ctx, node.args)
@@ -1251,6 +1269,26 @@ function _decompose_tuple(ctx::_FusedDecomposition, node::Expr)
     args, types = decomposed
     all(t -> t isa Type && isconcretetype(t), types) || return nothing
     (Expr(:tuple, args...), Tuple{types...})
+end
+
+# The names and the values of a named tuple's syntax, or `nothing` for a tuple
+# without names and for one with a splat or a repeated name.
+function _named_tuple_values(node::Expr)
+    entries = length(node.args) == 1 && Meta.isexpr(node.args[1], :parameters) ?
+        node.args[1].args : node.args
+    names, values = Symbol[], Any[]
+    for a in entries
+        if Meta.isexpr(a, (:(=), :kw), 2) && a.args[1] isa Symbol
+            push!(names, a.args[1])
+            push!(values, a.args[2])
+        elseif a isa Symbol && entries !== node.args
+            push!(names, a)
+            push!(values, a)
+        else
+            return nothing
+        end
+    end
+    isempty(names) || !allunique(names) ? nothing : (names, values)
 end
 
 # `if c; a; else; b; end`, as an authored branch (`_KernelBranch`) spells it:
@@ -1296,7 +1334,7 @@ function _decompose_arm(ctx::_FusedDecomposition, ex)
     statements, final = lines
     arm = _FusedDecomposition(ctx.mod, copy(ctx.argmap), copy(ctx.argtypes),
                               Any[], ctx.ops, ctx.caches, ctx.offset,
-                              ctx.cache_apply)
+                              ctx.cache_apply, ctx.guards, ctx.active)
     all(st -> _decompose_traced_statement!(arm, st), statements) || return nothing
     d = _decompose(arm, final, false)
     d === nothing && return nothing
@@ -1580,6 +1618,8 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
         return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
+    made = _decompose_body_array(ctx, f, args, types, T)
+    made === nothing || return made
     if (f === Base.zeros || f === Base.ones) && !isempty(types) &&
        all(t -> t isa Type && t <: Integer, types)
         return (_emit_step!(ctx, _FillConstructorStep(f), T, args...), T)
@@ -1622,6 +1662,17 @@ _static_dims_type(f, dims, A) = _static_type(x -> f(x; dims), A)
 # is outside the grammar: the caller then runs the call itself.
 function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
     all(t -> t isa Type, types) || return nothing
+    ctx.active === nothing && return nothing
+    signature = Tuple{Core.Typeof(f),types...}
+    any(S -> S === signature, ctx.active) && return nothing
+    push!(ctx.active, signature)
+    try
+        return _decompose_traceable_source(ctx, f, args, types)
+    finally
+        pop!(ctx.active)
+    end
+end
+function _decompose_traceable_source(ctx::_FusedDecomposition, f, args, types)
     source = _traceable_source(typeof(f), types...)
     source === nothing && return nothing
     names, body, mod, traced = source
@@ -1656,10 +1707,11 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
         push!(ctx.stmts, Expr(:(=), tmp, Expr(:tuple, rest...)))
         tmp
     end)
+    bound_arguments = length(ctx.stmts) - marks[1]
     inner = _FusedDecomposition(mod, Dict{Symbol,Any}(_zip(names, bound)),
                                 Dict{Symbol,Any}(_zip(names, formal_types)),
                                 ctx.stmts, ctx.ops, ctx.caches, ctx.offset,
-                                ctx.cache_apply)
+                                ctx.cache_apply, ctx.guards, ctx.active)
     updated = _decompose_copy_update!(inner, statements, body, f, types, first(source),
                                       length(source) >= 5 ? keys(source[5]) : ())
     updated === nothing || return updated
@@ -1669,12 +1721,26 @@ function _decompose_traceable(ctx::_FusedDecomposition, f, args, types)
         isdefined(mod, name) &&
             any(ex -> _kernel_mentions(ex, name), Any[statements..., body])
     end
-    d = !hidden && all(st -> _decompose_traced_statement!(inner, st), statements) ?
+    formals = (copy(inner.argmap), copy(inner.argtypes))
+    # A loop or a store ends the attempt below. Found first, so that each helper
+    # called before it is decomposed once, not once per attempt at every level
+    # of nested helpers.
+    straight = !any(st -> Meta.isexpr(st, (:for, :while, :(+=), :(-=), :(*=), :(/=))) ||
+                          Meta.isexpr(st, :(=), 2) && Meta.isexpr(st.args[1], :ref), statements)
+    d = !hidden && straight && all(st -> _decompose_traced_statement!(inner, st), statements) ?
         _decompose(inner, body, false) : nothing
     d === nothing || return d
-    resize!(ctx.stmts, marks[1])
+    # A body with loops that makes several arrays (nonallocating_bodies.jl). The
+    # attempt above bound the locals it reached.
+    copy!(inner.argmap, formals[1])
+    copy!(inner.argtypes, formals[2])
+    resize!(ctx.stmts, marks[1] + bound_arguments)
     resize!(ctx.ops, marks[2])
     resize!(ctx.caches, marks[3])
+    d = _decompose_body!(inner, statements, body, f, types,
+                         length(source) >= 5 ? source[5] : (;))
+    d === nothing || return d
+    resize!(ctx.stmts, marks[1])
     nothing
 end
 
@@ -1903,12 +1969,24 @@ function _update_expr_type(ex, env)
     ex isa Expr || return Core.Typeof(ex)
     if ex.head === :call
         callee = first(ex.args)
+        if Meta.isexpr(callee, :curly, 2) && callee.args[1] == GlobalRef(Core, :NamedTuple)
+            # The named tuple `_decompose_tuple` builds from a tuple of values.
+            T = _update_expr_type(ex.args[2], env)
+            T === Union{} && return Union{}
+            return NamedTuple{Tuple(_runtime_map(name -> name.value, callee.args[2].args)),T}
+        end
         f = if callee isa GlobalRef
             isdefined(callee.mod, callee.name) ? getglobal(callee.mod, callee.name) : nothing
         elseif Meta.isexpr(callee, :call, 3) && callee.args[1] == GlobalRef(Core, :getglobal)
             getglobal(callee.args[2], callee.args[3].value)
         end
         f === nothing && return Any
+        # A field of a tuple, by its literal position.
+        if f === getfield && length(ex.args) == 3 && ex.args[3] isa Int
+            T = _update_expr_type(ex.args[2], env)
+            T isa DataType && T <: Tuple && isconcretetype(T) && 1 <= ex.args[3] <= fieldcount(T) &&
+                return fieldtype(T, ex.args[3])
+        end
         # `Val` of a literal, the integer of a power (`Val(2)`) or a quoted
         # symbol (`Val(:square)`), is that literal's type.
         if f === Val && length(ex.args) == 2
@@ -1917,6 +1995,10 @@ function _update_expr_type(ex, env)
             literal isa QuoteNode && literal.value isa Symbol && return Val{literal.value}
         end
         return _update_call_type(f, Any[_update_expr_type(a, env) for a in ex.args[2:end]])
+    elseif ex.head === :body_value
+        return _body_value_type(ex, env)
+    elseif ex.head === :body_step
+        return ex.args[2]
     elseif ex.head === :ref
         return _update_call_type(getindex, Any[_update_expr_type(a, env) for a in ex.args])
     elseif ex.head === :if || ex.head === :elseif
@@ -1977,12 +2059,11 @@ _update_bits_type(T) = T isa Type && T !== Union{} && all(isbitstype, Base.union
 # no storage of the update's operands. An update whose types do not settle is
 # refused.
 function _update_calls_typed(calls, code, env)
-    isempty(calls) && return true
-    _update_types_settled!(env, code) &&
-        all(call -> all(a -> _update_constant_argument(a) ||
-                             _update_bits_type(_update_expr_type(a, env)),
-                        call.args[2:end]), calls)
+    isempty(calls) || _update_types_settled!(env, code) && _update_calls_bits(calls, env)
 end
+_update_calls_bits(calls, env) =
+    all(call -> all(a -> _update_constant_argument(a) || _update_bits_type(_update_expr_type(a, env)),
+                    call.args[2:end]), calls)
 _update_constant_argument(a) = a isa QuoteNode ? a.value isa Symbol :
     a isa GlobalRef && isdefined(a.mod, a.name) && isconst(a.mod, a.name) &&
     _update_constant_value(getglobal(a.mod, a.name))
@@ -2080,8 +2161,10 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
             return nothing
         which(copy, Tuple{T}) === which(copy, Tuple{Array}) || return nothing
         others = filter(n -> n !== array, names)
-        return (_CopyForUpdate(), T, Any[ctx.argmap[array], (ctx.argmap[n] for n in others)...],
-                Any[T, (ctx.argtypes[n] for n in others)...], Any[])
+        guards = _update_guards(ctx)
+        return (_CopyForUpdate(), T,
+                Any[ctx.argmap[array], (ctx.argmap[n] for n in others)..., (g[1] for g in guards)...],
+                Any[T, (ctx.argtypes[n] for n in others)..., (g[2] for g in guards)...], Any[])
     end
     (init === zeros || init === ones) && !isempty(call_args) || return nothing
     dims = call_args
@@ -2119,10 +2202,16 @@ function _update_initial_step(ctx, f, types, names::Vector{Symbol}, resolved, ca
     end
     T = Array{Float64,length(dims)}
     _static_type(f, types...) === T || return nothing
+    guards = _update_guards(ctx)
     (_FillForUpdate(init, Val(length(dims))), T,
-     Any[operands..., (ctx.argmap[n] for n in names)...],
-     Any[argtypes..., (ctx.argtypes[n] for n in names)...], sizes)
+     Any[operands..., (ctx.argmap[n] for n in names)..., (g[1] for g in guards)...],
+     Any[argtypes..., (ctx.argtypes[n] for n in names)..., (g[2] for g in guards)...], sizes)
 end
+
+# What an array made inside an enclosing helper's body is also checked against:
+# that body's operands (`guards`), except those the update already passes.
+_update_guards(ctx::_FusedDecomposition) = ctx.guards === nothing ? Tuple{Any,Any}[] :
+    filter(g -> !any(operand -> operand === g[1], values(ctx.argmap)), ctx.guards)
 
 # The stores of a helper whose early returns `@traceable` moved into its
 # branches (`_traceable_tail_body`), so that its body ends in an `if` each path
@@ -2885,6 +2974,15 @@ _gather_index_type(t) = t isa Type && (t <: _LaneIndex || t <: AbstractArray{<:I
 function _decompose_getindex(ctx::_FusedDecomposition, xraw, idxraws)
     dx = _decompose(ctx, xraw, false)
     dx === nothing && return nothing
+    # An entry of a tuple at a literal position, such as one array of a helper's
+    # results (`parts[2] .* x`): the value the tuple holds, read where the source
+    # reads it, as a field of a bundle is (`_decompose_dotcall`).
+    if length(idxraws) == 1 && only(idxraws) isa Int && dx[2] isa DataType &&
+       dx[2] <: Union{Tuple,NamedTuple} && isconcretetype(dx[2]) &&
+       1 <= only(idxraws) <= fieldcount(dx[2])
+        return (Expr(:call, GlobalRef(Base, :getindex), dx[1], only(idxraws)),
+                fieldtype(dx[2], only(idxraws)))
+    end
     decomposed = if any(raw -> _nonalloc_mentions(raw, :end) ||
                                _nonalloc_mentions(raw, :begin), idxraws)
         dx = _traced_value!(ctx, dx)
@@ -3113,7 +3211,9 @@ function _decompose_fused_update!(ctx::_FusedDecomposition, source::Expr, op,
     lines = _nonalloc_straight_line(source)
     lines === nothing && return nothing
     statements, body = lines
-    _decompose_copy_update!(ctx, statements, body, op, input_types, params, ())
+    updated = _decompose_copy_update!(ctx, statements, body, op, input_types, params, ())
+    updated === nothing || return updated
+    _decompose_body!(ctx, statements, body, op, input_types, (;))
 end
 
 # --- authored-plate cache slots ---------------------------------------------

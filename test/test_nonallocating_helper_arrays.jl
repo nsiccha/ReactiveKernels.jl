@@ -1,0 +1,363 @@
+using ReactiveKernels
+using MutatingFunctions
+using DifferentiationInterface
+using Enzyme
+using Test
+
+# `prepare_nonallocating` keeps the arrays a `@traceable` helper makes, however
+# many it makes and wherever: returned in a tuple, made by a helper it calls, or
+# made inside a loop or a branch. A buffer may stand in for a fresh array only
+# while nothing can still read what it held.
+
+const HA_BACKEND = AutoEnzyme(; mode = Enzyme.Reverse, function_annotation = Enzyme.Const)
+
+@traceable function ha_double(x)
+    y = zeros(length(x))
+    for i in 1:length(x)
+        y[i] = 2.0 * x[i]
+    end
+    y
+end
+# Two arrays, returned in a tuple.
+@traceable function ha_pair(x)
+    n = length(x)
+    a, b = zeros(n), zeros(n)
+    for i in 1:n
+        a[i] = exp(x[i])
+        b[i] = 2.0 * x[i]
+    end
+    (a, b)
+end
+# An array made by another helper, read and stored into.
+@traceable function ha_nested(x)
+    y = ha_double(x)
+    z = zeros(length(x))
+    for i in 1:length(x)
+        z[i] = y[i] + 1.0
+    end
+    for i in 1:length(x)
+        y[i] = y[i] * z[i]
+    end
+    y
+end
+# Arrays after a loop, a helper's result as another's argument, names on the
+# results, a formal and a local bound again.
+@traceable function ha_named(x, n)
+    a = b = 0.0
+    G, y = zeros(n, n), ha_double(ha_double(x))
+    for i in 1:n, j in 1:i
+        G[i, j] = x[i] * x[j]
+        a += G[i, j]
+        b -= 1
+    end
+    x = copy(x)
+    y = copy(y)
+    for i in 1:n
+        x[i] = 0.5 * y[i]
+        y[i] += a
+    end
+    (; G, x, y, total = a + b)
+end
+# An array made in every iteration, and dead at its end.
+@traceable function ha_columns(L)
+    K = size(L, 1)
+    Y = zeros(K, K)
+    for j in 1:K
+        column = zeros(K)
+        for i in 1:K
+            column[i] = L[i, j]
+        end
+        y = ha_double(column)
+        for i in 1:K
+            Y[i, j] = y[i] * column[i]
+        end
+    end
+    Y
+end
+# Arrays made in the arms of a branch and after an early return.
+@traceable function ha_branch(x)
+    q = copy(x)
+    if x[1] > 0
+        y = ha_double(q)
+        for k in 1:length(x)
+            q[k] = y[k] * y[k]
+        end
+    end
+    x[2] > 0 && return q
+    z = ones(length(x))
+    for k in 1:length(x)
+        z[k] = q[k] + z[k]
+    end
+    z
+end
+# The array of one iteration is read in the next.
+@traceable function ha_previous(x, n)
+    old = copy(x)
+    for t in 1:n
+        new = zeros(length(x))
+        for i in 1:length(x)
+            new[i] = old[length(x)+1-i] + x[i]
+        end
+        old = new
+    end
+    old
+end
+# One array is passed to a function that keeps it.
+const HA_KEPT = Vector{Float64}[]
+ha_keep(x)::Float64 = (push!(HA_KEPT, x); 0.0)
+@traceable function ha_kept(x)
+    a, b = zeros(length(x)), zeros(length(x))
+    for i in 1:length(x)
+        a[i] = x[i]
+        b[i] = 3.0 * x[i]
+    end
+    a[1] += ha_keep(a)
+    (a, b)
+end
+# A store into an input is the caller's to see.
+@traceable function ha_store_input(x)
+    a, b = zeros(length(x)), zeros(length(x))
+    for i in 1:length(x)
+        a[i] = x[i]
+        b[i] = 1.0
+        x[i] = 0.0
+    end
+    (a, b)
+end
+
+const HA_PAIR = @kernel ha_pair_kernel(x::Vector{Float64}) = begin
+    y = ha_pair(x)
+end
+const HA_NESTED = @kernel ha_nested_kernel(x::Vector{Float64}) = begin
+    y = ha_nested(x)
+end
+const HA_NAMED = @kernel ha_named_kernel(x::Vector{Float64}, n::Int) = begin
+    y = ha_named(x, n)
+end
+const HA_COLUMNS = @kernel ha_columns_kernel(L::Matrix{Float64}) = begin
+    y = ha_columns(L)
+end
+const HA_BRANCH = @kernel ha_branch_kernel(x::Vector{Float64}) = begin
+    y = ha_branch(x)
+end
+const HA_PREVIOUS = @kernel ha_previous_kernel(x::Vector{Float64}, n::Int) = begin
+    y = ha_previous(x, n)
+end
+const HA_KEEPING = @kernel ha_kept_kernel(x::Vector{Float64}) = begin
+    y = ha_kept(x)
+end
+const HA_STORING = @kernel ha_storing_kernel(x::Vector{Float64}) = begin
+    y = ha_store_input(x)
+end
+# The same body written in the kernel.
+const HA_BLOCK = @kernel ha_block_kernel(x::Vector{Float64}) = begin
+    y = begin
+        a, b = zeros(length(x)), ha_double(x)
+        for i in 1:length(x)
+            a[i] = b[i] + x[i]
+        end
+        (a, b)
+    end
+end
+
+function ha_allocations(k::K, args) where {K}
+    k(args...)
+    k(args...)
+    @allocated k(args...)
+end
+ha_buffers(k) = count(!isnothing, k.caches)
+ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
+
+@testset "arrays made by traceable helpers" begin
+    x = [0.3, -0.7, 1.1]
+    L = [1.5 0.0 0.0; 0.2 1.1 0.0; -0.3 0.4 0.9]
+    @testset "$name: every array keeps a buffer, at any size" for (name, spec, calls) in (
+            ("tuple", HA_PAIR, ((x,), (2x,), (collect(0.1:0.1:0.9),), (Float64[],))),
+            ("nested", HA_NESTED, ((x,), (-x,), (collect(0.1:0.1:0.9),), (Float64[],))),
+            ("named", HA_NAMED, ((x, 3), (2x, 3), (collect(0.1:0.1:0.9), 9), (Float64[], 0))),
+            ("loop", HA_COLUMNS, ((L,), (2L,), (ones(5, 5),), (zeros(0, 0),))),
+            ("branch", HA_BRANCH, ((x,), (-x,), ([1.0, 1.0],), ([-1.0, -1.0, 2.0, 3.0],))),
+            ("block", HA_BLOCK, ((x,), (-x,), (collect(0.1:0.1:0.9),), (Float64[],))))
+        plain = prepare(spec)
+        k = prepare_nonallocating(plain, first(calls)...)
+        for args in (calls..., first(calls))
+            given = deepcopy(args)
+            @test isequal(k(args...), plain(args...))
+            @test ha_allocations(k, args) == 0
+            @test args == given
+        end
+    end
+
+    @testset "a previous result passed back stays intact" begin
+        # A result is borrowed: the next call may overwrite it, except for what
+        # it is passed.
+        pair = @kernel ha_pair_untyped(x) = begin
+            y = ha_pair(x)
+        end
+        for entry in (y -> y[1], y -> y[2], y -> view(y[1], 3:-1:1), y -> view(y[2], 1:2))
+            k = prepare_nonallocating(pair, entry(ha_pair(x)))
+            again = entry(k(entry(ha_pair(x))))
+            saved, expected = copy(again), ha_pair(copy(again))
+            next = k(again)
+            @test next == expected
+            @test again == saved
+            @test !any(a -> Base.mightalias(a, again), next)
+        end
+        # The nested helper's array is checked against the outer inputs too.
+        for spec in (HA_NESTED, HA_BRANCH, HA_BLOCK)
+            k, plain = prepare_nonallocating(spec, x), prepare(spec)
+            last_array(y) = y isa Tuple ? y[2] : y
+            again = last_array(k(x))
+            saved, expected = copy(again), deepcopy(plain(copy(again)))
+            next = k(again)
+            @test next == expected
+            @test again == saved
+            @test !Base.mightalias(last_array(next), again)
+        end
+        k, plain = prepare_nonallocating(HA_NAMED, x, 3), prepare(HA_NAMED)
+        for name in (:x, :y)
+            again = getfield(k(x, 3), name)
+            saved, expected = copy(again), plain(copy(again), 3)
+            @test k(again, 3) == expected
+            @test again == saved
+        end
+        k, plain = prepare_nonallocating(HA_COLUMNS, L), prepare(HA_COLUMNS)
+        again = k(L)
+        saved, expected = copy(again), plain(copy(again))
+        @test k(again) == expected
+        @test again == saved
+    end
+
+    @testset "an array something may still read is made afresh" begin
+        plain, k = prepare(HA_PREVIOUS), prepare_nonallocating(HA_PREVIOUS, x, 3)
+        for (point, n) in ((x, 3), (2x, 4), (x, 0), (x, 1))
+            @test k(point, n) == plain(point, n)
+        end
+        # `copy(x)` keeps its buffer. The array of the loop does not.
+        @test ha_buffers(k) == 1
+
+        k = prepare_nonallocating(HA_KEEPING, x)
+        @test ha_buffers(k) == 1
+        empty!(HA_KEPT)
+        @test k(x) == (x, 3x)
+        @test k(2x) == (2x, 6x)
+        @test HA_KEPT == [x, 2x]
+
+        k = prepare_nonallocating(HA_STORING, copy(x))
+        given = copy(x)
+        @test k(given) == (x, ones(3))
+        @test iszero(given)
+        @test k(copy(2x)) == (2x, ones(3))
+    end
+
+    @testset "the emitted program does not grow with the data" begin
+        for (spec, small, large) in ((HA_PAIR, (x,), (zeros(500),)),
+                                     (HA_NAMED, (x, 3), (zeros(50), 50)),
+                                     (HA_COLUMNS, (L,), (zeros(40, 40),)))
+            a = prepare_nonallocating(spec, small...)
+            b = prepare_nonallocating(spec, large...)
+            @test ha_nodes(a.ast) == ha_nodes(b.ast)
+            @test length(a.callables) == length(b.callables)
+        end
+    end
+end
+
+const HA_PAIR_SCORE = @kernel ha_pair_score(x::Vector{Float64}) = begin
+    y = ha_pair(x)
+    score = sum(y[1] .* y[2])
+end
+const HA_NESTED_SCORE = @kernel ha_nested_score(x::Vector{Float64}) = begin
+    y = ha_nested(x)
+    score = sum(y .* y)
+end
+const HA_COLUMNS_SCORE = @kernel ha_columns_score(x::Matrix{Float64}) = begin
+    y = ha_columns(x)
+    score = sum(y .* x)
+end
+const HA_BRANCH_SCORE = @kernel ha_branch_score(x::Vector{Float64}) = begin
+    y = ha_branch(x)
+    score = sum(y .* y)
+end
+const HA_PREVIOUS_SCORE = @kernel ha_previous_score(x::Vector{Float64}, n::Int) = begin
+    y = ha_previous(x, n)
+    score = sum(y .* y)
+end
+
+function ha_gradient_allocations(p::P, grad, args) where {P}
+    ad_value_and_gradient!(p, grad, args...)
+    ad_value_and_gradient!(p, grad, args...)
+    @allocated ad_value_and_gradient!(p, grad, args...)
+end
+
+@testset "reverse through helpers that make several arrays" begin
+    x = [0.3, -0.7, 1.1]
+    L = [1.5 0.1 0.3; 0.2 1.1 0.7; -0.3 0.4 0.9]
+    for (name, spec, args, points, bytes) in (
+            ("tuple", HA_PAIR_SCORE, (x,), (2x, -x), 0),
+            ("nested", HA_NESTED_SCORE, (x,), (2x, -x), 0),
+            ("loop", HA_COLUMNS_SCORE, (L,), (2L, -L), 0),
+            ("branch", HA_BRANCH_SCORE, (x,), (-x, [0.2, 0.5, 0.1]), 0),
+            ("previous", HA_PREVIOUS_SCORE, (x, 3), (2x, -x), nothing))
+        @testset "$name" begin
+            plain = prepare(spec; want = :score)
+            buffered = prepare_nonallocating(plain, args...)
+            expected = prepare_ad(plain, HA_BACKEND, args...; active = :x)
+            actual = prepare_ad(buffered, HA_BACKEND, args...; active = :x)
+            grad, reference = similar(args[1]), similar(args[1])
+            for point in (args[1], points..., args[1])
+                rest = args[2:end]
+                value, _ = ad_value_and_gradient!(actual, grad, point, rest...)
+                oracle, _ = ad_value_and_gradient!(expected, reference, point, rest...)
+                @test value == oracle
+                @test grad ≈ reference
+            end
+            bytes === nothing || @test ha_gradient_allocations(actual, grad, args) == bytes
+        end
+    end
+end
+
+# A helper whose arrays depend on bound data only: the differentiated program
+# holds what each step made at preparation, and a body that adds to its array
+# must start from a new one on every call, not from the array it already filled.
+@traceable function ha_accumulate(D, w)
+    out = zeros(length(D))
+    for i in eachindex(D)
+        out[i] = out[i] + D[i]
+        out[i] += w
+    end
+    out
+end
+@traceable ha_shifted(x, D) = (o = ha_accumulate(D, 1.0); o .* x)
+@traceable function ha_accumulate_two(D, w)
+    out, c = zeros(length(D)), copy(D)
+    for i in eachindex(D)
+        out[i] += D[i] + w
+        c[i] += w
+    end
+    (out, c)
+end
+@traceable ha_shifted_two(x, D) = (o = ha_accumulate_two(D, 1.0); o[1] .* x .+ o[2])
+
+@testset "a gradient repeats the stores into an array of bound data" begin
+    one_array = @kernel ha_shifted_score(x::Vector{Float64}, D::Vector{Float64}) = begin
+        y = ha_shifted(x, D)
+        score = sum(y)
+    end
+    two_arrays = @kernel ha_shifted_two_score(x::Vector{Float64}, D::Vector{Float64}) = begin
+        y = ha_shifted_two(x, D)
+        score = sum(y)
+    end
+    x, D = [1.0, 2.0], [0.5, 0.25]
+    for (spec, score) in ((one_array, 4.0), (two_arrays, 6.75))
+        k = prepare_nonallocating(prepare(spec; want = :score, bound = (; D)), x)
+        p = prepare_ad(k, HA_BACKEND, x; active = :x)
+        grad = similar(x)
+        for _ in 1:3
+            value, _ = ad_value_and_gradient!(p, grad, x)
+            @test value == k(x) == score
+            @test grad == [1.5, 1.25]
+        end
+        @test ha_gradient_allocations(p, grad, (x,)) == 0
+    end
+    @test D == [0.5, 0.25]
+end
