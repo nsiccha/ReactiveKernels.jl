@@ -65,8 +65,13 @@ end
         for k in (cell, part)
             report = partition_locality(k)
             @test all(e.status !== :whole for e in report)
-            for name in (:flat, :Z, :B, :mu)
-                @test only(e.status for e in report if e.value === name) === :rows
+            # `flat` is a `view` of the port `u`. It builds no elements, so it
+            # stays a lazy `:input` that `Z` reads at rows (RK 0.1.82), like `u`
+            # itself. The values computed from it are computed at rows.
+            status(name) = only(e.status for e in report if e.value === name)
+            @test status(:u) === :input && status(:flat) === :input
+            for name in (:Z, :B, :mu)
+                @test status(name) === :rows
             end
         end
         for v in (u, -u), i in (1, 4)
