@@ -2118,34 +2118,46 @@ na_fill_bytes(dest, f, args, hoisted, bc) =
     n <= 33 && @test na_fill_bytes(dest, f, args, hoisted, bc) == 0
 end
 
-# A tainted mean of 12 operands, materialized because a plate cell reads it.
-# The length-1 `b` is extruded, so the step takes the indexed AD-only fill
-# (`_ad_na_fill!`), not the direct linear one.
-@kernel wide_mean_plate_naad(theta::Vector{Float64}, b::Vector{Float64},
-        x1::Vector{Float64}, x2::Vector{Float64}, x3::Vector{Float64},
-        x4::Vector{Float64}, x5::Vector{Float64}, x6::Vector{Float64},
-        x7::Vector{Float64}, x8::Vector{Float64}, x9::Vector{Float64},
-        x10::Vector{Float64}, y::Vector{Float64}) = begin
-    mu = .+(theta, b, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10)
-    lp = plate(y, mu) do yi, mi
-        -0.5 * (yi - mi)^2
+# A regression mean of 12 operands (an intercept, a gathered group effect and
+# ten coefficient-times-covariate terms) that plate cells over groups gather:
+# the mean is a materialized tainted step, and the gather's view is not
+# linearly indexed, so the step takes the indexed AD-only fill
+# (`_ad_na_fill!`). On RK 62f67acc8 its preparation was refused here with
+# the `_ntuple` of `_ad_na_broadcast_hoisted` (snag `rk-ad-broadcast-10677923`).
+@kernel wide_mean_groups_naad(beta::Vector{Float64}, r::Vector{Float64},
+        g::Vector{Int}, x1::Vector{Float64}, x2::Vector{Float64},
+        x3::Vector{Float64}, x4::Vector{Float64}, x5::Vector{Float64},
+        x6::Vector{Float64}, x7::Vector{Float64}, x8::Vector{Float64},
+        x9::Vector{Float64}, x10::Vector{Float64}, y::Vector{Float64},
+        groups::Vector{Vector{Int}}) = begin
+    mu = .+(beta[1], r[g], beta[2] .* x1, beta[3] .* x2, beta[4] .* x3,
+            beta[5] .* x4, beta[6] .* x5, beta[7] .* x6, beta[8] .* x7,
+            beta[9] .* x8, beta[10] .* x9, beta[11] .* x10)
+    lp = plate(groups) do ix
+        sum(-0.5 .* (y[ix] .- mu[ix]) .^ 2)
     end
     total::Float64 = sum(lp)
 end
-@testset "a tainted mean of 12 operands read in a plate cell" begin
-    theta0 = collect(range(-0.5, 0.5; length = 6))
+@testset "a mean of 12 operands gathered by plate cells over groups" begin
+    beta0 = collect(range(0.1, 1.1; length = 11))
+    r0, g0 = [0.1, -0.2, 0.3], [1, 2, 3, 1, 2, 3]
     xs = Tuple(collect(range(0.1j, 0.2j; length = 6)) for j in 1:10)
     y0 = collect(range(1.0, 2.0; length = 6))
-    bound = (; b = [0.25], (Symbol(:x, j) => xs[j] for j in 1:10)..., y = y0)
-    kbna = prepare_nonallocating(wide_mean_plate_naad; have = (:theta, keys(bound)...),
-                                 want = :total, bound)
-    prep = prepare_ad(kbna, NA_AD_BACKEND, theta0; active = :theta,
+    bound = (; r = r0, g = g0, (Symbol(:x, j) => xs[j] for j in 1:10)..., y = y0,
+             groups = [[1, 2], [3, 4, 5], [6]])
+    kbna = prepare_nonallocating(wide_mean_groups_naad;
+                                 have = (:beta, keys(bound)...), want = :total, bound)
+    # Vacuity: the mean stays a materialized step.
+    @test any(op -> op isa ReactiveKernels._MaterializeStep, called_ops(kbna))
+    prep = prepare_ad(kbna, NA_AD_BACKEND, beta0; active = :beta,
                       type_stability = :error)
-    mu = theta0 .+ 0.25 .+ sum(xs)
-    gradient = similar(theta0)
-    value, _ = ad_value_and_gradient!(prep, gradient, theta0)
-    @test value ≈ sum(-0.5 .* (y0 .- mu) .^ 2)
-    @test gradient ≈ y0 .- mu
+    gradient = similar(beta0)
+    for beta in (beta0, beta0 .+ 0.01)
+        mu = beta[1] .+ r0[g0] .+ sum(beta[j + 1] .* xs[j] for j in 1:10)
+        value, _ = ad_value_and_gradient!(prep, gradient, beta)
+        @test value ≈ sum(-0.5 .* (y0 .- mu) .^ 2)
+        @test gradient ≈ [sum(y0 .- mu); [sum((y0 .- mu) .* x) for x in xs]]
+    end
 end
 
 # A non-allocating program takes its operation table, cache tuple and cache
