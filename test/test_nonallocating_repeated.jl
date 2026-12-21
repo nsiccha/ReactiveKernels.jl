@@ -96,6 +96,22 @@ end
     @test (d, q0, q1) == inputs_before
 end
 
+@testset "row gathers keep the type of the colon index" begin
+    spec = @kernel gather_rows(x::Matrix{Float64}, i::Int, ids::Vector{Int}) = begin
+        row = x[i, :]
+        rows = x[ids, :]
+    end
+    x = [1.0 2.0 3.0; -1.0 0.5 -0.25]
+    k = prepare_nonallocating(spec, x, 1, [2, 1]; have = (:x, :i, :ids),
+        want = (:row, :rows), type_stability = :error, type_stability_level = :all)
+    for (a, i, ids) in ((x, 1, [2, 1]), (x, 2, [1, 1]), (x[:, 1:2], 2, Int[]),
+                        (x, 1, [1, 2]))
+        row, rows = k(a, i, ids)
+        @test row == a[i, :]
+        @test rows == a[ids, :]
+    end
+end
+
 bound_number_na_spec = @kernel bound_number_nonallocating(
         q::Vector{Float64}, d::Vector{Float64}, s::Float64) = begin
     z = q .* d .* s
