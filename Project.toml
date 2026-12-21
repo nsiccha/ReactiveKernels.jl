@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.195"
+version = "0.2.196"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -59,6 +59,7 @@ Treebars = {url = "https://github.com/nsiccha/Treebars.jl.git", rev = "36a242687
 
 [compat]
 AbstractFFTs = "1"
+Bessels = "0.2"
 CategoricalArrays = "0.10, 1"
 ChainRulesCore = "1"
 DiffRules = "1.15"
@@ -95,6 +96,7 @@ julia = "1.10"
 [extras]
 AbstractFFTs = "621f4979-c628-5d54-868e-fcf4e3e8185c"
 BenchmarkTools = "6e4b80f9-dd63-53aa-95a3-0cdb28fa8baf"
+Bessels = "0e736298-9ec6-45e8-9647-e4fc86a2fe38"
 CategoricalArrays = "324d7699-5711-5eae-9e2f-1d82baa6b597"
 ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 Distributions = "31c24e10-a181-5473-b8eb-7969acd0382f"
@@ -116,4 +118,4 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["AbstractFFTs", "BenchmarkTools", "CategoricalArrays", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "FFTA", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]
+test = ["AbstractFFTs", "BenchmarkTools", "Bessels", "CategoricalArrays", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "FFTA", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]

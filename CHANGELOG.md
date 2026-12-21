@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.196
+
+- `jax_source` resolves calls such as `T(c)` in lowered Julia helpers
+  with a bound `where T` parameter. This lets kernels use
+  `Bessels.besselk0(x)` and `Bessels.besselk1(x)` for positive `Float64`
+  inputs. Guard zero in the kernel when the surrounding expression has
+  a finite limit there.
+
 ## 0.2.195
 
 - `partition_footprint` follows fixed slices such as `m[:, 2]` inside a
