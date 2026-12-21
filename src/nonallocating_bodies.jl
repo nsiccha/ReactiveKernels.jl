@@ -17,12 +17,14 @@
 #
 # A buffer stands in for a fresh array only while nothing else can still read
 # what it held:
-# - A previous result may come back as an input. Every array the body makes
-#   with `zeros`, `ones` or `copy` therefore passes all inputs that can hold
-#   storage (`guards`) to the alias check of the destination driver, in nested
-#   helpers as well. The step of another expression (`2 .* x`) passes only what
-#   it reads, and may write over it, so it keeps its buffer only if no input
-#   that could be its previous array is read later (`_body_unguarded!`).
+# - An array the helper returns may come back as an input. Every array the body
+#   makes with `zeros`, `ones` or `copy` therefore passes all inputs that can
+#   hold storage (`guards`) to the alias check of the destination driver, in
+#   nested helpers as well; the check is dropped again for an array the helper
+#   does not return (`_body_buffers!`). The step of another expression
+#   (`2 .* x`) passes only what it reads, and may write over it. If the helper
+#   may return its array, it keeps its buffer only if no input that could be
+#   that array is read later (`_body_unguarded!`).
 # - A step inside a loop runs again. It keeps its buffer only if no name that
 #   may still hold the array of an earlier iteration is read later
 #   (`_body_live!`).
@@ -419,7 +421,7 @@ function _decompose_body!(ctx::_FusedDecomposition, statements, result, f, types
     marks = (length(ctx.ops), length(ctx.caches))
     out = Any[]
     if !all(st -> _body_emit!(out, st, env, false), code) ||
-       !nested && !_body_buffers!(out, ctx, marks[1], env)
+       !nested && !_body_buffers!(out, ctx, marks[1], env, value)
         resize!(ctx.ops, marks[1])
         resize!(ctx.caches, marks[2])
         return nothing
@@ -442,7 +444,8 @@ _body_guard(T) = !isbitstype(T) &&
 # fresh array instead (see the top of this file). Runs once, over the
 # outermost body with every nested helper in place. `false` when no step keeps
 # a buffer, or when the body writes into an input.
-function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int, operands)
+function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int, operands,
+                        result::Symbol)
     length(ctx.ops) > before || return false
     emitted = Expr(:block, out...)
     steps = ctx.offset + length(ctx.ops)
@@ -466,30 +469,44 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     for (j, names) in reads.repeated
         any(name -> j in get(origins, name, ()), names) && push!(fresh, j)
     end
-    _body_unguarded!(fresh, code, reads, origins, env, ctx)
+    _body_unguarded!(fresh, code, reads, origins, origins[result], env, ctx)
     delete!(fresh, _BODY_INPUT)
     length(fresh) < length(ctx.ops) - before || return false
-    isempty(fresh) && return true
     _nonalloc_map_steps!(emitted, steps) do j, call
-        j in fresh || return call
-        ctx.caches[j-ctx.offset] = nothing
-        _plain_call(j, call.args[4:end]...)
+        operands = call.args[4:end]
+        if j in fresh
+            ctx.caches[j-ctx.offset] = nothing
+            return _plain_call(j, operands...)
+        end
+        # No input can be an array the helper never returned.
+        j in origins[result] ||
+            resize!(call.args, 3 + _body_step_operands(ctx.ops[j-ctx.offset], operands))
+        call
     end
     true
 end
+# How many of a step's operands make its array; the rest are only checked for
+# sharing memory with it.
+_body_step_operands(::_FillForUpdate{F,N}, operands) where {F,N} = N
+_body_step_operands(::_CopyForUpdate, operands) = 1
+_body_step_operands(op, operands) = length(operands)
+
 
 # Collect in `fresh` the steps without guards that could write over an array the
-# body still reads: an input that may be the step's previous array, or, in a
-# loop, that array itself. A broadcast (`_MaterializeStep`) and a comprehension
-# (`_CollectStep`) may have such an operand, since they give the right values or
-# a new array then, so for them only later reads count. Another operation, such
-# as `v = A * v`, reads its operands while it writes.
-function _body_unguarded!(fresh::Set{Int}, ex, reads, origins, env, ctx::_FusedDecomposition)
+# body still reads: an input that may be the step's previous array, which only
+# an array in `returned` can be, or, in a loop, that array itself. A broadcast
+# (`_MaterializeStep`) and a comprehension (`_CollectStep`) may have such an
+# operand, since they give the right values or a new array then, so for them
+# only later reads count. Another operation, such as `v = A * v`, reads its
+# operands while it writes.
+function _body_unguarded!(fresh::Set{Int}, ex, reads, origins, returned::Set{Int}, env,
+                          ctx::_FusedDecomposition)
     ex isa Expr || return fresh
     if ex.head === :body_step
         j, T = ex.args[1]::Int, ex.args[2]
         op = ctx.ops[j-ctx.offset]
-        may_be_input(name) = _BODY_INPUT in get(origins, name, (_BODY_INPUT,)) &&
+        may_be_input(name) = j in returned &&
+            _BODY_INPUT in get(origins, name, (_BODY_INPUT,)) &&
             _body_may_share(get(env, name, Any), T)
         if !(op isa Union{_FillForUpdate,_CopyForUpdate})
             operands = op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
@@ -499,7 +516,7 @@ function _body_unguarded!(fresh::Set{Int}, ex, reads, origins, env, ctx::_FusedD
              any(name -> may_be_input(name) || own(name), operands)) && push!(fresh, j)
         end
     end
-    foreach(a -> _body_unguarded!(fresh, a, reads, origins, env, ctx), ex.args)
+    foreach(a -> _body_unguarded!(fresh, a, reads, origins, returned, env, ctx), ex.args)
     fresh
 end
 

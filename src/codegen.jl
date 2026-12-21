@@ -13604,11 +13604,11 @@ each array it makes with `zeros`, `ones` or `copy`: one array or several
 returned in a tuple, arrays made in a loop or a branch, and those of the
 `@traceable` helpers it calls. Its statements, loops and branches run as
 written. An array still read in the next iteration, or passed to a function
-that may keep it, is allocated afresh. So is the result of another operation
-that could write over an argument of the same element type, which may be the
-previous result: `2 .* x` when the helper reads such an argument later, and
-`A * x` with such an argument. A helper that stores into its own argument, calls
-itself, or uses `break`, `continue` or a statement outside this grammar is
+that may keep it, is allocated afresh. So is a returned array of another
+operation that could write over an argument of the same element type, which may
+be the previous result: `2 .* x` when the helper reads such an argument later,
+and `A * x` with such an argument. A helper that stores into its own argument,
+calls itself, or uses `break`, `continue` or a statement outside this grammar is
 called as written and allocates its arrays.
 
 Cache types and step selection are fixed at preparation from static types. A

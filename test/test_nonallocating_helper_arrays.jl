@@ -145,6 +145,16 @@ end
     end
     (b, c)
 end
+# A product and a dotted array the helper does not return, so neither can come
+# back as an input.
+@traceable function ha_inside(A, x)
+    b, d = A * x, 2.0 .* x
+    c = zeros(length(b))
+    for i in 1:length(b)
+        c[i] = b[i] + d[i] * x[i]
+    end
+    c
+end
 # One array is passed to a function that keeps it.
 const HA_KEPT = Vector{Float64}[]
 ha_keep(x)::Float64 = (push!(HA_KEPT, x); 0.0)
@@ -198,6 +208,9 @@ end
 const HA_PRODUCT = @kernel ha_product_kernel(A::Matrix{Float64}, x::Vector{Float64}) = begin
     y = ha_product(A, x)
 end
+const HA_INSIDE = @kernel ha_inside_kernel(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    y = ha_inside(A, x)
+end
 const HA_KEEPING = @kernel ha_kept_kernel(x::Vector{Float64}) = begin
     y = ha_kept(x)
 end
@@ -232,7 +245,9 @@ ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
             ("named", HA_NAMED, ((x, 3), (2x, 3), (collect(0.1:0.1:0.9), 9), (Float64[], 0))),
             ("loop", HA_COLUMNS, ((L,), (2L,), (ones(5, 5),), (zeros(0, 0),))),
             ("branch", HA_BRANCH, ((x,), (-x,), ([1.0, 1.0],), ([-1.0, -1.0, 2.0, 3.0],))),
-            ("block", HA_BLOCK, ((x,), (-x,), (collect(0.1:0.1:0.9),), (Float64[],))))
+            ("block", HA_BLOCK, ((x,), (-x,), (collect(0.1:0.1:0.9),), (Float64[],))),
+            ("inside", HA_INSIDE, ((L, x), (2L, -x), (ones(9, 9), collect(0.1:0.1:0.9)),
+                                   (zeros(0, 0), Float64[]))))
         plain = prepare(spec)
         k = prepare_nonallocating(plain, first(calls)...)
         for args in (calls..., first(calls))
@@ -276,6 +291,11 @@ ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
             @test k(again, 3) == expected
             @test again == saved
         end
+        k, plain = prepare_nonallocating(HA_INSIDE, L, x), prepare(HA_INSIDE)
+        again = k(L, x)
+        saved, expected = copy(again), plain(L, copy(again))
+        @test k(L, again) == expected
+        @test again == saved
         # Whichever argument the previous result comes back as.
         k, plain = prepare_nonallocating(HA_DOTTED, x, 2x), prepare(HA_DOTTED)
         for member in 1:2, pass in (y -> (y, 2x), y -> (3x, y), y -> (y, y))
