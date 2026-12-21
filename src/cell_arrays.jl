@@ -804,11 +804,15 @@ end
 # its indices allow (`_cell_array_gather`). Only a whole statement: a
 # gather inside another expression keeps Julia's indexing. An index naming
 # `end` or `begin` keeps it too, since that syntax means the source's own
-# extent.
+# extent. A typed array literal `T[a, b, ...]` has the same syntax
+# (`Expr(:ref, T, a, b, ...)`) but builds a vector and gathers nothing, so it
+# keeps Julia's literal: the gather's generic method would splat its entries,
+# and past Julia's 32-element splat limit that call dispatches at run time.
 function _cell_array_statement_producer(x)
     producer = _cell_array_producer(x)
     producer === nothing || return producer
     x isa Expr && x.head === :ref && length(x.args) >= 2 || return nothing
+    _cell_array_element_type(x.args[1]) && return nothing
     indices = x.args[2:end]
     _any_of(i -> Meta.isexpr(i, :...) || _cell_array_has(i, Set((:end, :begin))), indices) &&
         return nothing
@@ -818,6 +822,9 @@ function _cell_array_statement_producer(x)
     _symbol_in(x.args[1], (:__constants__, :__callables__)) && return nothing
     Expr(:call, _cell_array_ref(:_cell_array_gather), x.args[1], indices...)
 end
+# Whether an indexed head names a type: the element type of a typed array
+# literal, written as a type or a (qualified) global binding to one.
+_cell_array_element_type(head) = head isa Type || _cell_array_function(head) isa Type
 function _cell_array_producer(x)
     x isa Expr && x.head === :call || return nothing
     fn = _cell_array_function(first(x.args))
