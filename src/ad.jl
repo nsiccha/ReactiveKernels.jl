@@ -217,6 +217,7 @@ end
 
 _ad_gradient_buffer_storage(backend, point, contexts) = nothing
 _ad_prepared_storage(op, backend, point, contexts) = nothing
+_ad_prepared_storage(::Val{:pullback}, backend, point, contexts) = Dict{UInt,Nothing}()
 _ad_prepared_storage(::Val{:gradient}, backend, point::Tuple, contexts) =
     (; point = _ad_scalar_point_storage(point),
        buffers = _ad_gradient_buffer_storage(backend, point, contexts))
@@ -4139,51 +4140,82 @@ _ad_cache_content(context::DifferentiationInterface.Cache) =
     (DifferentiationInterface.unwrap(context),)
 _ad_cache_content(context) = ()
 
-# Whether a caller's value `x` may share memory with what `held` holds. Arrays
-# compare by `Base.mightalias`, which may report an overlap that is not there
-# (two disjoint views of one parent) but never misses one; such a report costs
-# only a copy. Tuples, named tuples, `Ref`s, arrays of mutable elements and
-# struct fields are searched on both sides.
-_ad_shares_memory(x, held) = false
-_ad_shares_memory(x::Union{Tuple,NamedTuple}, held) =
-    _ad_any_shares_memory(Tuple(x), held)
-_ad_shares_memory(x::Base.RefValue, held) =
-    isassigned(x) && _ad_shares_memory(x[], held)
-_ad_shares_memory(x::AbstractArray, held) = _ad_held_overlap(x, held) ||
-    (!isbitstype(eltype(x)) && any(e -> _ad_shares_memory(e, held), x))
-_ad_any_shares_memory(::Tuple{}, held) = false
-_ad_any_shares_memory(x::Tuple, held) = _ad_shares_memory(first(x), held) ||
-    _ad_any_shares_memory(Base.tail(x), held)
+# Whether a caller's value `x` may share memory with what `held` holds.
+# A conservative match (e.g. disjoint views of one parent) costs only a copy.
+_ad_shares_memory(x, held, ids = nothing) = false
+_ad_shares_memory(x::Union{Tuple,NamedTuple}, held, ids) =
+    _ad_any_shares_memory(Tuple(x), held, ids)
+_ad_shares_memory(x::Base.RefValue, held, ids) =
+    isassigned(x) && _ad_shares_memory(x[], held, ids)
+_ad_any_shares_memory(::Tuple{}, held, ids) = false
+_ad_any_shares_memory(x::Tuple, held, ids) =
+    _ad_shares_memory(first(x), held, ids) ||
+    _ad_any_shares_memory(Base.tail(x), held, ids)
 
-_ad_held_overlap(x::AbstractArray, held::AbstractArray) =
-    Base.mightalias(x, held) ||
-    (!isbitstype(eltype(held)) && any(e -> _ad_held_overlap(x, e), held))
-_ad_held_overlap(x::AbstractArray, held::Union{Tuple,NamedTuple}) =
-    _ad_any_held_overlap(x, Tuple(held))
-_ad_held_overlap(x::AbstractArray, held::Base.RefValue) =
-    isassigned(held) && _ad_held_overlap(x, held[])
-_ad_any_held_overlap(x, ::Tuple{}) = false
-_ad_any_held_overlap(x, held::Tuple) = _ad_held_overlap(x, first(held)) ||
-    _ad_any_held_overlap(x, Base.tail(held))
-@generated function _ad_held_overlap(x::AbstractArray, held::H) where {H}
+function _ad_shares_memory(x::AbstractArray, held, ids)
+    held === () && return false
+    isbitstype(eltype(x)) && return _ad_any_array(Base.mightalias, x, held)
+    # Comparing every row of a ragged seed with every cached row is quadratic.
+    # Index the storage identities used by mightalias, including the outer array
+    # and view parents. Refill the index as rows can change per call.
+    ids = ids === nothing ? Dict{UInt,Nothing}() : empty!(ids)
+    _ad_any_array(_ad_record_storage!, ids, x)
+    _ad_any_array(_ad_storage_match, ids, held)
+end
+
+function _ad_record_storage!(ids, a)
+    for id in Base.dataids(a)
+        ids[id] = nothing
+    end
+    false
+end
+_ad_storage_match(ids, a) = any(id -> haskey(ids, id), Base.dataids(a))
+
+# Pass the array or dictionary separately. Julia 1.10 boxed a closure
+# capturing it (or a Set wrapper) on each visit to a nested cell's tables.
+function _ad_any_array(f::F, x, a::AbstractArray) where {F}
+    f(x, a) && return true
+    isbitstype(eltype(a)) && return false
+    # A scratch slot can be empty until its cell first runs. Later slots
+    # can already hold arrays that overlap an input.
+    for i in eachindex(a)
+        isassigned(a, i) && _ad_any_array(f, x, a[i]) && return true
+    end
+    false
+end
+_ad_any_array(f::F, x, held::Base.RefValue) where {F} =
+    isassigned(held) && _ad_any_array(f, x, held[])
+_ad_any_array(f::F, x, held::NamedTuple) where {F} = _ad_any_array(f, x, values(held))
+_ad_any_array(f, x, ::Tuple{}) = false
+_ad_any_array(f::F, x, held::Tuple) where {F} =
+    _ad_any_array(f, x, first(held)) || _ad_any_array(f, x, Base.tail(held))
+# A nested plate calls the cell body over its runtime tables. The plan and
+# syntax tree contain partially filled dictionaries and cycles.
+@inline _ad_any_array(f::F, x, k::NonAllocatingKernel) where {F} =
+    _ad_any_array(f, x, k.f) || _ad_any_array(f, x, k.tables)
+@inline _ad_any_array(f::F, x, k::PreparedKernel) where {F} =
+    _ad_any_array(f, x, k.f) || _ad_any_array(f, x, k.constants) ||
+    _ad_any_array(f, x, k.callables)
+@generated function _ad_any_array(f::F, x, held::H) where {F,H}
     (isstructtype(H) && fieldcount(H) > 0 &&
      !(H <: Union{Function,Module,Type,Symbol,String})) || return false
-    checks = [:(isdefined(held, $i) && _ad_held_overlap(x, getfield(held, $i)))
+    checks = [:(isdefined(held, $i) && _ad_any_array(f, x, getfield(held, $i)))
               for i in 1:fieldcount(H)]
     foldr((a, b) -> Expr(:||, a, b), checks)
 end
 
 # `x` itself when it shares no memory with `held`, else a copy of the same type.
-_ad_unshared(x, held) = _ad_shares_memory(x, held) ? _ad_snapshot(x) : x
+_ad_unshared(x, held, ids = nothing) =
+    _ad_shares_memory(x, held, ids) ? _ad_snapshot(x) : x
 # Keep wide seeds concrete through the alias check as well. Literal field
 # indices also keep dissimilar inputs (e.g. a matrix and a vector) distinct.
-@generated function _ad_unshared(x::Tuple, held)
-    entries = [:(_ad_unshared(getfield(x, $i), held)) for i in 1:fieldcount(x)]
+@generated function _ad_unshared(x::Tuple, held, ids)
+    entries = [:(_ad_unshared(getfield(x, $i), held, ids)) for i in 1:fieldcount(x)]
     Expr(:tuple, entries...)
 end
-_ad_unshared(x::NamedTuple{N}, held) where {N} =
-    NamedTuple{N}(_ad_unshared(values(x), held))
-_ad_unshared(x::Number, held) = x
+_ad_unshared(x::NamedTuple{N}, held, ids) where {N} =
+    NamedTuple{N}(_ad_unshared(values(x), held, ids))
+_ad_unshared(x::Number, held, ids) = x
 _ad_snapshot(x::Array) = isbitstype(eltype(x)) ? copy(x) : deepcopy(x)
 _ad_snapshot(x) = deepcopy(x)
 
@@ -4195,9 +4227,10 @@ _ad_snapshot(x) = deepcopy(x)
 # and reading its fields dynamically (624 B per call for two arguments).
 function _ad_pullback_inputs(prepared, seed, args, kwargs::NamedTuple)
     owned = _ad_owned_storage(prepared)
+    ids = prepared.storage
     point, contexts = _ad_prepared_arguments(
-        prepared, _ad_unshared(args, owned), _ad_unshared(kwargs, owned))
-    _ad_unshared(seed, owned), point, contexts
+        prepared, _ad_unshared(args, owned, ids), _ad_unshared(kwargs, owned, ids))
+    _ad_unshared(seed, owned, ids), point, contexts
 end
 
 # Caller-owned storage for an in-place pullback that overlaps anything the call
@@ -4304,12 +4337,12 @@ function ad_value_and_pullback!(
         prepared, seed, args, NamedTuple(kwargs))
     _ad_shares_memory(cotangent, (seed, point,
         map(DifferentiationInterface.unwrap,
-            _ad_without_value_box(prepared.call, contexts))...)) ||
+            _ad_without_value_box(prepared.call, contexts))...), prepared.storage) ||
         return _ad_prepared_value_and_pullback!(
             prepared, cotangent, seed, point, contexts)
     value, computed = _ad_prepared_value_and_pullback!(
         prepared, _ad_destination_temporary(cotangent), seed, point, contexts)
-    value = _ad_unshared(value, cotangent)
+    value = _ad_unshared(value, cotangent, prepared.storage)
     _ad_copy_cotangent!(cotangent, computed)
     value, cotangent
 end
