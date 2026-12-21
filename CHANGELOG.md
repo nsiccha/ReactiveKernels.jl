@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.202
+
+- A `jax_source` module now evaluates a derivative rule whose integer
+  argument is a prepared integer known while tracing (a `StaticInt`), such as
+  the trial or observed count of `loggamma(a + n) - loggamma(a)` or of a
+  beta-binomial law with a traced shape. The call passes that integer to the
+  rule as a JAX value; before, the rule's branch on it raised `cond branch
+  outputs must have the same pytree structure`.
+
 ## 0.2.201
 
 - `ReactiveKernels.flatppl_source` translates a single deterministic kernel
