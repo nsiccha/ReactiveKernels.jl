@@ -265,6 +265,48 @@ end
     @test cx ≈ yc .* exp.(x1) .* z0 && cz ≈ yc .* exp.(x1)
 end
 
+# Bound data with hundreds of fields of mixed kinds, as a model's layout
+# constants and data are. The checks unroll over the fields that can hold
+# storage: a recursion through the tuple allocated and dispatched at each of
+# them, quadratic in their number.
+@kernel pullback_wide_bound(x::Vector{Float64}, data) = begin
+    y::Vector{Float64} = exp.(x) .* data.scale
+    return y
+end
+function check_bytes(x, held, ids)
+    RK._ad_shares_memory(x, held, ids)
+    @allocated RK._ad_shares_memory(x, held, ids)
+end
+
+@testset "bound data with hundreds of fields" begin
+    leaf(i) = (i, Float64(i), fill(Float64(i), 3), collect(1:(i % 5)), isodd(i),
+               [Symbol(:s, j) for j in 1:4], nothing)[mod1(i, 7)]
+    m = 390
+    data = NamedTuple{(ntuple(i -> Symbol(:f, i), m)..., :scale, :late)}(
+        (map(leaf, 1:m)..., 2.0, zeros(n)))
+    q = prepare_nonallocating(prepare(pullback_wide_bound; want = :y,
+                                      bound = (; data)), x0)
+    p = prepare_ad_pullback(q, REV, s0, x0; active = :x)
+    dx = zero(x0)
+    @test disjoint_bytes(p, dx, s0, x0) == 0
+    @test dx ≈ 2 .* s0 .* exp.(x0)
+    # A destination in the last bound field is found and still written.
+    value, cotangent = ad_value_and_pullback!(p, data.late, s0, x1)
+    @test cotangent === data.late && cotangent ≈ 2 .* s0 .* exp.(x1)
+    @test value ≈ 2 .* exp.(x1)
+
+    nothings = ntuple(_ -> nothing, m)
+    for (x, held, shared) in ((view(data.late, 2:3), data, true),
+                              (copy(data.late), data, false),
+                              (x0, (nothings, data), false),
+                              ((1, :a, nothing, view(data.late, 1:2)), data, true),
+                              ([view(data.late, 1:2)], (nothings, data), true))
+        ids = Dict{UInt,Nothing}()
+        @test (@inferred RK._ad_shares_memory(x, held, ids)) == shared
+        @test check_bytes(x, held, ids) == 0
+    end
+end
+
 @testset "dataflow pullbacks own no storage and take no copy" begin
     p = prepare_ad_pullback(pullback_alias_exp, REV, s0, x0; active = :x,
                             want = :y)
