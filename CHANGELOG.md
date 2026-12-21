@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.190
+
+- Reading back a printed kernel now builds ports typed with `typeof(M.f)`
+  and graph constructor arguments such as `Symbol("##selected#1")` without
+  evaluating generated Julia code. The builder checks that the names refer
+  to Julia's own `typeof` and `Symbol`.
+
 ## 0.2.189
 
 - In `prepare_nonallocating`, a call through a HAVE port whose static type is
