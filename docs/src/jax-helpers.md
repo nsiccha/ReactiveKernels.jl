@@ -34,6 +34,9 @@ and `Base.afoldl`.
 Broadcasting `Ref(x)` passes `x` whole. Captures stay runtime inputs; host
 `prepare_data` uses the same translation.
 
+For back substitution, use `for i in hi:-1:lo` with signed integer bounds
+and a literal `-1`.
+
 Independent copies can use [array operations](jax-array-loops.md).
 
 JAX functions and `prepare_data` translate anonymous functions

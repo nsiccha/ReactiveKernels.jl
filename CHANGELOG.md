@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.197
+
+- `jax_source` translates descending loops such as `for i in length(x):-1:1`
+  in kernels and `@traceable` helpers. A literal step of `-1` visits signed
+  integer indices in Julia order, including in back substitution.
+
 ## 0.2.196
 
 - `jax_source` resolves calls such as `T(c)` in lowered Julia helpers
