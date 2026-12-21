@@ -113,17 +113,32 @@ code at `:all`, including Enzyme's compiler paths.
 
 ## The derivative native Enzyme runs
 
-Preparation checks that the prepared program is type stable. With native Enzyme, a gradient runs another program: the derivative Enzyme compiles from that code. At the default `type_stability_level = :all`, every native-Enzyme `prepare_ad*` also evaluates its operator once at the exemplar and reads Enzyme's report of the derivatives that evaluation ran. A call the derivative dispatches at run time, a call Enzyme differentiates at run time, and a boxed value are findings of `type_stability`: warned once per process, or refused with `type_stability = :error`. The derivative's allocations, on Julia's heap or native (Enzyme's tape, which `@allocated` does not count), are warned about with `ad_allocations = :warn` and refused with `ad_allocations = :error`; the default, `:ignore`, lists them only. `ad_derivative_report(ad, q, data, scale)` returns every finding with its source lines. A finding in the program ReactiveKernels generates names the statement it is in, by the value that statement assigns, as `ad_cost_profile` names it: its source lines hold a `macro expansion` at `rk:<value>:1`, and `rk:(other statements):1` for code between statements. A finding inside a function Enzyme differentiates on its own, such as `copyto!`, names its call site in its source lines only when that function has one call site in the derivative. With the Enzyme dogfood repair `derivative_report_call_sites`, a finding in a function called from several places also lists them as `call_sites`, each with its own source lines, and `Enzyme.call_chains(finding)` gives one complete chain per call path. Warnings and refusals print those call sites, so a finding in a helper that two statements call names both statements. Reading the derivative needs the Enzyme dogfood repair `derivative_report`; with another Enzyme the derivative is not checked.
+Preparation checks the program's type stability. With native Enzyme and the default `type_stability_level = :all`, each `prepare_ad*` also evaluates its operator once at the exemplar. The derivative check requires Enzyme's dogfood repair `derivative_report`. Without it, the derivative goes unchecked.
+
+- Runtime dispatch, runtime differentiation and boxed values trigger a warning once per process or a refusal with `type_stability = :error`.
+- `ad_allocations` covers Julia heap allocations and native allocations such as Enzyme's tape, which `@allocated` misses. The default `:ignore` lists them. Use `:warn` for warnings or `:error` for refusal.
+
+`ad_derivative_report(ad, q, data, scale)` returns findings with source lines. In generated code, look for a `macro expansion` at `rk:<value>:1` for the statement assigning that value, as in `ad_cost_profile`, or `rk:(other statements):1` between statements.
+
+For a separately differentiated function such as `copyto!`, the source lines identify a unique call site. With the dogfood repair `derivative_report_call_sites`, findings with multiple callers list each site's source lines in `call_sites`. Warnings and refusals print them all. `Enzyme.call_chains(finding)` gives one complete chain per path.
+
+## Large programs
+
+Compiling the first native Enzyme gradient can take minutes. At 60,000 statements after Julia inlining, `prepare_ad*` attempts to group consecutive statements in a non-allocating program into separately compiled functions. Smaller programs and those without two suitable groups stay whole.
+
+Splitting requires Enzyme dogfood with `forward_over_reverse_tape` and `batched_box_float_shadow`. On Julia 1.10, builds with `array_grow_callee_shadow_address` also need `reverse_only_array_shadows` because a guarded read in a separate function could lose its derivative. Other builds and backends keep the whole program.
 
 ## Progress during preparation
 
-Preparing a native Enzyme gradient for a large program can take minutes, most of it in compiling the derivative. Pass a [Treebars](https://github.com/nsiccha/Treebars.jl) node as `progress` to see which step a preparation is in, for example the `node` of `with_progress(:state; description = "prepare the gradient") do node … end`, with `prepare_ad(spec, backend, x; active = :x, want = :score, progress = node)` inside. The node then shows these phases, each with its elapsed time:
+Pass a [Treebars](https://github.com/nsiccha/Treebars.jl) node to `prepare_ad(spec, backend, x; active = :x, want = :score, progress = node)` inside `with_progress(:state; description = "prepare the gradient") do node … end`. The node times each phase.
 
-- "build the program to differentiate";
-- "check its type stability";
-- "prepare, compile and check the derivative". With native Enzyme and the default `type_stability_level = :all`, the derivative compiles here even with `warm = false`.
+- "build the program to differentiate"
+- "check its type stability"
+- "prepare, compile and check the derivative". Native Enzyme compiles here at the default `type_stability_level = :all` even with `warm = false`.
 
-`prepare_ad_pullback`, `prepare_ad_pushforward`, `prepare_ad_hvp` and `prepare_ad_third` take the same keyword and show the same phases. A preparation that retries with plate-wise reverse sweeps shows the retry's phases under a "retry with plate-wise reverse sweeps" node. A Treebars snapshot file (`snapshot_progress`) of the node stays current through the compile from Treebars 0.1.14. The default `progress = nothing` records nothing, and a preparation's result is the same either way.
+`prepare_ad_pullback`, `prepare_ad_pushforward`, `prepare_ad_hvp` and `prepare_ad_third` support the same keyword and phases. Retries appear under "retry with plate-wise reverse sweeps". From Treebars 0.1.14, `snapshot_progress` keeps the snapshot file current during compilation. The default `progress = nothing` disables recording. Results are unchanged.
+
+## Related guides
 
 Derivative rules for an owned mathematical primitive belong to one [derivative graph](manual-derivative-rules.md). The native primal and the derivative use that graph's selected computations.
 

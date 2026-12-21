@@ -1617,6 +1617,7 @@ function _ad_na_refill_slot!(slot::Base.RefValue{<:_ADScanBuffers},
 end
 
 include("ad_column_scans.jl")
+include("ad_split.jl")
 
 _ad_na_ports(ast) = map(ast.args[1].args[5:end]) do arg
     arg isa Expr && arg.head === :(::) ? arg.args[1] : arg
@@ -1926,11 +1927,18 @@ function _ad_kernel_call(kernel::NonAllocatingKernel, args::Tuple,
         f, ad_constants, ad_callables; materialize_view_copies = true,
         externalize_scalars = true,
         body_memo = program === nothing ? nothing : program.externalized)
+    # A large program is differentiated in pieces (ad_split.jl), whose sizes
+    # are read from the body at the types the backend meets it with.
+    memo = program === nothing ? nothing : program.externalized
+    active = 4 .+ _ad_selector_indices(I)
+    operands = (ad_caches, driver, args...)
     if externalized === nothing
+        f = _ad_split_body!(memo, f, (ad_constants, ad_callables, operands...), active)
         return _ADNonAllocatingKernelCall{I,false,typeof(f),typeof(ad_constants),
                                           typeof(ad_callables),typeof(driver)}(
             f, ad_constants, ad_callables, driver), (cache_context,)
     end
+    externalized = _ad_split_externalized(memo, externalized, values, operands, active)
     packed, pack = _pack_named_hidden_operands(
         externalized, values,
         _ad_na_slot_names(stmts, _externalized_slots(externalized)), ad_constants)
@@ -3260,8 +3268,10 @@ function _ad_operator_attempt(op::Val{O}, kernel::_ADKernel, resolver,
     # The exemplars type the program exactly as the derivative will see it.
     values = _uninferred_values(kernel, map(Core.Typeof, resolved))
     candidate, sites = _pr_prepared_call(allowed_sites, _ad_native_enzyme(backend)) do
-        _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
-                 retain, _ad_operator_seeding(op, seeds, backend)...)
+        _ad_splitting(backend) do
+            _ad_call(kernel, resolved, active; scalar_output = _ad_operator_scalar_output(op),
+                     retain, _ad_operator_seeding(op, seeds, backend)...)
+        end
     end
     call, point, contexts, active_selector, external_values = candidate
     # Before the backend makes its shadows of the cache table.

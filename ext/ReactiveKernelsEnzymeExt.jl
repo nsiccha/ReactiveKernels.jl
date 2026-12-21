@@ -759,8 +759,18 @@ function _enzyme_derivative_report(f)
     ReactiveKernels.ADDerivativeReport(report.value, report.derivatives)
 end
 
-# Every answer is fixed for the process: it depends on the loaded Enzyme's
-# Julia source and, for `overwritten_reachable_data`, the libEnzyme it loaded.
+# A piece is a non-inlined call, so even ordinary Reverse differentiates it
+# in split mode. On Julia 1.10 the callee-growth change lost adjoints of a
+# guarded read from a fresh array before a BLAS call until the shadow repair
+# (benchmark/repro_enzyme_guarded_read_split.jl, Enzyme snag guarded-read-spl-d4824409).
+function _ad_split_available(has_repair, version)
+    has_repair(:forward_over_reverse_tape) && has_repair(:batched_box_float_shadow) ||
+        return false
+    version >= v"1.11-" || !has_repair(:array_grow_callee_shadow_address) ||
+        has_repair(:reverse_only_array_shadows)
+end
+
+# These answers depend on the loaded Enzyme source and native library.
 function __init__()
     _STRUCTURED_GRADIENT_INPLACE[] = _structured_gradient_inplace()
     _OVERWRITTEN_REACHABLE_DATA[] = _overwritten_reachable_data()
@@ -771,6 +781,9 @@ function __init__()
     ReactiveKernels._DERIVATIVE_REPORT_REACHABILITY[] =
         isdefined(Enzyme, :has_dogfood_repair) &&
         Enzyme.has_dogfood_repair(:derivative_report_reachability)
+    ReactiveKernels._AD_SPLIT_ENZYME[] =
+        isdefined(Enzyme, :has_dogfood_repair) &&
+        _ad_split_available(Enzyme.has_dogfood_repair, VERSION)
     nothing
 end
 
