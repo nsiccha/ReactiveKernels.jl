@@ -133,6 +133,8 @@ function _jax_derivative_rule(ctx::_JaxContext,
         args::Vector{_PyVal}) where {Name,N,Inputs,Primal,Forward,Reverse,Staged}
     (ctx.host !== nothing || all(a -> a.static, args)) &&
         return _jax_rule_primal(ctx, rule, Primal, args)
+    # Its helpers' parameters are traced too (`_jax_rule_arguments`).
+    args = _jax_rule_arguments(ctx, args)
     types = Tuple(a.T for a in args)
     packed = [_jax_port_pack(ctx, a) for a in args]
     layouts = Tuple(last.(packed))

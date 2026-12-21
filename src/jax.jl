@@ -10450,6 +10450,20 @@ function _jax_rule_function(ctx, name, spec, ops, types; owner = name,
     join(lines, "\n"), result
 end
 
+# A rule's helpers are shared by its call sites and translated with traced
+# parameters (`_jax_rule_function`), so a call passes each integer as a JAX
+# value. An integer known while tracing may be a prepared `StaticInt` (a
+# prepared count a rule reads is one, `_jax_static_scalar!`), a pytree node
+# without leaves: in the helpers it would meet a `jax.lax.cond` arm of the
+# traced type (`count = product ? m : zero(m)` of `_logrising_value`), which
+# JAX refuses as a different structure (snag `jax-logrising-co-bb43c92a`). A
+# Python literal is a leaf already and stays as it is. The call's own checks
+# (`_jax_rule_call_checks!`) still read the value known while tracing.
+_jax_rule_arguments(ctx::_JaxContext, args::Vector{_PyVal}) =
+    _PyVal[_jax_rule_static_integer(a) ? _jax_carry_value(ctx, a) : a for a in args]
+_jax_rule_static_integer(a::_PyVal) = a.static && a.T isa Type && a.T <: Integer &&
+    !occursin(r"^(?:-?\d+|True|False)$", a.code)
+
 function _jax_scalar_rule(ctx::_JaxContext,
         rule::ScalarDerivativeRule{Name,N,Inputs,Primal,Cuts},
         args::Vector{_PyVal}) where {Name,N,Inputs,Primal,Cuts}
@@ -10460,6 +10474,7 @@ function _jax_scalar_rule(ctx::_JaxContext,
     masked = _jax_scalar_rule_masked(ctx, rule, types)
     name = _jax_scalar_rule_helpers!(ctx, rule, types, masked)
     _jax_rule_call_checks!(ctx, (Primal, Cuts...), args)
+    args = _jax_rule_arguments(ctx, args)
     value = _PyVal(name * "(" * _jax_args(args) * ")", _jax_return_type(rule, collect(types)))
     shared = _jax_guarded_scalar(ctx, name, args, value, N, Cuts; masked)
     shared === nothing || return shared
