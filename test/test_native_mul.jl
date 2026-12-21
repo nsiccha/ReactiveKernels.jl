@@ -73,7 +73,8 @@ _bytes(args...) = (RK._native_mul(args...); @allocated RK._native_mul(args...))
         @test _same_as_base(args...)
     end
     # Operand lists the companion does not compute keep Base's call: two
-    # strided operands (BLAS, or Base's own methods for them), structured,
+    # strided operands (BLAS, or Base's own methods for them; a real
+    # matrix-vector pair makes Base's BLAS call itself, tested below), structured,
     # row-vector, non-isbits, complex and offset-axes operands, three factors.
     lazy = LazyVector(ComplexF64[1 + 2im, 3 - im, 2im, 4])
     for args in (([1.0 2.0; 3.0 4.0], [5.0, 6.0]), ([1 2; 3 4], [5 6; 7 8]),
@@ -96,6 +97,35 @@ _bytes(args...) = (RK._native_mul(args...); @allocated RK._native_mul(args...))
     out = RK._native_mul(Z, [1.0 2.0; 3.0 4.0])
     out .= 0
     @test u.data == _values(Float64, 12, 0)
+end
+
+# A strided real matrix times a strided vector, and a row vector times a strided
+# matrix, make Base's BLAS call without LinearAlgebra's `gemv!`, whose fallback
+# dispatches at run time (snag `in-an-rkppl-dott-921fa09d`): Base's bits and
+# type, and its error. Strides BLAS cannot take are summed in Base's order.
+@testset "strided matrix-vector products follow Base" begin
+    for T in (Float64, Float32)
+        M = _matrix(T, 4, 3)
+        v, w = _values(T, 3, 1), _values(T, 4, 2)
+        S = _matrix(T, 8, 3, 3)
+        stepped = view(S, 1:2:7, :)
+        for args in ((M, v), (transpose(M), w), (M', w), (transpose(w), M), (w', M),
+                     (stepped, v), (transpose(stepped), w), (view(S, 2:5, :), v),
+                     (M, view(_values(T, 6, 0), 2:2:6)), (transpose(view(w, 1:4)), M),
+                     (reshape(view(_values(T, 12, 0), 1:12), 4, 3), v),
+                     (_matrix(T, 0, 3), v), (_matrix(T, 4, 0), T[]),
+                     (M, w), (transpose(M), v), (transpose(v), M))
+            @test _same_as_base(args...)
+        end
+        @test RK._native_mul_gemv(M, v) && RK._native_mul_gemv(transpose(stepped), w)
+        # A fresh result: writing it never reaches an operand.
+        out = RK._native_mul(M, v)
+        out .= 0
+        @test M == _matrix(T, 4, 3) && v == _values(T, 3, 1)
+    end
+    # Integer and mixed element types keep Base's call.
+    @test !RK._native_mul_gemv([1 2; 3 4], [1, 2])
+    @test !RK._native_mul_gemv([1.0 2.0; 3.0 4.0], Float32[1, 2])
 end
 
 # The native body calls the companion for Base's `*`, by any resolved

@@ -1,5 +1,5 @@
 module DerivativeStabilityTests
-using ReactiveKernels, DifferentiationInterface, Enzyme, Test
+using ReactiveKernels, MutatingFunctions, DifferentiationInterface, Enzyme, Test
 
 # The check of the derivative native Enzyme compiles for a prepared program
 # (snag `rk-ad-pass-type-b179e693`, user decision
@@ -70,6 +70,18 @@ end
     w::Float64 = scaled_total(y, 2a)
     total::Float64 = u * w
     return total
+end
+
+# Matrix-vector products whose factors are strided views: a sampled matrix
+# and vector packed in one vector, as ReactiveKernelsPPL lays out a model's
+# parameters, and a matrix's every other row.
+@kernel packed_products(u::Vector{Float64}) = begin
+    A = reshape(view(u, 1:9), 3, 3)
+    z = view(u, 10:12)
+    total::Float64 = sum(abs2, A * z) + sum(abs2, transpose(z) * A)
+end
+@kernel stepped_product(A::Matrix{Float64}, z::Vector{Float64}) = begin
+    total::Float64 = sum(abs2, view(A, 1:2:5, :) * z)
 end
 
 @kernel quadratic(q::Vector{Float64}, scale::Float64) = begin
@@ -414,6 +426,44 @@ end
         @test ad_pullback(strict, seed, args...) ≈ expected
     else
         @test_broken isempty(report.unstable)
+    end
+end
+
+# Base's strided matrix-vector product calls LinearAlgebra's `gemv!`, whose
+# symmetric and Hermitian fallback dispatches at run time. For views (not for
+# a `Matrix` times a `Vector`), the derivative held `runtime_generic_augfwd` and
+# `runtime_generic_rev` with a boxed `Char`, and the strict check refused the
+# program (snag `in-an-rkppl-dott-921fa09d`:
+# a sampled matrix times a cell's sampled vector). RK makes `gemv!`'s BLAS call
+# itself, in the native body and in a NonAllocatingKernel's step.
+@testset "strict gradient of strided matrix-vector products" begin
+    u = [sin(k) for k in 1:12]
+    A, z = reshape(u[1:9], 3, 3), u[10:12]
+    Az, Atz = A * z, transpose(A) * z
+    S = [sin(i + 2j) for i in 1:6, j in 1:3]
+    rows = S[1:2:5, :]
+    # The native body and the NonAllocatingKernel.
+    both(spec, args...) = (prepare(spec; want = :total),
+                           prepare_nonallocating(prepare(spec; want = :total), args...))
+    for kernel in both(packed_products, u)
+        prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, u;
+            active = :u, type_stability = :error)
+        @test isempty(ad_derivative_report(prepared, u).unstable)
+        value, gradient = ad_value_and_gradient(prepared, u)
+        @test value ≈ sum(abs2, Az) + sum(abs2, Atz)
+        @test gradient ≈ [vec(2 * Az * transpose(z) + 2 * z * transpose(Atz));
+                          2 * transpose(A) * Az + 2 * A * Atz]
+    end
+    for kernel in both(stepped_product, S, z)
+        prepared = @test_logs min_level = quiet prepare_ad(kernel, backend, S, z;
+            active = (:A, :z), type_stability = :error)
+        @test isempty(ad_derivative_report(prepared, S, z).unstable)
+        value, gradient = ad_value_and_gradient(prepared, S, z)
+        @test value ≈ sum(abs2, rows * z)
+        expected = zero(S)
+        expected[1:2:5, :] = 2 * (rows * z) * transpose(z)
+        @test gradient[1] ≈ expected
+        @test gradient[2] ≈ 2 * transpose(rows) * (rows * z)
     end
 end
 

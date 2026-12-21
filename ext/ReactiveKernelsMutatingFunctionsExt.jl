@@ -967,6 +967,9 @@ end
     x = parent(row)
     if length(cache) == size(A, 2) && !Base.mightalias(cache, x) && !Base.mightalias(cache, A)
         matrix = row isa _LA.Transpose ? transpose(A) : adjoint(A)
+        # `gemv!`'s BLAS call, without its run-time dispatch (core.jl).
+        ReactiveKernels._native_mul_gemv(matrix, x) &&
+            return ReactiveKernels._native_gemv!(cache, matrix, x)
         return _LA.mul!(cache, matrix, x)
     end
     op(row, A)
@@ -1001,6 +1004,8 @@ end
     if eltype(cache) === T && _matmul_destination_matches(cache, A, B)
         ReactiveKernels._native_mul_loops(A, B) &&
             return ReactiveKernels._native_mul_accumulate!(fill!(cache, zero(T)), A, B)
+        cache isa StridedVector && ReactiveKernels._native_mul_gemv(A, B) &&
+            return ReactiveKernels._native_gemv!(cache, A, B)
         return _LA.mul!(cache, A, B)
     end
     op(A, B)
