@@ -91,6 +91,16 @@ function _rk_random_fold(key, data) {
   _rk_threefry2x32(key, data);
   return BigInt.asIntN(64, (BigInt(_rk_tf_buf[0]) << 32n) | BigInt(_rk_tf_buf[1]));
 }""", [:_rk_threefry2x32]),
+    :_rk_random_index => ("""
+function _rk_random_index(key, counter, count) {
+  const n = BigInt(count);
+  if (n <= 0n) throw new JuliaError("DomainError", "random_index needs a positive count", count);
+  const stream = _rk_random_fold(key, counter), threshold = (1n << 64n) % n;
+  for (let attempt = 0n; ; attempt++) {
+    const word = BigInt.asUintN(64, _rk_random_fold(stream, attempt));
+    if (word >= threshold) return word % n + 1n;
+  }
+}""", [:_rk_random_fold, :JuliaError]),
     :_rk_key => ("""
 function _rk_key(name, x) {
   if (typeof x === "bigint") {
@@ -121,15 +131,23 @@ function _js_random_arg(ir::_JsIR, f, a)
     _js_runtime(mod, a).code
 end
 
+_js_random_primitive(f) = f === random_fold || f === random_uniform || f === random_index
+
 function _js_random_call(ir::_JsIR, f, helper::Symbol, RT, args; bigint::Bool = false)
     mod = ir.fn.mod
-    length(args) == 2 || _js_error(mod, "`", f, "` takes a key and a counter")
-    k = _js_random_arg(ir, f, args[1])
-    c = _js_random_arg(ir, f, args[2])
-    _js_rt(_js_use!(mod, helper) * "(" * k * ", " * c * ")", RT; bigint)
+    if f === random_index
+        length(args) == 3 && _js_isint(args[3]) ||
+            _js_error(mod, "`random_index` takes a key, a counter and an Int64 count")
+    else
+        length(args) == 2 || _js_error(mod, "`", f, "` takes a key and a counter")
+    end
+    inputs = join((_js_random_arg(ir, f, a) for a in args), ", ")
+    _js_rt(_js_use!(mod, helper) * "(" * inputs * ")", RT; bigint, pure = f !== random_index)
 end
 
 _js_function_call(ir::_JsIR, ::typeof(random_uniform), args, T) =
     _js_random_call(ir, random_uniform, :_rk_random_uniform, Float64, args)
 _js_function_call(ir::_JsIR, ::typeof(random_fold), args, T) =
     _js_random_call(ir, random_fold, :_rk_random_fold, Int64, args; bigint = true)
+_js_function_call(ir::_JsIR, ::typeof(random_index), args, T) =
+    _js_random_call(ir, random_index, :_rk_random_index, Int64, args; bigint = true)

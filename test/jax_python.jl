@@ -126,6 +126,9 @@ def jl(x):
     if isinstance(x, (tuple, list)):
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     x = np.asarray(x)
+    # Keep full-width indices exact, including the type of an empty vector.
+    if x.ndim == 1 and x.dtype == np.int64:
+        return "Int64[" + ", ".join(jl(v) for v in x) + "]"
     if x.ndim > 0:
         return "Any[" + ", ".join(jl(v) for v in x) + "]"
     v = x.item()
@@ -322,6 +325,7 @@ function rk_jax_layout(src::JAXSource, data)
     Base.eval(Module(), Meta.parse(read(`$RK_JAX_PYTHON $driver $module_path $args_path`, String)))
 end
 
+_rk_jax_unarray(x::Vector{Int64}) = x
 _rk_jax_unarray(x::AbstractVector) = all(v -> v isa Number, x) ? Float64[v for v in x] :
     [_rk_jax_unarray(v) for v in x]
 _rk_jax_unarray(x::NamedTuple) = map(_rk_jax_unarray, x)

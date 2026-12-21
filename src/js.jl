@@ -323,10 +323,11 @@ function _rk_float_string(x) {
 }""", Symbol[]),
     :_rk_at => ("""
 function _rk_at(x, i) {
-  if (!(Number.isInteger(i) && i >= 1 && i <= x.length))
+  if (!((typeof i === "bigint" || Number.isInteger(i)) && i >= 1 && i <= x.length))
     throw new JuliaError("BoundsError", "attempt to access " + x.length + "-element array at index [" + i + "]");
-  if (x[i - 1] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
-  return x[i - 1];
+  const k = Number(i) - 1;
+  if (x[k] === undefined) throw new JuliaError("UndefRefError", "access to undefined reference");
+  return x[k];
 }""", [:JuliaError]),
     :_rk_set => ("""
 function _rk_set(x, v, i) {
@@ -457,7 +458,7 @@ function _rk_gather(x, index) {
     if (!(index[k] >= 1 && index[k] <= x.length))
       throw new JuliaError("BoundsError", "attempt to access " + x.length + "-element array at index [[" + Array.from(index).join(", ") + "]]");
   const y = new Array(index.length);
-  for (let k = 0; k < index.length; k++) y[k] = x[index[k] - 1];
+  for (let k = 0; k < index.length; k++) y[k] = x[Number(index[k]) - 1];
   return y;
 }""", [:JuliaError]),
     :_rk_extremum => ("""
@@ -1141,7 +1142,7 @@ function _js_foldable(fv, args)
     # Do not constant-fold random draws: `random_fold` produces arbitrary 64-bit
     # Int64s (beyond JS Number's 2^53 limit), and literal calls emit the
     # Threefry runtime consistently with `cpp_source` and `jax_source`.
-    (f === random_fold || f === random_uniform) && return false
+    _js_random_primitive(f) && return false
     f isa Core.Builtin && return true
     f isa Type && return true
     types = Any[a isa _JsVal && a.static ? Core.Typeof(a.value) : _js_argtype(a) for a in args]
@@ -1160,7 +1161,7 @@ function _js_fold(fv, args)
     fv isa _JsVal && fv.static || return nothing
     all(a -> a isa _JsVal && a.static, args) || return nothing
     f = fv.value
-    (f === random_fold || f === random_uniform) && return nothing
+    _js_random_primitive(f) && return nothing
     vals = Any[a.value for a in args]
     ok = if f === getproperty || f === getfield || f === Core.getfield
         # a constant of a module (`Iterators.filter` in a helper), as a global reads
@@ -1655,13 +1656,13 @@ end
 
 # Track how a function's `Int64` parameters are used (key-only vs general
 # JavaScript `Number` operations) and refuse `Number`-only operations on a
-# 64-bit `BigInt` key returned by `random_fold` at emit time rather than
+# 64-bit `BigInt` from `random_fold` or `random_index` at emit time rather than
 # letting JavaScript throw a runtime `TypeError`.
 function _js_check_bigint_and_params!(ir::_JsIR, f, args::Vector{Any})
     mod = ir.fn.mod
     # Random primitives, user/RK helpers, closures, authored records and
     # prepared kernels propagate key/BigInt state themselves.
-    (f === random_uniform || f === random_fold || f isa PreparedKernel) && return nothing
+    (_js_random_primitive(f) || f isa PreparedKernel) && return nothing
     (f isa _AuthoredInputCheck || f isa _AuthoredCallCheck || f === _input_check) && return nothing
     if f === Core.kwcall && length(args) >= 2 && _js_type(args[1]) <: NamedTuple &&
        args[2] isa _JsVal && args[2].static && !_js_table_only(args[2].value)
@@ -1686,13 +1687,20 @@ function _js_check_bigint_and_params!(ir::_JsIR, f, args::Vector{Any})
        (f === convert && length(args) == 2 && args[1] isa _JsVal && args[1].static && args[1].value === Int64)
         return nothing
     end
-    refuse(op) = _js_error(mod, "a 64-bit key from `random_fold` is a BigInt in JavaScript and cannot be used with `",
-                           op, "`; pass keys to `random_fold` or the random draws")
+    refuse(op) = _js_error(mod, "a 64-bit result from `random_fold` or `random_index` is a BigInt in JavaScript and cannot be used with `",
+                           op, "`")
     if f === getindex
         if !isempty(args) && args[1] isa _JsVal && args[1].static && args[1].value isa Type
             # Typed array literal `T[a, b, ...]`: Int64/Float64 allow BigInt elements.
             args[1].value in (Int64, Float64) || (any(_js_isbigint, args[2:end]) && refuse(f))
             foreach(a -> _js_mark_nonkey_param!(ir.fn, a), args[2:end])
+            return nothing
+        end
+        # _rk_at and _rk_gather check bounds before converting a BigInt
+        # to a Number. Every in-bounds JavaScript array index is exact.
+        if length(args) == 2 && _js_isanyvector(args[1]) &&
+           (_js_isint(args[2]) || _js_type(args[2]) === Vector{Int64})
+            _js_mark_nonkey_param!(ir.fn, args[2])
             return nothing
         end
         length(args) >= 2 && any(_js_isbigint, args[2:end]) && refuse(f)
@@ -3684,12 +3692,13 @@ storage with the parent. Its dimensions must be nonnegative: Julia can
 construct a `ReshapedArray` view with negative axes, which JavaScript's
 array representation cannot hold and explicitly refuses.
 Counter-based random draws (`random_fold`, `random_uniform`, `random_normal`,
-`random_bool`, `random_uniforms`, `random_normals`, `random_gamma`,
+`random_bool`, `random_index`, `random_uniforms`, `random_normals`, `random_gamma`,
 `random_gammas`) emit Random123's Threefry2x32-20 block with its BSD notice
-using 32-bit JavaScript operations; `random_fold` returns a signed 64-bit
-`BigInt`, and random calls accept either an exact `Number` integer
-(`|x| <= 2^53`) or a `BigInt` key. Non-key arithmetic on a `random_fold`
-result raises `JSEmissionError`.
+using 32-bit JavaScript operations. Keys, counters and index bounds accept
+an exact `Number` integer (`|x| <= 2^53`) or a signed 64-bit `BigInt`.
+`random_fold` and `random_index` return a `BigInt`. Vector reads check such
+indices before conversion. Number-only arithmetic on either result raises
+`JSEmissionError`.
 Plain Julia helpers are translated from their
 typed code, branches, early returns and loops included, without annotation;
 helpers taking views retain the view's parent and index expressions by inlining

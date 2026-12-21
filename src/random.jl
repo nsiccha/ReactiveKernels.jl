@@ -13,9 +13,8 @@
 # in `jax_source` (`src/jax_random.jl`). The tests check all four against
 # Random123's known-answer vectors.
 #
-# `random_fold` and `random_uniform` are the two primitives each backend
-# translates; the normal and Bool draws and the vector fills are recorded
-# source over them, so every emitter translates the same arithmetic.
+# The emitters supply the block operations and unsigned index reduction.
+# Other draws and vector fills are recorded source over them.
 
 # A 64-bit integer's high and low 32-bit words, as Threefry2x32 takes a key or
 # a counter. `x % UInt64` reads an `Int64` as its two's-complement bits.
@@ -153,6 +152,43 @@ bit of the block [`random_uniform`](@ref) reads, that is
 counter's uniform is not independent of it.
 """
 @_record_source random_bool(key, counter) = random_uniform(key, counter) >= 0.5
+
+# Unsigned negation wraps, so -n % n is 2^w % n for a w-bit word.
+# Removing that many words from the bottom leaves complete cycles of
+# residues. Zero signals a retry and can never be a one-based index.
+@inline _random_index_reduce(word::T, n::T) where {T<:Unsigned} =
+    word < (-n % n) ? zero(T) : word % n + one(T)
+
+@inline _random_index_candidate(word::Int64, n::Int64) =
+    Int64(_random_index_reduce(word % UInt64, UInt64(n)))
+
+"""
+    random_index(key, counter, n::Int64) -> Int64
+
+Draw a uniform index in `1:n`. A nonpositive count throws a `DomainError`.
+The count can change at runtime. Use a distinct counter for each draw,
+for example `[random_index(seed, i, length(x)) for i in 1:count]`.
+
+The draw uses the key [`random_fold(key, counter)`](@ref random_fold).
+Starting at counter zero under that key, it takes the first unsigned
+64-bit word `w` at least `2^64 mod n` and returns `1 + (w mod n)`.
+Retries never consume another draw's counter. Julia, C++, JAX and
+JavaScript give the same index.
+"""
+@_record_source function random_index(key::Integer, counter::Integer, n::Int64)
+    index = 0
+    if n <= 0
+        throw(DomainError(n, "random_index needs a positive count"))
+    else
+        stream = random_fold(key, counter)
+        attempt = 0
+        while index == 0
+            index = _random_index_candidate(random_fold(stream, attempt), n)
+            attempt = attempt + 1
+        end
+    end
+    return index
+end
 
 """
     random_uniforms(key, start, n) -> Vector{Float64}

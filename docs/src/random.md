@@ -13,6 +13,7 @@ and Gamma draws below explain).
 | `random_uniform(key, counter)` | A `Float64` on the open interval (0, 1) |
 | `random_normal(key, counter)` | A standard normal `Float64` |
 | `random_bool(key, counter)` | A fair `Bool` |
+| `random_index(key, counter, n)` | A uniform `Int64` in `1:n` |
 | `random_uniforms(key, start, n)` | `n` uniforms at counters `start` to `start + n - 1` |
 | `random_normals(key, start, n)` | `n` normals at counters `start` to `start + n - 1` |
 | `random_gamma(key, counter, shape)` | A Gamma(`shape`, 1) `Float64` |
@@ -21,7 +22,7 @@ and Gamma draws below explain).
 
 ## Keys and counters
 
-Every draw is one block of Threefry2x32 with 20 rounds, the counter-based
+Every draw uses Threefry2x32 with 20 rounds, the counter-based
 generator of Salmon, Moraes, Dror and Shaw ("Parallel random numbers: as easy
 as 1, 2, 3", SC11) and JAX's default. The block maps the key and the counter,
 each split into its high and low 32-bit words, to 64 random bits. The uniform
@@ -58,6 +59,36 @@ draws
 
 The momentum reads counters 0 to `dimension - 1` and the acceptance uniform
 the next counter, so the two never share bits.
+
+## Sampling with replacement
+
+Give each selection its own counter. Increasing `count` then preserves
+the earlier indices, even if an individual draw needs several attempts.
+
+```@example random
+@kernel selections(seed::Int64, n::Int64, count::Int64) = begin
+    indices = [random_index(seed, i, n) for i in 1:count]
+end
+
+select_indices = prepare(selections; want=:indices)
+indices = select_indices(17, 3, 8)
+@assert indices[1:4] == select_indices(17, 3, 4)
+@assert isempty(select_indices(17, 3, 0))
+indices
+```
+
+The number of choices `n` can be any positive `Int64` at runtime.
+A draw with `n <= 0` raises a `DomainError` (portable C++ status 4,
+a failed check in JAX). An empty comprehension makes no draws.
+
+Scaling a floating-point uniform can favor some indices. For example,
+the `2^52` possible values of `random_uniform` cannot be split evenly
+among three choices. Instead `random_index` reads unsigned 64-bit words
+from the key `random_fold(seed, i)`, starting at counter zero. It skips
+words below `2^64 mod n` and returns one plus the remainder of the first
+accepted word divided by `n`. The accepted range contains a whole number
+of cycles of the `n` remainders, so each index has the same number of
+accepted words.
 
 ## Gamma draws
 
@@ -120,9 +151,9 @@ draw then takes a later attempt, and so a different value.
 
 ## Emitted draws
 
-`random_fold` and `random_uniform` are the two primitives each emitter
-translates; the normal, the Bool, the gamma draw and the vector fills are
-recorded source over them, so every backend evaluates the same arithmetic.
+The emitters translate `random_fold`, `random_uniform` and the unsigned
+arithmetic in `random_index`. The normal, the Bool, the gamma draw and
+the vector fills use recorded source over the same block operations.
 
 - `cpp_source` emits Random123's Threefry2x32 block (D. E. Shaw Research) with
   its BSD license notice, in both runtimes. The block needs only `<cstdint>`
@@ -138,13 +169,14 @@ recorded source over them, so every backend evaluates the same arithmetic.
 - `js_source` (0.2.156 and later) emits Random123's Threefry2x32-20 block with
   its BSD license notice using JavaScript's 32-bit unsigned operations and
   `Uint32Array`, with no external library. Because a JavaScript `Number` is
-  exact only up to `2^53`, `random_fold` returns a signed 64-bit `BigInt`, and
-  the random functions (and exported `Int64` inputs used only as random keys or
-  counters) accept either an exact `Number` integer (`|x| <= 2^53`) or a
-  64-bit `BigInt`. Non-key arithmetic on a `random_fold` result raises
-  `JSEmissionError`. Dynamic fill lengths work at run time.
+  exact only up to `2^53`, `random_fold` and `random_index` return signed
+  64-bit `BigInt` values. Inputs used only as random keys, counters or index
+  bounds accept either an exact `Number` integer (`|x| <= 2^53`) or a
+  64-bit `BigInt`. A vector read accepts a single such index or a vector
+  of indices. Arithmetic that requires a `Number` raises `JSEmissionError`
+  on these results. Dynamic fill lengths work at run time.
 
-Folds, uniforms and Bools agree bit for bit across all four. In C++ and
+Folds, uniforms, indices and Bools agree bit for bit across all four. In C++ and
 JavaScript, a normal whose uniform lies within 0.425 of 1/2, about 85% of
 them, uses only products, sums and one division, and agrees bit for bit where
 the compiler does not fuse a multiply and an add (JavaScript never fuses). GCC
