@@ -43,19 +43,14 @@ Running sums and products along `dims = 2`, `hcat` and dotted calls on floating-
 
 With repeated indices, row order can lose a gradient term or overflow before cancellation. Differentiation visits each scan in column order. A scan that feeds another directly can run one column ahead and reuse two buffer columns. Gradient terms keep their order, but a plate cell first totals its terms for a shared scalar.
 
-An intermediate authored plate inside another plate's cell can reuse a dense
-buffer owned by the kernel. Consecutive cells with matching axes reuse that
-storage; a different shape replaces it. If a cell's result retains the buffer,
-including through a view or tuple, the next cell allocates fresh storage.
-Eligible plates inside embedded prepared kernels use the same mechanism.
-Numeric vector literals also use reusable storage. Each preparation owns its
-buffers independently; runtime cell counts and shapes remain changeable.
+Each preparation owns reusable buffers for numeric vector literals and nested
+plates, including eligible embedded kernels. Cell counts and shapes can change.
+Consecutive cells reuse dense intermediate buffers when axes match and the
+result retains no reference, even through views or tuples. Otherwise they
+allocate fresh storage.
 
-When a plate returns dense arrays, a final broadcast, gather or inner plate
-loop can fill each cell's result directly. Equal-sized rows still have
-separate storage. A change in one row's shape can replace that row while
-the other rows keep their buffers. If the cell reads the array again before
-returning it, the plate can still need a copy.
+A final broadcast, gather or inner plate loop can fill each cell's dense
+result directly. Equal-sized rows keep separate buffers.
 
 ## Caller-owned outputs
 
