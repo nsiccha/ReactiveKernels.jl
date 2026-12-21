@@ -68,7 +68,7 @@ end
     @test_throws "missing FlatPPL expression" src((; x="point.x"))
     @test_throws "expected FlatPPL source text" src(data)
     @test_throws "invalid name" RK.flatppl_source(indexed, data; name="bad name")
-    @test_throws "expected a Float64" RK.flatppl_source(indexed, (x=ones(2, 2), i=1))
+    @test_throws "matrix indexing" RK.flatppl_source(indexed, (x=ones(2, 2), i=1))
 end
 
 @testset "FlatPPL helpers and iteration retain one body on rebinding" begin
@@ -156,4 +156,76 @@ RK.input_check!(same_width, :x, check_width, :x, :width)
     @test_throws "empty input" RK.flatppl_source(indexed, (x=Float64[], i=1))
 end
 
+end
+
+module FlatPPLMoreTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel
+
+@kernel affine_pair(a, b, x) = begin
+    pair = (a, b)
+    intercept = pair[1]
+    slope = pair[2]
+    mu = intercept .+ slope .* (x .* x)
+end
+@kernel choose(a, b, position) = y = (a, b)[position]
+@kernel third(a, b) = y = (a, b)[3]
+@kernel project(X, b) = y = X * b
+rk_cholesky_lower(X) = X
+@kernel same_name(X, b) = y = rk_cholesky_lower(X) * b
+@kernel actual_factor(X, b) = y = RK.rk_cholesky_lower(X) * b
+column(x::AbstractVector) = x
+column(x::Float64) = -x
+@kernel whole_column(x) = y = column(x)
+@kernel elementwise(x) = y = column.(x)
+pick(x::Vector) = x[1]
+pick(x::SubArray) = x[2]
+@kernel view_reader(x) = y = pick(view(x, 1:2))
+@kernel copy_reader(x) = y = pick(collect(view(x, 1:2)))
+@kernel packed(x, offset, n) = y = view(x, (offset + 1):(offset + n))
+@kernel stride(x, offset, step, i) = y = x[offset + step * i]
+
+require_scalar(x::Number, message::Symbol) = x
+require_scalar(x, message::Symbol) = throw(ArgumentError(string(message)))
+function RK._flatppl_function_call(ctx, ::typeof(require_scalar), args)
+    v, message = args
+    v isa RK._FlatPPL.Term && (v.n === nothing || v.mapped) && return v
+    throw(ArgumentError(string(message)))
+end
+@kernel number(x) = y = require_scalar(x, :scalar_required)
+
+@testset "Structural tuples, whole-array helpers and matrix products" begin
+    x = sin.(1:3)
+    pair(v) = RK.flatppl_source(affine_pair, (a=0.25, b=-0.2, x=v); want=:mu)
+    @test pair(x).dims == (3,)
+    @test pair(x).text == pair(sin.(1:23)).text
+    @test occursin("port1 .+ (port2 .* (port3 .* port3))", pair(x).text)
+    @test_throws "tuple index must be a literal" RK.flatppl_source(choose, (a=0.25, b=-0.2, position=1))
+    @test_throws "index outside tuple" RK.flatppl_source(third, (a=0.25, b=-0.2))
+    @test RK.flatppl_source(whole_column, (; x)).text == "kernel(port1) = port1"
+    @test occursin("(-arg1)", RK.flatppl_source(elementwise, (; x)).text)
+    @test endswith(RK.flatppl_source(view_reader, (; x)).text, "[2]")
+    @test endswith(RK.flatppl_source(copy_reader, (; x)).text, "[1]")
+    data = (X=reshape(sin.(1:6),3,2), b=[0.1,-0.3])
+    src = RK.flatppl_source(project, data)
+    @test src.dims == (3,)
+    @test src.text == "kernel(port1, port2) = (port1 * port2)"
+    @test src.text == RK.flatppl_source(project, (X=ones(23,5), b=ones(5))).text
+    @test src.text == RK.flatppl_source(same_name, data).text
+    @test_throws "incompatible matrix" RK.flatppl_source(project, (X=data.X, b=x))
+    @test_throws "empty input" RK.flatppl_source(project, (X=zeros(0,2), b=data.b))
+    @test_throws "lower-triangle semantics" RK.flatppl_source(actual_factor, (X=[4.0 0.0;1.0 2.0], b=data.b))
+    window(offset,n) = RK.flatppl_source(packed, (; x, offset, n))
+    @test window(0, 3).dims == (3,)
+    @test window(0, 3).text == window(1, 2).text
+    @test_throws "index outside" window(1,3)
+    @test_throws "empty scan" window(1,0)
+    @test RK.flatppl_source(stride, (; x, offset=4, step=-1, i=3)).dims == ()
+    @test_throws "index outside" RK.flatppl_source(stride, (; x, offset=4, step=-1, i=4))
+    @test_throws OverflowError RK.flatppl_source(stride, (; x, offset=2, step=typemax(Int), i=2))
+    @test RK.flatppl_source(number, (x=2.0,)).text == "kernel(port1) = port1"
+    @test_throws "scalar_required" RK.flatppl_source(number, (; x))
+end
 end

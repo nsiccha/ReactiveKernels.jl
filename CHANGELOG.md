@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.202
+
+- `ReactiveKernels.flatppl_source` supports real matrix-vector products,
+  scalar tuples with literal field selection and slices with checked
+  integer offsets. Whole-array calls use the corresponding Julia methods.
+  Model packages can specialize `_flatppl_function_call` for their own
+  operations.
+
 ## 0.2.201
 
 - `ReactiveKernels.flatppl_source` translates a single deterministic kernel

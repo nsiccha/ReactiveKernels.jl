@@ -62,11 +62,14 @@ struct Term
     # A mapped vector denotes a scalar in the cell. An unmapped vector
     # denotes the whole array even if it happens to have the same length.
     mapped::Bool
+    # A Julia helper can dispatch differently on a view, range or vector.
+    julia_type::Type
 end
-Term(code, T, n=nothing, bounds=nothing) = Term(code, T, n, bounds, false)
+Term(code, T, n=nothing, bounds=nothing, mapped=false) =
+    Term(code, T, n, bounds, mapped, n === nothing ? T : Vector{T})
 Base.print(io::IO, x::Term) = print(io, x.code)
-rename(x::Term, name) = Term(name, x.element, x.n, x.bounds, x.mapped)
-mapped(x, flag) = Term(x.code, x.element, x.n, x.bounds, flag && x.n !== nothing)
+rename(x::Term, name) = Term(name, x.element, x.n, x.bounds, x.mapped, x.julia_type)
+mapped(x, flag) = Term(x.code, x.element, x.n, x.bounds, flag && x.n !== nothing, x.julia_type)
 function input(code, data::Union{Float64,Int,Vector{Float64},Vector{Int}})
     n = data isa Vector ? length(data) : nothing
     n == 0 && unsupported("empty input $code")
@@ -77,7 +80,34 @@ function input(code, data::Vector{Vector{Float64}})
     isempty(data) && unsupported("empty outer column")
     Term(code, Vector{Float64}, length(data))
 end
-input(code, data) = unsupported("expected a Float64 or Int scalar or vector for $code")
+input(code, data) = unsupported("unsupported $(typeof(data)) input for $code")
+
+struct MatrixTerm
+    code::String
+    rows::Int
+    cols::Int
+end
+Base.print(io::IO, x::MatrixTerm) = print(io, x.code)
+function input(code, data::Matrix{Float64})
+    isempty(data) && unsupported("empty input $code")
+    MatrixTerm(code, size(data)...)
+end
+
+# Preserve a structural tuple as a group of terms. A runtime index is
+# never a license to choose a tuple field based on one binding.
+function fields(args)
+    all(x -> x isa Term && x.n === nothing, args) ||
+        unsupported("tuple of non-scalar values")
+    Tuple(args)
+end
+function gather(xs::Tuple, i::Term)
+    i.element === Int && i.n === nothing && i.bounds !== nothing &&
+        i.code == string(first(i.bounds)) || unsupported("tuple index must be a literal")
+    j = first(i.bounds)
+    1 <= j <= length(xs) || unsupported("index outside tuple")
+    xs[j]
+end
+gather(::MatrixTerm, _) = unsupported("matrix indexing")
 
 function constant!(ctx, x::Float64)
     isfinite(x) || unsupported("nonfinite scalar")
@@ -96,11 +126,15 @@ function axis(args)
     n
 end
 
-function gather(x, i)
+function gather(x::Term, i::Term, f=getindex)
     x.element === Vector{Float64} && unsupported("ragged gather")
     !x.mapped && x.n !== nothing && i.bounds !== nothing || unsupported("unverified index $x[$i]")
     1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("index outside $x")
-    Term("$x[$i]", x.element, i.n, x.bounds, i.mapped)
+    if i.n === nothing || i.mapped
+        return Term("$x[$i]", x.element, i.n, x.bounds, i.mapped)
+    end
+    T = Base.promote_op(f, x.julia_type, i.julia_type)
+    Term("$x[$i]", x.element, i.n, x.bounds, false, T)
 end
 
 function sum!(ctx, x)
@@ -123,6 +157,7 @@ function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE)
     # Split operations retain the complete computation in their call field,
     # just as for _cpp_source_operation. Leave splitting to the target.
     f isa Union{RK._KernelSplit,RK._KernelReduction} && (f = f.call)
+    f isa RK._KernelBranch && unsupported("lazy branch")
     f isa RK._KernelSource && f.companion !== nothing ||
         unsupported("operation without a generated body")
     names, body, captures = RK._translation_op_body(f, source)
@@ -136,7 +171,11 @@ function helper_source(f, types)
     if source === nothing
         # Ordinary named Julia functions use the same method reader as
         # cpp_source and jax_source. Never execute a helper on sample data.
-        RK._cpp_package_function(f) || unsupported("no recorded source for $f")
+        # A package in the RK repository can provide ordinary helpers too.
+        # Resolve their selected method just like any other package's.
+        f isa Function && Base.issingletontype(typeof(f)) &&
+            !RK._julia_own_module(parentmodule(typeof(f))) ||
+            unsupported("no recorded source for $f")
         source = RK._lowered_source(f, types)
         source isa String && unsupported(source)
         source === nothing && unsupported("no source for $f")
@@ -145,8 +184,13 @@ function helper_source(f, types)
     source
 end
 
-function helper!(ctx, f, args)
-    types = Tuple(x.element for x in args)
+argument_type(x::MatrixTerm) = Matrix{Float64}
+function argument_type(x::Term)
+    isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
+    x.julia_type
+end
+function helper!(ctx, f, args; whole=false)
+    types = Tuple(whole ? argument_type(x) : x.element for x in args)
     key = (f, types)
     key in ctx.active && unsupported("recursive helper $f")
     source = helper_source(f, types)
@@ -154,20 +198,28 @@ function helper!(ctx, f, args)
     length(names) == length(args) || unsupported("helper arity")
     length(source) >= 7 && !isempty(source[7]) && unsupported("helper keywords")
     length(source) >= 9 && !isempty(source[9]) && unsupported("helper defaults")
-    formals = [Term("arg$i", x.element) for (i,x) in enumerate(args)]
+    formals = whole ? args : [Term("arg$i", x.element) for (i,x) in enumerate(args)]
     push!(ctx.active, key)
     result = try
         expr!(ctx, body, Dict{Symbol,Any}(zip(names, formals)), mod, (;))
     finally
         pop!(ctx.active)
     end
-    result.n === nothing || unsupported("vector result of scalar helper")
+    whole && return result
+    # A scalar identity preserves checked integer bounds (for example
+    # a bound length used in the next packed slice).
+    length(args) == 1 && result === only(formals) && return only(args)
+    result isa Term && result.n === nothing || unsupported("non-scalar result of scalar helper")
     id = "$(ctx.name)_helper$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$id($(join(formals, ", "))) = $result")
     n = axis(args)
     dot = n === nothing ? "" : "."
     Term("$id$dot($(join(args, ", ")))", result.element, n)
 end
+
+# A package may handle its own callable by dispatch. Returning nothing
+# requests the ordinary source reader.
+_flatppl_function_call(ctx, f, args) = nothing
 
 function call!(ctx, f, args; broadcast=false)
     f === RK._native_broadcast_materialize && return only(args)
@@ -180,6 +232,32 @@ function call!(ctx, f, args; broadcast=false)
         length(kernel.plan.want) == 1 || unsupported("prepared kernel needs one output")
         return only(body!(ctx, kernel.plan, args))
     end
+    f isa RK._KernelSource && return source!(ctx, f, args)
+    if !broadcast
+        value = _flatppl_function_call(ctx, f, args)
+        value === nothing || return value
+    end
+    any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    f === tuple && !broadcast && return fields(args)
+    if any(x -> x isa Tuple, args)
+        !broadcast && length(args) == 2 && first(args) isa Tuple &&
+            f in (getindex, RK._readonly_gather) || unsupported("tuple operation $f")
+        return gather(args...)
+    end
+    if any(x -> x isa MatrixTerm, args)
+        broadcast && unsupported("matrix broadcast")
+        if f === (*) || f === RK._native_mul
+            length(args) == 2 || unsupported("matrix product arity")
+            a, b = args
+            a isa MatrixTerm && b isa Term && b.element === Float64 &&
+                b.n !== nothing && !b.mapped || unsupported("expected matrix times vector")
+            a.cols == b.n || unsupported("incompatible matrix and vector dimensions")
+            return Term("($a * $b)", Float64, a.rows)
+        end
+        f === RK.rk_cholesky_lower && unsupported(
+            "lower Cholesky requires lower-triangle semantics and invalid-pivot checks")
+        return helper!(ctx, f, args; whole=true)
+    end
     f === sum && !broadcast && return sum!(ctx, only(args))
     any(x -> x isa Term && x.element === Vector{Float64}, args) &&
         unsupported("ragged columns require a per-cell sum")
@@ -187,39 +265,42 @@ function call!(ctx, f, args; broadcast=false)
         x = only(args)
         !broadcast && !x.mapped && x.n !== nothing || unsupported("expected a vector for $f")
         # A collected range or linearized column already has one axis.
-        return x
+        return f === vec ? x : Term(x.code, x.element, x.n, x.bounds)
     end
     broadcast && f in (getindex, view, RK._readonly_gather, vcat, RK._native_vcat,
                         (:), eachindex, length) && unsupported("broadcast of $f")
     if f in (getindex, view, RK._readonly_gather) && length(args) == 2
         f === view && args[2].n === nothing && unsupported("scalar view")
-        return gather(args...)
+        return gather(args..., f)
     end
     if f === RK._native_vcat || f === vcat
         all(x -> x.n !== nothing && !x.mapped && x.element === Float64, args) ||
             unsupported("concatenation requires real vectors")
         return Term("cat($(join(args, ", ")))", Float64, sum(x -> x.n, args))
     end
-    f isa RK._KernelSource && return source!(ctx, f, args)
     if f === (:) && length(args) == 2
         start, stop = args
-        start.code in ("1", "2") && stop.n === nothing && stop.bounds !== nothing &&
-            first(stop.bounds) == last(stop.bounds) || unsupported("range $start:$stop")
+        all(x -> x.n === nothing && x.bounds !== nothing &&
+                 first(x.bounds) == last(x.bounds), args) || unsupported("range $start:$stop")
         lo, hi = first(start.bounds), last(stop.bounds)
+        lo >= 1 || unsupported("range must start at a positive index")
         hi >= lo || unsupported("empty scan or plate range")
-        code = lo == 1 ? "indicesof(zeros($stop))" :
-                        "(indicesof(zeros($stop - 1)) .+ 1)"
-        return Term(code, Int, hi-lo+1, (lo, hi))
+        code = start.code == "1" ? "indicesof(zeros($stop))" :
+               start.code == "2" ? "(indicesof(zeros($stop - 1)) .+ 1)" :
+               "(indicesof(zeros($stop - $start + 1)) .+ ($start - 1))"
+        return Term(code, Int, hi-lo+1, (lo, hi), false, UnitRange{Int})
     end
     if f === eachindex || f === length
         x = only(args)
         (x.mapped || x.n === nothing) && unsupported("scalar axis")
         f === length && return Term("lengthof($x)", Int, nothing, (x.n, x.n))
-        return Term("indicesof($x)", Int, x.n, (1, x.n))
+        return Term("indicesof($x)", Int, x.n, (1, x.n), false, Base.OneTo{Int})
     end
     all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
-    broadcast || all(x -> x.n === nothing || x.mapped, args) ||
-        unsupported("non-elementwise vector call to $f")
+    if !broadcast && any(x -> x.n !== nothing && !x.mapped, args)
+        any(x -> x.mapped, args) && unsupported("mixed vector and cell call to $f")
+        return helper!(ctx, f, args; whole=true)
+    end
     result = scalar!(ctx, f, args)
     mapped(result, any(x -> x.mapped, args))
 end
@@ -229,14 +310,15 @@ function scalar!(ctx, f, args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
     f === RK._native_exp && (f = exp)
-    # Preserve a structural one-step lag and check the shifted range at
-    # its eventual gather, including the first iteration.
-    if f === (-) && length(args) == 2 && args[2].code == "1"
-        i = first(args)
-        if i.bounds !== nothing && first(i.bounds) > typemin(Int)
-            lo, hi = i.bounds
-            return Term("($i $dot- 1)", Int, n, (lo - 1, hi - 1))
-        end
+    # Packed positions often combine an offset with an index. Track the
+    # extrema, including a negative stride, until the eventual gather.
+    if f in (+, -, *) && length(args) == 2 &&
+       all(x -> x.element === Int && x.bounds !== nothing, args)
+        a, b = args
+        op = f === (+) ? Base.Checked.checked_add :
+             f === (-) ? Base.Checked.checked_sub : Base.Checked.checked_mul
+        bounds = extrema(op(i, j) for i in a.bounds for j in b.bounds)
+        return Term("($a $dot$f $b)", Int, n, bounds)
     end
     if f === (/) && length(args) == 2 && args[1].element === Float64 &&
        args[2].element === Int && args[2].n === nothing && args[2].bounds !== nothing &&
@@ -256,6 +338,7 @@ end
 
 function expr!(ctx, ex, env, mod, captures)
     ex isa Symbol && haskey(env, ex) && return env[ex]
+    ex isa QuoteNode && ex.value isa Symbol && return ex.value
     ex isa QuoteNode && return expr!(ctx, ex.value, env, mod, captures)
     ex isa Float64 && return constant!(ctx, ex)
     # Literal structural indices, e.g. a first element or a lag-one start.
@@ -286,9 +369,11 @@ function expr!(ctx, ex, env, mod, captures)
     elseif Meta.isexpr(ex, :tuple, 1) && Meta.isexpr(only(ex.args), :(=), 2)
         name, value = only(ex.args).args
         return NamedTuple{(name,)}((lower(value),))
+    elseif Meta.isexpr(ex, :tuple)
+        return fields(lower.(ex.args))
     elseif Meta.isexpr(ex, :vect, 1)
         x = lower(only(ex.args))
-        x.n === nothing || unsupported("vector of vectors")
+        x isa Term && x.n === nothing || unsupported("vector of vectors")
         return Term("[$x]", x.element, 1, x.bounds)
     elseif Meta.isexpr(ex, :ref, 2)
         return gather(lower.(ex.args)...)
@@ -301,6 +386,7 @@ function expr!(ctx, ex, env, mod, captures)
 end
 
 function scan!(ctx, op, step, args)
+    any(x -> x isa Union{Tuple,MatrixTerm}, args) && unsupported("non-vector scan argument")
     RK._scan_has_history(op) && unsupported("scan with arbitrary history")
     shared = RK._scan_shared_parameters(op)
     iterated = setdiff(2:length(args), shared)
@@ -338,11 +424,12 @@ function recipe!(ctx, r, args)
     if RK.recipe_kind(r) === :plate
         # The scalar cell algebra lifts to the vector axis. Shared arrays
         # stay whole until a gather indexes them with a column of indices.
+        all(x -> x isa Term, args) || unsupported("non-vector plate argument")
         any(x -> x.mapped, args) && unsupported("nested plate")
         cell = [mapped(x, !(j in RK._plate_atomic(op))) for (j,x) in enumerate(args)]
         n = axis(filter(x -> x.mapped, cell))
         y = only(body!(ctx, RK.plate_body(r), cell))
-        y.mapped && y.n === n || unsupported("plate result has no matching axis")
+        y isa Term && y.mapped && y.n === n || unsupported("plate result has no matching axis")
         return mapped(y, false)
     elseif RK.recipe_kind(r) === :scan
         return scan!(ctx, op, RK.scan_body(r), args)
@@ -398,14 +485,17 @@ end
 
 end # module _FlatPPL
 
+using ._FlatPPL: _flatppl_function_call
+
 """
     ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel)
     ReactiveKernels.flatppl_source(plan::Plan, inputs; name=:kernel)
 
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
-scalars and nonempty vectors of those types. Bind again for each new data
-set to check its shapes and one-based index ranges.
+scalars and nonempty vectors of those types. For a matrix-vector product
+use a nonempty `Matrix{Float64}` and a `Vector{Float64}`. Bind again for
+each new data set to check its shapes and one-based index ranges.
 
 The result's `text` contains function definitions. Reserve `name` and its
 underscore prefix in the calling program. Declare each pair in `constants`
@@ -418,7 +508,8 @@ For example, with inputs `(:x, :group)` in that order, the call
 `"kernel(point.x, bound.group)"`.
 
 The supported subset includes scalar arithmetic and helpers, prepared
-calls with a retained plan, vector broadcasts, sums and gathers, elementwise
+calls with a retained plan, tuple fields at literal positions, vector
+broadcasts, sums, gathers and slices, real matrix-vector products, elementwise
 plates and single-sequence scalar scans whose output equals the next state.
 For a per-cell sum, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. Lazy branches and empty scans are

@@ -46,7 +46,20 @@ again = ReactiveKernels.flatppl_source(plan(lookup), other; name=:predict)
 again.dims
 ```
 
-RK reads ordinary named scalar helpers from their Julia methods.
+For a real matrix times a vector, supply a nonempty `Matrix{Float64}`
+and a `Vector{Float64}` with one entry per column. RK keeps the matrix
+product in the target. JSON matrix data must be nested by row.
+
+Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
+Supply integers that determine a result length as program dimensions
+known to the FlatPPL compiler, for example `external(posintegers)`
+for `n`. A scalar loaded from JSON need not be known when the compiler
+checks the output shape. A tuple of scalars formed in a kernel can be
+read at literal positions such as `pair[2]`.
+
+RK reads ordinary helpers from the selected Julia method. An array
+argument selects the whole-array method in a call and the element
+method in a broadcast.
 Helpers built with `compile_helper` can also capture real values. For each
 `field => value` in `src.constants`, add a real field of that name and
 value to the program's `bound` data record. Use the constants returned
