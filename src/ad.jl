@@ -689,13 +689,19 @@ end
         # check, so the values and the differentiated form are unchanged.
         # Several axes run nested loops (`_ad_na_fill!`).
         _ad_na_direct(cache, instantiated) && return _ad_na_direct_fill!(cache, instantiated)
-        _ad_na_columns(cache, instantiated) && return _ad_na_column_fill!(cache, instantiated)
-        f, args_tuple, hoisted = _ad_na_broadcast_hoisted(instantiated)
-        return _ad_na_fill!(cache, f, args_tuple, hoisted, instantiated,
-                            Base.axes(instantiated))
+        return _ad_na_indexed_fill!(cache, instantiated)
     end
     # Read-only slot (`_ad_na_cache_driver`): another shape's result is not kept.
-    return Base.Broadcast.materialize(bc)
+    return Base.@noinline Base.Broadcast.materialize(bc)
+end
+
+# Keep the linear loop in its caller. The loops for other indexing and the
+# allocating fallback above can each be compiled once per operand type,
+# even when the program materializes many broadcasts of that type.
+@noinline function _ad_na_indexed_fill!(cache, instantiated)
+    _ad_na_columns(cache, instantiated) && return _ad_na_column_fill!(cache, instantiated)
+    f, args_tuple, hoisted = _ad_na_broadcast_hoisted(instantiated)
+    _ad_na_fill!(cache, f, args_tuple, hoisted, instantiated, Base.axes(instantiated))
 end
 
 # A broadcast none of whose array operands is extruded: each has the
