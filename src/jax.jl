@@ -11896,8 +11896,11 @@ end
 function value_of_rhs(ctx::_JaxContext, rhs, value, reference, buffers, splats, fields; hint = :t)
     rhs isa Expr && rhs.head === :call || return reference(rhs)
     callee = rhs.args[1]
+    # In a method with `where T`, Julia can put the static parameter directly
+    # in the callee slot of `T(x)`. Resolve it in the same scope as a read of T.
     g = callee isa GlobalRef ? getglobal(callee.mod, callee.name) :
-        callee isa Core.SSAValue || callee isa Core.SlotNumber || callee isa Core.Argument ?
+        callee isa Union{Core.SSAValue,Core.SlotNumber,Core.Argument} ||
+            Meta.isexpr(callee, :static_parameter) ?
             _jax_callable(value(callee)) :
         callee isa QuoteNode ? callee.value : callee
     bind(v) = hint === nothing ? v : _jax_bind!(ctx, hint, v)
