@@ -50,6 +50,12 @@ For a real matrix times a vector, supply a nonempty `Matrix{Float64}`
 and a `Vector{Float64}` with one entry per column. RK keeps the matrix
 product in the target. JSON matrix data must be nested by row.
 
+Select a row with `tau[r, :]`. A plate returning `tau[group[i], :]`
+returns a rectangular array in FlatPPL, with one row per cell and
+one column per column of `tau`. The result's `dims` gives both sizes.
+Repeated indices select repeated rows. Supply one-based integer
+positions after resolving any labels against the declared axis.
+
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions
 known to the FlatPPL compiler, for example `external(posintegers)`
@@ -69,10 +75,15 @@ for the current binding.
 
 The emitter can follow a prepared kernel with a retained plan and a
 single output. It supports scalar arithmetic, broadcasts, vector sums,
-elementwise plates and single-sequence scalar scans whose output equals
-the next state. A step can gather the previous input with `x[t - 1]` if
-iteration starts at two. A plate can call a helper on indexed values.
-Lazy branches, recursive helpers and empty scans are unsupported.
+elementwise plates and scalar scans whose output equals the next state.
+When a scan reads several sequences, they must have the same length.
+RK uses a single index to read them in each step. A step can gather the
+previous input with `x[t - 1]` if iteration starts at two.
+
+A plate or scan can call a typed kernel. RK checks the declared types
+of its arguments, including unused ones. Each mapped column supplies
+one element to the call. Lazy branches, recursive helpers and empty
+scans are unsupported.
 
 For a plate that sums one vector per cell, pass the original column of
 vectors to `flatppl_source`. Use `flatppl_segments` to pack that same
@@ -96,4 +107,8 @@ Here `bound.v`, `bound.s` and `bound.e` hold `packed.values`,
 `packed.starts` and `packed.ends`. Declare them as vectors of reals,
 nonnegative integers and positive integers, respectively. A single scan
 restarts the sum at each cell. The empty middle cell contributes zero.
-This representation supports per-cell sums only.
+The same record works for `sum(xs .* xs)`. A cell can combine values
+from the same vector with `.+`, `.-` or `.*` before summing. Each of
+these operations preserves the zero used to pad an empty cell. An
+operation such as `exp.(xs)` would turn that zero into one, so RK
+rejects it.

@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.203
+
+- `ReactiveKernels.flatppl_source` checks nested kernel argument
+  types in plates and scans. A plate can also select complete rows from
+  a matrix in group order. A scalar scan can read several aligned
+  sequences. A plate can sum elementwise products, sums or differences
+  of the same ragged vector while preserving empty cells.
+
 ## 0.2.202
 
 - `ReactiveKernels.flatppl_source` supports real matrix-vector products,
