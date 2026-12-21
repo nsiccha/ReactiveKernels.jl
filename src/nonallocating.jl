@@ -233,10 +233,11 @@ function _nonalloc_destination_op(f::typeof(LinearAlgebra.cholesky), types)
 end
 
 # LinearAlgebra computes a dense row product by wrapping a matrix-vector
-# product. The wrapper borrows its parent vector's storage.
+# product. The wrapper borrows its parent vector's storage. The product is the
+# native body's (`_native_mul`), Base's value without `gemv!` (core.jl).
 const _StridedBlasRow{T<:LinearAlgebra.BlasFloat} =
     LinearAlgebra.AdjOrTrans{T,<:StridedVector{T}}
-@inline _row_product_parent(row, A) = parent(row * A)
+@inline _row_product_parent(row, A) = parent(_native_mul(row, A))
 
 function _row_product_wrapper(f, types)
     (f === (*) || f === _native_mul) && length(types) == 2 || return nothing

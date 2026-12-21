@@ -1132,9 +1132,11 @@ end
 # and isbits `Real` element types, it returns Base's result: a fresh `Matrix`
 # (or `Vector` for a vector right factor) of Base's element type, summed in the
 # generic method's order over the shared dimension (each product added in turn
-# to a zero start).  Every other operand list, including two strided operands
-# (which Base may send to BLAS), row vectors, structured and static matrices,
-# and more than two factors, calls Base itself.
+# to a zero start).  A strided real matrix times a strided vector, or a row
+# vector times a strided matrix, makes Base's own BLAS call
+# (`_native_mul_unlooped` below).  Every other operand list, including other
+# pairs of strided operands (which Base may send to BLAS), structured and
+# static matrices, and more than two factors, calls Base itself.
 @inline _native_mul_operand(::Array) = true
 @inline _native_mul_operand(
     A::Union{SubArray,Base.ReshapedArray,LinearAlgebra.Adjoint,LinearAlgebra.Transpose}) =
@@ -1192,6 +1194,68 @@ end
     C
 end
 
+# Strided matrix-vector products.  Base's `*` of a strided real matrix (or its
+# transpose or adjoint) and a strided vector of the same BLAS element type
+# calls LinearAlgebra's `gemv!` with the transpose code `tA` as an argument.
+# `gemv!` is not inlined, so its compiled body takes `tA` as a run-time `Char`
+# and keeps its symmetric and Hermitian fallback,
+# `_generic_matvecmul!(y, 'N', wrap(A, tA), x, ...)`, whose `wrap` has no
+# concrete type: a call dispatched at run time, though no product of these
+# operands takes it.  For views (not for a `Matrix` times a `Vector`), native
+# Enzyme reverse compiled that call as `runtime_generic_augfwd` and
+# `runtime_generic_rev` with `tA` boxed, the derivative check reported all
+# three, and `type_stability = :error` refused the program (snag
+# `in-an-rkppl-dott-921fa09d`: a sampled matrix times a cell's sampled vector,
+# both views of the sampler's parameter vector).  For these operands, built only from `Array`s
+# (`_native_mul_operand`) with one-based axes, `_native_gemv!` makes the
+# BLAS call `gemv!` makes, with its arguments, where BLAS takes the strides,
+# and otherwise `gemv!`'s generic sum, which is `_native_mul_accumulate!`'s:
+# Base's result, bit for bit.  A row vector times such a matrix is Base's
+# transposed product of the matrix and the row's parent.
+@inline _native_gemv_operand(A::StridedMatrix) = ('N', A)
+@inline _native_gemv_operand(A::LinearAlgebra.AdjOrTrans{<:Real,<:StridedMatrix}) =
+    ('T', parent(A))
+
+@inline _native_mul_gemv(A, x) = false
+@inline function _native_mul_gemv(
+        A::Union{StridedMatrix{T},LinearAlgebra.AdjOrTrans{T,<:StridedMatrix{T}}},
+        x::StridedVector{T}) where {T<:LinearAlgebra.BlasReal}
+    _native_mul_operand(A) && _native_mul_operand(x) && !Base.has_offset_axes(A, x)
+end
+
+# Base's error for a mismatched shared dimension: `gemv!`'s own message where
+# LinearAlgebra has no shared size check.
+@noinline function _native_gemv_dimension_error(size_A::Tuple{Int,Int}, n::Int)
+    @static if isdefined(LinearAlgebra, :matmul_size_check_error)
+        LinearAlgebra.matmul_size_check_error(size_A, (n,))
+    else
+        throw(DimensionMismatch(lazy"second dimension of A, $(size_A[2]), does not match length of x, $n"))
+    end
+end
+
+# Writes `A * x` into `y`, a strided vector of length `size(A, 1)` that aliases
+# neither factor, for operands `_native_mul_gemv` accepts.
+@inline function _native_gemv!(y::StridedVector{T}, A, x) where {T}
+    tA, P = _native_gemv_operand(A)
+    m, n = size(A)
+    n == length(x) || _native_gemv_dimension_error((m, n), length(x))
+    m == 0 && return y
+    n == 0 && return fill!(y, zero(T))
+    stride(P, 1) == 1 && abs(stride(P, 2)) >= size(P, 1) && !iszero(stride(x, 1)) &&
+        return LinearAlgebra.BLAS.gemv!(tA, one(T), P, x, zero(T), y)
+    _native_mul_accumulate!(fill!(y, zero(T)), A, x)
+end
+
+# The product of two operands `_native_mul` does not sum itself.
+@inline _native_mul_unlooped(A, B) =
+    _native_mul_gemv(A, B) ? _native_gemv!(similar(B, size(A, 1)), A, B) : A * B
+@inline _native_mul_unlooped(
+        x::LinearAlgebra.TransposeAbsVec{T}, A::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
+    transpose(_native_mul_unlooped(transpose(A), parent(x)))
+@inline _native_mul_unlooped(
+        x::LinearAlgebra.AdjointAbsVec{T}, A::StridedMatrix{T}) where {T<:LinearAlgebra.BlasReal} =
+    adjoint(_native_mul_unlooped(adjoint(A), parent(x)))
+
 # A kernel's `*` of numbers, such as the unit-coefficient adapter `1.0 * v`,
 # reaches Base through this method. With a line in this file, a row with such
 # a product was not proven pure while this package measured its own coverage,
@@ -1200,7 +1264,7 @@ end
 @_without_location @inline _native_mul(args...) = *(args...)
 @inline function _native_mul(A::AbstractMatrix{TA},
                              B::AbstractVecOrMat{TB}) where {TA<:Real,TB<:Real}
-    _native_mul_loops(A, B) || return A * B
+    _native_mul_loops(A, B) || return _native_mul_unlooped(A, B)
     T = Base.promote_op(LinearAlgebra.matprod, TA, TB)
     m = size(A, 1)
     C = B isa AbstractVector ? zeros(T, m) : zeros(T, m, size(B, 2))

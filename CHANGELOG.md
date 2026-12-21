@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.208
+
+- A strided real matrix, or its transpose or adjoint, times a strided vector of
+  the same element type, and a row vector times a strided matrix, make Base's
+  BLAS `gemv` call directly in prepared programs: in the native body and in a
+  NonAllocatingKernel's product steps. Base reaches it through LinearAlgebra's
+  `gemv!`, whose symmetric and Hermitian fallback is a call dispatched at run
+  time. For views (not for a `Matrix` times a `Vector`), native Enzyme reverse
+  compiled that call as `runtime_generic_augfwd` and `runtime_generic_rev` with
+  a boxed `Char`, so the derivative check warned and `type_stability = :error`
+  refused the program: for example, a sampled matrix times a plate cell's
+  sampled vector, both views of the sampler's parameter vector. Values are
+  Base's, bit for bit; operands BLAS cannot take (a stepped view's rows) are
+  summed in Base's generic order.
+
 ## 0.2.207
 
 - `ReactiveKernels.flatppl_source` supports scaling a real matrix
