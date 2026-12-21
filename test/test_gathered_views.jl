@@ -65,6 +65,62 @@ end
     end
 end
 
+# RKPPL's matrix latent is a reshape of a view of the packed vector,
+# `z = reshape(view(u, r), n, k)`. A slice a dotted call reads, `a .* z[:, 1]`,
+# is read in place as an `Array`'s is, at every row count (snag
+# fixed-matrix-col-e6c5dca3: it was copied, 80 bytes at 3 rows and 576 at 64).
+fill_column!(out, z, a, j) = (out .= a .* gathered(z, :, j); out)
+function column_bytes(out, z, a, j)
+    fill_column!(out, z, a, j)
+    @allocated fill_column!(out, z, a, j)
+end
+reshaped_total(u, n, j) =
+    sum(abs2, gathered(reshape(view(u, 4:(3 + 2n)), n, 2), :, j))
+copied_total(u, n, j) = sum(abs2, reshape(view(u, 4:(3 + 2n)), n, 2)[:, j])
+
+@testset "a slice of a reshaped dense view is read in place" begin
+    for n in (0, 3, 64)
+        u = collect(range(-1.0, 1.0; length = 3 + 2n))
+        original = copy(u)
+        z = reshape(view(u, 4:(3 + 2n)), n, 2)
+        @test z isa Base.ReshapedArray
+        for indices in ((:, 1), (:, 2), (:, :), (:,), (1:n, 2),
+                        (collect(n:-1:1), 1), (fill(true, n), 2), (Int[], 1),
+                        (Int[], :))
+            actual = gathered(z, indices...)
+            expected = z[indices...]
+            @test actual == expected
+            @test axes(actual) == axes(expected)
+            @test eltype(actual) === eltype(expected)
+        end
+        n > 0 && @test gathered(z, n, 2) === z[n, 2]
+        @test_throws BoundsError gathered(z, :, 3)
+        @test_throws BoundsError gathered(z, [n + 1], 1)
+        @test column_bytes(zeros(n), z, 0.5, 1) == 0
+        @test fill_column!(zeros(n), z, 0.5, 2) == 0.5 .* z[:, 2]
+        for j in (1, 2)
+            gradient, reference = zero(u), zero(u)
+            Enzyme.autodiff(Enzyme.Reverse, reshaped_total, Enzyme.Active,
+                Enzyme.Duplicated(u, gradient), Enzyme.Const(n), Enzyme.Const(j))
+            Enzyme.autodiff(Enzyme.Reverse, copied_total, Enzyme.Active,
+                Enzyme.Duplicated(u, reference), Enzyme.Const(n), Enzyme.Const(j))
+            @test gradient == reference
+        end
+        @test u == original
+    end
+
+    # A broadcast that fills the reshaped storage itself reads the gathered
+    # values from before its writes.
+    storage = [1.0, 2.0, 3.0]
+    z = reshape(view(storage, 1:3), 3, 1)
+    expected = storage[[3, 2, 1]] .+ 1
+    slot = Base.RefValue{Any}(storage)
+    actual = ReactiveKernels._lane_broadcast(slot,
+        ReactiveKernels._native_broadcasted(+, gathered(z, [3, 2, 1], 1), 1))
+    @test actual == expected
+    @test actual === storage
+end
+
 @testset "nested gathered reads do not copy indices as rows grow" begin
     x = collect(0.1:0.1:1.0)
     short, long = [3, 1, 3, 2], repeat([3, 1, 3, 2], 1000)

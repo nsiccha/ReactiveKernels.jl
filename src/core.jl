@@ -1867,11 +1867,16 @@ end
 # before anything else runs, so a dense array's slice is read in place: a
 # checked view has the slice's axes, element type and values, and throws the
 # `BoundsError` the slice throws. The broadcast unaliases a view from the
-# buffer it fills (`Base.Broadcast.preprocess`). A scalar index and any other
+# buffer it fills (`Base.Broadcast.preprocess`). A dense array is an `Array`,
+# a view of one, or a reshape of either: RKPPL's matrix latent
+# `reshape(view(u, r), n, k)` is one, and its column `z[:, 1]` was copied on
+# every call (snag fixed-matrix-col-e6c5dca3). A scalar index and any other
 # array keep `getindex`.
+const _LaneDenseParent = Union{Array,SubArray{<:Any,<:Any,<:Array}}
+const _LaneDenseArray = Union{_LaneDenseParent,
+    Base.ReshapedArray{<:Any,<:Any,<:_LaneDenseParent}}
 @inline _lane_gathered(A, I...) = A[I...]
-@inline function _lane_gathered(A::Union{Array,SubArray{<:Any,<:Any,<:Array}},
-                                I::Vararg{_LaneIndex})
+@inline function _lane_gathered(A::_LaneDenseArray, I::Vararg{_LaneIndex})
     all(index -> index isa Integer, I) && return A[I...]
     if A isa SubArray && length(I) == ndims(A)
         # Keep the existing view as the parent. Flattening it with `view`
