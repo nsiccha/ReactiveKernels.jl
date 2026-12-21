@@ -124,6 +124,27 @@ end
     end
     (v, b)
 end
+# The matrix is made by the body, so no input tells the product's operand from
+# the array the product made one iteration before.
+@traceable function ha_powers(x, n)
+    A = zeros(length(x), length(x))
+    for i in 1:length(x), j in 1:length(x)
+        A[i, j] = 1.0 / (i + j)
+    end
+    v = copy(x)
+    for t in 1:n
+        v = A * v
+    end
+    (v, A)
+end
+@traceable function ha_product(A, x)
+    b = A * x
+    c = zeros(length(b))
+    for i in 1:length(b)
+        c[i] = 2.0 * b[i]
+    end
+    (b, c)
+end
 # One array is passed to a function that keeps it.
 const HA_KEPT = Vector{Float64}[]
 ha_keep(x)::Float64 = (push!(HA_KEPT, x); 0.0)
@@ -170,6 +191,12 @@ const HA_DOTTED = @kernel ha_dotted_kernel(x::Vector{Float64}, w::Vector{Float64
 end
 const HA_ITERATED = @kernel ha_iterated_kernel(A::Matrix{Float64}, v::Vector{Float64}, n::Int) = begin
     y = ha_iterated(A, v, n)
+end
+const HA_POWERS = @kernel ha_powers_kernel(x::Vector{Float64}, n::Int) = begin
+    y = ha_powers(x, n)
+end
+const HA_PRODUCT = @kernel ha_product_kernel(A::Matrix{Float64}, x::Vector{Float64}) = begin
+    y = ha_product(A, x)
 end
 const HA_KEEPING = @kernel ha_kept_kernel(x::Vector{Float64}) = begin
     y = ha_kept(x)
@@ -275,6 +302,18 @@ ha_nodes(ex) = ex isa Expr ? 1 + sum(ha_nodes, ex.args; init = 0) : 1
         plain, k = prepare(HA_ITERATED), prepare_nonallocating(HA_ITERATED, L, x, 3)
         for (point, n) in ((x, 3), (2x, 4), (x, 0), (x, 1), (-x, 3))
             @test k(L, point, n) == plain(L, point, n)
+        end
+
+        plain, k = prepare(HA_POWERS), prepare_nonallocating(HA_POWERS, x, 3)
+        for (point, n) in ((x, 3), (2x, 4), (x, 0), (x, 1), (-x, 2))
+            @test k(point, n) == plain(point, n)
+        end
+        plain, k = prepare(HA_PRODUCT), prepare_nonallocating(HA_PRODUCT, L, x)
+        for member in 1:2
+            k(L, x)
+            again = k(L, x)[member]
+            expected = plain(L, copy(again))
+            @test k(L, again) == expected
         end
 
         k = prepare_nonallocating(HA_KEEPING, x)

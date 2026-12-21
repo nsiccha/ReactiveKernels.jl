@@ -22,7 +22,7 @@
 #   storage (`guards`) to the alias check of the destination driver, in nested
 #   helpers as well. The step of another expression (`2 .* x`) passes only what
 #   it reads, and may write over it, so it keeps its buffer only if no input
-#   that could be its previous array is read later.
+#   that could be its previous array is read later (`_body_unguarded!`).
 # - A step inside a loop runs again. It keeps its buffer only if no name that
 #   may still hold the array of an earlier iteration is read later
 #   (`_body_live!`).
@@ -477,20 +477,25 @@ function _body_buffers!(out::Vector{Any}, ctx::_FusedDecomposition, before::Int,
     true
 end
 
-# Collect in `fresh` the steps without guards after which the body still reads
-# an input that may be the step's previous array. That array may be one the step
-# is not passed, or one it is: a broadcast writes over an operand that is its
-# destination, which is right only if nothing reads the operand again.
+# Collect in `fresh` the steps without guards that could write over an array the
+# body still reads: an input that may be the step's previous array, or, in a
+# loop, that array itself. A broadcast (`_MaterializeStep`) and a comprehension
+# (`_CollectStep`) may have such an operand, since they give the right values or
+# a new array then, so for them only later reads count. Another operation, such
+# as `v = A * v`, reads its operands while it writes.
 function _body_unguarded!(fresh::Set{Any}, ex, reads, origins, env, ctx::_FusedDecomposition)
     ex isa Expr || return fresh
     if ex.head === :body_step
         j, T = ex.args[1]::Int, ex.args[2]
-        if !(ctx.ops[j-ctx.offset] isa Union{_FillForUpdate,_CopyForUpdate}) &&
-           any(reads.after[j]) do name
-               any(==(:input), get(origins, name, (:input,))) &&
-                   _body_may_share(get(env, name, Any), T)
-           end
-            push!(fresh, j)
+        op = ctx.ops[j-ctx.offset]
+        may_be_input(name) = any(==(:input), get(origins, name, (:input,))) &&
+            _body_may_share(get(env, name, Any), T)
+        if !(op isa Union{_FillForUpdate,_CopyForUpdate})
+            operands = op isa Union{_MaterializeStep,_CollectStep} ? Set{Symbol}() :
+                _symbol_refs!(Set{Symbol}(), Expr(:tuple, ex.args[3:end]...))
+            own(name) = haskey(reads.repeated, j) && any(==(j), get(origins, name, ()))
+            (any(may_be_input, reads.after[j]) ||
+             any(name -> may_be_input(name) || own(name), operands)) && push!(fresh, j)
         end
     end
     foreach(a -> _body_unguarded!(fresh, a, reads, origins, env, ctx), ex.args)
