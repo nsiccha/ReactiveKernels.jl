@@ -21,6 +21,11 @@ _cell_helper_type(x) = typeof(x)
 _cell_helper_expr(x::_CellHelperArg) = x.expr
 _cell_helper_expr(x) = QuoteNode(x)
 
+# Helper arguments can hold arbitrary syntax, but only a parameter's own
+# Symbol names its slot. Comparing by identity keeps this lookup independent
+# of methods other packages add to ==(::Symbol, ...).
+_cell_helper_position(params, arg::_CellHelperArg) = findfirst(p -> p === arg.expr, params)
+
 # The builtin a closure's construction calls for the type of a captured
 # variable: `Core.typeof` through Julia 1.11, `Core._typeof_captured_variable`
 # from 1.12. The latter is `Core.Typeof` except for a type with free type
@@ -198,7 +203,7 @@ end
 function _cell_comprehension_form(f, params, args, input_types)
     mapped = _cell_helper_ir(typeof(f), args)
     mapped isa _CellHelperGenerator || return nothing
-    iterator = findfirst(==(mapped.iterator.expr), params)
+    iterator = _cell_helper_position(params, mapped.iterator)
     iterator === nothing && return nothing
     I = input_types[iterator]
     # These iterators collect in linear-index order. An arbitrary vector may
@@ -364,7 +369,7 @@ function _cell_arithmetic_form(r::Recipe, input_types; outlined = false)
     call === nothing && return nothing
     arithmetic = _cell_forwarded_arithmetic(call.f, call.args)
     arithmetic === nothing && return nothing
-    positions = Int[findfirst(==(a.expr), call.params) for a in arithmetic.args]
+    positions = Int[_cell_helper_position(call.params, a) for a in arithmetic.args]
     # Every argument is checked and passed in order; the arrays are read at
     # rows and a number (`_cell_elementwise_arithmetic`) whole.
     arrays = hasproperty(arithmetic, :arrays) ? positions[arithmetic.arrays] : positions

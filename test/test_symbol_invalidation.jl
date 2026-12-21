@@ -39,6 +39,19 @@ if VERSION < v"1.11-"
             @assert any(mi -> mi.specTypes.parameters[2] <: ReactiveKernels._KernelSplit,
                         Base.specializations(leaf))
 
+            # Compile both ways a helper can read rows. Each looks up a
+            # parameter name stored in an untyped expression field.
+            const RK = ReactiveKernels
+            gather(x, ix) = [x[i] for i in ix]
+            paired(x, y) = [x[i] + y[i] for i in eachindex(y)]
+            params = [:x, :ix]
+            types = Any[Vector{Float64}, Vector{Int}]
+            args = RK._CellHelperArg.(params, types)
+            gathered = RK._cell_comprehension_form(gather, params, args, types)
+            paired_rows = RK._cell_position_form(paired, params, args)
+            @assert gathered.roles == [:linear_gather, :index]
+            @assert paired_rows.roles == [:row, :row]
+
             struct Status end
             # A deliberately untyped comparison must appear in this very log.
             control(xs) = (isequal(xs[1], :name), isequal(:name, xs[1]))

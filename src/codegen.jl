@@ -5604,7 +5604,7 @@ function _lower_plate_recipe_native!(body, recipe, args, out, operation, slots;
         # pass checks all its readers before composing it into a sum.
         params, source = sum_form
         names = Any[arg isa Symbol ? arg : name for (name, arg) in _zip(names, args)]
-        _substitute_symbols(source, Dict(zip(params, names)))
+        _substitute_symbols(source, _symbol_dict(Symbol, _zip(params, names)))
     elseif recycled !== nothing
         _lane_source_expr(recipe, names, recycled)
     end
@@ -6512,7 +6512,9 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
     source = r.op === sum ? Expr(:call, GlobalRef(Base, :sum), only(params)) :
         _cell_array_source(r, params)
     source isa Expr || return nothing
-    inputs = Dict(zip(params, r.inputs))
+    # Embedded cells pass local names in _input_list's Vector{Any}. Keep
+    # the Symbol keys visible to inference in the operand lookup below.
+    inputs = _symbol_dict(Value, _zip(params, r.inputs))
     lowered = _index_run_replace(source) do call
         Meta.isexpr(call, :call) && length(call.args) in (2, 3) &&
             _cell_array_function(first(call.args)) === sum || return call
