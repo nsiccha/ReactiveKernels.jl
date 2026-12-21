@@ -291,11 +291,36 @@ function _constructor_graph_call(x)
         isequal(op, first(source.value.args))
 end
 
-# A generator can spell syntax as data, e.g. Core.Expr(:ref, :x, 1).
-# Printing and parsing a GlobalRef to the constructor gives a dotted name.
-# A local or captured Core must not authorize a different callable.
-function _constructor_syntax_call(callee, mod, locals, @nospecialize(captures))
-    if callee isa GlobalRef
+# An input annotation occurs in the declaration, its authored metadata and
+# the signature's Tuple type. An endpoint can also check it against a port.
+function _constructor_type_slot(callee)
+    callee === GlobalRef(@__MODULE__, :_kernel_declare!) && return 6
+    callee === GlobalRef(@__MODULE__, :_AuthoredDeclaration) && return 2
+    callee === GlobalRef(@__MODULE__, :_kernel_call_signature) && return 6
+    callee === GlobalRef(@__MODULE__, :_kernel_check_endpoint_argument) && return 4
+    0
+end
+
+# Julia prints a named function's type as typeof(M.f). Check the spelling
+# without reading the operand. The assembly step reads it in this build's scope.
+function _constructor_reference(x)
+    while Meta.isexpr(x, :., 2) && x.args[2] isa QuoteNode && x.args[2].value isa Symbol
+        x = x.args[1]
+    end
+    x isa Symbol || x isa GlobalRef
+end
+
+# A printed GlobalRef to a syntax constructor becomes a dotted name. The
+# printer also uses unqualified typeof and Symbol. Check those bindings too.
+function _constructor_printed_call(x, context, mod, locals, @nospecialize(captures))
+    callee = first(x.args)
+    if callee isa Symbol
+        callee === :typeof || callee === :Symbol || return false
+        (callee in locals || haskey(captures, callee)) && return false
+        _kernel_global_binding(mod, callee; constant = true) === getglobal(Core, callee) ||
+            return false
+        name = callee
+    elseif callee isa GlobalRef
         callee.mod === Core || return false
         name = callee.name
     elseif Meta.isexpr(callee, :., 2) && callee.args[1] === :Core &&
@@ -306,7 +331,11 @@ function _constructor_syntax_call(callee, mod, locals, @nospecialize(captures))
     else
         return false
     end
-    name === :Expr || name === :QuoteNode || name === :GlobalRef
+    if context === :port_type
+        return name === :typeof && length(x.args) == 2 && _constructor_reference(x.args[2])
+    end
+    name === :Expr || name === :QuoteNode || name === :GlobalRef ||
+        (name === :Symbol && length(x.args) == 2 && x.args[2] isa String)
 end
 
 # :stage compiles closed leaves for replay. :runtime supplies lexical operands
@@ -370,8 +399,8 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
     elseif x.head === :call
         callee = first(x.args)
         context === :graph_call || _constructor_call(callee) ||
-            (context === :graph_argument &&
-             _constructor_syntax_call(callee, mod, locals, captures)) ||
+            (context in (:port_type, :graph_argument) &&
+             _constructor_printed_call(x, context, mod, locals, captures)) ||
             throw(_UnsupportedConstructor())
     elseif x.head === :(=)
         # A short-form function definition needs Julia's lexical scope.
@@ -384,12 +413,15 @@ function _constructor_form(@nospecialize(x), inputs, locals, mod, mode,
     x.head in (:let, :block, :(=), :ref, :call, :curly, :vect, :tuple, :parameters,
                :kw, :(...), :if, :&&, :||) || throw(_UnsupportedConstructor())
     splice = mode !== :stage && _constructor_graph_call(x)
+    type_slot = mode !== :stage && x.head === :call ? _constructor_type_slot(first(x.args)) : 0
     form = Expr(x.head)
     sizehint!(form.args, length(x.args))
     for (i, a) in enumerate(x.args)
         child = if splice && i == 5
             :graph_call
-        elseif context !== :ordinary && !(x.head === :call && i == 1)
+        elseif i == type_slot || (context === :port_type && x.head === :curly)
+            :port_type
+        elseif context in (:graph_call, :graph_argument) && !(x.head === :call && i == 1)
             :graph_argument
         else
             :ordinary

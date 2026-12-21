@@ -126,6 +126,8 @@ end
     # Opting in the selector does not opt in arbitrary nested calls or
     # a different binding with the same spelling as a Core constructor.
     for arg in (:(Core.Expr(:call, ordinary_source(), Core.QuoteNode(:x), 1)),
+                :(Core.Expr(:call, :f, Symbol(port), 1)),
+                :(Core.Expr(:call, :f, Symbol("x", "y"), 1)),
                 :(Other.Expr(:call, Core.GlobalRef(Base, :getindex), Core.QuoteNode(:x), 1)))
         construction = RK._kernel_definition_construction(mod, definition(arg))
         @test RK._construction_plan(mod, construction, (;)) === nothing
@@ -133,6 +135,89 @@ end
     parsed = Meta.parse(string(syntax(1)))
     construction = RK._kernel_definition_construction(mod, definition(parsed))
     @test RK._construction_plan(mod, construction, (; Core = mod)) === nothing
+end
+
+module Shadowed
+const typeof = identity
+const Symbol = identity
+end
+
+# A generated port name can print as Symbol("...") inside the selector's
+# tuple. The expansion hook sees syntax, the selector sees the rebuilt name.
+function named_graph(ports)
+    name = only(ports)
+    name === Symbol("##selected#1") && return piece
+    name === Symbol("##selected#2") && return doubled
+    error("unexpected port")
+end
+function ReactiveKernels._kernel_resolve_graph_constructor(
+        ::typeof(named_graph), arguments, ::Module)
+    port = only(only(arguments).args)
+    Meta.isexpr(port, :call, 2) && port.args[2] isa String || return nothing
+    named_graph((Symbol(port.args[2]),))
+end
+
+@testset "printed symbol arguments use the current build's name" begin
+    RK = ReactiveKernels
+    mod = @__MODULE__
+    cache = RK._KernelConstructors(mod)
+    definition(port) = :(generated(x::Vector{Float64}) = begin
+        y = named_graph(($port,))(x)
+        return sum(y)
+    end)
+    before = RK._construction_evaluations()
+    for (i, expected) in ((1, 7.0), (2, 10.0), (1, 7.0))
+        def = Meta.parse(string(definition(QuoteNode(Symbol("##selected#", i)))))
+        kernel = prepare(RK._kernel_eval_definition(cache, def))
+        @test kernel([2.0, 3.0]) == expected
+        @test !occursin("named_graph", string(code_expr(kernel)))
+    end
+    @test length(cache.thunks) == 1
+    @test RK._construction_evaluations() == before
+
+    construction = RK._kernel_definition_construction(mod, definition(:(Symbol("##selected#1"))))
+    @test RK._construction_plan(Shadowed, construction, (;)) === nothing
+    @test RK._construction_plan(mod, construction, (; Symbol = identity)) === nothing
+    @test RK._construction_plan(mod, construction, (;); parameters = (:Symbol,)) === nothing
+end
+
+increment_one(x) = x + 1
+struct FailingProvider
+    reads::Base.RefValue{Int}
+end
+function Base.getproperty(provider::FailingProvider, name::Symbol)
+    getfield(provider, :reads)[] += 1
+    throw(ReactiveKernels._UnsupportedConstructor())
+end
+
+@testset "a printed function type reads its operand at assembly" begin
+    RK = ReactiveKernels
+    mod = @__MODULE__
+    cache = RK._KernelConstructors(mod)
+    def = Meta.parse(string(:(generated(f::$(typeof(increment_one)), x::Int) = begin
+        return f(x)
+    end)))
+    before = RK._construction_evaluations()
+    spec = RK._kernel_eval_definition(cache, def)
+    @test spec.ports[:f].declaration.type === typeof(increment_one)
+    @test prepare(spec)(increment_one, 4) == 5
+    construction = RK._kernel_definition_construction(mod, def)
+    @test RK._construction_plan(Shadowed, construction, (;)) === nothing
+    @test RK._construction_plan(mod, construction, (;); parameters = (:typeof,)) === nothing
+
+    bound = :(generated(f::typeof(provider.fn), x::Int) = f(x))
+    for fn in (increment_one, abs)
+        spec = KernelSpec(bound; mod, bindings = (; provider = (; fn)))
+        @test spec.ports[:f].declaration.type === typeof(fn)
+        @test prepare(spec)(fn, -3) == fn(-3)
+    end
+    reads = Ref(0)
+    provider = FailingProvider(reads)
+    @test_throws ArgumentError KernelSpec(bound; mod, bindings = (; provider, typeof = identity))
+    @test reads[] == 0
+    @test_throws RK._UnsupportedConstructor KernelSpec(bound; mod, bindings = (; provider))
+    @test reads[] == 1
+    @test RK._construction_evaluations() == before
 end
 
 @noinline function child_revision_only()
