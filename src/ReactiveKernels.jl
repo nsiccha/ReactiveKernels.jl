@@ -179,6 +179,7 @@ export partial_evaluation
 export prepare_ad, prepare_workers, ad_gradient, ad_value_and_gradient, ad_value_and_gradient!,
     ad_value_and_gradient_kernel
 export ad_cost_profile, ADCostProfile, ADCostPart
+export ad_split_report
 export ad_derivative_report, ADDerivativeReport
 export PreparedADAccumulator, prepare_ad_accumulator, ad_accumulator_storage, ad_accumulate!
 export ad_value_gradient_and_retained, ad_value_gradient_and_retained!,

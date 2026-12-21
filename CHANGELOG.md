@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.198
+
+- `ad_split_report() do ... end` returns the block's value and one report per
+  completed AD preparation in the current task. Each report says whether RK
+  split the program for native Enzyme, why, and how many pieces it emitted.
+
 ## 0.2.197
 
 - `jax_source` translates descending loops such as `for i in length(x):-1:1`

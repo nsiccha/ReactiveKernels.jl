@@ -89,9 +89,19 @@ kernel(spec, x, y) = prepare_nonallocating(spec; have = (:b, :x, :y), want = :to
              (plates, xs, ys, [[0.1, 0.4, -0.3, 0.8], [-0.7, 0.0, 1.5, -2.0]], (1, 40)))
         k = kernel(spec, x, y)
         whole = prepared_gradient(k, first(points), WHOLE)
-        split = prepared_gradient(k, first(points), sizes; type_stability = :error)
+        split, reports = ad_split_report() do
+            prepared_gradient(k, first(points), sizes; type_stability = :error)
+        end
         @test pieces(whole) == 0
         @test SPLITS ? pieces(split) >= 2 : pieces(split) == 0
+        report = only(reports)
+        @test report.operator === :gradient
+        @test report.threshold == first(sizes)
+        @test report.pieces == pieces(split)
+        if SPLITS
+            @test (report.status, report.reason) == (:split, :extracted)
+            @test report.statements >= report.threshold
+        end
         for b in points
             (v0, g0), (v1, g1) = evaluate(whole, b), evaluate(split, b)
             @test v1 ≈ v0 rtol = 1e-14
@@ -110,7 +120,17 @@ end
 @testset "an ordinary program stays whole" begin
     k = kernel(predictors, x3, y3)
     b = [sin(i) / 5 for i in 1:9]
-    default = prepare_ad(k, backend, b; active = :b)
+    default, reports = ad_split_report() do
+        prepare_ad(k, backend, b; active = :b)
+    end
+    report = only(reports)
+    @test report.status === :ineligible
+    @test report.threshold == RK._AD_SPLIT_MIN_CODE
+    @test report.pieces == 0
+    if SPLITS
+        @test report.reason === :below_threshold
+        @test 0 < report.statements < report.threshold
+    end
     @test pieces(default) == 0
     @test body(default) == body(prepared_gradient(k, b, WHOLE))
 end
@@ -120,26 +140,84 @@ end
     k = kernel(predictors, x3, y3)
     b = [sin(i) / 5 for i in 1:9]
     RK._AD_SPLIT_ENZYME[] = false
-    whole = try
-        prepared_gradient(k, b, (200, 60))
+    whole, reports = try
+        ad_split_report(() -> prepared_gradient(k, b, (200, 60)))
     finally
         RK._AD_SPLIT_ENZYME[] = SPLITS
     end
     @test pieces(whole) == 0
+    @test only(reports) == (; operator = :gradient, status = :ineligible, reason = :enzyme_build,
+                              statements = nothing, threshold = 200, pieces = 0)
     @test RK._ad_split_supported(backend) == SPLITS
     @test !RK._ad_split_supported(AutoForwardDiff())
 end
 
 @testset "bindings of one program, and other array lengths, share the pieces" begin
     b = [sin(i) / 5 for i in 1:9]
-    first_binding = prepared_gradient(kernel(predictors, x3, y3), b, (200, 60))
+    first_binding, original = ad_split_report() do
+        prepared_gradient(kernel(predictors, x3, y3), b, (200, 60))
+    end
     longer = [collect(range(-2.0, 1.0; length = n)) for n in (40, 2, 13)]
     k = kernel(predictors, longer, [cos.(eachindex(x)) for x in longer])
-    second_binding = prepared_gradient(k, b, (200, 60))
+    second_binding, reports = ad_split_report() do
+        prepared_gradient(k, b, (200, 60))
+    end
+    @test only(reports) == only(original)
+    @test only(reports).pieces == pieces(second_binding)
     @test typeof(second_binding.call) === typeof(first_binding.call)
     (v0, g0), (v1, g1) = evaluate(prepared_gradient(k, b, WHOLE), b), evaluate(second_binding, b)
     @test v1 ≈ v0 rtol = 1e-14
     @test g1 ≈ g0 rtol = 1e-13
+end
+
+@kernel quadratic(b::Vector{Float64}) = begin
+    total::Float64 = sum(abs2, b)
+    return total
+end
+
+@testset "only completed preparations in the innermost scope and current task" begin
+    b = [0.2, -0.5]
+    k = prepare_nonallocating(quadratic; have = :b, want = :total)
+    # No bound operands. The program reaches the size threshold but cannot
+    # fill even one piece of this size.
+    prepare_one() = prepared_gradient(k, b, (1, 100_000_000))
+    first_ad = prepare_one() # populate the cache without a collector
+    value, reports = ad_split_report() do
+        @test_throws ArgumentError prepare_ad(k, backend, b; active = ())
+        @test_throws ErrorException ad_split_report(() -> error("stop"))
+        p = prepare_one()
+        inner = ad_split_report(prepare_one)
+        @test only(inner.reports).threshold == 1
+        fetch(@async prepare_one())
+        prepared_gradient(k, b, WHOLE)
+        evaluate(p, b)
+    end
+    @test value == evaluate(first_ad, b)
+    @test value[2] ≈ 2b
+    @test [r.threshold for r in reports] == [1, first(WHOLE)]
+    if SPLITS
+        report = first(reports)
+        @test (report.status, report.reason) == (:fallback, :too_few_groups)
+        @test report.pieces == pieces(first_ad) == 0
+        @test report.statements == last(reports).statements >= 1
+    end
+    @test isempty(ad_split_report(() -> evaluate(first_ad, b)).reports)
+end
+
+@testset "count only pieces that survive extraction" begin
+    # A block that writes a parameter stays inline. One or both of the
+    # proposed pieces disappear, even though grouping found two.
+    block(s) = RK._plate_block(Expr(:block, s))
+    for (second, result, expected) in ((:(b = b * b), :b, 0), (:(v = b * b), :v, 1))
+        ast = Expr(:function, Expr(:tuple, :b),
+            Expr(:block, block(:(b = b + b)), block(second), Expr(:return, result)))
+        extracted = RK._extract_plate_programs(ast; caches = true)
+        entry = RK._ad_split_extracted(extracted, 100)
+        @test (entry.status, entry.reason) == (:fallback, :too_few_pieces)
+        calls = count(is_piece, RK._program_expression(entry.body).args[2].args)
+        @test entry.pieces == calls == expected
+        @test entry.body(3.0) == 36.0
+    end
 end
 
 # Reading the size infers a copy of the body twice. Nothing but the copy holds
