@@ -49,6 +49,39 @@ function allocation_call(n, i)
     value
 end
 
+function vector_check(worker, clear_vector)
+    values = zeros(4)
+    function call(i)
+        fill!(values, Float64(i))
+        ccall(clear_vector, Cvoid, (Ptr{Float64},), values)
+        values
+    end
+    check(v, i) = v === values && all(iszero, v)
+    w = merge(worker, (; call, check))
+    r = trace_call(w, (; values))
+    @test r.distinct.values == (read=sizeof(values), written=sizeof(values))
+end
+
+function subnormal_check(worker)
+    x = [floatmin(Float64), 2floatmin(Float64)]
+    # Compare bits so the comparison itself cannot flush a subnormal to zero.
+    call(i) = reinterpret(UInt64, x[isodd(i) ? 1 : 2] * 0.5)
+    saved = get_zero_subnormals()
+    try
+        for flush in (false, true)
+            @test set_zero_subnormals(flush)
+            expected = (call(1), call(2))
+            @test iszero(expected[1]) == flush
+            check(value, i) = value == expected[isodd(i) ? 1 : 2]
+            r = trace_call(merge(worker, (; call, check)), (; x))
+            @test r.distinct.x.read == sizeof(Float64)
+            @test get_zero_subnormals() == flush
+        end
+    finally
+        set_zero_subnormals(saved)
+    end
+end
+
 function blocked()
     ccall(:sleep, Cuint, (Cuint,), 10)
     UInt(1)
@@ -72,6 +105,21 @@ setup()
     end
     withenv("RK_TRAFFIC_TIMEOUT_SECONDS"=>"0") do
         @test_throws ArgumentError trace_call(worker, (;))
+    end
+    @testset "floating-point state across blocks" begin
+        mktempdir() do dir
+            src = joinpath(@__DIR__, "test_traffic.cpp")
+            lib = joinpath(dir, "vectors.so")
+            run(`c++ -std=c++17 -O2 -shared -fPIC $src -o $lib`)
+            Libdl.dlopen(lib) do handle
+                if ccall(Libdl.dlsym(handle, :has_avx), Bool, ())
+                    vector_check(worker, Libdl.dlsym(handle, :clear_vector))
+                else
+                    @test_skip "AVX unavailable"
+                end
+            end
+        end
+        subnormal_check(worker)
     end
 end
 

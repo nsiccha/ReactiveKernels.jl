@@ -5,11 +5,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <fpu_control.h>
 #include <future>
 #include <poll.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include <xmmintrin.h>
 
 namespace {
 using namespace QBDI;
@@ -57,7 +59,14 @@ static int trace(rword callback, const rword *bounds, size_t n, Bytes *out) try 
         s.writes.resize(s.end - s.begin);
     }
 
-    VM vm("", {}, OPT_DISABLE_MEMORYACCESS_VALUE);
+    // A VEX-encoded write to XMM also clears the upper half of YMM.
+    // QBDI 0.12 can miss that effect across blocks when it saves only
+    // the registers explicitly used by the block. Always switch FP state.
+    VM vm("", {}, OPT_DISABLE_MEMORYACCESS_VALUE | OPT_DISABLE_OPTIONAL_FPR);
+    // Match the caller's rounding and handling of subnormal values.
+    auto *fp = vm.getFPRState();
+    fp->mxcsr = _mm_getcsr();
+    _FPU_GETCW(fp->rfcw);
     if (!vm.instrumentAllExecutableMaps()) return 2;
     bool incomplete = false;
     auto transfer = [&](VMInstanceRef, const VMState *, GPRState *, FPRState *) {
@@ -108,8 +117,8 @@ static int trace(rword callback, const rword *bounds, size_t n, Bytes *out) try 
 
 // A blocked native call can't run a Julia timer or another QBDI callback.
 // Never unwind through a suspended allocator or resume a partial gradient.
-extern "C" int gradient_traffic_bounded(rword callback, const rword *bounds,
-                                        size_t n, Bytes *out, int seconds) try {
+extern "C" int gradient_traffic_bounded_v2(rword callback, const rword *bounds,
+                                           size_t n, Bytes *out, int seconds) try {
     std::promise<void> done;
     auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
     std::thread guard([deadline, ready = done.get_future()] {
