@@ -275,32 +275,43 @@ function _ad_split_read(statements, profile, active)
     end
 end
 
-# The pending statements `run`, as those that run before the piece and those
-# in it: a load goes before it when a statement past the run, or a load that
-# goes before it, reads its name. Declarations stay in the body, which
-# `_extract_plate_programs` repeats in the piece.
-function _ad_split_arrange(parts, run, lastread)
-    before, inside = Int[], Int[]
-    wanted = Set{Symbol}()
-    for i in Iterators.reverse(run)
+# A load stays before the piece until the piece includes every reader of
+# its name. A reader that is itself a load must have joined the piece too.
+# Propagate those last uses backwards once, so extending a piece adds only
+# the statements that have just become part of it.
+function _ad_split_loads(parts, lastread)
+    until = copy(lastread)
+    inside = collect(eachindex(parts))
+    joins = [Int[] for _ in parts]
+    for i in Iterators.reverse(eachindex(parts))
         part = parts[i]
-        leaves = part.kind === :load && (isempty(part.binds) ||
-            any(name -> name in wanted || get(lastread, name, 0) > last(run), part.binds))
-        leaves && union!(wanted, part.reads)
-        pushfirst!(leaves ? before : inside, i)
+        if part.kind === :load
+            # Declarations stay in the body. Extraction repeats them in the piece.
+            inside[i] = isempty(part.binds) ? length(parts) + 1 :
+                maximum(name -> get(until, name, i), part.binds; init = i)
+            for name in part.reads
+                until[name] = max(get(until, name, i), inside[i])
+            end
+        end
+        inside[i] <= length(parts) && push!(joins[inside[i]], i)
     end
-    before, inside
+    (; inside, joins)
 end
 
-# The operands are table entries and names bound outside the piece. A name
-# rebound in the piece counts only if it was assigned before the run began.
-function _ad_split_operands(parts, inside, assigned_at, start)
-    reads, binds, slots = Set{Symbol}(), Set{Symbol}(), Set{Expr}()
-    for i in inside
-        union!(reads, parts[i].reads); union!(binds, parts[i].binds); union!(slots, parts[i].slots)
+# A name bound in the piece counts as an input only if it was assigned
+# before the run began. A load can join after its readers, removing an input.
+function _ad_split_operands!(args, bound, slots, part, assigned_at, start)
+    for name in part.binds
+        if assigned_at[name] >= start
+            push!(bound, name)
+            delete!(args, name)
+        end
     end
-    count(name -> name in binds ? get(assigned_at, name, typemax(Int)) < start :
-                                  haskey(assigned_at, name), reads) + length(slots)
+    for name in part.reads
+        haskey(assigned_at, name) && !(name in bound) && push!(args, name)
+    end
+    union!(slots, part.slots)
+    nothing
 end
 
 # A piece must keep a local until its last use or, for a returnable value,
@@ -317,6 +328,32 @@ function _ad_split_needed_until(part, assigned_at, lastread, locals)
         needed = max(needed, stop)
     end
     needed
+end
+
+# Choose the cut nearer the target size. A run that cannot form a piece
+# before a fixed statement stays in the body. Only statements past the last
+# eligible cut can be visited again, and then only in the very next run.
+function _ad_split_run(parts, start, loads, assigned_at, needed, aim)
+    args, bound, slots = Set{Symbol}(), Set{Symbol}(), Set{Expr}()
+    size = cut_size = cut = earliest = 0
+    for i in start:length(parts)
+        part = parts[i]
+        if part.kind === :body
+            cut == 0 && return i, false
+            break
+        end
+        size += part.code
+        cut > 0 && size - aim > aim - cut_size && break
+        for j in loads.joins[i]
+            j >= start && _ad_split_operands!(args, bound, slots, parts[j], assigned_at, start)
+        end
+        cut > 0 && length(args) + length(slots) > _PLATE_CALL_MAX_ARGUMENTS && break
+        earliest = max(earliest, needed[i])
+        i >= earliest || continue
+        cut, cut_size = i, size
+        size >= aim && break
+    end
+    cut == 0 ? (length(parts), false) : (cut, 4cut_size >= aim)
 end
 
 # `ast` with runs of its statements as pieces, or `nothing` when fewer than two
@@ -339,51 +376,25 @@ function _ad_split(ast::Expr, statements::Vector{Any}, profile, active, piece_co
             assigned_at[name] = min(get(assigned_at, name, i), i)
         end
     end
+    loads = _ad_split_loads(parts, lastread)
+    needed = [_ad_split_needed_until(part, assigned_at, lastread, profile.locals) for part in parts]
     out = Any[]
-    run = Int[]
-    pieces = cut = needed = 0
-    # The first `count` pending statements leave as a piece, or as statements
-    # of the body when they are not worth one.
-    function emit!(count)
-        members = splice!(run, 1:count)
-        before, inside = _ad_split_arrange(parts, members, lastread)
-        if 4sum(i -> parts[i].code, members; init = 0) >= piece_code
-            append!(out, Any[parts[i].statement for i in before])
-            push!(out, _plate_block(Expr(:block, Any[parts[i].statement for i in inside]...)))
+    pieces = 0
+    start = 1
+    while start <= length(parts)
+        stop, split = _ad_split_run(parts, start, loads, assigned_at, needed, piece_code)
+        if split
+            body = Any[]
+            for i in start:stop
+                push!(loads.inside[i] <= stop ? body : out, parts[i].statement)
+            end
+            push!(out, _plate_block(Expr(:block, body...)))
             pieces += 1
         else
-            append!(out, Any[parts[i].statement for i in members])
+            append!(out, (parts[i].statement for i in start:stop))
         end
-        cut = 0
+        start = stop + 1
     end
-    leave!(i) = push!(out, parts[i].statement)
-    for (i, part) in enumerate(parts)
-        if part.kind === :body
-            cut > 0 && emit!(cut)
-            foreach(leave!, splice!(run, eachindex(run)))
-            leave!(i)
-            needed = 0
-            continue
-        end
-        # A piece ends at the cut nearer its aim: before a statement that would
-        # carry it further past than it is short.
-        size(members) = sum(j -> parts[j].code, members; init = 0)
-        if cut > 0 && size(run) + part.code - piece_code > piece_code - size(view(run, 1:cut))
-            emit!(cut)
-        end
-        push!(run, i)
-        if cut > 0 && _ad_split_operands(parts, last(_ad_split_arrange(parts, run, lastread)),
-                                         assigned_at, first(run)) > _PLATE_CALL_MAX_ARGUMENTS
-            emit!(cut)
-        end
-        # A previous cut can only remove statements whose bound it met.
-        needed = max(needed, _ad_split_needed_until(part, assigned_at, lastread, profile.locals))
-        i >= needed || continue
-        cut = length(run)
-        size(run) >= piece_code && emit!(cut)
-    end
-    cut > 0 && emit!(cut)
-    foreach(leave!, run)
     pieces >= 2 || return nothing
     _extract_plate_programs(Expr(ast.head, ast.args[1], Expr(:block, out...)); caches = true)
 end

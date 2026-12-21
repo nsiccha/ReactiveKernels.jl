@@ -206,4 +206,23 @@ end
     @test returned(out[1]) == [:v]
     @test occursin("a = u", string(out[1]))
 end
+
+@testset "a chain of loads joins its last reader at the operand limit" begin
+    # The grouping pass counts b, the table name and each distinct slot.
+    n = RK._PLATE_CALL_MAX_ARGUMENTS - 2
+    slots = [:(__constants__[$i]) for i in 1:n]
+    function chain(slot)
+        grouped([:(u = f(b, $(slots...))), :(c = __constants__[$slot]), :(d = c),
+                 :(v = h(u, d, b)), :(w = g(v, b)), :(return w)],
+                [5, 0, 0, 5, 10, 0], [name => Float64 for name in (:u, :c, :d, :v, :w)])
+    end
+    # Reusing a slot costs no extra operand. The two aliases are now local.
+    same = chain(1)
+    @test [called(s) for s in same] == [true, true, false]
+    @test returned(same[1]) == [:v]
+    # A new slot pushes the cut before v. Both loads stay outside the first piece.
+    extra = chain(n + 1)
+    @test extra[1:2] == [:(c = __constants__[$(n + 1)]), :(d = c)]
+    @test called(extra[3]) && returned(extra[3]) == [:u]
+end
 end
