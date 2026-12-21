@@ -6528,9 +6528,12 @@ function _plate_sum_source!(lanes, p::Plan, r::Recipe, params)
         else
             # Only a vector computed in this cell. A nested plate already
             # stores its output in its own lane or streams it into the sum.
-            operand isa Symbol && haskey(inputs, operand) || return call
+            # Julia 1.10 can lose the Symbol refinement between a membership
+            # check and a later inputs[operand]. Look up the input once.
+            input = _symbol_get(inputs, operand, nothing)
+            input === nothing && return call
             any(a -> Meta.isexpr(a, (:parameters, :kw, :...)), call.args) && return call
-            id = canon_id(p.graph, inputs[operand].id)
+            id = canon_id(p.graph, input.id)
             producer = get(p.producer, id, nothing)
             (producer === nothing || producer.op isa _AuthoredPlateOp) && return call
             V = get(lanes.types, id, Any)
