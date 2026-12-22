@@ -115,6 +115,25 @@ Base.print(io::IO, x::CellValues) = print(io, x.code)
 map_cells(x::CellValues, flag) = CellValues(x.code, x.layout, x.n, flag)
 contract_type(x::CellValues) = x.mapped ? Vector{Float64} : Vector{Vector{Float64}}
 
+# Take differences of adjacent ends, including the implicit initial zero.
+# Only real input columns pad empty cells. A gather inherits its index
+# column's layout, even if it reads the same position several times.
+function segment_lengths(x, bounds; padded=false)
+    previous = "cat([0], $x.ends)[indicesof($x.ends)]"
+    widths = "($x.ends .- $previous)"
+    code = padded ? "ifelse.($x.starts[$x.ends] .== 2, 0, $widths)" : widths
+    Term(code, Int, x.n, bounds, true)
+end
+cell_length(ctx, x::Term) = segment_lengths(x, extrema(ctx.lengths[mapped(x, false)]); padded=true)
+cell_length(ctx, x::CellInput{Vector{Int}}) = segment_lengths(x, extrema(length, x.data))
+cell_length(ctx, x::CellValues) = cell_length(ctx, x.layout)
+cell_length(ctx, x::BlockMap) = cell_length(ctx, first(x.args))
+function cell_length(ctx, x::BlockViews)
+    offsets, ids = x.selection.blocks.offsets, x.selection.index
+    bounds = extrema(i -> block_width(x, i), 1:x.n)
+    Term("($offsets[$ids .+ 1] .- $offsets[$ids])", Int, x.n, bounds, true)
+end
+
 function read_index(ctx, x, i)
     if x isa BlockRanges
         return BlockSelection(x, i, select_blocks(ctx, i, x.ranges))
@@ -161,7 +180,7 @@ function read_index(ctx, x, i)
         return CellValues("$(x.source)[$positions]", i, i.n, true)
     end
     (x isa CellOperand || i isa CellOperand) && unsupported("unsupported cell index")
-    gather(x, i)
+    x isa Term ? gather(x, i; ctx) : gather(x, i)
 end
 
 function aligned_values(ctx, layout, x)
@@ -185,6 +204,12 @@ end
 
 function cell_call!(ctx, f, args, broadcast)
     if !broadcast
+        if f === length && length(args) == 1
+            x = only(args)
+            x isa Union{CellInput{Vector{Int}},CellValues,BlockColumn} && x.mapped &&
+                return cell_length(ctx, x)
+        end
+        f === vec && length(args) == 1 && only(args) isa CellSeries && return only(args)
         f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
             return only(args)
         (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&

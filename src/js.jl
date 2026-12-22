@@ -795,11 +795,12 @@ _js_isanyvector_type(T) = _js_isvector_type(T) || (T isa DataType && T <: Vector
 _js_isanyvector(v) = _js_isanyvector_type(_js_type(v))
 _js_vector_view(v) = v isa _JsStruct && v.T === view && length(v.fields) == 2
 _js_gather_view(v) = v isa _JsStruct && v.T === _readonly_gather
-_js_plate_axis(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v) || _js_isrange(v) ||
-    (_js_istuple(v) && _js_uniform_tuple(_js_type(v)))
-_js_plate_length(v) = _js_isrange(v) ? _js_range_length(v) :
+_js_plate_axis(v) = _js_isanyvector(v) || _js_vector_view(v) || _js_gather_view(v) || _js_isslice(v) ||
+    _js_isrange(v) || (_js_istuple(v) && _js_uniform_tuple(_js_type(v)))
+_js_plate_length(mod, v) = _js_isrange(v) ? _js_range_length(v) :
     _js_vector_view(v) ? _js_range_length(v.fields[2]) :
-    _js_gather_view(v) ? v.fields[2].code * ".length" : v.code * ".length"
+    _js_gather_view(v) ? v.fields[2].code * ".length" :
+    _js_isslice(v) ? _js_slice_length(mod, v) : v.code * ".length"
 
 # A range is read through its first element, last element and length. A range
 # known while translating (`for _ in 1:60` in a helper) is read as literals; a
@@ -3161,9 +3162,11 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         elseif op isa _LSScaleGuard && _js_region_guard(p, only(recipe.outputs))
             _js_static(false), Bool
         elseif op isa _BoundConstant
-            # Native-only least-squares metadata is not read by the authored
-            # region emitted here. Keep it opaque; materialize runtime data.
-            value = _js_region_guard(p, only(recipe.outputs)) ?
+            # Native-only metadata (a least-squares region's, a gather's index
+            # runs) is not read by the code emitted here. Keep it opaque;
+            # materialize runtime data.
+            metadata = only(recipe.outputs)
+            value = _js_region_guard(p, metadata) || _js_index_runs(p, metadata) ?
                 _js_static(op.value) : _js_bound(mod, op.value, hint)
             value, typeof(op.value)
         elseif op isa _KernelSourceOp || op isa Function && stable !== op
@@ -3272,6 +3275,15 @@ function _js_region_guard(p::Plan, guard)
                 (r.op isa _LSScaleGuard && _js_region_guard(p, only(r.outputs)))
         end
     end
+end
+
+# Whether a value is only the index runs of gathers (`index_runs.jl`), which
+# the gather's translation does not read.
+function _js_index_runs(p::Plan, runs)
+    same(v) = canon_id(p.graph, v.id) == canon_id(p.graph, runs.id)
+    readers = [r for r in p.recipes if any(same, r.inputs)]
+    !isempty(readers) && !any(same, p.want) &&
+        all(r -> r.op === _readonly_gather_runs && findall(same, r.inputs) == [3], readers)
 end
 
 # Module prefixes (`_rk_...`) are distinct from generated locals (`_local_...`).
@@ -3432,7 +3444,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         # Materialize a constructed tuple once, before its length and elements are read.
         _js_simple!(kir, _js_istuple(v) ? _js_runtime(mod, v) : v, "x")
     end
-    lengths = unique([_js_plate_length(a) for (i, a) in enumerate(args) if mapped[i]])
+    lengths = unique([_js_plate_length(mod, a) for (i, a) in enumerate(args) if mapped[i]])
     single = length(lengths) == 1
     n = _js_local!(fn, "n")
     _js_line!(fn, "const " * n * " = " * (single ? lengths[1] :
@@ -3444,7 +3456,7 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
         a = args[k]
         T = _js_type(a)
         mapped[k] || return a isa _JsVal && T <: Base.RefValue && a.static ? _js_static(a.value[]) : a
-        index = single ? i : "(" * _js_plate_length(a) * " === 1 ? 0 : " * i * ")"
+        index = single ? i : "(" * _js_plate_length(mod, a) * " === 1 ? 0 : " * i * ")"
         _js_gather_view(a) &&
             return _js_call!(kir, getindex, Any[a, _js_rt("(" * index * " + 1)", Int64)], eltype(T))
         _js_isrange(a) &&
@@ -3455,6 +3467,8 @@ function _js_plate!(fn::_JsFn, op::_AuthoredPlateOp{K,A}, inputs, hint; split = 
             x, r = a.fields
             return _js_rt(x.code * "[" * _js_range_start(r) * " - 1 + " * index * "]", eltype(T))
         end
+        # A matrix slice's creation checked its column or row.
+        _js_isslice(a) && return _js_rt(_js_slice_entry(a, index), eltype(T))
         name = _js_local!(fn, body.have[k].name)
         el = single ? a.code * "[" * i * "]" : _js_use!(mod, :_rk_bcat) * "(" * a.code * ", " * i * ")"
         _js_line!(fn, "const " * name * " = " * el * ";")
@@ -3693,7 +3707,7 @@ matrices; `sum`/`prod`/`maximum`/`minimum` of a matrix, whole or with
 `dims = 1` or `2`; `vec` (a fresh vector in column order); `permutedims`;
 `zeros`/`ones`/`fill(x, m, n)`, `Matrix{T}(undef, m, n)` and writes
 `m[i, j] = x`, `m[:, j] = v`, `m[i, :] = v`; `diag`; slices `view(m, :, j)`
-and `view(m, i, :)` read in place; and broadcasts over matrices, columns and
+and `view(m, i, :)` read in place, also as a plate's inputs; and broadcasts over matrices, columns and
 rows with Julia's shape rules; `m[indices, j]` gathers a column's indexed rows.
 A range (`a:b`, `a:s:b`, `eachindex(x)`) is read at a position (`r[i]`,
 `r[begin]`, `r[end]`) with Julia's bounds check.

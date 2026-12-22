@@ -7,9 +7,8 @@ program supplies the distributions, observations and queries.
 
 ## Emit an indexed predictor
 
-Here three rows refer to two group effects. The first and last rows use
-the same effect. Supply a named tuple or dictionary of example inputs
-keyed by their Julia names.
+Rows one and three share a group effect. Supply a named tuple or
+dictionary keyed by Julia input names.
 
 ```@example flatppl
 using ReactiveKernels
@@ -41,9 +40,8 @@ Supply `Float64` or `Int` scalars and nonempty vectors of those types.
 For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
 `Bool` as `booleans`.
 Pass the actual index data so the emitter can check one-based bounds.
-For real-valued draws it needs their types and shapes. Emit again on
-each new binding. Changing the number of rows leaves this function
-definition unchanged.
+For real draws, types and shapes suffice. Emit again for each binding.
+The same function handles different row counts.
 
 ```@example flatppl
 other = (x=[0.2, 0.4, 0.6], group=[1, 2, 3, 1, 2])
@@ -57,7 +55,9 @@ matrix-vector products with a `Vector{Float64}` of matching length.
 Use `sum(A; dims=2)` with a literal axis for a
 one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
 
-Read a matrix dimension with `size(A, d)`, where `d` is 1 or 2.
+Read vector lengths with `length(v)` or `size(v, 1)` and matrix dimensions
+with `size(A, d)` for `d` equal to 1 or 2. Generated helpers can embed
+the `Base` module directly in `Base.size`.
 For example, `(b * sqrt(2pi)) ^ (size(A, 2) / 2)` uses the current
 column count. Use a strictly positive base for a real exponent.
 For Julia’s constant, `2pi` and `2π` supply the same entry in `src.constants`.
@@ -72,8 +72,8 @@ RK checks the declared matrix dimensions against the plate length
 and row width. The result's `dims` gives both sizes.
 Select one column with `tau[:, k]`, `getindex(tau, :, k)` or
 `view(tau, :, k)`. RK distinguishes copies from views for helper
-dispatch. Use `tau[rows, k]` for selected positions in a column,
-including repeats. Both indices are one-based.
+dispatch. Both `tau[rows, k]` and `tau[r, cols]` preserve order and repeats
+in the one-based indices.
 
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions
@@ -94,10 +94,8 @@ whose product equals the vector length. The first `rows` values form
 the first column. Pass the row count as a program dimension when
 querying the matrix itself.
 
-Scale a matrix with `A .* s` or `s .* A` for a `Float64` scalar `s`.
-For a vector of scales, select the scalar explicitly, for example
-`A .* tau[1]`. You can supply `A` directly as a `Matrix{Float64}` at
-the plan's input boundary or form it with `reshape` in the kernel.
+Scale an input or reshaped matrix with `A .* s` or `s .* A` for a
+`Float64` scalar `s`. Select vector entries explicitly, as in `A .* tau[1]`.
 
 An elementwise plate can mix input and reshaped matrices. Both axes
 must match, including singleton dimensions. A vector of equal length
@@ -109,47 +107,81 @@ the value. Use `x^2` for scalar squares and `x .^ 2` for vectors.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
 one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
-Build a vector from computed `Float64` scalars with `[a, sqrt(b)]`
-or `Float64[a, sqrt(b)]`. Use `vcat(intercept, slopes)` to combine
-scalars and vectors in design matrix column order. Include all
-`src.constants` in the program's `bound` record, including real
-captures from `compile_helper`.
+Build a `Float64` vector with `[a, sqrt(b)]`, `Float64[a, sqrt(b)]` or
+`Base.vect(a, sqrt(b))`. Use `vcat(intercept, slopes)` to combine scalars
+and vectors and `cumsum(x)` for cumulative sums. Include all `src.constants`
+in `bound`, including real captures from `compile_helper`.
 
 ## Iteration and reductions
 
 A prepared kernel needs a retained plan and one output. RK translates
 scalar arithmetic, broadcasts, vector sums, elementwise plates and scans.
-Unary `+` preserves a real scalar.
-A scalar sum or product of an `Int` and a `Float64` is real, as in `0.01 * n`.
-Several real addends or factors keep their order. A scalar expression
-can use `<=`, Boolean `&` and eager `ifelse` on real values.
-For example, a guard inside an exponential must still select a valid
-argument before the exponential is evaluated.
+Unary `+` preserves reals. Combining an `Int` with a `Float64` through
+`+`, `*` or `Int / Float64` yields a real. Real addends and factors keep their order.
+Use `<=`, Boolean `&` and eager `ifelse` to select a valid real argument
+before exponentiation.
 
-A scan reads equal-length sequences at a shared index. Start at two
-to read `x[t - 1]`. A scalar scan returns its new state. For several
-`Float64` fields, keep the same names in the seed and next state.
-Return one new field or a named tuple of new fields. For example,
-after `((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
+Scans read equal-length sequences together. Start at two to read `x[t - 1]`.
+Return the updated scalar. For several `Float64` fields, preserve the
+seed's field names and output one updated field or a named tuple of them. After
+`((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
 
-A plate or scan can call a typed kernel. RK checks the declared types
-of its arguments, including unused ones. Each mapped column supplies
-one element to the call. A child inlined in a `let` block retains
-its argument checks and local names. Typed locals must already
-have compatible values. Implicit conversions are unsupported.
+Scan steps can capture scalars or vectors. Reading prior outputs with
+`history=` is unsupported. Each plate cell can start from its own seed.
 
-An expression such as `(x - m) / (s == 0 && x == m ? 1.0 : s)`
-selects the denominator before division. Here both alternatives are
-available values. The supported comparisons are `==` and `!=` on
-real values, including comparison to zero. A branch that needs to
-defer a calculation or an array access remains unsupported. Supply
-valid arguments to mathematical functions, including positive values
-for a finite logarithm. Recursive helpers and empty scans are unsupported.
+```@example flatppl
+@kernel paths(starts, increments) = begin
+    y = plate(starts) do a
+        scan(increments; init=a) do s, x
+            h = s + x
+            (h, h)
+        end
+    end
+end
+data = (starts=[1.0, 3.0], increments=[0.5, 1.0])
+paths_src = ReactiveKernels.flatppl_source(paths, data; want=:y)
+@assert paths_src.dims == (4,)
+print(paths_src)
+```
 
-For a plate that sums one vector per cell, pass the original column of
-vectors to `flatppl_source`. Use `flatppl_segments` to pack that same
-column into three arrays for the model. The first array contains the
-values. The others mark each cell's start and give its last position.
+A later plate can select a column or call `last` on each real path.
+FlatPPL concatenates paths in cell order as `[1.5, 2.5, 3.5, 4.5]`.
+Companion `flatppl_segments` columns require equal nonempty cells.
+
+Typed calls inside plates and scans check even unused arguments.
+Mapped columns supply individual elements. A child inlined in a `let`
+retains argument checks and local names. Typed locals require compatible
+values without implicit conversions.
+
+## Guard a density
+
+Keep the support check in the kernel. This exponential log density
+includes zero and returns `-Inf` below zero.
+
+```@example flatppl
+@kernel exponential_score(x, scale) = begin
+    log_scale = log(scale)
+    score = x < 0 ? -Inf : -log_scale - x / scale
+end
+score = ReactiveKernels.flatppl_source(exponential_score, (x=0.0, scale=2.0))
+print(score)
+```
+
+In scalar code and plate cells, nest branches and combine flags or
+real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
+Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
+`expm1`, `tanh`, `sin`, `cos` and `abs`.
+
+FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
+RK gives the unused logarithm a positive input, keeping its derivative
+finite at zero. Supply valid arguments on the selected path. Arms with
+array reads, helper calls or multiple statements remain unsupported,
+as do recursion and empty scans.
+
+## Sum a vector per cell
+
+For per-cell sums and lengths, pass the original vectors to
+`flatppl_source`. Pack them with `flatppl_segments` for the model.
 
 ```@example flatppl
 @kernel totals(x) = begin
@@ -161,13 +193,16 @@ groups = [[0.25, 0.75], Float64[], [-0.3]]
 tot = ReactiveKernels.flatppl_source(totals, (x=groups,))
 packed = ReactiveKernels.flatppl_segments(groups)
 @assert packed.ends == [2, 3, 4]
+@assert packed.starts == [1, 0, 2, 1]
 tot((x="record(values = bound.v, starts = bound.s, ends = bound.e)",))
 ```
 
 Here `bound.v`, `bound.s` and `bound.e` hold `packed.values`,
 `packed.starts` and `packed.ends`. Declare them as vectors of reals,
-nonnegative integers and positive integers, respectively. A single scan
-restarts the sum at each cell. The empty middle cell contributes zero.
+nonnegative integers and positive integers, respectively. Start marker
+2 identifies padding. For an empty cell, `sum(xs)` and `length(xs)` both return zero.
+Regenerate source and packed data together.
+
 The same record works for `sum(xs .* xs)`. A cell can combine values
 from the same vector with `.+`, `.-` or `.*` before summing. Each of
 these operations preserves the zero used to pad an empty cell. An

@@ -25,10 +25,11 @@ end
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Int}})
 
-Pack a column of vectors for a FlatPPL plate that sums each cell.
+Pack a column of vectors for a FlatPPL plate that sums or counts each cell.
 Supply the returned `values`, `starts` and `ends` arrays as the fields
-of a single record argument. Each empty cell contributes the additive
-identity. The outer column must contain at least one cell.
+of a single record argument. In `starts`, 1 begins a nonempty cell,
+0 continues it and 2 marks a padding zero for an empty cell. The
+outer column must contain at least one cell.
 
 Integer index vectors must have at least one entry in every cell.
 The integer record also contains `cells`, the one-based cell of each
@@ -45,7 +46,8 @@ function flatppl_segments(groups::Union{Vector{Vector{Float64}},Vector{Vector{In
         else
             append!(values, xs)
         end
-        push!(starts, 1)
+        # A padded cell and a cell containing one real zero have different lengths.
+        push!(starts, isempty(xs) ? 2 : 1)
         while length(starts) < length(values)
             push!(starts, 0)
         end
@@ -135,8 +137,11 @@ Base.print(io::IO, x::SelectedRows) = print(io, x.code)
 function matrix_index(x, i, cols)
     i === (:) && return select_column(getindex, x, i, cols)
     if i isa Term && i.element === Int && cols isa Term
-        # Julia selects these positions within a single column. Check
-        # both axes separately, preserving repeats and the plate axis.
+        # Gather along the remaining axis of a single row or column.
+        # Two vector indices would instead select a rectangular submatrix.
+        if i.n === nothing && cols.n !== nothing
+            return gather(matrix_index(x, i, (:)), cols)
+        end
         return gather(select_column(getindex, x, (:), cols), i)
     end
     x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
@@ -185,7 +190,7 @@ gather(::MatrixTerm, _) = unsupported("matrix indexing")
 function constant!(ctx, x::Float64)
     # FlatPPL prints a literal NaN this way. It cannot be stored in JSON.
     isnan(x) && return Term("divide(0.0, 0.0)", Float64)
-    isfinite(x) || unsupported("nonfinite scalar")
+    isinf(x) && return Term(signbit(x) ? "(-inf)" : "inf", Float64)
     name = "$(ctx.name)_c$(length(ctx.constants)+1)"
     push!(ctx.constants, name => x)
     Term("bound.$name", Float64)
@@ -201,15 +206,23 @@ function axis(args)
     n
 end
 
-function gather(x::Term, i::Term, f=getindex)
+function gather(x::Term, i::Term, f=getindex; ctx=nothing)
     x.element === Vector{Float64} && unsupported("ragged gather")
     !x.mapped && x.n !== nothing && i.bounds !== nothing || unsupported("unverified index $x[$i]")
     1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("index outside $x")
+    # An offsets vector can end with a boundary that no cell reads.
+    # Restrict its extrema only after checking the entire index range.
+    raw = ctx === nothing ? nothing : get(ctx.indices, x, nothing)
+    bounds = raw === nothing ? x.bounds : extrema(view(raw, first(i.bounds):last(i.bounds)))
     if i.n === nothing || i.mapped
-        return Term("$x[$i]", x.element, i.n, x.bounds, i.mapped)
+        result = Term("$x[$i]", x.element, i.n, bounds, i.mapped)
+        if ctx !== nothing && haskey(ctx, :cell) && i.n === nothing
+            ctx.offsets[result] = (getindex, x, i)
+        end
+        return result
     end
     T = Base.promote_op(f, x.julia_type, i.julia_type)
-    Term("$x[$i]", x.element, i.n, x.bounds, false, T)
+    Term("$x[$i]", x.element, i.n, bounds, false, T)
 end
 
 # Empty cells are represented by a zero. Lift only transformations
@@ -221,7 +234,7 @@ end
 items(x::SegmentItems) = x
 function items(x)
     x isa Term && x.mapped && x.element === Vector{Float64} ||
-        unsupported("ragged columns require a per-cell sum")
+        unsupported("expected a real vector within a cell")
     SegmentItems(x, "data.values[i]")
 end
 function segment_sum!(ctx, x, item, data)
@@ -229,7 +242,7 @@ function segment_sum!(ctx, x, item, data)
     # Both carry values are valid scalars. A new segment discards the
     # old carry before adding its first value.
     push!(ctx.definitions,
-          "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + $item")
+          "$step(state, i, data) = ifelse(data.starts[i] == 0, state, 0.0) + $item")
     code = "scan($step, 0.0, indicesof($x.values), $data)[$x.ends]"
     Term(code, Float64, x.n, nothing, true)
 end
@@ -247,10 +260,9 @@ include("flatppl_cells.jl")
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
 function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing)
-    # Split operations retain the complete computation in their call field,
-    # just as for _cpp_source_operation. Leave splitting to the target.
-    f isa Union{RK._KernelSplit,RK._KernelReduction} && (f = f.call)
-    f isa RK._KernelBranch && unsupported("lazy branch")
+    # The call retains the complete source, including the guard and both
+    # arms of a branch. Check those together before emitting a selection.
+    f isa Union{RK._KernelSplit,RK._KernelReduction,RK._KernelBranch} && (f = f.call)
     f isa RK._KernelSource && f.companion !== nothing ||
         unsupported("operation without a generated body")
     names, body, captures = RK._translation_op_body(f, source)
@@ -360,12 +372,27 @@ function call!(ctx, f, args; broadcast=false)
         value = _flatppl_function_call(ctx, f, args)
         value === nothing || return value
     end
+    # A split expression may spell carry.field as getproperty(carry, :field).
+    if !broadcast && f === getproperty && length(args) == 2 &&
+       args[1] isa NamedTuple && args[2] isa Symbol
+        record, name = args
+        haskey(record, name) || unsupported("unknown record field $name")
+        return record[name]
+    end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    f === Base.vect && !broadcast && return vector_literal(args)
     if any(x -> x isa CellOperand, args)
         return cell_call!(ctx, f, args, broadcast)
     end
     if !broadcast && !isempty(args)
         x = first(args)
+        if f === last && length(args) == 1 && x isa Term && !x.mapped &&
+           x.n !== nothing && x.element === Float64
+            x.n > 0 || unsupported("last of an empty vector")
+            name = "$(ctx.name)_last$(length(ctx.definitions)+1)"
+            push!(ctx.definitions, "$name(xs) = xs[lengthof(xs)]")
+            return Term("$name($x)", Float64)
+        end
         if x isa Term && x.element === Vector{Float64} && !x.mapped
             f === vec && length(args) == 1 && return x
             if f === eachindex && length(args) == 1
@@ -400,14 +427,22 @@ function call!(ctx, f, args; broadcast=false)
         a.rows == b.rows && a.cols == b.cols || unsupported("unequal selected row axes")
         return SelectedRows("($a .* $b)", a.rows, a.cols, true)
     end
-    if any(x -> x isa MatrixTerm, args)
-        if f === size && !broadcast && length(args) == 2
-            x, d = args
-            x isa MatrixTerm && d isa Term && d.element === Int && d.n === nothing &&
-                d.bounds in ((1, 1), (2, 2)) || unsupported("expected matrix dimension 1 or 2")
+    if f === size && !broadcast && length(args) == 2
+        x, d = args
+        scalar_axis = d isa Term && d.element === Int && d.n === nothing
+        if x isa MatrixTerm
+            scalar_axis && d.bounds in ((1, 1), (2, 2)) ||
+                unsupported("expected matrix dimension 1 or 2")
             extent = first(d.bounds) == 1 ? x.rows : x.cols
-            return Term("sizeof($x)[$d]", Int, nothing, (extent, extent))
+        else
+            x isa Term && !x.mapped && x.n !== nothing && x.element in (Int, Float64) ||
+                unsupported("expected a vector or matrix for size")
+            scalar_axis && d.bounds == (1, 1) || unsupported("expected vector dimension 1")
+            extent = x.n
         end
+        return Term("sizeof($x)[$d]", Int, nothing, (extent, extent))
+    end
+    if any(x -> x isa MatrixTerm, args)
         if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
             a, b = args
             mat, value = a isa MatrixTerm ? (a,b) : (b,a)
@@ -444,9 +479,17 @@ function call!(ctx, f, args; broadcast=false)
         return helper!(ctx, f, args; whole=true)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
+    if f === cumsum && !broadcast && length(args) == 1
+        x = only(args)
+        x isa Term && x.element === Float64 && x.n !== nothing && !x.mapped ||
+            unsupported("cumsum requires a real vector")
+        return Term("cumsum($x)", Float64, x.n)
+    end
     if any(x -> x isa SegmentItems || x isa Term && x.element === Vector{Float64}, args)
+        f === length && !broadcast && length(args) == 1 &&
+            return cell_length(ctx, items(only(args)).column)
         broadcast && (f === (*) || f === RK._native_mul || f === (+) || f === (-)) &&
-            length(args) == 2 || unsupported("ragged columns require a per-cell sum")
+            length(args) == 2 || unsupported("operation $f on ragged cells")
         a, b = items.(args)
         a.column === b.column || unsupported("different ragged columns")
         op = f === RK._native_mul ? (*) : f
@@ -465,7 +508,7 @@ function call!(ctx, f, args; broadcast=false)
                         (:), eachindex, length) && unsupported("broadcast of $f")
     if f in (getindex, view, RK._readonly_gather) && length(args) == 2
         f === view && args[2].n === nothing && unsupported("scalar view")
-        return gather(args..., f)
+        return gather(args..., f; ctx)
     end
     if f === RK._native_vcat || f === vcat
         !isempty(args) && all(x -> x isa Term && !x.mapped && x.element === Float64, args) ||
@@ -481,6 +524,19 @@ function call!(ctx, f, args; broadcast=false)
         lo, hi = first(start.bounds), last(stop.bounds)
         lo >= 1 || unsupported("range must start at a positive index")
         hi >= lo || unsupported("empty scan or plate range")
+        # A scalar broadcast argument is dynamic in the target. Build
+        # a common range at the caller, where its size is still known.
+        if haskey(ctx, :cell) && haskey(ctx.cell.shared, stop)
+            outer_start = get(ctx.cell.shared, start, start)
+            (outer_start !== start || start.code == string(lo)) ||
+                unsupported("cell-dependent start of a scan")
+            series = call!(ctx.cell.parent, (:), (outer_start, ctx.cell.shared[stop]))
+            push!(ctx.cell.actual, "[$series]")
+            slot = length(ctx.cell.actual)
+            param = rename(series, "arg$slot")
+            ctx.cell.ranges[param] = (slot, outer_start)
+            return param
+        end
         extent = packed_extent(ctx, start, stop)
         code = start.code == "1" ? "indicesof(zeros($stop))" :
                extent !== nothing ? "(indicesof(zeros($extent)) .+ ($start - 1))" :
@@ -515,17 +571,10 @@ function scalar!(ctx, f, args)
         # Keep Julia's left-to-right order, including in a broadcast or plate.
         return foldl((a,b) -> scalar!(ctx, f, (a,b)), args)
     end
-    # Only translate eager scalar operations present in the input graph.
-    # A _KernelBranch still requires lazy control flow.
-    if n === nothing
-        if f === (<=) && length(args) == 2 && all(x -> x.element === Float64, args)
-            return Term("($(args[1]) <= $(args[2]))", Bool)
-        elseif f === (&) && length(args) == 2 && all(x -> x.element === Bool, args)
-            return Term("($(args[1]) && $(args[2]))", Bool)
-        elseif f === ifelse && length(args) == 3 && args[1].element === Bool &&
-               args[2].element === args[3].element === Float64
-            return Term("ifelse($(join(args, ", ")))", Float64)
-        end
+    if is_predicate(f)
+        return predicate(f, args)
+    elseif n === nothing && f === ifelse && length(args) == 3 && args[1].element === Bool
+        return selection(args...)
     end
     # Packed positions often combine an offset with an index. Track the
     # extrema, including a negative stride, until the eventual gather.
@@ -551,6 +600,10 @@ function scalar!(ctx, f, args)
     if f === (^) && n === nothing && length(args) == 2 && all(x -> x.element === Float64, args)
         # Real exponentiation requires a positive base.
         return Term("($(args[1]) ^ $(args[2]))", Float64)
+    end
+    if f === (/) && n === nothing && length(args) == 2 &&
+       args[1].element === Int && args[2].element === Float64
+        return Term("($(args[1]) / $(args[2]))", Float64)
     end
     if f === (/) && length(args) == 2 &&
        (args[1].element === Float64 || (n === nothing && args[1].element === Int)) &&
@@ -626,48 +679,102 @@ function scoped!(ctx, bindings, body, outer, mod, captures)
     result
 end
 
-# Selection is safe only between values already in scope. Never descend
-# into an untaken expression to synthesize its value. A short-circuit
-# comparison may likewise read only existing numbers or literals.
-function select!(lower, env, condition, yes, no)
-    function operand(ex)
-        if Meta.isexpr(ex, :block)
-            lines = filter(x -> !(x isa LineNumberNode), ex.args)
-            length(lines) == 1 || unsupported("lazy branch")
-            return operand(only(lines))
-        end
-        ex isa Float64 || ex === 0 || (ex isa Symbol && haskey(env, ex)) ||
-            unsupported("lazy branch")
-        x = lower(ex)
-        x isa Term && (x.n === nothing || x.mapped) &&
-            (x.element === Float64 || ex === 0) || unsupported("branch operand")
-        x
+# A mapped column supplies one scalar per plate cell. A whole array cannot
+# serve as a Julia condition or as an operand of a scalar branch.
+branch_scalar(x) = x isa Term && (x.n === nothing || x.mapped)
+
+is_predicate(f) = any(op -> op === f, (<, <=, >, >=, ==, !=, &, |, !))
+
+function predicate(f, args)
+    n = axis(args)
+    dot = n === nothing ? "" : "."
+    if f === (!) && length(args) == 1 && only(args).element === Bool
+        return Term("($(dot)!$(only(args)))", Bool, n)
     end
-    function compare(ex)
-        Meta.isexpr(ex, :call, 3) || unsupported("branch comparison")
-        f = lower(ex.args[1])
-        f === (==) || f === (!=) || unsupported("branch comparison")
-        a, b = operand.(ex.args[2:3])
-        n = axis((a,b))
-        dot = n === nothing ? "" : "."
-        # FlatPPL equality accepts discrete values. The two ordered
-        # comparisons also give false if either real operand is NaN.
-        eq = "(($a $dot<= $b) $dot&& ($b $dot<= $a))"
-        Term(f === (==) ? eq : "($(dot)!$eq)", Bool, n)
+    length(args) == 2 || unsupported("branch comparison")
+    a, b = args
+    if (f === (&) || f === (|)) && a.element === b.element === Bool
+        op = f === (&) ? "&&" : "||"
+        return Term("($a $dot$op $b)", Bool, n)
     end
-    c = if Meta.isexpr(condition, :&&, 2)
-        a, b = compare.(condition.args)
-        n = axis((a,b))
-        op = n === nothing ? "&&" : ".&&"
-        Term("($a $op $b)", Bool, n)
-    else
-        compare(condition)
-    end
-    a, b = operand(yes), operand(no)
+    # In a comparison with a real, the integer literal zero is exact.
+    all(x -> x.element === Float64 || (x.element === Int && x.code == "0"), args) ||
+        a.element === b.element === Int || unsupported("branch comparison")
+    # Use the same two ordered comparisons for strict order and real
+    # equality (FlatPPL's == is discrete). Both are false for NaN. Keep
+    # the tie explicit so a strict selection differentiates its false arm
+    # at equality, even when the two values there are equal.
+    ab, ba = "($a $dot<= $b)", "($b $dot<= $a)"
+    f === (<=) && return Term(ab, Bool, n)
+    f === (>=) && return Term(ba, Bool, n)
+    f === (<) && return Term("($ab $dot&& $(dot)!$ba)", Bool, n)
+    f === (>) && return Term("($ba $dot&& $(dot)!$ab)", Bool, n)
+    f === (==) || f === (!=) || unsupported("branch comparison")
+    eq = "($ab $dot&& $ba)"
+    Term(f === (==) ? eq : "($(dot)!$eq)", Bool, n)
+end
+
+function selection(c, a, b)
     a.element === b.element === Float64 || unsupported("non-real selection")
-    n = axis((c,a,b))
+    n = axis((c, a, b))
     dot = n === nothing ? "" : "."
     Term("ifelse$dot($c, $a, $b)", Float64, n, nothing, n !== nothing)
+end
+
+# FlatPPL's ifelse is eager. Supply each partial or nonlinear operation
+# with regular arguments on inactive lanes, *before* evaluating it. For
+# example, merely selecting away log(0) leaves a 0/0 in the reverse pass.
+# Addition, subtraction and float(::Float64) have constant partials.
+function branch_call!(ctx, f, args, active)
+    is_predicate(f) && return mapped(predicate(f, args), true)
+    all(x -> x.element === Float64, args) || unsupported("lazy branch: non-real arithmetic")
+    if f === (*) || f === RK._native_mul || f === (/) ||
+       any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log))
+        if active !== nothing
+            args = map(x -> selection(active, x, Term("1.0", Float64)), args)
+        end
+    elseif !(f === (+) || f === (-) || (f === float && length(args) == 1))
+        unsupported("lazy branch: unsupported call to $f")
+    end
+    mapped(scalar!(ctx, f, args), true)
+end
+
+function branch!(ctx, lower, ex, active=nothing)
+    child(x) = branch!(ctx, lower, x, active)
+    under(c) = active === nothing ? c : mapped(predicate(&, (active, c)), true)
+    if Meta.isexpr(ex, :block)
+        lines = filter(x -> !(x isa LineNumberNode), ex.args)
+        length(lines) == 1 || unsupported("lazy branch: multiple statements")
+        return child(only(lines))
+    elseif Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :&&, 2) || Meta.isexpr(ex, :||, 2)
+        c = child(ex.args[1])
+        c.element === Bool || unsupported("non-Boolean branch condition")
+        neg = mapped(predicate(!, (c,)), true)
+        if ex.head === :if
+            yes = branch!(ctx, lower, ex.args[2], under(c))
+            no = branch!(ctx, lower, ex.args[3], under(neg))
+            return selection(c, yes, no)
+        end
+        conjunction = ex.head === :&&
+        rhs = branch!(ctx, lower, ex.args[2], under(conjunction ? c : neg))
+        return mapped(predicate(conjunction ? (&) : (|), (c, rhs)), true)
+    elseif Meta.isexpr(ex, :call)
+        head = first(ex.args)
+        head isa Union{Symbol,GlobalRef,Function,QuoteNode} || unsupported("lazy branch: callee")
+        f = lower(head)
+        if f === (^) && length(ex.args) == 3 && ex.args[3] === 2
+            x = child(ex.args[2])
+            return branch_call!(ctx, *, (x, x), active)
+        end
+        return branch_call!(ctx, f, child.(ex.args[2:end]), active)
+    end
+    # Do not let a general expression reader speculate a gather, an
+    # assignment, a call through a computed callee, or another effect.
+    ex isa Union{Symbol,GlobalRef,Float64,Int,Bool} ||
+        unsupported("lazy branch: deferred expression")
+    x = lower(ex)
+    branch_scalar(x) || unsupported("lazy branch: non-scalar operand")
+    x
 end
 
 # Julia helpers carry a Val object, but _kernel_native_broadcasts
@@ -728,8 +835,8 @@ function expr!(ctx, ex, env, mod, captures)
         return expr!(ctx, v, env, mod, captures)
     end
     lower(x) = expr!(ctx, x, env, mod, captures)
-    if Meta.isexpr(ex, :if, 3)
-        return select!(lower, env, ex.args...)
+    if Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :&&, 2) || Meta.isexpr(ex, :||, 2)
+        return branch!(ctx, lower, ex)
     elseif Meta.isexpr(ex, :block)
         result = nothing
         for line in ex.args
@@ -803,7 +910,17 @@ end
 # the next carry at every step. Match columns by the actual step expressions,
 # using internal field names independent of Julia's spelling.
 struct ScanRows
-    columns::NamedTuple
+    code::String
+    positions::NamedTuple
+    n::Int
+    init::Union{Nothing,NamedTuple}
+end
+
+function scan_paths(rows, path=rows.code, init=rows.init)
+    column(j) = "$path.v$j"
+    code = init === nothing ? map(column, rows.positions) :
+           map((j, seed) -> "cat([$seed], $(column(j)))", rows.positions, init)
+    map(c -> Term(c, Float64, rows.n), code)
 end
 
 function scan_record(xs)
@@ -814,23 +931,65 @@ function scan_record(xs)
 end
 
 function scan_columns(code, init, state, output, n, initial)
-    function column(x, seed=nothing)
+    function position(x)
         j = findfirst(==(x), values(state))
         j === nothing && unsupported("scan output is not a carried value")
-        path = "$code.v$j"
-        Term(initial ? "cat([$seed], $path)" : path, Float64, n + initial)
+        j
     end
     if output isa NamedTuple
         initial && keys(init) != keys(output) && unsupported("scan initial output fields")
-        return ScanRows(initial ? map(column, output, init) : map(column, output))
+        return ScanRows(code, map(position, output), n + initial, initial ? init : nothing)
     end
     initial && unsupported("record seed with scalar output")
-    column(output)
+    Term("$code.v$(position(output))", Float64, n)
+end
+
+# Reused formal names in different helpers must not share bounds evidence.
+local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx.offsets)))
+function formal_arg(ctx, inner, x, name)
+    param = rename(x, name)
+    haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
+    param
+end
+
+# For a scan reading data[offsets[i] + t - 1] over 2:stop, a complete
+# uniform partition proves the step count from the two input shapes.
+# A loaded scalar stop alone is not a static shape in StableHLO.
+function packed_scan_axis!(ctx, xs, item, params, args)
+    slot, start = ctx.cell.ranges[xs]
+    start.code == "2" || return
+    one = Term("1", Int, nothing, (1, 1))
+    pairs = Tuple{Int,Int}[]
+    for (op, data, index) in values(ctx.offsets)
+        op === getindex && data.element === Float64 || continue
+        sub = get(ctx.offsets, index, nothing)
+        sub !== nothing && sub[1] === (-) && sub[3] === one || continue
+        add = get(ctx.offsets, sub[2], nothing)
+        add !== nothing && add[1] === (+) && add[3] === item || continue
+        base = get(ctx.offsets, add[2], nothing)
+        base !== nothing && base[1] === getindex || continue
+        offsets = base[2]
+        raw = get(ctx.indices, offsets, nothing)
+        raw !== nothing && length(raw) >= 2 && last(raw) == data.n &&
+            raw == 0:xs.n:data.n || continue
+        # Both inputs must be shared through the scan and its outer plate.
+        d, o = findfirst(==(data), params), findfirst(==(offsets), params)
+        d !== nothing && o !== nothing || continue
+        haskey(ctx.cell.shared, args[d]) && haskey(ctx.cell.shared, args[o]) || continue
+        push!(pairs, (d, o))
+    end
+    isempty(pairs) && return
+    # Prefer the first inputs in argument order if several packs qualify.
+    d, o = minimum(pairs)
+    values_arg, offsets_arg = ctx.cell.shared[args[d]], ctx.cell.shared[args[o]]
+    width = "div(lengthof($values_arg), lengthof($offsets_arg) - 1)"
+    ctx.cell.actual[slot] = "[(indicesof(zeros($width)) .+ 1)]"
 end
 
 function scan!(ctx, op, step, args)
-    all(x -> x isa Term, Iterators.drop(args, 1)) || unsupported("non-vector scan argument")
-    RK._scan_has_history(op) && unsupported("scan with arbitrary history")
+    RK._scan_has_history(op) && unsupported("scan with arbitrary history (history=)")
+    all(x -> x isa Term, Iterators.drop(args, 1)) ||
+        unsupported("scan needs vector sequences and scalar or vector captures")
     shared = RK._scan_shared_parameters(op)
     iterated = setdiff(2:length(args), shared)
     isempty(iterated) && unsupported("scan needs a sequence")
@@ -855,14 +1014,18 @@ function scan!(ctx, op, step, args)
     indexed = length(iterated) > 1
     columns = indexed ? (2:length(args)) : shared
     series = indexed ? "indicesof($xs)" : xs.code
+    inner = local_context(ctx)
     params = Any[firstarg]
     for j in 2:length(args)
         a = args[j]
         item = indexed ? "ctx.arg$j[item]" : "item"
-        push!(params, j in shared ? rename(a, "ctx.arg$j") :
+        push!(params, j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") :
                                    Term(item, a.element, nothing, a.bounds))
     end
-    state, output = body!(ctx, step, params)
+    state, output = body!(inner, step, params)
+    if !indexed && haskey(ctx, :cell) && haskey(ctx.cell.ranges, xs)
+        packed_scan_axis!(inner, xs, params[first(iterated)], params, args)
+    end
     if init isa NamedTuple
         state isa NamedTuple && keys(state) == keys(init) || unsupported("changed scan fields")
         record || (state = only(state))
@@ -885,17 +1048,121 @@ function scan!(ctx, op, step, args)
     Term(initial ? "cat([$seed], $code)" : code, state.element, n + initial)
 end
 
+# One vector per cell, or a record of vectors for a named scan. Keep
+# the cell axis until the last consumer has selected its columns.
+struct CellSeries <: CellOperand
+    code::String
+    n::Int
+    width::Int
+    fields::Union{Nothing,Tuple}
+end
+
+# A bound column of equal-length vectors can travel on the same axis
+# as the trajectories. Check original lengths before any empty-cell padding.
+function uniform_blocks(x, lengths)
+    lengths !== nothing && allequal(lengths) && first(lengths) > 0 ||
+        unsupported("scan plate needs equal nonempty cell lengths")
+    width = "div(lengthof($x.values), lengthof($x.ends))"
+    "splitblocks($x.values, $width)", first(lengths)
+end
+
+function read_index(ctx, x::CellSeries, i)
+    if i isa Term && i.element === Int && i.n === nothing && i.bounds !== nothing
+        1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("cell index outside scan plate")
+        return series_arg(x, "$(x.code)[$i]")
+    end
+    i isa Term && !i.mapped && i.n == x.n &&
+        bound_indices(ctx, i) == Base.OneTo(x.n) || unsupported("scan result needs cell order")
+    x
+end
+
+function series_arg(x::CellSeries, name)
+    x.fields === nothing && return Term(name, Float64, x.width)
+    positions = NamedTuple{x.fields}(ntuple(identity, length(x.fields)))
+    ScanRows(name, positions, x.width, nothing)
+end
+
+# Project the scan once before broadcasting. The target batches a record
+# of vectors, so each returned column must be an explicit array.
+function project_rows!(ctx, rows)
+    name = "$(ctx.name)_columns$(length(ctx.definitions)+1)"
+    init = rows.init
+    seeds = init === nothing ? nothing :
+            NamedTuple{keys(init)}(ntuple(j -> "seed.v$j", length(init)))
+    columns = scan_paths(rows, "path", seeds)
+    formal = init === nothing ? "path" : "path, seed"
+    actual = init === nothing ? rows.code : "$(rows.code), $(scan_record(init))"
+    fields = join(("v$j = $x" for (j, x) in enumerate(columns)), ", ")
+    push!(ctx.definitions, "$name($formal) = record($fields)")
+    "$name($actual)"
+end
+
+function scan_plate!(ctx, body, args, shared)
+    iterated = setdiff(eachindex(args), shared)
+    all(j -> args[j] isa Union{CellSeries,CellInput{Vector{Int}}} ||
+             (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("scan plate needs vector operands")
+    n = axis(args[iterated])
+    n === nothing && unsupported("scan plate needs a cell axis")
+    actual = String[]
+    cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}())
+    inner = merge(local_context(ctx), (; cell))
+    params = map(enumerate(args)) do (j, x)
+        name = "arg$j"
+        if x isa CellInput{Vector{Int}} && !x.mapped && !(j in shared)
+            blocks, width = uniform_blocks(x, length.(x.data))
+            push!(actual, blocks)
+            return Term(name, Int, width, extrema(Iterators.flatten(x.data)))
+        elseif x isa Term && !x.mapped && x.element === Vector{Float64}
+            blocks, width = uniform_blocks(x, get(ctx.lengths, x, nothing))
+            x = CellSeries(blocks, x.n, width, nothing)
+        end
+        if x isa CellSeries
+            if j in shared
+                push!(actual, "[$(x.code)]")
+                return CellSeries(name, x.n, x.width, x.fields)
+            end
+            push!(actual, x.code)
+            return series_arg(x, name)
+        end
+        x isa Term && !x.mapped && x.element in (Int, Float64, Bool) ||
+            unsupported("scan plate argument")
+        if j in shared
+            # A singleton broadcasts the intact array to every cell.
+            push!(actual, x.n === nothing ? x.code : "[$x]")
+            arg = formal_arg(ctx, inner, x, name)
+            cell.shared[arg] = x
+            return arg
+        end
+        push!(actual, x.code)
+        Term(name, x.element, nothing, x.bounds)
+    end
+    y = only(body!(inner, body, params))
+    y isa ScanRows || (y isa Term && !y.mapped && y.element === Float64) ||
+        unsupported("scan plate result")
+    value = y isa ScanRows ? project_rows!(ctx, y) : y.code
+    name = "$(ctx.name)_cell$(length(ctx.definitions)+1)"
+    formals = join(("arg$j" for j in eachindex(actual)), ", ")
+    push!(ctx.definitions, "$name($formals) = $value")
+    code = "broadcast($name, $(join(actual, ", ")))"
+    y.n === nothing && return Term(code, Float64, n)
+    CellSeries(code, n, y.n, y isa ScanRows ? keys(y.positions) : nothing)
+end
+
 function recipe!(ctx, r, args)
     op = r.op
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
         if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
-            columns = only(args).columns
+            columns = scan_paths(only(args))
             row = map(x -> mapped(x, true), columns)
             y = only(body!(ctx, RK.plate_body(r), (row,)))
             y isa Term && y.mapped || unsupported("scan column projection")
             return mapped(y, false)
+        end
+        body = RK.plate_body(r)
+        if any(x -> x isa CellSeries, args) || any(q -> RK.recipe_kind(q) === :scan, body.recipes)
+            return scan_plate!(ctx, body, args, shared)
         end
         if any(x -> x isa CellValues && x.mapped, args)
             return inner_cells!(ctx, r, args, shared)
@@ -1077,6 +1344,9 @@ function emit(plan::RK.Plan, inputs, name)
         param
     end
     result = only(body!(ctx, plan, params; inputs=bound, have, checks))
+    if result isa CellSeries && result.fields === nothing
+        result = Term("joinblocks($(result.code))", Float64, result.n * result.width)
+    end
     dims = if result isa MatrixTerm
         (result.rows, result.cols)
     elseif result isa SelectedRows
@@ -1115,6 +1385,7 @@ When a plan assembles these rows into a matrix, both declared sizes
 must match at binding time.
 `tau[:, k]` and `view(tau, :, k)` select a column with a scalar integer.
 Julia helpers dispatch on a copy or a view respectively.
+Gather positions with `tau[r, cols]` or `tau[rows, k]` in index order.
 Use `reshape(v, rows, cols)` to read a real vector or packed view as
 a matrix in column-major order. Both dimensions must be positive and
 their product must equal the vector length at binding time.
@@ -1136,20 +1407,29 @@ For example, with inputs `(:x, :group)` in that order, the call
 
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
-broadcasts, sums, gathers and slices, real matrix-vector products, elementwise
-plates and scans over equally long sequences. A scalar scan returns its
-new state. A scan carrying several named `Float64` fields can output a
+broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix-vector
+products, elementwise plates and scans over equally long sequences.
+A scalar scan returns its new state. A scan carrying several named
+`Float64` fields can output a
 new field or a named tuple of new fields for a plate to select from.
+A plate can run a scan per cell with scalar seeds and a common nonempty
+step axis. A later plate can read each cell's trajectory. When the result
+is a vector of real paths, FlatPPL concatenates them in cell order.
+Shared scalar and vector captures stay available to each step.
+Scans reading previous outputs through `history=` are unsupported.
 Nested calls retain their argument type checks.
-For a per-cell sum, pass a vector of real vectors and bind the record from
+For a per-cell sum or length, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
 products, sums or differences within the same vector. For a plate
 of local gathers from packed vector blocks, bind the integer index
 column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.
-Inlined child calls retain their local bindings. An equality guard can select between
-existing real values. Branches with deferred computations and empty
-scans are unsupported. The caller supplies data, distributions and queries.
+Inlined child calls retain their local bindings. Scalar guards such as
+`x <= 0 ? -Inf : log(x)` can select between real arithmetic expressions.
+RK protects inputs to the unused calculation before evaluating it.
+Supply valid arguments on the selected path. Guarded array reads,
+arbitrary calls in an arm and empty scans are unsupported.
+The caller supplies data, distributions and queries.
 """
 function flatppl_source(spec::KernelSpec, inputs; have=_KERNEL_DEFAULT_BOUNDARY,
                         want=_KERNEL_DEFAULT_BOUNDARY, name=:kernel)

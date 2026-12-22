@@ -61,6 +61,13 @@ end
     @test typeof(a) === typeof(d)
     @test a(xs) === 4.0
 
+    # A module embedded by the source builder keeps its own bindings.
+    for owner in (Base, QuoteNode(Base))
+        f = compile_helper(:(typed(x::$owner.Float64) = x); mod = Provider)
+        @test f(2.0) === 2.0
+        @test_throws MethodError f(2)
+    end
+
     # The default sees the supplied type. The argument and inner let take
     # precedence in the body, even when the definition is read back as text.
     source = :(pick(x, y = T(scope.mean(x)); T = Float32) =

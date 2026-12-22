@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.226
+## 0.2.231
 
 - `cpp_source` converts a kernel's own typed locals, as native Julia does.
   With `y::Float64 = n` and an integer `n`, C++ kept the integer, so `y * y`
@@ -45,6 +45,50 @@ are recorded in the git history only.
   `cells::Vector{Int} = plate(...)` of `Float64` cells. It converted the new
   array before filling it, so a call could throw `InexactError` at random. The
   array now has the declared element type from the start.
+
+## 0.2.230
+
+- `flatppl_source` now translates support checks such as
+  `x < 0 ? -Inf : -log_scale - x / scale` in scalar code and plate cells.
+  Guarded arithmetic protects the derivative against unused operations
+  such as `log(0.0)`. Guarded array reads remain unsupported.
+
+## 0.2.229
+
+- `flatppl_source` translates a plate of scans with one scalar seed per
+  cell for each state field and a common nonempty step axis. A later plate
+  can select a named output from each path. Vector results concatenate
+  in cell order. Checked reads from packed arrays can use an offsets
+  column with a final boundary beyond the last cell's starting offset.
+  A scan using `history=` reports that unsupported feature directly.
+- For generated scan arguments, the emitter also accepts explicit
+  `getproperty` on named fields, `last` on a nonempty real vector and
+  a scalar `Int` divided by a `Float64`.
+
+## 0.2.228
+
+- FlatPPL translates `A[r, cols]` with a scalar row and a vector of
+  columns, `Base.vect` of computed `Float64` scalars and `cumsum` of
+  a real vector. Within a plate, `length` counts the entries of each
+  ragged cell. Regenerate the source and packed data together. In
+  `flatppl_segments`, an empty real cell now has start marker 2 so
+  its count is zero even though it occupies one padded position.
+
+## 0.2.227
+
+- `flatppl_source` reads `size(v, 1)` on real and integer vectors. Generated
+  helpers can qualify a call with the module object itself, so a local
+  argument named `size` leaves a qualified call to `Base.size` intact.
+
+## 0.2.226
+
+- `ReactiveKernels.js_source` translates a summed plate over a gather whose
+  indices are bound. It raised `JSEmissionError` (`a _readonly_gather value
+  is used at run time`), although the same kernel with live indices, or with
+  the pointwise vector as its result, had a module.
+- `js_source` translates a plate over a matrix column or row
+  (`view(m, :, j)`, `view(m, i, :)`), read in place. It was refused unless a
+  condition on bound data split the plate.
 
 ## 0.2.225
 

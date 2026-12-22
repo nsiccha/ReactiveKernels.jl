@@ -831,7 +831,10 @@ function _partial_arm_guards(r::Recipe, path, reads, names)
             facts = _condition_facts!(Pair{Any,Bool}[], parts[1], taken)
             record = length(facts) > 1 ? _source_record(condition) : nothing
             for (part, holds) in (record === nothing ? () : facts)
-                free = Set(_kernel_free_ports(part, Set{Symbol}(names)))
+                # A vector, not `Set(...)` of it: within this recursion inference
+                # can lose that set's element type, and looking a name up then
+                # compares a Symbol with `Any` (`_symbol_in`).
+                free = _kernel_free_ports(part, Set{Symbol}(names))
                 inputs = Int[i for i in eachindex(names) if names[i] in free]
                 (isempty(inputs) || !_all_of(i -> reads[i], inputs)) && continue
                 op = _partial_source_op(Symbol(kernel_sourceop_token(r.op)), :_guard,
