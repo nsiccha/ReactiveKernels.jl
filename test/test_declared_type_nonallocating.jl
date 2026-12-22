@@ -61,4 +61,41 @@ end
     @test k(w, y, 0.7) ≈ sum(y .* log.(w) .* 0.7)
     @test declared_rows_bytes(k, 8) == declared_rows_bytes(k, 80)
 end
+
+# A typed local is assigned the finished value here too, on every call
+# (`test_declared_output_types.jl` has the same kernels under `prepare`).
+@kernel history_local(xs::Vector{Float64}) = begin
+    ys::Vector{Float32} = scan(xs; init = 0.0, history = 0.0) do carry, x, earlier
+        next = x + sum(earlier)
+        (next, next)
+    end
+    return ys
+end
+@kernel history_fill_local(xs::Vector{Float64}) = begin
+    ys::Vector{Int} = scan(xs; init = 0.0, history = 0.5) do carry, x, earlier
+        (x, x)
+    end
+    return ys
+end
+@kernel lone_cell_local(a::Vector{Float64}) = begin
+    y::Vector{Float64} = plate(Ref(a)) do v
+        2.0 .* v
+    end
+    return y
+end
+
+@testset "nonallocating typed locals are assigned the finished value" begin
+    xs = [0.1, 0.2, 0.3, 0.7, 1.1]
+    filled = zeros(length(xs))
+    for i in eachindex(xs)
+        filled[i] = xs[i] + sum(filled)
+    end
+    for (k, x, expected) in ((history_local, xs, Float32.(filled)),
+                             (history_fill_local, [1.0, 2.0, 3.0], [1, 2, 3]),
+                             (lone_cell_local, [1.0, 2.0, 3.0], [2.0, 4.0, 6.0]))
+        borrowed = prepare_nonallocating(k, x)
+        @test borrowed(x) == expected
+        @test borrowed(x) == expected
+    end
+end
 end

@@ -22,6 +22,20 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.246
+
+- A stable rewrite no longer reads through a typed local that rounds its
+  value. With `v::Float32 = exp(a)` of a `Float64` `a`, `log(v)` returned `a`;
+  it is now computed from the rounded `v`, as in Julia, natively and in
+  `jax_source`, `cpp_source` and `js_source`. A local that keeps its value
+  keeps the stable form: `v::Float64 = exp(a)`, or `v::Float32 = exp(a)` of a
+  `Float32` `a`.
+- A typed local that holds a `history =` scan is assigned the finished vector.
+  The steps read back entries already converted to the local's type, and a
+  history value that type could not hold raised an error.
+- A typed local can hold a plate without axes, such as `plate(Ref(a))`, which
+  returns its cell. `prepare` raised a `MethodError`.
+
 ## 0.2.245
 
 - `flatppl_source` translates array reads inside a branch, such as

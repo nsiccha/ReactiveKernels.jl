@@ -85,6 +85,51 @@ end
 end
 composed_statements_stable(a, b) = a + b
 
+# It reads no definition through a local that rounds the value: `log(v)` is
+# computed from what `v` holds, as in Julia. A local that keeps the value keeps
+# the stable form.
+@kernel rounded_statements(a::Float64, b::Float64) = begin
+    v::Float32 = exp(a + b)
+    z = Float64(log(v))
+    return z
+end
+rounded_statements_julia(a, b) = (v::Float32 = exp(a + b); Float64(log(v)))
+@kernel integer_statements(a::Float64) = begin
+    v::Int64 = exp(a)
+    z = log(v)
+    return z
+end
+integer_statements_julia(a) = (v::Int64 = exp(a); log(v))
+@kernel kept_statements(a::Float64, b::Float64) = begin
+    v::Float64 = exp(a + b)
+    z = log(v)
+    return z
+end
+@kernel kept_single(a::Float32) = begin
+    v::Float32 = exp(a)
+    z = log(v)
+    return z
+end
+kept_single_stable(a) = a
+
+# The steps of a `history =` scan read the outputs they wrote; the typed local
+# converts the finished vector.
+@kernel converted_history(x::Vector{Float64}) = begin
+    ys::Vector{Float32} = scan(x; init = 0.0, history = 0.0) do carry, xi, earlier
+        next = xi + sum(earlier)
+        (next, next)
+    end
+    z = Float64(ys[4])
+    return z
+end
+function converted_history_julia(x)
+    ys = zeros(length(x))
+    for i in eachindex(x)
+        ys[i] = x[i] + sum(ys)
+    end
+    Float64(Float32(ys[4]))
+end
+
 const LARGE = 2^40 # `LARGE * LARGE` overflows an `Int64`
 const CASES = [
     (:scalar_local, scalar_local, scalar_local_julia, (; n = LARGE)),
@@ -97,6 +142,14 @@ const CASES = [
     (:converted_cells, converted_cells, converted_cells_julia, (; x = [1.0, 2.5])),
     (:composed_statements, composed_statements, composed_statements_stable,
      (; a = 1000.0, b = 0.5)),
+    (:kept_statements, kept_statements, composed_statements_stable, (; a = 1000.0, b = 0.5)),
+]
+# `js_source` takes no `Float32`.
+const SINGLE_CASES = [
+    (:rounded_statements, rounded_statements, rounded_statements_julia, (; a = 0.07, b = 0.03)),
+    (:overflowed_statements, rounded_statements, rounded_statements_julia, (; a = 99.0, b = 1.0)),
+    (:kept_single, kept_single, kept_single_stable, (; a = 100f0)),
+    (:converted_history, converted_history, converted_history_julia, (; x = [0.1, 0.2, 0.3, 0.7, 1.1])),
 ]
 types(args) = map(typeof, args)
 
@@ -146,7 +199,7 @@ end
 # One set over every target, so that a target that fails hides no other.
 @testset "a plan's shared rules across targets" begin
     @testset "natively" begin
-        for (name, kernel, julia, args) in CASES
+        for (name, kernel, julia, args) in [CASES; SINGLE_CASES]
             value = prepare(kernel; have = keys(args), want = :z)(values(args)...)
             @testset "$name" begin
                 @test value === julia(values(args)...)
@@ -154,6 +207,8 @@ end
         end
         @test_throws InexactError prepare(integer_local; want = :z)(2.5)
         @test_throws InexactError prepare(converted_cells; want = :z)([1.25])
+        @test_throws InexactError prepare(integer_statements; want = :z)(1.0)
+        @test prepare(integer_statements; want = :z)(0.0) === integer_statements_julia(0.0)
     end
 
     @testset "in JavaScript" begin
@@ -169,6 +224,7 @@ end
             end
             @test evaluate(integer_local, (; x = 2.5)).error == "InexactError"
             @test evaluate(converted_cells, (; x = [1.25])).error == "InexactError"
+            @test evaluate(integer_statements, (; a = 1.0)).error == "InexactError"
         end
     end
 
@@ -176,9 +232,10 @@ end
         if rk_jax_available()
             evaluate(kernel, args) = rk_jax_evaluate(jax_source(kernel; have = keys(args), want = :z,
                 types = types(args)), :kernel, values(args)).value
-            for (name, kernel, julia, args) in CASES
+            for (name, kernel, julia, args) in [CASES; SINGLE_CASES]
                 @testset "$name" begin
-                    @test evaluate(kernel, args) ≈ julia(values(args)...) rtol = 1e-14
+                    expected = julia(values(args)...)
+                    @test evaluate(kernel, args) ≈ expected rtol = expected isa Float32 ? 1f-6 : 1e-14
                 end
             end
             @test_throws ErrorException evaluate(integer_local, (; x = 2.5))
@@ -191,8 +248,8 @@ end
     @testset "in C++" begin
         sources = [cpp_source(kernel; have = keys(args), want = :z, types = types(args),
                               name = Symbol(:rules_, name), runtime = :portable)
-                   for (name, kernel, _, args) in CASES]
-        for (name, kernel, _, args) in CASES
+                   for (name, kernel, _, args) in [CASES; SINGLE_CASES]]
+        for (name, kernel, _, args) in [CASES; SINGLE_CASES]
             @test cpp_source(kernel; have = keys(args), want = :z, types = types(args)) isa String
         end
         compiler = Sys.which("c++")
@@ -205,7 +262,7 @@ end
                 run(`$compiler -std=c++17 -O1 -fPIC -shared $path -o $library`)
                 handle = Libdl.dlopen(library)
                 try
-                    for (name, _, julia, args) in CASES
+                    for (name, _, julia, args) in [CASES; SINGLE_CASES]
                         @testset "$name" begin
                             expected = julia(values(args)...)
                             status, value = portable_call(handle, Symbol(:rules_, name), values(args), typeof(expected))
