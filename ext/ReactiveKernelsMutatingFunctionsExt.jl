@@ -788,6 +788,10 @@ ReactiveKernels._ad_na_owned_cell_value(cache::_NestedPlateCache) =
 # contract — including immutable/isbits passthrough — so it IS the reactive hook.
 @inline reactive_cache_apply(cache, op, args::Vararg{Any,N}) where {N} =
     _apply_operands!!(cache, op, args)
+# The raw `\` and `/` refuse a slot of another size than the solution's.
+@inline reactive_cache_apply(cache, op::Union{typeof(\),typeof(/)},
+        A::ReactiveKernels._SolveOperand, B::ReactiveKernels._SolveOperand) =
+    MutatingFunctions.apply!!(cache, ReactiveKernels._SolveStep(op), A, B)
 
 # An authored plate's pointwise result is one ordinary single-output recipe.
 # Reuse that recipe's borrowed cache after the first call while preserving the
@@ -1044,6 +1048,35 @@ end
         return _LA.mul!(cache, A, B)
     end
     op(A, B)
+end
+
+# A solve the triangular methods below do not cover: the in-place layer's own
+# form where the cache has the result's shape, else the ordinary result.
+@inline MutatingFunctions.apply!!(cache::AbstractVecOrMat,
+        op::ReactiveKernels._SolveStep, A, B) =
+    MutatingFunctions.apply_fixed!!(cache, op.f, A, B)
+
+# A solve with a triangular matrix in the cache: the calls Julia's `\` and `/`
+# make on their fresh result, so the values and the errors are theirs. The
+# solution has the right-hand side's shape. A cache that may share memory with
+# an operand takes the ordinary result.
+@inline _triangular_solve_fits(cache, A, B) =
+    eltype(cache) === promote_type(eltype(A), eltype(B)) && size(cache) == size(B) &&
+    !Base.mightalias(cache, parent(A)) && !Base.mightalias(cache, B)
+@inline function MutatingFunctions.apply!!(cache::VecOrMat,
+        op::ReactiveKernels._SolveStep{typeof(\)},
+        A::ReactiveKernels._StridedTriangular, B::ReactiveKernels._StridedRightHandSide)
+    _triangular_solve_fits(cache, A, B) || return op(A, B)
+    _LA.ldiv!(cache, A, B)
+    cache
+end
+@inline function MutatingFunctions.apply!!(cache::Matrix,
+        op::ReactiveKernels._SolveStep{typeof(/)},
+        B::ReactiveKernels._StridedStorage{<:_LA.BlasFloat}, A::ReactiveKernels._StridedTriangular)
+    _triangular_solve_fits(cache, A, B) || return op(B, A)
+    copyto!(cache, B)
+    _LA.rdiv!(cache, A)
+    cache
 end
 
 # Whether `vcat(args...)` fits the cache: every operand an
@@ -1540,6 +1573,11 @@ function ReactiveKernels._nonalloc_destination(::typeof(cache_apply!), op,
     end
     method !== _GENERIC_APPLY
 end
+
+# A solve's operands can be of types whose solution is no plain array.
+ReactiveKernels._nonalloc_destination(::typeof(cache_apply!), op::ReactiveKernels._SolveStep,
+                                      T, argtypes) =
+    T isa Type && isconcretetype(T) && T <: VecOrMat
 
 # The reactive layer seeds a slot with its recipe's first result in the same
 # way, so it reuses a slot in place under the same rule, typed by the recipe's

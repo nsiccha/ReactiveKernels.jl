@@ -44,19 +44,49 @@ function _jax_dense_constructor(f, types)
     which(f, Tuple{types...}).module === Base
 end
 
+# The length arguments of a call that allocates a new `Array` of numbers with
+# one entry per index (`fill`, `zeros`, `ones`, also with an element type or a
+# tuple of lengths, `similar`, and the array type called with `undef`), or
+# `nothing` for another call.
+function _jax_fresh_lengths(f, values)
+    dims = _jax_dimension_values
+    integers(ds) = !isempty(ds) && all(d -> d.T === Int, ds) ? ds : nothing
+    base(types) = try
+        which(f, Tuple{types...}).module === Base
+    catch
+        false
+    end
+    types = _jax_argument_type.(values)
+    all(t -> t isa Type, types) || return nothing
+    if f isa Type && f <: Array
+        return !isempty(types) && first(types) === UndefInitializer ? integers(dims(values[2:end])) : nothing
+    elseif f === fill
+        return length(values) >= 2 && base(types) ? integers(dims(values[2:end])) : nothing
+    elseif f === zeros || f === ones
+        typed = !isempty(values) && _jax_type_of_value(first(values)) !== nothing
+        return base(types) ? integers(dims(values[1+typed:end])) : nothing
+    elseif f === similar && !isempty(values) && types[1] <: Array && base(types)
+        x, rest = values[1], values[2:end]
+        !isempty(rest) && _jax_type_of_value(first(rest)) !== nothing && (rest = rest[2:end])
+        isempty(rest) || return integers(dims(rest))
+        whole = _py_atom(x.code)
+        padded = isempty(x.extent) ? 0 : _jax_padded_axes(x)
+        return [padded & (1 << (k - 1)) == 0 ? _PyVal(whole * ".shape[" * string(k - 1) * "]", Int, true) :
+                                               _PyVal(x.extent, Int) for k in 1:ndims(types[1])]
+    end
+    nothing
+end
+
 function _jax_record_private_array!(ctx, name, constructor, f, values, padded)
     frame = _jax_frame()
     frame !== nothing && frame.function_body &&
         frame.lets == 0 && !(name in frame.names) && !haskey(ctx.locals, name) || return
+    fresh!(lengths) = (frame.fresh_arrays[name] = constructor;
+                       frame.fresh_lengths[name] = [n.code for n in lengths]; nothing)
+    lengths = _jax_fresh_lengths(f, values)
+    lengths === nothing || fresh!(lengths)
     types = _jax_argument_type.(values)
     all(t -> t isa Type && isconcretetype(t), types) || return
-    # The array type called with undef also allocates fresh storage. Limit
-    # this proof to rows, leaving the full-lifetime copy proof unchanged.
-    if padded == 1 && f isa Type && f <: Array && length(types) in (2, 3) &&
-       first(types) === UndefInitializer && all(==(Int), types[2:end])
-        frame.fresh_arrays[name] = constructor
-        return
-    end
     if !_jax_dense_constructor(f, types)
         f isa Function && Base.issingletontype(typeof(f)) || return
         infos = try
@@ -74,44 +104,93 @@ function _jax_record_private_array!(ctx, name, constructor, f, values, padded)
         callee isa GlobalRef && isdefined(callee.mod, callee.name) && isconst(callee.mod, callee.name) || return
         operands = call.args[2:end]
         all(x -> x isa Core.SlotNumber && 2 <= x.id <= length(types) + 1, operands) || return
-        _jax_dense_constructor(getglobal(callee.mod, callee.name),
-                               [types[x.id - 1] for x in operands]) || return
+        allocate = getglobal(callee.mod, callee.name)
+        _jax_dense_constructor(allocate, [types[x.id - 1] for x in operands]) || return
+        fresh!(_jax_fresh_lengths(allocate, [values[x.id - 1] for x in operands]))
     end
-    frame.fresh_arrays[name] = constructor
     ctx.scope === frame.scope && _jax_private_array_uses(frame.source, name, constructor) &&
         push!(frame.private_arrays, name)
 end
 
+# The body of a macro call that leaves its values as they are (`@inbounds`).
+_jax_unwrapped(ex) = Meta.isexpr(ex, :macrocall) && _jax_transparent_macro(ex) ?
+    _jax_unwrapped(last(ex.args)) : ex
+function _jax_transparent_macro(ex)
+    name = first(ex.args)
+    (name isa GlobalRef ? name.name : name) in _JAX_TRANSPARENT_MACROS
+end
+
+# `size(A)`, `size(A, d)`, `length(A)`, `axes(A, d)`, `eachindex(A)` of an
+# array local: its shape, which no store changes.
+function _jax_shape_query(ctx, ex, mentioned)
+    Meta.isexpr(ex, :call) && length(ex.args) in (2, 3) && ex.args[2] isa Symbol && mentioned(ex.args[2]) &&
+        _jax_call_callee(ctx, first(ex.args)) in (size, length, axes, eachindex) &&
+        all(a -> a isa Integer, ex.args[3:end])
+end
+
+# Whether `ex` uses the array `name` only as the target of indexed stores and
+# for its shape: it neither reads an entry nor shares the array.
+function _jax_only_stores(ctx, ex, name)
+    _kernel_mentions(ex, name) || return true
+    ex isa Expr || return false
+    ex.head in (:let, :function, :->, :quote, :inert, :return) && return false
+    _jax_shape_query(ctx, ex, ==(name)) && return true
+    parts = _jax_map_assignment(ex) && Meta.isexpr(ex.args[1], :ref) && ex.args[1].args[1] === name ?
+        [ex.args[1].args[2:end]; ex.args[2]] : ex.args
+    all(a -> _jax_only_stores(ctx, a, name), parts)
+end
+
 # A copy can also precede consumption of its output by another call. For a
-# loop preceded by its allocation, prove that the array
-# has not been used at all before the loop. Subsequent uses cannot introduce
-# a dependency between the copy's iterations. This also covers a temporary
-# freshly allocated in each iteration of an enclosing loop.
+# loop preceded by its allocation, prove that the array has been neither read
+# nor shared before the loop: until then only indexed stores and shape queries
+# name it. Subsequent uses cannot introduce a dependency between the loop's
+# iterations. This also covers a temporary freshly allocated in each iteration
+# of an enclosing loop, and a slice that a mapped loop's step owns.
 function _jax_unescaped_array(ctx, name, body)
     frame = _jax_frame()
-    frame !== nothing && frame.function_body &&
-        frame.lets == 0 && haskey(frame.fresh_arrays, name) || return false
+    frame !== nothing && frame.function_body || return false
+    haskey(frame.owned_rows, name) && return true
+    frame.lets == 0 && haskey(frame.fresh_arrays, name) || return false
     constructor = frame.fresh_arrays[name]
     function before_loop(ex, allocated=false)
-        ex isa Expr && ex.head in (:block, :for, :if, :elseif) || return nothing
+        ex isa Expr && ex.head in (:block, :for, :while, :if, :elseif) || return nothing
         for st in (ex.head === :block ? _jax_map_statements(ex) : ex.args)
+            st = _jax_unwrapped(st)
             if _jax_map_assignment(st) && st.args[1] === name && st.args[2] === constructor
                 allocated = true
             elseif Meta.isexpr(st, :for, 2) && st.args[2] === body
-                return allocated && !_kernel_mentions(st.args[1], name)
+                return allocated && _jax_only_stores(ctx, st.args[1], name)
             else
                 # A guard runs at most once. An enclosing loop can publish
-                # the array after this copy in an earlier iteration, so a
-                # fresh allocation must occur inside that loop's body.
+                # the array after this loop in an earlier iteration, so there
+                # either no statement does, or a fresh allocation must occur
+                # inside that loop's body.
                 inherit = Meta.isexpr(st, :block) || Meta.isexpr(st, :if) || Meta.isexpr(st, :elseif)
-                found = before_loop(st, inherit && allocated)
+                stores = _jax_only_stores(ctx, st, name)
+                found = before_loop(st, allocated && (inherit || stores))
                 found === nothing || return found
-                _kernel_mentions(st, name) && (allocated = false)
+                stores || (allocated = false)
             end
         end
         nothing
     end
     before_loop(frame.source) === true
+end
+
+# The translated statements replace the authored ones in the frame's source
+# where an equivalent spelling is translated instead (a nest of loops, a body
+# without `continue`), so a proof about a loop finds it there.
+function _jax_respell_source!(ctx, authored, respelled)
+    ctx.host === nothing || return nothing
+    frame = _jax_frame()
+    frame === nothing || (frame.source = _jax_replace_node(frame.source, authored, respelled))
+    nothing
+end
+function _jax_replace_node(ex, old, new)
+    ex === old && return new
+    ex isa Expr || return ex
+    args = Any[_jax_replace_node(a, old, new) for a in ex.args]
+    all(k -> args[k] === ex.args[k], eachindex(args)) ? ex : Expr(ex.head, args...)
 end
 
 function _jax_plain_copy_array(ctx, value)
@@ -513,174 +592,455 @@ function _jax_prefix_store(ctx, var, body, hi)
     _PyVal("None", Nothing, true)
 end
 
-# A padded step can run independently if it only writes its own row of
-# each fresh output and carries nothing else. Pass the allocated rows into
-# the step: a partially written row keeps its original entries, even if a
+# A loop whose steps are independent runs them side by side: `jax.vmap` over
+# its indices, whether the length is known while JAX traces or is a padded
+# row's. Each step only writes its own slice of fresh arrays, the entries at
+# its index along one axis, and carries nothing else. It takes those slices as
+# arguments: a partially written slice keeps its original entries, even if a
 # constructor argument has since changed. No scatter or repeated allocation.
+#
+# The steps still run one after another, through the same step function, where
+# the module knows while JAX traces that this is needed or better:
+# - An array's shape makes a check of some step fail. The first failure must
+#   be the loop's, and `jax.vmap` runs a check for all steps at once.
+# - On a CPU, a step has a loop of its own. If data decide how long that loop
+#   runs, a map repeats it for every step until the last has finished: on one
+#   core up to 11 times the loop's time, on a GPU less than a tenth of it. If
+#   the inner loop is mapped, mapping both makes arrays larger than the cache:
+#   on one core twice the time for 100 chains, where the inner map alone took
+#   the loops' time (and a tenth of it for one chain).
+const _JAX_STEPS = """
+def _rk_steps(run, arrays, axes, steps, ordered):
+    # `run(step, slices)` for the steps 1 to `steps`, side by side or, if
+    # `ordered`, one after another. It returns the slices it leaves, which are
+    # joined along `axes`, and its checks.
+    if ordered:
+        rows = tuple(jnp.moveaxis(array, axis, 0) for array, axis in zip(arrays, axes))
+        rows, checks = jax.lax.map(lambda item: run(*item), (jnp.arange(1, steps + 1), rows))
+        return tuple(jnp.moveaxis(new, 0, axis) for new, axis in zip(rows, axes)), checks
+    return jax.vmap(run, in_axes=(0, axes), out_axes=(axes, 0))(jnp.arange(1, steps + 1), arrays)
+"""
 const _JAX_MAPPED_ROWS = """
-def _rk_mapped_rows(position, arrays, steps, reach):
+def _rk_mapped_rows(position, arrays, axes, steps, reach=None, ordered=False):
+    # The independent steps 1 to `steps` of a loop. A step takes its slice of
+    # each array along `axes` and returns the slices it leaves. A step past
+    # `reach`, the end of a padded row, leaves them as they are.
     if steps == 0:
         return arrays
+
     def run(step, rows):
-        return jax.lax.cond(step <= reach, lambda r: position(step, r), lambda r: r, rows)
-    return jax.vmap(run)(jnp.arange(steps), arrays)
+        def taken(rows):
+            return tuple(jnp.asarray(new, row.dtype) for new, row in zip(position(step, rows), rows))
+        if reach is None:
+            return taken(rows), ()
+        return jax.lax.cond(step <= reach, taken, lambda rows: rows, rows), ()
+    return _rk_steps(run, arrays, axes, steps, ordered)[0]
+"""
+# Under `jax.vmap` every step runs a check before any step runs the next one,
+# where the loop finishes a step first. So steps that can fail different checks
+# return them, and the loop's first failure is found among them.
+const _JAX_CHECKED_ROWS = """
+def _rk_checked_rows(position, arrays, axes, steps, count, reach=None, ordered=False):
+    # As _rk_mapped_rows, for steps that also return their `count` runtime
+    # checks (None for one that holds in every step). Returns each check too:
+    # it fails only if it is the first that fails in the loop's order, by step
+    # and then by check.
+    if steps == 0:
+        return arrays, (None,) * count
+
+    def run(step, rows):
+        def taken(rows):
+            new, checks = position(step, rows)
+            return tuple(jnp.asarray(n, row.dtype) for n, row in zip(new, rows)), checks
+
+        def skipped(rows):
+            checks = jax.eval_shape(taken, rows)[1]
+            return rows, jax.tree.map(lambda c: jnp.ones(c.shape, c.dtype), checks)
+        if reach is None:
+            return taken(rows)
+        return jax.lax.cond(step <= reach, taken, skipped, rows)
+    rows, checks = _rk_steps(run, arrays, axes, steps, ordered)
+    held = [k for k, check in enumerate(checks) if check is not None]
+    if not held:
+        return rows, checks
+    failed = jnp.logical_not(jnp.stack([checks[k] for k in held], axis=1)).ravel()
+    first = jnp.where(jnp.any(failed), jnp.argmax(failed) % len(held), len(held))
+    return rows, tuple(first != held.index(k) if k in held else None for k in range(count))
 """
 
-# Require a top-level loop over exactly the first axis allocated. Compare
-# emitted lengths (SSA names), including a local bound to length(x) before
-# eachindex(x). A rebinding invalidates that equivalence.
-function _jax_row_arrays(ctx::_JaxContext, var, body, hi)
-    var isa Symbol || return nothing
-    frame = _jax_frame()
-    frame !== nothing && frame.function_body && ctx.scope === frame.scope || return nothing
-    statements = _jax_map_statements(frame.source)
-    at = findfirst(st -> Meta.isexpr(st, :for, 2) && st.args[2] === body, statements)
-    at === nothing && return nothing
-    binding = statements[at].args[1]
-    Meta.isexpr(binding, :(=), 2) && binding.args[1] === var || return nothing
-    range = binding.args[2]
-    each = Meta.isexpr(range, :call, 2) && range.args[1] === :eachindex &&
-           _jax_call_callee(ctx, :eachindex) === eachindex && range.args[2] isa Symbol && haskey(ctx.locals, range.args[2]) &&
-           _jax_rank(ctx.locals[range.args[2]].T) == 1
-    each || (Meta.isexpr(range, :call, 3) && range.args[1] === :(:) &&
-             range.args[2] === 1) || return nothing
-    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
-    var in assigned && return nothing
-    arrays = sort!([n for n in assigned if haskey(ctx.locals, n)])
-    isempty(arrays) && return nothing
-    for n in arrays
-        v = ctx.locals[n]
-        v.T isa Type && v.T <: Union{Vector{Float64},Matrix{Float64}} &&
-            v.padded == 1 && _jax_unescaped_array(ctx, n, body) || return nothing
-        if v.extent != hi.code
-            each && _jax_bound_length(ctx, statements[1:at-1], v.extent, range.args[2]) ||
-                return nothing
+# The name a loop's body indexes with: its variable, or the position's name in
+# a loop over `enumerate`.
+_jax_loop_index(var::Symbol) = var
+_jax_loop_index(var) = nothing
+function _jax_loop_index(e::_JaxLoopElement)
+    names, parts = e.target, e.element
+    Meta.isexpr(names, :tuple) && Meta.isexpr(parts, :tuple) && length(names.args) == length(parts.args) ||
+        return nothing
+    k = findfirst(k -> parts.args[k] === e.position && names.args[k] isa Symbol, eachindex(parts.args))
+    k === nothing ? nothing : names.args[k]
+end
+
+# A length's Python code as an expression of the names that define it: a local
+# (`n = x.shape[0]`) as its definition, and a vector's `x.size` as its shape's
+# entry. A name is bound once in a scope and its nested ones, so lengths of
+# equal text are equal, and a rebound Julia local has another name.
+function _jax_length_code(ctx, code::AbstractString)
+    while occursin(r"^[A-Za-z_]\w*$", code)
+        definition = _jax_definition(ctx.scope, code)
+        (definition === nothing || definition == code) && break
+        code = definition
+    end
+    # An entry of a tuple written out: `(x.size, 2)[0]`.
+    m = match(r"^\(([^()]*?),?\)\[(\d+)\]$", code)
+    if m !== nothing
+        parts = split(m[1], ", ")
+        k = parse(Int, m[2]) + 1
+        k <= length(parts) && return _jax_length_code(ctx, parts[k])
+    end
+    m = match(r"^([A-Za-z_]\w*)\.size$", code)
+    m !== nothing && any(v -> v.code == m[1] && _jax_is_array(v.T) && _jax_rank(v.T) == 1, values(ctx.locals)) ?
+        m[1] * ".shape[0]" : String(code)
+end
+# What `name = <code>`, the one statement that binds `name` in a function's own
+# lines, binds it to.
+function _jax_definition(scope, name)
+    prefix = name * " = "
+    while scope !== nothing
+        found = findall(line -> startswith(lstrip(line), prefix), scope.lines)
+        if !isempty(found)
+            line = scope.lines[last(found)]
+            margin = "    "^scope.indent
+            length(found) == 1 && startswith(line, margin * prefix) || return nothing
+            return chopprefix(line, margin * prefix)
         end
+        scope = scope.parent
     end
-    ranks = Dict(n => ndims(ctx.locals[n].T) for n in arrays)
-    _jax_row_writes(body, var, ranks) ? arrays : nothing
+    nothing
+end
+# Whether the loop end `hi` is the length of an axis with these spellings.
+# `eachindex(x, y)` ends at the least of its arguments' lengths.
+function _jax_covers(ctx, hi::AbstractString, lengths)
+    m = match(r"^min\(([^()]*)\)$", hi)
+    ends = m === nothing ? [hi] : split(m[1], ", ")
+    known = Set(_jax_length_code(ctx, n) for n in lengths)
+    all(n -> _jax_length_code(ctx, n) in known, ends)
 end
 
-function _jax_bound_length(ctx, before, extent, source)
-    _jax_call_callee(ctx, :length) === length || return false
-    for (k, st) in enumerate(before)
-        _jax_map_assignment(st) || continue
-        name, rhs = st.args
-        name isa Symbol && haskey(ctx.locals, name) && ctx.locals[name].code == extent || continue
-        rhs == Expr(:call, :length, source) || continue
-        changed = _jax_assigned_names!(Set{Symbol}(), Expr(:block, before[k+1:end]...))
-        return !(source in changed || name in changed)
+# The arrays the loop's steps write, each with the axis along which a step
+# writes only the entries at its own index, or `nothing` without a proof that
+# the steps are independent and that they span the axis.
+function _jax_row_arrays(ctx::_JaxContext, var, body, hi)
+    index = _jax_loop_index(var)
+    frame = _jax_frame()
+    index !== nothing && frame !== nothing && frame.function_body || return nothing
+    assigned = _jax_carried_names!(ctx, Set{Symbol}(), body)
+    any(in(assigned), _jax_loop_targets(var)) && return nothing
+    names = sort!([n for n in assigned if haskey(ctx.locals, n)])
+    isempty(names) && return nothing
+    for n in names
+        v = ctx.locals[n]
+        v.T isa Type && v.T <: Union{Vector,Matrix} && isprimitivetype(eltype(v.T)) &&
+            _jax_plain_copy_array(ctx, _PyVal(v.code, v.T, false, "", "", 0, v.origin)) &&
+            _jax_unescaped_array(ctx, n, body) || return nothing
     end
-    false
+    axes = Dict(n => collect(1:ndims(ctx.locals[n].T)) for n in names)
+    _jax_row_writes!(ctx, axes, body, index) || return nothing
+    arrays = Tuple{Symbol,Int}[]
+    for n in names
+        v, lengths = ctx.locals[n], _jax_axis_spellings(ctx, n)
+        spanned(axis) = v.padded & ~(1 << (axis - 1)) == 0 && _jax_covers(ctx, hi.code, lengths[axis])
+        k = findfirst(spanned, axes[n])
+        k === nothing && return nothing
+        push!(arrays, (n, axes[n][k]))
+    end
+    arrays
+end
+# Every known spelling of each axis's length of an array the proof covers.
+function _jax_axis_spellings(ctx, name)
+    frame, v = _jax_frame(), ctx.locals[name]
+    owned = get(frame.owned_rows, name, nothing)
+    [push!(owned === nothing ? [frame.fresh_lengths[name][k]] : copy(owned[k]),
+           v.padded & (1 << (k - 1)) == 0 ? _py_atom(v.code) * ".shape[" * string(k - 1) * "]" : v.extent)
+     for k in 1:ndims(v.T)]
 end
 
-# Whether `ex` writes the arrays only at row `var` (`A[var] = v`,
-# `A[var, c] = v`), mentions them nowhere else, never rebinds `var` and
-# leaves the loop only at its end.
-function _jax_row_writes(ex, var::Symbol, ranks::Dict{Symbol,Int})
-    ex isa Symbol && return !haskey(ranks, ex)
+# Whether `ex` writes the arrays only at `var` in one index position, the same
+# in every write to an array (`A[var] = v`, `A[c, var] = v`), otherwise asks
+# only for their shape, never rebinds `var` and leaves the loop only at its
+# end. `axes` keeps each array's possible positions.
+function _jax_row_writes!(ctx, axes::Dict{Symbol,Vector{Int}}, ex, var::Symbol)
+    ex isa Symbol && return !haskey(axes, ex)
     ex isa Expr || return true
     ex.head in (:quote, :inert) && return true
-    ex.head in (:break, :continue, :return, :let, :function, :->, :global, :symbolicgoto, :symboliclabel) && return false
-    if ex.head === :macrocall
-        name = ex.args[1]
-        name isa GlobalRef && (name = name.name)
-        return name in _JAX_TRANSPARENT_MACROS && _jax_row_writes(ex.args[end], var, ranks)
-    end
+    # An anonymous function that names none of the arrays only computes a value.
+    ex.head === :-> && return !any(A -> _kernel_mentions(ex, A), keys(axes))
+    ex.head in (:break, :continue, :return, :let, :function, :global, :symbolicgoto, :symboliclabel) && return false
+    ex.head === :macrocall &&
+        return _jax_transparent_macro(ex) && _jax_row_writes!(ctx, axes, last(ex.args), var)
+    _jax_shape_query(ctx, ex, n -> haskey(axes, n)) && return true
+    parts = ex.args
     if _jax_map_assignment(ex)
         lhs, rhs = ex.args
-        if Meta.isexpr(lhs, :ref) && haskey(ranks, first(lhs.args))
-            indices = lhs.args[2:end]
-            length(indices) == ranks[first(lhs.args)] && indices[1] === var || return false
-            # The rewrite changes only the target. Neither a subscript
-            # nor the value may read or write any of these arrays.
-            return all(keys(ranks)) do n
-                !_kernel_mentions(rhs, n) && !any(i -> _kernel_mentions(i, n), indices[2:end])
-            end
-        end
         lhs === var && return false
+        if Meta.isexpr(lhs, :ref) && haskey(axes, first(lhs.args))
+            indices, positions = lhs.args[2:end], axes[first(lhs.args)]
+            # One index per axis: `A[i]` of a matrix counts through its columns.
+            length(indices) == ndims(ctx.locals[first(lhs.args)].T) || return false
+            filter!(k -> indices[k] === var, positions)
+            isempty(positions) && return false
+            # Neither a subscript nor the value may read any of these arrays.
+            parts = [indices; rhs]
+        end
     end
-    all(a -> _jax_row_writes(a, var, ranks), ex.args)
+    all(a -> _jax_row_writes!(ctx, axes, a, var), parts)
 end
 
-# `ex` with each array write `A[var, rest...] = v` writing its row buffer
-# `rows[A]` instead (`row[rest...] = v`, or `row = v` for a vector).
-function _jax_row_rewrite(ex, rows::Dict{Symbol,Symbol})
+# The value an array of element type `E` stores, for a step's own entry of it
+# (`_jax_stored`).
+struct _JaxRowStore{E} <: Function end
+function _jax_call_positional(ctx::_JaxContext, ::_JaxRowStore{E}, args::Vector{_PyVal}) where {E}
+    v = only(args)
+    S = _jax_eltype(v.T)
+    _jax_is_scalar(v.T) && S isa Type && isconcretetype(S) && S <: _JaxBranchReal ||
+        _jax_error("storing a `", v.T, "` in one entry", _jax_where(ctx))
+    stored = _jax_stored(ctx, E, v)
+    _PyVal(stored.code, E, stored.static)
+end
+
+# `ex` with each write `A[..., var, ...] = v` writing the step's slice `rows[A]`
+# instead: `row[...] = v` without that index, or `row = v` where it is a single
+# entry.
+function _jax_row_rewrite(ctx, ex, rows)
     ex isa Expr || return ex
     ex.head in (:quote, :inert) && return ex
+    again(a) = _jax_row_rewrite(ctx, a, rows)
     if _jax_map_assignment(ex) && Meta.isexpr(ex.args[1], :ref) && haskey(rows, ex.args[1].args[1])
-        row = rows[ex.args[1].args[1]]
-        rest = ex.args[1].args[3:end]
-        return Expr(:(=), isempty(rest) ? row : Expr(:ref, row, rest...), ex.args[2])
+        row, axis = rows[ex.args[1].args[1]]
+        rest = map(again, ex.args[1].args[setdiff(2:end, axis + 1)])
+        value = again(ex.args[2])
+        isempty(rest) || return Expr(:(=), Expr(:ref, row, rest...), value)
+        return Expr(:(=), row, Expr(:call, _JaxRowStore{eltype(ctx.locals[ex.args[1].args[1]].T)}(), value))
     end
-    Expr(ex.head, map(a -> _jax_row_rewrite(a, rows), ex.args)...)
+    args = map(again, ex.args)
+    all(k -> args[k] === ex.args[k], eachindex(args)) ? ex : Expr(ex.head, args...)
 end
 
-function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal,
-                          steps::AbstractString)
-    ctx.host === nothing || return nothing
-    lo.code == "1" || return nothing
+function _jax_mapped_rows(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal)
+    ctx.host === nothing && ctx.mod.layout !== :chains && lo.code == "1" && hi.T === Int || return nothing
+    padded = _jax_padded_stop(lo, hi)
+    padded || lo.static && hi.static || return nothing
     arrays = _jax_row_arrays(ctx, var, body, hi)
     arrays === nothing && return nothing
-    rows = Dict(A => gensym(:row) for A in arrays)
-    initial = [ctx.locals[A] for A in arrays]
-    statements = _jax_map_statements(_jax_row_rewrite(body, rows))
-    outer = ctx.scope
+    steps = padded ? _jax_trip_bound(ctx, lo, hi) : hi.code
+    initial = [ctx.locals[A] for (A, _) in arrays]
+    rows = Dict(A => (gensym(A), axis) for (A, axis) in arrays)
+    rewritten = _jax_row_rewrite(ctx, body, rows)
+    frame, outer = _jax_frame(), ctx.scope
+    nested = !isempty(frame.owned_rows)
+    owned = [first(rows[A]) => deleteat!(_jax_axis_spellings(ctx, A), axis) for (A, axis) in arrays]
     emitted = length(outer.lines)
     effects_mark = _jax_effects_mark()
-    saved = copy(ctx.locals)
-    unbound = copy(ctx.unbound)
-    reach = _jax_bind!(ctx, :reach, _PyVal(_py_infix("-", [hi.code, lo.code]), Int))
+    saved, unbound, source = copy(ctx.locals), copy(ctx.unbound), frame.source
     fname = _jax_fresh(ctx, :position)
-    step = _jax_fresh(ctx, :step)
+    step = _jax_fresh(ctx, padded ? :step : _jax_loop_hint(var))
     inner = _JaxScope(outer)
     inner.indent = outer.indent + 1
     buffers = _jax_fresh(ctx, :rows)
     push!(inner.used, step, buffers)
     ctx.scope = inner
-    returned = try
-        for (k, A) in enumerate(arrays)
-            T = ndims(initial[k].T) == 1 ? Float64 : Vector{Float64}
-            ctx.locals[rows[A]] = _PyVal(buffers * "[" * string(k - 1) * "]", T)
+    result = try
+        frame.source = _jax_replace_node(source, body, rewritten)
+        merge!(frame.owned_rows, Dict(owned))
+        names = [_jax_identifier(inner.used, A) for (A, _) in arrays]
+        _jax_emit!(ctx, "(" * join(names, ", ") * (length(names) == 1 ? ",)" : ")") * " = " * buffers)
+        for ((A, _), name, v) in zip(arrays, names, initial)
+            E = eltype(v.T)
+            ctx.locals[first(rows[A])] = _PyVal(name, ndims(v.T) == 1 ? E : Vector{E}, false, "", "", 0,
+                                                ndims(v.T) == 1 ? nothing : _jax_carried_origin(v))
         end
-        kept = _jax_fresh(ctx, :kept)
-        _jax_emit!(ctx, kept * " = " * _py_infix("<=", [step, reach.code]))
-        index = _jax_fresh(ctx, _jax_loop_hint(var))
-        _jax_emit!(ctx, index * " = jnp.minimum(" * _py_infix("+", [lo.code, step]) * ", " *
-                        hi.code * ")")
-        _jax_with_guard(inner, kept) do
-            _jax_with_data_reach() do
-                _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
-                _jax_statements(ctx, statements; value = false)
-            end
+        take_step(index) = _jax_with_data_reach(padded) do
+            _jax_bind_loop!(ctx, var, _jax_range_index(index, lo, hi))
+            _jax_statements(ctx, _jax_map_statements(rewritten); value = false)
         end
-        [ndims(v.T) == 1 ? _jax_stored(ctx, eltype(v.T), ctx.locals[rows[A]]).code :
-                           ctx.locals[rows[A]].code for (A, v) in zip(arrays, initial)]
+        if padded
+            kept = _jax_fresh(ctx, :kept)
+            _jax_emit!(ctx, kept * " = " * _py_infix("<=", [step, hi.code]))
+            index = _jax_fresh(ctx, _jax_loop_hint(var))
+            _jax_emit!(ctx, index * " = jnp.minimum(" * step * ", " * hi.code * ")")
+            _jax_with_guard(() -> take_step(index), inner, kept)
+        else
+            take_step(step)
+        end
+        returned = [ctx.locals[first(rows[A])].code for (A, _) in arrays]
+        returned = "(" * join(returned, ", ") * (length(returned) == 1 ? ",)" : ")")
+        checks = _jax_step_checks!(ctx, inner, nested, hi.code)
+        # A padded row is a plate cell's. Its plate reports each check over all
+        # its cells, so the map still serves where the order is not known.
+        checks === nothing ? (padded ? (returned, Tuple{String,String}[], "") : nothing) :
+            (returned, checks[1], padded ? "" : _jax_ordered_steps(ctx, inner.lines, checks[2]))
     catch e
-        # A body the row buffers do not translate keeps the sequential loop.
+        # A body the slices do not translate keeps the sequential loop.
         e isa JAXEmissionError || rethrow()
         nothing
     finally
+        foreach(row -> delete!(frame.owned_rows, first(row)), owned)
+        frame.source = source
         ctx.scope = outer
         empty!(ctx.locals); merge!(ctx.locals, saved)
         ctx.unbound = unbound
     end
-    if returned === nothing
+    if result === nothing
         resize!(outer.lines, emitted)
         _jax_restore_effects!(effects_mark)
         return nothing
     end
+    returned, checks, ordered = result
     push!(outer.lines, "    "^outer.indent * "def " * fname * "(" * step * ", " * buffers * "):")
     append!(outer.lines, inner.lines)
-    push!(outer.lines, "    "^inner.indent * "return (" * join(returned, ", ") *
-                       (length(returned) == 1 ? ",)" : ")"))
-    helper = _jax_helper!(ctx, "_rk_mapped_rows", _JAX_MAPPED_ROWS)
-    result = _jax_fresh(ctx, :mapped_rows)
-    _jax_emit!(ctx, result * " = " * helper * "(" * fname * ", (" *
-                    join((v.code for v in initial), ", ") * (length(initial) == 1 ? ",), " : "), ") *
-                    steps * ", " * reach.code * ")")
-    for (k, (A, v)) in enumerate(zip(arrays, initial))
-        ctx.locals[A] = _jax_loop_carried(ctx, result, k, v)
+    push!(outer.lines, "    "^inner.indent * "return " * (isempty(checks) ? returned :
+        "(" * returned * ", (" * join(first.(checks), ", ") * (length(checks) == 1 ? ",)" : ")") * ")"))
+    tuple_code(parts) = "(" * join(parts, ", ") * (length(parts) == 1 ? ",)" : ")")
+    call = "(" * join([fname; tuple_code(v.code for v in initial); tuple_code(axis - 1 for (_, axis) in arrays);
+                       steps; isempty(checks) ? String[] : string(length(checks));
+                       padded ? hi.code : String[];
+                       isempty(ordered) ? String[] : "ordered=" * ordered], ", ") * ")"
+    mapped = _jax_fresh(ctx, :mapped_rows)
+    _jax_helper!(ctx, "_rk_steps", _JAX_STEPS)
+    if isempty(checks)
+        _jax_emit!(ctx, mapped * " = " * _jax_helper!(ctx, "_rk_mapped_rows", _JAX_MAPPED_ROWS) * call)
+    else
+        held = _jax_fresh(ctx, :step_checks)
+        _jax_emit!(ctx, mapped * ", " * held * " = " *
+                        _jax_helper!(ctx, "_rk_checked_rows", _JAX_CHECKED_ROWS) * call)
+        for (k, (_, check)) in enumerate(checks)
+            holds = held * "[" * string(k - 1) * "]"
+            _jax_emit!(ctx, "if " * holds * " is not None: " * replace(check, _JAX_HOLDS => holds))
+        end
+    end
+    for (k, ((A, _), v)) in enumerate(zip(arrays, initial))
+        ctx.locals[A] = _jax_loop_carried(ctx, mapped, k, v)
     end
     _PyVal("None", Nothing, true)
+end
+
+const _PY_CHECK_CALL = r"\b_rk_(?:check|reject)\("
+const _PY_CHECK_STATEMENT = r"^( *)(?:if (.*): )?(_rk_check|_rk_reject)\((.*), (\"(?:[^\"\\]|\\.)*\")\)$"
+# An access in its empty-axis form (`_jax_empty_axis_select`): the sizes it
+# reads, and its check's message.
+const _PY_EMPTY_ACCESS = r" if ((?:[\w.]+(?:\[\d+\])? != 0(?: and )?)+) else _rk_empty_access\("
+const _PY_EMPTY_MESSAGE = r"\"BoundsError: attempt to access an empty axis of (?:[^\"\\]|\\.)*\""
+const _JAX_HOLDS = "<holds>"
+
+# How a mapped step's runtime checks keep the loop's order: the checks that
+# the step returns, each with its name there and the call that runs it on its
+# result (`_JAX_HOLDS`), and the condition on the arrays' shapes under which
+# the steps run in order (empty for none). Under `jax.vmap` each check covers
+# all steps, so checks that fail alike can stay where they are. `nothing`
+# where different checks of values are inside a nested function or a helper.
+function _jax_step_checks!(ctx, step::_JaxScope, nested::Bool, hi::AbstractString)
+    none = Tuple{String,String}[]
+    values, shapes = _jax_failures(ctx, step.lines, hi)
+    messages = union(values, last.(shapes))
+    ordered = length(messages) > 1 ? join(unique("(" * first(c) * ")" for c in shapes), " or ") : ""
+    needed = length(values) > 1
+    needed || nested && !isempty(values) || return none, ordered
+    at = findall(line -> occursin(_PY_CHECK_CALL, line), step.lines)
+    statements = [match(_PY_CHECK_STATEMENT, step.lines[i]) for i in at]
+    own = !isempty(at) && all(m -> m !== nothing && length(m[1]) == 4 * step.indent, statements) &&
+        all(isempty, _jax_failures(ctx, step.lines[setdiff(eachindex(step.lines), at)], hi)) &&
+        all(m -> isempty(_jax_empty_accesses(ctx, m[4], hi)), statements)
+    own || return needed ? nothing : (none, ordered)
+    checks = map(at, statements) do i, m
+        name = _jax_fresh(ctx, :holds)
+        step.lines[i] = m[1] * name * " = jnp.all(" * m[4] * ")" *
+                        (m[2] === nothing ? "" : " if " * m[2] * " else None")
+        name, m[3] * "(" * _JAX_HOLDS * ", " * m[5] * ")"
+    end
+    checks, ""
+end
+
+# The failures that the lines of a mapped step, and the module's helpers they
+# name, can report: each check's function and message, or its whole line where
+# the message is not a literal. First those that values decide, then those
+# that shapes decide while JAX traces, each after its condition, which reads
+# only names from outside the step.
+function _jax_failures(ctx, lines, hi::AbstractString)
+    values = Set{Tuple{String,String}}()
+    shapes = Tuple{String,Tuple{String,String}}[]
+    outside(code) = !any(m -> _jax_binds(lines, m.match), eachmatch(r"(?<![\w.])[A-Za-z_]\w*", code))
+    failure(m) = (String(m[3]), String(m[5]))
+    for line in lines
+        for (condition, message) in _jax_empty_accesses(ctx, line, hi)
+            condition !== nothing && outside(condition) ? push!(shapes, (condition, ("_rk_check", message))) :
+                push!(values, ("_rk_check", message))
+        end
+        occursin(_PY_CHECK_CALL, line) || continue
+        m = match(_PY_CHECK_STATEMENT, line)
+        if m === nothing || occursin(_PY_CHECK_CALL, m[4]) || m[2] !== nothing && occursin(_PY_CHECK_CALL, m[2])
+            push!(values, ("", String(line)))
+        elseif m[2] !== nothing && outside(m[2])
+            push!(shapes, (String(m[2]), failure(m)))
+        else
+            push!(values, failure(m))
+        end
+    end
+    for text in _jax_reached_helpers(ctx.mod, lines), line in eachsplit(text, '\n')
+        occursin(r"_rk_empty_access\(", line) && push!(values, ("", String(line)))
+        occursin(_PY_CHECK_CALL, line) || continue
+        m = match(_PY_CHECK_STATEMENT, line)
+        push!(values, m === nothing || occursin(_PY_CHECK_CALL, m[4]) ? ("", String(line)) : failure(m))
+    end
+    values, shapes
+end
+# The module's helpers that `lines` name, and those that they name, without
+# the functions of the checks themselves.
+function _jax_reached_helpers(mod, lines)
+    defining = Dict{SubString{String},Vector{Int}}()
+    for (i, text) in enumerate(mod.helpers), m in eachmatch(_PY_DEFINITION, text)
+        push!(get!(Vector{Int}, defining, m[1]), i)
+    end
+    seen, pending = Int[], String[join(lines, "\n")]
+    while !isempty(pending)
+        for m in eachmatch(_PY_NAME, pop!(pending))
+            m.match in ("_rk_check", "_rk_reject", "_rk_empty_access") && continue
+            for i in get(defining, m.match, ())
+                i in seen || (push!(seen, i); push!(pending, mod.helpers[i]))
+            end
+        end
+    end
+    mod.helpers[seen]
+end
+# `ordered`, the condition under which a mapped step's checks need the loop's
+# order, or a CPU where the step has a loop of its own (`_JAX_STEPS`): one
+# whose number of steps is data, or a mapped one.
+const _PY_STEP_LOOP = r"\bwhile_loop\(|\b_rk_prefix_fori\(|\bdiffrax\.|\b_rk_(?:mapped|checked)_rows\("
+function _jax_ordered_steps(ctx, lines, ordered::AbstractString)
+    any(text -> occursin(_PY_STEP_LOOP, text), Iterators.flatten((lines, _jax_reached_helpers(ctx.mod, lines)))) ||
+        return ordered
+    cpu = "jax.default_backend() == \"cpu\""
+    isempty(ordered) ? cpu : ordered * " or " * cpu
+end
+# Whether a line binds `name`: an assignment, or a function's parameter.
+_jax_binds(lines, name) = any(lines) do line
+    occursin(Regex("^\\s*\\(?(?:\\w+, )*" * name * "(?:, \\w+)*,?\\)? = "), line) ||
+        occursin(Regex("(?:\\bdef \\w+\\(|\\blambda )[^:]*\\b" * name * "\\b"), line)
+end
+
+# The accesses in `line` that fail where an axis is empty: the condition for
+# that (`nothing` where it is written otherwise) and the message. None for an
+# axis as long as the loop that ends at `hi`, which has an entry in each step.
+function _jax_empty_accesses(ctx, line, hi::AbstractString)
+    found = Tuple{Union{Nothing,String},String}[]
+    calls = count("_rk_empty_access(", line)
+    calls == 0 && return found
+    accesses = collect(eachmatch(_PY_EMPTY_ACCESS, line))
+    messages = [String(m.match) for m in eachmatch(_PY_EMPTY_MESSAGE, line)]
+    length(accesses) == length(messages) == calls ||
+        return push!(found, (nothing, String(line)))
+    for (m, message) in zip(accesses, messages)
+        sizes = [chopsuffix(part, " != 0") for part in split(m[1], " and ")]
+        filter!(n -> !_jax_covers(ctx, hi, [n]), sizes)
+        isempty(sizes) || push!(found, (join((n * " == 0" for n in sizes), " or "), message))
+    end
+    found
 end

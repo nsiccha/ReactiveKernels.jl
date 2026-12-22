@@ -1326,8 +1326,9 @@ end
         @test f.dims == size(x)
         @test isequal(RK.prepare(spec; want=:y)(x), x)
     end
-    # Integer conversion changes type. Deferred calls must stay guarded.
-    @test_throws ArgumentError emit(as_float, (; x=1))
+    # An integer converts to a real. Deferred calls must stay guarded.
+    @test emit(as_float, (; x=1)).text == "predict(port1) = (1.0 * port1)"
+    @test RK.prepare(as_float; want=:y)(1) === 1.0
     tails = emit(guarded, (; x=-1000.0))
     @test count("exp(ifelse(", tails.text) == 2
     @test tails.text == emit(guarded, (; x=1000.0)).text
@@ -1448,7 +1449,9 @@ end
         @test endswith(emit(add_cells, (; a,b,c)).text, "((port1 .+ port2) .+ port3)")
     end
     @test_throws "unequal vector lengths" emit(together, (a=ones(2), b=1., c=ones(3), d=.2))
-    @test_throws ArgumentError emit(several, (; data..., c=1))
+    # Each addition promotes an integer beside a real, as in Julia.
+    @test emit(several, (; data..., c=1)).text == emit(several, data).text
+    @test RK.prepare(several)(1e16, -1e16, 1, 2.0) === 3.0
 end
 
 @testset "Cells gather from a shared real vector" begin
@@ -1891,6 +1894,8 @@ end
 @kernel joined(x) = y = x < 1.0 ? x - 1.0 : log(x)
 @kernel invalid_read(x, i) = y = i > 0 ? log(x[i]) : -Inf
 @kernel invalid_call(flag, x) = y = flag ? error(x) : x
+@kernel failing_call(x) = y = x > 0 ? error(x) : x
+@kernel other_call(flag, x) = y = flag ? cbrt(x) : x
 
 # A composed kernel is inlined into the arm as a `let` with its argument
 # bindings, its type checks and its recipes as locals.
@@ -1989,7 +1994,12 @@ end
     @test_throws BoundsError RK.prepare(invalid_read)([2.0], 2)
     @test_throws "not proven inside 1:1" emit(invalid_read, (x=[2.0], i=2))
     @test RK.prepare(invalid_call)(false, 0.5) == 0.5
-    @test_throws "lazy branch: unsupported call" emit(invalid_call, (flag=false, x=0.5))
+    # The bound flag settles whether the arm that throws would run, like a
+    # bound index above. A real cannot, because the target has no exceptions.
+    @test emit(invalid_call, (flag=false, x=0.5)).text == "kernel(port1, port2) = port2"
+    @test_throws "a check fails for these inputs" emit(invalid_call, (flag=true, x=0.5))
+    @test_throws "FlatPPL has no exceptions" emit(failing_call, (; x=-0.5))
+    @test_throws "lazy branch: unsupported call" emit(other_call, (flag=false, x=0.5))
 end
 
 @testset "A kernel call in an arm keeps its locals, checks and laziness" begin
@@ -2015,7 +2025,7 @@ end
     @test scalar.text == emit(single, (x=0.1, m=-0.5, s=-1.0)).text
     # A prepared kernel is a third form of the same call.
     @test emit(prepared_arm, (x=0.1, m=-0.5, s=0.7)).text == scalar.text
-    @test_throws "non-real arithmetic" emit(prepared_arm, (; x=1, m=-0.5, s=-1.0))
+    @test_throws "authored argument x" emit(prepared_arm, (; x=1, m=-0.5, s=-1.0))
     k = RK.prepare(two_kernels; want=:y)
     @test k(2.0, 0.3, 0.5) ≈ normal(log(2.0), 0.3, 0.5) - log(2.0)
     @test k(-2.0, 0.3, 0.5) == -Inf
@@ -2069,7 +2079,7 @@ end
     @test endswith(emit(signed, (; x=-2.0)).text, "port1, 1.0)))")
     # An integer input stays an integer beside a real, as outside of an arm.
     @test occursin("port2, 1) * ifelse(", emit(integer_arm, (x=0.5, k=2)).text)
-    @test_throws "lazy branch: non-real arithmetic" emit(integer_offset, (x=0.5, k=2))
+    @test occursin("(port1 - port2)", emit(integer_offset, (x=0.5, k=2)).text)
 end
 
 @testset "Locals of an arm stay inside it" begin
@@ -2097,19 +2107,21 @@ end
     @test read_arm(chain(:elseif)) == read_arm(chain(:if))
     # One arm alone does not define a value for the code after the branch.
     @test_throws "uninitialized local u" read_arm(quote; $(zero_or(both.args[2])); u end)
+    # An arm can replace a value or name a whole vector that it does not read.
+    @test read_arm(zero_or(quote; x = s; x end)) == read_arm(zero_or(:s))
+    @test read_arm(zero_or(quote; u = x; u = s; u end)) == read_arm(zero_or(:s))
+    @test read_arm(zero_or(:(let u = xs; x end))) == read_arm(zero_or(:x))
     # A scoped arm rejects what a one-line arm rejects.
     for (message, body) in (
             "reassignment of x" => :(let; x = s; x end),
-            "reassignment of x" => quote; x = s; x end,
-            "reassignment of u" => quote; u = x; u = s; u end,
             "uninitialized local u" => :(let; u = u; u end),
             "nested assignment" => quote; u = (v = x); u + v end,
             "local conversion of u" => :(let; local u::$(Int); u = x; u end),
             "lazy branch: read of an array" => :(let u = x[1]; u end),
             "not proven inside 1:3" => :(let u = xs[4]; u end),
             "lazy branch: deferred expression" => :(let u = [x, s][1]; u end),
-            "lazy branch: deferred expression" => quote; xs[1] = x; x end,
-            "lazy branch: non-scalar operand" => :(let u = xs; x end),
+            "assignment to xs[1]" => quote; xs[1] = x; x end,
+            "arms with different shapes" => :(let u = xs; u end),
             "lazy branch: unsupported call" => quote; u = error(x); u end,
             "without a value" => quote; u = x; local v::$(Float64) end)
         @test_throws message read_arm(zero_or(body))
@@ -3250,6 +3262,274 @@ end
           [a == b ? 1 + exp(a) : max(exp(a) / (a - b), b) for a in r, b in r]
     @test source(clipped, :total; x=HOLES, c=0.9).dims == (5,)
     @test native(clipped, :total; x=HOLES, c=0.9) ≈ [sum(min.(v, 0.9)) for v in HOLES]
+end
+
+end
+
+
+module FlatPPLDensityTermTests
+# The calls in the terms of a log density: derivative rules, special
+# functions, checks that throw, method selection by a constant and tuples.
+
+using Test
+import ReactiveKernels as RK
+import LogExpFunctions
+import SpecialFunctions
+using ReactiveKernels: @kernel, @traceable, plate, scalar_derivative_rule
+
+emit = RK.flatppl_source
+native(k, d; want=RK._KERNEL_DEFAULT_BOUNDARY) = RK.prepare(k; want)(d...)
+
+# The text uses a part of FlatPPL that Julia reads the same way, with an
+# ifelse that evaluates both arms. A log of an unprotected operand in an arm
+# that is not selected therefore throws here, where the target would return a
+# NaN derivative.
+function evaluate(src, d)
+    m = Module()
+    Core.eval(m, :(const inf = Inf; divide(a, b) = a / b;
+                   const loggamma = $(SpecialFunctions.loggamma);
+                   const logsumexp = $(LogExpFunctions.logsumexp);
+                   const lall = all; const lany = any;
+                   const bound = $((; (Symbol(k) => v for (k, v) in src.constants)...))))
+    include_string(m, src.text)
+    f = Core.eval(m, Symbol(src.name))
+    isempty(src.inputs) ? f : Base.invokelatest(f, (d[n] for n in src.inputs)...)
+end
+
+@kernel lgamma_graph(x::Float64) = begin
+    y::Float64 = SpecialFunctions.loggamma(x)
+    dy::Float64 = SpecialFunctions.digamma(x)
+    return y, dy
+end
+const lgamma = scalar_derivative_rule(lgamma_graph; primal=:y, partials=(x=:dy,), name=:lgamma)
+@kernel lbeta_graph(a::Float64, b::Float64) = begin
+    y::Float64 = SpecialFunctions.logbeta(a, b)
+    da::Float64 = SpecialFunctions.digamma(a) - SpecialFunctions.digamma(a + b)
+    db::Float64 = SpecialFunctions.digamma(b) - SpecialFunctions.digamma(a + b)
+    return y, da, db
+end
+const lbeta = scalar_derivative_rule(lbeta_graph; primal=:y, partials=(a=:da, b=:db), name=:lbeta)
+
+@kernel gamma_terms(x::Vector{Float64}, shape::Float64, rate::Float64) = begin
+    y = plate(x) do v
+        v > 0 && shape > 0 ? shape * log(rate) - lgamma(shape) + (shape - 1) * log(v) - rate * v : -Inf
+    end
+    total::Float64 = sum(y)
+end
+@kernel beta_term(x::Float64, a::Float64, b::Float64) =
+    y = 0 < x < 1 ? (a - 1) * log(x) + (b - 1) * log1p(-x) - lbeta(a, b) : -Inf
+@kernel cauchy_term(z::Float64) = y = -log(π) - log1p(z^2) + log(2) - z / π
+@kernel softplus_terms(x::Vector{Float64}, seen::AbstractVector{Bool}) = begin
+    y = plate(x, seen) do v, s
+        -RK.rk_log1pexp(ifelse(s, -v, v))
+    end
+end
+@kernel rising(a::Vector{Float64}, m::Vector{Int}) = begin
+    y = plate(a, m) do s, k
+        s > 0 ? RK._rk_logrising(s, k) : -Inf
+    end
+end
+
+@testset "A derivative rule translates as the calculation it differentiates" begin
+    d = (x=[0.3, -1.0, 2.0], shape=2.5, rate=0.7)
+    y = emit(gamma_terms, d; want=:y)
+    @test evaluate(y, d) ≈ native(gamma_terms, d; want=:y)
+    @test evaluate(y, (; d..., shape=-1.0)) == fill(-Inf, 3)
+    @test occursin("loggamma(ifelse(", y.text) && !occursin("digamma", y.text)
+    @test y.text == emit(gamma_terms, (; d..., x=ones(500)); want=:y).text
+    # Both forms of log beta, on either side of the change at 10.
+    for (a, b) in ((2.0, 0.5), (0.5, 40.0), (40.0, 0.5), (12.0, 12.0), (1e3, 2e8))
+        t = (; x=0.4, a, b)
+        @test evaluate(emit(beta_term, t), t) ≈ native(beta_term, t) rtol=1e-13
+        @test evaluate(emit(beta_term, t), (; t..., x=1.5)) == -Inf
+    end
+    # Julia throws for a negative shape. Like log, the target answers NaN.
+    t = (; x=0.4, a=-0.5, b=2.0)
+    @test isnan(evaluate(emit(beta_term, t), t))
+    @test_throws DomainError native(beta_term, t)
+    @test evaluate(emit(cauchy_term, (; z=0.7)), (; z=0.7)) ≈ native(cauchy_term, (; z=0.7))
+    s = (x=[-800.0, -40.0, 0.0, 0.5, 40.0, 800.0], seen=[true, false, true, false, true, false])
+    y = emit(softplus_terms, s; want=:y)
+    @test evaluate(y, s) ≈ native(softplus_terms, s; want=:y)
+    @test y.text == emit(softplus_terms, (; s..., seen=BitVector(s.seen)); want=:y).text
+end
+
+@testset "A count can select each form of a rule" begin
+    d = (a=[0.5, 3.2, 1e12, 700.0, 2.0, -1.0, 4.0], m=[3, 40, 12, 5000, 0, 2, 20])
+    src = emit(rising, d; want=:y)
+    @test evaluate(src, d) ≈ native(rising, d; want=:y) rtol=1e-13
+    @test src.text == emit(rising, (a=ones(300), m=ones(Int, 300)); want=:y).text
+end
+
+@traceable whole(x::Integer) = true
+@traceable whole(x::Real) = isfinite(x) && x == floor(x)
+@traceable function checked(n::Integer)
+    n >= 0 || throw(DomainError(n, "negative"))
+    return Int(n)
+end
+@kernel counts(k::Vector{Int}, x::Vector{Float64}, a::Float64) = begin
+    y = plate(k, x) do i, v
+        (whole(i) && whole(v) ? float(i) * a - i : a - float(i)) + (i - a)
+    end
+end
+@kernel trials(n::Int, a::Float64) = y = checked(n) * a
+@traceable root(n) = n < 0 ? throw(DomainError(n, "negative")) : sqrt(n)
+@kernel roots(n::Int, a::Float64) = y = a > 0 ? a * root(n) : a
+@kernel each_trial(n::Vector{Int}, a::Float64) = y = plate(n) do i
+    i == 7 ? 0.0 : checked(i) * a
+end
+@traceable function needs_positive(a)
+    a > 0 || throw(DomainError(a, "not positive"))
+    return log(a)
+end
+@kernel unknown_check(a::Float64) = y = needs_positive(a)
+# Lowered code picks the message before the throw.
+@traceable function in_range(x, strict)
+    if strict ? x <= 0 : x < 0
+        throw(DomainError(x, strict ? "must be positive" : "must not be negative"))
+    end
+    1.0 * x
+end
+@kernel ranged(n::Int, strict::Bool, a::Float64) = y = in_range(n, strict) * a
+@kernel ranged_real(strict::Bool, a::Float64) = y = in_range(a, strict)
+
+@testset "Counts convert to reals and a check that throws is settled" begin
+    d = (k=[0, 3, 2], x=[1.0, 0.5, Inf], a=0.3)
+    @test evaluate(emit(counts, d; want=:y), d) ≈ native(counts, d; want=:y)
+    @test evaluate(emit(trials, (n=5, a=0.3)), (n=5, a=0.3)) == 1.5
+    @test_throws "a check fails for these inputs" emit(trials, (n=-1, a=0.3))
+    @test_throws DomainError native(trials, (n=-1, a=0.3))
+    @test evaluate(emit(roots, (n=9, a=0.3)), (n=9, a=0.3)) ≈ native(roots, (n=9, a=0.3)) ≈ 0.9
+    # Only a real decides whether the arm that fails would run.
+    @test_throws "FlatPPL has no exceptions" emit(roots, (n=-9, a=0.3))
+    @test emit(each_trial, (n=[1, 2], a=0.3); want=:y).dims == (2,)
+    @test_throws "a check fails for these inputs" emit(each_trial, (n=[1, -2], a=0.3); want=:y)
+    # The target cannot throw, so a check on a real has no translation.
+    @test_throws "FlatPPL has no exceptions" emit(unknown_check, (; a=0.3))
+    d = (n=0, strict=false, a=0.3)
+    @test evaluate(emit(ranged, d), d) == native(ranged, d) == 0.0
+    @test_throws "a check fails for these inputs" emit(ranged, (n=0, strict=true, a=0.3))
+    @test_throws DomainError native(ranged, (n=0, strict=true, a=0.3))
+    @test_throws "FlatPPL has no exceptions" emit(ranged_real, (strict=true, a=0.3))
+end
+
+@traceable pick(::Val{:exp}, x) = exp.(x)
+@traceable pick(::Val{:twice}, x) = 2.0 .* x
+@traceable power(::Val{K}, x) where {K} = K * x
+@kernel by_type(x::Vector{Float64}) = y = pick(Val{:exp}(), x)
+@kernel by_value(x::Vector{Float64}) = y = pick(Val(:twice), x)
+@kernel in_cell(x::Vector{Float64}) = y = plate(x) do v
+    v > 0 ? power(Val(3), v) : 0.0
+end
+@kernel by_input(x::Vector{Float64}, kind) = y = pick(kind, x)
+
+@testset "A constant selects the method" begin
+    x = [0.5, 0.2]
+    @test emit(by_type, (; x)).text == "kernel(port1) = exp.(port1)"
+    @test evaluate(emit(by_value, (; x)), (; x)) == 2x
+    @test evaluate(emit(in_cell, (; x=[0.5, -0.2]); want=:y), (; x=[0.5, -0.2])) == [1.5, 0.0]
+    src = emit(by_input, (; x, kind=Val(:exp)))
+    @test src.inputs == [:x]
+    @test src.text == emit(by_type, (; x)).text
+    @test_throws "no source for pick" emit(by_input, (; x, kind=Val(:none)))
+end
+
+@kernel over_tuple(a::Float64, b::Float64, m::Vector{Float64}) = begin
+    t = (a, b)
+    p = plate(t, m) do v, c
+        (v - c)^2
+    end
+    out::Float64 = sum(p)
+    return out
+end
+@kernel over_counts(x::Vector{Float64}) = begin
+    y = plate((1, 3)) do i
+        x[i]
+    end
+end
+@kernel over_mixed(a::Float64) = begin
+    y = plate((1, a)) do v
+        2.0 * v
+    end
+end
+
+@testset "A plate over a tuple has one cell per entry" begin
+    d = (a=0.5, b=0.2, m=[0.0, 1.0])
+    src = emit(over_tuple, d)
+    @test occursin("[port1, port2]", src.text)
+    @test evaluate(src, d) ≈ native(over_tuple, d) ≈ 0.89
+    @test_throws "unequal vector lengths" emit(over_tuple, (; d..., m=[0.0, 1.0, 2.0]))
+    x = [0.1, 0.2, 0.3]
+    @test evaluate(emit(over_counts, (; x); want=:y), (; x)) == x[[1, 3]]
+    @test_throws "vector of real scalars" emit(over_mixed, (; a=0.5); want=:y)
+end
+
+@traceable function settled(x)
+    y = zero(x)
+    s = (x, 1.0)
+    if x == Inf
+        y = x
+    else
+        t = x^2
+        if t < 4
+            y = log1p(t)
+        else
+            u, v = s
+            y = log(u) + v
+        end
+    end
+    return y
+end
+@kernel statements(x::Vector{Float64}) = begin
+    y = plate(x) do v
+        v > 0 ? settled(v) : -Inf
+    end
+end
+
+@traceable function early(x, s)
+    s > 0 || return zero(s)
+    u = 2.0 .* x .- s
+    return sum(u)
+end
+@kernel returns(x::Vector{Float64}, s::Float64) = y = early(x, s)
+
+@testset "Both arms of an if statement assign a local" begin
+    d = (; x=[0.5, 3.0, -2.0, Inf])
+    src = emit(statements, d; want=:y)
+    @test evaluate(src, d) ≈ native(statements, d; want=:y)
+    # An early return leaves the rest of the body to the other arm.
+    src = emit(returns, (x=[0.5, 3.0], s=0.7))
+    for s in (0.7, -1.0)
+        @test evaluate(src, (; x=[0.5, 3.0], s)) ≈ native(returns, (; x=[0.5, 3.0], s))
+    end
+end
+
+@kernel arm_sum(x::Vector{Float64}, s::Float64) = y = all(x .> 0) && s > 0 ? sum(s .* log.(x)) : -Inf
+@kernel either(x::Vector{Float64}, s::Float64) = y = s > 0 ? log.(x) : x
+@kernel one_shape(x::Vector{Float64}, s::Float64) = y = s > 0 ? log.(x) : 0.0
+@kernel per_cell(x::Vector{Float64}, w::Vector{Float64}) = y = plate(x) do v
+    v > 0 ? v * sum(log.(w)) : 0.0
+end
+@kernel compared(x::Vector{Float64}, s::Float64) = y = s > 0 ? (x == x ? s : 1.0) : 0.0
+@kernel normalized(x::Vector{Float64}) = y = x .- LogExpFunctions.logsumexp(x)
+
+@testset "An arm reads whole vectors only on their own axis" begin
+    d = (x=[0.5, 2.0, 3.0], s=0.7)
+    src = emit(arm_sum, d)
+    # The log of an entry that the guard excludes is protected.
+    for e in (d, (; d..., s=-1.0), (; d..., x=[0.5, -2.0, 0.0]))
+        @test evaluate(src, e) ≈ native(arm_sum, e)
+    end
+    @test src.text == emit(arm_sum, (; d..., x=ones(400))).text
+    for e in (d, (; d..., s=-1.0))
+        @test evaluate(emit(either, d), e) ≈ native(either, e)
+    end
+    # The target would repeat the scalar arm along the vector.
+    @test_throws "arms with different shapes" emit(one_shape, d)
+    # Three cells and three entries: a condition per cell cannot select entries.
+    @test_throws "broadcast in a cell" emit(per_cell, (x=[1.0, -2.0, 3.0], w=d.x); want=:y)
+    @test_throws "non-scalar operand of ==" emit(compared, d)
+    @test evaluate(emit(normalized, (; d.x)), (; d.x)) ≈ native(normalized, (; d.x))
 end
 
 end
