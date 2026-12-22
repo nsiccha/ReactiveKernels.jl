@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.241
+
+- `cpp_source` with `runtime = :portable` translates a helper that writes
+  into an argument, or a copy of one, that is a new array only its call
+  holds, such as `zeros(n)` or such a field of a record. It raised
+  `CppEmissionError` (`` `s` is a view, or holds one, read after a write to
+  its parent ``) where the helper also read a copy of another argument with
+  the same element type. Portable C++ NUTS from ReactiveKernelMethods
+  generates again. A helper called with one array twice still sees the write
+  or is refused.
+- That refusal names a local of a `@traceable` function. It raised a
+  `MethodError` instead.
+
 ## 0.2.240
 
 - `flatppl_source` translates a kernel call inside a guard, such as

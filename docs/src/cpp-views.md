@@ -69,6 +69,33 @@ another `return` of its helper, gives a new array: there the value is a copy.
 To keep the old entries, write `copy(view(v, idx))`. A `push!` onto a viewed
 vector is [refused](cpp-growth.md#One-name-while-it-grows).
 
+Two array arguments of a helper may be one array in its caller. In the portable
+runtime a write to one therefore counts as a write to every other of the same
+element type. It does not where the call passes a new array that nothing else
+holds, such as `zeros(n)` or a local read there for the last time (0.2.241 and
+later):
+
+```@example views
+@kernel fill_bank(x::Vector{Float64}, start::Vector{Float64}, empty_bank::Vector{Float64}) = begin
+    bank = begin
+        bank = copy(empty_bank)
+        s = start
+        for i in eachindex(bank)
+            s = x
+            bank[i] = 1.0
+            bank[i] += s[i]
+        end
+        bank
+    end
+end
+@kernel filled(x::Vector{Float64}) = begin
+    y = sum(fill_bank(x, zeros(length(x)), zeros(length(x))))
+end
+
+source = cpp_source(filled; want = :y, name = :filled, runtime = :portable)
+prepare(filled; want = :y)([1.0, 2.0, 3.0])
+```
+
 ## Views that outlive their parent's name
 
 A view of an array made in a helper, a `let` or a block may be returned from it.
