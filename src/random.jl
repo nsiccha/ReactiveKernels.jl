@@ -32,6 +32,12 @@ end
 # The top 52 bits `m` of a block as `(m + 1/2) / 2^52`: an odd multiple of
 # 2^-53 from 2^-53 to 1 - 2^-53, computed exactly (with 53 bits, `m + 1/2`
 # would round to 2^53 at the largest `m`, giving 1).
+#
+# A program whose floats are `Float32` (`jax_source(...; float_type = Float32)`)
+# reads this uniform with its significand cut to 24 bits,
+# `Float32(u, RoundToZero)`. The cut keeps it below 1 and on its side of 1/2,
+# where rounding to nearest would reach both. A normal reads
+# `_random_signed_uniform` cut in the same way, so neither tail loses digits.
 @inline _random_unit(bits::UInt64) = (Float64(bits >> 12) + 0.5) * 0x1.0p-52
 
 """
@@ -59,7 +65,9 @@ A uniform draw on the open interval (0, 1), a pure function of the 64-bit
 `key` and `counter`: the top 52 bits `m` of one Threefry2x32-20 block give
 `(m + 1/2) / 2^52`, from `2^-53` to `1 - 2^-53`. Every value is exact, so
 native Julia, `cpp_source`, `jax_source` and `js_source` return the same
-`Float64` for the same key and counter.
+`Float64` for the same key and counter. A `jax_source` module with
+`float_type = Float32` returns it cut to 24 significant bits,
+`Float32(u, RoundToZero)`, which is still inside (0, 1).
 
 Different counters under one key, and different keys, give independent draws;
 the same key and counter always give the same draw. A kernel that needs `n`
@@ -76,15 +84,24 @@ end
 """
 random_uniform(key::Integer, counter::Integer) = _random_unit(_random_bits(key, counter))
 
-# The standard normal quantile of `p` in (0, 1): Wichura's Algorithm AS 241
+# A block's uniform `u` by its nearer end of (0, 1): `u` below 1/2, `u - 1`
+# above, both exact. The distance to 1 is then as precise as the distance to 0
+# in a `Float32` program too, which reads it from the block's bits.
+@_record_source function _random_signed_uniform(key, counter)
+    u = random_uniform(key, counter)
+    return ifelse(u < 0.5, u, u - 1.0)
+end
+
+# The standard normal quantile of a uniform `u` in (0, 1), given as
+# `p = _random_signed_uniform(key, counter)`: Wichura's Algorithm AS 241
 # (PPND16; Applied Statistics 37, 477-484, 1988), the algorithm R's `qnorm`
 # uses, with its coefficients as StatsFuns' `_qnorm_ker1`/`_qnorm_ker2` carry
 # them. Each polynomial is written out as separate products and sums, without
 # `muladd`, so a backend that does not contract them into fused multiply-adds
-# rounds every step as native Julia does. Only the tails, `abs(p - 0.5) >
-# 0.425`, call `log` and `sqrt`.
+# rounds every step as native Julia does. `q` is `u - 1/2`, exactly. Only the
+# tails, `abs(q) > 0.425`, call `log` and `sqrt`.
 @_record_source function _random_normal_quantile(p)
-    q = p - 0.5
+    q = ifelse(p < 0, p + 0.5, p - 0.5)
     if abs(q) <= 0.425
         r = 0.180625 - q * q
         numerator = ((((((2509.0809287301226727 * r + 33430.575583588128105) * r +
@@ -97,7 +114,7 @@ random_uniform(key::Integer, counter::Integer) = _random_unit(_random_bits(key, 
             42.313330701600911252) * r + 1.0
         return q * numerator / denominator
     end
-    tail = sqrt(-log(q < 0 ? p : 1.0 - p))
+    tail = sqrt(-log(abs(p)))
     value = if tail <= 5.0
         s = tail - 1.6
         (((((((0.00077454501427834140764 * s + 0.0227238449892691845833) * s +
@@ -141,7 +158,8 @@ with `-ffp-contract=off`; baseline x86-64 has none. The other draws also call
 multiply-adds where the processor has them, so `jax_source` normals agree to
 rounding.
 """
-@_record_source random_normal(key, counter) = _random_normal_quantile(random_uniform(key, counter))
+@_record_source random_normal(key, counter) =
+    _random_normal_quantile(_random_signed_uniform(key, counter))
 
 """
     random_bool(key, counter) -> Bool
@@ -190,6 +208,11 @@ JavaScript give the same index.
     return index
 end
 
+# The fills are comprehensions because each draw reads only its own counter.
+# `jax_source` then maps one draw over the counters, where a loop that stores
+# into an array would run one step per draw (snag jax-random-fills-0bb8b2f6).
+# An empty range would hide a negative count, so each fill checks it.
+
 """
     random_uniforms(key, start, n) -> Vector{Float64}
 
@@ -197,11 +220,8 @@ end
 In `jax_source`, `n` must be known when JAX traces, such as an input's length.
 """
 @_record_source function random_uniforms(key, start, n)
-    values = zeros(n)
-    for i in 1:n
-        values[i] = random_uniform(key, start + (i - 1))
-    end
-    return values
+    n < 0 && throw(ArgumentError("random_uniforms needs a count of at least 0"))
+    return [random_uniform(key, start + (i - 1)) for i in 1:n]
 end
 
 """
@@ -212,11 +232,8 @@ end
 length.
 """
 @_record_source function random_normals(key, start, n)
-    values = zeros(n)
-    for i in 1:n
-        values[i] = random_normal(key, start + (i - 1))
-    end
-    return values
+    n < 0 && throw(ArgumentError("random_normals needs a count of at least 0"))
+    return [random_normal(key, start + (i - 1)) for i in 1:n]
 end
 
 # Gamma(a, 1) for a finite a >= 1 by Marsaglia and Tsang's method ("A simple
@@ -298,9 +315,6 @@ end
 `n` must be known when JAX traces, such as an input's length.
 """
 @_record_source function random_gammas(key, start, n, shape)
-    values = zeros(n)
-    for i in 1:n
-        values[i] = random_gamma(key, start + (i - 1), shape)
-    end
-    return values
+    n < 0 && throw(ArgumentError("random_gammas needs a count of at least 0"))
+    return [random_gamma(key, start + (i - 1), shape) for i in 1:n]
 end

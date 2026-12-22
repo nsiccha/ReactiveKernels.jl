@@ -150,10 +150,9 @@ RK.input_check!(same_width, :x, check_width, :x, :width)
     for i in ([0], [3])
         @test_throws "index outside" RK.flatppl_source(indexed, (; x, i))
     end
-    # Native evaluation skips an invalid read. Reject the unsupported
-    # branch before emitting an unconditional gather.
+    # Native evaluation skips an invalid read. So must the emitted gather.
     @test RK.prepare(guarded)(x, 0, 0.7) == 0.7
-    @test_throws ArgumentError RK.flatppl_source(guarded, (; x, i=0, fallback=0.7))
+    @test occursin("port1[ifelse(", RK.flatppl_source(guarded, (; x, i=0, fallback=0.7)).text)
     @test_throws "empty input" RK.flatppl_source(indexed, (x=Float64[], i=1))
 end
 
@@ -1940,6 +1939,7 @@ end
 @kernel signs(x) = y = sign.(x)
 @kernel bounded(x) = y = x > 0 ? min(x, log_max()) / log_max() : 0.0
 @kernel integer_arm(x, k) = y = x > 0 ? k * x : x
+@kernel integer_offset(x, k) = y = x > 0 ? x - k : x
 
 emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
 
@@ -1986,9 +1986,8 @@ end
 @testset "Arithmetic cannot make an invalid read or an effect safe" begin
     # CONTRIBUTING.md, Lazy branches. FlatPPL ifelse evaluates both operands.
     @test RK.prepare(invalid_read)([2.0], 0) == -Inf
-    for i in (0, 1)
-        @test_throws "lazy branch" emit(invalid_read, (x=[2.0], i=i))
-    end
+    @test_throws BoundsError RK.prepare(invalid_read)([2.0], 2)
+    @test_throws "not proven inside 1:1" emit(invalid_read, (x=[2.0], i=2))
     @test RK.prepare(invalid_call)(false, 0.5) == 0.5
     @test_throws "lazy branch: unsupported call" emit(invalid_call, (flag=false, x=0.5))
 end
@@ -2068,15 +2067,16 @@ end
         "ifelse((0 <= x) && !(x <= 0), 1.0, x * 0.0))\n" *
         "kernel(port1) = kernel_sign1.(port1)"
     @test endswith(emit(signed, (; x=-2.0)).text, "port1, 1.0)))")
-    # Only a literal is known to convert exactly.
-    @test_throws "lazy branch: non-real arithmetic" emit(integer_arm, (x=0.5, k=2))
+    # An integer input stays an integer beside a real, as outside of an arm.
+    @test occursin("port2, 1) * ifelse(", emit(integer_arm, (x=0.5, k=2)).text)
+    @test_throws "lazy branch: non-real arithmetic" emit(integer_offset, (x=0.5, k=2))
 end
 
 @testset "Locals of an arm stay inside it" begin
     F = RK._FlatPPL
     ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
              active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
-             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}())
+             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}())
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
     function read_arm(ex; context=ctx())
         F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
@@ -2105,7 +2105,9 @@ end
             "uninitialized local u" => :(let; u = u; u end),
             "nested assignment" => quote; u = (v = x); u + v end,
             "local conversion of u" => :(let; local u::$(Int); u = x; u end),
-            "lazy branch: deferred expression" => :(let u = xs[1]; u end),
+            "lazy branch: read of an array" => :(let u = x[1]; u end),
+            "not proven inside 1:3" => :(let u = xs[4]; u end),
+            "lazy branch: deferred expression" => :(let u = [x, s][1]; u end),
             "lazy branch: deferred expression" => quote; xs[1] = x; x end,
             "lazy branch: non-scalar operand" => :(let u = xs; x end),
             "lazy branch: unsupported call" => quote; u = error(x); u end,
@@ -2118,6 +2120,404 @@ end
     @test_throws "authored argument x" read_arm(zero_or(Expr(:block, check(typed(Int)), :x)))
     # A check of a value may throw, so an unused arm cannot hold one.
     @test_throws "non-authored check" read_arm(zero_or(Expr(:block, check(isfinite), :x)))
+end
+
+end
+
+module FlatPPLGuardedReadTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel scalar_read(x, i, fallback) = y = i > 0 ? log(x[i]) : fallback
+@kernel real_guard(x, a, i) = y = a > 0.0 ? a * x[i] : a
+# Each arm reads one array at a position outside the other.
+@kernel timeline(x, past) = begin
+    H = length(past)
+    y = plate(1:(H + length(x))) do s
+        s - H >= 1 ? x[s - H] : past[s]
+    end
+end
+@kernel by_group(x, b, g) = begin
+    y = plate(x, g) do xi, k
+        1 <= k <= length(b) ? xi * b[k] : xi
+    end
+end
+@kernel through(x, idx, i) = y = i > 0 ? x[idx[i]]^2 : 0.0
+@kernel by_row(M, r, c) = begin
+    y = plate(r) do i
+        i > 0 ? M[i, c] : 0.0
+    end
+end
+@kernel second_or_first(x) = y = length(x) >= 2 ? x[2] : x[1]
+# The interval of t alone is far wider than 1:T.
+@kernel long_format(R, P) = begin
+    T = div(length(R), P)
+    y = plate(1:length(R)) do i
+        g = div(i - 1, T) + 1
+        t = i - (g - 1) * T
+        t > 1 ? R[(g - 1) * T + t - 1] : R[(P - g) * T + t]
+    end
+end
+@kernel nested_read(x, b, g) = begin
+    y = plate(x, g) do xi, k
+        k > 0 ? (xi > 0 ? log(xi) * b[k] : b[k]) : xi
+    end
+end
+@kernel chase(xs, next) = begin
+    y = scan(xs; init=1) do k, x
+        n = next[k]
+        (n, n)
+    end
+end
+@kernel count_up(xs) = begin
+    y = scan(xs; init=1) do k, x
+        n = k + 1
+        (n, n)
+    end
+end
+
+emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
+native(f, inputs) = RK.prepare(f; want=:y)(values(inputs)...)
+const outside = "is not proven inside"
+
+@testset "A selected read must be inside the array" begin
+    x = [1.0, 2.0]
+    read = emit(scalar_read, (; x, i=2, fallback=0.7))
+    guard = "((0 <= port2) && !(port2 <= 0))"
+    @test occursin("port1[ifelse($guard, port2, 1)]", read.text)
+    @test native(scalar_read, (; x, i=0, fallback=0.7)) == 0.7
+    # Neither the selected arm nor the length changes the source.
+    for (n, i) in ((2, 0), (2, -5), (1, 0), (500, 499))
+        @test emit(scalar_read, (; x=ones(n), i, fallback=0.7)).text == read.text
+    end
+    @test_throws BoundsError native(scalar_read, (; x, i=3, fallback=0.7))
+    @test_throws outside emit(scalar_read, (; x, i=3, fallback=0.7))
+    # The sign of a real parameter is unknown, so its arm can be selected.
+    @test native(real_guard, (; x, a=-0.5, i=0)) == -0.5
+    @test_throws outside emit(real_guard, (; x, a=-0.5, i=0))
+    @test emit(real_guard, (; x, a=-0.5, i=1)).dims == ()
+    # A second index is read under the same condition as the first.
+    @test native(through, (; x, idx=[2, 9], i=1)) == 4.0
+    @test emit(through, (; x, idx=[2, 9], i=1)).text == emit(through, (; x, idx=[9], i=0)).text
+    @test_throws outside emit(through, (; x, idx=[2, 9], i=2))
+    @test emit(second_or_first, (; x)).text == emit(second_or_first, (; x=[1.0])).text
+end
+
+@testset "Every cell proves its own index" begin
+    lines = emit(timeline, (x=[1.0, 2.0, 3.0], past=[0.5, 0.6]))
+    @test lines.dims == (5,)
+    for (n, h) in ((1, 5), (40, 1))
+        other = emit(timeline, (x=ones(n), past=ones(h)))
+        @test (other.text, other.dims) == (lines.text, (n + h,))
+    end
+    d = (x=[1.0, 2.0, 3.0], b=[0.5, 0.6], g=[0, 2, 7])
+    @test native(by_group, d) == [1.0, 1.2, 3.0]
+    @test emit(by_group, d).text == emit(by_group, (x=[1.0], b=[0.5], g=[1])).text
+    @test_throws outside emit(nested_read, d)
+    @test emit(nested_read, (; d..., g=[0, 2, -7])).dims == (3,)
+    M = [1.0 2.0; 3.0 4.0]
+    # The column is shared by all cells, and is read only if one selects it.
+    @test occursin("ifelse(lany(", emit(by_row, (; M, r=[0, 2], c=2)).text)
+    @test native(by_row, (; M, r=[0, 0], c=7)) == [0.0, 0.0]
+    @test emit(by_row, (; M, r=[0, 0], c=7)).text == emit(by_row, (; M, r=[0, 2], c=2)).text
+    @test_throws outside emit(by_row, (; M, r=[0, 3], c=2))
+    @test_throws outside emit(by_row, (; M, r=[0, 2], c=3))
+    @test native(long_format, (R=[1.0, 2.0, 3.0, 4.0], P=2)) == [3.0, 1.0, 1.0, 3.0]
+    @test emit(long_format, (R=ones(4), P=2)).text == emit(long_format, (R=ones(15), P=3)).text
+    @test_throws outside emit(long_format, (R=ones(5), P=2))
+end
+
+@testset "An integer carried by a scan has no known range" begin
+    # The seed says nothing about the later steps.
+    @test_throws BoundsError native(chase, (xs=[1, 2, 3], next=[2, 9]))
+    @test_throws "unverified index" emit(chase, (xs=[1, 2, 3], next=[2, 9]))
+    @test native(count_up, (; xs=[7, 7, 7])) == [2, 3, 4]
+    @test occursin("= (state + 1)", emit(count_up, (; xs=[7, 7, 7])).text)
+end
+
+end
+
+module FlatPPLPatchHistoryTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+# Several patches in one path. Day t writes P contributions and then P new
+# values. A lag reads a seed or an earlier value, at different strides.
+@kernel coupled(w, R, past, K) = begin
+    H = size(past, 1)
+    P = size(past, 2)
+    T = div(length(R), P)
+    G = length(w)
+    width = 2 * P
+    seeds = vec(permutedims(past))
+    path = scan(1:(T * width); init=0.0, history=seeds) do carry, cell, earlier
+        t = div(cell - 1, width) + 1
+        offset = H * P + (t - 1) * width
+        slot = cell - (t - 1) * width
+        g = slot <= P ? slot : slot - P
+        result = slot <= P ?
+            (0.0, sum(w[s] * earlier[s >= t ? (H + t - s - 1) * P + g : offset - s * width + P + g]
+                      for s in 1:min(G, H + t - 1); init=0.0)) :
+            let z = R[(g - 1) * T + t] * sum(K[g, h] * earlier[offset + h] for h in 1:P; init=0.0)
+                (0.0, z < 0.0 ? 0.0 : (z > 5.0 ? 5.0 : z))
+            end
+        (result[1], result[2])
+    end
+    y = plate(1:(T * P)) do i
+        g = div(i - 1, T) + 1
+        t = i - (g - 1) * T
+        path[H * P + (t - 1) * width + P + g]
+    end
+end
+function coupled_loop(w, R, past, K)
+    H, P = size(past)
+    T = div(length(R), P)
+    x = vcat(past, zeros(T, P))
+    for t in 1:T
+        force = [sum(w[s] * x[H+t-s, g] for s in 1:min(length(w), H + t - 1)) for g in 1:P]
+        x[H+t, :] = [clamp(R[(g-1)*T+t] * sum(K[g, :] .* force), 0.0, 5.0) for g in 1:P]
+    end
+    vec(x[H+1:end, :])
+end
+function data(P, T, H, G)
+    (; w=collect(1.0:G) ./ sum(1:G), R=[1.0 + 0.5cos(i) for i in 1:T*P],
+     past=[0.3 + 0.1h + 0.05g for h in 1:H, g in 1:P], K=[g == h ? 0.8 : 0.2 for g in 1:P, h in 1:P])
+end
+
+# The same path with the sum as a statement of its own.
+@kernel alternating(w, R, past) = begin
+    H = size(past, 1)
+    P = size(past, 2)
+    G = length(w)
+    seeds = vec(permutedims(past))
+    path = scan(eachindex(R); init=0.0, history=seeds) do carry, cell, earlier
+        t = div(cell - 1, P) + 1
+        g = cell - (t - 1) * P
+        force = sum(w[s] * earlier[(H + t - s - 1) * P + g] for s in 1:min(G, H + t - 1); init=0.0)
+        (0.0, R[cell] * force)
+    end
+    y = path[H * P + 1:end]
+end
+@kernel wrong_tail(w, x, k) = begin
+    path = scan(x; init=0.0, history=w) do c, v, earlier
+        (0.0, v)
+    end
+    y = path[k + 1:end]
+end
+@kernel left_of_pool(pool, past, g) = begin
+    H = size(past, 1)
+    y = plate(pool, g) do s, k
+        s < 0.0 ? 0.0 : s - sum(log(past[h, k]) for h in 1:H; init=0.0)
+    end
+end
+@kernel block_sum(x, n, first) = begin
+    y = plate(first) do k
+        k > 0 ? sum(log(x[k + j - 1]) for j in 1:n; init=0.0) : 0.0
+    end
+end
+
+@kernel guarded_lag(x, past, k) = begin
+    H = length(past)
+    y = scan(x, eachindex(x); init=0, history=past) do c, v, t, earlier
+        (c, t > k ? v * earlier[H + t - k] : v)
+    end
+end
+@kernel parity(x, i) = begin
+    y = plate(x, i) do a, k
+        isodd(k) ? (isinf(a) ? 0.0 : a) : -a
+    end
+end
+@kernel row_major(M) = y = vec(permutedims(M))
+@kernel by_size(x, M) = y = x[div(length(x), size(M, 2))]
+
+emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y)
+native(k, inputs) = RK.prepare(k; want=:y)(values(inputs)...)
+
+@testset "Reads of a path at computed positions" begin
+    d = data(2, 3, 2, 3)
+    a = emit(coupled, d)
+    @test a.dims == (6,)
+    @test count("scan(", a.text) == 1
+    # One sum over the lags and one over the patches. A local that is used
+    # several times is passed to a function and not written out again.
+    @test count("sum(", a.text) == 2
+    for size in ((2, 3, 2, 3), (3, 5, 1, 2), (1, 4, 3, 6), (4, 12, 2, 1))
+        other = data(size...)
+        @test native(coupled, other) ≈ coupled_loop(values(other)...)
+        b = emit(coupled, other)
+        @test (b.text, b.constants) == (a.text, a.constants)
+        @test b.dims == (size[1] * size[2],)
+    end
+    # Every position is checked against the arrays it reads, here a K that
+    # lacks the second patch.
+    @test emit(coupled, (; d..., R=d.R[1:4])).dims == (4,)
+    @test_throws "is not proven inside 1:1" emit(coupled, (; d..., K=d.K[1:1, :]))
+end
+
+@testset "A guarded lag reads an earlier output or none" begin
+    x, past = [1.0, 1.2, 0.8, 1.1], [0.5]
+    @test native(guarded_lag, (; x, past, k=2)) == [0.5, 1.0, 1.2, 0.8, 1.1 * 1.2]
+    lag = emit(guarded_lag, (; x, past, k=2))
+    @test lag.text == emit(guarded_lag, (; x=ones(9), past=ones(3), k=5)).text
+    @test occursin("state.mem[ifelse(", lag.text)
+    # A lag of zero reads the output of this very step.
+    for k in (0, -1)
+        @test_throws "strictly earlier" emit(guarded_lag, (; x, past, k))
+    end
+end
+
+@testset "A history sum as a statement of its own" begin
+    d = (w=[0.5, 0.3, 0.2], R=[1.1, 0.9, 1.2, 1.0], past=[1.0 2.0; 1.5 2.5])
+    x = vcat(d.past, zeros(2, 2))
+    for t in 1:2, g in 1:2
+        x[2+t, g] = d.R[(t-1)*2+g] * sum(d.w[s] * x[2+t-s, g] for s in 1:min(3, t + 1))
+    end
+    @test native(alternating, d) ≈ [x[3, 1], x[3, 2], x[4, 1], x[4, 2]]
+    a = emit(alternating, d)
+    @test a.dims == (4,)
+    @test a.text == emit(alternating, (w=[1.0], R=ones(9), past=ones(2, 3))).text
+    # A slice may start at an input, but an input is not the prefix length.
+    @test_throws "after the history= prefix" emit(wrong_tail, (w=[1.0], x=[2.0], k=1))
+end
+
+@testset "A sum inside an arm of a cell" begin
+    d = (pool=[3.0, -1.0, 2.0], past=[1.0 2.0; 1.5 2.5], g=[2, 1, 1])
+    @test native(left_of_pool, d) ≈ [3 - log(2) - log(2.5), 0, 2 - log(1.5)]
+    a = emit(left_of_pool, d)
+    @test occursin("log(ifelse(data.active, data.", a.text)
+    @test a.text == emit(left_of_pool, (pool=ones(2), past=ones(3, 4), g=[4, 1])).text
+    # A real condition can select every cell, an integer one is known.
+    @test_throws "not proven inside" emit(left_of_pool, (; d..., g=[2, 3, 1]))
+    b = (x=[1.0, 2.0, 3.0], n=2, first=[2, 0, 1])
+    @test native(block_sum, b) ≈ [log(6), 0, log(2)]
+    @test emit(block_sum, b).text == emit(block_sum, (x=ones(9), n=4, first=[-7, 6])).text
+    @test_throws "not proven inside" emit(block_sum, (; b..., first=[3, 0, 1]))
+end
+
+@testset "Index predicates, row order and sizes" begin
+    d = (x=[1.0, Inf, 2.0, 3.0], i=[1, 3, 2, -1])
+    @test native(parity, d) == [1.0, 0.0, -2.0, 3.0]
+    @test occursin("mod.(", emit(parity, d).text)
+    M = [1.0 2.0 3.0; 4.0 5.0 6.0]
+    @test native(row_major, (; M)) == 1.0:6.0
+    @test emit(row_major, (; M)).dims == (6,)
+    # A quotient of two sizes has no sign to correct and keeps a fixed shape.
+    @test endswith(emit(by_size, (; x=ones(6), M)).text, "port1[div(lengthof(port1), sizeof(port2)[2])]")
+end
+
+end
+
+module FlatPPLFunctionInputTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel direct(x, f) = y = f(x)
+@kernel dotted(x, f) = y = f.(x)
+@kernel only_function(f) = y = f(2.0)
+@kernel typed(x::Float64, f::Function) = y = f(x)
+@kernel cells(x, i, f) = begin
+    y = plate(x, i) do a, k
+        k > 0 ? f(a, k) : 0.0
+    end
+end
+@kernel grid(x, z, f) = begin
+    y = plate(x, reshape(z, 1, :)) do a, b
+        f(a, b)
+    end
+end
+@kernel terms(x, k, f) = begin
+    y = plate(k) do j
+        j > 0 ? sum(f(x[i], j) for i in 1:length(x); init=0.0) : 0.0
+    end
+end
+@kernel steps(x, f) = begin
+    y = scan(x; init=0.0) do s, v
+        h = f(s, v)
+        (h, h)
+    end
+end
+@kernel paths(starts, x, f) = begin
+    y = plate(starts) do a
+        scan(x; init=a) do s, v
+            h = f(s, v)
+            (h, h)
+        end
+    end
+end
+# One series that writes a pressure and then the infections of its own rule.
+@kernel ruled(w, x, past, infect) = begin
+    H = length(past)
+    G = length(w)
+    path = scan(x, eachindex(x); init=0.0, history=past) do total, rate, t, earlier
+        pressure = rate * sum(w[s] * earlier[H + t - s] for s in 1:min(G, H + t - 1); init=0.0)
+        new = infect(pressure, total, t)
+        (total + new, new)
+    end
+    y = path[H + 1:end]
+end
+call_twice(f, x) = f(f(x))
+@kernel passed_on(x, f) = y = call_twice(f, x)
+@kernel mapping(x, f) = y = map(f, x)
+
+double(a) = 2.0 * a
+power(a, k) = log(a) * k
+decay(s, v) = s * exp(-0.1) + v
+saturate(pressure, total, t) = pressure * exp(-0.1 * total) + 0.01 * t
+integers_only(a::Int) = 2.0
+captured(c) = a -> c * a
+
+emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y)
+native(k, inputs) = RK.prepare(k; want=:y)(values(inputs)...)
+
+@testset "A function input is translated where the kernel calls it" begin
+    a = emit(direct, (x=1.5, f=double))
+    @test a.inputs == [:x]
+    @test a((; x="point.x")) == "kernel(point.x)"
+    @test !occursin("port2", a.text)
+    @test last.(a.constants) == [2.0]
+    # The text belongs to the function. A function of Julia needs no body.
+    @test emit(direct, (x=1.5, f=exp)).text == "kernel(port1) = exp(port1)"
+    @test emit(direct, (x=1.5, f=x -> x * x)).text != a.text
+    @test emit(typed, (x=1.5, f=double)).text == a.text
+    @test emit(dotted, (x=[1.0, 2.0], f=double)).dims == (2,)
+    # The call selects a method by the argument types, as in Julia.
+    @test emit(direct, (x=[1.5, 2.0], f=v -> sum(v))).text == "kernel(port1) = sum(port1)"
+    @test isempty(emit(only_function, (; f=double)).inputs)
+    @test count("kernel_helper", emit(passed_on, (x=1.5, f=double)).text) == 4
+    helper = RK.compile_helper(:(shift(x) = x + offset); mod=@__MODULE__, bindings=(; offset=0.5))
+    @test last.(emit(direct, (x=1.5, f=helper)).constants) == [0.5]
+end
+
+@testset "Loops, branches and sums pass a function through" begin
+    x = [1.0, 2.0, 0.5]
+    cases = ((cells, (; x, i=[2, 0, 1], f=power), [2log(1.0), 0.0, log(0.5)]),
+             (terms, (; x, k=[2, 0], f=power), [0.0, 0.0]),
+             (steps, (; x, f=decay), accumulate((s, v) -> s * exp(-0.1) + v, x; init=0.0)))
+    for (k, d, expected) in cases
+        @test native(k, d) ≈ expected atol=1e-15
+        source = emit(k, d)
+        @test source.dims == (length(expected),)
+        @test source.inputs == collect(filter(!=(:f), keys(d)))
+    end
+    @test emit(grid, (; x, z=[1.0, 2.0], f=decay)).dims == (3, 2)
+    @test emit(paths, (; starts=[1.0, 2.0], x, f=decay)).dims == (6,)
+    d = (w=[0.6, 0.4], x=x, past=[1.0, 2.0], infect=saturate)
+    a = emit(ruled, d)
+    @test a.inputs == [:w, :x, :past]
+    @test a.text == emit(ruled, (; w=ones(4), x=ones(9), past=[1.0], infect=saturate)).text
+    @test a.text != emit(ruled, (; d..., infect=(p, total, t) -> p)).text
+end
+
+@testset "A function without a translation is refused by name" begin
+    @test_throws "no source for integers_only" emit(direct, (x=1.5, f=integers_only))
+    @test_throws "holds captured values" emit(direct, (x=1.5, f=captured(2.0)))
+    @test_throws "non-numeric arguments to map" emit(mapping, (x=[1.0, 2.0], f=double))
 end
 
 end
@@ -2398,7 +2798,11 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
     @test_throws "strictly earlier" emit(unverified, (; d.x, past=[1.0]))
     # h+t permits a read at zero. Never pad an out-of-domain access.
     @test_throws "history=" emit(unsafe_sum, d)
-    @test_throws "lazy branch" emit(guarded, (; d.x, d.past))
+    # Index t+1 is the first seed's successor. With one seed it is the output
+    # that this step computes.
+    @test RK.prepare(guarded; want=:y)(d.x, d.past) == [1.3, 2.4, 2.4, 2.4, 2.4, 2.4]
+    @test emit(guarded, (; d.x, d.past)).dims == (6,)
+    @test_throws "strictly earlier" emit(guarded, (; d.x, past=[1.3]))
     @test_throws "empty input" emit(weighted, merge(d, (; past=Float64[])))
     @test_throws "empty input" emit(weighted, merge(d, (; x=Float64[])))
 end
