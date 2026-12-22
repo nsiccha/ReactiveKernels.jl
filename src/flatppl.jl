@@ -307,8 +307,8 @@ function argument_type(x::Term)
     isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
     x.julia_type
 end
-function helper!(ctx, f, args; whole=false)
-    types = Tuple(whole ? argument_type(x) : x.element for x in args)
+function helper!(ctx, f, args)
+    types = Tuple(argument_type(x) for x in args)
     key = (f, types)
     key in ctx.active && unsupported("recursive helper $f")
     source = helper_source(f, types)
@@ -316,15 +316,12 @@ function helper!(ctx, f, args; whole=false)
     length(names) == length(args) || unsupported("helper arity")
     length(source) >= 7 && !isempty(source[7]) && unsupported("helper keywords")
     length(source) >= 9 && !isempty(source[9]) && unsupported("helper defaults")
-    formals = whole ? args : [Term("arg$i", x.element) for (i,x) in enumerate(args)]
     push!(ctx.active, key)
-    result = try
-        expr!(ctx, body, Dict{Symbol,Any}(zip(names, formals)), mod, (;))
+    try
+        expr!(ctx, body, Dict{Symbol,Any}(zip(names, args)), mod, (;))
     finally
         pop!(ctx.active)
     end
-    whole && return result
-    scalar_helper!(ctx, formals, args, result)
 end
 
 function scalar_helper!(ctx, formals, args, result)
@@ -497,7 +494,7 @@ function call!(ctx, f, args; broadcast=false)
         end
         f === RK.rk_cholesky_lower && unsupported(
             "lower Cholesky requires lower-triangle semantics and invalid-pivot checks")
-        return helper!(ctx, f, args; whole=true)
+        return helper!(ctx, f, args)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
     if f === cumsum && !broadcast && length(args) == 1
@@ -574,13 +571,13 @@ function call!(ctx, f, args; broadcast=false)
     all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
     if !broadcast && any(x -> x.n !== nothing && !x.mapped, args)
         any(x -> x.mapped, args) && unsupported("mixed vector and cell call to $f")
-        return helper!(ctx, f, args; whole=true)
+        return helper!(ctx, f, args)
     end
-    result = scalar!(ctx, f, args)
+    result = scalar!(ctx, f, args; broadcast)
     mapped(result, any(x -> x.mapped, args))
 end
 
-function scalar!(ctx, f, args)
+function scalar!(ctx, f, args; broadcast=false)
     n = axis(args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
@@ -640,7 +637,12 @@ function scalar!(ctx, f, args)
     elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt, log) && only(args).element === Float64
         return Term("$f$dot($(only(args)))", Float64, n)
     end
-    helper!(ctx, f, args)
+    # A dotted call selects the scalar method, even if the package also
+    # translates a whole-vector method. Undotted calls tried the hook in call!.
+    formals = [Term("arg$i", x.element) for (i,x) in enumerate(args)]
+    result = broadcast ? _flatppl_function_call(ctx, f, formals) : nothing
+    result === nothing && (result = helper!(ctx, f, formals))
+    scalar_helper!(ctx, formals, args, result)
 end
 
 # A deferred child call is a let with argument bindings, checks, and
@@ -1412,6 +1414,17 @@ name when no value inputs remain.
 For example, with inputs `(:x, :group)` in that order, the call
 `src((group="bound.group", x="point.x"))` returns the expression
 `"kernel(point.x, bound.group)"`.
+
+A package can specialize `ReactiveKernels._flatppl_function_call(ctx, ::typeof(f), args)`
+for a function it owns. The call `f(x)` passes the original argument, which
+can be a whole vector. A broadcast `f.(x)` over a real vector passes a scalar
+term. For a logistic function, for example, set `x = only(args)` and return
+`ReactiveKernels._FlatPPL.Term("invlogit(\$x)", Float64)` for a `Float64` term
+with `x.n === nothing`. ReactiveKernels checks the lengths and broadcasts the
+helper. Return `nothing` to translate the selected Julia method from its source.
+Check derivatives where the function saturates. A target that computes the
+derivative from the rounded value of `invlogit(40.0)` can give zero where
+Julia gives about `4.25e-18`.
 
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
