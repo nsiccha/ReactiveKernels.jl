@@ -24,6 +24,9 @@ padded leading square blocks are supported. `diag(L)` reads the diagonal.
 Data-only factorizations and solves run in `prepare_data`. Arithmetic follows
 the module's `float_type`.
 
+[Factorizations that report failure](dense-linear-algebra.md) return a Boolean
+instead of running a check.
+
 Use `LowerTriangular(A) \ b` or `UpperTriangular(A) \ b` with a square
 matrix and a vector or matrix right-hand side. Only the selected triangle
 contributes. `norm(v)` computes a real vector's Euclidean norm with scaling

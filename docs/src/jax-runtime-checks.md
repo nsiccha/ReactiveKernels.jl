@@ -15,7 +15,7 @@ call through JAX's Python dispatch path.
 ## Checks only on request
 
 A check in a loop can cost more than the arithmetic around it. With
-`runtime_checks = :debug_check` (0.2.247 and later) each check is a
+`runtime_checks = :debug_check` (0.2.250 and later) each check is a
 `checkify.debug_check`. `jax.jit` and `jax.vmap` of a module function then
 compile as if the program had no checks, and a failed one goes unnoticed:
 an index out of range reads another entry, as in any JAX program.

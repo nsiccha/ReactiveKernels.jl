@@ -159,4 +159,4 @@ The elements of a comprehension over one range or vector may be tuples or
 named tuples of numbers and vectors, `terms = [pair(x) for x in xs]` for a
 kernel `pair` with several results. They are held as one array per field, so a
 vector field has the same length in every element. Such a range cannot end at
-data (0.2.247 and later).
+data (0.2.250 and later).

@@ -1,7 +1,8 @@
 # Dense linear algebra in emitted C++, with Julia's semantics:
 #
 # - the portable runtime calls Eigen for `rk_cholesky_lower` (and PPL's
-#   `_cholesky_lower`), `LowerTriangular(A)` / `UpperTriangular(A)` and their
+#   `_cholesky_lower`), `rk_try_cholesky_lower`, `rk_try_triangular_solve`,
+#   `LowerTriangular(A)` / `UpperTriangular(A)` and their
 #   solves `\` (also with a transposed factor), `Symmetric(A)`, unpivoted
 #   `qr(A)` with `F.Q`, `F.R`, `Matrix(F.Q)` and `Q, R = F`, and `eigen` /
 #   `eigvals` of a `Symmetric` matrix (`rk_cpp::linalg_*`, below);
@@ -116,6 +117,8 @@ end
 
 function _cpp_linalg_call(ctx, f, args)
     (f === rk_cholesky_lower || f === _cholesky_lower) && return _cpp_cholesky(ctx, f, args)
+    f === rk_try_cholesky_lower && return _cpp_try_cholesky(ctx, args)
+    f === rk_try_triangular_solve && return _cpp_triangular_solve(ctx, f, args)
     (f === LowerTriangular || f === UpperTriangular) && return _cpp_triangle(ctx, f, args)
     f === Symmetric && return _cpp_symmetric(ctx, args)
     f === (\) && return _cpp_left_division(ctx, args)
@@ -150,6 +153,18 @@ function _cpp_cholesky(ctx, f, args)
     T = _cpp_linalg_type(ctx, f, A.T, (n == 1 ? () : (_cpp_value(ctx, args[2]).T,))...)
     E = _cpp_linalg_element(ctx, f, eltype(T))
     _cpp_linalg_bind(ctx, :factor, "rk_cpp::linalg_cholesky<$E>(rk_context, $(A.code), $failure)", T)
+end
+
+# `rk_try_cholesky_lower(A)`: the same factor beside whether every pivot was
+# positive. A failed one sets no status; a non-square matrix is status 1.
+function _cpp_try_cholesky(ctx, args)
+    f = rk_try_cholesky_lower
+    length(args) == 1 || _cpp_error(ctx, "`", f, "` takes one matrix")
+    _cpp_linalg!(ctx, f)
+    A = _cpp_linalg_matrix(ctx, f, only(args))
+    T = _cpp_linalg_type(ctx, f, A.T)
+    E = _cpp_linalg_element(ctx, f, eltype(fieldtype(T, 1)))
+    _cpp_linalg_bind(ctx, :factor, "rk_cpp::linalg_try_cholesky<$E>(rk_context, $(A.code))", T)
 end
 
 # `LowerTriangular(A)` and `UpperTriangular(A)` of a square matrix (status 1,
@@ -192,29 +207,37 @@ end
 # element type.
 function _cpp_left_division(ctx, args)
     length(args) == 2 || return nothing
-    l, b = args
+    l = first(args)
     l isa _CppTransposedMatrix || (l isa _CppValue && l.T <: AbstractMatrix) || return nothing
+    _cpp_triangular_solve(ctx, \, args)
+end
+
+# The solve of `L \ b` and of `rk_try_triangular_solve(L, b)`, which returns
+# whether the diagonal has no zero or NaN beside the solution, with no status.
+function _cpp_triangular_solve(ctx, f, args)
+    length(args) == 2 || _cpp_error(ctx, "`", f, "` takes a triangular matrix and a right-hand side")
+    l, b = args
     stored = l isa _CppTransposedMatrix ? l.matrix : l
     factor = l isa _CppTransposedMatrix ? _cpp_transposed_type(l) :
              l isa _CppValue ? l.T : Core.Typeof(l)
     stored isa _CppValue && _cpp_is_triangular(stored.T) || _cpp_error(ctx,
-        "`\\` is translated with a `LowerTriangular` or `UpperTriangular` matrix, or its ",
+        "`", f, "` is translated with a `LowerTriangular` or `UpperTriangular` matrix, or its ",
         "transpose, on the left; got ", factor)
-    _cpp_linalg!(ctx, \)
+    _cpp_linalg!(ctx, f)
     B = _cpp_value(ctx, b)
     (_cpp_is_vector(B) || _cpp_is_matrix(B)) && !(B.T <: AbstractRange) &&
         eltype(B.T) in _CPP_REAL_ELEMENTS || _cpp_error(ctx,
-        "`\\` is translated for a vector or matrix of Float64, Float32, Int64 or Int32 on the right; got ", B.T)
+        "`", f, "` is translated for a vector or matrix of Float64, Float32, Int64 or Int32 on the right; got ", B.T)
     eltype(stored.T) in _CPP_REAL_ELEMENTS || _cpp_error(ctx,
-        "`\\` is translated for a factor of Float64, Float32, Int64 or Int32; got ", stored.T)
-    T = _cpp_linalg_type(ctx, \, factor, B.T)
-    E = _cpp_linalg_element(ctx, \, eltype(T))
+        "`", f, "` is translated for a factor of Float64, Float32, Int64 or Int32; got ", stored.T)
+    T = _cpp_linalg_type(ctx, f, factor, B.T)
+    E = _cpp_linalg_element(ctx, f, eltype(f === (\) ? T : fieldtype(T, 1)))
     L = _cpp_matrix_operand!(ctx, stored)
     B = _cpp_matrix_operand!(ctx, B)
     uplo = stored.T <: LowerTriangular ? "Eigen::Lower" : "Eigen::Upper"
     transposed = l isa _CppTransposedMatrix ? "true" : "false"
-    kind = _cpp_is_vector(B) ? "vector" : "matrix"
-    _cpp_linalg_bind(ctx, :solution, "rk_cpp::linalg_solve_$kind<$E, $uplo, $transposed>(rk_context, " *
+    operation = (f === (\) ? "linalg_solve_" : "linalg_try_solve_") * (_cpp_is_vector(B) ? "vector" : "matrix")
+    _cpp_linalg_bind(ctx, :solution, "rk_cpp::$operation<$E, $uplo, $transposed>(rk_context, " *
                      "$(L.code), $(B.code))", T)
 end
 
@@ -471,21 +494,41 @@ template<class T, class A> matrix<T> linalg_symmetric(context& ctx, const A& a, 
 }
 // The lower Cholesky factor of the symmetric matrix `a`'s lower triangle
 // gives, in R arithmetic: Eigen's LLT in place on a copy of that triangle.
-// A non-square `a` is status 1. A failed pivot, and a NaN one Eigen's test
-// lets through, is `failure`, as Julia checks the factor's diagonal.
-template<class R, class A> matrix<R> linalg_cholesky(context& ctx, const A& a, int failure) {
+// `ok` is false for a failed pivot, and for a NaN one Eigen's test lets
+// through, as Julia checks the factor's diagonal. A non-square `a` is status 1.
+template<class R, class A> matrix<R> linalg_cholesky_factor(context& ctx, const A& a, bool& ok) {
+  ok = false;
   if (RK_CPP_UNLIKELY(ctx.error)) return {};
   if (RK_CPP_UNLIKELY(a.rows != a.cols)) { ctx.error = 1; return {}; }
   auto l = linalg_matrix<R>(ctx, a, 1);
   if (RK_CPP_UNLIKELY(ctx.error)) return {};
   const int64_t n = a.rows;
+  ok = true;
   if (n == 0) return l;
   Eigen::Map<eigen_matrix<R>> storage(l.data, n, n);
   Eigen::LLT<Eigen::Ref<eigen_matrix<R>>, Eigen::Lower> factor(storage);
-  if (RK_CPP_UNLIKELY(factor.info() != Eigen::Success)) { ctx.error = failure; return {}; }
-  for (int64_t j = 0; j < n; ++j)
-    if (RK_CPP_UNLIKELY(!(l.data[j * n + j] > 0))) { ctx.error = failure; return {}; }
+  ok = factor.info() == Eigen::Success;
+  for (int64_t j = 0; ok && j < n; ++j) ok = l.data[j * n + j] > 0;
   return l;
+}
+// `rk_cholesky_lower(a)`: a failed pivot is the status `failure`.
+template<class R, class A> matrix<R> linalg_cholesky(context& ctx, const A& a, int failure) {
+  bool ok = false;
+  auto l = linalg_cholesky_factor<R>(ctx, a, ok);
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (RK_CPP_UNLIKELY(!ok)) { ctx.error = failure; return {}; }
+  return l;
+}
+// `rk_try_cholesky_lower(a)`: the factor and whether it exists. After a
+// failed pivot its lower triangle is NaN, never the partial factor.
+template<class R, class A> std::tuple<matrix<R>, bool> linalg_try_cholesky(context& ctx, const A& a) {
+  bool ok = false;
+  auto l = linalg_cholesky_factor<R>(ctx, a, ok);
+  if (RK_CPP_UNLIKELY(ctx.error)) return {};
+  if (!ok)
+    for (int64_t j = 0; j < l.cols; ++j)
+      for (int64_t i = j; i < l.rows; ++i) l.data[j * l.rows + i] = std::numeric_limits<R>::quiet_NaN();
+  return std::make_tuple(l, ok);
 }
 // Solves in place with the triangle `UpLo` of the stored factor `l`, or with
 // its transpose, whose triangle is the other one.
@@ -509,16 +552,28 @@ template<class R, unsigned UpLo, bool Transposed, class L, class B> void linalg_
 }
 // Julia checks the right-hand side's rows (status 1, DimensionMismatch),
 // then each diagonal entry (status 4, SingularException), before it solves.
-template<class L> bool linalg_triangular_valid(context& ctx, const L& l, int64_t rows) {
-  const int64_t n = l.rows;
-  if (RK_CPP_UNLIKELY(l.cols != n || rows != n)) { ctx.error = 1; return false; }
-  for (int64_t i = 0; i < n; ++i)
-    if (RK_CPP_UNLIKELY(l.data[i * n + i] == 0)) { ctx.error = 4; return false; }
+template<class L> bool linalg_triangular_shape(context& ctx, const L& l, int64_t rows) {
+  if (RK_CPP_UNLIKELY(ctx.error)) return false;
+  if (RK_CPP_UNLIKELY(l.cols != l.rows || rows != l.rows)) { ctx.error = 1; return false; }
   return true;
 }
+template<class L> bool linalg_triangular_valid(context& ctx, const L& l, int64_t rows) {
+  if (!linalg_triangular_shape(ctx, l, rows)) return false;
+  for (int64_t i = 0; i < l.rows; ++i)
+    if (RK_CPP_UNLIKELY(l.data[i * l.rows + i] == 0)) { ctx.error = 4; return false; }
+  return true;
+}
+// `rk_try_triangular_solve`'s success: no diagonal entry is zero or NaN.
+template<class L> bool linalg_triangular_regular(const L& l) {
+  for (int64_t i = 0; i < l.rows; ++i) {
+    const auto pivot = l.data[i * l.rows + i];
+    if (!(pivot > 0 || pivot < 0)) return false;
+  }
+  return true;
+}
+// The solution of a system whose shape and diagonal are checked.
 template<class R, unsigned UpLo, bool Transposed, class L, class B>
-array<R> linalg_solve_vector(context& ctx, const L& l, const B& b) {
-  if (ctx.error || !linalg_triangular_valid(ctx, l, b.n)) return {nullptr, 0};
+array<R> linalg_solved_vector(context& ctx, const L& l, const B& b) {
   auto x = filled<R>(ctx, b.n, R{});
   if (RK_CPP_UNLIKELY(ctx.error)) return {nullptr, 0};
   for (int64_t i = 0; i < b.n; ++i) x.data[i] = static_cast<R>(b.data[i]);
@@ -528,14 +583,38 @@ array<R> linalg_solve_vector(context& ctx, const L& l, const B& b) {
   return ctx.error ? array<R>{nullptr, 0} : x;
 }
 template<class R, unsigned UpLo, bool Transposed, class L, class B>
-matrix<R> linalg_solve_matrix(context& ctx, const L& l, const B& b) {
-  if (ctx.error || !linalg_triangular_valid(ctx, l, b.rows)) return {};
+matrix<R> linalg_solved_matrix(context& ctx, const L& l, const B& b) {
   auto x = linalg_matrix<R>(ctx, b, 0);
   if (RK_CPP_UNLIKELY(ctx.error)) return {};
   if (b.rows * b.cols == 0) return x;
   Eigen::Map<eigen_matrix<R>> rhs(x.data, b.rows, b.cols);
   linalg_triangular_solve<R, UpLo, Transposed>(ctx, l, rhs);
   return ctx.error ? matrix<R>{} : x;
+}
+template<class R, unsigned UpLo, bool Transposed, class L, class B>
+array<R> linalg_solve_vector(context& ctx, const L& l, const B& b) {
+  if (!linalg_triangular_valid(ctx, l, b.n)) return {nullptr, 0};
+  return linalg_solved_vector<R, UpLo, Transposed>(ctx, l, b);
+}
+template<class R, unsigned UpLo, bool Transposed, class L, class B>
+matrix<R> linalg_solve_matrix(context& ctx, const L& l, const B& b) {
+  if (!linalg_triangular_valid(ctx, l, b.rows)) return {};
+  return linalg_solved_matrix<R, UpLo, Transposed>(ctx, l, b);
+}
+// `rk_try_triangular_solve(l, b)`: NaN and false where the solve has no value.
+template<class R, unsigned UpLo, bool Transposed, class L, class B>
+std::tuple<array<R>, bool> linalg_try_solve_vector(context& ctx, const L& l, const B& b) {
+  if (!linalg_triangular_shape(ctx, l, b.n)) return {};
+  if (!linalg_triangular_regular(l))
+    return std::make_tuple(filled<R>(ctx, b.n, std::numeric_limits<R>::quiet_NaN()), false);
+  return std::make_tuple(linalg_solved_vector<R, UpLo, Transposed>(ctx, l, b), true);
+}
+template<class R, unsigned UpLo, bool Transposed, class L, class B>
+std::tuple<matrix<R>, bool> linalg_try_solve_matrix(context& ctx, const L& l, const B& b) {
+  if (!linalg_triangular_shape(ctx, l, b.rows)) return {};
+  if (!linalg_triangular_regular(l))
+    return std::make_tuple(filled_matrix<R>(ctx, b.rows, b.cols, std::numeric_limits<R>::quiet_NaN()), false);
+  return std::make_tuple(linalg_solved_matrix<R, UpLo, Transposed>(ctx, l, b), true);
 }
 // `qr(a)` as its thin factors (Q, R): Householder QR in place on a copy of
 // `a`, with LAPACK's reflector signs, Q's first min(m, n) columns and the

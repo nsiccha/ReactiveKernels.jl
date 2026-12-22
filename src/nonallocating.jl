@@ -232,6 +232,41 @@ function _nonalloc_destination_op(f::typeof(LinearAlgebra.cholesky), types)
     f
 end
 
+"""
+A solve, `A \\ b` or `X / A`, with a guarded destination. The in-place layer's
+raw `\\` and `/` need a cache that already has the result's shape, and factor
+every matrix with `lu`. This step returns the ordinary result when the cache
+does not fit, and solves with a triangular matrix in the cache, with no
+factorization or copy of the matrix.
+"""
+struct _SolveStep{F}
+    f::F
+end
+@inline (op::_SolveStep)(A, B) = op.f(A, B)
+
+# The solves LinearAlgebra computes in their result's own storage: a
+# triangular matrix over strided storage (`transpose(L)` of a lower one is an
+# upper one over a transpose), and a strided right-hand side.
+const _StridedStorage{T} = Union{StridedMatrix{T},
+    LinearAlgebra.AdjOrTrans{T,<:StridedMatrix{T}}}
+const _StridedTriangular{T<:LinearAlgebra.BlasFloat} = Union{
+    LinearAlgebra.LowerTriangular{T,<:_StridedStorage{T}},
+    LinearAlgebra.UnitLowerTriangular{T,<:_StridedStorage{T}},
+    LinearAlgebra.UpperTriangular{T,<:_StridedStorage{T}},
+    LinearAlgebra.UnitUpperTriangular{T,<:_StridedStorage{T}}}
+const _StridedRightHandSide{T<:LinearAlgebra.BlasFloat} =
+    Union{StridedVector{T},_StridedStorage{T}}
+
+_triangular_solve(::typeof(\), A, B) = A <: _StridedTriangular && B <: _StridedRightHandSide
+_triangular_solve(::typeof(/), B, A) =
+    A <: _StridedTriangular && B <: _StridedStorage{<:LinearAlgebra.BlasFloat}
+
+const _SolveOperand = Union{AbstractVecOrMat,LinearAlgebra.Factorization}
+function _nonalloc_destination_op(f::Union{typeof(\),typeof(/)}, types)
+    length(types) == 2 && all(t -> t isa Type && t <: _SolveOperand, types) || return f
+    _SolveStep(f)
+end
+
 # LinearAlgebra computes a dense row product by wrapping a matrix-vector
 # product. The wrapper borrows its parent vector's storage. The product is the
 # native body's (`_native_mul`), Base's value without `gemv!` (core.jl).
@@ -937,7 +972,7 @@ _StepProgram(ops, caches, cache_apply) =
 # cost a gather per call and a scatter in the reverse pass, and left the seeds
 # models' non-allocating gradients 3-5 % slower than the ordinary ones.
 _nonalloc_fresh_step(op) = false
-_nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,
+_nonalloc_fresh_step(::Union{_MaterializeStep,_GatherStep,_MatMulStep,_SolveStep,
                              _ConcatenateStep,_FillConstructorStep,
                              _RowReduceStep,_AccumulateStep,_LogSumExpPass,
                              _SweepStep,_CollectStep}) = true
@@ -1643,10 +1678,14 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
        T isa DataType && isconcretetype(T) && T <: Array
         return (_emit_step!(ctx, _MaterializeStep(), T, args...), T)
     end
-    # The in-place layer's `\` and `/` coverage shares `mul!`'s pre-sized
-    # destination convention; without a guarded step, keep the whole-recipe
-    # fallback rather than risking a stale destination on a shape change.
-    (f === Base.:\ || f === Base.:/) && return nothing
+    # A triangular solve fills its buffer with the values of the authored call.
+    # The in-place layer solves any other matrix through `lu`, where `\` may
+    # choose another factorization, so those keep the whole-recipe fallback.
+    if f === Base.:\ || f === Base.:/
+        dest_op isa _SolveStep && _triangular_solve(f, types...) &&
+            _nonalloc_destination(ctx.cache_apply, dest_op, T, types) || return nothing
+        return (_emit_step!(ctx, dest_op, T, args...), T)
+    end
     _nonalloc_destination(ctx.cache_apply, f, T, types) &&
         return (_emit_step!(ctx, f, T, args...), T)
     # A `@traceable` helper decomposes as its recorded source over these

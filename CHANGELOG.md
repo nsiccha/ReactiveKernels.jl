@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.247
+## 0.2.250
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -86,6 +86,47 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.249
+
+- A solve with a triangular matrix allocates nothing once a
+  `prepare_nonallocating` kernel is warm: `L \ z`, `transpose(L) \ z`,
+  `L' \ z`, `X / L` and the same inside a larger expression, for a lower or
+  upper matrix over dense storage.
+- `L \ z` as a statement of its own in such a kernel gives the values of the
+  ordinary kernel. It copied and `lu`-factored the triangular matrix on every
+  call. Where `lu` exchanges rows, because entries below the diagonal are larger
+  than those on it, the result lost accuracy: a relative error of 2e-3 instead
+  of 4e-16 for one 20 × 20 matrix. Enzyme could not differentiate that
+  factorization.
+- Any `\` or `/` in a `prepare_nonallocating` or
+  `prepare_reactive_nonallocating` kernel accepts operands of a new size, as
+  other operations do. A solve that was a statement of its own raised a
+  `DimensionMismatch`.
+
+## 0.2.248
+
+- `rk_try_cholesky_lower(A)` returns `(L, ok)` and
+  `rk_try_triangular_solve(T, b)` returns `(x, ok)`: a Cholesky factorization
+  and a triangular solve whose failure is a value a kernel reads instead of an
+  error. `ok` and what the arrays hold after a failure (NaN in `L`'s lower
+  triangle and in all of `x`) are the same natively, in `jax_source`, in the
+  portable `cpp_source` runtime and in WebAssembly. Under `jax.vmap` a matrix
+  that fails changes no other lane. A solve with a failed factor reports
+  `false` too. Where they succeed they give the values and ordinary derivatives
+  of `rk_cholesky_lower` and `\`, which keep throwing.
+
+## 0.2.247
+
+- `jax_source` loses no write that a `compile_helper` function makes to an
+  array argument. With `bump(w, x)` built by `compile_helper` and writing
+  `w[s] += x * s`, a caller that read `w` after `bump(w, x)` got the array as it
+  was before the call. It now reads the written array, also after calls in a
+  loop or a branch, through another helper, with defaults or keywords, and in
+  `prepare_data`, as native execution and `@traceable` functions do.
+- A loop in a `compile_helper` function that copies a row or block into an array
+  the function allocated becomes one block copy in `jax_source`, as in a
+  `@traceable` function. It wrote one element per step.
 
 ## 0.2.246
 

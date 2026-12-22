@@ -13620,7 +13620,9 @@ destination-passing steps where the captured expression allows: lazy wrappers
 and isbits-valued calls run inline, broadcast materializations, `vcat`, range
 `getindex`, and `zeros`/`ones` reuse typed destination buffers, and every
 other resolved call with a registered `apply!!` method (e.g. `mul!`-backed
-`*`) becomes its own cache step. A call through a HAVE port whose static type
+`*`) becomes its own cache step. A solve with a triangular matrix over dense
+storage (`L \\ z`, `transpose(L) \\ z`, `X / L`) fills its buffer without
+copying or factoring the matrix. A call through a HAVE port whose static type
 is a singleton function type (`f::typeof(g)`, or an exemplar or bound value
 `g`) is the call `g(...)`, and takes the step that call takes; a call through
 any other port, such as a closure with captures, runs as one operation. Source
