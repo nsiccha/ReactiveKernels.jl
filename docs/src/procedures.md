@@ -145,8 +145,8 @@ results[3]
 
 Each item takes its own number of steps. `failures` holds 0 for an item that succeeded, a position in `error_sites(trajectory)` for a failure the method states, and a negative number when an array operation failed: -1 means that the storage ran out, so measure with the largest inputs.
 
-On a GPU, load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true`. Its elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing.
+On a GPU, load KernelAbstractions and the package of the device, pass `to = CuArray` to `prepare_device`, and give `launch!` arrays of the device. `DeviceGradient(density, data...)` supplies an open call with the value and the gradient of a density, which Enzyme takes inside the kernel. It needs `derivatives = true`. Its elementwise expressions over the parameters and the data are computed where they are read, so the gradient allocates nothing. If a method replaces slices in a loop, prepare `update_in_place(procedure)`: for 40,000 chains on an RTX 5060 Ti, a NUTS subtree of up to 32 leaves then took 10 ms instead of 35 ms.
 
-A gradient can also be made between the kernels, for all items at once: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item.
+A gradient can also be made between the kernels, for all items at once: `prepare_device(cut_at(procedure, :slope), items, supply, inputs...)` measures one run with `supply`, and `launch!` then takes a function that fills the gradients of every waiting item. All items stop and start again for each gradient, so use it when the gradient cannot be taken inside: an HMC transition of up to 20 steps took 52 ms that way and 3 ms with `DeviceGradient`.
 
 The [reference page](procedures-api.md) lists every step and function.
