@@ -461,3 +461,16 @@ end
     end
     @test D == [0.5, 0.25]
 end
+
+# The walks that find these stores recurse as deep as an expression nests. In a
+# kernel of thousands of operations they may not hold the operation table in
+# every frame: preparing its gradient ran out of stack.
+@testset "stores are found in deep expressions of a large kernel" begin
+    ops = ntuple(identity, Val(3000))
+    nested(leaf) = foldl((inner, _) -> Expr(:call, :f, inner), 1:1000; init = leaf)
+    step = ReactiveKernels._step_call(2999, :x)
+    body = Expr(:block, :(y = $(nested(step))), :(z = $(nested(:y))), nested(:(z[1] = 1.0)))
+    buffers = ReactiveKernels._ad_na_buffers(body, length(ops))
+    @test buffers == Dict(:y => Set([2999]), :z => Set([2999]))
+    @test ReactiveKernels._ad_na_stored!(Set{Int}(), buffers, body, ops) == Set([2999])
+end

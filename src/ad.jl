@@ -906,18 +906,23 @@ _ad_na_trial_slots(slots::_ADNASlots) =
 # over all its assignments whatever their order: a step's own result, and for
 # any other value those of everything its expression reads. A local bound in the
 # arms of a branch, or to an entry of a tuple of arrays, reaches every one.
-function _ad_na_buffers(body, ops::Tuple)
+#
+# These walks recurse as deep as the program's expressions nest. They take the
+# number of operations, or loop over the arguments: a closure over the
+# operation table holds a copy of that tuple in every frame, and a kernel of
+# thousands of operations then runs out of stack.
+function _ad_na_buffers(body, ops_length::Int)
     buffers = Dict{Symbol,Set{Int}}()
-    while _ad_na_buffers!(buffers, body, ops)
+    while _ad_na_buffers!(buffers, body, ops_length)
     end
     buffers
 end
-function _ad_na_buffers!(buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+function _ad_na_buffers!(buffers::Dict{Symbol,Set{Int}}, node, ops_length::Int)
     node isa Expr || return false
     changed = false
     if node.head === :(=) && length(node.args) == 2 &&
        (node.args[1] isa Symbol || Meta.isexpr(node.args[1], :tuple))
-        reached = _ad_na_reached!(Set{Int}(), buffers, node.args[2], ops)
+        reached = _ad_na_reached!(Set{Int}(), buffers, node.args[2], ops_length)
         for name in _lhs_names!(Set{Symbol}(), node.args[1])
             held = get!(Set{Int}, buffers, name)
             issubset(reached, held) && continue
@@ -926,18 +931,23 @@ function _ad_na_buffers!(buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
         end
     end
     for arg in node.args
-        changed |= _ad_na_buffers!(buffers, arg, ops)
+        changed |= _ad_na_buffers!(buffers, arg, ops_length)
     end
     changed
 end
-function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
+function _ad_na_reached!(reached::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node,
+                         ops_length::Int)
     if node isa Symbol
         haskey(buffers, node) && union!(reached, buffers[node])
     elseif node isa Expr
-        step = _nonalloc_step_index(node, length(ops))
-        step === nothing ?
-            foreach(arg -> _ad_na_reached!(reached, buffers, arg, ops), node.args) :
+        step = _nonalloc_step_index(node, ops_length)
+        if step === nothing
+            for arg in node.args
+                _ad_na_reached!(reached, buffers, arg, ops_length)
+            end
+        else
             push!(reached, step)
+        end
     end
     reached
 end
@@ -945,16 +955,18 @@ end
 function _ad_na_stored!(stored::Set{Int}, buffers::Dict{Symbol,Set{Int}}, node, ops::Tuple)
     node isa Expr || return stored
     for target in _ad_na_write_targets(node, ops)
-        _ad_na_reached!(stored, buffers, target, ops)
+        _ad_na_reached!(stored, buffers, target, length(ops))
     end
-    foreach(arg -> _ad_na_stored!(stored, buffers, arg, ops), node.args)
+    for arg in node.args
+        _ad_na_stored!(stored, buffers, arg, ops)
+    end
     stored
 end
 
 # The steps whose buffers `node` may write, when the active input reaches it.
 function _ad_na_writes!(slots::_ADNASlots, node::Expr, ops::Tuple)
     for target in _ad_na_write_targets(node, ops)
-        _ad_na_reached!(slots.writes, slots.buffers, target, ops)
+        _ad_na_reached!(slots.writes, slots.buffers, target, length(ops))
     end
     slots
 end
@@ -1804,7 +1816,7 @@ function _ad_na_program(kernel::NonAllocatingKernel, active_selector,
     # took as inactive; each walk marks more steps, of finitely many.
     active_ports = Set{Symbol}(have_syms[i] for i in _ad_selector_indices(active_selector))
     written = Set{Int}()
-    buffers = _ad_na_buffers(ast.args[2], ops)
+    buffers = _ad_na_buffers(ast.args[2], length(ops))
     stored = _ad_na_stored!(Set{Int}(), buffers, ast.args[2], ops)
     local cache_plan, fold_values, new_stmts
     while true
