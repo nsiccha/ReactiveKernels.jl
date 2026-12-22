@@ -82,10 +82,11 @@ are recorded in the git history only.
   `quantile` too.
 - Fixed: `prepare(spec; bound)` of a branch that gives several results and
   whose condition is not bound threw `ArgumentError: Tuple contains 2 elements`.
-- Fixed: a kernel called in a loop or a branch wrote the caller's variable where
-  a value inside it had the same name. With `y = x .+ h` in the called kernel,
-  the caller's own `y` was lost without an error, natively and in every
-  generated language, if the called kernel checks its inputs' types.
+- Fixed: a kernel called in a loop, a branch or a comprehension wrote the
+  caller's variable where a value inside it had the same name, if the called
+  kernel declares the type of an input or a value. With `y = x .+ h` in the
+  called kernel, the caller's own `y` was lost without an error, natively and
+  in the generated modules. Versions since 0.1.442 are affected.
 - Fixed: `ad_gradient` of a `replica` of a prepared derivative threw
   `UndefVarError: B`.
 - Public ways to read a kernel's structure: `selected_recipe(plan, value)`
