@@ -3,11 +3,14 @@ module DerivativeKernelTests
 # value of a sub-kernel with its gradient in several inputs, its derivative
 # along a direction, its Jacobian, and its transposed Jacobian applied to a
 # cotangent, each called in a kernel body, in a loop, under a branch and under
-# a batch. The values are exact, worked by hand: the inputs are small integers
-# and halves. `test_value_and_gradient.jl` holds the gradient in one input. The
-# JAX checks run in one Python process, and only when `RK_JAX_PYTHON` names a
-# Python with jax.
+# a batch, and as a callee of the structured method form. The values are exact,
+# worked by hand: the inputs are small integers and halves.
+# `test_value_and_gradient.jl` holds the gradient in one input. The JAX checks
+# run in one Python process, and only when `RK_JAX_PYTHON` names a Python with
+# jax.
 using ReactiveKernels, DifferentiationInterface, Enzyme, LinearAlgebra, Test
+using ReactiveKernels.Procedures: Procedure, Call, Repeat, External, Mapped, interpret, output_types
+using ReactiveKernels.ProceduresJAX: jax_function, jax_prelude
 include("jax_python.jl")
 
 # The energy of a spring of stiffness `s` between the points `a` and `b`.
@@ -407,6 +410,53 @@ end
     @test count("enzyme_dup", call) == 4
 end
 
+# A step of the structured method form calls a kernel, and that kernel calls
+# the derivative; an open call takes the derivative kernel itself. Both ends
+# move along their slopes, then one end alone.
+@kernel moved(x::Vector{Float64}, slope::Vector{Float64}, rate::Float64) = begin
+    y = x .- rate .* slope
+end
+const MOVED = KernelCallee(moved)
+const SPRING_A = ad_value_and_gradient_kernel(spring, AutoEnzyme(); active = :a, want = :energy)
+const SPRING_ENDS = KernelCallee(spring_pair; want = (:energy, :da, :db))
+const SPRING_INPUTS = [:a => Vector{Float64}, :b => Vector{Float64}, :s => Float64]
+const RELAXED = Procedure(:relaxed; inputs = [SPRING_INPUTS; :rate => Float64; :steps => Int64],
+    outputs = (:a, :b, :energy), body = [
+        Call((:energy, :da, :db), SPRING_ENDS, (:a, :b, :s)),
+        Repeat(:steps, [
+            Call(:a, MOVED, (:a, :da, :rate)),
+            Call(:b, MOVED, (:b, :db, :rate)),
+            Call((:energy, :da, :db), SPRING_ENDS, (:a, :b, :s))])])
+const SLOPE = External(:slope; inputs = (Vector{Float64}, Vector{Float64}, Float64), outputs = (Float64, Vector{Float64}))
+const PULLED = Procedure(:pulled; inputs = [SPRING_INPUTS; :rate => Float64; :steps => Int64],
+    outputs = (:a, :energy), body = [
+        Call((:energy, :da), SLOPE, (:a, :b, :s)),
+        Repeat(:steps, [
+            Call(:a, MOVED, (:a, :da, :rate)),
+            Call((:energy, :da), SLOPE, (:a, :b, :s))])])
+const RELAXED_KERNEL = KernelSpec(RELAXED)
+const PULLED_KERNEL = KernelSpec(PULLED; externals = (; slope = SPRING_A))
+
+@testset "a callee of a method" begin
+    a, b, s = [1.0, 2.0], [3.0, 5.0], 2.0
+    @test output_types(SPRING_ENDS, (Vector{Float64}, Vector{Float64}, Float64)) ==
+          (Float64, Vector{Float64}, Vector{Float64})
+    relaxed = (a = [1.875, 3.3125], b = [2.125, 3.6875], energy = 0.203125)
+    @test interpret(RELAXED, a, b, s, 0.125, 3) == relaxed
+    @test values_of(RELAXED_KERNEL, :result, a, b, s, 0.125, 3) == relaxed
+    @test values_of(PULLED_KERNEL, :result, a, b, s, 0.125, 3) == (a = [2.15625, 3.734375], energy = 2.313720703125)
+    # One spring per column of `a`.
+    springs = Procedure(:springs; inputs = [:a => Matrix{Float64}, :b => Vector{Float64}, :s => Float64],
+        outputs = (:energy, :da, :db),
+        body = [Call((:energy, :da, :db), Mapped(SPRING_ENDS; mapped = (true, false, false)), (:a, :b, :s))])
+    expected = (energy = [13.0, 0.0], da = [-4.0 0.0; -6.0 0.0], db = [4.0 0.0; 6.0 0.0])
+    @test interpret(springs, [a b], b, s) == expected
+    @test values_of(KernelSpec(springs), :result, [a b], b, s) == expected
+    for kernel in (RELAXED_KERNEL, PULLED_KERNEL)
+        @test occursin("__enzyme_autodiff_rk_gradient(", string(cpp_source(kernel; want = :result, runtime = :portable)))
+    end
+end
+
 # One script for every module: a module per kernel, exact values, `jax.vmap`.
 const JAX_CHECK = raw"""
 import importlib, jax, numpy as np
@@ -477,14 +527,36 @@ def moments_reverse():
     f = jax.jit(kernel("moments_reverse"))
     same(f(X, W, np.array([1., 0., 2.])), ([2.5, 3., 9.], [12.5, .5], 5.0, [12.5, .5]))
     same(jax.vmap(f, (None, None, 0))(X, W, np.eye(3))[1], (J,))
+# A method as one kernel, and printed with its callees passed as functions.
+RELAXED = ([1.875, 3.3125], [2.125, 3.6875], 0.203125)
+PULLED = ([2.15625, 3.734375], 2.313720703125)
+def relaxed_kernel():
+    result = jax.jit(kernel("relaxed_kernel"))(A, B, S, 0.125, 3)
+    same((result["a"], result["b"], result["energy"]), RELAXED)
+def pulled_kernel():
+    result = jax.jit(kernel("pulled_kernel"))(A, B, S, 0.125, 3)
+    same((result["a"], result["energy"]), PULLED)
+def moved(x, slope, rate):
+    return x - rate * slope
+def relaxed_method():
+    from methods import relaxed
+    ends = lambda a, b, s: kernel("spring_pair")(a, b, s)[:3]
+    f = jax.jit(lambda *args: relaxed((ends, moved), *args))
+    same(f(A, B, S, 0.125, 3), RELAXED)
+    same(jax.vmap(f, (0, None, None, None, None))(np.stack([A, B]), B, S, 0.125, 3)[2:], ([0.203125, 0.0],))
+def pulled_method():
+    from methods import pulled
+    slope = jax.value_and_grad(lambda a, b, s: s * jnp.sum((a - b) ** 2) / 2)
+    same(jax.jit(lambda *args: pulled((slope, moved), *args))(A, B, S, 0.125, 3), PULLED)
 import traceback
 for check in (spring_pair, spring_relaxed, spring_arm, pooled_slope, cascade_slope, weighted_slope, shifted_slope,
-              tied_slope, scaled_slope, shifted_rows_slope, steered_slope, moments_forward, moments_swept, tiles_jacobian, moments_reverse):
+              tied_slope, scaled_slope, shifted_rows_slope, steered_slope, moments_forward, moments_swept, tiles_jacobian, moments_reverse,
+              relaxed_kernel, pulled_kernel, relaxed_method, pulled_method):
     try:
         check()
         print("PASS", check.__name__)
     except Exception as error:
-        print("FAIL", check.__name__, *traceback.format_exception_only(type(error), error)[-1].splitlines()[:12])
+        print("FAIL", check.__name__, *traceback.format_exception_only(type(error), error)[0].splitlines()[:12])
 """
 const JAX_KERNELS = (
     spring_pair = (spring_pair, (:energy, :da, :db, :ds), "jax.value_and_grad(value_and_gradient, argnums=(0, 1, 2))("),
@@ -502,6 +574,8 @@ const JAX_KERNELS = (
     moments_swept = (moments_swept, :total, "jax.jvp("),
     tiles_jacobian = (tiles_jacobian, (:tile, :jacobian), "jax.jacfwd("),
     moments_reverse = (moments_reverse, (:value, :x_bar, :weight_bar, :bare), "jax.vjp("),
+    relaxed_kernel = (RELAXED_KERNEL, :result, "argnums=(0, 1, 2)"),
+    pulled_kernel = (PULLED_KERNEL, :result, "jax.value_and_grad(value_and_gradient)("),
 )
 @testset "JAX" begin
     mktempdir() do dir
@@ -514,6 +588,8 @@ const JAX_KERNELS = (
                 push!(emitted, name)
             end
         end
+        write(joinpath(dir, "methods.py"), join([jax_prelude(), jax_function(RELAXED), jax_function(PULLED)], "\n\n"))
+        append!(emitted, (:relaxed_method, :pulled_method))
         if rk_jax_available()
             write(joinpath(dir, "check.py"), JAX_CHECK)
             output = read(Cmd(`$RK_JAX_PYTHON check.py`; dir), String)
