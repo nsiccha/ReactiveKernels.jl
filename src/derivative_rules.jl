@@ -72,9 +72,8 @@ end
 function _rule_step_checks(check, arguments, omitted::Tuple)
     _any_of(a -> a in omitted, arguments) || return Any[(check, arguments)]
     check isa _AuthoredCallCheck || return Any[]
-    Types, Names = typeof(check).parameters
-    Any[(_AuthoredInputCheck{Types.parameters[i],Names[i]}(), (arguments[i],))
-        for i in eachindex(arguments) if !(arguments[i] in omitted)]
+    Any[(each, (argument,)) for (each, argument) in zip(_authored_argument_checks(check), arguments)
+        if !(argument in omitted)]
 end
 
 # The emitted body with the graph-name → local map beside it. Graph ports and

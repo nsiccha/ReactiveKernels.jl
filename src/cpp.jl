@@ -4108,11 +4108,11 @@ function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,
         "; a failing authored argument check is not translated yet")
     nothing
 end
-function _cpp_authored_check(ctx, ::_AuthoredCallCheck{Types,Names}, args) where {Types,Names}
+function _cpp_authored_check(ctx, check::_AuthoredCallCheck{Types}, args) where {Types}
     length(args) == length(Types.parameters) || _cpp_error(ctx,
         "authored call check argument count differs from its declaration")
-    for (T, name, value) in zip(Types.parameters, Names, args)
-        _cpp_authored_check(ctx, _AuthoredInputCheck{T,name}(), Any[value])
+    for (each, value) in zip(_authored_argument_checks(check), args)
+        _cpp_authored_check(ctx, each, Any[value])
     end
     nothing
 end
@@ -4142,14 +4142,11 @@ end
 function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     plan = _gathered_sum_plan(plan)
     pending = copy(plan.checks)
-    function check_ready!()
-        for check in copy(pending)
-            all(a -> !(a isa Value) || haskey(values, canon_id(plan.graph, a.id)), check.args) || continue
-            args = Any[a isa Value ? values[canon_id(plan.graph, a.id)] :
-                       _cpp_literal(ctx, a) for a in check.args]
-            _cpp_input_check(ctx, check.f, args)
-            deleteat!(pending, findfirst(c -> c === check, pending))
-        end
+    known(a) = haskey(values, canon_id(plan.graph, a.id))
+    check_ready!() = _emit_ready_checks!(pending, c -> _check_arguments_known(known, c)) do check
+        args = Any[a isa Value ? values[canon_id(plan.graph, a.id)] :
+                   _cpp_literal(ctx, a) for a in check.args]
+        _cpp_input_check(ctx, check.f, args)
     end
     # A value whose storage only it holds passes that storage on where one
     # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is

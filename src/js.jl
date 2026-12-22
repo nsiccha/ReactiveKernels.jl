@@ -1625,9 +1625,9 @@ function _js_function_call(ir::_JsIR, ::typeof(_input_check), args, RT)
     check isa _JsVal && check.static && _authored_check(check.value) || return nothing
     _js_function_call(ir, check.value, Any[args[2:end]...], Nothing)
 end
-function _js_function_call(ir, ::_AuthoredCallCheck{Types}, args, RT) where {Types}
-    for (T, value) in zip(Types.parameters, args)
-        result = _js_authored_argument(ir, T, value)
+function _js_function_call(ir, check::_AuthoredCallCheck, args, RT)
+    for (each, value) in zip(_authored_argument_checks(check), args)
+        result = _js_function_call(ir, each, Any[value], RT)
         result isa _JsVal && result.T === Union{} && return result
     end
     _js_static(nothing)
@@ -3088,18 +3088,15 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
     mod = fn.mod
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     # The plan's input checks, each as soon as its arguments are known.
-    checks = collect(checks)
-    function run_checks!()
-        for c in copy(checks)
-            all(a -> !(a isa Value) || haskey(values, canon_id(p.graph, a.id)), c.args) || continue
-            args = Any[a isa Value ? values[canon_id(p.graph, a.id)] :
-                       _js_bound(mod, a, "check_arg_" * string(i))
-                       for (i, a) in enumerate(c.args)]
-            v = _js_call!(kir, c.f, args, Nothing)
-            _js_flush!(kir)
-            _js_effect!(fn, v)
-            deleteat!(checks, findfirst(x -> x === c, checks))
-        end
+    pending = InputCheck[checks...]
+    known(a) = haskey(values, canon_id(p.graph, a.id))
+    run_checks!() = _emit_ready_checks!(pending, c -> _check_arguments_known(known, c)) do c
+        args = Any[a isa Value ? values[canon_id(p.graph, a.id)] :
+                   _js_bound(mod, a, "check_arg_" * string(i))
+                   for (i, a) in enumerate(c.args)]
+        v = _js_call!(kir, c.f, args, Nothing)
+        _js_flush!(kir)
+        _js_effect!(fn, v)
     end
     run_checks!()
     for recipe in p.recipes
@@ -3235,7 +3232,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         run_checks!()
         pop!(mod.stack)
     end
-    isempty(checks) || _js_error(mod, "an input check of `", first(checks).f, "` reads a value the plan does not compute")
+    isempty(pending) || _js_error(mod, "an input check of `", first(pending).f, "` reads a value the plan does not compute")
     Any[values[canon_id(p.graph, v.id)] for v in p.want]
 end
 

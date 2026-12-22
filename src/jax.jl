@@ -4937,9 +4937,9 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(_input_check), args::Ve
         return _jax_call(ctx, check.T.f, args[2:end])
     _jax_traceable_or_lowered(ctx, _input_check, args)
 end
-function _jax_call_positional(ctx::_JaxContext, ::_AuthoredCallCheck{Types}, args::Vector{_PyVal}) where {Types}
-    for (T, x) in zip(Types.parameters, args)
-        _jax_authored_argument(ctx, T, x)
+function _jax_call_positional(ctx::_JaxContext, check::_AuthoredCallCheck, args::Vector{_PyVal})
+    for (each, x) in zip(_authored_argument_checks(check), args)
+        _jax_call_positional(ctx, each, _PyVal[x])
     end
     _PyVal("None", Nothing, true)
 end
@@ -12391,16 +12391,10 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
         p = _jax_cell_plan(p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
     end
     ctx.host === nothing && (p = _gathered_sum_plan(p))
-    pending = collect(p.checks)
-    function run_checks!()
-        for c in copy(pending)
-            _authored_check(c.f) || continue
-            all(a -> !(a isa Value) || _jax_find(ctx, p.graph, a) !== nothing, c.args) || continue
-            _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, p.graph, a) :
-                _PyVal(repr(a), typeof(a), true) for a in c.args])
-            deleteat!(pending, findfirst(x -> x === c, pending))
-        end
-    end
+    pending = copy(p.checks)
+    run_check!(c) = _jax_input_check!(ctx, p.graph, c)
+    run_checks!() = _emit_ready_checks!(run_check!, pending,
+        c -> _authored_check(c.f) && _jax_check_ready(ctx, p.graph, c))
     run_checks!()
     if ctx.host === nothing && !isempty(ctx.mod.regions)
         # Lexical calls also occur in plate/scan bodies and lazy arms. Their
@@ -12422,11 +12416,14 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
     end
     # The plan's input checks (`InputCheck`), once its values are known: each
     # translates as its function's JAX translation, usually a runtime check.
-    for c in pending
-        _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, p.graph, a) :
-                                   _PyVal(repr(a), typeof(a), true) for a in c.args])
-    end
+    foreach(run_check!, pending)
 end
+# An input check of a plan over `g`, and whether the scope holds its arguments.
+_jax_input_check!(ctx::_JaxContext, g::Graph, c::InputCheck) =
+    _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, g, a) :
+                               _PyVal(repr(a), typeof(a), true) for a in c.args])
+_jax_check_ready(ctx::_JaxContext, g::Graph, c::InputCheck) =
+    _check_arguments_known(a -> _jax_find(ctx, g, a) !== nothing, c)
 # Each emitted recipe is on `ctx.mod.path` while it is emitted; an emission
 # error records the path where it was raised, innermost recipe last, so the
 # caller can tell a plate cell's recipe from its plate (`_jax_cell_failure`).
@@ -12436,9 +12433,7 @@ function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe)
     for c in p.checks
         c.f isa _AuthoredCallCheck || continue
         any(v -> any(o -> canon_id(p.graph, o.id) == canon_id(p.graph, v.id), recipe.outputs), c.f.body) || continue
-        all(a -> !(a isa Value) || _jax_find(ctx, p.graph, a) !== nothing, c.args) || continue
-        _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, p.graph, a) :
-            _PyVal(repr(a), typeof(a), true) for a in c.args])
+        _jax_check_ready(ctx, p.graph, c) && _jax_input_check!(ctx, p.graph, c)
     end
     path = ctx.mod.path
     push!(path, (p, recipe))
@@ -15307,15 +15302,13 @@ function _jax_functions!(mod, bodies, functions, plans, types;
         emit = function(ctx)
             _jax_demanded_recipes!(ctx, p, demand, labels, selector, available)
             for c in first(group).second[1].checks[1:shared_checks]
-                _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, g, a) :
-                    _PyVal(repr(a), typeof(a), true) for a in c.args])
+                _jax_input_check!(ctx, g, c)
             end
             for (fname, (q, w)) in group
                 _jax_emit!(ctx, "if " * selector * " == " * repr(String(fname)) * ":")
                 ctx.scope.indent += 1
                 for c in q.checks[shared_checks + 1:end]
-                    _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, g, a) :
-                        _PyVal(repr(a), typeof(a), true) for a in c.args])
+                    _jax_input_check!(ctx, g, c)
                 end
                 wants = [_jax_returned(ctx, _jax_lookup(ctx, g, v); arrays = true) for v in q.want]
                 outputs[fname] = wants

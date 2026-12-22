@@ -974,10 +974,11 @@ function check_contract_types(::RK._AuthoredInputCheck{T,Name}, args) where {T,N
     S = only(args)
     S <: T || unsupported("authored argument $Name requires $T, got $S")
 end
-function check_contract_types(::RK._AuthoredCallCheck{Types,Names}, args) where {Types,Names}
-    length(Types.parameters) == length(args) || unsupported("authored call check arity")
-    for (T, name, x) in zip(Types.parameters, Names, args)
-        check_contract_types(RK._AuthoredInputCheck{T,name}(), (x,))
+function check_contract_types(check::RK._AuthoredCallCheck, args)
+    checks = RK._authored_argument_checks(check)
+    length(checks) == length(args) || unsupported("authored call check arity")
+    for (each, x) in zip(checks, args)
+        check_contract_types(each, (x,))
     end
 end
 
