@@ -5,10 +5,10 @@ A [`Procedure`](@ref ReactiveKernels.Procedures.Procedure) as one Python
 function that JAX can `jit` and `vmap`: [`jax_function`](@ref), with the few
 lines every such function needs in [`jax_prelude`](@ref).
 
-JAX runs no statements. A branch is `jax.lax.cond`, a counted loop
-`jax.lax.fori_loop` and a `while` `jax.lax.while_loop`, each over the names the
-step threads, so this printer does not use the walk of the targets that run
-one statement after another. It reads only what `Procedures` exports, and the
+JAX runs no statements. A branch is `jax.lax.cond` or `jax.lax.switch`, a
+counted loop `jax.lax.fori_loop` and a `while` `jax.lax.while_loop`, each over
+the names the step threads, so this printer does not use the walk of the
+targets that run one statement after another. It reads only what `Procedures` exports, and the
 failure sites of the steps.
 """
 module ProceduresJAX
@@ -23,6 +23,7 @@ include("batched_form.jl")
 const REPEAT_COUNT = Procedures.REPEAT_COUNT
 const SLICE_RANGE = Procedures.SLICE_RANGE
 const SLICE_AXES = Procedures.SLICE_AXES
+const SWITCH_RANGE = Procedures.SWITCH_RANGE
 const MAPPED_EMPTY = Procedures.MAPPED_EMPTY
 const MAPPED_LENGTHS = Procedures.MAPPED_LENGTHS
 
@@ -343,7 +344,8 @@ _print!(w::Printer, out, indent, scope::Scope, s::Check, live, known) =
 # that holds them. One of these that the block reads first has to come in as
 # a parameter: Python reads a name a function assigns as its own local.
 _bound(s::Step, live) = writes(s)
-_bound(s::Union{If,Repeat}, live) = joined(s, live)
+_bound(s::Union{If,Switch}, live) = joined(s, live)
+_bound(s::Repeat, live) = s.next === nothing ? joined(s, live) : push!(joined(s, live), s.next)
 _bound(s::While, live) = last(while_state(s, live))
 function _bound(block::Vector{Step}, live)
     found = Set{Symbol}()
@@ -353,20 +355,22 @@ end
 
 _inside(scope::Scope, parameters) = (inner = Scope(true, copy(scope.unsized)); _written!(inner, parameters); inner)
 
-function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
-    results, place = joined(s, live), "the branch on `$(s.condition)`"
-    arms = (s.yes, s.no)
+# The arms of a branch as Python functions of the same operands, each
+# returning the names the branch joins: `label(k)` names the function of arm
+# `k`, and an arm with no step is a lambda.
+function _arms!(label, w::Printer, out, indent, scope::Scope, s::Union{If,Switch}, live, known, place)
+    results, arms = joined(s, live), blocks(s)
     tops = [isempty(arm) ? live.after : first(live.inner[k]).before for (k, arm) in enumerate(arms)]
     operands = sort!(collect(union((intersect(_bound(arm, live.inner[k]), tops[k]) for (k, arm) in enumerate(arms))...)))
     _sized(w, scope, operands, place)
-    condition, parameters = _id(w, s.condition), join(_ids(w, operands), ", ")
+    parameters = join(_ids(w, operands), ", ")
     functions = map(enumerate(arms)) do (k, arm)
         if isempty(arm)
             _sized(w, scope, setdiff(results, operands), place)
             return string("lambda", isempty(operands) ? "" : " ", parameters, ": ",
                 isempty(results) ? "None" : _packed(_ids(w, results)))
         end
-        name = _fresh!(w, (k == 1 ? "when_" : "unless_") * condition)
+        name = _fresh!(w, label(k))
         _emit(out, indent, "def ", name, "(", parameters, "):")
         inner, lines = _inside(scope, operands), length(out)
         _print!(w, out, indent * TAB, inner, arm, live.inner[k], known.inner[k])
@@ -375,12 +379,42 @@ function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
             _emit(out, indent * TAB, "return ", _listed(_ids(w, results)))
         name
     end
+    results, operands, functions
+end
+
+function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
+    condition = _id(w, s.condition)
+    results, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the branch on `$(s.condition)`") do k
+        (k == 1 ? "when_" : "unless_") * condition
+    end
     call = "jax.lax.cond(" * join([condition; functions; _ids(w, operands)], ", ") * ")"
     _emit(out, indent, isempty(results) ? call : _listed(_ids(w, results)) * " = " * call)
     _written!(scope, results)
 end
 
+# `jax.lax.switch` counts its branches from zero and takes the nearest one for
+# a number that is none of them, so the range is checked first.
+function _print!(w::Printer, out, indent, scope::Scope, s::Switch, live, known)
+    selector = _id(w, s.selector)
+    _check!(out, indent, scope, string("(", selector, " >= 1) & (", selector, " <= ", length(s.cases), ")"), SWITCH_RANGE)
+    results, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the switch on `$(s.selector)`") do k
+        string("when_", selector, "_is_", k)
+    end
+    branches = "(" * join(functions, ", ") * (length(functions) == 1 ? ",)" : ")")
+    call = "jax.lax.switch(" * join([selector * " - 1"; branches; _ids(w, operands)], ", ") * ")"
+    _emit(out, indent, isempty(results) ? call : _listed(_ids(w, results)) * " = " * call)
+    _written!(scope, results)
+end
+
+# `static_names` for a switch, as `batched_form.jl` has it for a branch.
+function _known_step(p::Procedure, s::Switch, state::Set{Symbol})
+    before = copy(state)
+    setdiff!(state, assigned(s))
+    Known(before, [_known_block(p, case, copy(state)) for case in s.cases])
+end
+
 function _print!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
+    s.until === nothing && s.next === nothing || return _print_left!(w, out, indent, scope, s, live, known)
     carried, place = joined(s, live), "the loop over `$(s.count)`"
     _sized(w, scope, carried, place)
     count, C = _id(w, s.count), type_of(w.procedure, s.count)
@@ -401,10 +435,54 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
     _emit(out, indent * TAB, "return ", _listed(_ids(w, carried)))
     # The count is read here, once. With an index the passes are numbered as
     # the procedure numbers them.
-    lower, upper = s.index === nothing ? (s.first - 1, count) : (s.first, count * " + 1")
+    start = s.first isa Symbol ? _id(w, s.first) : s.first
+    lower = s.index !== nothing ? start : start isa Int ? start - 1 : start * " - 1"
+    upper = s.index !== nothing ? count * " + 1" : count
     call = string("jax.lax.fori_loop(", lower, ", ", upper, ", ", name, ", ", _packed(_ids(w, carried)), ")")
     _emit(out, indent, isempty(carried) ? call : _listed(_ids(w, carried)) * " = " * call)
     _written!(scope, carried)
+end
+
+# A counted loop that is left early, or that says which pass comes next: a
+# `jax.lax.while_loop` whose state starts with the number of the pass. A pass
+# at whose end `until` holds is not counted, so that number then stays.
+function _print_left!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
+    carried, place = joined(s, live), "the loop over `$(s.count)`"
+    _sized(w, scope, carried, place)
+    count, C = _id(w, s.count), type_of(w.procedure, s.count)
+    _check!(out, indent, scope, count * " >= 0", REPEAT_COUNT)
+    name = _fresh!(w, "repeat_" * count)
+    # `until` is in the state where the body assigns it, behind the pass number.
+    held = s.until !== nothing && s.until in carried
+    rest = held ? [s.until; filter(!=(s.until), carried)] : carried
+    parameter = isempty(rest) ? PASS : STATE
+    _emit(out, indent, "def ", name, "(", parameter, "):")
+    isempty(rest) || _emit(out, indent * TAB, join([PASS; _ids(w, rest)], ", "), " = ", STATE)
+    s.index === nothing || _emit(out, indent * TAB, _id(w, s.index), " = ", PASS)
+    inner = _inside(scope, carried)
+    _print!(w, out, indent * TAB, inner, s.body, only(live.inner), only(known.inner))
+    _sized(w, inner, carried, place)
+    advanced = s.until === nothing ? PASS * " + 1" : string("jnp.where(", _id(w, s.until), ", ", PASS, ", ", PASS, " + 1)")
+    _emit(out, indent * TAB, "return ", join([advanced; _ids(w, rest)], ", "))
+    # The count is read here, once, and the first pass has its type also where
+    # it is a Python integer.
+    start = s.first isa Int ? _constant(w, convert(C, s.first)) :
+        s.first in known.before ? string(_dtype(w, C), "(", _id(w, s.first), ")") : _id(w, s.first)
+    running = string(isempty(rest) ? PASS : STATE * "[0]", " <= ", count)
+    s.until === nothing || (running = string("(", running, ") & jnp.logical_not(", held ? STATE * "[1]" : _id(w, s.until), ")"))
+    # What the loop assigns: the next pass, and what it carries. The loop's own
+    # value of `next` is the one that stays.
+    targets = [s.next === nothing ? "_" : _id(w, s.next); [n === s.next ? "_" : _id(w, n) for n in rest]]
+    receiving = all(==("_"), targets) ? "" : join(targets, ", ") * " = "
+    call = string("lambda ", parameter, ": ", running, ", ", name, ", ", _packed([start; _ids(w, rest)]), ")")
+    if s.until === nothing
+        _emit(out, indent, receiving, "jax.lax.while_loop(", call)
+    else
+        _emit(out, indent, receiving, "jax.lax.while_loop(")
+        _emit(out, indent * TAB, call)
+    end
+    _written!(scope, carried)
+    s.next === nothing || _written!(scope, (s.next,))
 end
 
 # `test` maps the names entering the test to the loop's state, the names after
@@ -475,11 +553,12 @@ the callable of what is mapped. Arrays are JAX arrays and numbers are JAX or
 Python numbers. One output is returned bare, several as a tuple in the order
 of the procedure's outputs.
 
-A branch is `jax.lax.cond` and a loop `jax.lax.fori_loop` or
-`jax.lax.while_loop`, over the names `joined` finds. Every array has a fixed
-shape: a name that a branch joins or a loop threads has the same shape on
-every path, and a reserved one takes it from `like` or `size`. `Copy` and
-`in_place` change nothing.
+A branch is `jax.lax.cond` or `jax.lax.switch`, and a loop `jax.lax.fori_loop`
+or `jax.lax.while_loop`, over the names `joined` finds. A counted loop with
+`until` or `next` is a `while_loop` whose state starts with the number of the
+pass. Every array has a fixed shape: a name that a branch joins or a loop
+threads has the same shape on every path, and a reserved one takes it from
+`like` or `size`. `Copy` and `in_place` change nothing.
 
 `static` names the integer inputs that are Python integers while JAX traces.
 A `size` reads only such an input, an integer literal or a copy of one, and

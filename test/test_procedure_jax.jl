@@ -67,7 +67,8 @@ const UNEQUAL_SLICES = ErrorSite(:dimension, "mapped inputs differ in their last
 
 # Cases for what the shared ones leave out: a mapped callee, sizes, a `while`
 # whose state is more than what is needed after it, an index of a narrower
-# integer type, and a check inside a branch.
+# integer type, a check inside a branch, a loop that only says which pass
+# comes next, and a loop left by a condition its body never assigns.
 const JAX_CASES = let
     V, M = Vector{Float64}, Matrix{Float64}
     add = External(:add; inputs = (Float64, Float64), outputs = (Float64,))
@@ -102,6 +103,14 @@ const JAX_CASES = let
                 body = [If(:take, [Check(:ok, NOT_ALLOWED), Call(:x, add, (:x, :x))])]),
             [(false, false, 1.0), (true, true, 1.0), (false, true, 1.0)];
             failures = [(true, false, 1.0) => NOT_ALLOWED]),
+        ProcedureCase(Procedure(:counted; inputs = [:x => Float64, :delta => Float64, :n => Int32],
+                outputs = (:x, :next, :i),
+                body = [Literal(:i, 0), Repeat(:n, [Call(:x, add, (:x, :delta))]; index = :i, first = 2, next = :next)],
+                types = (; i = Int32)),
+            [(0.0, 0.5, Int32(n)) for n in (0, 1, 4)]),
+        ProcedureCase(Procedure(:held; inputs = [:x => Float64, :delta => Float64, :n => Int, :stop => Bool], outputs = :x,
+                body = [Repeat(:n, [Call(:x, add, (:x, :delta))]; until = :stop)]),
+            [(0.0, 0.5, 3, stop) for stop in (false, true)]),
     ]
 end
 
@@ -345,6 +354,47 @@ const RECORDS = python_available() ? run_python() : nothing
             x = jax.lax.cond(take, when_take, lambda x: x, x)
             return x
         """
+    # A switch counts its cases from one; a case with no step is a lambda.
+    @test printed(:chosen) == """
+        def chosen(callees, k, x, delta):
+            (add,) = callees
+            _check((k >= 1) & (k <= 3), "switch selector is out of range")
+            def when_k_is_1(x):
+                x = jnp.float64(1.0)
+                return x
+            def when_k_is_3(x):
+                x = add(x, delta)
+                x = add(x, delta)
+                return x
+            x = jax.lax.switch(k - 1, (when_k_is_1, lambda x: x, when_k_is_3), x)
+            return x
+        """
+    # A counted loop that is left early: the state starts with the number of
+    # the pass, which stays where the pass ends with `stop`.
+    @test printed(:partial) == """
+        def partial(callees, x, delta, limit, n, from_, stop):
+            add, under = callees
+            _check(n >= 0, "repeat count must be nonnegative")
+            def repeat_n(state):
+                iteration, stop, x = state
+                x = add(x, delta)
+                stop = under(limit, x)
+                return jnp.where(stop, iteration, iteration + 1), stop, x
+            next, stop, x = jax.lax.while_loop(
+                lambda state: (state[0] <= n) & jnp.logical_not(state[1]), repeat_n, (from_, stop, x))
+            return x, next, stop
+        """
+    @test occursin("""
+                i = iteration
+                x = add(x, delta)
+                return iteration + 1, i, x
+            next, i, x = jax.lax.while_loop(lambda state: state[0] <= n, repeat_n, (jnp.int32(2), i, x))
+        """, printed(:counted))
+    @test occursin("""
+                return jnp.where(stop, iteration, iteration + 1), x
+            _, x = jax.lax.while_loop(
+                lambda state: (state[0] <= n) & jnp.logical_not(stop), repeat_n, (jnp.int64(1), x))
+        """, printed(:held))
     rows = printed(:rows)
     @test occursin("    scale, total_function = callees\n", rows)
     @test occursin("""
