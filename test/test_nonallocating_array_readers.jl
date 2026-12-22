@@ -12,14 +12,26 @@ import Enzyme
     total = sum(sum, cells; init = 0.0)
 end
 
-# Two reads of the same selection need a stored result. Its length
-# can change without changing the number of cells in the plate.
+# The two reads belong to one broadcast, so both can read through I.
 @kernel shared_selection(q::Vector{Float64}, x::Vector{Vector{Float64}},
                          ids::Vector{Vector{Int}}) = begin
     cells = plate(x, ids) do row, I
         y = q[1] .+ q[2] .* row
         selected = y[I]
         selected .* selected
+    end
+    total = sum(sum, cells; init = 0.0)
+end
+
+# Separate consumers keep a buffer. Its length can change without
+# changing the number of cells in the plate.
+@kernel stored_selection(q::Vector{Float64}, x::Vector{Vector{Float64}},
+                         ids::Vector{Vector{Int}}) = begin
+    cells = plate(x, ids) do row, I
+        y = q[1] .+ q[2] .* row
+        selected = y[I]
+        squares = selected .* selected
+        squares .+ selected
     end
     total = sum(sum, cells; init = 0.0)
 end
@@ -133,7 +145,7 @@ end
     ids = [[1, 4], [5, 4, 1], Int[], [1, 2, 3, 2]]
     changed = [[4, 1, 1], Int[], [4, 5, 4, 6], [1]]
     rows = [x[1:3], x[2:4], x[3:5]]
-    for spec in (selection, shared_selection)
+    for spec in (selection, shared_selection, stored_selection)
         check(spec, (:q, :x, :ids),
               [(q, fill(x, 4), ids), (-q, fill(reverse(x), 4), changed),
                (q, Vector{Float64}[], Vector{Int}[]),

@@ -5373,14 +5373,18 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
             length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
             get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
             get(types, rhs.args[5], Any) === Vector{Int}
-        if counts[name] == 2 && (gather || Meta.isexpr(rhs, :call) &&
+        header = counts[name] == 2 && Meta.isexpr(rhs, :call) &&
                 length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
-                _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)})
+                _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)}
+        if gather || header
             outer = _nonalloc_next_call(body.args, i)
             if Meta.isexpr(outer, :call, 4) && _sweep_broadcasted(outer.args[4])
                 bc = outer.args[4]
-                any(a -> a === name, @view bc.args[3:end]) && (reader = bc)
-            elseif Meta.isexpr(outer, :call) && last(outer.args) === name &&
+                # The same element can occur twice, e.g. x .* x. A read
+                # outside this one broadcast still needs the stored array.
+                reads = count(a -> a === name, @view bc.args[3:end])
+                reads > 0 && counts[name] == 1 + reads && (reader = bc)
+            elseif header && Meta.isexpr(outer, :call) && last(outer.args) === name &&
                     _nonalloc_callee(first(outer.args), prog.ops) === sum
                 reader = outer
             end
