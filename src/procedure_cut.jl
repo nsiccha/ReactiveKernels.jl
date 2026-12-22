@@ -144,10 +144,10 @@ end
 
 # A counted loop around a cut call keeps its count and the number of the pass
 # it is in. It is entered when steps run, or when the call to continue is
-# inside it; then it starts in the pass it was left in.
+# inside it; then it starts in the pass it was left in. A loop that is itself
+# left early ends a pass for either reason, and begins none while its own
+# `until` holds, except the pass that is continued.
 function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
-    s.until === nothing && s.next === nothing || _cut_refuse(x,
-        "`", _step_label(s), "` is around a call and is itself left early")
     s.independent && _cut_refuse(x, "`", _step_label(s), "` is around a call; cut before batching")
     count = _saved!(x, run, s, s.count, :count)
     pass = _fresh!(x, :pass, type_of(x.procedure, s.count))
@@ -155,9 +155,17 @@ function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
     _inside!(x) do enter
         push!(run, Literal(enter, true))
         flush()
-        loop = Repeat(count, _cut_block(x, s.body); index = s.index, first = pass, until = x.waiting, next = pass)
-        push!(out, If(enter, Step[Literal(enter, false), loop]))
+        body, before, leave = _cut_block(x, s.body), Step[Literal(enter, false)], x.waiting
+        if s.until !== nothing
+            leave = _fresh!(x, :leave, Bool)
+            own = If(x.running, Step[Assign([leave], [s.until])])
+            append!(before, (Literal(leave, false), own))
+            append!(body, (Assign([leave], [x.waiting]), own))
+        end
+        push!(out, If(enter, [before; Repeat(count, body; index = s.index, first = pass, until = leave, next = pass)]))
     end
+    s.next === nothing || push!(run, Assign([s.next], [pass]))
+    nothing
 end
 
 # A `while` around a cut call: when the call to continue is inside it, the
@@ -195,10 +203,9 @@ See [`Cut`](@ref) for what it takes and returns, and [`run_cut`](@ref) for a
 driver.
 
 Calls in branches and loops are cut where they stand, any number of them.
-Refused: a call in the test of a `while`, a mapped call, and a loop around a
-call that is itself left early. Cut before [`update_in_place`](@ref): a
-procedure that already says where storage is reused is refused, because the
-cut changes which names share storage.
+Refused: a call in the test of a `while` and a mapped call. Cut before
+[`update_in_place`](@ref): a procedure that already says where storage is
+reused is refused, because the cut changes which names share storage.
 """
 function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
     found = [c for c in externals(p) if c.name === name]

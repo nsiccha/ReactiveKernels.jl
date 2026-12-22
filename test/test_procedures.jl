@@ -47,8 +47,8 @@ end
     cuts = 0
     for case in PROCEDURE_CASES, callee in externals(case.procedure)
         p, name = case.procedure, callee.name
-        if p.name === :partial || (p.name === :advance && name === :under)
-            # The loop around the call is itself left early; the call is the test of the `while`.
+        if p.name === :advance && name === :under
+            # The call is the test of the `while`.
             @test_throws ProcedureError cut_at(p, name)
             continue
         end
@@ -79,7 +79,7 @@ end
             @test_throws P.exception(site) run_cut(enter, c, f, arguments...)
         end
     end
-    @test cuts == 14
+    @test cuts == 16
 end
 
 const add = FunctionCallee(:add, (x, delta) -> x + delta)
@@ -545,6 +545,23 @@ end
         outputs = :x, body = [Repeat(:n, Step[]; first = :from)])
 end
 
+@testset "a cut inside a loop that is left early" begin
+    ask = External(:ask; inputs = (Float64,), outputs = (Float64,))
+    test = Call(:far, FunctionCallee(:above, (x, limit) -> x > limit), (:x, :limit))
+    call = [Call(:y, ask, :x), Assign(:x, :y)]
+    # The test before the call or after it in a pass, and once before the loop.
+    for body in ([test; call], [call; test])
+        p = Procedure(:grow; inputs = [:x => Float64, :limit => Float64, :n => Int], outputs = (:x, :k, :far), types = (; far = Bool, k = Int),
+            body = [test; Repeat(:n, body; until = :far, next = :k)])
+        c = cut_at(p, :ask)
+        runs = ((a...) -> interpret(c.procedure, a...), compiled(c.procedure), compiled(update_in_place(c.procedure)))
+        for x in (1.0, 50.0), limit in (0.5, 10.0, 1e9), n in (0, 1, 7)
+            expected = interpret(p, x, limit, n; externals = (; ask = v -> 2v))
+            @test all(enter -> run_cut(enter, c, v -> 2v, x, limit, n) == expected, runs)
+        end
+    end
+end
+
 @testset "a cut inside branches and loops, with names the steps overwrite" begin
     slope = External(:slope; inputs = (Float64,), outputs = (Float64,))
     less = FunctionCallee(:less, n -> n - 1)
@@ -611,7 +628,11 @@ end
     @test_throws ProcedureError cut_at(mapped, :slope)
     early = Procedure(:early; inputs = [:x => Float64, :n => Int, :stop => Bool], outputs = :x,
         body = [Repeat(:n, [Call(:x, slope, :x)]; until = :stop)])
-    @test_throws ProcedureError cut_at(early, :slope)
+    # A loop whose stop flag is an input: all passes or none.
+    whole = cut_at(early, :slope)
+    for stop in (false, true)
+        @test run_cut((a...) -> interpret(whole.procedure, a...), whole, f, 1.0, 3, stop) == interpret(early, 1.0, 3, stop; externals = (; slope = f))
+    end
 end
 
 @testset "a loop whose passes are independent" begin
