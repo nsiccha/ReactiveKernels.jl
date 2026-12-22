@@ -102,6 +102,104 @@ const SHIFTED = ad_value_and_gradient_kernel(shifted, AutoEnzyme(); active = (:z
     dm = slope.m
 end
 
+# A function that brings its own slope: the builder takes its value and its
+# value with its slope, and the graph says how the covector meets the slope.
+function with_slope(value_op, value_and_slope_op)
+    @kernel graph(x::Vector{Float64}, value_bar::Float64) = begin
+        @recipe (cost=4) value::Float64 = value_op(x)
+        @recipe (cost=5) (value, slope::Vector{Float64}) = value_and_slope_op(x)
+        @recipe (cost=1) x_bar::Vector{Float64} = value_bar .* slope
+        return value, x_bar
+    end
+    derivative_rule(graph; primal = :value, covector = :value_bar, cotangents = (x = :x_bar,), name = :with_slope)
+end
+half_square(a) = sum(abs2, a) / 2
+half_square_and_slope(a) = (sum(abs2, a) / 2, 1.0 .* a)
+const potential_value = with_slope(half_square, half_square_and_slope)
+# Its calls, counted: natively a gradient asks for the value with the slope
+# once, and never differentiates either function.
+const CALLS = zeros(Int, 2)
+counted_value(a) = (CALLS[1] += 1; half_square(a))
+counted_value_and_slope(a) = (CALLS[2] += 1; half_square_and_slope(a))
+const counted_potential = with_slope(counted_value, counted_value_and_slope)
+@kernel tied(a::Vector{Float64}, b::Vector{Float64}, s::Float64, potential) = begin
+    energy = s * sum(abs2, a .- b) / 2 + potential(a)
+end
+const TIED = ad_value_and_gradient_kernel(tied, AutoEnzyme(); active = (:a, :b), want = :energy)
+@kernel tied_here(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    energy = s * sum(abs2, a .- b) / 2 + potential_value(a)
+end
+const TIED_HERE = ad_value_and_gradient_kernel(tied_here, AutoEnzyme(); active = (:a, :b), want = :energy)
+@kernel tied_slope(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    energy, slope = TIED_HERE(a, b, s)
+    da = slope.a
+    db = slope.b
+end
+# The same for an array result, which brings its pullback.
+@kernel widths_and_pullback(b::Vector{Float64}, width_bar::Vector{Float64}) = begin
+    width::Vector{Float64} = 1.0 .+ b .^ 2
+    b_bar::Vector{Float64} = 2.0 .* b .* width_bar
+    return width, b_bar
+end
+const widths = derivative_rule(widths_and_pullback; primal = :width, covector = :width_bar,
+                               cotangents = (b = :b_bar,), name = :widths)
+@kernel scaled(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    energy = s * sum(abs2, (a .- b) ./ widths(b)) / 2
+end
+const SCALED = ad_value_and_gradient_kernel(scaled, AutoEnzyme(); active = (:a, :b), want = :energy)
+@kernel scaled_slope(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    energy, slope = SCALED(a, b, s)
+    da = slope.a
+    db = slope.b
+end
+# A rule whose graph has ordered statements: the deviation is shifted at some
+# rows before anything reads it, so its block returns the finished array.
+@kernel shifted_rows_and_slopes(x::Vector{Float64}, shift::Vector{Float64}, mean::Vector{Float64},
+                                precision::Matrix{Float64}, rows::Vector{Int64}, density_bar::Float64) = begin
+    deviation::Vector{Float64} = begin
+        d = x .- mean
+        d[rows] -= shift
+        d
+    end
+    pull::Vector{Float64} = precision * deviation
+    density::Float64 = -dot(deviation, pull) / 2
+    x_bar::Vector{Float64} = -density_bar .* pull
+    shift_bar::Vector{Float64} = density_bar .* pull[rows]
+    return density, x_bar, shift_bar
+end
+const shifted_rows = derivative_rule(shifted_rows_and_slopes; primal = :density, covector = :density_bar,
+    cotangents = (x = :x_bar, shift = :shift_bar, mean = nothing, precision = nothing, rows = nothing),
+    name = :shifted_rows)
+@kernel shifted_at_rows(x::Vector{Float64}, shift::Vector{Float64}, mean::Vector{Float64},
+                        precision::Matrix{Float64}, rows::Vector{Int64}) = begin
+    density = shifted_rows(x, shift, mean, precision, rows)
+end
+const SHIFTED_ROWS = ad_value_and_gradient_kernel(shifted_at_rows, AutoEnzyme(); active = (:x, :shift), want = :density)
+@kernel shifted_rows_slope(x::Vector{Float64}, shift::Vector{Float64}, mean::Vector{Float64},
+                           precision::Matrix{Float64}, rows::Vector{Int64}) = begin
+    density, slope = SHIFTED_ROWS(x, shift, mean, precision, rows)
+    dx = slope.x
+    dshift = slope.shift
+end
+# A scalar rule whose primal is a call of a bound kernel.
+@kernel squashed(logit::Float64, rate::Float64) = begin
+    control::Float64 = 1 / (1 + exp(-rate * logit))
+end
+const unit_squashed = prepare(squashed; bound = (; rate = 1.0), want = :control)
+@kernel control_and_slope(logit::Float64) = begin
+    control::Float64 = unit_squashed(logit)
+    slope::Float64 = control * (1 - control)
+    return control, slope
+end
+const control = scalar_derivative_rule(control_and_slope; primal = :control, partials = (logit = :slope,), name = :control)
+@kernel steered(x::Vector{Float64}, w::Vector{Float64}) = begin
+    total = dot(w, control.(x))
+end
+const STEERED = ad_value_and_gradient_kernel(steered, AutoEnzyme(); active = :x, want = :total)
+@kernel steered_slope(x::Vector{Float64}, w::Vector{Float64}) = begin
+    total, dx = STEERED(x, w)
+end
+
 # Three polynomials of a point and a weight.
 @kernel moments(x::Vector{Float64}, weight::Float64) = begin
     result = [weight * (x[1] + x[2]), weight * x[1] * x[2], x[1]^2]
@@ -161,6 +259,7 @@ const a, b, s = [1.0, 2.0], [3.0, 5.0], 2.0
 const x, weight = [3.0, 2.0], 0.5
 const L = [0.0 0.0; 0.5 0.0]
 const PRECISION = [2.0 0.0; 0.0 4.0]
+const ROWS_PRECISION = [2.0 0.0 0.0; 0.0 4.0 0.0; 0.0 0.0 1.0]
 const JACOBIAN = [0.5 0.5; 1.0 1.5; 6.0 0.0]
 const TILE = [3.0 6.0 2.0; 2.0 9.0 9.0]
 const TILE_JACOBIAN = [1.0 0.0; 0.0 1.0; 2.0 3.0; 6.0 0.0; 0.0 1.0; 3.0 0.0]
@@ -208,6 +307,17 @@ end
     @test prepare(weighted_slope; want = (:total, :dx))([0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
     @test prepare(shifted_slope; want = (:density, :dz, :dm))([1.0, 1.0], [0.0, 2.0], PRECISION) ==
           (-3.0, [-2.0, 4.0], [2.0, -4.0])
+    # A function that brings its own slope, as a value the kernel reads and as
+    # one a call passes in.
+    @test prepare(tied_slope; want = (:energy, :da, :db))(a, b, s) == (15.5, [-3.0, -4.0], [4.0, 6.0])
+    fill!(CALLS, 0)
+    @test TIED(a, b, s, counted_potential) == (15.5, (a = [-3.0, -4.0], b = [4.0, 6.0]))
+    @test CALLS == [0, 1]
+    @test prepare(scaled_slope; want = (:energy, :da, :db))([3.0, 2.0], [1.0, 0.0], s) == (5.0, [1.0, 4.0], [-3.0, -4.0])
+    # Ordered statements in the rule's graph.
+    @test prepare(shifted_rows_slope; want = (:density, :dx, :dshift))(
+        [1.0, 1.0, 3.0], [1.0, 0.5], [0.0, 2.0, 1.0], ROWS_PRECISION, [3, 1]) == (-2.75, [-1.0, 4.0, -1.0], [1.0, 1.0])
+    @test prepare(steered_slope; want = (:total, :dx))([0.0, -Inf, Inf], [4.0, 1.0, 1.0]) == (3.0, [1.0, 0.0, 0.0])
 end
 
 @testset "a pushforward and a Jacobian" begin
@@ -318,6 +428,20 @@ def shifted_slope():
     f, args = jax.jit(kernel("shifted_slope")), (np.array([1., 1.]), np.array([0., 2.]), np.diag([2., 4.]))
     same(f(*args), (-3.0, [-2., 4.], [2., -4.]))
     same(jax.vmap(f, (0, None, None))(np.stack([args[0]] * 2), *args[1:])[1], ([-2., 4.], [-2., 4.]))
+def tied_slope():
+    f = jax.jit(kernel("tied_slope"))
+    same(f(A, B, S), (15.5, [-3., -4.], [4., 6.]))
+    same(jax.vmap(f, (0, None, None))(np.stack([A, B]), B, S), ([15.5, 17.0], [[-3., -4.], [3., 5.]], [[4., 6.], [0., 0.]]))
+def scaled_slope():
+    same(jax.jit(kernel("scaled_slope"))(np.array([3., 2.]), np.array([1., 0.]), S), (5.0, [1., 4.], [-3., -4.]))
+def shifted_rows_slope():
+    f = jax.jit(kernel("shifted_rows_slope"))
+    args = (np.array([1., 1., 3.]), np.array([1., .5]), np.array([0., 2., 1.]), np.diag([2., 4., 1.]), np.array([3, 1]))
+    same(f(*args), (-2.75, [-1., 4., -1.], [1., 1.]))
+    same(jax.vmap(f, (0, None, None, None, None))(np.stack([args[0]] * 2), *args[1:])[2], ([1., 1.], [1., 1.]))
+def steered_slope():
+    f, x, w = jax.jit(kernel("steered_slope")), np.array([0., -np.inf, np.inf]), np.array([4., 1., 1.])
+    same(f(x, w), (3.0, [1., 0., 0.]))
 def moments_forward():
     f = jax.jit(kernel("moments_forward"))
     same(f(X, W, np.array([1., -1.]), 2.0), ([2.5, 3., 9.], J, [10., 11.5, 6.], [0., -.5, 6.]))
@@ -336,7 +460,7 @@ def moments_reverse():
     same(jax.vmap(f, (None, None, 0))(X, W, np.eye(3))[1], ([.5, .5], [1., 1.5], [6., 0.]))
 import traceback
 for check in (spring_pair, spring_relaxed, spring_arm, pooled_slope, cascade_slope, weighted_slope, shifted_slope,
-              moments_forward, moments_swept, tiles_jacobian, moments_reverse):
+              tied_slope, scaled_slope, shifted_rows_slope, steered_slope, moments_forward, moments_swept, tiles_jacobian, moments_reverse):
     try:
         check()
         print("PASS", check.__name__)
@@ -351,6 +475,10 @@ const JAX_KERNELS = (
     cascade_slope = (cascade_slope, (:energy, :dx, :dL), "argnums=(0, 1)"),
     weighted_slope = (weighted_slope, (:total, :dx), "jax.value_and_grad(value_and_gradient)("),
     shifted_slope = (shifted_slope, (:density, :dz, :dm), "argnums=(0, 1)"),
+    tied_slope = (tied_slope, (:energy, :da, :db), "argnums=(0, 1)"),
+    scaled_slope = (scaled_slope, (:energy, :da, :db), "argnums=(0, 1)"),
+    shifted_rows_slope = (shifted_rows_slope, (:density, :dx, :dshift), "argnums=(0, 1)"),
+    steered_slope = (steered_slope, (:total, :dx), "jax.value_and_grad(value_and_gradient)("),
     moments_forward = (moments_forward, (:value, :jacobian, :tangent, :along), "jax.jvp("),
     moments_swept = (moments_swept, :total, "jax.jvp("),
     tiles_jacobian = (tiles_jacobian, (:tile, :jacobian), "jax.jacfwd("),

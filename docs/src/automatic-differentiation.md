@@ -161,6 +161,38 @@ Each target differentiates with its own automatic differentiation:
 
 A refusal names the constructor and what is missing. C++ has Enzyme's reverse entry of one scalar result, and no entry yet for forward mode or for the cotangent of an array. A `derivative_rule` without a forward branch has no forward derivative on any target, so a pushforward or Jacobian of a kernel that calls one raises the backend's own error.
 
+### Functions that bring their own slope
+
+A sub-kernel can call a function whose derivative its author supplies, such as a tabulated potential or an external solver. State the value and the slope in one [derivative graph](manual-derivative-rules.md) and call the rule built from it. Each backend then uses the supplied slope and does not differentiate the function.
+
+```@example gradients
+half_square(a) = sum(abs2, a) / 2
+half_square_and_slope(a) = (sum(abs2, a) / 2, 1.0 .* a)
+
+function with_slope(value_op, value_and_slope_op)
+    @kernel graph(x::Vector{Float64}, value_bar::Float64) = begin
+        @recipe (cost=4) value::Float64 = value_op(x)
+        @recipe (cost=5) (value, slope::Vector{Float64}) = value_and_slope_op(x)
+        @recipe (cost=1) x_bar::Vector{Float64} = value_bar .* slope
+        return value, x_bar
+    end
+    derivative_rule(graph; primal=:value, covector=:value_bar, cotangents=(x=:x_bar,))
+end
+const potential = with_slope(half_square, half_square_and_slope)
+
+@kernel tied(a::Vector{Float64}, b::Vector{Float64}, s::Float64) = begin
+    energy = s * sum(abs2, a .- b) / 2 + potential(a)
+end
+const tied_slope = ad_value_and_gradient_kernel(tied, AutoEnzyme();
+    active=(:a, :b), want=:energy)
+
+tied_value = tied_slope([1.0, 2.0], [3.0, 5.0], 2.0)
+@assert tied_value == (15.5, (a=[-3.0, -4.0], b=[4.0, 6.0]))
+tied_value
+```
+
+The value alone takes the first recipe. A gradient takes the second, once. A function with an array result supplies its pullback in the same way: an array covector and the cotangents it gives.
+
 ## Where the gradient's time goes
 
 `ad_cost_profile(ad, q, data, scale)` times warm calls of the prepared program and of its gradient, then splits both by the program's statements under Julia's sampling profiler. Every program ReactiveKernels compiles runs each assigning statement in a source scope named after the value it assigns, and native Enzyme keeps those scopes in the reverse pass, so the parts add up to the measured gradient. Each part reports its value time, gradient time, their ratio, its Julia heap bytes, the share of its gradient time spent managing memory (allocating, freeing, zero-filling or copying, including native Enzyme's tape `malloc`/`free`) and the package function it spends its time in when it calls one. Garbage collection is reported as its own part, whichever statement's allocation started it. `(outside generated code)` is the code around the program: the driver of ReactiveKernels and DifferentiationInterface, Enzyme's thunk that calls the derivative, and the caller. On Linux it is a few microseconds of dispatch per call, and its `mostly in` column names the function its samples ran in. It also takes every sample whose stack the profiler resolved to no frame of the program or its derivative. A large part there, or one that is mostly memory management, is therefore time the profiler could not place, not a cost of the driver: profiles of one gradient on two hosts have differed by a factor of almost a hundred in this part, mostly in memory management, while the whole gradient took about as long on both. Compare the statements' memory shares between such profiles before reading the part as the driver's cost. With `threshold = 4.0` it profiles only a program whose gradient costs more than four times its value. The [differentiation reference](api.md) documents the result.

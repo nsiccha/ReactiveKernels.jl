@@ -7,10 +7,10 @@
 # status, and its entry (`_cpp_gradient_entry`) asks Enzyme for the ordinary
 # reverse derivative, the active ports `enzyme_dup` and every other argument
 # `enzyme_const`. Each active port has a shadow of its own, so an array passed
-# to two of them gives each its own partial derivative. The caller calls that entry, so Enzyme differentiates the
-# sub-kernel alone, also where the call sits in the caller's loops, and a
-# nonzero status of the sub-kernel is the caller's. Both take the caller's
-# workspace first (`rk_context.ws`).
+# to two of them gives each its own partial derivative. The caller calls that
+# entry, so Enzyme differentiates the sub-kernel alone, also where the call
+# sits in the caller's loops, and a nonzero status of the sub-kernel is the
+# caller's. Both take the caller's workspace first (`rk_context.ws`).
 #
 # The sub-kernel's function takes an active port as the cut entry does (a
 # vector as data and length, a scalar by value) and every other argument as a
