@@ -100,27 +100,29 @@ end
 # aliasing, so `g(x, x)` with both inputs active would accumulate the two
 # partial derivatives into one array and return their sum twice. A view is
 # copied, so its derivative is an array of its own size and not a view of its
-# parent's. Returns the value and the leaves seen so far.
-_ad_separate_leaves(x) = first(_ad_separate_leaves(x, ()))
-_ad_separate_leaves(x, seen::Tuple) = x, seen
-_ad_separate_leaves(x::SubArray, seen::Tuple) = (y = copy(x); (y, (seen..., y)))
-function _ad_separate_leaves(x::AbstractArray, seen::Tuple)
-    y = _ad_shares_leaf(x, seen) ? deepcopy(x) : x
-    y, (seen..., y)
+# parent's. A value's type says which leaves it has, so the comparisons are
+# written out for it, and the result's type is known when the call compiles.
+_ad_leaf_copy(x::Array) = copy(x)
+_ad_leaf_copy(x::T) where {T<:AbstractArray} = deepcopy(x)::T
+function _ad_separated_leaf!(lines, leaves, @nospecialize(T), value)
+    T <: Tuple && return Expr(:tuple, (_ad_separated_leaf!(lines, leaves, fieldtype(T, i),
+        :(getfield($value, $i))) for i in 1:fieldcount(T))...)
+    T <: NamedTuple && return Expr(:call, NamedTuple{fieldnames(T)}, Expr(:tuple,
+        (_ad_separated_leaf!(lines, leaves, fieldtype(T, i), :(getfield($value, $i)))
+         for i in 1:fieldcount(T))...))
+    T <: AbstractArray || return value
+    leaf = Symbol(:leaf_, length(leaves) + 1)
+    shared = foldr((other, rest) -> :(Base.mightalias($leaf, $other) || $rest), leaves; init = false)
+    push!(lines, :($leaf = $value), T <: SubArray ? :($leaf = copy($leaf)) :
+        isempty(leaves) ? nothing : :($leaf = $shared ? _ad_leaf_copy($leaf) : $leaf))
+    push!(leaves, leaf)
+    leaf
 end
-_ad_separate_leaves(x::Tuple{}, seen::Tuple) = x, seen
-function _ad_separate_leaves(x::Tuple, seen::Tuple)
-    head, seen = _ad_separate_leaves(first(x), seen)
-    tail, seen = _ad_separate_leaves(Base.tail(x), seen)
-    (head, tail...), seen
+@generated function _ad_separate_leaves(x)
+    lines, leaves = Any[], Symbol[]
+    value = _ad_separated_leaf!(lines, leaves, x, :x)
+    Expr(:block, lines..., value)
 end
-function _ad_separate_leaves(x::NamedTuple{N}, seen::Tuple) where {N}
-    y, seen = _ad_separate_leaves(values(x), seen)
-    NamedTuple{N}(y), seen
-end
-_ad_shares_leaf(x, ::Tuple{}) = false
-_ad_shares_leaf(x, seen::Tuple) =
-    Base.mightalias(x, first(seen)) || _ad_shares_leaf(x, Base.tail(seen))
 
 # A call's active values, the point the backend differentiates at, the
 # constant contexts and the callable for these operands.
