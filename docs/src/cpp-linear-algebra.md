@@ -90,6 +90,8 @@ name the exception Julia 1.10 raises natively:
   is status 1 (`DimensionMismatch`), a zero on the diagonal status 4
   (`LAPACKException`). The solution has the element type Julia promotes to,
   `Float64` or `Float32`.
+- `rk_try_cholesky_lower(A)` and `rk_try_triangular_solve(L, b)`, whose
+  [failure is a value](dense-linear-algebra.md) and sets no status.
 - `Symmetric(A)` and `Symmetric(A, :L)`: the upper (default) or lower
   triangle and its mirror image.
 - `F = qr(A)` of a real matrix, read as `F.R` and `Matrix(F.Q)`, or

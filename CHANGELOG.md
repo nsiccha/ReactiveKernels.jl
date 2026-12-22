@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.248
+
+- `rk_try_cholesky_lower(A)` returns `(L, ok)` and
+  `rk_try_triangular_solve(T, b)` returns `(x, ok)`: a Cholesky factorization
+  and a triangular solve whose failure is a value a kernel reads instead of an
+  error. `ok` and what the arrays hold after a failure (NaN in `L`'s lower
+  triangle and in all of `x`) are the same natively, in `jax_source`, in the
+  portable `cpp_source` runtime and in WebAssembly. Under `jax.vmap` a matrix
+  that fails changes no other lane. A solve with a failed factor reports
+  `false` too. Where they succeed they give the values and ordinary derivatives
+  of `rk_cholesky_lower` and `\`, which keep throwing.
+
 ## 0.2.247
 
 - `jax_source` loses no write that a `compile_helper` function makes to an

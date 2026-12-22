@@ -7,6 +7,7 @@ const SITE_PAGES = [
         "Sequential recurrences" => "scan.md",
         "Prepared differentiation" => "automatic-differentiation.md",
         "Reusable buffers" => "nonallocating.md",
+        "Factorizations that report failure" => "dense-linear-algebra.md",
         "Graph inspection" => "visualization.md",
         "C++ source" => "cpp.md",
         "C++ translations" => "cpp-translations.md",
