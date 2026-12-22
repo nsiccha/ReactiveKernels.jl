@@ -189,6 +189,10 @@ non-`nothing`, opts the operation into structural CSE (gist §8).
 is kept on the planning recipe rather than the executable operation so it never
 enters prepared hot-state tuples. [`recipe_kind`](@ref) classifies a recipe as an
 authored plate, an authored scan or an ordinary recipe.
+
+`inputs` and `outputs` (tuples of [`Value`](@ref)s in call order) and `op` are
+part of the interface, and so are `name` and `id` of a `Value`. What `op` is for
+an authored recipe is internal; it can be called with the values of `inputs`.
 """
 struct Recipe
     id::Int

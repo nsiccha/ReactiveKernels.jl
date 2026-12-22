@@ -184,6 +184,10 @@ end
     total = sum(totals)
     return total
 end
+@kernel inventory_calls(f, x::Float64) = begin
+    y = f(x)
+    z = y + x
+end
 """
 Core.eval(@__MODULE__, Meta.parseall(INVENTORY_SOURCE))
 
@@ -205,6 +209,20 @@ _body(entry) = entry.kind === :plate ? plate_body(entry.recipe) : scan_body(entr
         @test count(recipe -> recipe_kind(recipe) === :scan, body) == 1
         @test recipe_kind(only(filter(recipe -> recipe.outputs[1].name === :total, recipes))) ===
               :ordinary
+    end
+
+    @testset "a called input, and the recipe a plan chose" begin
+        g = kernel_graph(inventory_calls)
+        named(name) = only(recipe for recipe in g.recipes if recipe.outputs[1].name === name)
+        @test calls_input(named(:y)) && !calls_input(named(:z))
+        @test [v.name for v in named(:y).inputs] == [:f, :x]
+        p = plan(inventory_calls)
+        @test selected_recipe(p, port(inventory_calls, :y)) === named(:y)
+        @test selected_recipe(p, port(inventory_calls, :x)) === nothing
+        @test canon_id(g, port(inventory_calls, :y).id) isa ValueId
+        @test [entry.recipe for entry in recipe_inventory(g)] == g.recipes
+        @test [entry.recipe for entry in recipe_inventory(p)] == p.recipes
+        @test [v.name for v in inputs(inventory_calls)] == [:f, :x]
     end
 
     @testset "entries are depth-first, with depth and parent" begin
