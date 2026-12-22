@@ -66,13 +66,13 @@ gathered_plate_julia(x, g, b, n) = (s::Float64 = n; sum((x .- b[g]) ./ (s * s)))
 # is an integer here, and a cell that is none is an error.
 @kernel converted_cells(x::Vector{Float64}) = begin
     cells::Vector{Int64} = plate(x) do xi
-        xi * 2
+        xi * 2.0
     end
     z = sum(cells)
     return z
 end
 function converted_cells_julia(x)
-    cells::Vector{Int64} = x .* 2
+    cells::Vector{Int64} = x .* 2.0
     sum(cells)
 end
 
@@ -105,11 +105,12 @@ c_types(::Type{T}) where {T} = (T,)
 c_types(::Type{Vector{T}}) where {T} = (Ptr{T}, Int64)
 c_values(x) = (x,)
 c_values(x::Vector) = (x, length(x))
-function portable_call(handle, name, args)
-    out = Ref(NaN)
+# The status of a portable entry and its result, of type `R`.
+function portable_call(handle, name, args, ::Type{R}) where {R}
+    out = Ref(zero(R))
     signature = Any[T for a in args for T in c_types(typeof(a))]
     operands = Any[v for a in args for v in c_values(a)]
-    status = @eval ccall($(Libdl.dlsym(handle, name)), Cint, ($(signature...), Ref{Cdouble}),
+    status = @eval ccall($(Libdl.dlsym(handle, name)), Cint, ($(signature...), Ref{$R}),
                          $(operands...), $out)
     status, out[]
 end
@@ -117,20 +118,28 @@ end
 # FlatPPL has no conversion to emit, so a local that would change its value is
 # refused, and one that keeps it leaves no trace: here an integer that becomes
 # the same real number.
-@kernel same_value_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}, n::Int64) = begin
+@kernel same_type_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}) = begin
     y::Vector{Float64} = x
-    m::Float64 = n
     z = plate(y, g) do xi, gi
         e::Float64 = xi - b[gi]
-        e * m
+        e * e
     end
     return z
 end
-@kernel no_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}, n::Int64) = begin
+@kernel no_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}) = begin
     z = plate(x, g) do xi, gi
         e = xi - b[gi]
-        e * n
+        e * e
     end
+    return z
+end
+@kernel widened_half(n::Int64) = begin
+    y::Float64 = n
+    z = y / 2
+    return z
+end
+@kernel half(n::Int64) = begin
+    z = n / 2
     return z
 end
 
@@ -198,14 +207,15 @@ end
                 try
                     for (name, _, julia, args) in CASES
                         @testset "$name" begin
-                            status, value = portable_call(handle, Symbol(:rules_, name), values(args))
+                            expected = julia(values(args)...)
+                            status, value = portable_call(handle, Symbol(:rules_, name), values(args), typeof(expected))
                             @test status == 0
-                            @test value ≈ julia(values(args)...) rtol = 1e-14
+                            @test value ≈ expected rtol = 1e-14
                         end
                     end
                     # Status 7: an inexact conversion.
-                    @test first(portable_call(handle, :rules_integer_local, (2.5,))) == 7
-                    @test first(portable_call(handle, :rules_converted_cells, ([1.25],))) == 7
+                    @test first(portable_call(handle, :rules_integer_local, (2.5,), Float64)) == 7
+                    @test first(portable_call(handle, :rules_converted_cells, ([1.25],), Int64)) == 7
                 finally
                     Libdl.dlclose(handle)
                 end
@@ -214,8 +224,9 @@ end
     end
 
     @testset "in FlatPPL" begin
-        data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0], n = 3)
-        @test RK.flatppl_source(same_value_local, data).text == RK.flatppl_source(no_local, data).text
+        data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0])
+        @test RK.flatppl_source(same_type_local, data).text == RK.flatppl_source(no_local, data).text
+        @test RK.flatppl_source(widened_half, (; n = 5)).text == RK.flatppl_source(half, (; n = 5)).text
         keeps = RK._FlatPPL.keeps_value
         @test keeps(Vector{Int64}, Vector{Float64}) && keeps(typeof(view([1.0], 1:1)), Vector{Float64})
         @test !keeps(Vector{Float64}, Vector{Int64}) && !keeps(Float64, Float32)
