@@ -66,4 +66,37 @@ end
     @test_throws ArgumentError flatppl_law(D.bernoulli, ("x",); ports=(:log_rate,))
     @test_throws ArgumentError flatppl_law(normal, ("x",); ports=(:logit,))
 end
+
+@testset "Response means, scales and shapes" begin
+    for (f, ports, law) in (
+            (D.negative_binomial2, (:mu, :phi), "NegativeBinomial(y, ((y) / (x)))"),
+            (D.negative_binomial2, (:log_mu, :phi), "NegativeBinomial(y, ((y) / (exp(x))))"),
+            (D.gamma, (:mu, :shape), "Gamma(y, ((y) / (x)))"),
+            (D.gamma, (:log_mu, :shape), "Gamma(y, exp(log(y) - (x)))"),
+            (D.gamma, (:scale, :shape), "Gamma(y, (1.0 / (x)))"),
+            (D.beta, (:mu, :precision), "Beta(((y) * (x)), ((y) * (1.0 - (x))))"),
+            (D.beta, (:logit_mu, :precision), "Beta(((y) * invlogit(x)), ((y) * invlogit(-(x))))"),
+            (D.weibull, (:theta, :k), "Weibull(y, x)"),
+            (D.weibull, (:log_theta, :k), "Weibull(y, exp(x))"))
+        @test flatppl_law(f, ("x", "y"); ports) == law
+        @test flatppl_law(f, ("eta + offset", "aux"); ports, broadcast=true) ==
+              "broadcast((x, y) -> $law, eta + offset, aux)"
+        for broadcast in (false, true)
+            @test_throws ArgumentError flatppl_law(f, ("x",); ports, broadcast)
+            @test_throws ArgumentError flatppl_law(f, ("x", "y"); ports=(:mu, :unknown), broadcast)
+        end
+    end
+    @test flatppl_law(D.beta, ("a + b", "s + t"); ports=(:logit_mu, :precision)) ==
+          "Beta(((s + t) * invlogit(a + b)), ((s + t) * invlogit(-(a + b))))"
+    @test flatppl_law(D.gamma, ("a + b", "s + t"); ports=(:log_mu, :shape)) ==
+          "Gamma(s + t, exp(log(s + t) - (a + b)))"
+    for (f, ports) in ((D.beta, (:a, :b)), (D.gamma, (:shape, :rate)), (D.weibull, (:k, :theta)))
+        for broadcast in (false, true)
+            @test flatppl_law(f, ("x", "y"); ports, broadcast) ==
+                  flatppl_law(f, ("x", "y"); broadcast)
+        end
+    end
+    @test_throws ArgumentError flatppl_law(D.gamma, ("s", "x"); ports=(:shape, :mu))
+    @test_throws ArgumentError flatppl_law(normal, ("x", "y"); ports=(:mu, :phi))
+end
 end
