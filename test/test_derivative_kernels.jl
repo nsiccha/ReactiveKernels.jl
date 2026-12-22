@@ -457,6 +457,49 @@ const PULLED_KERNEL = KernelSpec(PULLED; externals = (; slope = SPRING_A))
     end
 end
 
+# Both kernels compiled through static Enzyme: a gradient in two vectors and a
+# scalar, the same with one array given to both vectors, and the method's loop.
+const CPP_DRIVER = """
+#include <cstdio>
+int main() {
+  const double a[] = {1, 2}, b[] = {3, 5};
+  double x[2], y[2];
+  spring_pair_outputs pair = {0, {x, 2, 0}, {y, 2, 0}, 0};
+  for (const double* end : {b, a}) {
+    const spring_pair_inputs in = {{a, 2}, {end, 2}, 2};
+    if (spring_pair(&in, &pair)) return 1;
+    std::printf("%.17g %.17g %.17g %.17g %.17g %.17g\\n", pair.rk_energy, x[0], x[1], y[0], y[1], pair.rk_ds);
+  }
+  relaxed_outputs ends = {{{x, 2, 0}, {y, 2, 0}, 0}};
+  const relaxed_inputs in = {{a, 2}, {b, 2}, 2, 0.125, 3};
+  if (relaxed(&in, &ends)) return 1;
+  std::printf("%.17g %.17g %.17g %.17g %.17g\\n", x[0], x[1], y[0], y[1], ends.rk_result.rk_energy);
+}
+"""
+@testset "C++: compiled values" begin
+    plugin = get(ENV, "RK_CPP_ENZYME_PLUGIN", "")
+    clang = Sys.which(get(ENV, "RK_CPP_ENZYME_CLANG", "clang++-21"))
+    opt = Sys.which(get(ENV, "RK_CPP_ENZYME_OPT", "opt-21"))
+    if isempty(plugin) || clang === nothing || opt === nothing
+        @test_skip "static Enzyme needs RK_CPP_ENZYME_PLUGIN and LLVM 21 tools"
+    else
+        mktempdir() do dir
+            file(name) = joinpath(dir, name)
+            write(file("springs.cpp"),
+                string(cpp_source(spring_pair; want = (:energy, :da, :db, :ds), name = :spring_pair, runtime = :portable)),
+                string(cpp_source(RELAXED_KERNEL; want = :result, name = :relaxed, runtime = :portable)), CPP_DRIVER)
+            run(`$clang -std=c++17 -O2 -fno-exceptions -S -emit-llvm $(file("springs.cpp")) -o $(file("p.ll"))`)
+            ok = success(pipeline(`$opt -load-pass-plugin=$plugin -passes=preserve-nvvm,enzyme -S $(file("p.ll")) -o $(file("e.ll"))`;
+                stderr = file("enzyme.log")))
+            ok || error("static Enzyme failed:\n" * read(file("enzyme.log"), String))
+            run(`$opt -passes=default\<O2\> $(file("e.ll")) -o $(file("o.bc"))`)
+            run(`$clang $(file("o.bc")) -o $(file("springs"))`)
+            @test readlines(`$(file("springs"))`) ==
+                  ["13 -4 -6 4 6 6.5", "0 0 0 0 0 0", "1.875 3.3125 2.125 3.6875 0.203125"]
+        end
+    end
+end
+
 # One script for every module: a module per kernel, exact values, `jax.vmap`.
 const JAX_CHECK = raw"""
 import importlib, jax, numpy as np
