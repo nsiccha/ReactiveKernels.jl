@@ -116,7 +116,12 @@ function liveness(p::Procedure)
     facts
 end
 
-# Every name assigned anywhere inside a step, its nested blocks included.
+"""
+    assigned_in(step, found = Set{Symbol}()) -> Set{Symbol}
+
+Every name assigned anywhere inside a step: by the step itself, by the steps
+of its nested blocks, and a loop's index.
+"""
 function assigned_in(s::Step, found = Set{Symbol}())
     union!(found, writes(s))
     s isa Repeat && s.index !== nothing && push!(found, s.index)
@@ -143,6 +148,23 @@ function joined(s::Union{If,Repeat,While,Switch}, facts::Live)
         assigned_in(inner, inside)
     end
     sort!(collect(intersect(inside, needed)))
+end
+
+"""
+    while_state(step::While, facts) -> (entering, tested)
+
+The names a `while` threads, at its two points: `entering` its test (before
+the first pass and after every pass) and `tested` (after the test, where the
+loop is left or the body runs). [`joined`](@ref) gives neither: a name the
+test assigns and only the body reads, the condition among them, is in
+`tested` alone. Both are sorted.
+"""
+function while_state(s::While, facts::Live)
+    written = assigned_in(s)
+    head = facts.before
+    body_top = isempty(s.body) ? head : first(facts.inner[2]).before
+    tested = isempty(s.test) ? push!(union(facts.after, body_top), s.condition) : last(facts.inner[1]).after
+    sort!(collect(intersect(written, head))), sort!(collect(intersect(written, tested)))
 end
 
 # A step's declared hint (`merged`, `carried`) must cover what liveness finds.

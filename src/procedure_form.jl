@@ -77,18 +77,31 @@ output. Throws a [`ProcedureError`](@ref) when the callee does not take them.
 function output_types end
 
 """
-    External(name; inputs, outputs)
+    External(name; inputs, outputs, sizes = ())
 
 A call left open: a typed signature with no kernel behind it. Whoever runs
 the procedure supplies it, for example a model's value and gradient.
+
+`sizes` are the positions of the integer inputs that set the size of a
+result. A target with fixed shapes needs the values of those before the
+procedure runs ([`static_names`](@ref)).
 """
 struct External <: Callee
     name::Symbol
     inputs::Vector{Type}
     outputs::Vector{Type}
+    sizes::Vector{Int}
+    function External(name::Symbol, inputs, outputs, sizes = Int[])
+        inputs = collect(Type, inputs)
+        sizes = sizes isa Integer ? Int[sizes] : collect(Int, sizes)
+        for k in sizes
+            k in eachindex(inputs) && inputs[k] <: Integer && inputs[k] !== Bool || throw(ProcedureError(
+                "the open call `", name, "` names input ", k, " as a size, which is no integer input"))
+        end
+        new(name, inputs, collect(Type, outputs), sizes)
+    end
 end
-External(name::Symbol; inputs, outputs) =
-    External(name, collect(Type, inputs), collect(Type, outputs))
+External(name::Symbol; inputs, outputs, sizes = ()) = External(name, inputs, outputs, sizes)
 callee_name(c::External) = c.name
 function output_types(c::External, inputs::Tuple)
     collect(Type, inputs) == c.inputs || throw(ProcedureError(
@@ -528,6 +541,44 @@ function callees(p::Procedure)
     found = Callee[]
     walk(block) = for s in block
         s isa Call && !any(c -> c === s.callee, found) && push!(found, s.callee)
+        foreach(walk, blocks(s))
+    end
+    walk(p.body)
+    found
+end
+
+"""
+    sites(step) -> Vector{ErrorSite}
+
+The failures a step can report itself, in a fixed order: a count that is
+negative; a slice index out of range, then a replacement of the wrong size; a
+selector that is no case; a mapped call without a slice, then with slices of
+different numbers; an author's check. A call of a callee that reports
+failures of its own has one site for all of them.
+"""
+sites(::Step) = ErrorSite[]
+sites(::Union{Repeat,Positive}) = [REPEAT_COUNT]
+sites(::ReadSlice) = [SLICE_RANGE]
+sites(::ReplaceSlice) = [SLICE_RANGE, SLICE_AXES]
+sites(::Switch) = [SWITCH_RANGE]
+sites(s::Check) = [s.site]
+sites(s::Call) = sites(s.callee)
+sites(c::Callee) = [ErrorSite(:failure, string("the call of `", callee_name(c), "` failed"))]
+sites(::FunctionCallee) = ErrorSite[]
+sites(c::Mapped) = [MAPPED_EMPTY; MAPPED_LENGTHS; sites(c.callee)]
+
+"""
+    error_sites(procedure) -> Vector{ErrorSite}
+
+Every failure a procedure can report, numbered once: for each step in the
+order of the text, its own [`sites`](@ref), then those of its nested blocks.
+A target that returns a status code returns 0, or the number of the first
+site that failed; the host turns that number into the exception of the site.
+"""
+function error_sites(p::Procedure)
+    found = ErrorSite[]
+    walk(block) = for s in block
+        append!(found, sites(s))
         foreach(walk, blocks(s))
     end
     walk(p.body)

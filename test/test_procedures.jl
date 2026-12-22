@@ -737,4 +737,40 @@ end
     @test_throws ProcedureError batched(leapfrog; count = :q)
 end
 
+@testset "what a target with fixed shapes and status codes reads" begin
+    case(name) = PROCEDURE_CASES[findfirst(k -> k.procedure.name === name, PROCEDURE_CASES)].procedure
+    # Every failure a procedure can report, numbered in the order of its text.
+    failed(name) = ErrorSite(:failure, "the call of `$name` failed")
+    @test error_sites(case(:filled)) == [failed(:zero_columns), P.REPEAT_COUNT, failed(:scale_index),
+        P.SLICE_RANGE, P.SLICE_AXES, failed(:total), failed(:add)]
+    @test error_sites(case(:chosen)) == [P.SWITCH_RANGE, failed(:add), failed(:add)]
+    @test error_sites(case(:checked)) == [ErrorSite(:failure, "the step size must be positive")]
+    @test sites(Call(:ys, Mapped(External(:f; inputs = (Float64,), outputs = (Float64,)); mapped = (true,)), :xs)) ==
+        [P.MAPPED_EMPTY, P.MAPPED_LENGTHS, failed(:f)]
+    @test isempty(sites(Call(:x, add, (:x, :x))))
+
+    # The state of a `while`: the test assigns `next` and `running` for the body only.
+    loop = While([Call(:next, add, (:x, :delta)), Call(:running, under, (:next, :limit))], :running, [Assign(:x, :next)])
+    p = Procedure(:stepped; inputs = [:x => Float64, :delta => Float64, :limit => Float64], outputs = :x, body = [loop])
+    @test joined(loop, only(liveness(p))) == [:x]
+    @test while_state(loop, only(liveness(p))) == ([:x], [:next, :running, :x])
+
+    # Integer names known before the procedure runs.
+    p = Procedure(:sized; inputs = [:n => Int, :m => Int, :x => Float64], outputs = (:a, :k),
+        types = (; k = Int, a = Matrix{Float64}, b = Vector{Float64}),
+        body = [Literal(:k, 3), Reserve(:a; size = (:n, :k)), Repeat(:m, [Assign(:k, :m)]), Reserve(:b; size = (:k,))])
+    known = static_names(p, :n)
+    @test [k.before for k in known] == [Set([:n]), Set([:n, :k]), Set([:n, :k]), Set([:n])]
+    @test only(only(known[3].inner)).before == Set([:n])
+    @test last.(unknown_sizes(p, :n)) == [:k]
+    @test last.(unknown_sizes(p, ())) == [:n, :k]
+    @test_throws ProcedureError static_names(p, :x)
+    @test_throws ProcedureError static_names(p, :missing)
+    # A size that an open call takes.
+    @test last.(unknown_sizes(case(:filled), ())) == [:n]
+    @test isempty(unknown_sizes(case(:filled), :n))
+    @test_throws ProcedureError External(:f; inputs = (Float64,), outputs = (Float64,), sizes = 1)
+    @test_throws ProcedureError External(:f; inputs = (Int,), outputs = (Float64,), sizes = 2)
+end
+
 end
