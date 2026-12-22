@@ -3059,6 +3059,10 @@ function _cpp_call(ctx, f, args)
     f === _native_mul && return _cpp_call(ctx, *, args)
     f === _native_exp && return _cpp_call(ctx, exp, args)
     f === _kernel_tuple_pack && return _cpp_tuple(_cpp_value.(Ref(ctx), args))
+    if f isa _KernelRecord
+        fields = _cpp_tuple(_cpp_value.(Ref(ctx), args))
+        return _CppValue(fields.code, NamedTuple{_record_names(f),fields.T}, fields.owned)
+    end
     f === stack && return _cpp_stack(ctx, args, Pair{Symbol,Any}[])
     f === cumsum && return _cpp_cumsum(ctx, args, Pair{Symbol,Any}[])
     (f === _native_vcat || f === vcat) && return _cpp_cat(ctx, :vcat, args)

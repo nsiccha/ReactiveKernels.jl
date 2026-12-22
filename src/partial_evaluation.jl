@@ -989,7 +989,8 @@ function _partial_speculate_recipes(inner::Plan, bound::Set{ValueId}, excluded::
             copy(g.producers), copy(g.aliases), g.version, nothing, copy(g.checks)))
         values = Value[]
         for node in rebuilt.nodes
-            value = value!(copied, Symbol(only(r.outputs).name, :_arm_part, length(values) + 1),
+            # A destructured branch has several outputs; the first names its parts.
+            value = value!(copied, Symbol(first(r.outputs).name, :_arm_part, length(values) + 1),
                            Any)
             available = (r.inputs..., values...)
             part_op = _KernelSourceOp(Val(Symbol(kernel_sourceop_token(r.op), :_arm,

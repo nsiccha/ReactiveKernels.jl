@@ -490,6 +490,7 @@ function call!(ctx, f, args; broadcast=false)
         return stack_rows(args...)
     end
     f === tuple && !broadcast && return fields(args)
+    f isa RK._KernelRecord && !broadcast && return NamedTuple{RK._record_names(f)}(Tuple(args))
     if any(x -> x isa Tuple, args)
         !broadcast && length(args) == 2 && first(args) isa Tuple &&
             f in (getindex, RK._readonly_gather) || unsupported("tuple operation $f")
