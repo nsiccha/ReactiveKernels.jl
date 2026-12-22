@@ -150,10 +150,9 @@ RK.input_check!(same_width, :x, check_width, :x, :width)
     for i in ([0], [3])
         @test_throws "index outside" RK.flatppl_source(indexed, (; x, i))
     end
-    # Native evaluation skips an invalid read. Reject the unsupported
-    # branch before emitting an unconditional gather.
+    # Native evaluation skips an invalid read. So must the emitted gather.
     @test RK.prepare(guarded)(x, 0, 0.7) == 0.7
-    @test_throws ArgumentError RK.flatppl_source(guarded, (; x, i=0, fallback=0.7))
+    @test occursin("port1[ifelse(", RK.flatppl_source(guarded, (; x, i=0, fallback=0.7)).text)
     @test_throws "empty input" RK.flatppl_source(indexed, (x=Float64[], i=1))
 end
 
@@ -1964,9 +1963,8 @@ end
 @testset "Arithmetic cannot make an invalid read or an effect safe" begin
     # CONTRIBUTING.md, Lazy branches. FlatPPL ifelse evaluates both operands.
     @test RK.prepare(invalid_read)([2.0], 0) == -Inf
-    for i in (0, 1)
-        @test_throws "lazy branch" emit(invalid_read, (x=[2.0], i=i))
-    end
+    @test_throws BoundsError RK.prepare(invalid_read)([2.0], 2)
+    @test_throws "not proven inside 1:1" emit(invalid_read, (x=[2.0], i=2))
     @test RK.prepare(invalid_call)(false, 0.5) == 0.5
     @test_throws "lazy branch: unsupported call" emit(invalid_call, (flag=false, x=0.5))
 end
@@ -2054,7 +2052,7 @@ end
     F = RK._FlatPPL
     ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
              active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
-             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}())
+             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}(), values=IdDict{F.Term,Any}())
     x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
     function read_arm(ex; context=ctx())
         F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
@@ -2083,7 +2081,9 @@ end
             "uninitialized local u" => :(let; u = u; u end),
             "nested assignment" => quote; u = (v = x); u + v end,
             "local conversion of u" => :(let; local u::$(Int); u = x; u end),
-            "lazy branch: deferred expression" => :(let u = xs[1]; u end),
+            "lazy branch: read of an array" => :(let u = x[1]; u end),
+            "not proven inside 1:3" => :(let u = xs[4]; u end),
+            "lazy branch: deferred expression" => :(let u = [x, s][1]; u end),
             "lazy branch: deferred expression" => quote; xs[1] = x; x end,
             "lazy branch: non-scalar operand" => :(let u = xs; x end),
             "lazy branch: unsupported call" => quote; u = error(x); u end,
@@ -2096,6 +2096,121 @@ end
     @test_throws "authored argument x" read_arm(zero_or(Expr(:block, check(typed(Int)), :x)))
     # A check of a value may throw, so an unused arm cannot hold one.
     @test_throws "non-authored check" read_arm(zero_or(Expr(:block, check(isfinite), :x)))
+end
+
+end
+
+module FlatPPLGuardedReadTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel scalar_read(x, i, fallback) = y = i > 0 ? log(x[i]) : fallback
+@kernel real_guard(x, a, i) = y = a > 0.0 ? a * x[i] : a
+# Each arm reads one array at a position outside the other.
+@kernel timeline(x, past) = begin
+    H = length(past)
+    y = plate(1:(H + length(x))) do s
+        s - H >= 1 ? x[s - H] : past[s]
+    end
+end
+@kernel by_group(x, b, g) = begin
+    y = plate(x, g) do xi, k
+        1 <= k <= length(b) ? xi * b[k] : xi
+    end
+end
+@kernel through(x, idx, i) = y = i > 0 ? x[idx[i]]^2 : 0.0
+@kernel by_row(M, r, c) = begin
+    y = plate(r) do i
+        i > 0 ? M[i, c] : 0.0
+    end
+end
+@kernel second_or_first(x) = y = length(x) >= 2 ? x[2] : x[1]
+# The interval of t alone is far wider than 1:T.
+@kernel long_format(R, P) = begin
+    T = div(length(R), P)
+    y = plate(1:length(R)) do i
+        g = div(i - 1, T) + 1
+        t = i - (g - 1) * T
+        t > 1 ? R[(g - 1) * T + t - 1] : R[(P - g) * T + t]
+    end
+end
+@kernel nested_read(x, b, g) = begin
+    y = plate(x, g) do xi, k
+        k > 0 ? (xi > 0 ? log(xi) * b[k] : b[k]) : xi
+    end
+end
+@kernel chase(xs, next) = begin
+    y = scan(xs; init=1) do k, x
+        n = next[k]
+        (n, n)
+    end
+end
+@kernel count_up(xs) = begin
+    y = scan(xs; init=1) do k, x
+        n = k + 1
+        (n, n)
+    end
+end
+
+emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
+native(f, inputs) = RK.prepare(f; want=:y)(values(inputs)...)
+const outside = "is not proven inside"
+
+@testset "A selected read must be inside the array" begin
+    x = [1.0, 2.0]
+    read = emit(scalar_read, (; x, i=2, fallback=0.7))
+    guard = "((0 <= port2) && !(port2 <= 0))"
+    @test occursin("port1[ifelse($guard, port2, 1)]", read.text)
+    @test native(scalar_read, (; x, i=0, fallback=0.7)) == 0.7
+    # Neither the selected arm nor the length changes the source.
+    for (n, i) in ((2, 0), (2, -5), (1, 0), (500, 499))
+        @test emit(scalar_read, (; x=ones(n), i, fallback=0.7)).text == read.text
+    end
+    @test_throws BoundsError native(scalar_read, (; x, i=3, fallback=0.7))
+    @test_throws outside emit(scalar_read, (; x, i=3, fallback=0.7))
+    # The sign of a real parameter is unknown, so its arm can be selected.
+    @test native(real_guard, (; x, a=-0.5, i=0)) == -0.5
+    @test_throws outside emit(real_guard, (; x, a=-0.5, i=0))
+    @test emit(real_guard, (; x, a=-0.5, i=1)).dims == ()
+    # A second index is read under the same condition as the first.
+    @test native(through, (; x, idx=[2, 9], i=1)) == 4.0
+    @test emit(through, (; x, idx=[2, 9], i=1)).text == emit(through, (; x, idx=[9], i=0)).text
+    @test_throws outside emit(through, (; x, idx=[2, 9], i=2))
+    @test emit(second_or_first, (; x)).text == emit(second_or_first, (; x=[1.0])).text
+end
+
+@testset "Every cell proves its own index" begin
+    lines = emit(timeline, (x=[1.0, 2.0, 3.0], past=[0.5, 0.6]))
+    @test lines.dims == (5,)
+    for (n, h) in ((1, 5), (40, 1))
+        other = emit(timeline, (x=ones(n), past=ones(h)))
+        @test (other.text, other.dims) == (lines.text, (n + h,))
+    end
+    d = (x=[1.0, 2.0, 3.0], b=[0.5, 0.6], g=[0, 2, 7])
+    @test native(by_group, d) == [1.0, 1.2, 3.0]
+    @test emit(by_group, d).text == emit(by_group, (x=[1.0], b=[0.5], g=[1])).text
+    @test_throws outside emit(nested_read, d)
+    @test emit(nested_read, (; d..., g=[0, 2, -7])).dims == (3,)
+    M = [1.0 2.0; 3.0 4.0]
+    # The column is shared by all cells, and is read only if one selects it.
+    @test occursin("ifelse(lany(", emit(by_row, (; M, r=[0, 2], c=2)).text)
+    @test native(by_row, (; M, r=[0, 0], c=7)) == [0.0, 0.0]
+    @test emit(by_row, (; M, r=[0, 0], c=7)).text == emit(by_row, (; M, r=[0, 2], c=2)).text
+    @test_throws outside emit(by_row, (; M, r=[0, 3], c=2))
+    @test_throws outside emit(by_row, (; M, r=[0, 2], c=3))
+    @test native(long_format, (R=[1.0, 2.0, 3.0, 4.0], P=2)) == [3.0, 1.0, 1.0, 3.0]
+    @test emit(long_format, (R=ones(4), P=2)).text == emit(long_format, (R=ones(15), P=3)).text
+    @test_throws outside emit(long_format, (R=ones(5), P=2))
+end
+
+@testset "An integer carried by a scan has no known range" begin
+    # The seed says nothing about the later steps.
+    @test_throws BoundsError native(chase, (xs=[1, 2, 3], next=[2, 9]))
+    @test_throws "unverified index" emit(chase, (xs=[1, 2, 3], next=[2, 9]))
+    @test native(count_up, (; xs=[7, 7, 7])) == [2, 3, 4]
+    @test occursin("= (state + 1)", emit(count_up, (; xs=[7, 7, 7])).text)
 end
 
 end

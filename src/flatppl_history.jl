@@ -102,6 +102,7 @@ function history_scan!(ctx, op, step, args)
     clock = Term("t", Int, nothing, (1,n))
     h = HistoryWindow(prefix, clock, IdDict{Term,Term}(), nothing, false)
     inner = merge(local_context(ctx), (; history=h, trajectories=empty(ctx.trajectories)))
+    know!(inner, clock, 1:n)
     params = Any[Term("state.carry", seed.element)]
     columns = ["seed = $prefix"]
     for j in 2:length(args)-1
@@ -114,7 +115,7 @@ function history_scan!(ctx, op, step, args)
             push!(params, clock)
             continue
         else
-            push!(params, Term("data.arg$j[t]", a.element, nothing, a.bounds))
+            push!(params, step_arg(ctx, inner, a, "data.arg$j[t]"))
         end
         push!(columns, "arg$j = $a")
     end

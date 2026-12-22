@@ -1,0 +1,109 @@
+# Array reads inside an arm. FlatPPL's ifelse evaluates both arms, so the
+# read of an unselected arm needs a valid index of its own. Emission first
+# proves from the binding that every index which can be selected is inside
+# the array. The emitted read then uses element one where the arm is not
+# selected, and the selection discards that value and its derivative.
+
+# The integers and conditions of one scope, evaluated for the binding. Each
+# has one value per lane (a plate cell or a scan step) or one shared value.
+# `missing` is a value that emission does not know, or one that Julia never
+# computes because its arm is not selected. Only a read asks for them.
+struct Deferred
+    f::Function
+    args::Tuple
+end
+defer!(ctx, result, f, args) = (ctx.values[mapped(result, false)] = Deferred(f, Tuple(args)); result)
+know!(ctx, formal, value) = (ctx.values[mapped(formal, false)] = value; formal)
+
+function known(ctx, x::Term)
+    x.element === Int || x.element === Bool || return missing
+    x.bounds !== nothing && first(x.bounds) == last(x.bounds) && return first(x.bounds)
+    key = mapped(x, false)
+    value = get(ctx.values, key, nothing)
+    if value isa Deferred
+        value = evaluate(ctx, value.f, value.args)
+        ctx.values[key] = value
+    end
+    value === nothing || return value
+    raw = get(ctx.indices, key, nothing)
+    raw === nothing || return raw
+    x.julia_type <: AbstractUnitRange{Int} && x.bounds !== nothing &&
+        last(x.bounds) - first(x.bounds) + 1 == x.n && return first(x.bounds):last(x.bounds)
+    missing
+end
+
+function evaluate(ctx, f, args)
+    if f === getindex
+        x, i = args
+        raw = get(ctx.indices, mapped(x, false), nothing)
+        raw === nothing && return missing
+        return broadcast(j -> j !== missing && checkbounds(Bool, raw, j) ? raw[j] : missing, known(ctx, i))
+    end
+    broadcast(lane(f), (known(ctx, x) for x in args)...)
+end
+# Julia's & and | already give the three-valued results. A comparison of
+# reals has unknown operands, and so has an unknown result.
+lane(f) = f === (&) || f === (|) ? f :
+          f === ifelse ? select_lane :
+          f === div ? divide_lane : (xs...) -> any(ismissing, xs) ? missing : f(xs...)
+select_lane(c, a, b) = c === missing ? (a === b ? a : missing) : c ? a : b
+divide_lane(a, b) = a === missing || b === missing || b == 0 || (b == -1 && a == typemin(Int)) ?
+    missing : div(a, b)
+
+# Whether 1 <= i <= n wherever `active` can be true. The interval of i covers
+# all lanes. The values settle a read which is valid only under its guard.
+function selected_inside(ctx, i, n, active=nothing)
+    i.bounds !== nothing && 1 <= first(i.bounds) <= last(i.bounds) <= n && return true
+    selected = active === nothing ? true : known(ctx, active)
+    all(broadcast((c, j) -> c === false || j !== missing && 1 <= j <= n, selected, known(ctx, i)))
+end
+
+scalar_index(i) = i isa Term && i.element === Int && branch_scalar(i)
+# The text never depends on whether this binding needs the substitute. Only
+# the literal 1 is always inside, because inputs are never empty.
+function guarded_index(i, active)
+    (active === nothing || i.code == "1") && return i
+    # An index shared by all lanes needs one condition for all of them.
+    shared = i.n === nothing && active.n !== nothing
+    selection(shared ? Term("lany($active)", Bool) : active, i, Term("1", Int, nothing, (1, 1)))
+end
+
+function guarded_read(ctx, x, i, active)
+    x isa Term && !x.mapped && x.n !== nothing && x.element in (Float64, Int) ||
+        unsupported("lazy branch: read of an array that is not a plain vector")
+    scalar_index(i) || unsupported("lazy branch: expected a scalar integer index")
+    selected_inside(ctx, i, x.n, active) || unsupported(
+        "lazy branch: read $x[$i] is not proven inside 1:$(x.n) where its branch is selected")
+    at = guarded_index(i, active)
+    result = Term("$x[$at]", x.element, at.n, x.bounds, at.n !== nothing)
+    x.element === Int && defer!(ctx, result, getindex, (x, i))
+    result
+end
+
+function guarded_read(ctx, x, i, j, active)
+    x isa MatrixTerm || unsupported("lazy branch: expected a matrix read")
+    scalar_index(i) && scalar_index(j) || unsupported("lazy branch: expected scalar integer indices")
+    for (k, n) in ((i, x.rows), (j, x.cols))
+        selected_inside(ctx, k, n, active) || unsupported(
+            "lazy branch: index $k of $x is not proven inside 1:$n where its branch is selected")
+    end
+    a, b = guarded_index(i, active), guarded_index(j, active)
+    a.n === nothing && b.n === nothing && return Term("$x[$a, $b]", Float64)
+    # Two index vectors would select a rectangular block in the target.
+    a.n === nothing || b.n === nothing || unsupported("lazy branch: paired row and column indices")
+    code = a.n === nothing ? "$x[$a, :][$b]" : "$x[:, $b][$a]"
+    Term(code, Float64, something(a.n, b.n), nothing, true)
+end
+
+# Selection between the results of two arms, field by field for tuples.
+function select!(ctx, c, a::Tuple, b::Tuple)
+    length(a) == length(b) || unsupported("lazy branch: arms with different tuple lengths")
+    map((x, y) -> select!(ctx, c, x, y), a, b)
+end
+function select!(ctx, c, a::Term, b::Term)
+    y = selection(c, a, b)
+    y.element === Int && defer!(ctx, y, ifelse, (c, a, b))
+    y
+end
+select!(ctx, c, a, b) = unsupported("lazy branch: arms with different results")
+predicate!(ctx, f, args) = defer!(ctx, predicate(f, args), f, args)
