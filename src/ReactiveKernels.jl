@@ -176,6 +176,7 @@ include(joinpath("procedure_backends", "cpp", "ProceduresCpp.jl"))
 include(joinpath("procedure_backends", "jax", "ProceduresJAX.jl"))
 include(joinpath("procedure_backends", "device", "ProceduresDevice.jl"))
 include("procedure_kernels.jl")
+include("procedure_device.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError

@@ -1,7 +1,7 @@
 name = "ReactiveKernels"
 uuid = "78e9f072-d36b-4c73-b7a3-751b0eb26cf9"
 authors = ["Nikolas Siccha <nikolassiccha@gmail.com>"]
-version = "0.2.246"
+version = "0.2.247"
 
 [deps]
 DiffRules = "b552c78f-8df3-52c6-915a-8e097449b14b"
@@ -28,6 +28,7 @@ ChainRulesCore = "d360d2e6-b24c-11e9-a2a3-2a2ae2dbcce4"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 Enzyme_jll = "7cc45869-7501-5eee-bdea-0790c847d4ef"
 FourierTools = "b18b359b-aebc-45ac-a139-9c0ccbb2871e"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 MutatingFunctions = "8a4c2d94-4b3b-4f9e-be63-a3c0cd816e3a"
 OrdinaryDiffEqBDF = "6ad6398a-0878-4a85-9266-38940aa047c8"
 OrdinaryDiffEqLowOrderRK = "1344f307-1e59-4825-a18e-ace9aa3fa4c6"
@@ -43,6 +44,7 @@ ReactiveKernelsBDFExt = ["OrdinaryDiffEqBDF", "SciMLBase", "SciMLSensitivity"]
 ReactiveKernelsChainRulesCoreExt = "ChainRulesCore"
 ReactiveKernelsEnzymeExt = "Enzyme"
 ReactiveKernelsFourierToolsExt = ["FourierTools", "AbstractFFTs"]
+ReactiveKernelsKernelAbstractionsExt = "KernelAbstractions"
 ReactiveKernelsLowOrderRKExt = ["OrdinaryDiffEqLowOrderRK", "SciMLBase", "SciMLSensitivity"]
 ReactiveKernelsMutatingFunctionsExt = "MutatingFunctions"
 ReactiveKernelsSciMLODEExt = ["SciMLBase", "SciMLSensitivity"]
@@ -72,6 +74,7 @@ Enzyme_jll = "0.0.0 - 0.0.301, 0.0.303 - 0.0"
 FFTA = "0.3"
 FourierTools = "0.5.2"
 InverseFunctions = "0.1"
+KernelAbstractions = "0.9.34"
 LambertW = "1"
 LogExpFunctions = "0.3.6, 1.0.2"
 OutputSignatures = "0.1.6, 0.2"
@@ -104,6 +107,7 @@ Eigen_jll = "bc6bbf8a-a594-5541-9c57-10b0d0312c70"
 Enzyme = "7da242da-08ed-463a-9acd-ee780be4f1d9"
 FFTA = "b86e33f2-c0db-4aa1-a6e0-ab43e668529e"
 InteractiveUtils = "b77e0a4c-d291-57a0-90e8-8db25a27a240"
+KernelAbstractions = "63c18a36-062a-441e-b654-da1e3ab1ce7c"
 LambertW = "984bce1d-4616-540c-a9ee-88d1112d94c9"
 Libdl = "8f399da3-3557-5675-b5ff-fb832c97cbdb"
 LinearAlgebra = "37e2e46d-f89d-539d-b4ee-838fcccc9c8e"
@@ -118,4 +122,4 @@ TOML = "fa267f1f-6049-4f14-aa54-33bafae1ed76"
 Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
 
 [targets]
-test = ["AbstractFFTs", "BenchmarkTools", "Bessels", "CategoricalArrays", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "FFTA", "InteractiveUtils", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]
+test = ["AbstractFFTs", "BenchmarkTools", "Bessels", "CategoricalArrays", "ChainRulesCore", "Distributions", "Eigen_jll", "Enzyme", "FFTA", "InteractiveUtils", "KernelAbstractions", "LambertW", "Libdl", "LinearAlgebra", "Pkg", "SparseArrays", "SpecialFunctions", "StableRNGs", "StaticArrays", "Statistics", "TOML", "Test"]
