@@ -22,6 +22,25 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.247
+
+- A child kernel applied to elements in a kernel body, as in `child.(xs)`,
+  `map(child, xs)` or `sum(child, xs)`, lowers as its call in a comprehension
+  does: its recipes are inlined, or the child is prepared once when the caller
+  is defined if it holds a plate or a scan. The other functions are
+  `broadcast`, `prod`, `maximum`, `minimum`, `any`, `all` and `count`.
+  Before, every element looked the child's prepared kernel up at run time.
+  Native Enzyme reverse failed with `IllegalTypeAnalysisException`, an empty
+  input gave a `Vector{Any}`, and `js_source` refused the call. The same holds
+  in a `@traceable` function.
+- A child kernel with keyword defaults can be called in a comprehension, a
+  loop, a closure or a lazy arm. Defining the caller raised a `MethodError` for
+  `_KernelPreparedChild`.
+- `js_source` of two arrays built in one expression, such as
+  `sum([2v for v in x]) + sum([v * v for v in x])`, gives a module that runs.
+  It raised a `ReferenceError`: the first sum was computed inside the second
+  array's loop and read after it.
+
 ## 0.2.246
 
 - A stable rewrite no longer reads through a typed local that rounds its
