@@ -1,0 +1,189 @@
+module TestBackendPlanRules
+
+# The rules every lowering of a plan shares, followed from one small graph to
+# each target: a typed local converts where it is assigned (`_assigned_type`),
+# a plate gathers through an index, and a reduction folds its cells. Each
+# result is compared with the plain Julia function beside its kernel, so a
+# target (native included) that drops or moves a rule fails here.
+
+using ReactiveKernels, Test, Libdl
+import ReactiveKernels as RK
+include("jax_python.jl")
+
+@kernel scalar_local(n::Int64) = begin
+    y::Float64 = n
+    z = y * y
+    return z
+end
+scalar_local_julia(n) = (y::Float64 = n; y * y)
+
+@kernel integer_local(x::Float64) = begin
+    y::Int64 = x
+    z = y / 2
+    return z
+end
+integer_local_julia(x) = (y::Int64 = x; y / 2)
+
+@kernel vector_local(n::Vector{Int64}) = begin
+    v::Vector{Float64} = n
+    z = sum(v .* v)
+    return z
+end
+vector_local_julia(n) = (v::Vector{Float64} = n; sum(v .* v))
+
+@traceable neighbours(n::Int64) = (n, n + 1)
+@kernel joint_locals(n::Int64) = begin
+    a::Float64, b::Float64 = neighbours(n)
+    z = a * b
+    return z
+end
+joint_locals_julia(n) = (local a::Float64, b::Float64; (a, b) = neighbours(n); a * b)
+
+# The conversion inside a plate's cell, where the cells' type follows it.
+@kernel cell_local(n::Vector{Int64}) = begin
+    cells = plate(n) do k
+        a::Float64 = k
+        a * a
+    end
+    z = sum(cells)
+    return z
+end
+cell_local_julia(n) = sum(map(k -> (a::Float64 = k; a * a), n))
+
+# A gather and a scale every cell shares, computed from a typed local.
+@kernel gathered_plate(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}, n::Int64) = begin
+    s::Float64 = n
+    cells = plate(x, g) do xi, gi
+        (xi - b[gi]) / (s * s)
+    end
+    z = sum(cells)
+    return z
+end
+gathered_plate_julia(x, g, b, n) = (s::Float64 = n; sum((x .- b[g]) ./ (s * s)))
+
+const LARGE = 2^40 # `LARGE * LARGE` overflows an `Int64`
+const CASES = [
+    (:scalar_local, scalar_local, scalar_local_julia, (; n = LARGE)),
+    (:integer_local, integer_local, integer_local_julia, (; x = 6.0)),
+    (:vector_local, vector_local, vector_local_julia, (; n = [LARGE, 3])),
+    (:joint_locals, joint_locals, joint_locals_julia, (; n = LARGE)),
+    (:cell_local, cell_local, cell_local_julia, (; n = [LARGE, 3])),
+    (:gathered_plate, gathered_plate, gathered_plate_julia,
+     (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0], n = 2^33)),
+]
+types(args) = map(typeof, args)
+
+@testset "a plan's shared rules natively" begin
+    for (name, kernel, julia, args) in CASES
+        value = prepare(kernel; have = keys(args), want = :z)(values(args)...)
+        @testset "$name" begin
+            @test value === julia(values(args)...)
+        end
+    end
+    @test_throws InexactError prepare(integer_local; want = :z)(2.5)
+end
+
+@testset "a plan's shared rules in JavaScript" begin
+    if RK._js_default_node() === nothing
+        @test_skip "Node.js is needed to run the emitted module"
+    else
+        run(kernel, args) = only(RK.js_run(RK.js_source(kernel; have = keys(args), want = :z,
+            types = types(args)), :kernel, [values(args)]))
+        for (name, kernel, julia, args) in CASES
+            @testset "$name" begin
+                @test run(kernel, args).value ≈ julia(values(args)...) rtol = 1e-14
+            end
+        end
+        @test run(integer_local, (; x = 2.5)).error == "InexactError"
+    end
+end
+
+@testset "a plan's shared rules in JAX" begin
+    if rk_jax_available()
+        run(kernel, args) = rk_jax_evaluate(jax_source(kernel; have = keys(args), want = :z,
+            types = types(args)), :kernel, values(args)).value
+        for (name, kernel, julia, args) in CASES
+            @testset "$name" begin
+                @test run(kernel, args) ≈ julia(values(args)...) rtol = 1e-14
+            end
+        end
+        @test_throws ErrorException run(integer_local, (; x = 2.5))
+    else
+        @test_skip "RK_JAX_PYTHON names no Python with jax"
+    end
+end
+
+# One argument of a portable entry as `ccall` passes it.
+c_types(::Type{T}) where {T} = (T,)
+c_types(::Type{Vector{T}}) where {T} = (Ptr{T}, Int64)
+c_values(x) = (x,)
+c_values(x::Vector) = (x, length(x))
+function portable_call(handle, name, args)
+    out = Ref(NaN)
+    signature = Any[T for a in args for T in c_types(typeof(a))]
+    operands = Any[v for a in args for v in c_values(a)]
+    status = @eval ccall($(Libdl.dlsym(handle, name)), Cint, ($(signature...), Ref{Cdouble}),
+                         $(operands...), $out)
+    status, out[]
+end
+
+@testset "a plan's shared rules in C++" begin
+    sources = [cpp_source(kernel; have = keys(args), want = :z, types = types(args),
+                          name = Symbol(:rules_, name), runtime = :portable)
+               for (name, kernel, _, args) in CASES]
+    for (name, kernel, _, args) in CASES
+        @test cpp_source(kernel; have = keys(args), want = :z, types = types(args)) isa String
+    end
+    compiler = Sys.which("c++")
+    if compiler === nothing
+        @test_skip "a C++17 compiler is needed to run the emitted source"
+    else
+        mktempdir() do dir
+            path, library = joinpath(dir, "rules.cpp"), joinpath(dir, "rules." * Libdl.dlext)
+            write(path, join(sources, "\n"))
+            run(`$compiler -std=c++17 -O1 -fPIC -shared $path -o $library`)
+            handle = Libdl.dlopen(library)
+            try
+                for (name, _, julia, args) in CASES
+                    @testset "$name" begin
+                        status, value = portable_call(handle, Symbol(:rules_, name), values(args))
+                        @test status == 0
+                        @test value ≈ julia(values(args)...) rtol = 1e-14
+                    end
+                end
+                # Status 7: an inexact conversion.
+                @test first(portable_call(handle, :rules_integer_local, (2.5,))) == 7
+            finally
+                Libdl.dlclose(handle)
+            end
+        end
+    end
+end
+
+# FlatPPL has no conversion to emit, so a local that would convert is refused
+# (docs/src/flatppl.md), and one that changes nothing leaves no trace.
+@kernel same_type_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}) = begin
+    y::Vector{Float64} = x
+    z = plate(y, g) do xi, gi
+        e::Float64 = xi - b[gi]
+        e * e
+    end
+    return z
+end
+@kernel no_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}) = begin
+    z = plate(x, g) do xi, gi
+        e = xi - b[gi]
+        e * e
+    end
+    return z
+end
+@testset "a plan's shared rules in FlatPPL" begin
+    data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0])
+    @test RK.flatppl_source(same_type_local, data).text == RK.flatppl_source(no_local, data).text
+    @test_throws "local conversion of y" RK.flatppl_source(scalar_local, (; n = 3))
+    @test_throws "local conversion of y" RK.flatppl_source(integer_local, (; x = 2.0))
+    @test_throws "local conversion of v" RK.flatppl_source(vector_local, (; n = [1, 2]))
+    @test_throws "local conversion of a" RK.flatppl_source(cell_local, (; n = [1, 2]))
+end
+
+end # module

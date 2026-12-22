@@ -228,6 +228,7 @@ const _MATRIX_CORE_TESTS = (
     "test_jax_padded_vcat.jl",
     "test_backend_arithmetic_parity.jl",
     "test_backend_declarations.jl",
+    "test_backend_plan_rules.jl",
     "test_backend_zero_axis_plate.jl",
     "test_jax_mixed_cell_data.jl",
     "test_jax_world_age.jl",

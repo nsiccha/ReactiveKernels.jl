@@ -969,6 +969,14 @@ contract_type(x::MatrixTerm) = argument_type(x)
 contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
 contract_type(x::BlockRanges) = typeof(x.ranges)
 contract_type(x) = unsupported("unknown operand in an authored argument check")
+# Whether assigning `x` to a local of type `T` leaves it as it is. FlatPPL has
+# no conversion to emit for one that would change it. Rows and block cells
+# carry no Julia type to compare, so they are taken as they are.
+assignable(x, T) = T === Any || !has_contract_type(x) || contract_type(x) <: T
+has_contract_type(x::Term) = x.mapped || isconcretetype(x.julia_type)
+has_contract_type(::Union{MatrixTerm,BlockRanges}) = true
+has_contract_type(x::Tuple) = all(has_contract_type, x)
+has_contract_type(x) = false
 check_contract(f, args) = check_contract_types(f, map(contract_type, args))
 function check_contract_types(::RK._AuthoredInputCheck{T,Name}, args) where {T,Name}
     S = only(args)
@@ -990,7 +998,10 @@ function body!(ctx, plan, args; inputs=nothing, have=plan.have, checks=plan.chec
         r.effectful && unsupported("effectful recipe")
         length(r.outputs) == 1 || unsupported("multiple outputs in a recipe")
         result = recipe!(ctx, r, [values[key(v)] for v in r.inputs])
-        values[key(only(r.outputs))] = result
+        out = only(r.outputs)
+        assignable(result, RK._assigned_type(r, out)) ||
+            unsupported("local conversion of $(out.name)")
+        values[key(out)] = result
     end
     for check in checks
         # Authored argument checks only ask whether each argument isa T.
