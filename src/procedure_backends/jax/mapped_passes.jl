@@ -7,7 +7,8 @@
 # array stands for the slice, so a branch or an inner loop threads it like any
 # other value. Otherwise a pass reads the array as it was before the loop, at
 # the index it has, and returns the position and the slice it writes; those of
-# all passes are written at once, after the map.
+# all passes are written at once, after the map. A pass that replaces a slice
+# only in a branch it may skip returns a position behind the last slice then.
 
 # A loop is one map when JAX knows the number of its passes.
 _is_map(s::Step, known::Known) = s isa Repeat && s.independent && s.count in known.before
@@ -62,21 +63,44 @@ function _sliced(w::Printer, scope::Scope, s::Repeat, carried)
 end
 
 # The step that replaces a slice of an array the passes write at indices of
-# their own. All of them are written after the map, so every pass gives exactly
-# one slice, and none reads the array after that.
+# their own, and whether some passes may skip it. What all passes give is
+# written after the map, so a pass replaces one slice at most, and the array it
+# reads is the one before the loop: only the slice it replaced can be read back.
 function _replacement(w::Printer, scope::Scope, s::Repeat, a::Sliced)
     refuse(parts...) = _refuse(w, "the passes of the loop over `", s.count,
         "` are independent and JAX runs them as one map, but a pass ", parts...,
         ". Without `independent` the passes run in order")
     haskey(scope.own, a.name) && refuse("replaces a slice of `", a.name, "`, which is one slice of the loop around it")
-    replaced = findall(((t, _),) -> t isa ReplaceSlice, a.steps)
-    length(replaced) == 1 || refuse("replaces slices of `", a.name, "` in ", length(replaced),
-        " steps that do not all use the index of the loop")
-    step, top = a.steps[only(replaced)]
-    top || refuse("replaces a slice of `", a.name, "` in a branch or loop inside it, and not every step that touches `",
-        a.name, "` uses the index of the loop")
-    only(replaced) == length(a.steps) || refuse("reads a slice of `", a.name, "` after it replaced one, and not both at the index of the loop")
-    step
+    steps = [t for (t, _) in a.steps if t isa ReplaceSlice]
+    allequal(t.dimension for t in steps) || refuse("replaces slices of `", a.name, "` along two dimensions")
+    first(steps), _after_replacing(refuse, a.name, s.body, NOT_YET) === PERHAPS
+end
+
+# What `block` did to the array `name`: the index of the slice it replaced, or
+# one of these.
+const NOT_YET, PERHAPS = Symbol("not yet"), Symbol("perhaps")
+function _after_replacing(refuse, name::Symbol, block, state::Symbol)
+    for s in block
+        if s isa ReplaceSlice && s.array === name
+            state === NOT_YET || refuse("replaces slices of `", name, "` in two steps that do not all use the index of the loop")
+            state = s.index
+        elseif s isa ReadSlice && s.array === name
+            state === NOT_YET || state === s.index || refuse("reads a slice of `", name,
+                "` after it replaced one, and not the same slice by the same index")
+        elseif s isa Union{If,Switch}
+            states = unique(_after_replacing(refuse, name, arm, state) for arm in blocks(s))
+            state = length(states) == 1 ? only(states) : PERHAPS
+            continue
+        else
+            for inner in blocks(s)
+                any(t -> t isa ReplaceSlice, first.(_touching(inner, name))) && refuse("replaces a slice of `", name,
+                    "` in a loop inside it, and not every step that touches `", name, "` uses the index of the loop")
+                _after_replacing(refuse, name, inner, state)
+            end
+        end
+        state in assigned_in(s) && (state = PERHAPS)    # the index moved on
+    end
+    state
 end
 
 # Whether a step in `block` reads the number of the pass, other than to take
@@ -187,11 +211,11 @@ function _print_map!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kno
             push!(after, string("_replace_slices(", a.whole, ", ", step.dimension - 1, ", ",
                 _pass_positions(w, s, step.origin), ", ", slices, ")"))
         else
-            step, positions = replacements[a.name], _fresh!(w, a.whole * "_positions")
+            (step, skipped), positions = replacements[a.name], _fresh!(w, a.whole * "_positions")
             append!(results, inner.written[a.name])
             push!(stacked, positions)
             push!(out_axes, nothing)
-            push!(after, string("_replace_slice(", a.whole, ", ", step.dimension - 1, ", ", positions, ", ", slices, ")"))
+            push!(after, string(skipped ? "_replace_some_slices(" : "_replace_slice(", a.whole, ", ", step.dimension - 1, ", ", positions, ", ", slices, ")"))
         end
         push!(stacked, slices)
         push!(out_axes, _mapped_axis(w, step))

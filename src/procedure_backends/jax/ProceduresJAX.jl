@@ -129,6 +129,21 @@ const PRELUDE_HELPERS = """
         return array.at[(slice(None),) * axis + (position,)].set(value)
 
 
+    def _no_slice(array, axis, dtype):
+        \"\"\"The position and the slice of a pass that replaces none: behind the
+        last slice, where `_replace_some_slices` writes nothing.\"\"\"
+        shape = array.shape[:axis] + array.shape[axis + 1:]
+        return jnp.asarray(array.shape[axis], dtype), jnp.zeros(shape, array.dtype)
+
+
+    def _replace_some_slices(array, axis, positions, values):
+        \"\"\"`array` with the slices at `positions` along `axis` replaced, but for
+        the passes that replaced none.\"\"\"
+        if array.shape[axis] == 0:
+            return array
+        return array.at[(slice(None),) * axis + (positions,)].set(values, mode="drop")
+
+
     def _passes(array, axis, start, stop):
         \"\"\"The index of the slices `start:stop` of `array` along `axis`.\"\"\"
         if start < stop and not (0 <= start and stop <= array.shape[axis]):
@@ -174,14 +189,16 @@ end
 # with the name that was reserved. In the body of a map, a name in `own` stands
 # for the slice that the pass has of an array, by the array's Python name, and
 # a name in `written` is an array whose slice the pass returns, by the Python
-# names of the position and the slice.
+# names of the position and the slice. `replaced` holds those of them that the
+# steps before have replaced: a read then gives that slice back.
 struct Scope
     traced::Bool
     unsized::Dict{Symbol,Symbol}
     own::Dict{Symbol,String}
     written::Dict{Symbol,Tuple{String,String}}
+    replaced::Set{Symbol}
 end
-Scope() = Scope(false, Dict{Symbol,Symbol}(), Dict{Symbol,String}(), Dict{Symbol,Tuple{String,String}}())
+Scope() = Scope(false, Dict{Symbol,Symbol}(), Dict{Symbol,String}(), Dict{Symbol,Tuple{String,String}}(), Set{Symbol}())
 
 _refuse(w::Printer, parts...) = throw(ProcedureError("procedure `", w.procedure.name, "`: ", parts...))
 
@@ -364,6 +381,10 @@ end
 
 function _print!(w::Printer, out, indent, scope::Scope, s::ReadSlice, live, known)
     haskey(scope.own, s.array) && return _assign!(w, out, indent, scope, (s.destination,), (s.array,))
+    if s.array in scope.replaced
+        _emit(out, indent, _id(w, s.destination), " = ", last(scope.written[s.array]))
+        return _written!(scope, (s.destination,))
+    end
     position = _position!(w, out, indent, scope, s)
     _emit(out, indent, _id(w, s.destination), " = _read_slice(", _id(w, s.array), ", ", s.dimension - 1, ", ", position, ")")
     _written!(scope, (s.destination,))
@@ -377,8 +398,10 @@ function _print!(w::Printer, out, indent, scope::Scope, s::ReplaceSlice, live, k
     position = haskey(scope.own, s.array) ? nothing : _position!(w, out, indent, scope, s)
     rank == 1 || _require!(out, indent, "jnp.shape($value) != " * _slice_shape(array, rank, s.dimension), SLICE_AXES)
     position === nothing && return _assign!(w, out, indent, scope, (s.array,), (s.value,))
-    haskey(scope.written, s.array) &&
+    if haskey(scope.written, s.array)
+        push!(scope.replaced, s.array)
         return _emit(out, indent, join(scope.written[s.array], ", "), " = ", position, ", ", value)
+    end
     _emit(out, indent, _id(w, s.destination), " = _replace_slice(", array, ", ", s.dimension - 1, ", ", position, ", ", value, ")")
     _written!(scope, (s.destination,))
 end
@@ -409,22 +432,26 @@ function _bound(block::Vector{Step}, live)
 end
 
 function _inside(scope::Scope, parameters)
-    inner = Scope(true, copy(scope.unsized), copy(scope.own), Dict{Symbol,Tuple{String,String}}())
+    inner = Scope(true, copy(scope.unsized), copy(scope.own), copy(scope.written), copy(scope.replaced))
     _written!(inner, parameters)
     inner
 end
 
 # The arms of a branch as Python functions of the same operands, each
 # returning the names the branch joins: `label(k)` names the function of arm
-# `k`, and an arm with no step is a lambda.
+# `k`, and an arm with no step is a lambda. For an array whose slice the pass
+# of a map returns, an arm returns the position and the slice instead.
 function _arms!(label, w::Printer, out, indent, scope::Scope, s::Union{If,Switch}, live, known, place)
-    results, arms = joined(s, live), blocks(s)
+    returned = filter(n -> haskey(scope.written, n), joined(s, live))
+    results, arms = setdiff(joined(s, live), returned), blocks(s)
     tops = [isempty(arm) ? live.after : first(live.inner[k]).before for (k, arm) in enumerate(arms)]
-    operands = sort!(collect(union((intersect(_bound(arm, live.inner[k]), tops[k]) for (k, arm) in enumerate(arms))...)))
+    operands = sort!(collect(setdiff(union((intersect(_bound(arm, live.inner[k]), tops[k]) for (k, arm) in enumerate(arms))...), returned)))
+    given = String[_ids(w, results); (part for n in returned for part in scope.written[n])...]
+    everywhere = Set(returned)
     _sized(w, scope, operands, place)
     parameters = join(_ids(w, operands), ", ")
     functions = map(enumerate(arms)) do (k, arm)
-        if isempty(arm)
+        if isempty(arm) && isempty(returned)
             _sized(w, scope, setdiff(results, operands), place)
             return string("lambda", isempty(operands) ? "" : " ", parameters, ": ",
                 isempty(results) ? "None" : _packed(_ids(w, results)))
@@ -432,22 +459,31 @@ function _arms!(label, w::Printer, out, indent, scope::Scope, s::Union{If,Switch
         name = _fresh!(w, label(k))
         _emit(out, indent, "def ", name, "(", parameters, "):")
         inner, lines = _inside(scope, operands), length(out)
-        _print!(w, out, indent * TAB, inner, arm, live.inner[k], known.inner[k])
+        isempty(arm) || _print!(w, out, indent * TAB, inner, arm, live.inner[k], known.inner[k])
+        intersect!(everywhere, inner.replaced)
+        for n in returned
+            any(t -> t isa ReplaceSlice, first.(_touching(arm, n))) && continue
+            step = first(t for block in arms for (t, _) in _touching(block, n) if t isa ReplaceSlice)
+            T = type_of(w.procedure, step.index)
+            _emit(out, indent * TAB, join(scope.written[n], ", "), " = _no_slice(", _id(w, n), ", ", step.dimension - 1, ", ",
+                _dtype(w, sizeof(T) < 4 ? Int32 : T), ")")
+        end
         _sized(w, inner, results, place)
-        isempty(results) ? length(out) == lines && _emit(out, indent * TAB, "pass") :
-            _emit(out, indent * TAB, "return ", _listed(_ids(w, results)))
+        isempty(given) ? length(out) == lines && _emit(out, indent * TAB, "pass") :
+            _emit(out, indent * TAB, "return ", _listed(given))
         name
     end
-    results, operands, functions
+    union!(scope.replaced, everywhere)
+    results, given, operands, functions
 end
 
 function _print!(w::Printer, out, indent, scope::Scope, s::If, live, known)
     condition = _id(w, s.condition)
-    results, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the branch on `$(s.condition)`") do k
+    results, given, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the branch on `$(s.condition)`") do k
         (k == 1 ? "when_" : "unless_") * condition
     end
     call = "jax.lax.cond(" * join([condition; functions; _ids(w, operands)], ", ") * ")"
-    _emit(out, indent, isempty(results) ? call : _listed(_ids(w, results)) * " = " * call)
+    _emit(out, indent, isempty(given) ? call : _listed(given) * " = " * call)
     _written!(scope, results)
 end
 
@@ -456,12 +492,12 @@ end
 function _print!(w::Printer, out, indent, scope::Scope, s::Switch, live, known)
     selector = _id(w, s.selector)
     _check!(w, out, indent, scope, string("(", selector, " >= 1) & (", selector, " <= ", length(s.cases), ")"), SWITCH_RANGE)
-    results, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the switch on `$(s.selector)`") do k
+    results, given, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the switch on `$(s.selector)`") do k
         string("when_", selector, "_is_", k)
     end
     branches = "(" * join(functions, ", ") * (length(functions) == 1 ? ",)" : ")")
     call = "jax.lax.switch(" * join([selector * " - 1"; branches; _ids(w, operands)], ", ") * ")"
-    _emit(out, indent, isempty(results) ? call : _listed(_ids(w, results)) * " = " * call)
+    _emit(out, indent, isempty(given) ? call : _listed(given) * " = " * call)
     _written!(scope, results)
 end
 
@@ -656,8 +692,10 @@ A counted loop whose passes are independent is one `jax.vmap` over the passes
 when JAX knows their number, and a loop in order when `static` leaves it out.
 An array that every step touches at the loop's own index is mapped along that
 axis. An array read at other indices is read as it was before the loop, and one
-replaced at other indices is written once after the map, so a pass replaces one
-slice of it, outside every branch and inner loop, and does not read it after.
+replaced at other indices is written once after the map. A pass therefore
+replaces at most one slice of it, outside every inner loop, and after that reads
+only this slice. In a branch the replacement is for the passes that take it:
+those that skip it write nothing.
 Two passes that replace the same slice break the promise the loop makes;
 nothing reports that.
 

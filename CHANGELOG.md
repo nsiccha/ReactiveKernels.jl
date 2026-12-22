@@ -37,6 +37,9 @@ are recorded in the git history only.
   with replaced slices written into the array they replace.
 - `julia_function`, `ProceduresCpp.cpp_function` and
   `ProceduresJAX.jax_function` print a form without going through a kernel.
+  In JAX a loop with `independent = true` is one `jax.vmap`. Its passes may
+  replace a slice at an index of their own, also in a branch that some of them
+  skip: all slices are read, computed and written together.
 - `ReactiveKernels.ProceduresDevice` runs a method for many items in storage
   that is set aside first: a run allocates nothing and throws nothing.
   `prepare_device` and `launch!` do so on the CPU, and on a GPU with

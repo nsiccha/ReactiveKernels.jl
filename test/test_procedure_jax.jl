@@ -91,7 +91,9 @@ end
 # Loops whose passes are independent. `:columns_of` and what `batched` makes
 # have one slice for each pass; `:chosen_columns` and `:moved` read or replace
 # slices at indices from an array; `:active_columns` replaces its own slice in
-# a branch; in `:again` the map is inside an ordinary loop.
+# a branch; in `:again` the map is inside an ordinary loop. In `:chosen_active`
+# and `:chosen_twice_active` a pass may replace none, whatever its index is, and
+# in `:either_column` each arm replaces one; both read back what they replaced.
 const MAP_CASES = let
     V, M = Vector{Float64}, Matrix{Float64}
     scale = External(:scale; inputs = (V, Float64), outputs = (V,))
@@ -123,6 +125,21 @@ const MAP_CASES = let
         ProcedureCase(Procedure(:active_columns; inputs = [:m => M, :active => Vector{Bool}, :n => Int, :factor => Float64],
                 outputs = :m, body = [each(ReadSlice(:go, :active, :j; dimension = 1), If(:go, scaled(:j)))]),
             [(m, [true, false, true], 3, 2.0), (m, [false, true, true], 2, 2.0)]),
+        ProcedureCase(Procedure(:chosen_active; inputs = [:m => M, :count => V, :which => Vector{Int}, :active => Vector{Bool}, :n => Int, :step => Float64],
+                outputs = (:m, :count), body = [each(ReadSlice(:go, :active, :j; dimension = 1), If(:go, [
+                    ReadSlice(:k, :which, :j; dimension = 1), ReadSlice(:c, :count, :k; dimension = 1), Call(:c, add, (:c, :step)),
+                    ReplaceSlice(:count, :count, :k, :c; dimension = 1), ReadSlice(:factor, :count, :k; dimension = 1), scaled(:k)...]))]),
+            [(m, [1.0, 2, 3], [3, 0, 1], [true, false, true], n, 0.5) for n in (0, 1, 3)];
+            failures = [(m, [1.0, 2, 3], [3, 0, 4], [true, false, true], 3, 0.5) => out_of_range]),
+        ProcedureCase(Procedure(:chosen_twice_active; inputs = [:m => M, :which => Vector{Int}, :active => Vector{Bool}, :more => Vector{Bool}, :n => Int, :factor => Float64],
+                outputs = :m, body = [each(ReadSlice(:go, :active, :j; dimension = 1), If(:go, [
+                    ReadSlice(:further, :more, :j; dimension = 1), If(:further, chosen)]))]),
+            [(m, [3, 3, 1], [true, false, true], [true, true, more], 3, 2.0) for more in (false, true)]),
+        ProcedureCase(Procedure(:either_column; inputs = [:m => M, :read => M, :which => Vector{Int}, :other => Vector{Int}, :active => Vector{Bool}, :n => Int, :factor => Float64],
+                outputs = (:m, :read), body = [each(ReadSlice(:go, :active, :j; dimension = 1), ReadSlice(:spare, :read, :j; dimension = 2),
+                    If(:go, chosen, [ReadSlice(:k, :other, :j; dimension = 1), ReplaceSlice(:m, :m, :k, :spare; dimension = 2)]),
+                    ReadSlice(:back, :m, :k; dimension = 2), ReplaceSlice(:read, :read, :j, :back; dimension = 2))]),
+            [(m, [7.0 8; 9 10], [3, 1], [2, 2], [true, false], n, 2.0) for n in (0, 2)]),
         ProcedureCase(Procedure(:again; inputs = [:m => M, :which => Vector{Int}, :n => Int, :factor => Float64, :times => Int],
                 outputs = :m, body = [Repeat(:times, [each(chosen...)])]),
             [(m, [3, 1], 2, 2.0, times) for times in (0, 2)];
@@ -468,6 +485,10 @@ const RECORDS = python_available() ? run_targets() : nothing
 end
 
 @testset "a loop with independent passes is one map" begin
+    # A pass that skips its replacement writes nothing: one write for all passes.
+    text = printed(:chosen_active)
+    @test count("jax.vmap(", text) == 1 && !occursin("fori_loop", text)
+    @test count("_replace_some_slices(", text) == 2 && occursin("m = _replace_some_slices(m, 1, m_positions, m_slices)", text)
     advance = batched(target(:advance).case.procedure)
     @test jax_static(advance) == [:items]
     # A pass takes its slices as arguments and returns those it replaces, and
@@ -586,9 +607,10 @@ end
     replace_column(index) = ReplaceSlice(:m, :m, index, :v; dimension = 2)
     passes(body...) = Procedure(:passes; inputs = [:m => M, :which => Vector{Int}, :v => V, :go => Bool, :n => Int], outputs = :m,
         body = [Repeat(:n, Step[taken; body...]; index = :j, independent = true)])
-    for (body, reason) in ([replace_column(:k), replace_column(:j)] => "replaces slices of `m` in 2 steps",
-            [If(:go, replace_column(:k))] => "replaces a slice of `m` in a branch or loop inside it",
-            [replace_column(:k), ReadSlice(:u, :m, :k; dimension = 2)] => "reads a slice of `m` after it replaced one")
+    for (body, reason) in ([replace_column(:k), replace_column(:j)] => "replaces slices of `m` in two steps",
+            [Repeat(:n, [replace_column(:k)])] => "replaces a slice of `m` in a loop inside it",
+            [If(:go, replace_column(:k)), ReadSlice(:u, :m, :k; dimension = 2)] => "reads a slice of `m` after it replaced one",
+            [replace_column(:k), ReadSlice(:u, :m, :j; dimension = 2)] => "reads a slice of `m` after it replaced one")
         @test occursin(reason, refused(() -> jax_function(passes(body...))))
         @test occursin("fori_loop", jax_function(passes(body...); static = ()))
     end
