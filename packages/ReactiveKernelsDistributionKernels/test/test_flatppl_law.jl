@@ -74,6 +74,7 @@ end
             (D.gamma, (:mu, :shape), "Gamma(y, ((y) / (x)))"),
             (D.gamma, (:log_mu, :shape), "Gamma(y, exp(log(y) - (x)))"),
             (D.gamma, (:scale, :shape), "Gamma(y, (1.0 / (x)))"),
+            (D.gamma, (:log_scale, :shape), "Gamma(y, exp(-(x)))"),
             (D.beta, (:mu, :precision), "Beta(((y) * (x)), ((y) * (1.0 - (x))))"),
             (D.beta, (:logit_mu, :precision), "Beta(((y) * invlogit(x)), ((y) * invlogit(-(x))))"),
             (D.weibull, (:theta, :k), "Weibull(y, x)"),
@@ -90,6 +91,8 @@ end
           "Beta(((s + t) * invlogit(a + b)), ((s + t) * invlogit(-(a + b))))"
     @test flatppl_law(D.gamma, ("a + b", "s + t"); ports=(:log_mu, :shape)) ==
           "Gamma(s + t, exp(log(s + t) - (a + b)))"
+    @test flatppl_law(D.gamma, ("a + b", "s + t"); ports=(:log_scale, :shape)) ==
+          "Gamma(s + t, exp(-(a + b)))"
     for (f, ports) in ((D.beta, (:a, :b)), (D.gamma, (:shape, :rate)), (D.weibull, (:k, :theta)))
         for broadcast in (false, true)
             @test flatppl_law(f, ("x", "y"); ports, broadcast) ==

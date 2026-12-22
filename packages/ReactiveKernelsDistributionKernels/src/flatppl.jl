@@ -18,7 +18,8 @@ applies `exp` or `invlogit` once. The natural tuples `(:rate,)`,
 Pass the predictor first when selecting one of these port pairs.
 
 - `negative_binomial2`: `(:mu, :phi)` or `(:log_mu, :phi)`.
-- `gamma`: `(:mu, :shape)`, `(:log_mu, :shape)` or `(:scale, :shape)`.
+- `gamma`: `(:mu, :shape)`, `(:log_mu, :shape)`, `(:scale, :shape)` or
+  `(:log_scale, :shape)`. A log scale `u` gives the rate `exp(-u)`.
 - `beta`: `(:mu, :precision)` or `(:logit_mu, :precision)`.
 - `weibull`: `(:theta, :k)` or `(:log_theta, :k)`.
 
@@ -137,6 +138,7 @@ function _flatppl_response_args(kernel, ports, x, y)
         ports === (:mu, :shape) && return (y, "(($y) / ($x))")
         ports === (:log_mu, :shape) && return (y, "exp(log($y) - ($x))")
         ports === (:scale, :shape) && return (y, "(1.0 / ($x))")
+        ports === (:log_scale, :shape) && return (y, "exp(-($x))")
     elseif kernel === D.beta
         ports === (:a, :b) && return (x, y)
         ports === (:mu, :precision) &&

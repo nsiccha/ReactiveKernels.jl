@@ -3,8 +3,8 @@
 ## 0.1.44
 
 - `flatppl_law` accepts selected mean and linked ports for negative
-  binomial, Gamma and Beta responses, and scale or log scale before
-  Weibull shape. Gamma also accepts scale before shape. A Beta logit
+  binomial, Gamma and Beta responses. Gamma and Weibull also accept
+  scale or log scale before shape. A Beta logit
   supplies both shapes without subtracting a rounded probability.
 
 ## 0.1.43
