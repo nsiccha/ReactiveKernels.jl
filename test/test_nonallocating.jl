@@ -1834,6 +1834,13 @@ end
         mask = [true, false, true, false]
         @test MutatingFunctions.apply!!(cache, gather, x, mask, n) ==
             gather(x, mask, n) == [10.0, 30.0]
+        # One bound row takes every cell of a longer vector, or none of them.
+        for lanes in ([1], Int[])
+            whole = isempty(lanes) ? Float64[] : x
+            @test MutatingFunctions.apply!!(zeros(1), gather, x, lanes, Ref(1)) == whole
+            @test MutatingFunctions.apply_fixed!!(zeros(1), gather, x, lanes, Ref(1)) == whole
+            @test gather(x, lanes, Ref(1)) == whole
+        end
         # Scalar arguments pass through untouched.
         @test MutatingFunctions.apply!!(cache, gather, 2.0, lanes, n) == 2.0
         # Steady-state reuse allocates nothing.
@@ -1896,6 +1903,17 @@ end
         allocated = kernel_allocations(k, x)
         println("NONALLOCATING_ALLOC_BYTES\tlane_gather\t", allocated)
         @test allocated == 0
+        # So does one bound row, whose arms gather the whole live vector or none.
+        for y in ([2.0], [-2.0])
+            one = ReactiveKernels._with_branch_arms(:all) do
+                prepare_nonallocating(C.guarded; have = (:x, :y), want = :total,
+                                      bound = (; y))
+            end
+            @test any(op -> op isa ReactiveKernels._LaneGather, called_ops(one))
+            @test one([0.5]) ≈ (only(y) > 0 ? log(0.5 * only(y)) : -0.5)
+            @test kernel_allocations(one, [0.5]) == 0
+            @test one(x) ≈ sum(only(y) > 0 ? log(xi * only(y)) : xi - 1.0 for xi in x)
+        end
     end
 end
 

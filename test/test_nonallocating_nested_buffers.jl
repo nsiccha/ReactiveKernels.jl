@@ -203,7 +203,7 @@ end
 # Partitioned programs can borrow a view instead. Exercise the buffered
 # gather directly through the differentiated driver and a reused DI cache.
 function nb_lane_sum(x, lanes, slot)
-    sum(NB_EXT.cache_fill!(slot, ReactiveKernels._LaneGather(), x, lanes, Ref(length(x))))
+    sum(NB_EXT.cache_fill!(slot, ReactiveKernels._LaneGather(), x, lanes, Ref(3)))
 end
 @testset "a differentiated lane gather keeps its seeded length" begin
     short, long = [3, 1, 3], [2, 1, 3, 1, 2]
@@ -211,7 +211,7 @@ end
         buffer = zeros(3)
         slot = Ref(buffer)
         gather = ReactiveKernels._LaneGather()
-        n = Ref(length(x))
+        n = Ref(3)    # the lanes a singleton `x` broadcasts over
         @test NB_EXT.cache_fill!(slot, gather, x, short, n) === buffer
         before = copy(buffer)
         @test NB_EXT.cache_fill!(slot, gather, x, long, n) == gather(x, long, n)

@@ -24,9 +24,7 @@ isdefined(@__MODULE__, :BranchPartition) ||
         selected = RK._LaneGather()(gathered, lanes, Ref(n))
         @test collect(selected) == parent[groups[lanes]]
         @test (parent, groups, lanes) == before
-        # A singleton may broadcast to an arbitrary number of lanes; its
-        # existing repeated-index buffer is outside this composition check.
-        n == 1 || @test allocation(lane_sum, gathered, lanes) == 0
+        @test allocation(lane_sum, gathered, lanes) == 0
     end
 
     # Values and ordinary Reverse exercise the prepared graph, including
@@ -474,6 +472,93 @@ end
         @test gradient ≈ [o ? yi - (m + sqrt(xi)) : 0.0
                           for (m, xi, yi, o) in zip(mu, xs, yc, obs)]
     end
+    # One bound row is the same program too, although a live argument may then
+    # have any number of cells: all of them read that row and take its arm, and
+    # none evaluates the other (snag `one-row-all-arms-01d1cf17`).
+    @testset "one bound row" begin
+        for want in (:total, :pointwise)
+            several = prepare(C.guarded; have = (:x, :y), want, bound = (; y = [1.0, -2.0]))
+            for y in ([2.0], [-2.0])
+                k = prepare(C.guarded; have = (:x, :y), want, bound = (; y))
+                @test typeof(k) == typeof(several)
+                for live in (Float64[], [0.5], [0.5, 1.5, 2.0])
+                    C.arm_calls[] = 0
+                    expected = cell.(live, y)
+                    @test k(live) ≈ (want === :total ? sum(expected; init = 0.0) : expected)
+                    @test C.arm_calls[] == (only(y) > 0 ? length(live) : 0)
+                end
+            end
+        end
+        several = prepare_ad(prepare(C.guarded; have = (:x, :y), want = :total,
+                                     bound = (; y = lanes.mixed)), backend, x; active = :x)
+        for y in ([2.0], [-2.0])
+            k = prepare(C.guarded; have = (:x, :y), want = :total, bound = (; y))
+            for live in ([0.5], [0.5, 1.5, 2.0])
+                ad = prepare_ad(k, backend, live; active = :x)
+                @test typeof(ad) == typeof(several)
+                value, gradient = RK.ad_value_and_gradient!(ad, similar(live), live)
+                @test value ≈ sum(cell.(live, y))
+                @test gradient ≈ (only(y) > 0 ? inv.(live) : ones(length(live)))
+            end
+        end
+
+        # Nested arms, the level bound with one row.
+        for level in 1:K
+            k = prepare(C.leveled; have, want = :total,
+                        bound = (; level = [level], w = [2.0], nlev = K, cuts))
+            @test typeof(k) == typeof(first(nested))
+            for live in (Float64[], [0.3], [0.3, -0.2, 0.9])
+                repeated = fill(level, length(live))
+                @test k(live) ≈ sum(2.0 * (l == 1 ? cuts[1] - e :
+                    (l == K ? e - cuts[end] : cuts[l] * e - cuts[l - 1]))
+                    for (l, e) in zip(repeated, live); init = 0.0)
+            end
+        end
+
+        # A split plate that gathers another's reassembled vector.
+        for (xs, obs) in (([0.2], [true]), ([-1.0], [false]))
+            k = prepare(C.chained_arms; bound = (; x = xs, y = [0.1], obs))
+            @test typeof(k) == typeof(first(chains))
+            reference(m) = only(obs) ? -0.5 * (0.1 - (m + sqrt(only(xs))))^2 : 0.0
+            for live in ([0.3], [0.3, -0.1, 0.2])
+                @test k(live) ≈ sum(reference, live)
+            end
+        end
+
+        # A live predictor without a declared type.
+        predictors = [prepare(C.guarded_predictor; have = (:a, :b, :c, :y), want = :total,
+                              bound = (; c = fill(0.5, length(y)), y))
+                      for y in (Float64[], [2.0], [-2.0], [1.0, -2.0], [1.0, 2.0, 0.5])]
+        @test allequal(typeof.(predictors))
+        @test predictors[2](0.5, 0.7) ≈ log(0.85 * 2.0)
+        @test predictors[3](0.5, 0.7) ≈ 0.85 - 1.0
+
+        # A live argument of unknown rank keeps its shape.
+        shapes = (0.5, fill(0.5), fill(0.5, 1, 1), [0.5 0.7 0.9], [0.5 0.7; 1.1 1.3],
+                  zeros(0, 3), fill(0.5, 2, 3, 2), [0.5, 0.7]', 0.5:0.25:1.0,
+                  (0.5, 0.7), Ref(0.5))
+        for y in ([2.0], [-2.0]), want in (:total, :pointwise)
+            k = prepare(C.guarded_any; have = (:x, :y), want, bound = (; y))
+            for live in shapes
+                expected = cell.(live, y)
+                got = k(live)
+                if want === :total
+                    @test got ≈ sum(expected; init = 0.0)
+                else
+                    @test size(got) == size(expected)
+                    @test got ≈ expected
+                end
+            end
+        end
+
+        # An empty live vector visits no cell, so a condition that throws on
+        # the one bound row throws only where a cell evaluates it.
+        k = prepare(C.throwing_lane_condition; have = (:x, :y), want = :total,
+                    bound = (; y = [-1.0]))
+        @test k(Float64[]) == 0.0
+        @test_throws DomainError k([1.0])
+    end
+
     # By default a binding whose lanes all take one arm prepares its own
     # program, as before 0.1.119; a value other than `:taken` or `:all` is
     # refused.
