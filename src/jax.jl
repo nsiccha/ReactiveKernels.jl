@@ -12609,14 +12609,9 @@ function _jax_source_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_Kern
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
-    if length(inputs) == 1 && _jax_is_array(only(inputs).T)
-        plate = get(p.producer, canon_id(p.graph, only(recipe.inputs).id), nothing)
-        if plate !== nothing && _is_authored_plate_op(plate.op)
-            fold = _plate_fold_description(recipe)
-            fold !== nothing && _plate_fold_matches_sum(fold, eltype(only(inputs).T)) &&
-                return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
-        end
-    end
+    length(inputs) == 1 && _jax_is_array(only(inputs).T) &&
+        _plate_array_fold(p, recipe, eltype(only(inputs).T)) === :sum &&
+        return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)
@@ -15796,23 +15791,8 @@ _jax_py_literal(x::AbstractDict) =
     "{" * join((_jax_py_literal(k) * ": " * _jax_py_literal(v) for (k, v) in x), ", ") * "}"
 _jax_py_literal(x) = throw(ArgumentError("jax_source: no Python literal for a `$(typeof(x))` constant"))
 
-function _jax_have_types(p::Plan, types)
-    names = [v.name for v in p.have]
-    argtypes = if types === nothing
-        Any[valtype(v) for v in p.have]
-    elseif types isa NamedTuple
-        Any[haskey(types, n) ? types[n] : valtype(v) for (n, v) in zip(names, p.have)]
-    else
-        length(types) == length(p.have) || throw(ArgumentError(
-            "jax_source: $(length(types)) types for $(length(p.have)) HAVE values"))
-        Any[types...]
-    end
-    for (n, T) in zip(names, argtypes)
-        _concrete_value_type(T) || throw(ArgumentError(
-            "jax_source: the HAVE value `$n` has type `$T`; pass a concrete type with `types`"))
-    end
-    argtypes
-end
+_jax_have_types(p::Plan, types) =
+    _translation_input_types(p, types, "jax_source"; concrete = _concrete_value_type)
 
 Base.include_dependency(joinpath(@__DIR__, "jax_indexed.py"))
 const _JAX_INDEXED = read(joinpath(@__DIR__, "jax_indexed.py"), String)

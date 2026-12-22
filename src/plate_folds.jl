@@ -214,6 +214,19 @@ function _plate_fold_matches_sum(fold, T)
         T in (Float16, Float32, Float64, Int, UInt, Int128, UInt128)
 end
 
+# How a source target may lower recipe `r` of `p` that reduces a plate it holds
+# as a whole array with entries `T`: `:sum`, `:mean` (the sum over the count),
+# or `nothing`, where the reduction stays as written.
+function _plate_array_fold(p, r, T)
+    length(r.inputs) == 1 || return nothing
+    plate = get(p.producer, canon_id(p.graph, only(r.inputs).id), nothing)
+    plate !== nothing && _is_authored_plate_op(plate.op) || return nothing
+    fold = _plate_fold_description(r)
+    fold === nothing && return nothing
+    T === Float64 && _plate_counted_fold(fold.reducer) && return :mean
+    _plate_fold_matches_sum(fold, T) ? :sum : nothing
+end
+
 function _additive_plate_fold(p, r)
     length(r.inputs) == 2 && return _weighted_plate_fold(p, r)
     length(r.inputs) == 1 || return nothing

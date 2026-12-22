@@ -3050,16 +3050,12 @@ function _js_plate_fold!(ir, p, r, inputs)
     length(inputs) == 1 || return nothing
     x = only(inputs)
     _js_isflatvector(x) || _js_matlike(x) || return nothing
-    plate = get(p.producer, canon_id(p.graph, only(r.inputs).id), nothing)
-    plate !== nothing && _is_authored_plate_op(plate.op) || return nothing
-    fold = _plate_fold_description(r)
-    fold === nothing && return nothing
     T = eltype(_js_type(x))
-    counted = _plate_counted_fold(fold.reducer) && T === Float64
-    counted || _plate_fold_matches_sum(fold, T) || return nothing
+    fold = _plate_array_fold(p, r, T)
+    fold === nothing && return nothing
     S = typeof(Base.reduce_empty(Base.add_sum, T))
     total = _js_call!(ir, sum, inputs, S)
-    counted || return total, S
+    fold === :sum && return total, S
     n = _js_call!(ir, length, inputs, Int)
     _js_call!(ir, /, Any[total, n], Float64), Float64
 end
@@ -3803,20 +3799,4 @@ _js_want_names(position::Int, p::Plan) = p.want[position].name
 _js_want_names(shape::Tuple, p::Plan) = map(x -> _js_want_names(x, p), shape)
 _js_want_names(shape::NamedTuple, p::Plan) = map(x -> _js_want_names(x, p), shape)
 
-function _js_have_types(p::Plan, types)
-    names = [v.name for v in p.have]
-    argtypes = if types === nothing
-        Any[valtype(v) for v in p.have]
-    elseif types isa NamedTuple
-        Any[haskey(types, n) ? types[n] : valtype(v) for (n, v) in zip(names, p.have)]
-    else
-        length(types) == length(p.have) || throw(ArgumentError(
-            "js_source: $(length(types)) types for $(length(p.have)) HAVE values"))
-        Any[types...]
-    end
-    for (n, T) in zip(names, argtypes)
-        isconcretetype(T) || throw(ArgumentError(
-            "js_source: the HAVE value `$n` has type `$T`; pass a concrete type with `types`"))
-    end
-    argtypes
-end
+_js_have_types(p::Plan, types) = _translation_input_types(p, types, "js_source")
