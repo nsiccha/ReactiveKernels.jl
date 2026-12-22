@@ -102,7 +102,7 @@ _takes_storage(x::GlobalRef) = x === _own(:status)
 The procedure as an anonymous Julia function `(callees, arena, results,
 inputs...) -> number`. Every array input is an [`ArenaArray`](@ref) of
 `arena`, and `results` holds one destination per output (see
-[`deliver!`](@ref)), written only when nothing failed. The number is 0, the
+`deliver!`), written only when nothing failed. The number is 0, the
 place of the failure in `error_sites(procedure)`, or the arena's own negative
 status for a step that has no number there, such as a copy that found no
 storage.
@@ -130,7 +130,7 @@ end
     Slot(array, slot)
 
 One slot's share of `array`, whose last axis is the slots: an entry of a
-vector, a column of a matrix. [`deliver!`](@ref) writes a result there, and
+vector, a column of a matrix. `deliver!` writes a result there, and
 `load` takes an input from it into an arena.
 """
 struct Slot{A<:AbstractArray}

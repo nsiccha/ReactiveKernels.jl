@@ -168,36 +168,26 @@ end
 # array of `x`'s shape (a vector for a range), whose element type is `f`'s
 # result's, as Julia's `map` of one collection gives it.
 @_record_source _cpp_mapped(f, x) = [f(v) for v in x]
-# Statistics' `median(x)` of a vector of numbers (`ReactiveKernelsStatisticsExt`),
-# as `Statistics.median!` computes it: no entries is its ArgumentError, any NaN
-# entry gives NaN, and otherwise the entry in the middle of Julia's order
-# (`sort`, `isless`: -0.0 before 0.0), or for an even count the `middle` of the
-# two there, `a / 2 + b / 2`. The result is a float: of the entries' type, `T`,
-# for floats, and a Float64 for integers. Statistics selects the entries with
-# a partial sort; the order of the whole copy holds the same ones.
-@_record_source function _cpp_median_of_floats(x, T)
-    n = length(x)
-    n > 0 || throw(ArgumentError("median of an empty array is undefined"))
-    any(isnan, x) && return T(NaN)
-    s = sort(x)
-    h = div(n + 1, 2)
-    return isodd(n) ? s[h] : s[h] / 2 + s[h + 1] / 2
-end
-@_record_source function _cpp_median_of_integers(x)
-    n = length(x)
-    n > 0 || throw(ArgumentError("median of an empty array is undefined"))
-    s = sort(x)
-    h = div(n + 1, 2)
-    return isodd(n) ? Float64(s[h]) : s[h] / 2 + s[h + 1] / 2
-end
-function _cpp_median(ctx, x)
+# Statistics' `median(x)` and `quantile(x, p; alpha, beta)` of a vector or a matrix
+# of numbers (`ReactiveKernelsStatisticsExt`): the recorded sources of
+# `src/order_statistics.jl`.
+function _cpp_ordered_values(ctx, f, x)
     x = _cpp_value(ctx, x isa _CppBroadcast ? _cpp_materialize(ctx, x) : x)
     x.T <: AbstractMatrix && _stored_array(x.T) && (x = _cpp_value(ctx, _cpp_call(ctx, vec, Any[x])))
     E = x.T <: AbstractArray ? eltype(x.T) : nothing
     _cpp_is_vector(x) && !(x.T <: AbstractRange) && E in _CPP_SCALAR_TYPES && E !== Bool ||
-        _cpp_error(ctx, "`median` of a ", x.T, " is not translated yet; of a vector or a matrix of numbers it is")
-    E <: AbstractFloat ? _cpp_call(ctx, _cpp_median_of_floats, Any[x, E]) :
-                         _cpp_call(ctx, _cpp_median_of_integers, Any[x])
+        _cpp_error(ctx, "`", f, "` of a ", x.T, " is not translated yet; of a vector or a matrix of numbers it is")
+    x, E
+end
+function _cpp_median(ctx, x)
+    x, E = _cpp_ordered_values(ctx, "median", x)
+    E <: AbstractFloat ? _cpp_call(ctx, _median_of_floats, Any[x, E]) : _cpp_call(ctx, _median_of_integers, Any[x])
+end
+function _cpp_quantile(ctx, x, p, alpha = 1.0, beta = alpha)
+    x, _ = _cpp_ordered_values(ctx, "quantile", x)
+    p isa _CppBroadcast && (p = _cpp_materialize(ctx, p))
+    several = only(_cpp_argtypes(Any[p])) <: AbstractVector
+    _cpp_call(ctx, several ? _quantiles_of : _quantile_of, Any[x, p, alpha, beta])
 end
 # `repeat(x; inner, outer)` with integer counts (`_cpp_repeat_counts`).
 function _cpp_repeat_keywords(ctx, args, kw)

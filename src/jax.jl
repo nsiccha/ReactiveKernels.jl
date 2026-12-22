@@ -1333,16 +1333,42 @@ end
 # `:raise` calls the host to raise, as the native program throws
 # (`_JAX_CHECK`); `:nan` answers NaN in the value of the functions `rejecting`
 # names, with no host callback (`_JAX_IN_BAND`); `:checkify` leaves it to the
-# caller's `checkify` in every function (`_JAX_CARRYING`). A compiled program
+# caller's `checkify` in every function (`_JAX_CARRYING`); `:debug_check` does
+# too, and without one checks nothing (`_JAX_CHECK_ON_REQUEST`). A compiled program
 # with any host callback runs every call through JAX's Python dispatch path
 # instead of its C++ one.
 const _JAX_RUNTIME_CHECKS_KEY = :reactivekernels_jax_runtime_checks
 _jax_runtime_checks() = get(task_local_storage(), _JAX_RUNTIME_CHECKS_KEY, :raise)::Symbol
 function _jax_with_runtime_checks(f, runtime_checks)
-    runtime_checks in (:raise, :nan, :checkify) || throw(ArgumentError(
-        "jax_source: `runtime_checks` is `:raise`, `:nan` or `:checkify`; got `$(repr(runtime_checks))`"))
+    runtime_checks in (:raise, :nan, :checkify, :debug_check) || throw(ArgumentError(
+        "jax_source: `runtime_checks` is `:raise`, `:nan`, `:checkify` or `:debug_check`; got `$(repr(runtime_checks))`"))
     task_local_storage(f, _JAX_RUNTIME_CHECKS_KEY, runtime_checks)
 end
+
+# `jax_source`'s `static`: the integer inputs that are Python integers while JAX
+# traces, by name.
+const _JAX_STATIC_INPUTS_KEY = :reactivekernels_jax_static_inputs
+_jax_static_inputs() = get(task_local_storage(), _JAX_STATIC_INPUTS_KEY, ())::Tuple{Vararg{Symbol}}
+function _jax_with_static_inputs(f, static, plans, types, data)
+    names = static isa Symbol ? (static,) : Tuple(Symbol(n) for n in static)
+    isempty(names) && return f()
+    prepared = data === nothing ? () : data isa NamedTuple ? keys(data) : Tuple(data)
+    for n in names
+        n in prepared && throw(ArgumentError(
+            "jax_source: `static` names `$n`, which is prepared data (`data`); `prepare_data` fixes such an integer itself"))
+        found = false
+        for (_, (p, _)) in plans, (v, T) in zip(p.have, _jax_have_types(p, types))
+            v.name === n || continue
+            found = true
+            T <: Integer || throw(ArgumentError("jax_source: `static` names `$n`, a `$T`, not an integer"))
+        end
+        found || throw(ArgumentError("jax_source: `static` names `$n`, which is not an input of the module"))
+    end
+    task_local_storage(f, _JAX_STATIC_INPUTS_KEY, names)
+end
+# A static input as a Python integer, and a traced value refused where it enters:
+# the helper the form's own printer uses.
+_jax_static_input() = replace(rstrip(ProceduresJAX.STATIC_HELPER), "def _static(" => "def _rk_static(")
 
 # A translation reads the program through reflection
 # (`Core.Compiler.return_type`, `hasmethod`, `which`, `methods`,
@@ -2920,8 +2946,11 @@ function _jax_initial_carry(ctx::_JaxContext, initial, nonempty)
     nonempty === true ? code : _jax_bind!(ctx, :carry_init, _PyVal(code, Any)).code
 end
 # The values of a `vmap` over no elements: `E`s, and the filter's mask, of
-# the static `shape` (one empty axis, or several, any of them empty).
+# the static `shape` (one empty axis, or several, any of them empty). Records
+# are no rows of each field, a vector field's rows of no width.
 _jax_no_values(@nospecialize(E), filtered::Bool, shape::AbstractString = "(0,)") =
+    _jax_stacked_record(E) ? _jax_chain_tuple([F <: Number ? _jax_no_values(F, false) :
+        _jax_no_values(eltype(F), false, "(0, 0)") for F in fieldtypes(E)]) :
     filtered ? "(jnp.zeros(" * shape * ", dtype=" * _jax_dtype(E) * "), jnp.zeros(" * shape * ", dtype=jnp.bool_))" :
     "jnp.zeros(" * shape * ", dtype=" * _jax_dtype(E) * ")"
 # `call` where `nonempty` (`_jax_nonempty`) holds, else `empty`, as one
@@ -2990,7 +3019,7 @@ _jax_colon_call(ctx::_JaxContext, iter, nargs = 2) =
 # skipped element's checks hold, and it reaches no derivative (`1 / x` at a
 # skipped zero has an infinite one, which a mask alone turns into NaN).
 function _jax_filtered_element(ctx::_JaxContext, body, condition)
-    condition === nothing && return _jax_generator_element(ctx, body), nothing
+    condition === nothing && return _jax_generator_element(ctx, body, true), nothing
     keep = _jax_static_scalar!(ctx, _jax_expr(ctx, condition))
     # A filter decided while emitting keeps every element or none. The
     # reduction over none still has the element's type.
@@ -3004,16 +3033,21 @@ function _jax_filtered_element(ctx::_JaxContext, body, condition)
         end, () -> _jax_literal(zero(E[] === Union{} ? Bool : E[])))
     value, keep
 end
-# An element every generator maps: a number.
-function _jax_generator_element(ctx::_JaxContext, body)
+# An element every generator maps: a number, or with `records` a record of
+# numbers and vectors none of which is padded, whose fields stack into columns.
+function _jax_generator_element(ctx::_JaxContext, body, records::Bool = false)
     value = _jax_expr(ctx, body)
     _jax_translation_only(value) &&
         _jax_error("storing a callable or type in a comprehension or generator has no JAX translation",
                    _jax_where(ctx))
     E = _jax_typeof(value)
-    E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
+    records && _jax_stacked_record(E) && isempty(value.extent) || _jax_number_element(ctx, E)
     value
 end
+# A reduction, a filter, a range that ends at data and several iterators take
+# numbers only.
+_jax_number_element(ctx::_JaxContext, @nospecialize(E)) =
+    E <: Number || _jax_error("a generator whose elements are `", E, "`", _jax_where(ctx))
 
 # A generator over a vector's elements (`o.square for o in out`): `jax.vmap`
 # of the element over the vector, or over the columns of a vector of tuples;
@@ -3042,6 +3076,7 @@ function _jax_collection_values(ctx::_JaxContext, body, var::Symbol, iter, condi
     f = _jax_element_callable!(ctx, inner, hint, [element],
                                keep === nothing ? value.code : "(" * value.code * ", " * keep.code * ")")
     E = _jax_typeof(value)
+    isempty(xs.extent) || _jax_number_element(ctx, E)
     # An empty collection maps no element (`_jax_nonempty`).
     xs = _jax_bind!(ctx, :collection, xs)
     first_column = _jax_columns(xs.T) ? _jax_column(xs, 1) : xs
@@ -3175,6 +3210,7 @@ function _jax_indexed_values(ctx::_JaxContext, body, vars::Vector{Any}, conditio
                          _jax_filtered_element(ctx, body, condition))
         value, keep = masked ? _jax_with_data_reach(() -> _jax_with_guard(element, run, kept)) :
             element()
+        masked || rank > 1 ? _jax_number_element(ctx, _jax_typeof(value)) : nothing
         if masked
             E = _jax_typeof(value)
             # Both arms return the element's type, and a filter's `Bool`.
@@ -3271,6 +3307,7 @@ function _jax_generator_reduce(ctx::_JaxContext, f, gen::Expr, kwargs)
     values, masks, _ = _jax_generator_values(ctx, gen)
     reduce, neutral = _JAX_GENERATOR_REDUCTIONS[f]
     E = eltype(values.T)
+    _jax_number_element(ctx, E)
     if !isempty(masks)
         (f === maximum || f === minimum) && E isa Type && E <: Integer && E !== Bool &&
             (values = _jax_bind!(ctx, :values, values))
@@ -5097,6 +5134,20 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
     # that fail the check, unless a numerical failure came first.
     checkify.check(_rk_all_cells(jnp.all(jnp.asarray(valid))), _rk_checkify_message(message))
 """
+# `_rk_check` in a `runtime_checks = :debug_check` module, for numerical
+# failures too. A check is one operand-only primitive that lowers to nothing, so
+# XLA drops what only it reads; `checkify` turns it into a value. The functions
+# stay as they are: collecting their checks (`_JAX_CARRYING`) is what costs.
+const _JAX_CHECK_ON_REQUEST = """
+from jax.experimental import checkify
+
+
+def _rk_check(valid: ArrayLike, message: str) -> None:
+    # Checked only in a program run through checkify.checkify, which returns the
+    # first failure beside the result (runtime_checks = :debug_check).
+    # checkify formats the message with str.format: braces stay literal.
+    checkify.debug_check(jnp.all(jnp.asarray(valid)), message.replace("{", "{{").replace("}", "}}"))
+"""
 # What such a module needs of the JAX it is imported with.
 const _JAX_CHECKIFY_NEEDED = """
 if not hasattr(checkify.Error, "has_error"):
@@ -5296,9 +5347,10 @@ def explain(f, /, *args, **kwargs):
 """
 _jax_rejects(mod) = haskey(mod.helper_names, (:helper, "_rk_reject"))
 # Whether the module's functions run through `checkify` (`_JAX_CHECKIFIED`):
-# it has a numerical failure, or a runtime check that does not call the host.
+# it has a numerical failure, or a runtime check that is reported without
+# calling the host and without being asked for.
 _jax_checkified(mod) = _jax_rejects(mod) ||
-    _jax_runtime_checks() !== :raise && haskey(mod.helper_names, (:helper, "_rk_check"))
+    _jax_runtime_checks() in (:nan, :checkify) && haskey(mod.helper_names, (:helper, "_rk_check"))
 
 # A check of `valid` (`nothing`: a throw, which no value passes) where the
 # code runs: it holds where any data-dependent condition the code runs under
@@ -5314,7 +5366,7 @@ end
 function _jax_masked_check_expr(ctx::_JaxContext, valid::Union{Nothing,_PyVal}, message::AbstractString;
                                 reject::Bool = false)
     held = _jax_check_held(ctx, valid)
-    name = reject ? _jax_helper!(ctx, "_rk_reject", _JAX_REJECT) :
+    name = reject && _jax_runtime_checks() !== :debug_check ? _jax_helper!(ctx, "_rk_reject", _JAX_REJECT) :
         _jax_helper!(ctx, "_rk_check", _JAX_CHECK)
     name * "(" * held * ", " * message * ")"
 end
@@ -9484,7 +9536,8 @@ function _jax_call_positional(ctx::_JaxContext, ::Colon, args::Vector{_PyVal})
     _jax_known(ctx, a) && (_jax_known(ctx, b) || limited) ||
         _jax_error("a range whose length depends on data has no JAX translation (its ",
                    "stop needs a static limit, its start and step must be static, or its ",
-                   "ends entries of integer arrays of the prepared data)", _jax_where(ctx))
+                   "ends entries of integer arrays of the prepared data; name an integer ",
+                   "input that is fixed while the module is traced in `static`)", _jax_where(ctx))
     if length(args) == 3
         a, step, b = args
         step.code == "1" && return _jax_call_positional(ctx, Colon(), [a, b])
@@ -9795,7 +9848,8 @@ function _jax_allocation_size(ctx::_JaxContext, n::_PyVal)
     n.origin isa _JaxOrigin && return (_jax_entry_bound(ctx, n.origin, true), n.code)
     n.origin isa _JaxCellData && throw(_CellHostNeeded(n.origin.plate, n.origin.recipe,
         JAXEmissionError("a data-only allocation size needs a bound from `prepare_data`" * _jax_where(ctx))))
-    _jax_error("an array whose length depends on data has no JAX translation (length expression: `", n.code, "`)",
+    _jax_error("an array whose length depends on data has no JAX translation (length expression: `", n.code,
+               "`; name an integer input that is fixed while the module is traced in `static`)",
                _jax_where(ctx))
 end
 
@@ -12626,6 +12680,11 @@ _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe,
             op::Union{_KernelObjectSkeleton,KernelObjectSpec}, inputs) =
     _jax_split_outputs(ctx, recipe, _jax_call_positional(ctx, op, inputs))
 
+# The results of a called kernel as one record (`p = child(x)`).
+_jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_KernelRecord, inputs) =
+    _jax_split_outputs(ctx, recipe, _jax_record_value(inputs,
+        NamedTuple{_record_names(op),Tuple{(_jax_argument_type(v) for v in inputs)...}}))
+
 # A port `record_input` reads from a record: the field read `record.Name`.
 _jax_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, ::_RecordField{Name}, inputs) where {Name} =
     [_jax_property(ctx, only(inputs), Name)]
@@ -14164,6 +14223,8 @@ _jax_needs_x64(mod::_JaxModule) =
     jax_source(p::Plan; types = nothing, name = :kernel, doc = nothing,
                float_type = Float64, plate_layout = nothing) -> JAXSource
 
+`static`, for each of them, names integer inputs that are fixed while JAX traces.
+
 Translate the program that computes `want` from `have` into a Python module
 whose function `name` takes the HAVE values, in order, and returns the WANT
 value (a tuple for several WANTs), computed with `jax.numpy`. With
@@ -14239,10 +14300,19 @@ call. JAX refuses to compile a call without `checkify`; an eager call raises.
 The functions `rejecting` names still answer `-inf` at a numerical failure.
 `bind_gradient` wraps each chain itself and raises.
 
+Set `runtime_checks = :debug_check` where the checks must not slow down a
+compiled loop. A check, of a numerical failure too, is then a
+`checkify.debug_check`: `jax.jit` and `jax.vmap` of a module function compile
+as if there were none, and a failed check goes unnoticed. JAX's Python dispatch
+path stays, once per compiled call. The same function
+through `checkify.checkify` returns the first failure as `:checkify` does, and
+around a gradient also that of a check only a derivative rule runs. It takes
+no `rejecting`.
+
 Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
-`checkify` (numerical failures, or a runtime check in another mode than
-`:raise`). Branch `jax-v0.12.1-fleet-repairs` of
+`checkify` (numerical failures, or a runtime check in the modes `:nan` and
+`:checkify`). Branch `jax-v0.12.1-fleet-repairs` of
 `https://github.com/nsiccha/jax` provides them. The module checks for
 `has_error` on import. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
@@ -14275,6 +14345,13 @@ depth, as a static value, a `StaticStr` or a read-only NumPy `StaticArray`.
 so the prepared data are `jax.jit` arguments whether the functions read it
 or not. The functions read it only while JAX traces; new numeric values reuse
 a trace, and new metadata trace the functions again.
+
+`static`, a name or a tuple of names, lists integer inputs that are Python
+integers while JAX traces, so an array can take its length from them, as in
+`vcat(x, zeros(n - length(x)))` with `static = :n`. `jax.jit` takes such an input
+closed over or as one of its `static_argnames`, and `jax.vmap` does not batch it. A
+traced value there is a `TypeError`. [`Procedures.ProceduresJAX.jax_function`](@ref
+ReactiveKernels.ProceduresJAX.jax_function) takes the same keyword.
 
 `float_type` (`Float64`, the default, or `Float32`) is the dtype of every
 float value the program does not type `Float32` itself: Julia's default
@@ -14338,7 +14415,7 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
            function_docs = NamedTuple(), float_type = Float64,
            source_regions = _JaxSourceRegion[], module_docstring = nothing,
            rejecting = (), runtime_checks = :raise,
-           plate_layout = nothing) = _translate_in_latest_world(JAXSource) do
+           plate_layout = nothing, static = ()) = _translate_in_latest_world(JAXSource) do
     docstring = _jax_module_docstring(doc, module_docstring)
     functions === nothing && want === nothing && (want = Tuple(v.name for v in outputs(spec)))
     if functions === nothing
@@ -14359,6 +14436,9 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
     # `:nan` module defines its own diagnostic functions.
     runtime_checks === :nan && isempty(rejecting) && throw(ArgumentError(
         "jax_source: `runtime_checks = :nan` changes the functions `rejecting` names, and it names none"))
+    runtime_checks === :debug_check && !isempty(rejecting) && throw(ArgumentError(
+        "jax_source: the functions `rejecting` names answer `-inf` at a numerical failure, which " *
+        "`runtime_checks = :debug_check` looks for only on request; use `:nan` or `:checkify`"))
     if runtime_checks === :nan
         for name in (:explain, :checked_value_and_grad, :raise_failed)
             haskey(functions, name) && throw(ArgumentError(
@@ -14369,8 +14449,10 @@ jax_source(spec::KernelSpec; have = _KERNEL_DEFAULT_BOUNDARY,
     _jax_with_float_type(float_type) do
         _jax_with_runtime_checks(runtime_checks) do
             _jax_with_plate_layout(plate_layout, data) do
-                _jax_module_source(plans, types, constants, docstring; data, definitions,
-                                   definitions_module, keep, function_docs, source_regions, rejecting)
+                _jax_with_static_inputs(static, plans, types, data) do
+                    _jax_module_source(plans, types, constants, docstring; data, definitions,
+                                       definitions_module, keep, function_docs, source_regions, rejecting)
+                end
             end
         end
     end
@@ -14379,13 +14461,16 @@ end
 jax_source(p::Plan; types = nothing, name = :kernel, constants = NamedTuple(),
            doc = nothing, data = nothing, definitions = nothing,
            definitions_module::Module = Main, keep = (), function_docs = NamedTuple(),
-           float_type = Float64, plate_layout = nothing) =
+           float_type = Float64, plate_layout = nothing, static = ()) =
     _translate_in_latest_world(JAXSource) do
         _jax_with_float_type(float_type) do
             _jax_with_plate_layout(plate_layout, data) do
-                _jax_module_source([Symbol(name) => (p, Tuple(v.name for v in p.want))],
-                                   types, constants, _jax_module_docstring(doc, nothing);
-                                   data, definitions, definitions_module, keep, function_docs)
+                plans = [Symbol(name) => (p, Tuple(v.name for v in p.want))]
+                _jax_with_static_inputs(static, plans, types, data) do
+                    _jax_module_source(plans,
+                                       types, constants, _jax_module_docstring(doc, nothing);
+                                       data, definitions, definitions_module, keep, function_docs)
+                end
             end
         end
     end
@@ -14840,6 +14925,8 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
     push!(lines, header)
     isempty(constant_lines) || (push!(lines, ""); append!(lines, constant_lines))
     _jax_checkified(mod) && _jax_checkify_helpers!(mod)
+    _jax_runtime_checks() === :debug_check &&
+        replace!(mod.helpers, rstrip(_JAX_CHECK) => rstrip(_JAX_CHECK_ON_REQUEST))
     for block in [mod.helpers; bodies]
         push!(lines, "")
         push!(lines, "")
@@ -15535,7 +15622,8 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
         # even when this entry also receives prepared data.
         scalar = !host && keyed && _jax_traceable_integer(T) && !(key in mod.static_scalars)
         scalar && push!(mod.dynamic_scalars, key)
-        static = host || keyed && T isa Type && T <: Integer && !scalar
+        fixed = !host && !keyed && v.name in _jax_static_inputs()
+        static = host || fixed || keyed && T isa Type && T <: Integer && !scalar
         cells = keyed ? get(mod.helper_names, (:matrix_cells, key), nothing) : nothing
         _jax_with_function_guard(scope, guard) do
             for declaration in _authored_boundary_declarations(p.graph, v)
@@ -15555,6 +15643,8 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
             end
             continue
         end
+        fixed && _jax_emit!(ctx, param * " = " * _jax_helper!(ctx, "_rk_static", _jax_static_input()) *
+            "(" * param * ", \"" * String(v.name) * "\")")
         extent = flat = ""
         record_lengths = names !== nothing && _jax_record_lengths(T)
         if record_lengths
@@ -15663,7 +15753,9 @@ function _jax_function!(mod::_JaxModule, fname, p::Plan, types, w; reserve::Bool
     # names only what the caller supplies, and the body reads its inputs.
     if reserve
         shown = keyword_from === nothing ? inputs : inputs[1:keyword_from]
-        signature = [pn * ": " * _jax_annotation(T) for (pn, T) in shown]
+        signature = [pn * ": " * (k <= length(p.have) && length(shown) == length(p.have) &&
+                         p.have[k].name in _jax_static_inputs() ? "int" : _jax_annotation(T))
+                     for (k, (pn, T)) in enumerate(shown)]
         selector === nothing || pushfirst!(signature, selector * ": str")
         keyword_from === nothing || push!(signature, "**prepared: ArrayLike")
         annotation = selector === nothing ? _jax_return_annotation(w, wants) : "Any"

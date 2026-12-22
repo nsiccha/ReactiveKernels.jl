@@ -64,11 +64,10 @@ The start of a Python module that holds functions printed by
 
 `x64` turns on JAX's 64-bit mode, which `Float64` and `Int64` values need.
 """
-jax_prelude(; x64::Bool = true) = PRELUDE_IMPORTS * (x64 ? PRELUDE_X64 : "") * PRELUDE_HELPERS
+jax_prelude(; x64::Bool = true) = PRELUDE_IMPORTS * (x64 ? PRELUDE_X64 : "") * "\n\n" * STATIC_HELPER * PRELUDE_HELPERS
 
 const PRELUDE_IMPORTS = """
     import functools
-    import operator
 
     import jax
     import jax.numpy as jnp
@@ -76,15 +75,16 @@ const PRELUDE_IMPORTS = """
     from jax.experimental import checkify
     """
 const PRELUDE_X64 = "\njax.config.update(\"jax_enable_x64\", True)\n"
-const PRELUDE_HELPERS = """
-
-
+const STATIC_HELPER = """
     def _static(value, name):
         \"\"\"A static input: a Python integer while JAX traces, never a traced value.\"\"\"
+        import operator
         if isinstance(value, jax.core.Tracer):
             raise TypeError(f"`{name}` is static: pass a Python integer, outside the traced "
                             "arguments of jax.jit (static_argnames) and the batch of jax.vmap")
         return operator.index(value)
+    """
+const PRELUDE_HELPERS = """
 
 
     def _check_traced(valid, message, site):
@@ -685,7 +685,16 @@ A callee whose own checks are `checkify` checks, as those of
 `jax_source(…; runtime_checks = :checkify)`, needs nothing more in the body of a
 map. Outside of one, JAX compiles the function only through `checkify`.
 """
-function jax_function(p::Procedure; name = p.name, static = nothing)
+jax_function(p::Procedure; name = p.name, static = nothing) = first(printed_function(p; name, static))
+
+"""
+    printed_function(procedure; name, static, bound = nothing, doc = "") -> (source, inputs)
+
+What [`jax_function`](@ref) prints and the Python names of the inputs. `bound`
+has the Python expression of each callee, in order, for a function that is to
+find them in its module; it takes `callees` only if one of them reads it.
+"""
+function printed_function(p::Procedure; name = p.name, static = nothing, bound = nothing, doc = "")
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
@@ -700,9 +709,15 @@ function jax_function(p::Procedure; name = p.name, static = nothing)
         w.functions[c] = _fresh!(w, spelled in w.used ? spelled * "_function" : spelled)
     end
     out, scope = String[], Scope()
-    _emit(out, "", "def ", text, "(", join([CALLEES; _ids(w, p.inputs)], ", "), "):")
+    takes = bound === nothing || any(b -> startswith(b, CALLEES * "["), bound)
+    _emit(out, "", "def ", text, "(", join([takes ? [CALLEES] : String[]; _ids(w, p.inputs)], ", "), "):")
+    isempty(doc) || _emit(out, TAB, "\"\"\"", doc, "\"\"\"")
     passed = [w.functions[c] for c in callees(p)]
-    isempty(passed) || _emit(out, TAB, length(passed) == 1 ? "(" * only(passed) * ",)" : join(passed, ", "), " = ", CALLEES)
+    if bound !== nothing
+        foreach((f, b) -> _emit(out, TAB, f, " = ", b), passed, bound)
+    elseif !isempty(passed)
+        _emit(out, TAB, length(passed) == 1 ? "(" * only(passed) * ",)" : join(passed, ", "), " = ", CALLEES)
+    end
     for c in callees(p)
         made = _callable(w, c, w.functions[c])
         made == w.functions[c] || _emit(out, TAB, w.functions[c], " = ", made)
@@ -717,7 +732,7 @@ function jax_function(p::Procedure; name = p.name, static = nothing)
     renamed = p.outputs == p.output_names ? "" : "  # " * _packed(String.(p.output_names))
     results = _ids(w, p.outputs)
     _emit(out, TAB, "return ", w.returns_error ? w.error * ", " * _packed(results) : _listed(results), renamed)
-    join(out, "\n") * "\n"
+    join(out, "\n") * "\n", _ids(w, p.inputs)
 end
 
 end

@@ -1495,12 +1495,11 @@ for (f, which) in ((sort, :sort), (unique, :unique))
         _host_order_call(ctx, $f, $(QuoteNode(which)), args)
     end
 end
-# `sortperm` and `invperm` have host translations only. In the JAX functions
+# `issorted` and `invperm` have host translations only. In the JAX functions
 # they take the generic route (a `_jax_function_call` method, then recorded
 # source, then lowered code), and its refusal names the function: Julia's own
-# methods have loops and branches, and `sortperm`'s lowered code fails on
-# building its keyword defaults (a `NamedTuple`), a refusal that would not
-# name `sortperm` otherwise.
+# methods have loops and branches. `sortperm` has a translation in the
+# functions too (`jax_order.jl`).
 function _jax_host_only(ctx::_JaxContext, f, args::Vector{_PyVal})
     try
         invoke(_jax_call_positional, Tuple{_JaxContext,Function,Vector{_PyVal}}, ctx, f, args)
@@ -1512,7 +1511,8 @@ function _jax_host_only(ctx::_JaxContext, f, args::Vector{_PyVal})
     end
 end
 function _jax_call_positional(ctx::_JaxContext, ::typeof(sortperm), args::Vector{_PyVal})
-    ctx.host === nothing && return _jax_host_only(ctx, sortperm, args)
+    ctx.host === nothing &&
+        return invoke(_jax_call_positional, Tuple{_JaxContext,Function,Vector{_PyVal}}, ctx, sortperm, args)
     _host_order_call(ctx, sortperm, :sortperm, args)
 end
 # `issorted(v)` in Julia's default order (no keywords).
