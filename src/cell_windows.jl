@@ -2742,7 +2742,7 @@ function _cell_named_operand(parent::Expr, child)
     # read it by name; a keyword is not an operand.
     _symbol_in(name, (:sum, :prod, :maximum, :minimum)) || return false
     parts = _cell_call_parts(parent)
-    parts !== nothing && haskey(parts[2], :dims) && any(===(child), parts[1])
+    parts !== nothing && haskey(parts[2], :dims) && any(part -> part === child, parts[1])
 end
 
 # The split parts of recipe `r` (`_partial_split_parts`) with the nodes to
