@@ -543,6 +543,8 @@ end
 # and ownership, and whether the call passes storage only it holds to a
 # parameter the body reads last (`_cpp_pass_storage!`); a compile-time
 # argument is part of it by value, and so is a `nothing` (`_cpp_is_nothing`).
+# A function that writes into an argument is one per which arguments only its
+# call holds too (`_cpp_called_function!`).
 # A function the source writes is part of it by its source, and what it
 # captures becomes further parameters (`_cpp_lift`).
 # A call with an argument the portable runtime has no parameter for keeps its
@@ -552,18 +554,22 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
     native = _cpp_source_body(body)
     reads = _cpp_last_reads(native, arguments, _cpp_callee_fields(ctx, mod, captures))
     signature = Any[]
+    sole = Bool[]
     parameters = _CppValue[]
     captured = Pair{Symbol,_CppValue}[]
     for name in arguments
         operand = locals[name]
         if !(operand isa _CppValue) || _cpp_is_nothing(operand)
             push!(signature, (name, :constant, _cpp_is_nothing(operand) ? nothing : _cpp_lift(operand, captured)))
+            push!(sole, false)
             continue
         end
         _cpp_parameter_type(ctx, operand) === nothing && return nothing
-        last = _cpp_reads_last(reads, name, operand.T) && _cpp_holds_alone(ctx, operand)
+        alone = _cpp_holds_alone(ctx, operand)
+        push!(sole, alone)
+        last = _cpp_reads_last(reads, name, operand.T) && alone
         fields = _cpp_held_fields(ctx, operand, _cpp_field_indices(reads, name, operand.T))
-        dotted = _cpp_reads_dotted(reads, name, operand.T) && _cpp_holds_alone(ctx, operand)
+        dotted = _cpp_reads_dotted(reads, name, operand.T) && alone
         push!(signature, (name, operand.T, operand.owned, last, fields, dotted))
         push!(parameters, operand)
     end
@@ -577,25 +583,34 @@ function _cpp_function_call(ctx, body, locals, mod, captures, arguments)
         _cpp_take_fields!(ctx, locals[name], haskey(reads.fields, name) ? entry[5] : nothing)
     end
     key = (:function, _cpp_body_id!(ctx, body), mod, _CppEqual(captures), _CppEqual(Tuple(signature)))
-    called = get(ctx.helpers.cache, key, nothing)
-    if called === nothing
-        called = _cpp_function!(ctx, native, reads, mod, captures, arguments, locals, signature, captured)
-        ctx.helpers.cache[key] = called
+    called = _cpp_called_function!(ctx, key, sole) do
+        _cpp_function!(ctx, native, reads, mod, captures, arguments, locals, signature, sole, captured)
     end
     # A body whose value is a function or a transposed array is translated in
     # its caller.
     called === :function && return nothing
     _cpp_called(ctx, called, parameters)
 end
-function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature, captured)
+# The function that `define` translates for the signature `key`. Which arguments
+# only the call holds (`sole`) matters to a body that writes into one: no other
+# parameter sees that write (`_cpp_wrote!`). Every other body is translated once.
+function _cpp_called_function!(define, ctx, key, sole)
+    cache = ctx.helpers.cache
+    called = get(cache, key, nothing)
+    called === nothing || return called
+    called = get!(define, cache, (key, sole))
+    (called === :function || isempty(called.writes)) && (cache[key] = called)
+    called
+end
+function _cpp_function!(ctx, body, reads, mod, captures, arguments, locals, signature, sole, captured)
     sub = _cpp_helper_context(ctx; mod, captures)
     params = String["rk_cpp::context& rk_context"]
-    for (argument, entry) in zip(arguments, signature)
+    for (argument, entry, alone) in zip(arguments, signature, sole)
         operand = locals[argument]
         entry[2] === :constant && continue
         binding = _cpp_name!(sub, argument)
         push!(params, _cpp_parameter_type(ctx, operand) * " " * binding)
-        _cpp_note_parameter!(sub, binding, operand.T)
+        _cpp_note_parameter!(sub, binding, operand.T; sole = alone, fields = entry[5])
         sub.locals[argument] = _CppValue(binding, operand.T, operand.owned)
         entry[4] && push!(sub.ownership.expiring, binding)
         foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[5])
@@ -638,17 +653,20 @@ function _cpp_plan_function_call(ctx, p, args)
     reads = get!(() -> _cpp_plan_reads(_gathered_sum_plan(p)), ctx.helpers.cache, (:plan_reads, _CppSame(p)))
     keys = _cpp_plan_field_keys(ctx, p)
     signature = Any[]
+    sole = Bool[]
     captured = Pair{Symbol,_CppValue}[]
     for (v, a) in zip(p.have, args)
         if _cpp_unstored(a)
             push!(signature, (:constant, _cpp_lift(a, captured)))
+            push!(sole, false)
             continue
         end
         a isa _CppValue && _cpp_parameter_type(ctx, a) !== nothing || return nothing
         id = canon_id(p.graph, v.id)
         once = get(reads, id, 0) == 1
         fields = _cpp_held_fields(ctx, a, _cpp_field_indices(a.T, get(keys, id, nothing)))
-        push!(signature, (a.T, a.owned, once && _cpp_holds_alone(ctx, a), fields))
+        push!(sole, _cpp_holds_alone(ctx, a))
+        push!(signature, (a.T, a.owned, once && last(sole), fields))
     end
     map!(c -> first(c) => _cpp_current(ctx, last(c)), captured, captured)
     all(c -> _cpp_parameter_type(ctx, last(c)) !== nothing, captured) || return nothing
@@ -658,16 +676,15 @@ function _cpp_plan_function_call(ctx, p, args)
         _cpp_take_fields!(ctx, a, get(keys, canon_id(p.graph, v.id), nothing) === nothing ? nothing : entry[4])
     end
     key = (:plan, _CppSame(p), _CppEqual(Tuple(signature)))
-    called = get(ctx.helpers.cache, key, nothing)
-    if called === nothing
+    called = _cpp_called_function!(ctx, key, sole) do
         sub = _cpp_helper_context(ctx)
         params = String["rk_cpp::context& rk_context"]
         values = Dict{ValueId,Any}()
-        for (v, a, entry) in zip(p.have, args, signature)
+        for (v, a, entry, alone) in zip(p.have, args, signature, sole)
             a isa _CppValue || continue
             binding = _cpp_name!(sub, v.name)
             push!(params, _cpp_parameter_type(ctx, a) * " " * binding)
-            _cpp_note_parameter!(sub, binding, a.T)
+            _cpp_note_parameter!(sub, binding, a.T; sole = alone, fields = entry[4])
             entry[3] && push!(sub.ownership.expiring, binding)
             foreach(i -> push!(sub.ownership.expiring, _cpp_field_code(binding, i)), entry[4])
             values[canon_id(p.graph, v.id)] = _CppValue(binding, a.T, a.owned)
@@ -677,14 +694,10 @@ function _cpp_plan_function_call(ctx, p, args)
             a isa _CppValue || (values[canon_id(p.graph, v.id)] = _cpp_unlift(entry[2], bound))
         end
         outs = _cpp_plan_body!(sub, p, values)
-        called = if any(_cpp_is_bottom, outs)
-            _cpp_define_function!(sub, Union{}, true, params, sub.lines)
-        else
-            result = length(outs) == 1 ? only(outs) : _cpp_tuple(outs)
-            _cpp_line!(sub, "return " * result.code * ";")
-            _cpp_define_function!(sub, result.T, result.owned, params, sub.lines; returned = outs)
-        end
-        ctx.helpers.cache[key] = called
+        any(_cpp_is_bottom, outs) && return _cpp_define_function!(sub, Union{}, true, params, sub.lines)
+        result = length(outs) == 1 ? only(outs) : _cpp_tuple(outs)
+        _cpp_line!(sub, "return " * result.code * ";")
+        _cpp_define_function!(sub, result.T, result.owned, params, sub.lines; returned = outs)
     end
     _cpp_called(ctx, called, _CppValue[(a for a in args if a isa _CppValue)..., last.(captured)...])
 end
