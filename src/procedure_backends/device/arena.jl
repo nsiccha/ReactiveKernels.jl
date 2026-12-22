@@ -35,8 +35,10 @@ struct OwnCounters
 end
 @inline _count(a::Arena{<:Tuple,<:AbstractVector{Int}}, k::Int) = @inbounds a.counters[_flat(a, k)]
 @inline _count!(a::Arena{<:Tuple,<:AbstractVector{Int}}, k::Int, n::Int) = (@inbounds a.counters[_flat(a, k)] = n; nothing)
-@inline _count(a::Arena{<:Tuple,OwnCounters}, k::Int) = unsafe_load(a.counters.at, k)
-@inline _count!(a::Arena{<:Tuple,OwnCounters}, k::Int, n::Int) = (unsafe_store!(a.counters.at, n, k); nothing)
+# With the alignment said: `unsafe_load` promises none, and a GPU then reads a
+# number byte by byte.
+@inline _count(a::Arena{<:Tuple,OwnCounters}, k::Int) = Core.Intrinsics.pointerref(a.counters.at, k, 8)
+@inline _count!(a::Arena{<:Tuple,OwnCounters}, k::Int, n::Int) = (Core.Intrinsics.pointerset(a.counters.at, n, k, 8); nothing)
 
 @inline status(a::Arena) = _count(a, 1)
 @inline function fail!(a::Arena, code::Int)
@@ -276,15 +278,14 @@ end
 
 @inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
 
-# Every array in a value, at any depth of tuples.
-@inline _map_arrays(f, x::ArenaArray) = f(x)
-@inline _map_arrays(f, x::Union{Tuple,NamedTuple}) = map(y -> _map_arrays(f, y), x)
-@inline _map_arrays(f, x) = x
-@inline _fold_arrays(f, x::ArenaArray, start) = f(start, x)
-@inline _fold_arrays(f, x::NamedTuple, start) = _fold_arrays(f, Tuple(x), start)
-@inline _fold_arrays(f, ::Tuple{}, start) = start
-@inline _fold_arrays(f, x::Tuple, start) = _fold_arrays(f, Base.tail(x), _fold_arrays(f, first(x), start))
-@inline _fold_arrays(f, x, start) = start
+# Every array in a value, at any depth of tuples, and the value with each array
+# at its new place.
+_arrays(@nospecialize(T), code) = T <: ArenaArray ? Any[(T, code)] :
+    T <: Union{Tuple,NamedTuple} ? reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(fieldtypes(T))); init = Any[]) : Any[]
+_placed(@nospecialize(T), code, place) = T <: ArenaArray ? :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims)) :
+    T <: Union{Tuple,NamedTuple} && !isempty(_arrays(T, code)) ?
+        (parts = Expr(:tuple, (_placed(F, :(getfield($code, $k)), place) for (k, F) in enumerate(fieldtypes(T)))...);
+            T <: NamedTuple ? :(NamedTuple{$(fieldnames(T))}($parts)) : parts) : code
 
 """
     compact(arena, mark, values) -> values
@@ -294,35 +295,40 @@ arrays of `values` made since then move down to the mark, in their order, and
 the returned tuple names them where they are now; two names of one array stay
 two names of one array.
 """
-@inline compact(arena::Arena, marks::Tuple, values) = _compact(arena, arena.buffers, marks, values)
-@inline _compact(arena, ::Tuple{}, ::Tuple{}, values) = values
-@inline _compact(arena, buffers::Tuple, marks::Tuple, values) =
-    _compact(arena, Base.tail(buffers), Base.tail(marks), _compact_one(arena, eltype(first(buffers)), first(marks), values))
-@inline _next(::Type{T}, from::Int) where {T} =
-    (found, a) -> a isa ArenaArray{T} && from <= a.before < found ? a.before : found
-@inline _extent(::Type{T}, at::Int) where {T} =
-    (n, a) -> a isa ArenaArray{T} && a.before == at ? max(n, length(a)) : n
-@inline _moved(::Type{T}, at::Int, to::Int) where {T} =
-    a -> a isa ArenaArray{T} && a.before == at ? ArenaArray{T}(a.arena, to, a.dims) : a
-@inline function _compact_one(arena, ::Type{T}, top::Int, values) where {T}
-    from = top
-    while true
-        at = _fold_arrays(_next(T, from), values, typemax(Int))
-        at == typemax(Int) && break
-        n = _fold_arrays(_extent(T, at), values, 0)
-        if at != top
-            buffer = _buffer(T, arena.buffers)
-            for i in 1:n
-                @inbounds buffer[_flat(arena, top + i)] = buffer[_flat(arena, at + i)]
-            end
-            values = _map_arrays(_moved(T, at, top), values)
+@generated function compact(arena::Arena{B}, marks::Tuple, values) where {B}
+    # The new positions are worked out as plain numbers, and only entries move.
+    # Array values that move through a loop would go through the stack.
+    arrays = _arrays(values, :values)
+    body, place = Any[Expr(:meta, :inline)], Dict{Any,Symbol}()
+    for (b, buffer) in enumerate(fieldtypes(B))
+        T = eltype(buffer)
+        mine = [code for (A, code) in arrays if A <: ArenaArray{T}]
+        at, n, to = (map(k -> Symbol(name, b, :_, k), eachindex(mine)) for name in (:at, :n, :to))
+        for (k, code) in enumerate(mine)
+            place[code] = to[k]
+            push!(body, :($(at[k]) = $code.before), :($(n[k]) = length($code)), :($(to[k]) = $(at[k])))
         end
-        from = at + 1
-        top += n
+        push!(body, :(top = marks[$b]), :(from = top))
+        for _ in mine
+            push!(body, :(next = min($((:(ifelse($a >= from, $a, typemax(Int))) for a in at)...), typemax(Int))),
+                :(if next != typemax(Int)
+                    count = max($((:(ifelse($(at[k]) == next, $(n[k]), 0)) for k in eachindex(mine))...), 0)
+                    next == top || _move_down!(arena, $T, next, top, count)
+                    $((:($(to[k]) = ifelse($(at[k]) == next, top, $(to[k]))) for k in eachindex(mine))...)
+                    from = next + 1
+                    top += count
+                end))
+        end
+        push!(body, :(_use!(arena, $T, top)))
     end
-    _use!(arena, T, top)
-    values
+    push!(body, _placed(values, :values, place))
+    Expr(:block, body...)
 end
-
+@inline function _move_down!(arena, ::Type{T}, at::Int, to::Int, n::Int) where {T}
+    buffer = _buffer(T, arena.buffers)
+    for i in 1:n
+        @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
+    end
+end
 # An array without entries, for a name that is written before it is read.
 @inline no_entries(arena::Arena, ::Type{T}, ::Val{N}) where {T,N} = ArenaArray{T}(arena, 0, ntuple(_ -> 0, Val(N)))

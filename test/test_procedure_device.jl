@@ -26,16 +26,17 @@ part(x::AbstractVector, slot) = x[slot]
     @allocated D.run_slot!(f, callees, buffers, counters, slot, slots, results, inputs)
 
 # One run in slot 2 of 3: the number, the results and what was allocated.
-function device_run(p, arguments, expected; entries = 400)
+function device_run(p, arguments, expected; entries = 400, own = false)
     f, slots, slot = Core.eval(Module(:DeviceScope), device_function(p)), 3, 2
     fs = callables(p; externals = DEVICE_FUNCTIONS)
     buffers = (zeros(entries * slots), zeros(Int, 40 * slots), zeros(Bool, 40 * slots))
     counters = zeros(Int, 4 * slots)
+    own && (counters = nothing)
     results = map(x -> destination(x, slots), results_of(expected))
     inputs = map(x -> stacked(x, slots, slot), arguments)
     number = Base.invokelatest(D.run_slot!, f, fs, buffers, counters, slot, slots, results, inputs)
     bytes = Base.invokelatest(counted, f, fs, buffers, counters, slot, slots, results, inputs)
-    (; number, results = map(x -> part(x, slot), results), bytes, used = counters[3+slot])
+    (; number, results = map(x -> part(x, slot), results), bytes, used = own ? -1 : counters[3+slot])
 end
 
 @testset "the shared cases on the device form" begin
@@ -46,6 +47,8 @@ end
             @test run.number == 0
             @test all(((r, e),) -> e isa Reserved || r ≈ e, zip(run.results, results_of(expected)))
             @test run.bytes == 0
+            alone = device_run(p, arguments, expected; own = true)
+            @test alone.number == 0 && isequal(alone.results, run.results) && alone.bytes == 0
         end
         expected = interpret(p, first(case.arguments)...; externals = CASE_FUNCTIONS)
         for (arguments, site) in case.failures
@@ -72,6 +75,23 @@ end
         bytes_of(f, x, y)
         @test bytes_of(f, x, y) == 0
     end
+    @test status(arena) == 0
+end
+
+@testset "giving storage back" begin
+    arena = D.Arena((zeros(60), zeros(Int, 20), zeros(Bool, 4)), zeros(Int, 4), 1, 1)
+    into(x) = D.store_all!(D.allocate(arena, eltype(x), size(x)), x)
+    old = into([9.0, 8.0])
+    top = D.mark(arena)
+    into([0.0, 0.0]); a = into([1.0, 2.0, 3.0]); into([0.0]); k = into([4, 5]); b = into([6.0 7.0; 8.0 9.0]); e = into(Float64[])
+    # Out of order, one array under two names, one from before the mark, one empty, and inside a named tuple.
+    kept = D.compact(arena, top, (b, (first = a, n = 3, again = a), old, k, e, 1.5))
+    @test kept[1] == [6.0 7.0; 8.0 9.0] && kept[2].first == [1.0, 2.0, 3.0] && kept[2].n == 3
+    @test kept[3] == [9.0, 8.0] && kept[4] == [4, 5] && isempty(kept[5]) && kept[6] == 1.5
+    @test kept[2].first.before == kept[2].again.before == 2 && kept[1].before == 5 && kept[3].before == 0
+    @test D.mark(arena) == (9, 2, 0)
+    # A second time nothing moves.
+    @test D.compact(arena, top, kept) === kept
     @test status(arena) == 0
 end
 
