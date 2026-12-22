@@ -135,9 +135,8 @@ after `((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
 A plate or scan can call a typed kernel. RK checks the declared types
 of its arguments, including unused ones. Each mapped column supplies
 one element to the call. A child inlined in a `let` block retains
-its argument checks and local names. Every typed local, there or in the
-kernel itself, must already have a compatible value. Implicit conversions
-are unsupported: `y::Float64 = n` of an integer `n` is refused.
+its argument checks and local names. Typed locals must already
+have compatible values. Implicit conversions are unsupported.
 
 An expression such as `(x - m) / (s == 0 && x == m ? 1.0 : s)`
 selects the denominator before division. Here both alternatives are

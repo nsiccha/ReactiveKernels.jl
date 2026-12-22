@@ -36,6 +36,10 @@ are recorded in the git history only.
 - `js_source` applies the stable rewrites across statements, as native
   preparation, `jax_source` and `cpp_source` do: with `v = exp(a)`,
   `log(v)` is `a`, where it was `Inf` for a large `a`.
+- `prepare` reduces the converted cells of a plate held by a typed local.
+  With `cells::Vector{Float64} = plate(...)` of integer cells, `sum(cells)`
+  added the integers, which could overflow. Where the types of the plate's
+  arguments are not declared, the reduction still reads the plate's own cells.
 
 ## 0.2.225
 

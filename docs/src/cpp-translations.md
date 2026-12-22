@@ -154,8 +154,7 @@ license notice and return the native draws.
 
 ## Locals
 
-Typed local assignments perform the declared conversion. From 0.2.226 this
-includes a kernel's own statements, such as `y::Float64 = n`. `let` and loop-local
+Every typed local performs the declared conversion. `let` and loop-local
 bindings keep their scopes, and an assignment expression returns its original
 right-hand side. Local declarations in a `while` condition are not translated
 yet.

@@ -62,6 +62,20 @@ cell_local_julia(n) = sum(map(k -> (a::Float64 = k; a * a), n))
 end
 gathered_plate_julia(x, g, b, n) = (s::Float64 = n; sum((x .- b[g]) ./ (s * s)))
 
+# The sum of a plate's array reads the cells its typed local converted, so it
+# is an integer here, and a cell that is none is an error.
+@kernel converted_cells(x::Vector{Float64}) = begin
+    cells::Vector{Int64} = plate(x) do xi
+        xi * 2
+    end
+    z = sum(cells)
+    return z
+end
+function converted_cells_julia(x)
+    cells::Vector{Int64} = x .* 2
+    sum(cells)
+end
+
 # A stable rewrite reads the definition of a value another statement computed:
 # `log(v)` of `v = exp(a)` is `a`, where the overflowed `exp` would give `Inf`.
 @kernel composed_statements(a::Float64, b::Float64) = begin
@@ -80,50 +94,11 @@ const CASES = [
     (:cell_local, cell_local, cell_local_julia, (; n = [LARGE, 3])),
     (:gathered_plate, gathered_plate, gathered_plate_julia,
      (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0], n = 2^33)),
+    (:converted_cells, converted_cells, converted_cells_julia, (; x = [1.0, 2.5])),
     (:composed_statements, composed_statements, composed_statements_stable,
      (; a = 1000.0, b = 0.5)),
 ]
 types(args) = map(typeof, args)
-
-@testset "a plan's shared rules natively" begin
-    for (name, kernel, julia, args) in CASES
-        value = prepare(kernel; have = keys(args), want = :z)(values(args)...)
-        @testset "$name" begin
-            @test value === julia(values(args)...)
-        end
-    end
-    @test_throws InexactError prepare(integer_local; want = :z)(2.5)
-end
-
-@testset "a plan's shared rules in JavaScript" begin
-    if RK._js_default_node() === nothing
-        @test_skip "Node.js is needed to run the emitted module"
-    else
-        run(kernel, args) = only(RK.js_run(RK.js_source(kernel; have = keys(args), want = :z,
-            types = types(args)), :kernel, [values(args)]))
-        for (name, kernel, julia, args) in CASES
-            @testset "$name" begin
-                @test run(kernel, args).value ≈ julia(values(args)...) rtol = 1e-14
-            end
-        end
-        @test run(integer_local, (; x = 2.5)).error == "InexactError"
-    end
-end
-
-@testset "a plan's shared rules in JAX" begin
-    if rk_jax_available()
-        run(kernel, args) = rk_jax_evaluate(jax_source(kernel; have = keys(args), want = :z,
-            types = types(args)), :kernel, values(args)).value
-        for (name, kernel, julia, args) in CASES
-            @testset "$name" begin
-                @test run(kernel, args) ≈ julia(values(args)...) rtol = 1e-14
-            end
-        end
-        @test_throws ErrorException run(integer_local, (; x = 2.5))
-    else
-        @test_skip "RK_JAX_PYTHON names no Python with jax"
-    end
-end
 
 # One argument of a portable entry as `ccall` passes it.
 c_types(::Type{T}) where {T} = (T,)
@@ -137,39 +112,6 @@ function portable_call(handle, name, args)
     status = @eval ccall($(Libdl.dlsym(handle, name)), Cint, ($(signature...), Ref{Cdouble}),
                          $(operands...), $out)
     status, out[]
-end
-
-@testset "a plan's shared rules in C++" begin
-    sources = [cpp_source(kernel; have = keys(args), want = :z, types = types(args),
-                          name = Symbol(:rules_, name), runtime = :portable)
-               for (name, kernel, _, args) in CASES]
-    for (name, kernel, _, args) in CASES
-        @test cpp_source(kernel; have = keys(args), want = :z, types = types(args)) isa String
-    end
-    compiler = Sys.which("c++")
-    if compiler === nothing
-        @test_skip "a C++17 compiler is needed to run the emitted source"
-    else
-        mktempdir() do dir
-            path, library = joinpath(dir, "rules.cpp"), joinpath(dir, "rules." * Libdl.dlext)
-            write(path, join(sources, "\n"))
-            run(`$compiler -std=c++17 -O1 -fPIC -shared $path -o $library`)
-            handle = Libdl.dlopen(library)
-            try
-                for (name, _, julia, args) in CASES
-                    @testset "$name" begin
-                        status, value = portable_call(handle, Symbol(:rules_, name), values(args))
-                        @test status == 0
-                        @test value ≈ julia(values(args)...) rtol = 1e-14
-                    end
-                end
-                # Status 7: an inexact conversion.
-                @test first(portable_call(handle, :rules_integer_local, (2.5,))) == 7
-            finally
-                Libdl.dlclose(handle)
-            end
-        end
-    end
 end
 
 # FlatPPL has no conversion to emit, so a local that would convert is refused
@@ -189,13 +131,94 @@ end
     end
     return z
 end
-@testset "a plan's shared rules in FlatPPL" begin
-    data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0])
-    @test RK.flatppl_source(same_type_local, data).text == RK.flatppl_source(no_local, data).text
-    @test_throws "local conversion of y" RK.flatppl_source(scalar_local, (; n = 3))
-    @test_throws "local conversion of y" RK.flatppl_source(integer_local, (; x = 2.0))
-    @test_throws "local conversion of v" RK.flatppl_source(vector_local, (; n = [1, 2]))
-    @test_throws "local conversion of a" RK.flatppl_source(cell_local, (; n = [1, 2]))
+# One set over every target, so that a target that fails hides no other.
+@testset "a plan's shared rules across targets" begin
+    @testset "natively" begin
+        for (name, kernel, julia, args) in CASES
+            value = prepare(kernel; have = keys(args), want = :z)(values(args)...)
+            @testset "$name" begin
+                @test value === julia(values(args)...)
+            end
+        end
+        @test_throws InexactError prepare(integer_local; want = :z)(2.5)
+        @test_throws InexactError prepare(converted_cells; want = :z)([1.25])
+    end
+
+    @testset "in JavaScript" begin
+        if RK._js_default_node() === nothing
+            @test_skip "Node.js is needed to run the emitted module"
+        else
+            evaluate(kernel, args) = only(RK.js_run(RK.js_source(kernel; have = keys(args), want = :z,
+                types = types(args)), :kernel, [values(args)]))
+            for (name, kernel, julia, args) in CASES
+                @testset "$name" begin
+                    @test evaluate(kernel, args).value ≈ julia(values(args)...) rtol = 1e-14
+                end
+            end
+            @test evaluate(integer_local, (; x = 2.5)).error == "InexactError"
+            @test evaluate(converted_cells, (; x = [1.25])).error == "InexactError"
+        end
+    end
+
+    @testset "in JAX" begin
+        if rk_jax_available()
+            evaluate(kernel, args) = rk_jax_evaluate(jax_source(kernel; have = keys(args), want = :z,
+                types = types(args)), :kernel, values(args)).value
+            for (name, kernel, julia, args) in CASES
+                @testset "$name" begin
+                    @test evaluate(kernel, args) ≈ julia(values(args)...) rtol = 1e-14
+                end
+            end
+            @test_throws ErrorException evaluate(integer_local, (; x = 2.5))
+            @test_throws ErrorException evaluate(converted_cells, (; x = [1.25]))
+        else
+            @test_skip "RK_JAX_PYTHON names no Python with jax"
+        end
+    end
+
+    @testset "in C++" begin
+        sources = [cpp_source(kernel; have = keys(args), want = :z, types = types(args),
+                              name = Symbol(:rules_, name), runtime = :portable)
+                   for (name, kernel, _, args) in CASES]
+        for (name, kernel, _, args) in CASES
+            @test cpp_source(kernel; have = keys(args), want = :z, types = types(args)) isa String
+        end
+        compiler = Sys.which("c++")
+        if compiler === nothing
+            @test_skip "a C++17 compiler is needed to run the emitted source"
+        else
+            mktempdir() do dir
+                path, library = joinpath(dir, "rules.cpp"), joinpath(dir, "rules." * Libdl.dlext)
+                write(path, join(sources, "\n"))
+                run(`$compiler -std=c++17 -O1 -fPIC -shared $path -o $library`)
+                handle = Libdl.dlopen(library)
+                try
+                    for (name, _, julia, args) in CASES
+                        @testset "$name" begin
+                            status, value = portable_call(handle, Symbol(:rules_, name), values(args))
+                            @test status == 0
+                            @test value ≈ julia(values(args)...) rtol = 1e-14
+                        end
+                    end
+                    # Status 7: an inexact conversion.
+                    @test first(portable_call(handle, :rules_integer_local, (2.5,))) == 7
+                    @test first(portable_call(handle, :rules_converted_cells, ([1.25],))) == 7
+                finally
+                    Libdl.dlclose(handle)
+                end
+            end
+        end
+    end
+
+    @testset "in FlatPPL" begin
+        data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0])
+        @test RK.flatppl_source(same_type_local, data).text == RK.flatppl_source(no_local, data).text
+        @test_throws "local conversion of y" RK.flatppl_source(scalar_local, (; n = 3))
+        @test_throws "local conversion of y" RK.flatppl_source(integer_local, (; x = 2.0))
+        @test_throws "local conversion of v" RK.flatppl_source(vector_local, (; n = [1, 2]))
+        @test_throws "local conversion of cells" RK.flatppl_source(converted_cells, (; x = [1.0, 2.5]))
+        @test_throws "local conversion of a" RK.flatppl_source(cell_local, (; n = [1, 2]))
+    end
 end
 
 end # module

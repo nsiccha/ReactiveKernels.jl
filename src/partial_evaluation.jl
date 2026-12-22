@@ -2669,7 +2669,7 @@ Base.@nospecializeinfer function _partition_plate_recipe(
         pid = canon_id(g, pointwise.id)
         consumers = [r for r in pending
                      if _any_of(inp -> canon_id(g, inp.id) == pid, r.inputs)]
-        sole = _partition_sum_consumer(consumers)
+        sole = _partition_sum_consumer(consumers, recipe)
         sole, sole !== nothing && length(consumers) == 1 &&
             !_any_of(w -> canon_id(g, w.id) == pid, want)
     end
@@ -2940,9 +2940,10 @@ function _partition_arm_hoists(variant::Plan, cell_ids, lane_roots, shared_roots
 end
 
 # These consumers merge arm partials by + or multiply a repeated cell by
-# its count. A log-sum-exp needs a different operation for both steps.
-function _partition_sum_consumer(consumers)
-    length(consumers) == 1 || return nothing
+# its count. A log-sum-exp needs a different operation for both steps, and
+# cells that their typed local converts are read from its array.
+function _partition_sum_consumer(consumers, plate)
+    length(consumers) == 1 && !_plate_output_converts(valtype, plate) || return nothing
     r = only(consumers)
     length(r.outputs) == 1 && _plain_sum_recipe(r) ? r : nothing
 end

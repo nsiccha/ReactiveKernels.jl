@@ -908,7 +908,7 @@ function _authored_plate_total_recipe(p::Plan, plate_recipe::Recipe)
         selected === nothing || return nothing
         selected = recipe
     end
-    selected
+    selected === nothing || _plate_output_converts(p, plate_recipe) ? nothing : selected
 end
 
 # The selected summing consumer of an authored plate, or `nothing`.

@@ -1,6 +1,9 @@
 using ReactiveKernels
 using ReactiveKernels: prepare, plate, scan, code_expr
 using InteractiveUtils: code_typed
+using LinearAlgebra: dot
+using LogExpFunctions: logsumexp
+using Statistics: mean
 using Test
 
 # Regression for snag `embedded-prepare-612e5944`: a prepared child called from
@@ -154,4 +157,57 @@ end
         T === Vector{Float64} &&
             (name === :weights || occursin(r"^##embedded_weights#\d+$", String(name)))
     end
+end
+
+# A reduction of a plate's array reads the cells its typed local converted, so
+# it is not folded in the plate's loop over the cells' own type.
+@kernel _dot_cells(n::Vector{Int}, w::Vector{Float64}) = begin
+    cells::Vector{Float64} = plate(n) do ni
+        2 * ni
+    end
+    total = sum(cells)
+    average = mean(cells)
+    weighted = dot(w, cells)
+    largest = logsumexp(cells)
+    return total
+end
+@kernel _dot_exact_cells(x::Vector{Float64}) = begin
+    cells::Vector{Int} = plate(x) do xi
+        2 * xi
+    end
+    total = sum(cells)
+    return total
+end
+@kernel _dot_branch_cells(n::Vector{Int}, flag::Vector{Bool}) = begin
+    cells::Vector{Float64} = plate(n, flag) do ni, f
+        f ? 2 * ni : ni
+    end
+    total = sum(cells)
+    return total
+end
+# The declaration changes nothing here, so the loop keeps the running sum.
+@kernel _dot_same_cells(x::Vector{Float64}) = begin
+    cells::Vector{Float64} = plate(x) do xi
+        2 * xi
+    end
+    total = sum(cells)
+    return total
+end
+
+@testset "a reduction reads the cells its plate's typed local converted" begin
+    n, w = fill(2^61, 3), [1.0, 2.0, 3.0]
+    @testset "$want" for (want, expected) in (:total => 3 * 2.0^62, :average => 2.0^62,
+            :weighted => 6 * 2.0^62, :largest => 2.0^62,
+            (:total, :average) => (3 * 2.0^62, 2.0^62))
+        @test prepare(_dot_cells; want)(n, w) === expected
+    end
+    @test prepare(_dot_exact_cells)([1.0, 2.5]) === 7
+    @test_throws InexactError prepare(_dot_exact_cells)([1.25])
+    flag = [true, false, true]
+    @test prepare(_dot_branch_cells)(n, flag) === 2.0^62 + 2.0^61 + 2.0^62
+    @test prepare(_dot_branch_cells; bound = (; flag))(n) === 2.0^62 + 2.0^61 + 2.0^62
+    same = prepare(_dot_same_cells)
+    x = randn(1000)
+    @test same(x) ≈ 2 * sum(x)
+    @test (@allocated same(x)) < sizeof(x)
 end

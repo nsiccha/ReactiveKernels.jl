@@ -145,6 +145,18 @@ function _fold_cell_type(type_of, plate)
     Base.promote_op(op.kernel, types...)
 end
 
+# Whether the typed local that holds a plate's array changes its cells, as
+# `cells::Vector{Float64} = plate(...)` changes integer cells. A reduction of
+# that array reads the converted cells, so it cannot run in the plate's own
+# loop. Cells whose type is not known before the call count as unchanged.
+_plate_output_converts(p::Plan, plate) = _plate_output_converts(v -> _fold_port_type(p, v), plate)
+function _plate_output_converts(type_of, plate)
+    E = first(_declared_array_layout(_assigned_type(plate, only(plate.outputs))))
+    E === nothing && return false
+    T = _fold_cell_type(type_of, plate)
+    T !== Any && T !== E
+end
+
 # Count the original broadcast domain. A partition or grouping may change
 # the number of cells its own sum visits. Its denominator must still be the
 # original length, including zero and all axes.
@@ -175,6 +187,7 @@ function _weighted_plate_fold(p, r)
         canon_id(p.graph, weight.id) == id && continue
         plate = get(p.producer, id, nothing)
         plate !== nothing && plate.op isa _AuthoredPlateOp || continue
+        _plate_output_converts(p, plate) && continue
         # Keep effectful cells at their authored position and any pointwise
         # value needed by a plan input check available to that check.
         _any_of(q -> q.effectful, plate.op.kernel.plan.recipes) && continue
@@ -235,6 +248,7 @@ function _additive_plate_fold(p, r)
     input = only(r.inputs)
     plate = get(p.producer, canon_id(p.graph, input.id), nothing)
     plate !== nothing && plate.op isa _AuthoredPlateOp || return nothing
+    _plate_output_converts(p, plate) && return nothing
     function array_input()
         types = map(v -> _fold_port_type(p, v), plate.inputs)
         _plate_contract_output_type(plate.op, types) <: Array{<:Number}
