@@ -14,10 +14,10 @@ module ProceduresDevice
 
 using ..Procedures
 import ..RuntimeGeneratedFunctions: RuntimeGeneratedFunctions, RuntimeGeneratedFunction
-import ..Procedures: ProcedureError, JuliaStatements, block, assign!, assign_all!, call_of, copied, slice_of, store!,
+import ..Procedures: ProcedureError, exception, JuliaStatements, block, assign!, assign_all!, call_of, copied, slice_of, store!,
     placeholder, enter_loop!, end_pass!, _call
 
-export device_function, device_callees, run_slot!, prepare_device, storage_needed, DeviceMethod, launch!, Shared, DeviceGradient, DeviceCut, Slot, Arena, ArenaArray, allocate, status
+export device_function, device_callees, run_slot!, prepare_device, storage_needed, DeviceMethod, launch!, Shared, DeviceGradient, DeviceCut, Slot, Arena, ArenaArray, allocate, status, prepare_single, OnArrays, OneSlot
 
 RuntimeGeneratedFunctions.init(@__MODULE__)
 
@@ -182,7 +182,7 @@ vectors, one per element type, each with room for all slots. `shadows` is a
 second such tuple: all zero for a method that takes a derivative inside, and
 of vectors without entries for any other.
 """
-@inline function run_slot!(f::F, callees, buffers::B, shadows::B, slot::Int, slots::Int, results, inputs) where {F,N,B<:NTuple{N,Any}}
+@inline function run_slot!(f::F, callees, buffers::B, shadows::B, slot::Int, slots, results, inputs) where {F,N,B<:NTuple{N,Any}}
     # Twice the counters: a derivative wants a second set beside the first.
     own = Ref(ntuple(_ -> 0, Val(2 * (N + 1))))
     GC.@preserve own begin
@@ -270,8 +270,10 @@ inputs whose loops run at least twice: from the second pass on a loop needs no
 more. A slot that takes another branch or has larger arrays can need more. One
 that finds no storage reports it as a failure and leaves the other slots alone.
 """
-function storage_needed(p::Procedure, inputs...; externals::NamedTuple = NamedTuple())
-    f, called, types, entries = compiled(device_function(p)), device_callees(p; externals), storage_types(p), 1024
+storage_needed(p::Procedure, inputs...; externals::NamedTuple = NamedTuple()) =
+    storage_used(p, compiled(device_function(p)), device_callees(p; externals), inputs)
+function storage_used(p::Procedure, f, called::Tuple, inputs::Tuple)
+    types, entries = storage_types(p), 1024
     while true
         n = length(types) + 1
         numbers = zeros(Int, _own_numbers(n))
@@ -314,5 +316,6 @@ end
 
 include("gradient.jl")
 include("cut.jl")
+include("single.jl")
 
 end

@@ -32,12 +32,13 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
     Procedures.drive!((arguments...) -> _record_sizes!(sizes, q, interpret(q, arguments...; externals)), c, supply, values)
     # Once more with arrays of their full size on the first entry, as a slot has them.
     entries = Dict{Type,Int}(storage)
+    f, called = compiled(device_function(q)), device_callees(q; externals)
     values = Procedures.first_values(c, inputs)
     for (n, size) in sizes
         n in c.inputs || size === () || (values[n] = zeros(eltype(Procedures.type_of(q, n)), size))
     end
     Procedures.drive!(c, supply, values) do arguments...
-        for (T, n) in storage_needed(q, arguments...; externals)
+        for (T, n) in storage_used(q, f, called, arguments)
             entries[T] = max(n, get(entries, T, 0))
         end
         interpret(q, arguments...; externals)

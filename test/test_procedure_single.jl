@@ -1,0 +1,88 @@
+module ProcedureSingleTests
+
+# A method for one item in storage it keeps: the results and the exceptions of
+# `interpret`, no allocation once the storage is there, one preparation for every size.
+
+using ReactiveKernels.Procedures
+using ReactiveKernels.ProceduresDevice
+using Test
+
+include("procedure_cases.jl")
+const SINGLE_FUNCTIONS = merge(CASE_FUNCTIONS, (; zero_columns = (col, n) -> fill!(similar(col, length(col), n), 0.0)))
+const V = Vector{Float64}
+f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+
+same(r, e) = e isa Reserved || (size(r) == size(e) && r ≈ e)
+same(r::NamedTuple, e::NamedTuple) = keys(r) == keys(e) && all(map(same, values(r), values(e)))
+thrown(f) = try f(); nothing catch e; e end
+@noinline bytes(m::M, inputs::I) where {M,I} = @allocated m(inputs...)
+
+@testset "the shared cases for one item" begin
+    for case in PROCEDURE_CASES, p in (case.procedure, update_in_place(case.procedure))
+        m = prepare_single(p; externals = SINGLE_FUNCTIONS)
+        for arguments in case.arguments
+            expected = interpret(p, arguments...; externals = CASE_FUNCTIONS)
+            kept = deepcopy(arguments)
+            @test same(m(arguments...), expected)
+            bytes(m, arguments)
+            @test bytes(m, arguments) == 0
+            @test isequal(arguments, kept)
+        end
+        for (arguments, site) in case.failures
+            e = thrown(() -> interpret(p, arguments...; externals = CASE_FUNCTIONS))
+            @test thrown(() -> m(arguments...)) == e
+        end
+    end
+end
+
+# One HMC transition: leapfrog steps, then the choice between two points.
+moved(x, v, h) = x .+ h .* v
+halved(h) = h / 2
+total(value, v) = value - sum(abs2, v) / 2
+slope(q) = (-sum(abs2, q) / 2, .-q)
+accepts(u, new, old) = log(u) < new - old
+const HMC = let S = External(:slope; inputs = (V,), outputs = (Float64, V))
+    Procedure(:hmc; inputs = [:q => V, :v => V, :u => Float64, :h => Float64, :steps => Int], outputs = (:q, :value, :accepted), types = (; accepted = Bool),
+        body = [Call((:value, :g), S, :q), Call(:old, f(total), (:value, :v)), Call(:half, f(halved), :h), Copy(:x, :q), Copy(:logp, :value),
+            Repeat(:steps, [Call(:v, f(moved), (:v, :g, :half)), Call(:x, f(moved), (:x, :v, :h)), Call((:logp, :g), S, :x), Call(:v, f(moved), (:v, :g, :half))]),
+            Call(:new, f(total), (:logp, :v)), Call(:accepted, f(accepts), (:u, :new, :old)),
+            If(:accepted, [Copy(:q, :x), Copy(:value, :logp)], Step[])])
+end
+
+@testset "one HMC transition of any size" begin
+    wants_arrays(q::V) = slope(q)
+    for (name, given) in ("array code" => slope, "a function of an `Array`" => OnArrays(wants_arrays, [0.0]))
+        m = prepare_single(HMC; externals = (; slope = given))
+        for n in (3, 100, 1000, 7), u in (0.3, 1.0)
+            q, v = [sin(i) for i in 1:n], [cos(3i) for i in 1:n]
+            expected = interpret(HMC, q, v, u, 0.9, 5; externals = (; slope))
+            @test same(m(q, v, u, 0.9, 5), expected)
+            name == "array code" && @test bytes(m, (q, v, u, 0.9, 5)) == 0
+            # What it returned, as its next input: a chain.
+            state, reference = q, q
+            for _ in 1:3
+                state, reference = m(state, v, u, 0.9, 5).q, interpret(HMC, reference, v, u, 0.9, 5; externals = (; slope)).q
+            end
+            @test state ≈ reference
+        end
+    end
+    @test_throws MethodError prepare_single(HMC; externals = (; slope = wants_arrays))(ones(2), ones(2), 0.5, 0.1, 1)
+end
+
+@testset "what goes wrong inside a callee, and shared data" begin
+    beyond(x, n) = x[n]
+    joined(x, y) = x .+ y
+    largest(x) = maximum(x)
+    p(g, second) = prepare_single(Procedure(:one; inputs = [:x => V, :y => second], outputs = (:z,), body = [Call(:z, f(g), g === largest ? :x : (:x, :y))]))
+    @test_throws ArgumentError p(beyond, Int)([1.0], 2)
+    @test p(beyond, Int)([1.0, 5.0], 2) == 5.0
+    @test_throws DimensionMismatch p(joined, V)([1.0, 2.0], [1.0, 2.0, 3.0])
+    @test p(joined, V)([1.0, 2.0], [3.0]) == [4.0, 5.0]
+    @test_throws ArgumentError p(largest, Int)(Float64[], 1)
+    m, x, y = p(joined, V), collect(1.0:2000.0), ones(2000)
+    @test m(Shared(x), Shared(y)) == x .+ 1
+    bytes(m, (Shared(x), Shared(y)))
+    @test bytes(m, (Shared(x), Shared(y))) == 0 && x == 1.0:2000.0
+end
+
+end

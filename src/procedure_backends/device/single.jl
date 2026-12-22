@@ -1,0 +1,129 @@
+# A method for one item, as ordinary code calls it: the device form with one
+# slot, whose results are the method's own arrays and whose failures are thrown.
+
+"""
+    SingleMethod
+
+A procedure that runs for one item in storage it keeps, made by
+[`prepare_single`](@ref). Called with the procedure's inputs it returns the
+output, or a named tuple of several.
+"""
+struct SingleMethod{F,C<:Tuple,B<:Tuple,R<:NamedTuple}
+    f::F
+    callees::C
+    buffers::B
+    shadows::B
+    results::R
+    sites::Vector{ErrorSite}
+    name::Symbol
+end
+Base.show(io::IO, m::SingleMethod) = print(io, "SingleMethod(", m.name, ")")
+
+"""
+    prepare_single(procedure; externals = (;)) -> SingleMethod
+
+A procedure ready to run for one item. After the first call it allocates
+nothing as long as the sizes do not grow: every array it makes is in storage
+it keeps. A call that needs more storage gets it and runs again from its
+inputs, so one preparation serves every size, and what an open call takes from
+`externals` must depend on its arguments alone. That is a function of arrays, a
+`KernelSpec`, a [`DeviceGradient`](@ref), or [`OnArrays`](@ref) for code that
+wants an `Array`.
+
+An array in the result belongs to the method, and the next call writes over
+it: copy what must survive. Give each thread a method of its own. An array
+input is copied in; [`Shared`](@ref) leaves a large one where it is, which must
+then not be an array the method returned.
+
+A failure is thrown as the procedure's ordinary Julia throws it. An index
+out of range inside a callee is an `ArgumentError`, and arrays that do not fit
+together a `DimensionMismatch`.
+"""
+function prepare_single(p::Procedure; externals::NamedTuple = NamedTuple())
+    types = storage_types(p)
+    buffers = map(T -> zeros(T, 256), types)
+    derivatives = any(x -> x isa DeviceGradient, values(externals))
+    results = NamedTuple{Tuple(p.output_names)}(Tuple(own_result(p, type_of(p, n)) for n in p.outputs))
+    SingleMethod(compiled(device_function(p)), device_callees(p; externals), buffers,
+        map(b -> derivatives ? zero(b) : similar(b, 0), buffers), results, error_sites(p), p.name)
+end
+
+# A result the method keeps: the array it filled last, or a plain value.
+mutable struct OwnResult{T}
+    value::T
+end
+own_result(p, ::Type{Array{T,N}}) where {T,N} = OwnResult(Array{T,N}(undef, ntuple(_ -> 0, Val(N))))
+own_result(p, ::Type{T}) where {T} = isbitstype(T) ? OwnResult{T}(_nothing_yet(T)) :
+    throw(ProcedureError("a result of type ", T, " of procedure `", p.name, "` is neither an `Array` nor plain data"))
+_nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(map(_nothing_yet, fieldtypes(T))) :
+    T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
+@inline _on_slot(x::OwnResult, slot) = x
+@inline deliver!(r::OwnResult, value) = (r.value = value; nothing)
+@inline function deliver!(r::OwnResult{Array{T,N}}, value::DeviceArray{T,N}) where {T,N}
+    size(value) == size(r.value) || (r.value = Array{T,N}(undef, size(value)))
+    into = r.value
+    @simd ivdep for i in 1:length(value)
+        @inbounds into[i] = _read(value, i)
+    end
+end
+@inline _result(results::NamedTuple{<:Any,<:Tuple{Any}}) = first(results).value
+@inline _result(results::NamedTuple) = map(r -> r.value, results)
+
+function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
+    while true
+        number, state = _run_single!(m, inputs)
+        if state == OUT_OF_STORAGE
+            _grow!(m)
+        elseif number == 0
+            return _result(m.results)
+        else
+            _throw_failure(m, number)
+        end
+    end
+end
+@inline function _run_single!(m::SingleMethod{F,C,B}, inputs) where {F,C,M,B<:NTuple{M,Any}}
+    own = Ref(ntuple(_ -> 0, Val(2 * (M + 1))))
+    GC.@preserve own begin
+        counters = OwnCounters{false}(Ptr{Int}(pointer_from_objref(own)), M + 1)
+        arena = Arena(m.buffers, counters, 1, OneSlot(), m.shadows)
+        number = _run_slot!(m.f, m.callees, arena, values(m.results), map(_whole, inputs))
+        (number, status(arena))
+    end
+end
+@inline _whole(x::AbstractArray) = Whole(x)
+@inline _whole(x) = x
+@noinline function _grow!(m::SingleMethod)
+    n = 4 * length(first(m.buffers))
+    n > 2^32 && throw(ProcedureError("procedure `", m.name, "` finds no storage for these inputs"))
+    foreach(b -> resize!(b, n), m.buffers)
+    foreach(b -> isempty(b) || fill!(resize!(b, n), zero(eltype(b))), m.shadows)
+end
+@noinline function _throw_failure(m::SingleMethod, number::Int)
+    number > 0 && throw(exception(m.sites[number]))
+    number == WRONG_SHAPE && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$(m.name)`"))
+    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$(m.name)`" :
+        "a reduction of no entries has no value in a call of procedure `$(m.name)`"))
+end
+
+"""
+    OnArrays(f, examples...)
+
+As an open call of a [`prepare_single`](@ref) method: a function that wants its
+arrays as `Array`s, such as a gradient another package prepared. Each array
+argument is copied into an `Array` kept for it, and each array of the result
+into the method's storage. `examples` has one value per argument, for the types
+of the arrays to keep.
+"""
+struct OnArrays{F,K<:Tuple}
+    f::F
+    kept::K
+    OnArrays(f, examples...) = (kept = map(x -> x isa AbstractArray ? OwnResult(Array(x)) : nothing, examples);
+        new{typeof(f),typeof(kept)}(f, kept))
+end
+@inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
+    _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
+@inline _as_array(::Nothing, x) = x
+@inline _as_array(kept::OwnResult, x) = (deliver!(kept, x); kept.value)
+@inline _stored_in(arena, x) = x
+@inline _stored_in(arena, x::AbstractArray{T}) where {T} = store_all!(allocate(arena, T, size(x)), x)
+@inline _stored_in(arena, x::Union{Tuple,NamedTuple}) = map(y -> _stored_in(arena, y), x)

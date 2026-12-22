@@ -1,6 +1,6 @@
 # A derivative taken where it is called, inside the kernel.
 
-using ..EnzymeCore: Active, Const, Duplicated, ReverseWithPrimal, autodiff_deferred
+using ..EnzymeCore: Active, Const, Duplicated, ReverseWithPrimal, autodiff, autodiff_deferred
 
 """
     DeviceGradient(density, data...)
@@ -39,8 +39,13 @@ DeviceGradient(density, data...) = DeviceGradient(density, data)
 end
 # The shared arrays get the arena of `q` inside the derivative: what the density
 # makes from data and parameters carries derivatives.
-@inline _with_data(density::F, q, data...) where {F} = @inline called(q.arena, density, q, map(d -> SharedArray(q.arena, d), data)...)
+@inline _with_data(density::F, q, data...) where {F} =
+    @inline called(q.arena, density, unstored(q), map(d -> unstored(SharedArray(q.arena, d)), data)...)
 moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
+# In a kernel for another device the derivative is compiled with the kernel. On
+# the CPU that form looks its code up at every call, which allocates.
+@inline _autodiff(::Array) = autodiff
+@inline _autodiff(::AbstractArray) = autodiff_deferred
 @inline function (c::DeviceGradient)(q::ArenaArray{T}) where {T}
     arena = q.arena
     g = allocate(arena, T, q.dims)
@@ -49,7 +54,7 @@ moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.
     top = mark(arena)
     status(arena) == 0 || return (zero(T), g)
     dq = ArenaArray{T}(_shadow(arena), q.before, q.dims)
-    _, value = autodiff_deferred(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), map(Const, c.data)...)
+    _, value = _autodiff(first(arena.buffers))(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), map(Const, c.data)...)
     # The density's own arrays are done with, and their derivatives are zero again.
     compact(arena, top, ())
     for i in 1:length(q)

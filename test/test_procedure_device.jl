@@ -186,4 +186,80 @@ end
     end
 end
 
+
+# The leaves of one subtree of a NUTS trajectory: a loop that is left early, with
+# an inner loop over the subtrees a leaf closes, whose left ends are stored in
+# the columns of two matrices. Leaf `n`, counted from zero, is stored in column
+# `count_ones(n >> 1) + 1` when even and closes `trailing_ones(n)` subtrees when odd.
+module Subtree
+using ReactiveKernels.Procedures
+const V = Vector{Float64}
+moved(x, v, h) = x .+ h .* v
+halved(h) = h / 2
+added(a, b) = a .+ b
+columns(x, n) = fill!(similar(x, length(x), n), 0.0)
+places(n) = (m = n - 1; even = m & 1 == 0; (even, count_ones(m >> 1) + 1, even ? 0 : trailing_ones(m)))
+above(place, k) = place - k + 1
+function turned(left, before, p, total)
+    middle = total .- before .+ left .- (left .+ p) ./ 2
+    (sum(left .* middle) <= 0) | (sum(p .* middle) <= 0)
+end
+f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+step(k) = [Call(:p, f(moved), (:p, :g, :half)), Call(:q, f(moved), (:q, :p, :h)), Call((:value, :g), slope, :q), Call(:p, f(moved), (:p, :g, :half))]
+const slope = External(:slope; inputs = (V,), outputs = (Float64, V))
+const subtree = Procedure(:subtree; inputs = [:q => V, :p => V, :h => Float64, :leaves => Int, :depth => Int],
+    outputs = (:q, :total, :count, :turning), types = (; turning = Bool, count = Int),
+    body = [Call((:value, :g), slope, :q), Call(:half, f(halved), :h), Call(:total, FunctionCallee(:none, zero), :p),
+        Call(:lefts, f(columns), (:p, :depth)), Call(:sums, f(columns), (:p, :depth)), Literal(:count, 0), Literal(:turning, false),
+        Repeat(:leaves, [step(1); Assign(:count, :n); Call(:total, f(added), (:total, :p));
+            Call((:even, :place, :closes), f(places; outputs = 3), :n);
+            If(:even, [ReplaceSlice(:lefts, :lefts, :place, :p; dimension = 2), ReplaceSlice(:sums, :sums, :place, :total; dimension = 2)],
+                [Repeat(:closes, [Call(:at, f(above), (:place, :k)), ReadSlice(:left, :lefts, :at; dimension = 2),
+                    ReadSlice(:before, :sums, :at; dimension = 2), Call(:turning, f(turned), (:left, :before, :p, :total))]; index = :k, until = :turning)])];
+            index = :n, until = :turning)])
+gradient(q) = (-sum([1.0, 4.0, 0.25] .* q .^ 2) / 2, -[1.0, 4.0, 0.25] .* q)
+# Every leaf stored, and every block of a power of two that ends at the last one tested.
+function direct(q, p, h, leaves)
+    g, ps, total = gradient(q)[2], V[], zero(q)
+    for n in 1:leaves
+        p = p .+ h / 2 .* g; q = q .+ h .* p; g = gradient(q)[2]; p = p .+ h / 2 .* g
+        push!(ps, p); total = total .+ p
+        for k in 1:10
+            n % 2^k == 0 || break
+            block = ps[n-2^k+1:n]
+            middle = sum(block) .- (block[1] .+ p) ./ 2
+            (sum(block[1] .* middle) <= 0 || sum(p .* middle) <= 0) && return (q, total, n, true)
+        end
+    end
+    (q, total, leaves, false)
+end
+end
+
+@testset "a NUTS subtree for many slots" begin
+    slots = 12
+    q, p = [sin(i * s) for i in 1:3, s in 1:slots], [cos(i + 5s) for i in 1:3, s in 1:slots]
+    h, leaves = [s % 3 == 0 ? 0.35 : 0.08 for s in 1:slots], [1 << (s % 6) for s in 1:slots]
+    expected = [Subtree.direct(q[:, s], p[:, s], h[s], leaves[s]) for s in 1:slots]
+    @test 0 < count(last, expected) < slots
+    same(results) = all(s -> results[1][:, s] ≈ expected[s][1] && results[2][:, s] ≈ expected[s][2] &&
+        (results[3][s], results[4][s]) == expected[s][3:4], 1:slots)
+    blank() = (zero(q), zero(p), zeros(Int, slots), fill(false, slots))
+    externals = (; slope = Subtree.gradient)
+    @test all(s -> all(Tuple(interpret(Subtree.subtree, q[:, s], p[:, s], h[s], leaves[s], 6; externals)) .≈ expected[s]), 1:slots)
+    form = update_in_place(Subtree.subtree)
+    inside(x) = (d = (1.0, 4.0, 0.25); y = similar(x); v = 0.0; for i in 1:3; y[i] = -d[i] * x[i]; v += x[i] * y[i] / 2; end; (v, y))
+    m = prepare_device(form, slots; storage = storage_needed(form, q[:, 1], p[:, 1], 0.01, 32, 6; externals = (; slope = inside)), externals = (; slope = inside))
+    results = blank()
+    @test all(iszero, launch!(m, fill(-1, slots), results, (q, p, h, leaves, 6))) && same(results)
+    # The same with the gradients between the kernels.
+    d = prepare_device(cut_at(Subtree.subtree, :slope), slots, Subtree.gradient, q[:, 1], p[:, 1], 0.01, 32, 6)
+    results, rounds = blank(), Ref(0)
+    supply!((values, gradients), (positions,), waiting) = for s in findall(waiting)
+        rounds[] += s == 1
+        values[s], gradients[:, s] = Subtree.gradient(positions[:, s])
+    end
+    @test all(iszero, launch!(d, supply!, fill(-1, slots), results, (q, p, h, leaves, 6))) && same(results)
+    @test rounds[] == expected[1][3] + 1
+end
+
 end
