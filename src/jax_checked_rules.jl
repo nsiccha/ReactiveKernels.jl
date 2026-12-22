@@ -100,7 +100,19 @@ class _RKCheckedJVP:
         return _rk_fail(checks, self.f.__name__, *call(*args))
 """
 
-const _JAX_CHECKED_RULE = """
+# How a reverse branch reports its failed check besides the NaN cotangents.
+# In a `runtime_checks = :checkify` module the caller's checkify around the
+# gradient receives it.
+const _JAX_REVERSE_CARRIES = """
+            checkify.check_error(error)
+"""
+const _JAX_REVERSE_DIAGNOSES = """
+            # Only the checked gradient has a second checkify pass to
+            # receive the error. Keep ordinary gradients effect-free.
+            if _RK_DIAGNOSING.get():
+                checkify.check_error(error)
+"""
+_jax_checked_rule(report::AbstractString) = """
 def _rk_checked_derivative_rule(primal, forward, stages, differentiable, layouts, out_layout,
                                 back_layouts, args):
     # The call of a _RKDerivativeRule whose branches run runtime checks, as
@@ -123,11 +135,7 @@ def _rk_checked_derivative_rule(primal, forward, stages, differentiable, layouts
         def checked_back(*xs):
             *residuals, (covector, _), active = xs
             error, cotangents = checkify.checkify(back)(*residuals, covector, active)
-            # Only the checked gradient has a second checkify pass to
-            # receive the error. Keep ordinary gradients effect-free.
-            if _RK_DIAGNOSING.get():
-                checkify.check_error(error)
-            failed = error.has_error()
+$report            failed = error.has_error()
             return jax.tree.map(
                 lambda c: jnp.where(failed, jnp.nan, c)
                 if jnp.issubdtype(jnp.result_type(c), jnp.inexact) else c, cotangents)
@@ -212,7 +220,8 @@ function _jax_checkify_helpers!(mod)
     needed = [_JAX_RULE_CHECKS]
     any(i -> occursin("@_RKCheckedJVP\n", mod.helpers[i]), rules) && push!(needed, _JAX_CHECKED_JVP)
     any(i -> occursin("_rk_checked_derivative_rule(", mod.helpers[i]), rules) &&
-        push!(needed, _JAX_CHECKED_RULE)
+        push!(needed, _jax_checked_rule(_jax_runtime_checks() === :checkify ?
+            _JAX_REVERSE_CARRIES : _JAX_REVERSE_DIAGNOSES))
     splice!(mod.helpers, first(rules):first(rules)-1, rstrip.(needed))
     _jax_module_helper!(mod, "_rk_first_failure", _JAX_FIRST_FAILURE)
     nothing

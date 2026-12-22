@@ -100,13 +100,41 @@ first argument of the function [`julia_function`](@ref) prints.
 """
 callables(p::Procedure; externals = (;)) = Tuple(callable(c, externals) for c in callees(p))
 
-# A reserved value: it may be carried and returned, never read.
+"""
+    Reserved()
+
+What [`interpret`](@ref) holds for a name that was reserved and not written
+yet. It may be passed on and returned, never read: a target is free in what
+it puts there.
+"""
 struct Reserved end
+
+# What the passes of one independent loop did to the arrays the loop hands
+# on: per array and slice, the pass that touched it (0 for several that only
+# read) and whether it replaced it.
+mutable struct _Passes
+    arrays::Vector{Symbol}
+    pass::Int
+    dimension::Dict{Symbol,Int}
+    touched::Dict{Tuple{Symbol,Int},Tuple{Int,Bool}}
+end
 
 struct _Machine
     procedure::Procedure
     values::Dict{Symbol,Any}
     functions::IdDict{Callee,Any}
+    independent::Vector{_Passes}
+end
+
+# Hold a slice access against the promise of every independent loop around it.
+function _touch!(m::_Machine, array::Symbol, dimension::Int, position::Int, replaces::Bool)
+    for passes in m.independent
+        array in passes.arrays || continue
+        get!(passes.dimension, array, dimension) == dimension || throw(exception(INDEPENDENT_PASSES))
+        pass, replaced = get(passes.touched, (array, position), (passes.pass, false))
+        pass == passes.pass || (!replaces && !replaced) || throw(exception(INDEPENDENT_PASSES))
+        passes.touched[(array, position)] = (pass == passes.pass ? pass : 0, replaced || replaces)
+    end
 end
 
 function _value(m::_Machine, name::Symbol, step::Step)
@@ -148,12 +176,14 @@ _run!(m::_Machine, s::Reserve) = m.values[s.destination] = Reserved()
 function _run!(m::_Machine, s::ReadSlice)
     a = _value(m, s.array, s)
     position = slice_position(_value(m, s.index, s), s.origin, size(a, s.dimension))
+    _touch!(m, s.array, s.dimension, position, false)
     m.values[s.destination] = read_slice(a, position, Val(s.dimension))
 end
 function _run!(m::_Machine, s::ReplaceSlice)
     a, value = _value(m, s.array, s), _value(m, s.value, s)
     position = slice_position(_value(m, s.index, s), s.origin, size(a, s.dimension))
     ndims(a) == 1 || slice_fits(a, value, Val(s.dimension)) || throw(exception(SLICE_AXES))
+    _touch!(m, s.array, s.dimension, position, true)
     m.values[s.destination] = write_slice!(copy(a), position, value, Val(s.dimension))
 end
 _run!(m::_Machine, s::Positive) = m.values[s.destination] = loop_count(_value(m, s.count, s)) > 0
@@ -163,12 +193,17 @@ function _run!(m::_Machine, s::Repeat)
     count = loop_count(_value(m, s.count, s))
     pass = s.first isa Symbol ? _value(m, s.first, s) : oftype(count, s.first)
     left() = s.until !== nothing && _value(m, s.until, s)
+    passes = s.independent ?
+        _Passes(_sliced_arrays(s), 0, Dict{Symbol,Int}(), Dict{Tuple{Symbol,Int},Tuple{Int,Bool}}()) : nothing
+    s.independent && push!(m.independent, passes)
     while pass <= count && !left()
         s.index === nothing || (m.values[s.index] = pass)
+        s.independent && (passes.pass = pass)
         _run!(m, s.body)
         left() && break
         pass += one(pass)
     end
+    s.independent && pop!(m.independent)
     s.next === nothing || (m.values[s.next] = pass)
 end
 function _run!(m::_Machine, s::Switch)
@@ -190,7 +225,9 @@ end
 Run `procedure` step by step. This is its reference meaning: values are kept
 apart, so no storage directive has any effect. One output is returned bare,
 several as a named tuple. A name that was reserved and never written comes
-back as `Reserved()`.
+back as `Reserved()`. The promise of an independent loop is checked: two
+passes that touch the same slice, one of them replacing it, fail with
+`ArgumentError`.
 """
 function interpret(p::Procedure, arguments...; externals = (;))
     length(arguments) == length(p.inputs) || throw(ArgumentError(
@@ -202,7 +239,7 @@ function interpret(p::Procedure, arguments...; externals = (;))
             "the input `$n` of procedure `$(p.name)` is $(type_of(p, n)), not $(typeof(a))"))
         values[n] = a
     end
-    m = _Machine(p, values, IdDict{Callee,Any}(c => callable(c, externals) for c in callees(p)))
+    m = _Machine(p, values, IdDict{Callee,Any}(c => callable(c, externals) for c in callees(p)), _Passes[])
     _run!(m, p.body)
     results = Any[m.values[n] for n in p.outputs]
     length(results) == 1 ? only(results) : NamedTuple{Tuple(p.output_names)}(Tuple(results))

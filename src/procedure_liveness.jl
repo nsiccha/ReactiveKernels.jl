@@ -162,3 +162,44 @@ function _check_hints(p::Procedure)
     walk(p.body, liveness(p))
     nothing
 end
+
+# Whether every step of `block` that touches the array `name` reads a slice
+# of it or replaces one in it.
+function _only_sliced(block::Block, name::Symbol)
+    all(block) do s
+        sliced = (s isa ReadSlice && s.array === name && s.destination !== name && s.index !== name) ||
+            (s isa ReplaceSlice && s.array === name && s.destination === name && s.value !== name && s.index !== name)
+        (sliced || !(name in reads(s) || name in writes(s))) && all(b -> _only_sliced(b, name), blocks(s))
+    end
+end
+
+# The arrays an independent loop hands on: assigned in its body, and there
+# only by replacing slices.
+function _sliced_arrays(s::Repeat)
+    assigned = Set{Symbol}()
+    foreach(t -> assigned_in(t, assigned), s.body)
+    sort!([n for n in assigned if _only_sliced(s.body, n)])
+end
+
+# The passes of an independent loop may hand on nothing but arrays they
+# touch by slices.
+function _check_independent(p::Procedure)
+    walk(block, facts) = for (s, f) in zip(block, facts)
+        if s isa Repeat && s.independent
+            refuse(parts...) = throw(ProcedureError("procedure `", p.name, "`: the passes of `", _step_label(s),
+                "` are not independent: ", parts...))
+            s.until === nothing && s.next === nothing && s.first isa Int || refuse(
+                "the loop is left early or starts at a named pass")
+            for n in joined(s, f)
+                n === s.index && refuse("its index `", n, "` is read after the loop or assigned in it")
+                type_of(p, n) <: AbstractArray || refuse("`", n, "` is handed from one pass to the next")
+                _only_sliced(s.body, n) || refuse("the array `", n, "` is read or assigned whole")
+            end
+            s.index === nothing || any(t -> s.index in assigned_in(t), s.body) && refuse(
+                "the body assigns its index `", s.index, "`")
+        end
+        foreach(walk, blocks(s), f.inner)
+    end
+    walk(p.body, liveness(p))
+    nothing
+end

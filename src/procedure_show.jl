@@ -20,7 +20,8 @@ _step_label(s::Positive) = string(s.destination, " = positive count ", s.count)
 _step_label(s::If) = string("if ", s.condition)
 _step_label(s::Repeat) = string("repeat ", s.count,
     s.index === nothing ? "" : " as $(s.index)", s.first == 1 ? "" : " from $(s.first)",
-    s.until === nothing ? "" : " until $(s.until)", s.next === nothing ? "" : ", then $(s.next) = the next pass")
+    s.until === nothing ? "" : " until $(s.until)", s.next === nothing ? "" : ", then $(s.next) = the next pass",
+    s.independent ? ", passes independent" : "")
 _step_label(s::Switch) = string("switch ", s.selector)
 _step_label(s::While) = string("while ", s.condition)
 _step_label(s::Check) = string("check ", s.condition, " else ", s.site.kind, ": ", repr(s.site.message))

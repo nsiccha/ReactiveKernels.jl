@@ -49,6 +49,7 @@ const REPEAT_COUNT = ErrorSite(:argument, "repeat count must be nonnegative")
 const SLICE_RANGE = ErrorSite(:argument, "indexed storage index is out of range")
 const SLICE_AXES = ErrorSite(:dimension, "replacement slice axes")
 const SWITCH_RANGE = ErrorSite(:argument, "switch selector is out of range")
+const INDEPENDENT_PASSES = ErrorSite(:argument, "two passes of an independent loop touch the same slice")
 const MAPPED_EMPTY = ErrorSite(:argument, "a mapped kernel needs at least one slice")
 const MAPPED_LENGTHS = ErrorSite(:dimension, "mapped inputs differ in their last-axis lengths")
 
@@ -340,7 +341,8 @@ If(condition::Symbol, yes, no = Step[]; merged = nothing) =
     If(condition, _block(yes), _block(no), _optional_names(merged))
 
 """
-    Repeat(count, body; index = nothing, first = 1, carried = nothing, until = nothing, next = nothing)
+    Repeat(count, body; index = nothing, first = 1, carried = nothing, until = nothing, next = nothing,
+           independent = false)
 
 A counted loop. `count` is read once, before the first pass, and must not be
 negative. `body` runs for `first`, `first + 1`, …, `count`, with `index`
@@ -353,6 +355,14 @@ A loop that is left early and entered again later has three more parts.
 holds, and a pass at whose end it holds is the last and is not counted.
 `next` is assigned, after the loop, the number of the pass to continue with:
 the pass that was left, or the count plus one.
+
+`independent = true` states that the passes do not depend on each other, so
+that a target may run them in any order or all at once. What such a loop
+hands on must be arrays that its body touches only by reading and replacing
+slices; the procedure checks that. That no pass reads or replaces a slice
+which another pass replaces is the promise of whoever builds the step.
+[`interpret`](@ref) checks it as it runs. Printed code that runs the passes in
+order does not.
 """
 struct Repeat <: Step
     count::Symbol
@@ -362,10 +372,13 @@ struct Repeat <: Step
     carried::OptionalNames
     until::Union{Symbol,Nothing}
     next::Union{Symbol,Nothing}
+    independent::Bool
 end
 Repeat(count::Symbol, body; index::Union{Symbol,Nothing} = nothing, first::Union{Integer,Symbol} = 1,
-       carried = nothing, until::Union{Symbol,Nothing} = nothing, next::Union{Symbol,Nothing} = nothing) =
-    Repeat(count, index, first isa Symbol ? first : Int(first), _block(body), _optional_names(carried), until, next)
+       carried = nothing, until::Union{Symbol,Nothing} = nothing, next::Union{Symbol,Nothing} = nothing,
+       independent::Bool = false) =
+    Repeat(count, index, first isa Symbol ? first : Int(first), _block(body), _optional_names(carried), until, next,
+        independent)
 
 """
     While(test, condition, body; carried = nothing)
@@ -433,7 +446,8 @@ blocks(s::Switch) = Tuple(s.cases)
 with_blocks(s::Step) = s
 with_blocks(s::Switch, cases...) = Switch(s.selector, cases)
 with_blocks(s::If, yes, no) = If(s.condition, _block(yes), _block(no), s.merged)
-with_blocks(s::Repeat, body) = Repeat(s.count, s.index, s.first, _block(body), s.carried, s.until, s.next)
+with_blocks(s::Repeat, body) =
+    Repeat(s.count, s.index, s.first, _block(body), s.carried, s.until, s.next, s.independent)
 with_blocks(s::While, test, body) = While(_block(test), s.condition, _block(body), s.carried)
 
 # What a step itself reads and assigns, not counting its nested blocks. A
