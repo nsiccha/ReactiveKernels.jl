@@ -1739,12 +1739,13 @@ end
 
 function _js_call!(ir::_JsIR, f, args::Vector{Any}, T)
     mod = ir.fn.mod
-    # A sub-kernel's value and gradient needs the backend's own AD, which no
-    # JavaScript module has (`ad_value_and_gradient_kernel`).
-    f isa ADValueAndGradientKernel && throw(JSEmissionError(
-        "an ad_value_and_gradient_kernel has no JavaScript translation: a JavaScript " *
-        "module has no automatic differentiation; jax_source and " *
-        "cpp_source(runtime = :portable) translate it"))
+    # A sub-kernel's derivative needs the backend's own AD, which no JavaScript
+    # module has (`ad_derivative_kernels.jl`).
+    f isa ADDerivativeKernel && throw(JSEmissionError(
+        "an $(_ad_kernel_constructor(f)) has no JavaScript translation: a JavaScript " *
+        "module has no automatic differentiation; jax_source" *
+        (f isa ADValueAndGradientKernel ? " and cpp_source(runtime = :portable) translate it" :
+                                          " translates it")))
     _js_check_bigint_and_params!(ir, f, args)
     v = _js_record_call(ir, f, args, T)
     v === nothing || return v

@@ -3332,13 +3332,13 @@ function _jax_prepare_split(plans, data_ports, excluded::Set{Int} = Set{Int}(); 
             foreach(v -> push!(needed, canon_id(g, v.id)), r.inputs)
         end
         residual = [reverse!(kept); residual]
-        # A value-and-gradient call whose constant arguments read data:
+        # A derivative kernel's call whose constant arguments read data:
         # `prepare_data` computes the sub-kernel's recipes that read them
         # alone, and the call differentiates the rest (`_jax_ad_split`,
         # jax_value_and_gradient.jl). Without a host translation of those
         # recipes the call stays whole.
         for (k, r) in enumerate(residual)
-            r.op isa ADValueAndGradientKernel || continue
+            r.op isa ADDerivativeKernel || continue
             _jax_ad_prefix_id(r.id) in excluded && continue
             rewrite = get!(() -> _jax_ad_split(g, r, dependent, helper_names), ad_rewrites, r.id)
             rewrite === nothing && continue

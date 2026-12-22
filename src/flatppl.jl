@@ -405,6 +405,8 @@ function call!(ctx, f, args; broadcast=false)
         return source!(ctx, f.f, args, f.source; mod=RK._kernel_endpoint_source_module(f))
     end
     f isa RK._KernelSource && return source!(ctx, f, args)
+    f isa RK.ADDerivativeKernel && unsupported("an $(RK._ad_kernel_constructor(f)) has no FlatPPL " *
+        "translation: a FlatPPL module has no automatic differentiation; jax_source translates it")
     if !broadcast
         value = _flatppl_function_call(ctx, f, args)
         value === nothing || return value

@@ -5695,7 +5695,7 @@ function _jax_expr(ctx::_JaxContext, ::Val{:call}, ex)
         inputs = _PyVal[_jax_expr(ctx, x) for x in Base.values(captures)]
         return _jax_source_expr(ctx, lambda, keys(captures), inputs, mod, nothing)
     end
-    f isa ADValueAndGradientKernel && return _jax_value_and_gradient(ctx, f, positional, kwargs)
+    f isa ADDerivativeKernel && return _jax_derivative(ctx, f, positional, kwargs)
     if isempty(kwargs) && isempty(ctx.locals)
         structural = _jax_structural_call(ctx, f, positional)
         structural === nothing || return structural

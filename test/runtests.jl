@@ -474,6 +474,7 @@ const _MATRIX_CORE_TESTS = (
     "test_cpp_bindings.jl",
     "test_cpp_workspace.jl",
     "test_value_and_gradient.jl",
+    "test_derivative_kernels.jl",
     "test_logrising.jl",
     "test_js_source.jl",
     "test_js_run.jl",
