@@ -48,6 +48,7 @@ exception(site::ErrorSite) = ERROR_KINDS[site.kind](site.message)
 const REPEAT_COUNT = ErrorSite(:argument, "repeat count must be nonnegative")
 const SLICE_RANGE = ErrorSite(:argument, "indexed storage index is out of range")
 const SLICE_AXES = ErrorSite(:dimension, "replacement slice axes")
+const SWITCH_RANGE = ErrorSite(:argument, "switch selector is out of range")
 const MAPPED_EMPTY = ErrorSite(:argument, "a mapped kernel needs at least one slice")
 const MAPPED_LENGTHS = ErrorSite(:dimension, "mapped inputs differ in their last-axis lengths")
 
@@ -339,23 +340,32 @@ If(condition::Symbol, yes, no = Step[]; merged = nothing) =
     If(condition, _block(yes), _block(no), _optional_names(merged))
 
 """
-    Repeat(count, body; index = nothing, first = 1, carried = nothing)
+    Repeat(count, body; index = nothing, first = 1, carried = nothing, until = nothing, next = nothing)
 
 A counted loop. `count` is read once, before the first pass, and must not be
 negative. `body` runs for `first`, `first + 1`, …, `count`, with `index`
 assigned that number, in the type of `count`, at the start of each pass.
 `carried` may list the names the loop threads; the procedure checks it against
 its own liveness.
+
+A loop that is left early and entered again later has three more parts.
+`first` may name an integer. `until` names a `Bool`: no pass begins while it
+holds, and a pass at whose end it holds is the last and is not counted.
+`next` is assigned, after the loop, the number of the pass to continue with:
+the pass that was left, or the count plus one.
 """
 struct Repeat <: Step
     count::Symbol
     index::Union{Symbol,Nothing}
-    first::Int
+    first::Union{Int,Symbol}
     body::Block
     carried::OptionalNames
+    until::Union{Symbol,Nothing}
+    next::Union{Symbol,Nothing}
 end
-Repeat(count::Symbol, body; index::Union{Symbol,Nothing} = nothing, first::Integer = 1, carried = nothing) =
-    Repeat(count, index, Int(first), _block(body), _optional_names(carried))
+Repeat(count::Symbol, body; index::Union{Symbol,Nothing} = nothing, first::Union{Integer,Symbol} = 1,
+       carried = nothing, until::Union{Symbol,Nothing} = nothing, next::Union{Symbol,Nothing} = nothing) =
+    Repeat(count, index, first isa Symbol ? first : Int(first), _block(body), _optional_names(carried), until, next)
 
 """
     While(test, condition, body; carried = nothing)
@@ -371,6 +381,18 @@ struct While <: Step
 end
 While(test, condition::Symbol, body; carried = nothing) =
     While(_block(test), condition, _block(body), _optional_names(carried))
+
+"""
+    Switch(selector, cases)
+
+Run the block `cases[selector]`. Fails with `ArgumentError` when the integer
+named `selector` is not the number of a case.
+"""
+struct Switch <: Step
+    selector::Symbol
+    cases::Vector{Block}
+    Switch(selector::Symbol, cases) = new(selector, Block[_block(c) for c in cases])
+end
 
 """
     Check(condition, site)
@@ -407,13 +429,16 @@ blocks(::Step) = ()
 blocks(s::If) = (s.yes, s.no)
 blocks(s::Repeat) = (s.body,)
 blocks(s::While) = (s.test, s.body)
+blocks(s::Switch) = Tuple(s.cases)
 with_blocks(s::Step) = s
+with_blocks(s::Switch, cases...) = Switch(s.selector, cases)
 with_blocks(s::If, yes, no) = If(s.condition, _block(yes), _block(no), s.merged)
-with_blocks(s::Repeat, body) = Repeat(s.count, s.index, s.first, _block(body), s.carried)
+with_blocks(s::Repeat, body) = Repeat(s.count, s.index, s.first, _block(body), s.carried, s.until, s.next)
 with_blocks(s::While, test, body) = While(_block(test), s.condition, _block(body), s.carried)
 
 # What a step itself reads and assigns, not counting its nested blocks. A
-# counted loop also assigns its index, at the start of each pass.
+# counted loop also assigns its index, at the start of each pass, and reads
+# `until` before each.
 reads(s::Call) = s.inputs
 reads(s::Assign) = s.sources
 reads(s::Copy) = Symbol[s.source]
@@ -424,13 +449,15 @@ reads(s::ReadSlice) = Symbol[s.array, s.index]
 reads(s::ReplaceSlice) = Symbol[s.array, s.index, s.value]
 reads(s::Positive) = Symbol[s.count]
 reads(s::If) = Symbol[s.condition]
-reads(s::Repeat) = Symbol[s.count]
+reads(s::Repeat) = Symbol[n for n in (s.count, s.first, s.until) if n isa Symbol]
+reads(s::Switch) = Symbol[s.selector]
 reads(::While) = Symbol[]
 reads(s::Check) = Symbol[s.condition]
 writes(s::Call) = s.outputs
 writes(s::Assign) = s.destinations
 writes(s::Union{Copy,Literal,Reserve,ReadSlice,ReplaceSlice,Positive}) = Symbol[s.destination]
-writes(::Union{If,Repeat,While,Check}) = Symbol[]
+writes(s::Repeat) = s.next === nothing ? Symbol[] : Symbol[s.next]
+writes(::Union{If,While,Switch,Check}) = Symbol[]
 
 # Steps compare by content; callees by identity.
 function Base.:(==)(a::S, b::S) where {S<:Step}

@@ -46,11 +46,23 @@ function _live_step(s::If, after::Set{Symbol}, keep::Bool)
     Live(before, after, keep ? [yes, no] : Vector{Live}[])
 end
 
+function _live_step(s::Switch, after::Set{Symbol}, keep::Bool)
+    inner = [Live[] for _ in s.cases]
+    before = Set{Symbol}((s.selector,))
+    for (case, facts) in zip(s.cases, inner)
+        union!(before, _live_block(case, after, keep ? facts : nothing))
+    end
+    Live(before, after, keep ? inner : Vector{Live}[])
+end
+
 # The names live at the top of a pass of a counted loop: after the last pass
 # the loop is left, after any other the next pass begins. The index is
-# assigned at the top of each pass.
+# assigned at the top of each pass, `until` is read there, and `next` is
+# assigned when the loop is left.
 function _repeat_head(s::Repeat, after::Set{Symbol})
     head = copy(after)
+    s.next === nothing || delete!(head, s.next)
+    s.until === nothing || push!(head, s.until)
     while true
         top = _live_block(s.body, head, nothing)
         s.index === nothing || delete!(top, s.index)
@@ -65,6 +77,7 @@ function _live_step(s::Repeat, after::Set{Symbol}, keep::Bool)
     keep && _live_block(s.body, head, body)
     before = copy(head)
     push!(before, s.count)
+    s.first isa Symbol && push!(before, s.first)
     Live(before, after, keep ? [body] : Vector{Live}[])
 end
 
@@ -117,29 +130,34 @@ end
     joined(step, facts) -> Vector{Symbol}
 
 The names a branch joins or a loop threads: those assigned inside `step` whose
-values are needed after it, or, in a loop, by a later pass. Sorted.
+values are needed after it, or, in a loop, by a later pass. Sorted. The `next`
+of a counted loop is not among them: the loop assigns it once, as it is left.
 """
-function joined(s::Union{If,Repeat,While}, facts::Live)
+function joined(s::Union{If,Repeat,While,Switch}, facts::Live)
     needed = copy(facts.after)
     s isa Repeat && union!(needed, _repeat_head(s, facts.after))
     s isa While && union!(needed, facts.before)
-    sort!(collect(intersect(assigned_in(s), needed)))
+    inside = Set{Symbol}()
+    s isa Repeat && s.index !== nothing && push!(inside, s.index)
+    for block in blocks(s), inner in block
+        assigned_in(inner, inside)
+    end
+    sort!(collect(intersect(inside, needed)))
 end
 
 # A step's declared hint (`merged`, `carried`) must cover what liveness finds.
 _hint(s::If) = s.merged
 _hint(s::Union{Repeat,While}) = s.carried
+_hint(::Step) = nothing
 function _check_hints(p::Procedure)
     walk(block, facts) = for (s, f) in zip(block, facts)
-        if s isa Union{If,Repeat,While}
-            hint = _hint(s)
-            if hint !== nothing
-                missed = setdiff(joined(s, f), hint)
-                isempty(missed) || throw(ProcedureError("procedure `", p.name, "`: `", _step_label(s),
-                    "` declares ", hint, " and also carries ", missed))
-            end
-            foreach(walk, blocks(s), f.inner)
+        hint = _hint(s)
+        if hint !== nothing
+            missed = setdiff(joined(s, f), hint)
+            isempty(missed) || throw(ProcedureError("procedure `", p.name, "`: `", _step_label(s),
+                "` declares ", hint, " and also carries ", missed))
         end
+        foreach(walk, blocks(s), f.inner)
     end
     walk(p.body, liveness(p))
     nothing

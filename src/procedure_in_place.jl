@@ -156,11 +156,19 @@ function _sharing!(x::_Sharing, held, s::If, site::Site)
     _merge_held!(_sharing!(x, held, s.yes, [site; 1]), other)
 end
 function _sharing!(x::_Sharing, held, s::Repeat, site::Site)
-    _read!(x, held, s.count)
+    foreach(n -> _read!(x, held, n), reads(s))
     _sharing_loop!(held) do h
         s.index === nothing || _assign!(x, h, (s.index,), (Int[],))
         _sharing!(x, h, s.body, [site; 1])
     end
+    s.next === nothing || _assign!(x, held, (s.next,), (Int[],))
+    held
+end
+function _sharing!(x::_Sharing, held, s::Switch, site::Site)
+    _read!(x, held, s.selector)
+    states = [_sharing!(x, copy(held), case, [site; k]) for (k, case) in enumerate(s.cases)]
+    empty!(held)
+    foldl(_merge_held!, states; init = held)
 end
 function _sharing!(x::_Sharing, held, s::While, site::Site)
     test(h) = (_sharing!(x, h, s.test, [site; 1]); _read!(x, h, s.condition); h)

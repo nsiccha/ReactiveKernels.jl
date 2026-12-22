@@ -31,6 +31,9 @@ extent(::JuliaTarget, array, @nospecialize(T), dimension::Int) =
 within(::JuliaTarget, position, extent) = Expr(:&&, _call(:<=, 1, position), _call(:<=, position, extent))
 at_least(::JuliaTarget, x, bound) = _call(:>=, x, bound)
 more_than(::JuliaTarget, x, bound) = _call(:>, x, bound)
+at_most(::JuliaTarget, x, y) = _call(:<=, x, y)
+negated(::JuliaTarget, x) = _call(:!, x)
+successor(::JuliaTarget, x, @nospecialize(T)) = _call(:+, x, one(T))
 fits(::JuliaTarget, array, @nospecialize(T), value, dimension::Int) = ndims(T) == 2 ?
     _call(:(==), _call(:length, value), _call(:size, array, 3 - dimension)) :
     Expr(:call, GlobalRef(@__MODULE__, :slice_fits), array, value, Val(dimension))
@@ -74,6 +77,13 @@ counted!(::JuliaTarget, out, pass, first, last, @nospecialize(T), body) =
     push!(out, Expr(:for, Expr(:(=), pass, _call(:(:), first, last)), Expr(:block, body...)))
 forever!(::JuliaTarget, out, body) = push!(out, Expr(:while, true, Expr(:block, body...)))
 leave_unless!(::JuliaTarget, body, condition) = push!(body, Expr(:||, condition, Expr(:break)))
+function choose!(::JuliaTarget, out, selector, cases, site::ErrorSite)
+    chain = _fail(site)
+    for k in length(cases):-1:1
+        chain = Expr(k == 1 ? :if : :elseif, _call(:(==), selector, k), Expr(:block, cases[k]...), chain)
+    end
+    push!(out, chain)
+end
 
 """
     julia_function(procedure) -> Expr
