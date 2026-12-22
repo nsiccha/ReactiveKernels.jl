@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.254
+## 0.2.255
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -94,6 +94,16 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.254
+
+- A gradient in native Julia through `rk_try_cholesky_lower` no longer factors
+  the matrix twice, and ReactiveKernels no longer declares part of that call
+  inactive for Enzyme. Where a factorization fails on a pivot that is zero or
+  NaN, Enzyme 0.13.228 therefore passes NaN to the matrix instead of zero, also
+  when the kernel took another branch. That is a defect of Enzyme's Cholesky
+  reverse (`benchmark/enzyme_failed_potrf_mwe.jl`). Values, failures on a
+  negative pivot, `jax_source` and `cpp_source` are unchanged.
 
 ## 0.2.253
 

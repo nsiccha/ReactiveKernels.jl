@@ -38,8 +38,10 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
   fails raises nothing and changes no other lane.
 - **Derivatives** natively and in JAX are the ordinary ones where the call
   succeeds. A failed result is constant, so it passes a zero derivative to its
-  arguments. For that a native gradient, and every evaluation in JAX, factors
-  the matrix twice, once to decide `ok`.
+  arguments. For that every evaluation in JAX factors the matrix twice, once to
+  decide `ok`. Native Julia has one exception: with Enzyme 0.13.228 a failed
+  factor whose pivot is zero or NaN passes NaN to `A`, a defect of Enzyme's
+  Cholesky reverse.
 - **Reused buffers**: [`prepare_nonallocating`](nonallocating.md) takes no
   statement with two results. Write `factored = rk_try_cholesky_lower(A)`,
   then `L = factored[1]` and `ok = factored[2]`.
