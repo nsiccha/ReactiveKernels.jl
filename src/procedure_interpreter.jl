@@ -161,10 +161,20 @@ _run!(m::_Machine, s::Check) = _value(m, s.condition, s) || throw(exception(s.si
 _run!(m::_Machine, s::If) = _run!(m, _value(m, s.condition, s) ? s.yes : s.no)
 function _run!(m::_Machine, s::Repeat)
     count = loop_count(_value(m, s.count, s))
-    for i in oftype(count, s.first):count
-        s.index === nothing || (m.values[s.index] = i)
+    pass = s.first isa Symbol ? _value(m, s.first, s) : oftype(count, s.first)
+    left() = s.until !== nothing && _value(m, s.until, s)
+    while pass <= count && !left()
+        s.index === nothing || (m.values[s.index] = pass)
         _run!(m, s.body)
+        left() && break
+        pass += one(pass)
     end
+    s.next === nothing || (m.values[s.next] = pass)
+end
+function _run!(m::_Machine, s::Switch)
+    selector = _value(m, s.selector, s)
+    1 <= selector <= length(s.cases) || throw(exception(SWITCH_RANGE))
+    _run!(m, s.cases[selector])
 end
 function _run!(m::_Machine, s::While)
     while true
@@ -179,14 +189,16 @@ end
 
 Run `procedure` step by step. This is its reference meaning: values are kept
 apart, so no storage directive has any effect. One output is returned bare,
-several as a named tuple.
+several as a named tuple. A name that was reserved and never written comes
+back as `Reserved()`.
 """
 function interpret(p::Procedure, arguments...; externals = (;))
     length(arguments) == length(p.inputs) || throw(ArgumentError(
         "procedure `$(p.name)` takes $(length(p.inputs)) arguments, not $(length(arguments))"))
     values = Dict{Symbol,Any}()
     for (n, a) in zip(p.inputs, arguments)
-        a isa type_of(p, n) || throw(ArgumentError(
+        # A reserved value may be passed on; it fails where it is read.
+        a isa Union{Reserved,type_of(p, n)} || throw(ArgumentError(
             "the input `$n` of procedure `$(p.name)` is $(type_of(p, n)), not $(typeof(a))"))
         values[n] = a
     end

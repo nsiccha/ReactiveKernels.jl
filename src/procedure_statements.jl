@@ -21,7 +21,8 @@ Operands, each returning a fragment:
 - `shifted(target, x, offset)`: `x + offset` as an `Int`.
 - `extent(target, array, T, dimension)`: the length of one axis.
 - `within(target, position, extent)`: `1 <= position <= extent`.
-- `at_least(target, x, bound)`, `more_than(target, x, bound)`.
+- `at_least(target, x, bound)`, `more_than(target, x, bound)`, `at_most(target, x, y)`,
+  `negated(target, x)`, `successor(target, x, T)`: `x + 1` in the integer type `T`.
 - `fits(target, array, T, value, dimension)`: `value` has the size of a slice.
 - `call_of(target, position, callee, arguments)`: a call of callee number
   `position` of [`callees`](@ref).
@@ -40,6 +41,8 @@ Statements, each appended to the block `out`:
 - `counted!(target, out, pass, first, last, T, body)`: `body` for `pass` from
   `first` to `last`, both of the integer type `T`.
 - `forever!(target, out, body)` and `leave_unless!(target, body, condition)`.
+- `choose!(target, out, selector, cases, site)`: run the block `cases[selector]`,
+  and fail with `site` for any other number.
 """
 abstract type StatementTarget end
 
@@ -53,6 +56,10 @@ function extent end
 function within end
 function at_least end
 function more_than end
+function at_most end
+function negated end
+function successor end
+function choose! end
 function fits end
 function call_of end
 function slice_of end
@@ -240,12 +247,28 @@ end
 function _walk!(w::Statements, out, s::Repeat)
     t, C = w.target, type_of(w.procedure, s.count)
     captured = _count!(w, out, s.count)
+    first = s.first isa Symbol ? _operand(w, s.first) : literal(t, convert(C, s.first))
     pass = _temporary!(w, C)
     body = block(t)
+    if s.until === nothing && s.next === nothing
+        s.index === nothing || assign!(t, body, _operand(w, s.index), pass, C)
+        _walk!(w, body, s.body)
+        return counted!(t, out, pass, first, captured, C, body)
+    end
+    # A loop that can be left early counts by hand.
+    assign!(t, out, pass, first, C)
+    leave_unless!(t, body, at_most(t, pass, captured))
+    s.until === nothing || leave_unless!(t, body, negated(t, _operand(w, s.until)))
     s.index === nothing || assign!(t, body, _operand(w, s.index), pass, C)
     _walk!(w, body, s.body)
-    counted!(t, out, pass, literal(t, convert(C, s.first)), captured, C, body)
+    s.until === nothing || leave_unless!(t, body, negated(t, _operand(w, s.until)))
+    assign!(t, body, pass, successor(t, pass, C), C)
+    forever!(t, out, body)
+    s.next === nothing || assign!(t, out, _operand(w, s.next), pass, C)
 end
+
+_walk!(w::Statements, out, s::Switch) = choose!(w.target, out, _operand(w, s.selector),
+    [_walk!(w, block(w.target), case) for case in s.cases], SWITCH_RANGE)
 
 function _walk!(w::Statements, out, s::While)
     t = w.target

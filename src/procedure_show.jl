@@ -19,7 +19,9 @@ _step_label(s::ReplaceSlice) = string(s.destination, " = ", s.array, " with ",
 _step_label(s::Positive) = string(s.destination, " = positive count ", s.count)
 _step_label(s::If) = string("if ", s.condition)
 _step_label(s::Repeat) = string("repeat ", s.count,
-    s.index === nothing ? "" : " as $(s.index)", s.first == 1 ? "" : " from $(s.first)")
+    s.index === nothing ? "" : " as $(s.index)", s.first == 1 ? "" : " from $(s.first)",
+    s.until === nothing ? "" : " until $(s.until)", s.next === nothing ? "" : ", then $(s.next) = the next pass")
+_step_label(s::Switch) = string("switch ", s.selector)
 _step_label(s::While) = string("while ", s.condition)
 _step_label(s::Check) = string("check ", s.condition, " else ", s.site.kind, ": ", repr(s.site.message))
 
@@ -36,6 +38,12 @@ function _show_block(io::IO, block::Block, indent::Int)
         elseif s isa Repeat
             println(io, pad, _step_label(s))
             _show_block(io, s.body, indent + 1)
+        elseif s isa Switch
+            println(io, pad, _step_label(s))
+            for (k, case) in enumerate(s.cases)
+                println(io, pad, "case ", k)
+                _show_block(io, case, indent + 1)
+            end
         elseif s isa While
             println(io, pad, "loop")
             _show_block(io, s.test, indent + 1)

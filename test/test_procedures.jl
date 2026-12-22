@@ -40,6 +40,48 @@ include("procedure_cases.jl")
     @test any(s -> s isa Repeat && any(t -> t isa ReplaceSlice && t.in_place, s.body), update_in_place(filled).body)
 end
 
+# Every shared case cut at every one of its open calls, run to its end three
+# ways: step by step, as printed Julia, and as printed Julia that updates in
+# place. The driver makes the calls and counts them.
+@testset "a procedure cut at an open call gives the results of the original" begin
+    cuts = 0
+    for case in PROCEDURE_CASES, callee in externals(case.procedure)
+        p, name = case.procedure, callee.name
+        if p.name === :advance && name === :under
+            # The call is the test of the `while`.
+            @test_throws ProcedureError cut_at(p, name)
+            continue
+        end
+        c = cut_at(p, name)
+        cuts += 1
+        f = CASE_FUNCTIONS[name]
+        runs = ((a...) -> interpret(c.procedure, a...; externals = CASE_FUNCTIONS),
+            compiled(c.procedure; externals = CASE_FUNCTIONS),
+            compiled(update_in_place(c.procedure); externals = CASE_FUNCTIONS))
+        @test !any(e -> e.name === name, externals(c.procedure))
+        for arguments in case.arguments
+            asked = Ref(0)
+            counted = (a...) -> (asked[] += 1; f(a...))
+            expected = interpret(p, arguments...; externals = merge(CASE_FUNCTIONS, NamedTuple{(name,)}((counted,))))
+            calls = asked[]
+            for (k, enter) in enumerate(runs)
+                asked[] = 0
+                kept = deepcopy(arguments)
+                # Step by step, a value the procedure keeps is unreadable until it is written.
+                result = run_cut(enter, c, counted, arguments...; blank = k == 1 ? (_ -> P.Reserved()) : P.blank_value)
+                @test result == expected
+                @test typeof(result) == typeof(expected)
+                @test asked[] == calls
+                @test arguments == kept
+            end
+        end
+        for (arguments, site) in case.failures, enter in runs
+            @test_throws P.exception(site) run_cut(enter, c, f, arguments...)
+        end
+    end
+    @test cuts == 13
+end
+
 const add = FunctionCallee(:add, (x, delta) -> x + delta)
 const under = FunctionCallee(:under, (x, limit) -> x < limit)
 const pair = FunctionCallee(:pair, (x, y) -> 10 * x + y)
@@ -459,6 +501,113 @@ end
     @test compiled(p)(1.0, 2.0, 3.0, 4.0) === interpret(p, 1.0, 2.0, 3.0, 4.0) ===
         (a = 1.0, b = 3.0, c = 1.0, d = 2.0, e = 1.0)
     @test Call(:x, under, (:x, :delta)) != step
+end
+
+@testset "a switch, and a counted loop that is left and entered again" begin
+    p = Procedure(:chosen; inputs = [:k => Int, :x => Float64], outputs = :x,
+        body = [Switch(:k, [[Literal(:x, 1.0)], Step[], [Call(:x, add, (:x, :x))]])])
+    for run in (compiled(p), (a...) -> interpret(p, a...))
+        @test run(1, 5.0) === 1.0
+        @test run(2, 5.0) === 5.0
+        @test run(3, 5.0) === 10.0
+        @test_throws ArgumentError("switch selector is out of range") run(0, 5.0)
+        @test_throws ArgumentError("switch selector is out of range") run(4, 5.0)
+    end
+    @test only(liveness(p)).before == Set([:k, :x])
+    # A name is assigned after a switch only if every case assigns it.
+    @test_throws ProcedureError Procedure(:some; inputs = [:k => Int], outputs = :y,
+        body = [Switch(:k, [[Literal(:y, 1.0)], Step[]])])
+    @test_throws ProcedureError Procedure(:real; inputs = [:k => Float64, :x => Float64], outputs = :x,
+        body = [Switch(:k, [Step[]])])
+    @test_throws ProcedureError Procedure(:none; inputs = [:k => Int, :x => Float64], outputs = :x,
+        body = [Switch(:k, Vector{Step}[])])
+
+    # The loop stops in the pass where `stop` comes to hold, and `next` is
+    # that pass; a loop that ran to its end gives the count plus one.
+    reached = FunctionCallee(:reached, (i, limit) -> i >= limit)
+    loop = Repeat(:n, [Call(:x, add, (:x, :x)), Call(:stop, reached, (:i, :limit))];
+        index = :i, first = :from, until = :stop, next = :next)
+    p = Procedure(:partial; inputs = [:x => Float64, :n => Int, :from => Int, :limit => Int, :stop => Bool],
+        outputs = (:x, :next, :stop), body = [loop])
+    for run in (compiled(p), (a...) -> interpret(p, a...))
+        @test run(1.0, 5, 1, 3, false) === (x = 8.0, next = 3, stop = true)
+        @test run(1.0, 5, 1, 9, false) === (x = 32.0, next = 6, stop = false)
+        @test run(1.0, 5, 4, 9, false) === (x = 4.0, next = 6, stop = false)
+        @test run(1.0, 5, 6, 9, false) === (x = 1.0, next = 6, stop = false)
+        @test run(1.0, 5, 3, 2, false) === (x = 2.0, next = 3, stop = true)
+        @test run(1.0, 5, 2, 9, true) === (x = 1.0, next = 2, stop = true)
+        @test_throws ArgumentError("repeat count must be nonnegative") run(1.0, -1, 1, 3, false)
+    end
+    @test only(liveness(p)).before == Set([:x, :n, :from, :limit, :stop])
+    @test joined(loop, only(liveness(p))) == [:stop, :x]
+    @test occursin("repeat n as i from from until stop, then next = the next pass", sprint(show, MIME"text/plain"(), p))
+    @test_throws ProcedureError Procedure(:start; inputs = [:x => Float64, :n => Int, :from => Float64],
+        outputs = :x, body = [Repeat(:n, Step[]; first = :from)])
+end
+
+@testset "a cut inside branches and loops, with names the steps overwrite" begin
+    slope = External(:slope; inputs = (Float64,), outputs = (Float64,))
+    less = FunctionCallee(:less, n -> n - 1)
+    flip = FunctionCallee(:flip, !)
+    p = Procedure(:tangled; inputs = [:x => Float64, :n => Int, :limit => Float64], outputs = (:total, :g, :n),
+        body = [
+            Call(:g, slope, :x),
+            Call(:total, add, (:x, :g)),
+            Repeat(:n, [
+                Call(:n, less, :n),                         # the count changes inside its loop
+                Call(:small, under, (:total, :limit)),
+                If(:small, [
+                    Call(:small, flip, :small),             # the condition changes inside its arm
+                    Call(:g, slope, :total),
+                    Call(:total, add, (:total, :g)),
+                ], [Call(:total, add, (:total, :x))]),
+                While([Call(:low, under, (:total, :limit))], :low, [
+                    Call(:g, slope, :total),
+                    Call(:total, add, (:total, :g)),
+                ]),
+            ]; index = :i),
+        ])
+    f = t -> 1 + abs(t) / 2
+    c = cut_at(p, :slope)
+    @test c.sites == 3
+    @test c.callee === slope
+    @test c.request == [:slope_argument_1] && c.supplied == [:slope_result_1]
+    @test c.procedure.inputs[1:2] == [:phase, :slope_result_1]
+    @test c.procedure.outputs[1:5] == [:phase, :slope_argument_1, :total, :g, :n]
+    # The saved count, the saved branch and the pass of the loop are kept between entries.
+    @test issubset([:count, :taken, :pass, :slope_argument_1, :total, :g, :n], c.carried)
+    runs = ((a...) -> interpret(c.procedure, a...), compiled(c.procedure), compiled(update_in_place(c.procedure)))
+    for arguments in ((0.5, 3, 4.0), (0.5, 0, 4.0), (-3.0, 4, 10.0), (5.0, 2, 1.0), (0.0, 6, 40.0))
+        asked = Ref(0)
+        counted = t -> (asked[] += 1; f(t))
+        expected = interpret(p, arguments...; externals = (; slope = counted))
+        calls = asked[]
+        @test calls >= 1
+        for enter in runs
+            asked[] = 0
+            @test run_cut(enter, c, counted, arguments...) === expected
+            @test asked[] == calls
+        end
+    end
+
+    # Entered at a phase that is no call, and at a call it does not wait at.
+    blank = Any[P.blank_value(type_of(c.procedure, n)) for n in c.procedure.inputs]
+    for enter in runs
+        @test_throws ArgumentError("switch selector is out of range") enter(5, blank[2:end]...)
+        @test_throws ArgumentError("a cut procedure was entered at a call it does not wait at") enter(3, blank[2:end]...)
+    end
+
+    @test_throws ProcedureError cut_at(p, :gradient)
+    @test_throws ProcedureError cut_at(p, :slope; phase = :total)
+    @test_throws ProcedureError cut_at(update_in_place(c.procedure), :slope)
+    filled = PROCEDURE_CASES[findfirst(k -> k.procedure.name === :filled, PROCEDURE_CASES)].procedure
+    @test_throws ProcedureError cut_at(update_in_place(filled), :total)
+    mapped = Procedure(:slopes; inputs = [:xs => Vector{Float64}], outputs = :gs,
+        body = [Call(:gs, Mapped(slope; mapped = (true,)), :xs)])
+    @test_throws ProcedureError cut_at(mapped, :slope)
+    early = Procedure(:early; inputs = [:x => Float64, :n => Int, :stop => Bool], outputs = :x,
+        body = [Repeat(:n, [Call(:x, slope, :x)]; until = :stop)])
+    @test_throws ProcedureError cut_at(early, :slope)
 end
 
 end

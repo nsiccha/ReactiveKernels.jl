@@ -180,11 +180,22 @@ end
 
 function _check!(c::_Check, assigned, s::Repeat)
     C = _count!(c, assigned, s.count, s)
+    s.first isa Symbol && _read!(c, assigned, s.first, s) !== C && _refuse(c, "`", _step_label(s),
+        "` starts at `", s.first, "`, which does not have the type of the count, ", C)
+    s.until === nothing || _condition!(c, assigned, s.until, s)
     inside = copy(assigned)
     s.index === nothing || _assign!(c, inside, s.index, C, s)
     # The body may not run, so what only it assigns is not assigned afterwards.
     _check!(c, inside, s.body)
+    s.next === nothing || _assign!(c, assigned, s.next, C, s)
     assigned
+end
+
+function _check!(c::_Check, assigned, s::Switch)
+    T = _read!(c, assigned, s.selector, s)
+    _is_count(T) || _refuse(c, "`", _step_label(s), "` selects with `", s.selector, "`, which is ", T, ", not an integer")
+    isempty(s.cases) && _refuse(c, "`", _step_label(s), "` has no case")
+    union!(assigned, intersect((_check!(c, copy(assigned), case) for case in s.cases)...))
 end
 
 function _check!(c::_Check, assigned, s::While)

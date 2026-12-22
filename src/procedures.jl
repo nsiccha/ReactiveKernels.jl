@@ -17,10 +17,10 @@ module Procedures
 
 export Procedure, Variable, ProcedureError, ErrorSite,
        Step, Call, Assign, Copy, Literal, Reserve, ReadSlice, ReplaceSlice, Positive,
-       If, Repeat, While, Check, peeled_repeat,
+       If, Repeat, While, Switch, Check, peeled_repeat,
        Callee, External, FunctionCallee, Mapped,
        callees, externals, callables, interpret, liveness, joined, julia_function,
-       with_body, update_in_place, slice_copies,
+       with_body, update_in_place, slice_copies, cut_at, Cut, run_cut,
        # What a printer reads besides the steps themselves.
        blocks, reads, writes, type_of, callee_name, output_types,
        StatementTarget, Statements, statements
@@ -30,6 +30,7 @@ include("procedure_show.jl")
 include("procedure_liveness.jl")
 include("procedure_check.jl")
 include("procedure_in_place.jl")
+include("procedure_cut.jl")
 include("procedure_interpreter.jl")
 include("procedure_statements.jl")
 include("procedure_julia.jl")
