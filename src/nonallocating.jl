@@ -57,30 +57,30 @@
 struct _MaterializeStep end
 @inline (::_MaterializeStep)(bc) = Base.Broadcast.materialize(bc)
 
-# Filling a destination from an instantiated broadcast that calls a vector
-# softplus (`_vector_softplus_twins`) and none of whose array operands is
-# extruded: each has the destination's axes, so every cell reads each
-# operand at the destination's own index, and the loop below reads it there
-# directly. A nonallocating program applies the vector softplus to a
-# broadcast materialized by itself on the premise that its loop is vector
-# code (`_vector_safe_broadcast`). Base's loop chooses each operand's index
-# cell by cell (`Base.Broadcast.Extruded`), and over a view, a nonallocating
+# A broadcast that calls a vector softplus (`_vector_softplus_twins`) or
+# reads a range gather can read each array at the destination's own index
+# when none of the operands are extruded. The vector softplus relies on
+# vectorization of its broadcast loop (`_vector_safe_broadcast`).
+# Base's loop chooses each operand's index cell by cell
+# (`Base.Broadcast.Extruded`), and over a view, a nonallocating
 # program's parameter, it stays scalar code: the vector softplus over a
 # 1000-element view took 18 ns a cell there and 2.4 ns here, over the vector
-# itself 3.1 ns there (Julia 1.13.1, znver5; todo 1l11ff9). Any other
-# broadcast keeps Base's loop, which unrolls cheap cells further. Each cell
+# itself 3.1 ns there (Julia 1.13.1, znver5; todo 1l11ff9). In a nested
+# plate, differentiating Base's unalias call on two range gathers cost
+# 32 bytes per gather even for disjoint storage (Julia 1.10.12). The
+# direct loop checks disjointness and reads the gathers in place. Each cell
 # makes the calls Base's loop makes, on the same elements, in the same
 # order. Base's loop first copies an operand that may share memory with the
 # destination, so such an operand keeps it, except the destination itself,
 # which each cell reads where it writes.
 _direct_broadcast(dest, bc::Base.Broadcast.Broadcasted) =
-    _direct_softplus(bc) && _direct_operands(dest, axes(dest), bc.args)
-@inline _direct_softplus(x::Base.Broadcast.Broadcasted) =
-    _vector_softplus_source(x.f) !== x.f || _direct_softplus_args(x.args)
-@inline _direct_softplus(x) = false
-@inline _direct_softplus_args(::Tuple{}) = false
-@inline _direct_softplus_args(args::Tuple) =
-    _direct_softplus(first(args)) || _direct_softplus_args(Base.tail(args))
+    _prefer_direct(bc) && _direct_operands(dest, axes(dest), bc.args)
+@inline _prefer_direct(x::Base.Broadcast.Broadcasted) =
+    _vector_softplus_source(x.f) !== x.f || _prefer_direct_args(x.args)
+@inline _prefer_direct(x) = false
+@inline _prefer_direct_args(::Tuple{}) = false
+@inline _prefer_direct_args(args::Tuple) =
+    _prefer_direct(first(args)) || _prefer_direct_args(Base.tail(args))
 @inline _direct_operands(dest, ax, ::Tuple{}) = true
 @inline _direct_operands(dest, ax, args::Tuple) =
     _direct_operand(dest, ax, first(args)) && _direct_operands(dest, ax, Base.tail(args))
@@ -448,6 +448,7 @@ end
 # scan that writes over either reads a copy.
 Base.dataids(g::_IndexGather) = (Base.dataids(g.x)..., Base.dataids(g.idx)...)
 Base.unaliascopy(g::_IndexGather) = _IndexGather(Base.unaliascopy(g.x), Base.unaliascopy(g.idx))
+@inline _prefer_direct(::_IndexGather{T,1,Vector{T},UnitRange{Int}}) where {T<:Base.IEEEFloat} = true
 
 # A checked read of x[rows, :] inside a single-use row sum. Keep the
 # original bounds check at the gather, even for an empty column axis.
@@ -1576,6 +1577,13 @@ function _decompose_call_resolved(ctx::_FusedDecomposition, callee, f, fref,
         return (Expr(:call, fref, args...), T)
     end
     T isa Type || return nothing
+    # A plate of dense rows has a runtime number of operands. Keep the
+    # collection intact so the destination can be filled in one loop.
+    if f === Base.reduce && length(types) == 2 && types[1] === typeof(vcat) &&
+            T isa DataType && isconcretetype(T) && T <: Vector{<:_NativeBroadcastNumber} &&
+            types[2] === Vector{T}
+        return (_emit_step!(ctx, _ConcatenateStep(f), T, args...), T)
+    end
     (f === Base.vcat || f === Base.hcat ||
      (f === _native_vcat && T <: Vector && isbitstype(eltype(T)) &&
       all(t -> t isa Type && t <: _NativeColumnOperand, types))) &&
@@ -3934,6 +3942,20 @@ function _nonalloc_statement_steps!(prog::_StepProgram, recipes::Vector{Recipe},
         end
         return Any[stmt]
     end
+    # Inlining a reader of a composed array can leave the entire right
+    # hand side as A[rows] or A[rows, :]. Give an integer index array the
+    # same destination as inside a call. A scalar row A[i, :] retains its
+    # own read-only or copying choice.
+    if stmt.args[2].head === :ref
+        args = stmt.args[2].args
+        source = first(args)
+        source isa Symbol && source in prog.composed || return Any[stmt]
+        T = get(types, source, Any)
+        T isa Type && T <: Union{_CellArray,Array} || return Any[stmt]
+        any(i -> i isa Symbol && get(types, i, Any) isa Type{<:Array{<:Base.BitInteger}},
+            @view args[2:end]) || return Any[stmt]
+        return _nonalloc_composed_reader!(prog, types, stmt)
+    end
     stmt.args[2].head === :call || return Any[stmt]
     call = stmt.args[2]
     call.args[1] == GlobalRef(@__MODULE__, :_cell_array_broadcast) &&
@@ -4019,6 +4041,11 @@ function _nonalloc_composed_reader!(prog::_StepProgram, types::Dict{Symbol,Any},
     append!(prog.ops, ctx.ops)
     append!(prog.caches, ctx.caches)
     types[lhs] = _nonalloc_tighter_type(get(types, lhs, Any), d[2])
+    # Leave the gather next to its reader, without an extra alias.
+    if rhs.head === :ref && !isempty(ctx.stmts) && _assignment_symbol(last(ctx.stmts)) === d[1]
+        last(ctx.stmts).args[1] = lhs
+        return ctx.stmts
+    end
     push!(ctx.stmts, Expr(:(=), lhs, d[1]))
     ctx.stmts
 end
@@ -5201,10 +5228,15 @@ function _nonalloc_linear_leaf(prog, arg, types, definitions, constants)
     _nonalloc_linear_type(_nonalloc_static_type(arg, types, definitions, constants, prog.ops))
 end
 
-# Only a direct operand of these destination steps can lose its vec header.
+# Only a direct operand of these numeric readers can lose its dense array.
 # Keep ordinary vectors at user dispatch boundaries, in lazy broadcasts that
 # can escape, and anywhere the vector itself could be observed or mutated.
 function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, constants)
+    if Meta.isexpr(reader, :call) && last(reader.args) === call &&
+            _nonalloc_callee(first(reader.args), prog.ops) === sum
+        return length(reader.args) == 2 || length(reader.args) == 3 &&
+            _nonalloc_callee(reader.args[2], prog.ops) === abs2
+    end
     if _sweep_broadcasted(reader)
         j = _nonalloc_step_index(outer, length(prog.ops))
         j !== nothing && prog.ops[j] isa _MaterializeStep || return false
@@ -5229,6 +5261,19 @@ function _nonalloc_linear_reader(prog, call, reader, outer, types, definitions, 
     true
 end
 
+# A numeric broadcast reads a reshaped vector by its entries alone. Keep
+# the parent and the two dimensions together on the stack, so reverse mode
+# reads the same parent's shadow. Base resolves a missing dimension and
+# handles invalid shapes, including products that would overflow Int.
+@inline function _matrix_reader(x::Vector, m, n)
+    dims = m isa Int && n isa Int ? (m, n) : Base._reshape_uncolon(x, (m, n))
+    len, overflow = Base.Checked.mul_with_overflow(dims...)
+    if overflow || len != length(x) || min(dims...) < 0
+        dims = size(reshape(x, m, n))
+    end
+    Base.ReshapedArray(x, dims, ())
+end
+
 function _nonalloc_header_call!(prog, call, owners, types, definitions, constants,
                                 reader, outer, operand)
     Meta.isexpr(call, :call) || return call
@@ -5248,12 +5293,14 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
         length(call.args) >= 2 || return call
         parent, args = call.args[2], call.args[3:end]
     end
-    parent isa Symbol && haskey(owners, parent) || return call
-    owner = owners[parent::Symbol]
-    slot = prog.caches[owner]
-    slot isa Base.RefValue || return call
-    A = _nonalloc_slot_value(eltype(slot))
+    parent isa Symbol || return call
+    owner = get(owners, parent, nothing)
+    slot = owner === nothing ? nothing : prog.caches[owner]
+    A = slot isa Base.RefValue ? _nonalloc_slot_value(eltype(slot)) : get(types, parent, Any)
     A isa DataType && A <: Array && isconcretetype(A) || return call
+    matrix = f === reshape && length(args) == 2 && A <: Vector{<:Base.IEEEFloat} &&
+        _sweep_broadcasted(reader)
+    matrix || slot isa Base.RefValue || return call
     if f === vec && isempty(args) && A <: Matrix{<:Base.IEEEFloat} &&
             _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants)
         return Expr(:call, GlobalRef(@__MODULE__, :_LinearColumn), parent)
@@ -5262,6 +5309,11 @@ function _nonalloc_header_call!(prog, call, owners, types, definitions, constant
     shape_type = Union{Int,Colon}
     all(T -> T isa DataType && isconcretetype(T) &&
         (T <: shape_type || T <: Tuple{Vararg{shape_type}}), shape_types) || return call
+    if matrix && all(T -> T <: shape_type, shape_types) && Int in shape_types &&
+            _nonalloc_linear_reader(prog, operand, reader, outer, types, definitions, constants)
+        return Expr(:call, GlobalRef(@__MODULE__, :_matrix_reader), parent, args...)
+    end
+    slot isa Base.RefValue || return call
     f === dropdims && !(1 <= axis <= ndims(A)) && return call
     R = f === dropdims ? Array{eltype(A),ndims(A) - 1} : _static_type(f, A, shape_types...)
     R isa DataType && isconcretetype(R) && R <: Array && ndims(R) != ndims(A) || return call
@@ -5313,21 +5365,40 @@ function _nonalloc_headers!(prog, body, owners, types, definitions, constants,
         end
         Meta.isexpr(st, :(=), 2) && st.args[1] isa Symbol || continue
         name, rhs = st.args
-        # Splitting a data-only sibling during partial evaluation can name
-        # the live vec. Treat that name as the operand only if its assignment
-        # and the very next broadcast are its only occurrences in the program.
+        # A named gather, reshape or vec can also be the operand. Its assignment
+        # and the next reader must be its only occurrences in the program.
         reader = outer = nothing
-        if Meta.isexpr(rhs, :call, 2) && rhs.args[2] isa Symbol && counts[name] == 2 &&
-                _nonalloc_callee(first(rhs.args), prog.ops) === vec
+        step = _nonalloc_step_index(rhs, length(prog.ops))
+        gather = step !== nothing && prog.ops[step] === _GatherStep() &&
+            length(rhs.args) == 5 && rhs.args[4] isa Symbol && rhs.args[5] isa Symbol &&
+            get(types, rhs.args[4], Any) isa Type{<:_CellArray{<:Base.IEEEFloat,1}} &&
+            get(types, rhs.args[5], Any) === Vector{Int}
+        header = counts[name] == 2 && Meta.isexpr(rhs, :call) &&
+                length(rhs.args) >= 2 && rhs.args[2] isa Symbol &&
+                _nonalloc_callee(first(rhs.args), prog.ops) isa Union{typeof(vec),typeof(reshape)}
+        if gather || header
             outer = _nonalloc_next_call(body.args, i)
             if Meta.isexpr(outer, :call, 4) && _sweep_broadcasted(outer.args[4])
                 bc = outer.args[4]
-                any(a -> a === name, @view bc.args[3:end]) && (reader = bc)
+                # The same element can occur twice, e.g. x .* x. A read
+                # outside this one broadcast still needs the stored array.
+                reads = count(a -> a === name, @view bc.args[3:end])
+                reads > 0 && counts[name] == 1 + reads && (reader = bc)
+            elseif header && Meta.isexpr(outer, :call) && last(outer.args) === name &&
+                    _nonalloc_callee(first(outer.args), prog.ops) === sum
+                reader = outer
             end
+        end
+        # A single arithmetic broadcast can read the checked indices
+        # itself. Avoid an intermediate array and its reverse pass.
+        if gather && _sweep_broadcasted(reader) &&
+                _nonalloc_linear_reader(prog, name, reader, outer, types, definitions, constants)
+            st.args[2] = Expr(:call, GlobalRef(@__MODULE__, :_IndexGather), rhs.args[4], rhs.args[5])
+            prog.caches[step] = nothing
+            continue
         end
         updated = rewrite(rhs, reader, outer, name)
         updated === rhs || (body.args[i] = Expr(:(=), name, updated))
-        step = _nonalloc_step_index(rhs, length(prog.ops))
         if step !== nothing
             owners[name] = step
         elseif rhs isa Symbol && haskey(owners, rhs)
