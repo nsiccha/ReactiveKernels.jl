@@ -2642,6 +2642,13 @@ function _js_function_call(ir::_JsIR, f::Function, args, T)
         # a vector concatenated from vectors and numbers of its element type: a new array
         items = (_js_type(a) === T ? "..." * _js_code(mod, a, _JS_UNARY) : _js_runtime(mod, a).code for a in args)
         return _js_rt("[" * join(items, ", ") * "]", T; pure = false, bigint = any(_js_isbigint, args))
+    elseif f in (vcat, _native_vcat) && T isa Type && T <: Vector && eltype(T) <: _JsNumber &&
+           !isempty(args) && all(a -> _js_isflatvector(a) || _js_isnumber(a) || _js_isbool(a), args)
+        # Element types that differ (the arms of a split plate, one of them an
+        # integer literal) are converted to the result's, as Julia promotes them.
+        parts = Any[_js_type(a) in (T, eltype(T)) ? a :
+                    _js_isflatvector(a) ? _js_vector_copy(ir, T, a) : _js_convert(ir, eltype(T), a) for a in args]
+        return _js_call!(ir, f, parts, T)
     elseif f === (*) && length(args) >= 2 && all(a -> a isa _JsVal && _js_type(a) <: AbstractString, args)
         # string concatenation, as an error message builds it
         return _js_rt(join((_js_code(mod, a, _JS_ADD + 1) for a in args), " + "), String; prec = _JS_ADD)
@@ -2845,6 +2852,7 @@ function _js_convert(ir, T, v)
         v isa _JsVal && v.static && return _js_static(T(v.value))
         return _js_rt(_js_code(ir.fn.mod, v, _JS_COND + 1) * " ? 1 : 0", T; prec = _JS_COND)
     end
+    T === Float64 && S === Int64 && v isa _JsVal && v.static && return _js_static(Float64(v.value))
     T === Float64 && S <: _JsNumber && return _js_isbigint(v) ?
         _js_rt("Number(" * _js_runtime(ir.fn.mod, v).code * ")", Float64) :
         _js_rt(v.code, Float64; prec = v.prec, ref = v.ref, pure = v.pure)
@@ -3645,7 +3653,8 @@ becomes a module-level array (`_rk_const_LEVELS`) holding its value at
 emission, which the module reads and writes as the kernel does the global.
 Translated:
 ordinary kernel recipes, broadcasts (fused, with Julia's length rules),
-`plate` and `scan` as loops, arithmetic and comparisons, `Base.Math`
+`plate` and `scan` as loops, a plate that a condition on bound data splits
+into one loop per arm (`prepare(...; bound)`), arithmetic and comparisons, `Base.Math`
 functions with Julia's domain errors, checked 1-based indexing (of a matrix:
 `m[i, j]`, `m[k]`, `m[:, j]`, `m[i, :]`, `size`, `axes`), `get(A, i, default)`
 and `checkbounds(Bool, A, i...)` with integer indices, vector literals and

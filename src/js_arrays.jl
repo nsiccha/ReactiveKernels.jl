@@ -131,6 +131,14 @@ function _rk_checkindices(indices, length) {
       throw new JuliaError("BoundsError", "attempt to access " + length + "-element view at index [" + i + "]");
   }
 }""", [:JuliaError]),
+    :_rk_lanes => ("""
+function _rk_lanes(size, lanes, count) {
+  if (size === count) return lanes;
+  if (count === 1) return lanes.length === 0 ? lanes : Array.from({ length: size }, (_, k) => k + 1);
+  if (size === 1) return lanes.map(() => 1);
+  throw new JuliaError("DimensionMismatch",
+    "a partitioned plate argument of size (" + size + ",) does not match its " + count + " lanes");
+}""", [:JuliaError]),
     :_rk_gathercol => ("""
 function _rk_gathercol(m, indices, j) {
   _rk_mslice(m, null, j);
@@ -369,6 +377,39 @@ function _js_function_call(ir::_JsIR, ::typeof(_readonly_gather), args, T)
     _js_line!(ir.fn, _js_use!(ir.fn.mod, :_rk_checkindices) * "(" * indices.code * ", " *
                       _js_runtime(ir.fn.mod, len).code * ");")
     _JsStruct(_readonly_gather, Any[parent, indices], T)
+end
+
+# A plate split by a condition on bound data (`_partition_plate_recipe`): one
+# arm's plate reads a live argument at the arm's lanes, in place. A scalar is
+# shared by every cell. The lanes and the plate's lane count are bound data,
+# which the module holds as constants, so its text does not depend on them.
+# `_rk_lanes` gives the positions each lane reads: an argument of length one is
+# repeated, and one bound row is read by every cell of a longer argument.
+function _js_function_call(ir::_JsIR, ::_LaneGather, args, T)
+    length(args) == 3 && T !== Union{} || return nothing
+    x, lanes, count = args
+    _js_type(x) <: Number && return x
+    mod = ir.fn.mod
+    _js_plate_axis(x) || _js_isslice(x) ||
+        _js_error(mod, "a plate over a `", _js_type(x), "` has no JavaScript translation ",
+                  "(supported axes include vectors, ranges and homogeneous tuples)")
+    x = _js_isrange(x) ? _js_range!(ir, x, "x") :
+        _js_simple!(ir, _js_istuple(x) ? _js_runtime(mod, x) : x, "x")
+    size = _js_call!(ir, length, Any[x], Int64)
+    _js_flush!(ir)
+    positions = _js_local!(ir.fn, "lanes")
+    _js_line!(ir.fn, "const " * positions * " = " * _js_use!(mod, :_rk_lanes) * "(" *
+        join((_js_runtime(mod, a).code for a in (size, lanes, _js_lane_count(mod, count))), ", ") * ");")
+    _JsStruct(_readonly_gather, Any[x, _js_rt(positions, Vector{Int64}; ref = true)], T)
+end
+
+# A partitioned plate's lane count, a bound `Ref`, as one module constant.
+function _js_lane_count(mod::_JsModule, count)
+    ref = count.value::Base.RefValue{Int}
+    name, _ = get!(mod.helpers, (:lane_count, objectid(ref))) do
+        (_js_bound(mod, ref[], "lane_count").code, ref)  # `ref` stays alive, so its id stays unique
+    end
+    _js_rt(name, Int64; ref = true)
 end
 
 function _js_array_call(ir, f, args, T)
