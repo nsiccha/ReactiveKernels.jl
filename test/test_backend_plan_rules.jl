@@ -3,8 +3,9 @@ module TestBackendPlanRules
 # The rules every lowering of a plan shares, followed from one small graph to
 # each target: a typed local converts where it is assigned (`_assigned_type`),
 # a plate gathers through an index, and a reduction folds its cells. Each
-# result is compared with the plain Julia function beside its kernel, so a
-# target (native included) that drops or moves a rule fails here.
+# result is compared with the plain Julia function beside its kernel (for a
+# stable rewrite, the form it documents), so a target (native included) that
+# drops or moves a rule fails here.
 
 using ReactiveKernels, Test, Libdl
 import ReactiveKernels as RK
@@ -61,6 +62,15 @@ cell_local_julia(n) = sum(map(k -> (a::Float64 = k; a * a), n))
 end
 gathered_plate_julia(x, g, b, n) = (s::Float64 = n; sum((x .- b[g]) ./ (s * s)))
 
+# A stable rewrite reads the definition of a value another statement computed:
+# `log(v)` of `v = exp(a)` is `a`, where the overflowed `exp` would give `Inf`.
+@kernel composed_statements(a::Float64, b::Float64) = begin
+    v = exp(a + b)
+    z = log(v)
+    return z
+end
+composed_statements_stable(a, b) = a + b
+
 const LARGE = 2^40 # `LARGE * LARGE` overflows an `Int64`
 const CASES = [
     (:scalar_local, scalar_local, scalar_local_julia, (; n = LARGE)),
@@ -70,6 +80,8 @@ const CASES = [
     (:cell_local, cell_local, cell_local_julia, (; n = [LARGE, 3])),
     (:gathered_plate, gathered_plate, gathered_plate_julia,
      (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0], n = 2^33)),
+    (:composed_statements, composed_statements, composed_statements_stable,
+     (; a = 1000.0, b = 0.5)),
 ]
 types(args) = map(typeof, args)
 

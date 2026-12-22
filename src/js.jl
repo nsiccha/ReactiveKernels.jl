@@ -3086,6 +3086,26 @@ function _js_unguard!(fn::_JsFn, at::Int)
     end
 end
 
+# A recipe's operation through the stable rewrites, read with the definitions
+# of its inputs as every source target reads them (`_stable_producer`), and the
+# values it takes: `log(v)` of `v = exp(u)` is `u`.
+struct _JsStableScope
+    values::Dict{ValueId,Any}
+end
+_stable_find(scope::_JsStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
+_stable_link(::_JsStableScope, ::Graph, ::Value) = nothing
+function _js_stable_recipe(p::Plan, recipe::Recipe, inputs, values)
+    producers, operands = Pair{Int,Recipe}[], copy(inputs)
+    for (i, v) in enumerate(recipe.inputs)
+        found = _stable_producer(_JsStableScope(values), p, v)
+        found === nothing && continue
+        push!(producers, i => found[1])
+        append!(operands, found[2])
+    end
+    stable = _stable_recipe_op(recipe, producers)
+    stable === recipe.op ? (stable, inputs) : (stable, operands)
+end
+
 # The recipes of a plan, in order, in the current function. Returns its WANT
 # values, or `nothing` when control cannot reach the end of this plan.
 function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks,
@@ -3120,6 +3140,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         start = length(fn.lines)
         before = copy(fn.taken)
         fold = _js_plate_fold!(kir, p, recipe, inputs)
+        stable, operands = fold === nothing && _simplify() && op isa Union{_KernelSourceOp,Function} ?
+            _js_stable_recipe(p, recipe, inputs, values) : (op, inputs)
         result, RT = if fold !== nothing
             _js_flush!(kir)
             fold
@@ -3144,9 +3166,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             value = _js_region_guard(p, only(recipe.outputs)) ?
                 _js_static(op.value) : _js_bound(mod, op.value, hint)
             value, typeof(op.value)
-        elseif op isa _KernelSourceOp
-            stable = _simplify() ? _stable_recipe_op(recipe) : op
-            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
+        elseif op isa _KernelSourceOp || op isa Function && stable !== op
+            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, operands, hint)
         elseif op isa _HoistedPlateOp
             _js_plate!(fn, op.plate, inputs, hint; split = op.split)
         elseif op isa _AuthoredPlateOp
