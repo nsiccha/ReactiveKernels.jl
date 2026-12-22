@@ -7,6 +7,9 @@ mutable struct HistoryWindow
     shared::IdDict{Term,Term}
     weights::Union{Nothing,Term}
     direct::Bool
+    # Whether a read needs the whole path, and the axes of its sums.
+    whole::Bool
+    axes::Vector{Pair{String,String}}
 end
 
 # Prove i = t + offset, with a bounded offset. An interval for i alone
@@ -24,63 +27,169 @@ end
 function read_index(ctx, h::HistoryWindow, i)
     i isa Term && i.element === Int && i.n === nothing &&
         follows_clock(ctx, i, h.clock) && 1 <= first(i.bounds) <= h.prefix.n ||
-        unsupported("history= index must read the prefix or a strictly earlier output")
+        return guarded_read(ctx, h, i, nothing)
     h.direct = true
     Term("state.mem[(lengthof(data.seed) + t) - $i]", Float64)
 end
 
-function history_call(ex, f)
-    Meta.isexpr(ex, :call, 3) && ex.args[1] === f ||
-        unsupported("unverified history= reduction")
-    ex.args[2], ex.args[3]
-end
+history_call(ex, f) = Meta.isexpr(ex, :call, 3) && ex.args[1] === f ? (ex.args[2], ex.args[3]) : nothing
 
 # Recognize the reduction's recorded iterator, initializer and update,
 # independent of the model's port names. The range must be exactly
-# 1:min(length(w), H+t-1) and the update w[s] * earlier[H+t-s].
-function history_sum!(ctx, f::RK._KernelReduction{II,XI}, args) where {II,XI}
+# 1:min(length(w), H+t-1) and the update w[s] * earlier[H+t-s]. This sum
+# needs only a window of length(w) values. Return nothing for any other sum.
+function aligned_sum!(ctx, f::RK._KernelReduction{II,XI}, args) where {II,XI}
     function parts(op, values)
         names, body, captures = RK._translation_op_body(op, RK._NO_KERNEL_SOURCE)
         env = Dict{Symbol,Any}(zip(names, values))
         lower(x) = expr!(ctx, x, env, RK._kernel_endpoint_source_module(op), captures)
         names, body, lower
     end
+    call(ex, f) = something(history_call(ex, f), (nothing, nothing))
+    # Names and their integer offsets, which translate without a definition.
+    position(x) = x isa Union{Symbol,Int} || Meta.isexpr(x, :call, 3) &&
+        x.args[1] in (GlobalRef(Base, :+), GlobalRef(Base, :-)) && all(position, x.args[2:3])
     _, init, _ = parts(f.init, (args[j] for j in XI))
-    init === 0.0 || unsupported("history= sum needs a zero real initializer")
+    init === 0.0 || return nothing
     _, iter, bound = parts(f.iterator, (args[j] for j in II))
-    lo, stop = history_call(iter, GlobalRef(Base, :(:)))
-    width, available = history_call(stop, GlobalRef(Base, :min))
-    cursor, one = history_call(available, GlobalRef(Base, :-))
-    lo === 1 && one === 1 || unsupported("history= lag range must begin at one")
-    g, write = bound(width), bound(cursor)
+    lo, stop = call(iter, GlobalRef(Base, :(:)))
+    width, available = call(stop, GlobalRef(Base, :min))
+    cursor, one = call(available, GlobalRef(Base, :-))
+    lo === 1 && one === 1 && position(width) && position(cursor) || return nothing
     names, body, lower = parts(f.step, (nothing, nothing, args...))
-    Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 1) ||
-        unsupported("history= sum needs one lag variable")
+    Meta.isexpr(body, :let, 2) && Meta.isexpr(body.args[1], :block, 1) || return nothing
     binding = only(body.args[1].args)
     Meta.isexpr(binding, :(=), 2) && binding.args[1] isa Symbol && binding.args[2] === names[2] ||
-        unsupported("history= sum needs one lag variable")
+        return nothing
     lag = binding.args[1]
-    acc, term = history_call(body.args[2], GlobalRef(Base, :add_sum))
-    weight, value = history_call(term, GlobalRef(RK, :_native_mul))
+    acc, term = call(body.args[2], GlobalRef(Base, :add_sum))
+    weight, value = call(term, GlobalRef(RK, :_native_mul))
     acc === names[1] && Meta.isexpr(weight, :ref, 2) && weight.args[2] === lag &&
-        Meta.isexpr(value, :ref, 2) || unsupported("history= sum needs aligned lag weights")
-    at, index = history_call(value.args[2], GlobalRef(Base, :-))
+        Meta.isexpr(value, :ref, 2) || return nothing
+    at, index = call(value.args[2], GlobalRef(Base, :-))
+    index === lag && position(at) && value.args[1] isa Symbol && weight.args[1] isa Symbol ||
+        return nothing
+    g, write = bound(width), bound(cursor)
     h, w = lower(value.args[1]), lower(weight.args[1])
-    h === ctx.history && index === lag && lower(at) === write &&
+    h === ctx.history && lower(at) === write &&
         write isa Term && write.element === Int && write.n === nothing &&
-        follows_clock(ctx, write, h.clock) &&
-        first(write.bounds) == h.prefix.n + 1 ||
-        unsupported("history= lag must read strictly earlier outputs")
-    w isa Term && haskey(h.shared, w) && w.element === Float64 && w.n !== nothing &&
-        g isa Term && g.n === nothing && g.element === Int && g.bounds == (w.n, w.n) ||
-        unsupported("history= sum needs the length of its shared weight vector")
-    h.weights === nothing || h.weights === h.shared[w] ||
-        unsupported("history= sums need one shared weight vector")
+        follows_clock(ctx, write, h.clock) && first(write.bounds) == h.prefix.n + 1 &&
+        w isa Term && haskey(h.shared, w) && w.element === Float64 && w.n !== nothing &&
+        g isa Term && g.n === nothing && g.element === Int && g.bounds == (w.n, w.n) &&
+        (h.weights === nothing || h.weights === h.shared[w]) || return nothing
     h.weights = h.shared[w]
     # The unfilled tail has no weight. Mask before multiplying so an
     # unused weight, even a nonfinite one, cannot affect the result.
     ids = "indicesof($w)"
     Term("sum(ifelse.($ids .< $write, $w, 0.0) .* state.mem[$ids])", Float64)
+end
+
+# A read at any position of the path so far. Its index is proven for every
+# step, and for every term of a sum, from the integers of this binding.
+function guarded_read(ctx, h::HistoryWindow, i, active)
+    scalar_index(i) || unsupported("history= expected a scalar integer index")
+    selected = active === nothing ? true : known(ctx, active)
+    all(broadcast((c, j, t) -> c === false || j !== missing && 1 <= j < h.prefix.n + t,
+                  selected, known(ctx, i), known(ctx, h.clock))) || unsupported(
+        "history= index must read the prefix or a strictly earlier output, and $i is not proven to")
+    h.whole = true
+    dot = i.n === nothing ? "" : "."
+    lag = Term("((lengthof(data.seed) + t) $dot- $i)", Int, i.n, nothing, i.mapped)
+    at = guarded_index(lag, active)
+    Term("state.mem[$at]", Float64, at.n, nothing, at.n !== nothing)
+end
+
+# A history step reads its indices and locals many times. Emit it as functions
+# over the scan state, so that each expression is an argument and not a copy.
+atomic(x) = occursin(r"^[\w.]+(\[\w+\])?\z", x.code)
+function history_step!(ctx, f, args, source, mod)
+    names, actual, locals = Term[], Term[], Pair{Term,Term}[]
+    inner = merge(ctx, (; locals))
+    formals = map(enumerate(args)) do (i, x)
+        x isa Term && x.n === nothing && !atomic(x) || return x
+        push!(actual, x)
+        push!(names, know!(ctx, rename(x, "arg$i"), known(ctx, x)))
+        last(names)
+    end
+    function define(params, body)
+        id = "$(ctx.name)_helper$(length(ctx.definitions)+1)"
+        push!(ctx.definitions, "$id($(join(params, ", "))) = $body")
+        id
+    end
+    function call(y::Term)
+        literal(y) && return y
+        y.n === nothing || unsupported("history= step value must be scalar")
+        # Keep the locals that this value reads, directly or through another.
+        used, texts = Pair{Term,Term}[], [y.code]
+        for l in Iterators.reverse(locals)
+            any(text -> occursin(Regex("\\b$(first(l))\\b"), text), texts) || continue
+            pushfirst!(used, l)
+            push!(texts, last(l).code)
+        end
+        body = y.code
+        if !isempty(used) && y == first(last(used))
+            body = last(pop!(used)).code
+        end
+        scope = ["state", "t", "data", names..., first.(used)...]
+        id = define(scope, body)
+        # A local may read the ones before it, so bind the last one first.
+        for l in Iterators.reverse(used)
+            pop!(scope)
+            id = define(scope, "$id($(join([scope..., last(l)], ", ")))")
+        end
+        z = Term("$id($(join(["state", "t", "data", actual...], ", ")))", y.element, nothing, y.bounds)
+        y.element === Int ? know!(ctx, z, known(inner, y)) : z
+    end
+    call(y::Tuple) = map(call, y)
+    call(y) = unsupported("history= step result")
+    call(source!(inner, f, formals, source; mod, read=(xs...) -> expr!(xs...)))
+end
+
+# Give a scalar expression in a history step a name. Outside of one, and in
+# the separate function of a call inside an arm, it keeps its text.
+bind!(::Nothing, x) = x
+function bind!(ctx, x)
+    locals = get(ctx, :locals, nothing)
+    locals !== nothing && x isa Term && x.n === nothing && !atomic(x) && !literal(x) || return x
+    y = know!(ctx, rename(x, "local$(length(locals)+1)"), known(ctx, x))
+    push!(locals, y => x)
+    y
+end
+
+reads_history(ctx, ex, env) = haskey(ctx, :history) &&
+    any(p -> p.second === ctx.history && RK._kernel_mentions_any(ex, Set([p.first])), env)
+
+# A sum over 1:n or 1:min(n, m), where n is a size shared by all steps. The
+# axis has n terms at every step. A term beyond m is not selected, so its
+# reads and its product use valid operands and it adds zero.
+function masked_sum!(ctx, bindings, body, env, mod, captures, active)
+    iter, init, counter, term = fold_parts(bindings, body, env)
+    iter.args[2] === 1 && init === 0.0 ||
+        unsupported("history= sum must start at one with a zero real initializer")
+    stop = iter.args[3]
+    limits = Meta.isexpr(stop, :call, 3) && stop.args[1] === GlobalRef(Base, :min) ?
+        stop.args[2:3] : [stop]
+    limits = [branch!(ctx, x, env, mod, captures, active) for x in limits]
+    h = ctx.history
+    k = findfirst(x -> haskey(h.shared, x) && x.element === Int && x.bounds !== nothing &&
+                       first(x.bounds) == last(x.bounds) > 0, limits)
+    k === nothing && unsupported("history= sum needs a positive size shared by all steps")
+    n = first(limits[k].bounds)
+    name = "axis_" * replace(limits[k].code, "data." => "")
+    any(p -> p.first == name, h.axes) ||
+        push!(h.axes, name => "indicesof(zeros($(h.shared[limits[k]])))")
+    id = Term("data.$name", Int, n, (1, n), true)
+    # Steps are the first dimension of the known values, terms the second.
+    know!(ctx, id, reshape(1:n, 1, n))
+    mask = nothing
+    if length(limits) == 2
+        mask = mapped(predicate!(ctx, <=, (id, limits[3-k])), true)
+        active = active === nothing ? mask : mapped(predicate!(ctx, &, (active, mask)), true)
+    end
+    x = branch!(ctx, term, merge(env, Dict{Symbol,Any}(counter => id)), mod, captures, active)
+    x isa Term && x.mapped && x.n == n && x.element === Float64 || unsupported("history= sum of a non-real term")
+    mask === nothing || (x = selection(mask, x, Term("0.0", Float64)))
+    bind!(ctx, Term("sum($x)", Float64))
 end
 
 function history_scan!(ctx, op, step, args)
@@ -92,21 +201,28 @@ function history_scan!(ctx, op, step, args)
     seed isa Term && seed.n === nothing && seed.element in (Int, Float64) ||
         unsupported("history= needs a scalar carry")
     shared = RK._scan_shared_parameters(op)
-    iterated = setdiff(2:length(args)-1, shared)
+    iterated = [j for j in 2:length(args)-1 if !(j in shared || args[j] isa Function)]
     isempty(iterated) && unsupported("history= needs a step axis")
-    all(x -> x isa Term && !x.mapped && x.element in (Int, Float64), args) &&
+    all(j -> args[j] isa Function || args[j] isa MatrixTerm && j in shared ||
+             args[j] isa Term && !args[j].mapped && args[j].element in (Int, Float64), eachindex(args)) &&
         all(j -> args[j].n !== nothing, iterated) ||
         unsupported("history= needs real or integer sequences")
     n = axis(args[iterated])
     n > 0 || unsupported("empty history= step axis")
     clock = Term("t", Int, nothing, (1,n))
-    h = HistoryWindow(prefix, clock, IdDict{Term,Term}(), nothing, false)
+    h = HistoryWindow(prefix, clock, IdDict{Term,Term}(), nothing, false, false, Pair{String,String}[])
     inner = merge(local_context(ctx), (; history=h, trajectories=empty(ctx.trajectories)))
+    know!(inner, clock, 1:n)
     params = Any[Term("state.carry", seed.element)]
     columns = ["seed = $prefix"]
     for j in 2:length(args)-1
         a = args[j]
-        if j in shared
+        if a isa Function
+            push!(params, a)
+            continue
+        elseif a isa MatrixTerm
+            push!(params, MatrixTerm("data.arg$j", a.rows, a.cols, a.julia_type, nothing))
+        elseif j in shared
             formal = formal_arg(ctx, inner, a, "data.arg$j")
             h.shared[formal] = a
             push!(params, formal)
@@ -114,7 +230,7 @@ function history_scan!(ctx, op, step, args)
             push!(params, clock)
             continue
         else
-            push!(params, Term("data.arg$j[t]", a.element, nothing, a.bounds))
+            push!(params, step_arg(ctx, inner, a, "data.arg$j[t]"))
         end
         push!(columns, "arg$j = $a")
     end
@@ -124,7 +240,12 @@ function history_scan!(ctx, op, step, args)
         value isa Term && value.n === nothing && value.element === Float64 ||
         unsupported("history= needs a fixed scalar carry and one real output")
     mem = "$prefix[(lengthof($prefix) + 1) .- indicesof($prefix)]"
-    if h.weights !== nothing
+    append!(columns, ("$name = $code" for (name, code) in h.axes))
+    if h.whole
+        # No size of a shorter window follows from the shapes alone.
+        w = h.weights === nothing ? "" : ", zeros(lengthof($(h.weights)))"
+        mem = "cat($mem, zeros(lengthof($(args[first(iterated)])))$w)"
+    elseif h.weights !== nothing
         # The window is fixed for this binding, even when the number of
         # available lags grows. Retain the full prefix for direct reads.
         w = h.weights
@@ -150,7 +271,8 @@ function history_tail(ctx, x, start)
     prefix, outputs = path
     offset = start isa Term ? get(ctx.offsets, start, nothing) : nothing
     offset !== nothing && offset[1] === (+) &&
-        offset[2] === call!(ctx, length, (prefix,)) &&
+        (offset[2] === call!(ctx, length, (prefix,)) ||
+         is_size(ctx, offset[2]) && offset[2].bounds == (prefix.n, prefix.n)) &&
         offset[3] === Term("1", Int, nothing, (1, 1)) ||
         unsupported("expected the first output after the history= prefix")
     outputs
