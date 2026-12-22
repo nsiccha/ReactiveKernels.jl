@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.233
+
+- `partition_footprint` and `partition_footprints` report the same positions
+  with `--check-bounds=yes`, which `Pkg.test` sets, as without it. Before,
+  outputs that read different columns of one plate of reshaped views could each
+  report the whole view there: too many positions, never too few.
+- With either setting they now use the type of a cell's own array, such as an
+  entry of a bound `Vector{Vector{Float64}}`, to see which method of a helper
+  runs. A view that this method ignores is no longer reported.
+- On Julia 1.12 and later they follow a helper that only returns
+  `reshape(x, dims)`, as on Julia 1.10. Before, a reader of one column of such
+  a block reported the whole block.
+
 ## 0.2.232
 
 - `flatppl_source` now uses a package's `_flatppl_function_call` translation

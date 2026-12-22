@@ -4361,9 +4361,12 @@ end
 # a nested branch's own pair. A branch recipe inside an inlined graph whose
 # arms hold such work is inlined the same way (`nested`), with its own first
 # use: its work runs at the first cell that takes the nested arm.
-function _plate_lane_cell_types(inner::Plan, @nospecialize(atomic), contract_types)
+# With `elide_read = false`, an array input whose read may throw still has its
+# element's type. A caller that only asks for types, and drops no read, uses it.
+function _plate_lane_cell_types(inner::Plan, @nospecialize(atomic), contract_types;
+                                elide_read::Bool = true)
     contract_types === nothing && return nothing
-    guard_arguments = Any[_plate_contract_argument_type(T, i in atomic; elide_read = true)
+    guard_arguments = Any[_plate_contract_argument_type(T, i in atomic; elide_read)
                           for (i, T) in enumerate(contract_types)]
     length(guard_arguments) == length(inner.have) || return nothing
     g = inner.graph
