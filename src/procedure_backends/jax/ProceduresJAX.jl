@@ -6,26 +6,16 @@ function that JAX can `jit` and `vmap`: [`jax_function`](@ref), with the few
 lines every such function needs in [`jax_prelude`](@ref).
 
 JAX runs no statements. A branch is `jax.lax.cond` or `jax.lax.switch`, a
-counted loop `jax.lax.fori_loop` and a `while` `jax.lax.while_loop`, each over
-the names the step threads, so this printer does not use the walk of the
-targets that run one statement after another. It reads only what `Procedures` exports, and the
-failure sites of the steps.
+counted loop `jax.lax.fori_loop`, a `while` `jax.lax.while_loop` and a loop
+whose passes are independent `jax.vmap`, each over the names the step threads,
+so this printer does not use the walk of the targets that run one statement
+after another. It reads only what `Procedures` exports.
 """
 module ProceduresJAX
 
 using ..Procedures
 
-export jax_function, jax_prelude
-
-include("batched_form.jl")
-
-# The failure sites of the steps themselves. The form does not export them.
-const REPEAT_COUNT = Procedures.REPEAT_COUNT
-const SLICE_RANGE = Procedures.SLICE_RANGE
-const SLICE_AXES = Procedures.SLICE_AXES
-const SWITCH_RANGE = Procedures.SWITCH_RANGE
-const MAPPED_EMPTY = Procedures.MAPPED_EMPTY
-const MAPPED_LENGTHS = Procedures.MAPPED_LENGTHS
+export jax_function, jax_prelude, jax_static
 
 const TAB = "    "
 const CALLEES, CARRIED, STATE, PASS = "callees", "carried", "state", "iteration"
@@ -35,7 +25,7 @@ const PYTHON_KEYWORDS = split("""False None True and as assert async await break
 # No name of a procedure takes one of these: Python's own, and what a printed
 # function reads by name. The helpers of the prelude start with an
 # underscore, which no spelling does.
-const RESERVED = Set{String}([PYTHON_KEYWORDS; "jax"; "jnp"; "ValueError"; CALLEES; CARRIED; STATE; PASS])
+const RESERVED = Set{String}([PYTHON_KEYWORDS; "jax"; "jnp"; "np"; "checkify"; "ValueError"; CALLEES; CARRIED; STATE; PASS])
 
 const DTYPES = Dict{Type,String}(Bool => "bool_", Int8 => "int8", Int16 => "int16", Int32 => "int32",
     Int64 => "int64", UInt8 => "uint8", UInt16 => "uint16", UInt32 => "uint32", UInt64 => "uint64",
@@ -46,31 +36,43 @@ const DTYPES = Dict{Type,String}(Bool => "bool_", Int8 => "int8", Int16 => "int1
     jax_prelude(; x64 = true) -> String
 
 The start of a Python module that holds functions printed by
-[`jax_function`](@ref): the imports and five helpers.
+[`jax_function`](@ref): the imports and a few helpers.
 
 - `_read_slice(array, axis, position)` and `_replace_slice(array, axis,
   position, value)`: one slice read or replaced, with `axis` and `position`
   counted from zero. JAX traces a loop body that never runs and cannot trace
   an index into an axis without entries, so there the read is zeros and the
-  replacement changes nothing.
+  replacement changes nothing. With several positions and the slices for
+  them, stacked along `axis`, `_replace_slice` replaces them all.
+- `_slices(array, axis, start, stop)` and `_replace_slices(array, axis, start,
+  stop, values)`: the slices that the passes of a map have each for itself.
+  Positions the array does not have and slices of another shape raise
+  `ValueError`: both are known while JAX traces.
 - `_static(value, name)`: a static input as a Python integer; a traced value
   is refused by name.
-- `_check(valid, message)`: a check outside every branch and loop. A value
-  JAX knows while it traces is decided at once and raises
+- `_check(valid, message, site)`: a check outside every branch and loop. A
+  value JAX knows while it traces is decided at once and raises
   `ValueError(message)`; any other is carried as `_check_traced` carries it.
-- `_check_traced(valid, message)`: `checkify.debug_check`. A function run
+- `_check_traced(valid, message, site)`: `checkify.debug_check`. A function run
   through `jax.experimental.checkify.checkify` returns the first failure with
-  its result; without it nothing reports the failure.
+  its result; without it nothing reports the failure. `site` is the number of
+  the failure in `error_sites(procedure)`, and the host reads it as
+  `error.get_exception().kwargs["site"]`.
+- `_check_passes(error)`: the error value of a map among other steps, with one
+  entry for each pass, as one check of the function around the map. The host
+  reads it back as `error.get_exception().kwargs["error"]`.
 
 `x64` turns on JAX's 64-bit mode, which `Float64` and `Int64` values need.
 """
 jax_prelude(; x64::Bool = true) = PRELUDE_IMPORTS * (x64 ? PRELUDE_X64 : "") * PRELUDE_HELPERS
 
 const PRELUDE_IMPORTS = """
+    import functools
     import operator
 
     import jax
     import jax.numpy as jnp
+    import numpy as np
     from jax.experimental import checkify
     """
 const PRELUDE_X64 = "\njax.config.update(\"jax_enable_x64\", True)\n"
@@ -85,19 +87,29 @@ const PRELUDE_HELPERS = """
         return operator.index(value)
 
 
-    def _check_traced(valid, message):
+    def _check_traced(valid, message, site):
         \"\"\"A check carried to where the function runs. `checkify.checkify`
-        reports its failure; without it nothing does.\"\"\"
-        checkify.debug_check(valid, message.replace("{", "{{").replace("}", "}}"))
+        reports its failure, numbered `site`; without it nothing does.\"\"\"
+        checkify.debug_check(valid, message.replace("{", "{{").replace("}", "}}"), site=jnp.int32(site))
 
 
-    def _check(valid, message):
+    def _check(valid, message, site):
         \"\"\"A check outside every branch and loop: decided at once when JAX
         knows the value while it traces, carried otherwise.\"\"\"
         if isinstance(valid, jax.core.Tracer):
-            _check_traced(valid, message)
+            _check_traced(valid, message, site)
         elif not valid:
             raise ValueError(message)
+
+
+    def _check_passes(error):
+        \"\"\"The failures of the passes of a map, as one check that holds the
+        error value of every pass. It is a `check`, not a `debug_check`: a callee
+        may have failed in a way its author does not let pass unreported.\"\"\"
+        if jax.tree.leaves(error):
+            # `Error.has_error`, which no JAX release has yet.
+            failed = functools.reduce(jnp.logical_or, error._pred.values())
+            checkify.check(jnp.logical_not(jnp.any(failed)), "{error}", error=error)
 
 
     def _read_slice(array, axis, position):
@@ -115,24 +127,61 @@ const PRELUDE_HELPERS = """
         if array.shape[axis] == 0:
             return array
         return array.at[(slice(None),) * axis + (position,)].set(value)
+
+
+    def _passes(array, axis, start, stop):
+        \"\"\"The index of the slices `start:stop` of `array` along `axis`.\"\"\"
+        if start < stop and not (0 <= start and stop <= array.shape[axis]):
+            raise ValueError($(repr(SLICE_RANGE.message)))
+        return (slice(None),) * axis + (slice(start, max(start, stop)),)
+
+
+    def _slices(array, axis, start, stop):
+        \"\"\"The slices `start:stop` of `array` along `axis`, one for each pass of a map.\"\"\"
+        return array[_passes(array, axis, start, stop)]
+
+
+    def _replace_slices(array, axis, start, stop, values):
+        \"\"\"`array` with the slices `start:stop` along `axis` replaced by `values`,
+        which are the result where they are all it has.\"\"\"
+        index = _passes(array, axis, start, stop)
+        if values.shape != array.shape[:axis] + (max(stop - start, 0),) + array.shape[axis + 1:]:
+            raise ValueError($(repr(SLICE_AXES.message)))
+        return values if values.shape == array.shape else array.at[index].set(values)
     """
 
 # --- names and constants ----------------------------------------------------------
 
-struct Printer
-    procedure::Procedure
-    names::Dict{Symbol,String}
-    functions::IdDict{Callee,String}
-    used::Set{String}
+# `numbered` counts the failure sites of the steps printed so far, in the
+# order of `error_sites`; `site` is that count before the current step.
+# `failing` counts what is printed that can fail while the function runs.
+# `returns_error` says that the function returns the error value of its one map,
+# whose Python name is then `error`.
+mutable struct Printer
+    const procedure::Procedure
+    const names::Dict{Symbol,String}
+    const functions::IdDict{Callee,String}
+    const used::Set{String}
+    numbered::Int
+    site::Int
+    failing::Int
+    returns_error::Bool
+    error::String
 end
 
 # Where a step is printed: inside a branch or loop JAX traces every value,
 # and `unsized` holds the names whose value is a reserve without sizes, each
-# with the name that was reserved.
+# with the name that was reserved. In the body of a map, a name in `own` stands
+# for the slice that the pass has of an array, by the array's Python name, and
+# a name in `written` is an array whose slice the pass returns, by the Python
+# names of the position and the slice.
 struct Scope
     traced::Bool
     unsized::Dict{Symbol,Symbol}
+    own::Dict{Symbol,String}
+    written::Dict{Symbol,Tuple{String,String}}
 end
+Scope() = Scope(false, Dict{Symbol,Symbol}(), Dict{Symbol,String}(), Dict{Symbol,Tuple{String,String}}())
 
 _refuse(w::Printer, parts...) = throw(ProcedureError("procedure `", w.procedure.name, "`: ", parts...))
 
@@ -201,6 +250,8 @@ end
 
 function _print!(w::Printer, out, indent, scope::Scope, block::Vector{Step}, live, known)
     for (s, l, k) in zip(block, live, known)
+        w.site = w.numbered
+        w.numbered += length(sites(s))
         _print!(w, out, indent, scope, s, l, k)
     end
 end
@@ -215,8 +266,11 @@ function _sized(w::Printer, scope::Scope, names, place)
 end
 _written!(scope::Scope, names) = foreach(n -> delete!(scope.unsized, n), names)
 
-function _check!(out, indent, scope::Scope, condition, site::ErrorSite)
-    _emit(out, indent, scope.traced ? "_check_traced(" : "_check(", condition, ", ", _quoted(site.message), ")")
+# The first failure site of the current step.
+function _check!(w::Printer, out, indent, scope::Scope, condition, site::ErrorSite)
+    w.failing += 1
+    _emit(out, indent, scope.traced ? "_check_traced(" : "_check(", condition, ", ", _quoted(site.message),
+        ", site=", w.site + 1, ")")
 end
 # Shapes are known while JAX traces, so a check of them is plain Python.
 function _require!(out, indent, failed, site::ErrorSite)
@@ -230,6 +284,7 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Call, live, known)
         length(lengths) > 1 && _require!(out, indent, "not " * join(lengths, " == "), MAPPED_LENGTHS)
         _require!(out, indent, first(lengths) * " < 1", MAPPED_EMPTY)
     end
+    w.failing += 1
     _emit(out, indent, _listed(_ids(w, s.outputs)), " = ", w.functions[s.callee], "(", join(_ids(w, s.inputs), ", "), ")")
     _written!(scope, s.outputs)
 end
@@ -251,7 +306,9 @@ _print!(w::Printer, out, indent, scope::Scope, s::Copy, live, known) =
 
 function _print!(w::Printer, out, indent, scope::Scope, s::Literal, live, known)
     T = type_of(w.procedure, s.destination)
-    _emit(out, indent, _id(w, s.destination), " = ", _constant(w, convert(T, s.value)))
+    # A size may read an integer literal, and JAX does not know a `jnp` number while it traces.
+    text = _constant(w, convert(T, s.value))
+    _emit(out, indent, _id(w, s.destination), " = ", T <: Integer && T !== Bool ? replace(text, "jnp." => "np.") : text)
     _written!(scope, (s.destination,))
 end
 
@@ -266,14 +323,8 @@ function _placeholder(w::Printer, @nospecialize(T))
     "{" * join((_quoted(String(n)) * ": " * part for (n, part) in zip(fieldnames(T), parts)), ", ") * "}"
 end
 
-function _size_entry(w::Printer, s::Reserve, entry, known::Known)
-    entry isa Int && return string(entry)
-    entry isa Pair && return string(_id(w, first(entry)), ".shape[", last(entry) - 1, "]")
-    entry in known.before || _refuse(w, "the reserved `", s.destination, "` takes a size from `", entry,
-        "`, which JAX does not know while it traces; a size is an integer input named in `static`, ",
-        "an integer literal, or a copy of one")
-    _id(w, entry)
-end
+_size_entry(w::Printer, entry) = entry isa Int ? string(entry) :
+    entry isa Pair ? string(_id(w, first(entry)), ".shape[", last(entry) - 1, "]") : _id(w, entry)
 
 function _print!(w::Printer, out, indent, scope::Scope, s::Reserve, live, known)
     T = type_of(w.procedure, s.destination)
@@ -284,7 +335,7 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Reserve, live, known)
         origin !== nothing ? nothing :
             T <: Array ? "jnp.zeros_like(" * _id(w, s.like) * ")" : "jax.tree.map(jnp.zeros_like, " * _id(w, s.like) * ")"
     elseif s.size !== nothing
-        entries = [_size_entry(w, s, entry, known) for entry in s.size]
+        entries = [_size_entry(w, entry) for entry in s.size]
         string("jnp.zeros((", join(entries, ", "), length(entries) == 1 ? ",)" : ")", ", ", _dtype(w, eltype(T)), ")")
     else
         _placeholder(w, T)
@@ -301,7 +352,7 @@ function _position!(w::Printer, out, indent, scope::Scope, s::Union{ReadSlice,Re
     extent = string(_id(w, s.array), ".shape[", s.dimension - 1, "]")
     below = origin == 0 ? "$index < $extent" : origin == 1 ? "$index <= $extent" :
         origin > 0 ? "$index < $extent + $origin" : "$index < $extent - $(-origin)"
-    _check!(out, indent, scope, "($index >= $origin) & ($below)", SLICE_RANGE)
+    _check!(w, out, indent, scope, "($index >= $origin) & ($below)", SLICE_RANGE)
     origin == 0 ? index : origin > 0 ? "$index - $origin" : "$index + $(-origin)"
 end
 # The shape of one slice of `array`, which has `rank` axes.
@@ -312,6 +363,7 @@ function _slice_shape(array, rank::Int, dimension::Int)
 end
 
 function _print!(w::Printer, out, indent, scope::Scope, s::ReadSlice, live, known)
+    haskey(scope.own, s.array) && return _assign!(w, out, indent, scope, (s.destination,), (s.array,))
     position = _position!(w, out, indent, scope, s)
     _emit(out, indent, _id(w, s.destination), " = _read_slice(", _id(w, s.array), ", ", s.dimension - 1, ", ", position, ")")
     _written!(scope, (s.destination,))
@@ -320,23 +372,26 @@ end
 # `in_place` says where storage may be reused. A JAX array is a value, and
 # XLA decides that for itself.
 function _print!(w::Printer, out, indent, scope::Scope, s::ReplaceSlice, live, known)
-    array, value = _id(w, s.array), _id(w, s.value)
+    array, value = get(scope.own, s.array, _id(w, s.array)), _id(w, s.value)
     rank = ndims(type_of(w.procedure, s.array))
-    position = _position!(w, out, indent, scope, s)
+    position = haskey(scope.own, s.array) ? nothing : _position!(w, out, indent, scope, s)
     rank == 1 || _require!(out, indent, "jnp.shape($value) != " * _slice_shape(array, rank, s.dimension), SLICE_AXES)
+    position === nothing && return _assign!(w, out, indent, scope, (s.array,), (s.value,))
+    haskey(scope.written, s.array) &&
+        return _emit(out, indent, join(scope.written[s.array], ", "), " = ", position, ", ", value)
     _emit(out, indent, _id(w, s.destination), " = _replace_slice(", array, ", ", s.dimension - 1, ", ", position, ", ", value, ")")
     _written!(scope, (s.destination,))
 end
 
 function _print!(w::Printer, out, indent, scope::Scope, s::Positive, live, known)
     count = _id(w, s.count)
-    _check!(out, indent, scope, count * " >= 0", REPEAT_COUNT)
+    _check!(w, out, indent, scope, count * " >= 0", REPEAT_COUNT)
     _emit(out, indent, _id(w, s.destination), " = ", count, " > 0")
     _written!(scope, (s.destination,))
 end
 
 _print!(w::Printer, out, indent, scope::Scope, s::Check, live, known) =
-    _check!(out, indent, scope, _id(w, s.condition), s.site)
+    _check!(w, out, indent, scope, _id(w, s.condition), s.site)
 
 # --- branches and loops -------------------------------------------------------------
 
@@ -353,7 +408,11 @@ function _bound(block::Vector{Step}, live)
     found
 end
 
-_inside(scope::Scope, parameters) = (inner = Scope(true, copy(scope.unsized)); _written!(inner, parameters); inner)
+function _inside(scope::Scope, parameters)
+    inner = Scope(true, copy(scope.unsized), copy(scope.own), Dict{Symbol,Tuple{String,String}}())
+    _written!(inner, parameters)
+    inner
+end
 
 # The arms of a branch as Python functions of the same operands, each
 # returning the names the branch joins: `label(k)` names the function of arm
@@ -396,7 +455,7 @@ end
 # a number that is none of them, so the range is checked first.
 function _print!(w::Printer, out, indent, scope::Scope, s::Switch, live, known)
     selector = _id(w, s.selector)
-    _check!(out, indent, scope, string("(", selector, " >= 1) & (", selector, " <= ", length(s.cases), ")"), SWITCH_RANGE)
+    _check!(w, out, indent, scope, string("(", selector, " >= 1) & (", selector, " <= ", length(s.cases), ")"), SWITCH_RANGE)
     results, operands, functions = _arms!(w, out, indent, scope, s, live, known, "the switch on `$(s.selector)`") do k
         string("when_", selector, "_is_", k)
     end
@@ -406,19 +465,13 @@ function _print!(w::Printer, out, indent, scope::Scope, s::Switch, live, known)
     _written!(scope, results)
 end
 
-# `static_names` for a switch, as `batched_form.jl` has it for a branch.
-function _known_step(p::Procedure, s::Switch, state::Set{Symbol})
-    before = copy(state)
-    setdiff!(state, assigned(s))
-    Known(before, [_known_block(p, case, copy(state)) for case in s.cases])
-end
-
 function _print!(w::Printer, out, indent, scope::Scope, s::Repeat, live, known)
     s.until === nothing && s.next === nothing || return _print_left!(w, out, indent, scope, s, live, known)
+    _is_map(s, known) && return _print_map!(w, out, indent, scope, s, live, known)
     carried, place = joined(s, live), "the loop over `$(s.count)`"
     _sized(w, scope, carried, place)
     count, C = _id(w, s.count), type_of(w.procedure, s.count)
-    _check!(out, indent, scope, count * " >= 0", REPEAT_COUNT)
+    _check!(w, out, indent, scope, count * " >= 0", REPEAT_COUNT)
     name = _fresh!(w, "repeat_" * count)
     # The pass number is the index itself, unless the loop also carries the
     # index or the count is no `Int`: JAX numbers the passes of a loop whose
@@ -450,7 +503,7 @@ function _print_left!(w::Printer, out, indent, scope::Scope, s::Repeat, live, kn
     carried, place = joined(s, live), "the loop over `$(s.count)`"
     _sized(w, scope, carried, place)
     count, C = _id(w, s.count), type_of(w.procedure, s.count)
-    _check!(out, indent, scope, count * " >= 0", REPEAT_COUNT)
+    _check!(w, out, indent, scope, count * " >= 0", REPEAT_COUNT)
     name = _fresh!(w, "repeat_" * count)
     # `until` is in the state where the body assigns it, behind the pass number.
     held = s.until !== nothing && s.until in carried
@@ -519,6 +572,8 @@ function _print!(w::Printer, out, indent, scope::Scope, s::While, live, known)
     _written!(scope, state)
 end
 
+include("mapped_passes.jl")
+
 # --- the function -----------------------------------------------------------------
 
 # The Python expression of a callee, given the callable the caller passed for
@@ -530,18 +585,49 @@ _callable(w::Printer, c::FunctionCallee, passed) = _refuse(w, "`", callee_name(c
 _callable(w::Printer, c::Mapped, passed) = string("jax.vmap(", _callable(w, c.callee, passed), ", in_axes=(",
     join((flag ? "-1" : "None" for flag in c.mapped), ", "), length(c.mapped) == 1 ? ",)" : ")", ", out_axes=-1)")
 
+_is_integer(@nospecialize(T)) = T <: Integer && T !== Bool
+
+# How many sizes and numbers of independent passes are not known while JAX
+# traces, given the static inputs.
+function _unknown(p::Procedure, static)
+    found = length(unknown_sizes(p, static))
+    walk(block, known) = for (s, k) in zip(block, known)
+        found += s isa Repeat && s.independent && !(s.count in k.before)
+        foreach(walk, blocks(s), k.inner)
+    end
+    walk(p.body, static_names(p, static))
+    found
+end
+
+"""
+    jax_static(procedure) -> Vector{Symbol}
+
+The inputs that [`jax_function`](@ref) makes static where the caller does not
+say: the integer inputs that a size, or the number of passes of a loop with
+independent passes, is read from.
+"""
+function jax_static(p::Procedure)
+    counts = Symbol[n for n in p.inputs if _is_integer(type_of(p, n))]
+    least = _unknown(p, counts)
+    filter(n -> _unknown(p, setdiff(counts, (n,))) > least, counts)
+end
+
 function _static_inputs(w::Printer, static)
-    names = static isa Symbol ? Symbol[static] : collect(Symbol, static)
     p = w.procedure
+    names = static === nothing ? jax_static(p) : static isa Symbol ? Symbol[static] : collect(Symbol, static)
     for n in names
         n in p.inputs || _refuse(w, "`static` names `", n, "`, which is not an input; the inputs are ", p.inputs)
-        is_size(type_of(p, n)) || _refuse(w, "`static` names `", n, "`, which is ", type_of(p, n), ", not an integer")
+        _is_integer(type_of(p, n)) || _refuse(w, "`static` names `", n, "`, which is ", type_of(p, n), ", not an integer")
+    end
+    for (step, n) in unknown_sizes(p, names)
+        _refuse(w, "`", step, "` takes a size from `", n, "`, which JAX does not know while it traces; ",
+            "a size is an integer input named in `static`, an integer literal, or a copy of one")
     end
     Symbol[n for n in p.inputs if n in names]
 end
 
 """
-    jax_function(procedure; name = procedure.name, static = ()) -> String
+    jax_function(procedure; name = procedure.name, static = jax_static(procedure)) -> String
 
 The Python source of one function `name(callees, inputs...)` that computes
 `procedure` and that `jax.jit` and `jax.vmap` take. It uses the module that
@@ -560,23 +646,50 @@ pass. Every array has a fixed shape: a name that a branch joins or a loop
 threads has the same shape on every path, and a reserved one takes it from
 `like` or `size`. `Copy` and `in_place` change nothing.
 
-`static` names the integer inputs that are Python integers while JAX traces.
-A `size` reads only such an input, an integer literal or a copy of one, and
-an open call that makes an array of a size needs that size static. `jax.jit`
-takes them as `static_argnames` or closed over, and `jax.vmap` does not batch
-them.
+`static` names the integer inputs that are Python integers while JAX traces;
+the default is what the procedure needs ([`jax_static`](@ref)). The sizes of a
+`Reserve` and of an open call (`External(…; sizes)`) read only such an input,
+an integer literal or a copy of one. `jax.jit` takes the static inputs as
+`static_argnames` or closed over, and `jax.vmap` does not batch them.
+
+A counted loop whose passes are independent is one `jax.vmap` over the passes
+when JAX knows their number, and a loop in order when `static` leaves it out.
+An array that every step touches at the loop's own index is mapped along that
+axis. An array read at other indices is read as it was before the loop, and one
+replaced at other indices is written once after the map, so a pass replaces one
+slice of it, outside every branch and inner loop, and does not read it after.
+Two passes that replace the same slice break the promise the loop makes;
+nothing reports that.
 
 A check whose value JAX knows while it traces, outside every branch and loop,
 raises `ValueError` with the message of its `ErrorSite`. So does every check
 of a shape, wherever it stands. A check of a traced value is a
 `checkify.debug_check`: `jax.experimental.checkify.checkify` returns the first
 failure with the result, and without it nothing reports the failure.
+
+The checks in the body of a map are functionalized inside the map, so a branch
+that a pass does not take reports nothing. Where the map is the only step that
+can fail, as in what `batched` makes, the function returns the error value
+itself, before its results, as `checkify.checkify` of a function does:
+
+    error, results = jax.jit(function)(...)
+    error.throw()    # on the host
+
+The error value has one entry for each pass, and its message names every pass
+that failed by its index in the map, counted from zero. Do not put `checkify`
+around such a function: JAX then refuses a loop whose passes end at different
+times. The failures of a map among other steps that can fail are one check of
+the function, which is run through `checkify`, with that limit.
+
+A callee whose own checks are `checkify` checks, as those of
+`jax_source(…; runtime_checks = :checkify)`, needs nothing more in the body of a
+map. Outside of one, JAX compiles the function only through `checkify`.
 """
-function jax_function(p::Procedure; name = p.name, static = ())
+function jax_function(p::Procedure; name = p.name, static = nothing)
     text = String(name)
     occursin(r"^[A-Za-z_][A-Za-z0-9_]*$", text) && !(text in RESERVED) || throw(ProcedureError(
         "procedure `", p.name, "`: `", text, "` is not a name a Python function can have"))
-    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text))
+    w = Printer(p, Dict{Symbol,String}(), IdDict{Callee,String}(), push!(copy(RESERVED), text), 0, 0, 0, false, "")
     static = _static_inputs(w, static)
     for v in p.variables
         spelled = _spelling(v.name)
@@ -586,7 +699,7 @@ function jax_function(p::Procedure; name = p.name, static = ())
         spelled = _spelling(callee_name(c))
         w.functions[c] = _fresh!(w, spelled in w.used ? spelled * "_function" : spelled)
     end
-    out, scope = String[], Scope(false, Dict{Symbol,Symbol}())
+    out, scope = String[], Scope()
     _emit(out, "", "def ", text, "(", join([CALLEES; _ids(w, p.inputs)], ", "), "):")
     passed = [w.functions[c] for c in callees(p)]
     isempty(passed) || _emit(out, TAB, length(passed) == 1 ? "(" * only(passed) * ",)" : join(passed, ", "), " = ", CALLEES)
@@ -597,10 +710,13 @@ function jax_function(p::Procedure; name = p.name, static = ())
     for n in static
         _emit(out, TAB, _id(w, n), " = _static(", _id(w, n), ", ", _quoted(String(n)), ")")
     end
-    _print!(w, out, TAB, scope, p.body, liveness(p), static_names(p, static))
+    known = static_names(p, static)
+    w.returns_error = _returns_error(p, known)
+    _print!(w, out, TAB, scope, p.body, liveness(p), known)
     _sized(w, scope, p.outputs, "the result")
     renamed = p.outputs == p.output_names ? "" : "  # " * _packed(String.(p.output_names))
-    _emit(out, TAB, "return ", _listed(_ids(w, p.outputs)), renamed)
+    results = _ids(w, p.outputs)
+    _emit(out, TAB, "return ", w.returns_error ? w.error * ", " * _packed(results) : _listed(results), renamed)
     join(out, "\n") * "\n"
 end
 

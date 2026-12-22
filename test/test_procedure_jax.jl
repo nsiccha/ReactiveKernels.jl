@@ -4,8 +4,8 @@ module ProcedureJAXTests
 # of its own. One Python process runs every case eagerly, under `jax.jit` and
 # under `jax.vmap`; the results are compared with `interpret`.
 #
-# `RK_JAX_PYTHON` names a Python with `jax` installed (a path, or a command on
-# `PATH`). Without it the runs are skipped and what is printed is still tested.
+# Without a Python with JAX (`RK_JAX_PYTHON`) the runs are skipped and what is
+# printed is still tested.
 
 using ReactiveKernels
 using ReactiveKernels.Procedures
@@ -13,69 +13,39 @@ using ReactiveKernels.ProceduresJAX
 using Test
 
 include("procedure_cases.jl")
-
-const PYTHON = let python = get(ENV, "RK_JAX_PYTHON", "")
-    isempty(python) ? python : something(Sys.which(python), python)
-end
-python_available() = !isempty(PYTHON) && isfile(PYTHON)
-
-# The ten functions of `CASE_FUNCTIONS`, in Python.
-const CASE_PYTHON = """
-def add(x, delta):
-    return x + delta
-
-
-def under(x, limit):
-    return x < limit
-
-
-def pair(x, y):
-    return 10 * x + y
-
-
-def scale(row, factor):
-    return row * factor
-
-
-def total(row):
-    return jnp.sum(row)
-
-
-def gradient(q):
-    return -jnp.sum(q * q) / 2, -q
-
-
-def kick(p, g, h):
-    return p + (h / 2) * g
-
-
-def drift(q, p, h):
-    return q + h * p
-
-
-def zero_columns(col, n):
-    return jnp.zeros((col.shape[0], n))
-
-
-def scale_index(col, i):
-    return col * i
-"""
+include("procedure_jax_runs.jl")
 
 const NOT_ALLOWED = ErrorSite(:failure, "the value must be allowed")
 const NO_SLICE = ErrorSite(:argument, "a mapped kernel needs at least one slice")
 const UNEQUAL_SLICES = ErrorSite(:dimension, "mapped inputs differ in their last-axis lengths")
+# What a callee reports itself, as a function of a `jax_source` module with
+# `runtime_checks = :checkify` does.
+const NOT_POSITIVE = ErrorSite(:failure, "log of a nonpositive number")
+const JAX_FUNCTIONS = merge(CASE_FUNCTIONS, (; log_of = x -> x > 0 ? log(x) : error(NOT_POSITIVE.message)))
+const LOG_PYTHON = """
+def log_of(x):
+    def checked(x):
+        checkify.check(x > 0, "log of a nonpositive number")
+        return jnp.log(x)
+    error, value = checkify.checkify(checked)(x)
+    checkify.check_error(error)
+    return value
+
+
+"""
 
 # Cases for what the shared ones leave out: a mapped callee, sizes, a `while`
 # whose state is more than what is needed after it, an index of a narrower
 # integer type, a check inside a branch, a loop that only says which pass
-# comes next, and a loop left by a condition its body never assigns.
+# comes next, a loop left by a condition its body never assigns, and a size
+# from a literal.
 const JAX_CASES = let
     V, M = Vector{Float64}, Matrix{Float64}
     add = External(:add; inputs = (Float64, Float64), outputs = (Float64,))
     under = External(:under; inputs = (Float64, Float64), outputs = (Bool,))
     scale = External(:scale; inputs = (V, Float64), outputs = (V,))
     total = External(:total; inputs = (V,), outputs = (Float64,))
-    zero_columns = External(:zero_columns; inputs = (V, Int), outputs = (M,))
+    zero_columns = External(:zero_columns; inputs = (V, Int), outputs = (M,), sizes = 2)
     ProcedureCase[
         ProcedureCase(Procedure(:columns; inputs = [:m => M, :factor => Float64], outputs = (:scaled, :sums),
                 body = [Call(:scaled, Mapped(scale; mapped = (true, false)), (:m, :factor)),
@@ -111,48 +81,98 @@ const JAX_CASES = let
         ProcedureCase(Procedure(:held; inputs = [:x => Float64, :delta => Float64, :n => Int, :stop => Bool], outputs = :x,
                 body = [Repeat(:n, [Call(:x, add, (:x, :delta))]; until = :stop)]),
             [(0.0, 0.5, 3, stop) for stop in (false, true)]),
+        ProcedureCase(Procedure(:literal; inputs = [:col => V], outputs = :buf,
+                body = [Literal(:k, 3), Assign(:n, :k), Call(:buf, zero_columns, (:col, :n)),
+                    ReplaceSlice(:buf, :buf, :k, :col; dimension = 2)], types = (; k = Int)),
+            [([1.0, 2.0],)]),
     ]
 end
 
-# The inputs that are static, by procedure. The open call `zero_columns` makes
-# an array of `n` columns, so `n` is a Python integer while JAX traces and
-# `jax.vmap` batches the other inputs only. Every other input is batched.
-const STATIC = Dict(:filled => [:n], :sized => [:n])
+# Loops whose passes are independent. `:columns_of` and what `batched` makes
+# have one slice for each pass; `:chosen_columns` and `:moved` read or replace
+# slices at indices from an array; `:active_columns` replaces its own slice in
+# a branch; in `:again` the map is inside an ordinary loop.
+const MAP_CASES = let
+    V, M = Vector{Float64}, Matrix{Float64}
+    scale = External(:scale; inputs = (V, Float64), outputs = (V,))
+    add = External(:add; inputs = (Float64, Float64), outputs = (Float64,))
+    log_of = External(:log_of; inputs = (Float64,), outputs = (Float64,))
+    out_of_range = ErrorSite(:argument, "indexed storage index is out of range")
+    negative = ErrorSite(:argument, "repeat count must be nonnegative")
+    scaled(index) = [ReadSlice(:col, :m, index; dimension = 2), Call(:col, scale, (:col, :factor)),
+        ReplaceSlice(:m, :m, index, :col; dimension = 2)]
+    chosen = [ReadSlice(:k, :which, :j; dimension = 1); scaled(:k)]
+    each(body...) = Repeat(:n, Step[body...]; index = :j, independent = true)
+    m = [1.0 2 3; 4 5 6]
+    shared(name) = PROCEDURE_CASES[findfirst(c -> c.procedure.name === name, PROCEDURE_CASES)].procedure
+    guarded = JAX_CASES[findfirst(c -> c.procedure.name === :guarded, JAX_CASES)].procedure
+    logs = Procedure(:logs; inputs = [:take => Bool, :x => Float64], outputs = :x, body = [If(:take, Call(:x, log_of, :x))])
+    ProcedureCase[
+        ProcedureCase(Procedure(:columns_of; inputs = [:m => M, :n => Int, :factor => Float64], outputs = :m,
+                body = [each(scaled(:j)...)]),
+            [(m, n, 2.0) for n in (0, 2, 3)];
+            failures = [(m, 4, 2.0) => out_of_range, (m, -1, 2.0) => negative]),
+        ProcedureCase(Procedure(:chosen_columns; inputs = [:m => M, :which => Vector{Int}, :n => Int, :factor => Float64],
+                outputs = :m, body = [each(chosen...)]),
+            [(m, [3, 1], n, 2.0) for n in (0, 1, 2)];
+            failures = [(m, [3, 4], 2, 2.0) => out_of_range, (m, [0, 1], 2, 2.0) => out_of_range]),
+        ProcedureCase(Procedure(:moved; inputs = [:m => M, :which => Vector{Int}, :n => Int], outputs = :m,
+                body = [each(ReadSlice(:k, :which, :j; dimension = 1), ReadSlice(:col, :m, :k; dimension = 2),
+                    ReplaceSlice(:m, :m, :j, :col; dimension = 2))]),
+            [(m, [1, 2, 3], 3), (m, [3, 3, 3], 2)]),
+        ProcedureCase(Procedure(:active_columns; inputs = [:m => M, :active => Vector{Bool}, :n => Int, :factor => Float64],
+                outputs = :m, body = [each(ReadSlice(:go, :active, :j; dimension = 1), If(:go, scaled(:j)))]),
+            [(m, [true, false, true], 3, 2.0), (m, [false, true, true], 2, 2.0)]),
+        ProcedureCase(Procedure(:again; inputs = [:m => M, :which => Vector{Int}, :n => Int, :factor => Float64, :times => Int],
+                outputs = :m, body = [Repeat(:times, [each(chosen...)])]),
+            [(m, [3, 1], 2, 2.0, times) for times in (0, 2)];
+            failures = [(m, [3, 4], 2, 2.0, 1) => out_of_range]),
+        ProcedureCase(batched(guarded),
+            [(3, [false, true, false], [false, true, true], [1.0, 2.0, 3.0])];
+            failures = [(3, [false, true, true], [false, true, false], [1.0, 2.0, 3.0]) => NOT_ALLOWED]),
+        ProcedureCase(batched(logs),
+            [(3, [false, true, true], [-1.0, 2.0, 3.0])];
+            failures = [(3, [false, true, true], [-1.0, 2.0, -3.0]) => NOT_POSITIVE]),
+        # Items of items, and a batch of arrays that all have the same static size.
+        ProcedureCase(batched(batched(guarded); whole = :items, count = :groups, item = :group, suffix = "_by_group"),
+            [(2, 3, [false false; true true; false true], [false true; true true; true true], [1.0 2; 3 4; 5 6])];
+            failures = [(2, 3, [false false; true true; false true], [false true; true true; true false], [1.0 2; 3 4; 5 6]) => NOT_ALLOWED]),
+        ProcedureCase(batched(shared(:filled); whole = :n),
+            [(2, [1.0 5; 2 6; 3 7], n, zeros(3, n, 2), zeros(2)) for n in (0, 2)]),
+    ]
+end
+
 # A failure JAX decides from shapes, while it traces: it raises in every mode.
 const SHAPE_FAILURES = ("replacement slice axes", NO_SLICE.message, UNEQUAL_SLICES.message)
+# So does a check of the number of passes of a map, and of the array it maps over.
+const KNOWN_FAILURES = (:columns_of,)
 # A procedure whose failing check is inside a branch: only `checkify` reports it.
 const CHECK_IN_BRANCH = (:guarded,)
+# What is one map returns the error value itself; one with a map among other
+# steps is only compiled through `checkify`.
+returns_error(p) = length(p.body) == 1 && only(p.body) isa Repeat && only(p.body).independent
+const ONLY_CHECKED = (:again,)
 
-# Each case with the inputs that are static. A case with a static input gets
+# Each case with the inputs that are static: a size or a number of independent
+# passes is read from them, so they are Python integers while JAX traces, and
+# `jax.vmap` batches the other inputs only. A case with a static input gets
 # every argument list again with its arrays doubled, so that its batches have
 # more than one lane.
-const TARGETS = map([PROCEDURE_CASES; JAX_CASES]) do case
-    static = get(STATIC, case.procedure.name, Symbol[])
-    doubled = [map(a -> a isa Array ? 2 .* a : a, args) for args in case.arguments]
+const TARGETS = map([PROCEDURE_CASES; JAX_CASES; MAP_CASES]) do case
+    static = jax_static(case.procedure)
+    doubled = [map(a -> a isa Array{Float64} ? 2 .* a : a, args) for args in case.arguments]
     (; case, static, arguments = isempty(static) ? case.arguments : [case.arguments; doubled])
 end
 target(name) = TARGETS[findfirst(t -> t.case.procedure.name === name, TARGETS)]
-printed(name) = (t = target(name); jax_function(t.case.procedure; static = t.static))
+printed(name) = jax_function(target(name).case.procedure)
 
 # --- one Python process -------------------------------------------------------------
-
-py(x::Bool) = x ? "jnp.bool_(True)" : "jnp.bool_(False)"
-py(x::Union{Int32,Int64}) = string("jnp.int", 8 * sizeof(x), "(", x, ")")
-py(x::Float64) = "jnp.float64(" * repr(x) * ")"
-py(x::Vector{Float64}) = "jnp.asarray([" * join(repr.(x), ", ") * "], dtype=jnp.float64)"
-py(x::Matrix{Float64}) = isempty(x) ? "jnp.zeros($(size(x)), dtype=jnp.float64)" :
-    "jnp.asarray([" * join(("[" * join(repr.(row), ", ") * "]" for row in eachrow(x)), ", ") * "], dtype=jnp.float64)"
-py_tuple(items) = isempty(items) ? "()" : "(" * join(items, ", ") * ",)"
-
-# The Python callable a caller passes for a callee.
-passed(c::External) = String(c.name)
-passed(c::Mapped) = passed(c.callee)
 
 function spec(t)
     p = t.case.procedure
     arguments(args) = py_tuple([n in t.static ? string(a) : py(a) for (n, a) in zip(p.inputs, args)])
     string("    {\"name\": \"", p.name, "\", \"function\": ", p.name, ", \"callees\": ", py_tuple(passed.(callees(p))),
-        ", \"static\": ", py_tuple([i - 1 for (i, n) in enumerate(p.inputs) if n in t.static]),
+        ", \"returns_error\": ", returns_error(p) ? "True" : "False", ", \"static\": ", py_tuple([i - 1 for (i, n) in enumerate(p.inputs) if n in t.static]),
         ",\n     \"calls\": [", join(arguments.(t.arguments), ", "),
         "],\n     \"failures\": [", join((arguments(first(f)) for f in t.case.failures), ", "), "]},\n")
 end
@@ -160,11 +180,10 @@ end
 # Every call as the function is, under `jax.jit`, and through `checkify`; every
 # group of calls with the same static inputs as one batch under `jax.vmap`,
 # plain and with `checkify` inside; every failing call in those modes, batched
-# beside a call that succeeds where one has its shapes. Prints one Julia
-# expression.
+# beside a call that succeeds where one has its shapes. A function that returns
+# its error value is never put through `checkify`. Prints one Julia expression.
 const DRIVER = raw"""
 import math
-import numpy as np
 
 
 def number(v):
@@ -196,6 +215,17 @@ def text(s):
     return '"' + s + '"'
 
 
+def sites(exception):
+    # The numbers of the checks that failed, of every lane and pass.
+    if exception is None:
+        return []
+    nested = list(getattr(exception, "error_mapping", {}).values())
+    kwargs = getattr(exception, "kwargs", {})
+    if "error" in kwargs:
+        nested.append(kwargs["error"].get_exception())
+    return [int(kwargs[key]) for key in kwargs if key == "site"] + [n for e in nested for n in sites(e)]
+
+
 def outcome(thunk, report=False, lanes=None):
     try:
         value = thunk()
@@ -206,6 +236,7 @@ def outcome(thunk, report=False, lanes=None):
         out = "(value = " + jl(value)
         if report:
             out += ", report = " + ("nothing" if error.get() is None else text(error.get().replace("\n", "; ")))
+            out += ", sites = Int[%s]" % ", ".join(map(str, sites(error.get_exception())))
         return out + ",)"
     except Exception as e:
         return "(error = %s, message = %s)" % (text(type(e).__name__), text(str(e)))
@@ -228,52 +259,44 @@ def stacked(lanes):
 
 records = []
 for entry in SPEC:
-    name, groups = entry["name"], {}
-    for index, args in enumerate(entry["calls"]):
+    name, groups, returned = entry["name"], {}, entry["returns_error"]
+    check = (lambda f: f) if returned else checkify.checkify
+    calls, failures = ([[a if isinstance(a, int) else jnp.asarray(a) for a in args] for args in entry[kind]]
+                       for kind in ("calls", "failures"))
+    for index, args in enumerate(calls):
         traced, moving, fixed = bound(entry, args)
         groups.setdefault(fixed, (traced, [], []))
         groups[fixed][1].append(index + 1)
         groups[fixed][2].append(moving)
         records.append('(name = "%s", kind = "call", index = %d, eager = %s, jit = %s, checked = %s)' % (
-            name, index + 1, outcome(lambda: entry["function"](entry["callees"], *args)),
-            outcome(lambda: jax.jit(traced)(*moving)),
-            outcome(lambda: jax.jit(checkify.checkify(traced))(*moving), report=True)))
+            name, index + 1, outcome(lambda: entry["function"](entry["callees"], *args), report=returned),
+            outcome(lambda: jax.jit(traced)(*moving), report=returned),
+            outcome(lambda: jax.jit(check(traced))(*moving), report=True)))
     for traced, indices, lanes in groups.values():
         records.append('(name = "%s", kind = "batch", indices = %s, plain = %s, checked = %s)' % (
-            name, indices, outcome(lambda: jax.jit(jax.vmap(traced))(*stacked(lanes)), lanes=len(lanes)),
-            outcome(lambda: jax.jit(jax.vmap(checkify.checkify(traced)))(*stacked(lanes)), report=True, lanes=len(lanes))))
-    for index, args in enumerate(entry["failures"]):
+            name, indices, outcome(lambda: jax.jit(jax.vmap(traced))(*stacked(lanes)), report=returned, lanes=len(lanes)),
+            outcome(lambda: jax.jit(jax.vmap(check(traced)))(*stacked(lanes)), report=True, lanes=len(lanes))))
+    for index, args in enumerate(failures):
         traced, moving, fixed = bound(entry, args)
         shapes = [np.shape(a) for a in moving]
         beside = [lane for lane in groups.get(fixed, (None, [], []))[2] if [np.shape(a) for a in lane] == shapes]
         lanes = [beside[0] if beside else moving, moving]
         records.append('(name = "%s", kind = "failure", index = %d, mixed = %s, eager = %s, jit = %s, checked = %s, lanes = %s)' % (
             name, index + 1, "true" if beside else "false",
-            outcome(lambda: entry["function"](entry["callees"], *args)),
-            outcome(lambda: jax.jit(traced)(*moving)),
-            outcome(lambda: jax.jit(checkify.checkify(traced))(*moving), report=True),
-            outcome(lambda: jax.jit(jax.vmap(checkify.checkify(traced)))(*stacked(lanes)), report=True, lanes=2)))
+            outcome(lambda: entry["function"](entry["callees"], *args), report=returned),
+            outcome(lambda: jax.jit(traced)(*moving), report=returned),
+            outcome(lambda: jax.jit(check(traced))(*moving), report=True),
+            outcome(lambda: jax.jit(jax.vmap(check(traced)))(*stacked(lanes)), report=True, lanes=2)))
 print("Any[" + ",\n".join(records) + "]")
 """
 
-function run_python()
-    dir = mktempdir()
-    path = joinpath(dir, "procedures_jax.py")
-    write(path, jax_prelude(), "\n\n", CASE_PYTHON,
-        ("\n\n" * jax_function(t.case.procedure; static = t.static) for t in TARGETS)...,
-        "\n\nSPEC = [\n", (spec(t) for t in TARGETS)..., "]\n", DRIVER)
-    errors = joinpath(dir, "stderr.txt")
-    output = try
-        read(pipeline(`$PYTHON $path`; stderr = errors), String)
-    catch e
-        e isa ProcessFailedException || rethrow()
-        error("the printed procedures failed in Python (module at ", path, "):\n", join(last(readlines(errors), 15), "\n"))
-    end
+function run_targets()
+    output = run_python(LOG_PYTHON, (jax_function(t.case.procedure) * "\n\n" for t in TARGETS)...,
+        "SPEC = [\n", (spec(t) for t in TARGETS)..., "]\n", DRIVER)
     records = Core.eval(Module(), Meta.parse(output))
     Dict((Symbol(r.name), Symbol(r.kind), r.kind == "batch" ? first(r.indices) : r.index) => r for r in records)
 end
 
-const DTYPE_NAMES = Dict(Bool => "bool", Int32 => "int32", Int64 => "int64", Float64 => "float64")
 same(a::AbstractFloat, b) = isequal(a, b) || isapprox(a, b; rtol = 1e-12)
 same(a, b) = a == b
 # A JAX value as the driver prints it against a Julia value: its element
@@ -291,8 +314,14 @@ function gave(expected, run, context...)
 end
 raised(run, site) = hasproperty(run, :error) && run.error == "ValueError" && run.message == site.message
 reported(run) = hasproperty(run, :report) ? run.report : missing
+# JAX compiles no function with a `checkify.check` that nothing functionalizes.
+function not_compiled(run)
+    ok = hasproperty(run, :error) && run.error == "ValueError" && occursin("without functionalizing it", run.message)
+    ok || @error "JAX compiled a check that nothing functionalizes" run
+    ok
+end
 
-const RECORDS = python_available() ? run_python() : nothing
+const RECORDS = python_available() ? run_targets() : nothing
 
 # --- tests ----------------------------------------------------------------------------
 
@@ -301,7 +330,7 @@ const RECORDS = python_available() ? run_python() : nothing
         def leapfrog(callees, q, p, h, steps):
             gradient, kick, drift = callees
             value, g = gradient(q)
-            _check(steps >= 0, "repeat count must be nonnegative")
+            _check(steps >= 0, "repeat count must be nonnegative", site=2)
             def repeat_steps(_, carried):
                 g, p, q, value = carried
                 p = kick(p, g, h)
@@ -348,7 +377,7 @@ const RECORDS = python_available() ? run_python() : nothing
         def guarded(callees, take, ok, x):
             (add,) = callees
             def when_take(x):
-                _check_traced(ok, "the value must be allowed")
+                _check_traced(ok, "the value must be allowed", site=1)
                 x = add(x, x)
                 return x
             x = jax.lax.cond(take, when_take, lambda x: x, x)
@@ -358,7 +387,7 @@ const RECORDS = python_available() ? run_python() : nothing
     @test printed(:chosen) == """
         def chosen(callees, k, x, delta):
             (add,) = callees
-            _check((k >= 1) & (k <= 3), "switch selector is out of range")
+            _check((k >= 1) & (k <= 3), "switch selector is out of range", site=1)
             def when_k_is_1(x):
                 x = jnp.float64(1.0)
                 return x
@@ -374,7 +403,7 @@ const RECORDS = python_available() ? run_python() : nothing
     @test printed(:partial) == """
         def partial(callees, x, delta, limit, n, from_, stop):
             add, under = callees
-            _check(n >= 0, "repeat count must be nonnegative")
+            _check(n >= 0, "repeat count must be nonnegative", site=1)
             def repeat_n(state):
                 iteration, stop, x = state
                 x = add(x, delta)
@@ -398,7 +427,7 @@ const RECORDS = python_available() ? run_python() : nothing
     rows = printed(:rows)
     @test occursin("    scale, total_function = callees\n", rows)
     @test occursin("""
-            _check((level >= 0) & (level < bank.shape[0]), "indexed storage index is out of range")
+            _check((level >= 0) & (level < bank.shape[0]), "indexed storage index is out of range", site=1)
             row = _read_slice(bank, 0, level)
         """, rows)
     @test occursin("    bank = _replace_slice(bank, 0, level, row)\n", rows)
@@ -415,8 +444,8 @@ const RECORDS = python_available() ? run_python() : nothing
     @test occursin("    last = jnp.zeros_like(q)\n    found = False\n", printed(:reserved))
     # The index has the type of the count, also where the loop carries it.
     @test occursin("""
-            i = jnp.int32(0)
-            _check(count >= 0, "repeat count must be nonnegative")
+            i = np.int32(0)
+            _check(count >= 0, "repeat count must be nonnegative", site=1)
             def repeat_count(iteration, i):
                 i = jnp.int32(iteration)
                 return i
@@ -431,9 +460,90 @@ const RECORDS = python_available() ? run_python() : nothing
             c = mapped_add(a, b)
         """, printed(:entries))
     @test jax_function(target(:checked).case.procedure; name = :verify) ==
-        "def verify(callees, ok, x):\n    _check(ok, \"the step size must be positive\")\n    return x\n"
+        "def verify(callees, ok, x):\n    _check(ok, \"the step size must be positive\", site=1)\n    return x\n"
+    # A literal is a NumPy integer, which JAX knows while it traces.
+    @test occursin("    k = np.int64(3)\n    n = k\n    buf = zero_columns(col, n)\n", printed(:literal))
     @test occursin("jax.config.update(\"jax_enable_x64\", True)", jax_prelude())
     @test !occursin("jax_enable_x64", jax_prelude(; x64 = false))
+end
+
+@testset "a loop with independent passes is one map" begin
+    advance = batched(target(:advance).case.procedure)
+    @test jax_static(advance) == [:items]
+    # A pass takes its slices as arguments and returns those it replaces, and
+    # the error value of the map comes before the results.
+    text = jax_function(advance)
+    @test text == """
+        def advance_batched(callees, items, x_all, delta_all, limit_all, running_all):
+            under, add = callees
+            items = _static(items, "items")
+            _check(items >= 0, "repeat count must be nonnegative", site=1)
+            def each_item(x, delta, limit):
+                def test_running(x):
+                    running = under(x, limit)
+                    return running, x
+                def while_running(state):
+                    running, x = state
+                    x = add(x, delta)
+                    return test_running(x)
+                running, x = jax.lax.while_loop(lambda state: state[0], while_running, test_running(x))
+                return x, running
+            error, (x_all_slices, running_all_slices) = jax.vmap(checkify.checkify(each_item))(
+                _slices(x_all, 0, 0, items), _slices(delta_all, 0, 0, items), _slices(limit_all, 0, 0, items))
+            x_all = _replace_slices(x_all, 0, 0, items, x_all_slices)
+            running_all = _replace_slices(running_all, 0, 0, items, running_all_slices)
+            return error, (x_all, running_all)  # (x, running)
+        """
+    # Arrays are mapped along the axis they are sliced on. Where storage is
+    # reused changes nothing.
+    @test occursin("jax.vmap(checkify.checkify(each_item), in_axes=-1, out_axes=(0, -1))(",
+        jax_function(batched(target(:leapfrog).case.procedure)))
+    @test jax_function(update_in_place(advance)) == text
+    # Slices at an index that is data: read before the map writes, written after it.
+    @test printed(:chosen_columns) == """
+        def chosen_columns(callees, m, which, n, factor):
+            (scale,) = callees
+            n = _static(n, "n")
+            _check(n >= 0, "repeat count must be nonnegative", site=1)
+            def each_j(k):
+                _check_traced((k >= 1) & (k <= m.shape[1]), "indexed storage index is out of range", site=3)
+                col = _read_slice(m, 1, k - 1)
+                col = scale(col, factor)
+                _check_traced((k >= 1) & (k <= m.shape[1]), "indexed storage index is out of range", site=5)
+                if jnp.shape(col) != m.shape[:-1]:
+                    raise ValueError("replacement slice axes")
+                m_position, m_slice = k - 1, col
+                return m_position, m_slice
+            error, (m_positions, m_slices) = jax.vmap(checkify.checkify(each_j), out_axes=(0, -1))(
+                _slices(which, 0, 0, n))
+            m = _replace_slice(m, 1, m_positions, m_slices)
+            return error, m
+        """
+    # A slice replaced in a branch is threaded like any other value.
+    @test occursin("""
+            def each_j(go, m_slice):
+                def when_go(m_slice):
+                    col = m_slice
+                    col = scale(col, factor)
+                    if jnp.shape(col) != m.shape[:-1]:
+                        raise ValueError("replacement slice axes")
+                    m_slice = col
+                    return m_slice
+                m_slice = jax.lax.cond(go, when_go, lambda m_slice: m_slice, m_slice)
+                return m_slice
+        """, printed(:active_columns))
+    # A map among other steps hands its failures to the function around it.
+    @test occursin("        _check_passes(error)\n        m = _replace_slice(m, 1, m_positions, m_slices)\n        return m\n",
+        printed(:again))
+    # So does a map inside a map, to the pass around it.
+    nested = printed(:guarded_batched_batched)
+    @test occursin("        _check_passes(error)\n        x_all = _replace_slices(", nested)
+    @test occursin("\n    return error_2, x_all_by_group  # x\n", nested)
+    # Without the number of passes the loop runs in order.
+    p = target(:columns_of).case.procedure
+    @test jax_static(p) == [:n]
+    @test occursin("jax.lax.fori_loop(1, n + 1, repeat_n, m)\n    return m\n", jax_function(p; static = ()))
+    @test !occursin("vmap", jax_function(p; static = ()))
 end
 
 @testset "what JAX cannot run is refused by name" begin
@@ -459,14 +569,29 @@ end
     @test occursin("    t = None\n    t = scale(q, h)\n", jax_function(p))
     # A size is known while JAX traces.
     sized = target(:sized).case.procedure
-    @test occursin("the reserved `buf` takes a size from `n`, which JAX does not know while it traces",
-        refused(() -> jax_function(sized)))
+    @test jax_static(sized) == [:n] && jax_function(sized) == jax_function(sized; static = :n)
+    @test occursin("`buf = reserve of size (col[axis 1], n)` takes a size from `n`, which JAX does not know while it traces",
+        refused(() -> jax_function(sized; static = ())))
     p = Procedure(:grown; inputs = [:n => Int, :k => Int], outputs = :buf,
         body = [Repeat(:k, [Literal(:n, 2)]; carried = (:n,)), Reserve(:buf; size = (:n,))], types = (; buf = V))
     @test occursin("takes a size from `n`", refused(() -> jax_function(p; static = :n)))
     @test occursin("`static` names `h`, which is Float64, not an integer",
         refused(() -> jax_function(carried(Reserve(:last; like = :q)); static = (:h,))))
     @test occursin("`static` names `m`, which is not an input", refused(() -> jax_function(sized; static = :m)))
+    # The size of what an open call makes, where every item has its own.
+    @test occursin("`buf = zero_columns(col, n)` takes a size from `n`", refused(() -> jax_function(batched(target(:filled).case.procedure))))
+    # The passes of a map each write one slice, and all of them after the map.
+    M = Matrix{Float64}
+    taken = ReadSlice(:k, :which, :j; dimension = 1)
+    replace_column(index) = ReplaceSlice(:m, :m, index, :v; dimension = 2)
+    passes(body...) = Procedure(:passes; inputs = [:m => M, :which => Vector{Int}, :v => V, :go => Bool, :n => Int], outputs = :m,
+        body = [Repeat(:n, Step[taken; body...]; index = :j, independent = true)])
+    for (body, reason) in ([replace_column(:k), replace_column(:j)] => "replaces slices of `m` in 2 steps",
+            [If(:go, replace_column(:k))] => "replaces a slice of `m` in a branch or loop inside it",
+            [replace_column(:k), ReadSlice(:u, :m, :k; dimension = 2)] => "reads a slice of `m` after it replaced one")
+        @test occursin(reason, refused(() -> jax_function(passes(body...))))
+        @test occursin("fori_loop", jax_function(passes(body...); static = ()))
+    end
     p = Procedure(:native; inputs = [:x => Float64], outputs = :x, body = [Call(:x, FunctionCallee(:double, x -> 2x), :x)])
     @test occursin("`double` is a Julia function", refused(() -> jax_function(p)))
     @test occursin("`lambda` is not a name a Python function can have", refused(() -> jax_function(p; name = :lambda)))
@@ -485,20 +610,25 @@ else
     @testset "the cases run in JAX" begin
     @testset "JAX gives the reference results: $(t.case.procedure.name)" for t in TARGETS
         p, name = t.case.procedure, t.case.procedure.name
-        expected = [interpret(p, args...; externals = CASE_FUNCTIONS) for args in t.arguments]
+        expected = [interpret(p, args...; externals = JAX_FUNCTIONS) for args in t.arguments]
+        only_checked = name in ONLY_CHECKED
         for (index, value) in enumerate(expected)
             r = RECORDS[(name, :call, index)]
-            @test gave(value, r.eager, name, index, :eager)
-            @test gave(value, r.jit, name, index, :jit)
+            only_checked && @test not_compiled(r.jit)
+            for (mode, run) in (only_checked ? () : (:eager => r.eager, :jit => r.jit))
+                @test gave(value, run, name, index, mode)
+                @test coalesce(reported(run), nothing) === nothing
+            end
             @test gave(value, r.checked, name, index, :checkify)
             @test reported(r.checked) === nothing
         end
         # One batch for each choice of the static inputs, its lanes the calls.
-        batched = Int[]
+        lanes = Int[]
         for r in values(RECORDS)
             r.name == String(name) && r.kind == "batch" || continue
-            append!(batched, r.indices)
-            for run in (r.plain, r.checked)
+            append!(lanes, r.indices)
+            only_checked && @test not_compiled(r.plain)
+            for run in (only_checked ? (r.checked,) : (r.plain, r.checked))
                 @test hasproperty(run, :value) && length(run.value) == length(r.indices)
                 hasproperty(run, :value) || continue
                 for (lane, index) in zip(run.value, r.indices)
@@ -507,30 +637,56 @@ else
             end
             @test reported(r.checked) === nothing
         end
-        @test sort(batched) == eachindex(expected)
-        @test isempty(t.static) || length(batched) > length(unique(a -> [a[i] for i in eachindex(a) if p.inputs[i] in t.static], t.arguments))
+        @test sort(lanes) == eachindex(expected)
+        @test isempty(t.static) || length(lanes) > length(unique(a -> [a[i] for i in eachindex(a) if p.inputs[i] in t.static], t.arguments))
     end
 
     @testset "what a caller sees of a failure: $(t.case.procedure.name)" for t in TARGETS
         name = t.case.procedure.name
         for (index, (arguments, site)) in enumerate(t.case.failures)
-            @test_throws Procedures.exception(site) interpret(t.case.procedure, arguments...; externals = CASE_FUNCTIONS)
+            @test_throws Procedures.exception(site) interpret(t.case.procedure, arguments...; externals = JAX_FUNCTIONS)
             r = RECORDS[(name, :failure, index)]
-            if site.message in SHAPE_FAILURES
+            if site.message in SHAPE_FAILURES || name in KNOWN_FAILURES
                 # Decided from shapes while JAX traces: `ValueError` in every mode.
                 @test all(run -> raised(run, site), (r.eager, r.jit, r.checked, r.lanes))
                 continue
             end
-            # Outside every branch and loop a value JAX knows raises at once.
-            @test name in CHECK_IN_BRANCH ? hasproperty(r.eager, :value) : raised(r.eager, site)
-            # A traced value: plain `jax.jit` reports nothing, `checkify` the failure.
-            @test hasproperty(r.jit, :value)
+            # The number a failure has in `error_sites`; a callee's own check has none.
+            numbered = site == NOT_POSITIVE ? Int[] : [k for (k, e) in enumerate(error_sites(t.case.procedure)) if e == site]
+            if returns_error(t.case.procedure)
+                # The error value comes with the results in every mode.
+                @test all(run -> occursin(site.message, something(reported(run), "")), (r.eager, r.jit, r.checked))
+            elseif name in ONLY_CHECKED
+                @test not_compiled(r.eager) && not_compiled(r.jit)
+            else
+                # Outside every branch and loop a value JAX knows raises at once.
+                @test name in CHECK_IN_BRANCH ? hasproperty(r.eager, :value) : raised(r.eager, site)
+                # A traced value: plain `jax.jit` reports nothing, `checkify` the failure.
+                @test hasproperty(r.jit, :value)
+            end
             @test occursin(site.message, something(reported(r.checked), ""))
+            @test all(in(numbered), r.checked.sites) && isempty(r.checked.sites) == isempty(numbered)
             # Under `jax.vmap` with `checkify` inside, each lane reports its own.
             report = something(reported(r.lanes), "")
-            @test occursin("at mapped index 1: " * site.message, report)
+            @test occursin(site.message, report) && occursin("at mapped index 1", report)
             @test occursin("at mapped index 0", report) == !r.mixed
         end
+    end
+
+    # A failure in a branch that a pass does not take is not reported, and the
+    # report names every pass that failed: of the three items the first has a
+    # value that is not allowed and does not take the branch.
+    @testset "a map reports the passes that failed" begin
+        run(name, kind) = RECORDS[(name, kind, 1)]
+        @test reported(run(:guarded_batched, :call).jit) === nothing
+        @test reported(run(:guarded_batched, :failure).jit) == "at mapped index 2: the value must be allowed (`check` failed)"
+        # So does the check of a callee that uses `checkify` itself.
+        @test reported(run(:logs_batched, :call).jit) === nothing
+        @test reported(run(:logs_batched, :failure).jit) == "at mapped index 2: log of a nonpositive number (`check` failed)"
+        # The group, then the item in it.
+        @test startswith(reported(run(:guarded_batched_batched, :failure).jit),
+            "at mapped index 1: Error(at mapped index 2: the value must be allowed")
+        @test startswith(reported(run(:again, :failure).checked), "Error(at mapped index 1: indexed storage index is out of range")
     end
     end
 end
