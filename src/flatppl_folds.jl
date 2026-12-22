@@ -15,6 +15,10 @@ function quotient!(ctx, a, b, n)
     end
     first(a.bounds) == typemin(Int) && lo <= -1 <= hi && unsupported("div may overflow Int")
     bounds = extrema(div(i,j) for i in a.bounds for j in divisors)
+    # Sizes are never negative, so floor and truncation agree. FlatPPL needs
+    # the plain quotient to see that an array of this size has a fixed shape.
+    is_size(ctx, a) && is_size(ctx, b) &&
+        return Term("div($a, $b)", Int, nothing, bounds)
     name = "$(ctx.name)_div$(length(ctx.definitions)+1)"
     push!(ctx.definitions, "$name(a, b) = div(a, b) + " *
           "ifelse(((a < 0) != (b < 0)) && (mod(a, b) != 0), 1, 0)")
@@ -22,9 +26,11 @@ function quotient!(ctx, a, b, n)
     Term("$name$dot($a, $b)", Int, n, bounds)
 end
 
+is_fold(body) = Meta.isexpr(body, :block, 2) && Meta.isexpr(first(body.args), :for)
+
 # Check the whole loop produced by _kernel_native_fold_loop. In particular
 # the addend must not refer to an earlier accumulator or shadow a port.
-function fold_sum!(ctx, bindings, body, env, mod, captures)
+function fold_parts(bindings, body, env)
     fail() = unsupported("expected an initialized generator sum")
     Meta.isexpr(bindings, :block, 2) || fail()
     range, seed = bindings.args
@@ -46,8 +52,13 @@ function fold_sum!(ctx, bindings, body, env, mod, captures)
         iter.args[1] === GlobalRef(Base, :(:)) || fail()
     term = add.args[3]
     RK._kernel_mentions_any(term, Set([result, range.args[1]])) && fail()
+    iter, init, counter, term
+end
+
+function fold_sum!(ctx, bindings, body, env, mod, captures, active=nothing)
+    iter, init, counter, term = fold_parts(bindings, body, env)
     lower(x) = expr!(ctx, x, env, mod, captures)
-    if iter.args[2] === 0
+    if iter.args[2] === 0 && active === nothing
         init === 0.0 || unsupported("lag sum needs a zero real initializer")
         return lag_sum!(ctx, lower, counter, iter.args[3], term)
     end
@@ -58,27 +69,44 @@ function fold_sum!(ctx, bindings, body, env, mod, captures)
 
     # Pass shared arrays intact and each mapped scalar separately. The
     # accumulator starts at init so that the additions keep Julia's order.
-    vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s]))])
+    vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s])) && !(env[s] isa Function)])
     args = [env[s] for s in vars]
-    all(x -> x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
-    n = axis(x for x in (start, args...) if x.mapped)
+    all(x -> x isa MatrixTerm || x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
+    moving(x) = x isa Term && x.mapped
+    n = axis(x for x in (start, args...) if moving(x))
     inner = local_context(ctx)
-    localenv = Dict{Symbol,Any}(counter => Term("i", Int, nothing, ids.bounds))
+    localenv = Dict{Symbol,Any}(s => f for (s, f) in env if f isa Function)
+    localenv[counter] = Term("i", Int, nothing, ids.bounds)
     fields = String[]
     for (j,s) in enumerate(vars)
         x = args[j]
-        localenv[s] = x.mapped ? Term("data.v$j", x.element, nothing, x.bounds) :
+        localenv[s] = x isa MatrixTerm ? MatrixTerm("data.v$j", x.rows, x.cols, x.julia_type, nothing) :
+                      x.mapped ? Term("data.v$j", x.element, nothing, x.bounds) :
                       formal_arg(ctx, inner, x, "data.v$j")
         push!(fields, "v$j = a$j")
     end
-    x = expr!(inner, term, localenv, mod, captures)
+    if active === nothing
+        x = expr!(inner, term, localenv, mod, captures)
+    else
+        # In an arm each term is as lazy as the arm. Lanes are the first
+        # dimension of the known values, terms the second.
+        lanes(v) = v isa AbstractVector ? reshape(v, :, 1) : v
+        know!(inner, localenv[counter], reshape(first(ids.bounds):last(ids.bounds), 1, :))
+        foreach((s, a) -> moving(a) && know!(inner, localenv[s], lanes(known(ctx, a))), vars, args)
+        push!(args, active)
+        push!(fields, "active = a$(length(args))")
+        on = Term("data.active", Bool)
+        know!(inner, on, lanes(known(ctx, active)))
+        n = axis(x for x in (start, args...) if moving(x))
+        x = branch!(inner, term, localenv, mod, captures, on)
+    end
     x isa Term && x.n === nothing && x.element === Float64 || unsupported("non-real summand")
     name = "$(ctx.name)_fold$(length(ctx.definitions)+1)"
-    params = join(["init", "ids", ("a$j" for j in eachindex(vars))...], ", ")
+    params = join(["init", "ids", ("a$j" for j in eachindex(args))...], ", ")
     data = isempty(fields) ? "0" : "record($(join(fields, ", ")))"
     push!(ctx.definitions, "$(name)_step(acc, i, data) = acc + $x")
     push!(ctx.definitions, "$name($params) = scan($(name)_step, init, ids, $data)[lengthof(ids)]")
-    actual(x) = n !== nothing && x.n !== nothing && !x.mapped ? "[$x]" : x.code
+    actual(x) = n !== nothing && !moving(x) && (x isa MatrixTerm || x.n !== nothing) ? "[$x]" : x.code
     inputs = join(actual.((start, ids, args...)), ", ")
     code = n === nothing ? "$name($inputs)" : "broadcast($name, $inputs)"
     Term(code, Float64, n, nothing, n !== nothing)

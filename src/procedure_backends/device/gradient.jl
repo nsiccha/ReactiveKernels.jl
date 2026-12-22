@@ -1,0 +1,60 @@
+# A derivative taken where it is called, inside the kernel.
+
+using ..EnzymeCore: Active, Const, Duplicated, ReverseWithPrimal, autodiff_deferred
+
+"""
+    DeviceGradient(density, data...)
+
+An open call that gives the value of `density(q, data...)` and its gradient in
+`q`, taken by Enzyme inside the device form. `density` is ordinary array code
+with one number as its value, or a prepared kernel with one input left, `q`,
+and one number wanted; its bound data are shared by all slots. Load Enzyme to
+run it.
+
+`data` are arrays that all slots share, and the derivative takes them as
+constants. Give every array the density reads this way. An array of an arena
+that the density closed over would be wrong: its memory is that of the values
+that carry derivatives, and Enzyme would be told that it carries none.
+
+The method needs storage for derivatives, the `shadows` of a
+[`DeviceMethod`](@ref). Without it the call is a failure of its slot. A density
+without temporary arrays allocates nothing. For one with temporary arrays
+Enzyme saves numbers in memory it allocates, which is slow on a GPU.
+"""
+struct DeviceGradient{F,A<:Tuple}
+    density::F
+    data::A
+end
+DeviceGradient(density, data...) = DeviceGradient(density, data)
+
+# The arena of the derivatives: the same places in the other buffers, with its
+# own counters beside those of the values.
+@inline function _shadow(a::Arena{B,C}) where {B<:Tuple,C<:OwnCounters}
+    n = a.counters.n
+    counters = C(a.counters.at + sizeof(Int) * n, n)
+    for k in 1:n
+        _number!(counters.at, k, _count(a, k))
+    end
+    Arena(a.shadows, counters, a.slot, a.slots, a.shadows)
+end
+# The shared arrays get the arena of `q` inside the derivative: what the density
+# makes from data and parameters carries derivatives.
+@inline _with_data(density::F, q, data...) where {F} = @inline called(q.arena, density, q, map(d -> SharedArray(q.arena, d), data)...)
+moved(to, c::DeviceGradient) = DeviceGradient(moved(to, c.density), moved(to, c.data))
+@inline function (c::DeviceGradient)(q::ArenaArray{T}) where {T}
+    arena = q.arena
+    g = allocate(arena, T, q.dims)
+    # Without storage for the derivatives this is a failure, not a wrong gradient.
+    map(length, arena.shadows) == map(length, arena.buffers) || fail!(arena, OUT_OF_STORAGE)
+    top = mark(arena)
+    status(arena) == 0 || return (zero(T), g)
+    dq = ArenaArray{T}(_shadow(arena), q.before, q.dims)
+    _, value = autodiff_deferred(ReverseWithPrimal, Const(_with_data), Active, Const(c.density), Duplicated(q, dq), map(Const, c.data)...)
+    # The density's own arrays are done with, and their derivatives are zero again.
+    compact(arena, top, ())
+    for i in 1:length(q)
+        _write!(g, _read(dq, i), i)
+        _write!(dq, zero(T), i)
+    end
+    (value, g)
+end

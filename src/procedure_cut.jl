@@ -144,10 +144,10 @@ end
 
 # A counted loop around a cut call keeps its count and the number of the pass
 # it is in. It is entered when steps run, or when the call to continue is
-# inside it; then it starts in the pass it was left in.
+# inside it; then it starts in the pass it was left in. A loop that is itself
+# left early ends a pass for either reason, and begins none while its own
+# `until` holds, except the pass that is continued.
 function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
-    s.until === nothing && s.next === nothing || _cut_refuse(x,
-        "`", _step_label(s), "` is around a call and is itself left early")
     s.independent && _cut_refuse(x, "`", _step_label(s), "` is around a call; cut before batching")
     count = _saved!(x, run, s, s.count, :count)
     pass = _fresh!(x, :pass, type_of(x.procedure, s.count))
@@ -155,9 +155,17 @@ function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
     _inside!(x) do enter
         push!(run, Literal(enter, true))
         flush()
-        loop = Repeat(count, _cut_block(x, s.body); index = s.index, first = pass, until = x.waiting, next = pass)
-        push!(out, If(enter, Step[Literal(enter, false), loop]))
+        body, before, leave = _cut_block(x, s.body), Step[Literal(enter, false)], x.waiting
+        if s.until !== nothing
+            leave = _fresh!(x, :leave, Bool)
+            own = If(x.running, Step[Assign([leave], [s.until])])
+            append!(before, (Literal(leave, false), own))
+            append!(body, (Assign([leave], [x.waiting]), own))
+        end
+        push!(out, If(enter, [before; Repeat(count, body; index = s.index, first = pass, until = leave, next = pass)]))
     end
+    s.next === nothing || push!(run, Assign([s.next], [pass]))
+    nothing
 end
 
 # A `while` around a cut call: when the call to continue is inside it, the
@@ -195,10 +203,9 @@ See [`Cut`](@ref) for what it takes and returns, and [`run_cut`](@ref) for a
 driver.
 
 Calls in branches and loops are cut where they stand, any number of them.
-Refused: a call in the test of a `while`, a mapped call, and a loop around a
-call that is itself left early. Cut before [`update_in_place`](@ref): a
-procedure that already says where storage is reused is refused, because the
-cut changes which names share storage.
+Refused: a call in the test of a `while` and a mapped call. Cut before
+[`update_in_place`](@ref): a procedure that already says where storage is
+reused is refused, because the cut changes which names share storage.
 """
 function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
     found = [c for c in externals(p) if c.name === name]
@@ -259,6 +266,13 @@ makes the call that was cut. `blank(T)` gives the value to pass, on the first
 entry, for a value of type `T` that the procedure keeps between entries.
 """
 function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
+    values = drive!(enter, c, supply, first_values(c, arguments, blank))
+    results = Tuple(values[n] for n in c.results)
+    length(results) == 1 ? only(results) : NamedTuple{Tuple(c.result_names)}(results)
+end
+
+# What a cut procedure takes on its first entry, by name.
+function first_values(c::Cut, arguments::Tuple, blank = blank_value)
     q = c.procedure
     length(arguments) == length(c.inputs) || throw(ArgumentError(
         "procedure `$(q.name)` continues a procedure of $(length(c.inputs)) arguments, not $(length(arguments))"))
@@ -267,13 +281,16 @@ function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
         haskey(values, n) || (values[n] = blank(type_of(q, n)))
     end
     values[c.phase] = 1
+    values
+end
+
+# Enter a cut procedure until it has finished, and make its calls between.
+function drive!(enter, c::Cut, supply, values::Dict{Symbol,Any})
+    q = c.procedure
     while true
         returned = enter((values[n] for n in q.inputs)...)
         foreach((n, v) -> values[n] = v, q.outputs, length(q.outputs) == 1 ? (returned,) : Tuple(returned))
-        if values[c.phase] == c.finished
-            results = Tuple(values[n] for n in c.results)
-            return length(results) == 1 ? only(results) : NamedTuple{Tuple(c.result_names)}(results)
-        end
+        values[c.phase] == c.finished && return values
         supplied = supply((values[n] for n in c.request)...)
         foreach((n, v) -> values[n] = v, c.supplied, length(c.supplied) == 1 ? (supplied,) : Tuple(supplied))
     end

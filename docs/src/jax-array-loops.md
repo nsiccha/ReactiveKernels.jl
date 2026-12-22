@@ -77,6 +77,15 @@ The emitter keeps the loop in order if it cannot prove independence.
 Reading an output inside the loop, sharing its storage before the loop,
 or carrying a running total prevents this transformation.
 
+## Random fills
+
+`random_uniforms`, `random_normals` and `random_gammas` are comprehensions
+over their counters, so since 0.2.244 the emitted fill is one `jax.vmap` and
+a GPU computes the draws together. Earlier versions ran one loop step per
+draw. A gamma fill repeats its rejection step until the last draw is
+accepted. For a large batch on a single CPU core that can take longer than
+drawing one after another.
+
 ## Joining arrays inside a plate
 
 Since 0.2.6, `vcat(x, y)` or `[x; t; y]` joins a cell's ragged rows, numbers

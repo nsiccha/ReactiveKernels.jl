@@ -165,7 +165,8 @@ select `row.total` in a plate.
 
 Standalone scans accept a nonempty `Float64` prefix, scalar carry and one
 real output. Read `earlier[h+t-k]` for `1 ≤ k ≤ h`, or weight available
-lags. Slicing omits the prefix.
+lags. Slicing omits the prefix. Other proven positions are described in
+[several series in one history](flatppl-branches.md#Several-series-in-one-history).
 
 ```@example flatppl
 @kernel renewal(w, x, past) = begin
@@ -211,51 +212,10 @@ Typed calls check even unused arguments. Mapped columns supply elements.
 Inlined `let` blocks retain checks and local names. Typed locals disallow
 implicit conversions.
 
-## Guard a density
+## Branches
 
-Keep support checks in the kernel, as in this exponential log density.
-
-```@example flatppl
-@kernel exponential_score(x, scale) = begin
-    log_scale = log(scale)
-    score = x < 0 ? -Inf : -log_scale - x / scale
-end
-score = ReactiveKernels.flatppl_source(exponential_score, (x=0.0, scale=2.0))
-print(score)
-```
-
-In scalar code and plate cells, nest branches and combine flags or
-real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
-Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
-`expm1`, `tanh`, `sin`, `cos`, `abs` and binary `min`.
-
-FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
-RK gives the unused logarithm a positive input, keeping its derivative
-finite at zero. Supply valid arguments on the selected path.
-
-An arm can call a kernel or Julia helper and assign locals first. Assign
-each once and read it only there. RK protects every operation.
-
-```@example flatppl
-@kernel gaussian(x::Float64, mean::Float64, sd::Float64) = begin
-    z::Float64 = (x - mean) / sd
-    value::Float64 = -0.5 * log(2π) - log(sd) - 0.5 * z^2
-    return value
-end
-@kernel pointwise(x, mean, sd) = begin
-    value = plate(x, mean) do xi, mi
-        sd > 0 ? gaussian(xi, mi, sd) : -Inf
-    end
-end
-data = (x=[0.1, 0.2], mean=[0.0, 0.5], sd=0.7)
-guarded = ReactiveKernels.flatppl_source(pointwise, data; name=:guarded)
-@assert guarded.dims == (2,)
-print(guarded)
-```
-
-RK checks the called kernel's argument types for either selection.
-Only the moving sum above recognizes guarded array reads. Recursion and
-empty scans remain unsupported.
+Branches can guard a density or an array read.
+See [FlatPPL branches and guarded reads](flatppl-branches.md).
 
 ## Vectors within a cell
 
