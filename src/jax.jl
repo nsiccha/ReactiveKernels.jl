@@ -1329,16 +1329,18 @@ function _jax_with_float_type(f, float_type)
     task_local_storage(f, _JAX_FLOAT_TYPE_KEY, float_type)
 end
 
-# `jax_source`'s `runtime_checks`: how the functions `rejecting` names report a
-# failed runtime check. `:raise` calls the host to raise, as the native program
-# throws (`_JAX_CHECK`); `:nan` answers NaN in the function's value, with no
-# host callback (`_JAX_IN_BAND`). A compiled program with any host callback
-# runs every call through JAX's Python dispatch path instead of its C++ one.
+# `jax_source`'s `runtime_checks`: how a failed runtime check is reported.
+# `:raise` calls the host to raise, as the native program throws
+# (`_JAX_CHECK`); `:nan` answers NaN in the value of the functions `rejecting`
+# names, with no host callback (`_JAX_IN_BAND`); `:checkify` leaves it to the
+# caller's `checkify` in every function (`_JAX_CARRYING`). A compiled program
+# with any host callback runs every call through JAX's Python dispatch path
+# instead of its C++ one.
 const _JAX_RUNTIME_CHECKS_KEY = :reactivekernels_jax_runtime_checks
 _jax_runtime_checks() = get(task_local_storage(), _JAX_RUNTIME_CHECKS_KEY, :raise)::Symbol
 function _jax_with_runtime_checks(f, runtime_checks)
-    runtime_checks === :raise || runtime_checks === :nan || throw(ArgumentError(
-        "jax_source: `runtime_checks` is `:raise` or `:nan`; got `$(repr(runtime_checks))`"))
+    runtime_checks in (:raise, :nan, :checkify) || throw(ArgumentError(
+        "jax_source: `runtime_checks` is `:raise`, `:nan` or `:checkify`; got `$(repr(runtime_checks))`"))
     task_local_storage(f, _JAX_RUNTIME_CHECKS_KEY, runtime_checks)
 end
 
@@ -5082,9 +5084,8 @@ def _rk_check(valid: ArrayLike, message: str) -> None:
     # that fail the check, unless a numerical failure came first.
     checkify.check(_rk_all_cells(jnp.all(jnp.asarray(valid))), _rk_checkify_message(message))
 """
-# The module functions of a module that has a `_rk_reject`, around the
-# function computing their value.
-const _JAX_CHECKIFIED = """
+# What such a module needs of the JAX it is imported with.
+const _JAX_CHECKIFY_NEEDED = """
 if not hasattr(checkify.Error, "has_error"):
     # A JAX release's checkify differentiates a custom_vjp (every diffrax
     # solve) wrongly or not at all after a check, and has no has_error.
@@ -5093,8 +5094,10 @@ if not hasattr(checkify.Error, "has_error"):
         "a JAX whose checkify has Error.has_error and differentiates custom_jvp and "
         "custom_vjp after a check (branch jax-v0.12.1-fleet-repairs of "
         "https://github.com/nsiccha/jax)")
-
-
+"""
+# The module functions of a module that has a `_rk_reject`, around the
+# function computing their value.
+const _JAX_CHECKIFIED = _JAX_CHECKIFY_NEEDED * "\n\n" * """
 def _rk_raise_unless_rejected(error):
     # Raises the first failed check (of each mapped lane), unless it is a
     # numerical failure, where the value is -inf.
@@ -5123,6 +5126,16 @@ def _rk_raising(f, /, *args, **kwargs):
     jax.debug.callback(throw, error)
     return value
 """
+# Shared by `_rk_in_band` (`_JAX_IN_BAND`) and `_rk_carrying_rejecting`
+# (`_JAX_CARRYING`), after `_JAX_FIRST_FAILURE`.
+const _JAX_FIRST_REJECTS = """
+def _rk_first_failure_rejects(error):
+    # Whether the first failed check is a numerical failure (_rk_reject).
+    rejections = [code for code, e in _rk_failure_kinds(error) if _rk_is_rejection(e)]
+    if not rejections:
+        return False
+    return jnp.isin(_rk_first_failure(error), jnp.asarray(rejections, dtype=jnp.int32))
+"""
 # The functions `rejecting` names in a `runtime_checks = :nan` module
 # (`_rk_in_band`), after `_JAX_CHECKIFIED`: their value carries a failed check
 # as NaN, and nothing calls the host, so a jitted call of one keeps JAX's C++
@@ -5133,15 +5146,7 @@ def _rk_raising(f, /, *args, **kwargs):
 # checkify records each code's exception in the error's static metadata. No
 # public checkify accessor reads it or the failing code inside a traced
 # function, so `_JAX_FIRST_FAILURE` reads the error's fields.
-const _JAX_IN_BAND = """
-def _rk_first_failure_rejects(error):
-    # Whether the first failed check is a numerical failure (_rk_reject).
-    rejections = [code for code, e in _rk_failure_kinds(error) if _rk_is_rejection(e)]
-    if not rejections:
-        return False
-    return jnp.isin(_rk_first_failure(error), jnp.asarray(rejections, dtype=jnp.int32))
-
-
+const _JAX_IN_BAND = _JAX_FIRST_REJECTS * "\n\n" * """
 def _rk_in_band(f, /, *args, **kwargs):
     # f's value: NaN where a runtime check fails, -inf where a numerical method
     # failed first (runtime_checks = :nan). No host callback, except under
@@ -5189,6 +5194,34 @@ def _rk_checked_gradient(f):
             _RK_DIAGNOSING.reset(token)
         return value, grad, jnp.where(status != 0, status, _rk_status(error))
     return evaluate
+"""
+# The module functions of a `runtime_checks = :checkify` module that runs a
+# check. A caller's `jax.vmap` runs both arms of its own `jax.lax.cond` and
+# the finished lanes of its `jax.lax.while_loop`, and no callback can tell
+# (`_JAX_CHECK`). A `checkify` check is a value there, which JAX selects with
+# the arm's other results, where the caller's `checkify` is inside the `vmap`.
+# Each function collects its own checks and fails once: checkify around a
+# caller's gradient drops a check inside a `scan` body, and a check of a
+# plate's cells is reduced first, as in `_rk_in_band`.
+const _JAX_CARRYING = """
+def _rk_carrying(f, /, *args, **kwargs):
+    # f's value. Its first failed check, a numerical failure too, fails a
+    # checkify check of the calling program (runtime_checks = :checkify).
+    error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
+    checkify.check_error(error)
+    return value
+"""
+const _JAX_CARRYING_REJECTING = """
+from dataclasses import replace as _rk_replace
+
+
+def _rk_carrying_rejecting(f, /, *args, **kwargs):
+    # As _rk_carrying, but -inf where a numerical method failed first.
+    error, value = checkify.checkify(lambda: _rk_traced(f, *args, **kwargs))()
+    rejected = _rk_first_failure_rejects(error)
+    checkify.check_error(_rk_replace(error, _pred={
+        effect: failed & jnp.logical_not(rejected) for effect, failed in error._pred.items()}))
+    return jnp.where(rejected, -jnp.inf, value)
 """
 const _JAX_UNCHECKED_GRADIENT = """
 def _rk_checked_gradient(f):
@@ -5250,9 +5283,9 @@ def explain(f, /, *args, **kwargs):
 """
 _jax_rejects(mod) = haskey(mod.helper_names, (:helper, "_rk_reject"))
 # Whether the module's functions run through `checkify` (`_JAX_CHECKIFIED`):
-# it has a numerical failure, or `runtime_checks = :nan` and a runtime check.
+# it has a numerical failure, or a runtime check that does not call the host.
 _jax_checkified(mod) = _jax_rejects(mod) ||
-    _jax_runtime_checks() === :nan && haskey(mod.helper_names, (:helper, "_rk_check"))
+    _jax_runtime_checks() !== :raise && haskey(mod.helper_names, (:helper, "_rk_check"))
 
 # A check of `valid` (`nothing`: a throw, which no value passes) where the
 # code runs: it holds where any data-dependent condition the code runs under
@@ -14178,11 +14211,23 @@ gradient and an Int32 status. Positive identifies an ordinary check for
 numerical rejection, and zero means no failed check. This mode reserves
 these three names and requires at least one entry in `rejecting`.
 
-Both modes need a JAX with `checkify.Error.has_error` and the checkify
+Set `runtime_checks = :checkify` where your own JAX program calls module
+functions inside `jax.lax.cond` or `jax.lax.while_loop` and maps over chains.
+`jax.vmap` runs both arms of such a `cond`, and a callback then raises for a
+chain that does not take the arm. In this mode a failed check of any module
+function is a `jax.experimental.checkify` check of the calling program: map
+`error, out = jax.vmap(checkify.checkify(step))(states)`, with `checkify`
+inside the `vmap`, and call `error.throw()` on the host after the compiled
+call. JAX refuses to compile a call without `checkify`; an eager call raises.
+The functions `rejecting` names still answer `-inf` at a numerical failure.
+`bind_gradient` wraps each chain itself and raises.
+
+Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
-`checkify` (numerical failures or device checks in `:nan` mode). Branch
-`jax-v0.12.1-fleet-repairs` of `https://github.com/nsiccha/jax` provides
-them. The module checks for `has_error` on import. See also
+`checkify` (numerical failures, or a runtime check in another mode than
+`:raise`). Branch `jax-v0.12.1-fleet-repairs` of
+`https://github.com/nsiccha/jax` provides them. The module checks for
+`has_error` on import. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
 Other host callbacks are unaffected, including diffrax's Equinox runtime
 errors and the Float32 ODE tolerance warning.
@@ -14762,7 +14807,7 @@ function _jax_module_text!(mod::_JaxModule, plans, types, constants, docstring::
         any(b -> occursin("scipy.linalg.", b), [mod.helpers; bodies]) &&
             (header = "import scipy.linalg\n" * header)
     end
-    if _jax_rejects(mod) || _jax_runtime_checks() === :nan
+    if _jax_checkified(mod) || _jax_runtime_checks() === :nan
         header = "from contextvars import ContextVar as _ContextVar\n" * header
     end
     push!(lines, header)
@@ -15183,9 +15228,10 @@ end
 # has a numerical failure (`_rk_reject`), its value is `checkify`'s of the
 # function `target` computing it, `-inf` where the failure happens for a
 # function `rejecting` names (`_rk_rejecting`), else raising there
-# (`_rk_raising`). `lines` is the function's own text (`def` line, docstring,
-# body) and `target` empty, or `lines` is its `def` line and docstring and
-# `target(args...)` its value.
+# (`_rk_raising`), or failing the caller's `checkify` (`_rk_carrying`,
+# `_rk_carrying_rejecting`). `lines` is the function's own text (`def` line,
+# docstring, body) and `target` empty, or `lines` is its `def` line and
+# docstring and `target(args...)` its value.
 struct _JaxEntry
     fname::Symbol
     lines::Vector{String}
@@ -15198,8 +15244,19 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
         return join([e.lines[1:2]; "    return " * e.target * "(" * join(e.args, ", ") * ")"], "\n")
     end
     _jax_rejects(mod) || _jax_module_helper!(mod, "_rk_checkify_message", _JAX_CHECKIFY_BASE)
-    _jax_module_helper!(mod, "_rk_rejecting", _JAX_CHECKIFIED)
+    carrying = _jax_runtime_checks() === :checkify
     in_band = _jax_runtime_checks() === :nan
+    if carrying
+        _jax_module_helper!(mod, "_rk_checkify_needed", _JAX_CHECKIFY_NEEDED)
+        if !isempty(rejecting)
+            _jax_module_helper!(mod, "_rk_first_failure", _JAX_FIRST_FAILURE)
+            _jax_module_helper!(mod, "_rk_first_failure_rejects", _JAX_FIRST_REJECTS)
+        end
+        _jax_module_helper!(mod, "_rk_carrying", isempty(rejecting) ? _JAX_CARRYING :
+            _JAX_CARRYING * "\n\n" * _JAX_CARRYING_REJECTING)
+    else
+        _jax_module_helper!(mod, "_rk_rejecting", _JAX_CHECKIFIED)
+    end
     if in_band
         _jax_module_helper!(mod, "_rk_first_failure", _JAX_FIRST_FAILURE)
         _jax_module_helper!(mod, "_rk_in_band", _JAX_IN_BAND)
@@ -15213,7 +15270,9 @@ function _jax_entry_text(mod, e::_JaxEntry, rejecting)
         target = _jax_private_identifier(mod.used, name)
         body = [join(["def " * target * chopprefix(lines[1], "def " * name); lines[3:end]], "\n"), "", ""]
     end
-    via = e.fname in rejecting ? (in_band ? "_rk_in_band" : "_rk_rejecting") : "_rk_raising"
+    via = e.fname in rejecting ?
+        (carrying ? "_rk_carrying_rejecting" : in_band ? "_rk_in_band" : "_rk_rejecting") :
+        (carrying ? "_rk_carrying" : "_rk_raising")
     join([body; lines[1:2]; "    return " * via * "(" * join([target; e.args], ", ") * ")"], "\n")
 end
 
