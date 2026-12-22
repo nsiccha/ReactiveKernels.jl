@@ -107,11 +107,12 @@ end
     groups = [x, Float64[], [-0.3]]
     @test RK.prepare(totals)(groups) == [1.0, 0.0, -0.3]
     @test RK.flatppl_segments(groups) ==
-          (values=[0.25, 0.75, 0.0, -0.3], starts=[1, 0, 1, 1], ends=[2, 3, 4])
+          (values=[0.25, 0.75, 0.0, -0.3], starts=[1, 0, 2, 1], ends=[2, 3, 4])
     emit(values) = RK.flatppl_source(totals, (x=values,))
     src = emit(groups)
     @test src.dims == (3,)
     @test count("scan(", src.text) == 1
+    @test occursin("ifelse(data.starts[i] == 0, state, 0.0)", src.text)
     @test src.text == emit(fill(Float64[], 17)).text == emit([sin.(1:100)]).text
     @test_throws "empty outer column" emit(Vector{Float64}[])
 end
@@ -846,6 +847,22 @@ end
     end
 end
 
+@kernel widths(z, offsets, pick) = begin
+    blocks = ranges(offsets)
+    y = plate(pick) do j
+        length(view(z, blocks[j]))
+    end
+end
+
+@testset "Selected block widths use both offsets, even for an empty block" begin
+    d = (z=ones(5), offsets=[0,2,2,5], pick=[3,2,1,3])
+    src = RK.flatppl_source(widths, d; want=:y)
+    @test endswith(src.text, "(port2[port3 .+ 1] .- port2[port3])")
+    @test src.dims == (4,)
+    @test RK.prepare(widths; want=:y)(values(d)...) == [3,0,2,3]
+    @test RK.flatppl_source(widths, (; d..., pick=[1]); want=:y).text == src.text
+end
+
 @testset "Local indices and ragged inner plates" begin
     packed = RK.flatppl_segments([[1, 2, 1], [1]])
     @test packed == (values=[1, 2, 1, 1], starts=[1, 0, 0, 1], ends=[3, 4], cells=[1, 1, 1, 2])
@@ -1218,6 +1235,21 @@ end
         z[g]
     end
 end
+@kernel counts(groups) = begin
+    y = plate(groups) do g
+        length(g)
+    end
+end
+@kernel gathered_counts(z, groups) = begin
+    y = plate(groups) do g
+        length(z[g])
+    end
+end
+@kernel product_counts(groups) = begin
+    y = plate(groups) do g
+        length(g .* g)
+    end
+end
 @kernel totals(z, groups) = begin
     y = plate(groups) do g
         sum(z[g])
@@ -1230,6 +1262,32 @@ end
 end
 
 emit(spec, data) = RK.flatppl_source(spec, data; want=:y, name=:predict)
+
+@testset "A cell length counts entries, including repeats and excluding padding" begin
+    groups = [[2,2,1], [1], [1,2]]
+    z = [0.0, 0.5]
+    for (spec, data, port) in ((counts, (; groups), "port1"),
+                               (gathered_counts, (; z, groups), "port2"))
+        src = emit(spec, data)
+        @test src.dims == (3,)
+        @test endswith(src.text, "($port.ends .- cat([0], $port.ends)[indicesof($port.ends)])")
+        @test RK.prepare(spec; want=:y)(values(data)...) == [3,1,2]
+        @test emit(spec, (; data..., groups=fill([1,1], 500))).text == src.text
+    end
+    @test_throws "outside shared vector" emit(gathered_counts, (; z, groups=[[3]]))
+    reals = [Float64[], [0.0], [1.0,2.0], Float64[], Float64[]]
+    packed = RK.flatppl_segments(reals)
+    @test packed.starts[packed.ends] == [2,1,0,2,2]
+    @test ifelse.(packed.starts[packed.ends] .== 2, 0, diff([0; packed.ends])) == length.(reals)
+    for spec in (counts, product_counts)
+        src = emit(spec, (groups=reals,))
+        @test src.dims == (5,)
+        @test occursin("ifelse.(port1.starts[port1.ends] .== 2, 0,", src.text)
+        @test RK.prepare(spec; want=:y)(reals) == [0,1,2,0,0]
+        @test emit(spec, (groups=[Float64[]],)).text == src.text
+        @test emit(spec, (groups=[ones(501)],)).text == src.text
+    end
+end
 
 @testset "Matrix row sums retain their axis until vec" begin
     A = [1.0 2.0; -3.0 5.0; 7.0 -3.0]
@@ -1395,6 +1453,12 @@ using ReactiveKernels: @kernel, plate
 end
 @kernel chosen(A, rows, k) = y = A[rows, k]
 @kernel explicit(A, rows, k) = y = getindex(A, rows, k)
+@kernel bycolumn(A, rows, k) = begin
+    y = plate(k) do j
+        A[rows, j]
+    end
+end
+@kernel packed_row(x, m, n, g) = y = reshape(x, m, n)[2, g]
 @kernel byrow(A, rows, k) = begin
     y = plate(rows) do i
         A[i, k]
@@ -1436,6 +1500,31 @@ emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
     @test_throws ArgumentError emit(chosen, (; A, rows, k=[1]))
 end
 
+@testset "Column positions in one matrix row" begin
+    A = [0.2 0.1 0.9; -0.3 0.5 -0.4]
+    k = [3,1,3,2]
+    for spec in (chosen, explicit, bycolumn)
+        src = emit(spec, (; A, rows=2, k))
+        @test endswith(src.text, "port1[port2, :][port3]")
+        @test src.dims == size(k)
+        @test RK.prepare(spec; want=:y)(A, 2, k) == A[2,k]
+        for g in ([1], repeat(k, 100))
+            other = emit(spec, (A=ones(3,5), rows=1, k=g))
+            @test other.text == src.text
+            @test other.dims == size(g)
+        end
+        for r in (0,3)
+            @test_throws "row index outside" emit(spec, (; A, rows=r, k))
+        end
+        for bad in ([0,1],[4,2])
+            @test_throws "index outside" emit(spec, (; A, rows=1, k=bad))
+        end
+    end
+    d = (x=vec(A), m=2, n=3, g=k)
+    @test endswith(emit(packed_row, d).text, "colstack(splitblocks(port1, port2))[2, :][port4]")
+    @test RK.prepare(packed_row)(values(d)...) == A[2,k]
+end
+
 @testset "Unary plus on a mapped real preserves each value" begin
     for x in ([-0.0], [-0.5, 0.4], ones(501))
         src = emit(endpoint, (; x))
@@ -1461,6 +1550,11 @@ end
 @kernel inferred(phi, r, v1, v2) = begin
     y = [1.0, 0.5 * sqrt(phi[1] * r / v1), 0.5 * sqrt(phi[2] * r / v2)]
 end
+@kernel constructed(phi, r, v1, v2) = begin
+    y = Base.vect(1.0, 0.5 * sqrt(phi[1] * r / v1), 0.5 * sqrt(phi[2] * r / v2))
+end
+@kernel prefix(x) = y = cumsum(x)
+@kernel selected_prefix(x, g) = y = cumsum(vcat(0.0, x))[g]
 @kernel standardize(a, b, x) = y = x ./ Core.Float64[a, b]
 @kernel pick(a, b, i) = y = Float64[a, b, a][i]
 @kernel one_real(a) = y = Float64[a]
@@ -1483,7 +1577,7 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
     @test typed.constants == ["f_c1"=>1.0, "f_c2"=>0.5, "f_c3"=>0.5]
     @test endswith(typed.text, "[bound.f_c1, (bound.f_c2 * sqrt(((port1[1] * port2) / port3))), " *
                               "(bound.f_c3 * sqrt(((port1[2] * port2) / port4)))]")
-    for spec in (scales, inferred)
+    for spec in (scales, inferred, constructed)
         for d in (args, (; phi=[0.6, 0.4], r=0.28, v1=1.5, v2=0.83))
             src = emit(spec, d)
             @test src.text == typed.text
@@ -1510,6 +1604,22 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
     @test_throws ArgumentError emit(nested, (a=1.0,b=2))
     @test_throws ArgumentError emit(one_real, (a=2,))
     @test_throws ArgumentError emit(perrow, (z=[1.0,2.0],))
+end
+
+@testset "A cumulative sum keeps the operand's axis" begin
+    @test_throws "cumsum requires a real vector" emit(prefix, (x=[1, 2],))
+    for x in ([0.7], [0.2,-0.5,0.3], sin.(1:600))
+        src = emit(prefix, (; x))
+        @test src.text == "f(port1) = cumsum(port1)"
+        @test src.dims == size(x)
+        @test RK.prepare(prefix)(x) == cumsum(x)
+        g = [length(x)+1,1,2,2]
+        cut = emit(selected_prefix, (; x, g))
+        @test endswith(cut.text, "cumsum(cat([bound.f_c1], port1))[port2]")
+        @test cut.dims == size(g)
+        @test RK.prepare(selected_prefix)(x, g) == cumsum([0.0; x])[g]
+        @test_throws "index outside" emit(selected_prefix, (; x, g=[length(x)+2]))
+    end
 end
 
 end
