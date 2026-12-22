@@ -594,6 +594,20 @@ end
     end
     out[1, :] .+ out[2, :]
 end
+@traceable function whole_columns(a, x)
+    out = zeros(3, length(x))
+    for j in 1:length(x)
+        out[:, j] = [a, x[j], a * x[j]]
+    end
+    vec(sum(out; dims = 1))
+end
+@traceable function inner_functions(a, x)
+    out = zeros(length(x))
+    for i in 1:length(x)
+        out[i] = sum(v -> a * v * x[i], x) + sum(a * x[k] for k in 1:length(x))
+    end
+    out
+end
 # The array layout of a sampler's random draws: an outer loop over the last
 # index, an inner loop over the first for each array.
 @traceable function draws(a, x)
@@ -661,6 +675,13 @@ end
     fills!(out, a, x)
     out
 end
+@traceable function linear_index(a, x)
+    out = zeros(length(x), 2)
+    for i in 1:length(x)
+        out[i] = a * x[i]
+    end
+    vec(sum(out; dims = 2))
+end
 @traceable function two_positions(a, x)
     out = zeros(length(x), length(x))
     for i in 1:length(x)
@@ -714,8 +735,10 @@ end
     halving = sum(IndependentSteps.halving(a, x))
     table = sum(IndependentSteps.table(a, x))
     work_columns = sum(IndependentSteps.work_columns(a, x))
+    whole_columns = sum(IndependentSteps.whole_columns(a, x))
+    inner_functions = sum(IndependentSteps.inner_functions(a, x))
     draws = sum(IndependentSteps.draws(a, x))
-    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, draws
+    return squares, some_entries, numbered_entries, flags, halving, table, work_columns, whole_columns, inner_functions, draws
 end
 @kernel function ordered_steps(a::Float64, x::Vector{Float64})
     reads_output = sum(OrderedSteps.reads_output(a, x))
@@ -726,6 +749,10 @@ end
     two_positions = sum(OrderedSteps.two_positions(a, x))
     return reads_output, shares_storage, running_total, leaves_early, writes_argument, two_positions
 end
+@kernel function linear_index_total(a::Float64, x::Vector{Float64})
+    total = sum(OrderedSteps.linear_index(a, x))
+    return total
+end
 @kernel function checked_steps(x::Vector{Float64}, y::Vector{Float64})
     roots_and_logs = sum(CheckedSteps.roots_and_logs(x, y))
     root_columns = sum(CheckedSteps.root_columns(x, y))
@@ -735,7 +762,8 @@ end
 end
 
 const STEP_NAMES = (
-    independent = (:squares, :some_entries, :numbered_entries, :flags, :halving, :table, :work_columns, :draws),
+    independent = (:squares, :some_entries, :numbered_entries, :flags, :halving, :table, :work_columns, :whole_columns,
+                   :inner_functions, :draws),
     ordered = (:reads_output, :shares_storage, :running_total, :leaves_early, :writes_argument, :two_positions))
 const STEP_DATA = (Float64[], [0.7], [0.4, -1.3, 2.5], collect(range(-1.0, 2.6; length = 11)))
 
@@ -772,6 +800,8 @@ end
         text = string(jax_source(ordered_steps; have, want = name))
         @test !occursin("_rk_mapped_rows(", text)
     end
+    # One index into a matrix is an entry of its first column, not a row.
+    @test !occursin("_rk_mapped_rows(", string(jax_source(linear_index_total; have, want = :total)))
     if rk_jax_available()
         functions(names) = NamedTuple{names}(names)
         output = run_beside("""

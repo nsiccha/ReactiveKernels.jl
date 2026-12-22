@@ -772,7 +772,9 @@ function _jax_row_writes!(ctx, axes::Dict{Symbol,Vector{Int}}, ex, var::Symbol)
     ex isa Symbol && return !haskey(axes, ex)
     ex isa Expr || return true
     ex.head in (:quote, :inert) && return true
-    ex.head in (:break, :continue, :return, :let, :function, :->, :global, :symbolicgoto, :symboliclabel) && return false
+    # An anonymous function that names none of the arrays only computes a value.
+    ex.head === :-> && return !any(A -> _kernel_mentions(ex, A), keys(axes))
+    ex.head in (:break, :continue, :return, :let, :function, :global, :symbolicgoto, :symboliclabel) && return false
     ex.head === :macrocall &&
         return _jax_transparent_macro(ex) && _jax_row_writes!(ctx, axes, last(ex.args), var)
     _jax_shape_query(ctx, ex, n -> haskey(axes, n)) && return true
@@ -782,7 +784,9 @@ function _jax_row_writes!(ctx, axes::Dict{Symbol,Vector{Int}}, ex, var::Symbol)
         lhs === var && return false
         if Meta.isexpr(lhs, :ref) && haskey(axes, first(lhs.args))
             indices, positions = lhs.args[2:end], axes[first(lhs.args)]
-            filter!(k -> k <= length(indices) && indices[k] === var, positions)
+            # One index per axis: `A[i]` of a matrix counts through its columns.
+            length(indices) == ndims(ctx.locals[first(lhs.args)].T) || return false
+            filter!(k -> indices[k] === var, positions)
             isempty(positions) && return false
             # Neither a subscript nor the value may read any of these arrays.
             parts = [indices; rhs]
