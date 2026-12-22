@@ -1,0 +1,12 @@
+order of transforms     procedures  refused  runs  julia
+none                    11          0        40    same
+in place                11          0        40    same
+cut                     14          3        139   same
+cut, in place           14          3        139   same
+batched                 11          0        13    same
+batched, in place       11          0        13    same
+cut, batched            14          3        39    same
+cut, batched, in place  14          3        39    same
+in place, cut           8           9        98    same
+in place, batched       8           3        8     same
+batched, cut            0           17       0     -

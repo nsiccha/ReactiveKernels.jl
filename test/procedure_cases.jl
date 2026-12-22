@@ -44,12 +44,18 @@ sizes_of(values) = map(v -> v isa AbstractArray ? size(v) : (), values)
 
 What `batched(procedure)` takes for the argument lists `lists`, and what it
 must return, given the results of the single runs. Arrays to be filled come
-as zeros of the right size.
+as zeros of the right size. So does an array that is returned with another
+size than it came with: a batch has one array for both, and the one that came
+was a blank that no step read.
 """
 function batch_arguments(p::Procedure, lists, results)
     arguments = Any[length(lists)]
-    append!(arguments, (stacked_items([list[k] for list in lists]) for k in eachindex(p.inputs)))
     expected = [stacked_items([results_of(r)[k] for r in results]) for k in eachindex(p.outputs)]
+    for (k, n) in enumerate(p.inputs)
+        stacked = stacked_items([list[k] for list in lists])
+        j = findfirst(==(n), p.outputs)
+        push!(arguments, j !== nothing && size(stacked) != size(expected[j]) ? zero(expected[j]) : stacked)
+    end
     append!(arguments, (zero(e) for (n, e) in zip(p.outputs, expected) if !(n in p.inputs)))
     arguments, length(expected) == 1 ? only(expected) : NamedTuple{Tuple(p.output_names)}(Tuple(expected))
 end
@@ -150,4 +156,168 @@ const PROCEDURE_CASES = let
             [(true, 1.0)];
             failures = [(false, 1.0) => ErrorSite(:failure, "the step size must be positive")]),
     ]
+end
+
+# --- the shared cases under each order of transforms --------------------------------
+#
+# A transform takes a procedure and returns a procedure, so a transformed case
+# is a case like any other: a procedure, argument lists, and the results that
+# `interpret` gives. A target's test needs no driver of its own. For a cut
+# procedure every entry of a driven run is one argument list; for a batched
+# one, every group of lists of the same sizes is one.
+
+struct Derived
+    procedure::Procedure
+    arguments::Vector{Tuple}
+    expected::Vector{Any}
+end
+
+# A result that the reference holds as reserved and never written may be
+# anything on a target.
+same_value(result, expected) = expected isa Reserved || (result == expected && typeof(result) == typeof(expected))
+same_results(result, expected) = (result isa NamedTuple) == (expected isa NamedTuple) &&
+    length(results_of(result)) == length(results_of(expected)) &&
+    all(map(same_value, results_of(result), results_of(expected)))
+
+# Each returns the derived cases and how many procedures the transform refused.
+# The results are held against the case before the transform as they are made.
+function transformed(::Val{:in_place}, d::Derived)
+    q = update_in_place(d.procedure)
+    for (arguments, expected) in zip(d.arguments, d.expected)
+        interpret(q, arguments...; externals = CASE_FUNCTIONS) == expected ||
+            error("`$(q.name)` updated in place gives other results")
+    end
+    [Derived(q, d.arguments, d.expected)], 0
+end
+
+function transformed(::Val{:cut}, d::Derived)
+    out, refused = Derived[], 0
+    for callee in externals(d.procedure)
+        c = try
+            cut_at(d.procedure, callee.name)
+        catch e
+            e isa ProcedureError || rethrow()
+            refused += 1
+            continue
+        end
+        entries, returned = Tuple[], Any[]
+        enter = function (given...)
+            # A reserved value that comes back is passed on as a blank of its type.
+            arguments = map((n, a) -> a isa Reserved ? blank_value(type_of(c.procedure, n)) : a,
+                Tuple(c.procedure.inputs), given)
+            result = interpret(c.procedure, arguments...; externals = CASE_FUNCTIONS)
+            push!(entries, arguments)
+            push!(returned, result)
+            result
+        end
+        for (arguments, expected) in zip(d.arguments, d.expected)
+            run_cut(enter, c, CASE_FUNCTIONS[callee.name], arguments...) == expected ||
+                error("`$(c.procedure.name)` driven to its end gives other results")
+        end
+        push!(out, Derived(c.procedure, entries, returned))
+    end
+    out, refused
+end
+
+function transformed(::Val{:batched}, d::Derived)
+    b = try
+        batched(d.procedure)
+    catch e
+        e isa ProcedureError || rethrow()
+        return Derived[], 1
+    end
+    # Runs that return a reserved value have nothing to stack there.
+    sizes = Any[any(v -> v isa Reserved, results_of(r)) ? nothing : (sizes_of(a), sizes_of(results_of(r)))
+        for (a, r) in zip(d.arguments, d.expected)]
+    lists, results = Tuple[], Any[]
+    for group in unique(sizes)
+        group === nothing && continue
+        members = findall(==(group), sizes)
+        arguments, expected = batch_arguments(d.procedure, d.arguments[members], d.expected[members])
+        interpret(b, arguments...; externals = CASE_FUNCTIONS) == expected ||
+            error("`$(b.name)` gives other results than its items")
+        push!(lists, Tuple(arguments))
+        push!(results, expected)
+    end
+    [Derived(b, lists, results)], 0
+end
+
+"""
+    TRANSFORM_ORDERS
+
+The orders of transforms that the table of every target has a row for. The
+one order that is meant is cut, then batched, then in place; the last three
+rows are orders that are refused wherever they would matter.
+"""
+const TRANSFORM_ORDERS = [Symbol[], [:in_place], [:cut], [:cut, :in_place], [:batched], [:batched, :in_place],
+    [:cut, :batched], [:cut, :batched, :in_place], [:in_place, :cut], [:in_place, :batched], [:batched, :cut]]
+
+"""
+    derived_cases(order) -> (cases, refused)
+
+The shared cases after the transforms of `order`, and how many procedures a
+transform of the order refused.
+"""
+function derived_cases(order)
+    cases = [Derived(c.procedure, c.arguments,
+        Any[interpret(c.procedure, a...; externals = CASE_FUNCTIONS) for a in c.arguments]) for c in PROCEDURE_CASES]
+    refused = 0
+    for transform in order
+        next = Derived[]
+        for d in cases
+            made, n = transformed(Val(transform), d)
+            append!(next, made)
+            refused += n
+        end
+        cases = next
+    end
+    cases, refused
+end
+
+"""
+    checked_by(run) -> check
+
+The check of a target that prints and runs one procedure at a time.
+`run(procedure)` returns a function of the procedure's arguments, or throws a
+`ProcedureError` when the target does not print the procedure.
+"""
+checked_by(run) = cases -> map(cases) do d
+    f = try
+        run(d.procedure)
+    catch e
+        e isa ProcedureError || rethrow()
+        return nothing
+    end
+    count(k -> !same_results(f(d.arguments[k]...), d.expected[k]), eachindex(d.arguments))
+end
+
+"""
+    transform_table(targets) -> String
+
+The table of transform orders by target. `targets` are `name => check` pairs.
+`check(cases)` is called once, with the derived cases of all orders, so that
+a target can print and build them together. It returns one entry per case:
+the number of its runs that do not give the reference results (compare with
+`same_results`), or `nothing` when the target does not print the procedure.
+"""
+function transform_table(targets)
+    derived = [derived_cases(order) for order in TRANSFORM_ORDERS]
+    cases = reduce(vcat, first.(derived))
+    verdicts = [check(cases) for (_, check) in targets]
+    rows = [["order of transforms", "procedures", "refused", "runs", first.(targets)...]]
+    offset = 0
+    for (order, (made, refused)) in zip(TRANSFORM_ORDERS, derived)
+        range = offset+1:offset+length(made)
+        offset += length(made)
+        cells = map(verdicts) do verdict
+            differing = sum(v -> something(v, 0), verdict[range]; init = 0)
+            unprinted = count(isnothing, verdict[range])
+            isempty(made) ? "-" : differing > 0 ? "$differing runs differ" :
+                unprinted > 0 ? "same, $unprinted not printed" : "same"
+        end
+        push!(rows, [isempty(order) ? "none" : join(replace.(string.(order), "_" => " "), ", "),
+            string(length(made)), string(refused), string(sum(d -> length(d.arguments), made; init = 0)), cells...])
+    end
+    widths = [maximum(length(row[k]) for row in rows) for k in eachindex(rows[1])]
+    join((rstrip(join((rpad(cell, w) for (cell, w) in zip(row, widths)), "  ")) for row in rows), "\n") * "\n"
 end

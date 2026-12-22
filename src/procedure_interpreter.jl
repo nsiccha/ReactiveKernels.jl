@@ -100,7 +100,13 @@ first argument of the function [`julia_function`](@ref) prints.
 """
 callables(p::Procedure; externals = (;)) = Tuple(callable(c, externals) for c in callees(p))
 
-# A reserved value: it may be carried and returned, never read.
+"""
+    Reserved()
+
+What [`interpret`](@ref) holds for a name that was reserved and not written
+yet. It may be passed on and returned, never read: a target is free in what
+it puts there.
+"""
 struct Reserved end
 
 # What the passes of one independent loop did to the arrays the loop hands

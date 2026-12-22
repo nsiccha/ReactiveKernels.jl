@@ -19,7 +19,7 @@ export Procedure, Variable, ProcedureError, ErrorSite,
        Step, Call, Assign, Copy, Literal, Reserve, ReadSlice, ReplaceSlice, Positive,
        If, Repeat, While, Switch, Check, peeled_repeat,
        Callee, External, FunctionCallee, Mapped,
-       callees, externals, callables, interpret, liveness, joined, julia_function,
+       callees, externals, callables, interpret, Reserved, blank_value, liveness, joined, julia_function,
        with_body, update_in_place, slice_copies, cut_at, Cut, run_cut, batched,
        # What a printer reads besides the steps themselves.
        blocks, reads, writes, type_of, callee_name, output_types,
