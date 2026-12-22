@@ -3542,7 +3542,10 @@ end
 function _jax_expr(ctx::_JaxContext, ::Val{:for}, ex)
     # `for j in a, i in b` is the nest of its loops (`_nested_loop_iterations`).
     nest = _nested_loop_iterations(ex)
-    nest === ex || return _jax_expr(ctx, nest)
+    if nest !== ex
+        _jax_respell_source!(ctx, ex, nest)
+        return _jax_expr(ctx, nest)
+    end
     ctx.host === nothing || return _host_for(ctx, ex)
     _jax_device_for(ctx, ex)
 end
@@ -3550,8 +3553,10 @@ end
 function _jax_device_for(ctx, ex, bounds = nothing)
     exited = _jax_break_loop(ctx, ex, bounds)
     exited === nothing || return exited
-    binding, body = ex.args
-    _jax_for(ctx, binding, _jax_continue_body(body), nothing, bounds)
+    binding, authored = ex.args
+    body = _jax_continue_body(authored)
+    body === authored || _jax_respell_source!(ctx, authored, body)
+    _jax_for(ctx, binding, body, nothing, bounds)
 end
 
 function _jax_for(ctx, binding, body, running, bounds)
@@ -3591,16 +3596,17 @@ function _jax_range_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; run
         mapped = _jax_signed_map(ctx, var, body, lo, hi)
         mapped === nothing || return mapped
     end
+    if running === nothing
+        mapped = _jax_mapped_rows(ctx, var, body, lo, hi)
+        mapped === nothing || return mapped
+    end
     _jax_sequential_range(ctx, var, body, lo, hi; running)
 end
 function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; running = nothing)
     exact = ctx.mod.layout === :chains && _jax_padded_stop(lo, hi)
     if !exact
         if _jax_padded_stop(lo, hi)
-            steps = _jax_trip_bound(ctx, lo, hi)
-            mapped = running === nothing ? _jax_mapped_rows(ctx, var, body, lo, hi, steps) : nothing
-            mapped === nothing || return mapped
-            return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
+            return _jax_stepped_for(ctx, var, body, lo, hi, _jax_trip_bound(ctx, lo, hi); running)
         end
         lo, hi, _, steps = _jax_loop_range(ctx, lo, hi; dynamic = true)
         isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
@@ -11266,11 +11272,17 @@ mutable struct _JaxFrame
     private_arrays::Set{Symbol}
     fresh_arrays::Dict{Symbol,Any}
     matrix_reshape_sources::Dict{Symbol,Symbol}
+    # The length of each axis of a fresh array, as its allocation spells it,
+    # and of each slice that a mapped loop's step owns, every spelling known
+    # (`_jax_mapped_rows`).
+    fresh_lengths::Dict{Symbol,Vector{String}}
+    owned_rows::Dict{Symbol,Vector{Vector{String}}}
 end
 _JaxFrame(scope, names, function_body, source, locals) =
     _JaxFrame(scope, names, function_body, source, locals, Set{Symbol}(),
               Dict{Symbol,_PyVal}(), Set{Symbol}(), 0, Set{Symbol}(),
-              Dict{Symbol,Any}(), Dict{Symbol,Symbol}())
+              Dict{Symbol,Any}(), Dict{Symbol,Symbol}(), Dict{Symbol,Vector{String}}(),
+              Dict{Symbol,Vector{Vector{String}}}())
 _jax_frame() = (frames = _jax_frames(); isempty(frames) ? nothing : last(frames))
 # A function body's argument rebound by name: Julia's writes until here
 # reached the caller's array, and later ones reach the new value.

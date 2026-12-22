@@ -43,8 +43,9 @@ jax_static_expected(a, n) = (m = n - 1; p = 2 * (n + 1);
     dotted, plain = emit(jax_static_dotted_size, 5), emit(jax_static_plain_size, 5)
     # The source depends on the integer's type, never on its value.
     @test all(n -> string(emit(jax_static_dotted_size, n)) == string(dotted), (1, 2, 40))
-    # Each call to the buffer stays one loop, however long it runs.
-    @test count("fori_loop", string(dotted)) == count("fori_loop", string(plain)) > 0
+    # Each call to the buffer stays one map of its steps, however many they are.
+    @test count("_rk_mapped_rows(", string(dotted)) == count("_rk_mapped_rows(", string(plain)) > 1
+    @test !occursin("fori_loop", string(dotted)) && !occursin("fori_loop", string(plain))
     native = prepare(jax_static_dotted_size; have = (:a, :n), want = :total)
     for n in (1, 2, 5, 40)
         @test native(0.3, n) ≈ jax_static_expected(0.3, n).value

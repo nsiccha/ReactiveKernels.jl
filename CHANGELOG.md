@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.252
+
+- `jax_source` maps a hand-written loop with independent steps, such as
+  `for i in 1:length(x); out[i] = f(x[i]); end`, over its steps with
+  `jax.vmap` instead of running a `fori_loop`. Before, only loops over a
+  padded row were mapped. The loop variable can be in either index of a
+  matrix, the arrays can hold any real number type or `Bool`, and loops
+  inside such a loop are mapped too. Running totals, recurrences and other
+  dependent loops keep their order, and the module still reports the first
+  failed check in the loop's order. See
+  [Loops with independent steps](docs/src/jax-independent-loops.md).
+- On a CPU, steps that contain a loop of their own run one after another, and
+  only the inner loops are mapped. A mapped loop can need more memory than the
+  loop did, because it holds the intermediate values of all steps at once.
+
 ## 0.2.251
 
 - `jax_source` writes a matrix through one index, `A[i] = v` or `A[2:5] = v`,

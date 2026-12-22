@@ -51,7 +51,8 @@ end
         jax_source(spec; have=(:weights, :rows), want=:total, data=(:rows,))
     end
     for (spec, src) in zip(specs, sources)
-        @test occursin("jax.lax.fori_loop", string(src))
+        # The tile's index is computed; the signed buffer's is its loop's own.
+        @test occursin(spec === jax_scaled_rows ? "jax.lax.fori_loop" : "_rk_mapped_rows(", string(src))
         for n in (0, 1, 17)
             @test string(jax_source(spec; have=(:weights, :rows), want=:total,
                 data=(; rows=[ones(n), Float64[]]))) == string(src)
@@ -136,9 +137,10 @@ for k, name in enumerate(('scaled', 'signed')):
         inventories.append([inventory(trace) for trace in traces])
     # Count the reachable bodies as well as the outer trace, including AD.
     # A runtime loop is a `scan` or a `while` (a loop that stops at its
-    # active prefix, as `_rk_prefix_fori` runs one outside AD).
+    # active prefix, as `_rk_prefix_fori` runs one outside AD). The signed
+    # buffer's steps are independent, so they are mapped without a loop.
     for traces in zip(*inventories):
-        assert all(t.get('scan', 0) + t.get('while', 0) > 0 for t in traces), traces
+        assert all((t.get('scan', 0) + t.get('while', 0) > 0) == (name == 'scaled') for t in traces), traces
         totals = [sum(t.values()) for t in traces]
         assert max(totals) <= min(totals) + 12, totals
     print(name, 'primal/gradient inventories:', inventories)

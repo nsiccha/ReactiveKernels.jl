@@ -3202,9 +3202,10 @@ register_source_provider!(jax_test_provider)
     try
         JAX_PROVIDER_MODE[] = :on
         text = string(jax_source(jax_generated; have, want = :y))
-        @test occursin("jax.lax.fori_loop(", text)
+        # The loop's steps are independent, so they run side by side.
+        @test occursin("_rk_mapped_rows(", text)
+        @test !occursin("jax.lax.fori_loop(", text)
         @test occursin("jax.lax.cond(", text)
-        @test occursin(".at[", text)
         @test !occursin(r"^\s*for "m, text)
         # A provider's break uses the same device loop exit as @traceable;
         # prepare_data retains the host Python break.
