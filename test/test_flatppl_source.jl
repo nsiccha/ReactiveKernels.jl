@@ -293,7 +293,9 @@ end
         check_unused, (; x, b=[1,2,3]))
     xs = [-1.0, 0.0, 4.0]
     @test RK.prepare(guarded)(xs) == [-1.0, 0.0, 2.0]
-    @test_throws "lazy branch" RK.flatppl_source(guarded, (x=xs,))
+    root = RK.flatppl_source(guarded, (x=xs,))
+    @test occursin("sqrt.(ifelse.(", root.text)
+    @test root.text == RK.flatppl_source(guarded, (x=ones(31),)).text
 end
 
 @testset "An aligned scan retains one step and checks every sequence" begin
@@ -738,7 +740,9 @@ end
     @test RK.flatppl_source(score, (x=1.0, m=0.2, s=2.0)).text == guarded.text
     @test RK.prepare(score)(values(data)...) ≈ -0.5 * log(2π) - log(0.75)
     @test RK.prepare(deferred)(-1.0, -1.0) == 0.0
-    @test_throws "lazy branch" RK.flatppl_source(deferred, (x=-1.0, y=-1.0))
+    src = RK.flatppl_source(deferred, (x=-1.0, y=-1.0))
+    @test occursin("log(ifelse(", src.text)
+    @test src.text == RK.flatppl_source(deferred, (x=2.0, y=-1.0)).text
 end
 
 @kernel pair_rows(A, ga, B, gb) = begin
@@ -1002,7 +1006,8 @@ shift(x) = Base.literal_pow(other, x, Val(2))
     f = RK.flatppl_source(eager, args; want=:z)
     @test f.text == RK.flatppl_source(eager, (; args..., flag=false); want=:z).text
     @test endswith(f.text, "ifelse(port1, port2, port3)")
-    @test_throws "lazy branch" RK.flatppl_source(deferred, (; args..., flag=false); want=:z)
+    guarded = RK.flatppl_source(deferred, (; args..., flag=false); want=:z)
+    @test endswith(guarded.text, "ifelse(port1, log(ifelse(port1, port2, 1.0)), port3)")
 end
 
 ranges(offsets) = [(offsets[i]+1):offsets[i+1] for i=1:length(offsets)-1]
@@ -1259,7 +1264,9 @@ end
     end
     # Integer conversion changes type. Deferred calls must stay guarded.
     @test_throws ArgumentError emit(as_float, (; x=1))
-    @test_throws "lazy branch" emit(guarded, (; x=-1000.0))
+    tails = emit(guarded, (; x=-1000.0))
+    @test count("exp(ifelse(", tails.text) == 2
+    @test tails.text == emit(guarded, (; x=1000.0)).text
 end
 
 end
@@ -1792,6 +1799,85 @@ emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:path)
     @test_throws "real scalar fields" emit(scalar, (; args..., a=[1.0]))
     @test_throws "empty input" emit(scalar, (; args..., z=Float64[]))
     @test endswith(emit(single, (; z, a=0.4)).text, "scan(path_step1, port2, port1)")
+end
+
+end
+
+module FlatPPLBranchTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel density(x, s) = begin
+    u = log(s)
+    y = x < 0 ? -Inf : -u - x / s
+end
+@kernel uniform(x, a, b) = begin
+    width = b - a
+    valid = (a < b) & (x >= a) & (x <= b)
+    y = valid ? -log(width) : -Inf
+end
+@kernel nested(x, s) = begin
+    y = plate(x) do t
+        t <= 0 ? -Inf : (s > 0 ? log(t / s) : log(t))
+    end
+end
+@kernel shortcircuit(x, s) = y = x > 0 && log(x) < s ? x : s
+@kernel joined(x) = y = x < 1.0 ? x - 1.0 : log(x)
+@kernel invalid_read(x, i) = y = i > 0 ? log(x[i]) : -Inf
+@kernel invalid_call(flag, x) = y = flag ? error(x) : x
+
+emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
+
+@testset "Support guards protect the operands of scalar arithmetic" begin
+    d = RK.prepare(density; want=:y)
+    @test d(-1.0, 0.5) == -Inf
+    @test d(0.0, 0.5) == -log(0.5)
+    @test d(2.0, 0.5) == -log(0.5) - 4.0
+    src = emit(density, (x=-1.0, s=0.5))
+    @test isempty(src.constants) # Infinity is a target value, never a JSON field.
+    @test occursin("ifelse(((port1 <= 0) && !(0 <= port1)), (-inf),", src.text)
+    @test occursin(" / ifelse(", src.text)
+    @test src.text == emit(density, (x=2.0, s=1.5)).text
+
+    u = RK.prepare(uniform; want=:y)
+    @test u(0.0, 1.0, -1.0) == -Inf
+    @test u(0.0, 0.0, 1.0) == 0.0
+    bounded = emit(uniform, (x=0.0, a=1.0, b=-1.0))
+    @test occursin("log(ifelse(", bounded.text)
+    @test bounded.text == emit(uniform, (x=0.0, a=0.0, b=1.0)).text
+
+    xs = [-2.0, 0.0, 1.0, 4.0]
+    @test RK.prepare(nested; want=:y)(xs, 0.0) == [-Inf, -Inf, 0.0, log(4.0)]
+    cells = emit(nested, (x=xs, s=0.0))
+    @test cells.dims == (4,)
+    @test count("log.(ifelse.(", cells.text) == 2
+    @test occursin(".&&", cells.text)
+    @test occursin("./ ifelse.(", cells.text)
+    for data in ([-1.0], ones(1000), repeat(xs, 50))
+        other = emit(nested, (x=data, s=2.0))
+        @test other.text == cells.text
+        @test other.dims == size(data)
+    end
+    @test RK.prepare(shortcircuit)(-1.0, 0.5) == 0.5
+    @test occursin("log(ifelse(", emit(shortcircuit, (x=-1.0, s=0.5)).text)
+    # Both slopes are 1 at the join. Keep the false
+    # arm's derivative even where its protected log input equals 1.
+    @test RK.prepare(joined)(1.0) == 0.0
+    tie = emit(joined, (x=1.0,))
+    @test occursin("(port1 <= bound.kernel_c1) && !(bound.kernel_c1 <= port1)", tie.text)
+    @test tie.text == emit(joined, (x=-2.0,)).text
+end
+
+@testset "Arithmetic cannot make an invalid read or an effect safe" begin
+    # CONTRIBUTING.md, Lazy branches. FlatPPL ifelse evaluates both operands.
+    @test RK.prepare(invalid_read)([2.0], 0) == -Inf
+    for i in (0, 1)
+        @test_throws "lazy branch" emit(invalid_read, (x=[2.0], i=i))
+    end
+    @test RK.prepare(invalid_call)(false, 0.5) == 0.5
+    @test_throws "lazy branch: unsupported call" emit(invalid_call, (flag=false, x=0.5))
 end
 
 end

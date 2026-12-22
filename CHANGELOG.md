@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.230
+
+- `flatppl_source` now translates support checks such as
+  `x < 0 ? -Inf : -log_scale - x / scale` in scalar code and plate cells.
+  Guarded arithmetic protects the derivative against unused operations
+  such as `log(0.0)`. Guarded array reads remain unsupported.
+
 ## 0.2.229
 
 - `flatppl_source` translates a plate of scans with one scalar seed per
