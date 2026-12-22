@@ -40,8 +40,9 @@ square is still an `ArgumentError`.
 
 Ordinary reverse differentiation applies where the factorization succeeds.
 After a failure `L` is constant, so it passes a zero derivative to `A`. For
-that, a gradient evaluation factors `A` twice, and so does every evaluation in
-JAX.
+that, every evaluation in JAX factors `A` twice. In native Julia, Enzyme
+0.13.228 gives NaN instead where the failed pivot is zero or NaN
+(`benchmark/enzyme_failed_potrf_mwe.jl`).
 """
 function rk_try_cholesky_lower(A::AbstractMatrix)
     n = size(A, 1)
@@ -52,21 +53,10 @@ end
 
 # L is a disjoint square workspace.
 function _rk_try_cholesky_lower!(L::Matrix{Float64}, A::AbstractMatrix)
-    # The reverse of a factorization divides by its pivots, so a zero or NaN
-    # pivot turns even a zero cotangent into NaN. Under differentiation decide
-    # success first, and differentiate only a factorization that succeeds.
-    if EnzymeCore.within_autodiff() && !_cholesky_succeeds!(L, A)
-        return LowerTriangular(_fill_failed_lower!(L)), false
-    end
     ok = _cholesky_pivots_positive(L, _copy_cholesky!(L, A))
     ok || _fill_failed_lower!(L)
     return LowerTriangular(L), ok
 end
-
-# Its result is a Boolean and the caller overwrites `L`: no derivative passes.
-@noinline _cholesky_succeeds!(L::Matrix{Float64}, A::AbstractMatrix) =
-    _cholesky_pivots_positive(L, _copy_cholesky!(L, A))
-EnzymeCore.EnzymeRules.inactive(::typeof(_cholesky_succeeds!), args...) = nothing
 
 # LAPACK may report success for a NaN pivot, so the diagonal is read too.
 function _cholesky_pivots_positive(L::Matrix, factor)

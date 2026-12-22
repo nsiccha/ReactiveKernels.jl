@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.254
+
+- A gradient in native Julia through `rk_try_cholesky_lower` no longer factors
+  the matrix twice, and ReactiveKernels no longer declares part of that call
+  inactive for Enzyme. Where a factorization fails on a pivot that is zero or
+  NaN, Enzyme 0.13.228 therefore passes NaN to the matrix instead of zero, also
+  when the kernel took another branch. That is a defect of Enzyme's Cholesky
+  reverse (`benchmark/enzyme_failed_potrf_mwe.jl`). Values, failures on a
+  negative pivot, `jax_source` and `cpp_source` are unchanged.
+
 ## 0.2.253
 
 - `flatppl_source` translates the terms of more log densities:

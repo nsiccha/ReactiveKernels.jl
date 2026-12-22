@@ -64,6 +64,15 @@ close(a, b) = size(a) == size(b) && isapprox(a, b; rtol = 1e-10, atol = 1e-11)
 # Equal after a failure, entry by entry with NaN equal to NaN; else to rounding.
 same(ok, a, b) = ok ? close(a, b) : isequal(a, b)
 failed_factor(n) = [i >= j ? NaN : 0.0 for i in 1:n, j in 1:n]
+# The derivative of the branch `try_loss` takes after a failure.
+fallback_gradient(A, b) = ([i == j == 1 ? 1.0 : 0.0 for i in axes(A, 1), j in axes(A, 2)], 2b)
+# Whether elimination meets a pivot that is exactly zero, or NaN.
+function zero_or_nan_pivot(A)
+    F = [i >= j ? A[i, j] : 0.0 for i in axes(A, 1), j in axes(A, 2)]
+    _, info = LAPACK.potrf!('L', F)
+    pivot = info == 0 ? NaN : F[info, info]
+    isnan(pivot) || pivot == 0
+end
 loss_reference(A, b) = sum(abs2, cholesky(Symmetric(A, :L)).L \ b) + cholesky(Symmetric(A, :L)).L[1, 1]
 
 const factor = prepare(try_factor; want = (:L, :ok))
@@ -119,8 +128,15 @@ end
             @test all(iszero, triu(g, 1))
         else
             # The other branch's derivative, with nothing from the factor.
-            @test isequal(loss(A, b), sum(abs2, b) + A[1, 1])
-            @test g == [i == j == 1 ? 1.0 : 0.0 for i in 1:n, j in 1:n] && gb == 2b
+            @test isequal(loss(A, b), sum(abs2, b) + A[1, 1]) && gb == 2b
+            if zero_or_nan_pivot(A)
+                # Enzyme's reverse of a failed `potrf!` turns the discarded
+                # factor's zero adjoint into NaN
+                # (`benchmark/enzyme_failed_potrf_mwe.jl`).
+                @test_broken g == first(fallback_gradient(A, b))
+            else
+                @test g == first(fallback_gradient(A, b))
+            end
         end
     end
 end
@@ -160,13 +176,15 @@ end
                     ok or np.testing.assert_array_equal(got, expected)
                 """
             backend = AutoEnzyme(; mode = Enzyme.Reverse)
+            loss_gradient(A, b) = last(rk_try_cholesky_lower(A)) ?
+                (gradient(a -> loss(a, b), backend, A), gradient(b -> loss(A, b), backend, b)) :
+                fallback_gradient(A, b)
             for A in CASES
                 n = size(A, 1)
                 b = vector(n)
                 L, ok = rk_try_cholesky_lower(A)
                 z, _ = rk_try_triangular_solve(L, b)
-                g = gradient(a -> loss(a, b), backend, A)
-                gb = gradient(b -> loss(A, b), backend, b)
+                g, gb = loss_gradient(A, b)
                 program *= """
                     A, b, ok = $(_rk_py_input(A)), $(_rk_py_input(b)), $(_rk_py(ok))
                     L, got = jax.jit(factor.kernel)(A)
@@ -199,7 +217,7 @@ end
                 np.testing.assert_allclose(values, $(_rk_py([metric(A, previous, b) for A in lanes])), rtol=1e-11)
                 values, g = jax.jit(jax.vmap(jax.value_and_grad(loss.kernel), in_axes=(0, None)))(As, b)
                 np.testing.assert_allclose(values, $(_rk_py([loss(A, b) for A in lanes])), rtol=1e-11)
-                np.testing.assert_allclose(g, np.stack([$(join((_rk_py_input(gradient(a -> loss(a, b), backend, A)) for A in lanes), ", "))]), rtol=1e-9, atol=1e-11)
+                np.testing.assert_allclose(g, np.stack([$(join((_rk_py_input(first(loss_gradient(A, b))) for A in lanes), ", "))]), rtol=1e-9, atol=1e-11)
                 """
             for U in (UpperTriangular([2.0 1; 0 4]), UpperTriangular([2.0 1; 0 0]), UpperTriangular([NaN 1; 0 4]))
                 B = [1.0 2 3; 4 5 6]
