@@ -22,6 +22,19 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.247
+
+- A solve with a triangular matrix allocates nothing once a
+  `prepare_nonallocating` kernel is warm: `L \ z`, `transpose(L) \ z`,
+  `L' \ z`, `X / L` and the same inside a larger expression, for a lower or
+  upper matrix over dense storage. `L \ z` copied and `lu`-factored the
+  triangular matrix on every call, and Enzyme could not differentiate that
+  factorization. The other forms allocated their result.
+- Any `\` or `/` in a `prepare_nonallocating` or
+  `prepare_reactive_nonallocating` kernel accepts operands of a new size, as
+  other operations do. A solve that was a statement of its own raised a
+  `DimensionMismatch`.
+
 ## 0.2.246
 
 - A stable rewrite no longer reads through a typed local that rounds its
