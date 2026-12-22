@@ -162,6 +162,132 @@ end
     end
 end
 
+# A definition as `@traceable` records it, beside the one `compile_helper` builds.
+module RecordedHelpers
+using ReactiveKernels
+end
+function recorded_and_compiled(def; bindings = (;))
+    Core.eval(RecordedHelpers, :(@traceable $def))
+    recorded = Base.invokelatest(getglobal, RecordedHelpers, def.args[1].args[1])
+    recorded, compile_helper(def; mod = @__MODULE__, bindings)
+end
+
+const COPY_ROWS = :(function copy_rows(X)
+    N = size(X, 1); d = size(X, 2)
+    OUT = zeros(N, d)
+    for b in 1:N
+        q = zeros(d)
+        for i in 1:d
+            q[i] = X[b, i]
+        end
+        for i in 1:d
+            OUT[b, i] = q[i]
+        end
+    end
+    OUT
+end)
+
+# Which arrays a function allocated itself is a fact about its body, which a
+# compiled helper holds one call further in than a recorded one.
+@testset "a compiled helper's array copies are blocks, as a recorded one's are" begin
+    recorded, compiled = map(recorded_and_compiled(COPY_ROWS)) do copy_rows
+        spec = KernelSpec(:(copied(X::Matrix{Float64}) = begin
+            out = copy_rows(X)
+            total = sum(abs2, out)
+            return total
+        end); mod = @__MODULE__, bindings = (; copy_rows))
+        jax_source(spec; have = :X, want = :total)
+    end
+    # No copy writes one element per step; how the rows' own loop runs is not
+    # this test's subject.
+    for source in (recorded, compiled)
+        @test !occursin(r"\.at\[\w+ - 1\]\.set\(", string(source))
+        @test !occursin(r"\.at\[\w+ - 1, \w+ - 1\]\.set\(", string(source))
+    end
+    loops(source) = count("jax.lax.fori_loop(", string(source))
+    @test loops(compiled) == loops(recorded) <= 1
+    if rk_jax_available()
+        for X in ([1.0 4.0 7.0; 0.5 2.0 -0.5], reshape(collect(1.0:5.0), 5, 1), zeros(0, 2), zeros(2, 0))
+            result = rk_jax_evaluate(compiled, :kernel, (X,); grad = true)
+            @test result.value ≈ sum(abs2, X)
+            # Python returns a matrix as its rows.
+            @test Float64[g for row in result.grad for g in row] ≈ vec(permutedims(2 .* X))
+        end
+    else
+        @test_skip "RK_JAX_PYTHON is not configured"
+    end
+end
+
+const BUMP = :(function bump(w, x)
+    for s in eachindex(w)
+        w[s] += x * s
+    end
+    return x
+end)
+# Writes its argument, then gives the name a new array, which its caller never sees.
+const SHIFT = :(function shift(w, x = 2.0; c = 1.0)
+    for s in eachindex(w)
+        w[s] += c * x
+    end
+    w = 2 .* w
+    return sum(w)
+end)
+# The caller reads the array after a call, a loop of calls, a branch, a loop of
+# calls that pass the array on, and calls with and without defaults.
+const BUMP_CALLERS = [
+    :(function caller(x, w0); w = copy(w0); t = bump(w, x); t + sum(abs2, w); end),
+    :(function caller(x, w0)
+        w = copy(w0); t = 0.0
+        for k in 1:3; t += bump(w, x); end
+        t + sum(abs2, w)
+    end),
+    :(function caller(x, w0)
+        w = copy(w0); t = 0.0
+        if x > 1; t += bump(w, x); end
+        t + sum(abs2, w)
+    end),
+    :(function caller(x, w0)
+        w = copy(w0); t = 0.0
+        for k in 1:2; t += pass_on(w, x); end
+        t + sum(abs2, w)
+    end),
+    :(function caller(x, w0)
+        w = copy(w0)
+        t = shift(w) + shift(w, x) + shift(w, x; c = 3.0)
+        t + sum(abs2, w)
+    end)]
+
+@testset "a caller sees what a compiled helper writes into its argument" begin
+    bump = compile_helper(BUMP; mod = @__MODULE__)
+    pass_on = compile_helper(:(pass_on(w, x) = bump(w, x) + bump(w, 2x)); mod = @__MODULE__,
+                             bindings = (; bump))
+    shift = compile_helper(SHIFT; mod = @__MODULE__)
+    for def in BUMP_CALLERS
+        caller = compile_helper(def; mod = @__MODULE__, bindings = (; bump, pass_on, shift))
+        spec = KernelSpec(:(written(a::Float64, x::Float64, w0::Vector{Float64}) = begin
+            value = caller(x, w0)
+            total = a * value
+            return total
+        end); mod = @__MODULE__, bindings = (; caller))
+        # `x` is a device input in one module and prepared data in the other.
+        device = jax_source(spec; have = (:x, :a, :w0), want = :total)
+        host = jax_source(spec; have = (:a, :x, :w0), want = :total, data = (:x, :w0))
+        native = prepare(spec; have = (:x, :a, :w0), want = :total)
+        if rk_jax_available()
+            for (x, w0) in ((1.5, [1.0, -2.0, 0.5]), (0.5, Float64[]))
+                result = rk_jax_evaluate(device, :kernel, (x, 2.0, w0); grad = true)
+                @test result.value ≈ native(x, 2.0, w0) ≈ 2 * caller(x, w0)
+                @test result.grad ≈ Enzyme.autodiff(Enzyme.Reverse, native, Enzyme.Active,
+                    Enzyme.Active(x), Enzyme.Const(2.0), Enzyme.Const(w0))[1][1]
+                @test rk_jax_evaluate(host, :kernel, (2.0, x, w0); prepare = true).value ≈
+                      native(x, 2.0, w0)
+            end
+        else
+            @test_skip "RK_JAX_PYTHON is not configured"
+        end
+    end
+end
+
 @testset "a do block exports as the lambda it stands for" begin
     lambda, block = map((:(center(x) = sum(v -> bound(v) + 1, x)),
                          :(center(x) = sum(x) do v; bound(v) + 1; end))) do def

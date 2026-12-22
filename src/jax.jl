@@ -4163,9 +4163,7 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
     key = (typeof(f), k)
     haskey(memo, key) && return memo[key]
     memo[key] = false
-    written = any(_jax_recorded_sources(f)) do record
-        names, body, mod = record[1], record[2], record[3]
-        vararg = record[6] === true
+    written = any(_jax_recorded_sources(f)) do (names, body, mod, vararg, captures)
         trailing = vararg && k >= length(names)
         trailing || k <= length(names) - vararg || return false
         formal = names[trailing ? end : k]
@@ -4175,16 +4173,23 @@ function _jax_may_write(f, k::Int, memo::Dict{Tuple{Any,Int},Bool})
         # The trailing arguments' tuple is passed on only as a whole.
         trailing && return false
         shadowed = union(Set{Symbol}(names), rebound)
-        formal in _jax_argument_writes!(Set{Symbol}(), body, ==(formal),
-                                        head -> _jax_static_callee(mod, head, shadowed), memo)
+        callee(head) = head isa Symbol && haskey(captures, head) && !(head in shadowed) ?
+            getfield(captures, head) : _jax_static_callee(mod, head, shadowed)
+        formal in _jax_argument_writes!(Set{Symbol}(), body, ==(formal), callee, memo)
     end
     memo[key] = written
 end
 # Each recorded `@traceable` source of `f` (`_traceable_source`, and
 # `_traceable_keyword_source` for a method with keywords), whatever argument
-# types select it. Only a record's constant part (its formal names, body and
-# module) is read, so each registry method is called with `Union{}` for every
-# argument type it matches.
+# types select it, as `(names, body, module, vararg, captures)`. Only a
+# record's constant part (its formal names, body and module) is read, so each
+# registry method is called with `Union{}` for every argument type it matches.
+# A `compile_helper` function has one source, its own body, whose free names
+# read its captures first.
+function _jax_recorded_sources(f::_CompiledHelper)
+    formals, body, captures = _jax_op_body(f.target)
+    ((formals, body, _jax_record_module(f.target), false, captures),)
+end
 function _jax_recorded_sources(f)
     f isa Type && return ()
     records = Tuple[]
@@ -4198,7 +4203,8 @@ function _jax_recorded_sources(f)
             count = Base.isvarargtype(last) && isdefined(last, :N) && last.N isa Int ? last.N : 0
             record = Base.invoke(registry, Base.tuple_type_tail(m.sig), typeof(f),
                                  ntuple(_ -> Union{}, fixed + count)...)
-            record isa Tuple && length(record) >= 6 && push!(records, record)
+            record isa Tuple && length(record) >= 6 &&
+                push!(records, (record[1], record[2], record[3], record[6] === true, (;)))
         end
     end
     records
@@ -11032,8 +11038,7 @@ function _jax_vectorized_named_function!(ctx::_JaxContext, f, types)
     source = _jax_traceable_body(inner, f, args)
     if source !== nothing
         names, body, mod, inputs = source
-        emit(c, arguments) = _jax_source_expr(c, body, names, arguments, mod, nothing;
-                                              function_body = true)
+        emit(c, arguments) = _jax_function_body(c, names, body, mod, arguments)
         defined = _jax_named_function!(inner, f, names, inputs, mod, emit,
                                        "from its authored source")
     elseif !_jax_internal_function(f) &&
@@ -11062,11 +11067,32 @@ end
 # extra extent/bound arguments are the same runtime representation used by
 # plates; none is a value baked into the module from a particular dataset.
 function _jax_authored_function_call(ctx, f, names, body, source_module, inputs)
-    emit(inner, arguments) = _jax_source_expr(inner, body, names, arguments, source_module, nothing;
-                                              function_body = true)
+    emit(inner, arguments) = _jax_function_body(inner, names, body, source_module, arguments)
     inline() = _jax_source_expr(ctx, body, names, inputs, source_module, nothing)
     _jax_named_function_call(ctx, f, names, inputs, source_module, emit, inline,
                              "from its authored source")
+end
+
+# A function's body, translated in the function's own scope.
+function _jax_function_body(ctx::_JaxContext, names, body, mod::Module, arguments)
+    formals, body, mod, captures = _jax_function_source(names, body, mod)
+    _jax_source_expr(ctx, body, formals, arguments, mod, captures; function_body = true)
+end
+# The formals, body, module and captures of a function whose source is `body`
+# over `names`. The source of a `compile_helper` function is only a call of the
+# record that holds its authored body (`_provided_source`). That body is the
+# function's, on the device and on the host, so what holds for a function's
+# body (which arrays are its own, which arguments it writes) is read from the
+# authored statements. A record spliced into another source is no function's
+# body (`_jax_source_call`).
+function _jax_function_source(names, body, mod::Module)
+    Meta.isexpr(body, :call, length(names) + 1) && body.args[1] isa QuoteNode &&
+        body.args[1].value isa _KernelSource && all(body.args[2:end] .=== names) ||
+        return names, body, mod, nothing
+    record = body.args[1].value
+    formals, body, captures = _jax_op_body(record)
+    mod = _jax_record_module(record)
+    formals, _stable_spliced_body(body, formals, captures, mod), mod, captures
 end
 
 # A plain helper without recorded source, outside Julia and ReactiveKernels:
@@ -11579,7 +11605,7 @@ function _jax_named_function!(ctx, f, names, inputs, source_module, emit, origin
         # runtime leaves still need the caller's lexical names.
         (_jax_translation_only(v) || _jax_type_of_value(v) !== nothing) && return nothing
         writes = body === nothing || body.scope !== scope ? Pair{Int,_PyVal}[] :
-            _jax_written_parameters(f, names, arguments, body)
+            _jax_written_parameters(f, body.names, arguments, body)
         written = first.(writes)
         isempty(writes) || (v = _jax_call_positional(inner, tuple, _PyVal[v; last.(writes)]))
         julia_name = nameof_or(f)

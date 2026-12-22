@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.247
+
+- `jax_source` loses no write that a `compile_helper` function makes to an
+  array argument. With `bump(w, x)` built by `compile_helper` and writing
+  `w[s] += x * s`, a caller that read `w` after `bump(w, x)` got the array as it
+  was before the call. It now reads the written array, also after calls in a
+  loop or a branch, through another helper, with defaults or keywords, and in
+  `prepare_data`, as native execution and `@traceable` functions do.
+- A loop in a `compile_helper` function that copies a row or block into an array
+  the function allocated becomes one block copy in `jax_source`, as in a
+  `@traceable` function. It wrote one element per step.
+
 ## 0.2.246
 
 - A stable rewrite no longer reads through a typed local that rounds its
