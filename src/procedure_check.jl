@@ -237,6 +237,7 @@ function Procedure(name::Symbol; inputs, outputs, output_names = outputs, body, 
     p = Procedure(name, variables, Dict(v.name => i for (i, v) in enumerate(variables)),
         input_names, out, names, steps)
     _check_hints(p)
+    _check_independent(p)
     p
 end
 

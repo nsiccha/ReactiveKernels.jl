@@ -593,8 +593,12 @@ end
     # Entered at a phase that is no call, and at a call it does not wait at.
     blank = Any[P.blank_value(type_of(c.procedure, n)) for n in c.procedure.inputs]
     for enter in runs
-        @test_throws ArgumentError("switch selector is out of range") enter(5, blank[2:end]...)
+        @test_throws ArgumentError("switch selector is out of range") enter(6, blank[2:end]...)
         @test_throws ArgumentError("a cut procedure was entered at a call it does not wait at") enter(3, blank[2:end]...)
+        # Entered when finished, it does nothing.
+        @test c.finished == 5
+        @test enter(5, blank[2:end]...) == NamedTuple{Tuple(c.procedure.outputs)}(
+            Tuple(n === :phase ? 5 : blank[findfirst(==(n), c.procedure.inputs)] for n in c.procedure.outputs))
     end
 
     @test_throws ProcedureError cut_at(p, :gradient)
@@ -608,6 +612,129 @@ end
     early = Procedure(:early; inputs = [:x => Float64, :n => Int, :stop => Bool], outputs = :x,
         body = [Repeat(:n, [Call(:x, slope, :x)]; until = :stop)])
     @test_throws ProcedureError cut_at(early, :slope)
+end
+
+@testset "a loop whose passes are independent" begin
+    M = Matrix{Float64}
+    scaled(index) = [ReadSlice(:col, :m, index; dimension = 2), Call(:col, scale, (:col, :factor)),
+        ReplaceSlice(:m, :m, index, :col; dimension = 2)]
+    p = Procedure(:columns; inputs = [:m => M, :n => Int, :factor => Float64], outputs = :m,
+        body = [Repeat(:n, scaled(:j); index = :j, independent = true)])
+    m = [1.0 2 3; 4 5 6]
+    @test interpret(p, m, 3, 2.0) == compiled(p)(m, 3, 2.0) == compiled(update_in_place(p))(m, 3, 2.0) == 2 .* m
+    @test m == [1.0 2 3; 4 5 6]
+    @test occursin("repeat n as j, passes independent", sprint(show, MIME"text/plain"(), p))
+
+    # The slices are chosen by data. That they are distinct is a promise,
+    # which only the step-by-step run checks.
+    q = Procedure(:chosen_columns; inputs = [:m => M, :where => Vector{Int}, :n => Int, :factor => Float64],
+        outputs = :m,
+        body = [Repeat(:n, [ReadSlice(:k, :where, :j; dimension = 1); scaled(:k)]; index = :j, independent = true)])
+    @test interpret(q, m, [3, 1], 2, 2.0) == compiled(q)(m, [3, 1], 2, 2.0) == [2.0 2 6; 8 5 12]
+    broken = ArgumentError("two passes of an independent loop touch the same slice")
+    @test_throws broken interpret(q, m, [2, 2], 2, 2.0)
+    @test compiled(q)(m, [2, 2], 2, 2.0) == [1.0 8 3; 4 20 6]
+    # A pass may not read a slice that another pass replaces, whichever runs first.
+    r = Procedure(:moved; inputs = [:m => M, :where => Vector{Int}, :n => Int], outputs = :m,
+        body = [Repeat(:n, [ReadSlice(:k, :where, :j; dimension = 1), ReadSlice(:col, :m, :k; dimension = 2),
+            ReplaceSlice(:m, :m, :j, :col; dimension = 2)]; index = :j, independent = true)])
+    @test interpret(r, m, [1, 2, 3], 3) == m
+    @test interpret(r, m, [3, 3, 3], 2) == [3.0 3 3; 6 6 6]
+    @test_throws broken interpret(r, m, [2, 1, 3], 3)
+    @test_throws broken interpret(r, m, [3, 3, 3], 3)
+    @test_throws broken interpret(r, m, [1, 1, 3], 3)
+
+    refused(body; outputs = :m, inputs = [:m => M, :v => Vector{Float64}, :x => Float64, :n => Int, :factor => Float64,
+            :stop => Bool]) =
+        @test_throws ProcedureError Procedure(:refused; inputs, outputs, body)
+    # A number handed from pass to pass.
+    refused([Repeat(:n, [Call(:x, add, (:x, :x))]; independent = true)]; outputs = :x)
+    # An array assigned whole, and one read whole.
+    refused([Repeat(:n, [Call(:v, scale, (:v, :factor))]; independent = true)]; outputs = :v)
+    refused([Repeat(:n, [scaled(:j); Call(:x, total, :m)]; index = :j, independent = true)])
+    # The index after the loop, an index the body assigns, a loop that is left early.
+    refused([Repeat(:n, scaled(:j); index = :j, independent = true)]; outputs = (:m, :j))
+    refused([Repeat(:n, [Literal(:j, 1); scaled(:j)]; index = :j, independent = true)])
+    refused([Repeat(:n, scaled(:j); index = :j, independent = true, until = :stop)])
+end
+
+# Every shared case for a batch of its argument lists: the steps run once per
+# item, and the results are those of the single runs, stacked.
+@testset "a batched procedure gives the stacked results of its items" begin
+    for case in PROCEDURE_CASES
+        p = case.procedure
+        single = [interpret(p, list...; externals = CASE_FUNCTIONS) for list in case.arguments]
+        # One batch holds the lists whose values have the sizes of the first.
+        same = [k for k in eachindex(single) if sizes_of(case.arguments[k]) == sizes_of(case.arguments[1]) &&
+            sizes_of(results_of(single[k])) == sizes_of(results_of(single[1]))]
+        arguments, expected = batch_arguments(p, case.arguments[same], single[same])
+        b = batched(p)
+        @test b.inputs[1] === :items && b.output_names == p.output_names
+        runs = ((a...) -> interpret(b, a...; externals = CASE_FUNCTIONS), compiled(b; externals = CASE_FUNCTIONS),
+            compiled(update_in_place(b); externals = CASE_FUNCTIONS))
+        for enter in runs
+            kept = deepcopy(arguments)
+            result = enter(arguments...)
+            @test result == expected
+            @test typeof(result) == typeof(expected)
+            @test arguments == kept
+        end
+        for (list, site) in case.failures, enter in runs
+            failing = Any[1; [stacked_items([v]) for v in list]; arguments[length(p.inputs)+2:end]]
+            @test_throws P.exception(site) enter(failing...)
+        end
+    end
+end
+
+@testset "many items of a cut procedure, each at its own phase" begin
+    leapfrog = PROCEDURE_CASES[findfirst(k -> k.procedure.name === :leapfrog, PROCEDURE_CASES)].procedure
+    filled = PROCEDURE_CASES[findfirst(k -> k.procedure.name === :filled, PROCEDURE_CASES)].procedure
+    c = cut_at(leapfrog, :gradient)
+    b = batched(c.procedure; whole = :h)
+    @test b.inputs == [:items, :phase_all, :gradient_result_1_all, :gradient_result_2_all, :q_all, :p_all, :h,
+        :steps_all, :value_all, :g_all, :gradient_argument_1_all, :pass_all]
+    @test b.outputs == [:phase_all, :gradient_argument_1_all, :q_all, :p_all, :value_all, :g_all, :pass_all]
+    steps = [0, 1, 7, 3]
+    qs = [[0.3, -1.2, 0.7] .* i for i in eachindex(steps)]
+    ps = [[1.0, 0.5, -0.25] ./ i for i in eachindex(steps)]
+    expected = [interpret(leapfrog, qs[i], ps[i], 0.1, steps[i]; externals = CASE_FUNCTIONS) for i in eachindex(steps)]
+    for enter in ((a...) -> interpret(b, a...; externals = CASE_FUNCTIONS), compiled(b; externals = CASE_FUNCTIONS),
+            compiled(update_in_place(b); externals = CASE_FUNCTIONS))
+        n = length(steps)
+        values = Dict{Symbol,Any}(:items => n, :h => 0.1, :phase_all => ones(Int, n), :q_all => stacked_items(qs),
+            :p_all => stacked_items(ps), :steps_all => steps, :value_all => zeros(n), :g_all => zeros(3, n),
+            :gradient_argument_1_all => zeros(3, n), :pass_all => zeros(Int, n),
+            :gradient_result_1_all => zeros(n), :gradient_result_2_all => zeros(3, n))
+        rounds = 0
+        while true
+            returned = enter((values[name] for name in b.inputs)...)
+            foreach((name, field) -> values[name] = returned[field], b.outputs, b.output_names)
+            all(==(c.finished), values[:phase_all]) && break
+            # Between two entries the driver makes the calls of every item that waits.
+            value, g = zeros(n), zeros(3, n)
+            for i in 1:n
+                values[:phase_all][i] == c.finished && continue
+                value[i], g[:, i] = CASE_FUNCTIONS.gradient(values[:gradient_argument_1_all][:, i])
+            end
+            values[:gradient_result_1_all], values[:gradient_result_2_all] = value, g
+            rounds += 1
+        end
+        @test rounds == maximum(steps) + 1
+        for i in 1:n
+            @test values[:q_all][:, i] == expected[i].q
+            @test values[:p_all][:, i] == expected[i].p
+            @test values[:value_all][i] == expected[i].value
+        end
+        @test values[:steps_all] == [0, 1, 7, 3]
+    end
+
+    # One order: cut, then batch, then say where storage is reused.
+    @test_throws ProcedureError cut_at(batched(leapfrog; whole = :h), :gradient)
+    @test_throws ProcedureError batched(update_in_place(filled))
+    @test_throws ProcedureError batched(leapfrog; whole = :q)
+    @test_throws ProcedureError batched(leapfrog; whole = :missing)
+    @test_throws ProcedureError batched(leapfrog; whole = (:q, :p, :h, :steps))
+    @test_throws ProcedureError batched(leapfrog; count = :q)
 end
 
 end

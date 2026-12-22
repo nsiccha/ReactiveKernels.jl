@@ -30,6 +30,30 @@ end
 ProcedureCase(procedure, arguments; failures = Pair{Tuple,ErrorSite}[]) =
     ProcedureCase(procedure, collect(Tuple, arguments), collect(Pair{Tuple,ErrorSite}, failures))
 
+# The values of several items along a new last axis, as `batched` takes and
+# returns them: numbers in a vector, arrays in an array of one more axis.
+stacked_items(values) = first(values) isa AbstractArray ?
+    cat(values...; dims = ndims(first(values)) + 1) : collect(values)
+
+# The results of one run as a tuple, and the sizes of a tuple of values.
+results_of(result) = result isa NamedTuple ? Tuple(result) : (result,)
+sizes_of(values) = map(v -> v isa AbstractArray ? size(v) : (), values)
+
+"""
+    batch_arguments(procedure, lists, results) -> (arguments, expected)
+
+What `batched(procedure)` takes for the argument lists `lists`, and what it
+must return, given the results of the single runs. Arrays to be filled come
+as zeros of the right size.
+"""
+function batch_arguments(p::Procedure, lists, results)
+    arguments = Any[length(lists)]
+    append!(arguments, (stacked_items([list[k] for list in lists]) for k in eachindex(p.inputs)))
+    expected = [stacked_items([results_of(r)[k] for r in results]) for k in eachindex(p.outputs)]
+    append!(arguments, (zero(e) for (n, e) in zip(p.outputs, expected) if !(n in p.inputs)))
+    arguments, length(expected) == 1 ? only(expected) : NamedTuple{Tuple(p.output_names)}(Tuple(expected))
+end
+
 const PROCEDURE_CASES = let
     V, M = Vector{Float64}, Matrix{Float64}
     open_call(name, inputs, outputs...) = External(name; inputs, outputs)

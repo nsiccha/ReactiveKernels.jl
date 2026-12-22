@@ -23,9 +23,11 @@ both returned and taken, the request among them: pass each one back as it was
 returned. On the first entry such a value is not read; an array then only has
 to have the type.
 
-`phase` is 1 on the first entry and is 1 again when the procedure has
-finished and its results hold. Any other phase waits for `callee`.
-[`run_cut`](@ref) is this protocol as code.
+`phase` is 1 on the first entry. Returned, it is `finished` when the results
+hold, and any other number when the procedure waits for `callee`. Entered
+when finished, the procedure does nothing, so that many can be driven side by
+side until the last one has finished. [`run_cut`](@ref) is this protocol as
+code.
 """
 struct Cut
     procedure::Procedure
@@ -38,6 +40,7 @@ struct Cut
     results::Vector{Symbol}
     result_names::Vector{Symbol}
     sites::Int
+    finished::Int
 end
 
 mutable struct _Cutter
@@ -145,6 +148,7 @@ end
 function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
     s.until === nothing && s.next === nothing || _cut_refuse(x,
         "`", _step_label(s), "` is around a call and is itself left early")
+    s.independent && _cut_refuse(x, "`", _step_label(s), "` is around a call; cut before batching")
     count = _saved!(x, run, s, s.count, :count)
     pass = _fresh!(x, :pass, type_of(x.procedure, s.count))
     push!(run, s.first isa Symbol ? Assign([pass], [s.first]) : Literal(pass, s.first))
@@ -171,7 +175,8 @@ end
 # What a branch joins and a loop threads changes with the cut.
 _without_hints(s::Step) = with_blocks(s, (map(_without_hints, b) for b in blocks(s))...)
 _without_hints(s::If) = If(s.condition, map(_without_hints, s.yes), map(_without_hints, s.no))
-_without_hints(s::Repeat) = Repeat(s.count, s.index, s.first, map(_without_hints, s.body), nothing, s.until, s.next)
+_without_hints(s::Repeat) =
+    Repeat(s.count, s.index, s.first, map(_without_hints, s.body), nothing, s.until, s.next, s.independent)
 _without_hints(s::While) = While(map(_without_hints, s.test), s.condition, map(_without_hints, s.body))
 
 function _has_storage(block::Block)
@@ -213,12 +218,14 @@ function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
 
     steps = _cut_block(x, p.body)
     isempty(x.continued) && _cut_refuse(x, "no step calls it")
-    # Entry: a fresh start runs from the top; any other phase continues one
-    # call, inside the loops around it.
-    entry = [Step[Literal(x.running, k == 0); [Literal(c, j == k) for (j, c) in enumerate(x.continued)];
-                  [Literal(l, k > 0 && l in x.around[k]) for l in x.loops]] for k in 0:length(x.continued)]
-    body = Step[Literal(x.waiting, false); Switch(phase, entry); steps;
-        If(x.running, Step[Literal(phase, 1)], Step[Check(x.waiting, CUT_ENTRY)])]
+    # Entry: phase 1 runs from the top; the phases after it continue one call
+    # each, inside the loops around it; the last phase is finished and idles.
+    sites = length(x.continued)
+    entry = [Step[Literal(x.running, k == 0); Literal(x.waiting, k > sites);
+                  [Literal(c, j == k) for (j, c) in enumerate(x.continued)];
+                  [Literal(l, 0 < k <= sites && l in x.around[k]) for l in x.loops]] for k in 0:sites+1]
+    body = Step[Switch(phase, entry); steps;
+        If(x.running, Step[Literal(phase, sites + 2)], Step[Check(x.waiting, CUT_ENTRY)])]
 
     assigned = Set{Symbol}()
     foreach(s -> assigned_in(s, assigned), body)
@@ -240,7 +247,7 @@ function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
     q = Procedure(Symbol(p.name, :_at_, name); inputs, outputs, body,
         types = Dict(n => type(n) for n in order if n in assigned && !(n in taken)))
     Cut(q, x.callee, phase, x.request, x.supplied, [n for n in q.outputs if n in taken && n !== phase],
-        copy(p.inputs), copy(p.outputs), copy(p.output_names), length(x.continued))
+        copy(p.inputs), copy(p.outputs), copy(p.output_names), sites, sites + 2)
 end
 
 """
@@ -263,7 +270,7 @@ function run_cut(enter, c::Cut, supply, arguments...; blank = blank_value)
     while true
         returned = enter((values[n] for n in q.inputs)...)
         foreach((n, v) -> values[n] = v, q.outputs, length(q.outputs) == 1 ? (returned,) : Tuple(returned))
-        if values[c.phase] == 1
+        if values[c.phase] == c.finished
             results = Tuple(values[n] for n in c.results)
             return length(results) == 1 ? only(results) : NamedTuple{Tuple(c.result_names)}(results)
         end
