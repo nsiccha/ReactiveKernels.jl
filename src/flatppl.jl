@@ -1612,6 +1612,51 @@ function project_rows!(ctx, rows)
     "$name($actual)"
 end
 
+# Name one argument of a cell function and record what the plate passes for
+# it. A `whole` argument reaches every cell intact, as a singleton.
+#
+# Each kind of argument has its own method. In one function, a variable that
+# holds a `Term` and later a `CellSeries` is boxed, and Julia 1.10 compiles
+# reads of `n` and `bounds` from such a box wrongly: it takes the wrong branch
+# or crashes (JuliaLang/julia#54604, fixed in 1.11).
+scan_argument!(ctx, inner, x, name, whole) = unsupported("scan plate argument")
+
+function scan_argument!(ctx, inner, x::Series, name, whole)
+    push!(inner.cell.actual, whole ? "[$(x.code)]" : x.code)
+    whole ? rename(x, name) : series_arg(x, name)
+end
+
+function scan_argument!(ctx, inner, x::CellInput{Vector{Int}}, name, whole)
+    (x.mapped || whole) && unsupported("scan plate argument")
+    blocks, width = uniform_blocks(x, length.(x.data))
+    push!(inner.cell.actual, blocks)
+    Term(name, Int, width, extrema(Iterators.flatten(x.data)))
+end
+
+function scan_argument!(ctx, inner, x::CellValues, name, whole)
+    x.mapped && unsupported("scan plate argument")
+    blocks, width = uniform_blocks(x)
+    scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing), name, whole)
+end
+
+@noinline function scan_argument!(ctx, inner, x::Term, name, whole)
+    x.mapped && unsupported("scan plate argument")
+    if x.element === Vector{Float64}
+        blocks, width = uniform_blocks(x, get(ctx.lengths, x, nothing))
+        return scan_argument!(ctx, inner, CellSeries(blocks, x.n, width, nothing), name, whole)
+    end
+    x.element in (Int, Float64, Bool) || unsupported("scan plate argument")
+    if whole
+        push!(inner.cell.actual, x.n === nothing ? x.code : "[$x]")
+        arg = formal_arg(ctx, inner, x, name)
+        inner.cell.shared[arg] = x
+        return arg
+    end
+    push!(inner.cell.actual, x.code)
+    push!(inner.cell.scalars, name)
+    Term(name, x.element, nothing, x.bounds)
+end
+
 function scan_plate!(ctx, body, args, shared)
     iterated = [j for j in eachindex(args) if !(j in shared || args[j] isa Function)]
     all(j -> args[j] isa Union{Series,CellInput{Vector{Int}}} || args[j] isa CellValues && !args[j].mapped ||
@@ -1622,39 +1667,7 @@ function scan_plate!(ctx, body, args, shared)
     cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}(), scalars=String[])
     inner = merge(local_context(ctx), (; cell))
     params = map(enumerate(args)) do (j, x)
-        x isa Function && return x
-        name = "arg$(length(actual)+1)"
-        if x isa CellInput{Vector{Int}} && !x.mapped && !(j in shared)
-            blocks, width = uniform_blocks(x, length.(x.data))
-            push!(actual, blocks)
-            return Term(name, Int, width, extrema(Iterators.flatten(x.data)))
-        elseif x isa Term && !x.mapped && x.element === Vector{Float64}
-            blocks, width = uniform_blocks(x, get(ctx.lengths, x, nothing))
-            x = CellSeries(blocks, x.n, width, nothing)
-        elseif x isa CellValues && !x.mapped
-            blocks, width = uniform_blocks(x)
-            x = CellSeries(blocks, x.n, width, nothing)
-        end
-        if x isa Series
-            if j in shared
-                push!(actual, "[$(x.code)]")
-                return rename(x, name)
-            end
-            push!(actual, x.code)
-            return series_arg(x, name)
-        end
-        x isa Term && !x.mapped && x.element in (Int, Float64, Bool) ||
-            unsupported("scan plate argument")
-        if j in shared
-            # A singleton broadcasts the intact array to every cell.
-            push!(actual, x.n === nothing ? x.code : "[$x]")
-            arg = formal_arg(ctx, inner, x, name)
-            cell.shared[arg] = x
-            return arg
-        end
-        push!(actual, x.code)
-        push!(cell.scalars, name)
-        Term(name, x.element, nothing, x.bounds)
+        x isa Function ? x : scan_argument!(ctx, inner, x, "arg$(length(actual)+1)", j in shared)
     end
     y = only(body!(inner, body, params))
     y isa ScanRows || (y isa Term && !y.mapped && y.element === Float64) ||
