@@ -4937,9 +4937,9 @@ function _jax_call_positional(ctx::_JaxContext, ::typeof(_input_check), args::Ve
         return _jax_call(ctx, check.T.f, args[2:end])
     _jax_traceable_or_lowered(ctx, _input_check, args)
 end
-function _jax_call_positional(ctx::_JaxContext, ::_AuthoredCallCheck{Types}, args::Vector{_PyVal}) where {Types}
-    for (T, x) in zip(Types.parameters, args)
-        _jax_authored_argument(ctx, T, x)
+function _jax_call_positional(ctx::_JaxContext, check::_AuthoredCallCheck, args::Vector{_PyVal})
+    for (each, x) in zip(_authored_argument_checks(check), args)
+        _jax_call_positional(ctx, each, _PyVal[x])
     end
     _PyVal("None", Nothing, true)
 end
@@ -12391,16 +12391,10 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
         p = _jax_cell_plan(p, [_jax_argument_type(_jax_lookup(ctx, p.graph, v)) for v in p.have])
     end
     ctx.host === nothing && (p = _gathered_sum_plan(p))
-    pending = collect(p.checks)
-    function run_checks!()
-        for c in copy(pending)
-            _authored_check(c.f) || continue
-            all(a -> !(a isa Value) || _jax_find(ctx, p.graph, a) !== nothing, c.args) || continue
-            _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, p.graph, a) :
-                _PyVal(repr(a), typeof(a), true) for a in c.args])
-            deleteat!(pending, findfirst(x -> x === c, pending))
-        end
-    end
+    pending = copy(p.checks)
+    run_check!(c) = _jax_input_check!(ctx, p.graph, c)
+    run_checks!() = _emit_ready_checks!(run_check!, pending,
+        c -> _authored_check(c.f) && _jax_check_ready(ctx, p.graph, c))
     run_checks!()
     if ctx.host === nothing && !isempty(ctx.mod.regions)
         # Lexical calls also occur in plate/scan bodies and lazy arms. Their
@@ -12422,11 +12416,14 @@ function _jax_plan!(ctx::_JaxContext, p::Plan; first_cell = nothing)
     end
     # The plan's input checks (`InputCheck`), once its values are known: each
     # translates as its function's JAX translation, usually a runtime check.
-    for c in pending
-        _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, p.graph, a) :
-                                   _PyVal(repr(a), typeof(a), true) for a in c.args])
-    end
+    foreach(run_check!, pending)
 end
+# An input check of a plan over `g`, and whether the scope holds its arguments.
+_jax_input_check!(ctx::_JaxContext, g::Graph, c::InputCheck) =
+    _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, g, a) :
+                               _PyVal(repr(a), typeof(a), true) for a in c.args])
+_jax_check_ready(ctx::_JaxContext, g::Graph, c::InputCheck) =
+    _check_arguments_known(a -> _jax_find(ctx, g, a) !== nothing, c)
 # Each emitted recipe is on `ctx.mod.path` while it is emitted; an emission
 # error records the path where it was raised, innermost recipe last, so the
 # caller can tell a plate cell's recipe from its plate (`_jax_cell_failure`).
@@ -12436,9 +12433,7 @@ function _jax_plan_recipe!(ctx::_JaxContext, p::Plan, recipe::Recipe)
     for c in p.checks
         c.f isa _AuthoredCallCheck || continue
         any(v -> any(o -> canon_id(p.graph, o.id) == canon_id(p.graph, v.id), recipe.outputs), c.f.body) || continue
-        all(a -> !(a isa Value) || _jax_find(ctx, p.graph, a) !== nothing, c.args) || continue
-        _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, p.graph, a) :
-            _PyVal(repr(a), typeof(a), true) for a in c.args])
+        _jax_check_ready(ctx, p.graph, c) && _jax_input_check!(ctx, p.graph, c)
     end
     path = ctx.mod.path
     push!(path, (p, recipe))
@@ -12488,10 +12483,8 @@ function _jax_plan_recipe_body!(ctx::_JaxContext, p::Plan, recipe::Recipe)
         id = canon_id(p.graph, v.id)
         # A collateral output never replaces a value already computed.
         any(s -> haskey(s.values, id), _jax_scope_chain(ctx.scope)) && continue
-        declaration = v.declaration
-        if declaration !== nothing && declaration.role === :local && !(recipe.op isa _BoundConstant)
-            val = _jax_declared_conversion(ctx, declaration.type, val)
-        end
+        T = _assigned_type(recipe, v)
+        T === Any || (val = _jax_declared_conversion(ctx, T, val))
         _jax_define!(ctx, p.graph, v, val)
     end
     ctx.host === nothing || _host_lines!(ctx, first_line)
@@ -12616,14 +12609,9 @@ function _jax_source_recipe(ctx::_JaxContext, p::Plan, recipe::Recipe, op::_Kern
     _has_source(recipe) || _jax_error("a source operation without its source", _jax_where(ctx))
     # The JAX plate is already a batched array. Use its native reduction
     # when the resolved mapper, operator and seed have the same sum type.
-    if length(inputs) == 1 && _jax_is_array(only(inputs).T)
-        plate = get(p.producer, canon_id(p.graph, only(recipe.inputs).id), nothing)
-        if plate !== nothing && _is_authored_plate_op(plate.op)
-            fold = _plate_fold_description(recipe)
-            fold !== nothing && _plate_fold_matches_sum(fold, eltype(only(inputs).T)) &&
-                return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
-        end
-    end
+    length(inputs) == 1 && _jax_is_array(only(inputs).T) &&
+        _plate_array_fold(p, recipe, eltype(only(inputs).T)) === :sum &&
+        return _jax_split_outputs(ctx, recipe, _jax_call(ctx, sum, inputs))
     # A partitioned plate's decided branches take their arm before rewriting.
     recipe = _jax_lane_pruned(recipe)
     stable = _jax_stable_rewrite(ctx, p, recipe, inputs)
@@ -15307,15 +15295,13 @@ function _jax_functions!(mod, bodies, functions, plans, types;
         emit = function(ctx)
             _jax_demanded_recipes!(ctx, p, demand, labels, selector, available)
             for c in first(group).second[1].checks[1:shared_checks]
-                _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, g, a) :
-                    _PyVal(repr(a), typeof(a), true) for a in c.args])
+                _jax_input_check!(ctx, g, c)
             end
             for (fname, (q, w)) in group
                 _jax_emit!(ctx, "if " * selector * " == " * repr(String(fname)) * ":")
                 ctx.scope.indent += 1
                 for c in q.checks[shared_checks + 1:end]
-                    _jax_call(ctx, c.f, _PyVal[a isa Value ? _jax_lookup(ctx, g, a) :
-                        _PyVal(repr(a), typeof(a), true) for a in c.args])
+                    _jax_input_check!(ctx, g, c)
                 end
                 wants = [_jax_returned(ctx, _jax_lookup(ctx, g, v); arrays = true) for v in q.want]
                 outputs[fname] = wants
@@ -15805,23 +15791,8 @@ _jax_py_literal(x::AbstractDict) =
     "{" * join((_jax_py_literal(k) * ": " * _jax_py_literal(v) for (k, v) in x), ", ") * "}"
 _jax_py_literal(x) = throw(ArgumentError("jax_source: no Python literal for a `$(typeof(x))` constant"))
 
-function _jax_have_types(p::Plan, types)
-    names = [v.name for v in p.have]
-    argtypes = if types === nothing
-        Any[valtype(v) for v in p.have]
-    elseif types isa NamedTuple
-        Any[haskey(types, n) ? types[n] : valtype(v) for (n, v) in zip(names, p.have)]
-    else
-        length(types) == length(p.have) || throw(ArgumentError(
-            "jax_source: $(length(types)) types for $(length(p.have)) HAVE values"))
-        Any[types...]
-    end
-    for (n, T) in zip(names, argtypes)
-        _concrete_value_type(T) || throw(ArgumentError(
-            "jax_source: the HAVE value `$n` has type `$T`; pass a concrete type with `types`"))
-    end
-    argtypes
-end
+_jax_have_types(p::Plan, types) =
+    _translation_input_types(p, types, "jax_source"; concrete = _concrete_value_type)
 
 Base.include_dependency(joinpath(@__DIR__, "jax_indexed.py"))
 const _JAX_INDEXED = read(joinpath(@__DIR__, "jax_indexed.py"), String)

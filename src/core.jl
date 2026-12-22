@@ -2788,11 +2788,48 @@ end
 struct _AuthoredCallCheck{Types,Names}
     body::Tuple
 end
+# The checks an authored check makes, one for each argument, in argument order.
+_authored_argument_checks(check::_AuthoredInputCheck) = Any[check]
+_authored_argument_checks(::_AuthoredCallCheck{Types,Names}) where {Types,Names} =
+    Any[_AuthoredInputCheck{T,name}() for (T, name) in zip(Types.parameters, Names)]
 @generated function (::_AuthoredCallCheck{Types,Names})(args::Vararg{Any,N}) where {Types,Names,N}
-    Expr(:block, [:( $(_AuthoredInputCheck{Types.parameters[i],Names[i]}())(args[$i]))
-                  for i in 1:N]..., :(nothing))
+    checks = _authored_argument_checks(_AuthoredCallCheck{Types,Names}(()))
+    Expr(:block, [:($(checks[i])(args[$i])) for i in 1:N]..., :(nothing))
 end
 _authored_check(f) = f isa Union{_AuthoredInputCheck,_AuthoredCallCheck}
+
+# What a recipe's assignment does to its output, for every lowering of a plan:
+# native code, the plan rewrites and each source target. `x::T = expr` in a
+# kernel is a Julia typed local, so assigning converts the value to `T`; an
+# output without a declaration takes any value (`Any`). An inferred `Value{T}`
+# is no declaration, and a declared input is checked, never converted. A bound
+# constant is validated as a boundary value and is not assigned.
+function _assigned_type(value::Value)
+    declaration = value.declaration
+    declaration !== nothing && declaration.role === :local ? declaration.type : Any
+end
+_assigned_type(recipe::Recipe, value::Value) =
+    recipe.op isa _BoundConstant ? Any : _assigned_type(value)
+
+# Run `emit(check)` for each of the `pending` input checks that is `ready`, in
+# order, and drop it: a lowering calls this wherever more values are known.
+function _emit_ready_checks!(emit, pending::Vector{InputCheck}, ready)
+    k = firstindex(pending)
+    while k <= lastindex(pending)
+        check = pending[k]
+        if ready(check)
+            deleteat!(pending, k)
+            emit(check)
+        else
+            k += 1
+        end
+    end
+    pending
+end
+# Whether `known(v)` holds for every graph value `v` that `check` reads; its
+# other arguments are literals.
+_check_arguments_known(known, check::InputCheck) =
+    all(a -> !(a isa Value) || known(a), check.args)
 
 # A cut runs an input check as `_input_check(f, args...)`. The check reads only
 # its input's shape and returns `nothing`, so nothing about it is

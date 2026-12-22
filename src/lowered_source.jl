@@ -455,3 +455,23 @@ end
 _lowered_named(ex) = Meta.isexpr(ex, :tuple) && !isempty(ex.args) &&
     all(x -> Meta.isexpr(x, :(=)) || Meta.isexpr(x, :kw), ex.args)
 _lowered_block(statements) = length(statements) == 1 ? only(statements) : Expr(:block, statements...)
+
+# The input types a plan is translated for: `types` by name or in order, else
+# the graph's declared ones. Each must be one the target holds (`concrete`).
+function _translation_input_types(p::Plan, types, target; concrete = isconcretetype)
+    names = [v.name for v in p.have]
+    argtypes = if types === nothing
+        Any[valtype(v) for v in p.have]
+    elseif types isa NamedTuple
+        Any[get(types, v.name, valtype(v)) for v in p.have]
+    else
+        length(types) == length(p.have) || throw(ArgumentError(
+            "$target: $(length(types)) types for $(length(p.have)) HAVE values"))
+        Any[types...]
+    end
+    for (n, T) in zip(names, argtypes)
+        concrete(T) || throw(ArgumentError(
+            "$target: the HAVE value `$n` has type `$T`; pass a concrete type with `types`"))
+    end
+    argtypes
+end

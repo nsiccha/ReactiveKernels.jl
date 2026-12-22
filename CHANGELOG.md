@@ -22,6 +22,30 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.234
+
+- `cpp_source` converts a kernel's own typed locals, as native Julia does.
+  With `y::Float64 = n` and an integer `n`, C++ kept the integer, so `y * y`
+  could overflow and a division by `s * s` could give `Inf`, without an error.
+  `y::Int = x` of a `Float64` `x` that is no integer now raises the inexact
+  conversion error (status 7 in the portable runtime). Locals inside a
+  `let`, a loop or a helper were already converted.
+- `flatppl_source` refuses a kernel's typed local that would change its
+  value, such as `y::Int = x` of a `Float64` `x`. It emitted `x`. An integer
+  held by a `Float64` local is still emitted as it is.
+- `js_source` applies the stable rewrites across statements, as native
+  preparation, `jax_source` and `cpp_source` do: with `v = exp(a)`,
+  `log(v)` is `a`, where it was `Inf` for a large `a`.
+- `prepare` reduces the converted cells of a plate held by a typed local.
+  With `cells::Vector{Float64} = plate(...)` of integer cells, `sum(cells)`
+  added the integers, which could overflow. Where the types of the plate's
+  arguments are not declared, the reduction still reads the plate's own cells.
+- Native code no longer reads memory it has not written when a typed local of
+  another element type holds a plate or a scan, such as
+  `cells::Vector{Int} = plate(...)` of `Float64` cells. It converted the new
+  array before filling it, so a call could throw `InexactError` at random. The
+  array now has the declared element type from the start.
+
 ## 0.2.233
 
 - `partition_footprint` and `partition_footprints` report the same positions

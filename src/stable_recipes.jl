@@ -162,11 +162,20 @@ end
 # operands the nested function reads where the backend's scope holds them.
 # Its dotted calls are spelled as the rules read them (`_stable_lazy`).
 function _stable_definition(scope, p::Plan, v::Value, k::Int)
+    producer = _stable_producer(scope, p, v)
+    producer === nothing && return nothing
+    r, values = producer
+    view = _stable_view(r)
+    view === nothing && return nothing
+    fresh = Symbol[Symbol("#stable_definition#", k, "#", i) for i in eachindex(view.names)]
+    _rw_substitute(_stable_lazy(view), Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
+end
+# The recipe that defines `v` as above, and the values of its inputs.
+function _stable_producer(scope, p::Plan, v::Value)
     r = get(p.producer, canon_id(p.graph, v.id), nothing)
     if r === nothing
         link = _stable_link(scope, p.graph, v)
-        return link === nothing ? nothing :
-            _stable_definition(scope, link[1], link[2], k)
+        return link === nothing ? nothing : _stable_producer(scope, link[1], link[2])
     end
     r isa Recipe && length(r.outputs) == 1 || return nothing
     r.op isa _KernelSourceOp && !(r.op.f isa _KernelSource) && return nothing
@@ -174,17 +183,14 @@ function _stable_definition(scope, p::Plan, v::Value, k::Int)
     # defined as that value is.
     r.op isa _KernelSourceOp && _has_source(r) && r.source isa Symbol &&
         length(r.inputs) == 1 && _recipe_source_names(r) == [r.source] &&
-        return _stable_definition(scope, p, only(r.inputs), k)
-    view = _stable_view(r)
-    view === nothing && return nothing
+        return _stable_producer(scope, p, only(r.inputs))
     values = Any[]
     for u in r.inputs
         val = _stable_find(scope, p.graph, u)
         val === nothing && return nothing
         push!(values, val)
     end
-    fresh = Symbol[Symbol("#stable_definition#", k, "#", i) for i in eachindex(view.names)]
-    _rw_substitute(_stable_lazy(view), Dict{Symbol,Any}(zip(view.names, fresh))), fresh, values
+    r, values
 end
 
 # `ex` with each called name (`f(x)`, `f.(x)`) that `bound` does not bind

@@ -908,7 +908,7 @@ function _authored_plate_total_recipe(p::Plan, plate_recipe::Recipe)
         selected === nothing || return nothing
         selected = recipe
     end
-    selected
+    selected === nothing || _plate_output_converts(p, plate_recipe) ? nothing : selected
 end
 
 # The selected summing consumer of an authored plate, or `nothing`.
@@ -1231,7 +1231,8 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
                                       offset; consumer = nothing, recycled = nothing,
                                       pointwise_recycled = nothing,
                                       type_offset = nothing, strips = nothing,
-                                      terminals = nothing, columns = nothing)
+                                      terminals = nothing, columns = nothing,
+                                      element_type = nothing)
     _scan_has_history(op) && return _lower_authored_scan_history_native!(
         body, op, callargs, lhs, offset; recycled)
     indices, index, carry, output, output_type, position = gensym.((:scan_indices,
@@ -1273,7 +1274,8 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
     if lhs !== nothing && _scan_includes_init(op)
         seed, similar_ref = callargs[1], GlobalRef(@__MODULE__, :_scan_similar_output)
         promote_ref, length_ref = GlobalRef(Base, :promote_type), GlobalRef(Base, :length)
-        trajectory_type = :($promote_ref($typeof_ref($seed), $output_type))
+        trajectory_type = something(element_type,
+            :($promote_ref($typeof_ref($seed), $output_type)))
         allocation = :($similar_ref($xs, $trajectory_type, $length_ref($indices) + 1))
         buffer!(lhs, recycled === nothing ? allocation : _lane_allocation(recycled,
             trajectory_type, :(($(GlobalRef(Base, :OneTo))($length_ref($indices) + 1),)),
@@ -1287,9 +1289,10 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
         # `position` stays within the `length(indices) + 1` buffer.
         push!(loop_output.args, _inbounds_expr(:($lhs[$position] = $output)))
     elseif lhs !== nothing
-        allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $output_type))
+        buffer_type = something(element_type, output_type)
+        allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $buffer_type))
         buffer!(lhs, recycled === nothing ? allocation :
-            _lane_allocation(recycled, output_type, :($axes_ref($xs)), allocation))
+            _lane_allocation(recycled, buffer_type, :($axes_ref($xs)), allocation))
         push!(initial_output.args, :($lhs[$index] = $output))
         # The buffer shares the sequences' axes, which `index` comes from.
         push!(loop_output.args, _inbounds_expr(:($lhs[$index] = $output)))
@@ -1300,8 +1303,9 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
         # pointwise buffer (`_authored_scan_column_projections`).
         for column in columns
             field = QuoteNode(column.field)
-            column_type = :($(GlobalRef(@__MODULE__, :_scan_column_eltype))(
-                $output_type, $(GlobalRef(Base, :Val))($field)))
+            column_type = something(column.element_type,
+                :($(GlobalRef(@__MODULE__, :_scan_column_eltype))(
+                    $output_type, $(GlobalRef(Base, :Val))($field))))
             allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $column_type))
             buffer!(column.lhs, column.recycled === nothing ? allocation :
                 _lane_allocation(column.recycled, column_type, :($axes_ref($xs)),
@@ -1314,7 +1318,7 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
         end
     end
     if consumer !== nothing
-        cell, args, positions, cell_offset, pointwise_lhs, total_lhs = consumer
+        cell, args, positions, cell_offset, pointwise_lhs, total_lhs, pointwise_type = consumer
         cell_output = gensym(:scan_cell)
         cell_args = Any[i in positions ? output : arg for (i, arg) in enumerate(args)]
         invariant, dynamic, cell_type = _authored_scan_cell_statements(
@@ -1330,9 +1334,10 @@ function _lower_authored_scan_native!(body, op::_AuthoredScanOp, callargs, lhs,
         # does; a cell type that is not a number may have none.
         push!(unpeeled_conditions, :($plate_eltype <: $(Number)))
         if pointwise_lhs !== nothing
-            allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $plate_eltype))
+            buffer_type = something(pointwise_type, plate_eltype)
+            allocation = :($(GlobalRef(@__MODULE__, :_scan_similar_output))($xs, $buffer_type))
             buffer!(pointwise_lhs, pointwise_recycled === nothing ? allocation :
-                _lane_allocation(pointwise_recycled, plate_eltype,
+                _lane_allocation(pointwise_recycled, buffer_type,
                     :($axes_ref($xs)), allocation))
             push!(initial_output.args, :($pointwise_lhs[$index] = $cell_output))
             push!(loop_output.args, :($pointwise_lhs[$index] = $cell_output))
@@ -2246,7 +2251,8 @@ function _scan_hoisted_records!(records, scan_recipe::Recipe, callargs, hoisted,
         output = only(sp.recipes[index].outputs)
         buffer = gensym(Symbol(:scan_hoisted_, output.name))
         push!(records, (; cell..., lhs = buffer, hints = nothing, recycled = nothing,
-                          offset = offset + index - 1, hoisted = true))
+                          offset = offset + index - 1, hoisted = true,
+                          element_type = nothing))
         hoisted_of[cid(output)] = buffer
         slots[offset + index] = buffer
         lhs[step_names[cid(output)]] = buffer
@@ -2283,7 +2289,7 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
                                       hoisting, callargs, lhs, offset,
                                       runtime_ops, runtime_recipes;
                                       type_offset = nothing, recycled = nothing,
-                                      columns = nothing)
+                                      columns = nothing, element_type = nothing)
     op = scan_recipe.op
     region_outputs = Dict{Symbol,Nothing}()
     for record in records
@@ -2312,14 +2318,15 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
                 runtime_ops[1:record.offset], runtime_recipes[1:record.offset],
                 record.op, args, record.callvalues, record.lhs, nothing;
                 recycled = strip ? nothing : record.recycled,
-                input_type_hints = record.hints, into = strip && reuse)
+                input_type_hints = record.hints, element_type = record.element_type,
+                into = strip && reuse)
         end
         block
     end
     if isempty(outer)
         emit_plates!(body, false, false; ordinary = true)
         return _lower_authored_scan_native!(body, op, callargs, lhs, offset;
-                                            type_offset, recycled, columns)
+                                            type_offset, recycled, columns, element_type)
     end
     lo, hi, axis = gensym(:strip_lo), gensym(:strip_hi), gensym(:strip_axis)
     views = Dict(arg => gensym(:strip_lane) for arg in outer)
@@ -2336,11 +2343,11 @@ function _lower_authored_scan_strips!(body, scan_recipe::Recipe, records,
             $(GlobalRef(Base, :last))($axis))))
     emit_plates!(bind_views(fused), true, false)
     _lower_authored_scan_native!(fused, op, callargs, lhs, offset; type_offset,
-        recycled, columns, strips = (; positions, lo, hi, axis, refill,
+        recycled, columns, element_type, strips = (; positions, lo, hi, axis, refill,
                                        hoisted = hoisting.lhs))
     ordinary = emit_plates!(Expr(:block), false, false; ordinary = true)
     _lower_authored_scan_native!(ordinary, op, callargs, lhs, offset; type_offset,
-                                 recycled, columns)
+                                 recycled, columns, element_type)
     ready = Expr(:call, GlobalRef(@__MODULE__, :_plate_strip_ready), outer..., others...)
     isempty(hoisting.types) || (ready = Expr(:&&, ready,
         Expr(:call, GlobalRef(@__MODULE__, :_scan_hoisted_numbers), hoisting.types...)))
@@ -4620,13 +4627,8 @@ function _native_plate_inline_arm(entry, by_name, declarations)
         end
         if _all_of(v -> canon_id(g, v.id) in invariant, q.inputs)
             push!(invariant, output)
-            decl = outval.declaration
-            if !(q.op isa _BoundConstant) && decl !== nothing &&
-                    decl.role === :local && decl.type !== Any
-                push!(declarations, Expr(:local, Expr(:(::), local_name, decl.type)))
-            else
-                push!(declarations, Expr(:local, local_name))
-            end
+            T = _assigned_type(q, outval)
+            push!(declarations, Expr(:local, T === Any ? local_name : Expr(:(::), local_name, T)))
             push!(once.args, Expr(:(=), local_name, call))
         else
             q.op isa _BoundConstant ||
@@ -4649,8 +4651,7 @@ function _native_plate_inline_arm(entry, by_name, declarations)
 end
 
 _authored_cell_contract(p::Plan) = !isempty(p.checks) || any(
-    v -> v.declaration !== nothing && v.declaration.role === :local,
-    (v for r in p.recipes for v in r.outputs))
+    v -> _assigned_type(v) !== Any, (v for r in p.recipes for v in r.outputs))
 
 # Guard-only type evidence must not invoke a container's eltype methods.
 # Reflect only native primitive storage; arbitrary broadcasting/read protocols
@@ -4796,14 +4797,7 @@ function _plate_contract_value_types(p::Plan; have_types = nothing, checked::Boo
         for (v, T) in zip(r.outputs, inferred)
             cid = canon_id(g, v.id)
             haskey(types, cid) && continue # the first selected binding owns it
-            declaration = v.declaration
-            if !(r.op isa _BoundConstant) && declaration !== nothing &&
-                    declaration.role === :local
-                D = declaration.type
-                T = isconcretetype(D) ? D :
-                    _promote_op(_declared_body_value, Type{D}, T)
-            end
-            types[cid] = T
+            types[cid] = _assigned_value_type(_assigned_type(r, v), T)
         end
     end
     types
@@ -5036,9 +5030,8 @@ function _plate_movable_args(inner::Plan)
         raw_types = _plate_movable_recipe_types(r, input_sets)
         (raw_types === nothing || isempty(raw_types)) && continue
         out = only(r.outputs)
-        if out.declaration !== nothing && out.declaration.role === :local &&
-                out.declaration.type !== Any
-            D = out.declaration.type
+        D = _assigned_type(out)
+        if D !== Any
             (D isa DataType && isconcretetype(D) &&
              all(T -> _plate_nothrow(Base.convert, (Type{D}, T)), raw_types)) || continue
             raw_types = DataType[D]
@@ -5329,7 +5322,7 @@ Base.@nospecializeinfer function _plate_branch_arm_recipes!(
     value = canon_id(ag, only(arm.want).id)
     haskey(mapping, value) && return nothing
     final = only(arm.want)
-    separate = final.declaration !== nothing && final.declaration.role === :local
+    separate = _assigned_type(final) !== Any
     mapping[value] = separate ?
         value!(copied, final.name, valtype(final); declaration = final.declaration) : only(r.outputs)
     recipes = Recipe[]
@@ -5706,11 +5699,12 @@ end
 # A concrete declaration fixes the result type; a bound constant is exempt.
 @inline _declared_body_value(::Type{D}, value) where {D} =
     (local assigned::D = value; assigned)
+# The type a value of type `T` has once assigned to a local of type `D`.
+_assigned_value_type(@nospecialize(D), @nospecialize(T)) =
+    D === Any ? T : isconcretetype(D) ? D : _promote_op(_declared_body_value, Type{D}, T)
 function _declared_body_type(declared, recipe, output, T)
-    declaration = output.declaration
-    declared && !(recipe.op isa _BoundConstant) && declaration !== nothing &&
-        declaration.role === :local || return T
-    D = declaration.type
+    D = declared ? _assigned_type(recipe, output) : Any
+    D === Any && return T
     isconcretetype(D) && return D
     # An abstract declaration can still change the value's concrete type,
     # such as `Integer` assigned a Float64. Infer the actual conversion and
@@ -6288,10 +6282,8 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         get(plate_type_exprs, canon_id(inner.graph, only(inner.want).id),
             GlobalRef(Core, :Any)) : nested.type
     inferred_eltype = only(_bind_native_type_exprs!(body, [inferred_eltype]))
-    # A caller that already fixes the element type (the non-allocating step of
-    # a declared `Array{T}` plate output, whose cache is an `Array{T}`) passes
-    # it as `element_type`: each cell then converts on store, as the declared
-    # typed local converts the whole result in the ordinary native kernel.
+    # A caller that already fixes the element type (`_declared_buffer_eltype`)
+    # passes it as `element_type`: each cell then converts on store.
     push!(body.args, Expr(:(=), plate_eltype, element_type !== nothing ? element_type :
         Expr(:call, GlobalRef(@__MODULE__, :_plate_result_eltype),
              inferred_eltype, valtype(only(inner.want)))))
@@ -6354,7 +6346,7 @@ Base.@nospecializeinfer function _lower_authored_plate_cells_native!(
         dependencies, locals, op_offset, scan_offsets, plate_type_exprs, nested,
         lane_arms; nonempty, total_fold, runtime_ops, runtime_recipes, program,
         deferred, readonly_slices,
-        batch = element_type === nothing && !one ? batch : nothing, cell, one,
+        batch = one ? nothing : batch, cell, one,
         bound, total_seed, contract_types)
 end
 
@@ -6835,10 +6827,7 @@ Base.@nospecializeinfer function _lower_authored_plate_loop_native!(
             output = only(recipe.outputs)
             out = locals[canon_id(inner.graph, output.id)]
             if !isempty(roots) || late
-                declaration = output.declaration
-                if declaration === nothing || declaration.role !== :local
-                    push!(body.args, Expr(:local, out))
-                end
+                _assigned_type(output) === Any && push!(body.args, Expr(:local, out))
                 continue
             end
             if guarded && !(recipe_index - 1 in above)
@@ -8574,14 +8563,19 @@ end
 function _declare_typed_output!(body::Expr, value::Value, name, declared::Set{Symbol})
     name isa Symbol || return
     name in declared && return
-    declaration = value.declaration
-    declaration === nothing && return
-    declaration.role === :local || return
-    T = declaration.type
+    T = _assigned_type(value)
     T === Any && return
     push!(declared, name)
     push!(body.args, Expr(:local, Expr(:(::), name, T)))
 end
+
+# The element type of the array that the cells or steps of recipe `r` fill for
+# its output, where a typed local fixes it, or `nothing`. The local holds the
+# array before its entries are written, so an array of another element type
+# would be converted there, from memory that no cell has set. `declared` is
+# whether the lowering declares its typed locals.
+_declared_buffer_eltype(declared::Bool, r::Recipe) = declared ?
+    first(_declared_array_layout(_assigned_type(r, only(r.outputs)))) : nothing
 
 # An unannotated outer recipe can still have a provably scalar result. RKPPL
 # uses such values for synthesized distribution arguments (`1 - omega`, for
@@ -9166,6 +9160,8 @@ function _lower_with_ops_collecting(p::Plan;
                 push!(assigned, canon_id(g, only(total_recipe.outputs).id))
                 push!(skipped_recipes, total_recipe.id)
             end
+            pointwise_type = _declared_buffer_eltype(
+                declare_types && pointwise_lhs !== nothing, r)
             if declare_types
                 pointwise_lhs === nothing ||
                     _declare_typed_output!(body, pointwise, pointwise_lhs, declared)
@@ -9191,7 +9187,7 @@ function _lower_with_ops_collecting(p::Plan;
                 append!(runtime_ops, _kernel_ops(r.op.kernel))
                 append!(runtime_recipes, r.op.kernel.lowered_recipes)
                 consumer = (r.op.kernel, callargs, positions, cell_offset,
-                            pointwise_lhs, total_lhs)
+                            pointwise_lhs, total_lhs, pointwise_type)
                 _lower_authored_scan_native!(
                     body, scan_recipe.op, scan_args, nothing, scan_offset; consumer,
                     pointwise_recycled = recycled(pointwise_id),
@@ -9201,6 +9197,7 @@ function _lower_with_ops_collecting(p::Plan;
                     Any[type_hints[canon_id(g, v.id)] for v in r.inputs]
                 strip_plates[r.id] = (; op = r.op, callargs, callvalues,
                     lhs = pointwise_lhs, hints, recycled = recycled(pointwise_id),
+                    element_type = pointwise_type,
                     offset = length(runtime_ops), hoisted = false)
                 # Reserve this plate's table slots here; its code is emitted
                 # with the scan (`_lower_authored_scan_strips!`).
@@ -9239,7 +9236,7 @@ function _lower_with_ops_collecting(p::Plan;
                     total_fold, contract_types, program = own_program,
                     readonly_slices, batch,
                     element_type = plate_element_types ?
-                        first(_declared_array_layout(valtype(pointwise))) : nothing,
+                        first(_declared_array_layout(valtype(pointwise))) : pointwise_type,
                     input_type_hints = type_hints === nothing ? nothing :
                         Any[type_hints[canon_id(g, v.id)] for v in r.inputs])
                 # Keep the declaration for Julia's inference. The assertion
@@ -9398,7 +9395,9 @@ function _lower_with_ops_collecting(p::Plan;
                     declare_types &&
                         _declare_typed_output!(body, column, nm(column), declared)
                     push!(columns, (; projection.field, lhs = nm(column),
-                                    recycled = recycled(column_id)))
+                                    recycled = recycled(column_id),
+                                    element_type = _declared_buffer_eltype(
+                                        declare_types, projection.recipe)))
                 end
                 # Nothing reads the rows themselves.
                 lhs = nothing
@@ -9422,12 +9421,14 @@ function _lower_with_ops_collecting(p::Plan;
                 _lower_authored_scan_strips!(body, r, records, hoisting,
                     callargs, lhs, scan_index, runtime_ops,
                     runtime_recipes; type_offset, recycled = lhs === nm(output) ?
-                        recycled(canon_id(g, output.id)) : nothing, columns)
+                        recycled(canon_id(g, output.id)) : nothing, columns,
+                    element_type = _declared_buffer_eltype(declare_types, r))
             elseif consumer === nothing
                 output = only(r.outputs)
                 _lower_authored_scan_native!(body, r.op, callargs, lhs, scan_index;
                     type_offset, recycled = lhs === nm(output) ?
-                        recycled(canon_id(g, output.id)) : nothing, columns)
+                        recycled(canon_id(g, output.id)) : nothing, columns,
+                    element_type = _declared_buffer_eltype(declare_types, r))
             else
                 # Emit at the plate, where all its scalar inputs are ready.
                 pending_scans[consumer.id] = (r, callargs, scan_index, type_offset)

@@ -1626,9 +1626,9 @@ function _js_function_call(ir::_JsIR, ::typeof(_input_check), args, RT)
     check isa _JsVal && check.static && _authored_check(check.value) || return nothing
     _js_function_call(ir, check.value, Any[args[2:end]...], Nothing)
 end
-function _js_function_call(ir, ::_AuthoredCallCheck{Types}, args, RT) where {Types}
-    for (T, value) in zip(Types.parameters, args)
-        result = _js_authored_argument(ir, T, value)
+function _js_function_call(ir, check::_AuthoredCallCheck, args, RT)
+    for (each, value) in zip(_authored_argument_checks(check), args)
+        result = _js_function_call(ir, each, Any[value], RT)
         result isa _JsVal && result.T === Union{} && return result
     end
     _js_static(nothing)
@@ -1641,6 +1641,15 @@ function _js_declared_conversion(ir, T, value)
         return _js_materialize!(ir, _JsBroadcast(eltype(T), Any[value], Nothing), T)
     end
     _js_call!(ir, convert, Any[_js_static(T), value], T)
+end
+
+# Output `v` of `recipe` as its assignment leaves it (`_assigned_type`).
+function _js_assigned!(ir, recipe::Recipe, v::Value, value)
+    T = _assigned_type(recipe, v)
+    T === Any && return value
+    value = _js_declared_conversion(ir, T, value)
+    _js_flush!(ir)
+    value
 end
 
 # The `MethodError` of a keyword call `f(x; a, b)` that no method of `f`
@@ -3042,16 +3051,12 @@ function _js_plate_fold!(ir, p, r, inputs)
     length(inputs) == 1 || return nothing
     x = only(inputs)
     _js_isflatvector(x) || _js_matlike(x) || return nothing
-    plate = get(p.producer, canon_id(p.graph, only(r.inputs).id), nothing)
-    plate !== nothing && _is_authored_plate_op(plate.op) || return nothing
-    fold = _plate_fold_description(r)
-    fold === nothing && return nothing
     T = eltype(_js_type(x))
-    counted = _plate_counted_fold(fold.reducer) && T === Float64
-    counted || _plate_fold_matches_sum(fold, T) || return nothing
+    fold = _plate_array_fold(p, r, T)
+    fold === nothing && return nothing
     S = typeof(Base.reduce_empty(Base.add_sum, T))
     total = _js_call!(ir, sum, inputs, S)
-    counted || return total, S
+    fold === :sum && return total, S
     n = _js_call!(ir, length, inputs, Int)
     _js_call!(ir, /, Any[total, n], Float64), Float64
 end
@@ -3082,6 +3087,26 @@ function _js_unguard!(fn::_JsFn, at::Int)
     end
 end
 
+# A recipe's operation through the stable rewrites, read with the definitions
+# of its inputs as every source target reads them (`_stable_producer`), and the
+# values it takes: `log(v)` of `v = exp(u)` is `u`.
+struct _JsStableScope
+    values::Dict{ValueId,Any}
+end
+_stable_find(scope::_JsStableScope, g::Graph, v::Value) = get(scope.values, canon_id(g, v.id), nothing)
+_stable_link(::_JsStableScope, ::Graph, ::Value) = nothing
+function _js_stable_recipe(p::Plan, recipe::Recipe, inputs, values)
+    producers, operands = Pair{Int,Recipe}[], copy(inputs)
+    for (i, v) in enumerate(recipe.inputs)
+        found = _stable_producer(_JsStableScope(values), p, v)
+        found === nothing && continue
+        push!(producers, i => found[1])
+        append!(operands, found[2])
+    end
+    stable = _stable_recipe_op(recipe, producers)
+    stable === recipe.op ? (stable, inputs) : (stable, operands)
+end
+
 # The recipes of a plan, in order, in the current function. Returns its WANT
 # values, or `nothing` when control cannot reach the end of this plan.
 function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = p.checks,
@@ -3089,18 +3114,15 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
     mod = fn.mod
     kir = _js_ir(fn, only(Base.code_lowered(_js_noop, Tuple{})), 0)
     # The plan's input checks, each as soon as its arguments are known.
-    checks = collect(checks)
-    function run_checks!()
-        for c in copy(checks)
-            all(a -> !(a isa Value) || haskey(values, canon_id(p.graph, a.id)), c.args) || continue
-            args = Any[a isa Value ? values[canon_id(p.graph, a.id)] :
-                       _js_bound(mod, a, "check_arg_" * string(i))
-                       for (i, a) in enumerate(c.args)]
-            v = _js_call!(kir, c.f, args, Nothing)
-            _js_flush!(kir)
-            _js_effect!(fn, v)
-            deleteat!(checks, findfirst(x -> x === c, checks))
-        end
+    pending = InputCheck[checks...]
+    known(a) = haskey(values, canon_id(p.graph, a.id))
+    run_checks!() = _emit_ready_checks!(pending, c -> _check_arguments_known(known, c)) do c
+        args = Any[a isa Value ? values[canon_id(p.graph, a.id)] :
+                   _js_bound(mod, a, "check_arg_" * string(i))
+                   for (i, a) in enumerate(c.args)]
+        v = _js_call!(kir, c.f, args, Nothing)
+        _js_flush!(kir)
+        _js_effect!(fn, v)
     end
     run_checks!()
     for recipe in p.recipes
@@ -3119,6 +3141,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         start = length(fn.lines)
         before = copy(fn.taken)
         fold = _js_plate_fold!(kir, p, recipe, inputs)
+        stable, operands = fold === nothing && _simplify() && op isa Union{_KernelSourceOp,Function} ?
+            _js_stable_recipe(p, recipe, inputs, values) : (op, inputs)
         result, RT = if fold !== nothing
             _js_flush!(kir)
             fold
@@ -3145,9 +3169,8 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
             value = _js_region_guard(p, metadata) || _js_index_runs(p, metadata) ?
                 _js_static(op.value) : _js_bound(mod, op.value, hint)
             value, typeof(op.value)
-        elseif op isa _KernelSourceOp
-            stable = _simplify() ? _stable_recipe_op(recipe) : op
-            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, inputs, hint)
+        elseif op isa _KernelSourceOp || op isa Function && stable !== op
+            _js_inline!(fn, stable === op ? getfield(op, :f) : stable, operands, hint)
         elseif op isa _HoistedPlateOp
             _js_plate!(fn, op.plate, inputs, hint; split = op.split)
         elseif op isa _AuthoredPlateOp
@@ -3173,11 +3196,7 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
         end
         if length(recipe.outputs) == 1
             v = only(recipe.outputs)
-            declaration = v.declaration
-            if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
-                result = _js_declared_conversion(kir, declaration.type, result)
-                _js_flush!(kir)
-            end
+            result = _js_assigned!(kir, recipe, v, result)
             if held && !(result isa _JsVal && !result.static)
                 _js_unguard!(fn, start)
                 start -= 1
@@ -3227,18 +3246,13 @@ function _js_plan_body!(fn::_JsFn, p::Plan, values::Dict{ValueId,Any}; checks = 
                     _js_flush!(kir)
                     entry
                 end
-                declaration = v.declaration
-                if declaration !== nothing && declaration.role === :local && !(op isa _BoundConstant)
-                    item = _js_declared_conversion(kir, declaration.type, item)
-                    _js_flush!(kir)
-                end
-                values[canon_id(p.graph, v.id)] = item
+                values[canon_id(p.graph, v.id)] = _js_assigned!(kir, recipe, v, item)
             end
         end
         run_checks!()
         pop!(mod.stack)
     end
-    isempty(checks) || _js_error(mod, "an input check of `", first(checks).f, "` reads a value the plan does not compute")
+    isempty(pending) || _js_error(mod, "an input check of `", first(pending).f, "` reads a value the plan does not compute")
     Any[values[canon_id(p.graph, v.id)] for v in p.want]
 end
 
@@ -3723,6 +3737,10 @@ an exact `Number` integer (`|x| <= 2^53`) or a signed 64-bit `BigInt`.
 `random_fold` and `random_index` return a `BigInt`. Vector reads check such
 indices before conversion. Number-only arithmetic on either result raises
 `JSEmissionError`.
+A numerically fragile composition is computed in the stable form native
+preparation gives it, read together with the statements that compute its
+inputs: `log(v)` of `v = exp(a)` is `a`. A kernel prepared with
+`simplify = false` keeps its compositions as written.
 Plain Julia helpers are translated from their
 typed code, branches, early returns and loops included, without annotation;
 helpers taking views retain the view's parent and index expressions by inlining
@@ -3820,20 +3838,4 @@ _js_want_names(position::Int, p::Plan) = p.want[position].name
 _js_want_names(shape::Tuple, p::Plan) = map(x -> _js_want_names(x, p), shape)
 _js_want_names(shape::NamedTuple, p::Plan) = map(x -> _js_want_names(x, p), shape)
 
-function _js_have_types(p::Plan, types)
-    names = [v.name for v in p.have]
-    argtypes = if types === nothing
-        Any[valtype(v) for v in p.have]
-    elseif types isa NamedTuple
-        Any[haskey(types, n) ? types[n] : valtype(v) for (n, v) in zip(names, p.have)]
-    else
-        length(types) == length(p.have) || throw(ArgumentError(
-            "js_source: $(length(types)) types for $(length(p.have)) HAVE values"))
-        Any[types...]
-    end
-    for (n, T) in zip(names, argtypes)
-        isconcretetype(T) || throw(ArgumentError(
-            "js_source: the HAVE value `$n` has type `$T`; pass a concrete type with `types`"))
-    end
-    argtypes
-end
+_js_have_types(p::Plan, types) = _translation_input_types(p, types, "js_source")

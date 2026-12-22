@@ -102,10 +102,7 @@ end
 # plate cells. The legacy `declares` argument remains for internal callers;
 # inferred Value metadata never adds an assignment conversion or assertion.
 function _declared_value_type(::Bool, recipe::Recipe, value::Value, inferred = Any)
-    declaration = value.declaration
-    recipe.op isa _BoundConstant && return inferred
-    declaration !== nothing && declaration.role === :local || return inferred
-    T = declaration.type
+    T = _assigned_type(recipe, value)
     T === Any && return inferred
     isconcretetype(T) && return T
     assigned = _inferred_recipe_type(_declared_body_value, (Type{T}, inferred))

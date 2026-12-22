@@ -58,23 +58,16 @@ function _plate_recipe_output_type(r::Recipe, input_types)
         T = typeof(r.op.value)
         return T isa DataType && isconcretetype(T) ? T : Any
     end
-    T = _plate_movable_return_type(r.op, input_types)
-    out = only(r.outputs)
-    if out.declaration !== nothing && out.declaration.role === :local &&
-            out.declaration.type !== Any
-        D = out.declaration.type
-        T = isconcretetype(D) ? D : _promote_op(_declared_body_value, Type{D}, T)
-    end
-    T
+    _assigned_value_type(_assigned_type(only(r.outputs)),
+                         _plate_movable_return_type(r.op, input_types))
 end
 
 function _plate_recipe_pure_nothrow(r::Recipe, input_types; nothrow::Bool = true)
     r.effectful && return false
     r.op isa _BoundConstant && return true
     r.op isa _LoweredOnlyOp && return false
-    out = only(r.outputs)
-    typed_local = out.declaration !== nothing && out.declaration.role === :local &&
-        out.declaration.type !== Any
+    D = _assigned_type(only(r.outputs))
+    typed_local = D !== Any
     # `identity` and written numeric literals are pure and nonthrowing for any
     # value type unless a typed local declaration inserts a conversion.
     if !typed_local && ((r.op === identity && length(r.inputs) == 1) || _partial_written_literal(r))
@@ -84,7 +77,6 @@ function _plate_recipe_pure_nothrow(r::Recipe, input_types; nothrow::Bool = true
         return false
     _plate_pure_nothrow(r.op, input_types; nothrow) || return false
     if typed_local
-        D = out.declaration.type
         T = _plate_movable_return_type(r.op, input_types)
         (isconcretetype(D) && isconcretetype(T) &&
          _plate_pure_nothrow(Base.convert, (Type{D}, T); nothrow)) || return false

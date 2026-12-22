@@ -589,7 +589,7 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_boun
         copied isa Type && isconcretetype(copied) && isconcretetype(viewed) &&
             viewed !== copied || (_readonly_keeps_copy(q, "the copy's or the view's type is " *
                 "not concrete, or they are one type"; copied, viewed); continue)
-        declared = _readonly_declared_type(only(q.outputs))
+        declared = _assigned_type(only(q.outputs))
         viewed <: declared || (_readonly_keeps_copy(q, "its declared type would convert a " *
             "view back to a copy"; declared, viewed); continue)
         readers = [reader for reader in inner.recipes
@@ -612,12 +612,6 @@ function _readonly_cell_slices(p::Plan, r::Recipe, types; bound = _readonly_boun
         end
     end
     marked
-end
-
-# The type a source-typed local converts its value to (`_declare_typed_output!`).
-function _readonly_declared_type(value::Value)
-    declaration = value.declaration
-    declaration !== nothing && declaration.role === :local ? declaration.type : Any
 end
 
 # A slice its cell may read in place, as a recipe of the plan a nested plate's

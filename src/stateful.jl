@@ -312,17 +312,36 @@ end
 @inline (op::_StableRecipeOp)(args...) = op.f(op.constants, op.callables, args...)
 
 # The original operation, or a callable for the recipe's rewritten body.
-# Reactive getters and JavaScript emission both evaluate one recipe at a time.
-function _stable_recipe_op(r::Recipe)
+# `producers` pairs an input's position with the recipe that defines it, for an
+# evaluator whose values cannot be replaced after they are computed: the
+# rewritten body may then read a producer's operand in place of its value, and
+# takes every producer's inputs, in order, after the recipe's own. A reactive
+# getter names none.
+function _stable_recipe_op(r::Recipe, producers = ())
     params = Any[Symbol("#reactive_input#", i) for i in eachindex(r.inputs)]
-    inlined = _inline_source_form(r, params, 1)
-    inlined === nothing && return r.op
-    ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, params...),
-               Expr(:block, inlined[1]))
-    rewritten = _stable_rewrites(ast, (r,))
+    form = _stable_statement(r, params, 1)
+    form === nothing && return r.op
+    recipes, definitions = Recipe[r], Dict{Symbol,Any}()
+    for (position, producer) in producers
+        operands = Any[Symbol("#reactive_input#", length(params) + i) for i in eachindex(producer.inputs)]
+        append!(params, operands)
+        push!(recipes, producer)
+        definition = _stable_statement(producer, operands, length(recipes))
+        definition === nothing || (definitions[params[position]] = definition)
+    end
+    ast = Expr(:function, Expr(:tuple, _CONSTANTS_ARG, _CALLABLES_ARG, params...), Expr(:block, form))
+    rewritten = _stable_rewrites(ast, Tuple(recipes), definitions)
     rewritten === ast && return r.op
-    constants, callables = _lowering_tables(Any[r.op])
+    constants, callables = _lowering_tables(Any[q.op for q in recipes])
     _StableRecipeOp(compile(rewritten), constants, _native_table(rewritten, callables))
+end
+# Recipe `r` at table position `slot` as the statement over `args` that the
+# rewrites read, or `nothing` where it keeps its call. A function's call is
+# rewritten only through its operands' definitions.
+function _stable_statement(r::Recipe, args, slot::Int)
+    r.op isa Function && return Expr(:call, r.op, args...)
+    form = _inline_source_form(r, args, slot)
+    form === nothing ? nothing : form[1]
 end
 
 # A plate, a plate cell or a scan run as `prepare` runs it: a one-recipe plan

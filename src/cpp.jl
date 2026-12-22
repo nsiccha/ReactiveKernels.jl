@@ -1360,6 +1360,9 @@ function _cpp_pass_new_local!(ctx, name, value, code)
     _cpp_pass_storage!(ctx, value.code, code, _cpp_reads_last(reads, name, value.T),
                        _cpp_field_indices(reads, name, value.T))
 end
+# `value` once assigned to a local of type `T`, which converts it (`x::T = value`).
+_cpp_assigned(ctx, @nospecialize(T), value) =
+    _cpp_operand_type(value) <: T ? value : _cpp_call(ctx, T, Any[value])
 function _cpp_assign!(ctx, lhs, value)
     # A name bound to a type (`T = _rw_float(a, b)`, a stable form's float
     # type) is known while translating: later reads see the type, as they see
@@ -1384,8 +1387,7 @@ function _cpp_assign!(ctx, lhs, value)
         _cpp_declare!(ctx, lhs, T)
     end
     if lhs isa Symbol && haskey(ctx.declarations, lhs)
-        T = ctx.declarations[lhs]
-        value.T <: T || (value = _cpp_call(ctx, T, Any[value]))
+        value = _cpp_assigned(ctx, ctx.declarations[lhs], value)
     end
     if !_cpp_is_portable(ctx) && lhs isa Symbol && _stored_array(value.T) && value.owned &&
            any(pair -> first(pair) != lhs && last(pair) isa _CppValue &&
@@ -4108,11 +4110,11 @@ function _cpp_authored_check(ctx, ::_AuthoredInputCheck{T,Name}, args) where {T,
         "; a failing authored argument check is not translated yet")
     nothing
 end
-function _cpp_authored_check(ctx, ::_AuthoredCallCheck{Types,Names}, args) where {Types,Names}
+function _cpp_authored_check(ctx, check::_AuthoredCallCheck{Types}, args) where {Types}
     length(args) == length(Types.parameters) || _cpp_error(ctx,
         "authored call check argument count differs from its declaration")
-    for (T, name, value) in zip(Types.parameters, Names, args)
-        _cpp_authored_check(ctx, _AuthoredInputCheck{T,name}(), Any[value])
+    for (each, value) in zip(_authored_argument_checks(check), args)
+        _cpp_authored_check(ctx, each, Any[value])
     end
     nothing
 end
@@ -4142,14 +4144,11 @@ end
 function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
     plan = _gathered_sum_plan(plan)
     pending = copy(plan.checks)
-    function check_ready!()
-        for check in copy(pending)
-            all(a -> !(a isa Value) || haskey(values, canon_id(plan.graph, a.id)), check.args) || continue
-            args = Any[a isa Value ? values[canon_id(plan.graph, a.id)] :
-                       _cpp_literal(ctx, a) for a in check.args]
-            _cpp_input_check(ctx, check.f, args)
-            deleteat!(pending, findfirst(c -> c === check, pending))
-        end
+    known(a) = haskey(values, canon_id(plan.graph, a.id))
+    check_ready!() = _emit_ready_checks!(pending, c -> _check_arguments_known(known, c)) do check
+        args = Any[a isa Value ? values[canon_id(plan.graph, a.id)] :
+                   _cpp_literal(ctx, a) for a in check.args]
+        _cpp_input_check(ctx, check.f, args)
     end
     # A value whose storage only it holds passes that storage on where one
     # recipe input, and no WANT, reads it (`_cpp_pass_storage!`). A check is
@@ -4197,6 +4196,15 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
             stable === nothing ? _cpp_call(work, op, args) : stable
         end
         _cpp_end_pending!(ctx, marks)
+        # A typed local of the plan converts its value (`_assigned_type`), in
+        # the scope that computes it. A value of no return is assigned nowhere.
+        if length(recipe.outputs) == 1
+            T = _assigned_type(recipe, only(recipe.outputs))
+            if !(_cpp_operand_type(value) <: T)
+                value isa _CppLazyArray && (value = _cpp_materialize(work, value.broadcast))
+                value = _cpp_assigned(work, T, _cpp_unstored(value) ? value : _cpp_value(work, value))
+            end
+        end
         if held
             computed = _cpp_is_function(value) ? value : _cpp_value(work, value)
             if computed isa _CppValue && computed.T in _CPP_SCALAR_TYPES
@@ -4248,13 +4256,23 @@ function _cpp_plan_body!(ctx, plan::Plan, values; first_cell = nothing)
             if length(recipe.outputs) == 1
                 values[id] = _CppValue(name, value.T, value.owned, _cpp_char_literal(value))
             elseif _cpp_is_record(value.T)
-                values[id] = _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i),
-                                       _cpp_field_owned(value.owned, i))
+                field = _CppValue("std::get<$(i-1)>($name)", _cpp_record_type(value.T, i),
+                                  _cpp_field_owned(value.owned, i))
+                T = _assigned_type(recipe, output)
+                if !(field.T <: T)
+                    # Converted once, here, as the assignment does.
+                    field = _cpp_value(ctx, _cpp_assigned(ctx, T, field))
+                    field_name = _cpp_name!(ctx, output.name)
+                    _cpp_line!(ctx, "auto " * field_name * " = " * field.code * ";")
+                    field = _CppValue(field_name, field.T, field.owned)
+                end
+                values[id] = field
             else
                 # A vector's entries are bound here, in order, as Julia binds
                 # them, so one too short throws whether or not the entry is read.
-                element = _cpp_value(ctx, _cpp_destructure_element(ctx,
-                    _CppValue(name, value.T, value.owned), i))
+                element = _cpp_value(ctx, _cpp_assigned(ctx, _assigned_type(recipe, output),
+                    _cpp_value(ctx, _cpp_destructure_element(ctx,
+                        _CppValue(name, value.T, value.owned), i))))
                 element_name = _cpp_name!(ctx, output.name)
                 _cpp_line!(ctx, "auto " * element_name * " = " * element.code * ";")
                 values[id] = _CppValue(element_name, element.T, element.owned)

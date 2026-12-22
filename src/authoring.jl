@@ -2027,24 +2027,19 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     end
     statements = bindings
     pending_checks = copy(p.checks)
-    ready(c) = all(a -> !(a isa Value) || haskey(expr_of, canon_id(g, a.id)), c.args)
-    function emit_checks!()
-        for c in pending_checks
-            ready(c) || continue
-            f = c.f isa _AuthoredCallCheck ? typeof(c.f)(()) : c.f
-            push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check), QuoteNode(f),
-                (a isa Value ? expr_of[canon_id(g, a.id)] : a for a in c.args)...))
-        end
-        filter!(c -> !ready(c), pending_checks)
+    ready(c) = _check_arguments_known(a -> haskey(expr_of, canon_id(g, a.id)), c)
+    emit_checks!() = _emit_ready_checks!(pending_checks, ready) do c
+        f = c.f isa _AuthoredCallCheck ? typeof(c.f)(()) : c.f
+        push!(statements, Expr(:call, GlobalRef(@__MODULE__, :_input_check), QuoteNode(f),
+            (a isa Value ? expr_of[canon_id(g, a.id)] : a for a in c.args)...))
     end
     typed_locals = false
     function declare_outputs!(values, names)
         for (value, name) in zip(values, names)
-            declaration = value.declaration
-            declaration === nothing && continue
-            declaration.role === :local || continue
+            T = _assigned_type(value)
+            T === Any && continue
             typed_locals = true
-            push!(statements, Expr(:local, Expr(:(::), name, declaration.type)))
+            push!(statements, Expr(:local, Expr(:(::), name, T)))
         end
     end
     for r in p.recipes
