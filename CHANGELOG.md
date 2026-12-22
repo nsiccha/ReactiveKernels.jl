@@ -22,6 +22,21 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.226
+
+- `cpp_source` converts a kernel's own typed locals, as native Julia does.
+  With `y::Float64 = n` and an integer `n`, C++ kept the integer, so `y * y`
+  could overflow and a division by `s * s` could give `Inf`, without an error.
+  `y::Int = x` of a `Float64` `x` that is no integer now raises the inexact
+  conversion error (status 7 in the portable runtime). Locals inside a
+  `let`, a loop or a helper were already converted.
+- `flatppl_source` refuses a typed local whose value would have to be
+  converted, such as `y::Float64 = n` of an integer. It emitted the
+  unconverted value. Convert the input, or drop the annotation.
+- `js_source` applies the stable rewrites across statements, as native
+  preparation, `jax_source` and `cpp_source` do: with `v = exp(a)`,
+  `log(v)` is `a`, where it was `Inf` for a large `a`.
+
 ## 0.2.225
 
 - `prepare_nonallocating` reuses every array a `@traceable` helper makes with

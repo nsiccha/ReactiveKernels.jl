@@ -3723,6 +3723,10 @@ an exact `Number` integer (`|x| <= 2^53`) or a signed 64-bit `BigInt`.
 `random_fold` and `random_index` return a `BigInt`. Vector reads check such
 indices before conversion. Number-only arithmetic on either result raises
 `JSEmissionError`.
+A numerically fragile composition is computed in the stable form native
+preparation gives it, read together with the statements that compute its
+inputs: `log(v)` of `v = exp(a)` is `a`. A kernel prepared with
+`simplify = false` keeps its compositions as written.
 Plain Julia helpers are translated from their
 typed code, branches, early returns and loops included, without annotation;
 helpers taking views retain the view's parent and index expressions by inlining
