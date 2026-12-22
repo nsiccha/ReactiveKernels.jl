@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.224
+
+- FlatPPL can translate a scan that carries several named real scalars
+  and returns a trajectory of one of them. A plate can select a column
+  from named step outputs.
+- A scalar sum or product of an `Int` and a `Float64` has a real result.
+  The integer input keeps its type for index checks.
+
 ## 0.2.223
 
 - FlatPPL accepts real vector literals with computed scalar entries,

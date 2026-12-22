@@ -541,6 +541,13 @@ function scalar!(ctx, f, args)
         end
         return result
     end
+    # A real scale or offset promotes the result. Leave the integer input
+    # itself available for dimensions and checked indices.
+    if n === nothing && f in (+, *) && length(args) == 2 &&
+       ((args[1].element === Int && args[2].element === Float64) ||
+        (args[1].element === Float64 && args[2].element === Int))
+        return Term("($(args[1]) $f $(args[2]))", Float64)
+    end
     if f === (^) && n === nothing && length(args) == 2 && all(x -> x.element === Float64, args)
         # Real exponentiation requires a positive base.
         return Term("($(args[1]) ^ $(args[2]))", Float64)
@@ -732,11 +739,20 @@ function expr!(ctx, ex, env, mod, captures)
         return result
     elseif Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
         return env[ex.args[1]] = lower(ex.args[2])
-    elseif Meta.isexpr(ex, :tuple, 1) && Meta.isexpr(only(ex.args), :(=), 2)
-        name, value = only(ex.args).args
-        return NamedTuple{(name,)}((lower(value),))
     elseif Meta.isexpr(ex, :tuple)
-        return fields(lower.(ex.args))
+        # Named entries leave the surrounding step's locals unchanged.
+        keywords = Meta.isexpr(ex, :tuple, 1) && Meta.isexpr(only(ex.args), :parameters)
+        entries = keywords ? only(ex.args).args : ex.args
+        if keywords || any(x -> Meta.isexpr(x, :(=)), entries)
+            pairs = map(entries) do x
+                keywords && x isa Symbol && return x => lower(x)
+                Meta.isexpr(x, keywords ? :kw : :(=), 2) && x.args[1] isa Symbol ||
+                    unsupported("named tuple entry")
+                x.args[1] => lower(x.args[2])
+            end
+            return NamedTuple(pairs)
+        end
+        return fields(lower.(entries))
     elseif Meta.isexpr(ex, :vect, 1)
         x = lower(only(ex.args))
         x isa Term && x.n === nothing || unsupported("vector of vectors")
@@ -783,8 +799,37 @@ function expr!(ctx, ex, env, mod, captures)
     unsupported("expression $ex")
 end
 
+# Julia names the lags and the output columns separately. FlatPPL returns
+# the next carry at every step. Match columns by the actual step expressions,
+# using internal field names independent of Julia's spelling.
+struct ScanRows
+    columns::NamedTuple
+end
+
+function scan_record(xs)
+    all(x -> x isa Term && x.element === Float64 && x.n === nothing, xs) ||
+        unsupported("scan needs real scalar fields")
+    fields = join(("v$j = $x" for (j, x) in enumerate(xs)), ", ")
+    "record($fields)"
+end
+
+function scan_columns(code, init, state, output, n, initial)
+    function column(x, seed=nothing)
+        j = findfirst(==(x), values(state))
+        j === nothing && unsupported("scan output is not a carried value")
+        path = "$code.v$j"
+        Term(initial ? "cat([$seed], $path)" : path, Float64, n + initial)
+    end
+    if output isa NamedTuple
+        initial && keys(init) != keys(output) && unsupported("scan initial output fields")
+        return ScanRows(initial ? map(column, output, init) : map(column, output))
+    end
+    initial && unsupported("record seed with scalar output")
+    column(output)
+end
+
 function scan!(ctx, op, step, args)
-    any(x -> x isa Union{Tuple,MatrixTerm,CellOperand}, args) && unsupported("non-vector scan argument")
+    all(x -> x isa Term, Iterators.drop(args, 1)) || unsupported("non-vector scan argument")
     RK._scan_has_history(op) && unsupported("scan with arbitrary history")
     shared = RK._scan_shared_parameters(op)
     iterated = setdiff(2:length(args), shared)
@@ -793,15 +838,18 @@ function scan!(ctx, op, step, args)
              args[j].element in (Float64, Int) && !args[j].mapped, iterated) ||
         unsupported("scan needs vector operands")
     n = axis(args[iterated])
-    # RKPPL represents even a scalar lag as a one-field named tuple.
-    # Preserve the field name while translating reads and the next carry.
     init, xs = args[1], args[first(iterated)]
-    seed = init isa NamedTuple ? only(init) : init
-    seed isa Term && seed.n === nothing || unsupported("scan domain")
-    # FlatPPL scan returns every new carry. Retain the seed only when RK
-    # includes it. A different projection would need a separate record field.
-    carry = rename(seed, "state")
-    firstarg = init isa NamedTuple ? NamedTuple{keys(init)}((carry,)) : carry
+    record = init isa NamedTuple && length(init) > 1
+    if record
+        seed = scan_record(init)
+        firstarg = NamedTuple{keys(init)}(ntuple(j -> Term("state.v$j", Float64), length(init)))
+    else
+        # A one-field named carry uses the original scalar scan.
+        seed = init isa NamedTuple && length(init) == 1 ? only(init) : init
+        seed isa Term && seed.n === nothing || unsupported("scan domain")
+        carry = rename(seed, "state")
+        firstarg = init isa NamedTuple ? NamedTuple{keys(init)}((carry,)) : carry
+    end
     # A FlatPPL scan consumes one axis. Multiple series share an index
     # and keep the original arrays in the context, in argument order.
     indexed = length(iterated) > 1
@@ -817,17 +865,23 @@ function scan!(ctx, op, step, args)
     state, output = body!(ctx, step, params)
     if init isa NamedTuple
         state isa NamedTuple && keys(state) == keys(init) || unsupported("changed scan fields")
-        state = only(state)
+        record || (state = only(state))
     end
-    state == output && state.n === nothing && state.element == seed.element ||
-        unsupported("scan with distinct carry and output")
+    if record
+        result = scan_record(state)
+    else
+        state isa Term && state == output && state.n === nothing && state.element == seed.element ||
+            unsupported("scan with distinct carry and output")
+        result = state
+    end
     name = "$(ctx.name)_step$(length(ctx.definitions)+1)"
     context = join(("arg$j = $(args[j])" for j in columns), ", ")
     formal = isempty(columns) ? "" : ", ctx"
     actual = isempty(columns) ? "" : ", record($context)"
-    push!(ctx.definitions, "$name(state, item$formal) = $state")
+    push!(ctx.definitions, "$name(state, item$formal) = $result")
     code = "scan($name, $seed, $series$actual)"
     initial = RK._scan_includes_init(op)
+    record && return scan_columns(code, init, state, output, n, initial)
     Term(initial ? "cat([$seed], $code)" : code, state.element, n + initial)
 end
 
@@ -836,6 +890,13 @@ function recipe!(ctx, r, args)
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
+        if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
+            columns = only(args).columns
+            row = map(x -> mapped(x, true), columns)
+            y = only(body!(ctx, RK.plate_body(r), (row,)))
+            y isa Term && y.mapped || unsupported("scan column projection")
+            return mapped(y, false)
+        end
         if any(x -> x isa CellValues && x.mapped, args)
             return inner_cells!(ctx, r, args, shared)
         end
@@ -1058,8 +1119,10 @@ For example, with inputs `(:x, :group)` in that order, the call
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
 broadcasts, sums, gathers and slices, real matrix-vector products, elementwise
-plates and scalar scans over equally long sequences. A scan must output
-its next state. Nested calls retain their argument type checks.
+plates and scans over equally long sequences. A scalar scan returns its
+new state. A scan carrying several named `Float64` fields can output a
+new field or a named tuple of new fields for a plate to select from.
+Nested calls retain their argument type checks.
 For a per-cell sum, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
 products, sums or differences within the same vector. For a plate

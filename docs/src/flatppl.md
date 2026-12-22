@@ -20,10 +20,8 @@ src = ReactiveKernels.flatppl_source(lookup, inputs; name=:predict)
 print(src)
 ```
 
-Insert `src.text` once in the FlatPPL program. Reserve `predict` and the
-`predict_` prefix for this translation. To call the function, supply the
-corresponding FlatPPL expressions as trusted strings. RK uses `src.inputs`
-to put the arguments in plan order.
+Insert `src.text` once. Reserve `predict` and the `predict_` prefix.
+Pass trusted FlatPPL expressions as strings. RK orders them by `src.inputs`.
 
 Give RK all original Julia inputs, including labels used only in checks.
 RK verifies declared argument types even for intermediate results.
@@ -62,7 +60,8 @@ one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
 Read a matrix dimension with `size(A, d)`, where `d` is 1 or 2.
 For example, `(b * sqrt(2pi)) ^ (size(A, 2) / 2)` uses the current
 column count. Use a strictly positive base for a real exponent.
-The spellings `2pi` and `2π` supply the same entry in `src.constants`.
+For Julia’s constant, `2pi` and `2π` supply the same entry in `src.constants`.
+A local real `pi` stays an input.
 
 Select a row with `tau[r, :]`. A plate returning `tau[group[i], :]`
 produces a matrix with one row per cell, including repeats. Resolve
@@ -118,18 +117,20 @@ captures from `compile_helper`.
 
 ## Iteration and reductions
 
-The emitter can follow a prepared kernel with a retained plan and a
-single output. It supports scalar arithmetic, broadcasts, vector sums,
-elementwise plates and scalar scans whose output equals the next state.
-Unary `+` preserves a real scalar. Several real addends or factors
-keep their order. A scalar expression can use `<=`, Boolean `&` and
-eager `ifelse` on real values.
+A prepared kernel needs a retained plan and one output. RK translates
+scalar arithmetic, broadcasts, vector sums, elementwise plates and scans.
+Unary `+` preserves a real scalar.
+A scalar sum or product of an `Int` and a `Float64` is real, as in `0.01 * n`.
+Several real addends or factors keep their order. A scalar expression
+can use `<=`, Boolean `&` and eager `ifelse` on real values.
 For example, a guard inside an exponential must still select a valid
 argument before the exponential is evaluated.
 
-When a scan reads several sequences, they must have the same length.
-RK uses a single index to read them in each step. A step can gather the
-previous input with `x[t - 1]` if iteration starts at two.
+A scan reads equal-length sequences at a shared index. Start at two
+to read `x[t - 1]`. A scalar scan returns its new state. For several
+`Float64` fields, keep the same names in the seed and next state.
+Return one new field or a named tuple of new fields. For example,
+after `((u=h, v=g), (height=h, total=g))`, select `row.total` in a plate.
 
 A plate or scan can call a typed kernel. RK checks the declared types
 of its arguments, including unused ones. Each mapped column supplies

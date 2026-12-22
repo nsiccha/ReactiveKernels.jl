@@ -1105,7 +1105,12 @@ using ReactiveKernels: @kernel
     end
     @test_throws "empty input" source(scaled, (; args..., M=zeros(0,1)))
     @test_throws ArgumentError source(quotient, (; a=1, b=0))
-    @test_throws ArgumentError source(local_factor, (; a=0.3, pi=3.0))
+    # A local pi is an ordinary real input to the product with the integer 2.
+    local_pi = source(local_factor, (; a=0.3, pi=3.0))
+    @test local_pi.inputs == [:a, :pi]
+    @test isempty(local_pi.constants)
+    @test endswith(local_pi.text, "(port1 * sqrt((2 * port2)))")
+    @test RK.prepare(local_factor; want=:y)(0.3, 3.0) == 0.3 * sqrt(6.0)
     @test endswith(RK.flatppl_source(power, (; x=1.2, y=0.5); want=:z).text,
                    "(port1 ^ port2)")
 end
@@ -1505,6 +1510,162 @@ emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:f)
     @test_throws ArgumentError emit(nested, (a=1.0,b=2))
     @test_throws ArgumentError emit(one_real, (a=2,))
     @test_throws ArgumentError emit(perrow, (z=[1.0,2.0],))
+end
+
+end
+
+module FlatPPLScanRecordTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, scan, plate
+@kernel trajectory(z, phi) = begin
+    h0 = z[1]
+    g0 = z[2]
+    states = scan(2:(length(z) - 1), view(z, 3:length(z)); init=(h1=h0,g1=g0)) do prev, t, e
+        h = phi * prev.h1 + e
+        g = prev.g1 + h
+        ((h1=h, g1=g), (h=h, g=g))
+    end
+    rest = plate(states) do row
+        row.g
+    end
+    y = vcat([g0], rest)
+end
+@kernel projected(z, a, b) = begin
+    rows = scan(z; init=(; u=a, v=b), include_init=true) do prev, x
+        u = prev.u + x
+        v = prev.v - u
+        state = (;u,v)
+        (state, state)
+    end
+    y = plate(rows) do r
+        r.v
+    end
+end
+@kernel firstcolumn(z, a, b, phi) = begin
+    rows = scan(z; init=(left=a,right=b)) do s, x
+        h = s.left * phi + x
+        g = s.right + h
+        ((left=h,right=g), (total=g,position=h))
+    end
+    y = plate(rows) do r
+        r.position
+    end
+end
+@kernel scalar(z, a, b) = begin
+    y = scan(z; init=(u=a, v=b)) do s, x
+        u = s.u + x
+        v = s.v + u
+        ((u=u,v=v), v)
+    end
+end
+
+@kernel different(z, a, b) = begin
+    y = scan(z; init=(u=a, v=b)) do s, x
+        u = s.u + x
+        v = s.v + u
+        ((u=u, v=v), u - v)
+    end
+end
+@kernel renamed(z, a, b) = begin
+    y = scan(z; init=(u=a, v=b)) do s, x
+        u = s.u + x
+        v = s.v + u
+        ((u=u, other=v), u)
+    end
+end
+@kernel single(z, a) = begin
+    y = scan(z; init=(v=a,)) do s, x
+        v = s.v + x
+        ((v=v,), v)
+    end
+end
+
+emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:path)
+
+@testset "FlatPPL scan with named state and output fields" begin
+    z = [0.12, 0.6, -0.3, 0.23, 0.1, -0.4]
+    src = emit(trajectory, (; z, phi=0.4))
+    @test src.dims == (5,)
+    @test src.inputs == [:z, :phi]
+    @test isempty(src.constants)
+    @test count("scan(", src.text) == 1
+    @test count("path_step1(state, item, ctx)", src.text) == 1
+    @test occursin("v2 = (state.v2 + ((ctx.arg4 * state.v1) + ctx.arg3[item]))", src.text)
+    @test occursin("cat([port1[2]], scan(path_step1, record(v1 = port1[1], v2 = port1[2])", src.text)
+    @test endswith(src.text, ".v2)")
+    prepare_g = RK.prepare(trajectory; want=:y)
+    for (x, phi) in ((z, 0.4), (z[1:3], -0.5), (sin.(1:1001), 0.83))
+        path = emit(trajectory, (; z=x, phi))
+        @test path.text == src.text
+        @test path.dims == (length(x) - 1,)
+        h, g = x[1], x[2]
+        expected = [g]
+        for innovation in x[3:end]
+            h = phi * h + innovation
+            g += h
+            push!(expected, g)
+        end
+        @test prepare_g(x, phi) ≈ expected
+    end
+    @test_throws ArgumentError emit(trajectory, (; z=z[1:2], phi=0.4))
+
+    args = (; z, a=0.4, b=-0.7)
+    # The output tuple reverses the order of the two state fields.
+    col = emit(firstcolumn, (; args..., phi=0.25))
+    @test endswith(col.text, ".v1")
+    @test col.dims == (length(z),)
+    seeded = emit(projected, args)
+    @test occursin("cat([port3], scan(", seeded.text)
+    @test endswith(seeded.text, ".v2)")
+    @test seeded.dims == (length(z) + 1,)
+    @test RK.prepare(projected; want=:y)(values(args)...) ≈
+          [args.b; args.b .- cumsum(args.a .+ cumsum(z))]
+    @test endswith(emit(scalar, args).text, ".v2")
+    @test_throws "not a carried value" emit(different, args)
+    @test_throws "changed scan fields" emit(renamed, args)
+    @test_throws "real scalar fields" emit(scalar, (; args..., b=1))
+    @test_throws "real scalar fields" emit(scalar, (; args..., a=[1.0]))
+    @test_throws "empty input" emit(scalar, (; args..., z=Float64[]))
+    @test endswith(emit(single, (; z, a=0.4)).text, "scan(path_step1, port2, port1)")
+end
+
+end
+
+module FlatPPLScalarPromotionTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel
+
+@kernel scale(n) = y = 0.01 * n
+@kernel left(n, w) = y = n * w
+@kernel right(n, w) = y = w * n
+@kernel add(n, w) = y = n + w
+@kernel add_right(n, w) = y = w + n
+@kernel gather(n, x, w) = y = w * n + x[n]
+@kernel bad_index(n, x, w) = y = x[n + w]
+
+emit(k, d) = RK.flatppl_source(k, d; want=:y, name=:scale)
+
+@testset "Real scales and offsets with integer data" begin
+    s = emit(scale, (; n=4))
+    @test s.dims == ()
+    @test s.inputs == [:n]
+    @test s.constants == ["scale_c1" => 0.01]
+    @test endswith(s.text, "(bound.scale_c1 * port1)")
+    @test emit(scale, (; n=23)).text == s.text
+    for (k, expr) in ((left, "(port1 * port2)"), (right, "(port2 * port1)"),
+                      (add, "(port1 + port2)"), (add_right, "(port2 + port1)"))
+        @test endswith(emit(k, (; n=-5, w=0.25)).text, expr)
+    end
+    x = [1.0, 2.0]
+    @test endswith(emit(gather, (; n=2, x, w=0.5)).text, "((port3 * port1) + port2[port1])")
+    @test_throws "index outside" emit(gather, (; n=3, x, w=0.5))
+    @test_throws ArgumentError emit(bad_index, (; n=1, x, w=1.0))
+    @test_throws OverflowError emit(left, (; n=typemax(Int), w=2))
+    @test_throws ArgumentError emit(left, (; n=true, w=2.0))
 end
 
 end
