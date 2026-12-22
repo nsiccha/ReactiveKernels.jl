@@ -22,6 +22,38 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.242
+
+- `cpp_source` with `runtime = :portable` translates a helper that writes
+  into an argument, or a copy of one, that is a new array only its call
+  holds, such as `zeros(n)` or such a field of a record. It raised
+  `CppEmissionError` (`` `s` is a view, or holds one, read after a write to
+  its parent ``) where the helper also read a copy of another argument with
+  the same element type. Portable C++ NUTS from ReactiveKernelMethods
+  generates again. A helper called with one array twice still sees the write
+  or is refused.
+- That refusal names a local of a `@traceable` function. It raised a
+  `MethodError` instead.
+
+## 0.2.241
+
+- `flatppl_source` now translates more array operations, with Julia's values
+  and shapes:
+  - Broadcasts and plates over matrices, columns and rows, such as `sd .* L`
+    and `plate(x, reshape(x, 1, :))`. A vector is one column and an axis of
+    length one repeats. Unequal axes that Julia rejects are still refused.
+  - Matrix products `X * B`, `hcat` of vectors and matrices, `ones(n)`,
+    `zeros(n)`, `reshape` with one colon and `vec` of any matrix.
+  - Pointwise operations on vectors within a cell, with shared scalars or one
+    scalar per cell, such as `phi .^ gaps[i]` and
+    `dose[i] .* exp.(-k[i] .* t[i])`. A per-cell sum leaves out empty cells.
+  - `vcat` of scalars and vectors within a cell.
+  - `ifelse` in plates and broadcasts, `max`, dotted `^`, and
+    `zero(eltype(x))` or `one(eltype(x))`.
+- Still refused, now with their reason: a result per entry or a `vcat` within
+  cells when a cell is empty, `for` and `while` loops, and
+  `rk_cholesky_lower`.
+
 ## 0.2.240
 
 - `flatppl_source` translates a kernel call inside a guard, such as

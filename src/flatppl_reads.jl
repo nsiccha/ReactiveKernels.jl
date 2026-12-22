@@ -57,7 +57,7 @@ function is_size(ctx, x)
     x.element === Int && x.n === nothing || return false
     startswith(x.code, r"\d+\z|lengthof\(|sizeof\(") && return true
     source = get(ctx.values, x, nothing)
-    source isa Deferred && source.f in (+, *, div, min) && all(y -> is_size(ctx, y), source.args)
+    source isa Deferred && source.f in (+, *, div, min, max) && all(y -> is_size(ctx, y), source.args)
 end
 
 # Whether 1 <= i <= n wherever `active` can be true. The interval of i covers

@@ -153,15 +153,6 @@ function matrix_index(x, i, cols)
     MatrixTerm(code, i.n, x.cols, Matrix{Float64}, nothing)
 end
 
-# The rows of x one after another are the columns of its transpose.
-function transposed!(ctx, x::MatrixTerm)
-    row = "$(ctx.name)_row$(length(ctx.definitions)+1)"
-    push!(ctx.definitions, "$row(m, i) = m[i, :]")
-    values = Term("joinblocks($row.([$x], indicesof($x[:, 1])))", Float64, x.rows * x.cols)
-    rows = Term("sizeof($x)[2]", Int, nothing, (x.cols, x.cols))
-    stack_columns(values, rows, x.cols, x.rows, Matrix{Float64})
-end
-
 function stack_rows(rows, width, nrows)
     rows isa SelectedRows && !rows.mapped || unsupported("expected a plate of rows")
     matches(x, n) = x isa Term && x.element === Int && x.n === nothing && x.bounds == (n, n)
@@ -243,23 +234,26 @@ end
 struct SegmentItems
     column::Term
     item::String
+    # The operation and its operands, for a use other than a sum.
+    op::Any
+    args::Tuple
 end
 items(x::SegmentItems) = x
 function items(x)
     x isa Term && x.mapped && x.element === Vector{Float64} ||
         unsupported("expected a real vector within a cell")
-    SegmentItems(x, "data.values[i]")
+    SegmentItems(x, "data.values[i]", nothing, ())
 end
-function segment_sum!(ctx, x, item, data)
+function segment_sum!(ctx, x, n, item, data)
     step = "$(ctx.name)_sum$(length(ctx.definitions)+1)"
     # Both carry values are valid scalars. A new segment discards the
     # old carry before adding its first value.
     push!(ctx.definitions,
           "$step(state, i, data) = ifelse(data.starts[i] == 0, state, 0.0) + $item")
     code = "scan($step, 0.0, indicesof($x.values), $data)[$x.ends]"
-    Term(code, Float64, x.n, nothing, true)
+    Term(code, Float64, n, nothing, true)
 end
-sum!(ctx, x::SegmentItems) = segment_sum!(ctx, x.column, x.item, x.column)
+sum!(ctx, x::SegmentItems) = segment_sum!(ctx, x.column, x.column.n, x.item, x.column)
 sum!(ctx, x::MatrixTerm) =
     x.packed === nothing ? Term("sum($x)", Float64) : sum!(ctx, x.packed.values)
 function sum!(ctx, x)
@@ -268,6 +262,7 @@ function sum!(ctx, x)
     Term("sum($x)", Float64)
 end
 
+include("flatppl_matrices.jl")
 include("flatppl_cells.jl")
 include("flatppl_history.jl")
 include("flatppl_folds.jl")
@@ -396,6 +391,18 @@ function prepared!(ctx, f, args; recipe=recipe!)
     only(body!(ctx, kernel.plan, args; recipe))
 end
 
+# A helper may start an accumulation at zero(eltype(x)).
+element_type(x::MatrixTerm) = Float64
+element_type(x::Term) = x.mapped && x.element === Vector{Float64} ? Float64 :
+    x.n === nothing || x.mapped ? eltype(x.element) : x.element
+element_type(x::SegmentItems) = Float64
+element_type(x::CellOperand) = eltype(contract_type(x))
+element_type(x) = unsupported("eltype of a non-numeric value")
+number(ctx, f, x::Term) = number(ctx, f, branch_scalar(x) ? x.element : nothing)
+number(ctx, f, ::Type{Float64}) = constant!(ctx, f(Float64))
+number(ctx, f, ::Type{Int}) = Term(string(f(Int)), Int, nothing, (f(Int), f(Int)))
+number(ctx, f, _) = unsupported("$f of a non-scalar value")
+
 function call!(ctx, f, args; broadcast=false)
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return call!(ctx, first(args), args[2:end]; broadcast=true)
@@ -426,6 +433,17 @@ function call!(ctx, f, args; broadcast=false)
         return read_index(ctx, args...)
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    if !broadcast && length(args) == 1
+        x = only(args)
+        f === eltype && return element_type(x)
+        (f === zero || f === one) && return number(ctx, f, x)
+        if f === ones || f === zeros
+            x isa Term && x.element === Int && x.n === nothing && x.bounds !== nothing &&
+                first(x.bounds) == last(x.bounds) && first(x.bounds) > 0 ||
+                unsupported("$f requires one positive length")
+            return Term("$f($x)", Float64, first(x.bounds))
+        end
+    end
     f === Base.vect && !broadcast && return vector_literal(args)
     if any(x -> x isa CellOperand, args)
         return cell_call!(ctx, f, args, broadcast)
@@ -453,8 +471,10 @@ function call!(ctx, f, args; broadcast=false)
     end
     if f === reshape && !broadcast
         length(args) == 3 || unsupported("expected two reshape dimensions")
+        count(d -> d === (:), args[2:3]) == 1 && return open_reshape(args...)
         return packed_matrix(args...)
     end
+    (f === hcat || f === RK._native_hcat) && !broadcast && return hcat_columns!(ctx, args)
     if f === RK._stack_rows && !broadcast
         length(args) == 3 || unsupported("row assembly arity")
         return stack_rows(args...)
@@ -489,37 +509,22 @@ function call!(ctx, f, args; broadcast=false)
         return Term("sizeof($x)[$d]", Int, nothing, (extent, extent))
     end
     if any(x -> x isa MatrixTerm, args)
-        if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
-            a, b = args
-            mat, value = a isa MatrixTerm ? (a,b) : (b,a)
-            value isa Term && value.element === Float64 && value.n === nothing ||
-                unsupported("expected a matrix and a real scalar")
-            if mat.packed === nothing
-                return MatrixTerm("($a .* $b)", mat.rows, mat.cols, Matrix{Float64}, nothing)
-            end
-            operands = a isa MatrixTerm ? (mat.packed.values, b) : (a, mat.packed.values)
-            flat = scalar!(ctx, f, operands)
-            return stack_columns(flat, mat.packed.rows, mat.rows, mat.cols, Matrix{Float64})
-        end
-        broadcast && unsupported("matrix broadcast")
+        broadcast && return matrix_broadcast!(ctx, f, args)
         if length(args) == 1
             x = only(args)
             f === sum && return sum!(ctx, x)
-            if f === vec && x.packed !== nothing
-                v = x.packed.values
+            if f === vec
+                v = column_major!(ctx, x)
                 return Term(v.code, Float64, v.n, nothing, false, Base.promote_op(vec, x.julia_type))
             end
         end
-        f === permutedims && length(args) == 1 && return transposed!(ctx, only(args))
+        f === permutedims && length(args) == 1 &&
+            return MatrixTerm("transpose($(only(args)))", only(args).cols, only(args).rows, Matrix{Float64}, nothing)
         f === getindex && length(args) == 3 && return matrix_index(args...)
         f === view && length(args) == 3 && return select_column(view, args...)
         if f === (*) || f === RK._native_mul
             length(args) == 2 || unsupported("matrix product arity")
-            a, b = args
-            a isa MatrixTerm && b isa Term && b.element === Float64 &&
-                b.n !== nothing && !b.mapped || unsupported("expected matrix times vector")
-            a.cols == b.n || unsupported("incompatible matrix and vector dimensions")
-            return Term("($a * $b)", Float64, a.rows)
+            return matrix_product(args...)
         end
         f === RK.rk_cholesky_lower && unsupported(
             "lower Cholesky requires lower-triangle semantics and invalid-pivot checks")
@@ -535,12 +540,17 @@ function call!(ctx, f, args; broadcast=false)
     if any(x -> x isa SegmentItems || x isa Term && x.element === Vector{Float64}, args)
         f === length && !broadcast && length(args) == 1 &&
             return cell_length(ctx, items(only(args)).column)
-        broadcast && (f === (*) || f === RK._native_mul || f === (+) || f === (-)) &&
-            length(args) == 2 || unsupported("operation $f on ragged cells")
-        a, b = items.(args)
-        a.column === b.column || unsupported("different ragged columns")
-        op = f === RK._native_mul ? (*) : f
-        return SegmentItems(a.column, "($(a.item) $op $(b.item))")
+        (f === vcat || f === RK._native_vcat) && !broadcast && return cell_vcat!(ctx, args)
+        broadcast && any(is_cell_vector, args) || unsupported("operation $f on ragged cells")
+        if length(args) == 2 && all(is_cell_vector, args) &&
+           (f === (*) || f === RK._native_mul || f === (+) || f === (-))
+            a, b = items.(args)
+            op = f === RK._native_mul ? (*) : f
+            # A sum over one column reads its padding zeros unchanged.
+            a.column === b.column && return SegmentItems(
+                a.column, "($(a.item) $op $(b.item))", op, Tuple(args))
+        end
+        return cell_broadcast!(ctx, f, args)
     end
     if f === collect || f === vec
         x = only(args)
@@ -614,21 +624,8 @@ function scalar!(ctx, f, args; broadcast=false)
     if f === div
         length(args) == 2 || unsupported("div requires two Int operands")
         return defer!(ctx, quotient!(ctx, args..., n), div, args)
-    elseif f === min && length(args) == 2
-        a, b = args
-        a.element === b.element && a.element in (Int, Float64) ||
-            unsupported("min requires two Int or two Float64 operands")
-        if a.element === Int
-            bounds = a.bounds === nothing || b.bounds === nothing ? nothing : min.(a.bounds, b.bounds)
-            return defer!(ctx, Term("min$dot($a, $b)", Int, n, bounds), min, args)
-        end
-        # FlatPPL min differentiates its first argument on ties. Julia
-        # selects by signbit(a-b), including -0.0. atan2(d,-1) preserves
-        # the sign of either zero and never evaluates at the origin.
-        name = "$(ctx.name)_min$(length(ctx.definitions)+1)"
-        push!(ctx.definitions, "$name(a, b) = ifelse((a <= b) || (b <= a), " *
-              "ifelse(atan2(a - b, -1.0) < 0.0, a, b), a - b)")
-        return Term("$name$dot($a, $b)", Float64, n)
+    elseif (f === min || f === max) && length(args) >= 2
+        return foldl((a, b) -> extremum!(ctx, f, a, b), args)
     end
     if (f === float || f === (+)) && length(args) == 1 && only(args).element === Float64
         return Term(only(args).code, Float64, n)
@@ -649,8 +646,9 @@ function scalar!(ctx, f, args; broadcast=false)
     end
     if is_predicate(f)
         return predicate!(ctx, f, args)
-    elseif n === nothing && f === ifelse && length(args) == 3 && args[1].element === Bool
-        return selection(args...)
+    elseif f === ifelse && length(args) == 3 && args[1].element === Bool
+        # Julia's ifelse evaluates both arms too, so no lane needs protection.
+        return select!(ctx, args...)
     end
     # Packed positions often combine an offset with an index. Track the
     # extrema, including a negative stride, until the eventual gather.
@@ -674,9 +672,9 @@ function scalar!(ctx, f, args; broadcast=false)
         (args[1].element === Float64 && args[2].element === Int))
         return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
     end
-    if f === (^) && n === nothing && length(args) == 2 && all(x -> x.element === Float64, args)
+    if f === (^) && length(args) == 2 && all(x -> x.element === Float64, args)
         # Real exponentiation requires a positive base.
-        return Term("($(args[1]) ^ $(args[2]))", Float64)
+        return Term("($(args[1]) $dot^ $(args[2]))", Float64, n)
     end
     if f === (/) && n === nothing && length(args) == 2 &&
        args[1].element === Int && args[2].element === Float64
@@ -702,6 +700,26 @@ function scalar!(ctx, f, args; broadcast=false)
     result = broadcast ? _flatppl_function_call(ctx, f, formals) : nothing
     result === nothing && (result = helper!(ctx, f, formals))
     scalar_helper!(ctx, formals, args, result)
+end
+
+# FlatPPL's min and max differentiate their first argument on ties. Julia
+# selects by signbit(a-b), including -0.0. atan2(d,-1) preserves the sign
+# of either zero and never evaluates at the origin.
+function extremum!(ctx, f, a, b)
+    a.element === b.element && a.element in (Int, Float64) ||
+        unsupported("$f requires two Int or two Float64 operands")
+    n = axis((a, b))
+    dot = n === nothing ? "" : "."
+    if a.element === Int
+        bounds = a.bounds === nothing || b.bounds === nothing ? nothing : f.(a.bounds, b.bounds)
+        return defer!(ctx, Term("$f$dot($a, $b)", Int, n, bounds), f, (a, b))
+    end
+    negative, other = f === min ? ("a", "b") : ("b", "a")
+    name = once!(ctx, nameof(f)) do id
+        "$id(a, b) = ifelse((a <= b) || (b <= a), " *
+        "ifelse(atan2(a - b, -1.0) < 0.0, $negative, $other), a - b)"
+    end
+    Term("$name$dot($a, $b)", Float64, n)
 end
 
 # A deferred child call is a let with argument bindings, checks, and
@@ -904,7 +922,7 @@ function branch_call!(ctx, f, args, active)
     any(x -> x.element === Float64, args) && (args = map(real_literal, args))
     all(x -> x.element === Float64, args) || unsupported("lazy branch: non-real arithmetic in $f($(join(args, ", ")))")
     if f === (*) || f === RK._native_mul || f === (/) ||
-       any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log, min, sign))
+       any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log, min, max, sign))
         if active !== nothing
             args = map(x -> selection(active, x, Term("1.0", Float64)), args)
         end
@@ -1136,6 +1154,9 @@ function expr!(ctx, ex, env, mod, captures)
             return constant!(ctx, floatmax(Float64))
         end
         return call!(ctx, f, lower.(ex.args[2:end]))
+    elseif Meta.isexpr(ex, (:for, :while))
+        unsupported("a $(ex.head) loop. Write a recurrence as a scan and an " *
+                    "accumulation as a sum of a broadcast")
     elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
         return call!(ctx, lower(first(ex.args)), lower.(ex.args[2].args); broadcast=true)
     end
@@ -1417,11 +1438,14 @@ function recipe!(ctx, r, args)
         # has one. Otherwise lift all cell operations over both axes.
         grid = nothing
         packed = true
-        for (j, x) in enumerate(args)
-            x isa MatrixTerm && !(j in shared) || continue
-            if grid !== nothing && (grid.rows != x.rows || grid.cols != x.cols)
-                unsupported("unequal matrix plate axes")
-            end
+        over = [x for (j, x) in enumerate(args) if !(j in shared)]
+        mats = filter(x -> x isa MatrixTerm, over)
+        if !isempty(mats) && !any(x -> x isa CellOperand, over) &&
+           (any(x -> grid_axes(x) != grid_axes(first(mats)), mats) ||
+            any(x -> x isa Term && x.n !== nothing, over))
+            return grid_plate!(ctx, r, args, shared)
+        end
+        for x in mats
             grid = x
             packed &= x.packed !== nothing
         end
@@ -1442,14 +1466,9 @@ function recipe!(ctx, r, args)
             x.mapped && unsupported("nested plate")
             mapped(x, !(j in shared))
         end
-        if grid !== nothing
-            # Julia broadcasts a vector down the first matrix axis. Matching
-            # total lengths alone cannot establish that correspondence.
-            any(i -> args[i] isa Term && cell[i].mapped, eachindex(args)) &&
-                unsupported("mixed vector and matrix plate axes")
-        end
         n = axis(x for x in cell if x isa Union{Term,CellInput,BlockColumn,CellValues} && x.mapped)
         y = only(body!(ctx, RK.plate_body(r), cell))
+        y isa SegmentItems && (y = cell_values!(ctx, y))
         if y isa Union{BlockColumn,CellValues}
             grid === nothing && y.mapped && y.n == n || unsupported("cell result axis")
             return map_cells(y, false)
@@ -1581,7 +1600,8 @@ function emit(plan::RK.Plan, inputs, name)
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
            indices=IdDict{Term,Vector{Int}}(), lengths=IdDict{Term,Vector{Int}}(),
            trajectories=IdDict{Term,Tuple{Term,Term}}(),
-           offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}())
+           offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
+           emitted=Dict{Symbol,String}())
     have, bound, checks = bind_inputs(plan, inputs)
     names = Symbol[v.name for v in have]
     params = map(enumerate(names)) do (j, port)
@@ -1601,7 +1621,9 @@ function emit(plan::RK.Plan, inputs, name)
     elseif result isa SelectedRows
         (result.rows, result.cols)
     elseif result isa CellValues && !result.mapped
-        (sum(length, result.layout.data),)
+        result.layout.padded && any(iszero, result.layout.lengths) &&
+            unsupported("a result per entry cannot leave out an empty cell")
+        (sum(result.layout.lengths),)
     elseif result isa Term && result.element in (Int, Float64)
         result.n === nothing ? () : (result.n,)
     else
@@ -1625,7 +1647,7 @@ Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
 scalars, nonempty vectors of those types and nonempty `Matrix{Float64}`
 inputs. Supply a scalar `Bool` for an eager `ifelse` flag. For a
-matrix-vector product use a `Vector{Float64}`. Bind again for
+matrix product use a `Vector{Float64}` or a matrix. Bind again for
 each new data set to check its shapes and one-based index ranges.
 A row selection `tau[r, :]` returns a vector. When each plate cell
 selects a row, the target returns a rectangular array with one row per
@@ -1637,9 +1659,12 @@ Julia helpers dispatch on a copy or a view respectively.
 Gather positions with `tau[r, cols]` or `tau[rows, k]` in index order.
 Use `reshape(v, rows, cols)` to read a real vector or packed view as
 a matrix in column-major order. Both dimensions must be positive and
-their product must equal the vector length at binding time.
-Both supplied and reshaped matrices support scaling by a real scalar
-and elementwise plates over matrices of the same shape.
+their product must equal the vector length at binding time. A colon in
+place of one dimension takes the remaining length.
+Broadcasts and elementwise plates combine matrices, vectors and scalars
+over Julia's axes. A vector is one column and an axis of length one
+repeats. `hcat` joins real vectors and matrices, and `vec` reads a matrix
+in column-major order.
 
 The result's `text` contains function definitions. Reserve `name` and its
 underscore prefix in the calling program. Declare each pair in `constants`
@@ -1667,8 +1692,9 @@ Julia gives about `4.25e-18`.
 
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
-broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix-vector
+broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix
 products, elementwise plates and scans over equally long sequences.
+Write a `for` loop as a scan or as a sum of a broadcast.
 A scalar scan returns its new state. A scan carrying several named
 `Float64` fields can output a
 new field or a named tuple of new fields for a plate to select from.
@@ -1681,8 +1707,10 @@ prefix, a scalar carry and one real output. Use a one-based step index
 and a lag within the prefix, or sum weighted lags over available outputs.
 Nested calls retain their argument type checks.
 For a per-cell sum or length, pass a vector of real vectors and bind the record from
-`ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
-products, sums or differences within the same vector. For a plate
+`ReactiveKernels.flatppl_segments`. A cell may apply pointwise operations
+to its vectors, shared scalars and one scalar per cell, and join them with
+`vcat`. A per-cell sum leaves out empty cells. A result per entry and a
+`vcat` need an entry in every cell. For a plate
 of local gathers from packed vector blocks, bind the integer index
 column with `flatppl_segments` too. Every index cell must be nonempty.
 A vector result from each such cell is concatenated in cell order.
