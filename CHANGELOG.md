@@ -22,6 +22,17 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.240
+
+- `flatppl_source` translates a kernel call inside a guard, such as
+  `s > 0 ? normal(m, s).logpdf(x) : -Inf` in a plate. An arm can also
+  call a prepared kernel or a Julia helper, use `elseif`, `ifelse`, `min`
+  and integer literals such as `2 * x`, and assign local names before its
+  value. RK protects each operation of the arm against unused inputs, as
+  it does for a one-line arm. Array reads, repeated assignment and
+  functions without a FlatPPL translation still fail.
+- `flatppl_source` translates `sign` of a real and `floatmax(Float64)`.
+
 ## 0.2.239
 
 - `flatppl_source` translates signed integer `div` with truncation toward
