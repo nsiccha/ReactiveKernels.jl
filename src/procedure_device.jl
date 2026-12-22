@@ -15,10 +15,12 @@ _DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, k.
 
 # The code of a kernel with the arena's arrays in the locals it declares as
 # `Array`s. The declaration goes, and what it did to an assigned value, the
-# conversion, stays (`_arena_local`).
+# conversion, stays (`_arena_local`). The code says that it is to be inlined: an
+# `@inline` at its call does not reach it, and a call hands the arena over in
+# memory, which made a trajectory on a GPU six times slower.
 function _arena_code(k::PreparedKernel)
-    types = _array_locals!(Dict{Symbol,DataType}(), k.ast)
-    isempty(types) ? k.f : compile(_with_arena_locals(k.ast, types))
+    code = _with_arena_locals(k.ast, _array_locals!(Dict{Symbol,DataType}(), k.ast))
+    compile(Expr(code.head, code.args[1], Expr(:block, Expr(:meta, :inline), code.args[2])))
 end
 _declares_array(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
     (T <: Array || (T <: Union{Tuple,NamedTuple} && any(_declares_array, fieldtypes(T))))
