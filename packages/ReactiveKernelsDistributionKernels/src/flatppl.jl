@@ -15,6 +15,18 @@ respectively. Keep the predictor in that coordinate. The constructor
 applies `exp` or `invlogit` once. The natural tuples `(:rate,)`,
 `(:p,)` and `(:n, :p)` give the ordinary positional forms.
 
+Pass the predictor first when selecting one of these port pairs.
+
+- `negative_binomial2`: `(:mu, :phi)` or `(:log_mu, :phi)`.
+- `gamma`: `(:mu, :shape)`, `(:log_mu, :shape)`, `(:scale, :shape)` or
+  `(:log_scale, :shape)`. A log scale `u` gives the rate `exp(-u)`.
+- `beta`: `(:mu, :precision)` or `(:logit_mu, :precision)`.
+- `weibull`: `(:theta, :k)` or `(:log_theta, :k)`.
+
+Keep the second argument on its natural scale. For a Beta logit, the
+two shapes use opposite logits so the smaller shape survives rounding.
+Omit `ports` for the kernel's positional arguments.
+
 The caller supplies the constructor's valid parameter domain, including
 finite positive rates after conversion. For `negative_binomial` the
 probability must be strictly between zero and one. Keep any necessary
@@ -35,6 +47,12 @@ function flatppl_law(kernel, args::Tuple; broadcast::Bool=false, ports=nothing)
         "broadcast($params -> $law, $(join(args, ", ")))"
     end
     if ports !== nothing
+        if kernel === D.negative_binomial2 || kernel === D.gamma ||
+           kernel === D.beta || kernel === D.weibull
+            count_args(2)
+            broadcast && return broadcast_law(false)
+            return flatppl_law(kernel, _flatppl_response_args(kernel, ports, args...))
+        end
         natural, linked, transform = if kernel === D.poisson
             ((:rate,), (:log_rate,), "exp")
         elseif kernel === D.bernoulli
@@ -106,4 +124,31 @@ function flatppl_law(kernel, args::Tuple; broadcast::Bool=false, ports=nothing)
         return "locscale(StudentT($nu), $loc, $scale)"
     end
     throw(ArgumentError("no FlatPPL law for this distribution kernel"))
+end
+
+# Convert a selected pair to the kernel's positional arguments. Doing
+# this inside the scalar law also handles a shared predictor or shape.
+function _flatppl_response_args(kernel, ports, x, y)
+    D = DistributionKernelSources
+    if kernel === D.negative_binomial2
+        ports === (:mu, :phi) && return (x, y)
+        ports === (:log_mu, :phi) && return ("exp($x)", y)
+    elseif kernel === D.gamma
+        ports === (:shape, :rate) && return (x, y)
+        ports === (:mu, :shape) && return (y, "(($y) / ($x))")
+        ports === (:log_mu, :shape) && return (y, "exp(log($y) - ($x))")
+        ports === (:scale, :shape) && return (y, "(1.0 / ($x))")
+        ports === (:log_scale, :shape) && return (y, "exp(-($x))")
+    elseif kernel === D.beta
+        ports === (:a, :b) && return (x, y)
+        ports === (:mu, :precision) &&
+            return ("(($y) * ($x))", "(($y) * (1.0 - ($x)))")
+        ports === (:logit_mu, :precision) &&
+            return ("(($y) * invlogit($x))", "(($y) * invlogit(-($x)))")
+    elseif kernel === D.weibull
+        ports === (:k, :theta) && return (x, y)
+        ports === (:theta, :k) && return (y, x)
+        ports === (:log_theta, :k) && return (y, "exp($x)")
+    end
+    throw(ArgumentError("unsupported FlatPPL response ports $ports for this distribution kernel"))
 end
