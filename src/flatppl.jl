@@ -206,15 +206,23 @@ function axis(args)
     n
 end
 
-function gather(x::Term, i::Term, f=getindex)
+function gather(x::Term, i::Term, f=getindex; ctx=nothing)
     x.element === Vector{Float64} && unsupported("ragged gather")
     !x.mapped && x.n !== nothing && i.bounds !== nothing || unsupported("unverified index $x[$i]")
     1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("index outside $x")
+    # An offsets vector can end with a boundary that no cell reads.
+    # Restrict its extrema only after checking the entire index range.
+    raw = ctx === nothing ? nothing : get(ctx.indices, x, nothing)
+    bounds = raw === nothing ? x.bounds : extrema(view(raw, first(i.bounds):last(i.bounds)))
     if i.n === nothing || i.mapped
-        return Term("$x[$i]", x.element, i.n, x.bounds, i.mapped)
+        result = Term("$x[$i]", x.element, i.n, bounds, i.mapped)
+        if ctx !== nothing && haskey(ctx, :cell) && i.n === nothing
+            ctx.offsets[result] = (getindex, x, i)
+        end
+        return result
     end
     T = Base.promote_op(f, x.julia_type, i.julia_type)
-    Term("$x[$i]", x.element, i.n, x.bounds, false, T)
+    Term("$x[$i]", x.element, i.n, bounds, false, T)
 end
 
 # Empty cells are represented by a zero. Lift only transformations
@@ -365,6 +373,13 @@ function call!(ctx, f, args; broadcast=false)
         value = _flatppl_function_call(ctx, f, args)
         value === nothing || return value
     end
+    # A split expression may spell carry.field as getproperty(carry, :field).
+    if !broadcast && f === getproperty && length(args) == 2 &&
+       args[1] isa NamedTuple && args[2] isa Symbol
+        record, name = args
+        haskey(record, name) || unsupported("unknown record field $name")
+        return record[name]
+    end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
     f === Base.vect && !broadcast && return vector_literal(args)
     if any(x -> x isa CellOperand, args)
@@ -372,6 +387,13 @@ function call!(ctx, f, args; broadcast=false)
     end
     if !broadcast && !isempty(args)
         x = first(args)
+        if f === last && length(args) == 1 && x isa Term && !x.mapped &&
+           x.n !== nothing && x.element === Float64
+            x.n > 0 || unsupported("last of an empty vector")
+            name = "$(ctx.name)_last$(length(ctx.definitions)+1)"
+            push!(ctx.definitions, "$name(xs) = xs[lengthof(xs)]")
+            return Term("$name($x)", Float64)
+        end
         if x isa Term && x.element === Vector{Float64} && !x.mapped
             f === vec && length(args) == 1 && return x
             if f === eachindex && length(args) == 1
@@ -487,7 +509,7 @@ function call!(ctx, f, args; broadcast=false)
                         (:), eachindex, length) && unsupported("broadcast of $f")
     if f in (getindex, view, RK._readonly_gather) && length(args) == 2
         f === view && args[2].n === nothing && unsupported("scalar view")
-        return gather(args..., f)
+        return gather(args..., f; ctx)
     end
     if f === RK._native_vcat || f === vcat
         !isempty(args) && all(x -> x isa Term && !x.mapped && x.element === Float64, args) ||
@@ -503,6 +525,19 @@ function call!(ctx, f, args; broadcast=false)
         lo, hi = first(start.bounds), last(stop.bounds)
         lo >= 1 || unsupported("range must start at a positive index")
         hi >= lo || unsupported("empty scan or plate range")
+        # A scalar broadcast argument is dynamic in the target. Build
+        # a common range at the caller, where its size is still known.
+        if haskey(ctx, :cell) && haskey(ctx.cell.shared, stop)
+            outer_start = get(ctx.cell.shared, start, start)
+            (outer_start !== start || start.code == string(lo)) ||
+                unsupported("cell-dependent start of a scan")
+            series = call!(ctx.cell.parent, (:), (outer_start, ctx.cell.shared[stop]))
+            push!(ctx.cell.actual, "[$series]")
+            slot = length(ctx.cell.actual)
+            param = rename(series, "arg$slot")
+            ctx.cell.ranges[param] = (slot, outer_start)
+            return param
+        end
         extent = packed_extent(ctx, start, stop)
         code = start.code == "1" ? "indicesof(zeros($stop))" :
                extent !== nothing ? "(indicesof(zeros($extent)) .+ ($start - 1))" :
@@ -573,6 +608,10 @@ function scalar!(ctx, f, args)
     if f === (^) && n === nothing && length(args) == 2 && all(x -> x.element === Float64, args)
         # Real exponentiation requires a positive base.
         return Term("($(args[1]) ^ $(args[2]))", Float64)
+    end
+    if f === (/) && n === nothing && length(args) == 2 &&
+       args[1].element === Int && args[2].element === Float64
+        return Term("($(args[1]) / $(args[2]))", Float64)
     end
     if f === (/) && length(args) == 2 &&
        (args[1].element === Float64 || (n === nothing && args[1].element === Int)) &&
@@ -825,7 +864,17 @@ end
 # the next carry at every step. Match columns by the actual step expressions,
 # using internal field names independent of Julia's spelling.
 struct ScanRows
-    columns::NamedTuple
+    code::String
+    positions::NamedTuple
+    n::Int
+    init::Union{Nothing,NamedTuple}
+end
+
+function scan_paths(rows, path=rows.code, init=rows.init)
+    column(j) = "$path.v$j"
+    code = init === nothing ? map(column, rows.positions) :
+           map((j, seed) -> "cat([$seed], $(column(j)))", rows.positions, init)
+    map(c -> Term(c, Float64, rows.n), code)
 end
 
 function scan_record(xs)
@@ -836,23 +885,65 @@ function scan_record(xs)
 end
 
 function scan_columns(code, init, state, output, n, initial)
-    function column(x, seed=nothing)
+    function position(x)
         j = findfirst(==(x), values(state))
         j === nothing && unsupported("scan output is not a carried value")
-        path = "$code.v$j"
-        Term(initial ? "cat([$seed], $path)" : path, Float64, n + initial)
+        j
     end
     if output isa NamedTuple
         initial && keys(init) != keys(output) && unsupported("scan initial output fields")
-        return ScanRows(initial ? map(column, output, init) : map(column, output))
+        return ScanRows(code, map(position, output), n + initial, initial ? init : nothing)
     end
     initial && unsupported("record seed with scalar output")
-    column(output)
+    Term("$code.v$(position(output))", Float64, n)
+end
+
+# Reused formal names in different helpers must not share bounds evidence.
+local_context(ctx) = merge(ctx, (; indices=empty(ctx.indices), offsets=empty(ctx.offsets)))
+function formal_arg(ctx, inner, x, name)
+    param = rename(x, name)
+    haskey(ctx.indices, x) && (inner.indices[param] = ctx.indices[x])
+    param
+end
+
+# For a scan reading data[offsets[i] + t - 1] over 2:stop, a complete
+# uniform partition proves the step count from the two input shapes.
+# A loaded scalar stop alone is not a static shape in StableHLO.
+function packed_scan_axis!(ctx, xs, item, params, args)
+    slot, start = ctx.cell.ranges[xs]
+    start.code == "2" || return
+    one = Term("1", Int, nothing, (1, 1))
+    pairs = Tuple{Int,Int}[]
+    for (op, data, index) in values(ctx.offsets)
+        op === getindex && data.element === Float64 || continue
+        sub = get(ctx.offsets, index, nothing)
+        sub !== nothing && sub[1] === (-) && sub[3] === one || continue
+        add = get(ctx.offsets, sub[2], nothing)
+        add !== nothing && add[1] === (+) && add[3] === item || continue
+        base = get(ctx.offsets, add[2], nothing)
+        base !== nothing && base[1] === getindex || continue
+        offsets = base[2]
+        raw = get(ctx.indices, offsets, nothing)
+        raw !== nothing && length(raw) >= 2 && last(raw) == data.n &&
+            raw == 0:xs.n:data.n || continue
+        # Both inputs must be shared through the scan and its outer plate.
+        d, o = findfirst(==(data), params), findfirst(==(offsets), params)
+        d !== nothing && o !== nothing || continue
+        haskey(ctx.cell.shared, args[d]) && haskey(ctx.cell.shared, args[o]) || continue
+        push!(pairs, (d, o))
+    end
+    isempty(pairs) && return
+    # Prefer the first inputs in argument order if several packs qualify.
+    d, o = minimum(pairs)
+    values_arg, offsets_arg = ctx.cell.shared[args[d]], ctx.cell.shared[args[o]]
+    width = "div(lengthof($values_arg), lengthof($offsets_arg) - 1)"
+    ctx.cell.actual[slot] = "[(indicesof(zeros($width)) .+ 1)]"
 end
 
 function scan!(ctx, op, step, args)
-    all(x -> x isa Term, Iterators.drop(args, 1)) || unsupported("non-vector scan argument")
-    RK._scan_has_history(op) && unsupported("scan with arbitrary history")
+    RK._scan_has_history(op) && unsupported("scan with arbitrary history (history=)")
+    all(x -> x isa Term, Iterators.drop(args, 1)) ||
+        unsupported("scan needs vector sequences and scalar or vector captures")
     shared = RK._scan_shared_parameters(op)
     iterated = setdiff(2:length(args), shared)
     isempty(iterated) && unsupported("scan needs a sequence")
@@ -877,14 +968,18 @@ function scan!(ctx, op, step, args)
     indexed = length(iterated) > 1
     columns = indexed ? (2:length(args)) : shared
     series = indexed ? "indicesof($xs)" : xs.code
+    inner = local_context(ctx)
     params = Any[firstarg]
     for j in 2:length(args)
         a = args[j]
         item = indexed ? "ctx.arg$j[item]" : "item"
-        push!(params, j in shared ? rename(a, "ctx.arg$j") :
+        push!(params, j in shared ? formal_arg(ctx, inner, a, "ctx.arg$j") :
                                    Term(item, a.element, nothing, a.bounds))
     end
-    state, output = body!(ctx, step, params)
+    state, output = body!(inner, step, params)
+    if !indexed && haskey(ctx, :cell) && haskey(ctx.cell.ranges, xs)
+        packed_scan_axis!(inner, xs, params[first(iterated)], params, args)
+    end
     if init isa NamedTuple
         state isa NamedTuple && keys(state) == keys(init) || unsupported("changed scan fields")
         record || (state = only(state))
@@ -907,17 +1002,121 @@ function scan!(ctx, op, step, args)
     Term(initial ? "cat([$seed], $code)" : code, state.element, n + initial)
 end
 
+# One vector per cell, or a record of vectors for a named scan. Keep
+# the cell axis until the last consumer has selected its columns.
+struct CellSeries <: CellOperand
+    code::String
+    n::Int
+    width::Int
+    fields::Union{Nothing,Tuple}
+end
+
+# A bound column of equal-length vectors can travel on the same axis
+# as the trajectories. Check original lengths before any empty-cell padding.
+function uniform_blocks(x, lengths)
+    lengths !== nothing && allequal(lengths) && first(lengths) > 0 ||
+        unsupported("scan plate needs equal nonempty cell lengths")
+    width = "div(lengthof($x.values), lengthof($x.ends))"
+    "splitblocks($x.values, $width)", first(lengths)
+end
+
+function read_index(ctx, x::CellSeries, i)
+    if i isa Term && i.element === Int && i.n === nothing && i.bounds !== nothing
+        1 <= first(i.bounds) <= last(i.bounds) <= x.n || unsupported("cell index outside scan plate")
+        return series_arg(x, "$(x.code)[$i]")
+    end
+    i isa Term && !i.mapped && i.n == x.n &&
+        bound_indices(ctx, i) == Base.OneTo(x.n) || unsupported("scan result needs cell order")
+    x
+end
+
+function series_arg(x::CellSeries, name)
+    x.fields === nothing && return Term(name, Float64, x.width)
+    positions = NamedTuple{x.fields}(ntuple(identity, length(x.fields)))
+    ScanRows(name, positions, x.width, nothing)
+end
+
+# Project the scan once before broadcasting. The target batches a record
+# of vectors, so each returned column must be an explicit array.
+function project_rows!(ctx, rows)
+    name = "$(ctx.name)_columns$(length(ctx.definitions)+1)"
+    init = rows.init
+    seeds = init === nothing ? nothing :
+            NamedTuple{keys(init)}(ntuple(j -> "seed.v$j", length(init)))
+    columns = scan_paths(rows, "path", seeds)
+    formal = init === nothing ? "path" : "path, seed"
+    actual = init === nothing ? rows.code : "$(rows.code), $(scan_record(init))"
+    fields = join(("v$j = $x" for (j, x) in enumerate(columns)), ", ")
+    push!(ctx.definitions, "$name($formal) = record($fields)")
+    "$name($actual)"
+end
+
+function scan_plate!(ctx, body, args, shared)
+    iterated = setdiff(eachindex(args), shared)
+    all(j -> args[j] isa Union{CellSeries,CellInput{Vector{Int}}} ||
+             (args[j] isa Term && args[j].n !== nothing), iterated) || unsupported("scan plate needs vector operands")
+    n = axis(args[iterated])
+    n === nothing && unsupported("scan plate needs a cell axis")
+    actual = String[]
+    cell = (; parent=ctx, shared=IdDict{Term,Term}(), actual, ranges=IdDict{Term,Tuple{Int,Term}}())
+    inner = merge(local_context(ctx), (; cell))
+    params = map(enumerate(args)) do (j, x)
+        name = "arg$j"
+        if x isa CellInput{Vector{Int}} && !x.mapped && !(j in shared)
+            blocks, width = uniform_blocks(x, length.(x.data))
+            push!(actual, blocks)
+            return Term(name, Int, width, extrema(Iterators.flatten(x.data)))
+        elseif x isa Term && !x.mapped && x.element === Vector{Float64}
+            blocks, width = uniform_blocks(x, get(ctx.lengths, x, nothing))
+            x = CellSeries(blocks, x.n, width, nothing)
+        end
+        if x isa CellSeries
+            if j in shared
+                push!(actual, "[$(x.code)]")
+                return CellSeries(name, x.n, x.width, x.fields)
+            end
+            push!(actual, x.code)
+            return series_arg(x, name)
+        end
+        x isa Term && !x.mapped && x.element in (Int, Float64, Bool) ||
+            unsupported("scan plate argument")
+        if j in shared
+            # A singleton broadcasts the intact array to every cell.
+            push!(actual, x.n === nothing ? x.code : "[$x]")
+            arg = formal_arg(ctx, inner, x, name)
+            cell.shared[arg] = x
+            return arg
+        end
+        push!(actual, x.code)
+        Term(name, x.element, nothing, x.bounds)
+    end
+    y = only(body!(inner, body, params))
+    y isa ScanRows || (y isa Term && !y.mapped && y.element === Float64) ||
+        unsupported("scan plate result")
+    value = y isa ScanRows ? project_rows!(ctx, y) : y.code
+    name = "$(ctx.name)_cell$(length(ctx.definitions)+1)"
+    formals = join(("arg$j" for j in eachindex(actual)), ", ")
+    push!(ctx.definitions, "$name($formals) = $value")
+    code = "broadcast($name, $(join(actual, ", ")))"
+    y.n === nothing && return Term(code, Float64, n)
+    CellSeries(code, n, y.n, y isa ScanRows ? keys(y.positions) : nothing)
+end
+
 function recipe!(ctx, r, args)
     op = r.op
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
         if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
-            columns = only(args).columns
+            columns = scan_paths(only(args))
             row = map(x -> mapped(x, true), columns)
             y = only(body!(ctx, RK.plate_body(r), (row,)))
             y isa Term && y.mapped || unsupported("scan column projection")
             return mapped(y, false)
+        end
+        body = RK.plate_body(r)
+        if any(x -> x isa CellSeries, args) || any(q -> RK.recipe_kind(q) === :scan, body.recipes)
+            return scan_plate!(ctx, body, args, shared)
         end
         if any(x -> x isa CellValues && x.mapped, args)
             return inner_cells!(ctx, r, args, shared)
@@ -1081,6 +1280,9 @@ function emit(plan::RK.Plan, inputs, name)
         param
     end
     result = only(body!(ctx, plan, params; inputs=bound, have, checks))
+    if result isa CellSeries && result.fields === nothing
+        result = Term("joinblocks($(result.code))", Float64, result.n * result.width)
+    end
     dims = if result isa MatrixTerm
         (result.rows, result.cols)
     elseif result isa SelectedRows
@@ -1146,6 +1348,11 @@ products, elementwise plates and scans over equally long sequences.
 A scalar scan returns its new state. A scan carrying several named
 `Float64` fields can output a
 new field or a named tuple of new fields for a plate to select from.
+A plate can run a scan per cell with scalar seeds and a common nonempty
+step axis. A later plate can read each cell's trajectory. When the result
+is a vector of real paths, FlatPPL concatenates them in cell order.
+Shared scalar and vector captures stay available to each step.
+Scans reading previous outputs through `history=` are unsupported.
 Nested calls retain their argument type checks.
 For a per-cell sum or length, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise

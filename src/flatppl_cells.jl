@@ -180,7 +180,7 @@ function read_index(ctx, x, i)
         return CellValues("$(x.source)[$positions]", i, i.n, true)
     end
     (x isa CellOperand || i isa CellOperand) && unsupported("unsupported cell index")
-    gather(x, i)
+    x isa Term ? gather(x, i; ctx) : gather(x, i)
 end
 
 function aligned_values(ctx, layout, x)
@@ -209,6 +209,7 @@ function cell_call!(ctx, f, args, broadcast)
             x isa Union{CellInput{Vector{Int}},CellValues,BlockColumn} && x.mapped &&
                 return cell_length(ctx, x)
         end
+        f === vec && length(args) == 1 && only(args) isa CellSeries && return only(args)
         f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
             return only(args)
         (f === getindex || f === RK._readonly_gather) && length(args) == 2 &&
