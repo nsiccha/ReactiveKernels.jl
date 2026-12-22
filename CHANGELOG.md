@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.254
+## 0.2.256
 
 - `flatppl_source` translates more of the calls that Bayesian models make:
   - `transpose` and `adjoint` of a real matrix, beside `permutedims`, and all
@@ -44,6 +44,29 @@ are recorded in the git history only.
   read it. Such a kernel gets further functions, named `<name>_shared<n>`, that
   take the parts as arguments. An interval-censored model shrinks from 915 to
   23 kB. Definitions of up to 4000 characters keep their form.
+
+## 0.2.255
+
+- `rk_try_symmetric_eigen(A)` and `rk_try_qr(A)` give the eigenvectors of a
+  symmetric matrix and the thin QR factorization with one stated order and
+  sign, the same in native Julia, `jax_source`, the portable `cpp_source`
+  runtime and WebAssembly. An infinite or NaN entry gives `ok = false` and NaN
+  factors instead of an error
+  ([guide](docs/src/dense-linear-algebra.md#eigenvectors-and-qr-with-stated-signs)).
+  Native Enzyme has no rule for either LAPACK routine and raises an error.
+- `qr` in `cpp_source` factors columns whose squares overflow or underflow, as
+  native Julia does. Entries near `1e200` gave NaN there, and entries near
+  `1e-200` gave factors whose product was not the matrix.
+
+## 0.2.254
+
+- A gradient in native Julia through `rk_try_cholesky_lower` no longer factors
+  the matrix twice, and ReactiveKernels no longer declares part of that call
+  inactive for Enzyme. Where a factorization fails on a pivot that is zero or
+  NaN, Enzyme 0.13.228 therefore passes NaN to the matrix instead of zero, also
+  when the kernel took another branch. That is a defect of Enzyme's Cholesky
+  reverse (`benchmark/enzyme_failed_potrf_mwe.jl`). Values, failures on a
+  negative pivot, `jax_source` and `cpp_source` are unchanged.
 
 ## 0.2.253
 

@@ -38,11 +38,50 @@ runtime of [`cpp_source`](cpp-linear-algebra.md) and in WebAssembly:
   fails raises nothing and changes no other lane.
 - **Derivatives** natively and in JAX are the ordinary ones where the call
   succeeds. A failed result is constant, so it passes a zero derivative to its
-  arguments. For that a native gradient, and every evaluation in JAX, factors
-  the matrix twice, once to decide `ok`.
+  arguments. For that every evaluation in JAX factors the matrix twice, once to
+  decide `ok`. Native Julia has one exception: with Enzyme 0.13.228 a failed
+  factor whose pivot is zero or NaN passes NaN to `A`, a defect of Enzyme's
+  Cholesky reverse.
 - **Reused buffers**: [`prepare_nonallocating`](nonallocating.md) takes no
   statement with two results. Write `factored = rk_try_cholesky_lower(A)`,
   then `L = factored[1]` and `ok = factored[2]`.
 
+## Eigenvectors and QR with stated signs
+
+A library may return an eigenvector or a column of `Q` with either sign. These
+forms (ReactiveKernels 0.2.255 and later) fix the order and the sign, so that
+every target returns the same factors, to rounding:
+
+- `(values, vectors, ok) = rk_try_symmetric_eigen(A)` reads the upper triangle
+  of `A`. The eigenvalues ascend. In each eigenvector the first entry whose
+  magnitude is within one part in a million of the largest is positive.
+- `(Q, R, ok) = rk_try_qr(A)` is the thin factorization without pivoting. No
+  diagonal entry of `R` is negative.
+
+```@example dense
+@kernel principal_axis(A::Matrix{Float64}) = begin
+    (values, vectors, ok) = rk_try_symmetric_eigen(A)
+    axis = ok ? vectors[:, end] : zeros(size(A, 1))
+end
+
+axis = prepare(principal_axis; want = (:axis, :ok))
+axis([2.0 1.0; 1.0 2.0]), axis([2.0 NaN; NaN 2.0])
+```
+
+- **Failure** means that an entry that is read is infinite or NaN. Every entry
+  of the factors is then NaN, except the zeros below the diagonal of `R`.
+  Batches and shapes behave as above.
+- **What the rule cannot decide:** the eigenvectors of a repeated eigenvalue,
+  or of eigenvalues that differ by little more than rounding, and the column of
+  `Q` beside a zero on `R`'s diagonal. Compare projectors or `Q * R` there.
+  Linearly dependent columns are not a failure.
+- **Derivatives** in JAX need distinct eigenvalues, and for `Q` and `R` full
+  column rank with at least as many rows as columns. In native Julia Enzyme has
+  no rule for either LAPACK routine and raises an error;
+  [`rk_symmetric_eigvals` and `rk_symmetric_eigvecs`](jax-translations.md) have
+  derivatives there.
+
+## Targets without these calls
+
 `js_source`, `flatppl_source` and the C++ exception runtime do not translate
-these calls.
+the calls on this page.
