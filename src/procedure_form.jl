@@ -367,7 +367,8 @@ A loop that is left early and entered again later has three more parts.
 `first` may name an integer. `until` names a `Bool`: no pass begins while it
 holds, and a pass at whose end it holds is the last and is not counted.
 `next` is assigned, after the loop, the number of the pass to continue with:
-the pass that was left, or the count plus one.
+the pass that was left, or the count plus one. With `until` or `next` the
+count must be below the largest number of its type.
 
 `independent = true` states that the passes do not depend on each other, so
 that a target may run them in any order or all at once. What such a loop

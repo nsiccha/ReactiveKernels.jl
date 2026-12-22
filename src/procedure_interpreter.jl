@@ -203,6 +203,8 @@ function _run!(m::_Machine, s::Repeat)
         s.independent && (passes.pass = pass)
         _run!(m, s.body)
         left() && break
+        # The last number of the type has no successor.
+        s.next === nothing && pass == count && break
         pass += one(pass)
     end
     s.independent && pop!(m.independent)

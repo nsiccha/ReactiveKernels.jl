@@ -463,6 +463,7 @@ const _MATRIX_CORE_TESTS = (
     "test_procedures.jl",
     "test_procedure_table.jl",
     "test_procedure_kernels.jl",
+    "test_procedure_cpp.jl",
     "test_cpp_ode.jl",
     "test_cpp_rule_adapters.jl",
     "test_cpp_matvec.jl",

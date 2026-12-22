@@ -773,4 +773,57 @@ end
     @test_throws ProcedureError External(:f; inputs = (Int,), outputs = (Float64,), sizes = 2)
 end
 
+# The Julia target, with a record of the number each fragment got.
+struct Numbered{T} <: StatementTarget
+    inner::T
+    failures::Vector{Pair{Int,ErrorSite}}
+    calls::Vector{Pair{Int,Callee}}
+end
+for f in (:spelling, :reserved_names, :variable, :temporary, :literal, :shifted, :extent, :within, :at_least,
+          :more_than, :at_most, :negated, :successor, :fits, :slice_of, :copied, :placeholder, :block, :assign!,
+          :assign_all!, :store!, :branch!, :counted!, :forever!, :leave_unless!)
+    @eval P.$f(t::Numbered, arguments...) = P.$f(t.inner, arguments...)
+end
+P.call_of(t::Numbered, position, callee, arguments, number) =
+    (push!(t.calls, number => callee); P.call_of(t.inner, position, callee, arguments, number))
+P.check!(t::Numbered, out, condition, site, number) =
+    (push!(t.failures, number => site); P.check!(t.inner, out, condition, site, number))
+P.choose!(t::Numbered, out, selector, cases, site, number) =
+    (push!(t.failures, number => site); P.choose!(t.inner, out, selector, cases, site, number))
+
+@testset "a target gets the number of every failure, and can return it" begin
+    status(site, number) = Expr(:return, number)
+    for case in PROCEDURE_CASES
+        p = case.procedure
+        for q in (p, update_in_place(p), batched(p), (cut_at(p, c.name).procedure for c in externals(p)
+                if !(p.name === :partial || (p.name === :advance && c.name === :under)))...)
+            t = Numbered(P.JuliaTarget(), Pair{Int,ErrorSite}[], Pair{Int,Callee}[])
+            statements(t, q)
+            all_sites = error_sites(q)
+            @test all(((number, site),) -> all_sites[number] == site, t.failures)
+            @test all(((number, c),) -> all_sites[number:number+length(sites(c))-1] == sites(c), t.calls)
+            # Every number is given once: by a check, or as one of a call's.
+            # Only the size of what replaces one entry of a vector needs no check.
+            given = [first.(t.failures); [number + k - 1 for (number, c) in t.calls for k in eachindex(sites(c))]]
+            @test allunique(given)
+            @test all(==(P.SLICE_AXES), all_sites[setdiff(eachindex(all_sites), given)])
+        end
+        # The same function with a status in place of each exception.
+        arguments, body, _ = P.julia_parts(P.JuliaTarget(; fail = status), p)
+        f = Core.eval(Module(:ProcedureStatusScope),
+            Expr(:function, Expr(:tuple, :callees, arguments...), Expr(:block, body..., Expr(:return, 0))))
+        run(a...) = Base.invokelatest(f, callables(p; externals = CASE_FUNCTIONS), a...)
+        @test all(a -> run(a...) === 0, case.arguments)
+        @test all(((a, site),) -> error_sites(p)[run(a...)] == site, case.failures)
+    end
+end
+
+@testset "a counted loop up to the largest number of its type" begin
+    p = Procedure(:late; inputs = [:x => Float64, :delta => Float64, :n => Int, :from => Int], outputs = :x,
+        body = [Repeat(:n, [Call(:x, add, (:x, :delta))]; first = :from)])
+    arguments = (0.0, 1.0, typemax(Int), typemax(Int) - 2)
+    @test interpret(p, arguments...; externals = CASE_FUNCTIONS) === 3.0
+    @test compiled(p; externals = CASE_FUNCTIONS)(arguments...) === 3.0
+end
+
 end

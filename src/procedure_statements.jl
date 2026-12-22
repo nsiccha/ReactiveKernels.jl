@@ -24,8 +24,8 @@ Operands, each returning a fragment:
 - `at_least(target, x, bound)`, `more_than(target, x, bound)`, `at_most(target, x, y)`,
   `negated(target, x)`, `successor(target, x, T)`: `x + 1` in the integer type `T`.
 - `fits(target, array, T, value, dimension)`: `value` has the size of a slice.
-- `call_of(target, position, callee, arguments)`: a call of callee number
-  `position` of [`callees`](@ref).
+- `call_of(target, position, callee, arguments, number)`: a call of callee
+  number `position` of [`callees`](@ref).
 - `slice_of(target, array, T, dimension, position)`: a slice in storage of its own.
 - `copied(target, x, T)`: `x` in storage of its own.
 - `placeholder(target, T)`: a value for a reserved name.
@@ -35,14 +35,23 @@ Statements, each appended to the block `out`:
 - `block(target)`: a new empty block.
 - `assign!(target, out, destination, value, T)`.
 - `assign_all!(target, out, destinations, call, types)`: the results of one call.
-- `check!(target, out, condition, site)`: fail with the [`ErrorSite`](@ref) unless `condition`.
+- `check!(target, out, condition, site, number)`: fail with the
+  [`ErrorSite`](@ref) unless `condition`.
 - `store!(target, out, array, T, dimension, position, value)`: write one slice.
 - `branch!(target, out, condition, yes, no)`; `no` is `nothing` when empty.
 - `counted!(target, out, pass, first, last, T, body)`: `body` for `pass` from
   `first` to `last`, both of the integer type `T`.
 - `forever!(target, out, body)` and `leave_unless!(target, body, condition)`.
-- `choose!(target, out, selector, cases, site)`: run the block `cases[selector]`,
-  and fail with `site` for any other number.
+- `choose!(target, out, selector, cases, site, number)`: run the block
+  `cases[selector]`, and fail with `site` for any other number.
+
+`number` is the failure's place in [`error_sites`](@ref)`(procedure)`; for a
+call, that of the first of its [`sites`](@ref), if it has any. A target that
+reports a status returns it, and one that throws needs only `site`.
+
+A temporary is assigned for the first time in the block that encloses all its
+uses, so a target may declare it there. A named value may be used outside
+the block that assigns it first.
 """
 abstract type StatementTarget end
 
@@ -88,6 +97,9 @@ mutable struct Statements{T<:StatementTarget}
     const names::Dict{Symbol,Symbol}
     const positions::IdDict{Callee,Int}
     const temporaries::Vector{Type}
+    # The failures of the steps before the current one, and with its own.
+    before::Int
+    counted::Int
     body::Any
 end
 
@@ -121,21 +133,26 @@ Walk `procedure` once for `target`.
 """
 function statements(target::StatementTarget, p::Procedure)
     w = Statements(target, p, _identifiers(target, p),
-        IdDict{Callee,Int}(c => i for (i, c) in enumerate(callees(p))), Type[], nothing)
+        IdDict{Callee,Int}(c => i for (i, c) in enumerate(callees(p))), Type[], 0, 0, nothing)
     w.body = _walk!(w, block(target), p.body)
     w
 end
 
 function _walk!(w::Statements, out, steps::Block)
     for s in steps
+        w.before = w.counted
+        w.counted += length(sites(s))
         _walk!(w, out, s)
     end
     out
 end
+# The number of the current step's own failure `k`. A step with blocks asks
+# before it walks them.
+_number(w::Statements, k::Int) = w.before + k
 
 function _walk!(w::Statements, out, s::Call)
     t = w.target
-    call = call_of(t, w.positions[s.callee], s.callee, [_operand(w, n) for n in s.inputs])
+    call = call_of(t, w.positions[s.callee], s.callee, [_operand(w, n) for n in s.inputs], _number(w, 1))
     if length(s.outputs) == 1
         n = only(s.outputs)
         assign!(t, out, _operand(w, n), call, type_of(w.procedure, n))
@@ -202,7 +219,7 @@ function _position!(w::Statements, out, s::Union{ReadSlice,ReplaceSlice})
         position = _temporary!(w, Int)
         assign!(t, out, position, shift, Int)
     end
-    check!(t, out, within(t, position, extent(t, _operand(w, s.array), A, s.dimension)), SLICE_RANGE)
+    check!(t, out, within(t, position, extent(t, _operand(w, s.array), A, s.dimension)), SLICE_RANGE, _number(w, 1))
     position
 end
 
@@ -217,7 +234,7 @@ function _walk!(w::Statements, out, s::ReplaceSlice)
     t, A = w.target, type_of(w.procedure, s.array)
     array, value, destination = _operand(w, s.array), _operand(w, s.value), _operand(w, s.destination)
     position = _position!(w, out, s)
-    ndims(A) == 1 || check!(t, out, fits(t, array, A, value, s.dimension), SLICE_AXES)
+    ndims(A) == 1 || check!(t, out, fits(t, array, A, value, s.dimension), SLICE_AXES, _number(w, 2))
     s.in_place || assign!(t, out, destination, copied(t, array, A), A)
     store!(t, out, destination, A, s.dimension, position, value)
 end
@@ -227,7 +244,7 @@ function _count!(w::Statements, out, count::Symbol)
     t, C = w.target, type_of(w.procedure, count)
     captured = _temporary!(w, C)
     assign!(t, out, captured, _operand(w, count), C)
-    check!(t, out, at_least(t, captured, 0), REPEAT_COUNT)
+    check!(t, out, at_least(t, captured, 0), REPEAT_COUNT, _number(w, 1))
     captured
 end
 
@@ -236,7 +253,7 @@ function _walk!(w::Statements, out, s::Positive)
     assign!(w.target, out, _operand(w, s.destination), more_than(w.target, captured, 0), Bool)
 end
 
-_walk!(w::Statements, out, s::Check) = check!(w.target, out, _operand(w, s.condition), s.site)
+_walk!(w::Statements, out, s::Check) = check!(w.target, out, _operand(w, s.condition), s.site, _number(w, 1))
 
 function _walk!(w::Statements, out, s::If)
     t = w.target
@@ -267,8 +284,11 @@ function _walk!(w::Statements, out, s::Repeat)
     s.next === nothing || assign!(t, out, _operand(w, s.next), pass, C)
 end
 
-_walk!(w::Statements, out, s::Switch) = choose!(w.target, out, _operand(w, s.selector),
-    [_walk!(w, block(w.target), case) for case in s.cases], SWITCH_RANGE)
+function _walk!(w::Statements, out, s::Switch)
+    number = _number(w, 1)
+    cases = [_walk!(w, block(w.target), case) for case in s.cases]
+    choose!(w.target, out, _operand(w, s.selector), cases, SWITCH_RANGE, number)
+end
 
 function _walk!(w::Statements, out, s::While)
     t = w.target

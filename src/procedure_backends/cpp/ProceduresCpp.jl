@@ -172,7 +172,7 @@ at_most(::CppTarget, x, y) = Condition("$x <= $y", "$x > $y")
 negated(::CppTarget, x) = Condition(fails(x), code(x))
 fits(t::CppTarget, array, @nospecialize(T), value, dimension::Int) =
     (n = extent(t, array, T, 3 - dimension); Condition("$value.n == $n", "$value.n != $n"))
-call_of(t::CppTarget, position::Int, ::Callee, arguments) =
+call_of(t::CppTarget, position::Int, ::Callee, arguments, number) =
     Fallible(string(t.functions[position], "(", join(["rk_context"; arguments], ", "), ")"))
 slice_of(::CppTarget, array, @nospecialize(T), dimension::Int, position) = ndims(T) == 1 ?
     "$array.data[$position - 1]" :
@@ -226,7 +226,7 @@ const STATUS = (argument = 1, dimension = 1, failure = 10)
 failure(site::ErrorSite) = "rk_context.error = $(STATUS[site.kind]); return {};"
 # The message has no other place in a function that returns a status.
 remark(site::ErrorSite) = "  // " * rstrip(replace(site.message, r"[[:cntrl:]]+" => " "), ['\\', ' '])
-check!(::CppTarget, out, condition, site::ErrorSite) =
+check!(::CppTarget, out, condition, site::ErrorSite, number) =
     line!(out, "if ($(fails(condition))) { $(failure(site)) }$(remark(site))")
 
 # The walk writes an array only where one name holds its storage, which a call
@@ -265,7 +265,7 @@ end
 forever!(t::CppTarget, out, body) = loop!(t, out, "for (;;) {", body)
 leave_unless!(::CppTarget, body, condition) = line!(body, "if ($(fails(condition))) break;")
 
-function choose!(::CppTarget, out, selector, cases, site::ErrorSite)
+function choose!(::CppTarget, out, selector, cases, site::ErrorSite, number)
     line!(out, "switch ($selector) {")
     for (k, case) in enumerate(cases)
         line!(out, "  case $k: {")
