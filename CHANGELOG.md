@@ -40,11 +40,11 @@ are recorded in the git history only.
   function that holds captured values is refused. Use `compile_helper` for it.
 - Arms also accept `isinf`, `isnan`, `isfinite`, `isodd`, `iseven`, integer
   arithmetic, an integer times a real, chained comparisons, tuples and sums
-  over `1:n`.
-  `permutedims(matrix)` translates.
+  over `1:n`. `permutedims(matrix)` translates.
 - An integer that a scan carries no longer keeps the range of its seed.
   `x[k]` with such a carry `k` was accepted and could read outside `x`. It is
   now refused.
+
 ## 0.2.244
 
 - `jax_source` emits `random_uniforms`, `random_normals` and
