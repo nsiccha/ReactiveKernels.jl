@@ -22,6 +22,16 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.226
+
+- `ReactiveKernels.js_source` translates a summed plate over a gather whose
+  indices are bound. It raised `JSEmissionError` (`a _readonly_gather value
+  is used at run time`), although the same kernel with live indices, or with
+  the pointwise vector as its result, had a module.
+- `js_source` translates a plate over a matrix column or row
+  (`view(m, :, j)`, `view(m, i, :)`), read in place. It was refused unless a
+  condition on bound data split the plate.
+
 ## 0.2.225
 
 - `prepare_nonallocating` reuses every array a `@traceable` helper makes with

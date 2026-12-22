@@ -483,6 +483,7 @@ const _MATRIX_CORE_TESTS = (
     "test_js_trig_domain.jl",
     "test_js_prepared.jl",
     "test_js_branch_partition.jl",
+    "test_js_plate_inputs.jl",
     "test_js_nested_vectors.jl",
     "test_js_vector_copy.jl",
     "test_js_custom_structs.jl",

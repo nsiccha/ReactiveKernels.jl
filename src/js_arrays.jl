@@ -288,6 +288,17 @@ function _js_slice!(ir, m, i, j, T)
     _JsStruct(view, _js_iscolon(i) ? Any[x, i, k] : Any[x, k, j], T)
 end
 
+# The number of a slice's elements, and the one at the zero-based position
+# `index`, as a plate over the slice reads them.
+function _js_slice_length(mod, s)
+    m, i, _ = s.fields
+    _js_iscolon(i) ? m.code * ".length" : _js_use!(mod, :_rk_ncols) * "(" * m.code * ")"
+end
+function _js_slice_entry(s, index)
+    m, i, j = s.fields
+    _js_iscolon(i) ? m.code * "[" * index * "][" * j.code * " - 1]" : m.code * "[" * i.code * " - 1][" * index * "]"
+end
+
 function _js_slice_copy(ir, s)
     m, i, j = s.fields
     E = eltype(_js_type(m))
@@ -379,6 +390,11 @@ function _js_function_call(ir::_JsIR, ::typeof(_readonly_gather), args, T)
     _JsStruct(_readonly_gather, Any[parent, indices], T)
 end
 
+# The same gather once a binding has found the runs in its indices
+# (`index_runs.jl`). Only a native summed plate reads the runs.
+_js_function_call(ir::_JsIR, ::typeof(_readonly_gather_runs), args, T) =
+    length(args) == 3 ? _js_function_call(ir, _readonly_gather, args[1:2], T) : nothing
+
 # A plate split by a condition on bound data (`_partition_plate_recipe`): one
 # arm's plate reads a live argument at the arm's lanes, in place. A scalar is
 # shared by every cell. The lanes and the plate's lane count are bound data,
@@ -390,7 +406,7 @@ function _js_function_call(ir::_JsIR, ::_LaneGather, args, T)
     x, lanes, count = args
     _js_type(x) <: Number && return x
     mod = ir.fn.mod
-    _js_plate_axis(x) || _js_isslice(x) ||
+    _js_plate_axis(x) ||
         _js_error(mod, "a plate over a `", _js_type(x), "` has no JavaScript translation ",
                   "(supported axes include vectors, ranges and homogeneous tuples)")
     x = _js_isrange(x) ? _js_range!(ir, x, "x") :
