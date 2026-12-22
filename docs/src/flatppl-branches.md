@@ -20,17 +20,18 @@ print(score)
 
 In scalar code and plate cells, nest branches and combine flags or
 real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
-Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
-`expm1`, `tanh`, `sin`, `cos`, `abs`, binary `min` and `max`, and integer
-`+`, `-`, `*` and `div`. Conditions can use `isinf`, `isnan`, `isfinite`,
-`isodd` and `iseven`.
+Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`, `inv`), `log`, `log1p`,
+`sqrt`, `exp`, `expm1`, `tanh`, `sin`, `cos`, `abs`, `floor`, binary `min` and
+`max`, and integer `+`, `-`, `*` and `div`. An integer beside a real becomes a
+real. Conditions can use `isinf`, `isnan`, `isfinite`, `isodd` and `iseven`.
 
 FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
 RK gives the unused logarithm a positive input, keeping its derivative
 finite at zero. Supply valid arguments on the selected path.
 
-An arm can call a kernel or Julia helper and assign locals first. Assign
-each once and read it only there. RK protects every operation.
+An arm can call a kernel or Julia helper and assign locals first. Code after
+an `if` statement can read a local that both arms assigned. RK protects every
+operation.
 
 ```@example flatppl_branches
 @kernel gaussian(x::Float64, mean::Float64, sd::Float64) = begin
@@ -51,6 +52,31 @@ print(guarded)
 
 RK checks the called kernel's argument types for either selection.
 Recursion and empty scans remain unsupported.
+
+## Use special functions and checks
+
+With SpecialFunctions loaded, a density can call `loggamma` and `logbeta`.
+Julia throws where the gamma function is negative. The target answers NaN for
+every negative argument instead. A
+[derivative rule](manual-derivative-rules.md) translates as the calculation it
+differentiates, because FlatPPL differentiates the emitted text itself.
+
+```@example flatppl_branches
+using ReactiveKernelsDistributionKernels.DistributionKernelSources: loggamma
+@kernel gamma_score(x, shape, rate) = begin
+    score = x > 0 && shape > 0 ?
+        shape * log(rate) - loggamma(shape) +
+            (shape - 1) * log(x) - rate * x : -Inf
+end
+gamma_src = ReactiveKernels.flatppl_source(gamma_score, (x=0.4, shape=2.0, rate=1.5))
+print(gamma_src)
+```
+
+FlatPPL has no exceptions. RK settles a check such as
+`n >= 0 || throw(DomainError(n))` while translating when the bound integers
+and flags decide it. A check that fails stops the translation, and one that
+holds leaves no text. RK refuses a check that reads a real, because the target
+could not raise the error.
 
 ## Guard an array read
 

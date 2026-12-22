@@ -22,6 +22,31 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.253
+
+- `flatppl_source` translates the terms of more log densities:
+  - A plate over a tuple of reals or integers has one cell per entry, as in
+    `plate((a, b), m) do v, c ... end`.
+  - `Val(:exp)` and other values whose type has one value select a method, in
+    the source or as an input. `π`, `log(2)` and `Float32` bounds are
+    constants.
+  - A derivative rule translates as the calculation it differentiates. With
+    SpecialFunctions loaded, `loggamma` and `logbeta` translate too, and
+    `log1p`, `inv`, `floor` and `LogExpFunctions.logsumexp` always do. For a
+    negative argument, where Julia can throw, `loggamma` answers NaN.
+  - Helpers can return early, assign locals in both arms of an `if` statement
+    and return tuples. Arms can reduce a whole vector under a scalar condition
+    and combine integers with reals.
+  - A check such as `n >= 0 || throw(...)` holds or fails during translation
+    if the bound integers and flags decide it. A check that reads a real is
+    refused, because FlatPPL has no exceptions.
+  - `Vector{Bool}` and `BitVector` inputs supply one flag per cell.
+
+  ReactiveKernelsPPL models with Student-t, Gamma, Beta, Cauchy, HalfNormal,
+  Dirichlet, Poisson, NegativeBinomial2, BernoulliLogit and BinomialLogit
+  terms now translate. A `BetaBinomial` term whose shapes depend on parameters
+  is still refused: its check on the shapes throws.
+
 ## 0.2.252
 
 - `jax_source` maps a hand-written loop with independent steps, such as

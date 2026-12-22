@@ -60,6 +60,7 @@ end
 module _FlatPPL
 
 import ..ReactiveKernels as RK
+import LogExpFunctions
 
 unsupported(message) = throw(ArgumentError("FlatPPL kernel: $message"))
 
@@ -92,10 +93,16 @@ function input(code, data::Vector{Vector{Float64}})
     isempty(data) && unsupported("empty outer column")
     Term(code, Vector{Float64}, length(data))
 end
-input(code, data) = unsupported("unsupported $(typeof(data)) input for $code")
+function input(code, data::Union{Vector{Bool},BitVector})
+    isempty(data) && unsupported("empty input $code")
+    Term(code, Bool, length(data), nothing, false, typeof(data))
+end
 # FlatPPL has no function values. A function stays itself, and each call of it
-# is translated from its body, as for a helper that the kernel names.
+# is translated from its body, as for a helper that the kernel names. A
+# singleton such as Val(2) only selects methods, so it has no text either.
 input(code, f::Function) = f
+input(code, data) = is_constant(data) && !(data isa Union{Irrational,Float32,String}) ? Constant(data) :
+    unsupported("unsupported $(typeof(data)) input for $code")
 
 struct MatrixTerm
     code::String
@@ -177,7 +184,7 @@ end
 # Preserve a structural tuple as a group of terms. A runtime index is
 # never a license to choose a tuple field based on one binding.
 function fields(args)
-    all(x -> x isa Term && x.n === nothing, args) ||
+    all(x -> x isa Union{Constant,Tuple} || x isa Term && x.n === nothing, args) ||
         unsupported("tuple of non-scalar values")
     Tuple(args)
 end
@@ -192,7 +199,7 @@ gather(::MatrixTerm, _) = unsupported("matrix indexing")
 
 function constant!(ctx, x::Float64)
     # FlatPPL prints a literal NaN this way. It cannot be stored in JSON.
-    isnan(x) && return Term("divide(0.0, 0.0)", Float64)
+    isnan(x) && return Term(NOT_A_NUMBER, Float64)
     isinf(x) && return Term(signbit(x) ? "(-inf)" : "inf", Float64)
     name = "$(ctx.name)_c$(length(ctx.constants)+1)"
     push!(ctx.constants, name => x)
@@ -265,6 +272,8 @@ function sum!(ctx, x)
     Term("sum($x)", Float64)
 end
 
+include("flatppl_constants.jl")
+include("flatppl_statements.jl")
 include("flatppl_matrices.jl")
 include("flatppl_cells.jl")
 include("flatppl_history.jl")
@@ -321,16 +330,58 @@ function helper_source(f, types)
                 "the function $f holds captured values. Make them inputs or use compile_helper" :
                 "no recorded source for $f")
         source = RK._lowered_source(f, types)
+        # Lowered code has no expression for a body with an early return or an
+        # `if` that assigns. An owner may have recorded such a body.
+        source isa Union{String,Nothing} || return checked_arity(f, source)
+        recorded = RK._traceable_source(typeof(f), types...)
+        if recorded !== nothing
+            recorded[6] && unsupported("vararg tuple in $f")
+            return (recorded[1], undotted(RK._jax_static_parameters(recorded[2], recorded[5])), recorded[3])
+        end
         source isa String && unsupported(source)
         source === nothing && unsupported("no source for $f")
-        source[4] === nothing || unsupported("vararg tuple in $f")
     end
     source
 end
+# A recorded body keeps x .* y as written, a call of the name `.*`.
+function undotted(ex)
+    ex isa Expr || return ex
+    args = Any[undotted(x) for x in ex.args]
+    op = ex.head === :call && first(args) isa Symbol ? String(first(args)) : ""
+    length(op) > 1 && startswith(op, ".") && Base.isoperator(Symbol(op[2:end])) || return Expr(ex.head, args...)
+    Expr(:., Symbol(op[2:end]), Expr(:tuple, args[2:end]...))
+end
+checked_arity(f, source) = source[4] === nothing ? source : unsupported("vararg tuple in $f")
+# A derivative rule is the calculation it differentiates. FlatPPL has no
+# derivative rules, so its target differentiates that calculation.
+const DerivativeCall = Union{RK.ScalarDerivativeRule,RK.DerivativeRule}
+function helper_source(rule::DerivativeCall, types)
+    names, steps, result = rule_primal(rule)
+    lines = map(steps) do (output, index, args)
+        index === :local &&
+            return Expr(:local, Expr(:(::), output, RK._rule_step_declared_type(args)))
+        output === nothing && return Expr(:call, GlobalRef(RK, :_input_check),
+                                          QuoteNode(RK._rule_step_check(index)), args...)
+        op = rule.primal_ops[index]
+        op isa RK._RuleRegion && unsupported("loop in the derivative rule $rule")
+        target = output isa Symbol ? output : Expr(:tuple, output...)
+        Expr(:(=), target, Expr(:call, QuoteNode(op), args...))
+    end
+    value = result isa Symbol ? result : Expr(:tuple, result...)
+    (names, Expr(:let, Expr(:block), Expr(:block, lines..., value)), RK)
+end
+rule_primal(::RK.ScalarDerivativeRule{Name,N,Inputs,Primal}) where {Name,N,Inputs,Primal} = Primal
+rule_primal(::RK.DerivativeRule{Name,N,Inputs,Primal}) where {Name,N,Inputs,Primal} = Primal
 
 argument_type(x::MatrixTerm) = x.julia_type
 argument_type(f::Function) = typeof(f)
+argument_type(x::Constant) = typeof(x.value)
+argument_type(::Type{T}) where {T} = Type{T}
+# The entries of a tuple are scalars, one per cell for a mapped column.
+argument_type(x::Tuple) = contract_type(x)
 function argument_type(x::Term)
+    # A mapped column is one scalar of the cell, so it selects the method.
+    x.mapped && return x.element
     isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
     x.julia_type
 end
@@ -351,6 +402,19 @@ function helper!(ctx, f, args; read=expr!)
     end
 end
 
+function scalar_helper!(ctx, formals, args, results::Tuple)
+    # A FlatPPL function returns one number. Give each entry its own, over
+    # the operands it reads, so that a chain of tuples does not repeat text.
+    map(results) do result
+        result isa Tuple && return scalar_helper!(ctx, formals, args, result)
+        result isa Term || return result
+        i = findfirst(x -> x === result, formals)
+        i === nothing || return args[i]
+        literal(result) && return result
+        used = findall(x -> occursin(Regex("\\b\\Q$(x.code)\\E\\b"), result.code), formals)
+        scalar_helper!(ctx, formals[used], args[used], result)
+    end
+end
 function scalar_helper!(ctx, formals, args, result)
     # A scalar identity preserves checked integer bounds (for example
     # a bound length used in the next packed slice).
@@ -366,6 +430,12 @@ end
 # A package may handle its own callable by dispatch. Returning nothing
 # requests the ordinary source reader.
 _flatppl_function_call(ctx, f, args) = nothing
+# FlatPPL shifts by the largest entry too, and does so for the derivative.
+function _flatppl_function_call(ctx, ::typeof(LogExpFunctions.logsumexp), args)
+    x = only(args)
+    x isa Term && x.element === Float64 && x.n !== nothing && !x.mapped || return nothing
+    Term("logsumexp($x)", Float64)
+end
 
 # Use only checked operands of the two ends of the same range. Equality
 # of the values at this binding does not establish a common start.
@@ -412,6 +482,7 @@ number(ctx, f, ::Type{Int}) = Term(string(f(Int)), Int, nothing, (f(Int), f(Int)
 number(ctx, f, _) = unsupported("$f of a non-scalar value")
 
 function call!(ctx, f, args; broadcast=false)
+    f isa Constant && (f = f.value)
     f === RK._native_broadcast_materialize && return only(args)
     f === RK._native_broadcasted && return call!(ctx, first(args), args[2:end]; broadcast=true)
     f === identity && return only(args)
@@ -488,10 +559,16 @@ function call!(ctx, f, args; broadcast=false)
         return stack_rows(args...)
     end
     f === tuple && !broadcast && return fields(args)
+    if !broadcast
+        value = value_call!(ctx, f, args)
+        value === nothing || return value
+    end
+    takes_values(f) || (args = promote_constants(ctx, args))
     if any(x -> x isa Tuple, args)
         !broadcast && length(args) == 2 && first(args) isa Tuple &&
-            f in (getindex, RK._readonly_gather) || unsupported("tuple operation $f")
-        return gather(args...)
+            f in (getindex, RK._readonly_gather) && return gather(args...)
+        !broadcast && takes_values(f) || unsupported("tuple operation $f")
+        return helper!(ctx, f, args)
     end
     if any(x -> x isa SelectedRows, args)
         broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2 &&
@@ -541,6 +618,11 @@ function call!(ctx, f, args; broadcast=false)
         return helper!(ctx, f, args)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
+    if (f === all || f === any) && !broadcast && length(args) == 1 && only(args).element === Bool
+        x = only(args)
+        is_vector(x) || unsupported("$f needs a whole vector")
+        return defer!(ctx, Term("$(f === all ? "lall" : "lany")($x)", Bool), f, args)
+    end
     if f === cumsum && !broadcast && length(args) == 1
         x = only(args)
         x isa Term && x.element === Float64 && x.n !== nothing && !x.mapped ||
@@ -618,8 +700,8 @@ function call!(ctx, f, args; broadcast=false)
         return Term("indicesof($x)", Int, x.n, (1, x.n), false, Base.OneTo{Int})
     end
     # A helper can take a function and call it. Julia's own functions cannot.
-    if !broadcast && any(x -> x isa Function, args) && all(x -> x isa Union{Term,Function}, args) &&
-       !RK._julia_own_module(parentmodule(typeof(f)))
+    if !broadcast && any(x -> x isa Static, args) && all(x -> x isa Union{Term,Static}, args) &&
+       takes_values(f)
         return helper!(ctx, f, args)
     end
     all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
@@ -628,8 +710,20 @@ function call!(ctx, f, args; broadcast=false)
         return helper!(ctx, f, args)
     end
     result = scalar!(ctx, f, args; broadcast)
-    mapped(result, any(x -> x.mapped, args))
+    result isa Tuple && broadcast && unsupported("broadcast of $f, which returns a tuple")
+    cell = any(x -> x.mapped, args)
+    each_term(x -> mapped(x, cell), result)
 end
+
+# Whether `f` is a helper to read, rather than one of Julia's own functions.
+takes_values(f) = !RK._julia_own_module(parentmodule(typeof(f))) &&
+    !(f === RK._native_mul || f === RK._native_exp)
+
+# A package may name the FlatPPL function that computes `f` of real numbers.
+# An arm calls it with every operand 1.0 where the arm is not selected, so its
+# value and its derivatives must be finite there.
+_flatppl_elementwise(ctx, f) = nothing
+const NOT_A_NUMBER = "divide(0.0, 0.0)"
 
 function scalar!(ctx, f, args; broadcast=false)
     n = axis(args)
@@ -645,10 +739,7 @@ function scalar!(ctx, f, args; broadcast=false)
     if (f === float || f === (+)) && length(args) == 1 && only(args).element === Float64
         return Term(only(args).code, Float64, n)
     end
-    if (f === (+) || f === (*)) && length(args) > 2 &&
-       (all(x -> x.element === Float64, args) || all(x -> x.element === Int, args) ||
-        (f === (*) && n === nothing && first(args).element === Int &&
-         all(x -> x.element === Float64, args[2:end])))
+    if (f === (+) || f === (*)) && length(args) > 2 && all(x -> x.element in (Int, Float64), args)
         # Keep Julia's left-to-right order, including in a broadcast or plate.
         return foldl((a,b) -> scalar!(ctx, f, (a,b)), args)
     end
@@ -682,7 +773,7 @@ function scalar!(ctx, f, args; broadcast=false)
     end
     # A real scale or offset promotes the result. Leave the integer input
     # itself available for dimensions and checked indices.
-    if (f === (*) || (f === (+) && n === nothing)) && length(args) == 2 &&
+    if (f === (*) || f === (+) || f === (-)) && length(args) == 2 &&
        ((args[1].element === Int && args[2].element === Float64) ||
         (args[1].element === Float64 && args[2].element === Int))
         return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
@@ -691,9 +782,9 @@ function scalar!(ctx, f, args; broadcast=false)
         # Real exponentiation requires a positive base.
         return Term("($(args[1]) $dot^ $(args[2]))", Float64, n)
     end
-    if f === (/) && n === nothing && length(args) == 2 &&
+    if f === (/) && length(args) == 2 &&
        args[1].element === Int && args[2].element === Float64
-        return Term("($(args[1]) / $(args[2]))", Float64)
+        return Term("($(args[1]) $dot/ $(args[2]))", Float64, n)
     end
     if f === (/) && length(args) == 2 &&
        (args[1].element === Float64 || (n === nothing && args[1].element === Int)) &&
@@ -706,16 +797,30 @@ function scalar!(ctx, f, args; broadcast=false)
         f === (-) && length(args) == 1 && return Term("(-$(only(args)))", Float64, n)
         length(args) == 2 || unsupported("arity of $f")
         return Term("($(args[1]) $dot$f $(args[2]))", Float64, n)
-    elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt, log) && only(args).element === Float64
-        return Term("$f$dot($(only(args)))", Float64, n)
+    elseif is_elementary(f) && length(args) == 1 && only(args).element in (Int, Float64) &&
+           !(f === abs && only(args).element === Int)
+        x = to_real(only(args))
+        f === inv && return Term("(1.0 $dot/ $x)", Float64, n)
+        return Term("$f$dot($x)", Float64, n)
     end
+    name = _flatppl_elementwise(ctx, f)
+    name === nothing || return Term("$name$dot($(join(to_real.(args), ", ")))", Float64, n)
     # A dotted call selects the scalar method, even if the package also
     # translates a whole-vector method. Undotted calls tried the hook in call!.
-    formals = [Term("arg$i", x.element) for (i,x) in enumerate(args)]
-    result = broadcast ? _flatppl_function_call(ctx, f, formals) : nothing
-    result === nothing && (result = helper!(ctx, f, formals))
-    scalar_helper!(ctx, formals, args, result)
+    # The body keeps what the binding fixes about an integer or a flag, so it
+    # can settle a check such as `n >= 0 || throw(...)`.
+    inner = local_context(ctx)
+    formals = [know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x))
+               for (i,x) in enumerate(args)]
+    result = broadcast ? _flatppl_function_call(inner, f, formals) : nothing
+    result === nothing && (result = helper!(inner, f, formals))
+    y = scalar_helper!(ctx, formals, args, result)
+    y isa Term && result isa Term && y.element in (Int, Bool) ? know!(ctx, y, known(inner, result)) : y
 end
+
+# Julia's functions of one real number that FlatPPL has under the same name,
+# and inv. Julia converts an integer argument to a real, except for abs.
+is_elementary(f) = any(g -> g === f, (tanh, exp, expm1, sin, cos, abs, sqrt, log, log1p, inv))
 
 # FlatPPL's min and max differentiate their first argument on ties. Julia
 # selects by signbit(a-b), including -0.0. atan2(d,-1) preserves the sign
@@ -735,67 +840,6 @@ function extremum!(ctx, f, a, b)
         "ifelse(atan2(a - b, -1.0) < 0.0, $negative, $other), a - b)"
     end
     Term("$name$dot($a, $b)", Float64, n)
-end
-
-# A deferred child call is a let with argument bindings, checks, and
-# the child's operations in order. Only translate straight-line locals.
-# `read(ex, env)` translates one value. An arm of a branch passes a reader
-# that protects each operation, so its locals stay as lazy as the arm.
-function scoped!(read, bindings, body, outer; bind=identity)
-    env = copy(outer)
-    function value(ex)
-        isempty(RK._kernel_scope_assignments!(Set{Symbol}(), ex)) ||
-            unsupported("nested assignment in let")
-        read(ex, env)
-    end
-    for b in (Meta.isexpr(bindings, :block) ? bindings.args : (bindings,))
-        b isa LineNumberNode && continue
-        Meta.isexpr(b, :(=), 2) && b.args[1] isa Symbol || unsupported("let binding")
-        # A binding reads the previous scope before it shadows the name.
-        env[b.args[1]] = bind(value(b.args[2]))
-    end
-    lines = Meta.isexpr(body, :block) ? body.args : (body,)
-    # A local read before its assignment must not resolve to a global.
-    for name in RK._kernel_scope_assignments!(Set{Symbol}(), body)
-        get(env, name, nothing) === nothing || unsupported("reassignment of $name in let")
-        env[name] = nothing
-    end
-    declarations = Dict{Symbol,Type}()
-    result = nothing
-    for line in lines
-        line isa LineNumberNode && continue
-        if Meta.isexpr(line, :local, 1)
-            decl = only(line.args)
-            Meta.isexpr(decl, :(::), 2) && decl.args[1] isa Symbol &&
-                decl.args[2] isa Type || unsupported("local declaration in let")
-            name, T = decl.args
-            env[name] === nothing && !haskey(declarations, name) ||
-                unsupported("repeated declaration of $name in let")
-            declarations[name] = T
-            result = nothing
-        elseif Meta.isexpr(line, :(=), 2) && line.args[1] isa Symbol
-            name, rhs = line.args
-            env[name] === nothing || unsupported("reassignment of $name in let")
-            result = value(rhs)
-            if haskey(declarations, name)
-                contract_type(result) <: declarations[name] ||
-                    unsupported("local conversion of $name in let")
-            end
-            env[name] = result = bind(result)
-        elseif Meta.isexpr(line, :call) && first(line.args) === GlobalRef(RK, :_input_check)
-            check = line.args[2]
-            check isa QuoteNode && RK._authored_check(check.value) ||
-                unsupported("non-authored check in let")
-            # The check compares types alone, which this binding fixes. It
-            # emits nothing, so an unused arm has no check left to run.
-            check_contract(check.value, value.(line.args[3:end]))
-            result = nothing
-        else
-            result = value(line)
-        end
-    end
-    result === nothing && unsupported("let without a value")
-    result
 end
 
 # A mapped column supplies one scalar per plate cell. A whole array cannot
@@ -823,9 +867,14 @@ function predicate(f, args)
         op = f === (&) ? "&&" : "||"
         return Term("($a $dot$op $b)", Bool, n)
     end
-    # In a comparison with a real, the integer literal zero is exact.
-    all(x -> x.element === Float64 || (x.element === Int && x.code == "0"), args) ||
-        a.element === b.element === Int || unsupported("branch comparison")
+    # In a comparison with a real, the integer literal zero is exact, and so
+    # is any integer up to 2^53.
+    exact(x) = x.element === Float64 || x.element === Int && x.bounds !== nothing &&
+        maximum(abs, x.bounds) <= 2^53
+    all(x -> x.element === Int, args) || all(exact, args) || unsupported("branch comparison")
+    if a.element !== b.element
+        a, b = map(x -> x.code == "0" ? x : real_literal(x), (a, b))
+    end
     # Use the same two ordered comparisons for strict order and real
     # equality (FlatPPL's == is discrete). Both are false for NaN. Keep
     # the tie explicit so a strict selection differentiates its false arm
@@ -860,9 +909,8 @@ end
 # A helper with Julia source can be read in an arm. RK cannot protect the
 # operands inside a package's own translation, so an arm refuses that one.
 function branch_helper(ctx, f, args)
-    f isa Function && Base.issingletontype(typeof(f)) &&
-        !RK._julia_own_module(parentmodule(typeof(f))) &&
-        !(f === RK._native_mul || f === RK._native_exp) || return false
+    f isa Function && takes_values(f) && _flatppl_elementwise(ctx, f) === nothing &&
+        (Base.issingletontype(typeof(f)) || f isa DerivativeCall) || return false
     _flatppl_function_call(ctx, f, args) === nothing ||
         unsupported("lazy branch: package translation of $f")
     true
@@ -871,26 +919,55 @@ end
 # A call in an arm repeats its operands and the condition, so nested guards
 # would multiply the emitted text. Once one of them is a compound expression,
 # the call becomes a FlatPPL function of them. Literals stay in its body.
-literal(x) = occursin(r"^\(?-?(\d[\w.]*|inf|bound\.\w+)\)?\z", x.code)
+literal(x) = occursin(r"^\(?-?(\d[\w.]*|inf|true|false|bound\.\w+)\)?\z", x.code)
 compound(x) = count(r"\w+", x.code) > 8
+# The FlatPPL operands of a call, with the entries of its tuples in order.
+terms(x::Term) = (x,)
+terms(x::Tuple) = mapreduce(terms, (a, b) -> (a..., b...), x; init=())
+terms(::Static) = ()
+terms(x) = unsupported("lazy branch: non-scalar operand")
+each_term(f, x::Term) = f(x)
+each_term(f, x::Tuple) = map(y -> each_term(f, y), x)
+each_term(f, x) = x
 function arm_call!(translate, ctx, args, active)
-    guarded = active === nothing ? args : (args..., active)
-    scalar(x) = x isa Term ? x : unsupported("lazy branch: tuple returned by a call")
-    any(compound, guarded) || return mapped(scalar(translate(ctx, args, active)), true)
+    operands = Any[y for x in args for y in terms(x)]
+    guarded = active === nothing ? operands : [operands; active]
+    # A FlatPPL function called per cell cannot take a whole vector as well.
+    any(is_vector, operands) && return translate(ctx, args, active)
+    any(compound, guarded) || return each_term(x -> mapped(x, true), translate(ctx, args, active))
     # The formals of nested calls share their names, but not their values.
     inner = local_context(ctx)
-    formals = map(enumerate(args)) do (i, x)
-        literal(x) ? x : know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x))
+    names, actual = Any[], Any[]
+    i = 0
+    formals = map(args) do arg
+        each_term(arg) do x
+            i += 1
+            literal(x) && return x
+            push!(actual, x)
+            push!(names, know!(inner, Term("arg$i", x.element, nothing, x.bounds), known(ctx, x)))
+            last(names)
+        end
     end
     condition = active === nothing ? nothing : know!(inner, Term("active", Bool), known(ctx, active))
-    result = scalar(translate(inner, formals, condition))
-    literal(result) && return result
-    i = findfirst(x -> x === result, formals)
-    i === nothing || return args[i]
-    used = findall(!literal, formals)
-    names, actual = Any[formals[used]...], Any[args[used]...]
+    result = translate(inner, formals, condition)
+    if result isa Term
+        literal(result) && return result
+        k = findfirst(x -> x === result, names)
+        k === nothing || return actual[k]
+    end
     active === nothing || (push!(names, condition); push!(actual, active))
-    know!(ctx, mapped(scalar_helper!(ctx, names, actual, result), true), known(inner, result))
+    lifted = scalar_helper!(ctx, names, actual, result)
+    result isa Term || return each_term(x -> mapped(x, true), lifted)
+    know!(ctx, mapped(lifted, true), known(inner, result))
+end
+
+is_vector(x) = x isa Term && x.n !== nothing && !x.mapped
+# A dotted call in an arm protects each entry, as a cell of a plate does.
+function arm_broadcast!(ctx, f, args, active)
+    # A condition per cell has the axis of the cells, not that of the call.
+    any(x -> x isa Term && x.mapped, (args..., active)) && unsupported("lazy branch: broadcast in a cell")
+    axis(x for x in args if x isa Term)
+    each_term(x -> mapped(x, false), branch_call!(ctx, f, map(x -> each_term(y -> mapped(y, true), x), args), active))
 end
 
 # FlatPPL's ifelse is eager. Supply each partial or nonlinear operation
@@ -898,6 +975,17 @@ end
 # example, merely selecting away log(0) leaves a 0/0 in the reverse pass.
 # Addition, subtraction and float(::Float64) have constant partials.
 function branch_call!(ctx, f, args, active)
+    f isa Constant && (f = f.value)
+    f === RK._native_broadcast_materialize && return only(args)
+    f === RK._native_broadcasted && return arm_broadcast!(ctx, first(args), args[2:end], active)
+    # The entries were computed under the condition of the arm.
+    any(is_vector, args) && f in (sum, all, any, length) && return call!(ctx, f, args)
+    f === tuple && return Tuple(args)
+    value = value_call!(ctx, f, args)
+    value === nothing || return value
+    takes_values(f) || (args = promote_constants(ctx, args))
+    any(is_vector, args) && (is_predicate(f) || f === ifelse) &&
+        unsupported("lazy branch: non-scalar operand of $f")
     is_predicate(f) && return mapped(predicate!(ctx, f, args), true)
     f === identity && return only(args)
     # Julia evaluates both values of ifelse, here within the same arm.
@@ -928,6 +1016,8 @@ function branch_call!(ctx, f, args, active)
             helper!(ctx, f, args; read=reader(active))
         end
     end
+    all(x -> x isa Term, args) || unsupported("lazy branch: non-numeric arguments to $f")
+    any(is_vector, args) && unsupported("lazy branch: non-scalar operand of $f")
     # Integer arithmetic has no derivative and no invalid operand, except
     # for a zero divisor, which div refuses on every lane.
     if (f in (+, -, *, div) || f === RK._native_mul) && length(args) >= 2 &&
@@ -935,13 +1025,15 @@ function branch_call!(ctx, f, args, active)
         return mapped(scalar!(ctx, f, args), true)
     end
     any(x -> x.element === Float64, args) && (args = map(real_literal, args))
+    elementwise = _flatppl_elementwise(ctx, f) !== nothing
+    (elementwise || is_elementary(f) && f !== abs) && (args = map(to_real, args))
     # An integer may scale a real, as in 0.1 * t. scalar! promotes the result.
-    mixed = f in (+, *, /) || f === RK._native_mul
+    mixed = f in (+, -, *, /) || f === RK._native_mul
     any(x -> x.element === Float64, args) &&
         all(x -> x.element === Float64 || mixed && x.element === Int, args) ||
         unsupported("lazy branch: non-real arithmetic in $f($(join(args, ", ")))")
-    if f === (*) || f === RK._native_mul || f === (/) ||
-       any(op -> op === f, (exp, RK._native_exp, expm1, tanh, sin, cos, abs, sqrt, log, min, max, sign))
+    if f === (*) || f === RK._native_mul || f === (/) || elementwise || is_elementary(f) ||
+       any(op -> op === f, (RK._native_exp, min, max, sign))
         if active !== nothing
             args = map(args) do x
                 x.element === Float64 ? selection(active, x, Term("1.0", Float64)) : guarded_index(x, active)
@@ -971,9 +1063,9 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
     arm(x, active) = branch!(ctx, x, env, mod, captures, active)
     child(x) = arm(x, active)
     under(c) = active === nothing ? c : mapped(predicate!(ctx, &, (active, c)), true)
-    scope(bindings, body) = scoped!(bindings, body, env; bind=x -> bind!(ctx, x)) do x, inner
-        branch!(ctx, x, inner, mod, captures, active)
-    end
+    scope(bindings, body; arm=false) = scoped!((x, inner) -> branch!(ctx, x, inner, mod, captures, active),
+        bindings, body, env; bind=x -> bind!(ctx, x), arm,
+        statement=(x, inner) -> run_branch!(ctx, x, inner, mod, captures, active))
     if Meta.isexpr(ex, :let, 2)
         if is_fold(ex.args[2])
             sum! = haskey(ctx, :history) ? masked_sum! : fold_sum!
@@ -982,23 +1074,30 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
         # An inlined kernel call: argument bindings, type checks and locals.
         return scope(ex.args...)
     elseif Meta.isexpr(ex, :block)
-        lines = filter(x -> !(x isa LineNumberNode), ex.args)
+        lines = statements(ex)
         length(lines) == 1 && return child(only(lines))
-        # Julia keeps an arm's assignments in the surrounding scope. Only
-        # names new to that scope are accepted. The caller marks them as
-        # unassigned afterwards, since the other arm may not set them.
-        return scope(Expr(:block), ex)
+        # Julia keeps an arm's assignments in the surrounding scope. The
+        # caller marks those names as unassigned afterwards, since the other
+        # arm may not set them.
+        return scope(Expr(:block), ex; arm=true)
     elseif Meta.isexpr(ex, (:if, :elseif), 3) || Meta.isexpr(ex, :&&, 2) || Meta.isexpr(ex, :||, 2)
-        c = child(ex.args[1])
-        c.element === Bool || unsupported("non-Boolean branch condition")
+        c = condition(child(ex.args[1]))
+        # A condition that the source alone decides leaves one arm.
+        choice = literal_value(ctx, c)
+        if choice isa Bool
+            ex.head in (:if, :elseif) && return child(ex.args[choice ? 2 : 3])
+            return choice === (ex.head === :&&) ? child(ex.args[2]) : c
+        end
         neg = mapped(predicate!(ctx, !, (c,)), true)
+        k = settled_arm!(ctx, c, ex, mod, captures, active)
+        k === nothing || return k == 1 ? c : child(ex.args[k])
         if ex.head in (:if, :elseif)
             yes = arm(ex.args[2], under(c))
             no = arm(ex.args[3], under(neg))
-            return select!(ctx, c, yes, no)
+            return arm_select!(ctx, c, yes, no)
         end
         conjunction = ex.head === :&&
-        rhs = arm(ex.args[2], under(conjunction ? c : neg))
+        rhs = condition(arm(ex.args[2], under(conjunction ? c : neg)))
         return mapped(predicate!(ctx, conjunction ? (&) : (|), (c, rhs)), true)
     elseif Meta.isexpr(ex, :comparison)
         # Julia stops at the first comparison that fails, as && does.
@@ -1011,9 +1110,15 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
         return guarded_read(ctx, lower(ex.args[1]), child.(ex.args[2:end])..., active)
     elseif Meta.isexpr(ex, :call)
         head = first(ex.args)
-        head isa Union{Symbol,GlobalRef,Function,QuoteNode} || unsupported("lazy branch: callee")
+        singleton = singleton_call(ex, env, mod, captures)
+        singleton === nothing || return singleton
+        head isa Union{Symbol,GlobalRef,Static,QuoteNode} || is_constant(head) || Meta.isexpr(head, :., 2) ||
+            unsupported("lazy branch: callee")
         f = lower(head)
-        if literal_square(f, ex)
+        if f === RK._native_broadcasted && dotted_square(ex.args)
+            x = child(ex.args[end-1])
+            return arm_broadcast!(ctx, *, (x, x), active)
+        elseif literal_square(f, ex)
             x = child(ex.args[end-1])
             return branch_call!(ctx, *, (x, x), active)
         elseif literal_two_pi(f, ex)
@@ -1027,13 +1132,17 @@ function branch!(ctx, ex, env, mod, captures, active=nothing)
             return call!(ctx, f, lower.(ex.args[2:end]))
         end
         return branch_call!(ctx, f, child.(ex.args[2:end]), active)
+    elseif Meta.isexpr(ex, :., 2) && Meta.isexpr(ex.args[2], :tuple)
+        return arm_broadcast!(ctx, lower(first(ex.args)), child.(ex.args[2].args), active)
     end
     # Do not let a general expression reader speculate a gather, an
     # assignment, a call through a computed callee, or another effect.
-    ex isa Union{Symbol,GlobalRef,Float64,Int,Bool} ||
+    ex isa Union{Symbol,GlobalRef,Float64,Int,Bool,Static,QuoteNode} || is_constant(ex) ||
+        Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode ||
         unsupported("lazy branch: deferred expression")
     x = lower(ex)
-    branch_scalar(x) || unsupported("lazy branch: non-scalar operand")
+    x isa Union{Tuple,Static} || branch_scalar(x) || is_vector(x) && x.element !== Vector{Float64} ||
+        unsupported("lazy branch: non-scalar operand")
     x
 end
 
@@ -1060,6 +1169,14 @@ function real_vector_head(head, env, mod, captures)
     head === Float64 || RK._helper_binding(head, mod, captures) === Float64
 end
 
+# The entries of an iterated tuple as a vector. Julia keeps the type of each
+# entry, so a cell of mixed types has no single FlatPPL reading.
+function tuple_column(xs)
+    all(x -> x isa Term && x.element === Int && x.n === nothing, xs) && !isempty(xs) || return vector_literal(xs)
+    bounds = any(x -> x.bounds === nothing, xs) ? nothing : extrema(Iterators.flatten(x.bounds for x in xs))
+    Term("[$(join(xs, ", "))]", Int, length(xs), bounds)
+end
+
 function vector_literal(entries)
     # The number of entries comes from the authored expression.
     !isempty(entries) && all(x -> x isa Term && x.element === Float64 &&
@@ -1081,7 +1198,8 @@ function expr!(ctx, ex, env, mod, captures)
             return fold_sum!(ctx, ex.args..., env, mod, captures)
         end
         return scoped!((x, inner) -> expr!(ctx, x, inner, mod, captures), ex.args..., env;
-                       bind=x -> bind!(ctx, x))
+                       bind=x -> bind!(ctx, x),
+                       statement=(x, inner) -> run_branch!(ctx, x, inner, mod, captures, nothing))
     end
     ex isa QuoteNode && ex.value isa Symbol && return ex.value
     ex isa QuoteNode && ex.value isa RK._KernelSourceOp && return ex.value
@@ -1091,20 +1209,22 @@ function expr!(ctx, ex, env, mod, captures)
     # Literal structural indices, e.g. a first element or a lag-one start.
     # A bound index instead comes from an integer input with checked bounds.
     ex isa Int && return Term(string(ex), Int, nothing, (ex, ex))
-    ex isa Union{Function,RK.PreparedKernel,RK._KernelPreparedChild} && return ex
+    ex isa Union{Static,RK.PreparedKernel,RK._KernelPreparedChild} && return ex
+    is_constant(ex) && return Constant(ex)
     field = Meta.isexpr(ex, :., 2) && ex.args[2] isa QuoteNode
     if field && haskey(env, ex.args[1])
         record, name = env[ex.args[1]], ex.args[2].value
         record isa NamedTuple && haskey(record, name) || unsupported("field $ex")
         return record[name]
     elseif ex isa Union{Symbol,GlobalRef} || field
+        (ex === :nothing || ex isa GlobalRef && ex.name === :nothing) && return Constant(nothing)
         v = RK._helper_binding(ex, mod, captures)
         v === nothing && unsupported("unknown binding $ex")
         v isa Integer && unsupported("supply integer capture $ex as an index port")
         return expr!(ctx, v, env, mod, captures)
     end
     lower(x) = expr!(ctx, x, env, mod, captures)
-    if Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, :&&, 2) || Meta.isexpr(ex, :||, 2)
+    if Meta.isexpr(ex, :if, 3) || Meta.isexpr(ex, (:&&, :||), 2) || Meta.isexpr(ex, :comparison)
         result = branch!(ctx, ex, env, mod, captures)
         # A name set in one arm has no value on the other. Refuse a later
         # read instead of resolving it to a global of the same name.
@@ -1114,13 +1234,18 @@ function expr!(ctx, ex, env, mod, captures)
         return result
     elseif Meta.isexpr(ex, :block)
         result = nothing
-        for line in ex.args
-            line isa LineNumberNode && continue
-            result = lower(line)
+        lines = statements(ex)
+        for (k, line) in enumerate(lines)
+            if is_statement(line, k == length(lines))
+                run_branch!(ctx, line, env, mod, captures, nothing)
+                result = nothing
+            else
+                result = lower(line)
+            end
         end
         return result
-    elseif Meta.isexpr(ex, :(=), 2) && ex.args[1] isa Symbol
-        return env[ex.args[1]] = lower(ex.args[2])
+    elseif Meta.isexpr(ex, :(=), 2) && (ex.args[1] isa Symbol || Meta.isexpr(ex.args[1], :tuple))
+        return assign!(env, ex.args[1], lower(ex.args[2]))
     elseif Meta.isexpr(ex, :tuple)
         # Named entries leave the surrounding step's locals unchanged.
         keywords = Meta.isexpr(ex, :tuple, 1) && Meta.isexpr(only(ex.args), :parameters)
@@ -1152,6 +1277,8 @@ function expr!(ctx, ex, env, mod, captures)
         end
         return read_index(ctx, lower(x), lower(i))
     elseif Meta.isexpr(ex, :call)
+        singleton = singleton_call(ex, env, mod, captures)
+        singleton === nothing || return singleton
         f = lower(first(ex.args))
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
             kw = only(ex.args[2].args)
@@ -1444,6 +1571,8 @@ function recipe!(ctx, r, args)
     if RK.recipe_kind(r) === :plate
         # Shared arrays stay whole until a gather indexes them.
         shared = RK._plate_atomic(op)
+        # A plate over a tuple has one cell per entry.
+        args = [x isa Tuple && !(j in shared) ? tuple_column(x) : x for (j, x) in enumerate(args)]
         if length(args) == 1 && only(args) isa ScanRows && isempty(shared)
             columns = scan_paths(only(args))
             row = map(x -> mapped(x, true), columns)
@@ -1486,7 +1615,7 @@ function recipe!(ctx, r, args)
                 packed && return mapped(x.packed.values, true)
                 return Term(x.code, Float64, x.rows * x.cols, nothing, true, x.julia_type)
             end
-            x isa Function && return x
+            x isa Union{Static,Tuple} && return x
             x isa Term || unsupported("non-vector plate argument")
             x.mapped && unsupported("nested plate")
             mapped(x, !(j in shared))
@@ -1521,8 +1650,7 @@ end
 # Only Julia's authored-argument checks test a type alone. A mapped
 # column represents one scalar in this call, including at a plate of
 # length one. Package shape checks still require the original input.
-contract_type(x::Term) = x.mapped ? x.element : argument_type(x)
-contract_type(x::Union{MatrixTerm,Function}) = argument_type(x)
+contract_type(x::Union{Term,MatrixTerm,Static}) = argument_type(x)
 contract_type(x::Tuple) = Tuple{map(contract_type, x)...}
 contract_type(x::BlockRanges) = typeof(x.ranges)
 contract_type(x) = unsupported("unknown operand in an authored argument check")
@@ -1537,7 +1665,7 @@ function keeps_value(S, T)
     Array{eltype(S),ndims(S)} <: T || eltype(S) <: Integer && Array{Float64,ndims(S)} <: T
 end
 has_contract_type(x::Term) = x.mapped || isconcretetype(x.julia_type)
-has_contract_type(::Union{MatrixTerm,BlockRanges,Function}) = true
+has_contract_type(::Union{MatrixTerm,BlockRanges,Static}) = true
 has_contract_type(x::Tuple) = all(has_contract_type, x)
 has_contract_type(x) = false
 check_contract(f, args) = check_contract_types(f, map(contract_type, args))
@@ -1628,12 +1756,13 @@ function emit(plan::RK.Plan, inputs, name)
            offsets=IdDict{Term,Tuple{Function,Term,Term}}(), values=IdDict{Term,Any}(),
            emitted=Dict{Symbol,String}())
     have, bound, checks = bind_inputs(plan, inputs)
-    names = Symbol[v.name for v in have if !(inputs[v.name] isa Function)]
+    has_text(x) = !(x isa Function || is_constant(x))
+    names = Symbol[v.name for v in have if has_text(inputs[v.name])]
     params = map(have) do v
         x = inputs[v.name]
         param = input("port$(something(findfirst(==(v.name), names), v.name))", x)
         x isa Vector{Int} && (ctx.indices[param] = x)
-        x isa Bool && know!(ctx, param, x)
+        x isa Union{Bool,Vector{Bool},BitVector} && know!(ctx, param, x)
         x isa Vector{Vector{Float64}} && (ctx.lengths[param] = length.(x))
         param
     end
@@ -1655,15 +1784,18 @@ function emit(plan::RK.Plan, inputs, name)
         unsupported("expected one numeric result")
     end
     # FlatPPL has value bindings instead of zero-argument functions.
-    formals = filter(x -> !(x isa Function), params)
+    formals = filter(x -> !(x isa Static), params)
     lhs = isempty(formals) ? name : "$name($(join(formals, ", ")))"
     push!(ctx.definitions, "$lhs = $result")
-    RK.FlatPPLSource(name, names, join(ctx.definitions, "\n"), ctx.constants, dims)
+    text = join(ctx.definitions, "\n")
+    # An arm that the source rules out can leave a constant that nothing reads.
+    read = Set(m.captures[1] for m in eachmatch(r"\bbound\.(\w+)", text))
+    RK.FlatPPLSource(name, names, text, filter(c -> first(c) in read, ctx.constants), dims)
 end
 
 end # module _FlatPPL
 
-using ._FlatPPL: _flatppl_function_call
+using ._FlatPPL: _flatppl_function_call, _flatppl_elementwise
 
 """
     ReactiveKernels.flatppl_source(spec::KernelSpec, inputs; have, want, name=:kernel)
@@ -1672,7 +1804,9 @@ using ._FlatPPL: _flatppl_function_call
 Translate one deterministic result to core FlatPPL. Supply a named tuple or
 dictionary of example inputs keyed by HAVE names. Use `Float64` or `Int`
 scalars, nonempty vectors of those types and nonempty `Matrix{Float64}`
-inputs. Supply a scalar `Bool` for an eager `ifelse` flag. For a
+inputs. Supply a scalar `Bool` for an eager `ifelse` flag, or a vector of
+them for one flag per cell. An input whose type has one value, such as
+`Val(:exp)`, selects a method and is not listed in `src.inputs`. For a
 matrix product use a `Vector{Float64}` or a matrix. Bind again for
 each new data set to check its shapes and one-based index ranges.
 A row selection `tau[r, :]` returns a vector. When each plate cell
@@ -1719,8 +1853,8 @@ derivative from the rounded value of `invlogit(40.0)` can give zero where
 Julia gives about `4.25e-18`.
 
 The supported subset includes scalar arithmetic and helpers, prepared
-calls with a retained plan, tuple fields at literal positions, vector
-broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix
+calls with a retained plan, tuple fields at literal positions, plates
+over a tuple of numbers, vector broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix
 products, elementwise plates and scans over equally long sequences.
 Write a `for` loop as a scan or as a sum of a broadcast.
 A scalar scan returns its new state. A scan carrying several named
@@ -1749,7 +1883,15 @@ RK protects inputs to the unused calculation before evaluating it. An arm
 can read an array when the bound integers prove its position wherever the
 arm can be selected.
 An arm can call another kernel or a Julia helper, which is inlined with
-its argument type checks, or assign local names once before its value.
+its argument type checks, or assign local names before its value. Code after
+an `if` statement can read a local that both arms assigned. An arm of a
+scalar condition can reduce a whole vector.
+A derivative rule translates as the calculation it differentiates. With
+SpecialFunctions loaded, so do `loggamma` and `logbeta`, which answer NaN
+for a negative argument.
+A check that throws holds or fails during translation if bound integers and
+flags decide it. A check that reads a real is refused, because FlatPPL has no
+exceptions.
 Supply valid arguments on the selected path. Guarded array reads, package
 translations in an arm and empty scans are unsupported.
 The caller supplies data, distributions and queries.

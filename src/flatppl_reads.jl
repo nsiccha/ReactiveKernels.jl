@@ -78,6 +78,7 @@ function guarded_index(i, active)
     selection(shared ? Term("lany($active)", Bool) : active, i, Term("1", Int, nothing, (1, 1)))
 end
 
+guarded_read(ctx, x::Tuple, i, active) = gather(x, i)
 function guarded_read(ctx, x, i, active)
     x isa Term && !x.mapped && x.n !== nothing && x.element in (Float64, Int) ||
         unsupported("lazy branch: read of an array that is not a plain vector")
@@ -111,9 +112,26 @@ function select!(ctx, c, a::Tuple, b::Tuple)
     map((x, y) -> select!(ctx, c, x, y), a, b)
 end
 function select!(ctx, c, a::Term, b::Term)
+    if a.element === b.element === Bool
+        both(x, y) = predicate!(ctx, &, (x, y))
+        return predicate!(ctx, |, (both(c, a), both(predicate!(ctx, !, (c,)), b)))
+    end
     y = selection(c, a, b)
     y.element === Int && defer!(ctx, y, ifelse, (c, a, b))
     y
 end
 select!(ctx, c, a, b) = unsupported("lazy branch: arms with different results")
+# Julia returns one of the arms, but FlatPPL's ifelse repeats a scalar along
+# the axis of a vector beside it, or a vector's entries along the cells.
+function arm_select!(ctx, c, a, b)
+    same_shape(x::Term, y::Term) = !(is_vector(x) || is_vector(y)) ||
+        is_vector(x) && is_vector(y) && x.n == y.n && c.n === nothing
+    same_shape(x::Tuple, y::Tuple) = length(x) != length(y) || all(map(same_shape, x, y))
+    same_shape(x, y) = true
+    same_shape(a, b) || unsupported("lazy branch: arms with different shapes")
+    select!(ctx, c, a, b)
+end
+# Julia branches on one flag. A cell of a plate has a flag of its own.
+condition(c) = c isa Term && c.element === Bool && branch_scalar(c) ? c :
+    unsupported("non-Boolean branch condition")
 predicate!(ctx, f, args) = defer!(ctx, predicate(f, args), f, args)
