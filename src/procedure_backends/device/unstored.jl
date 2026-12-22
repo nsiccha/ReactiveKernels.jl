@@ -93,6 +93,8 @@ end
 @inline _once(x::Unstored{T,1,<:Applied}) where {T} = unstored(copy(x))
 @inline function Base.:*(m::Unstored{T,2}, x::Unstored{S,1}) where {T,S}
     rows, columns = size(m)
-    columns == length(x) || (fail!(m.arena, WRONG_SHAPE); rows = 0)
-    Unstored{Base.promote_op(*, T, S)}(m.arena, (rows,), Product(m, _once(x)))
+    vector = _once(x)
+    # Also when there was no storage for the vector: then nothing may read it.
+    columns == length(vector) || (fail!(m.arena, WRONG_SHAPE); rows = 0)
+    Unstored{Base.promote_op(*, T, S)}(m.arena, (rows,), Product(m, vector))
 end

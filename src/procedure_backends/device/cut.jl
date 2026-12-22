@@ -37,14 +37,18 @@ function prepare_device(c::Cut, slots::Integer, supply, inputs...; storage = Pai
     for (n, size) in sizes
         n in c.inputs || size === () || (values[n] = zeros(eltype(Procedures.type_of(q, n)), size))
     end
+    # The size of a value for one slot, and none for an array nothing is written to.
+    size_of(n) = get(sizes, n, ntuple(_ -> 0, ndims(Procedures.type_of(q, n))))
+    blank(n, more...) = (T = Procedures.type_of(q, n); zeros(T <: AbstractArray ? eltype(T) : T, size_of(n)..., more...))
+    # What is only reserved when a slot waits has an array all the same.
+    held_as(n, x) = !(x isa Procedures.Reserved) ? x : ndims(Procedures.type_of(q, n)) == 0 ? blank(n)[] : blank(n)
     Procedures.drive!(c, supply, values) do arguments...
         for (T, n) in storage_used(q, f, called, arguments)
             entries[T] = max(n, get(entries, T, 0))
         end
-        interpret(q, arguments...; externals)
+        Tuple(map(held_as, q.outputs, collect(Any, interpret(q, arguments...; externals))))
     end
-    array(n) = (T = Procedures.type_of(q, n); size = get(sizes, n, ());
-        to(zeros(T <: AbstractArray ? eltype(T) : T, size..., Int(slots))))
+    array(n) = to(blank(n, Int(slots)))
     # The results of the call have the sizes `supply` gave them.
     foreach(n -> sizes[n] = _size(values[n]), c.supplied)
     held = Dict{Symbol,Any}(n => array(n) for n in unique([q.outputs; c.supplied]) if !(n in c.results))
@@ -55,7 +59,8 @@ function _record_sizes!(sizes, q, returned)
     for (n, x) in zip(q.outputs, length(q.outputs) == 1 ? (returned,) : Tuple(returned))
         Procedures.type_of(q, n) <: Union{Number,AbstractArray} || throw(ProcedureError("procedure `", q.name,
             "` keeps `", n, "` between two entries, which is neither a number nor an array"))
-        # An array that is not assigned yet has no entries.
+        # An array that is not assigned yet has no entries, and one that is only reserved no size.
+        x isa Procedures.Reserved && continue
         now, before = _size(x), get(sizes, n, nothing)
         x isa AbstractArray && isempty(x) && before !== nothing && continue
         before === nothing || prod(before) == 0 || before == now || throw(ProcedureError("procedure `", q.name,
@@ -82,6 +87,7 @@ function launch!(d::DeviceCut, supply!::F, numbers::AbstractVector{Int}, results
     c, q = d.cut, d.cut.procedure
     length(results) == length(c.results) && length(inputs) == length(c.inputs) || throw(ArgumentError(
         "procedure `$(q.name)` has $(length(c.inputs)) inputs and $(length(c.results)) results, not $(length(inputs)) and $(length(results))"))
+    check_slots(d.method.slots, numbers, results, inputs)
     at = merge(d.values, Dict{Symbol,Any}(zip(c.results, results)))
     for (n, x) in zip(c.inputs, inputs)
         # An input the method assigns is kept in an array of its own.

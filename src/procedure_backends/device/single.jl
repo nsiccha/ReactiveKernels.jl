@@ -58,8 +58,9 @@ own_result(p, ::Type{T}) where {T} = isbitstype(T) ? OwnResult{T}(_nothing_yet(T
 _nothing_yet(::Type{T}) where {T} = T <: Number ? zero(T) : T <: NamedTuple ? T(map(_nothing_yet, fieldtypes(T))) :
     T <: Tuple ? map(_nothing_yet, fieldtypes(T)) : throw(ProcedureError("cannot keep a result of type ", T))
 @inline _on_slot(x::OwnResult, slot) = x
-@inline deliver!(r::OwnResult, value) = (r.value = value; nothing)
-@inline function deliver!(r::OwnResult{Array{T,N}}, value::DeviceArray{T,N}) where {T,N}
+@inline deliver!(::Arena, r::OwnResult, value) = _keep!(r, value)
+@inline _keep!(r::OwnResult, value) = (r.value = value; nothing)
+@inline function _keep!(r::OwnResult{Array{T,N}}, value::AbstractArray{T,N}) where {T,N}
     size(value) == size(r.value) || (r.value = Array{T,N}(undef, size(value)))
     into = r.value
     @simd ivdep for i in 1:length(value)
@@ -77,7 +78,7 @@ function (m::SingleMethod)(inputs::Vararg{Any,N}) where {N}
         elseif number == 0
             return _result(m.results)
         else
-            _throw_failure(m, number)
+            _throw_failure(m.sites, m.name, number)
         end
     end
 end
@@ -98,11 +99,11 @@ end
     foreach(b -> resize!(b, n), m.buffers)
     foreach(b -> isempty(b) || fill!(resize!(b, n), zero(eltype(b))), m.shadows)
 end
-@noinline function _throw_failure(m::SingleMethod, number::Int)
-    number > 0 && throw(exception(m.sites[number]))
-    number == WRONG_SHAPE && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$(m.name)`"))
-    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$(m.name)`" :
-        "a reduction of no entries has no value in a call of procedure `$(m.name)`"))
+@noinline function _throw_failure(sites::Vector{ErrorSite}, name::Symbol, number::Int)
+    number > 0 && throw(exception(sites[number]))
+    number == WRONG_SHAPE && throw(DimensionMismatch("arrays of different sizes meet in a call of procedure `$name`"))
+    throw(ArgumentError(number == OUT_OF_RANGE ? "an index is out of range in a call of procedure `$name`" :
+        "a reduction of no entries has no value in a call of procedure `$name`"))
 end
 
 """
@@ -123,7 +124,7 @@ end
 @inline called(arena::Arena, c::OnArrays, arguments::Vararg{Any,N}) where {N} =
     _stored_in(arena, c.f(map(_as_array, c.kept, arguments)...))
 @inline _as_array(::Nothing, x) = x
-@inline _as_array(kept::OwnResult, x) = (deliver!(kept, x); kept.value)
+@inline _as_array(kept::OwnResult, x) = (_keep!(kept, x); kept.value)
 @inline _stored_in(arena, x) = x
 @inline _stored_in(arena, x::AbstractArray{T}) where {T} = store_all!(allocate(arena, T, size(x)), x)
 @inline _stored_in(arena, x::Union{Tuple,NamedTuple}) = map(y -> _stored_in(arena, y), x)

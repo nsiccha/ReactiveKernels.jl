@@ -11,7 +11,46 @@ struct _DeviceKernel{F,C<:Tuple,O<:Tuple}
     constants::C
     callables::O
 end
-_DeviceKernel(k::PreparedKernel) = _DeviceKernel(k.f, k.constants, k.callables)
+_DeviceKernel(k::PreparedKernel) = _DeviceKernel(_arena_code(k), k.constants, k.callables)
+
+# The code of a kernel with the arena's arrays in the locals it declares as
+# `Array`s. The declaration goes, and what it did to an assigned value, the
+# conversion, stays (`_arena_local`).
+function _arena_code(k::PreparedKernel)
+    types = _array_locals!(Dict{Symbol,DataType}(), k.ast)
+    isempty(types) ? k.f : compile(_with_arena_locals(k.ast, types))
+end
+_declares_array(@nospecialize(T)) = T isa DataType && isconcretetype(T) &&
+    (T <: Array || (T <: Union{Tuple,NamedTuple} && any(_declares_array, fieldtypes(T))))
+_array_declaration(ex) = Meta.isexpr(ex, :(::), 2) && ex.args[1] isa Symbol && _declares_array(ex.args[2])
+function _array_locals!(found, ex)
+    ex isa Expr && ex.head !== :quote || return found
+    ex.head === :local && foreach(d -> _array_declaration(d) && (found[d.args[1]] = d.args[2]), ex.args)
+    foreach(a -> _array_locals!(found, a), ex.args)
+    found
+end
+function _with_arena_locals(ex, types)
+    ex isa Expr && ex.head !== :quote || return ex
+    ex.head === :local && return Expr(:local, (_array_declaration(d) ? d.args[1] : _with_arena_locals(d, types) for d in ex.args)...)
+    converted(name, value) = Expr(:call, GlobalRef(@__MODULE__, :_arena_local), types[name], value)
+    if ex.head === :(=)
+        target, value = ex.args[1], _with_arena_locals(ex.args[2], types)
+        target isa Symbol && haskey(types, target) && return Expr(:(=), target, converted(target, value))
+        names = Meta.isexpr(target, :tuple) ? filter(n -> n isa Symbol && haskey(types, n), target.args) : ()
+        isempty(names) || return Expr(:block, Expr(:(=), target, value), (Expr(:(=), n, converted(n, n)) for n in names)...)
+    end
+    Expr(ex.head, Any[_with_arena_locals(a, types) for a in ex.args]...)
+end
+@inline _arena_local(::Type{D}, value) where {D} = convert(D, value)
+@inline _arena_local(::Type{Array{T,N}}, value::ProceduresDevice.DeviceArray{T,N}) where {T,N} = value
+@inline function _arena_local(::Type{Array{T,N}}, value::Union{ProceduresDevice.DeviceArray,ProceduresDevice.Wrapped}) where {T,N}
+    arena = ProceduresDevice._arena(value)
+    ProceduresDevice.store_all!(ProceduresDevice.allocate(arena, T, size(value)::NTuple{N,Int}), value)
+end
+@generated function _arena_local(::Type{D}, value::Union{Tuple,NamedTuple}) where {D<:Union{Tuple,NamedTuple}}
+    parts = Expr(:tuple, (:(_arena_local($(fieldtype(D, k)), getfield(value, $k))) for k in 1:fieldcount(D))...)
+    Expr(:block, Expr(:meta, :inline), D <: Tuple ? parts : :(NamedTuple{$(fieldnames(D))}($parts)))
+end
 @inline ProceduresDevice.called(arena::ProceduresDevice.Arena, k::_DeviceKernel, arguments...) =
     @inline k.native(map(c -> _of_all_slots(arena, c), k.constants), k.callables, arguments...)
 # Inside a gradient, where the argument is an array that is only read, so are the data.

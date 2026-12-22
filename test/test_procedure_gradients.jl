@@ -47,6 +47,15 @@ function repeated(q)
     a = a .+ sin.(a); a = a .* a; a = a .+ a; a = a .* cos.(a); a = a .+ a .* a; a = a .- sin.(a)
     sum(a)
 end
+# A view of an array nothing else holds, read after that array was written, and
+# an expression that reads one.
+function viewed(q)
+    a = 2 .* q
+    kept = view(a, 1:2) .* 1.0
+    lazy = view(a, :) .* a
+    a .= 0.0
+    sum(abs2, kept) + sum(lazy)
+end
 function written(q)
     a = copy(q)
     b = a .* a
@@ -62,7 +71,7 @@ const SLOPE = External(:slope; inputs = (V,), outputs = (Float64, V))
 @noinline bytes(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 @noinline launch_bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 
-@testset "the gradient of $f" for (f, n, data) in ((product, 3, (Y, X)), (groups, 3, (Y, GROUP)), (repeated, 4, ()), (written, 3, ()))
+@testset "the gradient of $f" for (f, n, data) in ((product, 3, (Y, X)), (groups, 3, (Y, GROUP)), (repeated, 4, ()), (viewed, 2, ()), (written, 3, ()))
     p = Procedure(:density; inputs = [:q => V], outputs = (:value, :g), body = [Call((:value, :g), SLOPE, :q)])
     m, expected = prepare_nonallocating(p; externals = (; slope = DeviceGradient(f, data...))), reference(f, data...)
     for s in 1:2

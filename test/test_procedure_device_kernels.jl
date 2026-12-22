@@ -32,6 +32,12 @@ end
     end
     lp = sum(cells)
 end
+# Locals the author gave an array type: in the arena too, converted as declared.
+@kernel declared(x::Vector{Float64}, counts::Vector{Int}, h::Float64) = begin
+    y::Vector{Float64} = x .+ h
+    z::Vector{Float64} = counts .* 1
+    total = sum(y .* z)
+end
 @noinline bytes(m, numbers, results, inputs) = @allocated launch!(m, numbers, results, inputs)
 @noinline bytes_of(m::F, inputs::I) where {F,I} = @allocated m(inputs...)
 
@@ -78,6 +84,13 @@ end
         externals = (; cells = prepare(plated; bound = (; x = y), want = :lp)))
 end
 
+@testset "locals declared as arrays" begin
+    p = Procedure(:typed; inputs = [:x => V, :counts => Vector{Int}, :h => Float64], outputs = (:y, :z, :total),
+        body = [Call((:y, :z, :total), KernelCallee(declared; want = (:y, :z, :total)), (:x, :counts, :h))])
+    @test type_of(p, :z) === V
+    check(p, 3, ([1.0 2.0 3.0; 4.0 5.0 6.0], [1 2 3; 4 5 6], [0.5, 1.0, 2.0]))
+end
+
 @testset "one item in storage the method keeps" begin
     target = KernelCallee(spring; want = (:energy, :force))
     p = Procedure(:descent; inputs = [:q => V, :stiffness => V, :h => Float64, :steps => Int], outputs = (:q, :energy),
@@ -103,6 +116,7 @@ end
     numbers, results = fill(-1, slots), (zeros(slots), zeros(3, slots))
     extension.launch_kernel!(m, numbers, results, (q, Shared(k)))
     @test all(iszero, numbers) && results[2] ≈ -k .* q && results[1] ≈ vec(sum(k .* q .^ 2; dims = 1)) ./ 2
+    @test_throws DimensionMismatch extension.launch_kernel!(m, numbers, results, (q[:, 1:4], Shared(k)))
 end
 
 end

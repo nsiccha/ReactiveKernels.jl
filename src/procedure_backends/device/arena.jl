@@ -207,6 +207,19 @@ Base.@propagate_inbounds Base.getindex(a::SharedArray{T,1}, i::Int) where {T} = 
 include("unstored.jl")
 const DeviceArray{T,N} = Union{ArenaArray{T,N},SharedArray{T,N},Unstored{T,N}}
 
+# An index of another integer type, as an `Array` takes it.
+const OtherInteger = Union{setdiff((Int8, Int16, Int32, Int64, Int128, UInt8, UInt16, UInt32, UInt64, UInt128), (Int,))...}
+Base.@propagate_inbounds Base.getindex(a::DeviceArray, i::OtherInteger) = a[i % Int]
+Base.@propagate_inbounds Base.setindex!(a::ArenaArray, value, i::OtherInteger) = a[i % Int] = value
+
+# Base's wrappers of these arrays: a view, `x'`, a reshaped array. What is made
+# of them belongs in the same arena.
+const Wrapped = Union{SubArray{<:Any,<:Any,<:DeviceArray}, Base.ReshapedArray{<:Any,<:Any,<:DeviceArray},
+    PermutedDimsArray{<:Any,<:Any,<:Any,<:Any,<:DeviceArray}, LinearAlgebra.Adjoint{<:Any,<:DeviceArray},
+    LinearAlgebra.Transpose{<:Any,<:DeviceArray}}
+@inline _arena(x::DeviceArray) = x.arena
+@inline _arena(x::Wrapped) = _arena(parent(x))
+
 @inline Base.similar(a::ArenaArray, ::Type{T}, dims::Dims{N}) where {T,N} = allocate(a.arena, T, dims)
 @inline function Base.fill!(a::ArenaArray, value)
     for i in 1:length(a)
@@ -233,11 +246,16 @@ end
 end
 @inline Base.copy(a::ArenaArray{T}) where {T} = store_all!(allocate(a.arena, T, a.dims), a)
 @inline Base.copyto!(a::ArenaArray, source::ArenaArray) = store_all!(a, source)
+# A name that is only reserved has an array at no place, and so has its copy.
+@inline _reserved(a) = false
+@inline _reserved(a::ArenaArray) = a.before < 0
+@inline own_copy(a) = copy(a)
+@inline own_copy(a::ArenaArray) = _reserved(a) ? a : copy(a)
 
 # --- broadcasts -----------------------------------------------------------------
 
 struct ArenaStyle <: Broadcast.BroadcastStyle end
-Broadcast.BroadcastStyle(::Type{<:DeviceArray}) = ArenaStyle()
+Broadcast.BroadcastStyle(::Type{<:Union{DeviceArray,Wrapped}}) = ArenaStyle()
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.DefaultArrayStyle) = s
 Broadcast.BroadcastStyle(s::ArenaStyle, ::Broadcast.Style{Tuple}) = s
 const ArenaBroadcast = Broadcast.Broadcasted{ArenaStyle}
@@ -263,8 +281,8 @@ end
 
 @generated function _arena_of(bc::Broadcast.Broadcasted)
     leaves = _leaves(bc, :bc)
-    k = findfirst(leaf -> first(leaf) <: DeviceArray, leaves)
-    Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :($(last(leaves[k])).arena))
+    k = findfirst(leaf -> first(leaf) <: Union{DeviceArray,Wrapped}, leaves)
+    Expr(:block, Expr(:meta, :inline), k === nothing ? nothing : :(_arena($(last(leaves[k])))))
 end
 @generated function _shape(arena, bc::Broadcast.Broadcasted)
     code = foldr((leaf, rest) -> :(_joint(arena, _shape(arena, $(last(leaf))), $rest)), _leaves(bc, :bc); init = :(()))
@@ -310,7 +328,8 @@ end
 @inline _evaluate!(out::ArenaArray, bc) = _evaluate_each!(out, bc)
 # For one item, when every array has the size of the result, entry `i` comes from
 # the entries `i`: a loop for the processor's vector instructions. Nothing it reads
-# is written by another pass, since `out` is new, or read at the same position.
+# is written by another pass: `out` is new, or read at the same position, or in
+# no wrapper that the expression reads (`_reads_through`).
 @inline function _evaluate!(out::SingleArray, bc)
     _all_fit(bc, out.dims) || return _evaluate_each!(out, bc)
     @simd ivdep for i in 1:length(out)
@@ -337,8 +356,16 @@ end
 @inline function Base.copyto!(out::ArenaArray, bc::ArenaBroadcast)
     dims = _joint(out.arena, out.dims, _shape(out.arena, bc))
     dims == out.dims || fail!(out.arena, WRONG_SHAPE)
-    status(out.arena) == 0 ? _evaluate!(out, bc) : out
+    status(out.arena) == 0 || return out
+    _reads_through(bc, out) ? store_all!(out, _stored(bc)) : _evaluate!(out, bc)
 end
+# Whether an expression reads the array it is written to through a view or
+# another wrapper: at other positions, some of them written by then.
+@generated function _reads_through(bc, out::ArenaArray{T}) where {T}
+    inside = Any[code for (L, leaf) in _leaves(bc, :bc) if !(L <: ArenaArray) for (A, code) in _arrays(L, leaf) if A <: ArenaArray{T}]
+    Expr(:block, Expr(:meta, :inline), foldr((a, rest) -> :(_overlap($a, out) || $rest), inside; init = false))
+end
+@inline _overlap(a::ArenaArray, b::ArenaArray) = a.before < b.before + length(b) && b.before < a.before + length(a)
 @inline Base.copyto!(out::ArenaArray, bc::Broadcast.Broadcasted{<:Broadcast.AbstractArrayStyle{0}}) = _evaluate!(out, bc)
 
 # --- expressions that are not stored (`unstored.jl`) ------------------------------------
@@ -356,11 +383,18 @@ _applied_code(@nospecialize(T), code) = T <: Broadcast.Broadcasted ?
     T <: Base.RefValue ? :(Held($code[])) : code
 @generated _applied(bc::Broadcast.Broadcasted) = Expr(:block, Expr(:meta, :inline), _applied_code(bc, :bc))
 
+# Whether a value of type `T` reaches storage that code may write: an array of
+# the arena or of the heap, inside a wrapper, a tuple or a function as well.
+_writable(@nospecialize(T)) = T <: ArenaArray ? true : T <: Union{Unstored,SharedArray,Arena,Type,Symbol} ? false :
+    T <: Broadcast.Broadcasted ? _writable(fieldtype(T, :f)) || _writable(fieldtype(T, :args)) :
+    T <: Base.RefValue ? _writable(eltype(T)) :
+    !isconcretetype(T) || ismutabletype(T) || (isstructtype(T) && any(_writable, fieldtypes(T)))
+
 # How an expression's value is made: `:stored` as anywhere, `:unstored`, or
 # `:kept`, stored and never written.
 function _way(@nospecialize(T))
     leaves = Any[first(leaf) for leaf in _leaves(T, :bc)]
-    any(L -> L <: Unstored, leaves) && !any(L -> L <: ArenaArray, leaves) || return :stored
+    any(L -> L <: Unstored, leaves) && !_writable(T) || return :stored
     maximum(L -> L <: AbstractArray ? ndims(L) : L <: Tuple ? 1 : 0, leaves) == 1 && _size_of(T) <= LARGEST_UNSTORED ? :unstored : :kept
 end
 @generated _value(bc::ArenaBroadcast) = Expr(:block, Expr(:meta, :inline),
@@ -447,6 +481,8 @@ struct Block{A<:AbstractArray}
 end
 @inline _read(b::Block, i::Int) = _read(b.array, b.before + i)
 
+@inline read_slice(a, position::OtherInteger, dimension::Val) = read_slice(a, position % Int, dimension)
+@inline write_slice!(a, position::OtherInteger, value, dimension::Val) = write_slice!(a, position % Int, value, dimension)
 @inline read_slice(a::DeviceArray{T,1}, position::Int, ::Val{1}) where {T} = a[position]
 @inline function read_slice(a::DeviceArray{T,N}, position::Int, ::Val{D}) where {T,N,D}
     out = allocate(a.arena, T, _without(size(a), Val(D)))
@@ -482,14 +518,23 @@ end
 
 @inline mark(a::Arena) = map(b -> used(a, eltype(b)), a.buffers)
 
-# Every array in a value, at any depth of tuples, and the value with each array
-# at its new place.
-_arrays(@nospecialize(T), code) = T <: ArenaArray ? Any[(T, code)] :
-    T <: Union{Tuple,NamedTuple} ? reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(fieldtypes(T))); init = Any[]) : Any[]
-_placed(@nospecialize(T), code, place) = T <: ArenaArray ? :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims)) :
-    T <: Union{Tuple,NamedTuple} && !isempty(_arrays(T, code)) ?
-        (parts = Expr(:tuple, (_placed(F, :(getfield($code, $k)), place) for (k, F) in enumerate(fieldtypes(T)))...);
-            T <: NamedTuple ? :(NamedTuple{$(fieldnames(T))}($parts)) : parts) : code
+# Every array in a value, at any depth of tuples, views and other plain
+# structures, and the value with each array at its new place.
+function _arrays(@nospecialize(T), code)
+    T <: ArenaArray && return Any[(T, code)]
+    isconcretetype(T) && isstructtype(T) && !(T <: Union{Arena,SharedArray}) || return Any[]
+    parts = T <: Array ? (eltype(T),) : fieldtypes(T)
+    found = reduce(vcat, (_arrays(F, :(getfield($code, $k))) for (k, F) in enumerate(parts)); init = Any[])
+    ismutabletype(T) && !isempty(found) && throw(ProcedureError("a ", nameof(T),
+        " holds an array that the device form moves; hold it in a tuple or another immutable value"))
+    found
+end
+function _placed(@nospecialize(T), code, place)
+    T <: ArenaArray && return :(ArenaArray{$(eltype(T))}($code.arena, $(place[code]), $code.dims))
+    isempty(_arrays(T, code)) && return code
+    parts = (_placed(F, :(getfield($code, $k)), place) for (k, F) in enumerate(fieldtypes(T)))
+    T <: Tuple ? Expr(:tuple, parts...) : Expr(:new, T, parts...)
+end
 
 """
     compact(arena, mark, values) -> values
@@ -536,5 +581,5 @@ end
         @inbounds buffer[_flat(arena, to + i)] = buffer[_flat(arena, at + i)]
     end
 end
-# An array without entries, for a name that is written before it is read.
-@inline no_entries(arena::Arena, ::Type{T}, ::Val{N}) where {T,N} = ArenaArray{T}(arena, 0, ntuple(_ -> 0, Val(N)))
+# An array without entries at no place, for a name that is written before it is read.
+@inline no_entries(arena::Arena, ::Type{T}, ::Val{N}) where {T,N} = ArenaArray{T}(arena, -1, ntuple(_ -> 0, Val(N)))

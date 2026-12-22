@@ -76,6 +76,64 @@ end
     @test status(arena) == 0 && numbers[1] == 0
 end
 
+# What reads an array through a wrapper, or writes what it reads.
+@testset "views, other wrappers and other integers" begin
+    numbers = zeros(Int, 16)
+    arena = D.Arena((zeros(400), zeros(Int, 40), zeros(Bool, 20)), D.OwnCounters{false}(pointer(numbers), 4), 1, 1)
+    into(x) = D.store_all!(D.allocate(arena, eltype(x), size(x)), x)
+    symmetric(s) = (s .= (s .+ s') ./ 2; s)
+    shifted(x) = (view(x, 2:3) .= view(x, 1:2) .+ 1; x)
+    @test symmetric(into([1.0 2.0; 4.0 1.0])) == [1.0 3.0; 3.0 1.0]
+    m = into([1.0 2.0; 3.0 4.0])
+    @test view(m, :, 1) .+ 1 == [2.0, 4.0] && view(m, :, 1) .+ 1 isa D.DeviceArray
+    @test sum(view(m, 2, :) .* m[1, :]) == 11.0
+    x = into([5.0, 6.0, 7.0])
+    @test x[Int32(2)] == 6.0 && D.read_slice(m, Int32(2), Val(2)) == [2.0, 4.0]
+    @test status(arena) == 0
+    # A view kept over the passes of a loop, whose arrays move.
+    V = Vector{Float64}
+    seen = SubArray{Float64,1,V,Tuple{UnitRange{Int}},true}
+    f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+    head(x) = view(x, 1:2)
+    grown(x, h) = x .+ sum(h)
+    p = Procedure(:kept; inputs = [:x => V, :n => Int], outputs = (:x, :total),
+        body = [Call(:h, f(head), :x), Repeat(:n, [Call(:x, f(grown), (:x, :h)), Call(:h, f(head), :x)]), Call(:total, FunctionCallee(:total, sum), :h)])
+    @test type_of(p, :h) <: SubArray
+    e = interpret(p, ones(3), 3)
+    run = device_run(p, (ones(3), 3), e)
+    @test run.number == 0 && run.results == (e.x, e.total) && run.bytes == 0
+end
+
+@testset "a mapped callee, a tuple of arrays and an assignment" begin
+    V, M = Vector{Float64}, Matrix{Float64}
+    f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+    scaled(x, k) = x .* k
+    both(x) = (2 .* x, x .+ 1)
+    swapped(ab) = (ab[2], ab[1])
+    first_of(ab) = ab[1]
+    start(x, k) = x[1:k]
+    p = Procedure(:each; inputs = [:m => M, :k => V], outputs = (:scaled, :sums),
+        body = [Call(:scaled, Mapped(f(scaled); mapped = (true, true)), (:m, :k)), Call(:sums, Mapped(FunctionCallee(:sum, sum); mapped = (true,)), :scaled)])
+    m, k = [1.0 2.0 3.0; 4.0 5.0 6.0], [1.0, 10.0, 100.0]
+    e = interpret(p, m, k)
+    run = device_run(p, (m, k), e)
+    @test run.number == 0 && run.results == (e.scaled, e.sums) && run.bytes == 0
+    # Its own three failures, each by its number.
+    number(arguments...) = (r = device_run(p, arguments, e); r.number == 0 ? nothing : error_sites(p)[r.number])
+    @test number(m, [1.0, 2.0]) == MAPPED_LENGTHS && number(zeros(2, 0), Float64[]) == MAPPED_EMPTY
+    uneven = Procedure(:uneven; inputs = [:m => M, :k => Vector{Int}], outputs = :part, body = [Call(:part, Mapped(f(start); mapped = (true, true)), (:m, :k))])
+    @test device_run(uneven, (m, [2, 2, 2]), (m,)).results == (m,)
+    @test error_sites(uneven)[device_run(uneven, (m, [2, 1, 2]), (m,)).number] == MAPPED_RESULTS
+
+    q = Procedure(:tuples; inputs = [:x => V, :n => Int], outputs = (:y, :x), body = [Call(:ab, f(both), :x), Copy(:kept, :ab),
+        Repeat(:n, [Call(:ab, f(swapped), :ab), Copy(:ab, :ab)]), Call(:a, f(first_of), :ab), Call(:b, f(first_of), :kept), Call(:y, FunctionCallee(:add, (a, b) -> a .+ b), (:a, :b))])
+    for n in (0, 1, 4)
+        e = interpret(q, [1.0, 2.0], n)
+        run = device_run(q, ([1.0, 2.0], n), e)
+        @test run.number == 0 && run.results == (e.y, e.x) && run.bytes == 0
+    end
+end
+
 @testset "arrays all slots share" begin
     V = Vector{Float64}
     # `x` is only read; `y` is read and then assigned, so each slot needs its own.
@@ -91,6 +149,13 @@ end
         @test results[1][:, s] ≈ e.y && results[2][s] ≈ e.s && results[3][:, s] == x
     end
     @test x == [1.0, -2.0, 0.5] && y == [0.0, 1.0, 2.0]
+    # Given another name, and handed back by a callee in one branch only.
+    chosen = Procedure(:chosen; inputs = [:x => V, :go => Bool], outputs = (:z, :w),
+        body = [Assign(:z, :x), If(:go, [Call(:w, FunctionCallee(:same, identity), :x)], [Call(:w, FunctionCallee(:double, x -> 2 .* x), :x)])])
+    m = prepare_device(chosen, 2; storage = storage_needed(chosen, x, false))
+    z, w = zeros(3, 2), zeros(3, 2)
+    @test launch!(m, fill(-1, 2), (z, w), (Shared(x), [true, false])) == [0, 0]
+    @test z == [x x] && w == [x 2x]
 end
 
 @testset "giving storage back" begin
@@ -124,6 +189,17 @@ end
     @test run(entries).number == 0
     # With one entry less a call finds no storage, and its number says which.
     @test run(entries - 1).number > 0
+    # Inputs that fail measure nothing.
+    @test_throws ArgumentError needed(-1)
+    # A matrix product that finds no storage writes nowhere.
+    M, V = Matrix{Float64}, Vector{Float64}
+    product = Procedure(:product; inputs = [:a => M, :x => V], outputs = (:y,), body = [Call(:y, FunctionCallee(:product, (a, x) -> a * (a * x)), (:a, :x))])
+    a, x = [1.0 2.0; 3.0 4.0], [1.0, -1.0]
+    enough = last(only(filter(n -> first(n) === Float64, storage_needed(product, a, x))))
+    for entries in 0:enough
+        r = device_run(product, (a, x), (a * (a * x),); entries)
+        @test entries == enough ? (r.number == 0 && r.results[1] == a * (a * x)) : (r.number != 0 && iszero(r.results[1]))
+    end
     # More than the first guess of the measurement.
     long = (ones(3000), ones(3000), 0.1, 2)
     @test storage_needed(leapfrog, long...; externals = DEVICE_FUNCTIONS)[1][2] > 9000
@@ -145,6 +221,13 @@ end
     # The slot with a negative count fails alone and writes nothing.
     @test error_sites(leapfrog)[numbers[3]] == Procedures.REPEAT_COUNT
     @test all(isnan, results[1][:, 3]) && isnan(results[3][3])
+    # A result of another size is a failure, and no result of the slot is written.
+    wrong = (fill(NaN, 3, slots), fill(NaN, 2, slots), fill(NaN, slots))
+    @test all(!iszero, launch!(m, fill(0, slots), wrong, (q, p, 0.1, 1))) && all(r -> all(isnan, r), wrong)
+    # Nothing in a slot checks an index, so arrays of other slots are refused before.
+    @test_throws DimensionMismatch launch!(m, zeros(Int, slots), results, (q[:, 1:4], p, 0.1, 1))
+    @test_throws DimensionMismatch launch!(m, zeros(Int, slots - 1), results, (q, p, 0.1, 1))
+    @test_throws DimensionMismatch launch!(m, zeros(Int, slots), (results[1], results[2], zeros(slots + 1)), (q, p, 0.1, 1))
 end
 
 @testset "calls between the kernels" begin
@@ -186,6 +269,20 @@ end
     end
 end
 
+# Arrays that are reserved before the call and written after it.
+@testset "a cut method that reserves" begin
+    case = PROCEDURE_CASES[findfirst(c -> c.procedure.name === :reserved, PROCEDURE_CASES)]
+    p, arguments = case.procedure, last(case.arguments)
+    c, scale = cut_at(p, :scale), DEVICE_FUNCTIONS.scale
+    m = prepare_device(c, 2, scale, arguments...; externals = DEVICE_FUNCTIONS)
+    expected = results_of(interpret(p, arguments...; externals = CASE_FUNCTIONS))
+    results = map(x -> destination(x, 2), expected)
+    supply!(supplied, requests, waiting) = for s in findall(waiting)
+        only(supplied)[:, s] .= scale(map(r -> part(r, s), requests)...)
+    end
+    @test launch!(m, supply!, fill(-1, 2), results, map(x -> x isa AbstractArray ? cat(x, x; dims = ndims(x) + 1) : x, arguments)) == [0, 0]
+    @test all(s -> all(((r, e),) -> e isa Reserved || part(r, s) ≈ e, zip(results, expected)), 1:2)
+end
 
 # The leaves of one subtree of a NUTS trajectory: a loop that is left early, with
 # an inner loop over the subtrees a leaf closes, whose left ends are stored in
