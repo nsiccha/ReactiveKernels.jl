@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.231
+## 0.2.234
 
 - `cpp_source` converts a kernel's own typed locals, as native Julia does.
   With `y::Float64 = n` and an integer `n`, C++ kept the integer, so `y * y`
@@ -45,6 +45,31 @@ are recorded in the git history only.
   `cells::Vector{Int} = plate(...)` of `Float64` cells. It converted the new
   array before filling it, so a call could throw `InexactError` at random. The
   array now has the declared element type from the start.
+
+## 0.2.233
+
+- `partition_footprint` and `partition_footprints` report the same positions
+  with `--check-bounds=yes`, which `Pkg.test` sets, as without it. Before,
+  outputs that read different columns of one plate of reshaped views could each
+  report the whole view there: too many positions, never too few.
+- With either setting they now use the type of a cell's own array, such as an
+  entry of a bound `Vector{Vector{Float64}}`, to see which method of a helper
+  runs. A view that this method ignores is no longer reported.
+- On Julia 1.12 and later they follow a helper that only returns
+  `reshape(x, dims)`, as on Julia 1.10. Before, a reader of one column of such
+  a block reported the whole block.
+
+## 0.2.232
+
+- `flatppl_source` now uses a package's `_flatppl_function_call` translation
+  for scalar helpers inside broadcasts. For `f.(x)`, the hook receives a
+  scalar argument even when `f(x)` has a separate whole-vector translation.
+
+## 0.2.231
+
+- `flatppl_source` translates a scan seeded by a real vector. It checks
+  direct lags against the prefix, computes weighted sums over the available
+  lags and can return the trajectory with or without the prefix.
 
 ## 0.2.230
 

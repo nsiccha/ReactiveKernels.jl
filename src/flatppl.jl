@@ -256,10 +256,22 @@ function sum!(ctx, x)
 end
 
 include("flatppl_cells.jl")
+include("flatppl_history.jl")
 
 # Use RK's source reader. In particular a captured helper denotes a function
 # instance with its own bindings, even when two instances share a source name.
 function source!(ctx, f, args, source=RK._NO_KERNEL_SOURCE; mod=nothing)
+    if haskey(ctx, :history)
+        if f isa RK._KernelReduction && any(x -> x === ctx.history, args)
+            return history_sum!(ctx, f, args)
+        elseif f isa RK._KernelBranch && all(x -> x isa Term && x.n === nothing, args)
+            # A guard and its arms may reuse a whole lag sum. Pass the
+            # arguments once and translate the guard with the usual reader.
+            formals = [rename(x, "arg$i") for (i,x) in enumerate(args)]
+            result = source!(ctx, f.call, formals, source; mod)
+            return scalar_helper!(ctx, formals, args, result)
+        end
+    end
     # The call retains the complete source, including the guard and both
     # arms of a branch. Check those together before emitting a selection.
     f isa Union{RK._KernelSplit,RK._KernelReduction,RK._KernelBranch} && (f = f.call)
@@ -295,8 +307,8 @@ function argument_type(x::Term)
     isconcretetype(x.julia_type) || unsupported("unknown helper argument type")
     x.julia_type
 end
-function helper!(ctx, f, args; whole=false)
-    types = Tuple(whole ? argument_type(x) : x.element for x in args)
+function helper!(ctx, f, args)
+    types = Tuple(argument_type(x) for x in args)
     key = (f, types)
     key in ctx.active && unsupported("recursive helper $f")
     source = helper_source(f, types)
@@ -304,14 +316,15 @@ function helper!(ctx, f, args; whole=false)
     length(names) == length(args) || unsupported("helper arity")
     length(source) >= 7 && !isempty(source[7]) && unsupported("helper keywords")
     length(source) >= 9 && !isempty(source[9]) && unsupported("helper defaults")
-    formals = whole ? args : [Term("arg$i", x.element) for (i,x) in enumerate(args)]
     push!(ctx.active, key)
-    result = try
-        expr!(ctx, body, Dict{Symbol,Any}(zip(names, formals)), mod, (;))
+    try
+        expr!(ctx, body, Dict{Symbol,Any}(zip(names, args)), mod, (;))
     finally
         pop!(ctx.active)
     end
-    whole && return result
+end
+
+function scalar_helper!(ctx, formals, args, result)
     # A scalar identity preserves checked integer bounds (for example
     # a bound length used in the next packed slice).
     length(args) == 1 && result === only(formals) && return only(args)
@@ -378,6 +391,11 @@ function call!(ctx, f, args; broadcast=false)
         record, name = args
         haskey(record, name) || unsupported("unknown record field $name")
         return record[name]
+    end
+    if any(x -> x isa HistoryWindow, args)
+        !broadcast && f === getindex && length(args) == 2 && first(args) isa HistoryWindow ||
+            unsupported("history= requires a checked lag or weighted sum")
+        return read_index(ctx, args...)
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
     f === Base.vect && !broadcast && return vector_literal(args)
@@ -476,7 +494,7 @@ function call!(ctx, f, args; broadcast=false)
         end
         f === RK.rk_cholesky_lower && unsupported(
             "lower Cholesky requires lower-triangle semantics and invalid-pivot checks")
-        return helper!(ctx, f, args; whole=true)
+        return helper!(ctx, f, args)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
     if f === cumsum && !broadcast && length(args) == 1
@@ -553,13 +571,13 @@ function call!(ctx, f, args; broadcast=false)
     all(x -> x isa Term, args) || unsupported("non-numeric arguments to $f")
     if !broadcast && any(x -> x.n !== nothing && !x.mapped, args)
         any(x -> x.mapped, args) && unsupported("mixed vector and cell call to $f")
-        return helper!(ctx, f, args; whole=true)
+        return helper!(ctx, f, args)
     end
-    result = scalar!(ctx, f, args)
+    result = scalar!(ctx, f, args; broadcast)
     mapped(result, any(x -> x.mapped, args))
 end
 
-function scalar!(ctx, f, args)
+function scalar!(ctx, f, args; broadcast=false)
     n = axis(args)
     dot = n === nothing ? "" : "."
     f === RK._native_mul && (f = *)
@@ -619,7 +637,12 @@ function scalar!(ctx, f, args)
     elseif f in (tanh, exp, expm1, sin, cos, abs, sqrt, log) && only(args).element === Float64
         return Term("$f$dot($(only(args)))", Float64, n)
     end
-    helper!(ctx, f, args)
+    # A dotted call selects the scalar method, even if the package also
+    # translates a whole-vector method. Undotted calls tried the hook in call!.
+    formals = [Term("arg$i", x.element) for (i,x) in enumerate(args)]
+    result = broadcast ? _flatppl_function_call(ctx, f, formals) : nothing
+    result === nothing && (result = helper!(ctx, f, formals))
+    scalar_helper!(ctx, formals, args, result)
 end
 
 # A deferred child call is a let with argument bindings, checks, and
@@ -871,7 +894,11 @@ function expr!(ctx, ex, env, mod, captures)
     elseif Meta.isexpr(ex, :ref, 3)
         return matrix_index(lower.(ex.args)...)
     elseif Meta.isexpr(ex, :ref, 2)
-        return read_index(ctx, lower.(ex.args)...)
+        x, i = ex.args
+        if Meta.isexpr(i, :call, 3) && i.args[3] === :end && lower(i.args[1]) === (:)
+            return history_tail(ctx, lower(x), lower(i.args[2]))
+        end
+        return read_index(ctx, lower(x), lower(i))
     elseif Meta.isexpr(ex, :call)
         f = lower(first(ex.args))
         if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
@@ -987,7 +1014,7 @@ function packed_scan_axis!(ctx, xs, item, params, args)
 end
 
 function scan!(ctx, op, step, args)
-    RK._scan_has_history(op) && unsupported("scan with arbitrary history (history=)")
+    RK._scan_has_history(op) && return history_scan!(ctx, op, step, args)
     all(x -> x isa Term, Iterators.drop(args, 1)) ||
         unsupported("scan needs vector sequences and scalar or vector captures")
     shared = RK._scan_shared_parameters(op)
@@ -1333,6 +1360,7 @@ function emit(plan::RK.Plan, inputs, name)
     length(plan.want) == 1 || unsupported("expected one output")
     ctx = (; name, definitions=String[], constants=Pair{String,Float64}[], active=Any[],
            indices=IdDict{Term,Vector{Int}}(), lengths=IdDict{Term,Vector{Int}}(),
+           trajectories=IdDict{Term,Tuple{Term,Term}}(),
            offsets=IdDict{Term,Tuple{Function,Term,Term}}())
     have, bound, checks = bind_inputs(plan, inputs)
     names = Symbol[v.name for v in have]
@@ -1405,6 +1433,17 @@ For example, with inputs `(:x, :group)` in that order, the call
 `src((group="bound.group", x="point.x"))` returns the expression
 `"kernel(point.x, bound.group)"`.
 
+A package can specialize `ReactiveKernels._flatppl_function_call(ctx, ::typeof(f), args)`
+for a function it owns. The call `f(x)` passes the original argument, which
+can be a whole vector. A broadcast `f.(x)` over a real vector passes a scalar
+term. For a logistic function, for example, set `x = only(args)` and return
+`ReactiveKernels._FlatPPL.Term("invlogit(\$x)", Float64)` for a `Float64` term
+with `x.n === nothing`. ReactiveKernels checks the lengths and broadcasts the
+helper. Return `nothing` to translate the selected Julia method from its source.
+Check derivatives where the function saturates. A target that computes the
+derivative from the rounded value of `invlogit(40.0)` can give zero where
+Julia gives about `4.25e-18`.
+
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
 broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix-vector
@@ -1416,7 +1455,9 @@ A plate can run a scan per cell with scalar seeds and a common nonempty
 step axis. A later plate can read each cell's trajectory. When the result
 is a vector of real paths, FlatPPL concatenates them in cell order.
 Shared scalar and vector captures stay available to each step.
-Scans reading previous outputs through `history=` are unsupported.
+A standalone scan with `history=past` accepts a nonempty `Float64` vector
+prefix, a scalar carry and one real output. Use a one-based step index
+and a lag within the prefix, or sum weighted lags over available outputs.
 Nested calls retain their argument type checks.
 For a per-cell sum or length, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise

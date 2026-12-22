@@ -163,7 +163,7 @@ module FlatPPLMoreTests
 
 using Test
 import ReactiveKernels as RK
-using ReactiveKernels: @kernel
+using ReactiveKernels: @kernel, plate
 
 @kernel affine_pair(a, b, x) = begin
     pair = (a, b)
@@ -196,6 +196,49 @@ function RK._flatppl_function_call(ctx, ::typeof(require_scalar), args)
     throw(ArgumentError(string(message)))
 end
 @kernel number(x) = y = require_scalar(x, :scalar_required)
+
+# The whole-vector method is a reduction. Its translation would be wrong
+# inside a broadcast, where the package's scalar method applies instead.
+link(x::AbstractVector) = sum(x)
+link(x::Float64) = x >= 0 ? inv(1 + exp(-x)) : exp(x) / (1 + exp(x))
+link(x::Int) = x
+function RK._flatppl_function_call(ctx, ::typeof(link), args)
+    x = only(args)
+    x isa RK._FlatPPL.Term && x.element === Float64 && !x.mapped || return nothing
+    x.n === nothing && return RK._FlatPPL.Term("invlogit($x)", Float64)
+    RK._FlatPPL.Term("sum($x)", Float64)
+end
+@kernel direct_link(x) = y = link(x)
+@kernel dotted_link(x) = y = link.(x)
+@kernel shifted_link(x, a) = y = a .+ link.(x)
+@kernel cell_link(x) = begin
+    y = plate(x) do v
+        link.(v)
+    end
+end
+
+@testset "Package translations use scalar arguments in a broadcast" begin
+    emit(k, x) = RK.flatppl_source(k, (; x))
+    x = [-1000.0, 0.0, 1000.0]
+    @test emit(direct_link, x).text == "kernel(port1) = sum(port1)"
+    @test emit(direct_link, 0.5).text == "kernel(port1) = invlogit(port1)"
+    src = emit(dotted_link, x)
+    @test src.text == "kernel_helper1(arg1) = invlogit(arg1)\nkernel(port1) = kernel_helper1.(port1)"
+    @test src.text == emit(cell_link, x).text
+    @test endswith(emit(dotted_link, 0.5).text, "kernel_helper1(port1)")
+    @test RK.prepare(dotted_link)(x) == [0.0, 0.5, 1.0]
+    for n in (1, 3, 5001)
+        rebound = emit(dotted_link, zeros(n))
+        @test rebound.dims == (n,)
+        @test rebound.text == src.text
+    end
+    shifted = RK.flatppl_source(shifted_link, (; x, a=0.5))
+    @test endswith(shifted.text, "(port2 .+ kernel_helper1.(port1))")
+    @test shifted.dims == (3,)
+    @test_throws "unequal vector lengths" RK.flatppl_source(shifted_link, (; x, a=zeros(2)))
+    # Returning nothing leaves the Int method to the ordinary source reader.
+    @test emit(dotted_link, [1, 2]).text == "kernel(port1) = port1"
+end
 
 @testset "Structural tuples, whole-array helpers and matrix products" begin
     x = sin.(1:3)
@@ -2048,7 +2091,7 @@ end
     @test_throws "real scalar fields" emit(packed, (; data..., totals=[1,2]))
 
     ab = (; a=[1.0,2.0], b=[0.1,-0.1], z=[0.1,0.3])
-    @test_throws "history=" emit(with_history, (; z=ab.z, previous=ab.a))
+    @test emit(with_history, (; z=ab.z, previous=ab.a)).dims == (4,)
     seeded = emit(totals, ab)
     @test seeded.dims == (2,)
     @test occursin("cat([seed.v2], path.v2)", seeded.text)
@@ -2079,6 +2122,88 @@ end
     @test RK.prepare(endpoints; want=:y)(values(args)...) ≈ [3.4, 3.4]
     @test_throws "equal nonempty" emit(endpoints, (; args..., groups=[[1],[2,1]]))
     @test_throws "index outside" emit(endpoints, (; args..., groups=[[0,1],[2,1]]))
+end
+
+end
+
+module FlatPPLHistoryTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, scan
+
+@kernel weighted(w, x, past) = begin
+    h = length(past)
+    g = length(w)
+    path = scan(x, eachindex(x); init=0, history=past) do carry, rate, t, earlier
+        force = sum(w[s] * earlier[h+t-s] for s in 1:min(g, h+t-1); init=0.0)
+        z = rate * force
+        y = z < 0.0 ? 0.0 : (z > 5.0 ? 5.0 : z)
+        (carry, y)
+    end
+    y = path[h+1:end]
+end
+
+@kernel lagged(x, past, lag) = begin
+    h = length(past)
+    y = scan(x, eachindex(x); init=0.0, history=past) do carry, v, t, earlier
+        z = v + earlier[h+t-lag]
+        (carry + z, z)
+    end
+end
+
+@kernel unverified(x, past) = begin
+    y = scan(x, eachindex(x); init=0, history=past) do c, v, t, earlier
+        (c, earlier[2] + v)
+    end
+end
+
+@kernel unsafe_sum(w, x, past) = begin
+    h = length(past)
+    g = length(w)
+    y = scan(x, eachindex(x); init=0, history=past) do c, v, t, earlier
+        a = sum(w[s] * earlier[h+t-s] for s in 1:min(g, h+t); init=0.0)
+        (c, a * v)
+    end
+end
+
+@kernel guarded(x, past) = begin
+    y = scan(x, eachindex(x); init=0, history=past) do c, v, t, earlier
+        a = v < 0.0 ? 0.0 : earlier[t+1]
+        (c, a)
+    end
+end
+
+emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
+
+@testset "Seeded vector history" begin
+    d = (; w=[0.1,0.2,0.3,0.4], x=[1.0,1.3,1.2,0.9], past=[1.3,2.4])
+    a = emit(weighted, d)
+    @test RK.prepare(weighted; want=:y)(values(d)...) ≈ [0.5, 1.196, 1.75152, 1.3719168]
+    @test a.dims == (4,)
+    @test unique(last.(a.constants)) == [0.0,5.0]
+    @test occursin("(arg1 <= bound.history_c1) && !(bound.history_c1 <= arg1)", a.text)
+    @test count("scan(", a.text) == count("sum(", a.text) == 1
+    @test occursin("state.mem[indicesof(", a.text)
+    for (g, n, h) in ((1,1,1), (2,7,5), (11,40,2))
+        b = emit(weighted, (; w=ones(g), x=ones(n), past=ones(h)))
+        @test (b.text, b.constants, b.inputs) == (a.text, a.constants, a.inputs)
+        @test b.dims == (n,)
+    end
+    lag(k) = (; x=d.x, past=d.past, lag=k)
+    @test RK.prepare(lagged; want=:y)(values(lag(2))...) ≈ [1.3,2.4,2.3,3.7,3.5,4.6]
+    @test emit(lagged, lag(2)).dims == (6,)
+    @test emit(lagged, lag(1)).text == emit(lagged, lag(2)).text
+    # A lag k must satisfy 1 <= k <= h for every read to be initialized.
+    for k in (-1, 0, 3)
+        @test_throws "strictly earlier" emit(lagged, lag(k))
+    end
+    @test_throws "strictly earlier" emit(unverified, (; d.x, past=[1.0]))
+    # h+t permits a read at zero. Never pad an out-of-domain access.
+    @test_throws "history=" emit(unsafe_sum, d)
+    @test_throws "lazy branch" emit(guarded, (; d.x, d.past))
+    @test_throws "empty input" emit(weighted, merge(d, (; past=Float64[])))
+    @test_throws "empty input" emit(weighted, merge(d, (; x=Float64[])))
 end
 
 end
