@@ -97,12 +97,14 @@ def _rk_random_uniform(key, counter):
     # The block's uniform on (0, 1), cut to float32.
     return _rk_random_unit(*_rk_random_block(key, counter))
 """,
-    "_rk_random_uniform_pair" => """
-def _rk_random_uniform_pair(key, counter):
-    # The block's uniform u and 1 - u, each cut to float32 from the exact
-    # value: 1 - u is the uniform of the complemented bits.
+    "_rk_random_signed_uniform" => """
+def _rk_random_signed_uniform(key, counter):
+    # The block's uniform u below 1/2 and u - 1 above, cut to float32 from the
+    # exact value: 1 - u is the uniform of the complemented bits.
     high, low = _rk_random_block(key, counter)
-    return _rk_random_unit(high, low), _rk_random_unit(~high, ~low)
+    upper = high >> 31 == 1
+    distance = _rk_random_unit(jnp.where(upper, ~high, high), jnp.where(upper, ~low, low))
+    return jnp.where(upper, -distance, distance)
 """,
     "_rk_random_fold" => """
 def _rk_random_fold(key, data):
@@ -136,17 +138,13 @@ _jax_typed_keys() = get(task_local_storage(), _JAX_TYPED_KEYS_KEY, false)::Bool
 _jax_with_typed_keys(f) = task_local_storage(f, _JAX_TYPED_KEYS_KEY, true)
 _jax_key_or_integer!(ctx::_JaxContext) = _jax_helper!(ctx, "_rk_key_or_integer", _JAX_KEY_OR_INTEGER)
 
-_jax_reads_integers(::Union{typeof(random_uniform),typeof(random_normal)}) = true
+_jax_reads_integers(::Union{typeof(random_uniform),typeof(random_normal),
+                            typeof(_random_signed_uniform)}) = true
 
-# A float32 module's normal reads the uniform and its complement, both from
-# the block's bits. The arithmetic is `random_normal`'s own.
-function _jax_elementwise_call(ctx::_JaxContext, f::typeof(random_normal), args::Vector{_PyVal})
-    _jax_float_type() === Float32 && !any(a -> _jax_is_array(a.T), args) || return nothing
-    pair = _jax_bind!(ctx, :uniform, _PyVal(_jax_random32_code(ctx, f, "_rk_random_uniform_pair", args),
-                                            Tuple{Float64,Float64})).code
-    _jax_call(ctx, _random_normal_quantile, [_PyVal(pair * "[0]", Float64), _PyVal(pair * "[1]", Float64)])
-end
-
+# A float64 module computes a normal's signed uniform from the uniform.
+_jax_elementwise_call(ctx::_JaxContext, f::typeof(_random_signed_uniform), args::Vector{_PyVal}) =
+    _jax_float_type() === Float32 ?
+        _jax_random_call(ctx, f, "_rk_random_signed_uniform", args) : nothing
 _jax_elementwise_call(ctx::_JaxContext, f::typeof(random_uniform), args::Vector{_PyVal}) =
     _jax_random_call(ctx, f, "_rk_random_uniform", args)
 _jax_elementwise_call(ctx::_JaxContext, f::typeof(random_fold), args::Vector{_PyVal}) =

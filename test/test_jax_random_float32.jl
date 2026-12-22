@@ -17,6 +17,9 @@ end
 @kernel float32_index(key::Int64, counter::Int64, n::Int64) = begin
     index = random_index(key, counter, n)
 end
+@kernel float32_broadcast(key::Int64, counters::Vector{Int64}) = begin
+    z = random_normal.(key, counters)
+end
 # The fills under folded keys, sized by an input.
 @kernel float32_fills(seed::Int64, start::Int64, x::Vector{Float64}, shape::Float64) = begin
     normals = random_normals(random_fold(seed, 1), start, length(x))
@@ -61,7 +64,7 @@ const FLOAT32_KEYS_WANT = (:walked, :streamed, :branched, :plated, :mapped)
 float32_module(spec; kwargs...) = jax_source(spec; float_type = Float32, kwargs...)
 
 @testset "a Float32 module draws without 64-bit mode" begin
-    for (spec, want) in ((float32_draw, FLOAT32_DRAW_WANT), (float32_index, :index),
+    for (spec, want) in ((float32_draw, FLOAT32_DRAW_WANT), (float32_index, :index), (float32_broadcast, :z),
                          (float32_fills, (:normals, :uniforms, :gammas)), (float32_keys, FLOAT32_KEYS_WANT))
         text = string(float32_module(spec; want))
         @test occursin("threefry_2x32", text)
@@ -112,6 +115,7 @@ function float32_expected()
         "UNIFORMS" => truncated.(random_uniform.(keys, counts)),
         "NORMALS" => random_normal.(keys, counts), "BOOLS" => random_bool.(keys, counts),
         "FOLDED" => float32_words(random_fold.(keys, counts)),
+        "TAILS" => tails, "TAIL_NORMALS" => random_normal.(tail_key, tails),
         "SIZES" => sizes,
         "INDICES" => [random_index(tail_key, c, n) for n in sizes, c in 0:49],
         "WORDS" => float32_words(words),
@@ -137,6 +141,7 @@ rk_jax_available() && @testset "a Float32 module draws the native numbers" begin
         for (name, source) in (
                 "draw" => float32_module(float32_draw; want = FLOAT32_DRAW_WANT),
                 "index" => float32_module(float32_index; want = :index),
+                "broadcast" => float32_module(float32_broadcast; want = :z),
                 "fills" => float32_module(float32_fills; want = (:normals, :uniforms, :gammas)),
                 "keys" => float32_module(float32_keys; want = FLOAT32_KEYS_WANT),
                 "reparameterized" => float32_module(float32_reparameterized; want = :total))

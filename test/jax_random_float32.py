@@ -11,7 +11,7 @@ import numpy as np
 sys.path.insert(0, sys.argv[1])
 X64 = sys.argv[2] == "on"
 jax.config.update("jax_enable_x64", X64)
-import draws_draw, draws_fills, draws_index, draws_keys, draws_reparameterized
+import draws_broadcast, draws_draw, draws_fills, draws_index, draws_keys, draws_reparameterized
 import expected as E
 
 assert jax.config.jax_enable_x64 == X64, "a Float32 module changed JAX's 64-bit mode"
@@ -42,6 +42,8 @@ assert 0 < float(u.min()) and float(u.max()) < 1
 check("bool", b, E.BOOLS)
 check("fold", jax.random.key_data(folded), E.FOLDED)
 check("normal", z, E.NORMALS, relative=6, absolute=2)
+check("broadcast normal", draws_broadcast.kernel(typed(E.TAIL_KEY), np.asarray(E.TAILS, dtype=np.int32)),
+      E.TAIL_NORMALS, relative=6)
 
 # A seed or a counter that is an ordinary integer is sign-extended.
 words = lambda n: (n & 0xFFFFFFFFFFFFFFFF) >> 32, lambda n: n & 0xFFFFFFFF
