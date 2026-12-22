@@ -141,6 +141,19 @@ end
                 error.throw()
                 np.testing.assert_array_equal(g, [[2., 0.], [6., 8.]])
 
+                # A gradient through the caller's own scan, its checks collected
+                # inside the gradient.
+                def rounds(x, i):
+                    y, _ = jax.lax.scan(lambda c, k: (store(c, k, 9 * c[0]), None), x, i)
+                    return jnp.sum(y ** 2)
+                def collected(x, i):
+                    error, value = checkify.checkify(rounds)(x, i)
+                    return value, error
+                both = jax.jit(jax.vmap(jax.value_and_grad(collected, has_aux=True)))
+                (_, error), g = both(x, jnp.array([[2, 2], [2, 3]]))
+                assert failed(error) == [False, True]
+                np.testing.assert_array_equal(g[0], [2. + 2 * 81., 0.])
+
                 # Lanes that finish a while_loop early keep running its body,
                 # with the next index past the end.
                 def fill(x, n):

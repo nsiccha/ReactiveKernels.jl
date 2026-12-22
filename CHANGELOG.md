@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.235
+
+- `jax_source(...; runtime_checks = :checkify)` leaves a failed runtime check
+  to the caller's `jax.experimental.checkify`. Use it where your own JAX
+  program calls module functions inside `jax.lax.cond` or
+  `jax.lax.while_loop` under `jax.vmap`: JAX then runs both branches for
+  every chain, and the default `:raise` can raise for a chain that never
+  takes the branch. Wrap the program of one chain,
+  `error, out = jax.vmap(checkify.checkify(step))(states)`, and call
+  `error.throw()` after the compiled call. The default is unchanged. See
+  [JAX runtime checks](docs/src/jax-runtime-checks.md).
+
 ## 0.2.234
 
 - `cpp_source` converts a kernel's own typed locals, as native Julia does.

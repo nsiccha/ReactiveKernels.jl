@@ -14211,11 +14211,23 @@ gradient and an Int32 status. Positive identifies an ordinary check for
 numerical rejection, and zero means no failed check. This mode reserves
 these three names and requires at least one entry in `rejecting`.
 
-Both modes need a JAX with `checkify.Error.has_error` and the checkify
+Set `runtime_checks = :checkify` where your own JAX program calls module
+functions inside `jax.lax.cond` or `jax.lax.while_loop` and maps over chains.
+`jax.vmap` runs both arms of such a `cond`, and a callback then raises for a
+chain that does not take the arm. In this mode a failed check of any module
+function is a `jax.experimental.checkify` check of the calling program: map
+`error, out = jax.vmap(checkify.checkify(step))(states)`, with `checkify`
+inside the `vmap`, and call `error.throw()` on the host after the compiled
+call. JAX refuses to compile a call without `checkify`; an eager call raises.
+The functions `rejecting` names still answer `-inf` at a numerical failure.
+`bind_gradient` wraps each chain itself and raises.
+
+Every mode needs a JAX with `checkify.Error.has_error` and the checkify
 derivative fixes for `custom_jvp` and `custom_vjp` when the module uses
-`checkify` (numerical failures or device checks in `:nan` mode). Branch
-`jax-v0.12.1-fleet-repairs` of `https://github.com/nsiccha/jax` provides
-them. The module checks for `has_error` on import. See also
+`checkify` (numerical failures, or a runtime check in another mode than
+`:raise`). Branch `jax-v0.12.1-fleet-repairs` of
+`https://github.com/nsiccha/jax` provides them. The module checks for
+`has_error` on import. See also
 `benchmark/repro_jax_checkify_custom_vjp_control_flow.py`.
 Other host callbacks are unaffected, including diffrax's Equinox runtime
 errors and the Float32 ODE tolerance warning.

@@ -5,6 +5,12 @@ a failed domain or shape check raises through `jax.debug.callback`. Even
 when all checks pass, the presence of that callback sends every compiled
 call through JAX's Python dispatch path.
 
+| `runtime_checks` | A failed runtime check | Use it when |
+|---|---|---|
+| `:raise` (default) | raises through the callback | you call module functions directly |
+| `:nan` | gives NaN in the functions `rejecting` names | your sampler handles nonfinite densities |
+| `:checkify` | reaches your own `checkify` | you call module functions inside your own `jax.lax.cond` or `jax.lax.while_loop`, under `jax.vmap` |
+
 ## Choosing the failure policy
 
 Keep the default `runtime_checks = :raise` when you want ordinary runtime
@@ -89,11 +95,62 @@ A composition such as `jax.vmap(model.log_density)` also works. Passing a
 previously compiled function keeps its compiled failure policy. Replaying
 the density alone does not run its reverse rules.
 
+## Module functions inside your own branches
+
+Under `jax.vmap`, JAX runs both arms of a `jax.lax.cond` for every chain
+and selects the results. It also keeps running the body of a
+`jax.lax.while_loop` for chains that have finished. A callback cannot tell,
+so the default `:raise` can raise for a chain that never takes the branch.
+
+Export such a module with
+`jax_source(spec; have, functions, runtime_checks = :checkify)`. A failed
+check of any of its functions is then a
+[`checkify`](https://docs.jax.dev/en/latest/debugging/checkify_guide.html)
+check of the program that calls it, and JAX drops the checks of a branch a
+chain does not take.
+
+1. Write the program for one chain, here `step(state)`, with its branches
+   and loops.
+2. Map the checked program:
+   `run = jax.jit(jax.vmap(checkify.checkify(step)))`. `checkify` goes
+   inside `jax.vmap`. Around it, the false errors come back.
+3. Call `error, states = run(states)`, then `error.throw()` on the host. It
+   raises the first failed check and does nothing if all passed.
+   `error.has_error()` gives one Boolean per chain.
+
+A failed chain keeps computing until the compiled call returns, so discard
+its results. A `jax.vmap` inside `step` whose lanes branch needs its own
+wrapper: `error, y = jax.vmap(checkify.checkify(g))(x)`, then
+`checkify.check_error(error)` to pass the failure outward.
+
+If you leave the wrapper out, JAX refuses to compile the program. Without
+`jax.jit`, a module function raises directly. The module's `bind_gradient`
+compiles the density itself, so it wraps each chain and raises for you.
+
+The functions `rejecting` names still give `-inf` at a numerical failure
+that comes first. All others report it like a runtime check.
+
+### Gradients
+
+Wrap the gradient: `checkify.checkify(jax.value_and_grad(f))`. This also
+reports a check that only a reverse branch runs. The gradient is NaN there.
+
+If you differentiate **through your own** `jax.lax.scan`, JAX's `checkify`
+around the gradient loses a check that fails in the scan's body. Collect the
+checks inside the gradient instead. Write a function `collected(q)` that
+computes `error, value = checkify.checkify(f)(q)` and returns
+`(value, error)`. Then differentiate it with
+`(value, error), grad = jax.value_and_grad(collected, has_aux=True)(q)`.
+
+Loops inside a module function are not affected, and neither is a scan
+whose steps each take a gradient, as a sampler's do.
+
 ## Runtime requirements
 
-When device checks are present, this mode uses `jax.experimental.checkify`
-inside each function. It requires the JAX fork with `Error.has_error` and
-the differentiation fixes described in the `jax_source` docstring.
+When device checks are present, `:nan` and `:checkify` use
+`jax.experimental.checkify` inside each function. They require the JAX
+fork with `Error.has_error` and the differentiation fixes described in the
+`jax_source` docstring.
 A `:nan` module with no device checks still defines `explain`,
 `checked_value_and_grad` and `raise_failed`. Its status is always zero.
 
