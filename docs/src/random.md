@@ -166,6 +166,8 @@ the vector fills use recorded source over the same block operations.
   A JAX array's length is static, so a fill's `n` must be known when JAX
   traces, such as an input's length (`random_normals(key, 0, length(x))`); a
   length counted by a runtime integer raises a `JAXEmissionError`.
+  Since 0.2.241 a fill is [one `jax.vmap`](jax-array-loops.md#Random-fills)
+  over its counters.
 - `js_source` (0.2.156 and later) emits Random123's Threefry2x32-20 block with
   its BSD license notice using JavaScript's 32-bit unsigned operations and
   `Uint32Array`, with no external library. Because a JavaScript `Number` is

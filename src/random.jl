@@ -190,6 +190,11 @@ JavaScript give the same index.
     return index
 end
 
+# The fills are comprehensions because each draw reads only its own counter.
+# `jax_source` then maps one draw over the counters, where a loop that stores
+# into an array would run one step per draw (snag jax-random-fills-0bb8b2f6).
+# An empty range would hide a negative count, so each fill checks it.
+
 """
     random_uniforms(key, start, n) -> Vector{Float64}
 
@@ -197,11 +202,8 @@ end
 In `jax_source`, `n` must be known when JAX traces, such as an input's length.
 """
 @_record_source function random_uniforms(key, start, n)
-    values = zeros(n)
-    for i in 1:n
-        values[i] = random_uniform(key, start + (i - 1))
-    end
-    return values
+    n < 0 && throw(ArgumentError("random_uniforms needs a count of at least 0"))
+    return [random_uniform(key, start + (i - 1)) for i in 1:n]
 end
 
 """
@@ -212,11 +214,8 @@ end
 length.
 """
 @_record_source function random_normals(key, start, n)
-    values = zeros(n)
-    for i in 1:n
-        values[i] = random_normal(key, start + (i - 1))
-    end
-    return values
+    n < 0 && throw(ArgumentError("random_normals needs a count of at least 0"))
+    return [random_normal(key, start + (i - 1)) for i in 1:n]
 end
 
 # Gamma(a, 1) for a finite a >= 1 by Marsaglia and Tsang's method ("A simple
@@ -298,9 +297,6 @@ end
 `n` must be known when JAX traces, such as an input's length.
 """
 @_record_source function random_gammas(key, start, n, shape)
-    values = zeros(n)
-    for i in 1:n
-        values[i] = random_gamma(key, start + (i - 1), shape)
-    end
-    return values
+    n < 0 && throw(ArgumentError("random_gammas needs a count of at least 0"))
+    return [random_gamma(key, start + (i - 1), shape) for i in 1:n]
 end

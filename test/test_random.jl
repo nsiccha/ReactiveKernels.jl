@@ -138,6 +138,15 @@ end
 end
 const GAMMA_SHAPES = (0.05, 0.5, 1.0, 2.5, 30.0, 1e4)
 
+# Fills inside a plate over ragged rows: each cell's length is data.
+@kernel random_ragged_tapes(seed::Int64, rows::Vector{Vector{Float64}}) = begin
+    totals = plate(rows, eachindex(rows)) do row, i
+        z = random_normals(random_fold(seed, i), 3, length(row))
+        u = random_uniforms(random_fold(seed, -i), 3, length(row))
+        sum(row .* z) + sum(u)
+    end
+end
+
 # The documented schedule written out: attempt j reads its normal at counter
 # 2j and its uniform at 2j + 1 of `random_fold(key, counter)`, and a shape
 # below 1 multiplies Gamma(shape + 1) by the uniform at counter -1 raised to
@@ -220,6 +229,10 @@ end
     @test random_uniforms(key, 5, 4) == [random_uniform(key, c) for c in 5:8]
     @test random_normals(key, -2, 5) == [random_normal(key, c) for c in -2:2]
     @test random_normals(key, 0, 0) == Float64[]
+    for fill in (random_uniforms, random_normals, (k, c, n) -> random_gammas(k, c, n, 2.5))
+        @test_throws ArgumentError fill(key, 0, -1)
+        @test (@inferred fill(key, 0, 3)) isa Vector{Float64}
+    end
 
     tapes = prepare(random_tapes; want = :normals_b)
     @test tapes(7, 100, 3) == random_normals(random_fold(7, 4), 100, 3)
@@ -400,8 +413,11 @@ end
             11, 0, 64, values, 64, written) == 0
         @test written[] == 64
         @test all(same_normal(values[i], random_fold(11, 1), i - 1) for i in 1:64)
+        # A negative count is an authored ArgumentError, status 1 (docs/src/cpp.md).
+        written[] = -1
         @test ccall(tape, Cint, (Int64, Int64, Int64, Ptr{Cdouble}, Int64, Ref{Int64}),
-            11, 0, -1, values, 64, written) == 2
+            11, 0, -1, values, 64, written) == 1
+        @test written[] == -1
         ufold = Libdl.dlsym(handle, :ufold_portable)
         uuniform = Libdl.dlsym(handle, :uuniform_portable)
         for key in UNSIGNED_KEYS, counter in UNSIGNED_COUNTERS
@@ -797,6 +813,45 @@ print((int(d[0]) << 32) | int(d[1]))
         else
             @test all(close_normal(values[i], random_fold(5, 1), -100 + i - 1) for i in 1:500)
         end
+    end
+
+    # A fill is one mapped draw, not one loop step per entry: each entry
+    # depends only on its own counter (snag jax-random-fills-0bb8b2f6). The
+    # traced program is the same for every length.
+    fills = jax_source(random_shaped_tapes; have = (:seed, :start, :x), want = (:normals, :uniforms))
+    @test !occursin("fori_loop(", string(fills)) && !occursin("while_loop(", string(fills))
+    # A gamma fill keeps only the draw's own rejection loop, mapped.
+    gamma_fill = string(jax_source(random_gamma_tape; have = (:seed, :start, :shape, :x), want = :gammas))
+    @test !occursin("fori_loop(", gamma_fill) && count("while_loop(", gamma_fill) == 1
+    mktempdir() do dir
+        write(joinpath(dir, "fills.py"), string(fills))
+        write(joinpath(dir, "check.py"), """
+import collections, re
+import jax, jax.numpy as jnp
+import fills
+def inventory(n):
+    text = str(jax.make_jaxpr(fills.kernel)(5, -100, jnp.zeros(n)))
+    return collections.Counter(re.findall(r"= ([a-z_0-9]+)", text))
+counts = [inventory(n) for n in (3, 50, 700)]
+assert counts[0] == counts[1] == counts[2], counts
+assert not {"while", "scan"} & set(counts[0]), counts[0]
+print("FILL_TRACE_OK", sum(counts[0].values()))
+""")
+        output = read(Cmd(`$RK_JAX_PYTHON $(joinpath(dir, "check.py"))`; dir), String)
+        @test occursin("FILL_TRACE_OK", output)
+    end
+    for n in (0, 1)
+        z, u = rk_jax_evaluate(fills, :kernel, (5, -100, zeros(n))).value
+        @test length(z) == length(u) == n
+        @test u == random_uniforms(random_fold(5, 2), -100, n)
+        @test all(close_normal(z[i], random_fold(5, 1), -100 + i - 1) for i in 1:n)
+    end
+    # In a plate over ragged rows a fill has its own row's length.
+    ragged = jax_source(random_ragged_tapes; have = (:seed, :rows), want = :totals)
+    @test !occursin("fori(", string(ragged)) && !occursin("fori_loop(", string(ragged))
+    for rows in ([[0.5, 1.0, -2.0], Float64[], [3.0]], [Float64[], Float64[]])
+        native = prepare(random_ragged_tapes; have = (:seed, :rows), want = :totals)(9, rows)
+        @test rk_jax_evaluate(ragged, :kernel, (9, rows)).value ≈ native rtol = 1e-13
     end
 
     # Gamma draws: the same counters, so the native draw to rounding.
