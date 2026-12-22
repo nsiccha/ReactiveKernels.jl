@@ -30,9 +30,9 @@ are recorded in the git history only.
   `y::Int = x` of a `Float64` `x` that is no integer now raises the inexact
   conversion error (status 7 in the portable runtime). Locals inside a
   `let`, a loop or a helper were already converted.
-- `flatppl_source` refuses a typed local whose value would have to be
-  converted, such as `y::Float64 = n` of an integer. It emitted the
-  unconverted value. Convert the input, or drop the annotation.
+- `flatppl_source` refuses a kernel's typed local that would change its
+  value, such as `y::Int = x` of a `Float64` `x`. It emitted `x`. An integer
+  held by a `Float64` local is still emitted as it is.
 - `js_source` applies the stable rewrites across statements, as native
   preparation, `jax_source` and `cpp_source` do: with `v = exp(a)`,
   `log(v)` is `a`, where it was `Inf` for a large `a`.

@@ -114,23 +114,26 @@ function portable_call(handle, name, args)
     status, out[]
 end
 
-# FlatPPL has no conversion to emit, so a local that would convert is refused
-# (docs/src/flatppl.md), and one that changes nothing leaves no trace.
-@kernel same_type_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}) = begin
+# FlatPPL has no conversion to emit, so a local that would change its value is
+# refused, and one that keeps it leaves no trace: here an integer that becomes
+# the same real number.
+@kernel same_value_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}, n::Int64) = begin
     y::Vector{Float64} = x
+    m::Float64 = n
     z = plate(y, g) do xi, gi
         e::Float64 = xi - b[gi]
-        e * e
+        e * m
     end
     return z
 end
-@kernel no_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}) = begin
+@kernel no_local(x::Vector{Float64}, g::Vector{Int64}, b::Vector{Float64}, n::Int64) = begin
     z = plate(x, g) do xi, gi
         e = xi - b[gi]
-        e * e
+        e * n
     end
     return z
 end
+
 # One set over every target, so that a target that fails hides no other.
 @testset "a plan's shared rules across targets" begin
     @testset "natively" begin
@@ -211,13 +214,13 @@ end
     end
 
     @testset "in FlatPPL" begin
-        data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0])
-        @test RK.flatppl_source(same_type_local, data).text == RK.flatppl_source(no_local, data).text
-        @test_throws "local conversion of y" RK.flatppl_source(scalar_local, (; n = 3))
+        data = (; x = [1.0, 2.0, 4.0], g = [2, 1, 2], b = [0.5, -1.0], n = 3)
+        @test RK.flatppl_source(same_value_local, data).text == RK.flatppl_source(no_local, data).text
+        keeps = RK._FlatPPL.keeps_value
+        @test keeps(Vector{Int64}, Vector{Float64}) && keeps(typeof(view([1.0], 1:1)), Vector{Float64})
+        @test !keeps(Vector{Float64}, Vector{Int64}) && !keeps(Float64, Float32)
         @test_throws "local conversion of y" RK.flatppl_source(integer_local, (; x = 2.0))
-        @test_throws "local conversion of v" RK.flatppl_source(vector_local, (; n = [1, 2]))
         @test_throws "local conversion of cells" RK.flatppl_source(converted_cells, (; x = [1.0, 2.5]))
-        @test_throws "local conversion of a" RK.flatppl_source(cell_local, (; n = [1, 2]))
     end
 end
 
