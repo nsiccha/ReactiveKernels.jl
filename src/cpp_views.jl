@@ -75,6 +75,13 @@ mutable struct _CppBinding
     held::_CppHeld
     latest::Union{Nothing,Tuple{Any,_CppHeld}}
 end
+# Storage that a C++ function of its own receives: the parameter that holds it,
+# its type, and whether only this call holds it (`_cpp_holds_alone`).
+struct _CppParameter
+    name::String
+    T::Any
+    sole::Bool
+end
 mutable struct _CppViews
     count::Int
     bindings::Dict{String,_CppBinding}
@@ -84,9 +91,9 @@ mutable struct _CppViews
     known::Dict{String,_CppHeld}
     # The exception runtime's codes whose C++ type is `rk_cpp::view`.
     pointers::Set{String}
-    # The arrays a C++ function of its own receives, with their types, and
-    # those of them it writes.
-    parameters::Dict{String,Any}
+    # The storage a C++ function of its own receives, by its name in a
+    # `_CppHeld`, and the parameters whose storage it writes.
+    parameters::Dict{String,_CppParameter}
     written::Set{String}
     # The views that read an array, those whose source a local's name leads to,
     # and the C++ references that go through a local's name.
@@ -106,7 +113,8 @@ mutable struct _CppViews
     assigned::Vector{Tuple{_CppBinding,_CppHeld,Any}}
 end
 _CppViews() = _CppViews(0, Dict{String,_CppBinding}(), Dict{String,Int}(), Dict{String,_CppHeld}(), Set{String}(),
-    Dict{String,Any}(), Set{String}(), Dict{String,Vector{_CppTakenView}}(), Dict{String,Vector{_CppTakenView}}(),
+    Dict{String,_CppParameter}(), Set{String}(), Dict{String,Vector{_CppTakenView}}(),
+    Dict{String,Vector{_CppTakenView}}(),
     Dict{String,Vector{_CppBinding}}(), Dict{String,Tuple{Any,_CppValue}}(),
     Tuple{_CppTakenView,Set{String}}[], _CppTakenView[], Tuple{_CppTakenView,Any}[],
     Tuple{_CppBinding,_CppHeld,Any}[])
@@ -149,10 +157,28 @@ function _cpp_local_held(ctx, name, own, reference, code)
     end
     _CppHeld(storage, held.taken, reference ? union(Set([name]), held.names) : Set([name]), held.view)
 end
-function _cpp_note_parameter!(ctx, name, T)
+# Records the parameter `name` of a C++ function of its own. `sole` tells whether
+# only this call holds its storage. `fields` are the positions of the fields of
+# a record that each hold storage no other name does.
+function _cpp_note_parameter!(ctx, name, T; sole = false, fields = ())
     _cpp_holds_array(T) || return nothing
-    ctx.ownership.views.parameters[name] = T
+    views = ctx.ownership.views
+    views.parameters[name] = _CppParameter(name, T, sole)
     _cpp_note_binding!(ctx, name, true, String[])
+    isempty(fields) && return nothing
+    storage, names = Set([name]), Set([name])
+    for (i, F) in enumerate(_cpp_record_types(T))
+        _cpp_holds_array(F) || continue
+        code = _cpp_field_code(name, i)
+        own = i in fields ? code : name
+        views.known[code] = _CppHeld(; storage = Set([own]), names)
+        own == code || continue
+        views.parameters[code] = _CppParameter(name, F, true)
+        views.made[code] = views.made[name]
+        push!(storage, code)
+    end
+    views.bindings[name].held = _CppHeld(; storage, names)
+    nothing
 end
 # Records `auto x = code;`, its `const` and reference forms, the element that a
 # `for (auto& x : code) {` binds, and a declared `rk_cpp::array<T> x{…};`.
@@ -305,17 +331,20 @@ end
 
 # A write into the array `code`: the copies read from its storage are no longer
 # what Julia's views are. Two arrays that a C++ function receives may be one
-# array, or one a view of the other, in its caller.
+# array, or one a view of the other, in its caller, but not one that only the
+# call holds.
 function _cpp_wrote!(ctx, code)
     views = ctx.ownership.views
     isempty(views.roots) && isempty(views.parameters) && return nothing
     storage = copy(_cpp_trace(ctx, code).storage)
     for name in collect(storage)
-        haskey(views.parameters, name) || continue
-        push!(views.written, name)
-        T = views.parameters[name]
-        for (other, S) in views.parameters
-            (_cpp_is_record(T) || _cpp_is_record(S) || eltype(S) == eltype(T)) && push!(storage, other)
+        written = get(views.parameters, name, nothing)
+        written === nothing && continue
+        push!(views.written, written.name)
+        written.sole && continue
+        for (other, p) in views.parameters
+            !p.sole && (_cpp_is_record(written.T) || _cpp_is_record(p.T) || eltype(p.T) == eltype(written.T)) &&
+                push!(storage, other)
         end
     end
     for name in storage, view in get(views.roots, name, ())
@@ -780,7 +809,8 @@ function _cpp_function_views(ctx, params, values)
         value isa _CppValue && _cpp_borrows(value) || continue
         foreach(view -> view.copied && union!(roots, view.roots), _cpp_trace(ctx, value.code).taken)
     end
-    (; writes = findall(in(views.written), names), copies = findall(in(roots), names))
+    copied = Set{String}(p.name for (storage, p) in views.parameters if storage in roots)
+    (; writes = findall(in(views.written), names), copies = findall(in(copied), names))
 end
 # An argument that is a view's copy misses what the function writes.
 function _cpp_check_written_arguments(ctx, called, parameters)

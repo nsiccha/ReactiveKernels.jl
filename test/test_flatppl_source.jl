@@ -362,8 +362,16 @@ end
     @test src.text == RK.flatppl_source(group_sum, (groups=[Float64[]],)).text
     @test count("scan(", src.text) == 1
     @test occursin("data.values[i] * data.values[i]", src.text)
-    @test_throws ArgumentError RK.flatppl_source(unsafe, (; groups))
-    @test_throws "different ragged columns" RK.flatppl_source(two, (; groups, other=groups))
+    # exp of the padding zero is one, so the sum has to leave it out.
+    outside = RK.flatppl_source(unsafe, (; groups))
+    @test outside.dims == (3,)
+    @test occursin("ifelse(data.starts[i] == 2, 0.0, data.values[i])", outside.text)
+    @test RK.prepare(unsafe)(groups)[2] == 0.0
+    @test RK.flatppl_source(two, (; groups, other=groups)).dims == (3,)
+    # Julia cannot broadcast cells of two and three entries either.
+    other = [[0.1,0.2,0.3], Float64[], [0.5]]
+    @test_throws DimensionMismatch RK.prepare(two)(groups, other)
+    @test_throws "unaligned ragged inputs" RK.flatppl_source(two, (; groups, other))
 end
 
 end
@@ -458,7 +466,8 @@ pick(x::Base.ReshapedArray) = vec(x)[2]
     @test RK.flatppl_source(pointwise, data; want=:total).text ==
           "kernel(port1, port2, port3) = sum((port1 .* port1))"
     @test_throws "unequal matrix plate axes" RK.flatppl_source(mismatched, data)
-    @test_throws "mixed vector and matrix" RK.flatppl_source(mixed, data)
+    # A vector is one column, so its length must match the rows.
+    @test_throws "unequal matrix plate axes" RK.flatppl_source(mixed, data)
     @test_throws "invalid reshape" RK.flatppl_source(matrix, (; x, m=0, k=3))
     @test_throws "invalid reshape" RK.flatppl_source(matrix, (; x, m=-2, k=-3))
     @test_throws "incompatible reshape" RK.flatppl_source(matrix, (; x, m=2, k=2))
@@ -546,7 +555,9 @@ end
         @test occursin("zeros((port3 * port4))", first(definitions))
         @test occursin(spec === scaled ? ".* port5[1]" : "port5[1] .*", first(definitions))
     end
-    @test_throws "real scalar" RK.flatppl_source(vector_scale, (x=ones(3), m=3, k=1, tau=[0.1]))
+    @test RK.flatppl_source(vector_scale, (x=ones(3), m=3, k=1, tau=[0.1])).dims == (3,1)
+    @test_throws "unequal matrix plate axes" RK.flatppl_source(
+        vector_scale, (x=ones(3), m=3, k=1, tau=[0.1,0.2]))
 end
 
 end
@@ -600,11 +611,22 @@ end
         @test pair.dims == (m,k)
         @test occursin("port1 .- colstack(splitblocks(port2, port3))", pair.text)
         push!(programs, pair.text)
-        @test_throws "real scalar" RK.flatppl_source(vector_scale, (; z, tau))
-        @test_throws "unequal matrix plate axes" RK.flatppl_source(
-            residual, (; z, obs=permutedims(obs)); want=:score)
-        @test_throws "mixed vector and matrix" RK.flatppl_source(
-            residual, (; z, obs=vec(obs)); want=:score)
+        @test RK.flatppl_source(vector_scale, (; z, tau)).dims == (m,k)
+        # The plate broadcasts its operands. Refuse only what Julia refuses.
+        for other in (permutedims(obs), vec(obs))
+            fits = size(z,1) == size(other,1) || size(z,1) == 1 || size(other,1) == 1
+            fits &= size(z,2) == size(other,2) || size(z,2) == 1 || size(other,2) == 1
+            native = RK.prepare(residual; want=:costs)
+            if fits
+                expected = (z .- other).^2
+                @test native(z, other) == expected
+                @test RK.flatppl_source(residual, (; z, obs=other); want=:costs).dims == size(expected)
+            else
+                @test_throws DimensionMismatch native(z, other)
+                @test_throws "unequal matrix plate axes" RK.flatppl_source(
+                    residual, (; z, obs=other); want=:score)
+            end
+        end
     end
     @test all(==(first(programs)), programs)
     @test_throws "empty input" RK.flatppl_source(cut, (z=zeros(2,0), tau=[2.0]))
@@ -2487,6 +2509,343 @@ end
     @test_throws "lag sum extent" emit(wrong_width, (;small.w,small.x,m=4))
     @test_throws "unverified lag sum" emit(wrong_offset,small)
     @test_throws "empty input" emit(filtered, (;small.w,small.x,past=Float64[]))
+end
+
+end
+
+module FlatPPLArrayOperationTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate, scan
+
+@kernel power(r, x) = begin
+    y = plate(x) do v
+        r .^ v
+    end
+    total = plate(x) do v
+        sum(r .^ v)
+    end
+end
+@kernel decay(dose, z, t) = begin
+    y = plate(dose, z, t) do d, a, s
+        d .* exp.(-exp(a) .* s)
+    end
+    total = plate(dose, z, t) do d, a, s
+        sum(d .* exp.(-exp(a) .* s))
+    end
+end
+@kernel logs(r, x) = begin
+    total = plate(x) do v
+        sum(log.(r .* v))
+    end
+end
+@kernel joined(r, z, x, w) = begin
+    lead = plate(x) do v
+        vcat(r, r .* v)
+    end
+    every = plate(z, x, w) do a, v, u
+        vcat(r, a, v .* u, a * r, u)
+    end
+    pair = plate(x, w) do v, u
+        vcat(v, u)
+    end
+    nested = plate(z, x) do a, v
+        vcat(vcat(v, a) .^ 2.0, v)
+    end
+    total = plate(x) do v
+        sum(exp.(vcat(r, r .* v)))
+    end
+    width = plate(x) do v
+        length(vcat(r, v))
+    end
+end
+@kernel gathered(x, g, w) = begin
+    y = plate(g, w) do j, u
+        x[j] ./ u .- u
+    end
+end
+@kernel columns(x, w) = begin
+    y = plate(x, w) do v, u
+        v .* u
+    end
+    square = plate(x) do v
+        v .* v
+    end
+    total = plate(x, w) do v, u
+        sum(v .* u)
+    end
+end
+@kernel product(X, b, k) = begin
+    B = reshape(b, 2, k)
+    y = X * B
+    v = y * ones(k)
+end
+@kernel scales(s, M, b) = begin
+    y = s .* M
+    row = M ./ reshape(b, 1, :)
+    outer = s .+ reshape(b, 1, :)
+    curved = exp.(M) .^ s
+    flat = vec(s .* M)
+    whole = vec(M)
+end
+shifted(a, b) = a * exp(b)
+@kernel helper(s, M) = y = shifted.(M, s)
+@kernel covariance(x, rho) = begin
+    right = reshape(x, 1, :)
+    K = plate(x, right) do a, b
+        exp(-(a - b)^2 / (2 * rho^2)) + ifelse(a == b, 1.0e-6, 0.0)
+    end
+    left = plate(x, right) do a, b
+        a * a
+    end
+    total = sum(left)
+end
+@kernel tall(x, k) = y = reshape(x, :, k)
+@kernel wide(x, m) = y = reshape(x, m, :)
+@kernel mixed(z, v) = begin
+    cost = plate(z, v) do a, b
+        (a - b) * (a - b)
+    end
+    score = -sum(cost)
+end
+@kernel design(x, M, b) = begin
+    D = hcat(ones(length(x)), x)
+    y = D * b
+    both = hcat(x, M)
+    last = hcat(M, x)
+    single = hcat(x)
+    scaled = 2.0 .* hcat(x, x)
+end
+@kernel classes(g, a, b) = begin
+    y = plate(g, a, b) do c, u, v
+        top = max(0.0, u, v)
+        ifelse(c == 2, u, ifelse(c == 3, v, 0.0)) -
+            (top + log(exp(0.0 - top) + exp(u - top) + exp(v - top)))
+    end
+end
+@kernel larger_of(a, b) = begin
+    high = max.(a, b)
+    either = ifelse.(a .> b, a .* b, b)
+end
+@kernel clipped(A, r, x, c) = begin
+    low = min.(A, c)
+    K = plate(r, reshape(r, 1, :)) do a, b
+        a == b ? 1.0 + exp(a) : max(exp(a) / (a - b), b)
+    end
+    total = plate(x) do v
+        sum(min.(v, c) .* sign.(v))
+    end
+end
+@kernel typed(x) = begin
+    y = scan(x; init=zero(eltype(x))) do s, v
+        n = s + v
+        (n, n)
+    end
+end
+@kernel cell_loop(v) = begin
+    total = begin
+        acc = zero(eltype(v))
+        for t in 1:length(v)
+            acc += v[t]
+        end
+        acc
+    end
+end
+@kernel looped(x) = begin
+    y = plate(x) do v
+        cell_loop(v)
+    end
+end
+
+const X = [1.0 0.2; 1.0 -0.3; 1.0 0.9]
+const M = [0.4 -1.2 0.7; 0.3 0.5 -0.6]
+const FULL = [[0.5], [1.5, 0.25, 2.0], [0.75, 3.0]]
+const OTHER = [[1.25], [0.5, 2.5, 0.8], [2.0, 0.6]]
+const HOLES = [Float64[], [1.5, 0.25, 2.0], Float64[], [0.75], Float64[]]
+
+source(spec, want; inputs...) =
+    RK.flatppl_source(RK.plan(spec; have=keys(inputs), want), values(inputs))
+native(spec, want; inputs...) =
+    RK.prepare(RK.plan(spec; have=keys(inputs), want))(values(values(inputs))...)
+# The last line calls the helpers that the lines before it define.
+program(src) = last(split(src.text, "\n"))
+
+@testset "Broadcast matrices with vectors, rows and columns" begin
+    s, b = [0.5, 2.0], [0.5, 2.0, -1.0]
+    scaled = source(scales, :y; s, M)
+    @test scaled.text == "kernel(port1, port2) = (colstack([port1]) .* port2)"
+    @test scaled.dims == (2,3)
+    @test native(scales, :y; s, M) == s .* M
+    @test program(source(scales, :row; M, b)) ==
+          "kernel(port1, port2) = (port1 ./ colstack(splitblocks(port2, 1)))"
+    @test native(scales, :row; M, b) == M ./ permutedims(b)
+    outer = source(scales, :outer; s, b)
+    @test outer.dims == size(native(scales, :outer; s, b)) == (2,3)
+    @test native(scales, :outer; s, b) == s .+ permutedims(b)
+    @test program(source(scales, :curved; s, M)) ==
+          "kernel(port1, port2) = (exp.(port2) .^ colstack([port1]))"
+    @test source(helper, :y; s, M).text ==
+          "kernel_helper1(arg1, arg2) = (arg1 * exp(arg2))\n" *
+          "kernel(port1, port2) = kernel_helper1.(port2, colstack([port1]))"
+    @test native(helper, :y; s, M) == shifted.(M, s)
+    # The text does not depend on the sizes bound here.
+    @test scaled.text == source(scales, :y; s=ones(7), M=ones(7,2)).text
+    @test_throws DimensionMismatch native(scales, :y; s=ones(3), M)
+    @test_throws "unequal matrix plate axes" source(scales, :y; s=ones(3), M)
+end
+
+@testset "Multiply matrices and read them in column order" begin
+    b = [0.1, 0.2, -0.4, 0.8, 0.3, 0.5]
+    y = source(product, :y; X, b, k=3)
+    @test program(y) == "kernel(port1, port2, port3) = (port1 * colstack(splitblocks(port2, 2)))"
+    @test y.dims == (3,3)
+    @test native(product, :y; X, b, k=3) == X * reshape(b, 2, 3)
+    @test source(product, :v; X, b, k=3).dims == (3,)
+    @test_throws "incompatible matrix dimensions" source(product, :y; X=ones(3,4), b, k=3)
+    flat = source(scales, :flat; s=[0.5, 2.0], M)
+    @test flat.text == "kernel_column(m, j) = m[:, j]\n" *
+          "kernel_vec(m) = joinblocks(kernel_column.([m], indicesof(m[1, :])))\n" *
+          "kernel(port1, port2) = kernel_vec((colstack([port1]) .* port2))"
+    @test flat.dims == (6,)
+    @test native(scales, :flat; s=[0.5, 2.0], M) == vec([0.5, 2.0] .* M)
+    @test program(source(scales, :whole; M)) == "kernel(port1) = kernel_vec(port1)"
+end
+
+@testset "Put vectors and matrices side by side" begin
+    x, b = [0.2, -0.3], [0.5, 1.5]
+    @test source(design, :y; x, b).text == "kernel(port1, port2) = (colstack(splitblocks(" *
+          "cat(ones(lengthof(port1)), port1), lengthof(ones(lengthof(port1))))) * port2)"
+    @test native(design, :y; x, b) == [ones(2) x] * b
+    for (want, expected) in (:both => [x M], :last => [M x], :single => reshape(x, 2, 1),
+                             :scaled => 2 .* [x x])
+        inputs = want in (:both, :last) ? (; x, M) : (; x)
+        @test source(design, want; inputs...).dims == size(expected)
+        @test native(design, want; inputs...) == expected
+    end
+    @test_throws DimensionMismatch native(design, :both; x=ones(3), M)
+    @test_throws "unequal hcat row counts" source(design, :both; x=ones(3), M)
+end
+
+@testset "A plate over a column and a row has both axes" begin
+    x = [0.1, 0.5, 0.9]
+    K = source(covariance, :K; x, rho=0.8)
+    @test K.dims == (3,3)
+    @test native(covariance, :K; x, rho=0.8) ==
+          [exp(-(a - b)^2 / (2 * 0.8^2)) + (a == b ? 1.0e-6 : 0.0) for a in x, b in x]
+    @test K.text == source(covariance, :K; x=[0.4], rho=0.8).text
+    # The cell reads only the column. Its result still has both axes.
+    left = source(covariance, :left; x)
+    @test left.text == "kernel_fill1(value, a1, a2) = value\n" *
+          "kernel(port1) = kernel_fill1.((colstack([port1]) .* colstack([port1])), " *
+          "colstack([port1]), colstack(splitblocks(port1, 1)))"
+    @test left.dims == size(native(covariance, :left; x)) == (3,3)
+    @test native(covariance, :total; x) ≈ 3 * sum(abs2, x)
+    six = collect(1.0:6.0)
+    @test program(source(tall, :y; x=six, k=2)) ==
+          "kernel(port1, port2) = colstack(splitblocks(port1, div(lengthof(port1), port2)))"
+    @test source(tall, :y; x=six, k=2).dims == (3,2)
+    @test source(wide, :y; x=six, m=2).dims == (2,3)
+    @test_throws DimensionMismatch native(tall, :y; x=six, k=4)
+    @test_throws "incompatible reshape" source(tall, :y; x=six, k=4)
+end
+
+@testset "Pointwise operations within cells keep empty cells out of sums" begin
+    r = 0.7
+    y = source(power, :y; r, x=FULL)
+    @test program(y) == "kernel(port1, port2) = (port1 .^ port2.values[kernel_lanes(port2.starts)])"
+    @test y.dims == (6,)
+    @test native(power, :y; r, x=FULL) == [r .^ v for v in FULL]
+    total = source(power, :total; r, x=HOLES)
+    @test total.dims == (5,)
+    @test total.text == source(power, :total; r, x=FULL).text
+    @test occursin("ifelse(data.starts[i] == 2, 0.0, data.values[i])", total.text)
+    @test native(power, :total; r, x=HOLES) ≈ [sum(r .^ v; init=0.0) for v in HOLES]
+    # The runtime's cummax can change its value when it differentiates.
+    @test !occursin("cummax", total.text)
+    d, z = [1.0, 2.0, -0.5], [0.1, -0.4, 0.3]
+    c = source(decay, :y; dose=d, z, t=FULL)
+    @test program(c) == "kernel(port1, port2, port3) = (port1[kernel_cells(port3.starts)] .* " *
+          "exp.(((-exp.(port2))[kernel_cells(port3.starts)] .* " *
+          "port3.values[kernel_lanes(port3.starts)])))"
+    @test native(decay, :y; dose=d, z, t=FULL) == [d[i] .* exp.(-exp(z[i]) .* FULL[i]) for i in 1:3]
+    # A flat result has no entry for an empty cell. The number of the
+    # others does not follow from the shape of the input.
+    @test_throws "cannot leave out an empty cell" source(power, :y; r, x=HOLES)
+    @test_throws "column of empty cells" source(power, :total; r, x=[Float64[]])
+    @test program(source(gathered, :y; x=[0.4, -0.2, 1.1], g=[[2], [1, 3, 1], [3, 2]], w=OTHER)) ==
+          "kernel(port1, port2, port3) = ((port1[port2.values] ./ port3.values) .- port3.values)"
+    @test source(columns, :total; x=HOLES, w=reverse.(HOLES)).dims == (5,)
+    @test source(columns, :square; x=FULL).dims == (6,)
+    # Two vectors of a cell need the same length. Julia would repeat a
+    # single entry, which the shared entry order cannot express.
+    uneven = [[0.5], [1.5, 0.25], [0.75, 3.0]]
+    @test_throws DimensionMismatch native(columns, :y; x=FULL, w=uneven)
+    @test_throws "unaligned ragged inputs" source(columns, :y; x=FULL, w=uneven)
+    @test_throws "unaligned ragged inputs" source(columns, :y; x=FULL, w=reverse(FULL))
+end
+
+@testset "Concatenate scalars and vectors within each cell" begin
+    r, z = 0.7, [0.1, -0.4, 0.3]
+    lead = source(joined, :lead; r, x=FULL)
+    @test lead.dims == (9,)
+    @test native(joined, :lead; r, x=FULL) == [[r; r .* v] for v in FULL]
+    @test occursin("kernel(port1, port2) = cat([port1], (port1 .* ", lead.text)
+    @test count("scan(", lead.text) == 2
+    for x in ([[0.3]], [fill(0.5, 300), [0.1]], fill([0.2, 0.4], 301))
+        @test source(joined, :lead; r, x).text == lead.text
+        @test source(joined, :lead; r, x).dims == (sum(length, x) + length(x),)
+    end
+    every = source(joined, :every; r, z, x=FULL, w=OTHER)
+    expected = [[r; z[i]; FULL[i] .* OTHER[i]; z[i] * r; OTHER[i]] for i in 1:3]
+    @test native(joined, :every; r, z, x=FULL, w=OTHER) == expected
+    @test every.dims == (sum(length, expected),)
+    @test source(joined, :pair; x=FULL, w=OTHER).dims == (12,)
+    @test source(joined, :nested; z=abs.(z), x=FULL).dims == (15,)
+    @test source(joined, :total; r, x=FULL).dims == (3,)
+    @test source(joined, :width; r, x=FULL).dims == (3,)
+    @test native(joined, :width; r, x=FULL) == length.(FULL) .+ 1
+    @test_throws "concatenation with an empty cell" source(joined, :lead; r, x=HOLES)
+end
+
+@testset "Select, compare and initialize scalars of any cell" begin
+    g, a, b = [1, 3, 2, 2], [0.2, 1.0, -0.4, 0.0], [0.6, 1.0, -0.8, 0.1]
+    y = source(classes, :y; g, a, b)
+    @test y.dims == (4,)
+    @test occursin("ifelse.(((port1 .<= 2) .&& (2 .<= port1)), port2, ", y.text)
+    @test native(classes, :y; g, a, b) ≈
+          [(0.0, a[i], b[i])[g[i]] - log(1 + exp(a[i]) + exp(b[i])) for i in 1:4]
+    # Julia returns NaN if either argument is NaN, orders -0.0 below 0.0
+    # and takes the first argument at a tie.
+    @test source(larger_of, :high; a, b).text ==
+          "kernel_max(a, b) = ifelse((a <= b) || (b <= a), " *
+          "ifelse(atan2(a - b, -1.0) < 0.0, b, a), a - b)\n" *
+          "kernel(port1, port2) = kernel_max.(port1, port2)"
+    @test source(larger_of, :high; a=g, b=[2, 2, 1, 4]).text ==
+          "kernel(port1, port2) = max.(port1, port2)"
+    @test startswith(program(source(larger_of, :either; a, b)), "kernel(port1, port2) = ifelse.(")
+    start = source(typed, :y; x=a)
+    @test start.text == "kernel_step1(state, item) = (state + item)\n" *
+          "kernel(port1) = scan(kernel_step1, bound.kernel_c1, port1)"
+    @test start.constants == ["kernel_c1" => 0.0]
+    # Unrolling the loop would put a cell's length into the text.
+    @test native(looped, :y; x=FULL) ≈ sum.(FULL)
+    @test_throws "a for loop. Write a recurrence as a scan" source(looped, :y; x=FULL)
+end
+
+@testset "Guards, minima and signs apply to each entry" begin
+    low = source(clipped, :low; A=M, c=0.2)
+    @test low.dims == (2, 3)
+    @test native(clipped, :low; A=M, c=0.2) == min.(M, 0.2)
+    # The diagonal divides by zero unless the guard protects it.
+    r = [0.5, -1.0, 2.0]
+    K = source(clipped, :K; r)
+    @test K.dims == (3, 3)
+    @test K.text == source(clipped, :K; r=ones(5)).text
+    @test native(clipped, :K; r) ≈
+          [a == b ? 1 + exp(a) : max(exp(a) / (a - b), b) for a in r, b in r]
+    @test source(clipped, :total; x=HOLES, c=0.9).dims == (5,)
+    @test native(clipped, :total; x=HOLES, c=0.9) ≈ [sum(min.(v, 0.9)) for v in HOLES]
 end
 
 end

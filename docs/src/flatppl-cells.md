@@ -1,0 +1,99 @@
+# FlatPPL vectors per cell
+
+A plate over a vector of real vectors gives each cell its own vector, and
+the lengths may differ. This page continues the
+[FlatPPL source guide](flatppl.md).
+
+## Sum a vector per cell
+
+For per-cell sums and lengths, pass the original vectors to
+`flatppl_source`. Pack them with `flatppl_segments` for the model.
+
+```@example flatppl_cells
+using ReactiveKernels
+@kernel totals(x) = begin
+    y = plate(x) do xs
+        sum(xs)
+    end
+end
+groups = [[0.25, 0.75], Float64[], [-0.3]]
+tot = ReactiveKernels.flatppl_source(totals, (x=groups,))
+packed = ReactiveKernels.flatppl_segments(groups)
+@assert packed.ends == [2, 3, 4]
+@assert packed.starts == [1, 0, 2, 1]
+tot((x="record(values = bound.v, starts = bound.s, ends = bound.e)",))
+```
+
+Here `bound.v`, `bound.s` and `bound.e` hold `packed.values`,
+`packed.starts` and `packed.ends`. Declare them as vectors of reals,
+nonnegative integers and positive integers, respectively. Start marker
+2 identifies padding. For an empty cell, `sum(xs)` and `length(xs)` both return zero.
+Regenerate source and packed data together.
+
+The same record works for pointwise operations on a cell's vectors with
+shared scalars or one scalar per cell, such as `phi .^ gaps[i]`. Vectors
+of one cell need equal lengths. The sum leaves out the padding zero.
+
+```@example flatppl_cells
+@kernel decay(dose, rate, t) = begin
+    c = plate(dose, rate, t) do d, k, times
+        d .* exp.(-exp(k) .* times)
+    end
+end
+doses = (dose=[1.0, 2.0], rate=[0.1, -0.4], t=[[0.5, 1.0], [0.2, 0.4, 0.9]])
+conc = ReactiveKernels.flatppl_source(decay, doses; want=:c)
+@assert conc.dims == (5,)
+print(conc)
+```
+
+## Results per entry
+
+A result like this, with one value per entry, is one vector in cell order.
+Its length must follow from the shapes of the inputs, so RK refuses it if a
+cell is empty. The same holds for `vcat(a, a .* xs)` within a cell, which
+joins scalars and vectors. Per-cell sums of the other operations accept
+empty cells beside nonempty ones.
+
+## Gather positions from shared or packed vectors
+
+Pass the original integer vectors to `flatppl_source` and pack them
+with `flatppl_segments`. Each cell can read `z[g]` with its index vector
+`g` into a shared real vector `z`, or index its own contiguous block.
+The result is one vector in cell order and preserves repeated positions.
+
+```@example flatppl_cells
+indices = ReactiveKernels.flatppl_segments([[2, 1, 2], [1]])
+@assert indices.values == [2, 1, 2, 1]
+@assert indices.cells == [1, 1, 1, 2]
+@assert indices.ends == [3, 4]
+```
+
+In addition to `starts` and `ends`, this record contains integer
+`values` and positive integer `cells`. Each index cell needs at least
+one row. Bind a vector of one-element shape tuples as the integer
+column `first.(shapes)`. Keep offsets and block selectors as integer
+columns. Offsets start at zero and end at the packed vector length.
+
+For applications that expose their block operations through RK's
+callable hooks, the expression for a local gather is
+`z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
+for each cell and `g` is the index record. RK checks each local position
+against that block's length. Rebind to check each new data set.
+
+Use `a .+ w .* z[g]` inside a cell with shared or per-cell real
+scalars. RK reads each per-cell value at `g.cells`. A ragged
+column must match each cell's length. A pointwise plate can also
+sum the entries within each cell.
+
+For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
+`length.(shapes)` as a column of nonnegative integers in the target.
+These zeros describe the ranks. Each selected block must hold one
+value. An application whose callable returns the first element for
+`Tuple{}` and the vector for `Tuple{Int}` can use
+`ReactiveKernels._FlatPPL.cell_block` in its callable hook.
+
+Within a cell, `a .* exp.(b)` can precede a local gather. The selected
+vectors must have the same length within that cell. Their block numbers
+and offsets can differ. The result uses the same local positions in
+each vector and preserves repeated positions. When indexing whole cells
+of this result, keep every cell in order.
