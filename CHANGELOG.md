@@ -22,6 +22,18 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.220
+
+- `ReactiveKernels.js_source` translates a prepared kernel whose plate is
+  split by a condition on bound data. It raised `JSEmissionError` (`getindex`
+  of a `Base.RefValue{Int64}`), so whether a kernel had a JavaScript module
+  depended on the values bound: with the default `branch_arms = :taken`, one
+  whose rows took both arms had none.
+- `js_source` translates `vcat` of numbers and vectors whose element types
+  differ, such as `[x; 1]` for a `Vector{Float64}`, promoting them as Julia
+  does. An integer literal converted to `Float64` (`limit::Float64 = 2`) no
+  longer leaves its value out of the module.
+
 ## 0.2.219
 
 - The prepared type no longer depends on which rows of the bound data a
