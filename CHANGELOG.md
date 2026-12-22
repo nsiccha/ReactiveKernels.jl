@@ -22,6 +22,14 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.226
+
+- With `branch_arms = :all`, the prepared Enzyme gradient keeps the same
+  type when a summed plate gains its first row or rows start taking a
+  different arm. Each binding uses generated reverse sweeps only for
+  schedules checked at its own exemplar. Other calls use ordinary Enzyme
+  differentiation, including a later call to a previously empty plate.
+
 ## 0.2.225
 
 - `prepare_nonallocating` reuses every array a `@traceable` helper makes with

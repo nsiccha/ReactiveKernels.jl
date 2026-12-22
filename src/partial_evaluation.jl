@@ -4029,8 +4029,10 @@ end
 _prepare_nonallocating_rebinding(@nospecialize(k::PreparedKernel), p::Plan, cache_apply;
                                  have_types = nothing, exact_signature::Bool = false,
                                  passes = ()) =
-    _prepare_nonallocating_shared(getfield(k, :rebinding), p, cache_apply; have_types,
-                                  exact_signature, passes)
+    _with_branch_arms(_has_all_arm_plates(getfield(k, :ast)) ? :all : nothing) do
+        _prepare_nonallocating_shared(getfield(k, :rebinding), p, cache_apply; have_types,
+                                      exact_signature, passes)
+    end
 
 # The non-allocating program of `p`, shared through `vectorizations` (a bound
 # template's `_BoundVectorizations`) with the template's other bindings, or
