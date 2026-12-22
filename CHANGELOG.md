@@ -22,6 +22,12 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.232
+
+- `flatppl_source` now uses a package's `_flatppl_function_call` translation
+  for scalar helpers inside broadcasts. For `f.(x)`, the hook receives a
+  scalar argument even when `f(x)` has a separate whole-vector translation.
+
 ## 0.2.231
 
 - `flatppl_source` translates a scan seeded by a real vector. It checks

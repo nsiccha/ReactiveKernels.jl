@@ -163,7 +163,7 @@ module FlatPPLMoreTests
 
 using Test
 import ReactiveKernels as RK
-using ReactiveKernels: @kernel
+using ReactiveKernels: @kernel, plate
 
 @kernel affine_pair(a, b, x) = begin
     pair = (a, b)
@@ -196,6 +196,49 @@ function RK._flatppl_function_call(ctx, ::typeof(require_scalar), args)
     throw(ArgumentError(string(message)))
 end
 @kernel number(x) = y = require_scalar(x, :scalar_required)
+
+# The whole-vector method is a reduction. Its translation would be wrong
+# inside a broadcast, where the package's scalar method applies instead.
+link(x::AbstractVector) = sum(x)
+link(x::Float64) = x >= 0 ? inv(1 + exp(-x)) : exp(x) / (1 + exp(x))
+link(x::Int) = x
+function RK._flatppl_function_call(ctx, ::typeof(link), args)
+    x = only(args)
+    x isa RK._FlatPPL.Term && x.element === Float64 && !x.mapped || return nothing
+    x.n === nothing && return RK._FlatPPL.Term("invlogit($x)", Float64)
+    RK._FlatPPL.Term("sum($x)", Float64)
+end
+@kernel direct_link(x) = y = link(x)
+@kernel dotted_link(x) = y = link.(x)
+@kernel shifted_link(x, a) = y = a .+ link.(x)
+@kernel cell_link(x) = begin
+    y = plate(x) do v
+        link.(v)
+    end
+end
+
+@testset "Package translations use scalar arguments in a broadcast" begin
+    emit(k, x) = RK.flatppl_source(k, (; x))
+    x = [-1000.0, 0.0, 1000.0]
+    @test emit(direct_link, x).text == "kernel(port1) = sum(port1)"
+    @test emit(direct_link, 0.5).text == "kernel(port1) = invlogit(port1)"
+    src = emit(dotted_link, x)
+    @test src.text == "kernel_helper1(arg1) = invlogit(arg1)\nkernel(port1) = kernel_helper1.(port1)"
+    @test src.text == emit(cell_link, x).text
+    @test endswith(emit(dotted_link, 0.5).text, "kernel_helper1(port1)")
+    @test RK.prepare(dotted_link)(x) == [0.0, 0.5, 1.0]
+    for n in (1, 3, 5001)
+        rebound = emit(dotted_link, zeros(n))
+        @test rebound.dims == (n,)
+        @test rebound.text == src.text
+    end
+    shifted = RK.flatppl_source(shifted_link, (; x, a=0.5))
+    @test endswith(shifted.text, "(port2 .+ kernel_helper1.(port1))")
+    @test shifted.dims == (3,)
+    @test_throws "unequal vector lengths" RK.flatppl_source(shifted_link, (; x, a=zeros(2)))
+    # Returning nothing leaves the Int method to the ordinary source reader.
+    @test emit(dotted_link, [1, 2]).text == "kernel(port1) = port1"
+end
 
 @testset "Structural tuples, whole-array helpers and matrix products" begin
     x = sin.(1:3)

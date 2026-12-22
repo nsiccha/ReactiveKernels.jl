@@ -101,9 +101,10 @@ An elementwise plate can mix input and reshaped matrices. Both axes
 must match, including singleton dimensions. A vector of equal length
 has a different axis and cannot be paired directly.
 
-RK selects the Julia helper method for the whole array in a call
-and for its elements in a broadcast. For `Float64`, `float(x)` preserves
-the value. Use `x^2` for scalar squares and `x .^ 2` for vectors.
+For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
+scalar method, including package translations through `_flatppl_function_call`.
+For `Float64`, `float(x)` preserves the value. Square scalars with `x^2`
+and vectors with `x .^ 2`.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
 one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
