@@ -54,9 +54,10 @@ again = ReactiveKernels.flatppl_source(plan(lookup), other; name=:predict)
 again.dims
 ```
 
-For a real matrix times a vector, supply a nonempty `Matrix{Float64}`
-and a `Vector{Float64}` with one entry per column. RK keeps the matrix
-product in the target. JSON matrix data must be nested by row.
+Supply a nonempty `Matrix{Float64}`, nested by row in JSON. RK retains
+matrix-vector products with a `Vector{Float64}` of matching length.
+Use `sum(A; dims=2)` with a literal axis for a
+one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
 
 Read a matrix dimension with `size(A, d)`, where `d` is 1 or 2.
 For example, `(b * sqrt(2pi)) ^ (size(A, 2) / 2)` uses the current
@@ -119,7 +120,7 @@ in the program's `bound` record.
 The emitter can follow a prepared kernel with a retained plan and a
 single output. It supports scalar arithmetic, broadcasts, vector sums,
 elementwise plates and scalar scans whose output equals the next state.
-Products of several real factors preserve their order. A scalar
+Multi-argument `+` and `*` preserve real argument order. A scalar
 expression can use `<=`, Boolean `&` and eager `ifelse` on real values.
 For example, a guard inside an exponential must still select a valid
 argument before the exponential is evaluated.
@@ -170,13 +171,12 @@ these operations preserves the zero used to pad an empty cell. An
 operation such as `exp.(xs)` would turn that zero into one, so RK
 rejects it.
 
-## Gather local positions from packed vectors
+## Gather positions from shared or packed vectors
 
-Each cell can have a different number of rows. Suppose two cells use
-positions `[[2, 1, 2], [1]]` in their respective vectors. For a plan
-that selects one contiguous block per cell, pass the original integer
-vectors to `flatppl_source`. Bind the resulting argument with the same
-packing function used for real data.
+Pass the original integer vectors to `flatppl_source` and pack them
+with `flatppl_segments`. Each cell can read `z[g]` with its index vector
+`g` into a shared real vector `z`, or index its own contiguous block.
+The result is one vector in cell order and preserves repeated positions.
 
 ```@example flatppl
 indices = ReactiveKernels.flatppl_segments([[2, 1, 2], [1]])
@@ -196,8 +196,7 @@ callable hooks, the expression for a local gather is
 `z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
 for each cell and `g` is the index record. RK checks each local position
 against that block's length. A per-row addition requires matching
-cell lengths. The result is a single vector in cell order, so repeated
-positions stay repeated. A pointwise plate can also read a scalar per
+cell lengths. A pointwise plate can also read a scalar per
 cell and sum the results within each cell. Rebind for every data set
 to check the shapes, ordering and local indices again.
 

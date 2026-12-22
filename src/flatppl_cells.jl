@@ -138,6 +138,13 @@ function read_index(ctx, x, i)
         !x.mapped && i isa Term && i.mapped &&
             bound_indices(ctx, i) == Base.OneTo(x.n) || unsupported("ragged gather needs cell order")
         return x isa CellInput ? map_cells(x,true) : mapped(x,true)
+    elseif x isa Term && i isa CellInput{Vector{Int}}
+        # A shared vector has a single index space across all cells.
+        !x.mapped && x.element === Float64 && x.n !== nothing && i.mapped ||
+            unsupported("expected a shared real vector and cell indices")
+        all(group -> all(j -> 1 <= j <= x.n, group), i.data) ||
+            unsupported("index outside shared vector")
+        return CellValues("$x[$i.values]", i, i.n, true)
     elseif x isa BlockMap && i isa CellInput{Vector{Int}}
         x.mapped && i.mapped && x.n == i.n || unsupported("incompatible cell axes")
         n = sum(length, i.data)

@@ -506,9 +506,9 @@ function scalar!(ctx, f, args)
     if f === float && length(args) == 1 && only(args).element === Float64
         return Term(only(args).code, Float64, n)
     end
-    if f === (*) && length(args) > 2 && all(x -> x.element === Float64, args)
-        # Julia multiplies three or more real scalars from the left.
-        return foldl((a,b) -> scalar!(ctx, *, (a,b)), args)
+    if (f === (+) || f === (*)) && length(args) > 2 && all(x -> x.element === Float64, args)
+        # Keep Julia's left-to-right order, including in a broadcast or plate.
+        return foldl((a,b) -> scalar!(ctx, f, (a,b)), args)
     end
     # Only translate eager scalar operations present in the input graph.
     # A _KernelBranch still requires lazy control flow.
@@ -722,6 +722,18 @@ function expr!(ctx, ex, env, mod, captures)
         return read_index(ctx, lower.(ex.args)...)
     elseif Meta.isexpr(ex, :call)
         f = lower(first(ex.args))
+        if f === sum && length(ex.args) == 3 && Meta.isexpr(ex.args[2], :parameters, 1)
+            kw = only(ex.args[2].args)
+            Meta.isexpr(kw, :kw, 2) && kw.args[1] === :dims && kw.args[2] === 2 ||
+                unsupported("expected literal dims=2 for matrix row sums")
+            x = lower(ex.args[3])
+            x isa MatrixTerm || unsupported("expected a matrix for row sums")
+            # Reduce across columns without emitting a term per column.
+            # Julia retains the singleton axis until a caller uses vec.
+            values = Term("($x * ones(sizeof($x)[2]))", Float64, x.rows)
+            rows = Term("sizeof($x)[1]", Int, nothing, (x.rows, x.rows))
+            return stack_columns(values, rows, x.rows, 1, Matrix{Float64})
+        end
         dotted = f === RK._native_broadcasted && dotted_square(ex.args)
         if dotted || (f === (^) && length(ex.args) == 3 && ex.args[3] === 2) ||
            (f === Base.literal_pow && length(ex.args) == 4 &&

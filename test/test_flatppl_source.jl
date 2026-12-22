@@ -1188,3 +1188,106 @@ end
 end
 
 end
+
+module FlatPPLRowSumTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel sums(A) = y = sum(A; dims=2)
+@kernel rows(A) = y = vec(sum(A; dims=2))
+@kernel scaled(A, rho) = y = rho^2 .* vec(sum(A, dims=2))
+@kernel cols(A) = y = sum(A; dims=1)
+@kernel other_axis(A,d) = y = sum(A; dims=d)
+@kernel with_init(A) = y = sum(A; dims=2, init=1.0)
+@kernel several(a,b,c,d) = y = a + b + c + d
+@kernel together(a,b,c,d) = y = a .+ b .+ c .+ d
+@kernel add_cells(a,b,c) = begin
+    y = plate(a,b,c) do x,u,v
+        x + u + v
+    end
+end
+@kernel picked(z, groups) = begin
+    y = plate(groups) do g
+        z[g]
+    end
+end
+@kernel totals(z, groups) = begin
+    y = plate(groups) do g
+        sum(z[g])
+    end
+end
+@kernel by_order(z, groups, ord) = begin
+    y = plate(ord) do i
+        z[groups[i]]
+    end
+end
+
+emit(spec, data) = RK.flatppl_source(spec, data; want=:y, name=:predict)
+
+@testset "Matrix row sums retain their axis until vec" begin
+    A = [1.0 2.0; -3.0 5.0; 7.0 -3.0]
+    m, v = emit(sums, (; A)), emit(rows, (; A))
+    @test v.text == "predict(port1) = (port1 * ones(sizeof(port1)[2]))"
+    @test occursin("colstack(splitblocks(", m.text)
+    @test RK.prepare(sums)(A) == reshape([3.0,2.0,4.0], 3, 1)
+    @test RK.prepare(rows)(A) == [3.0,2.0,4.0]
+    @test occursin("((port2 * port2) .* (port1 * ones(sizeof(port1)[2])))",
+                   emit(scaled, (; A, rho=.3)).text)
+    for (n,k) in ((1,1), (4,1), (1,9), (17,5), (7,901))
+        data = (A=ones(n,k),)
+        @test emit(sums, data).text == m.text
+        @test emit(sums, data).dims == (n,1)
+        @test emit(rows, data).text == v.text
+        @test emit(rows, data).dims == (n,)
+    end
+    @test_throws ArgumentError emit(cols, (; A))
+    @test_throws ArgumentError emit(other_axis, (; A, d=2))
+    @test_throws ArgumentError emit(with_init, (; A))
+    @test_throws ArgumentError emit(rows, (A=ones(4),))
+    @test_throws ArgumentError emit(rows, (A=zeros(3,0),))
+end
+
+@testset "Real addition in argument order" begin
+    data = (; a=1e16, b=-1e16, c=1.0, d=2.0)
+    @test RK.prepare(several)(values(data)...) == 3.0
+    @test endswith(emit(several, data).text, "(((port1 + port2) + port3) + port4)")
+    for n in (1, 12, 901)
+        a,b,c = ones(n), zeros(n), fill(2.0, n)
+        x = emit(together, (; a,b,c,d=.75))
+        @test endswith(x.text, "(((port1 .+ port2) .+ port3) .+ port4)")
+        @test x.dims == (n,)
+        @test endswith(emit(add_cells, (; a,b,c)).text, "((port1 .+ port2) .+ port3)")
+    end
+    @test_throws "unequal vector lengths" emit(together, (a=ones(2), b=1., c=ones(3), d=.2))
+    @test_throws ArgumentError emit(several, (; data..., c=1))
+end
+
+@testset "Cells gather from a shared real vector" begin
+    z = [0.2,0.5,-0.7,1.3,1.1,-0.2]
+    groups = [[2,4],[1],[3,5,6]]
+    src = emit(picked, (; z,groups))
+    @test src.text == "predict(port1, port2) = port1[port2.values]"
+    @test emit(by_order, (; z,groups,ord=[1,2,3])).text ==
+          "predict(port1, port2, port3) = port1[port2.values]"
+    sums = emit(totals, (; z,groups))
+    @test count("scan(", sums.text) == 1
+    @test occursin("values = port1[port2.values]", sums.text)
+    for g in (groups, [[4,4,2],[6],[6,1,6],[1,1]], [[3]], [fill(2, 300), [4]])
+        d = (; z, groups=g)
+        @test emit(picked, d).text == src.text
+        @test emit(picked, d).dims == (sum(length, g),)
+        @test emit(totals, d).text == sums.text
+        @test emit(totals, d).dims == (length(g),)
+        @test RK.prepare(totals)(z,g) ≈ [sum(z[idx]) for idx in g]
+    end
+    for g in ([[1],[0,2]], [[7],[1]], [[1],Int[]])
+        @test_throws ArgumentError emit(picked, (; z,groups=g))
+    end
+    @test_throws "ragged gather needs cell order" emit(by_order, (; z,groups,ord=[2,1,3]))
+    @test_throws ArgumentError emit(picked, (; z=1.0, groups))
+    @test_throws ArgumentError emit(picked, (; z=[1,2,3,4,5,6], groups))
+end
+
+end

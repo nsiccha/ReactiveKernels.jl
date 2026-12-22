@@ -22,6 +22,13 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.221
+
+- FlatPPL preserves the single column of `sum(A; dims=2)` and
+  supports `vec` of that result. Real addition accepts more than two
+  arguments. A plate can gather from a shared real vector with one
+  nonempty index vector per cell.
+
 ## 0.2.220
 
 - `ReactiveKernels.js_source` translates a prepared kernel whose plate is
