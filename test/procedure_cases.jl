@@ -71,7 +71,7 @@ const PROCEDURE_CASES = let
     gradient = open_call(:gradient, (V,), Float64, V)
     kick = open_call(:kick, (V, V, Float64), V)
     drift = open_call(:drift, (V, V, Float64), V)
-    zero_columns = open_call(:zero_columns, (V, Int), M)
+    zero_columns = External(:zero_columns; inputs = (V, Int), outputs = (M,), sizes = 2)
     scale_index = open_call(:scale_index, (V, Int), V)
 
     negative = ErrorSite(:argument, "repeat count must be nonnegative")
