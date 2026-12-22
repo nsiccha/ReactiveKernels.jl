@@ -27,9 +27,13 @@ are recorded in the git history only.
 - A solve with a triangular matrix allocates nothing once a
   `prepare_nonallocating` kernel is warm: `L \ z`, `transpose(L) \ z`,
   `L' \ z`, `X / L` and the same inside a larger expression, for a lower or
-  upper matrix over dense storage. `L \ z` copied and `lu`-factored the
-  triangular matrix on every call, and Enzyme could not differentiate that
-  factorization. The other forms allocated their result.
+  upper matrix over dense storage.
+- `L \ z` as a statement of its own in such a kernel gives the values of the
+  ordinary kernel. It copied and `lu`-factored the triangular matrix on every
+  call. Where `lu` exchanges rows, because entries below the diagonal are larger
+  than those on it, the result lost accuracy: a relative error of 2e-3 instead
+  of 4e-16 for one 20 × 20 matrix. Enzyme could not differentiate that
+  factorization.
 - Any `\` or `/` in a `prepare_nonallocating` or
   `prepare_reactive_nonallocating` kernel accepts operands of a new size, as
   other operations do. A solve that was a statement of its own raised a

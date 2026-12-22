@@ -30,6 +30,12 @@ end
     lower = rk_cholesky_lower(metric)
     result = 2.0 .* (z / transpose(lower))
 end
+@kernel wrapped_lower(entries, z) = begin
+    result = LowerTriangular(entries) \ z
+end
+@kernel given_lower(lower, z) = begin
+    result = lower \ z
+end
 @kernel dense(metric, z) = begin
     result = metric \ z
 end
@@ -137,6 +143,21 @@ end
             expected = thrown(() -> M \ r)
             @test expected isa Exception
             @test thrown(() -> triangular_apply!(similar(r), \, M, r)) == expected
+        end
+    end
+
+    # `lu` exchanges the rows of this matrix, which cost the solve 13 digits.
+    @testset "large entries below the diagonal" begin
+        entries = [i == j ? 0.1 : sin(i + 2j) for i in 1:20, j in 1:20]
+        lower, z = LowerTriangular(entries), triangular_vector(20)
+        exact = LowerTriangular(big.(entries)) \ big.(z)
+        for (spec, matrix, name) in ((TSF.wrapped_lower, entries, :entries),
+                                     (TSF.given_lower, lower, :lower))
+            plain = prepare(spec; have = (name, :z), want = :result)
+            k = prepare_nonallocating(plain, matrix, z)
+            k(matrix, z)
+            @test k(matrix, z) == plain(matrix, z) == lower \ z
+            @test k(matrix, z) ≈ exact rtol = 1e-12
         end
     end
 
