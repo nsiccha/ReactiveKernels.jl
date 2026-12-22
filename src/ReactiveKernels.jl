@@ -120,6 +120,7 @@ include("vector_log.jl")
 include("vector_cells.jl")
 include("numerical_failure.jl")
 include("cholesky.jl")
+include("dense_factorizations.jl")
 include("gaussian_projection.jl")
 include("matvec_rule.jl")
 include("native_ode.jl")
@@ -207,6 +208,7 @@ export rk_expm, rk_symmetric_eigvals, rk_symmetric_eigvecs
 export rk_affine_logistic
 export rk_log1pexp, rk_log1pexp_nonpositive, rk_expm1, rk_logbesselix
 export rk_cholesky_lower, rk_try_cholesky_lower, rk_try_triangular_solve
+export rk_try_symmetric_eigen, rk_try_qr
 export rk_ode_bdf_tol, rk_ode_rk45_tol
 export random_fold, random_uniform, random_normal, random_bool, random_index,
     random_uniforms, random_normals, random_gamma, random_gammas

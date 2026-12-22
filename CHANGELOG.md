@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.255
+## 0.2.256
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -99,6 +99,19 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.255
+
+- `rk_try_symmetric_eigen(A)` and `rk_try_qr(A)` give the eigenvectors of a
+  symmetric matrix and the thin QR factorization with one stated order and
+  sign, the same in native Julia, `jax_source`, the portable `cpp_source`
+  runtime and WebAssembly. An infinite or NaN entry gives `ok = false` and NaN
+  factors instead of an error
+  ([guide](docs/src/dense-linear-algebra.md#eigenvectors-and-qr-with-stated-signs)).
+  Native Enzyme has no rule for either LAPACK routine and raises an error.
+- `qr` in `cpp_source` factors columns whose squares overflow or underflow, as
+  native Julia does. Entries near `1e200` gave NaN there, and entries near
+  `1e-200` gave factors whose product was not the matrix.
 
 ## 0.2.254
 
