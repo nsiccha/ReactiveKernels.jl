@@ -170,6 +170,8 @@ include("js_records.jl")
 include("js_complex.jl")
 include("cpp.jl")
 include("flatppl.jl")
+include("procedures.jl")
+include("procedure_kernels.jl")
 
 export Value, Recipe, Graph, Plan, PreparedKernel, PreparedADKernel, PreparedADPullback, ReplicatedKernel, NonAllocatingKernel, PlanningError
 export TypeInstabilityError, DerivativeAllocationError
@@ -218,6 +220,7 @@ export cpp_source, cpp_header, CppEmissionError, cpp_entry, CppEntry, cpp_data_s
     cpp_r_registration, cpp_wasm_bindings
 export DAGVisualization, visualize, dot_source, save_visualization
 export recipe_kind, recipe_inventory
+export KernelCallee
 # Reactive layer
 export ReactiveState, set!, get!, freeze!, unfreeze!, checkpoint, materialize!
 export ReactiveProgram, CompiledReactiveState, ReactiveValue

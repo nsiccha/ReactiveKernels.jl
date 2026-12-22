@@ -68,7 +68,9 @@ _mapped_store!(out::AbstractVector, r, j) = (out[j] = r; nothing)
 _mapped_store!(out::AbstractArray, r::AbstractArray, j) = (copyto!(selectdim(out, ndims(out), j), r); nothing)
 _mapped_store!(out::Tuple, r::Tuple, j) = (map((o, x) -> _mapped_store!(o, x, j), out, r); nothing)
 
-function (m::MappedFunction)(args...)
+# The number of arguments is a parameter so that Julia compiles the method for
+# the argument types; a plain `args...` gives one version for all of them.
+function (m::MappedFunction)(args::Vararg{Any,N}) where {N}
     n = _mapped_count(map(_mapped_length, args, m.mapped))
     n >= 1 || throw(exception(MAPPED_EMPTY))
     out = _mapped_start(m.f(map((a, flag) -> _mapped_argument(a, flag, 1), args, m.mapped)...), n)

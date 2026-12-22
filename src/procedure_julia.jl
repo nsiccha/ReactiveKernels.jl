@@ -3,7 +3,13 @@
 # value; only `ReplaceSlice(…; in_place = true)` writes existing storage.
 # The walk is the shared one (`procedure_statements.jl`); this file is syntax.
 
-struct JuliaTarget <: StatementTarget end
+# `callee` gives the expression that names callee number `k`; `reserved` holds
+# the identifiers those expressions use.
+struct JuliaTarget{F} <: StatementTarget
+    callee::F
+    reserved::Vector{Symbol}
+end
+JuliaTarget() = JuliaTarget(k -> Expr(:ref, :callees, k), [:callees])
 
 _base(name::Symbol) = GlobalRef(Base, name)
 _call(f::Symbol, args...) = Expr(:call, _base(f), args...)
@@ -20,7 +26,7 @@ function spelling(::JuliaTarget, name::Symbol)
     occursin(r"^[A-Za-z][A-Za-z0-9_]*$", text) && !(name in _JULIA_KEYWORDS) && return name
     Symbol("v_", replace(text, r"[^A-Za-z0-9_]" => "_"))
 end
-reserved_names(::JuliaTarget) = (:callees,)
+reserved_names(t::JuliaTarget) = t.reserved
 
 variable(::JuliaTarget, identifier::Symbol, @nospecialize(T)) = identifier
 temporary(::JuliaTarget, k::Int, @nospecialize(T)) = Symbol("_t", k)
@@ -37,8 +43,7 @@ successor(::JuliaTarget, x, @nospecialize(T)) = _call(:+, x, one(T))
 fits(::JuliaTarget, array, @nospecialize(T), value, dimension::Int) = ndims(T) == 2 ?
     _call(:(==), _call(:length, value), _call(:size, array, 3 - dimension)) :
     Expr(:call, GlobalRef(@__MODULE__, :slice_fits), array, value, Val(dimension))
-call_of(::JuliaTarget, position::Int, ::Callee, arguments) =
-    Expr(:call, Expr(:ref, :callees, position), arguments...)
+call_of(t::JuliaTarget, position::Int, ::Callee, arguments) = Expr(:call, t.callee(position), arguments...)
 # `array[…, position, …]` with every other axis whole.
 _julia_slice(array, position, dimension, rank) =
     Expr(:ref, array, (d == dimension ? position : _base(:(:)) for d in 1:rank)...)
@@ -93,13 +98,18 @@ in ordinary array code. `callees` is the tuple [`callables`](@ref) gives. A
 failing check throws the exception of its [`ErrorSite`](@ref).
 """
 function julia_function(p::Procedure)
-    w = statements(JuliaTarget(), p)
-    body = Expr(:block, w.body...)
+    arguments, body, result = julia_parts(JuliaTarget(), p)
+    push!(body, Expr(:return, result))
+    Expr(:function, Expr(:tuple, :callees, arguments...), Expr(:block, body...))
+end
+
+# The typed arguments, the statements and the result expression.
+function julia_parts(target::JuliaTarget, p::Procedure)
+    w = statements(target, p)
     locals = [w.names[v.name] for v in p.variables if !(v.name in p.inputs)]
-    isempty(locals) || pushfirst!(body.args, Expr(:local, locals...))
+    body = Any[w.body...]
+    isempty(locals) || pushfirst!(body, Expr(:local, locals...))
     result = length(p.outputs) == 1 ? w.names[only(p.outputs)] :
         Expr(:tuple, Expr(:parameters, (Expr(:kw, f, w.names[n]) for (f, n) in zip(p.output_names, p.outputs))...))
-    push!(body.args, Expr(:return, result))
-    arguments = (Expr(:(::), w.names[n], type_of(p, n)) for n in p.inputs)
-    Expr(:function, Expr(:tuple, :callees, arguments...), body)
+    Any[Expr(:(::), w.names[n], type_of(p, n)) for n in p.inputs], body, result
 end
