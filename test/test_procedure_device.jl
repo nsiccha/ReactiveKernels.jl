@@ -122,8 +122,8 @@ end
     number(arguments...) = (r = device_run(p, arguments, e); r.number == 0 ? nothing : error_sites(p)[r.number])
     @test number(m, [1.0, 2.0]) == MAPPED_LENGTHS && number(zeros(2, 0), Float64[]) == MAPPED_EMPTY
     uneven = Procedure(:uneven; inputs = [:m => M, :k => Vector{Int}], outputs = :part, body = [Call(:part, Mapped(f(start); mapped = (true, true)), (:m, :k))])
-    @test device_run(uneven, (m, [2, 2, 2]), (m,)).results == (m,)
-    @test error_sites(uneven)[device_run(uneven, (m, [2, 1, 2]), (m,)).number] == MAPPED_RESULTS
+    @test device_run(uneven, (m, [2, 2, 2]), m).results == (m,)
+    @test error_sites(uneven)[device_run(uneven, (m, [2, 1, 2]), m).number] == MAPPED_RESULTS
 
     q = Procedure(:tuples; inputs = [:x => V, :n => Int], outputs = (:y, :x), body = [Call(:ab, f(both), :x), Copy(:kept, :ab),
         Repeat(:n, [Call(:ab, f(swapped), :ab), Copy(:ab, :ab)]), Call(:a, f(first_of), :ab), Call(:b, f(first_of), :kept), Call(:y, FunctionCallee(:add, (a, b) -> a .+ b), (:a, :b))])
@@ -197,7 +197,7 @@ end
     a, x = [1.0 2.0; 3.0 4.0], [1.0, -1.0]
     enough = last(only(filter(n -> first(n) === Float64, storage_needed(product, a, x))))
     for entries in 0:enough
-        r = device_run(product, (a, x), (a * (a * x),); entries)
+        r = device_run(product, (a, x), a * (a * x); entries)
         @test entries == enough ? (r.number == 0 && r.results[1] == a * (a * x)) : (r.number != 0 && iszero(r.results[1]))
     end
     # More than the first guess of the measurement.

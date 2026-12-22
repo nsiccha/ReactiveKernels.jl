@@ -61,6 +61,6 @@ for (f, side, shift) in ((searchsortedfirst, "left", " + 1"), (searchsortedlast,
         _jax_helper!(ctx, "_rk_order_key", _JAX_ORDER_KEY)
         _jax_typed_result(Int, args, _jax_helper!(ctx, "_rk_search", _JAX_SEARCH) *
             "(" * v.code * ", " * args[2].code * ", " * $(repr(side)) * ", " *
-            _jax_type_value(promote_type(eltype(v.T), args[2].T)).code * ")" * $shift)
+            _jax_dtype(promote_type(eltype(v.T), args[2].T)) * ")" * $shift)
     end
 end

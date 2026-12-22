@@ -10110,6 +10110,9 @@ function _jax_call_positional(ctx::_JaxContext, T::Type, args::Vector{_PyVal})
         v = _jax_elementwise_call(ctx, Complex, args)
         v === nothing || return v
     end
+    # The fields of a record as a tuple: Julia's own `map(f, record)` takes them so.
+    T === Tuple && length(args) == 1 && _jax_is_tuple(_jax_argument_type(only(args))) &&
+        return _jax_call_positional(ctx, tuple, _jax_splat_elements(ctx, only(args)))
     _jax_error("constructing a `", T, "` has no JAX translation", _jax_where(ctx))
 end
 

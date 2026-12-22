@@ -34,22 +34,24 @@ end
     @test occursin("n: int", source.text) && occursin("x: ArrayLike", source.text)
     # A plan's module returns a tuple, and fixes the input the same way.
     planned = jax_source(plan(padded; want = :result); static = :n).text
-    @test occursin("n: int", planned) && occursin("_rk_static(n, \"n\")", planned)
+    @test occursin("n: int", planned) && occursin("_rk_static_input(n, \"n\")", planned)
     # Only what is named is fixed: `m` stays an ordinary number.
     both = jax_source(stored; want = :total, static = :n)
     @test occursin("m: ArrayLike", both.text)
     if rk_jax_available()
         named = jax_source(labelled; want = :result, static = :n, data = (:label,))
-        @test rk_jax_evaluate(named, "kernel", ([1.0, 2.0], "twice", 3); prepare = true).value == [2.0, 4.0, 0.0]
         mktempdir() do dir
             write(joinpath(dir, "padded.py"), source.text)
             write(joinpath(dir, "stored.py"), both.text)
+            write(joinpath(dir, "labelled.py"), named.text)
             write(joinpath(dir, "check.py"), """
 import jax, jax.numpy as jnp, numpy as np
 from padded import kernel
 from stored import kernel as total
+import labelled
 x = jnp.array([1.0, 2.0])
 assert kernel(x, 4).tolist() == [1.0, 2.0, 0.0, 0.0]
+assert labelled.kernel(x, n=3, **labelled.prepare_data("twice")).tolist() == [2.0, 4.0, 0.0]
 assert jax.jit(kernel, static_argnames=("n",))(x, 3).tolist() == [1.0, 2.0, 0.0]
 assert jax.jit(lambda x: kernel(x, np.int64(5)))(x).shape == (5,)
 assert jax.vmap(lambda x: kernel(x, 3))(jnp.ones((7, 2))).shape == (7, 3)

@@ -2776,6 +2776,10 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     rewritten_ex = Expr(ex.head, rewritten...)
     ex.head in (:if, :elseif) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
         (rewritten_ex = _kernel_plain_results(rewritten_ex))
+    # A local declared as a tuple holds a called kernel's results as one, as a
+    # value of the kernel does.
+    Meta.isexpr(ex, :(=), 2) && Meta.isexpr(ex.args[1], :(::), 2) && _kernel_tuple_type(ex.args[1].args[2]) &&
+        (rewritten_ex = Expr(:(=), rewritten_ex.args[1], _kernel_plain_results(rewritten_ex.args[2])))
     elementwise = _kernel_elementwise_child(
         rewritten_ex, mod, locals, nested_specs, scoped, context)
     elementwise === nothing || return elementwise, nothing

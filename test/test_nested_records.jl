@@ -57,9 +57,12 @@ end
 end
 @kernel in_a_loop(x::Float64) = begin
     p = pair(x)
-    y = 0.0
-    for v in p
-        y = 2 * y + v
+    y::Float64 = begin
+        total = 0.0
+        for v in p
+            total = 2 * total + v
+        end
+        total
     end
 end
 # A branch gives one type: a plain tuple where its arms have no names in common.
@@ -95,7 +98,19 @@ end
     end
 end
 const X = [1.0 2.0 -1.0; 0.5 4.0 3.0]
-const CASES = (; around = (around, (1.0,), 107.0), by_name = (by_name, (3.0,), 26.0), in_place_of_a_name = (in_place_of_a_name, (3.0,), 2.0),
+# A local declared as a tuple, in a block, a loop and a branch.
+@kernel tuple_locals(x::Float64) = begin
+    y::Float64 = begin
+        p::Tuple{Float64,Float64} = pair(x)
+        total = p[1] - p[2]
+        for i in 1:2
+            q::NTuple{2,Float64} = x > 0 ? pair(x + i) : pair(x)
+            total += q[1] * q[2]
+        end
+        total
+    end
+end
+const CASES = (; tuple_locals = (tuple_locals, (3.0,), 80.0 + 150.0 - 5.0), around = (around, (1.0,), 107.0), by_name = (by_name, (3.0,), 26.0), in_place_of_a_name = (in_place_of_a_name, (3.0,), 2.0),
     by_property = (by_property, (3.0,), -3.0), of_columns = (of_columns, (X, 2.0), 2 * sum(X) + 1.0),
     of_values = (of_values, ([1.0, 2.0, 3.0],), 23.0), of_no_values = (of_values, (Float64[],), 0.0),
     in_an_arm = (in_an_arm, (3.0,), 9.0), in_a_loop = (in_a_loop, (3.0,), 17.0),
@@ -182,7 +197,7 @@ end
 
 @testset "in C++" begin
     scalars = filter(((name, case),) -> case[2] isa Tuple{Float64}, collect(pairs(CASES)))
-    @test length(scalars) == 10
+    @test length(scalars) == 11
     sources = [cpp_source(spec; want = :y, name, runtime = :portable) for (name, (spec, _, _)) in scalars]
     @test occursin("of_columns", cpp_source(of_columns; want = :y, name = :of_columns, runtime = :portable))
     @test occursin("in_cells", cpp_source(in_cells; want = :y, name = :in_cells, runtime = :portable))

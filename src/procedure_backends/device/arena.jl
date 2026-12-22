@@ -475,11 +475,11 @@ end
 # --- slices -------------------------------------------------------------------------
 
 # The entries of an array from `before + 1` on.
-struct Block{A<:AbstractArray}
+struct Stretch{A<:AbstractArray}
     array::A
     before::Int
 end
-@inline _read(b::Block, i::Int) = _read(b.array, b.before + i)
+@inline _read(b::Stretch, i::Int) = _read(b.array, b.before + i)
 
 @inline read_slice(a, position::OtherInteger, dimension::Val) = read_slice(a, position % Int, dimension)
 @inline write_slice!(a, position::OtherInteger, value, dimension::Val) = write_slice!(a, position % Int, value, dimension)
@@ -489,7 +489,7 @@ end
     if D == N
         # Along the last axis a slice is one block of neighbours.
         1 <= position <= size(a, N) || (fail!(a.arena, OUT_OF_RANGE); return fill!(out, zero(T)))
-        return _store_each!(out, Block(a, (position - 1) * length(out)))
+        return _store_each!(out, Stretch(a, (position - 1) * length(out)))
     end
     i = 0
     for index in CartesianIndices(out.dims)

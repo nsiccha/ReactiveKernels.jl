@@ -52,7 +52,7 @@ const COLUMNS = Procedure(:columns; inputs = [:q => M, :precision => V], outputs
     @test_throws "has bound data" jax_source(bound)
     # A batch whose map is all that can fail returns the error value first, and says so.
     batch = jax_source(batched(CHECKED))
-    @test first.(only(batch.functions).outputs) == ["error", "y_all"]
+    @test first.(only(batch.functions).outputs) == ["error", "y"]
     @test first.(only(jax_source(CHECKED).functions).outputs) == ["y"]
     if rk_jax_available()
         mktempdir() do dir
@@ -68,7 +68,7 @@ from opened import climb_open
 from supplied import climb_open as climb_supplied
 from checked import checked
 from columns import columns
-from batch import checked as batch
+from batch import checked_batched as batch
 
 def target(q, precision):
     gradient = -precision * q
