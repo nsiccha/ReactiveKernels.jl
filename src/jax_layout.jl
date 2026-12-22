@@ -526,10 +526,33 @@ end
 Base.include_dependency(joinpath(@__DIR__, "jax_bind_gradient.py"))
 const _JAX_BIND_GRADIENT = read(joinpath(@__DIR__, "jax_bind_gradient.py"), String)
 
+# In a `runtime_checks = :checkify` module the binding is the caller whose
+# program receives the checks: it raises on the host, after the call, naming
+# the first failed check of any chain.
+const _JAX_CHECKED_CHAINS = """
+def _rk_checked_chains(gradient, positions):
+    error, result = jax.vmap(checkify.checkify(gradient))(positions)
+    return jnp.any(error.has_error()), error, result
+
+
+def _rk_checked_result(failed, error, result):
+    if failed:
+        error.throw()
+    return result
+"""
+
 function _jax_gradient_binding!(mod, bodies, functions, layout)
     name = _jax_identifier(mod.used, :bind_gradient)
     batch = _jax_param_name(mod.used, :_rk_batched_gradient; stable=false)
+    per_chain = "jax.value_and_grad(lambda p: density(p, **data))"
+    batched, result = "jax.vmap(" * per_chain * ")(positions)", "program(function, positions, device_data)"
+    if _jax_runtime_checks() === :checkify && _jax_checkified(mod)
+        _jax_module_helper!(mod, "_rk_checked_chains", _JAX_CHECKED_CHAINS)
+        batched = "_rk_checked_chains(" * per_chain * ", positions)"
+        result = "_rk_checked_result(*" * result * ")"
+    end
     push!(bodies, rstrip(replace(_JAX_BIND_GRADIENT, "def bind_gradient(" => "def " * name * "(",
+        "_BATCHED_GRADIENT(positions)" => batched, "_BOUND_RESULT" => result,
         "_rk_batched_gradient" => batch,
         "_MEASURE_LAYOUT" => (isnothing(layout) ? "None" : layout.measure),
         "_CONFIRM_LAYOUTS" => (isnothing(layout) ? "None" : layout.confirm),

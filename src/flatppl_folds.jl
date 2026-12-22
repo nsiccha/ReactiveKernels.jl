@@ -1,0 +1,151 @@
+# Julia div truncates toward zero. FlatPPL div floors, so a negative
+# non-integral quotient needs one more unit. Neither operand passes
+# through floating point, even when the quotient is used as an index.
+function quotient!(ctx, a, b, n)
+    a.element === b.element === Int || unsupported("div requires two Int operands")
+    a.bounds !== nothing && b.bounds !== nothing || unsupported("unverified div operands")
+    lo, hi = b.bounds
+    divisors = b.bounds
+    if lo <= 0 <= hi
+        raw = get(ctx.indices, mapped(b, false), nothing)
+        raw === nothing && unsupported("div divisor may be zero")
+        any(iszero, raw) && unsupported("div by zero")
+        # In a signed column the largest magnitudes can occur next to zero.
+        divisors = raw
+    end
+    first(a.bounds) == typemin(Int) && lo <= -1 <= hi && unsupported("div may overflow Int")
+    bounds = extrema(div(i,j) for i in a.bounds for j in divisors)
+    name = "$(ctx.name)_div$(length(ctx.definitions)+1)"
+    push!(ctx.definitions, "$name(a, b) = div(a, b) + " *
+          "ifelse(((a < 0) != (b < 0)) && (mod(a, b) != 0), 1, 0)")
+    dot = n === nothing ? "" : "."
+    Term("$name$dot($a, $b)", Int, n, bounds)
+end
+
+# Check the whole loop produced by _kernel_native_fold_loop. In particular
+# the addend must not refer to an earlier accumulator or shadow a port.
+function fold_sum!(ctx, bindings, body, env, mod, captures)
+    fail() = unsupported("expected an initialized generator sum")
+    Meta.isexpr(bindings, :block, 2) || fail()
+    range, seed = bindings.args
+    loop, result = body.args
+    Meta.isexpr(range, :(=), 2) && Meta.isexpr(seed, :(=), 2) &&
+        Meta.isexpr(loop, :for, 2) || fail()
+    iter, init = range.args[2], seed.args[2]
+    control, block = loop.args
+    Meta.isexpr(control, :(=), 2) && control.args[2] === range.args[1] &&
+        Meta.isexpr(block, :block, 1) || fail()
+    update = only(block.args)
+    counter = control.args[1]
+    names = (counter, result, range.args[1])
+    all(s -> s isa Symbol && !haskey(env,s), names) && allunique(names) || fail()
+    Meta.isexpr(update, :(=), 2) && update.args[1] === seed.args[1] === result || fail()
+    add = update.args[2]
+    Meta.isexpr(add, :call, 3) && add.args[1] === GlobalRef(Base, :add_sum) &&
+        add.args[2] === result && Meta.isexpr(iter, :call, 3) &&
+        iter.args[1] === GlobalRef(Base, :(:)) || fail()
+    term = add.args[3]
+    RK._kernel_mentions_any(term, Set([result, range.args[1]])) && fail()
+    lower(x) = expr!(ctx, x, env, mod, captures)
+    if iter.args[2] === 0
+        init === 0.0 || unsupported("lag sum needs a zero real initializer")
+        return lag_sum!(ctx, lower, counter, iter.args[3], term)
+    end
+    iter.args[2] === 1 || unsupported("expected a sum starting at one")
+    ids, start = lower(iter), lower(init)
+    start isa Term && start.element === Float64 && branch_scalar(start) ||
+        unsupported("sum needs a real scalar initializer")
+
+    # Pass shared arrays intact and each mapped scalar separately. The
+    # accumulator starts at init so that the additions keep Julia's order.
+    vars = sort!([s for s in keys(env) if RK._kernel_mentions_any(term, Set([s]))])
+    args = [env[s] for s in vars]
+    all(x -> x isa Term && x.element in (Int, Float64), args) || unsupported("sum arguments")
+    n = axis(x for x in (start, args...) if x.mapped)
+    inner = local_context(ctx)
+    localenv = Dict{Symbol,Any}(counter => Term("i", Int, nothing, ids.bounds))
+    fields = String[]
+    for (j,s) in enumerate(vars)
+        x = args[j]
+        localenv[s] = x.mapped ? Term("data.v$j", x.element, nothing, x.bounds) :
+                      formal_arg(ctx, inner, x, "data.v$j")
+        push!(fields, "v$j = a$j")
+    end
+    x = expr!(inner, term, localenv, mod, captures)
+    x isa Term && x.n === nothing && x.element === Float64 || unsupported("non-real summand")
+    name = "$(ctx.name)_fold$(length(ctx.definitions)+1)"
+    params = join(["init", "ids", ("a$j" for j in eachindex(vars))...], ", ")
+    data = isempty(fields) ? "0" : "record($(join(fields, ", ")))"
+    push!(ctx.definitions, "$(name)_step(acc, i, data) = acc + $x")
+    push!(ctx.definitions, "$name($params) = scan($(name)_step, init, ids, $data)[lengthof(ids)]")
+    actual(x) = n !== nothing && x.n !== nothing && !x.mapped ? "[$x]" : x.code
+    inputs = join(actual.((start, ids, args...)), ", ")
+    code = n === nothing ? "$name($inputs)" : "broadcast($name, $inputs)"
+    Term(code, Float64, n, nothing, n !== nothing)
+end
+
+# For d = 0:min(D-1,H+t-1) the two branches x[t-d] and past[H+(t-d)]
+# select the same position in the timeline past followed by x. Prove this
+# identity before constructing the window. No branch computes an index
+# into the other array, and an unavailable lag is excluded before multiplying.
+function lag_sum!(ctx, lower, lag, stop, term)
+    fail() = unsupported("unverified lag sum index or range")
+    function pair(ex, op)
+        Meta.isexpr(ex, :call, 3) && ex.args[1] === op || fail()
+        ex.args[2], ex.args[3]
+    end
+    function minus_one(ex)
+        x, one = pair(ex, GlobalRef(Base, :-))
+        one === 1 || fail()
+        x
+    end
+    function vector(ref, index)
+        Meta.isexpr(ref, :ref, 2) && ref.args[1] isa Symbol && ref.args[2] == index || fail()
+        x = lower(ref.args[1])
+        x isa Term && !x.mapped && x.n !== nothing && x.element === Float64 || fail()
+        x
+    end
+    function extent(ex, x)
+        ex isa Symbol || fail()
+        d = lower(ex)
+        d isa Term && d.element === Int && d.n === nothing && d.bounds == (x.n,x.n) ||
+            unsupported("lag sum extent does not match vector length")
+    end
+    plus = GlobalRef(Base, :+)
+    width, available = pair(stop, GlobalRef(Base, :min))
+    weight, value = pair(term, GlobalRef(RK, :_native_mul))
+    w = vector(weight, Expr(:call, plus, lag, 1))
+    extent(minus_one(width), w)
+    cursor = minus_one(available)
+    history = Meta.isexpr(value, :if, 3)
+    h, clock = history ? pair(cursor, plus) : (nothing, cursor)
+    clock isa Symbol && clock !== lag || fail()
+    index = Expr(:call, GlobalRef(Base, :-), clock, lag)
+    if history
+        guard, current, previous = value.args
+        guard == Expr(:call, GlobalRef(Base, :>=), index, 1) || fail()
+        past = vector(previous, Expr(:call, plus, h, index))
+        extent(h, past)
+        value = current
+    end
+    x = vector(value, index)
+    t = lower(clock)
+    t isa Term && t.mapped && t.julia_type <: AbstractUnitRange{Int} &&
+        t.n == x.n && t.bounds == (1, x.n) || fail()
+
+    # Fixed capacity, one slot per weight. Only the occupied slots count.
+    name = "$(ctx.name)_lag$(length(ctx.definitions)+1)"
+    start = "zeros(lengthof($w))"
+    if history
+        rev = "$past[(lengthof($past) + 1) .- indicesof($past)]"
+        start = "cat($rev, $start)[indicesof($w)]"
+    end
+    hlen = history ? "lengthof($past)" : "0"
+    push!(ctx.definitions, "$(name)_sum(mem, w, n) = record(mem = mem, " *
+          "value = sum(ifelse.(indicesof(w) .<= min(lengthof(w), n), w, 0.0) .* mem))")
+    push!(ctx.definitions, "$name(s, i, data) = $(name)_sum(" *
+          "cat([data.x[i]], s.mem)[indicesof(data.w)], data.w, data.h + i)")
+    init = "record(mem = $start, value = 0.0)"
+    data = "record(w = $w, x = $x, h = $hlen)"
+    Term("scan($name, $init, $t, $data).value", Float64, x.n, nothing, true)
+end

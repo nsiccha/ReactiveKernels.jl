@@ -75,31 +75,25 @@ Select one column with `tau[:, k]`, `getindex(tau, :, k)` or
 dispatch. Both `tau[rows, k]` and `tau[r, cols]` preserve order and repeats
 in the one-based indices.
 
-Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
-Supply integers that determine a result length as program dimensions
-known to the FlatPPL compiler, for example `external(posintegers)`
-for `n`. A scalar loaded from JSON need not be known when the compiler
-checks the output shape. A tuple of scalars formed in a kernel can be
-read at literal positions such as `pair[2]`.
-
-For `(offset + 1):(offset + n)` and `start:(start + (n - 1))`, RK
-uses `n` as the length. The offset or start can come from the data.
-RK still validates both endpoints and the one-based index range.
-If the endpoints use different offsets, supply every input to the
-length expression as a program dimension.
+Use `view(x, (offset + 1):(offset + n))` for packed coordinates.
+Both this range and `start:(start + (n - 1))` use `n` as length.
+Offsets can come from data. RK checks both endpoints.
+Supply sizes such as `n` as compiler dimensions (`external(posintegers)`).
+A JSON scalar may leave the output shape unknown.
+For different offsets, supply every length operand as a dimension.
+Read tuples at literal positions such as `pair[2]`.
 
 Use `reshape(v, rows, cols)` to form a matrix from a real vector or
 packed view. For each binding, supply two positive integer dimensions
-whose product equals the vector length. The first `rows` values form
-the first column. Pass the row count as a program dimension when
-querying the matrix itself.
+whose product equals the vector length. Values fill columns in order.
+Pass the row count as a program dimension when querying the matrix.
 
 Scale an input or reshaped matrix with `A .* s` or `s .* A` for a
 `Float64` scalar `s`. Select vector entries explicitly, as in `A .* tau[1]`.
 
 An elementwise plate can mix input and reshaped matrices. Both axes
 must match, including singleton dimensions. A vector of equal length
-has a different axis and cannot be paired directly.
+cannot be paired directly.
 
 For a vector `x`, `f(x)` selects the whole-vector method and `f.(x)` the
 scalar method, including package translations through `_flatppl_function_call`.
@@ -115,12 +109,33 @@ in `bound`, including real captures from `compile_helper`.
 
 ## Iteration and reductions
 
-Prepared kernels require a retained plan and one output. RK supports
-scalar arithmetic, broadcasts, vector sums, elementwise plates and scans.
-Unary `+` preserves reals. Combining an `Int` with a `Float64` through
-`+`, `*` or `Int / Float64` yields a real. Real addends and factors keep their order.
-Use `<=`, Boolean `&` and eager `ifelse` to select a valid real argument
-before exponentiation.
+Retain the plan for prepared kernels. Unary `+` preserves reals.
+Combining `Int` and `Float64` with `+`, `*` or `Int / Float64` yields a real.
+Real sums and products keep their order. Binary `min` takes two
+`Int` or two `Float64` operands. On equal reals it selects the second
+argument, except that negative zero wins over positive zero.
+Use `div(a,b)` on two `Int` operands.
+It truncates toward zero, so `div(-7,3) == -2`. RK rejects possible
+zero divisors and integer overflow.
+
+A real sum over `1:n` with a real initializer retains its accumulation order.
+For weights `w`, use this moving sum with `h=length(past)` and
+`m=length(w)`. Without history, use `x[t-d]` over `0:min(m-1,t-1)`.
+
+```@example flatppl
+@kernel delayed(w, x, past) = begin
+    h = length(past)
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * (t-d >= 1 ? x[t-d] : past[h+(t-d)])
+            for d in 0:min(m-1,h+t-1); init=0.0)
+    end
+end
+data = (w=[0.25, 0.5, 0.25], x=[1.0, 2.0], past=[0.5])
+delayed_src = ReactiveKernels.flatppl_source(delayed, data; want=:y)
+@assert delayed_src.dims == (2,)
+print(delayed_src)
+```
 
 Scans zip equal-length sequences. Start at two for `x[t - 1]`.
 Return the updated scalar. With multiple `Float64` fields, keep seed
@@ -178,8 +193,7 @@ implicit conversions.
 
 ## Guard a density
 
-Keep the support check in the kernel. This exponential log density
-includes zero and returns `-Inf` below zero.
+Keep support checks in the kernel, as in this exponential log density.
 
 ```@example flatppl
 @kernel exponential_score(x, scale) = begin
@@ -193,13 +207,35 @@ print(score)
 In scalar code and plate cells, nest branches and combine flags or
 real comparisons (`<`, `<=`, `>`, `>=`, `==`, `!=`) with `&&`, `||`, `&` or `|`.
 Arms support real arithmetic (`+`, `-`, `*`, `/`, `^2`), `log`, `sqrt`, `exp`,
-`expm1`, `tanh`, `sin`, `cos` and `abs`.
+`expm1`, `tanh`, `sin`, `cos`, `abs` and binary `min`.
 
 FlatPPL evaluates both alternatives of `ifelse`. For `x <= 0 ? -Inf : log(x)`,
 RK gives the unused logarithm a positive input, keeping its derivative
-finite at zero. Supply valid arguments on the selected path. Arms with
-array reads, helper calls or multiple statements remain unsupported,
-as do recursion and empty scans.
+finite at zero. Supply valid arguments on the selected path.
+
+An arm can call a kernel or Julia helper and assign locals first. Assign
+each once and read it only there. RK protects every operation.
+
+```@example flatppl
+@kernel gaussian(x::Float64, mean::Float64, sd::Float64) = begin
+    z::Float64 = (x - mean) / sd
+    value::Float64 = -0.5 * log(2π) - log(sd) - 0.5 * z^2
+    return value
+end
+@kernel pointwise(x, mean, sd) = begin
+    value = plate(x, mean) do xi, mi
+        sd > 0 ? gaussian(xi, mi, sd) : -Inf
+    end
+end
+data = (x=[0.1, 0.2], mean=[0.0, 0.5], sd=0.7)
+guarded = ReactiveKernels.flatppl_source(pointwise, data; name=:guarded)
+@assert guarded.dims == (2,)
+print(guarded)
+```
+
+RK checks the called kernel's argument types for either selection.
+Only the moving sum above recognizes guarded array reads. Recursion and
+empty scans remain unsupported.
 
 ## Sum a vector per cell
 
@@ -227,10 +263,9 @@ nonnegative integers and positive integers, respectively. Start marker
 Regenerate source and packed data together.
 
 The same record works for `sum(xs .* xs)`. A cell can combine values
-from the same vector with `.+`, `.-` or `.*` before summing. Each of
-these operations preserves the zero used to pad an empty cell. An
-operation such as `exp.(xs)` would turn that zero into one, so RK
-rejects it.
+from the same vector with `.+`, `.-` or `.*` before summing. These preserve
+the zero that pads an empty cell. RK rejects `exp.(xs)`, which would turn
+it into one.
 
 ## Gather positions from shared or packed vectors
 

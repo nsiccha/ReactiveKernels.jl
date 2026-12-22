@@ -1871,6 +1871,54 @@ end
 @kernel invalid_read(x, i) = y = i > 0 ? log(x[i]) : -Inf
 @kernel invalid_call(flag, x) = y = flag ? error(x) : x
 
+# A composed kernel is inlined into the arm as a `let` with its argument
+# bindings, its type checks and its recipes as locals.
+@kernel gaussian(x::Float64, m::Float64, s::Float64) = begin
+    weight::Float64 = log(s)
+    z::Float64 = (x - m) / (s == 0 && x == m ? 1.0 : s)
+    value::Float64 = -0.5 * log(2π) - weight - 0.5 * z^2
+    return value
+end
+@kernel observations(x, m, s) = begin
+    y = plate(x, m) do xi, mi
+        s > 0 ? gaussian(xi, mi, s) : -Inf
+    end
+end
+@kernel single(x, m, s) = y = s > 0 ? gaussian(x, m, s) : -Inf
+const prepared_gaussian = RK.prepare(gaussian)
+@kernel prepared_arm(x, m, s) = y = s > 0 ? prepared_gaussian(x, m, s) : -Inf
+@kernel two_kernels(x, m, s) = begin
+    y = s > 0 ? (x > 0 ? gaussian(log(x), m, s) - log(x) : -Inf) : gaussian(x, m, 1.0)
+end
+
+# Helpers in an arm are read like the arm that calls them.
+half_square(z) = 0.5 * z^2
+@kernel helped(x, s) = y = s > 0 ? -log(s) - half_square(x / s) : -Inf
+@kernel unhelped(x, s) = y = s > 0 ? -log(s) - 0.5 * (x / s)^2 : -Inf
+endless(x) = endless(x)
+@kernel recursive_arm(x) = y = x > 0 ? endless(x) : x
+translated(x) = log(x)
+RK._flatppl_function_call(ctx, ::typeof(translated), args) =
+    RK._FlatPPL.Term("log($(only(args)))", Float64)
+@kernel translated_arm(x) = y = x > 0 ? translated(x) : x
+@kernel literals(x) = y = x > 0 ? 2 * identity(x) - ifelse(x > 1.0, 1 - x, x / 4) : x
+log_max() = log(floatmax(Float64))
+soften(x) = x > 1.0 ? log(x) : x * x
+@kernel nested_cells(x) = begin
+    y = plate(x) do xi
+        xi > 0 ? soften(soften(soften(soften(xi)))) : 0.0
+    end
+end
+@kernel deeper_cells(x) = begin
+    y = plate(x) do xi
+        xi > 0 ? soften(soften(soften(soften(soften(soften(xi)))))) : 0.0
+    end
+end
+@kernel signed(x) = y = x > 0 ? x : sign(x)
+@kernel signs(x) = y = sign.(x)
+@kernel bounded(x) = y = x > 0 ? min(x, log_max()) / log_max() : 0.0
+@kernel integer_arm(x, k) = y = x > 0 ? k * x : x
+
 emit(f, inputs) = RK.flatppl_source(f, inputs; want=:y)
 
 @testset "Support guards protect the operands of scalar arithmetic" begin
@@ -1921,6 +1969,133 @@ end
     end
     @test RK.prepare(invalid_call)(false, 0.5) == 0.5
     @test_throws "lazy branch: unsupported call" emit(invalid_call, (flag=false, x=0.5))
+end
+
+@testset "A kernel call in an arm keeps its locals, checks and laziness" begin
+    normal(x, m, s) = -0.5 * log(2π) - log(s) - 0.5 * ((x - m) / s)^2
+    xs, ms = [0.1, 0.2, -0.3], [-0.5, 0.0, 0.5]
+    @test RK.prepare(observations; want=:y)(xs, ms, 0.7) ≈ normal.(xs, ms, 0.7)
+    @test RK.prepare(observations; want=:y)(xs, ms, -1.0) == fill(-Inf, 3)
+    src = emit(observations, (x=xs, m=ms, s=0.7))
+    @test src.dims == (3,)
+    # The logarithm and the division belong to the arm. Neither may see
+    # the invalid scale that the guard excludes.
+    @test !occursin("log(port3)", src.text)
+    @test occursin("log(ifelse(", src.text)
+    @test occursin("./ ifelse.(", src.text)
+    # Neither the number of rows nor the selected arm changes the source.
+    for (n, s) in ((1, 0.7), (3, -1.0), (1000, 2.0))
+        other = emit(observations, (x=sin.(1:n), m=cos.(1:n), s))
+        @test (other.text, other.constants) == (src.text, src.constants)
+        @test other.dims == (n,)
+    end
+    scalar = emit(single, (x=0.1, m=-0.5, s=0.7))
+    @test scalar.dims == ()
+    @test scalar.text == emit(single, (x=0.1, m=-0.5, s=-1.0)).text
+    # A prepared kernel is a third form of the same call.
+    @test emit(prepared_arm, (x=0.1, m=-0.5, s=0.7)).text == scalar.text
+    @test_throws "non-real arithmetic" emit(prepared_arm, (; x=1, m=-0.5, s=-1.0))
+    k = RK.prepare(two_kernels; want=:y)
+    @test k(2.0, 0.3, 0.5) ≈ normal(log(2.0), 0.3, 0.5) - log(2.0)
+    @test k(-2.0, 0.3, 0.5) == -Inf
+    @test k(-2.0, 0.3, 0.0) ≈ normal(-2.0, 0.3, 1.0)
+    nested = emit(two_kernels, (x=2.0, m=0.3, s=0.5))
+    # Each logarithm of x reads the outer and the inner guard.
+    @test !occursin("log(port1)", nested.text)
+    # Julia rejects an integer when the arm runs. The target cannot throw
+    # from one arm, so that program is refused for either value of s.
+    for s in (0.7, -1.0)
+        @test_throws "authored argument x" emit(single, (; x=1, m=-0.5, s))
+    end
+end
+
+@testset "A helper call in an arm is read under the guard" begin
+    src = emit(helped, (x=0.1, s=0.7))
+    # The helper takes the condition as its last argument. Substituting the
+    # arguments gives the arm written out by hand.
+    guard = "((0 <= port2) && !(port2 <= 0))"
+    ratio = "(ifelse($guard, port1, 1.0) / ifelse($guard, port2, 1.0))"
+    definition, main = split(src.text, "\n")
+    signature, body = split(definition, " = "; limit=2)
+    @test signature == "kernel_helper1(arg1, active)"
+    body = replace(body, r"\bactive\b" => guard, r"\barg1\b" => ratio)
+    written = emit(unhelped, (x=0.1, s=0.7))
+    @test replace(main, "kernel_helper1($ratio, $guard)" => body) == written.text
+    @test src.constants == written.constants
+    @test !occursin("log(port2)", src.text) && !occursin("/ port2", src.text)
+    @test_throws "recursive helper" emit(recursive_arm, (; x=-1.0))
+    # RK cannot protect log inside text that a package supplies.
+    @test_throws "lazy branch: package translation" emit(translated_arm, (; x=-1.0))
+    @test RK.prepare(literals; want=:y).((2.0, 0.5, -1.0)) == (5.0, 0.875, -1.0)
+    text = emit(literals, (; x=0.5)).text
+    @test all(occursin(text), ("ifelse(", ", 2.0, ", "(1.0 - ", ", 4.0, "))
+    # The bound on a log scale in the distribution kernels.
+    @test RK.prepare(bounded; want=:y).((800.0, 2.0, -1.0)) == (1.0, 2 / log(floatmax()), 0.0)
+    text = emit(bounded, (; x=2.0))
+    @test last.(text.constants) == [floatmax(), floatmax(), 0.0]
+    @test !occursin("(port1, log", text.text)
+    # A nested call takes its operand and the condition as arguments, so
+    # each level adds one function instead of doubling the text.
+    four, six = (emit(k, (; x=[1.5, -0.5])).text for k in (nested_cells, deeper_cells))
+    @test count("\n", six) == count("\n", four) + 2 == 5
+    @test length(six) < 2 * length(four)
+    @test occursin("active) = ifelse(", four)
+    # The sign of a zero or NaN is the value itself, with derivative zero.
+    @test emit(signs, (; x=[-2.0, 0.0])).text ==
+        "kernel_sign1(x) = ifelse((x <= 0) && !(0 <= x), -1.0, " *
+        "ifelse((0 <= x) && !(x <= 0), 1.0, x * 0.0))\n" *
+        "kernel(port1) = kernel_sign1.(port1)"
+    @test endswith(emit(signed, (; x=-2.0)).text, "port1, 1.0)))")
+    # Only a literal is known to convert exactly.
+    @test_throws "lazy branch: non-real arithmetic" emit(integer_arm, (x=0.5, k=2))
+end
+
+@testset "Locals of an arm stay inside it" begin
+    F = RK._FlatPPL
+    ctx() = (; name="k", definitions=String[], constants=Pair{String,Float64}[],
+             active=Any[], indices=IdDict(), lengths=IdDict(), trajectories=IdDict(),
+             offsets=IdDict{F.Term,Tuple{Function,F.Term,F.Term}}())
+    x, s, xs = F.Term("x", Float64), F.Term("s", Float64), F.Term("xs", Float64, 3)
+    function read_arm(ex; context=ctx())
+        F.expr!(context, ex, Dict{Symbol,Any}(:x => x, :s => s, :xs => xs), @__MODULE__, (;))
+    end
+    zero_or(body) = Expr(:if, :(s > 0), body, 0.0)
+    spelled = read_arm(zero_or(:(log(s) + x)))
+    @test read_arm(zero_or(:(let u = log(s); u + x end))) == spelled
+    @test read_arm(zero_or(quote; u = log(s); u + x end)) == spelled
+    # Both arms can use the same name, and a later binding is a new one.
+    both = Expr(:if, :(s > 0), quote; u = log(s); u + x end, quote; u = x + x; u - s end)
+    @test read_arm(both) == read_arm(Expr(:if, :(s > 0), :(log(s) + x), :((x + x) - s)))
+    @test read_arm(quote; $both; u = x; u end) === x
+    # So can a second branch, since nothing after the first may read it.
+    @test read_arm(:($both + $both)) == read_arm(:($(spell = Expr(:if, :(s > 0),
+        :(log(s) + x), :((x + x) - s))) + $spell))
+    # An elseif is the branch that its else arm would hold.
+    chain(head) = Expr(:if, :(s > 0), :(log(s)), Expr(head, :(x > 0), :(log(x)), :x))
+    @test read_arm(chain(:elseif)) == read_arm(chain(:if))
+    # One arm alone does not define a value for the code after the branch.
+    @test_throws "uninitialized local u" read_arm(quote; $(zero_or(both.args[2])); u end)
+    # A scoped arm rejects what a one-line arm rejects.
+    for (message, body) in (
+            "reassignment of x" => :(let; x = s; x end),
+            "reassignment of x" => quote; x = s; x end,
+            "reassignment of u" => quote; u = x; u = s; u end,
+            "uninitialized local u" => :(let; u = u; u end),
+            "nested assignment" => quote; u = (v = x); u + v end,
+            "local conversion of u" => :(let; local u::$(Int); u = x; u end),
+            "lazy branch: deferred expression" => :(let u = xs[1]; u end),
+            "lazy branch: deferred expression" => quote; xs[1] = x; x end,
+            "lazy branch: non-scalar operand" => :(let u = xs; x end),
+            "lazy branch: unsupported call" => quote; u = error(x); u end,
+            "without a value" => quote; u = x; local v::$(Float64) end)
+        @test_throws message read_arm(zero_or(body))
+    end
+    check(f) = Expr(:call, GlobalRef(RK, :_input_check), QuoteNode(f), :x)
+    typed(T) = RK._AuthoredInputCheck{T,:x}()
+    @test read_arm(zero_or(Expr(:block, check(typed(Float64)), :(log(s) + x)))) == spelled
+    @test_throws "authored argument x" read_arm(zero_or(Expr(:block, check(typed(Int)), :x)))
+    # A check of a value may throw, so an unused arm cannot hold one.
+    @test_throws "non-authored check" read_arm(zero_or(Expr(:block, check(isfinite), :x)))
 end
 
 end
@@ -2204,6 +2379,114 @@ emit(k, inputs) = RK.flatppl_source(k, inputs; want=:y, name=:history)
     @test_throws "lazy branch" emit(guarded, (; d.x, d.past))
     @test_throws "empty input" emit(weighted, merge(d, (; past=Float64[])))
     @test_throws "empty input" emit(weighted, merge(d, (; x=Float64[])))
+end
+
+end
+
+module FlatPPLFoldTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel quotient(a, b) = y = div(a, b)
+@kernel quotients(a, b) = y = div.(a, b)
+@kernel shorter(a, b) = y = min(a, b)
+@kernel pairwise_min(a, b) = y = min.(a, b)
+@kernel position(x, a, b) = y = x[min(div(a, b), length(x))]
+@kernel groups(x, h) = begin
+    y = plate(1:(length(x) * h)) do j
+        k = div(j - 1, h) + 1
+        x[k] * (j - (k - 1) * h)
+    end
+end
+
+# Exercise an ordered sum in a nested let, including a mapped initializer
+# and a previous sum used as a parameter in the next loop.
+@kernel moments(x, w) = begin
+    y = plate(eachindex(x)) do j
+        let a = sum(w[i] * exp(-0.2 * i) for i in 1:length(w); init=x[j])
+            let b = sum(-(i * w[i] * exp(-a * i)) for i in 1:length(w); init=0.0)
+                b < -2.0 ? -2.0 : b
+            end
+        end
+    end
+end
+@kernel overrun(x, n) = y = sum(x[i] for i in 1:n; init=0.0)
+@kernel filtered(w, x, past) = begin
+    h = length(past)
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * (t-d >= 1 ? x[t-d] : past[h+(t-d)])
+            for d in 0:min(m-1,h+t-1); init=0.0)
+    end
+end
+@kernel recent(w, x) = begin
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * x[t-d] for d in 0:min(m-1,t-1); init=0.0)
+    end
+end
+@kernel wrong_width(w, x, m) = begin
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * x[t-d] for d in 0:min(m-1,t-1); init=0.0)
+    end
+end
+@kernel wrong_offset(w, x, past) = begin
+    h = length(past)
+    m = length(w)
+    y = plate(eachindex(x)) do t
+        sum(w[d+1] * (t-d >= 1 ? x[t-d] : past[h+(t-d)+1])
+            for d in 0:min(m-1,h+t-1); init=0.0)
+    end
+end
+
+emit(k, data) = RK.flatppl_source(k, data; want=:y, name=:f)
+
+@testset "Checked integer quotients and minima" begin
+    src = emit(quotient, (a=7,b=3))
+    @test occursin("mod(a, b)", src.text)
+    @test emit(quotient, (a=-7,b=3)).text == emit(quotient, (a=7,b=-3)).text == src.text
+    @test emit(quotients, (a=[-7,7],b=[3,-3])).dims == (2,)
+    @test_throws "zero" emit(quotient, (a=7,b=0))
+    @test_throws "zero" emit(quotients, (a=[1,2],b=[1,0]))
+    @test_throws "overflow" emit(quotient, (a=typemin(Int),b=-1))
+    @test_throws "two Int" emit(quotient, (a=2.0,b=1))
+    @test_throws "two Int" emit(quotient, (a=2,b=1.0))
+    @test_throws "two Int" emit(quotient, (a=true,b=1))
+    @test endswith(emit(shorter,(a=2,b=-3)).text, "min(port1, port2)")
+    @test occursin("atan2(a - b, -1.0)", emit(shorter,(a=1.3,b=-0.2)).text)
+    tied = emit(pairwise_min, (a=[-0.0,2.0],b=[0.0,2.0]))
+    @test tied.dims == (2,)
+    @test tied.text == emit(pairwise_min,(a=[1.0],b=[2.0])).text
+    @test_throws "min requires" emit(shorter,(a=2,b=0.5))
+    @test emit(position, (x=[0.1,0.2],a=-7,b=-3)).dims == ()
+    @test_throws "index outside" emit(position, (x=[0.1,0.2],a=-7,b=3))
+    @test_throws "index outside" emit(overrun, (x=[1.0,2.0],n=3))
+end
+
+@testset "Ordered sums and lag windows keep their axes" begin
+    small = (w=[0.25,0.5,0.25], x=[1.0,2.0], past=[0.5])
+    large = (w=fill(0.1,10), x=ones(31), past=ones(16))
+    for (k, a, b, steps) in (
+            (filtered, small, large, 1),
+            (recent, (;small.w, small.x), (;large.w, large.x), 1),
+            (moments, (;small.x, small.w), (;large.x, large.w), 2))
+        left, right = emit(k,a), emit(k,b)
+        @test left.text == right.text
+        @test left.dims == (2,)
+        @test right.dims == (31,)
+        @test count("scan(", left.text) == steps
+    end
+    a = emit(groups, (x=[0.5],h=2))
+    b = emit(groups, (x=[0.5,1.5],h=5))
+    @test a.text == b.text
+    @test b.dims == (10,)
+    @test RK.prepare(filtered; want=:y)(small.w,small.x,small.past) == [0.5,1.125]
+    @test RK.prepare(recent; want=:y)(small.w,small.x) == [0.25,1.0]
+    @test_throws "lag sum extent" emit(wrong_width, (;small.w,small.x,m=4))
+    @test_throws "unverified lag sum" emit(wrong_offset,small)
+    @test_throws "empty input" emit(filtered, (;small.w,small.x,past=Float64[]))
 end
 
 end

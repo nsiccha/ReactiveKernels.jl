@@ -1,5 +1,5 @@
 def _rk_batched_gradient(density: Any, positions: ArrayLike, data: Any) -> tuple:
-    return jax.vmap(jax.value_and_grad(lambda p: density(p, **data)))(positions)
+    return _BATCHED_GRADIENT(positions)
 
 
 def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_budget_bytes: int | None = None,
@@ -83,7 +83,7 @@ def bind_gradient(density: Any, prepared: Any, *, device: Any = None, memory_bud
             if size > memory_budget_bytes:
                 raise MemoryError(f"gradient requires {size} planned bytes, budget is {memory_budget_bytes}")
         device_data = jax.device_put(chosen, target)
-        return lambda positions: program(function, positions, device_data)
+        return lambda positions: _BOUND_RESULT
 
     supplied = ("supplied", None, None, None)
 
