@@ -594,6 +594,101 @@ end
     end
 end
 
+# Binding computes the bound-only nodes in the arms of a live branch once, for
+# every lane. One that fails on a lane its bound conditions exclude is not read
+# there, so it is cached all the same and the prepared type does not follow
+# which lanes are bound (snag `refused-lookup-t-72c039eb`).
+@testset "one prepared type where a bound condition excludes a failing lane" begin
+    C = BranchPartition
+    RK = ReactiveKernels
+    backend = AutoEnzyme(; mode = Enzyme.Reverse)
+    cuts = [0.5, 1.5, 3.0]
+    x3 = [0.4, -0.2, 0.7]
+    # Each law as its slope in `x`; every law is linear in it.
+    slopes = (
+        (C.excluded_lookup, (x, y) -> x > 0 ? (y < 1 ? 0.0 : cuts[y]) : 1.0),
+        (C.conjunct_lookup, (x, y) -> x > 0 && y >= 1 ? cuts[y] : 1.0),
+        (C.composed_lookup, (x, y) -> x > 0 && y >= 1 ? log(cuts[y + 1] - cuts[y]) : 1.0))
+    codes = (Int[], [1, 2], [2, 2, 1], [0, 1], [0, 0], [1, 0, 2], [0, 0, 0])
+    for (spec, slope) in slopes, branch_arms in (:taken, :all)
+        ks = [prepare(spec; bound = (; y, cuts), branch_arms) for y in codes]
+        @test allequal(typeof.(ks))
+        # Rebinding through a cache, from a failing binding and to one.
+        cache = PreparationCache()
+        rebound = RK._with_branch_arms(branch_arms) do
+            [prepare!(cache, spec; bound = (; y, cuts)) for y in reverse(codes)]
+        end
+        @test allequal(typeof.(rebound))
+        for (k, r, y) in zip(ks, reverse(rebound), codes)
+            for x in (x3[eachindex(y)], -x3[eachindex(y)])
+                expected = slope.(x, y)
+                @test k(x) ≈ sum(expected .* x; init = 0.0)
+                @test r(x) ≈ sum(expected .* x; init = 0.0)
+                isempty(y) && continue
+                value, gradient = RK.ad_value_and_gradient!(
+                    prepare_ad(k, backend, x; active = :x), similar(x), x)
+                @test value ≈ sum(expected .* x)
+                @test gradient ≈ expected
+            end
+        end
+    end
+
+    # A lookup every lane shares is computed where any lane can read it.
+    shared = [prepare(C.shared_lookup; bound = (; y, n, cuts))
+              for (y, n) in (([1, 1, 0], 2), ([0, 0, 0], 0), ([0, 0, 0], 9))]
+    @test allequal(typeof.(shared))
+    @test shared[1](abs.(x3)) ≈ cuts[2] * (0.4 + 0.2)
+    @test shared[2](abs.(x3)) == shared[3](abs.(x3)) == 0.0
+    # One lane that can read it is enough for the error to stay in the arm.
+    invalid = prepare(C.shared_lookup; bound = (; y = [0, 1, 0], n = 9, cuts))
+    @test invalid([0.4, -0.2, 0.7]) ≈ -0.2
+    @test_throws BoundsError invalid(abs.(x3))
+
+    # Where only live conditions guard the lookup, it stays in its arm and
+    # throws exactly when a lane takes it.
+    for spec in (C.live_lookup, C.named_lookup)
+        k = prepare(spec; bound = (; y = [1, 0], cuts), branch_arms = :all)
+        @test k([0.4, -0.2]) ≈ cuts[1] * 0.4 - 0.2
+        spec === C.named_lookup ? (@test k([0.4, 0.2]) ≈ cuts[1] * 0.4 + 0.2) :
+            (@test_throws BoundsError k([0.4, 0.2]))
+    end
+
+    # Outside a plate, and through a cache.
+    cache = PreparationCache()
+    for prep in ((n -> prepare(C.scalar_lookup; bound = (; n, cuts))),
+                 (n -> prepare!(cache, C.scalar_lookup; bound = (; n, cuts))))
+        ks = prep.((1, 0, 3))
+        @test allequal(typeof.(ks))
+        @test [k(0.4) for k in ks] ≈ [cuts[1] * 0.4, 0.0, cuts[3] * 0.4]
+        @test [k(-0.4) for k in ks] == fill(-0.4, 3)
+        beyond = prep(9)
+        @test beyond(-0.4) == -0.4
+        @test_throws BoundsError beyond(0.4)
+    end
+
+    # In a nested plate, a lane that throws and one whose value is not finite.
+    pair = [[0.5, 1.5], [2.0, 3.0]]
+    groups = ([[1, 2], [2]], [[0, 2], [1]], [[1], [0, 2, 1]])
+    ks = [prepare(C.nested_lookup; bound = (; ys, cuts = pair), branch_arms = :all,
+                  type_stability = :error) for ys in groups]
+    @test allequal(typeof.(ks))
+    logs = ([[1.0, 2.0], [3.0]], [[0.0, 2.0], [1.0]], [[0.0], [2.0, 0.0]])
+    ls = [prepare(C.nested_logs; bound = (; ys), branch_arms = :all) for ys in logs]
+    @test allequal(typeof.(ls))
+    rate(x, y, c) = x > 0 && y >= 1 ? c[y] : 1.0
+    lograte(x, y) = x > 0 && y != 0 ? log(y) : 1.0
+    for x in (0.4, -0.4), i in 1:3
+        for (k, expected) in (
+                (ks[i], sum(sum(rate(x, y, c) for y in ys) for (ys, c) in zip(groups[i], pair))),
+                (ls[i], sum(sum(lograte(x, y) for y in ys) for ys in logs[i])))
+            @test k(x) ≈ expected * x
+            value, gradient = RK.ad_value_and_gradient(prepare_ad(k, backend, x; active = :x), x)
+            @test value ≈ expected * x
+            @test gradient ≈ expected
+        end
+    end
+end
+
 # With `branch_arms = :all`, an arm plate keeps every other recipe of its cell,
 # so splitting a cell by k sibling branches the lanes decide gave 2^k plates,
 # also for arm combinations no lane can take (snag `one-compiled-nat-bd7c7031`:
