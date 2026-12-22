@@ -519,6 +519,31 @@ Base.@nospecializeinfer function _kernel_record_names(@nospecialize(spec::Kernel
     length(names) > 1 && allunique(names) && !any(_generated_value_name, names) ? names : nothing
 end
 
+# A branch keeps one type: where another arm gives a plain tuple, or a record of
+# other names, a kernel's results stay a tuple there, and so they do under a
+# declared tuple type. `_kernel_record_call` finds the call of a kernel that
+# `_kernel_constructed_endpoint` made a record of, and gives its names.
+_kernel_record_call(ex) = Meta.isexpr(ex, :call, 2) && Meta.isexpr(ex.args[1], :curly, 2) &&
+    ex.args[1].args[1] === GlobalRef(Core, :NamedTuple) ? ex.args[1].args[2] : nothing
+_kernel_arm_values(ex) = !(ex isa Expr) ? Any[ex] :
+    ex.head in (:if, :elseif) ? reduce(vcat, (_kernel_arm_values(a) for a in ex.args[2:end]); init = Any[]) :
+    ex.head === :block ? (k = findlast(a -> !_kernel_is_line(a), ex.args); k === nothing ? Any[] : _kernel_arm_values(ex.args[k])) : Any[ex]
+# A declared type that is spelled as a tuple's.
+_kernel_tuple_type(T) = T isa Type ? T <: Tuple : Meta.isexpr(T, :curly) ? _kernel_tuple_type(T.args[1]) : T in (:Tuple, :NTuple)
+_kernel_plain_tuple(ex) = Meta.isexpr(ex, :tuple) && !any(a -> Meta.isexpr(a, (:parameters, :(=), :kw)), ex.args)
+function _kernel_arms_disagree(values, record_of)
+    records = unique(Any[r for r in map(record_of, values) if r !== nothing])
+    length(records) > 1 || (length(records) == 1 && any(_kernel_plain_tuple, values))
+end
+function _kernel_plain_results(ex)
+    ex isa Expr || return ex
+    _kernel_record_call(ex) === nothing || return ex.args[2]
+    ex.head in (:if, :elseif) && return Expr(ex.head, ex.args[1], map(_kernel_plain_results, ex.args[2:end])...)
+    ex.head === :block || return ex
+    k = findlast(a -> !_kernel_is_line(a), ex.args)
+    k === nothing ? ex : Expr(:block, ex.args[1:k-1]..., _kernel_plain_results(ex.args[k]), ex.args[k+1:end]...)
+end
+
 # The type of a multi-output child's value: a record with the fields `names`,
 # or a tuple for `nothing`. No type when an output boundary is unannotated:
 # like a single `Any` output, that is no type contract, and a `Tuple{Any,...}`
@@ -2164,7 +2189,20 @@ function _kernel_inline_endpoint_call(endpoint::KernelSpec, endpoint_name,
     end
     isempty(statements) ? result : isempty(p.checks) && !typed_locals ?
         Expr(:let, Expr(:block, statements...), result) :
-        Expr(:let, Expr(:block), Expr(:block, statements..., result))
+        Expr(:let, Expr(:block), Expr(:block, _kernel_own_locals(statements)..., statements..., result))
+end
+# The names a spliced child assigns, declared as its own: in the body of a `let`
+# an assignment writes a variable of that name around it.
+function _kernel_own_locals(statements)
+    typed = Set{Symbol}(only(s.args).args[1] for s in statements if Meta.isexpr(s, :local))
+    own = Symbol[]
+    for s in statements
+        Meta.isexpr(s, :(=)) || continue
+        for name in (s.args[1] isa Symbol ? (s.args[1],) : s.args[1].args)
+            name in typed || name in own || push!(own, name)
+        end
+    end
+    (Expr(:local, name) for name in own)
 end
 
 # Every bare name in a recipe source, including quoted and label positions.
@@ -2661,6 +2699,8 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         push!(child_types, child_type)
     end
     rewritten_ex = Expr(ex.head, rewritten...)
+    ex.head in (:if, :elseif) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
+        (rewritten_ex = _kernel_plain_results(rewritten_ex))
     spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs, scoped)
     record = nothing
     if straight && spec !== nothing &&
@@ -6225,6 +6265,9 @@ function _kernel_expand(block, signature_inputs = Tuple{Symbol,Any}[],
                 lift_scope = length(outputs) == 1 && !destructured ?
                     _kernel_lift_scope(outputs[1][1]) : nothing,
                 boundary_types = boundary_types)
+            if length(outputs) == 1 && !destructured && _kernel_tuple_type(outputs[1][2])
+                rewritten = _kernel_plain_results(rewritten)
+            end
             materialized_names = Set{Symbol}()
             for (name, T, rhs) in materialized
                 register!(name, T)

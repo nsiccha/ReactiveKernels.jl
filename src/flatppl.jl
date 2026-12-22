@@ -758,9 +758,12 @@ function scoped!(read, bindings, body, outer; bind=identity)
         env[b.args[1]] = bind(value(b.args[2]))
     end
     lines = Meta.isexpr(body, :block) ? body.args : (body,)
-    # A local read before its assignment must not resolve to a global.
+    # A local read before its assignment must not resolve to a global. A name
+    # the body declares is its own, whatever is around it.
+    declared(line) = (d = only(line.args); Meta.isexpr(d, :(::), 2) ? d.args[1] : d)
+    own = Set{Any}(declared(line) for line in lines if Meta.isexpr(line, :local, 1))
     for name in RK._kernel_scope_assignments!(Set{Symbol}(), body)
-        get(env, name, nothing) === nothing || unsupported("reassignment of $name in let")
+        name in own || get(env, name, nothing) === nothing || unsupported("reassignment of $name in let")
         env[name] = nothing
     end
     declarations = Dict{Symbol,Type}()
@@ -769,13 +772,14 @@ function scoped!(read, bindings, body, outer; bind=identity)
         line isa LineNumberNode && continue
         if Meta.isexpr(line, :local, 1)
             decl = only(line.args)
+            result = nothing
+            decl isa Symbol && continue
             Meta.isexpr(decl, :(::), 2) && decl.args[1] isa Symbol &&
                 decl.args[2] isa Type || unsupported("local declaration in let")
             name, T = decl.args
             env[name] === nothing && !haskey(declarations, name) ||
                 unsupported("repeated declaration of $name in let")
             declarations[name] = T
-            result = nothing
         elseif Meta.isexpr(line, :(=), 2) && line.args[1] isa Symbol
             name, rhs = line.args
             env[name] === nothing || unsupported("reassignment of $name in let")
