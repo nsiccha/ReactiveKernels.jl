@@ -72,8 +72,8 @@ RK checks the declared matrix dimensions against the plate length
 and row width. The result's `dims` gives both sizes.
 Select one column with `tau[:, k]`, `getindex(tau, :, k)` or
 `view(tau, :, k)`. RK distinguishes copies from views for helper
-dispatch. Use `tau[rows, k]` for selected positions in a column,
-including repeats. Both indices are one-based.
+dispatch. Both `tau[rows, k]` and `tau[r, cols]` preserve order and repeats
+in the one-based indices.
 
 Use `view(x, (offset + 1):(offset + n))` to select packed coordinates.
 Supply integers that determine a result length as program dimensions
@@ -107,11 +107,10 @@ the value. Use `x^2` for scalar squares and `x .^ 2` for vectors.
 In `sqrt.(se .^ 2 .+ sigma .^ 2)`, supply equal-length vectors or
 one vector and a scalar. The derivative is undefined at simultaneous zeros.
 
-Build a vector from computed `Float64` scalars with `[a, sqrt(b)]`
-or `Float64[a, sqrt(b)]`. Use `vcat(intercept, slopes)` to combine
-scalars and vectors in design matrix column order. Include all
-`src.constants` in the program's `bound` record, including real
-captures from `compile_helper`.
+Build a `Float64` vector with `[a, sqrt(b)]`, `Float64[a, sqrt(b)]` or
+`Base.vect(a, sqrt(b))`. Use `vcat(intercept, slopes)` to combine scalars
+and vectors and `cumsum(x)` for cumulative sums. Include all `src.constants`
+in `bound`, including real captures from `compile_helper`.
 
 ## Iteration and reductions
 
@@ -144,10 +143,8 @@ defer a calculation or an array access remains unsupported. Supply
 valid arguments to mathematical functions, including positive values
 for a finite logarithm. Recursive helpers and empty scans are unsupported.
 
-For a plate that sums one vector per cell, pass the original column of
-vectors to `flatppl_source`. Use `flatppl_segments` to pack that same
-column into three arrays for the model. The first array contains the
-values. The others mark each cell's start and give its last position.
+For per-cell sums and lengths, pass the original vectors to
+`flatppl_source`. Pack them with `flatppl_segments` for the model.
 
 ```@example flatppl
 @kernel totals(x) = begin
@@ -159,13 +156,16 @@ groups = [[0.25, 0.75], Float64[], [-0.3]]
 tot = ReactiveKernels.flatppl_source(totals, (x=groups,))
 packed = ReactiveKernels.flatppl_segments(groups)
 @assert packed.ends == [2, 3, 4]
+@assert packed.starts == [1, 0, 2, 1]
 tot((x="record(values = bound.v, starts = bound.s, ends = bound.e)",))
 ```
 
 Here `bound.v`, `bound.s` and `bound.e` hold `packed.values`,
 `packed.starts` and `packed.ends`. Declare them as vectors of reals,
-nonnegative integers and positive integers, respectively. A single scan
-restarts the sum at each cell. The empty middle cell contributes zero.
+nonnegative integers and positive integers, respectively. Start marker
+2 identifies padding. For an empty cell, `sum(xs)` and `length(xs)` both return zero.
+Regenerate source and packed data together.
+
 The same record works for `sum(xs .* xs)`. A cell can combine values
 from the same vector with `.+`, `.-` or `.*` before summing. Each of
 these operations preserves the zero used to pad an empty cell. An

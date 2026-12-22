@@ -25,10 +25,11 @@ end
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Float64}})
     ReactiveKernels.flatppl_segments(groups::Vector{Vector{Int}})
 
-Pack a column of vectors for a FlatPPL plate that sums each cell.
+Pack a column of vectors for a FlatPPL plate that sums or counts each cell.
 Supply the returned `values`, `starts` and `ends` arrays as the fields
-of a single record argument. Each empty cell contributes the additive
-identity. The outer column must contain at least one cell.
+of a single record argument. In `starts`, 1 begins a nonempty cell,
+0 continues it and 2 marks a padding zero for an empty cell. The
+outer column must contain at least one cell.
 
 Integer index vectors must have at least one entry in every cell.
 The integer record also contains `cells`, the one-based cell of each
@@ -45,7 +46,8 @@ function flatppl_segments(groups::Union{Vector{Vector{Float64}},Vector{Vector{In
         else
             append!(values, xs)
         end
-        push!(starts, 1)
+        # A padded cell and a cell containing one real zero have different lengths.
+        push!(starts, isempty(xs) ? 2 : 1)
         while length(starts) < length(values)
             push!(starts, 0)
         end
@@ -135,8 +137,11 @@ Base.print(io::IO, x::SelectedRows) = print(io, x.code)
 function matrix_index(x, i, cols)
     i === (:) && return select_column(getindex, x, i, cols)
     if i isa Term && i.element === Int && cols isa Term
-        # Julia selects these positions within a single column. Check
-        # both axes separately, preserving repeats and the plate axis.
+        # Gather along the remaining axis of a single row or column.
+        # Two vector indices would instead select a rectangular submatrix.
+        if i.n === nothing && cols.n !== nothing
+            return gather(matrix_index(x, i, (:)), cols)
+        end
         return gather(select_column(getindex, x, (:), cols), i)
     end
     x isa MatrixTerm && cols === (:) && i isa Term && i.element === Int &&
@@ -221,7 +226,7 @@ end
 items(x::SegmentItems) = x
 function items(x)
     x isa Term && x.mapped && x.element === Vector{Float64} ||
-        unsupported("ragged columns require a per-cell sum")
+        unsupported("expected a real vector within a cell")
     SegmentItems(x, "data.values[i]")
 end
 function segment_sum!(ctx, x, item, data)
@@ -229,7 +234,7 @@ function segment_sum!(ctx, x, item, data)
     # Both carry values are valid scalars. A new segment discards the
     # old carry before adding its first value.
     push!(ctx.definitions,
-          "$step(state, i, data) = ifelse(data.starts[i] == 1, 0.0, state) + $item")
+          "$step(state, i, data) = ifelse(data.starts[i] == 0, state, 0.0) + $item")
     code = "scan($step, 0.0, indicesof($x.values), $data)[$x.ends]"
     Term(code, Float64, x.n, nothing, true)
 end
@@ -361,6 +366,7 @@ function call!(ctx, f, args; broadcast=false)
         value === nothing || return value
     end
     any(x -> x isa Symbol, args) && unsupported("symbol argument to $f")
+    f === Base.vect && !broadcast && return vector_literal(args)
     if any(x -> x isa CellOperand, args)
         return cell_call!(ctx, f, args, broadcast)
     end
@@ -452,9 +458,17 @@ function call!(ctx, f, args; broadcast=false)
         return helper!(ctx, f, args; whole=true)
     end
     f === sum && !broadcast && return sum!(ctx, only(args))
+    if f === cumsum && !broadcast && length(args) == 1
+        x = only(args)
+        x isa Term && x.element === Float64 && x.n !== nothing && !x.mapped ||
+            unsupported("cumsum requires a real vector")
+        return Term("cumsum($x)", Float64, x.n)
+    end
     if any(x -> x isa SegmentItems || x isa Term && x.element === Vector{Float64}, args)
+        f === length && !broadcast && length(args) == 1 &&
+            return cell_length(ctx, items(only(args)).column)
         broadcast && (f === (*) || f === RK._native_mul || f === (+) || f === (-)) &&
-            length(args) == 2 || unsupported("ragged columns require a per-cell sum")
+            length(args) == 2 || unsupported("operation $f on ragged cells")
         a, b = items.(args)
         a.column === b.column || unsupported("different ragged columns")
         op = f === RK._native_mul ? (*) : f
@@ -1105,6 +1119,7 @@ When a plan assembles these rows into a matrix, both declared sizes
 must match at binding time.
 `tau[:, k]` and `view(tau, :, k)` select a column with a scalar integer.
 Julia helpers dispatch on a copy or a view respectively.
+Gather positions with `tau[r, cols]` or `tau[rows, k]` in index order.
 Use `reshape(v, rows, cols)` to read a real vector or packed view as
 a matrix in column-major order. Both dimensions must be positive and
 their product must equal the vector length at binding time.
@@ -1126,12 +1141,13 @@ For example, with inputs `(:x, :group)` in that order, the call
 
 The supported subset includes scalar arithmetic and helpers, prepared
 calls with a retained plan, tuple fields at literal positions, vector
-broadcasts, sums, gathers and slices, real matrix-vector products, elementwise
-plates and scans over equally long sequences. A scalar scan returns its
-new state. A scan carrying several named `Float64` fields can output a
+broadcasts, sums, real vector `cumsum`, gathers and slices, real matrix-vector
+products, elementwise plates and scans over equally long sequences.
+A scalar scan returns its new state. A scan carrying several named
+`Float64` fields can output a
 new field or a named tuple of new fields for a plate to select from.
 Nested calls retain their argument type checks.
-For a per-cell sum, pass a vector of real vectors and bind the record from
+For a per-cell sum or length, pass a vector of real vectors and bind the record from
 `ReactiveKernels.flatppl_segments`. A cell may also sum elementwise
 products, sums or differences within the same vector. For a plate
 of local gathers from packed vector blocks, bind the integer index

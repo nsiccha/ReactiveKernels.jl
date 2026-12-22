@@ -22,6 +22,15 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
+## 0.2.228
+
+- FlatPPL translates `A[r, cols]` with a scalar row and a vector of
+  columns, `Base.vect` of computed `Float64` scalars and `cumsum` of
+  a real vector. Within a plate, `length` counts the entries of each
+  ragged cell. Regenerate the source and packed data together. In
+  `flatppl_segments`, an empty real cell now has start marker 2 so
+  its count is zero even though it occupies one padded position.
+
 ## 0.2.227
 
 - `flatppl_source` reads `size(v, 1)` on real and integer vectors. Generated
