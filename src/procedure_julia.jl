@@ -3,10 +3,18 @@
 # value; only `ReplaceSlice(…; in_place = true)` writes existing storage.
 # The walk is the shared one (`procedure_statements.jl`); this file is syntax.
 
+"""
+    JuliaStatements
+
+The targets that print Julia. They share the fragments of this file, and have
+the fields of [`JuliaTarget`](@ref) that these read.
+"""
+abstract type JuliaStatements <: StatementTarget end
+
 # `callee` gives the expression that names callee number `k`; `reserved` holds
 # the identifiers those expressions use. `fail` gives the expression that
 # leaves the function at a failure, from its site and number.
-struct JuliaTarget{F,G} <: StatementTarget
+struct JuliaTarget{F,G} <: JuliaStatements
     callee::F
     reserved::Vector{Symbol}
     fail::G
@@ -24,36 +32,36 @@ const _JULIA_KEYWORDS = Set(Symbol.(("baremodule", "begin", "break", "catch", "c
 # A name's own spelling where that is a plain identifier, else its word
 # characters behind a marker. Functions of `Base` are referenced as such, so
 # a name like `size` shadows nothing.
-function spelling(::JuliaTarget, name::Symbol)
+function spelling(::JuliaStatements, name::Symbol)
     text = String(name)
     occursin(r"^[A-Za-z][A-Za-z0-9_]*$", text) && !(name in _JULIA_KEYWORDS) && return name
     Symbol("v_", replace(text, r"[^A-Za-z0-9_]" => "_"))
 end
-reserved_names(t::JuliaTarget) = t.reserved
+reserved_names(t::JuliaStatements) = t.reserved
 
-variable(::JuliaTarget, identifier::Symbol, @nospecialize(T)) = identifier
-temporary(::JuliaTarget, k::Int, @nospecialize(T)) = Symbol("_t", k)
-literal(::JuliaTarget, value) = value
-shifted(::JuliaTarget, x, offset::Int) = offset < 0 ? _call(:-, x, -offset) : _call(:+, x, offset)
-extent(::JuliaTarget, array, @nospecialize(T), dimension::Int) =
+variable(::JuliaStatements, identifier::Symbol, @nospecialize(T)) = identifier
+temporary(::JuliaStatements, k::Int, @nospecialize(T)) = Symbol("_t", k)
+literal(::JuliaStatements, value) = value
+shifted(::JuliaStatements, x, offset::Int) = offset < 0 ? _call(:-, x, -offset) : _call(:+, x, offset)
+extent(::JuliaStatements, array, @nospecialize(T), dimension::Int) =
     ndims(T) == 1 ? _call(:length, array) : _call(:size, array, dimension)
-within(::JuliaTarget, position, extent) = Expr(:&&, _call(:<=, 1, position), _call(:<=, position, extent))
-at_least(::JuliaTarget, x, bound) = _call(:>=, x, bound)
-more_than(::JuliaTarget, x, bound) = _call(:>, x, bound)
-at_most(::JuliaTarget, x, y) = _call(:<=, x, y)
-negated(::JuliaTarget, x) = _call(:!, x)
-successor(::JuliaTarget, x, @nospecialize(T)) = _call(:+, x, one(T))
-fits(::JuliaTarget, array, @nospecialize(T), value, dimension::Int) = ndims(T) == 2 ?
+within(::JuliaStatements, position, extent) = Expr(:&&, _call(:<=, 1, position), _call(:<=, position, extent))
+at_least(::JuliaStatements, x, bound) = _call(:>=, x, bound)
+more_than(::JuliaStatements, x, bound) = _call(:>, x, bound)
+at_most(::JuliaStatements, x, y) = _call(:<=, x, y)
+negated(::JuliaStatements, x) = _call(:!, x)
+successor(::JuliaStatements, x, @nospecialize(T)) = _call(:+, x, one(T))
+fits(::JuliaStatements, array, @nospecialize(T), value, dimension::Int) = ndims(T) == 2 ?
     _call(:(==), _call(:length, value), _call(:size, array, 3 - dimension)) :
     Expr(:call, GlobalRef(@__MODULE__, :slice_fits), array, value, Val(dimension))
-call_of(t::JuliaTarget, position::Int, ::Callee, arguments, number) = Expr(:call, t.callee(position), arguments...)
+call_of(t::JuliaStatements, position::Int, ::Callee, arguments, number) = Expr(:call, t.callee(position), arguments...)
 # `array[…, position, …]` with every other axis whole.
 _julia_slice(array, position, dimension, rank) =
     Expr(:ref, array, (d == dimension ? position : _base(:(:)) for d in 1:rank)...)
-slice_of(::JuliaTarget, array, @nospecialize(T), dimension::Int, position) =
+slice_of(::JuliaStatements, array, @nospecialize(T), dimension::Int, position) =
     _julia_slice(array, position, dimension, ndims(T))
 
-function copied(target::JuliaTarget, x, @nospecialize(T))
+function copied(target::JuliaStatements, x, @nospecialize(T))
     isbitstype(T) && return x
     T <: AbstractArray && return _call(:copy, x)
     T <: Tuple && return Expr(:tuple, (copied(target, Expr(:ref, x, i), fieldtype(T, i)) for i in 1:fieldcount(T))...)
@@ -63,7 +71,7 @@ function copied(target::JuliaTarget, x, @nospecialize(T))
 end
 
 # A value to be written before it is read: zero numbers and empty arrays.
-function placeholder(target::JuliaTarget, @nospecialize(T))
+function placeholder(target::JuliaStatements, @nospecialize(T))
     T <: Union{Bool,Integer,AbstractFloat} && return zero(T)
     T <: Array && return _call(:zeros, eltype(T), (0 for _ in 1:ndims(T))...)
     T <: Tuple && return Expr(:tuple, (placeholder(target, fieldtype(T, i)) for i in 1:fieldcount(T))...)
@@ -72,21 +80,21 @@ function placeholder(target::JuliaTarget, @nospecialize(T))
     throw(ProcedureError("cannot reserve a value of type ", T))
 end
 
-block(::JuliaTarget) = Any[]
-assign!(::JuliaTarget, out, destination, value, @nospecialize(T)) = push!(out, Expr(:(=), destination, value))
-assign_all!(::JuliaTarget, out, destinations, call, types) =
+block(::JuliaStatements) = Any[]
+assign!(::JuliaStatements, out, destination, value, @nospecialize(T)) = push!(out, Expr(:(=), destination, value))
+assign_all!(::JuliaStatements, out, destinations, call, types) =
     push!(out, Expr(:(=), Expr(:tuple, destinations...), call))
-check!(t::JuliaTarget, out, condition, site::ErrorSite, number) =
+check!(t::JuliaStatements, out, condition, site::ErrorSite, number) =
     push!(out, Expr(:||, condition, t.fail(site, number)))
-store!(::JuliaTarget, out, array, @nospecialize(T), dimension::Int, position, value) =
+store!(::JuliaStatements, out, array, @nospecialize(T), dimension::Int, position, value) =
     push!(out, Expr(:(=), _julia_slice(array, position, dimension, ndims(T)), value))
-branch!(::JuliaTarget, out, condition, yes, no) = push!(out, no === nothing ?
+branch!(::JuliaStatements, out, condition, yes, no) = push!(out, no === nothing ?
     Expr(:if, condition, Expr(:block, yes...)) : Expr(:if, condition, Expr(:block, yes...), Expr(:block, no...)))
-counted!(::JuliaTarget, out, pass, first, last, @nospecialize(T), body) =
+counted!(::JuliaStatements, out, pass, first, last, @nospecialize(T), body) =
     push!(out, Expr(:for, Expr(:(=), pass, _call(:(:), first, last)), Expr(:block, body...)))
-forever!(::JuliaTarget, out, body) = push!(out, Expr(:while, true, Expr(:block, body...)))
-leave_unless!(::JuliaTarget, body, condition) = push!(body, Expr(:||, condition, Expr(:break)))
-function choose!(t::JuliaTarget, out, selector, cases, site::ErrorSite, number)
+forever!(::JuliaStatements, out, body) = push!(out, Expr(:while, true, Expr(:block, body...)))
+leave_unless!(::JuliaStatements, body, condition) = push!(body, Expr(:||, condition, Expr(:break)))
+function choose!(t::JuliaStatements, out, selector, cases, site::ErrorSite, number)
     chain = t.fail(site, number)
     for k in length(cases):-1:1
         chain = Expr(k == 1 ? :if : :elseif, _call(:(==), selector, k), Expr(:block, cases[k]...), chain)
@@ -108,7 +116,7 @@ function julia_function(p::Procedure)
 end
 
 # The typed arguments, the statements and the result expression.
-function julia_parts(target::JuliaTarget, p::Procedure)
+function julia_parts(target::JuliaStatements, p::Procedure)
     w = statements(target, p)
     locals = [w.names[v.name] for v in p.variables if !(v.name in p.inputs)]
     body = Any[w.body...]

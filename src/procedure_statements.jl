@@ -45,6 +45,14 @@ Statements, each appended to the block `out`:
 - `choose!(target, out, selector, cases, site, number)`: run the block
   `cases[selector]`, and fail with `site` for any other number.
 
+A target that manages storage itself also defines these two; by default they
+do nothing:
+
+- `enter_loop!(target, out)`: called before a loop; its result is passed on.
+- `end_pass!(target, out, entered, kept)`: called at the end of each pass, with
+  the names the loop threads that may hold arrays, as `operand => T`. No other
+  name assigned in the loop is read again.
+
 `number` is the failure's place in [`error_sites`](@ref)`(procedure)`; for a
 call, that of the first of its [`sites`](@ref), if it has any. A target that
 reports a status returns it, and one that throws needs only `site`.
@@ -83,6 +91,8 @@ function branch! end
 function counted! end
 function forever! end
 function leave_unless! end
+enter_loop!(::StatementTarget, out) = nothing
+end_pass!(::StatementTarget, out, entered, kept) = nothing
 
 """
     Statements
@@ -100,6 +110,8 @@ mutable struct Statements{T<:StatementTarget}
     # The failures of the steps before the current one, and with its own.
     before::Int
     counted::Int
+    # What liveness says about the current step.
+    facts::Live
     body::Any
 end
 
@@ -133,21 +145,22 @@ Walk `procedure` once for `target`.
 """
 function statements(target::StatementTarget, p::Procedure)
     w = Statements(target, p, _identifiers(target, p),
-        IdDict{Callee,Int}(c => i for (i, c) in enumerate(callees(p))), Type[], 0, 0, nothing)
-    w.body = _walk!(w, block(target), p.body)
+        IdDict{Callee,Int}(c => i for (i, c) in enumerate(callees(p))), Type[], 0, 0, Live(Set{Symbol}(), Set{Symbol}(), []), nothing)
+    w.body = _walk!(w, block(target), p.body, liveness(p))
     w
 end
 
-function _walk!(w::Statements, out, steps::Block)
-    for s in steps
+function _walk!(w::Statements, out, steps::Block, facts)
+    for (s, f) in zip(steps, facts)
+        w.facts = f
         w.before = w.counted
         w.counted += length(sites(s))
         _walk!(w, out, s)
     end
     out
 end
-# The number of the current step's own failure `k`. A step with blocks asks
-# before it walks them.
+# The number of the current step's own failure `k`. A step with blocks asks for
+# this and for its facts before it walks them.
 _number(w::Statements, k::Int) = w.before + k
 
 function _walk!(w::Statements, out, s::Call)
@@ -256,20 +269,26 @@ end
 _walk!(w::Statements, out, s::Check) = check!(w.target, out, _operand(w, s.condition), s.site, _number(w, 1))
 
 function _walk!(w::Statements, out, s::If)
-    t = w.target
-    yes = _walk!(w, block(t), s.yes)
-    branch!(t, out, _operand(w, s.condition), yes, isempty(s.no) ? nothing : _walk!(w, block(t), s.no))
+    t, (yes_facts, no_facts) = w.target, w.facts.inner
+    yes = _walk!(w, block(t), s.yes, yes_facts)
+    branch!(t, out, _operand(w, s.condition), yes, isempty(s.no) ? nothing : _walk!(w, block(t), s.no, no_facts))
 end
+
+# The names a loop threads that may hold arrays, with their types.
+_kept(w::Statements, s::Union{Repeat,While}) = [_operand(w, n) => type_of(w.procedure, n)
+    for n in joined(s, w.facts) if !isbitstype(type_of(w.procedure, n))]
 
 function _walk!(w::Statements, out, s::Repeat)
     t, C = w.target, type_of(w.procedure, s.count)
     captured = _count!(w, out, s.count)
     first = s.first isa Symbol ? _operand(w, s.first) : literal(t, convert(C, s.first))
     pass = _temporary!(w, C)
-    body = block(t)
+    body, facts = block(t), only(w.facts.inner)
+    kept, entered = _kept(w, s), enter_loop!(t, out)
     if s.until === nothing && s.next === nothing
         s.index === nothing || assign!(t, body, _operand(w, s.index), pass, C)
-        _walk!(w, body, s.body)
+        _walk!(w, body, s.body, facts)
+        end_pass!(t, body, entered, kept)
         return counted!(t, out, pass, first, captured, C, body)
     end
     # A loop that can be left early counts by hand.
@@ -277,7 +296,8 @@ function _walk!(w::Statements, out, s::Repeat)
     leave_unless!(t, body, at_most(t, pass, captured))
     s.until === nothing || leave_unless!(t, body, negated(t, _operand(w, s.until)))
     s.index === nothing || assign!(t, body, _operand(w, s.index), pass, C)
-    _walk!(w, body, s.body)
+    _walk!(w, body, s.body, facts)
+    end_pass!(t, body, entered, kept)
     s.until === nothing || leave_unless!(t, body, negated(t, _operand(w, s.until)))
     assign!(t, body, pass, successor(t, pass, C), C)
     forever!(t, out, body)
@@ -286,14 +306,16 @@ end
 
 function _walk!(w::Statements, out, s::Switch)
     number = _number(w, 1)
-    cases = [_walk!(w, block(w.target), case) for case in s.cases]
+    cases = [_walk!(w, block(w.target), case, facts) for (case, facts) in zip(s.cases, w.facts.inner)]
     choose!(w.target, out, _operand(w, s.selector), cases, SWITCH_RANGE, number)
 end
 
 function _walk!(w::Statements, out, s::While)
-    t = w.target
-    body = _walk!(w, block(t), s.test)
+    t, (test_facts, body_facts) = w.target, w.facts.inner
+    kept, entered = _kept(w, s), enter_loop!(t, out)
+    body = _walk!(w, block(t), s.test, test_facts)
     leave_unless!(t, body, _operand(w, s.condition))
-    _walk!(w, body, s.body)
+    _walk!(w, body, s.body, body_facts)
+    end_pass!(t, body, entered, kept)
     forever!(t, out, body)
 end
