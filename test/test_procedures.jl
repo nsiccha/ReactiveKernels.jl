@@ -18,6 +18,28 @@ function inferred(p, types...; externals = (;))
     only(Base.invokelatest(Base.return_types, f, Tuple{typeof(fs),types...}))
 end
 
+include("procedure_cases.jl")
+
+@testset "the shared cases: ordinary Julia gives the reference results" begin
+    for case in PROCEDURE_CASES, p in (case.procedure, update_in_place(case.procedure))
+        f = compiled(p; externals = CASE_FUNCTIONS)
+        for arguments in case.arguments
+            kept = deepcopy(arguments)
+            expected = interpret(case.procedure, arguments...; externals = CASE_FUNCTIONS)
+            @test f(arguments...) == expected
+            @test typeof(f(arguments...)) == typeof(expected)
+            @test arguments == kept
+        end
+        for (arguments, site) in case.failures
+            @test_throws P.exception(site) f(arguments...)
+            @test_throws P.exception(site) interpret(p, arguments...; externals = CASE_FUNCTIONS)
+        end
+    end
+    filled = PROCEDURE_CASES[findfirst(c -> c.procedure.name === :filled, PROCEDURE_CASES)].procedure
+    @test isempty(slice_copies(filled))
+    @test any(s -> s isa Repeat && any(t -> t isa ReplaceSlice && t.in_place, s.body), update_in_place(filled).body)
+end
+
 const add = FunctionCallee(:add, (x, delta) -> x + delta)
 const under = FunctionCallee(:under, (x, limit) -> x < limit)
 const pair = FunctionCallee(:pair, (x, y) -> 10 * x + y)
