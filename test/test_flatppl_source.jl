@@ -1291,3 +1291,89 @@ end
 end
 
 end
+
+module FlatPPLCellBroadcastTests
+
+using Test
+import ReactiveKernels as RK
+using ReactiveKernels: @kernel, plate
+
+@kernel literal(z, x, groups) = begin
+    y = plate(z, groups) do u, g
+        exp(u) .+ 0.0 .* x[g]
+    end
+end
+@kernel weighted(z, x, groups, w) = begin
+    y = plate(z, groups) do u, g
+        exp(u) .+ w .* x[g]
+    end
+end
+@kernel totals(z, x, groups, w) = begin
+    y = plate(z, groups) do u, g
+        sum(exp(u) .+ w .* x[g])
+    end
+end
+@kernel alternate(z, x, groups, w) = begin
+    y = plate(z, groups, w) do u, g, v
+        x[g] .* v .+ exp(u)
+    end
+end
+@kernel unaligned(x, groups, v) = begin
+    y = plate(groups, v) do g, a
+        a .+ x[g]
+    end
+end
+@kernel paired(x, groups, other) = begin
+    y = plate(groups, other) do g, h
+        x[g] .* x[h]
+    end
+end
+@kernel guarded(x, groups, w) = begin
+    y = plate(groups) do g
+        w > 0.0 ? w .* x[g] : x[g]
+    end
+end
+
+emit(f, d) = RK.flatppl_source(f, d; want=:y, name=:predict)
+
+@testset "Broadcast scalars to the entries of each gather" begin
+    z = [0.1, -0.25, 0.78]
+    x = [0.5, 1.5, 1.0, -0.5, -1.5, 2.0]
+    groups = [[2,4], [1], [3,5,6]]
+    zeroed = emit(literal, (; z,x,groups))
+    @test zeroed.dims == (6,)
+    @test zeroed.constants == ["predict_c1" => 0.0]
+    @test endswith(zeroed.text,
+        "(exp.(port1)[port3.cells] .+ (bound.predict_c1 .* port2[port3.values]))")
+    d = (; z,x,groups,w=-0.75)
+    flat, summed = emit(weighted, d), emit(totals, d)
+    @test endswith(flat.text, "(exp.(port1)[port3.cells] .+ (port4 .* port2[port3.values]))")
+    @test count("scan(", summed.text) == 1
+    @test occursin("values = (exp.(port1)[port3.cells]", summed.text)
+    rev = emit(alternate, (; d..., w=z))
+    @test endswith(rev.text,
+        "((port2[port3.values] .* port4[port3.cells]) .+ exp.(port1)[port3.cells])")
+    for g in (groups, [[4,4,2],[6],[6,1,6],[1,1]], [[3]], [fill(2,300),[4]], fill([1,2],301))
+        a = sin.(1:length(g))
+        inputs = (; z=a, x, groups=g, w=0.25)
+        f = emit(weighted, inputs)
+        @test f.text == flat.text
+        @test f.dims == (sum(length, g),)
+        @test emit(totals, inputs).text == summed.text
+        @test emit(totals, inputs).dims == (length(g),)
+        @test emit(alternate, (; inputs..., w=a)).text == rev.text
+        expected = [exp(a[i]) .+ 0.25 .* x[g[i]] for i in eachindex(g)]
+        @test RK.prepare(weighted; want=:y)(values(inputs)...) == expected
+        @test RK.prepare(totals; want=:y)(values(inputs)...) ≈ sum.(expected)
+    end
+    @test_throws "unaligned ragged inputs" emit(unaligned, (; x, groups, v=[zeros(1),zeros(2),zeros(3)]))
+    @test_throws "different cell layouts" emit(paired, (; x, groups, other=reverse(groups)))
+    @test_throws "lazy branch" emit(guarded, (; x, groups, w=-1.0))
+    @test_throws ArgumentError emit(weighted, (; d..., w=z))
+    @test_throws ArgumentError emit(weighted, (; d..., w=1))
+    @test_throws ArgumentError emit(weighted, (; d..., z=[1.,2.]))
+    @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],Int[],[1]]))
+    @test_throws ArgumentError emit(weighted, (; d..., groups=[[1],[7],[1]]))
+end
+
+end

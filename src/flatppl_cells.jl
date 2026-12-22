@@ -171,6 +171,18 @@ function aligned_values(ctx, layout, x)
     "$x.values"
 end
 
+# Lift a value inside one cell to the flattened row order of a gather.
+# A mapped scalar has one value per cell, even for one-entry cells.
+function cell_entries(ctx, layout, a)
+    if a isa CellValues
+        a.mapped && a.layout === layout || unsupported("different cell layouts")
+        return a.code
+    elseif a isa Term && a.mapped && a.element === Float64 && a.n == layout.n
+        return "$a[$layout.cells]"
+    end
+    aligned_values(ctx, layout, a)
+end
+
 function cell_call!(ctx, f, args, broadcast)
     if !broadcast
         f === vec && length(args) == 1 && only(args) isa CellInput && !only(args).mapped &&
@@ -194,11 +206,16 @@ function cell_call!(ctx, f, args, broadcast)
         return block_map(exp, args)
     elseif (f === (*) || f === RK._native_mul) && length(args) == 2 && first(args) isa BlockColumn
         return block_map(*, args)
-    elseif f === (+) && length(args) == 2 && first(args) isa CellValues
-        x, y = args
+    elseif (f === (+) || f === (*) || f === RK._native_mul) && length(args) == 2 &&
+           any(a -> a isa CellValues, args)
+        x = first(a for a in args if a isa CellValues)
         x.mapped || unsupported("expected cell-local values")
-        rhs = aligned_values(ctx, x.layout, y)
-        return CellValues("($(x.code) .+ $rhs)", x.layout, x.n, true)
+        n = sum(length, x.layout.data)
+        parts = map(args) do a
+            a isa Term && a.element === Float64 && a.n === nothing && return a
+            Term(cell_entries(ctx, x.layout, a), Float64, n)
+        end
+        return CellValues(scalar!(ctx, f, parts).code, x.layout, x.n, true)
     end
     unsupported("operation $f on ragged cells")
 end
@@ -211,15 +228,7 @@ function inner_cells!(ctx, r, args, shared)
     layout = x.layout
     n = sum(length, layout.data)
     cell = map(args) do a
-        code = if a isa CellValues
-            a.mapped && a.layout === layout || unsupported("different cell layouts")
-            a.code
-        elseif a isa Term && a.mapped && a.element === Float64 && a.n == x.n
-            "$a[$layout.cells]"
-        else
-            aligned_values(ctx, layout, a)
-        end
-        Term(code, Float64, n, nothing, true)
+        Term(cell_entries(ctx, layout, a), Float64, n, nothing, true)
     end
     y = only(body!(ctx, RK.plate_body(r), cell))
     y isa Term && y.mapped && y.n == n && y.element === Float64 ||

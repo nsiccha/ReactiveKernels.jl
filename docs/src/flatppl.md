@@ -195,10 +195,12 @@ For applications that expose their block operations through RK's
 callable hooks, the expression for a local gather is
 `z[offsets[pick[g.cells]] .+ g.values]`. Here `pick` selects the block
 for each cell and `g` is the index record. RK checks each local position
-against that block's length. A per-row addition requires matching
-cell lengths. A pointwise plate can also read a scalar per
-cell and sum the results within each cell. Rebind for every data set
-to check the shapes, ordering and local indices again.
+against that block's length. Rebind to check each new data set.
+
+Use `a .+ w .* z[g]` inside a cell with shared or per-cell real
+scalars. RK reads each per-cell value at `g.cells`. A ragged
+column must match each cell's length. A pointwise plate can also
+sum the entries within each cell.
 
 For scalar blocks, supply the original `Vector{Tuple{}}` to RK. Bind
 `length.(shapes)` as a column of nonnegative integers in the target.
