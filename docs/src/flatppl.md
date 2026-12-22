@@ -7,9 +7,8 @@ program supplies the distributions, observations and queries.
 
 ## Emit an indexed predictor
 
-Here three rows refer to two group effects. The first and last rows use
-the same effect. Supply a named tuple or dictionary of example inputs
-keyed by their Julia names.
+Rows one and three share a group effect. Supply a named tuple or
+dictionary keyed by Julia input names.
 
 ```@example flatppl
 using ReactiveKernels
@@ -41,9 +40,8 @@ Supply `Float64` or `Int` scalars and nonempty vectors of those types.
 For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
 `Bool` as `booleans`.
 Pass the actual index data so the emitter can check one-based bounds.
-For real-valued draws it needs their types and shapes. Emit again on
-each new binding. Changing the number of rows leaves this function
-definition unchanged.
+For real draws, types and shapes suffice. Emit again for each binding.
+The same function handles different row counts.
 
 ```@example flatppl
 other = (x=[0.2, 0.4, 0.6], group=[1, 2, 3, 1, 2])
@@ -57,7 +55,9 @@ matrix-vector products with a `Vector{Float64}` of matching length.
 Use `sum(A; dims=2)` with a literal axis for a
 one-column matrix of row sums or `vec(sum(A; dims=2))` for a vector.
 
-Read a matrix dimension with `size(A, d)`, where `d` is 1 or 2.
+Read vector lengths with `length(v)` or `size(v, 1)` and matrix dimensions
+with `size(A, d)` for `d` equal to 1 or 2. Generated helpers can embed
+the `Base` module directly in `Base.size`.
 For example, `(b * sqrt(2pi)) ^ (size(A, 2) / 2)` uses the current
 column count. Use a strictly positive base for a real exponent.
 For Julia’s constant, `2pi` and `2π` supply the same entry in `src.constants`.
@@ -94,10 +94,8 @@ whose product equals the vector length. The first `rows` values form
 the first column. Pass the row count as a program dimension when
 querying the matrix itself.
 
-Scale a matrix with `A .* s` or `s .* A` for a `Float64` scalar `s`.
-For a vector of scales, select the scalar explicitly, for example
-`A .* tau[1]`. You can supply `A` directly as a `Matrix{Float64}` at
-the plan's input boundary or form it with `reshape` in the kernel.
+Scale an input or reshaped matrix with `A .* s` or `s .* A` for a
+`Float64` scalar `s`. Select vector entries explicitly, as in `A .* tau[1]`.
 
 An elementwise plate can mix input and reshaped matrices. Both axes
 must match, including singleton dimensions. A vector of equal length

@@ -17,7 +17,13 @@ function _helper_type(ex, mod, bindings)
 end
 
 function _helper_binding(ex, mod, bindings)
-    if ex isa Symbol
+    # Generated sources can splice the owner of a qualified name directly.
+    # Resolve its fields on that module even when a local has the same name.
+    if ex isa Module
+        return ex
+    elseif ex isa QuoteNode && ex.value isa Module
+        return ex.value
+    elseif ex isa Symbol
         haskey(bindings, ex) && return getfield(bindings, ex)
         return isdefined(mod, ex) ? getglobal(mod, ex) : nothing
     elseif ex isa GlobalRef

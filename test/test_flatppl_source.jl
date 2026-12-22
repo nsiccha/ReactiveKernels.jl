@@ -1081,6 +1081,58 @@ using ReactiveKernels: @kernel
 @kernel quotient(a, b) = y = a / b
 @kernel local_factor(a, pi) = y = a * sqrt(2pi)
 
+function generated_gather()
+    helper = RK.compile_helper(:(transform(x, idx) = begin
+        nx = $Base.size(x, 1)
+        n = $Base.size(idx, 1)
+        exp.(x[idx])
+    end); mod=@__MODULE__)
+    @kernel selected(x, idx) = y = helper(x, idx)
+end
+
+function with_module(owner)
+    helper = RK.compile_helper(:(shift(x, size) = $owner.size(x, 1) + size);
+                               mod=@__MODULE__)
+    @kernel shifted(x, offset) = y = helper(x, offset)
+end
+
+@testset "Qualified calls in generated helpers" begin
+    # The helper's argument named size must not shadow the embedded module.
+    for owner in (Base, QuoteNode(Base), :Base)
+        k = with_module(owner)
+        f = RK.prepare(k; want=:y)
+        for x in ([4], [2, 1, 2], [1.0, 3.0], ones(5, 2))
+            @test f(x, 0.25) == size(x, 1) + 0.25
+            src = RK.flatppl_source(k, (; x, offset=0.25); want=:y)
+            @test src.text == "kernel(port1, port2) = (sizeof(port1)[1] + port2)"
+        end
+    end
+
+    # A generated preamble can read both the label count and index count
+    # even if neither name occurs in the final expression.
+    k = generated_gather()
+    f = RK.prepare(k; want=:y)
+    for (x, idx) in (([0.2, -0.5], [2, 1, 2]), (collect(0.1:0.1:0.3), repeat(1:3, 12)))
+        @test f(x, idx) == exp.(x[idx])
+        src = RK.flatppl_source(k, (; x, idx); want=:y)
+        @test src.dims == (length(idx),)
+        @test src.text == "kernel(port1, port2) = exp.(port1[port2])"
+    end
+    @test_throws "index outside" RK.flatppl_source(k, (; x=[0.1], idx=[2]); want=:y)
+end
+
+@testset "Vector dimensions read the bound axis" begin
+    for M in ([0.1], [1, 2, 3])
+        @test RK.flatppl_source(extent, (; M, d=1); want=:y).text ==
+              "kernel(port1, port2) = sizeof(port1)[port2]"
+        # FlatPPL vectors have just one stored axis. Indexing the shape
+        # at another position cannot implement Julia's trailing singleton.
+        for d in (0, 2, 1.0, [1])
+            @test_throws "vector dimension" RK.flatppl_source(extent, (; M, d); want=:y)
+        end
+    end
+end
+
 @testset "Matrix axes remain in the exponent" begin
     args = (; a=0.3, b=0.6, M=ones(4,1))
     source(k, data=args) = RK.flatppl_source(k, data; want=:y, name=:amp)

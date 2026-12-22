@@ -400,14 +400,22 @@ function call!(ctx, f, args; broadcast=false)
         a.rows == b.rows && a.cols == b.cols || unsupported("unequal selected row axes")
         return SelectedRows("($a .* $b)", a.rows, a.cols, true)
     end
-    if any(x -> x isa MatrixTerm, args)
-        if f === size && !broadcast && length(args) == 2
-            x, d = args
-            x isa MatrixTerm && d isa Term && d.element === Int && d.n === nothing &&
-                d.bounds in ((1, 1), (2, 2)) || unsupported("expected matrix dimension 1 or 2")
+    if f === size && !broadcast && length(args) == 2
+        x, d = args
+        scalar_axis = d isa Term && d.element === Int && d.n === nothing
+        if x isa MatrixTerm
+            scalar_axis && d.bounds in ((1, 1), (2, 2)) ||
+                unsupported("expected matrix dimension 1 or 2")
             extent = first(d.bounds) == 1 ? x.rows : x.cols
-            return Term("sizeof($x)[$d]", Int, nothing, (extent, extent))
+        else
+            x isa Term && !x.mapped && x.n !== nothing && x.element in (Int, Float64) ||
+                unsupported("expected a vector or matrix for size")
+            scalar_axis && d.bounds == (1, 1) || unsupported("expected vector dimension 1")
+            extent = x.n
         end
+        return Term("sizeof($x)[$d]", Int, nothing, (extent, extent))
+    end
+    if any(x -> x isa MatrixTerm, args)
         if broadcast && (f === (*) || f === RK._native_mul) && length(args) == 2
             a, b = args
             mat, value = a isa MatrixTerm ? (a,b) : (b,a)
