@@ -21,6 +21,103 @@ function rk_cholesky_lower(A::AbstractMatrix)
     _rk_cholesky_lower!(zeros(Float64, n, n), A)
 end
 
+"""
+    rk_try_cholesky_lower(A::AbstractMatrix) -> (L, ok)
+
+[`rk_cholesky_lower`](@ref) with its failure returned as a value. Where the
+factorization succeeds, `ok` is `true` and `L` is `rk_cholesky_lower(A)`.
+Where a pivot is not positive, or is NaN, `ok` is `false`, nothing is thrown,
+and every entry of `L`'s lower triangle is NaN; its strict upper triangle
+stays zero. A partial factor is never returned.
+
+    L, ok = rk_try_cholesky_lower(A)
+    factor = ok ? L : previous
+
+Native Julia, `jax_source` and the portable `cpp_source` runtime return the
+same `ok` and the same entries after a failure. Under `jax.vmap` each lane
+has its own `ok`, and a failed lane changes no other. A matrix that is not
+square is still an `ArgumentError`.
+
+Ordinary reverse differentiation applies where the factorization succeeds.
+After a failure `L` is constant, so it passes a zero derivative to `A`. For
+that, a gradient evaluation factors `A` twice, and so does every evaluation in
+JAX.
+"""
+function rk_try_cholesky_lower(A::AbstractMatrix)
+    n = size(A, 1)
+    size(A, 2) == n || throw(ArgumentError(
+        "rk_try_cholesky_lower needs a square matrix, got $(size(A))"))
+    _rk_try_cholesky_lower!(zeros(Float64, n, n), A)
+end
+
+# L is a disjoint square workspace.
+function _rk_try_cholesky_lower!(L::Matrix{Float64}, A::AbstractMatrix)
+    # The reverse of a factorization divides by its pivots, so a zero or NaN
+    # pivot turns even a zero cotangent into NaN. Under differentiation decide
+    # success first, and differentiate only a factorization that succeeds.
+    if EnzymeCore.within_autodiff() && !_cholesky_succeeds!(L, A)
+        return LowerTriangular(_fill_failed_lower!(L)), false
+    end
+    ok = _cholesky_pivots_positive(L, _copy_cholesky!(L, A))
+    ok || _fill_failed_lower!(L)
+    return LowerTriangular(L), ok
+end
+
+# Its result is a Boolean and the caller overwrites `L`: no derivative passes.
+@noinline _cholesky_succeeds!(L::Matrix{Float64}, A::AbstractMatrix) =
+    _cholesky_pivots_positive(L, _copy_cholesky!(L, A))
+EnzymeCore.EnzymeRules.inactive(::typeof(_cholesky_succeeds!), args...) = nothing
+
+# LAPACK may report success for a NaN pivot, so the diagonal is read too.
+function _cholesky_pivots_positive(L::Matrix, factor)
+    ok = factor.info == 0
+    for j in axes(L, 1)
+        ok &= L[j, j] > 0
+    end
+    ok
+end
+
+function _fill_failed_lower!(L::Matrix)
+    @inbounds for j in axes(L, 2), i in j:size(L, 1)
+        L[i, j] = NaN
+    end
+    L
+end
+
+"""
+    rk_try_triangular_solve(T, b) -> (x, ok)
+
+`T \\ b` for a `LowerTriangular` or `UpperTriangular` matrix `T` and a vector
+or matrix `b`, with its failure returned as a value. Where every diagonal
+entry of `T` is nonzero and not NaN, `ok` is `true` and `x` is `T \\ b`.
+Otherwise `ok` is `false`, nothing is thrown, and every entry of `x` is NaN.
+
+The factor [`rk_try_cholesky_lower`](@ref) returns after a failure has a NaN
+diagonal, so a solve with it reports `false` too and a chain of the two needs
+only the last `ok`:
+
+    L, _ = rk_try_cholesky_lower(A)
+    z, ok = rk_try_triangular_solve(L, b)
+
+Rows of `T` and `b` that differ are still a `DimensionMismatch`. The targets,
+batches and derivatives are as for `rk_try_cholesky_lower`.
+"""
+function rk_try_triangular_solve(T::Union{LowerTriangular,UpperTriangular}, b::AbstractVecOrMat)
+    size(T, 1) == size(b, 1) || throw(DimensionMismatch(
+        "rk_try_triangular_solve: the matrix has $(size(T, 1)) rows, the right-hand side $(size(b, 1))"))
+    _triangular_regular(T) && return T \ b, true
+    E = typeof(oneunit(eltype(T)) \ oneunit(eltype(b)))
+    return fill(E(NaN), size(b)), false
+end
+
+function _triangular_regular(T)
+    ok = true
+    for i in axes(T, 1)
+        ok &= abs(T[i, i]) > 0
+    end
+    ok
+end
+
 # L is a disjoint square workspace.
 function _rk_cholesky_lower!(L::Matrix{Float64}, A::AbstractMatrix)
     n = size(A, 1)
