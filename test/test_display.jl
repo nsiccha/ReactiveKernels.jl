@@ -98,6 +98,11 @@ _has_linenumber(x) = x isa LineNumberNode ||
     end
 
     @testset "the executable expression preserves scopes and eager arguments" begin
+        # A plate's function stands in the expression as one object that prints as
+        # its code, and preparation compiles it. Here its code takes its place.
+        _with_plate_code(x) = x
+        _with_plate_code(x::ReactiveKernels._PlateProgram) = _with_plate_code(x.ast)
+        _with_plate_code(x::Expr) = Expr(x.head, map(_with_plate_code, x.args)...)
         @kernel display_rebind_child(rows, vals) = begin
             cells = plate(rows) do r
                 y = vals[r]
@@ -111,7 +116,7 @@ _has_linenumber(x) = x isa LineNumberNode ||
             return t
         end
         rebind = prepare(display_rebind_parent)
-        rendered_rebind = Core.eval(@__MODULE__, code_expr(rebind))
+        rendered_rebind = Core.eval(@__MODULE__, _with_plate_code(code_expr(rebind)))
         rows = [[1, 2], [3]]
         ys = [1.0, 2.0, 4.0]
         @test Base.invokelatest(rendered_rebind, rebind.constants, rebind.callables, rows, ys) ==
@@ -126,7 +131,7 @@ _has_linenumber(x) = x isa LineNumberNode ||
             return q
         end
         arm = prepare(display_arm_parent)
-        rendered_arm = Core.eval(@__MODULE__, code_expr(arm))
+        rendered_arm = Core.eval(@__MODULE__, _with_plate_code(code_expr(arm)))
         @test Base.invokelatest(rendered_arm, arm.constants, arm.callables, [2.0], -1.0) ==
               arm([2.0], -1.0) == -Inf
         @test_throws BoundsError Base.invokelatest(rendered_arm, arm.constants, arm.callables,
