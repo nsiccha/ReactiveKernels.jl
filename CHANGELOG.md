@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.243
+## 0.2.245
 
 - `flatppl_source` translates array reads inside a branch, such as
   `t > lag ? x[t - lag] : 0.0`, in scalar code, plates, scans and the terms of
@@ -45,6 +45,30 @@ are recorded in the git history only.
 - An integer that a scan carries no longer keeps the range of its seed.
   `x[k]` with such a carry `k` was accepted and could read outside `x`. It is
   now refused.
+## 0.2.244
+
+- `jax_source` emits `random_uniforms`, `random_normals` and
+  `random_gammas` as one mapped draw over their counters. Before, a fill ran
+  one loop step per draw, which on a GPU meant one device step after
+  another: 1,000 normals took 20 ms there and now take 0.25 ms. The draws
+  are the same. A batch of gamma fills on one CPU core can be slower than
+  before, because it runs until its last draw is accepted.
+- For a negative count the three fills throw an `ArgumentError` that names
+  the fill. Portable C++ then returns status 1 (invalid input), where it
+  returned 2, and JavaScript throws `JuliaError("ArgumentError", ...)`
+  instead of a `RangeError`.
+
+## 0.2.243
+
+- `jax_source(...; float_type = Float32)` translates the random draws
+  (`random_uniform`, `random_normal`, `random_bool`, `random_index`,
+  `random_gamma`, their fills and `random_fold`) without JAX's 64-bit mode.
+  Before, it refused them, and for `random_uniform` with a message about
+  `Float64` keys that the caller had not passed. Folds, Bools and indices are
+  the native ones, a uniform is the native `Float64` cut to 24 significant
+  bits, and a normal agrees to `Float32` rounding. `random_fold` returns a JAX
+  typed key in such a module. See
+  [Random draws in 32 bits](docs/src/jax-random.md).
 
 ## 0.2.242
 

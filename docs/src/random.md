@@ -160,12 +160,13 @@ the vector fills use recorded source over the same block operations.
   and `<cstring>`, so a portable build has no dependency beyond the C++
   standard library.
 - `jax_source` calls JAX's own `jax.extend.random.threefry_2x32`, vectorized
-  over broadcast keys and counters. Keys and counters need JAX's 64-bit mode,
-  which a `float_type = Float32` module leaves off, so such a module rejects
-  the random functions with a `JAXEmissionError`.
+  over broadcast keys and counters. A `float_type = Float32` module draws
+  without JAX's 64-bit mode: see [Random draws in 32 bits](jax-random.md).
   A JAX array's length is static, so a fill's `n` must be known when JAX
   traces, such as an input's length (`random_normals(key, 0, length(x))`); a
   length counted by a runtime integer raises a `JAXEmissionError`.
+  Since 0.2.244 a fill is [one `jax.vmap`](jax-array-loops.md#Random-fills)
+  over its counters.
 - `js_source` (0.2.156 and later) emits Random123's Threefry2x32-20 block with
   its BSD license notice using JavaScript's 32-bit unsigned operations and
   `Uint32Array`, with no external library. Because a JavaScript `Number` is
@@ -176,7 +177,8 @@ the vector fills use recorded source over the same block operations.
   of indices. Arithmetic that requires a `Number` raises `JSEmissionError`
   on these results. Dynamic fill lengths work at run time.
 
-Folds, uniforms, indices and Bools agree bit for bit across all four. In C++ and
+Folds, uniforms, indices and Bools agree bit for bit across all four, with
+`Float64` uniforms. In C++ and
 JavaScript, a normal whose uniform lies within 0.425 of 1/2, about 85% of
 them, uses only products, sums and one division, and agrees bit for bit where
 the compiler does not fuse a multiply and an add (JavaScript never fuses). GCC
