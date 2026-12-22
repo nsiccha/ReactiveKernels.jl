@@ -1555,6 +1555,33 @@ function _jax_assign!(ctx::_JaxContext, lhs, rhs)
     v
 end
 
+# The Python index of the entries that `A[...] = v` writes, from the read
+# `indexed` of the same entries. One index into a matrix counts through its
+# columns: the read ravels the matrix, and the write finds the entry's position
+# on each axis. A position past the end stays past the end of the last axis,
+# as in a vector.
+function _jax_store_position(ctx::_JaxContext, target::_PyVal, lhs, indexed::_PyVal)
+    flat = "jnp.ravel(" * target.code * ", order=\"F\")"
+    startswith(indexed.code, flat * "[") ||
+        return indexed.code[ncodeunits(target.code)+1:end]
+    source, N = _py_atom(target.code), ndims(target.T)
+    code = indexed.code[ncodeunits(flat)+2:end-1]
+    if _jax_written_slice(lhs.args[2])
+        code = "jnp.arange(" * source * ".size)[" * code * "]"
+    elseif !_jax_is_scalar(indexed.T)
+        _jax_error("`", lhs, " = ...`, a write to a matrix through one array of positions, has no ",
+                   "JAX translation yet", _jax_where(ctx))
+    end
+    entry = _jax_fresh(ctx, :entry)
+    _jax_emit!(ctx, entry * " = " * code)
+    axes = map(1:N) do d
+        before = join((source * ".shape[$(k - 1)]" for k in 1:d-1), " * ")
+        rest = d == 1 ? entry : entry * " // (" * before * ")"
+        d == N ? rest : rest * " % " * source * ".shape[$(d - 1)]"
+    end
+    "[" * join(axes, ", ") * "]"
+end
+
 function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
     lhs isa Expr && lhs.head === :(::) && (lhs = lhs.args[1])
     ctx.host === nothing || lhs isa Expr && lhs.head === :tuple ||
@@ -1582,7 +1609,7 @@ function _jax_destructure!(ctx::_JaxContext, lhs, v::_PyVal)
             (target.origin.stored || _jax_borrowed_buffer(ctx, target))) &&
             _jax_error("mutation through a row alias or helper argument needs reference writeback", _jax_where(ctx))
         indexed = _jax_index(ctx, target, lhs.args[2:end]; target = true)
-        position = indexed.code[ncodeunits(target.code)+1:end]
+        position = _jax_store_position(ctx, target, lhs, indexed)
         name = _jax_fresh(ctx, lhs.args[1])
         stored = _jax_stored(ctx, _jax_eltype(target.T), v)
         update = _py_atom(target.code) * ".at" * position * ".set(" * stored.code * ")"
@@ -3552,7 +3579,10 @@ end
 function _jax_expr(ctx::_JaxContext, ::Val{:for}, ex)
     # `for j in a, i in b` is the nest of its loops (`_nested_loop_iterations`).
     nest = _nested_loop_iterations(ex)
-    nest === ex || return _jax_expr(ctx, nest)
+    if nest !== ex
+        _jax_respell_source!(ctx, ex, nest)
+        return _jax_expr(ctx, nest)
+    end
     ctx.host === nothing || return _host_for(ctx, ex)
     _jax_device_for(ctx, ex)
 end
@@ -3560,8 +3590,10 @@ end
 function _jax_device_for(ctx, ex, bounds = nothing)
     exited = _jax_break_loop(ctx, ex, bounds)
     exited === nothing || return exited
-    binding, body = ex.args
-    _jax_for(ctx, binding, _jax_continue_body(body), nothing, bounds)
+    binding, authored = ex.args
+    body = _jax_continue_body(authored)
+    body === authored || _jax_respell_source!(ctx, authored, body)
+    _jax_for(ctx, binding, body, nothing, bounds)
 end
 
 function _jax_for(ctx, binding, body, running, bounds)
@@ -3601,16 +3633,17 @@ function _jax_range_for(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; run
         mapped = _jax_signed_map(ctx, var, body, lo, hi)
         mapped === nothing || return mapped
     end
+    if running === nothing
+        mapped = _jax_mapped_rows(ctx, var, body, lo, hi)
+        mapped === nothing || return mapped
+    end
     _jax_sequential_range(ctx, var, body, lo, hi; running)
 end
 function _jax_sequential_range(ctx::_JaxContext, var, body, lo::_PyVal, hi::_PyVal; running = nothing)
     exact = ctx.mod.layout === :chains && _jax_padded_stop(lo, hi)
     if !exact
         if _jax_padded_stop(lo, hi)
-            steps = _jax_trip_bound(ctx, lo, hi)
-            mapped = running === nothing ? _jax_mapped_rows(ctx, var, body, lo, hi, steps) : nothing
-            mapped === nothing || return mapped
-            return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
+            return _jax_stepped_for(ctx, var, body, lo, hi, _jax_trip_bound(ctx, lo, hi); running)
         end
         lo, hi, _, steps = _jax_loop_range(ctx, lo, hi; dynamic = true)
         isempty(steps) || return _jax_stepped_for(ctx, var, body, lo, hi, steps; running)
@@ -6282,7 +6315,13 @@ function _jax_call_keywords(ctx::_JaxContext,
     isempty(kw) && return _jax_call_positional(ctx, f, args)
     names = first.(kw)
     if names == [:dims]
-        x, d = only(args), last(only(kw))
+        d = last(only(kw))
+        # `sum(f, A; dims)` reduces `f.(A)`.
+        length(args) == 2 && ctx.host === nothing && _jax_is_array(args[2].T) && isempty(args[2].extent) &&
+            (args = [_jax_broadcast(ctx, _jax_function_of(args[1]), [args[2]])])
+        length(args) == 1 ||
+            _jax_error("`", f, "` with a function over `dims` of a `", last(args).T, "`", _jax_where(ctx))
+        x = only(args)
         # A transposed vector reduces as the matrix of one row it is.
         _jax_adjoint_vector(x.T) && (x = _jax_row_matrix(x))
         _jax_is_array(x.T) && _jax_known(ctx, d) && d.T isa Type && d.T <: Integer &&
@@ -11287,11 +11326,17 @@ mutable struct _JaxFrame
     private_arrays::Set{Symbol}
     fresh_arrays::Dict{Symbol,Any}
     matrix_reshape_sources::Dict{Symbol,Symbol}
+    # The length of each axis of a fresh array, as its allocation spells it,
+    # and of each slice that a mapped loop's step owns, every spelling known
+    # (`_jax_mapped_rows`).
+    fresh_lengths::Dict{Symbol,Vector{String}}
+    owned_rows::Dict{Symbol,Vector{Vector{String}}}
 end
 _JaxFrame(scope, names, function_body, source, locals) =
     _JaxFrame(scope, names, function_body, source, locals, Set{Symbol}(),
               Dict{Symbol,_PyVal}(), Set{Symbol}(), 0, Set{Symbol}(),
-              Dict{Symbol,Any}(), Dict{Symbol,Symbol}())
+              Dict{Symbol,Any}(), Dict{Symbol,Symbol}(), Dict{Symbol,Vector{String}}(),
+              Dict{Symbol,Vector{Vector{String}}}())
 _jax_frame() = (frames = _jax_frames(); isempty(frames) ? nothing : last(frames))
 # A function body's argument rebound by name: Julia's writes until here
 # reached the caller's array, and later ones reach the new value.

@@ -2085,6 +2085,9 @@ function _js_materialize!(ir::_JsIR, bc::_JsBroadcast, T; dest = nothing)
         haskey(names, l) && continue
         names[l] = _js_isrange(l) ? _js_range!(ir, l, "x") : _js_simple!(ir, l, "x")
     end
+    # A value still pending is read after the loop too: the element's own
+    # statements would otherwise bind it inside the loop's block.
+    _js_flush!(ir)
     lengths = unique([_js_isrange(l) ? _js_range_length(names[l]) : names[l].code * ".length" for l in arrays])
     dest === nothing || pushfirst!(lengths, dest.code * ".length")
     single = length(lengths) == 1

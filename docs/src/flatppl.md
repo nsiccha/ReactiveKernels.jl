@@ -38,7 +38,9 @@ println(call)
 
 Supply `Float64` or `Int` scalars and nonempty vectors of those types.
 For eager `ifelse(flag, x, y)`, use a Boolean literal or bind a scalar
-`Bool` as `booleans`.
+`Bool` as `booleans`. A `Vector{Bool}` or `BitVector` supplies one flag per cell.
+An input such as `Val(:exp)`, whose type has one value, selects a method
+during translation and does not appear in `src.inputs`.
 Pass the actual index data so the emitter can check one-based bounds.
 For real draws, types and shapes suffice. Emit again for each binding.
 The same function handles different row counts.
@@ -81,7 +83,8 @@ Offsets can come from data. RK checks both endpoints.
 Supply sizes such as `n` as compiler dimensions (`external(posintegers)`).
 A JSON scalar may leave the output shape unknown.
 For different offsets, supply every length operand as a dimension.
-Read tuples at literal positions such as `pair[2]`.
+Read tuples at literal positions such as `pair[2]`. A plate over a tuple of
+reals or integers has one cell per entry.
 
 Use `reshape(v, rows, cols)` to form a matrix from a real vector or
 packed view. For each binding, supply two positive integer dimensions
@@ -125,7 +128,7 @@ in `bound`, including real captures from `compile_helper`.
 ## Iteration and reductions
 
 Retain the plan for prepared kernels. Unary `+` preserves reals.
-Combining `Int` and `Float64` with `+`, `*` or `Int / Float64` yields a real.
+Combining `Int` and `Float64` with `+`, `-`, `*` or `Int / Float64` yields a real.
 Real sums and products keep their order. `min` and `max` take operands
 of one type, `Int` or `Float64`. On equal reals `min` selects the second
 argument and `max` the first, with negative zero below positive zero.

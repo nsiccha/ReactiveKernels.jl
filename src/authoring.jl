@@ -530,6 +530,9 @@ _kernel_arm_values(ex) = !(ex isa Expr) ? Any[ex] :
     ex.head === :block ? (k = findlast(a -> !_kernel_is_line(a), ex.args); k === nothing ? Any[] : _kernel_arm_values(ex.args[k])) : Any[ex]
 # A declared type that is spelled as a tuple's.
 _kernel_tuple_type(T) = T isa Type ? T <: Tuple : Meta.isexpr(T, :curly) ? _kernel_tuple_type(T.args[1]) : T in (:Tuple, :NTuple)
+# The call of a prepared kernel, whose several results are a tuple, as a record.
+_kernel_record_value(names, call) = names === nothing ? call :
+    Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple), Expr(:tuple, map(QuoteNode, names)...)), call)
 _kernel_plain_tuple(ex) = Meta.isexpr(ex, :tuple) && !any(a -> Meta.isexpr(a, (:parameters, :(=), :kw)), ex.args)
 function _kernel_arms_disagree(values, record_of)
     records = unique(Any[r for r in map(record_of, values) if r !== nothing])
@@ -2268,6 +2271,73 @@ function _kernel_unspliced_call_lowering(call::Expr, spec::KernelSpec,
     inlinable ? :inline : :prepared
 end
 
+# The function a recipe applies to elements when it names a child kernel there:
+# the callee of `child.(xs, ...)`, or `child` in `map(child, xs)` and in the
+# reductions of `_kernel_applies_to_elements`. Left as written, the function was
+# the `KernelSpec` itself, whose positional call looks its prepared kernel up
+# in the graph's cache for every element. Inference cannot see through that
+# lookup, so an empty input gave a `Vector{Any}`, and native Enzyme refused to
+# differentiate it (snag dotted-call-of-a-1b021374). The function is lowered
+# as a call at the same place in a comprehension is
+# (`_kernel_unspliced_call_lowering`): a closure over the child's inputs whose
+# body is its planned recipes, or the child prepared once when the caller is
+# defined. `operands` are the arguments of one application; `nothing` where the
+# function is no child kernel or its application stays a runtime call.
+function _kernel_element_function(callee, operands, mod, locals, nested_specs,
+                                  scoped, context)
+    call = Expr(:call, callee, operands...)
+    spec = _kernel_called_spec(call, mod, locals, nested_specs, scoped)
+    spec === nothing && return nothing
+    lowering = _kernel_unspliced_call_lowering(call, spec, nested_specs)
+    lowering === nothing && return nothing
+    name = _kernel_inline_callee_name(callee)
+    # Two names of one input have no closure parameters of their own.
+    formals = Any[value.name for value in inputs(spec)]
+    if lowering === :inline &&
+            allunique(canon_id(spec.graph, value.id) for value in inputs(spec))
+        return Expr(:->, Expr(:tuple, formals...),
+                    _kernel_inline_endpoint_call(spec, name, formals, context))
+    end
+    child = QuoteNode(Base.inferencebarrier(_kernel_prepare_child)(name, spec))
+    # Several results are the record that a call at the same place gives.
+    record = _kernel_record_names(spec)
+    record === nothing && return child
+    elements = Any[_kernel_gensym(:element) for _ in operands]
+    Expr(:->, Expr(:tuple, elements...), _kernel_record_value(record, Expr(:call, child, elements...)))
+end
+
+# Julia's functions that apply their first argument to elements of the others:
+# to one of each for `map` and `broadcast`, to one of a single collection for
+# the reductions.
+_kernel_applies_to_elements(f) =
+    f === map || f === broadcast || f === sum || f === prod || f === maximum ||
+    f === minimum || f === any || f === all || f === count
+
+# `ex` with the child kernel it applies to elements lowered
+# (`_kernel_element_function`), or `nothing` where it applies none.
+function _kernel_elementwise_child(ex::Expr, mod, locals, nested_specs, scoped, context)
+    if ex.head === :. && length(ex.args) == 2 && Meta.isexpr(ex.args[2], :tuple)
+        f = _kernel_element_function(ex.args[1], ex.args[2].args, mod, locals,
+                                     nested_specs, scoped, context)
+        return f === nothing ? nothing : Expr(:., f, ex.args[2])
+    end
+    ex.head === :call && length(ex.args) >= 3 || return nothing
+    # The keywords of `sum(child, xs; init = 0.0)` are the reduction's.
+    at = Meta.isexpr(ex.args[2], :parameters) ? 3 : 2
+    child = ex.args[at]
+    # Most calls end here: their first argument is a value of the body.
+    child isa Symbol && (child in locals || child in scoped) && return nothing
+    # A name the body binds is not Julia's function of that name.
+    applied = _kernel_call_binding(mod, ex, locals)
+    _kernel_applies_to_elements(applied) &&
+        _kernel_call_binding(mod, ex, scoped) === applied || return nothing
+    operands = Any[arg for arg in ex.args[at+1:end] if !Meta.isexpr(arg, :kw)]
+    isempty(operands) && return nothing
+    f = _kernel_element_function(child, operands, mod, locals, nested_specs, scoped, context)
+    f === nothing && return nothing
+    Expr(:call, ex.args[1:at-1]..., f, ex.args[at+1:end]...)
+end
+
 # Whether a child's planned recipes hold an authored plate or scan, or a recipe
 # without authored source: a lazy arm or a closure then applies the child as a
 # kernel prepared on its own (`_KernelPreparedChild`), not as inlined source.
@@ -2292,7 +2362,12 @@ _KernelPreparedChild(name::Symbol, kernel::PreparedKernel) =
 # Preparing a child enters the planner. Keep the syntax walk independent of
 # its inference so loading e.g. SparseArrays cannot invalidate the walk via
 # the planner's array methods.
-_kernel_prepare_child(name, spec) = _KernelPreparedChild(name, prepare(spec))
+# A child with keyword inputs or defaults prepares to a callable that fills
+# them; that callable is applied as it is, as a runtime helper applies it
+# (`_helper_capture`).
+_kernel_prepare_child(name, spec) = _kernel_prepared_child(name, prepare(spec))
+_kernel_prepared_child(name, kernel::PreparedKernel) = _KernelPreparedChild(name, kernel)
+_kernel_prepared_child(name, callable::_KernelSignatureCallable) = callable
 
 # The child stays its own compiled call. Its source operations infer concretely
 # inside the caller (`_source_call_recursion_well_founded`), and native Enzyme
@@ -2701,6 +2776,9 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
     rewritten_ex = Expr(ex.head, rewritten...)
     ex.head in (:if, :elseif) && _kernel_arms_disagree(_kernel_arm_values(rewritten_ex), _kernel_record_call) &&
         (rewritten_ex = _kernel_plain_results(rewritten_ex))
+    elementwise = _kernel_elementwise_child(
+        rewritten_ex, mod, locals, nested_specs, scoped, context)
+    elementwise === nothing || return elementwise, nothing
     spec = _kernel_called_spec(rewritten_ex, mod, locals, nested_specs, scoped)
     record = nothing
     if straight && spec !== nothing &&
@@ -2752,8 +2830,7 @@ function _kernel_constructed_endpoint(ex::Expr, mod, locals, nested_specs, local
         # The prepared child returns several results as a tuple; at a call
         # position they are the same record a spliced child gives.
         lowering === :prepared && (record = _kernel_record_names(spec))
-        record === nothing || (rewritten_ex = Expr(:call, Expr(:curly, GlobalRef(Core, :NamedTuple),
-            Expr(:tuple, map(QuoteNode, record)...)), rewritten_ex))
+        rewritten_ex = _kernel_record_value(record, rewritten_ex)
     end
     inferred = if ex.head === :block
         index = findlast(i -> !_kernel_is_line(ex.args[i]), eachindex(ex.args))
@@ -6704,6 +6781,11 @@ positionally and destructure the nested default output boundary exactly. Every
 call site receives fresh internal value identities, so repeated calls remain
 independent while the outer planner can prune or CSE their recipes. No nested
 runtime call remains in a prepared kernel.
+
+A child applied to elements, as in `child.(xs)`, `map(child, xs)` or
+`sum(child, xs)`, is lowered as the call `child(x)` in a comprehension is: its
+recipes are inlined, or a child that holds a plate or a scan is prepared once,
+when this kernel is defined.
 
 Calling a spec itself with positional values, `spec(args...)`, runs its default
 boundary, as `prepare(spec)(args...)` does. The graph keeps that prepared

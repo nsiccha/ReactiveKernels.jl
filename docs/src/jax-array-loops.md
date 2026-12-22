@@ -78,21 +78,11 @@ carry different padded axes, the emitted conditional packs the selected
 matrix in column-major order and keeps both dimensions. The product checks
 the column count against the length of `w` and returns one value per row.
 
-## Independent writes over a padded range
+## Loops with independent steps
 
-Inside a plate over ragged vectors, a helper can allocate
-`out = zeros(length(x), 2)` and write `out[i, 1] = x[i]` and
-`out[i, 2] = scale * x[i]` in a loop over `eachindex(x)`.
-
-For a padded `1:n` or `eachindex(x)`, the emitter can use one `jax.vmap`
-over positions. Each iteration must write only its own row of fresh
-`Float64` vectors or matrices whose first dimension matches the loop.
-The helper can leave entries at their initial values. Empty rows take no
-steps, and padding repeats the last valid result when one exists.
-
-The emitter keeps the loop in order if it cannot prove independence.
-Reading an output inside the loop, sharing its storage before the loop,
-or carrying a running total prevents this transformation.
+A `for` loop that only fills its own entries of new arrays becomes one
+`jax.vmap` over its steps. [Loops with independent steps](jax-independent-loops.md)
+lists what the emitter has to prove, and where such loops still run in order.
 
 ## Random fills
 
@@ -159,4 +149,4 @@ The elements of a comprehension over one range or vector may be tuples or
 named tuples of numbers and vectors, `terms = [pair(x) for x in xs]` for a
 kernel `pair` with several results. They are held as one array per field, so a
 vector field has the same length in every element. Such a range cannot end at
-data (0.2.250 and later).
+data (0.2.254 and later).

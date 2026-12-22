@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.250
+## 0.2.254
 
 - `ReactiveKernels.Procedures` holds a method, such as a sampler step, as
   data: typed names and a list of steps (calls, assignments, slices, loops,
@@ -93,6 +93,78 @@ are recorded in the git history only.
   input, and `ValueId`, the type `canon_id` returns, is exported. The fields
   `inputs`, `outputs` and `op` of a `Recipe` and `name` and `id` of a `Value`
   are part of the interface, and so is the order of `recipe_inventory`.
+
+## 0.2.253
+
+- `flatppl_source` translates the terms of more log densities:
+  - A plate over a tuple of reals or integers has one cell per entry, as in
+    `plate((a, b), m) do v, c ... end`.
+  - `Val(:exp)` and other values whose type has one value select a method, in
+    the source or as an input. `π`, `log(2)` and `Float32` bounds are
+    constants.
+  - A derivative rule translates as the calculation it differentiates. With
+    SpecialFunctions loaded, `loggamma` and `logbeta` translate too, and
+    `log1p`, `inv`, `floor` and `LogExpFunctions.logsumexp` always do. For a
+    negative argument, where Julia can throw, `loggamma` answers NaN.
+  - Helpers can return early, assign locals in both arms of an `if` statement
+    and return tuples. Arms can reduce a whole vector under a scalar condition
+    and combine integers with reals.
+  - A check such as `n >= 0 || throw(...)` holds or fails during translation
+    if the bound integers and flags decide it. A check that reads a real is
+    refused, because FlatPPL has no exceptions.
+  - `Vector{Bool}` and `BitVector` inputs supply one flag per cell.
+
+  ReactiveKernelsPPL models with Student-t, Gamma, Beta, Cauchy, HalfNormal,
+  Dirichlet, Poisson, NegativeBinomial2, BernoulliLogit and BinomialLogit
+  terms now translate. A `BetaBinomial` term whose shapes depend on parameters
+  is still refused: its check on the shapes throws.
+
+## 0.2.252
+
+- `jax_source` maps a hand-written loop with independent steps, such as
+  `for i in 1:length(x); out[i] = f(x[i]); end`, over its steps with
+  `jax.vmap` instead of running a `fori_loop`. Before, only loops over a
+  padded row were mapped. The loop variable can be in either index of a
+  matrix, the arrays can hold any real number type or `Bool`, and loops
+  inside such a loop are mapped too. Running totals, recurrences and other
+  dependent loops keep their order, and the module still reports the first
+  failed check in the loop's order. See
+  [Loops with independent steps](docs/src/jax-independent-loops.md).
+- On a CPU, steps that contain a loop of their own run one after another, and
+  only the inner loops are mapped. A mapped loop can need more memory than the
+  loop did, because it holds the intermediate values of all steps at once.
+
+## 0.2.251
+
+- `jax_source` writes a matrix through one index, `A[i] = v` or `A[2:5] = v`,
+  as Julia does: the index counts through the columns. The module contained
+  invalid Python before. A write through one array of positions,
+  `A[[2, 5]] = v`, is refused with a `JAXEmissionError` that names it.
+- `jax_source` translates `sum(f, A; dims = d)`, and `prod`, `maximum` and
+  `minimum` likewise. It raised an `ArgumentError` without a location. A padded
+  array is refused by name.
+- On Julia 1.10, a kernel can contain such a reduction, for example
+  `sum(abs2, a .* m; dims = 1)`. Defining it raised
+  `ArgumentError: ===: too few arguments`.
+
+## 0.2.250
+
+- A child kernel applied to elements in a kernel body, as in `child.(xs)`,
+  `map(child, xs)` or `sum(child, xs)`, lowers as its call in a comprehension
+  does: its recipes are inlined, or the child is prepared once when the caller
+  is defined if it holds a plate or a scan. The other functions are
+  `broadcast`, `prod`, `maximum`, `minimum`, `any`, `all` and `count`.
+  Before, every element looked the child's prepared kernel up at run time.
+  Native Enzyme reverse failed with `IllegalTypeAnalysisException`, an empty
+  input gave a `Vector{Any}`, and `js_source` refused the call. The same holds
+  in a `@traceable` function.
+- A child kernel with keyword defaults can be called in a comprehension, a
+  loop, a closure or a lazy arm. Defining the caller raised a `MethodError` for
+  `_KernelPreparedChild`.
+- `js_source` of two arrays built in one expression, such as
+  `sum([2v for v in x]) + sum([v * v for v in x])`, gives a module that runs.
+  It raised a `ReferenceError`: the first sum was computed inside the second
+  array's loop and read after it.
 
 ## 0.2.249
 
