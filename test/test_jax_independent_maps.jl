@@ -823,6 +823,7 @@ def inventory(name, n):
     text = str(jax.make_jaxpr(getattr(independent, name))(0.8, jnp.zeros(n)))
     return collections.Counter(re.findall(r"= ([a-z_0-9]+)", text))
 for (_, jax.default_backend), name in itertools.product(backends, $(collect(string.(STEP_NAMES.independent)))):
+    jax.clear_caches()
     assert inventory(name, 5) == inventory(name, 700), name
 print("same program for every length")
 """; independent = jax_source(independent_steps; have, functions = functions(STEP_NAMES.independent)),

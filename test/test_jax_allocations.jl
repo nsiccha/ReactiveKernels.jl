@@ -154,6 +154,7 @@ def loop_bodies(jaxpr):
 # On a CPU the columns are computed in order, each column's rows side by side.
 backend = jax.default_backend
 for jax.default_backend, loops in ((lambda: "cpu", ["scan"]), (lambda: "gpu", [])):
+    jax.clear_caches()
     traces = [jax.make_jaxpr(matrix.score)(0.4, np.ones(n)) for n in (3, 70)]
     assert [loop_bodies(trace) for trace in traces] == [loops, loops], traces
     assert len(traces[0].jaxpr.eqns) == len(traces[1].jaxpr.eqns), traces
