@@ -3944,8 +3944,14 @@ function _jax_carry_value(ctx::_JaxContext, v::_PyVal)
         return _PyVal(_jax_tuple_code(parts), v.T, false, v.extent, v.limit, v.padded)
     end
     T = v.T isa Type ? v.T : Float64
-    _PyVal("jnp.asarray(" * v.code * ", dtype=" * _jax_dtype(T) * ")", T, false, "", "")
+    _PyVal(_jax_cast_code(ctx, v.code, T), T, false, "", "")
 end
+# `code` as a JAX value of the number type `T`. An `Int64` may be a float32
+# module's 64-bit key, which no integer dtype there holds.
+_jax_cast_code(ctx::_JaxContext, code, @nospecialize(T)) =
+    T === Int64 && ctx.host === nothing && _jax_typed_keys() ?
+        _jax_key_or_integer!(ctx) * "(" * code * ")" :
+        "jnp.asarray(" * code * ", dtype=" * _jax_dtype(T) * ")"
 
 # The locals a loop body assigns, including arrays it writes by index.
 function _jax_assigned_names!(names::Set{Symbol}, ex)
@@ -4818,6 +4824,13 @@ end
 # array representation erases Julia storage classes, but retains numerical
 # rank and element dtype. Check those before any ABI precision conversion.
 function _jax_authored_dtype_test(code, T)
+    # A 64-bit key of a float32 module (`src/jax_random.jl`) is an `Int64` of
+    # the program.
+    (T === Int64 || T === Integer) && _jax_typed_keys() &&
+        return _jax_integer_dtype_test(code, T) * " or jnp.issubdtype(" * code * ", jax.dtypes.prng_key)"
+    _jax_integer_dtype_test(code, T)
+end
+function _jax_integer_dtype_test(code, T)
     T === Any && return "True"
     T === Number && return "jnp.issubdtype(" * code * ", jnp.number) or " * code * " == jnp.bool_"
     T === Real && return "jnp.issubdtype(" * code * ", jnp.integer) or jnp.issubdtype(" * code *
@@ -5622,7 +5635,7 @@ function _jax_branch_value(ctx::_JaxContext, v::_PyVal, @nospecialize(T); field:
             value.padded, value.origin, value.field_extents)
     end
     E = T <: AbstractArray ? eltype(T) : T
-    _PyVal("jnp.asarray(" * v.code * ", dtype=" * _jax_dtype(E) * ")", T,
+    _PyVal(_jax_cast_code(ctx, v.code, E), T,
         false, v.extent, v.limit, v.padded, v.origin, v.field_extents)
 end
 function _jax_branch_converts(v::_PyVal, @nospecialize(T), field::Bool)
@@ -7297,9 +7310,12 @@ end
 # float, float64 under 64-bit mode: they are cast to the module's float
 # first, as Julia's promotion makes them `Float64`, the module's float type.
 # A float operand beside them (`x ^ n`) keeps them integers, and `ifelse`
-# keeps its condition (`_jax_literal_operands` types its values).
+# keeps its condition (`_jax_literal_operands` types its values). So does a
+# function of integers as such, a random draw's key and counter
+# (`_jax_reads_integers`).
+_jax_reads_integers(f) = f === ifelse
 function _jax_float_operands(ctx::_JaxContext, f, args::Vector{_PyVal})
-    ctx.host === nothing && _jax_float_type() !== Float64 && f !== ifelse || return args
+    ctx.host === nothing && _jax_float_type() !== Float64 && !_jax_reads_integers(f) || return args
     integer(a) = (E = _jax_eltype(a.T); E isa Type && E <: Integer)
     any(a -> !a.static && integer(a), args) || return args
     all(a -> a.static || integer(a), args) || return args
@@ -14270,6 +14286,8 @@ says so. It does not turn on JAX's
 64-bit mode (`jax_enable_x64`) unless it rounds an `fma` once, which takes
 a float64 product. With that mode off, 64-bit integer dtypes become their
 32-bit counterparts. Narrower integer dtypes keep their width and signedness.
+Random draws keep their 64-bit keys: [`random_fold`](@ref) returns a JAX typed
+key there, and the draws are the `Float64` module's in `Float32`.
 A prepared 64-bit integer scalar that only arithmetic reads, traced in a
 `Float64` module, stays a `StaticInt` here: a value outside int32 raises
 `OverflowError` instead of wrapping.
@@ -14735,6 +14753,14 @@ function _jax_module_text(plans, types, constants, docstring::String, prepare;
         rethrow()
     end
     _jax_static_scalars_needed(mod, nothing)
+    # A float32 module that draws holds 64-bit keys as JAX's typed keys, which
+    # its integer checks and carries then let pass (`src/jax_random.jl`).
+    if !_jax_typed_keys() && haskey(mod.helper_names, (:helper, "_rk_random_words"))
+        return _jax_with_typed_keys() do
+            _jax_module_text(plans, types, constants, docstring, prepare;
+                function_docs, source_regions, rejecting, layout, static_scalars, common_columns)
+        end
+    end
     text
 end
 function _jax_static_scalars_needed(mod::_JaxModule, e)
@@ -15811,9 +15837,9 @@ function _jax_returned(ctx::_JaxContext, v::_PyVal; arrays::Bool = false)
                                           "has no JAX translation", _jax_where(ctx))
     if arrays && v.T isa Type &&
             (v.T <: Number || _stored_array(v.T) && eltype(v.T) <: Number)
-        dtype = v.T <: Union{Bool,Integer,AbstractFloat} ? ", dtype=" * _jax_dtype(v.T) :
-            _jax_input_dtype(v.T)
-        return _PyVal("jnp.asarray(" * v.code * dtype * ")", v.T, false,
+        code = v.T <: Union{Bool,Integer,AbstractFloat} ? _jax_cast_code(ctx, v.code, v.T) :
+            "jnp.asarray(" * v.code * _jax_input_dtype(v.T) * ")"
+        return _PyVal(code, v.T, false,
                       v.extent, v.limit, v.padded, v.origin, v.field_extents)
     elseif arrays && _jax_is_tuple(v.T)
         bound = _jax_bind!(ctx, :result, v)

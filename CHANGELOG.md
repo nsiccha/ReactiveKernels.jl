@@ -22,7 +22,7 @@ older ReactiveKernels commit is then refused when it resolves, with
 failing or silently behaving differently at run time. Changes before 0.1.2
 are recorded in the git history only.
 
-## 0.2.243
+## 0.2.246
 
 - A stable rewrite no longer reads through a typed local that rounds its
   value. With `v::Float32 = exp(a)` of a `Float64` `a`, `log(v)` returned `a`;
@@ -35,6 +35,54 @@ are recorded in the git history only.
   history value that type could not hold raised an error.
 - A typed local can hold a plate without axes, such as `plate(Ref(a))`, which
   returns its cell. `prepare` raised a `MethodError`.
+
+## 0.2.245
+
+- `flatppl_source` translates array reads inside a branch, such as
+  `t > lag ? x[t - lag] : 0.0`, in scalar code, plates, scans and the terms of
+  a sum. RK computes the integer conditions and positions from the bound
+  inputs and refuses a position outside the array wherever its arm can be
+  selected. The emitted read uses position one where the arm is not selected.
+- A scan with `history=` can read any position of the prefix or an earlier
+  output, so one scan can hold several series, for example a renewal model
+  with several patches. Sums over `1:n` or `1:min(n, m)` of such reads
+  translate too. A scan that computes positions this way carries its whole
+  path, so its work grows with the square of the number of steps.
+- A kernel can take a Julia function as an input, such as an infection rule
+  `f(pressure, left, t)`. RK translates its body where the kernel calls it, so
+  the source belongs to that function, and leaves it out of `src.inputs`. A
+  function that holds captured values is refused. Use `compile_helper` for it.
+- Arms also accept `isinf`, `isnan`, `isfinite`, `isodd`, `iseven`, integer
+  arithmetic, an integer times a real, chained comparisons, tuples and sums
+  over `1:n`. `permutedims(matrix)` translates.
+- An integer that a scan carries no longer keeps the range of its seed.
+  `x[k]` with such a carry `k` was accepted and could read outside `x`. It is
+  now refused.
+
+## 0.2.244
+
+- `jax_source` emits `random_uniforms`, `random_normals` and
+  `random_gammas` as one mapped draw over their counters. Before, a fill ran
+  one loop step per draw, which on a GPU meant one device step after
+  another: 1,000 normals took 20 ms there and now take 0.25 ms. The draws
+  are the same. A batch of gamma fills on one CPU core can be slower than
+  before, because it runs until its last draw is accepted.
+- For a negative count the three fills throw an `ArgumentError` that names
+  the fill. Portable C++ then returns status 1 (invalid input), where it
+  returned 2, and JavaScript throws `JuliaError("ArgumentError", ...)`
+  instead of a `RangeError`.
+
+## 0.2.243
+
+- `jax_source(...; float_type = Float32)` translates the random draws
+  (`random_uniform`, `random_normal`, `random_bool`, `random_index`,
+  `random_gamma`, their fills and `random_fold`) without JAX's 64-bit mode.
+  Before, it refused them, and for `random_uniform` with a message about
+  `Float64` keys that the caller had not passed. Folds, Bools and indices are
+  the native ones, a uniform is the native `Float64` cut to 24 significant
+  bits, and a normal agrees to `Float32` rounding. `random_fold` returns a JAX
+  typed key in such a module. See
+  [Random draws in 32 bits](docs/src/jax-random.md).
 
 ## 0.2.242
 
