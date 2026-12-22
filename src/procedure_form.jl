@@ -52,6 +52,7 @@ const SWITCH_RANGE = ErrorSite(:argument, "switch selector is out of range")
 const INDEPENDENT_PASSES = ErrorSite(:argument, "two passes of an independent loop touch the same slice")
 const MAPPED_EMPTY = ErrorSite(:argument, "a mapped kernel needs at least one slice")
 const MAPPED_LENGTHS = ErrorSite(:dimension, "mapped inputs differ in their last-axis lengths")
+const MAPPED_RESULTS = ErrorSite(:dimension, "the results of a mapped kernel differ in size")
 
 # --- callees ----------------------------------------------------------------------
 
@@ -146,7 +147,8 @@ end
 `callee` applied to every slice along the last axis of the inputs flagged in
 `mapped` (one flag per input), with every result stacked along a new last
 axis. A flagged vector gives its entries. All flagged inputs have the same
-last-axis length, which is at least one.
+last-axis length, which is at least one. A result that is a tuple gives a
+tuple of stacked values.
 """
 struct Mapped{C<:Callee} <: Callee
     callee::C
@@ -173,8 +175,10 @@ function output_types(c::Mapped, inputs::Tuple)
             "a mapped input of `", callee_name(c), "` must be an array, not ", T))
         _slice_type(T)
     end
-    map(_stacked_type, output_types(c.callee, inner))
+    map(_mapped_type, output_types(c.callee, inner))
 end
+_mapped_type(::Type{T}) where {T} = _stacked_type(T)
+_mapped_type(::Type{T}) where {T<:Tuple} = Tuple{map(_mapped_type, fieldtypes(T))...}
 
 # --- steps ------------------------------------------------------------------------
 
@@ -554,7 +558,7 @@ end
 The failures a step can report itself, in a fixed order: a count that is
 negative; a slice index out of range, then a replacement of the wrong size; a
 selector that is no case; a mapped call without a slice, then with slices of
-different numbers; an author's check. A call of a callee that reports
+different numbers, then with results of different sizes; an author's check. A call of a callee that reports
 failures of its own has one site for all of them.
 """
 sites(::Step) = ErrorSite[]
@@ -566,7 +570,7 @@ sites(s::Check) = [s.site]
 sites(s::Call) = sites(s.callee)
 sites(c::Callee) = [ErrorSite(:failure, string("the call of `", callee_name(c), "` failed"))]
 sites(::FunctionCallee) = ErrorSite[]
-sites(c::Mapped) = [MAPPED_EMPTY; MAPPED_LENGTHS; sites(c.callee)]
+sites(c::Mapped) = [MAPPED_EMPTY; MAPPED_LENGTHS; MAPPED_RESULTS; sites(c.callee)]
 
 """
     error_sites(procedure) -> Vector{ErrorSite}

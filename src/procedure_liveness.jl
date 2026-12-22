@@ -65,8 +65,8 @@ function _repeat_head(s::Repeat, after::Set{Symbol})
     s.until === nothing || push!(head, s.until)
     while true
         top = _live_block(s.body, head, nothing)
-        s.index === nothing || delete!(top, s.index)
-        next = union(head, top)
+        # An empty body gives `head` itself back, so nothing is deleted in place.
+        next = union(head, s.index === nothing ? top : setdiff(top, (s.index,)))
         next == head && return head
         head = next
     end

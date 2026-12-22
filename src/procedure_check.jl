@@ -77,11 +77,14 @@ _check!(c::_Check, assigned, s::Copy) =
     _assign!(c, assigned, s.destination, (_copy_check(c, _read!(c, assigned, s.source, s), s)), s)
 function _copy_check(c::_Check, @nospecialize(T), step)
     _copies(T) || _refuse(c, "`", _step_label(step), "` cannot copy a value of type ", T,
-        "; bits values, arrays of bits values, and tuples and named tuples of these are copied")
+        "; bits values, arrays of bits values whose copy has the same type, and tuples and named tuples of ",
+        "these are copied")
     T
 end
-# The types whose copy shares no storage with the original.
-_copies(@nospecialize(T)) = isbitstype(T) || (T <: AbstractArray && isbitstype(eltype(T))) ||
+# The types whose copy shares no storage with the original and has the type of
+# the original: the copy of a view is an array of another type.
+_copies(@nospecialize(T)) = isbitstype(T) ||
+    (T <: AbstractArray && isbitstype(eltype(T)) && Base.promote_op(copy, T) === T) ||
     (T <: Union{Tuple,NamedTuple} && isconcretetype(T) && all(_copies, fieldtypes(T)))
 
 function _check!(c::_Check, assigned, s::Literal)

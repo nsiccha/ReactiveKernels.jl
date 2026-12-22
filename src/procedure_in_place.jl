@@ -98,10 +98,17 @@ function _read!(x::_Sharing, held, name)
     end
 end
 
+# A loan that `output` takes over from a value it is computed from. Where that
+# value cannot be copied, as a view cannot, a copy of `output` ends the loan.
+function _passed_on!(x::_Sharing, l, site, s::Step, output)
+    loan = x.loans[l]
+    loan.kept === nothing || _why_kept(x, s, loan.array, output) !== nothing ? l : _loan!(x, loan.array, site, s, output)
+end
+
 # The loans `output` may hold after the step at `site` computes it from `inputs`.
 function _lent(x::_Sharing, held, site, s::Step, inputs, output)
     _holds_storage(x, output) || return Int[]
-    lent = [l for (holder, l) in keys(held) if holder in inputs]
+    lent = [_passed_on!(x, l, site, s, output) for (holder, l) in keys(held) if holder in inputs]
     for n in inputs
         n in x.in_place && push!(lent, _loan!(x, n, site, s, output))
     end

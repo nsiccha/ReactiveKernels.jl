@@ -5,8 +5,8 @@
 #
 # The steps keep their structure. One flag says whether steps run: it is off
 # from the entry up to the call that is continued, and from a call that waits
-# to the end. A loop around a call is entered at the pass it was left in and
-# is left as soon as a call waits.
+# to the end. A branch around that call is entered again without its test, and
+# a loop at the pass it was left in; a loop is left as soon as a call waits.
 
 const CUT_ENTRY = ErrorSite(:argument, "a cut procedure was entered at a call it does not wait at")
 
@@ -54,10 +54,10 @@ mutable struct _Cutter
     waiting::Symbol
     request::Vector{Symbol}
     supplied::Vector{Symbol}
-    # Per call that is cut: its flag, and the flags of the loops around it.
+    # Per call that is cut: its flag, and the flags of the steps around it.
     continued::Vector{Symbol}
     around::Vector{Vector{Symbol}}
-    loops::Vector{Symbol}
+    entered::Vector{Symbol}
     open::Vector{Symbol}
 end
 
@@ -112,6 +112,26 @@ function _cut_call!(x::_Cutter, out, run, s::Call)
     empty!(run)
 end
 
+# A branch or loop around a cut call is entered when steps run, or when the
+# call to continue is inside it. Its own flag says so. Otherwise nothing of it
+# is read or written: what it reads may not have been computed yet, and what
+# it writes may be a result.
+function _inside!(build, x::_Cutter)
+    enter = _fresh!(x, string("enter_", length(x.entered) + 1), Bool)
+    push!(x.entered, enter)
+    push!(x.open, enter)
+    result = build(enter)
+    pop!(x.open)
+    result
+end
+function _enter!(build, x::_Cutter, out, run, flush)
+    _inside!(x) do enter
+        push!(run, Literal(enter, true))
+        flush()
+        push!(out, If(enter, [Literal(enter, false); build()]))
+    end
+end
+
 # A name that is read where a step is entered again must still hold what it
 # held the first time, so one that the step assigns is saved under a new name.
 function _saved!(x::_Cutter, run, s::Step, name::Symbol, label)
@@ -123,60 +143,55 @@ end
 
 function _cut_step!(x::_Cutter, out, run, s::If, flush)
     condition = _saved!(x, run, s, s.condition, :taken)
-    flush()
-    push!(out, If(condition, _cut_block(x, s.yes), _cut_block(x, s.no)))
+    _enter!(() -> If(condition, _cut_block(x, s.yes), _cut_block(x, s.no)), x, out, run, flush)
 end
 
 function _cut_step!(x::_Cutter, out, run, s::Switch, flush)
     selector = _saved!(x, run, s, s.selector, :selected)
-    flush()
-    push!(out, Switch(selector, [_cut_block(x, case) for case in s.cases]))
-end
-
-function _inside!(build, x::_Cutter)
-    enter = _fresh!(x, string("enter_", length(x.loops) + 1), Bool)
-    push!(x.loops, enter)
-    push!(x.open, enter)
-    result = build(enter)
-    pop!(x.open)
-    result
+    _enter!(() -> Switch(selector, [_cut_block(x, case) for case in s.cases]), x, out, run, flush)
 end
 
 # A counted loop around a cut call keeps its count and the number of the pass
-# it is in. It is entered when steps run, or when the call to continue is
-# inside it; then it starts in the pass it was left in. A loop that is itself
-# left early ends a pass for either reason, and begins none while its own
-# `until` holds, except the pass that is continued.
+# it is in, and is entered again in that pass. A loop that is itself left
+# early ends a pass for either reason, and begins none while its own `until`
+# holds, except the pass that is continued. An index that the body assigns has
+# the number of the pass only where a pass begins, not where one is continued.
 function _cut_step!(x::_Cutter, out, run, s::Repeat, flush)
     s.independent && _cut_refuse(x, "`", _step_label(s), "` is around a call; cut before batching")
     count = _saved!(x, run, s, s.count, :count)
     pass = _fresh!(x, :pass, type_of(x.procedure, s.count))
     push!(run, s.first isa Symbol ? Assign([pass], [s.first]) : Literal(pass, s.first))
-    _inside!(x) do enter
-        push!(run, Literal(enter, true))
-        flush()
-        body, before, leave = _cut_block(x, s.body), Step[Literal(enter, false)], x.waiting
+    _enter!(x, out, run, flush) do
+        index, steps = s.index, s.body
+        if index !== nothing && any(t -> index in assigned_in(t), steps)
+            index = _fresh!(x, :position, type_of(x.procedure, index))
+            steps = [Assign([s.index], [index]); steps]
+        end
+        body, before, leave = _cut_block(x, steps), Step[], x.waiting
         if s.until !== nothing
             leave = _fresh!(x, :leave, Bool)
             own = If(x.running, Step[Assign([leave], [s.until])])
             append!(before, (Literal(leave, false), own))
             append!(body, (Assign([leave], [x.waiting]), own))
         end
-        push!(out, If(enter, [before; Repeat(count, body; index = s.index, first = pass, until = leave, next = pass)]))
+        [before; Repeat(count, body; index, first = pass, until = leave, next = pass)]
     end
     s.next === nothing || push!(run, Assign([s.next], [pass]))
     nothing
 end
 
 # A `while` around a cut call: when the call to continue is inside it, the
-# body is entered without the test, which ran before the procedure waited.
+# body is entered without the test, which ran before the procedure waited. The
+# loop has a condition of its own, because the one of the original is read
+# elsewhere and holds what the original's steps gave it.
 function _cut_step!(x::_Cutter, out, run, s::While, flush)
     any(t -> _has_cut(x, t), s.test) && _cut_refuse(x, "a call is in the test of `", _step_label(s), "`")
     flush()
+    again = _fresh!(x, :again, Bool)
     _inside!(x) do enter
-        test = Step[If(x.running, map(_without_hints, s.test), Step[Assign([s.condition], [enter])]),
-            Literal(enter, false)]
-        push!(out, While(test, s.condition, _cut_block(x, s.body)))
+        test = Step[If(x.running, [map(_without_hints, s.test); Assign([again], [s.condition])],
+            Step[Assign([again], [enter])]), Literal(enter, false)]
+        push!(out, While(test, again, _cut_block(x, s.body)))
     end
 end
 
@@ -226,11 +241,11 @@ function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
     steps = _cut_block(x, p.body)
     isempty(x.continued) && _cut_refuse(x, "no step calls it")
     # Entry: phase 1 runs from the top; the phases after it continue one call
-    # each, inside the loops around it; the last phase is finished and idles.
+    # each, inside the steps around it; the last phase is finished and idles.
     sites = length(x.continued)
     entry = [Step[Literal(x.running, k == 0); Literal(x.waiting, k > sites);
                   [Literal(c, j == k) for (j, c) in enumerate(x.continued)];
-                  [Literal(l, 0 < k <= sites && l in x.around[k]) for l in x.loops]] for k in 0:sites+1]
+                  [Literal(l, 0 < k <= sites && l in x.around[k]) for l in x.entered]] for k in 0:sites+1]
     body = Step[Switch(phase, entry); steps;
         If(x.running, Step[Literal(phase, sites + 2)], Step[Check(x.waiting, CUT_ENTRY)])]
 
@@ -238,7 +253,7 @@ function cut_at(p::Procedure, name::Symbol; phase::Symbol = :phase)
     foreach(s -> assigned_in(s, assigned), body)
     order = [[v.name for v in p.variables]; x.added]
     fixed = Set{Symbol}([phase; x.supplied])
-    outputs = [phase; x.request; p.outputs]
+    outputs = [phase; x.request; unique(p.outputs)]
     kept = Symbol[]
     while true
         live = _live_block(body, Set{Symbol}(outputs), nothing)

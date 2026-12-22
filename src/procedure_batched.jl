@@ -30,7 +30,7 @@ function batched(p::Procedure; whole = (), count::Symbol = :items, item::Symbol 
         n in assigned && refuse("`", n, "` is assigned, so every item has its own")
     end
     own = [n for n in p.inputs if !(n in whole)]
-    results = [n for n in p.outputs if !(n in whole)]
+    results = unique(n for n in p.outputs if !(n in whole))
     isempty(own) && refuse("no input is left that differs between items")
     all_of(n) = Symbol(n, suffix)
     stacked(n) = _stacked_type(type_of(p, n))

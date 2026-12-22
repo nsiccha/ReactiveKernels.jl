@@ -19,6 +19,7 @@ function inferred(p, types...; externals = (;))
 end
 
 include("procedure_cases.jl")
+include("procedure_random.jl")
 
 @testset "the shared cases: ordinary Julia gives the reference results" begin
     for case in PROCEDURE_CASES, p in (case.procedure, update_in_place(case.procedure))
@@ -318,6 +319,8 @@ end
         Call(:tmp, scaled, (:col, :n)), Call(:view, FunctionCallee(:first_column, buf -> view(buf, :, 1)), :buf),
         Call(:tmp, plus, (:tmp, :view)), write_column(:buf, :n, :tmp)))
     @test in_place(q) == Set([:buf, :flat])
+    # A view has no copy of its own type; what is computed from it is copied.
+    @test Copy(:tmp, :tmp) in q.body && !(:view in copied(q))
 
     # Another name for the array, read after a write: one copy cannot separate
     # the two, so the array keeps its copy per write, and the reason is given.
@@ -405,6 +408,23 @@ end
     @test_throws DimensionMismatch compiled(p)(m, 0.5, [1.0, 2.0])
     @test_throws ArgumentError compiled(p)(zeros(2, 0), 0.5, Float64[])
     @test_throws ProcedureError Mapped(total; mapped = (false,))
+end
+
+@testset "a mapped callee with results of several kinds" begin
+    both(x, k) = (x .* k, sum(x))
+    ragged(x, k) = x[1:k]
+    m = [1.0 2.0; 3.0 4.0]
+    p = Procedure(:each; inputs = [:m => Matrix{Float64}, :k => Vector{Int}], outputs = :pairs,
+        body = [Call(:pairs, Mapped(FunctionCallee(:both, both); mapped = (true, true)), (:m, :k))])
+    @test type_of(p, :pairs) === Tuple{Matrix{Float64},Vector{Float64}}
+    @test interpret(p, m, [1, 10]) == ([1.0 20.0; 3.0 40.0], [4.0, 6.0]) == compiled(p)(m, [1, 10])
+    # Slices whose results differ in size have no stack.
+    q = Procedure(:uneven; inputs = [:m => Matrix{Float64}, :k => Vector{Int}], outputs = :part,
+        body = [Call(:part, Mapped(FunctionCallee(:ragged, ragged); mapped = (true, true)), (:m, :k))])
+    @test interpret(q, m, [2, 2]) == m
+    @test_throws DimensionMismatch interpret(q, m, [2, 1])
+    @test_throws DimensionMismatch compiled(q)(m, [1, 2])
+    @test error_sites(q)[1:3] == [MAPPED_EMPTY, MAPPED_LENGTHS, MAPPED_RESULTS]
 end
 
 @testset "a procedure that cannot run is refused when it is built" begin
@@ -635,6 +655,51 @@ end
     end
 end
 
+# Methods nobody wrote by hand: what a cut one reads, writes and asks for is
+# what the original does, also where a branch or loop around the call is entered
+# again and its own names have changed.
+@testset "random methods cut at a call" begin
+    same, cuts = 0, 0
+    for seed in 1:120
+        p = RandomPrograms.program(seed)
+        isempty(externals(p)) && continue
+        c, cuts = cut_at(p, :ask), cuts + 1
+        runs = Any[((a...) -> interpret(c.procedure, a...), _ -> P.Reserved())]
+        cuts <= 6 && push!(runs, (compiled(update_in_place(c.procedure)), P.blank_value))
+        same += all(RandomPrograms.ARGUMENTS) do arguments
+            asked = Ref(0)
+            answer(x) = (asked[] += 1; RandomPrograms.answer(x))
+            expected = interpret(p, arguments...; externals = (; ask = answer))
+            calls = asked[]
+            all(runs) do (enter, blank)
+                asked[] = 0
+                isequal(run_cut(enter, c, answer, arguments...; blank), expected) && asked[] == calls
+            end
+        end
+    end
+    @test cuts > 100 && same == cuts
+end
+
+@testset "a cut leaves alone what it does not run" begin
+    ask = External(:ask; inputs = (Float64,), outputs = (Float64,))
+    f(g; outputs = 1) = FunctionCallee(nameof(g), g; outputs)
+    less(n) = n - 1
+    positive(n) = n > 0
+    first_column(m) = view(m, :, 1)
+    agrees(p, arguments...) = (c = cut_at(p, :ask); e = interpret(p, arguments...; externals = (; ask = x -> x / 2));
+        all(enter -> isequal(run_cut(enter, c, x -> x / 2, arguments...), e), ((a...) -> interpret(c.procedure, a...), compiled(c.procedure))))
+    # The condition of a `while` that has ended is a result, and a call comes after it.
+    @test agrees(Procedure(:after; inputs = [:x => Float64, :n => Int], outputs = (:x, :more), types = (; more = Bool),
+        body = [While([Call(:more, f(positive), :n)], :more, [Call(:x, ask, :x), Call(:n, f(less), :n)]), Call(:x, ask, :x)]), 8.0, 3)
+    # An index the body assigns after the call.
+    @test agrees(Procedure(:index; inputs = [:x => Float64, :n => Int], outputs = (:x, :i, :last), types = (; i = Int, last = Int),
+        body = [Literal(:i, 0), Literal(:last, 0), Repeat(:n, [Assign(:last, :i), Call(:x, ask, :x), Call(:i, f(less), :i)]; index = :i)]), 8.0, 3)
+    # One value returned twice.
+    @test agrees(Procedure(:twice; inputs = [:x => Float64], outputs = (:x, :x), output_names = (:a, :b), body = [Call(:x, ask, :x)]), 8.0)
+    @test_throws "copy has the same type" Procedure(:viewed; inputs = [:m => Matrix{Float64}], outputs = :b,
+        body = [Call(:a, f(first_column), :m), Copy(:b, :a)])
+end
+
 @testset "a loop whose passes are independent" begin
     M = Matrix{Float64}
     scaled(index) = [ReadSlice(:col, :m, index; dimension = 2), Call(:col, scale, (:col, :factor)),
@@ -767,7 +832,7 @@ end
     @test error_sites(case(:chosen)) == [P.SWITCH_RANGE, failed(:add), failed(:add)]
     @test error_sites(case(:checked)) == [ErrorSite(:failure, "the step size must be positive")]
     @test sites(Call(:ys, Mapped(External(:f; inputs = (Float64,), outputs = (Float64,)); mapped = (true,)), :xs)) ==
-        [P.MAPPED_EMPTY, P.MAPPED_LENGTHS, failed(:f)]
+        [P.MAPPED_EMPTY, P.MAPPED_LENGTHS, P.MAPPED_RESULTS, failed(:f)]
     @test isempty(sites(Call(:x, add, (:x, :x))))
 
     # The state of a `while`: the test assigns `next` and `running` for the body only.

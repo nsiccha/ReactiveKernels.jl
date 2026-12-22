@@ -61,11 +61,13 @@ _julia_slice(array, position, dimension, rank) =
 slice_of(::JuliaStatements, array, @nospecialize(T), dimension::Int, position) =
     _julia_slice(array, position, dimension, ndims(T))
 
-function copied(target::JuliaStatements, x, @nospecialize(T))
+copied(target::JuliaStatements, x, @nospecialize(T)) = copy_code(target, x, T)
+copied_array(::JuliaStatements, x) = _call(:copy, x)
+function copy_code(target::JuliaStatements, x, @nospecialize(T))
     isbitstype(T) && return x
-    T <: AbstractArray && return _call(:copy, x)
-    T <: Tuple && return Expr(:tuple, (copied(target, Expr(:ref, x, i), fieldtype(T, i)) for i in 1:fieldcount(T))...)
-    T <: NamedTuple && return Expr(:tuple, Expr(:parameters, (Expr(:kw, n, copied(target,
+    T <: AbstractArray && return copied_array(target, x)
+    T <: Tuple && return Expr(:tuple, (copy_code(target, Expr(:ref, x, i), fieldtype(T, i)) for i in 1:fieldcount(T))...)
+    T <: NamedTuple && return Expr(:tuple, Expr(:parameters, (Expr(:kw, n, copy_code(target,
         Expr(:., x, QuoteNode(n)), fieldtype(T, n))) for n in fieldnames(T))...))
     throw(ProcedureError("cannot copy a value of type ", T))
 end
@@ -73,7 +75,9 @@ end
 # A value to be written before it is read: zero numbers and empty arrays.
 function placeholder(target::JuliaStatements, @nospecialize(T))
     T <: Union{Bool,Integer,AbstractFloat} && return zero(T)
-    T <: Array && return _call(:zeros, eltype(T), (0 for _ in 1:ndims(T))...)
+    T <: Array && return eltype(T) <: Union{Bool,Integer,AbstractFloat} ?
+        _call(:zeros, eltype(T), (0 for _ in 1:ndims(T))...) :
+        Expr(:call, T, _base(:undef), (0 for _ in 1:ndims(T))...)
     T <: Tuple && return Expr(:tuple, (placeholder(target, fieldtype(T, i)) for i in 1:fieldcount(T))...)
     T <: NamedTuple && return Expr(:tuple, Expr(:parameters,
         (Expr(:kw, n, placeholder(target, fieldtype(T, n))) for n in fieldnames(T))...))

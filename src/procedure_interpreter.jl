@@ -65,7 +65,11 @@ function _mapped_start(r::AbstractArray{E,N}, n) where {E,N}
 end
 _mapped_start(r::Tuple, n) = map(x -> _mapped_start(x, n), r)
 _mapped_store!(out::AbstractVector, r, j) = (out[j] = r; nothing)
-_mapped_store!(out::AbstractArray, r::AbstractArray, j) = (copyto!(selectdim(out, ndims(out), j), r); nothing)
+function _mapped_store!(out::AbstractArray, r::AbstractArray, j)
+    size(r) == Base.front(size(out)) || throw(exception(MAPPED_RESULTS))
+    copyto!(selectdim(out, ndims(out), j), r)
+    nothing
+end
 _mapped_store!(out::Tuple, r::Tuple, j) = (map((o, x) -> _mapped_store!(o, x, j), out, r); nothing)
 
 # The number of arguments is a parameter so that Julia compiles the method for
